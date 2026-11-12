@@ -2,6 +2,8 @@
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from .historical_store import label_in_requested_window
+
 
 INDEX_MARKETS = dict.fromkeys(('kospi', 'kosdaq', 'kospi200'), 'krx') | dict.fromkeys(('spx', 'comp', 'dji'), 'us')
 
@@ -31,7 +33,11 @@ def availability(bar, target, timeframe, base_timeframe, equity_market="krx"):
 
 
 async def visible_rows(store, rows, target, timeframe, base_timeframe, start, end, equity_market="krx"):
-    return [(row, availability(row, target, timeframe, base_timeframe, equity_market)) for row in rows]
+    # Share the reader's label semantics, including synthesized index years.
+    # Calendar/proof/finality and C1 availability are separate concerns.
+    return [(row, availability(row, target, timeframe, base_timeframe, equity_market))
+            for row in rows if label_in_requested_window(
+                row.time, start, end, timeframe=timeframe, us_index=INDEX_MARKETS.get(target) == "us")]
 
 
 async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *, equity_market="krx", equity_reader=None):

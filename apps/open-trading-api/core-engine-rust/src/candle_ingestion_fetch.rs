@@ -1826,6 +1826,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn uncover_domestic_index_maps_request_code_and_rejects_unsupported_before_transport() {
+        let root = std::env::temp_dir().join(format!("uncover-index-map-{}",crate::candle_wal::tx_id()));
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let requests = seen.clone();
+        let app = axum::Router::new().route("/internal/candle-ingestion/domestic-index/:code",
+            axum::routing::get(move |axum::extract::Path(code): axum::extract::Path<String>| {
+                let requests = requests.clone();
+                async move {
+                    requests.lock().unwrap().push(code.clone());
+                    let response = json!({"rt_cd":"0","output1":{"bstp_cls_code":code},
+                        "output2":[{"stck_bsop_date":"20250102","bstp_nmix_oprc":"100.1",
+                        "bstp_nmix_hgpr":"105.2","bstp_nmix_lwpr":"99.3","bstp_nmix_prpr":"103.4","acml_vol":"17"}]});
+                    let raw = response.to_string();
+                    axum::Json(json!({"response":response,"raw_response":raw,
+                        "response_sha256":crate::candle_csv::sha(raw.as_bytes()),
+                        "request":{"tr_id":"FHKUP03500100","query":{"FID_INPUT_ISCD":code}}}))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener,app).await.unwrap(); });
+        let state = EngineState { candles:crate::candle::CandleStore::new(),
+            historical_candles:crate::historical_reader::HistoricalCandleCache::new(),
+            http:reqwest::Client::new(),ls_auth:None,
+            candle_ingestion:std::sync::Arc::new(crate::candle_ingestion::CandleIngestionService::open(root.to_str().unwrap()).unwrap()),
+            data_root:root.to_str().unwrap().into(),gateway_internal_url:format!("http://{address}"),
+            backtest_jobs:crate::backtester::JobStore::new() };
+        let mut request = incremental_index_request();
+        request.key = IngestionKey {asset:"index_kr".into(),market:"krx".into(),symbol:"001".into(),timeframe:"D".into()};
+        request.required_start_ts=Some(1_735_689_600);
+        request.required_end_ts=Some(1_735_776_000);
+        let outcome = fetch(&state,&request).await.unwrap();
+        let FetchOutcome::Complete {rows,proof,..} = outcome else {panic!("unexpected outcome: {outcome:?}")};
+        assert_eq!(rows.rows,vec![Candle::new(1_735_776_000,100.1,105.2,99.3,103.4,17.)]);
+        assert_eq!(rows.resolved_symbol,"001");
+        assert_eq!(proof.endpoint_tr,"FHKUP03500100");
+        assert_eq!(*seen.lock().unwrap(),vec!["0001"]);
+        request.key.symbol="201".into();
+        let error=fetch(&state,&request).await.unwrap_err();
+        assert!(error.cause.contains("unsupported domestic index 201"),"{error:?}");
+        assert_eq!(*seen.lock().unwrap(),vec!["0001"]);
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     // Opus I2 through the actual N1 fetcher and signed coordinator transport.
     #[tokio::test]
     async fn cal0i_fix1_n1_us_equity_period_reaches_transport_without_window() {

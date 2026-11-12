@@ -955,6 +955,50 @@ mod tests {
     }
 
     #[test]
+    fn uncover_minute_backing_prefers_native_preserves_sparse_values_and_refuses_duplicates() {
+        use crate::candle_csv::Row;
+        for (market, venue, symbol, offset, label) in [
+            ("kr", "krx", "005930", 60, crate::minute_backing::MinuteLabel::End),
+            ("us", "us", "AAPL", 15*3600, crate::minute_backing::MinuteLabel::Start),
+        ] {
+            for scenario in ["native", "sparse", "duplicate"] {
+                let root = std::env::temp_dir().join(format!("uncover-minute-{scenario}-{}", crate::candle_wal::tx_id()));
+                let _owner = crate::series_ledger_store::test_owner(&root);
+                let first = Candle::new(daily_ts("2025-01-02") + offset, 100., 103., 99., 102., 7.);
+                let last = Candle::new(first.ts+120, 102., 108., 101., 107., 11.);
+                let path = root.join(format!("candle-store/{venue}/1m/{symbol}.csv"));
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let body = Row::legacy(first).encode()
+                    + &if scenario == "duplicate" { Row::legacy(first).encode() } else { String::new() }
+                    + &Row::legacy(last).encode();
+                std::fs::write(path,body).unwrap();
+                let native = Candle::new(label.bucket(first.ts,3), 500., 590., 480., 550., 999.);
+                if scenario == "native" {
+                    let path = root.join(format!("candle-store/{venue}/3m/{symbol}.csv"));
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path,Row::legacy(native).encode()).unwrap();
+                }
+                let req = RunRequest { market: market.into(), symbols: vec![symbol.into()],
+                    start_date: "2025-01-02".into(), end_date: "2025-01-02".into(),
+                    interval: "3m".into(), ..RunRequest::default() };
+                let data_root = root.to_str().unwrap();
+                let loaded = ProvenHistoricalLoader::capture(data_root,&req).unwrap()
+                    .equity(data_root,symbol,"3m",None,None);
+                if scenario == "duplicate" {
+                    assert!(loaded.is_err(), "{market}: duplicate source was aggregated: {loaded:?}");
+                    let error = loaded.unwrap_err();
+                    assert!(error.contains("timestamp_not_strictly_increasing"), "{market}: {error}");
+                } else {
+                    let expected = if scenario == "native" {native}
+                        else {Candle::new(label.bucket(first.ts,3),100.,108.,99.,107.,18.)};
+                    assert_eq!(loaded.unwrap(),vec![expected],"{market}/{scenario}");
+                }
+                std::fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn n13_f1_missing_store_is_unavailable_without_requiring_calendar() {
         let root = std::env::temp_dir().join(format!("degate-empty-{}", crate::candle_wal::tx_id()));
         let req = RunRequest { start_date: "2026-01-02".into(), end_date: "2026-01-02".into(),

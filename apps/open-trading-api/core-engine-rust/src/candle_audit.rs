@@ -741,6 +741,8 @@ fn fence<'a>(
         started: Instant::now(),
     };
     guard.control.borrow_mut().in_fence = true;
+    #[cfg(test)]
+    test_hook(5); // Deterministic OS-descheduling/fence-age regression only.
     if o.stable(&lease.shared.handle, coordinate, guard.started)?
         && guard.started.elapsed().as_nanos() as u64 <= QUANTUM
     {

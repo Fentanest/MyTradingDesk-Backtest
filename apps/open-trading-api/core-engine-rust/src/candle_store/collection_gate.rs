@@ -364,6 +364,12 @@ pub(crate) fn cancel_retirement_request(root: &str) {
     ACTIVE.lock().unwrap().entry(root_key(root)).or_default().retirement_pending=false;
 }
 
+#[cfg(test)]
+pub(crate) fn test_with_audit_map_locked<T>(inspect: impl FnOnce() -> T) -> T {
+    let _guard = ACTIVE.lock().unwrap();
+    inspect()
+}
+
 // Caller supplies the owner's already-canonical root. No disk/content read,
 // queueing, or writer admission mutation occurs in an audit fence.
 pub(crate) fn audit_allowed(root: &str) -> bool {

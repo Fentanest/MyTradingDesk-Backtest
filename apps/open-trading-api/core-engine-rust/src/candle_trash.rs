@@ -748,6 +748,38 @@ mod tests {
         }
     }
     #[test]
+    fn uncover_legacy_ttl_restore_preserves_received_candle_values() {
+        for (market, venue, code) in [(Market::Kr, "krx", "005930"), (Market::Us, "us", "AAPL")] {
+            let root = std::env::temp_dir().join(format!("uncover-legacy-restore-{}", crate::candle_wal::tx_id()));
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            let root = root.to_str().unwrap();
+            targets::test_admit(root, &["005930"], &["AAPL"]);
+            let coordinate = format!("candle-store/{venue}/D/{code}.csv");
+            let canonical = Path::new(root).join(&coordinate);
+            std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+            let csv = b"1788739200,100,125,90,123,12\n";
+            std::fs::write(&canonical, csv).unwrap();
+            let now = Utc::now();
+            save(root, &Record {
+                id: "legacy-in-retention".into(), market: market.as_str().into(), symbol: code.into(),
+                coordinates: vec![coordinate], deleted_at: now, expires_at: now + Duration::days(7),
+                state: "trashed".into(), reason: None, retired_at: None, restored_at: None,
+            }).unwrap();
+            assert_eq!(restore_batch(root, market, &[code.into()]).unwrap(), vec![code.to_string()]);
+            let record = load(root, market, code).unwrap().unwrap();
+            assert_eq!(record.state, "restored");
+            assert!(record.restored_at.is_some());
+            assert_eq!(std::fs::read(&canonical).unwrap(), csv);
+            let rows = crate::candle_csv::read(&canonical).unwrap();
+            assert_eq!(rows.len(), 1);
+            let c = rows[0].candle;
+            assert_eq!((c.ts, c.open, c.high, c.low, c.close, c.volume), (1788739200, 100., 125., 90., 123., 12.));
+            assert!(!is_trashed(root, market, code).unwrap());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn retired_symbol_not_revived_by_old_campaign_snapshot_after_second_delete() {
         let root = std::env::temp_dir().join(format!("retired-{}",crate::candle_wal::tx_id()));
         let _owner = crate::series_ledger_store::test_owner(&root);

@@ -539,6 +539,8 @@ async fn mk2_full_campaign_old_checkpoint_resumes_with_frozen_work() {
     p.coordinates.clear();
     let campaign = p.campaign_id.clone();
     let frozen = p.frozen_work_ref.clone();
+    let target = p.target_date.clone();
+    let denominator = serde_json::to_value(&p.denominator).unwrap();
     save_update_progress(&root, &p).unwrap();
     write_master(&root, &["000001", "999999"]); // live universe changes cannot alter frozen work
     let mut exec = ParallelFixture::new(&root, 2);
@@ -547,7 +549,7 @@ async fn mk2_full_campaign_old_checkpoint_resumes_with_frozen_work() {
         vec!["nxt".into()],
         vec!["D".into()],
         0,
-        fixture_now(),
+        fixture_now() + Duration::days(1),
         fixture_timing(),
         &mut exec,
     )
@@ -558,7 +560,12 @@ async fn mk2_full_campaign_old_checkpoint_resumes_with_frozen_work() {
     assert_eq!(result.settled_count, 3);
     assert_eq!(result.campaign_id, campaign);
     assert_eq!(result.frozen_work_ref, frozen);
-    assert_eq!(exec.calls.lock().unwrap().len(), 2);
+    assert_eq!(result.target_date, target);
+    assert_eq!(result.venues, ["krx"]);
+    assert_eq!(result.periods, ["W"]);
+    assert_eq!(serde_json::to_value(&result.denominator).unwrap(), denominator);
+    assert_eq!(exec.calls.lock().unwrap().iter().cloned().collect::<BTreeSet<_>>(),
+        BTreeSet::from(["krx:000002:W".into(), "krx:000003:W".into()]));
 }
 
 #[tokio::test]

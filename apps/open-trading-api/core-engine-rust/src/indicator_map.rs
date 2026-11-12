@@ -720,6 +720,43 @@ mod tests {
     use crate::dsl::{self, Logic, Operand};
 
     #[test]
+    fn uncover_all_custom_default_parameters_and_numeric_execution_match_explicit_input() {
+        let cases: BTreeMap<String,BTreeMap<String,Value>> = serde_json::from_str(include_str!(
+            "../../backtester/tests/fixtures/indicator_defaults.json")).unwrap();
+        assert_eq!(cases.len(),26);
+        let candles: Vec<_> = (0..800).map(|i| {
+            let close=100.+i as f64*0.03+(i as f64*0.1).sin()*2.;
+            Candle::new(1_735_776_000+i*60,close-0.1,close+0.7,close-0.9,close,100.+(i%31) as f64)
+        }).collect();
+        let benchmark:Vec<_> = candles.iter().enumerate().map(|(i,c)| {
+            let close=70.+i as f64*0.01+(i as f64*0.07).cos();
+            Candle::new(c.ts,close,close+0.3,close-0.2,close,300.)
+        }).collect();
+        for (id,explicit) in cases {
+            let omitted=resolve_indicator(&id,"value",&BTreeMap::new()).unwrap();
+            let supplied=resolve_indicator(&id,"value",&explicit).unwrap();
+            assert_eq!(omitted,supplied,"{id}: Rust named defaults differ");
+            let calculate=|mapped:ResolvedIndicator| {
+                if matches!(id.as_str(),"alpha"|"beta") {
+                    crate::graph_runtime::interpreter::benchmark_indicator_series(
+                        &candles,&benchmark,mapped.params[0] as usize,id=="alpha")
+                } else {
+                    dsl::resolve_series(&Operand::Indicator{name:mapped.name,params:mapped.params},&candles)
+                }
+            };
+            let a=calculate(omitted);let b=calculate(supplied);
+            assert_eq!(a.len(),candles.len(),"{id}");assert_eq!(a.len(),b.len(),"{id}");
+            let finite=a.iter().filter(|v|v.is_finite()).count();
+            assert!(finite>0,"{id}: no numeric observations; NaN-only is not evidence");
+            for (index,(left,right)) in a.iter().zip(&b).enumerate() {
+                assert!((left.is_nan()&&right.is_nan()) || (left-right).abs()<1e-12,
+                    "{id} at {index}: {left} != {right}");
+            }
+            eprintln!("BT-70 {id}: bars={} finite={finite} last={:?}",a.len(),a.iter().rev().find(|v|v.is_finite()));
+        }
+    }
+
+    #[test]
     fn basic_group_matches_the_builder_mapping_table() {
         let cases: &[(&str, &str, &str, &[f64])] = &[
             ("sma", "value", "ma", &[20.0]),

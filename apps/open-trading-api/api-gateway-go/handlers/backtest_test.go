@@ -271,6 +271,24 @@ func TestRegisterBacktestJobsPassesThroughLeanResponse(t *testing.T) {
 		body, _ := io.ReadAll(resp.Body)
 		t.Fatalf("expected 200, got %d body=%s", resp.StatusCode, string(body))
 	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Success bool `json:"success"`
+		Data    []struct {
+			JobID string `json:"job_id"`
+			State string `json:"state"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("invalid passthrough JSON: %v body=%s", err, body)
+	}
+	if !payload.Success || len(payload.Data) != 1 || payload.Data[0].JobID != "lean-1" || payload.Data[0].State != "completed" {
+		t.Fatalf("unexpected passthrough body: %s", body)
+	}
+
 }
 
 func TestRegisterBacktestCompareAndFactsheetProxyToRust(t *testing.T) {

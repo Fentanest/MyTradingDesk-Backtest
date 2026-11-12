@@ -32,6 +32,102 @@ fn run(_data: &Temp, h: &Arc<StoreHandle>) -> audit::Report {
         Rc::new(FakeClock::default()),
     )
 }
+// Only stable fixtures use this API retry contract. Intentional Busy/Changed
+// race assertions below still inspect one attempt. A retry cannot hide mutation.
+fn stable_fixture_report(
+    data: &Temp, h: &Arc<StoreHandle>, mut inspect: impl FnMut() -> audit::Report,
+) -> audit::Report {
+    let before = tree_bytes(data.path());
+    let pending = h.recovery_status();
+    for attempt in 1..=5 {
+        let report = inspect();
+        if attempt < 5 && matches!(report.outcome, Outcome::Busy | Outcome::Changed) {
+            assert!(tree_bytes(data.path()) == before, "cannot retry changed fixture bytes");
+            assert_eq!(h.recovery_status(), pending, "cannot retry changed recovery state");
+            eprintln!("stable fixture retry={attempt}: {report:?}");
+            std::thread::yield_now();
+            continue;
+        }
+        return report;
+    }
+    unreachable!()
+}
+
+#[test]
+fn boot_audit_transient_causes_are_global_admission_and_real_fence_age() {
+    let (data, h) = empty_store();
+    let c = COORDINATE;
+    let input = rows(&data, c, DAY);
+    commit(&data, &h, c, &input).unwrap();
+    let before = tree_bytes(data.path());
+    let pending = h.recovery_status();
+    let busy = crate::candle_store::collection_gate::test_with_audit_map_locked(|| run(&data, &h));
+    assert_eq!(busy.outcome, Outcome::Busy, "{busy:?}");
+    assert!(busy.detail.as_deref().unwrap().contains("audit maintenance/retirement busy"), "{busy:?}");
+    assert_eq!(busy.counters.fences, 0);
+    assert_eq!(tree_bytes(data.path()), before);
+    assert_eq!(h.recovery_status(), pending);
+    eprintln!("A5 global admission: {busy:?}");
+    for attempt in 1..=5 {
+        audit::HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(|stage| {
+            if stage == 5 { std::thread::sleep(Duration::from_millis(35)); }
+        })));
+        let expired = run(&data, &h);
+        audit::HOOK.with(|hook| hook.borrow_mut().take());
+        assert_eq!(tree_bytes(data.path()), before);
+        assert_eq!(h.recovery_status(), pending);
+        if expired.outcome == Outcome::Busy && attempt < 5 {
+            std::thread::yield_now();
+            continue;
+        }
+        assert_eq!(expired.outcome, Outcome::Changed, "{expired:?}");
+        assert!(expired.counters.fence_overruns > 0, "{expired:?}");
+        assert!(expired.counters.fence_max_ns > 25_000_000, "{expired:?}");
+        eprintln!("A5 real fence expiry: {expired:?}");
+        break;
+    }
+    let mut healthy_attempts = 0;
+    let healthy = stable_fixture_report(&data, &h, || {
+        healthy_attempts += 1;
+        if healthy_attempts == 1 {
+            crate::candle_store::collection_gate::test_with_audit_map_locked(|| record(&data, &h, c))
+        } else { record(&data, &h, c) }
+    });
+    assert_eq!((healthy.outcome, healthy.recording), (Outcome::Verified, audit::Recording::NoFinding), "{healthy:?}");
+    assert!(healthy_attempts >= 2 && healthy_attempts <= 5);
+    let proof: crate::candle_provenance::Proof = serde_json::from_slice(&fs::read(
+        crate::candle_provenance::path(data.path().to_str().unwrap(), &input[0].proof_id)).unwrap()).unwrap();
+    let raw = data.path().join(&proof.provider_proofs[0].raw_response_ref);
+    let raw_bytes = fs::read(&raw).unwrap();
+    fs::remove_file(&raw).unwrap();
+    let mut expired_once = false;
+    let unavailable = stable_fixture_report(&data, &h, || {
+        if !expired_once {
+            audit::HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(|stage| {
+                if stage == 5 { std::thread::sleep(Duration::from_millis(35)); }
+            })));
+        }
+        let report = run(&data, &h);
+        audit::HOOK.with(|hook| hook.borrow_mut().take());
+        expired_once |= report.outcome == Outcome::Changed && report.counters.fence_overruns > 0;
+        report
+    });
+    assert!(expired_once);
+    assert_eq!(unavailable.outcome, Outcome::Unavailable, "{unavailable:?}");
+    fs::write(raw, raw_bytes).unwrap();
+    // A genuine input change cannot be normalized into a transient retry.
+    let path = data.path().join(c);
+    let bytes = fs::read(&path).unwrap();
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        stable_fixture_report(&data, &h, || {
+            fs::write(&path, b"changed actual CSV\n").unwrap();
+            crate::candle_store::collection_gate::test_with_audit_map_locked(|| run(&data, &h))
+        })
+    }));
+    assert!(refused.is_err(), "changed fixture must not be retried");
+    fs::write(&path, bytes).unwrap();
+}
+
 #[test]
 fn boot_audit_a1_content_and_normal_writer_fences() {
     let (data, h) = empty_store();
@@ -106,8 +202,10 @@ fn boot_audit_a1_content_and_normal_writer_fences() {
     fs::write(&raw, b"damaged").unwrap();
     assert_eq!(run(&data, &h).outcome, Outcome::Corruption);
     fs::remove_file(&raw).unwrap();
-    assert_eq!(run(&data, &h).outcome, Outcome::Unavailable);
-    assert_eq!(record(&data, &h, c).outcome, Outcome::Unavailable);
+    let unavailable = stable_fixture_report(&data, &h, || run(&data, &h));
+    assert_eq!(unavailable.outcome, Outcome::Unavailable, "{unavailable:?}");
+    let unrecorded = stable_fixture_report(&data, &h, || record(&data, &h, c));
+    assert_eq!(unrecorded.outcome, Outcome::Unavailable, "{unrecorded:?}");
     assert_eq!(h.recovery_status()["pending_count"], 0);
     assert_eq!(crate::candle_csv::read(&data.path().join(c)).unwrap(), input);
     fs::write(&raw, &raw_bytes).unwrap();
@@ -453,7 +551,7 @@ fn boot_audit_b1_sync_failure_global_hold_and_nonfindings() {
     let c = COORDINATE;
     commit(&data, &h, c, &rows(&data, c, DAY)).unwrap();
     let before = tree_bytes(data.path());
-    let healthy = record(&data, &h, c);
+    let healthy = stable_fixture_report(&data, &h, || record(&data, &h, c));
     assert_eq!(
         (healthy.outcome, healthy.recording),
         (Outcome::Verified, Recording::NoFinding)

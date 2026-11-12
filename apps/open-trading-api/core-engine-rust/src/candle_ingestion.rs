@@ -4961,12 +4961,17 @@ mod tests {
             let mut body = RegistrationBody { asset: asset.into(), market: market.into(), symbol: symbol.into(), timeframe: period.into(),
                 required_start_ts: Some(integrity_date_timestamp(start).unwrap()),
                 required_end_ts: Some(integrity_date_timestamp(end).unwrap()) };
+            let expected_dates = (start.to_string(), end.to_string());
             let end = body.validate_required_range(&key).unwrap();
             assert_eq!(end, body.required_end_ts);
             let (id, _) = service.register_required(key.clone(), "user_registration", body.required_start_ts, end).unwrap();
             let reopened = CandleIngestionService::open(root.to_str().unwrap()).unwrap();
             let saved = reopened.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
             assert_eq!((saved.required_start_ts, saved.required_end_ts), (body.required_start_ts, end));
+            if asset == "equity_us" {
+                assert_eq!(crate::candle_ingestion_fetch::equity_request_dates(
+                    &saved, crate::candle_ingestion_fetch::MarketClock::NewYork), expected_dates);
+            }
             body.required_end_ts = end.map(|ts| ts + 1);
             assert!(body.validate_required_range(&key).is_err());
             body.required_end_ts = None;

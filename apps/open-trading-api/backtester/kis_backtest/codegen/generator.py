@@ -122,6 +122,7 @@ CUSTOM_INDICATOR_IDS = {
     "macd_divergence",
     "rsi_divergence",
     "stochastic_divergence",
+    "atr_trailing_stop",
     "adaptive_exit",
     "supercycle_regime",
     "higher_tf_ema",
@@ -1506,7 +1507,8 @@ class CustomFeeModel(FeeModel):
         warmup_days = int(warmup * 1.6) + 14
 
         # 지표값 가져오기 코드 생성
-        indicator_values = self._generate_indicator_values()
+        custom_indicator_updates = self._generate_indicator_values(updates_only=True)
+        indicator_values = self._generate_indicator_values(include_updates=False)
 
         # 캔들스틱값 가져오기 코드 생성
         candlestick_values = self._generate_candlestick_values()
@@ -1602,9 +1604,10 @@ class CustomFeeModel(FeeModel):
                         f'        self.benchmark_symbols["{target}"] = self.AddData(RuntimeBenchmarkData, "{target}", benchmark_properties, self.krx_exchange_hours, {resolution}).Symbol',
                     ])
                 else:
-                    runtime_lines.append(
-                        f'        self.benchmark_symbols["{target}"] = self.AddData(RuntimeBenchmarkData, "{target}", {resolution}).Symbol'
-                    )
+                    runtime_lines.extend([
+                        f'        benchmark_properties = SymbolProperties("{target}", "{account_currency}", 1, {1 / PROFILES[self.config.market]["scale"]}, 1, "{target}")',
+                        f'        self.benchmark_symbols["{target}"] = self.AddData(RuntimeBenchmarkData, "{target}", benchmark_properties, self.krx_exchange_hours, {resolution}).Symbol',
+                    ])
             runtime_benchmark_setup = "\n" + "\n".join(runtime_lines)
 
         subscription_add = f"""            equity_properties = SymbolProperties(symbol_str, "{account_currency}", 1, {1 if PROFILES[self.config.market]["scale"] == 1 else 1 / PROFILES[self.config.market]["scale"]}, 1, symbol_str)
@@ -1812,6 +1815,8 @@ class Algorithm(QCAlgorithm):
                         priority_exit_reason = "PROTECT_TRAIL"
                         self.Liquidate(symbol, tag=priority_exit_reason)
 
+            # Manually driven custom helpers must consume this bar before readiness.
+{custom_indicator_updates}
             # 지표 준비 확인
             if not all(getattr(ind, 'IsReady', True) for alias, ind in self.indicators[symbol].items() if not any(alias == source or alias.startswith(source + '_') for source in {sorted(self._forming_aliases())!r})):
                 continue
@@ -2300,7 +2305,7 @@ class Algorithm(QCAlgorithm):
         # 코드 diff 로 회귀를 잡을 수 없게 된다.
         return sorted(outputs)
     
-    def _generate_indicator_values(self, series_key=None, updates_only=False) -> str:
+    def _generate_indicator_values(self, series_key=None, updates_only=False, include_updates=True) -> str:
         """지표값 가져오기 코드 생성
         
         조건에서 사용되는 모든 지표+output 조합을 생성합니다.
@@ -2314,7 +2319,8 @@ class Algorithm(QCAlgorithm):
                              and self._alias_series.get(ind.alias or ind.id) == series_key]
 
         if custom_indicators:
-            lines.append("            prev_price = self.prev_values[symbol].get('price', price)")
+            # Keep raw custom inputs separate from previous evaluated condition values.
+            lines.append(f"            prev_price = self.prev_values[symbol].get('__custom_price_{series_key}', price)")
 
         for ind in custom_indicators:
             alias = ind.alias or ind.id
@@ -2989,10 +2995,13 @@ class Algorithm(QCAlgorithm):
                 )
 
         if custom_indicators:
+            lines.append(f"            self.prev_values[symbol]['__custom_price_{series_key}'] = price")
             lines.append("")
         
         if updates_only:
             return "\n".join(lines)
+        if not include_updates:
+            lines = []
 
         # 조건에서 사용되는 모든 지표+output 조합 수집
         all_outputs = self._collect_all_indicator_outputs()
@@ -3154,7 +3163,6 @@ class Algorithm(QCAlgorithm):
             custom = self._generate_indicator_values(key, updates_only=True)
             custom = re.sub(r"\bbar\b", "sbar", custom)
             custom = re.sub(r"\bprice\b", "sprice", custom)
-            custom = custom.replace(".get('sprice', sprice)", f".get('__custom_price_{key}', sprice)")
             custom = "\n".join('    ' + line for line in custom.splitlines())
             history_append = self._generate_history_appends(key, " " * 16)
             for alias, output in all_outputs:
@@ -3163,8 +3171,7 @@ class Algorithm(QCAlgorithm):
                     history_append = re.sub(r"(?<=, )" + re.escape(var) + r"(?=\))",
                                             lambda _: self._indicator_value_expr(alias, output), history_append)
             before = "\n".join(prev_lines)
-            body = "\n".join(part for part in [update, pattern_update, custom, history_append,
-                f"                self.prev_values[symbol]['__custom_price_{key}'] = sprice"] if part.strip())
+            body = "\n".join(part for part in [update, pattern_update, custom, history_append] if part.strip())
             blocks.append(f'''
             # --- 계열 {meta["target"]} {meta["timeframe"]} ---
             series_symbol = self.series_symbols[symbol].get("{key}")
@@ -3282,7 +3289,7 @@ class Algorithm(QCAlgorithm):
             entries += [f"{(c.alias or c.id) + '_signal'!r}: self.candlesticks[symbol]['{c.alias or c.id}'].Current.Value if self.candlesticks[symbol]['{c.alias or c.id}'].IsReady else float('nan')" for c in scoped.schema.candlesticks]
             entries += [f"{v!r}: float(bar.{f})" for f, v in ((f.title(), ('price' if f == 'close' else f) + '_' + key) for f in ('close', 'open', 'high', 'low', 'volume'))]
             ready = '\n'.join(f"            if not getattr(self.indicators[symbol].get({a!r}), 'IsReady', True):\n                {scoped._get_indicator_code(a, o, key)[0]} = float('nan')" for a, o in outputs)
-            extract = '\n'.join(part for part in (update, patterns, values, ready, '            current = {' + ', '.join(entries) + '}', "            self.prev_values[symbol]['price'] = price", f"            self.prev_values[symbol]['__custom_price_{key}'] = price") if part.strip())
+            extract = '\n'.join(part for part in (update, patterns, values, ready, '            current = {' + ', '.join(entries) + '}', "            self.prev_values[symbol]['price'] = price") if part.strip())
             init = textwrap.indent(textwrap.dedent(init), ' ' * 12)
             extract = textwrap.indent(textwrap.dedent(extract), ' ' * 16)
             helpers.append(f'''

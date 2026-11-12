@@ -6082,6 +6082,7 @@ mod update_checkpoint_tests {
             )))
             .collect();
         let expected = rows.len();
+        let expected_values = rows.iter().map(|r| r.candle).collect::<Vec<_>>();
         std::fs::write(
             Path::new(&root).join("shared/market-calendar/market-ledger.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -6098,6 +6099,7 @@ mod update_checkpoint_tests {
         assert_daily_suffix_then_empty_prefix(&sent, "20260816", "20260915", "20260818");
         assert_eq!(sent[0]["returned_dates"][0], "20260818");
         assert_eq!(read_candles(&root, "krx", "D", "000001").len(), expected);
+        assert_eq!(read_candles(&root, "krx", "D", "000001"), expected_values);
         drop(sent);
         provider.server.abort();
         let _ = std::fs::remove_dir_all(root);

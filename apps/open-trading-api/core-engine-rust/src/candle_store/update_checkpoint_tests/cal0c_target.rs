@@ -64,12 +64,22 @@ async fn requested_daily_missing_row_reports_incomplete_then_recovers() {
     assert_eq!(p.daily_coverage["krx:D"].misses["000001"], 1);
     assert!(p.execution_settled && p.retry_pending && !p.coverage_complete);
     assert_eq!(p.unresolved_count, 1);
-    assert_eq!(p.coordinates.values().next().unwrap().coverage_state, UpdateCoverageState::MissingTerminal);
+    assert_eq!(p.stopped_because, "settled_with_gaps");
+    assert_eq!(p.summary_alert.as_ref().unwrap().error_class, "unresolved_summary");
+    assert_eq!(p.summary_alert.as_ref().unwrap().count, 1);
+    assert_eq!(p.coverage_counts.get("complete_kis").copied().unwrap_or(0), 0);
+    assert_eq!(p.fallback_counts["kis_failed"], 1);
+    let coordinate = p.coordinates.values().next().unwrap();
+    assert_eq!(coordinate.last_error_class, "provider_empty");
+    assert_eq!(coordinate.coverage_state, UpdateCoverageState::MissingTerminal);
+    assert!(p.failures["krx:000001:D"].last_error.contains("target_date_missing"));
     let (status, observed) = status_and_observed(&root).await;
     assert_eq!(status["coverage_complete"], false);
     assert_eq!(status["daily_coverage"]["krx:D"]["pending"][0], "000001");
     assert_eq!(observed["unresolved_count"], 1);
     assert_eq!(observed["coverage_state"], "reported_incomplete");
+    assert_eq!(status["stopped_because"], "settled_with_gaps");
+    assert_eq!(status["summary_alert"]["error_class"], "unresolved_summary");
     gateway.server.abort();
     let recovered = kis_gateway(vec!["20260903".into(), "20260904".into()]).await;
     let state = fixture_engine_with_gateway(&root, None, &recovered.url);
@@ -78,6 +88,7 @@ async fn requested_daily_missing_row_reports_incomplete_then_recovers() {
         0, now, fixture_timing(), &mut replay).await.unwrap();
     assert!(p.coverage_complete);
     assert_eq!(p.unresolved_count, 0);
+    assert!(p.summary_alert.is_none());
     assert!(p.daily_coverage["krx:D"].pending.is_empty() && p.daily_coverage["krx:D"].misses.is_empty());
     assert_eq!(read_candles(&root, "krx", "D", "000001").last().unwrap(),
         &Candle::new(1788480000, 10., 11., 9., 10., 5.));
@@ -117,6 +128,14 @@ async fn requested_daily_misses_exhaust_at_existing_limit_without_crediting_cove
     assert_eq!(status["daily_coverage"]["krx:D"]["exhausted"][0], "000001");
     assert_eq!(observed["coverage_complete"], false);
     assert_eq!(observed["unresolved_count"], 1);
+    let later = run_update_with_executor(&root, vec!["krx".into()], vec!["D".into()], 0,
+        fixture_now(), fixture_timing(), &mut executor).await.unwrap();
+    assert!(!later.coverage_complete);
+    assert_eq!(later.unresolved_count, 1);
+    assert_eq!(later.daily_coverage["krx:D"].exhausted, BTreeSet::from(["000001".into()]));
+    assert_eq!(later.coverage_counts.get("missing_retryable").copied().unwrap_or(0), 0);
+    assert_eq!(later.coverage_counts["missing_terminal"], 1);
+    assert!(later.summary_alert.is_some());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -234,4 +253,187 @@ fn cal0c_probe_listing_budget_on_production_metadata_copy() {
             listing.is_ok()
         );
     }
+}
+
+#[tokio::test]
+async fn uncover_partial_period_run_never_credits_another_period() {
+    let root = temp_data_root("uncover-period-isolation");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    let mut executor = FixtureExecutor::default();
+    let minute = run_update_with_executor(&root, vec!["krx".into()], vec!["1m".into()], 0,
+        fixture_now(), fixture_timing(), &mut executor).await.unwrap();
+    assert_eq!(executor.calls, ["krx:000001:1m:kis"]);
+    assert!(minute.coverage_complete);
+    assert!(!minute.daily_coverage.contains_key("krx:D"));
+    executor.calls.clear();
+    let daily = run_update_with_executor(&root, vec!["krx".into()], vec!["D".into()], 0,
+        fixture_now(), fixture_timing(), &mut executor).await.unwrap();
+    assert_eq!(executor.calls, ["krx:000001:D:kis"]);
+    assert!(daily.coverage_complete);
+    assert_eq!(daily.daily_coverage["krx:D"].date, "2026-09-04");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn uncover_exhausted_target_actual_recollection_clears_failure_state() {
+    let root = temp_data_root("uncover-exhausted-recollected");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    let mut executor = FixtureExecutor::default();
+    executor.missing_target.insert("krx:000001:D".into());
+    for _ in 0..DAILY_TARGET_MAX_MISSES {
+        run_update_with_executor(&root, vec!["krx".into()], vec!["D".into()], 0,
+            fixture_now(), fixture_timing(), &mut executor).await.unwrap();
+    }
+    let exhausted = current_update_progress(&root);
+    assert_eq!(exhausted.daily_coverage["krx:D"].exhausted, BTreeSet::from(["000001".into()]));
+    assert!(!exhausted.coverage_complete);
+    assert_eq!(exhausted.unresolved_count, 1);
+    use_real_writer_ledger(&root);
+    let received = Candle::new(1788480000, 100., 125., 90., 112., 7.);
+    merge_write(&root, "krx", "D", "000001", &[received]).await.unwrap();
+    executor.missing_target.clear();
+    let recovered = run_update_with_executor(&root, vec!["krx".into()], vec!["D".into()], 0,
+        fixture_now(), fixture_timing(), &mut executor).await.unwrap();
+    assert_eq!(read_candles(&root, "krx", "D", "000001"), [received]);
+    assert!(recovered.coverage_complete);
+    assert_eq!(recovered.unresolved_count, 0);
+    let entry = &recovered.daily_coverage["krx:D"];
+    assert!(entry.pending.is_empty() && entry.misses.is_empty() && entry.exhausted.is_empty());
+    assert!(recovered.summary_alert.is_none());
+    let (status, observed) = status_and_observed(&root).await;
+    assert_eq!(status["coverage_complete"], true);
+    assert_eq!(observed["unresolved_count"], 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn uncover_replay_from_start(root: &str, progress: &mut UpdateProgress) {
+    // A pre-coordinate checkpoint, as after a process interruption. The real
+    // frozen work file remains authoritative; only its unfinished cursor moves.
+    progress.running = true;
+    progress.coordinate_checkpoint = false;
+    progress.done = 0;
+    progress.next_key = "krx:000001:1m".into();
+    progress.coordinates.clear();
+    progress.execution_counts.clear();
+    progress.coverage_counts.clear();
+    progress.fallback_counts.clear();
+    progress.daily_coverage.clear();
+    save_update_progress(root, progress).unwrap();
+}
+
+#[tokio::test]
+async fn uncover_minute_partial_rows_and_midnight_resume_keep_requested_target() {
+    let root = temp_data_root("uncover-minute-replay");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    let mut scripted = FixtureExecutor::default();
+    let mut checkpoint = run_update_with_executor(&root, vec!["krx".into()], vec!["1m".into()], 0,
+        fixture_now(), fixture_timing(), &mut scripted).await.unwrap();
+    let campaign = checkpoint.campaign_id.clone();
+    uncover_replay_from_start(&root, &mut checkpoint);
+    use_real_writer_ledger(&root);
+    let provider = provider(&root, Vec::new()).await;
+    *provider.minute_dates.lock().unwrap() = vec!["20260907".into(), "20260914".into()];
+    let monday = DateTime::parse_from_rfc3339("2026-09-14T07:10:30Z").unwrap().with_timezone(&Utc);
+    let mut replay = Replay(&provider.state, monday);
+    let mut partial = run_update_with_executor(&root, vec!["krx".into()], vec!["1m".into()], 0,
+        monday, fixture_timing(), &mut replay).await.unwrap();
+    assert_eq!(partial.campaign_id, campaign);
+    assert_eq!(partial.daily_targets["krx"].date, "2026-09-04");
+    assert!(!partial.coverage_complete);
+    assert_eq!(partial.daily_coverage["krx:1m"].pending, BTreeSet::from(["000001".into()]));
+    let stored = read_candles(&root, "krx", "1m", "000001");
+    assert_eq!(stored.len(), 4);
+    assert!(stored.iter().all(|c| (c.open,c.high,c.low,c.close,c.volume)==(100.,101.,99.,100.,10.)));
+    let dates = |bars: &[Candle]| bars.iter().map(|c| DateTime::from_timestamp(c.ts,0).unwrap()
+        .with_timezone(&crate::util::kst_offset()).format("%Y%m%d").to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(dates(&stored), BTreeSet::from(["20260907".into(),"20260914".into()]));
+    let sent = provider.requests.lock().unwrap().clone();
+    assert!(!sent.is_empty());
+    assert_eq!(sent.first().unwrap()["to"], "20260914", "{sent:#?}");
+    assert_eq!(sent.last().unwrap()["from"], "20260904", "{sent:#?}");
+    assert!(sent.iter().all(|q| q["period"]=="1m"
+        && q["from"].as_str().unwrap()>="20260904" && q["to"].as_str().unwrap()<="20260914"));
+
+    // When the frozen target finally arrives, a midnight resume retains its
+    // range and stores its actual values rather than crediting the later rows.
+    *provider.minute_dates.lock().unwrap() = vec!["20260904".into(),"20260907".into(),"20260914".into()];
+    uncover_replay_from_start(&root, &mut partial);
+    provider.requests.lock().unwrap().clear();
+    let midnight = DateTime::parse_from_rfc3339("2026-09-14T15:10:00Z").unwrap().with_timezone(&Utc);
+    let mut replay = Replay(&provider.state, midnight);
+    let complete = run_update_with_executor(&root, vec!["krx".into()], vec!["1m".into()], 0,
+        midnight, fixture_timing(), &mut replay).await.unwrap();
+    assert_eq!(complete.campaign_id, campaign);
+    assert_eq!(complete.daily_targets["krx"].date, "2026-09-04");
+    assert!(complete.coverage_complete);
+    let stored = read_candles(&root,"krx","1m","000001");
+    assert_eq!(stored.len(),6);
+    assert_eq!(dates(&stored),BTreeSet::from(["20260904".into(),"20260907".into(),"20260914".into()]));
+    assert!(!dates(&stored).contains("20260903"));
+    let sent = provider.requests.lock().unwrap().clone();
+    assert!(!sent.is_empty());
+    assert_eq!(sent.first().unwrap()["to"], "20260915", "{sent:#?}");
+    assert_eq!(sent.last().unwrap()["from"], "20260904", "{sent:#?}");
+    assert!(sent.iter().all(|q| q["period"]=="1m"
+        && q["from"].as_str().unwrap()>="20260904" && q["to"].as_str().unwrap()<="20260915"));
+
+    provider.requests.lock().unwrap().clear();
+    collect_kis_fixture_at(&provider.state,"krx","000001","1m","2026-09-14",true,None,monday,None).await.unwrap();
+    assert_eq!(provider.requests.lock().unwrap().last().unwrap()["from"],"20260907");
+    provider.server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn uncover_daily_midnight_resume_widens_moving_window_for_frozen_target() {
+    let root = temp_data_root("uncover-daily-window-edge");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    let original = DateTime::parse_from_rfc3339("2026-08-19T12:10:00Z").unwrap().with_timezone(&Utc);
+    let mut scripted = FixtureExecutor::default();
+    let mut checkpoint = run_update_with_executor(&root, vec!["krx".into()], vec!["D".into()], 0,
+        original, fixture_timing(), &mut scripted).await.unwrap();
+    let campaign = checkpoint.campaign_id.clone();
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    let provider = kis_gateway(vec!["20260819".into(), "20260918".into()]).await;
+    let state = fixture_engine_with_gateway(&root, None, &provider.url);
+    for (clock, window_start, expected_end) in [
+        ("2026-09-18T14:50:00Z", "20260819", "20260918"),
+        ("2026-09-18T15:10:00Z", "20260820", "20260919"),
+    ] {
+        checkpoint.running = true;
+        checkpoint.coordinate_checkpoint = false;
+        checkpoint.done = 0;
+        checkpoint.next_key = "krx:000001:D".into();
+        checkpoint.coordinates.clear();
+        checkpoint.execution_counts.clear();
+        checkpoint.coverage_counts.clear();
+        checkpoint.fallback_counts.clear();
+        checkpoint.daily_coverage.clear();
+        save_update_progress(&root, &checkpoint).unwrap();
+        let now = DateTime::parse_from_rfc3339(clock).unwrap().with_timezone(&Utc);
+        assert_eq!(update_window_start_at("D",now), window_start);
+        provider.queries.lock().unwrap().clear();
+        let mut replay = Replay(&state, now);
+        checkpoint = run_update_with_executor(&root,vec!["krx".into()],vec!["D".into()],0,
+            now,fixture_timing(),&mut replay).await.unwrap();
+        assert_eq!(checkpoint.campaign_id,campaign);
+        assert_eq!(checkpoint.target_date,"2026-08-19");
+        assert_eq!(checkpoint.daily_targets["krx"].date,"2026-08-19");
+        assert!(checkpoint.coverage_complete);
+        let queries = provider.queries.lock().unwrap();
+        assert_eq!(queries[0]["from"],"20260819");
+        assert_eq!(queries[0]["to"],expected_end);
+        assert!(queries.iter().all(|q| q["period"]=="D"));
+        drop(queries);
+        let rows=read_candles(&root,"krx","D","000001");
+        let target=rows.iter().find(|c| DateTime::from_timestamp(c.ts,0).unwrap().format("%Y%m%d").to_string()=="20260819").unwrap();
+        assert_eq!((target.open,target.high,target.low,target.close,target.volume),(10.,11.,9.,10.,5.));
+    }
+    provider.server.abort();
+    std::fs::remove_dir_all(root).unwrap();
 }

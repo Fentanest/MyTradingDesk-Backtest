@@ -162,6 +162,7 @@ async def test_common_daily_error_cause_and_finality_are_preserved(tmp_path,mark
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('interval,label,last_date', [
+    ('1d', datetime(2024,5,3), datetime(2024,5,3)),
     ('1w', datetime(2024,5,3), datetime(2024,5,5)),
     ('1mo', datetime(2024,5,31), datetime(2024,5,31)),
     ('1y', datetime(2024,12,31), datetime(2024,12,31)),
@@ -171,6 +172,7 @@ async def test_primary_period_clock_matches_auxiliary_and_emitted_reader(tmp_pat
     from lean_backend.auxiliary import visible_rows
     from kis_backtest.codegen.generator import emit_equity_data_class
     row = Bar(time=label, open=1, high=3, low=1, close=2, volume=99)
+    future = Bar(time=datetime(2027,1,1), open=900, high=999, low=800, close=950, volume=999)
     def authority(request):
         raise AssertionError(f'unexpected transport: {request.method} {request.url}')
     for market, symbol in [('krx', '005930'), ('us', 'AAPL')]:
@@ -178,21 +180,31 @@ async def test_primary_period_clock_matches_auxiliary_and_emitted_reader(tmp_pat
                                      transport=httpx.MockTransport(authority))
         async def fetch_equity(**kwargs):
             assert kwargs['market'] == market and kwargs['execution'] is True
-            return [row]
+            return [row, future]
         store.fetch_equity = fetch_equity
         service = build_test_service(tmp_path / market, gateway=object(), candle_store=store)
         workspace = service._prepare_workspace('period-clock')
         start, end = date(2024,1,1), date(2024,12,31)
-        await service._prepare_equity_daily(workspace, [symbol], start, end, interval, 'prod', market)
-        projected = await visible_rows(store, [row], 'self', interval, interval, start, end, market)
+        warnings = await service._prepare_equity_daily(workspace, [symbol], start, end, interval, 'prod', market)
+        assert warnings == []
+        projected = await visible_rows(store, [row, future], 'self', interval, interval, start, end, market)
         expected = last_date
+        assert len(projected) == 1 and projected[0][0] == row
         assert projected[0][1] == int(expected.replace(tzinfo=UTC).timestamp())
         path = workspace.data_dir / 'equity' / ('krx' if market == 'krx' else 'usa') / 'daily' / f'{symbol.lower()}.csv'
         lines = path.read_text().splitlines()
         assert len(lines) == 1
+        assert '2027' not in lines[0]
         assert [float(value) for value in lines[0].split(',')[1:]] == [1,3,1,2,99]
         class Data(dict):
-            pass
+            # PythonData inherits BaseData.EndTime == Time unless overridden.
+            @property
+            def EndTime(self):
+                return getattr(self, '_end_time', self.Time)
+
+            @EndTime.setter
+            def EndTime(self, value):
+                self._end_time = value
         ns = dict(PythonData=Data, datetime=datetime)
         exec(emit_equity_data_class('Equity', 'krx' if market == 'krx' else 'usa', True), ns)
         emitted = ns['Equity']().Reader(type('Config', (), {'Symbol':symbol})(), lines[0], None, False)
@@ -285,3 +297,99 @@ async def test_one_execution_captures_as_of_once_for_all_minute_reads(tmp_path,m
     request=build_us_daily_request().model_copy(update={'interval':'3m','start_date':'2024-07-01','end_date':'2024-07-01'})
     await service._perform_backtest('one-asof',request)
     assert equity_data.execution_as_of.get() is None
+
+
+@pytest.mark.asyncio
+async def test_us_index_year_midyear_start_keeps_reader_auxiliary_and_runtime_values(tmp_path):
+    """Jan-1 is a synthesized year label; an in-year start retains that year."""
+    import yaml
+    from lean_backend.auxiliary import prepare, visible_rows
+    from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator
+    from kis_backtest.file.loader import StrategyFileLoader
+    root = tmp_path / 'data'
+    path = root / 'candle-store/index/us/M/SPI@SPX.csv'
+    path.parent.mkdir(parents=True)
+    inputs = [
+        (datetime(2023,1,1,tzinfo=UTC), (900,902,899,901,1)),
+        (datetime(2024,1,1,tzinfo=UTC), (10,13,9,12,2)),
+        (datetime(2024,12,1,tzinfo=UTC), (12,18,11,17,3)),
+        (datetime(2025,1,1,tzinfo=UTC), (20,25,19,24,5)),
+        (datetime(2025,12,1,tzinfo=UTC), (24,28,23,27,7)),
+        (datetime(2026,1,1,tzinfo=UTC), (9000,9002,8999,9001,1.5)),
+    ]
+    path.write_text(''.join(f'{int(day.timestamp())},'+','.join(map(str, values))+'\n' for day,values in inputs))
+    def reject(request):
+        raise AssertionError(f'unexpected transport: {request.url}')
+    store = HistoricalCandleStore(root, 'http://unused', transport=httpx.MockTransport(reject))
+    start, end = date(2024,6,1), date(2025,12,31)
+    bars = await store.fetch_index(market='us', symbol='spx', timeframe='1y', start_date=start, end_date=end)
+    expected = [(10,18,9,17,5), (20,28,19,27,12)]
+    values = lambda rows: [(r.open,r.high,r.low,r.close,r.volume) for r in rows]
+    assert [bar.time for bar in bars] == [datetime(2024,1,1),datetime(2025,1,1)]
+    assert values(bars) == expected
+    projected = await visible_rows(store,bars,'spx','1y','1y',start,end,'us')
+    assert values([bar for bar,_ in projected]) == expected
+    assert [datetime.fromtimestamp(ts,UTC) for _,ts in projected] == [
+        datetime(2024,12,31,tzinfo=UTC),datetime(2025,12,31,tzinfo=UTC)]
+    service = build_test_service(tmp_path,gateway=object(),candle_store=store)
+    workspace = service._prepare_workspace('midyear-index')
+    await prepare(store,workspace,['AAPL'],[('spx','1y')],'1y',start,end,equity_market='us')
+    auxiliary = workspace.data_dir/'auxiliary'/LeanCodeGenerator._series_key('spx','1y')/'aapl.csv'
+    assert [list(map(float,line.split(',')[1:])) for line in auxiliary.read_text().splitlines()] == [list(x) for x in expected]
+    # A valid native equity Y input supplies the benchmark's exact C1 clock.
+    stock = root/'candle-store/us/Y/AAPL.csv'
+    stock.parent.mkdir(parents=True)
+    stock.write_text(''.join(f'{int(datetime(year,12,31,tzinfo=UTC).timestamp())},50,60,40,55,1\n' for year in (2024,2025)))
+    await prepare(store,workspace,['AAPL'],[('self','1y')],'1d',start,end,equity_market='us')
+    doc = {'version':'1.2','metadata':{'name':'year scope'},'strategy':{'id':'year_scope',
+        'indicators':[{'id':'beta','alias':'b','params':{'period':2}}],
+        'entry':{'conditions':[{'indicator':'b','operator':'greater_than','value':0,'series_timeframe':'1y'}]}}}
+    schema = StrategyFileLoader.load_schema_with_params(yaml.safe_dump(doc),{})
+    await service._prepare_runtime_benchmark_data(workspace,schema,CodeGenConfig(market='us',interval='1d'),
+                                                  ['AAPL'],start,end)
+    runtime = workspace.data_dir/'index/us/1y/spx.aux.csv'
+    rows = runtime.read_text().splitlines()
+    assert [row.split(',')[0] for row in rows] == ['20241231 00:00:00','20251231 00:00:00']
+    assert [list(map(float,line.split(',')[1:])) for line in rows] == [list(x) for x in expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('market,family,symbol,physical', [
+    ('krx','equity','005930','005930'), ('us','equity','AAPL','AAPL'),
+    ('krx','index','kospi','001'), ('us','index','spx','SPI@SPX'),
+])
+@pytest.mark.parametrize('period,start,end,labels', [
+    ('D',date(2024,6,2),date(2024,6,10),[date(2024,6,1),date(2024,6,3),date(2024,6,11)]),
+    ('W',date(2024,6,5),date(2024,6,16),[date(2024,6,3),date(2024,6,10),date(2024,6,17)]),
+    ('M',date(2024,6,15),date(2024,7,31),[date(2024,6,1),date(2024,7,1),date(2024,8,1)]),
+    ('Y',date(2024,6,1),date(2025,12,31),[date(2024,1,1),date(2025,1,1),date(2026,1,1)]),
+])
+async def test_reader_and_projection_share_native_date_or_us_index_year_selection(
+    tmp_path, market, family, symbol, physical, period, start, end, labels,
+):
+    from lean_backend.auxiliary import visible_rows
+    root = tmp_path/'data'
+    annual_index = (market,family,period) == ('us','index','Y')
+    backing = 'M' if annual_index else period
+    directory = root/'candle-store'
+    if family == 'index':
+        directory /= 'index'
+    path = directory/market/backing/f'{physical}.csv'
+    path.parent.mkdir(parents=True)
+    values = [(10,12,9,11,1),(20,22,19,21,2),(900,902,899,901,99)]
+    path.write_text(''.join(f'{int(datetime.combine(day,datetime.min.time(),UTC).timestamp())},'
+                    +','.join(map(str,ohlcv))+'\n' for day,ohlcv in zip(labels,values)))
+    def reject(request):
+        raise AssertionError(f'unexpected transport: {request.url}')
+    store = HistoricalCandleStore(root,'http://unused',transport=httpx.MockTransport(reject))
+    reader = store.fetch_index if family == 'index' else store.fetch_equity
+    rows = await reader(market=market,symbol=symbol,timeframe=period,start_date=start,end_date=end)
+    # Native WM/Y start labels before start remain the existing date policy.
+    # Synthesized US index Y instead selects the requested year, independent of month/day.
+    expected = values[:2] if annual_index else values[1:2]
+    actual = lambda items: [(row.open,row.high,row.low,row.close,row.volume) for row in items]
+    assert actual(rows) == expected
+    timeframe = {'D':'1d','W':'1w','M':'1mo','Y':'1y'}[period]
+    projected = await visible_rows(store,rows,symbol if family=='index' else 'self',
+                                   timeframe,timeframe,start,end,market)
+    assert actual([row for row,_ in projected]) == expected
