@@ -1,8 +1,8 @@
 """Canonical auxiliary projection. Independent of broker clients and LEAN runtime."""
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, datetime, time
 from zoneinfo import ZoneInfo
 
-from .historical_store import label_in_requested_window
+from .historical_store import label_in_requested_window, period_label_bounds
 
 
 INDEX_MARKETS = dict.fromkeys(('kospi', 'kosdaq', 'kospi200'), 'krx') | dict.fromkeys(('spx', 'comp', 'dji'), 'us')
@@ -15,10 +15,7 @@ def availability(bar, target, timeframe, base_timeframe, equity_market="krx"):
     stamp = int(bar.time.replace(tzinfo=UTC if daily else zone).timestamp())
     if timeframe in ('1w', '1mo', '1y'):
         # C1: a period is visible at its last date's daily clock (no calendar).
-        day = bar.time.date()
-        last = (day + timedelta(days=6 - day.weekday()) if timeframe == '1w' else
-                (date(day.year + (day.month == 12), day.month % 12 + 1, 1) - timedelta(days=1)) if timeframe == '1mo' else
-                date(day.year, 12, 31))
+        _, last = period_label_bounds(bar.time.date(), timeframe)
         if base_timeframe in ('1d', '1w', '1mo', '1y'):
             return int(datetime.combine(last, time.min, UTC).timestamp())
         return int(datetime.combine(last, time(16), zone if overseas else UTC).timestamp())
@@ -37,7 +34,7 @@ async def visible_rows(store, rows, target, timeframe, base_timeframe, start, en
     # Calendar/proof/finality and C1 availability are separate concerns.
     return [(row, availability(row, target, timeframe, base_timeframe, equity_market))
             for row in rows if label_in_requested_window(
-                row.time, start, end, timeframe=timeframe, us_index=INDEX_MARKETS.get(target) == "us")]
+                row.time, start, end, timeframe=timeframe)]
 
 
 async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *, equity_market="krx", equity_reader=None):

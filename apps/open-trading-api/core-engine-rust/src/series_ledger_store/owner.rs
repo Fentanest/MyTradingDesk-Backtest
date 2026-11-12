@@ -474,6 +474,13 @@ impl StoreHandle {
             .expect("projection status")
             .contains_key(coordinate)
     }
+    pub(crate) fn audit_recovery_snapshot(&self) -> Result<(Option<String>, BTreeMap<String, String>)> {
+        let startup = self.startup_write_error.lock()
+            .map_err(|_| StoreError::new(ErrorKind::OwnerMismatch, "startup recovery status poisoned"))?;
+        let pending = self.recovery_pending.lock()
+            .map_err(|_| StoreError::new(ErrorKind::OwnerMismatch, "projection recovery status poisoned"))?;
+        Ok((startup.clone(), pending.clone()))
+    }
     pub(crate) fn recovery_status(&self) -> serde_json::Value {
         let pending = self.recovery_pending.lock().expect("projection status");
         let mut reasons = BTreeMap::<&str, usize>::new();

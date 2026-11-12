@@ -364,7 +364,7 @@ async def test_us_index_year_midyear_start_keeps_reader_auxiliary_and_runtime_va
     ('M',date(2024,6,15),date(2024,7,31),[date(2024,6,1),date(2024,7,1),date(2024,8,1)]),
     ('Y',date(2024,6,1),date(2025,12,31),[date(2024,1,1),date(2025,1,1),date(2026,1,1)]),
 ])
-async def test_reader_and_projection_share_native_date_or_us_index_year_selection(
+async def test_reader_and_projection_share_period_overlap_selection(
     tmp_path, market, family, symbol, physical, period, start, end, labels,
 ):
     from lean_backend.auxiliary import visible_rows
@@ -384,12 +384,31 @@ async def test_reader_and_projection_share_native_date_or_us_index_year_selectio
     store = HistoricalCandleStore(root,'http://unused',transport=httpx.MockTransport(reject))
     reader = store.fetch_index if family == 'index' else store.fetch_equity
     rows = await reader(market=market,symbol=symbol,timeframe=period,start_date=start,end_date=end)
-    # Native WM/Y start labels before start remain the existing date policy.
-    # Synthesized US index Y instead selects the requested year, independent of month/day.
-    expected = values[:2] if annual_index else values[1:2]
+    # R2-1: every W/M/Y label names its whole period, including the start period.
+    # D still excludes the day before start; future periods start after end.
+    expected = values[1:2] if period == "D" else values[:2]
     actual = lambda items: [(row.open,row.high,row.low,row.close,row.volume) for row in items]
     assert actual(rows) == expected
     timeframe = {'D':'1d','W':'1w','M':'1mo','Y':'1y'}[period]
     projected = await visible_rows(store,rows,symbol if family=='index' else 'self',
                                    timeframe,timeframe,start,end,market)
     assert actual([row for row,_ in projected]) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('market,target', [('krx','self'),('us','self'),('krx','kospi'),('us','spx')])
+@pytest.mark.parametrize('timeframe,label,end,available,next_label', [
+    ('1w',datetime(2024,6,3),date(2024,6,5),datetime(2024,6,9),datetime(2024,6,10)),
+    ('1mo',datetime(2024,6,1),date(2024,6,15),datetime(2024,6,30),datetime(2024,7,1)),
+    ('1y',datetime(2024,1,1),date(2024,6,15),datetime(2024,12,31),datetime(2025,1,1)),
+])
+async def test_partial_end_period_keeps_existing_availability_and_excludes_future_period(
+    market,target,timeframe,label,end,available,next_label,
+):
+    from lean_backend.auxiliary import visible_rows
+    current = Bar(time=label,open=10,high=12,low=9,close=11,volume=7)
+    future = Bar(time=next_label,open=900,high=902,low=899,close=901,volume=99)
+    projected = await visible_rows(None,[current,future],target,timeframe,timeframe,label.date(),end,market)
+    assert [bar for bar,_ in projected] == [current]
+    assert datetime.fromtimestamp(projected[0][1],UTC).replace(tzinfo=None) == available
+    assert available.date() > end  # C1 availability remains after the request end.
