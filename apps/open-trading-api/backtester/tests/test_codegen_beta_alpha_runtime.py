@@ -257,7 +257,7 @@ async def test_d2_runtime_benchmark_only_absence_becomes_no_value(tmp_path,marke
     service=build_test_service(tmp_path,gateway=object(),candle_store=store)
     workspace=service._prepare_workspace('d2-'+state)
     primary=workspace.data_dir/('equity/krx/daily/005930.csv' if market=='krx' else 'equity/usa/daily/aapl.csv')
-    primary.parent.mkdir(parents=True)
+    primary.parent.mkdir(parents=True,exist_ok=True)
     primary.write_text('20260101,100,101,99,100,7\n')
     before=primary.read_bytes()
     config=CodeGenConfig(market=market,interval=interval,**({'symbol_markets':{symbol:'KOSPI'}} if market=='krx' else {}))
