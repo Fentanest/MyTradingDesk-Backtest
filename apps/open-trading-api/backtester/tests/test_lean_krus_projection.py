@@ -315,7 +315,7 @@ async def test_us_index_year_midyear_start_keeps_reader_auxiliary_and_runtime_va
         (datetime(2024,12,1,tzinfo=UTC), (12,18,11,17,3)),
         (datetime(2025,1,1,tzinfo=UTC), (20,25,19,24,5)),
         (datetime(2025,12,1,tzinfo=UTC), (24,28,23,27,7)),
-        (datetime(2026,1,1,tzinfo=UTC), (9000,9002,8999,9001,1)),
+        (datetime(2026,1,1,tzinfo=UTC), (9000,9002,8999,9001,1.5)),
     ]
     path.write_text(''.join(f'{int(day.timestamp())},'+','.join(map(str, values))+'\n' for day,values in inputs))
     def reject(request):

@@ -111,15 +111,15 @@ def normalize_timeframe(raw: str) -> str:
     }.get(lowered, lowered)
 
 
-def row_in_requested_window(bar, start_date, end_date, *, timeframe, us_index=False):
+def label_in_requested_window(label, start_date, end_date, *, timeframe, us_index=False):
     """Canonical reader selection: synthesized US index Y labels name a year.
 
     Native D/W/M/Y labels retain the reader's inclusive source-date contract.
     Period availability remains a separate C1 calculation.
     """
     if us_index and normalize_timeframe(timeframe) == 'Y':
-        return start_date.year <= bar.time.year <= end_date.year
-    return start_date <= bar.time.date() <= end_date
+        return start_date.year <= label.year <= end_date.year
+    return start_date <= label.date() <= end_date
 
 
 def map_index_symbol(market: str, raw: str) -> str:
@@ -269,11 +269,11 @@ class HistoricalCandleStore:
                 rows = read_years(self.root / 'index' / 'us' / 'M' / f'{mapped}.csv')
             except ValueError as exc:
                 raise CandleStoreError(str(exc)) from exc
-            bars = (IndexBar(time=datetime.fromtimestamp(r['ts'], UTC).replace(tzinfo=None),
+            return [IndexBar(time=datetime.fromtimestamp(r['ts'], UTC).replace(tzinfo=None),
                              **dict(zip(('open', 'high', 'low', 'close', 'volume'), r['ohlcv'])))
-                    for r in rows)
-            return [bar for bar in bars if row_in_requested_window(
-                bar, start_date, end_date, timeframe=physical, us_index=True)]
+                    for r in rows if label_in_requested_window(
+                        datetime.fromtimestamp(r['ts'], UTC), start_date, end_date,
+                        timeframe=physical, us_index=True)]
         bars = await self._fetch(
             asset="index_kr" if market == "krx" else "index_us",
             market=market,
@@ -390,8 +390,8 @@ class HistoricalCandleStore:
                            if start_date + timedelta(days=n) < bars[0].time.date() or start_date + timedelta(days=n) > bars[-1].time.date()}
             if gap_input is None or not await gap_input.explained(self, market, symbol, timeframe, missing):
                 await self._raise_range(asset, market, symbol, timeframe, start_date, end_date)
-        selected = [bar for bar in bars if row_in_requested_window(
-            bar, start_date, end_date, timeframe=timeframe, us_index=asset == "index_us")]
+        selected = [bar for bar in bars if label_in_requested_window(
+            bar.time, start_date, end_date, timeframe=timeframe, us_index=asset == "index_us")]
         if not selected:
             await self._raise_range(
                 asset, market, symbol, timeframe, start_date, end_date
