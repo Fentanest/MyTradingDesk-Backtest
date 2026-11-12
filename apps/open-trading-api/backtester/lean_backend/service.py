@@ -1363,7 +1363,7 @@ class LeanBacktestService:
                     start_date=start_date,
                     end_date=end_date,
                 )
-            except CandleStoreError as exc:
+            except CandleStoreRangeError as exc:
                 notice(f"비교 지수 {target} 자료 없음: {exc}")
                 stored = []
 
@@ -1415,7 +1415,7 @@ class LeanBacktestService:
                 source = workspace.data_dir / 'auxiliary' / LeanCodeGenerator._series_key(source_target, timeframe) / f'{symbol.lower()}.csv'
             try:
                 asset_lines = source.read_text(encoding="utf-8").splitlines()
-            except OSError:
+            except FileNotFoundError:
                 asset_lines = []
             asset_stamps: set[str] = set()
             for line in asset_lines:

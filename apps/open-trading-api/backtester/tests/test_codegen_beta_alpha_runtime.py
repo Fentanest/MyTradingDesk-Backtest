@@ -210,11 +210,11 @@ async def test_lean_projection_keeps_exact_intersections_and_missing_values_loca
 @pytest.mark.parametrize("available_count", [None, 0, 1])
 async def test_w3c_missing_or_short_benchmark_keeps_only_indicators_unready(tmp_path, available_count):
     from types import SimpleNamespace
-    from lean_backend.historical_store import CandleStoreError
+    from lean_backend.historical_store import CandleStoreRangeError
     class Store:
         async def fetch_index(self, **_):
             if available_count is None:
-                raise CandleStoreError("fixture benchmark absent")
+                raise CandleStoreRangeError("index_kr","krx","001","D",date(2026,1,1),date(2026,1,1))
             return [SimpleNamespace(time=datetime(2026,1,1), open=100., high=101., low=99., close=100., volume=7.)][:available_count]
     service=build_test_service(tmp_path,gateway=object(),candle_store=Store())
     workspace=service._prepare_workspace("missing-benchmark")
@@ -237,3 +237,55 @@ async def test_w3c_missing_or_short_benchmark_keeps_only_indicators_unready(tmp_
         assert (workspace.data_dir/'index/krx/1d/kospi.csv').read_text() == "\n"
         assert any("유효 캔들이 0/" in warning for warning in warnings)
         assert any("같은 시각 유효 종가가 0/" in warning for warning in warnings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('market,interval,symbol,relative', [
+    ('krx','1d','005930','index/krx/D/001.csv'),
+    ('us','1y','AAPL','index/us/M/SPI@SPX.csv'),
+])
+@pytest.mark.parametrize('state',['missing','corrupt','directory'])
+async def test_d2_runtime_benchmark_only_absence_becomes_no_value(tmp_path,market,interval,symbol,relative,state):
+    import httpx
+    from lean_backend.historical_store import CandleStoreDataError
+    store=HistoricalCandleStore(tmp_path/'data','http://offline',transport=httpx.MockTransport(
+        lambda request:httpx.Response(409,json={'status':'not_collected','reason':'offline missing'})))
+    path=store.root/relative
+    path.parent.mkdir(parents=True)
+    if state=='corrupt':path.write_text('broken,row\n')
+    elif state=='directory':path.mkdir()
+    service=build_test_service(tmp_path,gateway=object(),candle_store=store)
+    workspace=service._prepare_workspace('d2-'+state)
+    primary=workspace.data_dir/('equity/krx/daily/005930.csv' if market=='krx' else 'equity/usa/daily/aapl.csv')
+    primary.parent.mkdir(parents=True)
+    primary.write_text('20260101,100,101,99,100,7\n')
+    before=primary.read_bytes()
+    config=CodeGenConfig(market=market,interval=interval,**({'symbol_markets':{symbol:'KOSPI'}} if market=='krx' else {}))
+    warnings=[]
+    operation=service._prepare_runtime_benchmark_data(workspace,StrategyFileLoader.load_schema_with_params(_yaml(),{}),config,
+        [symbol],date(2026,1,1),date(2026,1,1),warnings=warnings)
+    if state=='missing':
+        await operation
+        assert warnings and any('자료 없음' in message for message in warnings)
+        assert all('값 없음으로 실행' in message for message in warnings)
+    else:
+        with pytest.raises(CandleStoreDataError):await operation
+        assert warnings==[]
+    assert primary.read_bytes()==before
+
+
+@pytest.mark.asyncio
+async def test_d2_temporary_primary_read_error_is_not_reported_as_absent(tmp_path):
+    from types import SimpleNamespace
+    class Store:
+        async def fetch_index(self,**kwargs):
+            return [SimpleNamespace(time=datetime(2026,1,1),open=100.,high=101.,low=99.,close=100.,volume=7.)]
+    service=build_test_service(tmp_path,gateway=object(),candle_store=Store())
+    workspace=service._prepare_workspace('d2-primary-io')
+    path=workspace.data_dir/'equity/krx/daily/005930.csv'
+    path.mkdir(parents=True)
+    with pytest.raises(IsADirectoryError):
+        await service._prepare_runtime_benchmark_data(workspace,StrategyFileLoader.load_schema_with_params(_yaml(),{}),
+            CodeGenConfig(market='krx',interval='1d',symbol_markets={'005930':'KOSPI'}),
+            ['005930'],date(2026,1,1),date(2026,1,1))
+    assert path.is_dir()
