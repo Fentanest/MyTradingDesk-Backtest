@@ -1747,6 +1747,13 @@ fn validate_registration_key(key: &IngestionKey) -> Result<()> {
             return Err(anyhow!("unsafe registration component"));
         }
     }
+    if key.asset == "equity_kr" && (!matches!(key.market.as_str(),"krx"|"nxt"|"unified")
+        || key.symbol.len()!=6 || !key.symbol.bytes().all(|b|b.is_ascii_alphanumeric())) {
+        return Err(anyhow!("asset/market/symbol mismatch: KR equity requires a KR venue and six ASCII alphanumeric characters"));
+    }
+    if key.asset == "equity_us" && key.market != "us" {
+        return Err(anyhow!("asset/market/symbol mismatch: US equity requires market us"));
+    }
     if key.asset.starts_with("bond_") && key.timeframe != "D" {
         return Err(anyhow!("bond candles support daily timeframe only"));
     }
@@ -4760,6 +4767,25 @@ async fn fetch_seed(
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    #[test]
+    fn uncover_d5_mismatched_new_registration_preserves_existing_ledger() {
+        let (root,service)=service("uncover-market-symbol");
+        crate::collection_targets::test_admit(&root,&["005930"],&["AAPL"]);
+        let key=|asset:&str,market:&str,symbol:&str|IngestionKey{asset:asset.into(),market:market.into(),symbol:symbol.into(),timeframe:"D".into()};
+        service.register(key("equity_kr","krx","005930"),"user_registration").unwrap();
+        let before=std::fs::read(&service.path).unwrap();
+        let requests=serde_json::to_value(service.snapshot()).unwrap();
+        for input in [key("equity_kr","krx","AAPL"),key("equity_kr","us","005930"),key("equity_us","krx","AAPL")] {
+            assert!(service.register(input,"consumer_store_miss").unwrap_err().to_string().contains("asset/market/symbol mismatch"));
+            assert_eq!(std::fs::read(&service.path).unwrap(),before);
+            assert_eq!(serde_json::to_value(service.snapshot()).unwrap(),requests);
+        }
+        for input in [key("equity_kr","krx","0009K0"),key("equity_kr","nxt","005930"),key("equity_us","us","AAPL"),key("index_kr","krx","001")] {
+            validate_registration_key(&input).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn unit2_worker_liveness_clears_when_unpolled_future_is_dropped() {
         let running=AtomicBool::new(true);
