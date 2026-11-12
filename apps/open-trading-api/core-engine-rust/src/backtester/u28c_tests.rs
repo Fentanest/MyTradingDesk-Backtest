@@ -773,3 +773,20 @@ fn w4c_forming_uses_the_selected_native_or_aggregated_closed_grid() {
         }
     }
 }
+
+
+#[test]
+fn uncover_d1_closed_peer_absence_is_seen_by_preloader_before_runtime() {
+    let f=Fixture::new();let t=at("2026-09-10T13:30:00Z").timestamp();
+    let path="candle-store/us/1m/AAPL.csv";
+    f.bars(path,&[bar(t,110.),bar(t+120,111.)]);
+    let original=std::fs::read(f.0.join(path)).unwrap();
+    let mut plan=c2_fix_forming_plan();let node=plan.nodes.get_mut("gate").unwrap();
+    node.data.insert("candle_reference".into(),json!("last_closed"));
+    for key in ["series_target","left_series_target"] {node.data.insert(key.into(),json!("MSFT"));}
+    for key in ["series_timeframe","left_series_timeframe"] {node.data.insert(key.into(),json!("60m"));}
+    let req=RunRequest{market:"us".into(),session:Some("regular".into()),symbols:vec!["AAPL".into()],start_date:"2026-09-10".into(),end_date:"2026-09-10".into(),interval:"1m".into(),..Default::default()};
+    let failure=build_graph_series(&crate::historical_reader::HistoricalCandleCache::new(),f.root(),&req,&plan,&HashMap::new()).err().expect("closed peer must be reported absent at preload");
+    assert!(failure.contains("historical_data_unavailable"),"{failure}");
+    assert_eq!(std::fs::read(f.0.join(path)).unwrap(),original);
+}

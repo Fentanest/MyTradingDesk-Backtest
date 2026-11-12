@@ -2186,6 +2186,49 @@ use chrono::TimeZone;
 
     }
 
+    #[test]
+    fn uncover_d1_missing_named_indicator_never_uses_primary_prices() {
+        let yaml="metadata:\n  name: missing comparison\nstrategy:\n  id: missing_compare\n  indicators:\n    - id: sma\n      alias: foreign\n      params: {period: 2}\n  entry:\n    conditions:\n      - indicator: foreign\n        operator: greater_than\n        value: 50\n        series_target: kospi\n        series_timeframe: 1d\n";
+        let strategy=crate::parser::parse_yaml_str(yaml).unwrap();
+        let plan=crate::graph_runtime::model::build_plan_from_strategy(&strategy,&BTreeMap::new()).unwrap().unwrap();
+        let primary=closes(&[(10,1000.),(20,2000.)]);
+        let row=WatchBotStockRuntime::default();
+        let signal=evaluate_graph_plan(&plan,&row,&primary).unwrap();
+        assert!(matches!(signal.action,Action::Hold));
+        assert!(signal.reason.contains("kospi@1d") && signal.reason.contains("자료 없음"));
+        let indicator=plan.nodes.values().find(|n|n.kind=="indicator" && n.data.get("indicator_id")==Some(&json!("sma")) && node_series_ref(n,"1d")==RuntimeSeriesRef::new("kospi","1d")).unwrap();
+        assert!(indicator_node_series(indicator,&plan.params,&primary,None).unwrap().1.iter().all(|v|v.is_nan()));
+        let mut context=RuntimeSeriesContext{base_timeframe:"1d".into(),..Default::default()};
+        context.series.insert(RuntimeSeriesRef::new("kospi","1d"),closes(&[(10,10.),(20,20.)]));
+        assert!(matches!(evaluate_graph_plan_with_context(&plan,&row,&primary,Some(&context),&BTreeMap::new()).unwrap().action,Action::Hold));
+        context.series.insert(RuntimeSeriesRef::new("kospi","1d"),closes(&[(10,100.),(20,200.)]));
+        assert!(matches!(evaluate_graph_plan_with_context(&plan,&row,&primary,Some(&context),&BTreeMap::new()).unwrap().action,Action::Buy));
+    }
+
+    #[test]
+    fn uncover_d1_missing_price_operand_and_wrong_self_timeframe_are_unavailable() {
+        let mut plan=sample_plan();
+        plan.nodes.get_mut("gate").unwrap().data=serde_json::from_value(json!({
+            "mode":"condition","left_type":"price","left_price_field":"close",
+            "left_series_target":"kospi","left_series_timeframe":"1d",
+            "operator":"greater_than","right_type":"value","right_value":50
+        })).unwrap();
+        let primary=closes(&[(10,1000.),(20,2000.)]);
+        let row=WatchBotStockRuntime::default();
+        let result=evaluate_graph_plan(&plan,&row,&primary).unwrap();
+        assert!(matches!(result.action,Action::Hold));
+        assert!(result.reason.contains("kospi@1d"));
+        let mut context=RuntimeSeriesContext{base_timeframe:"1m".into(),..Default::default()};
+        let node=plan.nodes.get_mut("gate").unwrap();
+        node.data.insert("left_series_target".into(),json!("self"));
+        assert!(matches!(evaluate_graph_plan_with_context(&plan,&row,&primary,Some(&context),&BTreeMap::new()).unwrap().action,Action::Hold));
+        plan.nodes.get_mut("gate").unwrap().data.insert("left_series_timeframe".into(),json!("context"));
+        assert!(matches!(evaluate_graph_plan_with_context(&plan,&row,&primary,Some(&context),&BTreeMap::new()).unwrap().action,Action::Buy));
+        context.series.insert(RuntimeSeriesRef::new("self","1d"),closes(&[(10,1.),(20,2.)]));
+        plan.nodes.get_mut("gate").unwrap().data.insert("left_series_timeframe".into(),json!("1d"));
+        assert!(matches!(evaluate_graph_plan_with_context(&plan,&row,&primary,Some(&context),&BTreeMap::new()).unwrap().action,Action::Hold));
+    }
+
 }
 
 #[path = "momentum_tests.rs"]
