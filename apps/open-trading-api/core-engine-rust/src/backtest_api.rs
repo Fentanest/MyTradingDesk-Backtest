@@ -1324,6 +1324,25 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn uncover_d2_optional_index_prefetch_distinguishes_missing_and_broken_sources() {
+        for (target,timeframe) in [("kospi","1d"),("spx","1y")] {
+            let root=std::env::temp_dir().join(format!("uncover-d2-index-{}",crate::candle_wal::tx_id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let state=std::sync::Arc::new(crate::series_fetch::tests::n7f_test_state(&root,"http://127.0.0.1:1"));
+            let spec=crate::series_fetch::index_target_spec(target).unwrap();
+            assert!(super::load_optional_backtest_index_series(&state,spec,target,timeframe).await.unwrap().is_empty());
+            let source_tf=if target=="spx" {"1mo"}else{timeframe};
+            let path=crate::benchmark_store::csv_path(root.to_str().unwrap(),spec.market,source_tf,target).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path,"broken,row\n").unwrap();
+            let failure=super::load_optional_backtest_index_series(&state,spec,target,timeframe).await.unwrap_err();
+            assert!(failure.contains("invalid candle-store"),"{failure}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(),"broken,row\n");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn krus_external_index_loader_keeps_received_rows_and_actual_errors() {
         for (target, timeframe) in [("kospi", "1d"), ("spx", "1d"), ("kospi", "1w"), ("spx", "1w")] {
             let root = std::env::temp_dir().join(format!("krus-index-api-{}", crate::candle_wal::tx_id()));

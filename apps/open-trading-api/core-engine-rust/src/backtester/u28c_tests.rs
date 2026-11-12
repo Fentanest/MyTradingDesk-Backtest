@@ -790,3 +790,26 @@ fn uncover_d1_closed_peer_absence_is_seen_by_preloader_before_runtime() {
     assert!(failure.contains("historical_data_unavailable"),"{failure}");
     assert_eq!(std::fs::read(f.0.join(path)).unwrap(),original);
 }
+
+
+#[test]
+fn uncover_d2_forming_final_and_lower_read_errors_are_not_empty_inputs() {
+    for damaged in ["60m","1m"] {
+        let f=Fixture::new();let t=at("2026-09-10T13:30:00Z").timestamp();
+        f.bars("candle-store/us/1m/AAPL.csv",&[bar(t,110.),bar(t+120,111.)]);
+        f.bars("candle-store/us/60m/MSFT.csv",&[bar(t,100.)]);
+        f.bars("candle-store/us/1m/MSFT.csv",&[bar(t,90.),bar(t+120,150.)]);
+        let mut plan=c2_fix_forming_plan();let node=plan.nodes.get_mut("gate").unwrap();
+        for key in ["series_target","left_series_target"] {node.data.insert(key.into(),json!("MSFT"));}
+        for key in ["series_timeframe","left_series_timeframe"] {node.data.insert(key.into(),json!("60m"));}
+        let req=RunRequest{market:"us".into(),session:Some("regular".into()),symbols:vec!["AAPL".into()],
+            start_date:"2026-09-10".into(),end_date:"2026-09-10".into(),interval:"1m".into(),..Default::default()};
+        let read=|| build_graph_series(&crate::historical_reader::HistoricalCandleCache::new(),f.root(),&req,&plan,&HashMap::new());
+        let normal=read().unwrap();
+        assert_eq!(normal.context_by_symbol["AAPL"].forming[&RuntimeSeriesRef::new("MSFT","60m")].len(),2);
+        let path=format!("candle-store/us/{damaged}/MSFT.csv");f.write(&path,"broken,row\n");
+        let failure=read().err().expect("read error cannot become an empty forming series");
+        assert!(failure.contains("invalid candle-store"),"{failure}");
+        assert_eq!(std::fs::read_to_string(f.0.join(path)).unwrap(),"broken,row\n");
+    }
+}
