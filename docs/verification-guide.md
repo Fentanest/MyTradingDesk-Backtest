@@ -26,6 +26,12 @@
 
 공동 전략 문안과 manifest는 두 저장소의 같은 바이트를 확인하고 `tests/architecture/strategy_manifest_contracts.py`로 파일 목록·해시를 검사한다. `scripts/sync-strategy-schema.py --check`는 전략 schema와 US 세션 계약의 생성 사본을 검사하며 semantics/manifest 생성기가 아니다. 달력 원장·row-proof가 없다는 이유로 정상 봉 실행을 거절하는 옛 기대값은 현행 인수 근거로 사용하지 않는다. 실제 수치 손상·자료 없음·실패와 미실행은 구분한다. W4 표시·I1/I2 격리 인수는 별도 후속이며 문서 검사 통과를 대신 사용할 수 없다.
 
+## BT-UNCOVER 최종 후보 필수 검사
+
+BT-UNCOVER 후보는 `bash scripts/verify-bt-uncover-final.sh`를 필수로 실행한다. 이 진입점은 기본 Python 패키지 전체(기간 라벨·helper 순서·구독 속성·첫 준비 봉 교차 회귀 포함)와 `RUN_REAL_LEAN_DEFAULTS=1`의 실제 LEAN 수치 probe를 함께 실행한다. 두 단계의 JUnit에서 양수 선택·실패0·skip0과 실제 LEAN 수치 산출물 존재를 확인하며 `/tmp/bt-uncover-final.*`에 남긴다. probe는 설치된 이미지와 합성 자료만 사용하고 네트워크는 차단한다. 이미지를 자동으로 받거나 공용 서비스를 시작하지 않는다.
+
+기본 Python은 worktree의 `.venv-tests/bin/python`이며 다른 검수 환경에서는 `BT_UNCOVER_TEST_PYTHON`으로 지정한다. 실행 로그·입력 해시와 최종 후보 SHA에 두 단계 결과를 연결해 제출한다. 아래 최종 통합 검사도 해당 단계에서 수행한다.
+
 ## 최종 통합 후보 검증·통합 대상 반영 전
 
 ```bash
