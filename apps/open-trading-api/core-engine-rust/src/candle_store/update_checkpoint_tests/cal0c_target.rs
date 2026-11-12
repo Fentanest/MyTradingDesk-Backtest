@@ -458,36 +458,89 @@ fn uncover_c_legacy_checkpoint_without_daily_targets_preserves_both_buckets() {
     }
 }
 
+// C480~487: coordinator choice A retires calendar catch-up-only pending filters.
+// Fresh requests re-read successful symbols too, so forming bars can refresh.
 #[tokio::test]
-async fn uncover_c_provider_failure_retries_pending_then_new_requested_scope() {
-    let root=temp_data_root("uncover-c-provider-retry");
+async fn uncover_c_provider_failure_then_fresh_scope_preserves_and_refreshes_actual_rows() {
+    struct Received<'a> { root: &'a str, fail: bool, changed: bool, calls: Vec<String> }
+    impl UpdateExecutor for Received<'_> {
+        fn execute<'a>(&'a mut self, task: &'a UpdateTask, provider: UpdateProvider, _: &'a str)
+            -> Pin<Box<dyn Future<Output=std::result::Result<UpdateProviderSuccess,UpdateAttemptError>>+Send+'a>> {
+            assert_eq!(provider,UpdateProvider::Kis);
+            self.calls.push(format!("{}:{}",task.key,provider.as_str()));
+            Box::pin(async move {
+                if self.fail && task.code=="000001" {
+                    return Err(fixture_error(UpdateErrorKind::Deterministic,"nonpositive_price","rejected"));
+                }
+                let close=if task.code=="000001" {20.} else if self.changed {30.} else {10.};
+                let row=Candle::new(1788480000,close,close+1.,close-1.,close,5.);
+                let count=merge_write(self.root,&task.venue,&task.period,&task.code,&[row]).await
+                    .map_err(|e|classify_attempt_error(provider,e))?;
+                Ok(UpdateProviderSuccess::Complete{rows:count,proof_ids:vec![]})
+            })
+        }
+    }
+    let root=temp_data_root("uncover-c-provider-retry-values");
     let _owner=crate::series_ledger_store::test_owner(&root);
     write_master(&root,&["000001","000002"]);
-    let mut executor=FixtureExecutor::default();
-    for _ in 0..2 {
-        executor.push("krx:000001:D",UpdateProvider::Kis,
-            Err(fixture_error(UpdateErrorKind::Deterministic,"nonpositive_price","rejected")));
-    }
+    use_real_writer_ledger(&root);
+    let history=Candle::new(1788393600,8.,9.,7.,8.,2.);
+    let old=Candle::new(1788480000,10.,11.,9.,10.,5.);
+    for code in ["000001","000002"] {merge_write(&root,"krx","D",code,&[history]).await.unwrap();}
+    merge_write(&root,"krx","D","000002",&[old]).await.unwrap();
+    let saved2=std::fs::read(csv_path(&root,"krx","D","000002")).unwrap();
+    let mut executor=Received{root:&root,fail:true,changed:false,calls:vec![]};
     let first=run_update_with_executor(&root,vec!["krx".into()],vec!["D".into()],0,
         fixture_now(),fixture_timing(),&mut executor).await.unwrap();
+    assert_eq!(executor.calls,["krx:000001:D:kis","krx:000001:D:kis","krx:000002:D:kis"]);
     assert!(first.retry_pending && !first.coverage_complete);
     assert_eq!(first.daily_coverage["krx:D"].pending,BTreeSet::from(["000001".into()]));
-    executor.calls.clear();
+    assert_eq!(first.coverage_counts["complete_kis"],1);
+    assert_eq!((first.total,first.done,first.errors,first.unresolved_count),(2,2,1,1));
+    assert_eq!(first.denominator.as_ref().unwrap().coordinates_count,2);
+    assert_eq!(read_candles(&root,"krx","D","000001"),[history]);
+    assert_eq!(std::fs::read(csv_path(&root,"krx","D","000002")).unwrap(),saved2);
+
+    executor.fail=false;executor.calls.clear();
     let second=run_update_with_executor(&root,vec!["krx".into()],vec!["D".into()],0,
         fixture_now(),fixture_timing(),&mut executor).await.unwrap();
-    assert_eq!(executor.calls,["krx:000001:D:kis"]);
+    // Full requested scope, not the retired calendar catch-up pending-only scope.
+    assert_eq!(executor.calls,["krx:000001:D:kis","krx:000002:D:kis"]);
     assert_eq!(second.periods,["D"]);
-    assert_eq!(second.daily_targets["krx"].date,"2026-09-04");
-    assert_eq!(second.denominator.as_ref().unwrap().coordinates_count,1);
-    assert!(second.daily_coverage["krx:D"].pending.is_empty());
+    assert_eq!(second.denominator.as_ref().unwrap().coordinates_count,2);
+    assert_eq!((second.total,second.done,second.errors,second.unresolved_count),(2,2,0,0));
+    assert_eq!(second.coverage_counts["complete_kis"],2);
     assert!(second.coverage_complete && !second.retry_pending);
-    write_master(&root,&["000001","000002","000003"]);
+    assert!(second.daily_coverage["krx:D"].pending.is_empty());
+    assert!(second.failures.is_empty() && second.summary_alert.is_none());
+    let recovered=Candle::new(1788480000,20.,21.,19.,20.,5.);
+    assert_eq!(read_candles(&root,"krx","D","000001"),[history,recovered]);
+    assert_eq!(std::fs::read(csv_path(&root,"krx","D","000002")).unwrap(),saved2);
+
+    let saved1=std::fs::read(csv_path(&root,"krx","D","000001")).unwrap();
+    executor.changed=true;executor.calls.clear();
+    let refreshed=run_update_with_executor(&root,vec!["krx".into()],vec!["D".into()],0,
+        fixture_now(),fixture_timing(),&mut executor).await.unwrap();
+    assert_eq!(executor.calls,["krx:000001:D:kis","krx:000002:D:kis"]);
+    assert_eq!(read_candles(&root,"krx","D","000002"),
+        [history,Candle::new(1788480000,30.,31.,29.,30.,5.)]);
+    assert_eq!(std::fs::read(csv_path(&root,"krx","D","000001")).unwrap(),saved1);
+    assert_eq!((refreshed.total,refreshed.done,refreshed.errors),(2,2,0));
+    assert!(refreshed.coverage_complete);
+    // write_master seeds a planning-only ledger too; a live catalog update must
+    // keep the real writer's existing ledger, CSVs and provider history intact.
+    let mut symbols=load_symbols(&root);
+    symbols.push(Symbol{code:"000003".into(),name:"fixture-000003".into(),market:"KOSPI".into()});
+    std::fs::write(Path::new(&root).join("shared/catalog/kr/symbols.json"),serde_json::to_vec(&symbols).unwrap()).unwrap();
     executor.calls.clear();
-    let third=run_update_with_executor(&root,vec!["krx".into()],vec!["D".into()],0,
-        fixture_now()+chrono::Duration::days(1),fixture_timing(),&mut executor).await.unwrap();
+    let expanded=run_update_with_executor(&root,vec!["krx".into()],vec!["D".into()],0,
+        fixture_now(),fixture_timing(),&mut executor).await.unwrap();
     assert_eq!(executor.calls,["krx:000001:D:kis","krx:000002:D:kis","krx:000003:D:kis"]);
-    assert_eq!(third.daily_targets["krx"].date,"2026-09-05");
-    assert_eq!(third.denominator.as_ref().unwrap().coordinates_count,3);
-    assert!(third.coverage_complete);
+    assert_eq!(expanded.denominator.as_ref().unwrap().coordinates_count,3);
+    assert_eq!((expanded.total,expanded.done,expanded.errors),(3,3,0));
+    assert_eq!(expanded.coverage_counts["complete_kis"],3);
+    assert_eq!(read_candles(&root,"krx","D","000003"),[Candle::new(1788480000,30.,31.,29.,30.,5.)]);
+    assert!(expanded.coverage_complete);
+    println!("C fresh-request calls: initial failed A=2/B=1; retry A=1/B=1 (old catch-up A=1/B=0); refresh A=1/B=1; expanded A/B/C=1 each");
     std::fs::remove_dir_all(root).unwrap();
 }
