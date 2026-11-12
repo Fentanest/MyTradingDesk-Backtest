@@ -1038,12 +1038,24 @@ mod tests {
     fn legacy_records_keep_order_without_blocking_other_keys() {
         let root = root("legacy-order");
         let queue = WeekendPeriodQueue::open(root.to_str().unwrap()).unwrap();
-        let first = item("AAPL","W",100);
+        let mut first = item("005930","W",100);
+        first.key.market = "kr".into();
+        first.key.venue = "krx".into();
         let second = item("MSFT","M",101);
         queue.enqueue(first.clone()).unwrap();
         queue.enqueue(second.clone()).unwrap();
+        let before = queue.snapshot();
+        let manifest = root.join("candle-store/_weekend-period-queue.json");
+        let manifest_bytes = std::fs::read(&manifest).unwrap();
         assert!(admit_existing_at(root.to_str().unwrap(),&second.key,
             WeekendTransportCapability::default(),1).unwrap().is_none());
+        assert!(admit_existing_at(root.to_str().unwrap(),&first.key,
+            WeekendTransportCapability::default(),1).unwrap().is_none());
+        assert_eq!(queue.snapshot(),before);
+        assert_eq!(std::fs::read(&manifest).unwrap(),manifest_bytes);
+        let reopened = WeekendPeriodQueue::open(root.to_str().unwrap()).unwrap();
+        assert_eq!(reopened.snapshot(),before);
+        assert_eq!(std::fs::read(&manifest).unwrap(),manifest_bytes);
         assert_eq!(queue.snapshot()[0].key,first.key);
         queue.complete_at(&first.key,102).unwrap();
         assert_eq!(queue.snapshot()[0].state,PeriodQueueState::Completed);

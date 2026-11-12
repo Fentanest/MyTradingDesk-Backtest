@@ -398,6 +398,7 @@ async fn uncover_daily_midnight_resume_widens_moving_window_for_frozen_target() 
         original, fixture_timing(), &mut scripted).await.unwrap();
     let campaign = checkpoint.campaign_id.clone();
     use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
     let provider = kis_gateway(vec!["20260819".into(), "20260918".into()]).await;
     let state = fixture_engine_with_gateway(&root, None, &provider.url);
     for (clock, window_start, expected_end) in [
