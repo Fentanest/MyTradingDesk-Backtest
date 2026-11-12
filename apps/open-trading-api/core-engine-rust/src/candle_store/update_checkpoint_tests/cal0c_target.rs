@@ -386,3 +386,53 @@ async fn uncover_minute_partial_rows_and_midnight_resume_keep_requested_target()
     provider.server.abort();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn uncover_daily_midnight_resume_widens_moving_window_for_frozen_target() {
+    let root = temp_data_root("uncover-daily-window-edge");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    let original = DateTime::parse_from_rfc3339("2026-08-19T12:10:00Z").unwrap().with_timezone(&Utc);
+    let mut scripted = FixtureExecutor::default();
+    let mut checkpoint = run_update_with_executor(&root, vec!["krx".into()], vec!["D".into()], 0,
+        original, fixture_timing(), &mut scripted).await.unwrap();
+    let campaign = checkpoint.campaign_id.clone();
+    use_real_writer_ledger(&root);
+    let provider = kis_gateway(vec!["20260819".into(), "20260918".into()]).await;
+    let state = fixture_engine_with_gateway(&root, None, &provider.url);
+    for (clock, window_start, expected_end) in [
+        ("2026-09-18T14:50:00Z", "20260819", "20260918"),
+        ("2026-09-18T15:10:00Z", "20260820", "20260919"),
+    ] {
+        checkpoint.running = true;
+        checkpoint.coordinate_checkpoint = false;
+        checkpoint.done = 0;
+        checkpoint.next_key = "krx:000001:D".into();
+        checkpoint.coordinates.clear();
+        checkpoint.execution_counts.clear();
+        checkpoint.coverage_counts.clear();
+        checkpoint.fallback_counts.clear();
+        checkpoint.daily_coverage.clear();
+        save_update_progress(&root, &checkpoint).unwrap();
+        let now = DateTime::parse_from_rfc3339(clock).unwrap().with_timezone(&Utc);
+        assert_eq!(update_window_start_at("D",now), window_start);
+        provider.queries.lock().unwrap().clear();
+        let mut replay = Replay(&state, now);
+        checkpoint = run_update_with_executor(&root,vec!["krx".into()],vec!["D".into()],0,
+            now,fixture_timing(),&mut replay).await.unwrap();
+        assert_eq!(checkpoint.campaign_id,campaign);
+        assert_eq!(checkpoint.target_date,"2026-08-19");
+        assert_eq!(checkpoint.daily_targets["krx"].date,"2026-08-19");
+        assert!(checkpoint.coverage_complete);
+        let queries = provider.queries.lock().unwrap();
+        assert_eq!(queries[0]["from"],"20260819");
+        assert_eq!(queries[0]["to"],expected_end);
+        assert!(queries.iter().all(|q| q["period"]=="D"));
+        drop(queries);
+        let rows=read_candles(&root,"krx","D","000001");
+        let target=rows.iter().find(|c| DateTime::from_timestamp(c.ts,0).unwrap().format("%Y%m%d").to_string()=="20260819").unwrap();
+        assert_eq!((target.open,target.high,target.low,target.close,target.volume),(10.,11.,9.,10.,5.));
+    }
+    provider.server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
