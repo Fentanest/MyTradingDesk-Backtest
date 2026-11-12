@@ -482,6 +482,13 @@ fn classify(error: &anyhow::Error, scope: bool) -> Outcome {
     }
 }
 
+pub(crate) fn transient_error(error: &anyhow::Error) -> Option<Outcome> {
+    match classify(error, true) {
+        outcome @ (Outcome::Busy | Outcome::Changed) => Some(outcome),
+        _ => None,
+    }
+}
+
 fn prepare(
     h: &Arc<StoreHandle>,
     coordinate: &str,

@@ -19,6 +19,7 @@ RUN_REAL_LEAN_DEFAULTS=1 R_TEST_LEAN_DEFAULT_OUTPUT="$task_artifacts/lean-defaul
   --junitxml="$task_artifacts/lean.xml"
 "$task_python" - "$task_artifacts" <<'PY'
 import json
+import math
 from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
@@ -31,7 +32,30 @@ for stage in ('python', 'lean'):
     assert all(case.find('skipped') is None for case in cases), f'{stage}: required tests skipped'
     counts[stage] = len(cases)
 assert counts['lean'] == 1
-assert (root / 'lean-defaults.json').is_file(), 'actual LEAN numeric evidence missing'
+evidence_path = root / 'lean-defaults.json'
+assert evidence_path.is_file(), 'actual LEAN numeric evidence missing'
+evidence = json.loads(evidence_path.read_text())
+expected = json.loads(Path('apps/open-trading-api/backtester/tests/fixtures/indicator_defaults.json').read_text())
+assert len(expected) == len(evidence['pairs']) == 26, 'default pair count'
+assert set(evidence['pairs']) == set(expected), 'default indicator set'
+assert evidence['exit_code'] == 0 and evidence['seen'] == 780, 'actual LEAN input/result incomplete'
+def finite_pair(left, right):
+    if isinstance(left, dict) or isinstance(right, dict):
+        assert isinstance(left, dict) and isinstance(right, dict) and set(left) == set(right), 'numeric output shape'
+        return sum(finite_pair(left[key], right[key]) for key in left)
+    assert isinstance(left, (int, float)) and not isinstance(left, bool), 'non-numeric default'
+    assert isinstance(right, (int, float)) and not isinstance(right, bool), 'non-numeric explicit'
+    assert math.isfinite(left) and math.isfinite(right), 'non-finite output'
+    assert abs(left-right) <= 1e-12, 'default/explicit numeric mismatch'
+    return 1
+observed = {}
+for indicator, pair in evidence['pairs'].items():
+    assert isinstance(pair, list) and len(pair) == 2, 'numeric pair shape'
+    observed[indicator] = finite_pair(*pair)
+    assert observed[indicator] > 0, 'empty numeric output'
+assert observed == evidence['finite_fields'], 'finite field metadata mismatch'
+assert sum(observed.values()) == 38, 'finite field count'
+
 (root / 'required-tests.json').write_text(json.dumps(counts, indent=2) + '\n')
 print(f"BT_UNCOVER_FINAL: {sum(counts.values())} passed across 2 required stages; skipped=0; {counts}")
 PY

@@ -111,15 +111,23 @@ def normalize_timeframe(raw: str) -> str:
     }.get(lowered, lowered)
 
 
-def label_in_requested_window(label, start_date, end_date, *, timeframe, us_index=False):
-    """Canonical reader selection: synthesized US index Y labels name a year.
+def period_label_bounds(label, timeframe):
+    """Calendar period named by a native/synthesized label; no completeness test."""
+    period = normalize_timeframe(timeframe)
+    if period == 'W':
+        first = label - timedelta(days=label.weekday())
+        return first, first + timedelta(days=6)
+    if period == 'M':
+        return label.replace(day=1), label.replace(day=monthrange(label.year, label.month)[1])
+    if period == 'Y':
+        return date(label.year,1,1), date(label.year,12,31)
+    return label, label
 
-    Native D/W/M/Y labels retain the reader's inclusive source-date contract.
-    Period availability remains a separate C1 calculation.
-    """
-    if us_index and normalize_timeframe(timeframe) == 'Y':
-        return start_date.year <= label.year <= end_date.year
-    return start_date <= label.date() <= end_date
+
+def label_in_requested_window(label, start_date, end_date, *, timeframe):
+    """Include W/M/Y periods overlapping the request; D retains date bounds."""
+    first, last = period_label_bounds(label.date(), timeframe)
+    return first <= end_date and last >= start_date
 
 
 def map_index_symbol(market: str, raw: str) -> str:
@@ -273,7 +281,7 @@ class HistoricalCandleStore:
                              **dict(zip(('open', 'high', 'low', 'close', 'volume'), r['ohlcv'])))
                     for r in rows if label_in_requested_window(
                         datetime.fromtimestamp(r['ts'], UTC), start_date, end_date,
-                        timeframe=physical, us_index=True)]
+                        timeframe=physical)]
         bars = await self._fetch(
             asset="index_kr" if market == "krx" else "index_us",
             market=market,
@@ -391,7 +399,7 @@ class HistoricalCandleStore:
             if gap_input is None or not await gap_input.explained(self, market, symbol, timeframe, missing):
                 await self._raise_range(asset, market, symbol, timeframe, start_date, end_date)
         selected = [bar for bar in bars if label_in_requested_window(
-            bar.time, start_date, end_date, timeframe=timeframe, us_index=asset == "index_us")]
+            bar.time, start_date, end_date, timeframe=timeframe)]
         if not selected:
             await self._raise_range(
                 asset, market, symbol, timeframe, start_date, end_date

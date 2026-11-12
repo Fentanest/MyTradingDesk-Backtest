@@ -272,6 +272,7 @@ struct Hashed {
     identity: Identity,
     sha256: String,
     bytes: u64,
+    stamp: authority::EvidenceStamp,
 }
 fn hashed(mut file: File) -> Result<Hashed> {
     let before = authority::evidence_stamp(&file)?;
@@ -297,6 +298,7 @@ fn hashed(mut file: File) -> Result<Hashed> {
         },
         sha256: hex::encode(hash.finalize()),
         bytes,
+        stamp: before,
     })
 }
 fn read_json<T: for<'de> Deserialize<'de>>(
@@ -351,6 +353,8 @@ pub(crate) struct OfflineRelease {
     h: Arc<StoreHandle>,
     manifest: Manifest,
     pause: Hashed,
+    manifest_file: String,
+    manifest_sha: String,
     case: Dir,
     _memory: owner::Ticket,
     _lease: owner::SharedLease,
@@ -423,6 +427,10 @@ impl OfflineRelease {
         )
     }
     fn transaction(&self) -> Result<candle_audit::ReleaseBinding> {
+        let inputs = RetryInputs::capture(self)?;
+        retry_read_only(self, &inputs, |_| { self.check_controls()?; self.transaction_once() }, |_,_,_,_| Ok(()))
+    }
+    fn transaction_once(&self) -> Result<candle_audit::ReleaseBinding> {
         let b = candle_audit::release_binding(self)?;
         for path in &b.preservation_paths {
             self.preserved(path)?;
@@ -437,6 +445,102 @@ impl OfflineRelease {
         Ok(b)
     }
 }
+const VERIFICATION_ATTEMPTS: usize = 5;
+#[derive(Debug)]
+struct TemporaryVerification { attempts: usize, outcome: candle_audit::Outcome, detail: String }
+impl std::fmt::Display for TemporaryVerification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "일시적 감사 자원 부족({:?}, {}회): 입력을 보존한 채 다시 실행하십시오: {}",
+            self.outcome, self.attempts, self.detail)
+    }
+}
+impl std::error::Error for TemporaryVerification {}
+#[derive(Debug)]
+struct TransientAudit(candle_audit::Report);
+impl std::fmt::Display for TransientAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "audit {:?}: {:?}", self.0.outcome, self.0.detail)
+    }
+}
+impl std::error::Error for TransientAudit {}
+
+// Only manifest-declared inputs are hashed; never walk the operational tree.
+struct RetryInputs {
+    originals: Vec<(String, Option<Hashed>)>,
+    approved: Vec<(String, Hashed)>,
+    recovery: (Option<String>, BTreeMap<String, String>),
+    _memory: owner::Ticket,
+}
+impl RetryInputs {
+    fn capture(cap: &OfflineRelease) -> Result<Self> {
+        let mut memory = cap.h.transient.reserve(256)?;
+        let mut originals = Vec::new();
+        let paths = cap.manifest.preservation.iter().map(|p| p.original_path.as_str())
+            .chain(cap.manifest.absent_originals.iter().map(String::as_str))
+            .collect::<std::collections::BTreeSet<_>>();
+        for path in paths {
+            memory.grow(path.len().checked_mul(8).and_then(|n| n.checked_add(512)).context("retry input accounting")?)?;
+            originals.push((path.to_owned(), current_destination(cap, path)?));
+        }
+        let mut records = BTreeMap::new();
+        records.insert(cap.manifest_file.as_str(), cap.manifest_sha.as_str());
+        for record in [&cap.manifest.revision_evidence, &cap.manifest.error_log, &cap.manifest.preservation_complete.record] {
+            records.insert(record.path.as_str(), record.sha256.as_str());
+        }
+        for record in &cap.manifest.preservation { records.insert(record.path.as_str(), record.sha256.as_str()); }
+        let mut approved = Vec::new();
+        for (path, expected) in records {
+            memory.grow(path.len().checked_mul(8).and_then(|n| n.checked_add(512)).context("retry case accounting")?)?;
+            let actual = hashed(cap.case.regular(path, cap.h.uid, false)?)?;
+            binding(actual.sha256 == expected, "approved retry input digest changed")?;
+            approved.push((path.to_owned(), actual));
+        }
+        Ok(Self { originals, approved, recovery: cap.h.audit_recovery_snapshot()?, _memory: memory })
+    }
+    fn unchanged(&self, cap: &OfflineRelease) -> Result<()> {
+        binding(cap.h.audit_recovery_snapshot()? == self.recovery, "recovery state changed; retry refused")?;
+        for (path, before) in &self.originals {
+            binding(current_destination(cap, path)?.as_ref() == before.as_ref(),
+                &format!("verification input changed; retry refused: {path}"))?;
+        }
+        for (path, before) in &self.approved {
+            binding(hashed(cap.case.regular(path, cap.h.uid, false)?)? == *before,
+                &format!("approved case input changed; retry refused: {path}"))?;
+        }
+        Ok(())
+    }
+}
+fn retry_read_only<T>(
+    cap: &OfflineRelease, inputs: &RetryInputs, mut inspect: impl FnMut(usize) -> Result<T>,
+    mut notice: impl FnMut(usize, candle_audit::Outcome, &anyhow::Error, bool) -> Result<()>,
+) -> Result<T> {
+    for attempt in 1..=VERIFICATION_ATTEMPTS {
+        if attempt > 1 { inputs.unchanged(cap)?; }
+        let result = inspect(attempt);
+        inputs.unchanged(cap)?;
+        match result {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                let outcome = error.downcast_ref::<TransientAudit>().map(|e| e.0.outcome)
+                    .or_else(|| candle_audit::transient_error(&error));
+                let Some(outcome) = outcome else { return Err(error); };
+                let exhausted = attempt == VERIFICATION_ATTEMPTS;
+                notice(attempt, outcome, &error, exhausted)?;
+                if exhausted { return Err(TemporaryVerification { attempts: attempt, outcome, detail: format!("{error:#}") }.into()); }
+                std::thread::yield_now();
+            }
+        }
+    }
+    unreachable!()
+}
+fn inspect_attempt(cap: &OfflineRelease, evidence: &RefCell<authority::Evidence>, _attempt: usize) -> candle_audit::Report {
+    #[cfg(test)]
+    if let Some(report) = VERIFY_ATTEMPT.with(|hook| hook.borrow_mut().as_mut().map(|f| f(_attempt, cap, evidence))) {
+        return report;
+    }
+    candle_audit::inspect_release(cap, evidence)
+}
+
 struct Receipt {
     file: File,
     parent: Dir,
@@ -446,6 +550,13 @@ struct Receipt {
     common: Value,
 }
 impl Receipt {
+    fn retry(&mut self, phase: &str, attempt: usize, outcome: candle_audit::Outcome,
+        error: &anyhow::Error, exhausted: bool, partial: &[authority::MeasuredFile]) -> Result<()> {
+        self.append(if exhausted { "verification_failed" } else { "verification_retry" }, json!({
+            "verification_complete":false,"retryable":true,"phase":phase,"attempt":attempt,
+            "max_attempts":VERIFICATION_ATTEMPTS,"outcome":format!("{outcome:?}"),
+            "detail":format!("{error:#}"),"inputs_unchanged":true,"recovery_unchanged":true,"partial_files":partial}))
+    }
     fn append(&mut self, stage: &str, details: Value) -> Result<()> {
         fault(stage)?;
         ensure!(
@@ -655,6 +766,8 @@ fn validate_manifest(
         h: h.clone(),
         manifest: m,
         pause,
+        manifest_file: manifest_relative.to_owned(),
+        manifest_sha: args.sha.clone(),
         case,
         _memory: memory,
         _lease: lease,
@@ -891,7 +1004,20 @@ fn execute(args: &Args, changed: &Cell<bool>) -> Result<()> {
             return receipt.append("final",json!({"exit":0,"marker_retained":true,"verification_complete":false,"resolved":false}));
         }
         let evidence = RefCell::new(evidence);
-        let report = candle_audit::inspect_release(&cap, &evidence);
+        let inputs = RetryInputs::capture(&cap)?;
+        let report = retry_read_only(&cap, &inputs, |attempt| {
+            cap.check_controls()?;
+            let report = inspect_attempt(&cap, &evidence, attempt);
+            cap.check_controls()?;
+            evidence.borrow().stable()?;
+            for file in &evidence.borrow().files { cap.preserved(&file.path)?; }
+            if matches!(report.outcome, candle_audit::Outcome::Busy | candle_audit::Outcome::Changed) {
+                return Err(TransientAudit(report).into());
+            }
+            Ok(report)
+        }, |attempt, outcome, error, exhausted| {
+            receipt.retry("full_inspection", attempt, outcome, error, exhausted, &evidence.borrow().files)
+        })?;
         cap.check_controls()?;
         let n = report.rows_verified.unwrap_or(0);
         if report.outcome != candle_audit::Outcome::Verified
@@ -899,7 +1025,7 @@ fn execute(args: &Args, changed: &Cell<bool>) -> Result<()> {
             || report.canonical_sha256.is_none()
         {
             receipt.append("verification_failed", json!({"verification_complete":false,"rows_verified":report.rows_verified,
-                "actual_canonical_sha256":report.canonical_sha256,"partial_files":evidence.borrow().files,
+                "actual_canonical_sha256":report.canonical_sha256,"partial_files":evidence.borrow().files,"retryable":false,
                 "outcome":format!("{:?}",report.outcome),"detail":report.detail}))?;
         }
         ensure!(
@@ -926,8 +1052,10 @@ fn execute(args: &Args, changed: &Cell<bool>) -> Result<()> {
         let details = json!({"verification_complete":true,"rows_verified":n,"actual_canonical_sha256":report.canonical_sha256,"expected_canonical_sha256":cap.manifest.marker.expected_sha,"files":actual.files,"proof_count":proof_count,"raw_count":raw_count,"marker_preserved":true});
         receipt.append("verified_diagnostic", details)?;
         release_hook();
+        inputs.unchanged(&cap)?;
         cap.check_controls()?;
         cap.transaction()?;
+        inputs.unchanged(&cap)?;
         actual.stable()?;
         receipt.append("final",json!({"exit":0,"marker_retained":true,"verification_complete":true,"resolved":false}))?;
         Ok(())
@@ -938,7 +1066,7 @@ fn execute(args: &Args, changed: &Cell<bool>) -> Result<()> {
         } else {
             error.downcast_ref::<Exit>().map_or(11, |e| e.code)
         };
-        let _=receipt.append("failed",json!({"exit":code,"verification_complete":false,"root_mutation_started":changed.get(),"resolved":false,"detail":format!("{error:#}")}));
+        let _=receipt.append("failed",json!({"exit":code,"verification_complete":false,"root_mutation_started":changed.get(),"resolved":false,"retryable":!changed.get() && error.is::<TemporaryVerification>(),"detail":format!("{error:#}")}));
     }
     operation
 }
@@ -976,6 +1104,7 @@ pub(crate) fn run(raw: impl IntoIterator<Item = String>) -> i32 {
 #[cfg(test)]
 thread_local! {
     pub(crate) static FAULT: RefCell<Option<String>> = const {RefCell::new(None)};
+    pub(crate) static VERIFY_ATTEMPT: RefCell<Option<Box<dyn FnMut(usize, &OfflineRelease, &RefCell<authority::Evidence>) -> candle_audit::Report>>> = const {RefCell::new(None)};
     pub(crate) static BEFORE_UNLINK: RefCell<Option<Box<dyn FnOnce()>>> = const {RefCell::new(None)};
 }
 fn fault(stage: &str) -> Result<()> {

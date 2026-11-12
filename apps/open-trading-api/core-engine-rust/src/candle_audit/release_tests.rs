@@ -488,3 +488,91 @@ fn boot_audit_r3_capability_and_marker_swap() {
     assert_eq!(tree_bytes(case.data.path()), before);
     println!("R-3 normal inspect Nonterminal; apply marker replacement rejected before unlink; root bytes unchanged");
 }
+
+#[test]
+fn r2_release_retries_only_unchanged_transient_inputs_and_marks_exhaustion() {
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    let c=Case::new(false);
+    fs::write(c.data.path().join(&c.c),&c.good).unwrap();
+    let before=tree_bytes(c.data.path());
+    let calls=Arc::new(AtomicUsize::new(0));let observed=calls.clone();
+    release::VERIFY_ATTEMPT.with(|h| *h.borrow_mut()=Some(Box::new(move |attempt,cap,evidence| {
+        observed.fetch_add(1,Ordering::SeqCst);
+        if attempt==1 {
+            return crate::candle_store::collection_gate::test_with_audit_map_locked(|| audit::inspect_release(cap,evidence));
+        }
+        if attempt==2 {
+            audit::HOOK.with(|h| *h.borrow_mut()=Some(Box::new(|stage| {
+                if stage==5 {std::thread::sleep(std::time::Duration::from_millis(35));}
+            })));
+        }
+        let report=audit::inspect_release(cap,evidence);
+        audit::HOOK.with(|h|h.borrow_mut().take());report
+    })));
+    let code=release::run(c.args("transient-success",&[]).into_iter().skip(1));
+    release::VERIFY_ATTEMPT.with(|h|h.borrow_mut().take());
+    assert_eq!(code,0);assert!(calls.load(Ordering::SeqCst)>=3 && calls.load(Ordering::SeqCst)<=5);
+    let records=c.receipt("transient-success");
+    assert!(records.iter().any(|r|r["stage"]=="verification_retry" && r["details"]["outcome"]=="Busy"));
+    assert!(records.iter().any(|r|r["stage"]=="verification_retry" && r["details"]["outcome"]=="Changed"));
+    assert_eq!(tree_bytes(c.data.path()),before);
+
+    let calls=Arc::new(AtomicUsize::new(0));let observed=calls.clone();
+    release::VERIFY_ATTEMPT.with(|h| *h.borrow_mut()=Some(Box::new(move |_,cap,evidence| {
+        observed.fetch_add(1,Ordering::SeqCst);
+        crate::candle_store::collection_gate::test_with_audit_map_locked(|| audit::inspect_release(cap,evidence))
+    })));
+    let code=release::run(c.args("transient-exhausted",&[]).into_iter().skip(1));
+    release::VERIFY_ATTEMPT.with(|h|h.borrow_mut().take());
+    assert_eq!(code,11);assert_eq!(calls.load(Ordering::SeqCst),5);
+    let records=c.receipt("transient-exhausted");
+    let failed=records.iter().find(|r|r["stage"]=="failed").unwrap();
+    assert_eq!(failed["details"]["retryable"],true);
+    assert!(failed["details"]["detail"].as_str().unwrap().contains("다시 실행"));
+    assert_eq!(tree_bytes(c.data.path()),before);
+}
+
+#[test]
+fn r2_release_refuses_retry_after_actual_input_or_recovery_change() {
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    for change_recovery in [false,true] {
+        let c=Case::new(false);
+        fs::write(c.data.path().join(&c.c),&c.good).unwrap();
+        let before=tree_bytes(c.data.path());let path=c.data.path().join(&c.c);
+        let calls=Arc::new(AtomicUsize::new(0));let observed=calls.clone();
+        release::VERIFY_ATTEMPT.with(|h| *h.borrow_mut()=Some(Box::new(move |_,cap,evidence| {
+            observed.fetch_add(1,Ordering::SeqCst);
+            let report=crate::candle_store::collection_gate::test_with_audit_map_locked(|| audit::inspect_release(cap,evidence));
+            if change_recovery {cap.handle().set_projection_pending(OTHER,Some("test changed recovery"));}
+            else {fs::write(&path,b"changed actual input\n").unwrap();}
+            report
+        })));
+        let code=release::run(c.args("changed-input",&[]).into_iter().skip(1));
+        release::VERIFY_ATTEMPT.with(|h|h.borrow_mut().take());
+        assert_eq!(code,12);assert_eq!(calls.load(Ordering::SeqCst),1);
+        let records=c.receipt("changed-input");
+        assert!(!records.iter().any(|r|r["stage"]=="verification_retry"));
+        assert_eq!(records.last().unwrap()["details"]["retryable"],false);
+        assert!(records.last().unwrap()["details"]["detail"].as_str().unwrap().contains("retry refused"));
+        if change_recovery {assert_eq!(tree_bytes(c.data.path()),before);}
+        else {assert_eq!(fs::read(c.data.path().join(&c.c)).unwrap(),b"changed actual input\n");}
+        assert!(c.data.path().join(format!("{}.recovery-conflict",c.c)).exists());
+    }
+}
+
+#[test]
+fn r2_release_initial_binding_keeps_real_fence_and_bounded_retry_guidance() {
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    let c=Case::new(false);
+    fs::write(c.data.path().join(&c.c),&c.good).unwrap();
+    let before=tree_bytes(c.data.path());
+    let calls=Arc::new(AtomicUsize::new(0));let observed=calls.clone();
+    audit::HOOK.with(|hook|*hook.borrow_mut()=Some(Box::new(move |stage| {
+        if stage==5 {observed.fetch_add(1,Ordering::SeqCst);std::thread::sleep(std::time::Duration::from_millis(35));}
+    })));
+    let code=release::run(c.args("binding-timeout",&[]).into_iter().skip(1));
+    audit::HOOK.with(|hook|hook.borrow_mut().take());
+    assert_eq!(code,11);assert_eq!(calls.load(Ordering::SeqCst),5);
+    assert_eq!(tree_bytes(c.data.path()),before);
+    assert!(!c.case.path().join("binding-timeout.receipt.jsonl").exists());
+}
