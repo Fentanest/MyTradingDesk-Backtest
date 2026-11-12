@@ -214,6 +214,19 @@ fn u28a_holiday_label_reconcile_replay_and_coverage() {
     )
     .unwrap();
     assert_eq!(duplicate.dates[0].state, ledger::SeriesDateState::Complete);
+    assert_eq!(duplicate.dates[0].observed_rows,2); // Supplied projection observations, not read permission.
+    // The real writer normalizes an identical provider replay to one physical bar.
+    let permit=crate::series_ledger_store::runtime_write(root_s).unwrap();
+    crate::candle_wal::merge_runtime(&permit,root_s,&path,
+        vec![rows[0].clone(),rows[0].clone()],"W",crate::candle_wal::MergeMode::Upsert).unwrap();
+    drop(permit);
+    let saved=crate::candle_csv::read(&path).unwrap();
+    assert_eq!(saved.len(),1);
+    assert_eq!(saved[0].candle,rows[0].candle);
+    let published=owner.try_read_view().unwrap().coordinate(store_ref).unwrap().envelope.logical;
+    assert_eq!(published.dates[0].observed_rows,1);
+    assert_eq!(published.dates[0].state,ledger::SeriesDateState::Complete);
+
     drop(view);
     drop(owner);
     std::fs::remove_dir_all(root).unwrap();

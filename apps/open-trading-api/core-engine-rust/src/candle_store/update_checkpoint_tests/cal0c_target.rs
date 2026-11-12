@@ -344,6 +344,9 @@ async fn uncover_minute_partial_rows_and_midnight_resume_keep_requested_target()
     assert_eq!(partial.daily_targets["krx"].date, "2026-09-04");
     assert!(!partial.coverage_complete);
     assert_eq!(partial.daily_coverage["krx:1m"].pending, BTreeSet::from(["000001".into()]));
+    assert_eq!(partial.fallback_counts["kis_queued"],1);
+    assert_eq!(partial.coordinates.values().next().unwrap().last_error_class,"provider_empty");
+    assert!(partial.failures["krx:000001:1m"].last_error.contains("target_date_missing"));
     let stored = read_candles(&root, "krx", "1m", "000001");
     assert_eq!(stored.len(), 4);
     assert!(stored.iter().all(|c| (c.open,c.high,c.low,c.close,c.volume)==(100.,101.,99.,100.,10.)));
@@ -369,6 +372,10 @@ async fn uncover_minute_partial_rows_and_midnight_resume_keep_requested_target()
     assert_eq!(complete.campaign_id, campaign);
     assert_eq!(complete.daily_targets["krx"].date, "2026-09-04");
     assert!(complete.coverage_complete);
+    assert_eq!(complete.fallback_counts["kis_succeeded"],1);
+    assert_eq!(complete.coverage_counts["complete_kis"],1);
+    assert_eq!(complete.coordinates.values().next().unwrap().ls_attempts,0);
+
     let stored = read_candles(&root,"krx","1m","000001");
     assert_eq!(stored.len(),6);
     assert_eq!(dates(&stored),BTreeSet::from(["20260904".into(),"20260907".into(),"20260914".into()]));
@@ -425,6 +432,7 @@ async fn uncover_daily_midnight_resume_widens_moving_window_for_frozen_target() 
         assert_eq!(checkpoint.target_date,"2026-08-19");
         assert_eq!(checkpoint.daily_targets["krx"].date,"2026-08-19");
         assert!(checkpoint.coverage_complete);
+        assert_eq!(checkpoint.coverage_counts["complete_kis"],1);
         let queries = provider.queries.lock().unwrap();
         assert_eq!(queries[0]["from"],"20260819");
         assert_eq!(queries[0]["to"],expected_end);
@@ -435,5 +443,51 @@ async fn uncover_daily_midnight_resume_widens_moving_window_for_frozen_target() 
         assert_eq!((target.open,target.high,target.low,target.close,target.volume),(10.,11.,9.,10.,5.));
     }
     provider.server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn uncover_c_legacy_checkpoint_without_daily_targets_preserves_both_buckets() {
+    let legacy: UpdateProgress = serde_json::from_str(
+        r#"{"running":true,"target_date":"2026-09-26","campaign_id":"legacy"}"#).unwrap();
+    assert!(legacy.daily_targets.is_empty());
+    for period in ["D","1m"] {
+        let task=task(&format!("krx:005930:{period}"));
+        assert_eq!(task_target_date(&legacy,&task),"2026-09-26");
+        assert_eq!(task_bucket_id(&legacy,&task),"2026-09-26");
+    }
+}
+
+#[tokio::test]
+async fn uncover_c_provider_failure_retries_pending_then_new_requested_scope() {
+    let root=temp_data_root("uncover-c-provider-retry");
+    let _owner=crate::series_ledger_store::test_owner(&root);
+    write_master(&root,&["000001","000002"]);
+    let mut executor=FixtureExecutor::default();
+    for _ in 0..2 {
+        executor.push("krx:000001:D",UpdateProvider::Kis,
+            Err(fixture_error(UpdateErrorKind::Deterministic,"nonpositive_price","rejected")));
+    }
+    let first=run_update_with_executor(&root,vec!["krx".into()],vec!["D".into()],0,
+        fixture_now(),fixture_timing(),&mut executor).await.unwrap();
+    assert!(first.retry_pending && !first.coverage_complete);
+    assert_eq!(first.daily_coverage["krx:D"].pending,BTreeSet::from(["000001".into()]));
+    executor.calls.clear();
+    let second=run_update_with_executor(&root,vec!["krx".into()],vec!["D".into()],0,
+        fixture_now(),fixture_timing(),&mut executor).await.unwrap();
+    assert_eq!(executor.calls,["krx:000001:D:kis"]);
+    assert_eq!(second.periods,["D"]);
+    assert_eq!(second.daily_targets["krx"].date,"2026-09-04");
+    assert_eq!(second.denominator.as_ref().unwrap().coordinates_count,1);
+    assert!(second.daily_coverage["krx:D"].pending.is_empty());
+    assert!(second.coverage_complete && !second.retry_pending);
+    write_master(&root,&["000001","000002","000003"]);
+    executor.calls.clear();
+    let third=run_update_with_executor(&root,vec!["krx".into()],vec!["D".into()],0,
+        fixture_now()+chrono::Duration::days(1),fixture_timing(),&mut executor).await.unwrap();
+    assert_eq!(executor.calls,["krx:000001:D:kis","krx:000002:D:kis","krx:000003:D:kis"]);
+    assert_eq!(third.daily_targets["krx"].date,"2026-09-05");
+    assert_eq!(third.denominator.as_ref().unwrap().coordinates_count,3);
+    assert!(third.coverage_complete);
     std::fs::remove_dir_all(root).unwrap();
 }
