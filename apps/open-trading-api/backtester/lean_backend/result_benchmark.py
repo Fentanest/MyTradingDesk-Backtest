@@ -4,6 +4,7 @@ import math
 from datetime import UTC, datetime
 
 from kis_backtest.benchmark import RESULT_BENCHMARKS
+from .canonical_read import read_canonical_text
 
 
 async def load(store, data_root, market, start, end):
@@ -24,10 +25,8 @@ async def load(store, data_root, market, start, end):
     # attributed LS/provider_official US rows and a valid candle_csv row seal.
     if market == "us":
         path = data_root / identity["source"]
-        if path.with_suffix(".csv.recovery-conflict").exists():
-            raise ValueError("benchmark recovery_conflict")
         selected = []
-        for line in path.read_text().splitlines():
+        for line in read_canonical_text(path).splitlines():
             cols = line.split(",")
             if (len(cols) != 10 or cols[6:8] != ["ls", "provider_official"]
                     or len(cols[8]) != 64 or any(c not in "0123456789abcdef" for c in cols[8])):

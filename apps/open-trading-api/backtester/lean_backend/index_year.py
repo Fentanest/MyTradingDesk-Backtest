@@ -1,6 +1,7 @@
 """U35 consumption only; Rust copy: src/index_year.rs. Never persists Y rows."""
 import math
 from datetime import UTC, datetime
+from .canonical_read import read_canonical_text
 
 def years_from_months(rows):
     """Y bars from received monthly rows; only calculation meaning is checked."""
@@ -27,7 +28,7 @@ def read_years(path):
     """Read received monthly rows (six or ten columns); no ledger or proof is consulted."""
     try:
         rows = []
-        for line in path.read_text().splitlines():
+        for line in read_canonical_text(path).splitlines():
             cols = line.split(',')
             if len(cols) < 6:
                 raise ValueError('monthly row columns')

@@ -309,8 +309,29 @@ pub(crate) fn verify_observed(
     coordinate: &str,
     rows: &mut Rows<'_>,
     expected_ids: Option<&[String]>,
-    mut check: impl FnMut(&Row, usize) -> Result<()>,
+    check: impl FnMut(&Row, usize) -> Result<()>,
     evidence: Option<&std::cell::RefCell<Evidence>>,
+) -> Result<usize> {
+    verify_observed_inner(root, coordinate, rows, expected_ids, check, evidence, false)
+}
+
+/// Normal received-row use permits absent proof/raw files, while every
+/// existing proof and every CSV row still receives its integrity checks.
+pub(crate) fn verify_received(
+    root: &str, coordinate: &str, rows: &mut Rows<'_>, expected_ids: Option<&[String]>,
+) -> Result<usize> {
+    verify_received_checked(root, coordinate, rows, expected_ids, |_, _| Ok(()))
+}
+pub(crate) fn verify_received_checked(
+    root: &str, coordinate: &str, rows: &mut Rows<'_>, expected_ids: Option<&[String]>,
+    check: impl FnMut(&Row, usize) -> Result<()>,
+) -> Result<usize> {
+    verify_observed_inner(root, coordinate, rows, expected_ids, check, None, true)
+}
+fn verify_observed_inner(
+    root: &str, coordinate: &str, rows: &mut Rows<'_>, expected_ids: Option<&[String]>,
+    mut check: impl FnMut(&Row, usize) -> Result<()>,
+    evidence: Option<&std::cell::RefCell<Evidence>>, allow_missing: bool,
 ) -> Result<usize> {
     let _measurement = crate::boot_recovery_metrics::Validation::start();
     let _ticket = reserve(root)?;
@@ -348,7 +369,7 @@ pub(crate) fn verify_observed(
         }
         let bytes = row.proof_id.len() + row.source.len() + row.price_basis.len() + 128;
         if slots.len() == BLOCK || group_bytes + bytes > 512 * 1024 {
-            check_block(root, coordinate, &mut slots, &groups, evidence)?;
+            check_block(root, coordinate, &mut slots, &groups, evidence, allow_missing)?;
             slots.clear();
             groups.clear();
             group_bytes = 0;
@@ -389,7 +410,7 @@ pub(crate) fn verify_observed(
         });
         Ok(())
     })?;
-    check_block(root, coordinate, &mut slots, &groups, evidence)?;
+    check_block(root, coordinate, &mut slots, &groups, evidence, allow_missing)?;
     ensure!(
         visited.as_ref().is_none_or(|v| v.iter().all(|v| *v)),
         "WAL proof absent from CSV"
@@ -402,6 +423,7 @@ fn check_block(
     slots: &mut [Slot],
     groups: &[Group],
     evidence: Option<&std::cell::RefCell<Evidence>>,
+    allow_missing: bool,
 ) -> Result<()> {
     slots.sort_unstable_by_key(|slot| (slot.group, slot.hash));
     for (index, group) in groups.iter().enumerate() {
@@ -415,6 +437,7 @@ fn check_block(
             &group.basis,
             &mut slots[start..end],
             evidence,
+            allow_missing,
         )?;
     }
     Ok(())

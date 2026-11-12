@@ -80,6 +80,14 @@ fn boot_audit_a1_content_and_normal_writer_fences() {
         serde_json::Error::io(std::io::Error::from_raw_os_error(libc::EIO)).into();
     assert!(io.downcast_ref::<std::io::Error>().is_none());
     assert_eq!(audit::test_classify(&io), Outcome::Unavailable);
+    for kind in [std::io::ErrorKind::Other, std::io::ErrorKind::WouldBlock,
+                 std::io::ErrorKind::Interrupted, std::io::ErrorKind::TimedOut] {
+        let error: anyhow::Error = std::io::Error::from(kind).into();
+        assert_eq!(audit::test_classify_scope(&error), Outcome::Unavailable);
+    }
+    let missing: anyhow::Error = std::io::Error::from(std::io::ErrorKind::NotFound).into();
+    assert_eq!(audit::test_classify_scope(&missing), Outcome::GlobalTrust);
+    assert_eq!(audit::test_classify(&missing), Outcome::Unavailable);
     let syntax: anyhow::Error = serde_json::from_slice::<Value>(br#"{"x": ]}"#)
         .unwrap_err()
         .into();
@@ -98,7 +106,10 @@ fn boot_audit_a1_content_and_normal_writer_fences() {
     fs::write(&raw, b"damaged").unwrap();
     assert_eq!(run(&data, &h).outcome, Outcome::Corruption);
     fs::remove_file(&raw).unwrap();
-    assert_eq!(run(&data, &h).outcome, Outcome::Corruption);
+    assert_eq!(run(&data, &h).outcome, Outcome::Unavailable);
+    assert_eq!(record(&data, &h, c).outcome, Outcome::Unavailable);
+    assert_eq!(h.recovery_status()["pending_count"], 0);
+    assert_eq!(crate::candle_csv::read(&data.path().join(c)).unwrap(), input);
     fs::write(&raw, &raw_bytes).unwrap();
     assert_eq!(h.recovery_status()["pending_count"], 0);
     // A real writer on another thread has no audit TLS/limiter/parse budget.
@@ -375,7 +386,7 @@ fn boot_audit_b1_durable_marker_crash_restart_and_coordinate_isolation() {
     assert_eq!(value["source_kind"], "canonical_proof_raw");
     assert_eq!(value["cycle_id"], "b1:fixture");
     chrono::DateTime::parse_from_rfc3339(value["observed_at"].as_str().unwrap()).unwrap();
-    assert_eq!(h.recovery_status()["pending_count"], 0);
+    assert_eq!(h.recovery_status()["pending_reasons"]["audit_evidence_conflict"], 1);
     assert_eq!(wf2_startup(&h).readiness()["ready"], true);
     assert_eq!(h.memory_usage(), usage);
     assert!(result.counters.marker_write_ns > 0);
@@ -412,7 +423,7 @@ fn boot_audit_b1_durable_marker_crash_restart_and_coordinate_isolation() {
     let restarted = owner(&data);
     candle_wal::recover_startup(data.path().to_str().unwrap()).unwrap();
     assert_eq!(wf2_startup(&restarted).readiness()["ready"], true);
-    assert_eq!(restarted.recovery_status()["pending_count"], 0);
+    assert_eq!(restarted.recovery_status()["pending_count"], 2);
     assert_eq!(
         crate::health_ready_response(
             serde_json::json!({"status":"ready"}),
@@ -421,7 +432,7 @@ fn boot_audit_b1_durable_marker_crash_restart_and_coordinate_isolation() {
         .status(),
         axum::http::StatusCode::OK
     );
-    assert!(candle_wal::readable(&data.path().join(c)));
+    assert!(!candle_wal::readable(&data.path().join(c)));
     assert!(crate::candle_csv::read(&data.path().join(c)).is_err());
     assert!(!candle_wal::is_committed(data.path().to_str().unwrap(), c));
     let before = tree_bytes(data.path());
@@ -473,10 +484,11 @@ fn boot_audit_b1_sync_failure_global_hold_and_nonfindings() {
         (Outcome::GlobalTrust, Recording::Unconfirmed)
     );
     assert!(data.path().join(format!("{c}.recovery-conflict")).exists());
-    assert_eq!(h.recovery_status()["pending_count"], 0);
-    assert!(h.recovery_status()["pending_reasons"]
-        .get("audit_evidence_conflict")
-        .is_none());
+    assert_eq!(h.recovery_status()["pending_reasons"]["audit_evidence_conflict"], 1);
+    assert!(!candle_wal::readable(&data.path().join(c)));
+    let other = "candle-store/us/D/MSFT.csv";
+    commit(&data, &h, other, &rows(&data, other, DAY)).unwrap();
+    assert_eq!(crate::candle_csv::read(&data.path().join(other)).unwrap()[0].candle, rows(&data, other, DAY)[0].candle);
     assert_eq!(wf2_startup(&h).readiness()["ready"], true);
     assert!(h.try_new_write().is_ok());
     assert_eq!(
@@ -500,7 +512,9 @@ fn boot_audit_b1_sync_failure_global_hold_and_nonfindings() {
     );
     assert_eq!(tree_bytes(global.path()), before);
     assert_eq!(owner.recovery_status()["pending_count"], 0);
-    assert!(owner.check_startup_write().is_ok());
+    assert!(owner.check_startup_write().is_err());
+    assert_eq!(wf2_startup(&owner).readiness()["ready"], false);
+    assert!(owner.try_new_write().is_err());
 
     // B-S1: valid frame checksums and terminal tx, but a foreign PREPARE
     // coordinate. Descriptor/path and all other evidence remain untouched.
@@ -528,7 +542,10 @@ fn boot_audit_b1_sync_failure_global_hold_and_nonfindings() {
         (Outcome::GlobalTrust, Recording::Unconfirmed)
     );
     assert_eq!(recorded.counters.marker_write_ns, 0);
-    assert_eq!(bound.recovery_status()["pending_count"], 0);
+    assert_eq!(bound.recovery_status()["pending_count"], 1);
+    assert_eq!(bound.recovery_status()["pending_reasons"]["audit_scope_conflict"], 1);
+    assert!(!candle_wal::readable(&mismatched.path().join(c)));
+    assert_eq!(crate::candle_csv::read(&mismatched.path().join(other)).unwrap()[0].candle, rows(&mismatched, other, DAY)[0].candle);
     assert_eq!(tree_bytes(mismatched.path()), before);
     let ready = wf2_startup(&bound).readiness();
     assert_eq!(ready["ready"], true);

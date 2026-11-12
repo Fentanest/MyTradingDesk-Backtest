@@ -53,7 +53,7 @@ def test_selected_market_and_venue_end_date(tmp_path, venue, symbol, interval, p
 
 
 @pytest.mark.parametrize('damage,expected', [('legacy', '2024-08-30'), ('coordinate', '2024-08-30'),
-                                              ('raw', '2024-08-30'), ('early', '2024-08-30'), ('recovery', None)])
+                                              ('raw', '2024-08-30'), ('early', '2024-08-30'), ('recovery', '2024-08-30')])
 def test_end_date_is_the_last_received_row_without_evidence_or_closure(tmp_path, damage, expected):
     path, raw = write_row(tmp_path, 'us', 'D', 'AAPL', '2024-08-30',
                           response_at='2024-08-30T18:00:00Z' if damage == 'early' else '2024-09-02T00:00:00Z',

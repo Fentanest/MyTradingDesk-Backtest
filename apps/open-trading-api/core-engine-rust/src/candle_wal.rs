@@ -359,7 +359,7 @@ pub(crate) fn collection_committed(root: &str, path: &Path, intent: &str) -> Res
     }
     anyhow::ensure!(readable(path), "recovery_conflict: isolated CSV");
     let mut source = crate::candle_authority::Rows::open(root, path, &expected)?;
-    crate::candle_authority::verify(root, &c, &mut source, None)?;
+    crate::candle_authority::verify_received(root, &c, &mut source, None)?;
     Ok(true)
 }
 
@@ -413,12 +413,102 @@ fn marker(path: &Path) -> PathBuf {
     path.with_extension("csv.recovery-conflict")
 }
 pub fn readable(path: &Path) -> bool {
+    // Legacy exclusive reconciliation has no physical receipt to reopen.
+    // Runtime consumers additionally validate the actual WAL/CSV image; when
+    // WAL is absent, an existing physical receipt still cannot contradict CSV.
     if let Some(store) = path.ancestors().find(|p| p.file_name().is_some_and(|n| n == "candle-store")) {
         if let Some(root) = store.parent().and_then(Path::to_str) {
-            return coordinate(root, path).and_then(|c| crate::candle_store::period_reset::check_ready(root, &c)).is_ok();
+            return coordinate(root, path).and_then(|c| {
+                let owner = read_owner(root, &c)?;
+                if !wal_path(root, &c).try_exists()? {
+                    if let Some(owner) = owner {
+                        if crate::series_ledger_store::reader::select(&owner)? == StoreSelection::New {
+                            check_transaction_data(root, &c, &owner.try_read_view()?)?;
+                        }
+                    }
+                }
+                Ok(())
+            }).is_ok();
         }
     }
     true
+}
+
+/// A marker or absent proof is not evidence of damage. Check the actual
+/// transaction/CSV and the owner's confirmed recovery state instead.
+pub(crate) fn check_readable(path: &Path) -> Result<()> {
+    if let Some(store) = path.ancestors().find(|p| p.file_name().is_some_and(|n| n == "candle-store")) {
+        if let Some(root) = store.parent().and_then(Path::to_str) {
+            let c = coordinate(root, path)?;
+            if let Some(owner) = read_owner(root, &c)? {
+                check_transaction_data(root, &c, &owner.try_read_view()?)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_owner(root: &str, c: &str) -> Result<Option<std::sync::Arc<StoreHandle>>> {
+    crate::candle_store::period_reset::check_ready(root, c)?;
+    let owner = match StoreHandle::for_registered_root(Path::new(root)) {
+        Ok(owner) => owner,
+        Err(e) if e.kind == ErrorKind::OwnerMismatch && e.detail == "root is not registered" => return Ok(None),
+        Err(e) if e.is_not_found() && !wal_path(root, c).try_exists()? => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    owner.check_startup_write()?;
+    anyhow::ensure!(!owner.projection_pending(c), "recovery_pending: {c}");
+    Ok(Some(owner))
+}
+
+/// Warm caches already own validated rows; confirmed recovery revokes their
+/// use too, without rereading/hashing the historical CSV on every cache hit.
+pub(crate) fn check_recovery_state(root: &str, c: &str) -> Result<()> {
+    read_owner(root, c).map(|_| ())
+}
+
+/// Optional WAL/receipt absence permits ordinary received rows. An existing
+/// unfinished or damaged transaction, or contradictory values, does not.
+pub(crate) fn check_transaction_data(root: &str, c: &str, view: &ReadView) -> Result<()> {
+    let wal = wal_path(root, c);
+    if !wal.try_exists()? {
+        // Missing WAL is allowed. A present receipt still cannot contradict
+        // the actual image or its own logical digest.
+        if view.selection() == StoreSelection::New && view.metadata_entry(c)?.is_some() {
+            let coordinate = view.coordinate(c)?;
+            if let Some(receipt) = &coordinate.envelope.projection_receipt {
+                anyhow::ensure!(coordinate.receipt_binding == crate::series_ledger_store::reader::ReceiptBinding::Bound,
+                    "recovery_conflict: ledger digest mismatch for {c}");
+                anyhow::ensure!(file_sha(&canonical(root, c)?)?.as_deref() == Some(receipt.new_sha.as_str()),
+                    "recovery_conflict: ledger/CSV checksum mismatch for {c}");
+            }
+        }
+        return Ok(());
+    }
+    let state = match startup::transaction(&wal, view)? {
+        startup::Decoded::Complete(state) => state,
+        startup::Decoded::Missing => bail!("recovery_pending: incomplete WAL for {c}"),
+        startup::Decoded::Conflict => bail!("recovery_conflict: damaged WAL for {c}"),
+    };
+    let Some(Record::Prepare { coordinate: stored, tx_id, new_sha, old_sha, .. }) = &state.prepare else {
+        return Ok(());
+    };
+    anyhow::ensure!(stored == c, "recovery_conflict: WAL coordinate mismatch for {c}");
+    anyhow::ensure!(state.replacement_aborted || (state.committed && state.applied && state.last_applied), "recovery_pending: unapplied WAL for {c}");
+    let expected = if state.replacement_aborted { old_sha.as_deref() } else { Some(new_sha.as_str()) };
+    anyhow::ensure!(file_sha(&canonical(root, c)?)?.as_deref() == expected, "recovery_conflict: WAL/CSV checksum mismatch for {c}");
+    if !state.replacement_aborted && view.selection() == StoreSelection::New && view.metadata_entry(c)?.is_some() {
+        let coordinate = view.coordinate(c)?;
+        if coordinate.envelope.projection_receipt.is_some() {
+            let epoch = &view.root().context("physical ledger root missing")?.ledger_epoch;
+            let status = crate::series_ledger_store::reader::validate_wal_projection(
+                &coordinate.envelope, epoch,
+                &crate::series_ledger_store::WalProjection { tx_id, new_sha, canonical_and_evidence_valid: true, storage_available: true },
+            )?;
+            anyhow::ensure!(status == ProjectionCheck::Satisfied, "recovery_conflict: WAL/ledger values mismatch for {c}");
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -674,9 +764,7 @@ pub(crate) fn for_each_migration_recovery(
             continue;
         }
         let canonical_path = canonical(root, &coordinate)?;
-        if !readable(&canonical_path) {
-            bail!("migration canonical coordinate is isolated");
-        }
+        crate::candle_store::period_reset::check_ready(root, &coordinate)?;
         let canonical_bytes = fs::read(&canonical_path)?;
         if sha(&canonical_bytes) != new_sha {
             bail!("migration committed canonical SHA mismatch");
@@ -788,6 +876,20 @@ pub fn commit<'a>(
 /// through the projection receipt and APPLIED terminal, preserving the same
 /// commit point and WAL ordering as the legacy writer.
 pub fn commit_new<'a>(
+    permit: &NewWritePermit, root: &str, path: &Path,
+    rows: impl Into<WriteInput<'a, Row>>,
+) -> Result<usize> {
+    let input = rows.into();
+    input.admit()?;
+    let c = coordinate(root, path)?;
+    permit.check_coordinate(Path::new(root), &c)?;
+    ensure_new_wal_ready(permit, root, &c)?;
+    commit_new_after_recovery(permit, root, path, input)
+}
+
+// Both callers settle the existing transaction while owning the CSV lock,
+// before reading/merging its rows. Keep final admission checks at publication.
+fn commit_new_after_recovery<'a>(
     permit: &NewWritePermit,
     root: &str,
     path: &Path,
@@ -798,11 +900,10 @@ pub fn commit_new<'a>(
     let rows = input.admit()?;
     let c = coordinate(root, path)?;
     permit.check_coordinate(Path::new(root), &c)?;
-    ensure_new_wal_ready(permit, root, &c)?;
     if !readable(path) {
         bail!("recovery_conflict: coordinate isolated");
     }
-    crate::candle_provenance::verify(root, &c, rows)?;
+    crate::candle_authority::verify_received(root, &c, &mut crate::candle_authority::Rows::Slice(rows), None)?;
     anyhow::ensure!(
         !crate::us_ticker_identity::any_excluded(root, &c, rows.iter().map(|r| &r.candle))?,
         "ticker_identity_boundary: direct commit contains excluded rows"
@@ -838,7 +939,7 @@ pub fn commit_new<'a>(
             let mut staged = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             staged.write_all(body.as_bytes())?;
             let mut checked = crate::candle_authority::Rows::open(root, &tmp, &new_sha)?;
-            let checked_rows = crate::candle_authority::verify_checked(root, &c, &mut checked, None, |row, i| {
+            let checked_rows = crate::candle_authority::verify_received_checked(root, &c, &mut checked, None, |row, i| {
                 anyhow::ensure!(rows.get(i).is_some_and(|input| input.encode() == row.encode()), "staged row differs from input"); Ok(())
             })?;
             anyhow::ensure!(checked_rows == rows.len(), "staged row count mismatch");
@@ -913,7 +1014,8 @@ fn ensure_new_wal_ready(permit: &NewWritePermit, root: &str, coordinate: &str) -
     let wal = wal_path(root, coordinate);
     crate::candle_store::period_reset::check_ready(root, coordinate)?;
     if !wal.try_exists()? && !permit.handle().projection_pending(coordinate) {
-        return Ok(());
+        let current = current_recovery_view(permit)?;
+        return check_transaction_data(root, coordinate, current.as_ref().unwrap_or(permit.view()));
     }
     let projection = recover_new_coordinate(root, coordinate, permit, &wal)?;
     match projection {
@@ -942,7 +1044,7 @@ fn commit_steps<'a>(
         bail!("recovery_conflict: coordinate isolated");
     }
     let c = coordinate(root, path)?;
-    crate::candle_provenance::verify(root, &c, rows)?;
+    crate::candle_authority::verify_received(root, &c, &mut crate::candle_authority::Rows::Slice(rows), None)?;
     anyhow::ensure!(
         !crate::us_ticker_identity::any_excluded(root, &c, rows.iter().map(|r| &r.candle))?,
         "ticker_identity_boundary: direct commit contains excluded rows"
@@ -956,7 +1058,7 @@ fn commit_steps<'a>(
     let mut staged = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     staged.write_all(body.as_bytes())?;
     let checked = crate::candle_csv::read(&tmp)?;
-    crate::candle_provenance::verify(root, &c, &checked)?;
+    crate::candle_authority::verify_received(root, &c, &mut crate::candle_authority::Rows::Slice(&checked), None)?;
     crate::candle_integrity::validate_or_quarantine(
         root,
         &c,
@@ -1029,6 +1131,10 @@ fn commit_steps<'a>(
 fn isolate(root: &str, c: &str, error: &anyhow::Error, permit: &LegacyWritePermit) -> Result<()> {
     permit.check_coordinate(Path::new(root), c)?;
     let path = canonical(root, c)?;
+    let owner = StoreHandle::for_registered_root(Path::new(root))?;
+    if check_transaction_data(root, c, &owner.try_read_view()?).is_err() {
+        owner.set_projection_pending(c, Some("recovery_conflict"));
+    }
     crate::backfill_util::write_atomic(
         &marker(&path),
         &serde_json::to_string(
@@ -1048,9 +1154,6 @@ pub fn recover_coordinate(permit: &LegacyWritePermit, root: &str, path: &Path) -
     crate::candle_store::period_reset::check_ready(root, &coordinate(root, path)?)?;
     permit.check_coordinate(Path::new(root), &coordinate(root, path)?)?;
     let c = coordinate(root, path)?;
-    if !readable(path) {
-        bail!("recovery_conflict: coordinate isolated");
-    }
     if let Err(error) = recover_file(root, &wal_path(root, &c), &c, permit) {
         if is_storage_error(&error) {
             return Err(error);
@@ -1131,9 +1234,6 @@ fn recover_file(root: &str, wal: &Path, c: &str, permit: &LegacyWritePermit) -> 
     };
     let current = current_bytes.as_deref().map(sha);
     if current.as_deref() == Some(new_sha.as_str()) {
-        if !readable(&path) {
-            bail!("recovery_conflict: isolated CSV");
-        }
         let rows = String::from_utf8(current_bytes.unwrap())?
             .lines()
             .map(Row::parse)
@@ -1146,7 +1246,11 @@ fn recover_file(root: &str, wal: &Path, c: &str, permit: &LegacyWritePermit) -> 
         if actual != proof_ids.into_iter().collect() {
             bail!("WAL proof_ids mismatch");
         }
-        crate::candle_provenance::verify(root, c, &rows)?;
+        if applied {
+            crate::candle_authority::verify_received(root, c, &mut crate::candle_authority::Rows::Slice(&rows), None)?;
+        } else {
+            crate::candle_provenance::verify(root, c, &rows)?;
+        }
         if !committed {
             append(
                 wal,
@@ -1183,7 +1287,7 @@ fn recover_file(root: &str, wal: &Path, c: &str, permit: &LegacyWritePermit) -> 
             crate::data_integrity_ledger::apply_wal_rows(
                 root,
                 c,
-                &crate::candle_csv::read(&path)?,
+                &fs::read_to_string(&path)?.lines().map(Row::parse).collect::<Result<Vec<_>>>()?,
                 Some("wal_aborted_retry"),
                 permit,
             )?;
@@ -1501,10 +1605,13 @@ pub fn merge_runtime<'a>(
     match permit {
         RuntimeWritePermit::Legacy(legacy) => merge(legacy, root, path, input, period, mode),
         RuntimeWritePermit::New(new_permit) => {
+            let c = coordinate(root, path)?;
+            new_permit.check_coordinate(Path::new(root), &c)?;
+            ensure_new_wal_ready(new_permit, root, &c)?;
             let rows = merged_rows(root, path, input.take_rows()?, period, mode)?;
             let mut image = input.with_rows(rows)?;
             image.replace_image &= matches!(mode, MergeMode::Replace);
-            commit_new(new_permit, root, path, image)
+            commit_new_after_recovery(new_permit, root, path, image)
         }
     }
 }
@@ -1518,7 +1625,7 @@ fn merged_rows(
 ) -> Result<Vec<Row>> {
     let c = coordinate(root, path)?;
     let old = crate::candle_csv::read(path)?;
-    crate::candle_provenance::verify(root, &c, &old)?;
+    crate::candle_authority::verify_received(root, &c, &mut crate::candle_authority::Rows::Slice(&old), None)?;
     let mut map: BTreeMap<i64, Row> = BTreeMap::new();
     for mut row in old {
         normalize(&mut row, period)?;
@@ -2431,6 +2538,19 @@ mod tests {
             MergeMode::Upsert,
         )
         .unwrap();
+        use crate::historical_reader::{self as history, AssetClass, HistoricalKey};
+        struct NoRequests;
+        impl history::BackfillSink for NoRequests {
+            fn submit(&self, _: history::BackfillRequest) -> Result<(), String> {
+                panic!("손상 재현에서 수집 요청 금지");
+            }
+        }
+        let key = HistoricalKey { asset: AssetClass::EquityKr, market: "krx".into(), symbol: "005930".into(), timeframe: "D".into() };
+        let cache = history::HistoricalCandleCache::new();
+        let snapshot = history::HistoricalReadSnapshot::new(history::HistoricalAuthorityProof::capture(&root).unwrap());
+        let cold = cache.load_required(&root, key.clone(), "uncover", None, None, &snapshot,
+            || history::read_required(&root, key.clone(), None, None, &NoRequests).map_err(|e| e.to_string())).unwrap();
+        assert_eq!(cold.as_ref(), &[candle(DAY, 100.0)]);
         let wal = wal_path(&root, &c);
         let original = fs::read(&wal).unwrap();
         OpenOptions::new()
@@ -2445,8 +2565,18 @@ mod tests {
         broken[12] ^= 1;
         fs::write(&wal, broken).unwrap();
         recover_all(&root).unwrap();
-        assert!(readable(&path));
-        assert_eq!(crate::candle_csv::read(&path).unwrap()[0].candle, candle(DAY, 100.0));
+        assert!(!readable(&path));
+        assert!(crate::candle_csv::read(&path).unwrap_err().to_string().contains("recovery_conflict"));
+        assert!(history::read_required(&root, key.clone(), None, None, &NoRequests).unwrap_err().to_string().contains("recovery_"));
+        assert!(cache.load_required(&root, key, "uncover", None, None, &snapshot,
+            || panic!("confirmed pending must reject the warm cache")).is_err());
+        let before = fs::read(&wal).unwrap();
+        assert!(merge(
+            &crate::series_ledger_store::legacy_write(&root).unwrap(),
+            &root, &path, proof_rows(&root, &path, "ls", &[candle(DAY, 101.0)]),
+            "D", MergeMode::Upsert,
+        ).is_err());
+        assert_eq!(fs::read(&wal).unwrap(), before);
         let other = Path::new(&root).join("candle-store/krx/D/000660.csv");
         let healthy = proof_rows(&root, &other, "ls", &[candle(DAY, 100.0)]);
         merge(
@@ -2508,21 +2638,37 @@ mod tests {
                 }
             }
             recover_all(&root).unwrap();
-            assert!(readable(&path), "{damage}");
             if damage == "canonical" {
+                assert!(!readable(&path));
                 assert!(crate::candle_csv::read(&path).is_err());
             } else {
                 assert_eq!(crate::candle_csv::read(&path).unwrap()[0].candle, candle(DAY, 100.0));
             }
-            assert!(fs::read_to_string(marker(&path))
-                .unwrap()
-                .contains("critical"));
-            assert!(recover_coordinate(
-                &crate::series_ledger_store::legacy_write(&root).unwrap(),
-                &root,
-                &path
-            )
-            .is_err());
+            if damage == "canonical" {
+                assert!(fs::read_to_string(marker(&path)).unwrap().contains("critical"));
+            }
+            let recovery = recover_coordinate(
+                &crate::series_ledger_store::legacy_write(&root).unwrap(), &root, &path,
+            );
+            if damage == "canonical" {
+                assert!(recovery.is_err());
+            } else {
+                recovery.unwrap();
+                let next = proof_rows(&root, &path, "ls", &[candle(DAY + 86400, 101.0)]);
+                let next_proof = next[0].proof_id.clone();
+                merge(&crate::series_ledger_store::legacy_write(&root).unwrap(), &root, &path, next, "D", MergeMode::Upsert).unwrap();
+                assert_eq!(crate::candle_csv::read(&path).unwrap().iter().map(|r| r.candle).collect::<Vec<_>>(),
+                    vec![candle(DAY, 100.0), candle(DAY + 86400, 101.0)]);
+                if damage == "proof" {
+                    // Missing first proof must not hide a later raw checksum defect.
+                    let proof: serde_json::Value = serde_json::from_slice(&fs::read(crate::candle_provenance::path(&root, &next_proof)).unwrap()).unwrap();
+                    let incoming = proof_rows(&root, &path, "ls", &[candle(DAY + 2 * 86400, 102.0)]);
+                    fs::write(Path::new(&root).join(proof["provider_proofs"][0]["raw_response_ref"].as_str().unwrap()), b"changed").unwrap();
+                    let before = fs::read(wal_path(&root, &c)).unwrap();
+                    assert!(merge(&crate::series_ledger_store::legacy_write(&root).unwrap(), &root, &path, incoming, "D", MergeMode::Upsert).is_err());
+                    assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), before);
+                }
+            }
             assert!(!c.is_empty());
             fs::remove_dir_all(root).unwrap();
         }
@@ -3011,7 +3157,9 @@ fn new_projection_from_wal(
         return Ok(ProjectionCheck::MissingOrStaleReceipt);
     };
     if stored != c {
-        bail!("recovery_scope_unresolved: WAL descriptor/record coordinate mismatch");
+        // The independently validated descriptor/filename identifies c. The
+        // foreign PREPARE is damage to this journal, not to the other series.
+        return Ok(ProjectionCheck::EvidenceConflict);
     }
     // A tx ID becomes a settled filename only on the write path. Opaque IDs
     // remain supported, but a WAL cannot make recovery escape its directory.
@@ -3022,9 +3170,6 @@ fn new_projection_from_wal(
         return Ok(ProjectionCheck::MissingOrStaleReceipt);
     }
     let path = canonical(root, c)?;
-    if !readable(&path) {
-        return Ok(ProjectionCheck::EvidenceConflict);
-    }
     let actual_sha = if replacement_aborted || !committed {
         match crate::candle_authority::hash_file(&path, crate::boot_recovery_metrics::Source::Csv) {
             Ok(hash) => hash,
@@ -3067,7 +3212,12 @@ fn new_projection_from_wal(
         Err(error) if crate::candle_authority::is_not_found(&error) => return Ok(ProjectionCheck::EvidenceConflict),
         Err(error) => return Err(error),
     };
-    let row_count = match crate::candle_authority::verify(root, c, &mut source, Some(&proof_ids)) {
+    let verification = if applied {
+        crate::candle_authority::verify_received(root, c, &mut source, Some(&proof_ids))
+    } else {
+        crate::candle_authority::verify(root, c, &mut source, Some(&proof_ids))
+    };
+    let row_count = match verification {
         Ok(count) => count,
         Err(error) if crate::candle_authority::is_not_found(&error) => return Ok(ProjectionCheck::EvidenceConflict),
         Err(error) if is_storage_error(&error) => return Err(error).context("row provenance authority"),

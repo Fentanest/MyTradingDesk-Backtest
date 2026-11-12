@@ -362,6 +362,7 @@ struct Observation {
     detail: Option<String>,
     pending: bool,
     scope_unresolved: bool,
+    coordinate_mismatch: bool,
 }
 impl Observation {
     fn new() -> Self {
@@ -376,6 +377,7 @@ impl Observation {
             detail: None,
             pending: false,
             scope_unresolved: false,
+            coordinate_mismatch: false,
         }
     }
     fn observe(&mut self, dir: &Dir, path: &str, h: &StoreHandle) -> Result<usize> {
@@ -459,16 +461,17 @@ fn classify(error: &anyhow::Error, scope: bool) -> Outcome {
     }
     // A proof parsing pass wraps read failures in serde_json::Error; its
     // source chain need not expose the original std::io::Error to anyhow.
-    if let Some(kind) = error
+    if let Some(_kind) = error
         .downcast_ref::<serde_json::Error>()
         .and_then(serde_json::Error::io_error_kind)
     {
-        if kind != io::ErrorKind::NotFound {
-            return Outcome::Unavailable;
-        }
+        return Outcome::Unavailable;
     }
     if let Some(e) = error.downcast_ref::<io::Error>() {
-        if e.kind() != io::ErrorKind::NotFound {
+        // Transient/local IO cannot revoke trust in every coordinate. Missing
+        // required scope evidence remains a trust failure; optional absence
+        // is classified outside scope.
+        if e.kind() != io::ErrorKind::NotFound || !scope {
             return Outcome::Unavailable;
         }
     }
@@ -677,6 +680,7 @@ fn prepare(
         Ok(())
     })();
     if let Err(error) = result {
+        o.coordinate_mismatch = error.is::<crate::candle_wal::AuditWalCoordinateMismatch>();
         o.candidate = Some(classify(&error, scope));
         o.detail = Some(format!("{error:#}"));
     }
@@ -1078,6 +1082,11 @@ pub(crate) fn inspect_test_clock(
 #[cfg(test)]
 pub(crate) fn test_classify(error: &anyhow::Error) -> Outcome {
     classify(error, false)
+}
+
+#[cfg(test)]
+pub(crate) fn test_classify_scope(error: &anyhow::Error) -> Outcome {
+    classify(error, true)
 }
 
 #[cfg(test)]

@@ -175,8 +175,12 @@ fn boot_fast_startup_incomplete_conditions_fall_back_without_marker_repair() {
             _ => unreachable!(),
         }
         let counts = startup_counts(&data);
-        assert_eq!(counts.skipped_settled, u64::from(damage == "marker"), "{damage}");
-        assert_eq!(counts.full_attempted, u64::from(damage != "marker"), "{damage}");
+        // A marker triggers actual revalidation, never a refusal by presence.
+        assert_eq!(counts.skipped_settled, 0, "{damage}");
+        assert_eq!(counts.full_attempted, 1, "{damage}");
+        if damage == "marker" {
+            assert_eq!(crate::candle_csv::read(&data.path().join(c)).unwrap(), rows(&data, c, DAY));
+        }
         if damage == "missing-settled" {
             assert!(!settled.exists());
         }

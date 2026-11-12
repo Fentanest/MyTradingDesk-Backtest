@@ -303,6 +303,9 @@ impl HistoricalGeneration {
     }
 
     pub(crate) fn is_current(&self) -> bool {
+        let Some(path) = self.store_path() else { return false; };
+        let Ok(c) = crate::candle_wal::coordinate(&self.data_root, &path) else { return false; };
+        if crate::candle_wal::check_recovery_state(&self.data_root, &c).is_err() { return false; }
         let Ok(authority) = HistoricalAuthorityProof::capture(&self.data_root) else {
             return false;
         };
@@ -421,6 +424,10 @@ impl HistoricalCandleCache {
         let path = physical
             .store_path(data_root)
             .map_err(|error| HistoricalCacheLoadError::Source(error.to_string()))?;
+        let c = crate::candle_wal::coordinate(data_root, &path)
+            .map_err(|e| HistoricalCacheLoadError::Source(e.to_string()))?;
+        crate::candle_wal::check_recovery_state(data_root, &c)
+            .map_err(|e| HistoricalCacheLoadError::Source(e.to_string()))?;
         let before = HistoricalStoreProof::capture(data_root, &physical, snapshot);
         let indexed = self.inner.lock().unwrap().entries.get(&cache_key).cloned();
         if let Ok(proof) = &before {
@@ -705,15 +712,22 @@ fn read_required_inner(
     let path = key.store_path(data_root)?;
     crate::candle_trash::require_visible(data_root, key.asset.as_str(), &key.symbol)
         .map_err(|reason| HistoricalReadError::InvalidStore { path:path.clone(), line:0, reason })?;
+    crate::candle_wal::check_readable(&path).map_err(|error| HistoricalReadError::InvalidStore {
+        path: path.clone(), line: 0, reason: format!("recovery_conflict: {error:#}"),
+    })?;
     let text = match std::fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => {
             #[cfg(test)]
             record_file_read(text.len());
             text
         }
-        Ok(_) | Err(_) => {
+        Ok(_) => return emit_store_miss(key, required_start_ts, required_end_ts, sink),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return emit_store_miss(key, required_start_ts, required_end_ts, sink);
         }
+        Err(error) => return Err(HistoricalReadError::InvalidStore {
+            path: path.clone(), line: 0, reason: error.to_string(),
+        }),
     };
     let mut rows = Vec::new();
     let mut previous_ts = None;
