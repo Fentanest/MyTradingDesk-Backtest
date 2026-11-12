@@ -1476,10 +1476,11 @@ class LeanBacktestService:
         # Official periods are direct inputs, never synthesized from D rows.
         period = {"1d": "D", "1w": "W", "1mo": "M", "1y": "Y"}[normalize_interval(interval)]
         try:
-            return await self.candle_store.fetch_equity(
+            bars = await self.candle_store.fetch_equity(
                 market=market, symbol=symbol, timeframe=period,
                 start_date=start_date, end_date=end_date, execution=True,
             )
+            return [bar for bar in bars if start_date <= bar.time.date() <= end_date]
         except CandleStoreError as exc:
             kind = EQUITY_INPUTS[market]["name"] + " 일봉" if period == "D" else "주식 기간봉"
             raise LeanBacktestError(candle_store_guidance(exc, symbol, kind)) from exc

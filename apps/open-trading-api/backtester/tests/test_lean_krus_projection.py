@@ -162,6 +162,7 @@ async def test_common_daily_error_cause_and_finality_are_preserved(tmp_path,mark
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('interval,label,last_date', [
+    ('1d', datetime(2024,5,3), datetime(2024,5,3)),
     ('1w', datetime(2024,5,3), datetime(2024,5,5)),
     ('1mo', datetime(2024,5,31), datetime(2024,5,31)),
     ('1y', datetime(2024,12,31), datetime(2024,12,31)),
@@ -171,6 +172,7 @@ async def test_primary_period_clock_matches_auxiliary_and_emitted_reader(tmp_pat
     from lean_backend.auxiliary import visible_rows
     from kis_backtest.codegen.generator import emit_equity_data_class
     row = Bar(time=label, open=1, high=3, low=1, close=2, volume=99)
+    future = Bar(time=datetime(2027,1,1), open=900, high=999, low=800, close=950, volume=999)
     def authority(request):
         raise AssertionError(f'unexpected transport: {request.method} {request.url}')
     for market, symbol in [('krx', '005930'), ('us', 'AAPL')]:
@@ -178,21 +180,31 @@ async def test_primary_period_clock_matches_auxiliary_and_emitted_reader(tmp_pat
                                      transport=httpx.MockTransport(authority))
         async def fetch_equity(**kwargs):
             assert kwargs['market'] == market and kwargs['execution'] is True
-            return [row]
+            return [row, future]
         store.fetch_equity = fetch_equity
         service = build_test_service(tmp_path / market, gateway=object(), candle_store=store)
         workspace = service._prepare_workspace('period-clock')
         start, end = date(2024,1,1), date(2024,12,31)
-        await service._prepare_equity_daily(workspace, [symbol], start, end, interval, 'prod', market)
-        projected = await visible_rows(store, [row], 'self', interval, interval, start, end, market)
+        warnings = await service._prepare_equity_daily(workspace, [symbol], start, end, interval, 'prod', market)
+        assert warnings == []
+        projected = await visible_rows(store, [row, future], 'self', interval, interval, start, end, market)
         expected = last_date
+        assert len(projected) == 1 and projected[0][0] == row
         assert projected[0][1] == int(expected.replace(tzinfo=UTC).timestamp())
         path = workspace.data_dir / 'equity' / ('krx' if market == 'krx' else 'usa') / 'daily' / f'{symbol.lower()}.csv'
         lines = path.read_text().splitlines()
         assert len(lines) == 1
+        assert '2027' not in lines[0]
         assert [float(value) for value in lines[0].split(',')[1:]] == [1,3,1,2,99]
         class Data(dict):
-            pass
+            # PythonData inherits BaseData.EndTime == Time unless overridden.
+            @property
+            def EndTime(self):
+                return getattr(self, '_end_time', self.Time)
+
+            @EndTime.setter
+            def EndTime(self, value):
+                self._end_time = value
         ns = dict(PythonData=Data, datetime=datetime)
         exec(emit_equity_data_class('Equity', 'krx' if market == 'krx' else 'usa', True), ns)
         emitted = ns['Equity']().Reader(type('Config', (), {'Symbol':symbol})(), lines[0], None, False)

@@ -31,7 +31,10 @@ def availability(bar, target, timeframe, base_timeframe, equity_market="krx"):
 
 
 async def visible_rows(store, rows, target, timeframe, base_timeframe, start, end, equity_market="krx"):
-    return [(row, availability(row, target, timeframe, base_timeframe, equity_market)) for row in rows]
+    # Request bounds are independent of calendar/proof/finality. A stray row
+    # outside the requested input window cannot enter a primary/auxiliary CSV.
+    return [(row, availability(row, target, timeframe, base_timeframe, equity_market))
+            for row in rows if start <= row.time.date() <= end]
 
 
 async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *, equity_market="krx", equity_reader=None):
