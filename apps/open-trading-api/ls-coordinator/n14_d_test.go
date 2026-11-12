@@ -252,7 +252,7 @@ func TestN14DWindowIsBoundToCallerSignature(t *testing.T) {
 
 func TestN14DPermitPreservesWindowIdentity(t *testing.T) {
 	window := n14DWindow(t, 2026, time.October, 30)
-	coordinator := NewCoordinator("", map[string]time.Duration{"g3204": time.Millisecond})
+	coordinator := NewCoordinator(filepath.Join(t.TempDir(), "ledger.jsonl"), map[string]time.Duration{"g3204": time.Millisecond})
 	defer coordinator.Close()
 	permit, err := coordinator.Acquire(context.Background(), AcquireRequest{
 		Caller: "core-engine", TR: "g3204", Lane: "background", WorkUnit: "bucket", ExecutionWindow: window,

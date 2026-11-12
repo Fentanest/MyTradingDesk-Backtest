@@ -375,7 +375,7 @@ func TestHMACSecretIsCreatedWithNarrowModeAndRequired(t *testing.T) {
 		paths[principal] = path
 	}
 	t.Setenv("LS_COORDINATOR_AUTH_KEYS", "api-gateway="+paths["api-gateway"]+",core-engine="+paths["core-engine"]+",ingestion="+paths["ingestion"]+",repair-operator="+paths["repair-operator"])
-	coordinator := NewCoordinator("", map[string]time.Duration{"oauth2-token": time.Millisecond})
+	coordinator := NewCoordinator(filepath.Join(t.TempDir(), "ledger.jsonl"), map[string]time.Duration{"oauth2-token": time.Millisecond})
 	defer coordinator.Close()
 	egress, err := NewCandleEgress(coordinator, root)
 	if err != nil {
