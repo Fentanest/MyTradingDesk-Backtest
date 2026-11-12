@@ -52,11 +52,26 @@ pub struct GraphSeriesData {
     pub context_by_symbol: HashMap<String, RuntimeSeriesContext>,
 }
 
+#[derive(Debug)]
+enum BenchmarkOperandError { Unavailable(String), Read(String) }
+impl std::fmt::Display for BenchmarkOperandError {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str(match self {Self::Unavailable(message)|Self::Read(message)=>message})
+    }
+}
+
 fn load_benchmark_operand(
     cache: &crate::historical_reader::HistoricalCandleCache, data_root: &str,
-    market: &str, timeframe: &str, target: &str,
-) -> Result<Vec<Candle>, String> {
-    crate::benchmark_store::read_optional(cache,data_root,market,timeframe,target)
+    market: &str, timeframe: &str, target: &str, minimum_bars: usize,
+) -> Result<Vec<Candle>, BenchmarkOperandError> {
+    let rows=crate::benchmark_store::read_optional(cache,data_root,market,timeframe,target)
+        .map_err(BenchmarkOperandError::Read)?;
+    if rows.len()<minimum_bars {
+        return Err(BenchmarkOperandError::Unavailable(format!(
+            "SERIES_INPUT_UNAVAILABLE: backtest benchmark {target}@{timeframe} store 봉이 {}/{}개라 준비되지 않았습니다",
+            rows.len(),minimum_bars)));
+    }
+    Ok(rows)
 }
 
 fn norm_ymd(input: &str) -> String {
@@ -473,13 +488,13 @@ pub fn build_graph_series(
                     "krx"
                 };
                 // Benchmark data absence leaves only this beta/alpha node without a value.
-                let raw=load_benchmark_operand(cache,data_root,store_market,&request.timeframe,&resolved)?;
-                if raw.len()<request.minimum_bars {
-                    context.benchmark_errors.insert(request.node_id.clone(),format!(
-                        "SERIES_INPUT_UNAVAILABLE: backtest benchmark {resolved}@{} store 봉이 {}/{}개라 준비되지 않았습니다",
-                        request.timeframe,raw.len(),request.minimum_bars));
-                    continue;
-                }
+                let raw=match load_benchmark_operand(cache,data_root,store_market,&request.timeframe,&resolved,request.minimum_bars) {
+                    Ok(rows)=>rows,
+                    Err(BenchmarkOperandError::Unavailable(message))=>{
+                        context.benchmark_errors.insert(request.node_id.clone(),message);continue;
+                    }
+                    Err(BenchmarkOperandError::Read(error))=>return Err(error),
+                };
                 let raw=proven.period_visibility(store_market,&request.timeframe,raw)?;
                 let raw = up_to(raw, end_ts);
                 let source_ref = plan.nodes.get(&request.node_id)
@@ -851,13 +866,13 @@ mod tests {
         assert!(
             load_benchmark_operand(&cache, data_root, "krx", "1d", "kospi", 2)
                 .unwrap_err()
-                .contains("store 봉이 1/2개")
+                .to_string().contains("store 봉이 1/2개")
         );
         std::fs::write(&path, "1704153600,100,100,100,100,10\nbad,row\n").unwrap();
         assert!(
             load_benchmark_operand(&cache, data_root, "krx", "1d", "kospi", 1)
                 .unwrap_err()
-                .contains("invalid candle-store row")
+                .to_string().contains("invalid candle-store row")
         );
         let mut row = crate::candle_csv::Row::legacy(Candle::new(
             1_704_153_600,
@@ -872,7 +887,7 @@ mod tests {
         assert!(
             load_benchmark_operand(&cache, data_root, "krx", "1d", "kospi", 1)
                 .unwrap_err()
-                .contains("row_hash mismatch")
+                .to_string().contains("row_hash mismatch")
         );
         std::fs::remove_dir_all(root).unwrap();
     }
