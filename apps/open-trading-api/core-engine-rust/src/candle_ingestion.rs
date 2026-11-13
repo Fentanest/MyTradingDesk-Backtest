@@ -1747,7 +1747,7 @@ fn validate_registration_key(key: &IngestionKey) -> Result<()> {
             return Err(anyhow!("unsafe registration component"));
         }
     }
-    if key.asset == "equity_kr" && (!matches!(key.market.as_str(),"krx"|"nxt"|"unified")
+    if key.asset == "equity_kr" && (!matches!(key.market.as_str(),"krx"|"nxt"|"unified"|"J"|"NX"|"UN")
         || key.symbol.len()!=6 || !key.symbol.bytes().all(|b|b.is_ascii_alphanumeric())) {
         return Err(anyhow!("asset/market/symbol mismatch: KR equity requires a KR venue and six ASCII alphanumeric characters"));
     }
