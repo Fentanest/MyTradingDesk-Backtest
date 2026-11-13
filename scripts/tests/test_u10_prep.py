@@ -283,6 +283,28 @@ class U10PrepTests(unittest.TestCase):
             with self.assertRaises(u.Stop): runner.run()
             self.assertFalse(any(p.endswith('/apply') for _,p,_ in trace))
 
+    def test_run_observation_503_blocks_admission_alone_and_with_calendar_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'health.json'
+            sample = dict(observed_unix=time.time(), rps=1, error_rate=0,
+                          calendar_ready=False,
+                          alarm=['observation_temporarily_unavailable'])
+            def write(endpoints):
+                path.write_text(json.dumps(sample | dict(observation_failures=[
+                    dict(endpoint=endpoint, http_status=503, timeout=False)
+                    for endpoint in endpoints])))
+                return path.read_bytes()
+
+            calendar_only = write(['calendar'])
+            self.assertTrue(u.health(path, directory, 1, 5, 0))
+            self.assertEqual(path.read_bytes(), calendar_only)
+            for endpoints in (['run'], ['calendar', 'run']):
+                with self.subTest(endpoints=endpoints):
+                    before = write(endpoints)
+                    with self.assertRaisesRegex(u.Stop, '^provider/binding/calendar alarm$'):
+                        u.health(path, directory, 1, 5, 0)
+                    self.assertEqual(path.read_bytes(), before)
+
     def test_health_thresholds_and_freshness_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/'health.json'
