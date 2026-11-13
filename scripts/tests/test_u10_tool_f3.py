@@ -20,7 +20,7 @@ class PageFailureGateway(FakeGateway):
         self.reservations = []
         self.candidate = dict(termination='page_fetch_failed', calls=121, remaining_calls=391,
                               cursor=self.cursor, pending=None)
-        self.status = dict(run_id='fixture', coordinate_count=1, calls=3977, remaining_calls=61559,
+        self.status = dict(approval_file_sha256=None, run_id='fixture', coordinate_count=1, calls=3977, remaining_calls=61559,
                            artifact_sha256='a'*64, inspecting=False, applying=False,
                            inspection_result={'inspection': 'complete'},
                            settled_count=0, applied_count=0, unsettled_count=0, failed_count=0)
@@ -43,7 +43,7 @@ class PageFailureGateway(FakeGateway):
             return dict(run_id='fixture')
         if '?coordinate_index=' in path:
             self.trace.append((method, path, body))
-            return dict(run_id='fixture', index=0, coordinate=self.coordinates[0],
+            return dict(approval_file_sha256=None, run_id='fixture', index=0, coordinate=self.coordinates[0],
                         artifact_sha256=self.status['artifact_sha256'],
                         eligible=not self.persistent and self.inspects > 0,
                         candidate=copy.deepcopy(self.candidate))

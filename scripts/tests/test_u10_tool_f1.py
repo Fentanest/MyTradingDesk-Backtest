@@ -21,14 +21,15 @@ class FakeGateway:
     def request(self, method, path, body=None, **_):
         self.trace.append((method, path, body))
         if path.endswith('/reimport/status'):
-            return dict(current_approval_file_sha256=self.approval_sha, current_approval_entry_count=self.approval_count, runs=[])
+            return dict(current_approval_source='operational', badrow_policy_version=1, current_approval_revision=1,
+                        current_approval_file_sha256=self.approval_sha, current_approval_entry_count=self.approval_count, runs=[])
         if path.endswith('/collectors/status'):
             return dict(paused=True, drained=True)
         if path.endswith('/challenges'):
             return dict(challenge_id='fake')
         if method == 'POST' and path.endswith('/inspect'):
             self.inspects += 1
-            self.status = dict(approval_file_sha256=self.approval_sha if self.approval_count else None, run_id='fixture', coordinate_count=len(self.coordinates),
+            self.status = dict(approval_file_sha256=self.approval_sha, run_id='fixture', coordinate_count=len(self.coordinates),
                                calls=self.inspects, remaining_calls=100,
                                artifact_sha256=None if self.waiting else 'a'*64,
                                inspecting=self.waiting, applying=False,

@@ -108,7 +108,7 @@ class HealthSamplerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, server() as (base, trace, _):
             folder = Path(directory)
             source, state, health = (folder/n for n in ("input.json", "state.json", "health.json"))
-            document = dict(family="reimport", coordinates=[dict(
+            document = dict(family="reimport", row_exception_approval=dict(approval_file_sha256="b"*64, entry_count=0), coordinates=[dict(
                 venue="krx", period="D", code="005930", start="20260102", target="20261013")])
             source.write_text(json.dumps(document))
             state.write_text('{"batches":[{"coordinates":[]}]}')

@@ -34,7 +34,8 @@ class U10ToolF2Tests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             runner = u.Runner(Path(directory)/'state.json',
-                              u.plan(dict(family='reimport', coordinates=gateway.coordinates)),
+                              u.plan(dict(family='reimport', coordinates=gateway.coordinates,
+                                          row_exception_approval=dict(approval_file_sha256=gateway.approval_sha, entry_count=0))),
                               u.HTTP('http://fake.invalid', None),
                               lambda waiting=False: guards.append((now[0], waiting)),
                               timeout=timeout, action_interval=0)
