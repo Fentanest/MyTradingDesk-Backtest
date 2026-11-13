@@ -768,6 +768,7 @@ mod structural_count_tests {
     }
     #[test]
     fn uncover_c72_macd_shared_c1_window_readiness_and_right_confirmation() {
+        use crate::indicators::{macd_divergence_bull, macd_divergence_bear};
         let fixture:serde_json::Value=serde_json::from_str(include_str!("../../../../contracts/strategy/macd-divergence-c1.json")).unwrap();
         let prices=fixture["prices"].as_array().unwrap().iter().map(|v|v.as_f64().unwrap()).collect::<Vec<_>>();
         let bull=macd_divergence_bull(&prices,12,26,9,3,20);
