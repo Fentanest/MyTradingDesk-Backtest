@@ -37,6 +37,8 @@ func testEgressWithLedgerFailure(t *testing.T, handler http.HandlerFunc, appendF
 	coordinator := newCoordinator(filepath.Join(t.TempDir(), "repair-ledger", "ls-request-ledger.jsonl"), map[string]time.Duration{
 		"oauth2-token": time.Millisecond,
 		"t8451":        time.Millisecond,
+		"t8412":        time.Millisecond,
+		"t8452":        time.Millisecond,
 		"g3204":        time.Millisecond,
 		"g3203":        time.Millisecond,
 		"CSPAT00601":   time.Millisecond,
