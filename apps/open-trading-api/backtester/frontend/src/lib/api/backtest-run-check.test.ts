@@ -15,7 +15,7 @@ visit(tree);
 assert.ok(callback);
 const compiled = ts.transpile(`return (${callback});`, { target: ts.ScriptTarget.ES2022 });
 
-for (const scenario of ["network", "unavailable", "invalid-document", "hash-change"] as const) {
+for (const scenario of ["network", "unavailable", "invalid-document", "hash-change", "unsupported", "supported"] as const) {
   test(`run check ${scenario}: preflight errors stay visible and only supported results submit`, async () => {
     const submissions: unknown[][] = [];
     const errors: unknown[] = [];
@@ -46,8 +46,15 @@ for (const scenario of ["network", "unavailable", "invalid-document", "hash-chan
     };
     const run = new Function(...Object.keys(bindings), compiled)(...Object.values(bindings));
     await run();
-    assert.equal(submissions.length, ["invalid-document", "hash-change"].includes(scenario) ? 0 : 1);
-    assert.equal(errors.at(-1), scenario === "invalid-document" ? "기간은 1 이상이어야 합니다." : scenario === "hash-change" ? "실행 설정이 바뀌었습니다. 다시 확인해 주세요." : "실행 서버의 실제 오류");
+    // D3 retires the old advisory bypass: only an affirmative, unchanged
+    // preflight may submit. Network/unavailable are failures, not permission.
+    assert.equal(submissions.length, scenario === "supported" ? 1 : 0);
+    const expected = {
+      network: "사전 확인 서버에 연결하지 못했습니다.", unavailable: "실행 조건 검사 실패 사유",
+      "invalid-document": "기간은 1 이상이어야 합니다.", "hash-change": "실행 설정이 바뀌었습니다. 다시 확인해 주세요.",
+      unsupported: "실행 조건 검사 실패 사유", supported: "실행 서버의 실제 오류",
+    };
+    assert.equal(errors.at(-1), expected[scenario]);
     if (submissions.length) assert.deepEqual(submissions[0].slice(0, 4), ["fixture yaml", ["005930"], "2026-01-01", "2026-01-02"]);
   });
 }
