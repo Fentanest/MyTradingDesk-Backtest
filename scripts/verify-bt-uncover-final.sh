@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Required BT-UNCOVER candidate gate: default regressions AND real offline LEAN.
+# Required BT-UNCOVER gate: backend, operational scripts, and real offline LEAN.
 set -euo pipefail
 task_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$task_root"
@@ -13,6 +13,8 @@ echo "BT_UNCOVER_FINAL_ARTIFACTS=$task_artifacts"
 export PYTHONPATH="$task_root/apps/open-trading-api/backtester${PYTHONPATH:+:$PYTHONPATH}"
 PYTEST_ADDOPTS='' nice -n 15 "$task_python" -m pytest -q \
   apps/open-trading-api/backtester/tests --junitxml="$task_artifacts/python.xml"
+PYTEST_ADDOPTS='' nice -n 15 "$task_python" -m pytest -q \
+  scripts/tests --junitxml="$task_artifacts/scripts.xml"
 RUN_REAL_LEAN_DEFAULTS=1 R_TEST_LEAN_DEFAULT_OUTPUT="$task_artifacts/lean-defaults.json" \
   PYTEST_ADDOPTS='' nice -n 15 "$task_python" -m pytest -q -s \
   apps/open-trading-api/backtester/tests/lean_defaults_numeric_probe.py \
@@ -25,7 +27,7 @@ import sys
 import xml.etree.ElementTree as ET
 root = Path(sys.argv[1])
 counts = {}
-for stage in ('python', 'lean'):
+for stage in ('python', 'scripts', 'lean'):
     cases = list(ET.parse(root / f'{stage}.xml').getroot().iter('testcase'))
     assert cases, f'{stage}: no selected tests'
     assert all(case.find('failure') is None and case.find('error') is None for case in cases)
@@ -57,5 +59,5 @@ assert observed == evidence['finite_fields'], 'finite field metadata mismatch'
 assert sum(observed.values()) == 38, 'finite field count'
 
 (root / 'required-tests.json').write_text(json.dumps(counts, indent=2) + '\n')
-print(f"BT_UNCOVER_FINAL: {sum(counts.values())} passed across 2 required stages; skipped=0; {counts}")
+print(f"BT_UNCOVER_FINAL: {sum(counts.values())} passed across 3 required stages; skipped=0; {counts}")
 PY

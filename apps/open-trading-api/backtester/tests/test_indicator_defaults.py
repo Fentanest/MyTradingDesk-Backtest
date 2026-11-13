@@ -182,7 +182,7 @@ def test_custom_observed_price_is_separate_from_first_ready_cross_history():
     assert trace('strategy_history_input') == ([[],[],[(False,0,None)]],[None,None,101.],[None,None,None])
 
 
-@pytest.mark.parametrize('mutation', [None,'drop_pair','finite_count','nonfinite','unequal','empty','seen','exit','indicator'])
+@pytest.mark.parametrize('mutation', [None,'drop_pair','finite_count','nonfinite','unequal','empty','seen','exit','indicator','scripts_missing','scripts_failed'])
 def test_required_gate_checks_numeric_evidence_contents(tmp_path, mutation):
     """Shape-only validator fixture; it is never real LEAN execution evidence."""
     import copy
@@ -210,8 +210,40 @@ def test_required_gate_checks_numeric_evidence_contents(tmp_path, mutation):
     elif mutation=='seen': evidence['seen']=0
     elif mutation=='exit': evidence['exit_code']=1
     elif mutation=='indicator': pairs['unknown']=pairs.pop('beta')
-    for stage in ('python','lean'):
+    for stage in ('python','scripts','lean'):
         (tmp_path/f'{stage}.xml').write_text('<testsuite tests="1"><testcase name="validator-shape-input"/></testsuite>')
+    if mutation=='scripts_missing': (tmp_path/'scripts.xml').unlink()
+    elif mutation=='scripts_failed': (tmp_path/'scripts.xml').write_text('<testsuite><testcase name="failed-script"><failure/></testcase></testsuite>')
     (tmp_path/'lean-defaults.json').write_text(json.dumps(evidence))
     result = subprocess.run([sys.executable,'-c',checker,str(tmp_path)],cwd=repo,capture_output=True,text=True)
     assert result.returncode == (0 if mutation is None else 1), result.stdout+result.stderr
+
+
+def test_required_gate_propagates_script_failure_before_real_lean(tmp_path):
+    """Run the actual shell gate with a local executable as its stage runner."""
+    import os
+    import subprocess
+    import sys
+    repo = Path(__file__).resolve().parents[4]
+    runner = tmp_path/'fake-python'
+    trace = tmp_path/'stages.jsonl'
+    runner.write_text('#!'+sys.executable+'\n'+textwrap.dedent(r'''
+        import json, os, sys
+        with open(os.environ['D9_GATE_TRACE'], 'a') as stream:
+            stream.write(json.dumps(sys.argv[1:])+'\n')
+        if 'scripts/tests' in sys.argv:
+            raise SystemExit(17)
+        if sys.argv[1:3] == ['-m', 'pytest']:
+            raise SystemExit(0)
+        raise SystemExit(99)
+    '''))
+    runner.chmod(0o700)
+    env = {**os.environ, 'BT_UNCOVER_TEST_PYTHON':str(runner), 'D9_GATE_TRACE':str(trace)}
+    result = subprocess.run(['bash', str(repo/'scripts/verify-bt-uncover-final.sh')],
+                            cwd=repo, env=env, capture_output=True, text=True)
+    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert result.returncode == 17, result.stdout+result.stderr
+    assert len(calls) == 2
+    assert 'apps/open-trading-api/backtester/tests' in calls[0]
+    assert 'scripts/tests' in calls[1]
+    assert all('apps/open-trading-api/backtester/tests/lean_defaults_numeric_probe.py' not in call for call in calls)
