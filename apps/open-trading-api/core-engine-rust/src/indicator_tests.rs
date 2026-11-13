@@ -791,3 +791,57 @@ mod structural_count_tests {
     }
 
 }
+
+#[cfg(test)]
+mod exact_macd_contract_edges {
+    pub(super) fn assert_case(case: &serde_json::Value) {
+        use crate::indicators::{macd,macd_divergence_bull,macd_divergence_bear};
+        let p=&case["params"];
+        let number=|key:&str|p[key].as_u64().unwrap() as usize;
+        let prices=case["prices"].as_array().unwrap().iter().map(|v|v.as_f64().unwrap()).collect::<Vec<_>>();
+        let (fast,slow,signal,span,lookback)=(number("fast"),number("slow"),number("signal"),number("pivot_span"),number("lookback_bars"));
+        let required=crate::c1_preparation::requirements::macd_divergence(lookback as u64,span as u64,(fast.max(slow)-1) as u64).unwrap();
+        assert_eq!(required,case["required_bars"].as_u64().unwrap());
+        let line=macd(&prices,fast,slow,signal).macd;
+        let bull=macd_divergence_bull(&prices,fast,slow,signal,span,lookback);
+        let bear=macd_divergence_bear(&prices,fast,slow,signal,span,lookback);
+        assert_eq!(bull.iter().position(|v|v.is_finite()),Some(case["first_ready_index"].as_u64().unwrap() as usize));
+        for i in 0..prices.len() {
+            if let Some(expected)=case["macd_line"][i].as_f64() {assert!((line[i]-expected).abs()<1e-10);} else {assert!(line[i].is_nan());}
+            for (name,values) in [("bull",&bull),("bear",&bear)] {
+                if let Some(expected)=case[name][i].as_f64() {assert_eq!(values[i],expected,"{} {name} {i}",case["id"]);} else {assert!(values[i].is_nan(),"{} {name} {i}",case["id"]);}
+            }
+        }
+    }
+    #[test]
+    fn d14_exact_lookback_one_and_two_are_missing_then_no_divergence() {
+        let fixture:serde_json::Value=serde_json::from_str(include_str!("../../../../contracts/strategy/macd-divergence-c1.json")).unwrap();
+        for id in ["lookback_one","lookback_two"] {
+            let case=fixture["edge_cases"].as_array().unwrap().iter().find(|c|c["id"]==id).unwrap();
+            assert_case(case);
+            let first=case["first_ready_index"].as_u64().unwrap() as usize;
+            assert!(case["bull"][first-1].is_null());
+            assert_eq!(case["bull"][first],0.);
+        }
+    }
+}
+
+#[cfg(test)]
+mod macd_bear_and_price_context_contract {
+    #[test]
+    fn c72_shared_bear_positive_and_two_s_plus_one_readiness_boundary() {
+        let fixture:serde_json::Value=serde_json::from_str(include_str!("../../../../contracts/strategy/macd-divergence-c1.json")).unwrap();
+        let cases=fixture["edge_cases"].as_array().unwrap();
+        let bear=cases.iter().find(|c|c["id"]=="bear_small_positive").unwrap();
+        super::exact_macd_contract_edges::assert_case(bear);
+        assert_eq!(bear["bear"][12],1.);
+        let proof=&bear["confirmation_evidence"];
+        assert!(proof["right_price"].as_f64().unwrap()>proof["left_price"].as_f64().unwrap());
+        assert!(proof["right_line"].as_f64().unwrap()<proof["left_line"].as_f64().unwrap());
+        let span=cases.iter().find(|c|c["id"]=="span_context_boundary").unwrap();
+        super::exact_macd_contract_edges::assert_case(span);
+        assert_eq!(span["required_bars"],7);
+        assert!(span["bull"][5].is_null());assert_eq!(span["bull"][6],0.);
+        assert!(span["bear"][5].is_null());assert_eq!(span["bear"][6],0.);
+    }
+}

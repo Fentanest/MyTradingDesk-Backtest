@@ -2059,7 +2059,7 @@ class Algorithm(QCAlgorithm):
                 fast = max(int(indicator.params['fast']), 1)
                 slow = max(int(indicator.params['slow']), 1)
                 signal = max(int(indicator.params['signal']), 1)
-                lookback = max(int(indicator.params['lookback_bars']), 2)
+                lookback = int(indicator.params['lookback_bars'])
                 pivot_span = max(int(indicator.params['pivot_span']), 1)
                 lines.append(
                     f"            self.indicators[symbol]['{alias}'] = "
@@ -2597,7 +2597,7 @@ class Algorithm(QCAlgorithm):
                 )
 
             elif ind.id == "macd_divergence":
-                lookback = max(int(ind.params['lookback_bars']), 2)
+                lookback = int(ind.params['lookback_bars'])
                 pivot_span = max(int(ind.params['pivot_span']), 1)
                 window = lookback + pivot_span * 2 + 4
                 required = IndicatorValidator._calculate_warmup('macd_divergence', ind.params)

@@ -7,7 +7,7 @@
   "path_base": "contracts/strategy",
   "self_hash": "excluded (no recursive manifest hashing)",
   "files": {
-    "macd-divergence-c1.json": "42185c47e96a521a7156239833aa7a00c43331d6f9871313bc0759296649f26b",
+    "macd-divergence-c1.json": "97be0f820a9d410febfb06f174c7573c5c8b399438b19535f2f7142582a1ac7a",
     "fixtures/F06-daily-ma-limit.wts.kis.yaml": "d7aa5731b241785ff4ea02033bf218c17134f8293dfaa75dc8c496c81d7b5a2d",
     "fixtures/F12-risk-policy.wts.json": "1970d85e26478524363910df7cc628c7a094f303b134df5e6efffa68232e48b0",
     "fixtures/F15-protect-exit.json": "92709330b6109d69204252e445d3a0640b5c2d7c85f4ce3083a0fb231756fd2a",
