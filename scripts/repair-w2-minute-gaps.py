@@ -261,6 +261,10 @@ class LSClient:
                     "cts_date": cts_date,
                     "cts_time": cts_time,
                     "comp_yn": "N",
+                    # KRX repair uses its regular session. NXT/F4 and unified
+                    # requests retain pre/after trading: a one-character blank
+                    # is the documented whole-series selector, not omission.
+                    "krx_mmk_gubun": " " if tr == "t8452" and exchange in {"N", "U"} else "Y",
                 }
                 if tr == "t8452":
                     request_block["exchgubun"] = exchange
