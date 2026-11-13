@@ -823,13 +823,11 @@ class IndicatorValidator:
         elif indicator_id == "rsi_regime":
             return params['period'] + params['lookback_bars'] + 2
         elif indicator_id == "macd_divergence":
-            return (
-                params['slow']
-                + params['signal']
-                + params['lookback_bars']
-                + params['pivot_span'] * 2
-                + 2
-            )
+            # Shared definition: contracts/strategy/macd-divergence-c1.json.
+            length, span = int(params['lookback_bars']), int(params['pivot_span'])
+            seed = max(int(params['fast']), int(params['slow'])) - 1
+            context = length + max(span, seed) if length > span else max(length, 2*span+1)
+            return max(context, length + seed)
         elif indicator_id == "rsi_divergence":
             return (
                 params['period']

@@ -93,3 +93,58 @@ func TestBacktestCheckUsesRunRoutingAndTypedParams(t *testing.T) {
 		}
 	}
 }
+
+func TestUncoverD3PreflightFailureKeepsCauseWithoutSubmitting(t *testing.T) {
+	for _, kind := range []string{"configuration", "http", "response", "transport"} {
+		t.Run(kind, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/strategy/check" {
+					t.Errorf("preflight submitted %s", r.URL.Path)
+				}
+				if kind == "http" {
+					w.WriteHeader(503)
+					return
+				}
+				w.Write([]byte(`{"unexpected":true}`))
+			}))
+			defer server.Close()
+			endpoint := server.URL
+			if kind == "configuration" {
+				endpoint = ""
+			}
+			if kind == "transport" {
+				server.Close()
+			}
+			d := &Deps{RustEngine: endpoint, LeanBacktest: endpoint, DataRoot: t.TempDir()}
+			app := fiber.New()
+			RegisterBacktest(app.Group("/api/backtest"), d)
+			body := `{"yaml_content":"fixture","market":"kr","symbols":["005930"],"interval":"1d"}`
+			req := httptest.NewRequest("POST", "/api/backtest/check", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			res, err := app.Test(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			var result struct {
+				Data strategyCheckResult `json:"data"`
+			}
+			if err := json.NewDecoder(res.Body).Decode(&result); err != nil {
+				t.Fatal(err)
+			}
+			if res.StatusCode != 200 || result.Data.Execution == nil || result.Data.Execution.Status != "unavailable" || result.Data.Execution.FirstError == nil {
+				t.Fatalf("lost preflight cause: %+v", result)
+			}
+			first := result.Data.Execution.FirstError
+			if first.Code != "CHECK_UNAVAILABLE" || first.Message == "" || strings.Contains(first.Message, server.URL) {
+				t.Fatalf("unsafe/missing cause: %+v", first)
+			}
+			if kind == "http" && !strings.Contains(first.Message, "503") {
+				t.Fatal(first.Message)
+			}
+			if result.Data.ContextHash != strategySHA(body) || result.Data.SourceHash != strategySHA("fixture") {
+				t.Fatal("preflight hash changed")
+			}
+		})
+	}
+}

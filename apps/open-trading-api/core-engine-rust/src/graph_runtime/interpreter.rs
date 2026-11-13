@@ -302,15 +302,9 @@ fn indicator_node_series_until(
     let indicator_id = read_string(&node.data, "indicator_id")?;
     let output = read_string(&node.data, "output").unwrap_or_else(|| "value".to_string());
     let series_ref = node_series_ref(node, base_timeframe);
-    if (crate::candlestick::native_warmup(&indicator_id).is_some() || crate::candlestick::warmup(&indicator_id).is_some())
-        && (series_ref.target != "self" || series_ref.timeframe != base_timeframe)
-        && !series_context.is_some_and(|context| context.series.contains_key(&series_ref)) {
+    let Some(source_candles) = requested_source_candles(candles, series_context, &series_ref, base_timeframe) else {
         return Some((alias, vec![f64::NAN; candles.len()]));
-    }
-    let source_candles = series_context
-        .and_then(|context| context.series.get(&series_ref))
-        .map(Vec::as_slice)
-        .unwrap_or(candles);
+    };
     let source_candles = match through {
         Some(end) => &source_candles[..source_candles.partition_point(|c| c.ts <= end)],
         None => source_candles,
@@ -376,6 +370,28 @@ fn indicator_node_series_until(
         align_series_to_base(source_candles, &source_series, candles)
     };
     Some((alias, series))
+}
+
+// Only the evaluation's own base series may use the current candles. A declared
+// auxiliary coordinate must never calculate with another symbol/timeframe.
+fn requested_source_candles<'a>(
+    candles: &'a [Candle], context: Option<&'a RuntimeSeriesContext>,
+    wanted: &RuntimeSeriesRef, base_timeframe: &str,
+) -> Option<&'a [Candle]> {
+    context.and_then(|c| c.series.get(wanted)).map(Vec::as_slice)
+        .or_else(|| (wanted.target == "self" && wanted.timeframe == base_timeframe).then_some(candles))
+}
+
+pub(crate) fn missing_closed_series_messages(
+    plan: &RuntimeGraphPlan, base_timeframe: &str, context: Option<&RuntimeSeriesContext>,
+) -> Vec<String> {
+    let mut missing = super::model::collect_historical_closed_series_refs(plan, base_timeframe)
+        .into_iter()
+        .filter(|r| !(r.target == "self" && r.timeframe == base_timeframe))
+        .filter(|r| context.and_then(|c| c.series.get(r)).is_none_or(Vec::is_empty))
+        .collect::<Vec<_>>();
+    missing.sort_by(|a,b| (&a.target,&a.timeframe).cmp(&(&b.target,&b.timeframe)));
+    missing.into_iter().map(|r| format!("비교 계열 {}@{} 자료 없음: 해당 조건을 값 없이 평가했습니다.",r.target,r.timeframe)).collect()
 }
 
 fn build_indicator_cache(
@@ -711,10 +727,9 @@ fn operand_series<'cache>(
                 target: super::model::normalize_series_target(&target),
                 timeframe: super::model::normalize_series_timeframe(&timeframe, base_timeframe),
             };
-            let source_candles = series_context
-                .and_then(|context| context.series.get(&series_ref))
-                .map(Vec::as_slice)
-                .unwrap_or(candles);
+            let Some(source_candles) = requested_source_candles(candles, series_context, &series_ref, base_timeframe) else {
+                return Cow::Owned(vec![f64::NAN; candles.len()]);
+            };
             let source_series = price_series(&field, source_candles);
             Cow::Owned(if std::ptr::eq(source_candles, candles) {
                 source_series
@@ -2051,7 +2066,8 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
     // Every historical cache consumer, including immediate and post-fill state
     // writes, must observe indicators calculated from the visible source prefix.
     // Keep the live/prepared-cache path unchanged when replay is not requested.
-    let replay_indicator_cache = (series_context.is_some()
+    let replay_indicator_cache = (series_context.is_some_and(|c|
+            !c.series.is_empty() || !c.benchmarks.is_empty() || !c.forming.is_empty())
         && effective_state.get("__historical_replay").and_then(Value::as_bool) == Some(true))
     .then(|| {
         let end = candles.last().map(|c| c.ts).unwrap_or(i64::MIN);
@@ -2256,8 +2272,13 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
         });
     }
 
+    let missing_series = missing_closed_series_messages(
+        plan, series_context.map(|c| c.base_timeframe.as_str()).unwrap_or("1d"), series_context,
+    );
     let reason = if let Some(reason) = entry_block_reason {
         reason
+    } else if !missing_series.is_empty() {
+        missing_series.join(" ")
     } else if immediate_state_updates.is_empty() {
         "graph runtime: no signal".to_string()
     } else {

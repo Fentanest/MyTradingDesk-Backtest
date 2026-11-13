@@ -52,23 +52,26 @@ pub struct GraphSeriesData {
     pub context_by_symbol: HashMap<String, RuntimeSeriesContext>,
 }
 
-fn load_benchmark_operand(
-    cache: &crate::historical_reader::HistoricalCandleCache,
-    data_root: &str,
-    market: &str,
-    timeframe: &str,
-    target: &str,
-    minimum_bars: usize,
-) -> Result<Vec<Candle>, String> {
-    let raw = crate::benchmark_store::read(cache, data_root, market, timeframe, target)?;
-    if raw.len() < minimum_bars {
-        return Err(format!(
-            "SERIES_INPUT_UNAVAILABLE: backtest benchmark {target}@{timeframe} store 봉이 {}/{}개라 준비되지 않았습니다",
-            raw.len(),
-            minimum_bars
-        ));
+#[derive(Debug)]
+enum BenchmarkOperandError { Unavailable(String), Read(String) }
+impl std::fmt::Display for BenchmarkOperandError {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str(match self {Self::Unavailable(message)|Self::Read(message)=>message})
     }
-    Ok(raw)
+}
+
+fn load_benchmark_operand(
+    cache: &crate::historical_reader::HistoricalCandleCache, data_root: &str,
+    market: &str, timeframe: &str, target: &str, minimum_bars: usize,
+) -> Result<Vec<Candle>, BenchmarkOperandError> {
+    let rows=crate::benchmark_store::read_optional(cache,data_root,market,timeframe,target)
+        .map_err(BenchmarkOperandError::Read)?;
+    if rows.len()<minimum_bars {
+        return Err(BenchmarkOperandError::Unavailable(format!(
+            "SERIES_INPUT_UNAVAILABLE: backtest benchmark {target}@{timeframe} store 봉이 {}/{}개라 준비되지 않았습니다",
+            rows.len(),minimum_bars)));
+    }
+    Ok(rows)
 }
 
 fn norm_ymd(input: &str) -> String {
@@ -144,7 +147,7 @@ pub fn required_benchmark_through_ts(
     let source = if source_ref.target == "self" || other_equity {
         proven.equity(data_root, source_symbol, &source_ref.timeframe, None, None)?
     } else {
-        index_operand(&proven, &source_ref, index_series)?
+        index_operand(&proven, &source_ref, index_series, false)?
     };
     Ok(source
         .into_iter()
@@ -167,9 +170,12 @@ fn index_operand(
     proven: &super::data_loader::ProvenHistoricalLoader,
     series_ref: &RuntimeSeriesRef,
     index_series: &HashMap<RuntimeSeriesRef, Vec<Candle>>,
+    optional: bool,
 ) -> Result<Vec<Candle>, String> {
-    let raw = index_series.get(series_ref).cloned().filter(|c| !c.is_empty())
-        .ok_or_else(|| format!("SERIES_INPUT_UNAVAILABLE: {}@{}", series_ref.target, series_ref.timeframe))?;
+    let raw = match index_series.get(series_ref).cloned().filter(|c| !c.is_empty()) {
+        Some(rows)=>rows,None if optional=>vec![],
+        None=>return Err(format!("SERIES_INPUT_UNAVAILABLE: {}@{}",series_ref.target,series_ref.timeframe)),
+    };
     let market = crate::series_fetch::index_target_spec(&series_ref.target).map(|spec| spec.market).unwrap_or("us");
     proven.period_visibility(market, &series_ref.timeframe, raw)
 }
@@ -407,13 +413,14 @@ pub fn build_graph_series(
             ..Default::default()
         };
         // One auxiliary-series read: raw rows -> end bound -> calculation clock.
-        let load_rows = |series_ref: &RuntimeSeriesRef, lower: bool| -> Result<Vec<Candle>, String> {
+        let load_rows = |series_ref: &RuntimeSeriesRef, lower: bool, optional: bool| -> Result<Vec<Candle>, String> {
             let other_equity = super::is_equity_series_target(&series_ref.target, req.market_label());
             let raw = if series_ref.target == "self" || other_equity {
                 let symbol = if other_equity { &series_ref.target } else { symbol };
-                up_to(proven.equity(data_root, symbol, &series_ref.timeframe, None, None)?,end_ts)
+                up_to(if optional {proven.optional_equity(data_root,symbol,&series_ref.timeframe)?}
+                    else {proven.equity(data_root, symbol, &series_ref.timeframe, None, None)?},end_ts)
             } else {
-                up_to(index_operand(&proven, series_ref, index_series)?, end_ts)
+                up_to(index_operand(&proven, series_ref, index_series, optional)?, end_ts)
             };
             let domestic_period = crate::domestic_index_code_for_target(&series_ref.target)
                 .is_some()
@@ -433,9 +440,9 @@ pub fn build_graph_series(
             }
             let rows = if forming_refs.contains(series_ref) && !closed_refs.contains(series_ref) {
                 // Final period rows are optional only when no closed consumer needs them.
-                load_rows(series_ref, false).unwrap_or_default()
+                load_rows(series_ref, false, true)?
             } else {
-                load_rows(series_ref, false)?
+                load_rows(series_ref, false, false)?
             };
             context.series.insert(series_ref.clone(), rows);
         }
@@ -446,10 +453,10 @@ pub fn build_graph_series(
             let sub = if series_ref.target == "self" {
                 base.clone()
             } else {
-                load_rows(&RuntimeSeriesRef::new(&series_ref.target, &base_tf), intraday_width_secs(&series_ref.timeframe).is_some()).unwrap_or_default()
+                load_rows(&RuntimeSeriesRef::new(&series_ref.target, &base_tf), intraday_width_secs(&series_ref.timeframe).is_some(), true)?
             };
             let native_labels = if intraday_width_secs(&series_ref.timeframe).is_some_and(|width| timeframe_secs(&base_tf).is_some_and(|base| width > base)) && (series_ref.target == "self" || super::is_equity_series_target(&series_ref.target,req.market_label())) {
-                proven.native_minute_labels(data_root,if series_ref.target == "self" {symbol} else {&series_ref.target},&series_ref.timeframe).unwrap_or_default()
+                proven.native_minute_labels(data_root,if series_ref.target == "self" {symbol} else {&series_ref.target},&series_ref.timeframe)?
             } else { vec![] };
             let forming = forming_series(&base, &sub, &series_ref.timeframe, &base_tf, is_us, !is_us && base_is_intraday, &native_labels);
             context.forming.insert(series_ref, forming);
@@ -481,22 +488,14 @@ pub fn build_graph_series(
                     "krx"
                 };
                 // Benchmark data absence leaves only this beta/alpha node without a value.
-                let raw = match load_benchmark_operand(
-                    cache,
-                    data_root,
-                    store_market,
-                    &request.timeframe,
-                    &resolved,
-                    request.minimum_bars,
-                )
-                .and_then(|raw| proven.period_visibility(store_market, &request.timeframe, raw))
-                {
-                    Ok(raw) => raw,
-                    Err(error) => {
-                        context.benchmark_errors.insert(request.node_id.clone(), error);
-                        continue;
+                let raw=match load_benchmark_operand(cache,data_root,store_market,&request.timeframe,&resolved,request.minimum_bars) {
+                    Ok(rows)=>rows,
+                    Err(BenchmarkOperandError::Unavailable(message))=>{
+                        context.benchmark_errors.insert(request.node_id.clone(),message);continue;
                     }
+                    Err(BenchmarkOperandError::Read(error))=>return Err(error),
                 };
+                let raw=proven.period_visibility(store_market,&request.timeframe,raw)?;
                 let raw = up_to(raw, end_ts);
                 let source_ref = plan.nodes.get(&request.node_id)
                     .map(|node| crate::graph_runtime::model::node_series_ref(node, &base_tf))
@@ -538,11 +537,8 @@ pub fn build_graph_series(
                 .get(&request.node_id)
                 .map(|node| crate::graph_runtime::model::node_series_ref(node, &base_tf))
                 .unwrap_or_else(|| RuntimeSeriesRef::new("self", &base_tf));
-            let source = context
-                .series
-                .get(&source_ref)
-                .map(Vec::as_slice)
-                .unwrap_or(base.as_slice());
+            let source = context.series.get(&source_ref).map(Vec::as_slice)
+                .unwrap_or_else(|| if source_ref==RuntimeSeriesRef::new("self",&base_tf){base.as_slice()}else{&[]});
             let intersections = crate::graph_runtime::model::valid_benchmark_intersection_count(
                 source,
                 &benchmark.candles,
@@ -870,13 +866,13 @@ mod tests {
         assert!(
             load_benchmark_operand(&cache, data_root, "krx", "1d", "kospi", 2)
                 .unwrap_err()
-                .contains("store 봉이 1/2개")
+                .to_string().contains("store 봉이 1/2개")
         );
         std::fs::write(&path, "1704153600,100,100,100,100,10\nbad,row\n").unwrap();
         assert!(
             load_benchmark_operand(&cache, data_root, "krx", "1d", "kospi", 1)
                 .unwrap_err()
-                .contains("invalid candle-store row")
+                .to_string().contains("invalid candle-store row")
         );
         let mut row = crate::candle_csv::Row::legacy(Candle::new(
             1_704_153_600,
@@ -891,7 +887,7 @@ mod tests {
         assert!(
             load_benchmark_operand(&cache, data_root, "krx", "1d", "kospi", 1)
                 .unwrap_err()
-                .contains("row_hash mismatch")
+                .to_string().contains("row_hash mismatch")
         );
         std::fs::remove_dir_all(root).unwrap();
     }

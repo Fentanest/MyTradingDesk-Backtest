@@ -118,6 +118,24 @@ pub fn read(
         .map_err(|error| format!("benchmark_store_unavailable: {error}"))
 }
 
+/// Optional graph inputs share the canonical reader's typed absence. A damaged
+/// source (including a monthly source for synthesized Y) still fails the run.
+pub(crate) fn read_optional(
+    cache: &crate::historical_reader::HistoricalCandleCache, data_root: &str,
+    market: &str, timeframe: &str, target: &str,
+) -> Result<Vec<Candle>, String> {
+    let market=safe_component(&market.trim().to_ascii_lowercase()).ok_or("unsafe optional index market")?;
+    let symbol=canonical_target(&market,target).ok_or("unsafe optional index target")?;
+    let mut physical=canonical_timeframe(timeframe).ok_or("unsafe optional index timeframe")?;
+    if market=="us" && physical=="Y" {physical="M".into();}
+    let asset=match market.as_str(){"krx"=>crate::historical_reader::AssetClass::IndexKr,
+        "us"=>crate::historical_reader::AssetClass::IndexUs,_=>return Err("unsupported optional index market".into())};
+    let _authority=crate::historical_reader::HistoricalAuthorityProof::capture(data_root)?;
+    let key=crate::historical_reader::HistoricalKey{asset,market:market.clone(),symbol,timeframe:physical};
+    if crate::historical_reader::read_optional(data_root,key,true).map_err(|e|e.to_string())?.is_none(){return Ok(vec![]);}
+    read(cache,data_root,&market,timeframe,target)
+}
+
 /// A store is usable only when it is both deep enough and current through the
 /// newest completed asset bar that this evaluation can see.  Length alone is
 /// not freshness: a one-time seed may remain large while every later asset

@@ -686,7 +686,7 @@ pub fn read_required(
         key,
         required_start_ts,
         required_end_ts,
-        sink,
+        Some(sink),
         false,
     )
 }
@@ -698,7 +698,19 @@ pub(crate) fn read_required_benchmark(
     key: HistoricalKey,
     sink: &dyn BackfillSink,
 ) -> Result<Vec<Candle>, HistoricalReadError> {
-    read_required_inner(data_root, key, None, None, sink, true)
+    read_required_inner(data_root, key, None, None, Some(sink), true)
+}
+
+/// Read-only optional input: only an actual missing/empty file is None. The
+/// canonical WAL, I/O, row and timestamp checks remain exactly the same.
+pub(crate) fn read_optional(
+    data_root: &str, key: HistoricalKey, verify_v2_codec: bool,
+) -> Result<Option<Vec<Candle>>, HistoricalReadError> {
+    match read_required_inner(data_root, key, None, None, None, verify_v2_codec) {
+        Ok(rows) => Ok(Some(rows)),
+        Err(HistoricalReadError::StoreMiss(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn read_required_inner(
@@ -706,7 +718,7 @@ fn read_required_inner(
     key: HistoricalKey,
     required_start_ts: Option<i64>,
     required_end_ts: Option<i64>,
-    sink: &dyn BackfillSink,
+    sink: Option<&dyn BackfillSink>,
     verify_v2_codec: bool,
 ) -> Result<Vec<Candle>, HistoricalReadError> {
     let path = key.store_path(data_root)?;
@@ -789,12 +801,15 @@ pub fn submit_store_miss(
 }
 
 fn emit_store_miss(
-    key: HistoricalKey,
-    required_start_ts: Option<i64>,
-    required_end_ts: Option<i64>,
-    sink: &dyn BackfillSink,
+    key: HistoricalKey, required_start_ts: Option<i64>, required_end_ts: Option<i64>,
+    sink: Option<&dyn BackfillSink>,
 ) -> Result<Vec<Candle>, HistoricalReadError> {
-    let request = submit_store_miss(key, required_start_ts, required_end_ts, sink)?;
+    let request = if let Some(sink) = sink {
+        submit_store_miss(key, required_start_ts, required_end_ts, sink)?
+    } else {
+        BackfillRequest { idempotency_key: key.idempotency_key(), key,
+            source: RequestSource::ConsumerStoreMiss, required_start_ts, required_end_ts }
+    };
     Err(HistoricalReadError::StoreMiss(Box::new(request)))
 }
 
@@ -1533,6 +1548,30 @@ mod tests {
         );
         assert!(read.is_err());
         assert_eq!(sink.0.lock().unwrap()[0].required_end_ts, Some(1788483660));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod uncover_d2_optional_tests {
+    use super::*;
+    #[test]
+    fn uncover_d2_optional_reader_keeps_damage_distinct_from_absence() {
+        let root=std::env::temp_dir().join(format!("uncover-d2-{}",crate::candle_wal::tx_id()));
+        let key=HistoricalKey{asset:AssetClass::EquityUs,market:"us".into(),symbol:"AAPL".into(),timeframe:"D".into()};
+        let path=key.store_path(root.to_str().unwrap()).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(read_optional(root.to_str().unwrap(),key.clone(),false).unwrap(),None);
+        std::fs::write(&path,"").unwrap();
+        assert_eq!(read_optional(root.to_str().unwrap(),key.clone(),false).unwrap(),None);
+        let body="86400,10,12,9,11,7\n";
+        std::fs::write(&path,body).unwrap();
+        assert_eq!(read_optional(root.to_str().unwrap(),key.clone(),false).unwrap().unwrap(),vec![Candle::new(86400,10.,12.,9.,11.,7.)]);
+        std::fs::write(&path,"broken,row\n").unwrap();
+        assert!(matches!(read_optional(root.to_str().unwrap(),key.clone(),false),Err(HistoricalReadError::InvalidStore{..})));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),"broken,row\n");
+        std::fs::remove_file(&path).unwrap();std::fs::create_dir(&path).unwrap();
+        assert!(matches!(read_optional(root.to_str().unwrap(),key,false),Err(HistoricalReadError::InvalidStore{..})));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

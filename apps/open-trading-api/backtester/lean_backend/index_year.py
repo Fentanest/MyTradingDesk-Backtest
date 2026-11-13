@@ -33,6 +33,10 @@ def read_years(path):
             if len(cols) < 6:
                 raise ValueError('monthly row columns')
             rows.append(dict(ts=int(cols[0]), ohlcv=[float(x) for x in cols[1:6]]))
+    except FileNotFoundError as exc:
+        if str(exc.filename) == str(path):
+            raise  # Only this monthly source's absence is an unavailable series.
+        raise ValueError(f'YEAR_SOURCE_UNVERIFIED: {path.name}: {exc}') from exc
     except (OSError, ValueError) as exc:
         raise ValueError(f'YEAR_SOURCE_UNVERIFIED: {path.name}: {exc}') from exc
     return years_from_months(rows)

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import math
+import stat
 from calendar import monthrange
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -46,7 +47,7 @@ class CandleStoreError(RuntimeError):
     """Base error for checked historical reads."""
 
 
-@dataclass(frozen=True)
+@dataclass
 class CandleStoreRangeError(CandleStoreError):
     asset: str
     market: str
@@ -72,6 +73,18 @@ class CandleStoreRangeError(CandleStoreError):
 
 class CandleStoreDataError(CandleStoreError):
     """Raised when a canonical file violates the six-column integrity contract."""
+
+
+def _source_metadata(path):
+    try:
+        metadata = path.stat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise CandleStoreDataError(f"candle-store stat failed: {path}: {exc}") from exc
+    if not stat.S_ISREG(metadata.st_mode):
+        raise CandleStoreDataError(f"candle-store is not a regular file: {path}")
+    return metadata
 
 
 def _safe_component(raw: str) -> str:
@@ -207,7 +220,8 @@ class HistoricalCandleStore:
 
     def has_equity_period(self, market, symbol, period):
         path = self.root / _safe_component(market) / _safe_component(period) / f"{_safe_component(symbol.upper())}.csv"
-        return path.is_file() and path.stat().st_size > 0
+        metadata = _source_metadata(path)
+        return metadata is not None and metadata.st_size > 0
 
     async def native_minute_labels(self, market, symbol, timeframe):
         """Canonical native label history; no range padding/ingestion for metadata."""
@@ -275,8 +289,10 @@ class HistoricalCandleStore:
             from .index_year import read_years
             try:
                 rows = read_years(self.root / 'index' / 'us' / 'M' / f'{mapped}.csv')
+            except FileNotFoundError as exc:
+                raise CandleStoreRangeError("index_us", market, mapped, physical, start_date, end_date) from exc
             except ValueError as exc:
-                raise CandleStoreError(str(exc)) from exc
+                raise CandleStoreDataError(str(exc)) from exc
             return [IndexBar(time=datetime.fromtimestamp(r['ts'], UTC).replace(tzinfo=None),
                              **dict(zip(('open', 'high', 'low', 'close', 'volume'), r['ohlcv'])))
                     for r in rows if label_in_requested_window(
@@ -327,7 +343,8 @@ class HistoricalCandleStore:
         if index:
             path = path / "index"
         path = path / market / timeframe / f"{symbol}.csv"
-        if not path.is_file() or path.stat().st_size == 0:
+        metadata = _source_metadata(path)
+        if metadata is None or metadata.st_size == 0:
             if label_history:
                 return []
             await self._raise_range(

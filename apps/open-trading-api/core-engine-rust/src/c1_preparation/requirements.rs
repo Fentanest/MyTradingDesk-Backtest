@@ -58,6 +58,11 @@ pub fn divergence(l: u64, s: u64, e: u64) -> Checked<u64> {
         Ok(count(l)?.max(add(mul(2, s)?, 1)?))
     }
 }
+/// contracts/strategy/macd-divergence-c1.json: every MACD-line value in the
+/// candidate window must exist, including when L <= S (no eligible pivots).
+pub fn macd_divergence(l: u64, s: u64, e: u64) -> Checked<u64> {
+    Ok(divergence(l,s,e)?.max(add(l,e)?))
+}
 pub(super) fn period_keys() -> &'static [&'static str] {
     &[
         "period",
@@ -398,7 +403,7 @@ pub fn native(name: &str, params: &[f64], offset: u64) -> Checked<Requirement> {
         "rsi_regime_bull" | "rsi_regime_bear" => add(p(0)?, p(1)?)?,
         "macd_divergence_bull" | "macd_divergence_bear" => {
             p(2)?;
-            divergence(p(4)?, p(3)?, p(0)?.max(p(1)?) - 1)?
+            macd_divergence(p(4)?, p(3)?, p(0)?.max(p(1)?) - 1)?
         }
         "rsi_divergence_bull" | "rsi_divergence_bear" => divergence(p(2)?, p(1)?, p(0)?)?,
         "stochastic_divergence_bull" | "stochastic_divergence_bear" => {

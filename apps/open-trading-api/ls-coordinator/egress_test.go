@@ -37,6 +37,8 @@ func testEgressWithLedgerFailure(t *testing.T, handler http.HandlerFunc, appendF
 	coordinator := newCoordinator(filepath.Join(t.TempDir(), "repair-ledger", "ls-request-ledger.jsonl"), map[string]time.Duration{
 		"oauth2-token": time.Millisecond,
 		"t8451":        time.Millisecond,
+		"t8412":        time.Millisecond,
+		"t8452":        time.Millisecond,
 		"g3204":        time.Millisecond,
 		"g3203":        time.Millisecond,
 		"CSPAT00601":   time.Millisecond,
@@ -414,7 +416,11 @@ func TestN6MasterMembershipContractHasNoOrderTransport(t *testing.T) {
 // the removed order completion codes are not success.
 func TestP1ExecutionLaneRejectedForEveryContract(t *testing.T) {
 	for tr, contract := range officialTRContracts() {
-		request := executeFixture(tr, "execution/account-critical", map[string]any{tr + "InBlock": map[string]any{}})
+		block := map[string]any{}
+		if tr == "t8412" || tr == "t8452" {
+			block["krx_mmk_gubun"] = "Y"
+		}
+		request := executeFixture(tr, "execution/account-critical", map[string]any{tr + "InBlock": block})
 		if err := validateExecuteRequest(request, contract); err == nil || !strings.Contains(err.Error(), "cannot claim execution lane") {
 			t.Fatalf("%s accepted the execution lane: %v", tr, err)
 		}

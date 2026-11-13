@@ -303,14 +303,13 @@ pub fn point_in_time_membership_evidence(
             anyhow::bail!("unsupported or empty KRX official membership evidence");
         }
     }
-    let current_master_codes =
-        std::fs::read_to_string(Path::new(data_root).join("shared/catalog/kr/symbols.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Vec<DomesticMasterSymbol>>(&text).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| row.code)
-            .collect::<BTreeSet<_>>();
+    let catalog_path=Path::new(data_root).join("shared/catalog/kr/symbols.json");
+    let current_master_codes=match std::fs::read_to_string(&catalog_path) {
+        Ok(text)=>serde_json::from_str::<Vec<DomesticMasterSymbol>>(&text)
+            .with_context(||format!("parse {}",catalog_path.display()))?,
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>Vec::new(),
+        Err(error)=>return Err(error).with_context(||format!("read {}",catalog_path.display())),
+    }.into_iter().map(|row|row.code).collect::<BTreeSet<_>>();
     let compact_start = start_date.replace('-', "");
     let compact_end = end_date.replace('-', "");
     let mut evidence = Vec::with_capacity(symbols.len());
@@ -1205,5 +1204,24 @@ mod tests {
             98
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod uncover_d4_tests {
+    use super::*;
+    #[test]
+    fn uncover_d4_catalog_absence_and_actual_read_errors_are_distinct() {
+        let root=std::env::temp_dir().join(format!("uncover-d4-{}",crate::candle_wal::tx_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let read=||point_in_time_membership_evidence(root.to_str().unwrap(),&["005930".into()],"2026-01-02","2026-01-03","warn");
+        assert!(read().is_ok());
+        let path=root.join("shared/catalog/kr/symbols.json");std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path,"broken").unwrap();
+        let error=format!("{:#}",read().unwrap_err());assert!(error.contains("parse") && error.contains("symbols.json"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),"broken");
+        std::fs::remove_file(&path).unwrap();std::fs::create_dir(&path).unwrap();
+        let error=format!("{:#}",read().unwrap_err());assert!(error.contains("read") && error.contains("symbols.json"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -137,3 +137,67 @@ async def test_u4_b2_valid_current_and_historical_refetch_remain_loadable(tmp_pa
         assert valid.result()['unhandled_count']==9
     finally:
         current.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('metadata', ['broken_json', 'malformed_refetch'])
+async def test_c_indeterminate_metadata_preserves_real_values_but_never_bypasses_corrupt_csv(tmp_path, metadata):
+    from lean_backend.historical_store import CandleStoreDataError
+    from lean_backend.jobs import JobStore
+    gaps, store = setup(tmp_path, FIXTURE['request_a'])
+    state_path = tmp_path/'shared/provider-bad-rows/state.json'
+    if metadata == 'broken_json':
+        state_path.write_text('broken')
+    else:
+        state = json.loads(json.dumps(FIXTURE['state']))
+        item = next(i for i in state['items'].values() if i['status']=='detected_unhandled')
+        item['refetch'] = refetch_fixture(item) | {'request_id':''}
+        state_path.write_text(json.dumps(state))
+    # This isolates metadata classification from the fixture's absent trailing
+    # week, whose independent range-insufficient contract remains unchanged.
+    request = SimpleNamespace(**vars(gaps.request))
+    request.start_date, request.end_date = '2026-08-10', '2026-08-14'
+    unknown = GapInput(tmp_path,request)
+    token = current.set(unknown)
+    csv = tmp_path/'candle-store/krx/D/005930.csv'
+    original = csv.read_bytes()
+    try:
+        bars = await store.fetch_equity(market='krx',symbol='005930',timeframe='D',
+            start_date=date(2026,8,10),end_date=date(2026,8,14))
+        assert [b.time.date().isoformat() for b in bars] == [d for d in FIXTURE['normal_dates'] if '2026-08-10' <= d <= '2026-08-14']
+        assert [(b.open,b.high,b.low,b.close,b.volume) for b in bars] == [(100.,100.,100.,100.,10.)]*5
+        assert csv.read_bytes() == original
+        summary = unknown.result()
+        assert summary['determinate'] is False and summary['items'] == []
+        jobs = JobStore(tmp_path/'jobs-unknown')
+        await jobs.create(job_id='unknown',strategy_name='offline',symbols=['005930'],start_date='2026-08-10',end_date='2026-08-14',interval='1d')
+        await jobs.update('unknown',state='completed',result={'provider_gaps':summary})
+        restored = (await JobStore(tmp_path/'jobs-unknown').get('unknown')).result['provider_gaps']
+        assert restored == summary and restored['determinate'] is False
+        csv.write_text('not-a-valid-candle\n')
+        with pytest.raises(CandleStoreDataError, match='expected 6 or 10 columns'):
+            await store.fetch_equity(market='krx',symbol='005930',timeframe='D',
+                start_date=date(2026,8,10),end_date=date(2026,8,14))
+    finally:
+        current.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_c_range_error_keeps_original_reason_across_context_manager(tmp_path):
+    from contextlib import contextmanager
+    @contextmanager
+    def scope():
+        yield
+    gaps, store = setup(tmp_path,FIXTURE['request_a'])
+    (tmp_path/'shared/provider-bad-rows/state.json').write_text('broken')
+    token = current.set(GapInput(tmp_path,gaps.request))
+    try:
+        with pytest.raises(CandleStoreRangeError) as failure:
+            with scope():
+                await store.fetch_equity(market='krx',symbol='005930',timeframe='D',
+                    start_date=date(2026,8,3),end_date=date(2026,8,21))
+        assert failure.value.not_collected == 'offline missing'
+        assert (failure.value.asset,failure.value.market,failure.value.symbol,failure.value.timeframe) == ('equity_kr','krx','005930','D')
+        assert 'range insufficient' in str(failure.value) and '2026-08-03..2026-08-21' in str(failure.value)
+    finally:
+        current.reset(token)

@@ -100,7 +100,12 @@ pub fn run_with_series(
         let curve = match candles_by_symbol.get(symbol) {
             Some(candles) if !candles.is_empty() => {
                 per_symbol_adv.push(average_daily_traded_value(candles));
-                let series_context = series_context_by_symbol.get(symbol);
+                let base_context = RuntimeSeriesContext {
+                    base_timeframe: crate::graph_runtime::model::normalize_series_timeframe(&req.interval, "1d"),
+                    ..Default::default()
+                };
+                let series_context = series_context_by_symbol.get(symbol)
+                    .or_else(|| graph_plan.map(|_| &base_context));
                 let (curve, stats) = run_single_symbol(
                     symbol,
                     allocation,
@@ -182,6 +187,14 @@ pub fn run_with_series(
             ));
         }
     }
+    if let Some(plan) = graph_plan {
+        let base_tf = crate::graph_runtime::model::normalize_series_timeframe(&req.interval, "1d");
+        for symbol in &req.symbols {
+            data_warnings.extend(crate::graph_runtime::interpreter::missing_closed_series_messages(
+                plan, &base_tf, series_context_by_symbol.get(symbol),
+            ).into_iter().map(|message| format!("{symbol}: {message}")));
+        }
+    }
     let forming_missing: usize = series_context_by_symbol
         .values()
         .map(|c| c.forming_missing.lock().unwrap().len())
@@ -193,7 +206,9 @@ pub fn run_with_series(
     }
     data_warnings.sort();
     for evidence in &req.membership_evidence {
-        if !crate::master::membership_status_verified(&evidence.status) {
+        if evidence.status == "ledger_unavailable" {
+            data_warnings.push(format!("{}: 구성 이력 읽기 실패: {}. 이 결과는 구성 이력을 읽지 못한 채 계산됐습니다.",evidence.symbol,evidence.reason));
+        } else if !crate::master::membership_status_verified(&evidence.status) {
             data_warnings.push(format!(
                 "{}: 실행 기간의 종목 구성에 포함되었는지 확인할 수 없습니다. 종목 구성 자료를 확인해 주세요.",
                 evidence.symbol
@@ -432,4 +447,36 @@ mod tests {
         // d1 total 300, then equal rebalance to 150/150; d2 applies 0.5x/2x.
         assert_eq!(first.get("d2"), Some(&375.0));
     }
+    #[test]
+    fn uncover_d1_primary_minute_context_is_explicit_and_missing_peer_is_reported() {
+        let start=chrono::DateTime::parse_from_rfc3339("2024-01-02T14:30:00Z").unwrap().timestamp();
+        let candles=HashMap::from([("AAPL".into(),(0..4).map(|i| Candle::new(start+i*60,100.,100.,100.,100.,100.)).collect())]);
+        let req=RunRequest{market:"us".into(),symbols:vec!["AAPL".into()],start_date:"2024-01-02".into(),end_date:"2024-01-02".into(),interval:"1m".into(),initial_capital:1000.,..Default::default()};
+        for (target,timeframe,available) in [("self","1m",true),("spx","1d",false)] {
+            let yaml=format!("metadata:\n  name: declared comparison\nstrategy:\n  id: declared_compare\n  indicators:\n    - id: sma\n      alias: average\n      params: {{period: 2}}\n  entry:\n    conditions:\n      - indicator: average\n        operator: greater_than\n        value: 50\n        series_target: {target}\n        series_timeframe: {timeframe}\n");
+            let strategy=crate::parser::parse_yaml_str(&yaml).unwrap();
+            let plan=crate::graph_runtime::model::build_plan_from_strategy(&strategy,&BTreeMap::new()).unwrap().unwrap();
+            let result=run(&req,&candles,None,None,Some(&plan),None).unwrap();
+            if available {assert!(!result.trades.is_empty());assert!(result.data_warnings.is_empty());}
+            else {assert!(result.trades.is_empty());assert_eq!(result.final_capital,1000.);assert!(result.data_warnings.iter().any(|w|w.contains("spx@1d") && w.contains("값 없이")));}
+        }
+    }
+
+    #[test]
+    fn uncover_d4_read_failure_reason_survives_result_and_differs_from_absence() {
+        let start=chrono::DateTime::parse_from_rfc3339("2026-01-02T14:30:00Z").unwrap().timestamp();
+        let candles=HashMap::from([("AAPL".into(),vec![Candle::new(start,100.,100.,100.,100.,10.)])]);
+        let reason="read symbol-lifecycle.json: Permission denied (os error 13)";
+        let mut req=RunRequest{market:"us".into(),symbols:vec!["AAPL".into()],start_date:"2026-01-02".into(),end_date:"2026-01-03".into(),initial_capital:1000.,..Default::default()};
+        req.membership_evidence=vec![crate::master::PointInTimeMembershipEvidence{symbol:"AAPL".into(),status:"ledger_unavailable".into(),reason:reason.into(),
+            generation:None,requested_start:req.start_date.clone(),requested_end:req.end_date.clone(),source:None,first_observed_date:None,last_observed_date:None,terminal_position_policy:None}];
+        let result=run(&req,&candles,None,None,None,None).unwrap();
+        assert_eq!(result.membership_evidence[0].reason,reason);
+        assert!(result.data_warnings.iter().any(|w|w.contains("구성 이력 읽기 실패") && w.contains(reason) && w.contains("읽지 못한 채 계산")));
+        req.membership_evidence[0].status="unverified".into();
+        let absent=run(&req,&candles,None,None,None,None).unwrap();
+        assert!(absent.data_warnings.iter().all(|w|!w.contains("읽기 실패") && !w.contains(reason)));
+        assert!(absent.data_warnings.iter().any(|w|w.contains("구성에 포함되었는지 확인할 수 없습니다")));
+    }
+
 }

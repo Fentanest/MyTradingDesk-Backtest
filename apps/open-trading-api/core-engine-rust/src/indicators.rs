@@ -1265,14 +1265,19 @@ fn macd_divergence_signal(
     if n == 0 || fast == 0 || slow == 0 || signal_p == 0 || pivot_span == 0 || lookback < 2 {
         return out;
     }
+    let Ok(required) = crate::c1_preparation::requirements::macd_divergence(
+        lookback as u64,pivot_span as u64,(fast.max(slow)-1) as u64,
+    ) else {return out;};
     let macd_line = macd(values, fast, slow, signal_p).macd;
     for i in 0..n {
-        if i + 1 < lookback || i < pivot_span * 2 {
+        if (i + 1) < required as usize || i < pivot_span * 2 {
             continue;
         }
         let start = i + 1 - lookback;
+        if macd_line[start..=i].iter().any(|v|!v.is_finite()) {continue;}
         let mut pivots: Vec<usize> = Vec::new();
-        for index in start..=i {
+        // Both confirmation sides are inside this evaluation's known prefix.
+        for index in start..=i-pivot_span {
             let pivot_hit = if bullish {
                 is_local_pivot_low(values, index, pivot_span)
             } else {

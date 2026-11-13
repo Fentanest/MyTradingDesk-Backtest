@@ -773,3 +773,79 @@ fn w4c_forming_uses_the_selected_native_or_aggregated_closed_grid() {
         }
     }
 }
+
+
+#[test]
+fn uncover_d1_closed_peer_absence_is_seen_by_preloader_before_runtime() {
+    let f=Fixture::new();let t=at("2026-09-10T13:30:00Z").timestamp();
+    let path="candle-store/us/1m/AAPL.csv";
+    f.bars(path,&[bar(t,110.),bar(t+120,111.)]);
+    let original=std::fs::read(f.0.join(path)).unwrap();
+    let mut plan=c2_fix_forming_plan();let node=plan.nodes.get_mut("gate").unwrap();
+    node.data.insert("candle_reference".into(),json!("last_closed"));
+    for key in ["series_target","left_series_target"] {node.data.insert(key.into(),json!("MSFT"));}
+    for key in ["series_timeframe","left_series_timeframe"] {node.data.insert(key.into(),json!("60m"));}
+    let req=RunRequest{market:"us".into(),session:Some("regular".into()),symbols:vec!["AAPL".into()],start_date:"2026-09-10".into(),end_date:"2026-09-10".into(),interval:"1m".into(),..Default::default()};
+    let failure=build_graph_series(&crate::historical_reader::HistoricalCandleCache::new(),f.root(),&req,&plan,&HashMap::new()).err().expect("closed peer must be reported absent at preload");
+    assert!(failure.contains("historical_data_unavailable"),"{failure}");
+    assert_eq!(std::fs::read(f.0.join(path)).unwrap(),original);
+}
+
+
+#[test]
+fn uncover_d2_forming_final_and_lower_read_errors_are_not_empty_inputs() {
+    for damaged in ["60m","1m"] {
+        let f=Fixture::new();let t=at("2026-09-10T13:30:00Z").timestamp();
+        f.bars("candle-store/us/1m/AAPL.csv",&[bar(t,110.),bar(t+120,111.)]);
+        f.bars("candle-store/us/60m/MSFT.csv",&[bar(t,100.)]);
+        f.bars("candle-store/us/1m/MSFT.csv",&[bar(t,90.),bar(t+120,150.)]);
+        let mut plan=c2_fix_forming_plan();let node=plan.nodes.get_mut("gate").unwrap();
+        for key in ["series_target","left_series_target"] {node.data.insert(key.into(),json!("MSFT"));}
+        for key in ["series_timeframe","left_series_timeframe"] {node.data.insert(key.into(),json!("60m"));}
+        let req=RunRequest{market:"us".into(),session:Some("regular".into()),symbols:vec!["AAPL".into()],
+            start_date:"2026-09-10".into(),end_date:"2026-09-10".into(),interval:"1m".into(),..Default::default()};
+        let read=|| build_graph_series(&crate::historical_reader::HistoricalCandleCache::new(),f.root(),&req,&plan,&HashMap::new());
+        let normal=read().unwrap();
+        assert_eq!(normal.context_by_symbol["AAPL"].forming[&RuntimeSeriesRef::new("MSFT","60m")].len(),2);
+        let path=format!("candle-store/us/{damaged}/MSFT.csv");f.write(&path,"broken,row\n");
+        let failure=read().err().expect("read error cannot become an empty forming series");
+        assert!(failure.contains("invalid candle-store"),"{failure}");
+        assert_eq!(std::fs::read_to_string(f.0.join(path)).unwrap(),"broken,row\n");
+    }
+}
+
+#[test]
+fn uncover_review_benchmark_read_failure_stops_execution_but_absence_only_marks_the_node() {
+    for missing in [true, false] {
+        let f = Fixture::new();
+        let rows = vec![bar(ts("20260824"), 50.), bar(ts("20260831"), 100.), bar(ts("20260907"), 200.)];
+        f.bars("candle-store/krx/W/005930.csv", &rows);
+        f.write("shared/catalog/kr/symbols.json", r#"[{"code":"005930","name":"fixture","market":"KOSPI","security_group":"01","etf_gubun":"0","is_spac":false}]"#);
+        let mut graph = plan("self");
+        graph.nodes.insert("beta".into(), RuntimeGraphNode {
+            id:"beta".into(),kind:"indicator".into(),title:"beta".into(),
+            data:json!({"alias":"beta","indicator_id":"beta","params":{"period":2},
+                "series_target":"self","series_timeframe":"1w"}).as_object().unwrap().clone(),
+        });
+        let benchmark = f.0.join("candle-store/index/krx/W/001.csv");
+        if !missing { std::fs::create_dir_all(&benchmark).unwrap(); }
+        let request = request("1w", "2026-09-13");
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let prepared = build_graph_series(&cache, f.root(), &request, &graph, &HashMap::new());
+        if missing {
+            let data = prepared.expect("a genuinely absent benchmark leaves only its node unavailable");
+            let context = &data.context_by_symbol["005930"];
+            assert!(!context.benchmarks.contains_key("beta"));
+            let reason = &context.benchmark_errors["beta"];
+            assert!(reason.contains("SERIES_INPUT_UNAVAILABLE") && reason.contains("0/3"), "{reason}");
+            let result = run_with_series(&request, &data.base_by_symbol, None, None, Some(&graph), None,
+                &data.context_by_symbol).expect("absence must not stop unrelated conditions");
+            assert_eq!(result.assumptions.symbols, vec!["005930"]);
+        } else {
+            let error = match prepared { Err(error) => error, Ok(_) => panic!("benchmark read I/O failure was downgraded to node unavailability") };
+            assert!(error.contains("001.csv"), "read error lost its source: {error}");
+            assert!(!error.contains("SERIES_INPUT_UNAVAILABLE"), "read I/O was relabelled absence: {error}");
+            assert!(benchmark.is_dir(), "read failure must not rewrite the input");
+        }
+    }
+}

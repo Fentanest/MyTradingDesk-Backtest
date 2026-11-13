@@ -466,7 +466,7 @@ pub(crate) async fn backtest_run(
             req.symbols.iter().map(|symbol| crate::master::PointInTimeMembershipEvidence {
                 symbol: symbol.clone(),
                 status: "ledger_unavailable".into(),
-                reason: "membership evidence could not be read".into(),
+                reason: format!("{error:#}"),
                 generation: None,
                 requested_start: req.start_date.clone(), requested_end: req.end_date.clone(),
                 source: None, first_observed_date: None, last_observed_date: None,
@@ -1027,6 +1027,15 @@ async fn load_backtest_index_series(
     Ok(candles)
 }
 
+async fn load_optional_backtest_index_series(
+    state: &Arc<EngineState>, spec: crate::series_fetch::IndexTargetSpec,
+    target: &str, timeframe: &str,
+) -> Result<Vec<crate::candle::Candle>, String> {
+    // Forming inputs apply their own source bucket and request end in the
+    // synchronous loader; older rows cannot be substituted for a missing bucket.
+    crate::benchmark_store::read_optional(&state.historical_candles,&state.data_root,spec.market,timeframe,target)
+}
+
 fn validate_backtest_index_series(
     candles: &[crate::candle::Candle], target: &str, timeframe: &str,
 ) -> Result<(), String> {
@@ -1115,13 +1124,10 @@ async fn execute_backtest(
                 continue;
             }
             if let Some(spec) = crate::series_fetch::index_target_spec(&series_ref.target) {
-                let rows = load_backtest_index_series(
-                    state, spec, &series_ref.target, &series_ref.timeframe, request,
-                ).await;
-                let candles = if forming_refs.contains(&series_ref) && !closed_refs.contains(&series_ref) {
-                    rows.unwrap_or_default()
+                let candles=if forming_refs.contains(&series_ref) && !closed_refs.contains(&series_ref) {
+                    load_optional_backtest_index_series(state,spec,&series_ref.target,&series_ref.timeframe).await?
                 } else {
-                    rows?
+                    load_backtest_index_series(state,spec,&series_ref.target,&series_ref.timeframe,request).await?
                 };
                 index_map.insert(series_ref, candles);
             } else if !backtester::is_equity_series_target(&series_ref.target, request.market_label()) {
@@ -1129,19 +1135,16 @@ async fn execute_backtest(
             }
         }
         // C2: an index series referenced as `forming` is aggregated from that index's
-        // rows at the base timeframe. A failed read only leaves that forming bar
-        // absent (counted in the result notice); it never rejects the run.
+        // rows at the base timeframe. Only absent input leaves the forming bar
+        // unavailable; a present source's read/parse failure is returned.
         for series_ref in graph_runtime::model::collect_forming_series_refs(plan, &base_tf) {
             let source_ref = graph_runtime::model::RuntimeSeriesRef::new(&series_ref.target, &base_tf);
             if index_map.contains_key(&source_ref) {
                 continue;
             }
             if let Some(spec) = crate::series_fetch::index_target_spec(&series_ref.target) {
-                if let Ok(candles) = load_backtest_index_series(
-                    state, spec, &series_ref.target, &source_ref.timeframe, request,
-                ).await {
-                    index_map.insert(source_ref, candles);
-                }
+                let candles=load_optional_backtest_index_series(state,spec,&series_ref.target,&source_ref.timeframe).await?;
+                index_map.insert(source_ref,candles);
             }
         }
         // beta/alpha benchmark series are a separate LS-only capability. Seed
@@ -1319,6 +1322,25 @@ mod tests {
     use crate::graph_runtime::model::{
         RuntimeGraphEntrypoint, RuntimeGraphPlan, RuntimeRiskSettings,
     };
+
+    #[tokio::test]
+    async fn uncover_d2_optional_index_prefetch_distinguishes_missing_and_broken_sources() {
+        for (target,timeframe) in [("kospi","1d"),("spx","1y")] {
+            let root=std::env::temp_dir().join(format!("uncover-d2-index-{}",crate::candle_wal::tx_id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let state=std::sync::Arc::new(crate::series_fetch::tests::n7f_test_state(&root,"http://127.0.0.1:1"));
+            let spec=crate::series_fetch::index_target_spec(target).unwrap();
+            assert!(super::load_optional_backtest_index_series(&state,spec,target,timeframe).await.unwrap().is_empty());
+            let source_tf=if target=="spx" {"1mo"}else{timeframe};
+            let path=crate::benchmark_store::csv_path(root.to_str().unwrap(),spec.market,source_tf,target).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path,"broken,row\n").unwrap();
+            let failure=super::load_optional_backtest_index_series(&state,spec,target,timeframe).await.unwrap_err();
+            assert!(failure.contains("invalid candle-store"),"{failure}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(),"broken,row\n");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn krus_external_index_loader_keeps_received_rows_and_actual_errors() {

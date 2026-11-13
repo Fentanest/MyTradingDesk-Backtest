@@ -26,9 +26,9 @@ def test_macd_divergence_omission_matches_explicit_generation_and_warmup():
     assert omitted.schema.indicators[0].params == explicit
     assert omitted._generate_indicator_init() == supplied._generate_indicator_init()
     init, warmup = omitted._generate_indicator_init()
-    assert "self.MACD(symbol, 12, 26, 9)" in init
-    assert warmup == 63  # 26 + 9 + 20 + 2*3 + 2
-    assert IndicatorValidator._calculate_warmup('macd_divergence', {}) == 63
+    assert "MovingAverageConvergenceDivergence(12, 26, 9, MovingAverageType.Exponential)" in init
+    assert warmup == 45  # full line window: (26 - 1) + 20
+    assert IndicatorValidator._calculate_warmup('macd_divergence', {}) == 45
     generated = [ast.parse(g.generate(['005930'], '2026-07-01', '2026-07-02'))
                  for g in (omitted, supplied)]
     # The module docstring contains the generation wall clock.
@@ -39,8 +39,8 @@ def test_macd_divergence_omission_matches_explicit_generation_and_warmup():
 def test_explicit_custom_values_keep_priority_and_invalid_values_fail():
     generator = _generator({'fast': 5, 'slow': 15, 'signal': 4, 'pivot_span': 2, 'lookback_bars': 12})
     init, warmup = generator._generate_indicator_init()
-    assert 'self.MACD(symbol, 5, 15, 4)' in init
-    assert warmup == 37  # 15 + 4 + 12 + 2*2 + 2
+    assert 'MovingAverageConvergenceDivergence(5, 15, 4, MovingAverageType.Exponential)' in init
+    assert warmup == 26  # (15 - 1) + 12
     for values in ({'fast': 'bad'}, {'slow': 0}):
         with pytest.raises(ValueError):
             _generator(values)

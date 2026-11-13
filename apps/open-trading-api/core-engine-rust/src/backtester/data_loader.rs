@@ -228,16 +228,34 @@ impl ProvenHistoricalLoader {
         })
     }
 
+    pub(super) fn optional_equity(
+        &self, root: &str, symbol: &str, timeframe: &str,
+    ) -> Result<Vec<Candle>, String> {
+        let market=if self.request.is_us(){"us".into()}else{self.request.venue_label()};
+        let inputs=equity_store_inputs(&market)?;
+        let mut key=crate::historical_reader::HistoricalKey{
+            asset:if self.request.is_us(){crate::historical_reader::AssetClass::EquityUs}else{crate::historical_reader::AssetClass::EquityKr},
+            market,symbol:if self.request.is_us(){symbol.to_ascii_uppercase()}else{symbol.into()},
+            timeframe:crate::historical_reader::normalize_timeframe(timeframe)};
+        let native=crate::historical_reader::read_optional(root,key.clone(),false).map_err(|e|e.to_string())?;
+        let Some(period)=crate::store_timeframe::backing_period(timeframe,inputs.grid_exact,|_|native.is_some()) else{return Ok(vec![])};
+        if period!=key.timeframe {
+            key.timeframe=period;
+            if crate::historical_reader::read_optional(root,key,false).map_err(|e|e.to_string())?.is_none(){return Ok(vec![]);}
+        } else if native.is_none(){return Ok(vec![]);}
+        self.equity(root,symbol,timeframe,None,None)
+    }
+
     /// Native candle timestamps define their own buckets. Read only their
     /// labels through the same historical snapshot, including the current label;
     /// final OHLCV is never used to construct a forming value.
     pub(super) fn native_minute_labels(&self, root: &str, symbol: &str, timeframe: &str) -> Result<Vec<i64>, String> {
         let market = if self.request.is_us() { "us".into() } else { self.request.venue_label() };
         let inputs = equity_store_inputs(&market)?;
-        if !(inputs.direct_present)(root,&market,symbol,timeframe) { return Ok(vec![]); }
         let spec = HistoricalSeriesSpec {asset:if self.request.is_us() {crate::historical_reader::AssetClass::EquityUs} else {crate::historical_reader::AssetClass::EquityKr},
             market:&market,symbol,timeframe,from_ts:None,to_ts:None};
         let key = crate::historical_reader::HistoricalKey {asset:spec.asset,market:market.clone(),symbol:symbol.to_ascii_uppercase(),timeframe:timeframe.into()};
+        if crate::historical_reader::read_optional(root,key.clone(),false).map_err(|e|e.to_string())?.is_none(){return Ok(vec![]);}
         let (rows,_) = self.load(root,key.clone(),format!("backtest:native-labels:{timeframe}"),|| (inputs.read_period)(self,root,&key,&spec))?;
         Ok(filter_request_session(rows,&self.request,CandleInterval::Minute(1)).iter().map(|row|row.ts).collect())
     }
