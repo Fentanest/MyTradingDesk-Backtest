@@ -40,7 +40,7 @@ def test_generated_macd_c1_full_window_and_signal_independence(signal):
     previous=compile(textwrap.dedent(generator._generate_prev_update()),'<generated previous>','exec')
     crosses=[]
     for i,price in enumerate(FIXTURE['prices']):
-        scope.update(price=price,bar=SimpleNamespace(Time=datetime(2025,1,2)+timedelta(minutes=i)))
+        scope.update(price=price,bar=SimpleNamespace(Time=datetime(2025,1,2)+timedelta(minutes=i),Open=price,High=price,Low=price,Close=price,Volume=1))
         exec(update,scope)
         for output in ('bull','bear'):
             actual=state.indicators['s']['div'][output];expected=FIXTURE[output][i]
