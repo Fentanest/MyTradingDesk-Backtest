@@ -1669,6 +1669,11 @@ class CustomFeeModel(FeeModel):
         series_blocks = self._generate_series_blocks()
         series_ready_check = self._generate_series_ready_check()
 
+        readiness_exclusions = sorted(self._forming_aliases() | {
+            (ind.alias or ind.id) + '__macd_indicator' for ind in self._unique_indicators
+            if ind.id == 'macd_divergence'
+        })
+
         return f'''
 class Algorithm(QCAlgorithm):
     {class_doc!r}
@@ -1818,7 +1823,7 @@ class Algorithm(QCAlgorithm):
             # Manually driven custom helpers must consume this bar before readiness.
 {custom_indicator_updates}
             # 지표 준비 확인
-            if not all(getattr(ind, 'IsReady', True) for alias, ind in self.indicators[symbol].items() if not any(alias == source or alias.startswith(source + '_') for source in {sorted(self._forming_aliases())!r})):
+            if not all(getattr(ind, 'IsReady', True) for alias, ind in self.indicators[symbol].items() if not any(alias == source or alias.startswith(source + '_') for source in {readiness_exclusions!r})):
                 continue
 {series_ready_check}
 
@@ -1863,7 +1868,9 @@ class Algorithm(QCAlgorithm):
         멀티 아웃풋 지표(MACD, Bollinger)는 한 번만 초기화합니다.
         """
         lines = []
-        max_warmup = 30
+        # Actual indicator requirements; service data fetching retains its own
+        # minimum history floor. This number is not a substitute readiness gate.
+        max_warmup = 0
         initialized_aliases = set()
 
         for indicator in self._unique_indicators:
@@ -2050,18 +2057,18 @@ class Algorithm(QCAlgorithm):
             if indicator.id == "macd_divergence":
                 alias = indicator.alias or indicator.id
                 fast = max(int(indicator.params['fast']), 1)
-                slow = max(int(indicator.params['slow']), fast + 1)
+                slow = max(int(indicator.params['slow']), 1)
                 signal = max(int(indicator.params['signal']), 1)
-                lookback = max(int(indicator.params['lookback_bars']), 4)
+                lookback = max(int(indicator.params['lookback_bars']), 2)
                 pivot_span = max(int(indicator.params['pivot_span']), 1)
                 lines.append(
                     f"            self.indicators[symbol]['{alias}'] = "
                     "{'bull': float('nan'), 'bear': float('nan')}"
                 )
-                lines.append(f"            self.indicators[symbol]['{alias}__macd_indicator'] = self.MACD(symbol, {fast}, {slow}, {signal})")
+                lines.append(f"            self.indicators[symbol]['{alias}__macd_indicator'] = MovingAverageConvergenceDivergence({fast}, {slow}, {signal}, MovingAverageType.Exponential)")
                 lines.append(f"            self.indicators[symbol]['{alias}__closes'] = []")
                 lines.append(f"            self.indicators[symbol]['{alias}__macd_values'] = []")
-                max_warmup = max(max_warmup, slow + signal + lookback + pivot_span * 2 + 2)
+                max_warmup = max(max_warmup, IndicatorValidator._calculate_warmup('macd_divergence', indicator.params))
                 continue
 
             if indicator.id == "rsi_divergence":
@@ -2590,22 +2597,25 @@ class Algorithm(QCAlgorithm):
                 )
 
             elif ind.id == "macd_divergence":
-                lookback = max(int(ind.params['lookback_bars']), 4)
+                lookback = max(int(ind.params['lookback_bars']), 2)
                 pivot_span = max(int(ind.params['pivot_span']), 1)
                 window = lookback + pivot_span * 2 + 4
+                required = IndicatorValidator._calculate_warmup('macd_divergence', ind.params)
+                line_period = max(int(ind.params['fast']), int(ind.params['slow']))
                 lines.append(f"            # macd_divergence 최근 price pivot과 MACD divergence 계산")
                 lines.append(f"            macd_indicator = self.indicators[symbol]['{alias}__macd_indicator']")
+                lines.append("            macd_indicator.Update(IndicatorDataPoint(bar.Time, price))")
                 lines.append(f"            close_buf = self.indicators[symbol]['{alias}__closes']")
                 lines.append(f"            macd_buf = self.indicators[symbol]['{alias}__macd_values']")
                 lines.append(f"            close_buf.append(price)")
-                lines.append(f"            macd_buf.append(float(macd_indicator.Current.Value) if macd_indicator.IsReady else float('nan'))")
+                lines.append(f"            macd_buf.append(float(macd_indicator.Current.Value) if macd_indicator.Samples >= {line_period} else float('nan'))")
                 lines.append(f"            if len(close_buf) > {window}: close_buf.pop(0)")
                 lines.append(f"            if len(macd_buf) > {window}: macd_buf.pop(0)")
-                lines.append(f"            if len(close_buf) >= {lookback}:")
+                lines.append(f"            if macd_indicator.Samples >= {required} and all(math.isfinite(v) for v in macd_buf[-{lookback}:]):")
                 lines.append(f"                bull_pivots = []")
                 lines.append(f"                bear_pivots = []")
                 lines.append(f"                upper = len(close_buf) - {pivot_span}")
-                lines.append(f"                for idx in range({pivot_span}, upper):")
+                lines.append(f"                for idx in range(max({pivot_span}, len(close_buf) - {lookback}), upper):")
                 lines.append(f"                    osc_val = macd_buf[idx]")
                 lines.append(f"                    if osc_val != osc_val:")
                 lines.append(f"                        continue")
@@ -3027,7 +3037,9 @@ class Algorithm(QCAlgorithm):
 
             # 커스텀 지표는 저장된 값 직접 사용
             if indicator_id in custom_ids:
-                if indicator_id in {"recent_extrema_band", "opening_range", "time_window_guard", "rsi_regime", "macd_divergence", "rsi_divergence", "stochastic_divergence", "adaptive_exit", "supercycle_regime", "higher_tf_rsi_regime"}:
+                if indicator_id == 'macd_divergence':
+                    lines.append(f"            {var_name} = {self._indicator_value_expr(alias, output)}")
+                elif indicator_id in {"recent_extrema_band", "opening_range", "time_window_guard", "rsi_regime", "rsi_divergence", "stochastic_divergence", "adaptive_exit", "supercycle_regime", "higher_tf_rsi_regime"}:
                     lines.append(f"            {var_name} = self.indicators[symbol]['{alias}'].get('{output}', float('nan'))")
                 else:
                     lines.append(f"            {var_name} = self.indicators[symbol]['{alias}']")
@@ -3058,6 +3070,9 @@ class Algorithm(QCAlgorithm):
         """지표 alias+output → 현재값을 읽는 Lean 표현식."""
         ind_schema = self._indicator_map.get(alias)
         indicator_id = alias if ind_schema is None else ind_schema.id
+        if indicator_id == 'macd_divergence':
+            output = 'bull' if output == 'value' else output
+            return f"self.indicators[symbol]['{alias}'].get('{output}', float('nan'))"
         if indicator_id in CUSTOM_INDICATOR_IDS:
             if indicator_id == 'recent_extrema_band':
                 return f"self.indicators[symbol]['{alias}'].get('{output}', float('nan'))"

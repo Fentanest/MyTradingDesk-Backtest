@@ -7,7 +7,8 @@
     "confirmation": "pivot index + pivot_span <= evaluation index; no future confirmation",
     "readiness": "entire candidate window has defined MACD line; left/right price context also prepared",
     "required_bars_rule": "max(c1_divergence(L,S,E), L+E), E=max(fast,slow)-1",
-    "unready": null
+    "unready": null,
+    "default_output": "bull (value alias)"
   },
   "params": {
     "fast": 12,
