@@ -252,6 +252,9 @@ def test_t8412_is_repo_wide_allowlisted_to_w2_closeout_only():
         "apps/open-trading-api/ls-coordinator/key_pool.go",
         "apps/open-trading-api/ls-coordinator/key_pool_test.go",
         "scripts/repair-w2-minute-gaps.py",
+        # D8 offline request-input and before-send boundary tests; no new caller.
+        "apps/open-trading-api/ls-coordinator/krx_mmk_gubun_test.go",
+        "scripts/tests/test_ls_minute_request_inputs.py",
         "tests/architecture/ls_coordinator_contracts.py",
     }
 

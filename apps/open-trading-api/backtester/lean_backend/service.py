@@ -334,8 +334,8 @@ def warmup_start_date(start_date: date, warmup_bars: int, interval: str) -> date
         minutes = interval_to_minutes(interval)
         bars_per_day = max(1.0, 380.0 / minutes)
     trading_days = warmup_bars / bars_per_day
-    # 코드젠이 `SetWarmUp(timedelta(days=warmup*1.6+14))` 로 요구하는 기간보다
-    # 데이터가 짧으면 워밍업이 그만큼 비어 死구간이 남는다. 더 넉넉히 싣는다.
+    # 준비 요구를 거래일에서 달력일로 넉넉히 투영한다. 이 여유는 지표의
+    # 값 준비 정의나 신호 시작일을 바꾸지 않는다.
     return start_date - timedelta(days=int(trading_days * 1.8) + 30)
 
 
@@ -351,8 +351,8 @@ def strategy_warmup_bars(strategy_yaml: str, param_overrides: dict[str, Any] | N
     미래를 훔쳐보는 게 아니다 — 실제 트레이더도 시작일에 그 이전 차트를
     보고 있다. 오히려 안 먹이는 쪽이 비현실적이다.
 
-    코드젠(`generator.py`)의 warmup 산출과 같은 규칙(period + 5, 최소 30)을
-    쓴다. 두 값이 갈리면 LEAN 이 요구하는 워밍업만큼 데이터가 안 실린다.
+    일반 지표의 기존 period + 5 및 최소 30봉은 유지한다. MACD divergence는
+    생성기와 같은 공용 C1 준비 계산을 사용해 전체 line 창을 확보한다.
     """
     try:
         doc = yaml.load(strategy_yaml, Loader=StrategyYamlLoader) or {}
@@ -376,7 +376,13 @@ def strategy_warmup_bars(strategy_yaml: str, param_overrides: dict[str, Any] | N
         return value if isinstance(value, int) else None
 
     longest = 0
+    defined_requirement = 0
     for indicator in strategy.get("indicators") or []:
+        if indicator.get("id") == "macd_divergence":
+            from kis_backtest.codegen.validator import IndicatorValidator
+            resolved_params = IndicatorValidator.resolve_params("macd_divergence", indicator.get("params") or {})
+            defined_requirement = max(defined_requirement,
+                IndicatorValidator._calculate_warmup("macd_divergence", resolved_params))
         for key, raw in (indicator.get("params") or {}).items():
             if "period" not in key and key not in {"lookback", "length", "window"}:
                 continue
@@ -384,7 +390,7 @@ def strategy_warmup_bars(strategy_yaml: str, param_overrides: dict[str, Any] | N
             if resolved and resolved > longest:
                 longest = resolved
     # +5 는 코드젠과 동일한 여유. 교차 판정은 직전 값이 하나 더 필요하다.
-    return max(30, longest + 5)
+    return max(30, longest + 5, defined_requirement)
 
 
 def normalize_interval(interval: str) -> str:

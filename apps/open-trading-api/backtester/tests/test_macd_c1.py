@@ -59,3 +59,18 @@ def test_generated_macd_c1_full_window_and_signal_independence(signal):
 def test_macd_preparation_uses_the_shared_c1_parameter_table():
     for case in [{'params':FIXTURE['params'],'bars':FIXTURE['required_bars']},*FIXTURE['requirements_cases']]:
         assert IndicatorValidator._calculate_warmup('macd_divergence',case['params'])==case['bars']
+
+
+def test_service_preroll_and_generated_values_use_one_macd_c1_requirement():
+    import yaml
+    from lean_backend.service import strategy_warmup_bars
+    for case in [{'params': FIXTURE['params'], 'bars': FIXTURE['required_bars']}, *FIXTURE['requirements_cases']]:
+        document = {'metadata': {'name': 'C72 preroll'}, 'strategy': {'id': 'c72',
+            'indicators': [{'id': 'macd_divergence', 'alias': 'div', 'params': case['params']}],
+            'entry': {'conditions': [{'indicator': 'div', 'operator': 'greater_than', 'value': 0}]}}}
+        assert _generator(case['params'])._generate_indicator_init()[1] == case['bars']
+        # The service retains its pre-existing overall data floor of 30. Its
+        # MACD requirement itself comes from the exact same C1 definition.
+        assert strategy_warmup_bars(yaml.safe_dump(document)) == max(30, case['bars'])
+    document['strategy']['indicators'][0]['params'] = {}
+    assert strategy_warmup_bars(yaml.safe_dump(document)) == 45
