@@ -3874,6 +3874,9 @@ where
                 "cts_time": cts_time,
                 "comp_yn": "N",
                 "exchgubun": exchgubun,
+                // KRX regular minutes vs NXT/unified pre-and-after sessions.
+                // LS 2026-10-22: required String(1); blank means the whole series.
+                "krx_mmk_gubun": if matches!(exchgubun, "N" | "U") { " " } else { "Y" },
             }
         });
         // Read the body regardless of HTTP status so we can tell a rate-limit
@@ -4044,6 +4047,24 @@ mod u11_walk_tests {
             network_error: None,
         }
     }
+    #[tokio::test(start_paused = true)]
+    async fn uncover_d8_minute_body_selects_regular_or_whole_session_without_changing_rows() {
+        for (exchange, selector) in [("K", "Y"), ("N", " "), ("U", " ")] {
+            let result = minute_chart_walk("005930", 1, "", "", exchange, 1, Some(0), 1,
+                move |body, _, _| {
+                    assert_eq!(body["t8452InBlock"]["exchgubun"], exchange);
+                    assert_eq!(body["t8452InBlock"]["krx_mmk_gubun"], selector);
+                    async move { Ok(response(serde_json::json!({
+                        "t8452OutBlock":{}, "t8452OutBlock1":[{"date":"20260904","time":"090100",
+                            "open":100,"high":103,"low":99,"close":102,"jdiff_vol":10}]
+                    }))) }
+                }).await.unwrap();
+            assert_eq!(result.rows.len(), 1);
+            let bar = result.rows[0];
+            assert_eq!((bar.open, bar.high, bar.low, bar.close, bar.volume), (100.,103.,99.,102.,10.));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn n13_u11_provider_walk_cap_boundary_timeout_and_exact_axis() {
         use std::sync::{
