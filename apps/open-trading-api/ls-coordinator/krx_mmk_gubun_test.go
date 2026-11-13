@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -38,13 +39,13 @@ func TestMinuteChartRequiresKrxMmkGubunBeforeSend(t *testing.T) {
 
 // This runs the real egress entry point; a malformed body cannot even fetch OAuth.
 func TestMinuteChartMissingKrxMmkGubunSendsNothing(t *testing.T) {
-	chartCalls := 0
+	var chartCalls atomic.Int64
 	egress, requests := testEgress(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/oauth2/token" {
 			w.Write([]byte(`{"access_token":"token","expires_in":3600}`))
 			return
 		}
-		chartCalls++
+		chartCalls.Add(1)
 		var body map[string]map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
@@ -77,7 +78,7 @@ func TestMinuteChartMissingKrxMmkGubunSendsNothing(t *testing.T) {
 			t.Fatalf("%s missing input sent transport requests", tr)
 		}
 	}
-	if chartCalls != 2 {
-		t.Fatalf("expected two valid positive controls, got %d", chartCalls)
+	if chartCalls.Load() != 2 {
+		t.Fatalf("expected two valid positive controls, got %d", chartCalls.Load())
 	}
 }
