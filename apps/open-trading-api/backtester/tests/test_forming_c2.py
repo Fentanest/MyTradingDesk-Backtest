@@ -370,6 +370,6 @@ async def test_d2_forming_wrapped_range_absence_keeps_available_primary_values(t
     async def reader(*args):
         try:raise CandleStoreRangeError('equity_us','us','AAPL','60m',date(2026,9,10),date(2026,9,10))
         except CandleStoreRangeError as error:raise LeanBacktestError('upper unavailable') from error
-    await prepare_forming(SimpleNamespace(),work,['AAPL'],{('self','60m'):{'forming'}},'1m',date(2026,9,10),date(2026,9,10),'us',reader)
+    await prepare_forming(SimpleNamespace(fetch_equity=None),work,['AAPL'],{('self','60m'):{'forming'}},'1m',date(2026,9,10),date(2026,9,10),'us',reader)
     result=work.data_dir/'auxiliary/self_60m/aapl.forming.csv'
     assert [tuple(map(float,line.split(',')[1:])) for line in result.read_text().splitlines()]==[(90.,90.,90.,90.,1.),(90.,100.,90.,100.,3.)]

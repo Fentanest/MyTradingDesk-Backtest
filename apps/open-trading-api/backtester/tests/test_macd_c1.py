@@ -35,8 +35,7 @@ def test_generated_macd_c1_full_window_and_signal_independence(signal):
     update=compile(textwrap.dedent(generator._generate_indicator_values(updates_only=True)),'<generated C1 updates>','exec')
     values=compile(textwrap.dedent(generator._generate_indicator_values(include_updates=False)),'<generated C1 values>','exec')
     condition=compile(textwrap.dedent(generator._generate_condition(generator.schema.entry,'entry')),'<generated condition>','exec')
-    cross=generator.schema.entry.model_copy(deep=True)
-    cross.conditions[0]=cross.conditions[0].model_copy(update={'operator':'cross_above'})
+    cross=generator.schema.entry.model_copy(update={'operator':'cross_above'},deep=True)
     crossing=compile(textwrap.dedent(generator._generate_condition(cross,'entry')),'<generated cross>','exec')
     previous=compile(textwrap.dedent(generator._generate_prev_update()),'<generated previous>','exec')
     crosses=[]
