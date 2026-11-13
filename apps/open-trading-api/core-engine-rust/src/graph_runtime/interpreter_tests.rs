@@ -2192,7 +2192,7 @@ use chrono::TimeZone;
         let strategy=crate::parser::parse_yaml_str(yaml).unwrap();
         let plan=crate::graph_runtime::model::build_plan_from_strategy(&strategy,&BTreeMap::new()).unwrap().unwrap();
         let primary=closes(&[(10,1000.),(20,2000.)]);
-        let row=WatchBotStockRuntime::default();
+        let row=WatchBotStockRuntime{graph_state:BTreeMap::from([("position_state".into(),json!("flat"))]),..Default::default()};
         let signal=evaluate_graph_plan(&plan,&row,&primary).unwrap();
         assert!(matches!(signal.action,Action::Hold));
         assert!(signal.reason.contains("kospi@1d") && signal.reason.contains("자료 없음"));

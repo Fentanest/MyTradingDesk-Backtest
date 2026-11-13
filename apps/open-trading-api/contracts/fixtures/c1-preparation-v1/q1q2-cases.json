@@ -32,7 +32,7 @@
       "n": 20,
       "expected": {
         "required": 45,
-        "raw": 0,
+        "raw": null,
         "ready": false
       }
     },
@@ -50,7 +50,7 @@
       "n": 25,
       "expected": {
         "required": 45,
-        "raw": 0,
+        "raw": null,
         "ready": false
       }
     },
@@ -68,7 +68,7 @@
       "n": 26,
       "expected": {
         "required": 45,
-        "raw": 0,
+        "raw": null,
         "ready": false
       }
     },
@@ -86,7 +86,7 @@
       "n": 44,
       "expected": {
         "required": 45,
-        "raw": 0,
+        "raw": null,
         "ready": false
       }
     },

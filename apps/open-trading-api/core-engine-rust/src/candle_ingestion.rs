@@ -1751,8 +1751,8 @@ fn validate_registration_key(key: &IngestionKey) -> Result<()> {
         || key.symbol.len()!=6 || !key.symbol.bytes().all(|b|b.is_ascii_alphanumeric())) {
         return Err(anyhow!("asset/market/symbol mismatch: KR equity requires a KR venue and six ASCII alphanumeric characters"));
     }
-    if key.asset == "equity_us" && key.market != "us" {
-        return Err(anyhow!("asset/market/symbol mismatch: US equity requires market us"));
+    if key.asset == "equity_us" && matches!(key.market.as_str(), "krx"|"nxt"|"unified"|"J"|"NX"|"UN") {
+        return Err(anyhow!("asset/market/symbol mismatch: US equity cannot use a domestic venue"));
     }
     if key.asset.starts_with("bond_") && key.timeframe != "D" {
         return Err(anyhow!("bond candles support daily timeframe only"));
@@ -4780,7 +4780,10 @@ mod tests {
             assert_eq!(std::fs::read(&service.path).unwrap(),before);
             assert_eq!(serde_json::to_value(service.snapshot()).unwrap(),requests);
         }
-        for input in [key("equity_kr","krx","0009K0"),key("equity_kr","nxt","005930"),key("equity_us","us","AAPL"),key("index_kr","krx","001")] {
+        for input in [key("equity_kr","krx","0009K0"),key("equity_kr","nxt","005930"),
+            key("equity_kr","J","005930"),key("equity_kr","NX","005930"),key("equity_kr","UN","005930"),
+            key("equity_us","us","AAPL"),key("equity_us","nas","AAPL"),key("equity_us","nys","AAPL"),key("equity_us","ams","AAPL"),
+            key("index_kr","krx","001")] {
             validate_registration_key(&input).unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();

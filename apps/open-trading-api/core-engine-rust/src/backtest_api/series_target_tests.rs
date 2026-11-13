@@ -20,7 +20,7 @@ impl Fixture {
         f.write("shared/provider-bad-rows/state.json", &json!({"schema_version":2,"revision":1,
             "approval_revision":0,"seed_migration":{"version":1,"seed_sha256":"0".repeat(64),"count":0},
             "items":{},"events":[],"recheck_progress":null}).to_string());
-        f.write("shared/catalog/kr/symbols.json", r#"[{"code":"005930","market":"KOSPI","security_group":"01","etf_gubun":"0"}]"#);
+        f.write("shared/catalog/kr/symbols.json", r#"[{"code":"005930","name":"삼성전자","market":"KOSPI","security_group":"01","etf_gubun":"0","is_spac":false}]"#);
         f
     }
     fn root(&self) -> &str { self.root.to_str().unwrap() }
@@ -288,11 +288,18 @@ async fn degate_e20_unverified_or_unreadable_membership_runs_selected_symbol_wit
                 "generation":1,"requested_start":"2026-07-01","requested_end":"2026-07-02"
             }));
             assert!(warnings.is_empty());
+        } else if case == "unreadable" {
+            assert!(warnings.is_empty(), "read failure must not become absent/unverified membership");
+            assert!(evidence.generation.is_none());
+            assert!(evidence.reason.contains("symbol-lifecycle.json"), "{}", evidence.reason);
+            assert!(evidence.reason.contains("parse"), "{}", evidence.reason);
+            assert!(result.data_warnings.iter().any(|warning| warning.contains("구성 이력 읽기 실패")
+                && warning.contains(&evidence.reason)
+                && warning.contains("이 결과는 구성 이력을 읽지 못한 채 계산됐습니다.")));
         } else {
             assert_eq!(warnings, vec!["005930: 실행 기간의 종목 구성에 포함되었는지 확인할 수 없습니다. 종목 구성 자료를 확인해 주세요."]);
             assert!(evidence.generation.is_none());
-            assert_eq!(evidence.reason, if case == "unreadable" {"membership evidence could not be read"}
-                else {"request begins before observed membership or inside an inactive gap"});
+            assert_eq!(evidence.reason, "request begins before observed membership or inside an inactive gap");
         }
         let values = json!({"trades":&result.trades,"curve":&result.equity_curve,"final_capital":result.final_capital});
         if let Some(expected) = &execution { assert_eq!(&values, expected, "membership must not change execution: {case}"); }
