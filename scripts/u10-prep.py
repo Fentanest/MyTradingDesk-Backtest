@@ -187,6 +187,14 @@ def health(path, disk, minimum, max_rps, max_error_rate, waiting=False, page_fet
         raise Stop("health evidence stale")
     if not math.isfinite(sample["rps"]) or sample["rps"] < 0 or sample["rps"] > max_rps:
         raise Stop("provider flow threshold exceeded")
+    # Calendar availability is diagnostic (2026-11-09 user decision). Keep the
+    # source sample intact; only calendar-specific reasons leave admission.
+    failures = sample.get("observation_failures", [])
+    calendar_only = bool(failures) and all(f.get("endpoint") == "calendar" for f in failures)
+    calendar_alarms = {"calendar_target_missing", "calendar_target_not_confirmed_open", "calendar_target_not_closed"}
+    alarms = [a for a in sample.get("alarm", []) if a not in calendar_alarms]
+    if calendar_only:
+        alarms = [a for a in alarms if a not in {"observation_temporarily_unavailable", "calendar_or_run_observation_unavailable", "calendar_observation_unavailable"}]
     # Trusted sampler output only: rps=0/error_rate=-1 alone is not idle proof.
     # Preserve the unknown error rate and exempt only its no-completion alarm.
     idle = (sample.get("idle_observed") is True
@@ -195,11 +203,10 @@ def health(path, disk, minimum, max_rps, max_error_rate, waiting=False, page_fet
             and sample.get("attempts_delta") == sample.get("completed_delta") == 0
             and 0 < sample.get("interval_seconds", 0) <= 60
             and sample.get("counters", {}).get("inflight") == 0
-            and sample.get("alarm") == ["no_completed_requests"])
-    alarms = sample.get("alarm", [])
+            and alarms == ["no_completed_requests"])
     application_recheck = (waiting and "application_failed" in alarms
                            and set(alarms) <= {"application_failed", "unsettled_count", "no_completed_requests"})
-    failures = sample.get("observation_failures", [])
+    failures = [f for f in failures if f.get("endpoint") != "calendar"]
     observation_wait = (waiting and "observation_temporarily_unavailable" in alarms
                         and bool(failures) and all(
                             f.get("endpoint") in ("calendar", "run")
@@ -228,9 +235,7 @@ def health(path, disk, minimum, max_rps, max_error_rate, waiting=False, page_fet
         if sample["error_rate"] == -1:
             raise Stop("provider error rate unavailable: no completed request sample")
         raise Stop("provider error-rate threshold exceeded")
-    calendar_wait = (pending and observation_wait
-                     and any(f.get("endpoint") == "calendar" for f in failures))
-    if (alarms and not idle and not pending) or (sample.get("calendar_ready") is not True and not calendar_wait):
+    if alarms and not idle and not pending:
         raise Stop("provider/binding/calendar alarm")
     if shutil.disk_usage(disk).free < minimum:
         raise Stop("disk reserve exhausted")

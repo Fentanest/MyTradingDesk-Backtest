@@ -289,9 +289,13 @@ class U10PrepTests(unittest.TestCase):
             sample = dict(observed_unix=time.time(), rps=5, error_rate=0, calendar_ready=True)
             path.write_text(json.dumps(sample))
             u.health(path, directory, 1, 5, 0)
-            for changed in [dict(rps=6), dict(error_rate=.1), dict(observed_unix=time.time()-61), dict(calendar_ready=False), dict(alarm='binding_alarm')]:
+            for changed in [dict(rps=6), dict(error_rate=.1), dict(observed_unix=time.time()-61), dict(alarm='binding_alarm')]:
                 path.write_text(json.dumps(sample | changed))
                 with self.assertRaises(u.Stop): u.health(path, directory, 1, 5, 0)
+            path.write_text(json.dumps(sample | dict(calendar_ready=False)))
+            before = path.read_bytes()
+            self.assertTrue(u.health(path, directory, 1, 5, 0))
+            self.assertEqual(path.read_bytes(), before)
             path.write_text(json.dumps(sample))
             with self.assertRaises(u.Stop): u.health(path, directory, 10**30, 5, 0)
 

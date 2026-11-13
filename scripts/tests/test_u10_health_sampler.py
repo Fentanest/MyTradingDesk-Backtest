@@ -180,7 +180,6 @@ class HealthSamplerTests(unittest.TestCase):
                 dict(idle_observed=False),  # rps=0/error_rate=-1 alone is insufficient.
                 dict(observed_unix=time.time()-61),
                 dict(observed_unix=time.time()+60),
-                dict(calendar_ready=False),
                 dict(alarm=["no_completed_requests", "artifact_changed"]),
             ):
                 with self.subTest(change=change):
@@ -277,12 +276,9 @@ class HealthSamplerTests(unittest.TestCase):
                     self.assertEqual(sample["calendar_ready"], ready)
                     self.assertEqual({c["venue"] for c in sample["calendars"]}, {"krx", "nxt"} if venue == "unified" else {"krx" if venue == "index/krx" else venue})
                     sampler.save(health_path, sample)
-                    if ready:
-                        self.assertEqual(sample["alarm"], [])
-                        runner.health(health_path, folder, 1, 100, 1)
-                    else:
-                        with self.assertRaises(runner.Stop):
-                            runner.health(health_path, folder, 1, 100, 1)
+                    self.assertEqual(sample["alarm"], [])
+                    self.assertEqual(bool(sample["calendar_diagnostics"]), not ready)
+                    self.assertTrue(runner.health(health_path, folder, 1, 100, 1))
             # A planned batch must allow the first inspect, before any run exists.
             http.calendar_state = "confirmed_open"
             state_path.write_text(json.dumps(dict(batches=[dict(coordinates=[coordinate])])))
@@ -308,13 +304,10 @@ class HealthSamplerTests(unittest.TestCase):
                         sample, _ = sampler.observe(http, previous, input_path, state_path)
                         self.assertEqual(sample["calendar_ready"], ready)
                         self.assertTrue(any("timeframe=" + period in path for path in http.paths))
-                        self.assertEqual(sample["alarm"], [] if ready else ["calendar_target_not_closed"])
+                        self.assertEqual(sample["calendar_diagnostics"], [] if ready else ["calendar_target_not_closed"])
                         sampler.save(health_path, sample)
-                        if ready:
-                            runner.health(health_path, folder, 1, 100, 1)
-                        else:
-                            with self.assertRaises(runner.Stop):
-                                runner.health(health_path, folder, 1, 100, 1)
+                        self.assertEqual(sample["alarm"], [])
+                        self.assertTrue(runner.health(health_path, folder, 1, 100, 1))
 
     def test_period_holiday_label_uses_server_closure(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -343,13 +336,10 @@ class HealthSamplerTests(unittest.TestCase):
                     sample, _ = sampler.observe(http, previous, input_path, state_path)
                     self.assertEqual(sample["calendar_ready"], ready)
                     self.assertFalse(sample["calendars"][0]["confirmed"])
-                    self.assertEqual(sample["alarm"], [] if ready else ["calendar_target_not_closed"])
+                    self.assertEqual(sample["calendar_diagnostics"], [] if ready else ["calendar_target_not_closed"])
                     sampler.save(health_path, sample)
-                    if ready:
-                        runner.health(health_path, folder, 1, 100, 1)
-                    else:
-                        with self.assertRaises(runner.Stop):
-                            runner.health(health_path, folder, 1, 100, 1)
+                    self.assertEqual(sample["alarm"], [])
+                    self.assertTrue(runner.health(health_path, folder, 1, 100, 1))
 
     def test_foreground_get_only_atomic_output_and_stop(self):
         methods = []
@@ -397,6 +387,46 @@ class HealthSamplerTests(unittest.TestCase):
             server.shutdown()
             thread.join()
             server.server_close()
+
+
+    def test_calendar_failures_are_diagnostic_and_never_hide_run_or_flow_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source, state, health = (folder/name for name in ('input.json','state.json','health.json'))
+            coordinate = dict(venue='krx',period='D',code='005930',start='20260102',target='20261013')
+            source.write_text(json.dumps(dict(family='reimport',coordinates=[coordinate])))
+            state.write_text(json.dumps(dict(batches=[dict(run_id='fixture',coordinates=[coordinate],artifact_sha256='a'*64)])))
+            class Observer:
+                calendar_error = False
+                corrupt = False
+                calls = []
+                def get(self,path,deadline,authenticated=False):
+                    self.calls.append(path)
+                    if path == '/metrics': return metrics(15,15,0,15)
+                    if path.startswith('/api/market-calendar?'):
+                        if self.calendar_error: raise sampler.ObservationUnavailable('timeout',timeout=True,elapsed_seconds=1)
+                        return json.dumps(dict(state='unverified'))
+                    return json.dumps(dict(run_id='fixture',coordinate_count=1,unsettled_count=0,failed_count=0,
+                        artifact_sha256=('b' if self.corrupt else 'a')*64))
+            observer=Observer()
+            previous=sampler.parse_metrics(metrics(10,10,0,10))
+            for error in (False,True):
+                observer.calendar_error=error;observer.corrupt=False;observer.calls=[]
+                sample,_=sampler.observe(observer,previous,source,state)
+                self.assertFalse(sample['calendar_ready'])
+                self.assertTrue(sample['calendar_diagnostics'])
+                self.assertIn('/api/system/ops/candle-ingestion/reimport/fixture',observer.calls)
+                sampler.save(health,sample);before=health.read_bytes()
+                self.assertTrue(runner.health(health,folder,1,2,0))
+                self.assertEqual(health.read_bytes(),before)
+                for change in (dict(observed_unix=time.time()-61),dict(rps=5),dict(error_rate=.5)):
+                    sampler.save(health,sample|change)
+                    with self.assertRaises(runner.Stop): runner.health(health,folder,1,2,0)
+                observer.corrupt=True
+                broken,_=sampler.observe(observer,previous,source,state)
+                self.assertIn('artifact_changed',broken['alarm'])
+                sampler.save(health,broken)
+                with self.assertRaises(runner.Stop): runner.health(health,folder,1,2,0)
 
 
 if __name__ == "__main__":

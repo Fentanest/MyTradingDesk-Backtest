@@ -38,7 +38,8 @@ def observation_failure(sample, endpoint, error, alarm):
                dict(kind="invalid_observation", http_status=None, timeout=False))
     sample["observation_failures"].append(dict(endpoint=endpoint, **details))
     transient = endpoint in ("calendar", "run") and (details["timeout"] or details["http_status"] == 503)
-    sample["alarm"].append("observation_temporarily_unavailable" if transient else alarm)
+    target = sample.setdefault("calendar_diagnostics", []) if endpoint == "calendar" else sample["alarm"]
+    target.append("observation_temporarily_unavailable" if transient else alarm)
 
 
 def parse_metrics(raw):
@@ -226,7 +227,7 @@ def run_alarms(status, batch, family):
 
 def observe(http, previous, input_path, state_path):
     sample = dict(observed_unix=time.time(), rps=-1, error_rate=-1, calendar_ready=False,
-                  alarm=[], observation_failures=[],
+                  alarm=[], observation_failures=[], calendar_diagnostics=[],
                   flow_scope="gateway_kis_business_http_do", calendars=[], runs=[])
     deadline = time.monotonic() + 10
     current = None
@@ -250,29 +251,32 @@ def observe(http, previous, input_path, state_path):
         sample["input_sha256"] = hashlib.sha256(raw).hexdigest()
         targets = calendar_targets(document)
         if not targets:
-            sample["alarm"].append("calendar_target_missing")
+            sample["calendar_diagnostics"].append("calendar_target_missing")
         # D follows reimport/operator.rs::closed. W/M/Y uses the server's
         # BoundaryPlan, identical to DATEPIN registration (including label checks).
         # A period-first-day label may be a confirmed holiday, not an open day.
         today = dt.datetime.fromtimestamp(sample["observed_unix"], ZoneInfo("Asia/Seoul")).strftime("%Y%m%d")
         for venue, date, period in targets:
-            query = dict(market="kr", venue=venue, date=date)
-            if period != "D":
-                query["timeframe"] = period
-            endpoint = "calendar"
-            status = json.loads(http.get("/api/market-calendar?" + urlencode(query), deadline))
-            state = status["state"]
-            official = status.get("official_schedule") or {}
-            confirmed = state == "confirmed_open" or (
-                state == "rule_projected_open" and official.get("date_admissible") is True
-                and official.get("evidence_scope") == "published_schedule")
-            closed = date < today if period == "D" else status.get("target_period_closed") is True
-            sample["calendars"].append(dict(venue=venue, date=date, period=period, confirmed=confirmed, closed=closed))
-            if period == "D" and not confirmed:
-                sample["alarm"].append("calendar_target_not_confirmed_open")
-            if not closed:
-                sample["alarm"].append("calendar_target_not_closed")
-        sample["calendar_ready"] = bool(targets) and all(
+            try:
+                query = dict(market="kr", venue=venue, date=date)
+                if period != "D":
+                    query["timeframe"] = period
+                endpoint = "calendar"
+                status = json.loads(http.get("/api/market-calendar?" + urlencode(query), deadline))
+                state = status["state"]
+                official = status.get("official_schedule") or {}
+                confirmed = state == "confirmed_open" or (
+                    state == "rule_projected_open" and official.get("date_admissible") is True
+                    and official.get("evidence_scope") == "published_schedule")
+                closed = date < today if period == "D" else status.get("target_period_closed") is True
+                sample["calendars"].append(dict(venue=venue, date=date, period=period, confirmed=confirmed, closed=closed))
+                if period == "D" and not confirmed:
+                    sample["calendar_diagnostics"].append("calendar_target_not_confirmed_open")
+                if not closed:
+                    sample["calendar_diagnostics"].append("calendar_target_not_closed")
+            except (Unavailable, KeyError, ValueError, OSError, TypeError, AttributeError, IndexError) as error:
+                observation_failure(sample, "calendar", error, "calendar_observation_unavailable")
+        sample["calendar_ready"] = bool(targets) and len(sample["calendars"]) == len(targets) and all(
             c["closed"] and (c["period"] != "D" or c["confirmed"]) for c in sample["calendars"])
         endpoint = "state"
         state = json.loads(Path(state_path).read_text())

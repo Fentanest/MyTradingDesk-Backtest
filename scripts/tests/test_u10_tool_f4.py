@@ -51,9 +51,9 @@ class U10ToolF4Tests(unittest.TestCase):
             sampler.save(health, sample)
             if sample['observation_failures']:
                 self.assertFalse(sample['calendar_ready'])
-                # A fresh unavailable sample is never permission for a POST.
-                with self.assertRaises(u.Stop):
-                    u.health(health, folder, 1, 10, 0)
+                # Calendar failure remains visible while run/metrics are read.
+                self.assertTrue(sample['calendar_diagnostics'])
+                self.assertTrue(u.health(health, folder, 1, 10, 0))
             return u.health(health, folder, 1, 10, 0, waiting=waiting)
 
         gateway = u.HTTP('http://fake.invalid', None)
@@ -71,42 +71,33 @@ class U10ToolF4Tests(unittest.TestCase):
         with patch.object(u.subprocess, 'run', side_effect=curl), \
                 patch.object(u.time, 'monotonic', side_effect=lambda: now[0]), \
                 patch.object(gateway, 'request', side_effect=record_request):
-            if calendar_confirmed:
-                self.assertEqual(execution.wait(batch, 'inspection'), status)
-            else:
-                with self.assertRaisesRegex(u.Stop, 'provider/binding/calendar alarm'):
-                    execution.wait(batch, 'inspection')
-                # Inspect and collector entry points must both stop before POST.
-                with self.assertRaises(u.Stop):
-                    execution.action(0, 'inspect', dict(run_id='fixture', coordinates=[]))
-                with self.assertRaises(u.Stop):
-                    execution.collector('resume')
-                self.assertEqual(state.read_bytes(), identity)
+            self.assertEqual(execution.wait(batch, 'inspection'), status)
+            self.assertEqual(state.read_bytes(), identity)
         self.assertEqual(batch['run_id'], 'fixture')
         self.assertIsNone(execution.state['pending'])
         self.assertTrue(all(method == 'GET' for method, _ in trace))
         self.assertNotIn('fake error body', json.dumps(samples))
         return samples, deadlines, now[0]
 
-    def test_calendar_timeout_twice_then_recovers_same_run_without_post(self):
+    def test_calendar_timeout_records_diagnostic_and_reads_same_run_without_post(self):
         with tempfile.TemporaryDirectory() as directory:
             samples, deadlines, elapsed = self.exercise(Path(directory), True)
         failed = [s for s in samples if s['observation_failures']]
-        self.assertEqual(len(failed), 2)
+        self.assertEqual(len(failed), 1)
         self.assertEqual(failed[0]['observation_failures'], [dict(
             endpoint='calendar', kind='timeout', http_status=None, timeout=True, elapsed_seconds=3)])
-        self.assertTrue(all('observation_temporarily_unavailable' in s['alarm'] for s in failed))
-        self.assertTrue(samples[-1]['calendar_ready'])
-        self.assertEqual(samples[-1]['observation_failures'], [])
+        self.assertTrue(all('observation_temporarily_unavailable' in s['calendar_diagnostics'] for s in failed))
+        self.assertFalse(samples[-1]['calendar_ready'])
+        self.assertEqual(samples[-1]['observation_failures'], failed[0]['observation_failures'])
         self.assertEqual(deadlines, [120])
-        self.assertEqual(elapsed, 106)
+        self.assertEqual(elapsed, 103)
 
-    def test_successful_calendar_unknown_stops_wait_and_new_post(self):
+    def test_calendar_unknown_keeps_read_only_wait_and_diagnostic(self):
         with tempfile.TemporaryDirectory() as directory:
             samples, deadlines, _ = self.exercise(Path(directory), False)
-        self.assertEqual(deadlines, [])
+        self.assertEqual(deadlines, [120])
         self.assertTrue(all(not s['calendar_ready'] and not s['observation_failures'] for s in samples))
-        self.assertTrue(all('calendar_target_not_confirmed_open' in s['alarm'] for s in samples))
+        self.assertTrue(all('calendar_target_not_confirmed_open' in s['calendar_diagnostics'] for s in samples))
 
 
 if __name__ == '__main__':
