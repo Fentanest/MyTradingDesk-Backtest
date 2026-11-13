@@ -766,4 +766,27 @@ mod structural_count_tests {
         let values = higher_low_count(&candles, 4, 1);
         assert_eq!(values[4], 3.0);
     }
+    #[test]
+    fn uncover_c72_macd_shared_c1_window_readiness_and_right_confirmation() {
+        let fixture:serde_json::Value=serde_json::from_str(include_str!("../../../../contracts/strategy/macd-divergence-c1.json")).unwrap();
+        let prices=fixture["prices"].as_array().unwrap().iter().map(|v|v.as_f64().unwrap()).collect::<Vec<_>>();
+        let bull=macd_divergence_bull(&prices,12,26,9,3,20);
+        let bear=macd_divergence_bear(&prices,12,26,9,3,20);
+        for i in 0..prices.len() {
+            for (name,values) in [("bull",&bull),("bear",&bear)] {
+                let expected=&fixture[name][i];
+                if expected.is_null(){assert!(values[i].is_nan(),"{name} must be unavailable at {i}");}
+                else {assert_eq!(values[i],expected.as_f64().unwrap(),"{name} at {i}");}
+            }
+            let prefix=macd_divergence_bull(&prices[..=i],12,26,9,3,20);
+            assert!(bull[i].to_bits()==prefix[i].to_bits(),"future data changed index {i}");
+        }
+        assert_eq!(bull[60],0.);assert_eq!(bull[61],0.);assert_eq!(bull[62],0.);assert_eq!(bull[63],1.);
+        for case in fixture["requirements_cases"].as_array().unwrap() {
+            let p=&case["params"];
+            let bars=crate::c1_preparation::requirements::macd_divergence(p["lookback_bars"].as_u64().unwrap(),p["pivot_span"].as_u64().unwrap(),p["fast"].as_u64().unwrap().max(p["slow"].as_u64().unwrap())-1).unwrap();
+            assert_eq!(bars,case["bars"].as_u64().unwrap());
+        }
+    }
+
 }
