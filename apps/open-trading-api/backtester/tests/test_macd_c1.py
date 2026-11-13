@@ -117,3 +117,19 @@ def test_d14_exact_small_lookback_has_no_silent_elevation(identifier):
     first=case['first_ready_index']
     assert decisions[:first]==[False]*first
     assert decisions[first:]==[True]*(len(decisions)-first)
+
+
+@pytest.mark.parametrize('identifier',['bear_small_positive','span_context_boundary'])
+def test_c72_shared_bear_positive_and_price_context_boundary(identifier):
+    case=next(c for c in FIXTURE['edge_cases'] if c['id']==identifier)
+    assert_generated_contract_case(case)
+    if identifier=='bear_small_positive':
+        proof=case['confirmation_evidence']
+        assert case['bear'][12]==1
+        assert proof['right_price']>proof['left_price']
+        assert proof['right_line']<proof['left_line']
+        assert proof['right_confirmed_at']==11
+    else:
+        assert case['required_bars']==2*case['params']['pivot_span']+1==7
+        assert case['bull'][5] is None and case['bear'][5] is None
+        assert case['bull'][6]==case['bear'][6]==0
