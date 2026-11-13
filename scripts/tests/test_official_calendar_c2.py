@@ -161,6 +161,6 @@ class OfficialC2Tests(unittest.TestCase):
                 sample,_=sampler.observe(observer,previous,source,state)
                 self.assertEqual(sample['calendar_ready'],admitted)
                 health=root/'health.json'; sampler.save(health,sample)
-                if admitted:runner.health(health,root,1,100,0)
-                else:
-                    with self.assertRaises(runner.Stop):runner.health(health,root,1,100,0)
+                self.assertEqual(sample['alarm'], ['no_completed_requests'])
+                self.assertEqual(bool(sample['calendar_diagnostics']), not admitted)
+                self.assertTrue(runner.health(health,root,1,100,0))

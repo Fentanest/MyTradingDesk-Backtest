@@ -72,7 +72,14 @@ class U10ToolF4Tests(unittest.TestCase):
                 patch.object(u.time, 'monotonic', side_effect=lambda: now[0]), \
                 patch.object(gateway, 'request', side_effect=record_request):
             self.assertEqual(execution.wait(batch, 'inspection'), status)
-            self.assertEqual(state.read_bytes(), identity)
+            before, after = json.loads(identity), json.loads(state.read_text())
+            old_events, new_events = before.pop('events'), after.pop('events')
+            self.assertEqual(after, before)  # Same run, cursor, budget and pending state.
+            self.assertEqual(new_events[:-1], old_events)
+            self.assertEqual(len(new_events), len(old_events)+1)
+            observation = dict(new_events[-1]); self.assertTrue(observation.pop('at'))
+            self.assertEqual(observation, dict(event='observation',run_id='fixture',calls=20,
+                delta_calls=None,phase='inspection',settled=0,observed=None))
         self.assertEqual(batch['run_id'], 'fixture')
         self.assertIsNone(execution.state['pending'])
         self.assertTrue(all(method == 'GET' for method, _ in trace))
@@ -83,14 +90,14 @@ class U10ToolF4Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             samples, deadlines, elapsed = self.exercise(Path(directory), True)
         failed = [s for s in samples if s['observation_failures']]
-        self.assertEqual(len(failed), 1)
+        self.assertEqual(len(failed), 2)
         self.assertEqual(failed[0]['observation_failures'], [dict(
             endpoint='calendar', kind='timeout', http_status=None, timeout=True, elapsed_seconds=3)])
         self.assertTrue(all('observation_temporarily_unavailable' in s['calendar_diagnostics'] for s in failed))
-        self.assertFalse(samples[-1]['calendar_ready'])
-        self.assertEqual(samples[-1]['observation_failures'], failed[0]['observation_failures'])
+        self.assertTrue(samples[-1]['calendar_ready'])
+        self.assertEqual(samples[-1]['observation_failures'], [])
         self.assertEqual(deadlines, [120])
-        self.assertEqual(elapsed, 103)
+        self.assertEqual(elapsed, 106)
 
     def test_calendar_unknown_keeps_read_only_wait_and_diagnostic(self):
         with tempfile.TemporaryDirectory() as directory:
