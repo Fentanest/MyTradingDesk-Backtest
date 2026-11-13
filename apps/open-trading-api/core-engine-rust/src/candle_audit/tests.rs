@@ -575,7 +575,7 @@ fn boot_audit_b1_sync_failure_global_hold_and_nonfindings() {
     fs::write(data.path().join(c), b"broken\n").unwrap();
     paths::WRITE_FAULT
         .with(|f| *f.borrow_mut() = Some(("parent_fsync".into(), ".recovery-conflict".into())));
-    let result = record(&data, &h, c);
+    let result = stable_fixture_report(&data, &h, || record(&data, &h, c));
     paths::WRITE_FAULT.with(|f| f.borrow_mut().take());
     assert_eq!(
         (result.outcome, result.recording),

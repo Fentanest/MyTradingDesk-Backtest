@@ -813,3 +813,39 @@ fn uncover_d2_forming_final_and_lower_read_errors_are_not_empty_inputs() {
         assert_eq!(std::fs::read_to_string(f.0.join(path)).unwrap(),"broken,row\n");
     }
 }
+
+#[test]
+fn uncover_review_benchmark_read_failure_stops_execution_but_absence_only_marks_the_node() {
+    for missing in [true, false] {
+        let f = Fixture::new();
+        let rows = vec![bar(ts("20260824"), 50.), bar(ts("20260831"), 100.), bar(ts("20260907"), 200.)];
+        f.bars("candle-store/krx/W/005930.csv", &rows);
+        f.write("shared/catalog/kr/symbols.json", r#"[{"code":"005930","name":"fixture","market":"KOSPI","security_group":"01","etf_gubun":"0","is_spac":false}]"#);
+        let mut graph = plan("self");
+        graph.nodes.insert("beta".into(), RuntimeGraphNode {
+            id:"beta".into(),kind:"indicator".into(),title:"beta".into(),
+            data:json!({"alias":"beta","indicator_id":"beta","params":{"period":2},
+                "series_target":"self","series_timeframe":"1w"}).as_object().unwrap().clone(),
+        });
+        let benchmark = f.0.join("candle-store/index/krx/W/001.csv");
+        if !missing { std::fs::create_dir_all(&benchmark).unwrap(); }
+        let request = request("1w", "2026-09-13");
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let prepared = build_graph_series(&cache, f.root(), &request, &graph, &HashMap::new());
+        if missing {
+            let data = prepared.expect("a genuinely absent benchmark leaves only its node unavailable");
+            let context = &data.context_by_symbol["005930"];
+            assert!(!context.benchmarks.contains_key("beta"));
+            let reason = &context.benchmark_errors["beta"];
+            assert!(reason.contains("SERIES_INPUT_UNAVAILABLE") && reason.contains("0/3"), "{reason}");
+            let result = run_with_series(&request, &data.base_by_symbol, None, None, Some(&graph), None,
+                &data.context_by_symbol).expect("absence must not stop unrelated conditions");
+            assert_eq!(result.assumptions.symbols, vec!["005930"]);
+        } else {
+            let error = match prepared { Err(error) => error, Ok(_) => panic!("benchmark read I/O failure was downgraded to node unavailability") };
+            assert!(error.contains("001.csv"), "read error lost its source: {error}");
+            assert!(!error.contains("SERIES_INPUT_UNAVAILABLE"), "read I/O was relabelled absence: {error}");
+            assert!(benchmark.is_dir(), "read failure must not rewrite the input");
+        }
+    }
+}
