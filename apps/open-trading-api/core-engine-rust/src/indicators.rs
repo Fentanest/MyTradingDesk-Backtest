@@ -1262,7 +1262,7 @@ fn macd_divergence_signal(
 ) -> Vec<f64> {
     let n = values.len();
     let mut out = vec![NAN; n];
-    if n == 0 || fast == 0 || slow == 0 || signal_p == 0 || pivot_span == 0 || lookback < 2 {
+    if n == 0 || fast == 0 || slow == 0 || signal_p == 0 || pivot_span == 0 || lookback == 0 {
         return out;
     }
     let Ok(required) = crate::c1_preparation::requirements::macd_divergence(

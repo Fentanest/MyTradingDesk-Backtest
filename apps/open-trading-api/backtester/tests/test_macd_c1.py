@@ -74,3 +74,46 @@ def test_service_preroll_and_generated_values_use_one_macd_c1_requirement():
         assert strategy_warmup_bars(yaml.safe_dump(document)) == max(30, case['bars'])
     document['strategy']['indicators'][0]['params'] = {}
     assert strategy_warmup_bars(yaml.safe_dump(document)) == 45
+
+
+def assert_generated_contract_case(case):
+    import yaml
+    document={'metadata':{'name':case['id']},'strategy':{'id':case['id'],
+        'indicators':[{'id':'macd_divergence','alias':'div','params':case['params']}],
+        'entry':{'conditions':[{'indicator':'div','indicator_output':'bull','operator':'equal','value':0}]}}}
+    from kis_backtest.file.loader import StrategyFileLoader
+    from kis_backtest.codegen.generator import LeanCodeGenerator,CodeGenConfig
+    gen=LeanCodeGenerator(StrategyFileLoader.load_schema_with_params(yaml.safe_dump(document),{}),CodeGenConfig(market='us',interval='1m'))
+    class Line:
+        Samples=0
+        Current=SimpleNamespace(Value=0.)
+        IsReady=False
+        def Update(self,point):
+            assert point.Value==case['prices'][self.Samples]
+            v=case['macd_line'][self.Samples]
+            self.Current=SimpleNamespace(Value=0. if v is None else v);self.Samples+=1
+    state=SimpleNamespace(indicators={'s':{'div':{'bull':float('nan'),'bear':float('nan')},
+        'div__macd_indicator':Line(),'div__closes':[],'div__macd_values':[]}},prev_values={'s':{}})
+    scope={'self':state,'symbol':'s','math':math,'IndicatorDataPoint':lambda t,v:SimpleNamespace(Time=t,Value=v)}
+    update=compile(textwrap.dedent(gen._generate_indicator_values(updates_only=True)),'<shared contract update>','exec')
+    values=compile(textwrap.dedent(gen._generate_indicator_values(include_updates=False)),'<shared contract values>','exec')
+    condition=compile(textwrap.dedent(gen._generate_condition(gen.schema.entry,'entry')),'<actual zero condition>','exec')
+    decisions=[]
+    for i,price in enumerate(case['prices']):
+        scope.update(price=price,bar=SimpleNamespace(Time=datetime(2025,1,2)+timedelta(minutes=i)))
+        exec(update,scope)
+        for output in ['bull','bear']:
+            actual=state.indicators['s']['div'][output];expected=case[output][i]
+            assert math.isnan(actual) if expected is None else actual==expected,(case['id'],i,output,actual,expected)
+        exec(values,scope);exec(condition,scope);decisions.append(scope['entry_signal'])
+    assert gen._generate_indicator_init()[1]==case['required_bars']
+    return decisions
+
+
+@pytest.mark.parametrize('identifier',['lookback_one','lookback_two'])
+def test_d14_exact_small_lookback_has_no_silent_elevation(identifier):
+    case=next(c for c in FIXTURE['edge_cases'] if c['id']==identifier)
+    decisions=assert_generated_contract_case(case)
+    first=case['first_ready_index']
+    assert decisions[:first]==[False]*first
+    assert decisions[first:]==[True]*(len(decisions)-first)
