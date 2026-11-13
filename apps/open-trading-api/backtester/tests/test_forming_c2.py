@@ -373,3 +373,47 @@ async def test_d2_forming_wrapped_range_absence_keeps_available_primary_values(t
     await prepare_forming(SimpleNamespace(fetch_equity=None),work,['AAPL'],{('self','60m'):{'forming'}},'1m',date(2026,9,10),date(2026,9,10),'us',reader)
     result=work.data_dir/'auxiliary/self_60m/aapl.forming.csv'
     assert [tuple(map(float,line.split(',')[1:])) for line in result.read_text().splitlines()]==[(90.,90.,90.,90.,1.),(90.,100.,90.,100.,3.)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', ['missing', 'directory', 'stat_error'])
+@pytest.mark.parametrize('consumer', ['presence', 'fetch'])
+async def test_review_historical_source_metadata_keeps_io_and_absence_distinct(tmp_path, monkeypatch, state, consumer):
+    import httpx
+    from pathlib import Path
+    from lean_backend.historical_store import CandleStoreDataError, CandleStoreRangeError
+    requests = []
+    def missing_response(request):
+        requests.append(request)
+        return httpx.Response(409, json={'status':'not_collected','reason':'offline missing'})
+    store = HistoricalCandleStore(tmp_path/'data', 'http://offline.invalid', transport=httpx.MockTransport(missing_response))
+    path = store.root/'krx/15m/005930.csv'
+    path.parent.mkdir(parents=True)
+    if state == 'directory':
+        path.mkdir()
+    elif state == 'stat_error':
+        path.write_text('1788743700,100,101,99,100,7\n')
+        original = Path.stat
+        def denied(self, *args, **kwargs):
+            if self == path:
+                raise PermissionError('synthetic stat denied')
+            return original(self, *args, **kwargs)
+        monkeypatch.setattr(Path, 'stat', denied)
+    async def read():
+        if consumer == 'presence':
+            return store.has_equity_period('krx', '005930', '15m')
+        return await store.fetch_equity(market='krx', symbol='005930', timeframe='15m',
+            start_date=date(2026,9,7), end_date=date(2026,9,7), execution=True)
+    if state == 'missing':
+        if consumer == 'presence':
+            assert await read() is False
+            assert requests == []
+        else:
+            with pytest.raises(CandleStoreRangeError):
+                await read()
+            assert len(requests) == 1
+    else:
+        expected = 'not a regular file' if state == 'directory' else 'stat failed.*synthetic stat denied'
+        with pytest.raises(CandleStoreDataError, match=expected):
+            await read()
+        assert requests == [], 'I/O damage must not enter the missing-input request path'
