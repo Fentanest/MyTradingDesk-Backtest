@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "project": "MyTradingDesk",
-  "policy_version": "2026-11-09",
+  "policy_version": "2026-11-21",
   "models": {
     "gemini": "gemini-4-argon-high",
   "gemini_on_quota_exceeded": "gemini-3.8-flash-high",
-    "implementation": "gpt-6.1-sol",
+    "implementation": "gpt-6.2-sol",
     "research": "gpt-6.1-terra",
     "implementation_secondary": "claude-sonnet (Paseo Sonnet)",
     "implementation_fallback_after_3_failures": "claude-opus-5-5 (Paseo Opus)"
@@ -106,9 +106,9 @@
   "implementation_routing": {
     "decided_by": "orchestrator",
     "tiers": {
-      "standard": "gpt-6.1-sol",
+      "standard": "gpt-6.2-sol",
       "moderate": "claude-sonnet (Paseo Sonnet)",
-      "hard": "gpt-6.1-sol",
+      "hard": "gpt-6.2-sol",
       "fallback_after_3_failures": "claude-opus-5-5 (Paseo Opus)"
     },
     "note": "2026-10-31 사용자 지시: 구현 주력 Sol, 구현자 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현. 구현 담당 배정은 총괄(2026-11-21 부터 Paseo 안의 Hermes)이 판정한다."
@@ -118,14 +118,14 @@
     "fallback": "codex companion direct (scripts/codex_direct.py), agy -p"
   },
   "review_assignment": {
-    "plan": "gpt-6-astra",
-    "default": "gpt-6.1-sol",
+    "plan": "gpt-6.2-astra",
+    "default": "gpt-6.2-sol",
     "by_implementer": {
-      "gpt-6.1-sol": "claude-sonnet",
-      "claude-sonnet": "gpt-6.1-sol",
-      "claude-opus-5-5": "gpt-6.1-sol"
+      "gpt-6.2-sol": "claude-sonnet",
+      "claude-sonnet": "gpt-6.2-sol",
+      "claude-opus-5-5": "gpt-6.2-sol"
     },
     "escalation_after_same_blocker_fixes": 3,
-    "escalation_model": "gpt-6-astra"
+    "escalation_model": "gpt-6.2-astra"
   }
 }

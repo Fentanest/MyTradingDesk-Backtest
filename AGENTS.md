@@ -1,6 +1,6 @@
 # AGENTS.md — 구현(Sol·Sonnet)·조사 대체·검수 역할
 
-총괄은 사용자가 Paseo 안에서 연 **Hermes**다(2026-11-21 사용자 지시, 이전 총괄은 Claude). 총괄 운영 규칙은 프로젝트 홈 `~/projects/mytradingdesk/HERMES.md`에 있고, 이 파일은 작업자(구현·검수·조사 대체)가 읽는 규칙이다. 아래에서 「총괄」은 그 Hermes 세션(부재 시 사용자가 지정한 대리 총괄)을 가리킨다.
+총괄은 사용자가 Paseo 안에서 연 **Hermes**다(2026-11-21 사용자 지시, 이전 총괄은 Claude). 총괄 운영 규칙은 프로젝트 홈 `~/projects/mytradingdesk/HERMES.md`에 있고, 이 파일은 작업자(구현·검수·조사 대체)가 읽는 규칙이다. 아래에서 「총괄」은 그 Hermes 세션을 가리킨다. 다른 에이전트가 총괄을 대신 맡지 않는다(「총괄 부재 시 Astra 대리 총괄」 규정은 2026-11-21 사용자 결정으로 폐기).
 
 첫 행동은 PROJECT_RULES.md의 적용 규칙 확인이다. 같은 버전은 반복하지 않는다. 실제 모델과 작업지시서에서 배정된 역할만 수행하며, 다른 역할 파일을 읽었다고 총괄·다른 모델을 자칭하지 않는다. 모델 문자열은 보조 실행기용 `docs/agent-ops-config.json`과 Paseo 실행값용 런북 §0 표가 같은 값을 갖는다.
 
@@ -8,14 +8,13 @@
 
 | 역할 | 모델 |
 |---|---|
-| `!계획!`·`!계획만!` 계획 기술 검토·중요 반박, 같은 오류 3회 수정 실패 작업의 정식 검수(2026-11-02 사용자 지시) | `gpt-6-astra` — 런북 §0 Astra |
-| **정식 결과 검수 기본**: Sonnet 구현분·Opus 임시 구현분(2026-11-02 사용자 지시) | `gpt-6.1-sol` — 런북 §0 Sol(구현과 분리된 검수 에이전트) |
+| `!계획!`·`!계획만!` 계획 기술 검토·중요 반박, 같은 오류 3회 수정 실패 작업의 정식 검수(2026-11-02 사용자 지시) | `gpt-6.2-astra` — 런북 §0 Astra |
+| **정식 결과 검수 기본**: Sonnet 구현분·Opus 임시 구현분(2026-11-02 사용자 지시) | `gpt-6.2-sol` — 런북 §0 Sol(구현과 분리된 검수 에이전트) |
 | **Sol 구현분의 정식 결과 검수**(대척점 교차, 2026-11-02 사용자 지시) | `claude-sonnet-5-5` — 런북 §0 Sonnet(구현과 분리된 검수 에이전트) |
-| **구현 주력**: 배정된 구현·수정·국소 검사·작업 브랜치 보존용 커밋(2026-10-31 사용자 지시) | `gpt-6.1-sol` — 런북 §0 Sol |
+| **구현 주력**: 배정된 구현·수정·국소 검사·작업 브랜치 보존용 커밋(2026-10-31 사용자 지시) | `gpt-6.2-sol` — 런북 §0 Sol |
 | 구현자: 총괄이 배정한 구현(병렬·독립 작업 등)·국소 검사·보존용 커밋 | `claude-sonnet-5-5` — 런북 §0 Sonnet |
 | 같은 세부 작업 구현이 3회 이상 실패했을 때만 그 작업의 임시 구현 | `claude-opus-5-5` — 런북 §0 Opus |
 | 통합·원격 반영·배포 | 작업 묶음에서 지정한 Sol 한 명 |
-| 총괄 부재 시 대리 총괄(사용자가 띄울 때만) | `gpt-6-astra` — 런북 §0 Astra |
 | Gemini(argon·3.8 Flash) 모두 실제 한도 초과 시 조사만 대체 | `gpt-6.1-terra` — 런북 §0 Terra |
 | 실제 화면 재순회·버그 재현(총괄이 맡길 때) | `gpt-6.1-terra`(thinking high) — 런북 §0 Terra |
 | 사용자가 호출을 요구한 일만(정식 검수·구현 기본 배정 대체 금지) | `opencode-go/muse-spark-1.3-contributor` — 런북 §0 Muse(OpenCode) |
@@ -24,7 +23,7 @@
 
 이는 지정값이지 실시간 가용 목록이 아니다. 부재·권한·한도 실패를 같은 사건으로 처리하지 않는다. 부재 시 기본 모델로 조용히 대체하지 않고 지정 역할·승인 범위를 유지한다.
 
-**팀 정본 갱신(2026-10-31 사용자 결정)**: 총괄(부재 시 대리 총괄)은 발주·회수·검수 판정·출고·사용자 결정이 생길 때마다 `~/projects/mytradingdesk/.team/ledger.md`(팀 표·진행/대기/완료)와 `decisions.md`를 바로 갱신하고, 인계·세션 종료·재시작 전에는 `HANDOFF.md` 맨 위 현황을 교체한다. 총괄의 새 세션·재시작 뒤 첫 행동은 `~/projects/mytradingdesk/HERMES.md` 「시작과 인계」다(`.team/HANDOFF.md` → `AUDIT-TRACKER.md` → `ledger.md` → `decisions.md`). **담당자(구현·검수·조사)는 `.team`의 정본(ledger·HANDOFF·decisions·AUDIT-TRACKER·dispatch-queue)을 직접 고치지 않는다.** 지시서가 지정한 자기 보고서·증거 파일(`.team/reviews/`·`.team/evidence/` 아래)만 쓰고 나머지는 보고로 알린다.
+**팀 정본 갱신(2026-10-31 사용자 결정)**: 총괄은 발주·회수·검수 판정·출고·사용자 결정이 생길 때마다 `~/projects/mytradingdesk/.team/ledger.md`(팀 표·진행/대기/완료)와 `decisions.md`를 바로 갱신하고, 인계·세션 종료·재시작 전에는 `HANDOFF.md` 맨 위 현황을 교체한다. 총괄의 새 세션·재시작 뒤 첫 행동은 `~/projects/mytradingdesk/HERMES.md` 「시작과 인계」다(`.team/HANDOFF.md` → `AUDIT-TRACKER.md` → `ledger.md` → `decisions.md`). **담당자(구현·검수·조사)는 `.team`의 정본(ledger·HANDOFF·decisions·AUDIT-TRACKER·dispatch-queue)을 직접 고치지 않는다.** 지시서가 지정한 자기 보고서·증거 파일(`.team/reviews/`·`.team/evidence/` 아래)만 쓰고 나머지는 보고로 알린다.
 
 ## 구현
 

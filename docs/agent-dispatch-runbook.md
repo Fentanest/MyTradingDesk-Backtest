@@ -12,8 +12,8 @@
 
 | 에이전트 | `provider`(provider/model) | `modeId` | `thinkingOptionId` | 이 프로젝트의 역할 |
 |---|---|---|---|---|
-| Sol | `codex/gpt-6.1-sol` | `full-access` | `high` | 구현 주력, 정식 검수 기본(Sonnet·Opus 구현분) |
-| Astra | `codex/gpt-6-astra` | `full-access` | `high` | 계획 검토(`!계획!`·`!계획만!`), 같은 오류 3회 수정 실패 검수, 대리 총괄. 구현하지 않음 |
+| Sol | `codex/gpt-6.2-sol` | `full-access` | `high` | 구현 주력, 정식 검수 기본(Sonnet·Opus 구현분) |
+| Astra | `codex/gpt-6.2-astra` | `full-access` | `high` | 계획 검토(`!계획!`·`!계획만!`), 같은 오류 3회 수정 실패 검수. 구현하지 않음 |
 | Terra | `codex/gpt-6.1-terra` | `full-access` | `high` | Gemini 두 모델 모두 한도 초과 시 조사 대체, 실제 화면 재순회·버그 재현 |
 | Sonnet | `claude/claude-sonnet-5-5` | `bypassPermissions` | (기본) | 구현자, Sol 구현분 정식 검수(대척점 교차) |
 | Opus | `claude/claude-opus-5-5` | `bypassPermissions` | (기본) | 같은 작업 3회 이상 실패 시 임시 구현 |
@@ -23,8 +23,8 @@
 
 - 모드 대응: Codex `full-access` 는 기존 `--dangerously-bypass-approvals-and-sandbox`, Claude `bypassPermissions` 는 `--dangerously-skip-permissions`, antigravity `full-access` 는 agy `--dangerously-skip-permissions` 와 같은 취지다.
 - 에이전트 제목은 `<에이전트>-<작업>`(예: `sol-<작업>`, `astra-plan-<작업>`, `sol-review-<작업>`, `sonnet-review-<작업>`)으로 해 구현 세션과 검수 세션을 구분한다. 같은 모델이라도 구현·검수는 별도 에이전트다.
-- 총괄 자신은 사용자가 Paseo 앱에서 Hermes 로 띄운다(2026-11-20 safetyreport 에서 관측된 실행값은 `hermes/openai-codex:gpt-6.2-astra` — 총괄의 모델은 사용자가 정하고 총괄이 스스로 바꾸지 않는다). 총괄 부재 시 사용자가 대리 총괄을 띄우면 표의 Astra 값을 쓰고 작업서에 대리 총괄 역할을 적는다.
-- Paseo 모델 목록에는 `codex/gpt-6.2-sol`·`codex/gpt-6.2-astra` 가 새로 있고 표의 `gpt-6.1-sol`·`gpt-6-astra` 는 이전 세대로 표시된다(2026-11-21 확인). 이 프로젝트에서 올릴지는 사용자 결정 대기다 — 결정 전에는 표의 값을 그대로 쓴다. 바꿀 때는 이 표, `docs/agent-ops-config.json`, `AGENTS.md`·`PROJECT_RULES.md` 의 모델 이름, `tests/agent_ops` 를 함께 고친다.
+- 총괄 자신은 사용자가 Paseo 앱에서 Hermes 로 띄운다(2026-11-20 safetyreport 에서 관측된 실행값은 `hermes/openai-codex:gpt-6.2-astra` — 총괄의 모델은 사용자가 정하고 총괄이 스스로 바꾸지 않는다). 다른 에이전트가 총괄을 대신 맡지 않는다 — 「총괄 부재 시 Astra 대리 총괄」 규정은 2026-11-21 사용자 결정으로 폐기했다. 총괄이 없으면 작업자는 하던 일의 보고서까지만 쓰고 기다린다.
+- Sol·Astra 는 2026-11-21 사용자 결정으로 `codex/gpt-6.2-sol`·`codex/gpt-6.2-astra` 로 올렸다(이전 `gpt-6.1-sol`·`gpt-6-astra`). **새로 띄우는 작업자부터** 적용한다 — 이미 있는 6.1 세션을 `paseo send` 로 다시 열면 그 세션의 모델(6.1)로 이어지므로, 장부에 실제 모델을 적고 필요하면 새 작업자로 넘긴다. Terra 는 6.2 가 목록에 없어 `gpt-6.1-terra` 그대로다. 모델 이름을 바꿀 때는 이 표, `docs/agent-ops-config.json`, `AGENTS.md`·`PROJECT_RULES.md`, `tests/agent_ops` 를 함께 고친다.
 - CLI 로 띄울 때: `paseo run --no-wait --title <제목> --provider <provider/model> --mode <modeId> [--thinking high] --workspace <workspaceId> --label role=<역할> --label job=<작업> '<첫 지시>'`. `--cwd` 만 주면 사이드바에 새 프로젝트가 생기므로 반드시 `--workspace` 를 쓴다. 에이전트 안에서 CLI 를 부를 때 `PASEO_AGENT_ID`·`PASEO_AGENT_CWD` 환경 변수가 넘어가 새 작업자가 총괄의 하위 항목으로 숨는 경우가 있었다(Claude 총괄에서 확인) — 사이드바 최상위에 보이지 않으면 `env -u PASEO_AGENT_ID -u PASEO_AGENT_CWD paseo run …` 으로 띄운다.
 - `paseo send <agentId> --no-wait --behavior steer --prompt …` — `--behavior steer` 를 빼면 기본값(interrupt)이 받는 쪽의 하던 일을 끊는다(2026-11-13 총괄 자신의 실행이 끊겨 「사용자 중단」으로 보인 사례).
 
@@ -38,7 +38,7 @@
 총괄은 Paseo 에이전트로 실행 중이어야 한다(`PASEO_AGENT_ID` 가 있고 Paseo 에이전트 도구가 보임). 아니면 바깥에서 사용자의 Paseo 세션을 조작하지 말고 Paseo 안에서 다시 열어 달라고 요청한다. 도구 문법의 정본은 Paseo 도구 설명과 `paseo --help` 다. 총괄 실행기가 바뀐 뒤 처음에는 작업자 한 명으로 발주·알림 회수·권한 응답이 실제로 되는지 확인하고, 확인하지 않은 경로를 확인됐다고 적지 않는다.
 
 1. 작업 공간: 총괄이 작업 worktree 를 준비한 뒤(`git worktree add`, §1) `create_workspace(isolation="local", path=<WT 절대경로>, projectId=<총괄 작업 공간의 projectId>, title=<작업>)` 로 그 디렉터리를 Paseo 작업 공간으로 등록하고 `workspaceId` 를 받는다. **`projectId` 는 반드시 넘긴다** — 총괄 자신의 작업 공간 `projectId`(`list_workspaces` 에서 총괄 cwd 행)를 쓴다. 생략하면 Paseo 가 worktree 마다 새 프로젝트를 만들어 사이드바에 mytradingdesk 아래가 아닌 별도 항목으로 나타난다(2026-11-09 사용자 지적). 이미 등록된 경로는 `list_workspaces` 로 찾아 재사용한다. Paseo 관리 worktree(`isolation="worktree"`)로 브랜치를 새로 만들지 않는다 — 브랜치·worktree 는 이 프로젝트 규칙대로 총괄이 만든다.
-2. 기동: `create_agent(title="sol-<작업>", provider="codex/gpt-6.1-sol", settings={modeId:"full-access", thinkingOptionId:"high"}, workspaceId=<id>, initialPrompt="작업서 <경로> 를 읽고 수행하라. 결과는 <결과경로> 에 쓰고, 끝나면 그 경로와 한 줄 요약만 답하라.", notifyOnFinish=true)`. 반환된 agentId 를 작업 기록·`.team/ledger.md` 에 남긴다.
+2. 기동: `create_agent(title="sol-<작업>", provider="codex/gpt-6.2-sol", settings={modeId:"full-access", thinkingOptionId:"high"}, workspaceId=<id>, initialPrompt="작업서 <경로> 를 읽고 수행하라. 결과는 <결과경로> 에 쓰고, 끝나면 그 경로와 한 줄 요약만 답하라.", notifyOnFinish=true)`. 반환된 agentId 를 작업 기록·`.team/ledger.md` 에 남긴다.
 3. 대기·완료: `notifyOnFinish` 알림(완료·오류·권한 요청)을 받는다. 지시서에는 총괄의 전체 에이전트 ID 로 보내는 완료 알림도 함께 적는다(알림 하나에만 기대지 않는다). 짧은 폴링 대신 알림을 기다리고, 필요할 때 `get_agent_status`·`get_agent_activity` 로 상태와 마지막 응답을 본다. 셸에서는 `paseo wait <agentId>`·`paseo logs <agentId>` 를 쓸 수 있다.
 4. 후속: 같은 작업의 후속은 같은 agentId 로 `send_agent_prompt` 해 세션을 잇는다. 다른 작업·다른 worktree 는 새 에이전트.
 
@@ -139,7 +139,7 @@ agy --add-dir "$WORKTREE" --model gemini-4-argon-high \
 
 정식 검수자가 전체 요구사항·소스·검사 증거를 직접 대조한다. 도구 입력·예외 처리는 `docs/agent-ops-guide.md`를 따른다.
 
-`check`는 로컬 원문·검사 증거 기록과 누적/보충/검수 필요를 반환한다. `boundary`는 영역 전환 또는 최종 단계에서 묶음을 닫는다. 검수할 때만 고정 후보의 별도 review worktree를 준비하고 `dispatch-review`를 실행한다. `--dispatch --review-worktree ...`를 주면 check가 검수 필요로 판정한 경우 같은 발주기를 호출한다. `review_assignment`에 따라 기본 Sol, `implemented_by=gpt-6.1-sol`이면 Sonnet, Sonnet·Opus 구현분이면 Sol 검수를 선택한다. `--review-kind plan` 또는 `--same-blocker-fixes 3` 이상(같은 차단이 수정 후에도 남은 회차, 기본 0)이면 Astra 를 선택한다. 두 옵션은 `check --dispatch`에도 적용된다. 구현자와 같은 모델 검수는 거부한다. Claude 비대화형 실행 수단이 없는 현재 대체 경로는 Sonnet 배정을 companion으로 넘기지 않고 예약 전에 `Paseo Sonnet 검수 필요` 오류(exit 2)로 중단한다. §0 표의 Sonnet 값으로 검수 에이전트를 띄워 발주하고 companion 모델로 바꾸지 않는다. 직접 요청 JSON의 `review_kind`·`same_blocker_fixes`·`implemented_by`도 같은 선택기를 쓰며, `request_mode` 자체로 검토 종류를 추정하지 않는다. 정식 검수 결과는 `finish-review`로 회수한다. 일반 단계에 총괄의 재승인을 끼워 넣지 않는다.
+`check`는 로컬 원문·검사 증거 기록과 누적/보충/검수 필요를 반환한다. `boundary`는 영역 전환 또는 최종 단계에서 묶음을 닫는다. 검수할 때만 고정 후보의 별도 review worktree를 준비하고 `dispatch-review`를 실행한다. `--dispatch --review-worktree ...`를 주면 check가 검수 필요로 판정한 경우 같은 발주기를 호출한다. `review_assignment`에 따라 기본 Sol, `implemented_by=gpt-6.2-sol`이면 Sonnet, Sonnet·Opus 구현분이면 Sol 검수를 선택한다. `--review-kind plan` 또는 `--same-blocker-fixes 3` 이상(같은 차단이 수정 후에도 남은 회차, 기본 0)이면 Astra 를 선택한다. 두 옵션은 `check --dispatch`에도 적용된다. 구현자와 같은 모델 검수는 거부한다. Claude 비대화형 실행 수단이 없는 현재 대체 경로는 Sonnet 배정을 companion으로 넘기지 않고 예약 전에 `Paseo Sonnet 검수 필요` 오류(exit 2)로 중단한다. §0 표의 Sonnet 값으로 검수 에이전트를 띄워 발주하고 companion 모델로 바꾸지 않는다. 직접 요청 JSON의 `review_kind`·`same_blocker_fixes`·`implemented_by`도 같은 선택기를 쓰며, `request_mode` 자체로 검토 종류를 추정하지 않는다. 정식 검수 결과는 `finish-review`로 회수한다. 일반 단계에 총괄의 재승인을 끼워 넣지 않는다.
 
 이 코드 설치는 전역 Stop hook·MCP·새 daemon을 설치하지 않는다. 구현 종료/영역 전환 단계가 해당 명령을 실제 호출해야 작동한다. 기존 플러그인의 자동 review gate가 켜져 있으면 건별 중복 검수가 발생할 수 있으므로 현재 설정을 확인해 이번 묶음 정책과 충돌하는지 기록한다. 관련 설정을 조용히 바꾸거나 CI 필수 검사와 혼동하지 않는다.
 

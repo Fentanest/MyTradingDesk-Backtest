@@ -152,13 +152,13 @@ class EvidenceAndQueueTests(RepoFixture):
 class ReviewAssignmentTests(RepoFixture):
     def test_assignment_samples(self):
         cases = [
-            ({}, 'gpt-6.1-sol'),
-            ({'implemented_by':'gpt-6.1-sol'}, 'claude-sonnet'),
-            ({'implemented_by':'claude-sonnet (Paseo Sonnet)'}, 'gpt-6.1-sol'),
-            ({'implemented_by':'claude-opus-5-5'}, 'gpt-6.1-sol'),
-            ({'implemented_by':'gpt-6.1-sol','same_blocker_fixes':2}, 'claude-sonnet'),
-            ({'implemented_by':'gpt-6.1-sol','same_blocker_fixes':3}, 'gpt-6-astra'),
-            ({'implemented_by':'gpt-6.1-sol','review_kind':'plan'}, 'gpt-6-astra'),
+            ({}, 'gpt-6.2-sol'),
+            ({'implemented_by':'gpt-6.2-sol'}, 'claude-sonnet'),
+            ({'implemented_by':'claude-sonnet (Paseo Sonnet)'}, 'gpt-6.2-sol'),
+            ({'implemented_by':'claude-opus-5-5'}, 'gpt-6.2-sol'),
+            ({'implemented_by':'gpt-6.2-sol','same_blocker_fixes':2}, 'claude-sonnet'),
+            ({'implemented_by':'gpt-6.2-sol','same_blocker_fixes':3}, 'gpt-6.2-astra'),
+            ({'implemented_by':'gpt-6.2-sol','review_kind':'plan'}, 'gpt-6.2-astra'),
         ]
         for request, expected in cases:
             with self.subTest(request=request):
@@ -166,9 +166,9 @@ class ReviewAssignmentTests(RepoFixture):
 
     def test_self_review_and_mixed_assignments_refused(self):
         cases = [
-            ({'implemented_by':'gpt-6-astra','review_kind':'plan'}, 'IMPLEMENTER_CANNOT_REVIEW'),
-            ({'implemented_by':['claude-sonnet','gpt-6-astra'],'same_blocker_fixes':3}, 'IMPLEMENTER_CANNOT_REVIEW'),
-            ({'implemented_by':['gpt-6.1-sol','claude-sonnet']}, 'MIXED_REVIEW_ASSIGNMENTS'),
+            ({'implemented_by':'gpt-6.2-astra','review_kind':'plan'}, 'IMPLEMENTER_CANNOT_REVIEW'),
+            ({'implemented_by':['claude-sonnet','gpt-6.2-astra'],'same_blocker_fixes':3}, 'IMPLEMENTER_CANNOT_REVIEW'),
+            ({'implemented_by':['gpt-6.2-sol','claude-sonnet']}, 'MIXED_REVIEW_ASSIGNMENTS'),
             ({'same_blocker_fixes':-1}, 'INVALID_SAME_BLOCKER_FIXES'),
         ]
         for request, error in cases:
@@ -183,13 +183,13 @@ class ReviewAssignmentTests(RepoFixture):
         return review
 
     def test_sonnet_route_stops_before_reservation_or_companion(self):
-        review=self.prepare_review('gpt-6.1-sol')
+        review=self.prepare_review('gpt-6.2-sol')
         with patch.object(ops,'dispatch') as launch:
             with self.assertRaisesRegex(cd.DispatchError,'Paseo Sonnet 검수 필요'):
                 ops.dispatch_review(self.root,'B1',str(review))
         launch.assert_not_called()
         self.assertEqual(ops.load_ledger(self.root)['batches']['B1']['reviews'],{})
-        request={'role':'review','execution':'research','workspace':str(review),'implemented_by':'gpt-6.1-sol'}
+        request={'role':'review','execution':'research','workspace':str(review),'implemented_by':'gpt-6.2-sol'}
         with patch.object(cd,'find_plugin') as plugin:
             with self.assertRaisesRegex(cd.DispatchError,'PASEO_SONNET_REVIEWER_REQUIRED'):
                 cd.dispatch(self.root,request,self.config)
@@ -201,22 +201,22 @@ class ReviewAssignmentTests(RepoFixture):
         with patch.object(ops,'dispatch',return_value=fake) as launch:
             rec=ops.dispatch_review(self.root,'B1',str(review))
         request=launch.call_args.args[1]
-        self.assertEqual(request['model'],'gpt-6.1-sol')
+        self.assertEqual(request['model'],'gpt-6.2-sol')
         self.assertEqual(request['implemented_by'],['claude-sonnet'])
-        self.assertIn('gpt-6.1-sol 정식 기술 검수',Path(request['prompt_file']).read_text())
+        self.assertIn('gpt-6.2-sol 정식 기술 검수',Path(request['prompt_file']).read_text())
         self.assertEqual(rec['model'],request['model'])
         ledger=ops.load_ledger(self.root)
         ledger['batches']['B1']['reviews'][rec['key']]['status']='needs_changes';ops.save_ledger(self.root,ledger)
         with patch.object(ops,'dispatch',return_value=fake) as launch:
             escalated=ops.dispatch_review(self.root,'B1',str(review),same_blocker_fixes=3)
-        self.assertEqual(launch.call_args.args[1]['model'],'gpt-6-astra')
+        self.assertEqual(launch.call_args.args[1]['model'],'gpt-6.2-astra')
         self.assertNotEqual(escalated['key'],rec['key'])
 
     def test_implementer_metadata_change_is_not_cached(self):
         ops.check_task(self.root,self.task)
-        self.task['implemented_by']='gpt-6.1-sol'
+        self.task['implemented_by']='gpt-6.2-sol'
         self.assertFalse(ops.check_task(self.root,self.task).get('deduplicated',False))
-        self.assertEqual(ops.load_ledger(self.root)['batches']['B1']['tasks']['T1']['task']['implemented_by'],'gpt-6.1-sol')
+        self.assertEqual(ops.load_ledger(self.root)['batches']['B1']['tasks']['T1']['task']['implemented_by'],'gpt-6.2-sol')
 
 
 class DispatchContractTests(RepoFixture):
@@ -237,32 +237,32 @@ class DispatchContractTests(RepoFixture):
         r=self.request();r['execution']='implementation'
         with self.assertRaisesRegex(cd.DispatchError,'ROLE_MISMATCH'):cd.dispatch(self.root,r,self.config)
     def test_native_request_metadata(self):
-        record={'request':{'model':'gpt-6-astra','cwd':'/work'},'workspaceRoot':'/work','write':True,'threadId':'abcd-12345678','sessionId':'not-codex'}
-        self.assertEqual(cd.requested_fields(record),('gpt-6-astra','/work',True,'abcd-12345678'))
+        record={'request':{'model':'gpt-6.2-astra','cwd':'/work'},'workspaceRoot':'/work','write':True,'threadId':'abcd-12345678','sessionId':'not-codex'}
+        self.assertEqual(cd.requested_fields(record),('gpt-6.2-astra','/work',True,'abcd-12345678'))
     def test_model_mismatch_immediate(self):
         rec={'request':{'model':'wrong'},'workspaceRoot':str(self.root),'write':False}
         with patch.object(cd,'job_data',return_value=rec):
-            with self.assertRaisesRegex(cd.DispatchError,'MODEL_MISMATCH'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6-astra',False,{},timeout=0)
+            with self.assertRaisesRegex(cd.DispatchError,'MODEL_MISMATCH'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6.2-astra',False,{},timeout=0)
     def test_cwd_mismatch_immediate(self):
-        rec={'request':{'model':'gpt-6-astra'},'workspaceRoot':'/wrong','write':False}
+        rec={'request':{'model':'gpt-6.2-astra'},'workspaceRoot':'/wrong','write':False}
         with patch.object(cd,'job_data',return_value=rec):
-            with self.assertRaisesRegex(cd.DispatchError,'CWD_MISMATCH'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6-astra',False,{},timeout=0)
+            with self.assertRaisesRegex(cd.DispatchError,'CWD_MISMATCH'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6.2-astra',False,{},timeout=0)
     def test_write_mismatch_immediate(self):
-        rec={'request':{'model':'gpt-6-astra'},'workspaceRoot':str(self.root),'write':False}
+        rec={'request':{'model':'gpt-6.2-astra'},'workspaceRoot':str(self.root),'write':False}
         with patch.object(cd,'job_data',return_value=rec):
-            with self.assertRaisesRegex(cd.DispatchError,'WRITE_MISMATCH'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6-astra',True,{},timeout=0)
+            with self.assertRaisesRegex(cd.DispatchError,'WRITE_MISMATCH'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6.2-astra',True,{},timeout=0)
     def test_actual_model_checked_not_only_requested(self):
-        rec={'request':{'model':'gpt-6-astra'},'workspaceRoot':str(self.root),'write':False,'threadId':'abcdef-1234'}
+        rec={'request':{'model':'gpt-6.2-astra'},'workspaceRoot':str(self.root),'write':False,'threadId':'abcdef-1234'}
         with patch.object(cd,'job_data',return_value=rec),patch.object(cd,'observed_turn',return_value={'model':'wrong','cwd':str(self.root),'sandbox_policy':{'type':'read-only'}}):
-            with self.assertRaisesRegex(cd.DispatchError,'ACTUAL_SESSION_MODEL'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6-astra',False,{},timeout=0)
+            with self.assertRaisesRegex(cd.DispatchError,'ACTUAL_SESSION_MODEL'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6.2-astra',False,{},timeout=0)
     def test_unverified_actual_session_not_passed(self):
-        rec={'request':{'model':'gpt-6-astra'},'workspaceRoot':str(self.root),'write':False}
+        rec={'request':{'model':'gpt-6.2-astra'},'workspaceRoot':str(self.root),'write':False}
         with patch.object(cd,'job_data',return_value=rec):
-            with self.assertRaisesRegex(cd.DispatchError,'UNVERIFIED'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6-astra',False,{},timeout=0)
+            with self.assertRaisesRegex(cd.DispatchError,'UNVERIFIED'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6.2-astra',False,{},timeout=0)
     def test_danger_full_access_not_accepted(self):
-        rec={'request':{'model':'gpt-6-astra'},'workspaceRoot':str(self.root),'write':True,'threadId':'abcdef-1234'}
-        with patch.object(cd,'job_data',return_value=rec),patch.object(cd,'observed_turn',return_value={'model':'gpt-6-astra','cwd':str(self.root),'sandbox_policy':{'type':'danger-full-access'}}):
-            with self.assertRaisesRegex(cd.DispatchError,'SANDBOX'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6-astra',True,{},timeout=0)
+        rec={'request':{'model':'gpt-6.2-astra'},'workspaceRoot':str(self.root),'write':True,'threadId':'abcdef-1234'}
+        with patch.object(cd,'job_data',return_value=rec),patch.object(cd,'observed_turn',return_value={'model':'gpt-6.2-astra','cwd':str(self.root),'sandbox_policy':{'type':'danger-full-access'}}):
+            with self.assertRaisesRegex(cd.DispatchError,'SANDBOX'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6.2-astra',True,{},timeout=0)
     def test_gemini_model_always_explicit(self):
         cmd=gr.build_argv(self.root,'abc',90,Path('/log'))
         self.assertEqual(cmd[cmd.index('--model')+1],'gemini-4-argon-high');self.assertNotIn('--mode',cmd)
@@ -329,7 +329,7 @@ else{console.log(fs.readFileSync(file,'utf8'));}
             'approval_reference':'fixture approved scope','request_mode':'plan-and-implement','implementation_authorized':role=='implementation'}
     def test_actual_node_argv_model_cwd_and_shell_literal(self):
         r=cd.dispatch(self.root,self.req(),self.config,str(self.plugin))
-        self.assertTrue(r['verified']);self.assertEqual(r['model'],'gpt-6.1-sol');self.assertFalse(r['write'])
+        self.assertTrue(r['verified']);self.assertEqual(r['model'],'gpt-6.2-sol');self.assertFalse(r['write'])
         self.assertEqual(r['workspace'],str(self.root));self.assertFalse((self.root/'HACKED').exists());self.assertFalse((self.root/'HACKED2').exists())
     def test_same_launch_cannot_duplicate(self):
         request=self.req();a=cd.dispatch(self.root,request,self.config,str(self.plugin));b=cd.dispatch(self.root,request,self.config,str(self.plugin))
@@ -345,11 +345,11 @@ else{console.log(fs.readFileSync(file,'utf8'));}
         r=cd.dispatch(self.root,request,self.config,str(self.plugin))
         self.assertTrue(r['write']);self.assertEqual(r['model'],'gpt-6-sol');self.assertEqual(r['workspace'],str(work))
     def test_hard_implementation_launches_astra_in_its_worktree(self):
-        self.config['implementation_routing']={'tiers':{'hard':'gpt-6-astra'}}
+        self.config['implementation_routing']={'tiers':{'hard':'gpt-6.2-astra'}}
         work=Path(self.temp.name)/'hard';self.git('worktree','add','-b','hard',str(work),self.base)
         request=self.req('implementation','implementation',work);request.update(role='hard_implementation')
         r=cd.dispatch(self.root,request,self.config,str(self.plugin))
-        self.assertTrue(r['verified']);self.assertTrue(r['write']);self.assertEqual(r['model'],'gpt-6-astra');self.assertEqual(r['workspace'],str(work))
+        self.assertTrue(r['verified']);self.assertTrue(r['write']);self.assertEqual(r['model'],'gpt-6.2-astra');self.assertEqual(r['workspace'],str(work))
     def test_failed_or_missing_plugin_no_fake_success(self):
         with self.assertRaises(cd.DispatchError):cd.dispatch(self.root,self.req(),self.config,str(self.plugin/'missing'))
 
@@ -427,7 +427,7 @@ class HardImplementationDispatchTests(RepoFixture):
     """codex_direct: Configured implementation model; approval and self-review guards remain."""
     def setUp(self):
         super().setUp()
-        self.config['implementation_routing']={'tiers':{'standard':'gpt-6-sol','moderate':'claude-opus-5-5 (subagent)','hard':'gpt-6-astra'}}
+        self.config['implementation_routing']={'tiers':{'standard':'gpt-6-sol','moderate':'claude-opus-5-5 (subagent)','hard':'gpt-6.2-astra'}}
     def request(self,**kw):
         p=self.root/'instruction.txt';p.write_text('implement it')
         r={'task_id':'hard-1','role':'hard_implementation','execution':'implementation','workspace':str(self.root),
@@ -443,7 +443,7 @@ class HardImplementationDispatchTests(RepoFixture):
         del self.config['implementation_routing']
         with self.assertRaisesRegex(cd.DispatchError,'MISSING_IMPLEMENTATION_ROUTING_CONFIG'):cd.dispatch(self.root,self.request(),self.config)
     def test_astra_work_not_reviewed_by_astra(self):
-        r=self.request(role='review',execution='research',implemented_by='gpt-6-astra',review_kind='plan',implementation_authorized=False,request_mode='plan-only')
+        r=self.request(role='review',execution='research',implemented_by='gpt-6.2-astra',review_kind='plan',implementation_authorized=False,request_mode='plan-only')
         with self.assertRaisesRegex(cd.DispatchError,'IMPLEMENTER_CANNOT_REVIEW_OWN_WORK'):cd.dispatch(self.root,r,self.config)
     def test_sol_path_unchanged(self):
         r=self.request(role='implementation',implementation_authorized=False)
