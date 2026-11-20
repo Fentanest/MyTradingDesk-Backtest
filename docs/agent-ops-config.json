@@ -104,14 +104,14 @@
     }
   ],
   "implementation_routing": {
-    "decided_by": "claude",
+    "decided_by": "orchestrator",
     "tiers": {
       "standard": "gpt-6.1-sol",
       "moderate": "claude-sonnet (Paseo Sonnet)",
       "hard": "gpt-6.1-sol",
       "fallback_after_3_failures": "claude-opus-5-5 (Paseo Opus)"
     },
-    "note": "2026-10-31 사용자 지시: 구현 주력 Sol, 구현자 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현. 구현 담당 배정은 Claude 가 판정한다."
+    "note": "2026-10-31 사용자 지시: 구현 주력 Sol, 구현자 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현. 구현 담당 배정은 총괄(2026-11-21 부터 Paseo 안의 Hermes)이 판정한다."
   },
   "dispatch_surface": {
     "default": "Paseo agent (docs/agent-dispatch-runbook.md §0)",

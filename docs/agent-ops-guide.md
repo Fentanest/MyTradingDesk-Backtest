@@ -23,7 +23,7 @@ python3 scripts/codex_direct.py doctor
 
 프로그램은 원문·해시·개수·검사 영수증·누적 상태를 기록한다. 정식 검수자가 전체 요구사항·소스·증거를 직접 대조한다. shell 문자열을 eval하지 않는다. 자동 Stop hook·daemon은 설치하지 않는다.
 
-구현 담당은 세부 작업마다 Claude 가 판정한다: Sol 주력, 독립 병렬 작업 등 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현. 정식 검수는 구현자 대척점 검수자가 맡는다 — Sol 구현분은 Sonnet, Sonnet·Opus 구현분은 Sol, 같은 오류 3회 수정 실패 시 Astra; 계획 검토는 Astra(PROJECT_RULES.md 「역할·권한」 검수 배정, 2026-11-02).
+구현 담당은 세부 작업마다 총괄이 판정한다: Sol 주력, 독립 병렬 작업 등 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현. 정식 검수는 구현자 대척점 검수자가 맡는다 — Sol 구현분은 Sonnet, Sonnet·Opus 구현분은 Sol, 같은 오류 3회 수정 실패 시 Astra; 계획 검토는 Astra(PROJECT_RULES.md 「역할·권한」 검수 배정, 2026-11-02).
 
 ## 1. 조사와 입력표
 
