@@ -25,7 +25,7 @@ class RepoFixture(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)/'repo';self.root.mkdir()
         self.git('init','-q');self.git('config','user.email','fixture@example.invalid');self.git('config','user.name','Fixture')
         (self.root/'docs').mkdir();(self.root/'src').mkdir()
-        self.config={'schema_version':1,'project':'Fixture','models':{'gemini':'gemini-4-hydrogen-high','implementation':'gpt-6-sol','research':'gpt-5.6-terra'},'review':{'max_tasks':5,'max_lines':800},'line_count_exclude_globs':['vendor/**'],'high_risk_paths':[{'glob':'src/orders.py','reason':'order_safety'}]}
+        self.config={'schema_version':1,'project':'Fixture','models':{'gemini':'gemini-4-hydrogen-high','implementation':'gpt-6.2-sol','research':'gpt-5.6-terra'},'review':{'max_tasks':5,'max_lines':800},'line_count_exclude_globs':['vendor/**'],'high_risk_paths':[{'glob':'src/orders.py','reason':'order_safety'}]}
         self.config['review_assignment']=copy.deepcopy(json.loads((ROOT/'docs/agent-ops-config.json').read_text())['review_assignment'])
         self.write_config()
         (self.root/'src/search.py').write_text('def search():\n    return 1\n')
@@ -155,27 +155,11 @@ class EvidenceAndQueueTests(RepoFixture):
 
 
 class ReviewAssignmentTests(RepoFixture):
-    def test_assignment_samples(self):
-        cases = [
-            ({}, 'gpt-6.2-sol'),
-            ({'implemented_by':'gpt-6.2-sol'}, 'claude-sonnet-5-5'),
-            ({'implemented_by':'gpt-6.1-sol'}, 'claude-sonnet-5-5'),
-            ({'implemented_by':'claude-sonnet (Paseo Sonnet)'}, 'gpt-6.2-sol'),
-            ({'implemented_by':'claude-sonnet-5-5 (Paseo Sonnet)'}, 'gpt-6.2-sol'),
-            ({'implemented_by':'claude-opus-5-5'}, 'gpt-6.2-sol'),
-            ({'implemented_by':'gpt-6.2-sol','same_blocker_fixes':2}, 'claude-sonnet-5-5'),
-            ({'implemented_by':'gpt-6.2-sol','same_blocker_fixes':3}, 'gpt-6.2-astra'),
-            ({'implemented_by':'gpt-6.2-sol','review_kind':'plan'}, 'gpt-6.2-astra'),
-        ]
-        for request, expected in cases:
-            with self.subTest(request=request):
-                self.assertEqual(cd.review_model(request,self.config),expected)
-
     def test_self_review_and_mixed_assignments_refused(self):
         cases = [
             ({'implemented_by':'gpt-6.2-astra','review_kind':'plan'}, 'IMPLEMENTER_CANNOT_REVIEW'),
-            ({'implemented_by':['claude-sonnet-5-5','gpt-6.2-astra'],'same_blocker_fixes':3}, 'IMPLEMENTER_CANNOT_REVIEW'),
-            ({'implemented_by':['gpt-6.2-sol','claude-sonnet-5-5']}, 'MIXED_REVIEW_ASSIGNMENTS'),
+            ({'implemented_by':['claude-sonnet-5-5','gpt-6.2-astra'],'review_kind':'design'}, 'IMPLEMENTER_CANNOT_REVIEW'),
+            ({'implemented_by':['gpt-6.2-sol','gemini-4-neon-high']}, 'MIXED_REVIEW_ASSIGNMENTS'),
             ({'same_blocker_fixes':-1}, 'INVALID_SAME_BLOCKER_FIXES'),
         ]
         for request, error in cases:
@@ -189,35 +173,66 @@ class ReviewAssignmentTests(RepoFixture):
         review=Path(self.temp.name)/'review';self.git('worktree','add','--detach',str(review),'HEAD')
         return review
 
-    def test_sonnet_route_stops_before_reservation_or_companion(self):
-        review=self.prepare_review('gpt-6.2-sol')
-        with patch.object(ops,'dispatch') as launch:
-            with self.assertRaisesRegex(cd.DispatchError,'Paseo Sonnet 검수 필요'):
-                ops.dispatch_review(self.root,'B1',str(review))
-        launch.assert_not_called()
-        self.assertEqual(ops.load_ledger(self.root)['batches']['B1']['reviews'],{})
-        request={'role':'review','execution':'research','workspace':str(review),'implemented_by':'gpt-6.2-sol'}
-        with patch.object(cd,'find_plugin') as plugin:
-            with self.assertRaisesRegex(cd.DispatchError,'PASEO_SONNET_REVIEWER_REQUIRED'):
-                cd.dispatch(self.root,request,self.config)
-        plugin.assert_not_called()
+    def test_result_routes_stop_before_reservation_or_companion(self):
+        review = self.prepare_review('gpt-6.2-sol')
+        cases = [
+            ('gpt-6.2-sol', 4, 'NEON_REVIEW_BY_ORCHESTRATOR'),
+            ('claude-sonnet-5-5 (Paseo Sonnet)', 0, 'NEON_REVIEW_BY_ORCHESTRATOR'),
+            ([], 0, 'NEON_REVIEW_BY_ORCHESTRATOR'),
+            ('gemini-4-neon-high (Paseo Neon)', 5, 'PASEO_OPUS_REVIEWER_REQUIRED'),
+            ('gpt-6.2-sol', 5, 'FIVE_FIX_RULE_NEON_DIRECT_FIX'),
+        ]
+        for implementer, fixes, error in cases:
+            with self.subTest(implementer=implementer, fixes=fixes):
+                ledger = ops.load_ledger(self.root)
+                task = ledger['batches']['B1']['tasks']['T1']['task']
+                if implementer:
+                    task['implemented_by'] = implementer
+                else:
+                    task.pop('implemented_by', None)
+                ops.save_ledger(self.root, ledger)
+                with patch.object(ops, 'dispatch') as launch:
+                    with self.assertRaisesRegex(cd.DispatchError, error):
+                        ops.dispatch_review(self.root, 'B1', str(review), same_blocker_fixes=fixes)
+                launch.assert_not_called()
+                self.assertEqual(ops.load_ledger(self.root)['batches']['B1']['reviews'], {})
+                request = {'role': 'review', 'execution': 'research', 'workspace': str(review),
+                           'implemented_by': implementer, 'same_blocker_fixes': fixes,
+                           'approval_reference': 'fixture approved scope'}
+                with patch.object(cd, 'find_plugin') as plugin:
+                    with self.assertRaisesRegex(cd.DispatchError, error):
+                        cd.dispatch(self.root, request, self.config)
+                plugin.assert_not_called()
+                self.assertFalse((cd.state_home(self.root) / 'dispatches.json').exists())
 
     def test_dispatch_assignment_reaches_request_prompt_and_record(self):
-        review=self.prepare_review('claude-sonnet-5-5')
-        fake={'status':'running','job_id':'task-assignment','key':'fake'}
-        with patch.object(ops,'dispatch',return_value=fake) as launch:
-            rec=ops.dispatch_review(self.root,'B1',str(review))
-        request=launch.call_args.args[1]
-        self.assertEqual(request['model'],'gpt-6.2-sol')
-        self.assertEqual(request['implemented_by'],['claude-sonnet-5-5'])
-        self.assertIn('gpt-6.2-sol 정식 기술 검수',Path(request['prompt_file']).read_text())
-        self.assertEqual(rec['model'],request['model'])
-        ledger=ops.load_ledger(self.root)
-        ledger['batches']['B1']['reviews'][rec['key']]['status']='needs_changes';ops.save_ledger(self.root,ledger)
-        with patch.object(ops,'dispatch',return_value=fake) as launch:
-            escalated=ops.dispatch_review(self.root,'B1',str(review),same_blocker_fixes=3)
-        self.assertEqual(launch.call_args.args[1]['model'],'gpt-6.2-astra')
-        self.assertNotEqual(escalated['key'],rec['key'])
+        review = self.prepare_review('claude-sonnet-5-5')
+        cases = [('plan', 0, '계획 기술 검토'), ('design', 5, '5회 규칙 끝 단계 원인·설계 검토')]
+        keys = set()
+        for kind, fixes, role in cases:
+            fake = {'status': 'running', 'job_id': 'task-assignment-' + kind, 'key': 'fake'}
+            with self.subTest(kind=kind), patch.object(ops, 'dispatch', return_value=fake) as launch:
+                rec = ops.dispatch_review(self.root, 'B1', str(review), review_kind=kind, same_blocker_fixes=fixes)
+                request = launch.call_args.args[1]
+                self.assertEqual(request['model'], 'gpt-6.2-astra')
+                self.assertEqual(request['review_kind'], kind)
+                self.assertEqual(request['implemented_by'], ['claude-sonnet-5-5'])
+                self.assertIn(f'gpt-6.2-astra {role}', Path(request['prompt_file']).read_text())
+                self.assertEqual(rec['model'], request['model'])
+                self.assertNotIn(rec['key'], keys)
+                keys.add(rec['key'])
+                report = {'schema_version': 1, 'review_key': rec['key'], 'candidate_commit': rec['candidate'],
+                          'target_digest': rec['target_digest'], 'verdict': 'passed', 'findings': [],
+                          'evidence': [{'path': 'src/search.py'}], 'missing_required': []}
+                cd.atomic_json(Path(rec['report_path']), report)
+                with patch.object(ops, 'inspect_job', return_value={'execution_terminal': True, 'native_status': 'completed'}):
+                    result = ops.finish_review(self.root, 'B1', rec['job_id'])
+                self.assertEqual(result['review_kind'], kind)
+                self.assertEqual(result['remaining_tasks'], 1)
+                batch = ops.load_ledger(self.root)['batches']['B1']
+                self.assertEqual(batch['last_review_commit'], self.base)
+                self.assertEqual(batch['status'], 'review_pending')
+                self.assertEqual(batch['reviews'][rec['key']]['status'], 'passed')
 
     def test_implementer_metadata_change_is_not_cached(self):
         ops.check_task(self.root,self.task)
@@ -285,7 +300,8 @@ class DispatchContractTests(RepoFixture):
         self.git('add','.');self.git('commit','-qm','candidate');candidate=self.git('rev-parse','HEAD')
         review=Path(self.temp.name)/'review';self.git('worktree','add','--detach',str(review),candidate)
         fake={'status':'running','job_id':'task-fixture-1','key':'dispatch-key'}
-        with patch.object(ops,'dispatch',return_value=fake):
+        # An existing result job can still be finished after the routing change.
+        with patch.object(ops, 'review_model', return_value='gpt-6.2-sol'), patch.object(ops, 'dispatch', return_value=fake):
             rec=ops.dispatch_review(self.root,'B1',str(review))
         report={'schema_version':1,'review_key':rec['key'],'candidate_commit':candidate,'target_digest':rec['target_digest'],'verdict':'passed','findings':[],'evidence':[{'path':'src/search.py','reason':'fixture review'}],'missing_required':[]}
         cd.atomic_json(Path(rec['report_path']),report)
@@ -333,11 +349,18 @@ else{console.log(fs.readFileSync(file,'utf8'));}
         p=workspace/'docs/jobs/todo/prompt.txt';p.parent.mkdir(parents=True,exist_ok=True)
         p.write_text('Literal text: `touch HACKED` and $(touch HACKED2), not shell code.\n')
         return {'task_id':'job-1','role':role,'execution':execution,'workspace':str(workspace),'prompt_file':str(p),
-            'approval_reference':'fixture approved scope','request_mode':'plan-and-implement','implementation_authorized':role=='implementation'}
+            'approval_reference':'fixture approved scope','request_mode':'plan-and-implement','implementation_authorized':role=='implementation',
+            **({'review_kind': 'plan'} if role == 'review' else {})}
     def test_actual_node_argv_model_cwd_and_shell_literal(self):
-        r=cd.dispatch(self.root,self.req(),self.config,str(self.plugin))
-        self.assertTrue(r['verified']);self.assertEqual(r['model'],'gpt-6.2-sol');self.assertFalse(r['write'])
-        self.assertEqual(r['workspace'],str(self.root));self.assertFalse((self.root/'HACKED').exists());self.assertFalse((self.root/'HACKED2').exists())
+        for kind in ('plan', 'design'):
+            with self.subTest(kind=kind):
+                request = self.req()
+                request.update(review_kind=kind, task_id='job-' + kind)
+                r=cd.dispatch(self.root,request,self.config,str(self.plugin))
+                self.assertTrue(r['verified']);self.assertEqual(r['model'],'gpt-6.2-astra');self.assertFalse(r['write'])
+                self.assertEqual(r['workspace'],str(self.root));self.assertFalse((self.root/'HACKED').exists());self.assertFalse((self.root/'HACKED2').exists())
+                if kind == 'plan':
+                    cd.inspect_job(self.root, r['job_id'], 'cancel')
     def test_same_launch_cannot_duplicate(self):
         request=self.req();a=cd.dispatch(self.root,request,self.config,str(self.plugin));b=cd.dispatch(self.root,request,self.config,str(self.plugin))
         self.assertEqual(a['job_id'],b['job_id']);self.assertTrue(b['deduplicated'])
@@ -350,13 +373,7 @@ else{console.log(fs.readFileSync(file,'utf8'));}
         work=Path(self.temp.name)/'implementation';self.git('worktree','add','-b','impl',str(work),self.base)
         request=self.req('implementation','implementation',work)
         r=cd.dispatch(self.root,request,self.config,str(self.plugin))
-        self.assertTrue(r['write']);self.assertEqual(r['model'],'gpt-6-sol');self.assertEqual(r['workspace'],str(work))
-    def test_hard_implementation_launches_astra_in_its_worktree(self):
-        self.config['implementation_routing']={'tiers':{'hard':'gpt-6-astra'}}
-        work=Path(self.temp.name)/'hard';self.git('worktree','add','-b','hard',str(work),self.base)
-        request=self.req('implementation','implementation',work);request.update(role='hard_implementation')
-        r=cd.dispatch(self.root,request,self.config,str(self.plugin))
-        self.assertTrue(r['verified']);self.assertTrue(r['write']);self.assertEqual(r['model'],'gpt-6-astra');self.assertEqual(r['workspace'],str(work))
+        self.assertTrue(r['write']);self.assertEqual(r['model'],'gpt-6.2-sol');self.assertEqual(r['workspace'],str(work))
     def test_failed_or_missing_plugin_no_fake_success(self):
         with self.assertRaises(cd.DispatchError):cd.dispatch(self.root,self.req(),self.config,str(self.plugin/'missing'))
 
@@ -366,7 +383,9 @@ class ReviewLifecycleTests(RepoFixture):
         ops.check_task(self.root,self.task);ops.boundary(self.root,'B1','final')
         self.git('add','.');self.git('commit','-qm','candidate');candidate=self.git('rev-parse','HEAD')
         review=Path(self.temp.name)/'review';self.git('worktree','add','--detach',str(review),candidate)
-        with patch.object(ops,'dispatch',return_value={'status':'running','job_id':'task-lifecycle-1','key':'fake-dispatch'}):
+        # Simulate a result reservation made before the routing change.
+        fake = {'status': 'running', 'job_id': 'task-lifecycle-1', 'key': 'fake-dispatch'}
+        with patch.object(ops, 'review_model', return_value='gpt-6.2-sol'), patch.object(ops, 'dispatch', return_value=fake):
             rec=ops.dispatch_review(self.root,'B1',str(review))
         report={'schema_version':1,'review_key':rec['key'],'candidate_commit':candidate,'target_digest':rec['target_digest'],'verdict':'passed','findings':[],'evidence':[{'path':'src/search.py','note':'fixture'}],'missing_required':[]}
         cd.atomic_json(Path(rec['report_path']),report)
@@ -399,7 +418,7 @@ class ReviewLifecycleTests(RepoFixture):
     def test_dirty_candidate_not_auto_reset(self):
         ops.check_task(self.root,self.task);ops.boundary(self.root,'B1','final')
         review=Path(self.temp.name)/'review';self.git('worktree','add','--detach',str(review),self.base)
-        with self.assertRaisesRegex(ops.OpsError,'COMMITTED_CANDIDATE'):ops.dispatch_review(self.root,'B1',str(review))
+        with self.assertRaisesRegex(ops.OpsError,'COMMITTED_CANDIDATE'):ops.dispatch_review(self.root,'B1',str(review),review_kind='design')
         self.assertIn('return 2',(self.root/'src/search.py').read_text())
 
 class PolicyRegressionTests(RepoFixture):
@@ -431,10 +450,6 @@ class PolicyRegressionTests(RepoFixture):
 
 
 class HardImplementationDispatchTests(RepoFixture):
-    """codex_direct: Configured implementation model; approval and self-review guards remain."""
-    def setUp(self):
-        super().setUp()
-        self.config['implementation_routing']={'tiers':{'standard':'gpt-6-sol','moderate':'claude-opus-5-5 (subagent)','hard':'gpt-6-astra'}}
     def request(self,**kw):
         p=self.root/'instruction.txt';p.write_text('implement it')
         r={'task_id':'hard-1','role':'hard_implementation','execution':'implementation','workspace':str(self.root),
@@ -442,13 +457,22 @@ class HardImplementationDispatchTests(RepoFixture):
         r.update(kw);return r
     def test_configured_implementation_still_requires_linked_worktree(self):
         # Removing the retired record gate preserves the linked-worktree requirement.
-        with self.assertRaisesRegex(cd.DispatchError,'LINKED_WORKTREE_REQUIRED'):cd.dispatch(self.root,self.request(),self.config)
-        with self.assertRaisesRegex(cd.DispatchError,'ROLE_MODEL_CONFLICT|LINKED_WORKTREE'):cd.dispatch(self.root,self.request(model='gpt-6-sol'),self.config)
+        request = self.request(role='implementation')
+        with self.assertRaisesRegex(cd.DispatchError, 'LINKED_WORKTREE_REQUIRED'):
+            cd.dispatch(self.root, request, self.config)
+        worktree = Path(self.temp.name) / 'impl'
+        self.git('worktree', 'add', '--detach', str(worktree), self.base)
+        request.update(workspace=str(worktree), model='gpt-6.2-astra')
+        with self.assertRaisesRegex(cd.DispatchError, 'ROLE_MODEL_CONFLICT'):
+            cd.dispatch(self.root, request, self.config)
     def test_hard_role_needs_implementation_execution(self):
         with self.assertRaisesRegex(cd.DispatchError,'IMPLEMENTER_EXECUTION_MISMATCH'):cd.dispatch(self.root,self.request(execution='research'),self.config)
-    def test_missing_routing_config_refused(self):
-        del self.config['implementation_routing']
-        with self.assertRaisesRegex(cd.DispatchError,'MISSING_IMPLEMENTATION_ROUTING_CONFIG'):cd.dispatch(self.root,self.request(),self.config)
+    def test_hard_implementation_stops_before_reservation_or_companion(self):
+        with patch.object(cd, 'find_plugin') as plugin:
+            with self.assertRaisesRegex(cd.DispatchError, 'HARD_WORK_IS_NEON_DIRECT_FIX'):
+                cd.dispatch(self.root, self.request(), self.config)
+        plugin.assert_not_called()
+        self.assertFalse((cd.state_home(self.root) / 'dispatches.json').exists())
     def test_astra_work_not_reviewed_by_astra(self):
         r=self.request(role='review',execution='research',implemented_by='gpt-6.2-astra',review_kind='plan',implementation_authorized=False,request_mode='plan-only')
         with self.assertRaisesRegex(cd.DispatchError,'IMPLEMENTER_CANNOT_REVIEW_OWN_WORK'):cd.dispatch(self.root,r,self.config)

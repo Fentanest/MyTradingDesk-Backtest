@@ -1,0 +1,15 @@
+{
+  "task_id": "search-cause-design-review-v1",
+  "role": "review",
+  "execution": "verification",
+  "workspace": "/ABSOLUTE/ISOLATED/REVIEW_WORKTREE",
+  "isolated_verification_workspace": true,
+  "prompt_file": "/ABSOLUTE/ISOLATED/REVIEW_WORKTREE/docs/jobs/todo/design-review.txt",
+  "request_mode": "plan-and-implement",
+  "implementation_authorized": false,
+  "review_kind": "design",
+  "same_blocker_fixes": 5,
+  "implemented_by": "gemini-4-neon-high",
+  "approval_reference": "Neon 직접 수정과 Opus 검수 후 미해결 근거 및 총괄의 Astra 검토 요청 경로로 대체",
+  "target_digest": "REPLACE_WITH_FIXED_SOURCE_DIGEST"
+}

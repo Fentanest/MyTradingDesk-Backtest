@@ -102,30 +102,15 @@
       "reason": "shared_contract"
     }
   ],
-  "implementation_routing": {
-    "decided_by": "claude",
-    "tiers": {
-      "standard": "gpt-6.2-sol",
-      "moderate": "claude-sonnet-5-5 (Paseo Sonnet)",
-      "hard": "gpt-6.2-sol"
-    },
-    "note": "Paseo를 사용할 수 없을 때의 구현 보조 설정. 기본 역할과 배정은 호출 런북 §0을 따른다."
-  },
   "dispatch_surface": {
     "default": "Paseo agent (docs/agent-dispatch-runbook.md §0)",
     "fallback": "codex companion direct (scripts/codex_direct.py), agy -p"
   },
   "review_assignment": {
     "plan": "gpt-6.2-astra",
-    "default": "gpt-6.2-sol",
-    "by_implementer": {
-      "gpt-6.2-sol": "claude-sonnet-5-5",
-      "gpt-6.1-sol": "claude-sonnet-5-5",
-      "claude-sonnet-5-5": "gpt-6.2-sol",
-      "claude-sonnet": "gpt-6.2-sol",
-      "claude-opus-5-5": "gpt-6.2-sol"
-    },
-    "escalation_after_same_blocker_fixes": 3,
-    "escalation_model": "gpt-6.2-astra"
+    "neon": "gemini-4-neon-high",
+    "opus": "claude-opus-5-5",
+    "neon_direct_fix_after_same_blocker_fixes": 5,
+    "design_review": "gpt-6.2-astra"
   }
 }

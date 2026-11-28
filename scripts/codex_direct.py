@@ -250,13 +250,13 @@ def invoke(plugin: Path, workspace: Path, command: str, job: str, env: dict) -> 
 
 
 def review_model(request: dict, config: dict) -> str:
-    """Select the assigned reviewer; request_mode alone is not a review kind."""
+    """Select a companion reviewer or report the required handoff before launch."""
     assignment = config.get("review_assignment")
     if not assignment:
         raise DispatchError("MISSING_REVIEW_ASSIGNMENT_CONFIG")
     kind = request.get("review_kind", "result")
     fixes = request.get("same_blocker_fixes", 0)
-    if kind not in {"plan", "result"}:
+    if kind not in {"plan", "result", "design"}:
         raise DispatchError("INVALID_REVIEW_KIND")
     if isinstance(fixes, bool) or not isinstance(fixes, int) or fixes < 0:
         raise DispatchError("INVALID_SAME_BLOCKER_FIXES")
@@ -269,21 +269,23 @@ def review_model(request: dict, config: dict) -> str:
     implementers = {m.split()[0] for m in implementers}
     if kind == "plan":
         model = assignment["plan"]
-    elif fixes >= assignment["escalation_after_same_blocker_fixes"]:
-        model = assignment["escalation_model"]
+    elif kind == "design":
+        model = assignment["design_review"]
     else:
-        models = {assignment["by_implementer"].get(m, assignment["default"]) for m in implementers}
+        neon, opus = assignment["neon"], assignment["opus"]
+        models = {opus if m == neon else neon for m in implementers}
         if len(models) > 1:
             raise DispatchError("MIXED_REVIEW_ASSIGNMENTS; split the review by implementer")
-        model = next(iter(models), assignment["default"])
+        model = next(iter(models), neon)
     if model.split()[0] in implementers:
         raise DispatchError("IMPLEMENTER_CANNOT_REVIEW_OWN_WORK")
+    if kind == "result":
+        if model == opus:
+            raise DispatchError(f"PASEO_OPUS_REVIEWER_REQUIRED: Neon 직접 수정분은 별도 Paseo Opus({opus}) 검수")
+        if fixes >= assignment["neon_direct_fix_after_same_blocker_fixes"]:
+            raise DispatchError("FIVE_FIX_RULE_NEON_DIRECT_FIX: Neon 직접 수정 후 별도 Paseo Opus 검수 단계")
+        raise DispatchError("NEON_REVIEW_BY_ORCHESTRATOR: Paseo 없이 지시한 Neon을 부를 수 없으므로 총괄이 직접 검수")
     return model
-
-
-def require_codex_reviewer(model: str) -> None:
-    if model.startswith("claude-sonnet"):
-        raise DispatchError("PASEO_SONNET_REVIEWER_REQUIRED: Paseo Sonnet 검수 필요")
 
 
 def dispatch(root: Path, request: dict, config: dict, plugin_arg: str | None = None) -> dict:
@@ -300,15 +302,6 @@ def dispatch(root: Path, request: dict, config: dict, plugin_arg: str | None = N
         raise DispatchError("IMPLEMENTER_EXECUTION_MISMATCH")
     if role not in implementers and execution == "implementation":
         raise DispatchError("IMPLEMENTATION_ROLE_MISMATCH")
-    hard_model = config.get("implementation_routing", {}).get("tiers", {}).get("hard")
-    if role == "hard_implementation":
-        if not hard_model:
-            raise DispatchError("MISSING_IMPLEMENTATION_ROUTING_CONFIG")
-    if role == "review":
-        model = review_model(request, config)
-        require_codex_reviewer(model)
-    else:
-        model = hard_model if role == "hard_implementation" else config["models"][role]
     if role == "research" and execution != "research":
         raise DispatchError("RESEARCH_MUST_USE_READ_ONLY_EXECUTION")
     if role == "research" and request.get("fallback_reason") != "gemini_quota_exceeded":
@@ -319,6 +312,9 @@ def dispatch(root: Path, request: dict, config: dict, plugin_arg: str | None = N
         raise DispatchError("IMPLEMENTATION_NOT_AUTHORIZED")
     if not request.get("approval_reference"):
         raise DispatchError("MISSING_APPROVAL_REFERENCE")
+    if role == "hard_implementation":
+        raise DispatchError("HARD_WORK_IS_NEON_DIRECT_FIX: 어려운 작업은 Neon 직접 수정 후 별도 Paseo Opus 검수")
+    model = review_model(request, config) if role == "review" else config["models"][role]
     # Implementing or running verification in the primary checkout is not allowed.
     if execution in {"implementation", "verification"} and not (workspace / ".git").is_file():
         raise DispatchError("LINKED_WORKTREE_REQUIRED")

@@ -23,7 +23,7 @@ python3 scripts/codex_direct.py doctor
 
 프로그램은 원문·해시·개수·검사 영수증·누적 상태를 기록한다. 정식 검수자가 전체 요구사항·소스·증거를 직접 대조한다. shell 문자열을 eval하지 않는다. 자동 Stop hook·daemon은 설치하지 않는다.
 
-구현 담당은 세부 작업마다 Claude 가 판정한다: Sol 주력, 독립 병렬 작업 등 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현. 정식 검수는 구현자 대척점 검수자가 맡는다 — Sol 구현분은 Sonnet, Sonnet·Opus 구현분은 Sol, 같은 오류 3회 수정 실패 시 Astra; 계획 검토는 Astra(PROJECT_RULES.md 「역할·권한」 검수 배정, 2026-11-02).
+총괄이 묶음을 맡긴 부총괄 Neon이 구현자를 지시하고 검수한다. 구현은 Sol이 주력이고 병렬 작업에는 Sonnet도 참여한다. 어려운 작업과 같은 지적을 5회 고쳐도 해결되지 않은 작업은 Neon이 직접 수정하고 별도 Opus가 검수한다. 계획 기술 검토와 5회 규칙의 마지막 원인·설계 검토는 Astra가 맡는다. [PROJECT_RULES.md 「에이전트 배정·검수」](../PROJECT_RULES.md)
 
 ## 1. 조사와 입력표
 
@@ -66,30 +66,42 @@ python3 scripts/agent_ops.py status
 
 ## 4. 후보 고정과 정식 검수
 
-검수 필요 시 보존용 커밋으로 후보를 고정하고, 그 커밋을 별도의 검수 worktree에서 checkout한다. 자동 발주기가 작업트리를 무단 checkout·reset하거나 환경 설정을 고치지 않도록 이 준비는 지정 담당이 수행한다. 필요한 의존성·규칙·접근 범위도 준비한다. 생성 예시:
+구현 결과를 검수할 때는 보존용 커밋으로 후보를 고정하고 지시한 Neon에게 전달한다. Neon이 직접 수정한 후보는 별도 Paseo Opus 세션이 고정 후보의 별도 worktree에서 검수한다. 부총괄 Neon이 한도에 걸리면 총괄이 묶음의 Neon 몫을 이어받는다. 통합 직전에는 총괄이 직접 감사한다.
+
+Paseo를 쓸 수 없을 때 `dispatch-review`·`check --dispatch`·`codex_direct.py`의 `review` 역할은 같은 `review_assignment`를 사용한다.
+
+| 요청 | 대체 경로 동작 |
+|---|---|
+| `--review-kind plan` | Astra(`gpt-6.2-astra`)에 계획 기술 검토를 발주한다. |
+| `--review-kind result` (기본), 구현자 결과 | `NEON_REVIEW_BY_ORCHESTRATOR`를 반환한다. 지시한 Neon을 띄울 수 없으므로 총괄이 검수한다. |
+| `result`, Neon 직접 수정분 | `PASEO_OPUS_REVIEWER_REQUIRED`를 반환한다. 별도 Paseo Opus(`claude-opus-5-5`) 검수가 필요하다. |
+| `result`, 같은 지적을 구현자가 5회 이상 고쳐도 해결되지 않음 | `FIVE_FIX_RULE_NEON_DIRECT_FIX`를 반환한다. Neon 직접 수정과 별도 Opus 검수로 이어진다. |
+| `--review-kind design` | Neon 직접 수정과 별도 Opus 검수 후에도 미해결인 근거를 총괄에게 보고한 뒤 Astra에 원인·설계 검토를 발주한다. |
+
+세 중단 경로는 새 발주를 예약하거나 companion을 호출하기 전에 종료 코드 2를 반환한다. `--same-blocker-fixes`(기본 0)는 같은 지적이 구현자 수정 뒤에도 남은 회차다. Neon이 직접 고친 결과는 회차를 함께 전달해도 Opus 경로를 따른다. 총괄이 마지막 단계에 도달했음을 확인하고 `design`을 명시한다. 직접 요청 JSON에는 `review_kind`, `same_blocker_fixes`, `implemented_by`(모델 문자열 또는 배열)를 쓴다. 구현자 표기의 설명 접미사를 허용하며 동일 모델의 자기 검토와 서로 다른 검수자가 필요한 혼합 묶음을 거부한다.
+
+묶음의 계획·설계 검토를 발주할 때는 고정 후보의 별도 worktree를 준비한다. 다음 명령은 5회 규칙의 마지막 단계가 확인된 경우에 사용한다.
 
 ```bash
 git worktree add --detach "$REVIEW_WORKTREE" "$CANDIDATE_COMMIT"
 python3 scripts/agent_ops.py dispatch-review --batch "$BATCH" \
-  --review-worktree "$REVIEW_WORKTREE"
+  --review-worktree "$REVIEW_WORKTREE" --review-kind design --same-blocker-fixes 5
 ```
 
-실행기는 후보 HEAD·dirty·같은 저장소 여부를 확인하고, 필요한 승인 요구사항·로컬 증거 기록·테스트 로그를 검수 공간에 복사한 뒤 companion을 한 번 호출한다. 전체 요구사항·소스·누적 diff·검사 증거를 직접 대조하게 한다. 준비된 검수 공간이 있을 때 `check --dispatch --review-worktree ...`로 판정부터 발주까지 연결할 수 있다.
+실행기는 고정 후보와 worktree를 확인하고 승인 요구사항·검사 증거·배정 정보를 검토 공간에 복사한 뒤 Astra를 호출한다. 준비된 worktree를 쓰는 `check --dispatch`에도 동일한 두 옵션을 지정할 수 있다. 계획만 작업은 구현 기록용 `check`를 거치지 않고 `review_kind=plan`으로 직접 발주한다. `request_mode=plan-only`는 계획 검토 종류를 자동으로 선택하지 않는다. 직접 설계 검토 요청에는 [요청 JSON 예시](agent-ops-examples/design-review.example.json)를 사용한다.
 
 ```bash
 python3 scripts/codex_direct.py result "$JOB"
 python3 scripts/agent_ops.py finish-review --batch "$BATCH" --job "$JOB"
 ```
 
-정식 결과 JSON은 자동 생성한 프롬프트에 지정된 경로에 정식 검수자(Reviewer)가 쓴다. 대체 경로 도구(`dispatch-review`·`check --dispatch`·`codex_direct.py`의 review 역할)도 `docs/agent-ops-config.json`의 `review_assignment`로 배정한다. 정식 검수 기본은 Sol(`gpt-6.2-sol`), 작업 JSON의 `implemented_by`가 Sol(`gpt-6.2-sol`)이면 Sonnet(`claude-sonnet`), Sonnet·Opus(`claude-sonnet`·`claude-opus-5-5`)이면 Sol이다. 구현자 표기는 설정의 설명 접미사도 허용한다. 구현자와 검수자가 같은 모델이면 거부하고, 서로 다른 검수 배정이 필요한 혼합 묶음은 분리하도록 오류를 낸다. 이 저장소에는 Claude 비대화형 실행기가 없어 Sonnet 경로는 발주 예약 전에 `Paseo Sonnet 검수 필요` 오류(exit 2)로 멈춘다. 그때는 런북 §0 표의 Sonnet 값으로 검수 에이전트를 띄운다. **주의(2026-11-28)**: 이 대체 경로의 검수자 자동 선택(Sol·Sonnet 교차, 같은 차단 3회 시 Astra)은 2026-11-28 이전 배정 그대로다. 지금 정책은 지시한 부총괄 Neon 이 검수하는 것이므로(PROJECT_RULES.md 「에이전트 배정·검수」), 이 선택 결과를 정책으로 읽지 않는다 — Paseo 를 쓸 수 없을 때만 쓰는 보조 수단이다.
-
-`--review-kind plan`은 Astra(`gpt-6.2-astra`)를 선택한다. `--same-blocker-fixes 3` 이상도 Astra를 선택한다(기본 0). 이 값은 같은 차단 쟁점이 수정 뒤에도 남은 회차이며, 일반 구현 실패·검수 총횟수가 아니다. 호출자가 근거를 확인해 명시한다. `check --dispatch`에도 두 옵션을 쓸 수 있다. 직접 companion 요청 JSON에서는 `review_kind`(`plan`/`result`, 기본 `result`)·`same_blocker_fixes`·`implemented_by`(모델 문자열 또는 배열)를 쓴다. `request_mode=plan-only`만으로 계획 검토를 추정하지 않는다. 계획만 작업은 구현 기록용 `check`를 거치지 않고 승인된 계획 검토 요청으로 직접 발주한다. 선택 모델·배정 입력은 검수 기록과 입력 패킷·요청에 남고 프롬프트에도 실제 역할을 적는다. 필수 필드·후보·검수 키·근거·차단·필수 누락을 확인하고, 검수 중 원본 소스/HEAD가 달라졌으면 통과를 적용하지 않는다. `finish-review`는 해당 묶음의 기술 검수 상태만 갱신하며 **Claude 최종 승인·배포 권한을 생성하지 않는다.**
+검토자는 프롬프트에 지정된 경로에 결과 JSON을 쓴다. `finish-review`는 후보·검토 키·근거·차단·필수 누락을 확인하고 해당 검토의 결과를 기록한다. Astra의 계획·설계 검토 통과 뒤에도 구현 결과는 검수 대기 상태로 남는다. 통합 직전 감사와 배포 승인은 별도 절차를 따른다.
 
 A+B 검수 중 C가 추가되면 A+B만 통과로 기록하고 C는 남긴다. 동일 소스·요구사항·묶음은 중복 발주하지 않는다. 발주 응답 유실·예약 중단·취소 실패는 자동 만료/재실행하지 않으며 native 상태·실제 프로세스·기존 diff를 먼저 대조한다. 제출 후 복구에는 원장을 백업하고 확인한 기존 잡을 연결하거나, 실제 미발주/종료가 확인된 예약만 정정한다. 미확정 예약을 지워 무조건 새 잡을 띄우는 명령은 제공하지 않는다.
 
 ## 5. 일반 Codex 구현·순수 조사 호출
 
-`docs/agent-ops-examples/dispatch.example.json`의 필드를 실제 승인 작업으로 채운다. 역할과 실행 유형을 따로 지정한다. `implementation`은 구현 허가·linked worktree, `verification`은 격리 검수 worktree가 필요하다. `research` 역할의 Terra는 `fallback_reason=gemini_quota_exceeded`(Hydrogen·3.8 Flash 모두 한도 초과)와 실제 실패 증거 참조가 있어야 한다.
+`docs/agent-ops-examples/dispatch.example.json`의 필드를 실제 승인 작업으로 채운다. 역할과 실행 유형을 따로 지정한다. `implementation`은 Sol(`gpt-6.2-sol`)에 발주하며 구현 허가와 linked worktree가 필요하다. `hard_implementation`은 `HARD_WORK_IS_NEON_DIRECT_FIX`로 종료하며 Neon 직접 수정과 별도 Opus 검수에 맡긴다. `verification`은 격리 검토 worktree가 필요하다. `research` 역할의 Terra는 `fallback_reason=gemini_quota_exceeded`(Hydrogen·3.8 Flash 모두 한도 초과)와 실제 실패 증거 참조가 있어야 한다.
 
 ```bash
 python3 scripts/codex_direct.py --repo "$WORKTREE" dispatch --request "$REQUEST_JSON"

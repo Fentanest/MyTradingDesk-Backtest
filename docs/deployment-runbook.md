@@ -4,9 +4,11 @@
 
 ## 실행자·판정자
 
-기본 실행자는 구현 담당 Sol, 범위·완료 판정자는 Claude다. 병렬 작업 묶음에서는 지정한 통합·배포 담당 Sol 한 명만 실행하며, 배포 전 정식 검수(Reviewer — 구현자 대척점 교차, PROJECT_RULES.md 「역할·권한」 검수 배정) 결과와 Claude의 감사·최종 판정을 확인한다. 검수자(Reviewer)·Gemini 는 배포하지 않는다.
-Sol에게 실제 배포 권한이 없으면 이미 승인된 배포 범위 안에서 Claude가 운영 명령 실행을 대체할 수 있다. 인계에는 고정 소스·이미지·대상 서비스·실행 명령·현재 승인된 달력 watermark·수행/미수행 결과를 넣는다. 이것은 Claude의 제품 수정·새 배포 범위 확대 권한이 아니다.
-환경 승인이 필요한 명령은 해당 승인 경로로 실행한다. 대체 담당도 실행하지 못하면 배포는 미완료다. 보고에는 미실행 명령·인계 담당·관련 오프라인 단위 검사와 그 한계를 적는다. 단위 검사 통과를 운영 게이트 통과로 바꾸지 않는다.
+구현을 지시한 부총괄 Neon이 고정 후보를 검수하고 최종 필수 검사를 직접 실행한다. Neon이 직접 수정한 후보의 검수는 별도 Opus가 맡는다. 총괄은 같은 후보의 검수·검사 증거를 확인하고 통합 직전 감사와 통합을 수행한다.
+
+배포와 승인된 운영 명령은 총괄이 띄운 운영 전용 Neon(`neon-ops`)이 실행한다. 운영 전용 Neon의 한도에 도달하면 운영 전용 Opus(`opus-ops`)가 맡는다. 인계에는 고정 소스·이미지·서비스·절차·현재 승인된 달력 watermark·통과 기준·복귀 방법을 넣는다.
+
+환경 승인이 필요한 명령은 해당 승인 경로로 실행한다. 운영 담당이 실행할 수 없으면 미실행 명령·인계 담당·관련 오프라인 검사와 그 한계를 기록하고 배포를 미완료로 둔다. 운영 게이트 통과는 실제 운영 검사로 확인한다.
 
 ## 배포 대상과 소스
 
@@ -301,8 +303,9 @@ expectations, collection boundary_wait and U10 `target_period_closed` for W/M/Y.
 Held/stale and >7-day expiry must revoke the affected scope. US early-close
 daytime is unknown; premarket and the approved 13:00–17:00 after remain usable.
 Unknown dates/phases remain unavailable as official schedule facts, without blocking received candles;
-no WTS order route is restored. Run the final full gate and obtain
-Sonnet review (Paseo Sonnet reviewer agent)/Claude audit before any integration or deployment.
+no WTS order route is restored. Before integration, obtain the assigned Neon review (separate Opus review for a direct Neon fix),
+run the final full gate on the fixed candidate, and obtain the lead’s pre-integration audit.
+The designated operations agent performs the approved deployment.
 
 For BT-DEGATE writes, follow 「BT-DEGATE 데이터 스냅샷·복귀」 below; the following records the prior calendar transition.
 
