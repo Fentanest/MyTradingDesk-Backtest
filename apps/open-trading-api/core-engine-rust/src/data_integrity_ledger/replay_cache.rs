@@ -215,6 +215,11 @@ pub(crate) fn load(data_root: &str) -> Result<Arc<MarketCalendarLedger>> {
     Ok(load_generation(data_root)?.0)
 }
 
+#[cfg(test)]
+fn generation(data_root: &str) -> Result<u64> {
+    Ok(load_generation(data_root)?.1)
+}
+
 fn load_generation(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u64)> {
     // This synchronous API also has indirect async callers (calendar and
     // historical readers). A cache miss may replay under the write lock, and
