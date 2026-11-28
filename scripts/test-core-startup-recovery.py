@@ -80,12 +80,28 @@ def assert_test_selected(binary, test_name=RECOVERY_TEST):
     print(f"recovery_test_selected={len(selected)} name={test_name}")
 
 
-def server_env(root, port):
+def server_env(root, port, offline_proxy):
     return {"PATH": os.environ["PATH"], "DATA_ROOT": str(root),
-            "PORT": str(port), "RUST_LOG": "info"}
+            "PORT": str(port), "RUST_LOG": "info",
+            "HTTPS_PROXY": offline_proxy, "HTTP_PROXY": offline_proxy}
+
+def stop_server(server):
+    try:
+        os.killpg(server.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        server.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(server.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        server.wait(timeout=10)
+        raise
 
 
-def check_owner_busy(server_binary, data, root):
+def check_owner_busy(server_binary, data, root, offline_proxy):
     """A second actual process keeps liveness while admission fails closed."""
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -93,7 +109,7 @@ def check_owner_busy(server_binary, data, root):
     log_path = root / "owner-busy.log"
     with log_path.open("w") as log:
         server = subprocess.Popen([str(server_binary)], cwd=data,
-            env=server_env(data, port), stdout=log,
+            env=server_env(data, port, offline_proxy), stdout=log,
             stderr=subprocess.STDOUT, start_new_session=True)
         try:
             deadline = time.monotonic() + 10
@@ -119,12 +135,13 @@ def check_owner_busy(server_binary, data, root):
             else:
                 raise AssertionError(log_path.read_text())
         finally:
-            os.killpg(server.pid, signal.SIGTERM)
-            server.wait(timeout=10)
-            preserve_evidence("owner-busy.log", log_path)
+            try:
+                stop_server(server)
+            finally:
+                preserve_evidence("owner-busy.log", log_path)
 
 
-def check_rejected_root(server_binary, root):
+def check_rejected_root(server_binary, root, offline_proxy):
     """Actual main must reject the link before creating the configured root."""
     outside = root / "rejected-outside"
     outside.mkdir()
@@ -140,7 +157,7 @@ def check_rejected_root(server_binary, root):
         server = subprocess.Popen(["strace", "-f", "-y", "-e",
             "trace=openat,mkdir,mkdirat,rename,renameat,unlink,unlinkat",
             "-o", str(trace), str(server_binary)], cwd=root,
-            env=server_env(attempted, port), stdout=log,
+            env=server_env(attempted, port, offline_proxy), stdout=log,
             stderr=subprocess.STDOUT, start_new_session=True)
         try:
             deadline = time.monotonic() + 10
@@ -164,13 +181,14 @@ def check_rejected_root(server_binary, root):
             else:
                 raise AssertionError(log_path.read_text())
         finally:
-            os.killpg(server.pid, signal.SIGTERM)
-            server.wait(timeout=10)
-            preserve_evidence("rejected-root.log", log_path)
-            preserve_evidence("rejected-root.trace", trace)
+            try:
+                stop_server(server)
+            finally:
+                preserve_evidence("rejected-root.log", log_path)
+                preserve_evidence("rejected-root.trace", trace)
 
 
-def check_new_namespace(test_binary, server_binary, root):
+def check_new_namespace(test_binary, server_binary, root, offline_proxy):
     """Actual main reads ACTIVE/root only: no page/payload/CSV startup scan."""
     fixture_test = "series_ledger_store::tests::m2_caller_startup_fixture_child"
     assert_test_selected(test_binary, fixture_test)
@@ -190,7 +208,7 @@ def check_new_namespace(test_binary, server_binary, root):
     with log_path.open("w") as log:
         server = subprocess.Popen([
             "strace", "-f", "-y", "-e", "trace=openat", "-o", str(trace), str(server_binary),
-        ], cwd=runtime_cwd, env=server_env(Path(".."), port), stdout=log,
+        ], cwd=runtime_cwd, env=server_env(Path(".."), port, offline_proxy), stdout=log,
            stderr=subprocess.STDOUT, start_new_session=True)
         try:
             deadline = time.monotonic() + 10
@@ -207,8 +225,8 @@ def check_new_namespace(test_binary, server_binary, root):
             else:
                 raise AssertionError(log_path.read_text())
             # A valid New owner still starts the separate P3 calendar import.
-            # Missing frozen history fails publication: retain the prior ledger
-            # and absent current bundle, while persisting any scope revocations.
+            # The unavailable upstream must produce a durable failure and
+            # preserve the prior ledger without publishing a current bundle.
             # Runtime-selected write admission also permits the bounded progress
             # split migration; it must publish exactly its four known files.
             deadline = time.monotonic() + 5
@@ -246,7 +264,7 @@ def check_new_namespace(test_binary, server_binary, root):
                 "_us_progress-completions.snapshot.json",
             }, list(completion_root.glob("*"))
             print(f"actual_server physical2 calendar_bootstrap=import_failed previous_bundle=none retained_ledger=true pending_downgrades={len(downgrades)} completion_migration=runtime-new")
-            check_owner_busy(server_binary, data, root)
+            check_owner_busy(server_binary, data, root, offline_proxy)
             successful = list(successful_readonly_opens(trace.read_text()))
             roots = [line for line in successful if "/metadata/roots>" in line]
             pages = [line for line in successful if "/metadata/pages/" in line and re.search(r'"[^"/]+\.json"', line)]
@@ -267,10 +285,11 @@ def check_new_namespace(test_binary, server_binary, root):
             preserve_evidence(manifest.name, manifest)
             print(f"actual_server physical2 configured_root=.. root_opens={len(roots)} page_opens=0 payload_opens=0 csv_opens=0 readiness=200 inherited_bytes_unchanged={len(before)}")
         finally:
-            os.killpg(server.pid, signal.SIGTERM)
-            server.wait(timeout=10)
-            preserve_evidence("new-reader.trace", trace)
-            preserve_evidence("new-reader.log", log_path)
+            try:
+                stop_server(server)
+            finally:
+                preserve_evidence("new-reader.trace", trace)
+                preserve_evidence("new-reader.log", log_path)
 
 def frame(record):
     payload = json.dumps(record, separators=(",", ":")).encode()
@@ -287,7 +306,11 @@ def main():
     )
     binary = select_test_binary(build.stdout)
     assert_test_selected(binary)
-    with tempfile.TemporaryDirectory(prefix="n7d-startup-regression-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="n7d-startup-regression-") as tmp, socket.socket() as proxy:
+        # Hold a loopback port without listening so connects fail immediately.
+        # The startup fixture must never depend on a live calendar download.
+        proxy.bind(("127.0.0.1", 0))
+        offline_proxy = f"http://127.0.0.1:{proxy.getsockname()[1]}"
         root = Path(tmp)
         series = root / "candle-store/krx/D"
         series.mkdir(parents=True)
@@ -340,13 +363,13 @@ def main():
         if not target.is_absolute():
             target = RUST / target
         server_binary = target / "debug/core-engine-rust"
-        check_rejected_root(server_binary, root)
-        check_new_namespace(binary, server_binary, root)
+        check_rejected_root(server_binary, root, offline_proxy)
+        check_new_namespace(binary, server_binary, root, offline_proxy)
         with log_path.open("w") as log:
             server = subprocess.Popen([
                 "strace", "-f", "-e", "trace=openat", "-o", str(server_trace),
                 str(server_binary),
-            ], cwd=root, env=server_env(root, port),
+            ], cwd=root, env=server_env(root, port, offline_proxy),
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             started = time.monotonic()
             try:
@@ -376,8 +399,7 @@ def main():
                       f"distinct_csv_opened={len(opened)} readiness=200 "
                       f"elapsed_seconds={time.monotonic() - started:.3f}")
             finally:
-                os.killpg(server.pid, signal.SIGTERM)
-                server.wait(timeout=10)
+                stop_server(server)
 
 
 if __name__ == "__main__":
