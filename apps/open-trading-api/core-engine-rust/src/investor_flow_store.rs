@@ -448,6 +448,10 @@ async fn run_investor_backfill(
 ) {
     let automatic = collector.is_some();
     if collection_paused(&state.data_root, automatic) {
+        tracing::info!(
+            reason = "collectors_paused",
+            "automatic investor backfill stopped before processing its checkpoint"
+        );
         return;
     }
     let symbols: Vec<_> = candle_store::load_symbols(&state.data_root)
@@ -480,7 +484,15 @@ async fn run_investor_backfill(
                 Ok(true) => {
                     progress.completed.insert(key);
                 }
-                Ok(false) => return,
+                Ok(false) => {
+                    tracing::info!(
+                        reason = "collectors_paused",
+                        venue = %venue,
+                        symbol = %symbol.code,
+                        "automatic investor backfill stopped with its checkpoint preserved"
+                    );
+                    return;
+                }
                 Err(err) => {
                     tracing::debug!(
                         "investor backfill failed for {venue}/{}: {err}",
@@ -492,6 +504,10 @@ async fn run_investor_backfill(
             progress.done = progress.completed.len();
             save_progress(&state.data_root, &progress);
             if !wait_for_next_symbol(&state.data_root, automatic, throttle_ms).await {
+                tracing::info!(
+                    reason = "collectors_paused",
+                    "automatic investor backfill stopped with its checkpoint preserved"
+                );
                 return;
             }
         }
@@ -525,8 +541,15 @@ pub(crate) fn resume_investor_backfill(state: Arc<EngineState>) {
     if !checkpoint.running {
         return;
     }
-    let Ok(collector) = collection_gate::collector(&state.data_root) else {
-        return;
+    let collector = match collection_gate::collector(&state.data_root) {
+        Ok(collector) => collector,
+        Err(err) => {
+            tracing::info!(
+                reason = %err,
+                "skipping automatic investor backfill checkpoint resume"
+            );
+            return;
+        }
     };
     let venues = if checkpoint.venues.is_empty() {
         candle_store::parse_venues("krx")
@@ -569,13 +592,25 @@ async fn run_investor_update(
         for symbol in &symbols {
             match backfill_symbol(&state, venue, &symbol.code, days, automatic).await {
                 Ok(true) => {}
-                Ok(false) => return,
+                Ok(false) => {
+                    tracing::info!(
+                        reason = "collectors_paused",
+                        venue = %venue,
+                        symbol = %symbol.code,
+                        "automatic investor update stopped before its next request"
+                    );
+                    return;
+                }
                 Err(err) => tracing::warn!(
                     "KIS investor update failed for {venue}/{}: {err}",
                     symbol.code
                 ),
             }
             if !wait_for_next_symbol(&state.data_root, automatic, throttle_ms).await {
+                tracing::info!(
+                    reason = "collectors_paused",
+                    "automatic investor update stopped before its next request"
+                );
                 return;
             }
         }
@@ -615,14 +650,16 @@ async fn run_daily_update(state: &Arc<EngineState>, venues: &[String], throttle_
     // Retry RUNNING contention for up to 12 hours. Closed collection admission
     // ends this scheduled occurrence; the outer loop waits for the next time.
     for attempt in 1..=72 {
-        if !matches!(
-            try_spawn_daily_update(state.clone(), venues.to_vec(), throttle_ms, days),
-            Ok(false)
-        ) || attempt == 72
-        {
-            break;
+        match try_spawn_daily_update(state.clone(), venues.to_vec(), throttle_ms, days) {
+            Ok(false) if attempt < 72 => {
+                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            }
+            Ok(_) => break,
+            Err(err) => {
+                tracing::info!(reason = %err, "skipping scheduled investor update");
+                break;
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
     }
 }
 
