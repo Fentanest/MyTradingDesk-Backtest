@@ -6,7 +6,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-
 from lean_backend.historical_store import CandleStoreDataError, HistoricalCandleStore
 from lean_backend.index_year import read_years
 

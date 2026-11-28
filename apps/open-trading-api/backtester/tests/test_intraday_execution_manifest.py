@@ -9,7 +9,6 @@ from intraday_validation_test_support import (
     load_intraday_validation_matrix,
 )
 
-
 BACKTESTER_ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES_DIR = BACKTESTER_ROOT / "templates_experimental"
 MANIFEST_SCRIPT = BACKTESTER_ROOT / "validation" / "build_intraday_execution_manifest.py"

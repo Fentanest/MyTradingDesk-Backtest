@@ -5,7 +5,6 @@ from datetime import UTC, date, datetime, timedelta
 
 import httpx
 import pytest
-
 from kis_backtest.benchmark import RESULT_BENCHMARKS
 from lean_backend.historical_store import HistoricalCandleStore
 from lean_service_backtest_completion_support import patch_successful_backtest

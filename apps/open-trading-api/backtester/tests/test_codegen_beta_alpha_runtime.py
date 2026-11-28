@@ -210,6 +210,7 @@ async def test_lean_projection_keeps_exact_intersections_and_missing_values_loca
 @pytest.mark.parametrize("available_count", [None, 0, 1])
 async def test_w3c_missing_or_short_benchmark_keeps_only_indicators_unready(tmp_path, available_count):
     from types import SimpleNamespace
+
     from lean_backend.historical_store import CandleStoreRangeError
     class Store:
         async def fetch_index(self, **_):

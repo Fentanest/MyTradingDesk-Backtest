@@ -1,7 +1,9 @@
 """U35 consumption only; Rust copy: src/index_year.rs. Never persists Y rows."""
 import math
 from datetime import UTC, datetime
+
 from .canonical_read import read_canonical_text
+
 
 def years_from_months(rows):
     """Y bars from received monthly rows; only calculation meaning is checked."""

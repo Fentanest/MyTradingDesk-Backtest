@@ -69,7 +69,7 @@ pub(crate) fn try_enter(root: &str, period: &str, healthy: usize, ceiling: usize
     *active.trs.entry(tr).or_default() += 1;
     Some(Slot { root, tr })
 }
-pub(super) fn changed(root: &str) -> Arc<tokio::sync::Notify> {
+pub(crate) fn changed(root: &str) -> Arc<tokio::sync::Notify> {
     ACTIVE
         .lock()
         .unwrap()

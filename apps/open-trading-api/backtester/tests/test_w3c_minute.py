@@ -1,6 +1,7 @@
 """W3C raw minute preparation without a calendar prerequisite."""
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
+
 import httpx
 import pytest
 from lean_backend.historical_store import HistoricalCandleStore

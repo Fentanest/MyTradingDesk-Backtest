@@ -334,14 +334,6 @@
         },
         {
           "file": "src/graph_runtime/model.rs",
-          "symbol": "benchmark_errors",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "유지·배선 확인: backtest_api·backtester/historical이 쓰는 현역 graph 모듈의 실제 graph/AST/native 지표·replay fixture 입력. 운영 dead_code는 인정하며 시험 호출 보존; graph 전체를 WTS로 판정하지 않는다. 근거: src/backtest_api/u36_preflight_tests.rs; src/graph_runtime/interpreter_tests.rs; src/graph_runtime/candlestick_tests.rs; src/c1_preparation/tests.rs",
-          "release_condition": "현역 시험 소비가 없어지거나 운영 배선되어 진단이 사라지면 이 exact 항목만 제거한다."
-        },
-        {
-          "file": "src/graph_runtime/model.rs",
           "symbol": "requested_target",
           "code": "dead_code",
           "owner": "BT-P2-F5 (Codx)",
@@ -526,22 +518,6 @@
         },
         {
           "file": "src/series_fetch.rs",
-          "symbol": "fetch_us_historical_candles_for_session_at",
-          "code": "dead_code",
-          "owner": "BT-P2-F6 (Codx)",
-          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
-          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch.rs",
-          "symbol": "fetch_us_historical_candles_for_session_proven",
-          "code": "dead_code",
-          "owner": "BT-P2-F6 (Codx)",
-          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
-          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch.rs",
           "symbol": "candle_cache_key",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",
@@ -662,30 +638,6 @@
         },
         {
           "file": "src/series_fetch.rs",
-          "symbol": "fetch_feed_minute_candles_batch_checked",
-          "code": "dead_code",
-          "owner": "BT-P2-F6 (Codx)",
-          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
-          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch.rs",
-          "symbol": "fetch_feed_minute_candles_batch_with_policy",
-          "code": "dead_code",
-          "owner": "BT-P2-F6 (Codx)",
-          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
-          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch.rs",
-          "symbol": "fetch_feed_minute_candles_for_session_checked",
-          "code": "dead_code",
-          "owner": "BT-P2-F6 (Codx)",
-          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
-          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch.rs",
           "symbol": "auxiliary_minute_error",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",
@@ -734,91 +686,11 @@
         },
         {
           "file": "src/series_fetch.rs",
-          "symbol": "fetch_candles_for_session_at",
-          "code": "dead_code",
-          "owner": "BT-P2-F6 (Codx)",
-          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
-          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch.rs",
-          "symbol": "fetch_candles_for_session_at_tagged",
-          "code": "dead_code",
-          "owner": "BT-P2-F6 (Codx)",
-          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
-          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch.rs",
-          "symbol": "fetch_candles_for_session_proven",
-          "code": "dead_code",
-          "owner": "BT-P2-F6 (Codx)",
-          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
-          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch.rs",
-          "symbol": "fetch_candles_for_session_tagged",
-          "code": "dead_code",
-          "owner": "BT-P2-F6 (Codx)",
-          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
-          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch.rs",
           "symbol": "runtime_series_cache_key",
           "code": "dead_code",
           "owner": "BT-P2-F6 (Codx)",
           "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
           "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch.rs",
-          "symbol": "fetch_domestic_index_candles_for",
-          "code": "dead_code",
-          "owner": "BT-P2-F6 (Codx)",
-          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
-          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch.rs",
-          "symbol": "fetch_overseas_index_candles_for",
-          "code": "dead_code",
-          "owner": "BT-P2-F6 (Codx)",
-          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
-          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch.rs",
-          "symbol": "fetch_series_candles_for_ref",
-          "code": "dead_code",
-          "owner": "BT-P2-F6 (Codx)",
-          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
-          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch.rs",
-          "symbol": "build_runtime_series_context_for_symbol_at",
-          "code": "dead_code",
-          "owner": "BT-P2-F6 (Codx)",
-          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
-          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
-        },
-        {
-          "file": "src/series_fetch/freshness.rs",
-          "symbol": "required_end",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "유지·배선 확인: 현역 N2 calendar/slot 판독 결과를 검증하는 required-end·부분/단일체결·unknown 회귀 입력. 생산 사용 함수와 테스트 전용 check를 함께 가진 모듈이다. 근거: src/series_fetch/freshness.rs tests: required_end, check",
-          "release_condition": "현역 시험 소비가 없어지거나 운영 배선되어 진단이 사라지면 이 exact 항목만 제거한다."
-        },
-        {
-          "file": "src/series_fetch/freshness.rs",
-          "symbol": "check",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "유지·배선 확인: 현역 N2 calendar/slot 판독 결과를 검증하는 required-end·부분/단일체결·unknown 회귀 입력. 생산 사용 함수와 테스트 전용 check를 함께 가진 모듈이다. 근거: src/series_fetch/freshness.rs tests: required_end, check",
-          "release_condition": "현역 시험 소비가 없어지거나 운영 배선되어 진단이 사라지면 이 exact 항목만 제거한다."
         },
         {
           "file": "src/session_evaluation.rs",

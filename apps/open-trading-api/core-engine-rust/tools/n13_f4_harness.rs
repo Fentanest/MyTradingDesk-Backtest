@@ -68,15 +68,6 @@ mod candle_wal {
         check_readable(path).is_ok()
     }
 }
-// This fixture's ledger is intentionally not a replayable calendar. Keep the
-// historical reader's generation probe unavailable in the isolated harness.
-mod data_integrity_ledger {
-    pub(crate) mod replay_cache {
-        pub(crate) fn generation(_data_root: &str) -> Result<u64, ()> {
-            Err(())
-        }
-    }
-}
 #[path = "../src/historical_reader.rs"]
 #[allow(dead_code)]
 mod historical_reader;

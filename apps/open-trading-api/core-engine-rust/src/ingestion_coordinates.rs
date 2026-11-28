@@ -156,7 +156,7 @@ struct Member {
     store_ref: String,
     native_key: String,
     reported: Option<Value>,
-    boundary: Option<crate::candle_due::Decision>,
+    _boundary: Option<crate::candle_due::Decision>,
 }
 
 impl Member {
@@ -420,7 +420,7 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
                 ),
                 native_key: native_key.clone(),
                 reported: reported.get(&native_key).cloned(),
-                boundary: kr_boundaries
+                _boundary: kr_boundaries
                     .get(&task.venue)
                     .and_then(|plan| plan.decisions.get(&task.period))
                     .cloned(),
@@ -473,7 +473,7 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
                 store_ref: format!("candle-store/us/{}/{}.csv", leg.period, leg.symbol.symbol),
                 native_key: native_key.clone(),
                 reported: reported.get(&native_key).cloned(),
-                boundary: us_boundary
+                _boundary: us_boundary
                     .as_ref()
                     .and_then(|plan| plan.decisions.get(&leg.period))
                     .cloned(),
@@ -1913,7 +1913,7 @@ mod tests {
             store_ref: "candle-store/krx/D/005930.csv".into(),
             native_key: "native".into(),
             reported: None,
-            boundary: Some(crate::candle_due::Decision::Due {
+            _boundary: Some(crate::candle_due::Decision::Due {
                 period: crate::candle_expectations::PeriodKey {
                     timeframe: crate::candle_expectations::Timeframe::D,
                     venue: "krx".into(),
@@ -2035,7 +2035,7 @@ mod tests {
             store_ref: "candle-store/krx/D/005930.csv".into(),
             native_key: "native".into(),
             reported: None,
-            boundary: None,
+            _boundary: None,
         };
         assert!(member.coordinate_id().starts_with("coord1:"));
         assert_eq!(member.coordinate_id().len(), 71);
@@ -2113,7 +2113,7 @@ mod tests {
             store_ref: "candle-store/krx/D/005930.csv".into(),
             native_key: "native".into(),
             reported: None,
-            boundary: Some(crate::candle_due::Decision::BoundaryWaitCalendar {
+            _boundary: Some(crate::candle_due::Decision::BoundaryWaitCalendar {
                 reason: "calendar unavailable".into(),
             }),
         };
@@ -2121,7 +2121,7 @@ mod tests {
         let (_, unavailable) = evidence("unused", &member, None, &mut bytes);
         assert_eq!(unavailable["coverage_state"], "unavailable");
         assert_eq!(unavailable["reason"], "storage_unavailable");
-        member.boundary = None;
+        member._boundary = None;
         let (_, outside) = evidence("unused", &member, None, &mut bytes);
         assert_eq!(outside["coverage_state"], "unavailable");
         assert_ne!(outside["coverage_state"], "incomplete");

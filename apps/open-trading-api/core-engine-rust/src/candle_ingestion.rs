@@ -1333,10 +1333,12 @@ impl CandleIngestionService {
         Ok(count)
     }
 
+    #[cfg(test)]
     pub fn dispatch_next(&self) -> Result<Option<IngestionRequest>> {
         self.dispatch_next_at(Utc::now())
     }
 
+    #[cfg(test)]
     fn dispatch_next_at(&self, _now: chrono::DateTime<Utc>) -> Result<Option<IngestionRequest>> {
         self.dispatch_for_requests(None)
     }
@@ -1542,6 +1544,7 @@ impl CandleIngestionService {
         self.ledger.lock().unwrap().wake_pending
     }
 
+    #[cfg(test)]
     fn claim_pending_wake(&self) -> Result<bool> {
         self.claim_wake_for_requests(None)
     }
@@ -3632,7 +3635,7 @@ const PROMOTION_SCHEDULES: [PromotionSchedule; 7] = [
     // KRX 일봉 거래량은 하루 전체(애프터 16:00~20:00 포함)라 국장 종목은
     // candle_store::KR_DAILY_SETTLE_FLOOR(20:10) 뒤에 승격한다(2026-10-22 사용자 최종 결정).
     // 지수는 정규장 값이라 16:20 유지 — 지수 확정은 자체 시계
-    // (candle_ingestion_fetch::KR_INDEX_SETTLE_HHMM 16:10)를 따른다.
+    // 16:10을 따른다.
     // P1: bond_yield_indicator 항목은 원천(토스) 제거로 없다.
     PromotionSchedule {
         asset: "equity_kr",
@@ -4767,6 +4770,10 @@ async fn fetch_seed(
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    // Worker tests share the process-wide WORKER_RUNNING even with separate data roots.
+    static WORKER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn uncover_d5_mismatched_new_registration_preserves_existing_ledger() {
         let (root,service)=service("uncover-market-symbol");
@@ -4880,6 +4887,7 @@ mod tests {
 
     #[tokio::test]
     async fn paused_boot_miss_manual_scope_and_resume_preserve_values() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
         use std::sync::Mutex;
         async fn idle() {
             tokio::task::yield_now().await;
@@ -5234,6 +5242,7 @@ mod tests {
     // Retains the retired t8429/t1511 regression at the actual ingestion boundary.
     #[tokio::test]
     async fn actual_ingest_finalization_counts_quotes_and_preserves_rows_at_midnight() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
         use std::sync::atomic::AtomicUsize;
         let ls_calls = Arc::new(AtomicUsize::new(0));
         let seen = ls_calls.clone();
@@ -5338,6 +5347,7 @@ mod tests {
 
     #[tokio::test]
     async fn w2i_paused_explicit_outside_targets_calls_and_stores_while_auto_waits() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
         use std::sync::atomic::AtomicUsize;
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
@@ -5458,6 +5468,7 @@ mod tests {
 
     #[tokio::test]
     async fn p5f4_kis_pages_queue_saves_verified_rows_and_holds_without_resend() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
         use std::sync::atomic::AtomicUsize;
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
@@ -5628,6 +5639,7 @@ mod tests {
 
     #[tokio::test]
     async fn p5i_kis_index_windows_minutes_mapping_and_atomic_scale_hold() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
         use std::sync::atomic::AtomicUsize;
         let ls_calls = Arc::new(AtomicUsize::new(0));
         let ls_seen = ls_calls.clone();
@@ -7134,6 +7146,7 @@ mod tests {
 
     #[tokio::test]
     async fn public_equity_registration_and_store_miss_accept_outside_targets() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
         let (root, service) = service("public-explicit");
         let state = Arc::new(offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1")));
         // Exercise unbounded public registration without starting a second worker.

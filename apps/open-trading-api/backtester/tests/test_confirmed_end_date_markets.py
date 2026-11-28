@@ -6,7 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-
 from lean_backend.app import create_app
 from lean_backend.historical_store import HistoricalCandleStore
 

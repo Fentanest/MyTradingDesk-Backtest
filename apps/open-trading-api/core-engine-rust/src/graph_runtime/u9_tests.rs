@@ -53,7 +53,7 @@ fn u9_f13_source_cursor_values_and_replay() {
                 let visible = if case["timeframe"] == "1d" {
                     ts + 16 * 3600
                 } else {
-                    crate::candle::period_available_at(ts, case["timeframe"].as_str().unwrap(), true).unwrap()
+                    crate::backtester::period_available_at(ts, case["timeframe"].as_str().unwrap(), true).unwrap()
                 };
                 assert_eq!(visible, r["visible_at"].as_i64().unwrap());
                 bar(r, visible)

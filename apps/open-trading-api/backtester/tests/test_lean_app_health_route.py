@@ -1,8 +1,8 @@
 """Health routing projects the actual initialized service configuration."""
 from unittest.mock import Mock
 
-from lean_backend.app import create_app
 from lean_app_client_test_support import ASGITestClient
+from lean_backend.app import create_app
 from lean_service_service_builder_support import build_test_service
 
 

@@ -43,6 +43,7 @@ use super::RunRequest;
 ///
 /// LEAN 쪽도 **같은 16시간**을 쓴다(`generator.DAILY_VISIBILITY_SHIFT_EXPR`).
 /// 두 엔진이 다른 경계를 쓰면 같은 전략이 다른 날 진입한다.
+#[cfg(test)]
 const DAILY_VISIBILITY_SHIFT_SECS: i64 = 16 * 3600;
 
 pub struct GraphSeriesData {
@@ -317,7 +318,7 @@ pub(super) fn shift_visibility(
     domestic_self: bool,
 ) -> Vec<Candle> {
     if is_us && matches!(series_tf, "1w" | "1mo" | "1y") {
-        for candle in &mut candles { candle.ts = crate::candle::period_available_at(candle.ts, series_tf, true).expect("validated series label"); }
+        for candle in &mut candles { candle.ts = crate::backtester::period_available_at(candle.ts, series_tf, true).expect("validated series label"); }
         return candles;
     }
     if !is_us && matches!(series_tf, "1w" | "1mo" | "1y") {
@@ -325,7 +326,7 @@ pub(super) fn shift_visibility(
     }
     if base_is_intraday && is_daily_or_coarser(series_tf) {
         for candle in &mut candles {
-            candle.ts = crate::candle::period_available_at(candle.ts, series_tf, is_us)
+            candle.ts = crate::backtester::period_available_at(candle.ts, series_tf, is_us)
                 .expect("validated series label");
         }
     } else if base_is_intraday && !domestic_self {

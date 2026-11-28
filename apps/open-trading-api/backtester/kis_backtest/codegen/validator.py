@@ -469,7 +469,7 @@ class IndicatorValidator:
     }
     
     @classmethod
-    def resolve_params(cls, indicator_id: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    def resolve_params(cls, indicator_id: str, params: dict[str, Any]) -> dict[str, Any]:
         """Reuse existing custom-generator defaults verified against Rust.
 
         General templates and differing defaults still require explicit values.

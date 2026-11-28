@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-
 from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator
 from kis_backtest.codegen.validator import IndicatorValidator
 from kis_backtest.file.loader import StrategyFileLoader

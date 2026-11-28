@@ -67,6 +67,7 @@ impl Decision {
             PeriodOutcome::Unavailable { reason, .. } => Self::BoundaryWaitCalendar { reason },
         }
     }
+    #[cfg(test)]
     pub fn is_due(&self) -> bool {
         matches!(self, Self::Due { .. })
     }
@@ -116,6 +117,7 @@ impl BoundaryPlan {
     /// CAL-0h: independent, fail-closed buckets, INCLUDING the evaluation
     /// bucket once its last venue trading day has settled. A calendar hole
     /// excludes only that bucket. Projection never establishes finality.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn completed_periods(
         root: &str,
@@ -132,6 +134,7 @@ impl BoundaryPlan {
         Self::completed_periods_with_engine(&engine, session, venue, timeframe, date, days, now)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn completed_periods_with_engine<C: crate::candle_expectations::Calendar>(
         engine: &ExpectationEngine<C>,
@@ -178,6 +181,7 @@ impl BoundaryPlan {
         completed
     }
 
+    #[cfg(test)]
     pub fn due(&self, timeframe: &str) -> bool {
         let tf = if crate::candle_store::minute_ncnt(timeframe).is_some() {
             "D"
@@ -186,6 +190,7 @@ impl BoundaryPlan {
         };
         self.decisions.get(tf).is_some_and(Decision::is_due)
     }
+    #[cfg(test)]
     pub fn wait_calendar(&self) -> bool {
         self.decisions
             .values()

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use sha2::Sha256;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
     Arc,
 };
 
@@ -41,7 +41,6 @@ pub struct Client {
     caller: String,
     secret: Arc<Vec<u8>>,
     sequence: Arc<AtomicU64>,
-    weekend_window_capability: Arc<AtomicBool>,
     // Tokio's monotonic clock: identical to std time in production, while
     // paused-clock tests can place the 1s TTL boundary deterministically.
     collection_health: Arc<tokio::sync::Mutex<Option<(tokio::time::Instant, Value)>>>,
@@ -106,11 +105,6 @@ struct ExecuteRequest<'a> {
     #[serde(skip_serializing_if = "is_false")]
     confirmed_us_equity_period: bool,
     body: &'a Value,
-}
-
-#[derive(Debug, Deserialize)]
-struct CapabilityResponse {
-    signed_execution_window: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -189,7 +183,6 @@ impl Client {
             caller: "fixture".into(),
             secret: Arc::new(vec![b'x'; 32]),
             sequence: Arc::new(AtomicU64::new(0)),
-            weekend_window_capability: Arc::new(AtomicBool::new(true)),
             collection_health: Default::default(),
         }
     }
@@ -248,36 +241,8 @@ impl Client {
             caller,
             secret: Arc::new(secret),
             sequence: Arc::new(AtomicU64::new(0)),
-            weekend_window_capability: Arc::new(AtomicBool::new(false)),
             collection_health: Default::default(),
         })
-    }
-
-    /// An older coordinator returns 404 (or an unrecognised body), which keeps
-    /// the weekend queue closed.  A positive result is immutable for the life
-    /// of this client; failures are deliberately not cached so a rolling
-    /// upgrade can acquire the capability without restarting core-engine.
-    pub(crate) async fn supports_signed_execution_window(&self) -> bool {
-        if self.weekend_window_capability.load(Ordering::Acquire) {
-            return true;
-        }
-        let supported = match self
-            .http
-            .get(format!("{}/v2/capabilities", self.base))
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => response
-                .json::<CapabilityResponse>()
-                .await
-                .is_ok_and(|value| value.signed_execution_window == "v1"),
-            _ => false,
-        };
-        if supported {
-            self.weekend_window_capability
-                .store(true, Ordering::Release);
-        }
-        supported
     }
 
     /// MK-2: dynamic, per-TR health; errors/old coordinators close admission.

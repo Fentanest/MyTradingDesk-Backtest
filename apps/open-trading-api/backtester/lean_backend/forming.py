@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-from .auxiliary import INDEX_MARKETS, availability, prepare, missing_series_input
+from .auxiliary import INDEX_MARKETS, availability, missing_series_input, prepare
 
 PERIOD_SECONDS = {'1d': 86400, '1w': 604800, '1mo': 2592000, '1y': 31536000}
 

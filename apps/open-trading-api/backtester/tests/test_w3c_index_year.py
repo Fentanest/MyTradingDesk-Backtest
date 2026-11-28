@@ -2,7 +2,6 @@
 from datetime import UTC, date, datetime
 
 import pytest
-
 from lean_backend.historical_store import HistoricalCandleStore
 
 

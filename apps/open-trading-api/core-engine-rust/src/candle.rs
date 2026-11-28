@@ -18,29 +18,6 @@ pub fn kst_naive_to_epoch(naive: chrono::NaiveDateTime) -> i64 {
     naive.and_utc().timestamp() - KST_OFFSET_SECONDS
 }
 
-/// Calculation availability of a provider date label, independent of calendar proof.
-/// W/M/Y become visible at the last date's daily clock, including weekends.
-pub(crate) fn period_available_at(ts: i64, timeframe: &str, is_us: bool) -> Result<i64, String> {
-    use chrono::{Datelike, Duration, TimeZone};
-    let date = chrono::DateTime::from_timestamp(ts, 0)
-        .ok_or("invalid period timestamp")?.date_naive();
-    let last = match timeframe {
-        "W" | "1w" => date + Duration::days(6 - i64::from(date.weekday().num_days_from_monday())),
-        "M" | "1mo" => chrono::NaiveDate::from_ymd_opt(date.year(), date.month(), 1)
-            .and_then(|d| d.checked_add_months(chrono::Months::new(1)))
-            .and_then(|d| d.pred_opt()).ok_or("period overflow")?,
-        "Y" | "1y" => chrono::NaiveDate::from_ymd_opt(date.year(), 12, 31).ok_or("period overflow")?,
-        "D" | "1d" => date,
-        _ => return Ok(ts),
-    };
-    if is_us {
-        chrono_tz::America::New_York.from_local_datetime(&last.and_hms_opt(16, 0, 0).unwrap())
-            .single().map(|at| at.timestamp()).ok_or("invalid US period clock".into())
-    } else {
-        Ok(last.and_hms_opt(16, 0, 0).unwrap().and_utc().timestamp())
-    }
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Candle {
     pub ts: i64,

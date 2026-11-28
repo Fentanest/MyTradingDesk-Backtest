@@ -19,8 +19,8 @@ def _require(ok):
         raise ValueError('recovery_conflict: physical ledger binding')
 
 
-def _hex(value, length=64):
-    return isinstance(value, str) and re.fullmatch('[0-9a-f]{%d}' % length, value) is not None
+def _hex(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
 
 
 def _object(pairs):

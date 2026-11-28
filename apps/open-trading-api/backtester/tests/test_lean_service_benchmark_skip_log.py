@@ -15,6 +15,7 @@ async def test_service_perform_backtest_records_benchmark_skip_log(
     service = build_benchmark_failure_service(tmp_path)
 
     import json
+
     import lean_service_backtest_daily_run_patch_support as output_support
     original = output_support.write_fake_algorithm_result
     def write_result_with_forming_notice(output_dir):

@@ -147,7 +147,7 @@ fn u28a_holiday_label_reconcile_replay_and_coverage() {
         0,
     )
     .unwrap();
-    member.boundary = Some(crate::candle_due::Decision::from_outcome(
+    member._boundary = Some(crate::candle_due::Decision::from_outcome(
         engine
             .expected_periods(
                 "J",

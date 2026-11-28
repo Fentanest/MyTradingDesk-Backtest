@@ -190,8 +190,9 @@ def test_index_minute_aux_is_rejected() -> None:
 
 
 def test_forming_intraday_aux_is_missing_only_at_its_node(monkeypatch, tmp_path) -> None:
-    from test_forming_c2 import runtime, evaluate
     from datetime import datetime
+
+    from test_forming_c2 import evaluate, runtime
     yaml_text = MINUTE_AUX_YAML.replace(
         "series_timeframe: 60m",
         "series_timeframe: 60m\n        candle_reference: forming",

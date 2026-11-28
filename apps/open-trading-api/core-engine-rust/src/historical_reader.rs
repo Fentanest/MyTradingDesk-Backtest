@@ -144,13 +144,6 @@ impl FileGeneration {
         })
     }
 
-    fn optional(path: &Path, label: &str) -> Result<Option<Self>, String> {
-        match std::fs::metadata(path) {
-            Ok(_) => Self::required(path, label).map(Some),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(format!("historical_cache_proof: {label}: {error}")),
-        }
-    }
 }
 
 /// Cache identity of the shipped session/format contracts. Calendar ledgers,

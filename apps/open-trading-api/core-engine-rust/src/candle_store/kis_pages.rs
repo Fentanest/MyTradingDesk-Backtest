@@ -759,7 +759,7 @@ async fn collect_pages(
     progress: &mut UpdateProgress,
     admission: Option<&crate::weekend_period_queue::PeriodAdmission>,
     require_target: bool,
-    now: DateTime<Utc>,
+    _now: DateTime<Utc>,
 ) -> Result<UpdateProviderSuccess> {
     let id = coordinate_id(progress, task);
     let mut stored = 0;
@@ -845,7 +845,7 @@ async fn collect_pages(
         anyhow::ensure!(!classified.unknown_date, "provider_row_date_unknown: pending range unverified");
         let bad_target = parse_target_date(target).is_some_and(|d| classified.labels.iter().any(|l|
             l.bad_item_id.is_some() && DateTime::from_timestamp(l.raw_timestamp,0).is_some_and(|t|t.date_naive()==d)));
-        let mut rows = classified.rows;
+        let rows = classified.rows;
         // HALT-1: absence in the target request must reach check_empty before
         // historical/legacy rows can fail the ordinary basis guard. Keep the
         // durable pending response and its cursors for replay without a send.

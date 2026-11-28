@@ -329,7 +329,7 @@ fn period_visibility(
     if !matches!(period.as_str(), "D" | "W" | "M" | "Y") { return Ok(candles); }
     let mut visible = Vec::with_capacity(candles.len());
     for mut candle in candles {
-        let available_at = crate::candle::period_available_at(candle.ts, &period, venue == "us")?;
+        let available_at = crate::backtester::period_available_at(candle.ts, &period, venue == "us")?;
         // An unfinished provider period is available only to forming references.
         if available_at > as_of.timestamp() { continue; }
         if venue != "us" && period != "D" { candle.ts = available_at; }
@@ -1199,7 +1199,7 @@ pub(super) fn bar_available_at(req: &RunRequest, ts: i64) -> Result<i64, String>
         interval => {
             let tf = match interval { CandleInterval::Daily => "D", CandleInterval::Weekly => "W",
                 CandleInterval::Monthly => "M", CandleInterval::Yearly => "Y", _ => unreachable!() };
-            crate::candle::period_available_at(ts, tf, req.is_us())
+            crate::backtester::period_available_at(ts, tf, req.is_us())
         },
     }
 }

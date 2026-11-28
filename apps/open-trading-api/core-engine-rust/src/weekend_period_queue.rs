@@ -10,7 +10,6 @@ use chrono::TimeZone;
 #[cfg(test)]
 use chrono_tz::America::New_York;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -238,6 +237,7 @@ impl WeekendPeriodQueue {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue(&self, mut item: PeriodQueueItem) -> Result<PeriodQueueState> {
         validate_item(&item)?;
         let mut items = self.items.lock().expect("weekend queue mutex");
@@ -397,10 +397,6 @@ impl WeekendPeriodQueue {
     pub(crate) fn snapshot(&self) -> Vec<PeriodQueueItem> {
         self.items.lock().expect("weekend queue mutex").clone()
     }
-}
-
-fn digest_snapshot(value: &str) -> String {
-    hex::encode(Sha256::digest(value.as_bytes()))
 }
 
 pub(crate) fn logical_bucket_id(period: &str, target: &str) -> String {

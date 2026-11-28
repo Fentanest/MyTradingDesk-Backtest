@@ -57,6 +57,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::BTreeSet;
+#[cfg(test)]
 use std::time::Duration;
 use today_authority::TodayLegAuthority;
 
@@ -64,8 +65,11 @@ use chrono::Datelike;
 
 use crate::graph_runtime::model::{
     collect_indicator_series_refs, collect_runtime_benchmark_requests,
-    resolve_runtime_benchmark_target, RuntimeBenchmarkMarket, RuntimeBenchmarkSeries,
-    RuntimeSeriesContext, RuntimeSeriesRef,
+    RuntimeBenchmarkMarket, RuntimeSeriesRef,
+};
+#[cfg(test)]
+use crate::graph_runtime::model::{
+    resolve_runtime_benchmark_target, RuntimeBenchmarkSeries, RuntimeSeriesContext,
 };
 use crate::state::EngineState;
 use crate::{candle, candle_store, graph_runtime, historical_reader};
@@ -202,6 +206,7 @@ fn cycle_cache_hit(
 /// the E1 typed request. The separate realtime feed remains the only intraday
 /// live supplement. Reusing the desk chart wrapper was rejected because its
 /// opt-in today leg would spend broker budget during a universe evaluation.
+#[cfg(test)]
 fn fetch_us_historical_candles_for_session_at(
     state: &EngineState,
     symbol: &str,
@@ -225,6 +230,7 @@ fn fetch_us_historical_candles_for_session_at(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn fetch_us_historical_candles_for_session_proven(
     state: &EngineState,
     symbol: &str,
@@ -1340,6 +1346,7 @@ async fn read_capped_response(
     Ok(raw)
 }
 
+#[cfg(test)]
 pub(crate) async fn fetch_feed_minute_candles_batch_checked(
     state: &EngineState,
     codes: &[String],
@@ -1356,6 +1363,7 @@ pub(crate) async fn fetch_feed_minute_candles_batch_checked(
     .await
 }
 
+#[cfg(test)]
 async fn fetch_feed_minute_candles_batch_with_policy(
     state: &EngineState,
     codes: &[String],
@@ -1517,6 +1525,7 @@ async fn fetch_feed_minute_candles_batch_with_policy(
 /// axisless Redis key is currently backed by the requested domestic axis. US
 /// sessions are disjoint time windows and remain selected by the proven slot
 /// grid below; domestic J/NX/UN overlap and therefore require this bus proof.
+#[cfg(test)]
 pub(crate) async fn fetch_feed_minute_candles_for_session_checked(
     state: &EngineState,
     code: &str,
@@ -3448,6 +3457,7 @@ pub(crate) fn merge_store_and_live_daily(
     map.into_values().collect()
 }
 
+#[cfg(test)]
 async fn fetch_candles_for_session_at(
     state: &EngineState,
     code: &str,
@@ -3464,6 +3474,7 @@ async fn fetch_candles_for_session_at(
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn fetch_candles_for_session_at_tagged(
     state: &EngineState,
     code: &str,
@@ -3491,6 +3502,7 @@ pub(crate) fn fetch_candles_for_session_at_tagged(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn fetch_candles_for_session_proven(
     state: &EngineState,
     code: &str,
@@ -3512,6 +3524,7 @@ pub(crate) fn fetch_candles_for_session_proven(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn fetch_candles_for_session_tagged(
     state: &EngineState,
     code: &str,
@@ -3852,7 +3865,7 @@ pub(crate) async fn load_domestic_index_series_range(
 pub(crate) struct IndexTargetSpec {
     pub asset: historical_reader::AssetClass,
     pub market: &'static str,
-    pub symbol: &'static str,
+    _symbol: &'static str,
     pub domestic_code: Option<&'static str>,
 }
 
@@ -3879,15 +3892,16 @@ impl IndexTargetSpec {
 pub(crate) fn index_target_spec(target: &str) -> Option<IndexTargetSpec> {
     if let Some(code) = domestic_index_code_for_target(target) {
         return Some(IndexTargetSpec { asset: historical_reader::AssetClass::IndexKr,
-            market: "krx", symbol: ls_upcode_for_kis_index_code(code)?, domestic_code: Some(code) });
+            market: "krx", _symbol: ls_upcode_for_kis_index_code(code)?, domestic_code: Some(code) });
     }
     Some(IndexTargetSpec { asset: historical_reader::AssetClass::IndexUs,
-        market: "us", symbol: ls_overseas_benchmark_symbol(target)?, domestic_code: None })
+        market: "us", _symbol: ls_overseas_benchmark_symbol(target)?, domestic_code: None })
 }
 
 /// N13-R3d: one proof-bearing auxiliary index path and physical generation.
 /// The existing auxiliary 1y -> M policy is retained; this does not authorize
 /// new period synthesis or replace the separate index_year backtest policy.
+#[cfg(test)]
 fn fetch_proven_index_series(
     state: &EngineState, spec: IndexTargetSpec, signal_timeframe: &str,
     today: chrono::NaiveDate,
@@ -3901,7 +3915,7 @@ fn fetch_proven_index_series(
     let authority = historical_reader::HistoricalAuthorityProof::capture(&state.data_root)?;
     let snapshot = historical_reader::HistoricalReadSnapshot::new(authority);
     let (candles, generation) = read_historical_required_view(
-        state, historical_key(spec.asset, spec.market, spec.symbol, &physical),
+        state, historical_key(spec.asset, spec.market, spec._symbol, &physical),
         AUXILIARY_INDEX_VIEW, start, None, &snapshot,
     )?;
     Ok((if aggregate_yearly { aggregate_calendar_candles(&candles, "1y") } else { candles }, generation))
@@ -3910,6 +3924,7 @@ fn fetch_proven_index_series(
 /// Series-ref reader for the auxiliary context. Index rows carry the physical
 /// generation of their proof-bearing load (N13-R3d); `self` uses the explicit
 /// session and keeps the untagged outcome, so it is never a proven cache hit.
+#[cfg(test)]
 pub(crate) async fn fetch_series_candles_for_ref(
     state: &EngineState,
     symbol: &str,
@@ -3945,6 +3960,7 @@ pub(crate) async fn fetch_series_candles_for_ref(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 async fn build_runtime_series_context_for_symbol_at(
     state: &EngineState,
     plan: &graph_runtime::model::RuntimeGraphPlan,
@@ -4475,7 +4491,7 @@ pub(super) mod tests {
                 let spec = index_target_spec(target).unwrap();
                 let normalized = normalize_signal_timeframe(tf);
                 let physical = if tf == "1y" { "M".into() } else { historical_reader::normalize_timeframe(tf) };
-                let key = historical_key(spec.asset, spec.market, spec.symbol, &physical);
+                let key = historical_key(spec.asset, spec.market, spec._symbol, &physical);
                 let path = key.store_path(root.to_str().unwrap()).unwrap();
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                 let start = (today - chrono::Duration::days(signal_timeframe_history_days(&normalized)))
