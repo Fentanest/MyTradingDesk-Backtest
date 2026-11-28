@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the existing agy subscription connection with Gemini argon (gemini-4-argon-high; 2026-10-31 user instruction).
+"""Run the existing agy subscription connection with Gemini Hydrogen (gemini-4-hydrogen-high, 2026-11-28 user instruction).
 
 The process is synchronous so its output can feed a subsequent agy invocation. An outer harness may run this helper asynchronously, but must
 collect its terminal result before starting a dependent stage.
@@ -17,7 +17,7 @@ import time
 from codex_direct import DispatchError, atomic_json, digest, repo_root, state_home
 from agent_ops import OpsError, reject_secrets
 
-MODEL = "gemini-4-argon-high"
+MODEL = "gemini-4-hydrogen-high"
 HEADER = """조사 작업이다. 제품 코드·테스트·설정 수정, 커밋·push·배포는 금지한다.
 셸·git 읽기·검색·조사 스크립트·공식 자료 조회는 사용할 수 있다.
 비밀 파일·키·계좌 식별값을 읽거나 출력·전송하지 말고 운영 데이터/서비스/실주문과 다른 잡의 worktree는 변경하지 마라.

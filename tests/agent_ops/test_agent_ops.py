@@ -25,7 +25,7 @@ class RepoFixture(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)/'repo';self.root.mkdir()
         self.git('init','-q');self.git('config','user.email','fixture@example.invalid');self.git('config','user.name','Fixture')
         (self.root/'docs').mkdir();(self.root/'src').mkdir()
-        self.config={'schema_version':1,'project':'Fixture','models':{'gemini':'gemini-4-argon-high','implementation':'gpt-6-sol','research':'gpt-5.6-terra'},'review':{'max_tasks':5,'max_lines':800},'line_count_exclude_globs':['vendor/**'],'high_risk_paths':[{'glob':'src/orders.py','reason':'order_safety'}]}
+        self.config={'schema_version':1,'project':'Fixture','models':{'gemini':'gemini-4-hydrogen-high','implementation':'gpt-6-sol','research':'gpt-5.6-terra'},'review':{'max_tasks':5,'max_lines':800},'line_count_exclude_globs':['vendor/**'],'high_risk_paths':[{'glob':'src/orders.py','reason':'order_safety'}]}
         self.config['review_assignment']=copy.deepcopy(json.loads((ROOT/'docs/agent-ops-config.json').read_text())['review_assignment'])
         self.write_config()
         (self.root/'src/search.py').write_text('def search():\n    return 1\n')
@@ -105,8 +105,13 @@ class EvidenceAndQueueTests(RepoFixture):
         self.task['requirements'].append(copy.deepcopy(self.task['requirements'][0]))
         with self.assertRaisesRegex(ops.OpsError,'DUPLICATE'):ops.validate_task(self.root,self.task)
     def test_gemini_must_be_the_configured_model(self):
-        self.config['models']['gemini']='gemini-3.1-pro';self.write_config()
-        with self.assertRaisesRegex(ops.OpsError,'GEMINI_MUST'):ops.load_config(self.root)
+        self.assertEqual(ops.load_config(self.root)['models']['gemini'], 'gemini-4-hydrogen-high')
+        for model in ('gemini-4-argon-high', 'gemini-3.1-pro'):
+            with self.subTest(model=model):
+                self.config['models']['gemini'] = model
+                self.write_config()
+                with self.assertRaisesRegex(ops.OpsError, '^GEMINI_MUST_BE_4_HYDROGEN_HIGH$'):
+                    ops.load_config(self.root)
     def test_missing_required_test_blocks(self):
         self.task['tests']=[{'id':'u1','input_paths':['src/search.py']}]
         r=ops.check_task(self.root,self.task)
@@ -152,13 +157,15 @@ class EvidenceAndQueueTests(RepoFixture):
 class ReviewAssignmentTests(RepoFixture):
     def test_assignment_samples(self):
         cases = [
-            ({}, 'gpt-6.1-sol'),
-            ({'implemented_by':'gpt-6.1-sol'}, 'claude-sonnet'),
-            ({'implemented_by':'claude-sonnet (Paseo Sonnet)'}, 'gpt-6.1-sol'),
-            ({'implemented_by':'claude-opus-5-5'}, 'gpt-6.1-sol'),
-            ({'implemented_by':'gpt-6.1-sol','same_blocker_fixes':2}, 'claude-sonnet'),
-            ({'implemented_by':'gpt-6.1-sol','same_blocker_fixes':3}, 'gpt-6-astra'),
-            ({'implemented_by':'gpt-6.1-sol','review_kind':'plan'}, 'gpt-6-astra'),
+            ({}, 'gpt-6.2-sol'),
+            ({'implemented_by':'gpt-6.2-sol'}, 'claude-sonnet-5-5'),
+            ({'implemented_by':'gpt-6.1-sol'}, 'claude-sonnet-5-5'),
+            ({'implemented_by':'claude-sonnet (Paseo Sonnet)'}, 'gpt-6.2-sol'),
+            ({'implemented_by':'claude-sonnet-5-5 (Paseo Sonnet)'}, 'gpt-6.2-sol'),
+            ({'implemented_by':'claude-opus-5-5'}, 'gpt-6.2-sol'),
+            ({'implemented_by':'gpt-6.2-sol','same_blocker_fixes':2}, 'claude-sonnet-5-5'),
+            ({'implemented_by':'gpt-6.2-sol','same_blocker_fixes':3}, 'gpt-6.2-astra'),
+            ({'implemented_by':'gpt-6.2-sol','review_kind':'plan'}, 'gpt-6.2-astra'),
         ]
         for request, expected in cases:
             with self.subTest(request=request):
@@ -166,9 +173,9 @@ class ReviewAssignmentTests(RepoFixture):
 
     def test_self_review_and_mixed_assignments_refused(self):
         cases = [
-            ({'implemented_by':'gpt-6-astra','review_kind':'plan'}, 'IMPLEMENTER_CANNOT_REVIEW'),
-            ({'implemented_by':['claude-sonnet','gpt-6-astra'],'same_blocker_fixes':3}, 'IMPLEMENTER_CANNOT_REVIEW'),
-            ({'implemented_by':['gpt-6.1-sol','claude-sonnet']}, 'MIXED_REVIEW_ASSIGNMENTS'),
+            ({'implemented_by':'gpt-6.2-astra','review_kind':'plan'}, 'IMPLEMENTER_CANNOT_REVIEW'),
+            ({'implemented_by':['claude-sonnet-5-5','gpt-6.2-astra'],'same_blocker_fixes':3}, 'IMPLEMENTER_CANNOT_REVIEW'),
+            ({'implemented_by':['gpt-6.2-sol','claude-sonnet-5-5']}, 'MIXED_REVIEW_ASSIGNMENTS'),
             ({'same_blocker_fixes':-1}, 'INVALID_SAME_BLOCKER_FIXES'),
         ]
         for request, error in cases:
@@ -183,33 +190,33 @@ class ReviewAssignmentTests(RepoFixture):
         return review
 
     def test_sonnet_route_stops_before_reservation_or_companion(self):
-        review=self.prepare_review('gpt-6.1-sol')
+        review=self.prepare_review('gpt-6.2-sol')
         with patch.object(ops,'dispatch') as launch:
             with self.assertRaisesRegex(cd.DispatchError,'Paseo Sonnet 검수 필요'):
                 ops.dispatch_review(self.root,'B1',str(review))
         launch.assert_not_called()
         self.assertEqual(ops.load_ledger(self.root)['batches']['B1']['reviews'],{})
-        request={'role':'review','execution':'research','workspace':str(review),'implemented_by':'gpt-6.1-sol'}
+        request={'role':'review','execution':'research','workspace':str(review),'implemented_by':'gpt-6.2-sol'}
         with patch.object(cd,'find_plugin') as plugin:
             with self.assertRaisesRegex(cd.DispatchError,'PASEO_SONNET_REVIEWER_REQUIRED'):
                 cd.dispatch(self.root,request,self.config)
         plugin.assert_not_called()
 
     def test_dispatch_assignment_reaches_request_prompt_and_record(self):
-        review=self.prepare_review('claude-sonnet')
+        review=self.prepare_review('claude-sonnet-5-5')
         fake={'status':'running','job_id':'task-assignment','key':'fake'}
         with patch.object(ops,'dispatch',return_value=fake) as launch:
             rec=ops.dispatch_review(self.root,'B1',str(review))
         request=launch.call_args.args[1]
-        self.assertEqual(request['model'],'gpt-6.1-sol')
-        self.assertEqual(request['implemented_by'],['claude-sonnet'])
-        self.assertIn('gpt-6.1-sol 정식 기술 검수',Path(request['prompt_file']).read_text())
+        self.assertEqual(request['model'],'gpt-6.2-sol')
+        self.assertEqual(request['implemented_by'],['claude-sonnet-5-5'])
+        self.assertIn('gpt-6.2-sol 정식 기술 검수',Path(request['prompt_file']).read_text())
         self.assertEqual(rec['model'],request['model'])
         ledger=ops.load_ledger(self.root)
         ledger['batches']['B1']['reviews'][rec['key']]['status']='needs_changes';ops.save_ledger(self.root,ledger)
         with patch.object(ops,'dispatch',return_value=fake) as launch:
             escalated=ops.dispatch_review(self.root,'B1',str(review),same_blocker_fixes=3)
-        self.assertEqual(launch.call_args.args[1]['model'],'gpt-6-astra')
+        self.assertEqual(launch.call_args.args[1]['model'],'gpt-6.2-astra')
         self.assertNotEqual(escalated['key'],rec['key'])
 
     def test_implementer_metadata_change_is_not_cached(self):
@@ -265,7 +272,7 @@ class DispatchContractTests(RepoFixture):
             with self.assertRaisesRegex(cd.DispatchError,'SANDBOX'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6-astra',True,{},timeout=0)
     def test_gemini_model_always_explicit(self):
         cmd=gr.build_argv(self.root,'abc',90,Path('/log'))
-        self.assertEqual(cmd[cmd.index('--model')+1],'gemini-4-argon-high');self.assertNotIn('--mode',cmd)
+        self.assertEqual(cmd[cmd.index('--model')+1],'gemini-4-hydrogen-high');self.assertNotIn('--mode',cmd)
     def test_gemini_shell_allowed(self):
         self.assertIn('셸·git 읽기·검색',gr.HEADER);self.assertIn('운영',gr.HEADER)
     def test_no_plaintext_key_in_generated_config(self):
@@ -329,7 +336,7 @@ else{console.log(fs.readFileSync(file,'utf8'));}
             'approval_reference':'fixture approved scope','request_mode':'plan-and-implement','implementation_authorized':role=='implementation'}
     def test_actual_node_argv_model_cwd_and_shell_literal(self):
         r=cd.dispatch(self.root,self.req(),self.config,str(self.plugin))
-        self.assertTrue(r['verified']);self.assertEqual(r['model'],'gpt-6.1-sol');self.assertFalse(r['write'])
+        self.assertTrue(r['verified']);self.assertEqual(r['model'],'gpt-6.2-sol');self.assertFalse(r['write'])
         self.assertEqual(r['workspace'],str(self.root));self.assertFalse((self.root/'HACKED').exists());self.assertFalse((self.root/'HACKED2').exists())
     def test_same_launch_cannot_duplicate(self):
         request=self.req();a=cd.dispatch(self.root,request,self.config,str(self.plugin));b=cd.dispatch(self.root,request,self.config,str(self.plugin))
@@ -443,7 +450,7 @@ class HardImplementationDispatchTests(RepoFixture):
         del self.config['implementation_routing']
         with self.assertRaisesRegex(cd.DispatchError,'MISSING_IMPLEMENTATION_ROUTING_CONFIG'):cd.dispatch(self.root,self.request(),self.config)
     def test_astra_work_not_reviewed_by_astra(self):
-        r=self.request(role='review',execution='research',implemented_by='gpt-6-astra',review_kind='plan',implementation_authorized=False,request_mode='plan-only')
+        r=self.request(role='review',execution='research',implemented_by='gpt-6.2-astra',review_kind='plan',implementation_authorized=False,request_mode='plan-only')
         with self.assertRaisesRegex(cd.DispatchError,'IMPLEMENTER_CANNOT_REVIEW_OWN_WORK'):cd.dispatch(self.root,r,self.config)
     def test_sol_path_unchanged(self):
         r=self.request(role='implementation',implementation_authorized=False)

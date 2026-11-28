@@ -170,8 +170,8 @@ def load_config(root: Path) -> dict:
     config = read_json(root / "docs/agent-ops-config.json")
     if not isinstance(config, dict) or config.get("schema_version") != VERSION:
         raise OpsError("MISSING_OR_INVALID_AGENT_OPS_CONFIG")
-    if config["models"].get("gemini") != "gemini-4-argon-high":
-        raise OpsError("GEMINI_MUST_BE_4_ARGON_HIGH")
+    if config["models"].get("gemini") != "gemini-4-hydrogen-high":
+        raise OpsError("GEMINI_MUST_BE_4_HYDROGEN_HIGH")
     for key in ("max_tasks", "max_lines"):
         value = config["review"][key]
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
