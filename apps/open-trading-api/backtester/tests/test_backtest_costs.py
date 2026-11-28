@@ -9,7 +9,12 @@ import pytest
 from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator
 from kis_backtest.codegen.krx_ticks import krx_tick_size
 from kis_backtest.file.loader import StrategyFileLoader
-from lean_backend.costs import CostResolutionError, load_cost_table, resolve_costs, resolve_kr_costs
+from lean_backend.costs import (
+    CostResolutionError,
+    load_cost_table,
+    resolve_costs,
+    resolve_kr_costs,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CASES = json.loads((FIXTURES / "backtest_cost_cases.json").read_text())

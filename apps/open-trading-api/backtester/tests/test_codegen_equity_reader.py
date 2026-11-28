@@ -6,7 +6,6 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
-
 from lean_codegen_test_support import build_generator
 
 

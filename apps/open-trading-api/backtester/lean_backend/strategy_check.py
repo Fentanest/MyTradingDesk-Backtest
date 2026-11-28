@@ -4,12 +4,12 @@ from pathlib import Path
 
 import yaml
 from jsonschema import Draft202012Validator
-from pydantic import ValidationError
-
 from kis_backtest.core.param_resolver import resolve_document
 from kis_backtest.file.loader import StrategyYamlLoader
 from kis_backtest.file.normalization import normalize_document
 from kis_backtest.file.schema import KisStrategyFile
+from pydantic import ValidationError
+
 from .schemas import BacktestRunRequest
 from .service import LeanBacktestError, prepare_lean_strategy
 

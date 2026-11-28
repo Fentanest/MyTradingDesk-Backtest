@@ -4,6 +4,7 @@ import math
 from datetime import UTC, datetime
 
 from kis_backtest.benchmark import RESULT_BENCHMARKS
+
 from .canonical_read import read_canonical_text
 
 

@@ -7,13 +7,16 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
-
+from kis_backtest.models.market_data import Bar
 from lean_backend.equity_data import minute_labels, project_minutes
-from lean_backend.historical_store import CandleStoreError, CandleStoreRangeError, HistoricalCandleStore
+from lean_backend.historical_store import (
+    CandleStoreError,
+    CandleStoreRangeError,
+    HistoricalCandleStore,
+)
 from lean_backend.service import LeanBacktestError, validate_lean_market_context
 from lean_service_service_builder_support import build_test_service
 from lean_service_us_request_support import build_us_daily_request
-from kis_backtest.models.market_data import Bar
 
 
 def calendar(start=34200, end=57600):
@@ -169,8 +172,8 @@ async def test_common_daily_error_cause_and_finality_are_preserved(tmp_path,mark
 ])
 async def test_primary_period_clock_matches_auxiliary_and_emitted_reader(tmp_path, interval, label, last_date):
     """C1: a period bar is visible at its last date's clock (daily frame: that date), no calendar call."""
-    from lean_backend.auxiliary import visible_rows
     from kis_backtest.codegen.generator import emit_equity_data_class
+    from lean_backend.auxiliary import visible_rows
     row = Bar(time=label, open=1, high=3, low=1, close=2, volume=99)
     future = Bar(time=datetime(2027,1,1), open=900, high=999, low=800, close=950, volume=999)
     def authority(request):
@@ -275,8 +278,10 @@ def test_w4c_closed_minutes_skip_only_the_last_open_bucket(market,zone,clock):
 
 @pytest.mark.asyncio
 async def test_one_execution_captures_as_of_once_for_all_minute_reads(tmp_path,monkeypatch):
-    from lean_backend import service as service_module, equity_data
     from types import SimpleNamespace
+
+    from lean_backend import equity_data
+    from lean_backend import service as service_module
     clock=[datetime(2024,7,1,13,34,tzinfo=UTC)]
     class Clock(datetime):
         @classmethod
@@ -303,9 +308,9 @@ async def test_one_execution_captures_as_of_once_for_all_minute_reads(tmp_path,m
 async def test_us_index_year_midyear_start_keeps_reader_auxiliary_and_runtime_values(tmp_path):
     """Jan-1 is a synthesized year label; an in-year start retains that year."""
     import yaml
-    from lean_backend.auxiliary import prepare, visible_rows
     from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator
     from kis_backtest.file.loader import StrategyFileLoader
+    from lean_backend.auxiliary import prepare, visible_rows
     root = tmp_path / 'data'
     path = root / 'candle-store/index/us/M/SPI@SPX.csv'
     path.parent.mkdir(parents=True)

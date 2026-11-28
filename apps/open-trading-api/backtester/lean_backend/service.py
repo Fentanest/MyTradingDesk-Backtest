@@ -50,7 +50,8 @@ from pydantic import ValidationError
 
 from . import shared_metrics
 from .costs import CostResolutionError, ResolvedCosts, load_cost_table, resolve_costs
-from .equity_data import INPUTS as EQUITY_INPUTS, project_minutes, project_periods
+from .equity_data import INPUTS as EQUITY_INPUTS
+from .equity_data import project_minutes, project_periods
 from .gateway_client import GatewayClient
 from .historical_store import (
     CandleStoreError,
@@ -429,7 +430,11 @@ def validate_lean_strategy(strategy_yaml: str, param_overrides=None) -> None:
 
 def prepare_lean_strategy(strategy_yaml: str, request: BacktestRunRequest):
     """Shared, side-effect-free acceptance boundary for checks and actual jobs."""
-    from kis_backtest.core.risk_policy import apply_request, resolve_policy, validate_policy
+    from kis_backtest.core.risk_policy import (
+        apply_request,
+        resolve_policy,
+        validate_policy,
+    )
     from kis_backtest.core.schema import RiskSchema
     from kis_backtest.file.loader import StrategyYamlLoader
     try:

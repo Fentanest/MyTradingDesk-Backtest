@@ -5,8 +5,8 @@ from datetime import UTC, date, datetime
 from types import SimpleNamespace
 
 import pytest
-from lean_backend.auxiliary import prepare
 from kis_backtest.codegen.generator import LeanCodeGenerator
+from lean_backend.auxiliary import prepare
 from lean_backend.historical_store import HistoricalCandleStore
 
 

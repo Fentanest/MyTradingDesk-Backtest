@@ -1,9 +1,9 @@
-import { test, expect } from '../support/n13-offline';
+import { test, expect, artifactDir } from '../support/n13-offline';
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 const base = process.env.WEB_GATEWAY_URL ?? 'http://127.0.0.1:18445';
-const shots = path.join(process.env.N13_ARTIFACT_DIR!, 'screenshots');
+const shots = path.join(artifactDir, 'screenshots');
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 test.use({ actionTimeout: 10_000, launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }, colorScheme: 'light' });
 test('전략 목록의 긴 이름은 카드 안에 표시된다', async ({ page }, info) => {

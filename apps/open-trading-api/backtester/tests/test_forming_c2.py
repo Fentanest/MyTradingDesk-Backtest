@@ -1,15 +1,19 @@
 """Rust forming_tests/series_loader/u28c representative inputs, through LEAN codegen."""
 import ast
+import math
+import textwrap
 from collections import deque
 from datetime import UTC, date, datetime
-import math
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-import textwrap
 
 import pytest
 import yaml
-from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator, collect_series_references
+from kis_backtest.codegen.generator import (
+    CodeGenConfig,
+    LeanCodeGenerator,
+    collect_series_references,
+)
 from kis_backtest.file.loader import StrategyFileLoader
 from lean_backend.forming import forming_rows, prepare_forming
 from lean_backend.historical_store import HistoricalCandleStore
@@ -265,7 +269,8 @@ async def test_w4_intraday_forming_preparation_without_upper(market,monkeypatch,
 async def test_w4c_native_and_aggregated_closed_grid_matches_forming(tmp_path,day,minutes,native):
     from datetime import timedelta
     from zoneinfo import ZoneInfo
-    from test_lean_krus_projection import store_rows,service_for
+
+    from test_lean_krus_projection import service_for, store_rows
     zone=ZoneInfo('America/New_York')
     start=datetime.combine(day,datetime.min.time(),zone).replace(hour=9,minute=30)
     checkpoint=start+timedelta(minutes=30 if minutes==60 else 90)
@@ -290,8 +295,8 @@ async def test_w4c_native_and_aggregated_closed_grid_matches_forming(tmp_path,da
 
 @pytest.mark.asyncio
 async def test_w4c_mixed_closed_and_forming_requires_the_missing_upper_file(tmp_path):
-    from test_lean_krus_projection import service_for
     from lean_backend.service import LeanBacktestError
+    from test_lean_krus_projection import service_for
     gen=generator()
     gen.schema.exit=gen.schema.entry.model_copy(update={'candle_reference':'last_closed'})
     references=collect_series_references(gen.schema)
@@ -379,9 +384,13 @@ async def test_d2_forming_wrapped_range_absence_keeps_available_primary_values(t
 @pytest.mark.parametrize('state', ['missing', 'directory', 'stat_error'])
 @pytest.mark.parametrize('consumer', ['presence', 'fetch'])
 async def test_review_historical_source_metadata_keeps_io_and_absence_distinct(tmp_path, monkeypatch, state, consumer):
-    import httpx
     from pathlib import Path
-    from lean_backend.historical_store import CandleStoreDataError, CandleStoreRangeError
+
+    import httpx
+    from lean_backend.historical_store import (
+        CandleStoreDataError,
+        CandleStoreRangeError,
+    )
     requests = []
     def missing_response(request):
         requests.append(request)

@@ -23,7 +23,7 @@ type NetworkCounters = {
 
 const gateway = process.env.WEB_GATEWAY_URL ?? "http://127.0.0.1:18080";
 const gatewayOrigin = new URL(gateway).origin;
-const artifactDir = process.env.N13_ARTIFACT_DIR ?? "/tmp/n13-step1-artifacts";
+export const artifactDir = process.env.N13_ARTIFACT_DIR ?? "/tmp/n13-step1-artifacts";
 
 function json(body: unknown, status = 200) {
   return { status, contentType: "application/json", body: JSON.stringify(body) };

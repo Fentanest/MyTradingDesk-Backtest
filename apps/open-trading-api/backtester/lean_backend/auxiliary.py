@@ -2,7 +2,11 @@
 from datetime import UTC, datetime, time
 from zoneinfo import ZoneInfo
 
-from .historical_store import CandleStoreRangeError, label_in_requested_window, period_label_bounds
+from .historical_store import (
+    CandleStoreRangeError,
+    label_in_requested_window,
+    period_label_bounds,
+)
 
 
 class SeriesInputUnavailable(ValueError):
@@ -51,7 +55,10 @@ async def visible_rows(store, rows, target, timeframe, base_timeframe, start, en
 
 
 async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *, equity_market="krx", equity_reader=None):
-    from kis_backtest.codegen.generator import LeanCodeGenerator, is_equity_series_target
+    from kis_backtest.codegen.generator import (
+        LeanCodeGenerator,
+        is_equity_series_target,
+    )
     for target, timeframe in sorted(set(refs)):
         timeframe = base_timeframe if timeframe == 'context' else timeframe
         if (target, timeframe) == ('self', base_timeframe):

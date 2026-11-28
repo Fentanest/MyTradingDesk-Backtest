@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 from kis_backtest.codegen.validator import IndicatorValidator
-from test_indicator_defaults import _generator, _algorithm_method, _ready_guard
+from test_indicator_defaults import _algorithm_method, _generator, _ready_guard
 
 FIXTURE=json.loads((Path(__file__).resolve().parents[4]/'contracts/strategy/macd-divergence-c1.json').read_text())
 
@@ -81,8 +81,8 @@ def assert_generated_contract_case(case):
     document={'metadata':{'name':case['id']},'strategy':{'id':case['id'],
         'indicators':[{'id':'macd_divergence','alias':'div','params':case['params']}],
         'entry':{'conditions':[{'indicator':'div','indicator_output':'bull','operator':'equal','value':0}]}}}
+    from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator
     from kis_backtest.file.loader import StrategyFileLoader
-    from kis_backtest.codegen.generator import LeanCodeGenerator,CodeGenConfig
     gen=LeanCodeGenerator(StrategyFileLoader.load_schema_with_params(yaml.safe_dump(document),{}),CodeGenConfig(market='us',interval='1m'))
     class Line:
         Samples=0
