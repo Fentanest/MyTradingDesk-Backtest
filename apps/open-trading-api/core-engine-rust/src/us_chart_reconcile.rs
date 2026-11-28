@@ -1717,8 +1717,6 @@ const LEGACY_BUCKET_PREFIX: &str = "uc3-reconcile:";
 const WEEKEND_SCHEMA: u32 = 2;
 /// 실패(미해결)로 끝난 창 수가 이 값에 이르면 격리해 큐 머리를 막지 않는다.
 const WEEKEND_MAX_ATTEMPTS: u32 = 3;
-/// 앞선 항목 때문에 차례를 못 받은 채 이 기간을 넘기면 격리한다.
-
 /// 활성 항목의 `eligibility_snapshot`(스키마 2). 모든 쓰기는 큐 잠금 안에서 한다.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub(crate) struct WeekendState {

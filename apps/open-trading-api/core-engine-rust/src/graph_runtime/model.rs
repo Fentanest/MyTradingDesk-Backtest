@@ -436,6 +436,7 @@ pub fn collect_indicator_series_refs(
 }
 
 /// 보조 계열의 봉 가시성 — `candle_reference` 가 정하는 사용자 선택이다.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeriesVisibility {
     /// 완성 봉만(기본, `last_closed`/`closed_offset`/미지정). 형성 중 버킷의
@@ -457,7 +458,7 @@ pub fn condition_input_series_refs(
     for side in ["left", "right"] {
         if read_json_string(node.data.get(&format!("{side}_type"))).as_deref() == Some("price") {
             refs.push(RuntimeSeriesRef::new(
-                &read_json_string(node.data.get(&format!("{side}_series_target")))
+                read_json_string(node.data.get(&format!("{side}_series_target")))
                     .unwrap_or_else(|| "self".into()),
                 &normalize_series_timeframe(
                     &read_json_string(node.data.get(&format!("{side}_series_timeframe")))
@@ -547,6 +548,7 @@ pub fn collect_forming_series_refs(
 /// 같은 계열을 forming 과 완성 봉으로 **섞어 참조하면 표현할 수 없다** —
 /// 조용히 한쪽을 고르면 나머지 조건이 사용자가 고르지 않은 봉으로 평가되므로
 /// 에러를 낸다.
+#[cfg(test)]
 pub fn collect_series_visibility(
     plan: &RuntimeGraphPlan,
     base_timeframe: &str,

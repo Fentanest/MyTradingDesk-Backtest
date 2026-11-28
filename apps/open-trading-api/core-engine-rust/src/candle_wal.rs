@@ -229,9 +229,16 @@ pub(crate) fn bounded_error_chain(error: &anyhow::Error) -> String {
 
 /// Attached only before the WAL callback starts. `committed=false` alone is
 /// insufficient: rename can succeed before COMMIT append/fsync fails.
-#[derive(Debug)]
 pub(crate) struct CalendarProjectionPreflight {
     pub missing_date: chrono::NaiveDate,
+}
+
+impl std::fmt::Debug for CalendarProjectionPreflight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalendarProjectionPreflight")
+            .field("missing_date", &self.missing_date)
+            .finish()
+    }
 }
 
 impl std::fmt::Display for CalendarProjectionPreflight {

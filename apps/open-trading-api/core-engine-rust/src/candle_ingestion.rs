@@ -1333,10 +1333,12 @@ impl CandleIngestionService {
         Ok(count)
     }
 
+    #[cfg(test)]
     pub fn dispatch_next(&self) -> Result<Option<IngestionRequest>> {
         self.dispatch_next_at(Utc::now())
     }
 
+    #[cfg(test)]
     fn dispatch_next_at(&self, _now: chrono::DateTime<Utc>) -> Result<Option<IngestionRequest>> {
         self.dispatch_for_requests(None)
     }
@@ -1542,6 +1544,7 @@ impl CandleIngestionService {
         self.ledger.lock().unwrap().wake_pending
     }
 
+    #[cfg(test)]
     fn claim_pending_wake(&self) -> Result<bool> {
         self.claim_wake_for_requests(None)
     }
@@ -3632,7 +3635,7 @@ const PROMOTION_SCHEDULES: [PromotionSchedule; 7] = [
     // KRX 일봉 거래량은 하루 전체(애프터 16:00~20:00 포함)라 국장 종목은
     // candle_store::KR_DAILY_SETTLE_FLOOR(20:10) 뒤에 승격한다(2026-10-22 사용자 최종 결정).
     // 지수는 정규장 값이라 16:20 유지 — 지수 확정은 자체 시계
-    // (candle_ingestion_fetch::KR_INDEX_SETTLE_HHMM 16:10)를 따른다.
+    // 16:10을 따른다.
     // P1: bond_yield_indicator 항목은 원천(토스) 제거로 없다.
     PromotionSchedule {
         asset: "equity_kr",

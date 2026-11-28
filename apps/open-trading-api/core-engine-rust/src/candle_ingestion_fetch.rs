@@ -873,12 +873,6 @@ pub(crate) fn kis_index_code(symbol: &str) -> Result<&'static str> {
     }
 }
 
-/// KRX index D/W/M/Y are regular-session values (indices stop at 15:30), so they
-/// settle on the index clock — 16:10 KST, i.e. regular close + 40 min, ahead of the
-/// 16:20 index promotion — not on the KRX equity clock (20:10, full-day volume incl.
-/// the after-market; 2026-10-22 decision).
-pub(crate) const KR_INDEX_SETTLE_HHMM: (u32, u32) = (16, 10);
-
 // Whole calendar buckets prevent a range-aggregating provider from returning
 // a silently truncated W/M/Y candle. The floor's partial bucket is excluded.
 pub(crate) fn index_bucket_start(period: &str, date: NaiveDate) -> NaiveDate {

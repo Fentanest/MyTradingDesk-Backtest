@@ -725,6 +725,7 @@ pub(crate) async fn collect(staging_parent: &Path, canonical_root: &Path, gatewa
 }
 
 // Private engine retained for historical artifact/recovery regression fixtures.
+#[cfg(test)]
 async fn collect_inner(
     staging_parent: &Path,
     canonical_root: &Path,

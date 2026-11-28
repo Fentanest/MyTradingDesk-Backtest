@@ -4,11 +4,13 @@
 //! today's feed in yesterday's physical CSV would disable healthy entries.
 //! The market trading-date projection is shared with auxiliary minute
 //! validation so US daytime wrap cannot silently use the ET wall date.
-use crate::candle_expectations::{
-    Calendar, DateRange, ExpectationEngine, LedgerCalendar, PeriodOutcome, PeriodState, SlotOutcome,
-};
+use crate::candle_expectations::{ExpectationEngine, LedgerCalendar};
+#[cfg(test)]
+use crate::candle_expectations::{Calendar, DateRange, PeriodOutcome, PeriodState, SlotOutcome};
+#[cfg(test)]
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 
+#[cfg(test)]
 pub(crate) fn session_venue(session: &str) -> Result<&'static str, String> {
     match session {
         "J" => Ok("krx"),
@@ -26,6 +28,7 @@ pub(crate) fn load(data_root: &str) -> Result<ExpectationEngine<LedgerCalendar>,
 /// Bind a loaded N2 expectation snapshot to the exact calendar/contract file
 /// generations that produced it. A concurrent authority replacement is a hard
 /// error instead of permission to reuse history under a mismatched proof.
+#[cfg(test)]
 pub(crate) fn load_proven(
     data_root: &str,
 ) -> Result<
@@ -47,6 +50,7 @@ pub(crate) fn load_proven(
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn trading_date(
     session: &str,
     now: DateTime<Utc>,
@@ -73,6 +77,7 @@ pub(crate) fn trading_date(
 /// Physical labels, not wall-clock expiry: closed days can retain Friday bars,
 /// while unknown dates must fail closed. The bounded lookback is a search limit,
 /// never evidence that a missing or unverified session was closed.
+#[cfg(test)]
 pub(crate) fn required_end<C: Calendar>(
     engine: &ExpectationEngine<C>,
     session: &str,
@@ -144,6 +149,7 @@ pub(crate) fn required_end<C: Calendar>(
     Err("candle_freshness: no settled expectation within search window".into())
 }
 
+#[cfg(test)]
 pub(crate) fn check(
     candles: &[crate::candle::Candle],
     required: &Result<i64, String>,

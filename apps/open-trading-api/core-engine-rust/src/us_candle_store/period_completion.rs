@@ -152,7 +152,7 @@ pub(super) fn complete(
             date >= plan.start && date <= plan.end
         })
     };
-    anyhow::ensure!(stored.iter().filter(in_range).next().is_some() || has_gaps,
+    anyhow::ensure!(stored.iter().find(in_range).is_some() || has_gaps,
         "ls_no_data_without_proof: no stored period rows in requested range");
     let proofs: BTreeSet<_> = stored
         .iter()

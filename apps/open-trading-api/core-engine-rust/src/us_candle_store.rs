@@ -173,7 +173,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{anyhow, Context, Result};
-use chrono::{Datelike, Duration, NaiveDate, TimeZone, Timelike, Utc, Weekday};
+#[cfg(test)]
+use chrono::TimeZone;
+use chrono::{Datelike, Duration, NaiveDate, Timelike, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

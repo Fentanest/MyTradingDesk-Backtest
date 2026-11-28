@@ -11,7 +11,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::{DateTime, Duration, Utc};
+#[cfg(test)]
+use chrono::Duration;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -70,8 +72,37 @@ fn save(root: &str, r: &Record) -> Result<()> {
 /// expiry or physical deletion. Malformed/unreadable is UNKNOWN, never visible.
 mod predicate;
 pub(crate) use predicate::require_visible;
-pub(crate) fn is_trashed(root: &str, market: Market, code: &str) -> Result<bool> {
-    predicate::is_trashed(root, market.as_str(), code)
+pub(crate) fn is_trashed(root: &str, market: Market, symbol: &str) -> Result<bool> {
+    let market = market.as_str();
+    let symbol = symbol.trim().to_ascii_uppercase();
+    anyhow::ensure!(
+        matches!(market, "kr" | "us")
+            && !symbol.is_empty()
+            && symbol.len() <= if market == "kr" { 12 } else { 16 }
+            && !symbol.contains("..")
+            && symbol
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
+        "invalid trash identity"
+    );
+    let p = Path::new(root)
+        .join("shared/candle-trash")
+        .join(format!("{market}-{symbol}.json"));
+    let bytes = match std::fs::read(p) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let r: serde_json::Value = serde_json::from_slice(&bytes).context("trash record malformed")?;
+    anyhow::ensure!(
+        r["market"] == market && r["symbol"] == symbol,
+        "trash identity mismatch"
+    );
+    match r["state"].as_str() {
+        Some("restored") => Ok(false),
+        Some("trashed" | "deleting" | "deleted") => Ok(true),
+        _ => anyhow::bail!("trash state unavailable"),
+    }
 }
 pub(crate) fn proof_bytes(root: &str, market: Market, code: &str) -> Vec<u8> {
     path(root, market, code)
@@ -239,6 +270,7 @@ struct BatchFailure {
     pending: Vec<String>,
     cause: anyhow::Error,
 }
+#[cfg(test)]
 fn trash(root: &str, market: Market, codes: &[String]) -> Result<Vec<Record>> {
     delete_saved(root, market, codes, None)
 }

@@ -90,14 +90,11 @@ pub const HOLIDAY_WRITER_REVISION: &str = "n14-holiday-observation-writer-v1";
 const HOLIDAY_PROOF_DOMAIN: &str = "n14-holiday-observation-v1";
 const FINNHUB_HOLIDAY_PROVIDER: &str = "finnhub-us-holiday";
 const FINNHUB_HOLIDAY_SOURCE: &str = "finnhub:market-holiday";
-// series_key_from_path admits overseas derivative WALs, but calendar_key has
-// no overseas derivative calendar axis. Keep that designed absence explicit.
-const DERIVATIVE_OVERSEAS_CALENDAR_UNAVAILABLE: &str =
-    "unavailable:derivative_overseas_calendar_axis_not_defined";
-
 // Explicit absence markers are opaque evidence-list strings, never confirmed
 // market proofs. Consumers reject the existing `unavailable:` namespace.
+#[cfg(test)]
 pub(crate) const CALENDAR_BEFORE_COVERAGE: &str = "unavailable:before_market_calendar_coverage";
+#[cfg(test)]
 pub(crate) const US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE: &str =
     "unavailable:us_minute_weekend_outside_weekday_calendar";
 
@@ -3096,6 +3093,7 @@ pub(crate) fn cached_market_calendar(data_root: &str) -> Result<Arc<MarketCalend
 // Bulk M2 callers project hundreds of coordinates against one quiesced
 // calendar. Reloading the market ledger and its raw replay per coordinate made
 // verify exceed its 600 s deadline; the result is identical to the per-call load.
+#[cfg(test)]
 pub(crate) fn project_wal_coordinate_with_calendar(
     data_root: &str,
     coordinate: &str,
@@ -3145,6 +3143,7 @@ pub(crate) fn summarize_wal_rows(data_root: &str, coordinate: &str, source: &mut
     })
 }
 
+#[cfg(test)]
 pub(crate) fn project_wal_summary_with_calendar(
     data_root: &str, coordinate: &str, existing: Option<SeriesLedgerSeries>,
     summary: &crate::candle_authority::projection::Summary, error: Option<&str>,
