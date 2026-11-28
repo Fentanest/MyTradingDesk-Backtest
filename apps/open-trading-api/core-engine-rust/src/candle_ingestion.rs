@@ -4767,6 +4767,10 @@ async fn fetch_seed(
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    // Worker tests share the process-wide WORKER_RUNNING even with separate data roots.
+    static WORKER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn uncover_d5_mismatched_new_registration_preserves_existing_ledger() {
         let (root,service)=service("uncover-market-symbol");
@@ -4880,6 +4884,7 @@ mod tests {
 
     #[tokio::test]
     async fn paused_boot_miss_manual_scope_and_resume_preserve_values() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
         use std::sync::Mutex;
         async fn idle() {
             tokio::task::yield_now().await;
@@ -5234,6 +5239,7 @@ mod tests {
     // Retains the retired t8429/t1511 regression at the actual ingestion boundary.
     #[tokio::test]
     async fn actual_ingest_finalization_counts_quotes_and_preserves_rows_at_midnight() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
         use std::sync::atomic::AtomicUsize;
         let ls_calls = Arc::new(AtomicUsize::new(0));
         let seen = ls_calls.clone();
@@ -5338,6 +5344,7 @@ mod tests {
 
     #[tokio::test]
     async fn w2i_paused_explicit_outside_targets_calls_and_stores_while_auto_waits() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
         use std::sync::atomic::AtomicUsize;
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
@@ -5458,6 +5465,7 @@ mod tests {
 
     #[tokio::test]
     async fn p5f4_kis_pages_queue_saves_verified_rows_and_holds_without_resend() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
         use std::sync::atomic::AtomicUsize;
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
@@ -5628,6 +5636,7 @@ mod tests {
 
     #[tokio::test]
     async fn p5i_kis_index_windows_minutes_mapping_and_atomic_scale_hold() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
         use std::sync::atomic::AtomicUsize;
         let ls_calls = Arc::new(AtomicUsize::new(0));
         let ls_seen = ls_calls.clone();
@@ -7134,6 +7143,7 @@ mod tests {
 
     #[tokio::test]
     async fn public_equity_registration_and_store_miss_accept_outside_targets() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
         let (root, service) = service("public-explicit");
         let state = Arc::new(offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1")));
         // Exercise unbounded public registration without starting a second worker.
