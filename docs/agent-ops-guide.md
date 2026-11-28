@@ -18,7 +18,7 @@ python3 scripts/codex_direct.py doctor
 |---|---|
 | `scripts/agent_ops.py` | 원문 추출·계획 해시·테스트 영수증·누적 상태·조건 판정·묶음 검수 발주/회수 |
 | `scripts/codex_direct.py` | 설치된 companion 직접 실행·실제 모델/cwd/sandbox 확인·발주 예약·중복 방지 |
-| `scripts/gemini_research.py` | Gemini argon(`gemini-4-argon-high`) 명시·셸 허용·전경 실행·결과/오류 영속 보관 |
+| `scripts/gemini_research.py` | Gemini Hydrogen(`gemini-4-hydrogen-high`) 명시·셸 허용·전경 실행·결과/오류 영속 보관 |
 | `docs/agent-ops-config.json` | 모델 매핑, 5개/800줄 초기 상한, 고위험 경로·줄 수 제외 목록 |
 
 프로그램은 원문·해시·개수·검사 영수증·누적 상태를 기록한다. 정식 검수자가 전체 요구사항·소스·증거를 직접 대조한다. shell 문자열을 eval하지 않는다. 자동 Stop hook·daemon은 설치하지 않는다.
@@ -33,7 +33,7 @@ python3 scripts/codex_direct.py doctor
 python3 scripts/gemini_research.py --prompt-file "$PROMPT_FILE" --task-id "$TASK_ID"
 ```
 
-이 보조 실행기는 `gemini-4-argon-high`만 호출한다. 실제 한도 초과가 확인되면 `gemini-3.8-flash-high`는 런북 §0 표의 Gemini 값(model 만 교체) 또는 §3 의 직접 `agy` 호출로 다시 부른다. 자동 전환 기능은 없다.
+이 보조 실행기는 `gemini-4-hydrogen-high`만 호출한다. 실제 한도 초과가 확인되면 `gemini-3.8-flash-high`는 런북 §0 표의 Gemini 값(model 만 교체) 또는 §3 의 직접 `agy` 호출로 다시 부른다. 자동 전환 기능은 없다.
 
 입력 JSON은 기존 gitignored `docs/jobs/todo`에 둔다. `approved_plan`은 승인 원문의 정확한 범위·파일 해시다. `requirements`에는 원문에서 도출된 완료 기준과 실제 파일 범위를 넣는다. 구현자의 ‘완료했다’ 보고만 증거로 쓰지 않는다. 정식 검수자가 요구사항 전체 포함 여부도 직접 확인한다. `area`는 같은 묶음에서 유지하는 기능 식별값이며 모델/폴더 이름이 아니다.
 
@@ -81,15 +81,15 @@ python3 scripts/codex_direct.py result "$JOB"
 python3 scripts/agent_ops.py finish-review --batch "$BATCH" --job "$JOB"
 ```
 
-정식 결과 JSON은 자동 생성한 프롬프트에 지정된 경로에 정식 검수자(Reviewer)가 쓴다. 대체 경로 도구(`dispatch-review`·`check --dispatch`·`codex_direct.py`의 review 역할)도 `docs/agent-ops-config.json`의 `review_assignment`로 배정한다. 정식 검수 기본은 Sol(`gpt-6.1-sol`), 작업 JSON의 `implemented_by`가 Sol(`gpt-6.1-sol`)이면 Sonnet(`claude-sonnet`), Sonnet·Opus(`claude-sonnet`·`claude-opus-5-5`)이면 Sol이다. 구현자 표기는 설정의 설명 접미사도 허용한다. 구현자와 검수자가 같은 모델이면 거부하고, 서로 다른 검수 배정이 필요한 혼합 묶음은 분리하도록 오류를 낸다. 이 저장소에는 Claude 비대화형 실행기가 없어 Sonnet 경로는 발주 예약 전에 `Paseo Sonnet 검수 필요` 오류(exit 2)로 멈춘다. 그때는 런북 §0 표의 Sonnet 값으로 검수 에이전트를 띄운다.
+정식 결과 JSON은 자동 생성한 프롬프트에 지정된 경로에 정식 검수자(Reviewer)가 쓴다. 대체 경로 도구(`dispatch-review`·`check --dispatch`·`codex_direct.py`의 review 역할)도 `docs/agent-ops-config.json`의 `review_assignment`로 배정한다. 정식 검수 기본은 Sol(`gpt-6.2-sol`), 작업 JSON의 `implemented_by`가 Sol(`gpt-6.2-sol`)이면 Sonnet(`claude-sonnet`), Sonnet·Opus(`claude-sonnet`·`claude-opus-5-5`)이면 Sol이다. 구현자 표기는 설정의 설명 접미사도 허용한다. 구현자와 검수자가 같은 모델이면 거부하고, 서로 다른 검수 배정이 필요한 혼합 묶음은 분리하도록 오류를 낸다. 이 저장소에는 Claude 비대화형 실행기가 없어 Sonnet 경로는 발주 예약 전에 `Paseo Sonnet 검수 필요` 오류(exit 2)로 멈춘다. 그때는 런북 §0 표의 Sonnet 값으로 검수 에이전트를 띄운다. **주의(2026-11-28)**: 이 대체 경로의 검수자 자동 선택(Sol·Sonnet 교차, 같은 차단 3회 시 Astra)은 2026-11-28 이전 배정 그대로다. 지금 정책은 지시한 부총괄 Neon 이 검수하는 것이므로(PROJECT_RULES.md 「에이전트 배정·검수」), 이 선택 결과를 정책으로 읽지 않는다 — Paseo 를 쓸 수 없을 때만 쓰는 보조 수단이다.
 
-`--review-kind plan`은 Astra(`gpt-6-astra`)를 선택한다. `--same-blocker-fixes 3` 이상도 Astra를 선택한다(기본 0). 이 값은 같은 차단 쟁점이 수정 뒤에도 남은 회차이며, 일반 구현 실패·검수 총횟수가 아니다. 호출자가 근거를 확인해 명시한다. `check --dispatch`에도 두 옵션을 쓸 수 있다. 직접 companion 요청 JSON에서는 `review_kind`(`plan`/`result`, 기본 `result`)·`same_blocker_fixes`·`implemented_by`(모델 문자열 또는 배열)를 쓴다. `request_mode=plan-only`만으로 계획 검토를 추정하지 않는다. 계획만 작업은 구현 기록용 `check`를 거치지 않고 승인된 계획 검토 요청으로 직접 발주한다. 선택 모델·배정 입력은 검수 기록과 입력 패킷·요청에 남고 프롬프트에도 실제 역할을 적는다. 필수 필드·후보·검수 키·근거·차단·필수 누락을 확인하고, 검수 중 원본 소스/HEAD가 달라졌으면 통과를 적용하지 않는다. `finish-review`는 해당 묶음의 기술 검수 상태만 갱신하며 **Claude 최종 승인·배포 권한을 생성하지 않는다.**
+`--review-kind plan`은 Astra(`gpt-6.2-astra`)를 선택한다. `--same-blocker-fixes 3` 이상도 Astra를 선택한다(기본 0). 이 값은 같은 차단 쟁점이 수정 뒤에도 남은 회차이며, 일반 구현 실패·검수 총횟수가 아니다. 호출자가 근거를 확인해 명시한다. `check --dispatch`에도 두 옵션을 쓸 수 있다. 직접 companion 요청 JSON에서는 `review_kind`(`plan`/`result`, 기본 `result`)·`same_blocker_fixes`·`implemented_by`(모델 문자열 또는 배열)를 쓴다. `request_mode=plan-only`만으로 계획 검토를 추정하지 않는다. 계획만 작업은 구현 기록용 `check`를 거치지 않고 승인된 계획 검토 요청으로 직접 발주한다. 선택 모델·배정 입력은 검수 기록과 입력 패킷·요청에 남고 프롬프트에도 실제 역할을 적는다. 필수 필드·후보·검수 키·근거·차단·필수 누락을 확인하고, 검수 중 원본 소스/HEAD가 달라졌으면 통과를 적용하지 않는다. `finish-review`는 해당 묶음의 기술 검수 상태만 갱신하며 **Claude 최종 승인·배포 권한을 생성하지 않는다.**
 
 A+B 검수 중 C가 추가되면 A+B만 통과로 기록하고 C는 남긴다. 동일 소스·요구사항·묶음은 중복 발주하지 않는다. 발주 응답 유실·예약 중단·취소 실패는 자동 만료/재실행하지 않으며 native 상태·실제 프로세스·기존 diff를 먼저 대조한다. 제출 후 복구에는 원장을 백업하고 확인한 기존 잡을 연결하거나, 실제 미발주/종료가 확인된 예약만 정정한다. 미확정 예약을 지워 무조건 새 잡을 띄우는 명령은 제공하지 않는다.
 
 ## 5. 일반 Codex 구현·순수 조사 호출
 
-`docs/agent-ops-examples/dispatch.example.json`의 필드를 실제 승인 작업으로 채운다. 역할과 실행 유형을 따로 지정한다. `implementation`은 구현 허가·linked worktree, `verification`은 격리 검수 worktree가 필요하다. `research` 역할의 Terra는 `fallback_reason=gemini_quota_exceeded`(argon·3.8 Flash 모두 한도 초과)와 실제 실패 증거 참조가 있어야 한다.
+`docs/agent-ops-examples/dispatch.example.json`의 필드를 실제 승인 작업으로 채운다. 역할과 실행 유형을 따로 지정한다. `implementation`은 구현 허가·linked worktree, `verification`은 격리 검수 worktree가 필요하다. `research` 역할의 Terra는 `fallback_reason=gemini_quota_exceeded`(Hydrogen·3.8 Flash 모두 한도 초과)와 실제 실패 증거 참조가 있어야 한다.
 
 ```bash
 python3 scripts/codex_direct.py --repo "$WORKTREE" dispatch --request "$REQUEST_JSON"
