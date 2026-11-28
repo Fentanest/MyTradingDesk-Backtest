@@ -425,36 +425,8 @@ async fn engine_main() -> i32 {
             );
         }
     }
-    // Investor-flow 백필도 동일하게 자동 재개: 컨테이너가 run 도중 죽으면 on-disk
-    // 체크포인트가 running=true 로 남는다. 정상 종료는 running=false 를 다시 쓰므로
-    // 완료된 run 이 재시작되는 일은 없다 (candle checkpoint resume 미러).
-    let inv_checkpoint = investor_flow_store::current_progress(&state.data_root);
-    if root_admitted && inv_checkpoint.running {
-        let venues = if inv_checkpoint.venues.is_empty() {
-            candle_store::parse_venues("krx")
-        } else {
-            inv_checkpoint.venues.clone()
-        };
-        let throttle_ms = if inv_checkpoint.throttle_ms == 0 {
-            200
-        } else {
-            inv_checkpoint.throttle_ms
-        };
-        let depth_days = if inv_checkpoint.depth_days <= 0 {
-            investor_flow_store::default_backfill_days()
-        } else {
-            inv_checkpoint.depth_days
-        };
-        if investor_flow_store::spawn_investor_backfill(
-            state.clone(),
-            venues.clone(),
-            throttle_ms,
-            depth_days,
-        ) {
-            info!(
-                "investor backfill: resuming interrupted run from checkpoint (venues={venues:?}, throttle_ms={throttle_ms}, depth_days={depth_days})"
-            );
-        }
+    if root_admitted {
+        investor_flow_store::resume_investor_backfill(state.clone());
     }
 
     let cors = CorsLayer::new()

@@ -11,7 +11,7 @@ use chrono::{Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::backfill_util::{timed_fetch, FETCH_TIMEOUT_RANGED};
-use crate::candle_store::{self, normalize_venue};
+use crate::candle_store::{self, collection_gate, normalize_venue};
 use crate::ls_rest::{InvestorBreakdown, InvestorFlowRow};
 use crate::state::EngineState;
 
@@ -319,13 +319,46 @@ fn parse_yyyymmdd_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s, "%Y%m%d").ok()
 }
 
+fn collection_paused(root: &str, automatic: bool) -> bool {
+    automatic && collection_gate::paused(root)
+}
+
+// A scheduled collector owns its writer through persistence, but a drain
+// should interrupt the idle throttle even if the configured delay is long.
+async fn wait_for_next_symbol(root: &str, automatic: bool, throttle_ms: u64) -> bool {
+    let delay = tokio::time::sleep(std::time::Duration::from_millis(throttle_ms.max(1)));
+    if !automatic {
+        delay.await;
+        return true;
+    }
+    let changed = collection_gate::changed(root);
+    tokio::pin!(delay);
+    loop {
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if collection_paused(root, automatic) {
+            return false;
+        }
+        tokio::select! {
+            _ = &mut delay => return true,
+            _ = &mut notified => {}
+        }
+    }
+}
+
 /// KIS pages retain their original fields; gateway enforces the shared key budget.
+/// False means collection paused before the symbol could be completed.
 async fn backfill_symbol(
     state: &EngineState,
     venue: &str,
     code: &str,
     depth_days: i64,
-) -> Result<usize> {
+    automatic: bool,
+) -> Result<bool> {
+    if collection_paused(&state.data_root, automatic) {
+        return Ok(false);
+    }
     let today = crate::util::today_kst_date();
     // Persist the transition even when the first response has no eligible closed day.
     append_kis(&state.data_root, venue, code, today, &[]).await?;
@@ -338,7 +371,7 @@ async fn backfill_symbol(
         .pred_opt()
         .ok_or_else(|| anyhow::anyhow!("invalid today"))?;
     if cursor < floor {
-        return Ok(series.rows.len());
+        return Ok(true);
     }
     let market = match normalize_venue(venue) {
         "nxt" => "NX",
@@ -348,6 +381,9 @@ async fn backfill_symbol(
     let mut cont = "";
     let mut oldest_seen = today;
     for _ in 0..MAX_WINDOWS {
+        if collection_paused(&state.data_root, automatic) {
+            return Ok(false);
+        }
         let envelope: serde_json::Value =
             timed_fetch(FETCH_TIMEOUT_RANGED, "KIS FHPTJ04160001", async {
                 Ok(state
@@ -382,16 +418,16 @@ async fn backfill_symbol(
         let rows = payload["output2"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("KIS output2 missing"))?;
-        let count = append_kis(&state.data_root, venue, code, today, rows).await?;
+        append_kis(&state.data_root, venue, code, today, rows).await?;
         let earliest = rows
             .iter()
             .filter_map(|r| r["stck_bsop_date"].as_str().and_then(parse_yyyymmdd_date))
             .min();
         let Some(earliest) = earliest else {
-            return Ok(count);
+            return Ok(true);
         };
         if earliest <= floor || !matches!(envelope["tr_cont"].as_str(), Some("M" | "F")) {
-            return Ok(count);
+            return Ok(true);
         }
         anyhow::ensure!(
             earliest < oldest_seen,
@@ -408,7 +444,12 @@ async fn run_investor_backfill(
     venues: Vec<String>,
     throttle_ms: u64,
     depth_days: i64,
+    collector: Option<collection_gate::Writer>,
 ) {
+    let automatic = collector.is_some();
+    if collection_paused(&state.data_root, automatic) {
+        return;
+    }
     let symbols: Vec<_> = candle_store::load_symbols(&state.data_root)
         .into_iter()
         .filter(|symbol| !candle_store::is_ingestion_excluded(&symbol.code))
@@ -435,10 +476,11 @@ async fn run_investor_backfill(
             progress.updated_at = Utc::now().to_rfc3339();
             save_progress(&state.data_root, &progress);
 
-            match backfill_symbol(&state, venue, &symbol.code, depth_days).await {
-                Ok(_) => {
+            match backfill_symbol(&state, venue, &symbol.code, depth_days, automatic).await {
+                Ok(true) => {
                     progress.completed.insert(key);
                 }
+                Ok(false) => return,
                 Err(err) => {
                     tracing::debug!(
                         "investor backfill failed for {venue}/{}: {err}",
@@ -449,7 +491,9 @@ async fn run_investor_backfill(
             }
             progress.done = progress.completed.len();
             save_progress(&state.data_root, &progress);
-            tokio::time::sleep(std::time::Duration::from_millis(throttle_ms.max(1))).await;
+            if !wait_for_next_symbol(&state.data_root, automatic, throttle_ms).await {
+                return;
+            }
         }
     }
 
@@ -471,8 +515,42 @@ pub fn spawn_investor_backfill(
     crate::backfill_util::test_record_worker_start(&state.data_root, "investor_backfill");
     crate::backfill_util::spawn_exclusive(
         &RUNNING,
-        run_investor_backfill(state, venues, throttle_ms, depth_days),
+        run_investor_backfill(state, venues, throttle_ms, depth_days, None),
     )
+}
+
+/// At startup only, resume a previously interrupted checkpoint if collection is open.
+pub(crate) fn resume_investor_backfill(state: Arc<EngineState>) {
+    let checkpoint = current_progress(&state.data_root);
+    if !checkpoint.running {
+        return;
+    }
+    let Ok(collector) = collection_gate::collector(&state.data_root) else {
+        return;
+    };
+    let venues = if checkpoint.venues.is_empty() {
+        candle_store::parse_venues("krx")
+    } else {
+        checkpoint.venues
+    };
+    let throttle_ms = if checkpoint.throttle_ms == 0 {
+        200
+    } else {
+        checkpoint.throttle_ms
+    };
+    let depth_days = if checkpoint.depth_days <= 0 {
+        default_backfill_days()
+    } else {
+        checkpoint.depth_days
+    };
+    if crate::backfill_util::spawn_exclusive(
+        &RUNNING,
+        run_investor_backfill(state, venues.clone(), throttle_ms, depth_days, Some(collector)),
+    ) {
+        tracing::info!(
+            "investor backfill: resuming interrupted run from checkpoint (venues={venues:?}, throttle_ms={throttle_ms}, depth_days={depth_days})"
+        );
+    }
 }
 
 async fn run_investor_update(
@@ -480,20 +558,26 @@ async fn run_investor_update(
     venues: Vec<String>,
     throttle_ms: u64,
     days: i64,
+    collector: Option<collection_gate::Writer>,
 ) {
+    let automatic = collector.is_some();
     let symbols: Vec<_> = candle_store::load_symbols(&state.data_root)
         .into_iter()
         .filter(|s| !candle_store::is_ingestion_excluded(&s.code))
         .collect();
     for venue in &venues {
         for symbol in &symbols {
-            if let Err(err) = backfill_symbol(&state, venue, &symbol.code, days).await {
-                tracing::warn!(
+            match backfill_symbol(&state, venue, &symbol.code, days, automatic).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(err) => tracing::warn!(
                     "KIS investor update failed for {venue}/{}: {err}",
                     symbol.code
-                );
+                ),
             }
-            tokio::time::sleep(std::time::Duration::from_millis(throttle_ms.max(1))).await;
+            if !wait_for_next_symbol(&state.data_root, automatic, throttle_ms).await {
+                return;
+            }
         }
     }
 }
@@ -510,8 +594,36 @@ pub fn spawn_investor_update(
     crate::backfill_util::test_record_worker_start(&state.data_root, "investor_update");
     crate::backfill_util::spawn_exclusive(
         &RUNNING,
-        run_investor_update(state, venues, throttle_ms, days),
+        run_investor_update(state, venues, throttle_ms, days, None),
     )
+}
+
+fn try_spawn_daily_update(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    throttle_ms: u64,
+    days: i64,
+) -> Result<bool> {
+    let collector = collection_gate::collector(&state.data_root)?;
+    Ok(crate::backfill_util::spawn_exclusive(
+        &RUNNING,
+        run_investor_update(state, venues, throttle_ms, days, Some(collector)),
+    ))
+}
+
+async fn run_daily_update(state: &Arc<EngineState>, venues: &[String], throttle_ms: u64, days: i64) {
+    // Retry RUNNING contention for up to 12 hours. Closed collection admission
+    // ends this scheduled occurrence; the outer loop waits for the next time.
+    for attempt in 1..=72 {
+        if !matches!(
+            try_spawn_daily_update(state.clone(), venues.to_vec(), throttle_ms, days),
+            Ok(false)
+        ) || attempt == 72
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+    }
 }
 
 /// "HH:MM"(KST) 파싱 — 기본 16:40 (KRX 15:30 마감 + 수급 확정 이후).
@@ -556,16 +668,7 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(crate::util::wait_until_next_kst_hhmm(hh, mm)).await;
-            // 백필이 락을 쥐고 있으면 10분 간격 최대 12시간 재시도(candle 패턴) —
-            // 조용히 하루를 건너뛰지 않는다.
-            let mut attempts: u32 = 0;
-            while !spawn_investor_update(state.clone(), venues.clone(), throttle_ms, days) {
-                attempts += 1;
-                if attempts >= 72 {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
-            }
+            run_daily_update(&state, &venues, throttle_ms, days).await;
         }
     });
 }
@@ -573,6 +676,186 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // These tests exercise the real process-wide RUNNING lock.
+    static AUTO_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct AutoFixture {
+        state: Arc<EngineState>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        first_request: Arc<tokio::sync::Notify>,
+        release_response: Arc<tokio::sync::Notify>,
+        first_date: String,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl AutoFixture {
+        async fn new(hold_first: bool) -> Self {
+            let dir = std::env::temp_dir().join(format!("ifs-auto-{}", crate::candle_wal::tx_id()));
+            let root = dir.to_str().unwrap();
+            let master = dir.join("shared/catalog/kr/symbols.json");
+            std::fs::create_dir_all(master.parent().unwrap()).unwrap();
+            std::fs::write(
+                master,
+                r#"[{"code":"005930","name":"fixture","market":"KOSPI"}]"#,
+            )
+            .unwrap();
+            let today = crate::util::today_kst_date();
+            append_kis(root, "krx", "005930", today - Duration::days(3), &[])
+                .await
+                .unwrap();
+            let first_date = yyyymmdd(today - Duration::days(1));
+            let second_date = yyyymmdd(today - Duration::days(2));
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let first_request = Arc::new(tokio::sync::Notify::new());
+            let release_response = Arc::new(tokio::sync::Notify::new());
+            let app = axum::Router::new().route(
+                "/internal/candle-ingestion/investor-flow/005930",
+                axum::routing::get({
+                    let (calls, first_request, release_response, first_date) = (
+                        calls.clone(),
+                        first_request.clone(),
+                        release_response.clone(),
+                        first_date.clone(),
+                    );
+                    move |axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
+                        let (calls, first_request, release_response, first_date, second_date) = (
+                            calls.clone(),
+                            first_request.clone(),
+                            release_response.clone(),
+                            first_date.clone(),
+                            second_date.clone(),
+                        );
+                        async move {
+                            let n = calls.fetch_add(1, Ordering::SeqCst);
+                            if hold_first && n == 0 {
+                                first_request.notify_one();
+                                release_response.notified().await;
+                            }
+                            let continuation = query["cont"] == "N";
+                            let raw = serde_json::json!({
+                                "rt_cd":"0",
+                                "output2":[{"stck_bsop_date":if continuation { second_date } else { first_date }}],
+                            })
+                            .to_string();
+                            axum::Json(serde_json::json!({
+                                "response_sha256":crate::candle_csv::sha(raw.as_bytes()),
+                                "raw_response":raw,
+                                "tr_cont":if continuation { "" } else { "M" },
+                            }))
+                        }
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gateway_internal_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let state = Arc::new(EngineState {
+                candles: crate::candle::CandleStore::new(),
+                historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+                http: reqwest::Client::builder().no_proxy().build().unwrap(),
+                ls_auth: None,
+                candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root).unwrap()),
+                data_root: root.to_owned(),
+                gateway_internal_url,
+                backtest_jobs: crate::backtester::JobStore::new(),
+            });
+            Self { state, calls, first_request, release_response, first_date, server }
+        }
+
+        fn root(&self) -> &str {
+            &self.state.data_root
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        async fn scheduled_tick(&self) {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                run_daily_update(&self.state, &["krx".into()], 1, 3),
+            )
+            .await
+            .expect("the scheduled occurrence must either launch or stop without retrying");
+        }
+
+        async fn wait_for_worker(&self) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while is_running() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the investor worker must finish");
+        }
+    }
+
+    impl Drop for AutoFixture {
+        fn drop(&mut self) {
+            self.server.abort();
+            let _ = std::fs::remove_dir_all(self.root());
+        }
+    }
+
+    #[tokio::test]
+    async fn investor_gate_daily_tick_paused_sends_zero() {
+        let _serial = AUTO_TEST.lock().await;
+        let fixture = AutoFixture::new(false).await;
+        assert_eq!(collection_gate::control(fixture.root(), "drain").unwrap()["drained"], true);
+        fixture.scheduled_tick().await;
+        fixture.wait_for_worker().await;
+        assert_eq!(fixture.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn investor_gate_drain_saves_current_response_and_blocks_continuation() {
+        let _serial = AUTO_TEST.lock().await;
+        let fixture = AutoFixture::new(true).await;
+        fixture.scheduled_tick().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), fixture.first_request.notified())
+            .await
+            .expect("the fake gateway must receive the first request");
+        let draining = collection_gate::control(fixture.root(), "drain").unwrap();
+        fixture.release_response.notify_one();
+        fixture.wait_for_worker().await;
+
+        let stored = read_kis(fixture.root(), "krx", "005930").unwrap().unwrap();
+        assert!(stored.rows.contains_key(&fixture.first_date));
+        assert_eq!(fixture.calls(), 1, "a continuation is a new request");
+        assert_eq!(draining["drained"], false);
+        assert_eq!(draining["writers"], 1);
+        assert_eq!(collection_gate::control(fixture.root(), "status").unwrap()["drained"], true);
+    }
+
+    #[tokio::test]
+    async fn investor_gate_next_daily_tick_after_resume_updates_normally() {
+        let _serial = AUTO_TEST.lock().await;
+        let fixture = AutoFixture::new(false).await;
+        collection_gate::control(fixture.root(), "drain").unwrap();
+        collection_gate::control(fixture.root(), "resume").unwrap();
+        fixture.scheduled_tick().await;
+        fixture.wait_for_worker().await;
+
+        let stored = read_kis(fixture.root(), "krx", "005930").unwrap().unwrap();
+        assert_eq!(fixture.calls(), 2);
+        assert_eq!(stored.rows.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn investor_gate_startup_paused_sends_zero_and_preserves_checkpoint() {
+        let _serial = AUTO_TEST.lock().await;
+        let fixture = AutoFixture::new(false).await;
+        let checkpoint = r#"{"running":true,"total":1,"done":0,"errors":0,"current":"krx:005930","venues":["krx"],"throttle_ms":1,"depth_days":3,"started_at":"","updated_at":"","finished_at":null,"completed":[]}"#;
+        let path = progress_path(fixture.root());
+        crate::backfill_util::write_atomic(&path, checkpoint).unwrap();
+        collection_gate::control(fixture.root(), "drain").unwrap();
+        resume_investor_backfill(fixture.state.clone());
+        fixture.wait_for_worker().await;
+
+        assert_eq!(fixture.calls(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), checkpoint);
+    }
 
     async fn fixture_write(
         root: &str,
