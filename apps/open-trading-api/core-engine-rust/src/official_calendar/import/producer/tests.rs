@@ -72,5 +72,128 @@ async fn refresh_failure_without_ledger_then_publication_revocation_and_recovery
     assert!(diagnostics(&root,Utc::now())["last_error"].is_null());
     assert_eq!(diagnostics(&root,Utc::now())["last_attempt"]["ok"],true);
     println!("recovery diagnostics: {}",super::super::super::readiness(&root));
-    server.join().unwrap(); fs::remove_dir_all(root).unwrap();
+    server.join().unwrap(); fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_cancels_producer_download_and_interval() {
+    use std::time::Duration;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let tag = crate::candle_wal::tx_id();
+    let root = std::env::temp_dir().join(format!("calimp-stop-download-{tag}"));
+    let key = root.to_str().unwrap();
+    let task = tokio::spawn({
+        let base = base.clone();
+        let key = key.to_owned();
+        async move { run(key, &base).await }
+    });
+    let (connection, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await.unwrap().unwrap();
+    gate::begin_shutdown(key);
+    tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    assert!(!root.join(STORE).exists());
+    assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
+    drop(connection);
+
+    // An immediate HTTP failure completes the attempt and enters the wait.
+    let root = std::env::temp_dir().join(format!("calimp-stop-interval-{tag}"));
+    let key = root.to_str().unwrap();
+    let task = tokio::spawn({
+        let key = key.to_owned();
+        async move { run(key, &base).await }
+    });
+    let (mut connection, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await.unwrap().unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut request = [0; 1024];
+    assert!(connection.read(&mut request).await.unwrap() > 0);
+    connection.write_all(b"HTTP/1.1 503 Offline\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !root.join(STORE).join("state.json").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    assert!(!task.is_finished());
+    gate::begin_shutdown(key);
+    tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+struct PublicationPause {
+    root: std::path::PathBuf,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+static PUBLICATION_PAUSE: std::sync::Mutex<Option<PublicationPause>> =
+    std::sync::Mutex::new(None);
+
+pub(super) fn pause_before_ledger_publication(root: &Path) {
+    let pause = {
+        let mut pending = PUBLICATION_PAUSE.lock().unwrap();
+        pending.as_ref().is_some_and(|p| p.root == root).then(|| pending.take().unwrap())
+    };
+    if let Some(pause) = pause {
+        pause.entered.send(()).unwrap();
+        pause.release.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shutdown_drains_admitted_calendar_install_and_publishes_both_files() {
+    use std::time::Duration;
+
+    let root = std::env::temp_dir().join(format!("calimp-stop-install-{}", crate::candle_wal::tx_id()));
+    let fixture = json_file(calendar_contract::contract_dir()
+        .join("fixtures/market-calendar/import-reader-v1.json")).unwrap();
+    let original: Value = serde_json::from_str(text(&fixture["files"]["state.json"])).unwrap();
+    let prefix = format!("bundles/{}/", text(&original["current"]["bundle"]));
+    let raw = text(&fixture["files"][format!("{prefix}manifest.json")]).as_bytes().to_vec();
+    let manifest = manifest(&raw).unwrap();
+    let mut files: BTreeMap<String, Vec<u8>> = arr(&manifest["files"]).iter().map(|file| {
+        let path = text(&file["path"]);
+        (path.to_owned(), text(&fixture["files"][format!("{prefix}{path}")]).as_bytes().to_vec())
+    }).collect();
+    files.insert("manifest.json".into(), raw);
+    let app = axum::Router::new().route("/:name", axum::routing::get(
+        move |axum::extract::Path(name): axum::extract::Path<String>| {
+            let body = files.get(&name).cloned();
+            async move { body.ok_or(axum::http::StatusCode::NOT_FOUND) }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let key = root.to_str().unwrap();
+    let (entered, running) = tokio::sync::oneshot::channel();
+    let (release, go) = std::sync::mpsc::channel();
+    *PUBLICATION_PAUSE.lock().unwrap() = Some(PublicationPause {
+        root: root.clone(),
+        entered,
+        release: go,
+    });
+    let task = tokio::spawn({
+        let key = key.to_owned();
+        async move { run(key, &base).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), running).await.unwrap().unwrap();
+    gate::begin_shutdown(key);
+    let drain = gate::wait_for_writers_drained(key, Duration::from_secs(2));
+    tokio::pin!(drain);
+    assert!(tokio::time::timeout(Duration::from_millis(25), &mut drain).await.is_err());
+    let state = json_file(root.join(STORE).join("state.json")).unwrap();
+    assert_eq!(state["current"]["bundle"], original["current"]["bundle"]);
+    assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
+    release.send(()).unwrap();
+    drain.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    let ledger = ledger::read_market_calendar_inputs(key).unwrap();
+    assert_eq!(state["last_attempt"]["ok"], true);
+    assert!(!ledger.entries.is_empty());
+    assert!(Bundle::load(&root).is_ok());
+    server.abort();
+    fs::remove_dir_all(&root).unwrap();
 }

@@ -43,8 +43,10 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::info;
 
 // A 60 s docker stop grace was exhausted by the old unbounded runtime drop.
-// Bound both HTTP draining and blocking-task shutdown to 10 s each.
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+// Keep these sequential budgets within the Compose stop grace period.
+const HTTP_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+const WRITER_DRAIN_WAIT: Duration = Duration::from_secs(15);
+const RUNTIME_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 mod backfill_util;
 mod backtest_api;
@@ -182,7 +184,9 @@ fn main() {
     // Runtime shutdown requests cancellation of background async tasks. Blocking
     // workers get only this bounded opportunity to finish; they are not joined
     // indefinitely after a signal.
-    runtime.shutdown_timeout(SHUTDOWN_WAIT);
+    let started = std::time::Instant::now();
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_WAIT);
+    info!(elapsed_ms = started.elapsed().as_millis(), "core-engine runtime shutdown complete");
     if exit_code != 0 {
         std::process::exit(exit_code);
     }
@@ -265,6 +269,22 @@ async fn engine_main() -> i32 {
     phase.finish(true);
     // Daily timestamp normalization already runs on each read/merge. Scanning
     // all historical CSVs here adds no reader protection and delays readiness.
+    let data_root = state.data_root.clone();
+    let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(signal) => signal,
+        Err(error) => {
+            tracing::error!("core-engine SIGTERM registration failed: {error}");
+            candle_store::collection_gate::begin_shutdown(&data_root);
+            return finish_writers(&data_root, 1).await;
+        }
+    };
+    let shutdown_root = data_root.clone();
+    let stopping = tokio::spawn(async move {
+        termination_signal(sigterm).await;
+        let started = std::time::Instant::now();
+        candle_store::collection_gate::begin_shutdown(&shutdown_root);
+        started
+    });
     if ledger_writable {
         let phase = boot_recovery_metrics::Phase::start("ingestion_bootstrap_registration");
         candle_ingestion::bootstrap(state.clone());
@@ -601,7 +621,8 @@ async fn engine_main() -> i32 {
         Err(error) => {
             bind.finish(false);
             tracing::error!("core-engine listener bind failed on {addr}: {error}");
-            return 1;
+            candle_store::collection_gate::begin_shutdown(&data_root);
+            return finish_writers(&data_root, 1).await;
         }
     };
     bind.finish(true);
@@ -614,27 +635,36 @@ async fn engine_main() -> i32 {
     if root_admitted {
         tokio::task::spawn_blocking(move || data_integrity_ledger::bootstrap(state));
     }
-    let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(signal) => signal,
-        Err(error) => {
-            tracing::error!("core-engine SIGTERM registration failed: {error}");
-            return 1;
-        }
-    };
-    let outcome = serve_until_shutdown(listener, app, termination_signal(sigterm)).await;
+    let mut http_started = None;
+    let outcome = serve_until_shutdown(listener, app, async {
+        http_started = Some(stopping.await.expect("termination signal task"));
+    }).await;
     let exit_code = outcome.exit_code();
+    // Also stop admitted work if the listener fails independently of a signal.
+    candle_store::collection_gate::begin_shutdown(&data_root);
+    let elapsed_ms = http_started.map_or(0, |started| started.elapsed().as_millis());
     match outcome {
         ServeExit::Graceful => {
-            info!("core-engine HTTP connections drained after termination signal");
+            info!(elapsed_ms, "core-engine HTTP connections drained after termination signal");
         }
         ServeExit::Unexpected(result) => {
             tracing::error!(?result, "core-engine HTTP listener terminated unexpectedly");
         }
         ServeExit::DrainTimeout => {
-            tracing::error!("core-engine HTTP drain exceeded 10 s shutdown deadline");
+            tracing::error!(elapsed_ms, "core-engine HTTP drain exceeded shutdown deadline");
         }
     }
-    exit_code
+    finish_writers(&data_root, exit_code).await
+}
+
+async fn finish_writers(data_root: &str, exit_code: i32) -> i32 {
+    match candle_store::collection_gate::wait_for_writers_drained(data_root, WRITER_DRAIN_WAIT).await {
+        Ok(()) => exit_code,
+        Err(pending) => {
+            tracing::error!(?pending, "core-engine writer drain deadline exceeded");
+            1
+        }
+    }
 }
 
 enum ServeExit {
@@ -695,7 +725,7 @@ where
         result = &mut server => ServeExit::Unexpected(result),
         () = shutdown => {
             let _ = stop.send(());
-            match tokio::time::timeout(SHUTDOWN_WAIT, &mut server).await {
+            match tokio::time::timeout(HTTP_SHUTDOWN_WAIT, &mut server).await {
                 Ok(Ok(())) => ServeExit::Graceful,
                 Ok(Err(error)) => ServeExit::Unexpected(Err(error)),
                 Err(_) => ServeExit::DrainTimeout,
@@ -719,6 +749,101 @@ mod shutdown_tests {
         signal.send(()).unwrap();
         let outcome = finish_server(server, async move { received.await.unwrap() }, stop).await;
         assert_eq!(outcome.exit_code(), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_admitted_wal_and_leaves_no_durable_pause() {
+        use crate::candle_store::collection_gate as gate;
+        use crate::candle_wal as wal;
+        use crate::candle_ingestion::{EndProof, ProviderProof};
+
+        let (_fixture, owner, root) = series_ledger_store::test_empty_physical_store();
+        let path = PathBuf::from(&root).join("candle-store/krx/D/005930.csv");
+        let coordinate = wal::coordinate(&root, &path).unwrap();
+        let bar = crate::candle::Candle::new(1788220800, 100.0, 101.0, 99.0, 100.0, 5.0);
+        let raw = r#"{"rsp_cd":"00000","fixture":"local only"}"#;
+        let rows = candle_provenance::attribute_with(
+            &root, &coordinate, &[bar], "D", vec![ProviderProof {
+                provider: "ls".into(),
+                endpoint_tr: "t8451".into(),
+                request_date_start: "20260901".into(),
+                request_date_end: "20260901".into(),
+                request_hash: candle_csv::sha(b"shutdown test"),
+                raw_response: raw.into(),
+                response_hash: candle_csv::sha(raw.as_bytes()),
+                response_at: "2026-09-06T00:00:00Z".into(),
+                end_proof: Some(EndProof::TrContN),
+                ..Default::default()
+            }],
+        ).unwrap();
+        let writer = gate::writer(&root).unwrap();
+        let campaign = gate::us_campaign(&root, None).unwrap();
+        let (waiting, admitted) = tokio::sync::oneshot::channel();
+        let (release, go) = std::sync::mpsc::channel();
+        let task = tokio::task::spawn_blocking({
+            let root = root.clone();
+            let path = path.clone();
+            let owner = owner.clone();
+            move || {
+                let _writer = writer;
+                let permit = owner.try_new_write().unwrap();
+                let lock = backfill_util::file_lock(&path);
+                let _csv = lock.try_lock().unwrap();
+                waiting.send(()).unwrap();
+                go.recv_timeout(Duration::from_secs(5)).unwrap();
+                wal::commit_new(&permit, &root, &path, &rows).unwrap()
+            }
+        });
+        admitted.await.unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = async move {
+            stopped.await.unwrap();
+            Ok(())
+        };
+        let outcome = finish_server(server, async { gate::begin_shutdown(&root); }, stop).await;
+        assert_eq!(outcome.exit_code(), 0);
+        assert!(gate::collector(&root).is_err());
+        assert!(gate::writer(&root).is_err());
+        assert!(matches!(gate::maintenance(&root), Err(e) if e.is::<gate::ShuttingDown>()));
+        assert!(gate::us_campaign(&root, None).is_err());
+        assert!(gate::enter_named_writer(&root, "calendar_import").is_err());
+        assert!(gate::try_enter(&root, "D", 1, 1).is_none());
+
+        let drain = finish_writers(&root, outcome.exit_code());
+        tokio::pin!(drain);
+        assert!(tokio::time::timeout(Duration::from_millis(25), &mut drain).await.is_err());
+        assert!(!task.is_finished());
+        release.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), 1);
+        assert!(tokio::time::timeout(Duration::from_millis(25), &mut drain).await.is_err());
+        drop(campaign);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), drain).await.unwrap(), 0);
+
+        let canonical = candle_csv::read(&path).unwrap();
+        assert_eq!(canonical.len(), 1);
+        assert_eq!(canonical[0].candle, bar);
+        let (tx_id, _) = wal::test_committed_receipt(&root, &coordinate);
+        let receipt = wal::wal_path(&root, &coordinate)
+            .with_file_name(format!("{tx_id}.settled.json"));
+        let receipt = std::fs::read(receipt).unwrap();
+        let body: Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(body["rows_written"], 1);
+        let settlement = wal::normal_row_settlement(&root, &path, &canonical[0].proof_id).unwrap();
+        assert_eq!(settlement, Some((tx_id, Some(candle_csv::sha(&receipt)))));
+        assert_eq!(owner.recovery_status()["pending_count"], 0);
+        assert!(!gate::paused(&root));
+
+        let mut dirs = vec![PathBuf::from(&root)];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(entry.path());
+                } else {
+                    assert!(!entry.file_name().to_string_lossy().contains(".tmp"), "{:?}", entry.path());
+                }
+            }
+        }
     }
 
     #[tokio::test]

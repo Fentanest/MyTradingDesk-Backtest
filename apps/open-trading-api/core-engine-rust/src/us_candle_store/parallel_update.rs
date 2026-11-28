@@ -410,7 +410,7 @@ pub(super) async fn run<E: Executor>(
         if crate::candle_store::collection_gate::paused(root) {
             shared.lock().unwrap().stopped_because = "collectors_paused".into();
         }
-        let stopped = !shared.lock().unwrap().stopped_because.is_empty()
+        let stopped = shutdown_gate::is_shutting_down(root) || !shared.lock().unwrap().stopped_because.is_empty()
             || !policy.permits(std::time::Duration::ZERO);
         while !stopped
             && workers.len() < collection_gate::cap()
@@ -466,8 +466,11 @@ pub(super) async fn run<E: Executor>(
             };
             let waiter =
                 ticket.get_or_insert_with(|| collection_gate::Ticket::new(root, &leg.period));
-            let healthy = executor.healthy_keys(&leg.period).await;
-            if !policy.permits(std::time::Duration::ZERO) {
+            let healthy = tokio::select! {
+                _ = shutdown_gate::wait_for_shutdown(root) => break,
+                healthy = executor.healthy_keys(&leg.period) => healthy,
+            };
+            if shutdown_gate::is_shutting_down(root) || !policy.permits(std::time::Duration::ZERO) {
                 break;
             }
             let Some(slot) = waiter.enter(healthy) else {
@@ -550,6 +553,7 @@ pub(super) async fn run<E: Executor>(
                     }
                 }
             },
+            _ = shutdown_gate::wait_for_shutdown(root), if !stopped => {},
             _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
         }
     }

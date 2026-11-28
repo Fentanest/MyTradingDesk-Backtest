@@ -563,6 +563,15 @@ pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) {
         .iter()
         .any(|e| e.proof.kind == FROZEN)
         .then(|| load_frozen(root));
+    // Index the first row at each coordinate, matching the previous lookup.
+    let mut frozen_entries = BTreeMap::new();
+    if let Some(Ok(doc)) = &frozen {
+        for row in arr(&doc["entries"]) {
+            let p = &row["projection"];
+            frozen_entries.entry((text(&p["market"]), text(&p["venue"]), text(&p["date"])))
+                .or_insert(row);
+        }
+    }
     let now = Utc::now();
     let mut retained = BTreeMap::new();
     for e in l.entries.iter_mut().filter(|e| tagged(e)) {
@@ -582,15 +591,10 @@ pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) {
                         .context("frozen absent")?
                         .as_ref()
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    let r = arr(&doc["entries"])
-                        .iter()
-                        .find(|r| {
-                            r["projection"]["market"] == e.market
-                                && r["projection"]["venue"] == e.venue
-                                && r["projection"]["date"] == e.date
-                        })
+                    let r = frozen_entries
+                        .get(&(e.market.as_str(), e.venue.as_str(), e.date.as_str()))
                         .context("frozen date absent")?;
-                    make_entry(r.clone(), text(&doc["content_sha256"]))?
+                    make_entry((*r).clone(), text(&doc["content_sha256"]))?
                 }
                 _ => bail!("unknown import proof"),
             };

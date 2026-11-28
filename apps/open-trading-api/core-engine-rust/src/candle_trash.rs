@@ -342,7 +342,11 @@ pub(crate) fn maintain(
     root: &str,
     service: Option<&crate::candle_ingestion::CandleIngestionService>,
 ) -> Result<()> {
+    use crate::candle_store::collection_gate as gate;
     let _targets = targets::lock()?;
+    if gate::is_shutting_down(root) {
+        return Ok(());
+    }
     if !records(root)?
         .iter()
         .any(|r| r.state == "deleting" || r.state == "trashed" && Utc::now() >= r.expires_at)
@@ -354,6 +358,9 @@ pub(crate) fn maintain(
         .into_iter()
         .filter(|r| r.state == "deleting" || r.state == "trashed" && Utc::now() >= r.expires_at)
     {
+        if gate::is_shutting_down(root) {
+            break;
+        }
         if let Err(error) = retire_record(root, &mut r, service) {
             if !error.to_string().starts_with("retirement_") { return Err(error); }
         }
@@ -377,10 +384,11 @@ fn retire_record(root: &str, r: &mut Record, service: Option<&crate::candle_inge
     }))
 }
 pub(crate) fn spawn_maintenance(state: Arc<EngineState>) {
+    use crate::candle_store::collection_gate as gate;
     tokio::spawn(async move {
-        loop {
+        let root = state.data_root.clone();
+        while !gate::is_shutting_down(&root) {
             let state = state.clone();
-            let root = state.data_root.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 maintain(&state.data_root, Some(&state.candle_ingestion))
             })
@@ -389,7 +397,10 @@ pub(crate) fn spawn_maintenance(state: Arc<EngineState>) {
                 crate::candle_store::collection_gate::cancel_retirement_request(&root);
                 tracing::warn!("trash maintenance pending: {e:#}");
             }
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            tokio::select! {
+                _ = gate::wait_for_shutdown(&root) => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+            }
         }
     });
 }

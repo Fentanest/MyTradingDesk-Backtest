@@ -445,10 +445,17 @@ pub(crate) fn start_reseed(state: &Arc<crate::state::EngineState>, market: Marke
 
 /// 재기동·잠금 경합에도 재적재가 유실되지 않게 30초마다 남은 대상을 확인한다.
 pub(crate) fn spawn_reseed_tick(state: Arc<crate::state::EngineState>) {
+    use crate::candle_store::collection_gate as gate;
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            tokio::select! {
+                _ = gate::wait_for_shutdown(&state.data_root) => return,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+            }
             for market in [Market::Kr, Market::Us] {
+                if gate::is_shutting_down(&state.data_root) {
+                    return;
+                }
                 start_reseed(&state, market);
             }
         }

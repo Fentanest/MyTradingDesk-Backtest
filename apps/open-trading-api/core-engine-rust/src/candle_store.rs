@@ -265,6 +265,11 @@ pub(crate) async fn manual_retry_one(
         }
     }
     save_update_progress(&state.data_root, &progress)?;
+    if matches!(disposition, TaskDisposition::WindowDeferred)
+        && collection_gate::is_shutting_down(&state.data_root)
+    {
+        return Err(collection_gate::ShuttingDown.into());
+    }
     let coordinate = progress
         .coordinates
         .get(&native)
@@ -1763,7 +1768,7 @@ async fn run_backfill(
     'collect: for venue in &venues {
         for symbol in &symbols {
             for period in &periods {
-                if collection_gate::paused(&state.data_root) { break 'collect; }
+                if collection_gate::is_shutting_down(&state.data_root) || collection_gate::paused(&state.data_root) { break 'collect; }
                 let key = completed_key(venue, &symbol.code, period);
                 if progress.completed.contains(&key) {
                     continue;
@@ -1814,11 +1819,17 @@ async fn run_backfill(
                 }
                 progress.done = scoped_done(&progress.completed);
                 save_progress(&state.data_root, &progress);
-                tokio::time::sleep(std::time::Duration::from_millis(throttle_ms.max(1))).await;
+                tokio::select! {
+                    _ = collection_gate::wait_for_shutdown(&state.data_root) => break 'collect,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(throttle_ms.max(1))) => {}
+                }
             }
         }
     }
 
+    if collection_gate::is_shutting_down(&state.data_root) {
+        return;
+    }
     progress.running = false;
     progress.current = String::new();
     progress.finished_at = Some(Utc::now().to_rfc3339());
@@ -3795,8 +3806,10 @@ async fn honor_persisted_retry_wait(
         save_update_progress(data_root, progress)?;
         return Ok(false);
     }
-    tokio::time::sleep(remaining).await;
-    Ok(true)
+    Ok(tokio::select! {
+        _ = collection_gate::wait_for_shutdown(data_root) => false,
+        _ = tokio::time::sleep(remaining) => true,
+    })
 }
 
 /// The provider has not necessarily failed: only this coordinate's ledger
@@ -3886,6 +3899,9 @@ async fn run_one_update_task<E: UpdateExecutor>(
     } else {
         Some(lock.lock().await)
     };
+    if collection_gate::is_shutting_down(data_root) {
+        return Ok(TaskDisposition::WindowDeferred);
+    }
     if parallel_update::recover_committed(data_root, progress, task)? {
         return Ok(TaskDisposition::Settled);
     }
@@ -3902,6 +3918,9 @@ async fn run_one_update_task<E: UpdateExecutor>(
         match collection_gate::enter(state, &task.period, timing.window.map(|w| started + w)).await
         {
             Some(slot) => Some(slot),
+            None if collection_gate::is_shutting_down(data_root) => {
+                return Ok(TaskDisposition::WindowDeferred);
+            }
             None => {
                 progress.stopped_because = "collection_wait_window_exceeded".into();
                 progress.retry_pending = true;
@@ -4085,6 +4104,9 @@ async fn run_one_update_task<E: UpdateExecutor>(
         }
     }
     loop {
+        if collection_gate::is_shutting_down(data_root) {
+            return Ok(TaskDisposition::WindowDeferred);
+        }
         if attempts + progress.coordinates[&id].halt.attempts >= 3 {
             settle_task(
                 progress,
@@ -4290,7 +4312,10 @@ async fn run_one_update_task<E: UpdateExecutor>(
                         save_update_progress(data_root, progress)?;
                         return Ok(TaskDisposition::WindowDeferred);
                     }
-                    tokio::time::sleep(delay).await;
+                    tokio::select! {
+                        _ = collection_gate::wait_for_shutdown(data_root) => return Ok(TaskDisposition::WindowDeferred),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                     continue;
                 }
                 if error.kind == UpdateErrorKind::Transient {
@@ -4842,6 +4867,10 @@ async fn run_update_admitted<E: UpdateExecutor>(
         parallel_update::migrate(&mut progress, &tasks, start_index);
         save_update_progress(data_root, &progress)?;
         parallel_update::run(data_root, &mut progress, &tasks, executor, &timing, started).await?;
+        if collection_gate::is_shutting_down(data_root) {
+            save_update_progress(data_root, &progress)?;
+            return Ok(progress);
+        }
         if !progress.stopped_because.is_empty() {
             progress.running = false;
             progress.retry_pending = true;
@@ -4856,6 +4885,9 @@ async fn run_update_admitted<E: UpdateExecutor>(
         }
     } else {
         for (index, task) in tasks.iter().enumerate().skip(start_index) {
+            if collection_gate::is_shutting_down(data_root) {
+                break;
+            }
             if collection_gate::paused(data_root) {
                 progress.stopped_because = "collectors_paused".into();
                 progress.retry_pending = true;
@@ -4917,10 +4949,16 @@ async fn run_update_admitted<E: UpdateExecutor>(
                         return Ok(progress);
                     }
                     if !timing.throttle.is_zero() {
-                        tokio::time::sleep(timing.throttle).await;
+                        tokio::select! {
+                            _ = collection_gate::wait_for_shutdown(data_root) => break,
+                            _ = tokio::time::sleep(timing.throttle) => {}
+                        }
                     }
                 }
                 TaskDisposition::Breaker | TaskDisposition::WindowDeferred => {
+                    if collection_gate::is_shutting_down(data_root) {
+                        break;
+                    }
                     progress.running = false;
                     progress.execution_settled = false;
                     progress.coverage_complete = false;
@@ -4933,6 +4971,11 @@ async fn run_update_admitted<E: UpdateExecutor>(
                 }
             }
         }
+    }
+
+    if collection_gate::is_shutting_down(data_root) {
+        save_update_progress(data_root, &progress)?;
+        return Ok(progress);
     }
 
     if progress.stopped_because == "collectors_paused" {

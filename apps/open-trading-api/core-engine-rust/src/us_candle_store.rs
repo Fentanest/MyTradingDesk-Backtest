@@ -152,6 +152,7 @@
 #[path = "session_display_candle.rs"]
 pub mod session_display_candle;
 
+use crate::candle_store::collection_gate as shutdown_gate;
 #[path = "us_candle_store/collection_gate.rs"]
 mod collection_gate;
 #[path = "us_candle_update.rs"]
@@ -1328,7 +1329,10 @@ pub(crate) fn us_leg_removed(data_root: &str, symbol: &str) -> Option<String> {
 /// 미장 정기 갱신(일일·재시도·기간 완성·수동 재시도)이 돌면 시드·딥닝 백필은 **다음 레그
 /// 경계에서 양보**하고 갱신이 끝나면 같은 체크포인트로 이어 간다.
 async fn yield_to_regular_update(root: &str, what: &str) {
-    crate::backfill_util::yield_to_regular_update("us", root, what).await;
+    tokio::select! {
+        _ = shutdown_gate::wait_for_shutdown(root) => {},
+        _ = crate::backfill_util::yield_to_regular_update("us", root, what) => {}
+    }
 }
 
 fn regular_update_mark(root: &str) -> crate::backfill_util::RegularUpdateMark {
@@ -2986,6 +2990,7 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
     let mut removed_legs = 0usize;
     'outer: for sym in &symbols {
         for period in &periods {
+            if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
             // 분봉 레그는 좁힌 유니버스에서만 돈다. **`completed` 에 찍지 않고
             // 그냥 건너뛴다** — 페치 없이 완료로 기록하면 나중에 범위를 넓혀도
             // 그 키가 영구히 스킵된다(국장에서 "완료됐는데 얕음"으로 반복해서
@@ -3014,6 +3019,7 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
                 continue;
             }
             yield_to_regular_update(&state.data_root, "backfill").await;
+            if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
             if crate::candle_store::collection_gate::paused(&state.data_root) { progress.stopped_because="collectors_paused".into(); break 'outer; }
             // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지 않는다 —
             // 다시 추가하면 같은 키·재개 커서로 이어 받는다.
@@ -3201,6 +3207,11 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
                 last_checkpoint = tokio::time::Instant::now();
             }
         }
+    }
+    if shutdown_gate::is_shutting_down(&state.data_root) {
+        progress.budget_left = budget.remaining;
+        save_progress(&state.data_root, &progress);
+        return;
     }
     progress.running = false;
     progress.current = String::new();
@@ -3439,7 +3450,11 @@ async fn update_symbol_period(
         weekend_now,
         completion,
     } = request;
-    let _slot = collection_gate::enter(state, period).await?;
+    let _slot = tokio::select! {
+        biased;
+        _ = shutdown_gate::wait_for_shutdown(&state.data_root) => return Err(shutdown_gate::ShuttingDown.into()),
+        slot = collection_gate::enter(state, period) => slot?,
+    };
     crate::candle_provenance::scope(async {
         let edate = us_session::today_local_yyyymmdd();
         if let Some(ncnt) = crate::candle_store::minute_ncnt(period) {
@@ -4844,7 +4859,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
     save_update_state(&state.data_root, &st);
     let mut budget = RunBudget::new(max_calls);
     for retry in due {
-        if budget.exhausted() || crate::candle_store::collection_gate::paused(&state.data_root) {
+        if budget.exhausted() || shutdown_gate::is_shutting_down(&state.data_root) || shutdown_gate::paused(&state.data_root) {
             break;
         }
         // 레그 직전 판정(§3.3): 수집 대상에서 빠진 종목의 D 재시도는 부르지 않고 지운다.
@@ -5098,6 +5113,11 @@ pub(crate) async fn manual_retry_one_at(
         true,
     ))
     .await;
+    if matches!(disposition, Ok(incremental::Disposition::Deferred))
+        && shutdown_gate::is_shutting_down(&state.data_root)
+    {
+        return Err(shutdown_gate::ShuttingDown.into());
+    }
     // Manual repair never advances next_leg/done/rotation cursor.
     let terminal_item = if st
         .inflight
@@ -5550,6 +5570,7 @@ async fn run_deepen(
             continue;
         };
         for sym in &symbols {
+            if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
             if budget.exhausted() {
                 tracing::info!(
                     "us candle deepen: runaway guard {max_calls}콜 도달(추정 전송 시간 {:.0}초) — checkpoint에서 이어받는다",
@@ -5570,6 +5591,7 @@ async fn run_deepen(
                 continue; // 시드 없음
             }
             yield_to_regular_update(&state.data_root, "deepen").await;
+            if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
             if crate::candle_store::collection_gate::paused(&state.data_root) { progress.stopped_because="collectors_paused".into(); break; }
             if us_leg_removed(&state.data_root, &sym.symbol).is_some() {
                 continue; // 레그 직전 판정(§3.3): 런 도중 빠진 종목
@@ -5658,6 +5680,11 @@ async fn run_deepen(
         }
     }
     progress.done = deepened;
+    if shutdown_gate::is_shutting_down(&state.data_root) {
+        progress.budget_left = budget.remaining;
+        save_progress(&state.data_root, &progress);
+        return;
+    }
     progress.running = false;
     progress.current = String::new();
     progress.budget_left = budget.remaining;

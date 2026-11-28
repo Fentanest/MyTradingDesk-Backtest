@@ -4,7 +4,7 @@ set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/../.." && pwd)
 tmp_root=$(mktemp -d)
-trap 'rm -rf "$tmp_root"' EXIT
+trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$tmp_root"' EXIT
 
 mkdir -p "$tmp_root/archive/raw" "$tmp_root/diagnostics"
 printf '%s' '{"expected_latest_trading_day":"20260901","source_url":"https://forbidden.invalid/?key=secret","raw_error":"secret"}' > "$tmp_root/archive/_archive.json"
@@ -53,4 +53,72 @@ assert not path.with_suffix(".json.tmp").exists()
 encoded = path.read_text(encoding="utf-8")
 for forbidden in ("source_url", "forbidden.invalid", "raw_error", "secret"):
     assert forbidden not in encoded
+PY
+
+python3 - "$repo_root" "$tmp_root" <<'PY'
+import json
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+repo, root = map(Path, sys.argv[1:])
+script = root / "nxt-archive-daily.py"
+shutil.copy2(repo / "scripts" / script.name, script)
+(root / "nxt-archive.py").write_text("""
+from pathlib import Path
+import os
+import signal
+import sys
+import time
+
+def stop(_signum, _frame):
+    Path("child-stopped").write_text("SIGTERM")
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, stop)
+Path("child-ready.tmp").write_text(str(os.getpid()))
+Path("child-ready.tmp").replace("child-ready")
+deadline = time.monotonic() + 7
+while time.monotonic() < deadline:
+    time.sleep(.05)
+sys.exit(90)
+""")
+(root / "nxt-roster-build.py").write_text("""
+from pathlib import Path
+Path("roster-ran").touch()
+""")
+status = root / "diagnostics/status.json"
+for mode, timeout in (("waiting", 2), ("running", 5)):
+    status.unlink(missing_ok=True)
+    cmd = [sys.executable, str(script), "--diagnostics-root", str(status.parent),
+           "--archive-root", str(root / "archive"), "--candle-root", str(root / "candles")]
+    if mode == "running":
+        cmd.append("--once")
+    with subprocess.Popen(cmd, cwd=root) as daemon:
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and daemon.poll() is None:
+                if status.exists() and json.loads(status.read_text())["status"] == mode:
+                    if mode == "waiting" or (root / "child-ready").exists():
+                        break
+                time.sleep(.01)
+            else:
+                raise AssertionError(f"NXT fixture did not enter {mode}")
+            start = time.monotonic()
+            daemon.send_signal(signal.SIGTERM)
+            assert daemon.wait(timeout=timeout) == 0
+            print(f"SIGTERM {mode} exit=0 elapsed={time.monotonic() - start:.3f}s")
+        finally:
+            if daemon.poll() is None:
+                daemon.kill()
+                daemon.wait(timeout=5)
+    assert json.loads(status.read_text())["status"] == mode
+    assert not list(root.rglob("*.tmp"))
+    if mode == "running":
+        assert (root / "child-stopped").read_text() == "SIGTERM"
+        assert not Path("/proc", (root / "child-ready").read_text()).exists()
+        assert not (root / "roster-ran").exists()
 PY

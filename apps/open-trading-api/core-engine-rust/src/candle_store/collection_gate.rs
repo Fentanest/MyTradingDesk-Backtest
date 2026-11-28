@@ -2,11 +2,14 @@
 //! process-wide per store and per TR; no worker owns a private copy of capacity.
 //! Zero health polls capabilities only (MK-1 execute can send after OAuth recovery).
 use super::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct Active {
+    shutting_down: bool,
+    shutdown: Arc<tokio::sync::Notify>,
+    named_ops: BTreeMap<&'static str, usize>,
     total: usize,
     writers: usize,
     collectors: usize,
@@ -18,6 +21,10 @@ struct Active {
     changed: Arc<tokio::sync::Notify>,
     trs: HashMap<&'static str, usize>,
 }
+#[derive(Debug, thiserror::Error)]
+#[error("core_engine_shutting_down")]
+pub(crate) struct ShuttingDown;
+
 static ACTIVE: LazyLock<Mutex<HashMap<String, Active>>> = LazyLock::new(Default::default);
 pub(super) fn cap() -> usize {
     std::env::var("CANDLE_UPDATE_MAX_INFLIGHT")
@@ -58,7 +65,7 @@ pub(crate) fn try_enter(root: &str, period: &str, healthy: usize, ceiling: usize
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
     let used = active.trs.get(tr).copied().unwrap_or(0);
-    if active.maintenance
+    if active.shutting_down || active.maintenance
         || !active.waiters.is_empty()
         || active.total >= healthy.min(ceiling)
         || used >= healthy.min(ceiling)
@@ -78,6 +85,124 @@ pub(crate) fn changed(root: &str) -> Arc<tokio::sync::Notify> {
         .changed
         .clone()
 }
+pub(crate) fn begin_shutdown(root: &str) {
+    let mut all = ACTIVE.lock().unwrap();
+    let active = all.entry(root_key(root)).or_default();
+    active.shutting_down = true;
+    active.shutdown.notify_waiters();
+    active.changed.notify_waiters();
+}
+
+pub(crate) fn is_shutting_down(root: &str) -> bool {
+    ACTIVE.lock().unwrap().get(&root_key(root)).is_some_and(|a| a.shutting_down)
+}
+
+pub(crate) fn shutdown_notified(root: &str) -> Arc<tokio::sync::Notify> {
+    ACTIVE.lock().unwrap().entry(root_key(root)).or_default().shutdown.clone()
+}
+
+pub(crate) async fn wait_for_shutdown(root: &str) {
+    let shutdown = shutdown_notified(root);
+    let notified = shutdown.notified();
+    if !is_shutting_down(root) {
+        notified.await;
+    }
+}
+
+pub(crate) struct NamedWriter {
+    root: String,
+    kind: &'static str,
+}
+
+pub(crate) fn enter_named_writer(root: &str, kind: &'static str) -> Result<NamedWriter> {
+    let root = root_key(root);
+    let mut all = ACTIVE.lock().unwrap();
+    let active = all.entry(root.clone()).or_default();
+    anyhow::ensure!(!active.shutting_down, ShuttingDown);
+    *active.named_ops.entry(kind).or_default() += 1;
+    Ok(NamedWriter { root, kind })
+}
+
+impl Drop for NamedWriter {
+    fn drop(&mut self) {
+        let mut all = ACTIVE.lock().unwrap();
+        let active = all.get_mut(&self.root).expect("admitted store");
+        let count = active.named_ops.get_mut(self.kind).expect("admitted operation");
+        *count -= 1;
+        if *count == 0 {
+            active.named_ops.remove(self.kind);
+        }
+        active.changed.notify_waiters();
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ShutdownPending {
+    writers: usize,
+    collectors: usize,
+    inflight: usize,
+    us_campaigns: usize,
+    maintenance: bool,
+    named_ops: BTreeMap<&'static str, usize>,
+}
+
+impl ShutdownPending {
+    fn drained(&self) -> bool {
+        self.writers == 0 && !self.maintenance && self.inflight == 0
+            && self.us_campaigns == 0 && self.named_ops.is_empty()
+    }
+
+    fn log(&self, phase: &str, started: Instant) {
+        tracing::info!(phase, elapsed_ms = started.elapsed().as_millis(),
+            writers = self.writers, collectors = self.collectors, inflight = self.inflight,
+            us_campaigns = self.us_campaigns, maintenance = self.maintenance,
+            named_ops = ?self.named_ops, "core-engine writer drain");
+    }
+}
+
+pub(crate) fn active_summary(root: &str) -> ShutdownPending {
+    ACTIVE.lock().unwrap().get(&root_key(root)).map_or_else(ShutdownPending::default, |a| {
+        ShutdownPending {
+            writers: a.writers,
+            collectors: a.collectors,
+            inflight: a.total,
+            us_campaigns: a.us_campaigns.len(),
+            maintenance: a.maintenance,
+            named_ops: a.named_ops.clone(),
+        }
+    })
+}
+
+pub(crate) async fn wait_for_writers_drained(
+    root: &str,
+    timeout: Duration,
+) -> std::result::Result<(), ShutdownPending> {
+    let started = Instant::now();
+    active_summary(root).log("start", started);
+    let changed = changed(root);
+    let finished = tokio::time::timeout(timeout, async {
+        loop {
+            let notified = changed.notified();
+            let pending = active_summary(root);
+            if pending.drained() {
+                return pending;
+            }
+            notified.await;
+        }
+    }).await;
+    match finished {
+        Ok(pending) => {
+            pending.log("complete", started);
+            Ok(())
+        }
+        Err(_) => {
+            let pending = active_summary(root);
+            pending.log("timeout", started);
+            Err(pending)
+        }
+    }
+}
+
 // Cancellation removes the ticket too, so a timed-out consumer cannot pin the
 // queue. Opportunistic campaign admissions yield to every already queued caller.
 pub(super) struct Waiter {
@@ -104,7 +229,7 @@ impl Waiter {
     pub(crate) fn try_enter(&self, healthy: usize, ceiling: usize) -> Option<Slot> {
         let mut all = ACTIVE.lock().unwrap();
         let active = all.get_mut(&self.root).expect("queued store");
-        if active.maintenance
+        if active.shutting_down || active.maintenance
             || active.waiters.front() != Some(&self.ticket)
             || active.total >= healthy.min(ceiling)
         {
@@ -139,7 +264,7 @@ pub(crate) async fn enter(
         let notified = waiter.changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if is_shutting_down(&state.data_root) || deadline.is_some_and(|d| Instant::now() >= d) {
             return None;
         }
         let healthy = cap(); // KIS pool enforces numbered-key capacity in gateway.
@@ -191,8 +316,10 @@ pub(crate) fn writer(root: &str) -> Result<Writer> {
     let root = root_key(root);
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
+    let inside_maintenance = MAINTENANCE_ROOT.try_with(|r| r == &root).unwrap_or(false);
+    anyhow::ensure!(!active.shutting_down || inside_maintenance, ShuttingDown);
     anyhow::ensure!(
-        (!active.maintenance && !active.retirement_pending) || MAINTENANCE_ROOT.try_with(|r| r == &root).unwrap_or(false),
+        (!active.maintenance && !active.retirement_pending) || inside_maintenance,
         "reimport_maintenance_busy"
     );
     active.writers += 1;
@@ -214,6 +341,7 @@ pub(crate) fn maintenance(root: &str) -> Result<Maintenance> {
     let root = root_key(root);
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
+    anyhow::ensure!(!active.shutting_down, ShuttingDown);
     anyhow::ensure!(
         !active.maintenance && active.writers == 0 && active.total == 0 && active.us_campaigns.is_empty(),
         "reimport_writer_busy"
@@ -254,6 +382,7 @@ pub(crate) fn collector(root: &str) -> Result<Writer> {
     let root = root_key(root);
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
+    anyhow::ensure!(!active.shutting_down, ShuttingDown);
     anyhow::ensure!(!paused(&root) && !active.maintenance && !active.retirement_pending, "collectors_paused_or_maintenance");
     active.writers += 1;
     active.collectors += 1;
@@ -263,6 +392,7 @@ pub(crate) fn control(root: &str, action: &str) -> Result<Value> {
     let root = root_key(root);
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
+    anyhow::ensure!(action == "status" || !active.shutting_down, ShuttingDown);
     match action {
         "drain" => {
             let path = pause_path(&root);
@@ -341,6 +471,7 @@ mod u10_tests {
 pub(crate) struct UsCampaign { root: String, id: u64 }
 pub(crate) fn us_campaign(root: &str, symbols: Option<std::collections::BTreeSet<String>>) -> Result<UsCampaign> {
     let root = root_key(root); let mut all = ACTIVE.lock().unwrap(); let a = all.entry(root.clone()).or_default();
+    anyhow::ensure!(!a.shutting_down, ShuttingDown);
     anyhow::ensure!(!a.maintenance && !a.retirement_pending && !paused(&root), "collectors_paused_or_maintenance");
     a.next_ticket += 1; let id = a.next_ticket; a.us_campaigns.insert(id, symbols); Ok(UsCampaign {root,id})
 }
@@ -349,9 +480,17 @@ impl UsCampaign {
         ACTIVE.lock().unwrap().get_mut(&self.root).unwrap().us_campaigns.insert(self.id, Some(symbols.collect()));
     }
 }
-impl Drop for UsCampaign { fn drop(&mut self) { ACTIVE.lock().unwrap().get_mut(&self.root).unwrap().us_campaigns.remove(&self.id); } }
+impl Drop for UsCampaign {
+    fn drop(&mut self) {
+        let mut all = ACTIVE.lock().unwrap();
+        let active = all.get_mut(&self.root).expect("admitted store");
+        active.us_campaigns.remove(&self.id);
+        active.changed.notify_waiters();
+    }
+}
 pub(crate) fn retirement_maintenance(root: &str, market: crate::collection_targets::Market, symbol: &str) -> Result<Maintenance> {
     let root = root_key(root); let mut all = ACTIVE.lock().unwrap(); let a = all.entry(root.clone()).or_default();
+    anyhow::ensure!(!a.shutting_down, ShuttingDown);
     anyhow::ensure!(!a.maintenance && a.collectors == 0, "retirement_writer_busy");
     anyhow::ensure!(market == crate::collection_targets::Market::Kr || a.us_campaigns.values().all(|s| s.as_ref().is_some_and(|s| !s.contains(symbol))), "retirement_frozen_plan_contains_symbol");
     // Reserve the next gap: physical transactions drain before the next tick.
@@ -379,6 +518,7 @@ pub(crate) fn audit_allowed(root: &str) -> bool {
 pub(crate) fn audit_writer(root: &str) -> Result<Writer> {
     let mut all = ACTIVE.try_lock().map_err(|_| anyhow::anyhow!("audit admission busy"))?;
     let active = all.entry(root.to_owned()).or_default();
+    anyhow::ensure!(!active.shutting_down, ShuttingDown);
     anyhow::ensure!(!active.maintenance && !active.retirement_pending, "audit maintenance busy");
     active.writers += 1;
     Ok(Writer { root: root.to_owned(), collector: false })

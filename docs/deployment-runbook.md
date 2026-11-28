@@ -37,7 +37,11 @@ bash scripts/deploy-compose.sh --verify
 `--build-only`는 **배포 승인 뒤 기본 실행 전에 반드시 먼저 실행해 exit 0 을 확인하는 빌드 게이트**다(2026-09-26 C-6 결정). 최종 소스 검사(`validate-all --full`)는 이미지를 빌드하지 않으므로 그 통과가 이미지 빌드를 보증하지 않는다. 검수한 이미지와 최종 실행 이미지의 일치는 확인한다.
 기본 실행은 coordinator를 먼저 교체하고 firewall identity가 healthy인 뒤 나머지를 교체한다. 이 순서를 손으로 나열한 `up -d --no-deps`로 대체하지 않는다. 앞 단계가 실패하면 로그를 보존하고 복구·재개할 단계와 이미 바뀐 상태를 확인한다. 전체 절차를 무조건 반복하지 않는다.
 
-현재 `--verify`는 전체 source 이미지·실행 컨테이너의 revision이 실행 디렉터리 HEAD와 같은지 확인한다. NXT 게이트·전체 readiness·운영 설정 무오염까지 증명하지 않는다. 부분 배포에는 그대로 적합하지 않을 수 있다. 승인된 부분 배포를 전량 배포로 조용히 넓히지 말고, 고정 지시서에 서비스별 이미지 식별·실행 revision·설정·readiness·NXT 검사로 된 대체 기준을 적는다. 전체 `--verify` 실패는 실패 그대로 기록한다.
+전체 `--verify`는 source 이미지와 실행 컨테이너의 revision을 실행 디렉터리 HEAD와 대조한다. 문서 커밋으로 HEAD가 승인 제품 판본보다 앞서거나 변경 서비스만 재빌드하는 승인된 부분 반영에서는 `bash scripts/deploy-compose.sh --verify --manifest <PATH>`로 승인된 기대값을 대조한다.
+
+Manifest는 JSON 최상위에 `schema_version: 1`과 `services` 객체를 둔다. `services`의 키는 `scripts/source-build-images.tsv`의 7개 서비스와 정확히 일치해야 한다. 각 값은 `revision`(로컬 Git에 존재하는 커밋의 소문자 40자리 SHA)과 `image_id`(`sha256:`에 소문자 64자리 hex가 붙은 이미지 ID)를 담는다. 서비스별 로컬 Compose 이미지 태그와 단일 running 컨테이너가 두 값에 모두 일치해야 통과한다.
+
+기대값은 승인된 빌드 및 보존 이미지 기록에서 가져온다. 누락, 추정, 실행 컨테이너에서의 역생성을 금지한다. 설정, readiness, NXT 게이트는 배포 지시서에 따라 별도로 확인한다.
 
 ## 게시 절차 — 이미지 태그·다중 아키텍처 (IMG-TAG)
 

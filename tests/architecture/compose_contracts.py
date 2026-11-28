@@ -156,14 +156,19 @@ def _deploy_fixture(tmp_path, *, fail_first=False, firewall_required=False):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "git").write_text(
-        '#!/bin/sh\ncase "$1" in rev-parse) echo fixture-revision;; cat-file) exit 0;; *) exit 90;; esac\n')
+        '#!/bin/sh\ncase "$1" in rev-parse) echo "${FIXTURE_HEAD:-fixture-revision}";; '
+        'cat-file) test "$3" != "${FIXTURE_UNKNOWN_COMMIT:-none}^{commit}";; *) exit 90;; esac\n')
     (bin_dir / "docker").write_text(f"#!{sys.executable}\n" + r'''
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
+verify = json.loads(Path("verify-runtime.json").read_text()) if Path("verify-runtime.json").exists() else {}
 if args[0] == "compose":
     if "config" in args:
-        print(Path("config.json").read_text())
+        config = json.loads(Path("config.json").read_text())
+        for service in config["services"].values():
+            service["build"]["args"]["VCS_REF"] = os.environ["IMAGE_REVISION"]
+        print(json.dumps(config))
     elif "up" in args:
         record = {"args": args, "fingerprints": [os.environ.get(name) for name in (
             "API_GATEWAY_SECRET_FILES_FINGERPRINT", "LS_COORDINATOR_SECRET_FILES_FINGERPRINT")]}
@@ -173,11 +178,22 @@ if args[0] == "compose":
             Path("fail-first").unlink()
             sys.exit(42)
     elif "ps" in args:
-        print(args[-1])
+        print(verify.get(args[-1], {}).get("container", args[-1]))
     elif "build" not in args:
         sys.exit(91)
 elif args[:2] == ["image", "inspect"]:
-    print("fixture-revision")
+    if verify:
+        service = args[-1].split("mytradingdesk-backtest-", 1)[1].split(":", 1)[0]
+        values = verify[service]
+        print(values["local_id"] + " " + values["local_revision"]
+              if "{{.Id}}" in args[3] else values["local_revision"])
+    else:
+        print("fixture-revision")
+elif args[0] == "inspect" and verify:
+    values = verify[args[-1]]
+    print(values["state"] + " " + values["running_id"] + " " + values["running_revision"]
+          if "{{.Image}}" in args[2] else values["state"]
+          if ".State.Status" in args[2] else values["running_revision"])
 elif args[0] == "inspect":
     if ".State.Health" in args[2]:
         Path("firewall-wait-called").touch()
@@ -242,6 +258,102 @@ def test_deploy_retries_with_same_fingerprints_after_partial_failure(tmp_path):
     assert len(calls) == 3
     assert all(call["fingerprints"] == expected for call in calls)
     assert "--wait" in calls[-1]["args"]
+
+
+def test_verify_manifest_checks_approved_images_independently_of_head(tmp_path):
+    _, env = _deploy_fixture(tmp_path)
+    services = list(_load_compose()["x-source-images"])
+    old, new, head = ("a" * 40, "b" * 40, "c" * 40)
+    env.update(FIXTURE_HEAD=head, FIXTURE_UNKNOWN_COMMIT="0" * 40)
+    approved = tmp_path / "approved.json"
+    observed = tmp_path / "verify-runtime.json"
+
+    def verify(*args, expected):
+        result = subprocess.run(
+            ["bash", "scripts/deploy-compose.sh", *args], cwd=tmp_path,
+            env=env, text=True, capture_output=True, check=False,
+        )
+        assert result.returncode == expected, (args, result.stdout, result.stderr)
+        return result.stdout
+
+    def inventory(rebuilt):
+        return {
+            service: {"revision": new if index < rebuilt else old,
+                      "image_id": f"sha256:{(index + (8 if index < rebuilt else 0)):064x}"}
+            for index, service in enumerate(services)
+        }
+
+    def manifest(records, version=1):
+        approved.write_text(json.dumps({"schema_version": version, "services": records}))
+
+    def runtime(records):
+        return {
+            service: {"local_revision": item["revision"], "running_revision": item["revision"],
+                      "local_id": item["image_id"], "running_id": item["image_id"],
+                      "state": "running"}
+            for service, item in records.items()
+        }
+
+    args = ("--verify", "--manifest", approved.name)
+    for rebuilt in (0, 5):
+        records = inventory(rebuilt)
+        manifest(records)
+        observed.write_text(json.dumps(runtime(records)))
+        assert "services=7 images=7 containers=7" in verify(*args, expected=0)
+        verify("--verify", expected=1)
+
+    service = services[0]
+    for key, value in (
+        ("local_id", "sha256:" + "f" * 64), ("running_id", "sha256:" + "f" * 64),
+        ("local_revision", head), ("running_revision", head), ("state", "exited"),
+        ("container", ""), ("container", "one\ntwo"),
+    ):
+        actual = runtime(records)
+        actual[service][key] = value
+        observed.write_text(json.dumps(actual))
+        verify(*args, expected=1)
+
+    observed.write_text(json.dumps(runtime(records)))
+    for invalid in (
+        {key: value for key, value in records.items() if key != service},
+        {**records, "unknown": records[service]},
+        {**records, service: {}},
+        {**records, service: {**records[service], "image_id": "sha256:invalid"}},
+        {**records, service: {**records[service], "revision": "A" * 40}},
+        {**records, service: {**records[service], "revision": "0" * 40}},
+        [],
+    ):
+        manifest(invalid)
+        verify(*args, expected=2)
+    manifest(records, version=2)
+    verify(*args, expected=2)
+    approved.write_text("{")
+    verify(*args, expected=2)
+    approved.unlink()
+    verify(*args, expected=2)
+    verify("--verify", "--manifest", ".", expected=2)
+    manifest(records)
+    verify("--check", "--manifest", approved.name, expected=2)
+    verify(*args, "--manifest", approved.name, expected=2)
+
+
+def test_shutdown_grace_covers_core_and_nxt():
+    services = _load_compose()["services"]
+    main = (ROOT / "apps/open-trading-api/core-engine-rust/src/main.rs").read_text()
+    budgets = {
+        phase: int(seconds) for phase, seconds in re.findall(
+            r"const (HTTP_SHUTDOWN_WAIT|WRITER_DRAIN_WAIT|RUNTIME_SHUTDOWN_WAIT): Duration = Duration::from_secs\((\d+)\);",
+            main,
+        )
+    }
+    assert budgets == {
+        "HTTP_SHUTDOWN_WAIT": 5, "WRITER_DRAIN_WAIT": 15, "RUNTIME_SHUTDOWN_WAIT": 5,
+    }
+    core_grace = services["core-engine"]["stop_grace_period"]
+    assert core_grace == "30s"
+    assert int(core_grace.removesuffix("s")) > sum(budgets.values())
+    assert services["nxt-archiver"]["init"] is True
+    assert services["nxt-archiver"]["stop_grace_period"] == "15s"
 
 
 def test_manual_image_build_path_always_passes_the_actual_revision():

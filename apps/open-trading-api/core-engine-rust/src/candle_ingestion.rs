@@ -3565,8 +3565,9 @@ fn integrity_recollection_retryable(request: &IngestionRequest) -> bool {
 }
 
 fn spawn_integrity_recollection_scheduler(state: Arc<EngineState>) {
+    use crate::candle_store::collection_gate as gate;
     tokio::spawn(async move {
-        loop {
+        while !gate::is_shutting_down(&state.data_root) {
             let scope = ControlScope {
                 request_source: Some("integrity_recollection".to_string()),
                 ..ControlScope::default()
@@ -3576,6 +3577,9 @@ fn spawn_integrity_recollection_scheduler(state: Arc<EngineState>) {
                 .iter()
                 .filter(|request| integrity_recollection_retryable(request))
             {
+                if gate::is_shutting_down(&state.data_root) {
+                    return;
+                }
                 let request_scope = ControlScope {
                     request_id: Some(request.request_id.clone()),
                     request_source: Some("integrity_recollection".to_string()),
@@ -3608,7 +3612,10 @@ fn spawn_integrity_recollection_scheduler(state: Arc<EngineState>) {
             {
                 spawn_worker(state.clone());
             }
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            tokio::select! {
+                _ = gate::wait_for_shutdown(&state.data_root) => break,
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            }
         }
     });
 }
@@ -3795,7 +3802,11 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
         tracing::info!("candle ingestion consumer auto-promotion disabled");
         return;
     }
+    use crate::candle_store::collection_gate as gate;
     tokio::spawn(async move {
+        if gate::is_shutting_down(&state.data_root) {
+            return;
+        }
         let marker_path =
             Path::new(&state.data_root).join("candle-ingestion/promotion-last-runs.json");
         let mut promoted_dates = std::fs::read_to_string(&marker_path)
@@ -3812,7 +3823,7 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
                 tracing::error!("candle ingestion promotion marker recovery failed: {error:#}");
             }
         }
-        loop {
+        while !gate::is_shutting_down(&state.data_root) {
             let now = Utc::now();
             schedule_calendar_evidence_index_series(&state, now);
             // Date advance is independent from the 16:20 close finalization.
@@ -3845,6 +3856,9 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
                 }
             }
             for schedule in PROMOTION_SCHEDULES {
+                if gate::is_shutting_down(&state.data_root) {
+                    return;
+                }
                 let (local_date, due) = promotion_local_stamp(schedule, now);
                 let marker_key = promotion_marker_key(schedule);
                 let already_promoted = if schedule.asset == "index_kr" {
@@ -3937,7 +3951,10 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
                     ),
                 }
             }
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            tokio::select! {
+                _ = gate::wait_for_shutdown(&state.data_root) => break,
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            }
         }
     });
 }
@@ -4022,6 +4039,10 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
 fn spawn_worker_for_requests_with_clock(
     state: Arc<EngineState>, clock: fn() -> chrono::DateTime<Utc>, manual: Option<Arc<BTreeSet<String>>>,
 ) {
+    use crate::candle_store::collection_gate as gate;
+    if gate::is_shutting_down(&state.data_root) {
+        return;
+    }
     if manual.is_none() && crate::candle_store::collection_gate::paused(&state.data_root) { return; }
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "ingestion_worker");
@@ -4048,7 +4069,10 @@ fn spawn_worker_for_requests_with_clock(
         if manual.is_some() {
             tokio::spawn(async move {
                 while WORKER_RUNNING.load(Ordering::Acquire) {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    tokio::select! {
+                        _ = gate::wait_for_shutdown(&state.data_root) => return,
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
                 }
                 spawn_worker_for_requests_with_clock(state, clock, manual);
             });
@@ -4078,7 +4102,7 @@ fn spawn_worker_for_requests_with_clock(
         let wall_cap = Duration::from_secs(
             env_usize("CANDLE_INGESTION_RUN_WALL_SECONDS", 1_800).clamp(60, 7_200) as u64,
         );
-        loop {
+        while !gate::is_shutting_down(&state.data_root) {
             if dispatched >= request_cap || started.elapsed() >= wall_cap {
                 tracing::info!(
                     "candle ingestion run cap reached: requests={dispatched}/{request_cap}, elapsed={:?}/{wall_cap:?}; durable wake continues queued work",
@@ -4177,6 +4201,10 @@ fn spawn_worker_for_requests_with_clock(
                     }
                 }
                 Err(error) => {
+                    if error.is::<gate::ShuttingDown>() {
+                        // The existing restart path recovers the running request.
+                        break;
+                    }
                     if error
                         .downcast_ref::<crate::series_ledger_store::StoreError>()
                         .is_some()
@@ -4204,12 +4232,17 @@ fn spawn_worker_for_requests_with_clock(
             }
         }
         let paused = crate::candle_store::collection_gate::paused(&state.data_root);
-        let continue_run = queued.iter().any(|request| {
+        let continue_run = !gate::is_shutting_down(&state.data_root) && queued.iter().any(|request| {
             request.state == RequestState::Queued
                 && request_supply_veto(&state.data_root, request).is_none()
                 && (!paused || manual.as_ref().is_some_and(|ids| ids.contains(&request.request_id)))
         });
-        if continue_run { tokio::time::sleep(Duration::from_secs(1)).await; }
+        if continue_run {
+            tokio::select! {
+                _ = gate::wait_for_shutdown(&state.data_root) => return,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
         drop(running_guard);
         if continue_run {
             spawn_worker_for_requests_with_clock(state, clock, manual);
@@ -4269,6 +4302,7 @@ async fn ingest_one_with_clock<C>(
 where
     C: Fn() -> chrono::DateTime<Utc> + Copy,
 {
+    use crate::candle_store::collection_gate as gate;
     anyhow::ensure!(
         request.key.asset != "index_kr" || request.source == provider_for(&request.key)?,
         "U16 legacy index request requires from-scratch restart"
@@ -4295,7 +4329,13 @@ where
                 )),
             )
             .await
-            .ok_or_else(|| anyhow!("collection_capacity_wait: collection window exceeded"))?,
+            .ok_or_else(|| {
+                if gate::is_shutting_down(&state.data_root) {
+                    gate::ShuttingDown.into()
+                } else {
+                    anyhow!("collection_capacity_wait: collection window exceeded")
+                }
+            })?,
         )
     } else {
         None
@@ -4372,6 +4412,7 @@ where
             request
         };
         let replaying_response=state.candle_ingestion.badrow_jobs().get(&request.request_id).is_some_and(|j|j.pending.is_some());
+        anyhow::ensure!(!gate::is_shutting_down(&state.data_root), gate::ShuttingDown);
         let fetched_outcome = match fetch_seed(state, fetch_request).await {
             Ok(outcome) => outcome,
             Err(mut error) => {

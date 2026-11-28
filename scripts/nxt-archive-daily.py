@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -68,12 +69,61 @@ def seconds_until_next_fire(now: datetime) -> float:
     return (fire - now).total_seconds()
 
 
+class _ShutdownRequested(Exception):
+    pass
+
+
+_stopping = False
+_child: subprocess.Popen | None = None
+
+
+def _request_shutdown(_signum, _frame) -> None:
+    global _stopping
+    _stopping = True
+    if _child is not None:
+        _child.terminate()
+
+
+def _check_shutdown() -> None:
+    if _stopping:
+        raise _ShutdownRequested
+
+
+def _interruptible_sleep(seconds: float) -> None:
+    deadline = time.monotonic() + seconds
+    while (remaining := deadline - time.monotonic()) > 0:
+        _check_shutdown()
+        time.sleep(min(0.25, remaining))
+    _check_shutdown()
+
+
 def run_step(cmd: list[str]) -> None:
+    global _child
+    _check_shutdown()
     log(f"실행: {' '.join(cmd)}")
-    res = subprocess.run(cmd, check=False)
+    with subprocess.Popen(cmd, start_new_session=True) as child:
+        _child = child
+        try:
+            while not _stopping:
+                try:
+                    child.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    continue
+                break
+            if _stopping:
+                # A signal can arrive before Popen has published the child.
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                raise _ShutdownRequested
+        finally:
+            _child = None
     # nxt-archive.py 는 부분 실패 시 exit 1 — 이미 받은 날짜는 남으므로 재시도 대상.
-    if res.returncode != 0:
-        raise RuntimeError(f"{cmd[1] if len(cmd) > 1 else cmd[0]} exit={res.returncode}")
+    if child.returncode != 0:
+        raise RuntimeError(f"{cmd[1] if len(cmd) > 1 else cmd[0]} exit={child.returncode}")
 
 
 def read_store_daily_rows(store_dir: str, code: str) -> dict[int, tuple[float, float]]:
@@ -257,6 +307,7 @@ def write_status(
 
 
 def run_once(archive_root: str, candle_root: str, diagnostics_root: str) -> None:
+    _check_shutdown()
     roster_path = os.path.join(candle_root, "nxt", "_roster.json")
     write_status(diagnostics_root, archive_root, "running")
     # 1) 증분 아카이브(기존 날짜 스킵 = 거래일 목록 1콜 + 신규 거래일당 1콜).
@@ -273,6 +324,7 @@ def run_once(archive_root: str, candle_root: str, diagnostics_root: str) -> None
         ]
     )
     # 3) 존재 검증(최신 2거래일, warn-only).
+    _check_shutdown()
     reconcile_result = reconcile(
         archive_root, candle_root, latest_archived_days(archive_root, 2)
     )
@@ -318,6 +370,20 @@ def wait_with_rule_refresh(seconds: float, archive_root: str) -> None:
 
 
 def main() -> int:
+    global _stopping
+    _stopping = False
+    signals = (signal.SIGTERM, signal.SIGINT)
+    handlers = {sig: signal.signal(sig, _request_shutdown) for sig in signals}
+    try:
+        return _run()
+    except _ShutdownRequested:
+        return 0
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+
+
+def _run() -> int:
     ap = argparse.ArgumentParser(description="NXT 일일 증분 파이프(상주 데몬)")
     ap.add_argument("--archive-root", default=DEFAULT_ARCHIVE_ROOT, help="NXT 원천 archive 루트")
     ap.add_argument("--candle-root", default=DEFAULT_CANDLE_ROOT, help="공용 equity candle-store 루트")
@@ -333,6 +399,8 @@ def main() -> int:
         try:
             run_once(a.archive_root, a.candle_root, a.diagnostics_root)
             return 0
+        except _ShutdownRequested:
+            raise
         # 원문 오류는 상태 DTO에 쓰지 않고 프로세스 로그로만 전달한다.
         except Exception:
             write_status(a.diagnostics_root, a.archive_root, "degraded", error_count=1)
@@ -343,6 +411,7 @@ def main() -> int:
         f"archive_root={a.archive_root}, candle_root={a.candle_root}"
     )
     while True:
+        _check_shutdown()
         wait = seconds_until_next_fire(datetime.now(KST))
         next_run = datetime.now(timezone.utc) + timedelta(seconds=wait)
         write_status(
@@ -352,11 +421,13 @@ def main() -> int:
             next_run_at=next_run.isoformat(),
         )
         log(f"다음 실행까지 {wait / 3600:.1f}시간 대기")
-        time.sleep(max(0, wait))  # P3: no C1 scheduler during archive wait.
+        _interruptible_sleep(wait)  # P3: no C1 scheduler during archive wait.
         for attempt in range(RETRY_MAX + 1):
             try:
                 run_once(a.archive_root, a.candle_root, a.diagnostics_root)
                 break
+            except _ShutdownRequested:
+                raise
             except Exception as e:  # noqa: BLE001 — 데몬은 죽지 않고 백오프한다
                 if attempt >= RETRY_MAX:
                     write_status(
@@ -378,7 +449,7 @@ def main() -> int:
                     error_count=attempt + 1,
                 )
                 log(f"실패({e}) — {backoff / 60:.0f}분 후 재시도 ({attempt + 1}/{RETRY_MAX})")
-                time.sleep(backoff)  # P3: no C1 scheduler during retry.
+                _interruptible_sleep(backoff)  # P3: no C1 scheduler during retry.
 
 
 if __name__ == "__main__":

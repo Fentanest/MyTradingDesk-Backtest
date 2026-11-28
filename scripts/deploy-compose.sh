@@ -17,9 +17,11 @@ IMAGE_TAG_OVERRIDE=""
 NO_CACHE_REQUESTED=0
 MULTI_ARCH=0
 OVERRIDE_FILE=""
+MANIFEST_PATH=""
+MANIFEST_REQUESTED=0
 
 usage() {
-  echo "사용법: $0 [--check|--build-only|--verify|--list-images] [--namespace NAME] [--tag TAG|--dev] [--no-cache] [--multi-arch]" >&2
+  echo "사용법: $0 [--check|--build-only|--verify|--list-images] [--namespace NAME] [--tag TAG|--dev] [--no-cache] [--multi-arch] [--manifest PATH]" >&2
 }
 
 set_mode() {
@@ -37,6 +39,12 @@ while [[ "$#" -gt 0 ]]; do
     --check) set_mode check; shift ;;
     --build-only) set_mode build; shift ;;
     --verify) set_mode verify; shift ;;
+    --manifest)
+      [[ "$#" -ge 2 && "${MANIFEST_REQUESTED}" == "0" ]] || { usage; exit 2; }
+      MANIFEST_REQUESTED=1
+      MANIFEST_PATH="$2"
+      shift 2
+      ;;
     --list-images) set_mode list; shift ;;
     --namespace)
       [[ "$#" -ge 2 ]] || { usage; exit 2; }
@@ -59,6 +67,15 @@ while [[ "$#" -gt 0 ]]; do
     *) usage; exit 2 ;;
   esac
 done
+
+if [[ "${MANIFEST_REQUESTED}" == "1" ]]; then
+  if [[ "${MODE}" != "verify" || ! -f "${MANIFEST_PATH}" ]]; then
+    echo "--manifest는 --verify의 정규 파일만 허용합니다" >&2
+    exit 2
+  fi
+  # Resolve relative to the invocation directory before changing to REPO_ROOT.
+  [[ "${MANIFEST_PATH}" == /* ]] || MANIFEST_PATH="${PWD}/${MANIFEST_PATH}"
+fi
 
 if [[ -n "${IMAGE_NAMESPACE_OVERRIDE}" ]]; then
   if [[ ! "${IMAGE_NAMESPACE_OVERRIDE}" =~ ^[A-Za-z0-9._/-]+$ || "${IMAGE_NAMESPACE_OVERRIDE}" == /* || "${IMAGE_NAMESPACE_OVERRIDE}" == */ || "${IMAGE_NAMESPACE_OVERRIDE}" == *//* ]]; then
@@ -148,6 +165,33 @@ for service in "${SOURCE_SERVICES[@]}"; do
     exit 2
   fi
 done
+
+declare -A MANIFEST_REVISIONS=()
+declare -A MANIFEST_IMAGE_IDS=()
+if [[ "${MANIFEST_REQUESTED}" == "1" ]]; then
+  if ! manifest_rows="$(jq -ers '
+    $ARGS.positional as $services
+    | select(length == 1) | .[0]
+    | select(.schema_version == 1 and (.services | type == "object"))
+    | select((.services | keys) == ($services | sort))
+    | .services | to_entries
+    | select(all(.[]; .value |
+        (.revision | type == "string" and length == 40 and test("^[0-9a-f]{40}$")) and
+        (.image_id | type == "string" and length == 71 and test("^sha256:[0-9a-f]{64}$"))))
+    | .[] | [.key, .value.revision, .value.image_id] | @tsv
+  ' --args -- "${SOURCE_SERVICES[@]}" < "${MANIFEST_PATH}")"; then
+    echo "검증 manifest 스키마 또는 서비스 목록이 잘못되었습니다: ${MANIFEST_PATH}" >&2
+    exit 2
+  fi
+  while IFS=$'\t' read -r service revision image_id; do
+    if ! git cat-file -e "${revision}^{commit}"; then
+      echo "검증 manifest 커밋을 찾을 수 없습니다: ${service}=${revision}" >&2
+      exit 2
+    fi
+    MANIFEST_REVISIONS["${service}"]="${revision}"
+    MANIFEST_IMAGE_IDS["${service}"]="${image_id}"
+  done <<< "${manifest_rows}"
+fi
 
 BASE_COMPOSE_JSON="$(docker compose -p mtd-backtest -f docker-compose.yml --profile '*' config --format json)"
 mapfile -t ACTUAL_BUILD_SERVICES < <(
@@ -270,6 +314,31 @@ verify_running_containers() {
   done
 }
 
+verify_manifest() {
+  local service image expected actual container_id
+  local revision_format='{{index .Config.Labels "org.opencontainers.image.revision"}}'
+  for service in "${SOURCE_SERVICES[@]}"; do
+    image="${RESOLVED_IMAGES[${service}]}"
+    expected="${MANIFEST_IMAGE_IDS[${service}]} ${MANIFEST_REVISIONS[${service}]}"
+    if ! actual="$(docker image inspect --format "{{.Id}} ${revision_format}" "${image}")" ||
+       [[ "${actual}" != "${expected}" ]]; then
+      echo "manifest 로컬 이미지 검증 실패: ${service} (${image}): ${actual:-<empty>} != ${expected}" >&2
+      exit 1
+    fi
+    if ! container_id="$(compose ps --all --quiet "${service}")" ||
+       [[ -z "${container_id}" || "${container_id}" == *$'\n'* ]]; then
+      echo "실행 source container를 하나로 확정할 수 없습니다: ${service}" >&2
+      exit 1
+    fi
+    if ! actual="$(docker inspect --format "{{.State.Status}} {{.Image}} ${revision_format}" "${container_id}")" ||
+       [[ "${actual}" != "running ${expected}" ]]; then
+      echo "manifest 실행 컨테이너 검증 실패: ${service}: ${actual:-<empty>} != running ${expected}" >&2
+      exit 1
+    fi
+  done
+  echo "부분 반영 배포 검증 완료: manifest=${MANIFEST_PATH} services=7 images=7 containers=7"
+}
+
 wait_for_coordinator_firewall_ready() {
   local container_id health deadline
   deadline=$((SECONDS + ${COMPOSE_WAIT_TIMEOUT:-3600}))
@@ -324,6 +393,10 @@ case "${MODE}" in
     echo "source image 빌드 확인 완료: revision=${EXPECTED_REVISION} images=7"
     ;;
   verify)
+    if [[ "${MANIFEST_REQUESTED}" == "1" ]]; then
+      verify_manifest
+      exit 0
+    fi
     verify_images
     verify_running_containers
     echo "배포 revision 확인 완료: revision=${EXPECTED_REVISION} images=7 containers=7"

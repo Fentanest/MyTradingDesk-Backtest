@@ -1,5 +1,6 @@
 //! CALIMP P3. The core remains the sole ledger writer. Public GETs only.
 use super::*;
+use crate::candle_store::collection_gate as gate;
 use std::fs;
 
 const BASE: &str =
@@ -115,6 +116,8 @@ pub(super) fn install(
     let l = build(root, Bundle::with_state(root, candidate.clone())?, now)?;
     // Readers fail closed during the short two-file publication interval.
     save_state(root, &candidate)?;
+    #[cfg(test)]
+    tests::pause_before_ledger_publication(root);
     if let Err(e) = ledger::write_market_ledger(
         root,
         &l,
@@ -147,6 +150,9 @@ pub(super) fn build(
         .iter()
         .map(|r| make_entry(r.clone(), text(&frozen["content_sha256"])))
         .collect::<Result<Vec<_>>>()?;
+    let mut existing: BTreeSet<_> = entries.iter()
+        .map(|e| (e.market.clone(), e.venue.clone(), e.date.clone()))
+        .collect();
     // P2 freezes official history only. Preserve other historical evidence
     // before 20260101 instead of deleting the old US/index date coverage.
     let ledger_path = root.join("shared/market-calendar/market-ledger.json");
@@ -181,14 +187,12 @@ pub(super) fn build(
                             kept.boundary_overrides = None;
                         }
                     }
+                    existing.insert((kept.market.clone(), kept.venue.clone(), kept.date.clone()));
                     entries.push(kept);
                 }
                 continue;
             }
-            if entries
-                .iter()
-                .any(|f| (&f.market, &f.venue, &f.date) == (&e.market, &e.venue, &e.date))
-            {
+            if !existing.insert((e.market.clone(), e.venue.clone(), e.date.clone())) {
                 continue;
             }
             if super::super::tagged(&e) {
@@ -213,10 +217,7 @@ pub(super) fn build(
         })
         .collect();
     for (market, venue, day) in coordinates {
-        if entries
-            .iter()
-            .any(|e| e.market == market && e.venue == venue && e.date == day)
-        {
+        if existing.contains(&(market.to_owned(), venue.to_owned(), day.to_owned())) {
             continue;
         }
         date(day)?; // Invalid coordinates reject the candidate, not every consumer snapshot.
@@ -295,62 +296,114 @@ async fn download(client: &reqwest::Client, base: &str, name: &str) -> Result<Ve
         .await?
         .to_vec())
 }
-pub async fn refresh(root: &Path) -> Result<()> {
-    refresh_from(root, BASE).await
+async fn download_until_shutdown(
+    root: &str,
+    client: &reqwest::Client,
+    base: &str,
+    name: &str,
+) -> Result<Option<Vec<u8>>> {
+    tokio::select! {
+        biased;
+        _ = gate::wait_for_shutdown(root) => Ok(None),
+        result = download(client, base, name) => result.map(Some),
+    }
 }
+
+// Move the admission guard with the write. Dropping an async waiter must
+// never release the guard while the blocking publication is still executing.
+async fn write_on_blocking_thread(
+    root: &str,
+    write: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Result<()> {
+    if gate::is_shutting_down(root) {
+        return Ok(());
+    }
+    let guard = match gate::enter_named_writer(root, "calendar_import") {
+        Ok(guard) => guard,
+        Err(_) if gate::is_shutting_down(root) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        write()
+    }).await?
+}
+
 async fn refresh_from(root: &Path, base: &str) -> Result<()> {
+    let key = root.to_str().context("root encoding")?;
+    if gate::is_shutting_down(key) {
+        return Ok(());
+    }
     let now = Utc::now();
     let mut state = json_file(root.join(STORE).join("state.json"))
         .ok()
         .filter(Value::is_object)
         .unwrap_or(json!({"schema_version":1}));
     state["last_attempt"] = json!({"at":now,"ok":false,"error":null});
-    let result = async {
+    let downloaded = async {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
-        let raw = download(&client, base, "manifest.json").await?;
+        let Some(raw) = download_until_shutdown(key, &client, base, "manifest.json").await? else {
+            return Ok::<_, anyhow::Error>(None);
+        };
         let m = manifest(&raw)?;
         record_manifest(&mut state, &m, &raw, now);
         // Publish revocations before any potentially failing/slow year request.
-        save_state(root, &state)?;
+        let state_to_save = state.clone();
+        let state_root = root.to_owned();
+        write_on_blocking_thread(key, move || save_state(&state_root, &state_to_save)).await?;
         let mut files = BTreeMap::new();
         for f in arr(&m["files"]) {
-            files.insert(
-                text(&f["path"]).to_string(),
-                download(&client, base, text(&f["path"])).await?,
-            );
+            let name = text(&f["path"]);
+            let Some(bytes) = download_until_shutdown(key, &client, base, name).await? else {
+                return Ok(None);
+            };
+            files.insert(name.to_owned(), bytes);
         }
-        install(root, &mut state, &m, &raw, &files, now)
+        Ok(Some((m, raw, files)))
+    }.await;
+    if matches!(&downloaded, Ok(None)) {
+        return Ok(());
     }
-    .await;
-    if let Err(e) = &result {
-        state["last_attempt"] = json!({"at":now,"ok":false,"error":e.to_string()});
-        save_state(root, &state)?;
-        // A complete candidate may have been stored before ledger construction
-        // failed. Bound these unreferenced bundles on failed attempts too.
-        if let Err(cleanup) = prune(root) {
-            tracing::warn!("CALIMP bundle cleanup stopped: {cleanup:#}");
+    let root = root.to_owned();
+    write_on_blocking_thread(key, move || {
+        let result = downloaded.and_then(|candidate| match candidate {
+            Some((m, raw, files)) => install(&root, &mut state, &m, &raw, &files, now),
+            None => Ok(()),
+        });
+        if let Err(e) = &result {
+            state["last_attempt"] = json!({"at":now,"ok":false,"error":e.to_string()});
+            save_state(&root, &state)?;
+            // A failed build may have left an unreferenced immutable bundle.
+            if let Err(cleanup) = prune(&root) {
+                tracing::warn!("CALIMP bundle cleanup stopped: {cleanup:#}");
+            }
         }
-    }
-    result
+        result
+    }).await
 }
 // The interval starts after each completed attempt, regardless of its result.
 pub(super) fn next_fetch(completed: DateTime<Utc>) -> DateTime<Utc> {
     completed + chrono::Duration::minutes(5)
 }
 pub fn start(data_root: String) {
-    tokio::spawn(async move {
-        loop {
-            if let Err(e) = refresh(Path::new(&data_root)).await {
-                tracing::error!(
-                    "CALIMP refresh failed; previous bundle retained, revocations applied: {e:#}"
-                );
-            }
-            let now = Utc::now();
-            tokio::time::sleep((next_fetch(now) - now).to_std().unwrap()).await;
+    tokio::spawn(run(data_root, BASE));
+}
+
+async fn run(data_root: String, base: &str) {
+    while !gate::is_shutting_down(&data_root) {
+        if let Err(e) = refresh_from(Path::new(&data_root), base).await {
+            tracing::error!(
+                "CALIMP refresh failed; previous bundle retained, revocations applied: {e:#}"
+            );
         }
-    });
+        let now = Utc::now();
+        tokio::select! {
+            _ = gate::wait_for_shutdown(&data_root) => return,
+            _ = tokio::time::sleep((next_fetch(now) - now).to_std().unwrap()) => {}
+        }
+    }
 }
 
 /// Descriptive scope freshness is for today/future, never date admission.

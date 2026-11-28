@@ -904,6 +904,10 @@ pub(crate) fn native_retry_error_reason(message: &str) -> &'static str {
 }
 
 pub(crate) fn spawn_dispatcher(engine: Arc<EngineState>) {
+    use crate::candle_store::collection_gate as gate;
+    if gate::is_shutting_down(&engine.data_root) {
+        return;
+    }
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&engine.data_root, "coordinate_retry");
     let service = engine.candle_ingestion.coordinate_retries.clone();
@@ -911,7 +915,7 @@ pub(crate) fn spawn_dispatcher(engine: Arc<EngineState>) {
         return;
     }
     tokio::spawn(async move {
-        loop {
+        while let Ok(_retry) = gate::enter_named_writer(&engine.data_root, "coordinate_retry") {
             let command = match service.next() {
                 Ok(value) => value,
                 Err(error) => {
@@ -971,6 +975,10 @@ pub(crate) fn spawn_dispatcher(engine: Arc<EngineState>) {
                 )
                 .await
             };
+            if outcome.as_ref().err().is_some_and(|error| error.is::<gate::ShuttingDown>()) {
+                // Keep the dispatched intent for the existing startup recovery.
+                break;
+            }
             let outcome = outcome.unwrap_or_else(|error| NativeRetryOutcome {
                 state: "rejected".into(),
                 reason: Some(native_retry_error_reason(&error.to_string()).into()),
@@ -988,8 +996,10 @@ pub(crate) fn spawn_dispatcher(engine: Arc<EngineState>) {
         if let Some(delay) = service.next_wake() {
             let engine = engine.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(delay.min(Duration::from_secs(60))).await;
-                spawn_dispatcher(engine);
+                tokio::select! {
+                    _ = gate::wait_for_shutdown(&engine.data_root) => {},
+                    _ = tokio::time::sleep(delay.min(Duration::from_secs(60))) => spawn_dispatcher(engine),
+                }
             });
         }
     });

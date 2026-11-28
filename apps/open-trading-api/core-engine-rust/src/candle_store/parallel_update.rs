@@ -469,7 +469,9 @@ pub(super) async fn run<E: UpdateExecutor>(
         let notified = changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if collection_gate::paused(root) {
+        if collection_gate::is_shutting_down(root) {
+            stop = true;
+        } else if collection_gate::paused(root) {
             stop = true;
             progress.stopped_because = "collectors_paused".into();
         }
@@ -529,6 +531,10 @@ pub(super) async fn run<E: UpdateExecutor>(
                     0
                 }
             };
+            if collection_gate::is_shutting_down(root) {
+                stop = true;
+                break;
+            }
             if collection_gate::paused(root) {
                 stop = true;
                 progress.stopped_because = "collectors_paused".into();
@@ -578,7 +584,10 @@ pub(super) async fn run<E: UpdateExecutor>(
                         .await;
                         save_update_progress(root, &local)?;
                         if !timing.throttle.is_zero() {
-                            tokio::time::sleep(timing.throttle).await;
+                            tokio::select! {
+                                _ = collection_gate::wait_for_shutdown(root) => {},
+                                _ = tokio::time::sleep(timing.throttle) => {}
+                            }
                         }
                         result.map(|r| (id, r))
                     })

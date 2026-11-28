@@ -2095,6 +2095,10 @@ pub(crate) async fn weekend_tick(
     key: &crate::weekend_period_queue::PeriodQueueKey,
     now: i64,
 ) -> WeekendTick {
+    use crate::candle_store::collection_gate as gate;
+    let Ok(_recollection) = gate::enter_named_writer(&state.data_root, "chart_reconcile") else {
+        return WeekendTick::Done;
+    };
     let Ok(Some(item)) = crate::weekend_period_queue::item_copy(&state.data_root, key) else {
         return WeekendTick::Done;
     };
@@ -2117,7 +2121,10 @@ pub(crate) async fn weekend_tick(
     if crate::candle_store::collection_gate::paused(&state.data_root) {
         return WeekendTick::Wait(now + 30);
     }
-    let capability = ls.weekend_transport_capability().await;
+    let capability = tokio::select! {
+        _ = gate::wait_for_shutdown(&state.data_root) => return WeekendTick::Done,
+        capability = ls.weekend_transport_capability() => capability,
+    };
     let admission = match crate::weekend_period_queue::admit_existing_at(
         &state.data_root,
         key,
@@ -2184,12 +2191,16 @@ pub(crate) async fn drive_weekend(
     state: Arc<EngineState>,
     key: crate::weekend_period_queue::PeriodQueueKey,
 ) {
-    loop {
+    use crate::candle_store::collection_gate as gate;
+    while !gate::is_shutting_down(&state.data_root) {
         let now = chrono::Utc::now().timestamp();
         match weekend_tick(&state, &key, now).await {
             WeekendTick::Wait(at) => {
                 let secs = (at - now).clamp(30, 8 * 86_400) as u64;
-                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                tokio::select! {
+                    _ = gate::wait_for_shutdown(&state.data_root) => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
+                }
             }
             WeekendTick::Next => {}
             WeekendTick::Done => {
@@ -2596,7 +2607,7 @@ pub(crate) async fn observe_now(state: Arc<EngineState>, obs: Observation) -> Re
         return report;
     }
     let mut spec = base_spec;
-    loop {
+    while let Ok(_recollection) = crate::candle_store::collection_gate::enter_named_writer(&root, "chart_reconcile") {
         let result = recollect(&state, &spec, obs.now).await;
         if let Err(error) = append_journal(
             &root,

@@ -82,7 +82,7 @@ def assert_test_selected(binary, test_name=RECOVERY_TEST):
 
 def server_env(root, port, offline_proxy):
     return {"PATH": os.environ["PATH"], "DATA_ROOT": str(root),
-            "PORT": str(port), "RUST_LOG": "info",
+            "TMPDIR": tempfile.gettempdir(), "PORT": str(port), "RUST_LOG": "info",
             "HTTPS_PROXY": offline_proxy, "HTTP_PROXY": offline_proxy}
 
 def stop_server(server):
@@ -99,6 +99,56 @@ def stop_server(server):
             pass
         server.wait(timeout=10)
         raise
+
+
+def check_sigterm(server_binary, root, offline_proxy):
+    data = root / "sigterm"
+    data.mkdir()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    log_path = data / "core.log"
+    with log_path.open("w") as log:
+        server = subprocess.Popen(
+            [str(server_binary)], cwd=data, env=server_env(data, port, offline_proxy),
+            stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                assert server.poll() is None, log_path.read_text()
+                try:
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/health/live", timeout=.2,
+                    ) as response:
+                        if response.status == 200:
+                            break
+                except OSError:
+                    time.sleep(.05)
+            else:
+                raise AssertionError(log_path.read_text())
+            started = time.monotonic()
+            server.send_signal(signal.SIGTERM)
+            assert server.wait(timeout=26) == 0, log_path.read_text()
+            logs = log_path.read_text()
+            stages = [
+                "received SIGTERM",
+                "HTTP connections drained",
+                'writer drain',
+                "runtime shutdown complete",
+            ]
+            assert [logs.index(stage) for stage in stages] == sorted(
+                logs.index(stage) for stage in stages
+            ), logs
+            plain = re.sub(r"\x1b\[[0-9;]*m", "", logs)
+            assert re.search(r'\bphase="?complete"?\b', plain), logs
+            assert not (data / "candle-ingestion/collectors-paused.json").exists()
+            preserve_evidence("sigterm-core.log", log_path)
+            print(f"actual_server_sigterm=0 elapsed_seconds={time.monotonic() - started:.3f}")
+        finally:
+            if server.poll() is None:
+                server.kill()
+                server.wait(timeout=5)
 
 
 def check_owner_busy(server_binary, data, root, offline_proxy):
@@ -363,6 +413,7 @@ def main():
         if not target.is_absolute():
             target = RUST / target
         server_binary = target / "debug/core-engine-rust"
+        check_sigterm(server_binary, root, offline_proxy)
         check_rejected_root(server_binary, root, offline_proxy)
         check_new_namespace(binary, server_binary, root, offline_proxy)
         with log_path.open("w") as log:

@@ -459,6 +459,10 @@ pub fn store_migration_status() -> &'static str {
 }
 
 pub fn bootstrap(state: Arc<EngineState>) {
+    use crate::candle_store::collection_gate as gate;
+    let Ok(_bootstrap) = gate::enter_named_writer(&state.data_root, "integrity_bootstrap") else {
+        return;
+    };
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "integrity_reconcile");
     let data_root = state.data_root.clone();
@@ -475,6 +479,10 @@ pub fn bootstrap(state: Arc<EngineState>) {
         }
     };
 
+    if gate::is_shutting_down(&data_root) {
+        return;
+    }
+
     // N7-D applies durable CSV transactions to this checkpoint. Presence is an
     // O(1) bootstrap decision, not permission to deserialize a 399 MB projection
     // or walk every CSV just to prove that a listener can answer health probes.
@@ -490,6 +498,10 @@ pub fn bootstrap(state: Arc<EngineState>) {
         let requests = state.candle_ingestion.snapshot();
         let series_root = data_root.clone();
         tokio::task::spawn_blocking(move || {
+            let Ok(_bootstrap) = gate::enter_named_writer(&series_root, "integrity_bootstrap") else {
+                STORE_MIGRATION.store(0, std::sync::atomic::Ordering::Release);
+                return;
+            };
             let Some(market) = market else {
                 STORE_MIGRATION.store(2, std::sync::atomic::Ordering::Release);
                 return;
@@ -501,6 +513,10 @@ pub fn bootstrap(state: Arc<EngineState>) {
                 Utc::now(),
                 ReconcileLimits::from_env(),
             ) {
+                if error.is::<gate::ShuttingDown>() {
+                    STORE_MIGRATION.store(0, std::sync::atomic::Ordering::Release);
+                    return;
+                }
                 let _ = record_reconcile_failure(&series_root, "series_date", &error);
                 tracing::error!(
                     "N1 series-date startup reconcile failed; last good retained: {error:#}"
@@ -2140,6 +2156,9 @@ fn reconcile_series_under_lease(
         .iter()
         .filter(|file| matches!(file.key.asset.as_str(), "equity_kr" | "equity_us") && file.key.timeframe == "D")
     {
+        if crate::candle_store::collection_gate::is_shutting_down(data_root) {
+            return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+        }
         enforce_reconcile_runtime(started, &limits, total_bytes, entry_count)?;
         let scan = scan_series_file(file, window_start, &mut total_bytes, lease)?;
         if total_bytes > limits.max_bytes {
@@ -2175,6 +2194,9 @@ fn reconcile_series_under_lease(
     let mut first_series = true;
 
     for file in files {
+        if crate::candle_store::collection_gate::is_shutting_down(data_root) {
+            return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+        }
         enforce_reconcile_runtime(started, &limits, total_bytes, entry_count)?;
         let scan = scan_series_file(&file, window_start, &mut total_bytes, lease)?;
         if total_bytes > limits.max_bytes {

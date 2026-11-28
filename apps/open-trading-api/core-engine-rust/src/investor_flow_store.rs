@@ -320,17 +320,13 @@ fn parse_yyyymmdd_date(s: &str) -> Option<NaiveDate> {
 }
 
 fn collection_paused(root: &str, automatic: bool) -> bool {
-    automatic && collection_gate::paused(root)
+    collection_gate::is_shutting_down(root) || automatic && collection_gate::paused(root)
 }
 
 // A scheduled collector owns its writer through persistence, but a drain
 // should interrupt the idle throttle even if the configured delay is long.
 async fn wait_for_next_symbol(root: &str, automatic: bool, throttle_ms: u64) -> bool {
     let delay = tokio::time::sleep(std::time::Duration::from_millis(throttle_ms.max(1)));
-    if !automatic {
-        delay.await;
-        return true;
-    }
     let changed = collection_gate::changed(root);
     tokio::pin!(delay);
     loop {
@@ -449,7 +445,7 @@ async fn run_investor_backfill(
     let automatic = collector.is_some();
     if collection_paused(&state.data_root, automatic) {
         tracing::info!(
-            reason = "collectors_paused",
+            reason = if collection_gate::is_shutting_down(&state.data_root) { "core_engine_shutting_down" } else { "collectors_paused" },
             "automatic investor backfill stopped before processing its checkpoint"
         );
         return;
@@ -472,6 +468,9 @@ async fn run_investor_backfill(
 
     for venue in &venues {
         for symbol in &symbols {
+            if collection_gate::is_shutting_down(&state.data_root) {
+                return;
+            }
             let key = completed_key(venue, &symbol.code);
             if progress.completed.contains(&key) {
                 continue;
@@ -486,7 +485,7 @@ async fn run_investor_backfill(
                 }
                 Ok(false) => {
                     tracing::info!(
-                        reason = "collectors_paused",
+                        reason = if collection_gate::is_shutting_down(&state.data_root) { "core_engine_shutting_down" } else { "collectors_paused" },
                         venue = %venue,
                         symbol = %symbol.code,
                         "automatic investor backfill stopped with its checkpoint preserved"
@@ -505,7 +504,7 @@ async fn run_investor_backfill(
             save_progress(&state.data_root, &progress);
             if !wait_for_next_symbol(&state.data_root, automatic, throttle_ms).await {
                 tracing::info!(
-                    reason = "collectors_paused",
+                    reason = if collection_gate::is_shutting_down(&state.data_root) { "core_engine_shutting_down" } else { "collectors_paused" },
                     "automatic investor backfill stopped with its checkpoint preserved"
                 );
                 return;
@@ -529,10 +528,13 @@ pub fn spawn_investor_backfill(
 ) -> bool {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "investor_backfill");
-    crate::backfill_util::spawn_exclusive(
-        &RUNNING,
-        run_investor_backfill(state, venues, throttle_ms, depth_days, None),
-    )
+    let Ok(writer) = collection_gate::enter_named_writer(&state.data_root, "investor_flow") else {
+        return false;
+    };
+    crate::backfill_util::spawn_exclusive(&RUNNING, async move {
+        let _writer = writer;
+        run_investor_backfill(state, venues, throttle_ms, depth_days, None).await;
+    })
 }
 
 /// At startup only, resume a previously interrupted checkpoint if collection is open.
@@ -594,7 +596,7 @@ async fn run_investor_update(
                 Ok(true) => {}
                 Ok(false) => {
                     tracing::info!(
-                        reason = "collectors_paused",
+                        reason = if collection_gate::is_shutting_down(&state.data_root) { "core_engine_shutting_down" } else { "collectors_paused" },
                         venue = %venue,
                         symbol = %symbol.code,
                         "automatic investor update stopped before its next request"
@@ -608,7 +610,7 @@ async fn run_investor_update(
             }
             if !wait_for_next_symbol(&state.data_root, automatic, throttle_ms).await {
                 tracing::info!(
-                    reason = "collectors_paused",
+                    reason = if collection_gate::is_shutting_down(&state.data_root) { "core_engine_shutting_down" } else { "collectors_paused" },
                     "automatic investor update stopped before its next request"
                 );
                 return;
@@ -627,10 +629,13 @@ pub fn spawn_investor_update(
 ) -> bool {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "investor_update");
-    crate::backfill_util::spawn_exclusive(
-        &RUNNING,
-        run_investor_update(state, venues, throttle_ms, days, None),
-    )
+    let Ok(writer) = collection_gate::enter_named_writer(&state.data_root, "investor_flow") else {
+        return false;
+    };
+    crate::backfill_util::spawn_exclusive(&RUNNING, async move {
+        let _writer = writer;
+        run_investor_update(state, venues, throttle_ms, days, None).await;
+    })
 }
 
 fn try_spawn_daily_update(
@@ -652,7 +657,10 @@ async fn run_daily_update(state: &Arc<EngineState>, venues: &[String], throttle_
     for attempt in 1..=72 {
         match try_spawn_daily_update(state.clone(), venues.to_vec(), throttle_ms, days) {
             Ok(false) if attempt < 72 => {
-                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                tokio::select! {
+                    _ = collection_gate::wait_for_shutdown(&state.data_root) => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(600)) => {}
+                }
             }
             Ok(_) => break,
             Err(err) => {
@@ -704,7 +712,10 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
         .unwrap_or(250);
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(crate::util::wait_until_next_kst_hhmm(hh, mm)).await;
+            tokio::select! {
+                _ = collection_gate::wait_for_shutdown(&state.data_root) => return,
+                _ = tokio::time::sleep(crate::util::wait_until_next_kst_hhmm(hh, mm)) => {}
+            }
             run_daily_update(&state, &venues, throttle_ms, days).await;
         }
     });

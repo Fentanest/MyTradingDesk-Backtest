@@ -532,7 +532,10 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
     let manual = st.inflight.as_ref().filter(|item| key(&item.leg) == id)
         .or_else(|| st.isolated.get(&id))
         .is_some_and(|item| item.state.manual_retry_id.is_some());
-    if !manual && crate::candle_store::collection_gate::paused(root) {
+    if shutdown_gate::is_shutting_down(root) {
+        return Ok(Disposition::Deferred);
+    }
+    if !manual && shutdown_gate::paused(root) {
         st.stopped_because = "collectors_paused".into();
         persist(root, st, budget)?;
         return Ok(Disposition::Deferred);
@@ -734,9 +737,13 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         Provider::Ls
     };
     loop {
-        if item.state.manual_retry_id.is_none() && crate::candle_store::collection_gate::paused(root) {
+        let shutting_down = shutdown_gate::is_shutting_down(root);
+        let paused = item.state.manual_retry_id.is_none() && shutdown_gate::paused(root);
+        if shutting_down || paused {
             st.inflight = Some(item);
-            st.stopped_because = "collectors_paused".into();
+            if !shutting_down {
+                st.stopped_because = "collectors_paused".into();
+            }
             persist(root, st, budget)?;
             return Ok(Disposition::Deferred);
         }
@@ -783,7 +790,10 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         }
         if !wait.is_zero() {
             let _timer = update_metrics::timer(update_metrics::Phase::Backoff);
-            tokio::time::sleep(wait.min(StdDuration::from_secs(1))).await;
+            tokio::select! {
+                _ = shutdown_gate::wait_for_shutdown(root) => {},
+                _ = tokio::time::sleep(wait.min(StdDuration::from_secs(1))) => {}
+            }
             continue; // Recheck the durable stop latch without consuming an attempt.
         }
         if let Some(reason) = parallel_update::stop_reason() {
@@ -902,11 +912,13 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             Ok(outcome)
         });
         drop(execution_timer);
-        if result.as_ref().err().is_some_and(|e| e.is::<collection_gate::CollectorsPaused>()) {
+        if result.as_ref().err().is_some_and(|e| e.is::<collection_gate::CollectorsPaused>() || e.is::<shutdown_gate::ShuttingDown>()) {
             // The gate rejected before transport: keep the prior retry budget
             // and commit intent, including manual retry reservations.
             st.inflight = Some(before_send);
-            st.stopped_because = "collectors_paused".into();
+            if !shutdown_gate::is_shutting_down(root) {
+                st.stopped_because = "collectors_paused".into();
+            }
             persist(root, st, budget)?;
             return Ok(Disposition::Deferred);
         }
@@ -1329,6 +1341,7 @@ async fn run_inner<E: Executor>(
         root, Some(legs.iter().map(|l| l.symbol.symbol.clone()).collect()),
     ) {
         Ok(campaign) => campaign,
+        Err(error) if error.is::<shutdown_gate::ShuttingDown>() => return Ok(()),
         Err(error) => {
             // The outer daily admission already consumed the scheduled flag.
             // Requeue before returning without a durable running checkpoint.
@@ -1514,7 +1527,7 @@ async fn run_inner<E: Executor>(
             usize::MAX
         },
     ) {
-        if budget.exhausted() || !policy.permits(StdDuration::ZERO) {
+        if shutdown_gate::is_shutting_down(root) || budget.exhausted() || !policy.permits(StdDuration::ZERO) {
             break;
         }
         let complete =
@@ -1536,6 +1549,9 @@ async fn run_inner<E: Executor>(
         {
             break;
         }
+    }
+    if shutdown_gate::is_shutting_down(root) {
+        return persist(root, st, budget);
     }
     st.running = false;
     st.execution_settled = st.next_leg == legs.len() && st.regular_zero_rechecks.is_empty();
