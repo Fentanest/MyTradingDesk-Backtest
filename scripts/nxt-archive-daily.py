@@ -43,6 +43,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 
 KST = timezone(timedelta(hours=9))
@@ -81,7 +82,8 @@ def _request_shutdown(_signum, _frame) -> None:
     global _stopping
     _stopping = True
     if _child is not None:
-        _child.terminate()
+        with suppress(ProcessLookupError):
+            _child.terminate()
 
 
 def _check_shutdown() -> None:
@@ -112,11 +114,13 @@ def run_step(cmd: list[str]) -> None:
                 break
             if _stopping:
                 # A signal can arrive before Popen has published the child.
-                child.terminate()
+                with suppress(ProcessLookupError):
+                    child.terminate()
                 try:
                     child.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    child.kill()
+                    with suppress(ProcessLookupError):
+                        child.kill()
                     child.wait()
                 raise _ShutdownRequested
         finally:
@@ -377,6 +381,7 @@ def main() -> int:
     try:
         return _run()
     except _ShutdownRequested:
+        log("종료 신호 처리 완료")
         return 0
     finally:
         for sig, handler in handlers.items():

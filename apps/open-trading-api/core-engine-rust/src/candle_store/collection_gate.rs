@@ -104,6 +104,8 @@ pub(crate) fn shutdown_notified(root: &str) -> Arc<tokio::sync::Notify> {
 pub(crate) async fn wait_for_shutdown(root: &str) {
     let shutdown = shutdown_notified(root);
     let notified = shutdown.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
     if !is_shutting_down(root) {
         notified.await;
     }
@@ -183,6 +185,8 @@ pub(crate) async fn wait_for_writers_drained(
     let finished = tokio::time::timeout(timeout, async {
         loop {
             let notified = changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let pending = active_summary(root);
             if pending.drained() {
                 return pending;
@@ -433,6 +437,41 @@ pub(crate) async fn post_handler(
 #[cfg(test)]
 mod u10_tests {
     use super::*;
+
+    #[test]
+    fn shutdown_tracks_trash_maintenance_waiting_for_targets_lock() {
+        let root = std::env::temp_dir().join(format!("trash-drain-{}", crate::candle_wal::tx_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.to_str().unwrap();
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root).unwrap()),
+            data_root: root.into(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let targets_lock = crate::collection_targets::lock().unwrap();
+        let (started, pending) = runtime.block_on(async {
+            crate::candle_trash::spawn_maintenance(state);
+            let started = tokio::time::timeout(Duration::from_secs(2), async {
+                while active_summary(root).named_ops.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }).await;
+            begin_shutdown(root);
+            (started, wait_for_writers_drained(root, Duration::from_millis(20)).await)
+        });
+        drop(targets_lock);
+        runtime.block_on(wait_for_writers_drained(root, Duration::from_secs(2))).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        started.expect("periodic maintenance should be tracked before acquiring the targets lock");
+        assert_eq!(pending.unwrap_err().named_ops, BTreeMap::from([("trash_maintenance", 1)]));
+    }
+
     #[tokio::test]
     async fn u10_drain_closes_admission_preserves_commit_and_requires_actual_drain() {
         let root = std::env::temp_dir().join(format!("u10-drain-{}", crate::candle_wal::tx_id()));

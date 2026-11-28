@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from unittest.mock import MagicMock, patch
 
 repo = Path(sys.argv[1])
 root = Path(sys.argv[2])
@@ -53,6 +54,31 @@ assert not path.with_suffix(".json.tmp").exists()
 encoded = path.read_text(encoding="utf-8")
 for forbidden in ("source_url", "forbidden.invalid", "raw_error", "secret"):
     assert forbidden not in encoded
+
+# A child can exit before either signal is delivered. The daemon must still reap it.
+child = MagicMock()
+child.terminate.side_effect = ProcessLookupError
+child.kill.side_effect = ProcessLookupError
+with patch.object(module, "_child", child), patch.object(module, "_stopping", False):
+    module._request_shutdown(module.signal.SIGTERM, None)
+    child.terminate.assert_called_once_with()
+child.reset_mock()
+
+def enter_child():
+    module._request_shutdown(module.signal.SIGTERM, None)
+    return child
+
+child.__enter__.side_effect = enter_child
+child.wait.side_effect = [module.subprocess.TimeoutExpired("fixture", 5), 0]
+with patch.object(module.subprocess, "Popen", return_value=child), \
+     patch.object(module, "_run", side_effect=lambda: module.run_step(["fixture"])), \
+     patch.object(module, "log") as log:
+    assert module.main() == 0
+    child.terminate.assert_called_once_with()
+    child.kill.assert_called_once_with()
+    assert child.wait.call_count == 2
+    log.assert_called_with("종료 신호 처리 완료")
+print("child exit races: SIGTERM, terminate and kill")
 PY
 
 python3 - "$repo_root" "$tmp_root" <<'PY'

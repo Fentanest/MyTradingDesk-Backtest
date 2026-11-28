@@ -387,9 +387,10 @@ pub(crate) fn spawn_maintenance(state: Arc<EngineState>) {
     use crate::candle_store::collection_gate as gate;
     tokio::spawn(async move {
         let root = state.data_root.clone();
-        while !gate::is_shutting_down(&root) {
+        while let Ok(writer) = gate::enter_named_writer(&root, "trash_maintenance") {
             let state = state.clone();
             let outcome = tokio::task::spawn_blocking(move || {
+                let _writer = writer;
                 maintain(&state.data_root, Some(&state.candle_ingestion))
             })
             .await;
