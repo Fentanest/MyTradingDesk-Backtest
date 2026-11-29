@@ -77,7 +77,14 @@
 **대리(임시) 총괄 Neon(`neon-deputy`)**
 - Claude 총괄이 없을 때 띄운다. `.team/HANDOFF.md`·`ledger.md`·`decisions.md` 를 읽고 실제 상태와 대조한 뒤 위 「총괄」 순서를 그대로 한다. 자기가 검수한 묶음은 자기가 감사하지 않는다. Claude 총괄이 돌아오면 `HANDOFF.md` 로 인계한다.
 
-**아직 이 저장소에서 확인하지 않은 것** — 첫 묶음에서 확인하고 이 칸을 고친다: Neon 이 하위 작업자의 완료 알림을 받는지, 묶음 Neon 이 `neon-screen`·`neon-ops` 에게 `send_agent_prompt` 로 직접 요청을 보내는지. (2026-11-28 현재 Neon 은 12/3 무렵까지 사용량 한도라 그때까지는 총괄이 Neon 몫을 직접 한다.)
+**Gemini 쿼터 확인 (2026-11-29 사용자 지시 — Neon·Hydrogen·Flash 공통)**
+- Neon·Hydrogen·Flash 세션이 「Individual quota reached … Resets in …」로 멈추면 그 문구만 믿고 며칠 못 쓴다고 판단하지 않는다. 먼저 `cd /tmp && agy -p "/usage"` 로 실제 남은 양을 본다(모델 호출 없음, 쿼터를 쓰지 않는다).
+- 출력의 두 줄 `Gemini Models  Five Hour Limit Remaining  <%>  <재충전 UTC>` 와 `Gemini Models  Weekly Limit Remaining  <%>  <재충전 UTC>` 를 보고, 5시간 한도와 주간 한도를 나눠 장부·보고서에 적는다(재충전 시각은 UTC 다).
+- **둘 다 남았는데 세션만 쿼터 오류**면 그 세션이 잘못된 쿼터 오류에 갇힌 것이다(2026-11-29 실측: 5시간 88%·주간 21% 남음, 새 `agy -p` 호출은 정상인데 Paseo 세션 셋이 「Resets in 102h」). 그 세션을 정리하고 **같은 모델로** 새 세션을 띄워 보고서·진행 상황을 인계한다. 다른 모델로 바꾸지 않는다.
+- **실제 0%** 면 그 한도의 재충전 시각까지 기다린다(5시간 한도면 몇 시간, 주간 한도면 그 날짜). 그동안은 위 규칙의 Neon 대체(묶음 Neon 몫은 총괄, 화면·운영 전용 세션은 `opus-screen`·`opus-ops`)를 쓰고, 재충전 시각에 원래 세션을 다시 깨우는 예약을 건다. Hydrogen·Flash 는 아래 §3 의 다음 순서로 넘긴다.
+- 계정을 함께 쓰므로 Neon 을 여러 개 띄우기 전에 주간 잔량을 확인한다.
+
+**아직 이 저장소에서 확인하지 않은 것** — 첫 묶음에서 확인하고 이 칸을 고친다: Neon 이 하위 작업자의 완료 알림을 받는지, 묶음 Neon 이 `neon-screen`·`neon-ops` 에게 `send_agent_prompt` 로 직접 요청을 보내는지.
 
 ## 1. 실행 유형과 worktree
 
@@ -133,7 +140,7 @@ python3 scripts/codex_direct.py --repo "$WORKTREE" cancel "$JOB"
 
 ## 3. Gemini 조사 — Hydrogen 우선·한도 초과 시 Flash, 셸 허용, 결과 회수(Paseo 대체 경로는 `agy -p`)
 
-첫 호출은 **`--model gemini-4-hydrogen-high`**를 명시한다(2026-11-28 사용자 결정, argon 대체). 실제 한도 초과가 로그·상태로 확인되면 **`gemini-3.8-flash-high`**로 같은 작업을 다시 호출한다. Flash 도 한도 초과면 Terra 로 대체한다. `--mode plan`, 그 밖의 모델 선택, 모델 생략을 쓰지 않는다(이력: 2026-10-31 3.8 Flash → argon, 2026-10-03 3.1 Pro → 3.8 Flash). 기존 agy·구독 연결을 유지한다. 구 gemini CLI나 별도 API 과금으로 조용히 바꾸지 않는다.
+첫 호출은 **`--model gemini-4-hydrogen-high`**를 명시한다(2026-11-28 사용자 결정, argon 대체). 쿼터 오류가 나면 먼저 §0 「Gemini 쿼터 확인」대로 `agy -p "/usage"` 로 실제 잔량을 본다. 실제 한도 초과가 로그·상태와 그 잔량으로 확인되면 **`gemini-3.8-flash-high`**로 같은 작업을 다시 호출한다. Flash 도 한도 초과면 Terra 로 대체한다. `--mode plan`, 그 밖의 모델 선택, 모델 생략을 쓰지 않는다(이력: 2026-10-31 3.8 Flash → argon, 2026-10-03 3.1 Pro → 3.8 Flash). 기존 agy·구독 연결을 유지한다. 구 gemini CLI나 별도 API 과금으로 조용히 바꾸지 않는다.
 
 ```bash
 agy --add-dir "$WORKTREE" --model gemini-4-hydrogen-high \
