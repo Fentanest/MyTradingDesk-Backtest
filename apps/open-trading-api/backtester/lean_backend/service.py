@@ -1310,7 +1310,7 @@ class LeanBacktestService:
                     fmt = "%Y%m%d %H:%M:%S" if daily or auxiliary_scope_enabled else "%Y%m%d %H:%M"
                     stamp = datetime.fromtimestamp(visible_at, clock).strftime(fmt)
                 converted.append(stamp + "," + ",".join(str(value) for value in values))
-            if len(converted) < required:
+            if len(converted) < required and (prep is None or len(converted) < len(projected)):
                 notice(f"비교 지수 {target}의 유효 캔들이 {len(converted)}/{required}개입니다.")
 
             destination = (
@@ -1354,10 +1354,12 @@ class LeanBacktestService:
                 if math.isfinite(close) and close > 0:
                     asset_stamps.add(columns[0])
             required = indicator_periods[alias] + 1
-            intersections = len(
-                asset_stamps.intersection(benchmark_stamps_by_target.get((target, timeframe, auxiliary_scope(alias)), set()))
-            )
-            if intersections < required:
+            benchmark_stamps = benchmark_stamps_by_target.get((target, timeframe, auxiliary_scope(alias)), set())
+            intersections = len(asset_stamps.intersection(benchmark_stamps))
+            # Physical preparation shortfalls already have a structured
+            # diagnostic. Periods with ample rows but mismatched clocks still
+            # need the separate intersection notice.
+            if intersections < required and (prep is None or min(len(asset_stamps), len(benchmark_stamps)) >= required):
                 notice(f"{symbol}/{alias}와 비교 지수 {target}의 같은 시각 유효 종가가 {intersections}/{required}개입니다.")
         return resolved
 

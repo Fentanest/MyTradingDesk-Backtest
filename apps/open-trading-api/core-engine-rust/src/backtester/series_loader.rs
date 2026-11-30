@@ -485,6 +485,13 @@ pub fn build_graph_series(
                 }
                 RuntimeBenchmarkMarket::Us => Some(selected_us_session.as_str()),
             };
+            let mut reported_benchmarks = std::collections::HashSet::new();
+            let mut benchmark_depth = HashMap::<(String, &str), usize>::new();
+            for request in &benchmark_requests {
+                let resolved = resolve_runtime_benchmark_target(&request.requested_target, market)?;
+                let depth = benchmark_depth.entry((resolved, &request.timeframe)).or_default();
+                *depth = (*depth).max(requirements.benchmark(&request.requested_target, &request.timeframe));
+            }
             for request in &benchmark_requests {
                 crate::series_fetch::validate_benchmark_session(
                     market,
@@ -505,11 +512,13 @@ pub fn build_graph_series(
                     }
                     Err(BenchmarkOperandError::Read(error))=>return Err(error),
                 };
-                let required = requirements.benchmark(&request.requested_target, &request.timeframe);
+                let required = benchmark_depth[&(resolved.clone(), request.timeframe.as_str())];
                 let (raw, diagnostic, _) = proven.select_rows(
                     raw, store_market, symbol, &request.timeframe, &resolved, required,
                 )?;
-                preroll_diagnostics.push(diagnostic);
+                if reported_benchmarks.insert((resolved.clone(), request.timeframe.as_str())) {
+                    preroll_diagnostics.push(diagnostic);
+                }
                 if raw.is_empty() {
                     context.benchmark_errors.insert(request.node_id.clone(), format!(
                         "SERIES_INPUT_UNAVAILABLE: backtest benchmark {resolved}@{} store 봉이 0/{}개라 준비되지 않았습니다",
