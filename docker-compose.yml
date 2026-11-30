@@ -96,8 +96,8 @@ services:
     image: *source-image-lean-backtester
     pull_policy: missing
     build:
-      context: ./apps/open-trading-api/backtester
-      dockerfile: Dockerfile
+      context: ./apps/open-trading-api
+      dockerfile: backtester/Dockerfile
       args:
         VCS_REF: ${IMAGE_REVISION:-unversioned}
     environment:

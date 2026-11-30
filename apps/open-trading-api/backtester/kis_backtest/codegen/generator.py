@@ -63,11 +63,10 @@ def emit_equity_data_class(class_name: str, store_market: str, daily: bool) -> s
     )
     source = 'f"/Data/equity/' + store_market + '/' + frequency + '/{symbol}.csv"'
     parser = f'datetime.strptime(cols[0], "{timestamp_format}")'
-    # Period CSVs carry exact availability instants; D keeps its date format.
-    end_time = ""
+    # The workspace carries calculation instants; accept dated fixture/legacy rows.
+    end_time = '\n            data.EndTime = data.Time'
     if daily:
         parser = f'datetime.strptime(cols[0], "%Y%m%d %H:%M:%S") if " " in cols[0] else {parser}'
-        end_time = '\n            if " " in cols[0]:\n                data.EndTime = data.Time'
     return f'''
 class {class_name}(PythonData):
     """주식 커스텀 데이터"""
@@ -1205,7 +1204,7 @@ class RuntimeBenchmarkData(PythonData):
         data.Symbol = config.Symbol
         try:
             cols = line.split(",")
-            data.Time = datetime.strptime(cols[0], "%Y%m%d %H:%M:%S") if '@' in config.Symbol.Value else {parser}
+            data.Time = datetime.strptime(cols[0], "%Y%m%d %H:%M:%S") if len(cols[0]) == 17 else {parser}
             data.EndTime = data.Time
             data.Value = float(cols[4])
             data["Close"] = float(cols[4])
@@ -1568,9 +1567,10 @@ class CustomFeeModel(FeeModel):
         custom_init, custom_logic = self._generate_custom_logic()
 
         # KRX 커스텀 데이터는 명시적인 심볼 속성/거래시간이 필요
-        krx_security_setup = ""
+        replay_zone = ("UTC" if self._is_daily_interval()
+                       else "America/New_York" if self.config.market == "us" else "Asia/Seoul")
         krx_security_setup = """
-        self.krx_exchange_hours = SecurityExchangeHours.AlwaysOpen(TimeZones.Utc)
+        self.krx_exchange_hours = SecurityExchangeHours.AlwaysOpen(self.TimeZone)
 """
 
         # 성과보고용 benchmark. beta/alpha 계산 계열은 아래의 LS-only
@@ -1618,9 +1618,8 @@ class CustomFeeModel(FeeModel):
         if self._series_defs:
             lines = ["            self.series_symbols[symbol] = {}", "            self.series_px[symbol] = {}"]
             for key in sorted(self._series_defs):
-                properties = 'equity_properties, self.krx_exchange_hours, ' if self.config.market == 'krx' else ''
                 lines.append(f'            self.series_symbols[symbol]["{key}"] = self.AddData('
-                             f'Aux_{key}, symbol_str, {properties}Resolution.Minute).Symbol')
+                             f'Aux_{key}, symbol_str, equity_properties, self.krx_exchange_hours, Resolution.Minute).Symbol')
             series_subscribe = "\n" + "\n".join(lines)
 
         series_dict_init = ""
@@ -1679,6 +1678,7 @@ class Algorithm(QCAlgorithm):
     {class_doc!r}
 
     def Initialize(self):
+        self.SetTimeZone({replay_zone!r})
         self.SetStartDate({data_start_dt.year}, {data_start_dt.month}, {data_start_dt.day})
         # 요청 시작일. 이전 구간은 지표만 익히고 주문을 내지 않는다(워밍업).
         self.signal_start = datetime({signal_start_dt.year}, {signal_start_dt.month}, {signal_start_dt.day})

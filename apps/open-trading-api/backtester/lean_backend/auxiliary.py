@@ -1,4 +1,5 @@
 """Canonical auxiliary projection. Independent of broker clients and LEAN runtime."""
+import asyncio
 from datetime import UTC, datetime, time
 from zoneinfo import ZoneInfo
 
@@ -30,16 +31,10 @@ def availability(bar, target, timeframe, base_timeframe, equity_market="krx"):
     overseas = INDEX_MARKETS.get(target, equity_market) == 'us'
     zone = ZoneInfo('America/New_York' if overseas else 'Asia/Seoul')
     stamp = int(bar.time.replace(tzinfo=UTC if daily else zone).timestamp())
-    if timeframe in ('1w', '1mo', '1y'):
-        # C1: a period is visible at its last date's daily clock (no calendar).
+    if daily:
+        # All closed operands use the same C1 clock, including daily-frame subscriptions.
         _, last = period_label_bounds(bar.time.date(), timeframe)
-        if base_timeframe in ('1d', '1w', '1mo', '1y'):
-            return int(datetime.combine(last, time.min, UTC).timestamp())
         return int(datetime.combine(last, time(16), zone if overseas else UTC).timestamp())
-    if timeframe == '1d' and base_timeframe not in ('1d', '1w', '1mo', '1y'):
-        if overseas:
-            return int(bar.time.replace(hour=16, tzinfo=zone).timestamp())
-        return stamp + 16 * 3600
     if (not daily and target in INDEX_MARKETS
             and base_timeframe not in ('1d', '1w', '1mo', '1y')):
         return stamp + int(timeframe.removesuffix('m')) * 60
@@ -47,11 +42,15 @@ def availability(bar, target, timeframe, base_timeframe, equity_market="krx"):
 
 
 async def visible_rows(store, rows, target, timeframe, base_timeframe, start, end, equity_market="krx"):
-    # Share the reader's label semantics, including synthesized index years.
-    # Calendar/proof/finality and C1 availability are separate concerns.
-    return [(row, availability(row, target, timeframe, base_timeframe, equity_market))
-            for row in rows if label_in_requested_window(
-                row.time, start, end, timeframe=timeframe)]
+    # The raw reader preserves a provider label covering the request; a
+    # closed operand must also settle by the requested end on the base clock.
+    from .equity_data import execution_as_of
+    from .preroll import market_clock
+    clock = market_clock(equity_market, base_timeframe)
+    end_at = min(datetime.combine(end, time(23, 59, 59), clock), execution_as_of.get() or datetime.now(UTC))
+    return [(row, instant) for row in rows
+            if label_in_requested_window(row.time, start, end, timeframe=timeframe)
+            and (instant := availability(row, target, timeframe, base_timeframe, equity_market)) <= end_at.timestamp()]
 
 
 async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *, equity_market="krx", equity_reader=None):
@@ -59,6 +58,8 @@ async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *
         LeanCodeGenerator,
         is_equity_series_target,
     )
+    from .preroll import current, market_clock
+    prep = current.get()
     for target, timeframe in sorted(set(refs)):
         timeframe = base_timeframe if timeframe == 'context' else timeframe
         if (target, timeframe) == ('self', base_timeframe):
@@ -74,21 +75,35 @@ async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *
             if not market and equity_reader is not None and timeframe.endswith('m'):
                 rows = await equity_reader(source, start, end, timeframe, source_market)
             else:
-                kwargs = {} if market else {'execution': True}
+                kwargs = ({"execution": True} if prep is not None or not market else {})
                 rows = await reader(market=source_market, symbol=source, timeframe=timeframe,
                                     start_date=start, end_date=end, **kwargs)
             if not rows:
                 raise SeriesInputUnavailable(f'SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}')
             lines = []
-            projected = await visible_rows(store, rows, target, timeframe, base_timeframe, start, end, equity_market)
+            if prep is None:
+                projected = await visible_rows(store, rows, target, timeframe, base_timeframe, start, end, equity_market)
+            else:
+                projected = await asyncio.to_thread(
+                    prep.select, rows, source_market, source, timeframe, target,
+                    minute_end_label=market is None and timeframe.endswith("m"),
+                )
+            if prep is not None and not market and timeframe in {"1d", "1w", "1mo", "1y"}:
+                from .provider_gaps import current as provider_gaps
+                from .historical_store import normalize_timeframe
+                if provider_gaps.get() is not None:
+                    provider_gaps.get().observe_prepared(
+                        source_market, source, normalize_timeframe(timeframe), rows, projected,
+                    )
             if not projected:
-                raise SeriesInputUnavailable(f'SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: no closed bars')
+                if prep is None:
+                    raise SeriesInputUnavailable(f'SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: no closed bars')
             for bar, stamp in projected:
                 # The existing primary CSV clock is market-local for minutes,
                 # and UTC date notation for daily frames.
-                clock = UTC if base_timeframe in ('1d', '1w', '1mo', '1y') else ZoneInfo('America/New_York' if equity_market == 'us' else 'Asia/Seoul')
+                clock = market_clock(equity_market, base_timeframe)
                 when = datetime.fromtimestamp(stamp, clock).strftime('%Y%m%d %H:%M:%S')
                 lines.append(when + ',' + ','.join(str(getattr(bar, f)) for f in ('open', 'high', 'low', 'close', 'volume')))
             path = workspace.data_dir / 'auxiliary' / key / f'{symbol.lower()}.csv'
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('\n'.join(lines) + '\n')
+            path.write_text('\n'.join(lines) + ('\n' if lines else ''))

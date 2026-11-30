@@ -3729,6 +3729,7 @@ fn benchmark_history_start(timeframe: &str, minimum_bars: usize) -> String {
         .to_string()
 }
 
+#[cfg(test)]
 pub(crate) async fn load_or_fetch_runtime_benchmark(
     state: &EngineState,
     market: RuntimeBenchmarkMarket,
@@ -3816,6 +3817,7 @@ fn yyyymmdd_start_ts(date: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("invalid yyyymmdd: {date}"))
 }
 
+#[cfg(test)]
 pub(crate) async fn load_domestic_index_series_range(
     state: &EngineState,
     code: &str,

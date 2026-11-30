@@ -24,6 +24,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 
 use crate::candle::Candle;
+use crate::c1_preparation::preparation::{self, Coordinate, PrerollDiagnostic};
 
 use super::{CandleInterval, RunRequest};
 
@@ -58,7 +59,7 @@ struct HistoricalSeriesSpec<'a> {
 
 /// Market data, not separate loader pipelines. Raw adapters retain each store's
 /// codec and provider labels. Visibility is an explicit input:
-/// KR W/M/Y use calculation instants; raw date labels remain the other views.
+/// W/M/Y use calculation instants; raw date labels remain the daily view.
 struct EquityStoreInputs {
     label: crate::minute_backing::MinuteLabel,
     grid_exact: fn(u32) -> bool,
@@ -183,24 +184,45 @@ impl ProvenHistoricalLoader {
         timeframe: &str,
         candles: Vec<Candle>,
     ) -> Result<Vec<Candle>, String> {
-        equity_store_inputs(venue)?;
-        let period = crate::historical_reader::normalize_timeframe(timeframe);
-        let interval = match period.as_str() {
-            "D" => CandleInterval::Daily, "W" => CandleInterval::Weekly,
-            "M" => CandleInterval::Monthly, "Y" => CandleInterval::Yearly,
-            _ => CandleInterval::parse(timeframe).map_err(|e| e.to_string())?,
+        period_visibility(self.as_of, venue, timeframe, candles, self.request_end)
+    }
+
+    pub(super) fn select_rows(
+        &self, candles: Vec<Candle>, market: &str, symbol: &str, timeframe: &str, target: &str, required: usize,
+    ) -> Result<(Vec<Candle>, PrerollDiagnostic, Option<i64>), String> {
+        let coordinate = Coordinate {
+            market: market.into(), symbol: symbol.into(), timeframe: timeframe.into(),
+            session: if market == "us" && crate::candle_store::minute_ncnt(timeframe).is_none() {
+                "regular".into()
+            } else if market == "krx" { "J".into() } else { self.request.session_label() },
+            target: target.into(),
         };
-        period_visibility(
-            self.as_of,
-            venue,
-            timeframe,
-            candles,
-            (
-                self.request_start
-                    .saturating_sub(warmup_span_secs(interval)),
-                self.request_end,
-            ),
-        )
+        let index = crate::series_fetch::index_target_spec(target).is_some();
+        let available = candles.iter().map(|c| preparation::availability(c.ts, market, timeframe, market != "us" && !index))
+            .collect::<Result<Vec<_>, _>>()?;
+        let selection = preparation::select(
+            &available, self.request_start, self.request_end, self.as_of.timestamp(), required, coordinate,
+        )?;
+        let first_preroll = (selection.diagnostic.acquired_preroll_bars > 0)
+            .then(|| candles[selection.range.start].ts);
+        let rows = candles.into_iter().skip(selection.range.start).take(selection.range.len()).collect();
+        let rows = self.period_visibility(market, timeframe, rows)?;
+        Ok((rows, selection.diagnostic, first_preroll))
+    }
+
+    pub(super) fn prepared_equity(
+        &self, root: &str, symbol: &str, timeframe: &str, target: &str, required: usize,
+    ) -> Result<(Vec<Candle>, PrerollDiagnostic), String> {
+        let market = if self.request.is_us() { "us".into() } else { self.request.venue_label() };
+        let asset = if self.request.is_us() { crate::historical_reader::AssetClass::EquityUs }
+            else { crate::historical_reader::AssetClass::EquityKr };
+        let spec = HistoricalSeriesSpec {
+            asset, market: &market, symbol, timeframe, from_ts: None, to_ts: None,
+        };
+        let (raw, period, generation) = self.read_historical_series(root, spec)?;
+        let (rows, diagnostic, first_preroll) = self.select_rows(raw, &market, symbol, timeframe, target, required)?;
+        self.observe(root, symbol, &period, &generation, first_preroll)?;
+        Ok((rows, diagnostic))
     }
 
     #[cfg(test)]
@@ -263,6 +285,17 @@ impl ProvenHistoricalLoader {
     fn load_historical_series(
         &self, data_root: &str, spec: HistoricalSeriesSpec<'_>,
     ) -> Result<Vec<Candle>, String> {
+        let market = spec.market;
+        let symbol = spec.symbol;
+        let timeframe = spec.timeframe;
+        let (raw, period, generation) = self.read_historical_series(data_root, spec)?;
+        self.observe(data_root, symbol, &period, &generation, None)?;
+        self.period_visibility(market, timeframe, raw)
+    }
+
+    fn read_historical_series(
+        &self, data_root: &str, spec: HistoricalSeriesSpec<'_>,
+    ) -> Result<(Vec<Candle>, String, crate::historical_reader::HistoricalGeneration), String> {
         // Graph aliases are lowercase; US physical ticker coordinates are uppercase.
         // Bind the proof key and raw adapter to the same canonical symbol.
         let us_symbol = spec.symbol.to_ascii_uppercase();
@@ -305,14 +338,19 @@ impl ProvenHistoricalLoader {
             };
             Ok(candles)
         })?;
-        if let Some(context) = &self.request.provider_gap_context {
-            context.observe(data_root, &self.request, spec.symbol, &period, &generation)
-                .map_err(|_| "provider_gap_state_unavailable: backing proof unavailable".to_string())?;
-        }
-        self.period_visibility(spec.market, spec.timeframe, raw)
+        Ok((raw, period, generation))
     }
 
-
+    fn observe(
+        &self, data_root: &str, symbol: &str, period: &str,
+        generation: &crate::historical_reader::HistoricalGeneration, first_preroll: Option<i64>,
+    ) -> Result<(), String> {
+        if let Some(context) = &self.request.provider_gap_context {
+            context.observe(data_root, &self.request, &symbol.to_ascii_uppercase(), period, generation, first_preroll)
+                .map_err(|_| "provider_gap_state_unavailable: backing proof unavailable".to_string())?;
+        }
+        Ok(())
+    }
 }
 
 fn period_visibility(
@@ -320,20 +358,16 @@ fn period_visibility(
     venue: &str,
     timeframe: &str,
     candles: Vec<Candle>,
-    window: (i64, i64),
+    end: i64,
 ) -> Result<Vec<Candle>, String> {
     let period = crate::historical_reader::normalize_timeframe(timeframe);
-    if let Some(minutes) = crate::candle_store::minute_ncnt(timeframe) {
-        return Ok(candles.into_iter().filter(|c| c.ts + if venue == "us" {i64::from(minutes)*60} else {0} <= as_of.timestamp()).collect());
-    }
-    if !matches!(period.as_str(), "D" | "W" | "M" | "Y") { return Ok(candles); }
+    let limit = as_of.timestamp().min(end);
     let mut visible = Vec::with_capacity(candles.len());
     for mut candle in candles {
-        let available_at = crate::backtester::period_available_at(candle.ts, &period, venue == "us")?;
-        // An unfinished provider period is available only to forming references.
-        if available_at > as_of.timestamp() { continue; }
-        if venue != "us" && period != "D" { candle.ts = available_at; }
-        if candle.ts >= window.0 && candle.ts <= window.1 { visible.push(candle); }
+        let settled = preparation::availability(candle.ts, venue, timeframe, venue != "us")?;
+        if settled > limit { continue; }
+        if matches!(period.as_str(), "W" | "M" | "Y") { candle.ts = settled; }
+        visible.push(candle);
     }
     Ok(visible)
 }
@@ -361,9 +395,17 @@ pub struct CandleLoadSummary {
     pub cache_hits: usize,
     pub cache_misses: usize,
     pub request_signal_count: usize,
+    pub preroll_diagnostics: Vec<PrerollDiagnostic>,
 }
 
+#[cfg(test)]
 pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<CandleLoadSummary> {
+    load_candle_map_with_requirements(data_root, req, &preparation::Requirements::default()).await
+}
+
+pub(crate) async fn load_candle_map_with_requirements(
+    data_root: &str, req: &RunRequest, requirements: &preparation::Requirements,
+) -> Result<CandleLoadSummary> {
     let mut summary = CandleLoadSummary::default();
     let candle_interval = req.candle_interval()?;
     let proven = ProvenHistoricalLoader::capture(data_root, req).map_err(anyhow::Error::msg)?;
@@ -392,31 +434,29 @@ pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<Candle
         CandleInterval::Yearly => "1y".to_string(),
         CandleInterval::Minute(m) => format!("{m}m"),
     };
-    // 워밍업 프리롤 — 요청 구간보다 앞선 봉을 함께 읽는다.
-    //
-    // 지표는 과거 N봉이 있어야 값이 나온다. 요청 구간만 읽으면 구간 앞머리가
-    // 통째로 死구간이 되고(ROC(60) 이면 첫 60거래일), 그 경계에서 LEAN 과
-    // 판정이 갈린다. 지표는 캔들 배열 전체로 계산되므로 **창만 늘리면** 되고,
-    // 매매는 `portfolio` 가 요청 시작일부터만 한다.
-    //
-    // 봉수를 전략별로 정확히 계산하는 대신 넉넉히 잡는다. 캔들 스토어에 일봉
-    // 40년치가 있어 더 읽는 비용이 사실상 없고, 모자라면 死구간이 남는다.
-    let warmup_span_secs: i64 = warmup_span_secs(candle_interval);
-    let (win_start, win_end) = (
-        request_start_bound_ts(req)
-            .map(|ts| ts - warmup_span_secs)
-            .unwrap_or(i64::MIN),
-        request_end_bound_ts(req).unwrap_or(i64::MAX),
-    );
+    let required = requirements.series("self", &store_tf);
     for symbol in &req.symbols {
-        let raw = proven.equity(data_root, symbol, &store_tf, Some(win_start), Some(win_end))
+        let (stored, diagnostic) = proven.prepared_equity(data_root, symbol, &store_tf, "self", required)
             .map_err(anyhow::Error::msg)?;
-        // The provider rows were session-filtered before minute aggregation.
-        let stored: Vec<Candle> = raw.into_iter().filter(|c| c.ts >= win_start && c.ts <= win_end).collect();
-        summary.request_signal_count += stored.iter().filter(|c| c.ts >= proven.request_start && c.ts <= proven.request_end).count();
         if !stored.is_empty() {
+            summary.request_signal_count += stored.len() - diagnostic.acquired_preroll_bars;
+            summary.preroll_diagnostics.push(diagnostic);
             summary.cache_hits += 1;
             summary.candles_by_symbol.insert(symbol.clone(), stored);
+            continue;
+        }
+        let cache_path = cache_file_path(
+            data_root,
+            symbol,
+            &interval_label,
+            &req.start_date,
+            &req.end_date,
+        );
+        if !cache_path.exists() {
+            summary.cache_misses += 1;
+            summary.preroll_diagnostics.push(diagnostic);
+            // The canonical source was readable. A zero-signal request must
+            // reach the existing provider-gap classification below.
             continue;
         }
         // Legacy parquet labels must not expose a period before its calculation clock.
@@ -428,42 +468,20 @@ pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<Candle
         {
             anyhow::bail!("historical_data_unavailable: {symbol} {store_tf} has no settled bars in the requested window; domestic period parquet is not admissible");
         }
-        let cache_path = cache_file_path(
-            data_root,
-            symbol,
-            &interval_label,
-            &req.start_date,
-            &req.end_date,
-        );
-        let candles = if cache_path.exists() {
-            let cached = read_candles_parquet(&cache_path)
-                .with_context(|| format!("read cache: {}", cache_path.display()))?;
-            if cached.is_empty() {
-                std::fs::remove_file(&cache_path).ok();
-                summary.cache_misses += 1;
-                anyhow::bail!(
-                    "historical_data_unavailable: {symbol} {store_tf} candle store/cache is empty; run the LS updater first"
-                );
-            } else {
-                summary.cache_hits += 1;
-                cached
-            }
-        } else {
-            summary.cache_misses += 1;
-            anyhow::bail!(
-                "historical_data_unavailable: {symbol} {store_tf} candle store/cache is unavailable; run the LS updater first"
-            );
-        };
-        let candles = filter_request_session(candles.into_iter().filter(|c| c.ts >= win_start && c.ts <= win_end).collect(), req, candle_interval);
-        let market = if req.is_us() {"us".to_string()} else {req.venue_label()};
-        let candles = proven.period_visibility(&market,&store_tf,candles).map_err(anyhow::Error::msg)?;
-        summary.request_signal_count += candles.iter().filter(|c| c.ts >= proven.request_start && c.ts <= proven.request_end).count();
+        let candles = read_candles_parquet(&cache_path)
+            .with_context(|| format!("read cache: {}", cache_path.display()))?;
         if candles.is_empty() {
-            anyhow::bail!(
-                "historical_data_unavailable: {symbol} {store_tf} has no {} session bars in the requested ET window",
-                req.session_label()
-            );
+            std::fs::remove_file(&cache_path).ok();
+            summary.cache_misses += 1;
+        } else {
+            summary.cache_hits += 1;
         }
+        let candles = filter_request_session(candles, req, candle_interval);
+        let market = if req.is_us() {"us".to_string()} else {req.venue_label()};
+        let (candles, diagnostic, _) = proven.select_rows(candles, &market, symbol, &store_tf, "self", required)
+            .map_err(anyhow::Error::msg)?;
+        summary.request_signal_count += candles.len() - diagnostic.acquired_preroll_bars;
+        summary.preroll_diagnostics.push(diagnostic);
         summary.candles_by_symbol.insert(symbol.clone(), candles);
     }
 
@@ -734,23 +752,6 @@ fn normalize_date(input: &str) -> String {
     input.replace('-', "")
 }
 
-/// 워밍업 프리롤 폭(초). **단일 시계열·다시계열 로더가 같은 값을 써야** 한다.
-///
-/// 봉수를 전략별로 정확히 계산하는 대신 넉넉히 잡는다. 캔들 스토어에 일봉
-/// 40년치가 있어 더 읽는 비용이 사실상 없고, 모자라면 구간 앞머리가 死구간으로
-/// 남아 LEAN 과 판정이 갈린다.
-pub(crate) fn warmup_span_secs(candle_interval: CandleInterval) -> i64 {
-    match candle_interval {
-        CandleInterval::Daily => 400 * 86_400,
-        CandleInterval::Weekly => 400 * 7 * 86_400,
-        CandleInterval::Monthly => 400 * 31 * 86_400,
-        CandleInterval::Yearly => 20 * 365 * 86_400,
-        // 분봉은 지표 period 300봉 상당 + 여유. 1분봉이라도 하루 380봉이라
-        // 며칠이면 충분하다.
-        CandleInterval::Minute(m) => (300i64 * m.max(1) as i64 * 60).max(5 * 86_400),
-    }
-}
-
 pub(crate) fn start_bound_ts(date: &str) -> Result<i64> {
     parse_date_time(date, "000000")
 }
@@ -769,9 +770,11 @@ pub(crate) fn request_end_bound_ts(req: &RunRequest) -> Result<i64> {
 
 fn request_bound_ts(req: &RunRequest, end: bool) -> Result<i64> {
     if !req.is_us() {
-        if end && !req.candle_interval()?.is_intraday() {
-            let date = chrono::NaiveDate::parse_from_str(&normalize_date(&req.end_date), "%Y%m%d")?;
-            return Ok(date.and_hms_opt(23, 59, 59).unwrap().and_utc().timestamp());
+        if !req.candle_interval()?.is_intraday() {
+            let date = if end { &req.end_date } else { &req.start_date };
+            let date = chrono::NaiveDate::parse_from_str(&normalize_date(date), "%Y%m%d")?;
+            let time = if end { (23, 59, 59) } else { (0, 0, 0) };
+            return Ok(date.and_hms_opt(time.0, time.1, time.2).unwrap().and_utc().timestamp());
         }
         return if end {
             end_bound_ts(&req.end_date)
@@ -822,6 +825,130 @@ fn parse_date_time(date: &str, time: &str) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct PrerollFixture(PathBuf);
+
+    impl PrerollFixture {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("sol-bt1-preroll-{}", crate::candle_wal::tx_id())))
+        }
+        fn path(&self) -> &Path { &self.0 }
+    }
+
+    impl Drop for PrerollFixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bt1_preroll_uses_the_same_canonical_rows_as_the_lean_fixture() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../backtester/tests/fixtures/preroll_inputs.json"
+        )).unwrap();
+        let condition = crate::dsl::parse_condition("sma(3) > 0", crate::dsl::Logic::And).unwrap();
+        for case in cases {
+            let tf = case["timeframe"].as_str().unwrap();
+            let market = case["market"].as_str().unwrap();
+            let (symbol, session) = if market == "us" { ("AAPL", "regular") } else { ("005930", "J") };
+            let store_period = if tf == "15m" { "1m".into() } else {
+                crate::historical_reader::normalize_timeframe(tf)
+            };
+            let root = PrerollFixture::new();
+            let path = root.path().join(format!("candle-store/{market}/{store_period}/{symbol}.csv"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let rows = case["labels"].as_array().unwrap().iter().enumerate().map(|(i, ts)| {
+                let price = 100.0 + i as f64;
+                crate::candle_csv::Row::legacy(Candle::new(ts.as_i64().unwrap(), price, price, price, price, 10.0)).encode()
+            }).collect::<String>();
+            std::fs::write(path, &rows).unwrap();
+            let req = RunRequest { market: market.into(), session: Some(session.into()), symbols: vec![symbol.into()],
+                interval: tf.into(), start_date: case["start"].as_str().unwrap().into(),
+                end_date: case["end"].as_str().unwrap().into(), ..Default::default() };
+            let requirements = preparation::strategy_requirements(tf, [Some(&condition)], None).unwrap();
+            let run = load_candle_map_with_requirements(root.path().to_str().unwrap(), &req, &requirements).await.unwrap();
+            let diag = &run.preroll_diagnostics[0];
+            let actual: Vec<_> = run.candles_by_symbol[symbol].iter().map(|c| bar_available_at(&req, c.ts).unwrap()).collect();
+            assert_eq!(serde_json::json!(actual), case["available"], "{market} {tf}");
+            let prefix = actual[..diag.acquired_preroll_bars].iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+            let json = serde_json::to_value(diag).unwrap();
+            for key in ["required_bars", "acquired_preroll_bars", "shortfall_bars", "affected_bars", "excluded_after_end_bars"] {
+                assert_eq!(json[key], case[key], "{market} {tf} {key}");
+            }
+            let digest = crate::candle_csv::sha(prefix.as_bytes());
+            assert_eq!(digest, case["prefix_sha256"], "{market} {tf}");
+            println!("Native {market} {tf}: prefix {digest} diagnostic {json}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bt1_us_monthly_macd_uses_received_depth_and_leaves_insufficient_values_missing() {
+        let source = include_str!("../../../backtester/tests/fixtures/preroll_macd_us_monthly.kis.yaml");
+        let input = include_str!("../../../backtester/tests/fixtures/preroll_macd_us_monthly.csv");
+        let doc = crate::parser::parse_yaml_str(source).unwrap();
+        let (buy, sell, graph) = crate::backtest_api::prepare_strategy(
+            &doc, &Default::default(), "1mo", "us",
+        ).unwrap();
+        let requirements = preparation::strategy_requirements(
+            "1mo", [buy.as_ref(), sell.as_ref()], graph.as_ref(),
+        ).unwrap();
+        for history in [45, 4] {
+            let root = PrerollFixture::new();
+            let path = root.path().join("candle-store/us/M/AAPL.csv");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let input = input.lines().skip(45 - history).collect::<Vec<_>>().join("\n");
+            std::fs::write(path, input + "\n").unwrap();
+            let req = RunRequest { market: "us".into(), symbols: vec!["AAPL".into()],
+                interval: "1mo".into(), start_date: "2025-07-01".into(), end_date: "2025-12-31".into(),
+                initial_capital: 100_000., ..Default::default() };
+            let loaded = load_candle_map_with_requirements(root.path().to_str().unwrap(), &req, &requirements).await.unwrap();
+            let diag = &loaded.preroll_diagnostics[0];
+            assert_eq!(diag.required_bars, 45);
+            assert_eq!(diag.acquired_preroll_bars, history);
+            assert_eq!(diag.affected_bars, if history == 4 { 6 } else { 0 });
+            let closes: Vec<_> = loaded.candles_by_symbol["AAPL"].iter().map(|c| c.close).collect();
+            let bull = crate::indicators::macd_divergence_bull(&closes, 12, 26, 9, 3, 20);
+            let active = &bull[history..];
+            let result = super::super::run(
+                &req, &loaded.candles_by_symbol, buy.as_ref(), sell.as_ref(), graph.as_ref(), None,
+            ).unwrap();
+            if history == 4 {
+                assert!(active.iter().all(|v| v.is_nan()));
+                assert!(result.trades.is_empty());
+            } else {
+                assert!(active.iter().all(|v| *v == 1.));
+                assert_eq!(result.trades.len(), 1);
+            }
+            println!("Native monthly MACD: diagnostic={} active_bull={} trades={}",
+                serde_json::to_string(diag).unwrap(), serde_json::to_string(active).unwrap(), serde_json::to_string(&result.trades).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn bt1_us_month_end_bound_excludes_july_from_a_mid_july_run() {
+        let root = PrerollFixture::new();
+        let path = root.path().join("candle-store/us/M/AAPL.csv");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = [("2025-06-01", 100.), ("2025-07-01", 999.)].into_iter().map(|(day, price)|
+            crate::candle_csv::Row::legacy(Candle::new(daily_ts(day), price, price, price, price, 10.)).encode()
+        ).collect::<String>();
+        std::fs::write(path, rows).unwrap();
+        let mut req = RunRequest { market: "us".into(), symbols: vec!["AAPL".into()],
+            interval: "1mo".into(), start_date: "2025-06-01".into(), end_date: "2025-07-15".into(),
+            initial_capital: 10000., ..Default::default() };
+        let condition = crate::dsl::parse_condition("close > 0", crate::dsl::Logic::And).unwrap();
+        let run = load_candle_map(root.path().to_str().unwrap(), &req).await.unwrap();
+        let bars = &run.candles_by_symbol["AAPL"];
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].ts, daily_ts("2025-06-30") + 20 * 3600);
+        assert_eq!(bars[0].close, 100.);
+        assert_eq!(run.preroll_diagnostics[0].excluded_after_end_bars, 1);
+        let result = super::super::run(&req, &run.candles_by_symbol, Some(&condition), None, None, None).unwrap();
+        assert!(result.trades[0].time.starts_with("2025-06-30"));
+        req.end_date = "2025-07-31".into();
+        let full = load_candle_map(root.path().to_str().unwrap(), &req).await.unwrap();
+        assert_eq!(full.candles_by_symbol["AAPL"].last().unwrap().close, 999.);
+    }
 
     #[tokio::test]
     async fn degate_minute_backtest_runs_without_calendar_and_reloads_changed_rows() {

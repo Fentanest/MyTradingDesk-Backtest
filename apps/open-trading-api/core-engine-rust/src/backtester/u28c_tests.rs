@@ -287,15 +287,14 @@ fn degate_period_clock_exposes_month_close_at_last_date_without_calendar() {
     let raw = vec![bar(ts("20261101"), 120.)];
     let end = at("2026-11-30T21:00:00Z");
     assert!(period_visibility(end - chrono::Duration::seconds(1), "us", "1mo",
-        raw.clone(), (i64::MIN, i64::MAX)).unwrap().is_empty());
-    let rows = period_visibility(end, "us", "1mo", raw, (i64::MIN, i64::MAX)).unwrap();
-    let shifted = super::super::series_loader::shift_visibility(rows, "1mo", true, true, false);
-    assert_eq!(shifted, vec![bar(end.timestamp(), 120.)]);
+        raw.clone(), i64::MAX).unwrap().is_empty());
+    let rows = period_visibility(end, "us", "1mo", raw, i64::MAX).unwrap();
+    assert_eq!(rows, vec![bar(end.timestamp(), 120.)]);
     let kr = at("2026-11-30T16:00:00Z");
     assert!(period_visibility(kr - chrono::Duration::seconds(1), "krx", "1mo",
-        vec![bar(ts("20261101"), 120.)], (i64::MIN, i64::MAX)).unwrap().is_empty());
+        vec![bar(ts("20261101"), 120.)], i64::MAX).unwrap().is_empty());
     let rows = period_visibility(kr, "krx", "1mo", vec![bar(ts("20261101"), 120.)],
-        (i64::MIN, i64::MAX)).unwrap();
+        i64::MAX).unwrap();
     assert_eq!(rows, vec![bar(kr.timestamp(), 120.)]);
     assert_eq!(domestic_visibility_label("1mo", rows[0].ts), ts("20261101"));
 }
@@ -311,19 +310,24 @@ fn degate_period_clock_week_and_year_boundaries_and_us_labels_stay_unchanged() {
         let raw = vec![bar(ts(label), 120.)];
         let kr = at(kr_end);
         assert!(period_visibility(kr - chrono::Duration::seconds(1), "krx", tf, raw.clone(),
-            (i64::MIN, i64::MAX)).unwrap().is_empty(), "{tf}");
-        let rows = period_visibility(kr, "krx", tf, raw.clone(), (i64::MIN, i64::MAX)).unwrap();
+            i64::MAX).unwrap().is_empty(), "{tf}");
+        let rows = period_visibility(kr, "krx", tf, raw.clone(), i64::MAX).unwrap();
         assert_eq!(rows, vec![bar(kr.timestamp(), 120.)], "{tf}");
         assert_eq!(domestic_visibility_label(tf, rows[0].ts), ts(label));
-        let us = super::super::series_loader::shift_visibility(raw, tf, true, true, false);
-        assert_eq!(us, vec![bar(at(us_end).timestamp(), 120.)], "{tf}");
+        let us_close = at(us_end);
+        assert!(period_visibility(us_close - chrono::Duration::seconds(1), "us", tf, raw.clone(),
+            i64::MAX).unwrap().is_empty(), "{tf}");
+        let us = period_visibility(us_close, "us", tf, raw, i64::MAX).unwrap();
+        assert_eq!(us, vec![bar(us_close.timestamp(), 120.)], "{tf}");
     }
-    // The physical US week row keeps its provider label; it is only a daily clock for "1d".
+    // The physical US week keeps its provider label. Replay uses the period's close.
     let f = Fixture::new();
     let friday = vec![bar(ts("20260911"), 200.)];
     f.bars("candle-store/us/W/AAPL.csv", &friday);
     let loader = ProvenHistoricalLoader::capture(f.root(), &request("1w", "2026-09-14")).unwrap();
-    assert_eq!(loader.us(f.root(), "AAPL", "W", None, None).unwrap(), friday);
+    assert_eq!(crate::us_candle_store::read_for_timeframe(f.root(), "AAPL", "1w", None, None), friday);
+    assert_eq!(loader.us(f.root(), "AAPL", "W", None, None).unwrap(),
+        vec![bar(at("2026-09-13T20:00:00Z").timestamp(), 200.)]);
     let daily = vec![bar(ts("20260910"), 110.)];
     f.bars("candle-store/us/D/AAPL.csv", &daily);
     assert_eq!(loader.us(f.root(), "AAPL", "D", None, None).unwrap(), daily);
@@ -348,8 +352,14 @@ fn krus2_period_store_adapters_keep_exact_period_and_missing_proof_boundary() {
         let us = crate::us_candle_store::read_for_timeframe(f.root(), "AAPL", timeframe, None, None);
         assert_eq!(kr, us, "{timeframe}");
         assert_eq!(kr, if period == "D" { rows } else { vec![rows[1]] });
-        // Physical aliases preserve the US identity view, including M/Y.
-        assert_eq!(loader.us(f.root(), "AAPL", period, None, None).unwrap(), us);
+        // The US replay read preserves OHLCV and places W/M/Y on the C1 clock.
+        let expected: Vec<_> = us.into_iter().map(|mut candle| {
+            if period != "D" {
+                candle.ts = crate::backtester::period_available_at(candle.ts, period, true).unwrap();
+            }
+            candle
+        }).collect();
+        assert_eq!(loader.us(f.root(), "AAPL", period, None, None).unwrap(), expected);
         std::fs::remove_file(f.0.join(format!("candle-store/krx/{period}/005930.csv"))).unwrap();
         std::fs::remove_file(f.0.join(format!("candle-store/us/{period}/AAPL.csv"))).unwrap();
         assert!(crate::candle_store::read_for_timeframe(f.root(), "krx", "005930", timeframe).is_empty());
@@ -380,7 +390,9 @@ async fn u28c_f1_old_row_outside_warmup_and_unverified_weekday_succeed() {
             bar(ts("20260907"), 200.),
         ],
     );
-    let loaded = load_candle_map(f.root(), &req).await.unwrap();
+    let condition = crate::dsl::parse_condition("sma(2) > 0", crate::dsl::Logic::And).unwrap();
+    let requirements = preparation::strategy_requirements("1w", [Some(&condition)], None).unwrap();
+    let loaded = load_candle_map_with_requirements(f.root(), &req, &requirements).await.unwrap();
     let candles = &loaded.candles_by_symbol["005930"];
     assert_eq!(candles.len(), 3);
     assert_eq!(candles[0].ts, at("2026-08-30T16:00:00Z").timestamp());
@@ -393,11 +405,17 @@ async fn u28c_f1_old_row_outside_warmup_and_unverified_weekday_succeed() {
     );
     let cache = crate::historical_reader::HistoricalCandleCache::new();
     let daily_req = request("1d", "2026-09-14");
+    let mut graph = plan("self");
+    graph.nodes.insert("sma".into(), RuntimeGraphNode {
+        id: "sma".into(), kind: "indicator".into(), title: "sma".into(),
+        data: json!({"indicator_id":"sma","alias":"trend","params":{"period":2},
+            "series_target":"self","series_timeframe":"1w"}).as_object().unwrap().clone(),
+    });
     let data = crate::backtester::build_graph_series(
         &cache,
         f.root(),
         &daily_req,
-        &plan("self"),
+        &graph,
         &HashMap::new(),
     )
     .unwrap();

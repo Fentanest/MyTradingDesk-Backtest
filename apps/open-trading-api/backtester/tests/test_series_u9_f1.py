@@ -32,6 +32,6 @@ async def test_u9_f1_unreceived_requested_years_are_not_a_rejection(tmp_path):
     workspace = SimpleNamespace(data_dir=tmp_path/'workspace')
     await prepare(store, workspace, ['005930'], [('spx','1y')], '1d', date(2017,1,1), date(2022,12,31))
     lines = (workspace.data_dir/'auxiliary'/LeanCodeGenerator._series_key('spx','1y')/'005930.csv').read_text().splitlines()
-    assert [line.split(',')[0] for line in lines] == ['20201231 00:00:00']
+    assert [line.split(',')[0] for line in lines] == ['20201231 21:00:00']
     assert path.read_bytes() == before
     assert not (tmp_path/'candle-store/index/us/Y').exists()

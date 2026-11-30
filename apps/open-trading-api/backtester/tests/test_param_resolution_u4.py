@@ -15,7 +15,8 @@ from kis_backtest.core.param_resolver import resolve_document
 from kis_backtest.file.loader import StrategyFileLoader
 from kis_mcp.parameter_grid import build_parameter_combinations
 from lean_backend.schemas import BacktestRunRequest
-from lean_backend.service import LeanBacktestService, strategy_warmup_bars
+from lean_backend.service import LeanBacktestService
+from lean_backend.preroll import strategy_requirements
 
 FIXTURES = Path(__file__).resolve().parents[4] / 'contracts/strategy/fixtures'
 
@@ -42,8 +43,14 @@ def test_param_request_preflight(name, mode):
     for key, expected in overrides.items():
         assert schema.effective_params[key] == expected and type(schema.effective_params[key]) is type(expected)
     assert schema.indicators[0].params['period'] == overrides['p']
-    assert strategy_warmup_bars(resolved_yaml, request.param_overrides) == max(30, overrides['p'] + 5)
+    frame = '15m' if name.startswith('F03') else '1d'
+    plan = strategy_requirements(resolved_yaml, request.param_overrides, frame, 'kr')
+    assert plan['series'] == [{'target': 'self', 'timeframe': frame,
+                               'required_bars': overrides['p']}]
     if name.startswith('F03'):
+        closed_offset = resolved_yaml.replace('candle_reference: last_closed', 'candle_reference: closed_offset')
+        offset_plan = strategy_requirements(closed_offset, request.param_overrides, frame, 'kr')
+        assert offset_plan['series'] == [{'target': 'self', 'timeframe': frame, 'required_bars': overrides['p'] + 1}]
         assert schema.indicators[0].id == 'ema'  # outside options: existing Rust behavior
         assert schema.indicators[0].params['nested'] == [42, {'enabled': False}]
         assert schema.entry.value == 42

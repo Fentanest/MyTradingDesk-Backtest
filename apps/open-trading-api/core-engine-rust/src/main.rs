@@ -155,6 +155,13 @@ mod series_ledger_store;
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--prepare-preroll") {
+        if let Err(error) = c1_preparation::preparation::run_cli() {
+            eprintln!("preroll preparation failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().is_some_and(|a| a == "--freeze-calendar-history") {
         let result = if args.len() == 3 {
             official_calendar::import::freeze(std::path::Path::new(&args[1]), std::path::Path::new(&args[2]))

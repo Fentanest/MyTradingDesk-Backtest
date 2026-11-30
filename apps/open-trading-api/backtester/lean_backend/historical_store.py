@@ -281,10 +281,12 @@ class HistoricalCandleStore:
         timeframe: str,
         start_date: date,
         end_date: date,
+        execution: bool = False,
     ) -> list[IndexBar]:
         market = market.strip().lower()
         physical = normalize_timeframe(timeframe)
         mapped = map_index_symbol(market, symbol)
+        from .preroll import current
         if market == 'us' and physical == 'Y':
             from .index_year import read_years
             try:
@@ -295,7 +297,7 @@ class HistoricalCandleStore:
                 raise CandleStoreDataError(str(exc)) from exc
             return [IndexBar(time=datetime.fromtimestamp(r['ts'], UTC).replace(tzinfo=None),
                              **dict(zip(('open', 'high', 'low', 'close', 'volume'), r['ohlcv'])))
-                    for r in rows if label_in_requested_window(
+                    for r in rows if (execution and current.get() is not None) or label_in_requested_window(
                         datetime.fromtimestamp(r['ts'], UTC), start_date, end_date,
                         timeframe=physical)]
         bars = await self._fetch(
@@ -306,6 +308,7 @@ class HistoricalCandleStore:
             start_date=start_date,
             end_date=end_date,
             index=True,
+            execution=execution,
         )
         return [
             IndexBar(
@@ -393,8 +396,22 @@ class HistoricalCandleStore:
                 )
             )
 
+        from .preroll import current as preroll
         if label_history:
-            return bars  # Full parsed label history; future labels are gated by each base C1 instant.
+            return bars  # Full validated history for a forming reference.
+        if preroll.get() is not None and execution:
+            if not index and timeframe in DAILY_TIMEFRAMES:
+                # Match Native's period view for older KST-midnight labels
+                # and multiple provider labels in the same period.
+                by_period = {}
+                for bar in bars:
+                    day = bar.time.replace(tzinfo=UTC).astimezone(KST).date()
+                    bucket, _ = period_label_bounds(day, timeframe)
+                    by_period[bucket] = bar.model_copy(update={"time": datetime.combine(day, datetime.min.time())})
+                bars = list(by_period.values())
+            # Selection owns the physical start and C1 end. Validation above
+            # still runs on every raw row and the request needs signal bars.
+            return bars
         from .provider_gaps import current
         gap_input = None if index else current.get()
         if gap_input is not None:

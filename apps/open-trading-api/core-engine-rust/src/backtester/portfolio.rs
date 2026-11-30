@@ -334,7 +334,9 @@ pub(crate) fn run_single_symbol(
         let history = &candles[..=index];
         // ROAD-DATA-3/LOOP-4: the availability timestamp is the only admission
         // clock. Later revisions and future news/fundamentals remain invisible.
-        let fundamentals = crate::backtester::point_in_time_features(feature_rows, candle.ts);
+        let settled_at = req.bar_settlements.get(&candle.ts).copied()
+            .unwrap_or_else(|| super::data_loader::bar_available_at(req, candle.ts).expect("validated replay clock"));
+        let fundamentals = crate::backtester::point_in_time_features(feature_rows, settled_at);
         if position_qty > 0 {
             row.strategy_peak_price = Some(
                 row.strategy_peak_price
@@ -356,8 +358,6 @@ pub(crate) fn run_single_symbol(
         } else {
             sync_builtin_state_from_price(&mut row, None);
         }
-        let settled_at = req.bar_settlements.get(&candle.ts).copied()
-            .unwrap_or(super::data_loader::bar_available_at(req, candle.ts).expect("validated replay clock"));
         let submission_date = super::data_loader::bar_trading_date(req, candle.ts).expect("validated bar date");
         if submission_date != daily_date { daily_date = submission_date; daily_buys = 0; }
         let regime = regimes.as_ref().map(|r| r[index]);
@@ -960,5 +960,46 @@ fn raw_strategy_signal(plan: Option<&RuntimeGraphPlan>, row: &WatchBotStockRunti
         Action::Buy => Some(if signal.position_adjustment { "SCALE_IN" } else { "ENTRY" }),
         Action::Sell => Some(if signal.position_adjustment { "SCALE_OUT" } else { "EXIT" }),
         Action::Hold => None,
+    }
+}
+
+
+#[cfg(test)]
+mod availability_tests {
+    use super::*;
+
+    #[test]
+    fn bt1_daily_feature_cursor_includes_only_the_revision_available_at_close() {
+        let source = r#"
+version: "1.2"
+metadata: {name: Close features}
+strategy:
+  id: close_features
+  entry:
+    conditions:
+      - {indicator: fund.roe, operator: greater_than, value: 5}
+"#;
+        let doc = crate::parser::parse_yaml_str(source).unwrap();
+        let plan = crate::graph_runtime::model::build_plan_from_strategy(&doc, &Default::default())
+            .unwrap().unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2025, 7, 31).unwrap();
+        let midnight = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        let close = midnight + 20 * 3600;
+        let snapshot = |value, available_at| crate::backtester::HistoricalFeatureObservation {
+            field: "roe".into(), value, source: "synthetic".into(), published_at: midnight, available_at,
+        };
+        let req = RunRequest {
+            market: "us".into(), start_date: date.to_string(), end_date: date.to_string(), interval: "1d".into(),
+            feature_observations: BTreeMap::from([("AAPL".into(), vec![
+                snapshot(0., midnight), snapshot(10., close), snapshot(0., close + 1),
+            ])]), ..Default::default()
+        };
+        let bar = Candle::new(midnight, 100., 100., 100., 100., 1000.);
+        // The raw portfolio test isolates the clock after execution preflight.
+        let (_, stats) = run_single_symbol(
+            "AAPL", 10000., &[bar], None, None, Some(&plan), None, &req, CandleInterval::Daily,
+        );
+        assert_eq!(stats.trades.len(), 1);
+        assert_eq!(stats.trades[0].price, 100.);
     }
 }

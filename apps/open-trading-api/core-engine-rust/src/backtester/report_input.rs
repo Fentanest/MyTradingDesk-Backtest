@@ -20,6 +20,8 @@ pub(crate) struct ReportInput {
     membership_mode: String,
     #[serde(default)]
     pub data_warnings: Vec<String>,
+    #[serde(default)]
+    pub preroll_diagnostics: Vec<crate::c1_preparation::preparation::PrerollDiagnostic>,
     pub provider_gaps: Option<super::super::provider_gaps::ProviderGaps>,
 }
 
@@ -50,7 +52,8 @@ impl ReportInput {
                 risk: ReportRisk { sharpe_ratio: result.metrics.risk.sharpe_ratio },
             },
             trades_count: result.trades_count, membership_mode: result.membership_mode.clone(),
-            data_warnings: result.data_warnings.clone(), provider_gaps: result.provider_gaps.clone(),
+            data_warnings: result.data_warnings.clone(), preroll_diagnostics: result.preroll_diagnostics.clone(),
+            provider_gaps: result.provider_gaps.clone(),
         }
     }
 

@@ -150,6 +150,7 @@ export interface BacktestResult {
   /** Absent on older saved runs; those retain the run_id fallback. */
   engine?: "rust" | "lean";
   provider_gaps?: ProviderGaps;
+  preroll_diagnostics?: PrerollDiagnostic[];
   /**
    * 데이터 품질 경고(감자·재상장 점프 등). 두 엔진이 같은 필드를 낸다 —
    * 있으면 이 결과의 수익률은 신뢰 불가라는 뜻이라 UI 가 배지로 띄운다.
@@ -342,4 +343,21 @@ export function providerGapMessages(gaps?: ProviderGaps): string[] {
   return gaps?.schema_version === 1 && gaps.determinate
     ? [`증권사 데이터 오류 미처리 빈칸 ${gaps.unhandled_count}개`, `제외 확정 빈칸 ${gaps.approved_excluded_count}개`, `워밍업 증권사 데이터 오류 빈칸 ${gaps.warmup_count}개`]
     : ["증권사 데이터 오류 빈칸: 과거 미측정"];
+}
+
+export interface PrerollDiagnostic {
+  market: string;
+  symbol: string;
+  timeframe: string;
+  session: string;
+  target: string;
+  required_bars: number;
+  acquired_preroll_bars: number;
+  shortfall_bars: number;
+  affected_bars: number;
+  affected_start: number | null;
+  affected_end: number | null;
+  first_ready_at: number | null;
+  excluded_after_end_bars: number;
+  message: string;
 }

@@ -191,7 +191,8 @@ async def test_primary_period_clock_matches_auxiliary_and_emitted_reader(tmp_pat
         warnings = await service._prepare_equity_daily(workspace, [symbol], start, end, interval, 'prod', market)
         assert warnings == []
         projected = await visible_rows(store, [row, future], 'self', interval, interval, start, end, market)
-        expected = last_date
+        expected = last_date.replace(hour=16, tzinfo=UTC if market == 'krx' else ZoneInfo('America/New_York'))
+        expected = expected.astimezone(UTC).replace(tzinfo=None)
         assert len(projected) == 1 and projected[0][0] == row
         assert projected[0][1] == int(expected.replace(tzinfo=UTC).timestamp())
         path = workspace.data_dir / 'equity' / ('krx' if market == 'krx' else 'usa') / 'daily' / f'{symbol.lower()}.csv'
@@ -335,7 +336,7 @@ async def test_us_index_year_midyear_start_keeps_reader_auxiliary_and_runtime_va
     projected = await visible_rows(store,bars,'spx','1y','1y',start,end,'us')
     assert values([bar for bar,_ in projected]) == expected
     assert [datetime.fromtimestamp(ts,UTC) for _,ts in projected] == [
-        datetime(2024,12,31,tzinfo=UTC),datetime(2025,12,31,tzinfo=UTC)]
+        datetime(2024,12,31,21,tzinfo=UTC),datetime(2025,12,31,21,tzinfo=UTC)]
     service = build_test_service(tmp_path,gateway=object(),candle_store=store)
     workspace = service._prepare_workspace('midyear-index')
     await prepare(store,workspace,['AAPL'],[('spx','1y')],'1y',start,end,equity_market='us')
@@ -354,7 +355,7 @@ async def test_us_index_year_midyear_start_keeps_reader_auxiliary_and_runtime_va
                                                   ['AAPL'],start,end)
     runtime = workspace.data_dir/'index/us/1y/spx.aux.csv'
     rows = runtime.read_text().splitlines()
-    assert [row.split(',')[0] for row in rows] == ['20241231 00:00:00','20251231 00:00:00']
+    assert [row.split(',')[0] for row in rows] == ['20241231 21:00:00','20251231 21:00:00']
     assert [list(map(float,line.split(',')[1:])) for line in rows] == [list(x) for x in expected]
 
 
@@ -407,13 +408,15 @@ async def test_reader_and_projection_share_period_overlap_selection(
     ('1mo',datetime(2024,6,1),date(2024,6,15),datetime(2024,6,30),datetime(2024,7,1)),
     ('1y',datetime(2024,1,1),date(2024,6,15),datetime(2024,12,31),datetime(2025,1,1)),
 ])
-async def test_partial_end_period_keeps_existing_availability_and_excludes_future_period(
+async def test_partial_end_period_excludes_the_unsettled_period_and_later_periods(
     market,target,timeframe,label,end,available,next_label,
 ):
     from lean_backend.auxiliary import visible_rows
     current = Bar(time=label,open=10,high=12,low=9,close=11,volume=7)
     future = Bar(time=next_label,open=900,high=902,low=899,close=901,volume=99)
     projected = await visible_rows(None,[current,future],target,timeframe,timeframe,label.date(),end,market)
-    assert [bar for bar,_ in projected] == [current]
-    assert datetime.fromtimestamp(projected[0][1],UTC).replace(tzinfo=None) == available
-    assert available.date() > end  # C1 availability remains after the request end.
+    assert projected == []
+    # The same physical row appears at the full period's close.
+    closed = await visible_rows(None,[current,future],target,timeframe,timeframe,label.date(),available.date(),market)
+    expected = available.replace(hour=16, tzinfo=UTC if market == "krx" else ZoneInfo("America/New_York"))
+    assert closed == [(current, int(expected.timestamp()))]

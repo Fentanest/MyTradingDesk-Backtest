@@ -136,7 +136,17 @@ export async function downloadBacktestFactsheet(jobId: string): Promise<Blob> {
   );
 }
 
-export async function checkBacktest(request: BacktestRequest): Promise<import("@/types/file").StrategyCheckResult> {
-  const response = await apiPost<{ data: import("@/types/file").StrategyCheckResult }>("/api/backtest/check", request);
-  return response.data;
+export async function checkBacktest(request: BacktestRequest, signal?: AbortSignal): Promise<import("@/types/file").StrategyCheckResult> {
+  const response = await apiPost<{ data: import("@/types/file").StrategyCheckResult }>("/api/backtest/check", request, { signal });
+  const result = response?.data;
+  const hasErrorShape = (error?: import("@/types/file").StrategyCheckError) =>
+    error == null || [error.code, error.path, error.message].every(value => typeof value === "string");
+  if (!result || typeof result.source_hash !== "string" || typeof result.context_hash !== "string" ||
+      (result.document !== null && typeof result.document?.valid !== "boolean") ||
+      (result.execution !== null && (!["supported", "unsupported", "needs_context", "unavailable"].includes(result.execution?.status) ||
+        !["rust", "lean"].includes(result.execution?.target))) ||
+      !hasErrorShape(result.document?.first_error) || !hasErrorShape(result.execution?.first_error)) {
+    throw new Error("사전 점검 응답 형식이 올바르지 않습니다.");
+  }
+  return result;
 }

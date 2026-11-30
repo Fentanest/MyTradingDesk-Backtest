@@ -28,11 +28,14 @@ use chrono::NaiveDate;
 use crate::candle::Candle;
 use crate::graph_runtime::model::{
     collect_indicator_series_refs, collect_runtime_benchmark_requests, normalize_series_timeframe,
-    resolve_runtime_benchmark_target, RuntimeBenchmarkMarket, RuntimeBenchmarkRequest,
+    resolve_runtime_benchmark_target, RuntimeBenchmarkMarket,
     RuntimeBenchmarkSeries, RuntimeGraphPlan, RuntimeSeriesContext, RuntimeSeriesRef,
 };
 
 use super::RunRequest;
+#[cfg(test)]
+use crate::graph_runtime::model::RuntimeBenchmarkRequest;
+use crate::c1_preparation::preparation::{self, PrerollDiagnostic};
 
 /// Existing post-session offset for a domestic daily series read into an
 /// intraday base. candle_store daily `ts` is UTC-midnight of the date; intraday `ts`
@@ -51,6 +54,7 @@ pub struct GraphSeriesData {
     pub base_by_symbol: HashMap<String, Vec<Candle>>,
     /// Per-symbol external series context for the graph runtime.
     pub context_by_symbol: HashMap<String, RuntimeSeriesContext>,
+    pub preroll_diagnostics: Vec<PrerollDiagnostic>,
 }
 
 #[derive(Debug)]
@@ -90,6 +94,7 @@ fn day_bound_ts(ymd: &str, end: bool) -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 fn in_range(candles: Vec<Candle>, start_ts: i64, end_ts: i64) -> Vec<Candle> {
     let mut out: Vec<Candle> = candles
         .into_iter()
@@ -120,6 +125,7 @@ fn request_time_bounds(req: &RunRequest, _is_us: bool, _base_is_intraday: bool) 
 /// Latest source timestamp that a historical beta/alpha evaluation can see.
 /// The async caller uses it to refresh the LS-only benchmark store before this
 /// synchronous loader builds the exact timestamp intersection.
+#[cfg(test)]
 pub fn required_benchmark_through_ts(
     data_root: &str,
     req: &RunRequest,
@@ -156,9 +162,7 @@ pub fn required_benchmark_through_ts(
         // The refresh consumer compares canonical store labels, not replay
         // instants. Select by settlement first, then return the bucket label.
         .map(|candle| {
-            if (!is_us || crate::domestic_index_code_for_target(&source_ref.target).is_some())
-                && matches!(source_ref.timeframe.as_str(), "1w" | "1mo" | "1y")
-            {
+            if matches!(source_ref.timeframe.as_str(), "1w" | "1mo" | "1y") {
                 super::data_loader::domestic_visibility_label(&source_ref.timeframe, candle.ts)
             } else {
                 candle.ts
@@ -317,11 +321,7 @@ pub(super) fn shift_visibility(
     is_us: bool,
     domestic_self: bool,
 ) -> Vec<Candle> {
-    if is_us && matches!(series_tf, "1w" | "1mo" | "1y") {
-        for candle in &mut candles { candle.ts = crate::backtester::period_available_at(candle.ts, series_tf, true).expect("validated series label"); }
-        return candles;
-    }
-    if !is_us && matches!(series_tf, "1w" | "1mo" | "1y") {
+    if matches!(series_tf, "1w" | "1mo" | "1y") {
         return candles; // already converted by period_visibility
     }
     if base_is_intraday && is_daily_or_coarser(series_tf) {
@@ -368,19 +368,9 @@ pub fn build_graph_series(
     let mut base_by_symbol = HashMap::new();
     let mut context_by_symbol = HashMap::new();
 
-    // 워밍업 프리롤 — 요청 구간보다 앞선 봉을 함께 읽는다.
-    //
-    // 종전에는 base 를 요청 구간으로만 잘랐다. 그러면 구간 **첫날**에 지표가
-    // 아직 안 익어(15분봉 MA20 이면 09:00~14:00) 그 사이 신호를 통째로
-    // 놓친다. 실측: 2026-02-10 시작 시 LEAN 은 09:15 부터 잡은 신호를 Rust 는
-    // 14:45 에야 잡아 같은 전략에서 거래 28건 vs 22건으로 갈렸다.
-    // 단일 시계열 로더(`data_loader`)는 이미 같은 프리롤을 쓰고 있었고,
-    // 매매는 `portfolio` 가 `signal_start_ts` 로 요청 시작일부터만 한다.
-    let warmup_span = req
-        .candle_interval()
-        .map(crate::backtester::data_loader::warmup_span_secs)
-        .unwrap_or(0);
-
+    let requirements = preparation::strategy_requirements(&base_tf, [], Some(plan))?;
+    let mut preroll_diagnostics = Vec::new();
+    let mut signal_count = 0;
     for symbol in &req.symbols {
         let is_us = req.is_us();
         let market = if benchmark_requests.is_empty() {
@@ -392,19 +382,16 @@ pub fn build_graph_series(
                 data_root, symbol,
             )?)
         };
-        let (start_ts, end_ts) = request_time_bounds(req, is_us, base_is_intraday);
-        let base_start_ts = start_ts.saturating_sub(warmup_span);
-        let mut base = in_range(
-            proven.equity(data_root, symbol, &base_tf, Some(base_start_ts), Some(end_ts))?,
-            base_start_ts,end_ts,
-        );
-
-        // Date-labelled bases evaluate at the same close clock as operands.
-        // Keep the physical store and the non-graph report axes unchanged.
-        if !base_is_intraday {
-            base = shift_visibility(base, &base_tf, true, is_us, !is_us);
-            base.retain(|c| c.ts <= end_ts);
-        }
+        let (_, end_ts) = request_time_bounds(req, is_us, base_is_intraday);
+        let (base, base_diagnostic) = proven.prepared_equity(
+            data_root, symbol, &base_tf, "self", requirements.series("self", &base_tf),
+        )?;
+        signal_count += base.len() - base_diagnostic.acquired_preroll_bars;
+        preroll_diagnostics.push(base_diagnostic);
+        // Keep minute storage labels for the base clock and report.
+        let mut base = if base_is_intraday { base } else {
+            shift_visibility(base, &base_tf, true, is_us, !is_us)
+        };
 
         let mut context = RuntimeSeriesContext {
             base_timeframe: base_tf.clone(),
@@ -439,11 +426,33 @@ pub fn build_graph_series(
             if series_ref.target == "self" && series_ref.timeframe == base_tf {
                 continue; // the base series itself
             }
-            let rows = if forming_refs.contains(series_ref) && !closed_refs.contains(series_ref) {
-                // Final period rows are optional only when no closed consumer needs them.
+            let other_equity = super::is_equity_series_target(&series_ref.target, req.market_label());
+            let optional = forming_refs.contains(series_ref) && !closed_refs.contains(series_ref);
+            let required = requirements.series(&series_ref.target, &series_ref.timeframe);
+            let rows = if optional {
                 load_rows(series_ref, false, true)?
             } else {
-                load_rows(series_ref, false, false)?
+                let (rows, diagnostic) = if series_ref.target == "self" || other_equity {
+                    let source = if other_equity { &series_ref.target } else { symbol };
+                    proven.prepared_equity(data_root, source, &series_ref.timeframe, &series_ref.target, required)?
+                } else {
+                    let raw = index_series.get(series_ref).filter(|rows| !rows.is_empty())
+                        .ok_or_else(|| format!("SERIES_INPUT_UNAVAILABLE: {}@{}", series_ref.target, series_ref.timeframe))?;
+                    let market = crate::series_fetch::index_target_spec(&series_ref.target)
+                        .map(|spec| spec.market).unwrap_or("us");
+                    let (rows, diagnostic, _) = proven.select_rows(
+                        raw.clone(), market, symbol, &series_ref.timeframe, &series_ref.target, required,
+                    )?;
+                    (rows, diagnostic)
+                };
+                preroll_diagnostics.push(diagnostic);
+                let series_us = if series_ref.target == "self" || other_equity {
+                    is_us
+                } else {
+                    crate::series_fetch::index_target_spec(&series_ref.target).is_some_and(|spec| spec.market == "us")
+                };
+                up_to(shift_visibility(rows, &series_ref.timeframe, true, series_us,
+                    !is_us && (series_ref.target == "self" || other_equity)), end_ts)
             };
             context.series.insert(series_ref.clone(), rows);
         }
@@ -489,15 +498,25 @@ pub fn build_graph_series(
                     "krx"
                 };
                 // Benchmark data absence leaves only this beta/alpha node without a value.
-                let raw=match load_benchmark_operand(cache,data_root,store_market,&request.timeframe,&resolved,request.minimum_bars) {
+                let raw=match load_benchmark_operand(cache,data_root,store_market,&request.timeframe,&resolved,0) {
                     Ok(rows)=>rows,
                     Err(BenchmarkOperandError::Unavailable(message))=>{
                         context.benchmark_errors.insert(request.node_id.clone(),message);continue;
                     }
                     Err(BenchmarkOperandError::Read(error))=>return Err(error),
                 };
-                let raw=proven.period_visibility(store_market,&request.timeframe,raw)?;
-                let raw = up_to(raw, end_ts);
+                let required = requirements.benchmark(&request.requested_target, &request.timeframe);
+                let (raw, diagnostic, _) = proven.select_rows(
+                    raw, store_market, symbol, &request.timeframe, &resolved, required,
+                )?;
+                preroll_diagnostics.push(diagnostic);
+                if raw.is_empty() {
+                    context.benchmark_errors.insert(request.node_id.clone(), format!(
+                        "SERIES_INPUT_UNAVAILABLE: backtest benchmark {resolved}@{} store 봉이 0/{}개라 준비되지 않았습니다",
+                        request.timeframe, request.minimum_bars,
+                    ));
+                    continue;
+                }
                 let source_ref = plan.nodes.get(&request.node_id)
                     .map(|node| crate::graph_runtime::model::node_series_ref(node, &base_tf))
                     .unwrap_or_else(|| RuntimeSeriesRef::new("self", &base_tf));
@@ -559,14 +578,17 @@ pub fn build_graph_series(
     }
 
     if let Some(context) = &req.provider_gap_context {
-        let start = super::data_loader::request_start_bound_ts(req).map_err(|e| e.to_string())?;
-        let end = super::data_loader::request_end_bound_ts(req).map_err(|e| e.to_string())?;
-        context.set_signal_count(base_by_symbol.values().flatten().filter(|c| c.ts >= start && c.ts <= end).count());
+        context.set_signal_count(signal_count);
         super::provider_gaps::require_signal(req, &base_by_symbol).map_err(|e| e.to_string())?;
     }
+    preroll_diagnostics.sort_by(|left, right| {
+        let (left, right) = (&left.coordinate, &right.coordinate);
+        (&left.symbol, &left.target, &left.timeframe).cmp(&(&right.symbol, &right.target, &right.timeframe))
+    });
     Ok(GraphSeriesData {
         base_by_symbol,
         context_by_symbol,
+        preroll_diagnostics,
     })
 }
 

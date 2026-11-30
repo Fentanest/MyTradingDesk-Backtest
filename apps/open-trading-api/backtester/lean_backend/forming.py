@@ -86,7 +86,7 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
                 # Rust shifts date-labelled bases/operands to C1 before C2
                 # bucketing. Keep the LEAN CSV label separate from that clock.
                 stamp = (availability(SimpleNamespace(time=label), 'self', base_timeframe, '1m', market)
-                         if daily else int(label.replace(tzinfo=clock).timestamp()))
+                         if daily and len(cols[0]) == 8 else int(label.replace(tzinfo=clock).timestamp()))
                 labels[stamp] = label
                 base.append(stamp)
                 base_rows.append((stamp, tuple(map(float, cols[1:]))))

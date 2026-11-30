@@ -8,7 +8,8 @@ def test_lean_generator_minute_switches_to_minute_paths_and_resolution() -> None
 
     assert "/Data/equity/krx/minute/{symbol}.csv" in code
     assert 'datetime.strptime(cols[0], "%Y%m%d %H:%M")' in code
-    assert 'self.krx_exchange_hours = SecurityExchangeHours.AlwaysOpen(TimeZones.Utc)' in code
+    assert "self.SetTimeZone('Asia/Seoul')" in code
+    assert 'self.krx_exchange_hours = SecurityExchangeHours.AlwaysOpen(self.TimeZone)' in code
     assert 'SymbolProperties(symbol_str, "KRW", 1, 1, 1, symbol_str)' in code
     assert "self.AddData(KRXEquity, symbol_str, equity_properties, self.krx_exchange_hours, Resolution.Minute).Symbol" in code
     # `SetWarmUp` 은 더 이상 쓰지 않는다 — 커스텀 데이터(PythonData)에서 봉을

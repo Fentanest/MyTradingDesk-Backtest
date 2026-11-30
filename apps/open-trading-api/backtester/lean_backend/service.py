@@ -307,91 +307,12 @@ DOMESTIC_INDEX_CODES = {
     "kospi200": "2001",
 }
 
-# 보조 일봉 계열 워밍업(달력일). 분봉 주 구독의 프리롤은 분봉 봉수로 재기
-# 때문에 일봉 지표에는 턱없이 모자라다 — 별도로 넉넉히 잡는다.
-# Rust `data_loader::warmup_span_secs(CandleInterval::Daily)` 와 같은 값이다.
-AUX_DAILY_WARMUP_DAYS = 400
-
 DAILY_INTERVAL_RULES = {
     "1d": None,
     "1w": "W-FRI",
     "1mo": "ME",
     "1y": "YE",
 }
-
-
-def warmup_start_date(start_date: date, warmup_bars: int, interval: str) -> date:
-    """워밍업 봉수를 **달력일**로 환산한 데이터 시작일.
-
-    거래일은 달력일의 약 70%(주말·휴장) 이므로 넉넉히 잡는다. 신호 시작일
-    이전 주문은 막지만 추가 선행 봉이 지표 초기 상태·첫 준비 시점에 영향을
-    줄 수 있다. 기간 라벨 선택을 바꾸면 신호 구간 값도 함께 대조한다.
-
-    분봉은 하루 약 380봉이라 봉수를 거래일로 먼저 나눈다.
-    """
-    if is_daily_interval(interval):
-        bars_per_day = 1.0
-    else:
-        minutes = interval_to_minutes(interval)
-        bars_per_day = max(1.0, 380.0 / minutes)
-    trading_days = warmup_bars / bars_per_day
-    # 준비 요구를 거래일에서 달력일로 넉넉히 투영한다. 이 여유는 지표의
-    # 값 준비 정의나 신호 시작일을 바꾸지 않는다.
-    return start_date - timedelta(days=int(trading_days * 1.8) + 30)
-
-
-def strategy_warmup_bars(strategy_yaml: str, param_overrides: dict[str, Any] | None = None) -> int:
-    """전략이 쓰는 지표 중 가장 긴 period + 여유.
-
-    지표는 과거 N봉이 있어야 값이 나온다. 백테스트 구간 캔들만 넣으면
-    **구간 앞머리가 통째로 死구간**이 된다 — ROC(60) 이면 첫 60거래일이
-    신호를 못 낸다. 사용자는 5개월을 백테스트했다고 보는데 실제로는 2개월만
-    돈 셈이고, 그 경계에서 엔진마다 판정이 갈린다.
-
-    그래서 요청 구간보다 이만큼 **앞선 봉을 미리 먹인다**(워밍업 프리롤).
-    미래를 훔쳐보는 게 아니다 — 실제 트레이더도 시작일에 그 이전 차트를
-    보고 있다. 오히려 안 먹이는 쪽이 비현실적이다.
-
-    일반 지표의 기존 period + 5 및 최소 30봉은 유지한다. MACD divergence는
-    생성기와 같은 공용 C1 준비 계산을 사용해 전체 line 창을 확보한다.
-    """
-    try:
-        doc = yaml.load(strategy_yaml, Loader=StrategyYamlLoader) or {}
-    except Exception:
-        return 30
-    from kis_backtest.core.param_resolver import resolve_document
-    doc, _ = resolve_document(doc, param_overrides)
-    strategy = doc.get("strategy") or {}
-    params = strategy.get("params") or {}
-
-    def resolve(value: Any) -> int | None:
-        # `$lookback` 처럼 파라미터 참조면 기본값을 따라간다.
-        if isinstance(value, str) and value.startswith("$"):
-            spec = params.get(value[1:])
-            if isinstance(spec, dict):
-                value = spec.get("default")
-            else:
-                value = spec
-        if isinstance(value, bool):
-            return None
-        return value if isinstance(value, int) else None
-
-    longest = 0
-    defined_requirement = 0
-    for indicator in strategy.get("indicators") or []:
-        if indicator.get("id") == "macd_divergence":
-            from kis_backtest.codegen.validator import IndicatorValidator
-            resolved_params = IndicatorValidator.resolve_params("macd_divergence", indicator.get("params") or {})
-            defined_requirement = max(defined_requirement,
-                IndicatorValidator._calculate_warmup("macd_divergence", resolved_params))
-        for key, raw in (indicator.get("params") or {}).items():
-            if "period" not in key and key not in {"lookback", "length", "window"}:
-                continue
-            resolved = resolve(raw)
-            if resolved and resolved > longest:
-                longest = resolved
-    # +5 는 코드젠과 동일한 여유. 교차 판정은 직전 값이 하나 더 필요하다.
-    return max(30, longest + 5, defined_requirement)
 
 
 def normalize_interval(interval: str) -> str:
@@ -872,6 +793,8 @@ class LeanBacktestService:
             raise LeanBacktestError(str(exc)) from exc
         token = current.set(gaps)
         from .equity_data import execution_as_of
+        from .preroll import current as preroll
+        preroll_token = preroll.set(None)
         as_of_token = execution_as_of.set(datetime.now(UTC))
         try:
             result = await self._perform_backtest_with_input(job_id, request)
@@ -879,6 +802,7 @@ class LeanBacktestService:
             return result
         finally:
             execution_as_of.reset(as_of_token)
+            preroll.reset(preroll_token)
             current.reset(token)
 
     async def _perform_backtest_with_input(self, job_id, request):
@@ -918,47 +842,22 @@ class LeanBacktestService:
         timings["prepare"] = time.perf_counter() - _stage
         _stage = time.perf_counter()
 
-        # 워밍업 프리롤 — 요청 구간보다 앞선 봉을 함께 실어야 지표가 첫날부터
-        # 익어 있다. `SetWarmUp` 은 코드젠이 이미 emit 하고 있었지만 CSV 에
-        # 그 구간 데이터가 없어 **무효화된 상태**였다.
-        warmup_bars = strategy_warmup_bars(strategy_yaml, request.param_overrides)
-        data_start_date = warmup_start_date(start_date, warmup_bars, request.interval)
+        from .equity_data import execution_as_of
+        from .preroll import Preparation, current as preroll, strategy_requirements
+        interval = normalize_interval(request.interval)
+        requirements = await asyncio.to_thread(
+            strategy_requirements, strategy_yaml, request.param_overrides, interval,
+            "kr" if market == "krx" else "us",
+        )
+        preparation = Preparation(requirements, start_date, end_date, market, interval,
+                                  request.session, execution_as_of.get() or datetime.now(UTC))
+        preroll.set(preparation)
 
-        # 전략이 참조하는 (계열 대상, 주기). 코드젠과 **같은 함수**를 써야
-        # "코드는 코스피 일봉을 보는데 워크스페이스엔 그 CSV 가 없다" 가 안 된다.
         from kis_backtest.codegen.generator import collect_series_references
         references = collect_series_references(schema)
-        series_refs = [(target, normalize_interval(request.interval) if tf == "context" else tf)
-                       for (target, tf), kinds in references.items() if kinds != {'forming'}]
+        series_refs = [(target, interval if tf == "context" else tf)
+                       for (target, tf), kinds in references.items() if kinds != {"forming"}]
 
-        # 보조 일봉 계열이 있으면 프리롤을 **일 단위**로도 재야 한다.
-        #
-        # CSV 를 400일치 실어도 소용이 없다 — LEAN 은 `SetStartDate` 이전 행을
-        # 아예 읽지 않으므로, 지표 워밍업 구간을 결정하는 것은 CSV 범위가 아니라
-        # `data_start_date` 다. 15분봉 20봉 기준 프리롤(약 32일)로는 코스피
-        # MA20 이 딱 20거래일치라 **요청 구간 첫날에야 익는다.** 그러면 그날
-        # 봉들이 `IsReady` 게이트에 걸려 통째로 건너뛰어진다.
-        # 실측: 2026-01-20 시작에서 첫날 매매 2건이 통째로 빠졌다(L54 vs R56).
-        if any(is_daily_interval(tf) for _target, tf in references):
-            aux_daily_start = warmup_start_date(start_date, warmup_bars, "1d")
-            data_start_date = min(data_start_date, aux_daily_start)
-
-        # 분봉 보조 계열도 **그 주기 기준**으로 프리롤을 잰다. base(가는 봉)
-        # 기준으로는 굵은 보조 봉 수가 모자라 지표가 구간 안에서야 익는다 —
-        # 보조 일봉 워밍업에서 실측으로 겪은 함정과 같다.
-        for _target, tf in series_refs:
-            tf_norm = normalize_interval(tf)
-            if tf_norm in INTRADAY_INTERVAL_MINUTES and tf_norm != normalize_interval(
-                request.interval
-            ):
-                data_start_date = min(
-                    data_start_date, warmup_start_date(start_date, warmup_bars, tf_norm)
-                )
-
-        await self.jobs.update(
-            job_id,
-            append_log=f"지표 계산에 필요한 이전 캔들 {warmup_bars}개를 준비하고 있습니다.",
-        )
         extra_series = sorted({t for t, _ in series_refs if t and t != "self"})
         if extra_series:
             await self.jobs.update(
@@ -973,7 +872,7 @@ class LeanBacktestService:
                 job_id=job_id,
                 workspace=workspace,
                 symbols=request.symbols,
-                start_date=data_start_date,
+                start_date=start_date,
                 end_date=end_date,
                 interval=request.interval,
                 mode=request.mode,
@@ -987,7 +886,7 @@ class LeanBacktestService:
             data_warnings = await self._prepare_us_data(
                 workspace=workspace,
                 symbols=request.symbols,
-                start_date=data_start_date,
+                start_date=start_date,
                 end_date=end_date,
                 interval=request.interval,
                 mode=request.mode,
@@ -996,10 +895,10 @@ class LeanBacktestService:
             )
         from .forming import prepare_forming
         await prepare_forming(self.candle_store, workspace, request.symbols, references,
-                              normalize_interval(request.interval), data_start_date, end_date,
+                              interval, preparation.data_start, end_date,
                               market, self._load_equity_intraday)
         benchmark_symbol = await self._prepare_result_benchmark_data(
-            job_id, workspace, market, request.interval, data_start_date, end_date
+            job_id, workspace, market, request.interval, start_date, end_date
         )
         for warning in data_warnings:
             await self.jobs.update(job_id, append_log=warning)
@@ -1034,7 +933,7 @@ class LeanBacktestService:
             slippage=costs.slippage,
             initial_capital=request.initial_capital,
             # 데이터는 프리롤 시작일부터 읽고, 매매는 요청 시작일부터.
-            data_start_date=data_start_date.isoformat(),
+            data_start_date=preparation.data_start.isoformat(),
         )
         benchmark_warnings: list[str] = []
         benchmark_snapshot = await self._prepare_runtime_benchmark_data(
@@ -1042,10 +941,11 @@ class LeanBacktestService:
             schema,
             config,
             request.symbols,
-            data_start_date,
+            start_date,
             end_date,
             warnings=benchmark_warnings,
         )
+        config.data_start_date = preparation.data_start.isoformat()
         data_warnings.extend(benchmark_warnings)
         for warning in benchmark_warnings:
             await self.jobs.update(job_id, append_log=warning)
@@ -1104,6 +1004,8 @@ class LeanBacktestService:
         )
         await self.jobs.update(job_id, append_log="백테스트 결과 정리를 마쳤습니다.")
         if isinstance(result, dict):
+            if preparation.diagnostics:
+                result["preroll_diagnostics"] = preparation.diagnostics
             result.setdefault("assumptions", {})["effective_risk_policy"] = risk_policy
             result["stage_timings"] = {
                 name: round(seconds, 3) for name, seconds in timings.items()
@@ -1289,7 +1191,8 @@ class LeanBacktestService:
     ) -> list[str]:
         warnings = []
         for symbol in symbols:
-            bars = await self._load_equity_intraday(symbol, start_date, end_date, interval, market)
+            bars = await self._load_equity_intraday(symbol, start_date, end_date, interval, market,
+                                                    prepare_primary=True)
             window = [b for b in bars if signal_start is None or b.time.date() >= signal_start]
             warnings.extend(scan_corporate_event_jumps(window, symbol))
             from .provider_gaps import current
@@ -1305,10 +1208,8 @@ class LeanBacktestService:
     async def _prepare_auxiliary_data(self, workspace, symbols, series_refs, interval, start_date, end_date, market):
         from .auxiliary import prepare
         try:
-            # Daily/period primary inputs already carry their requested warmup.
-            auxiliary_start = start_date if is_daily_interval(interval) else start_date - timedelta(days=AUX_DAILY_WARMUP_DAYS)
             await prepare(self.candle_store, workspace, symbols, series_refs or [],
-                          normalize_interval(interval), auxiliary_start,
+                          normalize_interval(interval), start_date,
                           end_date, equity_market=market, equity_reader=self._load_equity_intraday)
         except (CandleStoreError, ValueError) as exc:
             raise LeanBacktestError(with_code("SERIES_INPUT_UNAVAILABLE: auxiliary", str(exc))) from exc
@@ -1338,6 +1239,8 @@ class LeanBacktestService:
         from kis_backtest.codegen.generator import collect_indicator_series
 
         from .auxiliary import visible_rows
+        from .preroll import current, market_clock
+        prep = current.get()
         base_timeframe = normalize_interval(config.interval)
         scopes = {alias: (target, base_timeframe if tf == 'context' else normalize_interval(tf))
                   for alias, (target, tf) in collect_indicator_series(schema).items()}
@@ -1348,6 +1251,7 @@ class LeanBacktestService:
         timeframe = base_timeframe
         market = "us" if config.market == "us" else "krx"
         required_by_target: dict[tuple[str, str, bool], int] = {}
+        benchmark_targets = {}
         indicator_periods = {
             (indicator.alias or indicator.id): max(
                 int(indicator.params.get("period", 252)), 2
@@ -1357,6 +1261,9 @@ class LeanBacktestService:
         }
         for (_symbol, alias), target in resolved.items():
             key = (target, scope(alias)[1], auxiliary_scope(alias))
+            indicator = next(indicator for indicator in schema.get_unique_indicators()
+                             if (indicator.alias or indicator.id) == alias)
+            benchmark_targets.setdefault(key, set()).add(indicator.benchmark_target or "auto")
             required_by_target[key] = max(
                 required_by_target.get(key, 0),
                 indicator_periods[alias] + 1,
@@ -1373,14 +1280,21 @@ class LeanBacktestService:
                     timeframe=timeframe,
                     start_date=start_date,
                     end_date=end_date,
+                    **({"execution": True} if prep is not None else {}),
                 )
             except CandleStoreRangeError as exc:
                 notice(f"비교 지수 {target} 자료 없음: {exc}")
                 stored = []
 
-            projected = (await visible_rows(self.candle_store, stored, target, timeframe,
-                         base_timeframe, start_date, end_date) if auxiliary_scope_enabled
-                         else [(bar, None) for bar in stored])
+            if prep is not None:
+                projected = await asyncio.to_thread(
+                    prep.select, stored, market, target, timeframe, target,
+                    benchmark_targets=benchmark_targets[(target, timeframe, auxiliary_scope_enabled)],
+                )
+            else:
+                projected = (await visible_rows(self.candle_store, stored, target, timeframe,
+                             base_timeframe, start_date, end_date, market) if auxiliary_scope_enabled
+                             else [(bar, None) for bar in stored])
             converted: list[str] = []
             for bar, visible_at in projected:
                 values = [bar.open, bar.high, bar.low, bar.close, bar.volume]
@@ -1389,12 +1303,12 @@ class LeanBacktestService:
                     or bar.close <= 0
                 ):
                     continue
-                if not auxiliary_scope_enabled:
+                if visible_at is None:
                     stamp = bar.time.strftime("%Y%m%d" if daily else "%Y%m%d %H:%M")
                 else:
-                    ts = visible_at
-                    clock = UTC if is_daily_interval(base_timeframe) else ZoneInfo('Asia/Seoul')
-                    stamp = datetime.fromtimestamp(ts, clock).strftime('%Y%m%d %H:%M:%S')
+                    clock = market_clock(market, base_timeframe)
+                    fmt = "%Y%m%d %H:%M:%S" if daily or auxiliary_scope_enabled else "%Y%m%d %H:%M"
+                    stamp = datetime.fromtimestamp(visible_at, clock).strftime(fmt)
                 converted.append(stamp + "," + ",".join(str(value) for value in values))
             if len(converted) < required:
                 notice(f"비교 지수 {target}의 유효 캔들이 {len(converted)}/{required}개입니다.")
@@ -1465,22 +1379,35 @@ class LeanBacktestService:
         self, workspace, symbols, start_date, end_date, interval, mode, market, signal_start=None,
         series_refs=None,
     ) -> list[str]:
+        from .preroll import current
+        prep = current.get()
         warnings = []
         for symbol in symbols:
             bars = await self._load_equity_daily(symbol, start_date, end_date, interval, market)
-            window = [bar for bar in bars if signal_start is None or bar.time.date() >= signal_start]
-            warnings.extend(scan_corporate_event_jumps(window, symbol))
             try:
-                bars = await project_periods(self.candle_store, bars, normalize_interval(interval),
-                                             start_date, end_date, market)
+                if prep is not None:
+                    projected = await asyncio.to_thread(
+                        prep.select, bars, market, symbol, normalize_interval(interval), "self",
+                    )
+                    from .provider_gaps import current as provider_gaps
+                    gap_input = provider_gaps.get()
+                    if gap_input is not None:
+                        period = {"1d": "D", "1w": "W", "1mo": "M", "1y": "Y"}[normalize_interval(interval)]
+                        gap_input.observe_prepared(market, symbol, period, bars, projected)
+                    bars = [bar.model_copy(update={"time": datetime.fromtimestamp(stamp, UTC).replace(tzinfo=None)})
+                            for bar, stamp in projected]
+                else:
+                    bars = await project_periods(self.candle_store, bars, normalize_interval(interval),
+                                                 start_date, end_date, market)
             except (CandleStoreError, ValueError) as exc:
                 raise LeanBacktestError(str(exc)) from exc
-            from .provider_gaps import current
-            if current.get() is not None:
-                bars = current.get().final_bars(symbol, bars, normalize_interval(interval), derived_daily=False)
+            window = [bar for bar in bars if signal_start is None or bar.time.date() >= signal_start]
+            warnings.extend(scan_corporate_event_jumps(window, symbol))
+            from .provider_gaps import current as provider_gaps
+            if provider_gaps.get() is not None:
+                bars = provider_gaps.get().final_bars(symbol, bars, normalize_interval(interval), derived_daily=False)
             write_equity_csv(bars, workspace.data_dir / "equity" / EQUITY_INPUTS[market]["store"]
-                             / "daily" / f"{symbol.lower()}.csv", daily=True, market=market,
-                             periodic=normalize_interval(interval) != "1d")
+                             / "daily" / f"{symbol.lower()}.csv", daily=True, market=market, periodic=True)
         await self._prepare_auxiliary_data(workspace, symbols, series_refs, interval, start_date, end_date, market)
         return warnings
 
@@ -1492,13 +1419,14 @@ class LeanBacktestService:
                 market=market, symbol=symbol, timeframe=period,
                 start_date=start_date, end_date=end_date, execution=True,
             )
-            return [bar for bar in bars if label_in_requested_window(
+            from .preroll import current
+            return bars if current.get() is not None else [bar for bar in bars if label_in_requested_window(
                 bar.time, start_date, end_date, timeframe=period)]
         except CandleStoreError as exc:
             kind = EQUITY_INPUTS[market]["name"] + " 일봉" if period == "D" else "주식 기간봉"
             raise LeanBacktestError(candle_store_guidance(exc, symbol, kind)) from exc
 
-    async def _load_equity_intraday(self, symbol, start_date, end_date, interval, market):
+    async def _load_equity_intraday(self, symbol, start_date, end_date, interval, market, *, prepare_primary=False):
         profile = EQUITY_INPUTS[market]
         minutes = interval_to_minutes(interval)
         native = minutes > 1 and self.candle_store.has_equity_period(market, symbol, f"{minutes}m")
@@ -1510,7 +1438,20 @@ class LeanBacktestService:
                 market=market, symbol=symbol, timeframe=f"{minutes}m" if native else "1m",
                 start_date=start_date, end_date=end_date, execution=True,
             )
-            return project_minutes(bars, minutes, market, native=native)
+            projected = project_minutes(bars, minutes, market, native=native)
+            from .preroll import current
+            prep = current.get()
+            if prep is not None and prepare_primary:
+                selected = await asyncio.to_thread(
+                    prep.select, projected, market, symbol, normalize_interval(interval), "self", minute_end_label=True,
+                )
+                from .provider_gaps import current as provider_gaps
+                if provider_gaps.get() is not None:
+                    provider_gaps.get().observe_prepared(
+                        market, symbol, f"{minutes}m" if native else "1m", bars, selected, minutes=minutes,
+                    )
+                return [bar for bar, _ in selected]
+            return projected
         except (CandleStoreError, ValueError) as exc:
             if isinstance(exc, CandleStoreError):
                 raise LeanBacktestError(candle_store_guidance(exc, symbol, profile["name"] + " 분봉")) from exc
@@ -1918,13 +1859,13 @@ class LeanBacktestService:
         values = equity_series.get("values", [])
         curve: dict[str, float] = {}
         daily = is_daily_interval(interval)
-        market_zone = ZoneInfo("Asia/Seoul" if market == "krx" else "America/New_York")
+        market_zone = UTC if daily else ZoneInfo("Asia/Seoul" if market == "krx" else "America/New_York")
         for point in values:
             if not isinstance(point, list) or len(point) < 2:
                 continue
             try:
-                # LEAN chart x-values are UTC epoch seconds.  Labels are market
-                # calendar values, so never let the container's TZ choose them.
+                # Daily-frame close clocks carry the canonical date in UTC.
+                # Intraday chart keys use the same market clock as primary CSV.
                 dt = datetime.fromtimestamp(point[0], tz=market_zone)
             except (TypeError, ValueError, OSError):
                 continue
