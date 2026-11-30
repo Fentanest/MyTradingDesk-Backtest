@@ -10,8 +10,8 @@ import pytest
 import yaml
 from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator
 from kis_backtest.file.loader import StrategyFileLoader
-from lean_backend.auxiliary import prepare
 from kis_backtest.models.market_data import Bar
+from lean_backend.auxiliary import prepare
 from lean_service_service_builder_support import build_test_service
 
 

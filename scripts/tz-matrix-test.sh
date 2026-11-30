@@ -76,7 +76,8 @@ run_suite() {
 	engine)    (cd "$ROOT/apps/open-trading-api/core-engine-rust" && cargo test -q ) ;;
 	# LEAN chart epoch labels must be rendered in the market zone, never the
 	# host/container zone.  These tests cover KRX equity and per-symbol curves.
-	backtester) (cd "$ROOT" && "${MTD_TEST_PYTHON:-$ROOT/.venv-tests/bin/python}" -m pytest -q \
+	backtester) (cd "$ROOT" && CORE_ENGINE_PREPARE_BIN="$backtester_prepare_bin" \
+	    "${MTD_TEST_PYTHON:-$ROOT/.venv-tests/bin/python}" -m pytest -q \
 	    apps/open-trading-api/backtester/tests/test_lean_service_intraday_equity_curve.py \
 	    apps/open-trading-api/backtester/tests/test_lean_service_intraday_symbol_curve.py ) ;;
 	nxt-calendar) python3 -m unittest discover -s "$ROOT/scripts/tests" -p "test_nxt_calendar.py" ;;
@@ -125,8 +126,20 @@ fail=0        # 존마다 결과가 갈린 스위트 (= 진짜 시간대 결함)
 uniform=0     # 네 존에서 똑같이 실패한 스위트 (= 시간대 무관, 별개 문제)
 flaky=0       # 대조군도 흔들린 스위트 (= 비결정적, 시간대 판정 불가)
 skip=0
+backtester_prepare_bin="${CORE_ENGINE_PREPARE_BIN:-}"
 for suite in "${SUITES[@]}"; do
 	echo "════ $suite"
+	if [ "$suite" = backtester ] && [ -z "$backtester_prepare_bin" ]; then
+		core_dir="$ROOT/apps/open-trading-api/core-engine-rust"
+		# Cargo test builds a test harness. LEAN preparation needs the host binary.
+		if ! (cd "$core_dir" && cargo build --locked --bin core-engine-rust --target-dir "$core_dir/target"); then
+			echo "   ⏭  미실행 — 백테스트 프리롤 바이너리 빌드 실패" >&2
+			skip=1
+			continue
+		fi
+		# Use this build even if another profile has an older binary.
+		backtester_prepare_bin="$core_dir/target/debug/core-engine-rust"
+	fi
 	suite_results=""
 	for tz in "${ZONES[@]}"; do
 		# TZ 는 호스트 프로세스와 컨테이너 양쪽에 걸어야 한다(docker 스위트용).

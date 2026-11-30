@@ -1,16 +1,19 @@
 """Canonical synthetic CSV and expected prefix shared with the Rust Native test."""
+import json
 from datetime import UTC, date, datetime
 from hashlib import sha256
-import json
 from pathlib import Path
 
 import httpx
 import pytest
-
 from lean_backend.historical_store import HistoricalCandleStore
-from lean_backend.preroll import Preparation, current, market_clock, strategy_requirements
+from lean_backend.preroll import (
+    Preparation,
+    current,
+    market_clock,
+    strategy_requirements,
+)
 from lean_service_service_builder_support import build_test_service
-
 
 CASES = json.loads(Path(__file__).with_name("fixtures").joinpath("preroll_inputs.json").read_text())
 STRATEGY = """

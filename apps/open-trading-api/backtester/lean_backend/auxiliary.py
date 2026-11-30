@@ -58,6 +58,7 @@ async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *
         LeanCodeGenerator,
         is_equity_series_target,
     )
+
     from .preroll import current, market_clock
     prep = current.get()
     for target, timeframe in sorted(set(refs)):
@@ -89,8 +90,8 @@ async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *
                     minute_end_label=market is None and timeframe.endswith("m"),
                 )
             if prep is not None and not market and timeframe in {"1d", "1w", "1mo", "1y"}:
-                from .provider_gaps import current as provider_gaps
                 from .historical_store import normalize_timeframe
+                from .provider_gaps import current as provider_gaps
                 if provider_gaps.get() is not None:
                     provider_gaps.get().observe_prepared(
                         source_market, source, normalize_timeframe(timeframe), rows, projected,

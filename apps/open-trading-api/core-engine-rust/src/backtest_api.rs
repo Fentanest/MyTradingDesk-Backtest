@@ -978,13 +978,6 @@ fn enqueue_backtest_grid_job(
     )
 }
 
-/// 지수 계열 워밍업 여유(달력일). 일봉 MA200 도 익을 만큼 넉넉하게 잡는다.
-/// 남으면 백테스트 구간 밖이라 무해하고, 모자라면 구간 앞머리에서 지표가
-/// 안 익어 조건이 조용히 거짓이 된다.
-
-/// 백테스트용 지수 계열. E2의 canonical index store가 요청 창을 모두 덮어야
-/// 하고, 부족하면 E1 `consumer_store_miss`를 남기고 명시 실패한다.
-#[allow(clippy::too_many_arguments)]
 /// Keep a reason's own code; add `code` only to an uncoded reason (LEAN `with_code`).
 fn with_code(code: &str, reason: String) -> String {
     if reason_code(&reason).0.is_some() { reason } else { format!("{code}: {reason}") }

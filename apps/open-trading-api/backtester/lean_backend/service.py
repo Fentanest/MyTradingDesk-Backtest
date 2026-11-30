@@ -843,7 +843,8 @@ class LeanBacktestService:
         _stage = time.perf_counter()
 
         from .equity_data import execution_as_of
-        from .preroll import Preparation, current as preroll, strategy_requirements
+        from .preroll import Preparation, strategy_requirements
+        from .preroll import current as preroll
         interval = normalize_interval(request.interval)
         requirements = await asyncio.to_thread(
             strategy_requirements, strategy_yaml, request.param_overrides, interval,

@@ -14,9 +14,9 @@ from kis_backtest.codegen.generator import (
 from kis_backtest.core.param_resolver import resolve_document
 from kis_backtest.file.loader import StrategyFileLoader
 from kis_mcp.parameter_grid import build_parameter_combinations
+from lean_backend.preroll import strategy_requirements
 from lean_backend.schemas import BacktestRunRequest
 from lean_backend.service import LeanBacktestService
-from lean_backend.preroll import strategy_requirements
 
 FIXTURES = Path(__file__).resolve().parents[4] / 'contracts/strategy/fixtures'
 
