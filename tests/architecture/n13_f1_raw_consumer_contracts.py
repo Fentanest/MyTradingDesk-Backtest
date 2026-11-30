@@ -453,18 +453,20 @@ def _check_sources(sources: dict[str, str]) -> tuple[set[tuple[str, str]], int]:
             assert token in bodies[key], f"missing boundary {token!r}: {key}"
 
     # Both market inputs delegate through the shared conversion/proof boundary.
-    conversion = _function(
-        sources["apps/open-trading-api/core-engine-rust/src/backtester/data_loader.rs"],
-        "load_historical_series",
-    )
+    data_loader = sources["apps/open-trading-api/core-engine-rust/src/backtester/data_loader.rs"]
+    conversion = _function(data_loader, "read_historical_series")
     assert "self.load(" in conversion
     assert "(inputs.read_period)(" in conversion
-    assert "self.period_visibility(" in conversion
 
-    loader = _function(
-        sources["apps/open-trading-api/core-engine-rust/src/backtester/data_loader.rs"],
-        "load",
-    )
+    historical = _function(data_loader, "load_historical_series")
+    assert "self.read_historical_series(" in historical
+    assert "self.period_visibility(" in historical
+    prepared = _function(data_loader, "prepared_equity")
+    assert "self.read_historical_series(" in prepared
+    assert "self.select_rows(" in prepared
+    assert "self.period_visibility(" in _function(data_loader, "select_rows")
+
+    loader = _function(data_loader, "load")
     # BADROW passes the same protected loader generation to its physical-gap read.
     assert "load_required_with_generation(" in loader
     assert "read_required(" in loader
