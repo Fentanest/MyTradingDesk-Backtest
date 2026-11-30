@@ -1,0 +1,18 @@
+version: '1.2'
+metadata:
+  name: D10 synthetic MACD preroll
+strategy:
+  id: d10_macd
+  position_sizing:
+    basis: fixed_qty
+    value: 1
+  indicators:
+    - id: macd_divergence
+      alias: div
+      params: {}
+  entry:
+    conditions:
+      - indicator: div
+        indicator_output: bull
+        operator: greater_than
+        value: 0

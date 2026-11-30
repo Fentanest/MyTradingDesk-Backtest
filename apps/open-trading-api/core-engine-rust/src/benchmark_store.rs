@@ -140,6 +140,7 @@ pub(crate) fn read_optional(
 /// newest completed asset bar that this evaluation can see.  Length alone is
 /// not freshness: a one-time seed may remain large while every later asset
 /// timestamp is missing from the benchmark.
+#[cfg(test)]
 pub fn covers(candles: &[Candle], minimum_bars: usize, required_through_ts: Option<i64>) -> bool {
     let usable = candles
         .iter()

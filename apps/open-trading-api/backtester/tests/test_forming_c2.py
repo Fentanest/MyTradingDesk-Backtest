@@ -200,7 +200,7 @@ async def test_c2_rust_forming_only_without_upper_and_missing_peer(monkeypatch,t
                 if kwargs['symbol'] == 's' else [])
     store.fetch_equity = optional_upper
     await prepare_forming(store,work,['s','s2'],{('self','1mo'):{'forming'}},'1d',date(2026,8,1),date(2026,9,30),'us',AsyncMock(return_value=[]))
-    assert (work.data_dir/'auxiliary/self_1mo/s.csv').read_text().splitlines() == ['20260831 00:00:00,200,200,200,200,1']
+    assert (work.data_dir/'auxiliary/self_1mo/s.csv').read_text().splitlines() == ['20260831 20:00:00,200,200,200,200,1']
     assert (work.data_dir/'auxiliary/self_1mo/s2.csv').read_text() == ''
     # Read actual projected bytes via the generated runtime helper.
     stub,symbol = runtime(gen,monkeypatch,work.data_dir)

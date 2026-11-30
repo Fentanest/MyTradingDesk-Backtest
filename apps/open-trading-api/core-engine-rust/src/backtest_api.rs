@@ -978,14 +978,6 @@ fn enqueue_backtest_grid_job(
     )
 }
 
-/// 지수 계열 워밍업 여유(달력일). 일봉 MA200 도 익을 만큼 넉넉하게 잡는다.
-/// 남으면 백테스트 구간 밖이라 무해하고, 모자라면 구간 앞머리에서 지표가
-/// 안 익어 조건이 조용히 거짓이 된다.
-const INDEX_SERIES_LOOKBACK_DAYS: i64 = 420;
-
-/// 백테스트용 지수 계열. E2의 canonical index store가 요청 창을 모두 덮어야
-/// 하고, 부족하면 E1 `consumer_store_miss`를 남기고 명시 실패한다.
-#[allow(clippy::too_many_arguments)]
 /// Keep a reason's own code; add `code` only to an uncoded reason (LEAN `with_code`).
 fn with_code(code: &str, reason: String) -> String {
     if reason_code(&reason).0.is_some() { reason } else { format!("{code}: {reason}") }
@@ -1000,30 +992,17 @@ async fn load_backtest_index_series(
     spec: crate::series_fetch::IndexTargetSpec,
     target: &str,
     timeframe: &str,
-    request: &backtester::RunRequest,
+    _request: &backtester::RunRequest,
 ) -> Result<Vec<crate::candle::Candle>, String> {
-    let to_ymd = |value: &str| value.replace('-', "");
-    let end = to_ymd(&request.end_date);
-    let start = chrono::NaiveDate::parse_from_str(&to_ymd(&request.start_date), "%Y%m%d")
-        .ok()
-        .and_then(|d| d.checked_sub_signed(chrono::Duration::days(INDEX_SERIES_LOOKBACK_DAYS)))
-        .map(|d| d.format("%Y%m%d").to_string())
-        .unwrap_or_else(|| to_ymd(&request.start_date));
-
     let inputs = spec.backtest_inputs();
-    // Range-bound daily reads and store reads are input adapters. Both resolve
-    // to the same canonical proof-bearing index store; neither invokes a broker.
-    let candles = if let Some(code) = spec.domestic_code.filter(|_| timeframe == "1d") {
-        crate::series_fetch::load_domestic_index_series_range(state, code, timeframe, &start, &end).await
-    } else {
-        crate::benchmark_store::read(&state.historical_candles, &state.data_root, spec.market, timeframe, target)
-    }.map_err(|e| if inputs.preserved_error_prefix.is_some_and(|prefix| e.starts_with(prefix)) { e }
+    // The proved index store supplies all received rows. Preparation performs
+    // the per-series selection after resolving the strategy's actual depth.
+    let candles = crate::benchmark_store::read(
+        &state.historical_candles, &state.data_root, spec.market, timeframe, target,
+    ).map_err(|e| if inputs.preserved_error_prefix.is_some_and(|prefix| e.starts_with(prefix)) { e }
         else { format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: {e}") })?;
     validate_backtest_index_series(&candles, target, timeframe)?;
-    info!(
-        "backtest index series {target}@{timeframe}: candle-store {} bars ({start}~{end})",
-        candles.len()
-    );
+    info!("backtest index series {target}@{timeframe}: candle-store {} bars", candles.len());
     Ok(candles)
 }
 
@@ -1147,77 +1126,8 @@ async fn execute_backtest(
                 index_map.insert(source_ref,candles);
             }
         }
-        // beta/alpha benchmark series are a separate LS-only capability. Seed
-        // their persistent store before the synchronous replay loader reads it.
-        let benchmark_requests =
-            graph_runtime::model::collect_runtime_benchmark_requests(plan, &base_tf);
-        for symbol in request
-            .symbols
-            .iter()
-            .filter(|_| !benchmark_requests.is_empty())
-        {
-            let market = if request.is_us() {
-                graph_runtime::model::RuntimeBenchmarkMarket::Us
-            } else {
-                crate::series_fetch::benchmark_market_for_symbol(&state.data_root, symbol).map_err(series_input_error)?
-            };
-            let selected_session = request.session_label();
-            let session = match market {
-                graph_runtime::model::RuntimeBenchmarkMarket::Kospi
-                | graph_runtime::model::RuntimeBenchmarkMarket::Kosdaq => {
-                    match request.venue_label().as_str() {
-                        "krx" => Some("J"),
-                        "nxt" => Some("NX"),
-                        "unified" => Some("UN"),
-                        _ => None,
-                    }
-                }
-                graph_runtime::model::RuntimeBenchmarkMarket::Us => Some(selected_session.as_str()),
-            };
-            for benchmark in &benchmark_requests {
-                // Benchmark data absence is not a run failure: the beta/alpha
-                // node alone is left without a value (see build_graph_series).
-                let Ok(required_through_ts) = backtester::required_benchmark_through_ts(
-                    &state.data_root,
-                    request,
-                    plan,
-                    symbol,
-                    benchmark,
-                    &index_map,
-                ) else { continue };
-                crate::series_fetch::validate_benchmark_session(
-                    market,
-                    &benchmark.timeframe,
-                    session,
-                )?;
-                let target = graph_runtime::model::resolve_runtime_benchmark_target(
-                    &benchmark.requested_target,
-                    market,
-                )?;
-                if benchmark.timeframe == "1y" {
-                    let spec = crate::series_fetch::index_target_spec(&target)
-                        .ok_or_else(|| format!("SERIES_TARGET_UNSUPPORTED: series_target={target}"))?;
-                    if let Err(error) =
-                        load_backtest_index_series(state, spec, &target, &benchmark.timeframe, request).await
-                    {
-                        warn!("benchmark {target}@{} unavailable: {error}", benchmark.timeframe);
-                    }
-                    continue;
-                }
-                if let Err(error) = crate::series_fetch::load_or_fetch_runtime_benchmark(
-                    state,
-                    market,
-                    &target,
-                    &benchmark.timeframe,
-                    benchmark.minimum_bars,
-                    required_through_ts,
-                )
-                .await
-                {
-                    warn!("benchmark {target}@{} unavailable: {error}", benchmark.timeframe);
-                }
-            }
-        }
+        // Runtime beta/alpha reads the canonical benchmark store in the
+        // synchronous loader. A short prefix must not enqueue collection.
         let data = backtester::build_graph_series(
             &state.historical_candles,
             &state.data_root,
@@ -1266,10 +1176,17 @@ async fn execute_backtest(
             benchmark_curve.as_ref(),
             &data.context_by_symbol,
         )
+        .map(|mut result| {
+            result.preroll_diagnostics = data.preroll_diagnostics;
+            result
+        })
         .map_err(|err| err.to_string()));
     }
 
-    let load_summary = backtester::load_candle_map(&state.data_root, request)
+    let requirements = crate::c1_preparation::preparation::strategy_requirements(
+        &request.interval, [buy.as_ref(), sell.as_ref()], graph_plan.as_ref(),
+    )?;
+    let load_summary = backtester::load_candle_map_with_requirements(&state.data_root, request, &requirements)
         .await
         .map_err(|err| err.to_string())?;
     info!(
@@ -1290,6 +1207,10 @@ async fn execute_backtest(
         graph_plan.as_ref(),
         benchmark_curve.as_ref(),
     )
+    .map(|mut result| {
+        result.preroll_diagnostics = load_summary.preroll_diagnostics;
+        result
+    })
     .map_err(|err| err.to_string()))
 }
 
@@ -1364,12 +1285,8 @@ mod tests {
             let old = ts - 60*86400;
             std::fs::write(&path, format!("{old},10,12,9,11,2\n")).unwrap();
             let loaded = super::load_backtest_index_series(&state, spec, target, timeframe, &req).await;
-            if target == "kospi" && timeframe == "1d" {
-                // This range reader has no row inside its actual requested range.
-                assert_eq!(loaded.unwrap_err(), format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: candle-store miss index_kr:krx:001:D"));
-            } else {
-                assert_eq!(loaded.unwrap(), vec![crate::candle::Candle::new(old,10.,12.,9.,11.,2.)]);
-            }
+            // The entire received series is eligible for row-count preparation.
+            assert_eq!(loaded.unwrap(), vec![crate::candle::Candle::new(old,10.,12.,9.,11.,2.)]);
             std::fs::remove_file(&path).unwrap();
             assert!(super::load_backtest_index_series(&state, spec, target, timeframe, &req).await.unwrap_err()
                 .starts_with("SERIES_INPUT_UNAVAILABLE:"));

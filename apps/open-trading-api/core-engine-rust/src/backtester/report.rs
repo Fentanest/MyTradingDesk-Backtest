@@ -158,6 +158,8 @@ pub struct BacktestResult {
     /// 숨기지도 조작하지도 않고 **"이 숫자는 신뢰 불가"를 명시**한다.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub data_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) preroll_diagnostics: Vec<crate::c1_preparation::preparation::PrerollDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_gaps: Option<super::provider_gaps::ProviderGaps>,
 }
@@ -317,6 +319,8 @@ fn common_factsheet_lines(result: &input::ReportInput) -> Vec<String> {
             membership_mode_label(result.membership_mode())
         ),
     ]);
+    lines.extend(result.preroll_diagnostics.iter().filter(|item| item.shortfall_bars > 0)
+        .map(|item| item.message.clone()));
     lines.extend(super::provider_gaps::lines(result.provider_gaps.as_ref()));
     lines
 }

@@ -115,8 +115,6 @@ def project_minutes(bars, minutes, market, *, native=False, as_of=None):
 
 async def project_periods(store, bars, interval, start, end, market):
     """Primary and auxiliary bars consume the same source availability clock."""
-    if interval == '1d':
-        return bars
     from .auxiliary import visible_rows
     projected = await visible_rows(store, bars, 'self', interval, interval, start, end, market)
     if not projected:

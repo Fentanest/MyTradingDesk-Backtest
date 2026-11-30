@@ -1,5 +1,23 @@
 FROM docker:cli AS docker-cli
 
+FROM rust:1.95-slim-bookworm AS core-builder
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /usr/src/app
+COPY core-engine-rust/Cargo.toml core-engine-rust/Cargo.lock ./
+COPY contracts/candle-ingestion-seed-manifest.json /usr/src/contracts/candle-ingestion-seed-manifest.json
+COPY contracts/index-us-t3518-repairs.json /usr/src/contracts/index-us-t3518-repairs.json
+COPY contracts/provider-row-exceptions.json /usr/src/contracts/provider-row-exceptions.json
+COPY contracts/domestic-session-contract.json /usr/src/contracts/domestic-session-contract.json
+COPY contracts/us-minute-supply-policy-v1.json /usr/src/contracts/us-minute-supply-policy-v1.json
+COPY backtester/lean_backend/backtest_cost_defaults.json /usr/src/backtester/lean_backend/backtest_cost_defaults.json
+COPY backtester/lean_backend/backtest_user_errors.json /usr/src/backtester/lean_backend/backtest_user_errors.json
+COPY core-engine-rust/src ./src
+RUN cargo build --release --locked --bin core-engine-rust
+
 FROM python:3.14-slim
 
 ARG VCS_REF="unversioned"
@@ -18,21 +36,23 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=core-builder /usr/src/app/target/release/core-engine-rust /usr/local/bin/core-engine-rust
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
 
-COPY pyproject.toml README.md ./
-COPY kis_backtest ./kis_backtest
-COPY kis_mcp ./kis_mcp
-COPY lean_backend ./lean_backend
-COPY templates ./templates
-COPY scripts ./scripts
-COPY start.sh ./start.sh
-COPY .env.example ./.env.example
+COPY backtester/pyproject.toml backtester/README.md ./
+COPY backtester/kis_backtest ./kis_backtest
+COPY backtester/kis_mcp ./kis_mcp
+COPY backtester/lean_backend ./lean_backend
+COPY backtester/templates ./templates
+COPY backtester/scripts ./scripts
+COPY backtester/start.sh ./start.sh
+COPY backtester/.env.example ./.env.example
 
 RUN pip install --upgrade pip \
     && pip install -e .
 
-ENV PORT=8002 \
+ENV CORE_ENGINE_PREPARE_BIN=/usr/local/bin/core-engine-rust \
+    PORT=8002 \
     DATA_ROOT=/app/data \
     TRADING_API_GATEWAY_URL=http://api-gateway:2997 \
     LEAN_WORKSPACE_ROOT=/app/data/workspace/lean

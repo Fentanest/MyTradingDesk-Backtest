@@ -155,7 +155,7 @@ fn price_series(field: &str, candles: &[Candle]) -> Vec<f64> {
         .collect()
 }
 
-pub(super) fn resolve_param_value(value: &Value, params: &BTreeMap<String, Value>) -> Value {
+pub(crate) fn resolve_param_value(value: &Value, params: &BTreeMap<String, Value>) -> Value {
     let Some(raw) = value.as_str() else {
         return value.clone();
     };

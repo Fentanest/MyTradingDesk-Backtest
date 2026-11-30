@@ -640,14 +640,39 @@ export default function BacktestPage() {
   const checkKey = JSON.stringify(checkRequest);
   const settingsKey = JSON.stringify([checkKey, parameterGridText, broker, commissionRate, taxRate, slippage]);
   const latestCheckKey = useRef(settingsKey); latestCheckKey.current = settingsKey;
+  const checkSequence = useRef(0);
   useEffect(() => {
-    let active = true; setSupport(null);
+    const sequence = ++checkSequence.current;
+    setSupport(null);
     if (!activeYaml || !selectedStocks.length || !startDate || !endDate) return;
-    const timer = setTimeout(() => { void checkBacktest(JSON.parse(checkKey)).then(async result => {
-      const [source, context] = await Promise.all([sourceHash(activeYaml), sourceHash(checkKey)]);
-      if (active && result.source_hash === source && result.context_hash === context) setSupport(result);
-    }).catch(() => { if (active) setSupport({ source_hash: "", context_hash: "", document: null, execution: { target: "rust", status: "unavailable" } }); }); }, 300);
-    return () => { active = false; clearTimeout(timer); };
+    const controller = new AbortController();
+    const isCurrent = () => !controller.signal.aborted &&
+      checkSequence.current === sequence && latestCheckKey.current === settingsKey;
+    const timer = setTimeout(async () => {
+      try {
+        const result = await checkBacktest(JSON.parse(checkKey), controller.signal);
+        const [source, context] = await Promise.all([sourceHash(activeYaml), sourceHash(checkKey)]);
+        if (!isCurrent()) return;
+        if (result.source_hash !== source || result.context_hash !== context) {
+          throw new Error("사전 점검 응답이 요청한 전략 및 설정과 일치하지 않습니다.");
+        }
+        setSupport(result);
+      } catch (err) {
+        if (!isCurrent()) return;
+        const reason = err instanceof ApiError
+          ? userMessage(err, `사전 점검 요청이 HTTP ${err.statusCode} 응답으로 실패했습니다.`)
+          : err instanceof Error ? err.message : typeof err === "string" ? err : "";
+        const message = reason.trim() || "사전 점검 오류의 상세 사유가 제공되지 않았습니다.";
+        setSupport({
+          source_hash: "", context_hash: "", document: null,
+          execution: {
+            target: "rust", status: "unavailable",
+            first_error: { code: err instanceof ApiError ? `HTTP_${err.statusCode}` : "CHECK_FAILED", path: "", message },
+          },
+        });
+      }
+    }, 300);
+    return () => { controller.abort(); clearTimeout(timer); };
   }, [checkKey, settingsKey, activeYaml, selectedStocks.length, startDate, endDate]);
 
   // The API keeps its grid object; the form edits labelled candidate lists.
@@ -1441,7 +1466,7 @@ export default function BacktestPage() {
               </div>
             )}
 
-          {activeYaml && <div className="ds-card ds-stack"><p role="status">{!support ? "종목과 기간을 확인하면 실행 가능 여부를 확인합니다." : !support.document ? "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요." : !support.document.valid ? "전략 내용을 확인해 주세요." : support.execution?.status === "supported" ? "이 설정으로 백테스트할 수 있습니다." : support.execution?.status === "unsupported" ? "이 조건은 과거 데이터로 시험할 수 없습니다." : support.execution?.status === "needs_context" ? "종목·기간·실행 값을 입력해 주세요." : "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요."}</p><StrategyCheckDetails documentError={support?.document?.first_error} executionError={support?.execution?.first_error} /></div>}
+          {activeYaml && <div className="ds-card ds-stack"><p role="status">{!support ? "종목과 기간을 확인하면 실행 가능 여부를 확인합니다." : !support.document ? support.execution?.first_error?.message ?? "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요." : !support.document.valid ? "전략 내용을 확인해 주세요." : support.execution?.status === "supported" ? "이 설정으로 백테스트할 수 있습니다." : support.execution?.status === "unsupported" ? "이 조건은 과거 데이터로 시험할 수 없습니다." : support.execution?.status === "needs_context" ? "종목·기간·실행 값을 입력해 주세요." : "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요."}</p><StrategyCheckDetails documentError={support?.document?.first_error} executionError={support?.execution?.first_error} /></div>}
 
           {/* 종목 선택 */}
           <div className="ds-card ds-stack">
@@ -1893,6 +1918,16 @@ export default function BacktestPage() {
                   </ul>
                 </div>
               ) : null}
+
+              {result.preroll_diagnostics?.some(item => item.shortfall_bars > 0) && (
+                <section aria-label="준비 자료 부족" className="ds-card ds-stack">
+                  <ul className="ds-backtest-list ds-data-md">
+                    {result.preroll_diagnostics.filter(item => item.shortfall_bars > 0).map((item, index) => (
+                      <li key={`${item.market}:${item.symbol}:${item.timeframe}:${item.session}:${item.target}:${index}`}>{item.message}</li>
+                    ))}
+                  </ul>
+                </section>
+              )}
 
               {/* 요약 카드 */}
               <div className="ds-grid-4 ds-backtest-summary-grid">

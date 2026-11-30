@@ -131,15 +131,28 @@ class GapInput:
         if item['status'] == 'resolved_by_provider' and (not item['resolution'] or not item['correction'] or item['correction']['state'] != 'eligible_settled'):
             raise ValueError('invalid resolution')
 
-    def observe(self, market, symbol, period, bars, data_start):
+    def observe_prepared(self, market, symbol, period, bars, selected, *, minutes=1):
+        if period not in {"D", "W", "M", "Y", "1m"}:
+            return
+        first = selected[0][0].time if selected else None
+        first_ts = None
+        if first is not None and period == "1m":
+            zone = ZoneInfo("America/New_York" if market == "us" else "Asia/Seoul")
+            first_ts = int(first.replace(tzinfo=zone).timestamp())
+            if market == "us":
+                first_ts -= minutes * 60  # canonical US minutes are start labelled
+        data_start = min(first.date(), self.start) if first is not None else self.start
+        self.observe(market, symbol, period, bars, data_start, prepared=True, first_ts=first_ts)
+
+    def observe(self, market, symbol, period, bars, data_start, *, prepared=False, first_ts=None):
         # A proof/hash/label mismatch is a diagnostic limit, not a run failure.
         try:
-            return self._observe(market, symbol, period, bars, data_start)
+            return self._observe(market, symbol, period, bars, data_start, prepared, first_ts)
         except (OSError, ValueError, KeyError, TypeError):
             self.summary['determinate'] = False
             return set()
 
-    def _observe(self, market, symbol, period, bars, data_start):
+    def _observe(self, market, symbol, period, bars, data_start, prepared, first_ts):
         venue, session = ('us', 'regular') if market == 'us' else (market, {'krx': 'J', 'nxt': 'NX', 'unified': 'UN'}[market])
         if period == '1m':
             session = self.request.session or session
@@ -154,7 +167,13 @@ class GapInput:
             if o['timestamp'] is None:
                 raise ValueError('provider_gap_state_unavailable: unknown label')
             day = datetime.fromtimestamp(o['timestamp'], zone if period == '1m' else UTC).date()
-            if not data_start <= day <= self.end:
+            visible_day = day
+            if prepared and period != "1m":
+                from .historical_store import period_label_bounds
+                visible_day = period_label_bounds(day, period)[1]
+            if not data_start <= day or not visible_day <= self.end:
+                continue
+            if first_ts is not None and day < self.start and o["timestamp"] < first_ts:
                 continue
             label = str(o['timestamp']) if period == '1m' else bucket(day, period)
             if label in present:
@@ -167,7 +186,7 @@ class GapInput:
                     raise ValueError('provider_gap_state_unavailable: raw proof mismatch')
             gap = found.setdefault(label, dict(market=o['market'], venue=venue, session=session, symbol=symbol,
                 period=period, bucket=label, timestamp=o['timestamp'], status='approved_excluded', violation_kinds=[],
-                item_ids=[], raw_row_sha256s=[], observation_revisions=[], warmup=day < self.start))
+                item_ids=[], raw_row_sha256s=[], observation_revisions=[], warmup=visible_day < self.start))
             if item['status'] == 'detected_unhandled':
                 gap['status'] = item['status']
             gap['item_ids'].append(item['id'])

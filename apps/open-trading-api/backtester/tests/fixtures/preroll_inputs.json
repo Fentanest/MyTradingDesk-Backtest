@@ -1,0 +1,316 @@
+[
+  {
+    "market": "krx",
+    "timeframe": "1d",
+    "labels": [
+      1704153600,
+      1704240000,
+      1704326400,
+      1704412800,
+      1704499200,
+      1704585600
+    ],
+    "start": "2024-01-06",
+    "end": "2024-01-06",
+    "available": [
+      1704297600,
+      1704384000,
+      1704470400,
+      1704556800
+    ],
+    "required_bars": 3,
+    "acquired_preroll_bars": 3,
+    "shortfall_bars": 0,
+    "affected_bars": 0,
+    "excluded_after_end_bars": 1,
+    "prefix_sha256": "312428eb793cc0e74de083eb1a1a5b541cfb61df15ff3c76efcb4fe034da6733"
+  },
+  {
+    "market": "krx",
+    "timeframe": "1w",
+    "labels": [
+      1704067200,
+      1704672000,
+      1705276800,
+      1705881600,
+      1706486400,
+      1707091200
+    ],
+    "start": "2024-01-29",
+    "end": "2024-02-04",
+    "available": [
+      1705248000,
+      1705852800,
+      1706457600,
+      1707062400
+    ],
+    "required_bars": 3,
+    "acquired_preroll_bars": 3,
+    "shortfall_bars": 0,
+    "affected_bars": 0,
+    "excluded_after_end_bars": 1,
+    "prefix_sha256": "1cc6d1e1009f141510c7967c8cc3acf53ef8950adcb027e2b77c9f5a7b9cdb30"
+  },
+  {
+    "market": "krx",
+    "timeframe": "1mo",
+    "labels": [
+      1704067200,
+      1706745600,
+      1709251200,
+      1711929600,
+      1714521600,
+      1717200000
+    ],
+    "start": "2024-05-01",
+    "end": "2024-05-31",
+    "available": [
+      1709222400,
+      1711900800,
+      1714492800,
+      1717171200
+    ],
+    "required_bars": 3,
+    "acquired_preroll_bars": 3,
+    "shortfall_bars": 0,
+    "affected_bars": 0,
+    "excluded_after_end_bars": 1,
+    "prefix_sha256": "296cdabdebd6e22de1a6c8471b24174c054db8d122906e17c42a981c1c8939a4"
+  },
+  {
+    "market": "krx",
+    "timeframe": "1y",
+    "labels": [
+      1451606400,
+      1483228800,
+      1514764800,
+      1546300800,
+      1577836800,
+      1609459200
+    ],
+    "start": "2018-01-01",
+    "end": "2020-12-31",
+    "available": [
+      1483200000,
+      1514736000,
+      1546272000,
+      1577808000,
+      1609430400
+    ],
+    "required_bars": 3,
+    "acquired_preroll_bars": 2,
+    "shortfall_bars": 1,
+    "affected_bars": 0,
+    "excluded_after_end_bars": 1,
+    "prefix_sha256": "941c5cfcb379f91c9fd0232c582f784899dde07e62a393fbfb1cc45711b0d6e8"
+  },
+  {
+    "market": "krx",
+    "timeframe": "1m",
+    "labels": [
+      1704153660,
+      1704240060,
+      1704326460,
+      1704412860,
+      1704672060,
+      1704758460
+    ],
+    "start": "2024-01-08",
+    "end": "2024-01-08",
+    "available": [
+      1704240060,
+      1704326460,
+      1704412860,
+      1704672060
+    ],
+    "required_bars": 3,
+    "acquired_preroll_bars": 3,
+    "shortfall_bars": 0,
+    "affected_bars": 0,
+    "excluded_after_end_bars": 1,
+    "prefix_sha256": "8be1fef07333573ee1c11b9990e7f419c87749942934eba4a137a292eb4163eb"
+  },
+  {
+    "market": "krx",
+    "timeframe": "15m",
+    "labels": [
+      1704153660,
+      1704240060,
+      1704326460,
+      1704412860,
+      1704672060,
+      1704758460
+    ],
+    "start": "2024-01-08",
+    "end": "2024-01-08",
+    "available": [
+      1704240900,
+      1704327300,
+      1704413700,
+      1704672900
+    ],
+    "required_bars": 3,
+    "acquired_preroll_bars": 3,
+    "shortfall_bars": 0,
+    "affected_bars": 0,
+    "excluded_after_end_bars": 1,
+    "prefix_sha256": "06f6464fb22f40a639cc30227b51f9af068347f900a5719291311e571aff7125"
+  },
+  {
+    "market": "us",
+    "timeframe": "1d",
+    "labels": [
+      1704153600,
+      1704240000,
+      1704326400,
+      1704412800,
+      1704499200,
+      1704585600
+    ],
+    "start": "2024-01-06",
+    "end": "2024-01-06",
+    "available": [
+      1704315600,
+      1704402000,
+      1704488400,
+      1704574800
+    ],
+    "required_bars": 3,
+    "acquired_preroll_bars": 3,
+    "shortfall_bars": 0,
+    "affected_bars": 0,
+    "excluded_after_end_bars": 1,
+    "prefix_sha256": "3726279b2ba5779333f42dad94e0f52bda3cb6f3520153bb0553caa080141122"
+  },
+  {
+    "market": "us",
+    "timeframe": "1w",
+    "labels": [
+      1704067200,
+      1704672000,
+      1705276800,
+      1705881600,
+      1706486400,
+      1707091200
+    ],
+    "start": "2024-01-29",
+    "end": "2024-02-04",
+    "available": [
+      1705266000,
+      1705870800,
+      1706475600,
+      1707080400
+    ],
+    "required_bars": 3,
+    "acquired_preroll_bars": 3,
+    "shortfall_bars": 0,
+    "affected_bars": 0,
+    "excluded_after_end_bars": 1,
+    "prefix_sha256": "5cbd07134c26cd85439e4cbea57063b2af70e42a369060e5b34d1fcc19a693d8"
+  },
+  {
+    "market": "us",
+    "timeframe": "1mo",
+    "labels": [
+      1704067200,
+      1706745600,
+      1709251200,
+      1711929600,
+      1714521600,
+      1717200000
+    ],
+    "start": "2024-05-01",
+    "end": "2024-05-31",
+    "available": [
+      1709240400,
+      1711915200,
+      1714507200,
+      1717185600
+    ],
+    "required_bars": 3,
+    "acquired_preroll_bars": 3,
+    "shortfall_bars": 0,
+    "affected_bars": 0,
+    "excluded_after_end_bars": 1,
+    "prefix_sha256": "7b982c1e06433c75bbcee6cc001da45afa41d189c8aeb30608e7ec2f6367e763"
+  },
+  {
+    "market": "us",
+    "timeframe": "1y",
+    "labels": [
+      1451606400,
+      1483228800,
+      1514764800,
+      1546300800,
+      1577836800,
+      1609459200
+    ],
+    "start": "2018-01-01",
+    "end": "2020-12-31",
+    "available": [
+      1483218000,
+      1514754000,
+      1546290000,
+      1577826000,
+      1609448400
+    ],
+    "required_bars": 3,
+    "acquired_preroll_bars": 2,
+    "shortfall_bars": 1,
+    "affected_bars": 0,
+    "excluded_after_end_bars": 1,
+    "prefix_sha256": "5eba71cc0f9256789ebdd0a92c3428b19df40d81ca781975c1d9da90fd8142be"
+  },
+  {
+    "market": "us",
+    "timeframe": "1m",
+    "labels": [
+      1704205800,
+      1704292200,
+      1704378600,
+      1704465000,
+      1704724200,
+      1704810600
+    ],
+    "start": "2024-01-08",
+    "end": "2024-01-08",
+    "available": [
+      1704292260,
+      1704378660,
+      1704465060,
+      1704724260
+    ],
+    "required_bars": 3,
+    "acquired_preroll_bars": 3,
+    "shortfall_bars": 0,
+    "affected_bars": 0,
+    "excluded_after_end_bars": 1,
+    "prefix_sha256": "fa31927193a84422bd1b81c11042143cb60513c55cbc6fe88c20299094bbcd72"
+  },
+  {
+    "market": "us",
+    "timeframe": "15m",
+    "labels": [
+      1704205800,
+      1704292200,
+      1704378600,
+      1704465000,
+      1704724200,
+      1704810600
+    ],
+    "start": "2024-01-08",
+    "end": "2024-01-08",
+    "available": [
+      1704293100,
+      1704379500,
+      1704465900,
+      1704725100
+    ],
+    "required_bars": 3,
+    "acquired_preroll_bars": 3,
+    "shortfall_bars": 0,
+    "affected_bars": 0,
+    "excluded_after_end_bars": 1,
+    "prefix_sha256": "d47326d6b72a06cae5136267a6936bae55b2619b6706bad4457c16907fca5a8e"
+  }
+]

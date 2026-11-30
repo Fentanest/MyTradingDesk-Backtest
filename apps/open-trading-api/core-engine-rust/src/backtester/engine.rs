@@ -327,6 +327,7 @@ pub fn run_with_series(
         membership_mode: req.membership_mode.clone(),
         membership_evidence: req.membership_evidence.clone(),
         data_warnings,
+        preroll_diagnostics: Vec::new(),
         provider_gaps: req.provider_gap_context.as_ref().map(|c| c.result()),
     })
 }

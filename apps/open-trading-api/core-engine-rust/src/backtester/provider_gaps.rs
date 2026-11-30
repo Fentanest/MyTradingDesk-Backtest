@@ -58,24 +58,22 @@ impl GapContext {
     /// comes from physical rows checked against the returned input generation,
     /// never from derived timestamps or workflow/correction/refetch metadata.
     pub fn observe(&self, root: &str, req: &RunRequest, symbol: &str, period: &str,
-        generation: &crate::historical_reader::HistoricalGeneration) -> Result<()> {
+        generation: &crate::historical_reader::HistoricalGeneration, first_preroll: Option<i64>) -> Result<()> {
         // A proof/hash/generation mismatch is a diagnostic limit, not a run failure.
-        if self.observe_inner(root, req, symbol, period, generation).is_err() {
+        if self.observe_inner(root, req, symbol, period, generation, first_preroll).is_err() {
             self.summary.lock().unwrap().determinate = false;
         }
         Ok(())
     }
     fn observe_inner(&self, root: &str, req: &RunRequest, symbol: &str, period: &str,
-        generation: &crate::historical_reader::HistoricalGeneration) -> Result<()> {
+        generation: &crate::historical_reader::HistoricalGeneration, first_preroll: Option<i64>) -> Result<()> {
         let Some(snapshot) = &self.snapshot else { return Ok(()) };
         let venue = if req.is_us() { "us".into() } else { req.venue_label() };
         let market = if req.is_us() { "us" } else { "kr" };
         let session = if period == "1m" { req.session_label() } else if req.is_us() { "regular".into() }
             else { match venue.as_str() { "nxt" => "NX", "unified" => "UN", _ => "J" }.into() };
-        let interval = req.candle_interval()?;
         let start = super::data_loader::request_start_bound_ts(req)?;
         let end = super::data_loader::request_end_bound_ts(req)?;
-        let low = start.saturating_sub(super::data_loader::warmup_span_secs(interval));
         let path = std::path::Path::new(root).join(format!("candle-store/{venue}/{period}/{symbol}.csv"));
         ensure!(generation.store_path().as_ref() == Some(&path) && generation.is_current(),
             "provider_gap_state_unavailable: backing generation changed; retry");
@@ -92,7 +90,11 @@ impl GapContext {
             let o = &item.observation;
             if o.market != market || o.venue != venue || o.session != session || o.symbol != symbol || o.period != period { continue; }
             let ts = o.timestamp.ok_or_else(|| anyhow::anyhow!("provider_gap_state_unavailable: unknown label"))?;
-            if ts < low || ts > end { continue; }
+            let available = crate::c1_preparation::preparation::availability(ts, &venue, period, !req.is_us())
+                .map_err(anyhow::Error::msg)?;
+            if available > end || (available < start && first_preroll.is_none_or(|first| ts < first)) {
+                continue;
+            }
             let Some(bucket) = state::bucket(o)? else { continue };
             if present.contains(&bucket) { continue; }
             ensure!(item.status != state::Status::ResolvedByProvider, "provider_gap_state_unavailable: resolved row absent");
@@ -104,7 +106,7 @@ impl GapContext {
             let gap = gaps.entry(bucket.clone()).or_insert_with(|| Gap { market: market.into(), venue: venue.clone(),
                 session: session.clone(), symbol: symbol.into(), period: period.into(), bucket, timestamp: ts,
                 status: "approved_excluded".into(), violation_kinds: vec![], item_ids: vec![], raw_row_sha256s: vec![],
-                observation_revisions: vec![], warmup: ts < start });
+                observation_revisions: vec![], warmup: available < start });
             if item.status == state::Status::DetectedUnhandled { gap.status = "detected_unhandled".into(); }
             gap.violation_kinds.extend(o.violation_kinds.clone()); gap.item_ids.push(item.id.clone());
             gap.observation_revisions.push(item.observation_revision);
@@ -232,7 +234,7 @@ mod tests {
         std::fs::rename(root.join("candle-store/krx/D/005930.next"), root.join("candle-store/krx/D/005930.csv")).unwrap();
         let fresh_context = GapContext::capture(root_s).unwrap();
         // A changed backing generation is reported as an indeterminate summary, not a failed run.
-        fresh_context.observe(root_s, &req, "005930", "D", &generation_a).unwrap();
+        fresh_context.observe(root_s, &req, "005930", "D", &generation_a, None).unwrap();
         assert!(!fresh_context.result().determinate);
         assert_eq!(lines(Some(&fresh_context.result())), vec!["공급자 오류 빈칸: 과거 미측정"]);
         assert_eq!(saved.unhandled_count,9);

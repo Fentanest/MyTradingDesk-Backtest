@@ -74,6 +74,7 @@ use crate::graph_runtime::model::{
 use crate::state::EngineState;
 use crate::{candle, candle_store, graph_runtime, historical_reader};
 
+#[cfg(test)]
 fn historical_key(
     asset: historical_reader::AssetClass,
     market: &str,
@@ -88,6 +89,7 @@ fn historical_key(
     }
 }
 
+#[cfg(test)]
 fn read_historical_required(
     state: &EngineState,
     key: historical_reader::HistoricalKey,
@@ -107,6 +109,7 @@ fn read_historical_required(
 /// Proof-bearing canonical read that also returns the physical generation of
 /// the returned rows (N13-R3d). The miss loader is the unchanged
 /// `read_historical_required`, so typed reader errors keep their text.
+#[cfg(test)]
 fn read_historical_required_view(
     state: &EngineState,
     key: historical_reader::HistoricalKey,
@@ -143,6 +146,7 @@ fn fetch_outcome<G>(result: Result<(Vec<candle::Candle>, G), String>) -> FetchOu
     }
 }
 
+#[cfg(test)]
 fn read_historical_required_with_snapshot(
     state: &EngineState,
     key: historical_reader::HistoricalKey,
@@ -153,6 +157,7 @@ fn read_historical_required_with_snapshot(
         .map(|(candles, _)| candles)
 }
 
+#[cfg(test)]
 fn read_historical_required_with_snapshot_tagged(
     state: &EngineState,
     key: historical_reader::HistoricalKey,
@@ -405,6 +410,7 @@ fn aggregate_intraday_candles(
     candle_store::aggregate_minute_bars(candles, interval_minutes)
 }
 
+#[cfg(test)]
 fn aggregate_calendar_candles(
     candles: &[candle::Candle],
     signal_timeframe: &str,
@@ -3709,6 +3715,7 @@ pub(crate) fn validate_benchmark_session(
     }
 }
 
+#[cfg(test)]
 fn benchmark_store_market(market: RuntimeBenchmarkMarket) -> &'static str {
     match market {
         RuntimeBenchmarkMarket::Kospi | RuntimeBenchmarkMarket::Kosdaq => "krx",
@@ -3716,6 +3723,7 @@ fn benchmark_store_market(market: RuntimeBenchmarkMarket) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn benchmark_history_start(timeframe: &str, minimum_bars: usize) -> String {
     let calendar_days = match normalize_signal_timeframe(timeframe).as_str() {
         "1w" => minimum_bars.saturating_mul(8),
@@ -3729,6 +3737,7 @@ fn benchmark_history_start(timeframe: &str, minimum_bars: usize) -> String {
         .to_string()
 }
 
+#[cfg(test)]
 pub(crate) async fn load_or_fetch_runtime_benchmark(
     state: &EngineState,
     market: RuntimeBenchmarkMarket,
@@ -3748,6 +3757,7 @@ pub(crate) async fn load_or_fetch_runtime_benchmark(
     .map(|(candles, _)| candles)
 }
 
+#[cfg(test)]
 fn load_or_fetch_runtime_benchmark_tagged(
     state: &EngineState,
     market: RuntimeBenchmarkMarket,
@@ -3806,6 +3816,7 @@ fn load_or_fetch_runtime_benchmark_tagged(
     Ok((stored, generation))
 }
 
+#[cfg(test)]
 fn yyyymmdd_start_ts(date: &str) -> Result<i64, String> {
     // 일봉 계열 ts는 날짜 표현용 UTC 자정이다. KST 자정 epoch를 쓰면 같은
     // YYYYMMDD의 봉이 경계보다 9시간 뒤가 되어 종료일이 잘린다.
@@ -3816,6 +3827,7 @@ fn yyyymmdd_start_ts(date: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("invalid yyyymmdd: {date}"))
 }
 
+#[cfg(test)]
 pub(crate) async fn load_domestic_index_series_range(
     state: &EngineState,
     code: &str,
@@ -3866,7 +3878,6 @@ pub(crate) struct IndexTargetSpec {
     pub asset: historical_reader::AssetClass,
     pub market: &'static str,
     _symbol: &'static str,
-    pub domestic_code: Option<&'static str>,
 }
 
 /// Backtest consumer policy supplied alongside index identity. The shared
@@ -3892,10 +3903,10 @@ impl IndexTargetSpec {
 pub(crate) fn index_target_spec(target: &str) -> Option<IndexTargetSpec> {
     if let Some(code) = domestic_index_code_for_target(target) {
         return Some(IndexTargetSpec { asset: historical_reader::AssetClass::IndexKr,
-            market: "krx", _symbol: ls_upcode_for_kis_index_code(code)?, domestic_code: Some(code) });
+            market: "krx", _symbol: ls_upcode_for_kis_index_code(code)? });
     }
     Some(IndexTargetSpec { asset: historical_reader::AssetClass::IndexUs,
-        market: "us", _symbol: ls_overseas_benchmark_symbol(target)?, domestic_code: None })
+        market: "us", _symbol: ls_overseas_benchmark_symbol(target)? })
 }
 
 /// N13-R3d: one proof-bearing auxiliary index path and physical generation.

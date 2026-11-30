@@ -21,7 +21,7 @@ pub(crate) mod provider_gaps;
 mod series_loader;
 mod validation;
 
-pub use data_loader::load_candle_map;
+pub(crate) use data_loader::load_candle_map_with_requirements;
 pub(crate) use data_loader::prepare_bar_settlements;
 pub use engine::{run, run_with_series};
 pub(crate) use historical::{unsupported_reason as historical_unsupported_reason, validate_document as validate_historical_document};
@@ -30,7 +30,9 @@ pub use report::{
     compare, deterministic_factsheet_pdf, load_benchmark_curve, BacktestResult,
     GridCandidateSummary, GridSearchSummary,
 };
-pub use series_loader::{build_graph_series, required_benchmark_through_ts, domestic_auxiliary_timestamps};
+pub use series_loader::{build_graph_series, domestic_auxiliary_timestamps};
+#[cfg(test)]
+pub use series_loader::required_benchmark_through_ts;
 
 /// Calculation availability of a provider date label, independent of calendar proof.
 /// W/M/Y become visible at the last date's daily clock, including weekends.

@@ -478,7 +478,7 @@ pub fn condition_input_series_refs(
     refs
 }
 
-fn condition_uses_indicator(condition: &RuntimeGraphNode, indicator: &RuntimeGraphNode) -> bool {
+pub(crate) fn condition_uses_indicator(condition: &RuntimeGraphNode, indicator: &RuntimeGraphNode) -> bool {
     let Some(alias) = read_json_string(indicator.data.get("alias")) else {
         return false;
     };

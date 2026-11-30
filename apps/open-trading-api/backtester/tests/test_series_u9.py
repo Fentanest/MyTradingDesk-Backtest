@@ -160,8 +160,8 @@ def test_c1_period_clock_matches_rust(tmp_path):
     assert availability(bar(2026, 9, 7), 'kospi', '1w', '1m') == ts(2026, 9, 13) + 16 * 3600  # Rust u28c settlement
     assert availability(bar(2026, 11, 1), 'kospi', '1mo', '1m') == ts(2026, 11, 30) + 16 * 3600
     # On a daily base the period is visible at its last date's own bar (no next-day delay).
-    assert availability(bar(2026, 11, 1), 'spx', '1mo', '1d') == ts(2026, 11, 30)
-    assert availability(bar(2026, 1, 1), 'spx', '1y', '1d') == ts(2026, 12, 31)
+    assert availability(bar(2026, 11, 1), 'spx', '1mo', '1d') == et_close
+    assert availability(bar(2026, 1, 1), 'spx', '1y', '1d') == ts(2026, 12, 31) + 21 * 3600
 
 
 def test_u9_target_and_forming_preflight():
@@ -191,7 +191,7 @@ async def test_u9_canonical_year_reader_consumption_only(tmp_path):
                   [('spx', '1y')], '1d', datetime(2022,1,1).date(), datetime(2024,12,31).date())
     projected = (tmp_path / 'workspace/auxiliary' / LeanCodeGenerator._series_key('spx', '1y') / '005930.csv').read_text().splitlines()
     assert [line.split(',')[0] for line in projected] == [
-        datetime.fromtimestamp(row['ts'], UTC).strftime('%Y') + '1231 00:00:00' for row in F14['expected']]
+        datetime.fromtimestamp(row['ts'], UTC).strftime('%Y') + '1231 21:00:00' for row in F14['expected']]
     assert path.read_bytes() == before
     assert not (tmp_path / 'candle-store/index/us/Y').exists()
 
@@ -223,5 +223,5 @@ async def test_c_empty_monthly_year_is_absent_but_partial_year_retains_real_valu
     await prepare(store,workspace,['AAPL'],[('spx','1y')],'1y',kwargs['start_date'],kwargs['end_date'],equity_market='us')
     output = workspace.data_dir/'auxiliary'/LeanCodeGenerator._series_key('spx','1y')/'aapl.csv'
     columns = output.read_text().strip().split(',')
-    assert columns[0] == '20251231 00:00:00'
+    assert columns[0] == '20251231 21:00:00'
     assert tuple(map(float,columns[1:])) == (10.,12.,9.,11.,7.)

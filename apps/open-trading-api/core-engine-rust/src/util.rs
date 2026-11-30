@@ -26,6 +26,7 @@ pub fn today_kst_date() -> NaiveDate {
 
 /// 지금(KST, 고정 +09:00)의 벽시계 시각. 날짜뿐 아니라 **시각**으로 판정해야 하는
 /// 곳(정산 시각 경과 여부, 세션 창 안인가)이 같은 한 지점을 쓰게 한다.
+#[cfg(test)]
 pub fn now_kst_naive() -> chrono::NaiveDateTime {
     let kst = kst_offset();
     Utc::now().with_timezone(&kst).naive_local()
