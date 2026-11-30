@@ -12,4 +12,11 @@ fi
 
 cd "${REPO_ROOT}"
 "${MTD_TEST_PYTHON}" -m pytest tests/architecture -q
-"${MTD_TEST_PYTHON}" -m pytest apps/open-trading-api/backtester/tests -q
+
+if [[ -z "${CORE_ENGINE_PREPARE_BIN:-}" ]]; then
+  core_dir="${REPO_ROOT}/apps/open-trading-api/core-engine-rust"
+  (cd "${core_dir}" && cargo build --locked --bin core-engine-rust --target-dir "${core_dir}/target")
+  CORE_ENGINE_PREPARE_BIN="${core_dir}/target/debug/core-engine-rust"
+fi
+CORE_ENGINE_PREPARE_BIN="${CORE_ENGINE_PREPARE_BIN}" \
+  "${MTD_TEST_PYTHON}" -m pytest apps/open-trading-api/backtester/tests -q
