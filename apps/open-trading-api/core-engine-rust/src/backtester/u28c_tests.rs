@@ -325,7 +325,8 @@ fn degate_period_clock_week_and_year_boundaries_and_us_labels_stay_unchanged() {
     let friday = vec![bar(ts("20260911"), 200.)];
     f.bars("candle-store/us/W/AAPL.csv", &friday);
     let loader = ProvenHistoricalLoader::capture(f.root(), &request("1w", "2026-09-14")).unwrap();
-    assert_eq!(crate::us_candle_store::read_for_timeframe(f.root(), "AAPL", "1w", None, None), friday);
+    let stored = crate::candle_csv::read(&f.0.join("candle-store/us/W/AAPL.csv")).unwrap();
+    assert_eq!(stored.into_iter().map(|row| row.candle).collect::<Vec<_>>(), friday);
     assert_eq!(loader.us(f.root(), "AAPL", "W", None, None).unwrap(),
         vec![bar(at("2026-09-13T20:00:00Z").timestamp(), 200.)]);
     let daily = vec![bar(ts("20260910"), 110.)];
