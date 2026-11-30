@@ -208,16 +208,76 @@ def test_missing_map_is_deterministic_and_keeps_terminal_out_of_recollection(
     assert manifest.read_bytes() == first_manifest
     _write(catalog_path, catalog_document)
 
-    # Matching empty IDs must never count as a bound calendar proof.
+    # Calendar proof never locks planning: same coordinates, only diagnostics change.
+    baseline_rows = rows
     market_document = json.loads(market.read_text(encoding="utf-8"))
     series_document = json.loads(series.read_text(encoding="utf-8"))
+    assert {row["calendar_diagnostic"]["status"] for row in baseline_rows} == {"bound"}
     for proof in ("", "unavailable:derivative_overseas_calendar_axis_not_defined"):
         market_document["entries"][0]["proof"]["proof_id"] = proof
         _write(market, market_document)
         series_document["series"][0]["dates"][0]["calendar_proof_id"] = proof
         _write(series, series_document)
-        rejected = subprocess.run(command, check=False, capture_output=True, text=True)
-        assert rejected.returncode != 0
-        assert "confirmed-open market calendar proof is empty" in rejected.stderr
-        assert output.read_bytes() == first_output
-        assert manifest.read_bytes() == first_manifest
+        subprocess.run(command, check=True, capture_output=True, text=True)
+        relaxed = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+        assert [(r["symbol"], r["state"]) for r in relaxed] == [(r["symbol"], r["state"]) for r in baseline_rows]
+        assert {r["calendar_diagnostic"]["status"] for r in relaxed} == {"unavailable"}
+    # Mismatched proof and absent entry.
+    market_document["entries"][0]["proof"]["proof_id"] = "other"
+    series_document["series"][0]["dates"][0]["calendar_proof_id"] = "kr-open"
+    _write(market, market_document)
+    _write(series, series_document)
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    summary = json.loads(manifest.read_text(encoding="utf-8"))
+    assert summary["calendar_diagnostics"]["by_status"] == {"mismatch": 4}
+    market_document["entries"] = []
+    _write(market, market_document)
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    summary = json.loads(manifest.read_text(encoding="utf-8"))
+    assert summary["calendar_diagnostics"]["by_status"] == {"missing": 4}
+    # Unreadable market ledger: reason preserved, plan still produced.
+    market.write_text("{", encoding="utf-8")
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    summary = json.loads(manifest.read_text(encoding="utf-8"))
+    rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    assert [row["state"] for row in rows] == ["partial", "retry", "terminal"]
+    assert summary["calendar_diagnostics"]["by_status"] == {"ledger_read_error": 4}
+    assert summary["calendar_diagnostics"]["market_ledger_read_error"]
+    assert rows[0]["calendar_diagnostic"]["reason"] == summary["calendar_diagnostics"]["market_ledger_read_error"]
+    market.unlink()
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    assert json.loads(manifest.read_text(encoding="utf-8"))["calendar_diagnostics"]["by_status"] == {"ledger_read_error": 4}
+
+    # Real integrity errors still reject.
+    good_series = json.loads(json.dumps(series_document))
+    broken = json.loads(json.dumps(good_series))
+    broken["series"][0]["dates"][0]["state"] = "bogus"
+    _write(series, broken)
+    assert subprocess.run(command, check=False, capture_output=True, text=True).returncode != 0
+    duplicate = json.loads(json.dumps(good_series))
+    duplicate["series"][1]["dates"].append(dict(duplicate["series"][1]["dates"][0]))
+    _write(series, duplicate)
+    assert subprocess.run(command, check=False, capture_output=True, text=True).returncode != 0
+    series.write_text("{", encoding="utf-8")
+    assert subprocess.run(command, check=False, capture_output=True, text=True).returncode != 0
+
+    # expected=false rows with real received data keep their date, labelled by basis.
+    observed = json.loads(json.dumps(good_series))
+    observed["series"][1]["dates"].append(
+        {**_date("partial"), "trading_date": "20260904", "expected": False}
+    )
+    observed["series"][1]["dates"].append(
+        {**_date("partial"), "trading_date": "20260905", "expected": False, "observed_rows": 0}
+    )
+    observed["series"].append({**observed["series"][1], "symbol": "000001", "dates": []})
+    _write(series, observed)
+    _write(market, {"schema_version": 2, "entries": []})
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    by_date = {(r["symbol"], r["trading_date"]): r["date_basis"] for r in rows}
+    assert by_date[("000002", "20260903")] == "legacy_expected"
+    assert by_date[("000002", "20260904")] == "observed_received"
+    assert ("000002", "20260905") not in by_date
+    summary = json.loads(manifest.read_text(encoding="utf-8"))
+    assert summary["date_basis"]["observed_received"] == 1
+    assert summary["unknown_date_ranges"]["series_without_date_input"] == 1

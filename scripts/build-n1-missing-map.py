@@ -178,31 +178,30 @@ def _write_atomic(path: Path, chunks: Iterable[bytes]) -> None:
 def _market_index(
     path: Path, cap: int = 16 * 1024 * 1024
 ) -> tuple[dict[tuple[str, str, str], tuple[str, str]], dict[str, Any]]:
-    document = _load_json_bounded(path, cap)
-    if document.get("schema_version") not in (1, 2):
-        raise ValueError("market ledger schema_version must be 1 or 2")
-    index: dict[tuple[str, str, str], tuple[str, str]] = {}
-    states: Counter[str] = Counter()
-    venues: Counter[str] = Counter()
-    for entry in document.get("entries", []):
-        market = str(entry["market"])
-        venue = str(entry["venue"])
-        date = str(entry["date"])
-        state = str(entry["state"])
-        proof_id = str(entry["proof"]["proof_id"])
-        if state == "confirmed_open" and (
-            not proof_id.strip() or proof_id.startswith("unavailable:")
-        ):
-            raise ValueError(
-                f"confirmed-open market calendar proof is empty or unavailable: {(market, venue, date)}"
-            )
-        key = (market, venue, date)
-        candidate = (state, proof_id)
-        if key in index and index[key] != candidate:
-            raise ValueError(f"conflicting market ledger entry: {key}")
-        index[key] = candidate
-        states[state] += 1
-        venues[f"{market}/{venue}"] += 1
+    """Index the market calendar for display/diagnostics only.
+
+    User decision 2026-11-09: the calendar never locks collection planning. A
+    missing/unreadable/inconsistent ledger is therefore not fatal; the original
+    reason is preserved in ``read_error`` and per-coordinate diagnostics.
+    """
+    try:
+        document = _load_json_bounded(path, cap)
+        if document.get("schema_version") not in (1, 2):
+            raise ValueError("market ledger schema_version must be 1 or 2")
+        index: dict[tuple[str, str, str], tuple[str, str]] = {}
+        states: Counter[str] = Counter()
+        venues: Counter[str] = Counter()
+        for entry in document.get("entries", []):
+            key = (str(entry["market"]), str(entry["venue"]), str(entry["date"]))
+            state = str(entry["state"])
+            candidate = (state, str(entry["proof"]["proof_id"]))
+            if key in index and index[key] != candidate:
+                raise ValueError(f"conflicting market ledger entry: {key}")
+            index[key] = candidate
+            states[state] += 1
+            venues[f"{key[0]}/{key[1]}"] += 1
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return {}, {"read_error": f"{type(error).__name__}: {error}"}
     return index, {
         "schema_version": document["schema_version"],
         "generated_at": document.get("generated_at"),
@@ -210,6 +209,35 @@ def _market_index(
         "states": dict(sorted(states.items())),
         "venues": dict(sorted(venues.items())),
     }
+
+
+def _proof_usable(proof_id: str) -> bool:
+    return bool(proof_id.strip()) and not proof_id.startswith("unavailable:")
+
+
+def _calendar_diagnostic(
+    calendar: tuple[str, str] | None, record_proof: str, market_meta: dict[str, Any]
+) -> dict[str, str]:
+    """Classify calendar evidence for one coordinate without gating it."""
+    if "read_error" in market_meta:
+        return {"status": "ledger_read_error", "reason": market_meta["read_error"]}
+    if calendar is None:
+        return {"status": "missing", "reason": "no market ledger entry for market/venue/date"}
+    state, ledger_proof = calendar
+    if not _proof_usable(record_proof) or not _proof_usable(ledger_proof):
+        return {"status": "unavailable", "reason": "calendar proof id empty or unavailable"}
+    if state != "confirmed_open":
+        return {"status": "mismatch", "reason": f"market calendar state is {state}"}
+    if ledger_proof != record_proof:
+        return {"status": "mismatch", "reason": "series proof id differs from market ledger proof id"}
+    return {"status": "bound", "reason": ""}
+
+
+def _safe_sha256(path: Path) -> str | None:
+    try:
+        return _sha256(path)
+    except OSError:
+        return None
 
 
 def _nxt_empty_stasis(
@@ -281,10 +309,21 @@ JQ_PROJECTION = r"""
   stats: .stats
 }),
 (.series[] as $series
+ | select(($series.dates | length) == 0)
+ | {
+     record_type: "undated_series",
+     asset: $series.asset,
+     market: $series.market,
+     venue: $series.venue,
+     symbol: $series.symbol,
+     timeframe: $series.timeframe
+   }),
+(.series[] as $series
  | $series.dates[]
- | select(.expected == true)
+ | select(.expected == true or ((.observed_rows // 0) > 0))
  | {
      record_type: "coordinate",
+     date_basis: (if .expected == true then "legacy_expected" else "observed_received" end),
      asset: $series.asset,
      market: $series.market,
      venue: $series.venue,
@@ -331,6 +370,9 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
     recollect_series: set[tuple[str, ...]] = set()
     all_coordinates: set[tuple[str, ...]] = set()
     meta: dict[str, Any] | None = None
+    date_basis_counts: Counter[str] = Counter()
+    calendar_status: Counter[str] = Counter()
+    undated_series: list[dict[str, str]] = []
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary_name = tempfile.mkstemp(
@@ -350,10 +392,15 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
             assert process.stdout is not None
             for raw_line in process.stdout:
                 record = json.loads(raw_line)
-                if record.pop("record_type") == "source_meta":
+                record_type = record.pop("record_type")
+                if record_type == "source_meta":
                     if meta is not None:
                         raise ValueError("series ledger emitted duplicate metadata")
                     meta = record
+                    continue
+                if record_type == "undated_series":
+                    if visible(record):
+                        undated_series.append(record)
                     continue
 
                 if not visible(record):
@@ -379,15 +426,12 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
                         str(record["trading_date"]),
                     )
                 )
-                if calendar is None or calendar[0] != "confirmed_open":
-                    raise ValueError(
-                        f"expected coordinate lacks confirmed-open proof: {coordinate_key}"
-                    )
-                record_proof = str(record["calendar_proof_id"])
-                if not record_proof.strip() or record_proof.startswith("unavailable:"):
-                    raise ValueError(f"calendar proof unavailable: {coordinate_key}")
-                if calendar[1] != record_proof:
-                    raise ValueError(f"calendar proof mismatch: {coordinate_key}")
+                diagnostic = _calendar_diagnostic(
+                    calendar, str(record["calendar_proof_id"]), market_meta
+                )
+                record["calendar_diagnostic"] = diagnostic
+                calendar_status[diagnostic["status"]] += 1
+                date_basis_counts[str(record["date_basis"])] += 1
 
                 axis = tuple(
                     str(record[key])
@@ -467,7 +511,7 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
             },
             "market_ledger": {
                 "ref": args.market_ledger_ref or str(args.market_ledger),
-                "sha256": _sha256(args.market_ledger),
+                "sha256": _safe_sha256(args.market_ledger),
                 **market_meta,
             },
             "nxt_roster": {
@@ -480,7 +524,8 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
             },
         },
         "selection": {
-            "expected_only": True,
+            "expected_only": False,
+            "date_basis_values": ["legacy_expected", "observed_received"],
             "included_states": sorted(MISSING_STATES),
             "recollectable_states": sorted(RECOLLECTABLE_STATES),
             "terminal_is_recollectable": False,
@@ -501,6 +546,19 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
                 for state in sorted(ALL_STATES)
             },
             "by_axis_state": axes,
+        },
+        "date_basis": dict(sorted(date_basis_counts.items())),
+        "calendar_diagnostics": {
+            "by_status": dict(sorted(calendar_status.items())),
+            "market_ledger_read_error": market_meta.get("read_error"),
+            "gates_planning": False,
+        },
+        "unknown_date_ranges": {
+            "series_without_date_input": len(undated_series),
+            "examples": sorted(
+                undated_series,
+                key=lambda row: tuple(str(row[k]) for k in ("asset", "market", "venue", "symbol", "timeframe")),
+            )[:20],
         },
         "nxt_empty_daily_stasis": nxt,
         "artifact": {
@@ -547,7 +605,7 @@ def _build_scoped(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("output and manifest paths must differ")
 
     scope_sha = _sha256(args.scope)
-    market_sha = _sha256(args.market_ledger)
+    market_sha = _safe_sha256(args.market_ledger)
     reader_sha = _sha256(reader)
     scope = _load_json_bounded(args.scope, args.max_scope_bytes)
     coordinates = scope.get("coordinates")
@@ -802,7 +860,7 @@ def _build_scoped(args: argparse.Namespace) -> dict[str, Any]:
             "no provider, broker, registration, retry, or operating-data mutation is performed",
         ],
     }
-    if _sha256(args.scope) != scope_sha or _sha256(args.market_ledger) != market_sha or _sha256(reader) != reader_sha:
+    if _sha256(args.scope) != scope_sha or _safe_sha256(args.market_ledger) != market_sha or _sha256(reader) != reader_sha:
         raise ValueError("scoped protected input changed during classification")
     _write_atomic(args.manifest, [_canonical_line(manifest)])
     return manifest

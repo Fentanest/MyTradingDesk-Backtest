@@ -121,6 +121,7 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
 
     series: dict[tuple[str, ...], dict[str, Any]] = {}
     coordinates = 0
+    calendar_reasons: Counter[str] = Counter()
     with args.missing_map.open(encoding="utf-8") as handle:
         for line_number, raw_line in enumerate(handle, 1):
             record = json.loads(raw_line)
@@ -138,6 +139,8 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
                     "states": Counter(),
                     "observed_rows": 0,
                     "calendar_proof_ids": set(),
+                    "calendar_status": Counter(),
+                    "date_basis": Counter(),
                 },
             )
             date = str(record["trading_date"])
@@ -152,12 +155,23 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
             bucket["dates"].add(date)
             bucket["states"][state] += 1
             bucket["observed_rows"] += int(record.get("observed_rows", 0))
-            calendar_proof_id = str(record["calendar_proof_id"])
-            if not calendar_proof_id.strip() or calendar_proof_id.startswith("unavailable:"):
-                raise ValueError(
-                    f"empty or unavailable calendar proof on map line {line_number}: {key}/{date}"
-                )
-            bucket["calendar_proof_ids"].add(calendar_proof_id)
+            # The calendar never gates planning (2026-11-09 user decision):
+            # only usable proofs are listed, every other case is a diagnostic.
+            calendar_proof_id = str(record.get("calendar_proof_id", ""))
+            diagnostic = record.get("calendar_diagnostic")
+            if isinstance(diagnostic, dict):
+                status = str(diagnostic.get("status", "unknown"))
+                reason = str(diagnostic.get("reason", ""))
+            elif calendar_proof_id.strip() and not calendar_proof_id.startswith("unavailable:"):
+                status, reason = "bound", ""
+            else:
+                status, reason = "unavailable", "calendar proof id empty or unavailable"
+            bucket["calendar_status"][status] += 1
+            if status != "bound":
+                calendar_reasons[f"{status}: {reason}"] += 1
+            elif calendar_proof_id.strip():
+                bucket["calendar_proof_ids"].add(calendar_proof_id)
+            bucket["date_basis"][str(record.get("date_basis", "legacy_expected"))] += 1
             coordinates += 1
 
     records: list[dict[str, Any]] = []
@@ -167,6 +181,7 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
     owner_page_floors: Counter[str] = Counter()
     state_counts: Counter[str] = Counter()
     terminal_suppressed = 0
+    calendar_status_total: Counter[str] = Counter()
     for key in sorted(series):
         asset, market, venue, symbol, timeframe = key
         bucket = series[key]
@@ -204,6 +219,8 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
             "observed_rows": bucket["observed_rows"],
             "observed_page_lower_bound": page_floor,
             "calendar_proof_ids": sorted(bucket["calendar_proof_ids"]),
+            "calendar_diagnostics": dict(sorted(bucket["calendar_status"].items())),
+            "date_basis": dict(sorted(bucket["date_basis"].items())),
             "missing_map_sha256": source_hash,
         }
         record["series_plan_id"] = hashlib.sha256(_canonical_line(record)).hexdigest()
@@ -213,6 +230,7 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
         owner_recollectable_coordinates[owner] += recollectable_coordinates
         owner_page_floors[owner] += page_floor
         state_counts.update(states)
+        calendar_status_total.update(bucket["calendar_status"])
 
     _write_atomic(args.output, (_canonical_line(record) for record in records))
     manifest = {
@@ -250,6 +268,11 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
                 for owner in sorted(owner_series)
             },
             "terminal_precedence_suppressed_recollectable_coordinates": terminal_suppressed,
+            "calendar_diagnostics": {
+                "by_status": dict(sorted(calendar_status_total.items())),
+                "by_reason": dict(sorted(calendar_reasons.items())),
+                "gates_planning": False,
+            },
         },
         "artifact": {
             "ref": args.output_ref or str(args.output),

@@ -143,7 +143,7 @@ def test_recollection_plan_separates_terminal_f_and_non_ls_ownership(tmp_path: P
     assert result["selected"] == 3
     assert result["transport_started_by_import"] is False
 
-    # A valid input hash alone cannot authorize a missing-map row with no proof.
+    # Missing/unavailable calendar proof never blocks the plan; it is kept as diagnostics.
     for proof in ("", "unavailable:derivative_overseas_calendar_axis_not_defined"):
         rows[0]["calendar_proof_id"] = proof
         missing.write_text("".join(_canonical(row) for row in rows), encoding="utf-8")
@@ -156,8 +156,16 @@ def test_recollection_plan_separates_terminal_f_and_non_ls_ownership(tmp_path: P
             ),
             encoding="utf-8",
         )
-        rejected = subprocess.run(command, check=False, capture_output=True, text=True)
-        assert rejected.returncode != 0
-        assert "empty or unavailable calendar proof" in rejected.stderr
-        assert plan.read_bytes() == first_plan
-        assert plan_manifest.read_bytes() == first_manifest
+        subprocess.run(command, check=True, capture_output=True, text=True)
+        relaxed = {
+            (r["symbol"], r["timeframe"]): r
+            for r in map(json.loads, plan.read_text(encoding="utf-8").splitlines())
+        }
+        record = relaxed[("005930", "1m")]
+        assert record["owner"] == "b_ls_recollection" and record["dispatchable"] is True
+        assert (record["required_start_date"], record["required_end_date"]) == ("20260902", "20260903")
+        assert record["calendar_diagnostics"] == {"bound": 1, "unavailable": 1}
+        assert record["calendar_proof_ids"] == ["calendar-kr-20260903"]
+        plan_summary = json.loads(plan_manifest.read_text(encoding="utf-8"))
+        assert plan_summary["counts"]["calendar_diagnostics"]["by_status"]["unavailable"] == 1
+        assert plan_summary["counts"]["by_owner"]["b_ls_recollection"]["series"] == 3
