@@ -967,10 +967,8 @@ async fn cal0k_crash_child() {
 }
 #[tokio::test(start_paused = true)]
 async fn cal0k_hard_process_restart_has_zero_duplicate_sends() {
-    let root = std::env::temp_dir()
-        .join(format!("cal0k-hard-{}", crate::candle_wal::tx_id()))
-        .to_string_lossy()
-        .into_owned();
+    let root_dir = crate::test_temp::TestTempDir::new("cal0k-hard");
+    let root = root_dir.as_str().to_owned();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -1251,6 +1249,7 @@ fn review_usbusy_engine(f: &Store) -> Arc<EngineState> {
 
 #[tokio::test(start_paused = true)]
 async fn review_usbusy_manual_preflight_retries_and_bounds_persistent_busy() {
+    let _update_gate = crate::test_update_gate::us().await;
     let f = Store::new();
     let state = review_usbusy_engine(&f);
     let descriptor = crate::ingestion_coordinates::RetryDescriptor {

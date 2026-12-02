@@ -2,7 +2,8 @@ use super::*;
 
 #[tokio::test]
 async fn halt1_continuing_halt_settles_after_primary_and_survives_restart() {
-    let owned = temp_data_root("halt1-red");
+    let owned_dir = temp_data_root("halt1-red");
+    let owned = owned_dir.as_str().to_owned();
     let root = owned.as_str();
     let _owner = crate::series_ledger_store::test_owner(root);
     let task = UpdateTask {
@@ -259,7 +260,8 @@ impl UpdateExecutor for HaltExecutor {
 #[tokio::test]
 async fn halt1_kis_status_after_ls_empty_zero_supplements_and_reserved_restart() {
     for period in ["D"] {
-        let root = temp_data_root("halt-kis");
+        let root_dir = temp_data_root("halt-kis");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let t = task(&format!("krx:006380:{period}"));
         let mut p = progress_for(&root, &t, "kis");
@@ -308,7 +310,8 @@ async fn halt1_kis_status_after_ls_empty_zero_supplements_and_reserved_restart()
         assert_eq!(e.calls.lock().unwrap().len(), before);
     }
     // A crash after a status reservation cannot repeat it or credit it as halt.
-    let root = temp_data_root("halt-reservation");
+    let root_dir = temp_data_root("halt-reservation");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let t = task("krx:006380:D");
     let mut p = progress_for(&root, &t, "kis");
@@ -349,7 +352,8 @@ async fn halt1_unknown_liquidation_and_nonhalt_stay_missing() {
         ),
         ("kis", "error", "006380", "정지 미확인·봉 없음"),
     ] {
-        let root = temp_data_root("halt-negative");
+        let root_dir = temp_data_root("halt-negative");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let t = task(&format!("krx:{symbol}:D"));
         let mut p = progress_for(&root, &t, source);
@@ -376,7 +380,8 @@ async fn halt1_unknown_liquidation_and_nonhalt_stay_missing() {
             );
         }
     }
-    let root = temp_data_root("halt-selected-failure");
+    let root_dir = temp_data_root("halt-selected-failure");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let t = task("krx:006380:D");
     let mut p = progress_for(&root, &t, "ls");
@@ -409,7 +414,8 @@ async fn halt1_unknown_liquidation_and_nonhalt_stay_missing() {
 #[tokio::test]
 async fn halt1_previous_date_nxt_and_periods_are_not_exempted() {
     for key in ["nxt:006380:D", "krx:006380:W", "krx:006380:D"] {
-        let root = temp_data_root("halt-scope");
+        let root_dir = temp_data_root("halt-scope");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let t = task(key);
         let mut p = progress_for(&root, &t, "ls");
@@ -442,7 +448,8 @@ async fn halt1_previous_date_nxt_and_periods_are_not_exempted() {
 
 #[tokio::test]
 async fn halt1_campaign_resume_keeps_selection_and_denominator() {
-    let root = temp_data_root("halt-campaign");
+    let root_dir = temp_data_root("halt-campaign");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["006380"]);
     let mut e = HaltExecutor::new("ls", "halted");
@@ -485,7 +492,8 @@ async fn halt1_campaign_resume_keeps_selection_and_denominator() {
 #[tokio::test]
 async fn halt1_t1405_paginated_transport_retains_raw_and_rejects_partial_list() {
     for broken in [false, true] {
-        let root = temp_data_root("halt-pages");
+        let root_dir = temp_data_root("halt-pages");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let seen = requests.clone();
@@ -553,7 +561,8 @@ async fn halt1_real_source_health_selection_and_kis_raw_status() {
         (0, true, "kis"),
         (0, false, "none"),
     ] {
-        let root = temp_data_root("halt-health");
+        let root_dir = temp_data_root("halt-health");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let status_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = status_calls.clone();
@@ -609,7 +618,8 @@ fn halt1_t1405_schema_never_interprets_missing_rows_as_clear() {
 #[tokio::test]
 async fn halt1_minute_always_collects_ls_and_kis_ineligible_keeps_retries() {
     for source in ["ls", "kis"] {
-        let root = temp_data_root("halt-minute");
+        let root_dir = temp_data_root("halt-minute");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let t = task("krx:006380:1m");
         let mut p = progress_for(&root, &t, source);
@@ -665,7 +675,8 @@ async fn halt1_kis_supplement_target_gate_preserves_ordinary_basis_checks() {
 async fn halt1_intraday_halt_collects_real_rows_for_both_sources_and_periods() {
     for source in ["ls", "kis"] {
         for period in ["D", "1m"] {
-            let root = temp_data_root("halt-intraday");
+            let root_dir = temp_data_root("halt-intraday");
+            let root = root_dir.as_str().to_owned();
             let _owner = crate::series_ledger_store::test_owner(&root);
             let t = task(&format!("krx:006380:{period}"));
             let mut p = progress_for(&root, &t, source);
@@ -716,7 +727,8 @@ async fn halt1_intraday_halt_collects_real_rows_for_both_sources_and_periods() {
 #[tokio::test]
 async fn halt1_halt_continues_next_day_settles_only_after_missing_primary() {
     for period in ["D", "1m"] {
-        let root = temp_data_root("halt-next-day");
+        let root_dir = temp_data_root("halt-next-day");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let t = task(&format!("krx:006380:{period}"));
         let mut p = progress_for(&root, &t, "ls");
@@ -759,7 +771,8 @@ async fn halt1_halt_continues_next_day_settles_only_after_missing_primary() {
 async fn halt1_zero_ls_health_waits_for_price_keys_for_both_status_sources() {
     for source in ["ls", "kis"] {
         for period in ["D", "1m"] {
-            let root = temp_data_root("halt-health-wait");
+            let root_dir = temp_data_root("halt-health-wait");
+            let root = root_dir.as_str().to_owned();
             let _owner = crate::series_ledger_store::test_owner(&root);
             let t = task(&format!("krx:006380:{period}"));
             let mut p = progress_for(&root, &t, source);
@@ -814,7 +827,8 @@ async fn halt1_zero_ls_health_waits_for_price_keys_for_both_status_sources() {
 #[tokio::test]
 async fn halt1_health_observation_failure_rechecks_after_checkpoint_and_wait() {
     for failure in ["restart", "timeout", "missing_tr", "invalid_body"] {
-        let root = temp_data_root("halt-health-reobserve");
+        let root_dir = temp_data_root("halt-health-reobserve");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         // The coordinator keeps failing until the test signals recovery. A
         // call-count switch made the pre-run admission assertion depend on the
@@ -935,7 +949,8 @@ async fn halt1_health_observation_failure_rechecks_after_checkpoint_and_wait() {
 
 #[tokio::test]
 async fn halt1_campaign_resume_reselects_only_unobserved_health() {
-    let root = temp_data_root("halt-resume-unknown");
+    let root_dir = temp_data_root("halt-resume-unknown");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["006380"]);
     let mut e = HaltExecutor::new("ls", "halted");
@@ -1034,7 +1049,8 @@ impl CheckpointWrites {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn halt1_persistent_unverified_wait_writes_zero_then_recovery_once() {
-    let root = temp_data_root("halt-persistent-unverified");
+    let root_dir = temp_data_root("halt-persistent-unverified");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let t = task("krx:006380:D");
     let mut p = progress_for(&root, &t, "ls");
@@ -1121,7 +1137,8 @@ async fn halt1_persistent_unverified_wait_writes_zero_then_recovery_once() {
 async fn halt1_designation_day_retries_ls_before_settlement_or_real_row() {
     for period in ["D", "1m"] {
         for recovered in [false, true] {
-            let root = temp_data_root("halt-designation-retry");
+            let root_dir = temp_data_root("halt-designation-retry");
+            let root = root_dir.as_str().to_owned();
             let _owner = crate::series_ledger_store::test_owner(&root);
             let t = task(&format!("krx:006380:{period}"));
             let mut p = progress_for(&root, &t, "ls");

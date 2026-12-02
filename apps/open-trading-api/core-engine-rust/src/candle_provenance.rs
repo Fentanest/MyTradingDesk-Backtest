@@ -370,7 +370,8 @@ mod tests {
     fn boot_fast_missing_evidence_preserves_io_and_integrity_error_precedence() {
         use crate::candle_store::{classify_attempt_error, UpdateProvider, UpdateErrorKind};
         use crate::boot_recovery_metrics::{Capture, Source};
-        let root = std::env::temp_dir().join(format!("boot-missing-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("boot-missing");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let root_s = root.to_str().unwrap();
         let coordinate = "candle-store/us/1m/AAPL.csv";
@@ -404,7 +405,8 @@ mod tests {
 
     #[test]
     fn verifier_checks_content_membership_then_proof_then_final_hash() {
-        let root = std::env::temp_dir().join(format!("n7d-proof-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("n7d-proof");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let root = root.to_string_lossy();
         let c = "candle-store/krx/D/005930.csv";
@@ -453,7 +455,8 @@ mod tests {
     }
     #[test]
     fn existing_toss_yield_rows_remain_readable_without_claiming_ls_kis_provenance() {
-        let root = std::env::temp_dir().join(format!("n7d-yield-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("n7d-yield");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let rows = attribute_with(
             &root.to_string_lossy(),
@@ -480,7 +483,8 @@ mod tests {
 
     #[test]
     fn fsync_order_fixture() {
-        let root = std::env::temp_dir().join(format!("n7d-fsync-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("n7d-fsync");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let root = root.to_string_lossy();
         let c = "candle-store/krx/D/005930.csv";

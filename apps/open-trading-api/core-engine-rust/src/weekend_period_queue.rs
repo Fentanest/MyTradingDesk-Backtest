@@ -777,17 +777,8 @@ fn persist(path: &Path, items: &[PeriodQueueItem]) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn root(label: &str) -> PathBuf {
-        let value = std::env::temp_dir().join(format!(
-            "mtd-n14-d-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&value).unwrap();
-        value
+    fn root(label: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("mtd-n14-d-{label}"))
     }
 
     fn item(symbol: &str, period: &str, due_at: i64) -> PeriodQueueItem {

@@ -9,7 +9,8 @@ use axum::extract::{Path as AxumPath, Query as AxumQuery, State as AxumState};
 #[tokio::test]
 async fn unit2_uc3_accounts_numeric_rows_before_parse_errors_and_empty_guards() {
     for all_bad in [false,true] {
-        let root=root("unit2-badrow");let _owner=crate::series_ledger_store::test_owner(&root);
+        let root_dir = root("unit2-badrow");
+        let root = root_dir.as_str().to_owned();let _owner=crate::series_ledger_store::test_owner(&root);
         crate::provider_bad_rows::tests::initialize(&root);
         let rows=vec![candle_m("20260902","1000",100.),candle_m("20260902","1001",100.),candle_m("20260902","1002",100.)];
         let mut payload=g3203_payload(&rows);
@@ -108,14 +109,8 @@ fn trading_days(calendar: &TradingCalendar, settled: NaiveDate, n: usize) -> Vec
     out
 }
 
-fn root(tag: &str) -> String {
-    let path = std::env::temp_dir().join(format!(
-        "uc3-{tag}-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    path.to_string_lossy().into_owned()
+fn root(tag: &str) -> crate::test_temp::TestTempDir {
+    crate::test_temp::TestTempDir::new(&format!("uc3-{tag}"))
 }
 
 /// C3: 차트 대조 재수집도 수집 대상만 받는다 — 시험 종목을 매니페스트·대상(전체)에 둔다.
@@ -660,7 +655,8 @@ fn uc3_intent_registry_suppresses_duplicates_merges_and_cools_down() {
 /// 실제 재조회(라우트)가 API 값과 일치한다. 저장본 전용 행은 지워지지 않고 미해결로 남는다.
 #[tokio::test]
 async fn uc3_daily_recollection_repairs_through_ledger_proof_cache_and_route() {
-    let root = root("daily-repair");
+    let root_dir = root("daily-repair");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let now = chrono::Utc::now().timestamp();
@@ -847,7 +843,8 @@ async fn uc3_daily_recollection_repairs_through_ledger_proof_cache_and_route() {
 /// 받지 않는다.
 #[tokio::test]
 async fn uc3_recollection_failure_is_journaled_and_cools_down() {
-    let root = root("daily-fail");
+    let root_dir = root("daily-fail");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let settled = calendar
@@ -914,7 +911,8 @@ async fn uc3_recollection_failure_is_journaled_and_cools_down() {
 /// 관측은 억제된다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uc3_dispatch_does_not_block_and_suppresses_in_flight_duplicates() {
-    let root = root("dispatch");
+    let root_dir = root("dispatch");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let settled = calendar
@@ -1027,7 +1025,8 @@ async fn uc3_dispatch_does_not_block_and_suppresses_in_flight_duplicates() {
 /// 추가 공급자 호출은 없고, 뒤처진 저장본은 구멍 없는 창으로 재수집된다.
 #[tokio::test]
 async fn uc3_early_return_store_paths_reach_reconciliation() {
-    let root = root("early");
+    let root_dir = root("early");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     crate::collection_targets::test_admit(&root, &[], &["UCSTALE", "UCSHALLOW", "UCMINUTE"]);
     let calendar = TradingCalendar::load(&root);
@@ -1174,7 +1173,8 @@ async fn uc3_early_return_store_paths_reach_reconciliation() {
 /// 분봉 재수집: 거래일 창(전날 밤 주간거래 포함)만 쓰고 현재 거래일 봉은 쓰지 않는다.
 #[tokio::test]
 async fn uc3_minute_recollection_writes_trading_date_window_only() {
-    let root = root("minute");
+    let root_dir = root("minute");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let now = chrono::Utc::now().timestamp();
@@ -1273,7 +1273,8 @@ async fn repair_fixture(
     fail_first: usize,
     provider_days: Option<Vec<(String, f64)>>,
 ) -> (String, Arc<EngineState>, Mock, Vec<String>) {
-    let root = root(tag);
+    let root_dir = root(tag);
+    let root = root_dir.as_str().to_owned();
     let owner = crate::series_ledger_store::test_owner(&root);
     std::mem::forget(owner);
     let calendar = TradingCalendar::load(&root);
@@ -1421,7 +1422,8 @@ async fn uc3_observation_suppressed_during_cooldown_is_retried_after_expiry() {
 /// F02: 최초 API 전용 좌표가 재수집 응답에서 빠지면 성공이 아니라 미해결이다.
 #[tokio::test]
 async fn uc3_obligation_missing_from_recollection_response_is_unresolved() {
-    let root = root("obligation-missing");
+    let root_dir = root("obligation-missing");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let settled = calendar
@@ -1513,7 +1515,8 @@ async fn weekly_fixture(
     Mock,
     Arc<Mutex<Vec<(String, f64)>>>,
 ) {
-    let root = root(tag);
+    let root_dir = root(tag);
+    let root = root_dir.as_str().to_owned();
     std::mem::forget(crate::series_ledger_store::test_owner(&root));
     seed(
         &root,
@@ -1551,7 +1554,8 @@ fn recollections(root: &str) -> Vec<Value> {
 /// 값이 원장·proof·캐시를 거친 교정값인지 본다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uc3_late_pre_correction_query_is_not_published_after_correction() {
-    let root = root("late-publish");
+    let root_dir = root("late-publish");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let settled = calendar
@@ -1696,7 +1700,8 @@ fn uc3_followup_window_respects_trading_day_cap() {
 /// 요청·저장 범위는 상한 안에 머물고, 상한 밖 좌표는 저장본 그대로·명시적 미해결로 남는다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uc3_daily_followup_stays_inside_cap_and_keeps_beyond_cap_unresolved() {
-    let root = root("cap-daily");
+    let root_dir = root("cap-daily");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let settled = calendar
@@ -2278,7 +2283,8 @@ fn legacy_key(symbol: &str, bucket: &str) -> crate::weekend_period_queue::Period
 /// 항목은 격리된다.
 #[tokio::test]
 async fn uc3_wmy_legacy_generation_items_are_migrated() {
-    let root = root("w7-legacy");
+    let root_dir = root("w7-legacy");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let state = engine(&root, Some("http://127.0.0.1:1"));
     let symbol = "UCW7F";
@@ -2643,7 +2649,8 @@ async fn uc3_weekend_give_up_isolates_own_item() {
 #[tokio::test]
 async fn uc3_weekly_item_stays_inside_cap() {
     let symbol = "UCW7L";
-    let root = root("w7-cap");
+    let root_dir = root("w7-cap");
+    let root = root_dir.as_str().to_owned();
     std::mem::forget(crate::series_ledger_store::test_owner(&root));
     let calendar = TradingCalendar::load(&root);
     let settled = calendar.latest_settled(wed()).unwrap();

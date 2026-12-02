@@ -6,8 +6,13 @@ pub(super) fn cleanup(root: &str) {
     if sibling.exists() { fs::remove_dir_all(sibling).unwrap(); }
     fs::remove_dir_all(root).unwrap();
 }
-pub(super) fn fixture() -> (String, Arc<crate::series_ledger_store::StoreHandle>) {
-    let root = std::env::temp_dir().join(format!("u28d-{}", crate::candle_wal::tx_id()));
+pub(super) fn fixture() -> (
+    crate::test_temp::TestTempDir,
+    String,
+    Arc<crate::series_ledger_store::StoreHandle>,
+) {
+    let fixture = crate::test_temp::TestTempDir::new("u28d");
+    let root = fixture.join("core");
     let owner = crate::series_ledger_store::test_owner(&root);
     let root = root.to_str().unwrap().to_string();
     // C3: U30 기간 초기화는 수집 대상 equity 좌표만 받는다.
@@ -22,7 +27,7 @@ pub(super) fn fixture() -> (String, Arc<crate::series_ledger_store::StoreHandle>
         crate::candle_wal::MergeMode::Upsert,
     )
     .unwrap();
-    (root, owner)
+    (fixture, root, owner)
 }
 fn kis_rows(root: &str) -> Vec<crate::candle_csv::Row> {
     crate::candle_provenance::attribute_with(
@@ -46,7 +51,7 @@ fn kis_rows(root: &str) -> Vec<crate::candle_csv::Row> {
 #[test]
 fn u30_followup_intent_snapshot_reads_only_its_metadata_page() {
     use crate::series_ledger_store::paths::READ_TRACE;
-    let (root, owner) = fixture();
+    let (_fixture, root, owner) = fixture();
     let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
     crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
     let path = Path::new(&root).join(C);
@@ -78,7 +83,7 @@ fn u30_followup_intent_snapshot_reads_only_its_metadata_page() {
 #[test]
 fn u30_followup_real_v2_snapshot_retries_only_transient_busy() {
     use crate::series_ledger_store::{ErrorKind, StoreError};
-    let (root, owner) = fixture();
+    let (_fixture, root, owner) = fixture();
     let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
     crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
     let path = Path::new(&root).join(C);
@@ -129,7 +134,7 @@ fn u30_followup_real_v2_snapshot_retries_only_transient_busy() {
 #[test]
 fn u30_followup_snapshot_absence_and_authority_errors_are_not_busy() {
     use crate::series_ledger_store::{paths, ErrorKind, StoreError};
-    let (root, owner) = fixture();
+    let (_fixture, root, owner) = fixture();
     let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
     crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
     let permit = crate::series_ledger_store::runtime_write(&root).unwrap();
@@ -168,7 +173,7 @@ fn u30_followup_snapshot_absence_and_authority_errors_are_not_busy() {
 
 #[test]
 fn u30_runtime_v2_intent_snapshot_and_retry() {
-    let (root, owner) = fixture();
+    let (_fixture, root, owner) = fixture();
     let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
     crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
     let canonical = Path::new(&root).join(C);
@@ -213,7 +218,7 @@ fn u30_runtime_v2_intent_snapshot_and_retry() {
 
 #[test]
 fn u30_runtime_v2_foreign_parser_blocks_intent_without_deletion() {
-    let (root, owner) = fixture();
+    let (_fixture, root, owner) = fixture();
     let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
     crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
     let path = Path::new(&root).join(C);
@@ -242,7 +247,7 @@ fn u30_runtime_v2_foreign_parser_blocks_intent_without_deletion() {
 }
 #[test]
 fn u28d_copy_failure_keeps_original_and_rejects_other_coordinates() {
-    let (root, _owner) = fixture();
+    let (_fixture, root, _owner) = fixture();
     let path = Path::new(&root).join(C);
     let before = fs::read(&path).unwrap();
     let dest = bundle_root(&root)
@@ -268,7 +273,7 @@ fn u28d_copy_failure_keeps_original_and_rejects_other_coordinates() {
 #[test]
 fn u28d_legacy_restart_before_after_delete_and_projection_failure() {
     for stop in ["before_delete", "after_delete", "projection"] {
-        let (root, owner) = fixture();
+        let (_fixture, root, owner) = fixture();
         let canonical = Path::new(&root).join(C);
         let bytes = fs::read(&canonical).unwrap();
         assert!(reset_steps(&root, "restart", &[C.into()], |s| {
@@ -332,7 +337,7 @@ fn u28d_legacy_restart_before_after_delete_and_projection_failure() {
 }
 #[test]
 fn u28d_old_queue_and_journal_invalidated_without_budget_or_d_changes() {
-    let (root, _owner) = fixture();
+    let (_fixture, root, _owner) = fixture();
     let mut progress = UpdateProgress {
         coordinate_checkpoint: true,
         campaign_id: "old".into(),
@@ -430,7 +435,7 @@ fn u28d_old_queue_and_journal_invalidated_without_budget_or_d_changes() {
 
 #[test]
 fn u28d_f1_bundle_uses_reimport_volume_and_shared_state_once() {
-    let (root, _owner) = fixture();
+    let (_fixture, root, _owner) = fixture();
     let canonical_root = fs::canonicalize(&root).unwrap();
     let volume = canonical_root.with_file_name(format!(
         "{}-kis-reimport", canonical_root.file_name().unwrap().to_str().unwrap()
@@ -470,7 +475,7 @@ fn u28d_f1_bundle_uses_reimport_volume_and_shared_state_once() {
 
 #[test]
 fn u28d_f1_copy_hash_mismatch_preserves_original() {
-    let (root, _owner) = fixture();
+    let (_fixture, root, _owner) = fixture();
     let path = Path::new(&root).join(C);
     let original = fs::read(&path).unwrap();
     let tmp = bundle_root(&root).unwrap().join("hash")
@@ -487,7 +492,7 @@ fn u28d_f1_copy_hash_mismatch_preserves_original() {
 
 #[test]
 fn u28d_f1_copied_conflict_preserves_new_canonical() {
-    let (root, _owner) = fixture();
+    let (_fixture, root, _owner) = fixture();
     let path = Path::new(&root).join(C);
     assert!(reset_steps(&root, "conflict", &[C.into()], |s| {
         anyhow::ensure!(s != "before_delete", "injected before_delete");
@@ -505,7 +510,7 @@ fn u28d_f1_copied_conflict_preserves_new_canonical() {
 #[test]
 fn u28d_f1_unsettled_reset_only_skips_its_coordinate() {
     // Opus B2 experiment: a failed projection must not abort the whole plan.
-    let (root, _owner) = fixture();
+    let (_fixture, root, _owner) = fixture();
     let now = DateTime::parse_from_rfc3339("2026-09-28T12:00:00Z").unwrap().with_timezone(&Utc);
     let mk = |code: &str| UpdateTask { venue: "krx".into(), code: code.into(),
         period: "W".into(), key: format!("krx:{code}:W"), catch_up: None };
@@ -530,7 +535,7 @@ fn u28d_f1_unsettled_reset_only_skips_its_coordinate() {
 /// Explicit reset accepts an existing coordinate independently of automatic selection.
 #[test]
 fn c3_explicit_reset_accepts_non_target_coordinate() {
-    let (root, _owner) = fixture();
+    let (_fixture, root, _owner) = fixture();
     operator::ensure_recollection_supported(&root, C).unwrap();
     crate::collection_targets::set_mode(
         &root,
@@ -546,7 +551,7 @@ fn c3_explicit_reset_accepts_non_target_coordinate() {
 
 #[test]
 fn c4_retirement_interrupted_delete_settles_before_wal_replay_keeps_identity() {
-    let (root,owner)=fixture();
+    let (_fixture, root, owner) = fixture();
     let before=owner.try_read_view().unwrap().legacy_full().unwrap();
     let identity=before.series.iter().find(|s|s.store_ref==C).unwrap().symbol.clone();
     let maintenance=collection_gate::maintenance(&root).unwrap();
@@ -566,7 +571,7 @@ fn c4_retirement_interrupted_delete_settles_before_wal_replay_keeps_identity() {
 
 #[test]
 fn c4_f1_startup_recovers_prior_reset_before_trash_settlement() {
-    let (root, _owner) = fixture();
+    let (_fixture, root, _owner) = fixture();
     save(&root, &Reset { execution_id:"prior-u30".into(), coordinate:C.into(),
         old_sha:hash(&Path::new(&root).join(C)).unwrap(),
         wal_sha:hash(&crate::candle_wal::wal_path(&root,C)).unwrap(),

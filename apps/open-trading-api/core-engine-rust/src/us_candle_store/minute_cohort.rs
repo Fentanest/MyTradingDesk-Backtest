@@ -145,17 +145,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    fn fixture_root(label: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "mtd-n14-c-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        path
+    fn fixture_root(label: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("mtd-n14-c-{label}"))
     }
 
     fn symbol(name: &str, active: bool) -> UsSymbol {

@@ -3467,18 +3467,9 @@ mod tests {
     use super::*;
     use crate::candle_ingestion::{Checkpoint, IngestionKey};
     use chrono::TimeZone;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-    pub(super) fn temp_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "mtd-n1-ledger-{name}-{}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&root).unwrap();
-        root
+    pub(super) fn temp_root(name: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("mtd-n1-ledger-{name}"))
     }
 
     fn day_ts(date: &str) -> i64 {
@@ -4739,7 +4730,8 @@ mod degate_tests {
 
     #[test]
     fn wal_projection_preserves_old_proof_and_adds_two_proof_optional_rows() {
-        let root = std::env::temp_dir().join(format!("degate-project-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("degate-project");
+        let root = root_dir.to_path_buf();
         fs::create_dir_all(&root).unwrap();
         let coordinate = "candle-store/krx/D/005930.csv";
         let row = |date: &str, close| {

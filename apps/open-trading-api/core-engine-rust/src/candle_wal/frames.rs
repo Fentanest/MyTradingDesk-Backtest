@@ -133,7 +133,8 @@ mod tests {
     use super::*;
     #[test]
     fn boot_fast_streaming_frame_decoder_keeps_corruption_classes() {
-        let root = std::env::temp_dir().join(format!("boot-frame-{}", tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("boot-frame");
+        let root = root_dir.to_path_buf();
         fs::create_dir_all(&root).unwrap();
         let owner = crate::series_ledger_store::test_owner(&root);
         let view = owner.try_read_view().unwrap();

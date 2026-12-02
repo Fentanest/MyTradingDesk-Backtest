@@ -5013,13 +5013,8 @@ mod tests {
         server.abort();std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn service(name: &str) -> (PathBuf, CandleIngestionService) {
-        let root = std::env::temp_dir().join(format!(
-            "candle-ingestion-{name}-{}-{}",
-            std::process::id(),
-            REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+    fn service(name: &str) -> (crate::test_temp::TestTempDir, CandleIngestionService) {
+        let root = crate::test_temp::TestTempDir::new(&format!("candle-ingestion-{name}"));
         let service = CandleIngestionService::open(&root.to_string_lossy()).unwrap();
         (root, service)
     }
@@ -8625,7 +8620,9 @@ mod tests {
     #[tokio::test]
     async fn u30_terminal_staging_selects_latest_supplied_row_across_pages() {
         use std::sync::atomic::AtomicUsize;
-        let (root, service) = service("u30-staged-labels");
+        let fixture = crate::test_temp::TestTempDir::new("candle-ingestion-u30-staged-labels");
+        let root = fixture.join("core");
+        let service = CandleIngestionService::open(root.to_str().unwrap()).unwrap();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let root_str = root.to_str().unwrap();
         crate::collection_targets::test_admit(&root, &["005930"], &[]);

@@ -186,7 +186,8 @@ fn u9_f14_year_errors_benchmark_and_targets() {
     bad_price[0].candle.low = -1.0;
     assert!(crate::index_year::years_from_months(&bad_price).unwrap_err().starts_with("YEAR_PRICE_INVALID"));
     // The canonical consumer reads the received monthly CSV without any ledger or proof.
-    let root = std::env::temp_dir().join(format!("p6-u9-{}", crate::candle_wal::tx_id()));
+    let root_dir = crate::test_temp::TestTempDir::new("p6-u9");
+    let root = root_dir.to_path_buf();
     let root_s = root.to_str().unwrap();
     let path = crate::benchmark_store::csv_path(root_s, "us", "1mo", "spx").unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

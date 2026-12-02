@@ -1916,7 +1916,8 @@ mod tests {
 
     #[tokio::test]
     async fn degate_i_stored_values_without_calendar_match_calendar_control() {
-        let root = std::env::temp_dir().join(format!("degate-i-read-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("degate-i-read");
+        let root = root_dir.to_path_buf();
         let ts = 1740960060_i64; // 2025-03-03 09:01 KST
         for (period, rows) in [
             ("1m", format!("{ts},10,12,9,11,2\n{},11,15,10,14,3\n", ts + 120)),
@@ -1975,11 +1976,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn calperf_rs_replay_keeps_history_independent_and_async_workers_free() {
-        let root = std::env::temp_dir().join(format!(
-            "calperf-rs-route-{}-{}",
-            std::process::id(),
-            crate::candle_wal::tx_id()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("calperf-rs-route");
+        let root = root_dir.to_path_buf();
         let ledger_path = root.join("shared/market-calendar/market-ledger.json");
         std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
         let mut ledger = crate::data_integrity_ledger::MarketCalendarLedger {
@@ -2056,8 +2054,8 @@ mod tests {
 
     #[tokio::test]
     async fn c4_f2_history_preserves_bounds_and_not_collected_error_classes() {
-        let root =
-            std::env::temp_dir().join(format!("n13-f3-route-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("n13-f3-route");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
         std::fs::write(
             root.join("shared/market-calendar/market-ledger.json"),
@@ -2203,7 +2201,8 @@ mod tests {
 
     #[tokio::test]
     async fn store_routes_u28b_f1_m15_unified_reads_official_weekly_series() {
-        let root = std::env::temp_dir().join(format!("u28b-f1-m15-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("u28b-f1-m15");
+        let root = root_dir.to_path_buf();
         crate::candle_due::fixtures::write_ledgers(root.to_str().unwrap(), &["005930"]);
         let ts = chrono::NaiveDate::from_ymd_opt(2025, 1, 6).unwrap()
             .and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
@@ -2229,11 +2228,8 @@ mod tests {
 
     #[tokio::test]
     async fn n7s9_2f_h_routes_kr_daily_minute_and_today_call_actual_handler() {
-        let root = std::env::temp_dir().join(format!(
-            "n7s9-2f-h-kr-routes-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n7s9-2f-h-kr-routes");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let worker_starts = crate::backfill_util::test_watch_worker_starts(root.to_str().unwrap());
         std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
@@ -3095,14 +3091,8 @@ mod tests {
     /// 이 구분이 무너지면 위 문구 분기 전체가 무너진다.
     #[test]
     fn series_file_state_separates_missing_from_zero_byte() {
-        let root = std::env::temp_dir().join(format!(
-            "cs-file-state-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("cs-file-state");
+        let root = root_dir.to_path_buf();
         let dir = root.join("candle-store").join("nxt").join("D");
         std::fs::create_dir_all(&dir).unwrap();
         let root_s = root.to_string_lossy().to_string();

@@ -974,9 +974,7 @@ mod n14_e_batch_tests {
         if url.trim().is_empty() {
             return;
         }
-        let root = std::path::Path::new("/tmp/mtd-w-a1-4-shared")
-            .join(format!("http-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::test_temp::TestTempDir::new("mtd-w-a1-4-http");
         let state = super::tests::n7f_test_state(&root, &url);
         let now = chrono::DateTime::parse_from_rfc3339("2026-09-18T20:00:00Z")
             .unwrap()
@@ -1072,14 +1070,9 @@ mod n14_e_batch_tests {
         EngineState,
         Arc<AtomicUsize>,
         tokio::task::JoinHandle<()>,
-        std::path::PathBuf,
+        crate::test_temp::TestTempDir,
     ) {
-        let root = std::env::temp_dir().join(format!(
-            "n14-e-batch-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::test_temp::TestTempDir::new("n14-e-batch");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
@@ -2806,14 +2799,8 @@ mod u11_cache_tests {
 
     #[tokio::test]
     async fn n15_e_recovery_signal_uses_zero_csv_read_bytes_on_warm_hit() {
-        let root = std::env::temp_dir().join(format!(
-            "n15-bounded-signal-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n15-bounded-signal");
+        let root = root_dir.to_path_buf();
         let dir = root.join("candle-store/krx/1m");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("999989.csv");
@@ -3100,14 +3087,8 @@ mod u11_cache_tests {
     }
     #[tokio::test]
     async fn n15_e_sibling_commit_keeps_prefix_cooldown_but_own_commit_releases_it() {
-        let root = std::env::temp_dir().join(format!(
-            "n15-prefix-symbol-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n15-prefix-symbol");
+        let root = root_dir.to_path_buf();
         let dir = root.join("candle-store/krx/1m");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("999987.csv"), "1700000000,100,101,99,100,1\n").unwrap();
@@ -4375,9 +4356,8 @@ pub(crate) fn graph_plan_requires_external_series(
 pub(super) mod tests {
     use super::*;
 
-    fn n13_f3_fixture() -> (std::path::PathBuf, EngineState) {
-        let root =
-            std::env::temp_dir().join(format!("n13-f3-series-{}", crate::candle_wal::tx_id()));
+    fn n13_f3_fixture() -> (crate::test_temp::TestTempDir, EngineState) {
+        let root = crate::test_temp::TestTempDir::new("n13-f3-series");
         std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
         std::fs::write(
             root.join("shared/market-calendar/market-ledger.json"),
@@ -4592,10 +4572,8 @@ pub(super) mod tests {
             ("kospi", "candle-store/index/krx/D/001.csv"),
             ("spx", "candle-store/index/us/D/SPI@SPX.csv"),
         ] {
-            let root = std::env::temp_dir().join(format!(
-                "n13-r3d-aux-{target}-{}",
-                crate::candle_wal::tx_id()
-            ));
+            let root_dir = crate::test_temp::TestTempDir::new(&format!("n13-r3d-aux-{target}"));
+            let root = root_dir.to_path_buf();
             let (_, previous) = write_n7f_krx_calendar(&root);
             let required = previous.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
             let path = root.join(relative);
@@ -4708,10 +4686,8 @@ pub(super) mod tests {
             ("kospi", "candle-store/index/krx/D/001.csv"),
             ("spx", "candle-store/index/us/D/SPI@SPX.csv"),
         ] {
-            let root = std::env::temp_dir().join(format!(
-                "n13-r3d-cycle-{target}-{}",
-                crate::candle_wal::tx_id()
-            ));
+            let root_dir = crate::test_temp::TestTempDir::new(&format!("n13-r3d-cycle-{target}"));
+            let root = root_dir.to_path_buf();
             let (_, previous) = write_n7f_krx_calendar(&root);
             let required = previous.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
             let path = root.join(relative);
@@ -4902,11 +4878,8 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn n7f_auxiliary_stale_cache_reloads_after_store_recovery() {
-        let root = std::env::temp_dir().join(format!(
-            "n7f-aux-cache-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n7f-aux-cache");
+        let root = root_dir.to_path_buf();
         let (today, previous) = write_n7f_krx_calendar(&root);
         std::fs::create_dir_all(root.join("candle-store/krx/D")).unwrap();
         let required = previous.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
@@ -4999,12 +4972,8 @@ pub(super) mod tests {
             Arc,
         };
 
-        let root = std::env::temp_dir().join(format!(
-            "n7f-aux-minute-{}-{}-{}",
-            mode,
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n7f-aux-minute");
+        let root = root_dir.to_path_buf();
         let now = n7f_fixed_now();
         let today = now.with_timezone(&chrono_tz::Asia::Seoul).date_naive();
         let previous = today.pred_opt().unwrap();
@@ -5164,11 +5133,8 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn w_a1_4d_fetch_visibility_evaluation_and_sma_offset_block() {
-        let root = std::env::temp_dir().join(format!(
-            "w-a1-4d-flow-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("w-a1-4d-flow");
+        let root = root_dir.to_path_buf();
         let now = n7f_fixed_now();
         let today = now.with_timezone(&chrono_tz::Asia::Seoul).date_naive();
         let previous = today.pred_opt().unwrap();
@@ -6085,12 +6051,8 @@ pub(super) mod tests {
             Arc,
         };
 
-        let root = std::env::temp_dir().join(format!(
-            "n7f-aux-minute-{}-{}-{}",
-            mode,
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n7f-aux-minute");
+        let root = root_dir.to_path_buf();
         let now = n7f_fixed_now() - chrono::Duration::minutes(3);
         let today = now.with_timezone(&chrono_tz::Asia::Seoul).date_naive();
         let previous = today.pred_opt().unwrap();
@@ -6371,12 +6333,8 @@ pub(super) mod tests {
             Arc,
         };
 
-        let root = std::env::temp_dir().join(format!(
-            "n7f-aux-minute-{}-{}-{}",
-            mode,
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n7f-aux-minute");
+        let root = root_dir.to_path_buf();
         let clock = match mode {
             "partial" => "2026-09-03T15:20:00+09:00",
             "partial_late" => "2026-09-03T15:21:00+09:00",

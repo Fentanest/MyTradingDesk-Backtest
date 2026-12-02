@@ -4,7 +4,8 @@ use serde_json::json;
 #[test]
 fn unit2_prepare_pending_classifies_before_numeric_page_failure() {
     for all_bad in [false,true] {
-        let root=std::env::temp_dir().join(format!("unit2-prepare-{}",crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("unit2-prepare");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();let root_str=root.to_str().unwrap();
         crate::provider_bad_rows::tests::initialize(root_str);
         let task=UpdateTask{venue:"krx".into(),code:"005930".into(),period:"D".into(),key:"fixture".into(),catch_up:None};
@@ -87,7 +88,8 @@ fn p5f4_minute_end_labels_closing_print_and_ls_unchanged() {
 
 #[test]
 fn p5f4_minute_full_page_raw_cursor_proof_and_storage_boundary() {
-    let root = std::env::temp_dir().join(format!("p5f4-pages-{}", crate::candle_wal::tx_id()));
+    let root_dir = crate::test_temp::TestTempDir::new("p5f4-pages");
+    let root = root_dir.to_path_buf();
     let task = UpdateTask { venue: "krx".into(), code: "005930".into(),
         period: "1m".into(), key: String::new(), catch_up: None };
     let mut cursor = Cursor::new("1m", "20260930", "20260930").unwrap();
@@ -133,7 +135,8 @@ fn p5f4_minute_normalization_conflicts_error_and_unproved_boundary_holds() {
     let payload = serde_json::json!({"output2":[minute_row("090000"), other]});
     assert!(parse_rows(&payload, &cursor).unwrap_err().to_string().contains("collision"));
     // The conflicting raw timestamps still fail, with their response proof retained.
-    let root = std::env::temp_dir().join(format!("p5f4-conflict-{}", crate::candle_wal::tx_id()));
+    let root_dir = crate::test_temp::TestTempDir::new("p5f4-conflict");
+    let root = root_dir.to_path_buf();
     let raw = serde_json::json!({"rt_cd":"0", "output2":payload["output2"]}).to_string();
     let hash = crate::candle_csv::sha(raw.as_bytes());
     let envelope = serde_json::json!({"raw_response":raw, "response_sha256":hash});
@@ -241,7 +244,8 @@ fn kh1_holiday_previous_date_filtered_before_price_parse() {
 
 #[tokio::test]
 async fn u28b_whole_bucket_pages_pending_resume_and_original_labels() {
-    let root = std::env::temp_dir().join(format!("u28b-pages-{}", crate::candle_wal::tx_id()));
+    let root_dir = crate::test_temp::TestTempDir::new("u28b-pages");
+    let root = root_dir.to_path_buf();
     std::fs::create_dir_all(&root).unwrap();
     // Partial caller ranges, crossing each existing outer window size. The
     // response limit is forced at the floor to exercise the whole-bucket probe.

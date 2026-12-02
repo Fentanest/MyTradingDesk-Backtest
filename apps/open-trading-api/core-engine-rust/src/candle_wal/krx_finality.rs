@@ -275,7 +275,8 @@ mod tests {
             assert!(archived(period, ts(old)).unwrap());
             assert!(!archived(period, ts(affected)).unwrap());
         }
-        let root = std::env::temp_dir().join(format!("f2-witness-{}", super::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("f2-witness");
+        let root = root_dir.to_path_buf();
         fs::create_dir_all(&root).unwrap();
         let path = root.join("minutes.csv");
         let rows: Vec<_> = (1..=1000).map(|n| Row::legacy(crate::candle::Candle::new(n*60, 100., 101., 99., 100., 1.))).collect();

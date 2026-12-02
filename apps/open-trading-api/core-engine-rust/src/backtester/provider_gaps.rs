@@ -194,7 +194,8 @@ mod tests {
     #[tokio::test]
     async fn badrow_shared_fixture_preserves_snapshot_and_rejects_warmup_only() {
         let fixture: Value = serde_json::from_str(include_str!("../../../../../tests/fixtures/provider-gaps.json")).unwrap();
-        let root = std::env::temp_dir().join(format!("badrow-u4-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("badrow-u4");
+        let root = root_dir.to_path_buf();
         let write = |name: &str, bytes: &[u8]| { let path = root.join(name); std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, bytes).unwrap(); };
         write("shared/provider-bad-rows/state.json", &serde_json::to_vec(&fixture["state"]).unwrap());
         for (name, value) in fixture["pages"].as_object().unwrap() { write(name, value.as_str().unwrap().as_bytes()); }

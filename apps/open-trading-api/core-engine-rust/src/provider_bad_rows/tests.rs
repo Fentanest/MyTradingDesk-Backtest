@@ -147,12 +147,8 @@ impl Drop for Fixture {
 }
 
 /// Production boot: the 18-row raw exists only under the sibling `<root>-kis-reimport/<run>/`.
-fn sibling_seed_case(tamper: bool) -> (std::path::PathBuf, String, Result<()>, String, Vec<u8>) {
-    let base = std::env::temp_dir().join(format!(
-        "badrow-sib-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+fn sibling_seed_case(tamper: bool) -> (crate::test_temp::TestTempDir, String, Result<()>, String, Vec<u8>) {
+    let base = crate::test_temp::TestTempDir::new("badrow-sib");
     let root = base.join("core");
     std::fs::create_dir_all(&root).unwrap();
     let root_s = root.to_string_lossy().into_owned();
@@ -912,7 +908,8 @@ fn wmy_bad_rows_classify_view_approve_revoke_and_queue_without_send() {
 
 #[test]
 fn degate_i_fresh_install_initializes_empty_then_quarantines_observed_bad_row() {
-    let root = std::env::temp_dir().join(format!("badrow-fresh-{}", crate::candle_wal::tx_id()));
+    let root_dir = crate::test_temp::TestTempDir::new("badrow-fresh");
+    let root = root_dir.to_path_buf();
     std::fs::create_dir_all(&root).unwrap();
     let r = root.to_str().unwrap();
     ensure_migrated(r).unwrap();
@@ -947,7 +944,8 @@ fn degate_i_fresh_install_initializes_empty_then_quarantines_observed_bad_row() 
 
 #[test]
 fn degate_i_existing_source_directory_missing_seed_file_fails() {
-    let base = std::env::temp_dir().join(format!("badrow-missing-{}", crate::candle_wal::tx_id()));
+    let base_dir = crate::test_temp::TestTempDir::new("badrow-missing");
+    let base = base_dir.to_path_buf();
     let root = base.join("core");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(base.join("core-kis-reimport")).unwrap();
