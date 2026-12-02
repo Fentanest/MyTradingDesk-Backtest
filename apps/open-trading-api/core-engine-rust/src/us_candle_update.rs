@@ -1027,6 +1027,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                         if plan.missing_in_policy > 0 && plan.missing_outside_policy == 0 {
                             item.state.execution_state = Execution::Settled;
                             item.state.coverage_state = Coverage::SupplyUnavailable;
+                            item.busy_retry_count = 0;
                             item.state.next_retry_at =
                                 Some((Utc::now() + Duration::days(7)).to_rfc3339());
                             item.state.was_isolated = true;
@@ -1819,6 +1820,39 @@ mod tests {
         crate::us_candle_store::merge_write(root, "1m", "NFLX", &rows)
             .await
             .unwrap();
+    }
+    #[tokio::test]
+    async fn w1_supply_settlement_clears_prior_generation_busy_count() {
+        let root = root("w1-busy-then-supply");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let leg = supply_leg();
+        seed_supply_day(&root, None).await;
+        let id = key(&leg);
+        let mut st = state();
+        let mut executor = Fixture {
+            busy_symbol: Some(leg.symbol.symbol.clone()),
+            ..Default::default()
+        };
+        let mut budget = RunBudget::new(20);
+        assert_eq!(
+            one(&root, &mut st, &leg, &mut executor, &mut budget, &policy())
+                .await.unwrap(),
+            Disposition::Settled(false)
+        );
+        assert_eq!(st.isolated[&id].busy_retry_count, 1);
+        executor.busy_symbol = None;
+        executor.walk_missing = true;
+        assert_eq!(
+            one(&root, &mut st, &leg, &mut executor, &mut budget, &policy())
+                .await.unwrap(),
+            Disposition::Settled(false)
+        );
+        let stored: UsUpdateState =
+            serde_json::from_slice(&std::fs::read(update_state_path(&root)).unwrap()).unwrap();
+        assert_eq!(stored.isolated[&id].state.coverage_state, Coverage::SupplyUnavailable);
+        assert_eq!(stored.isolated[&id].busy_retry_count, 0);
+        assert_eq!(executor.calls.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
     async fn n15_e_seven_day_retry_skips_only_policy_missing_slots() {
