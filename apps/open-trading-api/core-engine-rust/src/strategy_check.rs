@@ -72,7 +72,12 @@ pub(crate) fn check(body: CheckRequest) -> Value {
     let mut result = json!({"document":{"valid":true}});
     if body.validation_mode != "execution" { return result; }
     let required = ["interval","market","symbols","session","venue","start_date","end_date"];
+    let us_minutes = body.context["market"].as_str().is_some_and(|market| market.eq_ignore_ascii_case("us"))
+        && body.context["interval"].as_str()
+            .and_then(|interval| crate::backtester::CandleInterval::parse(interval).ok())
+            .is_some_and(crate::backtester::CandleInterval::is_intraday);
     let missing = required.iter().any(|key| match body.context.get(key) {
+        None | Some(Value::Null) if *key == "session" && us_minutes => false,
         Some(Value::String(s)) => s.trim().is_empty(),
         Some(Value::Array(items)) => items.is_empty(), _ => true,
     });
@@ -114,6 +119,23 @@ mod tests {
         assert_eq!(result["execution"]["status"], "unsupported");
         assert_eq!(result["execution"]["first_error"]["code"], "INDICATOR_UNSUPPORTED");
     }
+    #[test]
+    fn order_window_is_optional_only_for_us_minute_preflight() {
+        let mut input = request(SOURCE);
+        input.context["market"] = json!("us");
+        input.context["venue"] = json!("us");
+        input.context["symbols"] = json!(["AAPL"]);
+        input.context["interval"] = json!("240m");
+        input.context.as_object_mut().unwrap().remove("session");
+        assert_eq!(check(input)["execution"]["status"], "supported");
+
+        let mut periods = request(SOURCE);
+        periods.context["market"] = json!("us");
+        periods.context["interval"] = json!("1d");
+        periods.context["session"] = Value::Null;
+        assert_eq!(check(periods)["execution"]["status"], "needs_context");
+    }
+
     #[test]
     fn graph_and_risk_use_actual_rust_preflight() {
         let source = SOURCE.replace("entry:", "builder_mode: algorithm_graph, graph: {entrypoints: [{id: start, trigger: bar_close}], nodes: [{id: start, kind: trigger, data: {trigger: bar_close}}], edges: []}, entry:");

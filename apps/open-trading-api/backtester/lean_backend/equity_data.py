@@ -2,6 +2,7 @@
 import json
 from collections import defaultdict
 from contextvars import ContextVar
+from functools import lru_cache
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -10,21 +11,26 @@ from kis_backtest.models.market_data import Bar
 
 INPUTS = {
     'krx': dict(zone='Asia/Seoul', store='krx', market='kr', venue='krx',
-                session=None, session_contract=None, end_label=True, grid_divisor=None, name='국내 주식'),
+                session=None, session_contract=None, end_label=True, allow_1m_fallback=True, name='국내 주식'),
     'us': dict(zone='America/New_York', store='usa', market='us', venue='regular',
-               session='regular', session_contract='generated_us_session_contract.json', end_label=False, grid_divisor=60, name='주식'),
+               session='regular', session_contract='generated_us_session_contract.json', end_label=False, allow_1m_fallback=False, name='주식'),
 }
 
 
 execution_as_of = ContextVar('equity_execution_as_of', default=None)
 
 
-def minute_session_window(market):
-    profile = INPUTS[market]
-    if not profile['session']:
-        return None
-    contract = json.loads(Path(__file__).with_name(profile['session_contract']).read_text())
-    return contract['projections']['evaluation_sessions'][profile['session']]
+@lru_cache(maxsize=1)
+def _us_daytime_window():
+    contract = json.loads(Path(__file__).with_name(INPUTS['us']['session_contract']).read_text())
+    return contract['projections']['evaluation_sessions']['daytime']
+
+
+def us_backtest_minute_start(wall):
+    """Admit provider start labels outside the overnight daytime session."""
+    daytime = _us_daytime_window()
+    minute = wall.hour * 60 + wall.minute
+    return daytime['close_min'] <= minute < daytime['open_min']
 
 
 def minute_labels(day, calendar, market):
@@ -70,16 +76,8 @@ def project_minutes(bars, minutes, market, *, native=False, as_of=None):
     def epoch(bar):
         return int(bar.time.replace(tzinfo=zone).timestamp())
 
-    window = minute_session_window(market)
-
-    def bucket(stamp):
-        if profile['end_label']:
-            return (stamp - 1) // width * width + width
-        # Native LS bars use its ET grid. 1m backing is allowed only where
-        # UTC and ET grids agree in BOTH DST seasons (60 % minutes == 0).
-        wall = datetime.fromtimestamp(stamp, zone)
-        midnight = wall.replace(hour=0, minute=0, second=0, microsecond=0)
-        return int(midnight.timestamp()) + (wall.hour * 3600 + wall.minute * 60) // width * width
+    if not profile['allow_1m_fallback'] and not native:
+        raise ValueError(f'historical_data_unavailable: native minute backing required: {minutes}m')
 
     grouped = defaultdict(list)
     previous = None
@@ -88,13 +86,9 @@ def project_minutes(bars, minutes, market, *, native=False, as_of=None):
         if previous is not None and stamp <= previous:
             raise ValueError('historical_data_unavailable: minute labels not increasing')
         previous = stamp
-        key = stamp if native else bucket(stamp)
-        if window:
-            wall_minute = bar.time.hour * 60 + bar.time.minute
-            if native and (wall_minute < window['open_min'] or wall_minute + minutes > window['close_min']):
-                raise ValueError('historical_data_unavailable: native minute bar crosses selected session boundary')
-            if not window['open_min'] <= wall_minute < window['close_min']:
-                continue
+        if market == 'us' and not us_backtest_minute_start(bar.time):
+            continue
+        key = stamp if native else (stamp - 1) // width * width + width
         if minutes > 1 and stamp % 60:
             raise ValueError('historical_data_unavailable: unproved minute label')
         grouped[key].append(bar)
@@ -104,12 +98,15 @@ def project_minutes(bars, minutes, market, *, native=False, as_of=None):
         visible = key if profile['end_label'] else key + width
         if visible > as_of.timestamp():
             continue  # C1: skip the open bucket, preserving every closed bucket.
-        result.append(Bar(time=datetime.fromtimestamp(visible, zone).replace(tzinfo=None),
-                          open=rows[0].open, high=max(r.high for r in rows),
-                          low=min(r.low for r in rows), close=rows[-1].close,
-                          volume=sum(r.volume for r in rows)))
+        time = datetime.fromtimestamp(visible, zone).replace(tzinfo=None)
+        if native:
+            result.append(rows[0].model_copy(update={'time': time}))
+        else:
+            result.append(Bar(time=time, open=rows[0].open, high=max(r.high for r in rows),
+                              low=min(r.low for r in rows), close=rows[-1].close,
+                              volume=sum(r.volume for r in rows)))
     if not result:
-        raise ValueError('historical_data_unavailable: no selected session bars')
+        raise ValueError('historical_data_unavailable: no closed minute bars')
     return result
 
 

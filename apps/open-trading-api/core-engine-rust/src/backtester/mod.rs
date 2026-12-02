@@ -307,10 +307,15 @@ impl RunRequest {
         }
     }
 
+    /// The legacy US session field carries the order window, separate from minute input.
+    pub fn order_window(&self) -> Option<&'static str> {
+        crate::us_session::parse_session_token(self.session.as_deref())
+            .filter(|value| *value != crate::us_session::CLOSED)
+    }
+
     pub fn session_label(&self) -> String {
         if self.is_us() {
-            crate::us_session::parse_session_token(self.session.as_deref())
-                .filter(|value| *value != crate::us_session::CLOSED)
+            self.order_window()
                 .unwrap_or(crate::us_session::REGULAR)
                 .to_string()
         } else {

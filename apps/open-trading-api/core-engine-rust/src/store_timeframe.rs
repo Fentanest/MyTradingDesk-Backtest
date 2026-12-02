@@ -16,6 +16,14 @@ pub(crate) fn backing_period(
     crate::candle_store::period_for_timeframe(timeframe).map(str::to_string)
 }
 
+/// The backtest contract is independent of the raw store view used by charts.
+pub(crate) fn backtest_backing_period(timeframe: &str, allow_1m_fallback: bool) -> Option<String> {
+    if let Some(minutes) = crate::candle_store::minute_ncnt(timeframe) {
+        return Some(crate::minute_backing::backtest_minute_backing(minutes, allow_1m_fallback));
+    }
+    crate::candle_store::period_for_timeframe(timeframe).map(str::to_string)
+}
+
 pub(crate) fn read_for_timeframe(
     timeframe: &str,
     grid_exact: impl FnOnce(u32) -> bool,

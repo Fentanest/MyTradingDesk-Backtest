@@ -1,6 +1,7 @@
 """A15/X01 synthetic primary data, emitted fills/costs and fail-closed inputs."""
 import hashlib
 import json
+import struct
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -8,7 +9,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 from kis_backtest.models.market_data import Bar
-from lean_backend.equity_data import minute_labels, project_minutes
+from lean_backend.equity_data import execution_as_of, minute_labels, project_minutes
 from lean_backend.historical_store import (
     CandleStoreError,
     CandleStoreRangeError,
@@ -59,77 +60,110 @@ def service_for(root):
     return build_test_service(root.parent, gateway=object(), candle_store=store)
 
 
-def test_same_capability_intervals_and_regular_session_only():
+def test_shared_lean_capabilities_separate_us_minute_order_windows_from_periods():
     table = json.loads((Path(__file__).parents[1]/'lean_backend/backtest_engine_capabilities.json').read_text())
     assert table['lean']['kr']['intervals'] == table['lean']['us']['intervals']
     us = build_us_daily_request()
     for interval in table['lean']['us']['intervals']:
         validate_lean_market_context(us.model_copy(update=dict(interval=interval)))
-    for session in ['daytime','premarket','after']:
-        with pytest.raises(LeanBacktestError, match='LEAN_MARKET_CONTEXT_UNSUPPORTED'):
-            validate_lean_market_context(us.model_copy(update=dict(session=session)))
+    for session in [None, 'regular', 'daytime', 'premarket', 'after']:
+        validate_lean_market_context(us.model_copy(update=dict(interval='60m', session=session)))
+        if session != 'regular':
+            with pytest.raises(LeanBacktestError, match='LEAN_MARKET_CONTEXT_UNSUPPORTED'):
+                validate_lean_market_context(us.model_copy(update=dict(session=session)))
+
+
+PARITY = json.loads((Path(__file__).parents[2] / 'contracts/us-minute-chronological-parity-v1.json').read_text())
 
 
 @pytest.mark.asyncio
-async def test_us_minute_csv_reader_keeps_regular_edges_and_sparse_bucket(tmp_path):
+@pytest.mark.parametrize('case', PARITY['equity_cases'], ids=lambda case: case['id'])
+async def test_us_minutes_match_shared_rust_fixture_through_lean_csv(tmp_path, case):
     from kis_backtest.codegen.generator import emit_equity_data_class
-    root = tmp_path/'data'
-    zone = ZoneInfo('America/New_York')
-    start = datetime(2024,7,1,9,30,tzinfo=zone)
-    stamps = [int((start+timedelta(minutes=n)).timestamp()) for n in [-1,0,1,2,3,4,385,386,387,388,389,390]]
-    path, proof = store_rows(root,'us','1m','AAPL',stamps)
+
+    root = tmp_path / 'data'
+    minutes = case['minutes']
+    period = f'{minutes}m'
+    path = root / 'candle-store' / 'us' / period / 'AAPL.csv'
+    path.parent.mkdir(parents=True)
+    stamp = lambda value: int(datetime.fromisoformat(value).timestamp())
+    path.write_text(''.join(','.join(map(str, [stamp(row['start_et']), *row['ohlcv']])) + '\n'
+                            for row in case['rows']))
     service = service_for(root)
-    day = start.date()
-    workspace = service._prepare_workspace('synthetic')
-    await service._prepare_us_data(workspace=workspace,symbols=['AAPL'],start_date=day,end_date=day,interval='5m',mode='prod')
-    lines = (workspace.data_dir/'equity/usa/minute/aapl.csv').read_text().splitlines()
-    assert [row.split(',')[0] for row in lines] == ['20240701 09:35','20240701 16:00']
-    assert all(row.endswith(',50') for row in lines)
+    workspace = service._prepare_workspace('chronological')
+    start = datetime.fromisoformat(case['rows'][0]['start_et']).date()
+    end = datetime.fromisoformat(case['rows'][-1]['start_et']).date()
+    token = execution_as_of.set(datetime.fromisoformat(case['as_of_et']))
+    try:
+        await service._prepare_us_data(workspace=workspace, symbols=['AAPL'], start_date=start,
+                                       end_date=end, interval=period, mode='prod')
+    finally:
+        execution_as_of.reset(token)
+
     class Data(dict):
         pass
-    ns = dict(PythonData=Data,datetime=datetime)
-    exec(emit_equity_data_class('USEquity','usa',False),ns)
-    row = ns['USEquity']().Reader(type('Config',(),{'Symbol':'AAPL'})(),lines[0],None,False)
-    assert row.Time == datetime(2024,7,1,9,35) and row['Close'] == 100.5678
-    # Received rows remain usable when an interior minute is absent.
-    _,proof = store_rows(root,'us','1m','AAPL',stamps[:3]+stamps[4:])
-    sparse = await service._load_equity_intraday('AAPL',day,day,'5m','us')
-    assert [(b.time, b.volume) for b in sparse] == [(datetime(2024,7,1,9,35),40), (datetime(2024,7,1,16),50)]
-    # Received rows need no retained proof: deleting it changes nothing.
-    proof.unlink()
-    bars = await service._load_equity_intraday('AAPL',day,day,'1m','us')
-    assert len(bars) == 9 and bars[0].volume == 10
-
-
-@pytest.mark.parametrize('market,zone,clock', [('krx','Asia/Seoul',(9,1)),('us','America/New_York',(9,30))])
-def test_common_minute_projection_grid_dst_and_partial_close(market,zone,clock):
-    for month in [1,7]:
-        start = datetime(2024,month,2,*clock,tzinfo=ZoneInfo(zone))
-        bars = [Bar(time=(start+timedelta(minutes=n)).replace(tzinfo=None),open=100+n,high=105+n,
-                    low=99+n,close=101+n,volume=10) for n in range(3)]
-        expected = {int((start+timedelta(minutes=n)).timestamp()) for n in range(3)}
-        result = project_minutes(bars,3,market)
-        assert len(result)==1 and result[0].volume==30 and result[0].close==103
-        assert result[0].time.minute == (3 if market=='krx' else 33)
-        sparse = project_minutes([bars[0],bars[2]],3,market)
-        assert [(b.time,b.open,b.high,b.low,b.close,b.volume) for b in sparse] == [(result[0].time,100,107,99,103,20)]
-    day=date(2024,7,3)
-    labels=minute_labels(day,calendar(end=13*3600),'us')
-    assert max(labels)==int(datetime(2024,7,3,12,59,tzinfo=ZoneInfo('America/New_York')).timestamp())
-    with pytest.raises(ValueError,match='calendar unavailable'):
-        minute_labels(day,{},market)
+    ns = dict(PythonData=Data, datetime=datetime)
+    exec(emit_equity_data_class('USEquity', 'usa', False), ns)
+    reader = ns['USEquity']()
+    config = type('Config', (), {'Symbol': 'AAPL'})()
+    lines = (workspace.data_dir / 'equity/usa/minute/aapl.csv').read_text().splitlines()
+    expected = [row for row in case['rows'] if row['include']]
+    assert len(lines) == len(expected)
+    output = bytearray()
+    zone = ZoneInfo('America/New_York')
+    for line, fixture_row in zip(lines, expected):
+        row = reader.Reader(config, line, None, False)
+        visible = int(row.Time.replace(tzinfo=zone).timestamp())
+        assert row.Time == row.EndTime
+        assert visible == stamp(fixture_row['visible_et'])
+        start = visible - minutes * 60
+        assert start == stamp(fixture_row['start_et'])
+        output.extend(struct.pack('<qq5d', start, visible,
+                                  *(row[field] for field in ('Open', 'High', 'Low', 'Close', 'Volume'))))
+    digest = hashlib.sha256(output).hexdigest()
+    assert digest == case['expected_sha256']
+    print(f"LEAN {case['id']} {digest}")
 
 
 @pytest.mark.asyncio
-async def test_native_120_240_required_and_cross_session_refused(tmp_path):
-    root=tmp_path/'data'; service=service_for(root); day=date(2024,7,1)
-    for minutes in [120,240]:
-        with pytest.raises(LeanBacktestError,match='native minute backing required'):
-            await service._load_equity_intraday('AAPL',day,day,f'{minutes}m','us')
-        stamp=int(datetime(2024,7,1,8,tzinfo=ZoneInfo('America/New_York')).timestamp())
-        store_rows(root,'us',f'{minutes}m','AAPL',[stamp])
-        with pytest.raises(LeanBacktestError,match='crosses selected session boundary'):
-            await service._load_equity_intraday('AAPL',day,day,f'{minutes}m','us')
+async def test_intraday_reader_uses_direct_us_file_and_domestic_one_minute_rows(tmp_path):
+    root = tmp_path / 'data'
+    service = service_for(root)
+    day = date(2024, 7, 1)
+    us_start = int(datetime(2024, 7, 1, 8, tzinfo=ZoneInfo('America/New_York')).timestamp())
+    store_rows(root, 'us', '1m', 'AAPL', [us_start])
+    for minutes in [5, 120, 240]:
+        with pytest.raises(LeanBacktestError, match=f'native minute backing required: {minutes}m'):
+            await service._load_equity_intraday('AAPL', day, day, f'{minutes}m', 'us')
+        store_rows(root, 'us', f'{minutes}m', 'AAPL', [us_start])
+        bars = await service._load_equity_intraday('AAPL', day, day, f'{minutes}m', 'us')
+        assert [(b.time, b.close, b.volume) for b in bars] == [
+            (datetime(2024, 7, 1, 8) + timedelta(minutes=minutes), 100.5678, 10)
+        ]
+
+    kr_start = int(datetime(2024, 7, 1, 9, 1, tzinfo=ZoneInfo('Asia/Seoul')).timestamp())
+    _, proof = store_rows(root, 'krx', '1m', '005930', [kr_start, kr_start + 120])
+    store_rows(root, 'krx', '15m', '005930', [kr_start])
+    proof.unlink()  # Received rows need no retained proof.
+    domestic = await service._load_equity_intraday('005930', day, day, '15m', 'krx')
+    assert [(b.time, b.close, b.volume) for b in domestic] == [(datetime(2024, 7, 1, 9, 15), 100.5678, 20)]
+
+
+def test_domestic_projection_keeps_grid_and_partial_close():
+    for month in [1, 7]:
+        start = datetime(2024, month, 2, 9, 1)
+        bars = [Bar(time=start+timedelta(minutes=n), open=100+n, high=105+n,
+                    low=99+n, close=101+n, volume=10) for n in range(3)]
+        result = project_minutes(bars, 3, 'krx')
+        assert len(result) == 1 and result[0].volume == 30 and result[0].close == 103
+        assert result[0].time.minute == 3
+        sparse = project_minutes([bars[0], bars[2]], 3, 'krx')
+        assert [(b.time,b.open,b.high,b.low,b.close,b.volume) for b in sparse] == [(result[0].time,100,107,99,103,20)]
+    day = date(2024, 7, 3)
+    labels = minute_labels(day, calendar(end=13*3600), 'us')
+    assert max(labels) == int(datetime(2024, 7, 3, 12, 59, tzinfo=ZoneInfo('America/New_York')).timestamp())
+    with pytest.raises(ValueError, match='calendar unavailable'):
+        minute_labels(day, {}, 'krx')
 
 
 @pytest.mark.asyncio
@@ -229,19 +263,17 @@ async def test_us_native_interior_bars_and_full_service_consumer(tmp_path,monkey
     from lean_service_intraday_completion_support import patch_intraday_backtest_success
     root=tmp_path/'data'; service=service_for(root); day=date(2024,7,1)
     zone=ZoneInfo('America/New_York')
-    for minutes in [120,240]:
-        stamp=int(datetime(2024,7,1,12,tzinfo=zone).timestamp())
-        store_rows(root,'us',f'{minutes}m','AAPL',[stamp])
-        bars=await service._load_equity_intraday('AAPL',day,day,f'{minutes}m','us')
-        assert bars[0].time.hour==12+minutes//60 and bars[0].volume==10
-    starts=[datetime(2024,3,1,9,30,tzinfo=zone),datetime(2024,7,1,9,30,tzinfo=zone)]
-    stamps=[int((start+timedelta(minutes=n)).timestamp()) for start in starts for n in [0,2,4]]
-    store_rows(root,'us','1m','AAPL',stamps)
-    request=build_us_daily_request().model_copy(update=dict(interval='5m',start_date='2024-07-01',end_date='2024-07-01',
+    starts = [datetime(2024, 3, 1, 9, 30, tzinfo=zone), datetime(2024, 7, 1, 9, 30, tzinfo=zone)]
+    store_rows(root, 'us', '5m', 'AAPL', [int(start.timestamp()) for start in starts])
+    request=build_us_daily_request().model_copy(update=dict(interval='5m',session='daytime',start_date='2024-07-01',end_date='2024-07-01',
         yaml_content=(Path(__file__).parents[1]/'templates/sma_crossover.kis.yaml').read_text()))
     patch_intraday_backtest_success(service,monkeypatch)  # executor only; prep/generation/format are real
     result=await service._perform_backtest('us-minute-consumer',request)
-    assert result['assumptions']['interval']=='5m' and result['assumptions']['session']=='regular'
+    assumptions = result['assumptions']
+    assert assumptions['interval'] == '5m'
+    assert assumptions['session'] == assumptions['order_window'] == 'daytime'
+    assert assumptions['input_minute_mode'] == 'chronological_pre_reg_after'
+    assert assumptions['input_contract_version'] == 2
     assert result['assumptions']['commission_rates']['AAPL']>0
     code=next(service._job_workspace_root('us-minute-consumer').rglob('main.py')).read_text()
     assert '/Data/equity/usa/minute/{symbol}.csv' in code and 'SetAccountCurrency("USD")' in code
@@ -249,21 +281,20 @@ async def test_us_native_interior_bars_and_full_service_consumer(tmp_path,monkey
 
 def test_unproved_in_session_label_is_not_silently_dropped():
     start=datetime(2024,7,1,9,30,tzinfo=ZoneInfo('America/New_York'))
-    expected={int((start+timedelta(minutes=n)).timestamp()) for n in range(3)}
     row=Bar(time=start.replace(tzinfo=None)+timedelta(seconds=30),open=1,high=1,low=1,close=1,volume=0)
     with pytest.raises(ValueError,match='unproved minute label'):
-        project_minutes([row],3,'us')
+        project_minutes([row],3,'us',native=True)
 
 
-@pytest.mark.parametrize('market,zone,clock', [('krx','Asia/Seoul',(9,1)),('us','America/New_York',(9,30))])
-def test_w4_sparse_three_minute_values_and_empty_bucket(market,zone,clock):
-    start = datetime(2024,7,1,*clock,tzinfo=ZoneInfo(zone))
+def test_w4_sparse_three_minute_values_and_empty_bucket():
+    start = datetime(2024,7,1,9,1)
+    market = 'krx'
     bars = [Bar(time=start.replace(tzinfo=None),open=10,high=12,low=9,close=11,volume=2),
             Bar(time=(start+timedelta(minutes=2)).replace(tzinfo=None),open=11,high=15,low=10,close=14,volume=3),
             Bar(time=(start+timedelta(minutes=6)).replace(tzinfo=None),open=77,high=79,low=70,close=78,volume=0)]
     result = project_minutes(bars,3,market)
     assert [(b.open,b.high,b.low,b.close,b.volume) for b in result] == [(10,15,9,14,5),(77,79,70,78,0)]
-    assert [b.time for b in result] == [datetime(2024,7,1,9,3 if market=='krx' else 33),datetime(2024,7,1,9,9 if market=='krx' else 39)]
+    assert [b.time for b in result] == [datetime(2024,7,1,9,3),datetime(2024,7,1,9,9)]
 
 
 @pytest.mark.parametrize('market,zone,clock', [('krx','Asia/Seoul',(9,1)),('us','America/New_York',(9,30))])
@@ -272,7 +303,9 @@ def test_w4c_closed_minutes_skip_only_the_last_open_bucket(market,zone,clock):
     bars=[Bar(time=(start+timedelta(minutes=n)).replace(tzinfo=None),open=o,high=h,low=lo,close=c,volume=v)
           for n,o,h,lo,c,v in [(0,10,12,9,11,2),(2,11,15,10,14,3),(3,20,21,19,20,4)]]
     as_of=start+timedelta(minutes=3 if market=='krx' else 4)
-    result=project_minutes(bars,3,market,as_of=as_of)
+    if market == 'us':
+        bars = [Bar(time=start.replace(tzinfo=None),open=10,high=15,low=9,close=14,volume=5), bars[2]]
+    result=project_minutes(bars,3,market,native=market == 'us',as_of=as_of)
     assert [(b.open,b.high,b.low,b.close,b.volume) for b in result]==[(10,15,9,14,5)]
     assert result[0].time==datetime(2026,11,11,9,3 if market=='krx' else 33)
 
@@ -293,9 +326,9 @@ async def test_one_execution_captures_as_of_once_for_all_minute_reads(tmp_path,m
     bars=[Bar(time=datetime(2024,7,1,9,30),open=10,high=12,low=9,close=11,volume=2),
           Bar(time=datetime(2024,7,1,9,33),open=20,high=22,low=19,close=21,volume=3)]
     async def execute(job,request):
-        first=project_minutes(bars,3,'us')
+        first=project_minutes(bars,3,'us',native=True)
         clock[0]=datetime(2024,7,1,13,40,tzinfo=UTC)
-        second=project_minutes(bars,3,'us')
+        second=project_minutes(bars,3,'us',native=True)
         assert [(b.time,b.close,b.volume) for b in first]==[(datetime(2024,7,1,9,33),11,2)]
         assert first == second
         return {}

@@ -80,7 +80,7 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 		YAMLContent    string         `json:"yaml_content"`
 		StrategyID     string         `json:"strategy_id"`
 		Market         string         `json:"market"`
-		Session        string         `json:"session"`
+		Session        *string        `json:"session"`
 		Venue          string         `json:"venue"`
 		Interval       string         `json:"interval"`
 	}
@@ -111,8 +111,11 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 
 // Read the same input table as the LEAN pre-job guard. An unreadable table keeps
 // automatic routing on Rust; explicit engine choice still reaches its own guard.
-func leanCSVCapability(market, session, venue, interval string) bool {
-	type profile struct{ Sessions, Venues, Intervals []string }
+func leanCSVCapability(market string, session *string, venue, interval string) bool {
+	type profile struct {
+		Sessions, Venues, Intervals []string
+		MinuteOrderWindows          []*string `json:"minute_order_windows"`
+	}
 	var table struct {
 		SchemaVersion int                `json:"schema_version"`
 		Lean          map[string]profile `json:"lean"`
@@ -136,9 +139,6 @@ func leanCSVCapability(market, session, venue, interval string) bool {
 	if market == "" {
 		market = "kr"
 	}
-	if session == "" {
-		session = "J"
-	}
 	if venue == "" {
 		venue = "krx"
 	}
@@ -156,7 +156,21 @@ func leanCSVCapability(market, session, venue, interval string) bool {
 		}
 		return false
 	}
-	return contains(p.Sessions, session) && contains(p.Venues, venue) && contains(p.Intervals, interval)
+	if !contains(p.Venues, venue) || !contains(p.Intervals, interval) {
+		return false
+	}
+	if market == "us" && (strings.HasSuffix(interval, "m") || interval == "minute" || interval == "min" || interval == "intraday") {
+		for _, window := range p.MinuteOrderWindows {
+			if (session == nil && window == nil) || (session != nil && window != nil && *session == *window) {
+				return true
+			}
+		}
+		return false
+	}
+	if session == nil {
+		return market == "kr" && contains(p.Sessions, "J")
+	}
+	return contains(p.Sessions, *session)
 }
 
 // readStrategyFile best-effort reads a saved strategy's YAML from DataRoot. The id is

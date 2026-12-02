@@ -11,7 +11,7 @@ from kis_backtest.file.schema import KisStrategyFile
 from pydantic import ValidationError
 
 from .schemas import BacktestRunRequest
-from .service import LeanBacktestError, prepare_lean_strategy
+from .service import LeanBacktestError, normalize_interval, prepare_lean_strategy
 
 SCHEMA = json.loads(Path(__file__).with_name('generated_strategy_schema.json').read_text())
 
@@ -63,7 +63,11 @@ def check_strategy(body):
     context = body.get('context') or {}
     execution = {'target': 'lean', 'status': 'needs_context'}
     result['execution'] = execution
-    if any(not context.get(key) for key in ('symbols', 'start_date', 'end_date', 'interval', 'market', 'session', 'venue')):
+    if any(not context.get(key) for key in ('symbols', 'start_date', 'end_date', 'interval', 'market', 'venue')):
+        return result
+    us_minutes = (str(context['market']).strip().lower() == 'us'
+                  and normalize_interval(str(context['interval'])).endswith('m'))
+    if not context.get('session') and not (us_minutes and context.get('session') is None):
         return result
     try:
         fields = {**context, 'yaml_content': source,
