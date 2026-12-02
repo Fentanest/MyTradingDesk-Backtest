@@ -3,7 +3,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from job_store_builder_support import build_persisted_job_store
 from job_store_state_test_support import complete_sample_job_and_list
 
