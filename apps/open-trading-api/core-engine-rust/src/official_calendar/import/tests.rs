@@ -8,12 +8,8 @@ fn write(path: impl AsRef<Path>, v: &Value) {
     fs::create_dir_all(path.as_ref().parent().unwrap()).unwrap();
     fs::write(path, serde_json::to_vec(v).unwrap()).unwrap();
 }
-fn fixture() -> (std::path::PathBuf, Value, Bundle) {
-    let root = std::env::temp_dir().join(format!(
-        "calimp-{}-{}",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap()
-    ));
+fn fixture() -> (crate::test_temp::TestTempDir, Value, Bundle) {
+    let root = crate::test_temp::TestTempDir::new("calimp");
     let mut v: Value = serde_json::from_slice(
         &fs::read(
             calendar_contract::contract_dir()
@@ -340,7 +336,7 @@ fn import_period_closure_and_scheduler_boundary_wait() {
     fs::remove_dir_all(root).unwrap();
 }
 
-fn c1_fixture() -> (std::path::PathBuf, ledger::MarketCalendarLedger) {
+fn c1_fixture() -> (crate::test_temp::TestTempDir, ledger::MarketCalendarLedger) {
     let (root, p) = super::super::tests::fixture();
     let mut binding = json!({"schema_version":4,"mode":"official","producer_revision":"source-checkout",
         "reader_revisions":{"rust":"source-checkout","go":"source-checkout"},"verified_at":"2026-10-14T00:00:00Z"});

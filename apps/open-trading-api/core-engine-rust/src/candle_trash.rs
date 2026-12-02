@@ -655,7 +655,8 @@ mod tests {
 
     #[test]
     fn live2_f1_internal_error_logs_categories_without_raw_data() {
-        let root = std::env::temp_dir().join(format!("trash-log-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("trash-log");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let log_path = root.join("warning.log");
         let log = std::fs::File::create(&log_path).unwrap();
@@ -681,7 +682,8 @@ mod tests {
 
     #[test]
     fn live2_saved_files_remain_visible_under_ledger_budget_contention() {
-        let root = std::env::temp_dir().join(format!("live2-saved-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("live2-saved");
+        let root = root_dir.to_path_buf();
         let owner = crate::series_ledger_store::test_owner(&root);
         let csv = root.join("candle-store/us/D/AAPL.csv");
         std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
@@ -716,7 +718,8 @@ mod tests {
             (Market::Kr, "krx", ["000001", "000002", "000003", "000004"]),
             (Market::Us, "us", ["AAA", "BBB", "CCC", "DDD"]),
         ] {
-            let root = std::env::temp_dir().join(format!("saved-page-{}", crate::candle_wal::tx_id()));
+            let root_dir = crate::test_temp::TestTempDir::new("saved-page");
+            let root = root_dir.to_path_buf();
             let root = root.to_str().unwrap();
             targets::test_admit(root, &codes, &codes);
             let dir = Path::new(root).join(format!("candle-store/{venue}/D"));
@@ -763,7 +766,8 @@ mod tests {
     #[test]
     fn w2i_all_mode_deletes_immediately_while_paused_and_history_never_hides_new_rows() {
         for (market, venue, code) in [(Market::Kr,"krx","005930"),(Market::Us,"us","AAPL")] {
-            let root = std::env::temp_dir().join(format!("w2i-delete-{}",crate::candle_wal::tx_id()));
+            let root_dir = crate::test_temp::TestTempDir::new("w2i-delete");
+            let root = root_dir.to_path_buf();
             let _owner = crate::series_ledger_store::test_owner(&root);
             let root = root.to_str().unwrap();
             targets::test_admit(root, &["005930"], &["AAPL"]);
@@ -794,7 +798,8 @@ mod tests {
     #[test]
     fn uncover_legacy_ttl_restore_preserves_received_candle_values() {
         for (market, venue, code) in [(Market::Kr, "krx", "005930"), (Market::Us, "us", "AAPL")] {
-            let root = std::env::temp_dir().join(format!("uncover-legacy-restore-{}", crate::candle_wal::tx_id()));
+            let root_dir = crate::test_temp::TestTempDir::new("uncover-legacy-restore");
+            let root = root_dir.to_path_buf();
             let _owner = crate::series_ledger_store::test_owner(&root);
             let root = root.to_str().unwrap();
             targets::test_admit(root, &["005930"], &["AAPL"]);
@@ -825,7 +830,8 @@ mod tests {
 
     #[test]
     fn retired_symbol_not_revived_by_old_campaign_snapshot_after_second_delete() {
-        let root = std::env::temp_dir().join(format!("retired-{}",crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("retired");
+        let root = root_dir.to_path_buf();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let root = root.to_str().unwrap();
         targets::test_admit(root, &[], &["AAPL"]);
@@ -855,7 +861,8 @@ mod tests {
     }
     #[test]
     fn c4_f1_batch_reports_applied_failed_and_pending() {
-        let root = std::env::temp_dir().join(format!("c4-batch-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("c4-batch");
+        let root = root_dir.to_path_buf();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let root = root.to_str().unwrap();
         targets::test_admit(root, &[], &["AAPL", "MSFT", "NVDA"]);
@@ -895,7 +902,8 @@ mod tests {
     #[test]
     fn maintenance_allows_disjoint_us_plan_but_respects_writer_and_stop() {
         use crate::candle_store::collection_gate as gate;
-        let root = std::env::temp_dir().join(format!("trash-gate-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("trash-gate");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let root = root.to_str().unwrap();
         let campaign = gate::us_campaign(root, Some(BTreeSet::from(["AAPL".into()]))).unwrap();

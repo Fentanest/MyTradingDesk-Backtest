@@ -267,11 +267,8 @@ mod tests {
     use super::*;
     #[test]
     fn n13_u11_live_snapshot_refresh_failure_and_bounded_retention() {
-        let tmp = std::env::temp_dir().join(format!(
-            "n13-u11-calendar-{}-{}",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let tmp_dir = crate::test_temp::TestTempDir::new("n13-u11-calendar");
+        let tmp = tmp_dir.to_path_buf();
         let root = tmp.to_str().unwrap();
         let path = market_ledger_path(&tmp);
         fs::create_dir_all(path.parent().unwrap()).unwrap();

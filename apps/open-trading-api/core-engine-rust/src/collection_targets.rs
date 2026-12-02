@@ -1210,15 +1210,8 @@ pub(crate) fn test_admit(root: impl AsRef<Path>, kr: &[&str], us: &[&str]) {
 mod tests {
     use super::*;
 
-    fn root(tag: &str) -> String {
-        let dir = std::env::temp_dir().join(format!(
-            "collection-targets-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.to_string_lossy().into_owned()
+    fn root(tag: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("collection-targets-{tag}"))
     }
 
     fn write_masters(root: &str) {
@@ -1241,7 +1234,8 @@ mod tests {
 
     #[test]
     fn qa_read_view_expands_all_without_changing_the_saved_list() {
-        let root = root("qa-read");
+        let root_dir = root("qa-read");
+        let root = root_dir.as_str().to_owned();
         write_masters(&root);
         ensure_migrated(&root).unwrap();
         let (doc, view) = target_read_view(&root, Market::Kr).unwrap();
@@ -1259,7 +1253,8 @@ mod tests {
     /// 이행은 없는 파일만 `all` 로 만들고, 있는 파일(깨진 것 포함)은 덮지 않는다.
     #[test]
     fn migration_writes_all_once_and_never_overwrites() {
-        let root = root("migrate");
+        let root_dir = root("migrate");
+        let root = root_dir.as_str().to_owned();
         assert!(load(&root, Market::Us).is_err(), "이행 전은 모름이다");
         let broken = path(&root, Market::Kr);
         std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
@@ -1284,7 +1279,8 @@ mod tests {
     /// 추가는 마스터·매니페스트 대조, 제외 종목 거부, 하나라도 거부면 아무것도 안 쓴다.
     #[test]
     fn add_validates_against_master_and_is_all_or_nothing() {
-        let root = root("add");
+        let root_dir = root("add");
+        let root = root_dir.as_str().to_owned();
         ensure_migrated(&root).unwrap();
         assert!(matches!(
             add_symbols(&root, Market::Kr, &["005930".into()]),
@@ -1325,7 +1321,8 @@ mod tests {
     /// 구성원이 바뀌면 바뀐다. 레그 직전 판정은 목록에서 빠진 종목만 집는다.
     #[test]
     fn effective_set_and_leg_removal_follow_the_targets() {
-        let root = root("c3");
+        let root_dir = root("c3");
+        let root = root_dir.as_str().to_owned();
         write_masters(&root);
         assert!(effective_set(&root, Market::Kr).is_err(), "이행 전은 모름");
         ensure_migrated(&root).unwrap();
@@ -1358,7 +1355,8 @@ mod tests {
     /// 캠페인이 적용을 끝낸 종목만 비운다.
     #[test]
     fn list_to_all_records_only_newly_targeted_symbols_for_reseed() {
-        let root = root("f1-reseed");
+        let root_dir = root("f1-reseed");
+        let root = root_dir.as_str().to_owned();
         write_masters(&root);
         test_admit(&root, &[], &["MSFT"]);
         let to = |mode| {
@@ -1383,7 +1381,8 @@ mod tests {
 
     #[test]
     fn c4_f2_restored_and_retired_data_are_reseeded() {
-        let root = root("c4-retained");
+        let root_dir = root("c4-retained");
+        let root = root_dir.as_str().to_owned();
         test_admit(&root, &[], &["AAPL", "MSFT"]);
         set_mode(&root, Market::Us, Mode::List, |_| Ok(())).unwrap();
         let csv = Path::new(&root).join("candle-store/us/D/AAPL.csv");
@@ -1417,7 +1416,8 @@ mod tests {
             CandleIngestionService, Checkpoint, ControlScope, IngestionKey, RequestState,
             RestartMode,
         };
-        let root = root("c2");
+        let root_dir = root("c2");
+        let root = root_dir.as_str().to_owned();
         write_masters(&root);
         ensure_migrated(&root).unwrap();
         let service = CandleIngestionService::open(&root).unwrap();

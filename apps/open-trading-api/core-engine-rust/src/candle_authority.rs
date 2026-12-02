@@ -448,7 +448,8 @@ mod tests {
     use super::*;
     #[test]
     fn boot_fast_streaming_csv_uses_open_inode_and_rejects_late_hash_failure() {
-        let root = std::env::temp_dir().join(format!("boot-csv-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("boot-csv");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("input.csv");
         let first = Row::legacy(crate::candle::Candle::new(100, 1., 2., 1., 2., 1.)).encode();
@@ -489,7 +490,8 @@ mod scalar_tests {
     use super::*;
     #[test]
     fn boot_fast_streaming_large_scalar_retains_existing_codec_without_length_cap() {
-        let root = std::env::temp_dir().join(format!("boot-scalar-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("boot-scalar");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let owner = crate::series_ledger_store::test_owner(&root);
         let root_s = root.to_str().unwrap();

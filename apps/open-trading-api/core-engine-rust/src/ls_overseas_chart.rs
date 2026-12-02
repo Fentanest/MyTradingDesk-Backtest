@@ -3295,11 +3295,8 @@ mod tests {
     async fn n7s9_2f_h_route_us_chart_calls_actual_handler() {
         let _serial = lock_chart_cache();
         reset_cache_for_test();
-        let root = std::env::temp_dir().join(format!(
-            "n7s9-2f-h-us-route-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n7s9-2f-h-us-route");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let worker_starts = crate::backfill_util::test_watch_worker_starts(root.to_str().unwrap());
         let mut fixture = fetch_with(vec![bar("20260903", "160000")]);
@@ -3406,11 +3403,8 @@ mod tests {
     async fn base_route_render_and_cache_identity() {
         let _serial = lock_chart_cache();
         reset_cache_for_test();
-        let root = std::env::temp_dir().join(format!(
-            "n15-r32-route-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n15-r32-route");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         // Keep the route's date and cache fixture on one fixed axis. A forming
@@ -3504,11 +3498,8 @@ mod tests {
     async fn n15_f_r35_actual_route_wmy_keep_provider_period_bars_without_f() {
         let _serial = lock_chart_cache();
         reset_cache_for_test();
-        let root = std::env::temp_dir().join(format!(
-            "n15-r35-wmy-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n15-r35-wmy");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let edate = us_session::today_local_yyyymmdd();
@@ -3681,14 +3672,8 @@ mod tests {
     /// 사유 없는 0봉으로 나간다(실측: IBM 0봉 / `&exchange=NYS` 200봉).
     #[test]
     fn exchange_axis_prefers_query_then_manifest_then_default() {
-        let dir = std::env::temp_dir().join(format!(
-            "ls-overseas-chart-exchcd-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let fixture_dir = crate::test_temp::TestTempDir::new("ls-overseas-chart-exchcd");
+        let dir = fixture_dir.to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let root = dir.to_string_lossy().to_string();
         std::fs::create_dir_all(
@@ -3745,10 +3730,8 @@ mod tests {
     #[test]
     fn probed_exchange_axis_is_remembered_for_later_requests() {
         // 매니페스트가 없는 임시 루트 — 프로브 기억이 유일한 단서가 되게 한다.
-        let root = std::env::temp_dir()
-            .join(format!("ls-overseas-chart-probe-{}", std::process::id()))
-            .to_string_lossy()
-            .to_string();
+        let root_dir = crate::test_temp::TestTempDir::new("ls-overseas-chart-probe");
+        let root = root_dir.as_str().to_owned();
         let symbol = format!("PROBE{}", std::process::id());
 
         assert_eq!(
@@ -4849,11 +4832,8 @@ mod tests {
 
     #[test]
     fn regular_quote_seed_is_durably_preserved_and_reused_only_for_the_same_date() {
-        let root = std::env::temp_dir().join(format!(
-            "us-regular-seed-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("us-regular-seed");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let payload = json!({"g3101OutBlock": {
             "price":"105.5", "open":"100", "high":"110", "low":"99", "volume":"1234"
@@ -5073,25 +5053,15 @@ mod tests {
     // 아니라 **몇 행이 나오는가**이기 때문이다.
 
     /// 임시 데이터 루트 + 일봉 계열 픽스처 스토어.
-    fn daily_store_fixture(tag: &str) -> String {
-        let root = std::env::temp_dir()
-            .join(format!(
-                "ls-overseas-store-{tag}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ))
-            .to_string_lossy()
-            .to_string();
+    fn daily_store_fixture(tag: &str) -> crate::test_temp::TestTempDir {
+        let root = crate::test_temp::TestTempDir::new(&format!("ls-overseas-store-{tag}"));
         for (period, bars) in [
             ("D", fixture_daily_bars()),
             ("W", fixture_weekly_bars()),
             ("M", fixture_monthly_bars()),
             ("Y", fixture_yearly_bars()),
         ] {
-            let dir = crate::us_candle_store::us_store_dir(&root).join(period);
+            let dir = crate::us_candle_store::us_store_dir(root.as_str()).join(period);
             std::fs::create_dir_all(&dir).unwrap();
             let mut buf = String::new();
             for ts in bars {
@@ -5209,7 +5179,8 @@ mod tests {
     /// 1200/30.44 = 39.4 개월이 관측된 41봉과 정확히 일치한다.
     #[test]
     fn monthly_store_hit_returns_every_stored_bar_not_a_1200_day_window() {
-        let root = daily_store_fixture("monthly");
+        let root_dir = daily_store_fixture("monthly");
+        let root = root_dir.as_str();
         let edate = "20260809";
 
         // 픽스처가 실측 파일과 같은 규모인지 먼저 못박는다.
@@ -5217,24 +5188,24 @@ mod tests {
 
         // 수정 전 동작(창 1,200일)을 재현 — 이것이 관측된 41봉이다.
         assert_eq!(
-            store_leg_rows(&root, "M", edate, Some(1200)),
+            store_leg_rows(root, "M", edate, Some(1200)),
             41,
             "1,200일 창은 39.4개월 = 41봉이다(관측된 증상)"
         );
         // 수정 후: 폭을 지정하지 않으면 **가진 것 전부**.
         assert_eq!(
-            store_leg_rows(&root, "M", edate, None),
+            store_leg_rows(root, "M", edate, None),
             188,
             "스토어가 188행인데 그보다 적게 나가면 백필한 의미가 없다"
         );
 
-        std::fs::remove_dir_all(&root).ok();
     }
 
     /// 주기별(D/W/M/Y) 전부 — 스토어가 깊으면 깊은 만큼 다 나간다.
     #[test]
     fn every_daily_period_serves_its_full_store_depth() {
-        let root = daily_store_fixture("periods");
+        let root_dir = daily_store_fixture("periods");
+        let root = root_dir.as_str();
         let edate = "20260809";
         for (period, expected) in [
             ("D", fixture_daily_bars().len()),
@@ -5243,28 +5214,26 @@ mod tests {
             ("Y", fixture_yearly_bars().len()),
         ] {
             assert_eq!(
-                store_leg_rows(&root, period, edate, None),
+                store_leg_rows(root, period, edate, None),
                 expected,
                 "{period} 스토어 전량이 안 나온다"
             );
             // 명시 창은 종전 그대로 존중한다(호출자가 폭을 정했으면 그게 옳다).
             assert!(
-                store_leg_rows(&root, period, edate, Some(400)) < expected,
+                store_leg_rows(root, period, edate, Some(400)) < expected,
                 "{period} 명시 창이 무시됐다"
             );
         }
-        std::fs::remove_dir_all(&root).ok();
     }
 
     /// 스토어가 없으면 읽을 것도 없다 — 종전 LS 경로로 떨어지는 조건이 그대로다.
     #[test]
     fn missing_store_reads_nothing_and_keeps_the_ls_fallback_window() {
-        let root = std::env::temp_dir()
-            .join(format!("ls-overseas-store-none-{}", std::process::id()))
-            .to_string_lossy()
-            .to_string();
-        assert_eq!(store_leg_rows(&root, "M", "20260809", None), 0);
-        assert_eq!(store_leg_rows(&root, "D", "20260809", Some(1200)), 0);
+        let root_dir = crate::test_temp::TestTempDir::new("ls-overseas-store-none");
+        let missing = root_dir.join("missing");
+        let root = missing.to_str().unwrap();
+        assert_eq!(store_leg_rows(root, "M", "20260809", None), 0);
+        assert_eq!(store_leg_rows(root, "D", "20260809", Some(1200)), 0);
         // 폴백 경로의 하한/페이지는 스토어 유무와 무관하게 정해진다.
         let win = daily_windows("D", "20260809", None);
         assert_eq!(

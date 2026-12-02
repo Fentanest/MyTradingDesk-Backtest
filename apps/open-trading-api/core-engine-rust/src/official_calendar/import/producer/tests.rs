@@ -16,7 +16,8 @@ async fn every_completed_attempt_waits_five_minutes_without_retry_limit() {
 #[tokio::test]
 async fn refresh_failure_without_ledger_then_publication_revocation_and_recovery() {
     use std::io::{Read,Write};
-    let root = std::env::temp_dir().join(format!("calimp-refresh-{}-{}",std::process::id(),Utc::now().timestamp_nanos_opt().unwrap()));
+    let root_dir = crate::test_temp::TestTempDir::new("calimp-refresh");
+    let root = root_dir.to_path_buf();
     let v:Value=serde_json::from_slice(&fs::read(calendar_contract::contract_dir()
         .join("fixtures/market-calendar/import-reader-v1.json")).unwrap()).unwrap();
     let source:Value=serde_json::from_str(text(&v["files"]["state.json"])).unwrap();
@@ -82,7 +83,8 @@ async fn shutdown_cancels_producer_download_and_interval() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/", listener.local_addr().unwrap());
     let tag = crate::candle_wal::tx_id();
-    let root = std::env::temp_dir().join(format!("calimp-stop-download-{tag}"));
+    let root_dir = crate::test_temp::TestTempDir::new(&format!("calimp-stop-download-{tag}"));
+    let root = root_dir.to_path_buf();
     let key = root.to_str().unwrap();
     let task = tokio::spawn({
         let base = base.clone();
@@ -98,7 +100,8 @@ async fn shutdown_cancels_producer_download_and_interval() {
     drop(connection);
 
     // An immediate HTTP failure completes the attempt and enters the wait.
-    let root = std::env::temp_dir().join(format!("calimp-stop-interval-{tag}"));
+    let root_dir = crate::test_temp::TestTempDir::new(&format!("calimp-stop-interval-{tag}"));
+    let root = root_dir.to_path_buf();
     let key = root.to_str().unwrap();
     let task = tokio::spawn({
         let key = key.to_owned();
@@ -146,7 +149,8 @@ pub(super) fn pause_before_ledger_publication(root: &Path) {
 async fn shutdown_drains_admitted_calendar_install_and_publishes_both_files() {
     use std::time::Duration;
 
-    let root = std::env::temp_dir().join(format!("calimp-stop-install-{}", crate::candle_wal::tx_id()));
+    let root_dir = crate::test_temp::TestTempDir::new("calimp-stop-install");
+    let root = root_dir.to_path_buf();
     let fixture = json_file(calendar_contract::contract_dir()
         .join("fixtures/market-calendar/import-reader-v1.json")).unwrap();
     let original: Value = serde_json::from_str(text(&fixture["files"]["state.json"])).unwrap();

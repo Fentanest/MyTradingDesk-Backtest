@@ -158,7 +158,8 @@ mod f1_tests {
     use super::*;
     #[test]
     fn unit2_known_gap_retires_general_period_fill_without_hiding_other_missing() {
-        let root=std::env::temp_dir().join(format!("unit2-gap-owner-{}",crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("unit2-gap-owner");
+        let root = root_dir.to_path_buf();
         let _owner=crate::series_ledger_store::test_owner(&root);let root_str=root.to_str().unwrap();
         crate::provider_bad_rows::tests::initialize(root_str);
         let raw=serde_json::json!({"rt_cd":"0","output2":[{"stck_bsop_date":"20030102","stck_oprc":"100","stck_hgpr":"1","stck_lwpr":"90","stck_clpr":"105","acml_vol":"1"}]}).to_string();
@@ -177,7 +178,8 @@ mod f1_tests {
 
     #[tokio::test]
     async fn provisional_month_does_not_gate_requested_range() {
-        let root = std::env::temp_dir().join(format!("f1-period-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("f1-period");
+        let root = root_dir.to_path_buf();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let root = root.to_str().unwrap();
         let at = |s| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);

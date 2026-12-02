@@ -1059,7 +1059,8 @@ fn periods_iso_year_holiday_week_and_month_end_keys() {
 
 #[test]
 fn snapshot_uses_n1_validation_and_requires_actual_cutover() {
-    let root = std::env::temp_dir().join(format!("n2-snapshot-{}", std::process::id()));
+    let root_dir = crate::test_temp::TestTempDir::new("n2-snapshot");
+    let root = root_dir.to_path_buf();
     fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
     let c = normal_calendar(date("20260904"));
     let entries: Vec<_> = c.0.into_values().collect();
@@ -1082,7 +1083,8 @@ fn snapshot_uses_n1_validation_and_requires_actual_cutover() {
 #[test]
 fn slot_contract_overlap_rejected_by_existing_n1_loader() {
     let source = crate::calendar_contract::contract_dir();
-    let dir = std::env::temp_dir().join(format!("n2-overlap-{}", std::process::id()));
+    let fixture_dir = crate::test_temp::TestTempDir::new("n2-overlap");
+    let dir = fixture_dir.to_path_buf();
     fs::create_dir_all(&dir).unwrap();
     for name in [
         "candle-slot-contract.json",

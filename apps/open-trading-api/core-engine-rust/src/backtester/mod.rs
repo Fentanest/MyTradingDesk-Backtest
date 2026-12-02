@@ -481,10 +481,8 @@ mod tests {
     #[test]
     fn loads_benchmark_curve_from_csv() {
         let cache = crate::historical_reader::HistoricalCandleCache::new();
-        let base = std::env::temp_dir().join(format!(
-            "open-trading-api-benchmark-{}",
-            crate::candle_wal::tx_id()
-        ));
+        let base_dir = crate::test_temp::TestTempDir::new("open-trading-api-benchmark");
+        let base = base_dir.to_path_buf();
         let dir = base.join("candle-store/index/krx/D");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(base.join("shared/market-calendar")).unwrap();

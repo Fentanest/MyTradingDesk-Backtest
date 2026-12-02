@@ -391,7 +391,8 @@ mod tests {
 
     #[tokio::test]
     async fn zerovol_0000y0_is_stored_unchanged() {
-        let dir = std::env::temp_dir().join(format!("zerovol-accept-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("zerovol-accept");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let ts = chrono::NaiveDate::from_ymd_opt(2026, 10, 16)
@@ -418,7 +419,8 @@ mod tests {
 
     #[tokio::test]
     async fn zerovol_positive_volume_range_violation_is_rejected() {
-        let dir = std::env::temp_dir().join(format!("zerovol-reject-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("zerovol-reject");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let ts = chrono::NaiveDate::from_ymd_opt(2026, 10, 16)
@@ -465,7 +467,8 @@ mod tests {
 
     #[test]
     fn rejected_batch_is_quarantined_with_reason_and_target() {
-        let root = std::env::temp_dir().join(format!("candle-integrity-{}", std::process::id()));
+        let root_dir = crate::test_temp::TestTempDir::new("candle-integrity");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let result = validate_or_quarantine(
             &root.to_string_lossy(),
@@ -486,11 +489,8 @@ mod tests {
 
     #[test]
     fn provider_placeholder_skip_is_typed_and_preserves_raw_row() {
-        let root = std::env::temp_dir().join(format!(
-            "candle-provider-skip-{}-{}",
-            std::process::id(),
-            QUARANTINE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("candle-provider-skip");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let raw = serde_json::json!({
             "stck_bsop_date": "20260902",
@@ -591,11 +591,8 @@ mod tests {
 
     #[test]
     fn provider_repair_provenance_preserves_raw_and_replacement() {
-        let root = std::env::temp_dir().join(format!(
-            "candle-provider-repair-{}-{}",
-            std::process::id(),
-            QUARANTINE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("candle-provider-repair");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let raw = serde_json::json!({"date":"20080929","low":"11.0642","price":"11.0639"});
         let replacement = Candle::new(1_222_646_400, 1209.07, 1209.07, 1106.39, 1106.39, 1.0);

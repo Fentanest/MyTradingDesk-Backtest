@@ -420,7 +420,7 @@ mod tests {
     const C: &str = "candle-store/krx/W/005930.csv";
     #[test]
     fn btfeat_reset_stop_finishes_current_coordinate_before_next() {
-        let (root, _owner) = super::super::tests::fixture();
+        let (_fixture, root, _owner) = super::super::tests::fixture();
         let second = "candle-store/krx/W/000660.csv";
         fs::copy(Path::new(&root).join(C), { let p=Path::new(&root).join(second); fs::create_dir_all(p.parent().unwrap()).unwrap(); p }).unwrap();
         let service=crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
@@ -446,7 +446,7 @@ mod tests {
     }
     #[tokio::test]
     async fn u10_f1_alphanumeric_original_preserved_with_failure_result() {
-        let (root, _owner) = super::super::tests::fixture();
+        let (_fixture, root, _owner) = super::super::tests::fixture();
         let state = crate::candle_store::update_checkpoint_tests::fixture_engine(&root, None);
         let coordinate = "candle-store/nxt/W/0000D0.csv";
         let path = Path::new(&root).join(coordinate);
@@ -499,7 +499,7 @@ mod tests {
     }
     #[test]
     fn u10_f1_old_artifact_cannot_delete_excluded_original() {
-        let (root, _owner) = super::super::tests::fixture();
+        let (_fixture, root, _owner) = super::super::tests::fixture();
         let service = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
         let coordinate = "candle-store/krx/W/008500.csv";
         let path = Path::new(&root).join(coordinate);
@@ -520,7 +520,7 @@ mod tests {
     }
     #[test]
     fn period_reset_u28e_f2_cleaned_unapplied_run_rejects_apply() {
-        let (root, _owner) = super::super::tests::fixture();
+        let (_fixture, root, _owner) = super::super::tests::fixture();
         let service = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
         let before = fs::read(Path::new(&root).join(C)).unwrap();
         let inspected = inspect(&root, "cleaned-unapplied", &[C.into()]).unwrap();
@@ -537,7 +537,7 @@ mod tests {
     }
     #[test]
     fn period_reset_operator_artifact_drain_retry_and_release() {
-        let (root, _owner) = super::super::tests::fixture();
+        let (_fixture, root, _owner) = super::super::tests::fixture();
         let service = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
         let bytes = fs::read(Path::new(&root).join(C)).unwrap();
         for (id, c) in [
@@ -620,7 +620,7 @@ mod tests {
     }
     #[test]
     fn period_reset_u28e_f1_unreceived_confirmation_and_unlocked_copy() {
-        let (root, _owner) = super::super::tests::fixture();
+        let (_fixture, root, _owner) = super::super::tests::fixture();
         let service = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
         let key = crate::data_integrity_ledger::wal_ingestion_key(&root, C).unwrap();
         crate::collection_targets::test_admit(&root, &["005930"], &[]);
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn period_reset_u28e_f1_response_byte_limits() {
-        let (root, _owner) = super::super::tests::fixture();
+        let (_fixture, root, _owner) = super::super::tests::fixture();
         // Opus's 24,000-coordinate retained history, including >100 pending.
         let mut a = Artifact { run_id: "large-history".into(), canonical_root: root.clone(), coordinates: BTreeMap::new() };
         fs::create_dir_all(directory(&root).join("coordinates")).unwrap();
@@ -701,7 +701,8 @@ mod tests {
 
     #[tokio::test]
     async fn period_reset_state_failure_receipts_and_live_queue_resume() {
-        let (root, _owner) = super::super::tests::fixture();
+        let _update_gate = crate::test_update_gate::kr().await;
+        let (_fixture, root, _owner) = super::super::tests::fixture();
         let service = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
         let key = crate::data_integrity_ledger::wal_ingestion_key(&root, C).unwrap();
         crate::collection_targets::test_admit(&root, &["005930"], &[]);
@@ -769,7 +770,7 @@ mod tests {
     }
     #[tokio::test]
     async fn period_reset_http_server_owned_apply_and_separate_results() {
-        let (root, _owner) = super::super::tests::fixture();
+        let (_fixture, root, _owner) = super::super::tests::fixture();
         let state = crate::candle_store::update_checkpoint_tests::fixture_engine(&root, None);
         let request = |value: Value| {
             let intent_json = value.to_string();
@@ -833,7 +834,7 @@ mod tests {
     }
     #[test]
     fn reimport_us_period_plan_stop_resume_and_receiving_share_reset_engine() {
-        let (root,_owner)=super::super::tests::fixture();
+        let (_fixture, root, _owner) = super::super::tests::fixture();
         crate::collection_targets::test_admit(&root,&["005930"],&["BRK.B"]);
         let catalog=Path::new(&root).join("shared/catalog/us/symbols.json");
         fs::create_dir_all(catalog.parent().unwrap()).unwrap();

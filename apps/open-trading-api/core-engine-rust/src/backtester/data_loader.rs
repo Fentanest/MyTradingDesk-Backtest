@@ -956,7 +956,8 @@ mod tests {
             ("kr", "krx", "005930", "J", "2026-01-02T00:01:00Z"),
             ("us", "us", "AAPL", "regular", "2026-01-02T14:30:00Z"),
         ] {
-            let root = std::env::temp_dir().join(format!("degate-minute-{}", crate::candle_wal::tx_id()));
+            let root_dir = crate::test_temp::TestTempDir::new("degate-minute");
+            let root = root_dir.to_path_buf();
             let req = RunRequest { market: market.into(), venue: Some(venue.into()), session: Some(session.into()),
                 symbols: vec![symbol.into()], start_date: "2026-01-02".into(), end_date: "2026-01-02".into(),
                 interval: "3m".into(), initial_capital: 10000.,
@@ -987,7 +988,8 @@ mod tests {
     #[test]
     fn w4c_closed_minutes_exclude_only_the_bucket_after_as_of() {
         for (market,venue,symbol,start) in [("kr","krx","005930","2026-11-11T00:01:00Z"),("us","us","AAPL","2026-11-11T14:30:00Z")] {
-            let root = std::env::temp_dir().join(format!("w4c-asof-{}",crate::candle_wal::tx_id()));
+            let root_dir = crate::test_temp::TestTempDir::new("w4c-asof");
+            let root = root_dir.to_path_buf();
             let ts=chrono::DateTime::parse_from_rfc3339(start).unwrap().timestamp();
             let req=RunRequest {market:market.into(),venue:Some(venue.into()),symbols:vec![symbol.into()],interval:"3m".into(),start_date:"2026-11-11".into(),end_date:"2026-11-11".into(),..Default::default()};
             let path=root.join(format!("candle-store/{venue}/1m/{symbol}.csv"));std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1005,7 +1007,8 @@ mod tests {
 
     #[test]
     fn closed_first_partial_bucket_contains_only_the_selected_session_values() {
-        let root=std::env::temp_dir().join(format!("f2-session-{}",crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("f2-session");
+        let root = root_dir.to_path_buf();
         let start=crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20240701","090000");
         let input=[Candle::new(start+900,777.,778.,776.,777.,1.),Candle::new(start+1800,10.,12.,9.,11.,2.)];
         let file=root.join("candle-store/us/1m/AAPL.csv");std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -1021,7 +1024,8 @@ mod tests {
     #[tokio::test]
     async fn degate_krx_loader_uses_rows_without_finality_proof() {
         use crate::candle_csv::{sha, Row};
-        let root = std::env::temp_dir().join(format!("f2-backtest-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("f2-backtest");
+        let root = root_dir.to_path_buf();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let data_root = root.to_str().unwrap();
         let day = daily_ts("2026-10-23");
@@ -1078,7 +1082,8 @@ mod tests {
     #[tokio::test]
     async fn degate_backtest_input_preserves_csv_rows_without_proof_files() {
         use crate::candle_csv::Row;
-        let root = std::env::temp_dir().join(format!("degate-loader-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("degate-loader");
+        let root = root_dir.to_path_buf();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = root.join("candle-store/us/1m/AAPL.csv");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1107,7 +1112,8 @@ mod tests {
             ("us", "us", "AAPL", 15*3600, crate::minute_backing::MinuteLabel::Start),
         ] {
             for scenario in ["native", "sparse", "duplicate"] {
-                let root = std::env::temp_dir().join(format!("uncover-minute-{scenario}-{}", crate::candle_wal::tx_id()));
+                let root_dir = crate::test_temp::TestTempDir::new(&format!("uncover-minute-{scenario}"));
+                let root = root_dir.to_path_buf();
                 let _owner = crate::series_ledger_store::test_owner(&root);
                 let first = Candle::new(daily_ts("2025-01-02") + offset, 100., 103., 99., 102., 7.);
                 let last = Candle::new(first.ts+120, 102., 108., 101., 107., 11.);
@@ -1145,7 +1151,8 @@ mod tests {
 
     #[test]
     fn n13_f1_missing_store_is_unavailable_without_requiring_calendar() {
-        let root = std::env::temp_dir().join(format!("degate-empty-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("degate-empty");
+        let root = root_dir.to_path_buf();
         let req = RunRequest { start_date: "2026-01-02".into(), end_date: "2026-01-02".into(),
             interval: "1d".into(), ..Default::default() };
         let loader = ProvenHistoricalLoader::capture(root.to_str().unwrap(), &req).unwrap();
@@ -1156,11 +1163,8 @@ mod tests {
 
     #[test]
     fn parquet_round_trip_preserves_candles() {
-        let base = std::env::temp_dir().join(format!(
-            "open-trading-api-parquet-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
+        let base_dir = crate::test_temp::TestTempDir::new("open-trading-api-parquet");
+        let base = base_dir.to_path_buf();
         std::fs::create_dir_all(&base).unwrap();
         let path = base.join("sample.parquet");
         let candles = vec![

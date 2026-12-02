@@ -578,7 +578,8 @@ mod tests {
     }
     #[test]
     fn contract_rejects_slot_duplicates_and_three_bad_merges() {
-        let temp = std::env::temp_dir().join(format!("n1-slot-contract-{}", std::process::id()));
+        let temp_dir = crate::test_temp::TestTempDir::new("n1-slot-contract");
+        let temp = temp_dir.to_path_buf();
         fs::create_dir_all(&temp).unwrap();
         for file in ["domestic-session-contract.json", "us-session-contract.json"] {
             fs::copy(contract_dir().join(file), temp.join(file)).unwrap();

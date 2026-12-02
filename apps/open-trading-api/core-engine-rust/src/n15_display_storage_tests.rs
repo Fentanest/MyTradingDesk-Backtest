@@ -15,10 +15,8 @@ fn csv_path(root: &str, period: &str, symbol: &str) -> PathBuf {
         .join(format!("{symbol}.csv"))
 }
 
-fn root() -> String {
-    let path = std::env::temp_dir().join(format!("n15-r2-{}", tx_id()));
-    fs::create_dir_all(&path).unwrap();
-    path.to_str().unwrap().into()
+fn root() -> crate::test_temp::TestTempDir {
+    crate::test_temp::TestTempDir::new("n15-r2")
 }
 
 fn display(start: i64, kind: DisplayBarKind) -> SessionDisplayCandle {
@@ -138,7 +136,8 @@ async fn force_all(root: &str, d: &SessionDisplayCandle) {
 
 #[tokio::test]
 async fn n15_r2_us_admission_precedes_owner_and_proof_creation() {
-    let root = root(); // deliberately no registered ledger owner
+    let root_dir = root();
+    let root = root_dir.as_str().to_owned(); // deliberately no registered ledger owner
     let before = snapshot(&root);
     for kind in [
         DisplayBarKind::OwnFeedAggregate,
@@ -201,7 +200,8 @@ async fn seed_official(root: &str) {
 
 #[tokio::test]
 async fn n15_r2_four_boundaries_restart_cache_restore_leave_storage_unchanged() {
-    let root = root();
+    let root_dir = root();
+    let root = root_dir.as_str().to_owned();
     let owner = crate::series_ledger_store::test_owner(&root);
     seed_official(&root).await;
     let before = snapshot(&root);
@@ -278,7 +278,8 @@ async fn n15_r2_restart_child() {
 
 #[tokio::test]
 async fn n15_r2_official_same_date_staging_legacy_and_kis_remain_writable() {
-    let root = root();
+    let root_dir = root();
+    let root = root_dir.as_str().to_owned();
     let owner = crate::series_ledger_store::test_owner(&root);
     let d = display(DAY + 20 * 3600, DisplayBarKind::ProviderUnsettled);
     force_all(&root, &d).await;
@@ -376,10 +377,11 @@ fn n15_r2_display_has_no_storage_conversions() {
 #[tokio::test]
 async fn n15_r2_physical_v2_final_guard_precedes_descriptor_and_temp() {
     use crate::series_ledger_store::{migration, Caps};
-    let root = root();
+    let root_dir = root();
+    let root = root_dir.as_str().to_owned();
     drop(crate::series_ledger_store::test_owner(&root));
     let base = Path::new(&root);
-    let work = base.with_file_name(format!("n15-r2-migration-{}", tx_id()));
+    let work = crate::test_temp::TestTempDir::new("n15-r2-migration");
     fs::create_dir_all(&work).unwrap();
     let source = base.join("candle-ingestion/series-date-ledger.json");
     create_parent(&source).unwrap();
@@ -456,7 +458,8 @@ async fn n15_r2_physical_v2_final_guard_precedes_descriptor_and_temp() {
 
 #[tokio::test]
 async fn ax_producer_replay_boundaries_restart_and_display_writer_hash_invariance() {
-    let root = root();
+    let root_dir = root();
+    let root = root_dir.as_str().to_owned();
     let owner = crate::series_ledger_store::test_owner(&root);
     seed_official(&root).await;
     let before = snapshot(&root);

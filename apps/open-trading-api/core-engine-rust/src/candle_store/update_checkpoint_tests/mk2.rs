@@ -142,7 +142,8 @@ fn setup(root: &str, count: usize) -> (UpdateProgress, Vec<UpdateTask>) {
 // scheduling and synchronous checkpoint IO must not consume virtual deadlines.
 #[tokio::test(start_paused = true)]
 async fn mk2_out_of_order_crash_keeps_a_and_does_not_repeat_b() {
-    let root = temp_data_root("mk2-prefix");
+    let root_dir = temp_data_root("mk2-prefix");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 2);
     let mut exec = ParallelFixture::new(&root, 2);
@@ -189,7 +190,8 @@ async fn mk2_out_of_order_crash_keeps_a_and_does_not_repeat_b() {
 }
 #[tokio::test(start_paused = true)]
 async fn mk2_wal_commit_before_checkpoint_recovers_exact_intent_without_second_save() {
-    let root = temp_data_root("mk2-wal");
+    let root_dir = temp_data_root("mk2-wal");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 1);
     let mut exec = ParallelFixture::new(&root, 1);
@@ -234,7 +236,8 @@ async fn mk2_wal_commit_before_checkpoint_recovers_exact_intent_without_second_s
 #[tokio::test(start_paused = true)]
 async fn mk2_shared_health_cap_one_is_serial_zero_sends_none() {
     for keys in [0, 1, 2] {
-        let root = temp_data_root(&format!("mk2-cap-{keys}"));
+        let root_dir = temp_data_root(&format!("mk2-cap-{keys}"));
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let (mut p, tasks) = setup(&root, 4);
         let exec = ParallelFixture::new(&root, keys);
@@ -253,7 +256,8 @@ async fn mk2_shared_health_cap_one_is_serial_zero_sends_none() {
             assert_eq!(p.done, 4);
         }
     }
-    let root = temp_data_root("mk2-shared");
+    let root_dir = temp_data_root("mk2-shared");
+    let root = root_dir.as_str().to_owned();
     std::fs::create_dir_all(&root).unwrap();
     let updater = collection_gate::try_enter(&root, "D", 2, 2).unwrap();
     let backfill = collection_gate::try_enter(&root, "D", 2, 2).unwrap();
@@ -268,7 +272,8 @@ async fn mk2_shared_health_cap_one_is_serial_zero_sends_none() {
 }
 #[tokio::test(start_paused = true)]
 async fn mk2_window_closes_with_two_inflight_drains_and_stops_dispatch() {
-    let root = temp_data_root("mk2-drain");
+    let root_dir = temp_data_root("mk2-drain");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 5);
     let mut exec = ParallelFixture::new(&root, 2);
@@ -298,7 +303,8 @@ async fn mk2_window_closes_with_two_inflight_drains_and_stops_dispatch() {
 }
 #[test]
 fn mk2_legacy_checkpoint_migration_preserves_identity_targets_and_budgets() {
-    let root = temp_data_root("mk2-legacy");
+    let root_dir = temp_data_root("mk2-legacy");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 3);
     p.coordinate_checkpoint = false;
@@ -335,7 +341,8 @@ fn mk2_legacy_checkpoint_migration_preserves_identity_targets_and_budgets() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mk2_worker_checkpoint_collision_preserves_both_coordinates() {
-    let root = temp_data_root("mk2-checkpoint");
+    let root_dir = temp_data_root("mk2-checkpoint");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 12);
     let exec = ParallelFixture::new(&root, 2);
@@ -422,7 +429,8 @@ async fn mk2_production_updater_and_backfill_same_coordinate_share_writer() {
     // Exercise both ownership orders; neither path may reserve capacity while
     // waiting for the other's coordinate, nor acquire the coordinate twice.
     for updater_first in [false, true] {
-        let root = temp_data_root("mk2-writer");
+        let root_dir = temp_data_root("mk2-writer");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let (state, sends, peak, server, mut entered, release) = provider(&root, 1).await;
         let (mut p, tasks) = setup(&root, 1);
@@ -492,7 +500,8 @@ async fn mk2_production_updater_and_backfill_same_coordinate_share_writer() {
 }
 #[tokio::test]
 async fn mk2_zero_health_production_capabilities_only_no_execute() {
-    let root = temp_data_root("mk2-zero-http");
+    let root_dir = temp_data_root("mk2-zero-http");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (state, sends, _, server, _, release) = provider(&root, 0).await;
     release.add_permits(1);
@@ -516,7 +525,8 @@ async fn mk2_zero_health_production_capabilities_only_no_execute() {
 }
 #[tokio::test]
 async fn mk2_full_campaign_old_checkpoint_resumes_with_frozen_work() {
-    let root = temp_data_root("mk2-full-resume");
+    let root_dir = temp_data_root("mk2-full-resume");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001", "000002", "000003"]);
     let mut initial = FixtureExecutor::default();
@@ -571,7 +581,8 @@ async fn mk2_full_campaign_old_checkpoint_resumes_with_frozen_work() {
 #[tokio::test]
 async fn mk2_production_parallel_health_and_provenance_are_per_coordinate() {
     for keys in [1, 2] {
-        let root = temp_data_root(&format!("mk2-real-{keys}"));
+        let root_dir = temp_data_root(&format!("mk2-real-{keys}"));
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let (state, sends, peak, server, mut entered, release) = provider(&root, keys).await;
         let (mut p, tasks) = setup(&root, 3);
@@ -614,7 +625,8 @@ async fn mk2_production_parallel_health_and_provenance_are_per_coordinate() {
 
 #[tokio::test(start_paused = true)]
 async fn mk2_breaker_drains_peer_without_dispatching_tail() {
-    let root = temp_data_root("mk2-breaker");
+    let root_dir = temp_data_root("mk2-breaker");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 5);
     let mut exec = ParallelFixture::new(&root, 2);
@@ -644,7 +656,8 @@ async fn mk2_breaker_drains_peer_without_dispatching_tail() {
 
 #[tokio::test(start_paused = true)]
 async fn mk2_busy_coordinate_does_not_block_other_coordinates() {
-    let root = temp_data_root("mk2-locked-prefix");
+    let root_dir = temp_data_root("mk2-locked-prefix");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 2);
     let exec = ParallelFixture::new(&root, 1);
@@ -675,7 +688,8 @@ async fn mk2_busy_coordinate_does_not_block_other_coordinates() {
 }
 #[tokio::test(start_paused = true)]
 async fn mk2_drain_finishing_entire_campaign_is_completion_not_retry() {
-    let root = temp_data_root("mk2-full-drain");
+    let root_dir = temp_data_root("mk2-full-drain");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 2);
     let mut exec = ParallelFixture::new(&root, 2);
@@ -703,7 +717,8 @@ async fn mk2_drain_finishing_entire_campaign_is_completion_not_retry() {
 
 #[tokio::test]
 async fn mk2_manual_recompletion_projects_counts_instead_of_double_credit() {
-    let root = temp_data_root("mk2-manual-count");
+    let root_dir = temp_data_root("mk2-manual-count");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 2);
     settle_task(

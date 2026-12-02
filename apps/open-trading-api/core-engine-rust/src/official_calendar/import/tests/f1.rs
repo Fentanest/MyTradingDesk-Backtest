@@ -59,12 +59,8 @@ fn publish_at(
     let l = producer::build(root, Bundle::load(root).unwrap(), now).unwrap();
     save(root, &l);
 }
-fn root() -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "calimp-f1-{}-{}",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap()
-    ));
+fn root() -> crate::test_temp::TestTempDir {
+    let root = crate::test_temp::TestTempDir::new("calimp-f1");
     empty_history(&root);
     root
 }

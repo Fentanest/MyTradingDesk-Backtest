@@ -75,7 +75,8 @@ mod tests {
     use super::*;
     #[test]
     fn historical_catalog_uses_current_classification_or_fails_explicitly() {
-        let root = std::env::temp_dir().join(format!("s7af1-tick-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("s7af1-tick");
+        let root = root_dir.to_path_buf();
         let catalog = root.join("shared/catalog/kr");
         std::fs::create_dir_all(&catalog).unwrap();
         let symbols = vec!["S".into()];

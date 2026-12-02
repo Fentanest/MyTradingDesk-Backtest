@@ -1961,8 +1961,8 @@ mod tests {
         n7s9_2g_write(payload, &format::encode(&envelope).unwrap());
     }
 
-    fn live2_projection_fixture() -> (std::path::PathBuf, Arc<crate::series_ledger_store::StoreHandle>) {
-        let root = std::env::temp_dir().join(format!("live2-projection-{}", crate::candle_wal::tx_id()));
+    fn live2_projection_fixture() -> (crate::test_temp::TestTempDir, Arc<crate::series_ledger_store::StoreHandle>) {
+        let root = crate::test_temp::TestTempDir::new("live2-projection");
         let owner = crate::series_ledger_store::test_owner(&root);
         let manifest = json!([
             {"venue":"krx","code":"005930","period":"D","key":"krx:005930:D"},
@@ -2129,11 +2129,8 @@ mod tests {
 
     #[test]
     fn degate_ledger_window_is_diagnostic_and_actual_missing_bucket_stays_incomplete() {
-        let root = std::env::temp_dir().join(format!(
-            "n7s9-2g-outside-view-{}-{}",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n7s9-2g-outside-view");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let (owner, _calendar) = n7s9_2g_seed_rows(&root, &[("2026-09-18", 2)]);
         let view = owner.try_read_view().expect("actual pinned read view");
@@ -2159,11 +2156,8 @@ mod tests {
 
     #[test]
     fn coverage_uses_received_rows_without_calendar_and_keeps_no_trade_diagnostic() {
-        let root = std::env::temp_dir().join(format!(
-            "n7s9-2g-calendar-no-trade-{}-{}",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n7s9-2g-calendar-no-trade");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let (owner, _calendar) = n7s9_2g_seed_rows(&root, &[("2026-09-18", 2)]);
         std::fs::remove_file(root.join("shared/market-calendar/market-ledger.json")).unwrap();
@@ -2206,7 +2200,8 @@ mod tests {
 
     #[test]
     fn no_trade_empty_coordinate_is_complete_without_retry_or_synthetic_rows() {
-        let root = std::env::temp_dir().join(format!("w4-no-trade-{}",crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("w4-no-trade");
+        let root = root_dir.to_path_buf();
         let owner = n7s9_2g_activate_physical_store(&root, &["2026-09-18"]);
         let canonical = root.join("candle-store/krx/D/005930.csv");
         // A valid empty coordinate has an empty committed image, rather than
@@ -2269,11 +2264,8 @@ mod tests {
 
     #[tokio::test]
     async fn n7s9_2f_l_get_preserves_files_workers_and_broker_calls() {
-        let root = std::env::temp_dir().join(format!(
-            "n7s9-2f-read-only-get-{}-{}",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n7s9-2f-read-only-get");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let worker_starts = crate::backfill_util::test_watch_worker_starts(root.to_str().unwrap());
         let owner = crate::series_ledger_store::test_owner(&root);

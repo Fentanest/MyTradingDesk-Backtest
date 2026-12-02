@@ -321,11 +321,8 @@ mod store_entry_budget_tests {
         HistoricalKey, HistoricalReadSnapshot,
     };
 
-    fn generation_fixture() -> (std::path::PathBuf, HistoricalGeneration) {
-        let root = std::env::temp_dir().join(format!(
-            "n13-r3d-entry-budget-{}",
-            crate::candle_wal::tx_id()
-        ));
+    fn generation_fixture() -> (crate::test_temp::TestTempDir, HistoricalGeneration) {
+        let root = crate::test_temp::TestTempDir::new("n13-r3d-entry-budget");
         std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
         std::fs::write(
             root.join("shared/market-calendar/market-ledger.json"),

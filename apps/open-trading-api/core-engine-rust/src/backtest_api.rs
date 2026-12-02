@@ -1247,7 +1247,8 @@ mod tests {
     #[tokio::test]
     async fn uncover_d2_optional_index_prefetch_distinguishes_missing_and_broken_sources() {
         for (target,timeframe) in [("kospi","1d"),("spx","1y")] {
-            let root=std::env::temp_dir().join(format!("uncover-d2-index-{}",crate::candle_wal::tx_id()));
+            let root_dir = crate::test_temp::TestTempDir::new("uncover-d2-index");
+            let root = root_dir.to_path_buf();
             std::fs::create_dir_all(&root).unwrap();
             let state=std::sync::Arc::new(crate::series_fetch::tests::n7f_test_state(&root,"http://127.0.0.1:1"));
             let spec=crate::series_fetch::index_target_spec(target).unwrap();
@@ -1266,7 +1267,8 @@ mod tests {
     #[tokio::test]
     async fn krus_external_index_loader_keeps_received_rows_and_actual_errors() {
         for (target, timeframe) in [("kospi", "1d"), ("spx", "1d"), ("kospi", "1w"), ("spx", "1w")] {
-            let root = std::env::temp_dir().join(format!("krus-index-api-{}", crate::candle_wal::tx_id()));
+            let root_dir = crate::test_temp::TestTempDir::new("krus-index-api");
+            let root = root_dir.to_path_buf();
             std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
             std::fs::write(root.join("shared/market-calendar/market-ledger.json"), "authority").unwrap();
             let state = std::sync::Arc::new(crate::series_fetch::tests::n7f_test_state(&root, "http://127.0.0.1:9"));
@@ -1332,7 +1334,8 @@ mod tests {
                 .timestamp()
         };
         for target in ["kospi", "spx"] {
-            let root = std::env::temp_dir().join(format!("krus3-year-{}", crate::candle_wal::tx_id()));
+            let root_dir = crate::test_temp::TestTempDir::new("krus3-year");
+            let root = root_dir.to_path_buf();
             std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
             std::fs::write(
                 root.join("shared/market-calendar/market-ledger.json"),
@@ -1651,7 +1654,8 @@ mod response_tests {
     use super::*;
 
     async fn rejected_response(overrides: Value) -> Value {
-        let root = std::env::temp_dir().join(format!("qa-b-fix-t-f1-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("qa-b-fix-t-f1");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let state = Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
@@ -1730,7 +1734,8 @@ mod response_tests {
 
     #[test]
     fn failed_job_status_keeps_code_and_job_guidance() {
-        let root = std::env::temp_dir().join(format!("qa-b-fix-t-f3-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("qa-b-fix-t-f3");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let state = EngineState {
             candles: crate::candle::CandleStore::new(),

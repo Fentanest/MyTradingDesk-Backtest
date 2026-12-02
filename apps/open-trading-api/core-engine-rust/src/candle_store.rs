@@ -109,8 +109,6 @@ static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
 /// with any stop but collectors_paused and covered the full scheduled periods.
 /// Manual or narrower runs never touch it. Not an execution lock.
 static SCHEDULED_DONE: Mutex<BTreeMap<(String, String), NaiveDate>> = Mutex::new(BTreeMap::new());
-#[cfg(test)]
-static UPDATE_GATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn scheduled_done(data_root: &str, venue: &str, date: NaiveDate) -> bool {
     let key = (data_root.to_string(), normalize_venue(venue).to_string());
@@ -5476,7 +5474,8 @@ mod update_checkpoint_tests {
     }
     async fn cal0_reconcile_kr2_merge(omit_day: bool) {
         use crate::data_integrity_ledger::cal0_weekday_tests as fixture;
-        let root = temp_data_root("cal0-kr2-merge");
+        let root_dir = temp_data_root("cal0-kr2-merge");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001"]);
         fixture::install(Path::new(&root));
@@ -5657,7 +5656,8 @@ mod update_checkpoint_tests {
         }
     }
     async fn retired_ls_sends_zero(period: &str) {
-        let root = temp_data_root("p5b-retired-ls");
+        let root_dir = temp_data_root("p5b-retired-ls");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let state = fixture_engine(
@@ -5827,18 +5827,8 @@ mod update_checkpoint_tests {
         }
     }
 
-    fn temp_data_root(label: &str) -> String {
-        let nonce = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir()
-            .join(format!(
-                "candle-update-{label}-{}-{nonce}",
-                std::process::id()
-            ))
-            .to_string_lossy()
-            .into_owned()
+    fn temp_data_root(label: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("candle-update-{label}"))
     }
 
     #[test]
@@ -5853,7 +5843,8 @@ mod update_checkpoint_tests {
 
     #[test]
     fn update_checkpoint_round_trips_resume_contract_atomically() {
-        let root = temp_data_root("roundtrip");
+        let root_dir = temp_data_root("roundtrip");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let checkpoint = UpdateProgress {
             running: true,
@@ -6104,7 +6095,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn daily_window_walks_empty_prefix_even_when_calendar_calls_it_closed() {
-        let root = temp_data_root("p8-a2-closed-prefix");
+        let root_dir = temp_data_root("p8-a2-closed-prefix");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001"]);
         use_real_writer_ledger(&root);
@@ -6153,7 +6145,8 @@ mod update_checkpoint_tests {
     #[tokio::test]
     async fn confirmed_today_fetches_and_merges_past_unverified_daily_rows() {
         use chrono::{Datelike as _, TimeZone as _};
-        let root = temp_data_root("daily-past-unverified-merge");
+        let root_dir = temp_data_root("daily-past-unverified-merge");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001"]);
         // Keep the represented Friday inside the live 30-day D request window,
@@ -6249,7 +6242,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn closed_calendar_does_not_suppress_requested_daily_tasks() {
-        let root = temp_data_root("n7g-holiday");
+        let root_dir = temp_data_root("n7g-holiday");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
         cal0h_periods::seed_past_stored(&root, &["000001", "000002"], fixture_now());
@@ -6287,7 +6281,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn due_campaign_resume_keeps_frozen_membership_and_all_hashes() {
-        let root = temp_data_root("n7g-denominator");
+        let root_dir = temp_data_root("n7g-denominator");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
         let mut executor = FixtureExecutor::default();
@@ -6341,7 +6336,8 @@ mod update_checkpoint_tests {
     // or a 60-second wait, nor produce coordinate errors or a failure summary.
     #[tokio::test(start_paused = true)]
     async fn p5f4_label_unverified_campaign_settles_without_retry_wait_or_failure() {
-        let root = temp_data_root("p5f4-label-hold");
+        let root_dir = temp_data_root("p5f4-label-hold");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
         let mut executor = FixtureExecutor::default();
@@ -6398,7 +6394,8 @@ mod update_checkpoint_tests {
     /// supplemented through KIS, and the two surrounding coordinates still settle.
     #[tokio::test]
     async fn contaminated_coordinate_isolated_then_kis_supplemented_without_stopping_universe() {
-        let root = temp_data_root("n7c-contaminated");
+        let root_dir = temp_data_root("n7c-contaminated");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "012170", "999999"]);
         let mut executor = FixtureExecutor::default();
@@ -6458,7 +6455,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn generation_busy_retries_then_isolates_only_exhausted_coordinate() {
-        let root = temp_data_root("generation-busy-campaign");
+        let root_dir = temp_data_root("generation-busy-campaign");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002", "000003", "000004"]);
         let mut executor = FixtureExecutor::default();
@@ -6506,7 +6504,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn generation_busy_from_coordinate_commit_does_not_trigger_provider_fallback() {
-        let root = temp_data_root("generation-busy-commit");
+        let root_dir = temp_data_root("generation-busy-commit");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
         let mut executor = FixtureExecutor::default();
@@ -6549,7 +6548,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn generation_busy_daily_gap_is_retried_once_in_next_campaign() {
-        let root = temp_data_root("generation-busy-daily-catch-up");
+        let root_dir = temp_data_root("generation-busy-daily-catch-up");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002", "000003"]);
         let now = chrono::DateTime::parse_from_rfc3339("2026-09-05T07:10:30Z")
@@ -6598,7 +6598,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn repeated_generation_busy_does_not_exhaust_daily_target() {
-        let root = temp_data_root("generation-busy-daily-not-exhausted");
+        let root_dir = temp_data_root("generation-busy-daily-not-exhausted");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
         let now = chrono::DateTime::parse_from_rfc3339("2026-09-05T07:10:30Z")
@@ -6658,7 +6659,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn storage_failure_still_aborts_without_advancing_checkpoint() {
-        let root = temp_data_root("storage-failure-campaign");
+        let root_dir = temp_data_root("storage-failure-campaign");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
         let mut executor = FixtureExecutor::default();
@@ -6690,7 +6692,8 @@ mod update_checkpoint_tests {
     /// `target_removed` 로 정산된다(공급자 호출 없음).
     #[tokio::test]
     async fn c3_removed_target_settles_at_leg_without_changing_the_frozen_plan() {
-        let root = temp_data_root("c3-leg-removed");
+        let root_dir = temp_data_root("c3-leg-removed");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002", "000003"]);
         let kr = crate::collection_targets::Market::Kr;
@@ -6752,7 +6755,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn manual_retry_contention_keeps_its_existing_error_boundary() {
-        let root = temp_data_root("manual-generation-busy");
+        let root_dir = temp_data_root("manual-generation-busy");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let task = task("krx:000001:D");
         let mut progress = UpdateProgress {
@@ -6785,7 +6789,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn checkpoint_write_failure_still_aborts_before_provider_call() {
-        let root = temp_data_root("checkpoint-write-failure");
+        let root_dir = temp_data_root("checkpoint-write-failure");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001"]);
         std::fs::create_dir_all(update_progress_path(&root)).unwrap();
@@ -6809,7 +6814,8 @@ mod update_checkpoint_tests {
     /// Missing master is a critical scope block and performs zero provider calls.
     #[tokio::test]
     async fn missing_master_blocks_universe_without_calls_or_completion() {
-        let root = temp_data_root("n7c-no-master");
+        let root_dir = temp_data_root("n7c-no-master");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let mut executor = FixtureExecutor::default();
         let progress = run_update_with_executor(
@@ -6847,7 +6853,8 @@ mod update_checkpoint_tests {
             ("malformed", b"not-json".as_slice()),
             ("empty", b"[]".as_slice()),
         ] {
-            let root = temp_data_root(label);
+            let root_dir = temp_data_root(label);
+            let root = root_dir.as_str().to_owned();
             let _ledger_owner = crate::series_ledger_store::test_owner(&root);
             let path = Path::new(&root).join("shared/catalog/kr/symbols.json");
             std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir master");
@@ -6861,7 +6868,8 @@ mod update_checkpoint_tests {
     /// requested campaign cannot claim coverage completion.
     #[tokio::test]
     async fn missing_nxt_roster_blocks_only_nxt_while_krx_settles() {
-        let root = temp_data_root("n7c-no-nxt-roster");
+        let root_dir = temp_data_root("n7c-no-nxt-roster");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
         let mut executor = FixtureExecutor::default();
@@ -6891,7 +6899,8 @@ mod update_checkpoint_tests {
     /// If KIS cannot resolve it, the coordinate settles missing and coverage stays false.
     #[tokio::test]
     async fn confirmed_open_empty_response_is_isolated_not_silent_success() {
-        let root = temp_data_root("n7c-empty-open");
+        let root_dir = temp_data_root("n7c-empty-open");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001"]);
         let mut executor = FixtureExecutor::default();
@@ -6935,7 +6944,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn mk1_key_failure_keeps_campaign_running_with_healthy_peer() {
-        let root = temp_data_root("mk1-key-local");
+        let root_dir = temp_data_root("mk1-key-local");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
         let mut executor = FixtureExecutor::default();
@@ -6966,7 +6976,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn provider_global_failure_opens_breaker_without_mass_retry_or_fallback() {
-        let root = temp_data_root("n7c-breaker");
+        let root_dir = temp_data_root("n7c-breaker");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
         let mut executor = FixtureExecutor::default();
@@ -7002,7 +7013,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn kis_transient_budget_is_three_then_breaker_preserves_the_tail() {
-        let root = temp_data_root("n7c-kis-breaker");
+        let root_dir = temp_data_root("n7c-kis-breaker");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
         let mut executor = FixtureExecutor::default();
@@ -7049,7 +7061,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn expected_zero_tasks_without_evidence_cannot_finish() {
-        let root = temp_data_root("n7c-zero-unproved");
+        let root_dir = temp_data_root("n7c-zero-unproved");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001"]);
         let mut executor = FixtureExecutor::default();
@@ -7180,7 +7193,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn mk1_fix1_credential_unavailable_restart_preserves_retry_budget() {
-        let root = temp_data_root("mk1-fix1-resume");
+        let root_dir = temp_data_root("mk1-fix1-resume");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001"]);
         let update_task = task("krx:000001:D");
@@ -7249,7 +7263,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn restart_at_ls_attempt_limit_falls_through_without_extra_ls_call() {
-        let root = temp_data_root("n7c-ls-resume-limit");
+        let root_dir = temp_data_root("n7c-ls-resume-limit");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001"]);
         let update_task = task("krx:000001:D");
@@ -7309,7 +7324,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn restart_at_kis_attempt_limit_opens_breaker_without_fourth_call() {
-        let root = temp_data_root("n7c-kis-resume-limit");
+        let root_dir = temp_data_root("n7c-kis-resume-limit");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001"]);
         let update_task = task("krx:000001:D");
@@ -7371,7 +7387,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn kis_rows_pass_the_same_integrity_gate_and_never_overwrite_ls_timestamp() {
-        let root = temp_data_root("n7c-kis-merge");
+        let root_dir = temp_data_root("n7c-kis-merge");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let payload = serde_json::json!({"output2":[
             {"stck_bsop_date":"20260904","stck_oprc":"200","stck_hgpr":"220","stck_lwpr":"190","stck_clpr":"210","acml_vol":"20"},
@@ -7406,7 +7423,8 @@ mod update_checkpoint_tests {
 
     #[test]
     fn fresh_nxt_roster_builds_nxt_tasks_and_proof() {
-        let root = temp_data_root("n7c-fresh-roster");
+        let root_dir = temp_data_root("n7c-fresh-roster");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
         write_nxt_roster(&root, "20260905", &["000002"]);
@@ -7642,16 +7660,14 @@ mod tail_read_tests {
         std::fs::write(&path, buf).expect("write");
     }
 
-    fn tmp_root(name: &str) -> String {
-        let dir = std::env::temp_dir().join(format!("candle-tail-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        dir.to_string_lossy().to_string()
+    fn tmp_root(name: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("candle-tail-{name}"))
     }
 
     #[tokio::test]
     async fn delisted_exclusion_preserves_history_and_rejects_every_new_write() {
-        let root = tmp_root("delisted-exclusion");
+        let root_dir = tmp_root("delisted-exclusion");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let historical = Candle::new(1_782_691_200, 630.0, 750.0, 624.0, 624.0, 323_604.0);
         let post_delist = Candle::new(1_785_427_200, 798.0, 798.0, 435.0, 546.0, 9_794.0);
@@ -7691,7 +7707,8 @@ mod tail_read_tests {
     /// 파일은 64KB 청크를 여러 번 넘기도록 충분히 크게 만든다.
     #[test]
     fn minute_tail_matches_the_last_rows_of_a_full_read() {
-        let root = tmp_root("minute");
+        let root_dir = tmp_root("minute");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let rows: Vec<Candle> = (0..40_000)
             .map(|i| {
@@ -7728,7 +7745,8 @@ mod tail_read_tests {
     /// 일봉은 꼬리에서도 일자당 1행으로 접히고, 파일이 없으면 빈 시계열이다.
     #[test]
     fn daily_tail_collapses_by_day_and_tolerates_missing_files() {
-        let root = tmp_root("daily");
+        let root_dir = tmp_root("daily");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let day = |d: u32| {
             NaiveDate::from_ymd_opt(2026, 8, d)
@@ -7760,7 +7778,8 @@ mod tail_read_tests {
     /// 월요일 0거래 라벨 + 금요일 마감 라벨을 회귀 고정한다.
     #[tokio::test]
     async fn period_bucket_merge_keeps_only_the_latest_source_label() {
-        let root = tmp_root("period-bucket");
+        let root_dir = tmp_root("period-bucket");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let day = |year, month, day| {
             NaiveDate::from_ymd_opt(year, month, day)
@@ -7793,7 +7812,8 @@ mod tail_read_tests {
     /// ts 오름차순 전제가 깨진 파일은 **조용히 자르지 않고** 전체 읽기로 넘긴다.
     #[test]
     fn unsorted_file_falls_back_to_a_full_read() {
-        let root = tmp_root("unsorted");
+        let root_dir = tmp_root("unsorted");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let rows = vec![
             Candle::new(300, 1.0, 1.0, 1.0, 1.0, 1.0),
@@ -7882,14 +7902,8 @@ mod tests {
     /// 절단이 구조적으로 불가능해야 한다.
     #[tokio::test]
     async fn replace_write_refuses_to_shrink_below_half() {
-        let dir = std::env::temp_dir().join(format!(
-            "cs-replace-guard-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let fixture_dir = crate::test_temp::TestTempDir::new("cs-replace-guard");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ = std::fs::remove_dir_all(&dir);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
@@ -8008,14 +8022,8 @@ mod tests {
     /// 캐시는 경로 키라 temp-dir 간 전역 상태 공유가 없다.
     #[test]
     fn nxt_roster_verdict_reads_the_file_and_tolerates_absence() {
-        let dir = std::env::temp_dir().join(format!(
-            "cs-roster-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let fixture_dir = crate::test_temp::TestTempDir::new("cs-roster");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ = std::fs::remove_dir_all(&dir);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
@@ -8060,14 +8068,8 @@ mod tests {
 
     #[test]
     fn nxt_incremental_plan_uses_only_current_roster_master_intersection() {
-        let dir = std::env::temp_dir().join(format!(
-            "candle-nxt-current-roster-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let fixture_dir = crate::test_temp::TestTempDir::new("candle-nxt-current-roster");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ = std::fs::remove_dir_all(&dir);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
@@ -8114,7 +8116,8 @@ mod tests {
 
     #[tokio::test]
     async fn merge_write_dedupes_and_reads_back_sorted() {
-        let dir = std::env::temp_dir().join(format!("candle-store-test-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("candle-store-test");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ = std::fs::remove_dir_all(&dir);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
@@ -8152,7 +8155,8 @@ mod tests {
 
     #[tokio::test]
     async fn venues_are_isolated_on_disk() {
-        let dir = std::env::temp_dir().join(format!("candle-venue-test-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("candle-venue-test");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ = std::fs::remove_dir_all(&dir);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
@@ -8198,7 +8202,8 @@ mod tests {
     /// 있는 날짜(실측: 07-30 NX 봉)는 제 날짜로 복원된다. 분봉은 건드리지 않는다.
     #[test]
     fn read_candles_collapses_transition_kst_stamped_daily_rows() {
-        let dir = std::env::temp_dir().join(format!("cs-heal-read-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("cs-heal-read");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ = std::fs::remove_dir_all(&dir);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
@@ -8241,7 +8246,8 @@ mod tests {
     /// 남는다 — 재발 방지의 쓰기 계층.
     #[tokio::test]
     async fn merge_write_heals_kst_stamped_daily_input() {
-        let dir = std::env::temp_dir().join(format!("cs-heal-merge-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("cs-heal-merge");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ = std::fs::remove_dir_all(&dir);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
@@ -8304,7 +8310,8 @@ mod tests {
             Ok(())
         }
 
-        let dir = std::env::temp_dir().join(format!("cs-heal-disk-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("cs-heal-disk");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ = std::fs::remove_dir_all(&dir);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
@@ -8482,7 +8489,8 @@ mod tests {
 
     #[test]
     fn minute_store_plausibility_flags_empty_and_shallow() {
-        let dir = std::env::temp_dir().join(format!("cs-plaus-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("cs-plaus");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ = std::fs::remove_dir_all(&dir);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
@@ -8534,7 +8542,8 @@ mod tests {
 
     #[test]
     fn minute_store_recency_flags_stale_but_deep_store() {
-        let dir = std::env::temp_dir().join(format!("cs-stale-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("cs-stale");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ = std::fs::remove_dir_all(&dir);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
@@ -8610,7 +8619,8 @@ mod tests {
 
     #[test]
     fn read_for_timeframe_routes_minute_to_its_store() {
-        let dir = std::env::temp_dir().join(format!("cs-min-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("cs-min");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ = std::fs::remove_dir_all(&dir);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);

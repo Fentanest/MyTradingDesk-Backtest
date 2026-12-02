@@ -55,7 +55,8 @@ mod w3c_tests {
     use super::*;
     #[test]
     fn w3c_open_year_reader_and_existing_physical_alias_keep_received_values() {
-        let root=std::env::temp_dir().join(format!("w3c-year-{}",crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("w3c-year");
+        let root = root_dir.to_path_buf();
         let path=crate::benchmark_store::csv_path(root.to_str().unwrap(),"us","1mo","SPI@SPX").unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let row=Candle::new(Utc.with_ymd_and_hms(2026,1,1,0,0,0).unwrap().timestamp(),100.,125.,99.,120.,7.);

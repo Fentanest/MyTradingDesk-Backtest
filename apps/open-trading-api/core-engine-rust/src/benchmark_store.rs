@@ -159,9 +159,8 @@ pub fn covers(candles: &[Candle], minimum_bars: usize, required_through_ts: Opti
 }
 
 #[cfg(test)]
-pub(crate) fn n13_fixture() -> (PathBuf, PathBuf) {
-    let root =
-        std::env::temp_dir().join(format!("n13-r3c-benchmark-{}", crate::candle_wal::tx_id()));
+pub(crate) fn n13_fixture() -> (crate::test_temp::TestTempDir, PathBuf) {
+    let root = crate::test_temp::TestTempDir::new("n13-r3c-benchmark");
     let path = csv_path(root.to_str().unwrap(), "krx", "1d", "kospi").unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
@@ -242,7 +241,7 @@ mod tests {
     #[test]
     fn n13_f4_benchmark_and_candle_share_retained_and_pinned_budget() {
         let name = format!("n13-f4-{}-{:x}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap());
-        let root = std::env::temp_dir().join(&name);
+        let root = crate::test_temp::TestTempDir::new("n13-f4");
         // The cache charges two copies of the benchmark view string. Preserve
         // the original payload headroom exactly when TMPDIR has a longer path.
         let old_path_bytes = PathBuf::from("/tmp").join(&name).to_string_lossy().len();

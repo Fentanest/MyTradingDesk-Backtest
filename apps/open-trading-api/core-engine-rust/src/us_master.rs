@@ -1189,15 +1189,8 @@ mod tests {
 
     // ── 승격 병합 규약 ────────────────────────────────────────────────────
 
-    fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "us_master_test_{tag}_{}_{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
+    fn temp_root(tag: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("us_master_test_{tag}"))
     }
 
     fn test_manifest_path(root: &Path) -> PathBuf {

@@ -926,7 +926,8 @@ mod tests {
 
     #[test]
     fn p5f4_domestic_index_minute_benchmark_waits_for_bucket_completion() {
-        let root = std::env::temp_dir().join(format!("p5f4-index-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("p5f4-index");
+        let root = root_dir.to_path_buf();
         let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
         let start = crate::candle::kst_naive_to_epoch(day.and_hms_opt(9, 0, 0).unwrap());
         for directory in ["shared/market-calendar", "shared/catalog/kr", "candle-store/krx/5m", "candle-store/krx/60m", "candle-store/index/krx/60m"] {
@@ -963,14 +964,8 @@ mod tests {
     fn index_ref_missing_yields_empty_series() {
         // A proved base store plus no index entry yields an empty auxiliary
         // series without bypassing the N13-F1 authority boundary.
-        let root = std::env::temp_dir().join(format!(
-            "backtester-series-proof-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("backtester-series-proof");
+        let root = root_dir.to_path_buf();
         let calendar_dir = root.join("shared/market-calendar");
         let candle_dir = root.join("candle-store/krx/15m");
         std::fs::create_dir_all(&calendar_dir).unwrap();
