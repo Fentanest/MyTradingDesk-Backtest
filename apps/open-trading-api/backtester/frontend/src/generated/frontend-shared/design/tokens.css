@@ -2,7 +2,7 @@
  * mytradingdesk 디자인 토큰 — 단일 소스
  *
  * 근거: 저장소 루트 `DESIGN.md` (Notion Analysis).
- * 소비처: backtester/frontend의
+ * 소비처: WTS strategy_builder/frontend의
  *         generated/frontend-shared (sync 스크립트로 복사)
  *
  * 이 파일만 고치면 두 Next.js 코드베이스가 같이 바뀐다. 앱별 :root 재정의 금지.
@@ -39,9 +39,12 @@
    * 이탈한다. 상승/하락은 장식이 아니라 트레이더가 색만 보고 방향을 읽는
    * 의미 전달의 핵심이다. 한국 컨벤션: 상승 = 빨강, 하락 = 파랑.
    * ------------------------------------------------------------------- */
+  /* 작은 정보 글자 전용. 차트·큰 값·등락률은 기본 방향색을 유지한다. */
   --ds-up: #ef4444;
+  --ds-up-text: #b91c1c;
   --ds-up-soft: rgba(239, 68, 68, 0.10);
   --ds-down: #3b82f6;
+  --ds-down-text: #1d4ed8;
   --ds-down-soft: rgba(59, 130, 246, 0.10);
   --ds-flat: #6b7280;
 
@@ -170,8 +173,10 @@
 /* 미장 관행 — 라이트. 흰 카드 대비 up 4.05:1 / down 4.82:1 */
 [data-market="us"] {
   --ds-up: #0f8f6f;
+  --ds-up-text: #06634d;
   --ds-up-soft: rgba(15, 143, 111, 0.10);
   --ds-down: #d92b3a;
+  --ds-down-text: #b91c35;
   --ds-down-soft: rgba(217, 43, 58, 0.10);
 }
 
@@ -209,8 +214,10 @@
   --ds-on-primary: #0b0c0e;
 
   --ds-up: #ff6b6b;
+  --ds-up-text: #ff6b6b;
   --ds-up-soft: rgba(255, 107, 107, 0.16);
   --ds-down: #63a4ff;
+  --ds-down-text: #63a4ff;
   --ds-down-soft: rgba(99, 164, 255, 0.16);
   --ds-flat: #8b8f96;
 
@@ -231,7 +238,9 @@
 [data-theme="dark"][data-market="us"],
 [data-market="us"][data-theme="dark"] {
   --ds-up: #26c281;
+  --ds-up-text: #26c281;
   --ds-up-soft: rgba(38, 194, 129, 0.16);
   --ds-down: #ff5a65;
+  --ds-down-text: #ff6b75;
   --ds-down-soft: rgba(255, 90, 101, 0.16);
 }
