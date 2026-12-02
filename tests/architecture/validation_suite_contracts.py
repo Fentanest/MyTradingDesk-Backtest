@@ -662,3 +662,17 @@ def test_validate_all_runs_ruff_upi_baseline_for_remaining_package() -> None:
     assert stage == [
         "apps/open-trading-api",
     ]
+
+
+def test_backtester_scripts_pin_checkout_backtester_on_pythonpath() -> None:
+    for script, marker in (
+        ("scripts/verify-repository-contracts.sh", "${BACKTESTER_DIR}${PYTHONPATH"),
+        ("scripts/tz-matrix-test.sh", "$ROOT/apps/open-trading-api/backtester${PYTHONPATH"),
+        (
+            "scripts/verify-bt-uncover-final.sh",
+            "$task_root/apps/open-trading-api/backtester${PYTHONPATH",
+        ),
+    ):
+        text = (ROOT / script).read_text(encoding="utf-8")
+        assert "apps/open-trading-api/backtester" in text
+        assert marker in text, script
