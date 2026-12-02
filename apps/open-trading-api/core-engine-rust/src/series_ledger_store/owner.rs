@@ -641,7 +641,6 @@ pub enum ExclusivePurpose {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolExclusivePurpose {
     Activate,
-    Export,
     ReconcilePhysical,
 }
 pub struct ToolExclusiveLease {

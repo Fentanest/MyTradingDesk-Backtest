@@ -264,7 +264,7 @@ pub struct Caps {
     pub comparison_concurrency: usize,
     pub max_input_bytes: usize,
     pub max_series: usize,
-    #[allow(dead_code)] // Full logical import/export budget; no production tool yet.
+    #[allow(dead_code)] // Full logical import budget; no production tool yet.
     pub max_date_entries: usize,
     pub max_coordinate_bytes: usize,
     pub max_coordinate_dates: usize,
@@ -287,7 +287,6 @@ pub struct Caps {
     pub small_fault_case_deadline_seconds: u64,
     pub small_matrix_deadline_seconds: u64,
     pub import_deadline_seconds: u64,
-    pub export_deadline_seconds: u64,
     pub unrelated_coordinate_payload_reads: usize,
     pub unrelated_coordinate_payload_writes: usize,
     pub date_only_full_index_rewrites: usize,
@@ -299,9 +298,10 @@ impl Default for Caps {
             os_writer_processes: 1,
             hot_projection_concurrency: 2,
             comparison_concurrency: 1,
-            // 2026-09-23 re-judged from the operational M2 run (1,976,614 dates,
-            // 862 MB export in 141.6 s, 87 MB RSS): 2x headroom keeps the export
-            // rollback path inside the 600 s deadline while the ledger grows.
+            // 2026-09-23 re-judged from the operational M2 run (862 MB ledger):
+            // 2x headroom for source-bound import. The reverse export to the
+            // legacy file was retired 2026-12-02 (B#24); recovery uses the
+            // pre-reflect data copy (data/bt-reflect-rollback-*) only.
             max_input_bytes: 2_147_483_648,
             max_series: 100_000,
             max_date_entries: 4_000_000,
@@ -326,7 +326,6 @@ impl Default for Caps {
             small_fault_case_deadline_seconds: 30,
             small_matrix_deadline_seconds: 600,
             import_deadline_seconds: 600,
-            export_deadline_seconds: 600,
             unrelated_coordinate_payload_reads: 0,
             unrelated_coordinate_payload_writes: 0,
             date_only_full_index_rewrites: 0,

@@ -1,7 +1,7 @@
 //! Offline physical-v2 migration. Import and resume write only a work-directory
 //! candidate. Verify compares every logical coordinate and binds a durable
-//! manifest. Activate installs one same-filesystem epoch and publishes ACTIVE;
-//! export drains hot writers and emits a separate legacy-schema file. Source
+//! manifest. Activate installs one same-filesystem epoch and publishes ACTIVE.
+//! The reverse export to the legacy schema was retired (2026-12-02, B#24). Source
 //! parsing reuses the fingerprinted file handle and hashes parser-read bytes.
 
 use super::{
@@ -27,7 +27,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::Path,
     time::{Duration, Instant},
@@ -448,10 +448,6 @@ fn fingerprint_with_exact_bytes(
         },
         file,
     ))
-}
-
-fn fingerprint(path: &Path, caps: &Caps) -> Result<SourceFingerprint> {
-    Ok(fingerprint_with_exact_bytes(path, caps, None)?.0)
 }
 
 pub(super) fn validate_source_bound_identity(
@@ -2176,126 +2172,6 @@ fn load_installed(
         return Err(invalid("installed duplicate store_ref"));
     }
     Ok((active, root, entries))
-}
-
-pub fn export(
-    data_root: &Path,
-    work_dir: &Path,
-    expected_epoch: &str,
-    output: &Path,
-    caps: &Caps,
-    resolver: IdentityResolver,
-) -> Result<(usize, usize, String)> {
-    if !format::is_hex(expected_epoch, 64) || !output.is_absolute() {
-        return Err(StoreError::new(
-            ErrorKind::InvalidPath,
-            "export epoch/output",
-        ));
-    }
-    let data = std::fs::canonicalize(data_root)
-        .map_err(|error| StoreError::storage("data root", error))?;
-    let work =
-        std::fs::canonicalize(work_dir).map_err(|error| StoreError::storage("work dir", error))?;
-    let output_parent = output
-        .parent()
-        .ok_or_else(|| StoreError::new(ErrorKind::InvalidPath, "output parent"))?;
-    let output_parent_canonical = std::fs::canonicalize(output_parent)
-        .map_err(|error| StoreError::storage("output parent", error))?;
-    let output_normalized = output_parent_canonical.join(
-        output
-            .file_name()
-            .ok_or_else(|| StoreError::new(ErrorKind::InvalidPath, "output filename"))?,
-    );
-    if output_normalized.starts_with(&data)
-        || output_normalized.starts_with(&work)
-        || data.starts_with(&output_normalized)
-        || work.starts_with(&output_normalized)
-    {
-        return Err(StoreError::new(
-            ErrorKind::InvalidPath,
-            "export output aliases or nests data/work",
-        ));
-    }
-    let owner = StoreHandle::open_existing_owner(data_root, caps, resolver)?;
-    let expected_active =
-        active_sha(&owner.namespace, caps)?.ok_or_else(|| invalid("export requires ACTIVE"))?;
-    let lease = owner.try_tool_exclusive(ToolExclusivePurpose::Export, Some(&expected_active))?;
-    lease.check_root(data_root)?;
-    let (active, root, entries) = load_installed(&owner.namespace, owner.uid, caps)?;
-    if active.ledger_epoch != expected_epoch {
-        return Err(StoreError::new(
-            ErrorKind::IdentityMismatch,
-            "export expected epoch mismatch",
-        ));
-    }
-    let parent = Dir::open_root(output_parent)?;
-    let name = output
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| StoreError::new(ErrorKind::InvalidPath, "output filename"))?
-        .to_owned();
-    if parent.entry_exists(&name)? {
-        parent.regular(&name, owner.uid, false)?;
-    }
-    let mut date_entries = 0usize;
-    let namespace = owner.namespace.clone();
-    let uid = owner.uid;
-    let mut written_series = 0usize;
-    parent.atomic_write_with(
-        &name,
-        uid,
-        AtomicMode::Replace,
-        false,
-        caps.max_input_bytes,
-        |file| {
-            file.write_all(b"{\"schema_version\":")?;
-            serde_json::to_writer(&mut *file, &root.logical_schema_version)
-                .map_err(std::io::Error::other)?;
-            file.write_all(b",\"reconciled_at\":")?;
-            serde_json::to_writer(&mut *file, &root.reconciled_at)
-                .map_err(std::io::Error::other)?;
-            file.write_all(b",\"window_start\":")?;
-            serde_json::to_writer(&mut *file, &root.window_start).map_err(std::io::Error::other)?;
-            file.write_all(b",\"window_end\":")?;
-            serde_json::to_writer(&mut *file, &root.window_end).map_err(std::io::Error::other)?;
-            file.write_all(b",\"scan_complete\":")?;
-            serde_json::to_writer(&mut *file, &root.scan_complete)
-                .map_err(std::io::Error::other)?;
-            file.write_all(b",\"stats\":")?;
-            serde_json::to_writer(&mut *file, &root.stats).map_err(std::io::Error::other)?;
-            file.write_all(b",\"series\":[")?;
-            for (index, entry) in entries.iter().enumerate() {
-                let raw = namespace
-                    .read(&entry.payload_ref, uid, caps.max_coordinate_bytes)
-                    .map_err(std::io::Error::other)?;
-                let envelope = decode_coordinate(&raw.bytes, caps)
-                    .map_err(std::io::Error::other)?
-                    .0;
-                if envelope.ledger_epoch != active.ledger_epoch
-                    || envelope.logical.store_ref != entry.store_ref
-                    || logical_identity(&envelope.logical) != entry.identity()
-                    || envelope.logical.eligibility != entry.eligibility
-                {
-                    return Err(std::io::Error::other("export coordinate binding"));
-                }
-                date_entries = date_entries
-                    .checked_add(envelope.logical.dates.len())
-                    .ok_or_else(|| std::io::Error::other("export date count"))?;
-                if date_entries > caps.max_date_entries {
-                    return Err(std::io::Error::other("export date cap"));
-                }
-                if index != 0 {
-                    file.write_all(b",")?;
-                }
-                serde_json::to_writer(&mut *file, &envelope.logical)
-                    .map_err(std::io::Error::other)?;
-                written_series += 1;
-            }
-            file.write_all(b"]}\n")
-        },
-    )?;
-    let digest = fingerprint(output, caps)?.sha256;
-    Ok((written_series, date_entries, digest))
 }
 
 pub fn inspect(data_root: &Path, work_dir: &Path, caps: &Caps) -> Result<InspectSummary> {
