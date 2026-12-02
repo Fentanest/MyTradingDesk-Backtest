@@ -14,6 +14,7 @@ import {
 
 // P2: Frontend 3001 → API Gateway(3097 호스트 게시, 컨테이너 내부 2997)
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "";
+const DEFAULT_API_PORT = 3097;
 export const USER_ID_STORAGE_KEY = "kis-auth-user-id";
 
 export interface ApiResponse<T> {
@@ -38,7 +39,10 @@ export class ApiError extends Error {
 
 async function handleResponse<T>(response: Response): Promise<T> {
   try {
-    return await parseJsonResponse<T>(response, { useApiHttpError: true });
+    return await parseJsonResponse<T>(response, {
+      fallbackMessage: `API Error: ${response.status}`,
+      useApiHttpError: true,
+    });
   } catch (error) {
     if (error instanceof ApiHttpError) {
       throw new ApiError(error.statusCode, error.message, error.payload);
@@ -62,7 +66,7 @@ export async function apiGet<T>(
   path: string,
   options?: ApiRequestOptions,
 ): Promise<T> {
-  const res = await fetch(`${inferApiBase(API_BASE)}${path}`, {
+  const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
     headers: mergeHeaders(false, options),
     signal: options?.signal,
   });
@@ -74,7 +78,7 @@ export async function apiPost<T>(
   body?: unknown,
   options?: ApiRequestOptions,
 ): Promise<T> {
-  const res = await fetch(`${inferApiBase(API_BASE)}${path}`, {
+  const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
     method: "POST",
     headers: mergeHeaders(Boolean(body), options),
     signal: options?.signal,
@@ -85,7 +89,7 @@ export async function apiPost<T>(
 
 /** Operator endpoints also accept JSON on PUT and DELETE. */
 export async function apiMutate<T>(path: string, method: "POST" | "PUT" | "DELETE", body: unknown, options?: ApiRequestOptions): Promise<T> {
-  const res = await fetch(`${inferApiBase(API_BASE)}${path}`, {
+  const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
     method, headers: mergeHeaders(true, options), signal: options?.signal,
     body: JSON.stringify(body),
   });
@@ -96,7 +100,7 @@ export async function apiDelete<T>(
   path: string,
   options?: ApiRequestOptions,
 ): Promise<T> {
-  const res = await fetch(`${inferApiBase(API_BASE)}${path}`, {
+  const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
     method: "DELETE",
     headers: mergeHeaders(false, options),
     signal: options?.signal,
@@ -105,7 +109,7 @@ export async function apiDelete<T>(
 }
 
 export async function apiPostForm<T>(path: string, formData: FormData): Promise<T> {
-  const res = await fetch(`${inferApiBase(API_BASE)}${path}`, {
+  const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
     method: "POST",
     headers: mergeHeaders(false),
     body: formData,
@@ -114,11 +118,11 @@ export async function apiPostForm<T>(path: string, formData: FormData): Promise<
 }
 
 export async function apiGetBlob(path: string): Promise<Blob> {
-  const res = await fetch(`${inferApiBase(API_BASE)}${path}`, {
+  const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
     headers: mergeHeaders(false),
   });
   if (!res.ok) {
-    throw new Error(await extractErrorMessage(res, "Download Error"));
+    throw new Error(await extractErrorMessage(res, `Download Error: ${res.status}`));
   }
   return res.blob();
 }
