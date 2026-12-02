@@ -3,12 +3,12 @@ version: "1.0"
 metadata:
   name: "추세 필터 + 시그널"
   description: "N일선 위에서 전일 대비 상승 시 매수, N일선 아래에서 하락 시 매도"
-  author: "kis_backtest"
+  author: "기본 제공"
   tags:
-    - trend
-    - momentum
-    - composite
-    - filter
+    - "추세"
+    - "모멘텀"
+    - "복합"
+    - "필터"
 
 strategy:
   id: trend_filter_signal
