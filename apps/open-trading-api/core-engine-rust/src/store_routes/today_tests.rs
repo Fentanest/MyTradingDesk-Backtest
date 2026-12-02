@@ -9,7 +9,7 @@ use crate::candle_expectations::{
 use crate::{candle::Candle, candle_store};
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use serde_json::{json, Value};
-use std::{fs, path::PathBuf};
+use std::fs;
 
 fn day() -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 9, 4).unwrap()

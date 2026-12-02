@@ -329,7 +329,7 @@ mod tests {
     }
 
     fn fixture() -> (
-        PathBuf,
+        crate::test_temp::TestTempDir,
         MarketCalendarEntry,
         serde_json::Map<String, serde_json::Value>,
     ) {
@@ -457,7 +457,7 @@ mod tests {
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let gate = Arc::clone(&gate);
-                let root = root.clone();
+                let root = root.to_path_buf();
                 std::thread::spawn(move || {
                     gate.wait();
                     load(root.to_str().unwrap()).unwrap()
@@ -479,7 +479,7 @@ mod tests {
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         ledger.generated_at = "after-rename".into();
         let loaded =
-            load_with_one_replacement(root.clone(), path, serde_json::to_vec(&ledger).unwrap());
+            load_with_one_replacement(root.to_path_buf(), path, serde_json::to_vec(&ledger).unwrap());
         assert_eq!(loaded.generated_at, "after-rename");
         assert!(Arc::ptr_eq(&loaded, &load(root.to_str().unwrap()).unwrap()));
         fs::remove_dir_all(root).unwrap();
@@ -490,7 +490,7 @@ mod tests {
         let (root, entry, _) = fixture();
         let path = root.join(&entry.proof.raw_response_refs[0]);
         let replacement = fs::read(&path).unwrap();
-        let loaded = load_with_one_replacement(root.clone(), path, replacement);
+        let loaded = load_with_one_replacement(root.to_path_buf(), path, replacement);
         assert_eq!(loaded.entries[0], entry);
         fs::remove_dir_all(root).unwrap();
     }
@@ -506,7 +506,7 @@ mod tests {
             pause_next_record(&path, reached_tx, proceed_rx);
             steps.push((reached_rx, proceed_tx));
         }
-        let worker_root = root.clone();
+        let worker_root = root.to_path_buf();
         let worker = std::thread::spawn(move || {
             super::super::cached_market_calendar(worker_root.to_str().unwrap())
         });

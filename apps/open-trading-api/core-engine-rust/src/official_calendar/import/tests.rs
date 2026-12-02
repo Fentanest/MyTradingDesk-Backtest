@@ -336,7 +336,7 @@ fn import_period_closure_and_scheduler_boundary_wait() {
     fs::remove_dir_all(root).unwrap();
 }
 
-fn c1_fixture() -> (std::path::PathBuf, ledger::MarketCalendarLedger) {
+fn c1_fixture() -> (crate::test_temp::TestTempDir, ledger::MarketCalendarLedger) {
     let (root, p) = super::super::tests::fixture();
     let mut binding = json!({"schema_version":4,"mode":"official","producer_revision":"source-checkout",
         "reader_revisions":{"rust":"source-checkout","go":"source-checkout"},"verified_at":"2026-10-14T00:00:00Z"});
