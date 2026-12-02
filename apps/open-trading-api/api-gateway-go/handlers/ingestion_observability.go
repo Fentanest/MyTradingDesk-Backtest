@@ -170,6 +170,22 @@ func ingestionObservationSummary(result probeResult) map[string]any {
 				invalid = true
 			}
 		}
+		if value, exists := block["superseded_count"]; exists {
+			n, ok := value.(float64)
+			if !ok || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > 1<<53 || math.Trunc(n) != n {
+				invalid = true
+			} else {
+				copied["superseded_count"] = n
+			}
+		}
+		if value, exists := block["last_superseded"]; exists {
+			_, object := value.(map[string]any)
+			if value != nil && (!object || !safeObservationValue(value, 0)) {
+				invalid = true
+			} else {
+				copied["last_superseded"] = value
+			}
+		}
 		// These fields originate in the core's bounded, sanitized producer.
 		// No raw last_error or arbitrary top-level extra key is forwarded.
 		for _, field := range []string{"snapshot_id", "observed_at", "source_updated_at", "reason", "target", "market_timezone", "reported_coverage_complete", "execution_settled", "campaign_id", "done", "terminal", "terminal_complete", "unresolved_count", "retained_unresolved_count", "retained_coordinate_count", "denominator", "frozen_work_ref", "degraded_reason", "cohorts", "calendar_wait"} {
