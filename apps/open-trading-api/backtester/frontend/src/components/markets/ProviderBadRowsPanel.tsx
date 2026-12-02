@@ -31,7 +31,9 @@ const marketTime = (ts: number, market: "kr" | "us", withLabel = true) => {
   return `${text} ${market === "us" ? "ET(미국 동부)" : "KST"}${withLabel ? ` · 라벨 ${ts}` : ""}`;
 };
 const VENUES: Record<string, string[]> = { kr: ["krx", "nxt", "unified"], us: ["us"] };
-const SESSIONS: Record<string, string[]> = { kr: ["J", "NX", "UN"], us: ["regular", "premarket", "after"] };
+const SESSIONS: Record<string, string[]> = { kr: ["J", "NX", "UN"], us: [] };
+const US_MINUTE_PERIODS = ["1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"];
+const isMinutePeriod = (period: string) => US_MINUTE_PERIODS.includes(period);
 const kindText = (k: string) => KIND_LABEL[k] ?? "기타 오류";
 const SESSION_LABEL: Record<string, string> = { J: "한국거래소", NX: "넥스트레이드", UN: "통합", regular: "정규장", premarket: "프리마켓", after: "애프터마켓" };
 /** `11/03 19:44` (KST) from the shared full timestamp; invalid values keep the shared fallback. */
@@ -288,7 +290,7 @@ export function ProviderBadRowsPanel() {
           </select></label>
         <label className="ds-stack">봉 주기
           <select className="ds-select" value={draft.period ?? ""} onChange={e => setDraft({ ...draft, period: e.target.value || undefined })}>
-            <option value="">전체</option>{["D", "W", "M", "Y", "1m"].map(p => <option key={p} value={p}>{candlePeriodLabel(p)}</option>)}
+            <option value="">전체</option>{["D", "W", "M", "Y", ...(draft.market === "us" ? US_MINUTE_PERIODS : ["1m"])].map(p => <option key={p} value={p}>{candlePeriodLabel(p)}</option>)}
           </select></label>
         <label className="ds-stack" style={{ flex: "1 1 220px" }}>종목 (이름·코드)
           <input className="ds-input" value={symbolQuery} onChange={e => { setSymbolQuery(e.target.value); setCandidates([]); }} /></label>
@@ -307,7 +309,7 @@ export function ProviderBadRowsPanel() {
           </select></label>
         <label className="ds-stack">세션
           <select className="ds-select" value={draft.session ?? ""} onChange={e => setDraft({ ...draft, session: e.target.value || undefined })}>
-            <option value="">전체</option>
+            <option value="">{draft.market === "us" ? "전체 거래 세션" : "전체"}</option>
             {[...SESSIONS[draft.market], ...(draft.session && !SESSIONS[draft.market].includes(draft.session) ? [draft.session] : [])].map(v => <option key={v} value={v}>{SESSION_LABEL[v] ?? v}</option>)}
           </select></label>
         <label className="ds-stack">시작일
@@ -360,7 +362,7 @@ export function ProviderBadRowsPanel() {
           return <tr key={item.id} aria-selected={openId === item.id} style={selected[item.id] ? { background: "var(--ds-surface-sunken)" } : undefined}>
             <td><input type="checkbox" aria-label={`${item.symbol} ${item.date ?? "날짜 미확인"} 선택`} checked={!!selected[item.id]} disabled={disabled} onChange={e => toggle(item, e.target.checked)} /></td>
             <td title={`${item.venue} · 세션 ${item.session}`}><strong>{nameOf(item) || item.symbol}</strong><br /><small className="ds-muted">{nameOf(item) ? `${item.symbol} · ` : ""}{where}</small></td>
-            <td style={{ fontVariantNumeric: "tabular-nums" }}>{item.date ?? "날짜 미확인"}{item.period === "1m" && item.timestamp !== null ? <small className="ds-muted"><br />{marketTime(item.timestamp, item.market, false)}</small> : null}</td>
+            <td style={{ fontVariantNumeric: "tabular-nums" }}>{item.date ?? "날짜 미확인"}{isMinutePeriod(item.period) && item.timestamp !== null ? <small className="ds-muted"><br />{marketTime(item.timestamp, item.market, false)}</small> : null}</td>
             <td><span style={{ fontWeight: 600 }}>{problemText(item)}</span><br /><small className="ds-muted">{impactText(item)}{item.conflict_count > 0 ? ` · 같은 시각 다른 원문 ${item.conflict_count}건 추가` : ""}</small></td>
             <td><span className={`ds-badge ${item.status === "detected_unhandled" ? "ds-badge--down" : item.status === "resolved_by_provider" ? "ds-badge--up" : "ds-badge--muted"}`}>{STATUS_LABEL[item.status]}</span>{refetch && <><br /><small className="ds-muted">{refetch}</small></>}</td>
             <td><button className="ds-btn ds-btn--sm" aria-expanded={openId === item.id} onClick={() => setOpenId(openId === item.id ? null : item.id)}>{openId === item.id ? "닫기" : "열기"}</button></td>
@@ -396,13 +398,14 @@ function DetailPanel({ item, token, name }: { item: PublicItem; token: string; n
   const stamp = `${item.revision}:${item.status}:${item.refetch?.state ?? ""}:${item.refetch?.completed_at ?? ""}`;
   useEffect(() => { const ctl = new AbortController(); load(ctl.signal); return () => ctl.abort(); }, [load, stamp]);
   const bad = new Set(item.problem_fields);
-  const ts = (t: number) => item.period === "1m" ? marketTime(t, item.market) : new Date(t * 1000).toISOString().slice(0, 10);
+  const minute = isMinutePeriod(item.period);
+  const ts = (t: number) => minute ? marketTime(t, item.market) : new Date(t * 1000).toISOString().slice(0, 10);
   const line = (key: string, label: string, c: { ts: number; open: number; high: number; low: number; close: number; volume: number } | null) =>
     <tr key={key}><td>{label}</td><td>{c ? ts(c.ts) : item.date ?? "날짜 미확인"}</td>
       {(["open", "high", "low", "close", "volume"] as const).map(f => <td key={f} style={{ textAlign: "right", fontVariantNumeric: "tabular-nums", ...(!c && bad.has(f) ? problemStyle : {}) }}>{c ? c[f].toLocaleString("ko-KR") : `${fmt(item.parsed_ohlcv[f])}${bad.has(f) ? " ⚠" : ""}`}</td>)}</tr>;
   return <section className="ds-card" style={{ padding: 16, marginTop: 16 }} aria-label="상세">
     <h2>{name ? `${name} (${item.symbol})` : item.symbol} · {item.date ?? "날짜 미확인"} 상세</h2>
-    <p className="ds-muted" title={`${item.venue} · 세션 ${item.session}`}><small>{venueLabel(item.venue)} · {item.market === "us" ? `${SESSION_LABEL[item.session] ?? item.session} · ` : ""}{candlePeriodLabel(item.period)}{item.period === "1m" && item.timestamp !== null ? ` · ${marketTime(item.timestamp, item.market)}` : ""}</small></p>
+    <p className="ds-muted" title={`${item.venue} · 세션 ${item.session}`}><small>{venueLabel(item.venue)} · {item.market === "us" ? `${SESSION_LABEL[item.session] ?? item.session} · ` : ""}{candlePeriodLabel(item.period)}{minute && item.timestamp !== null ? ` · ${marketTime(item.timestamp, item.market)}` : ""}</small></p>
     <p><strong>{problemText(item)}</strong> — {impactText(item)}</p>
     {item.status === "detected_unhandled" && <p className="ds-muted"><small>미처리는 백테스트 결과에 경고하며, 예외 처리 후에도 봉을 만들지 않습니다.</small></p>}
     <p className="ds-muted"><small>최근 확인 {statusTimestamp(item.last_checked_at, "확인 이력 없음")}</small></p>

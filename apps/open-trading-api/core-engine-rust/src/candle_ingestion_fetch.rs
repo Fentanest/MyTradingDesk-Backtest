@@ -585,14 +585,20 @@ fn complete_at_requested_range_floor(
     })
 }
 
+fn ls_raw_end_from_store_start(timestamp: i64, ncnt: u32) -> Option<i64> {
+    timestamp.checked_add(i64::from(ncnt) * 60)
+}
+
 fn request_range_date(
     request: &IngestionRequest,
     timestamp: Option<i64>,
     clock: MarketClock,
 ) -> Option<String> {
-    let mut timestamp=timestamp?;
-    if request.request_source=="provider_bad_row_refetch" && request.key.asset=="equity_us" && request.key.timeframe=="1m" {
-        timestamp=timestamp.checked_add(60)?; // LS query date is the original end label.
+    let mut timestamp = timestamp?;
+    if request.request_source == "provider_bad_row_refetch" && request.key.asset == "equity_us" {
+        if let Some(ncnt) = crate::candle_store::minute_ncnt(&request.key.timeframe) {
+            timestamp = ls_raw_end_from_store_start(timestamp, ncnt)?;
+        }
     }
     let instant = chrono::DateTime::from_timestamp(timestamp, 0)?;
     if request.request_source == "integrity_recollection" || (matches!(request.request_source.as_str(),"provider_bad_row_refetch"|"user_registration") && !request.key.timeframe.ends_with('m')) {
@@ -632,10 +638,13 @@ async fn fetch_overseas_equity(
 ) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
     let old_cursor = strip_continuation_key(request.checkpoint.cursor.trim());
     let (cts_date, cts_aux) = cursor_pair(old_cursor);
-    let (mut start, end) = equity_request_dates(request, MarketClock::NewYork);
-    if request.request_source=="provider_bad_row_refetch" && start==end {
-        start=crate::us_session::shift_yyyymmdd(&start,-1); // Equal dates mean unbounded history to LS.
-    }
+    let refetch = request.request_source == "provider_bad_row_refetch";
+    let (required_start, end) = equity_request_dates(request, MarketClock::NewYork);
+    let start = if refetch && required_start == end {
+        crate::us_session::shift_yyyymmdd(&required_start, -1) // Equal dates mean unbounded history to LS.
+    } else {
+        required_start.clone()
+    };
     let exchange = crate::us_candle_store::exchcd_for_symbol(&state.data_root, &request.key.symbol)
         .ok_or_else(|| anyhow!("US symbol is absent from canonical universe"))?;
     let minute = request.key.timeframe.ends_with('m');
@@ -715,9 +724,13 @@ async fn fetch_overseas_equity(
             }
         }
     }};
-    let page_result=if request.request_source=="provider_bad_row_refetch" {
-        crate::ls_rest::single_send_scope(send).await
-    } else {send.await};
+    let page_result = if refetch {
+        // The durable pending page retains the typed proof below. Keep the
+        // transport's generic capture local so live and replay attribute the same proof.
+        crate::candle_provenance::scope(crate::ls_rest::single_send_scope(send)).await
+    } else {
+        send.await
+    };
     let page = match page_result {
         Ok(page) => page,
         Err(error) => {
@@ -732,6 +745,13 @@ async fn fetch_overseas_equity(
     } else {
         crate::ls_rest::parse_g3204_candles(&page.payload)
     };
+    // Exact refetch coverage uses the raw provider date. Relabeling midnight
+    // shifts the stored candle to the previous ET date.
+    let oldest_refetch_date = if refetch && minute {
+        provider_rows.iter().map(|row| &row.local_date).filter(|date| !date.is_empty()).min().cloned()
+    } else {
+        None
+    };
     if minute {
         let minutes = request
             .key
@@ -744,17 +764,18 @@ async fn fetch_overseas_equity(
             minutes,
         );
     }
-    let oldest_page_date = provider_rows
+    let oldest_page_date = oldest_refetch_date.or_else(|| provider_rows
         .iter()
-        .map(|row| row.local_date.clone())
+        .map(|row| &row.local_date)
         .filter(|date| !date.is_empty())
-        .min();
+        .min()
+        .cloned());
     let mut rows = crate::us_candle_store::settled_store_bars(
         &provider_rows,
         &request.key.timeframe,
         Utc::now().timestamp(),
     );
-    if request.request_source=="provider_bad_row_refetch" {
+    if refetch {
         rows.retain(|row|Some(row.ts)==request.required_end_ts);
     }
     let block_name = format!("{tr}OutBlock");
@@ -781,14 +802,14 @@ async fn fetch_overseas_equity(
         },
     )
     .map_err(|error| isolate_weekend_fetch_error(error, admission.as_ref()))?;
-    if request.request_source=="provider_bad_row_refetch" && provider_rows.iter().any(|row|Some(row.ts)==request.required_end_ts) {
+    if refetch && provider_rows.iter().any(|row|Some(row.ts)==request.required_end_ts) {
         // This server-owned request covers one exact provider label, not the
         // auxiliary date padding used to avoid LS's equal-date unbounded query.
         let outcome=match outcome {
             FetchOutcome::Partial{rows,mut proof,..}=>{
                 proof.partial_resume_cursor.clear();
                 FetchOutcome::Complete{rows,proof,end_proof:EndProof::RequestedRangeCovered{
-                    required_start_date:request_range_date(request,request.required_start_ts,MarketClock::NewYork).unwrap(),
+                    required_start_date:required_start.clone(),
                     oldest_page_date:oldest_page_date.clone().unwrap(),
                 }}
             }
@@ -796,9 +817,16 @@ async fn fetch_overseas_equity(
         };
         return Ok(attach_weekend_admission(outcome,admission));
     }
+    // A terminal response only needs to reach the target date. A partial page
+    // on that date can still be followed by the exact time on the next page.
+    let range_floor = if refetch && !matches!(outcome, FetchOutcome::Partial { .. }) {
+        &required_start
+    } else {
+        &start
+    };
     let outcome = complete_at_requested_range_floor(
         outcome,
-        Some(&start),
+        Some(range_floor),
         oldest_page_date.as_deref(),
         Some(&request.checkpoint.oldest_provider_date),
         !old_cursor.is_empty(),
@@ -1793,6 +1821,18 @@ fn third_friday(year: i32, month: u32) -> NaiveDate {
 mod tests {
     use super::*;
     use crate::candle_ingestion::{Checkpoint, IngestionKey, RequestState};
+
+    #[test]
+    fn b26_kis_minute_refetch_keeps_the_kst_label_date() {
+        let mut request = incremental_index_request();
+        request.key.asset = "equity_kr".into();
+        request.key.timeframe = "1m".into();
+        request.request_source = "provider_bad_row_refetch".into();
+        let stamp = chrono::DateTime::parse_from_rfc3339("2026-09-09T23:59:00+09:00").unwrap().timestamp();
+        request.required_start_ts = Some(stamp);
+        request.required_end_ts = Some(stamp);
+        assert_eq!(equity_request_dates(&request, MarketClock::Kst), ("20260909".into(), "20260909".into()));
+    }
 
     fn incremental_index_request() -> IngestionRequest {
         IngestionRequest {

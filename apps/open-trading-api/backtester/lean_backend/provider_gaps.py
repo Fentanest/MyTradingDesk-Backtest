@@ -10,8 +10,17 @@ from zoneinfo import ZoneInfo
 
 from pydantic_core import to_json
 
+from .equity_data import us_backtest_minute_start
+from .schemas import INTERVAL_ALIASES, VALID_INTERVALS
+
 current = ContextVar('provider_gap_input', default=None)
 STATES = {'detected_unhandled', 'approved_excluded', 'resolved_by_provider'}
+PERIODS = {'D', 'W', 'M', 'Y'}
+US_MINUTE_PERIODS = {period for period in VALID_INTERVALS if period.endswith('m')}
+
+
+def minute_period(market, period):
+    return period == '1m' or market == 'us' and period in US_MINUTE_PERIODS
 
 
 def compact(value):
@@ -86,7 +95,9 @@ class GapInput:
         for value in [o, *item['conflicting_observations']]:
             if set(value) != set('market venue session symbol period provider tr_id price_basis date timestamp raw_row row_hash_version raw_row_sha256 response_sha256 raw_response_ref provider_document_id row_index source_evidence violation_kinds problem_fields parsed_ohlcv'.split()):
                 raise ValueError('invalid observation')
-            if value['period'] not in {'D', 'W', 'M', 'Y', '1m'} or value['row_hash_version'] not in {'kis-raw-row-strings-v1', 'provider-json-row-v1'}:
+            minute = minute_period(value['market'], value['period'])
+            if (value['period'] not in PERIODS and not minute
+                    or value['row_hash_version'] not in {'kis-raw-row-strings-v1', 'provider-json-row-v1'}):
                 raise ValueError('unsupported observation')
             if (value['market'], value['provider']) not in {('kr', 'kis'), ('us', 'ls')} or (value['market']=='kr' and value['venue'] not in {'krx','nxt','unified'}) or (value['market']=='us' and value['venue']!='us'):
                 raise ValueError('invalid provider')
@@ -107,7 +118,7 @@ class GapInput:
             for name in ('raw_response_ref', 'response_sha256', 'provider_document_id'):
                 if value['source_evidence'][name] != value[name]:
                     raise ValueError('source binding mismatch')
-            if value['timestamp'] is not None and value['period'] != '1m' and int(datetime.fromisoformat(value['date']).replace(tzinfo=UTC).timestamp()) != value['timestamp']:
+            if value['timestamp'] is not None and not minute and int(datetime.fromisoformat(value['date']).replace(tzinfo=UTC).timestamp()) != value['timestamp']:
                 raise ValueError('date mismatch')
             label = f"label:{value['date']}:{value['timestamp']}" if value['date'] is not None and value['timestamp'] is not None else f"unknown:{value['response_sha256']}:{'Some('+str(value['row_index'])+')' if value['row_index'] is not None else 'None'}"
             if hashlib.sha256(compact([value[k] for k in ('market', 'venue', 'session', 'symbol', 'period', 'provider', 'tr_id', 'price_basis')] + [label])).hexdigest() != identity:
@@ -132,11 +143,12 @@ class GapInput:
             raise ValueError('invalid resolution')
 
     def observe_prepared(self, market, symbol, period, bars, selected, *, minutes=1):
-        if period not in {"D", "W", "M", "Y", "1m"}:
+        minute = minute_period(market, period)
+        if period not in PERIODS and not minute:
             return
         first = selected[0][0].time if selected else None
         first_ts = None
-        if first is not None and period == "1m":
+        if first is not None and minute:
             zone = ZoneInfo("America/New_York" if market == "us" else "Asia/Seoul")
             first_ts = int(first.replace(tzinfo=zone).timestamp())
             if market == "us":
@@ -153,29 +165,38 @@ class GapInput:
             return set()
 
     def _observe(self, market, symbol, period, bars, data_start, prepared, first_ts):
+        minute = minute_period(market, period)
+        if period not in PERIODS and not minute:
+            return set()
+        chronological_us = market == 'us' and minute
         venue, session = ('us', 'regular') if market == 'us' else (market, {'krx': 'J', 'nxt': 'NX', 'unified': 'UN'}[market])
-        if period == '1m':
+        if minute and not chronological_us:
             session = self.request.session or session
         zone = ZoneInfo('America/New_York' if market == 'us' else 'Asia/Seoul')
-        key = lambda bar: str(int(bar.time.replace(tzinfo=zone).timestamp())) if period == '1m' else bucket(bar.time.date(), period)
+        key = lambda bar: str(int(bar.time.replace(tzinfo=zone).timestamp())) if minute else bucket(bar.time.date(), period)
         present = {key(bar) for bar in bars}
         found = {}
         for item in self.state['items'].values():
             o = item['observation']
-            if (o['venue'], o['session'], o['symbol'], o['period']) != (venue, session, symbol, period):
+            if (o['venue'], o['symbol'], o['period']) != (venue, symbol, period) or (not chronological_us and o['session'] != session):
                 continue
             if o['timestamp'] is None:
                 raise ValueError('provider_gap_state_unavailable: unknown label')
-            day = datetime.fromtimestamp(o['timestamp'], zone if period == '1m' else UTC).date()
+            wall = datetime.fromtimestamp(o['timestamp'], zone if minute else UTC)
+            if chronological_us and not us_backtest_minute_start(wall):
+                continue
+            day = wall.date()
             visible_day = day
-            if prepared and period != "1m":
+            if chronological_us:
+                visible_day = datetime.fromtimestamp(o['timestamp'] + int(period[:-1]) * 60, zone).date()
+            elif prepared and not minute:
                 from .historical_store import period_label_bounds
                 visible_day = period_label_bounds(day, period)[1]
             if not data_start <= day or not visible_day <= self.end:
                 continue
             if first_ts is not None and day < self.start and o["timestamp"] < first_ts:
                 continue
-            label = str(o['timestamp']) if period == '1m' else bucket(day, period)
+            label = str(o['timestamp']) if minute else bucket(day, period)
             if label in present:
                 continue
             if item['status'] == 'resolved_by_provider':
@@ -184,7 +205,7 @@ class GapInput:
                 raw = (self.root / observation['raw_response_ref']).read_bytes()
                 if hashlib.sha256(raw).hexdigest() != observation['response_sha256'] or not _contains(json.loads(raw), observation['raw_row']):
                     raise ValueError('provider_gap_state_unavailable: raw proof mismatch')
-            gap = found.setdefault(label, dict(market=o['market'], venue=venue, session=session, symbol=symbol,
+            gap = found.setdefault(label, dict(market=o['market'], venue=venue, session=o['session'], symbol=symbol,
                 period=period, bucket=label, timestamp=o['timestamp'], status='approved_excluded', violation_kinds=[],
                 item_ids=[], raw_row_sha256s=[], observation_revisions=[], warmup=visible_day < self.start))
             if item['status'] == 'detected_unhandled':
@@ -213,7 +234,9 @@ class GapInput:
     async def explained(self, store, market, symbol, period, missing):
         # The existing core calendar endpoint replays retained evidence. No
         # weekday inference or holiday table is introduced in the LEAN reader.
-        if not missing or period not in {'D', '1m'}:
+        minute = minute_period(market, period)
+        # Match the Native calendar's approved grids for a full explanation.
+        if not missing or (period != 'D' and (not minute or period not in {'1m', '3m', '5m', '15m', '30m'})):
             return False
         import httpx
         gaps = {g['bucket'] for g in self.summary['items'] if (g['venue'], g['symbol'], g['period']) == (market, symbol, period)}
@@ -232,20 +255,23 @@ class GapInput:
                         continue
                     if state != 'confirmed_open' and not (state == 'rule_projected_open' and official and official.get('date_admissible')):
                         return False
-                    if period == '1m':
+                    if minute:
                         windows = calendar['proof'].get('official', {}).get('entry', {}).get('resolved_windows')
                         if not windows:
                             return False  # no authoritative minute boundaries available
                         zone = ZoneInfo('America/New_York' if market == 'us' else 'Asia/Seoul')
                         midnight = datetime.combine(day, datetime.min.time(), zone)
                         expected = set()
+                        step = int(period[:-1]) * 60
                         for window in windows:
                             if window['emission'] == 'None':
                                 continue
-                            if market == 'us' and not window['code'].startswith(self.request.session or 'regular'):
+                            if market == 'us' and window['code'] not in {'premarket', 'regular', 'after'}:
                                 continue
                             a, b = (int((midnight + timedelta(seconds=window[k])).timestamp()) for k in ('start', 'end'))
-                            expected.update(str(t) for t in range(a//60*60, (b-1)//60*60+1, 60))
+                            expected.update(str(t) for t in range(a//step*step, (b-1)//step*step+1, step) if market != 'us' or (
+                                us_backtest_minute_start(datetime.fromtimestamp(t, zone))
+                                and datetime.fromtimestamp(t + step, zone).date() <= self.end))
                         if not expected or not expected <= gaps:
                             return False
                     elif day.isoformat() not in gaps:
@@ -260,8 +286,13 @@ class GapInput:
         if self.signal_count:
             return
         days = {self.start + timedelta(days=n) for n in range((self.end-self.start).days+1)}
-        market = 'us' if any(not s.isdigit() for s in self.request.symbols) else 'krx'
-        if all([await self.explained(store, market, symbol, '1m' if self.request.interval.endswith('m') and self.request.interval != '1mo' else 'D', days) for symbol in self.request.symbols]):
+        market = getattr(self.request, 'market', None)
+        if market is None:
+            market = 'us' if any(not s.isdigit() for s in self.request.symbols) else 'kr'
+        market = 'us' if market == 'us' else 'krx'
+        interval = INTERVAL_ALIASES.get(self.request.interval, self.request.interval)
+        period = (interval if market == 'us' else '1m') if interval in US_MINUTE_PERIODS else 'D'
+        if all([await self.explained(store, market, symbol, period, days) for symbol in self.request.symbols]):
             raise ValueError(f"요청 구간 전체가 공급자 오류 빈칸: {self.summary['unhandled_count'] + self.summary['approved_excluded_count']}개 /backtest/provider-bad-rows")
         raise ValueError('historical_data_unavailable: no eligible signal bars in requested window')
 

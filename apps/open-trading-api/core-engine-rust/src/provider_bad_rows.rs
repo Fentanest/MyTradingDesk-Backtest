@@ -3,6 +3,7 @@
 //! Unit 2 owns ingestion/auto-clear and E-CTL connection; legacy reimport stays pinned.
 use anyhow::{anyhow, ensure, Context, Result};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use crate::candle_store::minute_ncnt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -188,8 +189,14 @@ pub(crate) fn row_hash(raw: &Value, version: &str) -> Result<String> {
     )?))
 }
 
+pub(crate) fn valid_period(market: Option<&str>, period: &str) -> bool {
+    matches!(period, "D" | "W" | "M" | "Y" | "1m")
+        || (market != Some("kr")
+            && matches!(period, "3m" | "5m" | "10m" | "15m" | "30m" | "60m" | "120m" | "240m"))
+}
+
 pub(crate) fn bucket(o: &Observation) -> Result<Option<String>> {
-    if o.period == "1m" {
+    if minute_ncnt(&o.period).is_some() {
         return Ok(o.timestamp.map(|v| v.to_string()));
     }
     o.date
@@ -206,7 +213,7 @@ fn validate_observation(o: &Observation) -> Result<()> {
         "invalid_coordinate"
     );
     ensure!(
-        matches!(o.period.as_str(), "D" | "W" | "M" | "Y" | "1m"),
+        valid_period(Some(&o.market), &o.period),
         "invalid_period"
     );
     ensure!(
@@ -263,7 +270,7 @@ fn validate_observation(o: &Observation) -> Result<()> {
     if let Some(ts) = o.timestamp {
         ensure!(ts > 0, "invalid_storage_timestamp");
     }
-    if o.period != "1m" {
+    if minute_ncnt(&o.period).is_none() {
         ensure!(
             o.date.is_some() == o.timestamp.is_some(),
             "date_timestamp_mismatch"
@@ -737,7 +744,7 @@ fn record_inner(root: &str, o: Observation, now: DateTime<Utc>, concurrent: bool
     let payload: Value = serde_json::from_slice(&raw)?;
     let field = if o.provider == "kis" {
         "output2"
-    } else if o.period == "1m" {
+    } else if minute_ncnt(&o.period).is_some() {
         "g3203OutBlock1"
     } else {
         "g3204OutBlock1"
@@ -1056,7 +1063,7 @@ fn represented(o: &Observation, rows: &[crate::candle_csv::Row]) -> Result<Optio
         return Ok(None);
     };
     for r in rows {
-        let b = if o.period == "1m" {
+        let b = if minute_ncnt(&o.period).is_some() {
             r.candle.ts.to_string()
         } else {
             crate::candle_expectations::Timeframe::parse(&o.period)?.label(
@@ -1149,7 +1156,7 @@ fn validate_filter(f: &Filter) -> Result<()> {
         f.market.as_deref().is_none_or(|v| matches!(v, "kr" | "us"))
             && f.period
                 .as_deref()
-                .is_none_or(|v| matches!(v, "D" | "W" | "M" | "Y" | "1m")),
+                .is_none_or(|v| valid_period(f.market.as_deref(), v)),
         "invalid_filter"
     );
     Ok(())

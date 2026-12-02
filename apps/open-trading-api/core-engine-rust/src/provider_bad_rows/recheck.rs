@@ -494,9 +494,10 @@ fn target_row_present(root: &str, proof: &ProofRef, item: &Item) -> Result<bool>
     );
     let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let o = &item.observation;
+    let minute = crate::candle_store::minute_ncnt(&o.period).is_some();
     let (block, date_key, time_key) = if o.provider == "kis" {
         ("output2", "stck_bsop_date", "stck_cntg_hour")
-    } else if o.period == "1m" {
+    } else if minute {
         ("g3203OutBlock1", "date", "loctime")
     } else {
         ("g3204OutBlock1", "date", "")
@@ -504,7 +505,7 @@ fn target_row_present(root: &str, proof: &ProofRef, item: &Item) -> Result<bool>
     Ok(payload[block].as_array().is_some_and(|rows| {
         rows.iter().any(|row| {
             row[date_key] == o.raw_row[date_key]
-                && (o.period != "1m" || row[time_key] == o.raw_row[time_key])
+                && (!minute || row[time_key] == o.raw_row[time_key])
         })
     }))
 }
