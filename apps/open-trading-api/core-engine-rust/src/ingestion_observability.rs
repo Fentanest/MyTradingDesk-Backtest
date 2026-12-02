@@ -1877,28 +1877,66 @@ mod n7s9 {
         })
     }
     #[test]
-    fn b37_coordinate_dto_projects_typed_halt_and_ls_failure_details() {
-        for status in ["not_halted", "liquidation", "unverified", "halted", "", "private SECRET"] {
-            let expected = match status {
-                "" | "private SECRET" => Value::Null,
-                _ => json!(status),
-            };
-            let mut raw = row("005930", true);
-            raw["halt"] = json!(crate::candle_store::UpdateCoordinateState::default().halt);
-            raw["halt"]["status"] = json!(status);
+    fn b37_saved_checkpoint_projects_only_typed_halt_status() {
+        let root = Root::new();
+        let mut checkpoint = fixture(&root, true);
+        let path = root.0.join("candle-store/_update.json");
+        let key = "campaign-old:equity:kr:krx:a:D:D:2026-09-04";
+        let halt = |status| json!({
+            "status": status,
+            "proof_ids": ["private-proof-SECRET"],
+            "attempts": 1,
+            "private": {"diagnostic": "nested-SECRET"}
+        });
+        for (stored_halt, expected_status) in [
+            (Some(halt("halted")), Some("halted")),
+            (Some(halt("not_halted")), Some("not_halted")),
+            (Some(halt("liquidation")), Some("liquidation")),
+            (Some(halt("unverified")), Some("unverified")),
+            (Some(halt("")), None),
+            (Some(halt("private-status-SECRET")), None),
+            (Some(Value::Null), None),
+            (None, None),
+        ] {
+            let mut raw = row("a", true);
+            if let Some(halt) = &stored_halt {
+                raw["halt"] = halt.clone();
+            }
             raw["last_error_class"] = json!("provider_empty");
             raw["last_error"] = json!("empty candle response without halt evidence; SECRET");
-            let projected = coordinate("kr_incremental", "current", &raw, None).unwrap();
-            let value: Value = serde_json::from_str(&projected.json).unwrap();
+            checkpoint["coordinates"] = json!({key: raw});
+            save(&root, true, &checkpoint);
+
+            let (parsed, _) = super::checkpoint::read(&path, CHECKPOINT_CAP).unwrap();
+            let parsed_halt = parsed["coordinates"][key].get("halt");
+            let expected_halt = stored_halt.as_ref().map(|halt| {
+                if halt.is_null() {
+                    json!({})
+                } else {
+                    json!({"status": halt["status"]})
+                }
+            });
+            assert_eq!(parsed_halt, expected_halt.as_ref());
+
+            let block = campaign(root.str(), "kr_incremental", &mut VecDeque::new()).unwrap();
+            assert_eq!(block.rows.len(), 1);
+            let projected = &block.rows[0].json;
+            let value: Value = serde_json::from_str(projected).unwrap();
             assert_eq!(value["issue_kind"], "provider_empty");
-            assert_eq!(value["halt_status"], expected);
-            let summary = expected.as_str().map_or_else(
+            assert_eq!(value["halt_status"], json!(expected_status));
+            let summary = expected_status.map_or_else(
                 || "provider_empty".to_owned(),
                 |status| format!("provider_empty: {status}"),
             );
             assert_eq!(value["last_error_summary"], summary);
-            assert!(!projected.json.contains("SECRET"));
+            assert_eq!(value["proof_ids"], json!(["p1", "p2"]));
+            assert!(value.get("halt").is_none());
+            assert!(!projected.contains("SECRET"));
         }
+    }
+
+    #[test]
+    fn b37_coordinate_dto_projects_typed_ls_failure_details() {
         for (owner, class, message, expected) in [
             ("us_incremental", "provider_response_invalid",
                 "ls g3204 response missing expected g3204OutBlock1 SECRET", "ls_missing_outblock"),
