@@ -87,7 +87,10 @@ pub(crate) fn plan(root: &Path) -> Result<Plan> {
     let mut files = vec![];
     let mut excluded = vec![];
     for e in &registry().entries {
-        if e.status == Status::IdentityUnverified {
+        if matches!(
+            e.status,
+            Status::IdentityUnverified | Status::SameCompanyVerified
+        ) {
             continue;
         }
         for period in ["D", "W", "M", "Y", "1m"] {
@@ -207,10 +210,12 @@ pub(crate) async fn apply(
     for f in &plan.files {
         ensure!(seen.insert(&f.coordinate), "duplicate cleanup coordinate");
         let valid = registry().entries.iter().any(|e| {
-            e.status != Status::IdentityUnverified
-                && ["D", "W", "M", "Y", "1m"]
-                    .iter()
-                    .any(|p| f.coordinate == format!("candle-store/us/{p}/{}.csv", e.symbol))
+            !matches!(
+                e.status,
+                Status::IdentityUnverified | Status::SameCompanyVerified
+            ) && ["D", "W", "M", "Y", "1m"]
+                .iter()
+                .any(|p| f.coordinate == format!("candle-store/us/{p}/{}.csv", e.symbol))
         });
         ensure!(valid, "coordinate outside cleanup scope");
         let path = Path::new(root).join(&f.coordinate);

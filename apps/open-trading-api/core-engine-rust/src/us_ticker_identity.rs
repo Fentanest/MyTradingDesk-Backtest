@@ -27,6 +27,10 @@ pub(crate) struct Entry {
     pub symbol: String,
     // Null explicitly means exchange identity still unverified; never guessed.
     pub exchange: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cik: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<String>,
     pub valid_from: Option<NaiveDate>,
     pub quarantine_from: Option<NaiveDate>,
     pub quarantine_to: Option<NaiveDate>,
@@ -53,6 +57,7 @@ pub(crate) enum Rule {
 pub(crate) enum Status {
     ReuseConfirmed,
     SameCompanySyntheticRows,
+    SameCompanyVerified,
     IdentityUnverified,
 }
 
@@ -74,6 +79,18 @@ pub(crate) fn parse(source: &str) -> Result<Registry> {
                 .as_deref()
                 .is_none_or(|v| matches!(v, "NAS" | "NYS" | "AMS")),
             "invalid exchange"
+        );
+        ensure!(
+            e.cik.as_deref().is_none_or(|v| {
+                v.len() == 10 && v.bytes().all(|b| b.is_ascii_digit()) && v != "0000000000"
+            }),
+            "invalid CIK"
+        );
+        ensure!(
+            e.series_id.as_deref().is_none_or(|v| {
+                v.len() == 10 && v.starts_with('S') && v[1..].bytes().all(|b| b.is_ascii_digit())
+            }),
+            "invalid series ID"
         );
         ensure!(
             !e.evidence_urls.is_empty()
@@ -101,6 +118,15 @@ pub(crate) fn parse(source: &str) -> Result<Registry> {
                     && e.rules.iter().any(|r| matches!(r, Rule::NonTradingPeriodLabel { known_closed_dates }
                         if !known_closed_dates.is_empty() && known_closed_dates.iter().all(|d| Some(*d) >= e.quarantine_from && Some(*d) <= e.quarantine_to))),
                 "invalid synthetic interval"
+            ),
+            Status::SameCompanyVerified => ensure!(
+                e.exchange.is_some()
+                    && e.cik.is_some()
+                    && e.valid_from.is_none()
+                    && e.quarantine_from.is_none()
+                    && e.quarantine_to.is_none()
+                    && e.rules.is_empty(),
+                "verified same-company identity cannot filter data"
             ),
             Status::IdentityUnverified => ensure!(
                 e.valid_from.is_none() && e.quarantine_from.is_none() && e.quarantine_to.is_none() && e.rules.is_empty(),
@@ -130,7 +156,10 @@ pub(crate) fn entry(symbol: &str) -> Option<&'static Entry> {
 
 pub(crate) fn excluded(symbol: &str, period: &str, c: &Candle) -> bool {
     let Some(e) = entry(symbol) else { return false };
-    if e.status == Status::IdentityUnverified {
+    if matches!(
+        e.status,
+        Status::IdentityUnverified | Status::SameCompanyVerified
+    ) {
         return false;
     }
     let Some(time) = chrono::DateTime::from_timestamp(c.ts, 0) else {
@@ -155,7 +184,7 @@ pub(crate) fn excluded(symbol: &str, period: &str, c: &Candle) -> bool {
                 && c.high == c.low
                 && c.low == c.close
         }
-        Status::IdentityUnverified => false,
+        Status::IdentityUnverified | Status::SameCompanyVerified => false,
     }
 }
 
@@ -250,7 +279,8 @@ pub(crate) fn annotation(symbol: &str) -> serde_json::Value {
     entry(symbol)
         .map(|e| {
             serde_json::json!({"status":e.status,
-        "exchange":e.exchange,"valid_from":e.valid_from,"checked_on":e.checked_on,
+        "exchange":e.exchange,"cik":e.cik,"series_id":e.series_id,
+        "valid_from":e.valid_from,"checked_on":e.checked_on,
         "registry_revision":registry().revision})
         })
         .unwrap_or(serde_json::Value::Null)
@@ -293,6 +323,6 @@ pub(crate) fn retain_projected_date(
                 || Some(date) < e.quarantine_from
                 || Some(date) > e.quarantine_to
         }
-        Status::IdentityUnverified => true,
+        Status::IdentityUnverified | Status::SameCompanyVerified => true,
     }
 }
