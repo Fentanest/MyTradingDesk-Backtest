@@ -16,12 +16,20 @@ pub struct JobStatus {
     pub created_at: String,
     pub updated_at: String,
     pub result_available: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub data_warnings_count: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub membership_ledger_unavailable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +61,8 @@ impl JobStore {
             created_at: now.clone(),
             updated_at: now,
             result_available: false,
+            data_warnings_count: 0,
+            membership_ledger_unavailable: false,
             error: None,
             error_code: None,
             logs: vec!["백테스트 실행을 기다리고 있습니다.".to_string()],
@@ -80,12 +90,19 @@ impl JobStore {
 
     pub fn save_result(&self, job_id: &str, result: &BacktestResult) {
         let now = chrono::Utc::now().to_rfc3339();
+        let data_warnings_count = result.data_warnings.len();
+        let membership_ledger_unavailable = result
+            .membership_evidence
+            .iter()
+            .any(|evidence| evidence.status == "ledger_unavailable");
         let mut guard = self.inner.write().unwrap();
         if let Some(job) = guard.get_mut(job_id) {
             job.status.state = "completed".to_string();
             job.status.progress = 100;
             job.status.updated_at = now;
             job.status.result_available = true;
+            job.status.data_warnings_count = data_warnings_count;
+            job.status.membership_ledger_unavailable = membership_ledger_unavailable;
             job.status.error = None;
             job.status.error_code = None;
             job.status.logs.push("백테스트가 완료되었습니다.".to_string());
@@ -107,6 +124,8 @@ impl JobStore {
                     created_at: now.clone(),
                     updated_at: now,
                     result_available: true,
+                    data_warnings_count,
+                    membership_ledger_unavailable,
                     error: None,
                     error_code: None,
                     logs: vec!["백테스트가 완료되었습니다.".to_string()],
