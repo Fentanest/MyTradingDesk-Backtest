@@ -5067,35 +5067,14 @@ pub(crate) async fn manual_retry_preflight_at(
     _at: chrono::DateTime<Utc>,
 ) -> Result<crate::coordinate_retry::RetryPreflight> {
     anyhow::ensure!(!UPDATE_RUNNING.load(Ordering::SeqCst), "already_running");
-    anyhow::ensure!(
-        state.ls_auth.is_some() || descriptor.execution_state == "kis_queued",
-        "provider_unavailable"
-    );
+    anyhow::ensure!(state.ls_auth.is_some(), "provider_unavailable");
     let _storage = crate::series_ledger_store::runtime_write_after_contention(&state.data_root)
         .await
         .map_err(|_| anyhow!("storage_unavailable"))?;
-    let isolated_confirmed_period = matches!(descriptor.timeframe.as_str(), "W" | "M" | "Y")
-        && descriptor.execution_state == "settled"
-        && matches!(
-            descriptor.coverage_state.as_str(),
-            "missing_terminal" | "fallback_unsupported"
-        );
-    if isolated_confirmed_period {
-        return Ok(crate::coordinate_retry::RetryPreflight::immediate(None));
-    }
-    if descriptor.execution_state == "kis_queued" {
-        anyhow::ensure!(descriptor.attempts_kis < 3, "attempts_exhausted");
-    } else if descriptor.attempts_ls >= 3 {
-        anyhow::ensure!(
-            matches!(descriptor.timeframe.as_str(), "D" | "W" | "M")
-                && descriptor
-                    .listing_exchange
-                    .as_deref()
-                    .is_some_and(|value| matches!(value, "NAS" | "NYS" | "AMS")),
-            "fallback_unsupported"
-        );
-        anyhow::ensure!(descriptor.attempts_kis < 3, "attempts_exhausted");
-    }
+    anyhow::ensure!(
+        descriptor.is_us_terminal() || descriptor.attempts_ls < 3,
+        "attempts_exhausted"
+    );
     Ok(crate::coordinate_retry::RetryPreflight::immediate(None))
 }
 
@@ -5109,7 +5088,7 @@ pub(crate) async fn manual_retry_one_at(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| anyhow!("already_running"))?;
     let _guard = ManualUpdateGuard(&UPDATE_RUNNING);
-    // Manual retry retains the durable 27-call budget. Keep its initial and
+    // Manual retry reserves a durable LS-only call budget. Keep its initial and
     // final native checkpoint writes inside physical admission as well.
     let _retirement_guard = crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await?;
     let _regular = regular_update_mark(&state.data_root);
@@ -5171,16 +5150,12 @@ pub(crate) async fn manual_retry_one_at(
     );
     if item.state.manual_retry_id.is_none() {
         item.state.manual_retry_id = Some(retry_id.to_string());
-        item.state.manual_retry_ls_remaining = Some(24);
-        item.state.manual_retry_kis_remaining = Some(3);
-        item.state.manual_retry_total_remaining = Some(27);
-    }
-    if matches!(fresh.timeframe.as_str(), "W" | "M" | "Y") {
-        item.state.next_retry_at = None;
-        item.state.manual_retry_ls_budget =
-            u8::from(fresh.timeframe == "Y" && fresh.coverage_state == "fallback_unsupported");
-        if item.state.manual_retry_ls_budget == 1 {
-            item.state.manual_retry_ls_remaining = Some(1);
+        let ls_budget = if fresh.timeframe == "Y" { 1 } else { 24 };
+        item.state.manual_retry_ls_remaining = Some(ls_budget);
+        item.state.manual_retry_total_remaining = Some(ls_budget);
+        item.state.manual_retry_ls_budget = u8::from(fresh.timeframe == "Y");
+        if fresh.is_us_terminal() || matches!(fresh.timeframe.as_str(), "W" | "M" | "Y") {
+            item.state.next_retry_at = None;
         }
     }
     crate::backfill_util::write_atomic(
@@ -5193,7 +5168,7 @@ pub(crate) async fn manual_retry_one_at(
         regular_target,
         weekend_now: Some(dispatch_now.timestamp()),
     };
-    let mut budget = RunBudget::new(27);
+    let mut budget = RunBudget::new(24);
     let policy = incremental::Policy::unbounded();
     // N7S9 manual commands are admitted by UPDATE_RUNNING and their durable
     // per-command attempt budget, not the background collection capacity pool.
@@ -5254,11 +5229,6 @@ pub(crate) async fn manual_retry_one_at(
         None
     } else if removed {
         Some("not_collection_target".into())
-    } else if matches!(
-        item.state.coverage_state,
-        crate::candle_store::UpdateCoverageState::FallbackUnsupported
-    ) {
-        Some("fallback_unsupported".into())
     } else if matches!(disposition, incremental::Disposition::Deferred) {
         Some("budget_exhausted".into())
     } else if matches!(disposition, incremental::Disposition::Breaker) {

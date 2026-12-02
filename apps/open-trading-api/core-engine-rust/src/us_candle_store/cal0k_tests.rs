@@ -1207,7 +1207,7 @@ async fn review_usbusy_admission_keeps_exhausted_ls_budget() {
     .unwrap();
     eprintln!("provider calls after Busy: {:?}", e.calls.lock().unwrap());
     assert!(
-        e.calls.lock().unwrap().iter().all(|c| c.ends_with(":Kis")),
+        e.calls.lock().unwrap().is_empty(),
         "writer contention must not reset exhausted LS attempts and resend LS"
     );
 }
@@ -1252,7 +1252,7 @@ fn review_usbusy_engine(f: &Store) -> Arc<EngineState> {
 #[tokio::test(start_paused = true)]
 async fn review_usbusy_manual_preflight_retries_and_bounds_persistent_busy() {
     let f = Store::new();
-    let state = review_usbusy_engine(&f);
+    let mut state = review_usbusy_engine(&f);
     let descriptor = crate::ingestion_coordinates::RetryDescriptor {
         owner: "us_period_incremental".into(),
         campaign: "fixture".into(),
@@ -1268,14 +1268,20 @@ async fn review_usbusy_manual_preflight_retries_and_bounds_persistent_busy() {
         attempts_ls: 3,
         attempts_kis: 1,
         not_before: None,
-        execution_state: "kis_queued".into(),
-        coverage_state: "missing_retryable".into(),
-        error_class: "generation_busy".into(),
+        execution_state: "settled".into(),
+        coverage_state: "missing_terminal".into(),
+        error_class: "provider_response_invalid".into(),
         request_binding: serde_json::json!({}),
     };
     let at = chrono::DateTime::parse_from_rfc3339("2026-10-02T22:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
+    assert_eq!(
+        manual_retry_preflight_at(&state, &descriptor, at).await.unwrap_err().to_string(),
+        "provider_unavailable"
+    );
+    Arc::get_mut(&mut state).unwrap().ls_auth =
+        Some(crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"));
     for transient in [true, false] {
         let parser = hold_parser(&f.root);
         let run = manual_retry_preflight_at(&state, &descriptor, at);
@@ -1312,6 +1318,8 @@ async fn review_usbusy_preserves_provider_wait_states_and_reservations() {
         item.state.ls_attempts = 2;
         item.state.kis_attempts = 1;
         item.state.last_error_class = "provider_transient".into();
+        item.state.last_error = "LS response status=503".into();
+        item.state.proof_ids = vec!["ls-transient-proof".into()];
         item.state.next_retry_at = Some("2020-01-01T00:00:00Z".into());
         item.state.manual_retry_id = Some("fixture-command".into());
         item.state.manual_retry_ls_remaining = Some(8);
@@ -1343,6 +1351,8 @@ async fn review_usbusy_preserves_provider_wait_states_and_reservations() {
             "ls_attempts",
             "kis_attempts",
             "commit_intent",
+            "last_error",
+            "proof_ids",
             "manual_retry_ls_remaining",
             "manual_retry_kis_remaining",
             "manual_retry_total_remaining",
@@ -1377,6 +1387,14 @@ async fn review_usbusy_preserves_provider_wait_states_and_reservations() {
         assert_eq!(calls.len(), usize::from(!kis), "{phase:?}");
         assert!(calls.iter().all(|c| c.ends_with(":Ls")));
         let saved = &recovered.isolated[&key(&leg)].state;
+        if kis {
+            assert_eq!(saved.execution_state, Execution::Settled);
+            assert_eq!(saved.coverage_state, crate::candle_store::UpdateCoverageState::MissingTerminal);
+            assert_eq!(saved.last_error_class, "provider_transient");
+            assert_eq!(saved.last_error, "LS response status=503");
+            assert_eq!(saved.proof_ids, ["ls-transient-proof"]);
+            assert_eq!(saved.manual_retry_total_remaining, Some(10));
+        }
         assert_eq!(saved.ls_attempts, 2 + u32::from(!kis));
         assert_eq!(saved.kis_attempts, 1); // historical reservation retained; no new KIS call
     }
