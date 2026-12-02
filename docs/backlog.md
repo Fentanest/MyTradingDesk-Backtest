@@ -1,5 +1,8 @@
 # 캔들 저장소 후속 원장
 
+> **2026-12-02 부터 살아 있는 후속·부채는 GitHub 이슈로 관리한다**: https://github.com/Fentanest/MyTradingDesk-Backtest/issues (사용자 지시). 이 파일은 그 시점 기록으로 동결한다 — 새 항목을 여기에 쓰지 말고 이슈로 등록한다. 추적 ID → 이슈 대응표는 팀 기록 `.team/reviews/GH-ISSUES-20261202/REPORT.md`.
+
+
 ## BT 묶음의 살아 있는 후속 — 2026-10-25 Codx
 
 기준 `bt-int` 5640cd8d(C1~C5·P1~P3·P2-F1~F6·AU-B 병합). 근거는 `plan-bt-collect-20261022/review-BT-C4*-opus.md`·review-BT-C3-F1·review-BT-C5와 아래 기존 원장이다. P4는 문서 정리이며 이 항목을 구현·운영 적용하지 않는다. 출고 담당은 최종 후보·실제 운영 입력에서 다시 확인한다.
