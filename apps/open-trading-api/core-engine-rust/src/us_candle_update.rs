@@ -257,32 +257,25 @@ impl Executor for Production<'_> {
         max_physical_attempts: Option<u8>,
     ) -> Pin<Box<dyn Future<Output = Result<UpdatePeriodOutcome>> + Send + 'a>> {
         Box::pin(async move {
-            match provider {
-                Provider::Ls => {
-                    update_symbol_period(
-                        self.state,
-                        UpdatePeriodRequest {
-                            completion: leg.completion.as_ref(),
-                            sym: &leg.symbol,
-                            period: &leg.period,
-                            target_trading_date: &leg.target_date,
-                            bucket_id: &leg.bucket_id,
-                            observe_trading_date: (leg.period == "D"
-                                && self.regular_target != leg.target_date)
-                                .then_some(self.regular_target.as_str()),
-                            daily_back_days: leg.daily_back_days,
-                            budget,
-                            max_physical_attempts,
-                            weekend_now: self.weekend_now,
-                        },
-                    )
-                    .await
-                }
-                Provider::Kis => {
-                    budget.spend_calls(1);
-                    supplement(self.state, leg).await
-                }
-            }
+            anyhow::ensure!(provider == Provider::Ls, "US incremental executor requires LS");
+            update_symbol_period(
+                self.state,
+                UpdatePeriodRequest {
+                    completion: leg.completion.as_ref(),
+                    sym: &leg.symbol,
+                    period: &leg.period,
+                    target_trading_date: &leg.target_date,
+                    bucket_id: &leg.bucket_id,
+                    observe_trading_date: (leg.period == "D"
+                        && self.regular_target != leg.target_date)
+                        .then_some(self.regular_target.as_str()),
+                    daily_back_days: leg.daily_back_days,
+                    budget,
+                    max_physical_attempts,
+                    weekend_now: self.weekend_now,
+                },
+            )
+            .await
         })
     }
     fn observation_target(&self) -> Option<&str> {
@@ -326,11 +319,6 @@ pub(super) fn has_completion_proof(item: &Isolation) -> bool {
         && !item.state.proof_ids.is_empty()
         && item.state.proof_ids.iter().all(|id| !id.is_empty())
 }
-fn supported(_leg: &UpdateLeg) -> bool {
-    // U5/U16: persisted KIS retry states must settle without a physical send.
-    false
-}
-
 fn retry_weekend_queue(
     root: &str,
     leg: &UpdateLeg,
@@ -435,6 +423,45 @@ pub(super) fn fresh(st: &UsUpdateState, leg: &UpdateLeg) -> Isolation {
         },
     }
 }
+// Frozen period plans from before the calendar gate removal can still
+// carry explicit missing buckets. Retain their exhaustion diagnostic for
+// the new LS terminal state alongside the legacy checkpoint cases.
+fn record_ls_terminal_periods(root: &str, st: &mut UsUpdateState) {
+    use crate::candle_store::period_completion::PeriodExhaustion;
+
+    for item in st.isolated.values().filter(|item| {
+        item.state.execution_state == Execution::Settled
+            && item.state.coverage_state == Coverage::MissingTerminal
+            && item.state.ls_attempts >= 2
+    }) {
+        let leg = &item.leg;
+        let Some(plan) = leg.completion.as_ref().filter(|plan| !plan.missing.is_empty()) else {
+            continue;
+        };
+        let key = format!("{}:{}", leg.symbol.symbol, leg.period);
+        if st.period_exhausted.get(&key).is_some_and(|saved| {
+            saved.campaign_id == item.state.campaign_id && item.state.manual_retry_id.is_none()
+        }) {
+            continue;
+        }
+        let stored = read_range(root, &leg.period, &leg.symbol.symbol, None, None);
+        let stored_buckets = period_completion::membership(&stored, &leg.period);
+        let missing: std::collections::BTreeSet<_> =
+            plan.missing.difference(&stored_buckets).cloned().collect();
+        if !missing.is_empty() {
+            st.period_exhausted.insert(key, PeriodExhaustion {
+                stored_hash: Some(crate::calendar_contract::hash(
+                    &serde_json::to_vec(&stored).expect("candle encoding"),
+                )),
+                allowed: plan.allowed.clone(),
+                missing,
+                campaign_id: item.state.campaign_id.clone(),
+                error_class: item.state.last_error_class.clone(),
+            });
+        }
+    }
+}
+
 pub(super) fn persist(root: &str, st: &mut UsUpdateState, budget: &RunBudget) -> Result<()> {
     crate::candle_trash::checkpoint_scope(|| {
     let _timer = update_metrics::timer(update_metrics::Phase::Checkpoint);
@@ -442,6 +469,7 @@ pub(super) fn persist(root: &str, st: &mut UsUpdateState, budget: &RunBudget) ->
         return result;
     }
     period_completion::record_exhausted(root, st);
+    record_ls_terminal_periods(root, st);
     st.updated_at = Utc::now().to_rfc3339();
     st.budget_left = budget.remaining;
     st.calls_used = budget.used;
@@ -493,7 +521,11 @@ fn isolate_generation_busy(
     }
     item.state.coverage_state = Coverage::MissingRetryable;
     item.state.last_error_class = "generation_busy".into();
-    item.state.last_error = format!("{error:#}");
+    // Admission overlays the error class until the provider cycle resumes.
+    // Keep the provider message paired with the class restored on resume.
+    if item.busy_provider_error.as_deref().is_none_or(str::is_empty) {
+        item.state.last_error = format!("{error:#}");
+    }
     item.state.last_seen_at = Utc::now().to_rfc3339();
     item.busy_retry_count = item.busy_retry_count.saturating_add(1);
     let shift = item.busy_retry_count.saturating_sub(1).min(9);
@@ -517,6 +549,13 @@ pub(super) async fn one<E: Executor>(
     policy: &Policy,
 ) -> Result<Disposition> {
     one_with_cycle_reset(root, st, leg, executor, budget, policy, true).await
+}
+
+fn mark_missing_terminal(item: &mut Isolation) {
+    item.state.execution_state = Execution::Settled;
+    item.state.coverage_state = Coverage::MissingTerminal;
+    item.state.was_isolated = true;
+    item.state.next_retry_at = Some((Utc::now() + Duration::days(7)).to_rfc3339());
 }
 
 pub(super) async fn one_with_cycle_reset<E: Executor>(
@@ -582,7 +621,12 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         item.state.last_error_class = item.busy_provider_error.take().unwrap_or_default();
         item.state.next_retry_at = item.busy_provider_retry_at.take();
     }
-    if leg.completion.is_some()
+    let legacy_kis = matches!(
+        item.state.execution_state,
+        Execution::KisQueued | Execution::KisInflight | Execution::KisRetryWait
+    );
+    if !legacy_kis
+        && leg.completion.is_some()
         && item.state.campaign_id != st.campaign_id
         && item.state.manual_retry_id.is_none()
     {
@@ -651,6 +695,15 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                 return Ok(Disposition::Settled(complete));
             }
         }
+    }
+    // Preserve committed legacy WAL results above. A pending KIS state has
+    // no executable leg, even when its old retry time or budget blocks sends.
+    if legacy_kis {
+        mark_missing_terminal(&mut item);
+        isolate_weekend_queue(root, leg, "provider_attempts_exhausted")?;
+        st.isolated.insert(id, item);
+        persist(root, st, budget)?;
+        return Ok(Disposition::Settled(false));
     }
     if item.state.manual_retry_id.is_some() && item.state.coverage_state == Coverage::TargetRemoved {
         item.state.coverage_state = Coverage::MissingRetryable;
@@ -728,14 +781,6 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         item.state.next_retry_at = None;
     }
 
-    let mut provider = if matches!(
-        item.state.execution_state,
-        Execution::KisQueued | Execution::KisInflight | Execution::KisRetryWait
-    ) {
-        Provider::Kis
-    } else {
-        Provider::Ls
-    };
     loop {
         let shutting_down = shutdown_gate::is_shutting_down(root);
         let paused = item.state.manual_retry_id.is_none() && shutdown_gate::paused(root);
@@ -803,61 +848,32 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             return Ok(Disposition::Breaker);
         }
         item.state.next_retry_at = None;
-        if provider == Provider::Kis && !supported(leg) {
-            item.state.execution_state = Execution::Settled;
-            item.state.coverage_state = Coverage::FallbackUnsupported;
-            item.state.next_retry_at = Some((Utc::now() + Duration::days(7)).to_rfc3339());
-            isolate_weekend_queue(root, leg, "fallback_unsupported")?;
-            st.isolated.insert(id, item);
-            persist(root, st, budget)?;
-            return Ok(Disposition::Settled(false));
-        }
-        let limit = if provider == Provider::Ls && one_ls_attempt_only {
+        let limit = if one_ls_attempt_only {
             1
-        } else if provider == Provider::Kis || item.state.last_error_class == "provider_transient" {
+        } else if matches!(
+            item.state.last_error_class.as_str(),
+            "provider_transient" | "credential_unavailable"
+        ) {
             3
         } else {
             2
         };
-        let attempts = if provider == Provider::Ls {
-            item.state.ls_attempts
-        } else {
-            item.state.kis_attempts
-        };
-        if attempts >= limit {
-            if provider == Provider::Ls {
-                provider = Provider::Kis;
-                item.state.execution_state = Execution::KisQueued;
-                st.isolated.insert(id.clone(), item.clone());
-                persist(root, st, budget)?;
-                continue;
-            }
-            item.state.execution_state = Execution::Settled;
-            item.state.coverage_state = Coverage::MissingTerminal;
-            item.state.next_retry_at = Some((Utc::now() + Duration::days(7)).to_rfc3339());
+        if item.state.ls_attempts >= limit {
+            item.state.source = "ls".into();
+            mark_missing_terminal(&mut item);
             isolate_weekend_queue(root, leg, "provider_attempts_exhausted")?;
             st.isolated.insert(id, item);
             persist(root, st, budget)?;
             return Ok(Disposition::Settled(false));
         }
-        // Reserve the worst-case physical transport allowance in the native
-        // checkpoint before recording/sending this provider intent. A crash may
-        // strand unused reservation, but can never refill or exceed 24 LS / 3
-        // KIS / 27 total sends for one durable command.
+        // Reserve physical LS transport allowance before persisting the send
+        // intent. Reopening a command after a crash never restores reservations.
         let before_send = item.clone();
         let mut physical_cap = None;
         if item.state.manual_retry_id.is_some() {
             let total = item.state.manual_retry_total_remaining.unwrap_or(0);
-            let provider_left = if provider == Provider::Ls {
-                item.state.manual_retry_ls_remaining.unwrap_or(0)
-            } else {
-                item.state.manual_retry_kis_remaining.unwrap_or(0)
-            };
-            let reserve = if provider == Provider::Ls {
-                total.min(provider_left).min(8)
-            } else {
-                u8::from(total > 0 && provider_left > 0)
-            };
+            let ls_left = item.state.manual_retry_ls_remaining.unwrap_or(0);
+            let reserve = total.min(ls_left).min(if one_ls_attempt_only { 1 } else { 8 });
             if reserve == 0 {
                 st.inflight = Some(item);
                 st.stopped_because = "manual_retry_budget_exhausted".into();
@@ -865,27 +881,18 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                 return Ok(Disposition::Deferred);
             }
             item.state.manual_retry_total_remaining = Some(total - reserve);
-            if provider == Provider::Ls {
-                item.state.manual_retry_ls_remaining = Some(provider_left - reserve);
-                physical_cap = Some(reserve);
-            } else {
-                item.state.manual_retry_kis_remaining = Some(provider_left - reserve);
-            }
+            item.state.manual_retry_ls_remaining = Some(ls_left - reserve);
+            physical_cap = Some(reserve);
         }
-        if provider == Provider::Ls {
-            item.state.ls_attempts += 1;
-            if one_ls_attempt_only {
-                item.state.manual_retry_ls_budget = 0;
-            }
-            item.state.execution_state = Execution::LsInflight;
-        } else {
-            item.state.kis_attempts += 1;
-            item.state.execution_state = Execution::KisInflight;
+        item.state.ls_attempts += 1;
+        if one_ls_attempt_only {
+            item.state.manual_retry_ls_budget = 0;
         }
+        item.state.execution_state = Execution::LsInflight;
         item.state.commit_intent = Some(crate::candle_wal::tx_id());
         st.inflight = Some(item.clone());
         persist(root, st, budget)?; // inability to preserve intent means no provider call
-        update_metrics::execution(provider == Provider::Kis);
+        update_metrics::execution(false);
         let execution_timer = update_metrics::timer(update_metrics::Phase::Executor);
         let result = collection_gate::with_deadline(
             policy.deadline,
@@ -893,9 +900,9 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                 item.state.commit_intent.clone().unwrap_or_default(),
                 executor.execute(
                     leg,
-                    provider,
+                    Provider::Ls,
                     budget,
-                    if provider == Provider::Ls && one_ls_attempt_only {
+                    if one_ls_attempt_only {
                         Some(physical_cap.unwrap_or(1).min(1))
                     } else {
                         physical_cap
@@ -939,10 +946,8 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         }
         match result {
             Ok(outcome) => {
-                if provider == Provider::Ls {
-                    item.supply_windows = supply_retry_plan(root, leg, &item.supply_windows)?
-                        .map_or_else(Vec::new, |plan| plan.windows);
-                }
+                item.supply_windows = supply_retry_plan(root, leg, &item.supply_windows)?
+                    .map_or_else(Vec::new, |plan| plan.windows);
                 item.state.execution_state = Execution::Settled;
                 item.state.provider_bad_rows=outcome.provider_gaps.item_ids.clone();
                 item.state.provider_gap_unhandled_count=outcome.provider_gaps.unhandled;
@@ -952,24 +957,16 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                 } else if outcome.provider_gaps.excluded>0 {Coverage::ProviderGapExcluded
                 } else if outcome.verified_target_zero_volume {
                     Coverage::NoTradeProved
-                } else if provider == Provider::Ls
-                    && item
+                } else if item
                         .supply_windows
                         .iter()
                         .any(|window| window.missing_slots > 0)
                 {
                     Coverage::SupplyUnavailable
-                } else if provider == Provider::Ls {
+                } else {
                     Coverage::CompleteLs
-                } else {
-                    Coverage::CompleteKis
                 };
-                item.state.source = if provider == Provider::Ls {
-                    "ls"
-                } else {
-                    "kis"
-                }
-                .into();
+                item.state.source = "ls".into();
                 item.state.proof_ids = outcome.proof_ids;
                 item.state.resolved_at = item
                     .state
@@ -1017,10 +1014,9 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                     st.inflight = Some(item);
                     return Err(error);
                 }
-                if provider == Provider::Ls
-                    && error
-                        .to_string()
-                        .contains("target minute walk missing or incomplete")
+                if error
+                    .to_string()
+                    .contains("target minute walk missing or incomplete")
                 {
                     if let Some(plan) = supply_retry_plan(root, leg, &item.supply_windows)? {
                         item.supply_windows = plan.windows;
@@ -1041,7 +1037,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                         item.supply_windows.clear();
                     }
                 }
-                let error = classify_attempt_error(provider, error);
+                let error = classify_attempt_error(Provider::Ls, error);
                 item.busy_retry_count = 0;
                 update_metrics::updater_error(&error.error_class, error.retry_after_secs);
                 st.errors += 1;
@@ -1055,11 +1051,8 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                 } else {
                     Coverage::MissingRetryable
                 };
-                item.state.execution_state = if provider == Provider::Ls {
-                    Execution::LsRetryWait
-                } else {
-                    Execution::KisRetryWait
-                };
+                item.state.execution_state = Execution::LsRetryWait;
+                item.state.source = "ls".into();
                 st.failed_legs.push(id.clone());
                 if error.kind == ErrorKind::Global {
                     // A new safe run may retry a repaired credential; unvisited
@@ -1077,11 +1070,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                     persist(root, st, budget)?;
                     return Ok(Disposition::Breaker);
                 }
-                let attempts = if provider == Provider::Ls {
-                    item.state.ls_attempts
-                } else {
-                    item.state.kis_attempts
-                };
+                let attempts = item.state.ls_attempts;
                 // Keep ambiguous/empty responses on their existing retry policy.
                 // Only explicit, deterministic validation failures skip backoff.
                 let deterministic_rejection = error.kind == ErrorKind::Deterministic
@@ -1092,33 +1081,24 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                             | "basis_mismatch"
                             | "label_unverified"
                     );
-                let retry_limit = if deterministic_rejection
-                    || (provider == Provider::Ls && one_ls_attempt_only)
-                {
+                let retry_limit = if deterministic_rejection || one_ls_attempt_only {
                     1
                 } else if error.kind == ErrorKind::Transient {
                     3
-                } else if provider == Provider::Ls {
-                    2
                 } else {
-                    1
+                    2
                 };
                 if attempts < retry_limit {
                     let delay = policy.delays[(attempts.saturating_sub(1) as usize).min(1)]
                         .max(StdDuration::from_secs(error.retry_after_secs.unwrap_or(0)));
                     item.state.next_retry_at =
                         Some((retry_now() + Duration::from_std(delay)?).to_rfc3339());
-                } else if provider == Provider::Ls && error.kind == ErrorKind::RecoveryConflict {
+                } else if error.kind == ErrorKind::RecoveryConflict {
                     item.state.execution_state = Execution::Settled;
                     item.state.coverage_state = Coverage::RecoveryConflict;
                     item.state.next_retry_at = None;
-                } else if provider == Provider::Ls {
-                    provider = Provider::Kis;
-                    item.state.execution_state = Execution::KisQueued;
                 } else {
-                    item.state.execution_state = Execution::Settled;
-                    item.state.coverage_state = Coverage::MissingTerminal;
-                    item.state.next_retry_at = Some((Utc::now() + Duration::days(7)).to_rfc3339());
+                    mark_missing_terminal(&mut item);
                 }
                 let settled = item.state.execution_state == Execution::Settled;
                 if settled {
@@ -1585,10 +1565,6 @@ async fn run_inner<E: Executor>(
         .unwrap_or(0);
     st.finished_at = Some(Utc::now().to_rfc3339());
     persist(root, st, budget)
-}
-
-async fn supplement(_state: &EngineState, _leg: &UpdateLeg) -> Result<UpdatePeriodOutcome> {
-    anyhow::bail!("fallback_unsupported: US ingestion uses LS only")
 }
 
 // Historical KIS fixtures exercise read/provenance compatibility only. No production writer.
@@ -2123,7 +2099,7 @@ mod tests {
             let item = restored.isolated.get(&key(&leg)).unwrap();
             assert!(item.supply_windows.is_empty());
             if fail {
-                assert_eq!(item.state.coverage_state, Coverage::FallbackUnsupported);
+                assert_eq!(item.state.coverage_state, Coverage::MissingTerminal);
                 assert!(item.state.next_retry_at.as_deref().is_some_and(|at| {
                     chrono::DateTime::parse_from_rfc3339(at)
                         .unwrap()
@@ -2223,6 +2199,7 @@ mod tests {
         windowed_sends: Vec<String>,
         global: bool,
         empty: bool,
+        response_error: Option<&'static str>,
         walk_missing: bool,
         gap_root: Option<String>,
         physical_caps: Vec<(Provider, Option<u8>)>,
@@ -2286,6 +2263,7 @@ mod tests {
                 self.busy_all || self.busy_symbol.as_deref() == Some(leg.symbol.symbol.as_str());
             let global = self.global;
             let empty = self.empty;
+            let response_error = self.response_error;
             let walk_missing = self.walk_missing;
             let gap_root = self.gap_root.clone();
             Box::pin(async move {
@@ -2301,6 +2279,9 @@ mod tests {
                 }
                 if global {
                     anyhow::bail!("LS credentials absent");
+                }
+                if let Some(message) = response_error {
+                    anyhow::bail!("{message}");
                 }
                 if bad {
                     anyhow::bail!("nonpositive price fixture");
@@ -2527,6 +2508,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn b37_ls_daily_and_period_failures_keep_their_original_reason() {
+        for (period, class, message) in [
+            ("D", "provider_response_invalid", "ls g3204 response missing expected g3204OutBlock1"),
+            ("W", "provider_empty", "ls_no_data_without_proof: LS empty response"),
+        ] {
+            let root = root("b37-ls-terminal");
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            let leg = weekend_leg(0, period);
+            let mut st = state();
+            let mut executor = Fixture {
+                response_error: Some(message),
+                ..Default::default()
+            };
+            let mut budget = RunBudget::new(8);
+            assert_eq!(
+                one(&root, &mut st, &leg, &mut executor, &mut budget, &policy()).await.unwrap(),
+                Disposition::Settled(false)
+            );
+            let persisted = current_update_state(&root);
+            let saved = &persisted.isolated[&key(&leg)].state;
+            assert_eq!(saved.execution_state, Execution::Settled);
+            assert_eq!(saved.coverage_state, Coverage::MissingTerminal);
+            assert_eq!(saved.source, "ls");
+            assert_eq!(saved.last_error_class, class);
+            assert_eq!(saved.last_error, message);
+            let expected = classify_attempt_error(Provider::Ls, anyhow!("{message}"));
+            assert_eq!(saved.proof_ids, [expected.proof_ids.as_slice(); 2].concat());
+            assert_eq!(executor.calls, vec![(leg.symbol.symbol.clone(), Provider::Ls); 2]);
+            assert_eq!((saved.ls_attempts, saved.kis_attempts, budget.used), (2, 0, 2));
+            assert!(saved.next_retry_at.as_deref().is_some_and(|at| {
+                chrono::DateTime::parse_from_rfc3339(at).unwrap().timestamp()
+                    > Utc::now().timestamp() + 6 * 86400
+            }));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn us_update_speed_deterministic_rejection_isolates_without_backoff() {
         let root = root("speed-deterministic");
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -2557,7 +2576,7 @@ mod tests {
         assert_eq!(item.state.ls_attempts, 1);
         assert_eq!(item.state.kis_attempts, 0);
         assert_eq!(item.state.last_error_class, "nonpositive_price");
-        assert_eq!(item.state.coverage_state, Coverage::FallbackUnsupported);
+        assert_eq!(item.state.coverage_state, Coverage::MissingTerminal);
         assert!(item.state.was_isolated && !item.state.proof_ids.is_empty());
         assert!(
             item.state.next_retry_at.is_some(),
@@ -2627,7 +2646,7 @@ mod tests {
         assert_eq!((st.next_leg, st.done), (2, 1));
         assert_eq!(
             st.isolated[&key(&legs[0])].state.coverage_state,
-            Coverage::FallbackUnsupported
+            Coverage::MissingTerminal
         );
         assert_eq!(executor.calls.len(), 2); // immediate isolation, then healthy LS peer
         assert!(executor.calls.iter().all(|(_, p)| *p == Provider::Ls));
@@ -2821,7 +2840,7 @@ mod tests {
         assert!(executor.calls.iter().all(|(_, p)| *p == Provider::Ls));
         assert_eq!(
             st.isolated[&key(&leg(0))].state.coverage_state,
-            Coverage::FallbackUnsupported
+            Coverage::MissingTerminal
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3032,7 +3051,7 @@ mod tests {
             assert_eq!(executor.physical_caps, [(Provider::Ls, Some(1))]);
             if !succeeds {
                 let failed = &st.isolated[&key(&leg)];
-                assert_eq!(failed.state.coverage_state, Coverage::FallbackUnsupported);
+                assert_eq!(failed.state.coverage_state, Coverage::MissingTerminal);
                 assert_eq!(failed.state.manual_retry_ls_budget, 0);
             }
             assert!(crate::weekend_period_queue::WeekendPeriodQueue::open(&root)
@@ -3191,7 +3210,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_year_and_minute_isolation_sends_no_kis_and_never_completes() {
+    async fn failed_year_and_minute_isolation_sends_no_kis_and_never_completes() {
         let root = root("unsupported");
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let mut st = state();
@@ -3221,7 +3240,7 @@ mod tests {
         assert!(st
             .isolated
             .values()
-            .all(|i| i.state.coverage_state == Coverage::FallbackUnsupported));
+            .all(|i| i.state.coverage_state == Coverage::MissingTerminal));
         assert!(!st.coverage_complete);
         assert_eq!(st.unresolved_count, 2);
         std::fs::remove_dir_all(root).unwrap();

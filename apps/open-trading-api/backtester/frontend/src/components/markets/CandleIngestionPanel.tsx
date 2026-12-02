@@ -19,7 +19,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 
 import { ApiError } from "@/lib/api/client";
-import { candlePeriodLabel, candleMarketLabel, observationError, coordinateStateLabel, getIngestionSummary, getIngestionPage, type ObservationView, type ObservationPage, type ObservationOwner } from "@/lib/api/ingestion-observability";
+import { candlePeriodLabel, candleMarketLabel, observationError, coordinateStateLabel, coordinateFailureText, getIngestionSummary, getIngestionPage, type ObservationView, type ObservationPage, type ObservationOwner } from "@/lib/api/ingestion-observability";
 import {
   coordinateRetryRef,
   expectedRequestIsCurrent,
@@ -320,7 +320,7 @@ export function CandleIngestionPanel() {
                 <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{row.reported.execution_state == null ? "개별 처리 기록 없음" : coordinateStateLabel(row.reported.execution_state)}</span><br /><small className="ds-muted">{row.reported.coverage_state == null ? "수집 결과 기록 없음" : coordinateStateLabel(row.reported.coverage_state)}</small><ReimportFailureDetails identity={row.identity} errorClass={row.reported.last_error_class} token={operatorToken} /></td>
                 <td>{row.evidence.reason === "verification_scope_too_large" ? <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setExpectedSymbol(row.identity.symbol)}>이 종목 자료 확인</button> : null}<span style={{ whiteSpace: "normal" }} className={`ds-badge ${!expectedUntrusted && row.evidence.coverage_complete ? "ds-badge--up" : "ds-badge--muted"}`}>{expectedUntrusted ? "미확인" : row.evidence.coverage_complete ? "자료 있음" : row.evidence.coverage_state === "unavailable" ? "자료 확인 필요" : coordinateStateLabel(row.evidence.coverage_state)}</span><br /><small className="ds-muted">{expectedUntrusted ? "목록을 새로고침해 주세요" : coordinateStateLabel(row.evidence.reason ?? row.evidence.validation)}</small></td>
                 <td>
-                  {retry ? <div><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(retry.state)}</span>{retry.reason ? ` ${coordinateStateLabel(retry.reason)}` : ""}<br /><small className="ds-muted">{attemptsText(retry.attempts)}</small></div> : null}
+                  {retry ? <div><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(retry.state)}</span>{retry.reason ? ` ${coordinateStateLabel(retry.reason)}` : ""}<br /><small className="ds-muted">{attemptsText(retry.attempts, row.retry.native_owner)}</small></div> : null}
                   {row.retry.supported && row.retry.eligible && !terminalStale ? <button className="ds-btn ds-btn--sm" disabled={expectedUntrusted || !operatorToken || retryBusy === row.coordinate_id || Boolean(retry && ["queued", "queued_for_next_window", "waiting", "running"].includes(retry.state))} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "재수집 확인 중" : "다시 수집"}</button> : <small className="ds-muted">{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</small>}
                   {retry?.not_before ? <small className="ds-muted"><br />다음 가능 {shortTime(retry.not_before, retry.not_before)}</small> : null}
                 </td>
@@ -356,9 +356,9 @@ export function CandleIngestionPanel() {
                 <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(row.state ?? row.execution_state)}</span>{row.coverage_state ? <><br /><small className="ds-muted">{coordinateStateLabel(row.coverage_state)}</small></> : null}</td>
                 <td>{row.source === "ls" ? "LS 증권" : row.source === "kis" ? "한국투자증권" : "기록 없음"}</td>
                 <td>{detailOwner === "ectl" ? `저장 ${Number(row.durable_rows_written).toLocaleString("ko-KR")}행` : <details><summary>수집 자료 {Array.isArray(row.proof_ids) ? row.proof_ids.length : "—"}개</summary>
-                  <small className="ds-muted">{attemptsText(row.attempts)}<br />다음 시도 {shortTime(row.next_retry_at, "없음")} · 해결 {shortTime(row.resolved_at, "없음")}<br />격리 이력 {row.was_isolated === true ? "있음" : "없음"} · 저장 처리 번호 미기록</small>
+                  <small className="ds-muted">{attemptsText(row.attempts, row.owner)}<br />다음 시도 {shortTime(row.next_retry_at, "없음")} · 해결 {shortTime(row.resolved_at, "없음")}<br />격리 이력 {row.was_isolated === true ? "있음" : "없음"} · 저장 처리 번호 미기록</small>
                 </details>}</td>
-                <td>{coordinateStateLabel(row.last_error_class)}</td></tr>;
+                <td>{detailOwner === "ectl" ? coordinateStateLabel(row.last_error_class) : coordinateFailureText(row)}</td></tr>;
             })}</tbody>
           </table></div>
           <div style={{ display: "flex", gap: 8 }}>

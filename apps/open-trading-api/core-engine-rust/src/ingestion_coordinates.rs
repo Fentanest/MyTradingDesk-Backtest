@@ -517,6 +517,18 @@ pub(crate) struct RetryDescriptor {
     pub request_binding: Value,
 }
 
+impl RetryDescriptor {
+    pub(crate) fn is_us(&self) -> bool {
+        matches!(self.owner.as_str(), "us_incremental" | "us_period_incremental")
+    }
+
+    pub(crate) fn is_us_terminal(&self) -> bool {
+        self.is_us()
+            && self.execution_state == "settled"
+            && matches!(self.coverage_state.as_str(), "missing_terminal" | "fallback_unsupported")
+    }
+}
+
 struct MaterializedRow {
     key: String,
     json: Box<str>,
@@ -606,6 +618,14 @@ fn retry_fields(member: &Member, descriptor: Option<&RetryDescriptor>) -> Value 
         return json!({"supported":daily,"eligible":false,"reason":"native_state_not_reported",
             "native_owner":member.owner,"coordinate_revision":null,"not_before":null});
     };
+    if descriptor.is_us() {
+        let reason = crate::coordinate_retry::eligibility(descriptor)
+            .err()
+            .map(|error| error.to_string());
+        return json!({"supported":daily,"eligible":reason.is_none(),"reason":reason,
+            "native_owner":member.owner,"coordinate_revision":descriptor.revision,
+            "not_before":descriptor.not_before});
+    }
     let eligible = daily
         && ((descriptor.coverage_state == "missing_retryable"
             && matches!(
