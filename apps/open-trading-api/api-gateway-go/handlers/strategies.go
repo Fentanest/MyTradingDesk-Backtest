@@ -300,13 +300,15 @@ func templateFile(dirs []string, dir, name string) string {
 	}
 
 	diskSHA := strategySHA(string(disk))
+	row := diskSHA + "  " + name
 	managed := filepath.Join(dir, ".default-templates-managed.sha256")
+	pending := filepath.Join(dir, ".default-templates-pending.sha256")
 	if data, ok := readRegularTemplateFile(managed); ok {
 		for _, line := range strings.Split(string(data), "\n") {
 			hash, filename, found := strings.Cut(line, "  ")
 			if found && filename == name {
 				// Any recorded state takes precedence over historical hashes.
-				if hash == diskSHA {
+				if hash != "USER_MODIFIED" && (hash == diskSHA || templateManifestContains(pending, row)) {
 					return imagePath
 				}
 				return path
@@ -321,15 +323,23 @@ func templateFile(dirs []string, dir, name string) string {
 	if legacy == "" {
 		legacy = "/opt/mytradingdesk/default-templates-legacy.sha256"
 	}
-	if data, ok := readRegularTemplateFile(legacy); ok {
-		row := diskSHA + "  " + name
-		for _, line := range strings.Split(string(data), "\n") {
-			if line == row {
-				return imagePath
-			}
-		}
+	if templateManifestContains(pending, row) || templateManifestContains(legacy, row) {
+		return imagePath
 	}
 	return path
+}
+
+func templateManifestContains(path, row string) bool {
+	data, ok := readRegularTemplateFile(path)
+	if !ok {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == row {
+			return true
+		}
+	}
+	return false
 }
 
 func readRegularTemplateFile(path string) ([]byte, bool) {

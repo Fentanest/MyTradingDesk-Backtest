@@ -45,14 +45,23 @@ sync_default_templates() (
   # Both containers mount this directory. Lock its inode without a lockfile.
   flock -x 9
   managed="${templates_dir}/.default-templates-managed.sha256"
-  if [ -L "${managed}" ] || { [ -e "${managed}" ] && { [ ! -f "${managed}" ] || [ ! -r "${managed}" ]; }; }; then
-    printf '%s\n' "Skipping default template sync: invalid manifest at ${managed}" >&2
-    exit 0
-  fi
+  pending="${templates_dir}/.default-templates-pending.sha256"
+  for manifest in "${managed}" "${pending}"; do
+    if [ -L "${manifest}" ] ||
+       { [ -e "${manifest}" ] && { [ ! -f "${manifest}" ] || [ ! -r "${manifest}" ]; }; }; then
+      printf '%s\n' "Skipping default template sync: invalid manifest at ${manifest}" >&2
+      exit 0
+    fi
+  done
 
   manifest_tmp=''
   template_tmp=''
-  trap 'test -z "${template_tmp}" || rm -f -- "${template_tmp}"; test -z "${manifest_tmp}" || rm -f -- "${manifest_tmp}"' EXIT
+  pending_tmp=''
+  trap '
+    for temp in "${template_tmp}" "${manifest_tmp}" "${pending_tmp}"; do
+      [ -z "${temp}" ] || rm -f -- "${temp}"
+    done
+  ' EXIT
   trap 'exit 1' HUP INT TERM
   # PIDs may be identical in different containers sharing these mounts.
   if ! manifest_tmp=$(mktemp "${templates_dir}/.tmp.default-templates-managed.$$.XXXXXX"); then
@@ -70,18 +79,20 @@ sync_default_templates() (
 
     managed_row=$(manifest_row "${name}" "${managed}")
     user_row="USER_MODIFIED  ${name}"
-    [ "${managed_row}" != "${user_row}" ] || continue
 
     image_sha=$(file_sha256 "${template}")
     if [ -f "${target}" ]; then
+      [ "${managed_row}" != "${user_row}" ] || continue
       [ -r "${target}" ] && disk_sha=$(file_sha256 "${target}") || continue
       disk_row="${disk_sha}  ${name}"
       if [ -n "${managed_row}" ]; then
-        if [ "${disk_row}" != "${managed_row}" ]; then
+        if [ "${disk_row}" != "${managed_row}" ] &&
+           ! manifest_contains "${disk_row}" "${pending}"; then
           printf '%s\n' "${user_row}" >> "${manifest_tmp}"
           continue
         fi
       elif [ "${disk_sha}" != "${image_sha}" ] &&
+           ! manifest_contains "${disk_row}" "${pending}" &&
            ! manifest_contains "${disk_row}" "${DEFAULT_TEMPLATES_LEGACY_MANIFEST}"; then
         printf '%s\n' "${user_row}" >> "${manifest_tmp}"
         continue
@@ -96,6 +107,18 @@ sync_default_templates() (
     template_tmp=$(mktemp "${templates_dir}/.tmp.${name}.$$.XXXXXX")
     cp -- "${template}" "${template_tmp}"
     chmod 0644 "${template_tmp}"
+    image_row="${image_sha}  ${name}"
+    # Preserve earlier intents until the new managed manifest commits.
+    if ! manifest_contains "${image_row}" "${pending}"; then
+      pending_tmp=$(mktemp "${templates_dir}/.tmp.default-templates-pending.$$.XXXXXX")
+      if [ -f "${pending}" ]; then
+        cat -- "${pending}" > "${pending_tmp}"
+      fi
+      printf '%s\n' "${image_row}" >> "${pending_tmp}"
+      chmod 0644 "${pending_tmp}"
+      mv -fT -- "${pending_tmp}" "${pending}"
+      pending_tmp=''
+    fi
     mv -fT -- "${template_tmp}" "${target}"
     template_tmp=''
     printf '%s  %s\n' "${image_sha}" "${name}" >> "${manifest_tmp}"
@@ -117,6 +140,7 @@ sync_default_templates() (
   sort -k2 -o "${manifest_tmp}" "${manifest_tmp}"
   chmod 0644 "${manifest_tmp}"
   mv -fT -- "${manifest_tmp}" "${managed}"
+  rm -f -- "${pending}"
   manifest_tmp=''
 ) 9< "${templates_dir}"
 

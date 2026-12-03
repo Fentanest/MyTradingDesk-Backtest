@@ -158,6 +158,101 @@ test -d "$disk/directory.kis.yaml"
 test -p "$disk/pipe.kis.yaml"
 cmp "$sandbox/outside" <(printf 'outside\n')
 
+# Deleting an edited template removes the override and reseeds C.
+rm "$disk/default.kis.yaml"
+seed
+assert_manifest default.kis.yaml "USER_MODIFIED  $legacy_name" second.kis.yaml
+cmp "$disk/default.kis.yaml" <(printf 'version C\n')
+
+# BusyBox can prefer its mv applet to PATH, so intercept the command
+# in the same shell that sources the actual entrypoint.
+cat > "$sandbox/fail-rename.sh" <<'EOF'
+#!/bin/sh
+entrypoint=$1
+shift
+mv() {
+  for destination do :; done
+  if [ "${destination##*/}" = "$FAIL_DESTINATION" ]; then
+    return 42
+  fi
+  command mv "$@"
+}
+. "$entrypoint"
+EOF
+
+fail_rename() {
+  local status=0
+  FAIL_DESTINATION="$1" "${shell[@]}" "$sandbox/fail-rename.sh" "$entrypoint" \
+    sh -c 'test -d "$DATA_ROOT/backtester/templates"' || status=$?
+  test "$status" = 42
+}
+
+(
+  export DATA_ROOT="$sandbox/upgrade"
+  export DEFAULT_TEMPLATES_DIR="$sandbox/upgrade-image"
+  disk="$DATA_ROOT/backtester/templates"
+  managed="$disk/.default-templates-managed.sha256"
+  pending="$disk/.default-templates-pending.sha256"
+  name=fixture.kis.yaml
+  mkdir "$DEFAULT_TEMPLATES_DIR"
+  printf 'A\n' > "$DEFAULT_TEMPLATES_DIR/$name"
+  printf 'second A\n' > "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
+  seed
+  cp "$managed" "$sandbox/managed-a"
+  cp -R "$DATA_ROOT" "$sandbox/manual"
+
+  printf 'B\n' > "$DEFAULT_TEMPLATES_DIR/$name"
+  printf 'second B\n' > "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
+  fail_rename "${managed##*/}"
+  cmp "$disk/$name" "$DEFAULT_TEMPLATES_DIR/$name"
+  cmp "$disk/second.kis.yaml" "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
+  cmp "$managed" "$sandbox/managed-a"
+  diff -u <(expected_row "$name"; expected_row second.kis.yaml) "$pending"
+  cp -R "$DATA_ROOT" "$sandbox/interrupted-again"
+  cp -R "$DATA_ROOT" "$sandbox/edited-after-interruption"
+
+  seed
+  assert_manifest "$name" second.kis.yaml
+  test ! -e "$pending"
+  printf 'C\n' > "$DEFAULT_TEMPLATES_DIR/$name"
+  seed
+  assert_manifest "$name" second.kis.yaml
+  cmp "$disk/$name" <(printf 'C\n')
+  test ! -e "$pending"
+
+  # A second interruption before C replaces B still leaves B provable.
+  export DATA_ROOT="$sandbox/interrupted-again"
+  disk="$DATA_ROOT/backtester/templates"
+  managed="$disk/.default-templates-managed.sha256"
+  pending="$disk/.default-templates-pending.sha256"
+  fail_rename "$name"
+  cmp "$disk/$name" <(printf 'B\n')
+  seed
+  assert_manifest "$name" second.kis.yaml
+  cmp "$disk/$name" <(printf 'C\n')
+  test ! -e "$pending"
+
+  # Both hand-written B and D written after an interrupted update are edits.
+  for scenario in manual edited-after-interruption; do
+    export DATA_ROOT="$sandbox/$scenario"
+    disk="$DATA_ROOT/backtester/templates"
+    managed="$disk/.default-templates-managed.sha256"
+    version=B
+    if [ "$scenario" = edited-after-interruption ]; then
+      version=D
+    fi
+    printf '%s\n' "$version" > "$disk/$name"
+    if [ "$scenario" = manual ]; then
+      printf 'B\n' > "$DEFAULT_TEMPLATES_DIR/$name"
+    fi
+    seed
+    assert_manifest "USER_MODIFIED  $name" second.kis.yaml
+    cmp "$disk/$name" <(printf '%s\n' "$version")
+    printf 'C\n' > "$DEFAULT_TEMPLATES_DIR/$name"
+  done
+)
+echo 'Recovered interrupted upgrades, preserved manual edits, and reseeded the deleted override.'
+
 # A non-regular manifest must never be followed or replaced.
 rm "$managed"
 ln -s "$sandbox/outside" "$managed"

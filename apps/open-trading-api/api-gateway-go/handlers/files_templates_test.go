@@ -15,6 +15,7 @@ func TestTemplateReadsPreferCurrentImageOnlyForUneditedDefaults(t *testing.T) {
 	disk := filepath.Join(deps.DataRoot, "backtester", "templates")
 	legacy := filepath.Join(image, "legacy.sha256")
 	managed := filepath.Join(disk, ".default-templates-managed.sha256")
+	pending := filepath.Join(disk, ".default-templates-pending.sha256")
 	t.Setenv("DEFAULT_TEMPLATES_DIR", image)
 	t.Setenv("DEFAULT_TEMPLATES_LEGACY_MANIFEST", legacy)
 	if err := os.MkdirAll(disk, 0o755); err != nil {
@@ -61,7 +62,7 @@ func TestTemplateReadsPreferCurrentImageOnlyForUneditedDefaults(t *testing.T) {
 		for _, route := range []string{"/api/files/templates", "/api/strategies"} {
 			body := get(route)
 			if !strings.Contains(body, label) || !strings.Contains(body, "xchk_custom") ||
-				strings.Contains(body, hiddenLabel) || strings.Contains(body, ".default-templates-managed") {
+				strings.Contains(body, hiddenLabel) || strings.Contains(body, ".default-templates-") {
 				t.Fatalf("GET %s returned unexpected listing: %s", route, body)
 			}
 		}
@@ -92,6 +93,22 @@ func TestTemplateReadsPreferCurrentImageOnlyForUneditedDefaults(t *testing.T) {
 		t.Fatalf("listing or lookup modified the volume template: %q, %v", data, err)
 	}
 
+	// This volume has installed B, but its final managed manifest is still A.
+	write(diskPath, edited)
+	assertReads(edited, "old_versioN", "old_id", "new_version")
+	write(pending, strategySHA(edited)+"  "+name+"\n")
+	assertReads(current, "new_version", "current_id", "old_versioN")
+	write(managed, "USER_MODIFIED  "+name+"\n")
+	assertReads(edited, "old_versioN", "old_id", "new_version")
+
+	afterInterruption := strings.Replace(edited, "old_versioN", "old_versioD", 1)
+	write(managed, row)
+	write(diskPath, afterInterruption)
+	assertReads(afterInterruption, "old_versioD", "old_id", "new_version")
+	if err := os.Remove(pending); err != nil {
+		t.Fatal(err)
+	}
+
 	// B is a one-byte edit of A. It also appears as a later image before C.
 	write(diskPath, edited)
 	write(imagePath, edited)
@@ -110,10 +127,13 @@ func TestTemplateReadsPreferCurrentImageOnlyForUneditedDefaults(t *testing.T) {
 	write(managed, "USER_MODIFIED  "+name+"\n")
 	assertReads(old, "old_version", "old_id", "new_version")
 
-	for _, suffix := range []string{"", "/download"} {
-		status, _ := storageRequest(t, app, http.MethodGet, "/api/files/templates/.default-templates-managed.sha256"+suffix, nil)
-		if status != http.StatusNotFound {
-			t.Fatalf("management file was exposed, got %d", status)
+	for _, manifest := range []string{filepath.Base(managed), filepath.Base(pending)} {
+		write(filepath.Join(disk, manifest), "USER_MODIFIED  "+name+"\n")
+		for _, suffix := range []string{"", "/download"} {
+			status, _ := storageRequest(t, app, http.MethodGet, "/api/files/templates/"+manifest+suffix, nil)
+			if status != http.StatusNotFound {
+				t.Fatalf("%s was exposed, got %d", manifest, status)
+			}
 		}
 	}
 }

@@ -227,6 +227,7 @@ fn prefer_image_template(
     }
     let row = format!("{:x}  {name}", Sha256::digest(&disk));
     let suffix = format!("  {name}");
+    let pending = managed.with_file_name(".default-templates-pending.sha256");
     if let Some(data) = read_regular_template_file(managed) {
         if let Some(line) = data.split(|byte| *byte == b'\n').find(|line| {
             line.windows(2)
@@ -234,7 +235,9 @@ fn prefer_image_template(
                 .is_some_and(|separator| &line[separator..] == suffix.as_bytes())
         }) {
             // Any recorded state takes precedence over historical hashes.
-            return line == row.as_bytes();
+            return !line.starts_with(b"USER_MODIFIED  ")
+                && (line == row.as_bytes()
+                    || template_manifest_contains(&pending, row.as_bytes()));
         }
     } else if !fs::symlink_metadata(managed)
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -242,10 +245,13 @@ fn prefer_image_template(
         return false;
     }
 
-    read_regular_template_file(legacy).is_some_and(|data| {
-        data.split(|byte| *byte == b'\n')
-            .any(|line| line == row.as_bytes())
-    })
+    template_manifest_contains(&pending, row.as_bytes())
+        || template_manifest_contains(legacy, row.as_bytes())
+}
+
+fn template_manifest_contains(path: &Path, row: &[u8]) -> bool {
+    read_regular_template_file(path)
+        .is_some_and(|data| data.split(|byte| *byte == b'\n').any(|line| line == row))
 }
 
 fn read_regular_template_file(path: &Path) -> Option<Vec<u8>> {
@@ -435,6 +441,25 @@ mod tests {
         fs::write(&managed, &row).unwrap();
         assert_eq!(first_readable(id), image);
         assert_eq!(fs::read(&disk).unwrap(), old);
+
+        // An interrupted A-to-B update is recognized before C starts.
+        let pending = managed.with_file_name(".default-templates-pending.sha256");
+        let installed = b"version: B";
+        fs::write(&disk, installed).unwrap();
+        assert_eq!(first_readable(id), disk);
+        fs::write(
+            &pending,
+            format!("{:x}  {name}\n", Sha256::digest(installed)),
+        )
+        .unwrap();
+        assert_eq!(first_readable(id), image);
+        fs::remove_file(&managed).unwrap();
+        assert_eq!(first_readable(id), image);
+        fs::write(&managed, format!("USER_MODIFIED  {name}\n")).unwrap();
+        assert_eq!(first_readable(id), disk);
+        fs::write(&managed, &row).unwrap();
+        fs::write(&disk, b"version: D").unwrap();
+        assert_eq!(first_readable(id), disk);
 
         // A was managed, B matches a subsequent image, and C must leave B in place.
         let edited = b"version: !";
