@@ -482,6 +482,15 @@ func (s *lsOverseasSymbolStore) probeTicker(ctx context.Context, profile string,
 		},
 	}
 	_, raw, err := s.client.Call(ctx, profile, "/overseas-stock/market-data", "g3104", body)
+	// Check the broker status for both listings and confirmed misses.
+	if transport, ok := raw["_ls_transport"]; ok {
+		if status := asString(asMap(transport)["http_status"]); status != "200" {
+			if err != nil {
+				return lsOverseasSymbol{}, err
+			}
+			return lsOverseasSymbol{}, fmt.Errorf("ls g3104 unexpected HTTP status %q", status)
+		}
+	}
 	if lsG3104ConfirmsSymbolAbsent(raw, err) {
 		return lsOverseasSymbol{}, errLSOverseasSymbolNotFound
 	}
@@ -491,8 +500,13 @@ func (s *lsOverseasSymbolStore) probeTicker(ctx context.Context, profile string,
 	block := asMap(raw["g3104OutBlock"])
 	// The client passes IGW40011 without an OutBlock check; it is not a
 	// documented g3104 reply, and an empty or null block names no listing.
-	if code := strings.TrimSpace(asString(raw["rsp_cd"])); code == "IGW40011" || strings.TrimSpace(asString(block["symbol"])) == "" {
+	blockSymbol, isString := block["symbol"].(string)
+	blockSymbol = strings.TrimSpace(blockSymbol)
+	if code := asString(raw["rsp_cd"]); code == "IGW40011" || !isString || blockSymbol == "" {
 		return lsOverseasSymbol{}, fmt.Errorf("ls g3104 reply without listing data (rsp_cd %s)", code)
+	}
+	if !strings.EqualFold(blockSymbol, strings.TrimSpace(symbol)) {
+		return lsOverseasSymbol{}, errors.New("ls g3104 reply with a different symbol")
 	}
 	hasExchangeHint := firstNonEmptyString(
 		asString(block["exchcd"]),
@@ -502,9 +516,6 @@ func (s *lsOverseasSymbolStore) probeTicker(ctx context.Context, profile string,
 		asString(block["exchname"]),
 	) != ""
 	row := parseLSOverseasSymbol(block)
-	if row.Symbol == "" {
-		row.Symbol = symbol
-	}
 	if row.KeySymbol == "" {
 		row.KeySymbol = exchcd + symbol
 	}
@@ -528,9 +539,6 @@ func (s *lsOverseasSymbolStore) probeTicker(ctx context.Context, profile string,
 // returns the parsed reply alongside a schema error for the missing block.
 func lsG3104ConfirmsSymbolAbsent(raw map[string]any, err error) bool {
 	if raw == nil || (err != nil && err.Error() != "ls response schema: expected g3104 OutBlock is missing") {
-		return false
-	}
-	if transport, ok := raw["_ls_transport"]; ok && asString(asMap(transport)["http_status"]) != "200" {
 		return false
 	}
 	blockValue := raw["g3104OutBlock"]

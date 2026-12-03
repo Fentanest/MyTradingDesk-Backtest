@@ -434,26 +434,31 @@ const lsG3104MissingFixture = `{"rsp_cd":"00000","rsp_msg":"[g3104] 해당종목
 
 func TestLSOverseasG3104SearchThroughCoordinator(t *testing.T) {
 	const missingWithBlock = `{"rsp_cd":"00000","rsp_msg":"[g3104] 해당종목이 없습니다.","g3104OutBlock":`
+	const listing = `{"rsp_cd":"00000","rsp_msg":"조회가 완료되었습니다.","g3104OutBlock":`
+	const netListing = listing + `{"symbol":" net ","exchname":"NYSE"}}`
 	for _, tc := range []struct {
-		name           string
-		query          string
-		exchange       string
-		payload81      string
-		upstreamStatus int
-		httpStatus     int
-		masterLoading  bool
-		masterFailed   bool
-		partial        bool
-		calls81        int32
-		wantSymbol     string
-		wantVenue      string
-		warning        string
+		name             string
+		query            string
+		exchange         string
+		payload81        string
+		upstreamStatus82 int
+		upstreamStatus   int
+		httpStatus       int
+		masterLoading    bool
+		masterFailed     bool
+		wantBadGateway   bool
+		partial          bool
+		calls81          int32
+		wantSymbol       string
+		wantVenue        string
+		warning          string
 	}{
 		{name: "both missing", calls81: 1},
 		{name: "NYSE missing", exchange: "nyse", calls81: 1},
 		{name: "null block", payload81: missingWithBlock + `null}`, calls81: 1},
 		{name: "empty block", payload81: missingWithBlock + `{}}`, calls81: 1},
-		{name: "NYSE listing", query: "NET", payload81: `{"rsp_cd":"00000","rsp_msg":"조회가 완료되었습니다.","g3104OutBlock":{"symbol":"NET","exchname":"NYSE"}}`, calls81: 1, wantSymbol: "NET", wantVenue: "NYS"},
+		{name: "NYSE listing", query: "NET", payload81: netListing, calls81: 1, wantSymbol: "NET", wantVenue: "NYS"},
+		{name: "NYSE listing with NASDAQ failure", query: "NET", upstreamStatus82: 502, payload81: netListing, calls81: 1, wantSymbol: "NET", wantVenue: "NYS"},
 		{name: "IGW40011", payload81: `{"rsp_cd":"IGW40011","rsp_msg":"[g3104] 해당종목이 없습니다."}`, partial: true, calls81: 2},
 		{name: "empty message", payload81: `{"rsp_cd":"00000","rsp_msg":""}`, partial: true, calls81: 2},
 		{name: "completed message", payload81: `{"rsp_cd":"00000","rsp_msg":"조회가 완료되었습니다."}`, partial: true, calls81: 2},
@@ -461,6 +466,9 @@ func TestLSOverseasG3104SearchThroughCoordinator(t *testing.T) {
 		{name: "00136", payload81: `{"rsp_cd":"00136","rsp_msg":"[g3104] 해당종목이 없습니다."}`, partial: true, calls81: 2},
 		{name: "99999", payload81: `{"rsp_cd":"99999","rsp_msg":"[g3104] 해당종목이 없습니다."}`, partial: true, calls81: 2},
 		{name: "upstream 201", upstreamStatus: 201, partial: true, calls81: 2},
+		{name: "listing status 201", upstreamStatus: 201, payload81: listing + `{"symbol":"ZZZZZ9","exchname":"NYSE"}}`, partial: true, calls81: 2},
+		{name: "listing mismatched symbol", payload81: listing + `{"symbol":"IBM","exchname":"NYSE"}}`, partial: true, calls81: 2},
+		{name: "listing numeric symbol", query: "42", payload81: listing + `{"symbol":42,"exchname":"NYSE"}}`, partial: true, calls81: 2},
 		{name: "upstream 500", upstreamStatus: 500, partial: true, calls81: 2},
 		{name: "upstream 502", upstreamStatus: 502, partial: true, calls81: 2},
 		{name: "coordinator HTTP error", httpStatus: 429, partial: true, calls81: 2},
@@ -468,7 +476,8 @@ func TestLSOverseasG3104SearchThroughCoordinator(t *testing.T) {
 		{name: "malformed block", payload81: missingWithBlock + `[{"symbol":"NET"}]}`, partial: true, calls81: 2},
 		{name: "listing with unconfirmed venue", payload81: missingWithBlock + `{"symbol":"ZZZZZ9","exchname":""}}`, partial: true, calls81: 1, wantSymbol: "ZZZZZ9", warning: "거래소 미확인 1건 — 티커로 검색하면 거래소를 확인합니다"},
 		{name: "master loading", masterLoading: true, partial: true, calls81: 1, warning: "ls overseas symbol master loading"},
-		{name: "master failed with listing", query: "NET", payload81: `{"rsp_cd":"00000","rsp_msg":"조회가 완료되었습니다.","g3104OutBlock":{"symbol":"NET","exchname":"NYSE"}}`, masterFailed: true, partial: true, calls81: 1, wantSymbol: "NET", wantVenue: "NYS", warning: "fixture master unavailable"},
+		{name: "master failed with empty results", masterFailed: true, wantBadGateway: true, calls81: 1},
+		{name: "master failed with listing", query: "NET", payload81: netListing, masterFailed: true, partial: true, calls81: 1, wantSymbol: "NET", wantVenue: "NYS", warning: "fixture master unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query := firstNonEmptyString(tc.query, "ZZZZZ9")
@@ -497,6 +506,9 @@ func TestLSOverseasG3104SearchThroughCoordinator(t *testing.T) {
 				payload, status := lsG3104MissingFixture, http.StatusOK
 				if exchcd == "82" {
 					calls82.Add(1)
+					if tc.upstreamStatus82 != 0 {
+						status = tc.upstreamStatus82
+					}
 				} else {
 					calls81.Add(1)
 					payload = firstNonEmptyString(tc.payload81, lsG3104MissingFixture)
@@ -565,10 +577,18 @@ func TestLSOverseasG3104SearchThroughCoordinator(t *testing.T) {
 				var result struct {
 					Partial *bool
 					Warning string
+					Message string
 					Items   []struct{ Symbol, Exchange string }
 				}
 				if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 					t.Fatal(err)
+				}
+				if tc.wantBadGateway {
+					if resp.StatusCode != http.StatusBadGateway || result.Message != "fixture master unavailable" ||
+						result.Items != nil || result.Partial != nil {
+						t.Fatalf("status=%d result=%+v, want master failure envelope (502)", resp.StatusCode, result)
+					}
+					return
 				}
 				if resp.StatusCode != http.StatusOK || (tc.partial && (result.Partial == nil || !*result.Partial)) ||
 					(!tc.partial && result.Partial != nil) || result.Warning != tc.warning {
@@ -597,6 +617,8 @@ func TestLSOverseasG3104SearchThroughCoordinator(t *testing.T) {
 			var want82 int32 = 1
 			if exchange == "nyse" {
 				want82 = 0
+			} else if tc.upstreamStatus82 != 0 {
+				want82 = 2
 			}
 			if calls82.Load() != want82 || calls81.Load() != tc.calls81 {
 				t.Fatalf("calls after two searches: 82=%d 81=%d, want %d/%d", calls82.Load(), calls81.Load(), want82, tc.calls81)
