@@ -96,12 +96,27 @@ impl UpdateExecutor for ParallelFixture {
         })
     }
 }
+fn mk2_fixture_date() -> chrono::NaiveDate {
+    use chrono::Datelike;
+    // Must stay older than the 30-day default daily update window and inside
+    // the 89-day KIS cursor window, so one page completes the range (KST days,
+    // independent of the host TZ).
+    let today_kst = Utc::now().with_timezone(&crate::util::kst_offset()).date_naive();
+    let mut d = today_kst - chrono::Duration::days(45);
+    while d.weekday().number_from_monday() > 5 {
+        d -= chrono::Duration::days(1);
+    }
+    d
+}
 fn attributed(root: &str, task: &UpdateTask) -> Vec<crate::candle_csv::Row> {
     let path = csv_path(root, &task.venue, &task.period, &task.code);
+    use chrono::Datelike;
+    let fixture_date = mk2_fixture_date();
     let ts = Utc
-        .with_ymd_and_hms(2026, 9, 4, 0, 0, 0)
+        .with_ymd_and_hms(fixture_date.year(), fixture_date.month(), fixture_date.day(), 0, 0, 0)
         .unwrap()
         .timestamp();
+    let ymd = fixture_date.format("%Y%m%d").to_string();
     let raw = format!("{{\"fixture\":\"{}\"}}", task.code);
     crate::candle_provenance::attribute_with(
         root,
@@ -111,8 +126,8 @@ fn attributed(root: &str, task: &UpdateTask) -> Vec<crate::candle_csv::Row> {
         vec![crate::candle_ingestion::ProviderProof {
             provider: "ls".into(),
             endpoint_tr: "t8451".into(),
-            request_date_start: "20260904".into(),
-            request_date_end: "20260904".into(),
+            request_date_start: ymd.clone(),
+            request_date_end: ymd.clone(),
             request_hash: hex::encode(Sha256::digest(task.code.as_bytes())),
             response_hash: hex::encode(Sha256::digest(raw.as_bytes())),
             raw_response: raw,
@@ -129,7 +144,7 @@ fn setup(root: &str, count: usize) -> (UpdateProgress, Vec<UpdateTask>) {
     let mut p = UpdateProgress {
         running: true,
         campaign_id: "mk2-campaign".into(),
-        target_date: "2026-09-04".into(),
+        target_date: mk2_fixture_date().format("%Y-%m-%d").to_string(),
         total: count,
         ..Default::default()
     };
@@ -394,7 +409,8 @@ async fn provider(
             let _guard=Active(active);
             let _ = entered.send(request);
             gate.acquire().await.unwrap().forget();
-            let rows:Vec<Value> = if q["from"].as_str() <= "20260904" && q["to"].as_str() >= "20260904" { vec![serde_json::json!({"stck_bsop_date":"20260904","stck_oprc":"100","stck_hgpr":"101","stck_lwpr":"99","stck_clpr":"100","acml_vol":"10"})] } else { vec![] };
+            let ymd = mk2_fixture_date().format("%Y%m%d").to_string();
+            let rows:Vec<Value> = if q["from"].as_str() <= ymd.as_str() && q["to"].as_str() >= ymd.as_str() { vec![serde_json::json!({"stck_bsop_date":ymd,"stck_oprc":"100","stck_hgpr":"101","stck_lwpr":"99","stck_clpr":"100","acml_vol":"10"})] } else { vec![] };
             let raw=serde_json::json!({"rt_cd":"0","output2":rows}).to_string();
             axum::Json(serde_json::json!({"request":q,"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes())}))
         }
@@ -706,13 +722,14 @@ async fn mk2_manual_recompletion_projects_counts_instead_of_double_credit() {
     let root = temp_data_root("mk2-manual-count");
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 2);
+    let settled_at = format!("{}T10:00:00Z", mk2_fixture_date().format("%Y-%m-%d"));
     settle_task(
         &mut p,
         &tasks[0],
         UpdateCoverageState::MissingRetryable,
         "ls",
         &[],
-        "2026-09-04T10:00:00Z",
+        &settled_at,
     );
     settle_task(
         &mut p,
@@ -720,7 +737,7 @@ async fn mk2_manual_recompletion_projects_counts_instead_of_double_credit() {
         UpdateCoverageState::CompleteKis,
         "ls",
         &[],
-        "2026-09-04T10:00:00Z",
+        &settled_at,
     );
     parallel_update::project(&mut p, &tasks);
     assert_eq!(p.settled_count, 2);

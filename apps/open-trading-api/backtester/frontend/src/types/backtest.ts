@@ -322,6 +322,8 @@ export interface BacktestJobStatus {
   created_at: string;
   updated_at: string;
   result_available: boolean;
+  data_warnings_count?: number;
+  membership_ledger_unavailable?: boolean;
   error?: string;
   logs?: string[];
 }

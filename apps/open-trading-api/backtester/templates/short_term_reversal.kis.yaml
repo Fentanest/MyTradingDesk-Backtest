@@ -1,14 +1,14 @@
 version: "1.0"
 
 metadata:
-  name: "단기 반전 (Short-Term Reversal)"
-  description: "주가가 단기 이동평균 대비 일정 비율 이상 하락하면 매수, 상승하면 매도"
-  author: "kis_backtest"
+  name: "단기 반전"
+  description: "주가가 5일 이동평균보다 3% 이상 낮아지면(이격도 97 이하) 매수, 이동평균 위로 올라서면(이격도 100 초과) 매도 (손절 5%)"
+  author: "기본 제공"
   tags:
-    - mean_reversion
-    - reversal
-    - short_term
-    - oversold
+    - "평균회귀"
+    - "반전"
+    - "단기"
+    - "과매도"
 
 strategy:
   id: short_term_reversal
@@ -21,38 +21,33 @@ strategy:
       max: 20
       type: int
       description: "평균 기간"
-    threshold_pct:
-      default: 3.0
-      min: 1.0
-      max: 10.0
+    buy_level:
+      default: 97
+      min: 90
+      max: 99
       type: float
-      description: "이격 임계치 %"
-    stop_loss_pct:
-      default: 5.0
-      min: 2
-      max: 15
-      type: float
-      description: "손절 %"
+      description: "매수 이격도 (이하)"
 
+  # 이격도 = 현재가 / 이동평균 × 100. 하락 폭 기준을 실제 진입 조건에 쓴다.
   indicators:
-    - id: sma
-      alias: ma
+    - id: disparity
+      alias: gap
       params:
         period: $period
 
   entry:
     logic: AND
     conditions:
-      - indicator: close
-        operator: less_than
-        compare_to: ma
+      - indicator: gap
+        operator: less_equal
+        value: $buy_level
 
   exit:
     logic: AND
     conditions:
-      - indicator: close
+      - indicator: gap
         operator: greater_than
-        compare_to: ma
+        value: 100
 
 risk:
   stop_loss:

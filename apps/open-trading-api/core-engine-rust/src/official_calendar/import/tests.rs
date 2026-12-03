@@ -188,6 +188,65 @@ fn conversion_mismatch_and_missing_bundle_isolate_dates() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Installs a new bundle whose `file_year` calendar file carries a krx row for
+/// `day`. With `scope_checked`, the krx scope of `day`'s own year is made valid
+/// at that time (added when the manifest has none), otherwise it is untouched.
+fn install_krx_row(
+    root: &Path,
+    day: &str,
+    file_year: i32,
+    scope_checked: Option<DateTime<Utc>>,
+) -> Bundle {
+    let mut state: Value = serde_json::from_slice(&fs::read(root.join(STORE).join("state.json")).unwrap()).unwrap();
+    let cur = root.join(STORE).join("bundles").join(text(&state["current"]["bundle"]));
+    let mut manifest: Value = serde_json::from_slice(&fs::read(cur.join("manifest.json")).unwrap()).unwrap();
+    let rows_of = |name: &str| -> Vec<Value> {
+        fs::read(cur.join(name)).map(|raw| serde_json::from_slice(&raw).unwrap()).unwrap_or_default()
+    };
+    let mut row = rows_of("calendar-2026.json")
+        .into_iter()
+        .find(|r| r["venue"] == "krx" && r["date"] == "20261012")
+        .unwrap();
+    row["date"] = json!(day);
+    let name = format!("calendar-{file_year}.json");
+    let mut rows = rows_of(&name);
+    rows.push(row);
+    let raw = serde_json::to_vec(&rows).unwrap();
+    let files = manifest["files"].as_array_mut().unwrap();
+    match files.iter_mut().find(|f| f["path"] == name.as_str()) {
+        Some(f) => f["sha256"] = json!(hash(&raw)),
+        None => files.push(json!({"path": name, "year": file_year, "sha256": hash(&raw)})),
+    }
+    if let Some(checked) = scope_checked {
+        let year: i32 = day[..4].parse().unwrap();
+        let scopes = manifest["scopes"].as_array_mut().unwrap();
+        if !scopes.iter().any(|s| s["venue"] == "krx" && s["year"] == year) {
+            let mut s = scopes.iter().find(|s| s["venue"] == "krx").unwrap().clone();
+            s["year"] = json!(year);
+            scopes.push(s);
+        }
+        for s in scopes.iter_mut().filter(|s| s["venue"] == "krx" && s["year"] == year) {
+            s["last_checked_at"] = json!(checked.to_rfc3339());
+        }
+    }
+    let manifest_raw = serde_json::to_vec(&manifest).unwrap();
+    let id = hash(&manifest_raw);
+    let dir = root.join(STORE).join("bundles").join(&id);
+    fs::create_dir_all(&dir).unwrap();
+    for f in arr(&manifest["files"]) {
+        let path = text(&f["path"]);
+        if path != name {
+            fs::copy(cur.join(path), dir.join(path)).unwrap();
+        }
+    }
+    fs::write(dir.join(&name), &raw).unwrap();
+    fs::write(dir.join("manifest.json"), manifest_raw).unwrap();
+    state["current"]["bundle"] = json!(id);
+    state["current"]["files"][&name] = json!(hash(&raw));
+    write(root.join(STORE).join("state.json"), &state);
+    Bundle::load(root).unwrap()
+}
+
 #[test]
 fn import_freshness_warning_expiry_and_held_cache_invalidation() {
     let (root, v, b) = fixture();
@@ -251,29 +310,9 @@ fn import_freshness_warning_expiry_and_held_cache_invalidation() {
     state["current"]["bundle"] = json!(id);
     write(root.join(STORE).join("state.json"), &state);
     // Use a future coordinate for expiration; past rows now have no deadline.
-    let mut aged_bundle = Bundle::load(&root).unwrap();
     let day = (Utc::now() + chrono::Duration::days(30)).format("%Y%m%d").to_string();
-    let mut rows: Vec<Value> = serde_json::from_slice(&fs::read(dir.join("calendar-2026.json")).unwrap()).unwrap();
-    let mut row = rows.iter().find(|r| r["venue"] == "krx" && r["date"] == "20261012").unwrap().clone();
-    row["date"] = json!(day);
-    rows.push(row);
-    let raw = serde_json::to_vec(&rows).unwrap();
-    for f in aged_bundle.manifest["files"].as_array_mut().unwrap() {
-        if f["path"] == "calendar-2026.json" { f["sha256"] = json!(hash(&raw)); }
-    }
-    let manifest_raw = serde_json::to_vec(&aged_bundle.manifest).unwrap();
-    let id = hash(&manifest_raw);
-    let new_dir = root.join(STORE).join("bundles").join(&id);
-    fs::create_dir_all(&new_dir).unwrap();
-    for f in arr(&aged_bundle.manifest["files"]) {
-        fs::copy(dir.join(text(&f["path"])),new_dir.join(text(&f["path"]))).unwrap();
-    }
-    fs::write(new_dir.join("calendar-2026.json"), &raw).unwrap();
-    fs::write(new_dir.join("manifest.json"), manifest_raw).unwrap();
-    state["current"]["bundle"] = json!(id);
-    state["current"]["files"]["calendar-2026.json"] = json!(hash(&raw));
-    write(root.join(STORE).join("state.json"), &state);
-    let aged_bundle = Bundle::load(&root).unwrap();
+    let day_year: i32 = day[..4].parse().unwrap();
+    let aged_bundle = install_krx_row(&root, &day, day_year, Some(soon));
     let (row, _) = aged_bundle.projection("kr", "krx", &day, Utc::now()).unwrap();
     let aged = aged_bundle.entry(&row, Utc::now()).unwrap();
     save(&root, &ledger(vec![aged]));
@@ -596,3 +635,36 @@ fn producer_switch_failure_retention_and_legacy_reconcile_guard() {
 
 mod f1;
 mod bootstrap;
+
+#[test]
+fn import_year_rollover_requires_next_year_scope_with_fixed_clock() {
+    use chrono::TimeZone;
+    let now = Utc.with_ymd_and_hms(2026, 12, 3, 0, 0, 0).unwrap();
+    let day = "20270102";
+    // Each case gets a fresh fixture; the download clock is pinned too so
+    // nothing depends on the wall clock.
+    let pinned = || {
+        let (root, _v, b) = fixture();
+        let state_path = root.join(STORE).join("state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        state["current"]["downloaded_at"] = json!(now.to_rfc3339());
+        write(&state_path, &state);
+        (root, b)
+    };
+    // The 2027 row sits in the 2026 file and krx-2027 has no scope: fail closed.
+    let (root, b) = pinned();
+    let held = install_krx_row(&root, day, 2026, None);
+    let err = held.projection("kr", "krx", day, now).unwrap_err().to_string();
+    assert!(err.contains("held/stale/absent"), "{err}");
+    assert!(b.projection("kr", "krx", day, now).is_err());
+    fs::remove_dir_all(root).unwrap();
+    // calendar-2027.json plus a valid krx-2027 scope admits it, then it expires.
+    let (root, _b) = pinned();
+    let ok = install_krx_row(&root, day, 2027, Some(now));
+    let (row, _) = ok.projection("kr", "krx", day, now).unwrap();
+    assert!(ok.entry(&row, now).is_ok());
+    let later = Utc.with_ymd_and_hms(2026, 12, 10, 0, 0, 5).unwrap();
+    let err = ok.projection("kr", "krx", day, later).unwrap_err().to_string();
+    assert!(err.contains("expired"), "{err}");
+    fs::remove_dir_all(root).unwrap();
+}

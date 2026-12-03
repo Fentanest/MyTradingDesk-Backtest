@@ -1214,13 +1214,15 @@ export default function BacktestPage() {
     : error
       ? "오류 보기"
       : "결과 없음";
+  const isLowConfidence = Boolean(
+    result?.data_warnings?.length ||
+      result?.membership_evidence?.some(evidence => evidence.status === "ledger_unavailable"),
+  );
   const runStatusCopy = isRunning
     ? `${jobStatusMessage} · ${jobProgress}%`
     : result
       ? `마지막 실행 완료 · ${result.provider_gaps?.determinate ? `증권사 데이터 오류 미처리 빈칸 ${result.provider_gaps.unhandled_count}개 · 제외 확정 ${result.provider_gaps.approved_excluded_count}개` : "증권사 데이터 오류 빈칸 과거 미측정"} · 수익률 ${formatPercent(result.net_profit_percent)} · ${strategyText(result.strategy_name)}${
-          result.data_warnings && result.data_warnings.length > 0
-            ? " · ⚠ 신뢰 불가"
-            : ""
+          isLowConfidence ? " · ⚠ 신뢰 낮음" : ""
         }`
       : error
         ? `마지막 실행 오류: ${error}`
@@ -1822,6 +1824,9 @@ export default function BacktestPage() {
               >
                 <div className="ds-row ds-backtest-wrap ds-data-lg">
                   <span className="ds-prose-title">{strategyText(result.strategy_name)}</span>
+                  {isLowConfidence && (
+                    <span className="ds-badge ds-badge--down" data-testid="backtest-result-low-confidence">⚠ 신뢰 낮음</span>
+                  )}
                   <span className="ds-caption">실행 번호 {result.run_id}</span>
                   {restoredWithoutInputs && <p className="ds-caption">이전 결과: 기록된 전략·기간·비용만 복원했습니다. 미기록 세부 입력은 실행 전 확인하세요.</p>}
                   <span>
@@ -1846,6 +1851,22 @@ export default function BacktestPage() {
 
                 </div>
               </div>
+
+              {isLowConfidence ? (
+                <div className="ds-backtest-alert ds-backtest-alert--danger ds-stack">
+                  <div className="ds-prose-sm">
+                    <strong>
+                      신뢰 낮음 — 데이터 문제로 이 결과의 수익률을 그대로 신뢰할 수 없습니다.
+                    </strong>
+                  </div>
+                  <ul className="ds-backtest-list ds-data-md">
+                    {result.data_warnings && result.data_warnings.map((warning) => (
+                      <li key={warning}>{warning}</li>
+                    ))}
+                    {!result.data_warnings?.length && <li>구성 이력 읽기 실패</li>}
+                  </ul>
+                </div>
+              ) : null}
 
               {<div className="ds-card ds-stack" data-testid="backtest-report-panel">
                 <div className="ds-card-head">
@@ -1901,23 +1922,6 @@ export default function BacktestPage() {
                     {g.symbol} {g.period} {g.bucket} {g.warmup ? "워밍업" : ""} · 오류 관리 </a>)}
                 </> : <p>{providerGapMessages()[0]}</p>}
               </div>
-
-              {/* 데이터 품질 경고 — 감자·재상장 점프가 구간에 있으면 이 결과의
-                  수익률은 신뢰 불가다. 숫자를 숨기거나 고치지 않고 라벨만 단다. */}
-              {result.data_warnings && result.data_warnings.length > 0 ? (
-                <div className="ds-backtest-alert ds-backtest-alert--danger">
-                  <div className="ds-prose-sm">
-                    <strong>
-                      가격 급변 등 데이터 문제가 발견되어 이 결과의 수익률을 신뢰할 수 없습니다.
-                    </strong>
-                  </div>
-                  <ul className="ds-backtest-list ds-data-md">
-                    {result.data_warnings.map((warning) => (
-                      <li key={warning}>{warning}</li>
-                    ))}
-                  </ul>
-                </div>
-              ) : null}
 
               {result.preroll_diagnostics?.some(item => item.shortfall_bars > 0) && (
                 <section aria-label="준비 자료 부족" className="ds-card ds-stack">

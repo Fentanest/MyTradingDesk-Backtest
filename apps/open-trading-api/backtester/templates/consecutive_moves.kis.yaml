@@ -1,13 +1,12 @@
 version: "1.0"
 
 metadata:
-  name: "연속 상승/하락 (Consecutive Moves)"
-  description: "N일 연속 상승하면 매수, N일 연속 하락하면 매도하는 모멘텀 전략"
-  author: "kis_backtest"
+  name: "연속 상승/하락"
+  description: "5일 연속 상승하면 매수, 5일 연속 하락하면 매도하는 모멘텀 전략 (손절 5%)"
+  author: "기본 제공"
   tags:
-    - momentum
-    - consecutive
-    - streak
+    - "모멘텀"
+    - "연속"
 
 strategy:
   id: consecutive_moves
@@ -26,32 +25,31 @@ strategy:
       max: 10
       type: int
       description: "연속 하락일"
-    stop_loss_pct:
-      default: 5.0
-      min: 1
-      max: 15
-      type: float
-      description: "손절 %"
 
+  # 연속 상승·하락 일수 지표로 N일 기준을 실제 조건에 쓴다(전일 대비 1일 변화가 아니다).
   indicators:
-    - id: roc
-      alias: daily_change
+    - id: consecutive
+      alias: up_streak
       params:
-        period: 1
+        direction: up
+    - id: consecutive
+      alias: down_streak
+      params:
+        direction: down
 
   entry:
     logic: AND
     conditions:
-      - indicator: daily_change
-        operator: greater_than
-        value: 0
+      - indicator: up_streak
+        operator: greater_equal
+        value: $up_days
 
   exit:
     logic: AND
     conditions:
-      - indicator: daily_change
-        operator: less_than
-        value: 0
+      - indicator: down_streak
+        operator: greater_equal
+        value: $down_days
 
 risk:
   stop_loss:
