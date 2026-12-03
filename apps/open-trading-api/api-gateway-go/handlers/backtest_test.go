@@ -123,20 +123,22 @@ func TestRegisterBacktestRunRoutesStageStrategyToRust(t *testing.T) {
 	}
 }
 
-func TestRegisterBacktestRunRoutesUSMarketToRust(t *testing.T) {
+func TestRegisterBacktestRunRoutesUSMinuteOrderWindowToLEAN(t *testing.T) {
 	t.Parallel()
 
 	rustServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/backtest/run" {
-			t.Fatalf("unexpected rust path: %s", r.URL.Path)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"success":true,"job_id":"bt-us","status":"pending"}`))
+		t.Errorf("supported US minute request reached Rust: %s", r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer rustServer.Close()
 
 	leanServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatalf("US backtest must not reach LEAN (path %s)", r.URL.Path)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.URL.Path != "/api/backtest/run" || !bytes.Contains(body, []byte(`"session":"premarket"`)) {
+			t.Errorf("LEAN received path %s, body %s, error %v", r.URL.Path, body, err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"job_id":"lean-us","status":"pending"}`))
 	}))
 	defer leanServer.Close()
 
@@ -157,8 +159,8 @@ func TestRegisterBacktestRunRoutesUSMarketToRust(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	if !bytes.Contains(body, []byte(`"job_id":"bt-us"`)) {
-		t.Fatalf("expected rust response, got %s", string(body))
+	if !bytes.Contains(body, []byte(`"job_id":"lean-us"`)) {
+		t.Fatalf("expected LEAN response, got %s", string(body))
 	}
 }
 
@@ -184,6 +186,13 @@ func TestBacktestRuntimeSelectionUsesSharedCapabilities(t *testing.T) {
 		{`{"market":"us","session":"regular","interval":"1d"}`, false},
 		{`{"market":"us","session":"regular","interval":"daily"}`, false},
 		{`{"market":"us","session":"regular","interval":"15m"}`, false},
+		{`{"market":"us","session":"premarket","interval":"60m"}`, false},
+		{`{"market":"us","session":"after","interval":"120m"}`, false},
+		{`{"market":"us","session":"daytime","interval":"240m"}`, false},
+		{`{"market":"us","interval":"intraday"}`, false},
+		{`{"market":"us","session":"all_extended","interval":"15m"}`, true},
+		{`{"market":"us","session":"closed","interval":"15m"}`, true},
+		{`{"market":"us","session":"after","interval":"1mo"}`, true},
 		{`{"market":"us","session":"regular","interval":"1w"}`, false},
 		{`{"market":"us","session":"regular","venue":"us","interval":"1d"}`, false},
 		{`{"market":"us","session":"regular","venue":"krx","interval":"1d"}`, false},

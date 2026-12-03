@@ -760,7 +760,7 @@ fn w4_intraday_forming_peer_uses_stored_clock_and_missing_only_warns() {
 
 
 #[test]
-fn w4c_forming_uses_the_selected_native_or_aggregated_closed_grid() {
+fn w4c_forming_uses_native_phase_or_lower_rows_without_closed_fallback() {
     for day in ["2024-03-06","2024-07-01"] { // EST, EDT
         for minutes in [60,120] {
             for native in [true,false] {
@@ -783,10 +783,14 @@ fn w4c_forming_uses_the_selected_native_or_aggregated_closed_grid() {
                 let data = build_graph_series(&crate::historical_reader::HistoricalCandleCache::new(),f.root(),&req,&p,&HashMap::new()).unwrap();
                 let key = RuntimeSeriesRef::new("self",format!("{minutes}m"));
                 let context = &data.context_by_symbol["AAPL"];
-                let formed = &context.forming[&key][1];
+                let formed = context.forming[&key].iter().find(|bar| bar.ts == checkpoint).unwrap();
                 assert_eq!((formed.open,formed.high,formed.low,formed.close,formed.volume),if native {(10.,15.,9.,14.,5.)} else {(11.,15.,10.,14.,3.)},"{day} {minutes} native={native}");
                 let closed = &context.series[&key];
-                assert!(closed.iter().any(|row|row.ts==if native {start+width} else {start.div_euclid(width)*width+width}));
+                if native {
+                    assert!(closed.iter().any(|row| row.ts == start + width));
+                } else {
+                    assert!(closed.is_empty());
+                }
                 assert_eq!(formed.ts,checkpoint);
             }
         }

@@ -111,10 +111,9 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
             if timeframe.endswith('m') and target not in INDEX_MARKETS and getattr(store, 'has_equity_period', lambda *args: False)(market, source, timeframe):
                 try:
                     native_labels = await store.native_minute_labels(market, source, timeframe)
-                    from .equity_data import minute_session_window
-                    window = minute_session_window(market)
-                    if window:
-                        native_labels = [at for at in native_labels if window['open_min'] <= datetime.fromtimestamp(at,clock).hour * 60 + datetime.fromtimestamp(at,clock).minute < window['close_min']]
+                    if market == 'us':
+                        from .equity_data import us_backtest_minute_start
+                        native_labels = [at for at in native_labels if us_backtest_minute_start(datetime.fromtimestamp(at, clock))]
                 except (RuntimeError, ValueError) as error:
                     if not missing_series_input(error):
                         raise

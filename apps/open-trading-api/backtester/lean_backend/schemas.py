@@ -55,7 +55,8 @@ class BacktestRunRequest(BaseModel):
     interval: str = "1d"
     # Execution capabilities validate the selected data axis before job creation.
     market: str = "kr"
-    session: str = "J"
+    # The existing wire field carries the US order window for minute runs.
+    session: str | None = None
     venue: str = "krx"
     initial_capital: float = 100_000_000
     # 비용: 생략(None) = 공식 기본표(lean_backend/backtest_cost_defaults.json),
@@ -72,6 +73,14 @@ class BacktestRunRequest(BaseModel):
     # 필드는 하위 호환으로 받되 값은 무시하고 항상 실전으로 취급한다.
     mode: str = "prod"
     access_token: str | None = None
+
+    @property
+    def uses_chronological_minutes(self) -> bool:
+        return self.market == "us" and INTERVAL_ALIASES.get(self.interval, self.interval).endswith("m")
+
+    @property
+    def order_window(self) -> str | None:
+        return self.session if self.uses_chronological_minutes else None
 
     @field_validator("symbols")
     @classmethod
@@ -127,6 +136,8 @@ class BacktestRunRequest(BaseModel):
         # Keep it as an input alias; jobs and results use the executed US axis.
         if self.market == "us" and self.venue == "krx":
             self.venue = "us"
+        if self.market == "kr" and self.session is None:
+            self.session = "J"
         if not self.strategy_id.strip() and not self.yaml_content.strip():
             raise ValueError("전략을 선택하거나 전략 파일을 올려 주세요.")
         if date.fromisoformat(self.end_date) < date.fromisoformat(self.start_date):

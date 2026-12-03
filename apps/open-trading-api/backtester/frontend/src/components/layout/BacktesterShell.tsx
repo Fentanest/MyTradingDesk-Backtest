@@ -15,7 +15,7 @@ import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
 const NAV_ITEMS = [
   { href: "/backtest", label: "백테스트", icon: Play },
   { href: "/strategies", label: "전략 편집기", icon: LayoutGrid },
-  { href: "/collection-targets", label: "수집 대상", icon: Database },
+  { href: "/collection-targets", label: "봉 수집 설정", icon: Database },
   { href: "/markets/candle-store", label: "수집 현황", icon: Database },
   { href: "/markets/candle-reimport", label: "이력 다시 적재", icon: Database },
   { href: "/provider-bad-rows", label: "잘못된 봉 처리", icon: Database },
@@ -91,7 +91,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
             <LayoutGrid className="ds-icon ds-icon--md ds-primary-icon" />
             <strong>MTD Backtest</strong>
           </div>
-          <span className="ds-topbar-title">{strategiesPage ? "전략 편집기" : reimportPage ? "이력 다시 적재" : badRowsPage ? "잘못된 봉 처리" : targetsPage ? "수집 대상" : candlePage ? "수집 현황" : "백테스트 워크벤치"}</span>
+          <span className="ds-topbar-title">{strategiesPage ? "전략 편집기" : reimportPage ? "이력 다시 적재" : badRowsPage ? "잘못된 봉 처리" : targetsPage ? "봉 수집 설정" : candlePage ? "수집 현황" : "백테스트 워크벤치"}</span>
           <span className="ds-badge ds-badge--muted">{targetsPage || candlePage || badRowsPage || reimportPage ? "캔들 데이터" : "백테스트"}</span>
           <div className="ds-topbar-spacer" />
           <a href={wtsUrl} className="ds-btn ds-btn--secondary ds-btn--sm">WTS로 돌아가기</a>

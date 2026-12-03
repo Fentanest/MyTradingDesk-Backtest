@@ -266,10 +266,11 @@ async def test_w4_intraday_forming_preparation_without_upper(market,monkeypatch,
 @pytest.mark.asyncio
 @pytest.mark.parametrize('day', [date(2024,3,6),date(2024,7,1)])
 @pytest.mark.parametrize('minutes,native', [(60,True),(120,True),(60,False)])
-async def test_w4c_native_and_aggregated_closed_grid_matches_forming(tmp_path,day,minutes,native):
+async def test_w4c_forming_uses_native_phase_or_lower_rows_without_closed_fallback(tmp_path,day,minutes,native):
     from datetime import timedelta
     from zoneinfo import ZoneInfo
 
+    from lean_backend.service import LeanBacktestError
     from test_lean_krus_projection import service_for, store_rows
     zone=ZoneInfo('America/New_York')
     start=datetime.combine(day,datetime.min.time(),zone).replace(hour=9,minute=30)
@@ -281,9 +282,11 @@ async def test_w4c_native_and_aggregated_closed_grid_matches_forming(tmp_path,da
     if native:
         prior=start-timedelta(days=1 if day.month==3 else 3)
         store_rows(root,'us',f'{minutes}m','AAPL',[int(prior.timestamp()),stamps[0],stamps[0]+minutes*60])
-    closed=await service._load_equity_intraday('AAPL',day,day,f'{minutes}m','us')
-    expected_start=start if native else start.replace(minute=0)
-    assert closed[0].time==(expected_start+timedelta(minutes=minutes)).replace(tzinfo=None)
+        closed=await service._load_equity_intraday('AAPL',day,day,f'{minutes}m','us')
+        assert closed[0].time==(start+timedelta(minutes=minutes)).replace(tzinfo=None)
+    else:
+        with pytest.raises(LeanBacktestError, match=f'native minute backing required: {minutes}m'):
+            await service._load_equity_intraday('AAPL',day,day,f'{minutes}m','us')
     primary=await service._load_equity_intraday('AAPL',day,day,'1m','us')
     work=service._prepare_workspace('w4c-grid')
     target=work.data_dir/'equity/usa/minute/aapl.csv';target.parent.mkdir(parents=True,exist_ok=True)

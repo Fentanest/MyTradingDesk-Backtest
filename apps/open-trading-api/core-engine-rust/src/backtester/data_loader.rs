@@ -62,8 +62,7 @@ struct HistoricalSeriesSpec<'a> {
 /// W/M/Y use calculation instants; raw date labels remain the daily view.
 struct EquityStoreInputs {
     label: crate::minute_backing::MinuteLabel,
-    grid_exact: fn(u32) -> bool,
-    direct_present: fn(&str, &str, &str, &str) -> bool,
+    allow_1m_fallback: bool,
     read_period: fn(&ProvenHistoricalLoader, &str, &crate::historical_reader::HistoricalKey, &HistoricalSeriesSpec<'_>) -> Result<Vec<Candle>, String>,
     backing_error: fn(&HistoricalSeriesSpec<'_>) -> String,
 }
@@ -74,8 +73,7 @@ fn equity_store_inputs(market: &str) -> Result<EquityStoreInputs, String> {
         "krx" | "nxt" | "unified" => {},
         "us" => return Ok(EquityStoreInputs {
             label: MinuteLabel::Start,
-            grid_exact: crate::us_candle_store::minute_aggregation_grid_exact,
-            direct_present: |root, _, symbol, period| crate::us_candle_store::coverage(root, period, symbol).is_some(),
+            allow_1m_fallback: false,
             read_period: |_, root, key, spec| Ok(crate::us_candle_store::read_range(root, &key.timeframe, &key.symbol, spec.from_ts, spec.to_ts)),
             backing_error: |spec| format!("historical_data_unavailable: no US backing period for {}/{}", spec.symbol, spec.timeframe),
         }),
@@ -83,14 +81,7 @@ fn equity_store_inputs(market: &str) -> Result<EquityStoreInputs, String> {
     }
     Ok(EquityStoreInputs {
         label: MinuteLabel::End,
-        grid_exact: |_| true,
-        direct_present: |root, market, symbol, period| {
-            crate::historical_reader::HistoricalKey {
-                asset: crate::historical_reader::AssetClass::EquityKr,
-                market: market.into(), symbol: symbol.into(), timeframe: period.into(),
-            }.store_path(root).ok().and_then(|path| std::fs::metadata(path).ok())
-                .is_some_and(|metadata| metadata.len() > 0)
-        },
+        allow_1m_fallback: true,
         read_period: |loader, root, key, _spec| loader.domestic_raw(root, key),
         backing_error: |spec| format!("historical_data_unavailable: unsupported timeframe {}", spec.timeframe),
     })
@@ -192,7 +183,7 @@ impl ProvenHistoricalLoader {
     ) -> Result<(Vec<Candle>, PrerollDiagnostic, Option<i64>), String> {
         let coordinate = Coordinate {
             market: market.into(), symbol: symbol.into(), timeframe: timeframe.into(),
-            session: if market == "us" && crate::candle_store::minute_ncnt(timeframe).is_none() {
+            session: if market == "us" {
                 "regular".into()
             } else if market == "krx" { "J".into() } else { self.request.session_label() },
             target: target.into(),
@@ -255,16 +246,18 @@ impl ProvenHistoricalLoader {
     ) -> Result<Vec<Candle>, String> {
         let market=if self.request.is_us(){"us".into()}else{self.request.venue_label()};
         let inputs=equity_store_inputs(&market)?;
-        let mut key=crate::historical_reader::HistoricalKey{
-            asset:if self.request.is_us(){crate::historical_reader::AssetClass::EquityUs}else{crate::historical_reader::AssetClass::EquityKr},
-            market,symbol:if self.request.is_us(){symbol.to_ascii_uppercase()}else{symbol.into()},
-            timeframe:crate::historical_reader::normalize_timeframe(timeframe)};
-        let native=crate::historical_reader::read_optional(root,key.clone(),false).map_err(|e|e.to_string())?;
-        let Some(period)=crate::store_timeframe::backing_period(timeframe,inputs.grid_exact,|_|native.is_some()) else{return Ok(vec![])};
-        if period!=key.timeframe {
-            key.timeframe=period;
-            if crate::historical_reader::read_optional(root,key,false).map_err(|e|e.to_string())?.is_none(){return Ok(vec![]);}
-        } else if native.is_none(){return Ok(vec![]);}
+        let Some(period) = crate::store_timeframe::backtest_backing_period(timeframe, inputs.allow_1m_fallback) else {
+            return Ok(vec![]);
+        };
+        let key = crate::historical_reader::HistoricalKey {
+            asset: if self.request.is_us() { crate::historical_reader::AssetClass::EquityUs } else { crate::historical_reader::AssetClass::EquityKr },
+            market,
+            symbol: if self.request.is_us() { symbol.to_ascii_uppercase() } else { symbol.into() },
+            timeframe: period,
+        };
+        if crate::historical_reader::read_optional(root, key, false).map_err(|e| e.to_string())?.is_none() {
+            return Ok(vec![]);
+        }
         self.equity(root,symbol,timeframe,None,None)
     }
 
@@ -279,7 +272,7 @@ impl ProvenHistoricalLoader {
         let key = crate::historical_reader::HistoricalKey {asset:spec.asset,market:market.clone(),symbol:symbol.to_ascii_uppercase(),timeframe:timeframe.into()};
         if crate::historical_reader::read_optional(root,key.clone(),false).map_err(|e|e.to_string())?.is_none(){return Ok(vec![]);}
         let (rows,_) = self.load(root,key.clone(),format!("backtest:native-labels:{timeframe}"),|| (inputs.read_period)(self,root,&key,&spec))?;
-        Ok(filter_request_session(rows,&self.request,CandleInterval::Minute(1)).iter().map(|row|row.ts).collect())
+        Ok(filter_backtest_minutes(rows,&self.request,CandleInterval::Minute(1)).iter().map(|row|row.ts).collect())
     }
 
     fn load_historical_series(
@@ -306,10 +299,8 @@ impl ProvenHistoricalLoader {
             ..spec
         };
         let inputs = equity_store_inputs(spec.market)?;
-        let period = crate::store_timeframe::backing_period(
-            spec.timeframe, inputs.grid_exact,
-            |period| (inputs.direct_present)(data_root, spec.market, spec.symbol, period),
-        ).ok_or_else(|| (inputs.backing_error)(&spec))?;
+        let period = crate::store_timeframe::backtest_backing_period(spec.timeframe, inputs.allow_1m_fallback)
+            .ok_or_else(|| (inputs.backing_error)(&spec))?;
         let key = crate::historical_reader::HistoricalKey {
             asset: spec.asset, market: spec.market.into(), symbol: spec.symbol.into(), timeframe: period.clone(),
         };
@@ -328,15 +319,20 @@ impl ProvenHistoricalLoader {
                 let mut base: Vec<_> = crate::candle_csv::read(&path).map_err(|e| e.to_string())?
                     .into_iter().map(|row| row.candle).collect();
                 base.retain(|c| spec.from_ts.is_none_or(|ts| c.ts >= ts) && spec.to_ts.is_none_or(|ts| c.ts <= ts));
-                let base = filter_request_session(base,&self.request,CandleInterval::Minute(1));
                 crate::minute_backing::aggregate_minutes(&base, minutes, inputs.label)
             } else {
                 let rows = (inputs.read_period)(self, data_root, &key, &spec)?;
                 if crate::candle_store::minute_ncnt(spec.timeframe).is_some() {
-                    filter_request_session(rows,&self.request,CandleInterval::Minute(1))
+                    filter_backtest_minutes(rows,&self.request,CandleInterval::Minute(1))
                 } else { rows }
             };
             Ok(candles)
+        }).map_err(|error| {
+            if spec.market == "us" && crate::candle_store::minute_ncnt(spec.timeframe).is_some() {
+                format!("historical_data_unavailable: direct {period} input for {}: {error}", spec.symbol)
+            } else {
+                error
+            }
         })?;
         Ok((raw, period, generation))
     }
@@ -425,8 +421,7 @@ pub(crate) async fn load_candle_map_with_requirements(
         axis_label,
         candle_interval.cache_label()
     );
-    // 백테스트 base는 LS가 적재한 영속 candle store와 기존 parquet cache만
-    // 소비한다. 미적재 종목을 요청 중 KIS REST로 즉시 보강하지 않는다.
+    // 미장 분봉은 직접 적재된 원천만 소비한다. 기존 parquet 조회는 그 밖의 경로에 한한다.
     let store_tf = match candle_interval {
         CandleInterval::Daily => "1d".to_string(),
         CandleInterval::Weekly => "1w".to_string(),
@@ -444,6 +439,9 @@ pub(crate) async fn load_candle_map_with_requirements(
             summary.cache_hits += 1;
             summary.candles_by_symbol.insert(symbol.clone(), stored);
             continue;
+        }
+        if req.is_us() && candle_interval.is_intraday() {
+            anyhow::bail!("historical_data_unavailable: {symbol} {store_tf} has no closed direct bars in the requested window");
         }
         let cache_path = cache_file_path(
             data_root,
@@ -476,7 +474,6 @@ pub(crate) async fn load_candle_map_with_requirements(
         } else {
             summary.cache_hits += 1;
         }
-        let candles = filter_request_session(candles, req, candle_interval);
         let market = if req.is_us() {"us".to_string()} else {req.venue_label()};
         let (candles, diagnostic, _) = proven.select_rows(candles, &market, symbol, &store_tf, "self", required)
             .map_err(anyhow::Error::msg)?;
@@ -798,7 +795,7 @@ fn request_bound_ts(req: &RunRequest, end: bool) -> Result<i64> {
     Ok(naive.and_utc().timestamp())
 }
 
-pub(crate) fn filter_request_session(
+pub(crate) fn filter_backtest_minutes(
     candles: Vec<Candle>,
     req: &RunRequest,
     interval: CandleInterval,
@@ -806,10 +803,18 @@ pub(crate) fn filter_request_session(
     if !req.is_us() || !interval.is_intraday() {
         return candles;
     }
-    let selected = req.session_label();
+    use crate::us_session::{local_naive_from_epoch, DAYTIME, WINDOWS};
+    use chrono::Timelike;
+
     candles
         .into_iter()
-        .filter(|candle| crate::us_session::at(candle.ts).code == selected)
+        .filter(|candle| {
+            let start = local_naive_from_epoch(candle.ts);
+            let minute = (start.hour() * 60 + start.minute()) as i32;
+            !WINDOWS.iter().any(|window| {
+                window.code == DAYTIME && (window.start_min..window.end_min).contains(&minute)
+            })
+        })
         .collect()
 }
 
@@ -851,7 +856,7 @@ mod tests {
             let tf = case["timeframe"].as_str().unwrap();
             let market = case["market"].as_str().unwrap();
             let (symbol, session) = if market == "us" { ("AAPL", "regular") } else { ("005930", "J") };
-            let store_period = if tf == "15m" { "1m".into() } else {
+            let store_period = if market != "us" && tf == "15m" { "1m".into() } else {
                 crate::historical_reader::normalize_timeframe(tf)
             };
             let root = PrerollFixture::new();
@@ -962,9 +967,13 @@ mod tests {
                 interval: "3m".into(), initial_capital: 10000.,
                 krx_instruments: crate::backtester::krx_tick::fixture_instruments(), ..Default::default() };
             let ts = chrono::DateTime::parse_from_rfc3339(start).unwrap().timestamp();
-            let path = root.join(format!("candle-store/{venue}/1m/{symbol}.csv"));
+            let period = if market == "us" { "3m" } else { "1m" };
+            let path = root.join(format!("candle-store/{venue}/{period}/{symbol}.csv"));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let mut rows = vec![Candle::new(ts, 10., 12., 9., 11., 2.), Candle::new(ts + 120, 11., 15., 10., 14., 3.)];
+            if market == "us" {
+                rows = vec![Candle::new(ts, 10., 15., 9., 14., 5.)];
+            }
             let write = |rows: &[Candle]| std::fs::write(&path, rows.iter().map(|c| crate::candle_csv::Row::legacy(*c).encode()).collect::<String>()).unwrap();
             write(&rows);
             let data_root = root.to_str().unwrap();
@@ -975,7 +984,8 @@ mod tests {
             let result = super::super::run(&req, &loaded.candles_by_symbol, Some(&condition), None, None, None).unwrap();
             assert_eq!(result.trades.iter().filter(|t| t.direction == "Buy").count(), 1);
             assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
-            rows[1].high = 18.; rows[1].close = 17.;
+            let last = rows.last_mut().unwrap();
+            last.high = 18.; last.close = 17.;
             write(&rows);
             let reloaded = load_candle_map(data_root, &req).await.unwrap();
             assert_eq!(reloaded.candles_by_symbol[symbol][0].close, 17.);
@@ -993,6 +1003,14 @@ mod tests {
             let path=root.join(format!("candle-store/{venue}/1m/{symbol}.csv"));std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let rows=[Candle::new(ts,10.,12.,9.,11.,2.),Candle::new(ts+120,11.,15.,10.,14.,3.),Candle::new(ts+180,20.,21.,19.,20.,4.)];
             std::fs::write(&path,rows.iter().map(|c|crate::candle_csv::Row::legacy(*c).encode()).collect::<String>()).unwrap();
+            if market == "us" {
+                let direct = root.join("candle-store/us/3m/AAPL.csv");
+                std::fs::create_dir_all(direct.parent().unwrap()).unwrap();
+                std::fs::write(direct, [
+                    Candle::new(ts, 10., 15., 9., 14., 5.),
+                    rows[2],
+                ].into_iter().map(|c| crate::candle_csv::Row::legacy(c).encode()).collect::<String>()).unwrap();
+            }
             let mut loader=ProvenHistoricalLoader::capture(root.to_str().unwrap(),&req).unwrap();
             let bucket=if market=="us" {ts} else {ts+120};
             loader.as_of=chrono::DateTime::from_timestamp(bucket+if market=="us" {240} else {60},0).unwrap();
@@ -1004,18 +1022,62 @@ mod tests {
     }
 
     #[test]
-    fn closed_first_partial_bucket_contains_only_the_selected_session_values() {
-        let root=std::env::temp_dir().join(format!("f2-session-{}",crate::candle_wal::tx_id()));
-        let start=crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20240701","090000");
-        let input=[Candle::new(start+900,777.,778.,776.,777.,1.),Candle::new(start+1800,10.,12.,9.,11.,2.)];
-        let file=root.join("candle-store/us/1m/AAPL.csv");std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file,input.iter().map(|row|crate::candle_csv::Row::legacy(*row).encode()).collect::<String>()).unwrap();
-        for (session,expected) in [("regular",Candle::new(start,10.,12.,9.,11.,2.)),("premarket",Candle::new(start,777.,778.,776.,777.,1.))] {
-            let req=RunRequest {market:"us".into(),session:Some(session.into()),symbols:vec!["AAPL".into()],interval:"60m".into(),start_date:"2024-07-01".into(),end_date:"2024-07-01".into(),..Default::default()};
-            let loader=ProvenHistoricalLoader::capture(root.to_str().unwrap(),&req).unwrap();
-            assert_eq!(loader.equity(root.to_str().unwrap(),"AAPL","60m",None,None).unwrap(),vec![expected]);
+    fn chronological_us_minutes_match_shared_fixture_and_keep_order_windows() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/us-minute-chronological-parity-v1.json"
+        )).unwrap();
+        let parse = |value: &serde_json::Value| {
+            chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap()).unwrap()
+        };
+        for case in fixture["equity_cases"].as_array().unwrap() {
+            let root = PrerollFixture::new();
+            let timeframe = format!("{}m", case["minutes"].as_u64().unwrap());
+            let path = root.path().join(format!("candle-store/us/{timeframe}/AAPL.csv"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let rows = case["rows"].as_array().unwrap();
+            let input: String = rows.iter().map(|row| {
+                let values: [f64; 5] = serde_json::from_value(row["ohlcv"].clone()).unwrap();
+                let [o, h, l, c, v] = values;
+                crate::candle_csv::Row::legacy(Candle::new(parse(&row["start_et"]).timestamp(), o, h, l, c, v)).encode()
+            }).collect();
+            std::fs::write(path, input).unwrap();
+            for order_window in fixture["order_windows"].as_array().unwrap() {
+                let req = RunRequest {
+                    market: "us".into(), symbols: vec!["AAPL".into()],
+                    interval: timeframe.clone(), session: order_window.as_str().map(str::to_string),
+                    start_date: "2024-03-09".into(), end_date: "2024-11-03".into(),
+                    initial_capital: 10_000., ..Default::default()
+                };
+                let data_root = root.path().to_str().unwrap();
+                let mut loader = ProvenHistoricalLoader::capture(data_root, &req).unwrap();
+                loader.as_of = parse(&case["as_of_et"]).to_utc();
+                let (bars, _) = loader.prepared_equity(data_root, "AAPL", &timeframe, "self", 0).unwrap();
+                let expected: Vec<_> = rows.iter().filter(|row| row["include"] == true).collect();
+                assert_eq!(bars.len(), expected.len(), "{}", case["id"]);
+                let mut bytes = Vec::new();
+                for (bar, row) in bars.iter().zip(expected) {
+                    let visible = bar_available_at(&req, bar.ts).unwrap();
+                    assert_eq!(bar.ts, parse(&row["start_et"]).timestamp());
+                    assert_eq!(visible, parse(&row["visible_et"]).timestamp());
+                    bytes.extend(bar.ts.to_le_bytes());
+                    bytes.extend(visible.to_le_bytes());
+                    for value in [bar.open, bar.high, bar.low, bar.close, bar.volume] {
+                        bytes.extend(value.to_le_bytes());
+                    }
+                }
+                let digest = crate::candle_csv::sha(&bytes);
+                assert_eq!(digest, case["expected_sha256"].as_str().unwrap(), "{}", case["id"]);
+                let result = super::super::run(
+                    &req, &HashMap::from([("AAPL".into(), bars)]), None, None, None, None,
+                ).unwrap();
+                let assumptions = serde_json::to_value(result.assumptions).unwrap();
+                assert_eq!(assumptions["input_minute_mode"], "chronological_pre_reg_after");
+                assert_eq!(assumptions["input_contract_version"], 2);
+                assert_eq!(&assumptions["order_window"], order_window);
+                assert_eq!(assumptions["session"], order_window.as_str().unwrap_or("regular"));
+                println!("{} {digest}", case["id"]);
+            }
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -1100,46 +1162,40 @@ mod tests {
     }
 
     #[test]
-    fn uncover_minute_backing_prefers_native_preserves_sparse_values_and_refuses_duplicates() {
+    fn backtest_minute_backing_requires_us_direct_and_ignores_domestic_legacy_native() {
         use crate::candle_csv::Row;
-        for (market, venue, symbol, offset, label) in [
-            ("kr", "krx", "005930", 60, crate::minute_backing::MinuteLabel::End),
-            ("us", "us", "AAPL", 15*3600, crate::minute_backing::MinuteLabel::Start),
+        for (market, venue, symbol) in [
+            ("kr", "krx", "005930"), ("kr", "nxt", "005930"), ("kr", "unified", "005930"),
+            ("us", "us", "AAPL"),
         ] {
-            for scenario in ["native", "sparse", "duplicate"] {
-                let root = std::env::temp_dir().join(format!("uncover-minute-{scenario}-{}", crate::candle_wal::tx_id()));
-                let _owner = crate::series_ledger_store::test_owner(&root);
-                let first = Candle::new(daily_ts("2025-01-02") + offset, 100., 103., 99., 102., 7.);
-                let last = Candle::new(first.ts+120, 102., 108., 101., 107., 11.);
-                let path = root.join(format!("candle-store/{venue}/1m/{symbol}.csv"));
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                let body = Row::legacy(first).encode()
-                    + &if scenario == "duplicate" { Row::legacy(first).encode() } else { String::new() }
-                    + &Row::legacy(last).encode();
-                std::fs::write(path,body).unwrap();
-                let native = Candle::new(label.bucket(first.ts,3), 500., 590., 480., 550., 999.);
-                if scenario == "native" {
-                    let path = root.join(format!("candle-store/{venue}/3m/{symbol}.csv"));
-                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                    std::fs::write(path,Row::legacy(native).encode()).unwrap();
-                }
-                let req = RunRequest { market: market.into(), symbols: vec![symbol.into()],
-                    start_date: "2025-01-02".into(), end_date: "2025-01-02".into(),
-                    interval: "3m".into(), ..RunRequest::default() };
-                let data_root = root.to_str().unwrap();
-                let loaded = ProvenHistoricalLoader::capture(data_root,&req).unwrap()
-                    .equity(data_root,symbol,"3m",None,None);
-                if scenario == "duplicate" {
-                    assert!(loaded.is_err(), "{market}: duplicate source was aggregated: {loaded:?}");
-                    let error = loaded.unwrap_err();
-                    assert!(error.contains("timestamp_not_strictly_increasing"), "{market}: {error}");
-                } else {
-                    let expected = if scenario == "native" {native}
-                        else {Candle::new(label.bucket(first.ts,3),100.,108.,99.,107.,18.)};
-                    assert_eq!(loaded.unwrap(),vec![expected],"{market}/{scenario}");
-                }
-                std::fs::remove_dir_all(root).unwrap();
+            let root = PrerollFixture::new();
+            let first = Candle::new(daily_ts("2025-01-02") + if market == "us" { 15 * 3600 } else { 60 }, 100., 103., 99., 102., 7.);
+            let last = Candle::new(first.ts + 120, 102., 108., 101., 107., 11.);
+            let base = root.path().join(format!("candle-store/{venue}/1m/{symbol}.csv"));
+            let direct = root.path().join(format!("candle-store/{venue}/15m/{symbol}.csv"));
+            std::fs::create_dir_all(base.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(direct.parent().unwrap()).unwrap();
+            std::fs::write(&base, Row::legacy(first).encode() + &Row::legacy(last).encode()).unwrap();
+            let req = RunRequest { market: market.into(), venue: Some(venue.into()), symbols: vec![symbol.into()],
+                start_date: "2025-01-02".into(), end_date: "2025-01-02".into(), interval: "15m".into(),
+                ..RunRequest::default() };
+            let data_root = root.path().to_str().unwrap();
+            let load = || ProvenHistoricalLoader::capture(data_root, &req).unwrap()
+                .equity(data_root, symbol, "15m", None, None);
+            let native = Candle::new(first.ts, 500., 590., 480., 550., 999.);
+            if market == "us" {
+                let error = load().unwrap_err();
+                assert!(error.starts_with("historical_data_unavailable:") && error.contains("15m"), "{error}");
             }
+            std::fs::write(&direct, Row::legacy(native).encode()).unwrap();
+            let expected = if market == "us" { native } else {
+                Candle::new(daily_ts("2025-01-02") + 900, 100., 108., 99., 107., 18.)
+            };
+            assert_eq!(load().unwrap(), vec![expected], "{market}/{venue}");
+            let (selected, duplicate) = if market == "us" { (&direct, native) } else { (&base, first) };
+            std::fs::write(selected, Row::legacy(duplicate).encode().repeat(2)).unwrap();
+            let error = load().unwrap_err();
+            assert!(error.contains("timestamp_not_strictly_increasing"), "{market}/{venue}: {error}");
         }
     }
 
@@ -1228,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn us_request_bounds_and_session_filter_use_et() {
+    fn us_request_bounds_and_minute_input_use_et() {
         let req = RunRequest {
             krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
             market: "us".to_string(),
@@ -1244,7 +1300,7 @@ mod tests {
         );
         let pre = crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260701", "080000");
         let regular = crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260701", "100000");
-        let filtered = filter_request_session(
+        let filtered = filter_backtest_minutes(
             vec![
                 Candle::new(pre, 1.0, 1.0, 1.0, 1.0, 1.0),
                 Candle::new(regular, 2.0, 2.0, 2.0, 2.0, 2.0),
@@ -1252,8 +1308,7 @@ mod tests {
             &req,
             CandleInterval::Minute(1),
         );
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].ts, pre);
+        assert_eq!(filtered.iter().map(|bar| bar.ts).collect::<Vec<_>>(), vec![pre, regular]);
     }
 
     #[test]

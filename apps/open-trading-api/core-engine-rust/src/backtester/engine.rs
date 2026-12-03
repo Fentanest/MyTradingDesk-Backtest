@@ -276,6 +276,11 @@ pub fn run_with_series(
             interval: req.interval.clone(),
             market: req.market_label().to_string(),
             session: req.session_label(),
+            minute_input: (req.is_us() && req.candle_interval()?.is_intraday()).then(|| super::report::ChronologicalMinuteInput {
+                input_minute_mode: "chronological_pre_reg_after",
+                input_contract_version: 2,
+                order_window: req.order_window(),
+            }),
             venue: if req.is_us() {
                 "us".to_string()
             } else {

@@ -84,6 +84,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::historical_reader::normalize_timeframe;
 use anyhow::{anyhow, Context, Result};
 use axum::{
     extract::{Path as AxumPath, Query, State},
@@ -675,13 +676,24 @@ impl CandleIngestionService {
         }
         // Explicit demand is independent of automatic selection. Serialize registration
         // with retirement until the ledger request is durable.
-        let _targets_guard = match crate::collection_targets::Market::from_equity_asset(&key.asset) {
-            Some(market) => Some(if matches!(request_source, "consumer_store_miss" | "user_registration" | "integrity_recollection") {
-                crate::collection_targets::admit_requested_equity_locked(market, &key.symbol)?
+        let _targets_guard = if let Some(market) = crate::collection_targets::Market::from_equity_asset(&key.asset) {
+            use crate::collection_targets::{self, NotCollected};
+            let guard = if matches!(request_source, "consumer_store_miss" | "user_registration" | "integrity_recollection") {
+                collection_targets::admit_requested_equity_locked(market, &key.symbol)?
             } else {
-                crate::collection_targets::admit_equity_locked(&self.data_root, market, &key.symbol)?
-            }),
-            None => None,
+                collection_targets::admit_equity_locked(&self.data_root, market, &key.symbol)?
+            };
+            if crate::candle_store::minute_ncnt(&key.timeframe).is_some() {
+                let decision = collection_targets::evaluate_minute_leg_locked(
+                    &self.data_root, market, &key.symbol, &key.timeframe,
+                );
+                if let Some(reason) = decision.refusal() {
+                    return Err(NotCollected { reason: reason.into() }.into());
+                }
+            }
+            Some(guard)
+        } else {
+            None
         };
         let mut ledger = self.ledger.lock().unwrap();
         let matches_key = |request: &IngestionRequest| {
@@ -3445,15 +3457,6 @@ pub async fn dq_index_us_requery_handler(
     })))
 }
 
-fn normalize_timeframe(value: &str) -> String {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "d" | "1d" => "D".to_string(),
-        "w" | "1w" => "W".to_string(),
-        "m" | "1mo" => "M".to_string(),
-        other => other.to_string(),
-    }
-}
-
 impl crate::historical_reader::BackfillSink for CandleIngestionService {
     fn submit(&self, request: crate::historical_reader::BackfillRequest) -> Result<(), String> {
         let key = IngestionKey {
@@ -4413,6 +4416,9 @@ where
         };
         let replaying_response=state.candle_ingestion.badrow_jobs().get(&request.request_id).is_some_and(|j|j.pending.is_some());
         anyhow::ensure!(!gate::is_shutting_down(&state.data_root), gate::ShuttingDown);
+        let ncnt = crate::candle_store::minute_ncnt(&request.key.timeframe);
+        let classify_ls = request.key.asset == "equity_us"
+            && crate::provider_bad_rows::valid_period(Some("us"), &request.key.timeframe);
         let fetched_outcome = match fetch_seed(state, fetch_request).await {
             Ok(outcome) => outcome,
             Err(mut error) => {
@@ -4423,13 +4429,13 @@ where
                         proof,
                     )?;
                     crate::provider_bad_rows::recheck::observed_attempt(state,request,proof)?;
-                    if request.key.asset=="equity_us" && proof.http_status>=200 && proof.http_status<300 {
+                    if classify_ls && proof.http_status>=200 && proof.http_status<300 {
                         let payload:Value=serde_json::from_str(&proof.raw_response).unwrap_or(Value::Null);
-                        let field=if request.key.timeframe=="1m" {"g3203OutBlock1"} else {"g3204OutBlock1"};
+                        let field=if ncnt.is_some() {"g3203OutBlock1"} else {"g3204OutBlock1"};
                         if payload[field].is_array() && payload["rsp_cd"].as_str().is_some_and(crate::ls_rest::chart_response_success) {
                             crate::provider_bad_rows::ingestion::classify(&state.data_root,&request.request_id,
                                 &crate::provider_bad_rows::ingestion::Coordinate{market:"us",venue:"us",session:"regular",symbol:&request.key.symbol,period:&request.key.timeframe},
-                                proof,None,|ts|Ok(Some(if request.key.timeframe=="1m" {ts-60} else {ts})),clock(),replaying_response)?;
+                                proof,None,|ts|Ok(Some(crate::provider_bad_rows::ingestion::ls_store_start_from_raw_end(ts,ncnt))),clock(),replaying_response)?;
                         }
                     }
                     if let Some(admission) = &proof.weekend_admission {
@@ -4570,10 +4576,10 @@ where
             )?;
         }
         crate::candle_provenance::capture(provider_proof.clone());
-        let rows = if request.key.asset=="equity_us" && matches!(request.key.timeframe.as_str(),"D"|"W"|"M"|"Y"|"1m") {
+        let rows = if classify_ls {
             let page=crate::provider_bad_rows::ingestion::classify(&state.data_root,&request.request_id,
                 &crate::provider_bad_rows::ingestion::Coordinate{market:"us",venue:"us",session:"regular",symbol:&request.key.symbol,period:&request.key.timeframe},
-                &mut provider_proof,None,|ts|Ok(Some(if request.key.timeframe=="1m" {ts-60} else {ts})),Utc::now(),replaying_response)?;
+                &mut provider_proof,None,|ts|Ok(Some(crate::provider_bad_rows::ingestion::ls_store_start_from_raw_end(ts,ncnt))),Utc::now(),replaying_response)?;
             anyhow::ensure!(!page.unknown_date,"provider_row_date_unknown: LS request range unverified");
             crate::provider_bad_rows::ingestion::retain_normal(&fetched.rows,&page)
         } else {fetched.rows};
@@ -8577,6 +8583,199 @@ mod tests {
         assert_eq!(item.refetch.unwrap().result.unwrap().outcome,if found {crate::provider_bad_rows::RefetchOutcome::ResolvedByProvider} else {crate::provider_bad_rows::RefetchOutcome::RangeNotReached});
         server.abort();let _=std::fs::remove_dir_all(root);
         }
+    }
+
+    #[tokio::test]
+    async fn b26_ingestion_us_minute_refetch_preserves_exact_raw_and_store_labels() {
+        use crate::provider_bad_rows as br;
+        for (ncnt, bad_end, normal_end) in [
+            (1, "000000", "000100"),
+            (5, "000000", "000500"),
+            (5, "093500", "094000"),
+        ] {
+            let (root, service) = service("b26-ls-minute-refetch");
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            let root_str = root.to_str().unwrap();
+            crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+            br::tests::initialize(root_str);
+            let period = format!("{ncnt}m");
+            let expected_start = match (ncnt, bad_end) {
+                (1, _) => ("20260908", "235900"),
+                (5, "000000") => ("20260908", "235500"),
+                _ => ("20260909", "093000"),
+            };
+            let expected_ts = crate::us_session::local_yyyymmdd_hhmmss_to_epoch(expected_start.0, expected_start.1);
+            let absent_first = bad_end == "093500";
+            let bodies = Arc::new(Mutex::new(Vec::new()));
+            let seen = bodies.clone();
+            let app = axum::Router::new().route("/v2/execute", axum::routing::post(
+                move |Json(request): Json<Value>| {
+                    let n = {
+                        let mut seen = seen.lock().unwrap();
+                        let n = seen.len();
+                        seen.push(request.clone());
+                        n
+                    };
+                    async move {
+                        let neighbor = ls_minute_fixture_row("20260909", normal_end, if n == 0 { "111" } else { "112" });
+                        let mut rows = vec![neighbor];
+                        if n != 1 || !absent_first {
+                            let mut bad = ls_minute_fixture_row("20260909", bad_end, "107");
+                            if n == 0 { bad["high"] = json!("1"); }
+                            rows.push(bad);
+                        }
+                        Json(json!({"request_id":request["request_id"], "tr":request["tr"],
+                            "status":200, "headers":{"tr_cont":"N"},
+                            "payload":{"rsp_cd":"00000","g3203OutBlock":{},"g3203OutBlock1":rows},
+                            "sent_at":Utc::now().to_rfc3339(),"attempts":1,"result":"success",
+                            "outcome_unknown":false,"error":null}))
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
+            let key = IngestionKey { asset: "equity_us".into(), market: "us".into(), symbol: "AAPL".into(), timeframe: period.clone() };
+            let (initial, _) = state.candle_ingestion.register_required(
+                key, "user_registration", Some(expected_ts), Some(expected_ts + i64::from(ncnt) * 60),
+            ).unwrap();
+            state.candle_ingestion.start(&ControlScope { request_id: Some(initial), ..Default::default() }).unwrap();
+            let request = state.candle_ingestion.dispatch_next().unwrap().unwrap();
+            let collected = ingest_one(&state, &request).await.unwrap();
+            assert!(collected.complete);
+            state.candle_ingestion.checkpoint(&request.request_id, collected.checkpoint, 100, true).unwrap();
+
+            let path = root.join(format!("candle-store/us/{period}/AAPL.csv"));
+            let initial_rows = crate::candle_csv::read(&path).unwrap();
+            assert_eq!(initial_rows.len(), 1);
+            assert_eq!(initial_rows[0].candle.ts, expected_ts + i64::from(ncnt) * 60);
+            let query = format!("market=us&symbol=AAPL&period={period}");
+            let filter: br::Filter = serde_json::from_value(json!({"market":"us","symbol":"AAPL","period":period})).unwrap();
+            let isolated = br::list(root_str, &filter).unwrap();
+            assert_eq!(isolated["total"], 1);
+            assert_eq!(isolated["items"][0]["canonical_present"], false);
+            let item_id = isolated["items"][0]["id"].as_str().unwrap();
+            let item = br::load(root_str).unwrap().items[item_id].clone();
+            assert_eq!(item.status, br::Status::DetectedUnhandled);
+            assert_eq!(item.observation.timestamp, Some(expected_ts));
+            assert_eq!(item.observation.raw_row["loctime"], bad_end);
+
+            for attempt in 0..if absent_first { 2 } else { 1 } {
+                let item = br::load(root_str).unwrap().items[item_id].clone();
+                let mutation = br::Mutation {
+                    items: vec![br::Selection { id: item.id, revision: item.revision, raw_row_sha256: item.observation.raw_row_sha256 }],
+                    reason: "isolated minute response".into(),
+                    ledger_request_id: format!("op-b26-ls-minute-{attempt}"),
+                };
+                let registered = br::recheck::register(&state, &mutation, false, Utc::now() + chrono::Duration::minutes(attempt * 2)).unwrap();
+                let id = registered["items"][0]["request_id"].as_str().unwrap();
+                let request = state.candle_ingestion.dispatch_next().unwrap().unwrap();
+                assert_eq!(request.request_id, id);
+                assert_eq!(request.required_end_ts, Some(expected_ts));
+                let recovered = ingest_one(&state, &request).await.unwrap();
+                assert!(recovered.complete);
+                let replayed = if absent_first && attempt == 0 {
+                    assert_eq!(crate::candle_csv::read(&path).unwrap(), initial_rows);
+                    recovered
+                } else {
+                    let normalized = crate::candle_csv::read(&path).unwrap();
+                    assert_eq!(normalized.len(), 2);
+                    assert_eq!(normalized[0].candle.ts, expected_ts);
+                    assert_eq!(normalized[1], initial_rows[0], "same-date neighbor was changed");
+                    state.candle_ingestion = Arc::new(CandleIngestionService::open(root_str).unwrap());
+                    let replay = state.candle_ingestion.dispatch_next().unwrap().unwrap();
+                    assert_eq!(replay.request_id, id);
+                    let replayed = ingest_one(&state, &replay).await.unwrap();
+                    assert_eq!(crate::candle_csv::read(&path).unwrap(), normalized);
+                    replayed
+                };
+                assert_eq!(state.candle_ingestion.badrow_jobs()[id].reservations.len(), 1);
+                state.candle_ingestion.checkpoint(id, replayed.checkpoint.clone(), 100, true).unwrap();
+                br::recheck::finished(&state, &request, Some(&replayed), None).unwrap();
+                let snapshot = br::load(root_str).unwrap();
+                let result = snapshot.items[item_id].refetch.as_ref().unwrap().result.as_ref().unwrap();
+                assert_eq!(result.outcome, if absent_first && attempt == 0 {
+                    br::RefetchOutcome::RowAbsent
+                } else {
+                    br::RefetchOutcome::ResolvedByProvider
+                });
+            }
+            {
+                let bodies = bodies.lock().unwrap();
+                assert_eq!(bodies.len(), if absent_first { 3 } else { 2 });
+                for body in &bodies[1..] {
+                    assert_eq!(body["tr"], "g3203");
+                    assert_eq!(body["max_physical_attempts"], 1);
+                    let wire = &body["body"]["g3203InBlock"];
+                    assert_eq!(wire["sdate"], "20260908");
+                    assert_eq!(wire["edate"], "20260909");
+                    assert_eq!(wire["ncnt"], ncnt);
+                }
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api_url = format!("http://{}/internal/candles/provider-bad-rows?{query}", listener.local_addr().unwrap());
+            let api = br::routes::<()>(Arc::new(state));
+            let api_server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+            let page: Value = reqwest::get(api_url).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            assert_eq!(page["total"], 1);
+            assert_eq!(page["items"][0]["id"], item_id);
+            assert_eq!(page["items"][0]["timestamp"], expected_ts);
+            assert_eq!(page["items"][0]["status"], "resolved_by_provider");
+            assert_eq!(page["items"][0]["canonical_present"], true);
+            api_server.abort();
+            server.abort();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    fn ls_minute_fixture_row(date: &str, time: &str, close: &str) -> Value {
+        json!({"date":date,"loctime":time,"open":"100.125","high":"120.375","low":"90.0625",
+            "close":close,"exevol":12500,"amount":1337500})
+    }
+
+    #[tokio::test]
+    async fn b26_ingestion_off_minute_store_miss_refuses_before_queue() {
+        use crate::{collection_targets as targets, historical_reader::{AssetClass, HistoricalKey}};
+        let (root, service) = service("b26-off-minute");
+        let root_str = root.to_str().unwrap();
+        targets::test_admit(&root, &[], &["AAPL"]);
+        let policy_path = targets::path(root_str, targets::Market::Us);
+        let mut policy = targets::load(root_str, targets::Market::Us).unwrap();
+        policy.schema_version = 2;
+        policy.symbol_minute_overrides.insert("AAPL".into(), false);
+        std::fs::write(policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let observed = calls.clone();
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(move || async move {
+            observed.fetch_add(1, Ordering::SeqCst);
+            StatusCode::SERVICE_UNAVAILABLE
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url)));
+        let miss = |timeframe: &str| Json(StoreMissBody {
+            key: HistoricalKey { asset: AssetClass::EquityUs, market: "us".into(), symbol: "AAPL".into(), timeframe: timeframe.into() },
+            required_start_ts: None,
+            required_end_ts: None,
+        });
+        let (status, Json(body)) = store_miss_handler(State(state.clone()), miss("5m")).await.unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["status"], "not_collected");
+        assert_eq!(body["reason"], "분봉 수집 꺼짐");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(state.candle_ingestion.snapshot().is_empty());
+        assert!(state.candle_ingestion.dispatch_next().unwrap().is_none());
+        for period in ["D", "W", "M", "Y"] {
+            let (status, Json(body)) = store_miss_handler(State(state.clone()), miss(period)).await.unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(body["status"], "requested");
+        }
+        let periods: Vec<_> = state.candle_ingestion.snapshot().into_iter().map(|request| request.key.timeframe).collect();
+        assert_eq!(periods, ["D", "W", "M", "Y"]);
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

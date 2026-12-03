@@ -35,7 +35,9 @@ async def test_lean_uses_identical_physical_prefix_and_end_bound(tmp_path, case)
     market, timeframe = case["market"], case["timeframe"]
     symbol, session, folder = ("AAPL", "regular", "usa") if market == "us" else ("005930", "J", "krx")
     period = {"1d": "D", "1w": "W", "1mo": "M", "1y": "Y", "1m": "1m", "15m": "1m"}[timeframe]
-    daily = period != "1m"
+    daily = period in {"D", "W", "M", "Y"}
+    if market == "us" and not daily:
+        period = timeframe
     root = tmp_path / "data"
     path = root / "candle-store" / market / period / f"{symbol}.csv"
     path.parent.mkdir(parents=True)
