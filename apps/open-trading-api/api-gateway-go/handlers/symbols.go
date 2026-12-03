@@ -135,7 +135,7 @@ const (
 	lsOverseasSymbolCacheTTL = 24 * time.Hour
 	lsOverseasReadCount      = 500
 	// Legacy BT snapshots could contain truncated or empty master reads.
-	lsOverseasCacheSource = "ls-g3190-complete"
+	lsOverseasCacheSource = "ls-g3190-complete-v2"
 	// 2026-10-20: NAS 11 pages/5,191 rows; NYS 6 pages/2,813 rows.
 	lsOverseasMaxPages = 20 // 10,000 rows per group, with incomplete reads rejected.
 )
@@ -243,7 +243,13 @@ func lsOverseasSymbolSearchHandler(store *lsOverseasSymbolStore) fiber.Handler {
 			if venue != "" {
 				return row.Exchange == venue
 			}
-			return exgubun == "0" || lsOverseasExchangeGroup(row.Exchange) == exgubun
+			if exgubun == "0" {
+				return true
+			}
+			if row.Exchange != "" {
+				return lsOverseasExchangeGroup(row.Exchange) == exgubun
+			}
+			return lsOverseasExchangeGroup(row.ExchCD) == exgubun
 		}
 		profile := "prod"
 
@@ -912,7 +918,7 @@ func enrichLSOverseasSymbol(row lsOverseasSymbol) lsOverseasSymbol {
 		if len(row.Aliases) == 0 {
 			row.Aliases = append([]string(nil), assist.Aliases...)
 		}
-		if row.ExchangeName == "" {
+		if row.ExchangeName == "" && rowExchange != "" {
 			row.ExchangeName = assist.ExchangeName
 		}
 		return row
@@ -946,9 +952,9 @@ func lsOverseasExchangeFromCodes(exchcd string, rawExchange string, exchangeName
 	switch strings.TrimSpace(exchcd) {
 	case "82":
 		return "NAS"
-	case "81":
-		return "NYS"
 	default:
+		// 81 is one LS group for NYSE and AMEX: without a venue name it stays
+		// unconfirmed ("") and only a named venue is ever reported.
 		return "" // unknown exchange: not guessed
 	}
 }
