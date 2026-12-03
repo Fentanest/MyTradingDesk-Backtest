@@ -3,7 +3,12 @@
 //! Extracted from `main.rs`. Pure functions used by the
 //! `/api/strategy/build` and `/api/strategy/preview` handlers.
 
-use std::path::PathBuf;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use sha2::{Digest, Sha256};
 
 use crate::{dsl, parser};
 
@@ -137,6 +142,29 @@ fn sanitize_strategy_name(raw: &str) -> String {
 }
 
 pub(crate) fn strategy_candidates(data_root: &str, id: &str) -> Vec<PathBuf> {
+    let image_dir = template_location(
+        "DEFAULT_TEMPLATES_DIR",
+        "/opt/mytradingdesk/default-templates",
+    );
+    let legacy_manifest = template_location(
+        "DEFAULT_TEMPLATES_LEGACY_MANIFEST",
+        "/opt/mytradingdesk/default-templates-legacy.sha256",
+    );
+    strategy_candidates_with_defaults(data_root, id, &image_dir, &legacy_manifest)
+}
+
+fn template_location(var: &str, default: &str) -> PathBuf {
+    std::env::var_os(var)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(default), PathBuf::from)
+}
+
+fn strategy_candidates_with_defaults(
+    data_root: &str,
+    id: &str,
+    image_dir: &Path,
+    legacy_manifest: &Path,
+) -> Vec<PathBuf> {
     let mut ids = vec![id.trim().to_string()];
     if let Some(custom_name) = id.trim().strip_prefix("custom:") {
         ids.push(format!("custom_{}", sanitize_strategy_name(custom_name)));
@@ -146,29 +174,71 @@ pub(crate) fn strategy_candidates(data_root: &str, id: &str) -> Vec<PathBuf> {
     }
 
     let mut candidates = Vec::new();
+    let shared_dir = Path::new(data_root).join("shared/strategies");
+    for alias in &ids {
+        candidates.push(shared_dir.join(format!("{alias}.kis.yaml")));
+        candidates.push(shared_dir.join(format!("{alias}.yaml")));
+    }
+
+    let disk_dir = Path::new(data_root).join("backtester/templates");
+    let managed = disk_dir.join(".default-templates-managed.sha256");
     for alias in ids {
-        candidates.push(
-            PathBuf::from(data_root)
-                .join("shared/strategies")
-                .join(format!("{alias}.kis.yaml")),
+        let name = format!("{alias}.kis.yaml");
+        let disk = disk_dir.join(&name);
+        let image = image_dir.join(&name);
+        let mut templates = [disk, image];
+        if prefer_image_template(
+            &templates[0],
+            &templates[1],
+            &name,
+            &managed,
+            legacy_manifest,
+        ) {
+            templates.swap(0, 1);
+        }
+        candidates.extend(
+            templates
+                .into_iter()
+                .chain([
+                    Path::new("backtester/templates").join(&name),
+                    Path::new("../backtester/templates").join(&name),
+                ])
+                .filter(|path| fs::metadata(path).is_ok_and(|info| info.is_file())),
         );
-        candidates.push(
-            PathBuf::from(data_root)
-                .join("shared/strategies")
-                .join(format!("{alias}.yaml")),
-        );
-        candidates.push(
-            PathBuf::from(data_root)
-                .join("backtester/templates")
-                .join(format!("{alias}.kis.yaml")),
-        );
-        candidates.push(
-            PathBuf::from("/opt/mytradingdesk/default-templates").join(format!("{alias}.kis.yaml")),
-        );
-        candidates.push(PathBuf::from("backtester/templates").join(format!("{alias}.kis.yaml")));
-        candidates.push(PathBuf::from("../backtester/templates").join(format!("{alias}.kis.yaml")));
     }
     candidates
+}
+
+fn prefer_image_template(
+    disk: &Path,
+    image: &Path,
+    name: &str,
+    managed: &Path,
+    legacy: &Path,
+) -> bool {
+    let (Some(disk), Some(image)) = (
+        read_regular_template_file(disk),
+        read_regular_template_file(image),
+    ) else {
+        return false;
+    };
+    if disk == image {
+        return false;
+    }
+    let row = format!("{:x}  {name}", Sha256::digest(&disk));
+    [managed, legacy].into_iter().any(|manifest| {
+        read_regular_template_file(manifest).is_some_and(|data| {
+            data.split(|byte| *byte == b'\n')
+                .any(|line| line == row.as_bytes())
+        })
+    })
+}
+
+fn read_regular_template_file(path: &Path) -> Option<Vec<u8>> {
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    fs::read(path).ok()
 }
 
 fn dsl_condition_to_logic_node(condition: &dsl::Condition) -> parser::LogicNode {
@@ -300,4 +370,82 @@ fn operand_required_days(operand: &dsl::Operand, path: &str) -> Result<usize, St
         }
         _ => 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strategy_build_prefers_current_image_only_for_unedited_defaults() {
+        let root = std::env::temp_dir().join(format!(
+            "strategy-build-defaults-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = TempDir(&root);
+        let disk_dir = root.join("backtester/templates");
+        let image_dir = root.join("image");
+        let shared_dir = root.join("shared/strategies");
+        for dir in [&disk_dir, &image_dir, &shared_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let id = "fixture";
+        let name = "fixture.kis.yaml";
+        let disk = disk_dir.join(name);
+        let image = image_dir.join(name);
+        let legacy = root.join("legacy.sha256");
+        let managed = disk_dir.join(".default-templates-managed.sha256");
+        let old = b"version: 1";
+        let new = b"version: 2";
+        let row = format!("{:x}  {name}\n", Sha256::digest(old));
+
+        let first_readable = |id| {
+            strategy_candidates_with_defaults(root.to_str().unwrap(), id, &image_dir, &legacy)
+                .into_iter()
+                .find(|path| fs::read_to_string(path).is_ok())
+                .unwrap()
+        };
+
+        fs::write(&image, new).unwrap();
+        assert_eq!(first_readable(id), image);
+        fs::write(&disk, old).unwrap();
+        fs::write(&legacy, &row).unwrap();
+        assert_eq!(first_readable(id), image);
+        fs::remove_file(&legacy).unwrap();
+        fs::write(&managed, &row).unwrap();
+        assert_eq!(first_readable(id), image);
+        assert_eq!(fs::read(&disk).unwrap(), old);
+
+        fs::write(&disk, b"version: !").unwrap();
+        assert_eq!(first_readable(id), disk);
+        fs::write(&disk, new).unwrap();
+        assert_eq!(first_readable(id), disk);
+        fs::write(&disk, old).unwrap();
+        fs::remove_file(&image).unwrap();
+        assert_eq!(first_readable(id), disk);
+
+        fs::write(&image, new).unwrap();
+        let shared = shared_dir.join(name);
+        fs::write(&shared, b"version: saved").unwrap();
+        assert_eq!(first_readable(id), shared);
+
+        let shared_alias = shared_dir.join("custom_fixture.kis.yaml");
+        fs::write(&shared_alias, b"version: saved alias").unwrap();
+        fs::write(image_dir.join("custom:fixture.kis.yaml"), new).unwrap();
+        assert_eq!(first_readable("custom:fixture"), shared_alias);
+    }
+
+    struct TempDir<'a>(&'a Path);
+
+    impl Drop for TempDir<'_> {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.0);
+        }
+    }
 }

@@ -1,0 +1,94 @@
+package handlers
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestTemplateReadsPreferCurrentImageOnlyForUneditedDefaults(t *testing.T) {
+	app, deps := storageFixture(t)
+	image := t.TempDir()
+	disk := filepath.Join(deps.DataRoot, "backtester", "templates")
+	legacy := filepath.Join(image, "legacy.sha256")
+	managed := filepath.Join(disk, ".default-templates-managed.sha256")
+	t.Setenv("DEFAULT_TEMPLATES_DIR", image)
+	t.Setenv("DEFAULT_TEMPLATES_LEGACY_MANIFEST", legacy)
+	if err := os.MkdirAll(disk, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const name = "fixture.kis.yaml"
+	old := storageYAML("old_id", "old_version")
+	current := storageYAML("current_id", "new_version")
+	edited := strings.Replace(old, "old_version", "old_versioN", 1)
+	row := strategySHA(old) + "  " + name + "\n"
+	diskPath := filepath.Join(disk, name)
+	imagePath := filepath.Join(image, name)
+
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(imagePath, current)
+	write(diskPath, old)
+	write(filepath.Join(disk, "xchk_custom.kis.yaml"), storageYAML("xchk_custom", "custom"))
+	write(legacy, row)
+	write(managed, "")
+
+	get := func(route string) string {
+		t.Helper()
+		resp, err := app.Test(httptest.NewRequest(http.MethodGet, route, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body := readBody(t, resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s returned %d: %s", route, resp.StatusCode, body)
+		}
+		return body
+	}
+
+	assertReads := func(yaml, label, metadataID, hiddenLabel string) {
+		t.Helper()
+		for _, route := range []string{"/api/files/templates", "/api/strategies"} {
+			body := get(route)
+			if !strings.Contains(body, label) || !strings.Contains(body, "xchk_custom") ||
+				strings.Contains(body, hiddenLabel) || strings.Contains(body, ".default-templates-managed") {
+				t.Fatalf("GET %s returned unexpected listing: %s", route, body)
+			}
+		}
+		for _, route := range []string{
+			"/api/files/templates/fixture",
+			"/api/strategies/fixture/yaml",
+			"/api/strategies/" + metadataID + "/yaml",
+		} {
+			status, body := storageRequest(t, app, http.MethodGet, route, nil)
+			data, _ := body["data"].(map[string]any)
+			if status != http.StatusOK || data["yaml"] != yaml {
+				t.Fatalf("GET %s returned %d: %+v", route, status, body)
+			}
+		}
+		if body := get("/api/files/templates/fixture/download"); body != yaml {
+			t.Fatalf("download returned %q, want %q", body, yaml)
+		}
+	}
+
+	assertReads(current, "new_version", "current_id", "old_version")
+	write(legacy, "")
+	write(managed, row)
+	assertReads(current, "new_version", "current_id", "old_version")
+	if data, err := os.ReadFile(diskPath); err != nil || string(data) != old {
+		t.Fatalf("listing or lookup modified the volume template: %q, %v", data, err)
+	}
+
+	write(diskPath, edited)
+	assertReads(edited, "old_versioN", "old_id", "new_version")
+}
