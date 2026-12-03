@@ -5,6 +5,8 @@
 
 use std::{
     fs,
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -216,7 +218,7 @@ fn prefer_image_template(
     managed: &Path,
     legacy: &Path,
 ) -> bool {
-    let (Some(disk), Some(image)) = (
+    let (Some((disk, metadata)), Some((image, _))) = (
         read_regular_template_file(disk),
         read_regular_template_file(image),
     ) else {
@@ -225,40 +227,74 @@ fn prefer_image_template(
     if disk == image {
         return false;
     }
-    let row = format!("{:x}  {name}", Sha256::digest(&disk));
-    let suffix = format!("  {name}");
+    let disk_sha = format!("{:x}", Sha256::digest(&disk));
     let pending = managed.with_file_name(".default-templates-pending.sha256");
-    if let Some(data) = read_regular_template_file(managed) {
-        if let Some(line) = data.split(|byte| *byte == b'\n').find(|line| {
-            line.windows(2)
-                .position(|pair| pair == b"  ")
-                .is_some_and(|separator| &line[separator..] == suffix.as_bytes())
-        }) {
-            // Any recorded state takes precedence over historical hashes.
-            return !line.starts_with(b"USER_MODIFIED  ")
-                && (line == row.as_bytes()
-                    || template_manifest_contains(&pending, row.as_bytes()));
+    if let Some((data, _)) = read_regular_template_file(&pending) {
+        if let Some(record) = template_manifest_row(&data, name) {
+            let Ok(record) = std::str::from_utf8(record) else {
+                return false;
+            };
+            let mut fields = record.split_ascii_whitespace();
+            let (Some(new_sha), Some(old_id), Some(new_id), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return false;
+            };
+            let identity = template_file_identity(&metadata);
+            if identity == new_id && disk_sha == new_sha {
+                return true;
+            }
+            if identity != old_id {
+                return false;
+            }
         }
-    } else if !fs::symlink_metadata(managed)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    } else if !fs::symlink_metadata(&pending)
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     {
         return false;
     }
 
-    template_manifest_contains(&pending, row.as_bytes())
-        || template_manifest_contains(legacy, row.as_bytes())
+    if let Some((data, _)) = read_regular_template_file(managed) {
+        if let Some(hash) = template_manifest_row(&data, name) {
+            return hash == disk_sha.as_bytes();
+        }
+    } else if !fs::symlink_metadata(managed)
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+
+    let row = format!("{disk_sha}  {name}");
+    read_regular_template_file(legacy).is_some_and(|(data, _)| {
+        data.split(|byte| *byte == b'\n')
+            .any(|line| line == row.as_bytes())
+    })
 }
 
-fn template_manifest_contains(path: &Path, row: &[u8]) -> bool {
-    read_regular_template_file(path)
-        .is_some_and(|data| data.split(|byte| *byte == b'\n').any(|line| line == row))
+fn template_file_identity(metadata: &fs::Metadata) -> String {
+    format!("{}:{}:{}", metadata.ino(), metadata.len(), metadata.mtime())
 }
 
-fn read_regular_template_file(path: &Path) -> Option<Vec<u8>> {
-    if !fs::symlink_metadata(path).ok()?.is_file() {
+fn template_manifest_row<'a>(data: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    data.split(|byte| *byte == b'\n').find_map(|line| {
+        let separator = line.windows(2).position(|pair| pair == b"  ")?;
+        (&line[separator + 2..] == name.as_bytes()).then_some(&line[..separator])
+    })
+}
+
+fn read_regular_template_file(path: &Path) -> Option<(Vec<u8>, fs::Metadata)> {
+    let expected = fs::symlink_metadata(path).ok()?;
+    if !expected.is_file() {
         return None;
     }
-    fs::read(path).ok()
+    let mut file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if expected.ino() != metadata.ino() || expected.dev() != metadata.dev() {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).ok()?;
+    Some((data, metadata))
 }
 
 fn dsl_condition_to_logic_node(condition: &dsl::Condition) -> parser::LogicNode {
@@ -442,25 +478,49 @@ mod tests {
         assert_eq!(first_readable(id), image);
         assert_eq!(fs::read(&disk).unwrap(), old);
 
-        // An interrupted A-to-B update is recognized before C starts.
+        // A survived a pre-rename interruption. After the rename, restoring
+        // those same bytes on B's inode is a user edit despite the managed hash.
         let pending = managed.with_file_name(".default-templates-pending.sha256");
+        let staged = disk_dir.join(".staged");
+        let old_id = template_file_identity(&fs::metadata(&disk).unwrap());
         let installed = b"version: B";
-        fs::write(&disk, installed).unwrap();
-        assert_eq!(first_readable(id), disk);
+        fs::write(&staged, installed).unwrap();
+        let new_id = template_file_identity(&fs::metadata(&staged).unwrap());
         fs::write(
             &pending,
-            format!("{:x}  {name}\n", Sha256::digest(installed)),
+            format!(
+                "{:x} {old_id} {new_id}  {name}\n",
+                Sha256::digest(installed)
+            ),
         )
         .unwrap();
         assert_eq!(first_readable(id), image);
-        fs::remove_file(&managed).unwrap();
+        fs::rename(&staged, &disk).unwrap();
         assert_eq!(first_readable(id), image);
-        fs::write(&managed, format!("USER_MODIFIED  {name}\n")).unwrap();
+        fs::write(&disk, old).unwrap();
         assert_eq!(first_readable(id), disk);
-        fs::write(&managed, &row).unwrap();
         fs::write(&disk, b"version: D").unwrap();
         assert_eq!(first_readable(id), disk);
 
+        // A reseed can supersede a deleted override, even across an image
+        // which temporarily omits this template.
+        fs::write(&managed, format!("USER_MODIFIED  {name}\n")).unwrap();
+        fs::remove_file(&disk).unwrap();
+        let reseeded = b"version: C";
+        fs::write(&staged, reseeded).unwrap();
+        let new_id = template_file_identity(&fs::metadata(&staged).unwrap());
+        let reseeded_sha = format!("{:x}", Sha256::digest(reseeded));
+        fs::write(&pending, format!("{reseeded_sha} NONE {new_id}  {name}\n")).unwrap();
+        fs::rename(&staged, &disk).unwrap();
+        assert_eq!(first_readable(id), image);
+        fs::remove_file(&image).unwrap();
+        assert_eq!(first_readable(id), disk);
+        fs::write(&managed, format!("{reseeded_sha}  {name}\n")).unwrap();
+        fs::remove_file(&pending).unwrap();
+        fs::write(&image, new).unwrap();
+        assert_eq!(first_readable(id), image);
+
+        fs::write(&managed, &row).unwrap();
         // A was managed, B matches a subsequent image, and C must leave B in place.
         let edited = b"version: !";
         fs::write(&disk, edited).unwrap();

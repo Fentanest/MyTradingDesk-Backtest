@@ -93,22 +93,56 @@ func TestTemplateReadsPreferCurrentImageOnlyForUneditedDefaults(t *testing.T) {
 		t.Fatalf("listing or lookup modified the volume template: %q, %v", data, err)
 	}
 
-	// This volume has installed B, but its final managed manifest is still A.
-	write(diskPath, edited)
-	assertReads(edited, "old_versioN", "old_id", "new_version")
-	write(pending, strategySHA(edited)+"  "+name+"\n")
+	// Before the rename A is still managed. Restoring those same bytes
+	// after the rename must instead preserve the user's file on B's inode.
+	staged := filepath.Join(disk, ".staged")
+	identity := func(path string) string {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return templateFileIdentity(info)
+	}
+	renameStaged := func() {
+		t.Helper()
+		if err := os.Rename(staged, diskPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldID := identity(diskPath)
+	write(staged, edited)
+	write(pending, strategySHA(edited)+" "+oldID+" "+identity(staged)+"  "+name+"\n")
+	assertReads(current, "new_version", "current_id", "old_version")
+	renameStaged()
 	assertReads(current, "new_version", "current_id", "old_versioN")
-	write(managed, "USER_MODIFIED  "+name+"\n")
-	assertReads(edited, "old_versioN", "old_id", "new_version")
-
+	write(diskPath, old)
+	assertReads(old, "old_version", "old_id", "new_version")
 	afterInterruption := strings.Replace(edited, "old_versioN", "old_versioD", 1)
-	write(managed, row)
 	write(diskPath, afterInterruption)
 	assertReads(afterInterruption, "old_versioD", "old_id", "new_version")
+
+	write(managed, "USER_MODIFIED  "+name+"\n")
+	if err := os.Remove(diskPath); err != nil {
+		t.Fatal(err)
+	}
+	reseeded := storageYAML("old_id", "reseeded_version")
+	write(staged, reseeded)
+	write(pending, strategySHA(reseeded)+" NONE "+identity(staged)+"  "+name+"\n")
+	renameStaged()
+	assertReads(current, "new_version", "current_id", "reseeded_version")
+	if err := os.Remove(imagePath); err != nil {
+		t.Fatal(err)
+	}
+	assertReads(reseeded, "reseeded_version", "old_id", "new_version")
+	write(managed, strategySHA(reseeded)+"  "+name+"\n")
 	if err := os.Remove(pending); err != nil {
 		t.Fatal(err)
 	}
+	write(imagePath, current)
+	assertReads(current, "new_version", "current_id", "reseeded_version")
 
+	write(managed, row)
 	// B is a one-byte edit of A. It also appears as a later image before C.
 	write(diskPath, edited)
 	write(imagePath, edited)
@@ -136,4 +170,52 @@ func TestTemplateReadsPreferCurrentImageOnlyForUneditedDefaults(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestTemplateDownloadReturnsCurrentBytesAfterInPlaceEdit(t *testing.T) {
+	app, deps := storageFixture(t)
+	disk := filepath.Join(deps.DataRoot, "backtester", "templates")
+	if err := os.MkdirAll(disk, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(disk, "fixture.kis.yaml")
+	initial := storageYAML("old_id", "old_versio")
+	updated := initial + "# more text\n"
+	if len(initial) != 152 || len(updated) != 164 {
+		t.Fatalf("unexpected fixture lengths %d and %d", len(initial), len(updated))
+	}
+	download := func(want string) {
+		t.Helper()
+		resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/files/templates/fixture/download", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data := readBody(t, resp.Body)
+		if resp.StatusCode != http.StatusOK || data != want {
+			t.Fatalf("download returned %d with %d bytes, want 200 with %d bytes", resp.StatusCode, len(data), len(want))
+		}
+		if value := resp.Header.Get("Content-Disposition"); value != `attachment; filename="fixture.kis.yaml"` {
+			t.Fatalf("unexpected Content-Disposition %q", value)
+		}
+		if value := resp.Header.Get("Content-Type"); value != "application/x-yaml; charset=utf-8" {
+			t.Fatalf("unexpected Content-Type %q", value)
+		}
+	}
+	if err := os.WriteFile(path, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	download(initial)
+	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("fixture was not edited in place: %v", err)
+	}
+	download(updated)
 }

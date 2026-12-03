@@ -123,7 +123,16 @@ func RegisterFiles(g fiber.Router, d *Deps) {
 		if err != nil {
 			return errJSON(c, fiber.StatusNotFound, "전략 예시 파일을 찾을 수 없습니다. 목록을 새로고침해 주세요.")
 		}
-		return c.Download(path, id+".kis.yaml")
+		raw, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			return errJSON(c, fiber.StatusNotFound, "전략 예시 파일을 찾을 수 없습니다. 목록을 새로고침해 주세요.")
+		}
+		if err != nil {
+			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+		}
+		c.Attachment(id + ".kis.yaml")
+		c.Set(fiber.HeaderContentType, "application/x-yaml; charset=utf-8")
+		return c.Send(raw)
 	})
 }
 

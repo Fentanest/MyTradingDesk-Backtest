@@ -8,6 +8,7 @@ package handlers
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -293,26 +295,39 @@ func templateFile(dirs []string, dir, name string) string {
 	}
 
 	imagePath := filepath.Join(dirs[1], name)
-	disk, diskOK := readRegularTemplateFile(path)
-	image, imageOK := readRegularTemplateFile(imagePath)
-	if !diskOK || !imageOK || bytes.Equal(disk, image) {
+	disk, diskInfo := readRegularTemplateFile(path)
+	image, imageInfo := readRegularTemplateFile(imagePath)
+	if diskInfo == nil || imageInfo == nil || bytes.Equal(disk, image) {
 		return path
 	}
 
 	diskSHA := strategySHA(string(disk))
-	row := diskSHA + "  " + name
-	managed := filepath.Join(dir, ".default-templates-managed.sha256")
 	pending := filepath.Join(dir, ".default-templates-pending.sha256")
-	if data, ok := readRegularTemplateFile(managed); ok {
-		for _, line := range strings.Split(string(data), "\n") {
-			hash, filename, found := strings.Cut(line, "  ")
-			if found && filename == name {
-				// Any recorded state takes precedence over historical hashes.
-				if hash != "USER_MODIFIED" && (hash == diskSHA || templateManifestContains(pending, row)) {
-					return imagePath
-				}
+	if data, _ := readRegularTemplateFile(pending); data != nil {
+		if record, exists := templateManifestRow(data, name); exists {
+			fields := strings.Fields(record)
+			identity := templateFileIdentity(diskInfo)
+			if len(fields) != 3 || identity == "" {
 				return path
 			}
+			if identity == fields[2] && diskSHA == fields[0] {
+				return imagePath
+			}
+			if identity != fields[1] {
+				return path
+			}
+		}
+	} else if _, err := os.Lstat(pending); !os.IsNotExist(err) {
+		return path
+	}
+
+	managed := filepath.Join(dir, ".default-templates-managed.sha256")
+	if data, _ := readRegularTemplateFile(managed); data != nil {
+		if hash, exists := templateManifestRow(data, name); exists {
+			if hash == diskSHA {
+				return imagePath
+			}
+			return path
 		}
 	} else if _, err := os.Lstat(managed); !os.IsNotExist(err) {
 		// An unreadable or invalid manifest cannot authorize migration.
@@ -323,32 +338,53 @@ func templateFile(dirs []string, dir, name string) string {
 	if legacy == "" {
 		legacy = "/opt/mytradingdesk/default-templates-legacy.sha256"
 	}
-	if templateManifestContains(pending, row) || templateManifestContains(legacy, row) {
-		return imagePath
+	if data, _ := readRegularTemplateFile(legacy); data != nil {
+		row := diskSHA + "  " + name
+		for _, line := range strings.Split(string(data), "\n") {
+			if line == row {
+				return imagePath
+			}
+		}
 	}
 	return path
 }
 
-func templateManifestContains(path, row string) bool {
-	data, ok := readRegularTemplateFile(path)
-	if !ok {
-		return false
+func templateFileIdentity(info os.FileInfo) string {
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		return fmt.Sprintf("%d:%d:%d", stat.Ino, info.Size(), info.ModTime().Unix())
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if line == row {
-			return true
-		}
-	}
-	return false
+	return ""
 }
 
-func readRegularTemplateFile(path string) ([]byte, bool) {
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, false
+func templateManifestRow(data []byte, name string) (string, bool) {
+	for _, line := range strings.Split(string(data), "\n") {
+		value, filename, found := strings.Cut(line, "  ")
+		if found && filename == name {
+			return value, true
+		}
 	}
-	data, err := os.ReadFile(path)
-	return data, err == nil
+	return "", false
+}
+
+func readRegularTemplateFile(path string) ([]byte, os.FileInfo) {
+	expected, err := os.Lstat(path)
+	if err != nil || !expected.Mode().IsRegular() {
+		return nil, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !os.SameFile(expected, info) {
+		return nil, nil
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return nil, nil
+	}
+	return data, info
 }
 
 func findTemplateFile(dirs []string, name string) string {
