@@ -305,8 +305,14 @@ impl Bundle {
         for (_, r) in &used {
             let mut windows = vec![];
             let sessions = r["sessions"].as_array().context("import sessions")?;
-            if r["status"] == "closed" && !sessions.is_empty() {
-                bail!("closed with sessions")
+            let break_prefix = text(&self.projection_contract["krx_regular_break_note_prefix"]);
+            if r["status"] == "closed"
+                && (!sessions.is_empty()
+                    || arr(&r["notes"])
+                        .iter()
+                        .any(|note| text(note).starts_with(break_prefix)))
+            {
+                bail!("closed with sessions or regular_break")
             }
             let ignored =
                 arr(&self.projection_contract["ignored_source_sessions"][text(&r["venue"])]);
@@ -357,13 +363,12 @@ impl Bundle {
             }
             sort_windows(&mut windows);
             if venue == "krx" && r["status"] == "open" {
-                let prefix = text(&self.projection_contract["krx_regular_break_note_prefix"]);
-                if prefix.is_empty() {
+                if break_prefix.is_empty() {
                     bail!("missing KRX break note contract")
                 }
                 for value in arr(&r["notes"])
                     .iter()
-                    .filter_map(|note| text(note).strip_prefix(prefix))
+                    .filter_map(|note| text(note).strip_prefix(break_prefix))
                 {
                     let (start, end) = value.split_once('/').context("regular_break format")?;
                     if !regular_break.is_empty()
@@ -406,18 +411,18 @@ impl Bundle {
                 if special {
                     let regular = windows.remove(0);
                     let mut unverified = vec!["daytime_previous", "daytime_current"];
-                    if regular["start"] == ordinary["start"] {
+                    let after = &self.projection_contract["us_early_close_after"];
+                    let early = regular["end"] == after["start"];
+                    if early && regular["start"] == ordinary["start"] {
                         windows.push(self.us_window("premarket")?);
                     } else {
                         unverified.push("premarket");
                     }
-                    let after = &self.projection_contract["us_early_close_after"];
                     let start = calendar_contract::clock_seconds(text(&after["start"]))?;
                     let end = calendar_contract::clock_seconds(text(&after["end"]))?;
                     if start >= end {
                         bail!("invalid US early-close window contract")
                     }
-                    let early = regular["end"] == after["start"];
                     windows.push(regular);
                     if early {
                         windows.push(window("after", start, end));

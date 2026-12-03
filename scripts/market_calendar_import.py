@@ -209,7 +209,11 @@ def load_bundle(store, state):
 
 
 def secs(clock):
+    if not isinstance(clock, str) or re.fullmatch(r"[0-9]{2}:[0-9]{2}:[0-9]{2}", clock) is None:
+        raise ValueError("HH:MM:SS required")
     hours, minutes, seconds = (int(part) for part in clock.split(":"))
+    if hours > 24 or minutes >= 60 or seconds >= 60 or (hours == 24 and (minutes or seconds)):
+        raise ValueError("invalid clock")
     return hours * 3600 + minutes * 60 + seconds
 
 
@@ -359,6 +363,11 @@ def convert_bundle(manifest, files, state, now, contracts):
                 entries.append(unverified("kr", venue, date, blocked))
                 continue
             base = {"market": "kr", "venue": venue, "date": date, "freshness": freshness, "proof": proof([key])}
+            breaks = [n.removeprefix(contracts.krx_break_prefix) for n in row.get("notes", [])
+                      if n.startswith(contracts.krx_break_prefix)]
+            if row["status"] == "closed" and breaks:
+                entries.append(unverified("kr", venue, date, "closed_with_regular_break", proof=base["proof"]))
+                continue
             if row["status"] == "closed" and not row["sessions"]:
                 entries.append(dict(base, state="confirmed_closed", reason="external_closed", special=False,
                                     windows=[], boundary_overrides=None))
@@ -370,18 +379,13 @@ def convert_bundle(manifest, files, state, now, contracts):
                 windows = normalize_kr(venue, row["sessions"], contracts.ignored_source_sessions.get(venue, ()))
                 if not windows:
                     raise ValueError("missing session windows")
-                if venue == "krx":
-                    breaks = [n.removeprefix(contracts.krx_break_prefix) for n in row.get("notes", [])
-                              if n.startswith(contracts.krx_break_prefix)]
-                    if breaks:
-                        value, = breaks
-                        start, end = value.split("/")
-                        a, z = secs(start), secs(end)
-                        if (clock(a), clock(z)) != (start, end) or not any(
-                            code == "regular" and left < a < z < right for code, left, right in windows
-                        ):
-                            raise ValueError("invalid regular_break")
-                        base["regular_break"] = value
+                if venue == "krx" and breaks:
+                    value, = breaks
+                    start, end = value.split("/")
+                    a, z = secs(start), secs(end)
+                    if not any(code == "regular" and left < a < z < right for code, left, right in windows):
+                        raise ValueError("invalid regular_break")
+                    base["regular_break"] = value
             except (ValueError, KeyError) as error:
                 entries.append(unverified("kr", venue, date, f"invalid_sessions:{error}", proof=base["proof"]))
                 continue
@@ -423,6 +427,10 @@ def convert_us(date, year, rows, duplicates, scopes, gate, proof, contracts):
     for key in keys:
         row = rows[key]
         try:
+            if row["status"] == "closed" and any(
+                n.startswith(contracts.krx_break_prefix) for n in row.get("notes", [])
+            ):
+                raise ValueError("closed with regular_break")
             if any(s.get("tz") != US_ZONE for s in row["sessions"]) or (row["status"] == "closed" and row["sessions"]):
                 raise ValueError("unsupported US session")
             ignored = contracts.ignored_source_sessions.get(key[0], ())
@@ -447,11 +455,12 @@ def convert_us(date, year, rows, duplicates, scopes, gate, proof, contracts):
                      windows=as_windows([regular]), boundary_overrides=None)]
     windows = [regular]
     unverified_windows = ["daytime_previous", "daytime_current"]
-    if regular[1] == contracts.us["regular"][0]:
+    early = regular[2] == contracts.early_close_after[0]
+    if early and regular[1] == contracts.us["regular"][0]:
         windows.insert(0, ("premarket",) + contracts.us["premarket"])
     else:
         unverified_windows.append("premarket")
-    if regular[2] == contracts.early_close_after[0]:
+    if early:
         windows.append(("after",) + contracts.early_close_after)
     else:
         unverified_windows.insert(1, "after")

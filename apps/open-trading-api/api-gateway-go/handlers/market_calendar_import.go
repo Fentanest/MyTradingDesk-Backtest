@@ -262,7 +262,10 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 		if !ok {
 			return fail()
 		}
-		if r["status"] == "closed" && len(sessions) != 0 {
+		breakPrefix := osText(b.projectionContract["krx_regular_break_note_prefix"])
+		if r["status"] == "closed" && (len(sessions) != 0 || slices.ContainsFunc(oa(r["notes"]), func(note any) bool {
+			return strings.HasPrefix(osText(note), breakPrefix)
+		})) {
 			return fail()
 		}
 		ignored := oa(oo(b.projectionContract["ignored_source_sessions"])[v])
@@ -306,12 +309,11 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 		}
 		sortImportWindows(ws)
 		if venue == "krx" && r["status"] == "open" {
-			prefix := osText(b.projectionContract["krx_regular_break_note_prefix"])
-			if prefix == "" {
+			if breakPrefix == "" {
 				return fail()
 			}
 			for _, note := range oa(r["notes"]) {
-				value, ok := strings.CutPrefix(osText(note), prefix)
+				value, ok := strings.CutPrefix(osText(note), breakPrefix)
 				if !ok {
 					continue
 				}
@@ -386,18 +388,19 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 			if special {
 				reg := windows[0]
 				windows = []any{reg}
-				if oo(reg)["start"] == oo(b.usWindow("regular"))["start"] {
+				after := oo(b.projectionContract["us_early_close_after"])
+				early := oo(reg)["end"] == after["start"]
+				if early && oo(reg)["start"] == oo(b.usWindow("regular"))["start"] {
 					windows = []any{b.usWindow("premarket"), reg}
 				} else {
 					unknown = append(unknown, "premarket")
 				}
-				after := oo(b.projectionContract["us_early_close_after"])
 				start, e1 := boundaryClock(osText(after["start"]))
 				end, e2 := boundaryClock(osText(after["end"]))
 				if e1 != nil || e2 != nil || start >= end {
 					return fail()
 				}
-				if oo(reg)["end"] == after["start"] {
+				if early {
 					windows = append(windows, importWindow("after", start, end))
 				} else {
 					unknown = slices.Insert(unknown, 1, "after")
