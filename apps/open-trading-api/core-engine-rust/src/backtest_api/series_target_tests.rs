@@ -170,7 +170,8 @@ fn krus4_target_market_grammar_and_closed_bar_clock_are_shared() {
         let base_ts = if market == "us" {
             crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260701", "154500")
         } else { day("2026-07-01") + 6*3600 };
-        f.bars(store, "15m", symbol, &[bar(base_ts,50.)]);
+        let source_period = if market == "kr" { "1m" } else { "15m" };
+        f.bars(store, source_period, symbol, &[bar(base_ts,50.)]);
         f.bars(store, "D", target, &[bar(day("2026-07-01"),200.)]);
         let data = backtester::build_graph_series(&f.state().historical_candles, f.root(), &req,
             &prepared(target, market, "15m"), &HashMap::new()).unwrap();

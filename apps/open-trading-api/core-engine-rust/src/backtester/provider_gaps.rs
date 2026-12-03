@@ -225,117 +225,12 @@ pub fn lines(summary: Option<&ProviderGaps>) -> Vec<String> {
 }
 
 #[cfg(test)]
+pub(crate) use super::data_loader::filter_backtest_minutes;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::Value;
-
-    #[test]
-    fn b26_us_direct_minute_gap_uses_store_timestamp_and_input_window() {
-        use crate::{candle_ingestion::ProviderProof, historical_reader::{AssetClass, HistoricalCandleCache, HistoricalKey}};
-        let root = std::env::temp_dir().join(format!("b26-provider-gaps-{}", crate::candle_wal::tx_id()));
-        let root_str = root.to_str().unwrap();
-        let _owner = crate::series_ledger_store::test_owner(&root);
-        state::tests::initialize(root_str);
-        let ts = |time| crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260909", time);
-        let mut values = Vec::new();
-        for end in ["040500", "200000", "200500"] {
-            values.push(serde_json::json!({"date":"20260909","loctime":end,"open":100,"high":1,"low":90,"close":105,"exevol":10}));
-        }
-        let raw = serde_json::json!({"rsp_cd":"00000","g3203OutBlock1":values}).to_string();
-        let mut proof = ProviderProof { provider:"ls".into(), endpoint_tr:"g3203".into(),
-            response_hash:crate::candle_csv::sha(raw.as_bytes()),raw_response:raw,
-            response_at:"2026-09-10T00:00:00Z".into(),http_status:200,..Default::default() };
-        state::ingestion::classify(root_str, "b26-native-gaps", &state::ingestion::Coordinate {
-            market:"us", venue:"us", session:"regular", symbol:"AAPL", period:"5m",
-        }, &mut proof, None, |end| Ok(Some(end - 300)), Utc::now(), false).unwrap();
-
-        let key = HistoricalKey { asset:AssetClass::EquityUs, market:"us".into(), symbol:"AAPL".into(), timeframe:"5m".into() };
-        let present = Candle::new(ts("040000"),100.,110.,90.,105.,10.);
-        let path = key.store_path(root_str).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, crate::candle_csv::Row::legacy(present).encode()).unwrap();
-        let (_, snapshot) = crate::series_fetch::freshness::load_proven(root_str).unwrap();
-        let cache = HistoricalCandleCache::new();
-        let (_, generation) = cache.load_required_with_generation(root_str, key, "b26-native-gaps", None, None,
-            &snapshot, || Ok(vec![present])).unwrap();
-        let req = RunRequest { market:"us".into(), symbols:vec!["AAPL".into()], interval:"5m".into(),
-            session:Some("regular".into()), start_date:"2026-09-09".into(), end_date:"2026-09-09".into(), ..Default::default() };
-        let context = GapContext::capture(root_str).unwrap();
-        context.observe(root_str, &req, "AAPL", "5m", &generation, None).unwrap();
-        let summary = context.result();
-        assert!(summary.determinate);
-        assert_eq!(summary.unhandled_count, 1);
-        assert_eq!(summary.items[0].bucket, ts("195500").to_string());
-        assert_eq!(summary.items[0].session, "after");
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn b26_measures_encoder_bytes_with_daytime_rows() {
-        use crate::candle_ingestion::{persist_provider_proof, ProviderProof};
-        use serde_json::json;
-        let root = std::env::temp_dir().join(format!("b26-encoder-bytes-{}", crate::candle_wal::tx_id()));
-        let _owner = crate::series_ledger_store::test_owner(&root);
-        let root_str = root.to_str().unwrap();
-        let start = crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260908", "200000");
-        // One synthetic trading day, with two low-liquidity daytime hours omitted.
-        let starts: Vec<_> = (0..1440).filter(|m| !(240..360).contains(m)).map(|m| start + m * 60).collect();
-        let raw_rows: Vec<_> = starts.iter().enumerate().map(|(i, start)| {
-            let (date, time) = crate::us_session::local_yyyymmdd_hhmmss_from_epoch(start + 60);
-            let close = ["107", "107.25", "107.28125"][i % 3];
-            let volume = [9, 12500, 1820521][i % 3];
-            json!({"date":date,"loctime":time,"open":"100.1250","high":"120.3750","low":"90.0625",
-                "close":close,"exevol":volume,"amount":volume * 107})
-        }).collect();
-        let mut candles = Vec::new();
-        let mut pages = Vec::new();
-        let mut raw_bytes = 0;
-        for (index, page) in raw_rows.chunks(500).enumerate() {
-            let first = &page[0];
-            let payload = json!({
-                "rsp_cd":"00000","rsp_msg":"조회완료",
-                "g3203OutBlock":{"delaygb":"R","keysymbol":"82AAPL","exchcd":"82","symbol":"AAPL",
-                    "cts_date":first["date"],"cts_time":first["loctime"],"rec_count":page.len(),
-                    "preopen":"100.0000","prehigh":"120.3750","prelow":"90.0625","preclose":"107.0000",
-                    "prevolume":167560688,"open":"100.1250","high":"120.3750","low":"90.0625","close":"107.0000",
-                    "s_time":"200000","e_time":"180000","timediff":"-13"},
-                "g3203OutBlock1":page
-            });
-            let raw = payload.to_string();
-            let mut proof = ProviderProof {
-                provider: "ls".into(), endpoint_tr: "g3203".into(), http_status: 200,
-                response_hash: crate::candle_csv::sha(raw.as_bytes()), raw_response: raw,
-                request_hash: crate::candle_csv::sha(format!("fixture-page-{index}").as_bytes()),
-                response_at: "2026-09-10T00:00:00Z".into(), ..Default::default()
-            };
-            persist_provider_proof(root_str, &format!("b26-encoding-{index}"), &mut proof).unwrap();
-            raw_bytes += std::fs::metadata(root.join(&proof.raw_response_ref)).unwrap().len();
-            let mut received = crate::ls_rest::parse_g3203_candles(&payload);
-            crate::ls_overseas_chart::relabel_minute_bars_to_interval_start(&mut received, 1);
-            candles.extend(crate::us_candle_store::settled_store_bars(&received, "1m", Utc::now().timestamp()));
-            pages.push(proof);
-        }
-        let coordinate = "candle-store/us/1m/AAPL.csv";
-        let path = root.join(coordinate);
-        let rows = crate::candle_provenance::attribute_with(root_str, coordinate, &candles, "1m", pages).unwrap();
-        let proof_bytes = std::fs::metadata(crate::candle_provenance::path(root_str, &rows[0].proof_id)).unwrap().len();
-        let csv_bytes: usize = rows.iter().map(|row| row.encode().len()).sum();
-        let permit = crate::series_ledger_store::runtime_write(root_str).unwrap();
-        assert_eq!(crate::candle_wal::merge_runtime(&permit, root_str, &path, rows.as_slice(), "1m", crate::candle_wal::MergeMode::Upsert).unwrap(), 1320);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), csv_bytes as u64);
-        let wal = std::fs::read(crate::candle_wal::wal_path(root_str, coordinate)).unwrap();
-        assert!(wal.starts_with(b"NCW2"));
-        crate::candle_wal::test_committed_receipt(root_str, coordinate);
-        let req = RunRequest { market: "us".into(), symbols: vec!["AAPL".into()], ..Default::default() };
-        let consumed = super::super::data_loader::filter_backtest_minutes(candles, &req, crate::backtester::CandleInterval::Minute(1));
-        assert_eq!(starts.len(), 1320);
-        assert_eq!(consumed.len(), 960);
-        assert_eq!(crate::us_session::local_yyyymmdd_hhmmss_from_epoch(consumed[0].ts), ("20260909".into(), "040000".into()));
-        assert_eq!(crate::us_session::local_yyyymmdd_hhmmss_from_epoch(consumed[959].ts), ("20260909".into(), "195900".into()));
-        println!("B26 encoders: raw_pages=3 raw_rows={} raw_bytes={raw_bytes} csv_rows={} csv_bytes={csv_bytes} proof_bytes={proof_bytes} active_wal_bytes={} consumed_rows={}", starts.len(), rows.len(), wal.len(), consumed.len());
-        drop(permit);
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
     #[tokio::test]
     async fn badrow_shared_fixture_preserves_snapshot_and_rejects_warmup_only() {
