@@ -95,9 +95,11 @@ run_step "Track 9 생성물 드리프트" \
 
 if [[ "${validation_mode}" == "baseline" ]]; then
   run_step "시간대 행렬 (FAST, 기존 기본 판정)" \
+    env MTD_TEST_PYTHON="${TEST_PYTHON}" R_TEST_PYTHON="${TEST_PYTHON}" \
     bash "${ROOT}/scripts/tz-matrix-test.sh"
 else
   run_step "시간대 행렬 (전체 strict)" \
+    env MTD_TEST_PYTHON="${TEST_PYTHON}" R_TEST_PYTHON="${TEST_PYTHON}" \
     bash "${ROOT}/scripts/tz-matrix-test.sh" all --strict
 fi
 
@@ -110,7 +112,8 @@ for shell_test in "${shell_tests[@]}"; do
   run_step "shell test: ${shell_test##*/}" bash "${shell_test}"
 done
 
-run_in_dir "Rust tests" apps/open-trading-api/core-engine-rust cargo test
+run_in_dir "Rust tests" apps/open-trading-api/core-engine-rust \
+  env R_TEST_PYTHON="${TEST_PYTHON}" cargo test
 run_step "P0 startup O(WAL) actual CSV opens" \
   "${TEST_PYTHON}" "${ROOT}/scripts/test-core-startup-recovery.py"
 echo

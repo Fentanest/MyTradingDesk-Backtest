@@ -73,7 +73,7 @@ run_suite() {
 	n15-b1) (cd "$ROOT" && python3 apps/open-trading-api/tools/n15-b1/run.py) ;;
 	n160a-production) (cd "$ROOT" && python3 apps/open-trading-api/tools/n160a-preparation/run-production.py) ;;
 	gateway)   (cd "$ROOT/apps/open-trading-api/api-gateway-go"  && GOCACHE="$TZ_MATRIX_GO_CACHE" go test -count=1 ./... ) ;;
-	engine)    (cd "$ROOT/apps/open-trading-api/core-engine-rust" && cargo test -q ) ;;
+	engine)    (cd "$ROOT/apps/open-trading-api/core-engine-rust" && R_TEST_PYTHON="${R_TEST_PYTHON:-${MTD_TEST_PYTHON:-$ROOT/.venv-tests/bin/python}}" cargo test -q ) ;;
 	# LEAN chart epoch labels must be rendered in the market zone, never the
 	# host/container zone.  These tests cover KRX equity and per-symbol curves.
 	backtester) (cd "$ROOT" && CORE_ENGINE_PREPARE_BIN="$backtester_prepare_bin" \
