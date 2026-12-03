@@ -663,7 +663,6 @@ def test_validate_all_runs_ruff_upi_baseline_for_remaining_package() -> None:
         "apps/open-trading-api",
     ]
 
-
 def test_backtester_scripts_pin_checkout_backtester_on_pythonpath() -> None:
     for script, marker in (
         ("scripts/verify-repository-contracts.sh", "${BACKTESTER_DIR}${PYTHONPATH"),
@@ -676,3 +675,11 @@ def test_backtester_scripts_pin_checkout_backtester_on_pythonpath() -> None:
         text = (ROOT / script).read_text(encoding="utf-8")
         assert "apps/open-trading-api/backtester" in text
         assert marker in text, script
+
+
+def test_rust_test_runners_pass_shared_test_python() -> None:
+    validate = (ROOT / "scripts/validate-all.sh").read_text(encoding="utf-8")
+    matrix = (ROOT / "scripts/tz-matrix-test.sh").read_text(encoding="utf-8")
+    assert 'R_TEST_PYTHON="${TEST_PYTHON}" cargo test' in validate
+    assert validate.count('R_TEST_PYTHON="${TEST_PYTHON}" \\\n    bash "${ROOT}/scripts/tz-matrix-test.sh"') == 2
+    assert 'R_TEST_PYTHON="${R_TEST_PYTHON:-${MTD_TEST_PYTHON:-$ROOT/.venv-tests/bin/python}}" cargo test' in matrix

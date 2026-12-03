@@ -3,13 +3,11 @@ version: "1.0"
 metadata:
   name: "코스피 일봉 20이평 + 종목 일봉 돌파/15분 추가매수"
   description: "코스피 일봉이 20이평 위에 있고 종목 일봉 5/20/60/120 정배열 및 60-120 이격 확대를 확인한 뒤, 종목 일봉 20이평 돌파로 진입하고 15분봉 20이평 재돌파마다 추가매수하는 전략"
-  author: "Codx"
+  author: "기본 제공"
   tags:
-    - stage_builder
-    - multi_timeframe
-    - kospi
-    - scale_in
-    - sample
+    - "다중 주기"
+    - "코스피"
+    - "추가매수"
 
 strategy:
   id: kospi_daily_breakout_15m_scale_in

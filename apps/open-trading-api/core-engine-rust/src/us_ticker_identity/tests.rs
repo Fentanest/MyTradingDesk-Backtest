@@ -4,20 +4,21 @@ use super::*;
 fn tr1_registry_schema_duplicates_dates_and_approved_inventory() {
     let r = parse(SOURCE).unwrap();
     assert_eq!(r.entries.len(), 112);
-    assert_eq!(
-        r.entries
-            .iter()
-            .filter(|e| e.status == Status::ReuseConfirmed)
-            .count(),
-        17
-    );
-    assert_eq!(
-        r.entries
-            .iter()
-            .filter(|e| e.status == Status::IdentityUnverified)
-            .count(),
-        94
-    );
+    assert_eq!(r.revision, "TR-1-20261202-cik94");
+    for (status, count) in [
+        (Status::ReuseConfirmed, 98),
+        (Status::SameCompanySyntheticRows, 1),
+        (Status::SameCompanyVerified, 13),
+        (Status::IdentityUnverified, 0),
+    ] {
+        assert_eq!(
+            r.entries.iter().filter(|e| e.status == status).count(),
+            count,
+            "{status:?}"
+        );
+    }
+    assert_eq!(r.entries.iter().filter(|e| e.cik.is_some()).count(), 94);
+    assert!(r.entries[18..].iter().all(|e| e.cik.is_some()));
     for replacement in [
         SOURCE.replace("\"schema_version\": 2", "\"schema_version\": 3"),
         SOURCE.replace("2020-06-26", "2020-02-30"),
@@ -26,9 +27,46 @@ fn tr1_registry_schema_duplicates_dates_and_approved_inventory() {
     ] {
         assert!(parse(&replacement).is_err());
     }
-    let mut bad: serde_json::Value = serde_json::from_str(SOURCE).unwrap();
-    bad["entries"][18]["valid_from"] = "2020-01-01".into();
-    assert!(parse(&bad.to_string()).is_err());
+}
+
+#[test]
+fn tr1_registry_rejects_invalid_identity_fields_and_filter_boundaries() {
+    let mut input: serde_json::Value = serde_json::from_str(SOURCE).unwrap();
+    input["entries"] = serde_json::json!([entry("SPTM").unwrap()]);
+    for (field, value, error) in [
+        ("cik", "000123456", "invalid CIK"),
+        ("cik", "000123456x", "invalid CIK"),
+        ("cik", "0000000000", "invalid CIK"),
+        ("series_id", "X000006973", "invalid series ID"),
+        ("series_id", "S00000697", "invalid series ID"),
+        ("series_id", "S00000697x", "invalid series ID"),
+        (
+            "valid_from",
+            "2020-01-01",
+            "verified same-company identity cannot filter data",
+        ),
+    ] {
+        let mut bad = input.clone();
+        bad["entries"][0][field] = value.into();
+        assert_eq!(parse(&bad.to_string()).unwrap_err().to_string(), error);
+    }
+    for field in ["exchange", "cik"] {
+        let mut bad = input.clone();
+        bad["entries"][0][field] = serde_json::Value::Null;
+        assert!(parse(&bad.to_string()).is_err(), "missing {field}");
+    }
+
+    let unverified = input["entries"][0].as_object_mut().unwrap();
+    unverified.insert("status".into(), "identity_unverified".into());
+    for field in ["exchange", "cik", "series_id"] {
+        unverified.remove(field);
+    }
+    assert!(parse(&input.to_string()).is_ok());
+    input["entries"][0]["valid_from"] = "2020-01-01".into();
+    assert_eq!(
+        parse(&input.to_string()).unwrap_err().to_string(),
+        "unverified identity cannot filter data"
+    );
 }
 
 fn row(day: &str) -> Candle {
@@ -48,7 +86,7 @@ fn row(day: &str) -> Candle {
 }
 
 #[test]
-fn tr1_exact_boundaries_et_minutes_and_unverified_annotation() {
+fn tr1_exact_boundaries_et_minutes_and_synthetic_rows() {
     assert!(excluded("GPRO", "D", &row("2014-06-25")));
     assert!(!excluded("GPRO", "D", &row("2014-06-26")));
     assert!(excluded("GPRO", "1m", &row("2014-06-26")));
@@ -65,23 +103,48 @@ fn tr1_exact_boundaries_et_minutes_and_unverified_annotation() {
     real.volume = 0.;
     real.high = 11.;
     assert!(!excluded("SCKT", "D", &real));
-    assert!(!excluded("ACET", "D", &row("1970-01-02")));
-    assert_eq!(annotation("ACET")["status"], "identity_unverified");
-    assert_eq!(
-        summary()["identity_unverified"].as_array().unwrap().len(),
-        94
-    );
     assert!(
         !coordinate_excluded("", "candle-store/equity/krx/D/GPRO.csv", &row("1970-01-02")).unwrap()
     );
 }
 
 #[test]
+fn tr1_cik_verified_reuse_boundaries_and_same_company_rows() {
+    for (symbol, before, first_day) in [
+        ("ACET", "2020-09-15", "2020-09-16"),
+        ("NIO", "2018-09-11", "2018-09-12"),
+        ("QQQM", "2020-10-12", "2020-10-13"),
+        ("RNA", "2026-02-26", "2026-02-27"),
+    ] {
+        assert!(excluded(symbol, "D", &row(before)), "{symbol}");
+        assert!(!excluded(symbol, "D", &row(first_day)), "{symbol}");
+    }
+    assert_eq!(annotation("QQQM")["series_id"], "S000069448");
+    for symbol in ["ACV", "BGH", "SPTM"] {
+        let old = row("1970-01-02");
+        assert!(!excluded(symbol, "D", &old), "{symbol}");
+        let coordinate = format!("candle-store/us/W/{symbol}.csv");
+        assert!(!coordinate_excluded("", &coordinate, &old).unwrap());
+        assert!(retain_projected_date(&coordinate, "19700102", false, 1));
+        assert_eq!(annotation(symbol)["status"], "same_company_verified");
+    }
+    assert_eq!(summary()["identity_unverified"], serde_json::json!([]));
+}
+
+#[test]
 fn tr1_observation_marks_identity_without_changing_rows() {
     let f = crate::ls_rest::OverseasChartFetch::default();
-    let metadata = crate::us_chart_observation::minute_metadata("ACET", &[], &f);
-    assert_eq!(metadata["ticker_identity"]["status"], "identity_unverified");
+    let metadata = crate::us_chart_observation::minute_metadata("ACV", &[], &f);
+    assert_eq!(
+        metadata["ticker_identity"],
+        serde_json::json!({
+            "status": "same_company_verified", "exchange": "NYS",
+            "cik": "0001636289", "series_id": null, "valid_from": null,
+            "checked_on": "2026-12-02", "registry_revision": "TR-1-20261202-cik94"
+        })
+    );
     assert_eq!(metadata["contract"], "uc2_api_observation_v1");
+    assert_eq!(metadata["sessions"], serde_json::json!([]));
 }
 
 #[test]

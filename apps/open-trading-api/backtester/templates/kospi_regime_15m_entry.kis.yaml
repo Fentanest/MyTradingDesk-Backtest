@@ -2,11 +2,10 @@ version: "1.0"
 
 metadata:
   name: "코스피 일봉 레짐 + 15분봉 진입"
-  description: "코스피 일봉이 20이평 위에 있을 때만 종목 15분봉 5/20 골든크로스로 진입하고, 15분봉 데드크로스로 청산하는 전략입니다."
-  author: "Claude"
+  description: "코스피 일봉이 20이평 위에 있을 때만 종목 15분봉 5/20 골든크로스로 진입하고, 15분봉 데드크로스로 청산하는 전략"
+  author: "기본 제공"
   tags:
-    - multi_timeframe
-    - xcheck
+    - "다중 주기"
 
 strategy:
   id: kospi_regime_15m_entry

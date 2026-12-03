@@ -367,14 +367,17 @@ years=read_years(path); assert len(years)==1
 print('R-1 LEAN historical=12 year=1 direct; network=0')
 "#;
     let backtester = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../backtester");
-    let python = std::env::var_os("R_TEST_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| backtester.join(".venv/bin/python"));
-    let python = if python.exists() {
-        python
-    } else {
-        PathBuf::from("python3")
-    };
+    let repo_venv = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.venv-tests/bin/python");
+    let python = [
+        std::env::var_os("R_TEST_PYTHON").map(PathBuf::from),
+        std::env::var_os("MTD_TEST_PYTHON").map(PathBuf::from),
+        Some(repo_venv),
+        Some(backtester.join(".venv/bin/python")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.exists())
+    .unwrap_or_else(|| PathBuf::from("python3"));
     let output = Command::new(python)
         .args(["-c", script, root])
         .env("PYTHONPATH", &backtester)

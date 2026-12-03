@@ -432,19 +432,50 @@ mod tests {
             ..RunRequest::default()
         };
 
-        let result = run(&req, &map, Some(&buy), None, None, None).unwrap();
+        let mut result = run(&req, &map, Some(&buy), None, None, None).unwrap();
         let store = JobStore::new();
-        store.submit(&req, "job-1");
+        let pending = serde_json::to_value(store.submit(&req, "job-1")).unwrap();
+        assert!(pending.get("data_warnings_count").is_none());
+        assert!(pending.get("membership_ledger_unavailable").is_none());
         store.mark_running("job-1", "fetching candles");
+        result.data_warnings = vec!["구성 이력 읽기 실패".into(), "가격 급변".into()];
+        result.membership_evidence = vec![crate::master::PointInTimeMembershipEvidence {
+            symbol: "005930".into(),
+            status: "ledger_unavailable".into(),
+            reason: "구성 이력 읽기 실패".into(),
+            requested_start: req.start_date.clone(),
+            requested_end: req.end_date.clone(),
+            generation: None,
+            source: None,
+            first_observed_date: None,
+            last_observed_date: None,
+            terminal_position_policy: None,
+        }];
         store.save_result("job-1", &result);
 
-        assert_eq!(store.list().len(), 1);
+        let listed = store.list();
+        assert_eq!(listed.len(), 1);
         let status = store.status("job-1").expect("status");
         assert_eq!(status.state, "completed");
         assert!(status.result_available);
         assert!(status.error.is_none());
+        let listed_json = serde_json::to_value(&listed[0]).unwrap();
+        assert_eq!(listed_json["data_warnings_count"], 2);
+        assert_eq!(listed_json["membership_ledger_unavailable"], true);
         assert!(store.result("job-1").is_some());
         assert!(store.remove("job-1"));
+
+        result.data_warnings.clear();
+        store.save_result("unsubmitted", &result);
+        let ledger_only = serde_json::to_value(&store.list()[0]).unwrap();
+        assert!(ledger_only.get("data_warnings_count").is_none());
+        assert_eq!(ledger_only["membership_ledger_unavailable"], true);
+
+        result.membership_evidence.clear();
+        store.save_result("unsubmitted", &result);
+        let clean = serde_json::to_value(&store.list()[0]).unwrap();
+        assert!(clean.get("data_warnings_count").is_none());
+        assert!(clean.get("membership_ledger_unavailable").is_none());
     }
 
     #[test]

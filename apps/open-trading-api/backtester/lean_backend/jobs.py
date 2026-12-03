@@ -29,7 +29,7 @@ class JobRecord:
     logs: list[str] = field(default_factory=list)
 
     def snapshot(self) -> dict[str, Any]:
-        return {
+        snapshot = {
             "job_id": self.job_id,
             "state": self.state,
             "progress": self.progress,
@@ -44,6 +44,13 @@ class JobRecord:
             "error": self.error,
             "logs": list(self.logs),
         }
+        if isinstance(self.result, dict):
+            snapshot["data_warnings_count"] = len(self.result.get("data_warnings") or [])
+            snapshot["membership_ledger_unavailable"] = any(
+                isinstance(evidence, dict) and evidence.get("status") == "ledger_unavailable"
+                for evidence in (self.result.get("membership_evidence") or [])
+            )
+        return snapshot
 
     def to_dict(self) -> dict[str, Any]:
         return {

@@ -20,10 +20,16 @@ async fn tr1_dry_run_apply_hashes_all_periods_and_calendar_recovery() {
             fixture(root_path, period, symbol, &format!("{OLD}{NOW}"));
         }
     }
-    let unknown = fixture(root_path, "D", "ACET", OLD);
-    let unknown_before = fs::read(&unknown).unwrap();
-    let p = plan(root_path).unwrap();
-    assert_eq!(p.files.len(), 15);
+    fixture(root_path, "D", "ACET", &format!("{OLD}{NOW}"));
+    let same_company = fixture(root_path, "D", "ACV", OLD);
+    let same_company_before = fs::read(&same_company).unwrap();
+    let mut p = plan(root_path).unwrap();
+    assert_eq!(p.files.len(), 16);
+    assert!(p.excluded.is_empty());
+    assert!(p
+        .files
+        .iter()
+        .any(|f| f.coordinate == "candle-store/us/D/ACET.csv"));
     assert!(!root_path.join("candle-store/_quarantine").exists());
     for f in &p.files {
         assert_eq!(
@@ -31,6 +37,17 @@ async fn tr1_dry_run_apply_hashes_all_periods_and_calendar_recovery() {
             f.before_sha256
         );
     }
+    let (out_of_scope, _, _) = describe(&root, "candle-store/us/D/ACV.csv", OLD).unwrap();
+    p.files.push(out_of_scope);
+    assert_eq!(
+        apply(root_path, &p, |_| Ok(()))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "coordinate outside cleanup scope"
+    );
+    p.files.pop();
+    assert!(!root_path.join("candle-store/_quarantine").exists());
     apply(root_path, &p, |_| Ok(())).await.unwrap();
     for f in &p.files {
         assert_eq!(f.moved_rows, 1);
@@ -46,10 +63,10 @@ async fn tr1_dry_run_apply_hashes_all_periods_and_calendar_recovery() {
         assert_eq!(fs::read(dir.join("rejected.csv")).unwrap(), OLD.as_bytes());
         assert!(crate::candle_wal::is_committed(&root, &f.coordinate));
     }
-    assert_eq!(fs::read(unknown).unwrap(), unknown_before);
+    assert_eq!(fs::read(same_company).unwrap(), same_company_before);
     // Existing updater/UC-3 merge entry now projects normally, even if the
     // response repeats the former security's holiday. No calendar weakening.
-    for symbol in ["GPRO", "INMD", "LOOP"] {
+    for symbol in ["GPRO", "INMD", "LOOP", "ACET"] {
         crate::us_candle_store::merge_write(
             &root,
             "D",
@@ -159,7 +176,7 @@ async fn tr1_sckt_synthetic_only_and_changed_input_refused() {
 }
 
 #[tokio::test]
-async fn tr1_unknown_rows_unchanged_and_domestic_guard_excluded() {
+async fn tr1_same_company_rows_unchanged_and_domestic_guard_excluded() {
     let temp = super::super::tests::TempRoot::new();
     let root = temp.0.clone();
     let _owner = crate::series_ledger_store::test_owner(&root);
@@ -168,13 +185,10 @@ async fn tr1_unknown_rows_unchanged_and_domestic_guard_excluded() {
         Candle::new(86400, 10., 11., 9., 10., 100.),
         Row::parse(NOW.trim()).unwrap().candle,
     ];
-    crate::us_candle_store::merge_write(root, "D", "ACET", &rows)
+    crate::us_candle_store::merge_write(root, "D", "ACV", &rows)
         .await
         .unwrap();
-    assert_eq!(
-        crate::us_candle_store::read_candles(root, "D", "ACET"),
-        rows
-    );
+    assert_eq!(crate::us_candle_store::read_candles(root, "D", "ACV"), rows);
     assert!(!coordinate_excluded(root, "candle-store/krx/D/GPRO.csv", &rows[0]).unwrap());
 }
 
@@ -204,13 +218,13 @@ fn tr1_cli_dry_run_requires_explicit_plan_and_refuses_tampered_plan() {
 }
 
 #[test]
-fn tr1_projection_retires_old_dates_preserves_unverified_and_sckt_real_dates() {
+fn tr1_projection_retires_old_dates_preserves_same_company_and_sckt_real_dates() {
     let temp = super::super::tests::TempRoot::new();
     let root = temp.0.clone();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let root = root.to_str().unwrap();
     let rows = [Row::parse(NOW.trim()).unwrap()];
-    for symbol in ["GPRO", "ACET", "SCKT"] {
+    for symbol in ["GPRO", "ACET", "ACV", "SCKT"] {
         let c = format!("candle-store/us/D/{symbol}.csv");
         let mut existing =
             crate::data_integrity_ledger::project_wal_coordinate(root, &c, None, &rows, None)
@@ -226,7 +240,7 @@ fn tr1_projection_retires_old_dates_preserves_unverified_and_sckt_real_dates() {
             None,
         )
         .unwrap();
-        assert_eq!(projected.dates.len(), if symbol == "ACET" { 2 } else { 1 });
+        assert_eq!(projected.dates.len(), if symbol == "ACV" { 2 } else { 1 });
     }
     assert!(retain_projected_date(
         "candle-store/us/D/SCKT.csv",
@@ -398,7 +412,10 @@ fn tr1_fix1_operating_readonly_plan() {
     println!("TR1_PLAN_JSON={}", serde_json::to_string(&p).unwrap());
     let mut expected = BTreeSet::new();
     for e in &registry().entries {
-        if e.status == Status::IdentityUnverified {
+        if matches!(
+            e.status,
+            Status::IdentityUnverified | Status::SameCompanyVerified
+        ) {
             continue;
         }
         for period in ["D", "W", "M", "Y", "1m"] {
@@ -422,9 +439,11 @@ fn tr1_fix1_operating_readonly_plan() {
         observed
             .iter()
             .map(|c| c.rsplit('/').next().unwrap())
+            .filter(|file| entry(file.trim_end_matches(".csv")).unwrap().cik.is_none())
             .collect::<BTreeSet<_>>()
             .len(),
-        18
+        18,
+        "operating snapshot must cover all 18 original cleanup symbols"
     );
     assert_eq!(
         p.files
