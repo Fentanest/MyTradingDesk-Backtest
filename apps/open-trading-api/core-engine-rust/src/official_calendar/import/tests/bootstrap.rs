@@ -264,5 +264,26 @@ fn historical_projection_from_public_bundle() {
     assert!(retained.entries.contains(&existing));
     assert!(!retained.entries.iter().any(|e| e.date == "19851228"));
     assert!(retained.entries.iter().any(|e| e.date == "19981118"));
+
+    // Model a full-history publication that fits the byte budget in compact
+    // JSON. The same budget still rejects overflow without changing the ledger.
+    let previous_bytes = fs::read(ledger_path(&root)).unwrap();
+    let compact_limit = serde_json::to_vec(&retained).unwrap().len() as u64 + 1;
+    assert!(previous_bytes.len() as u64 > compact_limit);
+    assert!(ledger::write_market_ledger(
+        &root,
+        &retained,
+        compact_limit - 1,
+        retained.entries.len(),
+    )
+    .is_err());
+    assert_eq!(fs::read(ledger_path(&root)).unwrap(), previous_bytes);
+    ledger::write_market_ledger(&root, &retained, compact_limit, retained.entries.len()).unwrap();
+    let compact_bytes = fs::read(ledger_path(&root)).unwrap();
+    assert_eq!(compact_bytes.len() as u64, compact_limit);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&compact_bytes).unwrap(),
+        serde_json::from_slice::<Value>(&previous_bytes).unwrap(),
+    );
     fs::remove_dir_all(root).unwrap();
 }
