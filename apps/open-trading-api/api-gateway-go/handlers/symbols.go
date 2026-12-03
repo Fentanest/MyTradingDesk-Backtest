@@ -246,15 +246,12 @@ func lsOverseasSymbolSearchHandler(store *lsOverseasSymbolStore) fiber.Handler {
 			if exgubun == "0" {
 				return true
 			}
-			if row.Exchange != "" {
-				return lsOverseasExchangeGroup(row.Exchange) == exgubun
-			}
-			return lsOverseasExchangeGroup(row.ExchCD) == exgubun
+			return lsOverseasRowGroup(row) == exgubun
 		}
 		profile := "prod"
 
 		scored := make([]scoredLSOverseasSymbol, 0, limit)
-		seen := map[string]bool{}
+		seen := map[string]int{}
 		add := func(row lsOverseasSymbol, score int) {
 			row.Symbol = strings.ToUpper(strings.TrimSpace(row.Symbol))
 			if row.Symbol == "" {
@@ -273,10 +270,18 @@ func lsOverseasSymbolSearchHandler(store *lsOverseasSymbolStore) fiber.Handler {
 				key = row.Exchange + ":" + row.Symbol
 			}
 			key = strings.ToUpper(key)
-			if seen[key] {
+			if at, dup := seen[key]; dup {
+				// A confirmed venue completes an unconfirmed row with the same key.
+				if scored[at].row.Exchange == "" && row.Exchange != "" {
+					scored[at].row.Exchange = row.Exchange
+					scored[at].row.ExchangeName = row.ExchangeName
+					if score > scored[at].score {
+						scored[at].score = score
+					}
+				}
 				return
 			}
-			seen[key] = true
+			seen[key] = len(scored)
 			scored = append(scored, scoredLSOverseasSymbol{score: score, row: row})
 		}
 
@@ -298,7 +303,7 @@ func lsOverseasSymbolSearchHandler(store *lsOverseasSymbolStore) fiber.Handler {
 		// in the answer (this does not prove the other venue has none).
 		probeIncomplete, probeFound := false, false
 		for _, row := range items {
-			if strings.EqualFold(row.Symbol, upperQuery) && matchesExchange(row) {
+			if strings.EqualFold(row.Symbol, upperQuery) && row.Exchange != "" && matchesExchange(row) {
 				masterHasTicker = true
 				break
 			}
@@ -332,7 +337,12 @@ func lsOverseasSymbolSearchHandler(store *lsOverseasSymbolStore) fiber.Handler {
 					probeIncomplete = true
 					continue
 				}
-				probeFound = probeFound || matchesExchange(probe.row)
+				if confirmed := enrichLSOverseasSymbol(probe.row); confirmed.Exchange == "" {
+					// g3104 named no venue: the listing exists but its venue is unconfirmed.
+					probeIncomplete = true
+				} else {
+					probeFound = probeFound || matchesExchange(confirmed)
+				}
 				add(probe.row, lsOverseasScoreExactSymbol+lsOverseasScoreSubstring)
 			}
 		}
@@ -522,7 +532,7 @@ func (s *lsOverseasSymbolStore) load(_ context.Context, profile string, natcode 
 			all, fetchedAt, stale, err := s.loadLocked(profile, natcode, "0")
 			group := make([]lsOverseasSymbol, 0, len(all))
 			for _, row := range all {
-				if lsOverseasExchangeGroup(row.Exchange) == exgubun {
+				if lsOverseasRowGroup(row) == exgubun {
 					group = append(group, row)
 				}
 			}
@@ -787,6 +797,15 @@ func lsOverseasExchangeGroup(exchange string) string {
 	}
 }
 
+// lsOverseasRowGroup is the LS group of a row: its confirmed venue, else the
+// transport group of its exchcd (a venue-less group 81 row is still group 1).
+func lsOverseasRowGroup(row lsOverseasSymbol) string {
+	if row.Exchange != "" {
+		return lsOverseasExchangeGroup(row.Exchange)
+	}
+	return lsOverseasExchangeGroup(row.ExchCD)
+}
+
 // LS uses one transport group for NYSE and AMEX. A named venue is
 // narrower; raw LS group aliases (1 and 81) still select both venues.
 func lsOverseasSearchVenue(exchange string) string {
@@ -906,6 +925,14 @@ func enrichLSOverseasSymbol(row lsOverseasSymbol) lsOverseasSymbol {
 		if rowExchange != "" && assist.Exchange != rowExchange {
 			continue
 		}
+		if rowExchange == "" {
+			// Only a verified assist venue in the row's own LS group completes it.
+			if group := lsOverseasExchangeGroup(row.ExchCD); group == "0" || lsOverseasExchangeGroup(assist.Exchange) != group {
+				continue
+			}
+			row.Exchange = assist.Exchange
+			rowExchange = assist.Exchange
+		}
 		if row.KoreanName == "" {
 			row.KoreanName = assist.KoreanName
 		}
@@ -918,7 +945,7 @@ func enrichLSOverseasSymbol(row lsOverseasSymbol) lsOverseasSymbol {
 		if len(row.Aliases) == 0 {
 			row.Aliases = append([]string(nil), assist.Aliases...)
 		}
-		if row.ExchangeName == "" && rowExchange != "" {
+		if row.ExchangeName == "" {
 			row.ExchangeName = assist.ExchangeName
 		}
 		return row
