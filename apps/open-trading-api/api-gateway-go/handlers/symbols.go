@@ -396,6 +396,19 @@ func lsOverseasSymbolSearchHandler(store *lsOverseasSymbolStore) fiber.Handler {
 		} else if probeIncomplete && !probeFound {
 			response["partial"] = true
 		}
+		// Rows without a confirmed venue are listings, not misses: say so.
+		unconfirmed := 0
+		for _, item := range scored {
+			if item.row.Exchange == "" {
+				unconfirmed++
+			}
+		}
+		if unconfirmed > 0 {
+			response["partial"] = true
+			if response["warning"] == nil {
+				response["warning"] = fmt.Sprintf("거래소 미확인 %d건 — 티커로 검색하면 거래소를 확인합니다", unconfirmed)
+			}
+		}
 		return c.JSON(response)
 	}
 }

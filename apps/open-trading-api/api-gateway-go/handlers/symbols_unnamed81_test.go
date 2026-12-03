@@ -40,11 +40,15 @@ func (fakeLSOverseasUnnamed81Client) CallWithContinuation(ctx context.Context, p
 	in, _ := body["g3190InBlock"].(map[string]any)
 	rows := []any{}
 	if in["exgubun"] == "1" {
-		for _, symbol := range []string{"ZZV1", "ZNY1", "ZAM1", "KO"} {
-			rows = append(rows, map[string]any{
+		for _, symbol := range []string{"ZZV1", "ZNY1", "ZAM1", "KO", "NET"} {
+			row := map[string]any{
 				"keysymbol": "81" + symbol, "natcode": "US", "exchcd": "81", "symbol": symbol,
 				"seccode": "81" + symbol, "engname": symbol + " INC", "currency": "USD",
-			})
+			}
+			if symbol == "NET" {
+				row["korname"], row["engname"] = "클라우드플레어", "CLOUDFLARE INC"
+			}
+			rows = append(rows, row)
 		}
 	}
 	payload := map[string]any{
@@ -89,6 +93,7 @@ func settleLSOverseasStore(t *testing.T, store *lsOverseasSymbolStore) {
 type unnamed81Result struct {
 	exchanges map[string]string
 	partial   bool
+	warning   string
 	hasMaster bool
 }
 
@@ -108,12 +113,13 @@ func newUnnamed81App(t *testing.T) func(query, exchange string) unnamed81Result 
 		var body struct {
 			Items   []struct{ Symbol, Exchange string } `json:"items"`
 			Partial bool                                `json:"partial"`
+			Warning string                              `json:"warning"`
 			Master  string                              `json:"master_fetched_at"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || resp.StatusCode != http.StatusOK {
 			t.Fatalf("q=%s exchange=%s status=%d err=%v", query, exchange, resp.StatusCode, err)
 		}
-		out := unnamed81Result{exchanges: map[string]string{}, partial: body.Partial, hasMaster: body.Master != ""}
+		out := unnamed81Result{exchanges: map[string]string{}, partial: body.Partial, warning: body.Warning, hasMaster: body.Master != ""}
 		for _, item := range body.Items {
 			out.exchanges[item.Symbol] = item.Exchange
 		}
@@ -193,5 +199,20 @@ func TestLSOverseasLegacyCacheIsNotReused(t *testing.T) {
 	}
 	if items, _, found := store.loadDisk("US", "1"); found {
 		t.Fatalf("legacy cache reused: %v", items)
+	}
+}
+
+// A venue-less row the assist table cannot place (NET, no g3104 for a name
+// search) is returned unconfirmed and flagged partial with a warning, so the
+// UI can tell it from "no such symbol".
+func TestLSOverseasUnconfirmedRowFromNameSearchIsPartialWithWarning(t *testing.T) {
+	search := newUnnamed81App(t)
+	settled(t, search, "ZZV1", "1")
+	got := settled(t, search, "클라우드플레어", "1")
+	if venue, ok := got.exchanges["NET"]; !ok || venue != "" || !got.partial || got.warning == "" {
+		t.Fatalf("NET=%q ok=%v partial=%v warning=%q", venue, ok, got.partial, got.warning)
+	}
+	if got := search("클라우드플레어", "nyse"); len(got.exchanges) != 0 {
+		t.Fatalf("explicit nyse leaked unconfirmed row: %v", got.exchanges)
 	}
 }
