@@ -6959,7 +6959,9 @@ mod tests {
 
     #[test]
     fn open_is_read_only_until_mutation_and_interrupted_work_requeues_durably() {
-        let (root, service) = service("lazy-open");
+        let fixture = crate::test_temp::TestTempDir::new("candle-ingestion-lazy-open");
+        let root = fixture.join("data");
+        let service = CandleIngestionService::open(&root.to_string_lossy()).unwrap();
         assert!(!root.exists());
         service.register_seed_manifest().unwrap();
         let id = service.snapshot()[0].request_id.clone();
@@ -6984,7 +6986,6 @@ mod tests {
         let persisted =
             std::fs::read_to_string(root.join("candle-ingestion/requests.json")).unwrap();
         assert!(persisted.contains("\"wake_pending\": true"));
-        let _ = std::fs::remove_dir_all(root);
     }
 
     async fn assert_recollection_rejected_without_transport(
