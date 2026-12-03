@@ -639,20 +639,27 @@ mod bootstrap;
 #[test]
 fn import_year_rollover_requires_next_year_scope_with_fixed_clock() {
     use chrono::TimeZone;
-    let (root, _v, b) = fixture();
     let now = Utc.with_ymd_and_hms(2026, 12, 3, 0, 0, 0).unwrap();
     let day = "20270102";
-    // Pin the download clock too so nothing depends on the wall clock.
-    let state_path = root.join(STORE).join("state.json");
-    let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    state["current"]["downloaded_at"] = json!(now.to_rfc3339());
-    write(&state_path, &state);
+    // Each case gets a fresh fixture; the download clock is pinned too so
+    // nothing depends on the wall clock.
+    let pinned = || {
+        let (root, _v, b) = fixture();
+        let state_path = root.join(STORE).join("state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        state["current"]["downloaded_at"] = json!(now.to_rfc3339());
+        write(&state_path, &state);
+        (root, b)
+    };
     // The 2027 row sits in the 2026 file and krx-2027 has no scope: fail closed.
+    let (root, b) = pinned();
     let held = install_krx_row(&root, day, 2026, None);
     let err = held.projection("kr", "krx", day, now).unwrap_err().to_string();
     assert!(err.contains("held/stale/absent"), "{err}");
     assert!(b.projection("kr", "krx", day, now).is_err());
+    fs::remove_dir_all(root).unwrap();
     // calendar-2027.json plus a valid krx-2027 scope admits it, then it expires.
+    let (root, _b) = pinned();
     let ok = install_krx_row(&root, day, 2027, Some(now));
     let (row, _) = ok.projection("kr", "krx", day, now).unwrap();
     assert!(ok.entry(&row, now).is_ok());
