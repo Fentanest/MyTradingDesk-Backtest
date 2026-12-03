@@ -4905,8 +4905,8 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         regular_target,
         weekend_now: None,
     };
-    // NB1: 창 제한 없음 — 일일 갱신은 끝날 때까지 돈다(재시도 대기도 기한 없이 허용).
-    let policy = incremental::Policy::unbounded();
+    // Daily-family work retains its unbounded daily admission.
+    let mut policy = incremental::Policy::unbounded();
     let minute_start = legs.iter().position(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
         .unwrap_or(legs.len());
     let has_minute_work = legs[minute_start..].iter()
@@ -4944,6 +4944,16 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             }
             return;
         }
+    }
+    if has_minute_work && env_bool("US_CANDLE_UPDATE_ENABLED", false) {
+        // Yield the minute lane at the next existing D trigger. A high-volume
+        // frozen minute manifest must not hold the updater lock into that run.
+        let (hour, minute) = crate::backfill_util::parse_hhmm_or(
+            &env_str("US_CANDLE_UPDATE_AT_ET", US_UPDATE_AT_ET_DEFAULT), US_UPDATE_AT_ET_DEFAULT_HM,
+        );
+        let next_daily = next_et_fire_after(started.timestamp(), hour, minute);
+        let seconds = (next_daily - Utc::now().timestamp()).max(0) as u64;
+        policy.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds));
     }
     if let Err(error) = incremental::run(
         &state.data_root,
@@ -5894,7 +5904,7 @@ fn schedule_deepen(state: Arc<EngineState>, max_calls: u32) -> bool {
 /// 미장 적재 스케줄러 두 벌.
 ///
 /// 1. **증분** — ET `US_CANDLE_UPDATE_AT_ET`(기본 [`US_UPDATE_AT_ET_DEFAULT`] = 16:00
-///    = KST 05:00(EDT) / 06:00(EST)), 끝날 때까지 돈다(창 제한 없음 — NB1). 「전체」면
+///    = KST 05:00(EDT) / 06:00(EST)), 일봉 계열부터 돈다. 분봉 레인은 다음 발화에서 양보한다. 「전체」면
 ///    같은 발화에서 백필 캠페인도 이어 간다([`start_target_campaign`]).
 /// 2. **야간 딥닝** — KST `US_CANDLE_DEEPEN_AT_KST`(기본 05:30). 정기 갱신에 레그
 ///    경계마다 양보하며 call-count 기본 종료조건은 없다.
@@ -5935,12 +5945,11 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
                 start_target_campaign(update_state.clone(), "scheduled_et");
             }
         });
-        // 요구 4 — 이 한 줄이 "스케줄이 먹었다"의 유일한 부팅 증거다. NB1: 창 제한은
-        // 없다 — 국장 캔들은 한투라 LS 를 쓰지 않는다.
+        // 부팅 시 일봉 계열 발화 시각과 분봉 레인의 양보 시점을 기록한다.
         let (kst_edt, kst_est) = et_fire_kst_projection(uh, um);
         tracing::info!(
             "us candle updater: 매일 ET {uh:02}:{um:02} 증분 = KST {}(EDT) / {}(EST), \
-             끝날 때까지(창 제한 없음), operator call guard {}",
+             일봉 계열 우선, 분봉 레인은 다음 발화에서 양보, operator call guard {}",
             fmt_minute_of_day(kst_edt),
             fmt_minute_of_day(kst_est),
             call_guard_summary(update_calls),
