@@ -31,7 +31,7 @@ ENV TZ=Asia/Seoul
 
 WORKDIR /app
 COPY --from=builder /src/api-gateway-go/api-gateway ./
-COPY contracts/candle-slot-contract.json contracts/domestic-session-contract.json contracts/us-session-contract.json /app/contracts/
+COPY contracts/candle-slot-contract.json contracts/domestic-session-contract.json contracts/us-session-contract.json contracts/calendar-projection-contract.json /app/contracts/
 COPY contracts/candle-slot-fixtures.json /app/contracts/
 # C2 native official replay: reviewed semantics plus the bound wire schema.
 COPY contracts/official-calendar-v1.schema.json /app/contracts/

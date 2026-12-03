@@ -1,0 +1,11 @@
+{
+  "_doc": [
+    "Extends us-session-contract.json for public calendar imports.",
+    "An evidenced US regular close at the given ET start enables the after window below. Other special closes leave the after window unverified.",
+    "KRX regular_break notes preserve a historical intraday recess inside the regular session's daily envelope.",
+    "The recess is replayed as provenance metadata. Consumers of the daily envelope must not infer uninterrupted trading from it.",
+    "Source grades are per contributing venue and come from the manifest scope basis. Legacy scopes without basis imply official_verified."
+  ],
+  "us_early_close_after": {"start": "13:00:00", "end": "17:00:00"},
+  "krx_regular_break_note_prefix": "regular_break="
+}
