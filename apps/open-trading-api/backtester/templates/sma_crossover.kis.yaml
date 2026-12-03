@@ -1,14 +1,14 @@
 version: "1.0"
 
 metadata:
-  name: "SMA 골든/데드 크로스"
-  description: "단기 SMA가 장기 SMA를 상향 돌파하면 매수 (골든크로스), 하향 돌파하면 매도 (데드크로스)"
-  author: "kis_backtest"
+  name: "이동평균 골든/데드 크로스"
+  description: "단기 이동평균이 장기 이동평균을 상향 돌파하면 매수(골든크로스), 하향 돌파하면 매도(데드크로스)"
+  author: "기본 제공"
   tags:
-    - trend
-    - sma
-    - crossover
-    - golden_cross
+    - "추세"
+    - "이동평균"
+    - "교차"
+    - "골든크로스"
 
 strategy:
   id: sma_crossover

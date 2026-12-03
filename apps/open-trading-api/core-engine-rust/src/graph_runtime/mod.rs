@@ -6,6 +6,9 @@ pub mod state;
 pub mod risk_policy;
 
 #[cfg(test)]
+mod default_template_signal_tests;
+
+#[cfg(test)]
 mod u7_tests;
 
 #[cfg(test)]
