@@ -201,8 +201,6 @@ fail_rename() {
     printf 'second A\n' > "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
     seed
     cp "$managed" "$sandbox/managed-a"
-    old_id=$(stat -c '%i:%s:%Y' "$disk/$name")
-    second_old_id=$(stat -c '%i:%s:%Y' "$disk/second.kis.yaml")
     printf 'B\n' > "$DEFAULT_TEMPLATES_DIR/$name"
     printf 'second B\n' > "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
   }
@@ -216,8 +214,8 @@ fail_rename() {
     cmp "$managed" "$sandbox/managed-a"
     cmp "$disk/$name" "$DEFAULT_TEMPLATES_DIR/$name"
     cmp "$disk/second.kis.yaml" "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
-    assert_intent "$name" "$old_id"
-    assert_intent second.kis.yaml "$second_old_id"
+    assert_intent "$name" INSTALLED
+    assert_intent second.kis.yaml INSTALLED
   }
 
   seed_a "upgrade"
@@ -255,6 +253,39 @@ fail_rename() {
     test ! -e "$pending"
   done
 
+  seed_a "linked-before-rename"
+  ln "$disk/$name" "$sandbox/before-backup"
+  old_id=$(stat -c '%i:%s:%Y:%h' "$disk/$name")
+  fail_rename "$name"
+  read -r prepared_sha prepared_old prepared_new prepared_name < "$pending"
+  test "$prepared_sha" = "$(sha256sum < "$DEFAULT_TEMPLATES_DIR/$name" | cut -d' ' -f1)"
+  test "$prepared_old" = "$old_id"
+  test -n "$prepared_new"
+  test "$prepared_name" = "$name"
+  cmp "$disk/$name" <(printf 'A\n')
+  seed
+  cmp "$disk/$name" <(printf 'B\n')
+  assert_manifest "$name" second.kis.yaml
+
+  for scenario in restored-link restored-link-same-count; do
+    seed_a "$scenario"
+    backup="$sandbox/link-backup"
+    ln "$disk/$name" "$backup"
+    old_id=$(stat -c '%i:%s:%Y:%h' "$disk/$name")
+    interrupt_b
+    mv -fT -- "$backup" "$disk/$name"
+    test "$(stat -c '%i:%s:%Y' "$disk/$name")" = "${old_id%:*}"
+    if [ "$scenario" = restored-link-same-count ]; then
+      ln "$disk/$name" "$backup"
+      test "$(stat -c '%i:%s:%Y:%h' "$disk/$name")" = "$old_id"
+      # Leave the link in place until settlement to exercise INSTALLED.
+    fi
+    seed
+    cmp "$disk/$name" <(printf 'A\n')
+    assert_manifest "USER_MODIFIED  $name" second.kis.yaml
+    test ! -e "$pending"
+  done
+
   seed_a "reseed"
   printf 'edited\n' > "$disk/$name"
   seed
@@ -263,7 +294,7 @@ fail_rename() {
   printf 'C\n' > "$DEFAULT_TEMPLATES_DIR/$name"
   fail_rename "${managed##*/}"
   assert_manifest "USER_MODIFIED  $name" second.kis.yaml
-  assert_intent "$name" NONE
+  assert_intent "$name" INSTALLED
   seed
   assert_manifest "$name" second.kis.yaml
   printf 'E\n' > "$DEFAULT_TEMPLATES_DIR/$name"
@@ -284,7 +315,7 @@ fail_rename() {
   cmp "$disk/$name" <(printf 'C\n')
   assert_manifest "$name" second.kis.yaml
 )
-echo 'Settled interrupted upgrades, preserved restored A, and updated reseeded and temporarily absent templates.'
+echo 'Recovered pre-rename interruptions and preserved original and hard-link restorations.'
 
 # A non-regular manifest must never be followed or replaced.
 rm "$managed"

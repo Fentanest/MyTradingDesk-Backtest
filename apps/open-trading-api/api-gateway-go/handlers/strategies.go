@@ -306,14 +306,15 @@ func templateFile(dirs []string, dir, name string) string {
 	if data, _ := readRegularTemplateFile(pending); data != nil {
 		if record, exists := templateManifestRow(data, name); exists {
 			fields := strings.Fields(record)
-			identity := templateFileIdentity(diskInfo)
+			identity, previousIdentity := templateFileIdentities(diskInfo)
 			if len(fields) != 3 || identity == "" {
 				return path
 			}
 			if identity == fields[2] && diskSHA == fields[0] {
 				return imagePath
 			}
-			if identity != fields[1] {
+			// An INSTALLED entry only recognizes the new file.
+			if previousIdentity != fields[1] {
 				return path
 			}
 		}
@@ -349,11 +350,12 @@ func templateFile(dirs []string, dir, name string) string {
 	return path
 }
 
-func templateFileIdentity(info os.FileInfo) string {
+func templateFileIdentities(info os.FileInfo) (current, previous string) {
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		return fmt.Sprintf("%d:%d:%d", stat.Ino, info.Size(), info.ModTime().Unix())
+		current = fmt.Sprintf("%d:%d:%d", stat.Ino, info.Size(), info.ModTime().Unix())
+		previous = fmt.Sprintf("%s:%d", current, stat.Nlink)
 	}
-	return ""
+	return current, previous
 }
 
 func templateManifestRow(data []byte, name string) (string, bool) {

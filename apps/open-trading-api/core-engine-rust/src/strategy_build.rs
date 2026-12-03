@@ -240,11 +240,12 @@ fn prefer_image_template(
             else {
                 return false;
             };
-            let identity = template_file_identity(&metadata);
+            let (identity, previous_identity) = template_file_identities(&metadata);
             if identity == new_id && disk_sha == new_sha {
                 return true;
             }
-            if identity != old_id {
+            // An INSTALLED entry only recognizes the new file.
+            if previous_identity != old_id {
                 return false;
             }
         }
@@ -271,8 +272,10 @@ fn prefer_image_template(
     })
 }
 
-fn template_file_identity(metadata: &fs::Metadata) -> String {
-    format!("{}:{}:{}", metadata.ino(), metadata.len(), metadata.mtime())
+fn template_file_identities(metadata: &fs::Metadata) -> (String, String) {
+    let current = format!("{}:{}:{}", metadata.ino(), metadata.len(), metadata.mtime());
+    let previous = format!("{current}:{}", metadata.nlink());
+    (current, previous)
 }
 
 fn template_manifest_row<'a>(data: &'a [u8], name: &str) -> Option<&'a [u8]> {
@@ -478,27 +481,40 @@ mod tests {
         assert_eq!(first_readable(id), image);
         assert_eq!(fs::read(&disk).unwrap(), old);
 
-        // A survived a pre-rename interruption. After the rename, restoring
-        // those same bytes on B's inode is a user edit despite the managed hash.
+        // A hard-link backup can restore the exact pre-rename inode.
         let pending = managed.with_file_name(".default-templates-pending.sha256");
         let staged = disk_dir.join(".staged");
-        let old_id = template_file_identity(&fs::metadata(&disk).unwrap());
+        let backup = root.join("hardlink");
+        fs::hard_link(&disk, &backup).unwrap();
+        let (_, old_id) = template_file_identities(&fs::metadata(&disk).unwrap());
         let installed = b"version: B";
         fs::write(&staged, installed).unwrap();
-        let new_id = template_file_identity(&fs::metadata(&staged).unwrap());
+        let (new_id, _) = template_file_identities(&fs::metadata(&staged).unwrap());
+        let installed_sha = format!("{:x}", Sha256::digest(installed));
         fs::write(
             &pending,
-            format!(
-                "{:x} {old_id} {new_id}  {name}\n",
-                Sha256::digest(installed)
-            ),
+            format!("{installed_sha} {old_id} {new_id}  {name}\n"),
         )
         .unwrap();
         assert_eq!(first_readable(id), image);
         fs::rename(&staged, &disk).unwrap();
         assert_eq!(first_readable(id), image);
-        fs::write(&disk, old).unwrap();
+        fs::rename(&backup, &disk).unwrap();
+        assert_eq!(fs::read(&disk).unwrap(), old);
+        // Also protect the restore if execution stopped before marking INSTALLED.
         assert_eq!(first_readable(id), disk);
+        fs::write(
+            &pending,
+            format!("{installed_sha} INSTALLED {new_id}  {name}\n"),
+        )
+        .unwrap();
+        fs::hard_link(&disk, &backup).unwrap();
+        assert_eq!(
+            template_file_identities(&fs::metadata(&disk).unwrap()).1,
+            old_id
+        );
+        assert_eq!(first_readable(id), disk);
+        fs::remove_file(&backup).unwrap();
         fs::write(&disk, b"version: D").unwrap();
         assert_eq!(first_readable(id), disk);
 
@@ -508,7 +524,7 @@ mod tests {
         fs::remove_file(&disk).unwrap();
         let reseeded = b"version: C";
         fs::write(&staged, reseeded).unwrap();
-        let new_id = template_file_identity(&fs::metadata(&staged).unwrap());
+        let (new_id, _) = template_file_identities(&fs::metadata(&staged).unwrap());
         let reseeded_sha = format!("{:x}", Sha256::digest(reseeded));
         fs::write(&pending, format!("{reseeded_sha} NONE {new_id}  {name}\n")).unwrap();
         fs::rename(&staged, &disk).unwrap();

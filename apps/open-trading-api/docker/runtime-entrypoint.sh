@@ -44,6 +44,10 @@ file_identity() {
   stat -c '%i:%s:%Y' -- "$1"
 }
 
+previous_file_identity() {
+  stat -c '%i:%s:%Y:%h' -- "$1"
+}
+
 merge_manifest_rows() {
   # The first file contains replacements. DELETED is an in-memory tombstone.
   awk '
@@ -92,7 +96,7 @@ settle_pending() {
       printf 'DELETED  %s\n' "${name}" >> "${manifest_tmp}"
       continue
     fi
-    if ! disk_id=$(file_identity "${target}") || ! disk_sha=$(file_sha256 "${target}"); then
+    if ! disk_old_id=$(previous_file_identity "${target}") || ! disk_sha=$(file_sha256 "${target}"); then
       # Keep the evidence when the file cannot yet be inspected.
       if [ -z "${unsettled_tmp}" ]; then
         unsettled_tmp=$(mktemp "${templates_dir}/.tmp.default-templates-unsettled.$$.XXXXXX")
@@ -101,6 +105,7 @@ settle_pending() {
       continue
     fi
 
+    disk_id=${disk_old_id%:*}
     new_sha=${entry%% *}
     identities=${entry#* }
     identities=${identities%%"  "*}
@@ -110,7 +115,7 @@ settle_pending() {
     disk_row="${disk_sha}  ${name}"
     if [ "${disk_id}" = "${new_id}" ] && [ "${disk_sha}" = "${new_sha}" ]; then
       printf '%s\n' "${disk_row}" >> "${manifest_tmp}"
-    elif [ "${disk_id}" = "${old_id}" ] &&
+    elif [ "${disk_old_id}" = "${old_id}" ] &&
          { [ "${disk_row}" = "${managed_row}" ] ||
            { [ -z "${managed_row}" ] && manifest_contains "${disk_row}" "${DEFAULT_TEMPLATES_LEGACY_MANIFEST}"; }; }; then
       : # Rename never occurred. Keep the prior management state.
@@ -197,16 +202,18 @@ sync_default_templates() (
     chmod 0644 "${template_tmp}"
     old_id=NONE
     if [ -f "${target}" ]; then
-      old_id=$(file_identity "${target}")
+      old_id=$(previous_file_identity "${target}")
     fi
     new_id=$(file_identity "${template_tmp}")
     pending_tmp=$(mktemp "${templates_dir}/.tmp.default-templates-intent.$$.XXXXXX")
     printf '%s %s %s  %s\n' "${image_sha}" "${old_id}" "${new_id}" "${name}" > "${pending_tmp}"
     replace_manifest "${pending_tmp}" "${pending}"
-    rm -f -- "${pending_tmp}"
-    pending_tmp=''
     mv -fT -- "${template_tmp}" "${target}"
     template_tmp=''
+    printf '%s INSTALLED %s  %s\n' "${image_sha}" "${new_id}" "${name}" > "${pending_tmp}"
+    replace_manifest "${pending_tmp}" "${pending}"
+    rm -f -- "${pending_tmp}"
+    pending_tmp=''
     printf '%s  %s\n' "${image_sha}" "${name}" >> "${manifest_tmp}"
   done
 
