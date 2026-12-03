@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -65,10 +66,10 @@ func (s *MarketCalendarService) importJSON(path string) (officialObject, error) 
 }
 
 type importBundle struct {
-	state, manifest, kr, us officialObject
-	rows                    map[[2]string]officialObject
-	hashes                  map[[2]string]string
-	duplicates              map[[2]string]bool
+	state, manifest, kr, us, projectionContract officialObject
+	rows                                        map[[2]string]officialObject
+	hashes                                      map[[2]string]string
+	duplicates                                  map[[2]string]bool
 }
 
 func (s *MarketCalendarService) importBundle() (*importBundle, error) {
@@ -127,6 +128,10 @@ func (s *MarketCalendarService) importBundleWithState(state officialObject) (*im
 		return nil, err
 	}
 	b.us, err = s.importJSON(filepath.Join(slotContractDir(), "us-session-contract.json"))
+	if err != nil {
+		return nil, err
+	}
+	b.projectionContract, err = s.importJSON(filepath.Join(slotContractDir(), "calendar-projection-contract.json"))
 	return b, err
 }
 func (b *importBundle) scope(venue string, year int) officialObject {
@@ -212,7 +217,7 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 		return nil, time.Time{}, fmt.Errorf("import projection unavailable")
 	}
 	d, err := time.Parse("20060102", day)
-	if err != nil || d.Format("20060102") != day || day < "20260101" || !(market == "kr" && (venue == "krx" || venue == "nxt") || market == "us" && venue == "regular") {
+	if err != nil || d.Format("20060102") != day || (venue == "nxt" && day < "20250304") || !(market == "kr" && (venue == "krx" || venue == "nxt") || market == "us" && venue == "regular") {
 		return fail()
 	}
 	venues := []string{venue}
@@ -223,6 +228,8 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 	rowHashes := []string{}
 	fileHashes := map[string]bool{}
 	at := now
+	grades := officialObject{}
+	regularBreak := ""
 	var status any
 	var windows []any
 	for _, v := range venues {
@@ -242,6 +249,9 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 		if checked.Before(at) {
 			at = checked
 		}
+		if grade := osText(scope["basis"]); grade != "" {
+			grades[v] = grade
+		}
 		key := [2]string{v, day}
 		r := b.rows[key]
 		if r == nil || b.duplicates[key] {
@@ -252,12 +262,22 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 		if !ok {
 			return fail()
 		}
+		if r["status"] == "closed" && len(sessions) != 0 {
+			return fail()
+		}
+		ignored := oa(oo(b.projectionContract["ignored_source_sessions"])[v])
 		for _, sv := range sessions {
 			s := oo(sv)
 			code := osText(s["code"])
 			zone := "Asia/Seoul"
 			if market == "us" {
 				zone = "America/New_York"
+			}
+			if s["tz"] != zone {
+				return fail()
+			}
+			if slices.Contains(ignored, any(code)) {
+				continue
 			}
 			if venue == "nxt" && code == "after" {
 				code = "after_execution"
@@ -268,7 +288,7 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 			}
 			start, se := boundaryClock(osText(s["start"]))
 			end, ee := boundaryClock(osText(s["end"]))
-			if s["tz"] != zone || !allowed || se != nil || ee != nil {
+			if !allowed || se != nil || ee != nil || start >= end {
 				return fail()
 			}
 			ws = append(ws, importWindow(code, start, end))
@@ -285,6 +305,31 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 			}
 		}
 		sortImportWindows(ws)
+		if venue == "krx" && r["status"] == "open" {
+			prefix := osText(b.projectionContract["krx_regular_break_note_prefix"])
+			if prefix == "" {
+				return fail()
+			}
+			for _, note := range oa(r["notes"]) {
+				value, ok := strings.CutPrefix(osText(note), prefix)
+				if !ok {
+					continue
+				}
+				start, end, paired := strings.Cut(value, "/")
+				_, e1 := boundaryClock(start)
+				_, e2 := boundaryClock(end)
+				valid := false
+				for _, w := range ws {
+					if oo(w)["window_code"] == "regular" && osText(oo(w)["start"]) < start && start < end && end < osText(oo(w)["end"]) {
+						valid = true
+					}
+				}
+				if !paired || e1 != nil || e2 != nil || !valid || regularBreak != "" {
+					return fail()
+				}
+				regularBreak = value
+			}
+		}
 		if market == "kr" {
 			prev := ""
 			for _, w := range ws {
@@ -308,7 +353,7 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 		return fail()
 	}
 	closed := status == "closed" && len(windows) == 0
-	if !closed && (status != "open" || market == "us" && len(windows) != 1) {
+	if !closed && (status != "open" || len(windows) == 0 || market == "us" && len(windows) != 1) {
 		return fail()
 	}
 	special := false
@@ -335,16 +380,27 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 				}
 			}
 			sortImportWindows(required)
-			special = !oe(required, windows)
+			special = regularBreak != "" || !oe(required, windows)
 		} else {
 			special = !oe(windows[0], b.usWindow("regular"))
 			if special {
 				reg := windows[0]
-				windows = []any{b.usWindow("premarket"), reg}
-				if oo(reg)["end"] == "13:00:00" {
-					windows = append(windows, importWindow("after", 13*3600, 17*3600))
+				windows = []any{reg}
+				if oo(reg)["start"] == oo(b.usWindow("regular"))["start"] {
+					windows = []any{b.usWindow("premarket"), reg}
 				} else {
-					unknown = []string{"daytime_previous", "after", "daytime_current"}
+					unknown = append(unknown, "premarket")
+				}
+				after := oo(b.projectionContract["us_early_close_after"])
+				start, e1 := boundaryClock(osText(after["start"]))
+				end, e2 := boundaryClock(osText(after["end"]))
+				if e1 != nil || e2 != nil || start >= end {
+					return fail()
+				}
+				if oo(reg)["end"] == after["start"] {
+					windows = append(windows, importWindow("after", start, end))
+				} else {
+					unknown = slices.Insert(unknown, 1, "after")
 				}
 			}
 		}
@@ -359,6 +415,12 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 	}
 	sort.Strings(hashes)
 	r := officialObject{"market": market, "venue": venue, "date": day, "state": state, "reason": reason, "special": special, "windows": windows, "boundary_overrides": nil, "proof": officialObject{"kind": calendarImport, "generation_id": b.manifest["generation_id"], "file_sha256": hashes, "source_row_sha256": rowHashes, "converter_version": "calimp-p1-v1", "downloaded_at": oo(b.state["current"])["downloaded_at"]}}
+	if len(grades) > 0 {
+		oo(r["proof"])["source_grades"] = grades
+	}
+	if regularBreak != "" {
+		r["regular_break"] = regularBreak
+	}
 	if special {
 		zone := "Asia/Seoul"
 		if market == "us" {
@@ -432,7 +494,7 @@ func (s *MarketCalendarService) replayImported(l *marketCalendarLedger) {
 	// frozen-only ledger whose live bundle would otherwise not read these files.
 	for _, e := range l.Entries {
 		if importTagged(e) {
-			for _, name := range []string{"candle-slot-contract.json", "domestic-session-contract.json", "us-session-contract.json"} {
+			for _, name := range []string{"candle-slot-contract.json", "domestic-session-contract.json", "us-session-contract.json", "calendar-projection-contract.json"} {
 				_, _ = s.readLedgerReplayFile(filepath.Join(slotContractDir(), name))
 			}
 			break

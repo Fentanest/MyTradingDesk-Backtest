@@ -62,6 +62,7 @@ pub struct Bundle {
     duplicates: BTreeSet<(String, String)>,
     kr: Value,
     us: Value,
+    projection_contract: Value,
 }
 impl Bundle {
     pub fn load(root: &Path) -> Result<Self> {
@@ -125,6 +126,7 @@ impl Bundle {
             duplicates,
             kr: json_file(dir.join("domestic-session-contract.json"))?,
             us: json_file(dir.join("us-session-contract.json"))?,
+            projection_contract: json_file(dir.join("calendar-projection-contract.json"))?,
         })
     }
     fn scope(&self, venue: &str, year: i32) -> Value {
@@ -259,12 +261,15 @@ impl Bundle {
         now: DateTime<Utc>,
     ) -> Result<(Value, DateTime<Utc>)> {
         let d = date(day)?;
-        if day < "20260101" || !matches!((market, venue), ("kr", "krx" | "nxt") | ("us", "regular"))
+        if (venue == "nxt" && day < "20250304")
+            || !matches!((market, venue), ("kr", "krx" | "nxt") | ("us", "regular"))
         {
             bail!("import coordinate")
         }
         let mut used = vec![];
         let mut held = vec![];
+        let mut grades = serde_json::Map::new();
+        let mut regular_break = "";
         let mut at = now;
         for v in if market == "us" {
             vec!["nyse", "nasdaq"]
@@ -283,6 +288,9 @@ impl Bundle {
                 continue;
             }
             at = at.min(self.gate(market, v, day, now)?);
+            if let Some(grade) = s["basis"].as_str().filter(|s| !s.is_empty()) {
+                grades.insert(v.to_owned(), json!(grade));
+            }
             let key = (v.to_string(), day.to_string());
             if self.duplicates.contains(&key) {
                 bail!("import duplicate row")
@@ -296,7 +304,13 @@ impl Bundle {
         let mut candidates = vec![];
         for (_, r) in &used {
             let mut windows = vec![];
-            for s in r["sessions"].as_array().context("import sessions")? {
+            let sessions = r["sessions"].as_array().context("import sessions")?;
+            if r["status"] == "closed" && !sessions.is_empty() {
+                bail!("closed with sessions")
+            }
+            let ignored =
+                arr(&self.projection_contract["ignored_source_sessions"][text(&r["venue"])]);
+            for s in sessions {
                 if s["tz"]
                     != if market == "kr" {
                         "Asia/Seoul"
@@ -305,6 +319,9 @@ impl Bundle {
                     }
                 {
                     bail!("import timezone")
+                }
+                if ignored.contains(&s["code"]) {
+                    continue;
                 }
                 let code = if venue == "nxt" && s["code"] == "after" {
                     "after_execution"
@@ -318,11 +335,12 @@ impl Bundle {
                 }) {
                     bail!("import session code")
                 }
-                windows.push(window(
-                    code,
-                    calendar_contract::clock_seconds(text(&s["start"]))?,
-                    calendar_contract::clock_seconds(text(&s["end"]))?,
-                ));
+                let start = calendar_contract::clock_seconds(text(&s["start"]))?;
+                let end = calendar_contract::clock_seconds(text(&s["end"]))?;
+                if start >= end {
+                    bail!("import invalid session interval")
+                }
+                windows.push(window(code, start, end));
             }
             if venue == "krx" {
                 if let Some(end) = windows
@@ -338,6 +356,30 @@ impl Bundle {
                 }
             }
             sort_windows(&mut windows);
+            if venue == "krx" && r["status"] == "open" {
+                let prefix = text(&self.projection_contract["krx_regular_break_note_prefix"]);
+                if prefix.is_empty() {
+                    bail!("missing KRX break note contract")
+                }
+                for value in arr(&r["notes"])
+                    .iter()
+                    .filter_map(|note| text(note).strip_prefix(prefix))
+                {
+                    let (start, end) = value.split_once('/').context("regular_break format")?;
+                    if !regular_break.is_empty()
+                        || calendar_contract::clock_seconds(start)?
+                            >= calendar_contract::clock_seconds(end)?
+                        || !windows.iter().any(|w| {
+                            w["window_code"] == "regular"
+                                && text(&w["start"]) < start
+                                && end < text(&w["end"])
+                        })
+                    {
+                        bail!("invalid regular_break")
+                    }
+                    regular_break = value;
+                }
+            }
             if market == "kr" {
                 validate_windows(&windows)?;
             }
@@ -348,27 +390,41 @@ impl Bundle {
         }
         let (status, mut windows) = candidates.remove(0);
         let closed = status == "closed" && windows.is_empty();
-        if !closed && (status != "open" || (market == "us" && windows.len() != 1)) {
+        if !closed
+            && (status != "open" || windows.is_empty() || (market == "us" && windows.len() != 1))
+        {
             bail!("import external unknown")
         }
         let mut special = false;
         let mut unknown = Value::Null;
         if !closed {
             if market == "kr" {
-                special = windows != self.required(venue, day)?;
+                special = !regular_break.is_empty() || windows != self.required(venue, day)?;
             } else {
                 let ordinary = self.us_window("regular")?;
                 special = windows[0] != ordinary;
                 if special {
                     let regular = windows.remove(0);
-                    windows.push(self.us_window("premarket")?);
-                    windows.push(regular.clone());
-                    unknown = json!(["daytime_previous", "daytime_current"]);
-                    if regular["end"] == "13:00:00" {
-                        windows.push(window("after", 13 * 3600, 17 * 3600));
+                    let mut unverified = vec!["daytime_previous", "daytime_current"];
+                    if regular["start"] == ordinary["start"] {
+                        windows.push(self.us_window("premarket")?);
                     } else {
-                        unknown = json!(["daytime_previous", "after", "daytime_current"]);
+                        unverified.push("premarket");
                     }
+                    let after = &self.projection_contract["us_early_close_after"];
+                    let start = calendar_contract::clock_seconds(text(&after["start"]))?;
+                    let end = calendar_contract::clock_seconds(text(&after["end"]))?;
+                    if start >= end {
+                        bail!("invalid US early-close window contract")
+                    }
+                    let early = regular["end"] == after["start"];
+                    windows.push(regular);
+                    if early {
+                        windows.push(window("after", start, end));
+                    } else {
+                        unverified.insert(1, "after");
+                    }
+                    unknown = json!(unverified);
                 }
             }
         }
@@ -380,6 +436,12 @@ impl Bundle {
             "proof":{"kind":IMPORT,"generation_id":self.manifest["generation_id"],"file_sha256":file_hashes,
                 "source_row_sha256":used.iter().map(|(_,r)|sha(r)).collect::<Vec<_>>(),
                 "converter_version":"calimp-p1-v1","downloaded_at":self.state["current"]["downloaded_at"]}});
+        if !grades.is_empty() {
+            row["proof"]["source_grades"] = Value::Object(grades);
+        }
+        if !regular_break.is_empty() {
+            row["regular_break"] = json!(regular_break);
+        }
         if market == "us" {
             row["us_source"] = json!(used.iter().map(|(k, _)| &k.0).collect::<Vec<_>>());
             row["us_unpublished"] = json!(held);

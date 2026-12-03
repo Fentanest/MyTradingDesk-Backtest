@@ -3,9 +3,15 @@
     "Extends us-session-contract.json for public calendar imports.",
     "An evidenced US regular close at the given ET start enables the after window below. Other special closes leave the after window unverified.",
     "KRX regular_break notes preserve a historical intraday recess inside the regular session's daily envelope.",
+    "Supplemental source windows listed below stay in the archived rows. The consumer derives its supported slots from the primary session coordinates.",
     "The recess is replayed as provenance metadata. Consumers of the daily envelope must not infer uninterrupted trading from it.",
     "Source grades are per contributing venue and come from the manifest scope basis. Legacy scopes without basis imply official_verified."
   ],
   "us_early_close_after": {"start": "13:00:00", "end": "17:00:00"},
-  "krx_regular_break_note_prefix": "regular_break="
+  "krx_regular_break_note_prefix": "regular_break=",
+  "ignored_source_sessions": {
+    "krx": ["pre_close_price", "post_close_price", "after_single_price", "after_continuous"],
+    "nxt": ["post_close_price", "after_auction"],
+    "nasdaq": ["after", "overnight"]
+  }
 }
