@@ -40,6 +40,92 @@ manifest_row() {
   ' "$2"
 }
 
+file_identity() {
+  stat -c '%i:%s:%Y' -- "$1"
+}
+
+merge_manifest_rows() {
+  # The first file contains replacements. DELETED is an in-memory tombstone.
+  awk '
+    (separator = index($0, "  ")) {
+      name = substr($0, separator + 2)
+      if (FILENAME == ARGV[1]) {
+        updated[name] = 1
+        if (substr($0, 1, separator - 1) != "DELETED") print
+      } else if (!(name in updated)) {
+        print
+      }
+    }
+  ' "$@"
+}
+
+replace_manifest() {
+  updates=$1
+  destination=$2
+  merged_tmp=$(mktemp "${templates_dir}/.tmp.${destination##*/}.$$.XXXXXX")
+  if [ -f "${destination}" ]; then
+    merge_manifest_rows "${updates}" "${destination}" > "${merged_tmp}"
+  else
+    merge_manifest_rows "${updates}" > "${merged_tmp}"
+  fi
+  sort -k2 -o "${merged_tmp}" "${merged_tmp}"
+  chmod 0644 "${merged_tmp}"
+  mv -fT -- "${merged_tmp}" "${destination}"
+  merged_tmp=''
+}
+
+settle_pending() {
+  [ -f "${pending}" ] || return 0
+  while IFS= read -r entry || [ -n "${entry}" ]; do
+    name=${entry#*"  "}
+    case "${name}" in
+      */*|*\\*|"${entry}") continue ;;
+      *.kis.yaml) ;;
+      *) continue ;;
+    esac
+    target="${templates_dir}/${name}"
+    if [ -L "${target}" ] || { [ -e "${target}" ] && [ ! -f "${target}" ]; }; then
+      printf 'USER_MODIFIED  %s\n' "${name}" >> "${manifest_tmp}"
+      continue
+    fi
+    if [ ! -e "${target}" ]; then
+      printf 'DELETED  %s\n' "${name}" >> "${manifest_tmp}"
+      continue
+    fi
+    if ! disk_id=$(file_identity "${target}") || ! disk_sha=$(file_sha256 "${target}"); then
+      # Keep the evidence when the file cannot yet be inspected.
+      if [ -z "${unsettled_tmp}" ]; then
+        unsettled_tmp=$(mktemp "${templates_dir}/.tmp.default-templates-unsettled.$$.XXXXXX")
+      fi
+      printf '%s\n' "${entry}" >> "${unsettled_tmp}"
+      continue
+    fi
+
+    new_sha=${entry%% *}
+    identities=${entry#* }
+    identities=${identities%%"  "*}
+    old_id=${identities%% *}
+    new_id=${identities#* }
+    managed_row=$(manifest_row "${name}" "${managed}")
+    disk_row="${disk_sha}  ${name}"
+    if [ "${disk_id}" = "${new_id}" ] && [ "${disk_sha}" = "${new_sha}" ]; then
+      printf '%s\n' "${disk_row}" >> "${manifest_tmp}"
+    elif [ "${disk_id}" = "${old_id}" ] &&
+         { [ "${disk_row}" = "${managed_row}" ] ||
+           { [ -z "${managed_row}" ] && manifest_contains "${disk_row}" "${DEFAULT_TEMPLATES_LEGACY_MANIFEST}"; }; }; then
+      : # Rename never occurred. Keep the prior management state.
+    else
+      printf 'USER_MODIFIED  %s\n' "${name}" >> "${manifest_tmp}"
+    fi
+  done < "${pending}"
+
+  # Checkpoint settlement before a later replacement can supersede its intent.
+  if [ -s "${manifest_tmp}" ]; then
+    replace_manifest "${manifest_tmp}" "${managed}"
+    : > "${manifest_tmp}"
+  fi
+}
+
 sync_default_templates() (
   export LC_ALL=C
   # Both containers mount this directory. Lock its inode without a lockfile.
@@ -57,8 +143,10 @@ sync_default_templates() (
   manifest_tmp=''
   template_tmp=''
   pending_tmp=''
+  merged_tmp=''
+  unsettled_tmp=''
   trap '
-    for temp in "${template_tmp}" "${manifest_tmp}" "${pending_tmp}"; do
+    for temp in "${template_tmp}" "${manifest_tmp}" "${pending_tmp}" "${merged_tmp}" "${unsettled_tmp}"; do
       [ -z "${temp}" ] || rm -f -- "${temp}"
     done
   ' EXIT
@@ -69,6 +157,7 @@ sync_default_templates() (
     printf '%s\n' "Skipping default template sync: cannot create a temporary manifest in ${templates_dir}" >&2
     exit 0
   fi
+  settle_pending
   for template in "${DEFAULT_TEMPLATES_DIR}"/*.kis.yaml; do
     [ ! -L "${template}" ] && [ -f "${template}" ] || continue
     name=${template##*/}
@@ -77,6 +166,7 @@ sync_default_templates() (
       continue
     fi
 
+    [ -z "${unsettled_tmp}" ] || [ -z "$(manifest_row "${name}" "${unsettled_tmp}")" ] || continue
     managed_row=$(manifest_row "${name}" "${managed}")
     user_row="USER_MODIFIED  ${name}"
 
@@ -86,13 +176,11 @@ sync_default_templates() (
       [ -r "${target}" ] && disk_sha=$(file_sha256 "${target}") || continue
       disk_row="${disk_sha}  ${name}"
       if [ -n "${managed_row}" ]; then
-        if [ "${disk_row}" != "${managed_row}" ] &&
-           ! manifest_contains "${disk_row}" "${pending}"; then
+        if [ "${disk_row}" != "${managed_row}" ]; then
           printf '%s\n' "${user_row}" >> "${manifest_tmp}"
           continue
         fi
       elif [ "${disk_sha}" != "${image_sha}" ] &&
-           ! manifest_contains "${disk_row}" "${pending}" &&
            ! manifest_contains "${disk_row}" "${DEFAULT_TEMPLATES_LEGACY_MANIFEST}"; then
         printf '%s\n' "${user_row}" >> "${manifest_tmp}"
         continue
@@ -107,44 +195,33 @@ sync_default_templates() (
     template_tmp=$(mktemp "${templates_dir}/.tmp.${name}.$$.XXXXXX")
     cp -- "${template}" "${template_tmp}"
     chmod 0644 "${template_tmp}"
-    image_row="${image_sha}  ${name}"
-    # Preserve earlier intents until the new managed manifest commits.
-    if ! manifest_contains "${image_row}" "${pending}"; then
-      pending_tmp=$(mktemp "${templates_dir}/.tmp.default-templates-pending.$$.XXXXXX")
-      if [ -f "${pending}" ]; then
-        cat -- "${pending}" > "${pending_tmp}"
-      fi
-      printf '%s\n' "${image_row}" >> "${pending_tmp}"
-      chmod 0644 "${pending_tmp}"
-      mv -fT -- "${pending_tmp}" "${pending}"
-      pending_tmp=''
+    old_id=NONE
+    if [ -f "${target}" ]; then
+      old_id=$(file_identity "${target}")
     fi
+    new_id=$(file_identity "${template_tmp}")
+    pending_tmp=$(mktemp "${templates_dir}/.tmp.default-templates-intent.$$.XXXXXX")
+    printf '%s %s %s  %s\n' "${image_sha}" "${old_id}" "${new_id}" "${name}" > "${pending_tmp}"
+    replace_manifest "${pending_tmp}" "${pending}"
+    rm -f -- "${pending_tmp}"
+    pending_tmp=''
     mv -fT -- "${template_tmp}" "${target}"
     template_tmp=''
     printf '%s  %s\n' "${image_sha}" "${name}" >> "${manifest_tmp}"
   done
 
-  # Keep prior rows for skipped files and defaults absent from this image.
-  if [ -f "${managed}" ]; then
-    awk '
-      (separator = index($0, "  ")) {
-        name = substr($0, separator + 2)
-        if (FILENAME == ARGV[1]) {
-          updated[name] = 1
-        } else if (!(name in updated)) {
-          print
-        }
-      }
-    ' "${manifest_tmp}" "${managed}" >> "${manifest_tmp}"
+  replace_manifest "${manifest_tmp}" "${managed}"
+  if [ -n "${unsettled_tmp}" ]; then
+    chmod 0644 "${unsettled_tmp}"
+    mv -fT -- "${unsettled_tmp}" "${pending}"
+    unsettled_tmp=''
+  else
+    rm -f -- "${pending}"
   fi
-  sort -k2 -o "${manifest_tmp}" "${manifest_tmp}"
-  chmod 0644 "${manifest_tmp}"
-  mv -fT -- "${manifest_tmp}" "${managed}"
-  rm -f -- "${pending}"
-  manifest_tmp=''
 ) 9< "${templates_dir}"
 
-if [ -d "${DEFAULT_TEMPLATES_DIR}" ] && [ -d "${templates_dir}" ] && [ -w "${templates_dir}" ]; then
+if [ -d "${templates_dir}" ] && [ -w "${templates_dir}" ] &&
+   { [ -d "${DEFAULT_TEMPLATES_DIR}" ] || [ -f "${templates_dir}/.default-templates-pending.sha256" ]; }; then
   sync_default_templates
 fi
 

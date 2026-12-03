@@ -188,29 +188,40 @@ fail_rename() {
 }
 
 (
-  export DATA_ROOT="$sandbox/upgrade"
   export DEFAULT_TEMPLATES_DIR="$sandbox/upgrade-image"
-  disk="$DATA_ROOT/backtester/templates"
-  managed="$disk/.default-templates-managed.sha256"
-  pending="$disk/.default-templates-pending.sha256"
-  name=fixture.kis.yaml
   mkdir "$DEFAULT_TEMPLATES_DIR"
-  printf 'A\n' > "$DEFAULT_TEMPLATES_DIR/$name"
-  printf 'second A\n' > "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
-  seed
-  cp "$managed" "$sandbox/managed-a"
-  cp -R "$DATA_ROOT" "$sandbox/manual"
+  name=fixture.kis.yaml
 
-  printf 'B\n' > "$DEFAULT_TEMPLATES_DIR/$name"
-  printf 'second B\n' > "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
-  fail_rename "${managed##*/}"
-  cmp "$disk/$name" "$DEFAULT_TEMPLATES_DIR/$name"
-  cmp "$disk/second.kis.yaml" "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
-  cmp "$managed" "$sandbox/managed-a"
-  diff -u <(expected_row "$name"; expected_row second.kis.yaml) "$pending"
-  cp -R "$DATA_ROOT" "$sandbox/interrupted-again"
-  cp -R "$DATA_ROOT" "$sandbox/edited-after-interruption"
+  seed_a() {
+    export DATA_ROOT="$sandbox/$1"
+    disk="$DATA_ROOT/backtester/templates"
+    managed="$disk/.default-templates-managed.sha256"
+    pending="$disk/.default-templates-pending.sha256"
+    printf 'A\n' > "$DEFAULT_TEMPLATES_DIR/$name"
+    printf 'second A\n' > "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
+    seed
+    cp "$managed" "$sandbox/managed-a"
+    old_id=$(stat -c '%i:%s:%Y' "$disk/$name")
+    second_old_id=$(stat -c '%i:%s:%Y' "$disk/second.kis.yaml")
+    printf 'B\n' > "$DEFAULT_TEMPLATES_DIR/$name"
+    printf 'second B\n' > "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
+  }
 
+  assert_intent() {
+    grep -Fx -- "$(sha256sum < "$disk/$1" | cut -d' ' -f1) $2 $(stat -c '%i:%s:%Y' "$disk/$1")  $1" "$pending"
+  }
+
+  interrupt_b() {
+    fail_rename "${managed##*/}"
+    cmp "$managed" "$sandbox/managed-a"
+    cmp "$disk/$name" "$DEFAULT_TEMPLATES_DIR/$name"
+    cmp "$disk/second.kis.yaml" "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
+    assert_intent "$name" "$old_id"
+    assert_intent second.kis.yaml "$second_old_id"
+  }
+
+  seed_a "upgrade"
+  interrupt_b
   seed
   assert_manifest "$name" second.kis.yaml
   test ! -e "$pending"
@@ -218,13 +229,11 @@ fail_rename() {
   seed
   assert_manifest "$name" second.kis.yaml
   cmp "$disk/$name" <(printf 'C\n')
-  test ! -e "$pending"
 
-  # A second interruption before C replaces B still leaves B provable.
-  export DATA_ROOT="$sandbox/interrupted-again"
-  disk="$DATA_ROOT/backtester/templates"
-  managed="$disk/.default-templates-managed.sha256"
-  pending="$disk/.default-templates-pending.sha256"
+  # Checkpoint B before an attempted C rename can replace its pending row.
+  seed_a "interrupted-again"
+  interrupt_b
+  printf 'C\n' > "$DEFAULT_TEMPLATES_DIR/$name"
   fail_rename "$name"
   cmp "$disk/$name" <(printf 'B\n')
   seed
@@ -232,26 +241,50 @@ fail_rename() {
   cmp "$disk/$name" <(printf 'C\n')
   test ! -e "$pending"
 
-  # Both hand-written B and D written after an interrupted update are edits.
-  for scenario in manual edited-after-interruption; do
-    export DATA_ROOT="$sandbox/$scenario"
-    disk="$DATA_ROOT/backtester/templates"
-    managed="$disk/.default-templates-managed.sha256"
-    version=B
-    if [ "$scenario" = edited-after-interruption ]; then
-      version=D
-    fi
-    printf '%s\n' "$version" > "$disk/$name"
-    if [ "$scenario" = manual ]; then
-      printf 'B\n' > "$DEFAULT_TEMPLATES_DIR/$name"
-    fi
+  for scenario in manual restored-a edited-d; do
+    seed_a "$scenario"
+    case "$scenario" in
+      manual) user_version=B ;;
+      restored-a) interrupt_b; user_version=A ;;
+      edited-d) interrupt_b; user_version=D ;;
+    esac
+    printf '%s\n' "$user_version" > "$disk/$name"
     seed
     assert_manifest "USER_MODIFIED  $name" second.kis.yaml
-    cmp "$disk/$name" <(printf '%s\n' "$version")
-    printf 'C\n' > "$DEFAULT_TEMPLATES_DIR/$name"
+    cmp "$disk/$name" <(printf '%s\n' "$user_version")
+    test ! -e "$pending"
   done
+
+  seed_a "reseed"
+  printf 'edited\n' > "$disk/$name"
+  seed
+  assert_manifest "USER_MODIFIED  $name" second.kis.yaml
+  rm "$disk/$name"
+  printf 'C\n' > "$DEFAULT_TEMPLATES_DIR/$name"
+  fail_rename "${managed##*/}"
+  assert_manifest "USER_MODIFIED  $name" second.kis.yaml
+  assert_intent "$name" NONE
+  seed
+  assert_manifest "$name" second.kis.yaml
+  printf 'E\n' > "$DEFAULT_TEMPLATES_DIR/$name"
+  seed
+  cmp "$disk/$name" <(printf 'E\n')
+  assert_manifest "$name" second.kis.yaml
+
+  seed_a "excluded"
+  interrupt_b
+  mv "$DEFAULT_TEMPLATES_DIR" "$sandbox/image-b"
+  seed
+  diff -u <(cd "$disk" && sha256sum "$name" second.kis.yaml) "$managed"
+  cmp "$disk/$name" "$sandbox/image-b/$name"
+  test ! -e "$pending"
+  mv "$sandbox/image-b" "$DEFAULT_TEMPLATES_DIR"
+  printf 'C\n' > "$DEFAULT_TEMPLATES_DIR/$name"
+  seed
+  cmp "$disk/$name" <(printf 'C\n')
+  assert_manifest "$name" second.kis.yaml
 )
-echo 'Recovered interrupted upgrades, preserved manual edits, and reseeded the deleted override.'
+echo 'Settled interrupted upgrades, preserved restored A, and updated reseeded and temporarily absent templates.'
 
 # A non-regular manifest must never be followed or replaced.
 rm "$managed"
