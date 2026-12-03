@@ -49,6 +49,12 @@
 .ds-up { color: var(--ds-up); }
 .ds-down { color: var(--ds-down); }
 .ds-flat { color: var(--ds-flat); }
+/* 크기가 명시된 작은 정보 글자와 선택한 배지만 진한 전경색을 쓴다.
+ * 방향 토큰 자체를 덮어쓰지 않아 자식 차트·배경·큰 값에 전파되지 않는다. */
+.ds-direction-info.ds-up,
+.ds-direction-info.ds-badge--up { color: var(--ds-up-text); }
+.ds-direction-info.ds-down,
+.ds-direction-info.ds-badge--down { color: var(--ds-down-text); }
 
 /* ── 표면 ──────────────────────────────────────────────────────────────── */
 .ds-card {
@@ -172,7 +178,7 @@
 .ds-input:focus, .ds-select:focus {
   outline: none; border-color: var(--ds-primary); box-shadow: var(--ds-elev-1);
 }
-.ds-input::placeholder { color: var(--ds-ink-faint); }
+.ds-input::placeholder { color: var(--ds-ink-muted); opacity: 1; }
 .ds-field { display: flex; flex-direction: column; gap: 6px; }
 .ds-label { font-size: var(--ds-data-lg-size); font-weight: 500; color: var(--ds-ink-secondary); }
 .ds-hint { font-size: var(--ds-data-md-size); color: var(--ds-ink-muted); }
@@ -222,7 +228,7 @@
 .ds-sidebar-group {
   font-size: var(--ds-eyebrow-size); font-weight: 600;
   letter-spacing: var(--ds-eyebrow-track);
-  color: var(--ds-ink-faint);
+  color: var(--ds-ink-muted);
   padding: var(--ds-space-sm) var(--ds-space-sm) var(--ds-space-xxs);
 }
 
@@ -260,7 +266,8 @@
 
 .ds-content { flex: 1; padding: var(--ds-space-lg); overflow: auto; }
 
-/* ── 전역 프레임 (BacktesterShell 외곽) ─────────────────────────────── */
+/* ── P5 전역 아이콘 레일 ─────────────────────────────────────────────── */
+/* fixed overlay는 데스크 본문·모바일 주문 CTA와 겹치므로 프레임의 독립 sibling이다. */
 .ds-global-frame {
   width: 100%;
   height: 100vh;
@@ -278,10 +285,163 @@
   overflow: hidden;
 }
 
+.ds-global-rail {
+  width: var(--ds-sidebar-w-collapsed);
+  height: 100%;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  overflow: hidden;
+  border-right: 1px solid var(--ds-hairline-strong);
+  background: var(--ds-surface);
+  color: var(--ds-ink-muted);
+}
+
+.ds-global-rail-home {
+  height: var(--ds-topbar-h);
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  color: var(--ds-primary);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: .08em;
+  text-decoration: none;
+  border-bottom: 1px solid var(--ds-hairline);
+}
+
+.ds-global-rail-items {
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: var(--ds-space-xxs);
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.ds-global-rail-items::-webkit-scrollbar { display: none; }
+
+.ds-global-rail-link {
+  position: relative;
+  width: 54px;
+  min-height: 48px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border-radius: var(--ds-radius-md);
+  color: var(--ds-ink-muted);
+  font-size: 9px;
+  font-weight: 650;
+  line-height: 1;
+  text-decoration: none;
+}
+.ds-global-rail-link:hover { color: var(--ds-ink); background: var(--ds-surface-sunken); }
+/* 9px 라벨이라 같은 계열 색을 본문 글자(ink) 쪽으로 당겨 양 테마 4.5:1 이상을 맞춘다(LIVE2-FIX-W-UI-F3). */
+.ds-global-rail-link.is-active { color: color-mix(in srgb, var(--ds-primary) 70%, var(--ds-ink)); background: var(--ds-primary-soft); }
+.ds-global-rail-link.is-active::before {
+  content: "";
+  position: absolute;
+  top: 9px;
+  bottom: 9px;
+  left: -4px;
+  width: 3px;
+  border-radius: var(--ds-radius-full);
+  background: var(--ds-primary);
+}
+.ds-global-rail-link.is-danger { color: color-mix(in srgb, var(--ds-danger) 65%, var(--ds-ink)); }
+.ds-global-rail-link:focus-visible {
+  outline: 2px solid var(--ds-primary);
+  outline-offset: -2px;
+}
+button.ds-global-rail-link {
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  cursor: pointer;
+}
+.ds-global-rail-footer {
+  flex: none;
+  display: flex;
+  justify-content: center;
+  padding: var(--ds-space-xxs);
+  border-top: 1px solid var(--ds-hairline);
+}
+.ds-global-rail-scroll-hint { display: none; }
+
 @media (max-width: 900px) {
   .ds-global-frame {
     height: 100dvh;
     flex-direction: column;
+  }
+  .ds-global-rail {
+    width: 100%;
+    height: var(--ds-topbar-h);
+    flex-direction: row;
+    border-right: 0;
+    border-bottom: 1px solid var(--ds-hairline-strong);
+  }
+  .ds-global-rail-home {
+    width: var(--ds-topbar-h);
+    height: 100%;
+    border-right: 1px solid var(--ds-hairline);
+    border-bottom: 0;
+  }
+  .ds-global-rail-items {
+    min-width: 0;
+    min-height: auto;
+    flex-direction: row;
+    align-items: stretch;
+    /* 양끝 18px 은 흐림 구간이다. 첫·끝 항목이 그 구간에 걸려 흐려지지 않게 안쪽 여백을 같게 둔다. */
+    padding: 3px 18px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    /* 가로로 밀 수 있다는 표시 — 양끝 항목을 잘린 채 두지 않고 흐리게 사라지게 한다(NAV-01). */
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+    mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+    scroll-padding-inline: 18px;
+    /* 멈춘 위치를 항목 경계에 맞춰, 로그아웃 칸 바로 옆에 글자가 반쯤 잘린 항목이 또렷하게
+       남지 않게 한다(LIVE2 Gemini 04). */
+    scroll-snap-type: x mandatory;
+  }
+  .ds-global-rail-link {
+    width: 56px;
+    min-height: 48px;
+    scroll-snap-align: start;
+  }
+  .ds-global-rail-footer {
+    padding: 3px var(--ds-space-xxs);
+    border-top: 0;
+    border-left: 1px solid var(--ds-hairline);
+  }
+  /* 끝 흐림이 다음 항목의 빈 여백에 걸려도 가로 이동을 발견할 수 있게 한다. */
+  .ds-global-rail-scroll-hint {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    visibility: hidden;
+    color: var(--ds-ink-muted);
+    font-size: 16px;
+  }
+  .ds-global-rail[data-overflow="true"] .ds-global-rail-scroll-hint { visibility: visible; }
+  .ds-global-rail-link.is-active::before {
+    top: auto;
+    right: 10px;
+    bottom: -3px;
+    left: 10px;
+    width: auto;
+    height: 3px;
   }
 }
 
@@ -367,7 +527,7 @@
 }
 .ds-flow-label { color: var(--ds-ink-muted); white-space: nowrap; }
 .ds-flow-chart { width: 100%; height: 40px; display: block; }
-.ds-flow-peak { color: var(--ds-ink-faint); text-align: right; white-space: nowrap; }
+.ds-flow-peak { color: var(--ds-ink-muted); text-align: right; white-space: nowrap; }
 @media (max-width: 600px) {
   .ds-flow-row { grid-template-columns: 64px minmax(0, 1fr) 60px; }
 }

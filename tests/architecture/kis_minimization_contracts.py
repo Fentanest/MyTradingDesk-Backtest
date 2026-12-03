@@ -6,8 +6,8 @@
 # gofmt 열 맞춤 공백은 동작을 설명하지 못하므로 계약 증거로 삼는 안을 기각했다.
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -242,11 +242,52 @@ def test_coordinator_is_fail_closed_durable_and_uses_progress_not_daily_quota() 
     assert '"/v2/execute"' in gateway
     assert "OutcomeUnknown" in gateway
     # g3190 is the sole multi-page Gateway caller. It is a documented local
-    # exception to per-permit done:true and must retain both finite-page and
-    # same-cursor stops.
-    assert "lsOverseasMaxPages       = 10" in gateway_symbols
-    assert gateway_symbols.count(".CallWithContinuation(") == 1
-    assert 'if next == "" || next == cursor {' in gateway_symbols
+    # exception to per-permit done:true: at most 20 pages per group, with
+    # repeated cursors and exhausted page budgets returning incomplete errors.
+    # Mask comments while preserving newlines and comment markers in literals.
+    gateway_symbols = re.sub(
+        r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`)|//[^\n]*|/\*[\s\S]*?\*/',
+        lambda match: match[1] if match[1] is not None else re.sub(r"[^\n]", " ", match[0]),
+        gateway_symbols,
+    )
+    page_limit = re.search(
+        r"(?m)^[ \t]*lsOverseasMaxPages\s*=\s*([1-9][\d_]*)[ \t]*$",
+        gateway_symbols,
+    )
+    assert page_limit and int(page_limit[1].replace("_", "")) == 20
+    continuation_call = r"\.\s*CallWithContinuation\s*\("
+    assert len(re.findall(continuation_call, gateway_symbols)) == 1
+    declaration = re.search(
+        r"(?m)^[ \t]*func\s*\(\s*s\s*\*\s*lsOverseasSymbolStore\s*\)\s*fetch\s*\(",
+        gateway_symbols,
+    )
+    assert declaration is not None
+    fetch = re.split(r"(?m)^[ \t]*func\b", gateway_symbols[declaration.end():], maxsplit=1)[0]
+    loop = re.search(
+        r"\bfor\s+page\s*:=\s*0\s*;\s*page\s*<\s*lsOverseasMaxPages\s*;\s*page\s*\+\+\s*\{",
+        fetch,
+    )
+    assert loop is not None
+    assert re.search(
+        r'\bseenCursors\s*:=\s*map\s*\[\s*string\s*\]\s*bool\s*\{\s*""\s*:\s*true\s*\}',
+        fetch[:loop.start()],
+    )
+    pages = fetch[loop.end():]
+    stop_guard = re.search(
+        r'\bif\s+len\s*\(\s*rows\s*\)\s*==\s*0\s*\|\|\s*next\s*==\s*""\s*\|\|\s*'
+        r'seenCursors\s*\[\s*next\s*\]\s*\{\s*return\s+nil\s*,\s*fmt\s*\.\s*Errorf\s*\('
+        r'\s*"ls g3190 incomplete group [^"\n]+"[^{}]*\}',
+        pages,
+    )
+    assert stop_guard is not None
+    assert re.search(continuation_call, pages[:stop_guard.start()])
+    assert re.fullmatch(
+        r'\s*seenCursors\s*\[\s*next\s*\]\s*=\s*true\s+cursor\s*=\s*next\s*\}\s*'
+        r'return\s+nil\s*,\s*fmt\s*\.\s*Errorf\s*\(\s*'
+        r'"ls g3190 incomplete group %s: page limit %d reached"\s*,\s*'
+        r'exgubun\s*,\s*lsOverseasMaxPages\s*\)\s*\}\s*',
+        pages[stop_guard.end():],
+    )
     assert "maxAttempts := 3" in gateway
     assert "fn ls_retry_delay" in ls_rest
     assert "let coordinator = crate::ls_coordinator::Client::from_env()?" in ls_rest

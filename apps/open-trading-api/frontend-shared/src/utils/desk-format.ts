@@ -145,8 +145,8 @@ export function readKstDateTimeParts(date: Date = new Date()): KstDateTimeParts 
 }
 
 /** ko-KR 천단위 구분 숫자 포맷 (기본 소수점 0자리). */
-export function formatNumber(value: number, maximumFractionDigits = 0) {
-  return new Intl.NumberFormat("ko-KR", { maximumFractionDigits }).format(
+export function formatNumber(value: number, maximumFractionDigits = 0, minimumFractionDigits = 0) {
+  return new Intl.NumberFormat("ko-KR", { maximumFractionDigits, minimumFractionDigits }).format(
     value,
   );
 }
@@ -312,4 +312,20 @@ export function parseKisNumber(value: unknown) {
     return Number.isFinite(parsed) ? parsed : 0;
   }
   return 0;
+}
+
+/** 소수 비율(수수료 0.0025 등)을 백분율로 표시한다. */
+export function formatPercentRatio(value: number, digits = 5): string {
+  return `${formatNumber(value * 100, digits)}%`;
+}
+
+/** 존이 명시된 ISO 시각을 KST로 표시한다. 존 없는 입력은 추측하지 않는다. */
+export function formatKstTimestamp(value: string, options: { date?: boolean; seconds?: boolean } = {}): string {
+  if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value.trim())) return "―";
+  const instant = new Date(value);
+  if (!Number.isFinite(instant.getTime())) return "―";
+  const p = readKstDateTimeParts(instant);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const clock = `${pad(p.hour)}:${pad(p.minute)}${options.seconds ? `:${pad(p.second)}` : ""}`;
+  return options.date ? `${p.year}-${pad(p.month)}-${pad(p.day)} ${clock} KST` : clock;
 }
