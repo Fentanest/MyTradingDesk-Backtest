@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -110,4 +111,52 @@ func TestConfirmedEndDateForwardsMarketVenue(t *testing.T) {
 	if res.StatusCode != 200 {
 		t.Fatalf("proxy status: %d", res.StatusCode)
 	}
+}
+
+func TestSymbolSearchCatalogStateAndUnknownExchange(t *testing.T) {
+	root := t.TempDir()
+	app := fiber.New()
+	RegisterSymbols(app.Group("/api/symbols"), &Deps{DataRoot: root})
+	search := func(query string, partial, stale bool, timestamp, exchange string, total int) {
+		t.Helper()
+		res, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/symbols/search?"+query, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var result struct {
+			Partial   *bool                       `json:"partial"`
+			Stale     *bool                       `json:"stale"`
+			FetchedAt string                      `json:"master_fetched_at"`
+			Items     []struct{ Exchange string } `json:"items"`
+		}
+		if err := json.NewDecoder(res.Body).Decode(&result); err != nil {
+			t.Fatal(err)
+		}
+		if res.StatusCode != 200 || result.Partial == nil || *result.Partial != partial ||
+			result.Stale == nil || *result.Stale != stale || result.FetchedAt != timestamp ||
+			len(result.Items) != total || total > 0 && result.Items[0].Exchange != exchange {
+			t.Fatalf("%s status=%d result=%+v", query, res.StatusCode, result)
+		}
+	}
+	search("q=005930", true, false, "", "kospi", 1)
+	search("q=207940", true, false, "", "kospi", 1)
+	path := filepath.Join(root, "shared/catalog/kr/symbols.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`[{"code":"F1","name":"Fixture","market":"unknown"}]`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	timestamp := info.ModTime().UTC().Format(time.RFC3339)
+	search("q=F1", false, false, timestamp, "", 1)
+	search("q=F1&exchange=kospi", false, false, timestamp, "", 0)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	search("q=F1", false, true, timestamp, "", 1)
 }
