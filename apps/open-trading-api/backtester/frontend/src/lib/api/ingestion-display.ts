@@ -24,9 +24,11 @@ export function shortDate(value: unknown, fallback = "—"): string {
 }
 
 /** 증권사별 시도 횟수를 한 줄로. */
-export function attemptsText(attempts: unknown): string {
+export function attemptsText(attempts: unknown, owner?: unknown): string {
   const a = (attempts ?? {}) as Record<string, unknown>;
-  return `LS 증권 ${String(a.ls ?? "—")}회 · 한국투자 ${String(a.kis ?? "—")}회`;
+  const ls = `LS 증권 ${String(a.ls ?? "—")}회`;
+  if ((owner === "us_incremental" || owner === "us_period_incremental") && a.kis === 0) return ls;
+  return `${ls} · 한국투자 ${String(a.kis ?? "—")}회`;
 }
 
 
@@ -46,6 +48,15 @@ export function nativeFailureReason(value: unknown): string {
     generation_busy: "다른 저장 처리가 진행 중이어서 다음 시도를 기다립니다.",
     provider_transient: "공급자 응답을 받지 못해 다시 수집해야 합니다.",
     provider_response_invalid: "공급자가 필요한 봉 자료를 보내지 않았습니다.",
+    provider_empty: "증권사 응답에 수집할 봉이 없었습니다.",
+    nonpositive_price: "공급된 봉에 0 이하 가격이 있어 저장하지 않았습니다.",
+    supply_unavailable: "증권사가 해당 구간의 봉을 제공하지 않습니다.",
+    retry_exhausted: "이번 수집에서 허용된 재시도 횟수를 모두 사용했습니다.",
+    provider_global: "증권사 연결 또는 응답 오류로 수집을 중단했습니다.",
+    credential_unavailable: "수집에 사용할 증권사 인증 정보를 확인하지 못했습니다.",
+    recovery_conflict: "저장 기록이 서로 일치하지 않아 복구를 보류했습니다.",
+    fallback_unsupported: "이전 수집 기록에서 보충 조회가 지원되지 않아 해당 봉을 받지 못했습니다.",
+    missing_terminal: "이번 수집 시도가 끝났으며 해당 봉을 받지 못했습니다.",
     integrity_rejected: "봉의 가격·거래량이 저장 조건에 맞지 않아 저장하지 않았습니다.",
     label_unverified: "봉의 시각 기준을 확인하지 못해 저장을 보류했습니다.",
     target_removed: "현재 수집 대상에서 빠져 수집을 중단했습니다.",

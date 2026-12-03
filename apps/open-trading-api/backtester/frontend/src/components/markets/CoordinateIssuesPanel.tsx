@@ -7,7 +7,7 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "@/lib/api/client";
 import {
-  candleMarketLabel, candlePeriodLabel, coordinateStateLabel, getIngestionPage, issueKindLabel, issueKindNote, observationError,
+  candleMarketLabel, candlePeriodLabel, coordinateStateLabel, coordinateFailureText, getIngestionPage, issueKindLabel, issueKindNote, observationError,
   type ObservationFreshness, type ObservationOwner, type ObservationPage, type ObservationView,
 } from "@/lib/api/ingestion-observability";
 import { useSymbolNames } from "@/lib/use-symbol-names";
@@ -122,12 +122,11 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
       <div className="ds-table-scroll"><table className="ds-table ing-table" style={{ width: "100%", tableLayout: "fixed", overflowWrap: "anywhere" }}>
         <thead><tr><th style={{ width: "20%" }}>종목</th><th style={{ width: "20%" }}>주기·구간</th><th style={{ width: "22%" }}>사유</th><th style={{ width: "16%" }}>시도</th><th style={{ width: "10%" }}>마지막 확인</th><th style={{ width: "12%" }}>상태</th></tr></thead>
         <tbody>{page?.rows.map(row => {
-          const attempts = row.attempts as Record<string, unknown>;
           return <tr key={String(row.row_id)}>
             <td><b>{nameOf(row.market, String(row.symbol)) || "종목명 미확인"}</b><br /><small className="ds-muted">{`${String(row.symbol)} · `}{candleMarketLabel(String(row.venue))}</small></td>
             <td>{candlePeriodLabel(String(row.timeframe))} · {bucketLabel(row.bucket_id)}<br /><small className="ds-muted">{campaignLabel(row.origin_campaign_id)}</small></td>
-            <td>{issueKindLabel(row.issue_kind)}{row.issue_kind === "other" && row.last_error_class != null ? ` · ${coordinateStateLabel(row.last_error_class)}` : ""}</td>
-            <td>{attemptsText(attempts)}</td>
+            <td>{coordinateFailureText(row)}</td>
+            <td>{attemptsText(row.attempts, row.owner)}</td>
             <td>{shortTime(row.last_seen_at)}</td>
             <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }} title={coordinateStateLabel(row.execution_state)}>{coordinateStateLabel(row.coverage_state)}</span></td>
           </tr>;

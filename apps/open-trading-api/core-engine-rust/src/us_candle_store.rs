@@ -2777,9 +2777,66 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
     let Ok(campaign) = crate::candle_store::collection_gate::us_campaign(&state.data_root, None) else { return; };
     run_backfill_admitted(state, opts, campaign).await;
 }
+
+static MISSING_LS_CREDENTIALS: LazyLock<Mutex<BTreeMap<(String, &'static str), u64>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn observe_ls_credentials(root: &str, path: &'static str, available: bool) -> bool {
+    use std::collections::btree_map::Entry;
+
+    let key = (root.to_owned(), path);
+    let mut missing = MISSING_LS_CREDENTIALS.lock().unwrap();
+    if available {
+        if let Some(suppressed) = missing.remove(&key) {
+            tracing::info!(event = "ls_credentials_recovered", path, suppressed,
+                "us candle collection: LS credentials recovered");
+        }
+    } else {
+        match missing.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(0);
+                tracing::warn!(event = "no_ls_credentials", path,
+                    "us candle collection: no_ls_credentials");
+            }
+            Entry::Occupied(mut entry) => {
+                *entry.get_mut() = entry.get().saturating_add(1);
+            }
+        }
+    }
+    available
+}
+
+fn stop_on_ls_collection_error(path: &'static str, error: anyhow::Error) -> bool {
+    // The coordinator's HTTP response is separate from the broker response
+    // inside its envelope. A broker symbol rejection must stay local.
+    let coordinator_failure = error.chain().any(|cause| {
+        cause.downcast_ref::<reqwest::Error>().is_some_and(|err| {
+            err.is_connect() || err.is_timeout() || err.is_request() || err.is_body()
+        }) || cause
+            .to_string()
+            .strip_prefix("LS coordinator v2 rejected ")
+            .and_then(|message| message.split_once(": status="))
+            .and_then(|(_, status)| status.split_whitespace().next())
+            .and_then(|code| code.parse::<u16>().ok())
+            .is_some_and(|code| (500..600).contains(&code))
+    });
+    let classified = crate::candle_store::classify_attempt_error(
+        crate::candle_store::UpdateProvider::Ls,
+        error,
+    );
+    let class = if classified.kind == crate::candle_store::UpdateErrorKind::Global {
+        classified.error_class.as_str()
+    } else if coordinator_failure {
+        "coordinator_transport"
+    } else {
+        return false;
+    };
+    tracing::warn!(path, error_class = class, "us candle collection: provider_breaker");
+    true
+}
+
 async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, campaign: crate::candle_store::collection_gate::UsCampaign) {
-    if state.ls_auth.is_none() {
-        tracing::warn!("us candle backfill: no_ls_credentials; leaving checkpoint unchanged");
+    if !observe_ls_credentials(&state.data_root, "backfill", state.ls_auth.is_some()) {
         return;
     }
     let _ledger_permit =
@@ -3193,6 +3250,10 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
                     };
                     tracing::debug!("us candle backfill {key} 실패: {err}");
                     progress.truncated.insert(key.clone(), stop);
+                    if stop_on_ls_collection_error("backfill", err) {
+                        progress.stopped_because = "provider_breaker".into();
+                        break 'outer;
+                    }
                     // Credential/token/local errors may return before any awaited I/O.
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
@@ -3215,6 +3276,7 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
     }
     progress.running = false;
     progress.current = String::new();
+    progress.budget_left = budget.remaining;
     if progress.stopped_because.is_empty() {
         progress.stopped_because = "finished".to_string();
     }
@@ -4004,6 +4066,9 @@ pub struct UsUpdateState {
     pub campaign_id: String,
     pub superseded_count: u64,
     pub last_superseded: Option<CampaignSupersession>,
+    /// First symbol still owed a visit after the previous campaign expired.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replacement_start_symbol: Option<String>,
     pub period_only: bool,
     pub period_exhausted:
         BTreeMap<String, crate::candle_store::period_completion::PeriodExhaustion>,
@@ -4449,6 +4514,8 @@ fn prepare_daily_target(
     next.denominator = None;
     next.frozen_work_ref.clear();
     next.frozen_plan = None;
+    next.replacement_start_symbol = st.frozen_legs.get(st.next_leg)
+        .map(|leg| leg.symbol.symbol.clone());
     next.frozen_legs.clear();
     next.boundary_plan = Default::default();
     next.next_leg = 0;
@@ -4486,6 +4553,24 @@ fn replacement_is_pending(st: &UsUpdateState) -> bool {
             previous.replacement_campaign_id == st.campaign_id
                 && previous.replacement_target_date == st.target_date
         })
+}
+
+fn plan_daily_update_work(
+    mut universe: Vec<UsSymbol>,
+    target: NaiveDate,
+    start_symbol: Option<&str>,
+) -> (UpdatePlan, Vec<UpdateLeg>) {
+    if let Some(symbol) = start_symbol {
+        // The catalog is sorted; if the symbol was removed, start at its
+        // successor. With no successor, the sorted order already wraps.
+        let start = universe.partition_point(|member| member.symbol.as_str() < symbol);
+        universe.rotate_left(start);
+    }
+    let plan = target_plan(universe);
+    let mut legs = build_requested_update_legs(&plan, target, &plan.hot);
+    legs.retain(|leg| !matches!(leg.period.as_str(), "W" | "M" | "Y"));
+    legs.sort_by_key(|leg| leg.period != "D");
+    (plan, legs)
 }
 
 async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chrono::DateTime<Utc>) {
@@ -4666,12 +4751,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     // LS 자격증명 **선점검**. 없으면 모든 레그가 `fetch_*` 안에서 bail! 하는데,
     // 그때는 이미 `attempted` 가 올라가 있어 커서가 콜드 한 바퀴 몫을 통째로
     // "방문했다"로 찍고 지나간다 — 한 번도 받지 못한 채로. 계획을 세우기 전에 끊는다.
-    if state.ls_auth.is_none() {
-        tracing::warn!(
-            "us candle update: LS central egress/caller secret을 사용할 수 없어 이번 런을 \
-             통째로 건너뛴다 — 회전 커서는 '{}' 에서 그대로 얼린다",
-            st.cursor
-        );
+    if !observe_ls_credentials(&state.data_root, "daily_update", state.ls_auth.is_some()) {
         st.stopped_because = "no_ls_credentials".to_string();
         st.legs_total = 0;
         st.finished_at = Some(Utc::now().to_rfc3339());
@@ -4701,13 +4781,11 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                 return;
             }
         };
-        let minute_members = universe.clone();
-        let plan = target_plan(universe.clone());
-        st.frozen_legs = build_requested_update_legs(&plan, target_date, &minute_members);
-        st.frozen_legs
-            .retain(|l| !matches!(l.period.as_str(), "W" | "M" | "Y"));
-        st.frozen_legs.sort_by_key(|l| l.period != "D");
-        st.minute_symbols = minute_members.len();
+        let (plan, legs) = plan_daily_update_work(
+            universe.clone(), target_date, st.replacement_start_symbol.as_deref(),
+        );
+        st.frozen_legs = legs;
+        st.minute_symbols = universe.len();
         if st.frozen_legs.is_empty() {
             st.stopped_because = if universe.is_empty() {
                 "no_collection_targets"
@@ -4748,7 +4826,10 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         });
         st.frozen_plan = Some(plan.clone());
         match crate::candle_due::freeze_work(&state.data_root, &(&plan, &st.frozen_legs)) {
-            Ok(hash) => st.frozen_work_ref = hash,
+            Ok(hash) => {
+                st.frozen_work_ref = hash;
+                st.replacement_start_symbol = None;
+            }
             Err(error) => {
                 st.stopped_because = format!("campaign_manifest_unavailable:{error}");
                 save_update_state(&state.data_root, &st);
@@ -4825,10 +4906,10 @@ fn retry_due_at(raw: &str, now: i64) -> bool {
 }
 
 async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
-    if state.ls_auth.is_none() {
-        tracing::warn!("us candle D retry: no_ls_credentials; leaving retries unchanged");
+    if !observe_ls_credentials(&state.data_root, "daily_retry", state.ls_auth.is_some()) {
         return;
     }
+    let ls = state.ls_auth.as_ref().expect("credentials checked");
     let _regular = regular_update_mark(&state.data_root);
     let _observation = update_metrics::DailyRetryObservation::start();
     let Ok(campaign) = crate::candle_store::collection_gate::us_campaign(&state.data_root, None) else { return; };
@@ -4869,6 +4950,14 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             });
             save_update_state(&state.data_root, &st);
             continue;
+        }
+        // Admission maps an unavailable capabilities response to zero keys and
+        // otherwise waits for the full leg window. Leave due entries untouched
+        // when the shared g3204 pool cannot admit a retry.
+        if ls.healthy_collection_keys(collection_tr("D")).await == 0 {
+            tracing::warn!(path = "daily_retry", error_class = "coordinator_capacity_unavailable",
+                "us candle collection: provider_breaker");
+            break;
         }
         let sym = UsSymbol {
             symbol: retry.symbol.clone(),
@@ -4923,6 +5012,11 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                 attempt_now,
             ),
             Err(error) if error.is::<collection_gate::CollectorsPaused>() => break,
+            Err(error) if error.to_string() == "collection_window_exceeded" => {
+                tracing::warn!(path = "daily_retry", error_class = "coordinator_admission_wait",
+                    "us candle collection: provider_breaker");
+                break;
+            }
             Err(error) => {
                 let retry_error = error.to_string();
                 upsert_daily_retry(
@@ -4933,6 +5027,9 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                     Some(&retry_error),
                     attempt_now,
                 );
+                if stop_on_ls_collection_error("daily_retry", error) {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         }
@@ -4970,35 +5067,14 @@ pub(crate) async fn manual_retry_preflight_at(
     _at: chrono::DateTime<Utc>,
 ) -> Result<crate::coordinate_retry::RetryPreflight> {
     anyhow::ensure!(!UPDATE_RUNNING.load(Ordering::SeqCst), "already_running");
-    anyhow::ensure!(
-        state.ls_auth.is_some() || descriptor.execution_state == "kis_queued",
-        "provider_unavailable"
-    );
+    anyhow::ensure!(state.ls_auth.is_some(), "provider_unavailable");
     let _storage = crate::series_ledger_store::runtime_write_after_contention(&state.data_root)
         .await
         .map_err(|_| anyhow!("storage_unavailable"))?;
-    let isolated_confirmed_period = matches!(descriptor.timeframe.as_str(), "W" | "M" | "Y")
-        && descriptor.execution_state == "settled"
-        && matches!(
-            descriptor.coverage_state.as_str(),
-            "missing_terminal" | "fallback_unsupported"
-        );
-    if isolated_confirmed_period {
-        return Ok(crate::coordinate_retry::RetryPreflight::immediate(None));
-    }
-    if descriptor.execution_state == "kis_queued" {
-        anyhow::ensure!(descriptor.attempts_kis < 3, "attempts_exhausted");
-    } else if descriptor.attempts_ls >= 3 {
-        anyhow::ensure!(
-            matches!(descriptor.timeframe.as_str(), "D" | "W" | "M")
-                && descriptor
-                    .listing_exchange
-                    .as_deref()
-                    .is_some_and(|value| matches!(value, "NAS" | "NYS" | "AMS")),
-            "fallback_unsupported"
-        );
-        anyhow::ensure!(descriptor.attempts_kis < 3, "attempts_exhausted");
-    }
+    anyhow::ensure!(
+        descriptor.is_us_terminal() || descriptor.attempts_ls < 3,
+        "attempts_exhausted"
+    );
     Ok(crate::coordinate_retry::RetryPreflight::immediate(None))
 }
 
@@ -5012,7 +5088,7 @@ pub(crate) async fn manual_retry_one_at(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| anyhow!("already_running"))?;
     let _guard = ManualUpdateGuard(&UPDATE_RUNNING);
-    // Manual retry retains the durable 27-call budget. Keep its initial and
+    // Manual retry reserves a durable LS-only call budget. Keep its initial and
     // final native checkpoint writes inside physical admission as well.
     let _retirement_guard = crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await?;
     let _regular = regular_update_mark(&state.data_root);
@@ -5074,16 +5150,12 @@ pub(crate) async fn manual_retry_one_at(
     );
     if item.state.manual_retry_id.is_none() {
         item.state.manual_retry_id = Some(retry_id.to_string());
-        item.state.manual_retry_ls_remaining = Some(24);
-        item.state.manual_retry_kis_remaining = Some(3);
-        item.state.manual_retry_total_remaining = Some(27);
-    }
-    if matches!(fresh.timeframe.as_str(), "W" | "M" | "Y") {
-        item.state.next_retry_at = None;
-        item.state.manual_retry_ls_budget =
-            u8::from(fresh.timeframe == "Y" && fresh.coverage_state == "fallback_unsupported");
-        if item.state.manual_retry_ls_budget == 1 {
-            item.state.manual_retry_ls_remaining = Some(1);
+        let ls_budget = if fresh.timeframe == "Y" { 1 } else { 24 };
+        item.state.manual_retry_ls_remaining = Some(ls_budget);
+        item.state.manual_retry_total_remaining = Some(ls_budget);
+        item.state.manual_retry_ls_budget = u8::from(fresh.timeframe == "Y");
+        if fresh.is_us_terminal() || matches!(fresh.timeframe.as_str(), "W" | "M" | "Y") {
+            item.state.next_retry_at = None;
         }
     }
     crate::backfill_util::write_atomic(
@@ -5096,7 +5168,7 @@ pub(crate) async fn manual_retry_one_at(
         regular_target,
         weekend_now: Some(dispatch_now.timestamp()),
     };
-    let mut budget = RunBudget::new(27);
+    let mut budget = RunBudget::new(24);
     let policy = incremental::Policy::unbounded();
     // N7S9 manual commands are admitted by UPDATE_RUNNING and their durable
     // per-command attempt budget, not the background collection capacity pool.
@@ -5157,11 +5229,6 @@ pub(crate) async fn manual_retry_one_at(
         None
     } else if removed {
         Some("not_collection_target".into())
-    } else if matches!(
-        item.state.coverage_state,
-        crate::candle_store::UpdateCoverageState::FallbackUnsupported
-    ) {
-        Some("fallback_unsupported".into())
     } else if matches!(disposition, incremental::Disposition::Deferred) {
         Some("budget_exhausted".into())
     } else if matches!(disposition, incremental::Disposition::Breaker) {
@@ -5468,8 +5535,7 @@ async fn run_deepen(
     campaign: crate::candle_store::collection_gate::UsCampaign,
     automatic: bool,
 ) {
-    if state.ls_auth.is_none() {
-        tracing::warn!("us candle deepen: no_ls_credentials; leaving checkpoint unchanged");
+    if !observe_ls_credentials(&state.data_root, "deepen", state.ls_auth.is_some()) {
         return;
     }
     DEEPEN_ACTIVE.store(true, Ordering::SeqCst);
@@ -5592,7 +5658,10 @@ async fn run_deepen(
             }
             yield_to_regular_update(&state.data_root, "deepen").await;
             if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
-            if crate::candle_store::collection_gate::paused(&state.data_root) { progress.stopped_because="collectors_paused".into(); break; }
+            if crate::candle_store::collection_gate::paused(&state.data_root) {
+                progress.stopped_because = "collectors_paused".into();
+                break 'outer;
+            }
             if us_leg_removed(&state.data_root, &sym.symbol).is_some() {
                 continue; // 레그 직전 판정(§3.3): 런 도중 빠진 종목
             }
@@ -5670,6 +5739,10 @@ async fn run_deepen(
                 Err(err) => {
                     tracing::debug!("us candle deepen {}/{period} 실패: {err}", sym.symbol);
                     progress.errors += 1;
+                    if stop_on_ls_collection_error("deepen", err) {
+                        progress.stopped_because = "provider_breaker".into();
+                        break 'outer;
+                    }
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             }
@@ -6639,6 +6712,203 @@ mod tests {
         drop(release);
         hold.await.unwrap();
         out
+    }
+
+    #[test]
+    fn w1_missing_ls_credentials_warn_on_transitions() {
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let root = "w1-credentials";
+            for _ in 0..3 {
+                assert!(!observe_ls_credentials(root, "backfill", false));
+            }
+            assert!(!observe_ls_credentials(root, "deepen", false));
+            assert!(!observe_ls_credentials("w1-other-root", "backfill", false));
+            assert!(observe_ls_credentials(root, "backfill", true));
+            assert!(observe_ls_credentials(root, "backfill", true));
+            assert!(!observe_ls_credentials(root, "backfill", false));
+            let mut missing = MISSING_LS_CREDENTIALS.lock().unwrap();
+            missing.remove(&(root.into(), "backfill"));
+            missing.remove(&(root.into(), "deepen"));
+            missing.remove(&("w1-other-root".into(), "backfill"));
+        });
+        let lines = capture.0.lock().unwrap();
+        let logs = std::str::from_utf8(&lines).unwrap();
+        assert_eq!(logs.matches("WARN").count(), 4, "{logs}");
+        assert_eq!(logs.matches("INFO").count(), 1, "{logs}");
+        assert!(logs.contains("suppressed=2"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn w1_provider_breaker_keeps_unvisited_collection_checkpoints() {
+        let _progress_serial = progress_test_guard();
+        for coordinator_5xx in [false, true] {
+            let root = tmp_root("w1-provider-breaker");
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            let symbols = ["AAPL", "MSFT", "NVDA"];
+            crate::collection_targets::test_admit(&root, &[], &symbols);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let requests = seen.clone();
+            let app = axum::Router::new().route("/v2/capabilities", axum::routing::get(move || async move {
+                if coordinator_5xx {
+                    (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(serde_json::json!({})))
+                } else {
+                    (axum::http::StatusCode::OK, axum::Json(serde_json::json!({
+                        "key_pool": "v1", "trs": {"g3204": {"healthy_keys": 1, "unique_keys": 1}}
+                    })))
+                }
+            })).route("/v2/execute", axum::routing::post(
+                move |axum::Json(request): axum::Json<serde_json::Value>| {
+                    let requests = requests.clone();
+                    async move {
+                        let tr = request["tr"].as_str().unwrap();
+                        let symbol = request["body"][format!("{tr}InBlock")]["symbol"]
+                            .as_str().unwrap().to_owned();
+                        requests.lock().unwrap().push(symbol);
+                        if coordinator_5xx {
+                            (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(serde_json::json!({})))
+                        } else {
+                            (axum::http::StatusCode::OK, axum::Json(serde_json::json!({
+                                "status": 401, "headers": {}, "payload": {},
+                                "attempts": 1, "result": "credential_unavailable",
+                                "all_eligible_unavailable": true, "outcome_unknown": false,
+                            })))
+                        }
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let state = Arc::new(EngineState {
+                candles: crate::candle::CandleStore::new(),
+                historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+                http: reqwest::Client::new(),
+                ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&base)),
+                candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+                data_root: root.clone(),
+                gateway_internal_url: base,
+                backtest_jobs: crate::backtester::JobStore::new(),
+            });
+            let resume_edate = symbols.iter().map(|s| (format!("us:{s}:D"), "20260901".into())).collect();
+            let deepen_partial_day = symbols.iter().map(|s| format!("{s}:1m")).collect();
+            let before = UsProgress { resume_edate, deepen_partial_day, ..Default::default() };
+            save_progress(&root, &before);
+            run_backfill(state.clone(), BackfillOptions { periods: vec!["D".into()], ..Default::default() }).await;
+            let checkpoint = load_progress(&root);
+            let sent = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(sent, vec!["AAPL"; if coordinator_5xx { 3 } else { 1 }]);
+            assert_eq!(checkpoint.stopped_because, "provider_breaker");
+            assert_eq!(checkpoint.errors, 1);
+            assert!(checkpoint.completed.is_empty());
+            assert_eq!(checkpoint.truncated.keys().collect::<Vec<_>>(), [&"us:AAPL:D".to_string()]);
+            assert_eq!(checkpoint.resume_edate, before.resume_edate);
+
+            let retry_state = UsUpdateState {
+                daily_retries: symbols.iter().map(|symbol| UsDailyRetry {
+                    symbol: (*symbol).into(), exchcd: "82".into(), exchange: "NAS".into(),
+                    trading_date: full_session_settled_date(Utc::now().timestamp()),
+                    retry_at: "2000-01-01T00:00:00Z".into(),
+                    ..Default::default()
+                }).collect(),
+                ..Default::default()
+            };
+            save_update_state(&root, &retry_state);
+            if coordinator_5xx {
+                tokio::time::timeout(std::time::Duration::from_secs(5), run_due_daily_retries(state.clone(), 0))
+                    .await.expect("coordinator outage must stop before waiting for a collection slot");
+            } else {
+                run_due_daily_retries(state.clone(), 0).await;
+            }
+            let after = checked_update_state(&root, false).unwrap();
+            let sent = std::mem::take(&mut *seen.lock().unwrap());
+            assert!(!after.daily_retry_running);
+            if coordinator_5xx {
+                assert!(sent.is_empty());
+                assert_eq!(after.daily_retries, retry_state.daily_retries);
+            } else {
+                assert_eq!(sent, ["AAPL"]);
+                assert_eq!(after.daily_retries[0].attempts, 1);
+                assert_eq!(after.daily_retries[1..], retry_state.daily_retries[1..]);
+
+                for symbol in symbols {
+                    let path = csv_path(&root, "1m", symbol);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, format!("{},10,12,9,11,100\n", Utc::now().timestamp() / 60 * 60)).unwrap();
+                }
+                let campaign = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
+                run_deepen(state, 0, false, None, campaign, false).await;
+                let after = load_progress(&root);
+                assert_eq!(*seen.lock().unwrap(), ["AAPL"]);
+                assert_eq!(after.stopped_because, "provider_breaker");
+                assert_eq!(after.errors, 1);
+                assert_eq!(after.deepen_partial_day, before.deepen_partial_day);
+            }
+            server.abort();
+            let _ = server.await;
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn w1_replacement_freezes_unvisited_symbols_first_after_reload() {
+        let root = tmp_root("w1-superseded-order");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["A", "B", "C", "D"]);
+        let universe = target_universe(&root).unwrap();
+        let old_target = NaiveDate::from_ymd_opt(2026, 9, 3).unwrap();
+        let (plan, legs) = plan_daily_update_work(universe.clone(), old_target, None);
+        let reference = crate::candle_due::freeze_work(&root, &(&plan, &legs)).unwrap();
+        let mut st = UsUpdateState {
+            campaign_id: "us-equity-old".into(),
+            target_date: old_target.to_string(),
+            frozen_work_ref: reference.clone(),
+            legs_total: legs.len(),
+            frozen_legs: legs.clone(),
+            next_leg: 2,
+            done: 2,
+            ..Default::default()
+        };
+        let now = chrono::DateTime::parse_from_rfc3339("2026-09-05T01:00:00Z").unwrap().to_utc();
+        assert!(!prepare_daily_target(&root, &mut st, true, now).unwrap());
+        let replacement = checked_update_state(&root, false).unwrap();
+        assert!(replacement_is_pending(&replacement));
+        assert_eq!(replacement.superseded_count, 1);
+        let summary = replacement.last_superseded.as_ref().unwrap();
+        assert_eq!(summary.replacement_campaign_id, replacement.campaign_id);
+        assert_eq!((summary.next_leg, summary.done, summary.legs_total), (2, 2, legs.len()));
+        let archive: SupersededDailyCampaign = crate::candle_due::thaw_work(&root, &summary.archive_ref).unwrap();
+        assert_eq!(archive.state.frozen_work_ref, reference);
+        let target = NaiveDate::parse_from_str(&replacement.target_date, "%Y-%m-%d").unwrap();
+        let (_, new_legs) = plan_daily_update_work(universe, target, replacement.replacement_start_symbol.as_deref());
+        let order: Vec<_> = new_legs.iter().take_while(|leg| leg.period == "D")
+            .map(|leg| leg.symbol.symbol.as_str()).collect();
+        assert_eq!(order, ["C", "D", "A", "B"]);
+        assert!(new_legs[order.len()..].iter().all(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some()));
+        let members = |legs: &[UpdateLeg]| -> HashSet<_> {
+            legs.iter().map(|leg| (leg.symbol.symbol.clone(), leg.period.clone())).collect()
+        };
+        assert_eq!(members(&new_legs), members(&legs));
+        assert_eq!(new_legs.len(), legs.len());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// One worker thread: immediate local failures must yield to /health/live,

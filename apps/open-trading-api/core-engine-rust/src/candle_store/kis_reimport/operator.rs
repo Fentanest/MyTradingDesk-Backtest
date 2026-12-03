@@ -658,7 +658,10 @@ pub(super) fn status(parent: &Path, id: &str) -> Result<Value> {
     status_view(parent, id, true)
 }
 // Public projection is an allowlisted explanation, never the stored free-form error.
-fn public_failure_reason(detail: Option<&str>, reasons: &[String]) -> Option<&'static str> {
+fn public_failure_reason(detail: Option<&str>, reasons: &[String], failure_class: Option<&str>) -> Option<String> {
+    if reasons.iter().any(|reason| reason == PERMANENT_PAGE_FETCH_FAILED) {
+        return Some(permanent_failure_reason(failure_class));
+    }
     if detail.is_none() && reasons.is_empty() { return None; }
     let text = detail.unwrap_or_default();
     Some(if text.contains("OhlcOutsideRange") {
@@ -675,8 +678,30 @@ fn public_failure_reason(detail: Option<&str>, reasons: &[String]) -> Option<&'s
         "이 대상은 기존 재적재 경로에서 지원하지 않습니다."
     } else {
         "후보의 데이터·검증 조건을 충족하지 못해 원본을 유지했습니다."
-    })
+    }.to_owned())
 }
+
+fn permanent_failure_reason(class: Option<&str>) -> String {
+    let mut parts = class.unwrap_or_default().split(':');
+    let category = match parts.next().unwrap_or_default() {
+        "http" | "broker" => "증권사 응답 오류",
+        "transport" => "연결 또는 시간 초과",
+        "read" | "transport_or_read" => "연결 또는 응답 읽기 오류",
+        "parse" => "응답 형식 오류",
+        "request_contract" => "조회 요청 오류",
+        _ => "조회 실패",
+    };
+    let mut reason = format!("반복 조회 실패({PAGE_FETCH_FAILURE_LIMIT}회)로 영구 실패 분리됨 — {category}");
+    for part in parts.take(2) {
+        if part.len() == 3 && part.parse::<u16>().is_ok_and(|n| (100..=599).contains(&n)) {
+            reason.push_str(&format!(" · HTTP {part}"));
+        } else if (4..=16).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+            reason.push_str(&format!(" · {part}"));
+        }
+    }
+    reason
+}
+
 fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
     ensure!(valid_id(id), "invalid run ID");
     let run = parent.join(id);
@@ -687,6 +712,7 @@ fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
         comparison: EligibilityWithReasons, coordinate: Coordinate,
         #[serde(default)] failure_detail: Option<String>,
         #[serde(default)] termination: String,
+        #[serde(default)] last_page_failure_class: Option<String>,
     }
     #[derive(Deserialize)]
     struct EligibilityWithReasons { eligible: bool, #[serde(default)] reasons: Vec<String> }
@@ -695,14 +721,23 @@ fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
     let bytes = if run.join("manifest.json").exists() {
         Some(std::fs::read(run.join("manifest.json"))?)
     } else { None };
-    let (spec, calls, remaining, eligible, inspected, failures) = if let Some(bytes) = &bytes {
+    let (spec, calls, remaining, eligible, inspected, failures, permanent_failures) = if let Some(bytes) = &bytes {
         let h: Header = serde_json::from_slice(bytes)?;
-        let failures: Vec<_> = h.candidates.iter().filter_map(|c| public_failure_reason(c.failure_detail.as_deref(), &c.comparison.reasons)
-            .map(|reason| json!({"coordinate":c.coordinate,"reason":reason}))).collect();
+        let mut permanent_failures = 0;
+        let failures: Vec<_> = h.candidates.iter().filter_map(|c| {
+            let permanent = c.termination == PERMANENT_PAGE_FETCH_FAILED;
+            permanent_failures += usize::from(permanent);
+            let reason = public_failure_reason(c.failure_detail.as_deref(), &c.comparison.reasons, c.last_page_failure_class.as_deref())?;
+            let mut failure = json!({"coordinate":c.coordinate,"reason":reason});
+            if permanent {
+                failure["permanent_failure"] = json!(true);
+            }
+            Some(failure)
+        }).collect();
         let inspected = h.candidates.iter().filter(|c| !c.termination.is_empty() && c.termination != "pending").count();
-        (h.spec, Some(h.calls), Some(h.remaining_calls), h.candidates.iter().filter(|c| c.comparison.eligible).count(), inspected, failures)
+        (h.spec, Some(h.calls), Some(h.remaining_calls), h.candidates.iter().filter(|c| c.comparison.eligible).count(), inspected, failures, permanent_failures)
     } else {
-        (read::<RunSpec>(&parent.join(format!("{id}.intent.json")))?, None, None, 0, 0, vec![])
+        (read::<RunSpec>(&parent.join(format!("{id}.intent.json")))?, None, None, 0, 0, vec![], 0)
     };
     let mut applications = vec![];
     let mut pending = vec![];
@@ -723,7 +758,7 @@ fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
         if detail { applications.push(item); }
     }
     let mut value = json!({"run_id":id,"approval_file_sha256":row_exceptions::approval_hash(&spec)?,"coordinate_count":spec.coordinates.len(),
-        "inspected_count":inspected,"coordinate_failures":failures,"eligible_count":eligible,"ineligible_count":spec.coordinates.len().saturating_sub(eligible),
+        "inspected_count":inspected,"coordinate_failures":failures,"permanent_failure_count":permanent_failures,"eligible_count":eligible,"ineligible_count":spec.coordinates.len().saturating_sub(eligible),
         "applied_count":applied,"settled_count":settled,"failed_count":failed,
         "unsettled_count":unsettled,"unsettled_reason_counts":reasons,
         "unsettled":if unsettled <= MAX_UNSETTLED { pending } else { vec![] },
@@ -828,7 +863,9 @@ pub(super) fn coordinate_summaries(parent: &Path, id: &str) -> Result<Value> {
             "approval_file_sha256":approval_hash,"row_exceptions_applied":c.row_exceptions_applied,"provider_bad_rows":c.provider_bad_rows,
             "candidate":{"termination":c.termination,"calls":c.calls,
                 "remaining_calls":c.remaining_calls,"cursor":c.cursor,"pending":c.pending,
-                "last_successful_call":c.last_successful_call.unwrap_or(0)}})
+                "last_successful_call":c.last_successful_call.unwrap_or(0),
+                "consecutive_page_fetch_failures":c.consecutive_page_fetch_failures,
+                "last_page_failure_class":c.last_page_failure_class,"last_page_failure_at":c.last_page_failure_at}})
     }).collect();
     let value = json!({"run_id":id,"artifact_sha256":hash,"approval_file_sha256":approval_hash,"coordinates":coordinates});
     ensure!(serde_json::to_vec(&value)?.len() <= 1024 * 1024, "coordinate summary too large");
@@ -1023,9 +1060,9 @@ mod btfeat_tests {
     use super::*;
     #[test]
     fn btfeat_public_failure_is_safe_and_stage_specific() {
-        assert!(public_failure_reason(Some("candidate integrity failed: page=0 OhlcOutsideRange date=2025-01-02 private=example"), &[]).unwrap().contains("고가·저가"));
-        let reason = public_failure_reason(Some("https://private/?secret=example"), &[]).unwrap();
+        assert!(public_failure_reason(Some("candidate integrity failed: page=0 OhlcOutsideRange date=2025-01-02 private=example"), &[], None).unwrap().contains("고가·저가"));
+        let reason = public_failure_reason(Some("https://private/?secret=example"), &[], None).unwrap();
         assert!(!reason.contains("private") && !reason.contains("example"));
-        assert!(public_failure_reason(None,&[]).is_none());
+        assert!(public_failure_reason(None, &[], None).is_none());
     }
 }
