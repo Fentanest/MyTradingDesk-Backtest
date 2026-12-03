@@ -1220,7 +1220,7 @@ class LeanBacktestService:
         try:
             await prepare(self.candle_store, workspace, symbols, series_refs or [],
                           normalize_interval(interval), start_date,
-                          end_date, equity_market=market, equity_reader=self._load_equity_intraday)
+                          end_date, equity_market=market, equity_source_reader=self._read_equity_intraday)
         except (CandleStoreError, ValueError) as exc:
             raise LeanBacktestError(with_code("SERIES_INPUT_UNAVAILABLE: auxiliary", str(exc))) from exc
 
@@ -1438,7 +1438,7 @@ class LeanBacktestService:
             kind = EQUITY_INPUTS[market]["name"] + " 일봉" if period == "D" else "주식 기간봉"
             raise LeanBacktestError(candle_store_guidance(exc, symbol, kind)) from exc
 
-    async def _load_equity_intraday(self, symbol, start_date, end_date, interval, market, *, prepare_primary=False):
+    async def _read_equity_intraday(self, symbol, start_date, end_date, interval, market):
         profile = EQUITY_INPUTS[market]
         minutes = interval_to_minutes(interval)
         allow_1m_fallback = profile["allow_1m_fallback"]
@@ -1449,20 +1449,7 @@ class LeanBacktestService:
                 market=market, symbol=symbol, timeframe=period,
                 start_date=start_date, end_date=end_date, execution=True,
             )
-            projected = project_minutes(bars, minutes, market, native=native)
-            from .preroll import current
-            prep = current.get()
-            if prep is not None and prepare_primary:
-                selected = await asyncio.to_thread(
-                    prep.select, projected, market, symbol, normalize_interval(interval), "self", minute_end_label=True,
-                )
-                from .provider_gaps import current as provider_gaps
-                if provider_gaps.get() is not None:
-                    provider_gaps.get().observe_prepared(
-                        market, symbol, period, bars, selected, minutes=minutes,
-                    )
-                return [bar for bar, _ in selected]
-            return projected
+            return bars, project_minutes(bars, minutes, market, native=native), period
         except (CandleStoreError, ValueError) as exc:
             if isinstance(exc, CandleStoreError):
                 message = candle_store_guidance(exc, symbol, profile["name"] + " 분봉")
@@ -1470,6 +1457,25 @@ class LeanBacktestService:
                     message = f"historical_data_unavailable: native minute backing required: {period}. {message}"
                 raise LeanBacktestError(message) from exc
             raise LeanBacktestError(str(exc)) from exc
+
+    async def _load_equity_intraday(self, symbol, start_date, end_date, interval, market, *, prepare_primary=False):
+        bars, projected, period = await self._read_equity_intraday(symbol, start_date, end_date, interval, market)
+        from .preroll import current
+        prep = current.get()
+        if prep is None or not prepare_primary:
+            return projected
+        try:
+            selected = await asyncio.to_thread(
+                prep.select, projected, market, symbol, normalize_interval(interval), "self", minute_end_label=True,
+            )
+        except ValueError as exc:
+            raise LeanBacktestError(str(exc)) from exc
+        from .provider_gaps import current as provider_gaps
+        if provider_gaps.get() is not None:
+            provider_gaps.get().observe_prepared(
+                market, symbol, period, bars, selected, minutes=interval_to_minutes(interval),
+            )
+        return [bar for bar, _ in selected]
 
     async def _read_candle_store(
         self, symbol: str, period: str, start_date: date, end_date: date

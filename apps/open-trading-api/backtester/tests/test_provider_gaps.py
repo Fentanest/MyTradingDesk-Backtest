@@ -18,7 +18,7 @@ FIXTURE = json.loads((Path(__file__).parents[4] / 'tests/fixtures/provider-gaps.
 
 
 @pytest.mark.asyncio
-async def test_b26_us_5m_gaps_follow_input_window_and_use_exact_start_labels(tmp_path):
+async def test_b26_us_5m_gaps_follow_input_window_and_use_exact_start_labels(tmp_path, monkeypatch):
     day = date(2026, 9, 9)
     zone = ZoneInfo('America/New_York')
     base = next(item for item in FIXTURE['state']['items'].values()
@@ -71,6 +71,65 @@ async def test_b26_us_5m_gaps_follow_input_window_and_use_exact_start_labels(tmp
     gap_with_present = GapInput(tmp_path, request)
     gap_with_present.observe_prepared('us', 'AAPL', '5m', [present], [], minutes=5)
     assert {entry['bucket'] for entry in gap_with_present.result()['items']} == {timestamps[19, 55]}
+
+    from lean_backend.preroll import current as preroll
+    from lean_backend.service import LeanBacktestService
+
+    async def fetch_equity(**kwargs):
+        assert kwargs == dict(market='us', symbol='AAPL', timeframe='5m',
+                              start_date=day, end_date=day, execution=True)
+        return [present]
+
+    def select(rows, market, symbol, timeframe, target, *, minute_end_label):
+        assert (market, symbol, timeframe, target, minute_end_label) == ('us', 'AAPL', '5m', 'self', True)
+        assert [bar.time for bar in rows] == [datetime(2026, 9, 9, 4, 5)]
+        return [(rows[0], int(rows[0].time.replace(tzinfo=zone).timestamp()))]
+
+    auxiliary_gap = GapInput(tmp_path, SimpleNamespace(**(vars(request) | {'interval': '1m'})))
+    observations = []
+    observe = auxiliary_gap.observe_prepared
+
+    def record_observation(market, symbol, period, bars, selected, *, minutes):
+        observations.append((market, symbol, period, bars, minutes))
+        observe(market, symbol, period, bars, selected, minutes=minutes)
+
+    monkeypatch.setattr(auxiliary_gap, 'observe_prepared', record_observation)
+    service = LeanBacktestService(gateway=None, jobs=None, workspace_root=tmp_path,
+                                  data_root=tmp_path, candle_store=SimpleNamespace(fetch_equity=fetch_equity))
+    workspace = SimpleNamespace(data_dir=tmp_path / 'lean-data')
+    tokens = [(current, current.set(auxiliary_gap)), (preroll, preroll.set(SimpleNamespace(select=select)))]
+    try:
+        await service._prepare_auxiliary_data(workspace, ['AAPL'], [('self', '5m')], '1m', day, day, 'us')
+    finally:
+        for context, token in reversed(tokens):
+            context.reset(token)
+    assert observations == [('us', 'AAPL', '5m', [present], 5)]
+    summary = auxiliary_gap.result()
+    assert summary['determinate'] is True and summary['unhandled_count'] == 1
+    assert {entry['bucket'] for entry in summary['items']} == {timestamps[19, 55]}
+    [auxiliary_csv] = workspace.data_dir.glob('auxiliary/*/aapl.csv')
+    assert auxiliary_csv.read_text().startswith('20260909 04:05:00,')
+
+
+@pytest.mark.asyncio
+async def test_b26_closed_only_range_has_no_provider_gap_diagnosis(tmp_path):
+    day = date(2026, 9, 12)
+    request = SimpleNamespace(start_date=day.isoformat(), end_date=day.isoformat(),
+                              symbols=['AAPL'], market='us', session='regular', interval='5m')
+    state_path = tmp_path / 'shared/provider-bad-rows/state.json'
+    state_path.parent.mkdir(parents=True)
+    state_path.write_text(json.dumps(FIXTURE['state'] | {'items': {}, 'events': []}))
+    gaps = GapInput(tmp_path, request)
+
+    def calendar(req):
+        assert req.url.params['date'] == day.isoformat()
+        return httpx.Response(200, json={'state': 'confirmed_closed', 'proof': {'proof_id': 'offline-closed'}})
+
+    store = HistoricalCandleStore(tmp_path, 'http://core.test', transport=httpx.MockTransport(calendar))
+    assert await gaps.explained(store, 'us', 'AAPL', '5m', {day})  # Closed file edges are still explained.
+    assert gaps.result()['unhandled_count'] == 0
+    with pytest.raises(ValueError, match='no eligible signal bars in requested window'):
+        await gaps.require_signal(store)
 
 
 def setup(root, request):

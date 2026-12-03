@@ -231,7 +231,7 @@ class GapInput:
         self.signal_count += sum(self.start <= b.time.date() <= self.end for b in bars)
         return bars
 
-    async def explained(self, store, market, symbol, period, missing):
+    async def explained(self, store, market, symbol, period, missing, *, require_expected=False):
         # The existing core calendar endpoint replays retained evidence. No
         # weekday inference or holiday table is introduced in the LEAN reader.
         minute = minute_period(market, period)
@@ -240,6 +240,7 @@ class GapInput:
             return False
         import httpx
         gaps = {g['bucket'] for g in self.summary['items'] if (g['venue'], g['symbol'], g['period']) == (market, symbol, period)}
+        has_expected = False
         async with httpx.AsyncClient(timeout=store.timeout, transport=store.transport) as client:
             for day in sorted(missing):
                 try:
@@ -278,9 +279,10 @@ class GapInput:
                         derived, excluded = self.excluded_periods.get(symbol, (None, set()))
                         if not derived or bucket(day, derived) not in excluded:
                             return False
+                    has_expected = True
                 except (httpx.HTTPError, ValueError, KeyError, TypeError):
                     return False
-        return True
+        return has_expected or not require_expected
 
     async def require_signal(self, store):
         if self.signal_count:
@@ -292,7 +294,7 @@ class GapInput:
         market = 'us' if market == 'us' else 'krx'
         interval = INTERVAL_ALIASES.get(self.request.interval, self.request.interval)
         period = (interval if market == 'us' else '1m') if interval in US_MINUTE_PERIODS else 'D'
-        if all([await self.explained(store, market, symbol, period, days) for symbol in self.request.symbols]):
+        if all([await self.explained(store, market, symbol, period, days, require_expected=True) for symbol in self.request.symbols]):
             raise ValueError(f"요청 구간 전체가 공급자 오류 빈칸: {self.summary['unhandled_count'] + self.summary['approved_excluded_count']}개 /backtest/provider-bad-rows")
         raise ValueError('historical_data_unavailable: no eligible signal bars in requested window')
 

@@ -935,6 +935,104 @@ fn wmy_bad_rows_classify_view_approve_revoke_and_queue_without_send() {
     }
 }
 
+#[tokio::test]
+async fn b26_off_minute_refetch_blocks_queue_and_send_but_replays_pending() {
+    use crate::candle_ingestion::{ingest_one, CandleIngestionService, ProviderProof};
+    use crate::collection_targets::{self, Market};
+    use std::sync::Arc;
+
+    let f = Fixture::new();
+    let root = Path::new(&f.root);
+    let _owner = crate::series_ledger_store::test_owner(root);
+    collection_targets::test_admit(root, &[], &["AAPL"]);
+    let set_enabled = |enabled| {
+        let mut policy = collection_targets::load(&f.root, Market::Us).unwrap();
+        policy.schema_version = 2;
+        policy.symbol_minute_overrides.insert("AAPL".into(), enabled);
+        std::fs::write(collection_targets::path(&f.root, Market::Us), serde_json::to_vec(&policy).unwrap()).unwrap();
+    };
+    let response = |high: &str| json!({
+        "rsp_cd": "00000", "g3203OutBlock": {},
+        "g3203OutBlock1": [{"date":"20260909","loctime":"093500","open":"100","high":high,"low":"90","close":"105","exevol":10,"amount":1050}]
+    });
+    let raw = response("1").to_string();
+    let mut proof = ProviderProof {
+        provider: "ls".into(), endpoint_tr: "g3203".into(),
+        response_hash: crate::candle_csv::sha(raw.as_bytes()), raw_response: raw,
+        response_at: time(f.now), http_status: 200, ..Default::default()
+    };
+    let coordinate = ingestion::Coordinate { market: "us", venue: "us", session: "regular", symbol: "AAPL", period: "5m" };
+    let page = ingestion::classify(
+        &f.root, "off-minute", &coordinate, &mut proof, None,
+        |ts| Ok(Some(ts - 300)), f.now, false,
+    ).unwrap();
+    let id = page.labels[0].bad_item_id.as_ref().unwrap();
+    let mut doc = load(&f.root).unwrap();
+    doc.items.get_mut(id).unwrap().next_check_at = Some(time(f.now));
+    save(&f.root, &doc).unwrap();
+    assert!(recheck::due(&doc.items[id], f.now));
+    let mutation = f.mutation(&doc.items[id], "op-off-minute");
+
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = calls.clone();
+    let app = axum::Router::new().route("/v2/execute", axum::routing::post(
+        move |axum::Json(request): axum::Json<Value>| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                axum::Json(json!({"request_id":request["request_id"], "tr":request["tr"],
+                    "status":200, "headers":{"tr_cont":"N"}, "payload":response("110"),
+                    "sent_at":Utc::now().to_rfc3339(),"attempts":1,"result":"success",
+                    "outcome_unknown":false,"error":null}))
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut state = crate::state::EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(), ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+        candle_ingestion: Arc::new(CandleIngestionService::open(&f.root).unwrap()),
+        data_root: f.root.clone(), gateway_internal_url: url,
+        backtest_jobs: crate::backtester::JobStore::new(),
+    };
+    set_enabled(false);
+    let error = recheck::register(&state, &mutation, false, f.now).unwrap_err();
+    assert_eq!(crate::collection_targets::not_collected_reason(&error), Some("분봉 수집 꺼짐"));
+    recheck::tick_once(&state, f.now).unwrap();
+    assert!(state.candle_ingestion.snapshot().is_empty());
+    assert!(state.candle_ingestion.badrow_jobs().is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    set_enabled(true);
+    recheck::tick_once(&state, f.now).unwrap();
+    let request = state.candle_ingestion.dispatch_next().unwrap().unwrap();
+    assert!(state.candle_ingestion.badrow_jobs()[&request.request_id].automatic);
+    set_enabled(false);
+    let error = ingest_one(&state, &request).await.unwrap_err();
+    assert_eq!(crate::collection_targets::not_collected_reason(&error), Some("분봉 수집 꺼짐"));
+    assert!(state.candle_ingestion.badrow_jobs()[&request.request_id].reservations.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    set_enabled(true);
+    assert!(ingest_one(&state, &request).await.unwrap().complete);
+    assert!(state.candle_ingestion.badrow_jobs()[&request.request_id].pending.is_some());
+    let csv = root.join("candle-store/us/5m/AAPL.csv");
+    let before = std::fs::read(&csv).unwrap();
+    assert!(!before.is_empty());
+
+    set_enabled(false);
+    state.candle_ingestion = Arc::new(CandleIngestionService::open(&f.root).unwrap());
+    let replay = state.candle_ingestion.dispatch_next().unwrap().unwrap();
+    assert_eq!(replay.request_id, request.request_id);
+    assert!(ingest_one(&state, &replay).await.unwrap().complete);
+    assert_eq!(std::fs::read(csv).unwrap(), before);
+    assert_eq!(state.candle_ingestion.badrow_jobs()[&request.request_id].reservations.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
 #[test]
 fn degate_i_fresh_install_initializes_empty_then_quarantines_observed_bad_row() {
     let root = std::env::temp_dir().join(format!("badrow-fresh-{}", crate::candle_wal::tx_id()));

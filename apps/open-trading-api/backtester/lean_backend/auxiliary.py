@@ -53,7 +53,8 @@ async def visible_rows(store, rows, target, timeframe, base_timeframe, start, en
             and (instant := availability(row, target, timeframe, base_timeframe, equity_market)) <= end_at.timestamp()]
 
 
-async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *, equity_market="krx", equity_reader=None):
+async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *,
+                  equity_market="krx", equity_reader=None, equity_source_reader=None):
     from kis_backtest.codegen.generator import (
         LeanCodeGenerator,
         is_equity_series_target,
@@ -73,7 +74,10 @@ async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *
             source = symbol if target == 'self' else target
             reader = store.fetch_index if market else store.fetch_equity
             source_market = market or equity_market
-            if not market and equity_reader is not None and timeframe.endswith('m'):
+            minute_source = None
+            if not market and equity_source_reader is not None and timeframe.endswith('m'):
+                minute_source, rows, period = await equity_source_reader(source, start, end, timeframe, source_market)
+            elif not market and equity_reader is not None and timeframe.endswith('m'):
                 rows = await equity_reader(source, start, end, timeframe, source_market)
             else:
                 kwargs = ({"execution": True} if prep is not None or not market else {})
@@ -89,11 +93,17 @@ async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *
                     prep.select, rows, source_market, source, timeframe, target,
                     minute_end_label=market is None and timeframe.endswith("m"),
                 )
-            if prep is not None and not market and timeframe in {"1d", "1w", "1mo", "1y"}:
+            if prep is not None and not market:
                 from .historical_store import normalize_timeframe
                 from .provider_gaps import current as provider_gaps
-                if provider_gaps.get() is not None:
-                    provider_gaps.get().observe_prepared(
+                gaps = provider_gaps.get()
+                if gaps is not None and minute_source is not None:
+                    gaps.observe_prepared(
+                        source_market, source, period, minute_source, projected,
+                        minutes=int(timeframe.removesuffix("m")),
+                    )
+                elif gaps is not None and timeframe in {"1d", "1w", "1mo", "1y"}:
+                    gaps.observe_prepared(
                         source_market, source, normalize_timeframe(timeframe), rows, projected,
                     )
             if not projected:
