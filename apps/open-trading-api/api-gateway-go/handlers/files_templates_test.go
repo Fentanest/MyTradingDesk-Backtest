@@ -76,6 +76,9 @@ func TestTemplateReadsPreferCurrentImageOnlyForUneditedDefaults(t *testing.T) {
 				t.Fatalf("GET %s returned %d: %+v", route, status, body)
 			}
 		}
+		if body := get("/api/strategies/fixture"); !strings.Contains(body, label) || strings.Contains(body, hiddenLabel) {
+			t.Fatalf("strategy detail returned unexpected metadata: %s", body)
+		}
 		if body := get("/api/files/templates/fixture/download"); body != yaml {
 			t.Fatalf("download returned %q, want %q", body, yaml)
 		}
@@ -89,6 +92,28 @@ func TestTemplateReadsPreferCurrentImageOnlyForUneditedDefaults(t *testing.T) {
 		t.Fatalf("listing or lookup modified the volume template: %q, %v", data, err)
 	}
 
+	// B is a one-byte edit of A. It also appears as a later image before C.
 	write(diskPath, edited)
+	write(imagePath, edited)
+	assertReads(edited, "old_versioN", "old_id", "old_version")
+	write(managed, "USER_MODIFIED  "+name+"\n")
+	write(legacy, strategySHA(edited)+"  "+name+"\n")
+	write(imagePath, current)
 	assertReads(edited, "old_versioN", "old_id", "new_version")
+
+	// Restoring the exact bytes of a historic release must override C when
+	// the filename already has a different recorded hash.
+	write(managed, strategySHA(current)+"  "+name+"\n")
+	write(legacy, row)
+	write(diskPath, old)
+	assertReads(old, "old_version", "old_id", "new_version")
+	write(managed, "USER_MODIFIED  "+name+"\n")
+	assertReads(old, "old_version", "old_id", "new_version")
+
+	for _, suffix := range []string{"", "/download"} {
+		status, _ := storageRequest(t, app, http.MethodGet, "/api/files/templates/.default-templates-managed.sha256"+suffix, nil)
+		if status != http.StatusNotFound {
+			t.Fatalf("management file was exposed, got %d", status)
+		}
+	}
 }

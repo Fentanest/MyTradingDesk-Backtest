@@ -299,18 +299,32 @@ func templateFile(dirs []string, dir, name string) string {
 		return path
 	}
 
+	diskSHA := strategySHA(string(disk))
+	managed := filepath.Join(dir, ".default-templates-managed.sha256")
+	if data, ok := readRegularTemplateFile(managed); ok {
+		for _, line := range strings.Split(string(data), "\n") {
+			hash, filename, found := strings.Cut(line, "  ")
+			if found && filename == name {
+				// Any recorded state takes precedence over historical hashes.
+				if hash == diskSHA {
+					return imagePath
+				}
+				return path
+			}
+		}
+	} else if _, err := os.Lstat(managed); !os.IsNotExist(err) {
+		// An unreadable or invalid manifest cannot authorize migration.
+		return path
+	}
+
 	legacy := os.Getenv("DEFAULT_TEMPLATES_LEGACY_MANIFEST")
 	if legacy == "" {
 		legacy = "/opt/mytradingdesk/default-templates-legacy.sha256"
 	}
-	row := strategySHA(string(disk)) + "  " + name
-	for _, manifest := range []string{filepath.Join(dir, ".default-templates-managed.sha256"), legacy} {
-		data, ok := readRegularTemplateFile(manifest)
-		if !ok {
-			continue
-		}
-		for _, line := range bytes.Split(data, []byte{'\n'}) {
-			if string(line) == row {
+	if data, ok := readRegularTemplateFile(legacy); ok {
+		row := diskSHA + "  " + name
+		for _, line := range strings.Split(string(data), "\n") {
+			if line == row {
 				return imagePath
 			}
 		}

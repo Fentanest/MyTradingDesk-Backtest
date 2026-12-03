@@ -226,11 +226,25 @@ fn prefer_image_template(
         return false;
     }
     let row = format!("{:x}  {name}", Sha256::digest(&disk));
-    [managed, legacy].into_iter().any(|manifest| {
-        read_regular_template_file(manifest).is_some_and(|data| {
-            data.split(|byte| *byte == b'\n')
-                .any(|line| line == row.as_bytes())
-        })
+    let suffix = format!("  {name}");
+    if let Some(data) = read_regular_template_file(managed) {
+        if let Some(line) = data.split(|byte| *byte == b'\n').find(|line| {
+            line.windows(2)
+                .position(|pair| pair == b"  ")
+                .is_some_and(|separator| &line[separator..] == suffix.as_bytes())
+        }) {
+            // Any recorded state takes precedence over historical hashes.
+            return line == row.as_bytes();
+        }
+    } else if !fs::symlink_metadata(managed)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+
+    read_regular_template_file(legacy).is_some_and(|data| {
+        data.split(|byte| *byte == b'\n')
+            .any(|line| line == row.as_bytes())
     })
 }
 
@@ -422,11 +436,24 @@ mod tests {
         assert_eq!(first_readable(id), image);
         assert_eq!(fs::read(&disk).unwrap(), old);
 
-        fs::write(&disk, b"version: !").unwrap();
+        // A was managed, B matches a subsequent image, and C must leave B in place.
+        let edited = b"version: !";
+        fs::write(&disk, edited).unwrap();
+        fs::write(&image, edited).unwrap();
         assert_eq!(first_readable(id), disk);
-        fs::write(&disk, new).unwrap();
+        fs::write(&managed, format!("USER_MODIFIED  {name}\n")).unwrap();
+        fs::write(&legacy, format!("{:x}  {name}\n", Sha256::digest(edited))).unwrap();
+        fs::write(&image, new).unwrap();
         assert_eq!(first_readable(id), disk);
+        assert_eq!(fs::read(&disk).unwrap(), edited);
+
+        // The same legacy bytes are a user restoration after C was managed.
+        fs::write(&managed, format!("{:x}  {name}\n", Sha256::digest(new))).unwrap();
+        fs::write(&legacy, &row).unwrap();
         fs::write(&disk, old).unwrap();
+        assert_eq!(first_readable(id), disk);
+        fs::write(&managed, format!("USER_MODIFIED  {name}\n")).unwrap();
+        assert_eq!(first_readable(id), disk);
         fs::remove_file(&image).unwrap();
         assert_eq!(first_readable(id), disk);
 

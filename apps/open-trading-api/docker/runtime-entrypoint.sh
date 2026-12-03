@@ -8,15 +8,17 @@ DEFAULT_TEMPLATES_DIR="${DEFAULT_TEMPLATES_DIR:-/opt/mytradingdesk/default-templ
 DEFAULT_TEMPLATES_LEGACY_MANIFEST="${DEFAULT_TEMPLATES_LEGACY_MANIFEST:-/opt/mytradingdesk/default-templates-legacy.sha256}"
 templates_dir="${DATA_ROOT}/backtester/templates"
 
-mkdir -p \
+for dir in \
   "${DATA_ROOT}" \
   "${DATA_ROOT}/backtest-cache" \
   "${DATA_ROOT}/shared/market-trends" \
   "${DATA_ROOT}/shared/strategies" \
   "${DATA_ROOT}/backtester/mcp/jobs" \
   "${DATA_ROOT}/backtester/mcp/reports" \
-  "${DATA_ROOT}/backtester/templates" \
-  "${DATA_ROOT}/backtester/workspace"
+  "${templates_dir}" \
+  "${DATA_ROOT}/backtester/workspace"; do
+  [ -d "${dir}" ] || mkdir -p "${dir}" 2>/dev/null || true
+done
 
 file_sha256() {
   # Hash stdin so filenames never affect sha256sum's output format.
@@ -28,12 +30,22 @@ manifest_contains() {
   [ ! -L "$2" ] && [ -f "$2" ] && grep -Fqx -- "$1" "$2"
 }
 
+manifest_row() {
+  [ -f "$2" ] || return 0
+  TEMPLATE_NAME="$1" awk '
+    (separator = index($0, "  ")) && substr($0, separator + 2) == ENVIRON["TEMPLATE_NAME"] {
+      print
+      exit
+    }
+  ' "$2"
+}
+
 sync_default_templates() (
   export LC_ALL=C
   # Both containers mount this directory. Lock its inode without a lockfile.
   flock -x 9
   managed="${templates_dir}/.default-templates-managed.sha256"
-  if [ -L "${managed}" ] || { [ -e "${managed}" ] && [ ! -f "${managed}" ]; }; then
+  if [ -L "${managed}" ] || { [ -e "${managed}" ] && { [ ! -f "${managed}" ] || [ ! -r "${managed}" ]; }; }; then
     printf '%s\n' "Skipping default template sync: invalid manifest at ${managed}" >&2
     exit 0
   fi
@@ -56,16 +68,27 @@ sync_default_templates() (
       continue
     fi
 
+    managed_row=$(manifest_row "${name}" "${managed}")
+    user_row="USER_MODIFIED  ${name}"
+    [ "${managed_row}" != "${user_row}" ] || continue
+
     image_sha=$(file_sha256 "${template}")
     if [ -f "${target}" ]; then
-      disk_sha=$(file_sha256 "${target}")
-      if [ "${disk_sha}" = "${image_sha}" ]; then
-        printf '%s  %s\n' "${image_sha}" "${name}" >> "${manifest_tmp}"
+      [ -r "${target}" ] && disk_sha=$(file_sha256 "${target}") || continue
+      disk_row="${disk_sha}  ${name}"
+      if [ -n "${managed_row}" ]; then
+        if [ "${disk_row}" != "${managed_row}" ]; then
+          printf '%s\n' "${user_row}" >> "${manifest_tmp}"
+          continue
+        fi
+      elif [ "${disk_sha}" != "${image_sha}" ] &&
+           ! manifest_contains "${disk_row}" "${DEFAULT_TEMPLATES_LEGACY_MANIFEST}"; then
+        printf '%s\n' "${user_row}" >> "${manifest_tmp}"
         continue
       fi
-      row="${disk_sha}  ${name}"
-      if ! manifest_contains "${row}" "${managed}" &&
-         ! manifest_contains "${row}" "${DEFAULT_TEMPLATES_LEGACY_MANIFEST}"; then
+
+      if [ "${disk_sha}" = "${image_sha}" ]; then
+        printf '%s  %s\n' "${image_sha}" "${name}" >> "${manifest_tmp}"
         continue
       fi
     fi
@@ -78,12 +101,26 @@ sync_default_templates() (
     printf '%s  %s\n' "${image_sha}" "${name}" >> "${manifest_tmp}"
   done
 
+  # Keep prior rows for skipped files and defaults absent from this image.
+  if [ -f "${managed}" ]; then
+    awk '
+      (separator = index($0, "  ")) {
+        name = substr($0, separator + 2)
+        if (FILENAME == ARGV[1]) {
+          updated[name] = 1
+        } else if (!(name in updated)) {
+          print
+        }
+      }
+    ' "${manifest_tmp}" "${managed}" >> "${manifest_tmp}"
+  fi
+  sort -k2 -o "${manifest_tmp}" "${manifest_tmp}"
   chmod 0644 "${manifest_tmp}"
   mv -fT -- "${manifest_tmp}" "${managed}"
   manifest_tmp=''
 ) 9< "${templates_dir}"
 
-if [ -d "${DEFAULT_TEMPLATES_DIR}" ] && [ -w "${templates_dir}" ]; then
+if [ -d "${DEFAULT_TEMPLATES_DIR}" ] && [ -d "${templates_dir}" ] && [ -w "${templates_dir}" ]; then
   sync_default_templates
 fi
 

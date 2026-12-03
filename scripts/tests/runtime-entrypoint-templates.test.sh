@@ -4,14 +4,57 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 entrypoint="$root/apps/open-trading-api/docker/runtime-entrypoint.sh"
 legacy_manifest="$root/apps/open-trading-api/backtester/default-templates-legacy.sha256"
+sandbox=$(mktemp -d)
+trap 'rm -rf -- "$sandbox"' EXIT
+
+# Run the mount and UID cases against a local Debian runtime image.
+if [[ ${1:-} == --docker ]]; then
+  mkdir -p "$sandbox/empty" "$sandbox/backtester/templates"
+  docker run --rm --pull never --network none --entrypoint /bin/sh \
+    --mount "type=bind,source=$entrypoint,target=/test/entrypoint.sh,readonly" \
+    --mount "type=bind,source=$sandbox/empty,target=/test/empty,readonly" \
+    --mount "type=bind,source=$sandbox/backtester,target=/tmp/partial/backtester,readonly" \
+    "${2:?expected a local Debian runtime image}" -ec '
+    export DEFAULT_TEMPLATES_DIR=/tmp/image
+    export DEFAULT_TEMPLATES_LEGACY_MANIFEST=/tmp/legacy.sha256
+    mkdir -p "$DEFAULT_TEMPLATES_DIR"
+    printf "new\n" > "$DEFAULT_TEMPLATES_DIR/default.kis.yaml"
+    DATA_ROOT=/test/empty /bin/sh /test/entrypoint.sh echo empty-readonly-exec
+    DATA_ROOT=/tmp/partial /bin/sh /test/entrypoint.sh echo partial-readonly-exec
+    test -z "$(ls -A /test/empty)"
+    test -z "$(ls -A /tmp/partial/backtester/templates)"
+
+    export DATA_ROOT=/tmp/permissions
+    disk="$DATA_ROOT/backtester/templates"
+    manifest="$disk/.default-templates-managed.sha256"
+    mkdir -p "$disk"
+    chown -R nobody:nogroup "$DATA_ROOT"
+    printf "edited\n" > "$disk/default.kis.yaml"
+    printf "old\n" > "$DEFAULT_TEMPLATES_DIR/old.kis.yaml"
+    printf "shipped old\n" > "$disk/old.kis.yaml"
+    chmod 0600 "$disk/default.kis.yaml"
+    chmod 0444 "$disk/old.kis.yaml"
+    (cd "$disk" && sha256sum default.kis.yaml) > "$manifest"
+    (cd "$disk" && sha256sum old.kis.yaml) > "$DEFAULT_TEMPLATES_LEGACY_MANIFEST"
+    su -s /bin/sh nobody -c "
+      test ! -r \"$disk/default.kis.yaml\" &&
+      /bin/sh /test/entrypoint.sh echo unprivileged-exec
+    "
+    test "$(stat -c %u:%a "$disk/default.kis.yaml")" = 0:600
+    test "$(cat "$disk/default.kis.yaml")" = edited
+    test "$(stat -c %u "$disk/old.kis.yaml")" = 65534
+    cmp "$disk/old.kis.yaml" "$DEFAULT_TEMPLATES_DIR/old.kis.yaml"
+    (cd "$disk" && sha256sum -c .default-templates-managed.sha256)
+  '
+  exit
+fi
+
 shell=( "$@" )
 if (( ${#shell[@]} == 0 )); then
   shell=(sh)
 fi
 "${shell[@]}" -n "$entrypoint"
 
-sandbox=$(mktemp -d)
-trap 'rm -rf -- "$sandbox"' EXIT
 export DATA_ROOT="$sandbox/data"
 export DEFAULT_TEMPLATES_DIR="$sandbox/image"
 export DEFAULT_TEMPLATES_LEGACY_MANIFEST="$legacy_manifest"
@@ -28,7 +71,12 @@ expected_row() {
 }
 
 assert_manifest() {
-  diff -u <(for name in "$@"; do expected_row "$name"; done) "$managed"
+  diff -u <(for name in "$@"; do
+    case "$name" in
+      USER_MODIFIED*) printf '%s\n' "$name" ;;
+      *) expected_row "$name" ;;
+    esac
+  done) "$managed"
 }
 
 printf 'version 1\n' > "$DEFAULT_TEMPLATES_DIR/default.kis.yaml"
@@ -42,10 +90,10 @@ inode=$(ls -i "$disk/second.kis.yaml")
 seed
 test "$inode" = "$(ls -i "$disk/second.kis.yaml")"
 
-# A one-byte edit loses management, and a custom template stays byte-identical.
+# The first startup after the edit already ships identical B bytes.
 printf 'version !\n' > "$disk/default.kis.yaml"
 printf 'custom\n' > "$disk/xchk_custom.kis.yaml"
-printf 'version 2\n' > "$DEFAULT_TEMPLATES_DIR/default.kis.yaml"
+printf 'version !\n' > "$DEFAULT_TEMPLATES_DIR/default.kis.yaml"
 chmod 0444 "$disk/second.kis.yaml"
 printf 'untouched 2\n' > "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
 seed &
@@ -54,15 +102,24 @@ seed &
 second=$!
 wait "$first"
 wait "$second"
-assert_manifest second.kis.yaml
+assert_manifest "USER_MODIFIED  default.kis.yaml" second.kis.yaml
 cmp "$disk/second.kis.yaml" "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
 cmp "$disk/default.kis.yaml" <(printf 'version !\n')
 cmp "$disk/xchk_custom.kis.yaml" <(printf 'custom\n')
 
 printf 'untouched 3\n' > "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
 seed
-assert_manifest second.kis.yaml
+assert_manifest "USER_MODIFIED  default.kis.yaml" second.kis.yaml
 cmp "$disk/second.kis.yaml" "$DEFAULT_TEMPLATES_DIR/second.kis.yaml"
+cmp "$disk/default.kis.yaml" <(printf 'version !\n')
+
+# Retain the edit marker through an image that drops B and then ships C.
+mv "$DEFAULT_TEMPLATES_DIR/default.kis.yaml" "$sandbox/removed-template"
+seed
+assert_manifest "USER_MODIFIED  default.kis.yaml" second.kis.yaml
+printf 'version C\n' > "$DEFAULT_TEMPLATES_DIR/default.kis.yaml"
+seed
+assert_manifest "USER_MODIFIED  default.kis.yaml" second.kis.yaml
 cmp "$disk/default.kis.yaml" <(printf 'version !\n')
 
 # Exercise pre-manifest migration without requiring the archived Git objects.
@@ -71,12 +128,17 @@ grep -Fqx -- "ee5262f2baa275329f545b7cff96f8eaf8f4c25ad5dbee912dfb1fa18a29e022  
 printf 'legacy version\n' > "$disk/$legacy_name"
 export DEFAULT_TEMPLATES_LEGACY_MANIFEST="$sandbox/legacy.sha256"
 (cd "$disk" && sha256sum "$legacy_name") > "$DEFAULT_TEMPLATES_LEGACY_MANIFEST"
-rm "$managed"
 printf 'current version\n' > "$DEFAULT_TEMPLATES_DIR/$legacy_name"
 seed
-assert_manifest "$legacy_name" second.kis.yaml
+assert_manifest "USER_MODIFIED  default.kis.yaml" "$legacy_name" second.kis.yaml
 cmp "$disk/$legacy_name" "$DEFAULT_TEMPLATES_DIR/$legacy_name"
 cmp "$disk/default.kis.yaml" <(printf 'version !\n')
+
+# The same legacy bytes are now a manual restoration of a tracked file.
+printf 'legacy version\n' > "$disk/$legacy_name"
+seed
+assert_manifest "USER_MODIFIED  default.kis.yaml" "USER_MODIFIED  $legacy_name" second.kis.yaml
+cmp "$disk/$legacy_name" <(printf 'legacy version\n')
 
 # Protect dangling symlinks, linked files, directories and FIFOs.
 printf 'outside\n' > "$sandbox/outside"
@@ -88,7 +150,7 @@ for name in linked dangling directory pipe; do
   printf 'image\n' > "$DEFAULT_TEMPLATES_DIR/$name.kis.yaml"
 done
 seed
-assert_manifest "$legacy_name" second.kis.yaml
+assert_manifest "USER_MODIFIED  default.kis.yaml" "USER_MODIFIED  $legacy_name" second.kis.yaml
 test -L "$disk/linked.kis.yaml"
 test -L "$disk/dangling.kis.yaml"
 test ! -e "$sandbox/missing"
