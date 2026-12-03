@@ -156,6 +156,12 @@ class ImportTest(unittest.TestCase):
                     self.assertEqual((row["boundary_overrides"] or {}).get("windows", []), expected["windows"])
                     self.assertEqual(row["proof"]["source_grades"], expected["source_grades"])
                     self.assertEqual(row.get("regular_break", ""), expected["regular_break"])
+                if "unverified_windows" in expected:
+                    self.assertEqual(row["unverified_windows"], expected["unverified_windows"])
+                if key == ("us", "regular", "20261123"):
+                    self.assertIn("invalid clock", row["reason"])
+                    self.assertEqual(row["windows"], [])
+                    self.assertIsNone(row["boundary_overrides"])
 
     def test_kr_special_day_opens_only_external_sessions_and_unknown_stays_unverified(self):
         year_open_krx = [{"code": "closing_auction", "start": "15:20:00", "end": "15:30:00", "tz": KST},

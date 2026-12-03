@@ -230,6 +230,9 @@ fn historical_projection_from_public_bundle() {
             text(&case["regular_break"]),
             "{case}"
         );
+        if let Some(expected) = case.get("unverified_windows") {
+            assert_eq!(&p["unverified_windows"], expected, "{case}");
+        }
         let overrides = &p["boundary_overrides"]["windows"];
         assert_eq!(
             Value::Array(arr(overrides).to_vec()),

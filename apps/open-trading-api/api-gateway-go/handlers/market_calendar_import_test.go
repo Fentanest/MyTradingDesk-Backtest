@@ -332,6 +332,9 @@ func TestCalendarHistoricalProjection(t *testing.T) {
 			!oe(append([]any{}, oa(oo(p["boundary_overrides"])["windows"])...), tc["windows"]) {
 			t.Fatalf("projection failed %v: %v %v", tc, p, err)
 		}
+		if want, ok := tc["unverified_windows"]; ok && !oe(p["unverified_windows"], want) {
+			t.Fatalf("%s: unverified windows %v, want %v", tc["date"], p["unverified_windows"], want)
+		}
 	}
 	t.Logf("%d historical projection cases passed", len(fixture.Cases))
 }
