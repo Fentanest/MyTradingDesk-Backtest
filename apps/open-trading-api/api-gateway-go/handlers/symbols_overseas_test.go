@@ -584,7 +584,7 @@ func TestLSOverseasG3104SearchThroughCoordinator(t *testing.T) {
 					t.Fatal(err)
 				}
 				if tc.wantBadGateway {
-					if resp.StatusCode != http.StatusBadGateway || result.Message != "fixture master unavailable" ||
+					if resp.StatusCode != http.StatusBadGateway || result.Message != "미국 주식 종목 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요." ||
 						result.Items != nil || result.Partial != nil {
 						t.Fatalf("status=%d result=%+v, want master failure envelope (502)", resp.StatusCode, result)
 					}
