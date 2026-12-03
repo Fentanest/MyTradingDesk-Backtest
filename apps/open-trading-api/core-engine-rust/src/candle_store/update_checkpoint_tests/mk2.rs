@@ -98,7 +98,11 @@ impl UpdateExecutor for ParallelFixture {
 }
 fn mk2_fixture_date() -> chrono::NaiveDate {
     use chrono::Datelike;
-    let mut d = Utc::now().date_naive() - chrono::Duration::days(10);
+    // Must stay older than the 30-day default daily update window and inside
+    // the 89-day KIS cursor window, so one page completes the range (KST days,
+    // independent of the host TZ).
+    let today_kst = Utc::now().with_timezone(&crate::util::kst_offset()).date_naive();
+    let mut d = today_kst - chrono::Duration::days(45);
     while d.weekday().number_from_monday() > 5 {
         d -= chrono::Duration::days(1);
     }
