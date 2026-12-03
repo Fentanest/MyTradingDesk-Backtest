@@ -1886,7 +1886,7 @@ mod n7s9 {
     #[test]
     fn b26_minute_backlog_projects_queued_lag_completion_and_key_recovery() {
         let date = |day| chrono::NaiveDate::from_ymd_opt(2026, 9, day).unwrap();
-        let minutes = [
+        let minutes: [(String, chrono::NaiveDate); 4] = [
             ("us:regular:AAPL:1m:2026-09-01".into(), date(1)),
             ("us:regular:AAPL:3m:2026-09-01".into(), date(1)),
             ("us:regular:MSFT:1m:2026-09-02".into(), date(2)),

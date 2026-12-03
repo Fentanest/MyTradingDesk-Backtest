@@ -3866,6 +3866,13 @@ pub(crate) fn test_update_manifest(
 
 /// Builds daily-family work before minutes. A frozen manifest is resumed as written.
 #[cfg(test)]
+fn update_periods() -> Vec<String> {
+    // Default fixture expectation used by the legacy startup-admission test.
+    ["D", "W", "M", "Y", "1m", "3m", "5m", "10m", "15m", "30m", "60m"]
+        .into_iter().map(str::to_owned).collect()
+}
+
+#[cfg(test)]
 fn build_requested_update_legs(plan: &UpdatePlan, date: NaiveDate, minute_members: &[UsSymbol]) -> Vec<UpdateLeg> {
     build_update_legs_for_periods(plan, date, minute_members, &["1m".into()])
 }
