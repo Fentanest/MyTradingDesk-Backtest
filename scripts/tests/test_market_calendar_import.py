@@ -141,6 +141,13 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(entries[("kr", "krx", "20260905")]["state"], "confirmed_closed")
         self.assertEqual(entries[("kr", "krx", "20261020")]["proof"]["kind"], "market-calendar-import-v1")
 
+    def test_clock_parser_matches_consumer_boundaries(self):
+        self.assertEqual(m.secs("23:59:59"), 86_399)
+        self.assertEqual(m.secs("24:00:00"), 86_400)
+        for clock in ("12:60:00", "12:00:60", "24:00:01", "12:0:00"):
+            with self.subTest(clock=clock), self.assertRaises(ValueError):
+                m.secs(clock)
+
     def test_historical_projection_contract(self):
         fixture = json.loads((m.CONTRACT_DIR / "fixtures/market-calendar/projection-history-test.json").read_text())
         now = m.parse_at(fixture["now"])
