@@ -197,6 +197,28 @@ func ingestionObservationSummary(result probeResult) map[string]any {
 				copied[field] = value
 			}
 		}
+		if owner == "us_incremental" && block["minute_backlog"] != nil {
+			backlog := asMap(block["minute_backlog"])
+			projected := map[string]any{}
+			for _, field := range []string{"effective_rate_calls_per_sec", "effective_rate_status", "overhead_factor", "eviction_risk_threshold_ratio", "max_lag_hours", "queued_backlog_count", "window_completed_count", "rolling_window_eviction_risk_count"} {
+				value, ok := backlog[field]
+				switch value.(type) {
+				case float64:
+					ok = ok && field != "effective_rate_status"
+				case nil:
+					ok = ok && field == "effective_rate_calls_per_sec"
+				case string:
+					ok = ok && field == "effective_rate_status" && (value == "추정" || value == "예상 불가")
+				default:
+					ok = false
+				}
+				if !ok {
+					invalid = true
+				}
+				projected[field] = value
+			}
+			copied["minute_backlog"] = projected
+		}
 		if invalid {
 			out[owner] = failure("protocol_error")
 		} else {

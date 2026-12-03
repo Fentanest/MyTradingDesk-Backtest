@@ -139,6 +139,23 @@ func TestIngestionObservabilitySupersession(t *testing.T) {
 	if got["superseded_count"] != float64(2) || asMap(got["last_superseded"])["next_leg"] != float64(2) {
 		t.Fatalf("supersession evidence lost: %#v", got)
 	}
+	backlog := map[string]any{
+		"effective_rate_calls_per_sec": nil, "effective_rate_status": "예상 불가",
+		"overhead_factor": 1.15, "eviction_risk_threshold_ratio": 0.75, "max_lag_hours": 48.0,
+		"queued_backlog_count": 2.0, "window_completed_count": 1.0, "rolling_window_eviction_risk_count": 0.0,
+		"last_error": "private",
+	}
+	block["minute_backlog"] = backlog
+	got = asMap(ingestionObservationSummary(result)["us_incremental"])
+	if projected := asMap(got["minute_backlog"]); len(projected) != 8 || projected["effective_rate_calls_per_sec"] != nil || projected["effective_rate_status"] != "예상 불가" || projected["queued_backlog_count"] != 2.0 {
+		t.Fatalf("minute backlog projection lost data or leaked private fields: %#v", got)
+	}
+	backlog["effective_rate_calls_per_sec"] = 2.0
+	backlog["effective_rate_status"] = "추정"
+	got = asMap(ingestionObservationSummary(result)["us_incremental"])
+	if asMap(got["minute_backlog"])["effective_rate_calls_per_sec"] != 2.0 {
+		t.Fatalf("minute key recovery missing: %#v", got)
+	}
 	block["last_superseded"] = nil
 	got = asMap(ingestionObservationSummary(result)["us_incremental"])
 	if value, exists := got["last_superseded"]; !exists || value != nil {

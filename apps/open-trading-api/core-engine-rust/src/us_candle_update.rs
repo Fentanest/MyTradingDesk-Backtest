@@ -53,6 +53,9 @@ pub(super) struct Isolation {
     pub busy_provider_error: Option<String>,
     #[serde(default)]
     pub busy_provider_retry_at: Option<String>,
+    /// Execution state to restore once the operator re-enables this minute leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_retired_execution: Option<Execution>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -283,6 +286,8 @@ impl Executor for Production<'_> {
     }
 }
 
+/// "regular" is the legacy checkpoint namespace, including for all-session
+/// direct minute bars. Old and new manifests must resolve the same coordinate.
 pub(super) fn key(leg: &UpdateLeg) -> String {
     format!(
         "us:regular:{}:{}:{}",
@@ -409,6 +414,7 @@ pub(super) fn fresh(st: &UsUpdateState, leg: &UpdateLeg) -> Isolation {
         busy_retry_count: 0,
         busy_provider_error: None,
         busy_provider_retry_at: None,
+        policy_retired_execution: None,
         state: UpdateCoordinateState {
             campaign_id: st.campaign_id.clone(),
             asset: "equity".into(),
@@ -558,6 +564,26 @@ fn mark_missing_terminal(item: &mut Isolation) {
     item.state.next_retry_at = Some((Utc::now() + Duration::days(7)).to_rfc3339());
 }
 
+fn minute_refused(root: &str, leg: &UpdateLeg) -> bool {
+    crate::candle_store::minute_ncnt(&leg.period).is_some()
+        && !minute_leg_admitted(root, &leg.symbol.symbol, &leg.period)
+}
+
+fn retire_minute(item: &mut Isolation) {
+    item.policy_retired_execution.get_or_insert(item.state.execution_state);
+    item.state.execution_state = Execution::Settled;
+}
+
+fn persist_retired_minute(
+    root: &str, st: &mut UsUpdateState, mut item: Isolation, budget: &RunBudget,
+) -> Result<Disposition> {
+    retire_minute(&mut item);
+    st.inflight = None;
+    st.isolated.insert(key(&item.leg), item);
+    persist(root, st, budget)?;
+    Ok(Disposition::Settled(false))
+}
+
 pub(super) async fn one_with_cycle_reset<E: Executor>(
     root: &str,
     st: &mut UsUpdateState,
@@ -574,7 +600,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
     if shutdown_gate::is_shutting_down(root) {
         return Ok(Disposition::Deferred);
     }
-    if !manual && shutdown_gate::paused(root) {
+    if (!manual || crate::candle_store::minute_ncnt(&leg.period).is_some()) && shutdown_gate::paused(root) {
         st.stopped_because = "collectors_paused".into();
         persist(root, st, budget)?;
         return Ok(Disposition::Deferred);
@@ -616,6 +642,9 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         .filter(|i| key(&i.leg) == id)
         .or_else(|| st.isolated.get(&id).cloned())
         .unwrap_or_else(|| fresh(st, leg));
+    if let Some(execution) = item.policy_retired_execution.take() {
+        item.state.execution_state = execution;
+    }
     let resuming_busy = item.state.last_error_class == "generation_busy";
     if resuming_busy {
         item.state.last_error_class = item.busy_provider_error.take().unwrap_or_default();
@@ -711,6 +740,9 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
     if item.state.coverage_state.is_complete() {
         return Ok(Disposition::Settled(true));
     }
+    if minute_refused(root, leg) {
+        return persist_retired_minute(root, st, item, budget);
+    }
     // PLAN-v0.3 §3.3 레그 직전 판정: 수집 대상에서 빠졌거나 휴지통이면 공급자를 부르지
     // 않고 `target_removed` 로 정산한다(분모에 남고 동결 계획·해시는 그대로).
     if let Some(proof) = item.state.manual_retry_id.is_none().then(|| super::us_leg_removed(root, &leg.symbol.symbol)).flatten() {
@@ -783,7 +815,8 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
 
     loop {
         let shutting_down = shutdown_gate::is_shutting_down(root);
-        let paused = item.state.manual_retry_id.is_none() && shutdown_gate::paused(root);
+        let paused = (item.state.manual_retry_id.is_none()
+            || crate::candle_store::minute_ncnt(&leg.period).is_some()) && shutdown_gate::paused(root);
         if shutting_down || paused {
             st.inflight = Some(item);
             if !shutting_down {
@@ -791,6 +824,9 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             }
             persist(root, st, budget)?;
             return Ok(Disposition::Deferred);
+        }
+        if minute_refused(root, leg) {
+            return persist_retired_minute(root, st, item, budget);
         }
         let wait = item
             .state
@@ -928,6 +964,9 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             }
             persist(root, st, budget)?;
             return Ok(Disposition::Deferred);
+        }
+        if result.as_ref().err().is_some_and(|error| error.is::<MinuteCollectionUnavailable>()) {
+            return persist_retired_minute(root, st, before_send, budget);
         }
         st.inflight = None;
         if let Some(target) = executor
@@ -1423,7 +1462,11 @@ async fn run_inner<E: Executor>(
     let mut retries = Vec::new();
     let mut supply_state_changed = false;
     for (id, item) in &mut st.isolated {
-        let resumable = item.state.last_error_class == "generation_busy"
+        let policy_resumed = item.policy_retired_execution.is_some() && !minute_refused(root, &item.leg);
+        if item.policy_retired_execution.is_some() && !policy_resumed {
+            continue;
+        }
+        let resumable = policy_resumed || item.state.last_error_class == "generation_busy"
             || item.state.execution_state != Execution::Settled;
         if (matches!(item.leg.period.as_str(), "W" | "M" | "Y") && !resumable)
             || (current.contains(id) && (!resumable || !visited.contains(id)))
@@ -1444,11 +1487,11 @@ async fn run_inner<E: Executor>(
         };
         // A Busy record without a timer and a resumed provider intent are due
         // once. WAL reconciliation inside one() always precedes a new send.
-        let resume_due = resumable && item.state.next_retry_at.is_none();
+        let resume_due = policy_resumed || (resumable && item.state.next_retry_at.is_none());
         if !timer_due && !recovery && !resume_due {
             continue;
         }
-        if item.state.execution_state == Execution::Settled && item.state.manual_retry_id.is_none()
+        if !policy_resumed && item.state.execution_state == Execution::Settled && item.state.manual_retry_id.is_none()
         {
             if let Some(plan) = supply_retry_plan(root, &item.leg, &item.supply_windows)? {
                 if plan.missing_in_policy > 0
@@ -1475,6 +1518,37 @@ async fn run_inner<E: Executor>(
         persist(root, st, budget)?;
     }
     retries.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+    if !recheck_paused && executor.fork().is_some() {
+        let mut changed = false;
+        for original in legs.iter().skip(st.next_leg) {
+            let leg = normalized_legacy_leg(st, original);
+            let id = key(&leg);
+            if !minute_refused(root, &leg)
+                || (st.journal.campaign == st.campaign_id && st.journal.settled.contains_key(&id))
+            {
+                continue;
+            }
+            let mut item = st.isolated.get(&id).cloned().unwrap_or_else(|| fresh(st, &leg));
+            if item.state.commit_intent.is_some() || item.state.coverage_state.is_complete() {
+                continue; // reconcile existing receipts before retiring a send
+            }
+            if st.journal.campaign != st.campaign_id {
+                st.journal = parallel_update::Journal {
+                    campaign: st.campaign_id.clone(),
+                    ..Default::default()
+                };
+                st.isolated.retain(|_, item| item.state.was_isolated || !item.state.coverage_state.is_complete());
+            }
+            retire_minute(&mut item);
+            st.isolated.insert(id.clone(), item);
+            st.journal.settled.insert(id, false);
+            changed = true;
+        }
+        if changed {
+            parallel_update::project(st, legs);
+            persist(root, st, budget)?;
+        }
+    }
     let parallel = !recheck_paused && executor.fork().is_some() && st.stopped_because.is_empty();
     if parallel {
         parallel_update::run(root, st, legs, executor, budget, policy).await?;
@@ -1546,6 +1620,11 @@ async fn run_inner<E: Executor>(
         || st.inflight.as_ref().is_some_and(|item| {
             current.contains(&key(&item.leg)) && !item.state.coverage_state.is_complete()
         });
+    if let Some(leg) = legs.iter().take(st.next_leg).rev()
+        .find(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
+    {
+        st.minute_cursor = minute_order_key(leg);
+    }
     st.current.clear();
     persist(root, st, budget)?;
     st.coverage_complete = !legs.is_empty()
@@ -1776,6 +1855,7 @@ mod tests {
         st
     }
     async fn seed_supply_day(root: &str, extra_missing: Option<i64>) {
+        crate::collection_targets::test_admit(root, &[], &["NFLX"]);
         let date = chrono::NaiveDate::from_ymd_opt(2026, 8, 6).unwrap();
         let start = crate::us_session::local_naive_to_epoch(
             date.pred_opt().unwrap().and_hms_opt(20, 0, 0).unwrap(),
@@ -1797,6 +1877,20 @@ mod tests {
             .await
             .unwrap();
     }
+    #[tokio::test]
+    async fn b26_one_minute_supply_evidence_does_not_classify_direct_n_minute_legs() {
+        let root = root("b26-supply-unknown");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        seed_supply_day(&root, None).await;
+        let mut leg = supply_leg();
+        assert!(supply_retry_plan(&root, &leg, &[]).unwrap().is_some());
+        for period in ["3m", "5m"] {
+            leg.period = period.into();
+            assert!(supply_retry_plan(&root, &leg, &[]).unwrap().is_none());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn w1_supply_settlement_clears_prior_generation_busy_count() {
         let root = root("w1-busy-then-supply");
@@ -3212,6 +3306,7 @@ mod tests {
     #[tokio::test]
     async fn failed_year_and_minute_isolation_sends_no_kis_and_never_completes() {
         let root = root("unsupported");
+        crate::collection_targets::test_admit(&root, &[], &["C03"]);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let mut st = state();
         let mut executor = Fixture {

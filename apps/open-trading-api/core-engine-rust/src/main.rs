@@ -389,9 +389,8 @@ async fn engine_main() -> i32 {
     // 다시 POST 하기 전까지 조용히 멈춰 있었다(그때까지 이 재개 블록이 없었다).
     // 정상 종료는 running=false 를 다시 쓰므로 완료된 run 이 되살아나지는 않는다.
     //
-    // `minute_days` 는 진행 파일에 없다. 대신 저장된 `periods` 에 분봉 주기가 있으면
-    // "분봉 opt-in 이었다"로 읽는다 — 그 필드는 깊이가 아니라 게이트라서 값 자체는
-    // 복원할 필요가 없고, 깊이는 `resume_edate` 가 이어받는다.
+    // 저장된 주기는 재개 범위이고, 현재 수집 정책을 레그마다 적용한다.
+    // 분봉 백필 깊이는 `resume_edate` 가 이어받는다.
     // NB2(PLAN-v0.3 §3.3): 미장 수집 대상이 「전체」면(이행 포함) 코어가 D/W/M/Y·분봉
     // 백필 캠페인을 스스로 시작·재개한다. 같은 완료 원장을 이어 받으므로 아래 옛 재개
     // 블록을 대신한다(시작했으면 RUNNING 이 잡혀 아래는 건너뛴다).
@@ -408,14 +407,6 @@ async fn engine_main() -> i32 {
         let mut opts = us_candle_store::BackfillOptions::default();
         if !us_checkpoint.periods.is_empty() {
             opts.periods = us_checkpoint.periods.clone();
-        }
-        if opts
-            .periods
-            .iter()
-            .any(|p| candle_store::minute_ncnt(p).is_some())
-        {
-            // 분봉이 계획에 있었다는 사실만 되살린다(값은 게이트 용도).
-            opts.minute_days = opts.minute_days.max(1);
         }
         if us_checkpoint.budget_max > 0 {
             opts.max_calls = us_checkpoint.budget_max;

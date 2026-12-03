@@ -448,10 +448,9 @@ fn call_guard_left_value(max_calls: u32, calls_left: i64) -> Value {
 #[derive(serde::Deserialize)]
 pub(crate) struct UsBackfillStartQuery {
     /// 받을 주기(콤마). D/W/M/Y와 period_for_timeframe 별칭, 분봉 허용.
-    /// 비면 일봉 계열 전부(D,W,M,Y).
+    /// 비면 D/W/M/Y와 수집 정책에서 허용한 분봉 주기.
     periods: Option<String>,
-    /// 1m 시드 깊이(거래일). 0/미지정이면 분봉을 건드리지 않는다 —
-    /// 1m 1년은 15,750콜(4.8시간)이라 실수로 도는 일이 없어야 한다.
+    /// 기존 요청과 응답 호환용. 수집 정책과 백필 깊이에 영향이 없다.
     minute_days: Option<u32>,
     /// 이 런의 콜(페이지) 예산.
     max_calls: Option<u32>,
@@ -474,8 +473,7 @@ fn us_backfill_periods(raw: &str) -> Vec<String> {
 
 /// POST /api/us-candles/backfill/start — 미장 유니버스 히스토리 백필.
 ///
-/// 기본은 **일봉 계열만**이다. 1m 시드는 `minute_days` 로 명시해야 돌며,
-/// 모든 호출은 중앙 background lane에서 상위 우선순위 요청에 양보한다.
+/// 지정 주기는 수집 정책이 허용한 범위만 좁힌다. 모든 호출은 중앙 background lane에서 상위 우선순위 요청에 양보한다.
 pub(crate) async fn us_candle_backfill_start(
     State(state): State<Arc<EngineState>>,
     Query(query): Query<UsBackfillStartQuery>,
@@ -496,11 +494,13 @@ pub(crate) async fn us_candle_backfill_start(
     if let Some(calls) = query.max_calls {
         opts.max_calls = calls.clamp(1, 20_000);
     }
+    let periods = us_candle_store::backfill_periods(&state.data_root, &opts.periods)
+        .unwrap_or_else(|_| opts.periods.clone());
     let started = us_candle_store::spawn_backfill(state.clone(), opts.clone());
     Json(json!({
         "status": if started { "started" } else { "already_running" },
         "venue": us_candle_store::VENUE_DIR,
-        "periods": opts.periods,
+        "periods": periods,
         "minute_days": opts.minute_days,
         "max_calls": call_guard_value(opts.max_calls),
         "operator_call_guard": opts.max_calls != us_candle_store::NO_CALL_GUARD,
