@@ -638,6 +638,7 @@ mod bootstrap;
 
 #[test]
 fn import_year_rollover_requires_next_year_scope_with_fixed_clock() {
+    use chrono::TimeZone;
     let (root, _v, b) = fixture();
     let now = Utc.with_ymd_and_hms(2026, 12, 3, 0, 0, 0).unwrap();
     let day = "20270102";
