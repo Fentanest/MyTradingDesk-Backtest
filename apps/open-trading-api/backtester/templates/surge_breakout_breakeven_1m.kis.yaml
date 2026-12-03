@@ -3,13 +3,13 @@ version: "1.0"
 metadata:
   name: "급등주 1분봉 돌파 — 본전이동 이익보호"
   description: "1분봉 기준. 현재 분봉이 직전 분봉을 x% 이상 초과(급등)하면 매수하고, 수익이 y% 이상 나면 손절선을 진입가(본전)로 올려 되돌림 시 본전 청산한다. 손절/익절도 병행한다."
-  author: "Claude"
+  author: "기본 제공"
   tags:
-    - 급등주
-    - momentum
-    - breakout
-    - intraday
-    - break_even
+    - "급등주"
+    - "모멘텀"
+    - "돌파"
+    - "장중"
+    - "본전"
 
 strategy:
   id: surge_breakout_breakeven_1m
