@@ -52,6 +52,7 @@ async fn kh1_page_failure_restart_matches_uninterrupted_and_budget_is_durable() 
     for fail_at in [2, usize::MAX] {
         let root = temp_data_root("kh1-resume");
         let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let (url, seen, handle) = minute_gateway(fail_at, false).await;
         let state = fixture_engine_with_gateway(&root, None, &url);
         let task = task("krx:005930:1m");
@@ -131,6 +132,7 @@ async fn kh1_page_failure_restart_matches_uninterrupted_and_budget_is_durable() 
 async fn kh1_new_core_old_gateway_rejects_once_without_downgrade() {
     let root = temp_data_root("kh1-old-gw");
     let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &["005930"], &[]);
     let (url, seen, handle) = minute_gateway(usize::MAX, true).await;
     let state = fixture_engine_with_gateway(&root, None, &url);
     let task = task("krx:005930:1m");
@@ -204,6 +206,7 @@ async fn kh1_persisted_call_cap_and_same_run_time_limit_send_nothing() {
     for time_cap in [false, true] {
         let root = temp_data_root("kh1-cap");
         let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let (url, seen, handle) = minute_gateway(usize::MAX, false).await;
         let state = fixture_engine_with_gateway(&root, None, &url);
         let task = task("krx:005930:1m");
@@ -250,6 +253,7 @@ async fn kh1_persisted_call_cap_and_same_run_time_limit_send_nothing() {
 async fn kh1_gateway_redirect_is_not_a_second_page_send() {
     let root = temp_data_root("kh1-redirect");
     let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &["005930"], &[]);
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = count.clone();
     let app = axum::Router::new().route(
@@ -331,6 +335,7 @@ async fn u10_alphanumeric_uses_kis_for_daily_and_minute() {
 async fn kh1_restart_refreshes_deadline_once_and_preserves_physical_budgets() {
     let root = temp_data_root("kh1-deadline-restart");
     let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &["005930"], &[]);
     let (url, seen, handle) = minute_gateway(1, false).await;
     let state = fixture_engine_with_gateway(&root, None, &url);
     let task = task("krx:005930:1m");

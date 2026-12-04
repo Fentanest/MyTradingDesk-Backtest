@@ -327,6 +327,7 @@ fn uncover_replay_from_start(root: &str, progress: &mut UpdateProgress) {
 async fn uncover_minute_partial_rows_and_midnight_resume_keep_requested_target() {
     let root = temp_data_root("uncover-minute-replay");
     let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &["000001"], &[]);
     write_master(&root, &["000001"]);
     let mut scripted = FixtureExecutor::default();
     let mut checkpoint = run_update_with_executor(&root, vec!["krx".into()], vec!["1m".into()], 0,

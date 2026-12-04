@@ -2003,7 +2003,7 @@ mod n7s9 {
         for index in 0..12_000 {
             let symbol = format!("Z{index:05}");
             for period in periods {
-                let leg = json!({"symbol":{"symbol":symbol,"exchange":"NAS","exchcd":"82"},
+                let leg = json!({"symbol":{"symbol":symbol,"exchange":"NAS","exchcd":"82","active":true,"source":[]},
                     "period":period,"tier":"Hot","daily_back_days":1,"target_date":date,"bucket_id":date});
                 if period != "D" {
                     let mut state = row(&symbol, false);

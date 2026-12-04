@@ -662,20 +662,15 @@ pub(super) async fn collect(
     super::period_reset::receiving(&state.data_root, &coordinate)?;
     let id = coordinate_id(progress, task);
     if progress.coordinates[&id].kis_pages.is_none() {
-        let minute_target = (task.period == "1m").then(|| parse_target_date(target)).flatten();
-        let minute_as_of = minute_target.map_or(now, |date| {
-            date.and_hms_opt(0, 0, 0).unwrap()
-                .and_local_timezone(crate::util::kst_offset()).single().unwrap().to_utc()
-        });
         let start = plan.map(|p| p.start.replace('-', "")).unwrap_or_else(|| {
             if task.period == "1m" {
-                minute_update_window_start_at(minute_as_of, target)
+                minute_update_window_start_at(now, target)
             } else {
                 update_request_start_at(&task.period, now, target)
             }
         });
         let end = plan.map(|p| p.end.replace('-', "")).unwrap_or_else(|| {
-            minute_as_of.with_timezone(&crate::util::kst_offset())
+            now.with_timezone(&crate::util::kst_offset())
                 .format("%Y%m%d")
                 .to_string()
         });

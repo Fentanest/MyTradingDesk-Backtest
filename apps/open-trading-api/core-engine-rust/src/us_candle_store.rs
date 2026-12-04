@@ -3493,7 +3493,6 @@ async fn update_symbol_period(
         slot = collection_gate::enter(state, period) => slot?,
     };
     crate::candle_provenance::scope(async {
-        let edate = us_session::today_local_yyyymmdd();
         if let Some(ncnt) = crate::candle_store::minute_ncnt(period) {
             let (sdate, minute_edate, floor) = incremental_minute_bounds(target_trading_date)?;
             let pages = budget.page_limit(minute_seed_pages(2));
@@ -7871,7 +7870,7 @@ mod tests {
                 async move {
                     axum::Json(json!({"status":200,"headers":{"tr_cont":if next.is_some() {"Y"} else {"N"}},
                         "payload":{"rsp_cd":"00000","g3203OutBlock":header,"g3203OutBlock1":page},
-                        "attempts":1,"result":"success","outcome_unknown":false}))
+                        "sent_at":"2026-12-03T00:20:00Z","attempts":1,"result":"success","outcome_unknown":false}))
                 }
             },
         ));

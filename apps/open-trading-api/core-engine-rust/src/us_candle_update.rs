@@ -2058,10 +2058,8 @@ mod tests {
         assert_eq!(item.supply_windows[0].missing_slots, 119);
         assert_eq!(leg.target_date, "2026-08-06");
         assert_eq!(leg.bucket_id, "2026-08-06");
-        assert_eq!(
-            super::incremental_minute_bounds("20260807", &leg.target_date),
-            ("20260801".into(), "20260806".into())
-        );
+        let (sdate, edate, _) = super::incremental_minute_bounds(&leg.target_date).unwrap();
+        assert_eq!((sdate.as_str(), edate.as_str()), ("20260805", "20260806"));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
