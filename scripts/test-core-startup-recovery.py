@@ -26,6 +26,7 @@ import urllib.error
 ROOT = Path(__file__).resolve().parents[1]
 RUST = ROOT / "apps/open-trading-api/core-engine-rust"
 RECOVERY_TEST = "candle_wal::tests::startup_recovery_child"
+AUTO_PROMOTE_DISABLED = "candle ingestion consumer auto-promotion disabled"
 
 
 def successful_readonly_opens(trace):
@@ -81,8 +82,11 @@ def assert_test_selected(binary, test_name=RECOVERY_TEST):
 
 
 def server_env(root, port, offline_proxy):
+    # The promoter can open candle files after its wall-clock schedules fire.
+    # Keep it out of the startup traces while exercising normal boot recovery.
     return {"PATH": os.environ["PATH"], "DATA_ROOT": str(root),
             "TMPDIR": tempfile.gettempdir(), "PORT": str(port), "RUST_LOG": "info",
+            "CANDLE_INGESTION_AUTO_PROMOTE": "0",
             "HTTPS_PROXY": offline_proxy, "HTTP_PROXY": offline_proxy}
 
 def stop_server(server):
@@ -315,6 +319,8 @@ def check_new_namespace(test_binary, server_binary, root, offline_proxy):
             }, list(completion_root.glob("*"))
             print(f"actual_server physical2 calendar_bootstrap=import_failed previous_bundle=none retained_ledger=true pending_downgrades={len(downgrades)} completion_migration=runtime-new")
             check_owner_busy(server_binary, data, root, offline_proxy)
+            logs = log_path.read_text()
+            assert AUTO_PROMOTE_DISABLED in logs, logs
             successful = list(successful_readonly_opens(trace.read_text()))
             roots = [line for line in successful if "/metadata/roots>" in line]
             pages = [line for line in successful if "/metadata/pages/" in line and re.search(r'"[^"/]+\.json"', line)]
@@ -439,6 +445,8 @@ def main():
                     time.sleep(.05)
                 else:
                     raise AssertionError(log_path.read_text())
+                logs = log_path.read_text()
+                assert AUTO_PROMOTE_DISABLED in logs, logs
                 opened = {
                     match.group(1) for line in successful_readonly_opens(server_trace.read_text())
                     if (match := re.search(r'"([^"]+\.csv)"', line))
