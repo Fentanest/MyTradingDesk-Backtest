@@ -9,8 +9,8 @@
 # 검증 없이 조용히 편입되는 일을 막는다. Track 9 생성물은 baseline 대상이 아니며,
 # 전체 재생성 뒤 파일 단위 명시 허용목록의 diff가 언제나 0이어야 한다. Track D는
 # 완료 repair 집중 회귀 9종을 offline archive로 옮긴 뒤, Phase-3 NXT 상태
-# 원자-write 계약을 더했다. BT-C3·BT-P2-F3의 대상 스크립트와 회귀를 함께
-# 제거한 현재 현역 shell 계약은 2종이다.
+# 원자-write 계약을 더했다. 현역 shell 계약은 아래 이름 목록과 디렉터리를
+# 대조하므로 시험을 추가하거나 제거할 때 목록도 함께 갱신한다.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -103,13 +103,20 @@ else
     bash "${ROOT}/scripts/tz-matrix-test.sh" all --strict
 fi
 
-shell_tests=("${ROOT}"/scripts/tests/*.test.sh)
-if [[ ${#shell_tests[@]} -ne 2 ]]; then
-  echo "shell test 정본은 2종이어야 합니다: actual=${#shell_tests[@]}" >&2
+shell_tests=(
+  monitor-candle-store-quality.test.sh
+  nxt-archive-status.test.sh
+  runtime-entrypoint-templates.test.sh
+)
+discovered_shell_tests=("${ROOT}"/scripts/tests/*.test.sh)
+if ! diff -u --label "등록된 shell test" --label "발견된 shell test" \
+  <(printf '%s\n' "${shell_tests[@]}" | LC_ALL=C sort) \
+  <(printf '%s\n' "${discovered_shell_tests[@]##*/}" | LC_ALL=C sort) >&2; then
+  echo "shell test 정본과 scripts/tests의 파일 목록이 다릅니다" >&2
   exit 2
 fi
 for shell_test in "${shell_tests[@]}"; do
-  run_step "shell test: ${shell_test##*/}" bash "${shell_test}"
+  run_step "shell test: ${shell_test}" bash "${ROOT}/scripts/tests/${shell_test}"
 done
 
 run_in_dir "Rust tests" apps/open-trading-api/core-engine-rust \
