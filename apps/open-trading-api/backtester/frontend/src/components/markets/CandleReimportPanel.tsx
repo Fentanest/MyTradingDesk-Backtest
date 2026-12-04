@@ -109,6 +109,12 @@ export function CandleReimportPanel() {
     setManual([false,false,false]); setActive({ family: chosenFamily, id }); setUnknown(false); setRun(null); setObserved(0); setNotice("기존 작업을 조회합니다. 수신 범위는 원래 계획과 대조해 주세요.");
   }
   const completed = run && !running && application === "complete" && run.unsettled_count === 0 && (chosenFamily === "reimport" ? run.settled_count === run.coordinate_count && run.applied_count === run.coordinate_count && run.failed_count === 0 : run.unreceived_count === 0);
+  const permanentFailures = run?.permanent_failure_count ?? 0;
+  const appliedWithPermanentFailures = chosenFamily === "reimport" && run && !running && application === "complete"
+    && permanentFailures > 0 && permanentFailures === run.ineligible_count
+    && run.unsettled_count === 0 && run.failed_count === 0
+    && run.settled_count > 0 && run.applied_count === run.settled_count
+    && run.settled_count + permanentFailures === run.coordinate_count;
   return <div style={{ maxWidth: 1200, margin: "0 auto", padding: 24, display: "grid", gap: 16 }}>
     <header style={rowStyle}><div style={{ flex: 1 }}><h1>이력 다시 적재</h1><p className="ds-muted">대상을 확인한 뒤 후보 검사·적용·수신을 순서대로 진행합니다.</p></div><Link href="/markets/candle-store" className="ds-btn">수집 현황</Link></header>
     <section className="ds-card" style={panel}>
@@ -137,9 +143,9 @@ export function CandleReimportPanel() {
       <button className="ds-btn ds-btn--primary" disabled={!ready || busy || !!active || !plan.length || unknown || anotherRunning} onClick={() => setConfirm("inspect")}>{family === "reimport" ? "후보 수집 시작…" : "초기화 대상 검사…"}</button>
     </section>
     {active && <section className="ds-card" style={panel}><h2>3. 진행과 결과</h2>
-      <div style={rowStyle}><b>{!fresh ? "상태 미확인" : completed ? "재적재 완료" : run?.stopped ? "중단 확인 · 미완료" : run?.stop_requested ? "중단 요청 · 정산 대기" : running ? "처리 중" : application === "failed" ? "적용 실패 · 미완료" : application === "complete" ? chosenFamily === "period-reset" ? "초기화 완료 · 수신 미완료" : "일부 제외 · 미완료" : inspection === "failed" ? "후보 검사 실패 · 미완료" : "다음 단계 확인"}</b><details><summary>작업 참조</summary><code>{active.id}</code></details></div>
+      <div style={rowStyle}><b>{!fresh ? "상태 미확인" : completed ? "재적재 완료" : run?.stopped ? "중단 확인 · 미완료" : run?.stop_requested ? "중단 요청 · 정산 대기" : running ? "처리 중" : application === "failed" ? "적용 실패 · 미완료" : appliedWithPermanentFailures ? "정상 대상 적용 완료 · 영구 실패 제외" : application === "complete" ? chosenFamily === "period-reset" ? "초기화 완료 · 수신 미완료" : "일부 제외 · 미완료" : inspection === "failed" ? "후보 검사 실패 · 미완료" : "다음 단계 확인"}</b><details><summary>작업 참조</summary><code>{active.id}</code></details></div>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(130px,1fr))", gap: 16 }}>
-        {[["대상",run?.coordinate_count],["적용",chosenFamily === "reimport" ? run?.applied_count : run?.settled_count],["정산",run?.settled_count],["미정산",run?.unsettled_count],...(chosenFamily === "period-reset" ? [["미수신",run?.unreceived_count]] : [["검사 부적격",inspection === "complete" ? run?.ineligible_count : undefined]])].map(([label,value]) => <div key={String(label)}><small className="ds-muted">{label}</small><div style={{ fontSize: 28, fontWeight: 700 }}>{value ?? "—"}</div></div>)}
+        {[["대상",run?.coordinate_count],["적용",chosenFamily === "reimport" ? run?.applied_count : run?.settled_count],["정산",run?.settled_count],["미정산",run?.unsettled_count],...(chosenFamily === "period-reset" ? [["미수신",run?.unreceived_count]] : [["검사 부적격",inspection === "complete" ? run?.ineligible_count : undefined],["영구 실패",run?.permanent_failure_count]])].map(([label,value]) => <div key={String(label)}><small className="ds-muted">{label}</small><div style={{ fontSize: 28, fontWeight: 700 }}>{value ?? "—"}</div></div>)}
       </div>
       <div style={rowStyle}><span>후보 검사 <b>{running && run?.inspecting ? "진행 중" : phaseLabel[inspection] ?? "미실행"}</b></span><span>적용 <b>{phaseLabel[application] ?? "미실행"}</b></span></div>
       {run && <>{chosenFamily === "reimport" && <label>후보 검사 <progress max={Math.max(1,run.coordinate_count)} value={run.inspected_count ?? 0} /> {run.inspected_count ?? "—"} / {run.coordinate_count}</label>}<label>{chosenFamily === "period-reset" ? "초기화 정산" : "적용 정산"} <progress max={Math.max(1,run.coordinate_count)} value={run.settled_count} /> {run.settled_count} / {run.coordinate_count}</label>{chosenFamily === "period-reset" && <label>실제 수신 <progress max={Math.max(1,run.coordinate_count)} value={run.unreceived_count === undefined ? 0 : run.coordinate_count-run.unreceived_count} /> {run.unreceived_count === undefined ? "미확인" : `${run.coordinate_count-run.unreceived_count} / ${run.coordinate_count}`}</label>}</>}

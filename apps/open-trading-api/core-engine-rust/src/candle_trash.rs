@@ -19,7 +19,8 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Condvar, LazyLock, Mutex},
+    time::{Duration as StdDuration, Instant},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -150,6 +151,7 @@ pub(crate) fn restore_locked(
     r.reason = Some(reason.into());
     r.restored_at = Some(Utc::now());
     save(root, &r)?;
+    invalidate_saved_rows(root, market);
     crate::candle_store::collection_gate::cancel_retirement_request(root);
     for c in &r.coordinates {
         crate::candle_wal::publish_commit(&Path::new(root).join(c));
@@ -174,16 +176,25 @@ pub(crate) fn restore_targets_locked(
     }
     Ok(())
 }
-/// Physical saved-data discovery. Ledger-only coordinates have no saved file;
-/// checking them here would couple this listing to the shared ledger budget.
-fn disk_inventory(root: &str, market: Market) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let venues: &[&str] = if market == Market::Kr {
+fn equity_venues(market: Market) -> &'static [&'static str] {
+    if market == Market::Kr {
         &["krx", "nxt", "unified"]
     } else {
         &["us"]
-    };
-    for venue in venues {
+    }
+}
+
+/// Physical saved-data discovery. Ledger-only coordinates have no saved file;
+/// checking them here would couple this listing to the shared ledger budget.
+fn disk_inventory(root: &str, market: Market) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    #[cfg(test)]
+    DISK_INVENTORY_HOOK.with(|hook| {
+        if let Some(hook) = hook.take() {
+            hook();
+        }
+    });
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for venue in equity_venues(market) {
         let base = Path::new(root).join("candle-store").join(venue);
         let dirs = match std::fs::read_dir(&base) {
             Ok(v) => v,
@@ -219,11 +230,54 @@ fn disk_inventory(root: &str, market: Market) -> Result<BTreeMap<String, BTreeSe
 
 /// Retirement also includes ledger-only coordinates for WAL/receipt cleanup.
 /// Keep its authority checks even when physical saved-data discovery succeeds.
-fn inventory(root: &str, market: Market) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let mut out = disk_inventory(root, market)?;
-    let owner = crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(root))?;
+fn inventory_for_symbols(
+    root: &str,
+    market: Market,
+    selected: &BTreeSet<String>,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    use crate::series_ledger_store::{StoreHandle, StoreSelection};
+    use std::{fs, io::ErrorKind};
+
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for venue in equity_venues(market) {
+        let base = Path::new(root).join("candle-store").join(venue);
+        let dirs = match fs::read_dir(base) {
+            Ok(dirs) => dirs,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for dir in dirs {
+            let dir = dir?;
+            if !dir.file_type()?.is_dir() {
+                continue;
+            }
+            let name = dir.file_name();
+            let Some(timeframe) = name.to_str() else {
+                continue;
+            };
+            for code in selected {
+                let c = format!("candle-store/{venue}/{timeframe}/{code}.csv");
+                if validate_coordinate(&c).is_err() {
+                    continue;
+                }
+                match fs::symlink_metadata(Path::new(root).join(&c)) {
+                    Ok(meta) if meta.is_file() => {
+                        out.entry(code.clone()).or_default().insert(c);
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+    // New pages are keyed by hash of the full coordinate. Minute tokens are
+    // open-ended, and a historical ledger entry may have no directory or CSV.
+    // Until the ledger exposes a complete symbol/period index, listing is the
+    // authority for these entries, including validation of every page.
+    let owner = StoreHandle::for_registered_root(Path::new(root))?;
     let view = owner.try_read_view()?;
-    if view.selection() != crate::series_ledger_store::StoreSelection::NoStore {
+    if view.selection() != StoreSelection::NoStore {
         for e in view.listing(market.as_str())?.entries() {
             if e.asset != "equity" && e.asset != market.equity_asset() {
                 continue;
@@ -231,7 +285,9 @@ fn inventory(root: &str, market: Market) -> Result<BTreeMap<String, BTreeSet<Str
             let venue = if market == Market::Us { "us" } else { &e.venue };
             let c = format!("candle-store/{venue}/{}/{}.csv", e.timeframe, e.symbol);
             validate_coordinate(&c)?;
-            out.entry(e.symbol.clone()).or_default().insert(c);
+            if selected.contains(&e.symbol) {
+                out.entry(e.symbol.clone()).or_default().insert(c);
+            }
         }
     }
     Ok(out)
@@ -275,14 +331,15 @@ fn trash(root: &str, market: Market, codes: &[String]) -> Result<Vec<Record>> {
     delete_saved(root, market, codes, None)
 }
 fn delete_saved(root: &str, market: Market, codes: &[String], service: Option<&crate::candle_ingestion::CandleIngestionService>) -> Result<Vec<Record>> {
-    let _targets = targets::lock()?;
     if codes.is_empty() { return Err(invalid("empty_symbols")); }
-    let inventory = inventory(root, market)?;
-    let mut selected = BTreeSet::new();
-    for raw in codes {
-        let code = targets::normalize_code(market, raw).ok_or_else(|| invalid("invalid_symbol"))?;
-        if !inventory.contains_key(&code) { return Err(conflict("saved_coordinate_missing")); }
-        selected.insert(code);
+    let selected = codes
+        .iter()
+        .map(|raw| targets::normalize_code(market, raw).ok_or_else(|| invalid("invalid_symbol")))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let _targets = targets::lock()?;
+    let inventory = inventory_for_symbols(root, market, &selected)?;
+    if selected.iter().any(|code| !inventory.contains_key(code)) {
+        return Err(conflict("saved_coordinate_missing"));
     }
     let mut result = vec![];
     let selected: Vec<_> = selected.into_iter().collect();
@@ -371,16 +428,23 @@ fn retire_record(root: &str, r: &mut Record, service: Option<&crate::candle_inge
     let m = Market::parse(&r.market).context("invalid retirement market")?;
     let maintenance = crate::candle_store::collection_gate::retirement_maintenance(root, m, &r.symbol)?;
     maintenance.sync_scope(|| checkpoint_scope(|| -> Result<()> {
-        let all = inventory(root, m)?;
+        let selected = BTreeSet::from([r.symbol.clone()]);
+        let all = inventory_for_symbols(root, m, &selected)?;
         let mut coordinates: BTreeSet<_> = r.coordinates.iter().cloned().collect();
         coordinates.extend(all.get(&r.symbol).into_iter().flatten().cloned());
         r.coordinates = coordinates.into_iter().collect();
         r.state = "deleting".into();
         r.retired_at = r.retired_at.or(Some(Utc::now()));
         save(root, r)?;
-        crate::candle_store::period_reset::retire(root, &r.id, &r.coordinates, service)?;
-        r.state = "deleted".into();
-        save(root, r)
+        let retirement =
+            crate::candle_store::period_reset::retire(root, &r.id, &r.coordinates, service)
+                .and_then(|()| {
+                    r.state = "deleted".into();
+                    save(root, r)
+                });
+        // Retirement can remove coordinates before returning a later error.
+        invalidate_saved_rows(root, m);
+        retirement
     }))
 }
 pub(crate) fn spawn_maintenance(state: Arc<EngineState>) {
@@ -419,6 +483,9 @@ type ApiResult = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
 fn error(e: anyhow::Error, path_category: &'static str) -> (StatusCode, Json<Value>) {
     let batch = e.downcast_ref::<BatchFailure>();
     let cause = batch.map_or(&e, |b| &b.cause);
+    let cause = cause
+        .downcast_ref::<SavedRowsError>()
+        .map_or(cause, |e| e.0.as_ref());
     let refusal = cause.downcast_ref::<Refusal>();
     let status = refusal.map_or(StatusCode::SERVICE_UNAVAILABLE, |r| r.status);
     let reason = refusal.map_or("storage_unavailable", |r| r.reason);
@@ -540,14 +607,119 @@ fn saved_page(root: &str, market: Market, page: &Page) -> Result<Value> {
 }
 
 type SavedRows = Arc<Vec<(String, Vec<Value>)>>;
-type SavedCache = BTreeMap<(String, &'static str), (std::time::Instant, SavedRows, String)>;
-static SAVED_CACHE: std::sync::LazyLock<std::sync::Mutex<SavedCache>> = std::sync::LazyLock::new(Default::default);
-fn saved_rows(root: &str, market: Market) -> Result<(SavedRows, String)> {
+type SavedSnapshot = (SavedRows, String);
+type SavedKey = (String, &'static str);
+type SavedResult = std::result::Result<SavedSnapshot, SavedRowsError>;
+
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{0}")]
+struct SavedRowsError(Arc<anyhow::Error>);
+
+struct SavedFlight {
+    generation: u64,
+    result: Mutex<Option<SavedResult>>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct SavedCache {
+    entries: BTreeMap<SavedKey, (Instant, SavedSnapshot)>,
+    inflight: BTreeMap<SavedKey, Arc<SavedFlight>>,
+    generation: u64,
+}
+
+static SAVED_CACHE: LazyLock<Mutex<SavedCache>> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+thread_local! {
+    static DISK_INVENTORY_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+fn invalidate_saved_rows(root: &str, market: Market) {
     let key = (root.to_string(), market.as_str());
-    if let Some((_, rows, observed_at)) = SAVED_CACHE.lock().unwrap().get(&key)
-        .filter(|(at, _, _)| at.elapsed() < std::time::Duration::from_secs(30)) {
-        return Ok((rows.clone(), observed_at.clone()));
+    let mut cache = SAVED_CACHE.lock().unwrap();
+    cache.entries.remove(&key);
+    cache.inflight.remove(&key);
+}
+
+struct SavedFlightLeader {
+    key: SavedKey,
+    flight: Arc<SavedFlight>,
+    result: Option<SavedResult>,
+}
+
+impl Drop for SavedFlightLeader {
+    fn drop(&mut self) {
+        let result = self.result.take().unwrap_or_else(|| {
+            Err(SavedRowsError(Arc::new(anyhow!("saved inventory scan interrupted"))))
+        });
+        let mut cache = SAVED_CACHE.lock().unwrap();
+        // Invalidation detaches this flight. Existing waiters still receive
+        // its outcome, but only the current generation can fill the cache.
+        if cache
+            .inflight
+            .get(&self.key)
+            .is_some_and(|f| f.generation == self.flight.generation)
+        {
+            cache.inflight.remove(&self.key);
+            if let Ok(snapshot) = &result {
+                cache.entries.insert(self.key.clone(), (Instant::now(), snapshot.clone()));
+            }
+        }
+        drop(cache);
+        *self.flight.result.lock().unwrap() = Some(result);
+        self.flight.ready.notify_all();
     }
+}
+
+fn saved_rows(root: &str, market: Market) -> Result<SavedSnapshot> {
+    saved_rows_with(root, market, || collect_saved_rows(root, market))
+}
+
+fn saved_rows_with(
+    root: &str,
+    market: Market,
+    collect: impl FnOnce() -> Result<SavedSnapshot>,
+) -> Result<SavedSnapshot> {
+    let key = (root.to_string(), market.as_str());
+    let mut cache = SAVED_CACHE.lock().unwrap();
+    if let Some((_, snapshot)) = cache
+        .entries
+        .get(&key)
+        .filter(|(at, _)| at.elapsed() < StdDuration::from_secs(30))
+    {
+        return Ok(snapshot.clone());
+    }
+    if let Some(flight) = cache.inflight.get(&key).cloned() {
+        drop(cache);
+        let slot = flight.result.lock().unwrap();
+        let slot = flight
+            .ready
+            .wait_while(slot, |result| result.is_none())
+            .unwrap();
+        return slot.as_ref().unwrap().clone().map_err(Into::into);
+    }
+    cache.entries.remove(&key);
+    cache.generation += 1;
+    let flight = Arc::new(SavedFlight {
+        generation: cache.generation,
+        result: Mutex::new(None),
+        ready: Condvar::new(),
+    });
+    cache.inflight.insert(key.clone(), flight.clone());
+    drop(cache);
+
+    let mut leader = SavedFlightLeader {
+        key,
+        flight,
+        result: None,
+    };
+    let result = collect().map_err(|e| SavedRowsError(Arc::new(e)));
+    leader.result = Some(result.clone());
+    result.map_err(Into::into)
+}
+
+fn collect_saved_rows(root: &str, market: Market) -> Result<SavedSnapshot> {
     // Cache physical inventory only. CSV ranges are read after visibility and
     // pagination, so a first page never opens every saved file in the market.
     // Traversal holds neither TARGETS_LOCK nor cache lock.
@@ -565,10 +737,7 @@ fn saved_rows(root: &str, market: Market) -> Result<(SavedRows, String)> {
         }
         if !files.is_empty() { rows.push((symbol, files)); }
     }
-    let rows = Arc::new(rows);
-    let observed_at = Utc::now().to_rfc3339();
-    SAVED_CACHE.lock().unwrap().insert(key, (std::time::Instant::now(), rows.clone(), observed_at.clone()));
-    Ok((rows, observed_at))
+    Ok((Arc::new(rows), Utc::now().to_rfc3339()))
 }
 fn saved_files(root: &str, files: &[Value]) -> Result<Vec<Value>> {
     let mut result = vec![];
@@ -668,7 +837,8 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             let cause = std::io::Error::new(std::io::ErrorKind::PermissionDenied,
                 "private-path/user-content-secret");
-            let (status, Json(body)) = error(anyhow::Error::new(cause).context("private-context"), "candle_data/list");
+            let shared = SavedRowsError(Arc::new(anyhow::Error::new(cause).context("private-context")));
+            let (status, Json(body)) = error(shared.into(), "candle_data/list");
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(body, json!({"status":"unavailable","reason":"storage_unavailable","partial":false}));
             assert_eq!(error(invalid("invalid_symbol"), "candle_trash/delete").0, StatusCode::BAD_REQUEST);
@@ -684,32 +854,219 @@ mod tests {
     fn live2_saved_files_remain_visible_under_ledger_budget_contention() {
         let root_dir = crate::test_temp::TestTempDir::new("live2-saved");
         let root = root_dir.to_path_buf();
-        let owner = crate::series_ledger_store::test_owner(&root);
         let csv = root.join("candle-store/us/D/AAPL.csv");
         std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
         std::fs::write(&csv, "1792713600,10,12,9,11,100\n").unwrap();
         let root_str = root.to_str().unwrap();
+        let selected = BTreeSet::from(["AAPL".into()]);
+        assert!(trash(root_str, Market::Us, &["AAPL".into()]).is_err());
+        assert!(csv.is_file()); // unregistered owner fails closed
+        let owner = crate::series_ledger_store::test_owner(&root);
         let ledger = serde_json::from_value(json!({
             "schema_version":1,"reconciled_at":"2026-10-23T00:00:00Z",
             "window_start":"20261023","window_end":"20261023","scan_complete":true,
             "stats":{"files_discovered":1,"series_scanned":1,"bytes_read":0,"entries_written":0,
                 "limits":{"max_series":1,"max_bytes":1024,"max_entries":1,"max_wall_seconds":30}},
             "series":[{
-            "asset":"equity_us","market":"us","venue":"regular","symbol":"AAPL","timeframe":"D",
-            "store_ref":"candle-store/us/D/AAPL.csv","dates":[],
+            "asset":"equity_us","market":"us","venue":"regular","symbol":"AAPL","timeframe":"17m",
+            "store_ref":"candle-store/us/17m/AAPL.csv","dates":[],
             "eligibility":{"listing_start_date":null,"listing_start_proof":"fixture",
                 "listing_end_date":null,"listing_end_proof":"fixture","eligibility_start_date":"20261023",
                 "eligibility_start_proof":"fixture","eligibility_end_date":null,"eligibility_end_proof":"fixture"}
         }]})).unwrap();
         crate::series_ledger_store::test_materialize_physical(&root, &ledger);
-        assert!(inventory(root_str, Market::Us).is_ok());
-        let _occupied = owner.metadata.reserve(owner.metadata.remaining()).unwrap();
-        assert!(inventory(root_str, Market::Us).is_err()); // retirement still fails closed
+        assert_eq!(
+            inventory_for_symbols(root_str, Market::Us, &selected).unwrap()["AAPL"],
+            BTreeSet::from(["candle-store/us/D/AAPL.csv".into(), "candle-store/us/17m/AAPL.csv".into()])
+        );
+        let occupied = owner.metadata.reserve(owner.metadata.remaining()).unwrap();
+        assert!(inventory_for_symbols(root_str, Market::Us, &selected).is_err());
         let (rows, _) = saved_rows(root_str, Market::Us).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "AAPL");
         assert_eq!(saved_files(root_str, &rows[0].1).unwrap()[0]["range"]["to_ts"], 1792713600_i64);
+        drop(occupied);
+        let active = root.join(crate::series_ledger_store::paths::NAMESPACE).join("ACTIVE.json");
+        std::fs::write(active, "{").unwrap();
+        assert!(trash(root_str, Market::Us, &["AAPL".into()]).is_err());
+        assert!(csv.is_file()); // corrupt New authority fails closed
+        assert!(!path(root_str, Market::Us, "AAPL").unwrap().exists());
+        invalidate_saved_rows(root_str, Market::Us);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retirement_probes_only_selected_files_and_invalidates_saved_rows() {
+        use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+
+        let root = std::env::temp_dir().join(format!("scoped-delete-{}", crate::candle_wal::tx_id()));
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let root_str = root.to_str().unwrap();
+        let dir = root.join("candle-store/us/D");
+        fs::create_dir_all(&dir).unwrap();
+        let csv = "1788739200,1,2,1,2,3\n";
+        for i in 0..256 {
+            fs::write(dir.join(format!("OTHER{i}.csv")), csv).unwrap();
+        }
+        fs::write(dir.join("AAPL.csv"), csv).unwrap();
+        assert_eq!(saved_rows(root_str, Market::Us).unwrap().0.len(), 257);
+
+        // The full CSV walk encounters this filename and returns an encoding
+        // error. Retirement must never look at it or the other symbols.
+        let unrelated = dir.join(OsStr::from_bytes(b"unrelated-\xff.csv"));
+        fs::write(&unrelated, csv).unwrap();
+        assert!(disk_inventory(root_str, Market::Us).is_err());
+        let deleted = trash(root_str, Market::Us, &[" aapl ".into()]).unwrap().remove(0);
+        assert_eq!(deleted.coordinates, ["candle-store/us/D/AAPL.csv"]);
+        assert!(!dir.join("AAPL.csv").exists());
+        assert_eq!(fs::read_to_string(&unrelated).unwrap(), csv);
+        fs::remove_file(&unrelated).unwrap();
+        let (rows, _) = saved_rows(root_str, Market::Us).unwrap();
+        assert_eq!(rows.len(), 256);
+        for i in 0..256 {
+            assert_eq!(fs::read_to_string(dir.join(format!("OTHER{i}.csv"))).unwrap(), csv);
+        }
+        invalidate_saved_rows(root_str, Market::Us);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn wait_for_saved_waiters(root: &str, count: usize) {
+        let key = (root.to_string(), Market::Us.as_str());
+        let deadline = Instant::now() + StdDuration::from_secs(10);
+        while Instant::now() < deadline {
+            if SAVED_CACHE.lock().unwrap().inflight.get(&key)
+                .is_some_and(|flight| Arc::strong_count(flight) == 2 + count)
+            {
+                return;
+            }
+            std::thread::sleep(StdDuration::from_millis(1));
+        }
+        panic!("saved inventory waiters did not join the leader");
+    }
+
+    #[test]
+    fn cold_saved_requests_share_a_scan_and_retry_errors() {
+        use std::{
+            fs,
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                mpsc,
+            },
+            thread,
+        };
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum ScanOutcome {
+            Success,
+            IoError,
+            Panic,
+        }
+
+        for outcome in [ScanOutcome::Success, ScanOutcome::IoError, ScanOutcome::Panic] {
+            let root = std::env::temp_dir().join(format!("saved-flight-{}", crate::candle_wal::tx_id()));
+            let venue = root.join("candle-store/us");
+            fs::create_dir_all(venue.parent().unwrap()).unwrap();
+            if outcome == ScanOutcome::IoError {
+                fs::write(&venue, "").unwrap(); // read_dir fails with a typed I/O error
+            }
+            let root_str = root.to_str().unwrap().to_owned();
+            let scans = Arc::new(AtomicUsize::new(0));
+            let (started, scanning) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let timeout = StdDuration::from_secs(10);
+            let leader_root = root_str.clone();
+            let leader_scans = scans.clone();
+            let leader = thread::spawn(move || {
+                DISK_INVENTORY_HOOK.with(|hook| hook.set(Some(Box::new(move || {
+                    leader_scans.fetch_add(1, Ordering::Relaxed);
+                    started.send(()).unwrap();
+                    resume.recv_timeout(timeout).unwrap();
+                    assert_ne!(outcome, ScanOutcome::Panic, "synthetic inventory panic");
+                }))));
+                saved_rows(&leader_root, Market::Us)
+            });
+            scanning.recv_timeout(timeout).unwrap();
+            let (report, outcomes) = mpsc::channel();
+            for _ in 0..3 {
+                let root = root_str.clone();
+                let scans = scans.clone();
+                let report = report.clone();
+                thread::spawn(move || {
+                    DISK_INVENTORY_HOOK.with(|hook| hook.set(Some(Box::new(move || {
+                        scans.fetch_add(1, Ordering::Relaxed);
+                    }))));
+                    report.send(saved_rows(&root, Market::Us)).unwrap();
+                });
+            }
+            wait_for_saved_waiters(&root_str, 3);
+            release.send(()).unwrap();
+            let leader = leader.join();
+            let waiters: Vec<_> = (0..3).map(|_| outcomes.recv_timeout(timeout).unwrap()).collect();
+            assert_eq!(scans.load(Ordering::Relaxed), 1);
+            match outcome {
+                ScanOutcome::Success => {
+                    let (rows, at) = leader.unwrap().unwrap();
+                    for waiter in waiters {
+                        let (other_rows, other_at) = waiter.unwrap();
+                        assert!(Arc::ptr_eq(&rows, &other_rows));
+                        assert_eq!(at, other_at);
+                    }
+                }
+                ScanOutcome::IoError => {
+                    let leader = leader.unwrap().unwrap_err();
+                    let leader = leader.downcast_ref::<SavedRowsError>().unwrap();
+                    assert!(leader.0.is::<std::io::Error>());
+                    for waiter in waiters {
+                        let error = waiter.unwrap_err();
+                        assert!(Arc::ptr_eq(&leader.0, &error.downcast_ref::<SavedRowsError>().unwrap().0));
+                    }
+                    fs::remove_file(&venue).unwrap();
+                    assert!(saved_rows(&root_str, Market::Us).is_ok());
+                }
+                ScanOutcome::Panic => {
+                    assert!(leader.is_err());
+                    for waiter in waiters {
+                        assert_eq!(waiter.unwrap_err().to_string(), "saved inventory scan interrupted");
+                    }
+                    assert!(saved_rows(&root_str, Market::Us).is_ok());
+                }
+            }
+            invalidate_saved_rows(&root_str, Market::Us);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn retired_inventory_cannot_replace_a_new_cache_generation() {
+        use std::{fs, sync::mpsc, thread};
+
+        let root = std::env::temp_dir().join(format!("saved-generation-{}", crate::candle_wal::tx_id()));
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let csv = root.join("candle-store/us/D/AAPL.csv");
+        fs::create_dir_all(csv.parent().unwrap()).unwrap();
+        fs::write(&csv, "1788739200,1,2,1,2,3\n").unwrap();
+        let root_str = root.to_str().unwrap().to_owned();
+        let old_root = root_str.clone();
+        let (scanned, snapshot_ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let timeout = StdDuration::from_secs(10);
+        let old = thread::spawn(move || saved_rows_with(&old_root, Market::Us, || {
+            let snapshot = collect_saved_rows(&old_root, Market::Us)?;
+            scanned.send(()).unwrap();
+            resume.recv_timeout(timeout).unwrap();
+            Ok(snapshot)
+        }));
+        snapshot_ready.recv_timeout(timeout).unwrap();
+        trash(&root_str, Market::Us, &["AAPL".into()]).unwrap();
+        let (current, observed_at) = saved_rows(&root_str, Market::Us).unwrap();
+        assert!(current.is_empty());
+        release.send(()).unwrap();
+        assert_eq!(old.join().unwrap().unwrap().0[0].0, "AAPL");
+        let (cached, cached_at) = saved_rows(&root_str, Market::Us).unwrap();
+        assert!(Arc::ptr_eq(&current, &cached));
+        assert_eq!(observed_at, cached_at);
+        invalidate_saved_rows(&root_str, Market::Us);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -814,7 +1171,10 @@ mod tests {
                 coordinates: vec![coordinate], deleted_at: now, expires_at: now + Duration::days(7),
                 state: "trashed".into(), reason: None, retired_at: None, restored_at: None,
             }).unwrap();
+            let (before, _) = saved_rows(root, market).unwrap();
             assert_eq!(restore_batch(root, market, &[code.into()]).unwrap(), vec![code.to_string()]);
+            let (after, _) = saved_rows(root, market).unwrap();
+            assert!(!Arc::ptr_eq(&before, &after));
             let record = load(root, market, code).unwrap().unwrap();
             assert_eq!(record.state, "restored");
             assert!(record.restored_at.is_some());
@@ -824,6 +1184,7 @@ mod tests {
             let c = rows[0].candle;
             assert_eq!((c.ts, c.open, c.high, c.low, c.close, c.volume), (1788739200, 100., 125., 90., 123., 12.));
             assert!(!is_trashed(root, market, code).unwrap());
+            invalidate_saved_rows(root, market);
             std::fs::remove_dir_all(root).unwrap();
         }
     }

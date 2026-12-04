@@ -111,6 +111,10 @@ const ISSUE_KINDS: &[&str] = &[
     "supply_unavailable",
     "fallback_unsupported",
     "retry_exhausted",
+    "provider_empty",
+    "nonpositive_price",
+    "provider_response_invalid",
+    "recovery_conflict",
     "other",
 ];
 
@@ -133,6 +137,9 @@ fn issue_kind_of(class: &str, message: &str) -> &'static str {
             "target_unproven"
         }
         _ if message.contains("KIS page cap_reached: range incomplete") => "kis_page_cap",
+        "provider_empty" => "provider_empty",
+        "nonpositive_price" => "nonpositive_price",
+        "recovery_conflict" => "recovery_conflict",
         "provider_transient" => "provider_transient",
         "supply_unavailable" => "supply_unavailable",
         "fallback_unsupported" => "fallback_unsupported",
@@ -147,7 +154,7 @@ fn issue_kind_of(class: &str, message: &str) -> &'static str {
             }) {
                 "ls_missing_outblock"
             } else {
-                "other"
+                "provider_response_invalid"
             }
         }
         _ => "other",
@@ -630,6 +637,23 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
     let issue_kind = raw.get("issue_kind").and_then(Value::as_str)
         .filter(|kind| *kind != "other" && ISSUE_KINDS.contains(kind))
         .unwrap_or_else(|| issue_kind_of(&state.last_error_class, &state.last_error));
+    let halt_status = match state.halt.status.as_str() {
+        status @ ("halted" | "not_halted" | "liquidation" | "unverified") => Some(status),
+        _ => None,
+    };
+    let last_error_summary = if state.last_error_class.is_empty() {
+        None
+    } else {
+        let reason = if issue_kind == "other" {
+            state.last_error_class.as_str()
+        } else {
+            issue_kind
+        };
+        Some(match halt_status {
+            Some(status) => format!("{reason}: {status}"),
+            None => reason.to_string(),
+        })
+    };
     let held = state.was_isolated && !state.coverage_state.is_complete();
     let mut filters = BTreeMap::new();
     for (key, value) in [
@@ -673,12 +697,12 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
         "asset":state.asset,"market":state.market,"venue":state.venue,"symbol":state.symbol,"timeframe":state.timeframe,"bucket_id":state.bucket_id,
         "execution_state":state.execution_state,"coverage_state":state.coverage_state,"was_isolated":state.was_isolated,
         "resolved_at":utc(&raw["resolved_at"])?,"next_retry_at":utc(&raw["next_retry_at"])?,
-        "issue_kind":issue_kind,"last_seen_at":optional_time(raw.get("last_seen_at"))?,
+        "issue_kind":issue_kind,"halt_status":halt_status,"last_seen_at":optional_time(raw.get("last_seen_at"))?,
         "attempts":{"ls":state.ls_attempts,"kis":state.kis_attempts},"attempts_scope":"current_persisted_retry_cycle",
         "source":if state.source.is_empty(){Value::Null}else{json!(state.source)},"source_reason":if state.source.is_empty(){json!("not_recorded")}else{Value::Null},
         "proof_ids":state.proof_ids,"proof_validation":"not_performed","tx_id":null,"tx_id_reason":"not_recorded_in_checkpoint",
         "last_error_class":if state.last_error_class.is_empty(){Value::Null}else{json!(state.last_error_class)},
-        "last_error_summary":if state.last_error_class.is_empty(){Value::Null}else{json!("Campaign recorded a typed failure; inspect private diagnostics")}}),
+        "last_error_summary":last_error_summary}),
         filters,
     ))
 }
@@ -1853,6 +1877,86 @@ mod n7s9 {
         })
     }
     #[test]
+    fn b37_saved_checkpoint_projects_only_typed_halt_status() {
+        let root = Root::new();
+        let mut checkpoint = fixture(&root, true);
+        let path = root.0.join("candle-store/_update.json");
+        let key = "campaign-old:equity:kr:krx:a:D:D:2026-09-04";
+        let halt = |status| json!({
+            "status": status,
+            "proof_ids": ["private-proof-SECRET"],
+            "attempts": 1,
+            "private": {"diagnostic": "nested-SECRET"}
+        });
+        for (stored_halt, expected_status) in [
+            (Some(halt("halted")), Some("halted")),
+            (Some(halt("not_halted")), Some("not_halted")),
+            (Some(halt("liquidation")), Some("liquidation")),
+            (Some(halt("unverified")), Some("unverified")),
+            (Some(halt("")), None),
+            (Some(halt("private-status-SECRET")), None),
+            (Some(Value::Null), None),
+            (None, None),
+        ] {
+            let mut raw = row("a", true);
+            if let Some(halt) = &stored_halt {
+                raw["halt"] = halt.clone();
+            }
+            raw["last_error_class"] = json!("provider_empty");
+            raw["last_error"] = json!("empty candle response without halt evidence; SECRET");
+            checkpoint["coordinates"] = json!({key: raw});
+            save(&root, true, &checkpoint);
+
+            let (parsed, _) = super::checkpoint::read(&path, CHECKPOINT_CAP).unwrap();
+            let parsed_halt = parsed["coordinates"][key].get("halt");
+            let expected_halt = stored_halt.as_ref().map(|halt| {
+                if halt.is_null() {
+                    json!({})
+                } else {
+                    json!({"status": halt["status"]})
+                }
+            });
+            assert_eq!(parsed_halt, expected_halt.as_ref());
+
+            let block = campaign(root.str(), "kr_incremental", &mut VecDeque::new()).unwrap();
+            assert_eq!(block.rows.len(), 1);
+            let projected = &block.rows[0].json;
+            let value: Value = serde_json::from_str(projected).unwrap();
+            assert_eq!(value["issue_kind"], "provider_empty");
+            assert_eq!(value["halt_status"], json!(expected_status));
+            let summary = expected_status.map_or_else(
+                || "provider_empty".to_owned(),
+                |status| format!("provider_empty: {status}"),
+            );
+            assert_eq!(value["last_error_summary"], summary);
+            assert_eq!(value["proof_ids"], json!(["p1", "p2"]));
+            assert!(value.get("halt").is_none());
+            assert!(!projected.contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn b37_coordinate_dto_projects_typed_ls_failure_details() {
+        for (owner, class, message, expected) in [
+            ("us_incremental", "provider_response_invalid",
+                "ls g3204 response missing expected g3204OutBlock1 SECRET", "ls_missing_outblock"),
+            ("us_period_incremental", "nonpositive_price", "nonpositive price SECRET", "nonpositive_price"),
+        ] {
+            let mut raw = row("AAPL", false);
+            raw["execution_state"] = json!("settled");
+            raw["coverage_state"] = json!("missing_terminal");
+            raw["last_error_class"] = json!(class);
+            raw["last_error"] = json!(message);
+            let projected = coordinate(owner, "current", &raw, None).unwrap();
+            let value: Value = serde_json::from_str(&projected.json).unwrap();
+            assert_eq!(value["issue_kind"], expected);
+            assert_eq!(value["last_error_summary"], expected);
+            assert_eq!(value["halt_status"], Value::Null);
+            assert!(!projected.json.contains("SECRET"));
+        }
+    }
+
+    #[test]
     fn obs_s1_issue_kinds_use_known_messages_without_exposing_diagnostics() {
         for (class, message, expected) in [
             (
@@ -1881,12 +1985,12 @@ mod n7s9 {
             (
                 "provider_response_invalid",
                 "KIS response missing expected g3204OutBlock",
-                "other",
+                "provider_response_invalid",
             ),
             (
                 "provider_response_invalid",
                 "ls arbitrary response missing expected arbitraryOutBlock",
-                "other",
+                "provider_response_invalid",
             ),
             (
                 "provider_empty",
@@ -1899,7 +2003,8 @@ mod n7s9 {
                 "target_unproven",
             ),
             ("provider_empty", "target_date_missing", "target_unproven"),
-            ("provider_empty", "empty response", "other"),
+            ("provider_empty", "empty response", "provider_empty"),
+            ("recovery_conflict", "private recovery conflict", "recovery_conflict"),
             (
                 "integrity_rejected",
                 "private rejection",

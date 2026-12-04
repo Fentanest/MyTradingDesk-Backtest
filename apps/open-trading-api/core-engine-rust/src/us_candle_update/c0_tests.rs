@@ -1314,16 +1314,47 @@ async fn cal0k_fix1_load_failure_preserves_checkpoint() {
 }
 
 #[tokio::test]
-async fn cal0k_fix1_kis_supplement_ignores_ls_zero_health() {
-    let (root, _cleanup) = fixture_root("kis-without-ls");
+async fn b37_legacy_kis_checkpoint_settles_without_sending_or_spending() {
+    let (root, _cleanup) = fixture_root("b37-legacy-kis");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut state = engine(&root);
     Arc::get_mut(&mut state).unwrap().gateway_internal_url =
         format!("http://{}", listener.local_addr().unwrap());
-    let error = supplement(&state, &leg("AAPL", "D", "2026-09-04"))
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("fallback_unsupported"));
+    let leg = leg("AAPL", "D", "2026-09-04");
+    let mut st = bind(&root, std::slice::from_ref(&leg), None);
+    let mut item = fresh(&st, &leg);
+    item.state.execution_state = Execution::KisQueued;
+    item.state.coverage_state = Coverage::MissingRetryable;
+    item.state.ls_attempts = 2;
+    item.state.source = "ls".into();
+    item.state.last_error_class = "provider_empty".into();
+    item.state.last_error = "ls_no_data_without_proof: LS empty response".into();
+    item.state.proof_ids = vec!["ls-empty-proof".into()];
+    item.state.next_retry_at = Some((Utc::now() + Duration::days(1)).to_rfc3339());
+    st.isolated.insert(key(&leg), item.clone());
+    save_update_state(&root, &st);
+    let mut st = checked_update_state(&root, false).unwrap();
+    assert_eq!(st.isolated[&key(&leg)].state.execution_state, Execution::KisQueued);
+    let mut executor = Production {
+        state: &state,
+        regular_target: leg.target_date.clone(),
+        weekend_now: None,
+    };
+    let mut budget = RunBudget::new(1);
+    assert_eq!(
+        one(&root, &mut st, &leg, &mut executor, &mut budget, &Policy::production(1))
+            .await.unwrap(),
+        Disposition::Settled(false)
+    );
+    let reloaded = checked_update_state(&root, false).unwrap();
+    let saved = &reloaded.isolated[&key(&leg)].state;
+    assert_eq!(saved.execution_state, Execution::Settled);
+    assert_eq!(saved.coverage_state, Coverage::MissingTerminal);
+    assert_eq!((saved.ls_attempts, saved.kis_attempts, budget.used), (2, 0, 0));
+    assert_eq!(saved.source, item.state.source);
+    assert_eq!(saved.last_error_class, item.state.last_error_class);
+    assert_eq!(saved.last_error, item.state.last_error);
+    assert_eq!(saved.proof_ids, item.state.proof_ids);
     assert!(
         tokio::time::timeout(StdDuration::from_millis(30), listener.accept())
             .await

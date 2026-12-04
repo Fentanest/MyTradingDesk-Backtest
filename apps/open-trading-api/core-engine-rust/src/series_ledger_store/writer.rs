@@ -15,10 +15,10 @@ use super::{
 };
 #[path = "publication_intent.rs"]
 mod intent;
-pub(crate) use intent::redo_new_coordinate;
+pub(crate) use intent::{cleanup_settled_publication, redo_new_coordinate};
 
 use crate::{candle_csv::Row, data_integrity_ledger::project_wal_coordinate};
-use std::{io, path::Path, sync::Arc, time::Instant};
+use std::{io, path::Path, time::Instant};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HotWriteMetrics {
@@ -43,6 +43,7 @@ pub struct HotCommit {
     pub metadata_generation: u64,
     pub projection_digest: String,
     pub metrics: HotWriteMetrics,
+    published_root_sha256: Option<String>,
 }
 
 struct Latest {
@@ -52,7 +53,7 @@ struct Latest {
     page_index: usize,
 }
 
-fn latest(handle: &StoreHandle, coordinate: &str, metrics: &mut HotWriteMetrics) -> Result<Latest> {
+fn read_active(handle: &StoreHandle) -> Result<ActiveV2> {
     let active_raw = handle.namespace.read(
         "ACTIVE.json",
         handle.uid,
@@ -63,6 +64,11 @@ fn latest(handle: &StoreHandle, coordinate: &str, metrics: &mut HotWriteMetrics)
     {
         return Err(StoreError::new(ErrorKind::InvalidPath, "active root ref"));
     }
+    Ok(active)
+}
+
+fn latest(handle: &StoreHandle, coordinate: &str, metrics: &mut HotWriteMetrics) -> Result<Latest> {
+    let active = read_active(handle)?;
     let root_raw = handle.namespace.read(
         &active.metadata_root_ref,
         handle.uid,
@@ -287,6 +293,7 @@ fn prepare_existing(
             metadata_generation: latest.active.metadata_generation,
             projection_digest: digest,
             metrics: metrics.clone(),
+            published_root_sha256: None,
         },
     })
 }
@@ -333,21 +340,17 @@ fn validate_new_identity_and_count(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_new(
+fn project_new(
     data_root: &str,
-    handle: &Arc<StoreHandle>,
+    handle: &StoreHandle,
+    epoch: &str,
     identity: &Identity,
     coordinate: &str,
     rows: &[Row],
     error: Option<&str>,
     tx_id: &str,
     new_sha: &str,
-    metrics: &mut HotWriteMetrics,
-) -> Result<PreparedProjection> {
-    let mut latest = latest(handle, coordinate, metrics)?;
-    let base_root_sha = latest.active.metadata_root_sha256.clone();
-    handle.check_startup_write()?;
-    validate_new_identity_and_count(handle, &latest, identity, coordinate, metrics)?;
+) -> Result<(CoordinateEnvelopeV2, Vec<u8>, String)> {
     let projected =
         project_wal_coordinate(data_root, coordinate, None, rows, error).map_err(map_projection)?;
     if logical_identity(&projected) != *identity || projected.store_ref != coordinate {
@@ -356,8 +359,7 @@ fn prepare_new(
             "new projection identity",
         ));
     }
-    let (new_envelope, payload_bytes, digest) =
-        envelope(&latest.active.ledger_epoch, projected, tx_id, new_sha)?;
+    let (new_envelope, payload_bytes, digest) = envelope(epoch, projected, tx_id, new_sha)?;
     if payload_bytes.len() > handle.caps.max_coordinate_bytes
         || new_envelope.logical.dates.len() > handle.caps.max_coordinate_dates
     {
@@ -366,6 +368,27 @@ fn prepare_new(
             "new coordinate cap",
         ));
     }
+    Ok((new_envelope, payload_bytes, digest))
+}
+
+fn prepare_new(
+    handle: &StoreHandle,
+    mut latest: Latest,
+    identity: &Identity,
+    coordinate: &str,
+    (new_envelope, payload_bytes, digest): (CoordinateEnvelopeV2, Vec<u8>, String),
+    tx_id: &str,
+    metrics: &mut HotWriteMetrics,
+) -> Result<PreparedProjection> {
+    handle.check_startup_write()?;
+    if latest.active.ledger_epoch != new_envelope.ledger_epoch {
+        return Err(StoreError::new(
+            ErrorKind::UnknownActivation,
+            "projection epoch changed",
+        ));
+    }
+    let base_root_sha = latest.active.metadata_root_sha256.clone();
+    validate_new_identity_and_count(handle, &latest, identity, coordinate, metrics)?;
     let payload_ref = paths::payload_ref(&latest.active.ledger_epoch, coordinate);
     // The path is mutable after publication. An identical-identity orphan from
     // a failed prior publication may be replaced; a hash/identity collision may not.
@@ -461,6 +484,7 @@ fn prepare_new(
             metadata_generation: active.metadata_generation,
             projection_digest: digest,
             metrics: metrics.clone(),
+            published_root_sha256: None,
         },
     })
 }
@@ -547,14 +571,14 @@ impl PreparedProjection {
             commit.metrics.metadata_page_writes += 1;
             commit.metrics.metadata_root_writes += 1;
             commit.metrics.active_writes += 1;
+            commit.published_root_sha256 = Some(format::sha(&metadata.root_bytes));
         }
         Ok(commit)
     }
 }
 
-// Four attempts total, 5/10/20 ms backoff, with the same permit and prepared
-// bytes. All resource locks are acquired before COMMIT; only transient busy
-// errors may be retried. Storage/unknown activation errors remain pending.
+// Four attempts total, 5/10/20 ms backoff. Only transient busy errors may
+// be retried. The WAL callback itself is never retried.
 fn retry_projection<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
     for retry in 0..4 {
         match attempt() {
@@ -565,6 +589,30 @@ fn retry_projection<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
         }
     }
     unreachable!()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_METADATA_ATTEMPT: std::cell::RefCell<Option<Box<dyn Fn(bool)>>> =
+        std::cell::RefCell::new(None);
+}
+
+fn lock_metadata_publication(handle: &StoreHandle) -> Result<std::sync::MutexGuard<'_, ()>> {
+    retry_projection(|| {
+        let result = handle.metadata_publication.try_lock();
+        #[cfg(test)]
+        TEST_METADATA_ATTEMPT.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook(result.is_ok());
+            }
+        });
+        result.map_err(|_| {
+            StoreError::new(
+                ErrorKind::GenerationBusy,
+                "metadata publication already in progress",
+            )
+        })
+    })
 }
 
 /// Apply one already-authorized canonical CSV image to the active v2 ledger.
@@ -751,26 +799,47 @@ fn with_projection_input(
             .into());
         }
         metrics.new_coordinate = true;
-        publication = Some(handle.metadata_publication.try_lock().map_err(|_| {
-            StoreError::new(
-                ErrorKind::GenerationBusy,
-                "metadata publication already in progress",
-            )
-        })?);
-        prepare_new(
+        let ProjectionInput::Rows(rows) = rows else {
+            return Err(format::invalid("redo coordinate absent from metadata").into());
+        };
+        let projected = project_new(
             data_root,
             &handle,
+            &current.active.ledger_epoch,
             &identity,
             coordinate,
-            match rows { ProjectionInput::Rows(rows) => rows, ProjectionInput::Summary(_) => return Err(anyhow::anyhow!("redo coordinate absent from metadata")) },
+            rows,
             error,
             tx_id,
             new_sha,
+        )?;
+        publication = Some(lock_metadata_publication(&handle)?);
+        prepare_new(
+            &handle,
+            latest(&handle, coordinate, &mut metrics)?,
+            &identity,
+            coordinate,
+            projected,
+            tx_id,
             &mut metrics,
         )
     }?;
     intent::persist(&handle, coordinate, tx_id, new_sha, &prepared)?;
-    before_publish()?;
+    if let Err(error) = before_publish() {
+        if prepared.publication.is_some() {
+            // The CSV, coordinate and metadata locks still cover this attempt.
+            if let Err(cleanup) = intent::cleanup_before_prepare(
+                data_root,
+                coordinate,
+                tx_id,
+                permit,
+                prepared.commit.metadata_generation,
+            ) {
+                return Err(error.context(format!("publication cleanup failed: {cleanup}")));
+            }
+        }
+        return Err(error);
+    }
     let result = retry_projection(|| prepared.publish(&handle));
     drop(publication);
     result

@@ -6,7 +6,7 @@ import ts from "typescript";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IngestionObservationCards } from "../../components/markets/IngestionObservationCards";
 import { ApiError } from "./client";
-import { campaignHealth, issueKindLabel, stoppedReasonLabel, observationError, decodeObservationBlock, coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation } from "./ingestion-observability";
+import { coordinateFailureText, haltStatusLabel, campaignHealth, issueKindLabel, stoppedReasonLabel, observationError, decodeObservationBlock, coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation } from "./ingestion-observability";
 
 const block = (extra = {}) => ({ market_timezone: "Asia/Seoul", authority: "kr_update_checkpoint", scope: "frozen_campaign", unit: "planned_task", snapshot_id: "kr-one", observed_at: "2026-09-04T01:00:00Z", source_updated_at: "2026-09-04T01:00:00Z", availability: "available", reason: null, target: { target_date: "2026-09-04" }, coverage_state: "reported_complete", coverage_complete: true, reported_coverage_complete: true, total: 2, processed_count: 2, processing_rate_percent: 100, coverage_rate_percent: 100, blocker_count: 0, projection_age_ms: 1, projection_stale: false, target_freshness: "not_evaluated", evidence_level: "checkpoint_reported", current_store_verification: "not_performed", ...extra });
 const envelope = (kr = block()) => ({ schema_version: 3, ingestion_observability: { schema_version: 1, ectl: block({ authority: "ectl_request_ledger", scope: "retained_request_history", unit: "request", market_timezone: null, evidence_level: "request_state_reported", coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null, coverage_rate_percent: null, reason: "expected_bucket_evidence_not_projected" }), kr_incremental: kr, us_incremental: block({ authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg", market_timezone: "America/New_York", reported_coverage_complete: false, coverage_complete: false, coverage_state: "reported_incomplete", retained_unresolved_count: 1 }) } });
@@ -27,6 +27,19 @@ test("OBS-S1 coordinate evidence is optional, typed, and forward compatible", ()
   const row = { row_id: "s1", owner: "us_incremental", snapshot_campaign_id: "now", origin_campaign_id: "old", asset: "equity", market: "us", venue: "regular", symbol: "AAPL", timeframe: "D", bucket_id: "D:2026-09-04", execution_state: "settled", coverage_state: "missing_retryable", was_isolated: true, resolved_at: null, next_retry_at: null, attempts: { ls: 1, kis: 0 }, attempts_scope: "current_persisted_retry_cycle", source: "ls", source_reason: null, proof_ids: [], proof_validation: "not_performed", tx_id: null, tx_id_reason: "not_recorded_in_checkpoint", last_error_class: "provider_response_invalid", last_error_summary: "Typed failure" };
   const page = { schema_version: 1, population: "retained_coordinate_states", owner: "us_incremental", snapshot_id: "s1", observed_at: "2026-09-04T01:00:00Z", total: 1, returned_count: 1, next_cursor: null, rows: [row] };
   assert.equal(decodeObservationPage(page, "us_incremental").rows.length, 1);
+  const haltRow = { ...row, issue_kind: "provider_empty", last_error_class: "provider_empty", halt_status: "not_halted" };
+  const decoded = decodeObservationPage({ ...page, rows: [haltRow] }, "us_incremental").rows[0];
+  assert.equal(coordinateFailureText(decoded), "거래정지 아님 · 증권사 봉 없음");
+  assert.equal(coordinateFailureText({ ...row, issue_kind: "ls_missing_outblock" }), "LS 증권 응답 누락");
+  assert.equal(coordinateFailureText({ ...row, issue_kind: "basis_other", last_error_class: "basis_mismatch" }), "그 밖의 가격 기준 불일치");
+  assert.equal(coordinateFailureText({ issue_kind: "nonpositive_price", last_error_class: "nonpositive_price" }), "0 이하 가격");
+  assert.equal(coordinateFailureText({ issue_kind: "other", last_error_class: "credential_unavailable" }), "사유 추가 확인 필요 · 증권사 연결 정보 확인 필요");
+  assert.equal(coordinateFailureText({ issue_kind: "other", last_error_class: null }), "—");
+  assert.equal(haltStatusLabel("halted"), "거래정지 확인됨");
+  assert.equal(haltStatusLabel("liquidation"), "정리매매 · 증권사 봉 없음");
+  assert.equal(haltStatusLabel("unverified"), "거래정지 여부 미확인 · 증권사 봉 없음");
+  assert.equal(haltStatusLabel("private diagnostic"), null);
+  assert.throws(() => decodeObservationPage({ ...page, rows: [{ ...row, halt_status: "private diagnostic" }] }, "us_incremental"), /protocol_error/);
   for (const kind of ["ls_missing_outblock", "future_kind"]) {
     const evidence = { ...row, issue_kind: kind, last_seen_at: "2026-09-04T01:00:00Z" };
     assert.deepEqual(decodeObservationPage({ ...page, rows: [evidence] }, "us_incremental").rows[0], evidence);

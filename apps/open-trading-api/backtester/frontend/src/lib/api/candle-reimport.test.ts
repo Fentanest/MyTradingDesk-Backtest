@@ -20,6 +20,15 @@ test("historical failures require exact venue/symbol/period and inclusive date r
   for (const other of [{venue:"nxt"},{symbol:"000660"},{timeframe:"W"},{bucket_id:"2025-02-01"}]) assert.deepEqual(matchingFailures(runs,{...identity,...other}),[]);
   assert.throws(() => decodeMaintenanceRun({run_id:"wrong"}));
 });
+test("maintenance run decodes optional permanent failure fields and rejects invalid types", () => {
+  const failure = {coordinate:c, reason:"반복 조회 실패(3회)로 영구 실패 분리됨"};
+  const old = {run_id:"attempt-a", coordinate_count:2, settled_count:1, unsettled_count:0, applying:false, coordinate_failures:[failure]};
+  assert.deepEqual(decodeMaintenanceRun(old), old);
+  const current = {...old, permanent_failure_count:1, coordinate_failures:[{...failure, permanent_failure:true}]};
+  assert.deepEqual(decodeMaintenanceRun(current), current);
+  assert.throws(() => decodeMaintenanceRun({...current, permanent_failure_count:-1}), /maintenance_protocol_error/);
+  assert.throws(() => decodeMaintenanceRun({...current, coordinate_failures:[{...failure, permanent_failure:"true"}]}), /maintenance_protocol_error/);
+});
 test("collector control includes its challenged fixed scope", async () => {
   const original=globalThis.fetch; const bodies: Record<string,unknown>[]=[];
   globalThis.fetch=async (_input,options) => { bodies.push(JSON.parse(String(options?.body))); return new Response(JSON.stringify(bodies.length===1 ? {challenge_id:"test",ttl_seconds:60} : {paused:true,drained:true}),{status:200}); };

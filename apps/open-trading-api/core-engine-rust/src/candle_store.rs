@@ -1476,8 +1476,15 @@ fn load_progress(data_root: &str) -> BackfillProgress {
     crate::backfill_util::load_progress_json(&progress_path(data_root))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_BACKFILL_PROGRESS_SAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn save_progress(data_root: &str, progress: &BackfillProgress) {
     crate::backfill_util::save_progress_json(&progress_path(data_root), progress);
+    #[cfg(test)]
+    TEST_BACKFILL_PROGRESS_SAVES.with(|count| count.set(count.get() + 1));
     *PROGRESS.lock().unwrap() = Some(progress.clone());
 }
 
@@ -1763,6 +1770,8 @@ async fn run_backfill(
     progress.done = scoped_done(&progress.completed);
     save_progress(&state.data_root, &progress);
 
+    const NXT_SKIP_FLUSH_BATCH: usize = 256;
+    let mut pending_nxt_skips = 0;
     'collect: for venue in &venues {
         for symbol in &symbols {
             for period in &periods {
@@ -1785,13 +1794,22 @@ async fn run_backfill(
                         NxtRosterVerdict::NotListed { .. }
                     )
                 {
+                    progress.done += usize::from(in_scope(&key));
                     progress.completed.insert(key);
-                    progress.done = scoped_done(&progress.completed);
-                    save_progress(&state.data_root, &progress);
+                    pending_nxt_skips += 1;
+                    if pending_nxt_skips == NXT_SKIP_FLUSH_BATCH {
+                        save_progress(&state.data_root, &progress);
+                        pending_nxt_skips = 0;
+                    }
                     continue;
                 }
                 // 국장 정기 갱신이 돌면 레그 경계에서 양보한다(미장 NB1 과 같은 규칙).
                 crate::backfill_util::yield_to_regular_update("kr", &state.data_root, "backfill").await;
+                if collection_gate::is_shutting_down(&state.data_root)
+                    || collection_gate::paused(&state.data_root)
+                {
+                    break 'collect;
+                }
                 // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지
                 // 않는다 — 다시 추가하면 같은 키가 이어 받는다.
                 if kr_leg_removed(&state.data_root, &symbol.code).is_some() {
@@ -1800,6 +1818,7 @@ async fn run_backfill(
                 progress.current = key.clone();
                 progress.updated_at = Utc::now().to_rfc3339();
                 save_progress(&state.data_root, &progress);
+                pending_nxt_skips = 0;
 
                 match backfill_symbol_period(&state, venue, &symbol.code, period).await {
                     Ok(_) => {
@@ -1826,6 +1845,9 @@ async fn run_backfill(
     }
 
     if collection_gate::is_shutting_down(&state.data_root) {
+        if pending_nxt_skips > 0 {
+            save_progress(&state.data_root, &progress);
+        }
         return;
     }
     progress.running = false;
@@ -5931,6 +5953,29 @@ mod update_checkpoint_tests {
             .expect("encode roster"),
         )
         .expect("write roster");
+    }
+
+    #[tokio::test]
+    async fn w1_nxt_backfill_batches_roster_skips_across_restart() {
+        let root = temp_data_root("w1-nxt-backfill");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let codes: Vec<_> = (1..=32).map(|number| format!("{number:06}")).collect();
+        write_master(&root, &codes.iter().map(String::as_str).collect::<Vec<_>>());
+        let today = crate::util::today_kst_date().format("%Y%m%d").to_string();
+        write_nxt_roster(&root, &today, &["999999"]);
+        let expected: HashSet<_> = codes.iter().map(|code| completed_key("nxt", code, "D")).collect();
+
+        for _ in 0..2 {
+            TEST_BACKFILL_PROGRESS_SAVES.with(|count| count.set(0));
+            run_backfill(fixture_engine(&root, None), vec!["nxt".into()], vec!["D".into()], 0, false).await;
+            let stored = load_progress(&root);
+            assert_eq!(stored.completed, expected);
+            assert_eq!(stored.done, expected.len());
+            assert_eq!(stored.errors, 0);
+            assert!(!stored.running);
+            assert_eq!(TEST_BACKFILL_PROGRESS_SAVES.with(std::cell::Cell::get), 2);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn fixture_error(kind: UpdateErrorKind, class: &str, message: &str) -> UpdateAttemptError {

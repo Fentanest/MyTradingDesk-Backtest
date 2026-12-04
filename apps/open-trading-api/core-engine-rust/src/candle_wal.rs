@@ -990,7 +990,7 @@ fn commit_new_after_recovery<'a>(
             Ok(())
         },
     );
-    if let Err(error) = result {
+    let commit = result.map_err(|error| {
         tracing::warn!(coordinate=%c, tx_id=%tx, committed,
             error_class=?error.downcast_ref::<crate::series_ledger_store::StoreError>().map(|e| e.kind),
             error=%bounded_error_chain(&error),
@@ -1002,19 +1002,77 @@ fn commit_new_after_recovery<'a>(
         } else {
             error
         };
-        return Err(error.context(format!(
-            "projection failed for {c}, tx {tx}, committed={committed}"
-        )));
-    }
+        error.context(format!("projection failed for {c}, tx {tx}, committed={committed}"))
+    })?;
     crate::candle_provenance::immutable(
         &directory(root).join(format!("{tx}.settled.json")),
         &serde_json::to_string(
             &serde_json::json!({"tx_id":tx,"coordinate":c,"rows_written":rows.len()}),
         )?,
     )?;
-    append(&wal, &Record::Applied { tx_id: tx })?;
+    append(&wal, &Record::Applied { tx_id: tx.clone() })?;
     permit.handle().set_projection_pending(&c, None);
+    if commit.metrics.new_coordinate {
+        // The transaction is already durable. Report cleanup failure without
+        // reporting a failed commit or reopening the coordinate's pending gate.
+        match crate::series_ledger_store::writer::cleanup_settled_publication(
+            root,
+            &c,
+            &tx,
+            permit,
+            Some(&commit),
+        ) {
+            Ok(true) => {}
+            status => tracing::warn!(coordinate=%c, tx_id=%tx, ?status, "settled publication cleanup incomplete"),
+        }
+    }
     Ok(rows.len())
+}
+
+pub(crate) fn publication_applied(
+    root: &str,
+    coordinate: &str,
+    tx: &str,
+    new_sha: &str,
+    view: &ReadView,
+) -> Result<bool> {
+    let startup::Decoded::Complete(state) =
+        startup::transaction(&wal_path(root, coordinate), view)?
+    else {
+        return Ok(false);
+    };
+    Ok(state.applied
+        && state.last_applied
+        && matches!(
+            state.prepare,
+            Some(Record::Prepare { tx_id, coordinate: c, new_sha: sha, .. })
+                if tx_id == tx && c == coordinate && sha == new_sha
+        ))
+}
+
+pub(crate) fn publication_not_prepared(
+    root: &str,
+    coordinate: &str,
+    tx: &str,
+    view: &ReadView,
+) -> Result<bool> {
+    let mut frames = match frames::Frames::open(&wal_path(root, coordinate), view) {
+        Ok(frames) => frames,
+        Err(error) if crate::candle_authority::is_not_found(&error) => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    while let Some(frame) = frames.next()? {
+        let id = match frame.record {
+            Record::Prepare { tx_id, .. }
+            | Record::Commit { tx_id }
+            | Record::Applied { tx_id }
+            | Record::Abort { tx_id } => tx_id,
+        };
+        if id == tx {
+            return Ok(false);
+        }
+    }
+    Ok(frames.complete)
 }
 
 fn ensure_new_wal_ready(permit: &NewWritePermit, root: &str, coordinate: &str) -> Result<()> {
