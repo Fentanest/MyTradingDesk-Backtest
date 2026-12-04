@@ -3,22 +3,32 @@
  * 진행 중인 검색도 키별로 한 번만 보내고 결과를 모든 사용처에 알린다. */
 import { useEffect, useState } from "react";
 import { getSymbolByCode } from "@/lib/api/symbols";
+import { indexName } from "@/lib/api/ingestion-display";
 
 const cache = new Map<string, string>(); // 빈 문자열 = 이름 없음
 const inflight = new Set<string>();
 const listeners = new Set<() => void>();
-export type SymbolRef = { market: unknown; code: string };
+export type SymbolRef = { market: unknown; code: string; asset?: unknown };
 const marketOf = (market: unknown): "kr" | "us" => String(market).toLowerCase().startsWith("us") ? "us" : "kr";
-const keyOf = (ref: SymbolRef) => `${marketOf(ref.market)}:${ref.code}`;
 
-export function useSymbolNames(refs: SymbolRef[]): (market: unknown, code: string) => string {
+export function symbolLookupKey({ market, code, asset }: SymbolRef): string | undefined {
+  // Incremental collection checkpoints use "equity" for either market.
+  if (asset !== undefined && asset !== "equity" && !String(asset).startsWith("equity_")) return undefined;
+  if (!code || code === "undefined") return undefined;
+  return `${marketOf(market)}:${code}`;
+}
+
+export function useSymbolNames(refs: SymbolRef[]): (market: unknown, code: string, asset?: unknown) => string {
   const [, bump] = useState(0);
   useEffect(() => {
     const listener = () => bump(n => n + 1);
     listeners.add(listener);
     return () => { listeners.delete(listener); };
   }, []);
-  const key = [...new Set(refs.filter(ref => ref.code && ref.code !== "undefined").map(keyOf))].filter(k => !cache.has(k)).sort().join(",");
+  const key = [...new Set(refs.map(symbolLookupKey))]
+    .filter(k => k !== undefined && !cache.has(k))
+    .sort()
+    .join(",");
   useEffect(() => {
     for (const k of key ? key.split(",") : []) {
       if (inflight.has(k)) continue;
@@ -29,5 +39,8 @@ export function useSymbolNames(refs: SymbolRef[]): (market: unknown, code: strin
         .then(name => { cache.set(k, name); inflight.delete(k); listeners.forEach(fn => fn()); });
     }
   }, [key]);
-  return (market, code) => cache.get(keyOf({ market, code })) ?? "";
+  return (market, code, asset) => {
+    const lookup = symbolLookupKey({ market, code, asset });
+    return lookup === undefined ? indexName(asset, code) : cache.get(lookup) ?? "";
+  };
 }

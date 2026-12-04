@@ -81,7 +81,9 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
     return () => controller.abort();
   }, [ready, load]);
 
-  const nameOf = useSymbolNames(page?.rows.map(row => ({ market: row.market, code: String(row.symbol) })) ?? []);
+  const nameOf = useSymbolNames(page?.rows.map(row => ({
+    market: row.market, code: String(row.symbol), asset: row.asset,
+  })) ?? []);
   const block = observations?.[owner];
   const counts = block?.status === "ok" ? block.value.issue_counts ?? null : null;
   const totalHeld = counts ? Object.values(counts).reduce((sum, n) => sum + n, 0) : null;
@@ -123,7 +125,7 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
         <thead><tr><th style={{ width: "20%" }}>종목</th><th style={{ width: "20%" }}>주기·구간</th><th style={{ width: "22%" }}>사유</th><th style={{ width: "16%" }}>시도</th><th style={{ width: "10%" }}>마지막 확인</th><th style={{ width: "12%" }}>상태</th></tr></thead>
         <tbody>{page?.rows.map(row => {
           return <tr key={String(row.row_id)}>
-            <td><b>{nameOf(row.market, String(row.symbol)) || "종목명 미확인"}</b><br /><small className="ds-muted">{`${String(row.symbol)} · `}{candleMarketLabel(String(row.venue))}</small></td>
+            <td><b>{nameOf(row.market, String(row.symbol), row.asset) || "종목명 미확인"}</b><br /><small className="ds-muted">{`${String(row.symbol)} · `}{candleMarketLabel(String(row.venue))}</small></td>
             <td>{candlePeriodLabel(String(row.timeframe))} · {bucketLabel(row.bucket_id)}<br /><small className="ds-muted">{campaignLabel(row.origin_campaign_id)}</small></td>
             <td>{coordinateFailureText(row)}</td>
             <td>{attemptsText(row.attempts, row.owner)}</td>

@@ -7,9 +7,11 @@ use crate::candle_store::minute_ncnt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    io::ErrorKind,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, LazyLock, Mutex},
+    time::SystemTime,
 };
 
 mod contracts;
@@ -24,11 +26,61 @@ pub(crate) use http::routes;
 pub(crate) mod tests;
 
 static LOCK: Mutex<()> = Mutex::new(());
+const SNAPSHOT_CACHE_CAPACITY: usize = 32;
+type SnapshotCache = HashMap<(String, Option<String>), Arc<Snapshot>>;
+static SNAPSHOT_CACHE: LazyLock<Mutex<SnapshotCache>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const CANONICAL_CACHE_CAPACITY: usize = 4096;
+type CanonicalCoordinate = (PathBuf, String);
+type CanonicalCache = HashMap<(CanonicalCoordinate, String), Arc<HashSet<String>>>;
+static CANONICAL_CACHE: LazyLock<Mutex<CanonicalCache>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+thread_local! {
+    static SNAPSHOT_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANONICAL_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANONICAL_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 pub(crate) const BATCH_LIMIT: usize = 20;
 pub(crate) const REFETCH_CONCURRENCY: usize = 1;
 pub(crate) const REFETCH_COOLDOWN_SECONDS: i64 = 60;
 const KIS_HASH: &str = "kis-raw-row-strings-v1";
 const JSON_HASH: &str = "provider-json-row-v1";
+
+#[derive(PartialEq, Eq)]
+enum FileStamp {
+    Missing,
+    Present {
+        len: u64,
+        modified: SystemTime,
+        #[cfg(unix)]
+        inode: (u64, u64),
+        #[cfg(unix)]
+        changed: (i64, i64),
+    },
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(error) => return Err(error),
+        };
+        Ok(Self::Present {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            inode: (metadata.dev(), metadata.ino()),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -361,10 +413,24 @@ fn validate_refetch_result(item: &Item, r: &Refetch) -> Result<()> {
     Ok(())
 }
 
+fn read_optional(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(body) => Ok(Some(body)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn load(root: &str) -> Result<Snapshot> {
-    let doc: Snapshot =
-        serde_json::from_slice(&std::fs::read(path(root)).context("badrow_state_unavailable")?)
-            .context("badrow_state_malformed")?;
+    let body = std::fs::read(path(root)).context("badrow_state_unavailable")?;
+    let migration = read_optional(&marker(root))?;
+    decode_snapshot(&body, migration.as_deref())
+}
+
+fn decode_snapshot(body: &[u8], migration: Option<&[u8]>) -> Result<Snapshot> {
+    #[cfg(test)]
+    SNAPSHOT_VALIDATIONS.with(|count| count.set(count.get() + 1));
+    let doc: Snapshot = serde_json::from_slice(body).context("badrow_state_malformed")?;
     ensure!(
         doc.schema_version == 2
             && doc.revision > 0
@@ -472,12 +538,41 @@ pub(crate) fn load(root: &str) -> Result<Snapshot> {
             "badrow_history_invalid"
         );
     }
-    if marker(root).exists() {
-        let m: SeedMigration = serde_json::from_slice(&std::fs::read(marker(root))?)?;
+    if let Some(migration) = migration {
+        let m: SeedMigration = serde_json::from_slice(migration)?;
         ensure!(m == doc.seed_migration, "badrow_migration_mismatch");
     }
     Ok(doc)
 }
+
+fn load_cached(root: &str) -> Result<Arc<Snapshot>> {
+    let body = std::fs::read(path(root)).context("badrow_state_unavailable")?;
+    let migration = read_optional(&marker(root))?;
+    let key = (
+        crate::candle_csv::sha(&body),
+        migration.as_deref().map(crate::candle_csv::sha),
+    );
+    let cached = SNAPSHOT_CACHE
+        .lock()
+        .map_err(|_| anyhow!("badrow_lock_unavailable"))?
+        .get(&key)
+        .cloned();
+    if let Some(doc) = cached {
+        return Ok(doc);
+    }
+
+    let doc = Arc::new(decode_snapshot(&body, migration.as_deref())?);
+    let mut cache = SNAPSHOT_CACHE
+        .lock()
+        .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
+    let retired = (cache.len() == SNAPSHOT_CACHE_CAPACITY && !cache.contains_key(&key))
+        .then(|| std::mem::take(&mut *cache));
+    cache.insert(key, Arc::clone(&doc));
+    drop(cache);
+    drop(retired);
+    Ok(doc)
+}
+
 fn save(root: &str, doc: &Snapshot) -> Result<()> {
     crate::backfill_util::write_atomic(&path(root), &serde_json::to_string(doc)?)
 }
@@ -1039,49 +1134,157 @@ fn coordinate_key(o: &Observation) -> (&str, &str, &str, &str) {
 
 fn canonical_rows(root: &str, o: &Observation) -> Result<Vec<crate::candle_csv::Row>> {
     validate_observation(o)?;
+    let rows = crate::candle_csv::read(&canonical_path(root, o))?;
+    validate_canonical_rows(&rows)?;
+    Ok(rows)
+}
+
+fn canonical_path(root: &str, o: &Observation) -> PathBuf {
     let venue = if o.market == "us" {
         "us"
     } else {
         o.venue.as_str()
     };
-    let rows = crate::candle_csv::read(
-        &Path::new(root)
-            .join("candle-store")
-            .join(venue)
-            .join(&o.period)
-            .join(format!("{}.csv", o.symbol)),
-    )?;
+    Path::new(root)
+        .join("candle-store")
+        .join(venue)
+        .join(&o.period)
+        .join(format!("{}.csv", o.symbol))
+}
+
+fn validate_canonical_rows(rows: &[crate::candle_csv::Row]) -> Result<()> {
     ensure!(
         crate::candle_integrity::violations(&rows.iter().map(|r| r.candle).collect::<Vec<_>>())
             .is_empty(),
         "canonical_integrity_unavailable"
     );
-    Ok(rows)
+    Ok(())
 }
+
+fn canonical_timeframe(period: &str) -> Result<Option<crate::candle_expectations::Timeframe>> {
+    if minute_ncnt(period).is_some() {
+        Ok(None)
+    } else {
+        crate::candle_expectations::Timeframe::parse(period).map(Some)
+    }
+}
+
+fn canonical_bucket(
+    timestamp: i64,
+    timeframe: Option<crate::candle_expectations::Timeframe>,
+) -> Result<String> {
+    match timeframe {
+        None => Ok(timestamp.to_string()),
+        Some(timeframe) => {
+            let date = DateTime::from_timestamp(timestamp, 0)
+                .context("canonical_date_invalid")?
+                .date_naive();
+            Ok(timeframe.label(date))
+        }
+    }
+}
+
+// Ingestion makes its decision against the rows it just read.
 fn represented(o: &Observation, rows: &[crate::candle_csv::Row]) -> Result<Option<bool>> {
     let Some(wanted) = bucket(o)? else {
         return Ok(None);
     };
-    for r in rows {
-        let b = if minute_ncnt(&o.period).is_some() {
-            r.candle.ts.to_string()
-        } else {
-            crate::candle_expectations::Timeframe::parse(&o.period)?.label(
-                DateTime::from_timestamp(r.candle.ts, 0)
-                    .context("canonical_date_invalid")?
-                    .date_naive(),
-            )
-        };
-        if b == wanted {
+    let timeframe = canonical_timeframe(&o.period)?;
+    for row in rows {
+        if canonical_bucket(row.candle.ts, timeframe)? == wanted {
             return Ok(Some(true));
         }
     }
     Ok(Some(false))
 }
+
+#[derive(Default)]
+struct CanonicalLookup(HashMap<CanonicalCoordinate, Arc<HashSet<String>>>);
+
+impl CanonicalLookup {
+    fn present(&mut self, root: &str, o: &Observation) -> Result<Option<bool>> {
+        // List, summary and detail only pass observations validated by load.
+        let Some(wanted) = bucket(o)? else {
+            return Ok(None);
+        };
+        let coordinate = (canonical_path(root, o), o.period.clone());
+        let buckets = match self.0.entry(coordinate) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let buckets = canonical_buckets(entry.key())?;
+                entry.insert(buckets)
+            }
+        };
+        Ok(Some(buckets.contains(&wanted)))
+    }
+}
+
+fn canonical_buckets(coordinate: &CanonicalCoordinate) -> Result<Arc<HashSet<String>>> {
+    let (path, period) = coordinate;
+    // The stamp only checks for replacement during the read/WAL check. It
+    // cannot establish content identity for a subsequent request.
+    let stamp = FileStamp::read(path)?;
+    let Some(body) = read_optional(path).context("canonical_integrity_unavailable")? else {
+        check_canonical_readable(path, None, &stamp)?;
+        return Ok(Arc::default());
+    };
+    #[cfg(test)]
+    CANONICAL_HASHES.with(|count| count.set(count.get() + 1));
+    let actual_csv_sha = crate::candle_csv::sha(&body);
+    let key = (coordinate.clone(), actual_csv_sha.clone());
+    let cached = CANONICAL_CACHE
+        .lock()
+        .map_err(|_| anyhow!("badrow_lock_unavailable"))?
+        .get(&key)
+        .cloned();
+    if let Some(buckets) = cached {
+        check_canonical_readable(path, Some(actual_csv_sha), &stamp)?;
+        return Ok(buckets);
+    }
+
+    #[cfg(test)]
+    CANONICAL_VALIDATIONS.with(|count| count.set(count.get() + 1));
+    let rows = std::str::from_utf8(&body)
+        .context("canonical_integrity_unavailable")?
+        .lines()
+        .map(crate::candle_csv::Row::parse)
+        .collect::<Result<Vec<_>>>()
+        .context("canonical_integrity_unavailable")?;
+    validate_canonical_rows(&rows)?;
+    let timeframe = canonical_timeframe(period)?;
+    let buckets = Arc::new(
+        rows.iter()
+            .map(|r| canonical_bucket(r.candle.ts, timeframe))
+            .collect::<Result<HashSet<_>>>()?,
+    );
+
+    check_canonical_readable(path, Some(actual_csv_sha), &stamp)?;
+    let mut cache = CANONICAL_CACHE
+        .lock()
+        .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
+    let retired = (cache.len() == CANONICAL_CACHE_CAPACITY && !cache.contains_key(&key))
+        .then(|| std::mem::take(&mut *cache));
+    cache.insert(key, Arc::clone(&buckets));
+    drop(cache);
+    drop(retired);
+    Ok(buckets)
+}
+
+fn check_canonical_readable(path: &Path, sha: Option<String>, stamp: &FileStamp) -> Result<()> {
+    crate::candle_wal::check_readable_with_csv_sha(path, |_| Ok(sha))
+        .context("recovery_conflict: isolated CSV")?;
+    ensure!(FileStamp::read(path)? == *stamp, "canonical_file_changed");
+    Ok(())
+}
+
 pub(crate) fn public_item(root: &str, item: &Item) -> Result<Value> {
+    public_item_with_lookup(root, item, &mut CanonicalLookup::default())
+}
+
+fn public_item_with_lookup(root: &str, item: &Item, lookup: &mut CanonicalLookup) -> Result<Value> {
     let o = &item.observation;
     Ok(
-        json!({"id":item.id,"revision":item.revision,"observation_revision":item.observation_revision,"market":o.market,"venue":o.venue,"session":o.session,"symbol":o.symbol,"period":o.period,"provider":o.provider,"tr_id":o.tr_id,"price_basis":o.price_basis,"date":o.date,"timestamp":o.timestamp,"bucket":bucket(o)?,"status":item.status,"violation_kinds":o.violation_kinds,"problem_fields":o.problem_fields,"parsed_ohlcv":o.parsed_ohlcv,"raw_row_sha256":o.raw_row_sha256,"current_raw_row_sha256s":current_hashes(item),"conflict_count":item.conflicting_observations.len(),"first_detected_at":item.first_detected_at,"last_seen_at":item.last_seen_at,"last_checked_at":item.last_checked_at,"next_check_at":item.next_check_at,"canonical_present":represented(o,&canonical_rows(root,o)?)?,"refetch":item.refetch,"refetch_is_current":item.refetch.as_ref().is_some_and(|r|r.observation_revision==item.observation_revision),"correction":item.correction,"resolution":item.resolution}),
+        json!({"id":item.id,"revision":item.revision,"observation_revision":item.observation_revision,"market":o.market,"venue":o.venue,"session":o.session,"symbol":o.symbol,"period":o.period,"provider":o.provider,"tr_id":o.tr_id,"price_basis":o.price_basis,"date":o.date,"timestamp":o.timestamp,"bucket":bucket(o)?,"status":item.status,"violation_kinds":o.violation_kinds,"problem_fields":o.problem_fields,"parsed_ohlcv":o.parsed_ohlcv,"raw_row_sha256":o.raw_row_sha256,"current_raw_row_sha256s":current_hashes(item),"conflict_count":item.conflicting_observations.len(),"first_detected_at":item.first_detected_at,"last_seen_at":item.last_seen_at,"last_checked_at":item.last_checked_at,"next_check_at":item.next_check_at,"canonical_present":lookup.present(root,o)?,"refetch":item.refetch,"refetch_is_current":item.refetch.as_ref().is_some_and(|r|r.observation_revision==item.observation_revision),"correction":item.correction,"resolution":item.resolution}),
     )
 }
 
@@ -1165,13 +1368,14 @@ pub(crate) fn list(root: &str, f: &Filter) -> Result<Value> {
     validate_filter(f)?;
     let size = f.page_size.unwrap_or(50);
     let page = f.page.unwrap_or(1);
-    let doc = load(root)?;
+    let doc = load_cached(root)?;
     let items: Vec<_> = doc.items.values().filter(|i| matches(i, f)).collect();
+    let mut lookup = CanonicalLookup::default();
     let view = items
         .iter()
         .skip((page - 1) * size)
         .take(size)
-        .map(|i| public_item(root, i))
+        .map(|i| public_item_with_lookup(root, i, &mut lookup))
         .collect::<Result<Vec<_>>>()?;
     Ok(
         json!({"schema_version":2,"revision":doc.revision,"approval_revision":doc.approval_revision,"total":items.len(),"page":page,"page_size":size,"items":view}),
@@ -1179,13 +1383,14 @@ pub(crate) fn list(root: &str, f: &Filter) -> Result<Value> {
 }
 pub(crate) fn summary(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
     validate_filter(f)?;
-    let doc = load(root)?;
+    let doc = load_cached(root)?;
     let (mut unhandled, mut approved, mut resolved, mut old, mut ug, mut ag, mut unknown) =
         (0, 0, 0, 0, 0, 0, 0);
     let mut unhandled_keys = BTreeSet::new();
     let mut approved_keys = BTreeSet::new();
+    let mut lookup = CanonicalLookup::default();
     for i in doc.items.values().filter(|i| matches(i, f)) {
-        let present = represented(&i.observation, &canonical_rows(root, &i.observation)?)?;
+        let present = lookup.present(root, &i.observation)?;
         match i.status {
             Status::DetectedUnhandled => {
                 unhandled += 1;

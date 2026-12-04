@@ -464,6 +464,189 @@ fn observed(f: &Fixture, date: &str, period: &str) -> Observation {
 }
 
 #[test]
+fn read_cache_reuses_validated_snapshot_and_buckets_until_files_change() {
+    let f = Fixture::new();
+    let a = observed(&f, "2026-10-20", "D");
+    let b = observed(&f, "2026-10-21", "D");
+    let mut c = observed(&f, "2026-10-22", "D");
+    c.symbol = "000660".into();
+    let a_id = record(&f.root, a.clone(), f.now).unwrap().id;
+    let b_id = record(&f.root, b.clone(), f.now).unwrap().id;
+    record(&f.root, c.clone(), f.now).unwrap();
+
+    let first_file = canonical_path(&f.root, &a);
+    let second_file = canonical_path(&f.root, &c);
+    let first_row = format!("{},10,11,9,10,1\n", a.timestamp.unwrap());
+    let second_row = format!("{},10,11,9,10,1\n", b.timestamp.unwrap());
+    crate::backfill_util::write_atomic(&first_file, &first_row).unwrap();
+    crate::backfill_util::write_atomic(
+        &second_file, &format!("{},10,11,9,10,1\n", c.timestamp.unwrap()),
+    ).unwrap();
+    let filter = Filter {
+        date_from: a.date.clone(),
+        date_to: c.date.clone(),
+        ..Default::default()
+    };
+    let first_coordinate = Filter { symbol: Some(a.symbol.clone()), ..Default::default() };
+
+    SNAPSHOT_VALIDATIONS.with(|count| count.set(0));
+    CANONICAL_HASHES.with(|count| count.set(0));
+    CANONICAL_VALIDATIONS.with(|count| count.set(0));
+    let first = summary(&f.root, &first_coordinate, f.now).unwrap();
+    assert_eq!(first["unhandled_gap_count"], 1);
+    CANONICAL_HASHES.with(|count| assert_eq!(count.replace(0), 1));
+    CANONICAL_VALIDATIONS.with(|count| assert_eq!(count.replace(0), 1));
+    SNAPSHOT_VALIDATIONS.with(|count| assert_eq!(count.replace(0), 1));
+
+    assert_eq!(summary(&f.root, &first_coordinate, f.now).unwrap(), first);
+    CANONICAL_HASHES.with(|count| assert_eq!(count.replace(0), 1));
+    CANONICAL_VALIDATIONS.with(|count| assert_eq!(count.get(), 0));
+    SNAPSHOT_VALIDATIONS.with(|count| assert_eq!(count.get(), 0));
+
+    let cold_summary = summary(&f.root, &filter, f.now).unwrap();
+    CANONICAL_HASHES.with(|count| assert_eq!(count.replace(0), 2));
+    CANONICAL_VALIDATIONS.with(|count| assert_eq!(count.replace(0), 1));
+    CANONICAL_CACHE.lock().unwrap().retain(|((file, _), _), _| {
+        file != &first_file && file != &second_file
+    });
+    let cold_list = list(&f.root, &filter).unwrap();
+    CANONICAL_HASHES.with(|count| assert_eq!(count.replace(0), 2));
+    CANONICAL_VALIDATIONS.with(|count| assert_eq!(count.replace(0), 2));
+    assert_eq!(cold_summary["unhandled_count"], 3);
+    assert_eq!(cold_summary["unhandled_gap_count"], 1);
+    assert_eq!(cold_list["total"], 3);
+    let present = |list: &Value, id: &str| {
+        list["items"].as_array().unwrap().iter()
+            .find(|row| row["id"] == id).unwrap()["canonical_present"].clone()
+    };
+    assert_eq!(present(&cold_list, &a_id), true);
+    assert_eq!(present(&cold_list, &b_id), false);
+    assert_eq!(summary(&f.root, &filter, f.now).unwrap(), cold_summary);
+    CANONICAL_HASHES.with(|count| assert_eq!(count.replace(0), 2));
+    assert_eq!(list(&f.root, &filter).unwrap(), cold_list);
+    CANONICAL_HASHES.with(|count| assert_eq!(count.replace(0), 2));
+    CANONICAL_VALIDATIONS.with(|count| assert_eq!(count.get(), 0));
+    SNAPSHOT_VALIDATIONS.with(|count| assert_eq!(count.get(), 0));
+
+    // An append must validate the new image. Recreating a previously validated
+    // image can reuse its buckets after hashing it and checking recovery again.
+    use std::io::Write;
+    std::fs::OpenOptions::new().append(true).open(&first_file).unwrap()
+        .write_all(second_row.as_bytes()).unwrap();
+    assert_eq!(summary(&f.root, &filter, f.now).unwrap()["unhandled_gap_count"], 0);
+    assert_eq!(present(&list(&f.root, &filter).unwrap(), &b_id), true);
+    CANONICAL_VALIDATIONS.with(|count| assert_eq!(count.replace(0), 1));
+    std::fs::remove_file(&first_file).unwrap();
+    assert_eq!(summary(&f.root, &filter, f.now).unwrap()["unhandled_gap_count"], 2);
+    crate::backfill_util::write_atomic(&first_file, &first_row).unwrap();
+    assert_eq!(present(&list(&f.root, &filter).unwrap(), &a_id), true);
+    CANONICAL_VALIDATIONS.with(|count| assert_eq!(count.get(), 0));
+
+    let d = observed(&f, "2026-10-22", "D");
+    record(&f.root, d, f.now).unwrap();
+    SNAPSHOT_VALIDATIONS.with(|count| count.set(0));
+    let updated = summary(&f.root, &filter, f.now).unwrap();
+    assert_eq!(updated["revision"], cold_summary["revision"].as_u64().unwrap() + 1);
+    assert_eq!(updated["unhandled_count"], 4);
+    assert_eq!(updated["unhandled_gap_count"], 2);
+    assert_eq!(list(&f.root, &filter).unwrap()["revision"], updated["revision"]);
+    SNAPSHOT_VALIDATIONS.with(|count| assert_eq!(count.replace(0), 1));
+
+    let migration_path = marker(&f.root);
+    let original = std::fs::read(&migration_path).unwrap();
+    let mut migration: SeedMigration = serde_json::from_slice(&original).unwrap();
+    migration.version += 1;
+    std::fs::write(&migration_path, serde_json::to_vec(&migration).unwrap()).unwrap();
+    assert_eq!(
+        summary(&f.root, &filter, f.now).unwrap_err().to_string(),
+        "badrow_migration_mismatch"
+    );
+    SNAPSHOT_VALIDATIONS.with(|count| assert_eq!(count.get(), 1));
+    std::fs::write(&migration_path, original).unwrap();
+
+    // Valid CSV shape and row hashes are insufficient when OHLC is invalid.
+    let corrupt = format!("{},0,11,9,10,1\n", a.timestamp.unwrap());
+    crate::backfill_util::write_atomic(&first_file, &corrupt).unwrap();
+    assert_eq!(
+        summary(&f.root, &filter, f.now).unwrap_err().to_string(),
+        "canonical_integrity_unavailable"
+    );
+    assert_eq!(
+        list(&f.root, &filter).unwrap_err().to_string(),
+        "canonical_integrity_unavailable"
+    );
+    let mut unknown = a;
+    unknown.date = None;
+    unknown.timestamp = None;
+    CANONICAL_HASHES.with(|reads| reads.set(0));
+    assert_eq!(CanonicalLookup::default().present(&f.root, &unknown).unwrap(), None);
+    CANONICAL_HASHES.with(|reads| assert_eq!(reads.get(), 0));
+
+    let mut doc = load(&f.root).unwrap();
+    doc.items.get_mut(&a_id).unwrap().observation.raw_row["stck_bsop_date"] = json!("tampered");
+    save(&f.root, &doc).unwrap();
+    assert_eq!(summary(&f.root, &filter, f.now).unwrap_err().to_string(), "row_hash_mismatch");
+    std::fs::remove_file(path(&f.root)).unwrap();
+    assert_eq!(list(&f.root, &filter).unwrap_err().to_string(), "badrow_state_unavailable");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn summary_rejects_mapped_csv_damage_with_unchanged_file_stamp() {
+    let f = Fixture::new();
+    let o = observed(&f, "2026-10-20", "D");
+    record(&f.root, o.clone(), f.now).unwrap();
+    let path = canonical_path(&f.root, &o);
+    let timestamp = o.timestamp.unwrap().to_string();
+    let row = format!("{timestamp},10,11,9,10,1\n");
+    crate::backfill_util::write_atomic(&path, &row).unwrap();
+    let filter = Filter { symbol: Some(o.symbol), ..Default::default() };
+
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let mapping = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(), row.len(), libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED, file.as_raw_fd(), 0,
+        )
+    };
+    assert_ne!(mapping, libc::MAP_FAILED);
+    // The first store faults in and dirties the page while keeping OHLC valid.
+    let open = unsafe { mapping.cast::<u8>().add(timestamp.len() + 1) };
+    unsafe { open.add(1).write_volatile(b'1') };
+    assert_eq!(summary(&f.root, &filter, f.now).unwrap()["unhandled_gap_count"], 0);
+    let before = FileStamp::read(&path).unwrap();
+    // The next store changes 11 to 01 without faulting the already dirty page.
+    unsafe { open.write_volatile(b'0') };
+    assert_eq!(unsafe { libc::munmap(mapping, row.len()) }, 0);
+    assert!(before == FileStamp::read(&path).unwrap());
+    assert_eq!(
+        summary(&f.root, &filter, f.now).unwrap_err().to_string(),
+        "canonical_integrity_unavailable"
+    );
+}
+
+#[test]
+fn warm_canonical_cache_still_rejects_damaged_wal() {
+    let f = Fixture::new();
+    let _owner = crate::series_ledger_store::test_owner(Path::new(&f.root));
+    let o = observed(&f, "2026-10-20", "D");
+    let file = canonical_path(&f.root, &o);
+    let row = format!("{},10,11,9,10,1\n", o.timestamp.unwrap());
+    crate::backfill_util::write_atomic(&file, &row).unwrap();
+    assert_eq!(CanonicalLookup::default().present(&f.root, &o).unwrap(), Some(true));
+    let coordinate = crate::candle_wal::coordinate(&f.root, &file).unwrap();
+    let wal = crate::candle_wal::wal_path(&f.root, &coordinate);
+    crate::backfill_util::write_atomic(&wal, "damaged transaction").unwrap();
+    CANONICAL_HASHES.with(|count| count.set(0));
+    CANONICAL_VALIDATIONS.with(|count| count.set(0));
+    let error = CanonicalLookup::default().present(&f.root, &o).unwrap_err();
+    assert!(error.to_string().contains("recovery_conflict"));
+    CANONICAL_HASHES.with(|count| assert_eq!(count.get(), 1));
+    CANONICAL_VALIDATIONS.with(|count| assert_eq!(count.get(), 0));
+}
+
+#[test]
 fn reviewer_b1_distinct_provider_labels_remain_current_items() {
     let f = Fixture::new();
     // Newest first, then an older label of the same cross-year ISO week.
