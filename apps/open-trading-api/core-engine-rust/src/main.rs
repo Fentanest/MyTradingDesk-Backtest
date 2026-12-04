@@ -114,6 +114,8 @@ mod session_evaluation;
 mod state;
 mod store_routes;
 #[cfg(test)]
+mod test_latency;
+#[cfg(test)]
 mod test_temp;
 #[cfg(test)]
 mod test_update_gate;
