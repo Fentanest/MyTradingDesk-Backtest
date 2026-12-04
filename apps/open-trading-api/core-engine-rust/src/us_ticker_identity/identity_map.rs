@@ -1,0 +1,469 @@
+//! v1 identity-map snapshot. Initialization is explicit; ordinary reads and
+//! mutations fail closed if the map is missing, unreadable or invalid.
+
+use super::security_key::{digits, valid_exchange, UsSecurityKey};
+use super::{registry, storage, Rule, Status};
+use crate::us_candle_store::normalize_symbol;
+use anyhow::{ensure, Context, Result};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AttributionGrade {
+    FinalProven,
+    ProvisionalUnverified,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ValidityBasis {
+    RegistryOverride,
+    SecFilingProven,
+    SameCompanyVerified,
+    FallbackUncontested,
+    SecListedUncontested,
+}
+
+impl ValidityBasis {
+    fn grade(self) -> AttributionGrade {
+        use AttributionGrade::*;
+        match self {
+            Self::RegistryOverride | Self::SecFilingProven | Self::SameCompanyVerified => {
+                FinalProven
+            }
+            Self::FallbackUncontested | Self::SecListedUncontested => ProvisionalUnverified,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConflictState {
+    None,
+    PendingBoundaryVerification,
+    OverlappingAliasConflict,
+    SameCikSecurityAmbiguous,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FilingForm {
+    #[serde(rename = "8-K")]
+    EightK,
+    #[serde(rename = "25")]
+    TwentyFive,
+    #[serde(rename = "CERT")]
+    Cert,
+    #[serde(rename = "S-4")]
+    SFour,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "basis", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum AliasEvidence {
+    SecFilingProven { form: FilingForm, url: String },
+    RegistryOverride { reference: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProvenAlias {
+    pub symbol: String,
+    pub exchange: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub valid_from: Option<NaiveDate>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub valid_to: Option<NaiveDate>,
+    pub evidence: AliasEvidence,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IdentityRecord {
+    security_key: UsSecurityKey,
+    pub symbol: String,
+    pub exchange: String,
+    pub cik: Option<String>,
+    pub series_id: Option<String>,
+    pub class_id: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub valid_from: Option<NaiveDate>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub valid_to: Option<NaiveDate>,
+    pub validity_basis: ValidityBasis,
+    pub grade: AttributionGrade,
+    pub conflict_state: ConflictState,
+    pub observed_exchange: Option<String>,
+    pub first_observed_at: Option<DateTime<Utc>>,
+    pub last_observed_at: Option<DateTime<Utc>>,
+    pub quarantine_from: Option<NaiveDate>,
+    pub quarantine_to: Option<NaiveDate>,
+    pub rules: Vec<Rule>,
+    registry_status: Option<Status>,
+    pub evidence_urls: Vec<String>,
+    aliases: Vec<ProvenAlias>,
+}
+
+impl IdentityRecord {
+    pub fn new(
+        symbol: &str,
+        exchange: &str,
+        cik: Option<&str>,
+        series: Option<&str>,
+        class: Option<&str>,
+        generation: u16,
+    ) -> Result<Self> {
+        let validity_basis = if cik.is_some() {
+            ValidityBasis::SecListedUncontested
+        } else {
+            ValidityBasis::FallbackUncontested
+        };
+        Ok(Self {
+            security_key: UsSecurityKey::issue(symbol, exchange, cik, series, class, generation)?,
+            symbol: symbol.into(),
+            exchange: exchange.into(),
+            cik: cik.map(str::to_owned),
+            series_id: series.map(str::to_owned),
+            class_id: class.map(str::to_owned),
+            valid_from: None,
+            valid_to: None,
+            validity_basis,
+            grade: validity_basis.grade(),
+            conflict_state: ConflictState::None,
+            observed_exchange: None,
+            first_observed_at: None,
+            last_observed_at: None,
+            quarantine_from: None,
+            quarantine_to: None,
+            rules: Vec::new(),
+            registry_status: None,
+            evidence_urls: Vec::new(),
+            aliases: Vec::new(),
+        })
+    }
+
+    pub fn security_key(&self) -> &UsSecurityKey {
+        &self.security_key
+    }
+
+    pub fn registry_status(&self) -> Option<&Status> {
+        self.registry_status.as_ref()
+    }
+
+    pub fn aliases(&self) -> &[ProvenAlias] {
+        &self.aliases
+    }
+
+    fn validate(&self) -> Result<()> {
+        validate_symbol_exchange(&self.symbol, &self.exchange)?;
+        ensure!(
+            self.observed_exchange.as_deref().is_none_or(valid_exchange),
+            "invalid observed exchange"
+        );
+        ensure!(
+            ordered(self.valid_from, self.valid_to),
+            "reversed validity range"
+        );
+        ensure!(
+            self.grade == self.validity_basis.grade(),
+            "grade does not match validity evidence"
+        );
+        ensure!(
+            (self.valid_from.is_none() && self.valid_to.is_none())
+                || matches!(
+                    self.validity_basis,
+                    ValidityBasis::RegistryOverride | ValidityBasis::SecFilingProven
+                ),
+            "lifecycle boundaries require registry or filing evidence"
+        );
+        ensure!(
+            self.grade != AttributionGrade::FinalProven || !self.evidence_urls.is_empty(),
+            "final attribution requires evidence"
+        );
+        ensure!(
+            self.evidence_urls.iter().all(|url| valid_evidence_url(url)),
+            "invalid evidence URL"
+        );
+        ensure!(
+            ordered(self.first_observed_at, self.last_observed_at),
+            "reversed observation range"
+        );
+        ensure!(
+            ordered(self.quarantine_from, self.quarantine_to),
+            "reversed quarantine range"
+        );
+        ensure!(
+            self.cik
+                .as_deref()
+                .is_none_or(|id| digits(id, 10) && id != "0000000000")
+                && self
+                    .series_id
+                    .as_deref()
+                    .is_none_or(|id| self.cik.is_some()
+                        && id.strip_prefix('S').is_some_and(|n| digits(n, 9)))
+                && self
+                    .class_id
+                    .as_deref()
+                    .is_none_or(|id| self.series_id.is_some()
+                        && id.strip_prefix('C').is_some_and(|n| digits(n, 9))),
+            "invalid SEC identity metadata"
+        );
+        for alias in &self.aliases {
+            validate_symbol_exchange(&alias.symbol, &alias.exchange)?;
+            ensure!(
+                ordered(alias.valid_from, alias.valid_to),
+                "reversed alias range"
+            );
+            ensure!(
+                match &alias.evidence {
+                    AliasEvidence::SecFilingProven { url, .. } => valid_evidence_url(url),
+                    AliasEvidence::RegistryOverride { reference } => !reference.trim().is_empty(),
+                },
+                "alias continuity requires filing or registry evidence"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn ordered<T: Ord>(from: Option<T>, to: Option<T>) -> bool {
+    from.zip(to).is_none_or(|(from, to)| from <= to)
+}
+
+fn valid_evidence_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
+}
+
+fn validate_symbol_exchange(symbol: &str, exchange: &str) -> Result<()> {
+    ensure!(
+        normalize_symbol(symbol).as_deref() == Some(symbol) && valid_exchange(exchange),
+        "invalid identity symbol or exchange"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IdentityMap {
+    schema_version: u32,
+    revision: u64,
+    registry_revision: String,
+    records: Vec<IdentityRecord>,
+}
+
+type AliasClaim = (Option<NaiveDate>, Option<NaiveDate>, ConflictState, usize);
+
+impl IdentityMap {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn records(&self) -> &[IdentityRecord] {
+        &self.records
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema_version == 1
+                && self.revision > 0
+                && !self.registry_revision.is_empty()
+                && !self.records.is_empty(),
+            "invalid identity map header"
+        );
+        let mut used_keys = HashSet::new();
+        let mut claims: HashMap<(&str, &str), Vec<AliasClaim>> = HashMap::new();
+        for (index, record) in self.records.iter().enumerate() {
+            record.validate()?;
+            ensure!(
+                used_keys.insert(&record.security_key),
+                "duplicate US security key"
+            );
+            let primary = (
+                record.symbol.as_str(),
+                record.exchange.as_str(),
+                record.valid_from,
+                record.valid_to,
+            );
+            let extras = record.aliases.iter().map(|alias| {
+                (
+                    alias.symbol.as_str(),
+                    alias.exchange.as_str(),
+                    alias.valid_from,
+                    alias.valid_to,
+                )
+            });
+            for (symbol, exchange, from, to) in std::iter::once(primary).chain(extras) {
+                let claims = claims.entry((symbol, exchange)).or_default();
+                for &(other_from, other_to, other_state, other_index) in claims.iter() {
+                    if ordered(from, other_to) && ordered(other_from, to) {
+                        ensure!(
+                            index != other_index
+                                && record.conflict_state == ConflictState::OverlappingAliasConflict
+                                && other_state == ConflictState::OverlappingAliasConflict,
+                            "overlapping US ticker aliases"
+                        );
+                    }
+                }
+                claims.push((from, to, record.conflict_state, index));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_mut(&mut self, key: &UsSecurityKey) -> Result<&mut IdentityRecord> {
+        self.records
+            .iter_mut()
+            .find(|record| &record.security_key == key)
+            .context("US security key is not registered")
+    }
+
+    fn seeded() -> Result<Self> {
+        let source = registry();
+        let mut records = Vec::with_capacity(source.entries.len());
+        for entry in &source.entries {
+            let exchange = entry
+                .exchange
+                .as_deref()
+                .context("seed exchange unavailable")?;
+            let mut record = IdentityRecord::new(
+                &entry.symbol,
+                exchange,
+                entry.cik.as_deref(),
+                entry.series_id.as_deref(),
+                None,
+                1,
+            )?;
+            record.validity_basis = match entry.status {
+                Status::ReuseConfirmed | Status::SameCompanySyntheticRows => {
+                    ValidityBasis::RegistryOverride
+                }
+                Status::SameCompanyVerified => ValidityBasis::SameCompanyVerified,
+                Status::IdentityUnverified => {
+                    anyhow::bail!("unverified entry in confirmed registry seed")
+                }
+            };
+            record.grade = record.validity_basis.grade();
+            record.valid_from = entry.valid_from;
+            // TR-1 has no valid_to column. quarantine_to belongs to the
+            // exclusion rule or prior security, not this lifecycle.
+            record.quarantine_from = entry.quarantine_from;
+            record.quarantine_to = entry.quarantine_to;
+            record.rules = entry.rules.clone();
+            record.registry_status = Some(entry.status.clone());
+            record.evidence_urls = entry.evidence_urls.clone();
+            records.push(record);
+        }
+        Ok(Self {
+            schema_version: 1,
+            revision: 1,
+            registry_revision: source.revision.clone(),
+            records,
+        })
+    }
+}
+
+pub(crate) struct IdentityMapStore {
+    path: PathBuf,
+}
+
+impl IdentityMapStore {
+    /// directory is the identity-store directory chosen by the caller.
+    pub fn new(directory: &Path) -> Self {
+        Self {
+            path: directory.join("identity-map.json"),
+        }
+    }
+
+    pub fn load(&self) -> Result<IdentityMap> {
+        (|| -> Result<IdentityMap> {
+            let map: IdentityMap = serde_json::from_slice(&fs::read(&self.path)?)?;
+            map.validate()?;
+            Ok(map)
+        })()
+        .context("us_identity_map_unavailable")
+    }
+
+    pub fn initialize_from_registry(&self) -> Result<IdentityMap> {
+        let _lock = self.lock()?;
+        match fs::symlink_metadata(&self.path) {
+            Ok(_) => return self.load(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("us_identity_map_unavailable"),
+        }
+        let map = IdentityMap::seeded()?;
+        self.publish(&map)?;
+        Ok(map)
+    }
+
+    pub fn register(&self, record: IdentityRecord) -> Result<u64> {
+        self.commit(|map| {
+            map.records.push(record);
+            Ok(())
+        })
+    }
+
+    // Alias edits go through merge_alias so updates cannot transfer an alias
+    // or turn an SEC listing observation into evidence of continuity.
+    pub fn update(
+        &self,
+        key: &UsSecurityKey,
+        edit: impl FnOnce(&mut IdentityRecord) -> Result<()>,
+    ) -> Result<u64> {
+        self.commit(|map| {
+            let record = map.record_mut(key)?;
+            let primary = (record.symbol.clone(), record.exchange.clone());
+            let aliases = record.aliases.clone();
+            let registry_status = record.registry_status.clone();
+            edit(record)?;
+            ensure!(record.security_key == *key, "US security key is immutable");
+            ensure!(
+                (record.symbol.as_str(), record.exchange.as_str())
+                    == (primary.0.as_str(), primary.1.as_str())
+                    && record.aliases == aliases,
+                "US ticker aliases require an evidence-backed merge"
+            );
+            ensure!(
+                record.registry_status == registry_status,
+                "registry seed status is immutable"
+            );
+            Ok(())
+        })
+    }
+
+    pub fn merge_alias(&self, key: &UsSecurityKey, alias: ProvenAlias) -> Result<u64> {
+        self.commit(|map| {
+            map.record_mut(key)?.aliases.push(alias);
+            Ok(())
+        })
+    }
+
+    fn lock(&self) -> Result<fs::File> {
+        storage::lock_exclusive(&self.path.with_file_name(".identity-map.lock"), None)
+            .context("us_identity_map_unavailable")
+    }
+
+    fn publish(&self, map: &IdentityMap) -> Result<()> {
+        map.validate()?;
+        storage::publish(&self.path, &serde_json::to_vec(map)?, None)
+    }
+
+    fn commit(&self, edit: impl FnOnce(&mut IdentityMap) -> Result<()>) -> Result<u64> {
+        let _lock = self.lock()?;
+        let mut map = self.load()?;
+        edit(&mut map)?;
+        map.revision = map
+            .revision
+            .checked_add(1)
+            .context("identity map revision overflow")?;
+        self.publish(&map)?;
+        Ok(map.revision)
+    }
+}
+
+#[cfg(test)]
+#[path = "identity_map/tests.rs"]
+mod tests;
