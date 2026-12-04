@@ -6,7 +6,7 @@ import { ApiError, apiGet } from "./client";
 export const OBSERVATION_OWNERS = ["ectl", "kr_incremental", "us_incremental", "us_period_incremental"] as const;
 export type ObservationOwner = typeof OBSERVATION_OWNERS[number];
 export type ObservationFailure = "unsupported_version" | "unsupported" | "protocol_error" | "unavailable";
-export const OBSERVATION_ISSUE_KINDS = ["ls_period_unconfirmed", "kis_scale_mismatch", "basis_other", "generation_busy", "ls_missing_outblock", "target_unproven", "integrity_rejected", "kis_page_cap", "provider_transient", "supply_unavailable", "fallback_unsupported", "retry_exhausted", "other"] as const;
+export const OBSERVATION_ISSUE_KINDS = ["ls_period_unconfirmed", "kis_scale_mismatch", "basis_other", "generation_busy", "ls_missing_outblock", "target_unproven", "integrity_rejected", "kis_page_cap", "provider_transient", "supply_unavailable", "fallback_unsupported", "retry_exhausted", "provider_empty", "nonpositive_price", "provider_response_invalid", "recovery_conflict", "other"] as const;
 export type ObservationIssueKind = typeof OBSERVATION_ISSUE_KINDS[number];
 export type ObservationIssueCounts = Record<string, number>;
 export type ObservationBlock = {
@@ -146,16 +146,33 @@ export function campaignHealth(block: DecodedBlock, servedAt: string | null | un
 const issueLabels: Record<ObservationIssueKind, string> = {
   ls_period_unconfirmed: "LS 증권 기간봉 확인 필요", kis_scale_mismatch: "한국투자 가격 기준 불일치",
   basis_other: "그 밖의 가격 기준 불일치", generation_busy: "저장소 점유", ls_missing_outblock: "LS 증권 응답 누락",
+  provider_empty: "증권사 봉 없음", nonpositive_price: "0 이하 가격", provider_response_invalid: "증권사 응답 형식 오류", recovery_conflict: "저장 기록 충돌",
   target_unproven: "목표 구간 자료 확인 필요", integrity_rejected: "자료 오류로 저장하지 못함", kis_page_cap: "한국투자 조회 한도 도달", provider_transient: "증권사 일시 응답 오류", supply_unavailable: "증권사 자료 제공 불가", fallback_unsupported: "대체 조회 지원 안 됨", retry_exhausted: "재시도 횟수 소진", other: "사유 추가 확인 필요",
 };
 export const issueKindLabel = (value: unknown) => typeof value === "string" && Object.hasOwn(issueLabels, value) ? issueLabels[value as ObservationIssueKind] : "원인 미확인";
 const issueNotes: Partial<Record<ObservationIssueKind, string>> = {
   ls_period_unconfirmed: "LS의 마지막 기간 봉이 확정됐다는 증명이 없거나 한투 값과 종가가 달라 안전을 위해 보류했습니다. 현재 기록으로는 둘을 구분할 수 없습니다.",
   kis_scale_mismatch: "한투 봉의 가격이 저장된 값과 달라(가격 기준 불일치) 보류했습니다.",
+  basis_other: "기존 봉과 새로 받은 봉의 가격 기준이 달라 저장을 보류했습니다.",
+  provider_empty: "증권사 응답에 수집할 봉이 없었습니다.",
+  nonpositive_price: "공급된 봉에 0 이하 가격이 있어 저장하지 않았습니다.",
+  provider_response_invalid: "증권사 응답 형식이 올바르지 않아 봉을 읽지 못했습니다.",
+  recovery_conflict: "저장 기록이 서로 일치하지 않아 복구를 보류했습니다.",
   generation_busy: "저장소 점유로 보류된 기록입니다. 재시도 여부는 상태·다음 가능 시각에 따릅니다.",
-  ls_missing_outblock: "LS 가 성공 코드로 응답했지만 일봉 응답 블록이 없었습니다. 증권사 자료 부재인지 요청 문제인지 아직 확정되지 않았습니다. 재시도 대상·시점은 수집 정책과 현재 상태에 따릅니다. 오류 응답 보관 기능이 있으나 이 좌표의 보관 여부·원문 연결은 화면에서 확인할 수 없습니다.",
+  ls_missing_outblock: "LS 가 성공 코드로 응답했지만 필요한 봉 응답 블록이 없었습니다. 증권사 자료 부재인지 요청 문제인지 아직 확정되지 않았습니다. 재시도 대상·시점은 수집 정책과 현재 상태에 따릅니다. 오류 응답 보관 기능이 있으나 이 좌표의 보관 여부·원문 연결은 화면에서 확인할 수 없습니다.",
 };
 export const issueKindNote = (value: unknown) => typeof value === "string" && Object.hasOwn(issueNotes, value) ? issueNotes[value as ObservationIssueKind] ?? null : null;
+const haltStatusLabels = {
+  halted: "거래정지 확인됨",
+  not_halted: "거래정지 아님 · 증권사 봉 없음",
+  liquidation: "정리매매 · 증권사 봉 없음",
+  unverified: "거래정지 여부 미확인 · 증권사 봉 없음",
+};
+type HaltStatus = keyof typeof haltStatusLabels;
+const isHaltStatus = (value: unknown): value is HaltStatus =>
+  typeof value === "string" && Object.hasOwn(haltStatusLabels, value);
+export const haltStatusLabel = (value: unknown) => isHaltStatus(value) ? haltStatusLabels[value] : null;
+
 const stoppedLabels: Record<string, string> = {
   collectors_paused: "수집기 일시 중지", window_exceeded: "수집 시간 한도 도달", collection_wait_window_exceeded: "수집 대기 시간 한도 도달",
   provider_breaker: "증권사 데이터 오류로 중단", manual_retry_budget_exhausted: "수동 재시도 한도 도달", scope_blocked: "수집 범위 확인 필요",
@@ -171,7 +188,7 @@ export const stoppedReasonLabel = (value: unknown) => typeof value === "string" 
 export async function getIngestionSummary(signal?: AbortSignal): Promise<ObservationView> {
   return decodeIngestionObservability(await apiGet<unknown>("/api/candles/ingestion/summary", { signal }));
 }
-export type ObservationRow = Record<string, unknown> & { issue_kind?: string; last_seen_at?: string | null };
+export type ObservationRow = Record<string, unknown> & { issue_kind?: string; last_seen_at?: string | null; halt_status?: HaltStatus | null };
 export type ObservationPage = { schema_version: 1; population: string; owner: ObservationOwner; snapshot_id: string; observed_at: string; total: number; returned_count: number; next_cursor: string | null; rows: ObservationRow[] };
 const stateLabels: Record<string, string> = {
   wall_clock_cap: "수집 시간 한도 도달", coverage_unattainable: "요청 범위 확보 불가", finalization_stale: "확정 자료 갱신 대기", cap_reached: "한국투자증권 대기열 한도 도달", period_reset_retired: "기간 봉 재수집 종료", ingestion_failed: "수집 실패",
@@ -180,7 +197,7 @@ const stateLabels: Record<string, string> = {
   new: "접수됨", queued: "순서 대기", running: "수집 중", pausing: "중지 중", paused: "중지됨", completed: "처리 완료", failed: "실패",
   ls_inflight: "LS증권 수집 중", ls_retry_wait: "LS증권 재시도 대기", kis_queued: "한국투자증권 대기", kis_inflight: "한국투자증권 수집 중", kis_retry_wait: "한국투자증권 재시도 대기", settled: "처리 종료",
   provider_gap_unhandled: "증권사 데이터 오류 · 미처리 빈칸", provider_gap_excluded: "증권사 데이터 오류 · 제외 확정 결손", complete_ls: "LS증권 수집 완료", complete_kis: "한국투자증권 수집 완료", no_trade_proved: "거래 없음 확인", not_expected: "수집 불필요",
-  missing_retryable: "누락 · 재시도 가능", fallback_unsupported: "보충 수집 미지원", quarantined: "오류로 보류", recovery_conflict: "저장 기록 충돌", missing_terminal: "미수집 · 재시도 종료",
+  missing_retryable: "누락 · 재시도 가능", fallback_unsupported: "보충 수집 미지원", quarantined: "오류로 보류", recovery_conflict: "저장 기록 충돌", missing_terminal: "미수집 · 이번 수집 시도 종료",
   target_removed: "수집 중단", not_collection_target: "수집 대상 아님", not_collected: "저장 데이터 없음", supply_unavailable: "공급 자료 없음", label_unverified: "봉 시각 미확인 보류",
   none: "없음", basis_mismatch: "자료 기준 불일치", provider_global: "증권사 데이터 오류", provider_response_invalid: "공급 자료 형식 오류", provider_transient: "일시적 공급 오류", credential_unavailable: "증권사 연결 정보 확인 필요", generation_busy: "저장 데이터 갱신 중", nonpositive_price: "가격 오류", provider_empty: "공급 자료 없음", integrity_rejected: "자료 오류로 저장하지 못함", retry_exhausted: "재시도 횟수 소진",
   unsupported_version: "지원하지 않는 자료 형식", unsupported: "이 자료는 지원하지 않습니다", protocol_error: "응답 형식 오류", unavailable: "자료 미제공", absent: "자료 없음", invalid: "자료 오류로 저장하지 못함", io_error: "자료 읽기 실패", legacy: "이전 형식 자료", too_large: "조회 범위 초과",
@@ -198,6 +215,20 @@ const stateLabels: Record<string, string> = {
   queued_for_next_window: "다음 수집 시간 대기", waiting: "대기", rejected: "요청 거절", superseded: "새 요청으로 대체됨", expired: "유효기간 만료", outcome_unknown: "처리 결과 미확인", incomplete: "미완료", conflict: "자료 충돌", certified: "자료 확인 완료", not_performed: "자료 확인 필요", reference_only: "참고 기록", checkpoint_absent: "수집 기록 없음", manifest_absent: "수집 대상 기록 없음", malformed_checkpoint: "수집 기록 형식 오류", manifest_hash_mismatch: "수집 대상 기록 불일치", inconsistent_checkpoint: "수집 기록 불일치", required_checkpoint_field_missing: "이전 수집 기록으로 상세 조회 불가", invalid_source: "수집 자료 오류로 저장하지 못함",
 };
 export const coordinateStateLabel = (value: unknown) => value == null ? "—" : stateLabels[String(value)] ?? "상태 미확인";
+export function coordinateFailureText(row: ObservationRow): string {
+  const kind = row.issue_kind;
+  const halt = haltStatusLabel(row.halt_status);
+  const error = row.last_error_class;
+  const sameReason = error === kind
+    || (error === "basis_mismatch" && ["basis_other", "ls_period_unconfirmed", "kis_scale_mismatch"].includes(kind ?? ""))
+    || (error === "provider_response_invalid" && kind === "ls_missing_outblock")
+    || (error === "provider_transient" && kind === "kis_page_cap");
+  const hasError = error != null && error !== "none";
+  const showKind = kind && !(kind === "provider_empty" && halt) && (kind !== "other" || hasError);
+  const label = showKind ? issueKindLabel(kind) : null;
+  const detail = hasError && !sameReason ? coordinateStateLabel(error) : null;
+  return [label, halt, detail].filter(Boolean).join(" · ") || "—";
+}
 export const candlePeriodLabel = (value: string) => ({ D: "일봉", W: "주봉", M: "월봉", Y: "년봉" }[value] ?? (/^\d+m$/.test(value) ? `${value.slice(0, -1)}분봉` : "주기 미확인"));
 export const candleMarketLabel = (value: string) => ({ kr: "국내 주식", us: "미국 주식", krx: "한국거래소", nxt: "넥스트레이드", regular: "정규장" }[value] ?? "시장 미확인");
 export function observationError(cause: unknown): string {
@@ -221,6 +252,7 @@ export function decodeObservationPage(raw: unknown, owner: ObservationOwner): Ob
     // New evidence is optional for old servers. Future string codes remain
     // readable so the label owner can present an unknown cause safely.
     if ("issue_kind" in row && !nonempty(row.issue_kind) || "last_seen_at" in row && !timestamp(row.last_seen_at)) return false;
+    if ("halt_status" in row && row.halt_status !== null && !isHaltStatus(row.halt_status)) return false;
     return row.owner === owner && ["snapshot_campaign_id", "origin_campaign_id", "asset", "market", "venue", "symbol", "timeframe", "bucket_id"].every(k => nonempty(row[k]))
       && typeof row.execution_state === "string" && ["queued", "ls_inflight", "ls_retry_wait", "kis_queued", "kis_inflight", "kis_retry_wait", "settled"].includes(row.execution_state)
       && typeof row.coverage_state === "string" && ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable", "target_removed", "provider_gap_unhandled", "provider_gap_excluded"].includes(row.coverage_state)

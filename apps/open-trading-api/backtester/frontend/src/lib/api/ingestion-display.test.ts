@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { attemptsText, campaignLabel, shortTime } from "./ingestion-display";
+import { attemptsText, campaignLabel, nativeFailureReason, shortTime } from "./ingestion-display";
 
 test("campaign id becomes a human label and unknown ids stay generic", () => {
   assert.equal(campaignLabel("kr-equity-2026-11-02-1793617800003"), "국장 11/02 수집");
@@ -11,6 +11,9 @@ test("short time and attempts text", () => {
   assert.equal(shortTime("2026-11-02T13:04:09Z"), "11/02 22:04");
   assert.equal(shortTime(null), "기록 없음");
   assert.equal(attemptsText({ ls: 0, kis: 1 }), "LS 증권 0회 · 한국투자 1회");
+  assert.equal(attemptsText({ ls: 2, kis: 0 }, "us_incremental"), "LS 증권 2회");
+  assert.equal(attemptsText({ ls: 2, kis: 0 }, "us_period_incremental"), "LS 증권 2회");
+  assert.equal(attemptsText({ ls: 2, kis: 1 }, "us_incremental"), "LS 증권 2회 · 한국투자 1회");
 });
 
 test("failure explanations do not render raw diagnostics", async () => {
@@ -18,4 +21,9 @@ test("failure explanations do not render raw diagnostics", async () => {
   assert.match(nativeFailureReason("basis_mismatch"),/가격 기준/);
   assert.match(nativeFailureReason(undefined),/확인하지 못/);
   assert.doesNotMatch(nativeFailureReason("https://private/?secret=example"),/private|secret/);
+});
+
+test("native candle failures explain empty data and invalid prices", () => {
+  assert.equal(nativeFailureReason("provider_empty"), "증권사 응답에 수집할 봉이 없었습니다.");
+  assert.equal(nativeFailureReason("nonpositive_price"), "공급된 봉에 0 이하 가격이 있어 저장하지 않았습니다.");
 });

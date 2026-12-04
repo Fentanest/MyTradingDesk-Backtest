@@ -82,10 +82,11 @@ impl Policy {
         symbol: &str,
         period: &str,
     ) -> Result<()> {
+        let expected_market = if venue == "us" { "us" } else { "kr" };
         let select = |pins: Vec<Pin>| {
             pins.into_iter()
                 .filter(|p| {
-                    p.market == "kr" && p.venue == venue && p.symbol == symbol && p.period == period
+                    p.market == expected_market && p.venue == venue && p.symbol == symbol && p.period == period
                 })
                 .collect::<Vec<_>>()
         };

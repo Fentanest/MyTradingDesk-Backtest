@@ -1,4 +1,5 @@
 import copy
+import datetime as dt
 import json
 from pathlib import Path
 import tempfile
@@ -50,6 +51,56 @@ class PageFailureGateway(FakeGateway):
         return super().request(method, path, body, **kwargs)
 
 
+class RoundGateway(FakeGateway):
+    def __init__(self, rounds):
+        super().__init__([coordinate(f'{j:06}') for j in range(len(rounds[0]))])
+        self.rounds = rounds
+
+    def request(self, method, path, body=None, **kwargs):
+        if method == 'POST' and path.endswith('/inspect'):
+            self.trace.append((method, path, body))
+            self.inspects += 1
+            return dict(run_id='fixture')
+        candidates = self.rounds[self.inspects]
+        artifact = f'{self.inspects + 1:064x}'
+        if '?coordinate_index=' in path:
+            index = int(path.split('=')[-1])
+            c = candidates[index]
+            detail = dict(run_id='fixture', index=index, coordinate=self.coordinates[index],
+                          artifact_sha256=artifact, eligible=c['termination'] == 'range_complete',
+                          candidate=c)
+            if self.coordinates[index] in self.applied:
+                detail['receipt'] = dict(run_id='fixture', coordinate=self.coordinates[index],
+                                         projection='applied', manifest_sha256=artifact)
+                detail['settlement'] = dict(result='settled', manifest_sha256=artifact)
+            return detail
+        if method == 'POST' and path.endswith('/apply'):
+            self.trace.append((method, path, body))
+            assert body['intent']['artifact_sha256'] == artifact
+            self.applied = [c for c, d in zip(self.coordinates, candidates) if d['termination'] == 'range_complete']
+            return dict(run_id='fixture')
+        self.status = dict(run_id='fixture', approval_file_sha256=None, coordinate_count=len(candidates),
+                           calls=sum(c.get('calls', 0) for c in candidates), remaining_calls=100,
+                           artifact_sha256=artifact, inspecting=False, applying=False,
+                           inspection_result={'inspection':'complete'},
+                           settled_count=len(self.applied), applied_count=len(self.applied),
+                           unsettled_count=0, failed_count=0)
+        if self.applied:
+            self.status['application_result'] = {'application':'complete'}
+        return super().request(method, path, body, **kwargs)
+
+
+def failed(calls, observed, *, modern=False):
+    candidate = dict(termination='page_fetch_failed', calls=calls, remaining_calls=512-calls,
+                     cursor=dict(termination=None), pending=None,
+                     last_page_failure_at=dt.datetime.fromtimestamp(observed, dt.timezone.utc).isoformat())
+    if modern:
+        candidate.update(consecutive_page_fetch_failures=calls, last_page_failure_class='http:500:EGW00201')
+        if calls == 3:
+            candidate['termination'] = u.PERMANENT_PAGE_FETCH_FAILED
+    return candidate
+
+
 class U10ToolF3Tests(unittest.TestCase):
     def exercise(self, folder, persistent):
         gateway = PageFailureGateway(persistent)
@@ -85,11 +136,7 @@ class U10ToolF3Tests(unittest.TestCase):
         runner.state['batches'][0]['run_id'] = 'fixture'
         runner.persist()
         identity = (runner.state['bundle_id'], runner.state['plan_sha256'])
-        if persistent:
-            with self.assertRaisesRegex(u.Stop, 'page_fetch_failed consecutive/unresolved limit'):
-                runner.run()
-        else:
-            runner.run()
+        runner.run()
         self.assertEqual(identity, (runner.state['bundle_id'], runner.state['plan_sha256']))
         self.assertIsNone(runner.state['pending'])
         self.assertTrue(failed_samples)
@@ -115,21 +162,90 @@ class U10ToolF3Tests(unittest.TestCase):
             self.assertTrue(runner.state['batches'][0]['settled'])
             self.assertEqual(runner.state['summary'], dict(applied_count=1, incomplete_count=0))
 
-    def test_consecutive_page_fetch_failure_limit_stops_and_survives_reentry(self):
+    def test_all_excluded_skips_apply_and_survives_reentry(self):
         with tempfile.TemporaryDirectory() as directory:
             runner, gateway, planned, guard = self.exercise(Path(directory), True)
             self.assertEqual(gateway.inspects, 2)  # Third failure stops before a fourth reservation.
             self.assertEqual((gateway.candidate['calls'], gateway.candidate['remaining_calls']), (123, 389))
             self.assertEqual((gateway.status['calls'], gateway.status['remaining_calls']), (3979, 61557))
             self.assertEqual(runner.state['page_fetch_failure_count'], 3)
-            self.assertEqual(runner.state['batches'][0]['page_fetch_failures']['0'], dict(calls=123, consecutive=3))
+            exclusion = runner.state['batches'][0]['excluded_permanent_failures'][0]
+            self.assertEqual(exclusion['reason'], u.PERMANENT_PAGE_FETCH_FAILED)
+            self.assertEqual(exclusion['coordinate'], gateway.coordinates[0])
+            self.assertIsNotNone(exclusion['observed_at'])
+            self.assertEqual(runner.state['summary']['applied_count'], 0)
             self.assertFalse(any(p.endswith('/apply') for _, p, _ in gateway.trace))
             posts = sum(m == 'POST' for m, _, _ in gateway.trace)
             runner = u.Runner(runner.path, planned, gateway, guard, poll=0, action_interval=0)
-            with self.assertRaisesRegex(u.Stop, 'page_fetch_failed consecutive/unresolved limit'):
-                runner.run()
+            runner.run()
             self.assertEqual(sum(m == 'POST' for m, _, _ in gateway.trace), posts)
             self.assertEqual(runner.state['page_fetch_failure_count'], 3)
+            self.assertEqual(runner.state['summary']['permanent_failures'], [exclusion])
+
+    def runner_for_rounds(self, folder, rounds):
+        gateway = RoundGateway(rounds)
+        planned = u.plan(dict(family='reimport', coordinates=gateway.coordinates))
+        runner = u.Runner(Path(folder)/'state.json', planned, gateway, lambda **_: None, poll=0, action_interval=0)
+        runner.state['batches'][0]['run_id'] = 'fixture'
+        runner.persist()
+        return runner, gateway, planned
+
+    def test_three_repeated_failures_isolate_only_one_and_settle_the_healthy_coordinate(self):
+        for modern in (False, True):
+            with self.subTest(modern=modern), tempfile.TemporaryDirectory() as folder:
+                now = time.time()
+                rounds = [[failed(i, now+i, modern=modern),
+                           dict(termination='range_complete' if i == 3 else 'runtime_window_elapsed',
+                                calls=int(i == 3), last_successful_call=int(i == 3))]
+                          for i in range(1, 4)]
+                runner, gateway, _ = self.runner_for_rounds(folder, rounds)
+                runner.run()
+                batch = runner.state['batches'][0]
+                self.assertEqual(gateway.applied, [gateway.coordinates[1]])
+                self.assertEqual(gateway.inspects, 2)
+                self.assertTrue(batch['processed'])
+                self.assertEqual(batch['applied_count'], 1)
+                self.assertEqual(runner.state['page_fetch_failure_count'], 3)
+                excluded = batch['excluded_permanent_failures']
+                self.assertEqual(excluded, [dict(index=0, coordinate=gateway.coordinates[0],
+                    reason=u.PERMANENT_PAGE_FETCH_FAILED, termination=rounds[-1][0]['termination'],
+                    run_id='fixture', artifact_sha256=batch['artifact_sha256'],
+                    failure_class=rounds[-1][0].get('last_page_failure_class'),
+                    observed_at=rounds[-1][0]['last_page_failure_at'])])
+                self.assertEqual(runner.state['summary']['permanent_failure_count'], 1)
+                self.assertEqual(runner.state['burst_page_fetch_failures'], [])
+                runner.recheck_application(batch, time.monotonic()+5, lambda: True)
+
+    def test_ten_permanent_failures_spread_over_time_do_not_stop_healthy_work(self):
+        with tempfile.TemporaryDirectory() as folder:
+            now = time.time() - 6000
+            candidates = [dict(termination='runtime_window_elapsed', calls=0)] * 11
+            rounds = []
+            for j in range(10):
+                for i in range(1, 4):
+                    candidates[j] = failed(i, now+j*600+i*15, modern=True)
+                    rounds.append(candidates.copy())
+            rounds[-1][-1] = dict(termination='range_complete', calls=1, last_successful_call=1)
+            runner, gateway, _ = self.runner_for_rounds(folder, rounds)
+            runner.run()
+            self.assertEqual(gateway.applied, [gateway.coordinates[-1]])
+            self.assertEqual(runner.state['page_fetch_failure_count'], 30)
+            self.assertEqual(runner.state['summary']['permanent_failure_count'], 10)
+            self.assertEqual(runner.state['summary']['applied_count'], 1)
+
+    def test_five_consecutive_failures_in_five_minutes_stop_without_duplicate_sends(self):
+        with tempfile.TemporaryDirectory() as folder:
+            now = time.time() - 60
+            runner, gateway, planned = self.runner_for_rounds(folder, [[failed(1, now+i) for i in range(5)]])
+            with self.assertRaisesRegex(u.Stop, 'short-window consecutive burst limit'):
+                runner.run()
+            self.assertEqual(runner.state['page_fetch_failure_count'], 5)
+            self.assertEqual(len(runner.state['burst_page_fetch_failures']), 5)
+            again = u.Runner(runner.path, planned, gateway, lambda **_: None, poll=0, action_interval=0)
+            with self.assertRaisesRegex(u.Stop, 'short-window consecutive burst limit'):
+                again.run()
+            self.assertFalse(any(m == 'POST' for m, _, _ in gateway.trace))
+            self.assertEqual(again.state['page_fetch_failure_count'], 5)
 
     def test_legacy_ten_audit_failures_nine_recovered_one_unresolved(self):
         with tempfile.TemporaryDirectory() as directory:

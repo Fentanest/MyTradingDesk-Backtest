@@ -33,6 +33,7 @@ enum View {
     Checkpoint,
     Coordinates,
     State,
+    Halt,
     Isolations,
     Isolation,
     Leg,
@@ -45,6 +46,7 @@ impl View {
             (Self::Checkpoint, "isolated") => Some(Self::Isolations),
             (Self::Checkpoint, "inflight") | (Self::Isolations, _) => Some(Self::Isolation),
             (Self::Coordinates, _) | (Self::Isolation, "state") => Some(Self::State),
+            (Self::State, "halt") => Some(Self::Halt),
             (Self::Isolation, "leg") => Some(Self::Leg),
             (Self::Leg, "symbol") => Some(Self::Symbol),
             _ => None,
@@ -100,6 +102,7 @@ impl View {
                     | "resolved_at"
                     | "was_isolated"
             ),
+            Self::Halt => key == "status",
             Self::Leg => matches!(key, "period" | "bucket_id"),
             Self::Symbol => key == "symbol",
             _ => false,
@@ -116,7 +119,12 @@ impl<'de> DeserializeSeed<'de> for View {
                 f.write_str("checkpoint object or null")
             }
             fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
-                Ok(Value::Null)
+                // A legacy null halt has the same default fields as an omitted check.
+                Ok(if matches!(self.0, View::Halt) {
+                    Value::Object(Map::new())
+                } else {
+                    Value::Null
+                })
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
                 let mut fields = Map::new();

@@ -1625,6 +1625,166 @@ fn wf1_other(c: &str, same_bucket: bool) -> String {
         .unwrap()
 }
 
+#[test]
+fn wf1_cleanup_refuses_pending_and_removes_applied_sidecars() {
+    for already_visible in [false, true] {
+        let (data, handle) = empty_store();
+        let root = data.path().to_str().unwrap();
+        wf1_failed_publication(
+            &data,
+            &handle,
+            COORDINATE,
+            "write",
+            &paths::payload_ref(&epoch(), COORDINATE),
+        );
+        let (tx, new_sha) = candle_wal::test_committed_receipt(root, COORDINATE);
+        if already_visible {
+            let permit = handle.try_new_write().unwrap();
+            writer::redo_new_coordinate(root, COORDINATE, &tx, &new_sha, &permit).unwrap();
+            assert_eq!(
+                records(&wal(&data, COORDINATE)).last().unwrap()["kind"],
+                "COMMIT"
+            );
+        }
+        let dir = wf1_intent_dir(&data, COORDINATE);
+        let ns = data.path().join(paths::NAMESPACE);
+        let reservation = ns.join(format!("epochs/{}/publication-generations/2.json", epoch()));
+        let candidate = tree_bytes(&dir);
+        let reserved = fs::read(&reservation).unwrap();
+        let lock = crate::backfill_util::file_lock(&data.path().join(COORDINATE));
+        let cleanup = || {
+            let permit = handle.try_new_write().unwrap();
+            let _csv = lock.try_lock().unwrap();
+            writer::cleanup_settled_publication(root, COORDINATE, &tx, &permit, None).unwrap()
+        };
+        assert!(!cleanup());
+        assert_eq!(tree_bytes(&dir), candidate);
+        assert_eq!(fs::read(&reservation).unwrap(), reserved);
+
+        candle_wal::recover_all(root).unwrap();
+        assert_applied(&data, &handle, COORDINATE);
+        assert_eq!(tree_bytes(&dir), candidate);
+        assert!(cleanup());
+        assert!(!dir.exists());
+        assert!(!reservation.exists());
+        assert!(!cleanup());
+        candle_wal::recover_all(root).unwrap();
+        assert!(candle_wal::is_committed(root, COORDINATE));
+        assert_eq!(wf2_startup(&handle).readiness()["ready"], true);
+        assert_eq!(wf2_startup(&handle).readiness()["pending_count"], 0);
+    }
+}
+
+#[test]
+fn wf1_cleanup_before_prepare_reuses_generation() {
+    let (data, handle) = empty_store();
+    let root = data.path().to_str().unwrap();
+    let input = rows(&data, COORDINATE, DAY);
+    let body = input.iter().map(Row::encode).collect::<String>();
+    let tx = "stop-before-prepare-cleanup";
+    let permit = handle.try_new_write().unwrap();
+    let lock = crate::backfill_util::file_lock(&data.path().join(COORDINATE));
+    let csv = lock.try_lock().unwrap();
+    let ns = data.path().join(paths::NAMESPACE);
+    let dir = ns.join(format!(
+        "epochs/{}/publication-intents/{}/{}",
+        epoch(),
+        sha(COORDINATE.as_bytes()),
+        sha(tx.as_bytes()),
+    ));
+    let reservation = ns.join(format!("epochs/{}/publication-generations/2.json", epoch()));
+    let error = writer::with_wal_projection(
+        root,
+        COORDINATE,
+        &input,
+        None,
+        tx,
+        &sha(body.as_bytes()),
+        &permit,
+        None,
+        || {
+            assert!(dir.join("intent.json").is_file());
+            assert!(reservation.is_file());
+            anyhow::bail!("stop before PREPARE")
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "stop before PREPARE");
+    assert!(!dir.exists());
+    assert!(!reservation.exists());
+    assert!(!wal(&data, COORDINATE).exists());
+    drop((csv, permit));
+
+    let other = wf1_other(COORDINATE, true);
+    commit(&data, &handle, &other, &rows(&data, &other, DAY)).unwrap();
+    assert_applied(&data, &handle, &other);
+    assert_eq!(
+        handle
+            .try_read_view()
+            .unwrap()
+            .active()
+            .unwrap()
+            .metadata_generation,
+        2
+    );
+    assert!(!wf1_intent_dir(&data, &other).exists());
+    assert!(!reservation.exists());
+}
+
+#[test]
+fn wf2_concurrent_new_coordinates_retry_metadata_and_preserve_same_bucket() {
+    use std::{cell::Cell, sync::mpsc, time::Duration};
+    let (data, handle) = empty_store();
+    let other = wf1_other(COORDINATE, true);
+    let a = rows(&data, COORDINATE, DAY);
+    let b = rows(&data, &other, DAY);
+    let (held, holding) = mpsc::channel();
+    let (blocked, contention) = mpsc::channel();
+    let (release_a, wait_a) = mpsc::channel();
+    let (release_b, wait_b) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            let waited = Cell::new(false);
+            writer::TEST_METADATA_ATTEMPT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |acquired| {
+                    if !waited.replace(true) {
+                        assert!(acquired);
+                        held.send(()).unwrap();
+                        wait_a.recv_timeout(timeout).unwrap();
+                    }
+                }));
+            });
+            commit(&data, &handle, COORDINATE, &a)
+        });
+        holding.recv_timeout(timeout).unwrap();
+        let second = scope.spawn(|| {
+            let waited = Cell::new(false);
+            writer::TEST_METADATA_ATTEMPT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |acquired| {
+                    if !waited.replace(true) {
+                        assert!(!acquired);
+                        blocked.send(()).unwrap();
+                        wait_b.recv_timeout(timeout).unwrap();
+                    }
+                }));
+            });
+            commit(&data, &handle, &other, &b)
+        });
+        contention.recv_timeout(timeout).unwrap();
+        release_a.send(()).unwrap();
+        let first_result = first.join().unwrap();
+        release_b.send(()).unwrap();
+        first_result.unwrap();
+        second.join().unwrap().unwrap();
+    });
+    assert_applied(&data, &handle, COORDINATE);
+    assert_applied(&data, &handle, &other);
+    let view = handle.try_read_view().unwrap();
+    assert!(view.metadata_entry(COORDINATE).unwrap().is_some());
+    assert!(view.metadata_entry(&other).unwrap().is_some());
+}
+
 // A concurrent Command spawn briefly inherits every open flock FD until exec,
 // even with O_CLOEXEC. These restart cases drop and immediately reopen owners;
 // create their stores after exec in an exact-test child so unrelated tests'
