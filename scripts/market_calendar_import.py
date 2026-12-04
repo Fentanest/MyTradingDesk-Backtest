@@ -20,7 +20,6 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 BASE_URL = "https://raw.githubusercontent.com/Fentanest/WorklazyTools/market-calendar-data/public/v1/"
-CUTOVER = "20260101"
 CONVERTER_VERSION = "calimp-p1-v1"
 # §7-4: warn after the existing 48h stale threshold; scope unverified after 7 days.
 WARN_AFTER = dt.timedelta(hours=48)
@@ -37,8 +36,6 @@ KST = dt.timezone(dt.timedelta(hours=9))
 # CANDLE_UPDATE_AT_KRX 20:10 (after the KRX 16:00~20:00 after-market, KR_DAILY_SETTLE_FLOOR)
 # / CANDLE_UPDATE_AT_NXT 20:30.
 SETTLE = {"krx": 20 * 3600 + 10 * 60, "nxt": 20 * 3600 + 30 * 60}
-# Plan v0.3 §3 approved supplement for a 13:00 ET early close (after 13:00~17:00 ET).
-EARLY_CLOSE, EARLY_CLOSE_AFTER = 13 * 3600, (13 * 3600, 17 * 3600)
 
 
 class BundleError(Exception):
@@ -212,7 +209,11 @@ def load_bundle(store, state):
 
 
 def secs(clock):
+    if not isinstance(clock, str) or re.fullmatch(r"[0-9]{2}:[0-9]{2}:[0-9]{2}", clock) is None:
+        raise ValueError("HH:MM:SS required")
     hours, minutes, seconds = (int(part) for part in clock.split(":"))
+    if hours > 24 or minutes >= 60 or seconds >= 60 or (hours == 24 and (minutes or seconds)):
+        raise ValueError("invalid clock")
     return hours * 3600 + minutes * 60 + seconds
 
 
@@ -226,6 +227,11 @@ class Contracts:
     def __init__(self, directory=CONTRACT_DIR):
         self.kr = json.loads((Path(directory) / "domestic-session-contract.json").read_text())
         us = json.loads((Path(directory) / "us-session-contract.json").read_text())
+        projection = json.loads((Path(directory) / "calendar-projection-contract.json").read_text())
+        after = projection["us_early_close_after"]
+        self.early_close_after = (secs(after["start"]), secs(after["end"]))
+        self.krx_break_prefix = projection["krx_regular_break_note_prefix"]
+        self.ignored_source_sessions = projection["ignored_source_sessions"]
         self.us = {w["code"]: (w["start_min"] * 60, w["end_min"] * 60) for w in us["windows"] if w["code"] != "daytime"}
         slot = json.loads((Path(directory) / "candle-slot-contract.json").read_text())["candle_slot_windows"]
         bounds = self.kr["boundaries"]
@@ -249,11 +255,13 @@ class Contracts:
         return sorted(windows, key=lambda w: (w[1], w[2]))
 
 
-def normalize_kr(venue, sessions):
+def normalize_kr(venue, sessions, ignored=()):
     out = []
     for session in sessions:
         if session.get("tz") != KR_ZONE:
             raise ValueError("session timezone")
+        if session["code"] in ignored:
+            continue
         code = CODE_MAP.get((venue, session["code"]), session["code"])
         if code not in REQUIRED[venue]:
             raise ValueError(f"unsupported session code {session['code']}")
@@ -292,8 +300,10 @@ def unpublished_hold(scope):
 
 
 def convert_bundle(manifest, files, state, now, contracts):
-    """External rows → this repository's calendar concepts (dates ≥ CUTOVER only)."""
+    """Project all covered years under the current bundle evidence."""
     scopes = effective_scopes(state)
+    source_grades = {scope_key(s["venue"], s["year"]): s["basis"]
+                     for s in manifest["scopes"] if s.get("basis")}
     current = state.get("current") or {}
     rows = {}
     duplicates = set()
@@ -307,10 +317,15 @@ def convert_bundle(manifest, files, state, now, contracts):
             file_of[key] = name
 
     def proof(used):
-        return {"kind": "market-calendar-import-v1", "generation_id": current.get("generation_id"),
+        out = {"kind": "market-calendar-import-v1", "generation_id": current.get("generation_id"),
                 "file_sha256": sorted({current["files"][file_of[k]] for k in used}),
                 "source_row_sha256": [sha(canonical(rows[k])) for k in used],
                 "converter_version": CONVERTER_VERSION, "downloaded_at": current.get("downloaded_at")}
+        grades = {venue: source_grades[key] for venue, date in used
+                  if (key := scope_key(venue, int(date[:4]))) in source_grades}
+        if grades:
+            out["source_grades"] = grades
+        return out
 
     def gate(venue, year, date):
         key = scope_key(venue, year)
@@ -329,12 +344,15 @@ def convert_bundle(manifest, files, state, now, contracts):
         return (f"scope_expired:{key}", None) if freshness == "expired" else (None, freshness)
 
     entries = []
-    dates = sorted({d for (_, d) in rows if d and d >= CUTOVER})
+    dates = sorted({d for (_, d) in rows if d})
     for date in dates:
         year = int(date[:4])
         for venue in ("krx", "nxt"):
             key = (venue, date)
             if key not in rows:
+                continue
+            if venue == "nxt" and date < "20250304":
+                entries.append(unverified("kr", venue, date, "nxt_not_launched"))
                 continue
             if key in duplicates:
                 entries.append(unverified("kr", venue, date, "duplicate_row"))
@@ -345,6 +363,11 @@ def convert_bundle(manifest, files, state, now, contracts):
                 entries.append(unverified("kr", venue, date, blocked))
                 continue
             base = {"market": "kr", "venue": venue, "date": date, "freshness": freshness, "proof": proof([key])}
+            breaks = [n.removeprefix(contracts.krx_break_prefix) for n in row.get("notes", [])
+                      if n.startswith(contracts.krx_break_prefix)]
+            if row["status"] == "closed" and breaks:
+                entries.append(unverified("kr", venue, date, "closed_with_regular_break", proof=base["proof"]))
+                continue
             if row["status"] == "closed" and not row["sessions"]:
                 entries.append(dict(base, state="confirmed_closed", reason="external_closed", special=False,
                                     windows=[], boundary_overrides=None))
@@ -353,11 +376,20 @@ def convert_bundle(manifest, files, state, now, contracts):
                 entries.append(unverified("kr", venue, date, f"external_{row['status']}", proof=base["proof"]))
                 continue
             try:
-                windows = normalize_kr(venue, row["sessions"])
+                windows = normalize_kr(venue, row["sessions"], contracts.ignored_source_sessions.get(venue, ()))
+                if not windows:
+                    raise ValueError("missing session windows")
+                if venue == "krx" and breaks:
+                    value, = breaks
+                    start, end = value.split("/")
+                    a, z = secs(start), secs(end)
+                    if not any(code == "regular" and left < a < z < right for code, left, right in windows):
+                        raise ValueError("invalid regular_break")
+                    base["regular_break"] = value
             except (ValueError, KeyError) as error:
                 entries.append(unverified("kr", venue, date, f"invalid_sessions:{error}", proof=base["proof"]))
                 continue
-            special = windows != contracts.kr_required(venue, date)
+            special = "regular_break" in base or windows != contracts.kr_required(venue, date)
             entries.append(dict(base, state="confirmed_open", reason="external_open", special=special,
                                 windows=as_windows(windows),
                                 # Ordinary days keep nil so the contract fills optional sessions;
@@ -395,9 +427,16 @@ def convert_us(date, year, rows, duplicates, scopes, gate, proof, contracts):
     for key in keys:
         row = rows[key]
         try:
+            if row["status"] == "closed" and any(
+                n.startswith(contracts.krx_break_prefix) for n in row.get("notes", [])
+            ):
+                raise ValueError("closed with regular_break")
+            if any(s.get("tz") != US_ZONE for s in row["sessions"]) or (row["status"] == "closed" and row["sessions"]):
+                raise ValueError("unsupported US session")
+            ignored = contracts.ignored_source_sessions.get(key[0], ())
             sessions = sorted((s["code"], secs(s["start"]), secs(s["end"])) for s in row["sessions"]
-                              if s.get("tz") == US_ZONE)
-            if len(sessions) != len(row["sessions"]) or any(code != "regular" for code, _, _ in sessions):
+                              if s["code"] not in ignored)
+            if any(code != "regular" for code, _, _ in sessions):
                 raise ValueError("unsupported US session")
         except (ValueError, KeyError) as error:
             return [unverified("us", "regular", date, f"invalid_sessions:{error}", **extra)]
@@ -408,19 +447,21 @@ def convert_us(date, year, rows, duplicates, scopes, gate, proof, contracts):
     if status == "closed" and not sessions:
         return [dict(base, state="confirmed_closed", reason="external_closed", special=False,
                      windows=[], boundary_overrides=None)]
-    if status != "open" or len(sessions) != 1:
+    if status != "open" or len(sessions) != 1 or sessions[0][1] >= sessions[0][2]:
         return [unverified("us", "regular", date, f"external_{status}", **extra)]
     regular = sessions[0]
     if (regular[1], regular[2]) == contracts.us["regular"]:
         return [dict(base, state="confirmed_open", reason="external_open", special=False,
                      windows=as_windows([regular]), boundary_overrides=None)]
-    # Special day: external regular + contract premarket (04:00~09:30). Plan v0.3 §3
-    # approves after 13:00~17:00 ET only when the regular session ends at 13:00;
-    # daytime always stays unverified (no evidence, never invented).
-    windows = [("premarket",) + contracts.us["premarket"], regular]
+    windows = [regular]
     unverified_windows = ["daytime_previous", "daytime_current"]
-    if regular[2] == EARLY_CLOSE:
-        windows.append(("after",) + EARLY_CLOSE_AFTER)
+    early = regular[2] == contracts.early_close_after[0]
+    if early and regular[1] == contracts.us["regular"][0]:
+        windows.insert(0, ("premarket",) + contracts.us["premarket"])
+    else:
+        unverified_windows.append("premarket")
+    if early:
+        windows.append(("after",) + contracts.early_close_after)
     else:
         unverified_windows.insert(1, "after")
     return [dict(base, state="confirmed_open", reason="external_open", special=True, windows=as_windows(windows),

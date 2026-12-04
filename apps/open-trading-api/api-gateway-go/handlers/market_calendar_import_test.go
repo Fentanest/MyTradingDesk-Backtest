@@ -278,3 +278,63 @@ func TestCalendarImportDiagnostics(t *testing.T) {
 		t.Fatalf("broken: %s", oj(broken))
 	}
 }
+
+func TestCalendarHistoricalProjection(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(slotContractDir(), "fixtures/market-calendar/projection-history-test.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Now   time.Time
+		Files map[string]string
+		Cases []officialObject
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	s := NewMarketCalendarService(&Deps{DataRoot: t.TempDir()})
+	id := calendarHash([]byte(fixture.Files["manifest.json"]))
+	dir := filepath.Join(s.root, "import", "bundles", id)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	var manifest officialObject
+	if err := json.Unmarshal([]byte(fixture.Files["manifest.json"]), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	files := officialObject{}
+	for _, f := range oa(manifest["files"]) {
+		files[osText(oo(f)["path"])] = oo(f)["sha256"]
+	}
+	for name, contents := range fixture.Files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := officialObject{"current": officialObject{"bundle": id, "generation_id": manifest["generation_id"], "downloaded_at": fixture.Now, "files": files}}
+	if err := os.WriteFile(filepath.Join(s.root, "import/state.json"), oj(state), 0644); err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.importBundle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range fixture.Cases {
+		p, _, err := b.projection(osText(tc["market"]), osText(tc["venue"]), osText(tc["date"]), fixture.Now)
+		if tc["state"] == calendarUnverified {
+			if err == nil {
+				t.Fatalf("%v: admitted unverified row", tc)
+			}
+			continue
+		}
+		if err != nil || !oe(p["state"], tc["state"]) || !oe(oo(p["proof"])["source_grades"], tc["source_grades"]) ||
+			osText(p["regular_break"]) != osText(tc["regular_break"]) ||
+			!oe(append([]any{}, oa(oo(p["boundary_overrides"])["windows"])...), tc["windows"]) {
+			t.Fatalf("projection failed %v: %v %v", tc, p, err)
+		}
+		if want, ok := tc["unverified_windows"]; ok && !oe(p["unverified_windows"], want) {
+			t.Fatalf("%s: unverified windows %v, want %v", tc["date"], p["unverified_windows"], want)
+		}
+	}
+	t.Logf("%d historical projection cases passed", len(fixture.Cases))
+}

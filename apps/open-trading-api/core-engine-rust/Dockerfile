@@ -37,7 +37,7 @@ LABEL org.opencontainers.image.revision="${VCS_REF}"
 ENV IMAGE_REVISION=${VCS_REF}
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata wget \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata wget util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 ENV TZ=Asia/Seoul
@@ -45,7 +45,7 @@ WORKDIR /app
 
 COPY --from=builder /usr/src/app/target/release/core-engine-rust .
 COPY core-engine-rust/src/backtester/fonts/OFL.txt /app/licenses/NanumGothic-OFL.txt
-COPY contracts/candle-slot-contract.json contracts/domestic-session-contract.json contracts/us-session-contract.json /app/contracts/
+COPY contracts/candle-slot-contract.json contracts/domestic-session-contract.json contracts/us-session-contract.json contracts/calendar-projection-contract.json /app/contracts/
 COPY contracts/candle-slot-fixtures.json /app/contracts/
 # C2 native official replay: reviewed semantics plus the bound wire schema.
 COPY contracts/official-calendar-v1.schema.json /app/contracts/
@@ -54,8 +54,9 @@ COPY contracts/intraday-evidence-v1.schema.json contracts/generated/intraday-evi
 COPY contracts/index-observation-v1.schema.json /app/contracts/
 COPY docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint.sh
 COPY backtester/templates /opt/mytradingdesk/default-templates
+COPY backtester/default-templates-legacy.sha256 /opt/mytradingdesk/default-templates-legacy.sha256
 
-RUN chmod +x /usr/local/bin/runtime-entrypoint.sh
+RUN command -v sha256sum && command -v flock && chmod +x /usr/local/bin/runtime-entrypoint.sh
 
 EXPOSE 2998
 ENTRYPOINT ["/usr/local/bin/runtime-entrypoint.sh"]
