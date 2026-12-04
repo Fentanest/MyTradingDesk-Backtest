@@ -299,13 +299,26 @@ def incomplete_exchange_listing_keeps_snapshot(s):
     s.get(EXCHANGE, FUNDS)
     prior = s.snapshot.read_bytes()
     assert len(json.loads(prior)[EXCHANGE[1:]]["data"]) == 5_000
-    # 5,000 rows but one repeated ticker: WTS' normalized map holds a single
-    # entry, so this is a partial response even though the row count matches.
-    s.mock.rows[EXCHANGE] = [[index + 1, "MOCK", "Nasdaq"] for index in range(5_000)]
+    separators = ("\x1c", "\x1d", "\x1e", "\x1f")
+
+    def info_suffix(index):
+        digits = []
+        for _ in range(7):
+            digits.append(separators[index % 4])
+            index //= 4
+        return "".join(digits)
+
+    # 5,000 rows whose tickers differ only by trailing ASCII information
+    # separators: Python str.strip() collapses every one to "MOCK" (WTS sees a
+    # single entry), while a trim that only follows Rust's Unicode whitespace
+    # would keep them distinct and accept the partial response.
+    s.mock.rows[EXCHANGE] = [
+        [index + 1, "MOCK" + info_suffix(index), "Nasdaq"] for index in range(5_000)
+    ]
     s.finish(s.start(), "SEC exchange listing is incomplete")
     s.get(EXCHANGE, FUNDS)
     assert s.snapshot.read_bytes() == prior
-    print("duplicate-ticker listing was rejected and the snapshot bytes survived")
+    print("info-separator duplicate-ticker listing was rejected and the snapshot survived")
 
 
 def main():

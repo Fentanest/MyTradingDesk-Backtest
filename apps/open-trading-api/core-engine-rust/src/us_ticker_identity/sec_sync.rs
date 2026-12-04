@@ -133,12 +133,19 @@ fn nonblank(value: &Value) -> bool {
     }
 }
 
+/// Python `str.strip()` also removes the ASCII information separators
+/// `\x1c`-`\x1f`, which Rust's Unicode `str::trim` keeps. WTS uses
+/// `str(row[t] or "").strip().upper()` (`us_sec.py:1233`), so match its set.
+fn python_whitespace(character: char) -> bool {
+    character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
+}
+
 /// WTS keeps a normalized ticker key (`str(t or "").strip().upper()`), so only
 /// a non-empty string is accepted here; non-strings fail closed.
 fn ticker_text(value: &Value) -> Option<String> {
     value
         .as_str()
-        .map(str::trim)
+        .map(|text| text.trim_matches(python_whitespace))
         .filter(|text| !text.is_empty())
         .map(str::to_uppercase)
 }
