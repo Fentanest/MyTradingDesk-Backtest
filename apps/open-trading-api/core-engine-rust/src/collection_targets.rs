@@ -211,7 +211,7 @@ impl MinuteLegDecision {
             Self::Admitted => None,
             Self::NotTarget => Some("수집 대상 아님"),
             Self::Trashed => Some("휴지통"),
-            Self::Unknown(_) => Some("수집 대상 확인 불가"),
+            Self::Unknown(_) => Some(TARGET_UNKNOWN_REASON),
             Self::MinuteDisabled(reason) => Some(reason),
         }
     }
@@ -234,10 +234,13 @@ impl Admission {
             Self::Admitted => None,
             Self::NotTarget => Some("수집 대상 아님"),
             Self::Trashed => Some("휴지통"),
-            Self::Unknown(_) => Some("수집 대상 확인 불가"),
+            Self::Unknown(_) => Some(TARGET_UNKNOWN_REASON),
         }
     }
 }
+
+/// 수집 대상 파일을 읽지 못해 판정할 수 없을 때의 거부 사유(정책 OFF 가 아닌 읽기 실패).
+pub(crate) const TARGET_UNKNOWN_REASON: &str = "수집 대상 확인 불가";
 
 /// 입구 판정이 equity 새 적재를 거부했다(요청을 만들지 않았다).
 #[derive(Debug)]
@@ -258,6 +261,11 @@ pub(crate) fn not_collected_reason(error: &anyhow::Error) -> Option<&str> {
     error
         .downcast_ref::<NotCollected>()
         .map(|refusal| refusal.reason.as_str())
+}
+
+/// 정책 거절이 아니라 수집 대상 파일을 읽지 못해 판정 불가인 경우(일시적 읽기 실패).
+pub(crate) fn not_collected_is_unreadable(error: &anyhow::Error) -> bool {
+    not_collected_reason(error) == Some(TARGET_UNKNOWN_REASON)
 }
 
 /// 문자열로만 전달되는 경로(결손 요청 sink)에서 거부 사유를 꺼낸다.
@@ -652,7 +660,7 @@ pub(crate) fn admit_equity_locked(
     match (admission.refusal(), guard) {
         (None, Some(guard)) => Ok(guard),
         (reason, _) => Err(anyhow::Error::new(NotCollected {
-            reason: reason.unwrap_or("수집 대상 확인 불가").to_string(),
+            reason: reason.unwrap_or(TARGET_UNKNOWN_REASON).to_string(),
         })),
     }
 }

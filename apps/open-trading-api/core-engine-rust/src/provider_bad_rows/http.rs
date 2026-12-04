@@ -52,7 +52,10 @@ fn reply(result: Result<Value>) -> Reply {
     match result {
         Ok(v) => (StatusCode::OK, Json(v)),
         Err(e) => {
-            if let Some(reason) = crate::collection_targets::not_collected_reason(&e) {
+            // Only a real policy OFF is a 409; an unreadable target file stays a retryable 503.
+            if let Some(reason) = crate::collection_targets::not_collected_reason(&e)
+                .filter(|_| !crate::collection_targets::not_collected_is_unreadable(&e))
+            {
                 return (StatusCode::CONFLICT, Json(json!({
                     "error": {"code": "not_collected", "message": reason, "resumable": false}
                 })));
@@ -195,5 +198,16 @@ mod pause_reply_tests {
         assert_eq!(v["error"]["code"], "not_collected");
         assert_eq!(v["error"]["message"], "분봉 수집 꺼짐");
         assert_eq!(v["error"]["resumable"], false);
+    }
+
+    #[test]
+    fn unreadable_collection_target_stays_retryable_503() {
+        let error = crate::collection_targets::NotCollected {
+            reason: crate::collection_targets::TARGET_UNKNOWN_REASON.into(),
+        };
+        let (status, Json(v)) = reply(Err(error.into()));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(v["error"]["code"], "badrow_state_unavailable");
+        assert_eq!(v["error"]["resumable"], true);
     }
 }
