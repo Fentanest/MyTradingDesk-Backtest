@@ -5765,7 +5765,7 @@ async fn run_deepen(
         .filter_map(|period| crate::candle_store::minute_ncnt(period).map(|ncnt| (period, ncnt)))
         .flat_map(|(period, ncnt)| symbols.iter().map(move |sym| (sym, period, ncnt)))
         .collect();
-    let seed_key = |(sym, period, _): &(&UsSymbol, &String, u32)| format!("{period}:{}", sym.symbol);
+    let seed_key = |(sym, _, ncnt): &(&UsSymbol, &String, u32)| format!("{ncnt:04}:{}", sym.symbol);
     seeds.sort_by_key(seed_key);
     rotate_after(&mut seeds, seed_key, &progress.deepen_cursor);
     'outer: for (sym, period, ncnt) in seeds {
@@ -5802,7 +5802,7 @@ async fn run_deepen(
         progress.current = format!("us:{sym_key}");
         progress.updated_at = Utc::now().to_rfc3339();
         progress.budget_left = budget.remaining;
-        progress.deepen_cursor = format!("{period}:{}", sym.symbol);
+        progress.deepen_cursor = seed_key(&(sym, period, ncnt));
         if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
             save_progress(&state.data_root, &progress);
             last_checkpoint = tokio::time::Instant::now();
@@ -7811,7 +7811,7 @@ mod tests {
             let campaign = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
             run_deepen(state.clone(), 1, false, None, campaign, false).await;
             let saved = load_progress(&root);
-            assert_eq!(saved.deepen_cursor, format!("1m:{symbol}"));
+            assert_eq!(saved.deepen_cursor, format!("0001:{symbol}"));
             assert_eq!(saved.budget_left, 0);
         }
         assert_eq!(*sent.lock().unwrap(), [json!("AAPL"), json!("MSFT")]);
@@ -7838,9 +7838,12 @@ mod tests {
         };
         let mut rows: Vec<_> = (0..955).rev().map(|i| minute_row(floor + (485 + i) * 60, 60)).collect();
         rows.extend((0..240).rev().map(|i| minute_row(floor + i * 60, 60)));
-        let mut bad = minute_row(floor + (23 * 60 + 10) * 60, 300);
+        let five_date = "2026-12-02";
+        let (_, _, five_floor) = incremental_minute_bounds(five_date).unwrap();
+        let five_start = five_floor + (23 * 60 + 15) * 60;
+        let mut bad = minute_row(five_start - 300, 300);
         bad["close"] = json!("malformed");
-        let five_minute = vec![minute_row(floor + (23 * 60 + 15) * 60, 300), bad];
+        let five_minute = vec![minute_row(five_start, 300), bad];
         let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let app_seen = seen.clone();
         let app_policy = policy.clone();
@@ -7848,6 +7851,7 @@ mod tests {
         off_doc["minute_collection_default"] = json!(false);
         let app = axum::Router::new().route("/v2/execute", axum::routing::post(
             move |axum::Json(request): axum::Json<Value>| {
+                assert_eq!(request["max_physical_attempts"], 1);
                 let body = request["body"]["g3203InBlock"].clone();
                 let (page, next) = if body["ncnt"] == 5 {
                     (five_minute.clone(), None)
@@ -7918,18 +7922,26 @@ mod tests {
             let seen = seen.lock().unwrap();
             assert_eq!(seen.iter().map(|body| body["cts_time"].as_str().unwrap()).collect::<Vec<_>>(),
                 ["", "111100", "111000"]);
+            assert!(seen.iter().all(|body|
+                (body["sdate"].as_str(), body["edate"].as_str(), body["ncnt"].as_u64())
+                    == (Some(sdate.as_str()), Some(edate.as_str()), Some(1))
+            ));
         }
 
         leg.period = "5m".into();
+        leg.target_date = five_date.into();
+        leg.bucket_id = five_date.into();
         assert!(matches!(collection_gate::scope(incremental::one(
             &root, &mut progress, &leg, &mut executor, &mut budget, &timing,
         )).await.unwrap(), incremental::Disposition::Settled(false)));
         let received = seen.lock().unwrap().last().unwrap().clone();
         assert_eq!((received["sdate"].as_str(), received["edate"].as_str(), received["ncnt"].as_u64()),
-            (Some(sdate.as_str()), Some(edate.as_str()), Some(5)));
+            (Some("20261201"), Some("20261202"), Some(5)));
         let csv = crate::candle_csv::read(&csv_path(&root, "5m", "AAPL")).unwrap();
         assert_eq!(csv.len(), 1);
-        assert_eq!(csv[0].candle.ts, floor + (23 * 60 + 15) * 60);
+        assert_eq!(csv[0].candle.ts, five_start);
+        assert_eq!(chrono::DateTime::from_timestamp(five_start, 0).unwrap().to_rfc3339(),
+            "2026-12-03T00:15:00+00:00");
         assert!(!csv[0].proof_id.is_empty());
         assert_eq!(provider_gaps_in_range(&root, "AAPL", "5m", &leg.target_date, &leg.target_date)
             .unwrap().unhandled, 1);
