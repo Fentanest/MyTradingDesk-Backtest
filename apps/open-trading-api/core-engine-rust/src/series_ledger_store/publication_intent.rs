@@ -2,6 +2,7 @@
 use super::*;
 use crate::series_ledger_store::{owner::Ticket, reader::ReadView};
 use serde::{Deserialize, Serialize};
+use std::{ffi::CString, os::fd::AsRawFd};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -158,6 +159,202 @@ pub(super) fn persist(
         handle.caps.max_metadata_root_bytes,
     )?;
     handle.namespace.sync_file_chain(&path, handle.uid)
+}
+
+/// The caller holds the canonical CSV lock, as for WAL append and recovery.
+pub(crate) fn cleanup_settled_publication(
+    data_root: &str,
+    coordinate: &str,
+    tx: &str,
+    permit: &NewWritePermit,
+    published: Option<&HotCommit>,
+) -> Result<bool> {
+    let handle = permit.handle();
+    let lock = handle.coordinate_lock(coordinate)?;
+    let _coordinate = lock
+        .try_lock()
+        .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "publication coordinate busy"))?;
+    let _metadata = lock_metadata_publication(handle)?;
+    cleanup(data_root, coordinate, tx, permit, Cleanup::Settled(published))
+}
+
+/// Called only after persist and while the write attempt still holds all locks.
+pub(super) fn cleanup_before_prepare(
+    data_root: &str,
+    coordinate: &str,
+    tx: &str,
+    permit: &NewWritePermit,
+    generation: u64,
+) -> Result<bool> {
+    cleanup(
+        data_root,
+        coordinate,
+        tx,
+        permit,
+        Cleanup::BeforePrepare(generation),
+    )
+}
+
+enum Cleanup<'a> {
+    Settled(Option<&'a HotCommit>),
+    BeforePrepare(u64),
+}
+
+fn cleanup(
+    data_root: &str,
+    coordinate: &str,
+    tx: &str,
+    permit: &NewWritePermit,
+    reason: Cleanup<'_>,
+) -> Result<bool> {
+    let handle = permit.handle();
+    permit.check_coordinate(Path::new(data_root), coordinate)?;
+    let active = read_active(handle)?;
+    let epoch = &active.ledger_epoch;
+    let dir = directory(epoch, coordinate, tx);
+    let intent_path = format!("{dir}/intent.json");
+    let read = |path: &str, cap| match handle.namespace.read(path, handle.uid, cap) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(error) if error.is_not_found() => Ok(None),
+        Err(error) => Err(error),
+    };
+    let Some(raw) = read(&intent_path, handle.caps.max_metadata_root_bytes)? else {
+        return Ok(false);
+    };
+    let intent: Intent =
+        serde_json::from_slice(&raw.bytes).map_err(|e| format::invalid(e.to_string()))?;
+    let generation = intent
+        .root
+        .target
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.strip_suffix(".json"))
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| format::invalid("publication cleanup generation"))?;
+    if intent.version != 1
+        || intent.coordinate != coordinate
+        || intent.tx_id != tx
+        || intent.ledger_epoch != *epoch
+        || intent.root.target != paths::root_ref(epoch, generation)
+    {
+        return Err(format::invalid("publication cleanup intent binding"));
+    }
+    let metadata_contains_coordinate = || -> Result<bool> {
+        Ok(latest(handle, coordinate, &mut HotWriteMetrics::default())?
+            .page
+            .entries
+            .iter()
+            .any(|entry| entry.store_ref == coordinate))
+    };
+    let wal_matches = match reason {
+        Cleanup::Settled(published) if active.metadata_generation >= generation => {
+            // The just-synced publication proves membership for this exact
+            // root. A later root or an explicit cleanup must verify its page.
+            let just_published = published.is_some_and(|commit| {
+                generation == active.metadata_generation
+                    && generation == commit.metadata_generation
+                    && epoch == &commit.epoch
+                    && commit.published_root_sha256.as_ref() == Some(&active.metadata_root_sha256)
+            });
+            if !just_published && !metadata_contains_coordinate()? {
+                return Ok(false);
+            }
+            let root_sha = if active.metadata_generation == generation {
+                active.metadata_root_sha256.clone()
+            } else {
+                handle
+                    .namespace
+                    .read(
+                        &intent.root.target,
+                        handle.uid,
+                        handle.caps.max_metadata_root_bytes,
+                    )?
+                    .sha256
+            };
+            if root_sha != intent.root.sha256 {
+                return Err(format::invalid("publication cleanup published root digest"));
+            }
+            crate::candle_wal::publication_applied(
+                data_root,
+                coordinate,
+                tx,
+                &intent.new_sha,
+                permit.view(),
+            )
+        }
+        Cleanup::BeforePrepare(expected)
+            if generation == expected
+                && active.metadata_generation < generation
+                && active.metadata_root_sha256 == intent.base_root_sha256 =>
+        {
+            if metadata_contains_coordinate()? {
+                return Ok(false);
+            }
+            crate::candle_wal::publication_not_prepared(data_root, coordinate, tx, permit.view())
+        }
+        _ => return Ok(false),
+    };
+    if !wal_matches.map_err(map_projection)? {
+        return Ok(false);
+    }
+
+    let identity = |raw: &paths::ReadFile| paths::FileIdentity {
+        dev: raw.dev,
+        inode: raw.inode,
+        bytes: raw.bytes.len() as u64,
+    };
+    // Validate all remaining files before unlinking any. Keep the intent until
+    // last so an interrupted cleanup can verify the same targets on retry.
+    let mut files = Vec::new();
+    for (path, blob, cap) in [
+        (
+            format!("{dir}/payload.json"),
+            &intent.payload,
+            handle.caps.max_coordinate_bytes,
+        ),
+        (
+            format!("{dir}/page.json"),
+            &intent.page,
+            handle.caps.max_metadata_page_bytes,
+        ),
+        (
+            format!("{dir}/root.json"),
+            &intent.root,
+            handle.caps.max_metadata_root_bytes,
+        ),
+        (
+            format!("{dir}/active.json"),
+            &intent.active,
+            handle.caps.max_metadata_root_bytes,
+        ),
+        (
+            reservation(epoch, generation),
+            &intent.root,
+            handle.caps.max_metadata_root_bytes,
+        ),
+    ] {
+        if let Some(raw) = read(&path, cap)? {
+            if raw.sha256 != blob.sha256 {
+                return Err(format::invalid("publication cleanup candidate digest"));
+            }
+            files.push((path, identity(&raw)));
+        }
+    }
+    files.push((intent_path, identity(&raw)));
+    handle.check_startup_write()?;
+    for (path, expected) in files {
+        handle.namespace.unlink_inode(&path, expected, handle.uid)?;
+    }
+    let (parent, name) = handle.namespace.parent(&dir)?;
+    let name = CString::new(name).map_err(|_| format::invalid("publication cleanup directory"))?;
+    if unsafe { libc::unlinkat(parent.0.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
+        return Err(StoreError::storage(
+            "publication cleanup directory",
+            io::Error::last_os_error(),
+        ));
+    }
+    parent.sync()?;
+    Ok(true)
 }
 
 fn read_reserved(
@@ -390,6 +587,7 @@ pub(crate) fn redo_new_coordinate(
             metadata_generation: candidate_active.metadata_generation,
             projection_digest: projection_digest(&payload.logical)?,
             metrics,
+            published_root_sha256: None,
         },
     };
     #[cfg(test)]

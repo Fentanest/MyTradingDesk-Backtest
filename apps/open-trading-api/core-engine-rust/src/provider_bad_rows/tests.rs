@@ -85,6 +85,31 @@ struct Fixture {
     root: String,
     now: DateTime<Utc>,
 }
+
+#[test]
+fn us_operational_policy_pin_rejects_revocation() {
+    let f = Fixture::new();
+    let raw = json!({"rsp_cd":"00000","g3204OutBlock1":[
+        {"date":"20030102","open":"broken","high":110,"low":90,"close":105,"volume":1}
+    ]}).to_string();
+    let mut proof = crate::candle_ingestion::ProviderProof {
+        provider: "ls".into(), endpoint_tr: "g3204".into(),
+        response_hash: crate::candle_csv::sha(raw.as_bytes()), raw_response: raw,
+        response_at: time(f.now), http_status: 200, ..Default::default()
+    };
+    let c = ingestion::Coordinate { market:"us", venue:"us", session:"regular", symbol:"AAPL", period:"D" };
+    let page = ingestion::classify(&f.root, "us-policy-pin", &c, &mut proof, None, |ts| Ok(Some(ts)), f.now, false).unwrap();
+    let id = page.labels[0].bad_item_id.as_ref().unwrap();
+    let item = load(&f.root).unwrap().items[id].clone();
+    let approved = mutate(&f.root, "approve", &f.mutation(&item, "op-us-pin-approve"), f.now).unwrap();
+    let before = policy::current(&f.root).unwrap();
+    before.check_coordinate(&f.root, "us", "AAPL", "D").unwrap();
+    drop(before.lock_coordinate(&f.root, "us", "AAPL", "D").unwrap());
+    mutate(&f.root, "revoke", &f.mutation(&approved.items[id], "op-us-pin-revoke"), f.now).unwrap();
+    assert_eq!(before.check_coordinate(&f.root, "us", "AAPL", "D").unwrap_err().to_string(), "approval_changed");
+    assert_eq!(before.lock_coordinate(&f.root, "us", "AAPL", "D").unwrap_err().to_string(), "approval_changed");
+    before.check_coordinate(&f.root, "us", "MSFT", "D").unwrap();
+}
 impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!(

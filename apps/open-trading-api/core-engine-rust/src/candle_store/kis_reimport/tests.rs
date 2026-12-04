@@ -502,6 +502,7 @@ async fn p5f1_middle_failure_resume_keeps_spent_budget_and_pages() {
     assert_eq!(first.calls, 2);
     assert_eq!(first.candidates[0].pages.len(), 1);
     assert_eq!(first.candidates[0].termination, "page_fetch_failed");
+    assert_eq!(first.candidates[0].consecutive_page_fetch_failures, 1);
     assert!(!first.candidates[0].comparison.eligible);
     let failure_path = f.staging.join(&spec.run_id).join("failures/0-2.json");
     let failure_bytes = std::fs::read_to_string(&failure_path).unwrap();
@@ -520,6 +521,8 @@ async fn p5f1_middle_failure_resume_keeps_spent_budget_and_pages() {
         .unwrap();
     assert_eq!(std::fs::read_to_string(failure_path).unwrap(), failure_bytes);
     assert_eq!(resumed.candidates[0].last_successful_call, Some(4));
+    assert_eq!(resumed.candidates[0].consecutive_page_fetch_failures, 0);
+    assert!(resumed.candidates[0].last_page_failure_class.is_none());
     assert_eq!(resumed.calls, 4);
     assert_eq!(resumed.remaining_calls, EXECUTION_CAP - 4);
     assert_eq!(resumed.candidates[0].remaining_calls, COORDINATE_CAP - 4);
@@ -534,6 +537,51 @@ async fn p5f1_middle_failure_resume_keeps_spent_budget_and_pages() {
         .is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     server.abort();
+}
+
+#[tokio::test]
+async fn permanent_page_fetch_failure_preserves_original_and_never_resends() {
+    let f = Fixture::new();
+    let spec = spec("D", "20260101", "20260720");
+    f.original(&spec.coordinates[0], &long_history());
+    let before = snapshot(&f.canonical);
+    let app = axum::Router::new().fallback(|| async {
+        (axum::http::StatusCode::BAD_GATEWAY, axum::Json(json!({
+            "page_failure":{"http_status":500,"classification":"http","msg_cd":"EGW00201"},
+            "error":"synthetic-private-text"
+        })))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for expected in 1..=3 {
+        let m = collect(&f.staging, &f.canonical, &url, &spec).await.unwrap();
+        assert_eq!(m.calls, expected);
+        assert_eq!(m.candidates[0].consecutive_page_fetch_failures, expected as u32);
+    }
+    server.abort();
+    let repeated = collect(&f.staging, &f.canonical, &url, &spec).await.unwrap();
+    let c = &repeated.candidates[0];
+    assert_eq!(repeated.calls, 3);
+    assert_eq!(c.termination, "permanent_page_fetch_failed");
+    assert_eq!(c.comparison.reasons, ["permanent_page_fetch_failed"]);
+    assert!(!c.comparison.eligible);
+    assert_eq!(c.failure_detail.as_deref(), Some("permanent_page_fetch_failed: http:500:EGW00201"));
+    let status = operator::status(&f.staging, &spec.run_id).unwrap();
+    assert_eq!(status["permanent_failure_count"], 1);
+    let failure = &status["coordinate_failures"][0];
+    assert_eq!(failure["coordinate"], json!(spec.coordinates[0]));
+    assert_eq!(failure["permanent_failure"], true);
+    assert!(failure["reason"].as_str().unwrap().contains("HTTP 500 · EGW00201"));
+    assert!(!status.to_string().contains("synthetic-private"));
+    let summaries = operator::coordinate_summaries(&f.staging, &spec.run_id).unwrap();
+    let candidate = &summaries["coordinates"][0]["candidate"];
+    assert_eq!(candidate["consecutive_page_fetch_failures"], 3);
+    assert_eq!(candidate["last_page_failure_class"], "http:500:EGW00201");
+    assert!(chrono::DateTime::parse_from_rfc3339(candidate["last_page_failure_at"].as_str().unwrap()).is_ok());
+    let receipt = apply_coordinate(&f.staging, &f.canonical, &spec, 0).await.unwrap();
+    assert_eq!(receipt.projection, "ineligible");
+    assert_eq!(snapshot(&f.canonical), before);
 }
 
 #[tokio::test]

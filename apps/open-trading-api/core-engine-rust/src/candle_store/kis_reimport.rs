@@ -150,6 +150,12 @@ pub(crate) struct Candidate {
     pub remaining_calls: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_successful_call: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    consecutive_page_fetch_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_page_failure_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_page_failure_at: Option<String>,
     /// Bounded safe stage/kind metadata (page/date for integrity; no paths or prices).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_detail: Option<String>,
@@ -163,6 +169,34 @@ pub(crate) struct Candidate {
     pending: Option<ResponseRef>,
     /// Provider raw/document references and before/after cursors, all below run root.
     pages: Vec<Pending>,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+const PERMANENT_PAGE_FETCH_FAILED: &str = "permanent_page_fetch_failed";
+const PAGE_FETCH_FAILURE_LIMIT: u32 = 3;
+
+fn safe_failure_code(failure: &Value) -> String {
+    // The gateway may include the upstream status and code in the safe evidence.
+    let provider = &failure["provider"];
+    let class = provider["classification"].as_str().or(failure["classification"].as_str());
+    let mut code = match class {
+        Some(class @ ("http" | "broker" | "transport" | "read" | "transport_or_read" | "parse")) => class.to_owned(),
+        _ => "request_contract".to_owned(),
+    };
+    if let Some(status) = provider["http_status"].as_u64().or(failure["http_status"].as_u64())
+        .filter(|status| (100..=599).contains(status))
+    {
+        code.push_str(&format!(":{status}"));
+    }
+    if let Some(msg_cd) = provider["msg_cd"].as_str().filter(|s| {
+        !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    }) {
+        code.push_str(&format!(":{msg_cd}"));
+    }
+    code
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -236,6 +270,9 @@ fn initialize(run: &Path, root: &Path, spec: &RunSpec) -> Result<Manifest> {
             pending: None,
             pages: vec![],
             last_successful_call: None,
+            consecutive_page_fetch_failures: 0,
+            last_page_failure_class: None,
+            last_page_failure_at: None,
             failure_detail: None,
             row_exceptions_applied: vec![],
             provider_bad_rows:vec![],
@@ -582,6 +619,10 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate, spec: &RunSp
 }
 
 fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Candidate, spec: &RunSpec) -> Result<()> {
+    if c.termination == PERMANENT_PAGE_FETCH_FAILED {
+        return Ok(());
+    }
+    c.row_exceptions_applied.clear();
     let original = (|| -> Result<Vec<Row>> {
         let rows = parse_csv(&read_fixed(
             run,
@@ -793,7 +834,9 @@ async fn collect_sources(staging_parent: &Path, canonical_root: &Path, gateway_u
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     for i in 0..manifest.candidates.len() {
         operator::check_stop(&run)?;
-        if manifest.candidates[i].original_ref.is_none() {
+        if manifest.candidates[i].original_ref.is_none()
+            || manifest.candidates[i].termination == PERMANENT_PAGE_FETCH_FAILED
+        {
             continue;
         }
         loop {
@@ -838,16 +881,29 @@ async fn collect_sources(staging_parent: &Path, canonical_root: &Path, gateway_u
                     Err(error) => {
                         let failure = error.downcast_ref::<kis_pages::PageFetchFailure>()
                             .cloned().unwrap_or_else(|| kis_pages::PageFetchFailure::new("request_contract", None, None, None));
+                        let failure = serde_json::to_value(failure)?;
+                        let observed_at = chrono::Utc::now().to_rfc3339();
                         let c = &manifest.candidates[i];
                         let evidence = json!({"run_id":spec.run_id,"spec_sha256":manifest.spec_sha256,
                             "coordinate_index":i,"coordinate":c.coordinate,"reservation":c.calls,
-                            "cursor":cursor,"observed_at":chrono::Utc::now().to_rfc3339(),
+                            "cursor":cursor,"observed_at":observed_at,
                             "failure":failure});
                         crate::candle_provenance::immutable(
                             &run.join(format!("failures/{i}-{}.json", c.calls)),
                             &serde_json::to_string(&evidence)?,
                         )?;
-                        manifest.candidates[i].termination = "page_fetch_failed".into();
+                        let c = &mut manifest.candidates[i];
+                        let safe_code = safe_failure_code(&failure);
+                        c.consecutive_page_fetch_failures += 1;
+                        c.last_page_failure_class = Some(safe_code.clone());
+                        c.last_page_failure_at = Some(observed_at);
+                        c.termination = "page_fetch_failed".into();
+                        if c.consecutive_page_fetch_failures >= PAGE_FETCH_FAILURE_LIMIT {
+                            c.termination = PERMANENT_PAGE_FETCH_FAILED.into();
+                            c.comparison.eligible = false;
+                            c.comparison.reasons = vec![PERMANENT_PAGE_FETCH_FAILED.into()];
+                            c.failure_detail = Some(format!("{PERMANENT_PAGE_FETCH_FAILED}: {safe_code}"));
+                        }
                         break;
                     }
                 };
@@ -897,6 +953,9 @@ async fn collect_sources(staging_parent: &Path, canonical_root: &Path, gateway_u
                     }
                     .into();
                     c.last_successful_call = Some(c.calls);
+                    c.consecutive_page_fetch_failures = 0;
+                    c.last_page_failure_class = None;
+                    c.last_page_failure_at = None;
                     c.pages.push(page);
                     c.pending = None;
                     save(&run, &manifest)?;
@@ -908,7 +967,6 @@ async fn collect_sources(staging_parent: &Path, canonical_root: &Path, gateway_u
             }
         }
         let c = &mut manifest.candidates[i];
-        c.row_exceptions_applied.clear();
         if let Err(e) = finish_coordinate(&run, canonical_root, i, c, spec) {
             // finish_coordinate supplies safe outer messages; do not format its error chain.
             c.failure_detail = Some(e.to_string().chars().take(512).collect());

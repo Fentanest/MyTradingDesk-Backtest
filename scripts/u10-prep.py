@@ -17,6 +17,12 @@ import time
 import uuid
 
 
+PERMANENT_PAGE_FETCH_FAILED = "permanent_page_fetch_failed"
+PAGE_FETCH_FAILURE_LIMIT = 3
+BURST_WINDOW_SECONDS = 300
+BURST_FAILURE_LIMIT = 5
+
+
 class Stop(RuntimeError):
     pass
 
@@ -508,11 +514,16 @@ class Runner:
                 or status.get("inspection_result", {}).get("inspection") != "complete"):
             raise Stop("application recheck retains failure")
         self.verify_settlement(batch, status, record=False)
-        excluded = {e["index"] for e in batch.get("excluded_provider_integrity", [])}
+        excluded = self.exclusions(batch)
         for j, coordinate in enumerate(batch["coordinates"]):
             detail = self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/" + batch["run_id"]
                                           + "?coordinate_index=" + str(j), deadline=deadline, guard=guard)
             receipt, settlement = detail.get("receipt") or {}, detail.get("settlement") or {}
+            exclusion = excluded.get(j)
+            if exclusion and exclusion["reason"] == PERMANENT_PAGE_FETCH_FAILED:
+                matches_exclusion = detail.get("candidate", {}).get("termination") == exclusion["termination"]
+            else:
+                matches_exclusion = detail.get("failure_summary") == ["candidate_integrity_or_proof_failed"]
             if (detail.get("run_id") != batch["run_id"] or detail.get("index") != j
                     or detail.get("coordinate") != coordinate
                     or detail.get("artifact_sha256") != batch["artifact_sha256"]
@@ -525,7 +536,7 @@ class Runner:
                         or settlement.get("result") not in ("settled", "unchanged_revision_or_already_settled")
                         or settlement.get("manifest_sha256") != batch["artifact_sha256"]))
                     or (j in excluded and (receipt or settlement or detail.get("eligible") is not False
-                        or detail.get("failure_summary") != ["candidate_integrity_or_proof_failed"]))):
+                        or not matches_exclusion))):
                 raise Stop("application coordinate settlement mismatch")
         if guard() is False:
             raise Stop("application recheck observation still unavailable")
@@ -534,6 +545,9 @@ class Runner:
         return status
 
     def run(self):
+        stopped_at = self.state.get("page_fetch_burst_stopped_at")
+        if stopped_at is not None and time.time() <= stopped_at + BURST_WINDOW_SECONDS:
+            raise Stop("page_fetch_failed short-window consecutive burst limit reached")
         # An uncertain delivery is replayed with exactly its prior binding/key.
         if self.state.get("pending"):
             p = self.state["pending"]
@@ -576,7 +590,9 @@ class Runner:
                         or snapshot.get("artifact_sha256") != status.get("artifact_sha256")
                         or len(details) != len(batch["coordinates"])):
                     raise Stop("coordinate snapshot binding mismatch")
-                if any(d.get("candidate", {}).get("termination") not in ("range_complete", "runtime_window_elapsed", "page_fetch_failed") for d in details):
+                if any(d.get("candidate", {}).get("termination") not in (
+                        "range_complete", "runtime_window_elapsed", "page_fetch_failed", PERMANENT_PAGE_FETCH_FAILED)
+                       for d in details):
                     raise Stop("ineligible/unsupported/cap/no-progress/provider contract failure")
                 records = self.exception_records(batch, status["artifact_sha256"], details)
                 self.page_fetch_failures(batch, status, details)
@@ -595,7 +611,9 @@ class Runner:
                 batch["row_exceptions"] = records
                 batch["excluded_provider_integrity"] = excluded
                 self.persist()
-                if all(d.get("candidate", {}).get("termination") == "range_complete" for d in details):
+                excluded_indices = self.exclusions(batch)
+                if all(j in excluded_indices or d["candidate"]["termination"] == "range_complete"
+                       for j, d in enumerate(details)):
                     break
                 if not status.get("remaining_calls"):
                     raise Stop("lifetime call cap exhausted")
@@ -608,14 +626,22 @@ class Runner:
                 raise Stop("artifact changed")
             batch["artifact_sha256"] = artifact
             self.persist()
+            if (self.family == "reimport" and batch.get("excluded_permanent_failures")
+                    and len(self.exclusions(batch)) == len(batch["coordinates"])):
+                batch["processed_without_apply"] = True
+                self.verify_settlement(batch, status)
+                continue
             self.action(i, "apply", dict(run_id=batch["run_id"], artifact_sha256=artifact, coordinates=[]))
             self.verify_settlement(batch, self.wait(batch, "application"))
+        permanent = [e for b in self.state["batches"] for e in b.get("excluded_permanent_failures", [])]
         self.state["summary"] = dict(
             applied_count=sum(b.get("applied_count", 0) for b in self.state["batches"]),
-            incomplete_count=sum(len(b.get("excluded_provider_integrity", [])) for b in self.state["batches"]),
+            incomplete_count=sum(len(self.exclusions(b)) for b in self.state["batches"]),
             row_exception_candidates=[r for b in self.state["batches"] for r in b.get("row_exceptions", [])],
             row_exception_applied=[r for b in self.state["batches"] if b.get("processed") for r in b.get("row_exceptions", [])
-                                  if r["index"] not in {e["index"] for e in b.get("excluded_provider_integrity", [])}])
+                                  if r["index"] not in self.exclusions(b)])
+        if permanent:
+            self.state["summary"].update(permanent_failure_count=len(permanent), permanent_failures=permanent)
         if not self.state["summary"]["row_exception_candidates"]:
             self.state["summary"].pop("row_exception_candidates")
             self.state["summary"].pop("row_exception_applied")
@@ -623,6 +649,12 @@ class Runner:
 
     def page_fetch_failures(self, batch, status, details):
         failures = batch.setdefault("page_fetch_failures", {})
+        progress = batch.setdefault("page_fetch_progress", {})
+        burst = self.state.setdefault("burst_page_fetch_failures", [])
+        burst_stopped_at = None
+        excluded = []
+        # The engine visits coordinates in manifest order. Within one coordinate,
+        # a committed page precedes the failure that ended its inspection round.
         for j, detail in enumerate(details):
             candidate = detail.get("candidate", {})
             key = str(j)
@@ -630,50 +662,86 @@ class Runner:
                     or detail.get("coordinate") != batch["coordinates"][j]
                     or detail.get("artifact_sha256") != status["artifact_sha256"]):
                 raise Stop("page_fetch_failed recovery binding mismatch")
-            if candidate.get("termination") != "page_fetch_failed":
-                # A reservation or pending response alone is not recovery. A
-                # committed page after the failed reservation is evidence; old
-                # states need no migration when the coordinate completed.
-                if key in failures and (candidate.get("termination") == "range_complete"
-                        or (candidate.get("last_successful_call", 0) > failures[key]["calls"])):
-                    failures[key]["consecutive"] = 0
+            termination = candidate.get("termination")
+            success_call = candidate.get("last_successful_call", 0)
+            complete = termination == "range_complete"
+            previous_success = progress.get(key, {})
+            if (success_call > previous_success.get("call", 0)
+                    or complete and not previous_success.get("complete")):
+                burst.clear()
+                progress[key] = dict(call=success_call, complete=complete)
+            prior = failures.get(key, {})
+            if prior and (complete or success_call > prior["calls"]):
+                prior["consecutive"] = 0
+            if termination not in ("page_fetch_failed", PERMANENT_PAGE_FETCH_FAILED):
                 continue
-            if (detail.get("run_id") != batch["run_id"] or detail.get("index") != j
-                    or detail.get("coordinate") != batch["coordinates"][j]
-                    or detail.get("artifact_sha256") != status["artifact_sha256"]
-                    or candidate.get("pending", True) is not None
+            if (candidate.get("pending", True) is not None
                     or not isinstance(candidate.get("cursor"), dict)
                     or candidate["cursor"].get("termination", True) is not None
                     or type(candidate.get("calls")) is not int or candidate["calls"] <= 0
-                    or not candidate.get("remaining_calls")
                     or status.get("applying") is not False or status.get("application_result")
                     or status.get("applied_count") or status.get("settled_count")):
                 raise Stop("page_fetch_failed resume binding/budget mismatch")
-            prior = failures.get(key, {})
-            if candidate.get("last_successful_call", 0) > prior.get("calls", 0):
-                prior["consecutive"] = 0
-            # Re-reading the same failed reservation (including process re-entry)
-            # must not count it twice or reset a previously reached stop limit.
-            if candidate["calls"] != prior.get("calls"):
-                failures[key] = dict(calls=candidate["calls"], consecutive=prior.get("consecutive", 0) + 1)
+            calls = candidate["calls"]
+            new_failure = calls != prior.get("calls")
+            consecutive = max(prior.get("consecutive", 0) + int(new_failure),
+                              candidate.get("consecutive_page_fetch_failures", 0))
+            permanent = termination == PERMANENT_PAGE_FETCH_FAILED or consecutive >= PAGE_FETCH_FAILURE_LIMIT
+            if not permanent and not candidate.get("remaining_calls"):
+                raise Stop("page_fetch_failed resume binding/budget mismatch")
+            observed_at = candidate.get("last_page_failure_at")
+            if new_failure:
                 self.state["page_fetch_failure_count"] = self.state.get("page_fetch_failure_count", 0) + 1
+                if observed_at is None:
+                    observed = time.time()
+                    observed_at = dt.datetime.fromtimestamp(observed, dt.timezone.utc).isoformat()
+                else:
+                    observed = dt.datetime.fromisoformat(observed_at).timestamp()
+                burst.append(observed)
+                latest_observed = max(burst)
+                burst[:] = [t for t in burst if latest_observed - t <= BURST_WINDOW_SECONDS]
+                if len(burst) >= BURST_FAILURE_LIMIT:
+                    burst_stopped_at = latest_observed
+            failures[key] = dict(calls=calls, consecutive=consecutive)
+            if permanent:
+                if detail.get("eligible") is not False:
+                    raise Stop("permanent page fetch failure must be ineligible")
+                observed_at = observed_at or prior.get("observed_at") or dt.datetime.now(dt.timezone.utc).isoformat()
+                failures[key]["observed_at"] = observed_at
+                excluded.append(dict(index=j, coordinate=detail["coordinate"],
+                                     reason=PERMANENT_PAGE_FETCH_FAILED, termination=termination,
+                                     run_id=batch["run_id"], artifact_sha256=status["artifact_sha256"],
+                                     failure_class=candidate.get("last_page_failure_class"),
+                                     observed_at=observed_at))
+        batch["excluded_permanent_failures"] = excluded
+        # Persist a reached limit even when a later coordinate succeeded in the
+        # same snapshot, so restart cannot submit a write after the alarm.
+        if burst_stopped_at is not None:
+            self.state["page_fetch_burst_stopped_at"] = burst_stopped_at
         self.persist()
-        if (any(f["consecutive"] >= 3 for f in failures.values())
-                or sum(f["consecutive"] for b in self.state["batches"]
-                       for f in b.get("page_fetch_failures", {}).values()) >= 10):
-            raise Stop("page_fetch_failed consecutive/unresolved limit reached")
+        if burst_stopped_at is not None:
+            raise Stop("page_fetch_failed short-window consecutive burst limit reached")
+
+    @staticmethod
+    def exclusions(batch):
+        return {e["index"]: e for key in ("excluded_provider_integrity", "excluded_permanent_failures")
+                for e in batch.get(key, [])}
 
     def verify_settlement(self, batch, status, record=True):
         self.check_run_approval(status)
         count = len(batch["coordinates"])
-        excluded = batch.get("excluded_provider_integrity", []) if self.family == "reimport" else []
+        excluded = self.exclusions(batch) if self.family == "reimport" else {}
         applied_count = count - len(excluded)
+        skipped = (self.family == "reimport" and batch.get("processed_without_apply")
+                   and count == len(excluded) and batch.get("excluded_permanent_failures")
+                   and status.get("inspection_result", {}).get("inspection") == "complete"
+                   and not status.get("inspecting") and not status.get("application_result"))
         historical = self.family == "period-reset" and recovered_reset_application(status, batch)
         if (count == 0 or not batch.get("run_id") or status.get("run_id") != batch["run_id"]
                 or any(type(status.get(k)) is not int for k in ("coordinate_count", "settled_count", "unsettled_count"))
                 or status.get("coordinate_count") != count or status.get("settled_count") != applied_count
                 or status.get("unsettled_count") != 0 or status.get("failed_count", 0) != 0
-                or (status.get("application_result", {}).get("application") != "complete" and not historical)
+                or (status.get("application_result", {}).get("application") != "complete" and not (historical or skipped))
                 or status.get("applying") is not False):
             raise Stop("application not fully settled")
         if self.family == "reimport" and status.get("applied_count") != applied_count:
@@ -681,11 +749,11 @@ class Runner:
         artifact = batch.get("artifact_sha256")
         if (not isinstance(artifact, str) or not re.fullmatch(r"[a-f0-9]{64}", artifact)
                 or status.get("artifact_sha256") != artifact
-                or any(e["artifact_sha256"] != artifact or e["run_id"] != batch["run_id"] for e in excluded)):
+                or any(e["artifact_sha256"] != artifact or e["run_id"] != batch["run_id"] for e in excluded.values())):
             raise Stop("settlement artifact mismatch")
         for saved in batch.get("row_exceptions", []):
             j = saved["index"]
-            if j in {e["index"] for e in excluded}:
+            if j in excluded:
                 continue
             detail = self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/" + batch["run_id"]
                                           + "?coordinate_index=" + str(j))
