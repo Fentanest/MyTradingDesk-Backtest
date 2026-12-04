@@ -2,7 +2,7 @@
  * mytradingdesk 디자인 토큰 — 단일 소스
  *
  * 근거: 저장소 루트 `DESIGN.md` (Notion Analysis).
- * 소비처: WTS strategy_builder/frontend의
+ * 소비처: WTS strategy_builder/frontend와 BT backtester/frontend의
  *         generated/frontend-shared (sync 스크립트로 복사)
  *
  * 이 파일만 고치면 두 Next.js 코드베이스가 같이 바뀐다. 앱별 :root 재정의 금지.
