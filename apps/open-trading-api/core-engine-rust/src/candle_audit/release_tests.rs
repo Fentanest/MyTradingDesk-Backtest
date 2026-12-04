@@ -91,12 +91,39 @@ impl Case {
         commit(&data, &h, OTHER, &rows(&data, OTHER, DAY)).unwrap();
         let good = fs::read(data.path().join(c)).unwrap();
         fs::write(data.path().join(c), b"damaged\n").unwrap();
-        let result = audit::inspect_and_record(
-            &h,
-            c,
-            Arc::new(AtomicBool::new(false)),
-            &audit::RecordContext::new("R:synthetic").unwrap(),
-        );
+        // The audit's real-time 25 ms fence fails closed (Busy/Changed = "retry")
+        // when this test is starved on a loaded host. Same contract and guard as
+        // candle_audit/tests.rs `stable_fixture_report`: retry only while nothing
+        // was recorded and the fixture bytes/recovery state are provably unchanged.
+        let before = tree_bytes(data.path());
+        let pending = h.recovery_status();
+        let mut attempt = 0;
+        let result = loop {
+            attempt += 1;
+            let result = audit::inspect_and_record(
+                &h,
+                c,
+                Arc::new(AtomicBool::new(false)),
+                &audit::RecordContext::new("R:synthetic").unwrap(),
+            );
+            if attempt < 5
+                && result.recording != audit::Recording::Recorded
+                && matches!(
+                    result.outcome,
+                    audit::Outcome::Busy | audit::Outcome::Changed
+                )
+            {
+                assert!(
+                    tree_bytes(data.path()) == before,
+                    "cannot retry changed fixture bytes"
+                );
+                assert_eq!(h.recovery_status(), pending, "cannot retry changed recovery state");
+                eprintln!("stable fixture retry={attempt}: {result:?}");
+                std::thread::yield_now();
+                continue;
+            }
+            break result;
+        };
         assert_eq!(
             result.recording,
             audit::Recording::Recorded,

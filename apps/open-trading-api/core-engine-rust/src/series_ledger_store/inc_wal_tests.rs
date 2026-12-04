@@ -1743,7 +1743,14 @@ fn wf2_concurrent_new_coordinates_retry_metadata_and_preserve_same_bucket() {
     let (release_a, wait_a) = mpsc::channel();
     let (release_b, wait_b) = mpsc::channel();
     let timeout = Duration::from_secs(5);
+    struct ReleaseB(mpsc::Sender<()>);
+    impl Drop for ReleaseB {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
     std::thread::scope(|scope| {
+        let release_b = ReleaseB(release_b);
         let first = scope.spawn(|| {
             let waited = Cell::new(false);
             writer::TEST_METADATA_ATTEMPT.with(|hook| {
@@ -1765,7 +1772,10 @@ fn wf2_concurrent_new_coordinates_retry_metadata_and_preserve_same_bucket() {
                     if !waited.replace(true) {
                         assert!(!acquired);
                         blocked.send(()).unwrap();
-                        wait_b.recv_timeout(timeout).unwrap();
+                        // Waits for the first commit's whole duration (fsyncs,
+                        // load-dependent), so no fixed bound: the main thread's
+                        // `ReleaseB` guard always releases it, even on panic.
+                        wait_b.recv().unwrap();
                     }
                 }));
             });
@@ -1773,9 +1783,9 @@ fn wf2_concurrent_new_coordinates_retry_metadata_and_preserve_same_bucket() {
         });
         contention.recv_timeout(timeout).unwrap();
         release_a.send(()).unwrap();
-        let first_result = first.join().unwrap();
-        release_b.send(()).unwrap();
-        first_result.unwrap();
+        let first_result = first.join();
+        drop(release_b);
+        first_result.unwrap().unwrap();
         second.join().unwrap().unwrap();
     });
     assert_applied(&data, &handle, COORDINATE);
