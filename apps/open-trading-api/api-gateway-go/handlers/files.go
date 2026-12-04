@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -28,7 +27,8 @@ func RegisterFiles(g fiber.Router, d *Deps) {
 	g.Get("/templates", func(c *fiber.Ctx) error {
 		out := make([]fiber.Map, 0)
 		seen := map[string]struct{}{}
-		for _, templatesDir := range strategyTemplatesDirs(d) {
+		dirs := strategyTemplatesDirs(d)
+		for _, templatesDir := range dirs {
 			entries, err := os.ReadDir(templatesDir)
 			if err != nil {
 				if os.IsNotExist(err) {
@@ -44,8 +44,11 @@ func RegisterFiles(g fiber.Router, d *Deps) {
 				if _, ok := seen[id]; ok {
 					continue
 				}
+				path := templateFile(dirs, templatesDir, e.Name())
+				if path == "" {
+					continue
+				}
 				seen[id] = struct{}{}
-				path := filepath.Join(templatesDir, e.Name())
 				parsed, err := parseStrategyFile(path)
 				if err != nil {
 					continue
@@ -120,7 +123,16 @@ func RegisterFiles(g fiber.Router, d *Deps) {
 		if err != nil {
 			return errJSON(c, fiber.StatusNotFound, "전략 예시 파일을 찾을 수 없습니다. 목록을 새로고침해 주세요.")
 		}
-		return c.Download(path, id+".kis.yaml")
+		raw, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			return errJSON(c, fiber.StatusNotFound, "전략 예시 파일을 찾을 수 없습니다. 목록을 새로고침해 주세요.")
+		}
+		if err != nil {
+			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+		}
+		c.Attachment(id + ".kis.yaml")
+		c.Set(fiber.HeaderContentType, "application/x-yaml; charset=utf-8")
+		return c.Send(raw)
 	})
 }
 
@@ -128,11 +140,8 @@ func templatePath(d *Deps, id string) (string, error) {
 	if strings.ContainsAny(id, "/\\") {
 		return "", fiber.NewError(fiber.StatusBadRequest, "파일을 찾을 수 없습니다. 목록에서 다시 선택해 주세요.")
 	}
-	for _, dir := range strategyTemplatesDirs(d) {
-		path := filepath.Join(dir, id+".kis.yaml")
-		if _, err := os.Stat(path); err == nil {
-			return path, nil
-		}
+	if path := findTemplateFile(strategyTemplatesDirs(d), id+".kis.yaml"); path != "" {
+		return path, nil
 	}
 	return "", fiber.NewError(fiber.StatusNotFound, "전략 예시 파일을 찾을 수 없습니다. 목록을 새로고침해 주세요.")
 }

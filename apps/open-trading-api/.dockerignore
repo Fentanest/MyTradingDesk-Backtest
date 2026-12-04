@@ -24,6 +24,7 @@
 !backtester/
 !backtester/templates/
 !backtester/templates/**
+!backtester/default-templates-legacy.sha256
 !backtester/lean_backend/
 !backtester/lean_backend/**
 !backtester/pyproject.toml

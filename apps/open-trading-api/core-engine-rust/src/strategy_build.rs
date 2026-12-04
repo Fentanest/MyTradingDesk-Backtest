@@ -3,7 +3,14 @@
 //! Extracted from `main.rs`. Pure functions used by the
 //! `/api/strategy/build` and `/api/strategy/preview` handlers.
 
-use std::path::PathBuf;
+use std::{
+    fs,
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+use sha2::{Digest, Sha256};
 
 use crate::{dsl, parser};
 
@@ -137,6 +144,29 @@ fn sanitize_strategy_name(raw: &str) -> String {
 }
 
 pub(crate) fn strategy_candidates(data_root: &str, id: &str) -> Vec<PathBuf> {
+    let image_dir = template_location(
+        "DEFAULT_TEMPLATES_DIR",
+        "/opt/mytradingdesk/default-templates",
+    );
+    let legacy_manifest = template_location(
+        "DEFAULT_TEMPLATES_LEGACY_MANIFEST",
+        "/opt/mytradingdesk/default-templates-legacy.sha256",
+    );
+    strategy_candidates_with_defaults(data_root, id, &image_dir, &legacy_manifest)
+}
+
+fn template_location(var: &str, default: &str) -> PathBuf {
+    std::env::var_os(var)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(default), PathBuf::from)
+}
+
+fn strategy_candidates_with_defaults(
+    data_root: &str,
+    id: &str,
+    image_dir: &Path,
+    legacy_manifest: &Path,
+) -> Vec<PathBuf> {
     let mut ids = vec![id.trim().to_string()];
     if let Some(custom_name) = id.trim().strip_prefix("custom:") {
         ids.push(format!("custom_{}", sanitize_strategy_name(custom_name)));
@@ -146,29 +176,160 @@ pub(crate) fn strategy_candidates(data_root: &str, id: &str) -> Vec<PathBuf> {
     }
 
     let mut candidates = Vec::new();
+    let shared_dir = Path::new(data_root).join("shared/strategies");
+    for alias in &ids {
+        candidates.push(shared_dir.join(format!("{alias}.kis.yaml")));
+        candidates.push(shared_dir.join(format!("{alias}.yaml")));
+    }
+
+    let disk_dir = Path::new(data_root).join("backtester/templates");
+    let managed = disk_dir.join(".default-templates-managed.sha256");
     for alias in ids {
-        candidates.push(
-            PathBuf::from(data_root)
-                .join("shared/strategies")
-                .join(format!("{alias}.kis.yaml")),
+        let name = format!("{alias}.kis.yaml");
+        let disk = disk_dir.join(&name);
+        let image = image_dir.join(&name);
+        let mut templates = [disk, image];
+        if prefer_image_template(
+            &templates[0],
+            &templates[1],
+            &name,
+            &managed,
+            legacy_manifest,
+        ) {
+            templates.swap(0, 1);
+        }
+        candidates.extend(
+            templates
+                .into_iter()
+                .chain([
+                    Path::new("backtester/templates").join(&name),
+                    Path::new("../backtester/templates").join(&name),
+                ])
+                .filter(|path| fs::metadata(path).is_ok_and(|info| info.is_file())),
         );
-        candidates.push(
-            PathBuf::from(data_root)
-                .join("shared/strategies")
-                .join(format!("{alias}.yaml")),
-        );
-        candidates.push(
-            PathBuf::from(data_root)
-                .join("backtester/templates")
-                .join(format!("{alias}.kis.yaml")),
-        );
-        candidates.push(
-            PathBuf::from("/opt/mytradingdesk/default-templates").join(format!("{alias}.kis.yaml")),
-        );
-        candidates.push(PathBuf::from("backtester/templates").join(format!("{alias}.kis.yaml")));
-        candidates.push(PathBuf::from("../backtester/templates").join(format!("{alias}.kis.yaml")));
     }
     candidates
+}
+
+fn prefer_image_template(
+    disk: &Path,
+    image: &Path,
+    name: &str,
+    managed: &Path,
+    legacy: &Path,
+) -> bool {
+    let (Some((disk, metadata)), Some((image, _))) = (
+        read_regular_template_file(disk),
+        read_regular_template_file(image),
+    ) else {
+        return false;
+    };
+    if disk == image {
+        return false;
+    }
+    let disk_sha = format!("{:x}", Sha256::digest(&disk));
+    let pending = managed.with_file_name(".default-templates-pending.sha256");
+    if let Some((data, _)) = read_regular_template_file(&pending) {
+        if let Some(record) = template_manifest_row(&data, name) {
+            let Ok(record) = std::str::from_utf8(record) else {
+                return false;
+            };
+            let mut fields = record.split_ascii_whitespace();
+            let (Some(new_sha), Some(old_id), Some(new_id)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return false;
+            };
+            let staged_base = fields.next();
+            if fields.next().is_some() {
+                return false;
+            }
+            let (identity, previous_identity) = template_file_identities(&metadata);
+            if identity == new_id && disk_sha == new_sha {
+                return true;
+            }
+            if previous_identity != old_id
+                || !staged_base.is_some_and(|staged_base| {
+                    template_staging_witness_matches(&pending, name, staged_base, new_id, new_sha)
+                })
+            {
+                return false;
+            }
+        }
+    } else if !fs::symlink_metadata(&pending)
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+
+    if let Some((data, _)) = read_regular_template_file(managed) {
+        if let Some(hash) = template_manifest_row(&data, name) {
+            return hash == disk_sha.as_bytes();
+        }
+    } else if !fs::symlink_metadata(managed)
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+
+    let row = format!("{disk_sha}  {name}");
+    read_regular_template_file(legacy).is_some_and(|(data, _)| {
+        data.split(|byte| *byte == b'\n')
+            .any(|line| line == row.as_bytes())
+    })
+}
+
+fn template_staging_witness_matches(
+    pending: &Path,
+    name: &str,
+    staged_base: &str,
+    identity: &str,
+    sha: &str,
+) -> bool {
+    let prefix = format!(".default-templates-staged.{name}.");
+    if !staged_base.starts_with(&prefix)
+        || staged_base.len() == prefix.len()
+        || staged_base
+            .bytes()
+            .any(|byte| byte == b'/' || byte == b'\\' || byte.is_ascii_whitespace() || byte == 0x0b)
+        || staged_base.ends_with(".kis.yaml")
+    {
+        return false;
+    }
+    read_regular_template_file(&pending.with_file_name(staged_base)).is_some_and(
+        |(data, metadata)| {
+            template_file_identities(&metadata).0 == identity
+                && format!("{:x}", Sha256::digest(&data)) == sha
+        },
+    )
+}
+
+fn template_file_identities(metadata: &fs::Metadata) -> (String, String) {
+    let current = format!("{}:{}:{}", metadata.ino(), metadata.len(), metadata.mtime());
+    let previous = format!("{current}:{}", metadata.nlink());
+    (current, previous)
+}
+
+fn template_manifest_row<'a>(data: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    data.split(|byte| *byte == b'\n').find_map(|line| {
+        let separator = line.windows(2).position(|pair| pair == b"  ")?;
+        (&line[separator + 2..] == name.as_bytes()).then_some(&line[..separator])
+    })
+}
+
+fn read_regular_template_file(path: &Path) -> Option<(Vec<u8>, fs::Metadata)> {
+    let expected = fs::symlink_metadata(path).ok()?;
+    if !expected.is_file() {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if expected.ino() != metadata.ino() || expected.dev() != metadata.dev() {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).ok()?;
+    Some((data, metadata))
 }
 
 fn dsl_condition_to_logic_node(condition: &dsl::Condition) -> parser::LogicNode {
@@ -300,4 +461,160 @@ fn operand_required_days(operand: &dsl::Operand, path: &str) -> Result<usize, St
         }
         _ => 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strategy_build_prefers_current_image_only_for_unedited_defaults() {
+        let root = std::env::temp_dir().join(format!(
+            "strategy-build-defaults-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = TempDir(&root);
+        let disk_dir = root.join("backtester/templates");
+        let image_dir = root.join("image");
+        let shared_dir = root.join("shared/strategies");
+        for dir in [&disk_dir, &image_dir, &shared_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let id = "fixture";
+        let name = "fixture.kis.yaml";
+        let disk = disk_dir.join(name);
+        let image = image_dir.join(name);
+        let legacy = root.join("legacy.sha256");
+        let managed = disk_dir.join(".default-templates-managed.sha256");
+        let old = b"version: 1";
+        let new = b"version: 2";
+        let row = format!("{:x}  {name}\n", Sha256::digest(old));
+
+        let first_readable = |id| {
+            strategy_candidates_with_defaults(root.to_str().unwrap(), id, &image_dir, &legacy)
+                .into_iter()
+                .find(|path| fs::read_to_string(path).is_ok())
+                .unwrap()
+        };
+
+        fs::write(&image, new).unwrap();
+        assert_eq!(first_readable(id), image);
+        fs::write(&disk, old).unwrap();
+        fs::write(&legacy, &row).unwrap();
+        assert_eq!(first_readable(id), image);
+        fs::remove_file(&legacy).unwrap();
+        fs::write(&managed, &row).unwrap();
+        assert_eq!(first_readable(id), image);
+        assert_eq!(fs::read(&disk).unwrap(), old);
+
+        // A hard-link backup can restore the exact pre-rename inode.
+        let pending = managed.with_file_name(".default-templates-pending.sha256");
+        let staged_base = format!(".default-templates-staged.{name}.test");
+        let staged = disk_dir.join(&staged_base);
+        let backup = root.join("hardlink");
+        fs::hard_link(&disk, &backup).unwrap();
+        let (_, old_id) = template_file_identities(&fs::metadata(&disk).unwrap());
+        let installed = b"version: B";
+        fs::write(&staged, installed).unwrap();
+        let (new_id, _) = template_file_identities(&fs::metadata(&staged).unwrap());
+        let installed_sha = format!("{:x}", Sha256::digest(installed));
+        fs::write(
+            &pending,
+            format!("{installed_sha} {old_id} {new_id} {staged_base}  {name}\n"),
+        )
+        .unwrap();
+        assert_eq!(first_readable(id), image);
+        fs::rename(&staged, &disk).unwrap();
+        assert_eq!(first_readable(id), image);
+        fs::rename(&backup, &disk).unwrap();
+        assert_eq!(fs::read(&disk).unwrap(), old);
+        // The prepared record survives, but its source disappeared in rename.
+        assert!(!staged.exists());
+        assert_eq!(first_readable(id), disk);
+        fs::hard_link(&disk, &backup).unwrap();
+        assert_eq!(
+            template_file_identities(&fs::metadata(&disk).unwrap()).1,
+            old_id
+        );
+        assert_eq!(first_readable(id), disk);
+
+        fs::write(
+            &pending,
+            format!("{installed_sha} INSTALLED {new_id} NONE  {name}\n"),
+        )
+        .unwrap();
+        assert_eq!(first_readable(id), disk);
+        fs::remove_file(&backup).unwrap();
+        assert_eq!(first_readable(id), disk);
+        fs::write(&disk, b"version: D").unwrap();
+        assert_eq!(first_readable(id), disk);
+
+        // A reseed can supersede a deleted override, even across an image
+        // which temporarily omits this template.
+        fs::write(&managed, format!("USER_MODIFIED  {name}\n")).unwrap();
+        fs::remove_file(&disk).unwrap();
+        let reseeded = b"version: C";
+        fs::write(&staged, reseeded).unwrap();
+        let (new_id, _) = template_file_identities(&fs::metadata(&staged).unwrap());
+        let reseeded_sha = format!("{:x}", Sha256::digest(reseeded));
+        fs::write(
+            &pending,
+            format!("{reseeded_sha} NONE {new_id} {staged_base}  {name}\n"),
+        )
+        .unwrap();
+        fs::rename(&staged, &disk).unwrap();
+        assert_eq!(first_readable(id), image);
+        fs::remove_file(&image).unwrap();
+        assert_eq!(first_readable(id), disk);
+        fs::write(&managed, format!("{reseeded_sha}  {name}\n")).unwrap();
+        fs::remove_file(&pending).unwrap();
+        fs::write(&image, new).unwrap();
+        assert_eq!(first_readable(id), image);
+
+        fs::write(&managed, &row).unwrap();
+        // A was managed, B matches a subsequent image, and C must leave B in place.
+        let edited = b"version: !";
+        fs::write(&disk, edited).unwrap();
+        fs::write(&image, edited).unwrap();
+        assert_eq!(first_readable(id), disk);
+        fs::write(&managed, format!("USER_MODIFIED  {name}\n")).unwrap();
+        fs::write(&legacy, format!("{:x}  {name}\n", Sha256::digest(edited))).unwrap();
+        fs::write(&image, new).unwrap();
+        assert_eq!(first_readable(id), disk);
+        assert_eq!(fs::read(&disk).unwrap(), edited);
+
+        // The same legacy bytes are a user restoration after C was managed.
+        fs::write(&managed, format!("{:x}  {name}\n", Sha256::digest(new))).unwrap();
+        fs::write(&legacy, &row).unwrap();
+        fs::write(&disk, old).unwrap();
+        assert_eq!(first_readable(id), disk);
+        fs::write(&managed, format!("USER_MODIFIED  {name}\n")).unwrap();
+        assert_eq!(first_readable(id), disk);
+        fs::remove_file(&image).unwrap();
+        assert_eq!(first_readable(id), disk);
+
+        fs::write(&image, new).unwrap();
+        let shared = shared_dir.join(name);
+        fs::write(&shared, b"version: saved").unwrap();
+        assert_eq!(first_readable(id), shared);
+
+        let shared_alias = shared_dir.join("custom_fixture.kis.yaml");
+        fs::write(&shared_alias, b"version: saved alias").unwrap();
+        fs::write(image_dir.join("custom:fixture.kis.yaml"), new).unwrap();
+        assert_eq!(first_readable("custom:fixture"), shared_alias);
+    }
+
+    struct TempDir<'a>(&'a Path);
+
+    impl Drop for TempDir<'_> {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.0);
+        }
+    }
 }
