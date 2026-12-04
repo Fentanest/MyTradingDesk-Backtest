@@ -8,6 +8,7 @@ use reqwest::{header, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
+    collections::HashSet,
     env, fs, io,
     path::{Path, PathBuf},
     time::Duration,
@@ -111,7 +112,11 @@ fn column(fields: &[Value], name: &str) -> usize {
 
 fn numeric(value: &Value) -> bool {
     match value {
-        Value::Number(number) => number.as_i64().is_some() || number.as_u64().is_some(),
+        // WTS drops a falsy 0 (`row[c] or ""`) and `"-1".isdigit()` is false.
+        Value::Number(number) => {
+            number.as_i64().is_some_and(|value| value > 0)
+                || number.as_u64().is_some_and(|value| value > 0)
+        }
         Value::String(text) => {
             let text = text.trim();
             !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
@@ -128,21 +133,33 @@ fn nonblank(value: &Value) -> bool {
     }
 }
 
-/// WTS completeness rule: only rows with a numeric cik and non-blank ticker
-/// count, and a refresh below 5,000 valid rows is rejected as partial.
+/// WTS keeps a normalized ticker key (`str(t or "").strip().upper()`), so only
+/// a non-empty string is accepted here; non-strings fail closed.
+fn ticker_text(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_uppercase)
+}
+
+/// WTS completeness rule: rows with a positive numeric cik and non-blank
+/// string ticker are collected into a map keyed by the uppercased ticker, and
+/// a refresh below 5,000 distinct keys is rejected as partial (`us_sec.py:886-894,
+/// 1216-1247, 1316-1328`).
 fn validate_exchange_listing(payload: &Value) -> Result<()> {
     let (fields, rows) = listing(payload, &["cik", "ticker", "exchange"])?;
     let (cik, ticker) = (column(fields, "cik"), column(fields, "ticker"));
-    let valid = rows
+    let tickers: HashSet<String> = rows
         .iter()
-        .filter(|row| {
-            row.as_array()
-                .is_some_and(|row| numeric(&row[cik]) && nonblank(&row[ticker]))
-        })
-        .count();
+        .filter_map(|row| row.as_array())
+        .filter(|row| numeric(&row[cik]))
+        .filter_map(|row| ticker_text(&row[ticker]))
+        .collect();
     ensure!(
-        valid >= MIN_EXCHANGE_ROWS,
-        "SEC exchange listing is incomplete: {valid} valid rows (< {MIN_EXCHANGE_ROWS})"
+        tickers.len() >= MIN_EXCHANGE_ROWS,
+        "SEC exchange listing is incomplete: {} valid tickers (< {MIN_EXCHANGE_ROWS})",
+        tickers.len()
     );
     Ok(())
 }

@@ -45,6 +45,7 @@ class Mock:
     def __init__(self):
         self.results = {}
         self.counts = {}
+        self.rows = {}
         self.requests = queue.Queue()
         self.release = threading.Event()
 
@@ -64,7 +65,9 @@ class Handler(BaseHTTPRequestHandler):
         else:
             count = mock.counts.get(self.path, 5_000)
             fields = EXCHANGE_FIELDS
-            data = [[index + 1, f"MOCK{index:05d}", "Nasdaq"] for index in range(count)]
+            data = mock.rows.get(self.path) or [
+                [index + 1, f"MOCK{index:05d}", "Nasdaq"] for index in range(count)
+            ]
         body = json.dumps({"fields": fields, "data": data}).encode()
         self.send_response(status)
         if retry_after:
@@ -296,11 +299,13 @@ def incomplete_exchange_listing_keeps_snapshot(s):
     s.get(EXCHANGE, FUNDS)
     prior = s.snapshot.read_bytes()
     assert len(json.loads(prior)[EXCHANGE[1:]]["data"]) == 5_000
-    s.mock.counts[EXCHANGE] = 1
+    # 5,000 rows but one repeated ticker: WTS' normalized map holds a single
+    # entry, so this is a partial response even though the row count matches.
+    s.mock.rows[EXCHANGE] = [[index + 1, "MOCK", "Nasdaq"] for index in range(5_000)]
     s.finish(s.start(), "SEC exchange listing is incomplete")
     s.get(EXCHANGE, FUNDS)
     assert s.snapshot.read_bytes() == prior
-    print("partial exchange listing was rejected and the snapshot bytes survived")
+    print("duplicate-ticker listing was rejected and the snapshot bytes survived")
 
 
 def main():
