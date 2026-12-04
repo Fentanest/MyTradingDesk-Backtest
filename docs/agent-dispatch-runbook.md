@@ -25,6 +25,8 @@
 
 2026-11-28 사용자 결정으로 Sol·Astra 는 6.2, Fable 은 5-2 로 맞췄다(11-21 6.2 결정이 같은 날 Hermes 전환 되돌리기 때 함께 풀렸던 것을 바로잡음).
 
+**속도(2026-12-04 사용자 결정):** Codex 는 모두 `settings.features.service_tier`=`ultrafast`(Sol·Terra 등), **Astra 만 `priority`(Fast)** 로 띄운다. 이미 떠 있는 Codex 세션도 `update_agent` 로 같은 값을 적용하고, 실행 중이면 멈췄다가 다시 시작해 적용한다. (12/02 「울트라패스트 해제」를 대체.)
+
 - 모드 대응: Codex `full-access` 는 기존 `--dangerously-bypass-approvals-and-sandbox`, Claude `bypassPermissions` 는 `--dangerously-skip-permissions`, antigravity `full-access` 는 agy `--dangerously-skip-permissions` 와 같은 취지다.
 - 에이전트 제목은 `<에이전트>-<작업>`(예: `neon-<작업>`, `neon-screen`, `neon-ops`, `neon-deputy`, `sol-<작업>`, `sonnet-<작업>`, `opus-review-<작업>`, `hydrogen-<작업>`, `astra-plan-<작업>`)으로 단다.
 - 총괄 자신은 사용자가 Paseo 앱에서 Fable(없으면 실제 확인한 Opus)로 띄운다. Claude 총괄이 없으면 대리(임시) 총괄은 표의 Neon 값으로 묶음 Neon과 다른 세션(`neon-deputy`)으로 띄우고, 첫 지시에 대리 총괄 역할과 `.team/HANDOFF.md` 경로를 적는다(2026-11-28 사용자 결정, Astra에서 변경). Claude 총괄이 돌아오면 `HANDOFF.md`로 인계받는다.
