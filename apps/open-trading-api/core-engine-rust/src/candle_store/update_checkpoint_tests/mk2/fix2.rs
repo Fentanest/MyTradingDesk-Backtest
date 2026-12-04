@@ -31,7 +31,8 @@ fn campaign_dirs(root: &str) -> usize {
 
 #[tokio::test]
 async fn mk2_fix2_campaign_journals_do_not_accumulate() {
-    let root = temp_data_root("mk2-fix2-retention");
+    let root_dir = temp_data_root("mk2-fix2-retention");
+    let root = root_dir.as_str().to_owned();
     let _cleanup = Cleanup(root.clone());
     let _owner = crate::series_ledger_store::test_owner(&root);
     seed_history(&root);
@@ -92,7 +93,8 @@ async fn mk2_fix2_cleanup_crash_replays_current_and_retries_history() {
         save_update_progress(&root, &p).unwrap();
         panic!("cleanup crash hook was not reached");
     }
-    let root = temp_data_root("mk2-fix2-crash");
+    let root_dir = temp_data_root("mk2-fix2-crash");
+    let root = root_dir.as_str().to_owned();
     let _cleanup = Cleanup(root.clone());
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 2);
@@ -195,7 +197,8 @@ async fn mk2_fix2_cleanup_crash_replays_current_and_retries_history() {
 
 #[test]
 fn mk2_fix2_failed_snapshot_never_deletes_history() {
-    let root = temp_data_root("mk2-fix2-snapshot-failure");
+    let root_dir = temp_data_root("mk2-fix2-snapshot-failure");
+    let root = root_dir.as_str().to_owned();
     let _cleanup = Cleanup(root.clone());
     let (mut p, _) = setup(&root, 2);
     seed_history(&root);
@@ -227,7 +230,8 @@ fn mk2_fix2_failed_snapshot_never_deletes_history() {
 
 #[tokio::test]
 async fn mk2_fix2_cleanup_failure_warns_and_campaign_continues() {
-    let root = temp_data_root("mk2-fix2-cleanup-failure");
+    let root_dir = temp_data_root("mk2-fix2-cleanup-failure");
+    let root = root_dir.as_str().to_owned();
     let _cleanup = Cleanup(root.clone());
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 2);

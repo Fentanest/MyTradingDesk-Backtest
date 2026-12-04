@@ -2,11 +2,8 @@
 
 #[test]
 fn wf2_unapplied_receipt_never_certifies_ingestion_coverage() {
-    let root = std::env::temp_dir().join(format!(
-        "wf2-coverage-{}-{}",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap()
-    ));
+    let root_dir = crate::test_temp::TestTempDir::new("wf2-coverage");
+    let root = root_dir.to_path_buf();
     let (owner, _calendar) = n7s9_2g_seed_rows(&root, &[("2026-09-18", 2)]);
     let member = n7s9_2g_member("2026-09-18");
     let root_str = root.to_str().unwrap();

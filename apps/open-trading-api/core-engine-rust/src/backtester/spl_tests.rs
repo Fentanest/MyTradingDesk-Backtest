@@ -473,7 +473,8 @@ fn spl_f1_b3_unverified_calendar_settlements() {
     let (_, _, plan) =
         prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default(), "kr").unwrap();
     // This directory is synthetic and empty; no operational data is read.
-    let empty = std::env::temp_dir().join(format!("spl-f1-calendar-{}", std::process::id()));
+    let empty_dir = crate::test_temp::TestTempDir::new("spl-f1-calendar");
+    let empty = empty_dir.to_path_buf();
     std::fs::create_dir_all(&empty).unwrap();
     let execution =
         super::prepare_bar_settlements(empty.to_str().unwrap(), &req, &candles, plan.as_ref())

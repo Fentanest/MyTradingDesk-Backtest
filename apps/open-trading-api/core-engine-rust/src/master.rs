@@ -754,14 +754,8 @@ fn decode_name(b: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn p5h_dir(label: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("p5h-master-{label}-{nanos}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn p5h_dir(label: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("p5h-master-{label}"))
     }
 
     fn p5h_zip(market: &str, count: usize) -> Vec<u8> {
@@ -997,7 +991,8 @@ mod tests {
 
     #[test]
     fn lifecycle_preserves_absence_relisting_and_code_reuse() {
-        let dir = std::env::temp_dir().join(format!("symbol_lifecycle_{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("symbol_lifecycle");
+        let dir = fixture_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let master_path = dir.join("symbols.json");
@@ -1054,8 +1049,8 @@ mod tests {
 
     #[test]
     fn lifecycle_corruption_and_duplicate_master_fail_closed() {
-        let dir =
-            std::env::temp_dir().join(format!("symbol_lifecycle_invalid_{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("symbol_lifecycle_invalid");
+        let dir = fixture_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let master_path = dir.join("symbols.json");
@@ -1079,7 +1074,8 @@ mod tests {
 
     #[test]
     fn point_in_time_membership_is_advisory_without_proof() {
-        let dir = std::env::temp_dir().join(format!("symbol_lifecycle_pit_{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("symbol_lifecycle_pit");
+        let dir = fixture_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         update_lifecycle_ledger(
@@ -1179,7 +1175,8 @@ mod tests {
 
     #[test]
     fn write_json_keeps_existing_list_when_the_new_one_collapses() {
-        let dir = std::env::temp_dir().join(format!("kis_master_floor_{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("kis_master_floor");
+        let dir = fixture_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("symbols.json");
@@ -1212,7 +1209,8 @@ mod uncover_d4_tests {
     use super::*;
     #[test]
     fn uncover_d4_catalog_absence_and_actual_read_errors_are_distinct() {
-        let root=std::env::temp_dir().join(format!("uncover-d4-{}",crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("uncover-d4");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let read=||point_in_time_membership_evidence(root.to_str().unwrap(),&["005930".into()],"2026-01-02","2026-01-03","warn");
         assert!(read().is_ok());

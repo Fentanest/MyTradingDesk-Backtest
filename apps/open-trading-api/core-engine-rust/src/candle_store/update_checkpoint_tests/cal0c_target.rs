@@ -32,10 +32,12 @@ impl UpdateExecutor for Replay<'_> {
     }
 }
 
-async fn status_and_observed(root: &str) -> (Value, Value) {
+pub(super) async fn status_and_observed(root: &str) -> (Value, Value) {
+    let _update_gate = crate::test_update_gate::kr().await;
     let state = fixture_engine(root, None);
     let axum::Json(status) =
         crate::store_routes::candle_update_status(axum::extract::State(state.clone())).await;
+    assert_eq!(status["running"], false);
     let axum::Json(summary) =
         crate::ingestion_observability::summary_handler(axum::extract::State(state)).await.unwrap();
     (status, summary["ingestion_observability"]["kr_incremental"].clone())
@@ -43,7 +45,8 @@ async fn status_and_observed(root: &str) -> (Value, Value) {
 
 #[tokio::test]
 async fn requested_daily_missing_row_reports_incomplete_then_recovers() {
-    let root = temp_data_root("requested-daily-gap");
+    let root_dir = temp_data_root("requested-daily-gap");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     use_real_writer_ledger(&root);
@@ -101,7 +104,8 @@ async fn requested_daily_missing_row_reports_incomplete_then_recovers() {
 
 #[tokio::test]
 async fn requested_daily_misses_exhaust_at_existing_limit_without_crediting_coverage() {
-    let root = temp_data_root("requested-daily-exhausted");
+    let root_dir = temp_data_root("requested-daily-exhausted");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001", "000002"]);
     let mut executor = FixtureExecutor::default();
@@ -141,7 +145,8 @@ async fn requested_daily_misses_exhaust_at_existing_limit_without_crediting_cove
 
 #[tokio::test]
 async fn requested_minute_missing_target_remains_pending_and_incomplete() {
-    let root = temp_data_root("requested-minute-gap");
+    let root_dir = temp_data_root("requested-minute-gap");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     let mut executor = FixtureExecutor::default();
@@ -160,7 +165,8 @@ async fn requested_minute_missing_target_remains_pending_and_incomplete() {
 
 #[tokio::test]
 async fn degate_daily_plan_without_calendar_stores_rows_and_preserves_provider_failure() {
-    let root = temp_data_root("degate-daily-plan");
+    let root_dir = temp_data_root("degate-daily-plan");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     use_real_writer_ledger(&root);
@@ -257,7 +263,8 @@ fn cal0c_probe_listing_budget_on_production_metadata_copy() {
 
 #[tokio::test]
 async fn uncover_partial_period_run_never_credits_another_period() {
-    let root = temp_data_root("uncover-period-isolation");
+    let root_dir = temp_data_root("uncover-period-isolation");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     let mut executor = FixtureExecutor::default();
@@ -277,7 +284,8 @@ async fn uncover_partial_period_run_never_credits_another_period() {
 
 #[tokio::test]
 async fn uncover_exhausted_target_actual_recollection_clears_failure_state() {
-    let root = temp_data_root("uncover-exhausted-recollected");
+    let root_dir = temp_data_root("uncover-exhausted-recollected");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     let mut executor = FixtureExecutor::default();
@@ -325,7 +333,8 @@ fn uncover_replay_from_start(root: &str, progress: &mut UpdateProgress) {
 
 #[tokio::test]
 async fn uncover_minute_partial_rows_and_midnight_resume_keep_requested_target() {
-    let root = temp_data_root("uncover-minute-replay");
+    let root_dir = temp_data_root("uncover-minute-replay");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     let mut scripted = FixtureExecutor::default();
@@ -396,7 +405,8 @@ async fn uncover_minute_partial_rows_and_midnight_resume_keep_requested_target()
 
 #[tokio::test]
 async fn uncover_daily_midnight_resume_widens_moving_window_for_frozen_target() {
-    let root = temp_data_root("uncover-daily-window-edge");
+    let root_dir = temp_data_root("uncover-daily-window-edge");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     let original = DateTime::parse_from_rfc3339("2026-08-19T12:10:00Z").unwrap().with_timezone(&Utc);
@@ -480,7 +490,8 @@ async fn uncover_c_provider_failure_then_fresh_scope_preserves_and_refreshes_act
             })
         }
     }
-    let root=temp_data_root("uncover-c-provider-retry-values");
+    let root_dir = temp_data_root("uncover-c-provider-retry-values");
+    let root = root_dir.as_str().to_owned();
     let _owner=crate::series_ledger_store::test_owner(&root);
     write_master(&root,&["000001","000002"]);
     use_real_writer_ledger(&root);

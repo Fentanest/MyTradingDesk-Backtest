@@ -93,6 +93,19 @@ run_step "Track 6 env 계약" \
 run_step "Track 9 생성물 드리프트" \
   "${TEST_PYTHON}" "${ROOT}/scripts/check-generated-drift.py"
 
+WTS_ROOT="${MTD_WTS_ROOT:-}"
+if [[ -z "${WTS_ROOT}" ]]; then
+  # 연결된 worktree에서도 BT 본저장소 옆의 WTS를 찾는다.
+  git_common_dir="$(git -C "${ROOT}" rev-parse --path-format=absolute --git-common-dir)"
+  WTS_ROOT="${git_common_dir%/*}/../mytradingdesk"
+fi
+if [[ -d "${WTS_ROOT}/apps/open-trading-api/frontend-shared" ]]; then
+  run_step "frontend-shared cross-repo drift" \
+    bash "${ROOT}/apps/open-trading-api/scripts/check-frontend-shared-drift.sh" "${WTS_ROOT}"
+else
+  echo "⏭️ frontend-shared cross-repo drift: 형제 WTS 경로 없음 — 건너뜀"
+fi
+
 if [[ "${validation_mode}" == "baseline" ]]; then
   run_step "시간대 행렬 (FAST, 기존 기본 판정)" \
     env MTD_TEST_PYTHON="${TEST_PYTHON}" R_TEST_PYTHON="${TEST_PYTHON}" \

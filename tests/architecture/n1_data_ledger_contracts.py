@@ -81,7 +81,6 @@ M2_RAW_ACCESS_OWNERS = {
     "apps/open-trading-api/core-engine-rust/src/n15_display_storage_tests.rs": "N15-R2 storage defense owner: isolated display-only WAL refusal regression",
     "scripts/m1-ledger-bench/m1_bench.rs": "frozen M1 historical benchmark",
     "scripts/m1-ledger-bench/m1b_probe.rs": "frozen M1 historical probe",
-    "scripts/test-m2-ledger-gates.py": "owner M2: isolated gate harness copy/export destination; no product ledger access",
 }
 
 
@@ -110,7 +109,7 @@ def _m2_repo_sources():
 
 def test_m2_repo_wide_raw_access_has_exact_owners():
     # Exact synthetic owners include INC-WAL-1 and MK-2; no directory exemption.
-    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 32
+    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 31
 
 
 def test_m2_repo_scanner_rejects_zero_and_new_unowned_consumer():

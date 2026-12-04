@@ -5,7 +5,7 @@
 //! Without a symbol master that run stops right after admission with
 //! universe_unavailable (no provider transport) and still writes its campaign,
 //! so starts are proven by the saved checkpoint, never by return values.
-//! UPDATE_GATE_TEST_LOCK serializes users of the process-wide UPDATE_RUNNING.
+//! The shared KR test lock serializes users of the process-wide UPDATE_RUNNING.
 use super::*;
 
 #[test]
@@ -32,8 +32,9 @@ fn restart_scheduled_fire_uses_checkpoint_and_original_fire_interval() {
 
 #[tokio::test]
 async fn restart_running_checkpoint_main_resume_keeps_one_campaign() {
-    let _serial = serial();
-    let root = temp_data_root("restart-running-one-campaign");
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("restart-running-one-campaign");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let state = fixture_engine(&root, None);
     let crashed = UpdateProgress {
@@ -70,7 +71,8 @@ async fn restart_running_checkpoint_main_resume_keeps_one_campaign() {
 
 #[tokio::test]
 async fn restart_drained_campaign_after_midnight_keeps_frozen_work() {
-    let root = temp_data_root("restart-midnight");
+    let root_dir = temp_data_root("restart-midnight");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     let mut e = FixtureExecutor::default();
@@ -109,12 +111,6 @@ fn at(hour: u32, minute: u32) -> chrono::NaiveDateTime {
     today().and_hms_opt(hour, minute, 0).unwrap()
 }
 
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    UPDATE_GATE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
 fn tick(state: &Arc<EngineState>, now: chrono::NaiveDateTime) -> bool {
     scheduled_fire_tick(state, "krx", &scheduled_periods(), 0, today(), now, (16, 10))
 }
@@ -139,8 +135,9 @@ async fn run_krx(root: &str, now: DateTime<Utc>, e: &mut FixtureExecutor) -> Res
 
 #[tokio::test]
 async fn fire_loss_rejected_admission_is_retried_then_completes() {
-    let _serial = serial();
-    let root = temp_data_root("fire-loss-admission");
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("fire-loss-admission");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let state = fixture_engine(&root, None);
     gate_released().await;
@@ -160,8 +157,9 @@ async fn fire_loss_rejected_admission_is_retried_then_completes() {
 
 #[tokio::test]
 async fn fire_loss_drained_manual_5m_resume_does_not_finish_scheduled_request() {
-    let _serial = serial();
-    let root = temp_data_root("fire-loss-5m");
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("fire-loss-5m");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let state = fixture_engine(&root, None);
     let manual = UpdateProgress {
@@ -193,8 +191,9 @@ async fn fire_loss_drained_manual_5m_resume_does_not_finish_scheduled_request() 
 
 #[tokio::test]
 async fn fire_loss_busy_gate_then_one_campaign_and_late_start_exits_under_gate() {
-    let _serial = serial();
-    let root = temp_data_root("fire-loss-gate");
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("fire-loss-gate");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let state = fixture_engine(&root, None);
     gate_released().await;
@@ -204,6 +203,12 @@ async fn fire_loss_busy_gate_then_one_campaign_and_late_start_exits_under_gate()
     }));
     assert!(tick(&state, at(16, 10)));
     assert_eq!(saved(&root), None, "gate busy: nothing started");
+    {
+        let observer_root = temp_data_root("fire-loss-observer");
+        let observe = super::cal0c_target::status_and_observed(observer_root.as_str());
+        tokio::pin!(observe);
+        assert!(futures::poll!(&mut observe).is_pending());
+    }
     release.send(()).unwrap();
     gate_released().await;
     assert!(tick(&state, at(16, 20)));
@@ -218,8 +223,9 @@ async fn fire_loss_busy_gate_then_one_campaign_and_late_start_exits_under_gate()
 
 #[tokio::test]
 async fn fire_loss_after_next_fire_previous_fire_starts_nothing() {
-    let _serial = serial();
-    let root = temp_data_root("fire-loss-window");
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("fire-loss-window");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let state = fixture_engine(&root, None);
     gate_released().await;
@@ -234,8 +240,9 @@ async fn fire_loss_after_next_fire_previous_fire_starts_nothing() {
 
 #[tokio::test]
 async fn fire_loss_nxt_starts_after_krx_holds_gate_past_midnight() {
-    let _serial = serial();
-    let root = temp_data_root("fire-loss-nxt");
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("fire-loss-nxt");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let state = fixture_engine(&root, None);
     let nxt_tick = |now| scheduled_fire_tick(&state, "nxt", &scheduled_periods(), 0, today(), now, (20, 30));
@@ -262,8 +269,9 @@ async fn fire_loss_nxt_starts_after_krx_holds_gate_past_midnight() {
 
 #[tokio::test]
 async fn fire_loss_admitted_run_with_save_failure_is_retried() {
-    let _serial = serial();
-    let root = temp_data_root("fire-loss-save-error");
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("fire-loss-save-error");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let state = fixture_engine(&root, None);
     // A read-only checkpoint directory makes the admitted run's save fail, so
@@ -287,8 +295,9 @@ async fn fire_loss_admitted_run_with_save_failure_is_retried() {
 
 #[tokio::test]
 async fn fire_loss_manual_d_only_run_leaves_no_done_marker() {
-    let _serial = serial();
-    let root = temp_data_root("fire-loss-manual");
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("fire-loss-manual");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let state = fixture_engine(&root, None);
     let manual = run_krx(&root, fixture_now(), &mut FixtureExecutor::default()).await.unwrap();
@@ -304,8 +313,9 @@ async fn fire_loss_manual_d_only_run_leaves_no_done_marker() {
 
 #[tokio::test]
 async fn fire_loss_finished_scheduled_run_stops_polling() {
-    let _serial = serial();
-    let root = temp_data_root("fire-loss-done");
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("fire-loss-done");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let state = fixture_engine(&root, None);
     gate_released().await;
@@ -320,7 +330,8 @@ async fn fire_loss_finished_scheduled_run_stops_polling() {
 
 #[tokio::test]
 async fn fire_loss_drained_campaign_resumes_same_day_other_stops_start_fresh() {
-    let root = temp_data_root("fire-loss-resume");
+    let root_dir = temp_data_root("fire-loss-resume");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     let mut e = FixtureExecutor::default();

@@ -262,3 +262,5 @@ and require explicit inspection. WF-2 coverage/PREPARE exclusion and readiness
 semantics continue to apply. — Codx
 
 `calendar_proof_id`는 기존 문자열 필드로 보존하며 빈 문자열을 허용한다. 이 필드와 행 proof 부속 파일은 정상 공급자 봉의 저장·원장 투영·읽기·백테스트 실행 허가가 아니다. 기존 nonempty 값은 보존하며 새 가짜 proof를 발급하지 않는다. `Complete`는 실제 작업/저장 처리 종료를 뜻하며 전체 시장 이력 완전성을 증명하지 않는다.
+
+**역내보내기 폐지(2026-12-02, B#24):** `series-ledger-tool export`(신형 원장을 옛 `series-date-ledger.json`으로 되돌리는 경로)와 `migration::export`·`ToolExclusivePurpose::Export`는 제거했다. 위 export 관련 서술은 폐지 전 이력이다. 운영 복구는 반영 전 데이터 사본(`data/bt-reflect-rollback-…`)과 호환 이미지의 함께 복원만 사용한다(`docs/deployment-runbook.md` 「BT-DEGATE 데이터 스냅샷·복귀」).

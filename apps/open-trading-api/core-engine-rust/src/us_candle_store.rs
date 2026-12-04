@@ -6078,15 +6078,8 @@ mod tests {
         PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn tmp_root(tag: &str) -> String {
-        let dir = std::env::temp_dir().join(format!(
-            "us-candle-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir.to_string_lossy().to_string()
+    fn tmp_root(tag: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("us-candle-{tag}"))
     }
 
     // ---- 요구 3: 규약 일관성 ------------------------------------------------
@@ -6098,7 +6091,8 @@ mod tests {
     /// 쌓인다. 봉 개수는 같아서 카운트로는 드러나지 않는다 — 그래서 값으로 못박는다.
     #[tokio::test]
     async fn store_round_trip_preserves_interval_start_labeling() {
-        let root = tmp_root("labeling");
+        let root_dir = tmp_root("labeling");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let fresh = ls_fresh_bars(1);
         // 정규장 개장 물량(56,235주)은 **09:30** 봉이어야 한다(구간 [09:30,09:31)).
@@ -6153,7 +6147,8 @@ mod tests {
     /// / `160100→160000 애프터`.
     #[tokio::test]
     async fn store_minute_bars_split_into_all_four_us_sessions() {
-        let root = tmp_root("sessions");
+        let root_dir = tmp_root("sessions");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let fresh = ls_fresh_bars(1);
         merge_write(&root, "1m", "AAPL", &to_store_candles(&fresh))
@@ -6241,7 +6236,8 @@ mod tests {
     /// 거짓 고지는 마커가 없는 것보다 나쁘다.
     #[test]
     fn bar_labeling_marker_declares_the_convention() {
-        let root = tmp_root("marker");
+        let root_dir = tmp_root("marker");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_bar_labeling_marker(&root);
         let text = std::fs::read_to_string(us_store_dir(&root).join(BAR_LABELING_MARKER))
@@ -6284,7 +6280,8 @@ mod tests {
     /// 늘리지 않고, 값은 나중 것이 이긴다.
     #[tokio::test]
     async fn merge_write_is_idempotent() {
-        let root = tmp_root("idem");
+        let root_dir = tmp_root("idem");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let bars = to_store_candles(&ls_fresh_bars(1));
         let n1 = merge_write(&root, "1m", "AAPL", &bars).await.unwrap();
@@ -6310,7 +6307,8 @@ mod tests {
     /// `normalize_daily_ts` 로 접힌다(국장 스토어와 같은 규약).
     #[tokio::test]
     async fn daily_series_collapses_to_one_row_per_date() {
-        let root = tmp_root("daily-dedup");
+        let root_dir = tmp_root("daily-dedup");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let day = NaiveDate::from_ymd_opt(2026, 8, 7)
             .unwrap()
@@ -6761,7 +6759,8 @@ mod tests {
     async fn w1_provider_breaker_keeps_unvisited_collection_checkpoints() {
         let _progress_serial = progress_test_guard();
         for coordinator_5xx in [false, true] {
-            let root = tmp_root("w1-provider-breaker");
+            let root_dir = tmp_root("w1-provider-breaker");
+            let root = root_dir.as_str().to_owned();
             let _owner = crate::series_ledger_store::test_owner(&root);
             let symbols = ["AAPL", "MSFT", "NVDA"];
             crate::collection_targets::test_admit(&root, &[], &symbols);
@@ -6864,13 +6863,13 @@ mod tests {
             }
             server.abort();
             let _ = server.await;
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[test]
     fn w1_replacement_freezes_unvisited_symbols_first_after_reload() {
-        let root = tmp_root("w1-superseded-order");
+        let root_dir = tmp_root("w1-superseded-order");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &[], &["A", "B", "C", "D"]);
         let universe = target_universe(&root).unwrap();
@@ -6908,7 +6907,6 @@ mod tests {
         };
         assert_eq!(members(&new_legs), members(&legs));
         assert_eq!(new_legs.len(), legs.len());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// One worker thread: immediate local failures must yield to /health/live,
@@ -6916,7 +6914,8 @@ mod tests {
     #[tokio::test]
     async fn c4_f2_collection_failures_yield_and_preserve_checkpoint() {
         let _progress_serial = progress_test_guard();
-        let root = tmp_root("c4-f2-liveness");
+        let root_dir = tmp_root("c4-f2-liveness");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &[], &["AAPL", "MSFT", "NVDA"]);
         let mut state = Arc::new(EngineState {
@@ -7003,7 +7002,8 @@ mod tests {
     /// 잠금이 비면 30초 틱이 시작한다.
     #[tokio::test]
     async fn blocked_target_campaign_is_pending_then_started_by_tick() {
-        let root = tmp_root("c3f1-pending");
+        let root_dir = tmp_root("c3f1-pending");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
         let state = Arc::new(EngineState {
@@ -7279,7 +7279,8 @@ mod tests {
 
     #[test]
     fn live2_period_aliases_read_the_same_native_files() {
-        let root = tmp_root("live2-period-aliases");
+        let root_dir = tmp_root("live2-period-aliases");
+        let root = root_dir.as_str().to_owned();
         for (alias, period) in [("1d", "D"), ("1w", "W"), ("1mo", "M"), ("1y", "Y")] {
             let path = csv_path(&root, period, "AAPL");
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -7299,7 +7300,8 @@ mod tests {
 
     #[test]
     fn universe_manifest_parse_failure_preserves_file() {
-        let root = tmp_root("universe-corrupt");
+        let root_dir = tmp_root("universe-corrupt");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = manifest_path(&root);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -7316,7 +7318,8 @@ mod tests {
     #[tokio::test]
     async fn universe_manifest_backfill_read_failure_preserves_resume() {
         let _progress_serial = progress_test_guard();
-        let root = tmp_root("universe-backfill-resume");
+        let root_dir = tmp_root("universe-backfill-resume");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = manifest_path(&root);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -7410,7 +7413,8 @@ mod tests {
 
     #[test]
     fn universe_manifest_read_keeps_active_frozen() {
-        let root = tmp_root("universe-frozen");
+        let root_dir = tmp_root("universe-frozen");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = manifest_path(&root);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -7437,7 +7441,8 @@ mod tests {
     /// 뺀 종목의 히스토리 조회에서 오히려 필요하다.
     #[test]
     fn manifest_answers_symbol_to_exchcd_without_ls_calls() {
-        let root = tmp_root("exchcd-index");
+        let root_dir = tmp_root("exchcd-index");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = manifest_path(&root);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -7621,7 +7626,8 @@ mod tests {
     /// 구간 한정 읽기는 파일 전체를 담지 않는다(경계 포함/제외 규약 확인).
     #[tokio::test]
     async fn range_read_is_inclusive_on_both_bounds() {
-        let root = tmp_root("range");
+        let root_dir = tmp_root("range");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let base = 1_786_000_000i64;
         let bars: Vec<Candle> = (0..10)
@@ -7639,7 +7645,8 @@ mod tests {
     /// 커버리지는 **현지(ET) 날짜**로 고지한다.
     #[tokio::test]
     async fn coverage_reports_local_dates() {
-        let root = tmp_root("coverage");
+        let root_dir = tmp_root("coverage");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let fresh = ls_fresh_bars(1);
         merge_write(&root, "1m", "AAPL", &to_store_candles(&fresh))
@@ -7656,7 +7663,8 @@ mod tests {
     /// 전수 읽기와 **같은 답**이 나와야 한다(1m 1년치는 14MB 라 전수 읽기는 금지다).
     #[tokio::test]
     async fn coverage_matches_a_full_scan_on_a_file_larger_than_the_tail_window() {
-        let root = tmp_root("coverage-big");
+        let root_dir = tmp_root("coverage-big");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         // 09:30 ET 부터 1분씩 400봉 — 파일이 4KB 를 훌쩍 넘는다.
         let base = et_epoch(
@@ -7707,7 +7715,8 @@ mod tests {
     /// 밖 요청 세 경우를 모두 0행으로 못박는다.
     #[tokio::test]
     async fn empty_store_yields_zero_rows_so_the_reader_falls_back_to_ls() {
-        let root = tmp_root("empty");
+        let root_dir = tmp_root("empty");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         // (1) `us/` 디렉터리 자체가 없다 — 배포 직후 상태.
         for tf in ["1m", "3m", "D", "W", "M", "Y"] {
@@ -7747,7 +7756,8 @@ mod tests {
     #[tokio::test]
     async fn partial_store_is_not_used_as_the_history_leg() {
         let _progress_serial = progress_test_guard();
-        let root = tmp_root("coverage-gate");
+        let root_dir = tmp_root("coverage-gate");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let bars = to_store_candles(&ls_fresh_bars(1)); // 20260806~20260807
         merge_write(&root, "1m", "AAPL", &bars).await.unwrap();
@@ -7808,7 +7818,8 @@ mod tests {
     /// 판정도 같은 결론이어야 `covered` 가 참이 되는 경로가 열리지 않는다.
     #[tokio::test]
     async fn misaligned_timeframes_never_take_the_store_leg() {
-        let root = tmp_root("grid");
+        let root_dir = tmp_root("grid");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         // 1m 을 하루치 채운다(라벨은 무관 — 라우팅만 본다).
         let base: Vec<Candle> = (0..60)
@@ -8290,7 +8301,8 @@ mod tests {
 
     #[test]
     fn m2_completion_status_without_owner_preserves_legacy_without_migration() {
-        let root = tmp_root("m2-status-readonly");
+        let root_dir = tmp_root("m2-status-readonly");
+        let root = root_dir.as_str().to_owned();
         let mut legacy = serde_json::to_value(UsProgress::default()).unwrap();
         legacy["completed"] = serde_json::json!(["us:AAPL:D"]);
         let raw = serde_json::to_vec(&legacy).unwrap();
@@ -8308,7 +8320,8 @@ mod tests {
     #[test]
     fn transient_parser_contention_does_not_cache_skipped_completion_migration() {
         let _progress_serial = progress_test_guard();
-        let root = tmp_root("completion-migration-parse-busy");
+        let root_dir = tmp_root("completion-migration-parse-busy");
+        let root = root_dir.as_str().to_owned();
         let owner = crate::series_ledger_store::test_owner(&root);
         *PROGRESS.lock().unwrap() = None;
         let parse = owner.parse.lock().unwrap();
@@ -8328,7 +8341,8 @@ mod tests {
     #[test]
     fn full_legacy_completion_ledger_migrates_losslessly_to_snapshot_and_journal() {
         let _progress_serial = progress_test_guard();
-        let root = tmp_root("completion-ledger-migration");
+        let root_dir = tmp_root("completion-ledger-migration");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         *PROGRESS.lock().unwrap() = None;
         let record = CompletionRecord {
@@ -8677,7 +8691,8 @@ mod tests {
     /// 이미 그 상태로 저장된 파일(2026-08-09 백필 산출물)이 자기 치유되어야 한다.
     #[tokio::test]
     async fn same_calendar_bucket_never_survives_as_two_rows() {
-        let root = tmp_root("us-bucket-fold");
+        let root_dir = tmp_root("us-bucket-fold");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let dir = us_store_dir(&root).join("M");
         std::fs::create_dir_all(&dir).unwrap();
@@ -9046,7 +9061,8 @@ mod c4_f1_tests {
     use super::*;
     #[test]
     fn c4_f1_ticker_period_retirement_preserves_other_symbols() {
-        let root = std::env::temp_dir().join(format!("c4-f1-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("c4-f1");
+        let root = root_dir.to_path_buf();
         let root = root.to_str().unwrap();
         let directory = Path::new(root).join("shared/candle-trash");
         std::fs::create_dir_all(&directory).unwrap();

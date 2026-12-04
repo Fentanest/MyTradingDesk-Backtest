@@ -71,6 +71,10 @@ mod candle_wal {
 #[path = "../src/historical_reader.rs"]
 #[allow(dead_code)]
 mod historical_reader;
+// Test-profile compilation of the shared sources also needs the temp-dir fixture.
+#[cfg(test)]
+#[path = "../src/test_temp.rs"]
+mod test_temp;
 #[path = "../src/candle_trash/predicate.rs"]
 mod candle_trash;
 

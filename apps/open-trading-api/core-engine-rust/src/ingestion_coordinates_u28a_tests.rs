@@ -6,11 +6,8 @@ fn u28a_holiday_label_reconcile_replay_and_coverage() {
         CalendarState,
     };
     use crate::data_integrity_ledger as ledger;
-    let root = std::env::temp_dir().join(format!(
-        "u28a-{}-{}",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap()
-    ));
+    let root_dir = crate::test_temp::TestTempDir::new("u28a");
+    let root = root_dir.to_path_buf();
     let root_s = root.to_str().unwrap();
     let owner = crate::series_ledger_store::test_owner(&root);
     n7s9_2g_write(root.join("shared/catalog/kr/symbols.json"), b"[]");
@@ -293,7 +290,8 @@ fn u28a_f1_rows(root: &Path, coordinate: &str, dates: &[&str]) -> Vec<crate::can
 #[test]
 fn u28a_f1_unavailable_bucket_does_not_block_wal_image() {
     use crate::{candle_expectations::CalendarState, data_integrity_ledger as ledger};
-    let root = std::env::temp_dir().join(format!("u28a-f1-wal-{}", crate::candle_wal::tx_id()));
+    let root_dir = crate::test_temp::TestTempDir::new("u28a-f1-wal");
+    let root = root_dir.to_path_buf();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let root_s = root.to_str().unwrap();
     let coordinate = "candle-store/krx/W/005930.csv";
@@ -350,8 +348,8 @@ fn u28a_f1_unavailable_bucket_does_not_block_wal_image() {
 #[test]
 fn u28a_f1_current_bucket_does_not_block_bootstrap_or_reconcile() {
     use crate::{candle_expectations::CalendarState, data_integrity_ledger as ledger};
-    let root =
-        std::env::temp_dir().join(format!("u28a-f1-reconcile-{}", crate::candle_wal::tx_id()));
+    let root_dir = crate::test_temp::TestTempDir::new("u28a-f1-reconcile");
+    let root = root_dir.to_path_buf();
     let owner = crate::series_ledger_store::test_owner(&root);
     let root_s = root.to_str().unwrap();
     n7s9_2g_write(
@@ -447,7 +445,8 @@ fn u28a_f1_current_bucket_does_not_block_bootstrap_or_reconcile() {
 #[test]
 fn u28a_f1_tuesday_wal_label_maps_to_monday_bucket() {
     use crate::{candle_expectations::CalendarState, data_integrity_ledger as ledger};
-    let root = std::env::temp_dir().join(format!("u28a-f1-label-{}", crate::candle_wal::tx_id()));
+    let root_dir = crate::test_temp::TestTempDir::new("u28a-f1-label");
+    let root = root_dir.to_path_buf();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let mut calendar = u28a_f1_calendar();
     for e in calendar

@@ -1001,8 +1001,8 @@ pub(crate) fn spawn_dispatcher(engine: Arc<EngineState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn temp(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("n7s9-lrh-retry-{name}-{}", std::process::id()))
+    fn temp(name: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("n7s9-lrh-retry-{name}"))
     }
     #[test]
     fn n7s9_lrh_retry_journal_rejects_caps_and_recovers_running_unknown() {
@@ -1471,6 +1471,7 @@ mod tests {
 
     #[tokio::test]
     async fn n7s9_2f_immediate_retry_preserves_failure_and_restart_dispatch() {
+        let _update_gate = crate::test_update_gate::us().await;
         let root = temp("go-rust-next-window");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("candle-store/update-campaigns")).unwrap();
@@ -1688,7 +1689,6 @@ mod tests {
                 "-v",
             ])
             .current_dir(gateway)
-            .env("GOCACHE", std::env::temp_dir().join("mtd-w-n7s9-2-go-cache"))
             .env("GOTOOLCHAIN", "local")
             .env("MTD_N14D_RUST_FIXTURE_URL", format!("http://{address}"))
             .env("MTD_N14D_OWNER", "us_period_incremental")
@@ -1784,7 +1784,6 @@ mod tests {
                 "-v",
             ])
             .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../api-gateway-go"))
-            .env("GOCACHE", std::env::temp_dir().join("mtd-w-n7s9-2-go-cache"))
             .env("GOTOOLCHAIN", "local")
             .env("MTD_N14D_RUST_FIXTURE_URL", format!("http://{address}"))
             .env("MTD_N14D_OWNER", "us_period_incremental")

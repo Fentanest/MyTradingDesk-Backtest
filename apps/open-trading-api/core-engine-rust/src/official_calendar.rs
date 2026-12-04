@@ -1354,12 +1354,8 @@ pub fn readiness(root: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    pub(crate) fn fixture() -> (std::path::PathBuf, Value) {
-        let root = std::env::temp_dir().join(format!(
-            "p8-c2-official-{}-{}",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+    pub(crate) fn fixture() -> (crate::test_temp::TestTempDir, Value) {
+        let root = crate::test_temp::TestTempDir::new("p8-c2-official");
         let package = calendar_contract::contract_dir().join("fixtures/official-calendar");
         let p: Value =
             serde_json::from_slice(&std::fs::read(package.join("parity.json")).unwrap()).unwrap();

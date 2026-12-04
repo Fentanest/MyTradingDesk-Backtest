@@ -440,7 +440,8 @@ mod u10_tests {
 
     #[test]
     fn shutdown_tracks_trash_maintenance_waiting_for_targets_lock() {
-        let root = std::env::temp_dir().join(format!("trash-drain-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("trash-drain");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let root = root.to_str().unwrap();
         let state = Arc::new(EngineState {
@@ -474,7 +475,8 @@ mod u10_tests {
 
     #[tokio::test]
     async fn u10_drain_closes_admission_preserves_commit_and_requires_actual_drain() {
-        let root = std::env::temp_dir().join(format!("u10-drain-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("u10-drain");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let root = root.to_str().unwrap();
         let collector = collector(root).unwrap();

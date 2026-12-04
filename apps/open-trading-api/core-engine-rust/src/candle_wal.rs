@@ -2071,10 +2071,8 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    fn root(name: &str) -> String {
-        let root = std::env::temp_dir().join(format!("n7d-{name}-{}", tx_id()));
-        fs::create_dir_all(&root).unwrap();
-        root.to_string_lossy().into_owned()
+    fn root(name: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("n7d-{name}"))
     }
     fn candle(ts: i64, close: f64) -> Candle {
         Candle::new(ts, close, close + 1.0, close - 1.0, close, 100.0)
@@ -2123,7 +2121,8 @@ mod tests {
     #[test]
     #[ignore = "F2 explicit release performance measurement"]
     fn f2_merge_release_performance() {
-        let root = root("f2-perf");
+        let root_dir = root("f2-perf");
+        let root = root_dir.as_str().to_owned();
         for period in ["D", "W"] {
             let path = Path::new(&root).join(format!("candle-store/krx/{period}/005930.csv"));
             for n in [2000, 5000, 10000] {
@@ -2218,7 +2217,8 @@ mod tests {
 
     #[test]
     fn p5b_kis_transition_preserves_legacy_segment_and_updates_kis_days() {
-        let root = root("p5b-cutover");
+        let root_dir = root("p5b-cutover");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
@@ -2268,7 +2268,8 @@ mod tests {
     #[test]
     fn p5i_f1_ls_last_period_hold_covers_index_and_equity() {
         for coordinate in ["candle-store/index/krx/M/001.csv", "candle-store/krx/M/005930.csv"] {
-            let root = root("p5i-f1-ls-tail");
+            let root_dir = root("p5i-f1-ls-tail");
+            let root = root_dir.as_str().to_owned();
             let _owner = crate::series_ledger_store::test_owner(&root);
             let path = Path::new(&root).join(coordinate);
             let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
@@ -2316,7 +2317,8 @@ mod tests {
 
     #[test]
     fn p5b_f2_confirmed_kis_split_after_ls_window_is_held() {
-        let root = root("p5b-f2-split");
+        let root_dir = root("p5b-f2-split");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
@@ -2360,7 +2362,8 @@ mod tests {
     #[test]
     fn p5b_f2_unknown_kis_overlap_is_held_for_u10() {
         const DAY: i64 = 1792713600; // 2026-10-23; post-aftermarket evidence remains required.
-        let root = root("p5b-f2-unknown");
+        let root_dir = root("p5b-f2-unknown");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
@@ -2395,7 +2398,8 @@ mod tests {
     #[test]
     fn p5b_f2_forming_kis_daily_can_become_confirmed() {
         const DAY: i64 = 1792713600; // 2026-10-23; pre-9/14 is archived under F2.
-        let root = root("p5b-f2-finalize");
+        let root_dir = root("p5b-f2-finalize");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
@@ -2461,7 +2465,8 @@ mod tests {
 
     #[test]
     fn f3_skipped_period_relabels_preserve_bucket_and_index() {
-        let root = root("f3-period-skip");
+        let root_dir = root("f3-period-skip");
+        let root = root_dir.as_str().to_owned();
         let path = Path::new(&root).join("candle-store/krx/W/005930.csv");
         // Two different KIS labels below a later LS boundary used to remove
         // the old row, skip insertion, then panic through the stale index.
@@ -2481,7 +2486,8 @@ mod tests {
     #[test]
     fn f1_provisional_retry_correction_and_final_protection() {
         const DAY: i64 = 1792713600; // F2 post-9/14 fixture.
-        let root = root("f1-observation");
+        let root_dir = root("f1-observation");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
@@ -2512,7 +2518,8 @@ mod tests {
     #[test]
     fn f1_regular_price_contradiction_and_changing_pages_stay_provisional() {
         const DAY: i64 = 1792713600; // F2 post-9/14 fixture.
-        let root = root("f1-contradiction");
+        let root_dir = root("f1-contradiction");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let minute_path = Path::new(&root).join("candle-store/krx/1m/005930.csv");
@@ -2627,7 +2634,8 @@ mod tests {
         panic!("crash fixture failed to reach stage");
     }
     fn crash(stage: u8) {
-        let root = root(&format!("crash-{stage}"));
+        let root_dir = root(&format!("crash-{stage}"));
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         create_parent(&path).unwrap();
@@ -2642,16 +2650,23 @@ mod tests {
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
-        while !Path::new(&root).join("stage-hit").exists() {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "child exited before stage {stage}"
-            );
-            assert!(Instant::now() < deadline, "child stage timeout");
+        let marker = Path::new(&root).join("stage-hit");
+        let expected = stage.to_string();
+        let hit = loop {
+            if fs::read_to_string(&marker).is_ok_and(|value| value == expected) {
+                break true;
+            }
+            if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                break false;
+            }
             std::thread::sleep(Duration::from_millis(10));
-        }
-        child.kill().unwrap();
+        };
+        // Reap the child before asserting: after publishing the marker it parks
+        // indefinitely, including when the parent timed out while descheduled.
+        let killed = child.kill();
         let status = child.wait().unwrap();
+        assert!(hit, "child did not reach stage {stage} before deadline: {status}");
+        killed.unwrap();
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(9));
         let wal = wal_path(&root, &coordinate(&root, &path).unwrap());
@@ -2753,7 +2768,8 @@ mod tests {
 
     #[test]
     fn torn_tail_is_truncated_but_middle_corruption_is_isolated() {
-        let root = root("corruption");
+        let root_dir = root("corruption");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let c = coordinate(&root, &path).unwrap();
@@ -2822,7 +2838,8 @@ mod tests {
     }
     #[tokio::test]
     async fn degate_marker_preserves_csv_loading_and_collection_receipt() {
-        let root = root("collection-isolated");
+        let root_dir = root("collection-isolated");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
@@ -2843,7 +2860,8 @@ mod tests {
     #[test]
     fn foreign_canonical_or_missing_evidence_is_recovery_conflict() {
         for damage in ["canonical", "proof", "raw"] {
-            let root = root(damage);
+            let root_dir = root(damage);
+            let root = root_dir.as_str().to_owned();
             let _ledger_owner = crate::series_ledger_store::test_owner(&root);
             let path = series(&root);
             let c = coordinate(&root, &path).unwrap();
@@ -2904,7 +2922,8 @@ mod tests {
     }
     #[test]
     fn kis_only_fills_ls_gaps_and_ls_recovers_with_a_new_transaction() {
-        let root = root("source-priority");
+        let root_dir = root("source-priority");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let ls = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
@@ -2968,7 +2987,8 @@ mod tests {
     }
     #[test]
     fn legacy_rows_are_readable_and_processing_is_complete() {
-        let root = root("legacy");
+        let root_dir = root("legacy");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         merge(
@@ -3004,7 +3024,8 @@ mod tests {
     }
     #[tokio::test]
     async fn concurrent_writers_preserve_both_rows() {
-        let root = root("writers");
+        let root_dir = root("writers");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let left = [candle(DAY, 100.0)];
         let right = [candle(DAY + 86400, 101.0)];

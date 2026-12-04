@@ -11,6 +11,9 @@ if [[ ! -x "${MTD_TEST_PYTHON}" ]]; then
 fi
 
 cd "${REPO_ROOT}"
+# 공용 venv의 editable 설치가 다른 체크아웃을 가리켜도 검사 대상 체크아웃의 backtester를 먼저 import한다.
+BACKTESTER_DIR="${REPO_ROOT}/apps/open-trading-api/backtester"
+export PYTHONPATH="${BACKTESTER_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 "${MTD_TEST_PYTHON}" -m pytest tests/architecture -q
 
 if [[ -z "${CORE_ENGINE_PREPARE_BIN:-}" ]]; then
