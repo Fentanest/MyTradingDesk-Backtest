@@ -440,8 +440,14 @@ pub(crate) async fn load_candle_map_with_requirements(
             summary.candles_by_symbol.insert(symbol.clone(), stored);
             continue;
         }
-        if req.is_us() && candle_interval.is_intraday() {
-            anyhow::bail!("historical_data_unavailable: {symbol} {store_tf} has no closed direct bars in the requested window");
+        if candle_interval.is_intraday() {
+            // The canonical minute source was read successfully but selected no
+            // rows for this symbol. Never fall back to legacy per-period parquet
+            // (single-source contract); keep iterating so other symbols and the
+            // request-wide provider-gap classification still run.
+            summary.cache_misses += 1;
+            summary.preroll_diagnostics.push(diagnostic);
+            continue;
         }
         let cache_path = cache_file_path(
             data_root,
@@ -1158,6 +1164,62 @@ mod tests {
         let loaded = load_candle_map(root.to_str().unwrap(), &req).await.unwrap();
         assert_eq!(loaded.candles_by_symbol["AAPL"], vec![first, second]);
         assert!(!root.join("candle-ingestion/row-proofs").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn write_rows(path: &Path, rows: &[Candle]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, rows.iter().map(|c| crate::candle_csv::Row::legacy(*c).encode()).collect::<String>()).unwrap();
+    }
+
+    fn minute_req(market: &str, symbols: &[&str], interval: &str) -> RunRequest {
+        RunRequest { market: market.into(), venue: Some(if market == "us" { "us" } else { "krx" }.into()),
+            session: Some(if market == "us" { "regular" } else { "J" }.into()),
+            symbols: symbols.iter().map(|s| s.to_string()).collect(),
+            start_date: "2026-01-02".into(), end_date: "2026-01-02".into(), interval: interval.into(),
+            initial_capital: 10000., krx_instruments: crate::backtester::krx_tick::fixture_instruments(), ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn kr_empty_canonical_minute_selection_never_uses_legacy_period_parquet() {
+        let root = std::env::temp_dir().join(format!("l9-kr-legacy-{}", crate::candle_wal::tx_id()));
+        let data_root = root.to_str().unwrap();
+        let req = minute_req("kr", &["005930"], "15m");
+        let day = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z").unwrap().timestamp();
+        let prior = Candle::new(day - 86400 + 60, 10., 12., 9., 11., 2.);
+        write_rows(&root.join("candle-store/krx/1m/005930.csv"), &[prior]);
+        let label = format!("{}_{}_{}", req.market_label(), req.venue_label(), req.candle_interval().unwrap().cache_label());
+        let legacy = cache_file_path(data_root, "005930", &label, &req.start_date, &req.end_date);
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        write_candles_parquet(&legacy, &[Candle::new(day + 900, 1., 999., 1., 999., 9.)]).unwrap();
+        let error = load_candle_map(data_root, &req).await.unwrap_err().to_string();
+        assert!(error.contains("historical_data_unavailable"), "{error}");
+        let rows: Vec<Candle> = (1..=15).map(|m| Candle::new(day + m * 60, 10., 12., 9., 11., 2.)).collect();
+        write_rows(&root.join("candle-store/krx/1m/005930.csv"), &[vec![prior], rows].concat());
+        let loaded = load_candle_map(data_root, &req).await.unwrap();
+        let bars = &loaded.candles_by_symbol["005930"];
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].high, 12.);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn us_symbol_with_empty_selected_range_does_not_block_other_symbols_or_missing_files() {
+        let root = std::env::temp_dir().join(format!("l9-us-empty-{}", crate::candle_wal::tx_id()));
+        let data_root = root.to_str().unwrap();
+        let day = chrono::DateTime::parse_from_rfc3339("2026-01-02T14:30:00Z").unwrap().timestamp();
+        write_rows(&root.join("candle-store/us/5m/AAA.csv"), &[Candle::new(day - 86400, 10., 12., 9., 11., 2.)]);
+        write_rows(&root.join("candle-store/us/5m/BBB.csv"), &[Candle::new(day, 10., 15., 9., 14., 5.)]);
+        let loaded = load_candle_map(data_root, &minute_req("us", &["AAA", "BBB"], "5m")).await.unwrap();
+        assert_eq!(loaded.candles_by_symbol["BBB"], vec![Candle::new(day, 10., 15., 9., 14., 5.)]);
+        assert_eq!(loaded.request_signal_count, 1);
+        // Every symbol empty: the request-wide classification decides, not a per-symbol early exit.
+        let error = load_candle_map(data_root, &minute_req("us", &["AAA"], "5m")).await.unwrap_err().to_string();
+        assert!(error.contains("no eligible signal bars"), "{error}");
+        // A direct file that is absent stays a fail-closed input error.
+        let missing = load_candle_map(data_root, &minute_req("us", &["CCC"], "5m")).await.unwrap_err().to_string();
+        assert!(missing.contains("historical_data_unavailable"), "{missing}");
+        assert!(!missing.contains("no eligible signal bars"), "{missing}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
