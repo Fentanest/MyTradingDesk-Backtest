@@ -34,6 +34,23 @@ use std::{
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct MinuteResume {
+    pub cursor: (String, String),
+    pub observed_target: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("minute_walk_deferred")]
+pub(super) struct MinuteWalkDeferred {
+    pub resume: MinuteResume,
+    pub policy_retired: bool,
+}
+
+tokio::task_local! {
+    pub(super) static MINUTE_WALK: (Option<MinuteResume>, Option<Instant>);
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Isolation {
     pub leg: UpdateLeg,
     pub state: UpdateCoordinateState,
@@ -56,6 +73,8 @@ pub(super) struct Isolation {
     /// Execution state to restore once the operator re-enables this minute leg.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_retired_execution: Option<Execution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minute_resume: Option<MinuteResume>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -415,6 +434,7 @@ pub(super) fn fresh(st: &UsUpdateState, leg: &UpdateLeg) -> Isolation {
         busy_provider_error: None,
         busy_provider_retry_at: None,
         policy_retired_execution: None,
+        minute_resume: None,
         state: UpdateCoordinateState {
             campaign_id: st.campaign_id.clone(),
             asset: "equity".into(),
@@ -930,19 +950,22 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         persist(root, st, budget)?; // inability to preserve intent means no provider call
         update_metrics::execution(false);
         let execution_timer = update_metrics::timer(update_metrics::Phase::Executor);
-        let result = collection_gate::with_deadline(
-            policy.deadline,
-            crate::candle_wal::collection_scope(
-                item.state.commit_intent.clone().unwrap_or_default(),
-                executor.execute(
-                    leg,
-                    Provider::Ls,
-                    budget,
-                    if one_ls_attempt_only {
-                        Some(physical_cap.unwrap_or(1).min(1))
-                    } else {
-                        physical_cap
-                    },
+        let result = MINUTE_WALK.scope(
+            (before_send.minute_resume.clone(), policy.deadline),
+            collection_gate::with_deadline(
+                policy.deadline,
+                crate::candle_wal::collection_scope(
+                    item.state.commit_intent.clone().unwrap_or_default(),
+                    executor.execute(
+                        leg,
+                        Provider::Ls,
+                        budget,
+                        if one_ls_attempt_only {
+                            Some(physical_cap.unwrap_or(1).min(1))
+                        } else {
+                            physical_cap
+                        },
+                    ),
                 ),
             ),
         )
@@ -962,6 +985,20 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             if !shutdown_gate::is_shutting_down(root) {
                 st.stopped_because = "collectors_paused".into();
             }
+            persist(root, st, budget)?;
+            return Ok(Disposition::Deferred);
+        }
+        if let Some(deferred) = result.as_ref().err().and_then(|error| error.downcast_ref::<MinuteWalkDeferred>()) {
+            let mut continuation = before_send.clone();
+            continuation.state.manual_retry_total_remaining = item.state.manual_retry_total_remaining;
+            continuation.state.manual_retry_ls_remaining = item.state.manual_retry_ls_remaining;
+            continuation.minute_resume = Some(deferred.resume.clone());
+            if deferred.policy_retired {
+                return persist_retired_minute(root, st, continuation, budget);
+            }
+            // A bounded slice traversed part of the same provider walk.
+            // Its call budget was charged; it did not consume a failure retry.
+            st.inflight = Some(continuation);
             persist(root, st, budget)?;
             return Ok(Disposition::Deferred);
         }
@@ -1549,6 +1586,32 @@ async fn run_inner<E: Executor>(
             persist(root, st, budget)?;
         }
     }
+    // D and period lanes have priority. With both minute queues ready, alternate
+    // the first slot across durable runs, even if only one call fits the budget.
+    if !recheck_paused && st.stopped_because.is_empty() && !budget.exhausted()
+        && policy.permits(StdDuration::ZERO)
+        && legs.get(st.next_leg).is_some_and(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
+    {
+        let historical = retries.iter().position(|(_, _, id, leg)| {
+            !current.contains(id) && crate::candle_store::minute_ncnt(&leg.period).is_some()
+                && !minute_refused(root, leg)
+        });
+        if let Some(index) = historical {
+            if st.carry_minute_first {
+                if let Some(item) = st.inflight.take() {
+                    st.isolated.insert(key(&item.leg), item);
+                }
+                let (_, _, _, leg) = retries.remove(index);
+                let _coordinate = collection_gate::coordinate(root, &leg).lock_owned().await;
+                one(root, st, &leg, executor, budget, policy).await?;
+                if let Some(item) = st.inflight.take() {
+                    st.isolated.insert(key(&item.leg), item);
+                }
+            }
+            st.carry_minute_first = !st.carry_minute_first;
+            persist(root, st, budget)?;
+        }
+    }
     let parallel = !recheck_paused && executor.fork().is_some() && st.stopped_because.is_empty();
     if parallel {
         parallel_update::run(root, st, legs, executor, budget, policy).await?;
@@ -1573,8 +1636,7 @@ async fn run_inner<E: Executor>(
             _ => break,
         }
     }
-    // Historical isolation must not delay the current frozen campaign.
-    // Keep its bounded serial policy, using only the remaining run window.
+    // Use any remaining window for bounded serial retries.
     for (_, _, _, leg) in retries.into_iter().take(UPDATE_COLD_RETRY_MAX).take(
         if recheck_paused || !st.stopped_because.is_empty() || st.next_leg < legs.len() {
             0
@@ -2469,6 +2531,37 @@ mod tests {
         assert_eq!(item.state.last_error_class, "provider_empty");
         assert!(item.state.last_error.contains("ls_no_data_without_proof"));
         assert!(item.state.resolved_at.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_daily_rotation_gives_current_and_carried_minutes_a_send_under_saturation() {
+        let root = root("b26-carry-fair");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00", "C01", "C02"]);
+        let minute = |symbol, date: &str| {
+            let mut item = leg(symbol);
+            item.period = "5m".into();
+            item.target_date = date.into();
+            item.bucket_id = date.into();
+            item
+        };
+        let mut checkpoint = state();
+        let old = minute(0, "2026-09-03");
+        checkpoint.isolated.insert(key(&old), fresh(&checkpoint, &old));
+        let mut executor = Fixture::default();
+        for (day, first) in [("2026-09-04", "C01"), ("2026-09-05", "C00")] {
+            checkpoint.target_date = day.into();
+            checkpoint.next_leg = 0;
+            checkpoint.done = 0;
+            checkpoint.campaign_id = format!("fixture-{day}");
+            let today = [minute(1, day), minute(2, day)];
+            run(&root, &mut checkpoint, &today, &mut executor, &mut RunBudget::new(1), &policy())
+                .await.unwrap();
+            assert_eq!(executor.calls.last().unwrap().0, first);
+            checkpoint = checked_update_state(&root, false).unwrap();
+        }
+        assert_eq!(executor.called_buckets, ["2026-09-04", "2026-09-03"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

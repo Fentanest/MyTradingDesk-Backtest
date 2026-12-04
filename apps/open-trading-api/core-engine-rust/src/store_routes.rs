@@ -315,6 +315,9 @@ pub(crate) async fn candle_backfill_start(
     let throttle = query.throttle_ms.unwrap_or(400).clamp(50, 5000);
     let venues = resolve_venues(query.venue.as_deref(), "krx,nxt");
     let force = query.force.unwrap_or(false);
+    if periods.is_empty() {
+        return Json(json!({"status": "invalid_periods", "periods": periods}));
+    }
     let started = candle_store::spawn_backfill(
         state.clone(),
         venues.clone(),
@@ -342,6 +345,9 @@ pub(crate) async fn candle_update_start(
     let periods = candle_store::parse_periods_arg(query.periods.as_deref());
     let throttle = query.throttle_ms.unwrap_or(250).clamp(50, 5000);
     let venues = resolve_venues(query.venue.as_deref(), "krx,nxt");
+    if periods.is_empty() {
+        return Json(json!({"status": "invalid_periods", "periods": periods}));
+    }
     let started =
         candle_store::spawn_update(state.clone(), venues.clone(), periods.clone(), throttle);
     Json(json!({
@@ -482,10 +488,10 @@ pub(crate) async fn us_candle_backfill_start(
         force: query.force.unwrap_or(false),
         ..Default::default()
     };
-    if let Some(raw) = query.periods.as_deref() {
-        let parsed = us_backfill_periods(raw);
-        if !parsed.is_empty() {
-            opts.periods = parsed;
+    if let Some(raw) = query.periods.as_deref().filter(|value| !value.trim().is_empty()) {
+        opts.periods = us_backfill_periods(raw);
+        if opts.periods.is_empty() {
+            return Json(json!({"status": "invalid_periods", "periods": opts.periods}));
         }
     }
     if let Some(days) = query.minute_days {
@@ -1962,6 +1968,35 @@ mod tests {
         for (period, day, bytes) in before {
             assert_eq!(serde_json::to_vec(&read(state.clone(), period, day).await["candles"]).unwrap(), bytes);
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_explicit_invalid_backfill_scope_does_not_start_or_reset_either_market() {
+        let root = std::env::temp_dir().join(format!("b26-invalid-periods-{}", crate::candle_wal::tx_id()));
+        let state = n7s9_2f_engine(&root, None);
+        let spy = crate::backfill_util::test_watch_worker_starts(&state.data_root);
+        let us_path = root.join("candle-store/_us_progress.json");
+        let kr_path = root.join("candle-store/_progress.json");
+        let update_path = root.join("candle-store/_update.json");
+        let us_before = br#"{"completed":["us:AAPL:1m"],"resume_edate":{"us:AAPL:1m":"20261123"}}"#;
+        let kr_before = br#"{"completed":["krx:005930:1m"],"current":"krx:005930:1m"}"#;
+        let update_before = br#"{"next_key":"krx:005930:1m"}"#;
+        std::fs::create_dir_all(us_path.parent().unwrap()).unwrap();
+        std::fs::write(&us_path, us_before).unwrap();
+        std::fs::write(&kr_path, kr_before).unwrap();
+        std::fs::write(&update_path, update_before).unwrap();
+        let query = json!({"periods":"bogus","force":true});
+        let us = us_candle_backfill_start(State(state.clone()), Query(serde_json::from_value(query.clone()).unwrap())).await.0;
+        let kr = candle_backfill_start(State(state), Query(serde_json::from_value(query).unwrap())).await.0;
+        for response in [us, kr] {
+            assert_eq!(response["status"], "invalid_periods");
+            assert_eq!(response["periods"], json!([]));
+        }
+        assert!(spy.snapshot().is_empty(), "no request may reach either worker");
+        assert_eq!(std::fs::read(us_path).unwrap(), us_before);
+        assert_eq!(std::fs::read(kr_path).unwrap(), kr_before);
+        assert_eq!(std::fs::read(update_path).unwrap(), update_before);
         std::fs::remove_dir_all(root).unwrap();
     }
 

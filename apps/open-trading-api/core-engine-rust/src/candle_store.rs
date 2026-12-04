@@ -398,8 +398,8 @@ pub fn minute_periods() -> Vec<String> {
 /// Normalize a `periods` query arg into stored period codes. Daily → uppercase
 /// D/W/M/Y; minute → lowercase "Nm". Empty/None → D/W/M/Y + configured minute.
 pub fn parse_periods_arg(raw: Option<&str>) -> Vec<String> {
-    if let Some(raw) = raw {
-        let parsed: Vec<String> = raw
+    if let Some(raw) = raw.filter(|value| !value.trim().is_empty()) {
+        return raw
             .split(',')
             .filter_map(|tok| {
                 let t = tok.trim();
@@ -412,9 +412,6 @@ pub fn parse_periods_arg(raw: Option<&str>) -> Vec<String> {
                 }
             })
             .collect();
-        if !parsed.is_empty() {
-            return parsed;
-        }
     }
     let mut out: Vec<String> = PERIODS.iter().map(|p| p.to_string()).collect();
     out.extend(minute_periods());
@@ -1339,7 +1336,26 @@ async fn backfill_symbol_period(
     progress
         .coordinates
         .insert(coordinate_id(&progress, &task), coordinate);
-    match kis_pages::collect(state, &task, &target, now, &mut progress, false).await? {
+    let outcome = if period == "1m" {
+        let hash = hex::encode(Sha256::digest(task.key.as_bytes()));
+        let checkpoint = store_dir(&state.data_root).join("minute-backfill").join(format!("{hash}.json"));
+        match std::fs::read(&checkpoint) {
+            Ok(bytes) => progress = serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let target = progress.target_date.clone();
+        let result = KIS_PAGE_CHECKPOINT.scope(
+            checkpoint.clone(), kis_pages::collect(state, &task, &target, now, &mut progress, false),
+        ).await?;
+        if matches!(result, UpdateProviderSuccess::Complete { .. }) {
+            std::fs::remove_file(checkpoint)?;
+        }
+        result
+    } else {
+        kis_pages::collect(state, &task, &target, now, &mut progress, false).await?
+    };
+    match outcome {
         UpdateProviderSuccess::Complete { rows, .. } => Ok(rows),
         _ => anyhow::bail!("KIS backfill not complete"),
     }
@@ -1590,7 +1606,14 @@ pub(crate) fn recover_manual_retry(
     crate::coordinate_retry::NativeRetryRecovery::BeforeIntent
 }
 
+tokio::task_local! { static KIS_PAGE_CHECKPOINT: PathBuf; }
+
 fn save_update_progress(data_root: &str, progress: &UpdateProgress) -> Result<()> {
+    if let Ok(result) = KIS_PAGE_CHECKPOINT.try_with(|path| {
+        crate::backfill_util::write_atomic(path, &serde_json::to_string(progress)?)
+    }) {
+        return result;
+    }
     if let Some(result) = parallel_update::save_worker(data_root, progress) {
         return result;
     }
@@ -2909,6 +2932,15 @@ pub(crate) fn classify_attempt_error(
     error: anyhow::Error,
 ) -> UpdateAttemptError {
     let message: String = format!("{error:#}").chars().take(512).collect();
+    if error.is::<MinuteCollectionUnavailable>() {
+        return UpdateAttemptError {
+            kind: UpdateErrorKind::Transient,
+            error_class: "minute_collection_not_admitted".into(),
+            message,
+            retry_after_secs: None,
+            proof_ids: vec![],
+        };
+    }
     if let Some(store_error) = error.downcast_ref::<crate::series_ledger_store::StoreError>() {
         if store_error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy {
             return UpdateAttemptError {
@@ -3953,6 +3985,88 @@ fn retire_kr_minute(progress: &mut UpdateProgress, id: &str) {
     state.execution_state = UpdateExecutionState::Settled;
 }
 
+// A retired coordinate belongs to its original venue and trading date. Save it
+// before replacing the active campaign, whose keyed journals may be cleaned up.
+fn preserve_retired_kr_minutes(root: &str, previous: &UpdateProgress) -> Result<()> {
+    let directory = store_dir(root).join("minute-carry");
+    for (id, coordinate) in &previous.coordinates {
+        if coordinate.minute_policy_execution.is_none() || coordinate.coverage_state.is_complete() {
+            continue;
+        }
+        anyhow::ensure!(coordinate.timeframe == "1m" && parse_target_date(&coordinate.bucket_id).is_some(),
+            "invalid retired minute coordinate");
+        let hash = hex::encode(Sha256::digest(id.as_bytes()));
+        let path = directory.join(format!("{}-{hash}.json", coordinate.bucket_id));
+        if path.try_exists()? {
+            continue; // an interrupted replacement may already have saved this coordinate
+        }
+        let checkpoint = UpdateProgress {
+            campaign_id: previous.campaign_id.clone(),
+            target_date: coordinate.bucket_id.clone(),
+            coordinates: BTreeMap::from([(id.clone(), coordinate.clone())]),
+            ..Default::default()
+        };
+        crate::backfill_util::write_atomic(&path, &serde_json::to_string(&checkpoint)?)?;
+    }
+    Ok(())
+}
+
+async fn resume_retired_kr_minutes<E: UpdateExecutor>(
+    root: &str,
+    executor: &mut E,
+    timing: &UpdateTiming,
+    started: std::time::Instant,
+) -> Result<()> {
+    let paths = match std::fs::read_dir(store_dir(root).join("minute-carry")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut paths = paths.map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort();
+    for path in paths.into_iter().filter(|path| path.extension().is_some_and(|ext| ext == "json")) {
+        if collection_gate::paused(root) || collection_gate::is_shutting_down(root) {
+            break;
+        }
+        let mut checkpoint: UpdateProgress = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let (_, coordinate) = checkpoint.coordinates.first_key_value().context("empty minute carry checkpoint")?;
+        let task = UpdateTask {
+            venue: coordinate.venue.clone(),
+            code: coordinate.symbol.clone(),
+            period: coordinate.timeframe.clone(),
+            key: completed_key(&coordinate.venue, &coordinate.symbol, &coordinate.timeframe),
+            catch_up: None,
+        };
+        let id = coordinate_id(&checkpoint, &task);
+        anyhow::ensure!(task.period == "1m" && checkpoint.coordinates.len() == 1
+            && checkpoint.coordinates.contains_key(&id), "invalid minute carry checkpoint");
+        if coordinate.coverage_state.is_complete() {
+            std::fs::remove_file(path)?;
+            continue;
+        }
+        if !kr_minute_leg_admitted(root, &task.venue, &task.code, &task.period) {
+            continue;
+        }
+        let coordinate = checkpoint.coordinates.get_mut(&id).expect("validated carry coordinate");
+        if let Some(execution) = coordinate.minute_policy_execution.take() {
+            coordinate.execution_state = execution;
+        }
+        let disposition = KIS_PAGE_CHECKPOINT.scope(
+            path.clone(), run_one_update_task(root, &mut checkpoint, &task, executor, timing, started),
+        ).await?;
+        if checkpoint.coordinates[&id].coverage_state.is_complete() {
+            std::fs::remove_file(path)?;
+        } else {
+            crate::backfill_util::write_atomic(&path, &serde_json::to_string(&checkpoint)?)?;
+        }
+        if !matches!(disposition, TaskDisposition::Settled) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn run_one_update_task<E: UpdateExecutor>(
     data_root: &str,
     progress: &mut UpdateProgress,
@@ -4292,6 +4406,15 @@ async fn run_one_update_task<E: UpdateExecutor>(
                 return Ok(TaskDisposition::Settled);
             }
             Err(error) => {
+                if error.error_class == "minute_collection_not_admitted" {
+                    let state = progress.coordinates.get_mut(&id).expect("coordinate");
+                    state.commit_intent = None;
+                    state.kis_attempts = attempts.saturating_sub(1);
+                    state.execution_state = UpdateExecutionState::KisQueued;
+                    retire_kr_minute(progress, &id);
+                    save_update_progress(data_root, progress)?;
+                    return Ok(TaskDisposition::Settled);
+                }
                 if error.error_class == "label_unverified" {
                     let state = progress.coordinates.get_mut(&id).expect("coordinate");
                     state.last_error_class = error.error_class.clone();
@@ -4687,6 +4810,12 @@ async fn run_update_admitted<E: UpdateExecutor>(
     } else {
         today
     };
+    if !resuming {
+        preserve_retired_kr_minutes(data_root, &previous)?;
+    }
+    if periods.iter().any(|period| period == "1m") {
+        resume_retired_kr_minutes(data_root, executor, &timing, std::time::Instant::now()).await?;
+    }
     let mut progress = if resuming {
         previous
     } else {
@@ -8636,6 +8765,92 @@ mod tests {
         assert_eq!(minute_ncnt("M"), None);
         assert_eq!(minute_ncnt("1mo"), None);
         assert_eq!(minute_ncnt("m"), None);
+    }
+
+    #[tokio::test]
+    async fn b26_kr_off_stops_page_reservations_and_resumes_old_venue_date_after_replacement() {
+        use crate::collection_targets::{self as targets, Market};
+        use serde_json::{json, Value};
+
+        let root = std::env::temp_dir().join(format!("b26-kr-minute-carry-{}", crate::candle_wal::tx_id()));
+        let data_root = root.to_str().unwrap();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::provider_bad_rows::tests::initialize(data_root);
+        targets::test_admit(&root, &["005930"], &[]);
+        let policy = targets::path(data_root, Market::Kr);
+        let on: Value = serde_json::from_slice(&std::fs::read(&policy).unwrap()).unwrap();
+        let mut off = on.clone();
+        off["minute_collection_default"] = json!(false);
+        let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen = calls.clone();
+        let mock_policy = policy.clone();
+        let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/005930",
+            axum::routing::get(move |axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
+                let mut sent = seen.lock().unwrap();
+                sent.push((query["to"].clone(), query["time"].clone()));
+                let rows: Vec<_> = if sent.len() == 1 {
+                    crate::backfill_util::write_atomic(&mock_policy, &off.to_string()).unwrap();
+                    (601..=720).collect()
+                } else {
+                    (540..=600).collect()
+                };
+                let rows: Vec<_> = rows.into_iter().rev().map(|minute| json!({
+                    "stck_bsop_date":"20260930","stck_cntg_hour":format!("{:02}{:02}00", minute / 60, minute % 60),
+                    "stck_oprc":"100","stck_hgpr":"110","stck_lwpr":"90","stck_prpr":"105","cntg_vol":"10"
+                })).collect();
+                let raw = json!({"rt_cd":"0","output2":rows}).to_string();
+                async move { axum::Json(json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes())})) }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(), ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(data_root).unwrap()),
+            data_root: data_root.into(), gateway_internal_url: url,
+            backtest_jobs: crate::backtester::JobStore::new(),
+        };
+        let task = UpdateTask { venue: "krx".into(), code: "005930".into(), period: "1m".into(),
+            key: "krx:005930:1m".into(), catch_up: None };
+        let mut d1 = UpdateProgress { campaign_id: "fixture-D1".into(), target_date: "2026-09-30".into(),
+            ..Default::default() };
+        let id = coordinate_id(&d1, &task);
+        d1.coordinates.insert(id.clone(), UpdateCoordinateState {
+            campaign_id: d1.campaign_id.clone(), asset: "equity".into(), market: "kr".into(),
+            venue: task.venue.clone(), symbol: task.code.clone(), timeframe: task.period.clone(),
+            bucket_id: d1.target_date.clone(),
+            kis_pages: Some(kis_pages::Journal::new("1m", "20260930", "20260930").unwrap()),
+            ..Default::default()
+        });
+        let mut executor = ProductionUpdateExecutor { state: &state, allow_rebase: true, max_physical_attempts: None };
+        let timing = UpdateTiming::production(&["krx".into()], 0);
+        assert!(matches!(run_one_update_task(data_root, &mut d1, &task, &mut executor,
+            &timing, std::time::Instant::now()).await.unwrap(), TaskDisposition::Settled));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(d1.coordinates[&id].minute_policy_execution.is_some());
+        assert_eq!(d1.coordinates[&id].kis_physical_calls, 1);
+        let path = csv_path(data_root, "krx", "1m", "005930");
+        assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 120);
+
+        preserve_retired_kr_minutes(data_root, &parallel_update::load(data_root).unwrap()).unwrap();
+        let d2 = UpdateProgress {
+            campaign_id: "fixture-D2".into(), target_date: "2026-10-01".into(), venues: vec!["nxt".into()],
+            ..Default::default()
+        };
+        save_update_progress(data_root, &d2).unwrap();
+        let active_before = std::fs::read(update_progress_path(data_root)).unwrap();
+        crate::backfill_util::write_atomic(&policy, &on.to_string()).unwrap();
+        resume_retired_kr_minutes(data_root, &mut executor, &timing, std::time::Instant::now()).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), [("20260930".into(), "235900".into()),
+            ("20260930".into(), "100000".into())]);
+        assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 181);
+        assert_eq!(std::fs::read(update_progress_path(data_root)).unwrap(), active_before);
+        assert_eq!(std::fs::read_dir(store_dir(data_root).join("minute-carry")).unwrap().count(), 0);
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -383,7 +383,7 @@ fn minute_periods(root: &str) -> Result<Vec<String>> {
         .minute_periods(market).map(str::to_owned).collect())
 }
 
-fn minute_leg_admitted(root: &str, code: &str, period: &str) -> bool {
+pub(crate) fn minute_leg_admitted(root: &str, code: &str, period: &str) -> bool {
     crate::collection_targets::evaluate_minute_leg(
         root, crate::collection_targets::Market::Us, code, period,
     ) == crate::collection_targets::MinuteLegDecision::Admitted
@@ -1696,9 +1696,11 @@ async fn fetch_minute(
     ncnt: u32,
     sdate: &str,
     edate: &str,
-    stop_before_local_date: &str,
+    stop_before_local_date: Option<&str>,
+    stop_before_start_ts: Option<i64>,
+    resume: Option<&(String, String)>,
     max_pages: u32,
-    guard: Option<&OverseasWalkGuard>,
+    guard: &OverseasWalkGuard,
 ) -> Result<OverseasChartFetch> {
     if shutdown_gate::paused(&state.data_root) {
         return Err(collection_gate::CollectorsPaused.into());
@@ -1716,20 +1718,26 @@ async fn fetch_minute(
     let fetched = timed_fetch(
         limit,
         &format!("ls g3203 {}{}/{ncnt}m", sym.exchcd, sym.symbol),
-        ls.fetch_overseas_minute_chart(
+        ls.walk_overseas_minute(
             &sym.exchcd,
             &sym.symbol,
             ncnt,
             sdate,
             edate,
             max_pages,
-            Some(stop_before_local_date),
-            guard,
+            stop_before_local_date,
+            stop_before_start_ts,
+            Some(guard),
+            Some(&state.data_root),
+            resume,
         ),
     )
     .await
     .with_context(|| format!("ls g3203 {}/{ncnt}m", sym.symbol))?;
     update_metrics::pages(fetched.pages);
+    if fetched.collection_interrupted && fetched.pages == 0 {
+        return Err(MinuteCollectionUnavailable.into());
+    }
     require_walk_progress(fetched, &format!("ls g3203 {}/{ncnt}m", sym.symbol))
 }
 
@@ -1957,6 +1965,8 @@ pub struct UsProgress {
     /// 빠진 채 앞뒤가 이어 붙는다).
     #[serde(default)]
     pub deepen_partial_day: HashSet<String>,
+    #[serde(default)]
+    pub deepen_cursor: String,
     /// g3203 이 과거 edate 를 무시한 것으로 **관측된** `SYMBOL:period` 와 그 근거.
     /// 킬 스위치는 서로 다른 종목 2개 이상에서 재현됐을 때만 선다.
     #[serde(default)]
@@ -2688,9 +2698,11 @@ async fn backfill_symbol_period(
                 ncnt,
                 floor,
                 &edate,
-                floor,
+                Some(floor),
+                None,
+                None,
                 allowed,
-                Some(&guard),
+                &guard,
             )
             .await
             .map(|fetched| (fetched, None))
@@ -3395,11 +3407,14 @@ fn verified_daily_zero(fetch: &OverseasChartFetch, target_trading_date: &str) ->
         && target.volume == 0.0
 }
 
-fn incremental_minute_bounds(edate: &str, target_trading_date: &str) -> (String, String) {
-    (
-        us_session::shift_yyyymmdd(edate, -6),
-        target_trading_date.replace('-', ""),
-    )
+fn incremental_minute_bounds(target: &str) -> Result<(String, String, i64)> {
+    let target = NaiveDate::parse_from_str(target, "%Y-%m-%d")?;
+    let previous = target - Duration::days(1);
+    Ok((
+        previous.format("%Y%m%d").to_string(),
+        target.format("%Y%m%d").to_string(),
+        us_session::local_naive_to_epoch(previous.and_hms_opt(20, 0, 0).unwrap()),
+    ))
 }
 
 /// Canonical daily requests end at their frozen target. The existing optional
@@ -3480,39 +3495,47 @@ async fn update_symbol_period(
     crate::candle_provenance::scope(async {
         let edate = us_session::today_local_yyyymmdd();
         if let Some(ncnt) = crate::candle_store::minute_ncnt(period) {
-            // 2 거래일 창(캘린더 6일)이면 주말·연휴를 건너 방금 닫힌 세션을 반드시 덮는다.
-            let (sdate, stop_before) = incremental_minute_bounds(&edate, target_trading_date);
+            let (sdate, minute_edate, floor) = incremental_minute_bounds(target_trading_date)?;
             let pages = budget.page_limit(minute_seed_pages(2));
-            let (guard, meter) = leg_guard(period, budget.walk_call_limit());
-            // The request keeps a multi-day sdate because LS interprets sdate==edate
-            // as "no lower bound". Pagination, however, stops as soon as the page
-            // crosses the exact target trading date: the canonical store already
-            // owns everything older. This is the measured hot-path reduction from
-            // roughly 190 pages to 66 pages for 25 symbols.
+            let (mut guard, meter) = leg_guard(period, budget.walk_call_limit());
+            let (resume, deadline) = incremental::MINUTE_WALK.try_with(Clone::clone).unwrap_or_default();
+            if let Some(deadline) = deadline {
+                guard.deadline = Some(guard.deadline.map_or(deadline, |walk| walk.min(deadline)));
+            }
             let fetched = fetch_minute(
                 state,
                 sym,
                 ncnt,
                 &sdate,
-                &edate,
-                &stop_before,
+                &minute_edate,
+                None,
+                Some(floor),
+                resume.as_ref().map(|resume| &resume.cursor),
                 pages,
-                Some(&guard),
+                &guard,
             )
             .await;
             // 백필과 같은 규율 — 실패해도 게이트를 쓴 만큼은 예산에서 뺀다.
             budget.spend_calls(meter.load(std::sync::atomic::Ordering::Relaxed));
             let fetched = fetched?;
             let bars = to_store_candles(&fetched.candles);
-            let badrows=crate::provider_bad_rows::ingestion::captured_ls(&state.data_root,&sym.symbol,period)?;
-            let complete = (!bars.is_empty() || badrows.labels.iter().any(|l|l.bad_item_id.is_some()))
-                && !fetched.truncated
-                && (fetched.end_signal.is_some() || fetched.reached_floor)
-                && fetched.candles.iter().any(|c| c.trading_date == target_trading_date);
+            let observed_target = resume.is_some_and(|resume| resume.observed_target)
+                || fetched.candles.iter().any(|c| c.trading_date == target_trading_date);
+            let complete = observed_target && !fetched.truncated
+                && (fetched.end_signal.is_some() || fetched.reached_floor);
             let write = merge_write(&state.data_root, period, &sym.symbol, &bars);
             let stored_rows = if complete { write.await? } else {
                 crate::candle_wal::collection_scope(String::new(), write).await?
             };
+            if let Some(cursor) = fetched.minute_continuation {
+                return Err(incremental::MinuteWalkDeferred {
+                    resume: incremental::MinuteResume { cursor, observed_target },
+                    policy_retired: fetched.collection_interrupted,
+                }.into());
+            }
+            if fetched.collection_interrupted {
+                return Err(MinuteCollectionUnavailable.into());
+            }
             anyhow::ensure!(complete,
                 "ls_no_data_without_proof: target minute walk missing or incomplete");
             return Ok(UpdatePeriodOutcome {
@@ -3633,34 +3656,32 @@ pub(crate) fn committed_target_proofs(
     symbol: &str,
     target: &str,
 ) -> Result<Vec<String>> {
-    if crate::provider_bad_rows::path(root).try_exists()? {
-        let gaps=provider_gaps_in_range(root, symbol, period, target, target)?;
-        if !gaps.item_ids.is_empty() && !crate::candle_csv::read(&csv_path(root,period,symbol))?.iter().any(|r|
-            (if period=="1m" {us_session::at(r.candle.ts).trading_date} else {chrono::DateTime::from_timestamp(r.candle.ts,0).map(|d|d.date_naive().to_string()).unwrap_or_default()})==target) {
-            return Ok(vec![]);
-        }
-    }
     let path = csv_path(root, period, symbol);
+    let rows = crate::candle_csv::read(&path)?;
+    let minute = crate::candle_store::minute_ncnt(period).is_some();
+    let belongs_to_target = |ts| {
+        if minute {
+            us_session::at(ts).trading_date == target
+        } else {
+            chrono::DateTime::from_timestamp(ts, 0)
+                .is_some_and(|date| date.date_naive().to_string() == target)
+        }
+    };
+    if crate::provider_bad_rows::path(root).try_exists()?
+        && !rows.iter().any(|row| belongs_to_target(row.candle.ts))
+        && !provider_gaps_in_range(root, symbol, period, target, target)?.item_ids.is_empty()
+    {
+        return Ok(vec![]);
+    }
     let coordinate = crate::candle_wal::coordinate(root, &path)?;
     anyhow::ensure!(
         crate::candle_wal::is_committed(root, &coordinate),
         "target WAL not committed/applied"
     );
-    let rows = crate::candle_csv::read(&path)?;
     crate::candle_provenance::verify(root, &coordinate, &rows)?;
-    let minute = crate::candle_store::minute_ncnt(period).is_some();
     let ids: std::collections::BTreeSet<_> = rows
         .iter()
-        .filter(|r| {
-            let day = if minute {
-                us_session::at(r.candle.ts).trading_date
-            } else {
-                chrono::DateTime::from_timestamp(r.candle.ts, 0)
-                    .map(|d| d.date_naive().to_string())
-                    .unwrap_or_default()
-            };
-            day == target && r.source != "legacy_unattributed" && !r.proof_id.is_empty()
-        })
+        .filter(|r| belongs_to_target(r.candle.ts) && r.source != "legacy_unattributed" && !r.proof_id.is_empty())
         .map(|r| r.proof_id.clone())
         .collect();
     anyhow::ensure!(!ids.is_empty(), "target row provenance missing");
@@ -4027,6 +4048,8 @@ pub struct UsUpdateState {
     /// Last visited minute coordinate's symbol and period, independent of its bucket.
     #[serde(skip_serializing_if = "String::is_empty")]
     minute_cursor: String,
+    // Rotate the first minute slot when both current and carry work are due.
+    carry_minute_first: bool,
     journal: parallel_update::Journal,
     /// Observation-only error. Never deserialize an error into writable state.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -4959,7 +4982,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             &env_str("US_CANDLE_UPDATE_AT_ET", US_UPDATE_AT_ET_DEFAULT), US_UPDATE_AT_ET_DEFAULT_HM,
         );
         let next_daily = next_et_fire_after(started.timestamp(), hour, minute);
-        let seconds = (next_daily - Utc::now().timestamp()).max(0) as u64;
+        let seconds = minute_lane_seconds(next_daily, &st.daily_retries, Utc::now().timestamp());
         policy.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds));
     }
     if let Err(error) = incremental::run(
@@ -4975,7 +4998,19 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         tracing::error!("us candle update stopped before losing durable progress: {error:#}");
     } else if !has_minute_work {
         run_period_after_daily(&state, max_calls).await;
+    } else if st.resume_pending && st.stopped_because == "window_exceeded"
+        && st.daily_retries.iter().any(|retry| retry_due_at(&retry.retry_at, Utc::now().timestamp()))
+    {
+        DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
     }
+}
+
+fn minute_lane_seconds(next_daily: i64, retries: &[UsDailyRetry], now: i64) -> u64 {
+    let next_priority = retries.iter()
+        .filter_map(|retry| chrono::DateTime::parse_from_rfc3339(&retry.retry_at).ok())
+        .map(|retry| retry.timestamp())
+        .fold(next_daily, i64::min);
+    (next_priority - now).max(0) as u64
 }
 
 fn retry_due_at(raw: &str, now: i64) -> bool {
@@ -5479,9 +5514,11 @@ async fn deepen_symbol(
             ncnt,
             &sdate,
             &edate,
-            &sdate,
+            Some(&sdate),
+            None,
+            None,
             pages,
-            Some(&guard),
+            &guard,
         )
         .await;
         budget.spend_calls(meter.load(std::sync::atomic::Ordering::Relaxed));
@@ -5652,6 +5689,7 @@ async fn run_deepen(
         progress_before.deepen_edate_ignored.clear();
         progress_before.deepen_bottomed.clear();
         progress_before.deepen_partial_day.clear();
+        progress_before.deepen_cursor.clear();
         save_progress(&state.data_root, &progress_before);
     }
     if progress_before.deepen_past_edate_supported == Some(false) {
@@ -5723,126 +5761,129 @@ async fn run_deepen(
     let floor = us_session::shift_yyyymmdd(&today, -(target_days * 7 / 5 + 30));
     let mut last_checkpoint = tokio::time::Instant::now() - std::time::Duration::from_secs(5);
     let mut deepened = 0usize;
-    'outer: for period in periods {
-        let Some(ncnt) = crate::candle_store::minute_ncnt(&period) else {
+    let mut seeds: Vec<_> = periods.iter()
+        .filter_map(|period| crate::candle_store::minute_ncnt(period).map(|ncnt| (period, ncnt)))
+        .flat_map(|(period, ncnt)| symbols.iter().map(move |sym| (sym, period, ncnt)))
+        .collect();
+    let seed_key = |(sym, period, _): &(&UsSymbol, &String, u32)| format!("{period}:{}", sym.symbol);
+    seeds.sort_by_key(seed_key);
+    rotate_after(&mut seeds, seed_key, &progress.deepen_cursor);
+    'outer: for (sym, period, ncnt) in seeds {
+        if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
+        if budget.exhausted() {
+            tracing::info!(
+                "us candle deepen: runaway guard {max_calls}콜 도달(추정 전송 시간 {:.0}초) — checkpoint에서 이어받는다",
+                budget.nominal_send_seconds()
+            );
+            progress.stopped_because = "runaway_guard".to_string();
+            break 'outer;
+        }
+        let sym_key = format!("{}:{}", sym.symbol, period);
+        if progress.deepen_bottomed.contains_key(&sym_key) {
+            continue; // 히스토리 바닥에 닿은 종목 — 매 밤 같은 빈 창을 다시 치지 않는다
+        }
+        if let Some((oldest, _)) = coverage(&state.data_root, period, &sym.symbol) {
+            if oldest.as_str() <= floor.as_str() {
+                continue; // 목표 깊이 도달
+            }
+        } else {
+            continue; // 시드 없음
+        }
+        yield_to_regular_update(&state.data_root, "deepen").await;
+        if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
+        if crate::candle_store::collection_gate::paused(&state.data_root) {
+            progress.stopped_because = "collectors_paused".into();
+            break 'outer;
+        }
+        if !minute_leg_admitted(&state.data_root, &sym.symbol, period) {
             continue;
-        };
-        for sym in &symbols {
-            if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
-            if budget.exhausted() {
-                tracing::info!(
-                    "us candle deepen: runaway guard {max_calls}콜 도달(추정 전송 시간 {:.0}초) — checkpoint에서 이어받는다",
-                    budget.nominal_send_seconds()
-                );
-                progress.stopped_because = "runaway_guard".to_string();
-                break 'outer;
-            }
-            let sym_key = format!("{}:{}", sym.symbol, period);
-            if progress.deepen_bottomed.contains_key(&sym_key) {
-                continue; // 히스토리 바닥에 닿은 종목 — 매 밤 같은 빈 창을 다시 치지 않는다
-            }
-            if let Some((oldest, _)) = coverage(&state.data_root, &period, &sym.symbol) {
-                if oldest.as_str() <= floor.as_str() {
-                    continue; // 목표 깊이 도달
+        }
+        let resume_partial_day = progress.deepen_partial_day.contains(&sym_key);
+        progress.current = format!("us:{sym_key}");
+        progress.updated_at = Utc::now().to_rfc3339();
+        progress.budget_left = budget.remaining;
+        progress.deepen_cursor = format!("{period}:{}", sym.symbol);
+        if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
+            save_progress(&state.data_root, &progress);
+            last_checkpoint = tokio::time::Instant::now();
+        }
+        match deepen_symbol(
+            &state,
+            sym,
+            ncnt,
+            period,
+            step_days,
+            resume_partial_day,
+            &mut budget,
+        )
+        .await
+        {
+            Ok(DeepenOutcome::Advanced { truncated, .. }) => {
+                deepened += 1;
+                if let Some((oldest, _)) = coverage(&state.data_root, period, &sym.symbol) {
+                    progress.minute_oldest.insert(sym_key.clone(), oldest);
                 }
-            } else {
-                continue; // 시드 없음
-            }
-            yield_to_regular_update(&state.data_root, "deepen").await;
-            if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
-            if crate::candle_store::collection_gate::paused(&state.data_root) {
-                progress.stopped_because = "collectors_paused".into();
-                break 'outer;
-            }
-            if !minute_leg_admitted(&state.data_root, &sym.symbol, &period) {
-                continue;
-            }
-            let resume_partial_day = progress.deepen_partial_day.contains(&sym_key);
-            progress.current = format!("us:{sym_key}");
-            progress.updated_at = Utc::now().to_rfc3339();
-            progress.budget_left = budget.remaining;
-            if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
-                save_progress(&state.data_root, &progress);
-                last_checkpoint = tokio::time::Instant::now();
-            }
-            match deepen_symbol(
-                &state,
-                sym,
-                ncnt,
-                &period,
-                step_days,
-                resume_partial_day,
-                &mut budget,
-            )
-            .await
-            {
-                Ok(DeepenOutcome::Advanced { truncated, .. }) => {
-                    deepened += 1;
-                    if let Some((oldest, _)) = coverage(&state.data_root, &period, &sym.symbol) {
-                        progress.minute_oldest.insert(sym_key.clone(), oldest);
-                    }
-                    // 절단됐으면 가장 오래된 수신 봉이 하루 중간이다 — 다음 런은
-                    // 커서를 물리지 않고 같은 날짜를 다시 요청해 그 날 앞부분을 메운다.
-                    if truncated {
-                        progress.deepen_partial_day.insert(sym_key.clone());
-                    } else {
-                        progress.deepen_partial_day.remove(&sym_key);
-                    }
-                    if progress.deepen_past_edate_supported.is_none() {
-                        progress.deepen_past_edate_supported = Some(true);
-                        progress.deepen_note = format!(
-                            "g3203 이 과거 edate 를 존중한다(실측 {} {} — 요청 상한보다 이른 봉이 왔다).",
-                            sym.symbol, period
-                        );
-                    }
-                }
-                Ok(DeepenOutcome::Bottomed { note }) => {
-                    // **유니버스를 멈추지 않는다.** 자료 없음은 이 종목의 사실이지
-                    // TR 의 성질이 아니다.
-                    tracing::info!("us candle deepen: {note}");
-                    progress.deepen_bottomed.insert(sym_key.clone(), note);
+                // 절단됐으면 가장 오래된 수신 봉이 하루 중간이다 — 다음 런은
+                // 커서를 물리지 않고 같은 날짜를 다시 요청해 그 날 앞부분을 메운다.
+                if truncated {
+                    progress.deepen_partial_day.insert(sym_key.clone());
+                } else {
                     progress.deepen_partial_day.remove(&sym_key);
                 }
-                Ok(DeepenOutcome::EdateIgnored { note }) => {
-                    // P5 후보. **한 종목만으로 킬 스위치를 세우지 않는다** — 종목
-                    // 하나의 특이 응답과 TR 전체의 성질을 구분할 수 없기 때문이다.
-                    tracing::warn!("us candle deepen: edate 미존중 관측 — {note}");
-                    progress.deepen_edate_ignored.insert(sym_key.clone(), note);
-                    if should_latch_edate_ignored(&progress.deepen_edate_ignored) {
-                        progress.deepen_past_edate_supported = Some(false);
-                        progress.deepen_note = format!(
-                            "g3203 이 과거 edate 를 무시한다(서로 다른 종목 {}개에서 재현). 근거: {}. \
-                             점진 딥닝을 끈다 — 되돌리려면 POST /api/us-candles/deepen?reset_probe=1.",
-                            progress.deepen_edate_ignored.len(),
-                            progress
-                                .deepen_edate_ignored
-                                .values()
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .join(" / ")
-                        );
-                        tracing::warn!("us candle deepen: {}", progress.deepen_note);
-                        save_progress(&state.data_root, &progress);
-                        // 다른 주기도 같은 TR(g3203)이라 결과가 같다 — 런 전체를 끝낸다.
-                        break 'outer;
-                    }
-                }
-                Ok(DeepenOutcome::Skipped) => {}
-                Err(err) if err.is::<MinuteCollectionUnavailable>() || err.is::<collection_gate::CollectorsPaused>() => {}
-                Err(err) => {
-                    tracing::debug!("us candle deepen {}/{period} 실패: {err}", sym.symbol);
-                    progress.errors += 1;
-                    if stop_on_ls_collection_error("deepen", err) {
-                        progress.stopped_because = "provider_breaker".into();
-                        break 'outer;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if progress.deepen_past_edate_supported.is_none() {
+                    progress.deepen_past_edate_supported = Some(true);
+                    progress.deepen_note = format!(
+                        "g3203 이 과거 edate 를 존중한다(실측 {} {} — 요청 상한보다 이른 봉이 왔다).",
+                        sym.symbol, period
+                    );
                 }
             }
-            if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
-                save_progress(&state.data_root, &progress);
-                last_checkpoint = tokio::time::Instant::now();
+            Ok(DeepenOutcome::Bottomed { note }) => {
+                // **유니버스를 멈추지 않는다.** 자료 없음은 이 종목의 사실이지
+                // TR 의 성질이 아니다.
+                tracing::info!("us candle deepen: {note}");
+                progress.deepen_bottomed.insert(sym_key.clone(), note);
+                progress.deepen_partial_day.remove(&sym_key);
             }
+            Ok(DeepenOutcome::EdateIgnored { note }) => {
+                // P5 후보. **한 종목만으로 킬 스위치를 세우지 않는다** — 종목
+                // 하나의 특이 응답과 TR 전체의 성질을 구분할 수 없기 때문이다.
+                tracing::warn!("us candle deepen: edate 미존중 관측 — {note}");
+                progress.deepen_edate_ignored.insert(sym_key.clone(), note);
+                if should_latch_edate_ignored(&progress.deepen_edate_ignored) {
+                    progress.deepen_past_edate_supported = Some(false);
+                    progress.deepen_note = format!(
+                        "g3203 이 과거 edate 를 무시한다(서로 다른 종목 {}개에서 재현). 근거: {}. \
+                         점진 딥닝을 끈다 — 되돌리려면 POST /api/us-candles/deepen?reset_probe=1.",
+                        progress.deepen_edate_ignored.len(),
+                        progress
+                            .deepen_edate_ignored
+                            .values()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    );
+                    tracing::warn!("us candle deepen: {}", progress.deepen_note);
+                    save_progress(&state.data_root, &progress);
+                    // 다른 주기도 같은 TR(g3203)이라 결과가 같다 — 런 전체를 끝낸다.
+                    break 'outer;
+                }
+            }
+            Ok(DeepenOutcome::Skipped) => {}
+            Err(err) if err.is::<MinuteCollectionUnavailable>() || err.is::<collection_gate::CollectorsPaused>() => {}
+            Err(err) => {
+                tracing::debug!("us candle deepen {}/{period} 실패: {err}", sym.symbol);
+                progress.errors += 1;
+                if stop_on_ls_collection_error("deepen", err) {
+                    progress.stopped_because = "provider_breaker".into();
+                    break 'outer;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+        if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
+            save_progress(&state.data_root, &progress);
+            last_checkpoint = tokio::time::Instant::now();
         }
     }
     progress.done = deepened;
@@ -5998,11 +6039,11 @@ fn daily_retry_tick(
     update_enabled: bool,
     now: chrono::DateTime<Utc>,
 ) -> bool {
-    // Pending only takes priority when it starts; outside its window, D retry
-    // and period resume retain their existing admission rules.
-    if DAILY_UPDATE_PENDING.load(Ordering::SeqCst) {
+    let retry_due = || current_update_state(&state.data_root).daily_retries.iter()
+        .any(|retry| retry_due_at(&retry.retry_at, now.timestamp()));
+    if update_enabled && DAILY_UPDATE_PENDING.load(Ordering::SeqCst) {
         let checkpoint = current_update_state(&state.data_root);
-        if checkpoint.stopped_because == "period_lane_pending"
+        if matches!(checkpoint.stopped_because.as_str(), "period_lane_pending" | "window_exceeded")
             && checkpoint.daily_retries.iter().any(|retry| retry_due_at(&retry.retry_at, now.timestamp()))
             && spawn_due_daily_retries(state.clone(), max_calls)
         {
@@ -6013,8 +6054,10 @@ fn daily_retry_tick(
         return true;
     }
     if update_enabled {
-        let daily_started = spawn_due_daily_retries(state.clone(), max_calls);
-        if !daily_started && period_update_state(&state.data_root).resume_pending {
+        if retry_due() && spawn_due_daily_retries(state.clone(), max_calls) {
+            return true;
+        }
+        if period_update_state(&state.data_root).resume_pending {
             spawn_update_with_trigger(state, max_calls, "period_resume_after_daily");
         }
         return true;
@@ -7672,6 +7715,230 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[tokio::test]
+    async fn b26_due_daily_retry_takes_the_minute_update_lock_before_pending_resume() {
+        use serde_json::{json, Value};
+        let _serial = progress_test_guard();
+        let root = tmp_root("b26-d-retry-yield");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let app = axum::Router::new()
+            .route("/v2/capabilities", axum::routing::get(|| async {
+                axum::Json(json!({"key_pool":"v1","trs":{"g3204":{"healthy_keys":1,"unique_keys":1}}}))
+            }))
+            .route("/v2/execute", axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+                seen.lock().unwrap().push(request["tr"].clone());
+                async {
+                    axum::Json(json!({"status":200,"headers":{"tr_cont":"N"},
+                        "payload":{"rsp_cd":"00000","g3204OutBlock":{},"g3204OutBlock1":[
+                            {"date":"20260904","open":100,"high":110,"low":90,"close":105,"volume":1}
+                        ]},"attempts":1,"result":"success","outcome_unknown":false}))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+            data_root: root.clone(), gateway_internal_url: url,
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let now: chrono::DateTime<Utc> = "2026-09-05T00:05:00Z".parse().unwrap();
+        let retry_at = (now + Duration::seconds(5)).to_rfc3339();
+        let retries = vec![UsDailyRetry { symbol: "AAPL".into(), exchcd: "82".into(),
+            exchange: "NAS".into(), trading_date: "2026-09-04".into(), retry_at, ..Default::default() }];
+        let next_daily = (now + Duration::hours(23)).timestamp();
+        let minute_deadline = minute_lane_seconds(next_daily, &retries, now.timestamp());
+        assert_eq!(minute_deadline, 5);
+        let due = now + Duration::seconds(5);
+        assert_eq!(minute_lane_seconds(next_daily, &retries, due.timestamp()), 0);
+        assert!(!incremental::Policy::production(0).permits(std::time::Duration::ZERO));
+        save_update_state(&root, &UsUpdateState { resume_pending: true, stopped_because: "window_exceeded".into(),
+            daily_retries: retries, ..Default::default() });
+        DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+        let _pending = ManualUpdateGuard(&DAILY_UPDATE_PENDING);
+        assert!(daily_retry_tick(state, 20, true, due));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while UPDATE_RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(*sent.lock().unwrap(), [json!("g3204")]);
+        assert!(current_update_state(&root).daily_retries.is_empty());
+        assert!(DAILY_UPDATE_PENDING.load(Ordering::SeqCst), "minute continuation remains pending");
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_deepen_restarts_at_the_next_seed_after_first_seed_spends_the_budget() {
+        use serde_json::{json, Value};
+        let _serial = progress_test_guard();
+        let root = tmp_root("b26-deepen-rotation");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["AAPL", "MSFT"]);
+        let ts = Utc::now().timestamp().div_euclid(60) * 60 - 86_400;
+        for symbol in ["AAPL", "MSFT"] {
+            merge_write(&root, "1m", symbol, &[Candle::new(ts, 100., 110., 90., 105., 1.)]).await.unwrap();
+        }
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = sent.clone();
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(
+            move |axum::Json(request): axum::Json<Value>| {
+                seen.lock().unwrap().push(request["body"]["g3203InBlock"]["symbol"].clone());
+                async { axum::Json(json!({"status":200,"headers":{},"payload":{"rsp_cd":"12345","rsp_msg":"fixture failure"},
+                    "attempts":1,"result":"success","outcome_unknown":false})) }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+            data_root: root.clone(), gateway_internal_url: url,
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        for symbol in ["AAPL", "MSFT"] {
+            let campaign = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
+            run_deepen(state.clone(), 1, false, None, campaign, false).await;
+            let saved = load_progress(&root);
+            assert_eq!(saved.deepen_cursor, format!("1m:{symbol}"));
+            assert_eq!(saved.budget_left, 0);
+        }
+        assert_eq!(*sent.lock().unwrap(), [json!("AAPL"), json!("MSFT")]);
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_incremental_minute_walk_preserves_off_cursor_and_entire_et_day() {
+        use serde_json::{json, Value};
+        use crate::collection_targets::{self as targets, Market};
+
+        let root = tmp_root("b26-et-minute-walk");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::provider_bad_rows::tests::initialize(&root);
+        targets::test_admit(&root, &[], &["AAPL"]);
+        let policy = targets::path(&root, Market::Us);
+        let policy_doc: Value = serde_json::from_slice(&std::fs::read(&policy).unwrap()).unwrap();
+        let (sdate, edate, floor) = incremental_minute_bounds("2026-11-23").unwrap();
+        let minute_row = |start, span| {
+            let (date, time) = us_session::local_yyyymmdd_hhmmss_from_epoch(start + span);
+            json!({"date":date,"loctime":time,"open":100,"high":110,"low":90,"close":105,"exevol":1})
+        };
+        let mut rows: Vec<_> = (0..955).rev().map(|i| minute_row(floor + (485 + i) * 60, 60)).collect();
+        rows.extend((0..240).rev().map(|i| minute_row(floor + i * 60, 60)));
+        let mut bad = minute_row(floor + (23 * 60 + 10) * 60, 300);
+        bad["close"] = json!("malformed");
+        let five_minute = vec![minute_row(floor + (23 * 60 + 15) * 60, 300), bad];
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let app_seen = seen.clone();
+        let app_policy = policy.clone();
+        let mut off_doc = policy_doc.clone();
+        off_doc["minute_collection_default"] = json!(false);
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(
+            move |axum::Json(request): axum::Json<Value>| {
+                let body = request["body"]["g3203InBlock"].clone();
+                let (page, next) = if body["ncnt"] == 5 {
+                    (five_minute.clone(), None)
+                } else {
+                    match body["cts_time"].as_str().unwrap() {
+                        "" => {
+                            crate::backfill_util::write_atomic(&app_policy, &off_doc.to_string()).unwrap();
+                            (rows[..500].to_vec(), Some("111100"))
+                        }
+                        "111100" => (rows[500..1000].to_vec(), Some("111000")),
+                        "111000" => (rows[1000..].to_vec(), None),
+                        cursor => panic!("unexpected cursor {cursor}"),
+                    }
+                };
+                app_seen.lock().unwrap().push(body);
+                let header = next.map_or_else(|| json!({}), |time| json!({"cts_date":"20261123","cts_time":time}));
+                async move {
+                    axum::Json(json!({"status":200,"headers":{"tr_cont":if next.is_some() {"Y"} else {"N"}},
+                        "payload":{"rsp_cd":"00000","g3203OutBlock":header,"g3203OutBlock1":page},
+                        "attempts":1,"result":"success","outcome_unknown":false}))
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+            data_root: root.clone(),
+            gateway_internal_url: url,
+            backtest_jobs: crate::backtester::JobStore::new(),
+        };
+        let mut leg = UpdateLeg {
+            symbol: usym("AAPL", true), period: "1m".into(), tier: UpdateTier::Hot,
+            daily_back_days: 2, target_date: "2026-11-23".into(), bucket_id: "2026-11-23".into(),
+            completion: None,
+        };
+        let mut progress = UsUpdateState {
+            campaign_id: "b26-et-minute".into(), target_date: leg.target_date.clone(),
+            ..Default::default()
+        };
+        let mut executor = incremental::Production { state: &state, regular_target: String::new(), weekend_now: None };
+        let mut budget = RunBudget::new(20);
+        let timing = incremental::Policy::unbounded();
+        let id = incremental::key(&leg);
+        assert!(matches!(collection_gate::scope(incremental::one(
+            &root, &mut progress, &leg, &mut executor, &mut budget, &timing,
+        )).await.unwrap(), incremental::Disposition::Settled(false)));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(read_candles(&root, "1m", "AAPL").len(), 500);
+        let saved = checked_update_state(&root, false).unwrap();
+        assert!(saved.isolated[&id].policy_retired_execution.is_some());
+        assert_eq!(saved.isolated[&id].minute_resume.as_ref().unwrap().cursor.1, "111100");
+
+        crate::backfill_util::write_atomic(&policy, &policy_doc.to_string()).unwrap();
+        progress = saved;
+        assert!(matches!(collection_gate::scope(incremental::one(
+            &root, &mut progress, &leg, &mut executor, &mut budget, &timing,
+        )).await.unwrap(), incremental::Disposition::Settled(true)));
+        let stored = read_candles(&root, "1m", "AAPL");
+        assert_eq!(stored.len(), 1195);
+        assert_eq!(stored.iter().filter(|row| (floor..floor + 4 * 3600).contains(&row.ts)).count(), 240);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.iter().map(|body| body["cts_time"].as_str().unwrap()).collect::<Vec<_>>(),
+                ["", "111100", "111000"]);
+        }
+
+        leg.period = "5m".into();
+        assert!(matches!(collection_gate::scope(incremental::one(
+            &root, &mut progress, &leg, &mut executor, &mut budget, &timing,
+        )).await.unwrap(), incremental::Disposition::Settled(false)));
+        let received = seen.lock().unwrap().last().unwrap().clone();
+        assert_eq!((received["sdate"].as_str(), received["edate"].as_str(), received["ncnt"].as_u64()),
+            (Some(sdate.as_str()), Some(edate.as_str()), Some(5)));
+        let csv = crate::candle_csv::read(&csv_path(&root, "5m", "AAPL")).unwrap();
+        assert_eq!(csv.len(), 1);
+        assert_eq!(csv[0].candle.ts, floor + (23 * 60 + 15) * 60);
+        assert!(!csv[0].proof_id.is_empty());
+        assert_eq!(provider_gaps_in_range(&root, "AAPL", "5m", &leg.target_date, &leg.target_date)
+            .unwrap().unhandled, 1);
+        assert_eq!(committed_target_proofs(&root, "5m", "AAPL", &leg.target_date).unwrap(), [csv[0].proof_id.clone()]);
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn hot_update_orders_daily_before_minute_and_stops_at_the_target_date() {
         let plan = UpdatePlan {
@@ -7687,10 +7954,10 @@ mod tests {
         assert_eq!(legs.iter().map(|leg| leg.period.as_str()).collect::<Vec<_>>(), ["D", "W", "M", "Y", "1m"]);
         assert!(legs.iter().all(|leg| leg.target_date == "2026-09-03"));
 
-        let (sdate, stop_before) = incremental_minute_bounds("20260904", "2026-09-03");
-        assert_eq!(sdate, "20260829");
-        assert_ne!(sdate, "20260904");
-        assert_eq!(stop_before, "20260903");
+        let (sdate, edate, floor) = incremental_minute_bounds("2026-11-23").unwrap();
+        assert_eq!((sdate.as_str(), edate.as_str()), ("20261122", "20261123"));
+        assert_eq!(us_session::local_yyyymmdd_hhmmss_from_epoch(floor),
+            ("20261122".into(), "200000".into()));
     }
 
     #[test]

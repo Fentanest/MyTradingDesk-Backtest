@@ -34,6 +34,14 @@ const CHECKPOINT_CAP: usize = crate::ingestion_observability::checkpoint::READ_C
 const MANIFEST_CAP: usize = crate::ingestion_observability::MANIFEST_CAP;
 const PAGE_CAP: usize = 1 << 20;
 const ROW_CAP: usize = 100_000;
+
+fn campaign_row_cap(owner: &str) -> usize {
+    if owner == "us_incremental" {
+        crate::ingestion_observability::checkpoint::US_DAILY_TASK_CAP
+    } else {
+        ROW_CAP
+    }
+}
 const EVIDENCE_FILE_CAP: u64 = 8 << 20;
 const EVIDENCE_TOTAL_CAP: u64 = 64 << 20;
 const DEEP_BUCKET_CAP: usize = 256;
@@ -311,7 +319,7 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
         .ok_or(Failure("invalid", "malformed_checkpoint"))?;
-    if expected_count > ROW_CAP {
+    if expected_count > campaign_row_cap(owner) {
         return Err(Failure("too_large", "too_large"));
     }
     let coordinates_hash = required_string(denominator, "coordinates_hash")?.to_ascii_lowercase();
@@ -435,7 +443,7 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
         }
         let legs: Vec<UsLeg> = serde_json::from_str(legs_raw.get())
             .map_err(|_| Failure("invalid", "invalid_source"))?;
-        if legs.len() != expected_count || legs.len() > ROW_CAP {
+        if legs.len() != expected_count || legs.len() > campaign_row_cap(owner) {
             return Err(Failure("invalid", "manifest_count_mismatch"));
         }
         for leg in legs {
@@ -1256,7 +1264,7 @@ fn build_block(
         }
     }
     rows.sort_by(|left, right| left.key.cmp(&right.key));
-    if rows.len() > ROW_CAP || rows.windows(2).any(|pair| pair[0].key == pair[1].key) {
+    if rows.len() > campaign_row_cap(&query.owner) || rows.windows(2).any(|pair| pair[0].key == pair[1].key) {
         return Err(Failure("invalid", "invalid_source"));
     }
     let bytes = rows
@@ -1662,6 +1670,19 @@ pub(crate) fn test_current_retry_descriptors(
         .iter()
         .filter_map(|member| reported_fields(member).1)
         .collect())
+}
+
+#[cfg(test)]
+pub(crate) fn test_expected_and_retry_at_supported_scale(root: &str) {
+    let query = Query::parse(Some("owner=us_incremental&symbol=Z00000&timeframe=5m")).unwrap();
+    let store = crate::series_ledger_store::test_owner(root);
+    let block = build_block(root, store, &query, "b26-test", 0).unwrap();
+    assert_eq!(block.rows.len(), 1);
+    let descriptor = block.rows[0].retry.as_ref().unwrap();
+    let resolved = resolve_current_retry(
+        root, &query.owner, &descriptor.campaign, &descriptor.coordinate_id, &descriptor.revision,
+    ).unwrap();
+    assert_eq!(resolved.native_key, "us:regular:Z00000:5m:2026-09-04");
 }
 
 #[cfg(test)]
