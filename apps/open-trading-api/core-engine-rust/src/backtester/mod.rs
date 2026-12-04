@@ -21,6 +21,8 @@ pub(crate) mod provider_gaps;
 mod series_loader;
 mod validation;
 
+#[cfg(test)]
+pub(crate) use data_loader::load_candle_map;
 pub(crate) use data_loader::load_candle_map_with_requirements;
 pub(crate) use data_loader::prepare_bar_settlements;
 pub use engine::{run, run_with_series};
