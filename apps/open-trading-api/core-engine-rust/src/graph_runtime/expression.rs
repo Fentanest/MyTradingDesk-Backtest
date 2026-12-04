@@ -230,6 +230,29 @@ fn session_day_key(ts: i64, state: &BTreeMap<String, Value>) -> String {
     format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
 }
 
+/// US intraday bars arrive as one chronological pre/regular/after line. `session.*`
+/// aggregates only bars whose start lies in the selected session window.
+/// Non-US or non-intraday inputs (no US session code/timezone) are untouched.
+fn in_selected_us_session(ts: i64, state: &BTreeMap<String, Value>) -> bool {
+    use chrono::Timelike;
+    if state.get("__historical_date_bars").and_then(Value::as_bool) == Some(true)
+        || state.get("__n2_session_timezone").and_then(Value::as_str) != Some("America/New_York")
+    {
+        return true;
+    }
+    let Some(code) = state.get("__n2_market_session").and_then(Value::as_str) else {
+        return true;
+    };
+    if !crate::us_session::WINDOWS.iter().any(|window| window.code == code) {
+        return true;
+    }
+    let start = crate::us_session::local_naive_from_epoch(ts);
+    let minute = (start.hour() * 60 + start.minute()) as i32;
+    crate::us_session::WINDOWS
+        .iter()
+        .any(|window| window.code == code && (window.start_min..window.end_min).contains(&minute))
+}
+
 // Tokenize execution expressions so quoted descriptions are not mistaken for sources.
 pub(crate) fn references_namespace(input: &str, prefix: &str) -> bool {
     tokenize(input).is_ok_and(|tokens| tokens.iter().any(|token| {
@@ -246,6 +269,9 @@ pub(crate) fn historical_session_series(
     let mut aggregate: Option<Candle> = None;
     let mut turnover = 0.0;
     candles.iter().map(|bar| {
+        if !in_selected_us_session(bar.ts, state) {
+            return f64::NAN;
+        }
         let key = session_day_key(bar.ts, state);
         if key != day || aggregate.is_none() {
             day = key;
@@ -1100,11 +1126,15 @@ pub(crate) fn session_field_value_with_state(
     state: &BTreeMap<String, Value>,
 ) -> Option<f64> {
     let last = candles_upto_current.last()?;
+    if !in_selected_us_session(last.ts, state) {
+        return None;
+    }
     let day = session_day_key(last.ts, state);
-    let start = candles_upto_current
+    let bars: Vec<Candle> = candles_upto_current
         .iter()
-        .position(|candle| session_day_key(candle.ts, state) == day)?;
-    let bars = &candles_upto_current[start..];
+        .filter(|candle| session_day_key(candle.ts, state) == day && in_selected_us_session(candle.ts, state))
+        .copied()
+        .collect();
     let first = bars.first()?;
     let value = match field {
         "open" => first.open,
@@ -1719,5 +1749,26 @@ mod tests {
         assert!(eval_to_value("pivot_low(close, 1)", &ctx)
             .unwrap()
             .is_null());
+    }
+
+    #[test]
+    fn us_session_aggregates_exclude_bars_outside_the_selected_session() {
+        use chrono::TimeZone;
+        let et = |h, m| chrono_tz::America::New_York.with_ymd_and_hms(2024, 7, 1, h, m, 0).unwrap().timestamp();
+        // Chronological pre/regular/after line: start 08:00 (vol 7), 09:30 (vol 3), 16:00 (vol 9).
+        let candles = [
+            Candle::new(et(8, 0), 1.0, 1.0, 1.0, 1.0, 7.0),
+            Candle::new(et(9, 30), 2.0, 2.0, 2.0, 2.0, 3.0),
+            Candle::new(et(16, 0), 3.0, 3.0, 3.0, 3.0, 9.0),
+        ];
+        let state = BTreeMap::from([
+            ("__n2_session_timezone".to_string(), Value::String("America/New_York".into())),
+            ("__n2_market_session".to_string(), Value::String("regular".into())),
+        ]);
+        assert_eq!(session_field_value_with_state(&candles[..1], "volume", &state), None);
+        assert_eq!(session_field_value_with_state(&candles[..2], "volume", &state), Some(3.0));
+        assert_eq!(session_field_value_with_state(&candles[..3], "volume", &state), None);
+        let series = historical_session_series(&candles, "volume", &state);
+        assert!(series[0].is_nan() && series[1] == 3.0 && series[2].is_nan());
     }
 }
