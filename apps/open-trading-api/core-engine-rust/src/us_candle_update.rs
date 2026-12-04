@@ -2163,6 +2163,7 @@ mod tests {
             old[0].policy_revision = "retired-policy-revision".into();
             let mut leg = supply_leg();
             leg.symbol.symbol = "AAPL".into();
+            crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
             assert!(supply_retry_plan(&root, &leg, &old).unwrap().is_none());
             let mut st = isolated_supply_state(&leg);
             let item = st.isolated.get_mut(&key(&leg)).unwrap();

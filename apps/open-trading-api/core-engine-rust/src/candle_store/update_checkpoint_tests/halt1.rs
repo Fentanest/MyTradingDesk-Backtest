@@ -112,6 +112,9 @@ fn snapshot(source: &str) -> halt::Snapshot {
     .unwrap()
 }
 fn progress_for(root: &str, t: &UpdateTask, source: &str) -> UpdateProgress {
+    if minute_ncnt(&t.period).is_some() {
+        crate::collection_targets::test_admit(root, &[t.code.as_str()], &[]);
+    }
     let mut p = UpdateProgress {
         campaign_id: "halt1-test".into(),
         target_date: "2026-09-04".into(),

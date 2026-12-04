@@ -1356,12 +1356,12 @@ impl CandleIngestionService {
     }
 
     fn dispatch_for_requests(&self, manual: Option<&BTreeSet<String>>) -> Result<Option<IngestionRequest>> {
+        // Registration and retirement acquire the targets lock before the ledger.
+        let _targets = crate::collection_targets::lock()?;
         let mut ledger = self.ledger.lock().unwrap();
         let paused = crate::candle_store::collection_gate::paused(&self.data_root);
         let dispatchable = |request: &IngestionRequest| {
-            request.state == RequestState::Queued
-                && request_supply_veto(&self.data_root, request).is_none()
-                && (!paused || manual.is_some_and(|ids| ids.contains(&request.request_id)))
+            self.request_dispatchable_locked(&ledger, request, manual, paused)
         };
         let start = ledger
             .last_dispatched_asset
@@ -1394,7 +1394,7 @@ impl CandleIngestionService {
         request.updated_at = Utc::now().to_rfc3339();
         let out = request.clone();
         ledger.last_dispatched_asset = Some(selected_asset.to_string());
-        ledger.wake_pending = ledger.requests.iter().any(dispatchable);
+        ledger.wake_pending = ledger.requests.iter().any(|request| request.state == RequestState::Queued);
         persist_locked(&self.path, &ledger)?;
         Ok(Some(out))
     }
@@ -1561,19 +1561,65 @@ impl CandleIngestionService {
         self.claim_wake_for_requests(None)
     }
 
+    /// Called with the targets and request-ledger locks held.
+    fn request_dispatchable_locked(
+        &self,
+        ledger: &Ledger,
+        request: &IngestionRequest,
+        manual: Option<&BTreeSet<String>>,
+        paused: bool,
+    ) -> bool {
+        if request.state != RequestState::Queued
+            || (paused && !manual.is_some_and(|ids| ids.contains(&request.request_id)))
+        {
+            return false;
+        }
+        if ledger.badrow_jobs.get(&request.request_id).is_some_and(|job| job.pending.is_some()) {
+            return true; // The response is durable and this dispatch only replays it.
+        }
+        minute_transport_admitted_locked(&self.data_root, &request.key, paused)
+            && request_supply_veto(&self.data_root, request).is_none()
+    }
+
+    fn has_dispatchable_requests(&self, manual: Option<&BTreeSet<String>>) -> Result<bool> {
+        let _targets = crate::collection_targets::lock()?;
+        let ledger = self.ledger.lock().unwrap();
+        let paused = crate::candle_store::collection_gate::paused(&self.data_root);
+        Ok(ledger.requests.iter().any(|request| {
+            self.request_dispatchable_locked(&ledger, request, manual, paused)
+        }))
+    }
+
     fn claim_wake_for_requests(&self, manual: Option<&BTreeSet<String>>) -> Result<bool> {
+        let _targets = crate::collection_targets::lock()?;
         let mut ledger = self.ledger.lock().unwrap();
         let paused = crate::candle_store::collection_gate::paused(&self.data_root);
         let pending = ledger.requests.iter().any(|request| {
-                request.state == RequestState::Queued
-                    && request_supply_veto(&self.data_root, request).is_none()
-                    && (!paused || manual.is_some_and(|ids| ids.contains(&request.request_id)))
-            });
+            self.request_dispatchable_locked(&ledger, request, manual, paused)
+        });
         if pending && ledger.wake_pending {
             ledger.wake_pending = false;
             persist_locked(&self.path, &ledger)?;
         }
         Ok(pending)
+    }
+
+    fn defer_minute_dispatch(&self, dispatched: &IngestionRequest) -> Result<()> {
+        let mut ledger = self.ledger.lock().unwrap();
+        let request = ledger.requests.iter_mut().find(|request| {
+            request.request_id == dispatched.request_id && request.attempt == dispatched.attempt
+        }).context("minute dispatch changed before policy recheck")?;
+        match request.state {
+            RequestState::Running => request.state = RequestState::Queued,
+            RequestState::Pausing => request.state = RequestState::Paused,
+            _ => return Ok(()),
+        }
+        // Only the dispatch reservation was consumed. No provider call ran.
+        request.attempt = request.attempt.saturating_sub(1);
+        request.updated_at = Utc::now().to_rfc3339();
+        let requeued = request.state == RequestState::Queued;
+        ledger.wake_pending |= requeued;
+        persist_locked(&self.path, &ledger)
     }
 
     fn mark_pending_wake(&self) -> Result<()> {
@@ -1806,6 +1852,22 @@ fn explicit_request(request: &IngestionRequest, jobs: &BTreeMap<String, crate::p
         || (request.request_source == "provider_bad_row_refetch"
             && jobs.get(&request.request_id).is_some_and(|job| !job.automatic))
 }
+
+fn equity_minute_market(key: &IngestionKey) -> Option<crate::collection_targets::Market> {
+    crate::candle_store::minute_ncnt(&key.timeframe)?;
+    crate::collection_targets::Market::from_equity_asset(&key.asset)
+}
+
+fn minute_transport_admitted_locked(root: &str, key: &IngestionKey, paused: bool) -> bool {
+    equity_minute_market(key).is_none_or(|market| {
+        !paused && crate::collection_targets::evaluate_minute_leg_locked(root, market, &key.symbol, &key.timeframe)
+            == crate::collection_targets::MinuteLegDecision::Admitted
+    })
+}
+
+#[derive(Debug, Error)]
+#[error("minute_collection_not_admitted")]
+struct MinuteDispatchHeld;
 
 /// A durable request retains its queue row, checkpoint, and expected range.
 /// Only an exact g3203 one-minute request wholly inside a sampled window is
@@ -4204,6 +4266,13 @@ fn spawn_worker_for_requests_with_clock(
                     }
                 }
                 Err(error) => {
+                    if error.is::<MinuteDispatchHeld>() {
+                        if let Err(error) = state.candle_ingestion.defer_minute_dispatch(&request) {
+                            tracing::error!("candle ingestion minute deferral failed: {error:#}");
+                            break;
+                        }
+                        continue;
+                    }
                     if error.is::<gate::ShuttingDown>() {
                         // The existing restart path recovers the running request.
                         break;
@@ -4234,12 +4303,14 @@ fn spawn_worker_for_requests_with_clock(
                 tracing::error!("candle ingestion pending wake persistence failed: {error:#}");
             }
         }
-        let paused = crate::candle_store::collection_gate::paused(&state.data_root);
-        let continue_run = !gate::is_shutting_down(&state.data_root) && queued.iter().any(|request| {
-            request.state == RequestState::Queued
-                && request_supply_veto(&state.data_root, request).is_none()
-                && (!paused || manual.as_ref().is_some_and(|ids| ids.contains(&request.request_id)))
-        });
+        let continue_run = !gate::is_shutting_down(&state.data_root)
+            && match state.candle_ingestion.has_dispatchable_requests(manual.as_deref()) {
+                Ok(dispatchable) => dispatchable,
+                Err(error) => {
+                    tracing::error!("candle ingestion wake eligibility check failed: {error:#}");
+                    false
+                }
+            };
         if continue_run {
             tokio::select! {
                 _ = gate::wait_for_shutdown(&state.data_root) => return,
@@ -4414,12 +4485,26 @@ where
         } else {
             request
         };
-        let replaying_response=state.candle_ingestion.badrow_jobs().get(&request.request_id).is_some_and(|j|j.pending.is_some());
+        let pending = state.candle_ingestion.ledger.lock().unwrap().badrow_jobs
+            .get(&request.request_id).and_then(|job| job.pending.clone());
+        let replaying_response = pending.is_some();
         anyhow::ensure!(!gate::is_shutting_down(&state.data_root), gate::ShuttingDown);
         let ncnt = crate::candle_store::minute_ncnt(&request.key.timeframe);
         let classify_ls = request.key.asset == "equity_us"
             && crate::provider_bad_rows::valid_period(Some("us"), &request.key.timeframe);
-        let fetched_outcome = match fetch_seed(state, fetch_request).await {
+        let fetched = if let Some(pending) = pending {
+            replay_pending_seed(&state.data_root, pending)
+        } else {
+            if equity_minute_market(&request.key).is_some() {
+                let _targets = crate::collection_targets::lock()?;
+                anyhow::ensure!(
+                    minute_transport_admitted_locked(&state.data_root, &request.key, gate::paused(&state.data_root)),
+                    MinuteDispatchHeld
+                );
+            }
+            crate::candle_ingestion_fetch::fetch(state, fetch_request).await
+        };
+        let fetched_outcome = match fetched {
             Ok(outcome) => outcome,
             Err(mut error) => {
                 if let Some(proof) = error.proof.as_mut() {
@@ -4798,19 +4883,36 @@ pub(crate) fn persist_provider_proof_with(
     Ok(document_hash)
 }
 
-async fn fetch_seed(
-    state: &EngineState,
-    request: &IngestionRequest,
+fn replay_pending_seed(
+    root: &str,
+    mut pending: crate::provider_bad_rows::recheck::PendingPage,
 ) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
-    if let Some(mut pending)=state.candle_ingestion.badrow_jobs().get(&request.request_id).and_then(|job|job.pending.clone()) {
-        pending.proof.raw_response=std::fs::read_to_string(Path::new(&state.data_root).join(&pending.proof.raw_response_ref)).map_err(anyhow::Error::from)?;
-        if crate::candle_csv::sha(pending.proof.raw_response.as_bytes())!=pending.proof.response_hash {return Err(anyhow!("badrow pending response changed").into());}
-        let rows=FetchedSeed{rows:pending.rows,resolved_symbol:pending.resolved_symbol,skipped_rows:vec![],repaired_rows:vec![],raw_rows:vec![]};
-        return Ok(if pending.complete {
-            FetchOutcome::Complete{end_proof:pending.proof.end_proof.clone().context("pending terminal proof missing")?,rows,proof:pending.proof}
-        } else {FetchOutcome::Partial{rows,proof:pending.proof,resume_cursor:pending.cursor,cause:"durable pending response replay".into()}});
+    pending.proof.raw_response = std::fs::read_to_string(Path::new(root).join(&pending.proof.raw_response_ref))
+        .map_err(anyhow::Error::from)?;
+    if crate::candle_csv::sha(pending.proof.raw_response.as_bytes()) != pending.proof.response_hash {
+        return Err(anyhow!("badrow pending response changed").into());
     }
-    crate::candle_ingestion_fetch::fetch(state, request).await
+    let rows = FetchedSeed {
+        rows: pending.rows,
+        resolved_symbol: pending.resolved_symbol,
+        skipped_rows: vec![],
+        repaired_rows: vec![],
+        raw_rows: vec![],
+    };
+    Ok(if pending.complete {
+        FetchOutcome::Complete {
+            end_proof: pending.proof.end_proof.clone().context("pending terminal proof missing")?,
+            rows,
+            proof: pending.proof,
+        }
+    } else {
+        FetchOutcome::Partial {
+            rows,
+            proof: pending.proof,
+            resume_cursor: pending.cursor,
+            cause: "durable pending response replay".into(),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -8695,6 +8797,52 @@ mod tests {
         }
     }
 
+    fn set_fixture_minute_default(root: &str, enabled: bool) {
+        let path = crate::collection_targets::path(root, crate::collection_targets::Market::Us);
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        doc["minute_collection_default"] = json!(enabled);
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_ingestion_rechecks_minute_policy_before_dispatch_and_send() {
+        let (root, service) = service("b26-minute-policy-recheck");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let root_str = root.to_str().unwrap();
+        crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
+        let service = &state.candle_ingestion;
+        let key = IngestionKey {
+            asset: "equity_us".into(), market: "us".into(),
+            symbol: "AAPL".into(), timeframe: "5m".into(),
+        };
+        let (id, _) = service.register_required(key, "user_registration", None, None).unwrap();
+        service.start(&ControlScope { request_id: Some(id.clone()), ..Default::default() }).unwrap();
+        let manual = BTreeSet::from([id.clone()]);
+        set_fixture_minute_default(root_str, false);
+        assert!(!service.claim_wake_for_requests(Some(&manual)).unwrap());
+        assert!(service.dispatch_for_requests(Some(&manual)).unwrap().is_none());
+        assert_eq!(service.snapshot()[0].attempt, 0);
+
+        set_fixture_minute_default(root_str, true);
+        let dispatched = service.dispatch_for_requests(Some(&manual)).unwrap().unwrap();
+        assert_eq!(dispatched.request_id, id);
+        set_fixture_minute_default(root_str, false);
+        let error = tokio::time::timeout(Duration::from_secs(3), ingest_one(&state, &dispatched))
+            .await.expect("disabled minute must return before transport").unwrap_err();
+        assert!(error.is::<MinuteDispatchHeld>(), "{error:#}");
+        service.defer_minute_dispatch(&dispatched).unwrap();
+        let retained = service.snapshot().remove(0);
+        assert_eq!(retained.state, RequestState::Queued);
+        assert_eq!(retained.attempt, 0);
+        assert_eq!(retained.checkpoint.cursor, dispatched.checkpoint.cursor);
+        assert!(service.wake_pending());
+        assert!(tokio::time::timeout(Duration::from_millis(20), listener.accept()).await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn b26_ingestion_us_minute_refetch_preserves_exact_raw_and_store_labels() {
         use crate::provider_bad_rows as br;
@@ -8794,9 +8942,11 @@ mod tests {
                     assert_eq!(normalized[0].candle.ts, expected_ts);
                     assert_eq!(normalized[1], initial_rows[0], "same-date neighbor was changed");
                     state.candle_ingestion = Arc::new(CandleIngestionService::open(root_str).unwrap());
+                    set_fixture_minute_default(root_str, false);
                     let replay = state.candle_ingestion.dispatch_next().unwrap().unwrap();
                     assert_eq!(replay.request_id, id);
                     let replayed = ingest_one(&state, &replay).await.unwrap();
+                    set_fixture_minute_default(root_str, true);
                     assert_eq!(crate::candle_csv::read(&path).unwrap(), normalized);
                     replayed
                 };

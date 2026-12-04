@@ -260,6 +260,13 @@ fn hold_parser(root: &str) -> ParserBlock {
     }
 }
 fn campaign(root: &str, legs: &[UpdateLeg]) -> UsUpdateState {
+    let minute_symbols: Vec<_> = legs.iter()
+        .filter(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
+        .map(|leg| leg.symbol.symbol.as_str())
+        .collect();
+    if !minute_symbols.is_empty() {
+        crate::collection_targets::test_admit(root, &[], &minute_symbols);
+    }
     let plan = target_plan(legs.iter().map(|l| l.symbol.clone()).collect::<Vec<_>>());
     UsUpdateState {
         campaign_id: "profile".into(),

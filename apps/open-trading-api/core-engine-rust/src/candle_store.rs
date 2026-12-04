@@ -8602,7 +8602,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("b26-kr-minute-{}", crate::candle_wal::tx_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let root = dir.to_str().unwrap();
-        let _owner = crate::series_ledger_store::test_owner(root);
         use crate::collection_targets::{self as targets, Market};
         targets::test_admit(root, &["005930"], &[]);
         assert_eq!(minute_periods(), ["1m"]);
@@ -8612,7 +8611,11 @@ mod tests {
         assert!(!kr_minute_leg_admitted(root, "krx", "005930", "15m"));
         let bar = Candle::new(1_788_747_660, 1., 2., 1., 2., 3.);
         assert!(read_for_timeframe(root, "unified", "005930", "1m").is_empty());
-        write_candles(root, "unified", "1m", "005930", &[bar]).unwrap();
+        // The unified read path can see an existing legacy file, even though
+        // the direct KIS writer has no unified minute coordinate.
+        let csv = csv_path(root, "unified", "1m", "005930");
+        std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
+        std::fs::write(csv, crate::candle_csv::Row::legacy(bar).encode()).unwrap();
         assert_eq!(read_for_timeframe(root, "unified", "005930", "1m")[0].close, 2.);
         let path = targets::path(root, Market::Kr);
         let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

@@ -531,6 +531,7 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
         &incremental::Policy { deadline: None, delays: [std::time::Duration::ZERO; 2] }).await.unwrap();
     assert_eq!(budget.used, 1);
     assert!(!partial.isolated[&incremental::key(&leg)].state.coverage_state.is_complete());
+    crate::collection_targets::test_admit(&f.root, &[], &[leg.symbol.symbol.as_str()]);
     let minute_leg = UpdateLeg { period:"1m".into(), bucket_id:"2026-09-25".into(), completion:None, ..leg.clone() };
     let mut minute = UsUpdateState { campaign_id:"partial-minute".into(), target_date:"2026-09-25".into(), ..Default::default() };
     let mut minute_budget = RunBudget::new(1);

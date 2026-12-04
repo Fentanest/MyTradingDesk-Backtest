@@ -290,6 +290,9 @@ async fn u10_alphanumeric_uses_kis_for_daily_and_minute() {
     for period in ["D", "1m"] {
         let root = temp_data_root("kh1-alphanumeric");
         let _owner = crate::series_ledger_store::test_owner(&root);
+        if period == "1m" {
+            crate::collection_targets::test_admit(&root, &["0000A1"], &[]);
+        }
         let task = task(&format!("krx:0000A1:{period}"));
         let mut p = UpdateProgress {
             campaign_id: "kh1-alpha".into(),
