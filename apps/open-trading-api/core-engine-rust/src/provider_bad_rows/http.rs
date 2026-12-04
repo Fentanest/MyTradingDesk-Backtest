@@ -52,6 +52,11 @@ fn reply(result: Result<Value>) -> Reply {
     match result {
         Ok(v) => (StatusCode::OK, Json(v)),
         Err(e) => {
+            if let Some(reason) = crate::collection_targets::not_collected_reason(&e) {
+                return (StatusCode::CONFLICT, Json(json!({
+                    "error": {"code": "not_collected", "message": reason, "resumable": false}
+                })));
+            }
             let msg = e.to_string();
             let (status, code) = match msg.as_str() {
                 "batch_limit"
@@ -179,6 +184,16 @@ mod pause_reply_tests {
         let (status, Json(v)) = reply(Err(anyhow!("collectors_paused_or_maintenance")));
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(v["error"]["code"], "collectors_paused_or_maintenance");
+        assert_eq!(v["error"]["resumable"], false);
+    }
+
+    #[test]
+    fn collection_policy_refusal_reports_conflict_with_reason() {
+        let error = crate::collection_targets::NotCollected { reason: "분봉 수집 꺼짐".into() };
+        let (status, Json(v)) = reply(Err(error.into()));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(v["error"]["code"], "not_collected");
+        assert_eq!(v["error"]["message"], "분봉 수집 꺼짐");
         assert_eq!(v["error"]["resumable"], false);
     }
 }

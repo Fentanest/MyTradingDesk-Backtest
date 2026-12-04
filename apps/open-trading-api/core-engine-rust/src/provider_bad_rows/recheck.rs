@@ -55,7 +55,7 @@ fn request(item: &Item, id: &str, now: DateTime<Utc>, watermark: Option<String>)
     }
 }
 
-fn require_minute_policy_locked(root: &str, market: Market, o: &Observation) -> Result<()> {
+pub(crate) fn require_minute_policy_locked(root: &str, market: Market, o: &Observation) -> Result<()> {
     if minute_ncnt(&o.period).is_some() {
         let decision = collection_targets::evaluate_minute_leg_locked(root, market, &o.symbol, &o.period);
         if let Some(reason) = decision.refusal() {

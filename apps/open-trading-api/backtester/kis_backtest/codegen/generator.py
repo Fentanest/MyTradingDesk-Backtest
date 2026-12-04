@@ -1632,7 +1632,7 @@ class CustomFeeModel(FeeModel):
         session_update = "            self._update_session(symbol, bar)" if self._uses_session else ""
         session_methods = session_helper(self.config.market,
             self.config.session or ("regular" if self.config.market == "us" else "J"),
-            self._is_daily_interval()) if self._uses_session else ""
+            self._is_daily_interval(), self.config.interval) if self._uses_session else ""
         history_helper = self._generate_history_helper()
         benchmark_helper = self._generate_benchmark_helper()
         benchmark_slice_update = ""

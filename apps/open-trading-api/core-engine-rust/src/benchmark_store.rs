@@ -107,7 +107,7 @@ pub fn read(
     let view = format!("benchmark:{}", Path::new(data_root).display());
     cache
         .load_required(data_root, key.clone(), &view, None, None, &snapshot, || {
-            crate::historical_reader::read_required_benchmark(
+            crate::historical_reader::read_required_verified(
                 data_root,
                 key,
                 &BenchmarkBackfillUnavailable,

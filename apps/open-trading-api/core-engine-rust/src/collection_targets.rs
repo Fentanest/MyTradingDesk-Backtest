@@ -1466,6 +1466,14 @@ async fn remove_handler(
 /// 더한다(이미 있는 파일은 보존하고 빠진 종목만 덧붙인다). 입구 판정을 지나야 하는
 /// 기존 equity 등록 시험이 쓴다.
 #[cfg(test)]
+pub(crate) fn test_set_minute_default(root: &str, market: Market, enabled: bool) {
+    set_minute_policy(root, market, MinutePolicyBody {
+        expected_version: None,
+        action: MinutePolicyAction::SetDefault { enabled },
+    }).unwrap();
+}
+
+#[cfg(test)]
 pub(crate) fn test_admit(root: impl AsRef<Path>, kr: &[&str], us: &[&str]) {
     let root = root.as_ref().to_string_lossy().into_owned();
     std::fs::create_dir_all(&root).unwrap();
