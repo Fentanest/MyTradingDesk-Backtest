@@ -684,9 +684,9 @@ pub fn read_required(
     )
 }
 
-/// Benchmark history retains the v2 codec's row provenance/hash validation.
+/// Consumers of canonical provider rows retain the v2 codec's provenance/hash validation.
 /// Other historical consumers keep their existing six/ten-column interpretation.
-pub(crate) fn read_required_benchmark(
+pub(crate) fn read_required_verified(
     data_root: &str,
     key: HistoricalKey,
     sink: &dyn BackfillSink,

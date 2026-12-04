@@ -117,6 +117,18 @@ impl ProvenHistoricalLoader {
                 None,
                 &self.snapshot,
                 || {
+                    if key.asset == crate::historical_reader::AssetClass::EquityUs
+                        && crate::candle_store::minute_ncnt(&key.timeframe).is_some()
+                    {
+                        // Direct minute rows already carry the required start labels.
+                        let candles = crate::historical_reader::read_required_verified(
+                            data_root, key, &BacktestBackfillUnavailable,
+                        ).map_err(|error| format!("historical_data_unavailable: {error}"))?;
+                        if candles.iter().any(|row| chrono::DateTime::from_timestamp(row.ts, 0).is_none()) {
+                            return Err("historical_data_unavailable: invalid US minute timestamp".into());
+                        }
+                        return Ok(candles);
+                    }
                     crate::historical_reader::read_required(
                         data_root,
                         key,
@@ -311,7 +323,8 @@ impl ProvenHistoricalLoader {
             _ => format!("backtest:equity-kr:{}", spec.market),
         };
         let view = format!("{view_prefix}:{}:{:?}:{:?}", spec.timeframe, spec.from_ts, spec.to_ts);
-        let (raw, generation) = self.load(data_root, key.clone(), view, || {
+        let us_direct_minutes = spec.market == "us" && crate::candle_store::minute_ncnt(spec.timeframe).is_some();
+        let (mut raw, generation) = self.load(data_root, key.clone(), view, || {
             let candles = if let Some(minutes) = crate::candle_store::minute_ncnt(spec.timeframe).filter(|m| *m > 1 && period == "1m") {
                 // Read the very same canonical key proved by load(), never a
                 // second timeframe chosen independently by the raw adapter.
@@ -321,19 +334,21 @@ impl ProvenHistoricalLoader {
                 base.retain(|c| spec.from_ts.is_none_or(|ts| c.ts >= ts) && spec.to_ts.is_none_or(|ts| c.ts <= ts));
                 crate::minute_backing::aggregate_minutes(&base, minutes, inputs.label)
             } else {
-                let rows = (inputs.read_period)(self, data_root, &key, &spec)?;
-                if crate::candle_store::minute_ncnt(spec.timeframe).is_some() {
-                    filter_backtest_minutes(rows,&self.request,CandleInterval::Minute(1))
-                } else { rows }
+                (inputs.read_period)(self, data_root, &key, &spec)?
             };
             Ok(candles)
         }).map_err(|error| {
-            if spec.market == "us" && crate::candle_store::minute_ncnt(spec.timeframe).is_some() {
+            if us_direct_minutes {
                 format!("historical_data_unavailable: direct {period} input for {}: {error}", spec.symbol)
             } else {
                 error
             }
         })?;
+        if us_direct_minutes {
+            // The source was verified. Session and range selection may legitimately be empty.
+            raw.retain(|row| spec.from_ts.is_none_or(|ts| row.ts >= ts) && spec.to_ts.is_none_or(|ts| row.ts <= ts));
+            raw = filter_backtest_minutes(raw, &self.request, CandleInterval::Minute(1));
+        }
         Ok((raw, period, generation))
     }
 
@@ -1073,6 +1088,21 @@ mod tests {
                 }
                 let digest = crate::candle_csv::sha(&bytes);
                 assert_eq!(digest, case["expected_sha256"].as_str().unwrap(), "{}", case["id"]);
+                if order_window == "regular" {
+                    let state = std::collections::BTreeMap::from([
+                        ("__n2_session_timezone".into(), serde_json::json!("America/New_York")),
+                        ("__n2_market_session".into(), serde_json::json!("regular")),
+                    ]);
+                    let volumes = crate::graph_runtime::expression::historical_session_series(&bars, "volume", &state);
+                    for (volume, row) in volumes.into_iter().zip(rows.iter().filter(|row| row["include"] == true)) {
+                        if let Some(expected) = row.get("regular_session_volume") {
+                            match expected.as_f64() {
+                                Some(expected) => assert_eq!(volume, expected, "{}", row["start_et"]),
+                                None => assert!(expected.is_null() && volume.is_nan(), "{}: {volume}", row["start_et"]),
+                            }
+                        }
+                    }
+                }
                 let result = super::super::run(
                     &req, &HashMap::from([("AAPL".into(), bars)]), None, None, None, None,
                 ).unwrap();
@@ -1208,18 +1238,30 @@ mod tests {
         let root = std::env::temp_dir().join(format!("l9-us-empty-{}", crate::candle_wal::tx_id()));
         let data_root = root.to_str().unwrap();
         let day = chrono::DateTime::parse_from_rfc3339("2026-01-02T14:30:00Z").unwrap().timestamp();
-        write_rows(&root.join("candle-store/us/5m/AAA.csv"), &[Candle::new(day - 86400, 10., 12., 9., 11., 2.)]);
+        let aaa_path = root.join("candle-store/us/5m/AAA.csv");
         write_rows(&root.join("candle-store/us/5m/BBB.csv"), &[Candle::new(day, 10., 15., 9., 14., 5.)]);
-        let loaded = load_candle_map(data_root, &minute_req("us", &["AAA", "BBB"], "5m")).await.unwrap();
-        assert_eq!(loaded.candles_by_symbol["BBB"], vec![Candle::new(day, 10., 15., 9., 14., 5.)]);
-        assert_eq!(loaded.request_signal_count, 1);
-        // Every symbol empty: the request-wide classification decides, not a per-symbol early exit.
-        let error = load_candle_map(data_root, &minute_req("us", &["AAA"], "5m")).await.unwrap_err().to_string();
-        assert!(error.contains("no eligible signal bars"), "{error}");
+        let daytime = chrono::DateTime::parse_from_rfc3339("2026-01-02T20:00:00-05:00").unwrap().timestamp();
+        for start in [day - 86400, daytime] {
+            write_rows(&aaa_path, &[Candle::new(start, 10., 12., 9., 11., 2.)]);
+            let loaded = load_candle_map(data_root, &minute_req("us", &["AAA", "BBB"], "5m")).await.unwrap();
+            assert_eq!(loaded.candles_by_symbol["BBB"], vec![Candle::new(day, 10., 15., 9., 14., 5.)]);
+            assert_eq!(loaded.request_signal_count, 1);
+            assert!(!loaded.candles_by_symbol.contains_key("AAA"));
+            assert_eq!(loaded.cache_misses, 1);
+            let error = load_candle_map(data_root, &minute_req("us", &["AAA"], "5m")).await.unwrap_err().to_string();
+            assert!(error.contains("no eligible signal bars"), "{error}");
+        }
         // A direct file that is absent stays a fail-closed input error.
         let missing = load_candle_map(data_root, &minute_req("us", &["CCC"], "5m")).await.unwrap_err().to_string();
         assert!(missing.contains("historical_data_unavailable"), "{missing}");
         assert!(!missing.contains("no eligible signal bars"), "{missing}");
+        // A parseable OHLCV prefix with a corrupt v2 hash is a source error, even during daytime.
+        std::fs::write(&aaa_path, format!("{daytime},10,12,9,11,2,legacy_unattributed,unknown,,invalid\n")).unwrap();
+        let corrupt = load_candle_map(data_root, &minute_req("us", &["AAA", "BBB"], "5m")).await.unwrap_err().to_string();
+        assert!(corrupt.contains("candle row_hash mismatch"), "{corrupt}");
+        write_rows(&aaa_path, &[Candle::new(i64::MAX, 10., 12., 9., 11., 2.)]);
+        let invalid_time = load_candle_map(data_root, &minute_req("us", &["AAA", "BBB"], "5m")).await.unwrap_err().to_string();
+        assert!(invalid_time.contains("invalid US minute timestamp"), "{invalid_time}");
         std::fs::remove_dir_all(root).unwrap();
     }
 

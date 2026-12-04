@@ -211,7 +211,7 @@ impl MinuteLegDecision {
             Self::Admitted => None,
             Self::NotTarget => Some("수집 대상 아님"),
             Self::Trashed => Some("휴지통"),
-            Self::Unknown(_) => Some("수집 대상 확인 불가"),
+            Self::Unknown(_) => Some(TARGET_UNKNOWN_REASON),
             Self::MinuteDisabled(reason) => Some(reason),
         }
     }
@@ -234,10 +234,13 @@ impl Admission {
             Self::Admitted => None,
             Self::NotTarget => Some("수집 대상 아님"),
             Self::Trashed => Some("휴지통"),
-            Self::Unknown(_) => Some("수집 대상 확인 불가"),
+            Self::Unknown(_) => Some(TARGET_UNKNOWN_REASON),
         }
     }
 }
+
+/// 수집 대상 파일을 읽지 못해 판정할 수 없을 때의 거부 사유(정책 OFF 가 아닌 읽기 실패).
+pub(crate) const TARGET_UNKNOWN_REASON: &str = "수집 대상 확인 불가";
 
 /// 입구 판정이 equity 새 적재를 거부했다(요청을 만들지 않았다).
 #[derive(Debug)]
@@ -258,6 +261,11 @@ pub(crate) fn not_collected_reason(error: &anyhow::Error) -> Option<&str> {
     error
         .downcast_ref::<NotCollected>()
         .map(|refusal| refusal.reason.as_str())
+}
+
+/// 정책 거절이 아니라 수집 대상 파일을 읽지 못해 판정 불가인 경우(일시적 읽기 실패).
+pub(crate) fn not_collected_is_unreadable(error: &anyhow::Error) -> bool {
+    not_collected_reason(error) == Some(TARGET_UNKNOWN_REASON)
 }
 
 /// 문자열로만 전달되는 경로(결손 요청 sink)에서 거부 사유를 꺼낸다.
@@ -652,7 +660,7 @@ pub(crate) fn admit_equity_locked(
     match (admission.refusal(), guard) {
         (None, Some(guard)) => Ok(guard),
         (reason, _) => Err(anyhow::Error::new(NotCollected {
-            reason: reason.unwrap_or("수집 대상 확인 불가").to_string(),
+            reason: reason.unwrap_or(TARGET_UNKNOWN_REASON).to_string(),
         })),
     }
 }
@@ -1465,6 +1473,14 @@ async fn remove_handler(
 /// 시험 고정물: 수집 대상 「전체」 이행 + 주어진 종목을 국장 마스터·미장 매니페스트에
 /// 더한다(이미 있는 파일은 보존하고 빠진 종목만 덧붙인다). 입구 판정을 지나야 하는
 /// 기존 equity 등록 시험이 쓴다.
+#[cfg(test)]
+pub(crate) fn test_set_minute_default(root: &str, market: Market, enabled: bool) {
+    set_minute_policy(root, market, MinutePolicyBody {
+        expected_version: None,
+        action: MinutePolicyAction::SetDefault { enabled },
+    }).unwrap();
+}
+
 #[cfg(test)]
 pub(crate) fn test_admit(root: impl AsRef<Path>, kr: &[&str], us: &[&str]) {
     let root = root.as_ref().to_string_lossy().into_owned();

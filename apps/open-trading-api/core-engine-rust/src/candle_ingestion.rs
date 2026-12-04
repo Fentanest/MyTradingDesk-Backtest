@@ -478,9 +478,15 @@ impl CandleIngestionService {
     }
     /// Durable physical reservation. Uncertain transport is never refunded.
     pub(crate) fn reserve_badrow_call(&self,id:&str,now:chrono::DateTime<Utc>)->Result<()> {
+        // Serialize authorization and durable reservation with policy writes.
+        // Keep the existing lock order: collection targets, then ingestion ledger.
+        let _targets = crate::collection_targets::lock()?;
         let mut ledger=self.ledger.lock().unwrap();
         let Some(job)=ledger.badrow_jobs.get(id) else {return Ok(())};
         anyhow::ensure!(!job.finished,"badrow_job_finished");
+        let observation = &job.item.observation;
+        let market = crate::collection_targets::Market::parse(&observation.market).context("invalid_coordinate")?;
+        crate::provider_bad_rows::recheck::require_minute_policy_locked(&self.data_root, market, observation)?;
         anyhow::ensure!(job.reservations.len()<2,"badrow_physical_cap");
         if job.automatic {
             let date=now.date_naive();
@@ -8780,6 +8786,7 @@ mod tests {
 
     #[tokio::test]
     async fn b26_ingestion_us_minute_refetch_preserves_exact_raw_and_store_labels() {
+        use crate::collection_targets::{self, Market};
         use crate::provider_bad_rows as br;
         for (ncnt, bad_end, normal_end) in [
             (1, "000000", "000100"),
@@ -8866,6 +8873,19 @@ mod tests {
                 let request = state.candle_ingestion.dispatch_next().unwrap().unwrap();
                 assert_eq!(request.request_id, id);
                 assert_eq!(request.required_end_ts, Some(expected_ts));
+                if absent_first && attempt == 0 {
+                    // Complete the same preflight as ingest_one, then commit OFF before the real fetch boundary.
+                    br::recheck::before_fetch(&state, &request).unwrap();
+                    collection_targets::test_set_minute_default(root_str, Market::Us, false);
+                    let error = match fetch_seed(&state, &request).await {
+                        Err(error) => error,
+                        Ok(_) => panic!("refetch sent after OFF"),
+                    };
+                    assert_eq!(collection_targets::not_collected_in_message(&error.cause), Some("분봉 수집 꺼짐"));
+                    assert!(state.candle_ingestion.badrow_jobs()[id].reservations.is_empty());
+                    assert_eq!(bodies.lock().unwrap().len(), 1, "only the initial collection sent");
+                    collection_targets::test_set_minute_default(root_str, Market::Us, true);
+                }
                 let recovered = ingest_one(&state, &request).await.unwrap();
                 assert!(recovered.complete);
                 let replayed = if absent_first && attempt == 0 {
@@ -8879,6 +8899,9 @@ mod tests {
                     state.candle_ingestion = Arc::new(CandleIngestionService::open(root_str).unwrap());
                     let replay = state.candle_ingestion.dispatch_next().unwrap().unwrap();
                     assert_eq!(replay.request_id, id);
+                    if absent_first {
+                        collection_targets::test_set_minute_default(root_str, Market::Us, false);
+                    }
                     let replayed = ingest_one(&state, &replay).await.unwrap();
                     assert_eq!(crate::candle_csv::read(&path).unwrap(), normalized);
                     replayed
