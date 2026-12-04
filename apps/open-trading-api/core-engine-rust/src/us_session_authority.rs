@@ -153,13 +153,37 @@ fn session(code: &str) -> Result<&str> {
         _ => bail!("unknown_session_window"),
     }
 }
-fn unknown_import_window(contract: &Contract, entry: &MarketCalendarEntry, date: NaiveDate, at: i64) -> Result<bool> {
-    if !entry.state.is_open() || entry.proof.kind != crate::official_calendar::import::IMPORT { return Ok(false); }
-    let Some(p) = entry.proof.official.as_ref() else { return Ok(false); };
-    let unknown = p.entry["projection"]["unverified_windows"].as_array();
+fn unknown_import_window(
+    contract: &Contract,
+    entry: &MarketCalendarEntry,
+    date: NaiveDate,
+    at: i64,
+) -> Result<bool> {
+    if !entry.state.is_open() || entry.proof.kind != crate::official_calendar::import::IMPORT {
+        return Ok(false);
+    }
+    let Some(p) = entry.proof.official.as_ref() else {
+        return Ok(false);
+    };
+    let Some(unknown) = p.entry["projection"]["unverified_windows"].as_array() else {
+        return Ok(false);
+    };
     for w in contract.axes.get("us").context("missing_us_axis")? {
-        if unknown.is_some_and(|a| a.iter().any(|v| v.as_str() == Some(&w.code)))
-            && local_epoch(date,w.start)? <= at && at < local_epoch(date,w.end)? { return Ok(true); }
+        if !unknown.iter().any(|v| v.as_str() == Some(&w.code)) {
+            continue;
+        }
+        let mut start = w.start;
+        if w.code == "after" {
+            // A shortened regular session starts the unresolved after interval earlier.
+            if let Some(regular) = entry.boundary_overrides.as_ref()
+                .and_then(|b| b.windows.iter().find(|w| w.window_code == "regular"))
+            {
+                start = start.min(clock_seconds(&regular.end)?);
+            }
+        }
+        if local_epoch(date, start)? <= at && at < local_epoch(date, w.end)? {
+            return Ok(true);
+        }
     }
     Ok(false)
 }

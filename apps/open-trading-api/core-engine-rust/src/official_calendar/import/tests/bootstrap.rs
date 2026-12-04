@@ -244,6 +244,23 @@ fn historical_projection_from_public_bundle() {
         "{} historical projection cases passed",
         arr(&fixture["cases"]).len()
     );
+    for (clock, state, session) in [
+        ("13:59:59", "open", Some("regular")),
+        ("14:00:00", "unknown", None),
+        ("15:00:00", "unknown", None),
+        ("15:59:59", "unknown", None),
+        ("16:00:00", "unknown", None),
+        ("17:00:00", "unknown", None),
+    ] {
+        let at = DateTime::parse_from_rfc3339(&format!("2026-11-25T{clock}-05:00"))
+            .unwrap()
+            .timestamp();
+        let context = crate::us_session_authority::desk_context(
+            root.to_str().unwrap(), "NAS", at, &["2026-11-25".into()]
+        ).unwrap();
+        assert_eq!(context.authority.state, state, "{clock}");
+        assert_eq!(context.authority.active_session.as_deref(), session, "{clock}");
+    }
     // The previous producer-owned year must win over public additions and overlaps.
     let mut previous = l.clone();
     let e = previous
