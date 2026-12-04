@@ -2,8 +2,8 @@
 
 Track 9 generated outputs must use an exact file allowlist and zero diff. A
 warning-style baseline was rejected because generated drift has no accepted
-nonzero state. After BT-C3 and BT-P2-F3 removed retired scripts and their
-regressions together, the live shell-test boundary is exactly two files.
+nonzero state. The live shell-test boundary is an explicit list of filenames
+that must match the shell tests in the repository.
 """
 
 from __future__ import annotations
@@ -342,7 +342,10 @@ def test_validate_all_keeps_explicit_language_boundaries() -> None:
     assert "scripts/check-generated-drift.py" in source
     assert "scripts/tz-matrix-test.sh\" all --strict" in source
     assert 'scripts/tests/*.test.sh' in source
-    assert "${#shell_tests[@]} -ne 2" in source
+    shell_test_names = source.split("shell_tests=(\n", 1)[1].split("\n)", 1)[0]
+    assert sorted(shell_test_names.split()) == sorted(
+        path.name for path in (ROOT / "scripts/tests").glob("*.test.sh")
+    )
     for module in (
         "apps/open-trading-api/api-gateway-go",
         "apps/open-trading-api/ls-coordinator",
