@@ -1844,11 +1844,17 @@ pub(crate) fn write_market_ledger(
     if output.entries.len() > max_entries {
         return Err(anyhow!("market ledger entry cap exceeded"));
     }
-    let bytes = serde_json::to_vec_pretty(&output)?;
+    let mut bytes = serde_json::to_vec_pretty(&output)?;
     if bytes.len() as u64 + 1 > max_bytes {
-        return Err(anyhow!("market ledger byte cap exceeded"));
+        bytes = serde_json::to_vec(&output)?;
+        if bytes.len() as u64 + 1 > max_bytes {
+            return Err(anyhow!("market ledger byte cap exceeded"));
+        }
     }
-    write_json_durable(&market_ledger_path(root), &output)
+    let mut replacement = DurableReplace::new(&market_ledger_path(root))?;
+    replacement.write_all(&bytes)?;
+    replacement.write_all(b"\n")?;
+    replacement.commit()
 }
 
 #[derive(Deserialize)]

@@ -26,12 +26,12 @@ ARG VCS_REF="unversioned"
 LABEL org.opencontainers.image.revision="${VCS_REF}"
 ENV IMAGE_REVISION=${VCS_REF}
 
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ca-certificates tzdata flock
 ENV TZ=Asia/Seoul
 
 WORKDIR /app
 COPY --from=builder /src/api-gateway-go/api-gateway ./
-COPY contracts/candle-slot-contract.json contracts/domestic-session-contract.json contracts/us-session-contract.json /app/contracts/
+COPY contracts/candle-slot-contract.json contracts/domestic-session-contract.json contracts/us-session-contract.json contracts/calendar-projection-contract.json /app/contracts/
 COPY contracts/candle-slot-fixtures.json /app/contracts/
 # C2 native official replay: reviewed semantics plus the bound wire schema.
 COPY contracts/official-calendar-v1.schema.json /app/contracts/
@@ -40,8 +40,9 @@ COPY contracts/index-observation-v1.schema.json /app/contracts/
 COPY backtester/lean_backend/backtest_engine_capabilities.json /app/contracts/
 COPY docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint.sh
 COPY backtester/templates /opt/mytradingdesk/default-templates
+COPY backtester/default-templates-legacy.sha256 /opt/mytradingdesk/default-templates-legacy.sha256
 
-RUN chmod +x /usr/local/bin/runtime-entrypoint.sh
+RUN command -v sha256sum && command -v flock && chmod +x /usr/local/bin/runtime-entrypoint.sh
 
 EXPOSE 2997
 ENTRYPOINT ["/usr/local/bin/runtime-entrypoint.sh"]

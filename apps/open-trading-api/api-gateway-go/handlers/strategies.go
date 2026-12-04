@@ -8,15 +8,16 @@ package handlers
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -271,10 +272,147 @@ func strategyTemplatesDirs(d *Deps) []string {
 	} else {
 		dirs = append(dirs, filepath.Join(d.DataRoot, "backtester", "templates"))
 	}
-	dirs = append(dirs, "/opt/mytradingdesk/default-templates")
+	imageDir := os.Getenv("DEFAULT_TEMPLATES_DIR")
+	if imageDir == "" {
+		imageDir = "/opt/mytradingdesk/default-templates"
+	}
+	dirs = append(dirs, imageDir)
 	dirs = append(dirs, "backtester/templates")
 	dirs = append(dirs, "../backtester/templates")
-	return slices.Compact(dirs)
+	return dirs
+}
+
+// templateFile resolves one entry. The first two directories are the runtime
+// volume and the image. Other directories are existing source-tree fallbacks.
+func templateFile(dirs []string, dir, name string) string {
+	if strings.HasPrefix(name, ".default-templates-staged.") {
+		return ""
+	}
+	path := filepath.Join(dir, name)
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	if len(dirs) < 2 || dir != dirs[0] {
+		return path
+	}
+
+	imagePath := filepath.Join(dirs[1], name)
+	disk, diskInfo := readRegularTemplateFile(path)
+	image, imageInfo := readRegularTemplateFile(imagePath)
+	if diskInfo == nil || imageInfo == nil || bytes.Equal(disk, image) {
+		return path
+	}
+
+	diskSHA := strategySHA(string(disk))
+	pending := filepath.Join(dir, ".default-templates-pending.sha256")
+	if data, _ := readRegularTemplateFile(pending); data != nil {
+		if record, exists := templateManifestRow(data, name); exists {
+			fields := strings.Fields(record)
+			identity, previousIdentity := templateFileIdentities(diskInfo)
+			if (len(fields) != 3 && len(fields) != 4) || identity == "" {
+				return path
+			}
+			if identity == fields[2] && diskSHA == fields[0] {
+				return imagePath
+			}
+			if previousIdentity != fields[1] || len(fields) != 4 ||
+				!templateStagingWitnessMatches(dir, name, fields[3], fields[2], fields[0]) {
+				return path
+			}
+		}
+	} else if _, err := os.Lstat(pending); !os.IsNotExist(err) {
+		return path
+	}
+
+	managed := filepath.Join(dir, ".default-templates-managed.sha256")
+	if data, _ := readRegularTemplateFile(managed); data != nil {
+		if hash, exists := templateManifestRow(data, name); exists {
+			if hash == diskSHA {
+				return imagePath
+			}
+			return path
+		}
+	} else if _, err := os.Lstat(managed); !os.IsNotExist(err) {
+		// An unreadable or invalid manifest cannot authorize migration.
+		return path
+	}
+
+	legacy := os.Getenv("DEFAULT_TEMPLATES_LEGACY_MANIFEST")
+	if legacy == "" {
+		legacy = "/opt/mytradingdesk/default-templates-legacy.sha256"
+	}
+	if data, _ := readRegularTemplateFile(legacy); data != nil {
+		row := diskSHA + "  " + name
+		for _, line := range strings.Split(string(data), "\n") {
+			if line == row {
+				return imagePath
+			}
+		}
+	}
+	return path
+}
+
+func templateStagingWitnessMatches(dir, name, stagedBase, identity, sha string) bool {
+	prefix := ".default-templates-staged." + name + "."
+	if !strings.HasPrefix(stagedBase, prefix) || len(stagedBase) == len(prefix) ||
+		strings.ContainsAny(stagedBase, "/\\ \t\r\n\v\f") || strings.HasSuffix(stagedBase, ".kis.yaml") {
+		return false
+	}
+	data, info := readRegularTemplateFile(filepath.Join(dir, stagedBase))
+	if info == nil {
+		return false
+	}
+	actual, _ := templateFileIdentities(info)
+	return actual == identity && strategySHA(string(data)) == sha
+}
+
+func templateFileIdentities(info os.FileInfo) (current, previous string) {
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		current = fmt.Sprintf("%d:%d:%d", stat.Ino, info.Size(), info.ModTime().Unix())
+		previous = fmt.Sprintf("%s:%d", current, stat.Nlink)
+	}
+	return current, previous
+}
+
+func templateManifestRow(data []byte, name string) (string, bool) {
+	for _, line := range strings.Split(string(data), "\n") {
+		value, filename, found := strings.Cut(line, "  ")
+		if found && filename == name {
+			return value, true
+		}
+	}
+	return "", false
+}
+
+func readRegularTemplateFile(path string) ([]byte, os.FileInfo) {
+	expected, err := os.Lstat(path)
+	if err != nil || !expected.Mode().IsRegular() {
+		return nil, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !os.SameFile(expected, info) {
+		return nil, nil
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return nil, nil
+	}
+	return data, info
+}
+
+func findTemplateFile(dirs []string, name string) string {
+	for _, dir := range dirs {
+		if path := templateFile(dirs, dir, name); path != "" {
+			return path
+		}
+	}
+	return ""
 }
 
 func listStrategies(d *Deps) fiber.Handler {
@@ -355,8 +493,9 @@ func listAllFromDir(primary string, extra []string) ([]strategyMeta, error) {
 
 	live := map[string]struct{}{}
 	seen := map[string]struct{}{}
+	seenTemplates := map[string]struct{}{}
 	out := make([]strategyMeta, 0)
-	for _, dir := range append([]string{primary}, extra...) {
+	for i, dir := range append([]string{primary}, extra...) {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -372,6 +511,16 @@ func listAllFromDir(primary string, extra []string) ([]strategyMeta, error) {
 				continue
 			}
 			path := filepath.Join(dir, e.Name())
+			if i > 0 {
+				if _, exists := seenTemplates[e.Name()]; exists {
+					continue
+				}
+				path = templateFile(extra, dir, e.Name())
+				if path == "" {
+					continue
+				}
+				seenTemplates[e.Name()] = struct{}{}
+			}
 			meta, ok := cachedStrategyMetaLocked(path, live)
 			if !ok {
 				continue
@@ -461,30 +610,28 @@ func strategyPath(d *Deps, id string) (string, error) {
 	if strings.ContainsAny(id, "/\\") {
 		return "", fiber.NewError(fiber.StatusBadRequest, "invalid id")
 	}
-	candidates := []string{}
+	dirs := strategyTemplatesDirs(d)
 	for _, strategyID := range strategyStorageIDs(id) {
-		candidates = append(candidates,
-			filepath.Join(strategiesDir(d), strategyID+".kis.yaml"),
-			filepath.Join(strategiesDir(d), strategyID+".yaml"),
-		)
-		for _, dir := range strategyTemplatesDirs(d) {
-			candidates = append(candidates, filepath.Join(dir, strategyID+".kis.yaml"))
+		for _, suffix := range []string{".kis.yaml", ".yaml"} {
+			path := filepath.Join(strategiesDir(d), strategyID+suffix)
+			if _, err := os.Stat(path); err == nil {
+				return path, nil
+			}
+		}
+		if path := findTemplateFile(dirs, strategyID+".kis.yaml"); path != "" {
+			return path, nil
 		}
 	}
-	for _, p := range candidates {
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
-		}
-	}
-	// Fallback: search by metadata.id
+	// Fallback: search by metadata.id.
 	items, _ := listAll(d)
 	for _, it := range items {
 		if it.ID == id {
-			for _, dir := range append([]string{strategiesDir(d)}, strategyTemplatesDirs(d)...) {
-				path := filepath.Join(dir, it.Path)
-				if _, err := os.Stat(path); err == nil {
-					return path, nil
-				}
+			path := filepath.Join(strategiesDir(d), it.Path)
+			if _, err := os.Stat(path); err == nil {
+				return path, nil
+			}
+			if path := findTemplateFile(dirs, it.Path); path != "" {
+				return path, nil
 			}
 		}
 	}

@@ -179,3 +179,138 @@ fn existing_mixed_history_survives_and_missing_or_damaged_archive_blocks() {
     println!("mixed compatibility: {} rows; frozen sha256 {}; original entries sha256 {}",keys.len(),hash(&frozen_bytes),sha(&before));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn historical_projection_from_public_bundle() {
+    let root = std::env::temp_dir().join(format!(
+        "calimp-l7-d-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let fixture = json_file(
+        calendar_contract::contract_dir()
+            .join("fixtures/market-calendar/projection-history-test.json"),
+    )
+    .unwrap();
+    let now = timestamp(&fixture["now"]).unwrap();
+    let mut files: BTreeMap<_, _> = fixture["files"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, contents)| (name.clone(), text(contents).as_bytes().to_vec()))
+        .collect();
+    let raw = files.remove("manifest.json").unwrap();
+    let m: Value = serde_json::from_slice(&raw).unwrap();
+    let mut state = json!({"schema_version":1});
+    producer::record_manifest(&mut state, &m, &raw, now);
+    producer::install(&root, &mut state, &m, &raw, &files, now).unwrap();
+    let l = ledger::load_market_calendar(root.to_str().unwrap()).unwrap();
+    for case in arr(&fixture["cases"]) {
+        let e = l
+            .entries
+            .iter()
+            .find(|e| {
+                e.market == case["market"] && e.venue == case["venue"] && e.date == case["date"]
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(e.state).unwrap(),
+            case["state"],
+            "{case}"
+        );
+        if e.state == CalendarState::Unverified {
+            assert!(!admitted_at(e, now));
+            continue;
+        }
+        assert!(admitted_at(e, now), "{case}");
+        let p = &e.proof.official.as_ref().unwrap().entry["projection"];
+        assert_eq!(p["proof"]["source_grades"], case["source_grades"], "{case}");
+        assert_eq!(
+            text(&p["regular_break"]),
+            text(&case["regular_break"]),
+            "{case}"
+        );
+        if let Some(expected) = case.get("unverified_windows") {
+            assert_eq!(&p["unverified_windows"], expected, "{case}");
+        }
+        let overrides = &p["boundary_overrides"]["windows"];
+        assert_eq!(
+            Value::Array(arr(overrides).to_vec()),
+            case["windows"],
+            "{case}"
+        );
+    }
+    println!(
+        "{} historical projection cases passed",
+        arr(&fixture["cases"]).len()
+    );
+    for (clock, state, session) in [
+        ("13:59:59", "open", Some("regular")),
+        ("14:00:00", "unknown", None),
+        ("15:00:00", "unknown", None),
+        ("15:59:59", "unknown", None),
+        ("16:00:00", "unknown", None),
+        ("17:00:00", "unknown", None),
+    ] {
+        let at = DateTime::parse_from_rfc3339(&format!("2026-11-25T{clock}-05:00"))
+            .unwrap()
+            .timestamp();
+        let context = crate::us_session_authority::desk_context(
+            root.to_str().unwrap(), "NAS", at, &["2026-11-25".into()]
+        ).unwrap();
+        assert_eq!(context.authority.state, state, "{clock}");
+        assert_eq!(context.authority.active_session.as_deref(), session, "{clock}");
+    }
+    // The previous producer-owned year must win over public additions and overlaps.
+    let mut previous = l.clone();
+    let e = previous
+        .entries
+        .iter_mut()
+        .find(|e| e.date == "19851226")
+        .unwrap();
+    e.state = CalendarState::ConfirmedClosed;
+    e.basis = "confirmed".into();
+    e.boundary_overrides = None;
+    e.proof.kind = "fixture-legacy".into();
+    e.proof.official = None;
+    e.source = "fixture-legacy".into();
+    let existing = e.clone();
+    previous
+        .entries
+        .retain(|e| &e.date[..4] != "1985" || e.date == "19851226");
+    save(&root, &previous);
+    producer::install(&root, &mut state, &m, &raw, &files, now).unwrap();
+    let retained = ledger::read_market_calendar_inputs(root.to_str().unwrap()).unwrap();
+    assert!(retained.entries.contains(&existing));
+    assert!(!retained.entries.iter().any(|e| e.date == "19851228"));
+    assert!(retained.entries.iter().any(|e| e.date == "19981118"));
+
+    // Model a full-history publication that fits the byte budget in compact
+    // JSON. The same budget still rejects overflow without changing the ledger.
+    let replayed = ledger::load_market_calendar(root.to_str().unwrap()).unwrap();
+    let entry_limit = replayed.entries.len();
+    ledger::write_market_ledger(
+        &root,
+        &replayed,
+        calendar_contract::MAX_MARKET_BYTES,
+        entry_limit,
+    )
+    .unwrap();
+    let previous_bytes = fs::read(ledger_path(&root)).unwrap();
+    let compact_limit = serde_json::to_vec(&replayed).unwrap().len() as u64 + 1;
+    assert!(previous_bytes.len() as u64 > compact_limit);
+    let result = ledger::write_market_ledger(&root, &replayed, compact_limit - 1, entry_limit);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "market ledger byte cap exceeded"
+    );
+    assert_eq!(fs::read(ledger_path(&root)).unwrap(), previous_bytes);
+    ledger::write_market_ledger(&root, &replayed, compact_limit, entry_limit).unwrap();
+    let compact_bytes = fs::read(ledger_path(&root)).unwrap();
+    assert_eq!(compact_bytes.len() as u64, compact_limit);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&compact_bytes).unwrap(),
+        serde_json::from_slice::<Value>(&previous_bytes).unwrap(),
+    );
+    fs::remove_dir_all(root).unwrap();
+}
