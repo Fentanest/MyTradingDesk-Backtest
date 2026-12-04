@@ -2730,7 +2730,8 @@ mod tests {
 
     #[test]
     fn b44_legacy_recovery_preserves_ambiguous_truncated_wal() {
-        let root = root("ambiguous-first-frame");
+        let root_dir = root("ambiguous-first-frame");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let c = coordinate(&root, &path).unwrap();

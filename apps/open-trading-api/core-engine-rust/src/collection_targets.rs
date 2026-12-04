@@ -1548,7 +1548,8 @@ mod tests {
 
     #[test]
     fn minute_policy_reads_legacy_revisions_and_writes_schema_two() {
-        let root = root("legacy-policy");
+        let root_dir = root("legacy-policy");
+        let root = root_dir.as_str().to_owned();
         write_masters(&root);
         for market in [Market::Kr, Market::Us] {
             let file = path(&root, market);
@@ -1584,7 +1585,8 @@ mod tests {
 
     #[test]
     fn minute_policy_actions_preserve_period_bars_and_validate_market_codes() {
-        let root = root("minute-actions");
+        let root_dir = root("minute-actions");
+        let root = root_dir.as_str().to_owned();
         let kr = Market::Kr;
         let us = Market::Us;
         test_admit(&root, &["0009K0", "A1234567890B"], &["AAPL", "MSFT"]);
@@ -1637,7 +1639,8 @@ mod tests {
 
     #[test]
     fn target_removal_and_minute_policy_share_the_lock() {
-        let root = root("minute-removal");
+        let root_dir = root("minute-removal");
+        let root = root_dir.as_str().to_owned();
         let market = Market::Kr;
         test_admit(&root, &["0009K0", "A1234567890B"], &[]);
         set_mode(&root, market, Mode::List, |_| Ok(())).unwrap();
@@ -1675,7 +1678,8 @@ mod tests {
 
     #[test]
     fn trash_excludes_minute_targets_and_clears_only_the_matching_override() {
-        let root = root("minute-trash");
+        let root_dir = root("minute-trash");
+        let root = root_dir.as_str().to_owned();
         let market = Market::Us;
         test_admit(&root, &[], &["AAPL", "MSFT"]);
         let doc = policy(&root, market, json!({"action":"bulk_selected","codes":["AAPL","MSFT"],"enabled":true})).unwrap();
