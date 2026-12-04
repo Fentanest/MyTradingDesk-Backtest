@@ -1706,7 +1706,12 @@ fn m2_contract_01_incremental_hot_update_and_performance_budget() {
     samples.sort_unstable();
     let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
     println!("M2 hot warm_samples={} p95_ms={p95}", samples.len());
-    assert!(p95 <= Caps::default().normal_hot_p95_ms);
+    crate::test_latency::record_latency_budget(
+        "m2_contract_01_incremental_hot_update_and_performance_budget",
+        "hot_update_p95_ms",
+        p95 as u128,
+        Caps::default().normal_hot_p95_ms as u128,
+    );
     assert_eq!(
         before_root,
         fs::read(t.path().join(paths::NAMESPACE).join("ACTIVE.json")).unwrap()
@@ -1886,7 +1891,12 @@ fn m2_contract_07_exclusive_drain_prevents_reconcile_crossing_commit() {
         .err()
         .unwrap();
     assert_eq!(error.kind, ErrorKind::GenerationBusy);
-    assert!(started.elapsed().as_millis() <= Caps::default().lease_wait_p95_ms as u128);
+    crate::test_latency::record_latency_budget(
+        "m2_contract_07_exclusive_drain_prevents_reconcile_crossing_commit",
+        "exclusive_busy_reject_ms",
+        started.elapsed().as_millis(),
+        Caps::default().lease_wait_p95_ms as u128,
+    );
     drop(shared);
     let active_sha = sha(&fs::read(t.path().join(paths::NAMESPACE).join("ACTIVE.json")).unwrap());
     assert!(h
