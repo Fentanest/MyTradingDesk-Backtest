@@ -171,9 +171,18 @@ cat > "$sandbox/fail-rename.sh" <<'EOF'
 entrypoint=$1
 shift
 mv() {
-  for destination do :; done
+  for argument do source=${destination:-}; destination=$argument; done
   if [ "${destination##*/}" = "$FAIL_DESTINATION" ]; then
     return 42
+  fi
+  if [ "${destination##*/}" = .default-templates-pending.sha256 ]; then
+    if [ "$FAIL_DESTINATION" = installed-gap ] && grep -Fq ' INSTALLED ' "$source"; then
+      return 42
+    fi
+    if [ "$FAIL_DESTINATION" = published ] && grep -Fq ' .default-templates-staged.' "$source"; then
+      command mv "$@" || return "$?"
+      return 42
+    fi
   fi
   command mv "$@"
 }
@@ -206,7 +215,7 @@ fail_rename() {
   }
 
   assert_intent() {
-    grep -Fx -- "$(sha256sum < "$disk/$1" | cut -d' ' -f1) $2 $(stat -c '%i:%s:%Y' "$disk/$1")  $1" "$pending"
+    grep -Fx -- "$(sha256sum < "$disk/$1" | cut -d' ' -f1) $2 $(stat -c '%i:%s:%Y' "$disk/$1") NONE  $1" "$pending"
   }
 
   interrupt_b() {
@@ -253,37 +262,61 @@ fail_rename() {
     test ! -e "$pending"
   done
 
-  seed_a "linked-before-rename"
-  ln "$disk/$name" "$sandbox/before-backup"
-  old_id=$(stat -c '%i:%s:%Y:%h' "$disk/$name")
-  fail_rename "$name"
-  read -r prepared_sha prepared_old prepared_new prepared_name < "$pending"
-  test "$prepared_sha" = "$(sha256sum < "$DEFAULT_TEMPLATES_DIR/$name" | cut -d' ' -f1)"
-  test "$prepared_old" = "$old_id"
-  test -n "$prepared_new"
-  test "$prepared_name" = "$name"
-  cmp "$disk/$name" <(printf 'A\n')
-  seed
-  cmp "$disk/$name" <(printf 'B\n')
-  assert_manifest "$name" second.kis.yaml
-
-  for scenario in restored-link restored-link-same-count; do
+  for scenario in before-rename published; do
     seed_a "$scenario"
-    backup="$sandbox/link-backup"
+    ln "$disk/$name" "$sandbox/$scenario-backup"
+    old_id=$(stat -c '%i:%s:%Y:%h' "$disk/$name")
+    if [ "$scenario" = before-rename ]; then
+      fail_rename "$name"
+    else
+      # Publication took effect but the command failed before trap cleanup
+      # could be disarmed. The committed witness must survive.
+      fail_rename published
+    fi
+    read -r prepared_sha prepared_old prepared_new staged_base prepared_name < "$pending"
+    test "$prepared_sha" = "$(sha256sum < "$DEFAULT_TEMPLATES_DIR/$name" | cut -d' ' -f1)"
+    test "$prepared_old" = "$old_id"
+    test "$prepared_name" = "$name"
+    test -f "$disk/$staged_base"
+    test "$(stat -c '%i:%s:%Y' "$disk/$staged_base")" = "$prepared_new"
+    cmp "$disk/$staged_base" "$DEFAULT_TEMPLATES_DIR/$name"
+    cmp "$disk/$name" <(printf 'A\n')
+    seed
+    cmp "$disk/$name" <(printf 'B\n')
+    assert_manifest "$name" second.kis.yaml
+    test ! -e "$disk/$staged_base"
+  done
+
+  for scenario in installed-link installed-link-same-count gap-link gap-link-same-count; do
+    seed_a "$scenario"
+    backup="$sandbox/$scenario-backup"
     ln "$disk/$name" "$backup"
     old_id=$(stat -c '%i:%s:%Y:%h' "$disk/$name")
-    interrupt_b
+    case "$scenario" in
+      installed-*) interrupt_b ;;
+      gap-*)
+        fail_rename installed-gap
+        cmp "$disk/$name" "$DEFAULT_TEMPLATES_DIR/$name"
+        read -r prepared_sha prepared_old prepared_new staged_base prepared_name < "$pending"
+        test "$prepared_name" = "$name"
+        test "$prepared_old" = "$old_id"
+        test "$staged_base" != NONE
+        test ! -e "$disk/$staged_base"
+        ;;
+    esac
     mv -fT -- "$backup" "$disk/$name"
     test "$(stat -c '%i:%s:%Y' "$disk/$name")" = "${old_id%:*}"
-    if [ "$scenario" = restored-link-same-count ]; then
-      ln "$disk/$name" "$backup"
-      test "$(stat -c '%i:%s:%Y:%h' "$disk/$name")" = "$old_id"
-      # Leave the link in place until settlement to exercise INSTALLED.
-    fi
+    case "$scenario" in
+      *-same-count)
+        ln "$disk/$name" "$backup"
+        test "$(stat -c '%i:%s:%Y:%h' "$disk/$name")" = "$old_id"
+        ;;
+    esac
     seed
     cmp "$disk/$name" <(printf 'A\n')
     assert_manifest "USER_MODIFIED  $name" second.kis.yaml
     test ! -e "$pending"
+    test -z "$(find "$disk" -name '.default-templates-staged.*' -print)"
   done
 
   seed_a "reseed"

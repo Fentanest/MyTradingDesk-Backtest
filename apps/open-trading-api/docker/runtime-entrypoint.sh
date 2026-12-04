@@ -78,8 +78,20 @@ replace_manifest() {
   merged_tmp=''
 }
 
+staging_witness_matches() {
+  case "$2" in
+    */*|*\\*|*[[:space:]]*|*.kis.yaml) return 1 ;;
+    ".default-templates-staged.$1."?*) ;;
+    *) return 1 ;;
+  esac
+  witness="${templates_dir}/$2"
+  [ ! -L "${witness}" ] && [ -f "${witness}" ] &&
+    [ "$(file_identity "${witness}")" = "$3" ] &&
+    [ "$(file_sha256 "${witness}")" = "$4" ]
+}
+
 settle_pending() {
-  [ -f "${pending}" ] || return 0
+  [ -s "${pending}" ] || return 0
   while IFS= read -r entry || [ -n "${entry}" ]; do
     name=${entry#*"  "}
     case "${name}" in
@@ -87,47 +99,65 @@ settle_pending() {
       *.kis.yaml) ;;
       *) continue ;;
     esac
+    IFS=' ' read -r new_sha old_id new_id staged_base extra <<EOF
+${entry%%"  "*}
+EOF
+    staged_verified=false
+    if [ -z "${extra}" ] && staging_witness_matches "${name}" "${staged_base}" "${new_id}" "${new_sha}"; then
+      staged_verified=true
+    fi
+
     target="${templates_dir}/${name}"
     if [ -L "${target}" ] || { [ -e "${target}" ] && [ ! -f "${target}" ]; }; then
       printf 'USER_MODIFIED  %s\n' "${name}" >> "${manifest_tmp}"
-      continue
-    fi
-    if [ ! -e "${target}" ]; then
+    elif [ ! -e "${target}" ]; then
       printf 'DELETED  %s\n' "${name}" >> "${manifest_tmp}"
-      continue
-    fi
-    if ! disk_old_id=$(previous_file_identity "${target}") || ! disk_sha=$(file_sha256 "${target}"); then
+    elif ! disk_old_id=$(previous_file_identity "${target}") || ! disk_sha=$(file_sha256 "${target}"); then
       # Keep the evidence when the file cannot yet be inspected.
       if [ -z "${unsettled_tmp}" ]; then
         unsettled_tmp=$(mktemp "${templates_dir}/.tmp.default-templates-unsettled.$$.XXXXXX")
       fi
       printf '%s\n' "${entry}" >> "${unsettled_tmp}"
       continue
-    fi
-
-    disk_id=${disk_old_id%:*}
-    new_sha=${entry%% *}
-    identities=${entry#* }
-    identities=${identities%%"  "*}
-    old_id=${identities%% *}
-    new_id=${identities#* }
-    managed_row=$(manifest_row "${name}" "${managed}")
-    disk_row="${disk_sha}  ${name}"
-    if [ "${disk_id}" = "${new_id}" ] && [ "${disk_sha}" = "${new_sha}" ]; then
-      printf '%s\n' "${disk_row}" >> "${manifest_tmp}"
-    elif [ "${disk_old_id}" = "${old_id}" ] &&
-         { [ "${disk_row}" = "${managed_row}" ] ||
-           { [ -z "${managed_row}" ] && manifest_contains "${disk_row}" "${DEFAULT_TEMPLATES_LEGACY_MANIFEST}"; }; }; then
-      : # Rename never occurred. Keep the prior management state.
     else
-      printf 'USER_MODIFIED  %s\n' "${name}" >> "${manifest_tmp}"
+      disk_id=${disk_old_id%:*}
+      managed_row=$(manifest_row "${name}" "${managed}")
+      disk_row="${disk_sha}  ${name}"
+      if [ -z "${extra}" ] && [ "${disk_id}" = "${new_id}" ] && [ "${disk_sha}" = "${new_sha}" ]; then
+        printf '%s\n' "${disk_row}" >> "${manifest_tmp}"
+      elif [ "${disk_old_id}" = "${old_id}" ] && [ "${staged_verified}" = true ] &&
+           { [ "${disk_row}" = "${managed_row}" ] ||
+             { [ -z "${managed_row}" ] && manifest_contains "${disk_row}" "${DEFAULT_TEMPLATES_LEGACY_MANIFEST}"; }; }; then
+        : # The rename source is still present. Keep the prior management state.
+      else
+        printf 'USER_MODIFIED  %s\n' "${name}" >> "${manifest_tmp}"
+      fi
+    fi
+    if [ "${staged_verified}" = true ]; then
+      if [ -z "${retired_tmp}" ]; then
+        retired_tmp=$(mktemp "${templates_dir}/.tmp.default-templates-retired.$$.XXXXXX")
+      fi
+      printf '%s\n' "${staged_base}" >> "${retired_tmp}"
     fi
   done < "${pending}"
 
-  # Checkpoint settlement before a later replacement can supersede its intent.
+  # Checkpoint settlement before replacing its intent or removing a witness.
   if [ -s "${manifest_tmp}" ]; then
     replace_manifest "${manifest_tmp}" "${managed}"
     : > "${manifest_tmp}"
+  fi
+  pending_tmp=$(mktemp "${templates_dir}/.tmp.default-templates-settled.$$.XXXXXX")
+  if [ -n "${unsettled_tmp}" ]; then
+    cat -- "${unsettled_tmp}" > "${pending_tmp}"
+  fi
+  chmod 0644 "${pending_tmp}"
+  mv -fT -- "${pending_tmp}" "${pending}"
+  pending_tmp=''
+  # No surviving intent can interpret the following unlink as a rename.
+  if [ -n "${retired_tmp}" ]; then
+    while IFS= read -r retired_base; do
+      rm -f -- "${templates_dir}/${retired_base}"
+    done < "${retired_tmp}"
   fi
 }
 
@@ -147,11 +177,18 @@ sync_default_templates() (
 
   manifest_tmp=''
   template_tmp=''
+  staged_entry=''
   pending_tmp=''
   merged_tmp=''
   unsettled_tmp=''
+  retired_tmp=''
   trap '
-    for temp in "${template_tmp}" "${manifest_tmp}" "${pending_tmp}" "${merged_tmp}" "${unsettled_tmp}"; do
+    # A signal can arrive after publishing the intent and before disarming cleanup.
+    if [ -n "${template_tmp}" ] &&
+       { [ -z "${staged_entry}" ] || ! manifest_contains "${staged_entry}" "${pending}"; }; then
+      rm -f -- "${template_tmp}"
+    fi
+    for temp in "${manifest_tmp}" "${pending_tmp}" "${merged_tmp}" "${unsettled_tmp}" "${retired_tmp}"; do
       [ -z "${temp}" ] || rm -f -- "${temp}"
     done
   ' EXIT
@@ -197,20 +234,23 @@ sync_default_templates() (
       fi
     fi
 
-    template_tmp=$(mktemp "${templates_dir}/.tmp.${name}.$$.XXXXXX")
+    staged_entry=''
+    template_tmp=$(mktemp "${templates_dir}/.default-templates-staged.${name}.$$.XXXXXX")
     cp -- "${template}" "${template_tmp}"
     chmod 0644 "${template_tmp}"
     old_id=NONE
     if [ -f "${target}" ]; then
       old_id=$(previous_file_identity "${target}")
     fi
-    new_id=$(file_identity "${template_tmp}")
+    staged="${template_tmp}"
+    new_id=$(file_identity "${staged}")
+    staged_entry="${image_sha} ${old_id} ${new_id} ${staged##*/}  ${name}"
     pending_tmp=$(mktemp "${templates_dir}/.tmp.default-templates-intent.$$.XXXXXX")
-    printf '%s %s %s  %s\n' "${image_sha}" "${old_id}" "${new_id}" "${name}" > "${pending_tmp}"
+    printf '%s\n' "${staged_entry}" > "${pending_tmp}"
     replace_manifest "${pending_tmp}" "${pending}"
-    mv -fT -- "${template_tmp}" "${target}"
     template_tmp=''
-    printf '%s INSTALLED %s  %s\n' "${image_sha}" "${new_id}" "${name}" > "${pending_tmp}"
+    mv -fT -- "${staged}" "${target}"
+    printf '%s INSTALLED %s NONE  %s\n' "${image_sha}" "${new_id}" "${name}" > "${pending_tmp}"
     replace_manifest "${pending_tmp}" "${pending}"
     rm -f -- "${pending_tmp}"
     pending_tmp=''

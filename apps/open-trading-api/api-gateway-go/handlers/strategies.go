@@ -285,6 +285,9 @@ func strategyTemplatesDirs(d *Deps) []string {
 // templateFile resolves one entry. The first two directories are the runtime
 // volume and the image. Other directories are existing source-tree fallbacks.
 func templateFile(dirs []string, dir, name string) string {
+	if strings.HasPrefix(name, ".default-templates-staged.") {
+		return ""
+	}
 	path := filepath.Join(dir, name)
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
@@ -307,14 +310,14 @@ func templateFile(dirs []string, dir, name string) string {
 		if record, exists := templateManifestRow(data, name); exists {
 			fields := strings.Fields(record)
 			identity, previousIdentity := templateFileIdentities(diskInfo)
-			if len(fields) != 3 || identity == "" {
+			if (len(fields) != 3 && len(fields) != 4) || identity == "" {
 				return path
 			}
 			if identity == fields[2] && diskSHA == fields[0] {
 				return imagePath
 			}
-			// An INSTALLED entry only recognizes the new file.
-			if previousIdentity != fields[1] {
+			if previousIdentity != fields[1] || len(fields) != 4 ||
+				!templateStagingWitnessMatches(dir, name, fields[3], fields[2], fields[0]) {
 				return path
 			}
 		}
@@ -348,6 +351,20 @@ func templateFile(dirs []string, dir, name string) string {
 		}
 	}
 	return path
+}
+
+func templateStagingWitnessMatches(dir, name, stagedBase, identity, sha string) bool {
+	prefix := ".default-templates-staged." + name + "."
+	if !strings.HasPrefix(stagedBase, prefix) || len(stagedBase) == len(prefix) ||
+		strings.ContainsAny(stagedBase, "/\\ \t\r\n\v\f") || strings.HasSuffix(stagedBase, ".kis.yaml") {
+		return false
+	}
+	data, info := readRegularTemplateFile(filepath.Join(dir, stagedBase))
+	if info == nil {
+		return false
+	}
+	actual, _ := templateFileIdentities(info)
+	return actual == identity && strategySHA(string(data)) == sha
 }
 
 func templateFileIdentities(info os.FileInfo) (current, previous string) {

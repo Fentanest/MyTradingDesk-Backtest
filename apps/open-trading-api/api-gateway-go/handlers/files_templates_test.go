@@ -95,7 +95,8 @@ func TestTemplateReadsPreferCurrentImageOnlyForUneditedDefaults(t *testing.T) {
 
 	// Before the rename A is still managed. A hard-link backup can restore
 	// both the bytes and the inode, so the intent must distinguish that case.
-	staged := filepath.Join(disk, ".staged")
+	stagedBase := ".default-templates-staged." + name + ".test"
+	staged := filepath.Join(disk, stagedBase)
 	identities := func(path string) (string, string) {
 		t.Helper()
 		info, err := os.Stat(path)
@@ -117,22 +118,27 @@ func TestTemplateReadsPreferCurrentImageOnlyForUneditedDefaults(t *testing.T) {
 	_, oldID := identities(diskPath)
 	write(staged, edited)
 	newID, _ := identities(staged)
-	prepare := strategySHA(edited) + " " + oldID + " " + newID + "  " + name + "\n"
-	installed := strategySHA(edited) + " INSTALLED " + newID + "  " + name + "\n"
+	prepare := strategySHA(edited) + " " + oldID + " " + newID + " " + stagedBase + "  " + name + "\n"
+	installed := strategySHA(edited) + " INSTALLED " + newID + " NONE  " + name + "\n"
 	write(pending, prepare)
 	assertReads(current, "new_version", "current_id", "old_version")
+	for _, suffix := range []string{"", "/download"} {
+		status, _ := storageRequest(t, app, http.MethodGet, "/api/files/templates/"+stagedBase+suffix, nil)
+		if status != http.StatusNotFound {
+			t.Fatalf("staging witness was exposed, got %d", status)
+		}
+	}
+	write(pending, strings.Replace(prepare, strategySHA(edited), strategySHA(old), 1))
+	assertReads(old, "old_version", "old_id", "new_version")
+	write(pending, prepare)
+
 	renameStaged()
 	assertReads(current, "new_version", "current_id", "old_versioN")
-	write(pending, installed)
 	if err := os.Rename(backup, diskPath); err != nil {
 		t.Fatal(err)
 	}
+	// The rename consumed the witness, even though INSTALLED was not published.
 	assertReads(old, "old_version", "old_id", "new_version")
-	// A crash before recording INSTALLED still leaves the link count changed.
-	write(pending, prepare)
-	assertReads(old, "old_version", "old_id", "new_version")
-	// INSTALLED protects the restore even when the original link count returns.
-	write(pending, installed)
 	if err := os.Link(diskPath, backup); err != nil {
 		t.Fatal(err)
 	}
@@ -140,9 +146,12 @@ func TestTemplateReadsPreferCurrentImageOnlyForUneditedDefaults(t *testing.T) {
 		t.Fatalf("restored identity %q differs from %q", restoredID, oldID)
 	}
 	assertReads(old, "old_version", "old_id", "new_version")
+	write(pending, installed)
+	assertReads(old, "old_version", "old_id", "new_version")
 	if err := os.Remove(backup); err != nil {
 		t.Fatal(err)
 	}
+	assertReads(old, "old_version", "old_id", "new_version")
 	afterInterruption := strings.Replace(edited, "old_versioN", "old_versioD", 1)
 	write(diskPath, afterInterruption)
 	assertReads(afterInterruption, "old_versioD", "old_id", "new_version")
@@ -154,7 +163,7 @@ func TestTemplateReadsPreferCurrentImageOnlyForUneditedDefaults(t *testing.T) {
 	reseeded := storageYAML("old_id", "reseeded_version")
 	write(staged, reseeded)
 	newID, _ = identities(staged)
-	write(pending, strategySHA(reseeded)+" NONE "+newID+"  "+name+"\n")
+	write(pending, strategySHA(reseeded)+" NONE "+newID+" "+stagedBase+"  "+name+"\n")
 	renameStaged()
 	assertReads(current, "new_version", "current_id", "reseeded_version")
 	if err := os.Remove(imagePath); err != nil {

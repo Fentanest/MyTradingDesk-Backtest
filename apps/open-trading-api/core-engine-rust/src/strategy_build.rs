@@ -235,17 +235,24 @@ fn prefer_image_template(
                 return false;
             };
             let mut fields = record.split_ascii_whitespace();
-            let (Some(new_sha), Some(old_id), Some(new_id), None) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
+            let (Some(new_sha), Some(old_id), Some(new_id)) =
+                (fields.next(), fields.next(), fields.next())
             else {
                 return false;
             };
+            let staged_base = fields.next();
+            if fields.next().is_some() {
+                return false;
+            }
             let (identity, previous_identity) = template_file_identities(&metadata);
             if identity == new_id && disk_sha == new_sha {
                 return true;
             }
-            // An INSTALLED entry only recognizes the new file.
-            if previous_identity != old_id {
+            if previous_identity != old_id
+                || !staged_base.is_some_and(|staged_base| {
+                    template_staging_witness_matches(&pending, name, staged_base, new_id, new_sha)
+                })
+            {
                 return false;
             }
         }
@@ -270,6 +277,31 @@ fn prefer_image_template(
         data.split(|byte| *byte == b'\n')
             .any(|line| line == row.as_bytes())
     })
+}
+
+fn template_staging_witness_matches(
+    pending: &Path,
+    name: &str,
+    staged_base: &str,
+    identity: &str,
+    sha: &str,
+) -> bool {
+    let prefix = format!(".default-templates-staged.{name}.");
+    if !staged_base.starts_with(&prefix)
+        || staged_base.len() == prefix.len()
+        || staged_base
+            .bytes()
+            .any(|byte| byte == b'/' || byte == b'\\' || byte.is_ascii_whitespace() || byte == 0x0b)
+        || staged_base.ends_with(".kis.yaml")
+    {
+        return false;
+    }
+    read_regular_template_file(&pending.with_file_name(staged_base)).is_some_and(
+        |(data, metadata)| {
+            template_file_identities(&metadata).0 == identity
+                && format!("{:x}", Sha256::digest(&data)) == sha
+        },
+    )
 }
 
 fn template_file_identities(metadata: &fs::Metadata) -> (String, String) {
@@ -483,7 +515,8 @@ mod tests {
 
         // A hard-link backup can restore the exact pre-rename inode.
         let pending = managed.with_file_name(".default-templates-pending.sha256");
-        let staged = disk_dir.join(".staged");
+        let staged_base = format!(".default-templates-staged.{name}.test");
+        let staged = disk_dir.join(&staged_base);
         let backup = root.join("hardlink");
         fs::hard_link(&disk, &backup).unwrap();
         let (_, old_id) = template_file_identities(&fs::metadata(&disk).unwrap());
@@ -493,7 +526,7 @@ mod tests {
         let installed_sha = format!("{:x}", Sha256::digest(installed));
         fs::write(
             &pending,
-            format!("{installed_sha} {old_id} {new_id}  {name}\n"),
+            format!("{installed_sha} {old_id} {new_id} {staged_base}  {name}\n"),
         )
         .unwrap();
         assert_eq!(first_readable(id), image);
@@ -501,20 +534,24 @@ mod tests {
         assert_eq!(first_readable(id), image);
         fs::rename(&backup, &disk).unwrap();
         assert_eq!(fs::read(&disk).unwrap(), old);
-        // Also protect the restore if execution stopped before marking INSTALLED.
+        // The prepared record survives, but its source disappeared in rename.
+        assert!(!staged.exists());
         assert_eq!(first_readable(id), disk);
-        fs::write(
-            &pending,
-            format!("{installed_sha} INSTALLED {new_id}  {name}\n"),
-        )
-        .unwrap();
         fs::hard_link(&disk, &backup).unwrap();
         assert_eq!(
             template_file_identities(&fs::metadata(&disk).unwrap()).1,
             old_id
         );
         assert_eq!(first_readable(id), disk);
+
+        fs::write(
+            &pending,
+            format!("{installed_sha} INSTALLED {new_id} NONE  {name}\n"),
+        )
+        .unwrap();
+        assert_eq!(first_readable(id), disk);
         fs::remove_file(&backup).unwrap();
+        assert_eq!(first_readable(id), disk);
         fs::write(&disk, b"version: D").unwrap();
         assert_eq!(first_readable(id), disk);
 
@@ -526,7 +563,11 @@ mod tests {
         fs::write(&staged, reseeded).unwrap();
         let (new_id, _) = template_file_identities(&fs::metadata(&staged).unwrap());
         let reseeded_sha = format!("{:x}", Sha256::digest(reseeded));
-        fs::write(&pending, format!("{reseeded_sha} NONE {new_id}  {name}\n")).unwrap();
+        fs::write(
+            &pending,
+            format!("{reseeded_sha} NONE {new_id} {staged_base}  {name}\n"),
+        )
+        .unwrap();
         fs::rename(&staged, &disk).unwrap();
         assert_eq!(first_readable(id), image);
         fs::remove_file(&image).unwrap();
