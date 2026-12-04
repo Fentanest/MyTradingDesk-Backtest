@@ -3,7 +3,7 @@ use super::*;
 /// Waits for in-progress work (blocking fsync/CPU under host load) without failing on
 /// elapsed time. `hard` is only a deadlock guard chosen below the product wait it must
 /// distinguish from (reqwest 30s timeout, 5 minute interval); exceeding `soft` is a
-/// non-blocking latency record (2026-11-04 decision), never a logical failure.
+/// non-blocking latency record via `test_latency` (2026-11-04 decision), never a failure.
 async fn bounded<T>(
     label: &str,
     soft: std::time::Duration,
@@ -14,9 +14,12 @@ async fn bounded<T>(
     let out = tokio::time::timeout(hard, work)
         .await
         .unwrap_or_else(|_| panic!("{label}: no progress within deadlock guard {hard:?}"));
-    if started.elapsed() > soft {
-        println!("LATENCY-RECORD(non-blocking) {label}: {:?} > {soft:?}", started.elapsed());
-    }
+    crate::test_latency::record_latency_budget(
+        "official_calendar::import::producer::tests",
+        label,
+        started.elapsed().as_millis(),
+        soft.as_millis(),
+    );
     out
 }
 
