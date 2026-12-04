@@ -74,14 +74,6 @@
       "release_condition": "M2-DC-01에서 physical reconcile 경로가 variant를 생성해 진단이 사라지면 삭제한다."
     },
     {
-      "file": "src/series_ledger_store/paths.rs",
-      "symbol": "unlink_inode",
-      "code": "dead_code",
-      "owner": "M2-후속",
-      "purpose": "backlog M2-DC-01: cleanup이 검증된 inode만 unlink하도록 제한한다.",
-      "release_condition": "M2-DC-01에서 production cleanup이 inode fence를 사용해 진단이 사라지면 삭제한다."
-    },
-    {
       "file": "src/historical_reader.rs",
       "symbol": "HistoricalCacheMetrics",
       "code": "dead_code",

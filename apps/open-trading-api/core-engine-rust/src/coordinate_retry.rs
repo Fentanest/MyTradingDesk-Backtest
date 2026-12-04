@@ -745,7 +745,7 @@ fn mapped_error(message: &str) -> (StatusCode, Json<Value>) {
     }
 }
 
-fn eligibility(descriptor: &RetryDescriptor) -> Result<()> {
+pub(crate) fn eligibility(descriptor: &RetryDescriptor) -> Result<()> {
     anyhow::ensure!(!matches!(descriptor.coverage_state.as_str(),"provider_gap_unhandled"|"provider_gap_excluded"),"provider_row_recheck_owned");
     anyhow::ensure!(
         matches!(descriptor.timeframe.as_str(), "D" | "W" | "M" | "Y"),
@@ -758,23 +758,16 @@ fn eligibility(descriptor: &RetryDescriptor) -> Result<()> {
         ),
         "already_complete"
     );
-    let isolated_confirmed_period = matches!(
-        descriptor.owner.as_str(),
-        "us_incremental" | "us_period_incremental"
-    ) && matches!(descriptor.timeframe.as_str(), "W" | "M" | "Y")
-        && descriptor.execution_state == "settled"
-        && matches!(
-            descriptor.coverage_state.as_str(),
-            "missing_terminal" | "fallback_unsupported"
-        );
+    let legacy_kis_pending = descriptor.is_us()
+        && matches!(descriptor.execution_state.as_str(), "kis_queued" | "kis_inflight" | "kis_retry_wait");
     anyhow::ensure!(
-        (descriptor.coverage_state == "missing_retryable"
+        (!legacy_kis_pending && descriptor.coverage_state == "missing_retryable"
             && matches!(
                 descriptor.error_class.as_str(),
                 "provider_transient" | "credential_unavailable"
             ))
-            || descriptor.execution_state == "kis_queued"
-            || isolated_confirmed_period
+            || (!descriptor.is_us() && descriptor.execution_state == "kis_queued")
+            || descriptor.is_us_terminal()
             || descriptor.coverage_state == "target_removed",
         "non_retryable"
     );
@@ -1366,10 +1359,13 @@ mod tests {
         );
         daily = descriptor.clone();
         daily.timeframe = "D".into();
-        assert_eq!(
-            eligibility(&daily).unwrap_err().to_string(),
-            "non_retryable"
-        );
+        eligibility(&daily).expect("legacy daily terminal coverage can be retried with LS");
+        daily.coverage_state = "missing_terminal".into();
+        eligibility(&daily).expect("daily terminal coverage can be retried with LS");
+        daily.coverage_state = "missing_retryable".into();
+        daily.execution_state = "kis_queued".into();
+        daily.error_class = "provider_transient".into();
+        assert_eq!(eligibility(&daily).unwrap_err().to_string(), "non_retryable");
         let mut domestic = descriptor.clone();
         domestic.owner = "kr_incremental".into();
         assert_eq!(

@@ -8,10 +8,10 @@ export type MaintenanceRun = {
   inspecting?: boolean; applying: boolean; stop_requested?: boolean; stopped?: boolean;
   inspection_result?: string | { inspection: string }; application_result?: string | { application: string };
   eligible_count?: number; ineligible_count?: number; applied_count?: number; settled_count: number;
-  failed_count?: number; unreceived_count?: number; unsettled_count: number; calls?: number | null;
+  failed_count?: number; permanent_failure_count?: number; unreceived_count?: number; unsettled_count: number; calls?: number | null;
   coordinates?: string[]; target_coordinates?: ReimportCoordinate[]; inspected_count?: number; coordinate_failures?: ReimportFailure[];
 };
-export type ReimportFailure = { coordinate: ReimportCoordinate; reason: string };
+export type ReimportFailure = { coordinate: ReimportCoordinate; reason: string; permanent_failure?: boolean };
 export type Collectors = { paused: boolean; drained: boolean; maintenance: boolean; observed_at: string };
 const auth = (token: string) => ({ headers: { Authorization: `Bearer ${token}` } });
 const root = "/api/system/ops/candle-ingestion";
@@ -21,7 +21,7 @@ export const resetPath = (c: ReimportCoordinate) => `candle-store/${c.venue}/${c
 export function decodeMaintenanceRun(raw: unknown): MaintenanceRun {
   if (!object(raw) || typeof raw.run_id !== "string" || !/^[\w-]{1,128}$/.test(raw.run_id) || !count(raw.coordinate_count) || !count(raw.settled_count) || !count(raw.unsettled_count) || typeof raw.applying !== "boolean") throw new Error("maintenance_protocol_error");
   if (raw.artifact_sha256 != null && (typeof raw.artifact_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.artifact_sha256))) throw new Error("maintenance_protocol_error");
-  for (const key of ["eligible_count", "ineligible_count", "applied_count", "failed_count", "unreceived_count"]) if (raw[key] !== undefined && !count(raw[key])) throw new Error("maintenance_protocol_error");
+  for (const key of ["eligible_count", "ineligible_count", "applied_count", "failed_count", "permanent_failure_count", "unreceived_count"]) if (raw[key] !== undefined && !count(raw[key])) throw new Error("maintenance_protocol_error");
   for (const key of ["inspecting", "stop_requested", "stopped"]) if (raw[key] !== undefined && typeof raw[key] !== "boolean") throw new Error("maintenance_protocol_error");
   for (const [key, field] of [["inspection_result", "inspection"], ["application_result", "application"]]) {
     const saved=raw[key]; const phase=typeof saved === "string" ? saved : object(saved) ? saved[field] : null;
@@ -29,7 +29,9 @@ export function decodeMaintenanceRun(raw: unknown): MaintenanceRun {
   }
   if (raw.target_coordinates !== undefined && (!Array.isArray(raw.target_coordinates) || !raw.target_coordinates.every(c => object(c) && ["venue", "period", "code", "start", "target"].every(k => typeof c[k] === "string")))) throw new Error("maintenance_protocol_error");
   if (raw.coordinates !== undefined && (!Array.isArray(raw.coordinates) || !raw.coordinates.every(c => typeof c === "string"))) throw new Error("maintenance_protocol_error");
-  if (raw.coordinate_failures !== undefined && (!Array.isArray(raw.coordinate_failures) || !raw.coordinate_failures.every(f => object(f) && typeof f.reason === "string" && object(f.coordinate) && ["venue", "period", "code", "start", "target"].every(k => typeof (f.coordinate as Record<string, unknown>)[k] === "string")))) throw new Error("maintenance_protocol_error");
+  if (raw.coordinate_failures !== undefined && (!Array.isArray(raw.coordinate_failures) || !raw.coordinate_failures.every(f => object(f) && typeof f.reason === "string"
+      && (f.permanent_failure === undefined || typeof f.permanent_failure === "boolean")
+      && object(f.coordinate) && ["venue", "period", "code", "start", "target"].every(k => typeof (f.coordinate as Record<string, unknown>)[k] === "string")))) throw new Error("maintenance_protocol_error");
   return raw as unknown as MaintenanceRun;
 }
 export async function getMaintenanceRuns(family: ReimportFamily, token: string, signal?: AbortSignal): Promise<MaintenanceRun[]> {

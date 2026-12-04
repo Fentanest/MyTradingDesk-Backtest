@@ -125,6 +125,45 @@ func TestN7S9SystemSummaryKeepsOtherBlocksAndLegacyInventory(t *testing.T) {
 	}
 }
 
+func TestIngestionObservabilitySupersession(t *testing.T) {
+	block := map[string]any{
+		"authority": "us_update_checkpoint", "scope": "frozen_run_with_retained_isolation", "unit": "planned_leg", "availability": "available", "coverage_state": "reported_incomplete", "target_freshness": "not_evaluated", "evidence_level": "checkpoint_reported", "current_store_verification": "not_performed",
+		"snapshot_id": nil, "observed_at": nil, "source_updated_at": nil, "reason": nil, "target": nil, "coverage_complete": false, "projection_stale": false, "reported_coverage_complete": false,
+		"total": float64(4), "processed_count": float64(2), "processing_rate_percent": float64(50), "coverage_rate_percent": float64(50), "blocker_count": float64(0), "projection_age_ms": float64(0),
+	}
+	raw := map[string]any{"schema_version": float64(1), "us_incremental": block}
+	result := probeResult{probe: sanitizedProbe{Status: "healthy"}, payload: map[string]any{"schema_version": float64(3), "ingestion_observability": raw}}
+	block["superseded_count"] = float64(2)
+	block["last_superseded"] = map[string]any{"campaign_id": "old", "next_leg": float64(2)}
+	got := asMap(ingestionObservationSummary(result)["us_incremental"])
+	if got["superseded_count"] != float64(2) || asMap(got["last_superseded"])["next_leg"] != float64(2) {
+		t.Fatalf("supersession evidence lost: %#v", got)
+	}
+	block["last_superseded"] = nil
+	got = asMap(ingestionObservationSummary(result)["us_incremental"])
+	if value, exists := got["last_superseded"]; !exists || value != nil {
+		t.Fatalf("null supersession summary lost: %#v", got)
+	}
+	for _, invalid := range []struct {
+		field string
+		value any
+	}{
+		{"superseded_count", float64(-1)},
+		{"superseded_count", float64(1.5)},
+		{"superseded_count", nil},
+		{"last_superseded", []any{}},
+		{"last_superseded", map[string]any{"last_error": "private"}},
+	} {
+		previous := block[invalid.field]
+		block[invalid.field] = invalid.value
+		got = asMap(ingestionObservationSummary(result)["us_incremental"])
+		if got["status"] != "protocol_error" {
+			t.Errorf("invalid %s accepted: %#v", invalid.field, got)
+		}
+		block[invalid.field] = previous
+	}
+}
+
 // QA-B-FIX-A: the public proxy must let the core own its bounded cold deadline.
 func TestObservationColdDeadlineAndUnavailable(t *testing.T) {
 	old := httpClientFactory
