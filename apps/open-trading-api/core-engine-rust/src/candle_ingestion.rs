@@ -4865,6 +4865,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn b26_us_empty_selected_range_reaches_all_provider_gaps_classification() {
+        use crate::backtester::{load_candle_map, provider_gaps::GapContext, RunRequest};
+        use crate::provider_bad_rows;
+        use crate::us_session::{local_yyyymmdd_hhmmss_from_epoch, local_yyyymmdd_hhmmss_to_epoch};
+
+        let temp = crate::us_ticker_identity::tests::TempRoot::new();
+        let root = &temp.0;
+        let data_root = root.to_str().unwrap();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 9).unwrap();
+        let ledger = crate::data_integrity_ledger::MarketCalendarLedger {
+            schema_version: 2,
+            writer_revision: crate::data_integrity_ledger::HOLIDAY_WRITER_REVISION.into(),
+            generated_at: "b26-fixture".into(),
+            entries: vec![crate::candle_expectations::tests::ordinary("us", "regular", day)],
+        };
+        let calendar = root.join("shared/market-calendar/market-ledger.json");
+        std::fs::create_dir_all(calendar.parent().unwrap()).unwrap();
+        std::fs::write(calendar, serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let _owner = crate::series_ledger_store::test_owner(root);
+        provider_bad_rows::tests::initialize(data_root);
+
+        let path = root.join("candle-store/us/30m/AAPL.csv");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let prior = local_yyyymmdd_hhmmss_to_epoch("20260908", "093000");
+        let candle = Candle::new(prior, 100., 110., 90., 105., 10.);
+        std::fs::write(path, crate::candle_csv::Row::legacy(candle).encode()).unwrap();
+
+        // The requested day has 32 direct bars across premarket, regular and after-hours.
+        let open = local_yyyymmdd_hhmmss_to_epoch("20260909", "040000");
+        let width = 30 * 60;
+        let rows: Vec<_> = (1..=32)
+            .map(|slot| {
+                let (date, end) = local_yyyymmdd_hhmmss_from_epoch(open + slot * width);
+                json!({"date": date, "loctime": end, "open": 100, "high": 1,
+                    "low": 90, "close": 105, "exevol": 10})
+            })
+            .collect();
+        let raw = json!({"rsp_cd": "00000", "g3203OutBlock1": rows}).to_string();
+        let now = Utc.with_ymd_and_hms(2026, 9, 10, 0, 0, 0).unwrap();
+        let mut proof = ProviderProof {
+            provider: "ls".into(),
+            endpoint_tr: "g3203".into(),
+            response_hash: crate::candle_csv::sha(raw.as_bytes()),
+            raw_response: raw,
+            response_at: now.to_rfc3339(),
+            http_status: 200,
+            ..Default::default()
+        };
+        provider_bad_rows::ingestion::classify(
+            data_root,
+            "b26-us-all-provider-gaps",
+            &provider_bad_rows::ingestion::Coordinate {
+                market: "us",
+                venue: "us",
+                session: "regular",
+                symbol: "AAPL",
+                period: "30m",
+            },
+            &mut proof,
+            None,
+            |end| Ok(Some(end - width)),
+            now,
+            false,
+        )
+        .unwrap();
+
+        let context = Arc::new(GapContext::capture(data_root).unwrap());
+        let req = RunRequest {
+            market: "us".into(),
+            symbols: vec!["AAPL".into()],
+            interval: "30m".into(),
+            session: Some("regular".into()),
+            start_date: "2026-09-09".into(),
+            end_date: "2026-09-09".into(),
+            provider_gap_context: Some(Arc::clone(&context)),
+            ..Default::default()
+        };
+        let error = load_candle_map(data_root, &req).await.unwrap_err().to_string();
+        assert_eq!(context.result().unhandled_count, 32, "{error}");
+        assert!(error.contains("요청 구간 전체가 공급자 오류 빈칸: 32개"), "{error}");
+    }
+
+    #[tokio::test]
     async fn b26_measures_encoder_bytes_with_daytime_rows() {
         use crate::backtester::{provider_gaps::filter_backtest_minutes, CandleInterval, RunRequest};
         use serde_json::json;
