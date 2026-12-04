@@ -13,13 +13,15 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 EXCHANGE = "/company_tickers_exchange.json"
 FUNDS = "/company_tickers_mf.json"
 WORKER = "us_ticker_identity::sec_sync::tests::loopback_worker"
+EXCHANGE_FIELDS = ["cik", "ticker", "exchange"]
+FUNDS_FIELDS = ["cik", "seriesId", "classId", "symbol"]
 WTS_REQUEST = """
 import sys
 from service.providers.adapters import us_sec
@@ -42,6 +44,7 @@ except us_sec.SecRateLimitError as error:
 class Mock:
     def __init__(self):
         self.results = {}
+        self.counts = {}
         self.requests = queue.Queue()
         self.release = threading.Event()
 
@@ -56,12 +59,13 @@ class Handler(BaseHTTPRequestHandler):
         if status is None:
             self.connection.shutdown(socket.SHUT_RDWR)
             return
-        fields, row = {
-            FUNDS: (["cik", "seriesId", "classId", "symbol"], [1, "S000000001", "C000000001", "MOCK"]),
-            EXCHANGE: (["cik", "ticker", "exchange"], [1, "MOCK", "Nasdaq"]),
-            "/wts": (["cik", "ticker", "exchange"], [1, "MOCK", "Nasdaq"]),
-        }[self.path]
-        body = json.dumps({"fields": fields, "data": [row]}).encode()
+        if self.path == FUNDS:
+            fields, data = FUNDS_FIELDS, [[1, "S000000001", "C000000001", "MOCK"]]
+        else:
+            count = mock.counts.get(self.path, 5_000)
+            fields = EXCHANGE_FIELDS
+            data = [[index + 1, f"MOCK{index:05d}", "Nasdaq"] for index in range(count)]
+        body = json.dumps({"fields": fields, "data": data}).encode()
         self.send_response(status)
         if retry_after:
             self.send_header("Retry-After", retry_after)
@@ -195,6 +199,13 @@ def shared_lock_and_partial_failure(s):
     s.get(EXCHANGE, FUNDS)
     assert s.snapshot.read_bytes() == prior
     s.assert_completion("throttle", 429, 1, 90_001, "http_error")
+    # A real 403/429 also raises the WTS isolated-recovery requirement. Clear it
+    # the way WTS mark_sec_recovery_probe_succeeded does so the persistent rate
+    # backoff itself is still verified below.
+    recovery = json.loads((s.diagnostics / "sec-outbound-state.json").read_bytes())
+    assert recovery["recovery_probe_required"] is True
+    recovery["recovery_probe_required"] = False
+    (s.diagnostics / "sec-outbound-state.json").write_text(json.dumps(recovery))
     s.finish(s.start(), "persistent egress backoff is active")
     s.finish(s.start(wts=True), "wts rate blocked: SecRateLimitError")
     s.no_get()
@@ -248,14 +259,66 @@ def interrupted_reservation(s):
     print("killed Rust GET blocked both clients until the real persisted inflight deadline expired")
 
 
+def recovery_probe_required_blocks_rust(s):
+    # A real ticker-map 403 left this WTS anchor 25h ago: the 24h cooldown has
+    # elapsed, so only the recovery requirement can stop the send.
+    sent = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+    (s.diagnostics / "sec-outbound-state.json").write_text(json.dumps({
+        "record_type": "sec_outbound_anchor",
+        "eligible_for_cooldown": True,
+        "last_sent_at_utc": sent,
+        "recovery_probe_required": True,
+        "active_probe_origin": None,
+    }))
+    s.finish(s.start(), "requires the isolated recovery probe")
+    s.no_get()
+    print("WTS recovery requirement kept Rust at zero SEC sends")
+
+
+def rust_throttle_requires_recovery(s):
+    s.mock.results[EXCHANGE] = (429, False, "90001")
+    s.finish(s.start(), "SEC listing HTTP 429")
+    s.get(EXCHANGE)
+    recovery = json.loads((s.diagnostics / "sec-outbound-state.json").read_bytes())
+    assert recovery["record_type"] == "sec_outbound_anchor"
+    assert recovery["eligible_for_cooldown"] is True
+    assert recovery["last_sent_at_utc"]
+    assert recovery["status_code"] == 429 and recovery["result"] == "http_error"
+    assert recovery["recovery_probe_required"] is True
+    assert recovery["active_probe_origin"] is None
+    s.finish(s.start(wts=True), "wts rate blocked: SecRecoveryBlocked")
+    s.no_get()
+    print("Rust 429 wrote the WTS recovery anchor and blocked WTS")
+
+
+def incomplete_exchange_listing_keeps_snapshot(s):
+    s.finish(s.start(), "sec_cik_sync: updated")
+    s.get(EXCHANGE, FUNDS)
+    prior = s.snapshot.read_bytes()
+    assert len(json.loads(prior)[EXCHANGE[1:]]["data"]) == 5_000
+    s.mock.counts[EXCHANGE] = 1
+    s.finish(s.start(), "SEC exchange listing is incomplete")
+    s.get(EXCHANGE, FUNDS)
+    assert s.snapshot.read_bytes() == prior
+    print("partial exchange listing was rejected and the snapshot bytes survived")
+
+
 def main():
     wts, rust, root = (Path(arg).resolve() for arg in sys.argv[1:])
     root.mkdir()
+    tests = (
+        shared_lock_and_partial_failure,
+        consecutive_failures_and_disabled,
+        interrupted_reservation,
+        recovery_probe_required_blocks_rust,
+        rust_throttle_requires_recovery,
+        incomplete_exchange_listing_keeps_snapshot,
+    )
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for test in (shared_lock_and_partial_failure, consecutive_failures_and_disabled, interrupted_reservation):
+            for test in tests:
                 scenario = Scenario(server, root / test.__name__, wts, rust)
                 try:
                     test(scenario)
@@ -264,7 +327,7 @@ def main():
         finally:
             server.shutdown()
             thread.join()
-    print("3 passed")
+    print(f"{len(tests)} passed")
 
 
 if __name__ == "__main__":

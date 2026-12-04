@@ -15,11 +15,15 @@ use std::{
 
 const STATE_NAME: &str = "sec-egress-rate-state.json";
 const LOCK_NAME: &str = ".sec-egress-rate.lock";
+const RECOVERY_NAME: &str = "sec-outbound-state.json";
 const SNAPSHOT_NAME: &str = "sec-ticker-snapshot.json";
 const EXCHANGE_NAME: &str = "company_tickers_exchange.json";
 const FUNDS_NAME: &str = "company_tickers_mf.json";
 const SEC_FILES: &str = "https://www.sec.gov/files/";
 const REQUEST_TIMEOUT: f64 = 25.0;
+/// WTS refuses to cache a partial ticker map below this complete row count
+/// (`us_sec.py:45, 886-894, 916-920, 1316-1328`).
+const MIN_EXCHANGE_ROWS: usize = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SecSyncOutcome {
@@ -70,12 +74,15 @@ impl SecTickerSnapshot {
     }
 
     fn validate(&self) -> Result<()> {
-        validate_listing(&self.exchange, &["cik", "ticker", "exchange"])?;
-        validate_listing(&self.funds, &["cik", "seriesId", "classId", "symbol"])
+        validate_exchange_listing(&self.exchange)?;
+        validate_funds_listing(&self.funds)
     }
 }
 
-fn validate_listing(payload: &Value, required: &[&str]) -> Result<()> {
+fn listing<'a>(
+    payload: &'a Value,
+    required: &[&str],
+) -> Result<(&'a Vec<Value>, &'a Vec<Value>)> {
     let fields = payload["fields"]
         .as_array()
         .context("SEC listing fields missing")?;
@@ -92,7 +99,82 @@ fn validate_listing(payload: &Value, required: &[&str]) -> Result<()> {
                 .all(|row| row.as_array().is_some_and(|row| row.len() == fields.len())),
         "invalid SEC listing schema"
     );
+    Ok((fields, rows))
+}
+
+fn column(fields: &[Value], name: &str) -> usize {
+    fields
+        .iter()
+        .position(|value| value.as_str() == Some(name))
+        .expect("required SEC listing field")
+}
+
+fn numeric(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => number.as_i64().is_some() || number.as_u64().is_some(),
+        Value::String(text) => {
+            let text = text.trim();
+            !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+fn nonblank(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.trim().is_empty(),
+        _ => true,
+    }
+}
+
+/// WTS completeness rule: only rows with a numeric cik and non-blank ticker
+/// count, and a refresh below 5,000 valid rows is rejected as partial.
+fn validate_exchange_listing(payload: &Value) -> Result<()> {
+    let (fields, rows) = listing(payload, &["cik", "ticker", "exchange"])?;
+    let (cik, ticker) = (column(fields, "cik"), column(fields, "ticker"));
+    let valid = rows
+        .iter()
+        .filter(|row| {
+            row.as_array()
+                .is_some_and(|row| numeric(&row[cik]) && nonblank(&row[ticker]))
+        })
+        .count();
+    ensure!(
+        valid >= MIN_EXCHANGE_ROWS,
+        "SEC exchange listing is incomplete: {valid} valid rows (< {MIN_EXCHANGE_ROWS})"
+    );
     Ok(())
+}
+
+/// The fund listing has no WTS completeness rule, so only row validity is
+/// enforced (cik numeric, seriesId/classId S/C + 9 digits, non-blank symbol).
+fn validate_funds_listing(payload: &Value) -> Result<()> {
+    let (fields, rows) = listing(payload, &["cik", "seriesId", "classId", "symbol"])?;
+    let (cik, series, class, symbol) = (
+        column(fields, "cik"),
+        column(fields, "seriesId"),
+        column(fields, "classId"),
+        column(fields, "symbol"),
+    );
+    ensure!(
+        rows.iter().all(|row| row.as_array().is_some_and(|row| {
+            numeric(&row[cik])
+                && coded(&row[series], 'S')
+                && coded(&row[class], 'C')
+                && nonblank(&row[symbol])
+        })),
+        "invalid SEC fund listing row"
+    );
+    Ok(())
+}
+
+fn coded(value: &Value, prefix: char) -> bool {
+    value.as_str().is_some_and(|text| {
+        text.len() == 10
+            && text.starts_with(prefix)
+            && text[1..].bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 /// data_root defaults the shared rate-state location. snapshot_directory is
@@ -160,6 +242,7 @@ fn configured_user_agent() -> Result<Option<header::HeaderValue>> {
 
 struct RateGate {
     state_path: PathBuf,
+    recovery_path: PathBuf,
     interval: f64,
     gid: Option<libc::gid_t>,
 }
@@ -186,9 +269,89 @@ impl RateGate {
             .context("SEC_RECOVERY_FILE_GID must be a non-negative gid")?;
         Ok(Self {
             state_path: root.join(STATE_NAME),
+            recovery_path: root.join(RECOVERY_NAME),
             interval,
             gid,
         })
+    }
+
+    /// WTS `_sec_recovery_admission`/`sec_cooldown_anchor` (`us_sec.py:195-300`).
+    /// A missing file permits sending; a damaged file, an unreadable/naive
+    /// timestamp, or `recovery_probe_required` (absent defaults to true) keeps
+    /// outbound closed until WTS' isolated recovery probe succeeds.
+    fn ensure_recovery_clear(&self) -> Result<()> {
+        let bytes = match fs::read(&self.recovery_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error)
+                    .context("SEC outbound recovery state is unreadable; outbound remains closed")
+            }
+        };
+        let Value::Object(state) = serde_json::from_slice(&bytes)
+            .context("SEC outbound recovery state is invalid; outbound remains closed")?
+        else {
+            bail!("SEC outbound recovery state is invalid; outbound remains closed");
+        };
+        // An invalidated test anchor is not a real SEC contact (`us_sec.py:231-242`).
+        if state.get("record_type").and_then(Value::as_str) == Some("invalidated_test_anchor")
+            || state.get("eligible") == Some(&Value::Bool(false))
+            || state.get("eligible_for_cooldown") == Some(&Value::Bool(false))
+        {
+            return Ok(());
+        }
+        ensure!(
+            state
+                .get("last_sent_at_utc")
+                .and_then(Value::as_str)
+                .is_some_and(|raw| parse_timestamp(raw.trim()).is_some()),
+            "SEC outbound recovery state has an invalid sent timestamp; outbound remains closed"
+        );
+        ensure!(
+            !recovery_required(&state),
+            "SEC outbound requires the isolated recovery probe; outbound remains closed"
+        );
+        Ok(())
+    }
+
+    /// WTS `_record_sec_outbound` (`us_sec.py:339-408`) persists the anchor on a
+    /// real 403/429 send. It reads `sec-outbound-state.json` for admission, not
+    /// the audit jsonl, so no audit line is written. Unknown fields survive.
+    fn record_recovery_required(
+        &self,
+        status: StatusCode,
+        started_at: DateTime<Utc>,
+        host: &str,
+        endpoint_class: &str,
+    ) -> Result<()> {
+        let mut state = fs::read(&self.recovery_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok())
+            .unwrap_or_default();
+        state.extend([
+            ("record_type".into(), json!("sec_outbound_anchor")),
+            ("eligible_for_cooldown".into(), json!(true)),
+            ("last_sent_at_utc".into(), utc_string(started_at)),
+            (
+                "last_sent_at_kst".into(),
+                json!(started_at
+                    .with_timezone(&chrono_tz::Asia::Seoul)
+                    .to_rfc3339_opts(SecondsFormat::Micros, false)),
+            ),
+            // The closest WTS equivalent: a normal, non-probe direct send.
+            ("origin".into(), json!("direct")),
+            ("host".into(), json!(host)),
+            ("endpoint_class".into(), json!(endpoint_class)),
+            ("status_code".into(), json!(status.as_u16())),
+            ("result".into(), json!("http_error")),
+            ("recovery_probe_required".into(), json!(true)),
+            ("active_probe_origin".into(), Value::Null),
+        ]);
+        storage::publish(
+            &self.recovery_path,
+            &serde_json::to_vec(&state)?,
+            self.gid,
+        )
     }
 
     fn load(&self) -> Result<Map<String, Value>> {
@@ -317,7 +480,17 @@ impl RateGate {
     }
 
     async fn get(&self, client: &Client, url: Url) -> Result<Value> {
+        // Re-read the WTS recovery gate under the caller-held rate lock before
+        // reserving, so a 403/429 seen by either client stops queued senders.
+        self.ensure_recovery_clear()?;
         self.reserve().await?;
+        let started_at = Utc::now();
+        let host = url.host_str().unwrap_or("unknown").to_lowercase();
+        let endpoint_class = if url.path().ends_with(EXCHANGE_NAME) {
+            "ticker_map"
+        } else {
+            "other"
+        };
         let response = async {
             let response = client.get(url).send().await?;
             let status = response.status();
@@ -336,6 +509,9 @@ impl RateGate {
                     Some(status),
                     retry_after.as_ref().and_then(|value| value.to_str().ok()),
                 )?;
+                if matches!(status, StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS) {
+                    self.record_recovery_required(status, started_at, &host, endpoint_class)?;
+                }
                 ensure!(
                     status.is_success() && status != StatusCode::PARTIAL_CONTENT,
                     "SEC listing HTTP {status}"
@@ -354,6 +530,18 @@ impl RateGate {
                 bail!("SEC listing {result}");
             }
         }
+    }
+}
+
+fn recovery_required(state: &Map<String, Value>) -> bool {
+    match state.get("recovery_probe_required") {
+        None => true,
+        Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|value| value != 0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
     }
 }
 
