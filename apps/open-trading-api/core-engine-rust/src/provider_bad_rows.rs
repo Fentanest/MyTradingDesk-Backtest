@@ -1161,6 +1161,43 @@ fn validate_canonical_rows(rows: &[crate::candle_csv::Row]) -> Result<()> {
     Ok(())
 }
 
+fn canonical_timeframe(period: &str) -> Result<Option<crate::candle_expectations::Timeframe>> {
+    if minute_ncnt(period).is_some() {
+        Ok(None)
+    } else {
+        crate::candle_expectations::Timeframe::parse(period).map(Some)
+    }
+}
+
+fn canonical_bucket(
+    timestamp: i64,
+    timeframe: Option<crate::candle_expectations::Timeframe>,
+) -> Result<String> {
+    match timeframe {
+        None => Ok(timestamp.to_string()),
+        Some(timeframe) => {
+            let date = DateTime::from_timestamp(timestamp, 0)
+                .context("canonical_date_invalid")?
+                .date_naive();
+            Ok(timeframe.label(date))
+        }
+    }
+}
+
+// Ingestion makes its decision against the rows it just read.
+fn represented(o: &Observation, rows: &[crate::candle_csv::Row]) -> Result<Option<bool>> {
+    let Some(wanted) = bucket(o)? else {
+        return Ok(None);
+    };
+    let timeframe = canonical_timeframe(&o.period)?;
+    for row in rows {
+        if canonical_bucket(row.candle.ts, timeframe)? == wanted {
+            return Ok(Some(true));
+        }
+    }
+    Ok(Some(false))
+}
+
 fn canonical_present(root: &str, o: &Observation) -> Result<Option<bool>> {
     // List, summary and detail only pass observations validated by load.
     let Some(wanted) = bucket(o)? else {
@@ -1198,19 +1235,11 @@ fn canonical_present(root: &str, o: &Observation) -> Result<Option<bool>> {
         .collect::<Result<Vec<_>>>()
         .context("canonical_integrity_unavailable")?;
     validate_canonical_rows(&rows)?;
-    let buckets = if minute_ncnt(&o.period).is_some() {
-        rows.iter().map(|r| r.candle.ts.to_string()).collect()
-    } else {
-        let timeframe = crate::candle_expectations::Timeframe::parse(&o.period)?;
-        rows.iter()
-            .map(|r| {
-                let date = DateTime::from_timestamp(r.candle.ts, 0)
-                    .context("canonical_date_invalid")?
-                    .date_naive();
-                Ok(timeframe.label(date))
-            })
-            .collect::<Result<HashSet<_>>>()?
-    };
+    let timeframe = canonical_timeframe(&o.period)?;
+    let buckets = rows
+        .iter()
+        .map(|r| canonical_bucket(r.candle.ts, timeframe))
+        .collect::<Result<HashSet<_>>>()?;
     check_canonical_readable(&key.0, csv_sha.clone(), &stamp)?;
     let present = buckets.contains(&wanted);
     if cache.len() == CANONICAL_CACHE_CAPACITY {
