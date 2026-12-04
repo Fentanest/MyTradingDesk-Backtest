@@ -6759,7 +6759,8 @@ mod tests {
     async fn w1_provider_breaker_keeps_unvisited_collection_checkpoints() {
         let _progress_serial = progress_test_guard();
         for coordinator_5xx in [false, true] {
-            let root = tmp_root("w1-provider-breaker");
+            let root_dir = tmp_root("w1-provider-breaker");
+            let root = root_dir.as_str().to_owned();
             let _owner = crate::series_ledger_store::test_owner(&root);
             let symbols = ["AAPL", "MSFT", "NVDA"];
             crate::collection_targets::test_admit(&root, &[], &symbols);
@@ -6862,13 +6863,13 @@ mod tests {
             }
             server.abort();
             let _ = server.await;
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[test]
     fn w1_replacement_freezes_unvisited_symbols_first_after_reload() {
-        let root = tmp_root("w1-superseded-order");
+        let root_dir = tmp_root("w1-superseded-order");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &[], &["A", "B", "C", "D"]);
         let universe = target_universe(&root).unwrap();
@@ -6906,7 +6907,6 @@ mod tests {
         };
         assert_eq!(members(&new_legs), members(&legs));
         assert_eq!(new_legs.len(), legs.len());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// One worker thread: immediate local failures must yield to /health/live,

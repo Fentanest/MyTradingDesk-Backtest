@@ -5957,7 +5957,8 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn w1_nxt_backfill_batches_roster_skips_across_restart() {
-        let root = temp_data_root("w1-nxt-backfill");
+        let root_dir = temp_data_root("w1-nxt-backfill");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let codes: Vec<_> = (1..=32).map(|number| format!("{number:06}")).collect();
         write_master(&root, &codes.iter().map(String::as_str).collect::<Vec<_>>());
@@ -5975,7 +5976,6 @@ mod update_checkpoint_tests {
             assert!(!stored.running);
             assert_eq!(TEST_BACKFILL_PROGRESS_SAVES.with(std::cell::Cell::get), 2);
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn fixture_error(kind: UpdateErrorKind, class: &str, message: &str) -> UpdateAttemptError {

@@ -1792,7 +1792,8 @@ mod tests {
     }
     #[tokio::test]
     async fn w1_supply_settlement_clears_prior_generation_busy_count() {
-        let root = root("w1-busy-then-supply");
+        let root_dir = root("w1-busy-then-supply");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let leg = supply_leg();
         seed_supply_day(&root, None).await;
@@ -1821,7 +1822,6 @@ mod tests {
         assert_eq!(stored.isolated[&id].state.coverage_state, Coverage::SupplyUnavailable);
         assert_eq!(stored.isolated[&id].busy_retry_count, 0);
         assert_eq!(executor.calls.len(), 2);
-        std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
     async fn n15_e_seven_day_retry_skips_only_policy_missing_slots() {
@@ -2518,7 +2518,8 @@ mod tests {
             ("D", "provider_response_invalid", "ls g3204 response missing expected g3204OutBlock1"),
             ("W", "provider_empty", "ls_no_data_without_proof: LS empty response"),
         ] {
-            let root = root("b37-ls-terminal");
+            let root_dir = root("b37-ls-terminal");
+            let root = root_dir.as_str().to_owned();
             let _owner = crate::series_ledger_store::test_owner(&root);
             let leg = weekend_leg(0, period);
             let mut st = state();
@@ -2546,7 +2547,6 @@ mod tests {
                 chrono::DateTime::parse_from_rfc3339(at).unwrap().timestamp()
                     > Utc::now().timestamp() + 6 * 86400
             }));
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
