@@ -603,13 +603,44 @@ fn append(path: &Path, record: &Record) -> Result<()> {
     let mut hashed = length.to_vec();
     hashed.extend_from_slice(&payload);
     let checksum = hex::decode(sha(&hashed))?;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(MAGIC)?;
-    file.write_all(&length)?;
-    file.write_all(&checksum)?;
-    file.write_all(&payload)?;
-    file.sync_all()?;
-    crate::backfill_util::sync_parent(path)
+    let write_tail = |file: &mut fs::File| -> std::io::Result<()> {
+        file.write_all(&length)?;
+        file.write_all(&checksum)?;
+        file.write_all(&payload)
+    };
+    match OpenOptions::new().append(true).open(path) {
+        Ok(mut file) => {
+            anyhow::ensure!(file.metadata()?.len() >= HEADER as u64, "WAL has no valid frame");
+            file.write_all(MAGIC)?;
+            write_tail(&mut file)?;
+            file.sync_all()?;
+            crate::backfill_util::sync_parent(path)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(matches!(record, Record::Prepare { .. }), "WAL must begin with PREPARE");
+            use crate::series_ledger_store::paths::{AtomicMode, Dir};
+            let parent = std::path::absolute(path.parent().context("WAL parent missing")?)?;
+            let name = path.file_name().and_then(|s| s.to_str()).context("invalid WAL name")?;
+            // Create-only rename publishes one complete, synced frame. A crash
+            // during the write can leave only an unpublished .tmp sibling.
+            Dir::open_root(&parent)?.atomic_write_with(
+                name,
+                // SAFETY: geteuid takes no arguments and has no preconditions.
+                unsafe { libc::geteuid() },
+                AtomicMode::CreateOnly,
+                false,
+                HEADER + payload.len(),
+                |file| {
+                    file.write_all(MAGIC)?;
+                    #[cfg(test)]
+                    tests::first_prepare_checkpoint(path)?;
+                    write_tail(file)
+                },
+            )?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 fn frame(bytes: &[u8], at: usize) -> Option<(Record, usize)> {
     let header = bytes.get(at..at + HEADER)?;
@@ -635,6 +666,9 @@ fn records(path: &Path, _permit: &LegacyWritePermit) -> Result<Vec<Record>> {
         Err(e) => return Err(e.into()),
     };
     let (out, valid) = decode_records(&bytes)?;
+    // Without a valid frame, a torn old first write and a truncated committed
+    // journal can have identical bytes. Keep the evidence and fail closed.
+    anyhow::ensure!(valid > 0, "WAL has no valid frame");
     if valid != bytes.len() {
         let file = OpenOptions::new().write(true).open(path)?;
         file.set_len(valid as u64)?;
@@ -982,9 +1016,6 @@ fn commit_new_after_recovery<'a>(
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            permit
-                .handle()
-                .set_projection_pending(&c, Some("projection_incomplete"));
             permit.handle().check_startup_write()?;
             append(
                 &wal,
@@ -998,6 +1029,10 @@ fn commit_new_after_recovery<'a>(
                     replace_image: input.replace_image,
                 },
             )?;
+            permit
+                .handle()
+                .set_projection_pending(&c, Some("projection_incomplete"));
+            permit.handle().check_startup_write()?;
             #[cfg(test)]
             identity_cleanup::before_rename()?;
             fs::rename(&tmp, path)?;
@@ -2534,6 +2569,31 @@ mod tests {
         recover_all(&root).unwrap();
     }
 
+    fn pause_crash_child(root: &str, stage: u8) -> std::io::Result<()> {
+        fs::write(Path::new(root).join("stage-hit"), stage.to_string())?;
+        loop {
+            std::thread::park();
+        }
+    }
+
+    pub(super) fn first_prepare_checkpoint(wal: &Path) -> std::io::Result<()> {
+        if !matches!(std::env::var("N7D_FIXTURE_STAGE").as_deref(), Ok("7")) {
+            return Ok(());
+        }
+        let root = std::env::var("N7D_FIXTURE_ROOT").unwrap();
+        let path = series(&root);
+        assert_eq!(wal, wal_path(&root, &coordinate(&root, &path).unwrap()));
+        // The writer is paused after writing MAGIC to a private file. A
+        // concurrent reader sharing this process's owner sees the old CSV.
+        std::thread::spawn(move || {
+            let rows = crate::candle_csv::read(&path).unwrap();
+            assert_eq!(rows[0].candle, candle(DAY, 100.0));
+        })
+        .join()
+        .unwrap();
+        pause_crash_child(&root, 7)
+    }
+
     #[test]
     fn crash_child() {
         let Ok(root) = std::env::var("N7D_FIXTURE_ROOT") else {
@@ -2558,10 +2618,7 @@ mod tests {
             &rows,
             |hit| {
                 if hit == stage {
-                    fs::write(Path::new(&root).join("stage-hit"), hit.to_string())?;
-                    loop {
-                        std::thread::park();
-                    }
+                    pause_crash_child(&root, hit)?;
                 }
                 Ok(())
             },
@@ -2597,10 +2654,31 @@ mod tests {
         let status = child.wait().unwrap();
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(9));
+        let wal = wal_path(&root, &coordinate(&root, &path).unwrap());
+        if stage == 7 {
+            assert!(!wal.exists());
+            let has_magic_only = fs::read_dir(directory(&root)).unwrap().any(|entry| {
+                let path = entry.unwrap().path();
+                path.extension().is_some_and(|extension| extension == "tmp")
+                    && fs::read(path).unwrap().as_slice() == MAGIC
+            });
+            assert!(has_magic_only);
+        }
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &["005930"], &[]);
         recover_all(&root).unwrap();
-        if stage <= 3 {
+        if stage == 7 {
+            assert_eq!(fs::read_to_string(&path).unwrap(), old);
+            assert_eq!(crate::candle_csv::read(&path).unwrap()[0].candle, candle(DAY, 100.0));
+            let next = candle(DAY + 86400, 102.0);
+            let rows = proof_rows(&root, &path, "ls", &[next]);
+            let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            assert_eq!(merge(&permit, &root, &path, rows, "D", MergeMode::Upsert).unwrap(), 2);
+            assert_eq!(crate::candle_csv::read(&path).unwrap()[1].candle, next);
+            assert!(is_committed(&root, &coordinate(&root, &path).unwrap()));
+        } else if stage <= 3 {
             assert_eq!(fs::read_to_string(&path).unwrap(), old);
             if stage == 3 {
                 check_readable(&path).unwrap();
@@ -2629,6 +2707,32 @@ mod tests {
     #[test]
     fn crash_after_step_2_csv_fsync() {
         crash(2);
+    }
+    #[test]
+    fn b44_crash_during_first_prepare_keeps_old_csv_readable_and_allows_next_merge() {
+        crash(7);
+    }
+
+    #[test]
+    fn b44_legacy_recovery_preserves_ambiguous_truncated_wal() {
+        let root = root("ambiguous-first-frame");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let c = coordinate(&root, &path).unwrap();
+        let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+        let lock = crate::backfill_util::file_lock(&path);
+        let _csv = lock.try_lock().unwrap();
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        merge(&permit, &root, &path, rows, "D", MergeMode::Upsert).unwrap();
+        let wal = wal_path(&root, &c);
+        let csv = fs::read(&path).unwrap();
+        OpenOptions::new().write(true).open(&wal).unwrap().set_len(MAGIC.len() as u64).unwrap();
+        let error = recover_coordinate(&permit, &root, &path).unwrap_err();
+        assert!(format!("{error:#}").contains("WAL has no valid frame"));
+        assert_eq!(fs::read(wal).unwrap().as_slice(), MAGIC);
+        assert_eq!(fs::read(&path).unwrap(), csv);
+        assert!(check_readable(&path).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn crash_after_step_3_prepare_abort_requeue() {
