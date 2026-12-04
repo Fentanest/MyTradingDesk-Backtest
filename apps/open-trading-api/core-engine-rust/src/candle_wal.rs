@@ -2141,6 +2141,47 @@ mod tests {
     }
 
     #[test]
+    fn b44_completed_wal_truncated_to_zero_is_a_recovery_conflict() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        crate::provider_bad_rows::tests::initialize(&root);
+        let path = Path::new(&root).join("candle-store/krx/D/000020.csv");
+        let c = coordinate(&root, &path).unwrap();
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.)]);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows).unwrap();
+        }
+        let wal = wal_path(&root, &c);
+        let (tx, sha) = test_committed_receipt(&root, &c);
+        let view = owner.try_read_view().unwrap();
+        let receipt = view.coordinate(&c).unwrap().envelope.projection_receipt.unwrap();
+        assert_eq!((receipt.tx_id, receipt.new_sha), (tx, sha));
+        drop(view);
+        let filter = crate::provider_bad_rows::Filter {
+            symbol: Some("000020".into()),
+            ..Default::default()
+        };
+        let now = chrono::Utc::now();
+        check_readable(&path).unwrap();
+        let summary = crate::provider_bad_rows::summary(&root, &filter, now).unwrap();
+        assert_eq!(summary["approved_excluded_count"], 1);
+
+        let parked_wal = wal.with_extension("parked-wal");
+        fs::rename(&wal, &parked_wal).unwrap();
+        check_readable(&path).unwrap();
+        assert_eq!(crate::provider_bad_rows::summary(&root, &filter, now).unwrap(), summary);
+        fs::rename(&parked_wal, &wal).unwrap();
+
+        fs::OpenOptions::new().write(true).open(&wal).unwrap().set_len(0).unwrap();
+        let direct = check_readable(&path);
+        let warm = crate::provider_bad_rows::summary(&root, &filter, now);
+        assert!(format!("{:#}", direct.unwrap_err()).contains("recovery_conflict: damaged WAL"));
+        assert!(format!("{:#}", warm.unwrap_err()).contains("recovery_conflict: damaged WAL"));
+    }
+
+    #[test]
     fn p5b_kis_transition_preserves_legacy_segment_and_updates_kis_days() {
         let root = root("p5b-cutover");
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -2562,6 +2603,7 @@ mod tests {
         if stage <= 3 {
             assert_eq!(fs::read_to_string(&path).unwrap(), old);
             if stage == 3 {
+                check_readable(&path).unwrap();
                 let queue = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
                 assert_eq!(queue.snapshot().len(), 1);
                 assert!(!is_committed(&root, &coordinate(&root, &path).unwrap()));
