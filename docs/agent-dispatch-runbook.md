@@ -19,13 +19,13 @@
 | Astra | `antigravity/gemini-4-neon-high` | `full-access` | — | 계획 검토(`!계획!`·`!계획만!`·큰 기능), 5회 규칙 끝 단계의 원인·설계 검토. 구현하지 않음 |
 | Hydrogen | `antigravity/gemini-4-hydrogen-high` | `full-access` | — | 조사·원문 수집·시각 검토(2026-11-28, argon 대체). 한도 초과 확인 시 Flash 로 재호출 |
 | Flash | `antigravity/gemini-3.8-flash-high` | `full-access` | — | Hydrogen 한도 초과 때의 조사 |
-| Terra | `opencode/opencode-go/deepseek-v4.1-flash` | `build`(+`features.auto_accept=true`) | (기본) | Hydrogen·Flash 모두 한도 초과 시 조사 대체 |
+| Terra | `opencode/opencode/gemini-4-hydrogen` | `build`(+`features.auto_accept=true`) | `high` | Hydrogen·Flash 모두 한도 초과 시 조사 대체 |
 | Fable | `claude/claude-fable-5-2` | `auto` | (기본) | 총괄 1순위(사용자가 직접 띄운다). 총괄이 부를 때는 조언만 |
 | Muse | `opencode/opencode-go/muse-spark-1.3-contributor` | `build` | (기본) | **사용자가 호출을 요구하기 전에는 부르지 않는다.** 요구받으면 그 일만 맡기고 기본 배정을 대신하지 않음 |
 
 2026-11-28 사용자 결정으로 Sol·Astra 는 6.2, Fable 은 5-2 로 맞췄다(11-21 6.2 결정이 같은 날 Hermes 전환 되돌리기 때 함께 풀렸던 것을 바로잡음).
 
-**모델 교체(2026-12-05 사용자 결정):** Codex 로 배정됐던 자리(Sol·Terra)는 OpenCode 의 DeepSeek V4.1 Flash 유료(`opencode/opencode-go/deepseek-v4.1-flash`, Paseo 설정 `agents.providers.opencode.additionalModels` 로 등록)로, Astra 자리는 Gemini Neon(`antigravity/gemini-4-neon-high`)으로 바꾼다. 이미 돌고 있는 Codex 세션은 그 일을 마칠 때까지 두고, 끝나면 새 조각부터 바꾼다. 아래 속도 규칙은 Codex 를 쓰게 될 때만 적용한다.
+**모델 교체(2026-12-05 사용자 결정):** Codex 로 배정됐던 구현 자리(Sol)는 OpenCode 의 DeepSeek V4.1 Flash 유료(`opencode/opencode-go/deepseek-v4.1-flash`, Paseo 설정 `agents.providers.opencode.additionalModels` 로 등록)로, 조사 대체 Terra 는 OpenCode 의 Gemini 4 Hydrogen(`opencode/opencode/gemini-4-hydrogen`)으로, Astra 자리는 Gemini Neon(`antigravity/gemini-4-neon-high`)으로 바꾼다. 이미 돌고 있는 Codex 세션은 그 일을 마칠 때까지 두고, 끝나면 새 조각부터 바꾼다. 아래 속도 규칙은 Codex 를 쓰게 될 때만 적용한다.
 
 **속도(2026-12-04 사용자 결정):** Codex 는 모두 `settings.features.service_tier`=`ultrafast`(Sol·Terra 등), **Astra 만 `priority`(Fast)** 로 띄운다. 이미 떠 있는 Codex 세션도 `update_agent` 로 같은 값을 적용하고, 실행 중이면 멈췄다가 다시 시작해 적용한다. (12/02 「울트라패스트 해제」를 대체.)
 
