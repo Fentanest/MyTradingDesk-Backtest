@@ -464,6 +464,133 @@ fn observed(f: &Fixture, date: &str, period: &str) -> Observation {
 }
 
 #[test]
+fn read_cache_reuses_validated_snapshot_and_buckets_until_files_change() {
+    let f = Fixture::new();
+    let a = observed(&f, "2026-10-20", "D");
+    let b = observed(&f, "2026-10-21", "D");
+    let mut c = observed(&f, "2026-10-22", "D");
+    c.symbol = "000660".into();
+    let a_id = record(&f.root, a.clone(), f.now).unwrap().id;
+    let b_id = record(&f.root, b.clone(), f.now).unwrap().id;
+    record(&f.root, c.clone(), f.now).unwrap();
+
+    let first_file = canonical_path(&f.root, &a);
+    let second_file = canonical_path(&f.root, &c);
+    let first_row = format!("{},10,11,9,10,1\n", a.timestamp.unwrap());
+    let second_row = format!("{},10,11,9,10,1\n", b.timestamp.unwrap());
+    crate::backfill_util::write_atomic(&first_file, &first_row).unwrap();
+    crate::backfill_util::write_atomic(
+        &second_file, &format!("{},10,11,9,10,1\n", c.timestamp.unwrap()),
+    ).unwrap();
+    let filter = Filter {
+        date_from: a.date.clone(),
+        date_to: c.date.clone(),
+        ..Default::default()
+    };
+    let first_coordinate = Filter { symbol: Some(a.symbol.clone()), ..Default::default() };
+
+    SNAPSHOT_READS.with(|reads| reads.set(0));
+    CANONICAL_READS.with(|reads| reads.set(0));
+    let start = std::time::Instant::now();
+    let first = summary(&f.root, &first_coordinate, f.now).unwrap();
+    let cold_time = start.elapsed();
+    assert_eq!(first["unhandled_gap_count"], 1);
+    CANONICAL_READS.with(|reads| assert_eq!(reads.replace(0), 1));
+    SNAPSHOT_READS.with(|reads| assert_eq!(reads.replace(0), 1));
+    let start = std::time::Instant::now();
+    assert_eq!(summary(&f.root, &first_coordinate, f.now).unwrap(), first);
+    eprintln!("B44 sample coordinate summary cold={cold_time:?} warm={:?}", start.elapsed());
+    CANONICAL_READS.with(|reads| assert_eq!(reads.get(), 0));
+    SNAPSHOT_READS.with(|reads| assert_eq!(reads.get(), 0));
+
+    let cold_summary = summary(&f.root, &filter, f.now).unwrap();
+    CANONICAL_READS.with(|reads| assert_eq!(reads.replace(0), 1));
+    CANONICAL_CACHE.lock().unwrap().retain(|(file, _), _| {
+        file != &first_file && file != &second_file
+    });
+    let cold_list = list(&f.root, &filter).unwrap();
+    CANONICAL_READS.with(|reads| assert_eq!(reads.replace(0), 2));
+    assert_eq!(cold_summary["unhandled_count"], 3);
+    assert_eq!(cold_summary["unhandled_gap_count"], 1);
+    assert_eq!(cold_list["total"], 3);
+    let present = |list: &Value, id: &str| {
+        list["items"].as_array().unwrap().iter()
+            .find(|row| row["id"] == id).unwrap()["canonical_present"].clone()
+    };
+    assert_eq!(present(&cold_list, &a_id), true);
+    assert_eq!(present(&cold_list, &b_id), false);
+    assert_eq!(summary(&f.root, &filter, f.now).unwrap(), cold_summary);
+    assert_eq!(list(&f.root, &filter).unwrap(), cold_list);
+    CANONICAL_READS.with(|reads| assert_eq!(reads.get(), 0));
+    SNAPSHOT_READS.with(|reads| assert_eq!(reads.get(), 0));
+
+    // In-place append and unlink/recreate must all invalidate the old entry.
+    use std::io::Write;
+    std::fs::OpenOptions::new().append(true).open(&first_file).unwrap()
+        .write_all(second_row.as_bytes()).unwrap();
+    assert_eq!(summary(&f.root, &filter, f.now).unwrap()["unhandled_gap_count"], 0);
+    assert_eq!(present(&list(&f.root, &filter).unwrap(), &b_id), true);
+    CANONICAL_READS.with(|reads| assert_eq!(reads.replace(0), 1));
+    std::fs::remove_file(&first_file).unwrap();
+    assert_eq!(summary(&f.root, &filter, f.now).unwrap()["unhandled_gap_count"], 2);
+    crate::backfill_util::write_atomic(&first_file, &first_row).unwrap();
+    assert_eq!(present(&list(&f.root, &filter).unwrap(), &a_id), true);
+
+    let d = observed(&f, "2026-10-22", "D");
+    record(&f.root, d, f.now).unwrap();
+    SNAPSHOT_READS.with(|reads| reads.set(0));
+    let updated = summary(&f.root, &filter, f.now).unwrap();
+    assert_eq!(updated["revision"], cold_summary["revision"].as_u64().unwrap() + 1);
+    assert_eq!(updated["unhandled_count"], 4);
+    assert_eq!(updated["unhandled_gap_count"], 2);
+    assert_eq!(list(&f.root, &filter).unwrap()["revision"], updated["revision"]);
+    SNAPSHOT_READS.with(|reads| assert_eq!(reads.get(), 1));
+
+    // Valid CSV shape and row hashes are insufficient when OHLC is invalid.
+    let corrupt = format!("{},0,11,9,10,1\n", a.timestamp.unwrap());
+    crate::backfill_util::write_atomic(&first_file, &corrupt).unwrap();
+    assert_eq!(
+        summary(&f.root, &filter, f.now).unwrap_err().to_string(),
+        "canonical_integrity_unavailable"
+    );
+    assert_eq!(
+        list(&f.root, &filter).unwrap_err().to_string(),
+        "canonical_integrity_unavailable"
+    );
+    let mut unknown = a;
+    unknown.date = None;
+    unknown.timestamp = None;
+    CANONICAL_READS.with(|reads| reads.set(0));
+    assert_eq!(canonical_present(&f.root, &unknown).unwrap(), None);
+    CANONICAL_READS.with(|reads| assert_eq!(reads.get(), 0));
+
+    let mut doc = load(&f.root).unwrap();
+    doc.items.get_mut(&a_id).unwrap().observation.raw_row["stck_bsop_date"] = json!("tampered");
+    save(&f.root, &doc).unwrap();
+    assert_eq!(summary(&f.root, &filter, f.now).unwrap_err().to_string(), "row_hash_mismatch");
+    std::fs::remove_file(path(&f.root)).unwrap();
+    assert_eq!(list(&f.root, &filter).unwrap_err().to_string(), "badrow_state_unavailable");
+}
+
+#[test]
+fn warm_canonical_cache_still_rejects_damaged_wal() {
+    let f = Fixture::new();
+    let _owner = crate::series_ledger_store::test_owner(Path::new(&f.root));
+    let o = observed(&f, "2026-10-20", "D");
+    let file = canonical_path(&f.root, &o);
+    let row = format!("{},10,11,9,10,1\n", o.timestamp.unwrap());
+    crate::backfill_util::write_atomic(&file, &row).unwrap();
+    assert_eq!(canonical_present(&f.root, &o).unwrap(), Some(true));
+    let coordinate = crate::candle_wal::coordinate(&f.root, &file).unwrap();
+    let wal = crate::candle_wal::wal_path(&f.root, &coordinate);
+    crate::backfill_util::write_atomic(&wal, "damaged transaction").unwrap();
+    CANONICAL_READS.with(|reads| reads.set(0));
+    let error = canonical_present(&f.root, &o).unwrap_err();
+    assert!(error.to_string().contains("recovery_conflict"));
+    CANONICAL_READS.with(|reads| assert_eq!(reads.get(), 0));
+}
+
+#[test]
 fn reviewer_b1_distinct_provider_labels_remain_current_items() {
     let f = Fixture::new();
     // Newest first, then an older label of the same cross-year ISO week.

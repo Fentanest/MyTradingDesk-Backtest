@@ -444,11 +444,20 @@ pub fn readable(path: &Path) -> bool {
 /// A marker or absent proof is not evidence of damage. Check the actual
 /// transaction/CSV and the owner's confirmed recovery state instead.
 pub(crate) fn check_readable(path: &Path) -> Result<()> {
+    check_readable_with_csv_sha(path, file_sha)
+}
+
+/// A reader with a verified CSV generation can supply its exact image hash.
+/// WAL and ledger evidence are still read and checked against that image.
+pub(crate) fn check_readable_with_csv_sha(
+    path: &Path,
+    csv_sha: impl FnOnce(&Path) -> Result<Option<String>>,
+) -> Result<()> {
     if let Some(store) = path.ancestors().find(|p| p.file_name().is_some_and(|n| n == "candle-store")) {
         if let Some(root) = store.parent().and_then(Path::to_str) {
             let c = coordinate(root, path)?;
             if let Some(owner) = read_owner(root, &c)? {
-                check_transaction_data(root, &c, &owner.try_read_view()?)?;
+                check_transaction_data_with_csv_sha(root, &c, &owner.try_read_view()?, csv_sha)?;
             }
         }
     }
@@ -477,6 +486,15 @@ pub(crate) fn check_recovery_state(root: &str, c: &str) -> Result<()> {
 /// Optional WAL/receipt absence permits ordinary received rows. An existing
 /// unfinished or damaged transaction, or contradictory values, does not.
 pub(crate) fn check_transaction_data(root: &str, c: &str, view: &ReadView) -> Result<()> {
+    check_transaction_data_with_csv_sha(root, c, view, file_sha)
+}
+
+fn check_transaction_data_with_csv_sha(
+    root: &str,
+    c: &str,
+    view: &ReadView,
+    csv_sha: impl FnOnce(&Path) -> Result<Option<String>>,
+) -> Result<()> {
     let wal = wal_path(root, c);
     if !wal.try_exists()? {
         // Missing WAL is allowed. A present receipt still cannot contradict
@@ -486,7 +504,7 @@ pub(crate) fn check_transaction_data(root: &str, c: &str, view: &ReadView) -> Re
             if let Some(receipt) = &coordinate.envelope.projection_receipt {
                 anyhow::ensure!(coordinate.receipt_binding == crate::series_ledger_store::reader::ReceiptBinding::Bound,
                     "recovery_conflict: ledger digest mismatch for {c}");
-                anyhow::ensure!(file_sha(&canonical(root, c)?)?.as_deref() == Some(receipt.new_sha.as_str()),
+                anyhow::ensure!(csv_sha(&canonical(root, c)?)?.as_deref() == Some(receipt.new_sha.as_str()),
                     "recovery_conflict: ledger/CSV checksum mismatch for {c}");
             }
         }
@@ -503,7 +521,7 @@ pub(crate) fn check_transaction_data(root: &str, c: &str, view: &ReadView) -> Re
     anyhow::ensure!(stored == c, "recovery_conflict: WAL coordinate mismatch for {c}");
     anyhow::ensure!(state.replacement_aborted || (state.committed && state.applied && state.last_applied), "recovery_pending: unapplied WAL for {c}");
     let expected = if state.replacement_aborted { old_sha.as_deref() } else { Some(new_sha.as_str()) };
-    anyhow::ensure!(file_sha(&canonical(root, c)?)?.as_deref() == expected, "recovery_conflict: WAL/CSV checksum mismatch for {c}");
+    anyhow::ensure!(csv_sha(&canonical(root, c)?)?.as_deref() == expected, "recovery_conflict: WAL/CSV checksum mismatch for {c}");
     if !state.replacement_aborted && view.selection() == StoreSelection::New && view.metadata_entry(c)?.is_some() {
         let coordinate = view.coordinate(c)?;
         if coordinate.envelope.projection_receipt.is_some() {
