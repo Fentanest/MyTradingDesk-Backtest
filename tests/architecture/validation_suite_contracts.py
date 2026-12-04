@@ -424,6 +424,62 @@ def test_tz_matrix_strict_rejects_uniform_failure_without_changing_default(
     assert strict.returncode == 1
     assert "strict 판정" in strict.stdout
 
+def test_tz_matrix_keeps_latency_records_and_go_failure_lines(
+    tmp_path: Path,
+) -> None:
+    fake_root = tmp_path / "repo"
+    (fake_root / "apps/open-trading-api/api-gateway-go").mkdir(parents=True)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_go = fake_bin / "go"
+    env = os.environ.copy()
+    env["TZ_MATRIX_ROOT"] = os.fspath(fake_root)
+    env["TZ_MATRIX_GO_CACHE"] = os.fspath(tmp_path / "gocache")
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+    script = ROOT / "scripts/tz-matrix-test.sh"
+    record = (
+        "LATENCY-BUDGET-EXCEEDED (non-blocking) test=fixture metric=elapsed "
+        "measured_ms=9 budget_ms=1"
+    )
+
+    # A passing zone (and the control run) must still print the non-blocking record.
+    fake_go.write_text(
+        f"#!/usr/bin/env bash\necho '{record}'\nexit 0\n", encoding="utf-8"
+    )
+    fake_go.chmod(0o755)
+    passed = subprocess.run(
+        ["bash", os.fspath(script), "gateway"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+    # Four zones plus the control run.
+    assert passed.stdout.count("LATENCY-BUDGET-EXCEEDED") == 5
+
+    # A failing zone must show the child Go test's failure line, which sits inside
+    # the Rust panic body and used to be dropped by the excerpt filter.
+    fake_go.write_text(
+        "#!/usr/bin/env bash\n"
+        "echo '    n7s9_lrh_test.go:49: attempt 0 immediate Rust admission failed: status=503'\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_go.chmod(0o755)
+    failed = subprocess.run(
+        ["bash", os.fspath(script), "gateway"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert failed.returncode == 0, failed.stdout + failed.stderr
+    assert "n7s9_lrh_test.go:49: attempt 0 immediate Rust admission failed" in failed.stdout
+
+
 def _run_ruff_upi_checker(
     manifest_path: Path,
     diagnostics_path: Path,

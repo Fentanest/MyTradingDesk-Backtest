@@ -146,6 +146,9 @@ for suite in "${SUITES[@]}"; do
 		# TZ 는 호스트 프로세스와 컨테이너 양쪽에 걸어야 한다(docker 스위트용).
 		out=$(TZ="$tz" TZ_MATRIX_ZONE="$tz" run_suite "$suite" 2>&1)
 		rc=$?
+		# 지연 상한 초과는 비차단 기록이다(사용자 결정 2026-11-04). 통과·실패와
+		# 무관하게 그 줄을 그대로 남긴다 — 기록이 검사 로그에서 사라지면 안 된다.
+		echo "$out" | grep -F "LATENCY-BUDGET-EXCEEDED" | sed 's/^/        /'
 		# **실행 불가를 통과로 읽지 않는다.** 러너가 없거나 수집이 깨지면 아무 검사도
 		# 하지 않은 것인데, 침묵을 성공으로 표시하면 "덮었다" 는 착각만 남는다.
 		if echo "$out" | grep -qE "No module named (pytest|cargo)|command not found|errors during collection"; then
@@ -163,6 +166,10 @@ for suite in "${SUITES[@]}"; do
 			printf "   %-20s ❌ 실패 (exit %d)\n" "TZ=$tz" "$rc"
 			# 실패한 테스트 이름만 추려 보여준다 — 전문은 직접 돌려서 본다.
 			echo "$out" | grep -E "^(---|\s+---) FAIL|^FAIL|panicked at|^E   |assert" | head -8 | sed 's/^/        /'
+			# Rust panic 메시지 본문은 위 `head -8` 에서 잘린다. 그 안에 들어 있는
+			# 자식 Go 시험 실패 위치(`_test.go:NN: …`)는 따로 남긴다(#47 에서 이
+			# 줄들이 잘려 Go 쪽 원인을 좁히지 못했다).
+			echo "$out" | grep -E "_test\.go:[0-9]+:" | head -20 | sed 's/^/        /'
 		fi
 	done
 	# **대조군: 같은 존을 한 번 더 돌린다.**
@@ -177,6 +184,8 @@ for suite in "${SUITES[@]}"; do
 	control_tz="${ZONES[0]}"
 	control_out=$(TZ="$control_tz" TZ_MATRIX_ZONE="$control_tz" run_suite "$suite" 2>&1)
 	control_rc=$?
+	# 대조군 실행의 기록 줄도 같은 이유로 남긴다.
+	echo "$control_out" | grep -F "LATENCY-BUDGET-EXCEEDED" | sed 's/^/        /'
 	control_sig="[${control_rc}:$(echo "$control_out" | grep -E "^FAILED|^--- FAIL" | sort | tr '\n' ';')]"
 	first_sig=$(echo "$suite_results" | grep -o '^\[[^]]*\]')
 	nondeterministic=0
