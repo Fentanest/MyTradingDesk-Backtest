@@ -671,26 +671,28 @@ def test_ax_display_producer_has_no_persistable_conversion_or_writer():
     assert "AfterExtendedRegular" in display
     assert "impl From<" not in display and "impl Into<" not in display
 
-# U27-1: the SEC/Alpha transport owners were deleted. The same repository walk
-# and classifications now enforce an empty runtime admission set.
+# B#33(b): only the SEC identity-listings gate may open SEC transport.
+# The old SEC/Alpha price transport paths remain retired.
+SEC_LISTINGS_GATE = "apps/open-trading-api/core-engine-rust/src/us_ticker_identity/sec_sync.rs"
 RETIRED_EXTERNAL_TRANSPORT_MARKERS = {
     "sec_direct_transport": re.compile(r"sec\.gov", re.I),
     "alpha_direct_transport": re.compile(r"alphavantage\.co/query", re.I),
     "alpha_price": BOUNDARY_MARKERS["alpha_price"],
 }
 
-def test_sec_and_alpha_direct_transports_stay_absent_repo_wide() -> None:
+def test_only_identity_gate_can_open_sec_transport_and_alpha_stays_absent() -> None:
     runtime, _ = _repo_matches(RETIRED_EXTERNAL_TRANSPORT_MARKERS)
-    assert runtime == {}, {path: sorted(hits) for path, hits in runtime.items()}
+    allowed = {SEC_LISTINGS_GATE: {"sec_direct_transport"}} if (ROOT / SEC_LISTINGS_GATE).is_file() else {}
+    assert runtime == allowed, {path: sorted(hits) for path, hits in runtime.items()}
 
 def test_retired_transport_boundary_detects_reintroduction_and_empty_tree(tmp_path, monkeypatch) -> None:
     monkeypatch.setitem(globals(), "ROOT", tmp_path)
-    test_sec_and_alpha_direct_transports_stay_absent_repo_wide()
+    test_only_identity_gate_can_open_sec_transport_and_alpha_stays_absent()
     runtime = tmp_path / "runtime/config.yaml"
     runtime.parent.mkdir()
     for source in ("https://www.sec.gov/Archives", "https://www.alphavantage.co/query", "TIME_SERIES_DAILY"):
         runtime.write_text(source, encoding="utf-8")
         with pytest.raises(AssertionError):
-            test_sec_and_alpha_direct_transports_stay_absent_repo_wide()
+            test_only_identity_gate_can_open_sec_transport_and_alpha_stays_absent()
     runtime.unlink()
-    test_sec_and_alpha_direct_transports_stay_absent_repo_wide()
+    test_only_identity_gate_can_open_sec_transport_and_alpha_stays_absent()

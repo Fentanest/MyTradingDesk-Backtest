@@ -148,6 +148,27 @@ class ImportTest(unittest.TestCase):
             with self.subTest(clock=clock), self.assertRaises(ValueError):
                 m.secs(clock)
 
+    def test_kr_split_regular_sessions_collapse_to_break(self):
+        split = [{"code": "regular", "start": "10:00:00", "end": "12:00:00", "tz": KST},
+                 {"code": "regular", "start": "13:30:00", "end": "15:30:00", "tz": KST}]
+        windows, regular_break = m.normalize_kr("krx", split)
+        self.assertEqual(windows, [("regular", 10 * 3600, 15 * 3600 + 30 * 60)])
+        self.assertEqual(regular_break, "12:00:00/13:30:00")
+        close = split + [{"code": "closing_auction", "start": "15:20:00", "end": "15:30:00", "tz": KST}]
+        windows, regular_break = m.normalize_kr("krx", close)
+        self.assertEqual(windows, [("regular", 10 * 3600, 15 * 3600 + 20 * 60),
+                                   ("closing_auction", 15 * 3600 + 20 * 60, 15 * 3600 + 30 * 60)])
+        self.assertEqual(regular_break, "12:00:00/13:30:00")
+        for bad in (
+            split + [{"code": "regular", "start": "16:00:00", "end": "17:00:00", "tz": KST}],
+            [{"code": "regular", "start": "10:00:00", "end": "13:30:00", "tz": KST},
+             {"code": "regular", "start": "13:30:00", "end": "15:30:00", "tz": KST}],
+            [{"code": "main", "start": "09:00:00", "end": "12:00:00", "tz": KST},
+             {"code": "main", "start": "13:00:00", "end": "15:20:00", "tz": KST}],
+        ):
+            with self.assertRaises(ValueError):
+                m.normalize_kr("krx" if bad[0]["code"] == "regular" else "nxt", bad)
+
     def test_historical_projection_contract(self):
         fixture = json.loads((m.CONTRACT_DIR / "fixtures/market-calendar/projection-history-test.json").read_text())
         now = m.parse_at(fixture["now"])

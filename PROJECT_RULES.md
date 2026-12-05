@@ -112,7 +112,7 @@
 - **한도:** 묶음 Neon이 한도에 걸리면 다른 모델로 대신 띄우지 않고 총괄(또는 대리 총괄)이 그 묶음의 Neon 몫을 직접 이어받는다.
 - **대리(임시) 총괄:** Claude 총괄이 없을 때(사용량 소진 등)는 Neon이 대리 총괄을 맡는다(Astra 대리 총괄을 대체). 사용자가 띄우거나, 총괄이 물러나기 전에 `.team/HANDOFF.md`를 고쳐 쓰고 띄운다. 묶음 Neon과 다른 세션으로 띄워, 자기가 검수한 묶음을 자기가 감사하지 않게 한다. 총괄 몫(묶기·발주·감독·통합 직전 감사·통합·`.team` 갱신)을 하고, 원격 push·배포는 사용자 승인 범위 안에서만 한다. Claude 총괄이 돌아오면 `HANDOFF.md` 맨 위 현황으로 인계한다.
 - **정리:** 각자 자기가 띄운 에이전트만 `archive_agent`로 정리하고, 그 일에 쓴 작업 공간도 `archive_workspace`로 정리해 사이드바에서 뺀다. 작업 공간 정리는 폴더를 지우지 않으므로(2026-11-28 실측) worktree는 합쳐졌고 남길 파일이 없음을 확인한 뒤 `git worktree remove`로 따로 지운다. 아직 쓰는 에이전트가 있는 작업 공간과 여러 세션이 함께 쓰는 홈 폴더 작업 공간은 정리하지 않는다.
-- **결정 기록:** 사용자 결정은 결정 담당 세션이 `~/projects/mytradingdesk/.team/decisions.md`에 적는다(사용자가 만든다). 그 세션이 생기기 전에는 총괄이 적는다. 총괄과 Neon은 지난 결정을 기억으로 쓰지 않고 결정 담당 세션(없으면 `decisions.md`)에 조회한다. 사용자에게 새로 물을 일은 Neon이 총괄에게 올린다.
+- **결정 기록(2026-12-05 사용자 지시 — safetyreport 와 같은 운용):** 결정 기록 세션은 Paseo 사이드바에 보이는 작업 공간 「mytradingdesk 결정사항 (Hermes Haiku 5.5)」(프로젝트 홈 `~/projects/mytradingdesk`, isolation=local, background 아님)의 Hermes 세션 하나(`hermes-haiku-decisions · mytradingdesk 결정사항`, `hermes/anthropic:claude-haiku-5-5`, thinking `high`, mode `accept_edits`)다. ① `~/projects/mytradingdesk/.team/decisions.md`(두 저장소 공용)와 결정 요약은 **이 세션만** 고친다. ② 총괄은 사용자에게 물을 결정을 이 세션에 보내고, 이 세션이 사용자에게 묻는다. ③ 사용자의 답은 원문과 D번호로 적고 총괄에게 `[결정 D번호]`로 알린다. ④ 총괄·Neon·하위 작업자는 지난 결정을 기억으로 쓰지 않고 이 세션에 조회한다. 사용자에게 새로 물을 일은 Neon이 총괄에게 올린다. 역할서 `~/projects/mytradingdesk/.team/briefs/decision-session.md`. Paseo 를 쓸 수 없을 때만 총괄이 `decisions.md` 에 임시로 적고 복구 뒤 이 세션에 넘긴다.
 - 에이전트 제목은 `<에이전트>-<작업>`으로 단다(예: `neon-<작업>`, `neon-screen`, `neon-ops`, `neon-deputy`, `sol-<작업>`, `sonnet-<작업>`, `opus-review-<작업>`, `hydrogen-<작업>`, `astra-plan-<작업>`). 실행값과 절차는 호출 런북 §0이다.
 
 ## 검수의 기준
@@ -141,7 +141,7 @@ A+B 검수 중 C가 추가되면 A+B의 고정 검수는 유지하고 C는 별�
 
 ## 외부 에이전트 실행 — Paseo·열린 권한
 
-2026-10-26·10-28·10-31 사용자 지시, 2026-11-09 실행 표면을 herdr 에서 Paseo 로 전환. 외부 에이전트(Neon·Sol·Sonnet·Opus·Astra·Hydrogen·Flash·Terra·Fable, 사용자가 요구한 Muse)는 사용자가 직접 볼 수 있게 **Paseo 에이전트로** 띄운다. 권한 질문·샌드박스 우회 모드(Codex `full-access`, Claude `bypassPermissions`, antigravity `full-access`, OpenCode `build`; CLI 대체 경로의 Codex `--dangerously-bypass-approvals-and-sandbox`, Claude·agy `--dangerously-skip-permissions`)는 사용자가 명시 승인했다. 권한은 **최대 허용**(2026-10-31): 작업자는 작업서의 일에 필요한 명령(자기 브랜치 커밋, 네트워크, 패키지 설치, docker·`sudo`, 운영 데이터 읽기, 지정 운영 단계 실행)을 질문 없이 한다. 남기는 금지는 비밀값 출력·전송, 실주문·주문 API, 승인 없는 push·출고, 운영 데이터 삭제·수동 수정(지정 운영 단계 제외), 다른 작업의 worktree 쓰기, 전역 설정 변경, 공용 서비스 재시작뿐이다. 승인은 질문 없이 실행할 권한이지 역할 확대가 아니다. 절차·에이전트 표는 호출 런북 §0, Paseo 를 못 쓸 때만 companion 직접 호출·`agy -p` 대체 경로를 쓴다.
+2026-10-26·10-28·10-31 사용자 지시, 2026-11-09 실행 표면을 herdr 에서 Paseo 로 전환. 외부 에이전트(Neon·Sol·Sonnet·Opus·Astra·Hydrogen·Flash·Terra·Fable, 사용자가 요구한 Muse)는 사용자가 직접 볼 수 있게 **Paseo 에이전트로** 띄운다. 권한 질문·샌드박스 우회 모드(Claude `bypassPermissions`, antigravity `full-access`, OpenCode `build`+auto_accept, Hermes `accept_edits`; CLI 대비 경로의 `opencode run --auto`, Claude·agy `--dangerously-skip-permissions`)는 사용자가 명시 승인했다. 권한은 **최대 허용**(2026-10-31): 작업자는 작업서의 일에 필요한 명령(자기 브랜치 커밋, 네트워크, 패키지 설치, docker·`sudo`, 운영 데이터 읽기, 지정 운영 단계 실행)을 질문 없이 한다. 남기는 금지는 비밀값 출력·전송, 실주문·주문 API, 승인 없는 push·출고, 운영 데이터 삭제·수동 수정(지정 운영 단계 제외), 다른 작업의 worktree 쓰기, 전역 설정 변경, 공용 서비스 재시작뿐이다. 승인은 질문 없이 실행할 권한이지 역할 확대가 아니다. 절차·에이전트 표는 호출 런북 §0, Paseo 를 못 쓸 때만 런북 §2 CLI 대비 경로(`opencode run`·`claude -p`)·§3 `agy -p` 를 쓴다(2026-12-05 Codex 해지로 companion·`codex_direct.py`·`codex exec` 폐지).
 
 ## 작업 공간·병렬 구현·인계
 
