@@ -403,8 +403,26 @@ print('R-1 LEAN historical=12 year=1 direct; network=0')
     ]
     .into_iter()
     .flatten()
-    .find(|p| p.exists())
-    .unwrap_or_else(|| PathBuf::from("python3"));
+    .find(|p| p.exists());
+    let python = match python {
+        Some(python) => python,
+        None => {
+            // A bare system python3 without httpx makes this fixture fail as if
+            // the release script were broken; stop with the actual prerequisite.
+            let fallback = PathBuf::from("python3");
+            let usable = Command::new(&fallback)
+                .args(["-c", "import httpx"])
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            assert!(
+                usable,
+                "사전 조건 미충족: 시험 Python 을 찾지 못했습니다. R_TEST_PYTHON 또는 \
+                 MTD_TEST_PYTHON 으로 httpx 가 설치된 Python 을 지정하거나 <저장소 본 checkout>/.venv-tests/bin/python 을 준비하세요."
+            );
+            fallback
+        }
+    };
     let output = Command::new(python)
         .args(["-c", script, root])
         .env("PYTHONPATH", &backtester)
