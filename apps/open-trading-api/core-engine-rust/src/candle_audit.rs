@@ -416,13 +416,19 @@ impl Observation {
         }
         Ok((bytes, memory))
     }
-    fn stable(&self, h: &StoreHandle, coordinate: &str, started: Instant) -> Result<bool> {
+    fn stable(
+        &self,
+        h: &StoreHandle,
+        coordinate: &str,
+        started_wall: u64,
+        clock: &dyn Clock,
+    ) -> Result<bool> {
         h.audit_admission()?;
         if h.audit_pending(coordinate)? != self.pending {
             return Ok(false);
         }
         for f in &self.files {
-            if started.elapsed() > Duration::from_millis(25) || !f.unchanged(h.uid)? {
+            if clock.wall().saturating_sub(started_wall) > QUANTUM || !f.unchanged(h.uid)? {
                 return Ok(false);
             }
         }
@@ -714,14 +720,14 @@ struct AuditFenceGuard<'a> {
     coordinate: &'a str,
     _csv: tokio::sync::OwnedMutexGuard<()>,
     control: Rc<RefCell<Control>>,
-    started: Instant,
+    started_wall: u64,
 }
 impl Drop for AuditFenceGuard<'_> {
     fn drop(&mut self) {
         let mut c = self.control.borrow_mut();
         c.in_fence = false;
         c.counters.fences += 1;
-        let held = self.started.elapsed().as_nanos() as u64;
+        let held = c.clock.wall().saturating_sub(self.started_wall);
         c.counters.fence_max_ns = c.counters.fence_max_ns.max(held);
         if held > QUANTUM {
             c.counters.fence_overruns += 1;
@@ -739,19 +745,23 @@ fn fence<'a>(
     let csv = crate::backfill_util::file_lock(path)
         .try_lock_owned()
         .map_err(|_| Stop(Outcome::Busy))?;
+    let (started_wall, clock) = {
+        let c = shared.borrow();
+        (c.clock.wall(), c.clock.clone())
+    };
     let guard = AuditFenceGuard {
         lease,
         observation: o,
         coordinate,
         _csv: csv,
         control: shared,
-        started: Instant::now(),
+        started_wall,
     };
     guard.control.borrow_mut().in_fence = true;
     #[cfg(test)]
     test_hook(5); // Deterministic OS-descheduling/fence-age regression only.
-    if o.stable(&lease.shared.handle, coordinate, guard.started)?
-        && guard.started.elapsed().as_nanos() as u64 <= QUANTUM
+    if o.stable(&lease.shared.handle, coordinate, started_wall, &*clock)?
+        && clock.wall().saturating_sub(started_wall) <= QUANTUM
     {
         Ok(guard)
     } else {

@@ -32,6 +32,11 @@ fn run(_data: &Temp, h: &Arc<StoreHandle>) -> audit::Report {
         Rc::new(FakeClock::default()),
     )
 }
+// Real fence-age assertions need the production SystemClock; a FakeClock only
+// moves when a sleep goes through it, so it cannot age a real deschedule.
+fn run_system(_data: &Temp, h: &Arc<StoreHandle>) -> audit::Report {
+    audit::inspect(h, COORDINATE, Arc::new(AtomicBool::new(false)))
+}
 // Only stable fixtures use this API retry contract. Intentional Busy/Changed
 // race assertions below still inspect one attempt. A retry cannot hide mutation.
 fn stable_fixture_report(
@@ -72,7 +77,7 @@ fn boot_audit_transient_causes_are_global_admission_and_real_fence_age() {
         audit::HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(|stage| {
             if stage == 5 { std::thread::sleep(Duration::from_millis(35)); }
         })));
-        let expired = run(&data, &h);
+        let expired = run_system(&data, &h);
         audit::HOOK.with(|hook| hook.borrow_mut().take());
         assert_eq!(tree_bytes(data.path()), before);
         assert_eq!(h.recovery_status(), pending);
@@ -107,7 +112,7 @@ fn boot_audit_transient_causes_are_global_admission_and_real_fence_age() {
                 if stage == 5 { std::thread::sleep(Duration::from_millis(35)); }
             })));
         }
-        let report = run(&data, &h);
+        let report = run_system(&data, &h);
         audit::HOOK.with(|hook| hook.borrow_mut().take());
         expired_once |= report.outcome == Outcome::Changed && report.counters.fence_overruns > 0;
         report
