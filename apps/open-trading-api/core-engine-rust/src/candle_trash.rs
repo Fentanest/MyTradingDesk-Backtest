@@ -927,7 +927,41 @@ mod tests {
             assert_eq!(fs::read_to_string(dir.join(format!("OTHER{i}.csv"))).unwrap(), csv);
         }
         invalidate_saved_rows(root_str, Market::Us);
-        fs::remove_dir_all(root).unwrap();
+        remove_root_with_retirement_bundle(&root);
+    }
+
+    #[test]
+    fn retirement_bundle_is_removed_with_its_fixture_root() {
+        use std::fs;
+        let root_dir = crate::test_temp::TestTempDir::new("retire-sibling-cleanup");
+        let path = root_dir.to_path_buf();
+        let sibling = fs::canonicalize(&path)
+            .unwrap()
+            .with_file_name(format!("{}-kis-reimport", path.file_name().unwrap().to_str().unwrap()));
+        {
+            let _owner = crate::series_ledger_store::test_owner(&path);
+            let root = path.to_str().unwrap();
+            targets::test_admit(root, &[], &["AAPL"]);
+            let csv = path.join("candle-store/us/D/AAPL.csv");
+            fs::create_dir_all(csv.parent().unwrap()).unwrap();
+            fs::write(&csv, "1788739200,1,2,1,2,3\n").unwrap();
+            trash(root, Market::Us, &["AAPL".into()]).unwrap();
+            assert!(sibling.is_dir(), "retirement must write the sibling bundle");
+        }
+        drop(root_dir);
+        assert!(!sibling.exists(), "fixture drop must remove the sibling retirement bundle");
+    }
+
+    fn remove_root_with_retirement_bundle(root: &Path) {
+        let sibling = root.with_file_name(format!(
+            "{}-kis-reimport",
+            root.file_name().unwrap().to_str().unwrap()
+        ));
+        for path in [&sibling, root] {
+            if let Err(error) = std::fs::remove_dir_all(path) {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
+        }
     }
 
     fn wait_for_saved_waiters(root: &str, count: usize) {
@@ -1066,7 +1100,7 @@ mod tests {
         assert!(Arc::ptr_eq(&current, &cached));
         assert_eq!(observed_at, cached_at);
         invalidate_saved_rows(&root_str, Market::Us);
-        fs::remove_dir_all(root).unwrap();
+        remove_root_with_retirement_bundle(&root);
     }
 
     #[test]
