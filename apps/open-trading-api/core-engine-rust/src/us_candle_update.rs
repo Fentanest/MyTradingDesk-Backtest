@@ -1586,12 +1586,13 @@ async fn run_inner<E: Executor>(
             persist(root, st, budget)?;
         }
     }
-    // D and period lanes have priority. The minute budget is split fairly between
-    // the current campaign's minute coordinates and the carried backlog: with
-    // several slots the backlog gets about half of them every run (instead of one
-    // every other run), and a durable cursor resumes the backlog sweep after a
-    // restart. A single slot keeps alternating the two lanes across runs.
-    if !recheck_paused && st.stopped_because.is_empty() && !budget.exhausted()
+    let parallel = !recheck_paused && executor.fork().is_some() && st.stopped_because.is_empty();
+    // Serial executors keep a bounded pre-slot: with several slots the carried
+    // backlog gets about half of them every run, and a single slot alternates the
+    // two lanes across runs. Production/parallel executors instead hand the
+    // carried coordinates to the parallel scheduler below, so both lanes share
+    // the same worker pool and a large backlog cannot run ahead of current work.
+    if !parallel && !recheck_paused && st.stopped_because.is_empty() && !budget.exhausted()
         && policy.permits(StdDuration::ZERO)
         && legs.get(st.next_leg).is_some_and(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
     {
@@ -1644,9 +1645,16 @@ async fn run_inner<E: Executor>(
             persist(root, st, budget)?;
         }
     }
-    let parallel = !recheck_paused && executor.fork().is_some() && st.stopped_because.is_empty();
     if parallel {
-        parallel_update::run(root, st, legs, executor, budget, policy).await?;
+        let carry: Vec<(String, UpdateLeg)> = retries.iter()
+            .filter(|(_, _, id, leg)| {
+                !current.contains(id)
+                    && crate::candle_store::minute_ncnt(&leg.period).is_some()
+                    && !minute_refused(root, leg)
+            })
+            .map(|(_, _, id, leg)| (id.clone(), leg.clone()))
+            .collect();
+        parallel_update::run(root, st, legs, &carry, executor, budget, policy).await?;
     }
     while !parallel
         && !recheck_paused
@@ -1668,35 +1676,43 @@ async fn run_inner<E: Executor>(
             _ => break,
         }
     }
-    // Use any remaining window for bounded serial retries.
-    for (_, _, _, leg) in retries.into_iter().take(UPDATE_COLD_RETRY_MAX).take(
-        if recheck_paused || !st.stopped_because.is_empty() || st.next_leg < legs.len() {
-            0
-        } else {
-            usize::MAX
-        },
-    ) {
-        if shutdown_gate::is_shutting_down(root) || budget.exhausted() || !policy.permits(StdDuration::ZERO) {
-            break;
-        }
-        let complete =
-            one(root, st, &leg, executor, budget, policy).await? == Disposition::Settled(true);
-        let id = key(&leg);
-        if complete && current.contains(&id) {
-            if !st.journal.settled.get(&id).copied().unwrap_or(false) {
-                st.done += 1;
+    // Use any remaining window for bounded serial retries. Parallel runs already
+    // scheduled the carried coordinates through the shared worker pool.
+    {
+        for (_, _, _, leg) in retries.into_iter()
+            .filter(|(_, _, id, leg)| {
+                !parallel || current.contains(id)
+                    || crate::candle_store::minute_ncnt(&leg.period).is_none()
+            })
+            .take(UPDATE_COLD_RETRY_MAX).take(
+            if recheck_paused || !st.stopped_because.is_empty() || st.next_leg < legs.len() {
+                0
+            } else {
+                usize::MAX
+            },
+        ) {
+            if shutdown_gate::is_shutting_down(root) || budget.exhausted() || !policy.permits(StdDuration::ZERO) {
+                break;
             }
-            if st.journal.campaign == st.campaign_id {
-                st.journal.settled.insert(id, true);
+            let complete =
+                one(root, st, &leg, executor, budget, policy).await? == Disposition::Settled(true);
+            let id = key(&leg);
+            if complete && current.contains(&id) {
+                if !st.journal.settled.get(&id).copied().unwrap_or(false) {
+                    st.done += 1;
+                }
+                if st.journal.campaign == st.campaign_id {
+                    st.journal.settled.insert(id, true);
+                }
+                persist(root, st, budget)?;
             }
-            persist(root, st, budget)?;
-        }
-        if !complete
-            && (budget.exhausted()
-                || !policy.permits(StdDuration::ZERO)
-                || st.stopped_because == "provider_breaker")
-        {
-            break;
+            if !complete
+                && (budget.exhausted()
+                    || !policy.permits(StdDuration::ZERO)
+                    || st.stopped_because == "provider_breaker")
+            {
+                break;
+            }
         }
     }
     if shutdown_gate::is_shutting_down(root) {
@@ -2592,6 +2608,98 @@ mod tests {
             checkpoint = checked_update_state(&root, false).unwrap();
         }
         assert_eq!(executor.called_buckets, ["2026-09-04", "2026-09-03"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[derive(Clone)]
+    struct ParallelFixture {
+        calls: Arc<Mutex<Vec<String>>>,
+        delay_ms: u64,
+    }
+    impl Executor for ParallelFixture {
+        fn fork(&self) -> Option<Self> {
+            Some(self.clone())
+        }
+        fn healthy_keys(&self, _period: &str) -> Pin<Box<dyn Future<Output = usize> + Send + '_>> {
+            Box::pin(async { 4 })
+        }
+        fn execute<'a>(
+            &'a mut self,
+            leg: &'a UpdateLeg,
+            _provider: Provider,
+            budget: &'a mut RunBudget,
+            _max_physical_attempts: Option<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<UpdatePeriodOutcome>> + Send + 'a>> {
+            self.calls.lock().unwrap().push(leg.symbol.symbol.clone());
+            budget.spend_calls(1);
+            let delay = self.delay_ms;
+            Box::pin(async move {
+                if delay > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                Ok(UpdatePeriodOutcome {
+                    stored_rows: 1,
+                    proof_ids: vec!["fixture-committed-target".into()],
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn b26_unlimited_parallel_run_sends_current_before_carry_and_resumes_after_cursor() {
+        let root = root("b26-unlimited-parallel-carry");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let codes = ["C00", "C01", "C02", "C03", "C04", "C05", "C06", "C07", "C08", "C09"];
+        crate::collection_targets::test_admit(&root, &[], &codes);
+        let minute = |symbol: usize, date: &str| {
+            let mut item = leg(symbol);
+            item.period = "1m".into();
+            item.tier = UpdateTier::Hot;
+            item.target_date = date.into();
+            item.bucket_id = date.into();
+            item
+        };
+        let mut st = state();
+        for symbol in 2..10 {
+            let carry = minute(symbol, "2026-09-03");
+            st.isolated.insert(key(&carry), fresh(&st, &carry));
+        }
+        let current = vec![minute(0, "2026-09-04"), minute(1, "2026-09-04")];
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut first = ParallelFixture { calls: calls.clone(), delay_ms: 3_000 };
+        // Production default: no call guard, so `limited == false`. A short
+        // wall window ends the run after the first parallel wave without any
+        // paused/error path; the serial fixture never advances current work here.
+        let first_policy = Policy {
+            deadline: Some(Instant::now() + StdDuration::from_secs(2)),
+            delays: [StdDuration::ZERO; 2],
+        };
+        run(&root, &mut st, &current, &mut first, &mut RunBudget::new(0), &first_policy)
+            .await
+            .unwrap();
+        let run_one: Vec<String> = calls.lock().unwrap().clone();
+        assert!(run_one.iter().any(|symbol| symbol == "C00"));
+        assert!(run_one.iter().any(|symbol| symbol == "C01"),
+            "current minute work must be sent in the same unlimited parallel run: {run_one:?}");
+        let carry: Vec<String> = run_one.iter().filter(|s| s.starts_with("C0") && *s != "C00" && *s != "C01").cloned().collect();
+        assert!(!carry.is_empty(), "carry backlog shares the parallel lanes: {run_one:?}");
+        assert!(carry.len() < 8, "the window keeps some carry for the next run: {run_one:?}");
+        let cursor = current_update_state(&root).minute_rotation_cursor.clone();
+        assert!(!cursor.is_empty(), "rotation cursor is persisted after the run");
+
+        calls.lock().unwrap().clear();
+        let mut second = ParallelFixture { calls: calls.clone(), delay_ms: 0 };
+        run(&root, &mut st, &current, &mut second, &mut RunBudget::new(0), &policy())
+            .await
+            .unwrap();
+        let run_two: Vec<String> = calls.lock().unwrap().clone();
+        let mut all = run_one;
+        all.extend(run_two.clone());
+        for symbol in &codes[2..] {
+            assert!(all.iter().any(|seen| seen == symbol),
+                "persisted cursor must carry the backlog across runs: missing {symbol} in {all:?}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

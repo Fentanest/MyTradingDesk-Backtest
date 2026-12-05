@@ -4951,7 +4951,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     if has_minute_work {
         let priority_result = async {
             if st.next_leg < minute_start {
-                parallel_update::run(&state.data_root, &mut st, &legs[..minute_start],
+                parallel_update::run(&state.data_root, &mut st, &legs[..minute_start], &[],
                     &executor, &mut budget, &policy).await?;
             }
             if st.next_leg >= minute_start && st.stopped_because.is_empty()
