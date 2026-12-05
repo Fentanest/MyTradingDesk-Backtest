@@ -5011,6 +5011,10 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     }
 }
 
+/// A blocked D pool is re-observed at this cadence instead of holding the
+/// update lock until the next regular D fire (up to a day).
+const MINUTE_HEALTH_RECHECK_SECONDS: u64 = 30;
+
 async fn minute_lane_seconds(
     state: &EngineState,
     next_daily: i64,
@@ -5026,7 +5030,7 @@ async fn minute_lane_seconds(
         _ => false,
     };
     if has_daily_retry && !daily_retry_executable {
-        return (next_daily - now).max(0) as u64;
+        return ((next_daily - now).max(0) as u64).min(MINUTE_HEALTH_RECHECK_SECONDS);
     }
     let next_priority = retries.iter()
         .filter_map(|retry| chrono::DateTime::parse_from_rfc3339(&retry.retry_at).ok())
@@ -7816,17 +7820,17 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[tokio::test]
-    async fn b26_minute_window_ignores_a_daily_retry_that_cannot_be_admitted() {
-        use serde_json::json;
-        let root = tmp_root("b26-d-retry-min-window");
-        let _owner = crate::series_ledger_store::test_owner(&root);
-        let app = axum::Router::new().route("/v2/capabilities", axum::routing::get(|| async {
-            // D pool closed; minute pool healthy. A due D retry cannot run here.
-            axum::Json(json!({"key_pool":"v1","trs":{
-                "g3204":{"healthy_keys":0,"unique_keys":1},
-                "g3203":{"healthy_keys":1,"unique_keys":1}}}))
-        }));
+    async fn daily_health_state(
+        root: &str,
+        daily_healthy: u64,
+    ) -> (Arc<EngineState>, tokio::task::JoinHandle<()>) {
+        let app = axum::Router::new().route("/v2/capabilities", axum::routing::get(
+            move || async move {
+                axum::Json(serde_json::json!({"key_pool":"v1","trs":{
+                    "g3204":{"healthy_keys":daily_healthy,"unique_keys":1},
+                    "g3203":{"healthy_keys":1,"unique_keys":1}}}))
+            },
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -7835,20 +7839,65 @@ mod tests {
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
             http: reqwest::Client::new(),
             ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
-            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
-            data_root: root.clone(), gateway_internal_url: url,
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+            ),
+            data_root: root.into(),
+            gateway_internal_url: url,
             backtest_jobs: crate::backtester::JobStore::new(),
         });
-        let now: chrono::DateTime<Utc> = "2026-09-05T00:05:00Z".parse().unwrap();
+        (state, server)
+    }
+
+    fn blocked_minute_retries(
+        now: chrono::DateTime<Utc>,
+    ) -> (Vec<UsDailyRetry>, i64) {
         let retries = vec![UsDailyRetry {
             symbol: "AAPL".into(), exchcd: "82".into(), exchange: "NAS".into(),
             trading_date: "2026-09-04".into(),
             retry_at: (now - Duration::minutes(5)).to_rfc3339(),
             ..Default::default()
         }];
-        let next_daily = (now + Duration::hours(23)).timestamp();
+        (retries, (now + Duration::hours(23)).timestamp())
+    }
+
+    #[tokio::test]
+    async fn b26_minute_window_ignores_a_daily_retry_that_cannot_be_admitted() {
+        let root = tmp_root("b26-d-retry-min-window");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let (state, server) = daily_health_state(&root, 0).await;
+        let now: chrono::DateTime<Utc> = "2026-09-05T00:05:00Z".parse().unwrap();
+        let (retries, next_daily) = blocked_minute_retries(now);
         let seconds = minute_lane_seconds(&state, next_daily, &retries, now.timestamp()).await;
-        assert_eq!(seconds, 23 * 3600, "a blocked D retry must not close the minute window");
+        assert_eq!(seconds, MINUTE_HEALTH_RECHECK_SECONDS,
+            "a blocked D retry must not close the minute window to the next fire");
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_blocked_daily_retry_window_rechecks_shortly_and_recovers() {
+        let root = tmp_root("b26-d-retry-recheck");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let now: chrono::DateTime<Utc> = "2026-09-05T00:05:00Z".parse().unwrap();
+        let (retries, next_daily) = blocked_minute_retries(now);
+        let (blocked, server) = daily_health_state(&root, 0).await;
+        assert_eq!(
+            minute_lane_seconds(&blocked, next_daily, &retries, now.timestamp()).await,
+            MINUTE_HEALTH_RECHECK_SECONDS,
+            "a closed D pool yields only until the short health recheck"
+        );
+        server.abort();
+        let _ = server.await;
+        drop(blocked);
+        // Once the pool recovers the due retry may take the priority slot again,
+        // so the minute window closes immediately as before.
+        let (healthy, server) = daily_health_state(&root, 1).await;
+        assert_eq!(
+            minute_lane_seconds(&healthy, next_daily, &retries, now.timestamp()).await,
+            0
+        );
         server.abort();
         let _ = server.await;
         std::fs::remove_dir_all(root).unwrap();
