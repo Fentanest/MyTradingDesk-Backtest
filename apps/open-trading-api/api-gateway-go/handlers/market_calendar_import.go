@@ -641,76 +641,73 @@ func officialWindows(e marketCalendarLedgerEntry) []any {
 	return oa(p["windows"])
 }
 
-// Import diagnostics use independent bundle and row replay. Scope freshness is
-// descriptive for today/future; historical admission still uses F1/F2 per row.
+// Import diagnostics judge from the validated generation metadata. The bundle
+// is read and the ledger rows are scanned once when the generation is built,
+// never again on each health probe.
 func (s *MarketCalendarService) importReadiness(now time.Time) officialObject {
-	state, _ := s.importJSON(filepath.Join(s.root, "import/state.json"))
-	current, attempt := oo(state["current"]), oo(state["last_attempt"])
-	out := officialObject{"status": "input_unavailable", "reader": calendarImport,
-		"publication_status": "unpublished", "generation_id": current["generation_id"],
-		"manifest_sha256": current["bundle"], "last_attempt": state["last_attempt"],
-		"last_success_download_at": state["last_success_download_at"],
-		"last_error":               attempt["error"], "latest_manifest": state["latest_manifest"],
-		"bundle_status": "unavailable", "bundle_error": nil}
-	sources := []any{}
-	b, err := s.importBundleWithState(state)
+	g, err := s.currentLedgerGeneration()
 	if err != nil {
-		out["bundle_error"] = err.Error()
-	} else {
-		out["bundle_status"] = "validated"
-		scopes := map[string]officialObject{}
-		for _, v := range oa(b.manifest["scopes"]) {
-			r := oo(v)
-			key := fmt.Sprintf("%s-%d", osText(r["venue"]), number(r["year"]))
-			scopes[key] = b.scope(osText(r["venue"]), number(r["year"]))
-		}
-		for key, v := range oo(state["pending_downgrades"]) {
-			r := oo(v)
-			if r["validity"] != "valid" || r["included"] != true {
-				scopes[key] = r
-			}
-		}
-		keys := []string{}
-		for key := range scopes {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			r := scopes[key]
-			checked, ce := time.Parse(time.RFC3339Nano, osText(r["last_checked_at"]))
-			downloaded, de := time.Parse(time.RFC3339Nano, osText(current["downloaded_at"]))
-			if downloaded.Before(checked) {
-				checked = downloaded
-			}
-			var at, age any
-			freshness := "unverified"
-			if ce == nil && de == nil {
-				at, age = checked.Format(time.RFC3339Nano), int64(now.Sub(checked).Seconds())
-				if r["validity"] == "valid" && r["included"] == true && !now.Before(checked) {
-					freshness = "fresh"
-					if int64(now.Sub(checked).Seconds()) > 7*24*3600 {
-						freshness = "expired"
-					} else if int64(now.Sub(checked).Seconds()) > 48*3600 {
-						freshness = "warning"
-					}
-				}
-			}
-			sources = append(sources, officialObject{"venue": r["venue"], "year": r["year"],
-				"validity": r["validity"], "included": r["included"],
-				"last_valid_checked_at": oo(oo(state["scope_success"])[key])["last_valid_checked_at"],
-				"checked_at":            at, "age_seconds": age, "freshness": freshness,
-				"unpublished": r["unpublished"], "unpublished_evidence": r["unpublished_evidence"], "reason": r["reason"]})
-		}
-	}
-	out["sources"] = sources
-	l, err := s.readMarketLedger()
-	if err != nil {
+		out := s.buildImportReadiness(nil, now).output(now)
 		out["reason"] = err.Error()
 		return out
 	}
-	out["publication_status"] = "published"
+	if g.importReadiness == nil {
+		g.importReadiness = s.buildImportReadiness(&g.ledger, now)
+	}
+	return g.importReadiness.output(now)
+}
+
+type importReadinessSnapshot struct {
+	state      officialObject
+	scopes     map[string]officialObject
+	bundleOK   bool
+	bundleErr  string
+	ledgerOK   bool
+	rows       int
+	legacy     int
+	unverified int
+	warnings   int
+	status     string
+}
+
+func (s *MarketCalendarService) buildImportReadiness(ledger *marketCalendarLedger, now time.Time) *importReadinessSnapshot {
+	snap := &importReadinessSnapshot{scopes: map[string]officialObject{}, status: "input_unavailable"}
+	state, err := s.importJSON(filepath.Join(s.root, "import/state.json"))
+	if err == nil {
+		snap.state = state
+	} else {
+		snap.bundleErr = err.Error()
+	}
+	if snap.state != nil {
+		b, berr := s.importBundleWithState(snap.state)
+		if berr != nil {
+			snap.bundleErr = berr.Error()
+		} else {
+			snap.bundleOK = true
+			for _, v := range oa(b.manifest["scopes"]) {
+				r := oo(v)
+				key := fmt.Sprintf("%s-%d", osText(r["venue"]), number(r["year"]))
+				snap.scopes[key] = b.scope(osText(r["venue"]), number(r["year"]))
+			}
+			for key, v := range oo(snap.state["pending_downgrades"]) {
+				r := oo(v)
+				if r["validity"] != "valid" || r["included"] != true {
+					snap.scopes[key] = r
+				}
+			}
+		}
+	}
+	if ledger != nil {
+		snap.ledgerOK = true
+		snap.rows = len(ledger.Entries)
+		snap.countRows(ledger, now)
+	}
+	return snap
+}
+
+func (snap *importReadinessSnapshot) countRows(ledger *marketCalendarLedger, now time.Time) {
 	unverified, warnings, legacy := 0, 0, 0
-	for _, e := range l.Entries {
+	for _, e := range ledger.Entries {
 		valid := officialAdmittedAt(e, now)
 		if !importTagged(e) {
 			legacy++
@@ -728,10 +725,68 @@ func (s *MarketCalendarService) importReadiness(now time.Time) officialObject {
 			}
 		}
 	}
-	out["status"] = "ready"
+	snap.status = "ready"
 	if unverified > 0 {
-		out["status"] = "degraded"
+		snap.status = "degraded"
 	}
-	out["rows"], out["legacy_rows"], out["unverified"], out["warnings"] = len(l.Entries), legacy, unverified, warnings
+	snap.legacy, snap.unverified, snap.warnings = legacy, unverified, warnings
+}
+
+func (snap *importReadinessSnapshot) output(now time.Time) officialObject {
+	state := snap.state
+	if state == nil {
+		state = officialObject{}
+	}
+	current, attempt := oo(state["current"]), oo(state["last_attempt"])
+	out := officialObject{"status": "input_unavailable", "reader": calendarImport,
+		"publication_status": "unpublished", "generation_id": current["generation_id"],
+		"manifest_sha256": current["bundle"], "last_attempt": state["last_attempt"],
+		"last_success_download_at": state["last_success_download_at"],
+		"last_error":               attempt["error"], "latest_manifest": state["latest_manifest"],
+		"bundle_status": "unavailable", "bundle_error": nil}
+	if snap.bundleErr != "" {
+		out["bundle_error"] = snap.bundleErr
+	} else if snap.bundleOK {
+		out["bundle_status"] = "validated"
+	}
+	sources := []any{}
+	keys := make([]string, 0, len(snap.scopes))
+	for key := range snap.scopes {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		r := snap.scopes[key]
+		checked, ce := time.Parse(time.RFC3339Nano, osText(r["last_checked_at"]))
+		downloaded, de := time.Parse(time.RFC3339Nano, osText(current["downloaded_at"]))
+		if downloaded.Before(checked) {
+			checked = downloaded
+		}
+		var at, age any
+		freshness := "unverified"
+		if ce == nil && de == nil {
+			at, age = checked.Format(time.RFC3339Nano), int64(now.Sub(checked).Seconds())
+			if r["validity"] == "valid" && r["included"] == true && !now.Before(checked) {
+				freshness = "fresh"
+				if int64(now.Sub(checked).Seconds()) > 7*24*3600 {
+					freshness = "expired"
+				} else if int64(now.Sub(checked).Seconds()) > 48*3600 {
+					freshness = "warning"
+				}
+			}
+		}
+		sources = append(sources, officialObject{"venue": r["venue"], "year": r["year"],
+			"validity": r["validity"], "included": r["included"],
+			"last_valid_checked_at": oo(oo(state["scope_success"])[key])["last_valid_checked_at"],
+			"checked_at":            at, "age_seconds": age, "freshness": freshness,
+			"unpublished": r["unpublished"], "unpublished_evidence": r["unpublished_evidence"], "reason": r["reason"]})
+	}
+	out["sources"] = sources
+	if !snap.ledgerOK {
+		return out
+	}
+	out["publication_status"] = "published"
+	out["status"] = snap.status
+	out["rows"], out["legacy_rows"], out["unverified"], out["warnings"] = snap.rows, snap.legacy, snap.unverified, snap.warnings
 	return out
 }

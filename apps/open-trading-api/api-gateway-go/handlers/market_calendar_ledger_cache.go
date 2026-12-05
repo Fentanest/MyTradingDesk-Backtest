@@ -20,6 +20,9 @@ type marketLedgerGeneration struct {
 	ledger    marketCalendarLedger
 	expiresAt time.Time
 	index     map[[3]string]marketLedgerLookup
+	// Readiness is judged from this validated generation's metadata. Health
+	// probes must not re-read the import bundle or walk every ledger row.
+	importReadiness *importReadinessSnapshot
 }
 
 type marketLedgerLookup struct {

@@ -961,6 +961,12 @@ func (s *MarketCalendarService) readRecord(provider, date string) (*calendarProv
 	return &record, nil
 }
 
+// Warm validates the current calendar generation once. Readiness then answers
+// from its metadata instead of replaying the whole history on the first probe.
+func (s *MarketCalendarService) Warm() {
+	_, _ = s.currentLedgerGeneration()
+}
+
 func (s *MarketCalendarService) readMarketLedger() (marketCalendarLedger, error) {
 	s.ledgerMu.Lock()
 	defer s.ledgerMu.Unlock()
@@ -969,6 +975,15 @@ func (s *MarketCalendarService) readMarketLedger() (marketCalendarLedger, error)
 		return marketCalendarLedger{}, err
 	}
 	return cloneMarketLedger(g.ledger), nil
+}
+
+// currentLedgerGeneration exposes the validated generation without copying the
+// ledger. Readiness may judge from its metadata; mutable product readers keep
+// using readMarketLedger.
+func (s *MarketCalendarService) currentLedgerGeneration() (*marketLedgerGeneration, error) {
+	s.ledgerMu.Lock()
+	defer s.ledgerMu.Unlock()
+	return s.marketLedgerGeneration()
 }
 
 // ledgerMu must be held by the caller.
@@ -1048,6 +1063,9 @@ func (s *MarketCalendarService) marketLedgerGeneration() (*marketLedgerGeneratio
 		previous, exists := g.index[key]
 		g.index[key] = marketLedgerLookup{entry: entry, duplicate: exists || previous.duplicate}
 	}
+	// One validation per generation: readiness then reads its metadata instead
+	// of replaying the bundle or scanning rows on every health probe.
+	g.importReadiness = s.buildImportReadiness(&ledger, time.Now())
 	s.ledgerCache = g
 	return g, nil
 }

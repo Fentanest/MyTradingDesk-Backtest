@@ -66,6 +66,9 @@ func main() {
 		CredentialRecorder: credentialRecorder,
 	}
 	deps.MarketCalendar = handlers.NewMarketCalendarService(deps)
+	// Validate the calendar once in the background so /health/ready judges from
+	// metadata instead of replaying the full history per probe.
+	go deps.MarketCalendar.Warm()
 	// CALIMP P3: readers remain; legacy calendar collectors no longer start.
 	app := fiber.New(fiber.Config{
 		AppName:     "open-trading-api gateway",

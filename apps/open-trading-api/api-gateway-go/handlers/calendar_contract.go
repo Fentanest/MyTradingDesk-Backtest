@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -469,18 +471,92 @@ func readNxtCutover(root string) (*nxtCutover, error) {
 	}
 	return &c, nil
 }
-func calendarReaderReadiness() map[string]any {
+
+// Health readiness reuses one validated calendar generation per data root.
+// Building a fresh service here replayed the whole calendar on every probe.
+var readinessCalendarServices sync.Map
+
+// Official readiness is a parsed projection of a compact input set; reuse the
+// last result until one of those inputs changes.
+var officialReadinessCache struct {
+	mu    sync.Mutex
+	key   string
+	value officialObject
+}
+
+func calendarReaderReadiness() map[string]any { return calendarReaderReadinessFor(nil) }
+
+func calendarReaderReadinessFor(d *Deps) map[string]any {
 	c, e := loadSlotContract()
 	if e != nil {
 		return map[string]any{"status": "unavailable", "reason": e.Error()}
 	}
-	root := os.Getenv("DATA_ROOT")
-	if root == "" {
-		root = "/app/data"
+	root := defaultDataRootValue(os.Getenv("DATA_ROOT"))
+	if d != nil && strings.TrimSpace(d.DataRoot) != "" {
+		root = d.DataRoot
 	}
 	nxt := map[string]any{"status": "unavailable", "reason": "nxt_calendar_unready"}
 	if cutover, err := readNxtCutover(filepath.Join(root, "shared/market-calendar")); err == nil {
 		nxt = map[string]any{"status": "ready", "watermark": cutover.Watermark}
 	}
-	return map[string]any{"status": "healthy", "reader_revision": os.Getenv("IMAGE_REVISION"), "market_ledger_read_versions": MARKET_LEDGER_READ_VERSIONS, "market_ledger_write_version": MARKET_LEDGER_WRITE_VERSION, "provider_cache_read_versions": PROVIDER_CACHE_READ_VERSIONS, "provider_cache_write_version": PROVIDER_CACHE_WRITE_VERSION, "candle_slot_contract_sha256": c.hash, "boundary_proof_write_sha256": c.BoundaryProofCompatibility.WriteSHA256, "boundary_proof_read_sha256": c.BoundaryProofCompatibility.ReadSHA256, "nxt_calendar": nxt, "official_schema_sha256": officialSchemaHash(), "schedule_contract_sha256": officialScheduleHash(), "official_calendar": officialReaderReadiness(root), "import_calendar": NewMarketCalendarService(&Deps{DataRoot: root}).importReadiness(time.Now())}
+	return map[string]any{"status": "healthy", "reader_revision": os.Getenv("IMAGE_REVISION"), "market_ledger_read_versions": MARKET_LEDGER_READ_VERSIONS, "market_ledger_write_version": MARKET_LEDGER_WRITE_VERSION, "provider_cache_read_versions": PROVIDER_CACHE_READ_VERSIONS, "provider_cache_write_version": PROVIDER_CACHE_WRITE_VERSION, "candle_slot_contract_sha256": c.hash, "boundary_proof_write_sha256": c.BoundaryProofCompatibility.WriteSHA256, "boundary_proof_read_sha256": c.BoundaryProofCompatibility.ReadSHA256, "nxt_calendar": nxt, "official_schema_sha256": officialSchemaHash(), "schedule_contract_sha256": officialScheduleHash(), "official_calendar": cachedOfficialReaderReadiness(root), "import_calendar": readinessCalendarService(d, root).importReadiness(time.Now())}
+}
+
+func readinessCalendarService(d *Deps, root string) *MarketCalendarService {
+	if d != nil && d.MarketCalendar != nil {
+		return d.MarketCalendar
+	}
+	if cached, ok := readinessCalendarServices.Load(root); ok {
+		return cached.(*MarketCalendarService)
+	}
+	service := NewMarketCalendarService(&Deps{DataRoot: root})
+	cached, _ := readinessCalendarServices.LoadOrStore(root, service)
+	return cached.(*MarketCalendarService)
+}
+
+func cachedOfficialReaderReadiness(root string) officialObject {
+	key := officialReadinessKey(root)
+	officialReadinessCache.mu.Lock()
+	defer officialReadinessCache.mu.Unlock()
+	if officialReadinessCache.value != nil && officialReadinessCache.key == key {
+		return officialReadinessCache.value
+	}
+	value := officialReaderReadiness(root)
+	officialReadinessCache.key = key
+	officialReadinessCache.value = value
+	return value
+}
+
+// The key covers exactly the files read by readOfficialCalendar plus the
+// status overlay. Identity changes (inode/ctime) catch atomic replacement.
+func officialReadinessKey(root string) string {
+	paths := []string{
+		filepath.Join(root, "nxt-archiver/official-calendar.json"),
+		filepath.Join(root, "nxt-archiver/official-calendar-status.json"),
+	}
+	for _, name := range []string{
+		"candle-slot-contract.json",
+		"domestic-session-contract.json",
+		"official-calendar-v1.schema.json",
+	} {
+		paths = append(paths, filepath.Join(slotContractDir(), name))
+	}
+	for _, name := range []string{"catalog.json", "source-manifest.json"} {
+		paths = append(paths, filepath.Join(slotContractDir(), "fixtures/official-calendar", name))
+	}
+	var b strings.Builder
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			b.WriteString(path)
+			b.WriteString(":missing;")
+			continue
+		}
+		var ctime int64
+		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+			ctime = stat.Ctim.Nano()
+		}
+		fmt.Fprintf(&b, "%s:%d:%d:%d:%d;", path, info.Size(), info.ModTime().UnixNano(), ctime, info.Mode())
+	}
+	return b.String()
 }

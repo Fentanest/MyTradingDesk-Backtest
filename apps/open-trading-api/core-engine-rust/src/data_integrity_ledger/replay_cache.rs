@@ -98,6 +98,10 @@ struct Cached {
     id: u64,
     files: Signatures,
     ledger: Arc<MarketCalendarLedger>,
+    // Health metadata derived from this validated generation. Recomputing it
+    // (bundle replay plus a full entry scan) on every probe made readiness
+    // scale with calendar history.
+    readiness: serde_json::Value,
     expires_at: Option<i64>,
 }
 type RootCache = Arc<RwLock<Option<Cached>>>;
@@ -215,12 +219,19 @@ pub(crate) fn load(data_root: &str) -> Result<Arc<MarketCalendarLedger>> {
     Ok(load_generation(data_root)?.0)
 }
 
+/// Health readiness metadata for the current validated generation.
+pub(crate) fn readiness(data_root: &str) -> Result<serde_json::Value> {
+    Ok(load_generation(data_root)?.2)
+}
+
 #[cfg(test)]
 fn generation(data_root: &str) -> Result<u64> {
     Ok(load_generation(data_root)?.1)
 }
 
-fn load_generation(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u64)> {
+fn load_generation(
+    data_root: &str,
+) -> Result<(Arc<MarketCalendarLedger>, u64, serde_json::Value)> {
     // This synchronous API also has indirect async callers (calendar and
     // historical readers). A cache miss may replay under the write lock, and
     // even a hit can wait for that replay. Tell the multithread runtime to
@@ -234,7 +245,9 @@ fn load_generation(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u64)> 
     }
 }
 
-fn load_generation_sync(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u64)> {
+fn load_generation_sync(
+    data_root: &str,
+) -> Result<(Arc<MarketCalendarLedger>, u64, serde_json::Value)> {
     let root_cache = CACHES
         .lock()
         .map_err(|_| anyhow!("market calendar cache map poisoned"))?
@@ -247,7 +260,7 @@ fn load_generation_sync(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u
             .map_err(|_| anyhow!("market calendar cache lock poisoned"))?;
         if let Some(old) = guard.as_ref() {
             if old.expires_at.is_none_or(|at| Utc::now().timestamp() < at) && unchanged(&old.files)? {
-                return Ok((Arc::clone(&old.ledger), old.id));
+                return Ok((Arc::clone(&old.ledger), old.id, old.readiness.clone()));
             }
         }
     }
@@ -257,7 +270,7 @@ fn load_generation_sync(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u
         .map_err(|_| anyhow!("market calendar cache lock poisoned"))?;
     if let Some(old) = guard.as_ref() {
         if old.expires_at.is_none_or(|at| Utc::now().timestamp() < at) && unchanged(&old.files)? {
-            return Ok((Arc::clone(&old.ledger), old.id));
+            return Ok((Arc::clone(&old.ledger), old.id, old.readiness.clone()));
         }
     }
     #[cfg(test)]
@@ -271,6 +284,12 @@ fn load_generation_sync(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u
             replay_market_calendar(data_root, &mut ledger)?;
             Ok(ledger)
         });
+        let replayed = replayed?;
+        let readiness = crate::official_calendar::readiness_from_ledger(
+            Path::new(data_root),
+            Some(&replayed),
+            Utc::now(),
+        );
         let files = recording.finish();
         // A writer can replace either the ledger or a raw proof while replay
         // reads it. Retry even if that attempt failed to parse mixed inputs.
@@ -287,15 +306,21 @@ fn load_generation_sync(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u
             }
             continue;
         }
-        let ledger = Arc::new(replayed?);
+        let expires_at = replayed
+            .entries
+            .iter()
+            .filter_map(crate::official_calendar::import::expires)
+            .min();
+        let ledger = Arc::new(replayed);
         let id = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         *guard = Some(Cached {
             id,
             files,
-            expires_at: ledger.entries.iter().filter_map(crate::official_calendar::import::expires).min(),
+            expires_at,
             ledger: Arc::clone(&ledger),
+            readiness: readiness.clone(),
         });
-        return Ok((ledger, id));
+        return Ok((ledger, id, readiness));
     }
     unreachable!("bounded replay either publishes or returns an error")
 }

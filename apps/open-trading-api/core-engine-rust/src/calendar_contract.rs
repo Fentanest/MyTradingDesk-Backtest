@@ -471,16 +471,22 @@ pub fn load_cutover(root: &Path) -> Result<NxtCutover> {
     Ok(c)
 }
 pub fn readiness() -> Value {
+    let root = std::env::var("DATA_ROOT").unwrap_or_else(|_| "/app/data".into());
+    readiness_for(&root)
+}
+
+pub(crate) fn readiness_for(root: &str) -> Value {
     match Contract::load() {
         Ok(c) => {
-            let root = std::env::var("DATA_ROOT").unwrap_or_else(|_| "/app/data".into());
-            let nxt = match load_cutover(Path::new(&root)) {
+            let nxt = match load_cutover(Path::new(root)) {
                 Ok(cutover) => serde_json::json!({"status":"ready","watermark":cutover.watermark}),
                 Err(_) => {
                     serde_json::json!({"status":"unavailable","reason":"nxt_calendar_unready"})
                 }
             };
-            serde_json::json!({"status":"healthy","reader_revision":revision(),"market_ledger_read_versions":MARKET_LEDGER_READ_VERSIONS,"market_ledger_write_version":MARKET_LEDGER_WRITE_VERSION,"provider_cache_read_versions":PROVIDER_CACHE_READ_VERSIONS,"provider_cache_write_version":PROVIDER_CACHE_WRITE_VERSION,"candle_slot_contract_sha256":c.sha256,"boundary_proof_write_sha256":c.boundary_proof_write_sha256,"boundary_proof_read_sha256":c.boundary_proof_read_sha256,"nxt_calendar":nxt,"official_schema_sha256":fs::read(contract_dir().join("official-calendar-v1.schema.json")).map(|b|hash(&b)).unwrap_or_default(),"schedule_contract_sha256":fs::read(contract_dir().join("domestic-session-contract.json")).map(|b|hash(&b)).unwrap_or_default(),"official_calendar":crate::official_calendar::readiness(Path::new(&root)),"live_nxt_calendar":crate::candle_expectations::project_live_calendar(&root,"kr","nxt",&chrono::Utc::now().with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string())})
+            let official = crate::data_integrity_ledger::replay_cache::readiness(root)
+                .unwrap_or_else(|_| crate::official_calendar::readiness_from_ledger(Path::new(root), None, chrono::Utc::now()));
+            serde_json::json!({"status":"healthy","reader_revision":revision(),"market_ledger_read_versions":MARKET_LEDGER_READ_VERSIONS,"market_ledger_write_version":MARKET_LEDGER_WRITE_VERSION,"provider_cache_read_versions":PROVIDER_CACHE_READ_VERSIONS,"provider_cache_write_version":PROVIDER_CACHE_WRITE_VERSION,"candle_slot_contract_sha256":c.sha256,"boundary_proof_write_sha256":c.boundary_proof_write_sha256,"boundary_proof_read_sha256":c.boundary_proof_read_sha256,"nxt_calendar":nxt,"official_schema_sha256":fs::read(contract_dir().join("official-calendar-v1.schema.json")).map(|b|hash(&b)).unwrap_or_default(),"schedule_contract_sha256":fs::read(contract_dir().join("domestic-session-contract.json")).map(|b|hash(&b)).unwrap_or_default(),"official_calendar":official,"live_nxt_calendar":crate::candle_expectations::project_live_calendar(root,"kr","nxt",&chrono::Utc::now().with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string())})
         }
         Err(e) => serde_json::json!({"status":"unavailable","reason":e.to_string()}),
     }
@@ -622,5 +628,46 @@ mod tests {
     #[test]
     fn absent_cutover_is_unavailable() {
         assert!(load_cutover(Path::new("/tmp/n1-no-such-root")).is_err());
+    }
+    #[test]
+    fn readiness_uses_the_cached_generation_instead_of_replaying_each_probe() {
+        let temp = crate::test_temp::TestTempDir::new("b52-readiness");
+        let root = temp.to_path_buf();
+        fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
+        let mut entries = Vec::new();
+        let start = chrono::NaiveDate::from_ymd_opt(1985, 1, 1).unwrap();
+        for offset in 0..40000 {
+            let day = (start + chrono::Duration::days(offset))
+                .format("%Y%m%d")
+                .to_string();
+            entries.push(serde_json::from_value(serde_json::json!({
+                "market":"us","venue":"regular","date":day,"state":"confirmed_open",
+                "source":"b52","proof":{"proof_id":format!("legacy-{day}"),"kind":"legacy",
+                    "provider_record_refs":[],"raw_response_refs":[],"request_hashes":[],
+                    "response_hashes":[],"end_proofs":[],"source_refs":[],"source_row_hashes":[]}}))
+                .unwrap());
+        }
+        let ledger = crate::data_integrity_ledger::MarketCalendarLedger {
+            schema_version: 3,
+            writer_revision: "b52".into(),
+            generated_at: "b52".into(),
+            entries,
+        };
+        fs::write(
+            root.join("shared/market-calendar/market-ledger.json"),
+            serde_json::to_vec(&ledger).unwrap(),
+        )
+        .unwrap();
+        let root = temp.as_str();
+        let first = serde_json::to_vec(&readiness_for(root)).unwrap();
+        let before = crate::official_calendar::readiness_computations();
+        let second = serde_json::to_vec(&readiness_for(root)).unwrap();
+        assert_eq!(
+            before,
+            crate::official_calendar::readiness_computations(),
+            "readiness recomputed the calendar on every probe"
+        );
+        assert_eq!(first, second);
+        assert!(first.len() < 32 * 1024, "readiness body {} bytes", first.len());
     }
 }

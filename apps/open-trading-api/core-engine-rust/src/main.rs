@@ -648,6 +648,12 @@ async fn engine_main() -> i32 {
     if root_admitted {
         tokio::task::spawn_blocking(move || data_integrity_ledger::bootstrap(state));
     }
+    // Establish the validated calendar generation in the background so the
+    // first readiness probe reads metadata instead of replaying history.
+    let readiness_root = data_root.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = data_integrity_ledger::replay_cache::readiness(&readiness_root);
+    });
     let mut http_started = None;
     let outcome = serve_until_shutdown(listener, app, async {
         http_started = Some(stopping.await.expect("termination signal task"));

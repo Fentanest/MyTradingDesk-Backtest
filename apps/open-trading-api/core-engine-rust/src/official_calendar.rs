@@ -4,7 +4,9 @@ pub mod import;
 
 use crate::{
     calendar_contract::{self, hash, Contract, Window},
-    data_integrity_ledger::{self as ledger, CalendarProof, CalendarState, MarketCalendarEntry},
+    data_integrity_ledger::{
+        self as ledger, CalendarProof, CalendarState, MarketCalendarEntry, MarketCalendarLedger,
+    },
 };
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
@@ -15,6 +17,15 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+
+#[cfg(test)]
+pub(crate) static READINESS_COMPUTATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn readiness_computations() -> usize {
+    READINESS_COMPUTATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub fn canonical(v: &Value) -> Vec<u8> {
     let mut b = serde_json::to_vec(v).expect("JSON value");
@@ -1323,29 +1334,43 @@ pub fn krx_after_close(e: &MarketCalendarEntry) -> Result<Option<i64>> {
         .map(|w| calendar_contract::clock_seconds(text(&w["end"])))
         .transpose()
 }
+#[allow(dead_code)] // exercised by official_calendar import tests; production reads the cached generation
 pub fn readiness(root: &Path) -> Value {
-    let loaded = ledger::load_market_calendar(root.to_str().unwrap_or(""));
+    let loaded = ledger::cached_market_calendar(root.to_str().unwrap_or(""));
+    readiness_from_ledger(root, loaded.as_deref().ok(), Utc::now())
+}
+
+/// Readiness metadata derived from an already replayed generation. The caller
+/// must not pass a freshly replayed ledger on every health probe; the replay
+/// cache computes this once per generation and readiness only reads it back.
+pub(crate) fn readiness_from_ledger(
+    root: &Path,
+    loaded: Option<&MarketCalendarLedger>,
+    now: DateTime<Utc>,
+) -> Value {
+    #[cfg(test)]
+    READINESS_COMPUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let enrich = |mut value: Value| {
-        value["publication_status"] = json!(if loaded.is_ok() { "published" } else { "unpublished" });
+        value["publication_status"] = json!(if loaded.is_some() { "published" } else { "unpublished" });
         value.as_object_mut().unwrap().extend(
-            import::producer::diagnostics(root, Utc::now()).as_object().unwrap().clone());
+            import::producer::diagnostics(root, now).as_object().unwrap().clone());
         value
     };
-    if let Ok(l) = &loaded {
-        let rows: Vec<_> = l.entries.iter().collect();
-        if rows.iter().any(|e| import::tagged(e)) {
+    if let Some(l) = loaded {
+        if l.entries.iter().any(import::tagged) {
             let valid = |e: &MarketCalendarEntry| if tagged(e) { admitted(e) } else { e.state.is_confirmed() && !e.proof.proof_id.is_empty() };
-            return enrich(json!({"status":if rows.iter().all(|e|valid(e)) {"ready"}else{"degraded"},
-                "reader":"market-calendar-import-v1","rows":rows.len(),
-                "legacy_rows":rows.iter().filter(|e| !import::tagged(e)).count(),
-                "unverified":rows.iter().filter(|e|!valid(e)).count(),
-                "warnings":rows.iter().filter(|e|import::health(e,Utc::now())["stale"]==true).count()}));
+            return enrich(json!({"status":if l.entries.iter().all(valid) {"ready"}else{"degraded"},
+                "reader":"market-calendar-import-v1","rows":l.entries.len(),
+                "legacy_rows":l.entries.iter().filter(|e| !import::tagged(e)).count(),
+                "unverified":l.entries.iter().filter(|e|!valid(e)).count(),
+                "warnings":l.entries.iter().filter(|e|import::health(e,now)["stale"]==true).count()}));
         }
     }
     let b = binding(root);
+    let today = now.with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string();
     enrich(match OfficialCalendar::load(root) {
         Ok(c) => {
-            json!({"status":if b.as_ref().is_ok_and(|b|b["producer_revision"]==c.doc["producer_revision"]) {"ready"}else{"binding_required"},"generation_sha256":c.doc["generation_sha256"],"coverage":coverage(&c.entries.values().cloned().collect::<Vec<_>>()).unwrap_or(json!({})),"review_pending":c.doc["review_pending"],"krx":c.decision("krx",&Utc::now().with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string(),Utc::now()),"nxt":c.decision("nxt",&Utc::now().with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string(),Utc::now())})
+            json!({"status":if b.as_ref().is_ok_and(|b|b["producer_revision"]==c.doc["producer_revision"]) {"ready"}else{"binding_required"},"generation_sha256":c.doc["generation_sha256"],"coverage":coverage(&c.entries.values().cloned().collect::<Vec<_>>()).unwrap_or(json!({})),"review_pending":c.doc["review_pending"],"krx":c.decision("krx",&today,now),"nxt":c.decision("nxt",&today,now)})
         }
         Err(e) => json!({"status":"input_unavailable","reason":e.to_string()}),
     })
