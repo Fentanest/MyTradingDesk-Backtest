@@ -6,11 +6,8 @@ use std::{fs, time::Instant};
 #[test]
 #[ignore = "run explicitly for CALPERF-RS evidence"]
 fn synthetic_nine_megabyte_calendar() {
-    let root = std::env::temp_dir().join(format!(
-        "mtd-calperf-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
+    let root_dir = crate::test_temp::TestTempDir::new("mtd-calperf");
+    let root = root_dir.to_path_buf();
     let ledger_path = root.join("shared/market-calendar/market-ledger.json");
     fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
     // Reuse only reviewed offline CAL-0f proof bytes, never a production file.

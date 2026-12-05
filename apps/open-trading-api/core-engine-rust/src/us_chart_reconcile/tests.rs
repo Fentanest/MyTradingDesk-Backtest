@@ -9,7 +9,8 @@ use axum::extract::{Path as AxumPath, Query as AxumQuery, State as AxumState};
 #[tokio::test]
 async fn unit2_uc3_accounts_numeric_rows_before_parse_errors_and_empty_guards() {
     for all_bad in [false,true] {
-        let root=root("unit2-badrow");let _owner=crate::series_ledger_store::test_owner(&root);
+        let root_dir = root("unit2-badrow");
+        let root = root_dir.as_str().to_owned();let _owner=crate::series_ledger_store::test_owner(&root);
         crate::provider_bad_rows::tests::initialize(&root);
         let rows=vec![candle_m("20260902","1000",100.),candle_m("20260902","1001",100.),candle_m("20260902","1002",100.)];
         let mut payload=g3203_payload(&rows);
@@ -108,14 +109,47 @@ fn trading_days(calendar: &TradingCalendar, settled: NaiveDate, n: usize) -> Vec
     out
 }
 
-fn root(tag: &str) -> String {
-    let path = std::env::temp_dir().join(format!(
-        "uc3-{tag}-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    path.to_string_lossy().into_owned()
+fn root(tag: &str) -> crate::test_temp::TestTempDir {
+    crate::test_temp::TestTempDir::new(&format!("uc3-{tag}"))
+}
+
+const PAUSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+async fn wait_for_pause<T>(reached: &tokio::sync::Notify, task: &mut tokio::task::JoinHandle<T>) {
+    tokio::select! {
+        _ = reached.notified() => {}
+        result = &mut *task => match result {
+            Ok(_) => panic!("task finished before reaching the pause hook"),
+            Err(error) => panic!("task failed before reaching the pause hook: {error}"),
+        },
+        _ = tokio::time::sleep(PAUSE_TIMEOUT) => {
+            task.abort();
+            panic!("task did not reach the pause hook within {PAUSE_TIMEOUT:?}");
+        }
+    }
+}
+
+async fn join_after_pause<T>(mut task: tokio::task::JoinHandle<T>) -> T {
+    match tokio::time::timeout(PAUSE_TIMEOUT, &mut task).await {
+        Ok(result) => result.expect("task failed after releasing the pause hook"),
+        Err(_) => {
+            task.abort();
+            panic!("task did not finish within {PAUSE_TIMEOUT:?} after releasing the pause hook");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "task finished before reaching the pause hook")]
+async fn wait_for_pause_fails_on_early_task_exit() {
+    let reached = tokio::sync::Notify::new();
+    let mut task = tokio::spawn(async {});
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        wait_for_pause(&reached, &mut task),
+    )
+    .await
+    .expect("task exit must be detected before the pause timeout");
 }
 
 /// C3: 차트 대조 재수집도 수집 대상만 받는다 — 시험 종목을 매니페스트·대상(전체)에 둔다.
@@ -660,7 +694,8 @@ fn uc3_intent_registry_suppresses_duplicates_merges_and_cools_down() {
 /// 실제 재조회(라우트)가 API 값과 일치한다. 저장본 전용 행은 지워지지 않고 미해결로 남는다.
 #[tokio::test]
 async fn uc3_daily_recollection_repairs_through_ledger_proof_cache_and_route() {
-    let root = root("daily-repair");
+    let root_dir = root("daily-repair");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let now = chrono::Utc::now().timestamp();
@@ -847,7 +882,8 @@ async fn uc3_daily_recollection_repairs_through_ledger_proof_cache_and_route() {
 /// 받지 않는다.
 #[tokio::test]
 async fn uc3_recollection_failure_is_journaled_and_cools_down() {
-    let root = root("daily-fail");
+    let root_dir = root("daily-fail");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let settled = calendar
@@ -914,7 +950,8 @@ async fn uc3_recollection_failure_is_journaled_and_cools_down() {
 /// 관측은 억제된다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uc3_dispatch_does_not_block_and_suppresses_in_flight_duplicates() {
-    let root = root("dispatch");
+    let root_dir = root("dispatch");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let settled = calendar
@@ -1027,7 +1064,8 @@ async fn uc3_dispatch_does_not_block_and_suppresses_in_flight_duplicates() {
 /// 추가 공급자 호출은 없고, 뒤처진 저장본은 구멍 없는 창으로 재수집된다.
 #[tokio::test]
 async fn uc3_early_return_store_paths_reach_reconciliation() {
-    let root = root("early");
+    let root_dir = root("early");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     crate::collection_targets::test_admit(&root, &[], &["UCSTALE", "UCSHALLOW", "UCMINUTE"]);
     let calendar = TradingCalendar::load(&root);
@@ -1174,7 +1212,8 @@ async fn uc3_early_return_store_paths_reach_reconciliation() {
 /// 분봉 재수집: 거래일 창(전날 밤 주간거래 포함)만 쓰고 현재 거래일 봉은 쓰지 않는다.
 #[tokio::test]
 async fn uc3_minute_recollection_writes_trading_date_window_only() {
-    let root = root("minute");
+    let root_dir = root("minute");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let now = chrono::Utc::now().timestamp();
@@ -1272,8 +1311,15 @@ async fn repair_fixture(
     symbol: &str,
     fail_first: usize,
     provider_days: Option<Vec<(String, f64)>>,
-) -> (String, Arc<EngineState>, Mock, Vec<String>) {
-    let root = root(tag);
+) -> (
+    crate::test_temp::TestTempDir,
+    String,
+    Arc<EngineState>,
+    Mock,
+    Vec<String>,
+) {
+    let root_dir = root(tag);
+    let root = root_dir.as_str().to_owned();
     let owner = crate::series_ledger_store::test_owner(&root);
     std::mem::forget(owner);
     let calendar = TradingCalendar::load(&root);
@@ -1309,7 +1355,7 @@ async fn repair_fixture(
     });
     let mock = mock(responder, None).await;
     let state = engine(&root, Some(&mock.base));
-    (root, state, mock, days)
+    (root_dir, root, state, mock, days)
 }
 
 fn daily_api(days: &[String], close_last: f64) -> ApiRows {
@@ -1329,7 +1375,8 @@ fn at(mut obs: Observation, now: i64) -> Observation {
 /// F01: 실패 뒤 CSV·API 가 그대로여도 재시도 대기가 끝나면 같은 관측이 다시 제출된다.
 #[tokio::test]
 async fn uc3_failed_recollection_is_retried_after_cooldown_with_same_input() {
-    let (root, state, mock, days) = repair_fixture("retry-same", "UCRETRY", 1, None).await;
+    let (_root_dir, root, state, mock, days) =
+        repair_fixture("retry-same", "UCRETRY", 1, None).await;
     let t0 = chrono::Utc::now().timestamp();
     let first = observe_now(
         state.clone(),
@@ -1376,13 +1423,13 @@ async fn uc3_failed_recollection_is_retried_after_cooldown_with_same_input() {
         vec!["failed", "succeeded"]
     );
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// F01: 재시도 대기 중에 들어온 새 관측은 journal 에 남고, 기한 뒤 같은 관측이 제출된다.
 #[tokio::test]
 async fn uc3_observation_suppressed_during_cooldown_is_retried_after_expiry() {
-    let (root, state, mock, days) = repair_fixture("retry-cooling", "UCCOOL", 1, None).await;
+    let (_root_dir, root, state, mock, days) =
+        repair_fixture("retry-cooling", "UCCOOL", 1, None).await;
     let t0 = chrono::Utc::now().timestamp();
     let first = observe_now(
         state.clone(),
@@ -1415,13 +1462,13 @@ async fn uc3_observation_suppressed_during_cooldown_is_retried_after_expiry() {
     assert_eq!(after.recollections.len(), 1);
     assert_eq!(mock.seen.lock().unwrap().len(), 2);
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// F02: 최초 API 전용 좌표가 재수집 응답에서 빠지면 성공이 아니라 미해결이다.
 #[tokio::test]
 async fn uc3_obligation_missing_from_recollection_response_is_unresolved() {
-    let root = root("obligation-missing");
+    let root_dir = root("obligation-missing");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let settled = calendar
@@ -1480,7 +1527,8 @@ async fn uc3_obligation_missing_from_recollection_response_is_unresolved() {
 /// F02: 병합 뒤 proven 재조회가 실패하면 성공으로 기록하지 않는다.
 #[tokio::test]
 async fn uc3_reader_failure_after_merge_is_not_success() {
-    let (root, state, mock, days) = repair_fixture("reader-fail", "UCREAD", 0, None).await;
+    let (_root_dir, root, state, mock, days) =
+        repair_fixture("reader-fail", "UCREAD", 0, None).await;
     test_hooks::force_reader_error(&root, true);
     let report = observe_now(
         state.clone(),
@@ -1498,7 +1546,6 @@ async fn uc3_reader_failure_after_merge_is_not_success() {
         .iter()
         .any(|u| u.trading_date == days[5] && u.reason == "reader_error"));
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 // --- 수리 2 (Astra UC3R2-F01/F02/F03) ----------------------------------------------
@@ -1508,12 +1555,14 @@ async fn weekly_fixture(
     tag: &str,
     symbol: &str,
 ) -> (
+    crate::test_temp::TestTempDir,
     String,
     Arc<EngineState>,
     Mock,
     Arc<Mutex<Vec<(String, f64)>>>,
 ) {
-    let root = root(tag);
+    let root_dir = root(tag);
+    let root = root_dir.as_str().to_owned();
     std::mem::forget(crate::series_ledger_store::test_owner(&root));
     seed(
         &root,
@@ -1532,7 +1581,7 @@ async fn weekly_fixture(
     };
     let mock = mock(responder, None).await;
     let state = engine(&root, Some(&mock.base));
-    (root, state, mock, provider)
+    (root_dir, root, state, mock, provider)
 }
 
 fn weekly_api(rows: &[(&str, f64)]) -> ApiRows {
@@ -1551,7 +1600,8 @@ fn recollections(root: &str) -> Vec<Value> {
 /// 값이 원장·proof·캐시를 거친 교정값인지 본다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uc3_late_pre_correction_query_is_not_published_after_correction() {
-    let root = root("late-publish");
+    let root_dir = root("late-publish");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let settled = calendar
@@ -1608,8 +1658,8 @@ async fn uc3_late_pre_correction_query_is_not_published_after_correction() {
     };
     // 조회 A: 교정 전 저장본을 읽고 캐시 게시 직전에 멈춘다.
     let pause = test_hooks::arm_publish_pause(&root);
-    let late = tokio::spawn(route(state.clone()));
-    pause.0.notified().await;
+    let mut late = tokio::spawn(route(state.clone()));
+    wait_for_pause(&pause.0, &mut late).await;
     // 그 사이 background 교정이 끝난다(병합 + 캐시 무효화).
     let report = observe_now(
         state.clone(),
@@ -1627,7 +1677,7 @@ async fn uc3_late_pre_correction_query_is_not_published_after_correction() {
     assert_eq!(report.recollections[0].outcome, "succeeded", "{report:#?}");
     // 조회 A 를 풀어 준다 — A 자신의 응답은 교정 전 값일 수 있다.
     pause.1.add_permits(1);
-    let late_body = late.await.unwrap();
+    let late_body = join_after_pause(late).await;
     assert_eq!(close_on(&late_body, &wrong), Some(105.0));
     // 다음 조회는 교정값이어야 한다(A 가 교정 전 값을 fresh 로 게시하지 않았다).
     let after = route(state.clone()).await;
@@ -1696,7 +1746,8 @@ fn uc3_followup_window_respects_trading_day_cap() {
 /// 요청·저장 범위는 상한 안에 머물고, 상한 밖 좌표는 저장본 그대로·명시적 미해결로 남는다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uc3_daily_followup_stays_inside_cap_and_keeps_beyond_cap_unresolved() {
-    let root = root("cap-daily");
+    let root_dir = root("cap-daily");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
     let settled = calendar
@@ -1910,7 +1961,7 @@ fn uc3_weekend_state_merge_respects_floor_and_revision() {
 #[tokio::test]
 async fn uc3_wmy_difference_is_recollected_on_weekday_without_window() {
     let symbol = "UCW7A";
-    let (root, state, mock, provider) = weekly_fixture("w7-basic", symbol).await;
+    let (_root_dir, root, state, mock, provider) = weekly_fixture("w7-basic", symbol).await;
     let report = observe_now(
         state.clone(),
         wobs(
@@ -1977,7 +2028,6 @@ async fn uc3_wmy_difference_is_recollected_on_weekday_without_window() {
     assert_eq!(run["report"]["outcome"], "succeeded");
     assert!(run["report"]["execution_window"].is_null());
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 같은 종목·주기의 새 관측은 활성 항목 하나에 병합된다(항목이 늘지 않음). 같은 관측은
@@ -1985,7 +2035,7 @@ async fn uc3_wmy_difference_is_recollected_on_weekday_without_window() {
 #[tokio::test]
 async fn uc3_wmy_single_active_item_merges_observations() {
     let symbol = "UCW7B";
-    let (root, state, mock, _provider) = weekly_fixture("w7-merge", symbol).await;
+    let (_root_dir, root, state, mock, _provider) = weekly_fixture("w7-merge", symbol).await;
     let first = observe_now(
         state.clone(),
         wobs(
@@ -2040,7 +2090,6 @@ async fn uc3_wmy_single_active_item_merges_observations() {
     );
     assert_eq!(witem(&root, symbol).1.revision, 2);
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 실행 중 합류: 재수집이 끝나고 판정 전에 들어온 새 의무는 같은 항목에 남고, 판정은 그
@@ -2048,7 +2097,7 @@ async fn uc3_wmy_single_active_item_merges_observations() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uc3_wmy_merge_during_run_requeues_same_item() {
     let symbol = "UCW7C";
-    let (root, state, mock, provider) = weekly_fixture("w7-running", symbol).await;
+    let (_root_dir, root, state, mock, provider) = weekly_fixture("w7-running", symbol).await;
     observe_now(
         state.clone(),
         wobs(
@@ -2071,11 +2120,11 @@ async fn uc3_wmy_merge_during_run_requeues_same_item() {
         ],
     );
     let pause = test_hooks::arm_finalize_pause(&root);
-    let tick = {
+    let mut tick = {
         let state = state.clone();
         tokio::spawn(async move { weekend_tick(&state, &wkey(symbol), fri()).await })
     };
-    pause.0.notified().await;
+    wait_for_pause(&pause.0, &mut tick).await;
     // 실행이 끝났지만 판정 전 — 09-18 차이가 합류한다.
     let joined = observe_now(
         state.clone(),
@@ -2092,7 +2141,7 @@ async fn uc3_wmy_merge_during_run_requeues_same_item() {
     .await;
     assert_eq!(joined.submit, Some(Submit::MergedFollowup), "{joined:#?}");
     pause.1.add_permits(1);
-    assert_eq!(tick.await.unwrap(), WeekendTick::Next);
+    assert_eq!(join_after_pause(tick).await, WeekendTick::Next);
     let (item, st) = witem(&root, symbol);
     assert_eq!(item.state, QS::Queued, "same item re-queued");
     assert_eq!(item.attempts, 0);
@@ -2119,7 +2168,6 @@ async fn uc3_wmy_merge_during_run_requeues_same_item() {
     assert_eq!((close("20260911"), close("20260918")), (101.0, 103.0));
     assert_eq!(mock.seen.lock().unwrap().len(), 2);
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 동시 합류: 한 관측이 큐 병합 직전에 멈춘 사이 다른 관측이 병합해도(순서 결정적 재현)
@@ -2127,7 +2175,7 @@ async fn uc3_wmy_merge_during_run_requeues_same_item() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uc3_wmy_concurrent_observations_merge_atomically() {
     let symbol = "UCW7D";
-    let (root, state, mock, _provider) = weekly_fixture("w7-race", symbol).await;
+    let (_root_dir, root, state, mock, _provider) = weekly_fixture("w7-race", symbol).await;
     observe_now(
         state.clone(),
         wobs(
@@ -2142,7 +2190,7 @@ async fn uc3_wmy_concurrent_observations_merge_atomically() {
     )
     .await;
     let pause = test_hooks::arm_upsert_pause(&root);
-    let slow = {
+    let mut slow = {
         let state = state.clone();
         tokio::spawn(async move {
             observe_now(
@@ -2160,7 +2208,7 @@ async fn uc3_wmy_concurrent_observations_merge_atomically() {
             .await
         })
     };
-    pause.0.notified().await;
+    wait_for_pause(&pause.0, &mut slow).await;
     let fast = observe_now(
         state.clone(),
         wobs(
@@ -2176,7 +2224,7 @@ async fn uc3_wmy_concurrent_observations_merge_atomically() {
     .await;
     assert_eq!(fast.submit, Some(Submit::MergedFollowup));
     pause.1.add_permits(1);
-    let slow = slow.await.unwrap();
+    let slow = join_after_pause(slow).await;
     assert_eq!(slow.submit, Some(Submit::MergedFollowup), "{slow:#?}");
     let (_, st) = witem(&root, symbol);
     assert_eq!(
@@ -2191,7 +2239,6 @@ async fn uc3_wmy_concurrent_observations_merge_atomically() {
         vec!["20260904", "20260911", "20260918"]
     );
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 재기동: 활성 항목 하나만 보고 이어 간다. 여러 번 재기동해도 항목이 늘지 않으며, 보존된
@@ -2199,7 +2246,7 @@ async fn uc3_wmy_concurrent_observations_merge_atomically() {
 #[tokio::test]
 async fn uc3_wmy_restart_resumes_single_active_item() {
     let symbol = "UCW7E";
-    let (root, state, mock, provider) = weekly_fixture("w7-restart", symbol).await;
+    let (_root_dir, root, state, mock, provider) = weekly_fixture("w7-restart", symbol).await;
     observe_now(
         state.clone(),
         wobs(
@@ -2252,7 +2299,6 @@ async fn uc3_wmy_restart_resumes_single_active_item() {
     let close = |f: &str| rows.iter().find(|b| b.trading_date == f).unwrap().close;
     assert_eq!((close("20260904"), close("20260911")), (102.0, 101.0));
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 fn legacy_item(root: &str, symbol: &str, bucket: &str, snapshot: &str, now: i64) {
@@ -2278,7 +2324,8 @@ fn legacy_key(symbol: &str, bucket: &str) -> crate::weekend_period_queue::Period
 /// 항목은 격리된다.
 #[tokio::test]
 async fn uc3_wmy_legacy_generation_items_are_migrated() {
-    let root = root("w7-legacy");
+    let root_dir = root("w7-legacy");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let state = engine(&root, Some("http://127.0.0.1:1"));
     let symbol = "UCW7F";
@@ -2348,7 +2395,7 @@ async fn uc3_wmy_legacy_generation_items_are_migrated() {
 #[tokio::test]
 async fn uc3_wmy_updater_items_coexist() {
     let symbol = "UCW7G";
-    let (root, state, mock, provider) = weekly_fixture("w7-updater", symbol).await;
+    let (_root_dir, root, state, mock, provider) = weekly_fixture("w7-updater", symbol).await;
     let updater_key = crate::weekend_period_queue::PeriodQueueKey {
         market: "us".into(),
         venue: "NAS".into(),
@@ -2422,7 +2469,6 @@ async fn uc3_wmy_updater_items_coexist() {
     assert!(!mock.seen.lock().unwrap().is_empty());
     assert_eq!(state_of(&root, symbol), QS::Completed);
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 시도 소진: 매 창 미해결이면 3번째에 격리하고 남은 의무를 명시적 미해결로 남긴다. 새
@@ -2430,7 +2476,7 @@ async fn uc3_wmy_updater_items_coexist() {
 #[tokio::test]
 async fn uc3_wmy_exhausted_attempts_isolate_and_new_observation_reopens() {
     let symbol = "UCW7H";
-    let (root, state, mock, provider) = weekly_fixture("w7-exhaust", symbol).await;
+    let (_root_dir, root, state, mock, provider) = weekly_fixture("w7-exhaust", symbol).await;
     observe_now(
         state.clone(),
         wobs(
@@ -2446,16 +2492,18 @@ async fn uc3_wmy_exhausted_attempts_isolate_and_new_observation_reopens() {
     .await;
     set_provider(&provider, &[("20260918", 100.0)]); // 09-11 을 계속 빼먹는다
     let mut now = fri();
-    let mut ticks = 0;
-    loop {
-        ticks += 1;
-        assert!(ticks < 20, "driver must terminate");
-        match weekend_tick(&state, &wkey(symbol), now).await {
-            WeekendTick::Done => break,
-            WeekendTick::Next => now += 1,
-            WeekendTick::Wait(at) => now = at + 60,
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        for _ in 0..20 {
+            match weekend_tick(&state, &wkey(symbol), now).await {
+                WeekendTick::Done => return,
+                WeekendTick::Next => now += 1,
+                WeekendTick::Wait(at) => now = at + 60,
+            }
         }
-    }
+        panic!("weekend driver did not finish within 20 ticks");
+    })
+    .await
+    .expect("weekend driver did not finish within 30 seconds");
     let runs = recollections(&root);
     assert_eq!(runs.len(), 3, "{runs:#?}");
     assert!(runs.iter().all(|r| r["report"]["outcome"] == "unresolved"));
@@ -2484,14 +2532,13 @@ async fn uc3_wmy_exhausted_attempts_isolate_and_new_observation_reopens() {
     let (item, _) = witem(&root, symbol);
     assert_eq!((item.state, item.attempts), (QS::Queued, 0));
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 완료된 항목이 같은 날짜 창의 새 교정을 막지 않는다(같은 항목을 다시 연다).
 #[tokio::test]
 async fn uc3_wmy_completed_item_reopens_for_same_window_correction() {
     let symbol = "UCW7I";
-    let (root, state, mock, provider) = weekly_fixture("w7-reopen", symbol).await;
+    let (_root_dir, root, state, mock, provider) = weekly_fixture("w7-reopen", symbol).await;
     let friday = us_session::local_yyyymmdd_hhmmss_to_epoch("20260925", "203000");
     observe_now(
         state.clone(),
@@ -2555,14 +2602,13 @@ async fn uc3_wmy_completed_item_reopens_for_same_window_correction() {
         102.0
     );
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 수요일 관측(to=20260922)을 금요일 창에서 실행해도 edate 에서 잘린 부분 주봉은 저장하지 않는다.
 #[tokio::test]
 async fn uc3_weekend_partial_bucket_cut_at_request_end_is_not_stored() {
     let symbol = "UCW7J";
-    let (root, state, mock, provider) = weekly_fixture("w7-partial", symbol).await;
+    let (_root_dir, root, state, mock, provider) = weekly_fixture("w7-partial", symbol).await;
     observe_now(
         state.clone(),
         wobs(
@@ -2598,14 +2644,13 @@ async fn uc3_weekend_partial_bucket_cut_at_request_end_is_not_stored() {
     let rows = read_store_window(&root, "W", symbol, "20260904", "20260925").unwrap();
     assert!(rows.iter().all(|b| b.trading_date.as_str() <= "20260918"));
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 포기(LS 없음 등): 구동기 없는 Queued 항목을 남기지 않고 격리하며 남은 의무를 명시한다.
 #[tokio::test]
 async fn uc3_weekend_give_up_isolates_own_item() {
     let symbol = "UCW7K";
-    let (root, state, mock, _provider) = weekly_fixture("w7-give", symbol).await;
+    let (_root_dir, root, state, mock, _provider) = weekly_fixture("w7-give", symbol).await;
     observe_now(
         state.clone(),
         wobs(
@@ -2636,14 +2681,14 @@ async fn uc3_weekend_give_up_isolates_own_item() {
             .is_empty()
     );
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 상한: 하한 밖 차이는 의무가 되지 않고, 이후 병합도 창을 하한 아래로 넓히지 않는다.
 #[tokio::test]
 async fn uc3_weekly_item_stays_inside_cap() {
     let symbol = "UCW7L";
-    let root = root("w7-cap");
+    let root_dir = root("w7-cap");
+    let root = root_dir.as_str().to_owned();
     std::mem::forget(crate::series_ledger_store::test_owner(&root));
     let calendar = TradingCalendar::load(&root);
     let settled = calendar.latest_settled(wed()).unwrap();
@@ -2761,7 +2806,7 @@ fn uc3_registry_same_coordinate_new_fingerprint_is_not_a_duplicate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uc3_wmy_newer_value_for_same_coordinate_during_run_requeues() {
     let symbol = "UCW8A";
-    let (root, state, mock, provider) = weekly_fixture("w8-fp", symbol).await;
+    let (_root_dir, root, state, mock, provider) = weekly_fixture("w8-fp", symbol).await;
     observe_now(
         state.clone(),
         wobs(
@@ -2784,11 +2829,11 @@ async fn uc3_wmy_newer_value_for_same_coordinate_during_run_requeues() {
         ],
     );
     let pause = test_hooks::arm_finalize_pause(&root);
-    let tick = {
+    let mut tick = {
         let state = state.clone();
         tokio::spawn(async move { weekend_tick(&state, &wkey(symbol), fri()).await })
     };
-    pause.0.notified().await;
+    wait_for_pause(&pause.0, &mut tick).await;
     // 판정 직전 — 같은 좌표(09-11)의 새 값 102.
     let newer = observe_now(
         state.clone(),
@@ -2805,7 +2850,7 @@ async fn uc3_wmy_newer_value_for_same_coordinate_during_run_requeues() {
     .await;
     assert_eq!(newer.submit, Some(Submit::MergedFollowup), "{newer:#?}");
     pause.1.add_permits(1);
-    assert_eq!(tick.await.unwrap(), WeekendTick::Next);
+    assert_eq!(join_after_pause(tick).await, WeekendTick::Next);
     let (item, st) = witem(&root, symbol);
     assert_eq!(
         item.state,
@@ -2843,5 +2888,4 @@ async fn uc3_wmy_newer_value_for_same_coordinate_during_run_requeues() {
         102.0
     );
     mock.server.abort();
-    let _ = std::fs::remove_dir_all(&root);
 }

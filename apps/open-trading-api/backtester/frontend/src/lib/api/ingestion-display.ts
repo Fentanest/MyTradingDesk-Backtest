@@ -36,8 +36,15 @@ export function attemptsText(attempts: unknown, owner?: unknown): string {
 export function bucketLabel(value: unknown): string {
   return typeof value === "string" ? value.replace(/^(D|W|M|Y):/, "") : "구간 미확인";
 }
+const usIndexNames = new Map([
+  ["SPI@SPX", "S&P 500"],
+  ["NAS@IXIC", "NASDAQ Composite"],
+  ["DJI@DJI", "Dow Jones Industrial Average"],
+]);
+
 export function indexName(asset: unknown, code: string): string {
   if (!String(asset).includes("index")) return "";
+  if (asset === "index_us") return usIndexNames.get(code) ?? "지수명 미확인";
   return ({ "001": "코스피 지수", "0001": "코스피 지수", "301": "코스닥 지수", "1001": "코스닥 지수", "101": "코스피200 지수", "2001": "코스피200 지수" } as Record<string,string>)[code] ?? "지수명 미확인";
 }
 

@@ -130,7 +130,8 @@ func badRowRead(d *Deps, kind string) fiber.Handler {
 			}
 			values.Add(key, string(v))
 		})
-		if !valid {
+		if !valid || (values.Get("market") == "kr" && values.Has("period") &&
+			!oneOf(values.Get("period"), "D", "W", "M", "Y", "1m")) {
 			return c.SendStatus(fiber.StatusBadRequest)
 		}
 		if q := values.Encode(); q != "" {
@@ -148,7 +149,7 @@ func validBadRowFilter(key, value string) bool {
 	case "status":
 		return oneOf(value, "detected_unhandled", "approved_excluded", "resolved_by_provider")
 	case "period":
-		return oneOf(value, "D", "W", "M", "Y", "1m")
+		return oneOf(value, "D", "W", "M", "Y", "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m")
 	case "date_from", "date_to":
 		_, err := time.Parse("2006-01-02", value)
 		return err == nil

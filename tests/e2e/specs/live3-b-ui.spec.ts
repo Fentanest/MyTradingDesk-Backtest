@@ -57,7 +57,7 @@ test("LIVE3 완료 결과는 다른 메뉴에 다녀와도 다시 열리고 일�
   await expect(page.getByTestId("backtest-result-header")).toBeVisible();
   await expect(page.getByText(/캔들 날짜 기준/)).toBeVisible();
 
-  await menuLink(page, "수집 대상").click();
+  await menuLink(page, "봉 수집 설정").click();
   await expect(page).toHaveURL(/\/backtest\/collection-targets/);
   await menuLink(page, "백테스트").click();
   await expect(page).toHaveURL(/\/backtest\/backtest/);

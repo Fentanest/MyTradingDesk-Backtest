@@ -314,6 +314,93 @@ verify_running_containers() {
   done
 }
 
+# 선언된 bind 마운트가 실제 컨테이너에 같은 모드로 붙어 있는지 확인한다.
+# 원인: running/revision 만 보면 중첩 bind 하나가 빠진 컨테이너(예: /app/data 아래 shared)가
+# 정상으로 통과한다. docker inspect 의 Mounts 와 컨테이너 /proc/1/mountinfo 를 모두 대조한다.
+# 셸·cat 이 없는 이미지(exec 종료 코드 126/127)만 mountinfo 대조를 건너뛴다.
+bind_mounts_of() {
+  jq -r --arg service "$1" '
+    .services[$service].volumes // [] | .[] | select(.type == "bind")
+    | [.target, ((.read_only // false) | tostring)] | @tsv' <<<"${COMPOSE_JSON}"
+}
+
+service_container() {
+  local container_id
+  if ! container_id="$(compose ps --all --quiet "$1")" ||
+     [[ -z "${container_id}" || "${container_id}" == *$'\n'* ]]; then
+    echo "실행 source container를 하나로 확정할 수 없습니다: $1" >&2
+    return 1
+  fi
+  printf '%s' "${container_id}"
+}
+
+verify_container_mounts() {
+  local service container_id target read_only actual_rw mountinfo status
+  for service in "${SOURCE_SERVICES[@]}"; do
+    container_id="$(service_container "${service}")" || exit 1
+    mountinfo=""
+    status=0
+    mountinfo="$(docker exec "${container_id}" cat /proc/1/mountinfo 2>/dev/null)" || status=$?
+    if [[ "${status}" != "0" && "${status}" != "126" && "${status}" != "127" ]]; then
+      echo "컨테이너 mountinfo를 읽을 수 없습니다: ${service}" >&2
+      exit 1
+    fi
+    while IFS=$'\t' read -r target read_only; do
+      [[ -n "${target}" ]] || continue
+      actual_rw="$(docker inspect --format '{{json .Mounts}}' "${container_id}" | jq -r --arg target "${target}" '
+        [.[] | select(.Destination == $target and .Type == "bind")] | if length == 1 then (.[0].RW | tostring) else "missing" end')"
+      if [[ "${actual_rw}" == "missing" ]]; then
+        echo "컨테이너 bind 마운트 누락: ${service}: ${target}" >&2
+        exit 1
+      fi
+      if [[ ( "${read_only}" == "true" && "${actual_rw}" != "false" ) || ( "${read_only}" != "true" && "${actual_rw}" != "true" ) ]]; then
+        echo "컨테이너 bind 마운트 읽기/쓰기 모드 불일치: ${service}: ${target} read_only=${read_only} RW=${actual_rw}" >&2
+        exit 1
+      fi
+      # /var/run 은 /run 으로 풀려 mountinfo 에 다른 경로로 보이므로 소켓은 inspect 대조만 한다.
+      if [[ "${status}" == "0" && "${target}" != *.sock ]]; then
+        if ! awk -v target="${target}" -v ro="${read_only}" '
+          $5 == target { found = 1; n = split($6, o, ","); mode = "rw";
+            for (i = 1; i <= n; i++) if (o[i] == "ro") mode = "ro";
+            if ((ro == "true") == (mode == "ro")) ok = 1 }
+          END { exit !(found && ok) }' <<<"${mountinfo}"; then
+          echo "컨테이너 mountinfo와 선언 마운트 불일치: ${service}: ${target}" >&2
+          exit 1
+        fi
+      fi
+    done < <(bind_mounts_of "${service}")
+  done
+}
+
+# 호스트 data root 권한과 무관하게 서비스 프로세스가 보는 컨테이너 안쪽에서 확인한다(읽기 전용 명령만).
+# 달력 정본은 shared/market-calendar(원장)와 nxt-archiver/official-calendar.json 이며,
+# 두 경로의 상위 마운트가 보이고 서비스 자신의 calendar_reader 가 healthy 여야 한다.
+declare -A CALENDAR_HEALTH_URLS=(
+  [api-gateway]="http://127.0.0.1:2997/health/ready"
+  [core-engine]="http://127.0.0.1:2998/health/ready"
+)
+
+verify_calendar_visibility() {
+  local service container_id target read_only url calendar_status
+  for service in "${SOURCE_SERVICES[@]}"; do
+    container_id="$(service_container "${service}")" || exit 1
+    while IFS=$'\t' read -r target read_only; do
+      [[ -n "${target}" && "${target}" != *.sock ]] || continue
+      if ! docker exec "${container_id}" test -d "${target}" >/dev/null 2>&1; then
+        echo "컨테이너에서 마운트 경로가 보이지 않습니다: ${service}: ${target}" >&2
+        exit 1
+      fi
+    done < <(bind_mounts_of "${service}")
+    url="${CALENDAR_HEALTH_URLS[${service}]:-}"
+    [[ -n "${url}" ]] || continue
+    if ! calendar_status="$(docker exec "${container_id}" wget -qO- "${url}" | jq -r '.calendar_reader.status // empty')" ||
+       [[ "${calendar_status}" != "healthy" ]]; then
+      echo "달력 reader가 healthy가 아닙니다: ${service}: status=${calendar_status:-<unavailable>}" >&2
+      exit 1
+    fi
+  done
+}
+
 verify_manifest() {
   local service image expected actual container_id
   local revision_format='{{index .Config.Labels "org.opencontainers.image.revision"}}'
@@ -336,6 +423,8 @@ verify_manifest() {
       exit 1
     fi
   done
+  verify_container_mounts
+  verify_calendar_visibility
   echo "부분 반영 배포 검증 완료: manifest=${MANIFEST_PATH} services=7 images=7 containers=7"
 }
 
@@ -399,6 +488,8 @@ case "${MODE}" in
     fi
     verify_images
     verify_running_containers
+    verify_container_mounts
+    verify_calendar_visibility
     echo "배포 revision 확인 완료: revision=${EXPECTED_REVISION} images=7 containers=7"
     ;;
   deploy)
@@ -424,6 +515,8 @@ case "${MODE}" in
     compose up -d --wait --wait-timeout "${COMPOSE_WAIT_TIMEOUT:-3600}"
     verify_images
     verify_running_containers
+    verify_container_mounts
+    verify_calendar_visibility
     echo "Compose 배포 완료: revision=${EXPECTED_REVISION} images=7 containers=7"
     ;;
 esac

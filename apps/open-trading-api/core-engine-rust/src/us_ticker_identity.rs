@@ -9,7 +9,15 @@ use std::{
     collections::{BTreeSet, HashMap},
     sync::LazyLock,
 };
+// The by-id writer and readers are wired in B#33(b) stage 2.
+#[allow(dead_code)]
+pub(crate) mod identity_map;
 pub(crate) mod migration;
+#[allow(dead_code)]
+pub(crate) mod sec_sync;
+#[allow(dead_code)]
+pub(crate) mod security_key;
+mod storage;
 
 pub(crate) const SOURCE: &str = include_str!("us_ticker_identity/registry.json");
 
@@ -43,7 +51,7 @@ pub(crate) struct Entry {
 
 /// OR predicates inside the entry's inclusive quarantine interval. Explicit
 /// closed dates are facts approved in TR-1 revision 1, not calendar overrides.
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Rule {
     FlatOhlcZeroVolume,
@@ -52,7 +60,7 @@ pub(crate) enum Rule {
     },
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Status {
     ReuseConfirmed,

@@ -55,7 +55,8 @@ fn cal0_candidate_time_models_are_not_an_operational_cause_verdict() {
 
 #[tokio::test]
 async fn cal0_actual_deterministic_isolation_is_timed_without_backoff() {
-    let root = root("cal0-backoff");
+    let root_dir = root("cal0-backoff");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let mut st = state();
     let mut fixture = Fixture {
@@ -101,7 +102,8 @@ async fn cal0_actual_deterministic_isolation_is_timed_without_backoff() {
 
 #[tokio::test]
 async fn cal0_window_rejection_preserves_retry_evidence_and_sends_nothing() {
-    let root = root("cal0-window");
+    let root_dir = root("cal0-window");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let l = leg(0);
     let mut st = state();
@@ -135,7 +137,8 @@ async fn cal0_window_rejection_preserves_retry_evidence_and_sends_nothing() {
 
 #[tokio::test]
 async fn cal0_settlement_allows_next_target_and_direct_daily_catchup() {
-    let root = root("cal0-catchup");
+    let root_dir = root("cal0-catchup");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let mut st = state();
     st.boundary_plan.decisions.insert(
@@ -233,7 +236,8 @@ async fn cal0_settlement_allows_next_target_and_direct_daily_catchup() {
 async fn cal0_run_tracing_contract_captures_start_end_fields_and_private_error() {
     use tracing::instrument::WithSubscriber;
     for failed in [false, true] {
-        let root = root("cal0-log-synthetic-private-path");
+        let root_dir = root("cal0-log-synthetic-private-path");
+        let root = root_dir.as_str().to_owned();
         let owner = crate::series_ledger_store::test_owner(&root);
         let mut st = state();
         st.started_at = Utc::now().to_rfc3339();

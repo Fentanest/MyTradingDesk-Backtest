@@ -129,7 +129,7 @@ class ImportTest(unittest.TestCase):
                 row("20260905", "krx", "closed"), row("20260910", "krx")]},
                 [scope("krx", 2025), scope("krx", 2026), scope("nxt", 2026)]), now=NOW)
         entries = self.convert()
-        self.assertNotIn(("kr", "krx", "20251230"), entries)  # before cutover: frozen history
+        self.assertEqual(entries[("kr", "krx", "20251230")]["state"], "confirmed_open")
         for key in [("kr", "krx", "20261020"), ("kr", "nxt", "20261020"), ("kr", "krx", "20260910")]:
             self.assertEqual((entries[key]["state"], entries[key]["special"], entries[key]["boundary_overrides"]),
                              ("confirmed_open", False, None), key)
@@ -140,6 +140,56 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(entries[("kr", "krx", "20261020")]["windows"][1], {"window_code": "regular", "start": "09:00:00", "end": "15:20:00"})
         self.assertEqual(entries[("kr", "krx", "20260905")]["state"], "confirmed_closed")
         self.assertEqual(entries[("kr", "krx", "20261020")]["proof"]["kind"], "market-calendar-import-v1")
+
+    def test_clock_parser_matches_consumer_boundaries(self):
+        self.assertEqual(m.secs("23:59:59"), 86_399)
+        self.assertEqual(m.secs("24:00:00"), 86_400)
+        for clock in ("12:60:00", "12:00:60", "24:00:01", "12:0:00"):
+            with self.subTest(clock=clock), self.assertRaises(ValueError):
+                m.secs(clock)
+
+    def test_kr_split_regular_sessions_collapse_to_break(self):
+        split = [{"code": "regular", "start": "10:00:00", "end": "12:00:00", "tz": KST},
+                 {"code": "regular", "start": "13:30:00", "end": "15:30:00", "tz": KST}]
+        windows, regular_break = m.normalize_kr("krx", split)
+        self.assertEqual(windows, [("regular", 10 * 3600, 15 * 3600 + 30 * 60)])
+        self.assertEqual(regular_break, "12:00:00/13:30:00")
+        close = split + [{"code": "closing_auction", "start": "15:20:00", "end": "15:30:00", "tz": KST}]
+        windows, regular_break = m.normalize_kr("krx", close)
+        self.assertEqual(windows, [("regular", 10 * 3600, 15 * 3600 + 20 * 60),
+                                   ("closing_auction", 15 * 3600 + 20 * 60, 15 * 3600 + 30 * 60)])
+        self.assertEqual(regular_break, "12:00:00/13:30:00")
+        for bad in (
+            split + [{"code": "regular", "start": "16:00:00", "end": "17:00:00", "tz": KST}],
+            [{"code": "regular", "start": "10:00:00", "end": "13:30:00", "tz": KST},
+             {"code": "regular", "start": "13:30:00", "end": "15:30:00", "tz": KST}],
+            [{"code": "main", "start": "09:00:00", "end": "12:00:00", "tz": KST},
+             {"code": "main", "start": "13:00:00", "end": "15:20:00", "tz": KST}],
+        ):
+            with self.assertRaises(ValueError):
+                m.normalize_kr("krx" if bad[0]["code"] == "regular" else "nxt", bad)
+
+    def test_historical_projection_contract(self):
+        fixture = json.loads((m.CONTRACT_DIR / "fixtures/market-calendar/projection-history-test.json").read_text())
+        now = m.parse_at(fixture["now"])
+        state = m.fetch(self.store, lambda url: fixture["files"][url.removeprefix(m.BASE_URL)].encode(), now=now)
+        self.assertTrue(state["last_attempt"]["ok"], state["last_attempt"])
+        rows = self.convert(state, now=now)
+        for expected in fixture["cases"]:
+            key = tuple(expected[name] for name in ("market", "venue", "date"))
+            with self.subTest(key=key):
+                row = rows[key]
+                self.assertEqual(row["state"], expected["state"])
+                if row["state"] != "unverified":
+                    self.assertEqual((row["boundary_overrides"] or {}).get("windows", []), expected["windows"])
+                    self.assertEqual(row["proof"]["source_grades"], expected["source_grades"])
+                    self.assertEqual(row.get("regular_break", ""), expected["regular_break"])
+                if "unverified_windows" in expected:
+                    self.assertEqual(row["unverified_windows"], expected["unverified_windows"])
+                if key == ("us", "regular", "20261123"):
+                    self.assertIn("invalid clock", row["reason"])
+                    self.assertEqual(row["windows"], [])
+                    self.assertIsNone(row["boundary_overrides"])
 
     def test_kr_special_day_opens_only_external_sessions_and_unknown_stays_unverified(self):
         year_open_krx = [{"code": "closing_auction", "start": "15:20:00", "end": "15:30:00", "tz": KST},

@@ -2831,7 +2831,8 @@ mod tests {
     #[test]
     fn private_writers_create_owner_only_files_under_open_umask() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("ls-private-{}", std::process::id()));
+        let root_dir = crate::test_temp::TestTempDir::new("ls-private");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let old = unsafe { libc::umask(0) };
         crate::backfill_util::write_atomic_with(&root.join("a.json"), "x", true).unwrap();
@@ -2848,7 +2849,8 @@ mod tests {
     /// (object and string), unknown request keys, one stored proof for repeats, 0600.
     #[test]
     fn missing_outblock_evidence_is_redacted_deduped_and_private() {
-        let root = std::env::temp_dir().join(format!("ls-outblock-ev-{}", std::process::id()));
+        let root_dir = crate::test_temp::TestTempDir::new("ls-outblock-ev");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let raw = r#"{"rsp_cd":"00000","rsp_msg":{"access_token":"SECRET-MSG-TOKEN"},"details":[{"app_key":"SECRET-APPKEY","accno":"SECRET-ACCNO"}],"note":"Bearer SECRET-BEARER","g3204OutBlock":{}}"#;
         let payload: Value = serde_json::from_str(raw).unwrap();
@@ -2904,7 +2906,8 @@ mod tests {
     /// Real error path: missing block stays the same error, one send, evidence kept.
     #[tokio::test]
     async fn post_overseas_chart_missing_block_keeps_error_and_saves_evidence() {
-        let root = std::env::temp_dir().join(format!("ls-outblock-real-{}", std::process::id()));
+        let root_dir = crate::test_temp::TestTempDir::new("ls-outblock-real");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         std::env::set_var("DATA_ROOT", &root);
         let sends = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));

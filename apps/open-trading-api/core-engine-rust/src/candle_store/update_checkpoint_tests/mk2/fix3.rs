@@ -9,12 +9,14 @@ impl Drop for Cleanup {
 
 #[test]
 fn mk2_fix3_checkpoint_locks_isolate_roots_but_serialize_the_same_store() {
-    let root = temp_data_root("mk2-fix3-locks");
+    let root_dir = temp_data_root("mk2-fix3-locks");
+    let root = root_dir.as_str().to_owned();
     let _cleanup = Cleanup(root.clone());
     std::fs::create_dir_all(&root).unwrap();
     let a = parallel_update::checkpoint_lock(&root);
     let alias = parallel_update::checkpoint_lock(&format!("{root}/."));
-    let b = parallel_update::checkpoint_lock(&temp_data_root("mk2-fix3-other"));
+    let other = temp_data_root("mk2-fix3-other");
+    let b = parallel_update::checkpoint_lock(other.as_str());
     let _held = a.lock().unwrap();
     assert!(Arc::ptr_eq(&a, &alias));
     assert!(alias.try_lock().is_err());
@@ -40,7 +42,8 @@ fn mk2_fix3_checkpoint_contention_is_wall_clock_coupling_not_lost_state() {
                 .build()
                 .unwrap()
                 .block_on(async {
-                    let root = temp_data_root(&format!("mk2-fix3-{label}-{paused}"));
+                    let root_dir = temp_data_root(&format!("mk2-fix3-{label}-{paused}"));
+                    let root = root_dir.as_str().to_owned();
                     let _cleanup = Cleanup(root.clone());
                     let _owner = crate::series_ledger_store::test_owner(&root);
                     let (mut progress, tasks) = setup(&root, count);

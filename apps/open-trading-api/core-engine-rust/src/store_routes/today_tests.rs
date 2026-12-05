@@ -9,7 +9,7 @@ use crate::candle_expectations::{
 use crate::{candle::Candle, candle_store};
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use serde_json::{json, Value};
-use std::{fs, path::PathBuf};
+use std::fs;
 
 fn day() -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 9, 4).unwrap()
@@ -473,14 +473,10 @@ fn n13_u11_normalizes_end_labels_before_aggregation() {
         }
     }
 }
-fn temp() -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "n13-u11-raw-{}-{}",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap()
-    ));
-    fs::create_dir_all(p.join("candle-store/krx/1m")).unwrap();
-    p
+fn temp() -> crate::test_temp::TestTempDir {
+    let root = crate::test_temp::TestTempDir::new("n13-u11-raw");
+    fs::create_dir_all(root.join("candle-store/krx/1m")).unwrap();
+    root
 }
 #[test]
 fn n13_u11_bounded_reader_and_source_budget() {

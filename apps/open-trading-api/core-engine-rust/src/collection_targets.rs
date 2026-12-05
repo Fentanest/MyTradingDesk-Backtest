@@ -211,7 +211,7 @@ impl MinuteLegDecision {
             Self::Admitted => None,
             Self::NotTarget => Some("수집 대상 아님"),
             Self::Trashed => Some("휴지통"),
-            Self::Unknown(_) => Some("수집 대상 확인 불가"),
+            Self::Unknown(_) => Some(TARGET_UNKNOWN_REASON),
             Self::MinuteDisabled(reason) => Some(reason),
         }
     }
@@ -234,10 +234,13 @@ impl Admission {
             Self::Admitted => None,
             Self::NotTarget => Some("수집 대상 아님"),
             Self::Trashed => Some("휴지통"),
-            Self::Unknown(_) => Some("수집 대상 확인 불가"),
+            Self::Unknown(_) => Some(TARGET_UNKNOWN_REASON),
         }
     }
 }
+
+/// 수집 대상 파일을 읽지 못해 판정할 수 없을 때의 거부 사유(정책 OFF 가 아닌 읽기 실패).
+pub(crate) const TARGET_UNKNOWN_REASON: &str = "수집 대상 확인 불가";
 
 /// 입구 판정이 equity 새 적재를 거부했다(요청을 만들지 않았다).
 #[derive(Debug)]
@@ -258,6 +261,11 @@ pub(crate) fn not_collected_reason(error: &anyhow::Error) -> Option<&str> {
     error
         .downcast_ref::<NotCollected>()
         .map(|refusal| refusal.reason.as_str())
+}
+
+/// 정책 거절이 아니라 수집 대상 파일을 읽지 못해 판정 불가인 경우(일시적 읽기 실패).
+pub(crate) fn not_collected_is_unreadable(error: &anyhow::Error) -> bool {
+    not_collected_reason(error) == Some(TARGET_UNKNOWN_REASON)
 }
 
 /// 문자열로만 전달되는 경로(결손 요청 sink)에서 거부 사유를 꺼낸다.
@@ -652,7 +660,7 @@ pub(crate) fn admit_equity_locked(
     match (admission.refusal(), guard) {
         (None, Some(guard)) => Ok(guard),
         (reason, _) => Err(anyhow::Error::new(NotCollected {
-            reason: reason.unwrap_or("수집 대상 확인 불가").to_string(),
+            reason: reason.unwrap_or(TARGET_UNKNOWN_REASON).to_string(),
         })),
     }
 }
@@ -1466,6 +1474,14 @@ async fn remove_handler(
 /// 더한다(이미 있는 파일은 보존하고 빠진 종목만 덧붙인다). 입구 판정을 지나야 하는
 /// 기존 equity 등록 시험이 쓴다.
 #[cfg(test)]
+pub(crate) fn test_set_minute_default(root: &str, market: Market, enabled: bool) {
+    set_minute_policy(root, market, MinutePolicyBody {
+        expected_version: None,
+        action: MinutePolicyAction::SetDefault { enabled },
+    }).unwrap();
+}
+
+#[cfg(test)]
 pub(crate) fn test_admit(root: impl AsRef<Path>, kr: &[&str], us: &[&str]) {
     let root = root.as_ref().to_string_lossy().into_owned();
     std::fs::create_dir_all(&root).unwrap();
@@ -1504,15 +1520,8 @@ pub(crate) fn test_admit(root: impl AsRef<Path>, kr: &[&str], us: &[&str]) {
 mod tests {
     use super::*;
 
-    fn root(tag: &str) -> String {
-        let dir = std::env::temp_dir().join(format!(
-            "collection-targets-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.to_string_lossy().into_owned()
+    fn root(tag: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("collection-targets-{tag}"))
     }
 
     fn write_masters(root: &str) {
@@ -1539,7 +1548,8 @@ mod tests {
 
     #[test]
     fn minute_policy_reads_legacy_revisions_and_writes_schema_two() {
-        let root = root("legacy-policy");
+        let root_dir = root("legacy-policy");
+        let root = root_dir.as_str().to_owned();
         write_masters(&root);
         for market in [Market::Kr, Market::Us] {
             let file = path(&root, market);
@@ -1575,7 +1585,8 @@ mod tests {
 
     #[test]
     fn minute_policy_actions_preserve_period_bars_and_validate_market_codes() {
-        let root = root("minute-actions");
+        let root_dir = root("minute-actions");
+        let root = root_dir.as_str().to_owned();
         let kr = Market::Kr;
         let us = Market::Us;
         test_admit(&root, &["0009K0", "A1234567890B"], &["AAPL", "MSFT"]);
@@ -1628,7 +1639,8 @@ mod tests {
 
     #[test]
     fn target_removal_and_minute_policy_share_the_lock() {
-        let root = root("minute-removal");
+        let root_dir = root("minute-removal");
+        let root = root_dir.as_str().to_owned();
         let market = Market::Kr;
         test_admit(&root, &["0009K0", "A1234567890B"], &[]);
         set_mode(&root, market, Mode::List, |_| Ok(())).unwrap();
@@ -1666,7 +1678,8 @@ mod tests {
 
     #[test]
     fn trash_excludes_minute_targets_and_clears_only_the_matching_override() {
-        let root = root("minute-trash");
+        let root_dir = root("minute-trash");
+        let root = root_dir.as_str().to_owned();
         let market = Market::Us;
         test_admit(&root, &[], &["AAPL", "MSFT"]);
         let doc = policy(&root, market, json!({"action":"bulk_selected","codes":["AAPL","MSFT"],"enabled":true})).unwrap();
@@ -1694,7 +1707,8 @@ mod tests {
 
     #[test]
     fn qa_read_view_expands_all_without_changing_the_saved_list() {
-        let root = root("qa-read");
+        let root_dir = root("qa-read");
+        let root = root_dir.as_str().to_owned();
         write_masters(&root);
         ensure_migrated(&root).unwrap();
         let (doc, view) = target_read_view(&root, Market::Kr).unwrap();
@@ -1712,7 +1726,8 @@ mod tests {
     /// 이행은 없는 파일만 `all` 로 만들고, 있는 파일(깨진 것 포함)은 덮지 않는다.
     #[test]
     fn migration_writes_all_once_and_never_overwrites() {
-        let root = root("migrate");
+        let root_dir = root("migrate");
+        let root = root_dir.as_str().to_owned();
         assert!(load(&root, Market::Us).is_err(), "이행 전은 모름이다");
         let broken = path(&root, Market::Kr);
         std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
@@ -1737,7 +1752,8 @@ mod tests {
     /// 추가는 마스터·매니페스트 대조, 제외 종목 거부, 하나라도 거부면 아무것도 안 쓴다.
     #[test]
     fn add_validates_against_master_and_is_all_or_nothing() {
-        let root = root("add");
+        let root_dir = root("add");
+        let root = root_dir.as_str().to_owned();
         ensure_migrated(&root).unwrap();
         assert!(matches!(
             add_symbols(&root, Market::Kr, &["005930".into()]),
@@ -1778,7 +1794,8 @@ mod tests {
     /// 구성원이 바뀌면 바뀐다. 레그 직전 판정은 목록에서 빠진 종목만 집는다.
     #[test]
     fn effective_set_and_leg_removal_follow_the_targets() {
-        let root = root("c3");
+        let root_dir = root("c3");
+        let root = root_dir.as_str().to_owned();
         write_masters(&root);
         assert!(effective_set(&root, Market::Kr).is_err(), "이행 전은 모름");
         ensure_migrated(&root).unwrap();
@@ -1811,7 +1828,8 @@ mod tests {
     /// 캠페인이 적용을 끝낸 종목만 비운다.
     #[test]
     fn list_to_all_records_only_newly_targeted_symbols_for_reseed() {
-        let root = root("f1-reseed");
+        let root_dir = root("f1-reseed");
+        let root = root_dir.as_str().to_owned();
         write_masters(&root);
         test_admit(&root, &[], &["MSFT"]);
         let to = |mode| {
@@ -1836,7 +1854,8 @@ mod tests {
 
     #[test]
     fn c4_f2_restored_and_retired_data_are_reseeded() {
-        let root = root("c4-retained");
+        let root_dir = root("c4-retained");
+        let root = root_dir.as_str().to_owned();
         test_admit(&root, &[], &["AAPL", "MSFT"]);
         set_mode(&root, Market::Us, Mode::List, |_| Ok(())).unwrap();
         let csv = Path::new(&root).join("candle-store/us/D/AAPL.csv");
@@ -1870,7 +1889,8 @@ mod tests {
             CandleIngestionService, Checkpoint, ControlScope, IngestionKey, RequestState,
             RestartMode,
         };
-        let root = root("c2");
+        let root_dir = root("c2");
+        let root = root_dir.as_str().to_owned();
         write_masters(&root);
         ensure_migrated(&root).unwrap();
         let service = CandleIngestionService::open(&root).unwrap();

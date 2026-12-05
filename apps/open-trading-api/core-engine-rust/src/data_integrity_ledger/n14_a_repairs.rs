@@ -132,7 +132,7 @@ print('NXT Python/Rust: 551/551 candidate components preserved (weekend unions v
 "#,
         )
         .arg(scripts)
-        .arg(&root)
+        .arg(root.as_os_str())
         .output()
         .unwrap();
     assert!(

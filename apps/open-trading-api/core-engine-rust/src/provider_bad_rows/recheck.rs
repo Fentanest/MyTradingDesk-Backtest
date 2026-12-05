@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     candle_ingestion::{IngestOutcome, IngestionRequest, RequestState},
+    collection_targets::{self, Market, NotCollected},
     state::EngineState,
 };
 use std::sync::{
@@ -53,6 +54,41 @@ fn request(item: &Item, id: &str, now: DateTime<Utc>, watermark: Option<String>)
         result: None,
     }
 }
+
+/// Automatic recheck "day" is the market's trading date at an instant.
+/// KR: KST calendar date (fixed +09:00, 00:00 KST boundary). US: ET trading
+/// date from `us_session` (20:00 ET boundary; overnight belongs to the next day).
+pub(crate) fn market_trading_date(market: Market, now: DateTime<Utc>) -> String {
+    match market {
+        Market::Kr => now
+            .with_timezone(&crate::util::kst_offset())
+            .date_naive()
+            .to_string(),
+        Market::Us => crate::us_session::at(now.timestamp()).trading_date,
+    }
+}
+
+fn automatic_id(item: &Item, market: Market, now: DateTime<Utc>) -> String {
+    format!(
+        "op-auto-{}",
+        &crate::candle_csv::sha(
+            format!("{}:{}", item.id, market_trading_date(market, now)).as_bytes()
+        )[..48]
+    )
+}
+
+pub(crate) fn require_minute_policy_locked(root: &str, market: Market, o: &Observation) -> Result<()> {
+    if minute_ncnt(&o.period).is_some() {
+        let decision = collection_targets::evaluate_minute_leg_locked(root, market, &o.symbol, &o.period);
+        if let Some(reason) = decision.refusal() {
+            tracing::info!(market = %o.market, symbol = %o.symbol, period = %o.period,
+                reason, "provider bad row recheck refused");
+            return Err(NotCollected { reason: reason.into() }.into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn register(
     state: &EngineState,
     r: &Mutation,
@@ -99,14 +135,21 @@ pub(crate) fn register(
         "refetch_capacity_exceeded"
     );
     refetch_guard(&doc, &r.items, now)?;
+    // Serialize the whole batch's policy check and durable registration.
+    let _targets = collection_targets::lock()?;
     let mut pending = Vec::new();
     for mut item in items {
         let o = &item.observation;
-        let market =
-            crate::collection_targets::Market::parse(&o.market).context("invalid_coordinate")?;
-        let _admission =
-            if automatic { crate::collection_targets::admit_equity_locked(&state.data_root, market, &o.symbol)? }
-            else { crate::collection_targets::admit_requested_equity_locked(market, &o.symbol)? };
+        let market = Market::parse(&o.market).context("invalid_coordinate")?;
+        if minute_ncnt(&o.period).is_some() {
+            require_minute_policy_locked(&state.data_root, market, o)?;
+        } else if automatic {
+            if let Some(reason) = collection_targets::admission_locked(&state.data_root, market, &o.symbol).refusal() {
+                return Err(NotCollected { reason: reason.into() }.into());
+            }
+        } else {
+            ensure!(collection_targets::normalize_code(market, &o.symbol).is_some(), "invalid_symbol");
+        }
         for job in jobs
             .values()
             .filter(|j| coordinate_key(&j.item.observation) == coordinate_key(o))
@@ -203,11 +246,14 @@ pub(crate) fn before_fetch(state: &EngineState, request: &IngestionRequest) -> R
         .lock()
         .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
     let o = &job.item.observation;
-    let market = crate::collection_targets::Market::parse(&o.market).context("invalid_coordinate")?;
+    let market = Market::parse(&o.market).context("invalid_coordinate")?;
     let _admission = if job.automatic {
-        crate::collection_targets::admit_equity_locked(&state.data_root, market, &o.symbol)
-    } else { crate::collection_targets::admit_requested_equity_locked(market, &o.symbol) }
+        collection_targets::admit_equity_locked(&state.data_root, market, &o.symbol)
+    } else { collection_targets::admit_requested_equity_locked(market, &o.symbol) }
     .map_err(|_| anyhow!("target_removed"))?;
+    if job.pending.is_none() {
+        require_minute_policy_locked(&state.data_root, market, o)?;
+    }
     let mut doc = load(&state.data_root)?;
     let mut item = doc
         .items
@@ -275,6 +321,7 @@ pub(crate) fn finished(
     request: &IngestionRequest,
     outcome: Option<&IngestOutcome>,
     failure: Option<&str>,
+    now: DateTime<Utc>,
 ) -> Result<bool> {
     if request.request_source != "provider_bad_row_refetch" {
         return Ok(false);
@@ -293,7 +340,6 @@ pub(crate) fn finished(
     if !terminal {
         return Ok(false);
     }
-    let now = Utc::now();
     let _lock = LOCK
         .lock()
         .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
@@ -629,6 +675,7 @@ pub(crate) fn tick_once(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
                         terminal_error: None,
                     }),
                     request.error.as_ref().map(|e| e.error_class.as_str()),
+                    now,
                 )?;
             } else {
                 let _ = job;
@@ -637,28 +684,41 @@ pub(crate) fn tick_once(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
     }
     let doc = load(&state.data_root)?;
     let jobs = state.candle_ingestion.badrow_jobs();
-    let automatic_id = |item: &Item| format!(
-        "op-auto-{}",
-        &crate::candle_csv::sha(format!("{}:{}", item.id, now.date_naive()).as_bytes())[..48]
-    );
-    let candidate = doc.items.values().find(|item| {
-        due(item, now)
-            // Completed pre-send deferrals remain due, but their daily ID is
-            // already spent. They must not hide later due coordinates.
-            && !jobs.values().any(|job| job.ledger_request_id == automatic_id(item))
-            && crate::collection_targets::Market::parse(&item.observation.market).is_some_and(
-                |market| {
-                    crate::collection_targets::automatic_admission(
-                        &state.data_root,
-                        market,
-                        &item.observation.symbol,
-                    )
-                    .refusal()
-                    .is_none()
-                },
+    let candidate = doc.items.values().find_map(|item| {
+        if !due(item, now) {
+            return None;
+        }
+        let market = Market::parse(&item.observation.market)?;
+        // Completed pre-send deferrals remain due, but their daily ID is
+        // already spent. They must not hide later due coordinates.
+        if jobs
+            .values()
+            .any(|job| job.ledger_request_id == automatic_id(item, market, now))
+        {
+            return None;
+        }
+        let o = &item.observation;
+        let admitted = if minute_ncnt(&o.period).is_some() {
+            match collection_targets::evaluate_minute_leg(
+                &state.data_root, market, &o.symbol, &o.period,
             )
+            .refusal()
+            {
+                Some(reason) => {
+                    tracing::debug!(market = %o.market, symbol = %o.symbol, period = %o.period,
+                        reason, "automatic provider bad row recheck skipped");
+                    false
+                }
+                None => true,
+            }
+        } else {
+            collection_targets::automatic_admission(&state.data_root, market, &o.symbol)
+                .refusal()
+                .is_none()
+        };
+        admitted.then_some((item, market))
     });
-    if let Some(item) = candidate {
+    if let Some((item, market)) = candidate {
         let r = Mutation {
             items: vec![Selection {
                 id: item.id.clone(),
@@ -666,7 +726,7 @@ pub(crate) fn tick_once(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
                 raw_row_sha256: item.observation.raw_row_sha256.clone(),
             }],
             reason: "scheduled provider-row recheck".into(),
-            ledger_request_id: automatic_id(item),
+            ledger_request_id: automatic_id(item, market, now),
         };
         register(state, &r, true, now)?;
     }

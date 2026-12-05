@@ -117,6 +117,18 @@ impl ProvenHistoricalLoader {
                 None,
                 &self.snapshot,
                 || {
+                    if key.asset == crate::historical_reader::AssetClass::EquityUs
+                        && crate::candle_store::minute_ncnt(&key.timeframe).is_some()
+                    {
+                        // Direct minute rows already carry the required start labels.
+                        let candles = crate::historical_reader::read_required_verified(
+                            data_root, key, &BacktestBackfillUnavailable,
+                        ).map_err(|error| format!("historical_data_unavailable: {error}"))?;
+                        if candles.iter().any(|row| chrono::DateTime::from_timestamp(row.ts, 0).is_none()) {
+                            return Err("historical_data_unavailable: invalid US minute timestamp".into());
+                        }
+                        return Ok(candles);
+                    }
                     crate::historical_reader::read_required(
                         data_root,
                         key,
@@ -311,7 +323,8 @@ impl ProvenHistoricalLoader {
             _ => format!("backtest:equity-kr:{}", spec.market),
         };
         let view = format!("{view_prefix}:{}:{:?}:{:?}", spec.timeframe, spec.from_ts, spec.to_ts);
-        let (raw, generation) = self.load(data_root, key.clone(), view, || {
+        let us_direct_minutes = spec.market == "us" && crate::candle_store::minute_ncnt(spec.timeframe).is_some();
+        let (mut raw, generation) = self.load(data_root, key.clone(), view, || {
             let candles = if let Some(minutes) = crate::candle_store::minute_ncnt(spec.timeframe).filter(|m| *m > 1 && period == "1m") {
                 // Read the very same canonical key proved by load(), never a
                 // second timeframe chosen independently by the raw adapter.
@@ -321,19 +334,21 @@ impl ProvenHistoricalLoader {
                 base.retain(|c| spec.from_ts.is_none_or(|ts| c.ts >= ts) && spec.to_ts.is_none_or(|ts| c.ts <= ts));
                 crate::minute_backing::aggregate_minutes(&base, minutes, inputs.label)
             } else {
-                let rows = (inputs.read_period)(self, data_root, &key, &spec)?;
-                if crate::candle_store::minute_ncnt(spec.timeframe).is_some() {
-                    filter_backtest_minutes(rows,&self.request,CandleInterval::Minute(1))
-                } else { rows }
+                (inputs.read_period)(self, data_root, &key, &spec)?
             };
             Ok(candles)
         }).map_err(|error| {
-            if spec.market == "us" && crate::candle_store::minute_ncnt(spec.timeframe).is_some() {
+            if us_direct_minutes {
                 format!("historical_data_unavailable: direct {period} input for {}: {error}", spec.symbol)
             } else {
                 error
             }
         })?;
+        if us_direct_minutes {
+            // The source was verified. Session and range selection may legitimately be empty.
+            raw.retain(|row| spec.from_ts.is_none_or(|ts| row.ts >= ts) && spec.to_ts.is_none_or(|ts| row.ts <= ts));
+            raw = filter_backtest_minutes(raw, &self.request, CandleInterval::Minute(1));
+        }
         Ok((raw, period, generation))
     }
 
@@ -440,8 +455,14 @@ pub(crate) async fn load_candle_map_with_requirements(
             summary.candles_by_symbol.insert(symbol.clone(), stored);
             continue;
         }
-        if req.is_us() && candle_interval.is_intraday() {
-            anyhow::bail!("historical_data_unavailable: {symbol} {store_tf} has no closed direct bars in the requested window");
+        if candle_interval.is_intraday() {
+            // The canonical minute source was read successfully but selected no
+            // rows for this symbol. Never fall back to legacy per-period parquet
+            // (single-source contract); keep iterating so other symbols and the
+            // request-wide provider-gap classification still run.
+            summary.cache_misses += 1;
+            summary.preroll_diagnostics.push(diagnostic);
+            continue;
         }
         let cache_path = cache_file_path(
             data_root,
@@ -961,7 +982,8 @@ mod tests {
             ("kr", "krx", "005930", "J", "2026-01-02T00:01:00Z"),
             ("us", "us", "AAPL", "regular", "2026-01-02T14:30:00Z"),
         ] {
-            let root = std::env::temp_dir().join(format!("degate-minute-{}", crate::candle_wal::tx_id()));
+            let root_dir = crate::test_temp::TestTempDir::new("degate-minute");
+            let root = root_dir.to_path_buf();
             let req = RunRequest { market: market.into(), venue: Some(venue.into()), session: Some(session.into()),
                 symbols: vec![symbol.into()], start_date: "2026-01-02".into(), end_date: "2026-01-02".into(),
                 interval: "3m".into(), initial_capital: 10000.,
@@ -997,7 +1019,8 @@ mod tests {
     #[test]
     fn w4c_closed_minutes_exclude_only_the_bucket_after_as_of() {
         for (market,venue,symbol,start) in [("kr","krx","005930","2026-11-11T00:01:00Z"),("us","us","AAPL","2026-11-11T14:30:00Z")] {
-            let root = std::env::temp_dir().join(format!("w4c-asof-{}",crate::candle_wal::tx_id()));
+            let root_dir = crate::test_temp::TestTempDir::new("w4c-asof");
+            let root = root_dir.to_path_buf();
             let ts=chrono::DateTime::parse_from_rfc3339(start).unwrap().timestamp();
             let req=RunRequest {market:market.into(),venue:Some(venue.into()),symbols:vec![symbol.into()],interval:"3m".into(),start_date:"2026-11-11".into(),end_date:"2026-11-11".into(),..Default::default()};
             let path=root.join(format!("candle-store/{venue}/1m/{symbol}.csv"));std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1067,6 +1090,21 @@ mod tests {
                 }
                 let digest = crate::candle_csv::sha(&bytes);
                 assert_eq!(digest, case["expected_sha256"].as_str().unwrap(), "{}", case["id"]);
+                if order_window == "regular" {
+                    let state = std::collections::BTreeMap::from([
+                        ("__n2_session_timezone".into(), serde_json::json!("America/New_York")),
+                        ("__n2_market_session".into(), serde_json::json!("regular")),
+                    ]);
+                    let volumes = crate::graph_runtime::expression::historical_session_series(&bars, "volume", &state);
+                    for (volume, row) in volumes.into_iter().zip(rows.iter().filter(|row| row["include"] == true)) {
+                        if let Some(expected) = row.get("regular_session_volume") {
+                            match expected.as_f64() {
+                                Some(expected) => assert_eq!(volume, expected, "{}", row["start_et"]),
+                                None => assert!(expected.is_null() && volume.is_nan(), "{}: {volume}", row["start_et"]),
+                            }
+                        }
+                    }
+                }
                 let result = super::super::run(
                     &req, &HashMap::from([("AAPL".into(), bars)]), None, None, None, None,
                 ).unwrap();
@@ -1083,7 +1121,8 @@ mod tests {
     #[tokio::test]
     async fn degate_krx_loader_uses_rows_without_finality_proof() {
         use crate::candle_csv::{sha, Row};
-        let root = std::env::temp_dir().join(format!("f2-backtest-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("f2-backtest");
+        let root = root_dir.to_path_buf();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let data_root = root.to_str().unwrap();
         let day = daily_ts("2026-10-23");
@@ -1140,7 +1179,8 @@ mod tests {
     #[tokio::test]
     async fn degate_backtest_input_preserves_csv_rows_without_proof_files() {
         use crate::candle_csv::Row;
-        let root = std::env::temp_dir().join(format!("degate-loader-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("degate-loader");
+        let root = root_dir.to_path_buf();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = root.join("candle-store/us/1m/AAPL.csv");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1158,6 +1198,74 @@ mod tests {
         let loaded = load_candle_map(root.to_str().unwrap(), &req).await.unwrap();
         assert_eq!(loaded.candles_by_symbol["AAPL"], vec![first, second]);
         assert!(!root.join("candle-ingestion/row-proofs").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn write_rows(path: &Path, rows: &[Candle]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, rows.iter().map(|c| crate::candle_csv::Row::legacy(*c).encode()).collect::<String>()).unwrap();
+    }
+
+    fn minute_req(market: &str, symbols: &[&str], interval: &str) -> RunRequest {
+        RunRequest { market: market.into(), venue: Some(if market == "us" { "us" } else { "krx" }.into()),
+            session: Some(if market == "us" { "regular" } else { "J" }.into()),
+            symbols: symbols.iter().map(|s| s.to_string()).collect(),
+            start_date: "2026-01-02".into(), end_date: "2026-01-02".into(), interval: interval.into(),
+            initial_capital: 10000., krx_instruments: crate::backtester::krx_tick::fixture_instruments(), ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn kr_empty_canonical_minute_selection_never_uses_legacy_period_parquet() {
+        let root = std::env::temp_dir().join(format!("l9-kr-legacy-{}", crate::candle_wal::tx_id()));
+        let data_root = root.to_str().unwrap();
+        let req = minute_req("kr", &["005930"], "15m");
+        let day = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z").unwrap().timestamp();
+        let prior = Candle::new(day - 86400 + 60, 10., 12., 9., 11., 2.);
+        write_rows(&root.join("candle-store/krx/1m/005930.csv"), &[prior]);
+        let label = format!("{}_{}_{}", req.market_label(), req.venue_label(), req.candle_interval().unwrap().cache_label());
+        let legacy = cache_file_path(data_root, "005930", &label, &req.start_date, &req.end_date);
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        write_candles_parquet(&legacy, &[Candle::new(day + 900, 1., 999., 1., 999., 9.)]).unwrap();
+        let error = load_candle_map(data_root, &req).await.unwrap_err().to_string();
+        assert!(error.contains("historical_data_unavailable"), "{error}");
+        let rows: Vec<Candle> = (1..=15).map(|m| Candle::new(day + m * 60, 10., 12., 9., 11., 2.)).collect();
+        write_rows(&root.join("candle-store/krx/1m/005930.csv"), &[vec![prior], rows].concat());
+        let loaded = load_candle_map(data_root, &req).await.unwrap();
+        let bars = &loaded.candles_by_symbol["005930"];
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].high, 12.);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn us_symbol_with_empty_selected_range_does_not_block_other_symbols_or_missing_files() {
+        let root = std::env::temp_dir().join(format!("l9-us-empty-{}", crate::candle_wal::tx_id()));
+        let data_root = root.to_str().unwrap();
+        let day = chrono::DateTime::parse_from_rfc3339("2026-01-02T14:30:00Z").unwrap().timestamp();
+        let aaa_path = root.join("candle-store/us/5m/AAA.csv");
+        write_rows(&root.join("candle-store/us/5m/BBB.csv"), &[Candle::new(day, 10., 15., 9., 14., 5.)]);
+        let daytime = chrono::DateTime::parse_from_rfc3339("2026-01-02T20:00:00-05:00").unwrap().timestamp();
+        for start in [day - 86400, daytime] {
+            write_rows(&aaa_path, &[Candle::new(start, 10., 12., 9., 11., 2.)]);
+            let loaded = load_candle_map(data_root, &minute_req("us", &["AAA", "BBB"], "5m")).await.unwrap();
+            assert_eq!(loaded.candles_by_symbol["BBB"], vec![Candle::new(day, 10., 15., 9., 14., 5.)]);
+            assert_eq!(loaded.request_signal_count, 1);
+            assert!(!loaded.candles_by_symbol.contains_key("AAA"));
+            assert_eq!(loaded.cache_misses, 1);
+            let error = load_candle_map(data_root, &minute_req("us", &["AAA"], "5m")).await.unwrap_err().to_string();
+            assert!(error.contains("no eligible signal bars"), "{error}");
+        }
+        // A direct file that is absent stays a fail-closed input error.
+        let missing = load_candle_map(data_root, &minute_req("us", &["CCC"], "5m")).await.unwrap_err().to_string();
+        assert!(missing.contains("historical_data_unavailable"), "{missing}");
+        assert!(!missing.contains("no eligible signal bars"), "{missing}");
+        // A parseable OHLCV prefix with a corrupt v2 hash is a source error, even during daytime.
+        std::fs::write(&aaa_path, format!("{daytime},10,12,9,11,2,legacy_unattributed,unknown,,invalid\n")).unwrap();
+        let corrupt = load_candle_map(data_root, &minute_req("us", &["AAA", "BBB"], "5m")).await.unwrap_err().to_string();
+        assert!(corrupt.contains("candle row_hash mismatch"), "{corrupt}");
+        write_rows(&aaa_path, &[Candle::new(i64::MAX, 10., 12., 9., 11., 2.)]);
+        let invalid_time = load_candle_map(data_root, &minute_req("us", &["AAA", "BBB"], "5m")).await.unwrap_err().to_string();
+        assert!(invalid_time.contains("invalid US minute timestamp"), "{invalid_time}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1201,7 +1309,8 @@ mod tests {
 
     #[test]
     fn n13_f1_missing_store_is_unavailable_without_requiring_calendar() {
-        let root = std::env::temp_dir().join(format!("degate-empty-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("degate-empty");
+        let root = root_dir.to_path_buf();
         let req = RunRequest { start_date: "2026-01-02".into(), end_date: "2026-01-02".into(),
             interval: "1d".into(), ..Default::default() };
         let loader = ProvenHistoricalLoader::capture(root.to_str().unwrap(), &req).unwrap();
@@ -1212,11 +1321,8 @@ mod tests {
 
     #[test]
     fn parquet_round_trip_preserves_candles() {
-        let base = std::env::temp_dir().join(format!(
-            "open-trading-api-parquet-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
+        let base_dir = crate::test_temp::TestTempDir::new("open-trading-api-parquet");
+        let base = base_dir.to_path_buf();
         std::fs::create_dir_all(&base).unwrap();
         let path = base.join("sample.parquet");
         let candles = vec![

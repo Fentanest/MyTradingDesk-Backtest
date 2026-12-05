@@ -5,11 +5,38 @@ import fs from "node:fs";
 import ts from "typescript";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IngestionObservationCards } from "../../components/markets/IngestionObservationCards";
+import { symbolLookupKey, useSymbolNames } from "../use-symbol-names";
 import { ApiError } from "./client";
 import { coordinateFailureText, haltStatusLabel, campaignHealth, issueKindLabel, stoppedReasonLabel, observationError, decodeObservationBlock, coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation } from "./ingestion-observability";
 
 const block = (extra = {}) => ({ market_timezone: "Asia/Seoul", authority: "kr_update_checkpoint", scope: "frozen_campaign", unit: "planned_task", snapshot_id: "kr-one", observed_at: "2026-09-04T01:00:00Z", source_updated_at: "2026-09-04T01:00:00Z", availability: "available", reason: null, target: { target_date: "2026-09-04" }, coverage_state: "reported_complete", coverage_complete: true, reported_coverage_complete: true, total: 2, processed_count: 2, processing_rate_percent: 100, coverage_rate_percent: 100, blocker_count: 0, projection_age_ms: 1, projection_stale: false, target_freshness: "not_evaluated", evidence_level: "checkpoint_reported", current_store_verification: "not_performed", ...extra });
 const envelope = (kr = block()) => ({ schema_version: 3, ingestion_observability: { schema_version: 1, ectl: block({ authority: "ectl_request_ledger", scope: "retained_request_history", unit: "request", market_timezone: null, evidence_level: "request_state_reported", coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null, coverage_rate_percent: null, reason: "expected_bucket_evidence_not_projected" }), kr_incremental: kr, us_incremental: block({ authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg", market_timezone: "America/New_York", reported_coverage_complete: false, coverage_complete: false, coverage_state: "reported_incomplete", retained_unresolved_count: 1 }) } });
+
+test("B45 collection index names render without entering symbol lookup", () => {
+  const refs = [
+    { market: "kr", code: "001", asset: "index_kr" },
+    { market: "kr", code: "301", asset: "index_kr" },
+    { market: "us", code: "SPI@SPX", asset: "index_us" },
+    { market: "kr", code: "005930", asset: "equity_kr" },
+    { market: "us", code: "AAPL", asset: "equity_us" },
+    { market: "kr", code: "KR103502G9B2", asset: "bond_security" },
+    { market: "kr", code: "@KOSPI200_FRONT", asset: "derivative_kr" },
+  ];
+  assert.deepEqual(refs.map(symbolLookupKey).filter(Boolean), ["kr:005930", "us:AAPL"]);
+  assert.equal(symbolLookupKey({ market: "us", code: "MSFT", asset: "equity" }), "us:MSFT");
+  assert.equal(symbolLookupKey({ market: "us", code: "AAPL" }), "us:AAPL");
+
+  function Names() {
+    const nameOf = useSymbolNames(refs);
+    return React.createElement("ul", null, refs.slice(0, 3).map(({ market, code, asset }) =>
+      React.createElement("li", { key: code }, nameOf(market, code, asset))
+    ));
+  }
+  assert.equal(
+    renderToStaticMarkup(React.createElement(Names)),
+    "<ul><li>코스피 지수</li><li>코스닥 지수</li><li>S&amp;P 500</li></ul>",
+  );
+});
 
 test("OBS-S1 optional campaign evidence validates counts and times without breaking old responses", () => {
   const evidence = { started_at: "2026-09-04T01:00:00Z", finished_at: null, retry_pending: true, stopped_reason: "collectors_paused", issue_counts: { kis_scale_mismatch: 1 }, issue_counts_by_timeframe: { W: { kis_scale_mismatch: 1 } } };

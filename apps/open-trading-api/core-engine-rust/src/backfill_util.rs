@@ -331,7 +331,8 @@ mod tests {
 
     #[test]
     fn progress_roundtrips_and_falls_back_to_default() {
-        let dir = std::env::temp_dir().join(format!("bfu-progress-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("bfu-progress");
+        let dir = fixture_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("store").join("_progress.json");
         // Missing file → Default.
@@ -359,7 +360,8 @@ mod tests {
 
     #[test]
     fn write_atomic_creates_parents_and_replaces_content() {
-        let dir = std::env::temp_dir().join(format!("bfu-atomic-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("bfu-atomic");
+        let dir = fixture_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("krx").join("005930.csv");
         write_atomic(&path, "1,2\n").unwrap();

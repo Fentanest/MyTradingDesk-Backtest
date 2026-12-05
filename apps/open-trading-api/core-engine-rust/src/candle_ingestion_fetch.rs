@@ -1862,7 +1862,8 @@ mod tests {
 
     #[tokio::test]
     async fn uncover_domestic_index_maps_request_code_and_rejects_unsupported_before_transport() {
-        let root = std::env::temp_dir().join(format!("uncover-index-map-{}",crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("uncover-index-map");
+        let root = root_dir.to_path_buf();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let requests = seen.clone();
@@ -1910,7 +1911,8 @@ mod tests {
     // Opus I2 through the actual N1 fetcher and signed coordinator transport.
     #[tokio::test]
     async fn cal0i_fix1_n1_us_equity_period_reaches_transport_without_window() {
-        let root = std::env::temp_dir().join(format!("cal0i-fix1-n1-{}", std::process::id()));
+        let root_dir = crate::test_temp::TestTempDir::new("cal0i-fix1-n1");
+        let root = root_dir.to_path_buf();
         let root = root.to_str().unwrap();
         std::fs::create_dir_all(root).unwrap();
         let _owner = crate::series_ledger_store::test_owner(root);
@@ -2002,7 +2004,8 @@ mod tests {
     }
 
     async fn w3c_index_resume(old_staging: bool) {
-        let root = std::env::temp_dir().join(format!("idxus-weekly-{}-{}", std::process::id(), old_staging));
+        let root_dir = crate::test_temp::TestTempDir::new("idxus-weekly");
+        let root = root_dir.to_path_buf();
         let root = root.to_str().unwrap();
         std::fs::create_dir_all(root).unwrap();
         let _owner = crate::series_ledger_store::test_owner(root);

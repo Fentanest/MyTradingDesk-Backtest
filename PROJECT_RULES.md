@@ -1,6 +1,6 @@
 # PROJECT_RULES.md — 공통 운영 정책 정본
 
-정책 버전: 2026-11-28(「에이전트 배정·검수」 신설: 총괄 → 부총괄 Neon → 구현자(Sol 주력·병렬 시 Sonnet), 검수는 지시한 Neon, 통합 직전 총괄 감사, 어려운 작업은 Neon 직접 수정·Opus 검수, 5회 규칙(Opus 임시 구현 대체), 화면·운영 전용 Neon, 대리(임시) 총괄 Neon, 조사 Hydrogen, Sol·Astra 6.2·Fable 5-2, 작업 공간 정리; 이전 2026-11-17(「임시 파일 — `/tmp` 는 램디스크가 아니다」 신설: 임시 산출물은 만든 쪽이 쓰고 나면 삭제, 증거는 팀 기록 폴더로; 이전 2026-11-13: 「환경 전제 — 이 호스트는 제품 준비 공간」 신설: 실사용 전제의 질문·안내 금지; 이전 2026-11-12: 「원인 수리 원칙 — 우회·덮기 절대 금지」 신설: 원인 파악·해소가 의무, 증상만 덮는 구현·판정·시험 삭제 금지; 이전 2026-11-09: 실행 표면 herdr → Paseo, 에이전트 이름 명칭·정본은 런북 §0 표(Paseo 프로필 미사용); Muse(OpenCode)는 사용자가 요구하기 전 호출 금지; Gemini argon 우선·한도 초과 시 3.8 Flash; 이전 2026-11-02: GitHub 보관 1일, Jev 제거, 검수 배정 — 계획 검토 Astra·정식 검수 Sol/Sonnet 교차·같은 오류 3회 수정 실패 시 Astra, 구현 주력 Sol·Sonnet, 3회 실패 Opus 임시 구현, 열린 권한; 2026-10-03 Codex 지시 제한). 이 파일은 역할·승인·증거·검수·종료 정책의 정본이다. 실제 모델 지정은 런북 §0 표(Paseo 실행값)와 `docs/agent-ops-config.json`(보조 실행기 설정, 같은 값), 역할별 행동은 `CLAUDE.md`·`AGENTS.md`·`GEMINI.md`, 호출 방법은 `docs/agent-dispatch-runbook.md`를 따른다. 정책을 역할 파일·스킬에서 다시 정의하지 않는다. 최신 명시적 사용자 지시가 우선하며, 환경의 안전 제한을 문서로 우회하지 않는다. 규칙 참조는 제목으로 한다.
+정책 버전: 2026-12-05(모델 교체: Sol → OpenCode DeepSeek V4.1 Flash, Astra → Gemini Neon, Terra → Gemini 4 Hydrogen(antigravity), Muse → OpenCode Hy4 Flash; OpenCode 의 DeepSeek·Hy4 Flash 는 사고 수준 `high` 로 호출; 이전 2026-11-28(「에이전트 배정·검수」 신설: 총괄 → 부총괄 Neon → 구현자(Sol 주력·병렬 시 Sonnet), 검수는 지시한 Neon, 통합 직전 총괄 감사, 어려운 작업은 Neon 직접 수정·Opus 검수, 5회 규칙(Opus 임시 구현 대체), 화면·운영 전용 Neon, 대리(임시) 총괄 Neon, 조사 Hydrogen, Sol·Astra 6.2·Fable 5-2, 작업 공간 정리; 이전 2026-11-17(「임시 파일 — `/tmp` 는 램디스크가 아니다」 신설: 임시 산출물은 만든 쪽이 쓰고 나면 삭제, 증거는 팀 기록 폴더로; 이전 2026-11-13: 「환경 전제 — 이 호스트는 제품 준비 공간」 신설: 실사용 전제의 질문·안내 금지; 이전 2026-11-12: 「원인 수리 원칙 — 우회·덮기 절대 금지」 신설: 원인 파악·해소가 의무, 증상만 덮는 구현·판정·시험 삭제 금지; 이전 2026-11-09: 실행 표면 herdr → Paseo, 에이전트 이름 명칭·정본은 런북 §0 표(Paseo 프로필 미사용); Muse(OpenCode)는 사용자가 요구하기 전 호출 금지; Gemini argon 우선·한도 초과 시 3.8 Flash; 이전 2026-11-02: GitHub 보관 1일, Jev 제거, 검수 배정 — 계획 검토 Astra·정식 검수 Sol/Sonnet 교차·같은 오류 3회 수정 실패 시 Astra, 구현 주력 Sol·Sonnet, 3회 실패 Opus 임시 구현, 열린 권한; 2026-10-03 Codex 지시 제한). 이 파일은 역할·승인·증거·검수·종료 정책의 정본이다. 실제 모델 지정은 런북 §0 표(Paseo 실행값)와 `docs/agent-ops-config.json`(보조 실행기 설정, 같은 값), 역할별 행동은 `CLAUDE.md`·`AGENTS.md`·`GEMINI.md`, 호출 방법은 `docs/agent-dispatch-runbook.md`를 따른다. 정책을 역할 파일·스킬에서 다시 정의하지 않는다. 최신 명시적 사용자 지시가 우선하며, 환경의 안전 제한을 문서로 우회하지 않는다. 규칙 참조는 제목으로 한다.
 
 ## 제품 계약 — 변경하지 않는다
 
@@ -49,14 +49,14 @@
 | Claude 총괄(Fable 또는 실제 확인한 Opus, 사용자가 Paseo 에서 직접 띄움; 부재 시 Neon 이 대리 총괄) | 요구·범위·완료 기준, 일 묶기와 Neon 발주·감독, 통합 직전 감사·최종 판정, 통합·원격 push, 계획·운영 문서 유지보수, 외부 에이전트의 Paseo 기동·회수 |
 | 부총괄 Neon(`gemini-4-neon-high`) | 받은 묶음의 원인 찾기·코드 파악, 구현자 지시, 검수, 총괄 보고. 제품 코드는 어려운 작업일 때만 직접 고친다 |
 | 화면 전용 Neon(`neon-screen`)·운영 전용 Neon(`neon-ops`) | 실제 화면 재순회·버그 재현 / 서비스 기동·전환·Docker 이미지 배포·승인된 운영 명령. 한도면 Opus 전용 세션 |
-| Sol(`gpt-6.2-sol`, 런북 §0 Sol) | **구현 주력**: 제품 코드·테스트·설정 구현, 국소 검사, 자기 작업 브랜치의 보존용 커밋 |
+| Sol(`opencode-go/deepseek-v4.1-flash`, 사고 수준 `high`, 런북 §0 Sol) | **구현 주력**: 제품 코드·테스트·설정 구현, 국소 검사, 자기 작업 브랜치의 보존용 커밋 |
 | Sonnet(`claude-sonnet-5-5`, 런북 §0 Sonnet) | **구현자**: 여러 일을 병렬로 할 때 Sol 과 함께 구현·국소 검사·자기 작업 브랜치 보존용 커밋 |
 | Opus 5.5(`claude-opus-5-5`, 런북 §0 Opus) | Neon 이 직접 고친 것의 검수, 디자인, 화면·운영 전용 Neon 한도 시 그 일 |
-| Astra(`gpt-6.2-astra`, 런북 §0 Astra) | 구현하지 않는다. **`!계획!`·`!계획만!`과 큰 기능의 계획 기술 검토·반박**, 5회 규칙 끝 단계의 원인·설계 검토 |
+| Astra(`gemini-4-neon-high`, 런북 §0 Astra) | 구현하지 않는다. **`!계획!`·`!계획만!`과 큰 기능의 계획 기술 검토·반박**, 5회 규칙 끝 단계의 원인·설계 검토 |
 | Hydrogen(`gemini-4-hydrogen-high`, 한도 초과 시 Flash `gemini-3.8-flash-high`) | 코드·문서·외부 자료 조사, 원문 수집, 지정 시각 검토, 필요한 보충 분석 |
-| Terra(`gpt-6.1-terra`, 런북 §0 Terra) | Hydrogen·Flash 모두 실제 한도 초과가 확인된 경우의 조사 대체 |
+| Terra(`gemini-4-hydrogen-high`, 런북 §0 Terra) | Hydrogen·Flash 모두 실제 한도 초과가 확인된 경우의 조사 대체 |
 | Fable(`claude-fable-5-2`, 런북 §0 Fable) | 총괄 1순위. 총괄이 하위 에이전트로 부를 때는 조언만 하며 검수·구현 배정을 대신하지 않는다 |
-| Muse(OpenCode, `opencode-go/muse-spark-1.3-contributor`) | **사용자가 호출을 요구하기 전에는 부르지 않는다.** 요구받으면 그 일만 맡고 기본 배정을 대신하지 않는다(2026-11-09 사용자 지시) |
+| Muse(OpenCode, `opencode-go/hy4-flash`, 사고 수준 `high`) | **사용자가 호출을 요구하기 전에는 부르지 않는다.** 요구받으면 그 일만 맡고 기본 배정을 대신하지 않는다(2026-11-09 사용자 지시) |
 | 일반 프로그램 | 원문 추출·해시·개수·변경량·상태·중복 발주 차단, 정해진 조건의 실행기 호출 |
 
 총괄 Claude 세션은 제품 구현을 직접 맡지 않는다. 구현·검수 배정은 「에이전트 배정·검수」(2026-11-28 사용자 결정)를 따른다. 구현자(Sol·Sonnet)는 자기 작업 브랜치 수정·보존용 커밋만 하고 push·통합·배포는 하지 않는다. 조사(Hydrogen·Flash·Terra) 결과는 검수나 감사 자체가 아니다. 임시 재현과 제품 변경은 구분한다. 사용자가 명시한 문서·스킬·운영 보조 코드 유지보수는 해당 범위의 예외이며 일반 제품 구현·배포 권한으로 확대하지 않는다.
@@ -87,13 +87,13 @@
 | 실제 화면 재순회·버그 재현 | 화면 전용 Neon(`neon-screen`) | `gemini-4-neon-high` |
 | 서비스 기동·전환(cutover)·Docker 이미지 배포·승인된 운영 명령 | 운영 전용 Neon(`neon-ops`) | `gemini-4-neon-high` |
 | Claude 총괄이 없을 때의 대리(임시) 총괄 | Neon(`neon-deputy`, 묶음 Neon과 다른 세션) | `gemini-4-neon-high` |
-| 구현 주력 | Sol | `gpt-6.2-sol` |
+| 구현 주력 | Sol | `opencode-go/deepseek-v4.1-flash`(사고 수준 `high`) |
 | 구현(여러 일을 병렬로 할 때 함께) | Sonnet | `claude-sonnet-5-5` |
 | Neon이 직접 고친 것의 검수, 디자인, 화면·운영 전용 Neon이 한도일 때 그 일(`opus-screen`·`opus-ops`) | Opus | `claude-opus-5-5` |
-| `!계획!`·`!계획만!`과 큰 기능의 계획 기술 검토·반박, 5회 규칙 끝 단계 | Astra | `gpt-6.2-astra` |
-| 조사(우선) → 한도 초과 시 → 그것도 한도 초과 시 | Hydrogen → Flash → Terra | `gemini-4-hydrogen-high` → `gemini-3.8-flash-high` → `gpt-6.1-terra` |
+| `!계획!`·`!계획만!`과 큰 기능의 계획 기술 검토·반박, 5회 규칙 끝 단계 | Astra | `gemini-4-neon-high` |
+| 조사(우선) → 한도 초과 시 → 그것도 한도 초과 시 | Hydrogen → Flash → Terra | `gemini-4-hydrogen-high` → `gemini-3.8-flash-high` → `gemini-4-hydrogen-high` |
 | 자문(필요할 때만) | Fable | `claude-fable-5-2` |
-| 사용자가 호출을 요구한 일만 | Muse | `opencode-go/muse-spark-1.3-contributor` |
+| 사용자가 호출을 요구한 일만 | Muse | `opencode-go/hy4-flash`(사고 수준 `high`) |
 
 - **누가 누구를 띄우나:** 총괄은 묶음 Neon, 화면 전용 Neon, 운영 전용 Neon, Astra, 조사, Fable, 그리고 아래 「작은 일」의 구현자를 띄운다. 묶음 Neon은 자기 묶음의 구현자(Sol 주력, 여러 일을 병렬로 할 때 Sonnet도 함께), 자기가 직접 고친 것을 검수할 Opus, 그 묶음에 필요한 조사(Hydrogen 순서)를 띄운다. 디자인 Opus는 총괄이 발주서에 적었을 때 묶음 Neon이 띄운다. Muse는 사용자가 호출을 요구하기 전에는 부르지 않는다.
 - **묶기:** 같은 코드·기능을 건드리는 일은 한 묶음으로 Neon 하나에게 맡기고, 서로 닿지 않는 일은 묶음마다 Neon을 따로 띄운다. 총괄은 발주서에 그 묶음이 맡는 파일·기능과, 함께 쓰는 자원 가운데 그 묶음이 쓸 것(공용 API·타입·상태·생성기·lock 같은 공용 파일, Compose 프로젝트·Redis·포트·데이터 경로, 운영 서비스·운영 데이터)을 적는다. 적히지 않은 것이 필요하면 Neon은 쓰지 않고 총괄에게 요청한다. 같은 파일을 두 묶음이 동시에 고치지 않는다.
@@ -112,7 +112,7 @@
 - **한도:** 묶음 Neon이 한도에 걸리면 다른 모델로 대신 띄우지 않고 총괄(또는 대리 총괄)이 그 묶음의 Neon 몫을 직접 이어받는다.
 - **대리(임시) 총괄:** Claude 총괄이 없을 때(사용량 소진 등)는 Neon이 대리 총괄을 맡는다(Astra 대리 총괄을 대체). 사용자가 띄우거나, 총괄이 물러나기 전에 `.team/HANDOFF.md`를 고쳐 쓰고 띄운다. 묶음 Neon과 다른 세션으로 띄워, 자기가 검수한 묶음을 자기가 감사하지 않게 한다. 총괄 몫(묶기·발주·감독·통합 직전 감사·통합·`.team` 갱신)을 하고, 원격 push·배포는 사용자 승인 범위 안에서만 한다. Claude 총괄이 돌아오면 `HANDOFF.md` 맨 위 현황으로 인계한다.
 - **정리:** 각자 자기가 띄운 에이전트만 `archive_agent`로 정리하고, 그 일에 쓴 작업 공간도 `archive_workspace`로 정리해 사이드바에서 뺀다. 작업 공간 정리는 폴더를 지우지 않으므로(2026-11-28 실측) worktree는 합쳐졌고 남길 파일이 없음을 확인한 뒤 `git worktree remove`로 따로 지운다. 아직 쓰는 에이전트가 있는 작업 공간과 여러 세션이 함께 쓰는 홈 폴더 작업 공간은 정리하지 않는다.
-- **결정 기록:** 사용자 결정은 결정 담당 세션이 `~/projects/mytradingdesk/.team/decisions.md`에 적는다(사용자가 만든다). 그 세션이 생기기 전에는 총괄이 적는다. 총괄과 Neon은 지난 결정을 기억으로 쓰지 않고 결정 담당 세션(없으면 `decisions.md`)에 조회한다. 사용자에게 새로 물을 일은 Neon이 총괄에게 올린다.
+- **결정 기록(2026-12-05 사용자 지시 — safetyreport 와 같은 운용):** 결정 기록 세션은 Paseo 사이드바에 보이는 작업 공간 「mytradingdesk 결정사항 (Hermes Haiku 5.5)」(프로젝트 홈 `~/projects/mytradingdesk`, isolation=local, background 아님)의 Hermes 세션 하나(`hermes-haiku-decisions · mytradingdesk 결정사항`, `hermes/anthropic:claude-haiku-5-5`, thinking `high`, mode `accept_edits`)다. ① `~/projects/mytradingdesk/.team/decisions.md`(두 저장소 공용)와 결정 요약은 **이 세션만** 고친다. ② 총괄은 사용자에게 물을 결정을 이 세션에 보내고, 이 세션이 사용자에게 묻는다. ③ 사용자의 답은 원문과 D번호로 적고 총괄에게 `[결정 D번호]`로 알린다. ④ 총괄·Neon·하위 작업자는 지난 결정을 기억으로 쓰지 않고 이 세션에 조회한다. 사용자에게 새로 물을 일은 Neon이 총괄에게 올린다. 역할서 `~/projects/mytradingdesk/.team/briefs/decision-session.md`. Paseo 를 쓸 수 없을 때만 총괄이 `decisions.md` 에 임시로 적고 복구 뒤 이 세션에 넘긴다.
 - 에이전트 제목은 `<에이전트>-<작업>`으로 단다(예: `neon-<작업>`, `neon-screen`, `neon-ops`, `neon-deputy`, `sol-<작업>`, `sonnet-<작업>`, `opus-review-<작업>`, `hydrogen-<작업>`, `astra-plan-<작업>`). 실행값과 절차는 호출 런북 §0이다.
 
 ## 검수의 기준
@@ -141,7 +141,7 @@ A+B 검수 중 C가 추가되면 A+B의 고정 검수는 유지하고 C는 별�
 
 ## 외부 에이전트 실행 — Paseo·열린 권한
 
-2026-10-26·10-28·10-31 사용자 지시, 2026-11-09 실행 표면을 herdr 에서 Paseo 로 전환. 외부 에이전트(Neon·Sol·Sonnet·Opus·Astra·Hydrogen·Flash·Terra·Fable, 사용자가 요구한 Muse)는 사용자가 직접 볼 수 있게 **Paseo 에이전트로** 띄운다. 권한 질문·샌드박스 우회 모드(Codex `full-access`, Claude `bypassPermissions`, antigravity `full-access`, OpenCode `build`; CLI 대체 경로의 Codex `--dangerously-bypass-approvals-and-sandbox`, Claude·agy `--dangerously-skip-permissions`)는 사용자가 명시 승인했다. 권한은 **최대 허용**(2026-10-31): 작업자는 작업서의 일에 필요한 명령(자기 브랜치 커밋, 네트워크, 패키지 설치, docker·`sudo`, 운영 데이터 읽기, 지정 운영 단계 실행)을 질문 없이 한다. 남기는 금지는 비밀값 출력·전송, 실주문·주문 API, 승인 없는 push·출고, 운영 데이터 삭제·수동 수정(지정 운영 단계 제외), 다른 작업의 worktree 쓰기, 전역 설정 변경, 공용 서비스 재시작뿐이다. 승인은 질문 없이 실행할 권한이지 역할 확대가 아니다. 절차·에이전트 표는 호출 런북 §0, Paseo 를 못 쓸 때만 companion 직접 호출·`agy -p` 대체 경로를 쓴다.
+2026-10-26·10-28·10-31 사용자 지시, 2026-11-09 실행 표면을 herdr 에서 Paseo 로 전환. 외부 에이전트(Neon·Sol·Sonnet·Opus·Astra·Hydrogen·Flash·Terra·Fable, 사용자가 요구한 Muse)는 사용자가 직접 볼 수 있게 **Paseo 에이전트로** 띄운다. 권한 질문·샌드박스 우회 모드(Claude `bypassPermissions`, antigravity `full-access`, OpenCode `build`+auto_accept, Hermes `accept_edits`; CLI 대비 경로의 `opencode run --auto`, Claude·agy `--dangerously-skip-permissions`)는 사용자가 명시 승인했다. 권한은 **최대 허용**(2026-10-31): 작업자는 작업서의 일에 필요한 명령(자기 브랜치 커밋, 네트워크, 패키지 설치, docker·`sudo`, 운영 데이터 읽기, 지정 운영 단계 실행)을 질문 없이 한다. 남기는 금지는 비밀값 출력·전송, 실주문·주문 API, 승인 없는 push·출고, 운영 데이터 삭제·수동 수정(지정 운영 단계 제외), 다른 작업의 worktree 쓰기, 전역 설정 변경, 공용 서비스 재시작뿐이다. 승인은 질문 없이 실행할 권한이지 역할 확대가 아니다. 절차·에이전트 표는 호출 런북 §0, Paseo 를 못 쓸 때만 런북 §2 CLI 대비 경로(`opencode run`·`claude -p`)·§3 `agy -p` 를 쓴다(2026-12-05 Codex 해지로 companion·`codex_direct.py`·`codex exec` 폐지).
 
 ## 작업 공간·병렬 구현·인계
 

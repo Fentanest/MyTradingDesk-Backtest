@@ -684,9 +684,9 @@ pub fn read_required(
     )
 }
 
-/// Benchmark history retains the v2 codec's row provenance/hash validation.
+/// Consumers of canonical provider rows retain the v2 codec's provenance/hash validation.
 /// Other historical consumers keep their existing six/ten-column interpretation.
-pub(crate) fn read_required_benchmark(
+pub(crate) fn read_required_verified(
     data_root: &str,
     key: HistoricalKey,
     sink: &dyn BackfillSink,
@@ -972,7 +972,8 @@ mod tests {
 
     #[test]
     fn missing_store_emits_typed_request_instead_of_fallback() {
-        let root = std::env::temp_dir().join(format!("historical-reader-{}", std::process::id()));
+        let root_dir = crate::test_temp::TestTempDir::new("historical-reader");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let sink = RecordingSink::default();
         let result = read_required(&root.to_string_lossy(), key(), Some(100), Some(200), &sink);
@@ -1004,7 +1005,8 @@ mod tests {
 
     #[test]
     fn reader_rejects_invalid_rows_and_never_emits_a_broker_request() {
-        let root = std::env::temp_dir().join(format!("historical-invalid-{}", std::process::id()));
+        let root_dir = crate::test_temp::TestTempDir::new("historical-invalid");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let path = key().store_path(&root.to_string_lossy()).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1042,7 +1044,8 @@ mod tests {
 
     #[test]
     fn reader_requires_full_requested_coverage() {
-        let root = std::env::temp_dir().join(format!("historical-cover-{}", std::process::id()));
+        let root_dir = crate::test_temp::TestTempDir::new("historical-cover");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let path = key().store_path(&root.to_string_lossy()).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1063,10 +1066,8 @@ mod tests {
 
     #[test]
     fn stale_index_minute_store_emits_miss_for_calendar_required_end() {
-        let root = std::env::temp_dir().join(format!(
-            "historical-index-minute-stale-{}",
-            std::process::id()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("historical-index-minute-stale");
+        let root = root_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let minute_key = HistoricalKey {
             asset: AssetClass::IndexKr,
@@ -1106,8 +1107,8 @@ mod tests {
 
     #[test]
     fn n7f_history_cache_reuses_only_a_proven_generation_and_covering_range() {
-        let root =
-            std::env::temp_dir().join(format!("n7f-history-proof-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("n7f-history-proof");
+        let root = root_dir.to_path_buf();
         let data_root = root.to_string_lossy().into_owned();
         let path = key().store_path(&data_root).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1237,8 +1238,8 @@ mod tests {
 
     #[test]
     fn n13_f3_in_place_history_change_invalidates_warm_proof() {
-        let root =
-            std::env::temp_dir().join(format!("n13-f3-in-place-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("n13-f3-in-place");
+        let root = root_dir.to_path_buf();
         let data_root = root.to_string_lossy().into_owned();
         let path = key().store_path(&data_root).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1278,8 +1279,8 @@ mod tests {
 
     #[test]
     fn n13_f3_warm_io_counters_and_in_place_revalidation() {
-        let root =
-            std::env::temp_dir().join(format!("n13-f3-warm-io-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("n13-f3-warm-io");
+        let root = root_dir.to_path_buf();
         let data_root = root.to_string_lossy().into_owned();
         let path = key().store_path(&data_root).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1331,10 +1332,8 @@ mod tests {
 
     #[test]
     fn n13_f2_f1_f3_cutover_generation_invalidates_proof_bearing_cache() {
-        let root = std::env::temp_dir().join(format!(
-            "n13-f2-f1-f3-cutover-{}",
-            crate::candle_wal::tx_id()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n13-f2-f1-f3-cutover");
+        let root = root_dir.to_path_buf();
         let data_root = root.to_string_lossy().into_owned();
         let path = key().store_path(&data_root).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1421,10 +1420,8 @@ mod tests {
 
     #[test]
     fn n13_f4_eviction_reclaims_legacy_and_historical_indexes() {
-        let root = std::env::temp_dir().join(format!(
-            "n13-f4-index-reclaim-{}",
-            crate::candle_wal::tx_id()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n13-f4-index-reclaim");
+        let root = root_dir.to_path_buf();
         let data_root = root.to_string_lossy().into_owned();
         std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
         std::fs::write(
@@ -1515,11 +1512,8 @@ mod tests {
                 Ok(())
             }
         }
-        let root = std::env::temp_dir().join(format!(
-            "n7f-stale-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root_dir = crate::test_temp::TestTempDir::new("n7f-stale");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(root.join("candle-store/krx/1m")).unwrap();
         std::fs::write(
             root.join("candle-store/krx/1m/005930.csv"),
@@ -1550,7 +1544,8 @@ mod uncover_d2_optional_tests {
     use super::*;
     #[test]
     fn uncover_d2_optional_reader_keeps_damage_distinct_from_absence() {
-        let root=std::env::temp_dir().join(format!("uncover-d2-{}",crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("uncover-d2");
+        let root = root_dir.to_path_buf();
         let key=HistoricalKey{asset:AssetClass::EquityUs,market:"us".into(),symbol:"AAPL".into(),timeframe:"D".into()};
         let path=key.store_path(root.to_str().unwrap()).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

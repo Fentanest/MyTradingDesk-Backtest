@@ -173,6 +173,7 @@ type lsOverseasSymbolCache struct {
 
 var (
 	errLSOverseasSymbolsLoading = errors.New("ls overseas symbol master loading")
+	errLSOverseasSymbolNotFound = errors.New("ls overseas symbol not found")
 	errLSOverseasNoClient       = errors.New("ls client not configured")
 )
 
@@ -297,10 +298,6 @@ func lsOverseasSymbolSearchHandler(store *lsOverseasSymbolStore) fiber.Handler {
 		// lsOverseasProbeWait and a later result is merged by the next search;
 		// without one it waits for the probe as before.
 		masterHasTicker := false
-		// g3104 has no documented "no such symbol" reply (F7): a probe that
-		// did not find the ticker leaves the answer unconfirmed (partial),
-		// unless another venue's probe found it — a valid exact match is then
-		// in the answer (this does not prove the other venue has none).
 		probeIncomplete, probeFound := false, false
 		for _, row := range items {
 			if strings.EqualFold(row.Symbol, upperQuery) && row.Exchange != "" && matchesExchange(row) {
@@ -331,6 +328,9 @@ func lsOverseasSymbolSearchHandler(store *lsOverseasSymbolStore) fiber.Handler {
 						probeIncomplete = true
 						continue
 					}
+				}
+				if errors.Is(probe.err, errLSOverseasSymbolNotFound) {
+					continue
 				}
 				if probe.err != nil {
 					// Not kept by store.probe, so the next same search asks LS again.
@@ -427,8 +427,8 @@ const (
 )
 
 // probe returns the shared g3104 check for exchcd+symbol, starting it in the
-// background unless one is in flight or a found listing is younger than
-// lsOverseasProbeTTL. Any other outcome is not kept, so the next search retries.
+// background unless one is in flight or a listing or confirmed miss is cached
+// within lsOverseasProbeTTL. Failures are retried by the next search.
 func (s *lsOverseasSymbolStore) probe(profile string, exchcd string, symbol string) *lsOverseasProbe {
 	key := exchcd + symbol
 	now := time.Now()
@@ -440,7 +440,8 @@ func (s *lsOverseasSymbolStore) probe(profile string, exchcd string, symbol stri
 	if probe := s.probes[key]; probe != nil {
 		select {
 		case <-probe.done:
-			if probe.err == nil && now.Sub(probe.at) < lsOverseasProbeTTL {
+			if now.Sub(probe.at) < lsOverseasProbeTTL &&
+				(probe.err == nil || errors.Is(probe.err, errLSOverseasSymbolNotFound)) {
 				return probe
 			}
 		default:
@@ -481,16 +482,31 @@ func (s *lsOverseasSymbolStore) probeTicker(ctx context.Context, profile string,
 		},
 	}
 	_, raw, err := s.client.Call(ctx, profile, "/overseas-stock/market-data", "g3104", body)
-	// Only a listing block is a result. Transport, code and schema errors
-	// and every other reply are failed lookups; none confirms "no such symbol".
+	// Check the broker status for both listings and confirmed misses.
+	if transport, ok := raw["_ls_transport"]; ok {
+		if status := asString(asMap(transport)["http_status"]); status != "200" {
+			if err != nil {
+				return lsOverseasSymbol{}, err
+			}
+			return lsOverseasSymbol{}, fmt.Errorf("ls g3104 unexpected HTTP status %q", status)
+		}
+	}
+	if lsG3104ConfirmsSymbolAbsent(raw, err) {
+		return lsOverseasSymbol{}, errLSOverseasSymbolNotFound
+	}
 	if err != nil {
 		return lsOverseasSymbol{}, err
 	}
 	block := asMap(raw["g3104OutBlock"])
 	// The client passes IGW40011 without an OutBlock check; it is not a
 	// documented g3104 reply, and an empty or null block names no listing.
-	if code := strings.TrimSpace(asString(raw["rsp_cd"])); code == "IGW40011" || strings.TrimSpace(asString(block["symbol"])) == "" {
+	blockSymbol, isString := block["symbol"].(string)
+	blockSymbol = strings.TrimSpace(blockSymbol)
+	if code := asString(raw["rsp_cd"]); code == "IGW40011" || !isString || blockSymbol == "" {
 		return lsOverseasSymbol{}, fmt.Errorf("ls g3104 reply without listing data (rsp_cd %s)", code)
+	}
+	if !strings.EqualFold(blockSymbol, strings.TrimSpace(symbol)) {
+		return lsOverseasSymbol{}, errors.New("ls g3104 reply with a different symbol")
 	}
 	hasExchangeHint := firstNonEmptyString(
 		asString(block["exchcd"]),
@@ -500,9 +516,6 @@ func (s *lsOverseasSymbolStore) probeTicker(ctx context.Context, profile string,
 		asString(block["exchname"]),
 	) != ""
 	row := parseLSOverseasSymbol(block)
-	if row.Symbol == "" {
-		row.Symbol = symbol
-	}
 	if row.KeySymbol == "" {
 		row.KeySymbol = exchcd + symbol
 	}
@@ -520,6 +533,19 @@ func (s *lsOverseasSymbolStore) probeTicker(ctx context.Context, profile string,
 		row.Currency = "USD"
 	}
 	return row, nil
+}
+
+// M1 observed this g3104 reply on both exchange groups. The shared LS client
+// returns the parsed reply alongside a schema error for the missing block.
+func lsG3104ConfirmsSymbolAbsent(raw map[string]any, err error) bool {
+	if raw == nil || (err != nil && err.Error() != "ls response schema: expected g3104 OutBlock is missing") {
+		return false
+	}
+	blockValue := raw["g3104OutBlock"]
+	block := asMap(blockValue)
+	return asString(raw["rsp_cd"]) == "00000" &&
+		asString(raw["rsp_msg"]) == "[g3104] 해당종목이 없습니다." &&
+		(blockValue == nil || (block != nil && len(block) == 0))
 }
 
 // load returns the last complete master immediately (with its fetch time) and

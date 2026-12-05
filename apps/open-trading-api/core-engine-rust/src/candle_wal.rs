@@ -444,11 +444,20 @@ pub fn readable(path: &Path) -> bool {
 /// A marker or absent proof is not evidence of damage. Check the actual
 /// transaction/CSV and the owner's confirmed recovery state instead.
 pub(crate) fn check_readable(path: &Path) -> Result<()> {
+    check_readable_with_csv_sha(path, file_sha)
+}
+
+/// A reader with a verified CSV generation can supply its exact image hash.
+/// WAL and ledger evidence are still read and checked against that image.
+pub(crate) fn check_readable_with_csv_sha(
+    path: &Path,
+    csv_sha: impl FnOnce(&Path) -> Result<Option<String>>,
+) -> Result<()> {
     if let Some(store) = path.ancestors().find(|p| p.file_name().is_some_and(|n| n == "candle-store")) {
         if let Some(root) = store.parent().and_then(Path::to_str) {
             let c = coordinate(root, path)?;
             if let Some(owner) = read_owner(root, &c)? {
-                check_transaction_data(root, &c, &owner.try_read_view()?)?;
+                check_transaction_data_with_csv_sha(root, &c, &owner.try_read_view()?, csv_sha)?;
             }
         }
     }
@@ -477,6 +486,15 @@ pub(crate) fn check_recovery_state(root: &str, c: &str) -> Result<()> {
 /// Optional WAL/receipt absence permits ordinary received rows. An existing
 /// unfinished or damaged transaction, or contradictory values, does not.
 pub(crate) fn check_transaction_data(root: &str, c: &str, view: &ReadView) -> Result<()> {
+    check_transaction_data_with_csv_sha(root, c, view, file_sha)
+}
+
+fn check_transaction_data_with_csv_sha(
+    root: &str,
+    c: &str,
+    view: &ReadView,
+    csv_sha: impl FnOnce(&Path) -> Result<Option<String>>,
+) -> Result<()> {
     let wal = wal_path(root, c);
     if !wal.try_exists()? {
         // Missing WAL is allowed. A present receipt still cannot contradict
@@ -486,7 +504,7 @@ pub(crate) fn check_transaction_data(root: &str, c: &str, view: &ReadView) -> Re
             if let Some(receipt) = &coordinate.envelope.projection_receipt {
                 anyhow::ensure!(coordinate.receipt_binding == crate::series_ledger_store::reader::ReceiptBinding::Bound,
                     "recovery_conflict: ledger digest mismatch for {c}");
-                anyhow::ensure!(file_sha(&canonical(root, c)?)?.as_deref() == Some(receipt.new_sha.as_str()),
+                anyhow::ensure!(csv_sha(&canonical(root, c)?)?.as_deref() == Some(receipt.new_sha.as_str()),
                     "recovery_conflict: ledger/CSV checksum mismatch for {c}");
             }
         }
@@ -503,7 +521,7 @@ pub(crate) fn check_transaction_data(root: &str, c: &str, view: &ReadView) -> Re
     anyhow::ensure!(stored == c, "recovery_conflict: WAL coordinate mismatch for {c}");
     anyhow::ensure!(state.replacement_aborted || (state.committed && state.applied && state.last_applied), "recovery_pending: unapplied WAL for {c}");
     let expected = if state.replacement_aborted { old_sha.as_deref() } else { Some(new_sha.as_str()) };
-    anyhow::ensure!(file_sha(&canonical(root, c)?)?.as_deref() == expected, "recovery_conflict: WAL/CSV checksum mismatch for {c}");
+    anyhow::ensure!(csv_sha(&canonical(root, c)?)?.as_deref() == expected, "recovery_conflict: WAL/CSV checksum mismatch for {c}");
     if !state.replacement_aborted && view.selection() == StoreSelection::New && view.metadata_entry(c)?.is_some() {
         let coordinate = view.coordinate(c)?;
         if coordinate.envelope.projection_receipt.is_some() {
@@ -585,13 +603,44 @@ fn append(path: &Path, record: &Record) -> Result<()> {
     let mut hashed = length.to_vec();
     hashed.extend_from_slice(&payload);
     let checksum = hex::decode(sha(&hashed))?;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(MAGIC)?;
-    file.write_all(&length)?;
-    file.write_all(&checksum)?;
-    file.write_all(&payload)?;
-    file.sync_all()?;
-    crate::backfill_util::sync_parent(path)
+    let write_tail = |file: &mut fs::File| -> std::io::Result<()> {
+        file.write_all(&length)?;
+        file.write_all(&checksum)?;
+        file.write_all(&payload)
+    };
+    match OpenOptions::new().append(true).open(path) {
+        Ok(mut file) => {
+            anyhow::ensure!(file.metadata()?.len() >= HEADER as u64, "WAL has no valid frame");
+            file.write_all(MAGIC)?;
+            write_tail(&mut file)?;
+            file.sync_all()?;
+            crate::backfill_util::sync_parent(path)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(matches!(record, Record::Prepare { .. }), "WAL must begin with PREPARE");
+            use crate::series_ledger_store::paths::{AtomicMode, Dir};
+            let parent = std::path::absolute(path.parent().context("WAL parent missing")?)?;
+            let name = path.file_name().and_then(|s| s.to_str()).context("invalid WAL name")?;
+            // Create-only rename publishes one complete, synced frame. A crash
+            // during the write can leave only an unpublished .tmp sibling.
+            Dir::open_root(&parent)?.atomic_write_with(
+                name,
+                // SAFETY: geteuid takes no arguments and has no preconditions.
+                unsafe { libc::geteuid() },
+                AtomicMode::CreateOnly,
+                false,
+                HEADER + payload.len(),
+                |file| {
+                    file.write_all(MAGIC)?;
+                    #[cfg(test)]
+                    tests::first_prepare_checkpoint(path)?;
+                    write_tail(file)
+                },
+            )?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 fn frame(bytes: &[u8], at: usize) -> Option<(Record, usize)> {
     let header = bytes.get(at..at + HEADER)?;
@@ -617,6 +666,9 @@ fn records(path: &Path, _permit: &LegacyWritePermit) -> Result<Vec<Record>> {
         Err(e) => return Err(e.into()),
     };
     let (out, valid) = decode_records(&bytes)?;
+    // Without a valid frame, a torn old first write and a truncated committed
+    // journal can have identical bytes. Keep the evidence and fail closed.
+    anyhow::ensure!(valid > 0, "WAL has no valid frame");
     if valid != bytes.len() {
         let file = OpenOptions::new().write(true).open(path)?;
         file.set_len(valid as u64)?;
@@ -964,9 +1016,6 @@ fn commit_new_after_recovery<'a>(
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            permit
-                .handle()
-                .set_projection_pending(&c, Some("projection_incomplete"));
             permit.handle().check_startup_write()?;
             append(
                 &wal,
@@ -980,6 +1029,10 @@ fn commit_new_after_recovery<'a>(
                     replace_image: input.replace_image,
                 },
             )?;
+            permit
+                .handle()
+                .set_projection_pending(&c, Some("projection_incomplete"));
+            permit.handle().check_startup_write()?;
             #[cfg(test)]
             identity_cleanup::before_rename()?;
             fs::rename(&tmp, path)?;
@@ -2018,10 +2071,8 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    fn root(name: &str) -> String {
-        let root = std::env::temp_dir().join(format!("n7d-{name}-{}", tx_id()));
-        fs::create_dir_all(&root).unwrap();
-        root.to_string_lossy().into_owned()
+    fn root(name: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("n7d-{name}"))
     }
     fn candle(ts: i64, close: f64) -> Candle {
         Candle::new(ts, close, close + 1.0, close - 1.0, close, 100.0)
@@ -2070,7 +2121,8 @@ mod tests {
     #[test]
     #[ignore = "F2 explicit release performance measurement"]
     fn f2_merge_release_performance() {
-        let root = root("f2-perf");
+        let root_dir = root("f2-perf");
+        let root = root_dir.as_str().to_owned();
         for period in ["D", "W"] {
             let path = Path::new(&root).join(format!("candle-store/krx/{period}/005930.csv"));
             for n in [2000, 5000, 10000] {
@@ -2123,8 +2175,50 @@ mod tests {
     }
 
     #[test]
+    fn b44_completed_wal_truncated_to_zero_is_a_recovery_conflict() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        crate::provider_bad_rows::tests::initialize(&root);
+        let path = Path::new(&root).join("candle-store/krx/D/000020.csv");
+        let c = coordinate(&root, &path).unwrap();
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.)]);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows).unwrap();
+        }
+        let wal = wal_path(&root, &c);
+        let (tx, sha) = test_committed_receipt(&root, &c);
+        let view = owner.try_read_view().unwrap();
+        let receipt = view.coordinate(&c).unwrap().envelope.projection_receipt.unwrap();
+        assert_eq!((receipt.tx_id, receipt.new_sha), (tx, sha));
+        drop(view);
+        let filter = crate::provider_bad_rows::Filter {
+            symbol: Some("000020".into()),
+            ..Default::default()
+        };
+        let now = chrono::Utc::now();
+        check_readable(&path).unwrap();
+        let summary = crate::provider_bad_rows::summary(&root, &filter, now).unwrap();
+        assert_eq!(summary["approved_excluded_count"], 1);
+
+        let parked_wal = wal.with_extension("parked-wal");
+        fs::rename(&wal, &parked_wal).unwrap();
+        check_readable(&path).unwrap();
+        assert_eq!(crate::provider_bad_rows::summary(&root, &filter, now).unwrap(), summary);
+        fs::rename(&parked_wal, &wal).unwrap();
+
+        fs::OpenOptions::new().write(true).open(&wal).unwrap().set_len(0).unwrap();
+        let direct = check_readable(&path);
+        let warm = crate::provider_bad_rows::summary(&root, &filter, now);
+        assert!(format!("{:#}", direct.unwrap_err()).contains("recovery_conflict: damaged WAL"));
+        assert!(format!("{:#}", warm.unwrap_err()).contains("recovery_conflict: damaged WAL"));
+    }
+
+    #[test]
     fn p5b_kis_transition_preserves_legacy_segment_and_updates_kis_days() {
-        let root = root("p5b-cutover");
+        let root_dir = root("p5b-cutover");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
@@ -2174,7 +2268,8 @@ mod tests {
     #[test]
     fn p5i_f1_ls_last_period_hold_covers_index_and_equity() {
         for coordinate in ["candle-store/index/krx/M/001.csv", "candle-store/krx/M/005930.csv"] {
-            let root = root("p5i-f1-ls-tail");
+            let root_dir = root("p5i-f1-ls-tail");
+            let root = root_dir.as_str().to_owned();
             let _owner = crate::series_ledger_store::test_owner(&root);
             let path = Path::new(&root).join(coordinate);
             let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
@@ -2222,7 +2317,8 @@ mod tests {
 
     #[test]
     fn p5b_f2_confirmed_kis_split_after_ls_window_is_held() {
-        let root = root("p5b-f2-split");
+        let root_dir = root("p5b-f2-split");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
@@ -2266,7 +2362,8 @@ mod tests {
     #[test]
     fn p5b_f2_unknown_kis_overlap_is_held_for_u10() {
         const DAY: i64 = 1792713600; // 2026-10-23; post-aftermarket evidence remains required.
-        let root = root("p5b-f2-unknown");
+        let root_dir = root("p5b-f2-unknown");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
@@ -2301,7 +2398,8 @@ mod tests {
     #[test]
     fn p5b_f2_forming_kis_daily_can_become_confirmed() {
         const DAY: i64 = 1792713600; // 2026-10-23; pre-9/14 is archived under F2.
-        let root = root("p5b-f2-finalize");
+        let root_dir = root("p5b-f2-finalize");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
@@ -2367,7 +2465,8 @@ mod tests {
 
     #[test]
     fn f3_skipped_period_relabels_preserve_bucket_and_index() {
-        let root = root("f3-period-skip");
+        let root_dir = root("f3-period-skip");
+        let root = root_dir.as_str().to_owned();
         let path = Path::new(&root).join("candle-store/krx/W/005930.csv");
         // Two different KIS labels below a later LS boundary used to remove
         // the old row, skip insertion, then panic through the stale index.
@@ -2387,7 +2486,8 @@ mod tests {
     #[test]
     fn f1_provisional_retry_correction_and_final_protection() {
         const DAY: i64 = 1792713600; // F2 post-9/14 fixture.
-        let root = root("f1-observation");
+        let root_dir = root("f1-observation");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
@@ -2418,7 +2518,8 @@ mod tests {
     #[test]
     fn f1_regular_price_contradiction_and_changing_pages_stay_provisional() {
         const DAY: i64 = 1792713600; // F2 post-9/14 fixture.
-        let root = root("f1-contradiction");
+        let root_dir = root("f1-contradiction");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let minute_path = Path::new(&root).join("candle-store/krx/1m/005930.csv");
@@ -2475,6 +2576,31 @@ mod tests {
         recover_all(&root).unwrap();
     }
 
+    fn pause_crash_child(root: &str, stage: u8) -> std::io::Result<()> {
+        fs::write(Path::new(root).join("stage-hit"), stage.to_string())?;
+        loop {
+            std::thread::park();
+        }
+    }
+
+    pub(super) fn first_prepare_checkpoint(wal: &Path) -> std::io::Result<()> {
+        if !matches!(std::env::var("N7D_FIXTURE_STAGE").as_deref(), Ok("7")) {
+            return Ok(());
+        }
+        let root = std::env::var("N7D_FIXTURE_ROOT").unwrap();
+        let path = series(&root);
+        assert_eq!(wal, wal_path(&root, &coordinate(&root, &path).unwrap()));
+        // The writer is paused after writing MAGIC to a private file. A
+        // concurrent reader sharing this process's owner sees the old CSV.
+        std::thread::spawn(move || {
+            let rows = crate::candle_csv::read(&path).unwrap();
+            assert_eq!(rows[0].candle, candle(DAY, 100.0));
+        })
+        .join()
+        .unwrap();
+        pause_crash_child(&root, 7)
+    }
+
     #[test]
     fn crash_child() {
         let Ok(root) = std::env::var("N7D_FIXTURE_ROOT") else {
@@ -2499,10 +2625,7 @@ mod tests {
             &rows,
             |hit| {
                 if hit == stage {
-                    fs::write(Path::new(&root).join("stage-hit"), hit.to_string())?;
-                    loop {
-                        std::thread::park();
-                    }
+                    pause_crash_child(&root, hit)?;
                 }
                 Ok(())
             },
@@ -2511,7 +2634,8 @@ mod tests {
         panic!("crash fixture failed to reach stage");
     }
     fn crash(stage: u8) {
-        let root = root(&format!("crash-{stage}"));
+        let root_dir = root(&format!("crash-{stage}"));
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         create_parent(&path).unwrap();
@@ -2526,24 +2650,53 @@ mod tests {
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
-        while !Path::new(&root).join("stage-hit").exists() {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "child exited before stage {stage}"
-            );
-            assert!(Instant::now() < deadline, "child stage timeout");
+        let marker = Path::new(&root).join("stage-hit");
+        let expected = stage.to_string();
+        let hit = loop {
+            if fs::read_to_string(&marker).is_ok_and(|value| value == expected) {
+                break true;
+            }
+            if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                break false;
+            }
             std::thread::sleep(Duration::from_millis(10));
-        }
-        child.kill().unwrap();
+        };
+        // Reap the child before asserting: after publishing the marker it parks
+        // indefinitely, including when the parent timed out while descheduled.
+        let killed = child.kill();
         let status = child.wait().unwrap();
+        assert!(hit, "child did not reach stage {stage} before deadline: {status}");
+        killed.unwrap();
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(9));
+        let wal = wal_path(&root, &coordinate(&root, &path).unwrap());
+        if stage == 7 {
+            assert!(!wal.exists());
+            let has_magic_only = fs::read_dir(directory(&root)).unwrap().any(|entry| {
+                let path = entry.unwrap().path();
+                path.extension().is_some_and(|extension| extension == "tmp")
+                    && fs::read(path).unwrap().as_slice() == MAGIC
+            });
+            assert!(has_magic_only);
+        }
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &["005930"], &[]);
         recover_all(&root).unwrap();
-        if stage <= 3 {
+        if stage == 7 {
+            assert_eq!(fs::read_to_string(&path).unwrap(), old);
+            assert_eq!(crate::candle_csv::read(&path).unwrap()[0].candle, candle(DAY, 100.0));
+            let next = candle(DAY + 86400, 102.0);
+            let rows = proof_rows(&root, &path, "ls", &[next]);
+            let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            assert_eq!(merge(&permit, &root, &path, rows, "D", MergeMode::Upsert).unwrap(), 2);
+            assert_eq!(crate::candle_csv::read(&path).unwrap()[1].candle, next);
+            assert!(is_committed(&root, &coordinate(&root, &path).unwrap()));
+        } else if stage <= 3 {
             assert_eq!(fs::read_to_string(&path).unwrap(), old);
             if stage == 3 {
+                check_readable(&path).unwrap();
                 let queue = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
                 assert_eq!(queue.snapshot().len(), 1);
                 assert!(!is_committed(&root, &coordinate(&root, &path).unwrap()));
@@ -2571,6 +2724,33 @@ mod tests {
         crash(2);
     }
     #[test]
+    fn b44_crash_during_first_prepare_keeps_old_csv_readable_and_allows_next_merge() {
+        crash(7);
+    }
+
+    #[test]
+    fn b44_legacy_recovery_preserves_ambiguous_truncated_wal() {
+        let root_dir = root("ambiguous-first-frame");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let c = coordinate(&root, &path).unwrap();
+        let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+        let lock = crate::backfill_util::file_lock(&path);
+        let _csv = lock.try_lock().unwrap();
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        merge(&permit, &root, &path, rows, "D", MergeMode::Upsert).unwrap();
+        let wal = wal_path(&root, &c);
+        let csv = fs::read(&path).unwrap();
+        OpenOptions::new().write(true).open(&wal).unwrap().set_len(MAGIC.len() as u64).unwrap();
+        let error = recover_coordinate(&permit, &root, &path).unwrap_err();
+        assert!(format!("{error:#}").contains("WAL has no valid frame"));
+        assert_eq!(fs::read(wal).unwrap().as_slice(), MAGIC);
+        assert_eq!(fs::read(&path).unwrap(), csv);
+        assert!(check_readable(&path).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn crash_after_step_3_prepare_abort_requeue() {
         crash(3);
     }
@@ -2589,7 +2769,8 @@ mod tests {
 
     #[test]
     fn torn_tail_is_truncated_but_middle_corruption_is_isolated() {
-        let root = root("corruption");
+        let root_dir = root("corruption");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let c = coordinate(&root, &path).unwrap();
@@ -2658,7 +2839,8 @@ mod tests {
     }
     #[tokio::test]
     async fn degate_marker_preserves_csv_loading_and_collection_receipt() {
-        let root = root("collection-isolated");
+        let root_dir = root("collection-isolated");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
@@ -2679,7 +2861,8 @@ mod tests {
     #[test]
     fn foreign_canonical_or_missing_evidence_is_recovery_conflict() {
         for damage in ["canonical", "proof", "raw"] {
-            let root = root(damage);
+            let root_dir = root(damage);
+            let root = root_dir.as_str().to_owned();
             let _ledger_owner = crate::series_ledger_store::test_owner(&root);
             let path = series(&root);
             let c = coordinate(&root, &path).unwrap();
@@ -2740,7 +2923,8 @@ mod tests {
     }
     #[test]
     fn kis_only_fills_ls_gaps_and_ls_recovers_with_a_new_transaction() {
-        let root = root("source-priority");
+        let root_dir = root("source-priority");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let ls = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
@@ -2804,7 +2988,8 @@ mod tests {
     }
     #[test]
     fn legacy_rows_are_readable_and_processing_is_complete() {
-        let root = root("legacy");
+        let root_dir = root("legacy");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         merge(
@@ -2840,7 +3025,8 @@ mod tests {
     }
     #[tokio::test]
     async fn concurrent_writers_preserve_both_rows() {
-        let root = root("writers");
+        let root_dir = root("writers");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let left = [candle(DAY, 100.0)];
         let right = [candle(DAY + 86400, 101.0)];

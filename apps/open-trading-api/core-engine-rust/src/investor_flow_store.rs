@@ -941,7 +941,8 @@ mod tests {
 
     #[tokio::test]
     async fn merge_write_dedupes_and_reads_back_sorted() {
-        let dir = std::env::temp_dir().join(format!("ifs-u18-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("ifs-u18");
+        let dir = fixture_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.to_str().unwrap();
         write_rows(
@@ -990,7 +991,8 @@ mod tests {
 
     #[tokio::test]
     async fn delisted_exclusion_blocks_on_demand_investor_reingestion() {
-        let dir = std::env::temp_dir().join(format!("ifs-delisted-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("ifs-delisted");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ = std::fs::remove_dir_all(&dir);
         let historical = row("20260629", 624.0, 5.0, -2.0, -3.0);
@@ -1041,7 +1043,8 @@ mod tests {
 
     #[tokio::test]
     async fn venues_are_isolated_on_disk() {
-        let dir = std::env::temp_dir().join(format!("ifs-venue-{}", std::process::id()));
+        let fixture_dir = crate::test_temp::TestTempDir::new("ifs-venue");
+        let dir = fixture_dir.to_path_buf();
         let root = dir.to_string_lossy().to_string();
         let _ = std::fs::remove_dir_all(&dir);
         fixture_write(

@@ -350,7 +350,8 @@ mod tests {
 
     #[test]
     fn candle_due_cal0h_completed_buckets_fail_closed_independently() {
-        let root = std::env::temp_dir().join(format!("cal0h-due-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("cal0h-due");
+        let root = root_dir.to_path_buf();
         let root = root.to_str().unwrap();
         fixtures::write_ledgers(root, &["000001"]);
         let path = Path::new(root).join("shared/market-calendar/market-ledger.json");

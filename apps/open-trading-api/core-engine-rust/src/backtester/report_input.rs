@@ -166,7 +166,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gateway = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let root = std::env::temp_dir().join(format!("bt-report-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("bt-report");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let state = Arc::new(crate::state::EngineState {
             candles: crate::candle::CandleStore::new(),

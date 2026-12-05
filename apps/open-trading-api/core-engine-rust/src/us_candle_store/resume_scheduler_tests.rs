@@ -1,7 +1,7 @@
-//! Offline daily admission regressions. Run with --test-threads=1: the production
-//! UPDATE_RUNNING / pending flags deliberately remain process-wide.
+//! Offline daily admission regressions sharing the process-wide US update gate.
 use super::*;
 use std::collections::BTreeSet;
+
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Serializes every test that mutates the process-wide update flags with the
@@ -13,20 +13,14 @@ pub(super) fn scheduler_test_lock() -> std::sync::MutexGuard<'static, ()> {
 struct Fixture {
     state: Arc<EngineState>,
     _owner: Arc<crate::series_ledger_store::StoreHandle>,
+    _root: crate::test_temp::TestTempDir,
     before: UsUpdateState,
 }
 impl Fixture {
     fn new(interrupted: bool) -> Self {
-        assert!(!update_is_running());
         DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
-        let root = std::env::temp_dir()
-            .join(format!(
-                "p8-us-resume-{}-{}",
-                std::process::id(),
-                crate::candle_wal::tx_id()
-            ))
-            .to_string_lossy()
-            .into_owned();
+        let root_dir = crate::test_temp::TestTempDir::new("p8-us-resume");
+        let root = root_dir.as_str().to_owned();
         let owner = crate::series_ledger_store::test_owner(&root);
         let symbol = UsSymbol {
             symbol: "AAPL".into(),
@@ -105,6 +99,7 @@ impl Fixture {
         Self {
             state,
             _owner: owner,
+            _root: root_dir,
             before,
         }
     }
@@ -147,7 +142,7 @@ fn at(hour: u32) -> chrono::DateTime<Utc> {
 
 #[tokio::test]
 async fn requested_daily_run_freezes_date_and_minute_legs_without_due_calendar() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::test_update_gate::us().await;
     let f = Fixture::new(false);
     let root = &f.state.data_root;
     crate::collection_targets::test_admit(root, &[], &["AAPL"]);
@@ -193,7 +188,7 @@ async fn finished() {
 
 #[tokio::test]
 async fn boot_retry_preemption_then_daily_resumes_without_duplicate_or_lost_proof() {
-    let _serial = TEST_LOCK.lock().unwrap();
+    let _serial = crate::test_update_gate::us().await;
     let f = Fixture::new(true);
     let original = f.bytes();
     // Use the real immediate retry task and shared gate. Its empty retry queue
@@ -227,7 +222,7 @@ async fn await_retry(f: &Fixture, original: &[u8]) {
 
 #[tokio::test]
 async fn scheduled_fire_waits_for_maintenance_then_resumes() {
-    let _serial = TEST_LOCK.lock().unwrap();
+    let _serial = crate::test_update_gate::us().await;
     let f = Fixture::new(false);
     let original = f.bytes();
     let maintenance =
@@ -260,7 +255,7 @@ async fn scheduled_fire_waits_for_maintenance_then_resumes() {
 /// 바로 돌고 한 번만 소비된다.
 #[tokio::test]
 async fn pending_daily_resumes_at_any_kst_hour() {
-    let _serial = TEST_LOCK.lock().unwrap();
+    let _serial = crate::test_update_gate::us().await;
     let f = Fixture::new(true);
     assert!(spawn_update_with_trigger_at(
         f.state.clone(),
@@ -279,7 +274,7 @@ async fn pending_daily_resumes_at_any_kst_hour() {
 /// 재개 요청이 같은 틱의 D 재시도보다 먼저다. 요청을 소비하면 스케줄 OFF 루프는 끝난다.
 #[tokio::test]
 async fn pending_daily_precedes_due_retry_and_off_stops_after_resume() {
-    let _serial = TEST_LOCK.lock().unwrap();
+    let _serial = crate::test_update_gate::us().await;
     let mut f = Fixture::new(true);
     f.before.daily_retries.push(UsDailyRetry {
         symbol: "AAPL".into(),

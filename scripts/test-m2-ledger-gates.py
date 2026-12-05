@@ -2,8 +2,7 @@
 """Run the five isolated M2 series-ledger gates from one pinned manifest.
 
 The harness refuses implicit/default inputs.  It verifies every protected input,
-the exact product and test executables, all 32 adopted caps, the frozen reader
-artifact and immutable reader image before creating a scenario directory.  All
+the exact product and test executables, all 31 adopted caps before creating a scenario directory.  All
 data roots live below an explicit temporary output directory; no service,
 provider, broker, or operating mount is opened.
 """
@@ -14,7 +13,6 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -55,7 +53,6 @@ CAPS = {
     "small_fault_case_deadline_seconds": 30,
     "small_matrix_deadline_seconds": 600,
     "import_deadline_seconds": 600,
-    "export_deadline_seconds": 600,
     "unrelated_coordinate_payload_reads": 0,
     "unrelated_coordinate_payload_writes": 0,
     "date_only_full_index_rewrites": 0,
@@ -153,7 +150,6 @@ class Gate:
             "inputs",
             "tool",
             "writer_driver",
-            "old_reader",
             "migration_ids",
             "expected_listing_sha256_by_market",
         }
@@ -167,7 +163,7 @@ class Gate:
         if head != observed or len(head) != 40:
             fail(f"expected_head mismatch: {head} != {observed}")
         if self.manifest["caps"] != CAPS:
-            fail("32-value cap manifest mismatch")
+            fail("31-value cap manifest mismatch")
         if not within(self.output, Path(tempfile.gettempdir()).resolve()):
             fail("output-dir must be under the system temporary directory")
         fixture_root = Path(self.manifest["fixture_root"])
@@ -197,40 +193,6 @@ class Gate:
         ]
         if driver["argv"] != expected_driver_argv:
             fail("writer driver argv drift/empty")
-        reader = self.manifest["old_reader"]
-        reader_fields = {
-            "revision",
-            "binary",
-            "image_id",
-            "oci_manifest_digest",
-            "image_archive",
-            "reader_only_argv",
-        }
-        if set(reader) != reader_fields or len(reader["revision"]) != 40:
-            fail("old_reader manifest fields/revision")
-        self._validate_file(reader["binary"], "old_reader.binary")
-        self._validate_file(reader["image_archive"], "old_reader.image_archive")
-        if not reader["image_id"].startswith("sha256:") or len(reader["image_id"]) != 71:
-            fail("old reader image ID must be immutable sha256")
-        if not reader["oci_manifest_digest"].startswith("sha256:"):
-            fail("old reader OCI digest required")
-        if reader["reader_only_argv"] != [
-            "/m2-old-reader",
-            "full",
-            "/fixtures/export",
-            "kr",
-            "us",
-            "KR",
-            "absent",
-        ]:
-            fail("old reader-only argv drift/empty")
-        inspected = subprocess.run(
-            ["docker", "image", "inspect", reader["image_id"], "--format", "{{.Id}}"],
-            text=True,
-            capture_output=True,
-        )
-        if inspected.returncode != 0 or inspected.stdout.strip() != reader["image_id"]:
-            fail("pinned old-reader image is not locally available")
         ids = self.manifest["migration_ids"]
         if set(ids) != {"g1", "g2", "g3", "g4", "g5"}:
             fail("five fixed migration IDs required")
@@ -424,59 +386,6 @@ class Gate:
         assert status is not None
         return status
 
-    def export(self, label: str, data: Path, work: Path, epoch: str, output: Path,
-               expected_exit: int = 0, extra_env: dict[str, str] | None = None) -> None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        argv = self.common("export", data, work, CAPS["export_deadline_seconds"]) + [
-            "--expected-epoch", epoch,
-            "--output", str(output),
-        ]
-        self.run(label, argv, expected_exit, CAPS["export_deadline_seconds"], extra_env)
-
-    def old_reader(self, export: Path, label: str) -> None:
-        reader_root = self.output / label / "reader-copy"
-        destination = reader_root / "candle-ingestion/series-date-ledger.json"
-        destination.parent.mkdir(parents=True)
-        shutil.copyfile(export, destination)
-        destination.chmod(0o444)
-        destination.parent.chmod(0o555)
-        reader_root.chmod(0o555)
-        reader = self.manifest["old_reader"]
-        argv = [
-            "docker", "run", "--rm", "--network", "none", "--read-only",
-            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--user", "65534:65534",
-            "--mount", f"type=bind,src={reader_root},dst=/fixtures/export,readonly",
-            "--entrypoint", reader["reader_only_argv"][0],
-            reader["image_id"],
-            *reader["reader_only_argv"][1:],
-        ]
-        stdout, _ = self.run(
-            f"{label}-old-reader",
-            argv,
-            0,
-            CAPS["small_fault_case_deadline_seconds"],
-            parse_status=False,
-        )
-        result_lines = [line for line in stdout.splitlines() if line.startswith("{")]
-        if len(result_lines) != 1:
-            fail("old reader did not emit one result")
-        result = json.loads(result_lines[0])
-        old_logical = json.loads(result["old_serialized_json"])
-        exported = read_json(export)
-        if old_logical != exported:
-            fail("G1 old reader full-field comparison mismatch")
-        if result["listing_sha256_by_market"] != self.manifest["expected_listing_sha256_by_market"]:
-            fail("G1 old reader listing hashes mismatch")
-        self.records.append({
-            "stage": f"{label}-old-reader-comparison",
-            "full_fields_equal": True,
-            "listing_sha256_by_market": result["listing_sha256_by_market"],
-            "export_sha256": sha256(export),
-            "reader_copy_sha256": sha256(destination),
-        })
-        self._record()
-
     def g1(self) -> None:
         base = self.output / "g1"
         data, work = base / "data", base / "work"
@@ -501,9 +410,6 @@ class Gate:
         after_commit = self.add_state("g1-after-new-commit", data)
         if after_commit["wal_terminals"]["APPLIED"] < 2:
             fail("G1 new commit lacks APPLIED")
-        export = base / "export" / "candle-ingestion/series-date-ledger.json"
-        self.export("g1-export", data, work, epoch, export)
-        self.old_reader(export, "g1")
 
     def g2(self) -> None:
         base = self.output / "g2"
@@ -623,26 +529,18 @@ class Gate:
         migration_id = self.manifest["migration_ids"]["g5"]
         self.prepare("g5", data)
         self.import_verify("g5", data, work, migration_id)
-        status = self.activate("g5", data, work, migration_id)
-        epoch = status["epoch"]
+        self.activate("g5", data, work, migration_id)
         self.new_commit("g5", data)
         active_before = self.state(data)
-        output = base / "export" / "latest.json"
-        self.export("g5-export-good", data, work, epoch, output)
-        output_before = sha256(output)
-        self.export(
-            "g5-export-rename-fault",
-            data,
-            work,
-            epoch,
-            output,
-            3,
-            {"M2_FAULT_ATOMIC_STAGE": "rename", "M2_FAULT_ATOMIC_PATH": "latest.json"},
+        # The reverse export to the legacy single-file ledger was retired (B#24).
+        self.run(
+            "g5-export-rejected",
+            self.common("export", data, work, CAPS["small_fault_case_deadline_seconds"]),
+            2,
+            CAPS["small_fault_case_deadline_seconds"],
         )
-        if sha256(output) != output_before or self.state(data) != active_before:
-            fail("G5 failed export changed latest output or active new store")
-        if any(path.name.endswith(".tmp") for path in output.parent.iterdir()):
-            fail("G5 failed export leaked temporary output")
+        if self.state(data) != active_before:
+            fail("G5 rejected export changed active new store")
 
     def execute(self) -> None:
         self.output.mkdir(parents=True, exist_ok=True)
@@ -655,9 +553,15 @@ class Gate:
         for role, path in self.inputs.items():
             if sha256(path, CAPS["max_input_bytes"]) != self.before[role]:
                 fail(f"protected input changed: {role}")
-        commands = [record["argv"][1] for record in self.records if record.get("argv") and record["argv"][0] == str(self.tool)]
-        if set(commands) != {"inspect", "import", "resume", "verify", "activate", "export"}:
-            fail("not all six product subcommands actually executed")
+        commands = [
+            record["argv"][1]
+            for record in self.records
+            if record.get("argv")
+            and record["argv"][0] == str(self.tool)
+            and record["argv"][1] != "export"  # retired subcommand, G5 only proves rejection
+        ]
+        if set(commands) != {"inspect", "import", "resume", "verify", "activate"}:
+            fail("not all five product subcommands actually executed")
         summary = {
             "status": "PASS",
             "scenarios": ["G1", "G2", "G3", "G4", "G5"],

@@ -13,7 +13,8 @@ fn io() -> BTreeMap<String, u64> {
 #[tokio::test]
 #[ignore = "8612-coordinate durable IO measurement; run alone"]
 async fn mk2_fix1_campaign_write_measurement() {
-    let root = std::env::temp_dir().join(format!("mk2-fix1-io-{}", crate::candle_wal::tx_id()));
+    let root_dir = crate::test_temp::TestTempDir::new("mk2-fix1-io");
+    let root = root_dir.to_path_buf();
     let root = root.to_str().unwrap();
     let mut tasks = Vec::new();
     'outer: for venue in ["krx", "nxt"] {
@@ -99,7 +100,8 @@ async fn mk2_fix1_campaign_write_measurement() {
 
 #[tokio::test]
 async fn kh1_worker_reservations_share_execution_cap() {
-    let root = std::env::temp_dir().join(format!("kh1-budget-{}", crate::candle_wal::tx_id()));
+    let root_dir = crate::test_temp::TestTempDir::new("kh1-budget");
+    let root = root_dir.to_path_buf();
     let root = root.to_str().unwrap();
     let tasks = Arc::new(vec![UpdateTask {
         venue: "krx".into(),

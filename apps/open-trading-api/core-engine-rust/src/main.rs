@@ -113,6 +113,12 @@ mod domestic_session;
 mod session_evaluation;
 mod state;
 mod store_routes;
+#[cfg(test)]
+mod test_latency;
+#[cfg(test)]
+mod test_temp;
+#[cfg(test)]
+mod test_update_gate;
 mod strategy;
 mod strategy_runtime_types;
 mod strategy_build;
@@ -1192,7 +1198,8 @@ mod tests {
     /// the existing display-only raw path (exception 8) or the proven loader.
     #[tokio::test]
     async fn n13_f3_r3e_preview_shared_cache_revalidates_generation() {
-        let root = std::env::temp_dir().join(format!("n13-r3e-preview-{}", candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("n13-r3e-preview");
+        let root = root_dir.to_path_buf();
         std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
         std::fs::create_dir_all(root.join("candle-store/krx/D")).unwrap();
         let today = chrono::Utc::now()

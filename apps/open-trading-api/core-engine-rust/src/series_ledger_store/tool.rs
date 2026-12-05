@@ -27,7 +27,6 @@ enum Command {
     Resume,
     Verify,
     Activate,
-    Export,
 }
 
 impl Command {
@@ -38,7 +37,6 @@ impl Command {
             "resume" => Self::Resume,
             "verify" => Self::Verify,
             "activate" => Self::Activate,
-            "export" => Self::Export,
             _ => return None,
         })
     }
@@ -82,7 +80,7 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, StoreError> {
         .next()
         .as_deref()
         .and_then(Command::parse)
-        .ok_or_else(|| input_error("expected inspect/import/resume/verify/activate/export"))?;
+        .ok_or_else(|| input_error("expected inspect/import/resume/verify/activate"))?;
     let mut values = BTreeMap::new();
     while let Some(flag) = raw.next() {
         let key = flag
@@ -112,7 +110,6 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, StoreError> {
             &["source", "source-sha256", "migration-id"]
         }
         Command::Activate => &["source", "source-sha256", "migration-id", "expected-active"],
-        Command::Export => &["expected-epoch", "output"],
     };
     for key in values.keys() {
         if !common.contains(&key.as_str()) && !specific.contains(&key.as_str()) {
@@ -154,7 +151,6 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, StoreError> {
         Command::Import | Command::Resume | Command::Verify | Command::Activate => {
             defaults.import_deadline_seconds
         }
-        Command::Export => defaults.export_deadline_seconds,
         Command::Inspect => defaults.small_fault_case_deadline_seconds,
     };
     if deadline_seconds > deadline_cap {
@@ -264,26 +260,7 @@ fn execute(args: &Args) -> Result<Status, StoreError> {
                 active_state: "new".into(),
                 migration_id: Some(migration_id.into()),
                 epoch: Some(result.epoch),
-                next_action: "export or enable separately authorized writer".into(),
-            })
-        }
-        Command::Export => {
-            let epoch = required(&args.values, "expected-epoch")?;
-            let output = PathBuf::from(required(&args.values, "output")?);
-            migration::export(
-                &args.data_root,
-                &args.work_dir,
-                epoch,
-                &output,
-                &args.caps,
-                resolver(),
-            )?;
-            Ok(Status {
-                status: "complete".into(),
-                active_state: "new".into(),
-                migration_id: None,
-                epoch: Some(epoch.into()),
-                next_action: "run the fixed old-reader comparison".into(),
+                next_action: "enable separately authorized writer".into(),
             })
         }
     }
@@ -379,12 +356,6 @@ mod tests {
                 "--expected-active".into(),
                 "none".into(),
             ]),
-            "export" => values.extend([
-                "--expected-epoch".into(),
-                "a".repeat(64),
-                "--output".into(),
-                "/tmp/m2-source-bound-export.json".into(),
-            ]),
             "inspect" => {}
             _ => unreachable!(),
         }
@@ -400,7 +371,7 @@ mod tests {
         for command in ["import", "resume", "verify", "activate"] {
             assert!(parse(arguments(command, above_global)).is_ok(), "{command}");
         }
-        for command in ["inspect", "export"] {
+        for command in ["inspect"] {
             let error = match parse(arguments(command, above_global)) {
                 Ok(_) => panic!("{command} raised the global input cap"),
                 Err(error) => error,
@@ -411,5 +382,17 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn m2_contract_19_export_command_is_rejected_as_invalid_format() {
+        let mut raw = arguments("inspect", 1);
+        raw[0] = "export".into();
+        let error = match parse(raw) {
+            Ok(_) => panic!("export still accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, ErrorKind::InvalidFormat);
+        assert!(error.detail.contains("inspect/import/resume/verify/activate"));
     }
 }

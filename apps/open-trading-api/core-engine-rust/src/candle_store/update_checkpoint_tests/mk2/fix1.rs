@@ -9,7 +9,8 @@ impl Drop for Cleanup {
 
 #[tokio::test(start_paused = true)]
 async fn mk2_fix1_coordinate_publications_do_not_rewrite_full_snapshot() {
-    let root = temp_data_root("mk2-fix1-incremental");
+    let root_dir = temp_data_root("mk2-fix1-incremental");
+    let root = root_dir.as_str().to_owned();
     let _cleanup = Cleanup(root.clone());
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 3);
@@ -57,7 +58,8 @@ async fn mk2_fix1_coordinate_publications_do_not_rewrite_full_snapshot() {
 
 #[tokio::test]
 async fn mk2_fix1_fifo_waiters_prevent_campaign_reacquisition_and_cancel_cleanly() {
-    let root = temp_data_root("mk2-fix1-fifo");
+    let root_dir = temp_data_root("mk2-fix1-fifo");
+    let root = root_dir.as_str().to_owned();
     let _cleanup = Cleanup(root.clone());
     let (state, _, _, server, _, _) = provider(&root, 1).await;
     let mut campaign: Vec<_> = (0..4)
@@ -193,7 +195,8 @@ impl UpdateExecutor for Exhausted {
 #[tokio::test(start_paused = true)]
 async fn mk2_fix1_transient_breaker_and_window_keep_existing_alert_contract() {
     for breaker in [true, false] {
-        let root = temp_data_root("mk2-fix1-alerts");
+        let root_dir = temp_data_root("mk2-fix1-alerts");
+        let root = root_dir.as_str().to_owned();
         let _cleanup = Cleanup(root.clone());
         let _owner = crate::series_ledger_store::test_owner(&root);
         write_master(
@@ -263,7 +266,8 @@ async fn mk2_fix1_transient_breaker_and_window_keep_existing_alert_contract() {
 #[tokio::test]
 #[ignore = "8 second CPU measurement; run alone with --ignored --nocapture"]
 async fn mk2_fix1_zero_health_cpu_8612() {
-    let root = temp_data_root("mk2-fix1-cpu");
+    let root_dir = temp_data_root("mk2-fix1-cpu");
+    let root = root_dir.as_str().to_owned();
     let _cleanup = Cleanup(root.clone());
     let _owner = crate::series_ledger_store::test_owner(&root);
     let (mut p, tasks) = setup(&root, 8612);

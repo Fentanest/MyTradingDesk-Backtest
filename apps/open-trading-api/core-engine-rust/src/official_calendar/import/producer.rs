@@ -150,22 +150,29 @@ pub(super) fn build(
         .iter()
         .map(|r| make_entry(r.clone(), text(&frozen["content_sha256"])))
         .collect::<Result<Vec<_>>>()?;
-    let mut existing: BTreeSet<_> = entries.iter()
+    let mut existing: BTreeSet<_> = entries
+        .iter()
         .map(|e| (e.market.clone(), e.venue.clone(), e.date.clone()))
         .collect();
-    // P2 freezes official history only. Preserve other historical evidence
-    // before 20260101 instead of deleting the old US/index date coverage.
+    // Native historical years are owned by the installed evidence. New public
+    // history fills only absent market/venue years. Imports retain their own
+    // bundle-replay and revocation rules on subsequent refreshes.
+    let mut historical_years: BTreeSet<_> = entries
+        .iter()
+        .map(|e| (e.market.clone(), e.venue.clone(), e.date[..4].to_owned()))
+        .collect();
     let ledger_path = root.join("shared/market-calendar/market-ledger.json");
     let mut retained = BTreeMap::new();
-    if ledger_path.exists() {
+    if ledger_path.try_exists()? {
         let previous =
             ledger::read_market_calendar_inputs(root.to_str().context("root encoding")?)?;
         for e in previous.entries {
-            if e.date.as_str() >= "20260101" {
-                if e.proof.kind == IMPORT
-                    && past(&e.market, &e.date, now)
-                    && bundle.missing(&e.market, &e.venue, &e.date)
-                {
+            let key = (e.market.clone(), e.venue.clone(), e.date.clone());
+            if existing.contains(&key) {
+                continue;
+            }
+            if e.proof.kind == IMPORT {
+                if past(&e.market, &e.date, now) && bundle.missing(&e.market, &e.venue, &e.date) {
                     let checked = bundle
                         .for_entry(root, &e, now, &mut retained)
                         .and_then(|old| {
@@ -177,7 +184,7 @@ pub(super) fn build(
                     // Preserve source/proof even on revocation; never invent a verified row.
                     let mut kept = e.clone();
                     match checked {
-                        Ok(want) if serde_json::to_value(&want).ok() == serde_json::to_value(&e).ok() => {
+                        Ok(want) if serde_json::to_value(&want)? == serde_json::to_value(&e)? => {
                             // verified is runtime-only: use the replayed row for writer admission.
                             kept = want;
                         }
@@ -187,15 +194,13 @@ pub(super) fn build(
                             kept.boundary_overrides = None;
                         }
                     }
-                    existing.insert((kept.market.clone(), kept.venue.clone(), kept.date.clone()));
+                    existing.insert(key);
                     entries.push(kept);
                 }
                 continue;
             }
-            if !existing.insert((e.market.clone(), e.venue.clone(), e.date.clone())) {
-                continue;
-            }
-            if super::super::tagged(&e) {
+            let historical = e.date.as_str() < "20260101"; // P2 migration cohort.
+            if e.proof.kind == FROZEN || historical && super::super::tagged(&e) {
                 bail!(
                     "historical official row missing from frozen archive: {}/{}/{}",
                     e.market,
@@ -203,13 +208,29 @@ pub(super) fn build(
                     e.date
                 );
             }
-            entries.push(e);
+            if historical
+                || past(&e.market, &e.date, now)
+                    && matches!(
+                        e.state,
+                        CalendarState::ConfirmedOpen | CalendarState::ConfirmedClosed
+                    )
+            {
+                if historical && e.state != CalendarState::Unverified {
+                    date(&e.date)?;
+                    historical_years.insert((
+                        e.market.clone(),
+                        e.venue.clone(),
+                        e.date[..4].to_owned(),
+                    ));
+                }
+                existing.insert(key);
+                entries.push(e);
+            }
         }
     }
     let coordinates: BTreeSet<_> = bundle
         .rows
         .keys()
-        .filter(|(_, d)| d.as_str() >= "20260101")
         .filter_map(|(v, d)| match v.as_str() {
             "krx" | "nxt" => Some(("kr", v.as_str(), d.as_str())),
             "nyse" | "nasdaq" => Some(("us", "regular", d.as_str())),
@@ -217,10 +238,12 @@ pub(super) fn build(
         })
         .collect();
     for (market, venue, day) in coordinates {
-        if existing.contains(&(market.to_owned(), venue.to_owned(), day.to_owned())) {
+        let year = date(day)?.format("%Y").to_string();
+        if existing.contains(&(market.to_owned(), venue.to_owned(), day.to_owned()))
+            || historical_years.contains(&(market.to_owned(), venue.to_owned(), year))
+        {
             continue;
         }
-        date(day)?; // Invalid coordinates reject the candidate, not every consumer snapshot.
         let entry = match bundle
             .projection(market, venue, day, now)
             .and_then(|(r, _)| bundle.entry(&r, now))

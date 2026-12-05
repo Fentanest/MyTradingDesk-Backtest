@@ -147,7 +147,9 @@ def _deploy_fixture(tmp_path, *, fail_first=False, firewall_required=False):
     (tmp_path / ".env").write_text(
         "KIS_PROD_APP_1=synthetic-kis\nLS_PROD_APP_1=synthetic-ls\n")
     config = {"services": {
-        name: {"image": service["image"], "build": {"args": {"VCS_REF": "fixture-revision"}}}
+        name: {"image": service["image"], "build": {"args": {"VCS_REF": "fixture-revision"}},
+               "volumes": [{"type": "bind", "target": spec.removesuffix(":ro").rsplit(":", 1)[1],
+                            "read_only": spec.endswith(":ro")} for spec in service.get("volumes", [])]}
         for name, service in _load_compose()["services"].items() if "build" in service
     }}
     config["services"]["ls-coordinator"]["environment"] = {
@@ -163,6 +165,13 @@ import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 verify = json.loads(Path("verify-runtime.json").read_text()) if Path("verify-runtime.json").exists() else {}
+def mock_service(container):
+    for name in json.loads(Path("config.json").read_text())["services"]:
+        if verify.get(name, {}).get("container", name) == container:
+            return name, verify.get(name, {})
+    sys.exit(94)
+def mock_volumes(service):
+    return json.loads(Path("config.json").read_text())["services"][service]["volumes"]
 if args[0] == "compose":
     if "config" in args:
         config = json.loads(Path("config.json").read_text())
@@ -189,6 +198,23 @@ elif args[:2] == ["image", "inspect"]:
               if "{{.Id}}" in args[3] else values["local_revision"])
     else:
         print("fixture-revision")
+elif args[0] == "inspect" and "{{json .Mounts}}" in args[2]:
+    service, spec = mock_service(args[-1])
+    print(json.dumps([{"Type": "bind", "Destination": v["target"],
+                       "RW": (not v["read_only"]) != (v["target"] in spec.get("flip_rw", []))}
+                      for v in mock_volumes(service) if v["target"] not in spec.get("missing_mounts", [])]))
+elif args[0] == "exec":
+    service, spec = mock_service(args[1])
+    if args[2:4] == ["cat", "/proc/1/mountinfo"]:
+        for v in mock_volumes(service):
+            if v["target"] not in spec.get("missing_mounts", []):
+                print(f"1 2 0:1 / {v['target']} {'ro' if v['read_only'] else 'rw'},noatime - ext4 x rw")
+    elif args[2] == "test":
+        sys.exit(1 if args[-1] in spec.get("invisible_paths", []) else 0)
+    elif args[2] == "wget":
+        print(json.dumps({"calendar_reader": {"status": spec.get("calendar_status", "healthy")}}))
+    else:
+        sys.exit(93)
 elif args[0] == "inspect" and verify:
     values = verify[args[-1]]
     print(values["state"] + " " + values["running_id"] + " " + values["running_revision"]
@@ -335,6 +361,244 @@ def test_verify_manifest_checks_approved_images_independently_of_head(tmp_path):
     manifest(records)
     verify("--check", "--manifest", approved.name, expected=2)
     verify(*args, "--manifest", approved.name, expected=2)
+
+
+# ---- B#21: every shipped source image keeps its build inputs in the Docker build context ----
+
+def _ignore_regex(pattern: str) -> re.Pattern:
+    """Docker (moby patternmatcher) pattern -> regex over a '/'-separated relative path."""
+    out, i = "", 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "*":
+            if pattern[i + 1:i + 2] == "*":
+                while pattern[i + 1:i + 2] == "*":
+                    i += 1
+                if i + 1 == len(pattern):
+                    out += ".*"
+                elif pattern[i + 1] == "/":
+                    out += "(.*/)?"
+                    i += 1
+                else:
+                    out += ".*"
+            else:
+                out += "[^/]*"
+        elif ch == "?":
+            out += "[^/]"
+        elif ch == "\\" and i + 1 < len(pattern):
+            i += 1
+            out += re.escape(pattern[i])
+        elif ch == "[":
+            end = pattern.find("]", i + 1)
+            out += pattern[i:end + 1] if end > 0 else re.escape(ch)
+            i = end if end > 0 else i
+        else:
+            out += re.escape(ch)
+        i += 1
+    return re.compile("^" + out + "$")
+
+
+def _dockerignore_excludes(ignore_text: str, path: str) -> bool:
+    patterns = []
+    for line in ignore_text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        negate = line.startswith("!")
+        cleaned = os.path.normpath(line[1:] if negate else line).lstrip("/")
+        patterns.append((negate, _ignore_regex(cleaned)))
+    parts = path.split("/")
+    candidates = ["/".join(parts[:n]) for n in range(1, len(parts) + 1)]
+    excluded = False
+    for negate, regex in patterns:
+        if any(regex.match(candidate) for candidate in candidates):
+            excluded = not negate
+    return excluded
+
+
+def _dockerfile_copy_sources(text: str):
+    """Yield (sources, dest) of every COPY/ADD that reads from the build context."""
+    for line in re.sub(r"\\\n", " ", text).splitlines():
+        words = line.split()
+        if len(words) < 3 or words[0].upper() not in ("COPY", "ADD"):
+            continue
+        flags = [w for w in words[1:] if w.startswith("--")]
+        if any(f.startswith("--from=") for f in flags):
+            continue
+        args = [w for w in words[1:] if not w.startswith("--")]
+        yield args[:-1], args[-1]
+
+
+def _build_context(service: dict):
+    build = service["build"]
+    context = (ROOT / build["context"]).resolve()
+    dockerfile = context / build["dockerfile"]
+    sibling = dockerfile.with_name(dockerfile.name + ".dockerignore")
+    ignore = sibling if sibling.exists() else context / ".dockerignore"
+    return context, dockerfile, ignore.read_text(encoding="utf-8") if ignore.exists() else ""
+
+
+def _tracked_under(context: Path, source: str) -> list[str]:
+    """Git-tracked context-relative files a COPY source (file, directory or glob) selects."""
+    listed = subprocess.check_output(
+        ["git", "ls-files", "-z", "--", str(context)], cwd=ROOT).decode().split("\0")
+    files = [(ROOT / p).resolve().relative_to(context).as_posix() for p in listed if p]
+    clean = os.path.normpath(source)
+    if clean == ".":
+        return []  # whole-context copy: the ignore file is its intentional filter
+    if any(c in clean for c in "*?["):
+        return [f for f in files if _ignore_regex(clean).match(f)]
+    return [f for f in files if f == clean or f.startswith(clean + "/")]
+
+
+def _missing_build_inputs(service: dict, required: list[str] = ()) -> list[str]:
+    """Context paths the Dockerfile copies (plus `required` extras) that the ignore file drops
+    or the Dockerfile never copies. Empty list = the image can be built."""
+    context, dockerfile, ignore = _build_context(service)
+    missing = []
+    copies = list(_dockerfile_copy_sources(dockerfile.read_text(encoding="utf-8")))
+    for sources, _ in copies:
+        for source in sources:
+            files = _tracked_under(context, source)
+            wildcard = any(c in source for c in "*?[")
+            if not files and source != "." and not wildcard:
+                missing.append(f"{source} (not in repository)")
+            missing += [f for f in files if _dockerignore_excludes(ignore, f)]
+    copied = {f for sources, _ in copies for src in sources for f in _tracked_under(context, src)}
+    for path in required:
+        if _dockerignore_excludes(ignore, path):
+            missing.append(f"{path} (excluded by .dockerignore)")
+        elif path not in copied and not any(src == "." for srcs, _ in copies for src in srcs):
+            missing.append(f"{path} (not copied by Dockerfile)")
+    return sorted(set(missing))
+
+
+def _go_build_files(service: dict, context: Path) -> list[str]:
+    module = (context / service["build"]["dockerfile"]).parent
+    env = dict(os.environ, CGO_ENABLED="0", GOOS="linux", GOFLAGS="", GOWORK="off")
+    fmt = '{{range .GoFiles}}{{$.Dir}}/{{.}}{{"\\n"}}{{end}}{{range .EmbedFiles}}{{$.Dir}}/{{.}}{{"\\n"}}{{end}}'
+    listed = subprocess.check_output(
+        ["go", "list", "-buildvcs=false", "-mod=readonly", "-deps", "-f", fmt, "."],
+        cwd=module, env=env, text=True)
+    files = {Path(p).resolve().relative_to(context).as_posix()
+             for p in listed.splitlines() if Path(p).resolve().is_relative_to(context)}
+    files |= {(module / name).relative_to(context).as_posix()
+              for name in ("go.mod", "go.sum") if (module / name).exists()}
+    return sorted(files)
+
+
+def _rust_build_inputs(service: dict, context: Path) -> list[str]:
+    """Cargo manifest/lock and the repository files production code pulls in with include_str!/include_bytes!."""
+    crate = (context / service["build"]["dockerfile"]).parent
+    inputs = {(crate / name).relative_to(context).as_posix() for name in ("Cargo.toml", "Cargo.lock")}
+    for source in sorted((crate / "src").rglob("*.rs")):
+        if re.search(r"(^|_)tests?\.rs$", source.name) or "tests" in source.relative_to(crate).parts[:-1]:
+            continue
+        text = source.read_text(encoding="utf-8")
+        cut = text.find("#[cfg(test)]")
+        for found in re.finditer(r'include_(?:str|bytes)!\(\s*"([^"]+)"', text if cut < 0 else text[:cut]):
+            target = (source.parent / found.group(1)).resolve()
+            if target.is_relative_to(context):
+                inputs.add(target.relative_to(context).as_posix())
+    return sorted(inputs)
+
+
+def _source_services():
+    rows = [line.split("\t")[0] for line in
+            (ROOT / "scripts/source-build-images.tsv").read_text().splitlines() if line]
+    return rows, _load_compose()["services"]
+
+
+def _required_inputs(name: str, service: dict) -> list[str]:
+    context, _, _ = _build_context(service)
+    if name in ("api-gateway", "ls-coordinator"):
+        return _go_build_files(service, context)
+    if name == "core-engine":
+        return _rust_build_inputs(service, context)
+    return []
+
+
+def test_source_image_build_contexts_contain_every_build_input():
+    names, services = _source_services()
+    assert len(names) == 7 and set(names) == {n for n, s in services.items() if "build" in s}
+    problems = {name: found for name in names
+                if (found := _missing_build_inputs(services[name], _required_inputs(name, services[name])))}
+    assert not problems, f"build inputs missing from Docker build contexts: {problems}"
+
+
+def test_build_context_gate_reports_excluded_inputs_and_missing_copy_sources(tmp_path, monkeypatch):
+    # Mutation fixture: the ignore file drops one Go dependency file and one contract file, and
+    # the Dockerfile copies a path that does not exist. The gate must name each of them.
+    fake = tmp_path / "ctx"
+    for relative in ("api-gateway-go/go.mod", "api-gateway-go/main.go", "api-gateway-go/skip.go",
+                     "contracts/candle-slot-contract.json", "backtester/templates/a.yaml"):
+        (fake / relative).parent.mkdir(parents=True, exist_ok=True)
+        (fake / relative).write_text("x")
+    service = {"build": {"context": str(fake), "dockerfile": "api-gateway-go/Dockerfile"}}
+    (fake / "api-gateway-go/Dockerfile").write_text(
+        "COPY api-gateway-go/ ./\nCOPY contracts/candle-slot-contract.json /app/\n"
+        "COPY backtester/templates /t\nCOPY contracts/gone.json /app/\n")
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", fake)
+    subprocess.check_call(["git", "init", "-q"], cwd=fake)
+    subprocess.check_call(["git", "add", "-A", "-f"], cwd=fake)
+    # Like the real file: a single-file contracts allow-list that forgets candle-slot-contract.json.
+    (fake / ".dockerignore").write_text(
+        "*\n!api-gateway-go/\n!api-gateway-go/**\napi-gateway-go/skip.go\n!contracts/other.json\n!backtester/templates/**\n")
+    found = _missing_build_inputs(service, ["api-gateway-go/main.go", "api-gateway-go/skip.go", "api-gateway-go/extra.go"])
+    assert "api-gateway-go/skip.go" in found, found
+    assert "contracts/candle-slot-contract.json" in found, found
+    assert "contracts/gone.json (not in repository)" in found, found
+    assert "api-gateway-go/extra.go (not copied by Dockerfile)" in found, found
+    assert not any(f.startswith(("api-gateway-go/main.go", "api-gateway-go/go.mod", "backtester")) for f in found), found
+
+
+def test_verify_checks_real_container_mounts_and_calendar_visibility(tmp_path):
+    # B#23: running/revision alone passed containers that lost a nested bind mount or
+    # could not see the calendar data. --verify and --verify --manifest must both catch it.
+    _, env = _deploy_fixture(tmp_path)
+    services = list(_load_compose()["x-source-images"])
+    head = "c" * 40
+    env.update(FIXTURE_HEAD=head)
+    records = {service: {"revision": head, "image_id": f"sha256:{index:064x}"}
+               for index, service in enumerate(services)}
+    (tmp_path / "approved.json").write_text(json.dumps({"schema_version": 1, "services": records}))
+
+    def observe(**per_service):
+        runtime = {service: {"local_revision": head, "running_revision": head,
+                             "local_id": item["image_id"], "running_id": item["image_id"],
+                             "state": "running", **per_service.get(service, {})}
+                   for service, item in records.items()}
+        (tmp_path / "verify-runtime.json").write_text(json.dumps(runtime))
+
+    def verify(*extra):
+        return subprocess.run(["bash", "scripts/deploy-compose.sh", "--verify", *extra],
+                              cwd=tmp_path, env=env, text=True, capture_output=True, check=False)
+
+    modes = ((), ("--manifest", "approved.json"))
+    observe()
+    for extra in modes:
+        assert verify(*extra).returncode == 0, extra
+
+    # (b) a nested bind mount missing from the running api-gateway
+    observe(**{"api-gateway": {"missing_mounts": ["/app/data/shared"]}})
+    for extra in modes:
+        result = verify(*extra)
+        assert result.returncode == 1 and "api-gateway: /app/data/shared" in result.stderr, (extra, result.stderr)
+    # a declared RO mount that is actually RW is also a mismatch
+    observe(**{"nxt-archiver": {"flip_rw": ["/app/data/candle-store/nxt/D"]}})
+    for extra in modes:
+        result = verify(*extra)
+        assert result.returncode == 1 and "nxt-archiver: /app/data/candle-store/nxt/D" in result.stderr, (extra, result.stderr)
+
+    # (c) calendar data invisible, or the service's own calendar reader not healthy
+    observe(**{"core-engine": {"invisible_paths": ["/app/data/nxt-archiver"]}})
+    for extra in modes:
+        result = verify(*extra)
+        assert result.returncode == 1 and "core-engine: /app/data/nxt-archiver" in result.stderr, (extra, result.stderr)
+    observe(**{"api-gateway": {"calendar_status": "unavailable"}})
+    for extra in modes:
+        result = verify(*extra)
+        assert result.returncode == 1 and "달력 reader" in result.stderr and "api-gateway" in result.stderr, (extra, result.stderr)
 
 
 def test_shutdown_grace_covers_core_and_nxt():

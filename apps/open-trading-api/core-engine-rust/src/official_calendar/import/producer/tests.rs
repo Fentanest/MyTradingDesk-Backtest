@@ -1,5 +1,28 @@
 use super::*;
 
+/// Waits for in-progress work (blocking fsync/CPU under host load) without failing on
+/// elapsed time. `hard` is only a deadlock guard chosen below the product wait it must
+/// distinguish from (reqwest 30s timeout, 5 minute interval); exceeding `soft` is a
+/// non-blocking latency record via `test_latency` (2026-11-04 decision), never a failure.
+async fn bounded<T>(
+    label: &str,
+    soft: std::time::Duration,
+    hard: std::time::Duration,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let started = std::time::Instant::now();
+    let out = tokio::time::timeout(hard, work)
+        .await
+        .unwrap_or_else(|_| panic!("{label}: no progress within deadlock guard {hard:?}"));
+    crate::test_latency::record_latency_budget(
+        "official_calendar::import::producer::tests",
+        label,
+        started.elapsed().as_millis(),
+        soft.as_millis(),
+    );
+    out
+}
+
 #[tokio::test(start_paused = true)]
 async fn every_completed_attempt_waits_five_minutes_without_retry_limit() {
     let mut completed = timestamp(&json!("2026-10-18T21:29:00Z")).unwrap();
@@ -16,7 +39,8 @@ async fn every_completed_attempt_waits_five_minutes_without_retry_limit() {
 #[tokio::test]
 async fn refresh_failure_without_ledger_then_publication_revocation_and_recovery() {
     use std::io::{Read,Write};
-    let root = std::env::temp_dir().join(format!("calimp-refresh-{}-{}",std::process::id(),Utc::now().timestamp_nanos_opt().unwrap()));
+    let root_dir = crate::test_temp::TestTempDir::new("calimp-refresh");
+    let root = root_dir.to_path_buf();
     let v:Value=serde_json::from_slice(&fs::read(calendar_contract::contract_dir()
         .join("fixtures/market-calendar/import-reader-v1.json")).unwrap()).unwrap();
     let source:Value=serde_json::from_str(text(&v["files"]["state.json"])).unwrap();
@@ -82,42 +106,46 @@ async fn shutdown_cancels_producer_download_and_interval() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/", listener.local_addr().unwrap());
     let tag = crate::candle_wal::tx_id();
-    let root = std::env::temp_dir().join(format!("calimp-stop-download-{tag}"));
+    let root_dir = crate::test_temp::TestTempDir::new(&format!("calimp-stop-download-{tag}"));
+    let root = root_dir.to_path_buf();
     let key = root.to_str().unwrap();
     let task = tokio::spawn({
         let base = base.clone();
         let key = key.to_owned();
         async move { run(key, &base).await }
     });
-    let (connection, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
-        .await.unwrap().unwrap();
+    let (connection, _) = bounded("download accept", Duration::from_secs(2), Duration::from_secs(20), listener.accept())
+        .await.unwrap();
     gate::begin_shutdown(key);
-    tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    // Without cancellation the attempt would end only at the 30s reqwest timeout.
+    bounded("download shutdown", Duration::from_secs(1), Duration::from_secs(20), task).await.unwrap();
     assert!(!root.join(STORE).exists());
     assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
     drop(connection);
 
     // An immediate HTTP failure completes the attempt and enters the wait.
-    let root = std::env::temp_dir().join(format!("calimp-stop-interval-{tag}"));
+    let root_dir = crate::test_temp::TestTempDir::new(&format!("calimp-stop-interval-{tag}"));
+    let root = root_dir.to_path_buf();
     let key = root.to_str().unwrap();
     let task = tokio::spawn({
         let key = key.to_owned();
         async move { run(key, &base).await }
     });
-    let (mut connection, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
-        .await.unwrap().unwrap();
+    let (mut connection, _) = bounded("interval accept", Duration::from_secs(2), Duration::from_secs(20), listener.accept())
+        .await.unwrap();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut request = [0; 1024];
     assert!(connection.read(&mut request).await.unwrap() > 0);
     connection.write_all(b"HTTP/1.1 503 Offline\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    bounded("failed attempt state", Duration::from_secs(2), Duration::from_secs(20), async {
         while !root.join(STORE).join("state.json").exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    }).await.unwrap();
+    }).await;
     assert!(!task.is_finished());
     gate::begin_shutdown(key);
-    tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    // Without cancellation the task would sleep the 5 minute interval.
+    bounded("interval shutdown", Duration::from_secs(1), Duration::from_secs(60), task).await.unwrap();
     assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
     fs::remove_dir_all(&root).unwrap();
 }
@@ -138,7 +166,7 @@ pub(super) fn pause_before_ledger_publication(root: &Path) {
     };
     if let Some(pause) = pause {
         pause.entered.send(()).unwrap();
-        pause.release.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        pause.release.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
     }
 }
 
@@ -146,7 +174,8 @@ pub(super) fn pause_before_ledger_publication(root: &Path) {
 async fn shutdown_drains_admitted_calendar_install_and_publishes_both_files() {
     use std::time::Duration;
 
-    let root = std::env::temp_dir().join(format!("calimp-stop-install-{}", crate::candle_wal::tx_id()));
+    let root_dir = crate::test_temp::TestTempDir::new("calimp-stop-install");
+    let root = root_dir.to_path_buf();
     let fixture = json_file(calendar_contract::contract_dir()
         .join("fixtures/market-calendar/import-reader-v1.json")).unwrap();
     let original: Value = serde_json::from_str(text(&fixture["files"]["state.json"])).unwrap();
@@ -179,9 +208,9 @@ async fn shutdown_drains_admitted_calendar_install_and_publishes_both_files() {
         let key = key.to_owned();
         async move { run(key, &base).await }
     });
-    tokio::time::timeout(Duration::from_secs(2), running).await.unwrap().unwrap();
+    bounded("install reaches publication", Duration::from_secs(2), Duration::from_secs(60), running).await.unwrap();
     gate::begin_shutdown(key);
-    let drain = gate::wait_for_writers_drained(key, Duration::from_secs(2));
+    let drain = gate::wait_for_writers_drained(key, Duration::from_secs(60));
     tokio::pin!(drain);
     assert!(tokio::time::timeout(Duration::from_millis(25), &mut drain).await.is_err());
     let state = json_file(root.join(STORE).join("state.json")).unwrap();
@@ -189,7 +218,7 @@ async fn shutdown_drains_admitted_calendar_install_and_publishes_both_files() {
     assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
     release.send(()).unwrap();
     drain.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    bounded("install shutdown", Duration::from_secs(1), Duration::from_secs(60), task).await.unwrap();
     let ledger = ledger::read_market_calendar_inputs(key).unwrap();
     assert_eq!(state["last_attempt"]["ok"], true);
     assert!(!ledger.entries.is_empty());

@@ -107,6 +107,9 @@ func TestProviderBadRowsReadProtectionAndNarrowProxy(t *testing.T) {
 		status int
 	}{
 		{"/api/candles/provider-bad-rows?market=kr&page_size=50", 200},
+		{"/api/candles/provider-bad-rows?market=us&period=5m", 200},
+		{"/api/candles/provider-bad-rows?period=5m", 200},
+		{"/api/candles/provider-bad-rows?period=5m&market=kr", 400},
 		{"/api/candles/provider-bad-rows/summary", 200},
 		{"/api/candles/provider-bad-rows/" + strings.Repeat("a", 64), 401},
 		{"/api/candles/provider-bad-rows/" + strings.Repeat("a", 64) + "/history", 401},
@@ -125,7 +128,7 @@ func TestProviderBadRowsReadProtectionAndNarrowProxy(t *testing.T) {
 			}
 		})
 	}
-	if calls.Load() != 2 {
+	if calls.Load() != 4 {
 		t.Fatalf("unexpected core calls %d", calls.Load())
 	}
 }

@@ -2,8 +2,8 @@
 
 Track 9 generated outputs must use an exact file allowlist and zero diff. A
 warning-style baseline was rejected because generated drift has no accepted
-nonzero state. After BT-C3 and BT-P2-F3 removed retired scripts and their
-regressions together, the live shell-test boundary is exactly two files.
+nonzero state. The live shell-test boundary is an explicit list of filenames
+that must match the shell tests in the repository.
 """
 
 from __future__ import annotations
@@ -342,7 +342,10 @@ def test_validate_all_keeps_explicit_language_boundaries() -> None:
     assert "scripts/check-generated-drift.py" in source
     assert "scripts/tz-matrix-test.sh\" all --strict" in source
     assert 'scripts/tests/*.test.sh' in source
-    assert "${#shell_tests[@]} -ne 2" in source
+    shell_test_names = source.split("shell_tests=(\n", 1)[1].split("\n)", 1)[0]
+    assert sorted(shell_test_names.split()) == sorted(
+        path.name for path in (ROOT / "scripts/tests").glob("*.test.sh")
+    )
     for module in (
         "apps/open-trading-api/api-gateway-go",
         "apps/open-trading-api/ls-coordinator",
@@ -423,6 +426,107 @@ def test_tz_matrix_strict_rejects_uniform_failure_without_changing_default(
     assert "똑같이 실패" in default.stdout
     assert strict.returncode == 1
     assert "strict 판정" in strict.stdout
+
+def test_tz_matrix_keeps_latency_records_and_go_failure_lines(
+    tmp_path: Path,
+) -> None:
+    fake_root = tmp_path / "repo"
+    (fake_root / "apps/open-trading-api/api-gateway-go").mkdir(parents=True)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_go = fake_bin / "go"
+    env = os.environ.copy()
+    env["TZ_MATRIX_ROOT"] = os.fspath(fake_root)
+    env["TZ_MATRIX_GO_CACHE"] = os.fspath(tmp_path / "gocache")
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+    script = ROOT / "scripts/tz-matrix-test.sh"
+    record = (
+        "LATENCY-BUDGET-EXCEEDED (non-blocking) test=fixture metric=elapsed "
+        "measured_ms=9 budget_ms=1"
+    )
+
+    # A passing zone (and the control run) must still print the non-blocking record.
+    fake_go.write_text(
+        f"#!/usr/bin/env bash\necho '{record}'\nexit 0\n", encoding="utf-8"
+    )
+    fake_go.chmod(0o755)
+    passed = subprocess.run(
+        ["bash", os.fspath(script), "gateway"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+    # Four zones plus the control run.
+    assert passed.stdout.count("LATENCY-BUDGET-EXCEEDED") == 5
+
+    # A failing zone must show the child Go test's failure line, which sits inside
+    # the Rust panic body and used to be dropped by the excerpt filter.
+    fake_go.write_text(
+        "#!/usr/bin/env bash\n"
+        "echo '    n7s9_lrh_test.go:49: attempt 0 immediate Rust admission failed: status=503'\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_go.chmod(0o755)
+    failed = subprocess.run(
+        ["bash", os.fspath(script), "gateway"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert failed.returncode == 0, failed.stdout + failed.stderr
+    assert "n7s9_lrh_test.go:49: attempt 0 immediate Rust admission failed" in failed.stdout
+
+
+def test_tz_matrix_control_only_failure_prints_failing_test_excerpt(
+    tmp_path: Path,
+) -> None:
+    # #90·#47: 네 존은 통과, 대조군만 실패. 대조군 출력은 지연 기록 줄만 남겨 어느
+    # 시험이 깨졌는지 로그에서 알 수 없었다. 판정(네 존 동일 → 계약 유지)은 그대로 두고
+    # 대조군 실패 발췌에 시험 이름과 Go 실패 위치가 보여야 한다.
+    fake_root = tmp_path / "repo"
+    (fake_root / "apps/open-trading-api/api-gateway-go").mkdir(parents=True)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_go = fake_bin / "go"
+    env = os.environ.copy()
+    env["TZ_MATRIX_ROOT"] = os.fspath(fake_root)
+    env["TZ_MATRIX_GO_CACHE"] = os.fspath(tmp_path / "gocache")
+    env["COUNTER"] = os.fspath(tmp_path / "count")
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+    script = ROOT / "scripts/tz-matrix-test.sh"
+    fake_go.write_text(
+        "#!/usr/bin/env bash\n"
+        'n=$(( $(cat "$COUNTER" 2>/dev/null || echo 0) + 1 )); echo $n > "$COUNTER"\n'
+        "if [ \"$n\" -le 4 ]; then\n"
+        "  printf 'ok  \\tgithub.com/x/feed\\t0.1s\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "printf -- '--- FAIL: TestControlOnly (0.30s)\\n'\n"
+        "printf '    feed_test.go:87: control replay mismatch\\nFAIL\\n'\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_go.chmod(0o755)
+    result = subprocess.run(
+        ["bash", os.fspath(script), "gateway"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    # 판정 로직은 바뀌지 않는다 — 네 존이 같으면 기본 판정은 여전히 0.
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "대조군 TZ=UTC ❌ 실패 (exit 1)" in result.stdout
+    assert "TestControlOnly" in result.stdout
+    assert "feed_test.go:87: control replay mismatch" in result.stdout
+
 
 def _run_ruff_upi_checker(
     manifest_path: Path,
@@ -662,6 +766,20 @@ def test_validate_all_runs_ruff_upi_baseline_for_remaining_package() -> None:
     assert stage == [
         "apps/open-trading-api",
     ]
+
+def test_backtester_scripts_pin_checkout_backtester_on_pythonpath() -> None:
+    for script, marker in (
+        ("scripts/verify-repository-contracts.sh", "${BACKTESTER_DIR}${PYTHONPATH"),
+        ("scripts/tz-matrix-test.sh", "$ROOT/apps/open-trading-api/backtester${PYTHONPATH"),
+        (
+            "scripts/verify-bt-uncover-final.sh",
+            "$task_root/apps/open-trading-api/backtester${PYTHONPATH",
+        ),
+    ):
+        text = (ROOT / script).read_text(encoding="utf-8")
+        assert "apps/open-trading-api/backtester" in text
+        assert marker in text, script
+
 
 def test_rust_test_runners_pass_shared_test_python() -> None:
     validate = (ROOT / "scripts/validate-all.sh").read_text(encoding="utf-8")

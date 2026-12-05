@@ -38,7 +38,8 @@ fn instant(raw: &str) -> DateTime<Utc> {
 
 #[tokio::test]
 async fn degate_kis_period_rows_are_stored_without_calendar_or_allowed_buckets() {
-    let root = temp_data_root("degate-period-values");
+    let root_dir = temp_data_root("degate-period-values");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     use_real_writer_ledger(&root);
@@ -111,7 +112,8 @@ async fn cal0h_requested_periods_run_before_and_after_settlement() {
             "2027-01-04",
         ),
     ] {
-        let root = temp_data_root(&format!("cal0h-close-{period}"));
+        let root_dir = temp_data_root(&format!("cal0h-close-{period}"));
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001"]);
         use_real_writer_ledger(&root);
@@ -169,7 +171,8 @@ async fn cal0h_requested_periods_run_before_and_after_settlement() {
 
 #[tokio::test]
 async fn cal0h_requested_period_ignores_holiday_confirmation() {
-    let root = temp_data_root("cal0h-holiday");
+    let root_dir = temp_data_root("cal0h-holiday");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     use_real_writer_ledger(&root);
@@ -207,7 +210,8 @@ async fn cal0h_requested_period_ignores_holiday_confirmation() {
 
 #[tokio::test]
 async fn cal0h_requested_range_uses_stored_floor_and_full_empty_history() {
-    let root = temp_data_root("cal0h-listing");
+    let root_dir = temp_data_root("cal0h-listing");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     let mut empty = vec![task("krx:000001:Y")];
@@ -251,7 +255,8 @@ async fn cal0h_requested_range_uses_stored_floor_and_full_empty_history() {
 
 #[tokio::test]
 async fn cal0h_real_kis_period_keeps_request_end_without_expected_bucket_gate() {
-    let root = temp_data_root("cal0h-kis");
+    let root_dir = temp_data_root("cal0h-kis");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     use_real_writer_ledger(&root);
@@ -346,7 +351,8 @@ async fn cal0h_venue_settlement_and_nxt_watermark_are_independent() {
         );
         return;
     }
-    let root = temp_data_root("cal0h-nxt");
+    let root_dir = temp_data_root("cal0h-nxt");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     write_nxt_roster(&root, "20260911", &["000001"]);
@@ -408,7 +414,8 @@ async fn cal0h_venue_settlement_and_nxt_watermark_are_independent() {
 
 #[tokio::test]
 async fn cal0h_corrupt_weekend_queue_cannot_stop_daily_minute_or_period_campaign() {
-    let root = temp_data_root("cal0h-corrupt-queue");
+    let root_dir = temp_data_root("cal0h-corrupt-queue");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     std::fs::write(
@@ -443,7 +450,8 @@ async fn cal0h_corrupt_weekend_queue_cannot_stop_daily_minute_or_period_campaign
 
 #[tokio::test]
 async fn cal0h_legacy_frozen_coordinate_also_bounds_its_provider_request() {
-    let root = temp_data_root("cal0h-legacy-plan");
+    let root_dir = temp_data_root("cal0h-legacy-plan");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     let provider = provider(&root, rows()).await;
@@ -639,7 +647,8 @@ fn stored_buckets(root: &str, period: &str) -> BTreeSet<String> {
 
 #[tokio::test]
 async fn cal0h_weekday_three_missing_weeks_and_month_are_stored() {
-    let root = temp_data_root("cal0h-weekday");
+    let root_dir = temp_data_root("cal0h-weekday");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     let provider = provider(&root, rows()).await;
@@ -693,7 +702,8 @@ pub(super) fn seed_past_stored(root: &str, codes: &[&str], now: DateTime<Utc>) {
 
 #[tokio::test]
 async fn cal0h_calendar_hole_and_absent_week_do_not_reject_received_period_rows() {
-    let root = temp_data_root("cal0h-hole");
+    let root_dir = temp_data_root("cal0h-hole");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     set_calendar_state(&root, "20260916", "unverified");
@@ -730,7 +740,8 @@ async fn cal0h_calendar_hole_and_absent_week_do_not_reject_received_period_rows(
 
 #[tokio::test]
 async fn cal0h_parallel_restart_recovers_committed_buckets_and_frozen_denominator() {
-    let root = temp_data_root("cal0h-restart");
+    let root_dir = temp_data_root("cal0h-restart");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     let provider = provider(&root, rows()).await;
@@ -786,7 +797,8 @@ async fn cal0h_parallel_restart_recovers_committed_buckets_and_frozen_denominato
 // Regression cases promoted from the Opus CAL-0h review reproductions.
 #[tokio::test]
 async fn requested_period_with_missing_calendar_and_absent_week_keeps_received_values() {
-    let root = temp_data_root("requested-period-no-calendar");
+    let root_dir = temp_data_root("requested-period-no-calendar");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     std::fs::remove_file(Path::new(&root).join("shared/market-calendar/market-ledger.json")).unwrap();
@@ -820,7 +832,8 @@ async fn requested_period_with_missing_calendar_and_absent_week_keeps_received_v
 
 #[tokio::test]
 async fn cal0h_legacy_coordinate_fetches_requested_range_again() {
-    let root = temp_data_root("rvh-legacy");
+    let root_dir = temp_data_root("rvh-legacy");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     let provider = provider(&root, rows()).await;
@@ -883,7 +896,8 @@ fn assert_scale_hold(root: &str, p: &UpdateProgress, before: &[u8]) {
 #[tokio::test]
 async fn cal0h_fix1_split_adjusted_history_is_rebased() {
     // Automatic LS rebase is retired: the replacement contract is a durable hold.
-    let root = temp_data_root("f1-split-hold");
+    let root_dir = temp_data_root("f1-split-hold");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     let before = std::fs::read(csv_path(&root, "krx", "W", "000001")).unwrap();
@@ -904,7 +918,8 @@ async fn cal0h_fix1_split_adjusted_history_is_rebased() {
 
 #[tokio::test]
 async fn cal0h_fix1_period_rebase_keeps_manual_and_partial_history_guards() {
-    let root = temp_data_root("f1-manual-partial-hold");
+    let root_dir = temp_data_root("f1-manual-partial-hold");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     let before = std::fs::read(csv_path(&root, "krx", "W", "000001")).unwrap();
@@ -979,7 +994,8 @@ async fn cal0h_fix1_period_rebase_keeps_manual_and_partial_history_guards() {
 
 #[tokio::test]
 async fn cal0h_fix2_rebase_preserves_history_before_calendar_coverage() {
-    let root = temp_data_root("f1-deep-history-hold");
+    let root_dir = temp_data_root("f1-deep-history-hold");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     seed_closed_ls(&root, "krx", "W", "000001", &[candle("2025-12-26")])
@@ -1005,7 +1021,8 @@ async fn cal0h_fix2_rebase_preserves_history_before_calendar_coverage() {
 
 #[tokio::test]
 async fn cal0h_failed_rebase_preserves_values_across_requested_ranges() {
-    let root = temp_data_root("f1-exhausted-hold");
+    let root_dir = temp_data_root("f1-exhausted-hold");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     let before = std::fs::read(csv_path(&root, "krx", "W", "000001")).unwrap();
@@ -1039,7 +1056,8 @@ async fn cal0h_failed_rebase_preserves_values_across_requested_ranges() {
 
 #[tokio::test]
 async fn p5b_f1_backfill_keeps_received_daily_and_period_values_before_settlement() {
-    let root = temp_data_root("f1-backfill-closed");
+    let root_dir = temp_data_root("f1-backfill-closed");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     let provider = provider(&root, rows()).await;
@@ -1086,7 +1104,8 @@ async fn p5b_f1_backfill_keeps_received_daily_and_period_values_before_settlemen
 
 #[tokio::test]
 async fn u28b_empty_period_uses_requested_floor_independent_of_listing_window() {
-    let root = temp_data_root("u28b-empty");
+    let root_dir = temp_data_root("u28b-empty");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     use_real_writer_ledger(&root);
@@ -1121,7 +1140,8 @@ async fn u28b_empty_period_uses_requested_floor_independent_of_listing_window() 
 #[tokio::test]
 async fn u28b_pending_period_replay_preserves_forming_bucket_without_resend() {
     use super::super::kis_pages::{self, Journal};
-    let root = temp_data_root("u28b-pending");
+    let root_dir = temp_data_root("u28b-pending");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     crate::provider_bad_rows::tests::initialize(&root);
     write_master(&root, &["000001"]);
@@ -1160,7 +1180,8 @@ async fn u28b_pending_period_replay_preserves_forming_bucket_without_resend() {
 #[tokio::test]
 async fn u28b_f1_backfill_1985_stores_older_requested_buckets() {
     use super::super::kis_pages::{self, Journal};
-    let root = temp_data_root("u28b-f1-backfill");
+    let root_dir = temp_data_root("u28b-f1-backfill");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     crate::provider_bad_rows::tests::initialize(&root);
     write_master(&root, &["000001"]);
@@ -1193,7 +1214,8 @@ async fn u28b_f1_backfill_1985_stores_older_requested_buckets() {
 #[tokio::test]
 async fn u28b_f1_m5_partial_pending_is_rejected_before_replay() {
     use super::super::kis_pages::{self, Journal};
-    let root = temp_data_root("u28b-f1-m5");
+    let root_dir = temp_data_root("u28b-f1-m5");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     use_real_writer_ledger(&root);
@@ -1228,7 +1250,8 @@ async fn u28b_f1_m5_partial_pending_is_rejected_before_replay() {
 #[tokio::test]
 async fn u28b_f1_m6_unified_collects_requested_forming_period_rows() {
     use super::super::kis_pages::{self, Journal};
-    let root = temp_data_root("u28b-f1-m6");
+    let root_dir = temp_data_root("u28b-f1-m6");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     use_real_writer_ledger(&root);
@@ -1254,7 +1277,8 @@ async fn u28b_f1_m6_unified_collects_requested_forming_period_rows() {
 #[tokio::test]
 async fn k2_u30_weekly_response_survives_calendar_gap_and_missing_period() {
     use crate::candle_ingestion::{Checkpoint, FetchOutcome, IngestionKey, IngestionRequest, RequestState};
-    let root = temp_data_root("k2-u30-weekly");
+    let root_dir = temp_data_root("k2-u30-weekly");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["005930"]);
     let calendar = |start: &str, end: &str| {
@@ -1308,7 +1332,8 @@ async fn k2_u30_weekly_response_survives_calendar_gap_and_missing_period() {
 async fn u28b_f1_m7_queue_preserves_supplied_period_buckets() {
     use crate::candle_ingestion::{Checkpoint, FetchOutcome, IngestionKey, IngestionRequest, RequestState};
     use chrono::Datelike;
-    let root = temp_data_root("u28b-f1-m7");
+    let root_dir = temp_data_root("u28b-f1-m7");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     let today = Utc::now().with_timezone(&crate::util::kst_offset()).date_naive();
@@ -1345,7 +1370,9 @@ async fn u28b_f1_m7_queue_preserves_supplied_period_buckets() {
 
 #[tokio::test]
 async fn u28d_first_partial_kis_save_keeps_entire_floor_until_range_finished() {
-    let root = temp_data_root("u28d-floor");
+    let root_dir = temp_data_root("u28d-floor");
+    let canonical = root_dir.join("core");
+    let root = canonical.to_str().unwrap().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     use_real_writer_ledger(&root);
@@ -1369,16 +1396,14 @@ async fn u28d_first_partial_kis_save_keeps_entire_floor_until_range_finished() {
     assert_eq!(resumed[0].catch_up.as_ref().unwrap().start, initial.start);
     assert_eq!(resumed[0].catch_up.as_ref().unwrap().allowed, initial.allowed);
     assert!(super::super::period_reset::receiving(&root, coordinate).unwrap());
-    // U28-E: this fixture also owns reset's sibling backup volume.
-    let path = Path::new(&root);
-    std::fs::remove_dir_all(path.with_file_name(format!("{}-kis-reimport", path.file_name().unwrap().to_str().unwrap()))).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+
 }
 
 #[tokio::test]
 async fn u30_archived_weekly_depth_preserves_raw_buckets_and_terminal_price_guard() {
     use crate::candle_ingestion::{Checkpoint, IngestionKey, IngestionRequest, RequestState};
-    let root = temp_data_root("u30-archived-depth");
+    let root_dir = temp_data_root("u30-archived-depth");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["005930"]);
     use_real_writer_ledger(&root);

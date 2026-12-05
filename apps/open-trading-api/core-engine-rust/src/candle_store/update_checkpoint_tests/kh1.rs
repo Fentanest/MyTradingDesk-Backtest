@@ -50,7 +50,8 @@ fn progress(t: &UpdateTask) -> UpdateProgress {
 async fn kh1_page_failure_restart_matches_uninterrupted_and_budget_is_durable() {
     let mut outputs = Vec::new();
     for fail_at in [2, usize::MAX] {
-        let root = temp_data_root("kh1-resume");
+        let root_dir = temp_data_root("kh1-resume");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let (url, seen, handle) = minute_gateway(fail_at, false).await;
@@ -130,7 +131,8 @@ async fn kh1_page_failure_restart_matches_uninterrupted_and_budget_is_durable() 
 
 #[tokio::test]
 async fn kh1_new_core_old_gateway_rejects_once_without_downgrade() {
-    let root = temp_data_root("kh1-old-gw");
+    let root_dir = temp_data_root("kh1-old-gw");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     crate::collection_targets::test_admit(&root, &["005930"], &[]);
     let (url, seen, handle) = minute_gateway(usize::MAX, true).await;
@@ -158,7 +160,8 @@ async fn kh1_new_core_old_gateway_rejects_once_without_downgrade() {
 
 #[tokio::test]
 async fn kh1_pending_response_and_merge_before_checkpoint_replay_without_send() {
-    let root = temp_data_root("kh1-pending");
+    let root_dir = temp_data_root("kh1-pending");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     crate::provider_bad_rows::tests::initialize(&root);
     let (url, seen, handle) = minute_gateway(usize::MAX, false).await;
@@ -204,7 +207,8 @@ async fn kh1_pending_response_and_merge_before_checkpoint_replay_without_send() 
 #[tokio::test]
 async fn kh1_persisted_call_cap_and_same_run_time_limit_send_nothing() {
     for time_cap in [false, true] {
-        let root = temp_data_root("kh1-cap");
+        let root_dir = temp_data_root("kh1-cap");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let (url, seen, handle) = minute_gateway(usize::MAX, false).await;
@@ -251,7 +255,8 @@ async fn kh1_persisted_call_cap_and_same_run_time_limit_send_nothing() {
 
 #[tokio::test]
 async fn kh1_gateway_redirect_is_not_a_second_page_send() {
-    let root = temp_data_root("kh1-redirect");
+    let root_dir = temp_data_root("kh1-redirect");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     crate::collection_targets::test_admit(&root, &["005930"], &[]);
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -292,7 +297,8 @@ async fn kh1_gateway_redirect_is_not_a_second_page_send() {
 #[tokio::test]
 async fn u10_alphanumeric_uses_kis_for_daily_and_minute() {
     for period in ["D", "1m"] {
-        let root = temp_data_root("kh1-alphanumeric");
+        let root_dir = temp_data_root("kh1-alphanumeric");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         if period == "1m" {
             crate::collection_targets::test_admit(&root, &["0000A1"], &[]);
@@ -333,7 +339,8 @@ async fn u10_alphanumeric_uses_kis_for_daily_and_minute() {
 
 #[tokio::test]
 async fn kh1_restart_refreshes_deadline_once_and_preserves_physical_budgets() {
-    let root = temp_data_root("kh1-deadline-restart");
+    let root_dir = temp_data_root("kh1-deadline-restart");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     crate::collection_targets::test_admit(&root, &["005930"], &[]);
     let (url, seen, handle) = minute_gateway(1, false).await;
@@ -460,7 +467,8 @@ async fn kh1_legacy_without_kis_target_is_provider_empty_and_runs_halt_classific
         ("unverified", false),
         ("halted", true),
     ] {
-        let root = temp_data_root("kh1-halt-legacy");
+        let root_dir = temp_data_root("kh1-halt-legacy");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::provider_bad_rows::tests::initialize(&root);
         // A published target can count as stored only after calendar settlement.
@@ -591,7 +599,8 @@ async fn kh1_legacy_without_kis_target_is_provider_empty_and_runs_halt_classific
 
 #[tokio::test]
 async fn degate_weekday_daily_without_calendar_stores_received_today() {
-    let root = temp_data_root("degate-daily");
+    let root_dir = temp_data_root("degate-daily");
+    let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     // The shared legacy test owner seeds a calendar; remove that fixture so this
     // scenario exercises actual absence throughout the provider/write path.

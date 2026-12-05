@@ -27,7 +27,7 @@ async def test_w3c_raw_one_minute_preparation_needs_no_calendar(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_w3c_raw_minute_excludes_rows_outside_selected_session(tmp_path):
+async def test_w3c_raw_minute_keeps_chronological_rows_and_excludes_daytime(tmp_path):
     store = HistoricalCandleStore(tmp_path / 'data', 'http://unused')
     path = store.root / 'us/1m/AAPL.csv'
     path.parent.mkdir(parents=True)
@@ -35,4 +35,4 @@ async def test_w3c_raw_minute_excludes_rows_outside_selected_session(tmp_path):
     path.write_text(''.join(f'{int(datetime(2024, 7, 1, h, m, tzinfo=ZoneInfo("America/New_York")).timestamp())},{100+i},{102+i},{99+i},{101+i},{7+i}\n' for i, (h, m) in enumerate(times)))
     service = build_test_service(tmp_path, gateway=object(), candle_store=store)
     bars = await service._load_equity_intraday('AAPL', date(2024, 7, 1), date(2024, 7, 1), '1m', 'us')
-    assert [(b.time.hour, b.time.minute, b.close, b.volume) for b in bars] == [(9, 31, 102, 8), (16, 0, 103, 9)]
+    assert [(b.time.hour, b.time.minute, b.close, b.volume) for b in bars] == [(9, 30, 101, 7), (9, 31, 102, 8), (16, 0, 103, 9), (16, 1, 104, 10)]

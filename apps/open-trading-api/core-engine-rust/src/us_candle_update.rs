@@ -1870,16 +1870,9 @@ async fn seed_legacy_kis_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    fn root(label: &str) -> String {
-        let path = std::env::temp_dir().join(format!(
-            "n7b-{label}-{}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        path.to_str().unwrap().into()
+    use std::sync::atomic::Ordering;
+    fn root(label: &str) -> crate::test_temp::TestTempDir {
+        crate::test_temp::TestTempDir::new(&format!("n7b-{label}"))
     }
     pub(super) fn leg(i: usize) -> UpdateLeg {
         UpdateLeg {
@@ -1989,7 +1982,8 @@ mod tests {
     }
     #[tokio::test]
     async fn b26_one_minute_supply_evidence_does_not_classify_direct_n_minute_legs() {
-        let root = root("b26-supply-unknown");
+        let root_dir = root("b26-supply-unknown");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         seed_supply_day(&root, None).await;
         let mut leg = supply_leg();
@@ -2003,7 +1997,8 @@ mod tests {
 
     #[tokio::test]
     async fn w1_supply_settlement_clears_prior_generation_busy_count() {
-        let root = root("w1-busy-then-supply");
+        let root_dir = root("w1-busy-then-supply");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let leg = supply_leg();
         seed_supply_day(&root, None).await;
@@ -2032,11 +2027,11 @@ mod tests {
         assert_eq!(stored.isolated[&id].state.coverage_state, Coverage::SupplyUnavailable);
         assert_eq!(stored.isolated[&id].busy_retry_count, 0);
         assert_eq!(executor.calls.len(), 2);
-        std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
     async fn n15_e_seven_day_retry_skips_only_policy_missing_slots() {
-        let root = root("n15-e-policy-only-retry");
+        let root_dir = root("n15-e-policy-only-retry");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let leg = supply_leg();
         seed_supply_day(&root, None).await;
@@ -2078,7 +2073,8 @@ mod tests {
     }
     #[tokio::test]
     async fn n15_e_seven_day_retry_keeps_date_leg_for_normal_missing_slot() {
-        let root = root("n15-e-normal-slot-retry");
+        let root_dir = root("n15-e-normal-slot-retry");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let leg = supply_leg();
         let extra_missing = crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260806", "170000");
@@ -2121,7 +2117,8 @@ mod tests {
                         .unwrap()
                         .as_nanos()
                 );
-                let root = root(&label);
+                let root_dir = root(&label);
+                let root = root_dir.as_str().to_owned();
                 let _owner = crate::series_ledger_store::test_owner(&root);
                 let leg = supply_leg();
                 seed_supply_day(&root, None).await;
@@ -2257,7 +2254,8 @@ mod tests {
     #[tokio::test]
     async fn n15_e_removed_policy_window_retries_once_then_resolves_or_keeps_deadline() {
         for fail in [false, true] {
-            let root = root("n15-e-removed-policy-window");
+            let root_dir = root("n15-e-removed-policy-window");
+            let root = root_dir.as_str().to_owned();
             let _owner = crate::series_ledger_store::test_owner(&root);
             // The current artifact has no AAPL window. Model an older artifact
             // that did by keeping its persisted 119-slot evidence at restart.
@@ -2335,7 +2333,8 @@ mod tests {
     #[tokio::test]
     async fn n15_e_policy_revision_or_observation_reopens_settled_retry() {
         for new_observation in [false, true] {
-            let root = root("n15-e-revision-or-observation");
+            let root_dir = root("n15-e-revision-or-observation");
+            let root = root_dir.as_str().to_owned();
             let _owner = crate::series_ledger_store::test_owner(&root);
             let leg = supply_leg();
             seed_supply_day(&root, None).await;
@@ -2529,7 +2528,8 @@ mod tests {
 
     #[tokio::test]
     async fn unit2_fix1_old_gap_does_not_block_new_committed_target() {
-        let root = root("fix1-gap-normal");
+        let root_dir = root("fix1-gap-normal");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let leg = leg(0);
         crate::collection_targets::test_admit(&root, &[], &[&leg.symbol.symbol]);
@@ -2562,7 +2562,8 @@ mod tests {
 
     #[tokio::test]
     async fn unit2_fix1_old_gap_cannot_settle_missing_target_as_gap() {
-        let root = root("fix1-gap-no-target");
+        let root_dir = root("fix1-gap-no-target");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let leg = leg(0);
         crate::collection_targets::test_admit(&root, &[], &[&leg.symbol.symbol]);
@@ -2582,7 +2583,8 @@ mod tests {
 
     #[tokio::test]
     async fn b26_daily_rotation_gives_current_and_carried_minutes_a_send_under_saturation() {
-        let root = root("b26-carry-fair");
+        let root_dir = root("b26-carry-fair");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &[], &["C00", "C01", "C02"]);
         let minute = |symbol, date: &str| {
@@ -2648,7 +2650,8 @@ mod tests {
 
     #[tokio::test]
     async fn b26_unlimited_parallel_run_sends_current_before_carry_and_resumes_after_cursor() {
-        let root = root("b26-unlimited-parallel-carry");
+        let root_dir = root("b26-unlimited-parallel-carry");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let codes = ["C00", "C01", "C02", "C03", "C04", "C05", "C06", "C07", "C08", "C09"];
         crate::collection_targets::test_admit(&root, &[], &codes);
@@ -2705,7 +2708,8 @@ mod tests {
 
     #[tokio::test]
     async fn b26_minute_budget_rotates_current_and_carry_without_starvation() {
-        let root = root("b26-minute-fair-rotation");
+        let root_dir = root("b26-minute-fair-rotation");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &[], &["C00", "C01", "C02", "C03"]);
         let minute = |symbol: usize, date: &str| {
@@ -2775,7 +2779,8 @@ mod tests {
     #[tokio::test]
     async fn c4_f1_drain_at_leg_boundary_allows_maintenance_and_resume() {
         use crate::candle_store::collection_gate as gate;
-        let root = root("c4-f1-drain");
+        let root_dir = root("c4-f1-drain");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &[], &["C00", "C01"]);
         let legs = vec![leg(0), leg(1)];
@@ -2802,7 +2807,8 @@ mod tests {
 
     #[tokio::test]
     async fn c3_removed_target_leg_settles_without_provider_call() {
-        let root = root("c3-leg-removed");
+        let root_dir = root("c3-leg-removed");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let us = crate::collection_targets::Market::Us;
         crate::collection_targets::test_admit(&root, &[], &["C00"]);
@@ -2832,7 +2838,9 @@ mod tests {
 
     #[tokio::test]
     async fn c4_f2_inner_campaign_rejection_restores_daily_pending() {
-        let root = root("c4-f2-inner-admission");
+        let _update_gate = crate::test_update_gate::us().await;
+        let root_dir = root("c4-f2-inner-admission");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let mut st = state();
         let before = serde_json::to_value(&st).unwrap();
@@ -2859,7 +2867,8 @@ mod tests {
 
     #[tokio::test]
     async fn m2_storage_admission_preserves_state_and_sends_no_provider_retry() {
-        let root = root("m2-storage-pending");
+        let root_dir = root("m2-storage-pending");
+        let root = root_dir.as_str().to_owned();
         let owner = crate::series_ledger_store::test_owner(&root);
         owner.block_startup_writes("synthetic startup EIO: original cause".into());
         let mut st = state();
@@ -2897,7 +2906,8 @@ mod tests {
             ("D", "provider_response_invalid", "ls g3204 response missing expected g3204OutBlock1"),
             ("W", "provider_empty", "ls_no_data_without_proof: LS empty response"),
         ] {
-            let root = root("b37-ls-terminal");
+            let root_dir = root("b37-ls-terminal");
+            let root = root_dir.as_str().to_owned();
             let _owner = crate::series_ledger_store::test_owner(&root);
             let leg = weekend_leg(0, period);
             let mut st = state();
@@ -2925,13 +2935,13 @@ mod tests {
                 chrono::DateTime::parse_from_rfc3339(at).unwrap().timestamp()
                     > Utc::now().timestamp() + 6 * 86400
             }));
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[tokio::test]
     async fn us_update_speed_deterministic_rejection_isolates_without_backoff() {
-        let root = root("speed-deterministic");
+        let root_dir = root("speed-deterministic");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let leg = leg(0);
         let mut st = state();
@@ -2971,7 +2981,8 @@ mod tests {
 
     #[tokio::test]
     async fn eleven_isolated_failures_do_not_pin_later_successes_or_claim_coverage() {
-        let root = root("eleven");
+        let root_dir = root("eleven");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let legs: Vec<_> = (0..23).map(leg).collect();
         let mut st = state();
@@ -3008,7 +3019,8 @@ mod tests {
 
     #[tokio::test]
     async fn n14_d_cal0i_terminal_isolation_does_not_pin_next_symbol_or_create_queue() {
-        let root = root("cal0i-terminal");
+        let root_dir = root("cal0i-terminal");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let legs = [weekend_leg(0, "W"), weekend_leg(1, "W")];
         let mut st = state();
@@ -3043,7 +3055,8 @@ mod tests {
 
     #[tokio::test]
     async fn calreplay_busy_isolates_only_first_coordinate_without_kis() {
-        let root = root("calreplay-busy-isolation");
+        let root_dir = root("calreplay-busy-isolation");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let legs = vec![leg(0), leg(1)];
         let mut st = state();
@@ -3101,7 +3114,8 @@ mod tests {
 
     #[tokio::test]
     async fn calreplay_busy_carry_yields_budget_to_current_leg_and_recovers() {
-        let root = root("calreplay-busy-carry-budget");
+        let root_dir = root("calreplay-busy-carry-budget");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let assert_backoff = |st: &UsUpdateState, count: u32, seconds: i64| {
             let busy = st.isolated.get(&key(&leg(0))).unwrap();
@@ -3231,7 +3245,8 @@ mod tests {
 
     #[tokio::test]
     async fn calreplay_due_carry_after_first_64_eventually_runs() {
-        let root = root("calreplay-carry-fairness");
+        let root_dir = root("calreplay-carry-fairness");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let mut st = state();
         for i in 0..65 {
@@ -3269,7 +3284,8 @@ mod tests {
 
     #[tokio::test]
     async fn calreplay_legacy_current_leg_is_not_sent_twice_with_carry() {
-        let root = root("calreplay-legacy-current-dedup");
+        let root_dir = root("calreplay-legacy-current-dedup");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let mut st = state();
         let normalized = leg(0);
@@ -3308,7 +3324,8 @@ mod tests {
 
     #[tokio::test]
     async fn n14_d_cal0i_deferred_period_resumes_its_own_checkpoint() {
-        let root = root("cal0i-deferred");
+        let root_dir = root("cal0i-deferred");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let leg = weekend_leg(0, "W");
         let mut st = state();
@@ -3345,7 +3362,8 @@ mod tests {
 
     #[tokio::test]
     async fn n14_d_cal0i_isolated_coordinate_recovers_explicitly_without_queue() {
-        let root = root("cal0i-recover");
+        let root_dir = root("cal0i-recover");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         let leg = weekend_leg(0, "W");
         let mut st = isolated_state(&leg, Coverage::MissingTerminal, 2);
@@ -3372,7 +3390,8 @@ mod tests {
 
     #[tokio::test]
     async fn n14_d_manual_requested_period_outside_targets_preserves_budget() {
-        let root = root("manual-outside-targets");
+        let root_dir = root("manual-outside-targets");
+        let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
         crate::collection_targets::set_mode(&root, crate::collection_targets::Market::Us, crate::collection_targets::Mode::List, |_|Ok(())).unwrap();
@@ -3399,11 +3418,12 @@ mod tests {
     #[tokio::test]
     async fn n14_d_cal0i_manual_y_retry_grants_one_ls_send_after_restart() {
         for succeeds in [true, false] {
-            let root = root(if succeeds {
+            let root_dir = root(if succeeds {
                 "cal0i-y-ok"
             } else {
                 "cal0i-y-fail"
             });
+            let root = root_dir.as_str().to_owned();
             let _owner = crate::series_ledger_store::test_owner(&root);
             let leg = weekend_leg(0, "Y");
             let mut st = isolated_state(&leg, Coverage::FallbackUnsupported, 3);
@@ -3448,7 +3468,8 @@ mod tests {
 
     #[tokio::test]
     async fn n7s9_stage2_manual_command_reserves_provider_and_total_physical_budgets() {
-        let root = root("manual-physical-budgets");
+        let root_dir = root("manual-physical-budgets");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let leg = leg(7);
         let mut st = state();
@@ -3517,7 +3538,8 @@ mod tests {
 
     #[tokio::test]
     async fn budget_cut_resumes_unsent_legs_without_repeating_completed_members() {
-        let root = root("resume");
+        let root_dir = root("resume");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let legs: Vec<_> = (0..4).map(leg).collect();
         let mut st = state();
@@ -3565,7 +3587,8 @@ mod tests {
 
     #[tokio::test]
     async fn provider_global_breaker_does_not_fan_out_to_kis_or_consume_unsent_attempts() {
-        let root = root("global");
+        let root_dir = root("global");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let legs: Vec<_> = (0..4).map(leg).collect();
         let mut st = state();
@@ -3595,7 +3618,8 @@ mod tests {
 
     #[tokio::test]
     async fn failed_year_and_minute_isolation_sends_no_kis_and_never_completes() {
-        let root = root("unsupported");
+        let root_dir = root("unsupported");
+        let root = root_dir.as_str().to_owned();
         crate::collection_targets::test_admit(&root, &[], &["C03"]);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let mut st = state();
@@ -3633,7 +3657,8 @@ mod tests {
 
     #[tokio::test]
     async fn window_and_checkpoint_failure_stop_before_any_transport() {
-        let root = root("window");
+        let root_dir = root("window");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let mut st = state();
         let mut executor = Fixture::default();
@@ -3672,7 +3697,8 @@ mod tests {
 
     #[tokio::test]
     async fn empty_success_is_isolated_and_old_failed_bucket_retries_independently() {
-        let root = root("empty-retry");
+        let root_dir = root("empty-retry");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let mut st = state();
         let mut executor = Fixture {
@@ -3736,7 +3762,8 @@ mod tests {
     }
     #[tokio::test]
     async fn kis_target_rows_use_adjusted_provenance_and_wal_without_overwriting_ls() {
-        let root = root("kis-wal");
+        let root_dir = root("kis-wal");
+        let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let l = leg(0);
         let e = envelope(&l, "105");
