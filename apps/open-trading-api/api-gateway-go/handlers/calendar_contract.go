@@ -521,15 +521,21 @@ func calendarReaderReadinessFor(d *Deps) map[string]any {
 		nxt = map[string]any{"status": "ready", "watermark": cutover.Watermark}
 	}
 	service := readinessCalendarService(d, root)
-	g, building := service.readinessGeneration()
+	g, failure, state := service.readinessState()
 	out := map[string]any{"status": "healthy", "reader_revision": os.Getenv("IMAGE_REVISION"), "market_ledger_read_versions": MARKET_LEDGER_READ_VERSIONS, "market_ledger_write_version": MARKET_LEDGER_WRITE_VERSION, "provider_cache_read_versions": PROVIDER_CACHE_READ_VERSIONS, "provider_cache_write_version": PROVIDER_CACHE_WRITE_VERSION, "candle_slot_contract_sha256": c.hash, "boundary_proof_write_sha256": c.BoundaryProofCompatibility.WriteSHA256, "boundary_proof_read_sha256": c.BoundaryProofCompatibility.ReadSHA256, "nxt_calendar": nxt, "official_schema_sha256": officialSchemaHash(), "schedule_contract_sha256": officialScheduleHash(), "official_calendar": cachedOfficialReadiness(root, now)}
-	if building || g == nil {
-		out["status"] = "not_ready"
-		out["reason"] = "calendar_generation_building"
-		out["import_calendar"] = map[string]any{"status": "not_ready", "reason": "calendar_generation_building"}
-		return out
+	switch state {
+	case readinessFailed:
+		out["calendar_generation"] = "failed"
+		out["generation_error"] = failure.reason
+		out["import_calendar"] = service.failureDiagnostics(failure, now)
+	case readinessReady:
+		out["calendar_generation"] = "ready"
+		out["calendar_generation_id"] = g.id
+		out["import_calendar"] = g.importReadiness.output(now)
+	default:
+		out["calendar_generation"] = "building"
+		out["import_calendar"] = map[string]any{"status": "building", "reason": "calendar_generation_building"}
 	}
-	out["import_calendar"] = g.importReadiness.output(now)
 	return out
 }
 

@@ -135,6 +135,47 @@ fn pause_record_for_test(path: &Path) {
 }
 
 #[cfg(test)]
+struct AfterReadPause {
+    reached: std::sync::mpsc::Sender<()>,
+    proceed: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static AFTER_READ_PAUSES: LazyLock<
+    Mutex<HashMap<PathBuf, std::collections::VecDeque<AfterReadPause>>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn pause_after_read(
+    path: &Path,
+    reached: std::sync::mpsc::Sender<()>,
+    proceed: std::sync::mpsc::Receiver<()>,
+) {
+    AFTER_READ_PAUSES
+        .lock()
+        .unwrap()
+        .entry(path.to_owned())
+        .or_default()
+        .push_back(AfterReadPause { reached, proceed });
+}
+
+#[cfg(test)]
+pub(crate) fn pause_after_read_hook(path: &Path) {
+    let pause = AFTER_READ_PAUSES
+        .lock()
+        .unwrap()
+        .get_mut(path)
+        .and_then(|pauses| pauses.pop_front());
+    if let Some(pause) = pause {
+        pause.reached.send(()).unwrap();
+        pause
+            .proceed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("resume after the ledger was read");
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn pause_next_record(
     path: &Path,
     reached: std::sync::mpsc::Sender<()>,
@@ -224,46 +265,85 @@ pub(crate) fn readiness(data_root: &str) -> Result<serde_json::Value> {
     Ok(facts.render(Utc::now()))
 }
 
+struct PublishedFacts {
+    files: Signatures,
+    expires_at: Option<i64>,
+    facts: Arc<crate::official_calendar::ReadinessFacts>,
+}
+
+static PUBLISHED: LazyLock<Mutex<HashMap<String, Arc<PublishedFacts>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct Failure {
+    files: Signatures,
+    reason: String,
+}
+
+static FAILURES: LazyLock<Mutex<HashMap<String, Arc<Failure>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 static REBUILDING: LazyLock<Mutex<std::collections::BTreeSet<String>>> =
     LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
 
-/// Non-blocking readiness read. An existing generation is rendered even while
-/// a changed input rebuilds; before the first generation it returns None and
-/// starts a background replay, so the health handler reports building instead
-/// of waiting for it.
-pub(crate) fn readiness_cached(data_root: &str) -> Option<serde_json::Value> {
-    let root_cache = CACHES
+pub(crate) enum ReadinessCache {
+    Ready(serde_json::Value),
+    Building,
+    Failed(String),
+}
+
+fn current_failure(data_root: &str) -> Option<Arc<Failure>> {
+    let failure = FAILURES
         .lock()
         .ok()
-        .and_then(|caches| caches.get(data_root).cloned());
-    if let Some(root_cache) = root_cache {
-        if let Ok(guard) = root_cache.try_read() {
-            if let Some(old) = guard.as_ref() {
-                let files = old.files.clone();
-                let expires_at = old.expires_at;
-                let facts = Arc::clone(&old.facts);
-                drop(guard);
-                if expires_at.is_none_or(|at| Utc::now().timestamp() < at)
-                    && unchanged(&files).unwrap_or(false)
-                {
-                    return Some(facts.render(Utc::now()));
-                }
-                spawn_rebuild(data_root);
-                return Some(facts.render(Utc::now()));
-            }
+        .and_then(|failures| failures.get(data_root).cloned())?;
+    if unchanged(&failure.files).unwrap_or(false) {
+        return Some(failure);
+    }
+    if let Ok(mut failures) = FAILURES.lock() {
+        failures.remove(data_root);
+    }
+    None
+}
+
+/// Non-blocking readiness read. A published generation is used only while its
+/// input signature is current, even if a background rebuild holds the write
+/// lock. A failed attempt is reported as a failure, not as building, and is
+/// reused until the input signature changes. The health path never waits for a
+/// replay and never serves a stale generation as if it described current input.
+pub(crate) fn readiness_cached(data_root: &str) -> ReadinessCache {
+    let published = PUBLISHED
+        .lock()
+        .ok()
+        .and_then(|published| published.get(data_root).cloned());
+    if let Some(published) = published {
+        if published
+            .expires_at
+            .is_none_or(|at| Utc::now().timestamp() < at)
+            && unchanged(&published.files).unwrap_or(false)
+        {
+            return ReadinessCache::Ready(published.facts.render(Utc::now()));
         }
+    }
+    if let Some(failure) = current_failure(data_root) {
+        return ReadinessCache::Failed(failure.reason.clone());
     }
     // Without a ledger there is no generation to build; keep the existing
     // official-only diagnostic path instead of reporting building forever.
     if !market_ledger_path(Path::new(data_root)).exists() {
-        return Some(crate::official_calendar::readiness_from_ledger(
+        return ReadinessCache::Ready(crate::official_calendar::readiness_from_ledger(
             Path::new(data_root),
             None,
             Utc::now(),
         ));
     }
     spawn_rebuild(data_root);
-    None
+    ReadinessCache::Building
+}
+
+fn record_failure(data_root: &str, files: &Signatures, reason: String) {
+    if let Ok(mut failures) = FAILURES.lock() {
+        failures.insert(data_root.to_owned(), Arc::new(Failure { files: files.clone(), reason }));
+    }
 }
 
 fn spawn_rebuild(data_root: &str) {
@@ -367,18 +447,25 @@ fn load_generation_sync(
         // reads it. Retry even if that attempt failed to parse mixed inputs.
         if !unchanged(&files)? {
             if retry == MAX_REPLAY_RETRIES {
-                return Err(crate::series_ledger_store::StoreError::new(
+                let error = crate::series_ledger_store::StoreError::new(
                     crate::series_ledger_store::ErrorKind::GenerationBusy,
                     format!(
                         "market calendar changed during replay after {} attempts",
                         MAX_REPLAY_RETRIES + 1
                     ),
-                )
-                .into());
+                );
+                record_failure(data_root, &files, format!("{error:#}"));
+                return Err(error.into());
             }
             continue;
         }
-        let replayed = replayed?;
+        let replayed = match replayed {
+            Ok(replayed) => replayed,
+            Err(error) => {
+                record_failure(data_root, &files, format!("{error:#}"));
+                return Err(error);
+            }
+        };
         let facts = facts.expect("a successful replay produced readiness facts");
         let expires_at = replayed
             .entries
@@ -387,6 +474,19 @@ fn load_generation_sync(
             .min();
         let ledger = Arc::new(replayed);
         let id = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut failures) = FAILURES.lock() {
+            failures.remove(data_root);
+        }
+        if let Ok(mut published) = PUBLISHED.lock() {
+            published.insert(
+                data_root.to_owned(),
+                Arc::new(PublishedFacts {
+                    files: files.clone(),
+                    expires_at,
+                    facts: Arc::clone(&facts),
+                }),
+            );
+        }
         *guard = Some(Cached {
             id,
             files,
@@ -601,7 +701,7 @@ mod tests {
         fs::write(&path, b"{invalid").unwrap();
         let (reached_tx, reached_rx) = mpsc::channel();
         let (proceed_tx, proceed_rx) = mpsc::channel();
-        pause_next_record(&path, reached_tx, proceed_rx);
+        pause_after_read(&path, reached_tx, proceed_rx);
         let root_string = root.to_str().unwrap().to_owned();
         let worker = std::thread::spawn(move || load(&root_string));
         reached_rx

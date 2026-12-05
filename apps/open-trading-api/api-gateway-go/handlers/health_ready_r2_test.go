@@ -147,7 +147,7 @@ func TestReadinessDoesNotWaitForGenerationBuild(t *testing.T) {
 	go func() { done <- calendarReaderReadinessFor(&Deps{DataRoot: root, MarketCalendar: svc}) }()
 	select {
 	case out := <-done:
-		if out["status"] != "not_ready" || out["reason"] != "calendar_generation_building" {
+		if out["status"] != "healthy" || out["calendar_generation"] != "building" {
 			t.Fatalf("unexpected building response: %v", out)
 		}
 		if oo(out["import_calendar"])["reason"] != "calendar_generation_building" {
@@ -199,7 +199,7 @@ func TestHealthReadyIsNotReadyWhileFirstGenerationBuilds(t *testing.T) {
 	if time.Since(start) > 2*time.Second {
 		t.Fatal("health waited for the generation build")
 	}
-	if resp.StatusCode != http.StatusServiceUnavailable {
+	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d", resp.StatusCode)
 	}
 	body, _ := io.ReadAll(resp.Body)
@@ -210,7 +210,8 @@ func TestHealthReadyIsNotReadyWhileFirstGenerationBuilds(t *testing.T) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Status != "degraded" || payload.CalendarReader["status"] != "not_ready" {
+	if payload.Status != "healthy" || payload.CalendarReader["status"] != "healthy" ||
+		payload.CalendarReader["calendar_generation"] != "building" {
 		t.Fatalf("unexpected body: %s", body)
 	}
 }

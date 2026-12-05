@@ -969,10 +969,7 @@ fn health_ready_response(
     ledger: &series_ledger_store::Startup,
 ) -> axum::response::Response {
     payload["series_ledger"] = ledger.readiness();
-    // The calendar projection is not ready before its first generation exists.
-    // The gateway already treats a not_ready core as an unhealthy upstream.
-    let calendar_ready = payload["calendar_reader"]["status"] != "not_ready";
-    let ready = payload["series_ledger"]["ready"] == true && calendar_ready;
+    let ready = payload["series_ledger"]["ready"] == true;
     if !ready {
         payload["status"] = json!("not_ready");
     }

@@ -484,11 +484,24 @@ pub(crate) fn readiness_for(root: &str) -> Value {
                     serde_json::json!({"status":"unavailable","reason":"nxt_calendar_unready"})
                 }
             };
-            let official = crate::data_integrity_ledger::replay_cache::readiness_cached(root);
-            let Some(official) = official else {
-                return serde_json::json!({"status":"not_ready","reason":"calendar_generation_building","reader_revision":revision(),"market_ledger_read_versions":MARKET_LEDGER_READ_VERSIONS,"market_ledger_write_version":MARKET_LEDGER_WRITE_VERSION,"provider_cache_read_versions":PROVIDER_CACHE_READ_VERSIONS,"provider_cache_write_version":PROVIDER_CACHE_WRITE_VERSION,"candle_slot_contract_sha256":c.sha256,"boundary_proof_write_sha256":c.boundary_proof_write_sha256,"boundary_proof_read_sha256":c.boundary_proof_read_sha256,"nxt_calendar":nxt,"official_schema_sha256":fs::read(contract_dir().join("official-calendar-v1.schema.json")).map(|b|hash(&b)).unwrap_or_default(),"schedule_contract_sha256":fs::read(contract_dir().join("domestic-session-contract.json")).map(|b|hash(&b)).unwrap_or_default(),"official_calendar":{"status":"not_ready","reason":"calendar_generation_building"},"live_nxt_calendar":{"state":"Unknown","reason":"calendar_generation_building"}});
-            };
-            serde_json::json!({"status":"healthy","reader_revision":revision(),"market_ledger_read_versions":MARKET_LEDGER_READ_VERSIONS,"market_ledger_write_version":MARKET_LEDGER_WRITE_VERSION,"provider_cache_read_versions":PROVIDER_CACHE_READ_VERSIONS,"provider_cache_write_version":PROVIDER_CACHE_WRITE_VERSION,"candle_slot_contract_sha256":c.sha256,"boundary_proof_write_sha256":c.boundary_proof_write_sha256,"boundary_proof_read_sha256":c.boundary_proof_read_sha256,"nxt_calendar":nxt,"official_schema_sha256":fs::read(contract_dir().join("official-calendar-v1.schema.json")).map(|b|hash(&b)).unwrap_or_default(),"schedule_contract_sha256":fs::read(contract_dir().join("domestic-session-contract.json")).map(|b|hash(&b)).unwrap_or_default(),"official_calendar":official,"live_nxt_calendar":crate::candle_expectations::project_live_calendar(root,"kr","nxt",&chrono::Utc::now().with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string())})
+            let mut out = serde_json::json!({"status":"healthy","reader_revision":revision(),"market_ledger_read_versions":MARKET_LEDGER_READ_VERSIONS,"market_ledger_write_version":MARKET_LEDGER_WRITE_VERSION,"provider_cache_read_versions":PROVIDER_CACHE_READ_VERSIONS,"provider_cache_write_version":PROVIDER_CACHE_WRITE_VERSION,"candle_slot_contract_sha256":c.sha256,"boundary_proof_write_sha256":c.boundary_proof_write_sha256,"boundary_proof_read_sha256":c.boundary_proof_read_sha256,"nxt_calendar":nxt,"official_schema_sha256":fs::read(contract_dir().join("official-calendar-v1.schema.json")).map(|b|hash(&b)).unwrap_or_default(),"schedule_contract_sha256":fs::read(contract_dir().join("domestic-session-contract.json")).map(|b|hash(&b)).unwrap_or_default()});
+            match crate::data_integrity_ledger::replay_cache::readiness_cached(root) {
+                crate::data_integrity_ledger::replay_cache::ReadinessCache::Ready(official) => {
+                    out["calendar_generation"] = serde_json::json!("ready");
+                    out["official_calendar"] = official;
+                }
+                crate::data_integrity_ledger::replay_cache::ReadinessCache::Building => {
+                    out["calendar_generation"] = serde_json::json!("building");
+                    out["official_calendar"] = serde_json::json!({"status":"not_ready","reason":"calendar_generation_building"});
+                }
+                crate::data_integrity_ledger::replay_cache::ReadinessCache::Failed(reason) => {
+                    out["calendar_generation"] = serde_json::json!("failed");
+                    out["generation_error"] = serde_json::json!(reason);
+                    out["official_calendar"] = serde_json::json!({"status":"input_unavailable","reason":reason});
+                }
+            }
+            out
+
         }
         Err(e) => serde_json::json!({"status":"unavailable","reason":e.to_string()}),
     }
@@ -706,9 +719,65 @@ mod tests {
             start.elapsed() < std::time::Duration::from_secs(1),
             "readiness waited for the replay"
         );
-        assert_eq!(out["status"], "not_ready");
-        assert_eq!(out["reason"], "calendar_generation_building");
+        assert_eq!(out["status"], "healthy");
+        assert_eq!(out["calendar_generation"], "building");
+        assert_eq!(out["official_calendar"]["status"], "not_ready");
         held.release();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn readiness_reports_corrupt_ledger_failure_and_recovers() {
+        let temp = crate::test_temp::TestTempDir::new("b52-corrupt");
+        let root = temp.to_path_buf();
+        fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
+        let ledger_path = root.join("shared/market-calendar/market-ledger.json");
+        fs::write(&ledger_path, b"{").unwrap();
+        let root_str = temp.as_str();
+        let first = readiness_for(root_str);
+        assert_eq!(first["status"], "healthy");
+        let mut failed = first;
+        for _ in 0..200 {
+            failed = readiness_for(root_str);
+            if failed["calendar_generation"] == "failed" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(failed["calendar_generation"], "failed");
+        assert_eq!(failed["official_calendar"]["status"], "input_unavailable");
+        let reason = failed["official_calendar"]["reason"].as_str().unwrap_or("");
+        assert!(!reason.is_empty(), "failure reason missing");
+        let computations = crate::official_calendar::readiness_computations();
+        for _ in 0..3 {
+            let again = readiness_for(root_str);
+            assert_eq!(again["calendar_generation"], "failed");
+        }
+        assert_eq!(computations, crate::official_calendar::readiness_computations());
+        let valid = serde_json::json!({"schema_version": 3, "writer_revision": "r3",
+            "generated_at": "r3", "entries": [{
+                "market":"us","venue":"regular","date":"20250103","state":"confirmed_open",
+                "source":"legacy","proof":{"proof_id":"legacy","kind":"legacy",
+                    "provider_record_refs":[],"raw_response_refs":[],"request_hashes":[],
+                    "response_hashes":[],"end_proofs":[],"source_refs":[],"source_row_hashes":[]}}]});
+        fs::write(&ledger_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        let mut ready = readiness_for(root_str);
+        for _ in 0..200 {
+            ready = readiness_for(root_str);
+            if ready["calendar_generation"] == "ready" {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("fixed ledger did not recover: {ready}");
+    }
+
+    #[test]
+    fn readiness_keeps_pre_fix_http_status_shape_for_missing_ledger() {
+        let temp = crate::test_temp::TestTempDir::new("b52-missing");
+        let out = readiness_for(temp.as_str());
+        assert_eq!(out["status"], "healthy");
+        assert_eq!(out["official_calendar"]["status"], "input_unavailable");
+        assert!(out["official_calendar"]["reason"].as_str().is_some_and(|r| !r.is_empty()));
     }
 }

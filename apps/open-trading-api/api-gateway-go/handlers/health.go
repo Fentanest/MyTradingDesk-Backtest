@@ -48,13 +48,6 @@ func RegisterHealth(app *fiber.App, d *Deps, configLoaded bool) {
 				break
 			}
 		}
-		// A configured gateway is not ready before its first calendar
-		// generation exists. This does not wait for the replay; it reports
-		// building immediately. Existing generations keep judging during a
-		// background rebuild.
-		if d != nil && d.MarketCalendar != nil && calendar["status"] == "not_ready" {
-			overallStatus = "degraded"
-		}
 
 		statusCode := fiber.StatusOK
 		if overallStatus != "healthy" {

@@ -751,12 +751,14 @@ func (snap *importReadinessSnapshot) countRows(ledger *marketCalendarLedger) {
 		}
 		if !importTagged(e) {
 			snap.legacy++
-			if calendarConfirmed(e.State) && e.Proof.ProofID != "" && snap.pushAdmitted(readinessMinTime(), readinessMaxTime) {
-				snap.intervalRows++
-			} else {
-				snap.never++
+			if !officialTagged(e) {
+				if calendarConfirmed(e.State) && e.Proof.ProofID != "" && snap.pushAdmitted(readinessMinTime(), readinessMaxTime) {
+					snap.intervalRows++
+				} else {
+					snap.never++
+				}
+				continue
 			}
-			continue
 		}
 		if p == nil || !p.verified || e.State == calendarUnverified {
 			snap.never++
@@ -776,21 +778,18 @@ func (snap *importReadinessSnapshot) countRows(ledger *marketCalendarLedger) {
 				rowValid = snap.pushAdmitted(atTs, readinessMaxTime)
 			} else {
 				end := atTs + 7*24*3600 + 1
-				if end < midnight {
-					rowValid = snap.pushAdmitted(atTs, end) || rowValid
-					rowValid = snap.pushAdmitted(midnight, readinessMaxTime) || rowValid
-				} else {
-					rowValid = snap.pushAdmitted(atTs, midnight) || rowValid
+				rowValid = snap.pushAdmitted(atTs, end) || rowValid
+				if covered {
 					rowValid = snap.pushAdmitted(midnight, readinessMaxTime) || rowValid
 				}
 			}
 		default:
-			at, err := time.Parse(time.RFC3339Nano, osText(oo(p.Entry["proof"])["last_verified_at"]))
+			verifiedAt, err := time.Parse(time.RFC3339Nano, osText(oo(p.Entry["proof"])["last_verified_at"]))
 			if err != nil {
 				snap.never++
 				continue
 			}
-			rowValid = snap.pushAdmitted(at.Unix(), readinessMaxTime)
+			rowValid = snap.pushAdmitted(verifiedAt.Unix(), readinessMaxTime)
 		}
 		if rowValid {
 			snap.intervalRows++

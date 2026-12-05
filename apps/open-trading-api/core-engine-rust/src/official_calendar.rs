@@ -1482,7 +1482,7 @@ impl IntervalBuilder {
                 self.push_warning(warn_start, READINESS_MAX_TIME);
             }
         }
-        if !import::tagged(e) {
+        if !tagged(e) {
             if e.state.is_confirmed()
                 && !e.proof.proof_id.is_empty()
                 && self.push_admitted(-READINESS_MAX_TIME, READINESS_MAX_TIME)
@@ -1502,21 +1502,25 @@ impl IntervalBuilder {
             return;
         }
         let mut row = false;
-        if e.proof.kind == import::FROZEN {
-            row = self.push_admitted(-READINESS_MAX_TIME, READINESS_MAX_TIME);
-        } else if e.proof.kind == import::IMPORT {
-            let Some(at) = readiness_timestamp(&p.entry["last_valid_checked_at"]).ok() else {
-                self.never += 1;
-                return;
-            };
-            let (_, midnight) = self.coverage_window(e, at);
-            let at_ts = at.timestamp();
-            if at_ts >= midnight {
-                row = self.push_admitted(at_ts, READINESS_MAX_TIME);
+        if import::tagged(e) {
+            if e.proof.kind == import::FROZEN {
+                row = self.push_admitted(-READINESS_MAX_TIME, READINESS_MAX_TIME);
             } else {
-                let end = at_ts + 7 * 24 * 3600 + 1;
-                row = self.push_admitted(at_ts, end.min(midnight)) || row;
-                row = self.push_admitted(midnight, READINESS_MAX_TIME) || row;
+                let Some(at) = readiness_timestamp(&p.entry["last_valid_checked_at"]).ok() else {
+                    self.never += 1;
+                    return;
+                };
+                let (covered, midnight) = self.coverage_window(e, at);
+                let at_ts = at.timestamp();
+                if at_ts >= midnight {
+                    row = self.push_admitted(at_ts, READINESS_MAX_TIME);
+                } else {
+                    let end = at_ts + 7 * 24 * 3600 + 1;
+                    row = self.push_admitted(at_ts, end.min(midnight)) || row;
+                    if covered {
+                        row = self.push_admitted(midnight, READINESS_MAX_TIME) || row;
+                    }
+                }
             }
         } else {
             let Some(at) = readiness_timestamp(&p.entry["proof"]["last_verified_at"]).ok() else {
@@ -1531,6 +1535,7 @@ impl IntervalBuilder {
             self.never += 1;
         }
     }
+
 }
 
 fn count_active(starts: &[i64], ends: &[i64], now: i64) -> usize {
@@ -2649,5 +2654,69 @@ mod krx_settle_tests {
         assert_eq!(expired["warnings"], 1);
         assert_eq!(expired["unverified"], 1);
         assert_eq!(expired["status"], "degraded");
+    }
+
+    #[test]
+    fn readiness_facts_match_legacy_per_row_predicates() {
+        let base = DateTime::parse_from_rfc3339("2026-11-09T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let at = base.to_rfc3339();
+        let proof = |kind: &str, verified: bool, entry: Value| {
+            let mut e: MarketCalendarEntry = serde_json::from_value(json!({
+                "market":"kr","venue":"krx","date":"20261230","state":"confirmed_closed","source":"test",
+                "proof":{"proof_id":"p","kind":kind,"provider_record_refs":[],"raw_response_refs":[],
+                    "request_hashes":[],"response_hashes":[],"end_proofs":[],"source_refs":[],
+                    "source_row_hashes":[],"official":{"generation_sha256":"gen","entry":entry}}})).unwrap();
+            e.proof.official.as_mut().unwrap().verified = verified;
+            e
+        };
+        let mut entries = vec![
+            proof(import::IMPORT, true, json!({"last_valid_checked_at":at})),
+            proof(import::FROZEN, true, json!({"last_valid_checked_at":at})),
+        ];
+        let mut covered = proof(import::IMPORT, true, json!({"last_valid_checked_at":at}));
+        covered.date = "20261110".into();
+        entries.push(covered);
+        // D2: official-tagged non-import with unverified evidence.
+        let mut unverified = proof("official_schedule_v1", false, json!({"proof":{"last_verified_at":"2025-01-01T00:00:00Z"}}));
+        unverified.market = "us".into();
+        unverified.venue = "regular".into();
+        entries.push(unverified);
+        let mut verified = proof("official_schedule_v1", true, json!({"proof":{"last_verified_at":"2025-01-01T00:00:00Z"}}));
+        verified.market = "us".into();
+        verified.venue = "regular".into();
+        entries.push(verified);
+        // D3: import-tagged through the official entry kind, different proof.kind.
+        let mixed = proof("official_schedule_v1", true, json!({"kind":import::IMPORT,"last_valid_checked_at":at}));
+        entries.push(mixed);
+        let mut legacy: MarketCalendarEntry = serde_json::from_value(json!({
+            "market":"us","venue":"regular","date":"20250103","state":"confirmed_open","source":"legacy",
+            "proof":{"proof_id":"legacy","kind":"legacy","provider_record_refs":[],"raw_response_refs":[],
+                "request_hashes":[],"response_hashes":[],"end_proofs":[],"source_refs":[],"source_row_hashes":[]}})).unwrap();
+        entries.push(legacy.clone());
+        legacy.proof.proof_id.clear();
+        legacy.state = CalendarState::Unverified;
+        entries.push(legacy);
+        let root = crate::test_temp::TestTempDir::new("b52-equivalence");
+        let ledger = MarketCalendarLedger { schema_version: 3, writer_revision: "r3".into(), generated_at: "r3".into(), entries };
+        let facts = readiness_facts(root.to_path_buf().as_path(), Some(&ledger), base);
+        for when in [base, base + chrono::Duration::days(1), base + chrono::Duration::days(60), base + chrono::Duration::days(400)] {
+            let old_valid = |e: &MarketCalendarEntry| if tagged(e) {
+                if import::tagged(e) {
+                    import::admitted_at(e, when)
+                } else {
+                    e.state != CalendarState::Unverified
+                        && e.proof.official.as_ref().is_some_and(|p| p.verified && readiness_timestamp(&p.entry["proof"]["last_verified_at"]).is_ok_and(|at| at <= when))
+                }
+            } else {
+                e.state.is_confirmed() && !e.proof.proof_id.is_empty()
+            };
+            let unverified = ledger.entries.iter().filter(|e| !old_valid(e)).count();
+            let warnings = ledger.entries.iter().filter(|e| import::health(e, when)["stale"] == true).count();
+            let out = facts.render(when);
+            assert_eq!(out["unverified"], unverified, "{when}");
+            assert_eq!(out["warnings"], warnings, "{when}");
+        }
     }
 }

@@ -16,6 +16,7 @@ type marketLedgerFile struct {
 }
 
 type marketLedgerGeneration struct {
+	id        uint64
 	files     map[string]marketLedgerFile
 	ledger    marketCalendarLedger
 	expiresAt time.Time
@@ -34,23 +35,7 @@ func (g *marketLedgerGeneration) unchanged() bool {
 	if !g.expiresAt.IsZero() && !time.Now().Before(g.expiresAt) {
 		return false
 	}
-	for path, before := range g.files {
-		after, err := os.Stat(path)
-		if before.missing {
-			if !os.IsNotExist(err) {
-				return false
-			}
-			continue
-		}
-		if before.info == nil || err != nil || !os.SameFile(before.info, after) || before.info.Size() != after.Size() ||
-			!before.info.ModTime().Equal(after.ModTime()) || before.info.Mode() != after.Mode() {
-			return false
-		}
-		if !sameLedgerCTime(before.info, after) {
-			return false
-		}
-	}
-	return true
+	return ledgerFilesUnchanged(g.files)
 }
 
 func sameLedgerCTime(before, after os.FileInfo) bool {

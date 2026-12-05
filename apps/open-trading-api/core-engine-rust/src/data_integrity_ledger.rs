@@ -1423,6 +1423,8 @@ pub(crate) fn read_market_calendar_inputs(data_root: &str) -> Result<MarketCalen
     if raw.len() as u64 > calendar_contract::MAX_MARKET_BYTES {
         return Err(anyhow!("market calendar byte cap"));
     }
+    #[cfg(test)]
+    replay_cache::pause_after_read_hook(&market_ledger_path(Path::new(data_root)));
     let mut ledger = serde_json::from_str::<MarketCalendarLedger>(&raw)?;
     if ledger.entries.len() > calendar_contract::MAX_MARKET_ENTRIES {
         return Err(anyhow!("market calendar entry cap"));

@@ -194,6 +194,8 @@ type MarketCalendarService struct {
 	ledgerCache     *marketLedgerGeneration
 	ledgerLoading   *marketLedgerGeneration
 	ready           atomic.Pointer[marketLedgerGeneration]
+	failure         atomic.Pointer[generationFailure]
+	nextID          atomic.Uint64
 	building        atomic.Bool
 	buildCount      atomic.Int64
 	ledgerReads     atomic.Int64
@@ -206,6 +208,12 @@ type MarketCalendarService struct {
 	credentialsDir  string
 	kisCampaignNow  func() time.Time
 	kisCampaignWait func(context.Context, time.Duration) error
+}
+
+type generationFailure struct {
+	files    map[string]marketLedgerFile
+	reason   string
+	snapshot *importReadinessSnapshot
 }
 
 func NewMarketCalendarService(deps *Deps) *MarketCalendarService {
@@ -992,30 +1000,110 @@ func (s *MarketCalendarService) currentLedgerGeneration() (*marketLedgerGenerati
 	return s.marketLedgerGeneration()
 }
 
-// readinessGeneration never waits for a replay. A validated generation is
-// returned as-is while a changed or expired one rebuilds in the background.
-// Before the first generation exists, readiness reports building instead of
-// blocking the health probe behind an 18–22 s replay.
-func (s *MarketCalendarService) readinessGeneration() (*marketLedgerGeneration, bool) {
-	if g := s.ready.Load(); g != nil {
-		if !g.unchanged() {
-			s.startRebuild()
+type readinessState int
+
+const (
+	readinessReady readinessState = iota
+	readinessBuilding
+	readinessFailed
+)
+
+// readinessState never waits for a replay. A generation is usable only while
+// its input signature is current; a stale generation is not served as if it
+// described the current inputs. A failed attempt is cached against its input
+// signature so health probes do not replay the ledger again.
+func (s *MarketCalendarService) readinessState() (*marketLedgerGeneration, *generationFailure, readinessState) {
+	if failure := s.failure.Load(); failure != nil {
+		if ledgerFilesUnchanged(failure.files) {
+			return nil, failure, readinessFailed
 		}
-		return g, false
+		s.failure.CompareAndSwap(failure, nil)
+	}
+	if g := s.ready.Load(); g != nil {
+		if g.unchanged() {
+			return g, nil, readinessReady
+		}
+		s.startRebuild()
+		return nil, nil, readinessBuilding
 	}
 	if s.ledgerMu.TryLock() {
-		g := s.ready.Load()
-		if g == nil && s.ledgerCache != nil && s.ledgerCache.unchanged() {
-			g = s.ledgerCache
+		if g := s.ready.Load(); g != nil && g.unchanged() {
+			s.ledgerMu.Unlock()
+			return g, nil, readinessReady
+		}
+		if s.ledgerCache != nil && s.ledgerCache.unchanged() {
+			g := s.ledgerCache
 			s.ready.Store(g)
+			s.ledgerMu.Unlock()
+			return g, nil, readinessReady
 		}
 		s.ledgerMu.Unlock()
-		if g != nil {
-			return g, false
+	}
+	if _, err := os.Stat(filepath.Join(s.root, "market-ledger.json")); os.IsNotExist(err) {
+		if failure := s.recordNoLedgerFailure(); failure != nil {
+			return nil, failure, readinessFailed
 		}
 	}
 	s.startRebuild()
-	return nil, true
+	return nil, nil, readinessBuilding
+}
+
+func (s *MarketCalendarService) recordNoLedgerFailure() *generationFailure {
+	if !s.ledgerMu.TryLock() {
+		return nil
+	}
+	defer s.ledgerMu.Unlock()
+	if s.ready.Load() != nil {
+		return nil
+	}
+	path := filepath.Join(s.root, "market-ledger.json")
+	info, statErr := os.Stat(path)
+	recorder := &marketLedgerGeneration{files: map[string]marketLedgerFile{path: {info: info, missing: os.IsNotExist(statErr)}}}
+	s.ledgerLoading = recorder
+	snapshot := s.buildImportReadiness(nil)
+	s.ledgerLoading = nil
+	failure := &generationFailure{files: cloneLedgerFiles(recorder.files), reason: statErr.Error(), snapshot: snapshot}
+	s.failure.Store(failure)
+	return failure
+}
+
+func (s *MarketCalendarService) failureDiagnostics(failure *generationFailure, now time.Time) officialObject {
+	snapshot := failure.snapshot
+	if snapshot == nil {
+		s.ledgerMu.Lock()
+		snapshot = s.buildImportReadiness(nil)
+		s.ledgerMu.Unlock()
+	}
+	out := snapshot.output(now)
+	out["status"] = "input_unavailable"
+	out["reason"] = failure.reason
+	return out
+}
+
+func ledgerFilesUnchanged(files map[string]marketLedgerFile) bool {
+	for path, before := range files {
+		after, err := os.Stat(path)
+		if before.missing {
+			if !os.IsNotExist(err) {
+				return false
+			}
+			continue
+		}
+		if before.info == nil || err != nil || !os.SameFile(before.info, after) ||
+			before.info.Size() != after.Size() || !before.info.ModTime().Equal(after.ModTime()) ||
+			before.info.Mode() != after.Mode() || !sameLedgerCTime(before.info, after) {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneLedgerFiles(files map[string]marketLedgerFile) map[string]marketLedgerFile {
+	out := make(map[string]marketLedgerFile, len(files))
+	for path, file := range files {
+		out[path] = file
+	}
+	return out
 }
 
 func (s *MarketCalendarService) startRebuild() {
@@ -1029,15 +1117,27 @@ func (s *MarketCalendarService) startRebuild() {
 }
 
 // ledgerMu must be held by the caller.
-func (s *MarketCalendarService) marketLedgerGeneration() (*marketLedgerGeneration, error) {
+func (s *MarketCalendarService) marketLedgerGeneration() (g *marketLedgerGeneration, err error) {
 	if s.ledgerCache != nil && s.ledgerCache.unchanged() {
 		return s.ledgerCache, nil
 	}
 	s.ledgerCache = nil
 	s.buildCount.Add(1)
-	g := &marketLedgerGeneration{files: make(map[string]marketLedgerFile)}
-	s.ledgerLoading = g
+	g = &marketLedgerGeneration{id: s.nextID.Add(1), files: make(map[string]marketLedgerFile)}
+	build := g
+	s.ledgerLoading = build
 	defer func() { s.ledgerLoading = nil }()
+	defer func() {
+		if err != nil {
+			// Keep the failure against the exact input signature. Health probes
+			// reuse it instead of replaying the ledger on every call.
+			s.failure.Store(&generationFailure{
+				files:    cloneLedgerFiles(build.files),
+				reason:   err.Error(),
+				snapshot: s.buildImportReadiness(nil),
+			})
+		}
+	}()
 	var ledger marketCalendarLedger
 	raw, err := s.readLedgerReplayFile(filepath.Join(s.root, "market-ledger.json"))
 	if err != nil {
@@ -1109,6 +1209,7 @@ func (s *MarketCalendarService) marketLedgerGeneration() (*marketLedgerGeneratio
 	// One validation per generation: readiness then reads its metadata instead
 	// of replaying the bundle or scanning rows on every health probe.
 	g.importReadiness = s.buildImportReadiness(&ledger)
+	s.failure.Store(nil)
 	s.ledgerCache = g
 	s.ready.Store(g)
 	return g, nil
