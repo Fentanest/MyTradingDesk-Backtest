@@ -2,7 +2,7 @@
 //! Daily timestamps denote UTC dates; minute timestamps use the ET date.
 //! The registry is embedded so deployment never silently loses the guard.
 use crate::candle::Candle;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +11,8 @@ use std::{
 };
 // The by-id writer and readers are wired in B#33(b) stage 2.
 #[allow(dead_code)]
+pub(crate) mod coords;
+#[allow(dead_code)]
 pub(crate) mod identity_map;
 pub(crate) mod migration;
 #[allow(dead_code)]
@@ -18,6 +20,10 @@ pub(crate) mod sec_sync;
 #[allow(dead_code)]
 pub(crate) mod security_key;
 mod storage;
+
+pub(crate) use coords::ParsedUsCoordinate;
+pub(crate) use identity_map::IdentityMapStore;
+pub(crate) use security_key::UsSecurityKey;
 
 pub(crate) const SOURCE: &str = include_str!("us_ticker_identity/registry.json");
 
@@ -197,6 +203,28 @@ pub(crate) fn excluded(symbol: &str, period: &str, c: &Candle) -> bool {
 }
 
 pub(crate) fn coordinate_excluded(root: &str, coordinate: &str, c: &Candle) -> Result<bool> {
+    match coords::parse_us_coordinate(coordinate) {
+        Some(ParsedUsCoordinate::ById {
+            period,
+            security_key,
+        }) => {
+            let map = IdentityMapStore::new(&coords::identity_dir(root)).load()?;
+            let record = map
+                .record(&security_key)
+                .with_context(|| format!("{}: {security_key:?}", coords::MAP_UNAVAILABLE))?;
+            Ok(matches!(
+                coords::classify_row_for_record(root, record, &period, c)?,
+                coords::RowAttribution::Quarantine(_)
+            ))
+        }
+        Some(ParsedUsCoordinate::Legacy { .. }) => legacy_coordinate_excluded(root, coordinate, c),
+        None => Ok(false),
+    }
+}
+
+/// Pre-migration `candle-store/us/{period}/{symbol}.csv` TR-1 behavior is
+/// preserved byte for byte; only the coordinate parser was added in front.
+fn legacy_coordinate_excluded(root: &str, coordinate: &str, c: &Candle) -> Result<bool> {
     let Some(tail) = coordinate.strip_prefix("candle-store/us/") else {
         return Ok(false);
     };
@@ -306,6 +334,41 @@ pub(crate) mod tests;
 /// WAL receives the complete canonical image. Retire former-security dates
 /// from the projection too; keep unrelated expected/missing dates intact.
 pub(crate) fn retain_projected_date(
+    root: &str,
+    coordinate: &str,
+    date: &str,
+    present: bool,
+    observed_rows: usize,
+) -> Result<bool> {
+    if let Some(ParsedUsCoordinate::ById {
+        period: _,
+        security_key,
+    }) = coords::parse_us_coordinate(coordinate)
+    {
+        let map = IdentityMapStore::new(&coords::identity_dir(root)).load()?;
+        let record = map
+            .record(&security_key)
+            .with_context(|| format!("{}: {security_key:?}", coords::MAP_UNAVAILABLE))?;
+        if record.conflict_state != identity_map::ConflictState::None {
+            return Ok(true);
+        }
+        let Ok(date) = NaiveDate::parse_from_str(date, "%Y%m%d") else {
+            return Ok(true);
+        };
+        if !record.rules.is_empty() {
+            return Ok(present
+                || observed_rows == 0
+                || Some(date) < record.quarantine_from
+                || Some(date) > record.quarantine_to);
+        }
+        Ok(record.valid_from.is_none_or(|from| date >= from)
+            && record.valid_to.is_none_or(|to| date <= to))
+    } else {
+        Ok(legacy_retain_projected_date(coordinate, date, present, observed_rows))
+    }
+}
+
+fn legacy_retain_projected_date(
     coordinate: &str,
     date: &str,
     present: bool,

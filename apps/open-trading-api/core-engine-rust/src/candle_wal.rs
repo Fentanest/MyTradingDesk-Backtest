@@ -3039,6 +3039,69 @@ mod tests {
         assert_eq!(crate::candle_csv::read(&series(&root)).unwrap().len(), 2);
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn b33b_s2a_longest_87b_security_key_wal_round_trip() {
+        use crate::us_ticker_identity::coords;
+        use crate::us_ticker_identity::identity_map::IdentityRecord;
+        use crate::us_ticker_identity::{IdentityMapStore, UsSecurityKey};
+
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let key = UsSecurityKey::issue(
+            &"-".repeat(16),
+            "NAS",
+            Some("0001432353"),
+            Some("S000061717"),
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(key.as_str().len(), 87);
+        coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+        let record = IdentityRecord::new(
+            &"-".repeat(16),
+            "NAS",
+            Some("0001432353"),
+            Some("S000061717"),
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(record.security_key(), &key);
+        IdentityMapStore::new(&coords::identity_dir(&root))
+            .register(record)
+            .unwrap();
+
+        let path = coords::by_id_csv_path(&root, "D", &key).unwrap();
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        let c = coordinate(&root, &path).unwrap();
+        assert_eq!(
+            c,
+            format!("candle-store/us/by-id/D/{}.csv", key.as_str())
+        );
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows).unwrap();
+        }
+        // WAL settlement on restart is idempotent for the physical v2 index.
+        crate::candle_wal::recover_all(&root).unwrap();
+
+        let stored = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(stored.len(), 1);
+        crate::candle_provenance::verify(&root, &c, &rows).unwrap();
+        let view = owner.try_read_view().unwrap();
+        let entry = view.coordinate(&c).unwrap();
+        assert_eq!(entry.envelope.logical.symbol, key.as_str());
+        assert_eq!(entry.envelope.logical.timeframe, "D");
+        assert_eq!(entry.envelope.logical.dates[0].trading_date, "20260901");
+        assert_eq!(entry.envelope.logical.dates[0].observed_rows, 1);
+        drop(view);
+        drop(owner);
+        let _restart = crate::series_ledger_store::test_recover_physical_store(&root);
+        assert_eq!(crate::candle_csv::read(&path).unwrap(), stored);
+    }
 }
 
 /// Distinguish IO/admission failures from actual framing/CSV/proof conflicts.
