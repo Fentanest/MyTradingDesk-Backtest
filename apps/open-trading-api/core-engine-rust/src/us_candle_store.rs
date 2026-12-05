@@ -5013,7 +5013,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
 
 /// A blocked D pool is re-observed at this cadence instead of holding the
 /// update lock until the next regular D fire (up to a day).
-const MINUTE_HEALTH_RECHECK_SECONDS: u64 = 30;
+pub(crate) const MINUTE_HEALTH_RECHECK_SECONDS: u64 = 30;
 
 async fn minute_lane_seconds(
     state: &EngineState,
@@ -7951,8 +7951,11 @@ mod tests {
         assert_eq!(snapshot.get("us_daily_retry"), None, "a retry that cannot be admitted must not run first");
 
         health.store(1, Ordering::SeqCst);
-        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-        state.ls_auth.as_ref().unwrap().healthy_collection_keys("g3204").await;
+        // No health refresh: age the cached zero past the tick period. A stale
+        // observation must become "unknown" so the retry re-observes the pool.
+        state.ls_auth.as_ref().unwrap().test_age_collection_health(
+            std::time::Duration::from_secs(MINUTE_HEALTH_RECHECK_SECONDS + 1),
+        ).await;
         pending();
         assert!(daily_retry_tick(state.clone(), 20, true, now));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

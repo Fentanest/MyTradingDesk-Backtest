@@ -435,6 +435,11 @@ impl LsAuth {
         self.coordinator.cached_collection_key_health(tr)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn test_age_collection_health(&self, age: std::time::Duration) {
+        self.coordinator.test_age_collection_health(age).await
+    }
+
     /// Build only from coordinator URL/caller secret. `None` means central
     /// egress unavailable; callers fail closed and never reopen KIS fallback.
     pub fn from_env(_http: reqwest::Client) -> Option<Self> {
