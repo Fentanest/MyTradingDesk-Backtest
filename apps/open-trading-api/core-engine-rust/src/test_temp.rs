@@ -46,16 +46,6 @@ impl AsRef<Path> for TestTempDir {
 
 impl Drop for TestTempDir {
     fn drop(&mut self) {
-        // KIS reimport retirement bundles live next to their canonical root.
-        // Removing only the root leaves `<root>-kis-reimport` behind.
-        if let Some(name) = self.0.file_name().and_then(|name| name.to_str()) {
-            let sibling = self.0.with_file_name(format!("{name}-kis-reimport"));
-            if let Err(error) = fs::remove_dir_all(&sibling) {
-                if error.kind() != ErrorKind::NotFound {
-                    eprintln!("cannot remove test directory {}: {error}", sibling.display());
-                }
-            }
-        }
         if let Err(error) = fs::remove_dir_all(&self.0) {
             if error.kind() != ErrorKind::NotFound {
                 eprintln!("cannot remove test directory {}: {error}", self.display());
@@ -67,19 +57,12 @@ impl Drop for TestTempDir {
 #[test]
 fn removes_fixture_on_normal_exit() {
     let path;
-    let sibling;
     {
         let temporary = TestTempDir::new("test-temp-normal");
         path = PathBuf::from(temporary.as_str());
-        sibling = temporary.with_file_name(format!(
-            "{}-kis-reimport",
-            temporary.file_name().unwrap().to_str().unwrap()
-        ));
-        fs::create_dir_all(&sibling).unwrap();
         fs::write(temporary.join("fixture"), b"fixture").unwrap();
     }
     assert!(!path.exists());
-    assert!(!sibling.exists(), "retirement bundle sibling must not remain");
 }
 
 #[test]
