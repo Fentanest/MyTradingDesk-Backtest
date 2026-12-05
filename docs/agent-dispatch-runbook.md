@@ -13,7 +13,7 @@
 | 에이전트 | `provider`(provider/model) | `modeId` | `thinkingOptionId` | 이 프로젝트의 역할 |
 |---|---|---|---|---|
 | Neon | `antigravity/gemini-4-neon-high` | `full-access` | — | 부총괄(`neon-<작업>`): 묶음의 원인 찾기·구현자 지시·검수·총괄 보고, 어려운 작업은 직접 수정. 화면 전용(`neon-screen`): 실제 화면 재순회·버그 재현. 운영 전용(`neon-ops`): 서비스 기동·전환·Docker 이미지 배포·승인된 운영 명령. 대리(임시) 총괄(`neon-deputy`): Claude 총괄이 없을 때 |
-| Sol | `opencode/opencode-go/deepseek-v4.1-flash` | `build`(+`features.auto_accept=true`) | (기본) | 구현 주력 (2026-12-05 Codex→OpenCode DeepSeek V4.1 Flash 유료) |
+| Sol | `opencode/opencode-go/deepseek-v4.1-flash` | `build`(+`features.auto_accept=true`) | `high` | 구현 주력 (2026-12-05 Codex→OpenCode DeepSeek V4.1 Flash 유료) |
 | Sonnet | `claude/claude-sonnet-5-5` | `bypassPermissions` | (기본) | 구현자(여러 일을 병렬로 할 때 Sol 과 함께) |
 | Opus | `claude/claude-opus-5-5` | `bypassPermissions` | (기본) | Neon 이 직접 고친 것의 검수(`opus-review-<작업>`), 디자인, 화면·운영 전용 Neon 한도 시 그 일(`opus-screen`·`opus-ops`). 총괄(Fable 부재 시)은 사용자가 직접 띄운다 |
 | Astra | `antigravity/gemini-4-neon-high` | `full-access` | — | 계획 검토(`!계획!`·`!계획만!`·큰 기능), 5회 규칙 끝 단계의 원인·설계 검토. 구현하지 않음 |
@@ -21,11 +21,13 @@
 | Flash | `antigravity/gemini-3.8-flash-high` | `full-access` | — | Hydrogen 한도 초과 때의 조사 |
 | Terra | `opencode/opencode/gemini-4-hydrogen` | `build`(+`features.auto_accept=true`) | `high` | Hydrogen·Flash 모두 한도 초과 시 조사 대체 |
 | Fable | `claude/claude-fable-5-2` | `auto` | (기본) | 총괄 1순위(사용자가 직접 띄운다). 총괄이 부를 때는 조언만 |
-| Muse | `opencode/opencode-go/muse-spark-1.3-contributor` | `build` | (기본) | **사용자가 호출을 요구하기 전에는 부르지 않는다.** 요구받으면 그 일만 맡기고 기본 배정을 대신하지 않음 |
+| Muse | `opencode/opencode-go/hy4-flash` | `build` | `high` | **사용자가 호출을 요구하기 전에는 부르지 않는다.** 요구받으면 그 일만 맡기고 기본 배정을 대신하지 않음 |
 
 2026-11-28 사용자 결정으로 Sol·Astra 는 6.2, Fable 은 5-2 로 맞췄다(11-21 6.2 결정이 같은 날 Hermes 전환 되돌리기 때 함께 풀렸던 것을 바로잡음).
 
-**모델 교체(2026-12-05 사용자 결정):** Codex 로 배정됐던 구현 자리(Sol)는 OpenCode 의 DeepSeek V4.1 Flash 유료(`opencode/opencode-go/deepseek-v4.1-flash`, Paseo 설정 `agents.providers.opencode.additionalModels` 로 등록)로, 조사 대체 Terra 는 OpenCode 의 Gemini 4 Hydrogen(`opencode/opencode/gemini-4-hydrogen`)으로, Astra 자리는 Gemini Neon(`antigravity/gemini-4-neon-high`)으로 바꾼다. 이미 돌고 있는 Codex 세션은 그 일을 마칠 때까지 두고, 끝나면 새 조각부터 바꾼다. 아래 속도 규칙은 Codex 를 쓰게 될 때만 적용한다.
+**모델 교체(2026-12-05 사용자 결정):** Codex 로 배정됐던 구현 자리(Sol)는 OpenCode 의 DeepSeek V4.1 Flash 유료(`opencode/opencode-go/deepseek-v4.1-flash`, Paseo 설정 `agents.providers.opencode.additionalModels` 로 등록)로, 조사 대체 Terra 는 OpenCode 의 Gemini 4 Hydrogen(`opencode/opencode/gemini-4-hydrogen`)으로, Astra 자리는 Gemini Neon(`antigravity/gemini-4-neon-high`)으로 바꾼다. 이미 돌고 있는 Codex 세션은 그 일을 마칠 때까지 두고, 끝나면 새 조각부터 바꾼다. 아래 속도 규칙은 Codex 를 쓰게 될 때만 적용한다. Muse 는 같은 날 OpenCode Hy4 Flash 유료(`opencode/opencode-go/hy4-flash`)로 바꾼다(호출 조건은 그대로).
+
+**사고 수준(2026-12-05 사용자 결정):** OpenCode 로 띄우는 DeepSeek V4.1 Flash(Sol)·Hy4 Flash(Muse)는 모두 `settings.thinkingOptionId`=`high` 로 호출한다(선택지: DeepSeek `low`·`high`·`max`, Hy4 Flash `none`·`high`). 생략·기본값으로 띄우지 않는다.
 
 **속도(2026-12-04 사용자 결정):** Codex 는 모두 `settings.features.service_tier`=`ultrafast`(Sol·Terra 등), **Astra 만 `priority`(Fast)** 로 띄운다. 이미 떠 있는 Codex 세션도 `update_agent` 로 같은 값을 적용하고, 실행 중이면 멈췄다가 다시 시작해 적용한다. (12/02 「울트라패스트 해제」를 대체.)
 
@@ -43,7 +45,7 @@
 총괄 Claude 는 Paseo 에이전트로 실행 중이어야 한다(`PASEO_AGENT_ID` 가 있고 `mcp__paseo__*` 도구가 보임). 아니면 바깥에서 사용자의 Paseo 세션을 조작하지 말고 Paseo 안에서 다시 열어 달라고 요청한다. 도구 문법의 정본은 Paseo MCP 도구 설명과 `paseo --help` 다.
 
 1. 작업 공간: 총괄이 작업 worktree 를 준비한 뒤(`git worktree add`, §1) `create_workspace(isolation="local", path=<WT 절대경로>, projectId=<총괄 작업 공간의 projectId>, title=<작업>)` 로 그 디렉터리를 Paseo 작업 공간으로 등록하고 `workspaceId` 를 받는다. **`projectId` 는 반드시 넘긴다** — 총괄 자신의 작업 공간 `projectId`(`list_workspaces` 에서 총괄 cwd 행)를 쓴다. 생략하면 Paseo 가 worktree 마다 새 프로젝트를 만들어 사이드바에 mytradingdesk 아래가 아닌 별도 항목으로 나타난다(2026-11-09 사용자 지적). 이미 등록된 경로는 `list_workspaces` 로 찾아 재사용한다. Paseo 관리 worktree(`isolation="worktree"`)로 브랜치를 새로 만들지 않는다 — 브랜치·worktree 는 이 프로젝트 규칙대로 총괄이 만든다.
-2. 기동: `create_agent(title="sol-<작업>", provider="codex/gpt-6.2-sol", settings={modeId:"full-access", thinkingOptionId:"high"}, workspaceId=<id>, initialPrompt="작업서 <경로> 를 읽고 수행하라. 결과는 <결과경로> 에 쓰고, 끝나면 그 경로와 한 줄 요약만 답하라.", notifyOnFinish=true)`. 반환된 agentId 를 작업 기록·`.team/ledger.md` 에 남긴다.
+2. 기동: `create_agent(title="sol-<작업>", provider="opencode/opencode-go/deepseek-v4.1-flash", settings={modeId:"build", thinkingOptionId:"high", features:{auto_accept:true}}, workspaceId=<id>, initialPrompt="작업서 <경로> 를 읽고 수행하라. 결과는 <결과경로> 에 쓰고, 끝나면 그 경로와 한 줄 요약만 답하라.", notifyOnFinish=true)`. 반환된 agentId 를 작업 기록·`.team/ledger.md` 에 남긴다.
 3. 대기·완료: `notifyOnFinish` 알림(완료·오류·권한 요청)을 받는다. 짧은 폴링 대신 알림을 기다리고, 필요할 때 `get_agent_status`·`get_agent_activity` 로 상태와 마지막 응답을 본다. 셸에서는 `paseo wait <agentId>`·`paseo logs <agentId>` 를 쓸 수 있다.
 4. 후속: 같은 작업의 후속은 같은 agentId 로 `send_agent_prompt` 해 세션을 잇는다. 다른 작업·다른 worktree 는 새 에이전트.
 

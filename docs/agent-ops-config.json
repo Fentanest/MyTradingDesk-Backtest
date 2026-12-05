@@ -1,7 +1,11 @@
 {
   "schema_version": 1,
   "project": "MyTradingDesk",
-  "policy_version": "2026-11-28",
+  "policy_version": "2026-12-05",
+  "paseo_opencode_thinking": {
+    "opencode/opencode-go/deepseek-v4.1-flash": "high",
+    "opencode/opencode-go/hy4-flash": "high"
+  },
   "models": {
     "gemini": "gemini-4-hydrogen-high",
     "gemini_on_quota_exceeded": "gemini-3.8-flash-high",
