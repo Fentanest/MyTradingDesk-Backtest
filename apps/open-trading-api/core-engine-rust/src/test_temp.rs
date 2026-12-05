@@ -46,6 +46,19 @@ impl AsRef<Path> for TestTempDir {
 
 impl Drop for TestTempDir {
     fn drop(&mut self) {
+        // A period reset/retirement bundle is stored next to the data root, not
+        // under it (candle_store/period_reset.rs bundle_root, matching the
+        // kis_reimport sibling rule). The fixture name carries its PID and
+        // atomic sequence, so this sibling belongs only to this root.
+        let root = fs::canonicalize(&self.0).unwrap_or_else(|_| self.0.clone());
+        if let Some(name) = root.file_name().and_then(|name| name.to_str()) {
+            let sibling = root.with_file_name(format!("{name}-kis-reimport"));
+            if let Err(error) = fs::remove_dir_all(&sibling) {
+                if error.kind() != ErrorKind::NotFound {
+                    eprintln!("cannot remove test sibling {}: {error}", sibling.display());
+                }
+            }
+        }
         if let Err(error) = fs::remove_dir_all(&self.0) {
             if error.kind() != ErrorKind::NotFound {
                 eprintln!("cannot remove test directory {}: {error}", self.display());

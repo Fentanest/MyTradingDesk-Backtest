@@ -104,6 +104,21 @@ impl Temp {
 }
 impl Drop for Temp {
     fn drop(&mut self) {
+        // Same sibling rule as period_reset::bundle_root and
+        // kis_reimport::operator::parent: retirement bundles live next to the
+        // data root. The fixture name carries its PID and atomic sequence and
+        // only exists after a successful create_dir, so this sibling is
+        // exclusive to this root. A test that already removed the root falls
+        // back to the recorded path; the sibling name is unchanged.
+        let root = fs::canonicalize(&self.0).unwrap_or_else(|_| self.0.clone());
+        if let Some(name) = root.file_name().and_then(|name| name.to_str()) {
+            let sibling = root.with_file_name(format!("{name}-kis-reimport"));
+            if let Err(error) = fs::remove_dir_all(&sibling) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("cannot remove test sibling {}: {error}", sibling.display());
+                }
+            }
+        }
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
