@@ -484,8 +484,10 @@ pub(crate) fn readiness_for(root: &str) -> Value {
                     serde_json::json!({"status":"unavailable","reason":"nxt_calendar_unready"})
                 }
             };
-            let official = crate::data_integrity_ledger::replay_cache::readiness(root)
-                .unwrap_or_else(|_| crate::official_calendar::readiness_from_ledger(Path::new(root), None, chrono::Utc::now()));
+            let official = crate::data_integrity_ledger::replay_cache::readiness_cached(root);
+            let Some(official) = official else {
+                return serde_json::json!({"status":"not_ready","reason":"calendar_generation_building","reader_revision":revision(),"market_ledger_read_versions":MARKET_LEDGER_READ_VERSIONS,"market_ledger_write_version":MARKET_LEDGER_WRITE_VERSION,"provider_cache_read_versions":PROVIDER_CACHE_READ_VERSIONS,"provider_cache_write_version":PROVIDER_CACHE_WRITE_VERSION,"candle_slot_contract_sha256":c.sha256,"boundary_proof_write_sha256":c.boundary_proof_write_sha256,"boundary_proof_read_sha256":c.boundary_proof_read_sha256,"nxt_calendar":nxt,"official_schema_sha256":fs::read(contract_dir().join("official-calendar-v1.schema.json")).map(|b|hash(&b)).unwrap_or_default(),"schedule_contract_sha256":fs::read(contract_dir().join("domestic-session-contract.json")).map(|b|hash(&b)).unwrap_or_default(),"official_calendar":{"status":"not_ready","reason":"calendar_generation_building"},"live_nxt_calendar":{"state":"Unknown","reason":"calendar_generation_building"}});
+            };
             serde_json::json!({"status":"healthy","reader_revision":revision(),"market_ledger_read_versions":MARKET_LEDGER_READ_VERSIONS,"market_ledger_write_version":MARKET_LEDGER_WRITE_VERSION,"provider_cache_read_versions":PROVIDER_CACHE_READ_VERSIONS,"provider_cache_write_version":PROVIDER_CACHE_WRITE_VERSION,"candle_slot_contract_sha256":c.sha256,"boundary_proof_write_sha256":c.boundary_proof_write_sha256,"boundary_proof_read_sha256":c.boundary_proof_read_sha256,"nxt_calendar":nxt,"official_schema_sha256":fs::read(contract_dir().join("official-calendar-v1.schema.json")).map(|b|hash(&b)).unwrap_or_default(),"schedule_contract_sha256":fs::read(contract_dir().join("domestic-session-contract.json")).map(|b|hash(&b)).unwrap_or_default(),"official_calendar":official,"live_nxt_calendar":crate::candle_expectations::project_live_calendar(root,"kr","nxt",&chrono::Utc::now().with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string())})
         }
         Err(e) => serde_json::json!({"status":"unavailable","reason":e.to_string()}),
@@ -659,8 +661,11 @@ mod tests {
         )
         .unwrap();
         let root = temp.as_str();
-        let first = serde_json::to_vec(&readiness_for(root)).unwrap();
+        // Build the validated generation once, as startup does, then assert
+        // probes only read it back.
+        crate::data_integrity_ledger::replay_cache::readiness(root).unwrap();
         let before = crate::official_calendar::readiness_computations();
+        let first = serde_json::to_vec(&readiness_for(root)).unwrap();
         let second = serde_json::to_vec(&readiness_for(root)).unwrap();
         assert_eq!(
             before,
@@ -669,5 +674,41 @@ mod tests {
         );
         assert_eq!(first, second);
         assert!(first.len() < 32 * 1024, "readiness body {} bytes", first.len());
+    }
+    #[test]
+    fn readiness_reports_building_without_waiting_for_the_generation() {
+        let temp = crate::test_temp::TestTempDir::new("b52-building");
+        let root = temp.to_path_buf();
+        fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
+        let ledger = serde_json::json!({"schema_version": 3, "writer_revision": "b52",
+            "generated_at": "b52", "entries": [{
+                "market":"us","venue":"regular","date":"20260102","state":"confirmed_open",
+                "source":"b52","proof":{"proof_id":"legacy","kind":"legacy",
+                    "provider_record_refs":[],"raw_response_refs":[],"request_hashes":[],
+                    "response_hashes":[],"end_proofs":[],"source_refs":[],"source_row_hashes":[]}}]});
+        fs::write(
+            root.join("shared/market-calendar/market-ledger.json"),
+            serde_json::to_vec(&ledger).unwrap(),
+        )
+        .unwrap();
+        let root = temp.as_str();
+        let (started_rx, held) = crate::data_integrity_ledger::replay_cache::hold_next_replay(root);
+        let worker_root = root.to_owned();
+        let worker = std::thread::spawn(move || {
+            let _ = crate::data_integrity_ledger::replay_cache::readiness(&worker_root);
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("cold replay started");
+        let start = std::time::Instant::now();
+        let out = readiness_for(root);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "readiness waited for the replay"
+        );
+        assert_eq!(out["status"], "not_ready");
+        assert_eq!(out["reason"], "calendar_generation_building");
+        held.release();
+        worker.join().unwrap();
     }
 }

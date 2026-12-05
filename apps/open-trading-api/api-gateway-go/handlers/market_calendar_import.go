@@ -647,31 +647,37 @@ func officialWindows(e marketCalendarLedgerEntry) []any {
 func (s *MarketCalendarService) importReadiness(now time.Time) officialObject {
 	g, err := s.currentLedgerGeneration()
 	if err != nil {
-		out := s.buildImportReadiness(nil, now).output(now)
+		// The failure path reads state/bundle without a generation. Hold the
+		// same lock so it cannot race a concurrent generation's files map.
+		s.ledgerMu.Lock()
+		out := s.buildImportReadiness(nil).output(now)
+		s.ledgerMu.Unlock()
 		out["reason"] = err.Error()
 		return out
-	}
-	if g.importReadiness == nil {
-		g.importReadiness = s.buildImportReadiness(&g.ledger, now)
 	}
 	return g.importReadiness.output(now)
 }
 
 type importReadinessSnapshot struct {
-	state      officialObject
-	scopes     map[string]officialObject
-	bundleOK   bool
-	bundleErr  string
-	ledgerOK   bool
-	rows       int
-	legacy     int
-	unverified int
-	warnings   int
-	status     string
+	state          officialObject
+	scopes         map[string]officialObject
+	bundleOK       bool
+	bundleErr      string
+	ledgerOK       bool
+	rows           int
+	legacy         int
+	never          int
+	intervalRows   int
+	admittedStarts []int64
+	admittedEnds   []int64
+	warningStarts  []int64
+	warningEnds    []int64
 }
 
-func (s *MarketCalendarService) buildImportReadiness(ledger *marketCalendarLedger, now time.Time) *importReadinessSnapshot {
-	snap := &importReadinessSnapshot{scopes: map[string]officialObject{}, status: "input_unavailable"}
+const readinessMaxTime int64 = 1 << 62
+
+func (s *MarketCalendarService) buildImportReadiness(ledger *marketCalendarLedger) *importReadinessSnapshot {
+	snap := &importReadinessSnapshot{scopes: map[string]officialObject{}}
 	state, err := s.importJSON(filepath.Join(s.root, "import/state.json"))
 	if err == nil {
 		snap.state = state
@@ -700,36 +706,126 @@ func (s *MarketCalendarService) buildImportReadiness(ledger *marketCalendarLedge
 	if ledger != nil {
 		snap.ledgerOK = true
 		snap.rows = len(ledger.Entries)
-		snap.countRows(ledger, now)
+		snap.countRows(ledger)
+		sort.Slice(snap.admittedStarts, func(i, j int) bool { return snap.admittedStarts[i] < snap.admittedStarts[j] })
+		sort.Slice(snap.admittedEnds, func(i, j int) bool { return snap.admittedEnds[i] < snap.admittedEnds[j] })
+		sort.Slice(snap.warningStarts, func(i, j int) bool { return snap.warningStarts[i] < snap.warningStarts[j] })
+		sort.Slice(snap.warningEnds, func(i, j int) bool { return snap.warningEnds[i] < snap.warningEnds[j] })
 	}
 	return snap
 }
 
-func (snap *importReadinessSnapshot) countRows(ledger *marketCalendarLedger, now time.Time) {
-	unverified, warnings, legacy := 0, 0, 0
+// countRows stores only time-invariant admission/warning boundaries. The
+// health response evaluates them at the caller's now, so an age crossing while
+// the generation is valid is never frozen.
+func (snap *importReadinessSnapshot) countRows(ledger *marketCalendarLedger) {
 	for _, e := range ledger.Entries {
-		valid := officialAdmittedAt(e, now)
+		p := e.Proof.Official
+		var at time.Time
+		var midnight int64
+		var covered bool
+		importAtOK := false
+		if e.Proof.Kind == calendarImport && p != nil {
+			parsed, err := time.Parse(time.RFC3339Nano, osText(p.Entry["last_valid_checked_at"]))
+			if err == nil {
+				zone := "Asia/Seoul"
+				if e.Market == "us" {
+					zone = "America/New_York"
+				}
+				if loc, err := time.LoadLocation(zone); err == nil {
+					if day, err := time.ParseInLocation("20060102", e.Date, loc); err == nil {
+						at, midnight, covered, importAtOK = parsed, time.Date(day.Year(), day.Month(), day.Day()+1, 0, 0, 0, 0, loc).Unix(), e.Date <= parsed.In(loc).AddDate(0, 0, 7).Format("20060102"), true
+						// Warnings are admission-independent: the old health
+						// counted stale import proofs even when unverified.
+						warnStart := at.Unix() + 48*3600 + 1
+						if covered {
+							if warnStart < midnight {
+								snap.pushWarning(warnStart, midnight)
+							}
+						} else {
+							snap.pushWarning(warnStart, readinessMaxTime)
+						}
+					}
+				}
+			}
+		}
 		if !importTagged(e) {
-			legacy++
-			if !officialTagged(e) {
-				valid = calendarConfirmed(e.State) && e.Proof.ProofID != ""
+			snap.legacy++
+			if calendarConfirmed(e.State) && e.Proof.ProofID != "" && snap.pushAdmitted(readinessMinTime(), readinessMaxTime) {
+				snap.intervalRows++
+			} else {
+				snap.never++
 			}
+			continue
 		}
-		if !valid {
-			unverified++
+		if p == nil || !p.verified || e.State == calendarUnverified {
+			snap.never++
+			continue
 		}
-		if e.Proof.Kind == calendarImport && e.Proof.Official != nil {
-			at, err := time.Parse(time.RFC3339Nano, osText(e.Proof.Official.Entry["last_valid_checked_at"]))
-			if err == nil && !importPastCovered(e.Market, e.Date, now, at) && int64(now.Sub(at).Seconds()) > 48*3600 {
-				warnings++
+		rowValid := false
+		switch e.Proof.Kind {
+		case calendarFrozen:
+			rowValid = snap.pushAdmitted(readinessMinTime(), readinessMaxTime)
+		case calendarImport:
+			if !importAtOK {
+				snap.never++
+				continue
 			}
+			atTs := at.Unix()
+			if atTs >= midnight {
+				rowValid = snap.pushAdmitted(atTs, readinessMaxTime)
+			} else {
+				end := atTs + 7*24*3600 + 1
+				if end < midnight {
+					rowValid = snap.pushAdmitted(atTs, end) || rowValid
+					rowValid = snap.pushAdmitted(midnight, readinessMaxTime) || rowValid
+				} else {
+					rowValid = snap.pushAdmitted(atTs, midnight) || rowValid
+					rowValid = snap.pushAdmitted(midnight, readinessMaxTime) || rowValid
+				}
+			}
+		default:
+			at, err := time.Parse(time.RFC3339Nano, osText(oo(p.Entry["proof"])["last_verified_at"]))
+			if err != nil {
+				snap.never++
+				continue
+			}
+			rowValid = snap.pushAdmitted(at.Unix(), readinessMaxTime)
+		}
+		if rowValid {
+			snap.intervalRows++
+		} else {
+			snap.never++
 		}
 	}
-	snap.status = "ready"
-	if unverified > 0 {
-		snap.status = "degraded"
+}
+
+func readinessMinTime() int64 { return -readinessMaxTime }
+
+func (snap *importReadinessSnapshot) pushAdmitted(start, end int64) bool {
+	if start >= end {
+		return false
 	}
-	snap.legacy, snap.unverified, snap.warnings = legacy, unverified, warnings
+	snap.admittedStarts = append(snap.admittedStarts, start)
+	if end < readinessMaxTime {
+		snap.admittedEnds = append(snap.admittedEnds, end)
+	}
+	return true
+}
+
+func (snap *importReadinessSnapshot) pushWarning(start, end int64) {
+	if start >= end {
+		return
+	}
+	snap.warningStarts = append(snap.warningStarts, start)
+	if end < readinessMaxTime {
+		snap.warningEnds = append(snap.warningEnds, end)
+	}
+}
+
+func activeIntervals(starts, ends []int64, now int64) int {
+	return sort.Search(len(starts), func(i int) bool { return starts[i] > now }) -
+		sort.Search(len(ends), func(i int) bool { return ends[i] > now })
 }
 
 func (snap *importReadinessSnapshot) output(now time.Time) officialObject {
@@ -785,8 +881,14 @@ func (snap *importReadinessSnapshot) output(now time.Time) officialObject {
 	if !snap.ledgerOK {
 		return out
 	}
+	nowUnix := now.Unix()
+	unverified := snap.never + snap.intervalRows - activeIntervals(snap.admittedStarts, snap.admittedEnds, nowUnix)
+	warnings := activeIntervals(snap.warningStarts, snap.warningEnds, nowUnix)
 	out["publication_status"] = "published"
-	out["status"] = snap.status
-	out["rows"], out["legacy_rows"], out["unverified"], out["warnings"] = snap.rows, snap.legacy, snap.unverified, snap.warnings
+	out["status"] = "ready"
+	if unverified > 0 {
+		out["status"] = "degraded"
+	}
+	out["rows"], out["legacy_rows"], out["unverified"], out["warnings"] = snap.rows, snap.legacy, unverified, warnings
 	return out
 }

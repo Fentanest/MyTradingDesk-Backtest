@@ -476,15 +476,35 @@ func readNxtCutover(root string) (*nxtCutover, error) {
 // Building a fresh service here replayed the whole calendar on every probe.
 var readinessCalendarServices sync.Map
 
-// Official readiness is a parsed projection of a compact input set; reuse the
-// last result until one of those inputs changes.
-var officialReadinessCache struct {
-	mu    sync.Mutex
-	key   string
-	value officialObject
+// Official readiness caches the parsed projection only. Status decisions that
+// depend on now are rendered on every call from that parsed input.
+type officialReadinessFacts struct {
+	calendar      *officialCalendar
+	status        string
+	generation    any
+	coverage      officialObject
+	reviewPending any
+	reader        string
+	deprecated    bool
+	err           string
 }
 
-func calendarReaderReadiness() map[string]any { return calendarReaderReadinessFor(nil) }
+func (f *officialReadinessFacts) render(now time.Time) officialObject {
+	if f.err != "" {
+		return officialObject{"reader": f.reader, "deprecated": f.deprecated, "status": "input_unavailable", "reason": f.err}
+	}
+	today := now.In(kstZone).Format("20060102")
+	return officialObject{"reader": f.reader, "deprecated": f.deprecated, "status": f.status,
+		"generation_sha256": f.generation, "coverage": f.coverage, "review_pending": f.reviewPending,
+		"krx": f.calendar.decision("krx", today, now), "nxt": f.calendar.decision("nxt", today, now)}
+}
+
+var officialReadinessCache struct {
+	mu       sync.Mutex
+	key      string
+	facts    *officialReadinessFacts
+	building bool
+}
 
 func calendarReaderReadinessFor(d *Deps) map[string]any {
 	c, e := loadSlotContract()
@@ -495,11 +515,22 @@ func calendarReaderReadinessFor(d *Deps) map[string]any {
 	if d != nil && strings.TrimSpace(d.DataRoot) != "" {
 		root = d.DataRoot
 	}
+	now := time.Now()
 	nxt := map[string]any{"status": "unavailable", "reason": "nxt_calendar_unready"}
 	if cutover, err := readNxtCutover(filepath.Join(root, "shared/market-calendar")); err == nil {
 		nxt = map[string]any{"status": "ready", "watermark": cutover.Watermark}
 	}
-	return map[string]any{"status": "healthy", "reader_revision": os.Getenv("IMAGE_REVISION"), "market_ledger_read_versions": MARKET_LEDGER_READ_VERSIONS, "market_ledger_write_version": MARKET_LEDGER_WRITE_VERSION, "provider_cache_read_versions": PROVIDER_CACHE_READ_VERSIONS, "provider_cache_write_version": PROVIDER_CACHE_WRITE_VERSION, "candle_slot_contract_sha256": c.hash, "boundary_proof_write_sha256": c.BoundaryProofCompatibility.WriteSHA256, "boundary_proof_read_sha256": c.BoundaryProofCompatibility.ReadSHA256, "nxt_calendar": nxt, "official_schema_sha256": officialSchemaHash(), "schedule_contract_sha256": officialScheduleHash(), "official_calendar": cachedOfficialReaderReadiness(root), "import_calendar": readinessCalendarService(d, root).importReadiness(time.Now())}
+	service := readinessCalendarService(d, root)
+	g, building := service.readinessGeneration()
+	out := map[string]any{"status": "healthy", "reader_revision": os.Getenv("IMAGE_REVISION"), "market_ledger_read_versions": MARKET_LEDGER_READ_VERSIONS, "market_ledger_write_version": MARKET_LEDGER_WRITE_VERSION, "provider_cache_read_versions": PROVIDER_CACHE_READ_VERSIONS, "provider_cache_write_version": PROVIDER_CACHE_WRITE_VERSION, "candle_slot_contract_sha256": c.hash, "boundary_proof_write_sha256": c.BoundaryProofCompatibility.WriteSHA256, "boundary_proof_read_sha256": c.BoundaryProofCompatibility.ReadSHA256, "nxt_calendar": nxt, "official_schema_sha256": officialSchemaHash(), "schedule_contract_sha256": officialScheduleHash(), "official_calendar": cachedOfficialReadiness(root, now)}
+	if building || g == nil {
+		out["status"] = "not_ready"
+		out["reason"] = "calendar_generation_building"
+		out["import_calendar"] = map[string]any{"status": "not_ready", "reason": "calendar_generation_building"}
+		return out
+	}
+	out["import_calendar"] = g.importReadiness.output(now)
+	return out
 }
 
 func readinessCalendarService(d *Deps, root string) *MarketCalendarService {
@@ -514,17 +545,52 @@ func readinessCalendarService(d *Deps, root string) *MarketCalendarService {
 	return cached.(*MarketCalendarService)
 }
 
-func cachedOfficialReaderReadiness(root string) officialObject {
+// cachedOfficialReadiness never blocks on a parse. A stale parsed result is
+// used while a changed input reparses in the background; before the first
+// parse it reports building.
+func cachedOfficialReadiness(root string, now time.Time) officialObject {
 	key := officialReadinessKey(root)
-	officialReadinessCache.mu.Lock()
-	defer officialReadinessCache.mu.Unlock()
-	if officialReadinessCache.value != nil && officialReadinessCache.key == key {
-		return officialReadinessCache.value
+	c := &officialReadinessCache
+	c.mu.Lock()
+	if c.facts != nil && c.key == key {
+		facts := c.facts
+		c.mu.Unlock()
+		return facts.render(now)
 	}
-	value := officialReaderReadiness(root)
-	officialReadinessCache.key = key
-	officialReadinessCache.value = value
-	return value
+	if c.building {
+		facts := c.facts
+		c.mu.Unlock()
+		if facts != nil {
+			return facts.render(now)
+		}
+		return officialObject{"status": "not_ready", "reason": "official_calendar_building"}
+	}
+	c.building = true
+	c.mu.Unlock()
+	go func() {
+		facts := parseOfficialReadiness(root)
+		c.mu.Lock()
+		c.key, c.facts, c.building = key, facts, false
+		c.mu.Unlock()
+	}()
+	return officialObject{"status": "not_ready", "reason": "official_calendar_building"}
+}
+
+func parseOfficialReadiness(root string) *officialReadinessFacts {
+	c, e := readOfficialCalendar(root, slotContractDir(), os.ReadFile)
+	if e != nil {
+		return &officialReadinessFacts{reader: "legacy-c1", deprecated: true, err: e.Error()}
+	}
+	status := "binding_required"
+	if b, e := readOfficialBinding(root, os.ReadFile); e == nil && b["producer_revision"] == c.doc["producer_revision"] {
+		status = "ready"
+	}
+	return &officialReadinessFacts{calendar: c, status: status, generation: c.doc["generation_sha256"],
+		coverage: c.coverage(), reviewPending: c.doc["review_pending"], reader: "legacy-c1", deprecated: true}
+}
+
+func officialReaderReadiness(root string) officialObject {
+	return parseOfficialReadiness(root).render(time.Now())
 }
 
 // The key covers exactly the files read by readOfficialCalendar plus the
@@ -533,6 +599,7 @@ func officialReadinessKey(root string) string {
 	paths := []string{
 		filepath.Join(root, "nxt-archiver/official-calendar.json"),
 		filepath.Join(root, "nxt-archiver/official-calendar-status.json"),
+		filepath.Join(root, "shared/market-calendar/nxt-cutover.json"),
 	}
 	for _, name := range []string{
 		"candle-slot-contract.json",

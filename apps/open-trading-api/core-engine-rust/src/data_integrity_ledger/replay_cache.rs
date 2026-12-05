@@ -98,10 +98,9 @@ struct Cached {
     id: u64,
     files: Signatures,
     ledger: Arc<MarketCalendarLedger>,
-    // Health metadata derived from this validated generation. Recomputing it
-    // (bundle replay plus a full entry scan) on every probe made readiness
-    // scale with calendar history.
-    readiness: serde_json::Value,
+    // Time-invariant facts from this validated generation. Time-dependent
+    // readiness values are rendered from them per call.
+    facts: Arc<crate::official_calendar::ReadinessFacts>,
     expires_at: Option<i64>,
 }
 type RootCache = Arc<RwLock<Option<Cached>>>;
@@ -221,7 +220,67 @@ pub(crate) fn load(data_root: &str) -> Result<Arc<MarketCalendarLedger>> {
 
 /// Health readiness metadata for the current validated generation.
 pub(crate) fn readiness(data_root: &str) -> Result<serde_json::Value> {
-    Ok(load_generation(data_root)?.2)
+    let facts = load_generation(data_root)?.2;
+    Ok(facts.render(Utc::now()))
+}
+
+static REBUILDING: LazyLock<Mutex<std::collections::BTreeSet<String>>> =
+    LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
+
+/// Non-blocking readiness read. An existing generation is rendered even while
+/// a changed input rebuilds; before the first generation it returns None and
+/// starts a background replay, so the health handler reports building instead
+/// of waiting for it.
+pub(crate) fn readiness_cached(data_root: &str) -> Option<serde_json::Value> {
+    let root_cache = CACHES
+        .lock()
+        .ok()
+        .and_then(|caches| caches.get(data_root).cloned());
+    if let Some(root_cache) = root_cache {
+        if let Ok(guard) = root_cache.try_read() {
+            if let Some(old) = guard.as_ref() {
+                let files = old.files.clone();
+                let expires_at = old.expires_at;
+                let facts = Arc::clone(&old.facts);
+                drop(guard);
+                if expires_at.is_none_or(|at| Utc::now().timestamp() < at)
+                    && unchanged(&files).unwrap_or(false)
+                {
+                    return Some(facts.render(Utc::now()));
+                }
+                spawn_rebuild(data_root);
+                return Some(facts.render(Utc::now()));
+            }
+        }
+    }
+    // Without a ledger there is no generation to build; keep the existing
+    // official-only diagnostic path instead of reporting building forever.
+    if !market_ledger_path(Path::new(data_root)).exists() {
+        return Some(crate::official_calendar::readiness_from_ledger(
+            Path::new(data_root),
+            None,
+            Utc::now(),
+        ));
+    }
+    spawn_rebuild(data_root);
+    None
+}
+
+fn spawn_rebuild(data_root: &str) {
+    let Ok(mut rebuilding) = REBUILDING.lock() else {
+        return;
+    };
+    if !rebuilding.insert(data_root.to_owned()) {
+        return;
+    }
+    drop(rebuilding);
+    let root = data_root.to_owned();
+    std::thread::spawn(move || {
+        let _ = load_generation(&root);
+        if let Ok(mut rebuilding) = REBUILDING.lock() {
+            rebuilding.remove(&root);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -231,7 +290,11 @@ fn generation(data_root: &str) -> Result<u64> {
 
 fn load_generation(
     data_root: &str,
-) -> Result<(Arc<MarketCalendarLedger>, u64, serde_json::Value)> {
+) -> Result<(
+    Arc<MarketCalendarLedger>,
+    u64,
+    Arc<crate::official_calendar::ReadinessFacts>,
+)> {
     // This synchronous API also has indirect async callers (calendar and
     // historical readers). A cache miss may replay under the write lock, and
     // even a hit can wait for that replay. Tell the multithread runtime to
@@ -247,7 +310,11 @@ fn load_generation(
 
 fn load_generation_sync(
     data_root: &str,
-) -> Result<(Arc<MarketCalendarLedger>, u64, serde_json::Value)> {
+) -> Result<(
+    Arc<MarketCalendarLedger>,
+    u64,
+    Arc<crate::official_calendar::ReadinessFacts>,
+)> {
     let root_cache = CACHES
         .lock()
         .map_err(|_| anyhow!("market calendar cache map poisoned"))?
@@ -260,7 +327,7 @@ fn load_generation_sync(
             .map_err(|_| anyhow!("market calendar cache lock poisoned"))?;
         if let Some(old) = guard.as_ref() {
             if old.expires_at.is_none_or(|at| Utc::now().timestamp() < at) && unchanged(&old.files)? {
-                return Ok((Arc::clone(&old.ledger), old.id, old.readiness.clone()));
+                return Ok((Arc::clone(&old.ledger), old.id, Arc::clone(&old.facts)));
             }
         }
     }
@@ -270,7 +337,7 @@ fn load_generation_sync(
         .map_err(|_| anyhow!("market calendar cache lock poisoned"))?;
     if let Some(old) = guard.as_ref() {
         if old.expires_at.is_none_or(|at| Utc::now().timestamp() < at) && unchanged(&old.files)? {
-            return Ok((Arc::clone(&old.ledger), old.id, old.readiness.clone()));
+            return Ok((Arc::clone(&old.ledger), old.id, Arc::clone(&old.facts)));
         }
     }
     #[cfg(test)]
@@ -284,12 +351,17 @@ fn load_generation_sync(
             replay_market_calendar(data_root, &mut ledger)?;
             Ok(ledger)
         });
-        let replayed = replayed?;
-        let readiness = crate::official_calendar::readiness_from_ledger(
-            Path::new(data_root),
-            Some(&replayed),
-            Utc::now(),
-        );
+        // Compute readiness reads inside the recording only on a successful
+        // replay. A failed replay still checks for a changed input first so a
+        // half-written file is retried, exactly as before the cache change.
+        let facts = match replayed.as_ref() {
+            Ok(ledger) => Some(Arc::new(crate::official_calendar::readiness_facts(
+                Path::new(data_root),
+                Some(ledger),
+                Utc::now(),
+            ))),
+            Err(_) => None,
+        };
         let files = recording.finish();
         // A writer can replace either the ledger or a raw proof while replay
         // reads it. Retry even if that attempt failed to parse mixed inputs.
@@ -306,6 +378,8 @@ fn load_generation_sync(
             }
             continue;
         }
+        let replayed = replayed?;
+        let facts = facts.expect("a successful replay produced readiness facts");
         let expires_at = replayed
             .entries
             .iter()
@@ -318,9 +392,9 @@ fn load_generation_sync(
             files,
             expires_at,
             ledger: Arc::clone(&ledger),
-            readiness: readiness.clone(),
+            facts: Arc::clone(&facts),
         });
-        return Ok((ledger, id, readiness));
+        return Ok((ledger, id, facts));
     }
     unreachable!("bounded replay either publishes or returns an error")
 }
@@ -507,6 +581,37 @@ mod tests {
             load_with_one_replacement(root.to_path_buf(), path, serde_json::to_vec(&ledger).unwrap());
         assert_eq!(loaded.generated_at, "after-rename");
         assert!(Arc::ptr_eq(&loaded, &load(root.to_str().unwrap()).unwrap()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // A half-written ledger makes the first replay fail. If the input changed
+    // during that attempt, the cache must retry before returning the error.
+    #[test]
+    fn failed_replay_with_changed_input_retries_before_returning_the_error() {
+        use std::sync::mpsc;
+        let (root, entry, _) = fixture();
+        let path = market_ledger_path(&root);
+        let valid = serde_json::to_vec(&MarketCalendarLedger {
+            schema_version: 2,
+            writer_revision: HOLIDAY_WRITER_REVISION.into(),
+            generated_at: "recovered".into(),
+            entries: vec![entry],
+        })
+        .unwrap();
+        fs::write(&path, b"{invalid").unwrap();
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        pause_next_record(&path, reached_tx, proceed_rx);
+        let root_string = root.to_str().unwrap().to_owned();
+        let worker = std::thread::spawn(move || load(&root_string));
+        reached_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the failing replay read the ledger");
+        fs::write(&path, &valid).unwrap();
+        proceed_tx.send(()).unwrap();
+        let loaded = worker.join().unwrap().expect("changed input retried");
+        assert_eq!(loaded.generated_at, "recovered");
+        assert_eq!(loaded.entries.len(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

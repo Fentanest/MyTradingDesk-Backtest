@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use ledger::replay_cache::read;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,6 +37,9 @@ fn digest(v: &Value) -> String {
 }
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("")
+}
+fn readiness_timestamp(v: &Value) -> Result<DateTime<Utc>> {
+    Ok(DateTime::parse_from_rfc3339(text(v))?.with_timezone(&Utc))
 }
 fn arr(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or(&[])
@@ -1340,40 +1343,304 @@ pub fn readiness(root: &Path) -> Value {
     readiness_from_ledger(root, loaded.as_deref().ok(), Utc::now())
 }
 
-/// Readiness metadata derived from an already replayed generation. The caller
-/// must not pass a freshly replayed ledger on every health probe; the replay
-/// cache computes this once per generation and readiness only reads it back.
+const READINESS_MAX_TIME: i64 = 1 << 62;
+
+/// Time-invariant facts captured from one validated generation. Time-dependent
+/// values (admission, 48h warnings, source freshness, krx/nxt decisions) are
+/// rendered from these facts at each call, so a generation never freezes them.
+pub(crate) struct ReadinessFacts {
+    published: bool,
+    kind: ReadinessKind,
+    diagnostics: Value,
+}
+
+enum ReadinessKind {
+    Import {
+        rows: usize,
+        legacy: usize,
+        never: usize,
+        interval_rows: usize,
+        admitted_starts: Vec<i64>,
+        admitted_ends: Vec<i64>,
+        warning_starts: Vec<i64>,
+        warning_ends: Vec<i64>,
+    },
+    Official {
+        status: String,
+        generation: Value,
+        coverage: Value,
+        review_pending: Value,
+        calendar: OfficialCalendar,
+    },
+    Unavailable {
+        status: String,
+        reason: String,
+    },
+}
+
+impl ReadinessFacts {
+    pub(crate) fn render(&self, now: DateTime<Utc>) -> Value {
+        let mut diagnostics = self.diagnostics.clone();
+        refresh_diagnostic_sources(&mut diagnostics, now);
+        let mut out = match &self.kind {
+            ReadinessKind::Import { rows, legacy, never, interval_rows, admitted_starts, admitted_ends, warning_starts, warning_ends } => {
+                let now_ts = now.timestamp();
+                let active = count_active(admitted_starts, admitted_ends, now_ts);
+                let unverified = never + interval_rows.saturating_sub(active);
+                let warnings = count_active(warning_starts, warning_ends, now_ts);
+                json!({"status":if unverified == 0 {"ready"}else{"degraded"},
+                    "reader":"market-calendar-import-v1","rows":rows,
+                    "legacy_rows":legacy,"unverified":unverified,"warnings":warnings})
+            }
+            ReadinessKind::Official { status, generation, coverage, review_pending, calendar } => {
+                let today = now.with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string();
+                json!({"status":status,"generation_sha256":generation,"coverage":coverage,
+                    "review_pending":review_pending,"krx":calendar.decision("krx",&today,now),
+                    "nxt":calendar.decision("nxt",&today,now)})
+            }
+            ReadinessKind::Unavailable { status, reason } => json!({"status":status,"reason":reason}),
+        };
+        out["publication_status"] = json!(if self.published { "published" } else { "unpublished" });
+        if let (Some(out), Some(diagnostics)) = (out.as_object_mut(), diagnostics.as_object()) {
+            for (key, value) in diagnostics {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+        out
+    }
+}
+
+#[derive(Default)]
+struct IntervalBuilder {
+    never: usize,
+    interval_rows: usize,
+    admitted_starts: Vec<i64>,
+    admitted_ends: Vec<i64>,
+    warning_starts: Vec<i64>,
+    warning_ends: Vec<i64>,
+}
+
+impl IntervalBuilder {
+    fn push_admitted(&mut self, start: i64, end: i64) -> bool {
+        if start >= end {
+            return false;
+        }
+        self.admitted_starts.push(start);
+        if end < READINESS_MAX_TIME {
+            self.admitted_ends.push(end);
+        }
+        true
+    }
+    fn push_warning(&mut self, start: i64, end: i64) {
+        if start >= end {
+            return;
+        }
+        self.warning_starts.push(start);
+        if end < READINESS_MAX_TIME {
+            self.warning_ends.push(end);
+        }
+    }
+    fn sort(&mut self) {
+        self.admitted_starts.sort_unstable();
+        self.admitted_ends.sort_unstable();
+        self.warning_starts.sort_unstable();
+        self.warning_ends.sort_unstable();
+    }
+    fn coverage_window(&self, e: &MarketCalendarEntry, at: DateTime<Utc>) -> (bool, i64) {
+        if e.market != "us" && e.market != "kr" {
+            return (false, READINESS_MAX_TIME);
+        }
+        let zone: chrono_tz::Tz = if e.market == "us" {
+            chrono_tz::America::New_York
+        } else {
+            chrono_tz::Asia::Seoul
+        };
+        let Ok(day) = NaiveDate::parse_from_str(&e.date, "%Y%m%d") else {
+            return (false, READINESS_MAX_TIME);
+        };
+        let covered = day <= at.with_timezone(&zone).date_naive() + chrono::Days::new(7);
+        let next = day.succ_opt().unwrap_or(day);
+        let midnight = zone
+            .from_local_datetime(&next.and_hms_opt(0, 0, 0).unwrap())
+            .earliest()
+            .map(|value| value.timestamp())
+            .unwrap_or(READINESS_MAX_TIME);
+        (covered, midnight)
+    }
+    fn push_entry(&mut self, e: &MarketCalendarEntry) {
+        let p = e.proof.official.as_ref();
+        // Warnings are admission-independent: the old health counted stale
+        // import proofs even when the row itself was unverified.
+        if let Some(at) = p.and_then(|p| readiness_timestamp(&p.entry["last_valid_checked_at"]).ok()) {
+            let (covered, midnight) = self.coverage_window(e, at);
+            let warn_start = at.timestamp() + 48 * 3600 + 1;
+            if covered {
+                if warn_start < midnight {
+                    self.push_warning(warn_start, midnight);
+                }
+            } else {
+                self.push_warning(warn_start, READINESS_MAX_TIME);
+            }
+        }
+        if !import::tagged(e) {
+            if e.state.is_confirmed()
+                && !e.proof.proof_id.is_empty()
+                && self.push_admitted(-READINESS_MAX_TIME, READINESS_MAX_TIME)
+            {
+                self.interval_rows += 1;
+            } else {
+                self.never += 1;
+            }
+            return;
+        }
+        let Some(p) = p else {
+            self.never += 1;
+            return;
+        };
+        if !p.verified || e.state == CalendarState::Unverified {
+            self.never += 1;
+            return;
+        }
+        let mut row = false;
+        if e.proof.kind == import::FROZEN {
+            row = self.push_admitted(-READINESS_MAX_TIME, READINESS_MAX_TIME);
+        } else if e.proof.kind == import::IMPORT {
+            let Some(at) = readiness_timestamp(&p.entry["last_valid_checked_at"]).ok() else {
+                self.never += 1;
+                return;
+            };
+            let (_, midnight) = self.coverage_window(e, at);
+            let at_ts = at.timestamp();
+            if at_ts >= midnight {
+                row = self.push_admitted(at_ts, READINESS_MAX_TIME);
+            } else {
+                let end = at_ts + 7 * 24 * 3600 + 1;
+                row = self.push_admitted(at_ts, end.min(midnight)) || row;
+                row = self.push_admitted(midnight, READINESS_MAX_TIME) || row;
+            }
+        } else {
+            let Some(at) = readiness_timestamp(&p.entry["proof"]["last_verified_at"]).ok() else {
+                self.never += 1;
+                return;
+            };
+            row = self.push_admitted(at.timestamp(), READINESS_MAX_TIME);
+        }
+        if row {
+            self.interval_rows += 1;
+        } else {
+            self.never += 1;
+        }
+    }
+}
+
+fn count_active(starts: &[i64], ends: &[i64], now: i64) -> usize {
+    starts
+        .partition_point(|&start| start <= now)
+        .saturating_sub(ends.partition_point(|&end| end <= now))
+}
+
+fn refresh_diagnostic_sources(diagnostics: &mut Value, now: DateTime<Utc>) {
+    let Some(sources) = diagnostics.get_mut("sources").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for source in sources {
+        let checked = source["checked_at"]
+            .as_str()
+            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.with_timezone(&Utc));
+        let age = checked.map(|at| (now - at).num_seconds());
+        source["age_seconds"] = age.map_or(Value::Null, |value| json!(value));
+        let valid = text(&source["validity"]) == "valid"
+            && source["included"] == true
+            && checked.is_some_and(|at| now >= at);
+        let freshness = if !valid {
+            "unverified"
+        } else if age.unwrap_or(i64::MAX) > 7 * 24 * 3600 {
+            "expired"
+        } else if age.unwrap_or(i64::MAX) > 48 * 3600 {
+            "warning"
+        } else {
+            "fresh"
+        };
+        source["freshness"] = json!(freshness);
+    }
+}
+
+pub(crate) fn readiness_facts(
+    root: &Path,
+    loaded: Option<&MarketCalendarLedger>,
+    now: DateTime<Utc>,
+) -> ReadinessFacts {
+    #[cfg(test)]
+    READINESS_COMPUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let diagnostics = import::producer::diagnostics(root, now);
+    let published = loaded.is_some();
+    if let Some(l) = loaded {
+        if l.entries.iter().any(import::tagged) {
+            let mut builder = IntervalBuilder::default();
+            for entry in &l.entries {
+                builder.push_entry(entry);
+            }
+            builder.sort();
+            return ReadinessFacts {
+                published,
+                diagnostics,
+                kind: ReadinessKind::Import {
+                    rows: l.entries.len(),
+                    legacy: l.entries.iter().filter(|e| !import::tagged(e)).count(),
+                    never: builder.never,
+                    interval_rows: builder.interval_rows,
+                    admitted_starts: builder.admitted_starts,
+                    admitted_ends: builder.admitted_ends,
+                    warning_starts: builder.warning_starts,
+                    warning_ends: builder.warning_ends,
+                },
+            };
+        }
+    }
+    let b = binding(root);
+    match OfficialCalendar::load(root) {
+        Ok(c) => {
+            let status = if b
+                .as_ref()
+                .is_ok_and(|b| b["producer_revision"] == c.doc["producer_revision"])
+            {
+                "ready"
+            } else {
+                "binding_required"
+            };
+            let coverage = coverage(&c.entries.values().cloned().collect::<Vec<_>>())
+                .unwrap_or(json!({}));
+            ReadinessFacts {
+                published,
+                diagnostics,
+                kind: ReadinessKind::Official {
+                    status: status.into(),
+                    generation: c.doc["generation_sha256"].clone(),
+                    coverage,
+                    review_pending: c.doc["review_pending"].clone(),
+                    calendar: c,
+                },
+            }
+        }
+        Err(e) => ReadinessFacts {
+            published,
+            diagnostics,
+            kind: ReadinessKind::Unavailable {
+                status: "input_unavailable".into(),
+                reason: e.to_string(),
+            },
+        },
+    }
+}
+
+/// Readiness metadata derived from an already replayed generation.
 pub(crate) fn readiness_from_ledger(
     root: &Path,
     loaded: Option<&MarketCalendarLedger>,
     now: DateTime<Utc>,
 ) -> Value {
-    #[cfg(test)]
-    READINESS_COMPUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let enrich = |mut value: Value| {
-        value["publication_status"] = json!(if loaded.is_some() { "published" } else { "unpublished" });
-        value.as_object_mut().unwrap().extend(
-            import::producer::diagnostics(root, now).as_object().unwrap().clone());
-        value
-    };
-    if let Some(l) = loaded {
-        if l.entries.iter().any(import::tagged) {
-            let valid = |e: &MarketCalendarEntry| if tagged(e) { admitted(e) } else { e.state.is_confirmed() && !e.proof.proof_id.is_empty() };
-            return enrich(json!({"status":if l.entries.iter().all(valid) {"ready"}else{"degraded"},
-                "reader":"market-calendar-import-v1","rows":l.entries.len(),
-                "legacy_rows":l.entries.iter().filter(|e| !import::tagged(e)).count(),
-                "unverified":l.entries.iter().filter(|e|!valid(e)).count(),
-                "warnings":l.entries.iter().filter(|e|import::health(e,now)["stale"]==true).count()}));
-        }
-    }
-    let b = binding(root);
-    let today = now.with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string();
-    enrich(match OfficialCalendar::load(root) {
-        Ok(c) => {
-            json!({"status":if b.as_ref().is_ok_and(|b|b["producer_revision"]==c.doc["producer_revision"]) {"ready"}else{"binding_required"},"generation_sha256":c.doc["generation_sha256"],"coverage":coverage(&c.entries.values().cloned().collect::<Vec<_>>()).unwrap_or(json!({})),"review_pending":c.doc["review_pending"],"krx":c.decision("krx",&today,now),"nxt":c.decision("nxt",&today,now)})
-        }
-        Err(e) => json!({"status":"input_unavailable","reason":e.to_string()}),
-    })
+    readiness_facts(root, loaded, now).render(now)
 }
 
 #[cfg(test)]
@@ -2348,5 +2615,39 @@ mod krx_settle_tests {
             }
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn readiness_facts_render_time_dependent_values_at_call_time() {
+        let base = DateTime::parse_from_rfc3339("2026-11-09T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut entry: MarketCalendarEntry = serde_json::from_value(json!({
+            "market":"kr","venue":"krx","date":"20261230","state":"confirmed_closed","source":"test",
+            "proof":{"proof_id":"p","kind":import::IMPORT,
+                "provider_record_refs":[],"raw_response_refs":[],"request_hashes":[],
+                "response_hashes":[],"end_proofs":[],"source_refs":[],"source_row_hashes":[],
+                "official":{"generation_sha256":"gen","entry":{"last_valid_checked_at":base.to_rfc3339()}}}
+        }))
+        .unwrap();
+        entry.proof.official.as_mut().unwrap().verified = true;
+        let root = crate::test_temp::TestTempDir::new("b52-facts");
+        let ledger = MarketCalendarLedger {
+            schema_version: 3,
+            writer_revision: "b52".into(),
+            generated_at: "b52".into(),
+            entries: vec![entry],
+        };
+        let facts = readiness_facts(root.to_path_buf().as_path(), Some(&ledger), base);
+        let early = facts.render(base);
+        assert_eq!(early["status"], "ready");
+        assert_eq!(early["unverified"], 0);
+        assert_eq!(early["warnings"], 0);
+        let warning = facts.render(base + chrono::Duration::hours(49));
+        assert_eq!(warning["warnings"], 1);
+        assert_eq!(warning["unverified"], 0);
+        let expired = facts.render(base + chrono::Duration::days(8));
+        assert_eq!(expired["warnings"], 1);
+        assert_eq!(expired["unverified"], 1);
+        assert_eq!(expired["status"], "degraded");
     }
 }

@@ -34,6 +34,7 @@ func RegisterHealth(app *fiber.App, d *Deps, configLoaded bool) {
 	})
 
 	ready := func(c *fiber.Ctx) error {
+		calendar := calendarReaderReadinessFor(d)
 		upstreams := []UpstreamHealth{
 			probeUpstream("rust", d.RustEngine, "/health/ready"),
 			probeUpstream("lean", d.LeanBacktest, "/health/ready"),
@@ -47,6 +48,13 @@ func RegisterHealth(app *fiber.App, d *Deps, configLoaded bool) {
 				break
 			}
 		}
+		// A configured gateway is not ready before its first calendar
+		// generation exists. This does not wait for the replay; it reports
+		// building immediately. Existing generations keep judging during a
+		// background rebuild.
+		if d != nil && d.MarketCalendar != nil && calendar["status"] == "not_ready" {
+			overallStatus = "degraded"
+		}
 
 		statusCode := fiber.StatusOK
 		if overallStatus != "healthy" {
@@ -56,7 +64,7 @@ func RegisterHealth(app *fiber.App, d *Deps, configLoaded bool) {
 			"status":          overallStatus,
 			"service":         "api-gateway",
 			"config_loaded":   configLoaded,
-			"calendar_reader": calendarReaderReadinessFor(d),
+			"calendar_reader": calendar,
 			"checked_at":      time.Now().UTC().Format(time.RFC3339),
 			"upstream":        upstreams,
 		})

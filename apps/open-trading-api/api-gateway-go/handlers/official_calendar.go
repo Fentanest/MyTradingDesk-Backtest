@@ -984,21 +984,6 @@ func officialScheduleHash() string {
 	raw, _ := os.ReadFile(filepath.Join(slotContractDir(), "domestic-session-contract.json"))
 	return calendarHash(raw)
 }
-func officialReaderReadiness(root string) officialObject {
-	// C1-only diagnostic, not the P3 import reader or the health up/down gate.
-	// Retain its legacy status/generation fields for the C1 cutover tools.
-	c, e := readOfficialCalendar(root, slotContractDir(), os.ReadFile)
-	if e != nil {
-		return officialObject{"reader": "legacy-c1", "deprecated": true, "status": "input_unavailable", "reason": e.Error()}
-	}
-	status := "binding_required"
-	if b, e := readOfficialBinding(root, os.ReadFile); e == nil && b["producer_revision"] == c.doc["producer_revision"] {
-		status = "ready"
-	}
-	today := time.Now().In(kstZone).Format("20060102")
-	return officialObject{"reader": "legacy-c1", "deprecated": true, "status": status, "generation_sha256": c.doc["generation_sha256"], "coverage": c.coverage(), "review_pending": c.doc["review_pending"], "krx": c.decision("krx", today, time.Now()), "nxt": c.decision("nxt", today, time.Now())}
-}
-
 func (c *officialCalendar) coverage() officialObject {
 	rows := []any{}
 	keys := [][2]string{}

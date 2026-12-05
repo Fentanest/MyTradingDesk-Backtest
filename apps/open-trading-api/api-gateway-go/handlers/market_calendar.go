@@ -44,6 +44,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/auth"
@@ -192,6 +193,10 @@ type MarketCalendarService struct {
 	ledgerMu        sync.Mutex
 	ledgerCache     *marketLedgerGeneration
 	ledgerLoading   *marketLedgerGeneration
+	ready           atomic.Pointer[marketLedgerGeneration]
+	building        atomic.Bool
+	buildCount      atomic.Int64
+	ledgerReads     atomic.Int64
 	deps            *Deps
 	root            string
 	mu              sync.Mutex
@@ -968,6 +973,7 @@ func (s *MarketCalendarService) Warm() {
 }
 
 func (s *MarketCalendarService) readMarketLedger() (marketCalendarLedger, error) {
+	s.ledgerReads.Add(1)
 	s.ledgerMu.Lock()
 	defer s.ledgerMu.Unlock()
 	g, err := s.marketLedgerGeneration()
@@ -986,12 +992,49 @@ func (s *MarketCalendarService) currentLedgerGeneration() (*marketLedgerGenerati
 	return s.marketLedgerGeneration()
 }
 
+// readinessGeneration never waits for a replay. A validated generation is
+// returned as-is while a changed or expired one rebuilds in the background.
+// Before the first generation exists, readiness reports building instead of
+// blocking the health probe behind an 18–22 s replay.
+func (s *MarketCalendarService) readinessGeneration() (*marketLedgerGeneration, bool) {
+	if g := s.ready.Load(); g != nil {
+		if !g.unchanged() {
+			s.startRebuild()
+		}
+		return g, false
+	}
+	if s.ledgerMu.TryLock() {
+		g := s.ready.Load()
+		if g == nil && s.ledgerCache != nil && s.ledgerCache.unchanged() {
+			g = s.ledgerCache
+			s.ready.Store(g)
+		}
+		s.ledgerMu.Unlock()
+		if g != nil {
+			return g, false
+		}
+	}
+	s.startRebuild()
+	return nil, true
+}
+
+func (s *MarketCalendarService) startRebuild() {
+	if !s.building.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.building.Store(false)
+		_, _ = s.currentLedgerGeneration()
+	}()
+}
+
 // ledgerMu must be held by the caller.
 func (s *MarketCalendarService) marketLedgerGeneration() (*marketLedgerGeneration, error) {
 	if s.ledgerCache != nil && s.ledgerCache.unchanged() {
 		return s.ledgerCache, nil
 	}
 	s.ledgerCache = nil
+	s.buildCount.Add(1)
 	g := &marketLedgerGeneration{files: make(map[string]marketLedgerFile)}
 	s.ledgerLoading = g
 	defer func() { s.ledgerLoading = nil }()
@@ -1065,8 +1108,9 @@ func (s *MarketCalendarService) marketLedgerGeneration() (*marketLedgerGeneratio
 	}
 	// One validation per generation: readiness then reads its metadata instead
 	// of replaying the bundle or scanning rows on every health probe.
-	g.importReadiness = s.buildImportReadiness(&ledger, time.Now())
+	g.importReadiness = s.buildImportReadiness(&ledger)
 	s.ledgerCache = g
+	s.ready.Store(g)
 	return g, nil
 }
 
