@@ -4937,8 +4937,9 @@ mod tests {
         use crate::backtester::{provider_gaps::GapContext, RunRequest};
         use crate::historical_reader::{AssetClass, HistoricalCandleCache, HistoricalKey};
         use crate::provider_bad_rows as state;
-        let root = std::env::temp_dir().join(format!("b26-provider-gaps-{}", crate::candle_wal::tx_id()));
-        let root_str = root.to_str().unwrap();
+        let root_dir = crate::test_temp::TestTempDir::new("b26-provider-gaps");
+        let root = root_dir.to_path_buf();
+        let root_str = root_dir.as_str();
         let _owner = crate::series_ledger_store::test_owner(&root);
         state::tests::initialize(root_str);
         let ts = |time| crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260909", time);
@@ -4972,7 +4973,6 @@ mod tests {
         assert_eq!(summary.unhandled_count, 1);
         assert_eq!(summary.items[0].bucket, ts("195500").to_string());
         assert_eq!(summary.items[0].session, "after");
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]
@@ -5062,9 +5062,10 @@ mod tests {
     async fn b26_measures_encoder_bytes_with_daytime_rows() {
         use crate::backtester::{provider_gaps::filter_backtest_minutes, CandleInterval, RunRequest};
         use serde_json::json;
-        let root = std::env::temp_dir().join(format!("b26-encoder-bytes-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("b26-encoder-bytes");
+        let root = root_dir.to_path_buf();
         let _owner = crate::series_ledger_store::test_owner(&root);
-        let root_str = root.to_str().unwrap();
+        let root_str = root_dir.as_str();
         let start = crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260908", "200000");
         // One synthetic trading day, with two low-liquidity daytime hours omitted.
         let starts: Vec<_> = (0..1440).filter(|m| !(240..360).contains(m)).map(|m| start + m * 60).collect();
@@ -5122,7 +5123,6 @@ mod tests {
         assert_eq!(crate::us_session::local_yyyymmdd_hhmmss_from_epoch(consumed[959].ts), ("20260909".into(), "195900".into()));
         println!("B26 encoders: raw_pages=3 raw_rows={} raw_bytes={raw_bytes} csv_rows={} csv_bytes={csv_bytes} proof_bytes={proof_bytes} active_wal_bytes={} consumed_rows={}", starts.len(), rows.len(), wal.len(), consumed.len());
         drop(permit);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

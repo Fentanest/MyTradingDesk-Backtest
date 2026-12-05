@@ -1974,7 +1974,8 @@ mod tests {
 
     #[tokio::test]
     async fn b26_explicit_invalid_backfill_scope_does_not_start_or_reset_either_market() {
-        let root = std::env::temp_dir().join(format!("b26-invalid-periods-{}", crate::candle_wal::tx_id()));
+        let root_dir = crate::test_temp::TestTempDir::new("b26-invalid-periods");
+        let root = root_dir.to_path_buf();
         let state = n7s9_2f_engine(&root, None);
         let spy = crate::backfill_util::test_watch_worker_starts(&state.data_root);
         let us_path = root.join("candle-store/_us_progress.json");
@@ -1998,7 +1999,6 @@ mod tests {
         assert_eq!(std::fs::read(us_path).unwrap(), us_before);
         assert_eq!(std::fs::read(kr_path).unwrap(), kr_before);
         assert_eq!(std::fs::read(update_path).unwrap(), update_before);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
