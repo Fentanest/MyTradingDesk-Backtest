@@ -483,6 +483,51 @@ def test_tz_matrix_keeps_latency_records_and_go_failure_lines(
     assert "n7s9_lrh_test.go:49: attempt 0 immediate Rust admission failed" in failed.stdout
 
 
+def test_tz_matrix_control_only_failure_prints_failing_test_excerpt(
+    tmp_path: Path,
+) -> None:
+    # #90·#47: 네 존은 통과, 대조군만 실패. 대조군 출력은 지연 기록 줄만 남겨 어느
+    # 시험이 깨졌는지 로그에서 알 수 없었다. 판정(네 존 동일 → 계약 유지)은 그대로 두고
+    # 대조군 실패 발췌에 시험 이름과 Go 실패 위치가 보여야 한다.
+    fake_root = tmp_path / "repo"
+    (fake_root / "apps/open-trading-api/api-gateway-go").mkdir(parents=True)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_go = fake_bin / "go"
+    env = os.environ.copy()
+    env["TZ_MATRIX_ROOT"] = os.fspath(fake_root)
+    env["TZ_MATRIX_GO_CACHE"] = os.fspath(tmp_path / "gocache")
+    env["COUNTER"] = os.fspath(tmp_path / "count")
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+    script = ROOT / "scripts/tz-matrix-test.sh"
+    fake_go.write_text(
+        "#!/usr/bin/env bash\n"
+        'n=$(( $(cat "$COUNTER" 2>/dev/null || echo 0) + 1 )); echo $n > "$COUNTER"\n'
+        "if [ \"$n\" -le 4 ]; then\n"
+        "  printf 'ok  \\tgithub.com/x/feed\\t0.1s\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "printf -- '--- FAIL: TestControlOnly (0.30s)\\n'\n"
+        "printf '    feed_test.go:87: control replay mismatch\\nFAIL\\n'\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_go.chmod(0o755)
+    result = subprocess.run(
+        ["bash", os.fspath(script), "gateway"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    # 판정 로직은 바뀌지 않는다 — 네 존이 같으면 기본 판정은 여전히 0.
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "대조군 TZ=UTC ❌ 실패 (exit 1)" in result.stdout
+    assert "TestControlOnly" in result.stdout
+    assert "feed_test.go:87: control replay mismatch" in result.stdout
+
+
 def _run_ruff_upi_checker(
     manifest_path: Path,
     diagnostics_path: Path,

@@ -89,6 +89,14 @@ run_suite() {
 FAST=(gateway backtester nxt-calendar)
 SLOW=(engine)
 
+# 실패 발췌 — 존·대조군 공통. Rust panic 메시지 본문은 위 `head -8` 에서 잘리고, 그
+# 안에 들어 있는 자식 Go 시험 실패 위치(`_test.go:NN: …`)도 따로 남긴다(#47). 대조군만
+# 실패했을 때 어느 시험이 깨졌는지 로그에서 사라지던 문제(#90)도 같은 이유다.
+print_failure_excerpt() {
+	echo "$1" | grep -E "^(---|\s+---) FAIL|^FAIL|panicked at|^E   |assert" | head -8 | sed 's/^/        /'
+	echo "$1" | grep -E "_test\.go:[0-9]+:" | head -20 | sed 's/^/        /'
+}
+
 STRICT=0
 REQUESTED=()
 for arg in "$@"; do
@@ -165,11 +173,7 @@ for suite in "${SUITES[@]}"; do
 		else
 			printf "   %-20s ❌ 실패 (exit %d)\n" "TZ=$tz" "$rc"
 			# 실패한 테스트 이름만 추려 보여준다 — 전문은 직접 돌려서 본다.
-			echo "$out" | grep -E "^(---|\s+---) FAIL|^FAIL|panicked at|^E   |assert" | head -8 | sed 's/^/        /'
-			# Rust panic 메시지 본문은 위 `head -8` 에서 잘린다. 그 안에 들어 있는
-			# 자식 Go 시험 실패 위치(`_test.go:NN: …`)는 따로 남긴다(#47 에서 이
-			# 줄들이 잘려 Go 쪽 원인을 좁히지 못했다).
-			echo "$out" | grep -E "_test\.go:[0-9]+:" | head -20 | sed 's/^/        /'
+			print_failure_excerpt "$out"
 		fi
 	done
 	# **대조군: 같은 존을 한 번 더 돌린다.**
@@ -191,6 +195,19 @@ for suite in "${SUITES[@]}"; do
 	nondeterministic=0
 	if [ -n "$first_sig" ] && [ "$control_sig" != "$first_sig" ]; then
 		nondeterministic=1
+	fi
+
+	# 대조군 결과가 실패이거나 첫 존 결과와 다르면 그 출력의 실패 발췌도 남긴다 —
+	# #90·#47: 네 존 통과 뒤 대조군만 실패했을 때 판정만 남고 어느 시험이 깨졌는지
+	# 로그에서 알 수 없었다. 실행 불가(러너·의존 없음)는 실패가 아니므로 제외한다.
+	if ! echo "$control_out" | grep -qE "No module named (pytest|cargo)|command not found|errors during collection"; then
+		if [ "$control_rc" -ne 0 ]; then
+			printf "   대조군 TZ=%s ❌ 실패 (exit %d)\n" "$control_tz" "$control_rc"
+			print_failure_excerpt "$control_out"
+		elif [ -n "$first_sig" ] && [ "$control_sig" != "$first_sig" ]; then
+			printf "   대조군 TZ=%s 🔄 첫 존과 결과가 다름\n" "$control_tz"
+			print_failure_excerpt "$control_out"
+		fi
 	fi
 
 	# 존별 결과가 전부 같은가?
