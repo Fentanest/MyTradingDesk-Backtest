@@ -188,7 +188,7 @@ func ingestionObservationSummary(result probeResult) map[string]any {
 		}
 		// These fields originate in the core's bounded, sanitized producer.
 		// No raw last_error or arbitrary top-level extra key is forwarded.
-		for _, field := range []string{"snapshot_id", "observed_at", "source_updated_at", "reason", "target", "market_timezone", "reported_coverage_complete", "execution_settled", "campaign_id", "done", "terminal", "terminal_complete", "unresolved_count", "retained_unresolved_count", "retained_coordinate_count", "denominator", "frozen_work_ref", "degraded_reason", "cohorts", "calendar_wait"} {
+		for _, field := range []string{"snapshot_id", "observed_at", "source_updated_at", "reason", "target", "market_timezone", "reported_coverage_complete", "execution_settled", "campaign_id", "done", "terminal", "terminal_complete", "unresolved_count", "retained_unresolved_count", "retained_coordinate_count", "isolated_total_count", "isolated_truncated", "denominator", "frozen_work_ref", "degraded_reason", "cohorts", "calendar_wait"} {
 			if value, ok := block[field]; ok {
 				if !safeObservationValue(value, 0) {
 					invalid = true

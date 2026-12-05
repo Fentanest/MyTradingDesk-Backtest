@@ -139,6 +139,12 @@ func TestIngestionObservabilitySupersession(t *testing.T) {
 	if got["superseded_count"] != float64(2) || asMap(got["last_superseded"])["next_leg"] != float64(2) {
 		t.Fatalf("supersession evidence lost: %#v", got)
 	}
+	block["isolated_truncated"] = true
+	block["isolated_total_count"] = float64(128001)
+	got = asMap(ingestionObservationSummary(result)["us_incremental"])
+	if got["isolated_truncated"] != true || got["isolated_total_count"] != float64(128001) {
+		t.Fatalf("isolated truncation evidence lost: %#v", got)
+	}
 	backlog := map[string]any{
 		"effective_rate_calls_per_sec": nil, "effective_rate_status": "예상 불가",
 		"overhead_factor": 1.15, "eviction_risk_threshold_ratio": 0.75, "max_lag_hours": 48.0,

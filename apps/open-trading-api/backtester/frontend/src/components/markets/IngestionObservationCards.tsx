@@ -98,6 +98,7 @@ export function IngestionObservationCards({ observations, freshness }: { observa
             </div>
           </div> : null}
           {v?.degraded_reason ? <p className="ds-muted" style={{ margin: 0 }}>화면 갱신 보류: {coordinateStateLabel(v.degraded_reason)} · 마지막 기록을 표시합니다.</p> : null}
+          {v?.isolated_truncated ? <p className="ds-muted" style={{ margin: 0 }} role="status">이월 보류 {Number(v.isolated_total_count ?? 0).toLocaleString("ko-KR")}건 중 앞부분만 집계했습니다. 미처리·지연 수치는 실제보다 작을 수 있습니다.</p> : null}
           <details>
             <summary className="ds-muted" style={{ cursor: "pointer" }}>안내 보기</summary>
             <div className="ds-muted" style={{ display: "grid", gap: 6, marginTop: 6 }}>

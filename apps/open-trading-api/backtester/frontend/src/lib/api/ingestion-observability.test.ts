@@ -409,6 +409,24 @@ test("OBS-W1 cards render held counts, safe Korean labels, owner links and unlin
 });
 
 
+test("B26 truncated isolated ledger is labelled as a partial aggregate", () => {
+  const payload = envelope();
+  payload.ingestion_observability.us_incremental = block({
+    authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation",
+    unit: "planned_leg", market_timezone: "America/New_York",
+    coverage_state: "reported_incomplete", reported_coverage_complete: false,
+    coverage_complete: false, isolated_truncated: true, isolated_total_count: 128001,
+  });
+  const decoded = decodeIngestionObservability(payload);
+  assert.equal(decoded.us_incremental.status, "ok");
+  const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, {
+    observations: decoded, freshness: { receivedAtMs: performance.now(), readFailed: false },
+  }));
+  assert.match(html, /128,001건 중 앞부분만 집계/);
+  assert.equal(decodeObservationBlock(block({ isolated_truncated: "yes" })).status, "protocol_error");
+  assert.equal(decodeObservationBlock(block({ isolated_total_count: -1 })).status, "protocol_error");
+});
+
 test("BT-FIX-QA excluded membership retains historical totals without a completion badge", () => {
   const v = decodeIngestionObservability(envelope(block({ total: null, processed_count: null, processing_rate_percent: null, coverage_rate_percent: null, coverage_complete: false, coverage_state: "unavailable", blocker_count: null, reason: "collection_targets_filtered", recorded_totals: { total: 100, processed_count: 80, processing_rate_percent: 80 }, excluded_count: 4 })));
   assert.equal(v.kr_incremental.status, "ok");
