@@ -285,6 +285,19 @@ static FAILURES: LazyLock<Mutex<HashMap<String, Arc<Failure>>>> =
 static REBUILDING: LazyLock<Mutex<std::collections::BTreeSet<String>>> =
     LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
 
+#[cfg(test)]
+static REPLAY_ATTEMPTS: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn replay_attempts(data_root: &str) -> usize {
+    REPLAY_ATTEMPTS
+        .lock()
+        .ok()
+        .and_then(|attempts| attempts.get(data_root).copied())
+        .unwrap_or(0)
+}
+
 pub(crate) enum ReadinessCache {
     Ready(serde_json::Value),
     Building,
@@ -426,6 +439,10 @@ fn load_generation_sync(
         let _ = release.recv();
     }
     for retry in 0..=MAX_REPLAY_RETRIES {
+        #[cfg(test)]
+        if let Ok(mut attempts) = REPLAY_ATTEMPTS.lock() {
+            *attempts.entry(data_root.to_owned()).or_insert(0) += 1;
+        }
         let recording = Recording::start();
         let replayed = read_market_calendar_inputs(data_root).and_then(|mut ledger| {
             replay_market_calendar(data_root, &mut ledger)?;

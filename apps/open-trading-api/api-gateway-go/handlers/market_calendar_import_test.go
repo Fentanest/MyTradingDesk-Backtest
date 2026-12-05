@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -246,17 +247,14 @@ func TestCalendarImportDiagnostics(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		health = calendarReaderReadinessFor(&Deps{DataRoot: root})
-		if oo(health["official_calendar"])["status"] != "not_ready" {
+		want := officialReaderReadiness(root)
+		if reflect.DeepEqual(health["official_calendar"], want) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("official readiness did not settle")
+			t.Fatalf("health official diagnostic not connected: got %v want %v", health["official_calendar"], want)
 		}
 		time.Sleep(10 * time.Millisecond)
-	}
-	want, got := officialReaderReadiness(root), oo(health["official_calendar"])
-	if got["status"] != want["status"] || got["generation_sha256"] != want["generation_sha256"] || got["reader"] != want["reader"] {
-		t.Fatalf("health official diagnostic not connected: got %v want %v", got, want)
 	}
 	if oo(health["import_calendar"])["last_error"] != "offline" {
 		t.Fatalf("health import diagnostic not connected: %v", health["import_calendar"])

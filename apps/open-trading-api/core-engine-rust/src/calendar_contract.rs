@@ -748,14 +748,16 @@ mod tests {
         assert_eq!(failed["official_calendar"]["status"], "input_unavailable");
         let reason = failed["official_calendar"]["reason"].as_str().unwrap_or("");
         assert!(!reason.is_empty(), "failure reason missing");
-        let computations = crate::official_calendar::readiness_computations(Path::new(root_str));
+        let attempts = crate::data_integrity_ledger::replay_cache::replay_attempts(root_str);
+        assert!(attempts > 0, "corrupt ledger was not replayed");
         for _ in 0..3 {
             let again = readiness_for(root_str);
             assert_eq!(again["calendar_generation"], "failed");
         }
         assert_eq!(
-            computations,
-            crate::official_calendar::readiness_computations(Path::new(root_str))
+            attempts,
+            crate::data_integrity_ledger::replay_cache::replay_attempts(root_str),
+            "failed readiness retried replay"
         );
         let valid = serde_json::json!({"schema_version": 3, "writer_revision": "r3",
             "generated_at": "r3", "entries": [{
