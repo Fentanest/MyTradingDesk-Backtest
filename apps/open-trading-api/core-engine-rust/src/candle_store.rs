@@ -1677,29 +1677,19 @@ fn decision_kind(decision: &crate::candle_due::Decision) -> &'static str {
     }
 }
 
-/// "venue:code:period" 진행 키가 주어진 venues×periods 범위 안인가.
+/// "venue:code:period" 진행 키가 이번 런의 실제 백필 레그 집합 안인가.
 /// force 재큐(retain)와 `done` 산출이 같은 판정을 쓰는 단일 지점이다.
-fn backfill_key_in_scope(key: &str, venues: &[String], periods: &[String]) -> bool {
-    let mut parts = key.splitn(3, ':');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(v), Some(_code), Some(p)) => {
-            venues.iter().any(|x| x == v) && periods.iter().any(|x| x == p)
-        }
-        _ => false,
-    }
+fn backfill_key_in_scope(key: &str, legs: &HashSet<String>) -> bool {
+    legs.contains(key)
 }
 
-/// 진행 보고의 `done` = **이번 런 범위 안의** completed 키 수.
+/// 진행 보고의 `done` = **이번 런 레그 집합 안의** completed 키 수.
 ///
 /// 종전에는 `completed.len()`(역대 전 범위 누적)을 그대로 실어 1m 전용 런에서
 /// `done=15,402 > total=8,736`(2026-08-03 incident) 같은 이상치가 났다 — 범위로
 /// 스코프해야 `done ≤ total` 이 항상 성립하고 진행 파일이 사고를 가리지 않는다.
-#[cfg(test)]
-fn scoped_done_count(completed: &HashSet<String>, venues: &[String], periods: &[String]) -> usize {
-    completed
-        .iter()
-        .filter(|k| backfill_key_in_scope(k, venues, periods))
-        .count()
+fn scoped_done_count(completed: &HashSet<String>, legs: &HashSet<String>) -> usize {
+    completed.intersection(legs).count()
 }
 
 // A partial manual run cannot consume the pending full-market reload. Keys
@@ -1780,8 +1770,6 @@ async fn run_backfill(
             }
         }
     }
-    let in_scope = |key: &str| legs.contains(key);
-    let scoped_done = |completed: &HashSet<String>| completed.intersection(&legs).count();
     // Forced recovery (?force=true): drop completed AND settled checkpoints for
     // every key inside the REQUESTED venues×periods, so the crawl re-fetches the
     // full range (t8452/t8451) even for keys an earlier run finished — the way to
@@ -1789,8 +1777,8 @@ async fn run_backfill(
     // Keys outside the requested scope keep their checkpoints untouched.
     if force {
         let before = progress.completed.len();
-        progress.completed.retain(|k| !in_scope(k));
-        progress.minute_settled.retain(|k| !in_scope(k));
+        progress.completed.retain(|k| !backfill_key_in_scope(k, &legs));
+        progress.minute_settled.retain(|k| !backfill_key_in_scope(k, &legs));
         tracing::info!(
             "candle backfill: force re-queued {} completed keys (venues={venues:?}, periods={periods:?})",
             before - progress.completed.len()
@@ -1809,7 +1797,7 @@ async fn run_backfill(
     let before = progress.completed.len();
     let settled = &progress.minute_settled;
     progress.completed.retain(|key| {
-        if !in_scope(key) {
+        if !backfill_key_in_scope(key, &legs) {
             return true;
         }
         let mut parts = key.splitn(3, ':');
@@ -1845,7 +1833,7 @@ async fn run_backfill(
     progress.total = legs.len();
     progress.started_at = Utc::now().to_rfc3339();
     progress.finished_at = None;
-    progress.done = scoped_done(&progress.completed);
+    progress.done = scoped_done_count(&progress.completed, &legs);
     save_progress(&state.data_root, &progress);
 
     const NXT_SKIP_FLUSH_BATCH: usize = 256;
@@ -1855,7 +1843,7 @@ async fn run_backfill(
             for period in &periods {
                 if collection_gate::is_shutting_down(&state.data_root) || collection_gate::paused(&state.data_root) { break 'collect; }
                 let key = completed_key(venue, &symbol.code, period);
-                if !in_scope(&key) || progress.completed.contains(&key)
+                if !backfill_key_in_scope(&key, &legs) || progress.completed.contains(&key)
                     || !kr_minute_leg_admitted(&state.data_root, venue, &symbol.code, period)
                 {
                     continue;
@@ -1874,7 +1862,7 @@ async fn run_backfill(
                         NxtRosterVerdict::NotListed { .. }
                     )
                 {
-                    progress.done += usize::from(in_scope(&key));
+                    progress.done += usize::from(backfill_key_in_scope(&key, &legs));
                     progress.completed.insert(key);
                     pending_nxt_skips += 1;
                     if pending_nxt_skips == NXT_SKIP_FLUSH_BATCH {
@@ -1915,7 +1903,7 @@ async fn run_backfill(
                         progress.errors += 1;
                     }
                 }
-                progress.done = scoped_done(&progress.completed);
+                progress.done = scoped_done_count(&progress.completed, &legs);
                 save_progress(&state.data_root, &progress);
                 tokio::select! {
                     _ = collection_gate::wait_for_shutdown(&state.data_root) => break 'collect,
@@ -8520,12 +8508,15 @@ mod tests {
         completed.insert("krx:000660:D".into());
         completed.insert("krx:000660:W".into());
         completed.insert("unified:000660:1m".into());
-        assert_eq!(scoped_done_count(&completed, &venues, &periods), 2);
+        let legs: HashSet<String> = venues.iter()
+            .flat_map(|venue| periods.iter().map(move |period| format!("{venue}:000660:{period}")))
+            .collect();
+        assert_eq!(scoped_done_count(&completed, &legs), 2);
         // 형식이 깨진 키는 범위 밖이다.
         completed.insert("garbage-key".into());
-        assert_eq!(scoped_done_count(&completed, &venues, &periods), 2);
+        assert_eq!(scoped_done_count(&completed, &legs), 2);
         let total = 4_368 * periods.len() * venues.len();
-        assert!(scoped_done_count(&completed, &venues, &periods) <= total);
+        assert!(scoped_done_count(&completed, &legs) <= total);
     }
 
     /* ── A1: NXT 로스터 게이트 ─────────────────────────────────────────── */
