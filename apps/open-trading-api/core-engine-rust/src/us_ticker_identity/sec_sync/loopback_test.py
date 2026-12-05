@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -255,7 +255,7 @@ def interrupted_reservation(s):
     s.no_get()
     assert json.loads(s.state.read_bytes()) == reserved
     expires = datetime.fromisoformat(reserved["inflight_until_utc"])
-    time.sleep(max((expires - datetime.now(timezone.utc)).total_seconds(), 0))
+    time.sleep(max((expires - datetime.now(UTC)).total_seconds(), 0))
     s.finish(s.start(wts=True), "wts http_ok")
     s.get("/wts")
     s.assert_completion(None, 200, 0, 0, "http_ok")
@@ -265,7 +265,7 @@ def interrupted_reservation(s):
 def recovery_probe_required_blocks_rust(s):
     # A real ticker-map 403 left this WTS anchor 25h ago: the 24h cooldown has
     # elapsed, so only the recovery requirement can stop the send.
-    sent = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+    sent = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
     (s.diagnostics / "sec-outbound-state.json").write_text(json.dumps({
         "record_type": "sec_outbound_anchor",
         "eligible_for_cooldown": True,

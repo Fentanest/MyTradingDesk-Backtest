@@ -7,8 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-import yaml
 import pytest
+import yaml
 from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator
 from kis_backtest.file.loader import StrategyFileLoader
 from kis_backtest.models.market_data import Bar
