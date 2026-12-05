@@ -439,6 +439,9 @@ fn retire_record(root: &str, r: &mut Record, service: Option<&crate::candle_inge
         let retirement =
             crate::candle_store::period_reset::retire(root, &r.id, &r.coordinates, service)
                 .and_then(|()| {
+                    if targets::path(root, m).try_exists()? {
+                        targets::clear_minute_overrides_locked(root, m, &r.symbol)?;
+                    }
                     r.state = "deleted".into();
                     save(root, r)
                 });
@@ -1220,6 +1223,27 @@ mod tests {
         assert!(!retired_symbols(root, &after).unwrap().contains("AAPL"));
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn b26_retirement_only_clears_the_deleted_symbols_override() {
+        let dir = crate::test_temp::TestTempDir::new("b26-trash");
+        let root = dir.as_str();
+        let _owner = crate::series_ledger_store::test_owner(root);
+        let market = Market::Us;
+        targets::test_admit(root, &[], &["AAPL", "MSFT"]);
+        let path = targets::path(root, market);
+        let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        policy["symbol_minute_overrides"] = json!({"AAPL":false,"MSFT":false});
+        std::fs::write(&path, serde_json::to_vec(&policy).unwrap()).unwrap();
+        assert!(trash(root, market, &["AAPL".into()]).is_err());
+        assert_eq!(targets::load(root, market).unwrap().symbol_minute_overrides.len(), 2);
+        let csv = dir.join("candle-store/us/D/AAPL.csv");
+        std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
+        std::fs::write(csv, "1788739200,1,2,1,2,3\n").unwrap();
+        assert_eq!(trash(root, market, &["AAPL".into()]).unwrap()[0].state, "deleted");
+        let overrides = targets::load(root, market).unwrap().symbol_minute_overrides;
+        assert_eq!(overrides, std::collections::BTreeMap::from([("MSFT".into(), false)]));
+    }
+
     #[test]
     fn c4_f1_batch_reports_applied_failed_and_pending() {
         let root_dir = crate::test_temp::TestTempDir::new("c4-batch");
