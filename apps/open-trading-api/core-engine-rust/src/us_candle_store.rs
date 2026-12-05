@@ -182,7 +182,6 @@ use crate::backfill_util::{timed_fetch, FETCH_TIMEOUT_DEEP, FETCH_TIMEOUT_RANGED
 use crate::candle::Candle;
 use crate::ls_rest::{
     EndSignal, OverseasCandle, OverseasChartFetch, OverseasThrottleExhausted, OverseasWalkGuard,
-    LS_PACE_INTERVAL,
 };
 use crate::state::EngineState;
 use crate::us_session;
@@ -1454,7 +1453,7 @@ impl RunBudget {
 ///
 /// 산술(전부 코드에 있는 값이다):
 /// - HTTP 자체 상한 15초(`state.rs` reqwest `.timeout(15s)`)
-/// - 게이트 대기 [`LS_PACE_INTERVAL`] 1.1초 × 동시 크롤 수
+/// - 게이트 대기 `LS_PACE_INTERVAL` 1.1초 × 동시 크롤 수
 /// - throttle 재시도 최대 8회(`ls_rest::OVERSEAS_CHART_MAX_THROTTLE_RETRIES`)와
 ///   그 사이 백오프 sleep 0.5·1.0·…·3.5초 = 14초
 ///
@@ -1466,7 +1465,7 @@ pub(crate) const LEG_LAST_PAGE_WORST_CASE: std::time::Duration =
 ///
 /// # 왜 두 개인가 (이번 라운드의 blocker)
 /// 종전에는 바깥 타임아웃([`FETCH_TIMEOUT_RANGED`] 300초) 하나뿐이었고 그것이
-/// **walk 전체**를 감쌌다. 게이트가 계정 전역 1.1초 직렬([`LS_PACE_INTERVAL`])이라
+/// **walk 전체**를 감쌌다. 게이트가 계정 전역 1.1초 직렬(`LS_PACE_INTERVAL`)이라
 /// 300초 = 약 272페이지가 물리적 천장인데, 이번 라운드가 레그 페이지 상한을
 /// `min(5000, 남은 예산)` 으로 열어 그 천장을 넘길 수 있게 됐다. 넘기는 순간
 /// `timed_fetch` 가 future 를 **취소**하므로
@@ -1505,13 +1504,6 @@ pub(crate) fn backfill_leg_budget(period: &str) -> (std::time::Duration, std::ti
         FETCH_TIMEOUT_RANGED
     };
     (hard.saturating_sub(LEG_LAST_PAGE_WORST_CASE), hard)
-}
-
-/// 이 walk 상한 안에서 게이트가 **경합 없이** 허용하는 최대 페이지 수.
-/// [`backfill_leg_budget`] 이 레그 기대 비용보다 작아지지 않았는지 테스트가 이 값으로
-/// 검증한다(되돌리면 실패한다).
-pub(crate) fn pages_within(walk_deadline: std::time::Duration) -> u32 {
-    (walk_deadline.as_secs_f64() / LS_PACE_INTERVAL.as_secs_f64()).floor() as u32
 }
 
 /// 레그 하나가 실제로 게이트를 몇 번 지났는지 세는 계량기 + 벽시계 상한.
@@ -9163,6 +9155,12 @@ mod tests {
     // ---------------------------------------------------------------------
     // 이번 라운드의 회귀 방어선 — 되돌리면 여기서 실패한다
     // ---------------------------------------------------------------------
+
+    /// 이 walk 상한 안에서 게이트가 **경합 없이** 허용하는 최대 페이지 수.
+    fn pages_within(walk_deadline: std::time::Duration) -> u32 {
+        use crate::ls_rest::LS_PACE_INTERVAL;
+        (walk_deadline.as_secs_f64() / LS_PACE_INTERVAL.as_secs_f64()).floor() as u32
+    }
 
     /// **레그 타임아웃이 레그 기대 비용보다 작으면 안 된다.**
     ///

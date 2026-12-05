@@ -254,6 +254,7 @@ pub(crate) type MinuteWalkProgress = std::sync::Arc<std::sync::Mutex<Option<Minu
 /// ([`crate::us_candle_store`] 백필)가 있다. 값을 상수로 노출하지 않으면 그쪽이
 /// 1.1 을 다시 손으로 적게 되고, 한쪽만 바뀌는 순간 타임아웃이 레그 비용보다
 /// 작아진다 — 그 조합이 정확히 "매 런 타임아웃 + 0행 + 0진전" 사고다.
+#[cfg(test)]
 pub const LS_PACE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1100);
 
 
