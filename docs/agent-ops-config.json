@@ -108,7 +108,7 @@
   ],
   "dispatch_surface": {
     "default": "Paseo agent (docs/agent-dispatch-runbook.md §0)",
-    "fallback": "codex companion direct (scripts/codex_direct.py), agy -p"
+    "fallback": "runbook §2 CLI: opencode run (DeepSeek/Hy4 Flash #high), claude -p (Claude), agy -p (Gemini); codex companion/codex_direct.py removed 2026-12-05 (Codex cancelled)"
   },
   "review_assignment": {
     "plan": "gpt-6.2-astra",

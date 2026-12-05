@@ -1,10 +1,10 @@
 # 에이전트 호출·복구 런북
 
-2026-09-22 정리. 정책은 PROJECT_RULES.md 가 정본이다. 에이전트 이름 → Paseo 실행값(provider/model·모드)은 §0 표가 정본이고, `docs/agent-ops-config.json` 은 보조 실행기(`agent_ops.py`·`codex_direct.py`·`gemini_research.py`)가 읽는 모델 설정이다 — 두 곳의 같은 모델 값은 일치시킨다. 첫 호출·설치 버전/환경 변경·복구 때 읽고 확인한 같은 계약은 재사용한다. 아래 명령은 사용자 Linux 호스트에서 실행한다. 문서·파일 생성은 호스트에서의 성공 증명이 아니다.
+2026-09-22 정리. 정책은 PROJECT_RULES.md 가 정본이다. 에이전트 이름 → Paseo 실행값(provider/model·모드)은 §0 표가 정본이고, `docs/agent-ops-config.json` 은 보조 실행기(`agent_ops.py`·`gemini_research.py`; `codex_direct.py` 는 2026-12-05 Codex 해지로 사용 불가)가 읽는 모델 설정이다 — 두 곳의 같은 모델 값은 일치시킨다. 첫 호출·설치 버전/환경 변경·복구 때 읽고 확인한 같은 계약은 재사용한다. 아래 명령은 사용자 Linux 호스트에서 실행한다. 문서·파일 생성은 호스트에서의 성공 증명이 아니다.
 
 ## 0. 기본 실행 표면 — Paseo (2026-11-09 사용자 지시로 herdr 에서 전환)
 
-사용자가 Paseo 앱에서 직접 지켜볼 수 있도록 **외부 에이전트는 모두 Paseo 에이전트(총괄의 하위 에이전트)로 띄운다.** 대상은 Neon(antigravity — 부총괄·화면 전용·운영 전용·대리 총괄), Codex(Sol·Astra·Terra), Claude 작업자(Sonnet 구현, Opus 검수·디자인·대신 맡는 일, Fable 자문), Gemini 조사(antigravity — Hydrogen·Flash)이고, Muse(OpenCode)는 사용자가 요구할 때만이다. 2026-11-28 사용자 결정으로 구현·수리는 **총괄 → 부총괄 Neon → 구현자** 순서로 맡긴다(`PROJECT_RULES.md` 「에이전트 배정·검수」). 총괄과 Neon 은 Paseo 가 주입한 MCP 도구(`create_agent`·`send_agent_prompt` 등)로 발주한다. Neon(antigravity)도 이 도구로 하위 작업자를 띄울 수 있다(2026-11-27 safetyreport 실측). 헤드리스 companion `--background`·`codex exec`·`agy -p`·`nohup`, 총괄 세션의 Claude `Agent` 서브에이전트로 다른 모델 몫을 대신 돌리는 방식은 기본 경로가 아니다. Paseo 를 쓸 수 없을 때(Paseo MCP 도구 없음, daemon 장애)만 §2 companion 직접 호출(`scripts/codex_direct.py`)·§3 `agy -p` 대체 경로를 쓰고 그 이유를 기록한다. **Muse 는 사용자가 호출을 요구하기 전에는 부르지 않는다**(2026-11-09 사용자 지시).
+사용자가 Paseo 앱에서 직접 지켜볼 수 있도록 **외부 에이전트는 모두 Paseo 에이전트(총괄의 하위 에이전트)로 띄운다.** 대상은 Neon(antigravity — 부총괄·화면 전용·운영 전용·대리 총괄), Codex(Sol·Astra·Terra), Claude 작업자(Sonnet 구현, Opus 검수·디자인·대신 맡는 일, Fable 자문), Gemini 조사(antigravity — Hydrogen·Flash)이고, Muse(OpenCode)는 사용자가 요구할 때만이다. 2026-11-28 사용자 결정으로 구현·수리는 **총괄 → 부총괄 Neon → 구현자** 순서로 맡긴다(`PROJECT_RULES.md` 「에이전트 배정·검수」). 총괄과 Neon 은 Paseo 가 주입한 MCP 도구(`create_agent`·`send_agent_prompt` 등)로 발주한다. Neon(antigravity)도 이 도구로 하위 작업자를 띄울 수 있다(2026-11-27 safetyreport 실측). 헤드리스 companion `--background`·`codex exec`·`agy -p`·`nohup`, 총괄 세션의 Claude `Agent` 서브에이전트로 다른 모델 몫을 대신 돌리는 방식은 기본 경로가 아니다. Paseo 를 쓸 수 없을 때(Paseo MCP 도구 없음, daemon 장애)만 §2 CLI 대비 경로(`opencode run`·`claude -p`)·§3 `agy -p` 를 쓰고 그 이유를 기록한다(Codex companion·`codex_direct.py` 는 2026-12-05 Codex 해지로 폐지). **Muse 는 사용자가 호출을 요구하기 전에는 부르지 않는다**(2026-11-09 사용자 지시).
 
 **권한 — 사용자 명시 승인(2026-10-26 「권한 차단당하지 말고」, 2026-10-28 「권한 빡빡할 필요 없다」).** 권한 질문·샌드박스 때문에 작업자가 멈추거나 빈 결과로 끝나지 않도록 아래 모드로 시작한다. 모델은 항상 명시한다.
 
@@ -21,6 +21,7 @@
 | Flash | `antigravity/gemini-3.8-flash-high` | `full-access` | — | Hydrogen 한도 초과 때의 조사 |
 | Terra | `antigravity/gemini-4-hydrogen-high` | `full-access` | — | Hydrogen·Flash 모두 한도 초과 시 조사 대체 |
 | Fable | `claude/claude-fable-5-2` | `auto` | (기본) | 총괄 1순위(사용자가 직접 띄운다). 총괄이 부를 때는 조언만 |
+| 결정 기록 | `hermes/anthropic:claude-haiku-5-5` | `accept_edits` | `high` | 결정 기록 세션(`hermes-haiku-decisions · mytradingdesk 결정사항`, 사이드바 작업 공간 「mytradingdesk 결정사항 (Hermes Haiku 5.5)」, 홈 폴더 isolation=local). `decisions.md` 단독 편집·사용자 질문·D번호 기록·`[결정 D번호]` 총괄 통보·지난 결정 조회 응답(PROJECT_RULES 「결정 기록」, 2026-12-05) |
 | Muse | `opencode/opencode-go/hy4-flash` | `build` | `high` | **사용자가 호출을 요구하기 전에는 부르지 않는다.** 요구받으면 그 일만 맡기고 기본 배정을 대신하지 않음 |
 
 2026-11-28 사용자 결정으로 Sol·Astra 는 6.2, Fable 은 5-2 로 맞췄다(11-21 6.2 결정이 같은 날 Hermes 전환 되돌리기 때 함께 풀렸던 것을 바로잡음).
@@ -29,9 +30,9 @@
 
 **사고 수준(2026-12-05 사용자 결정):** OpenCode 로 띄우는 DeepSeek V4.1 Flash(Sol)·Hy4 Flash(Muse)는 모두 `settings.thinkingOptionId`=`high` 로 호출한다(선택지: DeepSeek `low`·`high`·`max`, Hy4 Flash `none`·`high`). 생략·기본값으로 띄우지 않는다.
 
-**속도(2026-12-04 사용자 결정):** Codex 는 모두 `settings.features.service_tier`=`ultrafast`(Sol·Terra 등), **Astra 만 `priority`(Fast)** 로 띄운다. 이미 떠 있는 Codex 세션도 `update_agent` 로 같은 값을 적용하고, 실행 중이면 멈췄다가 다시 시작해 적용한다. (12/02 「울트라패스트 해제」를 대체.)
+**속도(2026-12-04 사용자 결정 — 2026-12-05 Codex 해지로 현재 적용 대상 없음):** Codex 는 모두 `settings.features.service_tier`=`ultrafast`(Sol·Terra 등), **Astra 만 `priority`(Fast)** 로 띄운다. 이미 떠 있는 Codex 세션도 `update_agent` 로 같은 값을 적용하고, 실행 중이면 멈췄다가 다시 시작해 적용한다. (12/02 「울트라패스트 해제」를 대체.)
 
-- 모드 대응: Codex `full-access` 는 기존 `--dangerously-bypass-approvals-and-sandbox`, Claude `bypassPermissions` 는 `--dangerously-skip-permissions`, antigravity `full-access` 는 agy `--dangerously-skip-permissions` 와 같은 취지다.
+- 모드 대응(§2 CLI 대비 경로): OpenCode `build`+auto_accept 는 `opencode run --auto`, Claude `bypassPermissions` 는 `--dangerously-skip-permissions`, antigravity `full-access` 는 agy `--dangerously-skip-permissions` 와 같은 취지다.
 - 에이전트 제목은 `<에이전트>-<작업>`(예: `neon-<작업>`, `neon-screen`, `neon-ops`, `neon-deputy`, `sol-<작업>`, `sonnet-<작업>`, `opus-review-<작업>`, `hydrogen-<작업>`, `astra-plan-<작업>`)으로 단다.
 - 총괄 자신은 사용자가 Paseo 앱에서 Fable(없으면 실제 확인한 Opus)로 띄운다. Claude 총괄이 없으면 대리(임시) 총괄은 표의 Neon 값으로 묶음 Neon과 다른 세션(`neon-deputy`)으로 띄우고, 첫 지시에 대리 총괄 역할과 `.team/HANDOFF.md` 경로를 적는다(2026-11-28 사용자 결정, Astra에서 변경). Claude 총괄이 돌아오면 `HANDOFF.md`로 인계받는다.
 
@@ -49,10 +50,10 @@
 3. 대기·완료: `notifyOnFinish` 알림(완료·오류·권한 요청)을 받는다. 짧은 폴링 대신 알림을 기다리고, 필요할 때 `get_agent_status`·`get_agent_activity` 로 상태와 마지막 응답을 본다. 셸에서는 `paseo wait <agentId>`·`paseo logs <agentId>` 를 쓸 수 있다.
 4. 후속: 같은 작업의 후속은 같은 agentId 로 `send_agent_prompt` 해 세션을 잇는다. 다른 작업·다른 worktree 는 새 에이전트.
 
-- 기동 확인: Codex 는 `~/.codex/sessions/<날짜>/` rollout 의 turn_context 로 model·cwd·sandbox 를 확인해 기록한다. Claude·antigravity·OpenCode 는 `get_agent_status` 의 provider·model·cwd 로 확인한다.
+- 기동 확인: Claude·antigravity·OpenCode·Hermes 는 `get_agent_status` 의 provider·model·cwd 로 확인한다.
 - 대기 판정: idle·완료 알림은 입력 대기일 뿐이다. 결과 파일·diff·검사 출력으로 완료를 판정한다. 응답이 늦다고 같은 프롬프트를 바로 다시 보내지 말고 `get_agent_status`/`get_agent_activity` 부터 본다.
 - 질문·멈춤 감시: 권한 요청 알림이 오거나 상태가 입력 대기·질문에서 멈추면 `list_pending_permissions` 로 내용을 읽고, 작업서 범위 안이면 `respond_to_permission` 또는 `send_agent_prompt` 로 답하고, 밖이면 사용자에게 묻는다. 결과를 기다리는 동안 작업자의 질문·권한 대기를 방치하지 않는다.
-- 검수: 검수는 묶음 Neon 이 고정 후보에서 직접 한다. Neon 이 직접 고친 것만 Opus 검수 에이전트(`opus-review-<작업>`)에 고정 후보·검수 worktree(별도 작업 공간)·결과 경로를 지정해 한 번 발주하고 결과 파일을 회수한다. Paseo를 쓸 수 없을 때의 companion 발주·결과 회수는 §4를 따른다.
+- 검수: 검수는 묶음 Neon 이 고정 후보에서 직접 한다. Neon 이 직접 고친 것만 Opus 검수 에이전트(`opus-review-<작업>`)에 고정 후보·검수 worktree(별도 작업 공간)·결과 경로를 지정해 한 번 발주하고 결과 파일을 회수한다. Paseo를 쓸 수 없을 때의 검수 발주는 §2 CLI 대비 경로(`claude -p` Opus)를 쓴다.
 - 정리: 결과를 회수해 보고한 뒤 **자기가 만든 에이전트만** 곧바로 `archive_agent` 로 정리한다(2026-11-09 사용자 지시). 이어서 그 일에 쓴 작업 공간을 `archive_workspace` 로 정리해 사이드바에서 뺀다(2026-11-28). 응답의 `archivedAgentIds` 가 정리한 에이전트뿐인지, `removedDirectory` 가 `false` 인지 본다. 작업 공간 정리는 폴더를 지우지 않으므로 worktree 는 합쳐졌고 남길 파일이 없음을 확인한 뒤 `git worktree remove` 로 따로 지운다. 아직 쓰는 에이전트가 있는 작업 공간·여러 세션이 함께 쓰는 홈 폴더 작업 공간·남이 만든 작업 공간은 정리하지 않는다. 결과 회수 전 같은 작업의 후속 프롬프트는 같은 에이전트로 보낸다. 다른 에이전트·Paseo daemon 은 건드리지 않는다.
 - 검사 실행 주의: `validate-all`처럼 rustc 를 크게 돌리는 검사는 좁은 터미널에서 진단 출력 ICE 가 관측됐다 — 터미널에 붙이지 않은 배경 실행(`setsid … </dev/null`)과 `COLUMNS=200 CARGO_TERM_WIDTH=200`로 돌린다.
 
@@ -108,41 +109,22 @@ worktree를 사용할 때 실제 호스트의 trusted 프로젝트 설정, linke
 
 필요한 의존성 준비는 지정 준비 담당이 실제 lock·설치 상태를 확인한 후 수행한다. 매 호출 무조건 재설치하지 않으며, 병렬 작업이 변경 가능한 node_modules·fixture를 공유하지 않는다. 준비 미완료를 테스트 통과로 바꾸지 않는다.
 
-## 2. Codex — 공식 플러그인 companion 직접 호출(Paseo 대체 경로)
+## 2. Paseo 를 쓸 수 없을 때의 대비 경로 (2026-12-05 갱신 — Codex 해지)
 
-기존 **공식 Claude용 Codex 플러그인**을 유지한다. `Agent(codex:codex-rescue)`를 거치는 LLM 포워더 대신 그 플러그인의 `scripts/codex-companion.mjs`를 직접 부른다. 별도 Codex API·`nohup codex exec`·다른 하네스로 바꾸지 않는다.
+2026-12-05 사용자가 Codex 를 해지했다. Codex 플러그인 companion(`codex-companion.mjs`)·`scripts/codex_direct.py`·`codex exec`·`Agent(codex:codex-rescue)` 경로는 **쓰지 않는다**(`scripts/agent_ops.py` 의 `dispatch-review`·`check --dispatch` 도 companion 을 부르므로 같은 이유로 쓸 수 없다 — 기록·판정 기능만 쓴다). Paseo MCP 도구가 없거나 daemon 장애일 때만 아래 CLI 를 그 작업의 worktree 에서 **전경으로** 실행하고, 쓴 이유를 `.team/ledger.md` 에 적는다. 역할·모델·사고 수준은 §0 표와 같게 맞춘다.
 
-호출 전에 실제 설치 디렉터리의 `agents/codex-rescue.md`와 companion 옵션을 확인한다. 이 문서는 옵션 의미의 참고이며 ‘모델 미지정 기본값’·포워더 호출·검토 시 무조건 쓰기 제거 같은 일반 동작을 이번 명시적 정책보다 우선하지 않는다. 정확한 역할 모델·worktree·실행 유형·fresh/resume 선택·프롬프트를 확정한다.
+| §0 자리 | 대비 명령(작업 worktree 에서 실행) |
+|---|---|
+| Sol(DeepSeek V4.1 Flash, 사고 수준 high) | `(cd "$WORKTREE" && opencode run -m opencode-go/deepseek-v4.1-flash#high --auto "작업서 <경로> 를 읽고 수행하라…")` |
+| Muse(Hy4 Flash, high — 사용자가 요구할 때만) | `(cd "$WORKTREE" && opencode run -m opencode-go/hy4-flash#high --auto "…")` |
+| Sonnet·Opus·Fable(Claude) | `(cd "$WORKTREE" && claude -p --model claude-opus-5-5 --dangerously-skip-permissions "…")` — Sonnet 은 `claude-sonnet-5-5`, Fable 은 `claude-fable-5-2` |
+| Neon·Astra·Hydrogen·Flash·Terra(Gemini) | §3 `agy -p`(`--model` 은 §0 값: `gemini-4-neon-high`·`gemini-4-hydrogen-high`·`gemini-3.8-flash-high`) |
+| 결정 기록 세션(Hermes Haiku 5.5) | 대비 경로 없음 — Paseo 가 돌아올 때까지 총괄이 `~/projects/mytradingdesk/.team/decisions.md` 에 적고, 복구 뒤 결정 기록 세션에 넘겨 D번호를 받는다 |
 
-권장 발주는 이 묶음에 포함된 `scripts/codex_direct.py`다. 설치 레지스트리 또는 현재 plugin root를 찾고 설치본의 지시/스크립트 해시를 기록한다. 여러 설치본이 있으면 실제 사용 중인 하나를 `--plugin-root`로 명시하며 버전 번호를 추정해 선택하지 않는다.
-
-```bash
-python3 scripts/codex_direct.py --repo "$WORKTREE" doctor
-python3 scripts/codex_direct.py --repo "$WORKTREE" dispatch --request "$REQUEST_JSON"
-python3 scripts/codex_direct.py --repo "$WORKTREE" status "$JOB"
-python3 scripts/codex_direct.py --repo "$WORKTREE" result "$JOB"
-python3 scripts/codex_direct.py --repo "$WORKTREE" cancel "$JOB"
-```
-
-직접 호출의 실제 형태(값은 확인된 경로를 사용):
-
-```bash
-(cd "$WORKTREE" && node "$PLUGIN_ROOT/scripts/codex-companion.mjs" task \
-  --cwd "$WORKTREE" --background --fresh --model "$MODEL" \
-  --prompt-file "$PROMPT_FILE" --write --json < /dev/null)
-```
-
-순수 읽기 조사에는 `--write`를 빼고, 격리 재현 검수·구현에는 넣는다. `--prompt-file`은 설치본 지원을 확인한 뒤 사용한다. 미지원 버전은 파일 본문을 **단일 argv**로 전달하는 방식으로 해당 호출부만 조정한다. 셸 문자열 재평가·`eval`로 프롬프트를 전달하지 않는다. 백틱·`$()`·따옴표 자체를 내용에서 삭제할 필요는 없고 데이터가 셸 코드로 해석되지 않게 한다.
-
-새 잡은 `--fresh`를 명시한다. 정상 후속을 재개할 경우에는 같은 작업·모델·worktree의 실제 이전 thread ID와 최신 지시서·diff·완료 범위를 확인한 후 설치본의 `--resume-last` 조건에 맞춰 직접 호출한다. 다른 작업이 가장 최근 스레드라면 재개하지 않는다. 제공된 자동 발주기는 오연결 방지를 위해 신규 잡만 발주한다. 실행 중인 잡을 두고 별도 새 잡을 만들지 않는다.
-
-### 발주 직후 모델·디렉터리·권한 확인
-
-검사 기준은 MyTradingDesk의 구체적인 방식으로 통일한다. 잡의 `request.model`·`workspaceRoot`·`write`와 실제 Codex rollout의 **`turn_context.model`·cwd·sandbox_policy**를 대조한다. 잡의 Claude `sessionId`와 Codex `threadId`를 혼동하지 않는다. `MODEL_MISMATCH`, `CWD_MISMATCH`, `WRITE_MISMATCH`, 실제 세션 확인 불가는 해당 잡 취소·보류 사유다. 다른 모델의 결과를 기다렸다가 뒤늦게 발견하지 않는다.
-
-제공 실행기는 설치 플러그인의 `lib/state.mjs`에서 실제 jobs 경로를 얻고 지정 thread만 확인한다. 기존 `~/.claude/scripts/mtd-codex-model-check.sh`가 있으면 추가 확인용으로 사용할 수 있으나 그 파일 존재를 필수 전제로 삼지 않는다. 주 저장소 경로를 정답으로 고정했던 검사는 worktree 경로를 기대값으로 바꾼 뒤에만 사용한다. 글로벌 경로·기본 모델·쓰기 기본값을 추정하지 않는다.
-
-발주 예약은 실제 호출 전 저장하고 잡 ID·실제 실행값은 직후 보존한다. 응답을 잃어 발주 여부가 불명확한 경우 자동 재시도하지 않는다. 같은 worktree의 살아 있는 잡과 미확정 예약을 먼저 확인한다. 원인이 확인된 실패도 취소·종료·diff 보존 뒤에만 재발주한다.
+- 기동 확인: 실행한 명령줄(모델 문자열 포함)·PID·worktree·시작 시각을 장부에 남긴다. 결과는 지정 결과 파일·diff·검사 로그로 판정한다(출력 문장만으로 완료 판정 금지).
+- 종료: 자기가 띄운 PID 만 종료한다(`pkill`·`killall` 금지). 임시 산출물은 쓰고 나면 지운다.
+- 권한: 위 플래그(`--auto`, `--dangerously-skip-permissions`)는 §0 의 Paseo 모드(OpenCode `build`+auto_accept, Claude `bypassPermissions`)와 같은 취지의 사용자 승인 범위다. 금지 사항은 §0 그대로다.
+- Codex 를 다시 쓰게 되면 사용자 결정으로 이 절을 갱신한다(이전 companion 절차는 git 이력 2026-12-05 이전 판).
 
 ## 3. Gemini 조사 — Hydrogen 우선·한도 초과 시 Flash, 셸 허용, 결과 회수(Paseo 대체 경로는 `agy -p`)
 
@@ -180,7 +162,7 @@ agy --add-dir "$WORKTREE" --model gemini-4-hydrogen-high \
 
 정식 검수자가 전체 요구사항·소스·검사 증거를 직접 대조한다. 도구 입력·예외 처리는 `docs/agent-ops-guide.md`를 따른다.
 
-`check`는 로컬 원문·검사 증거를 기록하고 누적·보충·검수 필요 상태를 반환한다. `boundary`는 영역 전환 또는 최종 단계에서 묶음을 닫는다. 결과는 지시한 Neon이 검수하고 Neon 직접 수정분은 별도 Paseo Opus가 검수한다. Paseo 사용 불가 시 `dispatch-review`와 `check --dispatch --review-worktree ...`는 같은 선택기를 쓴다. `--review-kind result`(기본)는 `NEON_REVIEW_BY_ORCHESTRATOR`로 중단해 총괄에게 검수를 넘기고, Neon 직접 수정분은 `PASEO_OPUS_REVIEWER_REQUIRED`로 중단한다. 구현자의 같은 지적이 수정 5회 뒤에도 남아 있으면 `FIVE_FIX_RULE_NEON_DIRECT_FIX`로 중단해 Neon 직접 수정·별도 Opus 검수로 넘긴다. 세 경로 모두 발주 예약과 companion 호출 전에 멈춘다. `--same-blocker-fixes`는 동일 지적의 미해결 수정 회차다(기본 0, 기준 `review_assignment.neon_direct_fix_after_same_blocker_fixes` = 5). `--review-kind plan`은 Astra에 계획 검토를 발주한다. Neon 직접 수정·Opus 검수 뒤에도 미해결이면 총괄이 `--review-kind design`을 명시해 Astra(`review_assignment.design_review` = `gpt-6.2-astra`)에 원인·설계 검토를 발주한다. 직접 요청 JSON의 `review_kind`·`same_blocker_fixes`·`implemented_by`에도 같은 규칙을 적용한다. `finish-review`로 발주된 검토 결과를 회수한다.
+`check`는 로컬 원문·검사 증거를 기록하고 누적·보충·검수 필요 상태를 반환한다. `boundary`는 영역 전환 또는 최종 단계에서 묶음을 닫는다. 결과는 지시한 Neon이 검수하고 Neon 직접 수정분은 별도 Paseo Opus가 검수한다. `dispatch-review`와 `check --dispatch --review-worktree ...`의 실제 발주는 Codex companion 을 부르므로 2026-12-05 Codex 해지 뒤에는 쓸 수 없다 — 아래 선택기 판정만 참고하고 발주는 Paseo(불가 시 §2 CLI)로 한다. 두 명령은 같은 선택기를 쓴다. `--review-kind result`(기본)는 `NEON_REVIEW_BY_ORCHESTRATOR`로 중단해 총괄에게 검수를 넘기고, Neon 직접 수정분은 `PASEO_OPUS_REVIEWER_REQUIRED`로 중단한다. 구현자의 같은 지적이 수정 5회 뒤에도 남아 있으면 `FIVE_FIX_RULE_NEON_DIRECT_FIX`로 중단해 Neon 직접 수정·별도 Opus 검수로 넘긴다. 세 경로 모두 발주 예약과 companion 호출 전에 멈춘다. `--same-blocker-fixes`는 동일 지적의 미해결 수정 회차다(기본 0, 기준 `review_assignment.neon_direct_fix_after_same_blocker_fixes` = 5). `--review-kind plan`은 Astra에 계획 검토를 발주한다. Neon 직접 수정·Opus 검수 뒤에도 미해결이면 총괄이 `--review-kind design`을 명시해 Astra(`review_assignment.design_review` = `gpt-6.2-astra`)에 원인·설계 검토를 발주한다. 직접 요청 JSON의 `review_kind`·`same_blocker_fixes`·`implemented_by`에도 같은 규칙을 적용한다. `finish-review`로 발주된 검토 결과를 회수한다.
 
 이 코드 설치는 전역 Stop hook·MCP·새 daemon을 설치하지 않는다. 구현 종료/영역 전환 단계가 해당 명령을 실제 호출해야 작동한다. 기존 플러그인의 자동 review gate가 켜져 있으면 건별 중복 검수가 발생할 수 있으므로 현재 설정을 확인해 이번 묶음 정책과 충돌하는지 기록한다. 관련 설정을 조용히 바꾸거나 CI 필수 검사와 혼동하지 않는다.
 
