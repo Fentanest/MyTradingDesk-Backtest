@@ -489,9 +489,12 @@ impl CandleIngestionService {
         crate::provider_bad_rows::recheck::require_minute_policy_locked(&self.data_root, market, observation)?;
         anyhow::ensure!(job.reservations.len()<2,"badrow_physical_cap");
         if job.automatic {
-            let date=now.date_naive();
-            let calls=ledger.badrow_jobs.values().filter(|j|j.automatic).flat_map(|j|j.reservations.iter())
-                .filter(|at|chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at|at.with_timezone(&Utc).date_naive()==date)).count();
+            let day=crate::provider_bad_rows::recheck::market_trading_date(market,now);
+            let calls=ledger.badrow_jobs.values()
+                .filter(|j|j.automatic && crate::collection_targets::Market::parse(&j.item.observation.market)==Some(market))
+                .flat_map(|j|j.reservations.iter())
+                .filter(|at|chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at|
+                    crate::provider_bad_rows::recheck::market_trading_date(market,at.with_timezone(&Utc))==day)).count();
             anyhow::ensure!(calls<20,"badrow_daily_cap");
         }
         ledger.badrow_jobs.get_mut(id).unwrap().reservations.push(now.to_rfc3339());
@@ -4205,7 +4208,7 @@ fn spawn_worker_for_requests_with_clock(
                             false,
                         );
                     }
-                    if let Err(error)=crate::provider_bad_rows::recheck::finished(&state,&request,Some(&outcome),None) {
+                    if let Err(error)=crate::provider_bad_rows::recheck::finished(&state,&request,Some(&outcome),None,Utc::now()) {
                         tracing::warn!(error_class=%error,"badrow completion metadata pending");
                     }
                 }
@@ -4228,7 +4231,7 @@ fn spawn_worker_for_requests_with_clock(
                         &request.request_id,
                         &error,
                     );
-                    if let Err(finish_error)=crate::provider_bad_rows::recheck::finished(&state,&request,None,Some(&error.to_string())) {
+                    if let Err(finish_error)=crate::provider_bad_rows::recheck::finished(&state,&request,None,Some(&error.to_string()),Utc::now()) {
                         tracing::warn!(error_class=%finish_error,"badrow failure metadata pending");
                     }
                 }
@@ -8604,7 +8607,7 @@ mod tests {
         let _owner = crate::series_ledger_store::test_owner(&root);
         let root_str = root.to_str().unwrap();
         br::tests::initialize(root_str);
-        let now = Utc::now();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-04T03:00:00Z").unwrap().with_timezone(&Utc);
         let mut doc = br::load(root_str).unwrap();
         let symbols = doc.items.values().map(|i|i.observation.symbol.clone()).collect::<Vec<_>>();
         let symbols = symbols.iter().map(String::as_str).collect::<Vec<_>>();
@@ -8626,7 +8629,7 @@ mod tests {
         assert_eq!(replay["items"][0]["request_id"],first.request_id);
         assert!(replay.get("request_ids").is_none());
         state.candle_ingestion.fail(&first.request_id,"gate","window_closed","window closed",false).unwrap();
-        br::recheck::finished(&state,&first,None,Some("window_closed")).unwrap();
+        br::recheck::finished(&state,&first,None,Some("window_closed"),now).unwrap();
         let later = now + chrono::Duration::minutes(2);
         let deferred = br::load(root_str).unwrap().items[&expected[0]].clone();
         assert!(chrono::DateTime::parse_from_rfc3339(deferred.refetch.as_ref().unwrap().next_retry_at.as_ref().unwrap()).unwrap() <= later);
@@ -8635,6 +8638,114 @@ mod tests {
         assert_eq!(jobs.len(),2,"a due same-day deferral must not hide the next item");
         assert!(jobs.values().any(|j|j.item.id==expected[1] && !j.finished));
         assert!(jobs.values().all(|j|j.reservations.is_empty()),"registration never sends a broker request");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn b49_kr_presend_deferral_keeps_trading_day_across_kst_0900() {
+        use crate::provider_bad_rows as br;
+        let (root, service) = service("b49-kr-0900");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let root_str = root.to_str().unwrap();
+        br::tests::initialize(root_str);
+        // KST 08:59 and 09:01 on the same KST date: 23:59Z Dec 3 / 00:01Z Dec 4.
+        // UTC midnight falls at KST 09:00, so a UTC "day" would renew the ID here.
+        let before = chrono::DateTime::parse_from_rfc3339("2026-12-03T23:59:00Z").unwrap().with_timezone(&Utc);
+        let after = chrono::DateTime::parse_from_rfc3339("2026-12-04T00:01:00Z").unwrap().with_timezone(&Utc);
+        let mut doc = br::load(root_str).unwrap();
+        let symbols = doc.items.values().map(|i|i.observation.symbol.clone()).collect::<Vec<_>>();
+        let symbols = symbols.iter().map(String::as_str).collect::<Vec<_>>();
+        crate::collection_targets::test_admit(&root, &symbols, &[]);
+        for item in doc.items.values_mut() { item.next_check_at=Some((before-chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs,true)); }
+        let expected = doc.items.keys().take(2).cloned().collect::<Vec<_>>();
+        std::fs::write(br::path(root_str),serde_json::to_vec(&doc).unwrap()).unwrap();
+        let state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"));
+        br::recheck::tick_once(&state, before).unwrap();
+        let first = state.candle_ingestion.snapshot().remove(0);
+        assert_eq!(state.candle_ingestion.badrow_jobs()[&first.request_id].item.id, expected[0]);
+        state.candle_ingestion.fail(&first.request_id,"gate","window_closed","window closed",false).unwrap();
+        br::recheck::finished(&state,&first,None,Some("window_closed"),before).unwrap();
+        br::recheck::tick_once(&state, after).unwrap();
+        let jobs = state.candle_ingestion.badrow_jobs();
+        assert!(!jobs.values().any(|j|j.item.id==expected[0] && !j.finished),
+            "KST 09:00 is not the trading-day boundary; the same day must not renew the daily ID");
+        assert!(jobs.values().any(|j|j.item.id==expected[1] && !j.finished));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn b49_us_presend_deferral_follows_et_trading_day() {
+        use crate::provider_bad_rows as br;
+        let (root, service) = service("b49-us-et");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let root_str = root.to_str().unwrap();
+        br::tests::initialize(root_str);
+        crate::collection_targets::test_admit(&root,&[],&["AAPL"]);
+        // EST: ET 20:00 is the trading-day boundary. ET 18:59 and 19:01 on the
+        // same ET date share one trading day; 20:01 starts the next one.
+        let before = chrono::DateTime::parse_from_rfc3339("2026-12-03T23:59:00Z").unwrap().with_timezone(&Utc);
+        let after_same = chrono::DateTime::parse_from_rfc3339("2026-12-04T00:01:00Z").unwrap().with_timezone(&Utc);
+        let after_new = chrono::DateTime::parse_from_rfc3339("2026-12-04T01:01:00Z").unwrap().with_timezone(&Utc);
+        let raw=json!({"rsp_cd":"00000","g3204OutBlock1":[{"date":"20260902","open":140,"high":1,"low":130,"close":145,"volume":10}]}).to_string();
+        let checked=before-chrono::Duration::days(8);
+        let mut proof=ProviderProof{provider:"ls".into(),endpoint_tr:"g3204".into(),response_hash:crate::candle_csv::sha(raw.as_bytes()),raw_response:raw,response_at:checked.to_rfc3339(),http_status:200,..Default::default()};
+        let page=crate::provider_bad_rows::ingestion::classify(root_str,"b49-us-initial",&crate::provider_bad_rows::ingestion::Coordinate{market:"us",venue:"us",session:"regular",symbol:"AAPL",period:"D"},&mut proof,None,|ts|Ok(Some(ts)),checked,false).unwrap();
+        let id=page.labels[0].bad_item_id.clone().unwrap();
+        let mut doc=br::load(root_str).unwrap();
+        for item in doc.items.values_mut() {
+            let at = if item.id==id { before-chrono::Duration::days(1) } else { before+chrono::Duration::days(30) };
+            item.next_check_at=Some(at.to_rfc3339_opts(chrono::SecondsFormat::Secs,true));
+        }
+        std::fs::write(br::path(root_str),serde_json::to_vec(&doc).unwrap()).unwrap();
+        let state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"));
+        br::recheck::tick_once(&state, before).unwrap();
+        let first = state.candle_ingestion.snapshot().remove(0);
+        assert_eq!(state.candle_ingestion.badrow_jobs()[&first.request_id].item.id, id);
+        state.candle_ingestion.fail(&first.request_id,"gate","window_closed","window closed",false).unwrap();
+        br::recheck::finished(&state,&first,None,Some("window_closed"),before).unwrap();
+        br::recheck::tick_once(&state, after_same).unwrap();
+        assert_eq!(state.candle_ingestion.badrow_jobs().len(),1,
+            "ET 19:00 is not the trading-day boundary; the same ET day must not renew the daily ID");
+        br::recheck::tick_once(&state, after_new).unwrap();
+        let jobs = state.candle_ingestion.badrow_jobs();
+        assert!(jobs.values().any(|j|j.item.id==id && !j.finished),
+            "ET 20:00 starts a new trading day, so the next day may register again");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn b49_daily_cap_counts_per_market_and_trading_day() {
+        use crate::provider_bad_rows as br;
+        let (root, service) = service("b49-cap");
+        let root_str = root.to_str().unwrap();
+        br::tests::initialize(root_str);
+        let kr_day = chrono::DateTime::parse_from_rfc3339("2026-12-04T03:00:00Z").unwrap().with_timezone(&Utc); // 12:00 KST
+        let kr_next = kr_day + chrono::Duration::days(1);
+        let item = br::load(root_str).unwrap().items.into_values().next().unwrap();
+        let at = kr_day.to_rfc3339_opts(chrono::SecondsFormat::Secs,true);
+        let job = |id: &str, market: &str, reservations: Vec<String>| br::recheck::Job {
+            item: { let mut i = item.clone(); i.observation.market = market.into(); i },
+            automatic: true,
+            ledger_request_id: id.into(),
+            queued_at: at.clone(),
+            reservations,
+            finished: false,
+            pending: None,
+        };
+        {
+            let mut ledger = service.ledger.lock().unwrap();
+            ledger.badrow_jobs.insert("kr-target".into(), job("op-kr-target", "kr", vec![]));
+            ledger.badrow_jobs.insert("us-target".into(), job("op-us-target", "us", vec![]));
+            for n in 0..10 {
+                ledger.badrow_jobs.insert(format!("kr-filler-{n}"), job(&format!("op-kr-filler-{n}"), "kr", vec![at.clone(),at.clone()]));
+            }
+        }
+        let cap = service.reserve_badrow_call("kr-target", kr_day).unwrap_err().to_string();
+        assert!(cap.contains("badrow_daily_cap"), "{cap}");
+        // KR exhaustion must not close the separate US (LS) daily quota.
+        service.reserve_badrow_call("us-target", kr_day).unwrap();
+        // The next KST trading date is a fresh quota.
+        service.reserve_badrow_call("kr-target", kr_next).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -8720,7 +8831,7 @@ mod tests {
             state.candle_ingestion.reserve_badrow_call(&id,Utc::now()).unwrap();
             assert!(state.candle_ingestion.reserve_badrow_call(&id,Utc::now()).is_err());
             state.candle_ingestion.checkpoint(&id,replay.checkpoint.clone(),100,true).unwrap();
-            crate::provider_bad_rows::recheck::finished(&state,&request,Some(&replay),None).unwrap();
+            crate::provider_bad_rows::recheck::finished(&state,&request,Some(&replay),None,Utc::now()).unwrap();
             let item=crate::provider_bad_rows::load(root_str).unwrap().items[&item_id].clone();
             assert_eq!(item.refetch.as_ref().unwrap().state,crate::provider_bad_rows::RefetchState::Completed);
             assert_eq!(item.status,if corrected {crate::provider_bad_rows::Status::ResolvedByProvider} else {crate::provider_bad_rows::Status::DetectedUnhandled});
@@ -8768,7 +8879,7 @@ mod tests {
         for _ in 0..if found {1} else {2} {
             let request=state.candle_ingestion.dispatch_next().unwrap().unwrap();let outcome=ingest_one(&state,&request).await.unwrap();
             state.candle_ingestion.checkpoint(request_id,outcome.checkpoint.clone(),0,outcome.complete).unwrap();
-            crate::provider_bad_rows::recheck::finished(&state,&request,Some(&outcome),None).unwrap();
+            crate::provider_bad_rows::recheck::finished(&state,&request,Some(&outcome),None,Utc::now()).unwrap();
         }
         assert_eq!(calls.load(Ordering::SeqCst),if found {1} else {2});assert_eq!(state.candle_ingestion.badrow_jobs()[request_id].reservations.len(),if found {1} else {2});
         assert!(state.candle_ingestion.dispatch_next().unwrap().is_none());assert_eq!(root.join("candle-store/us/D/AAPL.csv").exists(),found);
@@ -8904,7 +9015,7 @@ mod tests {
                 };
                 assert_eq!(state.candle_ingestion.badrow_jobs()[id].reservations.len(), 1);
                 state.candle_ingestion.checkpoint(id, replayed.checkpoint.clone(), 100, true).unwrap();
-                br::recheck::finished(&state, &request, Some(&replayed), None).unwrap();
+                br::recheck::finished(&state, &request, Some(&replayed), None, Utc::now()).unwrap();
                 let snapshot = br::load(root_str).unwrap();
                 let result = snapshot.items[item_id].refetch.as_ref().unwrap().result.as_ref().unwrap();
                 assert_eq!(result.outcome, if absent_first && attempt == 0 {
