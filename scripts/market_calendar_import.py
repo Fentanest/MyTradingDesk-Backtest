@@ -277,7 +277,29 @@ def normalize_kr(venue, sessions, ignored=()):
         if start >= end or (previous is not None and start < previous):
             raise ValueError("overlapping or empty sessions")
         previous = end
-    return [tuple(w) for w in out]
+    # 새 세대 번들은 KRX 점심 휴장을 regular 2창으로 낸다. L7-D 와 같은 의미로
+    # 정규장 외곽 하나와 장중 휴장 구간으로 접는다. 원천 창 밖의 보정은 하지 않는다.
+    split_break = None
+    regular = [w for w in out if w[0] == "regular"]
+    if venue == "krx" and len(regular) > 1:
+        if len(regular) != 2:
+            raise ValueError("split regular sessions")
+        first, second = regular
+        if first[2] >= second[1]:
+            raise ValueError("split regular overlap")
+        merged = [w for w in out if w[0] != "regular"] + [["regular", first[1], second[2]]]
+        merged.sort(key=lambda w: (w[1], w[2]))
+        previous = None
+        for _, start, end in merged:
+            if start >= end or (previous is not None and start < previous):
+                raise ValueError("split regular envelope")
+            previous = end
+        out = merged
+        split_break = f"{clock(first[2])}/{clock(second[1])}"
+    codes = [w[0] for w in out]
+    if len(set(codes)) != len(codes):
+        raise ValueError("duplicate window code")
+    return [tuple(w) for w in out], split_break
 
 
 def as_windows(windows):
@@ -376,10 +398,15 @@ def convert_bundle(manifest, files, state, now, contracts):
                 entries.append(unverified("kr", venue, date, f"external_{row['status']}", proof=base["proof"]))
                 continue
             try:
-                windows = normalize_kr(venue, row["sessions"], contracts.ignored_source_sessions.get(venue, ()))
+                windows, split_break = normalize_kr(venue, row["sessions"], contracts.ignored_source_sessions.get(venue, ()))
                 if not windows:
                     raise ValueError("missing session windows")
-                if venue == "krx" and breaks:
+                if split_break is not None:
+                    # 메모와 2창이 함께 오면 어느 쪽이 정본인지 알 수 없으므로 그 날만 미확인.
+                    if breaks:
+                        raise ValueError("regular_break with split sessions")
+                    base["regular_break"] = split_break
+                elif venue == "krx" and breaks:
                     value, = breaks
                     start, end = value.split("/")
                     a, z = secs(start), secs(end)
