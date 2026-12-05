@@ -188,7 +188,7 @@ func ingestionObservationSummary(result probeResult) map[string]any {
 		}
 		// These fields originate in the core's bounded, sanitized producer.
 		// No raw last_error or arbitrary top-level extra key is forwarded.
-		for _, field := range []string{"snapshot_id", "observed_at", "source_updated_at", "reason", "target", "market_timezone", "reported_coverage_complete", "execution_settled", "campaign_id", "done", "terminal", "terminal_complete", "unresolved_count", "retained_unresolved_count", "retained_coordinate_count", "denominator", "frozen_work_ref", "degraded_reason", "cohorts", "calendar_wait"} {
+		for _, field := range []string{"snapshot_id", "observed_at", "source_updated_at", "reason", "target", "market_timezone", "reported_coverage_complete", "execution_settled", "campaign_id", "done", "terminal", "terminal_complete", "unresolved_count", "retained_unresolved_count", "retained_coordinate_count", "isolated_total_count", "isolated_truncated", "denominator", "frozen_work_ref", "degraded_reason", "cohorts", "calendar_wait"} {
 			if value, ok := block[field]; ok {
 				if !safeObservationValue(value, 0) {
 					invalid = true
@@ -196,6 +196,28 @@ func ingestionObservationSummary(result probeResult) map[string]any {
 				}
 				copied[field] = value
 			}
+		}
+		if owner == "us_incremental" && block["minute_backlog"] != nil {
+			backlog := asMap(block["minute_backlog"])
+			projected := map[string]any{}
+			for _, field := range []string{"effective_rate_calls_per_sec", "effective_rate_status", "overhead_factor", "eviction_risk_threshold_ratio", "max_lag_hours", "queued_backlog_count", "window_completed_count", "rolling_window_eviction_risk_count"} {
+				value, ok := backlog[field]
+				switch value.(type) {
+				case float64:
+					ok = ok && field != "effective_rate_status"
+				case nil:
+					ok = ok && field == "effective_rate_calls_per_sec"
+				case string:
+					ok = ok && field == "effective_rate_status" && (value == "추정" || value == "예상 불가")
+				default:
+					ok = false
+				}
+				if !ok {
+					invalid = true
+				}
+				projected[field] = value
+			}
+			copied["minute_backlog"] = projected
 		}
 		if invalid {
 			out[owner] = failure("protocol_error")

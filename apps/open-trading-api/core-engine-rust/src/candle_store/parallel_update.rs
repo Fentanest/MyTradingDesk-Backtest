@@ -464,6 +464,7 @@ pub(super) async fn run<E: UpdateExecutor>(
     let mut stop = false;
     let mut failure = None;
     let mut exhausted = 0;
+    let mut carry_resumed = false;
     let mut status_refresh = std::time::Instant::now();
     loop {
         let notified = changed.notified();
@@ -503,6 +504,41 @@ pub(super) async fn run<E: UpdateExecutor>(
 
         while !stop && workers.len() < collection_gate::cap() && scanned < candidates {
             scanned += 1;
+            // D/W/M/Y priority: minute coordinates wait until the daily family
+            // settles, and retired minutes resume at that same minute stage.
+            if !carry_resumed
+                && progress.periods.iter().any(|period| period == "1m")
+                && pending.front().is_some_and(|task| minute_ncnt(&task.period).is_some())
+            {
+                if !workers.is_empty() {
+                    break;
+                }
+                if pending.iter().any(|task| minute_ncnt(&task.period).is_none()) {
+                    let mut daily = std::collections::VecDeque::new();
+                    let mut minutes = std::collections::VecDeque::new();
+                    for task in pending.drain(..) {
+                        if minute_ncnt(&task.period).is_some() {
+                            minutes.push_back(task);
+                        } else {
+                            daily.push_back(task);
+                        }
+                    }
+                    pending.extend(daily);
+                    pending.extend(minutes);
+                    continue;
+                }
+                carry_resumed = true;
+                let mut carry_executor = executor.fork().expect("forkable executor");
+                super::resume_retired_kr_minutes(
+                    root, &mut carry_executor, timing, started, progress,
+                ).await?;
+                if !progress.stopped_because.is_empty() {
+                    stop = true;
+                    shared.lock().unwrap().stopped_because = progress.stopped_because.clone();
+                    break;
+                }
+                continue;
+            }
             let task = pending.pop_front().expect("pending candidate");
             let id = coordinate_id(progress, &task);
             if progress.coordinates[&id].execution_state == UpdateExecutionState::Settled {

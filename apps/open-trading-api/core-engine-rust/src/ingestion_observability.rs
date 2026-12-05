@@ -34,6 +34,8 @@ pub(crate) mod checkpoint;
 const CHECKPOINT_CAP: usize = checkpoint::READ_CAP;
 pub(crate) const MANIFEST_CAP: usize = checkpoint::MANIFEST_CAP;
 const ROW_CAP: usize = 100_000;
+// One US daily manifest may contain a D leg and nine minute legs per symbol.
+use checkpoint::US_DAILY_TASK_CAP;
 const SUMMARY_CAP: usize = 256 << 10;
 const PAGE_CAP: usize = 1 << 20;
 // Shared by observation and expected-coordinate snapshots, including readers
@@ -347,6 +349,84 @@ impl Row {
         })
     }
 }
+#[derive(Default)]
+struct MinuteWork {
+    completed: usize,
+    queued_by_date: BTreeMap<chrono::NaiveDate, usize>,
+}
+
+impl MinuteWork {
+    fn project(raw: &Value, minutes: &[(String, chrono::NaiveDate)]) -> Self {
+        let mut result = Self::default();
+        let mut remaining = BTreeMap::new();
+        for (key, date) in minutes {
+            if raw["journal"]["settled"][key] == true
+                || raw["isolated"][key]["state"]["coverage_state"] == "complete_ls"
+            {
+                result.completed += 1;
+            } else if raw["isolated"][key]["policy_retired_execution"].is_null() {
+                remaining.insert(key.as_str(), *date);
+            }
+        }
+        if let Some(isolated) = raw["isolated"].as_object() {
+            for (key, item) in isolated {
+                if item["policy_retired_execution"].is_null()
+                    && item["state"]["coverage_state"] != "complete_ls"
+                    && item["state"]["coverage_state"] != "target_removed"
+                    && item["leg"]["period"].as_str().is_some_and(|period|
+                        crate::candle_store::minute_ncnt(period).is_some())
+                {
+                    if let Some(date) = item["leg"]["target_date"].as_str()
+                        .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+                    {
+                        remaining.insert(key, date);
+                    }
+                }
+            }
+        }
+        for date in remaining.into_values() {
+            *result.queued_by_date.entry(date).or_default() += 1;
+        }
+        result
+    }
+
+    fn summary(&self, now: DateTime<Utc>, keys: usize, overhead: f64, threshold: f64) -> Value {
+        let rate = (keys > 0).then(|| keys as f64 / (1.10 * overhead));
+        // Approximate 94 sampled trading days as calendar hours. This is an
+        // alert scenario, and one call per queued coordinate is a lower bound.
+        let risk_hours = 94.0 * (7.0 / 5.0) * 24.0 * threshold;
+        let mut queued = 0;
+        let mut risk = 0;
+        let mut lag: f64 = 0.0;
+        for (date, count) in &self.queued_by_date {
+            let settled = crate::us_session::local_naive_to_epoch(date.and_hms_opt(20, 0, 0).unwrap());
+            let age = (now.timestamp() - settled).max(0) as f64 / 3600.0;
+            let added = rate.map_or(0.0, |rate| (queued + *count) as f64 / rate / 3600.0);
+            queued += count;
+            lag = lag.max(age);
+            if age + added >= risk_hours {
+                risk += count;
+            }
+        }
+        json!({
+            "effective_rate_calls_per_sec":rate,
+            "effective_rate_status":if rate.is_some() {"추정"} else {"예상 불가"},
+            "overhead_factor":overhead,
+            "eviction_risk_threshold_ratio":threshold,
+            "max_lag_hours":lag,
+            "queued_backlog_count":queued,
+            "window_completed_count":self.completed,
+            "rolling_window_eviction_risk_count":risk,
+        })
+    }
+}
+
+fn minute_config(key: &str, default: f64, minimum: f64, maximum: f64) -> f64 {
+    std::env::var(key).ok().and_then(|raw| raw.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= minimum && *value <= maximum)
+        .unwrap_or(default)
+}
+
 struct Block {
     id: String,
     observed: String,
@@ -354,12 +434,14 @@ struct Block {
     acquired: Mutex<Option<Instant>>,
     summary: Box<str>,
     rows: Box<[Row]>,
+    minute_work: Option<MinuteWork>,
     _charge: Charge,
 }
 impl Block {
     fn new(mut summary: Value, mut rows: Vec<Row>, generation: String) -> Result<Arc<Self>> {
         rows.sort_by(|a, b| a.key.cmp(&b.key));
-        if rows.len() > ROW_CAP || rows.windows(2).any(|pair| pair[0].key == pair[1].key) {
+        let row_cap = if summary["authority"] == "us_update_checkpoint" { US_DAILY_TASK_CAP + 1 } else { ROW_CAP };
+        if rows.len() > row_cap || rows.windows(2).any(|pair| pair[0].key == pair[1].key) {
             return Err(invalid());
         }
         let id = format!(
@@ -391,6 +473,7 @@ impl Block {
             acquired: Mutex::new(None),
             summary: encoded,
             rows: rows.into_boxed_slice(),
+            minute_work: None,
             _charge: charge,
         }))
     }
@@ -709,14 +792,14 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
 
 // Borrow simple manifest strings from the bounded input. Materializing a Value
 // tree for every task exceeded the 2s cold budget on the maximum fixture.
-struct BoundedRows<T>(Vec<T>);
-impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for BoundedRows<T> {
+struct BoundedRows<T, const LIMIT: usize = ROW_CAP>(Vec<T>);
+impl<'de, T: serde::Deserialize<'de>, const LIMIT: usize> serde::Deserialize<'de> for BoundedRows<T, LIMIT> {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
-        struct Visitor<T>(std::marker::PhantomData<T>);
-        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
-            type Value = BoundedRows<T>;
+        struct Visitor<T, const LIMIT: usize>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>, const LIMIT: usize> serde::de::Visitor<'de> for Visitor<T, LIMIT> {
+            type Value = BoundedRows<T, LIMIT>;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("bounded task array")
             }
@@ -726,7 +809,7 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for BoundedRows<T>
             ) -> std::result::Result<Self::Value, A::Error> {
                 let mut rows = Vec::new();
                 loop {
-                    if rows.len() == ROW_CAP {
+                    if rows.len() == LIMIT {
                         if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
                             return Err(serde::de::Error::custom("too_large"));
                         }
@@ -740,7 +823,7 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for BoundedRows<T>
                 Ok(BoundedRows(rows))
             }
         }
-        deserializer.deserialize_seq(Visitor(std::marker::PhantomData))
+        deserializer.deserialize_seq(Visitor::<T, LIMIT>(std::marker::PhantomData))
     }
 }
 #[derive(serde::Deserialize)]
@@ -763,7 +846,9 @@ struct UsManifestLeg {
     target_date: String,
     bucket_id: String,
 }
-fn manifest_count(bytes: &[u8], kr: bool) -> Result<usize> {
+fn manifest_count(
+    bytes: &[u8], kr: bool, retain_minutes: bool,
+) -> Result<(usize, Vec<(String, chrono::NaiveDate)>)> {
     let error = |e: serde_json::Error| {
         if e.to_string().contains("too_large") {
             Failure("too_large", "too_large")
@@ -783,10 +868,11 @@ fn manifest_count(bytes: &[u8], kr: bool) -> Result<usize> {
                 return Err(invalid());
             }
         }
-        Ok(tasks.0.len())
+        Ok((tasks.0.len(), Vec::new()))
     } else {
-        let (_, tasks): (serde::de::IgnoredAny, BoundedRows<UsManifestLeg>) =
+        let (_, tasks): (serde::de::IgnoredAny, BoundedRows<UsManifestLeg, US_DAILY_TASK_CAP>) =
             serde_json::from_slice(bytes).map_err(error)?;
+        let mut minutes = Vec::new();
         for task in &tasks.0 {
             if task.symbol.symbol.is_empty()
                 || task.period.is_empty()
@@ -797,14 +883,22 @@ fn manifest_count(bytes: &[u8], kr: bool) -> Result<usize> {
             {
                 return Err(Failure("invalid", "invalid_source"));
             }
+            if retain_minutes && crate::candle_store::minute_ncnt(&task.period).is_some() {
+                minutes.push((
+                    format!("us:regular:{}:{}:{}", task.symbol.symbol, task.period, task.bucket_id),
+                    chrono::NaiveDate::parse_from_str(&task.target_date, "%Y-%m-%d")
+                        .map_err(|_| invalid())?,
+                ));
+            }
         }
-        Ok(tasks.0.len())
+        Ok((tasks.0.len(), minutes))
     }
 }
 
 struct Manifest {
     hash: String,
     count: usize,
+    minutes: Vec<(String, chrono::NaiveDate)>,
     signature: (u64, u64, u64, std::time::SystemTime),
     _charge: Charge,
 }
@@ -884,7 +978,8 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     let done = count(&raw, "done")?;
     let processed = count(&raw, if kr { "settled_count" } else { "next_leg" })?;
     let unresolved = count(&raw, "unresolved_count")?;
-    if total > ROW_CAP as u64 {
+    let task_cap = if owner == "us_incremental" { US_DAILY_TASK_CAP } else { ROW_CAP };
+    if total > task_cap as u64 {
         return Err(Failure("too_large", "too_large"));
     }
     let blocked = if kr {
@@ -966,7 +1061,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
             if hash(&bytes) != reference {
                 return Err(Failure("invalid", "manifest_hash_mismatch"));
             }
-            let task_count = manifest_count(&bytes, kr)?;
+            let (task_count, minutes) = manifest_count(&bytes, kr, owner == "us_incremental")?;
             if task_count as u64 != total {
                 return Err(invalid());
             }
@@ -977,11 +1072,16 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
                 hash: reference.into(),
                 count: task_count,
                 signature: sig,
-                _charge: Charge::reserve(256)?,
+                _charge: Charge::reserve(256 + minutes.capacity() * std::mem::size_of::<(String, chrono::NaiveDate)>()
+                    + minutes.iter().map(|(key, _)| key.capacity()).sum::<usize>())?,
+                minutes,
             });
         }
     }
     let mut rows = Vec::new();
+    let mut retained_unresolved = 0u64;
+    let mut isolated_total = 0u64;
+    let mut isolated_truncated = false;
     if kr {
         let coordinates = raw["coordinates"].as_object().ok_or_else(invalid)?;
         if coordinates.len() > ROW_CAP {
@@ -992,12 +1092,13 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         }
     } else {
         let isolated = raw["isolated"].as_object().ok_or_else(invalid)?;
-        if isolated.len() > ROW_CAP {
-            return Err(Failure("too_large", "too_large"));
-        }
+        // A long OFF/ON backlog can leave more retired coordinates than one
+        // supported campaign. The observation summary reads a bounded prefix
+        // and reports the real total; the checkpoint itself is never rewritten.
+        isolated_total = isolated.len() as u64;
+        isolated_truncated = isolated.len() > task_cap;
         let mut states: BTreeMap<String, &Value> = BTreeMap::new();
-        let mut retained_unresolved = 0;
-        for (key, value) in isolated {
+        for (key, value) in isolated.iter().take(task_cap) {
             let s = &value["state"];
             let leg = &value["leg"];
             if leg["symbol"]["symbol"] != s["symbol"]
@@ -1019,7 +1120,9 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
             }
             states.insert(key.clone(), s);
         }
-        if retained_unresolved != unresolved {
+        if (!isolated_truncated && retained_unresolved != unresolved)
+            || (isolated_truncated && retained_unresolved > unresolved)
+        {
             return Err(invalid());
         }
         if !raw["inflight"].is_null() {
@@ -1105,7 +1208,14 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         "unresolved_count"
     } else {
         "retained_unresolved_count"
-    }] = json!(unresolved);
+    }] = json!(if kr { unresolved } else { retained_unresolved });
+    if !kr {
+        // Truncation is explicit: the summary is a bounded observation view,
+        // not the ledger. `unresolved_count` keeps the real isolated total.
+        summary["isolated_total_count"] = json!(isolated_total);
+        summary["isolated_truncated"] = json!(isolated_truncated);
+        summary["unresolved_count"] = json!(unresolved);
+    }
     summary["processing_rate_percent"] = if no_manifest {
         Value::Null
     } else {
@@ -1146,7 +1256,14 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         Value::Null
     };
-    Block::new(summary, rows, format!("{owner}-{generation}"))
+    let mut block = Block::new(summary, rows, format!("{owner}-{generation}"))?;
+    if owner == "us_incremental" {
+        if let Some(manifest) = manifests.iter().find(|m| m.hash == reference) {
+            Arc::get_mut(&mut block).expect("new snapshot").minute_work =
+                Some(MinuteWork::project(&raw, &manifest.minutes));
+        }
+    }
+    Ok(block)
 }
 
 struct Cached {
@@ -1388,6 +1505,15 @@ pub async fn summary_handler(
             item["coverage_complete"]=json!(false); item["coverage_state"]=json!("unavailable");
             item["reason"]=json!("collection_targets_filtered"); item["excluded_count"]=json!(excluded);
         }
+    }
+    let minute_block = cache.state.lock().unwrap().current.get("us_incremental")
+        .and_then(|current| current.block.clone());
+    if let Some(work) = minute_block.as_ref().and_then(|block| block.minute_work.as_ref()) {
+        let keys = crate::us_candle_store::minute_health(&engine).await;
+        let overhead = minute_config("US_MINUTE_OVERHEAD_FACTOR", 1.15, 1.0, f64::MAX);
+        let threshold = minute_config("US_MINUTE_EVICTION_RISK_THRESHOLD", 0.75, f64::EPSILON, 1.0);
+        summary["ingestion_observability"]["us_incremental"]["minute_backlog"] =
+            work.summary(Utc::now(), keys, overhead, threshold);
     }
     Ok(Json(summary))
 }
@@ -1772,6 +1898,60 @@ mod n7s9 {
         }
     }
     #[test]
+    fn b26_minute_backlog_projects_queued_lag_completion_and_key_recovery() {
+        let date = |day| chrono::NaiveDate::from_ymd_opt(2026, 9, day).unwrap();
+        let minutes: [(String, chrono::NaiveDate); 4] = [
+            ("us:regular:AAPL:1m:2026-09-01".into(), date(1)),
+            ("us:regular:AAPL:3m:2026-09-01".into(), date(1)),
+            ("us:regular:MSFT:1m:2026-09-02".into(), date(2)),
+            ("us:regular:MSFT:3m:2026-09-02".into(), date(2)),
+        ];
+        let raw = json!({
+            "journal":{"settled":{(minutes[0].0.clone()):true, (minutes[1].0.clone()):false}},
+            "isolated":{(minutes[3].0.clone()):{"policy_retired_execution":"queued"}},
+        });
+        let work = MinuteWork::project(&raw, &minutes);
+        let clock: DateTime<Utc> = "2026-09-04T00:00:00Z".parse().unwrap();
+        let down = work.summary(clock, 0, 1.15, 0.75);
+        assert_eq!(down["effective_rate_calls_per_sec"], Value::Null);
+        assert_eq!(down["effective_rate_status"], "예상 불가");
+        assert_eq!(down["max_lag_hours"], 48.0);
+        assert_eq!(down["queued_backlog_count"], 2);
+        assert_eq!(down["window_completed_count"], 1);
+        assert_eq!(down["rolling_window_eviction_risk_count"], 0);
+
+        let recovered = work.summary(clock, 2, 1.15, 48.0 / (94.0 * 1.4 * 24.0));
+        assert_eq!(recovered["effective_rate_calls_per_sec"], 2.0 / (1.10 * 1.15));
+        assert_eq!(recovered["effective_rate_status"], "추정");
+        assert_eq!(recovered["rolling_window_eviction_risk_count"], 1);
+    }
+
+    #[test]
+    fn b26_checkpoint_minute_work_preserves_completed_off_and_carried_dates() {
+        let date = |month, day| chrono::NaiveDate::from_ymd_opt(2026, month, day).unwrap();
+        let key = |symbol, date| format!("us:regular:{symbol}:5m:{date}");
+        let today = date(9, 1);
+        let previous = date(8, 31);
+        let (a, b, c, z) = (key("A", today), key("B", today), key("C", today), key("Z", previous));
+        let checkpoint = json!({
+            "journal":{"settled":{(a.clone()):true}},
+            "isolated":{
+                (c.clone()):{"policy_retired_execution":"queued"},
+                (z):{"leg":{"period":"5m","target_date":previous}}
+            }
+        });
+        let parsed = checkpoint::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        let work = MinuteWork::project(&parsed, &[(a, today), (b, today), (c, today)]);
+        assert_eq!(work.queued_by_date, BTreeMap::from([(previous, 1), (today, 1)]));
+        let clock: DateTime<Utc> = "2026-09-04T00:00:00Z".parse().unwrap();
+        let result = work.summary(clock, 0, 1.15, 60.0 / (94.0 * 1.4 * 24.0));
+        assert_eq!(result["window_completed_count"], 1);
+        assert_eq!(result["queued_backlog_count"], 2);
+        assert_eq!(result["max_lag_hours"], 72.0);
+        assert_eq!(result["rolling_window_eviction_risk_count"], 1);
+    }
+
+    #[test]
     fn checkpoint_budget_rejects_sparse_oversize_in_both_readers() {
         assert_eq!(CHECKPOINT_CAP, checkpoint::READ_CAP);
         let root = Root::new();
@@ -1824,6 +2004,92 @@ mod n7s9 {
         )
         .unwrap();
     }
+    // The two bounded-scale snapshots each reserve a large share of CACHE_CAP;
+    // serialize them so the shared retained-payload budget is not split.
+    static HEAVY_SNAPSHOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn b26_supported_daily_manifest_accepts_120000_coordinates() {
+        let _heavy = HEAVY_SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner());
+        let root = Root::new();
+        let mut progress = fixture(&root, false);
+        let owner = "us_incremental";
+        let date = "2026-09-04";
+        let periods = ["D", "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"];
+        let mut legs = Vec::with_capacity(120_000);
+        let mut isolated = serde_json::Map::new();
+        for index in 0..12_000 {
+            let symbol = format!("Z{index:05}");
+            for period in periods {
+                let leg = json!({"symbol":{"symbol":symbol,"exchange":"NAS","exchcd":"82","active":true,"source":[]},
+                    "period":period,"tier":"Hot","daily_back_days":1,"target_date":date,"bucket_id":date});
+                if period != "D" {
+                    let mut state = row(&symbol, false);
+                    state["timeframe"] = json!(period);
+                    state["bucket_id"] = json!(date);
+                    state["last_error"] = json!("");
+                    let retired = if index == 0 && period == "5m" { Value::Null } else { json!("queued") };
+                    isolated.insert(format!("us:regular:{symbol}:{period}:{date}"),
+                        json!({"leg":leg,"state":state,"policy_retired_execution":retired}));
+                }
+                legs.push(leg);
+            }
+        }
+        let coordinates_hash = hash(&serde_json::to_vec(&legs).unwrap());
+        let manifest = serde_json::to_vec(&(json!({}), legs)).unwrap();
+        let reference = hash(&manifest);
+        std::fs::write(root.0.join("candle-store/update-campaigns").join(format!("{reference}.json")), manifest).unwrap();
+        progress["frozen_work_ref"] = json!(reference);
+        progress["denominator"]["coordinates_hash"] = json!(coordinates_hash);
+        progress["denominator"]["coordinates_count"] = json!(120_000);
+        progress["legs_total"] = json!(120_000);
+        progress["unresolved_count"] = json!(108_000);
+        progress["isolated"] = Value::Object(isolated);
+        save(&root, false, &progress);
+        drop(progress);
+
+        let block = campaign(root.str(), owner, &mut VecDeque::new()).unwrap();
+        assert_eq!(block.rows.len(), 108_000);
+        let summary = block.minute_work.as_ref().unwrap().summary(
+            "2026-09-06T00:00:00Z".parse().unwrap(), 1, 1.15, 0.75,
+        );
+        assert_eq!(summary["queued_backlog_count"], 1);
+        drop(block);
+        crate::ingestion_coordinates::test_expected_and_retry_at_supported_scale(root.str());
+    }
+
+    #[test]
+    fn b26_observation_summary_truncates_an_oversized_isolated_ledger() {
+        let _heavy = HEAVY_SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner());
+        let root = Root::new();
+        let mut progress = fixture(&root, false);
+        let date = "2026-09-04";
+        let mut isolated = serde_json::Map::new();
+        for index in 0..128_001 {
+            let symbol = format!("Y{index:06}");
+            let leg = json!({"symbol":{"symbol":symbol,"exchange":"NAS","exchcd":"82","active":true,"source":[]},
+                "period":"1m","tier":"Hot","daily_back_days":1,"target_date":date,"bucket_id":date});
+            let mut state = row(&symbol, false);
+            state["timeframe"] = json!("1m");
+            state["bucket_id"] = json!(date);
+            state["last_error"] = json!("");
+            isolated.insert(format!("us:regular:{symbol}:1m:{date}"),
+                json!({"leg":leg,"state":state,"policy_retired_execution":Value::Null}));
+        }
+        progress["unresolved_count"] = json!(128_001);
+        progress["isolated"] = Value::Object(isolated);
+        save(&root, false, &progress);
+
+        let block = campaign(root.str(), "us_incremental", &mut VecDeque::new()).unwrap();
+        assert_eq!(block.rows.len(), 128_000, "the summary reads the supported bound");
+        let summary = block.summary(None);
+        assert_eq!(summary["isolated_truncated"], true);
+        assert_eq!(summary["isolated_total_count"], 128_001);
+        assert_eq!(summary["unresolved_count"], 128_001);
+        assert_eq!(summary["retained_coordinate_count"], 128_000);
+        drop(block);
+    }
+
     #[test]
     fn cal0j_observation_summary_exposes_supersession_without_changing_denominator() {
         let root = Root::new();

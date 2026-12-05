@@ -315,6 +315,9 @@ pub(crate) async fn candle_backfill_start(
     let throttle = query.throttle_ms.unwrap_or(400).clamp(50, 5000);
     let venues = resolve_venues(query.venue.as_deref(), "krx,nxt");
     let force = query.force.unwrap_or(false);
+    if periods.is_empty() {
+        return Json(json!({"status": "invalid_periods", "periods": periods}));
+    }
     let started = candle_store::spawn_backfill(
         state.clone(),
         venues.clone(),
@@ -342,6 +345,9 @@ pub(crate) async fn candle_update_start(
     let periods = candle_store::parse_periods_arg(query.periods.as_deref());
     let throttle = query.throttle_ms.unwrap_or(250).clamp(50, 5000);
     let venues = resolve_venues(query.venue.as_deref(), "krx,nxt");
+    if periods.is_empty() {
+        return Json(json!({"status": "invalid_periods", "periods": periods}));
+    }
     let started =
         candle_store::spawn_update(state.clone(), venues.clone(), periods.clone(), throttle);
     Json(json!({
@@ -448,10 +454,9 @@ fn call_guard_left_value(max_calls: u32, calls_left: i64) -> Value {
 #[derive(serde::Deserialize)]
 pub(crate) struct UsBackfillStartQuery {
     /// 받을 주기(콤마). D/W/M/Y와 period_for_timeframe 별칭, 분봉 허용.
-    /// 비면 일봉 계열 전부(D,W,M,Y).
+    /// 비면 D/W/M/Y와 수집 정책에서 허용한 분봉 주기.
     periods: Option<String>,
-    /// 1m 시드 깊이(거래일). 0/미지정이면 분봉을 건드리지 않는다 —
-    /// 1m 1년은 15,750콜(4.8시간)이라 실수로 도는 일이 없어야 한다.
+    /// 기존 요청과 응답 호환용. 수집 정책과 백필 깊이에 영향이 없다.
     minute_days: Option<u32>,
     /// 이 런의 콜(페이지) 예산.
     max_calls: Option<u32>,
@@ -474,8 +479,7 @@ fn us_backfill_periods(raw: &str) -> Vec<String> {
 
 /// POST /api/us-candles/backfill/start — 미장 유니버스 히스토리 백필.
 ///
-/// 기본은 **일봉 계열만**이다. 1m 시드는 `minute_days` 로 명시해야 돌며,
-/// 모든 호출은 중앙 background lane에서 상위 우선순위 요청에 양보한다.
+/// 지정 주기는 수집 정책이 허용한 범위만 좁힌다. 모든 호출은 중앙 background lane에서 상위 우선순위 요청에 양보한다.
 pub(crate) async fn us_candle_backfill_start(
     State(state): State<Arc<EngineState>>,
     Query(query): Query<UsBackfillStartQuery>,
@@ -484,10 +488,10 @@ pub(crate) async fn us_candle_backfill_start(
         force: query.force.unwrap_or(false),
         ..Default::default()
     };
-    if let Some(raw) = query.periods.as_deref() {
-        let parsed = us_backfill_periods(raw);
-        if !parsed.is_empty() {
-            opts.periods = parsed;
+    if let Some(raw) = query.periods.as_deref().filter(|value| !value.trim().is_empty()) {
+        opts.periods = us_backfill_periods(raw);
+        if opts.periods.is_empty() {
+            return Json(json!({"status": "invalid_periods", "periods": opts.periods}));
         }
     }
     if let Some(days) = query.minute_days {
@@ -496,11 +500,13 @@ pub(crate) async fn us_candle_backfill_start(
     if let Some(calls) = query.max_calls {
         opts.max_calls = calls.clamp(1, 20_000);
     }
+    let periods = us_candle_store::backfill_periods(&state.data_root, &opts.periods)
+        .unwrap_or_else(|_| opts.periods.clone());
     let started = us_candle_store::spawn_backfill(state.clone(), opts.clone());
     Json(json!({
         "status": if started { "started" } else { "already_running" },
         "venue": us_candle_store::VENUE_DIR,
-        "periods": opts.periods,
+        "periods": periods,
         "minute_days": opts.minute_days,
         "max_calls": call_guard_value(opts.max_calls),
         "operator_call_guard": opts.max_calls != us_candle_store::NO_CALL_GUARD,
@@ -1964,6 +1970,35 @@ mod tests {
             assert_eq!(serde_json::to_vec(&read(state.clone(), period, day).await["candles"]).unwrap(), bytes);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_explicit_invalid_backfill_scope_does_not_start_or_reset_either_market() {
+        let root_dir = crate::test_temp::TestTempDir::new("b26-invalid-periods");
+        let root = root_dir.to_path_buf();
+        let state = n7s9_2f_engine(&root, None);
+        let spy = crate::backfill_util::test_watch_worker_starts(&state.data_root);
+        let us_path = root.join("candle-store/_us_progress.json");
+        let kr_path = root.join("candle-store/_progress.json");
+        let update_path = root.join("candle-store/_update.json");
+        let us_before = br#"{"completed":["us:AAPL:1m"],"resume_edate":{"us:AAPL:1m":"20261123"}}"#;
+        let kr_before = br#"{"completed":["krx:005930:1m"],"current":"krx:005930:1m"}"#;
+        let update_before = br#"{"next_key":"krx:005930:1m"}"#;
+        std::fs::create_dir_all(us_path.parent().unwrap()).unwrap();
+        std::fs::write(&us_path, us_before).unwrap();
+        std::fs::write(&kr_path, kr_before).unwrap();
+        std::fs::write(&update_path, update_before).unwrap();
+        let query = json!({"periods":"bogus","force":true});
+        let us = us_candle_backfill_start(State(state.clone()), Query(serde_json::from_value(query.clone()).unwrap())).await.0;
+        let kr = candle_backfill_start(State(state), Query(serde_json::from_value(query).unwrap())).await.0;
+        for response in [us, kr] {
+            assert_eq!(response["status"], "invalid_periods");
+            assert_eq!(response["periods"], json!([]));
+        }
+        assert!(spy.snapshot().is_empty(), "no request may reach either worker");
+        assert_eq!(std::fs::read(us_path).unwrap(), us_before);
+        assert_eq!(std::fs::read(kr_path).unwrap(), kr_before);
+        assert_eq!(std::fs::read(update_path).unwrap(), update_before);
     }
 
     #[test]

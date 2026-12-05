@@ -29,6 +29,7 @@ export type ObservationBlock = {
   retry_pending?: boolean | null; stopped_reason?: string | null;
   recorded_totals?: { total: number | null; processed_count: number | null; processing_rate_percent: number | null };
   excluded_count?: number;
+  isolated_truncated?: boolean; isolated_total_count?: number;
   issue_counts?: ObservationIssueCounts | null;
   issue_counts_by_timeframe?: Record<string, ObservationIssueCounts> | null;
   [key: string]: unknown;
@@ -64,6 +65,8 @@ export function decodeObservationBlock(raw: unknown): DecodedBlock {
     || ["started_at", "finished_at"].some(k => k in raw && !timestamp(raw[k]))
     || "retry_pending" in raw && raw.retry_pending !== null && typeof raw.retry_pending !== "boolean"
     || "stopped_reason" in raw && !nullableString(raw.stopped_reason)
+    || "isolated_truncated" in raw && typeof raw.isolated_truncated !== "boolean"
+    || "isolated_total_count" in raw && !nullableCount(raw.isolated_total_count)
     || "issue_counts" in raw && raw.issue_counts !== null && !issueCounts(raw.issue_counts)
     || "issue_counts_by_timeframe" in raw && raw.issue_counts_by_timeframe !== null && (!object(raw.issue_counts_by_timeframe) || !Object.values(raw.issue_counts_by_timeframe).every(issueCounts))) return { status: "protocol_error" };
   if (raw.calendar_wait !== undefined && (!object(raw.calendar_wait) || Object.values(raw.calendar_wait).some(wait =>

@@ -182,7 +182,6 @@ use crate::backfill_util::{timed_fetch, FETCH_TIMEOUT_DEEP, FETCH_TIMEOUT_RANGED
 use crate::candle::Candle;
 use crate::ls_rest::{
     EndSignal, OverseasCandle, OverseasChartFetch, OverseasThrottleExhausted, OverseasWalkGuard,
-    LS_PACE_INTERVAL,
 };
 use crate::state::EngineState;
 use crate::us_session;
@@ -375,19 +374,23 @@ fn env_bool(key: &str, default: bool) -> bool {
     }
 }
 
-/// 저장할 분봉 주기(기본 `1m` 단일 base — 3/5/15분은 읽을 때 집계한다).
-pub fn minute_periods() -> Vec<String> {
-    let raw = env_str("US_CANDLE_MINUTE_PERIODS", "1m");
-    let out: Vec<String> = raw
-        .split(',')
-        .filter_map(|p| crate::candle_store::minute_ncnt(p).map(|n| format!("{n}m")))
-        .collect();
-    if out.is_empty() {
-        vec!["1m".to_string()]
-    } else {
-        out
-    }
+/// The persisted market policy owns US periods. The old
+/// US_CANDLE_MINUTE_PERIODS environment variable has no effect on collection.
+fn minute_periods(root: &str) -> Result<Vec<String>> {
+    let market = crate::collection_targets::Market::Us;
+    Ok(crate::collection_targets::load(root, market)?
+        .minute_periods(market).map(str::to_owned).collect())
 }
+
+pub(crate) fn minute_leg_admitted(root: &str, code: &str, period: &str) -> bool {
+    crate::collection_targets::evaluate_minute_leg(
+        root, crate::collection_targets::Market::Us, code, period,
+    ) == crate::collection_targets::MinuteLegDecision::Admitted
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("minute_collection_not_admitted")]
+struct MinuteCollectionUnavailable;
 
 // ---------------------------------------------------------------------------
 // 경로 / 심볼 정규화
@@ -505,16 +508,12 @@ pub fn bar_labeling_note_for(period: &str) -> &'static str {
 /// 기존 `candle-store/.ts-normalized-utc` 선례를 그대로 따른다.
 pub fn write_bar_labeling_marker(data_root: &str) {
     let path = us_store_dir(data_root).join(BAR_LABELING_MARKER);
-    let minute_period = minute_periods()
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "1m".to_string());
     let body = format!(
         "labeling.minute={}\nlabeling.daily={}\nlabeling.weekly={}\nlabeling.monthly={}\n\
          labeling.yearly={}\nzone={}\ndaily_ts=utc_midnight_of_local_date\n\
          minute_ts=absolute_epoch\ncolumns=ts,open,high,low,close,volume\n\
          written_by=us_candle_store.rs\nwritten_at={}\n",
-        bar_labeling_for(&minute_period),
+        bar_labeling_for("1m"),
         bar_labeling_for("D"),
         bar_labeling_for("W"),
         bar_labeling_for("M"),
@@ -1159,11 +1158,6 @@ fn fmt_minute_of_day(m: i32) -> String {
     format!("{:02}:{:02}", m / 60, m % 60)
 }
 
-/// Requested collection periods; the calendar is diagnostic only.
-fn update_periods() -> Vec<String> {
-    std::iter::once("D".into()).chain(minute_periods()).chain(["W".into(), "M".into(), "Y".into()]).collect()
-}
-
 // ---------------------------------------------------------------------------
 // 유니버스 매니페스트
 // ---------------------------------------------------------------------------
@@ -1356,6 +1350,7 @@ fn target_plan(symbols: Vec<UsSymbol>) -> UpdatePlan {
 /// 이번 런이 실제로 돌 레그 수 — 분봉은 분봉 구성원(수집 대상, 또는 진행 중이던 옛
 /// 캠페인의 동결 코호트)에서만 돈다. 두 구성원이 다를 수 있어 `symbols.len() *
 /// periods.len()` 로 세지 않는다.
+#[cfg(test)]
 pub(crate) fn planned_leg_total(
     symbols: usize,
     minute_symbols: usize,
@@ -1382,6 +1377,13 @@ pub(crate) fn planned_leg_total(
 /// 일 quota가 아니며 상한 미도달을 정상 완료 조건으로 쓰지 않는다. 실제 전송 간격과
 /// 우선순위는 provider-wide coordinator가 정한다. 이 값은 runaway 최후 방어선이고,
 /// 걸리면 진행 상황을 남겨 다음 런이 checkpoint에서 이어받는다.
+pub(crate) async fn minute_health(state: &EngineState) -> usize {
+    match state.ls_auth.as_ref() {
+        Some(ls) => ls.healthy_collection_keys(collection_tr("1m")).await,
+        None => 0,
+    }
+}
+
 fn collection_tr(period: &str) -> &'static str {
     if crate::candle_store::minute_ncnt(period).is_some() {
         "g3203"
@@ -1451,7 +1453,7 @@ impl RunBudget {
 ///
 /// 산술(전부 코드에 있는 값이다):
 /// - HTTP 자체 상한 15초(`state.rs` reqwest `.timeout(15s)`)
-/// - 게이트 대기 [`LS_PACE_INTERVAL`] 1.1초 × 동시 크롤 수
+/// - 게이트 대기 `LS_PACE_INTERVAL` 1.1초 × 동시 크롤 수
 /// - throttle 재시도 최대 8회(`ls_rest::OVERSEAS_CHART_MAX_THROTTLE_RETRIES`)와
 ///   그 사이 백오프 sleep 0.5·1.0·…·3.5초 = 14초
 ///
@@ -1463,7 +1465,7 @@ pub(crate) const LEG_LAST_PAGE_WORST_CASE: std::time::Duration =
 ///
 /// # 왜 두 개인가 (이번 라운드의 blocker)
 /// 종전에는 바깥 타임아웃([`FETCH_TIMEOUT_RANGED`] 300초) 하나뿐이었고 그것이
-/// **walk 전체**를 감쌌다. 게이트가 계정 전역 1.1초 직렬([`LS_PACE_INTERVAL`])이라
+/// **walk 전체**를 감쌌다. 게이트가 계정 전역 1.1초 직렬(`LS_PACE_INTERVAL`)이라
 /// 300초 = 약 272페이지가 물리적 천장인데, 이번 라운드가 레그 페이지 상한을
 /// `min(5000, 남은 예산)` 으로 열어 그 천장을 넘길 수 있게 됐다. 넘기는 순간
 /// `timed_fetch` 가 future 를 **취소**하므로
@@ -1502,13 +1504,6 @@ pub(crate) fn backfill_leg_budget(period: &str) -> (std::time::Duration, std::ti
         FETCH_TIMEOUT_RANGED
     };
     (hard.saturating_sub(LEG_LAST_PAGE_WORST_CASE), hard)
-}
-
-/// 이 walk 상한 안에서 게이트가 **경합 없이** 허용하는 최대 페이지 수.
-/// [`backfill_leg_budget`] 이 레그 기대 비용보다 작아지지 않았는지 테스트가 이 값으로
-/// 검증한다(되돌리면 실패한다).
-pub(crate) fn pages_within(walk_deadline: std::time::Duration) -> u32 {
-    (walk_deadline.as_secs_f64() / LS_PACE_INTERVAL.as_secs_f64()).floor() as u32
 }
 
 /// 레그 하나가 실제로 게이트를 몇 번 지났는지 세는 계량기 + 벽시계 상한.
@@ -1693,10 +1688,18 @@ async fn fetch_minute(
     ncnt: u32,
     sdate: &str,
     edate: &str,
-    stop_before_local_date: &str,
+    stop_before_local_date: Option<&str>,
+    stop_before_start_ts: Option<i64>,
+    resume: Option<&(String, String)>,
     max_pages: u32,
-    guard: Option<&OverseasWalkGuard>,
+    guard: &OverseasWalkGuard,
 ) -> Result<OverseasChartFetch> {
+    if shutdown_gate::paused(&state.data_root) {
+        return Err(collection_gate::CollectorsPaused.into());
+    }
+    if !minute_leg_admitted(&state.data_root, &sym.symbol, &format!("{ncnt}m")) {
+        return Err(MinuteCollectionUnavailable.into());
+    }
     let Some(ls) = state.ls_auth.as_ref() else {
         anyhow::bail!("LS 자격증명 없음 — 미장 분봉 적재 불가");
     };
@@ -1707,20 +1710,26 @@ async fn fetch_minute(
     let fetched = timed_fetch(
         limit,
         &format!("ls g3203 {}{}/{ncnt}m", sym.exchcd, sym.symbol),
-        ls.fetch_overseas_minute_chart(
+        ls.walk_overseas_minute(
             &sym.exchcd,
             &sym.symbol,
             ncnt,
             sdate,
             edate,
             max_pages,
-            Some(stop_before_local_date),
-            guard,
+            stop_before_local_date,
+            stop_before_start_ts,
+            Some(guard),
+            Some(&state.data_root),
+            resume,
         ),
     )
     .await
     .with_context(|| format!("ls g3203 {}/{ncnt}m", sym.symbol))?;
     update_metrics::pages(fetched.pages);
+    if fetched.collection_interrupted && fetched.pages == 0 {
+        return Err(MinuteCollectionUnavailable.into());
+    }
     require_walk_progress(fetched, &format!("ls g3203 {}/{ncnt}m", sym.symbol))
 }
 
@@ -1907,6 +1916,9 @@ pub struct UsProgress {
     /// 예산이 끊길 때마다 같은 앞부분을 재구매한다 — 규약의 절반만 지킨 상태다.
     #[serde(default)]
     pub resume_edate: BTreeMap<String, String>,
+    /// Last attempted minute leg, persisted independently of completion.
+    #[serde(default)]
+    minute_cursor: String,
     /// 주기별 실제 페이지 비용 p90 — [`expected_pages`] 가 쓰는 **실측 표본**.
     /// 상수로 박은 "자연 상한" 대신 이 값이 예산 계획을 세운다.
     #[serde(default)]
@@ -1945,6 +1957,8 @@ pub struct UsProgress {
     /// 빠진 채 앞뒤가 이어 붙는다).
     #[serde(default)]
     pub deepen_partial_day: HashSet<String>,
+    #[serde(default)]
+    pub deepen_cursor: String,
     /// g3203 이 과거 edate 를 무시한 것으로 **관측된** `SYMBOL:period` 와 그 근거.
     /// 킬 스위치는 서로 다른 종목 2개 이상에서 재현됐을 때만 선다.
     #[serde(default)]
@@ -2349,16 +2363,10 @@ pub fn is_running() -> bool {
 /// 백필 요청 옵션.
 #[derive(Clone, Debug)]
 pub struct BackfillOptions {
-    /// 받을 주기. 비면 일봉 계열 전부(D/W/M/Y).
+    /// Empty selects D/W/M/Y plus all configured US minute periods.
+    /// An explicit list only narrows that selection.
     pub periods: Vec<String>,
-    /// **분봉 백필 opt-in 게이트 — 깊이가 아니다.**
-    ///
-    /// 0 이면 분봉을 건드리지 않고, 양수면 **LS 응답이 끝날 때까지** 판다
-    /// (하한은 [`MINUTE_FLOOR_DATE`]). 값의 크기는 더 이상 깊이를 정하지 않는다 —
-    /// "며칠치"가 종료 조건이 되면 그것은 우리가 추측한 끝이기 때문이다.
-    /// 필드 이름은 라우트(`/api/us-candles/backfill/start?minute_days=`) 호환 때문에
-    /// 남겼다. 기본 실행에는 호출 수 종료 조건이 없고 유한 작업목록과 source bottom이
-    /// 끝낸다.
+    /// Legacy API echo. Collection scope and history depth are independent of it.
     pub minute_days: u32,
     /// 이 런의 runaway 호출 가드(페이지 수). 이름은 API 호환 때문에 유지한다.
     pub max_calls: u32,
@@ -2369,9 +2377,7 @@ pub struct BackfillOptions {
 impl Default for BackfillOptions {
     fn default() -> Self {
         Self {
-            periods: DAILY_PERIODS.iter().map(|p| p.to_string()).collect(),
-            // 기본은 일봉만이다. 1m 은 명시적으로 요청해야 시드된다 —
-            // 1m 1년은 15,750콜(4.8시간)이라 실수로 도는 일이 없어야 한다.
+            periods: Vec::new(),
             minute_days: 0,
             // 기본 실행은 유한 work queue/source bottom이 끝낸다. 호출 수 가드는
             // operator가 요청에 명시했을 때만 활성화한다.
@@ -2388,33 +2394,20 @@ fn minute_seed_pages(days: u32) -> u32 {
     (days * 3 + 2).clamp(3, 800)
 }
 
-/// 요청 주기 목록을 실행 가능한 형태로 정리한다.
-///
-/// - `minute_days > 0`(분봉 opt-in)이면 설정된 분봉 주기를 추가한다.
-/// - 분봉 주기를 요청했는데 opt-in 이 없으면 **그 주기를 뺀다.** 그대로 두면
-///   페치 없이 완료로 찍혀 그 키가 영구히 스킵된다(국장에서 "완료됐는데 얕음"으로
-///   반복해서 터졌던 구멍의 미장 판). 조용히 켜지도 않는다 — 1m 전량 walk 은
-///   종목당 수백 콜이라 요청하지 않은 예산을 쓰면 안 된다.
-fn plan_backfill_periods(requested: &[String], minute_days: u32) -> (Vec<String>, Vec<String>) {
-    let mut out: Vec<String> = Vec::new();
-    let mut dropped: Vec<String> = Vec::new();
-    for p in requested {
-        if crate::candle_store::minute_ncnt(p).is_some() && minute_days == 0 {
-            dropped.push(p.clone());
-            continue;
-        }
-        if !out.contains(p) {
-            out.push(p.clone());
-        }
-    }
-    if minute_days > 0 {
-        for p in minute_periods() {
-            if !out.contains(&p) {
-                out.push(p);
-            }
-        }
-    }
-    (out, dropped)
+fn rotate_after<T>(legs: &mut [T], key: impl Fn(&T) -> String, cursor: &str) {
+    let next = legs.partition_point(|leg| key(leg).as_str() <= cursor);
+    legs.rotate_left(next);
+}
+
+pub(crate) fn backfill_periods(root: &str, requested: &[String]) -> Result<Vec<String>> {
+    Ok(plan_backfill_periods(requested, &minute_periods(root)?))
+}
+
+fn plan_backfill_periods(requested: &[String], configured: &[String]) -> Vec<String> {
+    DAILY_PERIODS.iter().copied().chain(configured.iter().map(String::as_str))
+        .filter(|period| requested.is_empty() || requested.iter().any(|p| p == period))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// 주봉·월봉 요청 하한.
@@ -2651,7 +2644,6 @@ async fn backfill_symbol_period(
     state: &EngineState,
     sym: &UsSymbol,
     period: &str,
-    opts: &BackfillOptions,
     progress: &UsProgress,
     budget: &mut RunBudget,
 ) -> Result<BackfillLeg> {
@@ -2683,13 +2675,7 @@ async fn backfill_symbol_period(
         let (guard, meter) = leg_guard(period, budget.walk_call_limit());
 
         let fetched = if let Some(ncnt) = crate::candle_store::minute_ncnt(period) {
-            // `plan_backfill_periods` 가 분봉 opt-in 없는 주기를 이미 빼므로 여기 오면
-            // 반드시 요청된 것이다. 방어적으로 다시 확인해 "페치 없이 완료"를 막는다.
-            anyhow::ensure!(
-                opts.minute_days > 0,
-                "분봉 주기가 실행 목록에 남았는데 깊이 요청이 없다"
-            );
-            // **`minute_days` 를 창으로 쓰지 않는다.** sdate 는 하한(2007) 고정이고
+            // sdate 는 하한(2007) 고정이고
             // 깊이는 LS 응답이 정한다 — `stop_before_local_date` 는 그 하한에 실제로
             // 닿았을 때만 걸리는 안전장치다(실측상 보관이 3~7개월이라 닿지 않는다).
             //
@@ -2704,9 +2690,11 @@ async fn backfill_symbol_period(
                 ncnt,
                 floor,
                 &edate,
-                floor,
+                Some(floor),
+                None,
+                None,
                 allowed,
-                Some(&guard),
+                &guard,
             )
             .await
             .map(|fetched| (fetched, None))
@@ -2852,30 +2840,13 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
         };
     drop(_ledger_permit);
     write_bar_labeling_marker(&state.data_root);
-    let (periods, dropped) = plan_backfill_periods(&opts.periods, opts.minute_days);
-    if !dropped.is_empty() {
-        tracing::warn!(
-            "us candle backfill: 분봉 주기 {dropped:?} 는 minute_days=0(opt-in 없음)이라 뺐다 — \
-             1m 전량 walk 은 종목당 수백 콜이므로 명시 요청에서만 돈다"
-        );
-    }
-    if opts.minute_days > 0 {
-        // 값의 크기가 더 이상 깊이를 정하지 않는다는 사실을 운영 로그에 남긴다 —
-        // `minute_days=20` 을 보낸 사람이 "20일치"를 기대하면 안 된다.
-        let (walk, hard) = backfill_leg_budget("1m");
-        tracing::warn!(
-            "us candle backfill: minute_days={} 는 이제 **깊이가 아니라 opt-in 게이트**다 — \
-             분봉은 하한 {MINUTE_FLOOR_DATE} 까지 LS 응답이 끝날 때까지 판다. \
-             한 런의 operator call guard는 {}이고, 끊기면 resume_edate 로 이어받는다. \
-             레그 하나의 벽시계 상한은 {:?}(경합 없을 때 최대 {}p, 바깥 타임아웃 {:?})이고, \
-             상한에 걸려도 받은 봉은 스토어에 들어간다.",
-            opts.minute_days,
-            call_guard_summary(opts.max_calls),
-            walk,
-            pages_within(walk),
-            hard,
-        );
-    }
+    let periods = match backfill_periods(&state.data_root, &opts.periods) {
+        Ok(periods) => periods,
+        Err(error) => {
+            tracing::warn!("us candle backfill: minute policy unavailable: {error:#}");
+            return;
+        }
+    };
     if periods.is_empty() {
         tracing::warn!("us candle backfill: 실행할 주기가 없다 — 아무것도 하지 않는다");
         return;
@@ -2926,22 +2897,33 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
         .collect();
     // The outer loop is the union, while the two scopes below keep minute
     // expansion from changing the D/W/M/Y denominator.
-    let mut by_symbol: BTreeMap<String, UsSymbol> = daily_symbols
-        .into_iter()
-        .map(|symbol| (symbol.symbol.clone(), symbol))
-        .collect();
+    let mut by_symbol: BTreeMap<String, UsSymbol> = daily_symbols.into_iter()
+        .map(|symbol| (symbol.symbol.clone(), symbol)).collect();
     for symbol in minute_symbols {
         by_symbol.entry(symbol.symbol.clone()).or_insert(symbol);
     }
     let symbols: Vec<UsSymbol> = by_symbol.into_values().collect();
     campaign.freeze(symbols.iter().map(|s| s.symbol.clone()));
-    if has_minute && minute_scope.len() < symbols.len() {
-        tracing::info!(
-            "us candle backfill: immutable minute cohort {}종 / loop union {}종",
-            minute_scope.len(),
-            symbols.len()
-        );
+    let mut legs = Vec::new();
+    let mut minute_legs = Vec::new();
+    for period in &periods {
+        for symbol in &symbols {
+            if crate::candle_store::minute_ncnt(period).is_some() {
+                if minute_scope.contains(&symbol.symbol)
+                    && minute_leg_admitted(&state.data_root, &symbol.symbol, period)
+                {
+                    minute_legs.push((symbol, period));
+                }
+            } else if daily_scope.contains(&symbol.symbol) {
+                legs.push((symbol, period));
+            }
+        }
     }
+    minute_legs.sort_by_key(|(symbol, period)| format!("{}:{period}", symbol.symbol));
+    rotate_after(&mut minute_legs, |(symbol, period)| {
+        format!("{}:{period}", symbol.symbol)
+    }, &progress.minute_cursor);
+    legs.extend(minute_legs);
     // BT-C3-F1: 목록→전체 전환으로 새로 든 종목은 완료 키·재개 커서를 지워 처음부터 다시
     // 받는다(전환 직전 대상이던 종목의 키는 건드리지 않는다). 완료 원장에 영속한 뒤에만
     // 대기를 비운다 — 실패하면 다음 런이 다시 지운다.
@@ -2983,7 +2965,7 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
     progress.errors = 0;
     progress.periods = periods.clone();
     progress.symbols = daily_scope.len();
-    progress.total = planned_leg_total(daily_scope.len(), minute_scope.len(), &periods);
+    progress.total = legs.len();
     progress.budget_max = opts.max_calls;
     progress.budget_left = budget.remaining;
     progress.started_at = Utc::now().to_rfc3339();
@@ -2991,12 +2973,13 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
     progress.stopped_because = String::new();
     if opts.force {
         let before = progress.completed.len();
-        let touched = |k: &String| periods.iter().any(|p| k.ends_with(&format!(":{p}")));
-        let remove_count = progress.completed.iter().filter(|key| touched(key)).count();
-        if remove_count > 0 {
-            let event = CompletionJournalEvent::RemovePeriods {
-                periods: periods.clone(),
-            };
+        let scope: HashSet<_> = legs.iter().map(|(sym, period)| {
+            format!("us:{}:{period}", sym.symbol)
+        }).collect();
+        let touched = |key: &String| scope.contains(key);
+        let keys: Vec<_> = progress.completed.iter().filter(|key| touched(key)).cloned().collect();
+        if !keys.is_empty() {
+            let event = CompletionJournalEvent::RemoveKeys { keys };
             if let Err(error) = append_completion_event(&state.data_root, &event) {
                 // 완료 원장을 지우지 못했는데 메모리만 재큐하면 재기동 때 다시 완료로
                 // 살아난다. 데이터 호출 전에 런을 중단해 force의 의미를 보존한다.
@@ -3027,246 +3010,230 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
     }
     // 결함6: `done` 은 이번 런의 분모(`total`)와 같은 범위의 완료 키만 센다 — 완료 원장은
     // 수집 대상이 바뀌어도 누적이라 `completed.len()` 은 `total` 을 넘을 수 있다.
-    progress.done = periods
-        .iter()
-        .map(|period| {
-            let scope = if crate::candle_store::minute_ncnt(period).is_some() {
-                &minute_scope
-            } else {
-                &daily_scope
-            };
-            scope
-                .iter()
-                .filter(|symbol| progress.completed.contains(&format!("us:{symbol}:{period}")))
-                .count()
-        })
-        .sum();
+    progress.done = legs.iter().filter(|(sym, period)| {
+        progress.completed.contains(&format!("us:{}:{period}", sym.symbol))
+    }).count();
     save_progress(&state.data_root, &progress);
 
     let mut last_checkpoint = tokio::time::Instant::now() - std::time::Duration::from_secs(5);
     let mut removed_legs = 0usize;
-    'outer: for sym in &symbols {
-        for period in &periods {
-            if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
-            // 분봉 레그는 좁힌 유니버스에서만 돈다. **`completed` 에 찍지 않고
-            // 그냥 건너뛴다** — 페치 없이 완료로 기록하면 나중에 범위를 넓혀도
-            // 그 키가 영구히 스킵된다(국장에서 "완료됐는데 얕음"으로 반복해서
-            // 터졌던 구멍과 같은 형태다).
-            if crate::candle_store::minute_ncnt(period).is_some()
-                && !minute_scope.contains(&sym.symbol)
-            {
-                continue;
-            }
-            if crate::candle_store::minute_ncnt(period).is_none()
-                && !daily_scope.contains(&sym.symbol)
-            {
-                continue;
-            }
-            if budget.exhausted() {
-                tracing::warn!(
-                    "us candle backfill: operator call guard {}개 소진(명목 LS 전송 {:.0}초) — 여기서 멈추고 다음 런이 이어받는다",
-                    opts.max_calls,
-                    budget.nominal_send_seconds()
+    'outer: for (sym, period) in legs {
+        if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
+        let minute = crate::candle_store::minute_ncnt(period).is_some();
+        if budget.exhausted() {
+            tracing::warn!(
+                "us candle backfill: operator call guard {}개 소진(명목 LS 전송 {:.0}초) — 여기서 멈추고 다음 런이 이어받는다",
+                opts.max_calls,
+                budget.nominal_send_seconds()
+            );
+            progress.stopped_because = "runaway_guard".to_string();
+            break 'outer;
+        }
+        let key = format!("us:{}:{}", sym.symbol, period);
+        if progress.completed.contains(&key) {
+            continue;
+        }
+        yield_to_regular_update(&state.data_root, "backfill").await;
+        if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
+        if crate::candle_store::collection_gate::paused(&state.data_root) { progress.stopped_because="collectors_paused".into(); break 'outer; }
+        // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지 않는다 —
+        // 다시 추가하면 같은 키·재개 커서로 이어 받는다.
+        if if minute {
+            !minute_leg_admitted(&state.data_root, &sym.symbol, period)
+        } else {
+            us_leg_removed(&state.data_root, &sym.symbol).is_some()
+        } {
+            removed_legs += 1;
+            continue;
+        }
+        // 남은 예산이 이 키의 **실측 기대치**보다 적으면 시작하지 않는다. 시작해도
+        // 데이터가 유실되지는 않지만(BudgetClamped + resume_edate), 온전한 예산으로
+        // 이어서 파는 편이 페이지 겹침이 적다. 예산 자체가 기대치보다 작은 수동
+        // 구성에서는 미루면 영원히 안 도니 그때는 시작한다.
+        let expected = expected_pages(&progress, period);
+        if should_defer_backfill_key(budget.remaining, opts.max_calls, expected) {
+            tracing::info!(
+                "us candle backfill: 남은 예산 {}콜 < {key} 기대 {expected}p — \
+                 여기서 멈춘다(다음 런이 온전한 예산으로 이어받는다)",
+                budget.remaining
+            );
+            progress.stopped_because = format!("deferred_key:{key}");
+            break 'outer;
+        }
+        // **분봉만의 추가 하한.** 재개 커서가 `oldest`(같은 날 재요청)라, 한 레그가
+        // 하루치도 못 받으면 커서가 제자리라 다음 런도 같은 결과다 — 런마다
+        // 게이트만 태우는 비진전 루프가 된다. `should_defer_backfill_key` 는
+        // `remaining == max_calls` 인 첫 키를 일부러 통과시키므로
+        // (`max_calls=2` 같은 수동 구성) 그 구멍을 여기서 막는다.
+        let allowed_now = budget.page_limit(CHART_RUNAWAY_PAGE_CAP);
+        if budget.limited && minute_leg_pages_too_small(period, allowed_now) {
+            tracing::warn!(
+                "us candle backfill: 남은 예산 {}콜로는 {key} 가 하루치({MINUTE_MIN_LEG_PAGES}p)도 \
+                 못 받는다 — 시작하면 재개 커서가 제자리라 진전이 없다. 예산을 키워 다시 부를 것.",
+                budget.remaining
+            );
+            progress.stopped_because = format!("minute_budget_too_small:{key}");
+            break 'outer;
+        }
+        progress.current = key.clone();
+        progress.updated_at = Utc::now().to_rfc3339();
+        progress.budget_left = budget.remaining;
+        if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
+            save_progress(&state.data_root, &progress);
+            last_checkpoint = tokio::time::Instant::now();
+        }
+        if minute {
+            progress.minute_cursor = format!("{}:{period}", sym.symbol);
+        }
+        match backfill_symbol_period(&state, sym, period, &progress, &mut budget).await {
+            Ok(leg) => {
+                tracing::debug!(
+                    "us candle backfill {key}: 스토어 {}행, 바닥 {}, {:?}",
+                    leg.rows,
+                    leg.oldest,
+                    leg.stop.kind
                 );
-                progress.stopped_because = "runaway_guard".to_string();
-                break 'outer;
-            }
-            let key = format!("us:{}:{}", sym.symbol, period);
-            if progress.completed.contains(&key) {
-                continue;
-            }
-            yield_to_regular_update(&state.data_root, "backfill").await;
-            if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
-            if crate::candle_store::collection_gate::paused(&state.data_root) { progress.stopped_because="collectors_paused".into(); break 'outer; }
-            // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지 않는다 —
-            // 다시 추가하면 같은 키·재개 커서로 이어 받는다.
-            if us_leg_removed(&state.data_root, &sym.symbol).is_some() {
-                removed_legs += 1;
-                continue;
-            }
-            // 남은 예산이 이 키의 **실측 기대치**보다 적으면 시작하지 않는다. 시작해도
-            // 데이터가 유실되지는 않지만(BudgetClamped + resume_edate), 온전한 예산으로
-            // 이어서 파는 편이 페이지 겹침이 적다. 예산 자체가 기대치보다 작은 수동
-            // 구성에서는 미루면 영원히 안 도니 그때는 시작한다.
-            let expected = expected_pages(&progress, period);
-            if should_defer_backfill_key(budget.remaining, opts.max_calls, expected) {
-                tracing::info!(
-                    "us candle backfill: 남은 예산 {}콜 < {key} 기대 {expected}p — \
-                     여기서 멈춘다(다음 런이 온전한 예산으로 이어받는다)",
-                    budget.remaining
-                );
-                progress.stopped_because = format!("deferred_key:{key}");
-                break 'outer;
-            }
-            // **분봉만의 추가 하한.** 재개 커서가 `oldest`(같은 날 재요청)라, 한 레그가
-            // 하루치도 못 받으면 커서가 제자리라 다음 런도 같은 결과다 — 런마다
-            // 게이트만 태우는 비진전 루프가 된다. `should_defer_backfill_key` 는
-            // `remaining == max_calls` 인 첫 키를 일부러 통과시키므로
-            // (`max_calls=2` 같은 수동 구성) 그 구멍을 여기서 막는다.
-            let allowed_now = budget.page_limit(CHART_RUNAWAY_PAGE_CAP);
-            if budget.limited && minute_leg_pages_too_small(period, allowed_now) {
-                tracing::warn!(
-                    "us candle backfill: 남은 예산 {}콜로는 {key} 가 하루치({MINUTE_MIN_LEG_PAGES}p)도 \
-                     못 받는다 — 시작하면 재개 커서가 제자리라 진전이 없다. 예산을 키워 다시 부를 것.",
-                    budget.remaining
-                );
-                progress.stopped_because = format!("minute_budget_too_small:{key}");
-                break 'outer;
-            }
-            progress.current = key.clone();
-            progress.updated_at = Utc::now().to_rfc3339();
-            progress.budget_left = budget.remaining;
-            if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
-                save_progress(&state.data_root, &progress);
-                last_checkpoint = tokio::time::Instant::now();
-            }
-            match backfill_symbol_period(&state, sym, period, &opts, &progress, &mut budget).await {
-                Ok(leg) => {
-                    tracing::debug!(
-                        "us candle backfill {key}: 스토어 {}행, 바닥 {}, {:?}",
-                        leg.rows,
-                        leg.oldest,
-                        leg.stop.kind
-                    );
-                    progress.observe_source_bottom(period, &leg.oldest);
-                    if leg.complete() {
-                        let record = CompletionRecord {
-                            at: Utc::now().to_rfc3339(),
-                            stop: leg.stop.clone(),
-                            oldest: leg.oldest.clone(),
-                            rows: leg.rows,
-                        };
-                        progress.completed.insert(key.clone());
-                        progress.completions.insert(key.clone(), record.clone());
-                        let event = CompletionJournalEvent::Upsert {
-                            key: key.clone(),
-                            record: Some(record),
-                        };
-                        if let Err(error) = append_completion_event(&state.data_root, &event) {
-                            // 스토어 행은 이미 안전하게 병합됐다. 완료 표식만 되돌리면
-                            // 다음 런이 멱등 재조회하므로 근거 없는 완료보다 안전하다.
-                            progress.completed.remove(&key);
-                            progress.completions.remove(&key);
-                            progress.errors += 1;
-                            tracing::error!(
-                                "us candle backfill {key}: 완료 저널 기록 실패 — 완료로 찍지 않는다: {error}"
-                            );
-                        } else {
-                            progress.truncated.remove(&key);
-                            progress.runaway_hits.remove(&key);
-                            progress.resume_edate.remove(&key);
-                            progress.transient_streak.remove(&key);
-                            // 실측 페이지 비용은 **완료된 레그에서만** 표본으로 삼는다.
-                            progress.observe_page_cost(period, leg.stop.pages);
-                            maybe_compact_completion_ledger(&state.data_root, &progress);
-                        }
+                progress.observe_source_bottom(period, &leg.oldest);
+                if leg.complete() {
+                    let record = CompletionRecord {
+                        at: Utc::now().to_rfc3339(),
+                        stop: leg.stop.clone(),
+                        oldest: leg.oldest.clone(),
+                        rows: leg.rows,
+                    };
+                    progress.completed.insert(key.clone());
+                    progress.completions.insert(key.clone(), record.clone());
+                    let event = CompletionJournalEvent::Upsert {
+                        key: key.clone(),
+                        record: Some(record),
+                    };
+                    if let Err(error) = append_completion_event(&state.data_root, &event) {
+                        // 스토어 행은 이미 안전하게 병합됐다. 완료 표식만 되돌리면
+                        // 다음 런이 멱등 재조회하므로 근거 없는 완료보다 안전하다.
+                        progress.completed.remove(&key);
+                        progress.completions.remove(&key);
+                        progress.errors += 1;
+                        tracing::error!(
+                            "us candle backfill {key}: 완료 저널 기록 실패 — 완료로 찍지 않는다: {error}"
+                        );
                     } else {
-                        // **완료로 찍지 않는다.** 어디까지 팠는지와 왜 멈췄는지를
-                        // 남겨야 다음 런이 처음부터가 아니라 그 지점부터 이어받는다.
-                        tracing::warn!(
-                            "us candle backfill {key}: 완료 보류 — {}",
+                        progress.truncated.remove(&key);
+                        progress.runaway_hits.remove(&key);
+                        progress.resume_edate.remove(&key);
+                        progress.transient_streak.remove(&key);
+                        // 실측 페이지 비용은 **완료된 레그에서만** 표본으로 삼는다.
+                        progress.observe_page_cost(period, leg.stop.pages);
+                        maybe_compact_completion_ledger(&state.data_root, &progress);
+                    }
+                } else {
+                    // **완료로 찍지 않는다.** 어디까지 팠는지와 왜 멈췄는지를
+                    // 남겨야 다음 런이 처음부터가 아니라 그 지점부터 이어받는다.
+                    tracing::warn!(
+                        "us candle backfill {key}: 완료 보류 — {}",
+                        leg.stop.short()
+                    );
+                    if leg.stop.resume_edate.is_empty() {
+                        progress.resume_edate.remove(&key);
+                    } else {
+                        progress
+                            .resume_edate
+                            .insert(key.clone(), leg.stop.resume_edate.clone());
+                    }
+                    if leg.stop.kind == StopKind::RunawayCap {
+                        progress.runaway_hits.insert(key.clone(), leg.stop.clone());
+                        tracing::error!(
+                            "us candle backfill {key}: 폭주 방어선에 걸렸다 — \
+                             LS 응답 종료 규약이 바뀌었을 수 있다. {}",
                             leg.stop.short()
                         );
-                        if leg.stop.resume_edate.is_empty() {
-                            progress.resume_edate.remove(&key);
-                        } else {
-                            progress
-                                .resume_edate
-                                .insert(key.clone(), leg.stop.resume_edate.clone());
-                        }
-                        if leg.stop.kind == StopKind::RunawayCap {
-                            progress.runaway_hits.insert(key.clone(), leg.stop.clone());
+                    }
+                    progress.transient_streak.remove(&key);
+                    progress.truncated.insert(key.clone(), leg.stop.clone());
+                }
+            }
+            Err(err) if err.is::<MinuteCollectionUnavailable>() || err.is::<collection_gate::CollectorsPaused>() => {
+                removed_legs += 1;
+            }
+            Err(err) => {
+                progress.errors += 1;
+                // **일시 장애를 끝으로 승격시키지 않는다.** 재시도 소진은 타입으로
+                // 구분되므로(`OverseasThrottleExhausted`) 사유를 그대로 남기고
+                // 다음 런이 같은 `resume_edate` 로 이어받는다.
+                //
+                // 예산은 이미 차감됐다(`backfill_symbol_period` 의
+                // `budget.spend_calls`) — 레그 계량기가 성공/실패와 무관하게 게이트
+                // 통과 횟수를 세므로 Err 레그의 콜도 `max_calls` 안에 들어온다.
+                // 종전에는 `?` 가 먼저 반환해 그 콜이 통째로 예산 밖이었다.
+                //
+                // 벽시계 절단은 이제 Err 가 아니라 정상 반환이다
+                // ([`OverseasWalkGuard`]) — 받은 봉이 스토어에 들어가고 커서가
+                // 전진한다. 여기 남는 Err 는 자격증명/토큰/지속 throttle 뿐이다.
+                let stop = match err.downcast_ref::<OverseasThrottleExhausted>() {
+                    Some(t) => {
+                        let streak = progress.transient_streak.entry(key.clone()).or_insert(0);
+                        *streak += 1;
+                        let n = *streak;
+                        if n >= TRANSIENT_STREAK_ALARM {
                             tracing::error!(
-                                "us candle backfill {key}: 폭주 방어선에 걸렸다 — \
-                                 LS 응답 종료 규약이 바뀌었을 수 있다. {}",
-                                leg.stop.short()
+                                "us candle backfill {key}: throttle 재시도 소진이 {n}런 연속이다 — \
+                                 끝으로 확정하지 않는다(자료 없음은 200+0행으로 온다). 브로커/게이트를 봐야 한다."
                             );
                         }
+                        StopReason {
+                            kind: StopKind::TransientExhausted,
+                            pages: t.pages,
+                            signal: None,
+                            oldest: String::new(),
+                            floor: String::new(),
+                            // 커서를 되돌리지 않는다 — 같은 지점을 다시 시도한다.
+                            resume_edate: progress
+                                .resume_edate
+                                .get(&key)
+                                .cloned()
+                                .unwrap_or_default(),
+                            retries: t.retries,
+                            note: format!(
+                                "{n}런 연속 throttle/HTTP 오류 — 끝이 아니다: {}",
+                                t.last_body
+                            ),
+                        }
+                    }
+                    None => {
                         progress.transient_streak.remove(&key);
-                        progress.truncated.insert(key.clone(), leg.stop.clone());
-                    }
-                }
-                Err(err) => {
-                    progress.errors += 1;
-                    // **일시 장애를 끝으로 승격시키지 않는다.** 재시도 소진은 타입으로
-                    // 구분되므로(`OverseasThrottleExhausted`) 사유를 그대로 남기고
-                    // 다음 런이 같은 `resume_edate` 로 이어받는다.
-                    //
-                    // 예산은 이미 차감됐다(`backfill_symbol_period` 의
-                    // `budget.spend_calls`) — 레그 계량기가 성공/실패와 무관하게 게이트
-                    // 통과 횟수를 세므로 Err 레그의 콜도 `max_calls` 안에 들어온다.
-                    // 종전에는 `?` 가 먼저 반환해 그 콜이 통째로 예산 밖이었다.
-                    //
-                    // 벽시계 절단은 이제 Err 가 아니라 정상 반환이다
-                    // ([`OverseasWalkGuard`]) — 받은 봉이 스토어에 들어가고 커서가
-                    // 전진한다. 여기 남는 Err 는 자격증명/토큰/지속 throttle 뿐이다.
-                    let stop = match err.downcast_ref::<OverseasThrottleExhausted>() {
-                        Some(t) => {
-                            let streak = progress.transient_streak.entry(key.clone()).or_insert(0);
-                            *streak += 1;
-                            let n = *streak;
-                            if n >= TRANSIENT_STREAK_ALARM {
-                                tracing::error!(
-                                    "us candle backfill {key}: throttle 재시도 소진이 {n}런 연속이다 — \
-                                     끝으로 확정하지 않는다(자료 없음은 200+0행으로 온다). 브로커/게이트를 봐야 한다."
-                                );
-                            }
-                            StopReason {
-                                kind: StopKind::TransientExhausted,
-                                pages: t.pages,
-                                signal: None,
-                                oldest: String::new(),
-                                floor: String::new(),
-                                // 커서를 되돌리지 않는다 — 같은 지점을 다시 시도한다.
-                                resume_edate: progress
-                                    .resume_edate
-                                    .get(&key)
-                                    .cloned()
-                                    .unwrap_or_default(),
-                                retries: t.retries,
-                                note: format!(
-                                    "{n}런 연속 throttle/HTTP 오류 — 끝이 아니다: {}",
-                                    t.last_body
-                                ),
-                            }
+                        StopReason {
+                            kind: StopKind::BudgetClamped,
+                            pages: 0,
+                            signal: None,
+                            oldest: String::new(),
+                            floor: String::new(),
+                            resume_edate: progress
+                                .resume_edate
+                                .get(&key)
+                                .cloned()
+                                .unwrap_or_default(),
+                            retries: 0,
+                            note: format!("페치 실패 — {err}"),
                         }
-                        None => {
-                            progress.transient_streak.remove(&key);
-                            StopReason {
-                                kind: StopKind::BudgetClamped,
-                                pages: 0,
-                                signal: None,
-                                oldest: String::new(),
-                                floor: String::new(),
-                                resume_edate: progress
-                                    .resume_edate
-                                    .get(&key)
-                                    .cloned()
-                                    .unwrap_or_default(),
-                                retries: 0,
-                                note: format!("페치 실패 — {err}"),
-                            }
-                        }
-                    };
-                    tracing::debug!("us candle backfill {key} 실패: {err}");
-                    progress.truncated.insert(key.clone(), stop);
-                    if stop_on_ls_collection_error("backfill", err) {
-                        progress.stopped_because = "provider_breaker".into();
-                        break 'outer;
                     }
-                    // Credential/token/local errors may return before any awaited I/O.
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                };
+                tracing::debug!("us candle backfill {key} 실패: {err}");
+                progress.truncated.insert(key.clone(), stop);
+                if stop_on_ls_collection_error("backfill", err) {
+                    progress.stopped_because = "provider_breaker".into();
+                    break 'outer;
                 }
+                // Credential/token/local errors may return before any awaited I/O.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
-            // 이 레그는 시작 때 미완이었다 — 이번에 완료됐으면 범위 안 완료가 하나 는다.
-            if progress.completed.contains(&key) {
-                progress.done += 1;
-            }
-            progress.budget_left = budget.remaining;
-            if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
-                save_progress(&state.data_root, &progress);
-                last_checkpoint = tokio::time::Instant::now();
-            }
+        }
+        // 이 레그는 시작 때 미완이었다 — 이번에 완료됐으면 범위 안 완료가 하나 는다.
+        if progress.completed.contains(&key) {
+            progress.done += 1;
+        }
+        progress.budget_left = budget.remaining;
+        if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
+            save_progress(&state.data_root, &progress);
+            last_checkpoint = tokio::time::Instant::now();
         }
     }
     if shutdown_gate::is_shutting_down(&state.data_root) {
@@ -3337,10 +3304,7 @@ pub fn start_target_campaign(state: Arc<EngineState>, trigger: &str) -> bool {
             return false;
         }
     };
-    let opts = BackfillOptions {
-        minute_days: 1,
-        ..BackfillOptions::default()
-    };
+    let opts = BackfillOptions::default();
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "us_backfill");
     let was_pending = TARGET_CAMPAIGN_PENDING.swap(false, Ordering::SeqCst);
@@ -3435,11 +3399,14 @@ fn verified_daily_zero(fetch: &OverseasChartFetch, target_trading_date: &str) ->
         && target.volume == 0.0
 }
 
-fn incremental_minute_bounds(edate: &str, target_trading_date: &str) -> (String, String) {
-    (
-        us_session::shift_yyyymmdd(edate, -6),
-        target_trading_date.replace('-', ""),
-    )
+fn incremental_minute_bounds(target: &str) -> Result<(String, String, i64)> {
+    let target = NaiveDate::parse_from_str(target, "%Y-%m-%d")?;
+    let previous = target - Duration::days(1);
+    Ok((
+        previous.format("%Y%m%d").to_string(),
+        target.format("%Y%m%d").to_string(),
+        us_session::local_naive_to_epoch(previous.and_hms_opt(20, 0, 0).unwrap()),
+    ))
 }
 
 /// Canonical daily requests end at their frozen target. The existing optional
@@ -3465,7 +3432,7 @@ fn update_provider_gaps(
         (plan.start.clone(), plan.end.clone())
     } else if period == "D" {
         ((target_date - Duration::days(daily_back_days)).to_string(), target.into())
-    } else if period == "1m" {
+    } else if crate::candle_store::minute_ncnt(period).is_some() {
         (target.into(), target.into())
     } else {
         let (start, end) = crate::candle_expectations::Timeframe::parse(period)?.bounds(target_date)?;
@@ -3484,7 +3451,7 @@ pub(crate) fn provider_gaps_in_range(
         .or_else(|_| NaiveDate::parse_from_str(raw, "%Y%m%d"));
     let start = parse(start)?;
     let end = parse(end)?;
-    let bounds = if period == "1m" {
+    let bounds = if crate::candle_store::minute_ncnt(period).is_some() {
         (
             us_session::local_naive_to_epoch((start - Duration::days(1)).and_hms_opt(20, 0, 0).unwrap()),
             us_session::local_naive_to_epoch(end.and_hms_opt(20, 0, 0).unwrap()) - 1,
@@ -3518,41 +3485,48 @@ async fn update_symbol_period(
         slot = collection_gate::enter(state, period) => slot?,
     };
     crate::candle_provenance::scope(async {
-        let edate = us_session::today_local_yyyymmdd();
         if let Some(ncnt) = crate::candle_store::minute_ncnt(period) {
-            // 2 거래일 창(캘린더 6일)이면 주말·연휴를 건너 방금 닫힌 세션을 반드시 덮는다.
-            let (sdate, stop_before) = incremental_minute_bounds(&edate, target_trading_date);
+            let (sdate, minute_edate, floor) = incremental_minute_bounds(target_trading_date)?;
             let pages = budget.page_limit(minute_seed_pages(2));
-            let (guard, meter) = leg_guard(period, budget.walk_call_limit());
-            // The request keeps a multi-day sdate because LS interprets sdate==edate
-            // as "no lower bound". Pagination, however, stops as soon as the page
-            // crosses the exact target trading date: the canonical store already
-            // owns everything older. This is the measured hot-path reduction from
-            // roughly 190 pages to 66 pages for 25 symbols.
+            let (mut guard, meter) = leg_guard(period, budget.walk_call_limit());
+            let (resume, deadline) = incremental::MINUTE_WALK.try_with(Clone::clone).unwrap_or_default();
+            if let Some(deadline) = deadline {
+                guard.deadline = Some(guard.deadline.map_or(deadline, |walk| walk.min(deadline)));
+            }
             let fetched = fetch_minute(
                 state,
                 sym,
                 ncnt,
                 &sdate,
-                &edate,
-                &stop_before,
+                &minute_edate,
+                None,
+                Some(floor),
+                resume.as_ref().map(|resume| &resume.cursor),
                 pages,
-                Some(&guard),
+                &guard,
             )
             .await;
             // 백필과 같은 규율 — 실패해도 게이트를 쓴 만큼은 예산에서 뺀다.
             budget.spend_calls(meter.load(std::sync::atomic::Ordering::Relaxed));
             let fetched = fetched?;
             let bars = to_store_candles(&fetched.candles);
-            let badrows=crate::provider_bad_rows::ingestion::captured_ls(&state.data_root,&sym.symbol,period)?;
-            let complete = (!bars.is_empty() || badrows.labels.iter().any(|l|l.bad_item_id.is_some()))
-                && !fetched.truncated
-                && (fetched.end_signal.is_some() || fetched.reached_floor)
-                && fetched.candles.iter().any(|c| c.trading_date == target_trading_date);
+            let observed_target = resume.is_some_and(|resume| resume.observed_target)
+                || fetched.candles.iter().any(|c| c.trading_date == target_trading_date);
+            let complete = observed_target && !fetched.truncated
+                && (fetched.end_signal.is_some() || fetched.reached_floor);
             let write = merge_write(&state.data_root, period, &sym.symbol, &bars);
             let stored_rows = if complete { write.await? } else {
                 crate::candle_wal::collection_scope(String::new(), write).await?
             };
+            if let Some(cursor) = fetched.minute_continuation {
+                return Err(incremental::MinuteWalkDeferred {
+                    resume: incremental::MinuteResume { cursor, observed_target },
+                    policy_retired: fetched.collection_interrupted,
+                }.into());
+            }
+            if fetched.collection_interrupted {
+                return Err(MinuteCollectionUnavailable.into());
+            }
             anyhow::ensure!(complete,
                 "ls_no_data_without_proof: target minute walk missing or incomplete");
             return Ok(UpdatePeriodOutcome {
@@ -3673,34 +3647,32 @@ pub(crate) fn committed_target_proofs(
     symbol: &str,
     target: &str,
 ) -> Result<Vec<String>> {
-    if crate::provider_bad_rows::path(root).try_exists()? {
-        let gaps=provider_gaps_in_range(root, symbol, period, target, target)?;
-        if !gaps.item_ids.is_empty() && !crate::candle_csv::read(&csv_path(root,period,symbol))?.iter().any(|r|
-            (if period=="1m" {us_session::at(r.candle.ts).trading_date} else {chrono::DateTime::from_timestamp(r.candle.ts,0).map(|d|d.date_naive().to_string()).unwrap_or_default()})==target) {
-            return Ok(vec![]);
-        }
-    }
     let path = csv_path(root, period, symbol);
+    let rows = crate::candle_csv::read(&path)?;
+    let minute = crate::candle_store::minute_ncnt(period).is_some();
+    let belongs_to_target = |ts| {
+        if minute {
+            us_session::at(ts).trading_date == target
+        } else {
+            chrono::DateTime::from_timestamp(ts, 0)
+                .is_some_and(|date| date.date_naive().to_string() == target)
+        }
+    };
+    if crate::provider_bad_rows::path(root).try_exists()?
+        && !rows.iter().any(|row| belongs_to_target(row.candle.ts))
+        && !provider_gaps_in_range(root, symbol, period, target, target)?.item_ids.is_empty()
+    {
+        return Ok(vec![]);
+    }
     let coordinate = crate::candle_wal::coordinate(root, &path)?;
     anyhow::ensure!(
         crate::candle_wal::is_committed(root, &coordinate),
         "target WAL not committed/applied"
     );
-    let rows = crate::candle_csv::read(&path)?;
     crate::candle_provenance::verify(root, &coordinate, &rows)?;
-    let minute = crate::candle_store::minute_ncnt(period).is_some();
     let ids: std::collections::BTreeSet<_> = rows
         .iter()
-        .filter(|r| {
-            let day = if minute {
-                us_session::at(r.candle.ts).trading_date
-            } else {
-                chrono::DateTime::from_timestamp(r.candle.ts, 0)
-                    .map(|d| d.date_naive().to_string())
-                    .unwrap_or_default()
-            };
-            day == target && r.source != "legacy_unattributed" && !r.proof_id.is_empty()
-        })
+        .filter(|r| belongs_to_target(r.candle.ts) && r.source != "legacy_unattributed" && !r.proof_id.is_empty())
         .map(|r| r.proof_id.clone())
         .collect();
     anyhow::ensure!(!ids.is_empty(), "target row provenance missing");
@@ -3904,13 +3876,24 @@ pub(crate) fn test_update_manifest(
     )
 }
 
-/// 계획 → 실행 레그 목록. **핫 레그가 전부 앞에 온다** — 예산이 모자라 중간에
-/// 멈추면 잘리는 쪽은 언제나 콜드여야 한다(분봉 5일 신선도가 하드 요구이고,
-/// 콜드는 잘려도 다음 런이 같은 커서에서 이어받는다).
-fn build_requested_update_legs(
+/// Builds daily-family work before minutes. A frozen manifest is resumed as written.
+#[cfg(test)]
+fn update_periods() -> Vec<String> {
+    // Default fixture expectation used by the legacy startup-admission test.
+    ["D", "W", "M", "Y", "1m", "3m", "5m", "10m", "15m", "30m", "60m"]
+        .into_iter().map(str::to_owned).collect()
+}
+
+#[cfg(test)]
+fn build_requested_update_legs(plan: &UpdatePlan, date: NaiveDate, minute_members: &[UsSymbol]) -> Vec<UpdateLeg> {
+    build_update_legs_for_periods(plan, date, minute_members, &["1m".into()])
+}
+
+fn build_update_legs_for_periods(
     plan: &UpdatePlan,
     target_date: NaiveDate,
     minute_members: &[UsSymbol],
+    minutes: &[String],
 ) -> Vec<UpdateLeg> {
     let mut legs = vec![];
     let mut add = |symbol: &UsSymbol, period: &str, tier, daily_back_days| {
@@ -3931,19 +3914,8 @@ fn build_requested_update_legs(
         });
     };
     for sym in &plan.hot {
-        for period in update_periods()
-            .into_iter()
-            .filter(|period| crate::candle_store::minute_ncnt(period).is_none())
-        {
-            add(sym, &period, UpdateTier::Hot, UPDATE_HOT_DAILY_BACK_DAYS);
-        }
-    }
-    for sym in minute_members {
-        for period in update_periods()
-            .into_iter()
-            .filter(|period| crate::candle_store::minute_ncnt(period).is_some())
-        {
-            add(sym, &period, UpdateTier::Hot, UPDATE_HOT_DAILY_BACK_DAYS);
+        for period in DAILY_PERIODS {
+            add(sym, period, UpdateTier::Hot, UPDATE_HOT_DAILY_BACK_DAYS);
         }
     }
     let back = cold_daily_back_days(plan.rotation_days);
@@ -3958,6 +3930,11 @@ fn build_requested_update_legs(
     for period in cold_tier_periods().into_iter().filter(|p| p != "D") {
         for sym in &plan.boundary_cold {
             add(sym, &period, UpdateTier::BoundaryCold, back);
+        }
+    }
+    for sym in minute_members {
+        for period in minutes {
+            add(sym, period, UpdateTier::Hot, UPDATE_HOT_DAILY_BACK_DAYS);
         }
     }
     legs
@@ -4059,6 +4036,16 @@ struct SupersededDailyCampaign {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UsUpdateState {
+    /// Last visited minute coordinate's symbol and period, independent of its bucket.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    minute_cursor: String,
+    /// Last minute coordinate dispatched by the shared current/carry rotation.
+    /// Persisted so a restart continues the fair backlog sweep instead of
+    /// restarting at the first symbol.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    minute_rotation_cursor: String,
+    // Alternate the single minute slot when both current and carry work are due.
+    carry_minute_first: bool,
     journal: parallel_update::Journal,
     /// Observation-only error. Never deserialize an error into writable state.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -4411,19 +4398,20 @@ async fn run_update_at(state: Arc<EngineState>, max_calls: u32, now: chrono::Dat
     let started = now + chrono::Duration::from_std(admission_started.elapsed()).unwrap_or_default();
     drop(permit);
     run_daily_update(state.clone(), max_calls, started).await;
-    run_period_after_daily(&state, max_calls).await;
+    if matches!(current_update_state(&state.data_root).stopped_because.as_str(),
+        "boundary_not_due" | "target_already_complete")
+    {
+        run_period_after_daily(&state, max_calls).await;
+    }
 }
 
 async fn run_period_after_daily(state: &Arc<EngineState>, max_calls: u32) {
     let Ok(daily) = checked_update_state(&state.data_root, false) else {
         return;
     };
-    if daily.execution_settled
-        || matches!(
-            daily.stopped_because.as_str(),
-            "boundary_not_due" | "target_already_complete"
-        )
-    {
+    if daily.execution_settled || matches!(
+        daily.stopped_because.as_str(), "boundary_not_due" | "target_already_complete"
+    ) {
         if let Err(error) = period_completion::run_campaign(state, max_calls).await {
             tracing::warn!("us period campaign pending: {error:#}");
         }
@@ -4509,6 +4497,21 @@ fn prepare_daily_target(
                 .get_or_insert_with(|| settled_at.clone());
         }
     }
+    if let Some(leg) = st.frozen_legs.iter().take(st.next_leg).rev()
+        .find(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
+    {
+        next.minute_cursor = minute_order_key(leg);
+    }
+    for original in st.frozen_legs.iter().skip(st.next_leg) {
+        if crate::candle_store::minute_ncnt(&original.period).is_none() {
+            continue;
+        }
+        let leg = incremental::normalized_legacy_leg(st, original);
+        let id = incremental::key(&leg);
+        if !st.journal.settled.contains_key(&id) {
+            next.isolated.entry(id).or_insert_with(|| incremental::fresh(st, &leg));
+        }
+    }
     next.campaign_id = replacement_id;
     next.target_date = latest;
     next.denominator = None;
@@ -4555,11 +4558,17 @@ fn replacement_is_pending(st: &UsUpdateState) -> bool {
         })
 }
 
+fn minute_order_key(leg: &UpdateLeg) -> String {
+    format!("{}:{}", leg.symbol.symbol, leg.period)
+}
+
 fn plan_daily_update_work(
+    root: &str,
     mut universe: Vec<UsSymbol>,
     target: NaiveDate,
     start_symbol: Option<&str>,
-) -> (UpdatePlan, Vec<UpdateLeg>) {
+    minute_cursor: &str,
+) -> Result<(UpdatePlan, Vec<UpdateLeg>)> {
     if let Some(symbol) = start_symbol {
         // The catalog is sorted; if the symbol was removed, start at its
         // successor. With no successor, the sorted order already wraps.
@@ -4567,10 +4576,17 @@ fn plan_daily_update_work(
         universe.rotate_left(start);
     }
     let plan = target_plan(universe);
-    let mut legs = build_requested_update_legs(&plan, target, &plan.hot);
-    legs.retain(|leg| !matches!(leg.period.as_str(), "W" | "M" | "Y"));
-    legs.sort_by_key(|leg| leg.period != "D");
-    (plan, legs)
+    let minutes = minute_periods(root)?;
+    let mut legs = build_update_legs_for_periods(&plan, target, &plan.hot, &minutes);
+    legs.retain(|leg| {
+        leg.period == "D" || (crate::candle_store::minute_ncnt(&leg.period).is_some()
+            && minute_leg_admitted(root, &leg.symbol.symbol, &leg.period))
+    });
+    let minute_start = legs.partition_point(|leg| leg.period == "D");
+    let minute_legs = &mut legs[minute_start..];
+    minute_legs.sort_by_key(minute_order_key);
+    rotate_after(minute_legs, minute_order_key, minute_cursor);
+    Ok((plan, legs))
 }
 
 async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chrono::DateTime<Utc>) {
@@ -4586,7 +4602,10 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     // 참조로 끝까지 가고, 새 캠페인은 참조 없이 수집 대상을 구성원으로 쓴다(C3).
     let minute_reference = st.minute_cohort_manifest_ref.clone();
     let legacy_regular_zero = !st.regular_zero_scope_checked && !st.daily_no_trade_skips.is_empty();
-    let resume_requested = st.running || st.resume_pending || !st.regular_zero_rechecks.is_empty();
+    let policy_resumed = st.isolated.values().any(|item| item.policy_retired_execution.is_some()
+        && minute_leg_admitted(&state.data_root, &item.leg.symbol.symbol, &item.leg.period));
+    let resume_requested = st.running || st.resume_pending || !st.regular_zero_rechecks.is_empty()
+        || policy_resumed;
     if (legacy_regular_zero || !st.regular_zero_rechecks.is_empty())
         && (st.denominator.is_none() || st.frozen_work_ref.is_empty())
     {
@@ -4711,6 +4730,37 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         return;
     };
     if !resuming {
+        if st.isolated.values().all(|item| item.state.coverage_state.is_complete())
+            && update_target_already_complete(&previous_target, &previous_stop, previous_errors, &target)
+        {
+            let Ok(mut previous) = checked_update_state(&state.data_root, false) else {
+                return;
+            };
+            let scope_widened = || -> Result<bool> {
+                let universe = target_universe(&state.data_root)?;
+                let (_, legs) = plan_daily_update_work(&state.data_root, universe, target_date, None, "")?;
+                let (_, frozen): (UpdatePlan, Vec<UpdateLeg>) =
+                    crate::candle_due::thaw_work(&state.data_root, &previous.frozen_work_ref)?;
+                let visited: HashSet<_> = frozen.iter().map(|leg| {
+                    incremental::key(&incremental::normalized_legacy_leg(&previous, leg))
+                }).collect();
+                Ok(legs.iter().any(|leg| !visited.contains(&incremental::key(leg))))
+            };
+            let widened = state.ls_auth.is_some() && match scope_widened() {
+                Ok(widened) => widened,
+                Err(error) => {
+                    tracing::warn!("US completed campaign preserved while current scope is unavailable: {error:#}");
+                    false
+                }
+            };
+            if !widened {
+                previous.running = false;
+                previous.execution_settled = true;
+                previous.stopped_because = "target_already_complete".into();
+                save_update_state(&state.data_root, &previous);
+                return;
+            }
+        }
         if !replacement_is_pending(&st) {
             st.campaign_id = format!("us-equity-{target}-{}", started.timestamp_millis());
         }
@@ -4722,27 +4772,6 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             started,
         );
         st.boundary_plan.decisions.retain(|tf, _| tf == "D");
-        let Ok(previous) = checked_update_state(&state.data_root, false) else {
-            return;
-        };
-        if st
-                .isolated
-                .values()
-                .all(|i| i.state.coverage_state.is_complete())
-            && update_target_already_complete(
-                &previous_target,
-                &previous_stop,
-                previous_errors,
-                &target,
-            )
-        {
-            st = previous; // retain the completed D manifest, denominator and progress
-            st.running = false;
-            st.execution_settled = true;
-            st.stopped_because = "target_already_complete".into();
-            save_update_state(&state.data_root, &st);
-            return;
-        }
     }
     // `full_session_settled_date`가 같은 금요일을 가리키는 주말·연휴 재실행은 위의
     // durable 성공 상태로 차단한다. 첫 시도가 실패했거나 calendar가 unknown이면
@@ -4781,9 +4810,28 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                 return;
             }
         };
-        let (plan, legs) = plan_daily_update_work(
-            universe.clone(), target_date, st.replacement_start_symbol.as_deref(),
-        );
+        let (plan, legs) = match plan_daily_update_work(
+            &state.data_root, universe.clone(), target_date,
+            st.replacement_start_symbol.as_deref(), &st.minute_cursor,
+        ) {
+            Ok(work) => work,
+            Err(error) => {
+                tracing::warn!("US minute collection policy unavailable: {error:#}");
+                return;
+            }
+        };
+        let Ok(previous) = checked_update_state(&state.data_root, false) else {
+            return;
+        };
+        if previous.target_date == target && !previous.journal.settled.is_empty() {
+            st.journal = previous.journal;
+            st.journal.campaign = st.campaign_id.clone();
+            let overlap: HashSet<_> = legs.iter().map(incremental::key).collect();
+            st.journal.settled.retain(|id, _| overlap.contains(id));
+            st.journal.revision = 0;
+            st.done = st.journal.settled.values().filter(|complete| **complete).count();
+            parallel_update::project(&mut st, &legs);
+        }
         st.frozen_legs = legs;
         st.minute_symbols = universe.len();
         if st.frozen_legs.is_empty() {
@@ -4848,8 +4896,8 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         .collect::<HashSet<_>>()
         .len();
     let rotation_days = plan.rotation_days;
-    let hot_periods: Vec<String> = update_periods().into_iter()
-        .filter(|period| legs.iter().any(|leg| &leg.period == period)).collect();
+    let hot_periods: Vec<String> = legs.iter().map(|leg| leg.period.clone())
+        .collect::<std::collections::BTreeSet<_>>().into_iter().collect();
 
     st.running = true;
     st.hot_symbols = plan.hot.len();
@@ -4883,8 +4931,58 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         regular_target,
         weekend_now: None,
     };
-    // NB1: 창 제한 없음 — 일일 갱신은 끝날 때까지 돈다(재시도 대기도 기한 없이 허용).
-    let policy = incremental::Policy::unbounded();
+    // Daily-family work retains its unbounded daily admission.
+    let mut policy = incremental::Policy::unbounded();
+    let minute_start = legs.iter().position(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
+        .unwrap_or(legs.len());
+    let has_minute_work = legs[minute_start..].iter()
+        .chain(st.isolated.values()
+            .filter(|item| !item.state.coverage_state.is_complete()).map(|item| &item.leg))
+        .any(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some()
+            && minute_leg_admitted(&state.data_root, &leg.symbol.symbol, &leg.period));
+    if has_minute_work {
+        let priority_result = async {
+            if st.next_leg < minute_start {
+                parallel_update::run(&state.data_root, &mut st, &legs[..minute_start], &[],
+                    &executor, &mut budget, &policy).await?;
+            }
+            if st.next_leg >= minute_start && st.stopped_because.is_empty()
+                && !shutdown_gate::paused(&state.data_root) && !shutdown_gate::is_shutting_down(&state.data_root)
+            {
+                period_completion::run_campaign(&state, max_calls).await?;
+                if checked_update_state(&state.data_root, true)?.resume_pending {
+                    st.stopped_because = "period_lane_pending".into();
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        }.await;
+        if let Err(error) = priority_result {
+            tracing::warn!("us daily-family collection pending: {error:#}");
+            st.stopped_because = format!("daily_family_pending:{error}");
+        }
+        if !st.stopped_because.is_empty() || shutdown_gate::is_shutting_down(&state.data_root) {
+            st.running = false;
+            st.execution_settled = false;
+            st.resume_pending = true;
+            save_update_state(&state.data_root, &st);
+            if st.stopped_because == "period_lane_pending" {
+                DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+            }
+            return;
+        }
+    }
+    if has_minute_work && env_bool("US_CANDLE_UPDATE_ENABLED", false) {
+        // Yield the minute lane at the next existing D trigger. A high-volume
+        // frozen minute manifest must not hold the updater lock into that run.
+        let (hour, minute) = crate::backfill_util::parse_hhmm_or(
+            &env_str("US_CANDLE_UPDATE_AT_ET", US_UPDATE_AT_ET_DEFAULT), US_UPDATE_AT_ET_DEFAULT_HM,
+        );
+        let next_daily = next_et_fire_after(started.timestamp(), hour, minute);
+        let seconds = minute_lane_seconds(
+            &state, next_daily, &st.daily_retries, Utc::now().timestamp(),
+        ).await;
+        policy.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds));
+    }
     if let Err(error) = incremental::run(
         &state.data_root,
         &mut st,
@@ -4896,7 +4994,41 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     .await
     {
         tracing::error!("us candle update stopped before losing durable progress: {error:#}");
+    } else if !has_minute_work {
+        run_period_after_daily(&state, max_calls).await;
+    } else if st.resume_pending && st.stopped_because == "window_exceeded"
+        && st.daily_retries.iter().any(|retry| retry_due_at(&retry.retry_at, Utc::now().timestamp()))
+    {
+        DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
     }
+}
+
+/// A blocked D pool is re-observed at this cadence instead of holding the
+/// update lock until the next regular D fire (up to a day).
+pub(crate) const MINUTE_HEALTH_RECHECK_SECONDS: u64 = 30;
+
+async fn minute_lane_seconds(
+    state: &EngineState,
+    next_daily: i64,
+    retries: &[UsDailyRetry],
+    now: i64,
+) -> u64 {
+    // A retry the shared D pool cannot admit (for example g3204 has zero healthy
+    // keys) keeps its entry but never runs. It must not clamp the minute window
+    // to zero and freeze the minute lane for as long as that outage lasts.
+    let has_daily_retry = !retries.is_empty();
+    let daily_retry_executable = match state.ls_auth.as_ref() {
+        Some(ls) if has_daily_retry => ls.healthy_collection_keys(collection_tr("D")).await > 0,
+        _ => false,
+    };
+    if has_daily_retry && !daily_retry_executable {
+        return ((next_daily - now).max(0) as u64).min(MINUTE_HEALTH_RECHECK_SECONDS);
+    }
+    let next_priority = retries.iter()
+        .filter_map(|retry| chrono::DateTime::parse_from_rfc3339(&retry.retry_at).ok())
+        .map(|retry| retry.timestamp())
+        .fold(next_daily, i64::min);
+    (next_priority - now).max(0) as u64
 }
 
 fn retry_due_at(raw: &str, now: i64) -> bool {
@@ -5129,6 +5261,11 @@ pub(crate) async fn manual_retry_one_at(
                 && Some(leg.symbol.exchange.as_str()) == fresh.listing_exchange.as_deref()
         })
         .ok_or_else(|| anyhow!("coordinate_changed"))?;
+    if crate::candle_store::minute_ncnt(&leg.period).is_some() {
+        anyhow::ensure!(!shutdown_gate::paused(&state.data_root)
+            && minute_leg_admitted(&state.data_root, &leg.symbol.symbol, &leg.period),
+            MinuteCollectionUnavailable);
+    }
     let native = incremental::key(&leg);
     let item = if st
         .inflight
@@ -5229,6 +5366,8 @@ pub(crate) async fn manual_retry_one_at(
         None
     } else if removed {
         Some("not_collection_target".into())
+    } else if item.policy_retired_execution.is_some() {
+        Some("minute_collection_not_admitted".into())
     } else if matches!(disposition, incremental::Disposition::Deferred) {
         Some("budget_exhausted".into())
     } else if matches!(disposition, incremental::Disposition::Breaker) {
@@ -5393,9 +5532,11 @@ async fn deepen_symbol(
             ncnt,
             &sdate,
             &edate,
-            &sdate,
+            Some(&sdate),
+            None,
+            None,
             pages,
-            Some(&guard),
+            &guard,
         )
         .await;
         budget.spend_calls(meter.load(std::sync::atomic::Ordering::Relaxed));
@@ -5566,6 +5707,7 @@ async fn run_deepen(
         progress_before.deepen_edate_ignored.clear();
         progress_before.deepen_bottomed.clear();
         progress_before.deepen_partial_day.clear();
+        progress_before.deepen_cursor.clear();
         save_progress(&state.data_root, &progress_before);
     }
     if progress_before.deepen_past_edate_supported == Some(false) {
@@ -5621,7 +5763,13 @@ async fn run_deepen(
             symbols.len()
         );
     }
-    let periods = minute_periods();
+    let periods = match minute_periods(&state.data_root) {
+        Ok(periods) => periods,
+        Err(error) => {
+            tracing::warn!("us candle deepen: minute policy unavailable: {error:#}");
+            return;
+        }
+    };
     let mut budget = RunBudget::new(max_calls);
     let mut progress =
         prepare_deepen_progress(progress_before, symbols.len(), periods.clone(), max_calls);
@@ -5631,125 +5779,129 @@ async fn run_deepen(
     let floor = us_session::shift_yyyymmdd(&today, -(target_days * 7 / 5 + 30));
     let mut last_checkpoint = tokio::time::Instant::now() - std::time::Duration::from_secs(5);
     let mut deepened = 0usize;
-    'outer: for period in periods {
-        let Some(ncnt) = crate::candle_store::minute_ncnt(&period) else {
+    let mut seeds: Vec<_> = periods.iter()
+        .filter_map(|period| crate::candle_store::minute_ncnt(period).map(|ncnt| (period, ncnt)))
+        .flat_map(|(period, ncnt)| symbols.iter().map(move |sym| (sym, period, ncnt)))
+        .collect();
+    let seed_key = |(sym, _, ncnt): &(&UsSymbol, &String, u32)| format!("{ncnt:04}:{}", sym.symbol);
+    seeds.sort_by_key(seed_key);
+    rotate_after(&mut seeds, seed_key, &progress.deepen_cursor);
+    'outer: for (sym, period, ncnt) in seeds {
+        if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
+        if budget.exhausted() {
+            tracing::info!(
+                "us candle deepen: runaway guard {max_calls}콜 도달(추정 전송 시간 {:.0}초) — checkpoint에서 이어받는다",
+                budget.nominal_send_seconds()
+            );
+            progress.stopped_because = "runaway_guard".to_string();
+            break 'outer;
+        }
+        let sym_key = format!("{}:{}", sym.symbol, period);
+        if progress.deepen_bottomed.contains_key(&sym_key) {
+            continue; // 히스토리 바닥에 닿은 종목 — 매 밤 같은 빈 창을 다시 치지 않는다
+        }
+        if let Some((oldest, _)) = coverage(&state.data_root, period, &sym.symbol) {
+            if oldest.as_str() <= floor.as_str() {
+                continue; // 목표 깊이 도달
+            }
+        } else {
+            continue; // 시드 없음
+        }
+        yield_to_regular_update(&state.data_root, "deepen").await;
+        if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
+        if crate::candle_store::collection_gate::paused(&state.data_root) {
+            progress.stopped_because = "collectors_paused".into();
+            break 'outer;
+        }
+        if !minute_leg_admitted(&state.data_root, &sym.symbol, period) {
             continue;
-        };
-        for sym in &symbols {
-            if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
-            if budget.exhausted() {
-                tracing::info!(
-                    "us candle deepen: runaway guard {max_calls}콜 도달(추정 전송 시간 {:.0}초) — checkpoint에서 이어받는다",
-                    budget.nominal_send_seconds()
-                );
-                progress.stopped_because = "runaway_guard".to_string();
-                break 'outer;
-            }
-            let sym_key = format!("{}:{}", sym.symbol, period);
-            if progress.deepen_bottomed.contains_key(&sym_key) {
-                continue; // 히스토리 바닥에 닿은 종목 — 매 밤 같은 빈 창을 다시 치지 않는다
-            }
-            if let Some((oldest, _)) = coverage(&state.data_root, &period, &sym.symbol) {
-                if oldest.as_str() <= floor.as_str() {
-                    continue; // 목표 깊이 도달
+        }
+        let resume_partial_day = progress.deepen_partial_day.contains(&sym_key);
+        progress.current = format!("us:{sym_key}");
+        progress.updated_at = Utc::now().to_rfc3339();
+        progress.budget_left = budget.remaining;
+        progress.deepen_cursor = seed_key(&(sym, period, ncnt));
+        if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
+            save_progress(&state.data_root, &progress);
+            last_checkpoint = tokio::time::Instant::now();
+        }
+        match deepen_symbol(
+            &state,
+            sym,
+            ncnt,
+            period,
+            step_days,
+            resume_partial_day,
+            &mut budget,
+        )
+        .await
+        {
+            Ok(DeepenOutcome::Advanced { truncated, .. }) => {
+                deepened += 1;
+                if let Some((oldest, _)) = coverage(&state.data_root, period, &sym.symbol) {
+                    progress.minute_oldest.insert(sym_key.clone(), oldest);
                 }
-            } else {
-                continue; // 시드 없음
-            }
-            yield_to_regular_update(&state.data_root, "deepen").await;
-            if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
-            if crate::candle_store::collection_gate::paused(&state.data_root) {
-                progress.stopped_because = "collectors_paused".into();
-                break 'outer;
-            }
-            if us_leg_removed(&state.data_root, &sym.symbol).is_some() {
-                continue; // 레그 직전 판정(§3.3): 런 도중 빠진 종목
-            }
-            let resume_partial_day = progress.deepen_partial_day.contains(&sym_key);
-            progress.current = format!("us:{sym_key}");
-            progress.updated_at = Utc::now().to_rfc3339();
-            progress.budget_left = budget.remaining;
-            if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
-                save_progress(&state.data_root, &progress);
-                last_checkpoint = tokio::time::Instant::now();
-            }
-            match deepen_symbol(
-                &state,
-                sym,
-                ncnt,
-                &period,
-                step_days,
-                resume_partial_day,
-                &mut budget,
-            )
-            .await
-            {
-                Ok(DeepenOutcome::Advanced { truncated, .. }) => {
-                    deepened += 1;
-                    if let Some((oldest, _)) = coverage(&state.data_root, &period, &sym.symbol) {
-                        progress.minute_oldest.insert(sym_key.clone(), oldest);
-                    }
-                    // 절단됐으면 가장 오래된 수신 봉이 하루 중간이다 — 다음 런은
-                    // 커서를 물리지 않고 같은 날짜를 다시 요청해 그 날 앞부분을 메운다.
-                    if truncated {
-                        progress.deepen_partial_day.insert(sym_key.clone());
-                    } else {
-                        progress.deepen_partial_day.remove(&sym_key);
-                    }
-                    if progress.deepen_past_edate_supported.is_none() {
-                        progress.deepen_past_edate_supported = Some(true);
-                        progress.deepen_note = format!(
-                            "g3203 이 과거 edate 를 존중한다(실측 {} {} — 요청 상한보다 이른 봉이 왔다).",
-                            sym.symbol, period
-                        );
-                    }
-                }
-                Ok(DeepenOutcome::Bottomed { note }) => {
-                    // **유니버스를 멈추지 않는다.** 자료 없음은 이 종목의 사실이지
-                    // TR 의 성질이 아니다.
-                    tracing::info!("us candle deepen: {note}");
-                    progress.deepen_bottomed.insert(sym_key.clone(), note);
+                // 절단됐으면 가장 오래된 수신 봉이 하루 중간이다 — 다음 런은
+                // 커서를 물리지 않고 같은 날짜를 다시 요청해 그 날 앞부분을 메운다.
+                if truncated {
+                    progress.deepen_partial_day.insert(sym_key.clone());
+                } else {
                     progress.deepen_partial_day.remove(&sym_key);
                 }
-                Ok(DeepenOutcome::EdateIgnored { note }) => {
-                    // P5 후보. **한 종목만으로 킬 스위치를 세우지 않는다** — 종목
-                    // 하나의 특이 응답과 TR 전체의 성질을 구분할 수 없기 때문이다.
-                    tracing::warn!("us candle deepen: edate 미존중 관측 — {note}");
-                    progress.deepen_edate_ignored.insert(sym_key.clone(), note);
-                    if should_latch_edate_ignored(&progress.deepen_edate_ignored) {
-                        progress.deepen_past_edate_supported = Some(false);
-                        progress.deepen_note = format!(
-                            "g3203 이 과거 edate 를 무시한다(서로 다른 종목 {}개에서 재현). 근거: {}. \
-                             점진 딥닝을 끈다 — 되돌리려면 POST /api/us-candles/deepen?reset_probe=1.",
-                            progress.deepen_edate_ignored.len(),
-                            progress
-                                .deepen_edate_ignored
-                                .values()
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .join(" / ")
-                        );
-                        tracing::warn!("us candle deepen: {}", progress.deepen_note);
-                        save_progress(&state.data_root, &progress);
-                        // 다른 주기도 같은 TR(g3203)이라 결과가 같다 — 런 전체를 끝낸다.
-                        break 'outer;
-                    }
-                }
-                Ok(DeepenOutcome::Skipped) => {}
-                Err(err) => {
-                    tracing::debug!("us candle deepen {}/{period} 실패: {err}", sym.symbol);
-                    progress.errors += 1;
-                    if stop_on_ls_collection_error("deepen", err) {
-                        progress.stopped_because = "provider_breaker".into();
-                        break 'outer;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if progress.deepen_past_edate_supported.is_none() {
+                    progress.deepen_past_edate_supported = Some(true);
+                    progress.deepen_note = format!(
+                        "g3203 이 과거 edate 를 존중한다(실측 {} {} — 요청 상한보다 이른 봉이 왔다).",
+                        sym.symbol, period
+                    );
                 }
             }
-            if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
-                save_progress(&state.data_root, &progress);
-                last_checkpoint = tokio::time::Instant::now();
+            Ok(DeepenOutcome::Bottomed { note }) => {
+                // **유니버스를 멈추지 않는다.** 자료 없음은 이 종목의 사실이지
+                // TR 의 성질이 아니다.
+                tracing::info!("us candle deepen: {note}");
+                progress.deepen_bottomed.insert(sym_key.clone(), note);
+                progress.deepen_partial_day.remove(&sym_key);
             }
+            Ok(DeepenOutcome::EdateIgnored { note }) => {
+                // P5 후보. **한 종목만으로 킬 스위치를 세우지 않는다** — 종목
+                // 하나의 특이 응답과 TR 전체의 성질을 구분할 수 없기 때문이다.
+                tracing::warn!("us candle deepen: edate 미존중 관측 — {note}");
+                progress.deepen_edate_ignored.insert(sym_key.clone(), note);
+                if should_latch_edate_ignored(&progress.deepen_edate_ignored) {
+                    progress.deepen_past_edate_supported = Some(false);
+                    progress.deepen_note = format!(
+                        "g3203 이 과거 edate 를 무시한다(서로 다른 종목 {}개에서 재현). 근거: {}. \
+                         점진 딥닝을 끈다 — 되돌리려면 POST /api/us-candles/deepen?reset_probe=1.",
+                        progress.deepen_edate_ignored.len(),
+                        progress
+                            .deepen_edate_ignored
+                            .values()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    );
+                    tracing::warn!("us candle deepen: {}", progress.deepen_note);
+                    save_progress(&state.data_root, &progress);
+                    // 다른 주기도 같은 TR(g3203)이라 결과가 같다 — 런 전체를 끝낸다.
+                    break 'outer;
+                }
+            }
+            Ok(DeepenOutcome::Skipped) => {}
+            Err(err) if err.is::<MinuteCollectionUnavailable>() || err.is::<collection_gate::CollectorsPaused>() => {}
+            Err(err) => {
+                tracing::debug!("us candle deepen {}/{period} 실패: {err}", sym.symbol);
+                progress.errors += 1;
+                if stop_on_ls_collection_error("deepen", err) {
+                    progress.stopped_because = "provider_breaker".into();
+                    break 'outer;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+        if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
+            save_progress(&state.data_root, &progress);
+            last_checkpoint = tokio::time::Instant::now();
         }
     }
     progress.done = deepened;
@@ -5818,7 +5970,7 @@ fn schedule_deepen(state: Arc<EngineState>, max_calls: u32) -> bool {
 /// 미장 적재 스케줄러 두 벌.
 ///
 /// 1. **증분** — ET `US_CANDLE_UPDATE_AT_ET`(기본 [`US_UPDATE_AT_ET_DEFAULT`] = 16:00
-///    = KST 05:00(EDT) / 06:00(EST)), 끝날 때까지 돈다(창 제한 없음 — NB1). 「전체」면
+///    = KST 05:00(EDT) / 06:00(EST)), 일봉 계열부터 돈다. 분봉 레인은 다음 발화에서 양보한다. 「전체」면
 ///    같은 발화에서 백필 캠페인도 이어 간다([`start_target_campaign`]).
 /// 2. **야간 딥닝** — KST `US_CANDLE_DEEPEN_AT_KST`(기본 05:30). 정기 갱신에 레그
 ///    경계마다 양보하며 call-count 기본 종료조건은 없다.
@@ -5859,12 +6011,11 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
                 start_target_campaign(update_state.clone(), "scheduled_et");
             }
         });
-        // 요구 4 — 이 한 줄이 "스케줄이 먹었다"의 유일한 부팅 증거다. NB1: 창 제한은
-        // 없다 — 국장 캔들은 한투라 LS 를 쓰지 않는다.
+        // 부팅 시 일봉 계열 발화 시각과 분봉 레인의 양보 시점을 기록한다.
         let (kst_edt, kst_est) = et_fire_kst_projection(uh, um);
         tracing::info!(
             "us candle updater: 매일 ET {uh:02}:{um:02} 증분 = KST {}(EDT) / {}(EST), \
-             끝날 때까지(창 제한 없음), operator call guard {}",
+             일봉 계열 우선, 분봉 레인은 다음 발화에서 양보, operator call guard {}",
             fmt_minute_of_day(kst_edt),
             fmt_minute_of_day(kst_est),
             call_guard_summary(update_calls),
@@ -5906,14 +6057,32 @@ fn daily_retry_tick(
     update_enabled: bool,
     now: chrono::DateTime<Utc>,
 ) -> bool {
-    // Pending only takes priority when it starts; outside its window, D retry
-    // and period resume retain their existing admission rules.
+    let retry_due = || current_update_state(&state.data_root).daily_retries.iter()
+        .any(|retry| retry_due_at(&retry.retry_at, now.timestamp()));
+    // An unobserved pool keeps the legacy retry-first order; a confirmed closed
+    // D pool must not starve the pending minute resume behind a send that cannot
+    // be admitted.
+    let daily_pool_open = state.ls_auth.as_ref()
+        .and_then(|ls| ls.cached_collection_key_health(collection_tr("D")))
+        .is_none_or(|keys| keys > 0);
+    if update_enabled && DAILY_UPDATE_PENDING.load(Ordering::SeqCst) {
+        let checkpoint = current_update_state(&state.data_root);
+        if daily_pool_open
+            && matches!(checkpoint.stopped_because.as_str(), "period_lane_pending" | "window_exceeded")
+            && checkpoint.daily_retries.iter().any(|retry| retry_due_at(&retry.retry_at, now.timestamp()))
+            && spawn_due_daily_retries(state.clone(), max_calls)
+        {
+            return true;
+        }
+    }
     if spawn_pending_daily_update(state.clone(), max_calls, now) {
         return true;
     }
     if update_enabled {
-        let daily_started = spawn_due_daily_retries(state.clone(), max_calls);
-        if !daily_started && period_update_state(&state.data_root).resume_pending {
+        if daily_pool_open && retry_due() && spawn_due_daily_retries(state.clone(), max_calls) {
+            return true;
+        }
+        if period_update_state(&state.data_root).resume_pending {
             spawn_update_with_trigger(state, max_calls, "period_resume_after_daily");
         }
         return true;
@@ -6076,6 +6245,18 @@ mod tests {
     static PROGRESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn progress_test_guard() -> std::sync::MutexGuard<'static, ()> {
         PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Restores a process-wide flag to its pre-test value even when the test
+    /// panics, so a parallel sibling never inherits this test's state.
+    struct FlagRestore(&'static AtomicBool, bool);
+    impl Drop for FlagRestore {
+        fn drop(&mut self) {
+            self.0.store(self.1, Ordering::SeqCst);
+        }
+    }
+    fn flag_restore(flag: &'static AtomicBool) -> FlagRestore {
+        FlagRestore(flag, flag.load(Ordering::SeqCst))
     }
 
     fn tmp_root(tag: &str) -> crate::test_temp::TestTempDir {
@@ -6874,7 +7055,7 @@ mod tests {
         crate::collection_targets::test_admit(&root, &[], &["A", "B", "C", "D"]);
         let universe = target_universe(&root).unwrap();
         let old_target = NaiveDate::from_ymd_opt(2026, 9, 3).unwrap();
-        let (plan, legs) = plan_daily_update_work(universe.clone(), old_target, None);
+        let (plan, legs) = plan_daily_update_work(&root, universe.clone(), old_target, None, "").unwrap();
         let reference = crate::candle_due::freeze_work(&root, &(&plan, &legs)).unwrap();
         let mut st = UsUpdateState {
             campaign_id: "us-equity-old".into(),
@@ -6897,11 +7078,17 @@ mod tests {
         let archive: SupersededDailyCampaign = crate::candle_due::thaw_work(&root, &summary.archive_ref).unwrap();
         assert_eq!(archive.state.frozen_work_ref, reference);
         let target = NaiveDate::parse_from_str(&replacement.target_date, "%Y-%m-%d").unwrap();
-        let (_, new_legs) = plan_daily_update_work(universe, target, replacement.replacement_start_symbol.as_deref());
+        let (_, new_legs) = plan_daily_update_work(&root, universe, target, replacement.replacement_start_symbol.as_deref(), "").unwrap();
         let order: Vec<_> = new_legs.iter().take_while(|leg| leg.period == "D")
             .map(|leg| leg.symbol.symbol.as_str()).collect();
         assert_eq!(order, ["C", "D", "A", "B"]);
         assert!(new_legs[order.len()..].iter().all(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some()));
+        let (_, rotated) = plan_daily_update_work(
+            &root, target_universe(&root).unwrap(), target, None, "B:1m",
+        ).unwrap();
+        let minutes: Vec<_> = rotated.iter().skip(order.len()).map(minute_order_key).collect();
+        assert_eq!(minutes[0], "B:30m");
+        assert_eq!(minutes.last().unwrap(), "B:1m");
         let members = |legs: &[UpdateLeg]| -> HashSet<_> {
             legs.iter().map(|leg| (leg.symbol.symbol.clone(), leg.period.clone())).collect()
         };
@@ -7002,6 +7189,9 @@ mod tests {
     /// 잠금이 비면 30초 틱이 시작한다.
     #[tokio::test]
     async fn blocked_target_campaign_is_pending_then_started_by_tick() {
+        // This test takes the process-wide RUNNING lock via start_target_campaign,
+        // so it shares the progress guard with the other RUNNING-lock writers.
+        let _progress_serial = progress_test_guard();
         let root_dir = tmp_root("c3f1-pending");
         let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -7476,26 +7666,504 @@ mod tests {
         build_requested_update_legs(plan, date, &plan.hot)
     }
 
-    /// 분봉 주기를 요청했는데 `minute_days=0` 이면 **실행 목록에서 빠진다.**
-    ///
-    /// 그대로 두면 페치 없이 완료로 찍혀 그 키가 영구히 스킵된다(국장에서 "완료됐는데
-    /// 얕음"으로 반복해서 터졌던 구멍). 반대로 몰래 20일을 시드해서도 안 된다 —
-    /// 1m 시드는 큰 작업이므로 요청하지 않은 work set 팽창을 만들면 안 된다.
     #[test]
-    fn minute_periods_are_dropped_unless_minute_days_is_requested() {
-        let req = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let (run, dropped) = plan_backfill_periods(&req(&["D", "W", "1m"]), 0);
-        assert_eq!(run, req(&["D", "W"]), "분봉이 빠져야 한다");
-        assert_eq!(dropped, req(&["1m"]), "뺐다는 사실이 보고돼야 한다");
-        // minute_days 를 주면 설정된 분봉 주기가 붙는다(중복 없이).
-        let (run, dropped) = plan_backfill_periods(&req(&["D", "1m"]), 20);
-        assert_eq!(run, req(&["D", "1m"]));
-        assert!(dropped.is_empty());
-        // 일봉만 요청해도 minute_days 가 있으면 분봉이 붙는다(기본 시드 경로).
-        let (run, _) = plan_backfill_periods(&req(&["D"]), 20);
-        assert_eq!(run, req(&["D", "1m"]));
-        // 전부 빠지면 빈 목록이고, 호출부는 아무것도 하지 않는다.
-        assert!(plan_backfill_periods(&req(&["1m"]), 0).0.is_empty());
+    fn backfill_periods_come_from_policy_and_explicit_requests_can_only_narrow() {
+        let root_dir = tmp_root("b26-policy-periods");
+        let root = root_dir.as_str().to_owned();
+        crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+        let configured = minute_periods(&root).unwrap();
+        assert_eq!(configured, ["1m", "3m", "5m", "10m", "15m", "30m", "60m"]);
+        let opts = BackfillOptions::default();
+        assert_eq!(opts.minute_days, 0);
+        assert_eq!(plan_backfill_periods(&opts.periods, &configured),
+            ["D", "W", "M", "Y", "1m", "3m", "5m", "10m", "15m", "30m", "60m"]);
+        assert_eq!(plan_backfill_periods(&["5m".into(), "D".into(), "240m".into()], &configured),
+            ["D", "5m"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_manual_and_automatic_backfill_respect_minute_policy_and_pause() {
+        let _serial = progress_test_guard();
+        let root_dir = tmp_root("b26-us-minute-loopback");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        use crate::collection_targets::{self as targets, Market};
+        targets::test_admit(&root, &[], &["AAPL"]);
+        let policy = targets::path(&root, Market::Us);
+        let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&policy).unwrap()).unwrap();
+        doc["minute_periods"] = serde_json::json!(["1m", "5m"]);
+        std::fs::write(&policy, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(
+            move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let seen = seen.clone();
+                async move {
+                    let tr = request["tr"].as_str().unwrap().to_owned();
+                    seen.lock().unwrap().push((tr.clone(), request["body"][format!("{tr}InBlock")]["ncnt"].clone()));
+                    axum::Json(serde_json::json!({
+                        "status":200,"headers":{"tr_cont":"N"},"payload":{"rsp_cd":"00000",
+                        "g3203OutBlock1":[],"g3204OutBlock1":[]},
+                        "attempts":1,"result":"success","outcome_unknown":false,
+                    }))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+            data_root: root.clone(),
+            gateway_internal_url: url,
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let request = || async {
+            crate::store_routes::us_candle_backfill_start(
+                axum::extract::State(state.clone()),
+                axum::extract::Query(serde_json::from_value(serde_json::json!({
+                    "periods":"1m", "minute_days":0, "force":true,
+                })).unwrap()),
+            ).await.0
+        };
+        shutdown_gate::control(&root, "drain").unwrap();
+        assert!(!start_target_campaign(state.clone(), "b26_paused_test"));
+        assert_ne!(request().await["status"], "started");
+        assert!(requests.lock().unwrap().is_empty());
+        shutdown_gate::control(&root, "resume").unwrap();
+        doc["minute_collection_default"] = serde_json::json!(false);
+        std::fs::write(&policy, serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert_eq!(request().await["status"], "started");
+        while RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(load_progress(&root).completed.is_empty());
+
+        doc["minute_collection_default"] = serde_json::json!(true);
+        std::fs::write(&policy, serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(start_target_campaign(state.clone(), "b26_default_on_test"));
+        while RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        let seen = requests.lock().unwrap();
+        let first_minute = seen.iter().position(|(tr, _)| tr == collection_tr("1m")).unwrap();
+        assert_eq!(first_minute, 4);
+        assert_eq!(seen.len(), 6);
+        assert_eq!(seen[4].1, 1);
+        assert_eq!(seen[5].1, 5);
+        drop(seen);
+        assert_eq!(request().await["status"], "started");
+        while RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        assert_eq!(requests.lock().unwrap().last().unwrap().1, 1);
+        assert_eq!(requests.lock().unwrap().len(), 7);
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_due_daily_retry_takes_the_minute_update_lock_before_pending_resume() {
+        use serde_json::{json, Value};
+        let _serial = progress_test_guard();
+        // These flags are process-wide: serialize with every US update test.
+        let _update_gate = crate::test_update_gate::us().await;
+        let root_dir = tmp_root("b26-d-retry-yield");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let app = axum::Router::new()
+            .route("/v2/capabilities", axum::routing::get(|| async {
+                axum::Json(json!({"key_pool":"v1","trs":{"g3204":{"healthy_keys":1,"unique_keys":1}}}))
+            }))
+            .route("/v2/execute", axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+                seen.lock().unwrap().push(request["tr"].clone());
+                async {
+                    axum::Json(json!({"status":200,"headers":{"tr_cont":"N"},
+                        "payload":{"rsp_cd":"00000","g3204OutBlock":{},"g3204OutBlock1":[
+                            {"date":"20260904","open":100,"high":110,"low":90,"close":105,"volume":1}
+                        ]},"attempts":1,"result":"success","outcome_unknown":false}))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+            data_root: root.clone(), gateway_internal_url: url,
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let now: chrono::DateTime<Utc> = "2026-09-05T00:05:00Z".parse().unwrap();
+        let retry_at = (now + Duration::seconds(5)).to_rfc3339();
+        let retries = vec![UsDailyRetry { symbol: "AAPL".into(), exchcd: "82".into(),
+            exchange: "NAS".into(), trading_date: "2026-09-04".into(), retry_at, ..Default::default() }];
+        let next_daily = (now + Duration::hours(23)).timestamp();
+        let minute_deadline = minute_lane_seconds(&state, next_daily, &retries, now.timestamp()).await;
+        assert_eq!(minute_deadline, 5);
+        let due = now + Duration::seconds(5);
+        assert_eq!(minute_lane_seconds(&state, next_daily, &retries, due.timestamp()).await, 0);
+        assert!(!incremental::Policy::production(0).permits(std::time::Duration::ZERO));
+        save_update_state(&root, &UsUpdateState { resume_pending: true, stopped_because: "window_exceeded".into(),
+            daily_retries: retries, ..Default::default() });
+        let _running = flag_restore(&UPDATE_RUNNING);
+        let _pending = flag_restore(&DAILY_UPDATE_PENDING);
+        DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+        assert!(daily_retry_tick(state, 20, true, due));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while UPDATE_RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(*sent.lock().unwrap(), [json!("g3204")]);
+        assert!(current_update_state(&root).daily_retries.is_empty());
+        assert!(DAILY_UPDATE_PENDING.load(Ordering::SeqCst), "minute continuation remains pending");
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn daily_health_state(
+        root: &str,
+        daily_healthy: Arc<std::sync::atomic::AtomicU64>,
+    ) -> (Arc<EngineState>, tokio::task::JoinHandle<()>) {
+        let app = axum::Router::new().route("/v2/capabilities", axum::routing::get(
+            move || {
+                let healthy = daily_healthy.load(Ordering::SeqCst);
+                async move {
+                    axum::Json(serde_json::json!({"key_pool":"v1","trs":{
+                        "g3204":{"healthy_keys":healthy,"unique_keys":1},
+                        "g3203":{"healthy_keys":1,"unique_keys":1}}}))
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+            ),
+            data_root: root.into(),
+            gateway_internal_url: url,
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        (state, server)
+    }
+
+    fn blocked_minute_retries(
+        now: chrono::DateTime<Utc>,
+    ) -> (Vec<UsDailyRetry>, i64) {
+        let retries = vec![UsDailyRetry {
+            symbol: "AAPL".into(), exchcd: "82".into(), exchange: "NAS".into(),
+            trading_date: "2026-09-04".into(),
+            retry_at: (now - Duration::minutes(5)).to_rfc3339(),
+            ..Default::default()
+        }];
+        (retries, (now + Duration::hours(23)).timestamp())
+    }
+
+    #[tokio::test]
+    async fn b26_minute_window_ignores_a_daily_retry_that_cannot_be_admitted() {
+        let _serial = progress_test_guard();
+        let _update_gate = crate::test_update_gate::us().await;
+        let _pending = flag_restore(&DAILY_UPDATE_PENDING);
+        let root_dir = tmp_root("b26-d-retry-min-window");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let (state, server) = daily_health_state(&root, Arc::new(std::sync::atomic::AtomicU64::new(0))).await;
+        let now: chrono::DateTime<Utc> = "2026-09-05T00:05:00Z".parse().unwrap();
+        let (retries, next_daily) = blocked_minute_retries(now);
+        let seconds = minute_lane_seconds(&state, next_daily, &retries, now.timestamp()).await;
+        assert_eq!(seconds, MINUTE_HEALTH_RECHECK_SECONDS,
+            "a blocked D retry must not close the minute window to the next fire");
+        // The 30-second window must also lead back to the minute resume, not to
+        // another unadmittable retry tick.
+        let starts = crate::backfill_util::test_watch_worker_starts(&root);
+        save_update_state(&root, &UsUpdateState {
+            resume_pending: true,
+            stopped_because: "window_exceeded".into(),
+            daily_retries: retries,
+            budget_max: 20,
+            ..Default::default()
+        });
+        DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+        assert!(daily_retry_tick(state.clone(), 20, true, now));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while UPDATE_RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let snapshot = starts.snapshot();
+        assert_eq!(snapshot.get("us_update"), Some(&1));
+        assert_eq!(snapshot.get("us_daily_retry"), None);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn b26_closed_daily_pool_does_not_block_pending_minute_resume() {
+        use std::sync::atomic::AtomicU64;
+        let _serial = progress_test_guard();
+        let _update_gate = crate::test_update_gate::us().await;
+        let _pending = flag_restore(&DAILY_UPDATE_PENDING);
+        let root_dir = tmp_root("b26-closed-d-pool-resume");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let health = Arc::new(AtomicU64::new(0));
+        let (state, server) = daily_health_state(&root, health.clone()).await;
+        let now: chrono::DateTime<Utc> = "2026-09-05T00:05:00Z".parse().unwrap();
+        let (retries, _) = blocked_minute_retries(now);
+        let starts = crate::backfill_util::test_watch_worker_starts(&root);
+        state.ls_auth.as_ref().unwrap().healthy_collection_keys("g3204").await;
+        let pending = || {
+            save_update_state(&root, &UsUpdateState {
+                resume_pending: true,
+                stopped_because: "window_exceeded".into(),
+                daily_retries: retries.clone(),
+                budget_max: 20,
+                ..Default::default()
+            });
+            DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+        };
+        for _ in 0..3 {
+            pending();
+            assert!(daily_retry_tick(state.clone(), 20, true, now));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while UPDATE_RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+            }).await.unwrap();
+        }
+        let snapshot = starts.snapshot();
+        assert_eq!(snapshot.get("us_update"), Some(&3), "closed D pool must let the minute resume start every tick");
+        assert_eq!(snapshot.get("us_daily_retry"), None, "a retry that cannot be admitted must not run first");
+
+        health.store(1, Ordering::SeqCst);
+        // No health refresh: age the cached zero past the tick period. A stale
+        // observation must become "unknown" so the retry re-observes the pool.
+        state.ls_auth.as_ref().unwrap().test_age_collection_health(
+            std::time::Duration::from_secs(MINUTE_HEALTH_RECHECK_SECONDS + 1),
+        ).await;
+        pending();
+        assert!(daily_retry_tick(state.clone(), 20, true, now));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while UPDATE_RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let recovered = starts.snapshot();
+        assert_eq!(recovered.get("us_daily_retry"), Some(&1), "recovered D pool leads the next tick");
+        assert_eq!(recovered.get("us_update"), Some(&3), "recovered retry must not defer to the minute resume");
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn b26_blocked_daily_retry_window_rechecks_shortly_and_recovers() {
+        let root_dir = tmp_root("b26-d-retry-recheck");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let now: chrono::DateTime<Utc> = "2026-09-05T00:05:00Z".parse().unwrap();
+        let (retries, next_daily) = blocked_minute_retries(now);
+        let (blocked, server) = daily_health_state(&root, Arc::new(std::sync::atomic::AtomicU64::new(0))).await;
+        assert_eq!(
+            minute_lane_seconds(&blocked, next_daily, &retries, now.timestamp()).await,
+            MINUTE_HEALTH_RECHECK_SECONDS,
+            "a closed D pool yields only until the short health recheck"
+        );
+        server.abort();
+        let _ = server.await;
+        drop(blocked);
+        // Once the pool recovers the due retry may take the priority slot again,
+        // so the minute window closes immediately as before.
+        let (healthy, server) = daily_health_state(&root, Arc::new(std::sync::atomic::AtomicU64::new(1))).await;
+        assert_eq!(
+            minute_lane_seconds(&healthy, next_daily, &retries, now.timestamp()).await,
+            0
+        );
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_deepen_restarts_at_the_next_seed_after_first_seed_spends_the_budget() {
+        use serde_json::{json, Value};
+        let _serial = progress_test_guard();
+        let root_dir = tmp_root("b26-deepen-rotation");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["AAPL", "MSFT"]);
+        let ts = Utc::now().timestamp().div_euclid(60) * 60 - 86_400;
+        for symbol in ["AAPL", "MSFT"] {
+            merge_write(&root, "1m", symbol, &[Candle::new(ts, 100., 110., 90., 105., 1.)]).await.unwrap();
+        }
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = sent.clone();
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(
+            move |axum::Json(request): axum::Json<Value>| {
+                seen.lock().unwrap().push(request["body"]["g3203InBlock"]["symbol"].clone());
+                async { axum::Json(json!({"status":200,"headers":{},"payload":{"rsp_cd":"12345","rsp_msg":"fixture failure"},
+                    "attempts":1,"result":"success","outcome_unknown":false})) }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+            data_root: root.clone(), gateway_internal_url: url,
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        for symbol in ["AAPL", "MSFT"] {
+            let campaign = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
+            run_deepen(state.clone(), 1, false, None, campaign, false).await;
+            let saved = load_progress(&root);
+            assert_eq!(saved.deepen_cursor, format!("0001:{symbol}"));
+            assert_eq!(saved.budget_left, 0);
+        }
+        assert_eq!(*sent.lock().unwrap(), [json!("AAPL"), json!("MSFT")]);
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_incremental_minute_walk_preserves_off_cursor_and_entire_et_day() {
+        use serde_json::{json, Value};
+        use crate::collection_targets::{self as targets, Market};
+
+        let root_dir = tmp_root("b26-et-minute-walk");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::provider_bad_rows::tests::initialize(&root);
+        targets::test_admit(&root, &[], &["AAPL"]);
+        let policy = targets::path(&root, Market::Us);
+        let policy_doc: Value = serde_json::from_slice(&std::fs::read(&policy).unwrap()).unwrap();
+        let (sdate, edate, floor) = incremental_minute_bounds("2026-11-23").unwrap();
+        let minute_row = |start, span| {
+            let (date, time) = us_session::local_yyyymmdd_hhmmss_from_epoch(start + span);
+            json!({"date":date,"loctime":time,"open":100,"high":110,"low":90,"close":105,"exevol":1})
+        };
+        let mut rows: Vec<_> = (0..955).rev().map(|i| minute_row(floor + (485 + i) * 60, 60)).collect();
+        rows.extend((0..240).rev().map(|i| minute_row(floor + i * 60, 60)));
+        let five_date = "2026-12-02";
+        let (_, _, five_floor) = incremental_minute_bounds(five_date).unwrap();
+        let five_start = five_floor + (23 * 60 + 15) * 60;
+        let mut bad = minute_row(five_start - 300, 300);
+        bad["close"] = json!("malformed");
+        let five_minute = vec![minute_row(five_start, 300), bad];
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let app_seen = seen.clone();
+        let app_policy = policy.clone();
+        let mut off_doc = policy_doc.clone();
+        off_doc["minute_collection_default"] = json!(false);
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(
+            move |axum::Json(request): axum::Json<Value>| {
+                assert_eq!(request["max_physical_attempts"], 1);
+                let body = request["body"]["g3203InBlock"].clone();
+                let (page, next) = if body["ncnt"] == 5 {
+                    (five_minute.clone(), None)
+                } else {
+                    match body["cts_time"].as_str().unwrap() {
+                        "" => {
+                            crate::backfill_util::write_atomic(&app_policy, &off_doc.to_string()).unwrap();
+                            (rows[..500].to_vec(), Some("111100"))
+                        }
+                        "111100" => (rows[500..1000].to_vec(), Some("111000")),
+                        "111000" => (rows[1000..].to_vec(), None),
+                        cursor => panic!("unexpected cursor {cursor}"),
+                    }
+                };
+                app_seen.lock().unwrap().push(body);
+                let header = next.map_or_else(|| json!({}), |time| json!({"cts_date":"20261123","cts_time":time}));
+                async move {
+                    axum::Json(json!({"status":200,"headers":{"tr_cont":if next.is_some() {"Y"} else {"N"}},
+                        "payload":{"rsp_cd":"00000","g3203OutBlock":header,"g3203OutBlock1":page},
+                        "sent_at":"2026-12-03T00:20:00Z","attempts":1,"result":"success","outcome_unknown":false}))
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+            data_root: root.clone(),
+            gateway_internal_url: url,
+            backtest_jobs: crate::backtester::JobStore::new(),
+        };
+        let mut leg = UpdateLeg {
+            symbol: usym("AAPL", true), period: "1m".into(), tier: UpdateTier::Hot,
+            daily_back_days: 2, target_date: "2026-11-23".into(), bucket_id: "2026-11-23".into(),
+            completion: None,
+        };
+        let mut progress = UsUpdateState {
+            campaign_id: "b26-et-minute".into(), target_date: leg.target_date.clone(),
+            ..Default::default()
+        };
+        let mut executor = incremental::Production { state: &state, regular_target: String::new(), weekend_now: None };
+        let mut budget = RunBudget::new(20);
+        let timing = incremental::Policy::unbounded();
+        let id = incremental::key(&leg);
+        assert!(matches!(collection_gate::scope(incremental::one(
+            &root, &mut progress, &leg, &mut executor, &mut budget, &timing,
+        )).await.unwrap(), incremental::Disposition::Settled(false)));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(read_candles(&root, "1m", "AAPL").len(), 500);
+        let saved = checked_update_state(&root, false).unwrap();
+        assert!(saved.isolated[&id].policy_retired_execution.is_some());
+        assert_eq!(saved.isolated[&id].minute_resume.as_ref().unwrap().cursor.1, "111100");
+
+        crate::backfill_util::write_atomic(&policy, &policy_doc.to_string()).unwrap();
+        progress = saved;
+        assert!(matches!(collection_gate::scope(incremental::one(
+            &root, &mut progress, &leg, &mut executor, &mut budget, &timing,
+        )).await.unwrap(), incremental::Disposition::Settled(true)));
+        let stored = read_candles(&root, "1m", "AAPL");
+        assert_eq!(stored.len(), 1195);
+        assert_eq!(stored.iter().filter(|row| (floor..floor + 4 * 3600).contains(&row.ts)).count(), 240);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.iter().map(|body| body["cts_time"].as_str().unwrap()).collect::<Vec<_>>(),
+                ["", "111100", "111000"]);
+            assert!(seen.iter().all(|body|
+                (body["sdate"].as_str(), body["edate"].as_str(), body["ncnt"].as_u64())
+                    == (Some(sdate.as_str()), Some(edate.as_str()), Some(1))
+            ));
+        }
+
+        leg.period = "5m".into();
+        leg.target_date = five_date.into();
+        leg.bucket_id = five_date.into();
+        assert!(matches!(collection_gate::scope(incremental::one(
+            &root, &mut progress, &leg, &mut executor, &mut budget, &timing,
+        )).await.unwrap(), incremental::Disposition::Settled(false)));
+        let received = seen.lock().unwrap().last().unwrap().clone();
+        assert_eq!((received["sdate"].as_str(), received["edate"].as_str(), received["ncnt"].as_u64()),
+            (Some("20261201"), Some("20261202"), Some(5)));
+        let csv = crate::candle_csv::read(&csv_path(&root, "5m", "AAPL")).unwrap();
+        assert_eq!(csv.len(), 1);
+        assert_eq!(csv[0].candle.ts, five_start);
+        assert_eq!(chrono::DateTime::from_timestamp(five_start, 0).unwrap().to_rfc3339(),
+            "2026-12-03T00:15:00+00:00");
+        assert!(!csv[0].proof_id.is_empty());
+        assert_eq!(provider_gaps_in_range(&root, "AAPL", "5m", &leg.target_date, &leg.target_date)
+            .unwrap().unhandled, 1);
+        assert_eq!(committed_target_proofs(&root, "5m", "AAPL", &leg.target_date).unwrap(), [csv[0].proof_id.clone()]);
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -7513,10 +8181,10 @@ mod tests {
         assert_eq!(legs.iter().map(|leg| leg.period.as_str()).collect::<Vec<_>>(), ["D", "W", "M", "Y", "1m"]);
         assert!(legs.iter().all(|leg| leg.target_date == "2026-09-03"));
 
-        let (sdate, stop_before) = incremental_minute_bounds("20260904", "2026-09-03");
-        assert_eq!(sdate, "20260829");
-        assert_ne!(sdate, "20260904");
-        assert_eq!(stop_before, "20260903");
+        let (sdate, edate, floor) = incremental_minute_bounds("2026-11-23").unwrap();
+        assert_eq!((sdate.as_str(), edate.as_str()), ("20261122", "20261123"));
+        assert_eq!(us_session::local_yyyymmdd_hhmmss_from_epoch(floor),
+            ("20261122".into(), "200000".into()));
     }
 
     #[test]
@@ -8182,26 +8850,10 @@ mod tests {
         assert!(MINUTE_FLOOR_DATE > DAILY_FLOOR_DATE);
     }
 
-    /// 분봉 백필 깊이가 **`minute_days` 가 아니라 하한**으로 정해진다.
-    ///
-    /// `minute_days` 는 opt-in 게이트로만 남는다: 0 이면 분봉 주기가 실행 목록에서
-    /// 빠지고, 양수면 값의 크기와 무관하게 같은 하한까지 판다.
-    ///
-    /// 되돌리기 검증: `backfill_symbol_period` 가 다시 `edate - minute_days*2-5` 를
-    /// sdate 로 쓰면 "값이 달라도 같은 하한" 단언이 무의미해지므로, 이 테스트는
-    /// `backfill_floor` 가 `minute_days` 를 인자로 받지 않는다는 사실로 고정한다.
     #[test]
     fn minute_depth_is_bounded_by_the_floor_not_by_a_day_count() {
-        let (kept, dropped) = plan_backfill_periods(&["1m".to_string()], 0);
-        assert!(kept.is_empty(), "opt-in 없으면 분봉을 아예 안 돈다");
-        assert_eq!(dropped, vec!["1m".to_string()]);
-        // opt-in 값이 1이든 120이든 하한은 같다 — 깊이는 응답이 정한다.
-        for days in [1u32, 20, 120] {
-            let (kept, dropped) = plan_backfill_periods(&["1m".to_string()], days);
-            assert_eq!(kept, vec!["1m".to_string()], "days={days}");
-            assert!(dropped.is_empty());
-            assert_eq!(backfill_floor("1m"), MINUTE_FLOOR_DATE, "days={days}");
-        }
+        assert_eq!(backfill_floor("1m"), MINUTE_FLOOR_DATE);
+        assert_eq!(backfill_floor("5m"), MINUTE_FLOOR_DATE);
     }
 
     /// 예산 계획은 **상수가 아니라 실측 p90** 이 세운다. 표본이 없을 때만 시드값이다.
@@ -8504,6 +9156,12 @@ mod tests {
     // 이번 라운드의 회귀 방어선 — 되돌리면 여기서 실패한다
     // ---------------------------------------------------------------------
 
+    /// 이 walk 상한 안에서 게이트가 **경합 없이** 허용하는 최대 페이지 수.
+    fn pages_within(walk_deadline: std::time::Duration) -> u32 {
+        use crate::ls_rest::LS_PACE_INTERVAL;
+        (walk_deadline.as_secs_f64() / LS_PACE_INTERVAL.as_secs_f64()).floor() as u32
+    }
+
     /// **레그 타임아웃이 레그 기대 비용보다 작으면 안 된다.**
     ///
     /// 그 조합이 "매 런 타임아웃 → 0행 + 예산 미차감 + 커서 비전진"의 원인이었다.
@@ -8779,26 +9437,11 @@ mod resume_on_boot_tests {
         );
     }
 
-    /// 분봉 opt-in 은 진행 파일에 `minute_days` 로 남지 않는다. 부팅 재개는
-    /// **저장된 periods 에 분봉 주기가 있는지**로 그 의도를 읽는다 — 이 판별식이
-    /// 깨지면 재개 런이 분봉을 통째로 건너뛴다.
     #[test]
-    fn minute_opt_in_is_recoverable_from_the_saved_periods() {
-        let daily_only = ["D".to_string(), "W".to_string(), "M".to_string()];
-        assert!(
-            !daily_only
-                .iter()
-                .any(|p| crate::candle_store::minute_ncnt(p).is_some()),
-            "일봉 계열만 있으면 분봉 opt-in 이 아니다"
-        );
-
-        let with_minute = ["D".to_string(), "1m".to_string()];
-        assert!(
-            with_minute
-                .iter()
-                .any(|p| crate::candle_store::minute_ncnt(p).is_some()),
-            "periods 에 1m 이 있으면 분봉 opt-in 이었다"
-        );
+    fn legacy_checkpoint_periods_only_resume_enabled_coordinates() {
+        let configured = vec!["1m".into(), "5m".into()];
+        let checkpoint = UsProgress { periods: vec!["D".into(), "1m".into(), "3m".into()], ..Default::default() };
+        assert_eq!(plan_backfill_periods(&checkpoint.periods, &configured), ["D", "1m"]);
     }
 
     /// 정상 종료한 런은 되살아나면 안 된다 — `running=false` 가 그 표식이다.

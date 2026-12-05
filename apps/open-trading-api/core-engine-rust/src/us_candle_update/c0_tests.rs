@@ -52,6 +52,8 @@ fn policy() -> Policy {
     }
 }
 fn bind(root: &str, legs: &[UpdateLeg], legacy: Option<&str>) -> UsUpdateState {
+    let symbols: Vec<_> = legs.iter().map(|leg| leg.symbol.symbol.as_str()).collect();
+    crate::collection_targets::test_admit(root, &[], &symbols);
     let mut st: UsUpdateState = legacy
         .map(|s| serde_json::from_str(s).unwrap())
         .unwrap_or_default();
@@ -162,6 +164,7 @@ struct Mock {
     zero: bool,
     bad_minute: bool,
     premarket: Vec<Candle>,
+    disable_minutes_after_daily: Option<std::path::PathBuf>,
 }
 impl Mock {
     fn new(zero: bool) -> Self {
@@ -172,6 +175,7 @@ impl Mock {
             calls: vec![],
             zero,
             bad_minute: false,
+            disable_minutes_after_daily: None,
             premarket: vec![Candle::new(ts, 100., 103., 99., 102., 10.)],
         }
     }
@@ -187,6 +191,13 @@ impl Executor for Mock {
         self.calls
             .push(format!("{}:{}:{:?}", l.symbol.symbol, l.period, p));
         b.spend_calls(1);
+        if l.period == "D" {
+            if let Some(path) = self.disable_minutes_after_daily.take() {
+                let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                doc["minute_collection_default"] = serde_json::json!(false);
+                std::fs::write(path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            }
+        }
         let zero = self.zero;
         let bad = self.bad_minute && l.period == "1m";
         let pre = self.premarket.clone();
@@ -217,6 +228,32 @@ async fn drive(root: &str, st: &mut UsUpdateState, legs: &[UpdateLeg], mock: &mu
         mock.calls, st.done, st.next_leg, st.coverage_complete, st.stopped_because
     );
 }
+#[tokio::test]
+async fn b26_frozen_minute_policy_off_then_on_resumes_legacy_key_without_resending_daily() {
+    use crate::collection_targets::{self as targets, Market};
+    let (root, _cleanup) = fixture_root("b26-minute-policy-restart");
+    let legs = vec![leg("AAPL", "D", "2026-09-04"), leg("AAPL", "5m", "2026-09-04")];
+    let mut st = bind(&root, &legs, None);
+    let path = targets::path(&root, Market::Us);
+    let mut mock = Mock::new(false);
+    mock.disable_minutes_after_daily = Some(path.clone());
+    drive(&root, &mut st, &legs, &mut mock, 10).await;
+    assert_eq!(mock.calls, ["AAPL:D:Ls"]);
+    assert_eq!((st.done, st.next_leg, st.legs_total), (1, 2, 2));
+    let (mut st, legs) = reload(&root);
+    let id = "us:regular:AAPL:5m:2026-09-04";
+    assert!(st.isolated[id].policy_retired_execution.is_some());
+    assert_eq!(st.isolated[id].state.ls_attempts, 0);
+    let frozen = st.frozen_work_ref.clone();
+    let mut policy: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    policy["minute_collection_default"] = serde_json::json!(true);
+    std::fs::write(&path, serde_json::to_vec(&policy).unwrap()).unwrap();
+    drive(&root, &mut st, &legs, &mut mock, 10).await;
+    assert_eq!(mock.calls, ["AAPL:D:Ls", "AAPL:5m:Ls"]);
+    assert_eq!(st.frozen_work_ref, frozen);
+    assert_eq!((st.done, st.next_leg, st.legs_total), (2, 2, 2));
+}
+
 const RESUME: &str = include_str!("fixtures/legacy-regular-zero-resume.json");
 const NEXT: &str = include_str!("fixtures/legacy-next-trading-date.json");
 #[tokio::test]

@@ -5,19 +5,14 @@ use std::collections::BTreeSet;
 struct Fixture {
     state: Arc<EngineState>,
     _owner: Arc<crate::series_ledger_store::StoreHandle>,
+    _root: crate::test_temp::TestTempDir,
     before: UsUpdateState,
 }
 impl Fixture {
     fn new(interrupted: bool) -> Self {
         DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
-        let root = std::env::temp_dir()
-            .join(format!(
-                "p8-us-resume-{}-{}",
-                std::process::id(),
-                crate::candle_wal::tx_id()
-            ))
-            .to_string_lossy()
-            .into_owned();
+        let root_dir = crate::test_temp::TestTempDir::new("p8-us-resume");
+        let root = root_dir.as_str().to_owned();
         let owner = crate::series_ledger_store::test_owner(&root);
         let symbol = UsSymbol {
             symbol: "AAPL".into(),
@@ -96,6 +91,7 @@ impl Fixture {
         Self {
             state,
             _owner: owner,
+            _root: root_dir,
             before,
         }
     }

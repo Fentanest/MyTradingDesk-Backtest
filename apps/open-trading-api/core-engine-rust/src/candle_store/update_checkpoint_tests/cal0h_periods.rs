@@ -436,9 +436,10 @@ async fn cal0h_corrupt_weekend_queue_cannot_stop_daily_minute_or_period_campaign
     .await
     .unwrap();
     assert_eq!((p.total, p.done, p.errors), (3, 3, 0));
+    // D/W/M/Y priority lane: the daily family leads the same campaign's minute legs.
     assert_eq!(
         executor.calls,
-        ["krx:000001:1m:kis", "krx:000001:D:kis", "krx:000001:W:kis"]
+        ["krx:000001:D:kis", "krx:000001:W:kis", "krx:000001:1m:kis"]
     );
     assert_eq!(
         std::fs::read(Path::new(&root).join("candle-store/_weekend-period-queue.json")).unwrap(),

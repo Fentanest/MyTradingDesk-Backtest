@@ -254,6 +254,7 @@ pub(crate) type MinuteWalkProgress = std::sync::Arc<std::sync::Mutex<Option<Minu
 /// ([`crate::us_candle_store`] 백필)가 있다. 값을 상수로 노출하지 않으면 그쪽이
 /// 1.1 을 다시 손으로 적게 되고, 한쪽만 바뀌는 순간 타임아웃이 레그 비용보다
 /// 작아진다 — 그 조합이 정확히 "매 런 타임아웃 + 0행 + 0진전" 사고다.
+#[cfg(test)]
 pub const LS_PACE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1100);
 
 
@@ -429,6 +430,15 @@ impl LsAuth {
 
     pub(crate) async fn halt_key_health(&self) -> Option<usize> {
         self.coordinator.collection_key_health("t1405").await
+    }
+
+    pub(crate) fn cached_collection_key_health(&self, tr: &str) -> Option<usize> {
+        self.coordinator.cached_collection_key_health(tr)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_age_collection_health(&self, age: std::time::Duration) {
+        self.coordinator.test_age_collection_health(age).await
     }
 
     /// Build only from coordinator URL/caller secret. `None` means central
@@ -1077,13 +1087,14 @@ impl LsAuth {
             stop_before_local_date,
             None,
             guard,
+            None,
+            None,
         )
         .await
     }
 
-
     #[allow(clippy::too_many_arguments)]
-    async fn walk_overseas_minute(
+    pub(crate) async fn walk_overseas_minute(
         &self,
         exchcd: &str,
         symbol: &str,
@@ -1094,6 +1105,8 @@ impl LsAuth {
         stop_before_local_date: Option<&str>,
         stop_before_start_ts: Option<i64>,
         guard: Option<&OverseasWalkGuard>,
+        collection_root: Option<&str>,
+        resume: Option<&(String, String)>,
     ) -> Result<OverseasChartFetch> {
         let symbol = symbol.trim().to_ascii_uppercase();
         let exchcd = exchcd.trim().to_string();
@@ -1107,8 +1120,7 @@ impl LsAuth {
         acc.request_generation = crate::us_chart_observation::next_generation();
         acc.first_page_requested_at = Some(chrono::Utc::now().timestamp());
         acc.requested_start_date = start_yyyymmdd.to_string();
-        let mut cts_date = String::new();
-        let mut cts_time = String::new();
+        let (mut cts_date, mut cts_time) = resume.cloned().unwrap_or_default();
         let mut throttle_retries: u32 = 0;
         let mut pages: u32 = 0;
         // 종료는 **LS 응답**(`continuation_after_page`) 또는 **요청 하한**이 결정한다.
@@ -1118,6 +1130,15 @@ impl LsAuth {
             // `end_signal` 을 세우지 않고 빠져나가므로 `truncated=true` 가 되고,
             // 호출부가 미완으로 분류해 재개 커서를 남긴다. 바깥
             // `timed_fetch` 가 future 를 취소해 버리는 것과 정반대의 결과다.
+            if let Some(root) = collection_root {
+                if !crate::us_candle_store::minute_leg_admitted(root, &symbol, &format!("{ncnt}m"))
+                    || crate::candle_store::collection_gate::paused(root)
+                    || crate::candle_store::collection_gate::is_shutting_down(root)
+                {
+                    acc.collection_interrupted = true;
+                    break;
+                }
+            }
             if !guard_reserve_call(guard) {
                 break;
             }
@@ -1148,7 +1169,8 @@ impl LsAuth {
                     lane,
                     work_unit: &work_unit,
                     execution_window: None,
-                    max_physical_attempts: None,
+                    // The collector rechecks admission before retrying in this loop.
+                    max_physical_attempts: collection_root.map(|_| 1),
                 })
                 .await?;
             let page = match outcome {
@@ -1234,6 +1256,9 @@ impl LsAuth {
         // 절단 = LS 도 끝을 말하지 않았고 우리 하한에도 못 닿았다. 페이지 수를 세지
         // 않는다 — 상한과 실제 행수가 우연히 같아도 응답이 끝을 알렸으면 완료다.
         acc.truncated = acc.end_signal.is_none() && !acc.reached_floor;
+        if acc.truncated && pages > 0 {
+            acc.minute_continuation = Some((cts_date, cts_time));
+        }
         // **이 함수의 출력은 구간 시작 라벨이다.** 원문 끝 라벨은 파서까지고, 경계
         // 보정은 여기 한 곳에서만 일어난다(`finish_minute` 문서 참조) — 그래야 차트
         // 라우트든 캔들 스토어 라이터든 같은 규약의 봉을 받는다.
@@ -2509,6 +2534,8 @@ pub struct OverseasChartFetch {
     /// 바닥에 닿은 것이므로 이것도 정상 종료다. `end_signal` 과 독립이다
     /// (LS 가 더 줄 수 있어도 우리가 그만 받은 경우).
     pub reached_floor: bool,
+    pub(crate) collection_interrupted: bool,
+    pub(crate) minute_continuation: Option<(String, String)>,
     /// LS 가 `IGW40011` 또는 첫 페이지 0행으로 "자료 없음"을 답했다.
     /// **실패로 인한 공백과 구분하기 위한 필드다.**
     pub genuine_empty: bool,
