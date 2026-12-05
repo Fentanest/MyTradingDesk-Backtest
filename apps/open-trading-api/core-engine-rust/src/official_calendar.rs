@@ -19,12 +19,17 @@ use std::{
 };
 
 #[cfg(test)]
-pub(crate) static READINESS_COMPUTATIONS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static READINESS_COMPUTATIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(test)]
-pub(crate) fn readiness_computations() -> usize {
-    READINESS_COMPUTATIONS.load(std::sync::atomic::Ordering::Relaxed)
+pub(crate) fn readiness_computations(root: &Path) -> usize {
+    READINESS_COMPUTATIONS
+        .lock()
+        .ok()
+        .and_then(|counts| counts.get(root).copied())
+        .unwrap_or(0)
 }
 
 pub fn canonical(v: &Value) -> Vec<u8> {
@@ -1577,7 +1582,9 @@ pub(crate) fn readiness_facts(
     now: DateTime<Utc>,
 ) -> ReadinessFacts {
     #[cfg(test)]
-    READINESS_COMPUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut counts) = READINESS_COMPUTATIONS.lock() {
+        *counts.entry(root.to_path_buf()).or_insert(0) += 1;
+    }
     let diagnostics = import::producer::diagnostics(root, now);
     let published = loaded.is_some();
     if let Some(l) = loaded {

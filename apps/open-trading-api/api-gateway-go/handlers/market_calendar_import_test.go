@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 	"time"
 )
@@ -241,14 +240,26 @@ func TestCalendarImportDiagnostics(t *testing.T) {
 	if got["publication_status"] != "unpublished" || got["last_error"] != "offline" || oo(got["last_attempt"])["ok"] != false || got["bundle_status"] != "unavailable" {
 		t.Fatalf("missing initial failure: %s", oj(got))
 	}
-	// The health path is non-blocking; this test exercises the diagnostic
-	// functions that feed it, including the no-ledger state/bundle failure.
-	health := map[string]any{"official_calendar": officialReaderReadiness(root), "import_calendar": s.importReadiness(now)}
-	if !reflect.DeepEqual(health["official_calendar"], officialReaderReadiness(root)) {
-		t.Fatal("legacy diagnostic changed")
+	// Exercise the health path itself. The official parse is deliberately
+	// asynchronous, so wait for it to settle before comparing.
+	var health map[string]any
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		health = calendarReaderReadinessFor(&Deps{DataRoot: root})
+		if oo(health["official_calendar"])["status"] != "not_ready" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("official readiness did not settle")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	want, got := officialReaderReadiness(root), oo(health["official_calendar"])
+	if got["status"] != want["status"] || got["generation_sha256"] != want["generation_sha256"] || got["reader"] != want["reader"] {
+		t.Fatalf("health official diagnostic not connected: got %v want %v", got, want)
 	}
 	if oo(health["import_calendar"])["last_error"] != "offline" {
-		t.Fatal("health import diagnostic not connected")
+		t.Fatalf("health import diagnostic not connected: %v", health["import_calendar"])
 	}
 	source := NewMarketCalendarService(&Deps{DataRoot: t.TempDir()})
 	b := importF1Bundle(t, source, [][2]string{{"krx", "20261110"}, {"nxt", "20261110"}}, now.Format(time.RFC3339Nano))

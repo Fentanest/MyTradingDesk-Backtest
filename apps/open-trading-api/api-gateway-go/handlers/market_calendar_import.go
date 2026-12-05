@@ -778,6 +778,9 @@ func (snap *importReadinessSnapshot) countRows(ledger *marketCalendarLedger) {
 				rowValid = snap.pushAdmitted(atTs, readinessMaxTime)
 			} else {
 				end := atTs + 7*24*3600 + 1
+				if end > midnight {
+					end = midnight
+				}
 				rowValid = snap.pushAdmitted(atTs, end) || rowValid
 				if covered {
 					rowValid = snap.pushAdmitted(midnight, readinessMaxTime) || rowValid

@@ -33,7 +33,12 @@ func TestImportReadinessMatchesLegacyPerRowPredicates(t *testing.T) {
 	}
 	svc := NewMarketCalendarService(&Deps{DataRoot: t.TempDir()})
 	snap := svc.buildImportReadiness(&marketCalendarLedger{SchemaVersion: 3, WriterRevision: "r3", GeneratedAt: "r3", Entries: entries})
-	for _, when := range []time.Time{base, base.Add(24 * time.Hour), base.Add(60 * 24 * time.Hour), base.Add(400 * 24 * time.Hour)} {
+	times := []time.Time{base, base.Add(24 * time.Hour), base.Add(60 * 24 * time.Hour), base.Add(400 * 24 * time.Hour)}
+	// Hourly grid through the 7-day/covered-midnight overlap window.
+	for hour := 0; hour <= 20*24; hour++ {
+		times = append(times, base.Add(time.Duration(hour)*time.Hour))
+	}
+	for _, when := range times {
 		oldUnverified, oldWarnings := 0, 0
 		for _, e := range entries {
 			valid := officialAdmittedAt(e, when)
@@ -54,6 +59,17 @@ func TestImportReadinessMatchesLegacyPerRowPredicates(t *testing.T) {
 		if out["unverified"] != oldUnverified || out["warnings"] != oldWarnings {
 			t.Fatalf("%s: new unverified=%v warnings=%v, old %d/%d", when, out["unverified"], out["warnings"], oldUnverified, oldWarnings)
 		}
+	}
+	// Synthetic degraded case from the review: one truly unverified legacy row
+	// plus one covered import row must stay degraded when the covered-midnight
+	// and checked+7d windows overlap.
+	small := []marketCalendarLedgerEntry{
+		{Market: "kr", Venue: "krx", Date: "20261110", State: calendarConfirmedClosed, Proof: r3Proof(calendarImport, true, officialObject{"last_valid_checked_at": at})},
+		{Market: "us", Venue: "regular", Date: "20250104", State: calendarUnverified, Proof: marketCalendarProof{ProofID: "", Kind: "legacy"}},
+	}
+	synthetic := svc.buildImportReadiness(&marketCalendarLedger{SchemaVersion: 3, WriterRevision: "r3", GeneratedAt: "r3", Entries: small}).output(time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC))
+	if synthetic["unverified"] != 1 || synthetic["status"] != "degraded" {
+		t.Fatalf("overlap window undercount: %s", oj(synthetic))
 	}
 }
 

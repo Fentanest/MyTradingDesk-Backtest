@@ -677,12 +677,12 @@ mod tests {
         // Build the validated generation once, as startup does, then assert
         // probes only read it back.
         crate::data_integrity_ledger::replay_cache::readiness(root).unwrap();
-        let before = crate::official_calendar::readiness_computations();
+        let before = crate::official_calendar::readiness_computations(Path::new(root));
         let first = serde_json::to_vec(&readiness_for(root)).unwrap();
         let second = serde_json::to_vec(&readiness_for(root)).unwrap();
         assert_eq!(
             before,
-            crate::official_calendar::readiness_computations(),
+            crate::official_calendar::readiness_computations(Path::new(root)),
             "readiness recomputed the calendar on every probe"
         );
         assert_eq!(first, second);
@@ -748,12 +748,15 @@ mod tests {
         assert_eq!(failed["official_calendar"]["status"], "input_unavailable");
         let reason = failed["official_calendar"]["reason"].as_str().unwrap_or("");
         assert!(!reason.is_empty(), "failure reason missing");
-        let computations = crate::official_calendar::readiness_computations();
+        let computations = crate::official_calendar::readiness_computations(Path::new(root_str));
         for _ in 0..3 {
             let again = readiness_for(root_str);
             assert_eq!(again["calendar_generation"], "failed");
         }
-        assert_eq!(computations, crate::official_calendar::readiness_computations());
+        assert_eq!(
+            computations,
+            crate::official_calendar::readiness_computations(Path::new(root_str))
+        );
         let valid = serde_json::json!({"schema_version": 3, "writer_revision": "r3",
             "generated_at": "r3", "entries": [{
                 "market":"us","venue":"regular","date":"20250103","state":"confirmed_open",
