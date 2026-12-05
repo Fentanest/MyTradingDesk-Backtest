@@ -70,7 +70,9 @@ impl GapContext {
         let Some(snapshot) = &self.snapshot else { return Ok(()) };
         let venue = if req.is_us() { "us".into() } else { req.venue_label() };
         let market = if req.is_us() { "us" } else { "kr" };
-        let session = if period == "1m" { req.session_label() } else if req.is_us() { "regular".into() }
+        let minute = crate::candle_store::minute_ncnt(period).is_some();
+        let chronological_us = req.is_us() && minute;
+        let session = if req.is_us() { "regular".into() } else if minute { req.session_label() }
             else { match venue.as_str() { "nxt" => "NX", "unified" => "UN", _ => "J" }.into() };
         let start = super::data_loader::request_start_bound_ts(req)?;
         let end = super::data_loader::request_end_bound_ts(req)?;
@@ -80,7 +82,7 @@ impl GapContext {
         let stored = crate::candle_csv::read(&path)?;
         ensure!(generation.is_current(), "provider_gap_state_unavailable: backing generation changed; retry");
         let key = |ts: i64| -> Result<String> {
-            if period == "1m" { return Ok(ts.to_string()); }
+            if minute { return Ok(ts.to_string()); }
             let day = chrono::DateTime::from_timestamp(ts, 0).ok_or_else(|| anyhow::anyhow!("invalid label"))?.date_naive();
             Ok(crate::candle_expectations::Timeframe::parse(period)?.label(day))
         };
@@ -88,8 +90,10 @@ impl GapContext {
         let mut gaps = BTreeMap::<String, Gap>::new();
         for item in snapshot.items.values() {
             let o = &item.observation;
-            if o.market != market || o.venue != venue || o.session != session || o.symbol != symbol || o.period != period { continue; }
+            if o.market != market || o.venue != venue || o.symbol != symbol || o.period != period
+                || (!chronological_us && o.session != session) { continue; }
             let ts = o.timestamp.ok_or_else(|| anyhow::anyhow!("provider_gap_state_unavailable: unknown label"))?;
+            if chronological_us && !us_minute_in_input(ts) { continue; }
             let available = crate::c1_preparation::preparation::availability(ts, &venue, period, !req.is_us())
                 .map_err(anyhow::Error::msg)?;
             if available > end || (available < start && first_preroll.is_none_or(|first| ts < first)) {
@@ -104,7 +108,7 @@ impl GapContext {
                 ensure!(contains_row(&serde_json::from_slice(&raw)?, &observation.raw_row), "provider_gap_state_unavailable: row not in page");
             }
             let gap = gaps.entry(bucket.clone()).or_insert_with(|| Gap { market: market.into(), venue: venue.clone(),
-                session: session.clone(), symbol: symbol.into(), period: period.into(), bucket, timestamp: ts,
+                session: o.session.clone(), symbol: symbol.into(), period: period.into(), bucket, timestamp: ts,
                 status: "approved_excluded".into(), violation_kinds: vec![], item_ids: vec![], raw_row_sha256s: vec![],
                 observation_revisions: vec![], warmup: available < start });
             if item.status == state::Status::DetectedUnhandled { gap.status = "detected_unhandled".into(); }
@@ -133,6 +137,16 @@ fn contains_row(page: &serde_json::Value, row: &serde_json::Value) -> bool {
         serde_json::Value::Array(a) => a.iter().any(|v| contains_row(v, row)), _ => false }
 }
 
+fn us_minute_in_input(ts: i64) -> bool {
+    use crate::us_session::{local_naive_from_epoch, DAYTIME, WINDOWS};
+    use chrono::Timelike;
+    let start = local_naive_from_epoch(ts);
+    let minute = (start.hour() * 60 + start.minute()) as i32;
+    !WINDOWS.iter().any(|window| {
+        window.code == DAYTIME && (window.start_min..window.end_min).contains(&minute)
+    })
+}
+
 pub fn require_signal(req: &RunRequest, candles: &std::collections::HashMap<String, Vec<Candle>>) -> Result<()> {
     let start = super::data_loader::request_start_bound_ts(req)?;
     let end = super::data_loader::request_end_bound_ts(req)?;
@@ -154,14 +168,36 @@ fn all_expected_are_gaps(req: &RunRequest, gaps: &ProviderGaps) -> Result<bool> 
     let engine = crate::series_fetch::freshness::load(&context.root).map_err(anyhow::Error::msg)?;
     let start = NaiveDate::parse_from_str(&req.start_date, "%Y-%m-%d")?;
     let end = NaiveDate::parse_from_str(&req.end_date, "%Y-%m-%d")?;
-    let period = crate::historical_reader::normalize_timeframe(&req.interval);
+    let interval = req.candle_interval()?;
+    let period = match interval {
+        super::CandleInterval::Minute(minutes) => crate::minute_backing::backtest_minute_backing(minutes, !req.is_us()),
+        _ => crate::historical_reader::normalize_timeframe(&req.interval),
+    };
     let mut expected = Vec::new();
-    if req.candle_interval()?.is_intraday() {
+    if interval.is_intraday() {
+        // The calendar slot engine certifies these grids. For other direct
+        // periods we can report observed gaps, but cannot prove full coverage.
+        if !matches!(period.as_str(), "1m" | "3m" | "5m" | "15m" | "30m") {
+            return Ok(false);
+        }
+        let sessions = if req.is_us() {
+            vec!["premarket".into(), "regular".into(), "after".into()]
+        } else {
+            vec![req.session_label()]
+        };
+        let width = i64::from(crate::candle_store::minute_ncnt(&period).unwrap()) * 60;
+        let end_bound = super::data_loader::request_end_bound_ts(req)?;
         let mut day = start;
         while day <= end {
-            match engine.expected_slots(&req.session_label(), day, "1m")? {
-                SlotOutcome::Available { slots, .. } => expected.extend(slots.iter().map(|s| s.ts.to_string())),
-                SlotOutcome::KnownClosed { .. } => (), _ => return Ok(false),
+            for session in &sessions {
+                match engine.expected_slots(session, day, &period)? {
+                    SlotOutcome::Available { slots, .. } => {
+                        expected.extend(slots.iter().filter(|slot| {
+                            !req.is_us() || (us_minute_in_input(slot.ts) && slot.ts + width <= end_bound)
+                        }).map(|slot| slot.ts.to_string()));
+                    }
+                    SlotOutcome::KnownClosed { .. } => (), _ => return Ok(false),
+                }
             }
             day = day.succ_opt().unwrap();
         }
@@ -176,7 +212,8 @@ fn all_expected_are_gaps(req: &RunRequest, gaps: &ProviderGaps) -> Result<bool> 
         let _ = Timeframe::parse(&period)?;
     }
     Ok(!expected.is_empty() && req.symbols.iter().all(|symbol| expected.iter().all(|bucket|
-        gaps.items.iter().any(|g| &g.symbol == symbol && &g.bucket == bucket && !g.warmup))))
+        gaps.items.iter().any(|g| &g.symbol == symbol && &g.bucket == bucket
+            && (!interval.is_intraday() || g.period == period) && !g.warmup))))
 }
 
 pub fn lines(summary: Option<&ProviderGaps>) -> Vec<String> {
@@ -188,9 +225,13 @@ pub fn lines(summary: Option<&ProviderGaps>) -> Vec<String> {
 }
 
 #[cfg(test)]
+pub(crate) use super::data_loader::filter_backtest_minutes;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::Value;
+
     #[tokio::test]
     async fn badrow_shared_fixture_preserves_snapshot_and_rejects_warmup_only() {
         let fixture: Value = serde_json::from_str(include_str!("../../../../../tests/fixtures/provider-gaps.json")).unwrap();

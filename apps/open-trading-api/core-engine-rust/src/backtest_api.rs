@@ -329,69 +329,51 @@ pub(crate) async fn backtest_run(
     if !matches!(market.to_ascii_lowercase().as_str(), "kr" | "us") {
         return Json(json!({"success": false, "message": "국내 주식 또는 미국 주식을 선택해 주세요."}));
     }
-    let Some(selected_session) = req
-        .session
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return Json(json!({
-            "success": false,
-            "message": "거래 시간대를 선택해 주세요."
-        }));
-    };
-    let definition = match crate::session_evaluation::SessionContracts::load()
-        .map_err(|error| error.to_string())
-        .and_then(|contracts| contracts.session(selected_session).cloned())
-    {
-        Ok(definition) => definition,
-        Err(_message) => return Json(json!({"success":false,"message":"거래 시간대 정보를 확인할 수 없습니다. 시간대를 다시 선택하고, 계속 실패하면 운영자 런북에 따라 코어 엔진 상태를 점검해 주세요."})),
-    };
-    if definition.is_us() != market.eq_ignore_ascii_case("us") {
-        return Json(json!({
-            "success": false,
-            "message": "시장과 거래 시간대가 맞지 않습니다. 실행 조건을 확인해 주세요."
-        }));
-    }
-    if market.eq_ignore_ascii_case("us") {
-        let Some(session) = crate::us_session::parse_session_token(req.session.as_deref()) else {
-            return Json(json!({
-                "success": false,
-                "message": "미국 주식 거래 시간대를 선택해 주세요."
-            }));
-        };
-        if session == crate::us_session::CLOSED {
-            return Json(json!({"success": false, "message": "장 마감 시간대에는 백테스트할 수 없습니다. 거래 시간대를 선택해 주세요."}));
-        }
-        let interval = match backtester::CandleInterval::parse(&req.interval) {
-            Ok(interval) => interval,
+    let us = market.eq_ignore_ascii_case("us");
+    let interval = if us {
+        match backtester::CandleInterval::parse(&req.interval) {
+            Ok(interval) => Some(interval),
             Err(_error) => return Json(json!({"success": false, "message": "지원하지 않는 캔들 주기입니다. 주기를 다시 선택해 주세요."})),
-        };
-        // D/W/M/Y always consume official US regular-session bars. The stored
-        // job session still supplies graph timezone/trading-date semantics.
-        if let backtester::CandleInterval::Minute(minutes) = interval {
-            if !crate::us_session::session_grid_exact(minutes) {
-                return Json(json!({
-                    "success": false,
-                    "message": format!(
-                        "미국 주식 {minutes}분봉은 거래 시간대 경계를 넘습니다. 1·3·5·10·15·30분봉 중 선택해 주세요."
-                    )
-                }));
-            }
         }
     } else {
-        let session = selected_session;
-        let expected =
-            match crate::candle_store::normalize_venue(req.venue.as_deref().unwrap_or("krx")) {
-                "nxt" => "NX",
-                "unified" => "UN",
-                _ => "J",
-            };
-        if !session.trim().eq_ignore_ascii_case(expected) {
+        None
+    };
+    let selected_session = req.session.as_deref().map(str::trim);
+    if selected_session.is_none() && !interval.is_some_and(backtester::CandleInterval::is_intraday) {
+        return Json(json!({"success": false, "message": "거래 시간대를 선택해 주세요."}));
+    }
+    if let Some(session) = selected_session {
+        let definition = match crate::session_evaluation::SessionContracts::load()
+            .map_err(|error| error.to_string())
+            .and_then(|contracts| contracts.session(session).cloned())
+        {
+            Ok(definition) => definition,
+            Err(_message) => return Json(json!({"success":false,"message":"거래 시간대 정보를 확인할 수 없습니다. 시간대를 다시 선택하고, 계속 실패하면 운영자 런북에 따라 코어 엔진 상태를 점검해 주세요."})),
+        };
+        if definition.is_us() != us {
             return Json(json!({
                 "success": false,
-                "message": "국내 주식 거래소와 거래 시간대가 맞지 않습니다. 실행 조건을 확인해 주세요."
+                "message": "시장과 거래 시간대가 맞지 않습니다. 실행 조건을 확인해 주세요."
             }));
+        }
+        if us {
+            use crate::us_session::{AFTER, DAYTIME, PREMARKET, REGULAR};
+            if !matches!(crate::us_session::parse_session_token(Some(session)), Some(REGULAR | PREMARKET | AFTER | DAYTIME)) {
+                return Json(json!({"success": false, "message": "미국 주식 거래 시간대를 선택해 주세요."}));
+            }
+        } else {
+            let expected =
+                match crate::candle_store::normalize_venue(req.venue.as_deref().unwrap_or("krx")) {
+                    "nxt" => "NX",
+                    "unified" => "UN",
+                    _ => "J",
+                };
+            if !session.eq_ignore_ascii_case(expected) {
+                return Json(json!({
+                    "success": false,
+                    "message": "국내 주식 거래소와 거래 시간대가 맞지 않습니다. 실행 조건을 확인해 주세요."
+                }));
+            }
         }
     }
     for (symbol, rows) in &req.feature_observations {
@@ -1678,6 +1660,19 @@ mod response_tests {
         drop(state);
         std::fs::remove_dir_all(root).unwrap();
         response
+    }
+
+    #[tokio::test]
+    async fn backtest_run_accepts_direct_us_minutes_and_existing_order_windows() {
+        for (interval, session) in [("60m", json!("regular")), ("120m", json!("daytime")), ("240m", Value::Null)] {
+            let response = rejected_response(json!({"interval": interval, "session": session, "broker": "unknown"})).await;
+            assert_eq!(response["error_code"], "COST_INPUT_INVALID", "{response}");
+        }
+        for session in ["closed", "all_extended"] {
+            let response = rejected_response(json!({"interval": "60m", "session": session, "broker": "unknown"})).await;
+            assert_eq!(response["success"], false);
+            assert!(response.get("error_code").is_none(), "{response}");
+        }
     }
 
     #[tokio::test]

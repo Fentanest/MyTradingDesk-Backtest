@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "byte_encoding": "Rows in ascending absolute start order: little-endian i64 Unix start seconds, i64 Unix visible seconds, f64 open/high/low/close/volume.",
+  "order_windows": [
+    "regular",
+    "daytime",
+    null
+  ],
+  "equity_cases": [
+    {
+      "id": "daytime_dst_and_visibility",
+      "minutes": 5,
+      "as_of_et": "2024-11-03T20:00:00-05:00",
+      "expected_sha256": "fecdddd27f58737ff32093549fb23751b046accf7df82f8db94754440f9775ab",
+      "rows": [
+        {"start_et": "2024-03-09T23:55:00-05:00", "visible_et": "2024-03-10T00:00:00-05:00", "ohlcv": [20.1234, 22.2345, 19.1234, 21.3456, 13], "include": false},
+        {"start_et": "2024-03-10T01:55:00-05:00", "visible_et": "2024-03-10T03:00:00-04:00", "ohlcv": [20.1234, 22.2345, 19.1234, 21.3456, 13], "include": false},
+        {"start_et": "2024-03-10T03:55:00-04:00", "visible_et": "2024-03-10T04:00:00-04:00", "ohlcv": [20.1234, 22.2345, 19.1234, 21.3456, 13], "include": false},
+        {"start_et": "2024-03-10T04:00:00-04:00", "visible_et": "2024-03-10T04:05:00-04:00", "ohlcv": [10.123456, 12.234567, 9.123456, 11.345678, 7], "include": true},
+        {"start_et": "2024-07-01T19:55:00-04:00", "visible_et": "2024-07-01T20:00:00-04:00", "ohlcv": [77.125, 79.25, 70.25, 78.5, 0], "include": true},
+        {"start_et": "2024-07-01T20:00:00-04:00", "visible_et": "2024-07-01T20:05:00-04:00", "ohlcv": [20.1234, 22.2345, 19.1234, 21.3456, 13], "include": false},
+        {"start_et": "2024-11-03T01:55:00-04:00", "visible_et": "2024-11-03T01:00:00-05:00", "ohlcv": [10.123456, 12.234567, 9.123456, 11.345678, 7], "include": false},
+        {"start_et": "2024-11-03T01:55:00-05:00", "visible_et": "2024-11-03T02:00:00-05:00", "ohlcv": [20.1234, 22.2345, 19.1234, 21.3456, 13], "include": false},
+        {"start_et": "2024-11-03T04:00:00-05:00", "visible_et": "2024-11-03T04:05:00-05:00", "ohlcv": [20.1234, 22.2345, 19.1234, 21.3456, 13], "include": true},
+        {"start_et": "2024-11-03T19:55:00-05:00", "visible_et": "2024-11-03T20:00:00-05:00", "ohlcv": [10.123456, 12.234567, 9.123456, 11.345678, 7], "include": true},
+        {"start_et": "2024-11-03T19:56:00-05:00", "visible_et": "2024-11-03T20:01:00-05:00", "ohlcv": [20.1234, 22.2345, 19.1234, 21.3456, 13], "include": false}
+      ]
+    },
+    {
+      "id": "direct_15m_crosses_open_close_and_18",
+      "minutes": 15,
+      "as_of_et": "2024-07-01T20:00:00-04:00",
+      "expected_sha256": "894e3ac6e163267d35ad759af5913aa4257e11dd2d6af5958cd7258cb740de41",
+      "rows": [
+        {"start_et": "2024-07-01T09:20:00-04:00", "visible_et": "2024-07-01T09:35:00-04:00", "ohlcv": [10.123456, 12.234567, 9.123456, 11.345678, 7], "include": true, "regular_session_volume": null},
+        {"start_et": "2024-07-01T15:50:00-04:00", "visible_et": "2024-07-01T16:05:00-04:00", "ohlcv": [20.1234, 22.2345, 19.1234, 21.3456, 13], "include": true, "regular_session_volume": 13},
+        {"start_et": "2024-07-01T17:50:00-04:00", "visible_et": "2024-07-01T18:05:00-04:00", "ohlcv": [77.125, 79.25, 70.25, 78.5, 0], "include": true, "regular_session_volume": null}
+      ]
+    },
+    {
+      "id": "direct_60m_crosses_open_with_empty_gap",
+      "minutes": 60,
+      "as_of_et": "2024-07-01T20:00:00-04:00",
+      "expected_sha256": "0d6360d5736517893006e496fbc612f90c1f48221ce2839988cbf0545bd02a58",
+      "rows": [
+        {"start_et": "2024-07-01T09:00:00-04:00", "visible_et": "2024-07-01T10:00:00-04:00", "ohlcv": [20.1234, 22.2345, 19.1234, 21.3456, 13], "include": true, "regular_session_volume": null},
+        {"start_et": "2024-07-01T16:00:00-04:00", "visible_et": "2024-07-01T17:00:00-04:00", "ohlcv": [10.123456, 12.234567, 9.123456, 11.345678, 7], "include": true, "regular_session_volume": null}
+      ]
+    }
+  ],
+  "stage_c_index": {
+    "symbol": "SPI@SPX",
+    "provider": "t3518",
+    "minutes": 1,
+    "early_close_et": "2024-07-03T13:00:00-04:00",
+    "holidays_et": ["2024-07-04"],
+    "rows": [
+      {"start_et": "2024-07-02T15:59:00-04:00", "visible_et": "2024-07-02T16:00:00-04:00", "ohlcv": [10.123456, 12.234567, 9.123456, 11.345678, 7]},
+      {"start_et": "2024-07-03T12:59:00-04:00", "visible_et": "2024-07-03T13:00:00-04:00", "ohlcv": [20.1234, 22.2345, 19.1234, 21.3456, 13]},
+      {"start_et": "2024-07-05T09:30:00-04:00", "visible_et": "2024-07-05T09:31:00-04:00", "ohlcv": [77.125, 79.25, 70.25, 78.5, 0]}
+    ],
+    "cases": [
+      {"id": "premarket_previous_regular", "at_et": "2024-07-03T08:00:00-04:00", "expected_visible_et": "2024-07-02T16:00:00-04:00"},
+      {"id": "after_early_close", "at_et": "2024-07-03T16:10:00-04:00", "expected_visible_et": "2024-07-03T13:00:00-04:00"},
+      {"id": "holiday_last_regular", "at_et": "2024-07-04T12:00:00-04:00", "expected_visible_et": "2024-07-03T13:00:00-04:00"},
+      {"id": "no_prior_regular", "at_et": "2024-07-02T08:00:00-04:00", "expected_visible_et": null},
+      {"id": "future_regular_excluded", "at_et": "2024-07-05T09:30:00-04:00", "expected_visible_et": "2024-07-03T13:00:00-04:00"}
+    ]
+  }
+}

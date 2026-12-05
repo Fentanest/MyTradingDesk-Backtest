@@ -1,6 +1,7 @@
 """Shared LEAN execution model: USD fractional fills and unchanged KRW fee cases."""
 import math
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -16,7 +17,6 @@ from lean_service_us_request_support import build_us_daily_request
 
 
 def us_generator():
-    from pathlib import Path
     template = Path(__file__).parents[1] / 'templates/sma_crossover.kis.yaml'
     costs = resolve_costs(load_cost_table(), market='us', broker='kiwoom', venue='krx',
         instruments={}, symbols=['AAPL'], start_date='2024-05-01', end_date='2024-05-07',
@@ -51,9 +51,29 @@ def test_us_fractional_fill_and_regulatory_costs():
 def test_context_guard_keeps_unverified_axes_closed():
     req = build_us_daily_request()
     validate_lean_market_context(req)
-    for update in [{'session':'premarket'}, {'interval':'2m'}, {'market':'kr'}, {'venue':'nxt'}]:
+    for session in [None, 'regular', 'premarket', 'after', 'daytime']:
+        validate_lean_market_context(req.model_copy(update={'session':session, 'interval':'240m'}))
+    for update in [
+        {'session':'premarket'}, {'interval':'2m'}, {'market':'kr'}, {'venue':'nxt'},
+        {'interval':'60m', 'session':'closed'}, {'interval':'60m', 'session':'all_extended'},
+    ]:
         with pytest.raises(LeanBacktestError, match='LEAN_MARKET_CONTEXT_UNSUPPORTED'):
             validate_lean_market_context(req.model_copy(update=update))
+
+
+@pytest.mark.parametrize('session', [None, 'daytime'])
+def test_lean_preflight_accepts_us_direct_minutes_with_existing_order_window(session):
+    from lean_backend.strategy_check import check_strategy
+
+    source = (Path(__file__).parents[1] / 'templates/sma_crossover.kis.yaml').read_text()
+    request = build_us_daily_request().model_copy(update={'session': session, 'interval': '240m'})
+    context = request.model_dump(exclude_none=True)
+    body = {'yaml': source, 'validation_mode': 'execution', 'context': context}
+    result = check_strategy(body)
+    assert result['execution']['status'] == 'supported', result
+    if session is None:
+        context['interval'] = '1d'
+        assert check_strategy(body)['execution']['status'] == 'needs_context'
 
 
 @pytest.mark.parametrize('venue', [None, 'krx', 'us'])

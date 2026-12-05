@@ -23,24 +23,17 @@ const domestic: IntervalSupport = {
   options: BACKTEST_INTERVAL_OPTIONS,
   hint: "선택한 거래소의 저장된 봉으로 평가합니다.",
 };
-const regular: IntervalSupport = {
+export const US_CHRONOLOGICAL_MINUTE_LABEL = "전 세션 시간순 (주간 제외)";
+
+const us: IntervalSupport = {
   options: BACKTEST_INTERVAL_OPTIONS,
-  hint: "정규장 자료로 평가합니다.",
-};
-const extended: IntervalSupport = {
-  options: BACKTEST_INTERVAL_OPTIONS.filter(option => !["60m", "120m", "240m"].includes(option.value)),
-  hint: "분봉은 선택한 시간대의 1~30분봉, 일·주·월·년봉은 정규장 자료로 평가합니다.",
+  hint: `분봉은 ${US_CHRONOLOGICAL_MINUTE_LABEL}, 일·주·월·년봉은 정규장 자료로 평가합니다.`,
 };
 
-// Union of automatic execution routes. LEAN's capability JSON permits the full
-// list for kr/J and us/regular. Rust also handles kr/NX/UN and US extended
-// sessions; its session_grid_exact guard excludes 60/120/240m for the latter.
-// Rust D/W/M/Y consume official regular-session US bars in every session.
-// Kept here because the frontend image is built from frontend/ only; importing
-// lean_backend's JSON outside that Docker context would break image builds.
+// Automatic routing also supports the domestic Rust-only venues.
 const SUPPORT: Record<string, Record<string, IntervalSupport>> = {
   kr: { J: domestic, NX: domestic, UN: domestic },
-  us: { regular, daytime: extended, premarket: extended, after: extended },
+  us: { "": us, regular: us, daytime: us, premarket: us, after: us },
 };
 const unavailable: IntervalSupport = { options: [], hint: "다른 거래 시간대를 선택해 주세요." };
 

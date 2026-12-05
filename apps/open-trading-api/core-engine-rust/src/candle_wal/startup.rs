@@ -37,6 +37,8 @@ pub(super) fn decode_transaction(mut frames: frames::Frames) -> Result<Decoded> 
         last_applied: false,
         memory: None,
     };
+    // A valid non-replacement ABORT clears prepare but still has frames.
+    let mut saw_frame = false;
     loop {
         let frames::ChargedRecord { record, memory } = match frames.next() {
             Ok(Some(record)) => record,
@@ -44,6 +46,7 @@ pub(super) fn decode_transaction(mut frames: frames::Frames) -> Result<Decoded> 
             Err(e) if is_storage_error(&e) => return Err(e),
             Err(_) => return Ok(Decoded::Conflict),
         };
+        saw_frame = true;
         state.last_applied = matches!(&record, Record::Applied { .. });
         match record {
             p @ Record::Prepare { .. } => {
@@ -86,7 +89,9 @@ pub(super) fn decode_transaction(mut frames: frames::Frames) -> Result<Decoded> 
             }
         }
     }
-    Ok(if frames.complete {
+    Ok(if !saw_frame {
+        Decoded::Conflict
+    } else if frames.complete {
         Decoded::Complete(Box::new(state))
     } else {
         Decoded::Missing

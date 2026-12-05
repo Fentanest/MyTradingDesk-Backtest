@@ -2,6 +2,8 @@
  * 백테스트 타입 정의 - QuantConnect Lean 결과 브리지 응답 기준
  */
 
+export type UsOrderWindow = "daytime" | "premarket" | "regular" | "after";
+
 export interface BacktestRequest {
   strategy_id?: string;
   yaml_content?: string;
@@ -10,7 +12,8 @@ export interface BacktestRequest {
   end_date: string;
   interval?: string;
   market?: "kr" | "us";
-  session?: "J" | "NX" | "UN" | "daytime" | "premarket" | "regular" | "after";
+  /** 미장 분봉 요청에서는 기존 session 필드로 주문·진입 허용 시간대를 전달합니다. */
+  session?: "J" | "NX" | "UN" | UsOrderWindow;
   /** 거래소: krx(기본) | nxt | unified — 과거 봉을 어느 시장 기준으로 받을지. */
   venue?: string;
   initial_capital: number;
@@ -50,7 +53,8 @@ export interface CustomBacktestRequest {
   end_date: string;
   interval?: string;
   market?: "kr" | "us";
-  session?: "J" | "NX" | "UN" | "daytime" | "premarket" | "regular" | "after";
+  /** 미장 분봉 요청에서는 기존 session 필드로 주문·진입 허용 시간대를 전달합니다. */
+  session?: "J" | "NX" | "UN" | UsOrderWindow;
   /** 거래소: krx(기본) | nxt | unified. */
   venue?: string;
   initial_capital: number;
@@ -169,7 +173,10 @@ export interface BacktestResult {
     end_date: string;
     interval: string;
     market: "kr" | "us";
-    session: "J" | "NX" | "UN" | "daytime" | "premarket" | "regular" | "after";
+    session: "J" | "NX" | "UN" | UsOrderWindow;
+    input_minute_mode?: "chronological_pre_reg_after";
+    input_contract_version?: 2;
+    order_window?: UsOrderWindow | null;
     venue: string;
     initial_capital: number;
     broker?: string | null;

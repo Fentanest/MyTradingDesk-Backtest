@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     candle_ingestion::{IngestOutcome, IngestionRequest, RequestState},
+    collection_targets::{self, Market, NotCollected},
     state::EngineState,
 };
 use std::sync::{
@@ -53,6 +54,19 @@ fn request(item: &Item, id: &str, now: DateTime<Utc>, watermark: Option<String>)
         result: None,
     }
 }
+
+pub(crate) fn require_minute_policy_locked(root: &str, market: Market, o: &Observation) -> Result<()> {
+    if minute_ncnt(&o.period).is_some() {
+        let decision = collection_targets::evaluate_minute_leg_locked(root, market, &o.symbol, &o.period);
+        if let Some(reason) = decision.refusal() {
+            tracing::info!(market = %o.market, symbol = %o.symbol, period = %o.period,
+                reason, "provider bad row recheck refused");
+            return Err(NotCollected { reason: reason.into() }.into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn register(
     state: &EngineState,
     r: &Mutation,
@@ -99,14 +113,21 @@ pub(crate) fn register(
         "refetch_capacity_exceeded"
     );
     refetch_guard(&doc, &r.items, now)?;
+    // Serialize the whole batch's policy check and durable registration.
+    let _targets = collection_targets::lock()?;
     let mut pending = Vec::new();
     for mut item in items {
         let o = &item.observation;
-        let market =
-            crate::collection_targets::Market::parse(&o.market).context("invalid_coordinate")?;
-        let _admission =
-            if automatic { crate::collection_targets::admit_equity_locked(&state.data_root, market, &o.symbol)? }
-            else { crate::collection_targets::admit_requested_equity_locked(market, &o.symbol)? };
+        let market = Market::parse(&o.market).context("invalid_coordinate")?;
+        if minute_ncnt(&o.period).is_some() {
+            require_minute_policy_locked(&state.data_root, market, o)?;
+        } else if automatic {
+            if let Some(reason) = collection_targets::admission_locked(&state.data_root, market, &o.symbol).refusal() {
+                return Err(NotCollected { reason: reason.into() }.into());
+            }
+        } else {
+            ensure!(collection_targets::normalize_code(market, &o.symbol).is_some(), "invalid_symbol");
+        }
         for job in jobs
             .values()
             .filter(|j| coordinate_key(&j.item.observation) == coordinate_key(o))
@@ -203,11 +224,14 @@ pub(crate) fn before_fetch(state: &EngineState, request: &IngestionRequest) -> R
         .lock()
         .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
     let o = &job.item.observation;
-    let market = crate::collection_targets::Market::parse(&o.market).context("invalid_coordinate")?;
+    let market = Market::parse(&o.market).context("invalid_coordinate")?;
     let _admission = if job.automatic {
-        crate::collection_targets::admit_equity_locked(&state.data_root, market, &o.symbol)
-    } else { crate::collection_targets::admit_requested_equity_locked(market, &o.symbol) }
+        collection_targets::admit_equity_locked(&state.data_root, market, &o.symbol)
+    } else { collection_targets::admit_requested_equity_locked(market, &o.symbol) }
     .map_err(|_| anyhow!("target_removed"))?;
+    if job.pending.is_none() {
+        require_minute_policy_locked(&state.data_root, market, o)?;
+    }
     let mut doc = load(&state.data_root)?;
     let mut item = doc
         .items
@@ -494,9 +518,10 @@ fn target_row_present(root: &str, proof: &ProofRef, item: &Item) -> Result<bool>
     );
     let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let o = &item.observation;
+    let minute = crate::candle_store::minute_ncnt(&o.period).is_some();
     let (block, date_key, time_key) = if o.provider == "kis" {
         ("output2", "stck_bsop_date", "stck_cntg_hour")
-    } else if o.period == "1m" {
+    } else if minute {
         ("g3203OutBlock1", "date", "loctime")
     } else {
         ("g3204OutBlock1", "date", "")
@@ -504,7 +529,7 @@ fn target_row_present(root: &str, proof: &ProofRef, item: &Item) -> Result<bool>
     Ok(payload[block].as_array().is_some_and(|rows| {
         rows.iter().any(|row| {
             row[date_key] == o.raw_row[date_key]
-                && (o.period != "1m" || row[time_key] == o.raw_row[time_key])
+                && (!minute || row[time_key] == o.raw_row[time_key])
         })
     }))
 }
@@ -645,9 +670,21 @@ pub(crate) fn tick_once(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
             // Completed pre-send deferrals remain due, but their daily ID is
             // already spent. They must not hide later due coordinates.
             && !jobs.values().any(|job| job.ledger_request_id == automatic_id(item))
-            && crate::collection_targets::Market::parse(&item.observation.market).is_some_and(
+            && Market::parse(&item.observation.market).is_some_and(
                 |market| {
-                    crate::collection_targets::automatic_admission(
+                    let o = &item.observation;
+                    if minute_ncnt(&o.period).is_some() {
+                        let decision = collection_targets::evaluate_minute_leg(
+                            &state.data_root, market, &o.symbol, &o.period,
+                        );
+                        if let Some(reason) = decision.refusal() {
+                            tracing::debug!(market = %o.market, symbol = %o.symbol, period = %o.period,
+                                reason, "automatic provider bad row recheck skipped");
+                            return false;
+                        }
+                        return true;
+                    }
+                    collection_targets::automatic_admission(
                         &state.data_root,
                         market,
                         &item.observation.symbol,

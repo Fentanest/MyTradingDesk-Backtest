@@ -155,7 +155,8 @@ pub(crate) fn classify(
             "provider response is not successful"
         );
     }
-    let minute = c.period == "1m";
+    ensure!(super::valid_period(Some(c.market), c.period), "invalid_period");
+    let minute = crate::candle_store::minute_ncnt(c.period).is_some();
     let kis = c.market == "kr";
     let field = if kis {
         "output2"
@@ -430,14 +431,19 @@ pub(crate) fn classify(
     Ok(page)
 }
 
+pub(crate) fn ls_store_start_from_raw_end(raw_ts: i64, ncnt: Option<u32>) -> i64 {
+    raw_ts - i64::from(ncnt.unwrap_or(0)) * 60
+}
+
 pub(crate) fn captured_ls(root: &str, symbol: &str, period: &str) -> Result<Page> {
     let mut result = Page::default();
-    if !matches!(period, "D" | "W" | "M" | "Y" | "1m") {
+    if !super::valid_period(Some("us"), period) {
         return Ok(result);
     }
+    let ncnt = crate::candle_store::minute_ncnt(period);
     for (index, mut proof) in crate::candle_provenance::captured().into_iter().enumerate() {
         if proof.provider != "ls"
-            || proof.endpoint_tr != if period == "1m" { "g3203" } else { "g3204" }
+            || proof.endpoint_tr != if ncnt.is_some() { "g3203" } else { "g3204" }
         {
             continue;
         }
@@ -469,7 +475,7 @@ pub(crate) fn captured_ls(root: &str, symbol: &str, period: &str) -> Result<Page
             },
             &mut proof,
             None,
-            |ts| Ok(Some(if period == "1m" { ts - 60 } else { ts })),
+            |ts| Ok(Some(ls_store_start_from_raw_end(ts, ncnt))),
             Utc::now(),
             REPLAY_RESPONSE.try_with(|r| *r).unwrap_or(false),
         )?;

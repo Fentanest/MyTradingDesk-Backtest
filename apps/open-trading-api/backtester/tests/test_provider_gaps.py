@@ -1,17 +1,135 @@
 """Shared offline B2 (a)/(b); core calendar is mocked, no broker/runtime calls."""
+import copy
+import hashlib
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 from kis_backtest.models.market_data import Bar
 from lean_backend.historical_store import CandleStoreRangeError, HistoricalCandleStore
-from lean_backend.provider_gaps import GapInput, current
+from lean_backend.provider_gaps import GapInput, compact, current
 from lean_backend.service import resample_daily_bars, write_equity_csv
 
 FIXTURE = json.loads((Path(__file__).parents[4] / 'tests/fixtures/provider-gaps.json').read_text())
+
+
+@pytest.mark.asyncio
+async def test_b26_us_5m_gaps_follow_input_window_and_use_exact_start_labels(tmp_path, monkeypatch):
+    day = date(2026, 9, 9)
+    zone = ZoneInfo('America/New_York')
+    base = next(item for item in FIXTURE['state']['items'].values()
+                if item['status'] == 'detected_unhandled' and not item['conflicting_observations'])
+    state = copy.deepcopy(FIXTURE['state'])
+    state.update(items={}, events=[])
+    timestamps = {}
+    for session, hour, minute in [('regular', 4, 0), ('after', 19, 55), ('daytime', 20, 0)]:
+        wall = datetime(2026, 9, 9, hour, minute, tzinfo=zone)
+        stamp = int(wall.timestamp())
+        timestamps[hour, minute] = str(stamp)
+        row = {'date': '20260909', 'high': '1', 'loctime': (wall + timedelta(minutes=5)).strftime('%H%M%S')}
+        raw = compact({'g3203OutBlock1': [row]})
+        response_sha = hashlib.sha256(raw).hexdigest()
+        raw_ref = f'candle-ingestion/provider-raw/{response_sha}.json'
+        path = tmp_path / raw_ref
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        item = copy.deepcopy(base)
+        o = item['observation']
+        o.update(market='us', venue='us', session=session, symbol='AAPL', period='5m', provider='ls',
+                 tr_id='g3203', price_basis='provider_intraday', date=day.isoformat(), timestamp=stamp,
+                 raw_row=row, row_hash_version='provider-json-row-v1', raw_row_sha256=hashlib.sha256(compact(row)).hexdigest(),
+                 response_sha256=response_sha, raw_response_ref=raw_ref)
+        o['source_evidence'].update(response_sha256=response_sha, raw_response_ref=raw_ref)
+        label = f'label:{day}:{stamp}'
+        identity = hashlib.sha256(compact([o[k] for k in ('market', 'venue', 'session', 'symbol', 'period', 'provider', 'tr_id', 'price_basis')] + [label])).hexdigest()
+        item['id'] = identity
+        state['items'][identity] = item
+
+    state_path = tmp_path / 'shared/provider-bad-rows/state.json'
+    state_path.parent.mkdir(parents=True)
+    state_path.write_text(json.dumps(state))
+    request = SimpleNamespace(start_date=day.isoformat(), end_date=day.isoformat(), symbols=['AAPL'], market='us', session='regular', interval='5m')
+    gap = GapInput(tmp_path, request)
+    gap.observe_prepared('us', 'AAPL', '5m', [], [], minutes=5)
+    summary = gap.result()
+    assert summary['determinate'] is True
+    assert summary['unhandled_count'] == 2
+    assert {entry['bucket'] for entry in summary['items']} == {timestamps[4, 0], timestamps[19, 55]}
+
+    def calendar(_):
+        windows = [{'code': code, 'start': start * 60, 'end': (start + 5) * 60, 'emission': 'Continuous'}
+                   for code, start in [('premarket', 240), ('after', 1195), ('daytime_pm', 1200)]]
+        return httpx.Response(200, json={'state': 'confirmed_open', 'proof': {'official': {'entry': {'resolved_windows': windows}}}})
+
+    store = HistoricalCandleStore(tmp_path, 'http://core.test', transport=httpx.MockTransport(calendar))
+    assert await gap.explained(store, 'us', 'AAPL', '5m', {day})
+    present = Bar(time=datetime(2026, 9, 9, 4), open=100, high=100, low=100, close=100, volume=10)
+    gap_with_present = GapInput(tmp_path, request)
+    gap_with_present.observe_prepared('us', 'AAPL', '5m', [present], [], minutes=5)
+    assert {entry['bucket'] for entry in gap_with_present.result()['items']} == {timestamps[19, 55]}
+
+    from lean_backend.preroll import current as preroll
+    from lean_backend.service import LeanBacktestService
+
+    async def fetch_equity(**kwargs):
+        assert kwargs == dict(market='us', symbol='AAPL', timeframe='5m',
+                              start_date=day, end_date=day, execution=True)
+        return [present]
+
+    def select(rows, market, symbol, timeframe, target, *, minute_end_label):
+        assert (market, symbol, timeframe, target, minute_end_label) == ('us', 'AAPL', '5m', 'self', True)
+        assert [bar.time for bar in rows] == [datetime(2026, 9, 9, 4, 5)]
+        return [(rows[0], int(rows[0].time.replace(tzinfo=zone).timestamp()))]
+
+    auxiliary_gap = GapInput(tmp_path, SimpleNamespace(**(vars(request) | {'interval': '1m'})))
+    observations = []
+    observe = auxiliary_gap.observe_prepared
+
+    def record_observation(market, symbol, period, bars, selected, *, minutes):
+        observations.append((market, symbol, period, bars, minutes))
+        observe(market, symbol, period, bars, selected, minutes=minutes)
+
+    monkeypatch.setattr(auxiliary_gap, 'observe_prepared', record_observation)
+    service = LeanBacktestService(gateway=None, jobs=None, workspace_root=tmp_path,
+                                  data_root=tmp_path, candle_store=SimpleNamespace(fetch_equity=fetch_equity))
+    workspace = SimpleNamespace(data_dir=tmp_path / 'lean-data')
+    tokens = [(current, current.set(auxiliary_gap)), (preroll, preroll.set(SimpleNamespace(select=select)))]
+    try:
+        await service._prepare_auxiliary_data(workspace, ['AAPL'], [('self', '5m')], '1m', day, day, 'us')
+    finally:
+        for context, token in reversed(tokens):
+            context.reset(token)
+    assert observations == [('us', 'AAPL', '5m', [present], 5)]
+    summary = auxiliary_gap.result()
+    assert summary['determinate'] is True and summary['unhandled_count'] == 1
+    assert {entry['bucket'] for entry in summary['items']} == {timestamps[19, 55]}
+    [auxiliary_csv] = workspace.data_dir.glob('auxiliary/*/aapl.csv')
+    assert auxiliary_csv.read_text().startswith('20260909 04:05:00,')
+
+
+@pytest.mark.asyncio
+async def test_b26_closed_only_range_has_no_provider_gap_diagnosis(tmp_path):
+    day = date(2026, 9, 12)
+    request = SimpleNamespace(start_date=day.isoformat(), end_date=day.isoformat(),
+                              symbols=['AAPL'], market='us', session='regular', interval='5m')
+    state_path = tmp_path / 'shared/provider-bad-rows/state.json'
+    state_path.parent.mkdir(parents=True)
+    state_path.write_text(json.dumps(FIXTURE['state'] | {'items': {}, 'events': []}))
+    gaps = GapInput(tmp_path, request)
+
+    def calendar(req):
+        assert req.url.params['date'] == day.isoformat()
+        return httpx.Response(200, json={'state': 'confirmed_closed', 'proof': {'proof_id': 'offline-closed'}})
+
+    store = HistoricalCandleStore(tmp_path, 'http://core.test', transport=httpx.MockTransport(calendar))
+    assert await gaps.explained(store, 'us', 'AAPL', '5m', {day})  # Closed file edges are still explained.
+    assert gaps.result()['unhandled_count'] == 0
+    with pytest.raises(ValueError, match='no eligible signal bars in requested window'):
+        await gaps.require_signal(store)
 
 
 def setup(root, request):
@@ -116,7 +234,6 @@ def test_u4_b2_malformed_refetch_makes_the_summary_indeterminate_without_failing
 @pytest.mark.asyncio
 @pytest.mark.parametrize('phase', ['queued', 'current_completed', 'past_completed'])
 async def test_u4_b2_valid_current_and_historical_refetch_remain_loadable(tmp_path, phase):
-    import copy
     gaps, store = setup(tmp_path, FIXTURE['request_a'])
     state = copy.deepcopy(FIXTURE['state'])
     item = next(i for i in state['items'].values() if i['status']=='detected_unhandled')

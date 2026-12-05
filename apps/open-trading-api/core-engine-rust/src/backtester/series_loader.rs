@@ -930,7 +930,7 @@ mod tests {
         let root = root_dir.to_path_buf();
         let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
         let start = crate::candle::kst_naive_to_epoch(day.and_hms_opt(9, 0, 0).unwrap());
-        for directory in ["shared/market-calendar", "shared/catalog/kr", "candle-store/krx/5m", "candle-store/krx/60m", "candle-store/index/krx/60m"] {
+        for directory in ["shared/market-calendar", "shared/catalog/kr", "candle-store/krx/1m", "candle-store/index/krx/60m"] {
             std::fs::create_dir_all(root.join(directory)).unwrap();
         }
         std::fs::write(root.join("shared/market-calendar/market-ledger.json"), serde_json::to_vec(&serde_json::json!({
@@ -938,9 +938,9 @@ mod tests {
             "entries":[crate::candle_expectations::tests::ordinary("kr", "krx", day)]
         })).unwrap()).unwrap();
         std::fs::write(root.join("shared/catalog/kr/symbols.json"), r#"[{"code":"005930","name":"fixture","market":"KOSPI"}]"#).unwrap();
-        std::fs::write(root.join("candle-store/krx/5m/005930.csv"), format!("{},100,100,100,100,1\n", start + 300)).unwrap();
-        let end_rows: String = (1..=3).map(|i| format!("{},100,100,100,100,1\n", start + i * 3600)).collect();
-        std::fs::write(root.join("candle-store/krx/60m/005930.csv"), end_rows).unwrap();
+        let end_rows: String = [300, 3600, 7200, 10800].into_iter()
+            .map(|offset| format!("{},100,100,100,100,1\n", start + offset)).collect();
+        std::fs::write(root.join("candle-store/krx/1m/005930.csv"), end_rows).unwrap();
         let raw_index: String = (0..3).map(|i| format!("{},100,100,100,100,1\n", start + i * 3600)).collect();
         std::fs::write(root.join("candle-store/index/krx/60m/001.csv"), raw_index).unwrap();
         let mut plan = empty_plan();
@@ -967,7 +967,7 @@ mod tests {
         let root_dir = crate::test_temp::TestTempDir::new("backtester-series-proof");
         let root = root_dir.to_path_buf();
         let calendar_dir = root.join("shared/market-calendar");
-        let candle_dir = root.join("candle-store/krx/15m");
+        let candle_dir = root.join("candle-store/krx/1m");
         std::fs::create_dir_all(&calendar_dir).unwrap();
         std::fs::create_dir_all(&candle_dir).unwrap();
         let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
@@ -983,7 +983,7 @@ mod tests {
         )
         .unwrap();
         let ts = crate::candle::kst_naive_to_epoch(day.and_hms_opt(9, 0, 0).unwrap());
-        std::fs::write(candle_dir.join("005930.csv"), format!("{ts},1,1,1,1,1\n")).unwrap();
+        std::fs::write(candle_dir.join("005930.csv"), format!("{},1,1,1,1,1\n", ts + 60)).unwrap();
 
         let refs_index: HashMap<RuntimeSeriesRef, Vec<Candle>> = HashMap::new();
         let plan = empty_plan();

@@ -25,7 +25,7 @@ import { checkBacktest } from "@/lib/api/backtest";
 import type { BacktestRequest } from "@/types/backtest";
 import type { StrategyCheckResult } from "@/types/file";
 import { benchmarkSeriesForResult, resultMarketDisplay } from "@/lib/api/backtest-benchmark";
-import { BACKTEST_INTERVAL_OPTIONS as INTERVAL_OPTIONS, backtestIntervalSupport } from "@/lib/api/backtest-intervals";
+import { US_CHRONOLOGICAL_MINUTE_LABEL, BACKTEST_INTERVAL_OPTIONS as INTERVAL_OPTIONS, backtestIntervalSupport } from "@/lib/api/backtest-intervals";
 import { candlePeriodLabel } from "@/lib/api/ingestion-observability";
 import { providerGapMessages } from "@/types/backtest";
 import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
@@ -79,6 +79,7 @@ import type {
   BacktestJobStatus,
   BacktestComparison,
   ParamDefinition,
+  UsOrderWindow,
 } from "@/types";
 
 const fixed = (value: number | null | undefined, digits: number) => Number.isFinite(value) ? value!.toFixed(digits) : "미제공";
@@ -567,14 +568,14 @@ export default function BacktestPage() {
   const [endDateHint, setEndDateHint] = useState("종목 선택 후 마지막 확정 봉 날짜를 확인합니다.");
   const [interval, setSelectedInterval] = useState("1d");
   const [market, setMarket] = useState<"kr" | "us">("kr");
-  const [usSession, setUsSession] = useState<
-    "daytime" | "premarket" | "regular" | "after"
-  >("regular");
+  const [usOrderWindow, setUsOrderWindow] = useState<UsOrderWindow | "">("regular");
+  const usMinuteInput = market === "us" && !isDailyBacktestInterval(interval);
+  const usSession = usOrderWindow || (usMinuteInput ? undefined : "regular");
   // 거래소: 과거 봉을 어느 시장 기준으로 받을지 (KRX 정규장 / NXT / 통합).
   const [venue, setVenue] = useState("krx");
   const intervalSupport = backtestIntervalSupport(
     market,
-    market === "us" ? usSession : venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J",
+    market === "us" ? usSession ?? "" : venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J",
   );
   useEffect(() => {
     if (!intervalSupport.options.some(option => option.value === interval)) {
@@ -633,7 +634,7 @@ export default function BacktestPage() {
   const checkRequest: BacktestRequest = {
     ...(importedYaml ? { yaml_content: importedYaml } : { strategy_id: selectedId ?? undefined, ...(savedYaml ? { yaml_content: savedYaml } : {}) }),
     symbols: selectedStocks, start_date: startDate, end_date: endDate, interval, market,
-    venue: market === "kr" ? venue : undefined,
+    venue: market === "kr" ? venue : "us",
     session: market === "us" ? usSession : venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J",
     initial_capital: initialCapital, param_overrides: paramOverrides,
   };
@@ -727,14 +728,14 @@ export default function BacktestPage() {
       return () => controller.abort();
     }
     setGapPreview("증권사 데이터 오류 영향을 확인하고 있습니다.");
-    const period = ({ "1d": "D", "1w": "W", "1mo": "M", "1y": "Y" } as Record<string, string>)[interval] || "1m";
-    const periods = period === "1m" || period === "D" ? [period] : ["D", period];
+    const period = ({ "1d": "D", "1w": "W", "1mo": "M", "1y": "Y" } as Record<string, string>)[interval];
+    const periods = period && period !== "D" ? ["D", period] : [period ?? (market === "us" ? interval : "1m")];
     const timer = setTimeout(async () => {
       try {
         const totals = await Promise.all(periods.map(async (physical) => {
           const rows = await Promise.all(selectedStocks.map(symbol => {
             const query = new URLSearchParams({ market, venue: market === "us" ? "us" : venue, symbol,
-              session: physical === "1m" && market === "us" ? usSession : market === "us" ? "regular" : venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J",
+              session: market === "us" ? "regular" : venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J",
               period: physical, date_from: startDate, date_to: endDate });
             return apiGet<{ schema_version: number; unhandled_gap_count: number; approved_excluded_gap_count: number }>(
               `/api/candles/provider-bad-rows/summary?${query}`, { signal: controller.signal });
@@ -748,7 +749,7 @@ export default function BacktestPage() {
       }
     }, 250);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [selectedStocks, startDate, endDate, interval, market, venue, usSession]);
+  }, [selectedStocks, startDate, endDate, interval, market, venue]);
 
   const [isRunning, setIsRunning] = useState(false);
   const [jobProgress, setJobProgress] = useState(0);
@@ -803,7 +804,9 @@ export default function BacktestPage() {
     setImportedYaml(input?.strategy_id ? null : input?.yaml_content ?? null);
     setMarket(a?.market ?? "kr");
     setVenue(a?.venue ?? "krx");
-    if (a?.market === "us") setUsSession(a.session as typeof usSession);
+    if (a?.market === "us") {
+      setUsOrderWindow(a.input_minute_mode ? a.order_window ?? "" : a.session as UsOrderWindow);
+    }
     setSelectedStocks(input?.symbols ?? a?.symbols ?? [...new Set(saved.trades?.map(t => t.symbol) ?? [])]);
     setStartDate(saved.start_date); setEndDate(saved.end_date);
     setSelectedInterval(saved.interval); setInitialCapital(saved.initial_capital);
@@ -994,7 +997,7 @@ export default function BacktestPage() {
           commission,
           tax,
           slip,
-          market === "kr" ? venue : undefined,
+          market === "kr" ? venue : "us",
           market,
           market === "us"
             ? usSession
@@ -1036,7 +1039,7 @@ export default function BacktestPage() {
                 : venue === "unified"
                   ? "UN"
                   : "J",
-          venue: market === "kr" ? venue : undefined,
+          venue: market === "kr" ? venue : "us",
           initial_capital: initialCapital,
           commission_rate: commission,
           tax_rate: tax,
@@ -1590,16 +1593,19 @@ export default function BacktestPage() {
                   다릅니다(넥스트레이드는 2025-03 이후).
                 </p>
               </div> : <div className="ds-field">
-                <label className="ds-label" htmlFor="backtest-us-session">미국 거래 시간대 (미국 동부시간)</label>
+                <label className="ds-label" htmlFor="backtest-us-session">
+                  {usMinuteInput ? "주문·진입 허용 시간대" : "미국 거래 시간대"} (미국 동부시간)
+                </label>
                 <select
                   id="backtest-us-session"
-                  value={usSession}
+                  value={usSession ?? ""}
                   onChange={(event) => {
-                    const next = event.target.value as typeof usSession;
-                    setUsSession(next);
+                    const next = event.target.value as typeof usOrderWindow;
+                    setUsOrderWindow(next);
                   }}
                   className="ds-select"
                 >
+                  {usMinuteInput && <option value="">미지정</option>}
                   <option value="daytime">주간거래 (20:00~04:00)</option>
                   <option value="premarket">프리마켓 (04:00~09:30)</option>
                   <option value="regular">정규장 (09:30~16:00)</option>
@@ -1840,7 +1846,9 @@ export default function BacktestPage() {
                   </span>
                   <span className="ds-badge ds-badge--muted">
                     {result.assumptions
-                      ? `${result.assumptions.market === "us" ? "미국 주식" : "국내 주식"} · ${sessionLabel(result.assumptions.session)}`
+                      ? result.assumptions.input_minute_mode
+                        ? `미국 주식 · ${US_CHRONOLOGICAL_MINUTE_LABEL} · 주문·진입 허용 시간대 ${result.assumptions.order_window ? sessionLabel(result.assumptions.order_window) : "미지정"}`
+                        : `${result.assumptions.market === "us" ? "미국 주식" : "국내 주식"} · ${sessionLabel(result.assumptions.session)}`
                       : "시장·거래 시간대 미기록 (이전 결과)"}
                   </span>
                   {result.assumptions ? (

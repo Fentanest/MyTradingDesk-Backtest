@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { changeTargets, getStoredData, targetBinding } from "./collection-targets";
+import { changeTargets, coordinateLabels, getStoredData, targetBinding } from "./collection-targets";
 import { ApiError } from "./client";
 
 test("operator scope binds values; 207 stays a partial result and DELETE carries auth/body", async () => {
@@ -41,4 +41,41 @@ test("cold data scan shares pending read; failed scans release lock and preserve
     release(Response.json({ total: 0, items: [], data_observed_at: "2026-10-24T00:00:00Z" }));
     assert.equal((await second).total, 0);
   } finally { globalThis.fetch = original; }
+});
+
+test("minute policy binds and forwards the action, values and revision with the same key", async () => {
+  const original = globalThis.fetch;
+  const calls: { path: string; init?: RequestInit }[] = [];
+  globalThis.fetch = async (path, init) => {
+    calls.push({ path: String(path), init });
+    return Response.json(String(path).endsWith("/challenges") ? { challenge_id: "policy-challenge" } : { status: "success" });
+  };
+  try {
+    const key = "minute-policy-01";
+    await changeTargets("kr", "synthetic-token", {
+      kind: "minute-policy", action: "bulk_selected", enabled: false, codes: [" 0009k0", "a1234567890b "], expected_version: 200,
+    }, key);
+    const operation_class = "collection_targets_minute_policy";
+    const scope = { request_id: `targets1:${createHash("sha256").update(`${operation_class}|kr|bulk_selected|false|0009K0,A1234567890B||200`).digest("hex")}` };
+    const binding = { scope, operation_class, idempotency_key: key };
+    assert.equal(new URL(calls[0].path, "http://localhost").pathname, "/api/system/ops/challenges");
+    assert.deepEqual(JSON.parse(String(calls[0].init?.body)), binding);
+    assert.equal(new URL(calls[1].path, "http://localhost").pathname, "/api/collection-targets/kr/minute-policy");
+    assert.equal(calls[1].init?.method, "POST");
+    assert.equal(new Headers(calls[1].init?.headers).get("Idempotency-Key"), key);
+    assert.equal(new Headers(calls[1].init?.headers).get("Authorization"), "Bearer synthetic-token");
+    assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {
+      ...binding, challenge_id: "policy-challenge", action: "bulk_selected", enabled: false,
+      codes: ["0009K0", "A1234567890B"], expected_version: 200,
+    });
+    const periods = await targetBinding("us", { kind: "minute-policy", action: "set_periods", periods: ["1m", "240m"] }, key);
+    assert.equal(periods.scope.request_id, `targets1:${createHash("sha256").update(`${operation_class}|us|set_periods|||1m,240m|`).digest("hex")}`);
+  } finally { globalThis.fetch = original; }
+});
+
+test("candle coordinates prefer the explicit timeframe and read both path forms", () => {
+  const coordinate = "candle-store/us/by-id/120m/cik-0000320193__AAPL.csv";
+  assert.deepEqual(coordinateLabels(coordinate), { coordinate, venue: "us", timeframe: "120m" });
+  assert.equal(coordinateLabels({ coordinate, timeframe: "240m" }).timeframe, "240m");
+  assert.equal(coordinateLabels("candle-store/krx/D/0009K0.csv").timeframe, "D");
 });

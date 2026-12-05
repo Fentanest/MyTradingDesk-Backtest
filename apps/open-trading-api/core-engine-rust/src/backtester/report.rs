@@ -38,6 +38,13 @@ pub struct GridSearchSummary {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ChronologicalMinuteInput {
+    pub input_minute_mode: &'static str,
+    pub input_contract_version: u8,
+    pub order_window: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct BacktestAssumptions {
     pub effective_risk_policy: Option<serde_json::Value>,
     pub symbols: Vec<String>,
@@ -46,6 +53,8 @@ pub struct BacktestAssumptions {
     pub interval: String,
     pub market: String,
     pub session: String,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub minute_input: Option<ChronologicalMinuteInput>,
     pub venue: String,
     pub initial_capital: f64,
     /// 비용 기본값 축인 증권사 id(없으면 null).
@@ -257,6 +266,17 @@ pub(crate) fn common_factsheet_pdf(result: &input::ReportInput) -> Vec<u8> {
 }
 
 fn common_factsheet_lines(result: &input::ReportInput) -> Vec<String> {
+    let market = if result.assumptions["market"] == "us" { "미국 주식" } else { "국내 주식" };
+    let market_line = if result.assumption_text("input_minute_mode") == "chronological_pre_reg_after" {
+        let window = if let Some(window) = result.assumptions["order_window"].as_str() {
+            session_label(window)
+        } else {
+            "미지정"
+        };
+        format!("시장·분봉 입력: {market} · 전 세션 시간순 (주간 제외) · 주문·진입 허용 시간대 {window}")
+    } else {
+        format!("시장·거래 시간대: {market} · {}", session_label(result.assumption_text("session")))
+    };
     let mut lines = vec![
         "MyTradingDesk 백테스트 팩트시트".to_string(),
         format!("실행: {}", result.run_id),
@@ -267,15 +287,7 @@ fn common_factsheet_lines(result: &input::ReportInput) -> Vec<String> {
             result.end_date,
             interval_label(&result.interval)
         ),
-        format!(
-            "시장·거래 시간대: {} · {}",
-            if result.assumptions["market"] == "us" {
-                "미국 주식"
-            } else {
-                "국내 주식"
-            },
-            session_label(result.assumption_text("session"))
-        ),
+        market_line,
     ];
     // The result screen shows these constraints above its return cards and marks
     // the run "신뢰 불가"; the exported report must carry the same warnings.

@@ -8,6 +8,7 @@ package handlers
 // - GET    /api/collection-targets/{kr|us}                 조회(인증 없음, 읽기 전용)
 // - GET    /api/collection-targets/{kr|us}/progress        종목별 진행(C2, 인증 없음)
 // - PUT    /api/collection-targets/{kr|us}/mode            {mode:"all"|"list"}
+// - POST   /api/collection-targets/{kr|us}/minute-policy   분봉 기본값·일괄·주기 설정
 // - POST   /api/collection-targets/{kr|us}/symbols         {codes:[...]}
 // - DELETE /api/collection-targets/{kr|us}/symbols/{code}  빼기
 //
@@ -25,6 +26,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,24 +34,37 @@ import (
 )
 
 const (
-	candleTrashDeleteClass       = "candle_trash_delete"
-	candleTrashRestoreClass      = "candle_trash_restore"
-	collectionTargetsModeClass   = "collection_targets_mode"
-	collectionTargetsAddClass    = "collection_targets_add"
-	collectionTargetsRemoveClass = "collection_targets_remove"
+	candleTrashDeleteClass             = "candle_trash_delete"
+	candleTrashRestoreClass            = "candle_trash_restore"
+	collectionTargetsModeClass         = "collection_targets_mode"
+	collectionTargetsAddClass          = "collection_targets_add"
+	collectionTargetsRemoveClass       = "collection_targets_remove"
+	collectionTargetsMinutePolicyClass = "collection_targets_minute_policy"
 )
 
 // collectionTargetOperationClass is consulted by validOperatorOperationClass.
 func collectionTargetOperationClass(value string) bool {
-	return oneOf(value, collectionTargetsModeClass, collectionTargetsAddClass, collectionTargetsRemoveClass, candleTrashDeleteClass, candleTrashRestoreClass)
+	return oneOf(value, collectionTargetsModeClass, collectionTargetsAddClass, collectionTargetsRemoveClass, collectionTargetsMinutePolicyClass, candleTrashDeleteClass, candleTrashRestoreClass)
 }
 
 type collectionTargetsBody struct {
-	Scope          OperatorScope `json:"scope"`
-	IdempotencyKey string        `json:"idempotency_key"`
-	ChallengeID    string        `json:"challenge_id"`
-	Mode           string        `json:"mode,omitempty"`
-	Codes          []string      `json:"codes,omitempty"`
+	Scope           OperatorScope `json:"scope"`
+	IdempotencyKey  string        `json:"idempotency_key"`
+	ChallengeID     string        `json:"challenge_id"`
+	Mode            string        `json:"mode,omitempty"`
+	Codes           []string      `json:"codes,omitempty"`
+	Action          string        `json:"action,omitempty"`
+	Enabled         *bool         `json:"enabled,omitempty"`
+	Periods         []string      `json:"periods,omitempty"`
+	ExpectedVersion *uint64       `json:"expected_version,omitempty"`
+}
+
+type minutePolicy struct {
+	Action          string   `json:"action,omitempty"`
+	Enabled         *bool    `json:"enabled,omitempty"`
+	Codes           []string `json:"codes,omitempty"`
+	Periods         []string `json:"periods,omitempty"`
+	ExpectedVersion *uint64  `json:"expected_version,omitempty"`
 }
 
 func RegisterCollectionTargets(g fiber.Router, d *Deps) {
@@ -87,6 +102,7 @@ func RegisterCollectionTargets(g fiber.Router, d *Deps) {
 	})
 	g.Post("/:market/trash", control.RequireOperator, mutateCollectionTargets(d, candleTrashDeleteClass))
 	g.Post("/:market/trash/restore", control.RequireOperator, mutateCollectionTargets(d, candleTrashRestoreClass))
+	g.Post("/:market/minute-policy", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsMinutePolicyClass))
 	g.Put("/:market/mode", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsModeClass))
 	g.Post("/:market/symbols", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsAddClass))
 	g.Delete("/:market/symbols/:code", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsRemoveClass))
@@ -106,6 +122,51 @@ func collectionTargetsValueScope(operationClass, market, value string) OperatorS
 	return OperatorScope{RequestID: "targets1:" + digestString(operationClass+"|"+market+"|"+value)}
 }
 
+// The five positional fields must match the frontend binding. Only safe
+// components enter the comma-separated lists, so values cannot cross fields.
+func (p minutePolicy) value() string {
+	enabled, version := "", ""
+	if p.Enabled != nil {
+		enabled = strconv.FormatBool(*p.Enabled)
+	}
+	if p.ExpectedVersion != nil {
+		version = strconv.FormatUint(*p.ExpectedVersion, 10)
+	}
+	return strings.Join([]string{p.Action, enabled, strings.Join(p.Codes, ","), strings.Join(p.Periods, ","), version}, "|")
+}
+
+func (p *minutePolicy) validate() (int, string) {
+	switch p.Action {
+	case "set_default", "bulk_all":
+		if p.Enabled == nil || len(p.Codes) > 0 || len(p.Periods) > 0 {
+			return fiber.StatusBadRequest, "enabled is required"
+		}
+	case "bulk_selected":
+		if p.Enabled == nil || len(p.Codes) == 0 || len(p.Periods) > 0 {
+			return fiber.StatusBadRequest, "enabled and codes are required"
+		}
+		for i, raw := range p.Codes {
+			code := strings.TrimSpace(raw)
+			if len(code) > 16 || !operatorSafePart.MatchString(code) {
+				return fiber.StatusUnprocessableEntity, "symbol code is invalid"
+			}
+			p.Codes[i] = strings.ToUpper(code)
+		}
+	case "set_periods":
+		if p.Enabled != nil || len(p.Codes) > 0 || len(p.Periods) == 0 {
+			return fiber.StatusBadRequest, "periods are required"
+		}
+		for _, period := range p.Periods {
+			if !operatorSafePart.MatchString(period) {
+				return fiber.StatusBadRequest, "minute period is invalid"
+			}
+		}
+	default:
+		return fiber.StatusBadRequest, "unknown minute policy action"
+	}
+	return 0, ""
+}
+
 func mutateCollectionTargets(d *Deps, operationClass string) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		market, ok := collectionTargetsMarket(c)
@@ -120,6 +181,21 @@ func mutateCollectionTargets(d *Deps, operationClass string) fiber.Handler {
 		path := "/api/collection-targets/" + market
 		var upstream any
 		switch operationClass {
+		case collectionTargetsMinutePolicyClass:
+			key := strings.TrimSpace(c.Get("Idempotency-Key"))
+			if key == "" || key != strings.TrimSpace(body.IdempotencyKey) {
+				return operatorError(c, fiber.StatusBadRequest, "invalid_idempotency_key", "validation", "Idempotency-Key must match idempotency_key", false)
+			}
+			policy := minutePolicy{
+				Action: body.Action, Enabled: body.Enabled, Codes: body.Codes,
+				Periods: body.Periods, ExpectedVersion: body.ExpectedVersion,
+			}
+			if status, message := policy.validate(); status != 0 {
+				return operatorError(c, status, "invalid_minute_policy", "validation", message, false)
+			}
+			expected = collectionTargetsValueScope(operationClass, market, policy.value())
+			path += "/minute-policy"
+			upstream = policy
 		case collectionTargetsModeClass:
 			mode := strings.ToLower(strings.TrimSpace(body.Mode))
 			if mode != "all" && mode != "list" {
@@ -188,7 +264,7 @@ func collectionTargetsMethod(operationClass string) string {
 	switch operationClass {
 	case collectionTargetsModeClass:
 		return http.MethodPut
-	case collectionTargetsAddClass, candleTrashDeleteClass, candleTrashRestoreClass:
+	case collectionTargetsAddClass, collectionTargetsMinutePolicyClass, candleTrashDeleteClass, candleTrashRestoreClass:
 		return http.MethodPost
 	default:
 		return http.MethodDelete
@@ -227,7 +303,9 @@ func forwardCollectionTargets(ctx context.Context, base, method, path string, pa
 	}
 	defer resp.Body.Close()
 	var doc map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil || doc == nil {
+	decoder := json.NewDecoder(resp.Body)
+	decoder.UseNumber()
+	if err := decoder.Decode(&doc); err != nil || doc == nil {
 		return failure("invalid collection targets response")
 	}
 	return resp.StatusCode, doc

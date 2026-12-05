@@ -25,6 +25,16 @@ pub(crate) fn select_minute_backing(minutes: u32, direct: bool, grid_exact: bool
     else { None }
 }
 
+/// Backtest minute sources are fixed by market. Domestic inputs always start
+/// from 1m, including when a legacy LS native file still exists.
+pub(crate) fn backtest_minute_backing(minutes: u32, allow_1m_fallback: bool) -> String {
+    if allow_1m_fallback {
+        "1m".into()
+    } else {
+        format!("{minutes}m")
+    }
+}
+
 /// Store and backtest views share selection and received-row arithmetic.
 pub(crate) fn read_minutes(
     minutes: u32, grid_exact: bool, label: MinuteLabel,

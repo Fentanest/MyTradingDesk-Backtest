@@ -21,6 +21,8 @@ pub(crate) mod provider_gaps;
 mod series_loader;
 mod validation;
 
+#[cfg(test)]
+pub(crate) use data_loader::load_candle_map;
 pub(crate) use data_loader::load_candle_map_with_requirements;
 pub(crate) use data_loader::prepare_bar_settlements;
 pub use engine::{run, run_with_series};
@@ -307,10 +309,15 @@ impl RunRequest {
         }
     }
 
+    /// The legacy US session field carries the order window, separate from minute input.
+    pub fn order_window(&self) -> Option<&'static str> {
+        crate::us_session::parse_session_token(self.session.as_deref())
+            .filter(|value| *value != crate::us_session::CLOSED)
+    }
+
     pub fn session_label(&self) -> String {
         if self.is_us() {
-            crate::us_session::parse_session_token(self.session.as_deref())
-                .filter(|value| *value != crate::us_session::CLOSED)
+            self.order_window()
                 .unwrap_or(crate::us_session::REGULAR)
                 .to_string()
         } else {

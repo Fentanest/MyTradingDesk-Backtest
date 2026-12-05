@@ -136,8 +136,9 @@ def validate_lean_market_context(request: BacktestRunRequest) -> None:
     path = Path(__file__).with_name("backtest_engine_capabilities.json")
     table = json.loads(path.read_text())
     profile = table["lean"].get(request.market, {}) if table.get("schema_version") == 1 else {}
+    sessions = profile.get("minute_order_windows" if request.uses_chronological_minutes else "sessions", [])
     if (detect_market(request.symbols) != profile.get("data_market")
-            or request.session not in profile.get("sessions", [])
+            or request.session not in sessions
             or request.venue not in profile.get("venues", [])
             or request.interval not in profile.get("intervals", [])):
         raise LeanBacktestError(
@@ -216,9 +217,12 @@ def build_backtest_assumptions(
         "end_date": request.end_date,
         "interval": request.interval,
         "market": "us" if market == "us" else "kr",
-        # LEAN's US path is regular-session data. Do not echo a stale/default
-        # request token as though it changed the data that actually ran.
-        "session": "regular" if market == "us" else "J",
+        "session": (request.order_window or "regular") if market == "us" else "J",
+        **({
+            "input_minute_mode": "chronological_pre_reg_after",
+            "input_contract_version": 2,
+            "order_window": request.order_window,
+        } if request.uses_chronological_minutes else {}),
         "venue": "us" if market == "us" else "krx",
         "initial_capital": request.initial_capital,
         # Rust `BacktestAssumptions` 와 같은 비용 필드. commission_rate·tax_rate 는
@@ -505,6 +509,10 @@ def write_equity_csv(
             stamp = bar.time.strftime("%Y%m%d %H:%M:%S" if periodic else "%Y%m%d")
         else:
             stamp = bar.time.strftime("%Y%m%d %H:%M")
+        if market == "us" and not daily:
+            # Keep direct provider values round-trippable through the LEAN reader.
+            lines.append(f"{stamp},{bar.open},{bar.high},{bar.low},{bar.close},{bar.volume}")
+            continue
         if market == "krx":
             open_value = int(round(bar.open))
             high_value = int(round(bar.high))
@@ -817,7 +825,7 @@ class LeanBacktestService:
         end_date = date.fromisoformat(request.end_date)
         market = detect_market(request.symbols)
         strategy_yaml = await self._resolve_yaml(request)
-        schema, has_session = await asyncio.to_thread(prepare_lean_strategy, strategy_yaml, request)
+        schema, _ = await asyncio.to_thread(prepare_lean_strategy, strategy_yaml, request)
         risk_policy = schema.risk.policy
         await self.jobs.update(job_id, progress=15, append_log="전략 파일을 확인했습니다.")
         strategy_name = (
@@ -850,8 +858,9 @@ class LeanBacktestService:
             strategy_requirements, strategy_yaml, request.param_overrides, interval,
             "kr" if market == "krx" else "us",
         )
+        input_session = ("regular" if request.uses_chronological_minutes else request.session)
         preparation = Preparation(requirements, start_date, end_date, market, interval,
-                                  request.session, execution_as_of.get() or datetime.now(UTC))
+                                  input_session, execution_as_of.get() or datetime.now(UTC))
         preroll.set(preparation)
 
         from kis_backtest.codegen.generator import collect_series_references
@@ -918,7 +927,7 @@ class LeanBacktestService:
         costs = resolve_lean_costs(request, krx_instruments, load_us_cost_catalog(self.data_root))
         config = CodeGenConfig(
             market=market,
-            session=request.session if has_session else ("regular" if market == "us" else "J"),
+            session=request.session,
             interval=request.interval,
             benchmark_symbol=benchmark_symbol,
             symbol_markets=(
@@ -1211,7 +1220,7 @@ class LeanBacktestService:
         try:
             await prepare(self.candle_store, workspace, symbols, series_refs or [],
                           normalize_interval(interval), start_date,
-                          end_date, equity_market=market, equity_reader=self._load_equity_intraday)
+                          end_date, equity_market=market, equity_source_reader=self._read_equity_intraday)
         except (CandleStoreError, ValueError) as exc:
             raise LeanBacktestError(with_code("SERIES_INPUT_UNAVAILABLE: auxiliary", str(exc))) from exc
 
@@ -1429,36 +1438,44 @@ class LeanBacktestService:
             kind = EQUITY_INPUTS[market]["name"] + " 일봉" if period == "D" else "주식 기간봉"
             raise LeanBacktestError(candle_store_guidance(exc, symbol, kind)) from exc
 
-    async def _load_equity_intraday(self, symbol, start_date, end_date, interval, market, *, prepare_primary=False):
+    async def _read_equity_intraday(self, symbol, start_date, end_date, interval, market):
         profile = EQUITY_INPUTS[market]
         minutes = interval_to_minutes(interval)
-        native = minutes > 1 and self.candle_store.has_equity_period(market, symbol, f"{minutes}m")
-        divisor = profile["grid_divisor"]
-        if not native and divisor is not None and divisor % minutes:
-            raise LeanBacktestError("historical_data_unavailable: native minute backing required: " + interval)
+        allow_1m_fallback = profile["allow_1m_fallback"]
+        native = not allow_1m_fallback
+        period = f"{minutes}m" if native else "1m"
         try:
             bars = await self.candle_store.fetch_equity(
-                market=market, symbol=symbol, timeframe=f"{minutes}m" if native else "1m",
+                market=market, symbol=symbol, timeframe=period,
                 start_date=start_date, end_date=end_date, execution=True,
             )
-            projected = project_minutes(bars, minutes, market, native=native)
-            from .preroll import current
-            prep = current.get()
-            if prep is not None and prepare_primary:
-                selected = await asyncio.to_thread(
-                    prep.select, projected, market, symbol, normalize_interval(interval), "self", minute_end_label=True,
-                )
-                from .provider_gaps import current as provider_gaps
-                if provider_gaps.get() is not None:
-                    provider_gaps.get().observe_prepared(
-                        market, symbol, f"{minutes}m" if native else "1m", bars, selected, minutes=minutes,
-                    )
-                return [bar for bar, _ in selected]
-            return projected
+            return bars, project_minutes(bars, minutes, market, native=native), period
         except (CandleStoreError, ValueError) as exc:
             if isinstance(exc, CandleStoreError):
-                raise LeanBacktestError(candle_store_guidance(exc, symbol, profile["name"] + " 분봉")) from exc
+                message = candle_store_guidance(exc, symbol, profile["name"] + " 분봉")
+                if native and isinstance(exc, CandleStoreRangeError):
+                    message = f"historical_data_unavailable: native minute backing required: {period}. {message}"
+                raise LeanBacktestError(message) from exc
             raise LeanBacktestError(str(exc)) from exc
+
+    async def _load_equity_intraday(self, symbol, start_date, end_date, interval, market, *, prepare_primary=False):
+        bars, projected, period = await self._read_equity_intraday(symbol, start_date, end_date, interval, market)
+        from .preroll import current
+        prep = current.get()
+        if prep is None or not prepare_primary:
+            return projected
+        try:
+            selected = await asyncio.to_thread(
+                prep.select, projected, market, symbol, normalize_interval(interval), "self", minute_end_label=True,
+            )
+        except ValueError as exc:
+            raise LeanBacktestError(str(exc)) from exc
+        from .provider_gaps import current as provider_gaps
+        if provider_gaps.get() is not None:
+            provider_gaps.get().observe_prepared(
+                market, symbol, period, bars, selected, minutes=interval_to_minutes(interval),
+            )
+        return [bar for bar, _ in selected]
 
     async def _read_candle_store(
         self, symbol: str, period: str, start_date: date, end_date: date

@@ -5,27 +5,42 @@ from pathlib import Path
 FIELDS = frozenset({'open', 'high', 'low', 'close', 'volume', 'value', 'turnover', 'change_pct'})
 
 
-def session_helper(market, session, daily):
+def session_helper(market, session, daily, interval):
     # Reuse the contract's ET trading-day rollover, not a second session schedule.
     rollover = 1440
     zone = 'Asia/Seoul'
+    membership = ''
     if market == 'us':
         contract = json.loads((Path(__file__).resolve().parents[3] / 'contracts/us-session-contract.json').read_text())
         zone = contract['timezone']
         definition = contract['projections']['evaluation_sessions'][session]
         if definition['open_trading_date_offset_days'] == -1:
             rollover = definition['open_min']
+        if not daily:
+            minutes = int(interval.removesuffix('m'))
+            membership = f'''
+        # Bar.Time carries the visible timestamp. Recover the provider start label.
+        stamp -= timedelta(minutes={minutes})
+        minute = stamp.hour * 60 + stamp.minute
+        open_min, close_min = {definition['open_min']}, {definition['close_min']}
+        inside = ((minute >= open_min or minute < close_min) if open_min > close_min
+                  else open_min <= minute < close_min)
+        if not inside:
+            for field in {tuple(sorted(FIELDS))!r}:
+                self.prev_values[symbol]['session.' + field] = prior.get(field) if prior else None
+            self.session_values[symbol] = dict(key=None, **{{f: float('nan') for f in {tuple(sorted(FIELDS))!r}}})
+            return'''
     return f'''
     def _update_session(self, symbol, bar):
         # CSV Time is market-local for intraday; daily Time is a date label.
         stamp = bar.Time
         if not {daily!r} and stamp.tzinfo is not None:
             stamp = stamp.astimezone(ZoneInfo({zone!r}))
+        prior = self.session_values.get(symbol){membership}
         day = stamp.date()
         if not {daily!r} and stamp.hour * 60 + stamp.minute >= {rollover}:
             day += timedelta(days=1)
         key = ({session!r}, day)
-        prior = self.session_values.get(symbol)
         for field in {tuple(sorted(FIELDS))!r}:
             self.prev_values[symbol]['session.' + field] = prior.get(field) if prior else None
         if prior is None or prior['key'] != key:

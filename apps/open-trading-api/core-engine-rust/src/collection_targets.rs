@@ -14,7 +14,7 @@
 //! 정기 작업 연결(C3), 휴지통 기록·필터(C4)는 이 판정을 쓰는 쪽에서 붙인다.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -37,7 +37,27 @@ pub(crate) enum Market {
     Us,
 }
 
+const LEGACY_SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
+const KR_MINUTE_PERIODS: &[&str] = &["1m"];
+const US_MINUTE_PERIODS: &[&str] = &["1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"];
+const MINUTE_DISABLED: &str = "분봉 수집 꺼짐";
+
 impl Market {
+    fn supported_minute_periods(self) -> &'static [&'static str] {
+        match self {
+            Self::Kr => KR_MINUTE_PERIODS,
+            Self::Us => US_MINUTE_PERIODS,
+        }
+    }
+
+    fn default_minute_periods(self) -> &'static [&'static str] {
+        match self {
+            Self::Kr => KR_MINUTE_PERIODS,
+            Self::Us => &US_MINUTE_PERIODS[..7],
+        }
+    }
+
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "kr" => Some(Self::Kr),
@@ -100,11 +120,38 @@ pub(crate) struct TargetSymbol {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct CollectionTargets {
     pub version: u64,
+    #[serde(default = "legacy_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_minute_collection")]
+    pub minute_collection_default: bool,
+    #[serde(default)]
+    pub minute_periods: Option<Vec<String>>,
+    #[serde(default)]
+    pub symbol_minute_overrides: BTreeMap<String, bool>,
     pub mode: Mode,
     pub symbols: Vec<TargetSymbol>,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrated_from: Option<String>,
+}
+
+fn legacy_schema_version() -> u32 {
+    LEGACY_SCHEMA_VERSION
+}
+
+fn default_minute_collection() -> bool {
+    true
+}
+
+impl CollectionTargets {
+    pub(crate) fn minute_periods(&self, market: Market) -> impl Iterator<Item = &str> + '_ {
+        let saved = self.minute_periods.as_deref();
+        saved
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .chain(market.default_minute_periods().iter().copied().filter(move |_| saved.is_none()))
+    }
 }
 
 /// 수집 대상 변경(그리고 C4 의 삭제 판정·휴지통 기록)을 직렬화하는 단일 잠금.
@@ -125,8 +172,12 @@ pub(crate) fn load(data_root: &str, market: Market) -> Result<CollectionTargets>
     let path = path(data_root, market);
     let bytes = std::fs::read(&path)
         .with_context(|| format!("collection targets unavailable: {}", path.display()))?;
-    serde_json::from_slice(&bytes)
-        .with_context(|| format!("collection targets malformed: {}", path.display()))
+    let mut doc: CollectionTargets = serde_json::from_slice(&bytes)
+        .with_context(|| format!("collection targets malformed: {}", path.display()))?;
+    doc.minute_periods.get_or_insert_with(|| {
+        market.default_minute_periods().iter().map(|period| (*period).to_owned()).collect()
+    });
+    Ok(doc)
 }
 
 fn write(data_root: &str, market: Market, doc: &CollectionTargets) -> Result<()> {
@@ -146,6 +197,27 @@ pub(crate) fn lock() -> Result<MutexGuard<'static, ()>> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MinuteLegDecision {
+    Admitted,
+    NotTarget,
+    Trashed,
+    Unknown(String),
+    MinuteDisabled(&'static str),
+}
+
+impl MinuteLegDecision {
+    pub(crate) fn refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::Admitted => None,
+            Self::NotTarget => Some("수집 대상 아님"),
+            Self::Trashed => Some("휴지통"),
+            Self::Unknown(_) => Some(TARGET_UNKNOWN_REASON),
+            Self::MinuteDisabled(reason) => Some(reason),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Admission {
     Admitted,
     /// 목록 모드에서 목록 밖, 또는 마스터·매니페스트 밖, 또는 수집 제외 종목.
@@ -162,10 +234,13 @@ impl Admission {
             Self::Admitted => None,
             Self::NotTarget => Some("수집 대상 아님"),
             Self::Trashed => Some("휴지통"),
-            Self::Unknown(_) => Some("수집 대상 확인 불가"),
+            Self::Unknown(_) => Some(TARGET_UNKNOWN_REASON),
         }
     }
 }
+
+/// 수집 대상 파일을 읽지 못해 판정할 수 없을 때의 거부 사유(정책 OFF 가 아닌 읽기 실패).
+pub(crate) const TARGET_UNKNOWN_REASON: &str = "수집 대상 확인 불가";
 
 /// 입구 판정이 equity 새 적재를 거부했다(요청을 만들지 않았다).
 #[derive(Debug)]
@@ -186,6 +261,11 @@ pub(crate) fn not_collected_reason(error: &anyhow::Error) -> Option<&str> {
     error
         .downcast_ref::<NotCollected>()
         .map(|refusal| refusal.reason.as_str())
+}
+
+/// 정책 거절이 아니라 수집 대상 파일을 읽지 못해 판정 불가인 경우(일시적 읽기 실패).
+pub(crate) fn not_collected_is_unreadable(error: &anyhow::Error) -> bool {
+    not_collected_reason(error) == Some(TARGET_UNKNOWN_REASON)
 }
 
 /// 문자열로만 전달되는 경로(결손 요청 sink)에서 거부 사유를 꺼낸다.
@@ -230,6 +310,10 @@ fn judge_membership(market: Market, doc: &CollectionTargets, known: &KnownSymbol
 /// target lock or file IO. Mutations still revalidate under TARGETS_LOCK.
 pub(crate) fn projection_targets(root: &str, market: Market) -> Result<BTreeSet<String>> {
     let doc = load(root, market)?;
+    projection_targets_in_doc(root, market, &doc)
+}
+
+fn projection_targets_in_doc(root: &str, market: Market, doc: &CollectionTargets) -> Result<BTreeSet<String>> {
     let known = known_symbols(root, market).map_err(|e| anyhow!("{e:?}"))?;
     let candidates: BTreeSet<_> = if doc.mode == Mode::All { known.keys().cloned().collect() }
         else { doc.symbols.iter().filter(|s| known.contains_key(&s.code)).map(|s| s.code.clone()).collect() };
@@ -238,22 +322,84 @@ pub(crate) fn projection_targets(root: &str, market: Market) -> Result<BTreeSet<
 
 /// 잠금을 쥔 쪽이 부르는 판정.
 pub(crate) fn admission_locked(data_root: &str, market: Market, raw: &str) -> Admission {
-    let Some(code) = normalize_code(market, raw) else {
-        return Admission::NotTarget;
-    };
-    if market == Market::Kr && crate::candle_store::is_ingestion_excluded(&code) {
-        return Admission::NotTarget;
+    match admitted_snapshot_locked(data_root, market, raw) {
+        Ok(_) => Admission::Admitted,
+        Err(admission) => admission,
     }
-    let doc = match load(data_root, market) {
-        Ok(doc) => doc,
-        Err(error) => return Admission::Unknown(format!("{error:#}")),
-    };
-    let known = match known_symbols(data_root, market) {
-        Ok(known) => known,
-        Err(TargetError::Unavailable(detail)) => return Admission::Unknown(detail),
-        Err(other) => return Admission::Unknown(format!("{other:?}")),
-    };
-    judge(data_root, market, &doc, &known, &code)
+}
+
+fn admitted_snapshot_locked(
+    data_root: &str,
+    market: Market,
+    raw: &str,
+) -> Result<(CollectionTargets, String), Admission> {
+    let code = normalize_code(market, raw).ok_or(Admission::NotTarget)?;
+    if market == Market::Kr && crate::candle_store::is_ingestion_excluded(&code) {
+        return Err(Admission::NotTarget);
+    }
+    let doc = load(data_root, market)
+        .map_err(|error| Admission::Unknown(format!("{error:#}")))?;
+    let known = known_symbols(data_root, market).map_err(|error| match error {
+        TargetError::Unavailable(detail) => Admission::Unknown(detail),
+        other => Admission::Unknown(format!("{other:?}")),
+    })?;
+    match judge(data_root, market, &doc, &known, &code) {
+        Admission::Admitted => Ok((doc, code)),
+        other => Err(other),
+    }
+}
+
+/// 분봉 설정만 판정한다. 호출자는 문서와 동일한 잠금 아래 대상 자격을 확인한다.
+pub(crate) fn is_minute_enabled_in_doc(doc: &CollectionTargets, market: Market, raw: &str) -> bool {
+    normalize_code(market, raw).is_some_and(|code| {
+        doc.symbol_minute_overrides.get(&code).copied().unwrap_or(doc.minute_collection_default)
+    })
+}
+
+pub(crate) fn is_period_enabled_in_doc(
+    doc: &CollectionTargets,
+    market: Market,
+    code: &str,
+    period: &str,
+) -> bool {
+    matches!(period, "D" | "W" | "M" | "Y")
+        || (market.supported_minute_periods().contains(&period)
+            && doc.minute_periods(market).any(|enabled| enabled == period)
+            && is_minute_enabled_in_doc(doc, market, code))
+}
+
+pub(crate) fn evaluate_minute_leg(
+    data_root: &str,
+    market: Market,
+    code: &str,
+    period: &str,
+) -> MinuteLegDecision {
+    match lock() {
+        Ok(_guard) => evaluate_minute_leg_locked(data_root, market, code, period),
+        Err(error) => MinuteLegDecision::Unknown(format!("{error:#}")),
+    }
+}
+
+/// 대상 자격과 주기 정책을 동일 문서에서 읽는다. 호출자는 TARGETS_LOCK을 쥔다.
+pub(crate) fn evaluate_minute_leg_locked(
+    data_root: &str,
+    market: Market,
+    code: &str,
+    period: &str,
+) -> MinuteLegDecision {
+    match admitted_snapshot_locked(data_root, market, code) {
+        Ok((doc, code)) => {
+            if is_period_enabled_in_doc(&doc, market, &code, period) {
+                MinuteLegDecision::Admitted
+            } else {
+                MinuteLegDecision::MinuteDisabled(MINUTE_DISABLED)
+            }
+        }
+        Err(Admission::NotTarget) => MinuteLegDecision::NotTarget,
+        Err(Admission::Trashed) => MinuteLegDecision::Trashed,
+        Err(Admission::Unknown(detail)) => MinuteLegDecision::Unknown(detail),
+        Err(Admission::Admitted) => unreachable!("admitted snapshots return Ok"),
+    }
 }
 
 /// Automatic selection fails closed when membership cannot be read.
@@ -514,7 +660,7 @@ pub(crate) fn admit_equity_locked(
     match (admission.refusal(), guard) {
         (None, Some(guard)) => Ok(guard),
         (reason, _) => Err(anyhow::Error::new(NotCollected {
-            reason: reason.unwrap_or("수집 대상 확인 불가").to_string(),
+            reason: reason.unwrap_or(TARGET_UNKNOWN_REASON).to_string(),
         })),
     }
 }
@@ -546,6 +692,10 @@ pub(crate) fn ensure_migrated(data_root: &str) -> Result<()> {
             market,
             &CollectionTargets {
                 version: 1,
+                schema_version: SCHEMA_VERSION,
+                minute_collection_default: default_minute_collection(),
+                minute_periods: Some(market.default_minute_periods().iter().map(|period| (*period).to_owned()).collect()),
+                symbol_minute_overrides: BTreeMap::new(),
                 mode: Mode::All,
                 symbols: Vec::new(),
                 updated_at: now,
@@ -574,6 +724,8 @@ pub(crate) enum TargetError {
     Rejected(Vec<Value>),
     /// 목록에 없는 종목 빼기 — 404.
     NotListed(String),
+    VersionConflict(u64),
+    MinutePolicyRejected(Vec<Value>),
 }
 
 impl TargetError {
@@ -594,6 +746,14 @@ impl TargetError {
                     "message": "추가할 수 없는 종목이 있다(아무것도 바꾸지 않음)",
                     "rejected": rejected,
                 })),
+            ),
+            Self::VersionConflict(version) => (
+                StatusCode::CONFLICT,
+                Json(json!({"status": "error", "message": "봉 수집 설정이 변경되었습니다. 다시 조회해 주세요.", "version": version})),
+            ),
+            Self::MinutePolicyRejected(rejected) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"status": "error", "message": "설정을 변경할 수 없는 종목이 있습니다.", "rejected": rejected})),
             ),
             Self::NotListed(code) => (
                 StatusCode::NOT_FOUND,
@@ -623,10 +783,109 @@ fn mutate(
         return Ok((doc, false));
     }
     before_write(&doc)?;
-    doc.version += 1;
-    doc.updated_at = now_rfc3339();
-    write(data_root, market, &doc).map_err(unavailable)?;
+    write_revision(data_root, market, &mut doc).map_err(unavailable)?;
     Ok((doc, true))
+}
+
+fn write_revision(data_root: &str, market: Market, doc: &mut CollectionTargets) -> Result<()> {
+    doc.version = doc.version.checked_add(1).context("collection target revision exhausted")?;
+    doc.schema_version = SCHEMA_VERSION;
+    doc.updated_at = now_rfc3339();
+    write(data_root, market, doc)
+}
+
+/// 휴지통 변경과 같은 TARGETS_LOCK 범위에서 호출한다.
+pub(crate) fn clear_minute_overrides_locked(data_root: &str, market: Market, code: &str) -> Result<()> {
+    let code = normalize_code(market, code).context("invalid collection target code")?;
+    let mut doc = load(data_root, market)?;
+    if doc.symbol_minute_overrides.remove(&code).is_some() {
+        write_revision(data_root, market, &mut doc)?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct MinutePolicyBody {
+    expected_version: Option<u64>,
+    #[serde(flatten)]
+    action: MinutePolicyAction,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum MinutePolicyAction {
+    SetDefault { enabled: bool },
+    BulkAll { enabled: bool },
+    BulkSelected { codes: Vec<String>, enabled: bool },
+    SetPeriods { periods: Vec<String> },
+}
+
+fn set_minute_policy(
+    data_root: &str,
+    market: Market,
+    body: MinutePolicyBody,
+) -> Result<(CollectionTargets, bool), TargetError> {
+    mutate(data_root, market, |doc| {
+        if body.expected_version.is_some_and(|version| version != doc.version) {
+            return Err(TargetError::VersionConflict(doc.version));
+        }
+        match body.action {
+            MinutePolicyAction::SetDefault { enabled } => {
+                Ok(std::mem::replace(&mut doc.minute_collection_default, enabled) != enabled)
+            }
+            MinutePolicyAction::BulkAll { enabled } => {
+                let changed = doc.minute_collection_default != enabled || !doc.symbol_minute_overrides.is_empty();
+                doc.minute_collection_default = enabled;
+                doc.symbol_minute_overrides.clear();
+                Ok(changed)
+            }
+            MinutePolicyAction::BulkSelected { codes, enabled } => {
+                if codes.is_empty() {
+                    return Err(TargetError::BadRequest("codes 가 비어 있음".into()));
+                }
+                let known = known_symbols(data_root, market)?;
+                let mut selected = BTreeSet::new();
+                let mut rejected = Vec::new();
+                for raw in codes {
+                    let Some(code) = normalize_code(market, &raw) else {
+                        rejected.push(json!({"code": raw, "reason": "형식 오류"}));
+                        continue;
+                    };
+                    match judge(data_root, market, doc, &known, &code) {
+                        Admission::Admitted => { selected.insert(code); }
+                        Admission::Unknown(detail) => return Err(TargetError::Unavailable(detail)),
+                        refusal => rejected.push(json!({"code": code, "reason": refusal.refusal()})),
+                    }
+                }
+                if !rejected.is_empty() {
+                    return Err(TargetError::MinutePolicyRejected(rejected));
+                }
+                let mut changed = false;
+                for code in selected {
+                    changed |= doc.symbol_minute_overrides.insert(code, enabled) != Some(enabled);
+                }
+                Ok(changed)
+            }
+            MinutePolicyAction::SetPeriods { periods } => {
+                let supported = market.supported_minute_periods();
+                if periods.is_empty()
+                    || (market == Market::Kr && periods != ["1m"])
+                    || periods.iter().any(|period| !supported.contains(&period.as_str()))
+                {
+                    return Err(TargetError::BadRequest("지원하는 분봉 주기를 선택해 주세요.".into()));
+                }
+                let periods = Some(supported.iter()
+                    .filter(|period| periods.iter().any(|input| input == **period))
+                    .map(|period| (*period).to_owned())
+                    .collect());
+                if doc.minute_periods == periods {
+                    return Ok(false);
+                }
+                doc.minute_periods = periods;
+                Ok(true)
+            }
+        }
+    }, |_| Ok(()))
 }
 
 /// 모드 변경. `retire` 는 바뀐 문서로 불린다(목록 모드가 되면 목록 밖 종목의 요청 은퇴).
@@ -831,6 +1090,7 @@ pub(crate) fn remove_symbol(
             if doc.symbols.len() == before {
                 return Err(TargetError::NotListed(code.clone()));
             }
+            doc.symbol_minute_overrides.remove(&code);
             Ok(true)
         },
         retire,
@@ -843,7 +1103,7 @@ pub(crate) fn remove_symbol(
 // ---------------------------------------------------------------------------
 
 /// 추가 즉시 적재가 등록하는 봉(국장 krx·nxt, 미장 us 공통).
-const TARGET_TIMEFRAMES: [&str; 5] = ["D", "W", "M", "Y", "1m"];
+const TARGET_PERIOD_BARS: [&str; 4] = ["D", "W", "M", "Y"];
 /// 추가 즉시 적재가 만드는 요청의 출처(원장 중복 판정은 출처별이다).
 pub(crate) const TARGET_REQUEST_SOURCE: &str = "collection_target";
 
@@ -853,43 +1113,42 @@ fn target_keys(
     data_root: &str,
     market: Market,
     code: &str,
+    doc: &CollectionTargets,
 ) -> (Vec<crate::candle_ingestion::IngestionKey>, Option<&'static str>) {
-    let markets: Vec<&str> = match market {
-        Market::Us => vec!["us"],
+    let (venues, nxt_note): (&[&str], _) = match market {
+        Market::Us => (&["us"], None),
         Market::Kr => match crate::candle_store::nxt_roster_current_lists(data_root, code) {
-            Some(true) => vec!["krx", "nxt"],
-            Some(false) => vec!["krx"],
-            None => return (keys_for(market, &["krx"], code), Some("nxt_roster_unavailable")),
+            Some(true) => (&["krx", "nxt"], None),
+            Some(false) => (&["krx"], None),
+            None => (&["krx"], Some("nxt_roster_unavailable")),
         },
     };
-    (keys_for(market, &markets, code), None)
-}
-
-fn keys_for(
-    market: Market,
-    venues: &[&str],
-    code: &str,
-) -> Vec<crate::candle_ingestion::IngestionKey> {
-    venues
-        .iter()
-        .flat_map(|venue| {
-            TARGET_TIMEFRAMES.iter().map(move |timeframe| crate::candle_ingestion::IngestionKey {
-                asset: market.equity_asset().to_string(),
-                market: venue.to_string(),
-                symbol: code.to_string(),
-                timeframe: timeframe.to_string(),
-            })
+    let periods: Vec<_> = TARGET_PERIOD_BARS.into_iter()
+        .chain(doc.minute_periods(market).filter(|period| is_period_enabled_in_doc(doc, market, code, period)))
+        .collect();
+    let keys = venues.iter().flat_map(|venue| {
+        periods.iter().map(move |timeframe| crate::candle_ingestion::IngestionKey {
+            asset: market.equity_asset().to_string(),
+            market: (*venue).to_string(),
+            symbol: code.to_string(),
+            timeframe: (*timeframe).to_string(),
         })
-        .collect()
+    }).collect();
+    (keys, nxt_note)
 }
 
 /// 추가된 종목마다 등록 키를 **새 요청**으로 등록하고 바로 시작한다. 은퇴(`target_removed`)
 /// 요청은 중복 판정에서 빠지므로 다시 추가하면 새 요청이 생긴다.
-fn register_added(state: &Arc<crate::state::EngineState>, market: Market, codes: &[String]) -> Value {
+fn register_added(
+    state: &Arc<crate::state::EngineState>,
+    market: Market,
+    codes: &[String],
+    doc: &CollectionTargets,
+) -> Value {
     let mut rows = Vec::new();
     let mut manual_ids = Vec::new();
     for code in codes {
-        let (keys, nxt_note) = target_keys(&state.data_root, market, code);
+        let (keys, nxt_note) = target_keys(&state.data_root, market, code, doc);
         for key in keys {
             let mut row = json!({"code": code, "market": key.market, "timeframe": key.timeframe});
             match state
@@ -1004,6 +1263,7 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>(state: RouteState) -> Rou
         .route("/api/collection-targets/:market", get(get_handler))
         .route("/api/collection-targets/:market/progress", get(progress_handler))
         .route("/api/collection-targets/:market/mode", put(mode_handler))
+        .route("/api/collection-targets/:market/minute-policy", post(minute_policy_handler))
         .route("/api/collection-targets/:market/symbols", post(add_handler))
         .route(
             "/api/collection-targets/:market/symbols/:code",
@@ -1035,14 +1295,56 @@ async fn blocking<T: Send + 'static>(
 fn target_read_view(root: &str, market: Market) -> Result<(CollectionTargets, Value), TargetError> {
     let _guard = lock().map_err(unavailable)?;
     let doc = load(root, market).map_err(unavailable)?;
-    let codes = projection_targets(root, market).map_err(unavailable)?;
-    let mut visibility = crate::candle_trash::ObservationFilter::new(root);
+    let codes = projection_targets_in_doc(root, market, &doc).map_err(unavailable)?;
     let mut symbols = Vec::new();
+    let mut effective_minute_count = 0;
+    let has_minute_period = doc.minute_periods(market)
+        .any(|period| market.supported_minute_periods().contains(&period));
     for code in &codes {
-        if visibility.visible(&json!({"asset":market.equity_asset(),"symbol":code})).map_err(unavailable)? { symbols.push(json!({"code":code})); }
+        if !crate::candle_trash::is_trashed(root, market, code).map_err(unavailable)? {
+            symbols.push(json!({"code":code}));
+            effective_minute_count += usize::from(has_minute_period && is_minute_enabled_in_doc(&doc, market, code));
+        }
     }
-    Ok((doc, json!({"effective_symbols":symbols,"observed_at":now_rfc3339()})))
+    let call_budget_scenario = (market == Market::Us).then(|| json!({
+        "symbols": 12000,
+        "seven_period_calls_per_day_min": 84000,
+        "seven_period_calls_per_day_max": 108000,
+        "nine_period_additional_calls_per_day": 24000,
+        "seconds_per_call": 1.10,
+        "overhead_factor": 1.15,
+    }));
+    let view = json!({
+        "effective_symbols": symbols,
+        "observed_at": now_rfc3339(),
+        "schema_version": doc.schema_version,
+        "minute_collection_default": doc.minute_collection_default,
+        "minute_periods": doc.minute_periods(market).collect::<Vec<_>>(),
+        "symbol_minute_overrides": doc.symbol_minute_overrides,
+        "effective_minute_count": effective_minute_count,
+        "minute_supported_periods": market.supported_minute_periods(),
+        "call_budget_scenario": call_budget_scenario,
+    });
+    Ok((doc, view))
+}
 
+async fn minute_policy_handler(
+    State(state): State<RouteState>,
+    UrlPath(market): UrlPath<String>,
+    body: Result<Json<MinutePolicyBody>, axum::extract::rejection::JsonRejection>,
+) -> (StatusCode, Json<Value>) {
+    let market = match parse_market(&market) {
+        Ok(market) => market,
+        Err(error) => return error.into_response(),
+    };
+    let Ok(Json(body)) = body else {
+        return TargetError::BadRequest("분봉 수집 설정 요청 형식 오류".into()).into_response();
+    };
+    let root = state.data_root.clone();
+    match blocking(move || set_minute_policy(&root, market, body)).await {
+        Ok((doc, changed)) => ok_body(market, &doc, json!({"changed": changed})),
+        Err(error) => error.into_response(),
+    }
 }
 
 async fn get_handler(
@@ -1138,7 +1440,7 @@ async fn add_handler(
         // 이미 목록에 있던 종목도 등록한다(BT-C2 검수 비차단 5): 추가 직후 등록이
         // 거부·중단됐으면 다시 추가가 복구한다. 진행 중·완료 요청은 중복 판정으로 멱등이다.
         let wanted: Vec<String> = added.iter().chain(&already).cloned().collect();
-        let registrations = register_added(&state, market, &wanted);
+        let registrations = register_added(&state, market, &wanted, &doc);
         Ok((doc, added, already, registrations))
     })
     .await
@@ -1171,6 +1473,14 @@ async fn remove_handler(
 /// 시험 고정물: 수집 대상 「전체」 이행 + 주어진 종목을 국장 마스터·미장 매니페스트에
 /// 더한다(이미 있는 파일은 보존하고 빠진 종목만 덧붙인다). 입구 판정을 지나야 하는
 /// 기존 equity 등록 시험이 쓴다.
+#[cfg(test)]
+pub(crate) fn test_set_minute_default(root: &str, market: Market, enabled: bool) {
+    set_minute_policy(root, market, MinutePolicyBody {
+        expected_version: None,
+        action: MinutePolicyAction::SetDefault { enabled },
+    }).unwrap();
+}
+
 #[cfg(test)]
 pub(crate) fn test_admit(root: impl AsRef<Path>, kr: &[&str], us: &[&str]) {
     let root = root.as_ref().to_string_lossy().into_owned();
@@ -1230,6 +1540,169 @@ mod tests {
             r#"[{"symbol":"AAPL","exchcd":"82","exchange":"NAS","active":false,"source":["master"]}]"#,
         )
         .unwrap();
+    }
+
+    fn policy(root: &str, market: Market, body: Value) -> Result<CollectionTargets, TargetError> {
+        set_minute_policy(root, market, serde_json::from_value(body).unwrap()).map(|(doc, _)| doc)
+    }
+
+    #[test]
+    fn minute_policy_reads_legacy_revisions_and_writes_schema_two() {
+        let root_dir = root("legacy-policy");
+        let root = root_dir.as_str().to_owned();
+        write_masters(&root);
+        for market in [Market::Kr, Market::Us] {
+            let file = path(&root, market);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            for version in [1, 2, 200] {
+                let legacy = json!({"version":version,"mode":"all","symbols":[],"updated_at":"legacy"});
+                std::fs::write(&file, legacy.to_string()).unwrap();
+                let doc = load(&root, market).unwrap();
+                assert_eq!(doc.version, version);
+                assert_eq!(doc.schema_version, 1);
+                assert!(doc.minute_collection_default);
+                assert_eq!(doc.minute_periods(market).collect::<Vec<_>>(), market.default_minute_periods());
+                assert!(doc.symbol_minute_overrides.is_empty());
+                let (_, view) = target_read_view(&root, market).unwrap();
+                assert_eq!(view["minute_periods"], json!(market.default_minute_periods()));
+                assert_eq!(view["minute_supported_periods"], json!(market.supported_minute_periods()));
+                assert_eq!(view["effective_minute_count"], 1);
+                let on_disk: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                assert_eq!(on_disk, legacy);
+                let doc = policy(&root, market, json!({"action":"set_default","enabled":false,"expected_version":version})).unwrap();
+                assert_eq!(doc.schema_version, 2);
+                assert_eq!(doc.version, version + 1);
+                assert_eq!(load(&root, market).unwrap(), doc);
+                assert!(matches!(
+                    policy(&root, market, json!({"action":"bulk_all","enabled":true,"expected_version":version})),
+                    Err(TargetError::VersionConflict(current)) if current == version + 1
+                ));
+                assert_eq!(load(&root, market).unwrap(), doc);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn minute_policy_actions_preserve_period_bars_and_validate_market_codes() {
+        let root_dir = root("minute-actions");
+        let root = root_dir.as_str().to_owned();
+        let kr = Market::Kr;
+        let us = Market::Us;
+        test_admit(&root, &["0009K0", "A1234567890B"], &["AAPL", "MSFT"]);
+        let csv = Path::new(&root).join("candle-store/krx/1m/0009K0.csv");
+        std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
+        std::fs::write(&csv, "fixture candle").unwrap();
+
+        let doc = policy(&root, kr, json!({"action":"bulk_selected","codes":[" 0009k0 "],"enabled":false})).unwrap();
+        assert_eq!(doc.symbol_minute_overrides, BTreeMap::from([("0009K0".into(), false)]));
+        assert_eq!(evaluate_minute_leg(&root, kr, "0009K0", "1m"), MinuteLegDecision::MinuteDisabled(MINUTE_DISABLED));
+        assert_eq!(evaluate_minute_leg(&root, kr, "a1234567890b", "1m"), MinuteLegDecision::Admitted);
+        assert_eq!(std::fs::read_to_string(csv).unwrap(), "fixture candle");
+        let (keys, _) = target_keys(&root, kr, "0009K0", &doc);
+        assert!(keys.iter().all(|key| TARGET_PERIOD_BARS.contains(&key.timeframe.as_str())));
+        assert!(keys.iter().any(|key| key.timeframe == "D"));
+        for period in ["D", "W", "M", "Y"] {
+            assert_eq!(evaluate_minute_leg(&root, kr, "0009K0", period), MinuteLegDecision::Admitted);
+        }
+        assert!(matches!(
+            policy(&root, kr, json!({"action":"bulk_selected","codes":["A1234567890B","WRONG"],"enabled":false})),
+            Err(TargetError::MinutePolicyRejected(rows)) if rows.len() == 1
+        ));
+        assert_eq!(load(&root, kr).unwrap(), doc);
+        assert!(matches!(
+            policy(&root, kr, json!({"action":"set_periods","periods":["1m","5m"]})),
+            Err(TargetError::BadRequest(_))
+        ));
+        assert_eq!(load(&root, kr).unwrap(), doc);
+
+        let doc = policy(&root, kr, json!({"action":"set_default","enabled":false})).unwrap();
+        assert!(!doc.minute_collection_default);
+        assert_eq!(doc.symbol_minute_overrides.get("0009K0"), Some(&false));
+        let doc = policy(&root, kr, json!({"action":"bulk_all","enabled":false})).unwrap();
+        assert!(!doc.minute_collection_default);
+        assert!(doc.symbol_minute_overrides.is_empty());
+        let (_, view) = target_read_view(&root, kr).unwrap();
+        assert_eq!(view["effective_minute_count"], 0);
+        assert_eq!(policy(&root, kr, json!({"action":"bulk_all","enabled":false})).unwrap().version, doc.version);
+
+        let doc = policy(&root, us, json!({"action":"set_periods","periods":["120m","5m","1m","5m"]})).unwrap();
+        assert_eq!(doc.minute_periods(us).collect::<Vec<_>>(), ["1m", "5m", "120m"]);
+        let (keys, _) = target_keys(&root, us, "AAPL", &doc);
+        assert_eq!(keys.iter().map(|key| key.timeframe.as_str()).collect::<Vec<_>>(),
+            ["D", "W", "M", "Y", "1m", "5m", "120m"]);
+        assert_eq!(evaluate_minute_leg(&root, us, "aapl", "120m"), MinuteLegDecision::Admitted);
+        assert_eq!(evaluate_minute_leg(&root, us, "AAPL", "240m"), MinuteLegDecision::MinuteDisabled(MINUTE_DISABLED));
+        assert_eq!(evaluate_minute_leg(&root, us, "MISSING", "120m"), MinuteLegDecision::NotTarget);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn target_removal_and_minute_policy_share_the_lock() {
+        let root_dir = root("minute-removal");
+        let root = root_dir.as_str().to_owned();
+        let market = Market::Kr;
+        test_admit(&root, &["0009K0", "A1234567890B"], &[]);
+        set_mode(&root, market, Mode::List, |_| Ok(())).unwrap();
+        add_symbols(&root, market, &["0009K0".into()]).unwrap();
+        assert_eq!(evaluate_minute_leg(&root, market, "A1234567890B", "1m"), MinuteLegDecision::NotTarget);
+        policy(&root, market, json!({"action":"bulk_selected","codes":["0009K0"],"enabled":false})).unwrap();
+
+        let (removing, started) = std::sync::mpsc::channel();
+        let (release, finish) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let root = &root;
+            let remove = scope.spawn(move || {
+                remove_symbol(root, market, "0009k0", |_| {
+                    removing.send(()).unwrap();
+                    finish.recv().unwrap();
+                    Ok(())
+                })
+            });
+            started.recv().unwrap();
+            let (changing, change_started) = std::sync::mpsc::channel();
+            let change = scope.spawn(move || {
+                assert!(matches!(TARGETS_LOCK.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+                changing.send(()).unwrap();
+                policy(root, market, json!({"action":"bulk_selected","codes":["0009K0"],"enabled":true}))
+            });
+            change_started.recv().unwrap();
+            release.send(()).unwrap();
+            assert!(remove.join().unwrap().is_ok());
+            assert!(matches!(change.join().unwrap(), Err(TargetError::MinutePolicyRejected(_))));
+        });
+        assert!(load(&root, market).unwrap().symbol_minute_overrides.is_empty());
+        assert_eq!(evaluate_minute_leg(&root, market, "0009K0", "D"), MinuteLegDecision::NotTarget);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_excludes_minute_targets_and_clears_only_the_matching_override() {
+        let root_dir = root("minute-trash");
+        let root = root_dir.as_str().to_owned();
+        let market = Market::Us;
+        test_admit(&root, &[], &["AAPL", "MSFT"]);
+        let doc = policy(&root, market, json!({"action":"bulk_selected","codes":["AAPL","MSFT"],"enabled":true})).unwrap();
+        let trash = Path::new(&root).join("shared/candle-trash");
+        std::fs::create_dir_all(&trash).unwrap();
+        {
+            let _guard = lock().unwrap();
+            std::fs::write(trash.join("us-AAPL.json"), json!({
+                "id":"trash-1","market":"us","symbol":"AAPL","coordinates":[],
+                "deleted_at":"2026-10-01T00:00:00Z","expires_at":"2026-10-08T00:00:00Z","state":"trashed"
+            }).to_string()).unwrap();
+            assert_eq!(evaluate_minute_leg_locked(&root, market, "AAPL", "1m"), MinuteLegDecision::Trashed);
+            clear_minute_overrides_locked(&root, market, "aapl").unwrap();
+            clear_minute_overrides_locked(&root, market, "aapl").unwrap();
+        }
+        let (after, view) = target_read_view(&root, market).unwrap();
+        assert_eq!(view["effective_symbols"], json!([{"code":"MSFT"}]));
+        assert_eq!(view["effective_minute_count"], 1);
+        assert_eq!(after.symbol_minute_overrides, BTreeMap::from([("MSFT".into(), true)]));
+        assert_eq!(after.version, doc.version + 1);
+        std::fs::remove_file(path(&root, market)).unwrap();
+        assert!(matches!(evaluate_minute_leg(&root, market, "MSFT", "1m"), MinuteLegDecision::Unknown(_)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

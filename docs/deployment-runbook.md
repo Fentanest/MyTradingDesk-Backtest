@@ -134,6 +134,129 @@ nxt-archiver는 P3에서 C1 scheduler를 호출하지 않으므로 core revision
 컨테이너의 `.State.ExitCode`만으로 종료 원인을 확정하지 않는다. 현재 상태·restart count·OOMKilled·관련 로그를 대조한다. 광범위한 재시작/롤백 전에 승인된 복구 범위와 이미지·데이터 호환성을 확인한다. 운영 상태 변경이나 원장 수리를 검수 실험에 끼워 넣지 않는다.
 완료 보고에는 대상 제품 revision·서비스, 이미지/컨테이너 일치, 설정 확인, readiness, NXT 실제 명령 결과, 초기 실패와 재개 결과, 미완료 운영 관측을 구분한다. “아무도 실행하지 않는 경로는 아무도 검증하지 않는다.”
 
+## 유효 프레임 0개 WAL 격리 좌표 수동 정리 (#44, 2026-12-05)
+
+옛 바이너리가 어떤 좌표의 첫 PREPARE를 쓰는 중 종료되면
+`candle-ingestion/wal/<sha256(coordinate)>.wal`에 MAGIC(`NCW2`) 4바이트만 남을 수 있다.
+새 바이너리는 이 파일을 자르거나 빈 WAL로 성공 처리하지 않고 해당 좌표만 격리한다
+(`candle_wal.rs:662–679`, `1249–1269`). 격리 좌표는 WAL을 수동으로 치우기 전까지
+조회·수집·기간 초기화가 거절되고 기동 감사는 Nonterminal이다. 자동 정리는
+[#48](https://github.com/Fentanest/MyTradingDesk-Backtest/issues/48)(B#33(b) 뒤) 범위이며 이 절차는 수동 전용이다.
+
+**증상**
+
+- 기동 로그: `recovery_conflict: WAL has no valid frame` (좌표별 `tracing::error`, `recover_wals` → `isolate`).
+- 조회 API: HTTP 500 `historical_read_failed`, 메시지에
+  `invalid candle-store row <path>:0: recovery_conflict: recovery_pending: <coordinate>`
+  (격리 직후 같은 프로세스) 또는 `recovery_conflict: damaged WAL for <coordinate>`.
+- 수집 거부: `recovery_conflict: coordinate isolated` / 기간 초기화 거부:
+  `reset refuses isolated coordinate` (`candle_store/period_reset.rs:263–269`).
+- marker: `<root>/<coordinate>.recovery-conflict` JSON
+  `{"coordinate":…,"error_class":"recovery_conflict","severity":"critical","reason":"WAL has no valid frame"}`.
+  이 marker가 있는 동안 `candle_audit::inspect`는 해당 좌표를 Nonterminal로 본다
+  (`candle_audit.rs:506–518`). marker 자체는 조회를 막지 않는다.
+- 레거시 원장 `candle-ingestion/series-date-ledger.json`의 해당 series 날짜는
+  `state:"retry"`, `last_error_class:"recovery_conflict"`, `proof_kind:"recovery_conflict"`가 된다
+  (`data_integrity_ledger.rs:3215–3219`). 직전 관측 `observed_rows`·`proof_id`·`observed_rows_hash`는 남는다.
+- `projection_pending`은 프로세스 메모리 값이라(`series_ledger_store/owner.rs:458`) 재기동으로 사라진다.
+  영속적으로 남는 것은 40바이트 미만 WAL(조회·쓰기 거절)과 marker(기동 감사 Nonterminal)다.
+
+`candle-ingestion/series-ledger-v2/ACTIVE.json`이 있는 physical-v2 환경에서는 이 경로가 marker·원장 기록을 만들지 않는다.
+`Decoded::Conflict` → `ProjectionCheck::EvidenceConflict`, pending `evidence_conflict`,
+로그 `M2 coordinate recovery pending`이며 조회 거절 증상은 같다(`candle_wal.rs:3276–3338`, `3370–3374`).
+아래 정리 단계는 같고, 조회 확인이 물리 원장 receipt와 CSV의 일치 검증을 겸한다.
+
+**대상 찾기 (읽기 전용)**
+
+```bash
+ROOT=/absolute/canonical/data-root
+COORD=candle-store/krx/D/005930.csv
+HASH=$(printf '%s' "$COORD" | sha256sum | cut -d' ' -f1)
+WAL="$ROOT/candle-ingestion/wal/$HASH.wal"
+stat -c '%s %n' "$WAL"
+cat "$ROOT/candle-ingestion/wal/$HASH.coordinate"   # 정확히 $COORD 여야 한다
+find "$ROOT/candle-store" -name '*.recovery-conflict' -type f
+```
+
+- 대상은 `*.wal` 크기가 **40바이트(HEADER) 미만**이고 descriptor가 그 좌표인 경우다.
+  보통 MAGIC 4바이트다. 40바이트 이상이면 이 절차 대상이 아니며 별도 손상 분류다.
+- 같은 디렉터리의 `*.tmp`(첫 게시 중단 잔여), 다른 `.wal`, 다른 좌표의 `.coordinate`는
+  이 사건 대상이 아니다. 손대지 않는다.
+
+**정지 조건**
+
+사건별 사용자 해제 승인을 받고, `collectors-paused.json` 유지와
+`paused=true, drained=true, writers=0, inflight=0, us_campaigns=0, maintenance=false`를 확인한 뒤
+core·Rust/LEAN 소비자·자동 재시작·같은 root를 쓰는 정비의 **실제 종료**를 기록한다.
+pause 파일 존재만으로 종료를 대신하지 않는다. **미국 정규장(23:30~06:00 KST, 서머타임 22:30~05:00)
+중에는 교체·재기동하지 않는다.** 미장 정기 갱신(ET 16:00 = KST 05:00/06:00)과 국장 20:10/20:30
+정기 갱신이 진행 중이면 완료를 기다린다. 고정 시각 추정으로 창을 정하지 않는다.
+
+**증거 보존**
+
+사건 디렉터리는 root **밖**에 만들고 `/tmp`를 쓰지 않는다. 다음을 복사·fsync하고
+bytes·SHA-256·원 경로를 사건 manifest에 기록한다. 원본은 덮어쓰지 않는다.
+
+1. `<hash>.wal`, `<hash>.coordinate`, `<root>/<coordinate>.recovery-conflict`, canonical CSV.
+2. 해당 최종 거래의 `candle-ingestion/wal/<tx_id>.settled.json`(있으면).
+3. 레거시 원장의 해당 series 추출본. 전체 원장은 1GB를 넘으므로 아래 스트리밍 추출을 쓰고
+   전체 파일 SHA-256만 별도 기록한다.
+
+```bash
+jq -n -c --stream --arg c "$COORD" '
+  fromstream(2|truncate_stream(inputs))
+  | select(.store_ref==$c)
+  | {rows: ([.dates[].observed_rows] | add // 0),
+     proofs: ([.dates[].proof_id] | map(select(. != "")) | unique)}
+' "$ROOT/candle-ingestion/series-date-ledger.json"
+```
+
+**제거 전 구별 근거 (필수)**
+
+유효 프레임 0개 WAL은 (a) 옛 바이너리의 첫 PREPARE 중단과 (b) 이미 완료된 WAL의 외부 절단이
+바이트로 구별되지 않는다. (b)에서 CSV가 마지막 투영보다 앞서 있으면 WAL을 치우는 순간
+투영되지 않은 이미지가 정상처럼 읽힌다. 아래를 모두 만족하지 못하면 **중단**한다.
+
+- 레거시: 위 추출의 `rows`가 CSV 데이터 행 수와 같고, CSV 9번째 필드(proof_id)의 비어 있지 않은
+  집합이 `proofs`와 같다. 6컬럼 legacy 행만 있으면 두 집합이 모두 비고 행 수만 대조한다.
+  추출이 없거나 불일치면 삭제·이동하지 않고 총괄에 보고한다. 국내(KRX/NXT) 외 좌표나
+  US identity 재사용으로 불일치가 보이는 경우도 자동 판단하지 않는다.
+- physical-v2: 별도 사전 대조는 하지 않는다. WAL을 치운 뒤 재기동 조회가
+  `check_transaction_data`의 receipt/CSV 대조를 수행하므로, 실패하면 즉시 WAL을 되돌린다.
+- 어떤 경우에도 **CSV를 정상 자료의 증거로 확정하지 않는다.** 최종 확보는 재수집이다.
+
+**제거·해제**
+
+1. WAL을 같은 디렉터리에서 스캔 밖 이름으로 **이동**한다(삭제 아님).
+   `mv "$WAL" "$WAL.isolated-<case-id>"` — `*.wal` 확장자만 스캔하므로 이후 복구·기동에서 보이지 않는다.
+   `.coordinate`와 marker는 그대로 둔다.
+2. core를 정상 재기동한다. `candle WAL recovery complete`와 대상 좌표의 새 `isolate`
+   로그·재격리가 없음을 확인하고, 대상 좌표 조회가 성공하는지 확인한다. 실패하면 4로 간다.
+3. 같은 좌표를 **실제로 재수집**한다(정상 수집 또는 승인된 무결성 재수집; 범위 명시).
+   새 `<hash>.wal`이 PREPARE→APPLIED로 생성되고, 원장 series가 `state:"complete"`,
+   `proof_kind:"wal_commit"`, `last_error_class:null`로 갱신되며 기간 완료/coverage가
+   실제로 증가하는지 확인한다. 재수집 전에는 조회가 열렸더라도 완료로 보고하지 않는다.
+4. 조회가 실패하거나 재수집이 실패하면 이동한 WAL을 원래 이름으로 되돌리고
+   (`mv "$WAL.isolated-<case-id>" "$WAL"`) marker를 유지한 채 재기동·보고한다.
+   영수증·원장·다른 좌표를 손으로 고치지 않는다.
+5. 재수집·확인 성공 뒤에만 marker를 해제한다. 증거 사본의 SHA를 재확인한 뒤
+   `<root>/<coordinate>.recovery-conflict`를 unlink하고, 다음 기동 감사에서 Nonterminal이
+   사라지는지 확인한다. root 안의 `.isolated-<case-id>`는 사건 디렉터리 사본의 SHA가 같을 때만 지운다.
+6. 완료 보고에는 대상 좌표 하나, 보존 SHA, 재수집 결과, 조회/원장/기간 완료 확인,
+   남은 다른 pending·미확인을 구분해 적는다.
+
+**하지 말 것**
+
+- WAL을 0바이트로 자르거나 유효 프레임을 덧붙이거나 빈 WAL을 성공으로 처리하지 않는다.
+- 증거 보존·구별 근거 없이 WAL·marker를 일괄 삭제하지 않는다. 완료 WAL 절단과
+  첫 쓰기 중단은 바이트만으로 같다.
+- `*.tmp`, 다른 `.wal`, 다른 좌표의 `.coordinate`·marker를 함께 치우지 않는다.
+- 기존 `series-ledger-tool audit-release`를 쓰지 않는다. 이 도구는 WAL 수리를 지원하지 않고
+  (`docs/boot-audit-release-runbook.md`), 요구 marker는 `candle-audit-quarantine` version 1의
+  10필드다(`series_ledger_store/audit_release.rs:626`). 격리 marker는 5필드라
+  「legacy/incomplete marker」로 거절된다. TR-1 `identity_cleanup`도 `readable` 거절로 쓸 수 없다.
+- 재수집 전 조회 성공이나 marker 삭제만으로 완료·정상화로 표기하지 않는다.
+
 ## WF-2 원장 pending 인수
 
 `deploy-compose.sh --verify`는 실행 상태·revision 확인이며 readiness 검사가 아니다.

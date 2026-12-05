@@ -210,6 +210,10 @@ REGISTRY_ALLOWLIST = {
         "N15-R1 sampled US minute supply-policy owner (Codx)",
         "static NFLX g3203 one-minute dated-window policy; no executable transport",
     ),
+    "apps/open-trading-api/contracts/us-minute-chronological-parity-v1.json": Allowance(
+        "B26 S2 US minute chronological parity fixture owner (Codx)",
+        "static cross-engine minute-input parity fixture; no executable transport",
+    ),
     # ff051bec / N16-D1 within N15-R1: release with the provider-only cache.
     "apps/open-trading-api/core-engine-rust/src/provider_minute_cache.rs": Allowance(
         "N16-D1 provider minute-cache owner (Codx)",
