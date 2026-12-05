@@ -269,7 +269,7 @@ impl Bundle {
         let mut used = vec![];
         let mut held = vec![];
         let mut grades = serde_json::Map::new();
-        let mut regular_break = "";
+        let mut regular_break = String::new();
         let mut at = now;
         for v in if market == "us" {
             vec!["nyse", "nasdaq"]
@@ -366,6 +366,37 @@ impl Bundle {
                 if break_prefix.is_empty() {
                     bail!("missing KRX break note contract")
                 }
+                // 새 세대 번들은 정규장 2창으로 점심 휴장을 표현한다. L7-D 와 같은
+                // 의미(정규장 외곽 + 장중 휴장 구간)로 접고, 메모와 동시에 오면 미확인.
+                let regular: Vec<Value> = windows
+                    .iter()
+                    .filter(|w| w["window_code"] == "regular")
+                    .cloned()
+                    .collect();
+                if regular.len() > 1 {
+                    if arr(&r["notes"])
+                        .iter()
+                        .any(|note| text(note).starts_with(break_prefix))
+                    {
+                        bail!("regular_break with split sessions")
+                    }
+                    if regular.len() != 2 {
+                        bail!("split regular count")
+                    }
+                    let (first, second) = (&regular[0], &regular[1]);
+                    if text(&first["end"]) >= text(&second["start"]) {
+                        bail!("split regular overlap")
+                    }
+                    windows.retain(|w| w["window_code"] != "regular");
+                    windows.push(window(
+                        "regular",
+                        calendar_contract::clock_seconds(text(&first["start"]))?,
+                        calendar_contract::clock_seconds(text(&second["end"]))?,
+                    ));
+                    sort_windows(&mut windows);
+                    regular_break =
+                        format!("{}/{}", text(&first["end"]), text(&second["start"]));
+                }
                 for value in arr(&r["notes"])
                     .iter()
                     .filter_map(|note| text(note).strip_prefix(break_prefix))
@@ -382,7 +413,7 @@ impl Bundle {
                     {
                         bail!("invalid regular_break")
                     }
-                    regular_break = value;
+                    regular_break = value.to_string();
                 }
             }
             if market == "kr" {

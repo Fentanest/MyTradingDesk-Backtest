@@ -54,6 +54,45 @@ func sortImportWindows(w []any) {
 		return osText(a["start"])+osText(a["end"]) < osText(b["start"])+osText(b["end"])
 	})
 }
+
+// KRX 점심 휴장일은 같은 regular 코드의 창 2개로 온다. L7-D 와 같은 의미로
+// 정규장 외곽 하나와 장중 휴장 구간으로 접는다. 원천 창 밖의 보정은 하지 않는다.
+func importRegularWindows(ws []any) []any {
+	out := []any{}
+	for _, w := range ws {
+		if oo(w)["window_code"] == "regular" {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+func importCollapseSplitRegular(ws []any) ([]any, string, bool) {
+	regular := importRegularWindows(ws)
+	if len(regular) != 2 {
+		return nil, "", false
+	}
+	first, second := oo(regular[0]), oo(regular[1])
+	if osText(first["end"]) >= osText(second["start"]) {
+		return nil, "", false
+	}
+	out := []any{}
+	for _, w := range ws {
+		if oo(w)["window_code"] != "regular" {
+			out = append(out, w)
+		}
+	}
+	out = append(out, officialObject{"window_code": "regular", "start": osText(first["start"]), "end": osText(second["end"])})
+	sortImportWindows(out)
+	prev := ""
+	for _, w := range out {
+		a, z := osText(oo(w)["start"]), osText(oo(w)["end"])
+		if a >= z || a < prev {
+			return nil, "", false
+		}
+		prev = z
+	}
+	return out, osText(first["end"]) + "/" + osText(second["start"]), true
+}
 func number(v any) int { n, _ := v.(float64); return int(n) }
 func (s *MarketCalendarService) importJSON(path string) (officialObject, error) {
 	b, e := s.readLedgerReplayFile(path)
@@ -311,6 +350,21 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 		if venue == "krx" && r["status"] == "open" {
 			if breakPrefix == "" {
 				return fail()
+			}
+			// 새 세대 번들은 정규장 2창으로 점심 휴장을 표현한다. 메모와 2창이
+			// 함께 오면 어느 쪽이 정본인지 알 수 없으므로 그 날만 미확인.
+			if len(importRegularWindows(ws)) > 1 {
+				hasNote := false
+				for _, note := range oa(r["notes"]) {
+					if strings.HasPrefix(osText(note), breakPrefix) {
+						hasNote = true
+					}
+				}
+				collapsed, value, ok := importCollapseSplitRegular(ws)
+				if hasNote || !ok {
+					return fail()
+				}
+				ws, regularBreak = collapsed, value
 			}
 			for _, note := range oa(r["notes"]) {
 				value, ok := strings.CutPrefix(osText(note), breakPrefix)
