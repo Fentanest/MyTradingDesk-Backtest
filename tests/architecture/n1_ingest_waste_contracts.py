@@ -23,8 +23,17 @@ def test_us_duplicate_minute_and_zero_volume_guards_are_fail_closed():
     zero = _function(source, "verified_daily_zero")
     duplicate = _function(source, "update_target_already_complete")
 
-    assert "incremental_minute_bounds(&edate, target_trading_date)" in update
-    assert "Some(stop_before_local_date)" in source
+    # B#26 S3-B (Astra 차단 4·5): the minute walk is bounded by the frozen
+    # target trading date and stops at its ET start floor (prior day 20:00),
+    # not at a calendar-date string.
+    assert "incremental_minute_bounds(target_trading_date)" in update
+    assert "Some(floor)" in update
+    # Backfill/deepen still pass a local-date floor; the wrapper now forwards
+    # both floors (date and ET start epoch) to the LS walk unchanged.
+    fetch = _function(source, "fetch_minute(", "\nasync fn ")
+    walk = fetch.split("ls.walk_overseas_minute(", 1)[1]
+    assert "stop_before_local_date," in walk
+    assert "stop_before_start_ts," in walk
     assert "!fetch.truncated" in zero
     assert "fetch.end_signal.is_some()" in zero
     assert "target_rows.next().is_none()" in zero
