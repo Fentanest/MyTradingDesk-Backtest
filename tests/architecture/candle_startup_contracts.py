@@ -184,7 +184,8 @@ def test_candle_readiness_has_no_wts_gate_or_core_upstream_cycle():
         assert forbidden not in core + health
     assert 'payload["series_ledger"]["ready"] == true' in core
     assert "calendar_contract::readiness" in core
-    assert "calendarReaderReadiness()" in health
+    assert "calendar := calendarReaderReadinessFor(d)" in health
+    assert '"calendar_reader": calendar' in health
 
 def test_context_service_is_absent_from_candle_compose() -> None:
     compose = yaml.safe_load((ROOT.parents[1] / "docker-compose.yml").read_text(encoding="utf-8"))
