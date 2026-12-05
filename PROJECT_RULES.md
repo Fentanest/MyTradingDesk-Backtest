@@ -1,6 +1,6 @@
 # PROJECT_RULES.md — 공통 운영 정책 정본
 
-정책 버전: 2026-12-05(모델 교체: Sol → OpenCode DeepSeek V4.1 Flash, Astra → Gemini Neon, Terra → OpenCode Gemini 4 Hydrogen, Muse → OpenCode Hy4 Flash; OpenCode 의 DeepSeek·Hy4 Flash 는 사고 수준 `high` 로 호출; 이전 2026-11-28(「에이전트 배정·검수」 신설: 총괄 → 부총괄 Neon → 구현자(Sol 주력·병렬 시 Sonnet), 검수는 지시한 Neon, 통합 직전 총괄 감사, 어려운 작업은 Neon 직접 수정·Opus 검수, 5회 규칙(Opus 임시 구현 대체), 화면·운영 전용 Neon, 대리(임시) 총괄 Neon, 조사 Hydrogen, Sol·Astra 6.2·Fable 5-2, 작업 공간 정리; 이전 2026-11-17(「임시 파일 — `/tmp` 는 램디스크가 아니다」 신설: 임시 산출물은 만든 쪽이 쓰고 나면 삭제, 증거는 팀 기록 폴더로; 이전 2026-11-13: 「환경 전제 — 이 호스트는 제품 준비 공간」 신설: 실사용 전제의 질문·안내 금지; 이전 2026-11-12: 「원인 수리 원칙 — 우회·덮기 절대 금지」 신설: 원인 파악·해소가 의무, 증상만 덮는 구현·판정·시험 삭제 금지; 이전 2026-11-09: 실행 표면 herdr → Paseo, 에이전트 이름 명칭·정본은 런북 §0 표(Paseo 프로필 미사용); Muse(OpenCode)는 사용자가 요구하기 전 호출 금지; Gemini argon 우선·한도 초과 시 3.8 Flash; 이전 2026-11-02: GitHub 보관 1일, Jev 제거, 검수 배정 — 계획 검토 Astra·정식 검수 Sol/Sonnet 교차·같은 오류 3회 수정 실패 시 Astra, 구현 주력 Sol·Sonnet, 3회 실패 Opus 임시 구현, 열린 권한; 2026-10-03 Codex 지시 제한). 이 파일은 역할·승인·증거·검수·종료 정책의 정본이다. 실제 모델 지정은 런북 §0 표(Paseo 실행값)와 `docs/agent-ops-config.json`(보조 실행기 설정, 같은 값), 역할별 행동은 `CLAUDE.md`·`AGENTS.md`·`GEMINI.md`, 호출 방법은 `docs/agent-dispatch-runbook.md`를 따른다. 정책을 역할 파일·스킬에서 다시 정의하지 않는다. 최신 명시적 사용자 지시가 우선하며, 환경의 안전 제한을 문서로 우회하지 않는다. 규칙 참조는 제목으로 한다.
+정책 버전: 2026-12-05(모델 교체: Sol → OpenCode DeepSeek V4.1 Flash, Astra → Gemini Neon, Terra → Gemini 4 Hydrogen(antigravity), Muse → OpenCode Hy4 Flash; OpenCode 의 DeepSeek·Hy4 Flash 는 사고 수준 `high` 로 호출; 이전 2026-11-28(「에이전트 배정·검수」 신설: 총괄 → 부총괄 Neon → 구현자(Sol 주력·병렬 시 Sonnet), 검수는 지시한 Neon, 통합 직전 총괄 감사, 어려운 작업은 Neon 직접 수정·Opus 검수, 5회 규칙(Opus 임시 구현 대체), 화면·운영 전용 Neon, 대리(임시) 총괄 Neon, 조사 Hydrogen, Sol·Astra 6.2·Fable 5-2, 작업 공간 정리; 이전 2026-11-17(「임시 파일 — `/tmp` 는 램디스크가 아니다」 신설: 임시 산출물은 만든 쪽이 쓰고 나면 삭제, 증거는 팀 기록 폴더로; 이전 2026-11-13: 「환경 전제 — 이 호스트는 제품 준비 공간」 신설: 실사용 전제의 질문·안내 금지; 이전 2026-11-12: 「원인 수리 원칙 — 우회·덮기 절대 금지」 신설: 원인 파악·해소가 의무, 증상만 덮는 구현·판정·시험 삭제 금지; 이전 2026-11-09: 실행 표면 herdr → Paseo, 에이전트 이름 명칭·정본은 런북 §0 표(Paseo 프로필 미사용); Muse(OpenCode)는 사용자가 요구하기 전 호출 금지; Gemini argon 우선·한도 초과 시 3.8 Flash; 이전 2026-11-02: GitHub 보관 1일, Jev 제거, 검수 배정 — 계획 검토 Astra·정식 검수 Sol/Sonnet 교차·같은 오류 3회 수정 실패 시 Astra, 구현 주력 Sol·Sonnet, 3회 실패 Opus 임시 구현, 열린 권한; 2026-10-03 Codex 지시 제한). 이 파일은 역할·승인·증거·검수·종료 정책의 정본이다. 실제 모델 지정은 런북 §0 표(Paseo 실행값)와 `docs/agent-ops-config.json`(보조 실행기 설정, 같은 값), 역할별 행동은 `CLAUDE.md`·`AGENTS.md`·`GEMINI.md`, 호출 방법은 `docs/agent-dispatch-runbook.md`를 따른다. 정책을 역할 파일·스킬에서 다시 정의하지 않는다. 최신 명시적 사용자 지시가 우선하며, 환경의 안전 제한을 문서로 우회하지 않는다. 규칙 참조는 제목으로 한다.
 
 ## 제품 계약 — 변경하지 않는다
 
@@ -54,7 +54,7 @@
 | Opus 5.5(`claude-opus-5-5`, 런북 §0 Opus) | Neon 이 직접 고친 것의 검수, 디자인, 화면·운영 전용 Neon 한도 시 그 일 |
 | Astra(`gemini-4-neon-high`, 런북 §0 Astra) | 구현하지 않는다. **`!계획!`·`!계획만!`과 큰 기능의 계획 기술 검토·반박**, 5회 규칙 끝 단계의 원인·설계 검토 |
 | Hydrogen(`gemini-4-hydrogen-high`, 한도 초과 시 Flash `gemini-3.8-flash-high`) | 코드·문서·외부 자료 조사, 원문 수집, 지정 시각 검토, 필요한 보충 분석 |
-| Terra(`opencode/gemini-4-hydrogen`, 런북 §0 Terra) | Hydrogen·Flash 모두 실제 한도 초과가 확인된 경우의 조사 대체 |
+| Terra(`gemini-4-hydrogen-high`, 런북 §0 Terra) | Hydrogen·Flash 모두 실제 한도 초과가 확인된 경우의 조사 대체 |
 | Fable(`claude-fable-5-2`, 런북 §0 Fable) | 총괄 1순위. 총괄이 하위 에이전트로 부를 때는 조언만 하며 검수·구현 배정을 대신하지 않는다 |
 | Muse(OpenCode, `opencode-go/hy4-flash`, 사고 수준 `high`) | **사용자가 호출을 요구하기 전에는 부르지 않는다.** 요구받으면 그 일만 맡고 기본 배정을 대신하지 않는다(2026-11-09 사용자 지시) |
 | 일반 프로그램 | 원문 추출·해시·개수·변경량·상태·중복 발주 차단, 정해진 조건의 실행기 호출 |
@@ -91,7 +91,7 @@
 | 구현(여러 일을 병렬로 할 때 함께) | Sonnet | `claude-sonnet-5-5` |
 | Neon이 직접 고친 것의 검수, 디자인, 화면·운영 전용 Neon이 한도일 때 그 일(`opus-screen`·`opus-ops`) | Opus | `claude-opus-5-5` |
 | `!계획!`·`!계획만!`과 큰 기능의 계획 기술 검토·반박, 5회 규칙 끝 단계 | Astra | `gemini-4-neon-high` |
-| 조사(우선) → 한도 초과 시 → 그것도 한도 초과 시 | Hydrogen → Flash → Terra | `gemini-4-hydrogen-high` → `gemini-3.8-flash-high` → `opencode/gemini-4-hydrogen` |
+| 조사(우선) → 한도 초과 시 → 그것도 한도 초과 시 | Hydrogen → Flash → Terra | `gemini-4-hydrogen-high` → `gemini-3.8-flash-high` → `gemini-4-hydrogen-high` |
 | 자문(필요할 때만) | Fable | `claude-fable-5-2` |
 | 사용자가 호출을 요구한 일만 | Muse | `opencode-go/hy4-flash`(사고 수준 `high`) |
 
