@@ -451,10 +451,11 @@ pub(super) async fn run<E: Executor>(
                 }
                 break;
             }
-            // D/W/M/Y barrier: minute work waits until the daily workers settle.
-            if next >= minute_stage && daily_inflight > 0 {
-                break;
-            }
+            // D/W/M/Y barrier: fresh minute work waits for daily workers and for
+            // daily retries still in backoff. Due retries themselves may lead.
+            let at_daily_barrier = next >= minute_stage
+                && (daily_inflight > 0
+                    || retry_wait.iter().any(|index| *index < minute_stage));
             // Due current retries lead; fresh coordinates use slots during backoff.
             let retry_position = {
                 let state = shared.lock().unwrap();
@@ -478,6 +479,8 @@ pub(super) async fn run<E: Executor>(
                 id_choice = incremental::key(&leg);
                 leg_choice = Some(leg);
                 retry_pick = Some(position);
+            } else if at_daily_barrier {
+                break;
             } else if next < minute_stage {
                 let leg = incremental::normalized_legacy_leg(st, &legs[next]);
                 id_choice = incremental::key(&leg);
