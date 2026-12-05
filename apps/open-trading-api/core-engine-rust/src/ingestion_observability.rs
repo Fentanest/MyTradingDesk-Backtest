@@ -1079,6 +1079,9 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         }
     }
     let mut rows = Vec::new();
+    let mut retained_unresolved = 0u64;
+    let mut isolated_total = 0u64;
+    let mut isolated_truncated = false;
     if kr {
         let coordinates = raw["coordinates"].as_object().ok_or_else(invalid)?;
         if coordinates.len() > ROW_CAP {
@@ -1089,12 +1092,13 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         }
     } else {
         let isolated = raw["isolated"].as_object().ok_or_else(invalid)?;
-        if isolated.len() > task_cap {
-            return Err(Failure("too_large", "too_large"));
-        }
+        // A long OFF/ON backlog can leave more retired coordinates than one
+        // supported campaign. The observation summary reads a bounded prefix
+        // and reports the real total; the checkpoint itself is never rewritten.
+        isolated_total = isolated.len() as u64;
+        isolated_truncated = isolated.len() > task_cap;
         let mut states: BTreeMap<String, &Value> = BTreeMap::new();
-        let mut retained_unresolved = 0;
-        for (key, value) in isolated {
+        for (key, value) in isolated.iter().take(task_cap) {
             let s = &value["state"];
             let leg = &value["leg"];
             if leg["symbol"]["symbol"] != s["symbol"]
@@ -1116,7 +1120,9 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
             }
             states.insert(key.clone(), s);
         }
-        if retained_unresolved != unresolved {
+        if (!isolated_truncated && retained_unresolved != unresolved)
+            || (isolated_truncated && retained_unresolved > unresolved)
+        {
             return Err(invalid());
         }
         if !raw["inflight"].is_null() {
@@ -1202,7 +1208,14 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         "unresolved_count"
     } else {
         "retained_unresolved_count"
-    }] = json!(unresolved);
+    }] = json!(if kr { unresolved } else { retained_unresolved });
+    if !kr {
+        // Truncation is explicit: the summary is a bounded observation view,
+        // not the ledger. `unresolved_count` keeps the real isolated total.
+        summary["isolated_total_count"] = json!(isolated_total);
+        summary["isolated_truncated"] = json!(isolated_truncated);
+        summary["unresolved_count"] = json!(unresolved);
+    }
     summary["processing_rate_percent"] = if no_manifest {
         Value::Null
     } else {
@@ -1991,8 +2004,13 @@ mod n7s9 {
         )
         .unwrap();
     }
+    // The two bounded-scale snapshots each reserve a large share of CACHE_CAP;
+    // serialize them so the shared retained-payload budget is not split.
+    static HEAVY_SNAPSHOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn b26_supported_daily_manifest_accepts_120000_coordinates() {
+        let _heavy = HEAVY_SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner());
         let root = Root::new();
         let mut progress = fixture(&root, false);
         let owner = "us_incremental";
@@ -2038,6 +2056,38 @@ mod n7s9 {
         assert_eq!(summary["queued_backlog_count"], 1);
         drop(block);
         crate::ingestion_coordinates::test_expected_and_retry_at_supported_scale(root.str());
+    }
+
+    #[test]
+    fn b26_observation_summary_truncates_an_oversized_isolated_ledger() {
+        let _heavy = HEAVY_SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner());
+        let root = Root::new();
+        let mut progress = fixture(&root, false);
+        let date = "2026-09-04";
+        let mut isolated = serde_json::Map::new();
+        for index in 0..128_001 {
+            let symbol = format!("Y{index:06}");
+            let leg = json!({"symbol":{"symbol":symbol,"exchange":"NAS","exchcd":"82","active":true,"source":[]},
+                "period":"1m","tier":"Hot","daily_back_days":1,"target_date":date,"bucket_id":date});
+            let mut state = row(&symbol, false);
+            state["timeframe"] = json!("1m");
+            state["bucket_id"] = json!(date);
+            state["last_error"] = json!("");
+            isolated.insert(format!("us:regular:{symbol}:1m:{date}"),
+                json!({"leg":leg,"state":state,"policy_retired_execution":Value::Null}));
+        }
+        progress["unresolved_count"] = json!(128_001);
+        progress["isolated"] = Value::Object(isolated);
+        save(&root, false, &progress);
+
+        let block = campaign(root.str(), "us_incremental", &mut VecDeque::new()).unwrap();
+        assert_eq!(block.rows.len(), 128_000, "the summary reads the supported bound");
+        let summary = block.summary(None);
+        assert_eq!(summary["isolated_truncated"], true);
+        assert_eq!(summary["isolated_total_count"], 128_001);
+        assert_eq!(summary["unresolved_count"], 128_001);
+        assert_eq!(summary["retained_coordinate_count"], 128_000);
+        drop(block);
     }
 
     #[test]
