@@ -7182,6 +7182,9 @@ mod tests {
     /// 잠금이 비면 30초 틱이 시작한다.
     #[tokio::test]
     async fn blocked_target_campaign_is_pending_then_started_by_tick() {
+        // This test takes the process-wide RUNNING lock via start_target_campaign,
+        // so it shares the progress guard with the other RUNNING-lock writers.
+        let _progress_serial = progress_test_guard();
         let root = tmp_root("c3f1-pending");
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
