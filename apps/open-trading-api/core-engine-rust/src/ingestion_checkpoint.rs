@@ -17,6 +17,8 @@ use std::{fs::File, io::Read, path::Path};
 // Keep the fixed ceiling and the producer-budget regression test together.
 pub(crate) const READ_CAP: usize = 1 << 30;
 pub(crate) const MANIFEST_CAP: usize = 2 << 30;
+// 12,000 symbols × (D + nine minute periods), with headroom.
+pub(crate) const US_DAILY_TASK_CAP: usize = 128_000;
 #[cfg(test)]
 const METADATA_BYTES: usize = 64 << 20;
 #[cfg(test)]
@@ -31,6 +33,7 @@ const MANIFEST_RECORD_BYTES: usize = 16 << 10;
 #[derive(Clone, Copy)]
 enum View {
     Checkpoint,
+    Journal,
     Coordinates,
     State,
     Halt,
@@ -42,6 +45,7 @@ enum View {
 impl View {
     fn child(self, key: &str) -> Option<Self> {
         match (self, key) {
+            (Self::Checkpoint, "journal") => Some(Self::Journal),
             (Self::Checkpoint, "coordinates") => Some(Self::Coordinates),
             (Self::Checkpoint, "isolated") => Some(Self::Isolations),
             (Self::Checkpoint, "inflight") | (Self::Isolations, _) => Some(Self::Isolation),
@@ -103,7 +107,9 @@ impl View {
                     | "was_isolated"
             ),
             Self::Halt => key == "status",
-            Self::Leg => matches!(key, "period" | "bucket_id"),
+            Self::Journal => key == "settled",
+            Self::Isolation => key == "policy_retired_execution",
+            Self::Leg => matches!(key, "period" | "bucket_id" | "target_date"),
             Self::Symbol => key == "symbol",
             _ => false,
         }

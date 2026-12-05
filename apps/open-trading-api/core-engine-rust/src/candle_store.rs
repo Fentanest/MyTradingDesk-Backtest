@@ -202,6 +202,11 @@ pub(crate) async fn manual_retry_one(
         update_resume_index(&tasks, &progress.next_key)
     };
     parallel_update::migrate(&mut progress, &tasks, prefix);
+    if minute_ncnt(&task.period).is_some() {
+        anyhow::ensure!(!collection_gate::paused(&state.data_root)
+            && kr_minute_leg_admitted(&state.data_root, &task.venue, &task.code, &task.period),
+            MinuteCollectionUnavailable);
+    }
     let native = coordinate_id(&progress, &task);
     anyhow::ensure!(native == fresh.native_key, "coordinate_changed");
     let coordinate = progress
@@ -373,16 +378,16 @@ pub fn minute_ncnt(period: &str) -> Option<u32> {
 }
 
 /// Minute periods persisted alongside D/W/M/Y (env `CANDLE_MINUTE_PERIODS`, default
-/// "15m"). Stored under `candle-store/{venue}/{period}/{code}.csv` exactly like
+/// "1m", the direct KIS source). Stored under `candle-store/{venue}/{period}/{code}.csv` exactly like
 /// daily so KRX/NXT stay separated. Sourced from LS integrated chart `t8452`.
 pub fn minute_periods() -> Vec<String> {
-    let raw = std::env::var("CANDLE_MINUTE_PERIODS").unwrap_or_else(|_| "15m".to_string());
+    let raw = std::env::var("CANDLE_MINUTE_PERIODS").unwrap_or_else(|_| "1m".to_string());
     let out: Vec<String> = raw
         .split(',')
         .filter_map(|p| minute_ncnt(p).map(|n| format!("{n}m")))
         .collect();
     if out.is_empty() {
-        vec!["15m".to_string()]
+        vec!["1m".to_string()]
     } else {
         out
     }
@@ -391,8 +396,8 @@ pub fn minute_periods() -> Vec<String> {
 /// Normalize a `periods` query arg into stored period codes. Daily → uppercase
 /// D/W/M/Y; minute → lowercase "Nm". Empty/None → D/W/M/Y + configured minute.
 pub fn parse_periods_arg(raw: Option<&str>) -> Vec<String> {
-    if let Some(raw) = raw {
-        let parsed: Vec<String> = raw
+    if let Some(raw) = raw.filter(|value| !value.trim().is_empty()) {
+        return raw
             .split(',')
             .filter_map(|tok| {
                 let t = tok.trim();
@@ -405,9 +410,6 @@ pub fn parse_periods_arg(raw: Option<&str>) -> Vec<String> {
                 }
             })
             .collect();
-        if !parsed.is_empty() {
-            return parsed;
-        }
     }
     let mut out: Vec<String> = PERIODS.iter().map(|p| p.to_string()).collect();
     out.extend(minute_periods());
@@ -697,6 +699,8 @@ pub struct UpdateCoordinateState {
     /// N7-§9-R durable command bound before the native attempt intent. It is
     /// diagnostic/recovery linkage. N14-D may separately grant one persisted LS
     /// send for an isolated Y coordinate in the next weekend window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) minute_policy_execution: Option<UpdateExecutionState>,
     pub commit_intent: Option<String>,
     pub manual_retry_id: Option<String>,
     /// Most recently finished command. It is audit history, never an active lock.
@@ -1270,6 +1274,17 @@ async fn domestic_period_admission(
     )
 }
 
+fn kr_minute_leg_admitted(root: &str, venue: &str, code: &str, period: &str) -> bool {
+    minute_ncnt(period).is_none() || (matches!(normalize_venue(venue), "krx" | "nxt")
+        && crate::collection_targets::evaluate_minute_leg(
+            root, crate::collection_targets::Market::Kr, code, period,
+        ) == crate::collection_targets::MinuteLegDecision::Admitted)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("minute_collection_not_admitted")]
+struct MinuteCollectionUnavailable;
+
 /// Backfill one (venue, symbol, period): walk the chart cursor backward to
 /// FLOOR_DATE, merging into the on-disk store. Returns the total stored bar count.
 async fn backfill_symbol_period(
@@ -1290,6 +1305,11 @@ async fn backfill_symbol_period(
     )
     .await
     .ok_or_else(|| anyhow!("collection_capacity_wait: collection window exceeded"))?;
+    if !kr_minute_leg_admitted(&state.data_root, venue, code, period)
+        || collection_gate::paused(&state.data_root)
+    {
+        return Err(MinuteCollectionUnavailable.into());
+    }
     let now = Utc::now();
     let target = crate::util::today_kst_date().to_string();
     let task = UpdateTask {
@@ -1314,7 +1334,44 @@ async fn backfill_symbol_period(
     progress
         .coordinates
         .insert(coordinate_id(&progress, &task), coordinate);
-    match kis_pages::collect(state, &task, &target, now, &mut progress, false).await? {
+    let outcome = if period == "1m" {
+        let hash = hex::encode(Sha256::digest(task.key.as_bytes()));
+        let checkpoint = store_dir(&state.data_root).join("minute-backfill").join(format!("{hash}.json"));
+        match std::fs::read(&checkpoint) {
+            Ok(bytes) => progress = serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let target = progress.target_date.clone();
+        let result = KIS_PAGE_CHECKPOINT.scope(
+            checkpoint.clone(), kis_pages::collect(state, &task, &target, now, &mut progress, false),
+        ).await;
+        let result = match result {
+            // The journal recorded `CapReached` before bailing. That is a reason
+            // for ending this walk, not completion: drop the checkpoint so the
+            // next backfill opens a fresh journal at the recent depth instead of
+            // starting at an already-spent 512-page budget and sending nothing.
+            Err(error) if error.to_string().contains("cap_reached") => {
+                tracing::warn!(
+                    coordinate = %task.key,
+                    reason = "cap_reached",
+                    "KIS minute backfill ended at the page cap; restarting from recent depth next run"
+                );
+                if checkpoint.exists() {
+                    std::fs::remove_file(&checkpoint)?;
+                }
+                return Err(error);
+            }
+            other => other?,
+        };
+        if matches!(result, UpdateProviderSuccess::Complete { .. }) {
+            std::fs::remove_file(checkpoint)?;
+        }
+        result
+    } else {
+        kis_pages::collect(state, &task, &target, now, &mut progress, false).await?
+    };
+    match outcome {
         UpdateProviderSuccess::Complete { rows, .. } => Ok(rows),
         _ => anyhow::bail!("KIS backfill not complete"),
     }
@@ -1565,7 +1622,14 @@ pub(crate) fn recover_manual_retry(
     crate::coordinate_retry::NativeRetryRecovery::BeforeIntent
 }
 
+tokio::task_local! { static KIS_PAGE_CHECKPOINT: PathBuf; }
+
 fn save_update_progress(data_root: &str, progress: &UpdateProgress) -> Result<()> {
+    if let Ok(result) = KIS_PAGE_CHECKPOINT.try_with(|path| {
+        crate::backfill_util::write_atomic(path, &serde_json::to_string(progress)?)
+    }) {
+        return result;
+    }
     if let Some(result) = parallel_update::save_worker(data_root, progress) {
         return result;
     }
@@ -1613,28 +1677,19 @@ fn decision_kind(decision: &crate::candle_due::Decision) -> &'static str {
     }
 }
 
-/// "venue:code:period" 진행 키가 주어진 venues×periods 범위 안인가.
+/// "venue:code:period" 진행 키가 이번 런의 실제 백필 레그 집합 안인가.
 /// force 재큐(retain)와 `done` 산출이 같은 판정을 쓰는 단일 지점이다.
-fn backfill_key_in_scope(key: &str, venues: &[String], periods: &[String]) -> bool {
-    let mut parts = key.splitn(3, ':');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(v), Some(_code), Some(p)) => {
-            venues.iter().any(|x| x == v) && periods.iter().any(|x| x == p)
-        }
-        _ => false,
-    }
+fn backfill_key_in_scope(key: &str, legs: &HashSet<String>) -> bool {
+    legs.contains(key)
 }
 
-/// 진행 보고의 `done` = **이번 런 범위 안의** completed 키 수.
+/// 진행 보고의 `done` = **이번 런 레그 집합 안의** completed 키 수.
 ///
 /// 종전에는 `completed.len()`(역대 전 범위 누적)을 그대로 실어 1m 전용 런에서
 /// `done=15,402 > total=8,736`(2026-08-03 incident) 같은 이상치가 났다 — 범위로
 /// 스코프해야 `done ≤ total` 이 항상 성립하고 진행 파일이 사고를 가리지 않는다.
-fn scoped_done_count(completed: &HashSet<String>, venues: &[String], periods: &[String]) -> usize {
-    completed
-        .iter()
-        .filter(|k| backfill_key_in_scope(k, venues, periods))
-        .count()
+fn scoped_done_count(completed: &HashSet<String>, legs: &HashSet<String>) -> usize {
+    completed.intersection(legs).count()
 }
 
 // A partial manual run cannot consume the pending full-market reload. Keys
@@ -1705,8 +1760,16 @@ async fn run_backfill(
     progress.errors = 0;
     // "venue:code:period" 키가 **이번 런의 venues×periods 범위** 안인가. force 재큐와
     // `done` 산출이 같은 판정([`backfill_key_in_scope`])을 쓴다.
-    let in_scope = |key: &str| backfill_key_in_scope(key, &venues, &periods);
-    let scoped_done = |completed: &HashSet<String>| scoped_done_count(completed, &venues, &periods);
+    let mut legs = HashSet::new();
+    for venue in &venues {
+        for symbol in &symbols {
+            for period in &periods {
+                if kr_minute_leg_admitted(&state.data_root, venue, &symbol.code, period) {
+                    legs.insert(completed_key(venue, &symbol.code, period));
+                }
+            }
+        }
+    }
     // Forced recovery (?force=true): drop completed AND settled checkpoints for
     // every key inside the REQUESTED venues×periods, so the crawl re-fetches the
     // full range (t8452/t8451) even for keys an earlier run finished — the way to
@@ -1714,8 +1777,8 @@ async fn run_backfill(
     // Keys outside the requested scope keep their checkpoints untouched.
     if force {
         let before = progress.completed.len();
-        progress.completed.retain(|k| !in_scope(k));
-        progress.minute_settled.retain(|k| !in_scope(k));
+        progress.completed.retain(|k| !backfill_key_in_scope(k, &legs));
+        progress.minute_settled.retain(|k| !backfill_key_in_scope(k, &legs));
         tracing::info!(
             "candle backfill: force re-queued {} completed keys (venues={venues:?}, periods={periods:?})",
             before - progress.completed.len()
@@ -1734,6 +1797,9 @@ async fn run_backfill(
     let before = progress.completed.len();
     let settled = &progress.minute_settled;
     progress.completed.retain(|key| {
+        if !backfill_key_in_scope(key, &legs) {
+            return true;
+        }
         let mut parts = key.splitn(3, ':');
         match (parts.next(), parts.next(), parts.next()) {
             (Some(venue), Some(code), Some(period)) => match minute_ncnt(period) {
@@ -1764,10 +1830,10 @@ async fn run_backfill(
     progress.periods = periods.clone();
     progress.venues = venues.clone();
     progress.throttle_ms = throttle_ms;
-    progress.total = symbols.len() * periods.len() * venues.len();
+    progress.total = legs.len();
     progress.started_at = Utc::now().to_rfc3339();
     progress.finished_at = None;
-    progress.done = scoped_done(&progress.completed);
+    progress.done = scoped_done_count(&progress.completed, &legs);
     save_progress(&state.data_root, &progress);
 
     const NXT_SKIP_FLUSH_BATCH: usize = 256;
@@ -1777,7 +1843,9 @@ async fn run_backfill(
             for period in &periods {
                 if collection_gate::is_shutting_down(&state.data_root) || collection_gate::paused(&state.data_root) { break 'collect; }
                 let key = completed_key(venue, &symbol.code, period);
-                if progress.completed.contains(&key) {
+                if !backfill_key_in_scope(&key, &legs) || progress.completed.contains(&key)
+                    || !kr_minute_leg_admitted(&state.data_root, venue, &symbol.code, period)
+                {
                     continue;
                 }
                 // NXT 로스터 게이트 — 거래소 원천 명단(개장~covers_to) 밖 코드는 NXT
@@ -1794,7 +1862,7 @@ async fn run_backfill(
                         NxtRosterVerdict::NotListed { .. }
                     )
                 {
-                    progress.done += usize::from(in_scope(&key));
+                    progress.done += usize::from(backfill_key_in_scope(&key, &legs));
                     progress.completed.insert(key);
                     pending_nxt_skips += 1;
                     if pending_nxt_skips == NXT_SKIP_FLUSH_BATCH {
@@ -1830,11 +1898,12 @@ async fn run_backfill(
                         }
                         progress.completed.insert(key);
                     }
+                    Err(err) if err.is::<MinuteCollectionUnavailable>() => {}
                     Err(_) => {
                         progress.errors += 1;
                     }
                 }
-                progress.done = scoped_done(&progress.completed);
+                progress.done = scoped_done_count(&progress.completed, &legs);
                 save_progress(&state.data_root, &progress);
                 tokio::select! {
                     _ = collection_gate::wait_for_shutdown(&state.data_root) => break 'collect,
@@ -2867,6 +2936,15 @@ pub(crate) fn classify_attempt_error(
     error: anyhow::Error,
 ) -> UpdateAttemptError {
     let message: String = format!("{error:#}").chars().take(512).collect();
+    if error.is::<MinuteCollectionUnavailable>() {
+        return UpdateAttemptError {
+            kind: UpdateErrorKind::Transient,
+            error_class: "minute_collection_not_admitted".into(),
+            message,
+            retry_after_secs: None,
+            proof_ids: vec![],
+        };
+    }
     if let Some(store_error) = error.downcast_ref::<crate::series_ledger_store::StoreError>() {
         if store_error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy {
             return UpdateAttemptError {
@@ -3606,6 +3684,20 @@ fn settle_task(
     }
 }
 
+// Shared by the D/W/M/Y loop and the retired-minute stage: a breaker/window stop
+// must leave the campaign resumable, never settle it.
+fn stop_update_preserving_progress(data_root: &str, progress: &mut UpdateProgress) -> Result<()> {
+    progress.running = false;
+    progress.execution_settled = false;
+    progress.coverage_complete = false;
+    progress.updated_at = Utc::now().to_rfc3339();
+    progress.finished_at = Some(progress.updated_at.clone());
+    recompute_update_totals(progress);
+    let now = progress.updated_at.clone();
+    record_summary_alert(progress, &now);
+    save_update_progress(data_root, progress)
+}
+
 fn recompute_update_totals(progress: &mut UpdateProgress) {
     progress.kis_range_counts.clear();
     for journal in progress
@@ -3905,6 +3997,145 @@ fn settle_generation_busy(
     progress.retry_pending = true;
 }
 
+fn retire_kr_minute(progress: &mut UpdateProgress, id: &str) {
+    let state = progress.coordinates.get_mut(id).expect("minute coordinate");
+    state.minute_policy_execution.get_or_insert(state.execution_state);
+    state.execution_state = UpdateExecutionState::Settled;
+}
+
+// D/W/M/Y coordinates lead their minute siblings in every new campaign. The
+// frozen list is keyed, so without this stable partition `krx:CODE:1m` sorts
+// before `krx:CODE:D` and a minute backlog can delay the daily lane.
+fn prioritize_daily_family(tasks: &mut [UpdateTask]) {
+    tasks.sort_by_key(|task| (minute_ncnt(&task.period).is_some(), task.key.clone()));
+}
+
+// A retired coordinate belongs to its original venue and trading date. Save it
+// before replacing the active campaign, whose keyed journals may be cleaned up.
+fn preserve_retired_kr_minutes(root: &str, previous: &UpdateProgress) -> Result<()> {
+    let directory = store_dir(root).join("minute-carry");
+    for (id, coordinate) in &previous.coordinates {
+        if coordinate.minute_policy_execution.is_none() || coordinate.coverage_state.is_complete() {
+            continue;
+        }
+        anyhow::ensure!(coordinate.timeframe == "1m" && parse_target_date(&coordinate.bucket_id).is_some(),
+            "invalid retired minute coordinate");
+        let hash = hex::encode(Sha256::digest(id.as_bytes()));
+        let path = directory.join(format!("{}-{hash}.json", coordinate.bucket_id));
+        if path.try_exists()? {
+            continue; // an interrupted replacement may already have saved this coordinate
+        }
+        let checkpoint = UpdateProgress {
+            campaign_id: previous.campaign_id.clone(),
+            target_date: coordinate.bucket_id.clone(),
+            coordinates: BTreeMap::from([(id.clone(), coordinate.clone())]),
+            ..Default::default()
+        };
+        crate::backfill_util::write_atomic(&path, &serde_json::to_string(&checkpoint)?)?;
+    }
+    Ok(())
+}
+
+async fn resume_retired_kr_minutes<E: UpdateExecutor>(
+    root: &str,
+    executor: &mut E,
+    timing: &UpdateTiming,
+    started: std::time::Instant,
+    progress: &mut UpdateProgress,
+) -> Result<()> {
+    let paths = match std::fs::read_dir(store_dir(root).join("minute-carry")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut paths = paths.map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort();
+    for path in paths.into_iter().filter(|path| path.extension().is_some_and(|ext| ext == "json")) {
+        if collection_gate::paused(root) || collection_gate::is_shutting_down(root) {
+            break;
+        }
+        let mut checkpoint: UpdateProgress = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let (_, coordinate) = checkpoint.coordinates.first_key_value().context("empty minute carry checkpoint")?;
+        let task = UpdateTask {
+            venue: coordinate.venue.clone(),
+            code: coordinate.symbol.clone(),
+            period: coordinate.timeframe.clone(),
+            key: completed_key(&coordinate.venue, &coordinate.symbol, &coordinate.timeframe),
+            catch_up: None,
+        };
+        let id = coordinate_id(&checkpoint, &task);
+        anyhow::ensure!(task.period == "1m" && checkpoint.coordinates.len() == 1
+            && checkpoint.coordinates.contains_key(&id), "invalid minute carry checkpoint");
+        if coordinate.coverage_state.is_complete() {
+            std::fs::remove_file(path)?;
+            continue;
+        }
+        if !kr_minute_leg_admitted(root, &task.venue, &task.code, &task.period) {
+            continue;
+        }
+        let coordinate = checkpoint.coordinates.get_mut(&id).expect("validated carry coordinate");
+        if let Some(execution) = coordinate.minute_policy_execution.take() {
+            coordinate.execution_state = execution;
+        }
+        let outcome = KIS_PAGE_CHECKPOINT.scope(
+            path.clone(), run_one_update_task(root, &mut checkpoint, &task, executor, timing, started),
+        ).await;
+        let settled = match outcome {
+            Ok(TaskDisposition::Settled) => true,
+            Ok(disposition) => {
+                if matches!(disposition, TaskDisposition::Breaker) {
+                    let bucket = task_bucket_id(&checkpoint, &task);
+                    let proofs = checkpoint.coordinates.get(&id)
+                        .map(|state| state.proof_ids.clone()).unwrap_or_default();
+                    record_alert(
+                        progress,
+                        &id,
+                        &bucket,
+                        "provider_global",
+                        "critical",
+                        None,
+                        &proofs,
+                        &Utc::now().to_rfc3339(),
+                    );
+                    progress.stopped_because = "provider_breaker".into();
+                }
+                if !checkpoint.stopped_because.is_empty() {
+                    progress.stopped_because = checkpoint.stopped_because.clone();
+                }
+                false
+            }
+            Err(error) => {
+                // One deferred carry coordinate must not block every other one
+                // on each run; its checkpoint keeps the cursor for the next run.
+                tracing::warn!(coordinate = %task.key, "retired KR minute resume deferred: {error:#}");
+                false
+            }
+        };
+        if checkpoint.coordinates[&id].coverage_state.is_complete() {
+            std::fs::remove_file(path)?;
+        } else {
+            crate::backfill_util::write_atomic(&path, &serde_json::to_string(&checkpoint)?)?;
+        }
+        if settled {
+            if !timing.throttle.is_zero() {
+                tokio::select! {
+                    _ = collection_gate::wait_for_shutdown(root) => break,
+                    _ = tokio::time::sleep(timing.throttle) => {}
+                }
+            }
+            continue;
+        }
+        if !progress.stopped_because.is_empty()
+            || collection_gate::paused(root)
+            || collection_gate::is_shutting_down(root)
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn run_one_update_task<E: UpdateExecutor>(
     data_root: &str,
     progress: &mut UpdateProgress,
@@ -4000,6 +4231,10 @@ async fn run_one_update_task<E: UpdateExecutor>(
         });
     let target_date = task_target_date(progress, task).to_string();
     let id = coordinate_id(progress, task);
+    if !kr_minute_leg_admitted(data_root, &task.venue, &task.code, &task.period) {
+        retire_kr_minute(progress, &id);
+        return Ok(TaskDisposition::Settled);
+    }
     // U5: restart old LS checkpoints on the KIS branch, preserving stored rows.
     let resume_kis = progress.coordinates.get(&id).is_some_and(|state| {
         matches!(
@@ -4127,6 +4362,14 @@ async fn run_one_update_task<E: UpdateExecutor>(
         if collection_gate::is_shutting_down(data_root) {
             return Ok(TaskDisposition::WindowDeferred);
         }
+        if minute_ncnt(&task.period).is_some() && collection_gate::paused(data_root) {
+            progress.stopped_because = "collectors_paused".into();
+            return Ok(TaskDisposition::WindowDeferred);
+        }
+        if !kr_minute_leg_admitted(data_root, &task.venue, &task.code, &task.period) {
+            retire_kr_minute(progress, &id);
+            return Ok(TaskDisposition::Settled);
+        }
         if attempts + progress.coordinates[&id].halt.attempts >= 3 {
             settle_task(
                 progress,
@@ -4232,6 +4475,15 @@ async fn run_one_update_task<E: UpdateExecutor>(
                 return Ok(TaskDisposition::Settled);
             }
             Err(error) => {
+                if error.error_class == "minute_collection_not_admitted" {
+                    let state = progress.coordinates.get_mut(&id).expect("coordinate");
+                    state.commit_intent = None;
+                    state.kis_attempts = attempts.saturating_sub(1);
+                    state.execution_state = UpdateExecutionState::KisQueued;
+                    retire_kr_minute(progress, &id);
+                    save_update_progress(data_root, progress)?;
+                    return Ok(TaskDisposition::Settled);
+                }
                 if error.error_class == "label_unverified" {
                     let state = progress.coordinates.get_mut(&id).expect("coordinate");
                     state.last_error_class = error.error_class.clone();
@@ -4594,7 +4846,10 @@ async fn run_update_admitted<E: UpdateExecutor>(
     // A drained fire also survives midnight until its next scheduled fire.
     // Keep its frozen target, membership and provider attempt journal. Other stops (window_exceeded,
     // provider_breaker, ...) keep starting fresh.
-    let resuming = previous.running
+    let policy_resume = previous.venues == requested_venues && previous.target_date == today
+        && previous.coordinates.values().any(|state| state.minute_policy_execution.is_some()
+            && kr_minute_leg_admitted(data_root, &state.venue, &state.symbol, &state.timeframe));
+    let resuming = previous.running || policy_resume
         || (previous.stopped_because == "collectors_paused"
             && (previous.target_date == today
                 || previous.venues.iter().all(|venue| {
@@ -4624,6 +4879,9 @@ async fn run_update_admitted<E: UpdateExecutor>(
     } else {
         today
     };
+    if !resuming {
+        preserve_retired_kr_minutes(data_root, &previous)?;
+    }
     let mut progress = if resuming {
         previous
     } else {
@@ -4721,6 +4979,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
             &periods,
             now.with_timezone(&kst).date_naive(),
         );
+        plan.tasks.retain(|task| kr_minute_leg_admitted(data_root, &task.venue, &task.code, &task.period));
         progress.roster_proof_ids = std::mem::take(&mut plan.roster_proof_ids);
         for block in plan.scope_blocks {
             tracing::error!(
@@ -4800,6 +5059,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
                 }
             }
         }
+        prioritize_daily_family(&mut plan.tasks);
         progress.frozen_tasks = plan.tasks;
         if progress.frozen_tasks.is_empty() {
             if progress
@@ -4878,6 +5138,20 @@ async fn run_update_admitted<E: UpdateExecutor>(
     }
     // Window checks and async waits share the runtime's monotonic clock. The
     // std representation preserves the existing admission/deadline interfaces.
+    if policy_resume {
+        for task in &tasks {
+            let id = coordinate_id(&progress, task);
+            if let Some(state) = progress.coordinates.get_mut(&id) {
+                if state.minute_policy_execution.is_some()
+                    && kr_minute_leg_admitted(data_root, &task.venue, &task.code, &task.period)
+                {
+                    state.execution_state = state.minute_policy_execution.take().expect("retired minute");
+                }
+            }
+        }
+        parallel_update::project(&mut progress, &tasks);
+    }
+    let start_index = if policy_resume { progress.done } else { start_index };
     let started = tokio::time::Instant::now().into_std();
     // A transient outage can present as coordinate-local errors. Three consecutive
     // LS-exhausted coordinates prove a provider-wide incident strongly enough to
@@ -4904,7 +5178,28 @@ async fn run_update_admitted<E: UpdateExecutor>(
             return Ok(progress);
         }
     } else {
+        // Retired minutes resume only after every D/W/M/Y sibling has had its
+        // turn; the frozen list puts the daily family first.
+        let minute_stage = tasks.partition_point(|task| minute_ncnt(&task.period).is_none());
+        let resume_carry = periods.iter().any(|period| period == "1m");
+        let mut carry_resumed = false;
+        if resume_carry && start_index >= minute_stage {
+            resume_retired_kr_minutes(data_root, executor, &timing, started, &mut progress).await?;
+            carry_resumed = true;
+            if !progress.stopped_because.is_empty() {
+                stop_update_preserving_progress(data_root, &mut progress)?;
+                return Ok(progress);
+            }
+        }
         for (index, task) in tasks.iter().enumerate().skip(start_index) {
+            if !carry_resumed && index >= minute_stage {
+                resume_retired_kr_minutes(data_root, executor, &timing, started, &mut progress).await?;
+                carry_resumed = true;
+                if !progress.stopped_because.is_empty() {
+                    stop_update_preserving_progress(data_root, &mut progress)?;
+                    return Ok(progress);
+                }
+            }
             if collection_gate::is_shutting_down(data_root) {
                 break;
             }
@@ -4989,6 +5284,15 @@ async fn run_update_admitted<E: UpdateExecutor>(
                     save_update_progress(data_root, &progress)?;
                     return Ok(progress);
                 }
+            }
+        }
+        if resume_carry && !carry_resumed && progress.stopped_because.is_empty()
+            && !collection_gate::is_shutting_down(data_root)
+        {
+            resume_retired_kr_minutes(data_root, executor, &timing, started, &mut progress).await?;
+            if !progress.stopped_because.is_empty() {
+                stop_update_preserving_progress(data_root, &mut progress)?;
+                return Ok(progress);
             }
         }
     }
@@ -5755,6 +6059,33 @@ mod update_checkpoint_tests {
             state,
             server,
         }
+    }
+
+    #[tokio::test]
+    async fn b26_kr_force_cannot_send_disabled_or_unified_minutes() {
+        use crate::collection_targets::{self as targets, Market};
+        let root_dir = temp_data_root("b26-kr-force");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        targets::test_admit(&root, &["000001"], &[]);
+        let mock = provider(&root, Vec::new()).await;
+        let policy = targets::path(&root, Market::Kr);
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&policy).unwrap()).unwrap();
+        doc["minute_collection_default"] = serde_json::json!(false);
+        std::fs::write(&policy, serde_json::to_vec(&doc).unwrap()).unwrap();
+        run_backfill(mock.state.clone(), vec!["krx".into(), "nxt".into(), "unified".into()],
+            vec!["1m".into()], 0, true).await;
+        assert!(mock.requests.lock().unwrap().is_empty());
+        assert!(load_progress(&root).completed.is_empty());
+
+        doc["minute_collection_default"] = serde_json::json!(true);
+        std::fs::write(&policy, serde_json::to_vec(&doc).unwrap()).unwrap();
+        run_backfill(mock.state, vec!["unified".into()], vec!["1m".into()], 0, true).await;
+        assert!(mock.requests.lock().unwrap().is_empty());
+        assert!(load_progress(&root).completed.is_empty());
+        mock.server.abort();
+        let _ = mock.server.await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     struct KisGateway {
@@ -7487,6 +7818,169 @@ mod update_checkpoint_tests {
         assert_eq!(plan.roster_proof_ids["nxt"].len(), 64);
         let _ = std::fs::remove_dir_all(root);
     }
+
+    struct RecordingExecutor<'a> {
+        root: &'a str,
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl UpdateExecutor for RecordingExecutor<'_> {
+        fn fork(&self) -> Option<Self> {
+            Some(Self { root: self.root, calls: self.calls.clone() })
+        }
+        fn execute<'a>(
+            &'a mut self,
+            task: &'a UpdateTask,
+            provider: UpdateProvider,
+            target_date: &'a str,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<UpdateProviderSuccess, UpdateAttemptError>> + Send + 'a>> {
+            assert_eq!(provider, UpdateProvider::Kis);
+            self.calls.lock().unwrap().push((task.key.clone(), target_date.to_string()));
+            let root = self.root;
+            Box::pin(async move {
+                let date = NaiveDate::parse_from_str(target_date, "%Y-%m-%d")
+                    .map_err(|error| classify_attempt_error(provider, error.into()))?;
+                let ts = if minute_ncnt(&task.period).is_some() {
+                    date.and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp() - 9 * 3600
+                } else {
+                    date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
+                };
+                let row = Candle::new(ts, 100., 110., 90., 105., 1.);
+                let count = merge_write(root, &task.venue, &task.period, &task.code, &[row])
+                    .await
+                    .map_err(|error| classify_attempt_error(provider, error))?;
+                Ok(UpdateProviderSuccess::Complete { rows: count, proof_ids: vec![] })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn b26_kr_minute_carry_resumes_after_the_daily_family() {
+        let root_dir = temp_data_root("b26-kr-carry-after-daily");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        write_master(&root, &["005930"]);
+        use_real_writer_ledger(&root);
+        // Real writer history opens the listing ledger the campaign needs.
+        let seed_day = NaiveDate::from_ymd_opt(2026, 8, 3).unwrap();
+        merge_write(&root, "krx", "D", "005930", &[Candle::new(
+            seed_day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(), 1., 2., 0.9, 1.5, 1.,
+        )]).await.unwrap();
+        merge_write(&root, "krx", "1m", "005930", &[Candle::new(
+            seed_day.and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp() - 9 * 3600, 1., 2., 0.9, 1.5, 1.,
+        )]).await.unwrap();
+        // A previous campaign retired this minute coordinate while collection was OFF.
+        let previous_task = task("krx:005930:1m");
+        let mut previous = UpdateProgress {
+            campaign_id: "retired-campaign".into(),
+            target_date: "2026-09-03".into(),
+            periods: vec!["D".into(), "1m".into()],
+            venues: vec!["krx".into()],
+            stopped_because: "settled_with_gaps".into(),
+            ..Default::default()
+        };
+        previous.coordinates.insert(
+            coordinate_id(&previous, &previous_task),
+            UpdateCoordinateState {
+                campaign_id: previous.campaign_id.clone(),
+                asset: "equity".into(),
+                market: "kr".into(),
+                venue: "krx".into(),
+                symbol: "005930".into(),
+                timeframe: "1m".into(),
+                bucket_id: previous.target_date.clone(),
+                execution_state: UpdateExecutionState::Settled,
+                minute_policy_execution: Some(UpdateExecutionState::Settled),
+                kis_pages: Some(kis_pages::Journal::new("1m", "20260903", "20260903").unwrap()),
+                ..Default::default()
+            },
+        );
+        save_update_progress(&root, &previous).unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut executor = RecordingExecutor { root: &root, calls: calls.clone() };
+        run_update_with_executor(
+            &root,
+            vec!["krx".into()],
+            vec!["D".into(), "1m".into()],
+            0,
+            fixture_now(),
+            fixture_timing(),
+            &mut executor,
+        )
+        .await
+        .unwrap();
+
+        let observed = calls.lock().unwrap().clone();
+        assert_eq!(observed[0].0, "krx:005930:D", "daily family must be sent before the minute lane");
+        let carry = observed.iter().position(|(key, target)| {
+            key == "krx:005930:1m" && target == "2026-09-03"
+        }).expect("retired minute resumes at its original date");
+        assert!(carry > 0, "retired minute must not run before the daily family: {observed:?}");
+        assert_eq!(
+            std::fs::read_dir(store_dir(&root).join("minute-carry")).unwrap().count(),
+            0,
+            "completed carry file is removed"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_minute_backfill_page_cap_clears_the_spent_checkpoint() {
+        use serde_json::json;
+        let root_dir = temp_data_root("b26-minute-backfill-cap");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        write_master(&root, &["005930"]);
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
+        let seen = Arc::new(Mutex::new(0usize));
+        let captured = seen.clone();
+        let app = axum::Router::new().route(
+            "/internal/candle-ingestion/domestic-equity/005930",
+            axum::routing::get(move || {
+                let captured = captured.clone();
+                async move {
+                    *captured.lock().unwrap() += 1;
+                    (axum::http::StatusCode::BAD_GATEWAY,
+                     axum::Json(json!({"error": "fixture failure"})))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = fixture_engine_with_gateway(&root, None, &url);
+        let update_task = task("krx:005930:1m");
+        let today = crate::util::today_kst_date().to_string();
+        let mut checkpoint = UpdateProgress { target_date: today.clone(), ..Default::default() };
+        let mut journal = kis_pages::Journal::new("1m", FLOOR_DATE, &today.replace('-', "")).unwrap();
+        journal.calls = kis_pages::COORDINATE_CAP;
+        checkpoint.coordinates.insert(
+            coordinate_id(&checkpoint, &update_task),
+            UpdateCoordinateState {
+                venue: "krx".into(),
+                symbol: "005930".into(),
+                timeframe: "1m".into(),
+                bucket_id: today.clone(),
+                kis_pages: Some(journal),
+                ..Default::default()
+            },
+        );
+        let path = store_dir(&root).join("minute-backfill")
+            .join(format!("{}.json", hex::encode(Sha256::digest(update_task.key.as_bytes()))));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+
+        let error = backfill_symbol_period(&state, "krx", "005930", "1m").await.unwrap_err();
+        assert!(error.to_string().contains("cap_reached"), "{error:#}");
+        assert!(!path.exists(), "a spent 512-page checkpoint must not pin the coordinate");
+        assert_eq!(*seen.lock().unwrap(), 0, "the cap is decided before any send");
+
+        let _ = backfill_symbol_period(&state, "krx", "005930", "1m").await.unwrap_err();
+        assert_eq!(*seen.lock().unwrap(), 1, "the next backfill opens a fresh journal and sends");
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -8014,12 +8508,15 @@ mod tests {
         completed.insert("krx:000660:D".into());
         completed.insert("krx:000660:W".into());
         completed.insert("unified:000660:1m".into());
-        assert_eq!(scoped_done_count(&completed, &venues, &periods), 2);
+        let legs: HashSet<String> = venues.iter()
+            .flat_map(|venue| periods.iter().map(move |period| format!("{venue}:000660:{period}")))
+            .collect();
+        assert_eq!(scoped_done_count(&completed, &legs), 2);
         // 형식이 깨진 키는 범위 밖이다.
         completed.insert("garbage-key".into());
-        assert_eq!(scoped_done_count(&completed, &venues, &periods), 2);
+        assert_eq!(scoped_done_count(&completed, &legs), 2);
         let total = 4_368 * periods.len() * venues.len();
-        assert!(scoped_done_count(&completed, &venues, &periods) <= total);
+        assert!(scoped_done_count(&completed, &legs) <= total);
     }
 
     /* ── A1: NXT 로스터 게이트 ─────────────────────────────────────────── */
@@ -8503,6 +9000,33 @@ mod tests {
     }
 
     #[test]
+    fn b26_domestic_minutes_use_venue_policy_and_read_unified_store() {
+        let dir = crate::test_temp::TestTempDir::new("b26-kr-minute");
+        let root = dir.as_str();
+        use crate::collection_targets::{self as targets, Market};
+        targets::test_admit(root, &["005930"], &[]);
+        assert_eq!(minute_periods(), ["1m"]);
+        assert!(kr_minute_leg_admitted(root, "krx", "005930", "1m"));
+        assert!(kr_minute_leg_admitted(root, "nxt", "005930", "1m"));
+        assert!(!kr_minute_leg_admitted(root, "unified", "005930", "1m"));
+        assert!(!kr_minute_leg_admitted(root, "krx", "005930", "15m"));
+        let bar = Candle::new(1_788_747_660, 1., 2., 1., 2., 3.);
+        assert!(read_for_timeframe(root, "unified", "005930", "1m").is_empty());
+        // The unified read path can see an existing legacy file, even though
+        // the direct KIS writer has no unified minute coordinate.
+        let csv = csv_path(root, "unified", "1m", "005930");
+        std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
+        std::fs::write(csv, crate::candle_csv::Row::legacy(bar).encode()).unwrap();
+        assert_eq!(read_for_timeframe(root, "unified", "005930", "1m")[0].close, 2.);
+        let path = targets::path(root, Market::Kr);
+        let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        policy["minute_collection_default"] = serde_json::json!(false);
+        std::fs::write(&path, serde_json::to_vec(&policy).unwrap()).unwrap();
+        assert!(!kr_minute_leg_admitted(root, "krx", "005930", "1m"));
+        assert!(kr_minute_leg_admitted(root, "krx", "005930", "D"));
+    }
+
+    #[test]
     fn minute_ncnt_distinguishes_minutes_from_daily() {
         assert_eq!(minute_ncnt("15m"), Some(15));
         assert_eq!(minute_ncnt("1m"), Some(1));
@@ -8514,15 +9038,102 @@ mod tests {
         assert_eq!(minute_ncnt("m"), None);
     }
 
+    #[tokio::test]
+    async fn b26_kr_off_stops_page_reservations_and_resumes_old_venue_date_after_replacement() {
+        use crate::collection_targets::{self as targets, Market};
+        use serde_json::{json, Value};
+
+        let root_dir = crate::test_temp::TestTempDir::new("b26-kr-minute-carry");
+        let root = root_dir.to_path_buf();
+        let data_root = root_dir.as_str();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::provider_bad_rows::tests::initialize(data_root);
+        targets::test_admit(&root, &["005930"], &[]);
+        let policy = targets::path(data_root, Market::Kr);
+        let on: Value = serde_json::from_slice(&std::fs::read(&policy).unwrap()).unwrap();
+        let mut off = on.clone();
+        off["minute_collection_default"] = json!(false);
+        let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen = calls.clone();
+        let mock_policy = policy.clone();
+        let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/005930",
+            axum::routing::get(move |axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
+                let mut sent = seen.lock().unwrap();
+                sent.push((query["to"].clone(), query["time"].clone()));
+                let rows: Vec<_> = if sent.len() == 1 {
+                    crate::backfill_util::write_atomic(&mock_policy, &off.to_string()).unwrap();
+                    (601..=720).collect()
+                } else {
+                    (540..=600).collect()
+                };
+                let rows: Vec<_> = rows.into_iter().rev().map(|minute| json!({
+                    "stck_bsop_date":"20260930","stck_cntg_hour":format!("{:02}{:02}00", minute / 60, minute % 60),
+                    "stck_oprc":"100","stck_hgpr":"110","stck_lwpr":"90","stck_prpr":"105","cntg_vol":"10"
+                })).collect();
+                let raw = json!({"rt_cd":"0","output2":rows}).to_string();
+                async move { axum::Json(json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes())})) }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(), ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(data_root).unwrap()),
+            data_root: data_root.into(), gateway_internal_url: url,
+            backtest_jobs: crate::backtester::JobStore::new(),
+        };
+        let task = UpdateTask { venue: "krx".into(), code: "005930".into(), period: "1m".into(),
+            key: "krx:005930:1m".into(), catch_up: None };
+        let mut d1 = UpdateProgress { campaign_id: "fixture-D1".into(), target_date: "2026-09-30".into(),
+            ..Default::default() };
+        let id = coordinate_id(&d1, &task);
+        d1.coordinates.insert(id.clone(), UpdateCoordinateState {
+            campaign_id: d1.campaign_id.clone(), asset: "equity".into(), market: "kr".into(),
+            venue: task.venue.clone(), symbol: task.code.clone(), timeframe: task.period.clone(),
+            bucket_id: d1.target_date.clone(),
+            kis_pages: Some(kis_pages::Journal::new("1m", "20260930", "20260930").unwrap()),
+            ..Default::default()
+        });
+        let mut executor = ProductionUpdateExecutor { state: &state, allow_rebase: true, max_physical_attempts: None };
+        let timing = UpdateTiming::production(&["krx".into()], 0);
+        assert!(matches!(run_one_update_task(data_root, &mut d1, &task, &mut executor,
+            &timing, std::time::Instant::now()).await.unwrap(), TaskDisposition::Settled));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(d1.coordinates[&id].minute_policy_execution.is_some());
+        assert_eq!(d1.coordinates[&id].kis_physical_calls, 1);
+        let path = csv_path(data_root, "krx", "1m", "005930");
+        assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 120);
+
+        preserve_retired_kr_minutes(data_root, &parallel_update::load(data_root).unwrap()).unwrap();
+        let d2 = UpdateProgress {
+            campaign_id: "fixture-D2".into(), target_date: "2026-10-01".into(), venues: vec!["nxt".into()],
+            ..Default::default()
+        };
+        save_update_progress(data_root, &d2).unwrap();
+        let active_before = std::fs::read(update_progress_path(data_root)).unwrap();
+        crate::backfill_util::write_atomic(&policy, &on.to_string()).unwrap();
+        let mut active = UpdateProgress::default();
+        resume_retired_kr_minutes(data_root, &mut executor, &timing, std::time::Instant::now(), &mut active).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), [("20260930".into(), "235900".into()),
+            ("20260930".into(), "100000".into())]);
+        assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 181);
+        assert_eq!(std::fs::read(update_progress_path(data_root)).unwrap(), active_before);
+        assert_eq!(std::fs::read_dir(store_dir(data_root).join("minute-carry")).unwrap().count(), 0);
+        server.abort();
+        let _ = server.await;
+    }
+
     #[test]
     fn parse_periods_arg_handles_daily_and_minute() {
         assert_eq!(parse_periods_arg(Some("D,15m")), vec!["D", "15m"]);
         assert_eq!(parse_periods_arg(Some("15m,5m")), vec!["15m", "5m"]);
         // Unknown tokens dropped; daily uppercased.
         assert_eq!(parse_periods_arg(Some("d,foo,w")), vec!["D", "W"]);
-        // Default includes daily D/W/M/Y + configured minute (default 15m).
+        // Default includes daily D/W/M/Y + configured minute (default 1m).
         let def = parse_periods_arg(None);
-        assert!(def.contains(&"D".to_string()) && def.contains(&"15m".to_string()));
+        assert!(def.contains(&"D".to_string()) && def.contains(&"1m".to_string()));
     }
 
     /// KST calendar date of a bar ts, mirroring newest_stored_bar_date's decode.

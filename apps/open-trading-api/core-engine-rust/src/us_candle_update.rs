@@ -34,6 +34,23 @@ use std::{
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct MinuteResume {
+    pub cursor: (String, String),
+    pub observed_target: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("minute_walk_deferred")]
+pub(super) struct MinuteWalkDeferred {
+    pub resume: MinuteResume,
+    pub policy_retired: bool,
+}
+
+tokio::task_local! {
+    pub(super) static MINUTE_WALK: (Option<MinuteResume>, Option<Instant>);
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Isolation {
     pub leg: UpdateLeg,
     pub state: UpdateCoordinateState,
@@ -53,6 +70,11 @@ pub(super) struct Isolation {
     pub busy_provider_error: Option<String>,
     #[serde(default)]
     pub busy_provider_retry_at: Option<String>,
+    /// Execution state to restore once the operator re-enables this minute leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_retired_execution: Option<Execution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minute_resume: Option<MinuteResume>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -283,6 +305,8 @@ impl Executor for Production<'_> {
     }
 }
 
+/// "regular" is the legacy checkpoint namespace, including for all-session
+/// direct minute bars. Old and new manifests must resolve the same coordinate.
 pub(super) fn key(leg: &UpdateLeg) -> String {
     format!(
         "us:regular:{}:{}:{}",
@@ -409,6 +433,8 @@ pub(super) fn fresh(st: &UsUpdateState, leg: &UpdateLeg) -> Isolation {
         busy_retry_count: 0,
         busy_provider_error: None,
         busy_provider_retry_at: None,
+        policy_retired_execution: None,
+        minute_resume: None,
         state: UpdateCoordinateState {
             campaign_id: st.campaign_id.clone(),
             asset: "equity".into(),
@@ -558,6 +584,26 @@ fn mark_missing_terminal(item: &mut Isolation) {
     item.state.next_retry_at = Some((Utc::now() + Duration::days(7)).to_rfc3339());
 }
 
+fn minute_refused(root: &str, leg: &UpdateLeg) -> bool {
+    crate::candle_store::minute_ncnt(&leg.period).is_some()
+        && !minute_leg_admitted(root, &leg.symbol.symbol, &leg.period)
+}
+
+fn retire_minute(item: &mut Isolation) {
+    item.policy_retired_execution.get_or_insert(item.state.execution_state);
+    item.state.execution_state = Execution::Settled;
+}
+
+fn persist_retired_minute(
+    root: &str, st: &mut UsUpdateState, mut item: Isolation, budget: &RunBudget,
+) -> Result<Disposition> {
+    retire_minute(&mut item);
+    st.inflight = None;
+    st.isolated.insert(key(&item.leg), item);
+    persist(root, st, budget)?;
+    Ok(Disposition::Settled(false))
+}
+
 pub(super) async fn one_with_cycle_reset<E: Executor>(
     root: &str,
     st: &mut UsUpdateState,
@@ -574,7 +620,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
     if shutdown_gate::is_shutting_down(root) {
         return Ok(Disposition::Deferred);
     }
-    if !manual && shutdown_gate::paused(root) {
+    if (!manual || crate::candle_store::minute_ncnt(&leg.period).is_some()) && shutdown_gate::paused(root) {
         st.stopped_because = "collectors_paused".into();
         persist(root, st, budget)?;
         return Ok(Disposition::Deferred);
@@ -616,6 +662,9 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         .filter(|i| key(&i.leg) == id)
         .or_else(|| st.isolated.get(&id).cloned())
         .unwrap_or_else(|| fresh(st, leg));
+    if let Some(execution) = item.policy_retired_execution.take() {
+        item.state.execution_state = execution;
+    }
     let resuming_busy = item.state.last_error_class == "generation_busy";
     if resuming_busy {
         item.state.last_error_class = item.busy_provider_error.take().unwrap_or_default();
@@ -711,6 +760,9 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
     if item.state.coverage_state.is_complete() {
         return Ok(Disposition::Settled(true));
     }
+    if minute_refused(root, leg) {
+        return persist_retired_minute(root, st, item, budget);
+    }
     // PLAN-v0.3 §3.3 레그 직전 판정: 수집 대상에서 빠졌거나 휴지통이면 공급자를 부르지
     // 않고 `target_removed` 로 정산한다(분모에 남고 동결 계획·해시는 그대로).
     if let Some(proof) = item.state.manual_retry_id.is_none().then(|| super::us_leg_removed(root, &leg.symbol.symbol)).flatten() {
@@ -783,7 +835,8 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
 
     loop {
         let shutting_down = shutdown_gate::is_shutting_down(root);
-        let paused = item.state.manual_retry_id.is_none() && shutdown_gate::paused(root);
+        let paused = (item.state.manual_retry_id.is_none()
+            || crate::candle_store::minute_ncnt(&leg.period).is_some()) && shutdown_gate::paused(root);
         if shutting_down || paused {
             st.inflight = Some(item);
             if !shutting_down {
@@ -791,6 +844,9 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             }
             persist(root, st, budget)?;
             return Ok(Disposition::Deferred);
+        }
+        if minute_refused(root, leg) {
+            return persist_retired_minute(root, st, item, budget);
         }
         let wait = item
             .state
@@ -894,19 +950,22 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         persist(root, st, budget)?; // inability to preserve intent means no provider call
         update_metrics::execution(false);
         let execution_timer = update_metrics::timer(update_metrics::Phase::Executor);
-        let result = collection_gate::with_deadline(
-            policy.deadline,
-            crate::candle_wal::collection_scope(
-                item.state.commit_intent.clone().unwrap_or_default(),
-                executor.execute(
-                    leg,
-                    Provider::Ls,
-                    budget,
-                    if one_ls_attempt_only {
-                        Some(physical_cap.unwrap_or(1).min(1))
-                    } else {
-                        physical_cap
-                    },
+        let result = MINUTE_WALK.scope(
+            (before_send.minute_resume.clone(), policy.deadline),
+            collection_gate::with_deadline(
+                policy.deadline,
+                crate::candle_wal::collection_scope(
+                    item.state.commit_intent.clone().unwrap_or_default(),
+                    executor.execute(
+                        leg,
+                        Provider::Ls,
+                        budget,
+                        if one_ls_attempt_only {
+                            Some(physical_cap.unwrap_or(1).min(1))
+                        } else {
+                            physical_cap
+                        },
+                    ),
                 ),
             ),
         )
@@ -928,6 +987,23 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             }
             persist(root, st, budget)?;
             return Ok(Disposition::Deferred);
+        }
+        if let Some(deferred) = result.as_ref().err().and_then(|error| error.downcast_ref::<MinuteWalkDeferred>()) {
+            let mut continuation = before_send.clone();
+            continuation.state.manual_retry_total_remaining = item.state.manual_retry_total_remaining;
+            continuation.state.manual_retry_ls_remaining = item.state.manual_retry_ls_remaining;
+            continuation.minute_resume = Some(deferred.resume.clone());
+            if deferred.policy_retired {
+                return persist_retired_minute(root, st, continuation, budget);
+            }
+            // A bounded slice traversed part of the same provider walk.
+            // Its call budget was charged; it did not consume a failure retry.
+            st.inflight = Some(continuation);
+            persist(root, st, budget)?;
+            return Ok(Disposition::Deferred);
+        }
+        if result.as_ref().err().is_some_and(|error| error.is::<MinuteCollectionUnavailable>()) {
+            return persist_retired_minute(root, st, before_send, budget);
         }
         st.inflight = None;
         if let Some(target) = executor
@@ -1423,7 +1499,11 @@ async fn run_inner<E: Executor>(
     let mut retries = Vec::new();
     let mut supply_state_changed = false;
     for (id, item) in &mut st.isolated {
-        let resumable = item.state.last_error_class == "generation_busy"
+        let policy_resumed = item.policy_retired_execution.is_some() && !minute_refused(root, &item.leg);
+        if item.policy_retired_execution.is_some() && !policy_resumed {
+            continue;
+        }
+        let resumable = policy_resumed || item.state.last_error_class == "generation_busy"
             || item.state.execution_state != Execution::Settled;
         if (matches!(item.leg.period.as_str(), "W" | "M" | "Y") && !resumable)
             || (current.contains(id) && (!resumable || !visited.contains(id)))
@@ -1444,11 +1524,11 @@ async fn run_inner<E: Executor>(
         };
         // A Busy record without a timer and a resumed provider intent are due
         // once. WAL reconciliation inside one() always precedes a new send.
-        let resume_due = resumable && item.state.next_retry_at.is_none();
+        let resume_due = policy_resumed || (resumable && item.state.next_retry_at.is_none());
         if !timer_due && !recovery && !resume_due {
             continue;
         }
-        if item.state.execution_state == Execution::Settled && item.state.manual_retry_id.is_none()
+        if !policy_resumed && item.state.execution_state == Execution::Settled && item.state.manual_retry_id.is_none()
         {
             if let Some(plan) = supply_retry_plan(root, &item.leg, &item.supply_windows)? {
                 if plan.missing_in_policy > 0
@@ -1475,9 +1555,106 @@ async fn run_inner<E: Executor>(
         persist(root, st, budget)?;
     }
     retries.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+    if !recheck_paused && executor.fork().is_some() {
+        let mut changed = false;
+        for original in legs.iter().skip(st.next_leg) {
+            let leg = normalized_legacy_leg(st, original);
+            let id = key(&leg);
+            if !minute_refused(root, &leg)
+                || (st.journal.campaign == st.campaign_id && st.journal.settled.contains_key(&id))
+            {
+                continue;
+            }
+            let mut item = st.isolated.get(&id).cloned().unwrap_or_else(|| fresh(st, &leg));
+            if item.state.commit_intent.is_some() || item.state.coverage_state.is_complete() {
+                continue; // reconcile existing receipts before retiring a send
+            }
+            if st.journal.campaign != st.campaign_id {
+                st.journal = parallel_update::Journal {
+                    campaign: st.campaign_id.clone(),
+                    ..Default::default()
+                };
+                st.isolated.retain(|_, item| item.state.was_isolated || !item.state.coverage_state.is_complete());
+            }
+            retire_minute(&mut item);
+            st.isolated.insert(id.clone(), item);
+            st.journal.settled.insert(id, false);
+            changed = true;
+        }
+        if changed {
+            parallel_update::project(st, legs);
+            persist(root, st, budget)?;
+        }
+    }
     let parallel = !recheck_paused && executor.fork().is_some() && st.stopped_because.is_empty();
+    // Serial executors keep a bounded pre-slot: with several slots the carried
+    // backlog gets about half of them every run, and a single slot alternates the
+    // two lanes across runs. Production/parallel executors instead hand the
+    // carried coordinates to the parallel scheduler below, so both lanes share
+    // the same worker pool and a large backlog cannot run ahead of current work.
+    if !parallel && !recheck_paused && st.stopped_because.is_empty() && !budget.exhausted()
+        && policy.permits(StdDuration::ZERO)
+        && legs.get(st.next_leg).is_some_and(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
+    {
+        let mut carry_indices: Vec<usize> = retries.iter().enumerate()
+            .filter(|(_, (_, _, id, leg))| {
+                !current.contains(id) && crate::candle_store::minute_ncnt(&leg.period).is_some()
+                    && !minute_refused(root, leg)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        carry_indices.sort_by_key(|index| minute_order_key(&retries[*index].3));
+        let next = carry_indices.partition_point(|index| {
+            minute_order_key(&retries[*index].3) <= st.minute_rotation_cursor
+        });
+        carry_indices.rotate_left(next);
+        let slots = if budget.limited {
+            budget.remaining.max(0) as usize
+        } else {
+            carry_indices.len()
+        };
+        let take = if slots <= 1 {
+            let take = usize::from(st.carry_minute_first);
+            st.carry_minute_first = !st.carry_minute_first;
+            take
+        } else {
+            (slots / 2).max(1)
+        }.min(carry_indices.len());
+        if take > 0 {
+            let chosen: Vec<(String, UpdateLeg)> = carry_indices.into_iter().take(take)
+                .map(|index| (retries[index].2.clone(), retries[index].3.clone()))
+                .collect();
+            for (_, leg) in &chosen {
+                if shutdown_gate::is_shutting_down(root) || budget.exhausted()
+                    || !policy.permits(StdDuration::ZERO)
+                {
+                    break;
+                }
+                if let Some(item) = st.inflight.take() {
+                    st.isolated.insert(key(&item.leg), item);
+                }
+                let _coordinate = collection_gate::coordinate(root, leg).lock_owned().await;
+                one(root, st, leg, executor, budget, policy).await?;
+                if let Some(item) = st.inflight.take() {
+                    st.isolated.insert(key(&item.leg), item);
+                }
+                st.minute_rotation_cursor = minute_order_key(leg);
+            }
+            let chosen_ids: HashSet<_> = chosen.into_iter().map(|(id, _)| id).collect();
+            retries.retain(|(_, _, id, _)| !chosen_ids.contains(id));
+            persist(root, st, budget)?;
+        }
+    }
     if parallel {
-        parallel_update::run(root, st, legs, executor, budget, policy).await?;
+        let carry: Vec<(String, UpdateLeg)> = retries.iter()
+            .filter(|(_, _, id, leg)| {
+                !current.contains(id)
+                    && crate::candle_store::minute_ncnt(&leg.period).is_some()
+                    && !minute_refused(root, leg)
+            })
+            .map(|(_, _, id, leg)| (id.clone(), leg.clone()))
+            .collect();
+        parallel_update::run(root, st, legs, &carry, executor, budget, policy).await?;
     }
     while !parallel
         && !recheck_paused
@@ -1499,36 +1676,43 @@ async fn run_inner<E: Executor>(
             _ => break,
         }
     }
-    // Historical isolation must not delay the current frozen campaign.
-    // Keep its bounded serial policy, using only the remaining run window.
-    for (_, _, _, leg) in retries.into_iter().take(UPDATE_COLD_RETRY_MAX).take(
-        if recheck_paused || !st.stopped_because.is_empty() || st.next_leg < legs.len() {
-            0
-        } else {
-            usize::MAX
-        },
-    ) {
-        if shutdown_gate::is_shutting_down(root) || budget.exhausted() || !policy.permits(StdDuration::ZERO) {
-            break;
-        }
-        let complete =
-            one(root, st, &leg, executor, budget, policy).await? == Disposition::Settled(true);
-        let id = key(&leg);
-        if complete && current.contains(&id) {
-            if !st.journal.settled.get(&id).copied().unwrap_or(false) {
-                st.done += 1;
+    // Use any remaining window for bounded serial retries. Parallel runs already
+    // scheduled the carried coordinates through the shared worker pool.
+    {
+        for (_, _, _, leg) in retries.into_iter()
+            .filter(|(_, _, id, leg)| {
+                !parallel || current.contains(id)
+                    || crate::candle_store::minute_ncnt(&leg.period).is_none()
+            })
+            .take(UPDATE_COLD_RETRY_MAX).take(
+            if recheck_paused || !st.stopped_because.is_empty() || st.next_leg < legs.len() {
+                0
+            } else {
+                usize::MAX
+            },
+        ) {
+            if shutdown_gate::is_shutting_down(root) || budget.exhausted() || !policy.permits(StdDuration::ZERO) {
+                break;
             }
-            if st.journal.campaign == st.campaign_id {
-                st.journal.settled.insert(id, true);
+            let complete =
+                one(root, st, &leg, executor, budget, policy).await? == Disposition::Settled(true);
+            let id = key(&leg);
+            if complete && current.contains(&id) {
+                if !st.journal.settled.get(&id).copied().unwrap_or(false) {
+                    st.done += 1;
+                }
+                if st.journal.campaign == st.campaign_id {
+                    st.journal.settled.insert(id, true);
+                }
+                persist(root, st, budget)?;
             }
-            persist(root, st, budget)?;
-        }
-        if !complete
-            && (budget.exhausted()
-                || !policy.permits(StdDuration::ZERO)
-                || st.stopped_because == "provider_breaker")
-        {
-            break;
+            if !complete
+                && (budget.exhausted()
+                    || !policy.permits(StdDuration::ZERO)
+                    || st.stopped_because == "provider_breaker")
+            {
+                break;
+            }
         }
     }
     if shutdown_gate::is_shutting_down(root) {
@@ -1546,6 +1730,11 @@ async fn run_inner<E: Executor>(
         || st.inflight.as_ref().is_some_and(|item| {
             current.contains(&key(&item.leg)) && !item.state.coverage_state.is_complete()
         });
+    if let Some(leg) = legs.iter().take(st.next_leg).rev()
+        .find(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
+    {
+        st.minute_cursor = minute_order_key(leg);
+    }
     st.current.clear();
     persist(root, st, budget)?;
     st.coverage_complete = !legs.is_empty()
@@ -1769,6 +1958,7 @@ mod tests {
         st
     }
     async fn seed_supply_day(root: &str, extra_missing: Option<i64>) {
+        crate::collection_targets::test_admit(root, &[], &["NFLX"]);
         let date = chrono::NaiveDate::from_ymd_opt(2026, 8, 6).unwrap();
         let start = crate::us_session::local_naive_to_epoch(
             date.pred_opt().unwrap().and_hms_opt(20, 0, 0).unwrap(),
@@ -1790,6 +1980,21 @@ mod tests {
             .await
             .unwrap();
     }
+    #[tokio::test]
+    async fn b26_one_minute_supply_evidence_does_not_classify_direct_n_minute_legs() {
+        let root_dir = root("b26-supply-unknown");
+        let root = root_dir.as_str().to_owned();
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        seed_supply_day(&root, None).await;
+        let mut leg = supply_leg();
+        assert!(supply_retry_plan(&root, &leg, &[]).unwrap().is_some());
+        for period in ["3m", "5m"] {
+            leg.period = period.into();
+            assert!(supply_retry_plan(&root, &leg, &[]).unwrap().is_none());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn w1_supply_settlement_clears_prior_generation_busy_count() {
         let root_dir = root("w1-busy-then-supply");
@@ -1897,10 +2102,8 @@ mod tests {
         assert_eq!(item.supply_windows[0].missing_slots, 119);
         assert_eq!(leg.target_date, "2026-08-06");
         assert_eq!(leg.bucket_id, "2026-08-06");
-        assert_eq!(
-            super::incremental_minute_bounds("20260807", &leg.target_date),
-            ("20260801".into(), "20260806".into())
-        );
+        let (sdate, edate, _) = super::incremental_minute_bounds(&leg.target_date).unwrap();
+        assert_eq!((sdate.as_str(), edate.as_str()), ("20260805", "20260806"));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
@@ -2066,6 +2269,7 @@ mod tests {
             old[0].policy_revision = "retired-policy-revision".into();
             let mut leg = supply_leg();
             leg.symbol.symbol = "AAPL".into();
+            crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
             assert!(supply_retry_plan(&root, &leg, &old).unwrap().is_none());
             let mut st = isolated_supply_state(&leg);
             let item = st.isolated.get_mut(&key(&leg)).unwrap();
@@ -2374,6 +2578,190 @@ mod tests {
         assert_eq!(item.state.last_error_class, "provider_empty");
         assert!(item.state.last_error.contains("ls_no_data_without_proof"));
         assert!(item.state.resolved_at.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_daily_rotation_gives_current_and_carried_minutes_a_send_under_saturation() {
+        let root_dir = root("b26-carry-fair");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00", "C01", "C02"]);
+        let minute = |symbol, date: &str| {
+            let mut item = leg(symbol);
+            item.period = "5m".into();
+            item.target_date = date.into();
+            item.bucket_id = date.into();
+            item
+        };
+        let mut checkpoint = state();
+        let old = minute(0, "2026-09-03");
+        checkpoint.isolated.insert(key(&old), fresh(&checkpoint, &old));
+        let mut executor = Fixture::default();
+        for (day, first) in [("2026-09-04", "C01"), ("2026-09-05", "C00")] {
+            checkpoint.target_date = day.into();
+            checkpoint.next_leg = 0;
+            checkpoint.done = 0;
+            checkpoint.campaign_id = format!("fixture-{day}");
+            let today = [minute(1, day), minute(2, day)];
+            run(&root, &mut checkpoint, &today, &mut executor, &mut RunBudget::new(1), &policy())
+                .await.unwrap();
+            assert_eq!(executor.calls.last().unwrap().0, first);
+            checkpoint = checked_update_state(&root, false).unwrap();
+        }
+        assert_eq!(executor.called_buckets, ["2026-09-04", "2026-09-03"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[derive(Clone)]
+    struct ParallelFixture {
+        calls: Arc<Mutex<Vec<String>>>,
+        delay_ms: u64,
+    }
+    impl Executor for ParallelFixture {
+        fn fork(&self) -> Option<Self> {
+            Some(self.clone())
+        }
+        fn healthy_keys(&self, _period: &str) -> Pin<Box<dyn Future<Output = usize> + Send + '_>> {
+            Box::pin(async { 4 })
+        }
+        fn execute<'a>(
+            &'a mut self,
+            leg: &'a UpdateLeg,
+            _provider: Provider,
+            budget: &'a mut RunBudget,
+            _max_physical_attempts: Option<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<UpdatePeriodOutcome>> + Send + 'a>> {
+            self.calls.lock().unwrap().push(leg.symbol.symbol.clone());
+            budget.spend_calls(1);
+            let delay = self.delay_ms;
+            Box::pin(async move {
+                if delay > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                Ok(UpdatePeriodOutcome {
+                    stored_rows: 1,
+                    proof_ids: vec!["fixture-committed-target".into()],
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn b26_unlimited_parallel_run_sends_current_before_carry_and_resumes_after_cursor() {
+        let root_dir = root("b26-unlimited-parallel-carry");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let codes = ["C00", "C01", "C02", "C03", "C04", "C05", "C06", "C07", "C08", "C09"];
+        crate::collection_targets::test_admit(&root, &[], &codes);
+        let minute = |symbol: usize, date: &str| {
+            let mut item = leg(symbol);
+            item.period = "1m".into();
+            item.tier = UpdateTier::Hot;
+            item.target_date = date.into();
+            item.bucket_id = date.into();
+            item
+        };
+        let mut st = state();
+        for symbol in 2..10 {
+            let carry = minute(symbol, "2026-09-03");
+            st.isolated.insert(key(&carry), fresh(&st, &carry));
+        }
+        let current = vec![minute(0, "2026-09-04"), minute(1, "2026-09-04")];
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut first = ParallelFixture { calls: calls.clone(), delay_ms: 3_000 };
+        // Production default: no call guard, so `limited == false`. A short
+        // wall window ends the run after the first parallel wave without any
+        // paused/error path; the serial fixture never advances current work here.
+        let first_policy = Policy {
+            deadline: Some(Instant::now() + StdDuration::from_secs(2)),
+            delays: [StdDuration::ZERO; 2],
+        };
+        run(&root, &mut st, &current, &mut first, &mut RunBudget::new(0), &first_policy)
+            .await
+            .unwrap();
+        let run_one: Vec<String> = calls.lock().unwrap().clone();
+        assert!(run_one.iter().any(|symbol| symbol == "C00"));
+        assert!(run_one.iter().any(|symbol| symbol == "C01"),
+            "current minute work must be sent in the same unlimited parallel run: {run_one:?}");
+        let carry: Vec<String> = run_one.iter().filter(|s| s.starts_with("C0") && *s != "C00" && *s != "C01").cloned().collect();
+        assert!(!carry.is_empty(), "carry backlog shares the parallel lanes: {run_one:?}");
+        assert!(carry.len() < 8, "the window keeps some carry for the next run: {run_one:?}");
+        let cursor = current_update_state(&root).minute_rotation_cursor.clone();
+        assert!(!cursor.is_empty(), "rotation cursor is persisted after the run");
+
+        calls.lock().unwrap().clear();
+        let mut second = ParallelFixture { calls: calls.clone(), delay_ms: 0 };
+        run(&root, &mut st, &current, &mut second, &mut RunBudget::new(0), &policy())
+            .await
+            .unwrap();
+        let run_two: Vec<String> = calls.lock().unwrap().clone();
+        let mut all = run_one;
+        all.extend(run_two.clone());
+        for symbol in &codes[2..] {
+            assert!(all.iter().any(|seen| seen == symbol),
+                "persisted cursor must carry the backlog across runs: missing {symbol} in {all:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_minute_budget_rotates_current_and_carry_without_starvation() {
+        let root_dir = root("b26-minute-fair-rotation");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00", "C01", "C02", "C03"]);
+        let minute = |symbol: usize, date: &str| {
+            let mut item = leg(symbol);
+            item.period = "1m".into();
+            item.target_date = date.into();
+            item.bucket_id = date.into();
+            item
+        };
+        let mut st = state();
+        for symbol in [2, 3] {
+            let carry = minute(symbol, "2026-09-03");
+            let mut item = fresh(&st, &carry);
+            item.state.execution_state = Execution::Settled;
+            item.state.coverage_state = Coverage::MissingRetryable;
+            item.state.was_isolated = true;
+            item.state.last_error_class = "generation_busy".into();
+            item.state.next_retry_at = Some("2020-01-01T00:00:00Z".into());
+            st.isolated.insert(key(&carry), item);
+        }
+        let current = vec![minute(0, "2026-09-04"), minute(1, "2026-09-04")];
+        let mut executor = Fixture::default();
+        let mut sent = std::collections::BTreeSet::new();
+        let mut first_run = Vec::new();
+        for run_index in 0..4 {
+            let before = executor.calls.len();
+            run(&root, &mut st, &current, &mut executor, &mut RunBudget::new(2), &policy())
+                .await
+                .unwrap();
+            let calls: Vec<String> = executor.calls[before..]
+                .iter().map(|(symbol, _)| symbol.clone()).collect();
+            if run_index == 0 {
+                first_run = calls.clone();
+            }
+            sent.extend(calls);
+            if sent.len() == 4 {
+                break;
+            }
+        }
+        assert!(
+            first_run.iter().any(|symbol| symbol == "C02" || symbol == "C03"),
+            "carry backlog must share the multi-slot minute budget: {first_run:?}"
+        );
+        assert!(
+            first_run.iter().any(|symbol| symbol == "C00" || symbol == "C01"),
+            "current minute work must advance in the same run: {first_run:?}"
+        );
+        assert_eq!(
+            sent,
+            ["C00", "C01", "C02", "C03"].into_iter().map(String::from).collect(),
+            "the rotation must reach every current and carried coordinate"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3232,6 +3620,7 @@ mod tests {
     async fn failed_year_and_minute_isolation_sends_no_kis_and_never_completes() {
         let root_dir = root("unsupported");
         let root = root_dir.as_str().to_owned();
+        crate::collection_targets::test_admit(&root, &[], &["C03"]);
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let mut st = state();
         let mut executor = Fixture {

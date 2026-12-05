@@ -21,6 +21,9 @@ pub(super) struct Journal {
 }
 struct Worker {
     id: String,
+    /// Campaign members advance `done` and the contiguous journal. Carried
+    /// coordinates only update their isolated record.
+    counts: bool,
     shared: Arc<Mutex<UsUpdateState>>,
     previous: RefCell<(usize, i64, usize)>,
 }
@@ -48,6 +51,12 @@ struct Record {
     daily_retries: Vec<UsDailyRetry>,
     no_trade: Vec<String>,
     stopped: String,
+    /// Older records predate carried scheduling and always counted as campaign work.
+    #[serde(default = "counts_by_default")]
+    counts: bool,
+}
+fn counts_by_default() -> bool {
+    true
 }
 fn dir(root: &str, campaign: &str, periods: bool) -> PathBuf {
     store_dir(root)
@@ -61,11 +70,12 @@ impl Record {
         if !self.updated_at.is_empty() {
             st.updated_at = self.updated_at;
         }
-        if self.item.state.execution_state == crate::candle_store::UpdateExecutionState::Settled
-            || (self.item.state.last_error_class == "generation_busy"
-                && self.item.state.coverage_state
-                    == crate::candle_store::UpdateCoverageState::MissingRetryable
-                && self.item.state.next_retry_at.is_some())
+        if self.counts
+            && (self.item.state.execution_state == crate::candle_store::UpdateExecutionState::Settled
+                || (self.item.state.last_error_class == "generation_busy"
+                    && self.item.state.coverage_state
+                        == crate::candle_store::UpdateCoverageState::MissingRetryable
+                    && self.item.state.next_retry_at.is_some()))
         {
             st.journal.settled.insert(
                 self.id.clone(),
@@ -253,14 +263,15 @@ pub(super) fn save(root: &str, local: &UsUpdateState, budget: &RunBudget) -> Opt
                 .inflight
                 .as_ref()
                 .or_else(|| local.isolated.get(&worker.id))
-                .ok_or_else(|| anyhow!("worker coordinate missing"))?
+                .ok_or_else(|| anyhow!("worker coordinate missing: {}", worker.id))?
                 .clone();
             let mut previous = worker.previous.borrow_mut();
             let complete = item.state.execution_state
                 == crate::candle_store::UpdateExecutionState::Settled
                 && item.state.coverage_state.is_complete();
-            let newly_done =
-                complete && !st.journal.settled.get(&worker.id).copied().unwrap_or(false);
+            let newly_done = worker.counts
+                && complete
+                && !st.journal.settled.get(&worker.id).copied().unwrap_or(false);
             let record = Record {
                 revision: st.journal.revision + 1,
                 updated_at: Utc::now().to_rfc3339(),
@@ -277,6 +288,7 @@ pub(super) fn save(root: &str, local: &UsUpdateState, budget: &RunBudget) -> Opt
                 daily_retries: local.daily_retries.clone(),
                 no_trade: local.daily_no_trade_skips.clone(),
                 stopped: local.stopped_because.clone(),
+                counts: worker.counts,
             };
             let body = serde_json::to_string(&record)?;
             crate::backfill_util::write_atomic(
@@ -313,6 +325,7 @@ pub(super) async fn run<E: Executor>(
     root: &str,
     st: &mut UsUpdateState,
     legs: &[UpdateLeg],
+    carry: &[(String, UpdateLeg)],
     executor: &E,
     budget: &mut RunBudget,
     policy: &Policy,
@@ -401,8 +414,24 @@ pub(super) async fn run<E: Executor>(
     let mut workers = FuturesUnordered::new();
     let mut next = st.next_leg;
     let mut retry_wait = VecDeque::<usize>::new();
+    // Carried minutes share the same worker pool and admission as current work.
+    // Rotate the backlog after the persisted cursor, then interleave one carry
+    // coordinate with one current minute coordinate so neither lane starves.
+    let minute_stage = legs.iter()
+        .position(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
+        .unwrap_or(legs.len());
+    let mut carry_pending = {
+        let mut items = carry.to_vec();
+        items.sort_by_key(|(_, leg)| super::minute_order_key(leg));
+        let after = items.partition_point(|(_, leg)| {
+            super::minute_order_key(leg) <= st.minute_rotation_cursor
+        });
+        items.rotate_left(after);
+        VecDeque::from(items)
+    };
+    let mut prefer_carry = st.carry_minute_first;
     let mut ticket = None;
-    let mut daily_barrier_passed = false;
+    let mut daily_inflight = 0usize;
     let mut failure = None;
     let limited = budget.limited;
     let mut available = budget.remaining.max(0);
@@ -414,7 +443,7 @@ pub(super) async fn run<E: Executor>(
             || !policy.permits(std::time::Duration::ZERO);
         while !stopped
             && workers.len() < collection_gate::cap()
-            && (next < legs.len() || !retry_wait.is_empty())
+            && (next < legs.len() || !retry_wait.is_empty() || !carry_pending.is_empty())
         {
             if limited && available == 0 {
                 if workers.is_empty() {
@@ -422,14 +451,12 @@ pub(super) async fn run<E: Executor>(
                 }
                 break;
             }
-            // Due retries lead; fresh coordinates use slots during backoff.
-            // Pending D retries keep minute work behind the D barrier.
-            let at_daily_barrier =
-                next < legs.len() && legs[next].period != "D" && !daily_barrier_passed;
-            if at_daily_barrier && workers.is_empty() && retry_wait.is_empty() {
-                daily_barrier_passed = true;
-            }
-            let fresh = next < legs.len() && (!at_daily_barrier || daily_barrier_passed);
+            // D/W/M/Y barrier: fresh minute work waits for daily workers and for
+            // daily retries still in backoff. Due retries themselves may lead.
+            let at_daily_barrier = next >= minute_stage
+                && (daily_inflight > 0
+                    || retry_wait.iter().any(|index| *index < minute_stage));
+            // Due current retries lead; fresh coordinates use slots during backoff.
             let retry_position = {
                 let state = shared.lock().unwrap();
                 retry_wait.iter().position(|index| {
@@ -442,21 +469,55 @@ pub(super) async fn run<E: Executor>(
                         .is_none_or(|at| at <= incremental::retry_now())
                 })
             };
-            let fresh = fresh && retry_position.is_none();
-            let index = if let Some(position) = retry_position {
-                retry_wait[position]
-            } else if fresh {
-                next
-            } else {
+            let (leg, id, fresh_pick, retry_pick, is_carry) = if let Some(position) = retry_position {
+                let leg = incremental::normalized_legacy_leg(st, &legs[retry_wait[position]]);
+                let id = incremental::key(&leg);
+                (leg, id, false, Some(position), false)
+            } else if at_daily_barrier {
                 break;
-            };
-            let leg = incremental::normalized_legacy_leg(st, &legs[index]);
-            let id = incremental::key(&leg);
-            if shared.lock().unwrap().journal.settled.contains_key(&id) {
-                if fresh {
-                    next += 1;
+            } else if next < minute_stage {
+                let leg = incremental::normalized_legacy_leg(st, &legs[next]);
+                let id = incremental::key(&leg);
+                (leg, id, true, None, false)
+            } else {
+                while next < legs.len() {
+                    let leg = incremental::normalized_legacy_leg(st, &legs[next]);
+                    if shared.lock().unwrap().journal.settled
+                        .contains_key(&incremental::key(&leg))
+                    {
+                        next += 1;
+                    } else {
+                        break;
+                    }
+                }
+                while let Some((id, _)) = carry_pending.front() {
+                    let complete = shared.lock().unwrap().isolated.get(id)
+                        .is_none_or(|item| item.state.coverage_state.is_complete());
+                    if complete {
+                        carry_pending.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let current_available = next < legs.len();
+                let carry_available = !carry_pending.is_empty();
+                if !current_available && !carry_available {
+                    break;
+                }
+                if carry_available && (prefer_carry || !current_available) {
+                    let (id, leg) = carry_pending.pop_front().expect("carry candidate");
+                    (leg, id, false, None, true)
                 } else {
-                    retry_wait.remove(retry_position.unwrap());
+                    let leg = incremental::normalized_legacy_leg(st, &legs[next]);
+                    let id = incremental::key(&leg);
+                    (leg, id, true, None, false)
+                }
+            };
+            if shared.lock().unwrap().journal.settled.contains_key(&id) {
+                if let Some(position) = retry_pick {
+                    retry_wait.remove(position);
+                } else if fresh_pick {
+                    next += 1;
                 }
                 continue;
             }
@@ -484,8 +545,18 @@ pub(super) async fn run<E: Executor>(
             let mut worker_executor = executor
                 .fork()
                 .ok_or_else(|| anyhow!("parallel executor unavailable"))?;
+            let is_minute = crate::candle_store::minute_ncnt(&leg.period).is_some();
+            let order_key = is_minute.then(|| super::minute_order_key(&leg));
+            let schedule_index = if is_carry {
+                usize::MAX
+            } else if let Some(position) = retry_pick {
+                retry_wait[position]
+            } else {
+                next
+            };
             let worker = Worker {
                 id,
+                counts: !is_carry,
                 shared: shared.clone(),
                 previous: RefCell::new((0, 0, 0)),
             };
@@ -521,7 +592,7 @@ pub(super) async fn run<E: Executor>(
                 }))
                 .await;
                 (
-                    index,
+                    schedule_index,
                     result,
                     if limited {
                         local_budget.remaining.max(0)
@@ -531,20 +602,36 @@ pub(super) async fn run<E: Executor>(
                 )
             });
             update_metrics::inflight(workers.len());
-            if fresh {
+            if !is_carry && schedule_index < minute_stage {
+                daily_inflight += 1;
+            }
+            if let Some(order_key) = order_key {
+                prefer_carry = !is_carry;
+                let mut state = shared.lock().unwrap();
+                state.minute_rotation_cursor = order_key;
+                state.carry_minute_first = prefer_carry;
+            }
+            if let Some(position) = retry_pick {
+                retry_wait.remove(position);
+            } else if fresh_pick {
                 next += 1;
-            } else {
-                retry_wait.remove(retry_position.unwrap());
             }
         }
-        if workers.is_empty() && (stopped || (next == legs.len() && retry_wait.is_empty())) {
+        if workers.is_empty()
+            && (stopped || (next == legs.len() && retry_wait.is_empty() && carry_pending.is_empty()))
+        {
             break;
         }
         tokio::select! {
             result = workers.next(), if !workers.is_empty() => {
                 if let Some((index, result, unused)) = result {
                     available += unused;
-                    if matches!(result, Ok(incremental::Disposition::RetryWait)) {
+                    if index < minute_stage {
+                        daily_inflight = daily_inflight.saturating_sub(1);
+                    }
+                    if index < legs.len()
+                        && matches!(result, Ok(incremental::Disposition::RetryWait))
+                    {
                         retry_wait.push_back(index);
                     }
                     if let Err(e) = result {

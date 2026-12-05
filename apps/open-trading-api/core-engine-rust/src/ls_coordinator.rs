@@ -283,6 +283,34 @@ impl Client {
         Some(healthy.min(unique).min(64) as usize)
     }
 
+    /// Last observed health without awaiting a refresh. The 30-second update
+    /// tick uses this to avoid launching a retry whose pool is known closed.
+    pub(crate) fn cached_collection_key_health(&self, tr: &str) -> Option<usize> {
+        let cache = self.collection_health.try_lock().ok()?;
+        let (at, value) = cache.as_ref()?;
+        // A zero older than the tick period is not evidence that the pool is
+        // still closed; let the caller retry and re-observe instead.
+        if at.elapsed() > std::time::Duration::from_secs(
+            crate::us_candle_store::MINUTE_HEALTH_RECHECK_SECONDS,
+        ) {
+            return None;
+        }
+        if value["key_pool"] != "v1" {
+            return None;
+        }
+        let healthy = value["trs"][tr]["healthy_keys"].as_u64()?;
+        let unique = value["trs"][tr]["unique_keys"].as_u64()?;
+        Some(healthy.min(unique).min(64) as usize)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_age_collection_health(&self, age: std::time::Duration) {
+        let mut cache = self.collection_health.lock().await;
+        if let Some((_, value)) = cache.take() {
+            *cache = Some((tokio::time::Instant::now() - age, value));
+        }
+    }
+
     pub(crate) async fn execute(&self, input: ExecuteInput<'_>) -> Result<ExecuteResponse> {
         let ExecuteInput {
             tr,

@@ -531,6 +531,7 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
         &incremental::Policy { deadline: None, delays: [std::time::Duration::ZERO; 2] }).await.unwrap();
     assert_eq!(budget.used, 1);
     assert!(!partial.isolated[&incremental::key(&leg)].state.coverage_state.is_complete());
+    crate::collection_targets::test_admit(&f.root, &[], &[leg.symbol.symbol.as_str()]);
     let minute_leg = UpdateLeg { period:"1m".into(), bucket_id:"2026-09-25".into(), completion:None, ..leg.clone() };
     let mut minute = UsUpdateState { campaign_id:"partial-minute".into(), target_date:"2026-09-25".into(), ..Default::default() };
     let mut minute_budget = RunBudget::new(1);
@@ -538,11 +539,13 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
         &incremental::Policy { deadline:None, delays:[std::time::Duration::ZERO;2] }).await.unwrap();
     assert_eq!(read_candles(&f.root,"1m","S00000"),
         [Candle::new(at("2026-09-25T13:30:00Z").timestamp(),50.,50.,50.,50.,1.)], "{:?}", minute.isolated);
-    let item = &minute.isolated[&incremental::key(&minute_leg)];
+    // A bounded slice of one provider walk stays in flight with its cursor.
+    let item = minute.inflight.as_ref().expect("partial minute walk keeps its continuation");
+    assert!(item.minute_resume.is_some() && incremental::key(&item.leg) == incremental::key(&minute_leg));
     assert!(!item.state.coverage_state.is_complete());
     assert_eq!(minute_budget.used, 1);
-    assert!(!crate::candle_wal::collection_committed(&f.root,&csv_path(&f.root,"1m","S00000"),
-        item.state.commit_intent.as_ref().unwrap()).unwrap());
+    // Rows of an unfinished walk are written without a completion intent.
+    assert!(item.state.commit_intent.is_none());
     server.abort();
 }
 

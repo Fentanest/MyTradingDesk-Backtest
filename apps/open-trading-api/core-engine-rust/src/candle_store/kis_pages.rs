@@ -762,6 +762,11 @@ async fn collect_pages(
     _now: DateTime<Utc>,
 ) -> Result<UpdateProviderSuccess> {
     let id = coordinate_id(progress, task);
+    let send_admitted = || {
+        task.period != "1m" || (kr_minute_leg_admitted(&state.data_root, &task.venue, &task.code, &task.period)
+            && !collection_gate::paused(&state.data_root)
+            && !collection_gate::is_shutting_down(&state.data_root))
+    };
     let mut stored = 0;
     loop {
         let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
@@ -777,6 +782,9 @@ async fn collect_pages(
             anyhow::bail!("no_progress: KIS page cursor");
         }
         if journal.pending.is_none() {
+            if !send_admitted() {
+                return Err(MinuteCollectionUnavailable.into());
+            }
             if journal.calls >= journal.call_cap
                 || progress.coordinates[&id].kis_physical_calls >= COORDINATE_CAP
                 || Utc::now().timestamp() >= journal.deadline_utc
@@ -812,6 +820,13 @@ async fn collect_pages(
                     save_update_progress(&state.data_root, progress)?;
                 }
                 return Err(error);
+            }
+            if !send_admitted() {
+                let coordinate = progress.coordinates.get_mut(&id).unwrap();
+                coordinate.kis_physical_calls -= 1;
+                coordinate.kis_pages.as_mut().unwrap().calls -= 1;
+                save_update_progress(&state.data_root, progress)?;
+                return Err(MinuteCollectionUnavailable.into());
             }
             let pending = fetch(state, task, &cursor, admission).await?;
             progress
