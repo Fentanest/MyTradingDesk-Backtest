@@ -2,6 +2,7 @@
 are not executable boundaries; received-row behavior is verified by Rust tests.
 """
 
+import re
 from pathlib import Path
 
 
@@ -34,6 +35,11 @@ def test_us_duplicate_minute_and_zero_volume_guards_are_fail_closed():
     walk = fetch.split("ls.walk_overseas_minute(", 1)[1]
     assert "stop_before_local_date," in walk
     assert "stop_before_start_ts," in walk
+    # Callers that page backwards keep their local-date floor.
+    backfill = _function(source, "backfill_symbol_period", "\nasync fn ")
+    deepen = _function(source, "deepen_symbol", "\nasync fn ")
+    assert re.search(r"fetch_minute\([^;]*?Some\(floor\)", backfill, re.S)
+    assert re.search(r"fetch_minute\([^;]*?Some\(&sdate\)", deepen, re.S)
     assert "!fetch.truncated" in zero
     assert "fetch.end_signal.is_some()" in zero
     assert "target_rows.next().is_none()" in zero
