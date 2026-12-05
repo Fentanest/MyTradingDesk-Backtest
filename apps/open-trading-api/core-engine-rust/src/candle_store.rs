@@ -4006,7 +4006,7 @@ fn retire_kr_minute(progress: &mut UpdateProgress, id: &str) {
 // D/W/M/Y coordinates lead their minute siblings in every new campaign. The
 // frozen list is keyed, so without this stable partition `krx:CODE:1m` sorts
 // before `krx:CODE:D` and a minute backlog can delay the daily lane.
-fn prioritize_daily_family(tasks: &mut Vec<UpdateTask>) {
+fn prioritize_daily_family(tasks: &mut [UpdateTask]) {
     tasks.sort_by_key(|task| (minute_ncnt(&task.period).is_some(), task.key.clone()));
 }
 

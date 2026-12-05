@@ -4502,7 +4502,7 @@ where
         let classify_ls = request.key.asset == "equity_us"
             && crate::provider_bad_rows::valid_period(Some("us"), &request.key.timeframe);
         let fetched = if let Some(pending) = pending {
-            replay_pending_seed(&state.data_root, pending)
+            replay_pending_seed(&state.data_root, pending).map_err(|error| *error)
         } else {
             if equity_minute_market(&request.key).is_some() {
                 let _targets = crate::collection_targets::lock()?;
@@ -4895,11 +4895,11 @@ pub(crate) fn persist_provider_proof_with(
 fn replay_pending_seed(
     root: &str,
     mut pending: crate::provider_bad_rows::recheck::PendingPage,
-) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
+) -> std::result::Result<FetchOutcome<FetchedSeed>, Box<FetchError>> {
     pending.proof.raw_response = std::fs::read_to_string(Path::new(root).join(&pending.proof.raw_response_ref))
-        .map_err(anyhow::Error::from)?;
+        .map_err(|error| Box::new(FetchError::from(anyhow::Error::from(error))))?;
     if crate::candle_csv::sha(pending.proof.raw_response.as_bytes()) != pending.proof.response_hash {
-        return Err(anyhow!("badrow pending response changed").into());
+        return Err(Box::new(anyhow!("badrow pending response changed").into()));
     }
     let rows = FetchedSeed {
         rows: pending.rows,
@@ -4910,7 +4910,8 @@ fn replay_pending_seed(
     };
     Ok(if pending.complete {
         FetchOutcome::Complete {
-            end_proof: pending.proof.end_proof.clone().context("pending terminal proof missing")?,
+            end_proof: pending.proof.end_proof.clone().context("pending terminal proof missing")
+                .map_err(|error| Box::new(FetchError::from(error)))?,
             rows,
             proof: pending.proof,
         }

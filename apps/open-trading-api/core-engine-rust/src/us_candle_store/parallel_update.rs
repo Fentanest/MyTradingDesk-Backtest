@@ -469,23 +469,16 @@ pub(super) async fn run<E: Executor>(
                         .is_none_or(|at| at <= incremental::retry_now())
                 })
             };
-            let mut leg_choice = None;
-            let mut id_choice = String::new();
-            let mut fresh_pick = false;
-            let mut retry_pick = None;
-            let mut is_carry = false;
-            if let Some(position) = retry_position {
+            let (leg, id, fresh_pick, retry_pick, is_carry) = if let Some(position) = retry_position {
                 let leg = incremental::normalized_legacy_leg(st, &legs[retry_wait[position]]);
-                id_choice = incremental::key(&leg);
-                leg_choice = Some(leg);
-                retry_pick = Some(position);
+                let id = incremental::key(&leg);
+                (leg, id, false, Some(position), false)
             } else if at_daily_barrier {
                 break;
             } else if next < minute_stage {
                 let leg = incremental::normalized_legacy_leg(st, &legs[next]);
-                id_choice = incremental::key(&leg);
-                leg_choice = Some(leg);
-                fresh_pick = true;
+                let id = incremental::key(&leg);
+                (leg, id, true, None, false)
             } else {
                 while next < legs.len() {
                     let leg = incremental::normalized_legacy_leg(st, &legs[next]);
@@ -513,18 +506,13 @@ pub(super) async fn run<E: Executor>(
                 }
                 if carry_available && (prefer_carry || !current_available) {
                     let (id, leg) = carry_pending.pop_front().expect("carry candidate");
-                    id_choice = id;
-                    leg_choice = Some(leg);
-                    is_carry = true;
+                    (leg, id, false, None, true)
                 } else {
                     let leg = incremental::normalized_legacy_leg(st, &legs[next]);
-                    id_choice = incremental::key(&leg);
-                    leg_choice = Some(leg);
-                    fresh_pick = true;
+                    let id = incremental::key(&leg);
+                    (leg, id, true, None, false)
                 }
-            }
-            let leg = leg_choice.expect("selected leg");
-            let id = id_choice;
+            };
             if shared.lock().unwrap().journal.settled.contains_key(&id) {
                 if let Some(position) = retry_pick {
                     retry_wait.remove(position);
