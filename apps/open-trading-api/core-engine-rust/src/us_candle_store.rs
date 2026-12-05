@@ -4047,7 +4047,12 @@ pub struct UsUpdateState {
     /// Last visited minute coordinate's symbol and period, independent of its bucket.
     #[serde(skip_serializing_if = "String::is_empty")]
     minute_cursor: String,
-    // Rotate the first minute slot when both current and carry work are due.
+    /// Last minute coordinate dispatched by the shared current/carry rotation.
+    /// Persisted so a restart continues the fair backlog sweep instead of
+    /// restarting at the first symbol.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    minute_rotation_cursor: String,
+    // Alternate the single minute slot when both current and carry work are due.
     carry_minute_first: bool,
     journal: parallel_update::Journal,
     /// Observation-only error. Never deserialize an error into writable state.

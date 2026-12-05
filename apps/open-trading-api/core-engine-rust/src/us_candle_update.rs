@@ -1586,29 +1586,61 @@ async fn run_inner<E: Executor>(
             persist(root, st, budget)?;
         }
     }
-    // D and period lanes have priority. With both minute queues ready, alternate
-    // the first slot across durable runs, even if only one call fits the budget.
+    // D and period lanes have priority. The minute budget is split fairly between
+    // the current campaign's minute coordinates and the carried backlog: with
+    // several slots the backlog gets about half of them every run (instead of one
+    // every other run), and a durable cursor resumes the backlog sweep after a
+    // restart. A single slot keeps alternating the two lanes across runs.
     if !recheck_paused && st.stopped_because.is_empty() && !budget.exhausted()
         && policy.permits(StdDuration::ZERO)
         && legs.get(st.next_leg).is_some_and(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
     {
-        let historical = retries.iter().position(|(_, _, id, leg)| {
-            !current.contains(id) && crate::candle_store::minute_ncnt(&leg.period).is_some()
-                && !minute_refused(root, leg)
+        let mut carry_indices: Vec<usize> = retries.iter().enumerate()
+            .filter(|(_, (_, _, id, leg))| {
+                !current.contains(id) && crate::candle_store::minute_ncnt(&leg.period).is_some()
+                    && !minute_refused(root, leg)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        carry_indices.sort_by_key(|index| minute_order_key(&retries[*index].3));
+        let next = carry_indices.partition_point(|index| {
+            minute_order_key(&retries[*index].3) <= st.minute_rotation_cursor
         });
-        if let Some(index) = historical {
-            if st.carry_minute_first {
-                if let Some(item) = st.inflight.take() {
-                    st.isolated.insert(key(&item.leg), item);
-                }
-                let (_, _, _, leg) = retries.remove(index);
-                let _coordinate = collection_gate::coordinate(root, &leg).lock_owned().await;
-                one(root, st, &leg, executor, budget, policy).await?;
-                if let Some(item) = st.inflight.take() {
-                    st.isolated.insert(key(&item.leg), item);
-                }
-            }
+        carry_indices.rotate_left(next);
+        let slots = if budget.limited {
+            budget.remaining.max(0) as usize
+        } else {
+            carry_indices.len()
+        };
+        let take = if slots <= 1 {
+            let take = usize::from(st.carry_minute_first);
             st.carry_minute_first = !st.carry_minute_first;
+            take
+        } else {
+            (slots / 2).max(1)
+        }.min(carry_indices.len());
+        if take > 0 {
+            let chosen: Vec<(String, UpdateLeg)> = carry_indices.into_iter().take(take)
+                .map(|index| (retries[index].2.clone(), retries[index].3.clone()))
+                .collect();
+            for (_, leg) in &chosen {
+                if shutdown_gate::is_shutting_down(root) || budget.exhausted()
+                    || !policy.permits(StdDuration::ZERO)
+                {
+                    break;
+                }
+                if let Some(item) = st.inflight.take() {
+                    st.isolated.insert(key(&item.leg), item);
+                }
+                let _coordinate = collection_gate::coordinate(root, leg).lock_owned().await;
+                one(root, st, leg, executor, budget, policy).await?;
+                if let Some(item) = st.inflight.take() {
+                    st.isolated.insert(key(&item.leg), item);
+                }
+                st.minute_rotation_cursor = minute_order_key(leg);
+            }
+            let chosen_ids: HashSet<_> = chosen.into_iter().map(|(id, _)| id).collect();
+            retries.retain(|(_, _, id, _)| !chosen_ids.contains(id));
             persist(root, st, budget)?;
         }
     }
@@ -2560,6 +2592,64 @@ mod tests {
             checkpoint = checked_update_state(&root, false).unwrap();
         }
         assert_eq!(executor.called_buckets, ["2026-09-04", "2026-09-03"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_minute_budget_rotates_current_and_carry_without_starvation() {
+        let root = root("b26-minute-fair-rotation");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00", "C01", "C02", "C03"]);
+        let minute = |symbol: usize, date: &str| {
+            let mut item = leg(symbol);
+            item.period = "1m".into();
+            item.target_date = date.into();
+            item.bucket_id = date.into();
+            item
+        };
+        let mut st = state();
+        for symbol in [2, 3] {
+            let carry = minute(symbol, "2026-09-03");
+            let mut item = fresh(&st, &carry);
+            item.state.execution_state = Execution::Settled;
+            item.state.coverage_state = Coverage::MissingRetryable;
+            item.state.was_isolated = true;
+            item.state.last_error_class = "generation_busy".into();
+            item.state.next_retry_at = Some("2020-01-01T00:00:00Z".into());
+            st.isolated.insert(key(&carry), item);
+        }
+        let current = vec![minute(0, "2026-09-04"), minute(1, "2026-09-04")];
+        let mut executor = Fixture::default();
+        let mut sent = std::collections::BTreeSet::new();
+        let mut first_run = Vec::new();
+        for run_index in 0..4 {
+            let before = executor.calls.len();
+            run(&root, &mut st, &current, &mut executor, &mut RunBudget::new(2), &policy())
+                .await
+                .unwrap();
+            let calls: Vec<String> = executor.calls[before..]
+                .iter().map(|(symbol, _)| symbol.clone()).collect();
+            if run_index == 0 {
+                first_run = calls.clone();
+            }
+            sent.extend(calls);
+            if sent.len() == 4 {
+                break;
+            }
+        }
+        assert!(
+            first_run.iter().any(|symbol| symbol == "C02" || symbol == "C03"),
+            "carry backlog must share the multi-slot minute budget: {first_run:?}"
+        );
+        assert!(
+            first_run.iter().any(|symbol| symbol == "C00" || symbol == "C01"),
+            "current minute work must advance in the same run: {first_run:?}"
+        );
+        assert_eq!(
+            sent,
+            ["C00", "C01", "C02", "C03"].into_iter().map(String::from).collect(),
+            "the rotation must reach every current and carried coordinate"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
