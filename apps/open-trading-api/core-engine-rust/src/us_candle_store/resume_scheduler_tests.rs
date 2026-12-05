@@ -2,14 +2,6 @@
 use super::*;
 use std::collections::BTreeSet;
 
-static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Serializes every test that mutates the process-wide update flags with the
-/// daily-admission regressions below. Keep one lock for both modules.
-pub(super) fn scheduler_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 struct Fixture {
     state: Arc<EngineState>,
     _owner: Arc<crate::series_ledger_store::StoreHandle>,

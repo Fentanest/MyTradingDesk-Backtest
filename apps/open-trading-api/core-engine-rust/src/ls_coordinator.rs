@@ -283,6 +283,19 @@ impl Client {
         Some(healthy.min(unique).min(64) as usize)
     }
 
+    /// Last observed health without awaiting a refresh. The 30-second update
+    /// tick uses this to avoid launching a retry whose pool is known closed.
+    pub(crate) fn cached_collection_key_health(&self, tr: &str) -> Option<usize> {
+        let cache = self.collection_health.try_lock().ok()?;
+        let value = &cache.as_ref()?.1;
+        if value["key_pool"] != "v1" {
+            return None;
+        }
+        let healthy = value["trs"][tr]["healthy_keys"].as_u64()?;
+        let unique = value["trs"][tr]["unique_keys"].as_u64()?;
+        Some(healthy.min(unique).min(64) as usize)
+    }
+
     pub(crate) async fn execute(&self, input: ExecuteInput<'_>) -> Result<ExecuteResponse> {
         let ExecuteInput {
             tr,

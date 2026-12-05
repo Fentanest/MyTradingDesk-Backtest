@@ -431,6 +431,10 @@ impl LsAuth {
         self.coordinator.collection_key_health("t1405").await
     }
 
+    pub(crate) fn cached_collection_key_health(&self, tr: &str) -> Option<usize> {
+        self.coordinator.cached_collection_key_health(tr)
+    }
+
     /// Build only from coordinator URL/caller secret. `None` means central
     /// egress unavailable; callers fail closed and never reopen KIS fallback.
     pub fn from_env(_http: reqwest::Client) -> Option<Self> {

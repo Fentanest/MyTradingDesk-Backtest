@@ -6067,9 +6067,16 @@ fn daily_retry_tick(
 ) -> bool {
     let retry_due = || current_update_state(&state.data_root).daily_retries.iter()
         .any(|retry| retry_due_at(&retry.retry_at, now.timestamp()));
+    // An unobserved pool keeps the legacy retry-first order; a confirmed closed
+    // D pool must not starve the pending minute resume behind a send that cannot
+    // be admitted.
+    let daily_pool_open = state.ls_auth.as_ref()
+        .and_then(|ls| ls.cached_collection_key_health(collection_tr("D")))
+        .is_none_or(|keys| keys > 0);
     if update_enabled && DAILY_UPDATE_PENDING.load(Ordering::SeqCst) {
         let checkpoint = current_update_state(&state.data_root);
-        if matches!(checkpoint.stopped_because.as_str(), "period_lane_pending" | "window_exceeded")
+        if daily_pool_open
+            && matches!(checkpoint.stopped_because.as_str(), "period_lane_pending" | "window_exceeded")
             && checkpoint.daily_retries.iter().any(|retry| retry_due_at(&retry.retry_at, now.timestamp()))
             && spawn_due_daily_retries(state.clone(), max_calls)
         {
@@ -6080,7 +6087,7 @@ fn daily_retry_tick(
         return true;
     }
     if update_enabled {
-        if retry_due() && spawn_due_daily_retries(state.clone(), max_calls) {
+        if daily_pool_open && retry_due() && spawn_due_daily_retries(state.clone(), max_calls) {
             return true;
         }
         if period_update_state(&state.data_root).resume_pending {
@@ -7767,9 +7774,8 @@ mod tests {
     async fn b26_due_daily_retry_takes_the_minute_update_lock_before_pending_resume() {
         use serde_json::{json, Value};
         let _serial = progress_test_guard();
-        // These flags are process-wide: serialize with the daily-admission tests
-        // that use the same flags under `resume_scheduler_tests::TEST_LOCK`.
-        let _scheduler = super::resume_scheduler_tests::scheduler_test_lock();
+        // These flags are process-wide: serialize with every US update test.
+        let _update_gate = crate::test_update_gate::us().await;
         let root_dir = tmp_root("b26-d-retry-yield");
         let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -7830,13 +7836,16 @@ mod tests {
 
     async fn daily_health_state(
         root: &str,
-        daily_healthy: u64,
+        daily_healthy: Arc<std::sync::atomic::AtomicU64>,
     ) -> (Arc<EngineState>, tokio::task::JoinHandle<()>) {
         let app = axum::Router::new().route("/v2/capabilities", axum::routing::get(
-            move || async move {
-                axum::Json(serde_json::json!({"key_pool":"v1","trs":{
-                    "g3204":{"healthy_keys":daily_healthy,"unique_keys":1},
-                    "g3203":{"healthy_keys":1,"unique_keys":1}}}))
+            move || {
+                let healthy = daily_healthy.load(Ordering::SeqCst);
+                async move {
+                    axum::Json(serde_json::json!({"key_pool":"v1","trs":{
+                        "g3204":{"healthy_keys":healthy,"unique_keys":1},
+                        "g3203":{"healthy_keys":1,"unique_keys":1}}}))
+                }
             },
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7871,18 +7880,89 @@ mod tests {
 
     #[tokio::test]
     async fn b26_minute_window_ignores_a_daily_retry_that_cannot_be_admitted() {
+        let _serial = progress_test_guard();
+        let _update_gate = crate::test_update_gate::us().await;
+        let _pending = flag_restore(&DAILY_UPDATE_PENDING);
         let root_dir = tmp_root("b26-d-retry-min-window");
         let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
-        let (state, server) = daily_health_state(&root, 0).await;
+        let (state, server) = daily_health_state(&root, Arc::new(std::sync::atomic::AtomicU64::new(0))).await;
         let now: chrono::DateTime<Utc> = "2026-09-05T00:05:00Z".parse().unwrap();
         let (retries, next_daily) = blocked_minute_retries(now);
         let seconds = minute_lane_seconds(&state, next_daily, &retries, now.timestamp()).await;
         assert_eq!(seconds, MINUTE_HEALTH_RECHECK_SECONDS,
             "a blocked D retry must not close the minute window to the next fire");
+        // The 30-second window must also lead back to the minute resume, not to
+        // another unadmittable retry tick.
+        let starts = crate::backfill_util::test_watch_worker_starts(&root);
+        save_update_state(&root, &UsUpdateState {
+            resume_pending: true,
+            stopped_because: "window_exceeded".into(),
+            daily_retries: retries,
+            budget_max: 20,
+            ..Default::default()
+        });
+        DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+        assert!(daily_retry_tick(state.clone(), 20, true, now));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while UPDATE_RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let snapshot = starts.snapshot();
+        assert_eq!(snapshot.get("us_update"), Some(&1));
+        assert_eq!(snapshot.get("us_daily_retry"), None);
         server.abort();
         let _ = server.await;
-        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn b26_closed_daily_pool_does_not_block_pending_minute_resume() {
+        use std::sync::atomic::AtomicU64;
+        let _serial = progress_test_guard();
+        let _update_gate = crate::test_update_gate::us().await;
+        let _pending = flag_restore(&DAILY_UPDATE_PENDING);
+        let root_dir = tmp_root("b26-closed-d-pool-resume");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let health = Arc::new(AtomicU64::new(0));
+        let (state, server) = daily_health_state(&root, health.clone()).await;
+        let now: chrono::DateTime<Utc> = "2026-09-05T00:05:00Z".parse().unwrap();
+        let (retries, _) = blocked_minute_retries(now);
+        let starts = crate::backfill_util::test_watch_worker_starts(&root);
+        state.ls_auth.as_ref().unwrap().healthy_collection_keys("g3204").await;
+        let pending = || {
+            save_update_state(&root, &UsUpdateState {
+                resume_pending: true,
+                stopped_because: "window_exceeded".into(),
+                daily_retries: retries.clone(),
+                budget_max: 20,
+                ..Default::default()
+            });
+            DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+        };
+        for _ in 0..3 {
+            pending();
+            assert!(daily_retry_tick(state.clone(), 20, true, now));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while UPDATE_RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+            }).await.unwrap();
+        }
+        let snapshot = starts.snapshot();
+        assert_eq!(snapshot.get("us_update"), Some(&3), "closed D pool must let the minute resume start every tick");
+        assert_eq!(snapshot.get("us_daily_retry"), None, "a retry that cannot be admitted must not run first");
+
+        health.store(1, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        state.ls_auth.as_ref().unwrap().healthy_collection_keys("g3204").await;
+        pending();
+        assert!(daily_retry_tick(state.clone(), 20, true, now));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while UPDATE_RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let recovered = starts.snapshot();
+        assert_eq!(recovered.get("us_daily_retry"), Some(&1), "recovered D pool leads the next tick");
+        assert_eq!(recovered.get("us_update"), Some(&3), "recovered retry must not defer to the minute resume");
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]
@@ -7892,7 +7972,7 @@ mod tests {
         let _owner = crate::series_ledger_store::test_owner(&root);
         let now: chrono::DateTime<Utc> = "2026-09-05T00:05:00Z".parse().unwrap();
         let (retries, next_daily) = blocked_minute_retries(now);
-        let (blocked, server) = daily_health_state(&root, 0).await;
+        let (blocked, server) = daily_health_state(&root, Arc::new(std::sync::atomic::AtomicU64::new(0))).await;
         assert_eq!(
             minute_lane_seconds(&blocked, next_daily, &retries, now.timestamp()).await,
             MINUTE_HEALTH_RECHECK_SECONDS,
@@ -7903,7 +7983,7 @@ mod tests {
         drop(blocked);
         // Once the pool recovers the due retry may take the priority slot again,
         // so the minute window closes immediately as before.
-        let (healthy, server) = daily_health_state(&root, 1).await;
+        let (healthy, server) = daily_health_state(&root, Arc::new(std::sync::atomic::AtomicU64::new(1))).await;
         assert_eq!(
             minute_lane_seconds(&healthy, next_daily, &retries, now.timestamp()).await,
             0
