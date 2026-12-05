@@ -450,6 +450,18 @@ test("B26 truncated isolated ledger is labelled as a partial aggregate", () => {
     observations: decoded, freshness: { receivedAtMs: performance.now(), readFailed: false },
   }));
   assert.match(html, /128,001건 중 앞부분만 집계/);
+  payload.ingestion_observability.us_incremental = block({
+    authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation",
+    unit: "planned_leg", market_timezone: "America/New_York",
+    coverage_state: "reported_incomplete", reported_coverage_complete: false,
+    coverage_complete: false, isolated_truncated: true, isolated_total_count: null,
+  });
+  const unknown = renderToStaticMarkup(React.createElement(IngestionObservationCards, {
+    observations: decodeIngestionObservability(payload),
+    freshness: { receivedAtMs: performance.now(), readFailed: false },
+  }));
+  assert.match(unknown, /이월 보류 총수를 확인할 수 없습니다/);
+  assert.ok(!unknown.includes("이월 보류 0건"));
   assert.equal(decodeObservationBlock(block({ isolated_truncated: "yes" })).status, "protocol_error");
   assert.equal(decodeObservationBlock(block({ isolated_total_count: -1 })).status, "protocol_error");
 });
