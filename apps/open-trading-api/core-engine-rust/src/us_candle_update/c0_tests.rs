@@ -26,6 +26,7 @@ fn fixture_root(label: &str) -> (String, FixtureCleanup) {
 }
 fn symbol(name: &str) -> UsSymbol {
     UsSymbol {
+        security_key: None,
         symbol: name.into(),
         exchcd: "82".into(),
         exchange: "NAS".into(),
@@ -36,6 +37,7 @@ fn symbol(name: &str) -> UsSymbol {
 }
 fn leg(name: &str, period: &str, date: &str) -> UpdateLeg {
     UpdateLeg {
+        security_key: None,
         completion: None,
         symbol: symbol(name),
         period: period.into(),

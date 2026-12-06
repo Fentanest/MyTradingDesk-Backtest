@@ -1132,7 +1132,9 @@ fn target_keys(
             market: (*venue).to_string(),
             symbol: code.to_string(),
             timeframe: (*timeframe).to_string(),
-        })
+
+            physical_id: None,
+            identity_map_revision: None,})
     }).collect();
     (keys, nxt_note)
 }
@@ -1899,7 +1901,9 @@ mod tests {
             market: market.into(),
             symbol: symbol.into(),
             timeframe: "D".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         let refusal = |result: anyhow::Result<(String, bool)>| {
             not_collected_reason(&result.unwrap_err()).map(str::to_string)
         };

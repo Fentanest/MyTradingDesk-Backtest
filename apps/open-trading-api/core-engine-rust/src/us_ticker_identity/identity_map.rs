@@ -322,10 +322,24 @@ impl IdentityMap {
                 let claims = claims.entry((symbol, exchange)).or_default();
                 for &(other_from, other_to, other_state, other_index) in claims.iter() {
                     if ordered(from, other_to) && ordered(other_from, to) {
+                        // Two concurrently valid rows for one ticker are only
+                        // admissible when every overlapping record is already
+                        // flagged for conflict, or when the rows are provably
+                        // different SEC securities (distinct CIK/series/class
+                        // identity). The latter keeps same-ticker distinct
+                        // securities registrable without merging into one key.
+                        let other = &self.records[other_index];
+                        let distinct_security = record.security_key()
+                            != other.security_key()
+                            && (record.cik != other.cik
+                                || record.series_id != other.series_id
+                                || record.class_id != other.class_id);
                         ensure!(
                             index != other_index
-                                && record.conflict_state == ConflictState::OverlappingAliasConflict
-                                && other_state == ConflictState::OverlappingAliasConflict,
+                                && (distinct_security
+                                    || (record.conflict_state
+                                        == ConflictState::OverlappingAliasConflict
+                                        && other_state == ConflictState::OverlappingAliasConflict)),
                             "overlapping US ticker aliases"
                         );
                     }

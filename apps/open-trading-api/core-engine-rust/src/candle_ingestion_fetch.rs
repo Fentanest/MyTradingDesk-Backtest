@@ -1842,7 +1842,9 @@ mod tests {
                 market: "us".into(),
                 symbol: "SPX".into(),
                 timeframe: "D".into(),
-            },
+
+                physical_id: None,
+                identity_map_revision: None,},
             source: "ls".into(),
             request_source: "consumer_store_miss".into(),
             seed_depth_days: 30,
@@ -1891,7 +1893,9 @@ mod tests {
             data_root:root.to_str().unwrap().into(),gateway_internal_url:format!("http://{address}"),
             backtest_jobs:crate::backtester::JobStore::new() };
         let mut request = incremental_index_request();
-        request.key = IngestionKey {asset:"index_kr".into(),market:"krx".into(),symbol:"001".into(),timeframe:"D".into()};
+        request.key = IngestionKey {asset:"index_kr".into(),market:"krx".into(),symbol:"001".into(),timeframe:"D".into(),
+               physical_id: None,
+               identity_map_revision: None,};
         request.required_start_ts=Some(1_735_689_600);
         request.required_end_ts=Some(1_735_776_000);
         let outcome = fetch(&state,&request).await.unwrap();
@@ -2040,7 +2044,9 @@ mod tests {
             backtest_jobs: crate::backtester::JobStore::new(),
         };
         let ts = NaiveDate::from_ymd_opt(2026,9,4).unwrap().and_hms_opt(0,0,0).unwrap().and_utc().timestamp();
-        let key = IngestionKey { asset:"index_us".into(), market:"us".into(), symbol:"SPI@SPX".into(), timeframe:"W".into() };
+        let key = IngestionKey { asset:"index_us".into(), market:"us".into(), symbol:"SPI@SPX".into(), timeframe:"W".into(),
+                     physical_id: None,
+                     identity_map_revision: None,};
         let (id, _) = state.candle_ingestion.register_required(key.clone(), "integrity_recollection", Some(ts-3*86400), Some(ts+3*86400)).unwrap();
         if old_staging {
             let old = Candle::new(ts + 7*86400, 20000., 20200., 19900., 20150., 9.);
