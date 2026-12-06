@@ -191,21 +191,28 @@ impl Startup {
                 owner.record_readiness(selection, view.root());
                 selection
             }
-            Err(error)
-                if error.kind == ErrorKind::GenerationBusy
-                    && owner.cached_readiness().is_some() =>
-            {
-                let snapshot = owner.cached_readiness().expect("snapshot checked");
-                status["readiness_source"] = serde_json::json!("snapshot");
-                snapshot.selection
-            }
             Err(error) => {
-                owner.clear_readiness();
-                status["ready"] = serde_json::json!(false);
-                let reason = error.to_string();
-                status["failure_scope"] = serde_json::json!(failure_scope(&reason));
-                status["reason"] = serde_json::json!(reason);
-                return status;
+                // One cache read only: a file change between two calls must not
+                // turn a revalidated snapshot into a panic on the health path.
+                let snapshot = if error.kind == ErrorKind::GenerationBusy {
+                    owner.cached_readiness()
+                } else {
+                    None
+                };
+                match snapshot {
+                    Some(snapshot) => {
+                        status["readiness_source"] = serde_json::json!("snapshot");
+                        snapshot.selection
+                    }
+                    None => {
+                        owner.clear_readiness();
+                        status["ready"] = serde_json::json!(false);
+                        let reason = error.to_string();
+                        status["failure_scope"] = serde_json::json!(failure_scope(&reason));
+                        status["reason"] = serde_json::json!(reason);
+                        return status;
+                    }
+                }
             }
         };
         status["ready"] = serde_json::json!(true);

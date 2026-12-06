@@ -419,6 +419,10 @@ async fn skip_requires_last_attempt_bundle_ledger_frozen_and_scope_proofs() {
         Utc::now()
     ));
 
+    let manifest_file = bundle.join("manifest.json");
+    fs::write(&manifest_file, b"{}").unwrap();
+    assert!(!can_skip_refresh(&state, &m, &raw, &root, Utc::now()));
+
     fs::write(&year, b"[]").unwrap();
     assert!(!can_skip_refresh(&state, &m, &raw, &root, Utc::now()));
     fs::write(&year, &year_bytes).unwrap();

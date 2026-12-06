@@ -3368,3 +3368,18 @@ fn concurrent_readiness_with_parser_contention_stays_ready() {
     assert_eq!(failures, 0, "readiness returned 503 under parser contention");
 }
 
+
+#[test]
+fn readiness_invalidates_nostore_snapshot_on_stray_namespace_entry() {
+    let data = Temp::new();
+    let handle = owner(&data);
+    let startup = Startup {
+        owner: Some(handle.clone()),
+        error: None,
+    };
+    assert_eq!(startup.readiness()["ready"], true);
+    fs::write(data.path().join(paths::NAMESPACE).join("stray-entry"), b"x").unwrap();
+    let _parse = handle.parse.lock().unwrap();
+    let not_ready = startup.readiness();
+    assert_eq!(not_ready["ready"], false);
+}

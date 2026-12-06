@@ -310,6 +310,10 @@ async fn paused_tick_reads_no_state_and_starts_no_worker() {
     f.before.running = true;
     f.before.resume_pending = true;
     save_update_state(&f.state.data_root, &f.before);
+    let mut period = f.before.clone();
+    period.period_only = true;
+    period.resume_pending = true;
+    save_update_state(&f.state.data_root, &period);
     DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
     shutdown_gate::control(&f.state.data_root, "drain").unwrap();
     let parses = daily_tick_parse_count(&f.state.data_root);

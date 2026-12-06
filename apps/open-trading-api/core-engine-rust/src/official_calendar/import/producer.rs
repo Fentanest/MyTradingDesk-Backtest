@@ -376,6 +376,7 @@ fn bundle_signature(dir: &Path, m: &Value) -> Value {
         let name = text(&f["path"]);
         out.insert(name.into(), file_signature(&dir.join(name)));
     }
+    out.insert("manifest.json".into(), file_signature(&dir.join("manifest.json")));
     Value::Object(out)
 }
 
@@ -428,7 +429,8 @@ fn can_skip_refresh(state: &Value, m: &Value, raw: &[u8], root: &Path, now: Date
     }
     if state["installed_bundle_signature"] != bundle_signature(&dir, m)
         || state["installed_frozen_signature"] != frozen_signature(root)
-        || !root.join("shared/market-calendar/market-ledger.json").is_file()
+        || !fs::metadata(root.join("shared/market-calendar/market-ledger.json"))
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
     {
         return false;
     }

@@ -384,10 +384,21 @@ impl StoreHandle {
                 }
                 files
             }
-            reader::StoreSelection::Legacy | reader::StoreSelection::NoStore => {
+            reader::StoreSelection::Legacy => {
                 let active = base.join("ACTIVE.json");
                 let legacy = Path::new(&self.maintenance_root).join(paths::LEGACY);
                 vec![
+                    (active.clone(), readiness_file_sig(&active)),
+                    (legacy.clone(), readiness_file_sig(&legacy)),
+                ]
+            }
+            reader::StoreSelection::NoStore => {
+                let active = base.join("ACTIVE.json");
+                let legacy = Path::new(&self.maintenance_root).join(paths::LEGACY);
+                // A stray namespace entry turns NoStore into NoStoreWithCandidate;
+                // the directory signature makes that arrival invalidate the snapshot.
+                vec![
+                    (base.clone(), readiness_file_sig(&base)),
                     (active.clone(), readiness_file_sig(&active)),
                     (legacy.clone(), readiness_file_sig(&legacy)),
                 ]

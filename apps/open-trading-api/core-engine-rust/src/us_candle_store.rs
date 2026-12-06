@@ -5452,6 +5452,7 @@ fn spawn_update_with_trigger_at(
     started
 }
 
+#[cfg(test)]
 fn spawn_pending_daily_update(
     state: Arc<EngineState>,
     max_calls: u32,
@@ -6190,7 +6191,7 @@ fn daily_tick_summary(root: &str, periods: bool) -> DailyTickSummary {
     if let Ok(mut counts) = DAILY_TICK_PARSES.lock() {
         *counts.entry(root.to_owned()).or_insert(0) += 1;
     }
-    match parallel_update::load(root, periods) {
+    match checked_update_state(root, periods) {
         Ok(state) => {
             let journal_dir = parallel_update::dir(root, &state.campaign_id, periods);
             let mut summary = DailyTickSummary {
@@ -6264,17 +6265,17 @@ fn daily_retry_tick(
         .as_ref()
         .and_then(|ls| ls.cached_collection_key_health(collection_tr("D")))
         .is_none_or(|keys| keys > 0);
-    if update_enabled && DAILY_UPDATE_PENDING.load(Ordering::SeqCst) {
-        if daily_pool_open
-            && matches!(
-                current.stopped_because.as_str(),
-                "period_lane_pending" | "window_exceeded"
-            )
-            && retry_due()
-            && spawn_due_daily_retries(state.clone(), max_calls)
-        {
-            return true;
-        }
+    if update_enabled
+        && DAILY_UPDATE_PENDING.load(Ordering::SeqCst)
+        && daily_pool_open
+        && matches!(
+            current.stopped_because.as_str(),
+            "period_lane_pending" | "window_exceeded"
+        )
+        && retry_due()
+        && spawn_due_daily_retries(state.clone(), max_calls)
+    {
+        return true;
     }
     if spawn_pending_daily_update_with(state.clone(), max_calls, now, &current) {
         return true;
