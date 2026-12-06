@@ -168,7 +168,8 @@ mod period_completion;
 #[path = "us_candle_store/update_metrics.rs"]
 pub(crate) mod update_metrics;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -5456,12 +5457,21 @@ fn spawn_pending_daily_update(
     max_calls: u32,
     now: chrono::DateTime<Utc>,
 ) -> bool {
+    let summary = daily_tick_summary(&state.data_root, false);
+    spawn_pending_daily_update_with(state, max_calls, now, &summary)
+}
+
+fn spawn_pending_daily_update_with(
+    state: Arc<EngineState>,
+    max_calls: u32,
+    now: chrono::DateTime<Utc>,
+    summary: &DailyTickSummary,
+) -> bool {
     if !DAILY_UPDATE_PENDING.load(Ordering::SeqCst) {
         return false;
     }
-    let checkpoint = current_update_state(&state.data_root);
-    let max_calls = if checkpoint.running || checkpoint.resume_pending {
-        checkpoint.budget_max
+    let max_calls = if summary.running || summary.resume_pending {
+        summary.budget_max
     } else {
         max_calls
     };
@@ -6024,8 +6034,23 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
     if update_enabled || resume_daily {
         let retry_state = state.clone();
         tokio::spawn(async move {
-            while daily_retry_tick(retry_state.clone(), update_calls, update_enabled, Utc::now()) {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            loop {
+                if shutdown_gate::is_shutting_down(&retry_state.data_root) {
+                    break;
+                }
+                let state = retry_state.clone();
+                let keep = tokio::task::spawn_blocking(move || {
+                    daily_retry_tick(state, update_calls, update_enabled, Utc::now())
+                })
+                .await
+                .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                    _ = shutdown_gate::wait_for_shutdown(&retry_state.data_root) => break,
+                }
             }
         });
     }
@@ -6050,6 +6075,163 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TickFileSig {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+    mode: u32,
+}
+
+fn tick_file_sig(path: &Path) -> Option<TickFileSig> {
+    let m = std::fs::metadata(path).ok()?;
+    Some(TickFileSig {
+        dev: m.dev(),
+        ino: m.ino(),
+        len: m.len(),
+        mtime: (m.mtime(), m.mtime_nsec()),
+        ctime: (m.ctime(), m.ctime_nsec()),
+        mode: m.mode(),
+    })
+}
+
+/// Signature of every input `daily_retry_tick` needs from a state generation:
+/// the (large) state file, the journal directory entries and the frozen work
+/// manifest. Missing paths are represented as `None` so creation/removal is a
+/// miss, not a silent hit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TickSignature {
+    state: Option<TickFileSig>,
+    journal: Option<Vec<(String, Option<TickFileSig>)>>,
+    frozen: Option<TickFileSig>,
+}
+
+#[derive(Clone)]
+struct DailyTickSummary {
+    signature: TickSignature,
+    journal_dir: PathBuf,
+    stopped_because: String,
+    retry_at: Vec<String>,
+    running: bool,
+    resume_pending: bool,
+    budget_max: u32,
+    load_error: bool,
+    frozen_work_ref: String,
+}
+
+static DAILY_TICK_SUMMARIES: LazyLock<Mutex<HashMap<(String, bool), DailyTickSummary>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+static DAILY_TICK_PARSES: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn daily_tick_parse_count(root: &str) -> usize {
+    DAILY_TICK_PARSES
+        .lock()
+        .ok()
+        .and_then(|counts| counts.get(root).copied())
+        .unwrap_or(0)
+}
+
+fn tick_signature(root: &str, periods: bool, summary: &DailyTickSummary) -> TickSignature {
+    let journal = std::fs::read_dir(&summary.journal_dir).ok().map(|entries| {
+        let mut out: Vec<_> = entries
+            .filter_map(Result::ok)
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, tick_file_sig(&entry.path()))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    });
+    let frozen = if summary.frozen_work_ref_is_valid() {
+        tick_file_sig(
+            &Path::new(root)
+                .join("candle-store/update-campaigns")
+                .join(format!("{}.json", summary.frozen_work_ref)),
+        )
+    } else {
+        None
+    };
+    TickSignature {
+        state: tick_file_sig(&native_update_path(root, periods)),
+        journal,
+        frozen,
+    }
+}
+
+impl DailyTickSummary {
+    fn frozen_work_ref_is_valid(&self) -> bool {
+        self.frozen_work_ref.len() == 64
+            && self
+                .frozen_work_ref
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+}
+
+fn daily_tick_summary(root: &str, periods: bool) -> DailyTickSummary {
+    let key = (root.to_owned(), periods);
+    if let Some(cached) = DAILY_TICK_SUMMARIES
+        .lock()
+        .ok()
+        .and_then(|summaries| summaries.get(&key).cloned())
+    {
+        if !cached.load_error && tick_signature(root, periods, &cached) == cached.signature {
+            return cached;
+        }
+    }
+    #[cfg(test)]
+    if let Ok(mut counts) = DAILY_TICK_PARSES.lock() {
+        *counts.entry(root.to_owned()).or_insert(0) += 1;
+    }
+    match parallel_update::load(root, periods) {
+        Ok(state) => {
+            let journal_dir = parallel_update::dir(root, &state.campaign_id, periods);
+            let mut summary = DailyTickSummary {
+                signature: TickSignature {
+                    state: None,
+                    journal: None,
+                    frozen: None,
+                },
+                journal_dir,
+                stopped_because: state.stopped_because.clone(),
+                retry_at: state.daily_retries.iter().map(|retry| retry.retry_at.clone()).collect(),
+                running: state.running,
+                resume_pending: state.resume_pending,
+                budget_max: state.budget_max,
+                load_error: false,
+                frozen_work_ref: state.frozen_work_ref.clone(),
+            };
+            summary.signature = tick_signature(root, periods, &summary);
+            if let Ok(mut summaries) = DAILY_TICK_SUMMARIES.lock() {
+                summaries.insert(key, summary.clone());
+            }
+            summary
+        }
+        Err(error) => DailyTickSummary {
+            signature: TickSignature {
+                state: None,
+                journal: None,
+                frozen: None,
+            },
+            journal_dir: PathBuf::new(),
+            stopped_because: format!("journal_unavailable:{error:#}"),
+            retry_at: Vec::new(),
+            running: true,
+            resume_pending: true,
+            budget_max: 0,
+            load_error: true,
+            frozen_work_ref: String::new(),
+        },
+    }
+}
+
 // Return whether the existing 30-second loop should keep waiting.
 fn daily_retry_tick(
     state: Arc<EngineState>,
@@ -6057,32 +6239,51 @@ fn daily_retry_tick(
     update_enabled: bool,
     now: chrono::DateTime<Utc>,
 ) -> bool {
-    let retry_due = || current_update_state(&state.data_root).daily_retries.iter()
-        .any(|retry| retry_due_at(&retry.retry_at, now.timestamp()));
+    if shutdown_gate::is_shutting_down(&state.data_root) {
+        return false;
+    }
+    // Paused is a durable admission latch. Do not read the large state files,
+    // do not consume the pending request and do not start any worker. Unlike
+    // maintenance, a paused collector must not be treated as a transient lock.
+    if shutdown_gate::paused(&state.data_root) {
+        return !shutdown_gate::is_shutting_down(&state.data_root)
+            && (update_enabled || DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
+    }
+    let current = daily_tick_summary(&state.data_root, false);
+    let retry_due = || {
+        current
+            .retry_at
+            .iter()
+            .any(|retry_at| retry_due_at(retry_at, now.timestamp()))
+    };
     // An unobserved pool keeps the legacy retry-first order; a confirmed closed
     // D pool must not starve the pending minute resume behind a send that cannot
     // be admitted.
-    let daily_pool_open = state.ls_auth.as_ref()
+    let daily_pool_open = state
+        .ls_auth
+        .as_ref()
         .and_then(|ls| ls.cached_collection_key_health(collection_tr("D")))
         .is_none_or(|keys| keys > 0);
     if update_enabled && DAILY_UPDATE_PENDING.load(Ordering::SeqCst) {
-        let checkpoint = current_update_state(&state.data_root);
         if daily_pool_open
-            && matches!(checkpoint.stopped_because.as_str(), "period_lane_pending" | "window_exceeded")
-            && checkpoint.daily_retries.iter().any(|retry| retry_due_at(&retry.retry_at, now.timestamp()))
+            && matches!(
+                current.stopped_because.as_str(),
+                "period_lane_pending" | "window_exceeded"
+            )
+            && retry_due()
             && spawn_due_daily_retries(state.clone(), max_calls)
         {
             return true;
         }
     }
-    if spawn_pending_daily_update(state.clone(), max_calls, now) {
+    if spawn_pending_daily_update_with(state.clone(), max_calls, now, &current) {
         return true;
     }
     if update_enabled {
         if daily_pool_open && retry_due() && spawn_due_daily_retries(state.clone(), max_calls) {
             return true;
         }
-        if period_update_state(&state.data_root).resume_pending {
+        if daily_tick_summary(&state.data_root, true).resume_pending {
             spawn_update_with_trigger(state, max_calls, "period_resume_after_daily");
         }
         return true;

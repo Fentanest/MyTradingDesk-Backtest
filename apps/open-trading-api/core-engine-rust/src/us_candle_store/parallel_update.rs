@@ -58,7 +58,7 @@ struct Record {
 fn counts_by_default() -> bool {
     true
 }
-fn dir(root: &str, campaign: &str, periods: bool) -> PathBuf {
+pub(super) fn dir(root: &str, campaign: &str, periods: bool) -> PathBuf {
     store_dir(root)
         .join("us-update-coordinates")
         .join(if periods { "period" } else { "daily" })

@@ -294,3 +294,67 @@ async fn pending_daily_precedes_due_retry_and_off_stops_after_resume() {
     assert_eq!(starts.snapshot().get("us_daily_retry"), Some(&1));
     drop(maintenance);
 }
+
+#[tokio::test]
+async fn paused_tick_reads_no_state_and_starts_no_worker() {
+    let _serial = crate::test_update_gate::us().await;
+    let mut f = Fixture::new(false);
+    f.before.daily_retries.push(UsDailyRetry {
+        symbol: "AAPL".into(),
+        exchcd: "82".into(),
+        exchange: "NAS".into(),
+        trading_date: "2026-10-16".into(),
+        retry_at: "2000-01-01T00:00:00Z".into(),
+        ..Default::default()
+    });
+    f.before.running = true;
+    f.before.resume_pending = true;
+    save_update_state(&f.state.data_root, &f.before);
+    DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+    shutdown_gate::control(&f.state.data_root, "drain").unwrap();
+    let parses = daily_tick_parse_count(&f.state.data_root);
+    let starts = crate::backfill_util::test_watch_worker_starts(&f.state.data_root);
+    assert!(daily_retry_tick(f.state.clone(), 17, true, at(9)));
+    assert_eq!(daily_tick_parse_count(&f.state.data_root), parses);
+    assert!(starts.snapshot().is_empty());
+    assert!(DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
+    shutdown_gate::control(&f.state.data_root, "resume").unwrap();
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn unchanged_update_state_skips_the_large_reparse() {
+    let _serial = crate::test_update_gate::us().await;
+    let f = Fixture::new(false);
+    let period = UsUpdateState {
+        period_only: true,
+        ..Default::default()
+    };
+    save_update_state(&f.state.data_root, &period);
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    let parses = daily_tick_parse_count(&f.state.data_root);
+    assert!(daily_retry_tick(f.state.clone(), 17, true, at(9)));
+    assert_eq!(daily_tick_parse_count(&f.state.data_root), parses + 2); // current + period
+    assert!(daily_retry_tick(f.state.clone(), 17, true, at(9)));
+    assert_eq!(
+        daily_tick_parse_count(&f.state.data_root),
+        parses + 2,
+        "unchanged tick must use the cached summary"
+    );
+    let mut changed = f.before.clone();
+    changed.daily_retries.push(UsDailyRetry {
+        symbol: "AAPL".into(),
+        exchcd: "82".into(),
+        exchange: "NAS".into(),
+        trading_date: "2026-10-16".into(),
+        retry_at: "2000-01-01T00:00:00Z".into(),
+        ..Default::default()
+    });
+    save_update_state(&f.state.data_root, &changed);
+    let starts = crate::backfill_util::test_watch_worker_starts(&f.state.data_root);
+    assert!(daily_retry_tick(f.state.clone(), 17, true, at(9)));
+    finished().await;
+    assert_eq!(daily_tick_parse_count(&f.state.data_root), parses + 3);
+    assert_eq!(starts.snapshot().get("us_daily_retry"), Some(&1));
+}
+
