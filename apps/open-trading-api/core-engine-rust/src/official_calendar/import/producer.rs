@@ -90,6 +90,8 @@ pub(super) fn install(
         .collect();
     let mut candidate = state.clone();
     candidate["current"] = json!({"bundle":id,"generation_id":m["generation_id"],"downloaded_at":downloaded,"files":inventory});
+    candidate["installed_bundle_signature"] = bundle_signature(&dir,m);
+    candidate["installed_frozen_signature"] = frozen_signature(root);
     candidate["bundle_scopes"] = json!({});
     if !candidate["scope_success"].is_object() {
         candidate["scope_success"] = json!({});
@@ -352,6 +354,87 @@ async fn write_on_blocking_thread(
     }).await?
 }
 
+fn file_signature(path: &Path) -> Value {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            use std::os::unix::fs::MetadataExt;
+            json!({"present":true,"dev":m.dev(),"ino":m.ino(),"len":m.len(),
+                "mtime":m.mtime(),"mtime_nsec":m.mtime_nsec(),
+                "ctime":m.ctime(),"ctime_nsec":m.ctime_nsec(),"mode":m.mode()})
+        }
+        Err(_) => json!({"present":false}),
+    }
+}
+
+fn frozen_signature(root: &Path) -> Value {
+    file_signature(&root.join(FREEZE))
+}
+
+fn bundle_signature(dir: &Path, m: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for f in arr(&m["files"]) {
+        let name = text(&f["path"]);
+        out.insert(name.into(), file_signature(&dir.join(name)));
+    }
+    Value::Object(out)
+}
+
+/// True only when the received manifest proves the installed bundle and ledger
+/// are byte-for-byte the current publication. Any revocation, held scope,
+/// stale checked clock, missing/changed bundle file, frozen change or failed
+/// last attempt forces the full install path.
+fn can_skip_refresh(state: &Value, m: &Value, raw: &[u8], root: &Path, now: DateTime<Utc>) -> bool {
+    if state["current"]["bundle"] != hash(raw)
+        || state["current"]["generation_id"] != m["generation_id"]
+        || state["last_attempt"]["ok"] != true
+        || !state["last_attempt"]["error"].is_null()
+    {
+        return false;
+    }
+    if !state["pending_downgrades"]
+        .as_object()
+        .is_none_or(|pending| pending.is_empty())
+    {
+        return false;
+    }
+    let scopes = arr(&m["scopes"]);
+    if scopes
+        .iter()
+        .any(|scope| scope["validity"] != "valid" || scope["included"] != true)
+    {
+        return false;
+    }
+    for scope in scopes {
+        let key = format!("{}-{}", text(&scope["venue"]), scope["year"]);
+        let Ok(checked) = timestamp(&scope["last_checked_at"]) else {
+            return false;
+        };
+        let stored = timestamp(&state["scope_success"][key.as_str()]["last_valid_checked_at"]).ok();
+        if stored != Some(checked.min(now)) {
+            return false;
+        }
+    }
+    let id = hash(raw);
+    let dir = root.join(STORE).join("bundles").join(&id);
+    if !dir.join("manifest.json").is_file() {
+        return false;
+    }
+    let inventory: serde_json::Map<String, Value> = arr(&m["files"])
+        .iter()
+        .map(|f| (text(&f["path"]).into(), f["sha256"].clone()))
+        .collect();
+    if state["current"]["files"] != Value::Object(inventory) {
+        return false;
+    }
+    if state["installed_bundle_signature"] != bundle_signature(&dir, m)
+        || state["installed_frozen_signature"] != frozen_signature(root)
+        || !root.join("shared/market-calendar/market-ledger.json").is_file()
+    {
+        return false;
+    }
+    true
+}
+
 async fn refresh_from(root: &Path, base: &str) -> Result<()> {
     let key = root.to_str().context("root encoding")?;
     if gate::is_shutting_down(key) {
@@ -362,7 +445,6 @@ async fn refresh_from(root: &Path, base: &str) -> Result<()> {
         .ok()
         .filter(Value::is_object)
         .unwrap_or(json!({"schema_version":1}));
-    state["last_attempt"] = json!({"at":now,"ok":false,"error":null});
     let downloaded = async {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
@@ -371,6 +453,10 @@ async fn refresh_from(root: &Path, base: &str) -> Result<()> {
             return Ok::<_, anyhow::Error>(None);
         };
         let m = manifest(&raw)?;
+        if can_skip_refresh(&state, &m, &raw, root, now) {
+            return Ok(None);
+        }
+        state["last_attempt"] = json!({"at":now,"ok":false,"error":null});
         record_manifest(&mut state, &m, &raw, now);
         // Publish revocations before any potentially failing/slow year request.
         let state_to_save = state.clone();

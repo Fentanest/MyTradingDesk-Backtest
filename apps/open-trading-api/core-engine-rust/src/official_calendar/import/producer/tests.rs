@@ -226,3 +226,201 @@ async fn shutdown_drains_admitted_calendar_install_and_publishes_both_files() {
     server.abort();
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[tokio::test]
+async fn unchanged_manifest_skips_year_downloads_state_and_ledger_rewrites() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::MetadataExt;
+    let root_dir = crate::test_temp::TestTempDir::new("calimp-nochange");
+    let root = root_dir.to_path_buf();
+    let v: Value = serde_json::from_slice(
+        &fs::read(calendar_contract::contract_dir().join("fixtures/market-calendar/import-reader-v1.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let source: Value = serde_json::from_str(text(&v["files"]["state.json"])).unwrap();
+    let prefix = format!("bundles/{}/", text(&source["current"]["bundle"]));
+    let mut m: Value =
+        serde_json::from_str(text(&v["files"][format!("{prefix}manifest.json")])).unwrap();
+    for scope in m["scopes"].as_array_mut().unwrap() {
+        scope["validity"] = json!("valid");
+        scope["included"] = json!(true);
+        scope["last_checked_at"] = json!(Utc::now() - chrono::Duration::hours(1));
+    }
+    let files: Vec<Vec<u8>> = arr(&m["files"])
+        .iter()
+        .map(|f| text(&v["files"][format!("{prefix}{}", text(&f["path"]))]).as_bytes().to_vec())
+        .collect();
+    let raw = serde_json::to_vec(&m).unwrap();
+    let mut replies = vec![(200u16, raw.clone())];
+    replies.extend(files.iter().cloned().map(|body| (200, body)));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (status, body) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = vec![];
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&chunk[..n]);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    refresh_from(&root, &base).await.unwrap();
+    server.join().unwrap();
+    let state_path = root.join(STORE).join("state.json");
+    let ledger_path = root.join("shared/market-calendar/market-ledger.json");
+    let state_bytes = fs::read(&state_path).unwrap();
+    let ledger_bytes = fs::read(&ledger_path).unwrap();
+    let state_meta = fs::metadata(&state_path).unwrap();
+    let ledger_meta = fs::metadata(&ledger_path).unwrap();
+    crate::data_integrity_ledger::replay_cache::readiness(root.to_str().unwrap()).unwrap();
+    let before = match crate::data_integrity_ledger::replay_cache::readiness_cached(
+        root.to_str().unwrap(),
+    ) {
+        crate::data_integrity_ledger::replay_cache::ReadinessCache::Ready(facts) => facts,
+        _ => panic!("first readiness not ready"),
+    };
+
+    // Later attempts receive only the manifest. Any year request would fail
+    // because every one-shot server has already exited.
+    for _ in 0..2 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let body = raw.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = vec![];
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&chunk[..n]);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        });
+        refresh_from(&root, &base).await.unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read(&state_path).unwrap(), state_bytes);
+        assert_eq!(fs::read(&ledger_path).unwrap(), ledger_bytes);
+        assert_eq!(fs::metadata(&state_path).unwrap().ino(), state_meta.ino());
+        assert_eq!(fs::metadata(&ledger_path).unwrap().ino(), ledger_meta.ino());
+    }
+    let after = match crate::data_integrity_ledger::replay_cache::readiness_cached(
+        root.to_str().unwrap(),
+    ) {
+        crate::data_integrity_ledger::replay_cache::ReadinessCache::Ready(facts) => facts,
+        _ => panic!("second readiness rebuilt"),
+    };
+    assert_eq!(before, after, "unchanged refresh rebuilt replay facts");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn skip_requires_last_attempt_bundle_ledger_frozen_and_scope_proofs() {
+    use std::io::{Read, Write};
+    let root_dir = crate::test_temp::TestTempDir::new("calimp-skip-guards");
+    let root = root_dir.to_path_buf();
+    let v: Value = serde_json::from_slice(
+        &fs::read(calendar_contract::contract_dir().join("fixtures/market-calendar/import-reader-v1.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let source: Value = serde_json::from_str(text(&v["files"]["state.json"])).unwrap();
+    let prefix = format!("bundles/{}/", text(&source["current"]["bundle"]));
+    let mut m: Value =
+        serde_json::from_str(text(&v["files"][format!("{prefix}manifest.json")])).unwrap();
+    for scope in m["scopes"].as_array_mut().unwrap() {
+        scope["validity"] = json!("valid");
+        scope["included"] = json!(true);
+        scope["last_checked_at"] = json!(Utc::now() - chrono::Duration::hours(1));
+    }
+    let files: Vec<Vec<u8>> = arr(&m["files"])
+        .iter()
+        .map(|f| text(&v["files"][format!("{prefix}{}", text(&f["path"]))]).as_bytes().to_vec())
+        .collect();
+    let raw = serde_json::to_vec(&m).unwrap();
+    let mut replies = vec![(200u16, raw.clone())];
+    replies.extend(files.into_iter().map(|body| (200, body)));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (status, body) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = vec![];
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&chunk[..n]);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    refresh_from(&root, &base).await.unwrap();
+    server.join().unwrap();
+    let state = json_file(root.join(STORE).join("state.json")).unwrap();
+    let ledger = root.join("shared/market-calendar/market-ledger.json");
+    let ledger_bytes = fs::read(&ledger).unwrap();
+    let bundle = root.join(STORE).join("bundles").join(hash(&raw));
+    let year = bundle.join("calendar-2026.json");
+    let year_bytes = fs::read(&year).unwrap();
+    assert!(can_skip_refresh(&state, &m, &raw, &root, Utc::now()));
+
+    fs::remove_file(&ledger).unwrap();
+    assert!(!can_skip_refresh(&state, &m, &raw, &root, Utc::now()));
+    fs::write(&ledger, &ledger_bytes).unwrap();
+
+    fs::write(root.join(FREEZE), b"{}").unwrap();
+    assert!(!can_skip_refresh(&state, &m, &raw, &root, Utc::now()));
+    fs::remove_file(root.join(FREEZE)).unwrap();
+
+    let mut bad = state.clone();
+    bad["last_attempt"]["ok"] = json!(false);
+    assert!(!can_skip_refresh(&bad, &m, &raw, &root, Utc::now()));
+
+    let mut bad = state.clone();
+    bad["pending_downgrades"] = json!({"nasdaq-2027":{"validity":"held"}});
+    assert!(!can_skip_refresh(&bad, &m, &raw, &root, Utc::now()));
+
+    let first_key = format!("{}-{}", text(&m["scopes"][0]["venue"]), m["scopes"][0]["year"]);
+    let mut bad = state.clone();
+    bad["scope_success"].as_object_mut().unwrap().remove(&first_key);
+    assert!(!can_skip_refresh(&bad, &m, &raw, &root, Utc::now()));
+
+    let mut changed = m.clone();
+    changed["generation_id"] = json!("next-generation");
+    assert!(!can_skip_refresh(
+        &state,
+        &changed,
+        &serde_json::to_vec(&changed).unwrap(),
+        &root,
+        Utc::now()
+    ));
+
+    fs::write(&year, b"[]").unwrap();
+    assert!(!can_skip_refresh(&state, &m, &raw, &root, Utc::now()));
+    fs::write(&year, &year_bytes).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+}
