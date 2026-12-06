@@ -342,6 +342,100 @@ fn b33b_s2a_layout_marker_empty_legacy_corrupt() {
 }
 
 #[test]
+fn b33b_s2a_missing_start_respects_valid_to_and_successor() {
+    let old = record("LLL", "NAS", 1, None, Some("2015-01-01"));
+    let new = record("LLL", "NAS", 2, Some("2020-01-01"), None);
+    let map = IdentityMap::test_map(vec![old.clone(), new.clone()]);
+
+    // A later request selects the current life, never the closed old one.
+    let out = resolved(&map, "LLL", "2021-01-01", "2021-12-31").unwrap();
+    assert_eq!(out.security_key(), new.security_key());
+    assert_eq!(out.identity_map_revision, map.revision());
+
+    // 2a: an unknown-start prior life is still recognized as registered.
+    let out = resolved(&map, "LLL", "2014-01-01", "2021-06-01").unwrap();
+    assert_eq!(out.security_key(), new.security_key());
+    assert_eq!(out.effective_start, d("2020-01-01"));
+    assert!(out.prior_lifecycle_registered);
+    assert_eq!(out.warnings, vec![ResolveWarning::LifecycleClipped]);
+
+    // Closed history with an unknown start is selected, not treated as open.
+    let out = resolved(&map, "LLL", "2012-01-01", "2013-01-01").unwrap();
+    assert_eq!(out.security_key(), old.security_key());
+    assert_eq!(out.warnings, vec![ResolveWarning::HistoricalLifecycleSelected]);
+
+    // A gap request on the unknown-start delisted life fails closed.
+    let solo = IdentityMap::test_map(vec![old.clone()]);
+    assert_eq!(
+        code(resolved(&solo, "LLL", "2017-01-01", "2018-01-01").unwrap_err()),
+        "historical_data_unavailable: no_active_ticker_lifecycle"
+    );
+    // A request overlapping it is clipped at valid_to, with a delisting warning.
+    let out = resolved(&solo, "LLL", "2013-01-01", "2018-01-01").unwrap();
+    assert_eq!((out.effective_start, out.effective_end), (d("2013-01-01"), d("2015-01-01")));
+    assert_eq!(out.warnings, vec![ResolveWarning::DelistedBeforeEndDate]);
+}
+
+#[test]
+fn b33b_s2a_missing_start_still_quarantines_after_valid_to() {
+    let old = record("MMM", "NAS", 1, None, Some("2015-01-01"));
+    assert_eq!(
+        classify_row_for_record("", &old, "D", &candle("2020-06-01", 100., true)).unwrap(),
+        RowAttribution::Quarantine(QuarantineReason::PostDelistingGap)
+    );
+    // A W bucket that straddles valid_to must be quarantined, not kept.
+    assert_eq!(
+        classify_row_for_record("", &old, "W", &candle("2014-12-29", 100., true)).unwrap(),
+        RowAttribution::Quarantine(QuarantineReason::BoundaryStraddlingPeriodBar)
+    );
+    assert_eq!(
+        classify_row_for_record("", &old, "D", &candle("2015-01-01", 100., true)).unwrap(),
+        RowAttribution::Keep
+    );
+}
+
+#[test]
+fn b33b_s2a_symbol_normalization_and_hint_ambiguity() {
+    let aapl = record("AAPL", "NAS", 1, None, None);
+    let map = IdentityMap::test_map(vec![aapl.clone()]);
+    let out = resolve_in_map(&map, " aapl ", None, d("2021-01-01"), d("2021-12-31")).unwrap();
+    assert_eq!(out.requested_symbol, "AAPL");
+    assert_eq!(out.security_key(), aapl.security_key());
+    assert_eq!(
+        code(resolve_in_map(&map, "AA PL", None, d("2021-01-01"), d("2021-12-31")).unwrap_err()),
+        "historical_data_unavailable: invalid_symbol"
+    );
+
+    // Two keys simultaneously valid on the same symbol + exchange fail closed
+    // even when the exchange hint is supplied.
+    let left = record("ZZZ", "NYS", 1, None, None);
+    let right = record("ZZZ", "NYS", 2, None, None);
+    let map = IdentityMap::test_map(vec![left, right]);
+    assert_eq!(
+        code(resolve_in_map(&map, "ZZZ", Some("NYS"), d("2021-01-01"), d("2021-12-31")).unwrap_err()),
+        "historical_data_unavailable: same_symbol_exchange_ambiguous"
+    );
+}
+
+#[test]
+fn b33b_s2a_series_identity_rejects_invalid_by_id_periods() {
+    let key = UsSecurityKey::issue("AAPL", "NAS", Some("0000320193"), None, None, 1).unwrap();
+    let valid = format!("candle-store/us/by-id/D/{}.csv", key.as_str());
+    assert!(crate::data_integrity_ledger::series_identity_for_store_ref(&valid).is_some());
+    for period in ["BAD", "by-id"] {
+        let bad = format!("candle-store/us/by-id/{period}/{}.csv", key.as_str());
+        assert!(
+            crate::data_integrity_ledger::series_identity_for_store_ref(&bad).is_none(),
+            "{period}"
+        );
+    }
+    assert!(crate::data_integrity_ledger::series_identity_for_store_ref(
+        "candle-store/us/by-id/D/not-a-security-key.csv"
+    )
+    .is_none());
+}
+
+#[test]
 fn b33b_s2a_period_reset_accepts_by_id_five_segments_only() {
     let key = UsSecurityKey::issue(
         "AAPL",

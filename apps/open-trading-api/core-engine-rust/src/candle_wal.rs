@@ -578,8 +578,8 @@ pub(crate) enum MigrationRecovery {
 }
 fn append(path: &Path, record: &Record) -> Result<()> {
     #[cfg(test)]
-    if matches!(record, Record::Commit { .. }) {
-        let fault = COMMIT_FAULT.with(|slot| {
+    let commit_fault = matches!(record, Record::Commit { .. }).then(|| {
+        COMMIT_FAULT.with(|slot| {
             let mut slot = slot.borrow_mut();
             if slot
                 .as_ref()
@@ -589,11 +589,10 @@ fn append(path: &Path, record: &Record) -> Result<()> {
             } else {
                 None
             }
-        });
-        if let Some(error) = fault {
-            return Err(error.into());
-        }
-    }
+        })
+    });
+    #[cfg(test)]
+    let commit_fault = commit_fault.flatten();
     create_parent(path)?;
     let payload = serde_json::to_vec(record)?;
     if payload.len() > MAX_FRAME {
@@ -608,7 +607,7 @@ fn append(path: &Path, record: &Record) -> Result<()> {
         file.write_all(&checksum)?;
         file.write_all(&payload)
     };
-    match OpenOptions::new().append(true).open(path) {
+    let result = match OpenOptions::new().append(true).open(path) {
         Ok(mut file) => {
             anyhow::ensure!(file.metadata()?.len() >= HEADER as u64, "WAL has no valid frame");
             file.write_all(MAGIC)?;
@@ -640,7 +639,15 @@ fn append(path: &Path, record: &Record) -> Result<()> {
             Ok(())
         }
         Err(error) => Err(error.into()),
+    };
+    result?;
+    // Test-only: model a crash after the durable COMMIT frame but before the
+    // physical-v2 publication/APPLIED terminal. The frame above stays durable.
+    #[cfg(test)]
+    if let Some(error) = commit_fault {
+        return Err(error.into());
     }
+    Ok(())
 }
 fn frame(bytes: &[u8], at: usize) -> Option<(Record, usize)> {
     let header = bytes.get(at..at + HEADER)?;
@@ -3083,9 +3090,34 @@ mod tests {
             let permit = owner.try_new_write().unwrap();
             let lock = crate::backfill_util::file_lock(&path);
             let _csv = lock.try_lock().unwrap();
-            commit_new(&permit, &root, &path, &rows).unwrap();
+            COMMIT_FAULT.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    PathBuf::from(&root),
+                    StoreError::new(
+                        crate::series_ledger_store::ErrorKind::StorageUnavailable,
+                        "B#33(b) 2A injected COMMIT interruption",
+                    ),
+                ))
+            });
+            let error = commit_new(&permit, &root, &path, &rows).unwrap_err();
+            assert!(format!("{error:#}").contains("projection failed"));
         }
-        // WAL settlement on restart is idempotent for the physical v2 index.
+        // The injected interruption lands after the durable COMMIT frame but
+        // before physical-v2 publication/APPLIED: the index stays unpublished
+        // until recovery replays the journal.
+        assert!(wal_path(&root, &c).exists());
+        let (records, _) = decode_records(&fs::read(wal_path(&root, &c)).unwrap()).unwrap();
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::Prepare { .. })));
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::Commit { .. })));
+        assert!(!records
+            .iter()
+            .any(|record| matches!(record, Record::Applied { .. })));
+        assert!(owner.try_read_view().unwrap().coordinate(&c).is_err());
+
         crate::candle_wal::recover_all(&root).unwrap();
 
         let stored = crate::candle_csv::read(&path).unwrap();

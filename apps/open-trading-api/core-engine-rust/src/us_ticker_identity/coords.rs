@@ -73,7 +73,7 @@ pub(crate) fn detect_layout(data_root: &str) -> Result<UsStoreLayout> {
             })
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if legacy_csv_exists(data_root) {
+            if legacy_csv_exists(data_root)? {
                 Ok(UsStoreLayout::LegacyV0)
             } else {
                 Ok(UsStoreLayout::Empty)
@@ -85,12 +85,17 @@ pub(crate) fn detect_layout(data_root: &str) -> Result<UsStoreLayout> {
     }
 }
 
-fn legacy_csv_exists(data_root: &str) -> bool {
+fn legacy_csv_exists(data_root: &str) -> Result<bool> {
     let us = Path::new(data_root).join("candle-store/us");
-    let Ok(entries) = fs::read_dir(us) else {
-        return false;
+    let entries = match fs::read_dir(&us) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| format!("{LAYOUT_CORRUPT}: {}", us.display()))
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.with_context(|| format!("{LAYOUT_CORRUPT}: {}", us.display()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == "by-id" || name.starts_with('.') {
             continue;
@@ -98,18 +103,28 @@ fn legacy_csv_exists(data_root: &str) -> bool {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let Ok(inner) = fs::read_dir(entry.path()) else {
-            continue;
+        let inner = match fs::read_dir(entry.path()) {
+            Ok(inner) => inner,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("{LAYOUT_CORRUPT}: {}", entry.path().display())
+                })
+            }
         };
-        if inner.flatten().any(|file| {
-            file.path()
+        for file in inner {
+            let file = file
+                .with_context(|| format!("{LAYOUT_CORRUPT}: {}", entry.path().display()))?;
+            if file
+                .path()
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
-        }) {
-            return true;
+            {
+                return Ok(true);
+            }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Initialize the `by-id` layout only over an empty legacy store. Unmigrated
@@ -141,7 +156,7 @@ pub(crate) fn initialize_by_id_layout(
     }
 }
 
-fn valid_period(period: &str) -> bool {
+pub(crate) fn valid_period(period: &str) -> bool {
     matches!(period, "D" | "W" | "M" | "Y")
         || crate::candle_store::minute_ncnt(period).is_some()
 }
@@ -231,6 +246,7 @@ impl ResolveWarning {
 pub(crate) struct ResolvedUsCoordinate {
     pub record: IdentityRecord,
     pub requested_symbol: String,
+    pub identity_map_revision: u64,
     pub effective_start: NaiveDate,
     pub effective_end: NaiveDate,
     pub warnings: Vec<ResolveWarning>,
@@ -350,10 +366,13 @@ pub(crate) fn resolve_in_map(
             format!("{start_date} > {end_date}"),
         ));
     }
+    let Some(symbol) = crate::us_candle_store::normalize_symbol(symbol) else {
+        return Err(ResolveError::unavailable("invalid_symbol"));
+    };
     let candidates: Vec<&IdentityRecord> = map
         .records()
         .iter()
-        .filter(|record| record_matches(record, symbol, exchange_hint))
+        .filter(|record| record_matches(record, &symbol, exchange_hint))
         .collect();
     if candidates.is_empty() {
         return Err(ResolveError::unavailable("no_active_ticker_lifecycle"));
@@ -366,74 +385,85 @@ pub(crate) fn resolve_in_map(
             )));
         }
     }
-    // Same ticker on two exchanges at once without a hint is never guessed.
-    // Only lives that are simultaneously valid inside the request conflict;
-    // two non-overlapping registered lives (case 2a) are resolved below.
-    if exchange_hint.is_none() {
-        let spans: Vec<(NaiveDate, NaiveDate, &str)> = candidates
-            .iter()
-            .map(|record| {
-                (
-                    record.valid_from.unwrap_or(NaiveDate::MIN),
-                    record.valid_to.unwrap_or(NaiveDate::MAX),
-                    record.security_key().as_str(),
-                )
-            })
-            .collect();
-        for (index, left) in spans.iter().enumerate() {
-            for right in &spans[index + 1..] {
-                if left.2 == right.2 {
-                    continue;
-                }
-                let low = left.0.max(right.0).max(start_date);
-                let high = left.1.min(right.1).min(end_date);
-                if low <= high {
-                    return Err(ResolveError::unavailable(
-                        "same_symbol_exchange_ambiguous",
-                    ));
-                }
+    // Two distinct security keys that are simultaneously valid inside the
+    // request are never guessed, whether or not an exchange hint was supplied.
+    // Non-overlapping registered lives (case 2a) are resolved below instead.
+    let spans: Vec<(NaiveDate, NaiveDate, &str)> = candidates
+        .iter()
+        .map(|record| {
+            (
+                record.valid_from.unwrap_or(NaiveDate::MIN),
+                record.valid_to.unwrap_or(NaiveDate::MAX),
+                record.security_key().as_str(),
+            )
+        })
+        .collect();
+    for (index, left) in spans.iter().enumerate() {
+        for right in &spans[index + 1..] {
+            if left.2 == right.2 {
+                continue;
+            }
+            let low = left.0.max(right.0).max(start_date);
+            let high = left.1.min(right.1).min(end_date);
+            if low <= high {
+                return Err(ResolveError::unavailable(
+                    "same_symbol_exchange_ambiguous",
+                ));
             }
         }
     }
 
+    let revision = map.revision();
     let resolve = |record: &IdentityRecord,
                    effective_start: NaiveDate,
                    effective_end: NaiveDate,
                    warnings: Vec<ResolveWarning>,
                    prior_lifecycle_registered: bool| ResolvedUsCoordinate {
         record: record.clone(),
-        requested_symbol: symbol.to_owned(),
+        requested_symbol: symbol.clone(),
+        identity_map_revision: revision,
         effective_start,
         effective_end,
         warnings,
         prior_lifecycle_registered,
     };
+    let provisional = |record: &IdentityRecord| {
+        if is_synthetic(record) || record.grade == AttributionGrade::FinalProven {
+            Vec::new()
+        } else {
+            vec![ResolveWarning::ProvisionalUnverified]
+        }
+    };
 
-    // Cases 0a/0b/0c: a lifecycle with no proven start boundary.
-    if let Some(open) = candidates.iter().find(|record| record.valid_from.is_none()) {
-        let warnings =
-            if is_synthetic(open) || open.grade == AttributionGrade::FinalProven {
-                Vec::new()
-            } else {
-                vec![ResolveWarning::ProvisionalUnverified]
-            };
-        return Ok(resolve(open, start_date, end_date, warnings, false));
-    }
-
-    // At least one case 1..4 record has a proven start.
+    // Every record is one interval [valid_from or MIN, valid_to or MAX]; a
+    // missing start must never hide a proven end or a following life.
     if let Some(active) = candidates
         .iter()
         .copied()
         .find(|record| active_at_end(record, end_date))
     {
-        let from = active.valid_from.expect("proven start");
         let successor = candidates.iter().any(|record| {
             record
                 .valid_from
                 .is_some_and(|other| active.valid_to.is_some_and(|to| other > to))
         });
+        let closed_history = active.valid_to.is_some() && successor;
+        let Some(from) = active.valid_from else {
+            // Cases 0a/0b/0c: no proven start. A proven close plus a follow-on
+            // life is still a selected historical (closed) lifecycle.
+            if closed_history {
+                return Ok(resolve(
+                    active,
+                    start_date,
+                    end_date,
+                    vec![ResolveWarning::HistoricalLifecycleSelected],
+                    false,
+                ));
+            }
+            return Ok(resolve(active, start_date, end_date, provisional(active), false));
+        };
         if start_date >= from {
-            if active.valid_to.is_some() && successor {
+            if closed_history {
                 // Case 3: request lies wholly inside a registered closed life.
                 return Ok(resolve(
                     active,
@@ -448,18 +478,16 @@ pub(crate) fn resolve_in_map(
         }
         // Case 2a/2b: request starts before the active life begins.
         let prior_registered = candidates.iter().any(|record| {
-            record.valid_from.is_some_and(|other| other < from)
+            record.valid_from.is_none_or(|other| other < from)
                 && record
                     .valid_to
                     .is_some_and(|to| to >= start_date && to < from)
         });
-        return Ok(resolve(
-            active,
-            from,
-            end_date,
-            vec![ResolveWarning::LifecycleClipped],
-            prior_registered,
-        ));
+        let mut warnings = vec![ResolveWarning::LifecycleClipped];
+        if closed_history {
+            warnings.push(ResolveWarning::HistoricalLifecycleSelected);
+        }
+        return Ok(resolve(active, from, end_date, warnings, prior_registered));
     }
 
     // No life is active at end_date.
@@ -472,27 +500,24 @@ pub(crate) fn resolve_in_map(
             "prior_ticker_lifecycle_unregistered",
         ));
     }
-    // Case 4: the last registered life closed before end_date.
+    // Case 4: the last registered life closed before end_date. A missing start
+    // still bounds the end; never return a delisted life beyond valid_to.
     let Some(old) = candidates
         .iter()
         .copied()
-        .filter(|record| record.valid_from.is_some_and(|from| from <= end_date))
-        .max_by_key(|record| record.valid_from)
+        .filter(|record| record.valid_from.is_none_or(|from| from <= end_date))
+        .max_by_key(|record| (record.valid_to, record.valid_from))
     else {
         return Err(ResolveError::unavailable("no_active_ticker_lifecycle"));
     };
-    let from = old.valid_from.expect("proven start");
     let Some(to) = old.valid_to else {
         return Err(ResolveError::unavailable("no_active_ticker_lifecycle"));
     };
+    let from = old.valid_from.unwrap_or(NaiveDate::MIN);
     if start_date <= to {
-        return Ok(resolve(
-            old,
-            start_date.max(from),
-            to,
-            vec![ResolveWarning::DelistedBeforeEndDate],
-            false,
-        ));
+        let mut warnings = vec![ResolveWarning::DelistedBeforeEndDate];
+        warnings.extend(provisional(old));
+        return Ok(resolve(old, start_date.max(from), to, warnings, false));
     }
     Err(ResolveError::unavailable("no_active_ticker_lifecycle"))
 }
@@ -657,27 +682,27 @@ pub(crate) fn classify_row_for_record(
         return Ok(Keep);
     }
 
-    let Some(from) = record.valid_from else {
-        return Ok(Keep);
-    };
-    if period_bar {
-        if bucket_end < from {
+    if let Some(from) = record.valid_from {
+        if period_bar {
+            if bucket_end < from {
+                return Ok(Quarantine(if record.valid_to.is_none() {
+                    QuarantineReason::PriorLifecycleUnregisteredQuarantined
+                } else {
+                    QuarantineReason::OutsideProvenLifecycle
+                }));
+            }
+            if bucket_start < from && from <= bucket_end {
+                return Ok(Quarantine(QuarantineReason::BoundaryStraddlingPeriodBar));
+            }
+        } else if date < from {
             return Ok(Quarantine(if record.valid_to.is_none() {
                 QuarantineReason::PriorLifecycleUnregisteredQuarantined
             } else {
                 QuarantineReason::OutsideProvenLifecycle
             }));
         }
-        if bucket_start < from && from <= bucket_end {
-            return Ok(Quarantine(QuarantineReason::BoundaryStraddlingPeriodBar));
-        }
-    } else if date < from {
-        return Ok(Quarantine(if record.valid_to.is_none() {
-            QuarantineReason::PriorLifecycleUnregisteredQuarantined
-        } else {
-            QuarantineReason::OutsideProvenLifecycle
-        }));
     }
+    // A proven end bounds rows even when the start is unknown.
     if let Some(to) = record.valid_to {
         if period_bar {
             if bucket_start > to {

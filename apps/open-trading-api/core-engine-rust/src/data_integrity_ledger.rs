@@ -2459,9 +2459,14 @@ fn series_key_from_path(root: &Path, path: &Path) -> Option<SeriesKey> {
         [market, timeframe, _] if market == "us" && timeframe != "by-id" => {
             Some(make("equity_us", "us", "regular", timeframe, market))
         }
-        [market, family, timeframe, _] if market == "us" && family == "by-id" => {
+        [market, family, timeframe, _]
+            if market == "us"
+                && family == "by-id"
+                && crate::us_ticker_identity::coords::valid_period(timeframe) =>
+        {
             // The stem must be a v1 security key; a stray legacy-shaped name
-            // under by-id is not a series the ledger will adopt.
+            // under by-id is not a series the ledger will adopt. The period is
+            // validated exactly like the coordinate parser.
             symbol
                 .parse::<crate::us_ticker_identity::UsSecurityKey>()
                 .ok()?;
