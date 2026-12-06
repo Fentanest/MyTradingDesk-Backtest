@@ -67,6 +67,7 @@ from .strategy_support import (
     collect_lean_unsupported_strategy_features,
     validate_lean_document,
 )
+from .us_identity import collect_identity_warnings
 
 logger = logging.getLogger(__name__)
 
@@ -893,16 +894,18 @@ class LeanBacktestService:
             await self.jobs.update(
                 job_id, progress=40, append_log="미국 주식 시세 데이터를 준비하고 있습니다."
             )
-            data_warnings = await self._prepare_us_data(
-                workspace=workspace,
-                symbols=request.symbols,
-                start_date=start_date,
-                end_date=end_date,
-                interval=request.interval,
-                mode=request.mode,
-                series_refs=series_refs,
-                signal_start=start_date,
-            )
+            with collect_identity_warnings() as identity_warnings:
+                data_warnings = await self._prepare_us_data(
+                    workspace=workspace,
+                    symbols=request.symbols,
+                    start_date=start_date,
+                    end_date=end_date,
+                    interval=request.interval,
+                    mode=request.mode,
+                    series_refs=series_refs,
+                    signal_start=start_date,
+                )
+            data_warnings.extend(identity_warnings)
         from .forming import prepare_forming
         await prepare_forming(self.candle_store, workspace, request.symbols, references,
                               interval, preparation.data_start, end_date,
