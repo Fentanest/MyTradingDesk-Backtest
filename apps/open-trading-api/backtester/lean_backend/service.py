@@ -907,9 +907,16 @@ class LeanBacktestService:
                 )
             data_warnings.extend(identity_warnings)
         from .forming import prepare_forming
-        await prepare_forming(self.candle_store, workspace, request.symbols, references,
-                              interval, preparation.data_start, end_date,
-                              market, self._load_equity_intraday)
+        if market == "us":
+            with collect_identity_warnings() as forming_warnings:
+                await prepare_forming(self.candle_store, workspace, request.symbols, references,
+                                      interval, preparation.data_start, end_date,
+                                      market, self._load_equity_intraday)
+            data_warnings.extend(forming_warnings)
+        else:
+            await prepare_forming(self.candle_store, workspace, request.symbols, references,
+                                  interval, preparation.data_start, end_date,
+                                  market, self._load_equity_intraday)
         benchmark_symbol = await self._prepare_result_benchmark_data(
             job_id, workspace, market, request.interval, start_date, end_date
         )
