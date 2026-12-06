@@ -58,6 +58,15 @@ struct HistoricalSeriesSpec<'a> {
     to_ts: Option<i64>,
 }
 
+/// Probe-side US identity resolution. `Legacy` keeps the pre-migration read;
+/// `Unavailable` is the LEAN 2B-2 empty result for a life that cannot serve the
+/// request; `ById` carries the single resolved coordinate.
+enum UsProbeCoordinate {
+    Legacy,
+    Unavailable,
+    ById(crate::us_ticker_identity::coords::ResolvedUsCoordinate),
+}
+
 /// Market data, not separate loader pipelines. Raw adapters retain each store's
 /// codec and provider labels. Visibility is an explicit input:
 /// W/M/Y use calculation instants; raw date labels remain the daily view.
@@ -265,7 +274,11 @@ impl ProvenHistoricalLoader {
         let Some(period) = crate::store_timeframe::backtest_backing_period(timeframe, inputs.allow_1m_fallback) else {
             return Ok(vec![]);
         };
-        let key = crate::historical_reader::HistoricalKey {
+        let probe = self.us_probe_coordinate(root, symbol)?;
+        if matches!(probe, UsProbeCoordinate::Unavailable) {
+            return Ok(vec![]);
+        }
+        let mut key = crate::historical_reader::HistoricalKey {
             asset: if self.request.is_us() { crate::historical_reader::AssetClass::EquityUs } else { crate::historical_reader::AssetClass::EquityKr },
             market,
             symbol: if self.request.is_us() { symbol.to_ascii_uppercase() } else { symbol.into() },
@@ -273,6 +286,10 @@ impl ProvenHistoricalLoader {
             physical_id: None,
             identity_map_revision: None,
         };
+        if let UsProbeCoordinate::ById(resolved) = &probe {
+            key.physical_id = Some(resolved.security_key().as_str().to_owned());
+            key.identity_map_revision = Some(resolved.identity_map_revision);
+        }
         if crate::historical_reader::read_optional(root, key, false).map_err(|e| e.to_string())?.is_none() {
             return Ok(vec![]);
         }
@@ -287,10 +304,64 @@ impl ProvenHistoricalLoader {
         let inputs = equity_store_inputs(&market)?;
         let spec = HistoricalSeriesSpec {asset:if self.request.is_us() {crate::historical_reader::AssetClass::EquityUs} else {crate::historical_reader::AssetClass::EquityKr},
             market:&market,symbol,timeframe,from_ts:None,to_ts:None};
-        let key = crate::historical_reader::HistoricalKey {asset:spec.asset,market:market.clone(),symbol:symbol.to_ascii_uppercase(),timeframe:timeframe.into(), physical_id: None, identity_map_revision: None };
+        let probe = self.us_probe_coordinate(root, symbol)?;
+        if matches!(probe, UsProbeCoordinate::Unavailable) {
+            return Ok(vec![]);
+        }
+        let mut key = crate::historical_reader::HistoricalKey {asset:spec.asset,market:market.clone(),symbol:symbol.to_ascii_uppercase(),timeframe:timeframe.into(), physical_id: None, identity_map_revision: None };
+        if let UsProbeCoordinate::ById(resolved) = &probe {
+            key.physical_id = Some(resolved.security_key().as_str().to_owned());
+            key.identity_map_revision = Some(resolved.identity_map_revision);
+        }
         if crate::historical_reader::read_optional(root,key.clone(),false).map_err(|e|e.to_string())?.is_none(){return Ok(vec![]);}
         let (rows,_) = self.load(root,key.clone(),format!("backtest:native-labels:{timeframe}"),|| (inputs.read_period)(self,root,&key,&spec))?;
+        let rows = if let UsProbeCoordinate::ById(resolved) = &probe {
+            classify_by_id_rows(root, &resolved.record, timeframe, rows)?
+        } else {
+            rows
+        };
         Ok(filter_backtest_minutes(rows,&self.request,CandleInterval::Minute(1)).iter().map(|row|row.ts).collect())
+    }
+
+    /// Probe-side US coordinate. `Unavailable` is the LEAN 2B-2 contract for an
+    /// absent/closed-before-request life; conflicts, ambiguity and map/layout
+    /// damage stay fail-closed. Probes never record result warnings.
+    fn us_probe_coordinate(
+        &self,
+        root: &str,
+        symbol: &str,
+    ) -> Result<UsProbeCoordinate, String> {
+        use crate::us_ticker_identity::coords::{self, UsStoreLayout};
+        if !self.request.is_us() {
+            return Ok(UsProbeCoordinate::Legacy);
+        }
+        match coords::detect_layout(root).map_err(|error| format!("{error:#}"))? {
+            UsStoreLayout::ByIdV1 { .. } => {}
+            UsStoreLayout::LegacyV0 | UsStoreLayout::Empty => {
+                return Ok(UsProbeCoordinate::Legacy)
+            }
+        }
+        let (start, end) = self.request_dates()?;
+        match coords::resolve_us_coordinate(root, symbol, None, start, end) {
+            Ok(resolved) => Ok(UsProbeCoordinate::ById(resolved)),
+            Err(error)
+                if error.code().contains("no_active_ticker_lifecycle")
+                    || error
+                        .code()
+                        .contains("prior_ticker_lifecycle_unregistered") =>
+            {
+                Ok(UsProbeCoordinate::Unavailable)
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn request_dates(&self) -> Result<(chrono::NaiveDate, chrono::NaiveDate), String> {
+        let parse = |raw: &str| {
+            chrono::NaiveDate::parse_from_str(&normalize_date(raw), "%Y%m%d")
+                .map_err(|error| format!("historical_data_unavailable: invalid date {raw}: {error}"))
+        };
+        Ok((parse(&self.request.start_date)?, parse(&self.request.end_date)?))
     }
 
     fn load_historical_series(
@@ -397,7 +468,7 @@ impl ProvenHistoricalLoader {
             }
         })?;
         if let Some(resolved) = &resolved {
-            raw = filter_by_id_rows(data_root, resolved, &period, raw)?;
+            raw = filter_by_id_rows(data_root, resolved, &period, raw, spec.from_ts.is_some())?;
             raw.retain(|row| {
                 spec.from_ts.is_none_or(|ts| row.ts >= ts)
                     && spec.to_ts.is_none_or(|ts| row.ts <= ts)
@@ -479,6 +550,7 @@ fn filter_by_id_rows(
     resolved: &crate::us_ticker_identity::coords::ResolvedUsCoordinate,
     period: &str,
     raw: Vec<Candle>,
+    clip_start: bool,
 ) -> Result<Vec<Candle>, String> {
     use crate::us_ticker_identity::coords::{self, RowAttribution};
     let mut kept = Vec::with_capacity(raw.len());
@@ -492,10 +564,37 @@ fn filter_by_id_rows(
         let Some(date) = us_row_date(period, candle.ts) else {
             continue;
         };
-        if date < resolved.effective_start || date > resolved.effective_end {
+        // An unbounded prepared-equity read keeps the same proven life's
+        // pre-request warmup bars; only an explicit window clips its start.
+        if clip_start && date < resolved.effective_start {
+            continue;
+        }
+        if date > resolved.effective_end {
             continue;
         }
         kept.push(candle);
+    }
+    Ok(kept)
+}
+
+/// Probe reads keep only rows the resolved life owns; they never expose
+/// pre-listing, post-delisting or synthetic rows as native labels.
+fn classify_by_id_rows(
+    data_root: &str,
+    record: &crate::us_ticker_identity::identity_map::IdentityRecord,
+    period: &str,
+    raw: Vec<Candle>,
+) -> Result<Vec<Candle>, String> {
+    use crate::us_ticker_identity::coords::{self, RowAttribution};
+    let mut kept = Vec::with_capacity(raw.len());
+    for candle in raw {
+        if matches!(
+            coords::classify_row_for_record(data_root, record, period, &candle)
+                .map_err(|error| format!("{error:#}"))?,
+            RowAttribution::Keep
+        ) {
+            kept.push(candle);
+        }
     }
     Ok(kept)
 }
@@ -2012,6 +2111,81 @@ mod b33b_s2b_tests {
             error.contains("historical_data_unavailable: pending_boundary_verification"),
             "{error}"
         );
+    }
+
+    fn minute_candle(day: &str, time: &str) -> Candle {
+        let ts = crate::us_session::local_yyyymmdd_hhmmss_to_epoch(
+            &day.replace('-', ""),
+            time,
+        );
+        Candle::new(ts, 10.0, 11.0, 9.0, 10.5, 100.0)
+    }
+
+    /// Blockers 1/2: probes read the by-id coordinate and only the resolved
+    /// life's rows; prepared-equity warmup bars after `valid_from` survive.
+    #[tokio::test]
+    async fn b33b_s2b_optional_probes_read_by_id_and_prepared_keeps_warmup() {
+        let fixture = ByIdFixture::new();
+        let root = fixture.root();
+        let old = life("S2BPROB", 1, "2020-01-01", Some("2020-12-31"));
+        let new = life("S2BPROB", 2, "2021-01-01", None);
+        let old_key = old.security_key().clone();
+        let new_key = new.security_key().clone();
+        fixture.store().register(old).unwrap();
+        fixture.store().register(new).unwrap();
+        fixture.write(
+            "D",
+            &old_key,
+            &[day_candle("2020-06-01"), day_candle("2020-06-02")],
+        );
+        fixture.write("D", &new_key, &[day_candle("2021-02-01")]);
+        let pre_life = minute_candle("2019-12-31", "100000");
+        let first = minute_candle("2020-06-01", "100000");
+        let second = minute_candle("2020-06-02", "100000");
+        let unrelated = minute_candle("2021-02-01", "100000");
+        fixture.write("1m", &old_key, &[pre_life, first, second]);
+        fixture.write("1m", &new_key, &[unrelated]);
+
+        let probe = us_req("S2BPROB", "2020-06-01", "2020-06-30");
+        let loader = ProvenHistoricalLoader::capture(root, &probe).unwrap();
+        let optional = loader.optional_equity(root, "S2BPROB", "1d").unwrap();
+        assert_eq!(
+            optional.iter().map(|candle| candle.ts).collect::<Vec<_>>(),
+            vec![day_ts("2020-06-01"), day_ts("2020-06-02")]
+        );
+        let labels = loader.native_minute_labels(root, "S2BPROB", "1m").unwrap();
+        assert_eq!(labels, vec![first.ts, second.ts]);
+
+        // Prepared-equity warmup: same proven life before request.start, while
+        // the pre-listing row and the later life stay excluded.
+        let warmup = life("S2BPREP", 1, "2024-01-01", None);
+        let warmup_key = warmup.security_key().clone();
+        fixture.store().register(warmup).unwrap();
+        fixture.write(
+            "D",
+            &warmup_key,
+            &[
+                day_candle("2023-12-15"),
+                day_candle("2024-01-10"),
+                day_candle("2024-01-20"),
+                day_candle("2024-02-01"),
+                day_candle("2024-02-02"),
+                day_candle("2024-02-05"),
+            ],
+        );
+        let prepared_req = us_req("S2BPREP", "2024-02-01", "2024-02-05");
+        let prepared_loader = ProvenHistoricalLoader::capture(root, &prepared_req).unwrap();
+        let (rows, diagnostic) = prepared_loader
+            .prepared_equity(root, "S2BPREP", "1d", "self", 2)
+            .unwrap();
+        assert_eq!(diagnostic.acquired_preroll_bars, 2);
+        let stamps: Vec<_> = rows.iter().map(|candle| candle.ts).collect();
+        assert_eq!(stamps.first(), Some(&day_ts("2024-01-10")));
+        assert!(stamps.contains(&day_ts("2024-01-10")));
+        assert!(stamps.contains(&day_ts("2024-01-20")));
+        assert!(!stamps.contains(&day_ts("2023-12-15")));
+        assert!(stamps.contains(&day_ts("2024-02-01")));
+        assert!(stamps.contains(&day_ts("2024-02-05")));
     }
 }
 

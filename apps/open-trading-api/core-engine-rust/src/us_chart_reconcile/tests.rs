@@ -2889,3 +2889,85 @@ async fn uc3_wmy_newer_value_for_same_coordinate_during_run_requeues() {
     );
     mock.server.abort();
 }
+
+/// Blockers 3: by-id reconcile resolves the immutable key, treats a missing or
+/// empty Case 3 file as `ticker_lifecycle_unproven`, and its memo generation
+/// changes when the by-id CSV is atomically replaced.
+#[test]
+fn b33b_s2b_reconcile_by_id_case3_missing_and_generation_change() {
+    use crate::us_ticker_identity::coords;
+    use crate::us_ticker_identity::identity_map::{
+        AttributionGrade, IdentityMapStore, IdentityRecord, ValidityBasis,
+    };
+
+    fn record(
+        symbol: &str,
+        generation: u16,
+        from: &str,
+        to: Option<&str>,
+    ) -> IdentityRecord {
+        let mut record =
+            IdentityRecord::new(symbol, "NAS", None, None, None, generation).unwrap();
+        record.valid_from = Some(d(from));
+        record.valid_to = to.map(d);
+        record.validity_basis = ValidityBasis::RegistryOverride;
+        record.grade = AttributionGrade::FinalProven;
+        record.evidence_urls = vec!["https://example.test/filing".into()];
+        record
+    }
+
+    fn row(day: &str) -> String {
+        let ts = d(&day.replace('-', ""))
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        crate::candle_csv::Row::legacy(Candle::new(ts, 100.0, 101.0, 99.0, 100.5, 10.0))
+            .encode()
+    }
+
+    let root_dir = root("b33b-s2b-byid");
+    let root = root_dir.as_str().to_owned();
+    coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+    let store = IdentityMapStore::new(&coords::identity_dir(&root));
+    let old = record("S2BREC", 1, "2020-01-01", Some("2020-12-31"));
+    let new = record("S2BREC", 2, "2021-01-01", None);
+    let key = old.security_key().clone();
+    store.register(old).unwrap();
+    store.register(new).unwrap();
+
+    let path = coords::by_id_csv_path(&root, "D", &key).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, [row("2020-06-01"), row("2020-06-02")].concat()).unwrap();
+
+    let rows = read_store_window(&root, "D", "S2BREC", "20200601", "20200630").unwrap();
+    assert_eq!(rows.len(), 2);
+
+    let before = store_generation(&root, "D", "S2BREC");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let replacement = path.with_extension("next");
+    std::fs::write(
+        &replacement,
+        [row("2020-06-01"), row("2020-06-02"), row("2020-06-03")].concat(),
+    )
+    .unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+    let after = store_generation(&root, "D", "S2BREC");
+    assert_ne!(before, after, "by-id CSV replacement must invalidate the memo");
+
+    // Case 3 selected life with no stored bytes fails closed.
+    std::fs::write(&path, b"").unwrap();
+    let empty = read_store_window(&root, "D", "S2BREC", "20200601", "20200630")
+        .unwrap_err();
+    assert!(
+        empty.contains("historical_data_unavailable: ticker_lifecycle_unproven"),
+        "{empty}"
+    );
+    std::fs::remove_file(&path).unwrap();
+    let missing = read_store_window(&root, "D", "S2BREC", "20200601", "20200630")
+        .unwrap_err();
+    assert!(
+        missing.contains("historical_data_unavailable: ticker_lifecycle_unproven"),
+        "{missing}"
+    );
+}

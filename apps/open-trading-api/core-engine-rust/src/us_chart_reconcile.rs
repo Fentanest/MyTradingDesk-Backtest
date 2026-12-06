@@ -451,7 +451,12 @@ fn store_generation(data_root: &str, period: &str, symbol: &str) -> String {
             crate::us_ticker_identity::coords::identity_dir(data_root)
                 .join("identity-map.json"),
         );
-        return format!("by-id:{marker}:{identity_map}");
+        let by_id_period = crate::us_candle_store::us_store_dir(data_root)
+            .join("by-id")
+            .join(period);
+        let by_id = generation(by_id_period.clone());
+        let commit = crate::candle_wal::commit_generation(&by_id_period);
+        return format!("by-id:{marker}:{identity_map}:{by_id}:{commit}");
     }
     store_path(data_root, period, symbol)
         .and_then(|path| std::fs::metadata(path).ok())
@@ -501,9 +506,28 @@ pub(crate) fn read_store_window(
             None,
         ),
     };
+    let case3 = identity.as_ref().is_some_and(|resolved| {
+        resolved
+            .warnings
+            .contains(&crate::us_ticker_identity::coords::ResolveWarning::HistoricalLifecycleSelected)
+    });
     let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Ok(file) => {
+            if case3 && std::fs::metadata(&path).map_or(true, |meta| meta.len() == 0) {
+                return Err(
+                    "historical_data_unavailable: ticker_lifecycle_unproven".into(),
+                );
+            }
+            file
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if case3 {
+                return Err(
+                    "historical_data_unavailable: ticker_lifecycle_unproven".into(),
+                );
+            }
+            return Ok(vec![]);
+        }
         Err(error) => return Err(format!("store_read_error: {error}")),
     };
     let minute = is_minute(period);
