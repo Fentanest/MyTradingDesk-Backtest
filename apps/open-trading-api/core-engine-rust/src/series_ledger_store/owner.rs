@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, LazyLock, Mutex, Weak,
@@ -86,6 +86,42 @@ impl Drop for Ticket {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ReadinessFileSig {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+    mode: u32,
+}
+
+fn readiness_file_sig(path: &Path) -> Option<ReadinessFileSig> {
+    let m = std::fs::metadata(path).ok()?;
+    Some(ReadinessFileSig {
+        dev: m.dev(),
+        ino: m.ino(),
+        len: m.len(),
+        mtime: (m.mtime(), m.mtime_nsec()),
+        ctime: (m.ctime(), m.ctime_nsec()),
+        mode: m.mode(),
+    })
+}
+
+#[derive(Clone)]
+pub(crate) struct ReadinessSnapshot {
+    pub selection: reader::StoreSelection,
+    files: Vec<(PathBuf, Option<ReadinessFileSig>)>,
+}
+
+impl ReadinessSnapshot {
+    fn current(&self) -> bool {
+        self.files
+            .iter()
+            .all(|(path, before)| &readiness_file_sig(path) == before)
+    }
+}
+
 pub struct StoreHandle {
     pub(crate) root: Dir,
     maintenance_root: String,
@@ -104,6 +140,7 @@ pub struct StoreHandle {
     pub(crate) metadata_publication: Mutex<()>,
     coordinate_locks: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     hot_projection_count: AtomicUsize,
+    readiness_cache: Mutex<Option<ReadinessSnapshot>>,
     _memory: Ticket,
 }
 impl StoreHandle {
@@ -232,6 +269,7 @@ impl StoreHandle {
             metadata_publication: Mutex::new(()),
             coordinate_locks: Mutex::new(BTreeMap::new()),
             hot_projection_count: AtomicUsize::new(0),
+            readiness_cache: Mutex::new(None),
             _memory: memory,
         });
         handle.assert_owner()?;
@@ -327,6 +365,46 @@ impl StoreHandle {
     }
     pub(crate) fn audit_pending(&self, coordinate: &str) -> Result<bool> {
         Ok(self.recovery_pending.try_lock().map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "audit pending busy"))?.contains_key(coordinate))
+    }
+    /// Record the validated selection and the exact files that authorized it.
+    /// The health path reuses this snapshot only while every signature is
+    /// unchanged; it never promotes a changed or unvalidated store.
+    pub(crate) fn record_readiness(
+        &self,
+        selection: reader::StoreSelection,
+        root: Option<&format::MetadataRootV2>,
+    ) {
+        let base = Path::new(&self.maintenance_root).join(paths::NAMESPACE);
+        let files = match selection {
+            reader::StoreSelection::New => {
+                let mut files = vec![(base.join("ACTIVE.json"), readiness_file_sig(&base.join("ACTIVE.json")))];
+                if let Some(root) = root {
+                    let ref_path = base.join(paths::root_ref(&root.ledger_epoch, root.metadata_generation));
+                    files.push((ref_path.clone(), readiness_file_sig(&ref_path)));
+                }
+                files
+            }
+            reader::StoreSelection::Legacy | reader::StoreSelection::NoStore => {
+                let active = base.join("ACTIVE.json");
+                let legacy = Path::new(&self.maintenance_root).join(paths::LEGACY);
+                vec![
+                    (active.clone(), readiness_file_sig(&active)),
+                    (legacy.clone(), readiness_file_sig(&legacy)),
+                ]
+            }
+        };
+        if let Ok(mut cache) = self.readiness_cache.lock() {
+            *cache = Some(ReadinessSnapshot { selection, files });
+        }
+    }
+    pub(crate) fn cached_readiness(&self) -> Option<ReadinessSnapshot> {
+        let cache = self.readiness_cache.lock().ok()?;
+        cache.as_ref().filter(|snapshot| snapshot.current()).cloned()
+    }
+    pub(crate) fn clear_readiness(&self) {
+        if let Ok(mut cache) = self.readiness_cache.lock() {
+            *cache = None;
+        }
     }
     pub fn try_read_view(self: &Arc<Self>) -> Result<reader::ReadView> {
         reader::ReadView::open(self.shared()?)

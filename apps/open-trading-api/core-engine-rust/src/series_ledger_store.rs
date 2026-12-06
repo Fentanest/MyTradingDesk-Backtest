@@ -135,6 +135,14 @@ pub struct Startup {
     pub owner: Option<std::sync::Arc<StoreHandle>>,
     pub error: Option<String>,
 }
+fn failure_scope(reason: &str) -> &'static str {
+    if reason.contains("recovery_scope_unresolved:") {
+        "scope_unresolved"
+    } else {
+        "global_trust"
+    }
+}
+
 impl Startup {
     pub fn acquire(root: &str) -> Self {
         let result = paths::Dir::create_root(std::path::Path::new(root))
@@ -156,40 +164,60 @@ impl Startup {
             .as_ref()
             .map(|owner| owner.recovery_status())
             .unwrap_or_else(|| serde_json::json!({"pending_count":0,"pending_reasons":{}}));
-        let result = self
-            .owner
-            .as_ref()
-            .ok_or_else(|| StoreError::new(ErrorKind::OwnerMismatch, "owner unavailable"))
-            .and_then(|owner| {
-                owner.check_startup_write()?;
-                owner.try_read_view()
-            });
-        match (self.error.as_ref(), result) {
-            (None, Ok(view)) => {
-                status["ready"] = serde_json::json!(true);
-                status["selection"] = serde_json::json!(format!("{:?}", view.selection()));
-                status["write"] = serde_json::json!(if view.selection() == StoreSelection::New {
-                    "new"
-                } else {
-                    "old"
-                });
-            }
-            (error, result) => {
-                status["ready"] = serde_json::json!(false);
-                let reason = error
-                    .cloned()
-                    .unwrap_or_else(|| result.err().unwrap().to_string());
-                status["failure_scope"] =
-                    serde_json::json!(if reason.contains("recovery_scope_unresolved:") {
-                        "scope_unresolved"
-                    } else {
-                        "global_trust"
-                    });
-                status["reason"] = serde_json::json!(reason);
-            }
+        let Some(owner) = self.owner.as_ref() else {
+            status["ready"] = serde_json::json!(false);
+            status["failure_scope"] = serde_json::json!("global_trust");
+            status["reason"] = serde_json::json!("owner unavailable");
+            return status;
+        };
+        if let Some(error) = self.error.as_ref() {
+            owner.clear_readiness();
+            status["ready"] = serde_json::json!(false);
+            status["failure_scope"] = serde_json::json!(failure_scope(error));
+            status["reason"] = serde_json::json!(error);
+            return status;
         }
+        if let Err(error) = owner.check_startup_write().and_then(|_| owner.assert_owner()) {
+            owner.clear_readiness();
+            let reason = error.to_string();
+            status["ready"] = serde_json::json!(false);
+            status["failure_scope"] = serde_json::json!(failure_scope(&reason));
+            status["reason"] = serde_json::json!(reason);
+            return status;
+        }
+        let selection = match owner.try_read_view() {
+            Ok(view) => {
+                let selection = view.selection();
+                owner.record_readiness(selection, view.root());
+                selection
+            }
+            Err(error)
+                if error.kind == ErrorKind::GenerationBusy
+                    && owner.cached_readiness().is_some() =>
+            {
+                let snapshot = owner.cached_readiness().expect("snapshot checked");
+                status["readiness_source"] = serde_json::json!("snapshot");
+                snapshot.selection
+            }
+            Err(error) => {
+                owner.clear_readiness();
+                status["ready"] = serde_json::json!(false);
+                let reason = error.to_string();
+                status["failure_scope"] = serde_json::json!(failure_scope(&reason));
+                status["reason"] = serde_json::json!(reason);
+                return status;
+            }
+        };
+        status["ready"] = serde_json::json!(true);
+        status["selection"] = serde_json::json!(format!("{selection:?}"));
+        status["write"] = serde_json::json!(if selection == StoreSelection::New {
+            "new"
+        } else {
+            "old"
+        });
         status
     }
+
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

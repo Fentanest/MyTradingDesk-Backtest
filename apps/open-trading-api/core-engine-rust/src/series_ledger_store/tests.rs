@@ -3263,3 +3263,108 @@ fn u28d_f1_active_v2_restart_after_delete_settles_and_keeps_later_kis_rows() {
     assert_eq!(fs::read(path).unwrap(), before);
     fs::remove_dir_all(bundle.parent().unwrap().parent().unwrap()).unwrap();
 }
+
+#[test]
+fn readiness_reuses_last_confirmed_selection_while_parser_is_occupied() {
+    let (_data, handle, _root) = test_empty_physical_store();
+    let startup = Startup {
+        owner: Some(handle.clone()),
+        error: None,
+    };
+    assert_eq!(startup.readiness()["ready"], true);
+    let _parse = handle.parse.lock().unwrap();
+    let ready = startup.readiness();
+    assert_eq!(ready["ready"], true);
+    assert_eq!(ready["readiness_source"], "snapshot");
+    let response = crate::health_ready_response(
+        serde_json::json!({"status":"ready"}),
+        &startup,
+    );
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+}
+
+#[test]
+fn readiness_does_not_promote_before_the_first_confirmation() {
+    let (_data, handle, _root) = test_empty_physical_store();
+    let startup = Startup {
+        owner: Some(handle.clone()),
+        error: None,
+    };
+    let _parse = handle.parse.lock().unwrap();
+    let not_ready = startup.readiness();
+    assert_eq!(not_ready["ready"], false);
+    assert!(not_ready["reason"].as_str().is_some());
+}
+
+#[test]
+fn readiness_rejects_a_changed_active_while_parser_is_occupied() {
+    let (_data, handle, root) = test_empty_physical_store();
+    let startup = Startup {
+        owner: Some(handle.clone()),
+        error: None,
+    };
+    assert_eq!(startup.readiness()["ready"], true);
+    write(Path::new(&root).join(paths::NAMESPACE).join("ACTIVE.json"), b"{");
+    let _parse = handle.parse.lock().unwrap();
+    let not_ready = startup.readiness();
+    assert_eq!(not_ready["ready"], false);
+}
+
+#[test]
+fn readiness_rejects_blocked_startup_writes_while_parser_is_occupied() {
+    let (_data, handle, _root) = test_empty_physical_store();
+    let startup = Startup {
+        owner: Some(handle.clone()),
+        error: None,
+    };
+    assert_eq!(startup.readiness()["ready"], true);
+    handle.block_startup_writes("test startup write block".into());
+    let _parse = handle.parse.lock().unwrap();
+    let not_ready = startup.readiness();
+    assert_eq!(not_ready["ready"], false);
+    assert!(not_ready["reason"].as_str().unwrap().contains("test startup write block"));
+}
+
+#[test]
+fn concurrent_readiness_with_parser_contention_stays_ready() {
+    use std::sync::atomic::AtomicBool;
+    let (_data, handle, _root) = test_empty_physical_store();
+    let startup = Arc::new(Startup {
+        owner: Some(handle.clone()),
+        error: None,
+    });
+    assert_eq!(startup.readiness()["ready"], true);
+    let stop = Arc::new(AtomicBool::new(false));
+    let locker = {
+        let handle = handle.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                drop(handle.parse.lock().unwrap());
+                std::thread::yield_now();
+            }
+        })
+    };
+    let mut workers = Vec::new();
+    for _ in 0..8 {
+        let startup = startup.clone();
+        workers.push(std::thread::spawn(move || {
+            let mut not_ready = 0usize;
+            for _ in 0..200 {
+                let response = crate::health_ready_response(
+                    serde_json::json!({"status":"ready"}),
+                    &startup,
+                );
+                if response.status() != axum::http::StatusCode::OK {
+                    not_ready += 1;
+                }
+            }
+            not_ready
+        }));
+    }
+    let failures: usize = workers.into_iter().map(|worker| worker.join().unwrap()).sum();
+    stop.store(true, Ordering::SeqCst);
+    locker.join().unwrap();
+    assert_eq!(failures, 0, "readiness returned 503 under parser contention");
+}
+
