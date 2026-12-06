@@ -23,7 +23,7 @@ python3 scripts/codex_direct.py doctor
 
 프로그램은 원문·해시·개수·검사 영수증·누적 상태를 기록한다. 정식 검수자가 전체 요구사항·소스·증거를 직접 대조한다. shell 문자열을 eval하지 않는다. 자동 Stop hook·daemon은 설치하지 않는다.
 
-총괄이 묶음을 맡긴 부총괄 Neon이 구현자를 지시하고 검수한다. 구현은 Sol이 주력이고 병렬 작업에는 Sonnet도 참여한다. 어려운 작업과 같은 지적을 5회 고쳐도 해결되지 않은 작업은 Neon이 직접 수정하고 별도 Opus가 검수한다. 계획 기술 검토와 5회 규칙의 마지막 원인·설계 검토는 Astra가 맡는다. [PROJECT_RULES.md 「에이전트 배정·검수」](../PROJECT_RULES.md)
+총괄이 묶음을 맡긴 부총괄 Neon이 구현자를 지시하고 검수한다. 구현은 DeepSeek이 주력이고 병렬 작업에는 Sonnet도 참여한다. 어려운 작업과 같은 지적을 5회 고쳐도 해결되지 않은 작업은 Neon이 직접 수정하고 별도 Opus가 검수한다. 계획 기술 검토와 5회 규칙의 마지막 원인·설계 검토는 계획 검토 Neon이 맡는다. [PROJECT_RULES.md 「에이전트 배정·검수」](../PROJECT_RULES.md)
 
 ## 1. 조사와 입력표
 
