@@ -81,7 +81,7 @@ pub(crate) struct ProvenAlias {
     pub evidence: AliasEvidence,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IdentityRecord {
     security_key: UsSecurityKey,
@@ -156,6 +156,12 @@ impl IdentityRecord {
 
     pub fn aliases(&self) -> &[ProvenAlias] {
         &self.aliases
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_aliases(mut self, aliases: Vec<ProvenAlias>) -> Self {
+        self.aliases = aliases;
+        self
     }
 
     fn validate(&self) -> Result<()> {
@@ -264,6 +270,22 @@ impl IdentityMap {
 
     pub fn records(&self) -> &[IdentityRecord] {
         &self.records
+    }
+
+    pub fn record(&self, key: &UsSecurityKey) -> Option<&IdentityRecord> {
+        self.records
+            .iter()
+            .find(|record| &record.security_key == key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_map(records: Vec<IdentityRecord>) -> Self {
+        Self {
+            schema_version: 1,
+            revision: 1,
+            registry_revision: "test-registry".into(),
+            records,
+        }
     }
 
     fn validate(&self) -> Result<()> {

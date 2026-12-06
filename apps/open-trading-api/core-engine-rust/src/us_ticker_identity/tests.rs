@@ -125,7 +125,7 @@ fn tr1_cik_verified_reuse_boundaries_and_same_company_rows() {
         assert!(!excluded(symbol, "D", &old), "{symbol}");
         let coordinate = format!("candle-store/us/W/{symbol}.csv");
         assert!(!coordinate_excluded("", &coordinate, &old).unwrap());
-        assert!(retain_projected_date(&coordinate, "19700102", false, 1));
+        assert!(retain_projected_date("", &coordinate, "19700102", false, 1).unwrap());
         assert_eq!(annotation(symbol)["status"], "same_company_verified");
     }
     assert_eq!(summary()["identity_unverified"], serde_json::json!([]));

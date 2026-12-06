@@ -242,18 +242,26 @@ fn tr1_projection_retires_old_dates_preserves_same_company_and_sckt_real_dates()
         .unwrap();
         assert_eq!(projected.dates.len(), if symbol == "ACV" { 2 } else { 1 });
     }
-    assert!(retain_projected_date(
-        "candle-store/us/D/SCKT.csv",
-        "20140625",
-        true,
-        1
-    ));
-    assert!(retain_projected_date(
-        "candle-store/us/D/SCKT.csv",
-        "20140625",
-        false,
-        0
-    ));
+    assert!(
+        retain_projected_date(
+            "",
+            "candle-store/us/D/SCKT.csv",
+            "20140625",
+            true,
+            1
+        )
+        .unwrap()
+    );
+    assert!(
+        retain_projected_date(
+            "",
+            "candle-store/us/D/SCKT.csv",
+            "20140625",
+            false,
+            0
+        )
+        .unwrap()
+    );
 }
 
 fn dated(day: &str, volume: u64) -> String {

@@ -72,8 +72,21 @@ fn hash(path: &Path) -> Result<Option<String>> {
 }
 pub(crate) fn validate_coordinate(c: &str) -> Result<()> {
     let parts: Vec<_> = c.split('/').collect();
+    if let ["candle-store", "us", "by-id", period, file] = parts.as_slice() {
+        let key = file.strip_suffix(".csv").unwrap_or_default();
+        anyhow::ensure!(
+            matches!(*period, "W" | "M" | "Y")
+                && key
+                    .parse::<crate::us_ticker_identity::UsSecurityKey>()
+                    .is_ok(),
+            "reset outside supported W/M/Y: {c}"
+        );
+        return Ok(());
+    }
     let (venue, period, file) = match parts.as_slice() {
-        ["candle-store", venue @ ("krx" | "nxt" | "unified" | "us"), period, file] => {
+        ["candle-store", venue @ ("krx" | "nxt" | "unified" | "us"), period, file]
+            if *period != "by-id" =>
+        {
             (*venue, *period, *file)
         }
         ["candle-store", "index", "krx", period, file] => ("index/krx", *period, *file),

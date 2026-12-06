@@ -2458,7 +2458,20 @@ fn series_key_from_path(root: &Path, path: &Path) -> Option<SeriesKey> {
         [venue, timeframe, _] if venue == "unified" && matches!(timeframe.as_str(), "W" | "M" | "Y") => {
             Some(make("equity_kr", "kr", venue, timeframe, venue))
         }
-        [market, timeframe, _] if market == "us" => {
+        [market, timeframe, _] if market == "us" && timeframe != "by-id" => {
+            Some(make("equity_us", "us", "regular", timeframe, market))
+        }
+        [market, family, timeframe, _]
+            if market == "us"
+                && family == "by-id"
+                && crate::us_ticker_identity::coords::valid_period(timeframe) =>
+        {
+            // The stem must be a v1 security key; a stray legacy-shaped name
+            // under by-id is not a series the ledger will adopt. The period is
+            // validated exactly like the coordinate parser.
+            symbol
+                .parse::<crate::us_ticker_identity::UsSecurityKey>()
+                .ok()?;
             Some(make("equity_us", "us", "regular", timeframe, market))
         }
         [family, market, timeframe, _] if family == "index" && market == "krx" => {
@@ -3256,14 +3269,25 @@ pub(crate) fn project_wal_summary(
         series.dates = normalized.into_values().collect();
     }
     let dates = &summary.dates;
+    let mut retain_error = None;
     series.dates.retain(|entry| {
-        crate::us_ticker_identity::retain_projected_date(
+        match crate::us_ticker_identity::retain_projected_date(
+            data_root,
             coordinate,
             &entry.trading_date,
             dates.contains_key(&entry.trading_date),
             entry.observed_rows,
-        )
+        ) {
+            Ok(keep) => keep,
+            Err(error) => {
+                retain_error = Some(error);
+                false
+            }
+        }
     });
+    if let Some(error) = retain_error {
+        return Err(error);
+    }
     // Only full-image domestic replacement retires observations. Preserve the
     // date slot and its expected/calendar/retry evidence; it is no longer Complete.
     if replace_image && error.is_none() && matches!(key.venue.as_str(), "krx" | "nxt" | "unified") {
