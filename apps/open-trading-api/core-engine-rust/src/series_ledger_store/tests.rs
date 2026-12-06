@@ -3383,3 +3383,15 @@ fn readiness_invalidates_nostore_snapshot_on_stray_namespace_entry() {
     let not_ready = startup.readiness();
     assert_eq!(not_ready["ready"], false);
 }
+
+#[test]
+fn readiness_preserves_the_acquire_error_when_owner_is_absent() {
+    let startup = Startup {
+        owner: None,
+        error: Some("InvalidPath: rejected root".into()),
+    };
+    let status = startup.readiness();
+    assert_eq!(status["ready"], false);
+    assert_eq!(status["reason"], "InvalidPath: rejected root");
+    assert_eq!(status["failure_scope"], "global_trust");
+}

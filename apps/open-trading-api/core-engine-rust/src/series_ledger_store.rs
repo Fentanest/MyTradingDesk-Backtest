@@ -164,19 +164,21 @@ impl Startup {
             .as_ref()
             .map(|owner| owner.recovery_status())
             .unwrap_or_else(|| serde_json::json!({"pending_count":0,"pending_reasons":{}}));
+        if let Some(error) = self.error.as_ref() {
+            if let Some(owner) = self.owner.as_ref() {
+                owner.clear_readiness();
+            }
+            status["ready"] = serde_json::json!(false);
+            status["failure_scope"] = serde_json::json!(failure_scope(error));
+            status["reason"] = serde_json::json!(error);
+            return status;
+        }
         let Some(owner) = self.owner.as_ref() else {
             status["ready"] = serde_json::json!(false);
             status["failure_scope"] = serde_json::json!("global_trust");
             status["reason"] = serde_json::json!("owner unavailable");
             return status;
         };
-        if let Some(error) = self.error.as_ref() {
-            owner.clear_readiness();
-            status["ready"] = serde_json::json!(false);
-            status["failure_scope"] = serde_json::json!(failure_scope(error));
-            status["reason"] = serde_json::json!(error);
-            return status;
-        }
         if let Err(error) = owner.check_startup_write().and_then(|_| owner.assert_owner()) {
             owner.clear_readiness();
             let reason = error.to_string();
