@@ -152,6 +152,8 @@ fn write_history(root: &str) {
             market: "krx".into(),
             symbol: "005930".into(),
             timeframe: timeframe.into(),
+            physical_id: None,
+            identity_map_revision: None,
         };
         let path = key.store_path(root).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

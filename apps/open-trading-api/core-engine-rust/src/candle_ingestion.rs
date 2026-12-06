@@ -4956,7 +4956,7 @@ mod tests {
             market:"us", venue:"us", session:"regular", symbol:"AAPL", period:"5m",
         }, &mut proof, None, |end| Ok(Some(end - 300)), Utc::now(), false).unwrap();
 
-        let key = HistoricalKey { asset:AssetClass::EquityUs, market:"us".into(), symbol:"AAPL".into(), timeframe:"5m".into() };
+        let key = HistoricalKey { asset:AssetClass::EquityUs, market:"us".into(), symbol:"AAPL".into(), timeframe:"5m".into(), physical_id: None, identity_map_revision: None };
         let present = Candle::new(ts("040000"),100.,110.,90.,105.,10.);
         let path = key.store_path(root_str).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -7604,6 +7604,8 @@ mod tests {
                 market: "us".into(),
                 symbol: "BRK.B".into(),
                 timeframe: "1d".into(),
+                physical_id: None,
+                identity_map_revision: None,
             },
             Some(100),
             Some(200),
@@ -7623,6 +7625,8 @@ mod tests {
                 market: "us".into(),
                 symbol: "BRK.B".into(),
                 timeframe: "D".into(),
+                physical_id: None,
+                identity_map_revision: None,
             },
             Some(50),
             Some(250),
@@ -9230,7 +9234,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let state = Arc::new(offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url)));
         let miss = |timeframe: &str| Json(StoreMissBody {
-            key: HistoricalKey { asset: AssetClass::EquityUs, market: "us".into(), symbol: "AAPL".into(), timeframe: timeframe.into() },
+            key: HistoricalKey { asset: AssetClass::EquityUs, market: "us".into(), symbol: "AAPL".into(), timeframe: timeframe.into(), physical_id: None, identity_map_revision: None },
             required_start_ts: None,
             required_end_ts: None,
         });

@@ -2818,7 +2818,7 @@ mod tests {
                 panic!("손상 재현에서 수집 요청 금지");
             }
         }
-        let key = HistoricalKey { asset: AssetClass::EquityKr, market: "krx".into(), symbol: "005930".into(), timeframe: "D".into() };
+        let key = HistoricalKey { asset: AssetClass::EquityKr, market: "krx".into(), symbol: "005930".into(), timeframe: "D".into(), physical_id: None, identity_map_revision: None };
         let cache = history::HistoricalCandleCache::new();
         let snapshot = history::HistoricalReadSnapshot::new(history::HistoricalAuthorityProof::capture(&root).unwrap());
         let cold = cache.load_required(&root, key.clone(), "uncover", None, None, &snapshot,

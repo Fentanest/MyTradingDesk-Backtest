@@ -358,6 +358,8 @@ fn boot_audit_r1_restore_release_restart_and_consumers() {
         market: "us".into(),
         symbol: "SPI@SPX".into(),
         timeframe: "M".into(),
+        physical_id: None,
+        identity_map_revision: None,
     };
     let snapshot = HistoricalReadSnapshot::new(HistoricalAuthorityProof::capture(root).unwrap());
     let cache = HistoricalCandleCache::new();

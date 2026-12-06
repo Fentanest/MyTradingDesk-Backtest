@@ -44,6 +44,7 @@ pub(super) struct ProvenHistoricalLoader {
     request: RunRequest,
     request_start: i64,
     request_end: i64,
+    data_warnings: std::sync::Mutex<Vec<String>>,
 }
 
 /// Market inputs for one proved conversion. The storage coordinate, requested
@@ -98,6 +99,7 @@ impl ProvenHistoricalLoader {
             request: req.clone(),
             request_start: request_start_bound_ts(req).map_err(|e| e.to_string())?,
             request_end: request_end_bound_ts(req).map_err(|e| e.to_string())?,
+            data_warnings: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -118,9 +120,11 @@ impl ProvenHistoricalLoader {
                 &self.snapshot,
                 || {
                     if key.asset == crate::historical_reader::AssetClass::EquityUs
-                        && crate::candle_store::minute_ncnt(&key.timeframe).is_some()
+                        && (crate::candle_store::minute_ncnt(&key.timeframe).is_some()
+                            || key.physical_id.is_some())
                     {
-                        // Direct minute rows already carry the required start labels.
+                        // Direct minute rows and every `by-id` period carry the
+                        // required start labels; never read a legacy symbol file.
                         let candles = crate::historical_reader::read_required_verified(
                             data_root, key, &BacktestBackfillUnavailable,
                         ).map_err(|error| format!("historical_data_unavailable: {error}"))?;
@@ -266,6 +270,8 @@ impl ProvenHistoricalLoader {
             market,
             symbol: if self.request.is_us() { symbol.to_ascii_uppercase() } else { symbol.into() },
             timeframe: period,
+            physical_id: None,
+            identity_map_revision: None,
         };
         if crate::historical_reader::read_optional(root, key, false).map_err(|e| e.to_string())?.is_none() {
             return Ok(vec![]);
@@ -281,7 +287,7 @@ impl ProvenHistoricalLoader {
         let inputs = equity_store_inputs(&market)?;
         let spec = HistoricalSeriesSpec {asset:if self.request.is_us() {crate::historical_reader::AssetClass::EquityUs} else {crate::historical_reader::AssetClass::EquityKr},
             market:&market,symbol,timeframe,from_ts:None,to_ts:None};
-        let key = crate::historical_reader::HistoricalKey {asset:spec.asset,market:market.clone(),symbol:symbol.to_ascii_uppercase(),timeframe:timeframe.into()};
+        let key = crate::historical_reader::HistoricalKey {asset:spec.asset,market:market.clone(),symbol:symbol.to_ascii_uppercase(),timeframe:timeframe.into(), physical_id: None, identity_map_revision: None };
         if crate::historical_reader::read_optional(root,key.clone(),false).map_err(|e|e.to_string())?.is_none(){return Ok(vec![]);}
         let (rows,_) = self.load(root,key.clone(),format!("backtest:native-labels:{timeframe}"),|| (inputs.read_period)(self,root,&key,&spec))?;
         Ok(filter_backtest_minutes(rows,&self.request,CandleInterval::Minute(1)).iter().map(|row|row.ts).collect())
@@ -301,6 +307,7 @@ impl ProvenHistoricalLoader {
     fn read_historical_series(
         &self, data_root: &str, spec: HistoricalSeriesSpec<'_>,
     ) -> Result<(Vec<Candle>, String, crate::historical_reader::HistoricalGeneration), String> {
+        use crate::us_ticker_identity::coords::{self, UsStoreLayout};
         // Graph aliases are lowercase; US physical ticker coordinates are uppercase.
         // Bind the proof key and raw adapter to the same canonical symbol.
         let us_symbol = spec.symbol.to_ascii_uppercase();
@@ -313,8 +320,53 @@ impl ProvenHistoricalLoader {
         let inputs = equity_store_inputs(spec.market)?;
         let period = crate::store_timeframe::backtest_backing_period(spec.timeframe, inputs.allow_1m_fallback)
             .ok_or_else(|| (inputs.backing_error)(&spec))?;
-        let key = crate::historical_reader::HistoricalKey {
+        let mut key = crate::historical_reader::HistoricalKey {
             asset: spec.asset, market: spec.market.into(), symbol: spec.symbol.into(), timeframe: period.clone(),
+            physical_id: None,
+            identity_map_revision: None,
+        };
+        // One fail-closed coordinate resolution at entry. An `ByIdV1` store never
+        // reads the legacy `{symbol}.csv` nor a `backtest-cache` parquet.
+        let resolved = if spec.asset == crate::historical_reader::AssetClass::EquityUs {
+            match coords::detect_layout(data_root).map_err(|error| format!("{error:#}"))? {
+                UsStoreLayout::ByIdV1 { .. } => {
+                    let (start_date, end_date) = self.identity_window(&spec, &period)?;
+                    let resolved = coords::resolve_us_coordinate(
+                        data_root,
+                        spec.symbol,
+                        None,
+                        start_date,
+                        end_date,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if resolved
+                        .warnings
+                        .contains(&coords::ResolveWarning::HistoricalLifecycleSelected)
+                    {
+                        // §3-1 Case 3: a registered closed life that was never
+                        // stored is not a generic miss.
+                        let path = coords::by_id_csv_path(
+                            data_root,
+                            &period,
+                            resolved.security_key(),
+                        )
+                        .map_err(|error| format!("{error:#}"))?;
+                        let stored = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 0);
+                        if !stored {
+                            return Err(
+                                "historical_data_unavailable: ticker_lifecycle_unproven".into(),
+                            );
+                        }
+                    }
+                    self.record_identity_warnings(&resolved);
+                    key.physical_id = Some(resolved.security_key().as_str().to_owned());
+                    key.identity_map_revision = Some(resolved.identity_map_revision);
+                    Some(resolved)
+                }
+                UsStoreLayout::LegacyV0 | UsStoreLayout::Empty => None,
+            }
+        } else {
+            None
         };
         // Every ranged conversion has a distinct view. A bounded base load
         // cannot satisfy an unbounded auxiliary load of the same physical key.
@@ -344,12 +396,67 @@ impl ProvenHistoricalLoader {
                 error
             }
         })?;
+        if let Some(resolved) = &resolved {
+            raw = filter_by_id_rows(data_root, resolved, &period, raw)?;
+            raw.retain(|row| {
+                spec.from_ts.is_none_or(|ts| row.ts >= ts)
+                    && spec.to_ts.is_none_or(|ts| row.ts <= ts)
+            });
+            if crate::candle_store::minute_ncnt(&period).is_none() {
+                raw = crate::candle_store::collapse_daily_rows(raw, &period);
+            }
+        }
         if us_direct_minutes {
             // The source was verified. Session and range selection may legitimately be empty.
             raw.retain(|row| spec.from_ts.is_none_or(|ts| row.ts >= ts) && spec.to_ts.is_none_or(|ts| row.ts <= ts));
             raw = filter_backtest_minutes(raw, &self.request, CandleInterval::Minute(1));
         }
         Ok((raw, period, generation))
+    }
+
+    /// The request window handed to the single US coordinate resolver.
+    fn identity_window(
+        &self,
+        spec: &HistoricalSeriesSpec<'_>,
+        period: &str,
+    ) -> Result<(chrono::NaiveDate, chrono::NaiveDate), String> {
+        let request_date = |raw: &str| {
+            chrono::NaiveDate::parse_from_str(&normalize_date(raw), "%Y%m%d")
+                .map_err(|error| format!("historical_data_unavailable: invalid date {raw}: {error}"))
+        };
+        let start = match spec.from_ts {
+            Some(ts) => us_row_date(period, ts)
+                .ok_or_else(|| "historical_data_unavailable: invalid start timestamp".to_string())?,
+            None => request_date(&self.request.start_date)?,
+        };
+        let end = match spec.to_ts {
+            Some(ts) => us_row_date(period, ts)
+                .ok_or_else(|| "historical_data_unavailable: invalid end timestamp".to_string())?,
+            None => request_date(&self.request.end_date)?,
+        };
+        Ok((start, end))
+    }
+
+    fn record_identity_warnings(&self, resolved: &crate::us_ticker_identity::coords::ResolvedUsCoordinate) {
+        use crate::us_ticker_identity::coords::ResolveWarning;
+        let mut guard = self.data_warnings.lock().unwrap();
+        for warning in &resolved.warnings {
+            let code = match warning {
+                ResolveWarning::LifecycleClipped => format!(
+                    "{}: prior_lifecycle_registered={}",
+                    warning.code(),
+                    resolved.prior_lifecycle_registered
+                ),
+                other => other.code().to_string(),
+            };
+            if !guard.contains(&code) {
+                guard.push(code);
+            }
+        }
+    }
+
+    pub(super) fn take_data_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *self.data_warnings.lock().unwrap())
     }
 
     fn observe(
@@ -362,6 +469,49 @@ impl ProvenHistoricalLoader {
         }
         Ok(())
     }
+}
+
+/// Read-time row attribution plus the resolved effective window. Keep only
+/// `Keep` rows inside `[effective_start, effective_end]`; the caller folds
+/// W/M/Y buckets after applying the optional range, like the legacy US reader.
+fn filter_by_id_rows(
+    data_root: &str,
+    resolved: &crate::us_ticker_identity::coords::ResolvedUsCoordinate,
+    period: &str,
+    raw: Vec<Candle>,
+) -> Result<Vec<Candle>, String> {
+    use crate::us_ticker_identity::coords::{self, RowAttribution};
+    let mut kept = Vec::with_capacity(raw.len());
+    for candle in raw {
+        match coords::classify_row_for_record(data_root, &resolved.record, period, &candle)
+            .map_err(|error| format!("{error:#}"))?
+        {
+            RowAttribution::Keep => {}
+            RowAttribution::Quarantine(_) => continue,
+        }
+        let Some(date) = us_row_date(period, candle.ts) else {
+            continue;
+        };
+        if date < resolved.effective_start || date > resolved.effective_end {
+            continue;
+        }
+        kept.push(candle);
+    }
+    Ok(kept)
+}
+/// Daily/period labels are UTC dates; minute rows use the ET date
+/// (project-contracts rule 13), matching `coords::classify_row_for_record`.
+fn us_row_date(period: &str, ts: i64) -> Option<chrono::NaiveDate> {
+    let time = chrono::DateTime::from_timestamp(ts, 0)?;
+    Some(if crate::candle_store::minute_ncnt(period).is_some() {
+        use chrono::TimeZone;
+        chrono_tz::America::New_York
+            .timestamp_opt(ts, 0)
+            .single()?
+            .date_naive()
+    } else {
+        time.date_naive()
+    })
 }
 
 fn period_visibility(
@@ -407,6 +557,8 @@ pub struct CandleLoadSummary {
     pub cache_misses: usize,
     pub request_signal_count: usize,
     pub preroll_diagnostics: Vec<PrerollDiagnostic>,
+    /// Identity/lifecycle warnings produced while resolving this load.
+    pub data_warnings: Vec<String>,
 }
 
 #[cfg(test)]
@@ -419,6 +571,12 @@ pub(crate) async fn load_candle_map_with_requirements(
 ) -> Result<CandleLoadSummary> {
     let mut summary = CandleLoadSummary::default();
     let candle_interval = req.candle_interval()?;
+    let us_by_id = req.is_us()
+        && matches!(
+            crate::us_ticker_identity::coords::detect_layout(data_root)
+                .map_err(anyhow::Error::msg)?,
+            crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }
+        );
     let proven = ProvenHistoricalLoader::capture(data_root, req).map_err(anyhow::Error::msg)?;
     let cache_root = PathBuf::from(data_root).join("backtest-cache");
     std::fs::create_dir_all(&cache_root)
@@ -464,6 +622,13 @@ pub(crate) async fn load_candle_map_with_requirements(
             summary.preroll_diagnostics.push(diagnostic);
             continue;
         }
+        if us_by_id {
+            // `us_by_id_v1` has one physical series per security key. The legacy
+            // `backtest-cache` parquet is never a fallback.
+            summary.cache_misses += 1;
+            summary.preroll_diagnostics.push(diagnostic);
+            continue;
+        }
         let cache_path = cache_file_path(
             data_root,
             symbol,
@@ -504,6 +669,7 @@ pub(crate) async fn load_candle_map_with_requirements(
     }
 
     if let Some(context) = &req.provider_gap_context { context.set_signal_count(summary.request_signal_count); }
+    summary.data_warnings = proven.take_data_warnings();
     super::provider_gaps::require_signal(req, &summary.candles_by_symbol)?;
     Ok(summary)
 }
@@ -1455,6 +1621,397 @@ mod tests {
         assert_eq!(monthly[0].close, 11.5);
         assert_eq!(yearly[0].high, 13.0);
         assert_eq!(yearly[0].close, 12.5);
+    }
+
+}
+
+#[cfg(test)]
+mod b33b_s2b_tests {
+    use super::*;
+
+    use crate::us_ticker_identity::coords;
+    use crate::us_ticker_identity::identity_map::{
+        AttributionGrade, ConflictState, IdentityMapStore, IdentityRecord, ValidityBasis,
+    };
+    use crate::us_ticker_identity::UsSecurityKey;
+
+    struct ByIdFixture(PathBuf);
+
+    impl ByIdFixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "sol-b33b-s2b-{}",
+                crate::candle_wal::tx_id()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            coords::initialize_by_id_layout(root.to_str().unwrap(), "generation-1").unwrap();
+            Self(root)
+        }
+
+        fn root(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+
+        fn store(&self) -> IdentityMapStore {
+            IdentityMapStore::new(&coords::identity_dir(self.root()))
+        }
+
+        fn write(&self, period: &str, key: &UsSecurityKey, candles: &[Candle]) {
+            let path = coords::by_id_csv_path(self.root(), period, key).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let rows = candles
+                .iter()
+                .map(|candle| crate::candle_csv::Row::legacy(*candle).encode())
+                .collect::<String>();
+            std::fs::write(path, rows).unwrap();
+        }
+
+        fn seeded_key(&self, symbol: &str) -> UsSecurityKey {
+            self.store()
+                .load()
+                .unwrap()
+                .records()
+                .iter()
+                .find(|record| record.symbol == symbol)
+                .unwrap()
+                .security_key()
+                .clone()
+        }
+
+        fn revision(&self) -> u64 {
+            self.store().load().unwrap().revision()
+        }
+    }
+
+    impl Drop for ByIdFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn date(day: &str) -> chrono::NaiveDate {
+        chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap()
+    }
+
+    fn day_ts(day: &str) -> i64 {
+        date(day).and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
+    }
+
+    fn day_candle(day: &str) -> Candle {
+        Candle::new(day_ts(day), 10.0, 11.0, 9.0, 10.5, 100.0)
+    }
+
+    fn flat_candle(day: &str) -> Candle {
+        Candle::new(day_ts(day), 10.0, 10.0, 10.0, 10.0, 0.0)
+    }
+
+    fn life(
+        symbol: &str,
+        generation: u16,
+        from: &str,
+        to: Option<&str>,
+    ) -> IdentityRecord {
+        let mut record =
+            IdentityRecord::new(symbol, "NAS", None, None, None, generation).unwrap();
+        record.valid_from = Some(date(from));
+        record.valid_to = to.map(date);
+        record.validity_basis = ValidityBasis::RegistryOverride;
+        record.grade = AttributionGrade::FinalProven;
+        record.evidence_urls = vec!["https://example.test/filing".into()];
+        record
+    }
+
+    fn us_req(symbol: &str, start: &str, end: &str) -> RunRequest {
+        RunRequest {
+            market: "us".into(),
+            symbols: vec![symbol.into()],
+            interval: "1d".into(),
+            start_date: start.into(),
+            end_date: end.into(),
+            initial_capital: 100_000.0,
+            ..Default::default()
+        }
+    }
+
+    fn physical_key(
+        symbol: &str,
+        timeframe: &str,
+        key: &UsSecurityKey,
+        revision: u64,
+    ) -> crate::historical_reader::HistoricalKey {
+        crate::historical_reader::HistoricalKey {
+            asset: crate::historical_reader::AssetClass::EquityUs,
+            market: "us".into(),
+            symbol: symbol.into(),
+            timeframe: timeframe.into(),
+            physical_id: Some(key.as_str().to_owned()),
+            identity_map_revision: Some(revision),
+        }
+    }
+
+    /// §7-4: no legacy `{symbol}.csv` exists; two lives of one ticker resolve to
+    /// distinct physical keys, distinct idempotency keys and distinct cache hits.
+    #[tokio::test]
+    async fn b33b_s2b_two_lives_alternate_without_legacy_files() {
+        let fixture = ByIdFixture::new();
+        let root = fixture.root();
+        let old = life("S2BLIFE", 1, "2020-01-01", Some("2020-12-31"));
+        let new = life("S2BLIFE", 2, "2021-01-01", None);
+        let old_key = old.security_key().clone();
+        let new_key = new.security_key().clone();
+        fixture.store().register(old).unwrap();
+        fixture.store().register(new).unwrap();
+
+        assert!(!std::path::Path::new(root)
+            .join("candle-store/us/D/S2BLIFE.csv")
+            .exists());
+        fixture.write("D", &old_key, &[day_candle("2020-06-01"), day_candle("2020-12-31")]);
+        fixture.write(
+            "D",
+            &new_key,
+            &[
+                day_candle("2020-12-31"),
+                day_candle("2021-02-01"),
+                day_candle("2021-06-01"),
+            ],
+        );
+
+        // ① whole request inside the registered closed life (case 3).
+        let old_load = load_candle_map(root, &us_req("S2BLIFE", "2020-06-01", "2020-12-31"))
+            .await
+            .unwrap();
+        let old_ts: Vec<_> = old_load.candles_by_symbol["S2BLIFE"].iter().map(|c| c.ts).collect();
+        assert_eq!(old_ts, vec![day_ts("2020-06-01"), day_ts("2020-12-31")]);
+        assert!(old_load
+            .data_warnings
+            .iter()
+            .any(|warning| warning == "us_historical_ticker_lifecycle_selected"));
+
+        // ② the new life (case 1) returns only the new file.
+        let new_load = load_candle_map(root, &us_req("S2BLIFE", "2021-01-02", "2021-06-30"))
+            .await
+            .unwrap();
+        let new_ts: Vec<_> = new_load.candles_by_symbol["S2BLIFE"].iter().map(|c| c.ts).collect();
+        assert_eq!(new_ts, vec![day_ts("2021-02-01"), day_ts("2021-06-01")]);
+
+        // ③ the crossing request selects only the new life and clips at its start.
+        let cross = load_candle_map(root, &us_req("S2BLIFE", "2020-06-01", "2021-06-30"))
+            .await
+            .unwrap();
+        let cross_ts: Vec<_> = cross.candles_by_symbol["S2BLIFE"].iter().map(|c| c.ts).collect();
+        assert_eq!(cross_ts, vec![day_ts("2021-02-01"), day_ts("2021-06-01")]);
+        assert!(cross.data_warnings.iter().any(|warning| {
+            warning == "us_ticker_lifecycle_clipped: prior_lifecycle_registered=true"
+        }));
+
+        let revision = fixture.revision();
+        let old_physical = physical_key("S2BLIFE", "D", &old_key, revision);
+        let new_physical = physical_key("S2BLIFE", "D", &new_key, revision);
+        assert_ne!(old_physical.idempotency_key(), new_physical.idempotency_key());
+        assert!(old_physical.idempotency_key().contains(old_key.as_str()));
+        assert!(new_physical.idempotency_key().contains(new_key.as_str()));
+
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let snapshot = crate::historical_reader::HistoricalReadSnapshot::new(
+            crate::historical_reader::HistoricalAuthorityProof::capture(root).unwrap(),
+        );
+        let old_rows = vec![day_candle("2020-06-01")];
+        let new_rows = vec![day_candle("2021-02-01")];
+        cache
+            .load_required_with_generation(
+                root,
+                old_physical.clone(),
+                "b33b-cache",
+                None,
+                None,
+                &snapshot,
+                || Ok(old_rows.clone()),
+            )
+            .unwrap();
+        let (_, generation) = cache
+            .load_required_with_generation(
+                root,
+                old_physical,
+                "b33b-cache",
+                None,
+                None,
+                &snapshot,
+                || -> Result<Vec<Candle>, String> { panic!("warm cache must hit") },
+            )
+            .unwrap();
+        assert!(generation.is_current());
+        cache
+            .load_required_with_generation(
+                root,
+                new_physical,
+                "b33b-cache",
+                None,
+                None,
+                &snapshot,
+                || Ok(new_rows.clone()),
+            )
+            .unwrap();
+        assert_eq!(cache.index_entries(), 2);
+
+        // ④ a registered closed life that was never stored is not a generic miss.
+        let old_path = coords::by_id_csv_path(root, "D", &old_key).unwrap();
+        std::fs::remove_file(old_path).unwrap();
+        let error = load_candle_map(root, &us_req("S2BLIFE", "2020-06-01", "2020-12-31"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("historical_data_unavailable: ticker_lifecycle_unproven"),
+            "{error}"
+        );
+    }
+
+    /// §7-1/§7-2: unregistered prior life fails closed before listing, SCKT
+    /// keeps trading and outside rows, and 0b reports the provisional warning.
+    #[tokio::test]
+    async fn b33b_s2b_case2b_sckt_and_provisional_warnings() {
+        let fixture = ByIdFixture::new();
+        let root = fixture.root();
+
+        // GPRO form: only the current life's start is proven.
+        let gpro = fixture.seeded_key("GPRO");
+        fixture.write("D", &gpro, &[day_candle("2014-07-01")]);
+        let before = load_candle_map(root, &us_req("GPRO", "2013-01-02", "2013-12-31"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            before.contains("prior_ticker_lifecycle_unregistered"),
+            "{before}"
+        );
+        let straddle = load_candle_map(root, &us_req("GPRO", "2013-01-02", "2015-01-02"))
+            .await
+            .unwrap();
+        let rows = &straddle.candles_by_symbol["GPRO"];
+        assert!(rows.iter().all(|candle| candle.ts >= day_ts("2014-06-26")));
+        assert!(straddle.data_warnings.iter().any(|warning| {
+            warning == "us_ticker_lifecycle_clipped: prior_lifecycle_registered=false"
+        }));
+
+        // SCKT 0c: the D rows keep genuine trading and outside V0 rows, drop the
+        // in-quarantine flat V0; the W file drops the weekend label.
+        let sckt = fixture.seeded_key("SCKT");
+        fixture.write(
+            "D",
+            &sckt,
+            &[
+                flat_candle("2012-06-01"),
+                day_candle("2012-06-04"),
+                flat_candle("2016-09-01"),
+            ],
+        );
+        fixture.write("W", &sckt, &[day_candle("2012-06-02")]);
+        let daily_req = us_req("SCKT", "2012-01-01", "2016-12-31");
+        let daily_loader = ProvenHistoricalLoader::capture(root, &daily_req).unwrap();
+        let daily = daily_loader.us(root, "SCKT", "1d", None, None).unwrap();
+        assert_eq!(daily.len(), 2, "{daily:?}");
+        assert_eq!(
+            daily.iter().map(|candle| candle.ts).collect::<Vec<_>>(),
+            vec![day_ts("2012-06-04"), day_ts("2016-09-01")]
+        );
+        let weekly_req = us_req("SCKT", "2012-06-01", "2012-06-30");
+        let weekly_loader = ProvenHistoricalLoader::capture(root, &weekly_req).unwrap();
+        assert!(weekly_loader
+            .us(root, "SCKT", "1w", None, None)
+            .unwrap()
+            .is_empty());
+
+        let provisional =
+            IdentityRecord::new("S2BPROV", "NAS", None, None, None, 1).unwrap();
+        let provisional_key = provisional.security_key().clone();
+        fixture.store().register(provisional).unwrap();
+        fixture.write("D", &provisional_key, &[day_candle("2024-05-01")]);
+        let summary = load_candle_map(root, &us_req("S2BPROV", "2024-01-02", "2024-12-31"))
+            .await
+            .unwrap();
+        assert_eq!(summary.candles_by_symbol["S2BPROV"].len(), 1);
+        assert!(
+            summary
+                .data_warnings
+                .iter()
+                .any(|warning| warning == "us_identity_provisional_unverified"),
+            "{:?}",
+            summary.data_warnings
+        );
+    }
+
+    /// §3-2: a conflict revision bump invalidates the warm proof immediately and
+    /// the next read fails closed instead of reusing the provisional bytes.
+    #[tokio::test]
+    async fn b33b_s2b_revision_bump_invalidates_and_fails_closed() {
+        let fixture = ByIdFixture::new();
+        let root = fixture.root();
+        let provisional =
+            IdentityRecord::new("S2BREV", "NAS", None, None, None, 1).unwrap();
+        let key = provisional.security_key().clone();
+        fixture.store().register(provisional).unwrap();
+        fixture.write("D", &key, &[day_candle("2024-05-01")]);
+        let request = us_req("S2BREV", "2024-01-02", "2024-12-31");
+        let first = load_candle_map(root, &request).await.unwrap();
+        assert!(first
+            .data_warnings
+            .iter()
+            .any(|warning| warning == "us_identity_provisional_unverified"));
+
+        let revision = fixture.revision();
+        let physical = physical_key("S2BREV", "D", &key, revision);
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let snapshot = crate::historical_reader::HistoricalReadSnapshot::new(
+            crate::historical_reader::HistoricalAuthorityProof::capture(root).unwrap(),
+        );
+        let rows = vec![day_candle("2024-05-01")];
+        let (_, generation) = cache
+            .load_required_with_generation(
+                root,
+                physical.clone(),
+                "b33b-rev",
+                None,
+                None,
+                &snapshot,
+                || Ok(rows.clone()),
+            )
+            .unwrap();
+        assert!(generation.is_current());
+
+        fixture
+            .store()
+            .update(&key, |record| {
+                record.conflict_state = ConflictState::PendingBoundaryVerification;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!generation.is_current());
+
+        let next_snapshot = crate::historical_reader::HistoricalReadSnapshot::new(
+            crate::historical_reader::HistoricalAuthorityProof::capture(root).unwrap(),
+        );
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        cache
+            .load_required_with_generation(
+                root,
+                physical,
+                "b33b-rev",
+                None,
+                None,
+                &next_snapshot,
+                || -> Result<Vec<Candle>, String> {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(rows.clone())
+                },
+            )
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let error = load_candle_map(root, &request).await.unwrap_err().to_string();
+        assert!(
+            error.contains("historical_data_unavailable: pending_boundary_verification"),
+            "{error}"
+        );
     }
 }
 

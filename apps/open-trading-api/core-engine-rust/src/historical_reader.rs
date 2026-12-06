@@ -108,6 +108,14 @@ pub struct HistoricalKey {
     pub market: String,
     pub symbol: String,
     pub timeframe: String,
+    /// `us_by_id_v1` physical security key. `None` keeps the pre-migration
+    /// `{symbol}.csv` coordinate byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_id: Option<String>,
+    /// Identity-map revision that produced `physical_id`; a bump invalidates
+    /// caches, proofs and pending queue entries for the same ticker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_map_revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +154,16 @@ impl FileGeneration {
 
 }
 
+/// `us_by_id_v1` layout and identity-map evidence. Captured only when the
+/// layout marker is present, so the pre-migration legacy store keeps its exact
+/// proof inputs. A missing/corrupt map fails the capture closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UsIdentityEvidence {
+    layout_marker: FileGeneration,
+    identity_map: FileGeneration,
+    revision: u64,
+}
+
 /// Cache identity of the shipped session/format contracts. Calendar ledgers,
 /// frozen history and row proofs are not prerequisites for stored candle reads.
 /// Directory/file generations below still invalidate changed canonical data.
@@ -156,10 +174,11 @@ pub(crate) struct HistoricalAuthorityProof {
     domestic_session_contract: FileGeneration,
     us_session_contract: FileGeneration,
     candle_slot_fixtures: FileGeneration,
+    us_identity: Option<UsIdentityEvidence>,
 }
 
 impl HistoricalAuthorityProof {
-    pub(crate) fn capture(_data_root: &str) -> Result<Self, String> {
+    pub(crate) fn capture(data_root: &str) -> Result<Self, String> {
         let contract_dir = crate::calendar_contract::contract_dir();
         Ok(Self {
             candle_slot_contract: FileGeneration::required(
@@ -178,9 +197,49 @@ impl HistoricalAuthorityProof {
                 &contract_dir.join("candle-slot-fixtures.json"),
                 "candle-slot fixtures",
             )?,
+            us_identity: capture_us_identity_evidence(data_root)?,
             contract_dir,
         })
     }
+}
+
+/// `ByIdV1` reads bind the layout marker and the identity-map generation
+/// (file metadata plus the validated revision). A corrupt marker or a missing
+/// map is a capture failure, never a silent legacy downgrade.
+fn capture_us_identity_evidence(data_root: &str) -> Result<Option<UsIdentityEvidence>, String> {
+    use crate::us_ticker_identity::coords;
+    let marker_path = coords::layout_marker_path(data_root);
+    match std::fs::symlink_metadata(&marker_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "{}: {}: {error}",
+                coords::LAYOUT_CORRUPT,
+                marker_path.display()
+            ))
+        }
+        Ok(_) => {}
+    }
+    match coords::detect_layout(data_root).map_err(|error| format!("{error:#}"))? {
+        coords::UsStoreLayout::ByIdV1 { .. } => {}
+        coords::UsStoreLayout::LegacyV0 | coords::UsStoreLayout::Empty => return Ok(None),
+    }
+    let layout_marker = FileGeneration::required(&marker_path, "US identity layout marker")
+        .map_err(|_| format!("{}: {}", coords::LAYOUT_CORRUPT, marker_path.display()))?;
+    let identity_dir = coords::identity_dir(data_root);
+    let map_path = identity_dir.join("identity-map.json");
+    let identity_map = FileGeneration::required(&map_path, "US identity map").map_err(|_| {
+        format!("{}: {}", coords::MAP_UNAVAILABLE, map_path.display())
+    })?;
+    let revision = crate::us_ticker_identity::IdentityMapStore::new(&identity_dir)
+        .load()
+        .map_err(|error| format!("{error:#}"))?
+        .revision();
+    Ok(Some(UsIdentityEvidence {
+        layout_marker,
+        identity_map,
+        revision,
+    }))
 }
 
 /// One internally consistent evaluation view. Directory generations are loaded
@@ -292,6 +351,12 @@ impl HistoricalGeneration {
             .saturating_add(self.physical.market.capacity())
             .saturating_add(self.physical.symbol.capacity())
             .saturating_add(self.physical.timeframe.capacity())
+            .saturating_add(
+                self.physical
+                    .physical_id
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )
             .saturating_add(self.proof.authority.contract_dir.capacity())
     }
 
@@ -495,7 +560,14 @@ impl HistoricalCandleCache {
             .capacity()
             .saturating_add(cache_key.physical.market.capacity())
             .saturating_add(cache_key.physical.symbol.capacity())
-            .saturating_add(cache_key.physical.timeframe.capacity());
+            .saturating_add(cache_key.physical.timeframe.capacity())
+            .saturating_add(
+                cache_key
+                    .physical
+                    .physical_id
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            );
         let bookkeeping_bytes = key_bytes.saturating_mul(2).saturating_add(512);
         let pinned = self
             .budget
@@ -581,16 +653,39 @@ impl std::error::Error for HistoricalCacheLoadError {}
 
 impl HistoricalKey {
     pub fn idempotency_key(&self) -> String {
-        format!(
+        let base = format!(
             "{}:{}:{}:{}",
             self.asset.as_str(),
             self.market.trim().to_ascii_lowercase(),
             self.symbol.trim().to_ascii_uppercase(),
             normalize_timeframe(&self.timeframe),
-        )
+        );
+        match &self.physical_id {
+            // Two lives of one ticker, or a post-conflict revision bump, must
+            // never share a cache/backfill identity.
+            Some(physical_id) => format!(
+                "{base}:id={physical_id}:rev={}",
+                self.identity_map_revision.unwrap_or(0)
+            ),
+            None => base,
+        }
     }
 
     pub fn store_path(&self, data_root: &str) -> Result<PathBuf, HistoricalReadError> {
+        if self.asset == AssetClass::EquityUs {
+            if let Some(physical_id) = &self.physical_id {
+                let key: crate::us_ticker_identity::UsSecurityKey = physical_id
+                    .parse()
+                    .map_err(|_| HistoricalReadError::UnsafeComponent(physical_id.clone()))?;
+                let timeframe = normalize_timeframe(&self.timeframe);
+                return crate::us_ticker_identity::coords::by_id_csv_path(
+                    data_root,
+                    &timeframe,
+                    &key,
+                )
+                .map_err(|error| HistoricalReadError::UnsafeComponent(error.to_string()));
+            }
+        }
         let market = safe_component(&self.market)?;
         let symbol = safe_component(&self.symbol)?;
         let timeframe = safe_component(&normalize_timeframe(&self.timeframe))?;
@@ -930,6 +1025,8 @@ mod tests {
             market: "krx".to_string(),
             symbol: "005930".to_string(),
             timeframe: "D".to_string(),
+            physical_id: None,
+            identity_map_revision: None,
         }
     }
 
@@ -1074,6 +1171,7 @@ mod tests {
             market: "krx".to_string(),
             symbol: "001".to_string(),
             timeframe: "5m".to_string(),
+        physical_id: None, identity_map_revision: None,
         };
         let path = minute_key.store_path(&root.to_string_lossy()).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1436,6 +1534,7 @@ mod tests {
                 market: "krx".to_string(),
                 symbol: format!("H{index:05}"),
                 timeframe: "D".to_string(),
+            physical_id: None, identity_map_revision: None,
             })
             .collect::<Vec<_>>();
         for key in &historical_keys {
@@ -1528,6 +1627,7 @@ mod tests {
                 market: "krx".into(),
                 symbol: "005930".into(),
                 timeframe: "1m".into(),
+            physical_id: None, identity_map_revision: None,
             },
             None,
             Some(1788483660),
@@ -1546,7 +1646,9 @@ mod uncover_d2_optional_tests {
     fn uncover_d2_optional_reader_keeps_damage_distinct_from_absence() {
         let root_dir = crate::test_temp::TestTempDir::new("uncover-d2");
         let root = root_dir.to_path_buf();
-        let key=HistoricalKey{asset:AssetClass::EquityUs,market:"us".into(),symbol:"AAPL".into(),timeframe:"D".into()};
+        let key=HistoricalKey{asset:AssetClass::EquityUs,market:"us".into(),symbol:"AAPL".into(),timeframe:"D".into(),
+        physical_id: None, identity_map_revision: None,
+        };
         let path=key.store_path(root.to_str().unwrap()).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         assert_eq!(read_optional(root.to_str().unwrap(),key.clone(),false).unwrap(),None);
