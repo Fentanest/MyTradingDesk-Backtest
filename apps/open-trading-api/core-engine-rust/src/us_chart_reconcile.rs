@@ -211,6 +211,21 @@ fn api_bar(candle: &OverseasCandle, period: &str) -> Option<Bar> {
     })
 }
 
+/// Daily/period labels are UTC dates; minute rows use the ET date, matching the
+/// shared row-attribution rule.
+fn reconcile_row_date(period: &str, ts: i64) -> Option<NaiveDate> {
+    let time = chrono::DateTime::from_timestamp(ts, 0)?;
+    Some(if is_minute(period) {
+        use chrono::TimeZone;
+        chrono_tz::America::New_York
+            .timestamp_opt(ts, 0)
+            .single()?
+            .date_naive()
+    } else {
+        time.date_naive()
+    })
+}
+
 fn store_bar(row: &crate::candle_csv::Row, period: &str) -> Option<Bar> {
     let c = row.candle;
     let (key, ts, trading_date) = if is_minute(period) {
@@ -393,6 +408,14 @@ pub(crate) fn store_path(
     symbol: &str,
 ) -> Option<std::path::PathBuf> {
     let symbol = crate::us_candle_store::normalize_symbol(symbol)?;
+    if matches!(
+        crate::us_ticker_identity::coords::detect_layout(data_root),
+        Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. })
+    ) {
+        // The `by-id` coordinate needs an identity resolution; no caller may
+        // fall back to the legacy `{symbol}.csv` path here.
+        return None;
+    }
     Some(
         crate::us_candle_store::us_store_dir(data_root)
             .join(period)
@@ -401,6 +424,40 @@ pub(crate) fn store_path(
 }
 
 fn store_generation(data_root: &str, period: &str, symbol: &str) -> String {
+    if matches!(
+        crate::us_ticker_identity::coords::detect_layout(data_root),
+        Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. })
+    ) {
+        // No window here: bind the memo key to the layout/identity generation
+        // so a map revision bump cannot reuse a stale reconciliation result.
+        let generation = |path: std::path::PathBuf| {
+            std::fs::metadata(path).ok().map_or_else(
+                || "absent".to_string(),
+                |meta| {
+                    let modified = meta
+                        .modified()
+                        .ok()
+                        .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|value| value.as_nanos())
+                        .unwrap_or_default();
+                    format!("{}:{modified}", meta.len())
+                },
+            )
+        };
+        let marker = generation(crate::us_ticker_identity::coords::layout_marker_path(
+            data_root,
+        ));
+        let identity_map = generation(
+            crate::us_ticker_identity::coords::identity_dir(data_root)
+                .join("identity-map.json"),
+        );
+        let by_id_period = crate::us_candle_store::us_store_dir(data_root)
+            .join("by-id")
+            .join(period);
+        let by_id = generation(by_id_period.clone());
+        let commit = crate::candle_wal::commit_generation(&by_id_period);
+        return format!("by-id:{marker}:{identity_map}:{by_id}:{commit}");
+    }
     store_path(data_root, period, symbol)
         .and_then(|path| std::fs::metadata(path).ok())
         .map(|meta| {
@@ -424,10 +481,53 @@ pub(crate) fn read_store_window(
     to_date: &str,
 ) -> Result<Vec<Bar>, String> {
     use std::io::{BufRead, BufReader};
-    let path = store_path(data_root, period, symbol).ok_or("store_symbol_invalid")?;
+    let layout = crate::us_ticker_identity::coords::detect_layout(data_root)
+        .map_err(|error| format!("{error:#}"))?;
+    let (path, identity) = match layout {
+        crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. } => {
+            // `by-id` reads always resolve one immutable security key first;
+            // legacy `{symbol}.csv` is never consulted.
+            let from = parse_date(from_date).ok_or("store_symbol_invalid")?;
+            let to = parse_date(to_date).ok_or("store_symbol_invalid")?;
+            let resolved = crate::us_ticker_identity::coords::resolve_us_coordinate(
+                data_root, symbol, None, from, to,
+            )
+            .map_err(|error| error.to_string())?;
+            let path = crate::us_ticker_identity::coords::by_id_csv_path(
+                data_root,
+                period,
+                resolved.security_key(),
+            )
+            .map_err(|error| format!("{error:#}"))?;
+            (path, Some(resolved))
+        }
+        _ => (
+            store_path(data_root, period, symbol).ok_or("store_symbol_invalid")?,
+            None,
+        ),
+    };
+    let case3 = identity.as_ref().is_some_and(|resolved| {
+        resolved
+            .warnings
+            .contains(&crate::us_ticker_identity::coords::ResolveWarning::HistoricalLifecycleSelected)
+    });
     let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Ok(file) => {
+            if case3 && std::fs::metadata(&path).map_or(true, |meta| meta.len() == 0) {
+                return Err(
+                    "historical_data_unavailable: ticker_lifecycle_unproven".into(),
+                );
+            }
+            file
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if case3 {
+                return Err(
+                    "historical_data_unavailable: ticker_lifecycle_unproven".into(),
+                );
+            }
+            return Ok(vec![]);
+        }
         Err(error) => return Err(format!("store_read_error: {error}")),
     };
     let minute = is_minute(period);
@@ -470,6 +570,22 @@ pub(crate) fn read_store_window(
         }
         let row = crate::candle_csv::Row::parse(&line)
             .map_err(|error| format!("store_row_invalid: line {}: {error}", index + 1))?;
+        if let Some(resolved) = &identity {
+            use crate::us_ticker_identity::coords::{self, RowAttribution};
+            if !matches!(
+                coords::classify_row_for_record(data_root, &resolved.record, period, &row.candle)
+                    .map_err(|error| format!("{error:#}"))?,
+                RowAttribution::Keep
+            ) {
+                continue;
+            }
+            let Some(date) = reconcile_row_date(period, row.candle.ts) else {
+                continue;
+            };
+            if date < resolved.effective_start || date > resolved.effective_end {
+                continue;
+            }
+        }
         let Some(bar) = store_bar(&row, period) else {
             continue;
         };

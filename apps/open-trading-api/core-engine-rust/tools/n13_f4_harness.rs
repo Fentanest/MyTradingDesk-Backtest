@@ -71,6 +71,81 @@ mod candle_wal {
 #[path = "../src/historical_reader.rs"]
 #[allow(dead_code)]
 mod historical_reader;
+// Compile-time adapter for the `us_by_id_v1` branches the fixed KR fixture never
+// reaches. The harness has no identity map and always reports the legacy layout.
+#[allow(dead_code)]
+mod us_ticker_identity {
+    use anyhow::Result;
+    use std::path::Path;
+
+    pub(crate) struct UsSecurityKey;
+
+    impl std::str::FromStr for UsSecurityKey {
+        type Err = anyhow::Error;
+
+        fn from_str(_raw: &str) -> Result<Self> {
+            anyhow::bail!("by-id security keys are unavailable in the N13 fixture harness")
+        }
+    }
+
+    pub(crate) struct IdentityMap;
+
+    impl IdentityMap {
+        pub(crate) fn revision(&self) -> u64 {
+            0
+        }
+    }
+
+    pub(crate) struct IdentityMapStore;
+
+    impl IdentityMapStore {
+        pub(crate) fn new(_directory: &Path) -> Self {
+            Self
+        }
+
+        pub(crate) fn load(&self) -> Result<IdentityMap> {
+            anyhow::bail!("identity maps are unavailable in the N13 fixture harness")
+        }
+    }
+
+    pub(crate) mod coords {
+        use anyhow::Result;
+        use std::path::{Path, PathBuf};
+
+        pub(crate) const LAYOUT_CORRUPT: &str = "us_identity_layout_corrupt";
+        pub(crate) const MAP_UNAVAILABLE: &str = "us_identity_map_unavailable";
+
+        pub(crate) enum UsStoreLayout {
+            Empty,
+            #[allow(dead_code)]
+            LegacyV0,
+            #[allow(dead_code)]
+            ByIdV1 { active_generation: String },
+        }
+
+        pub(crate) fn layout_marker_path(root: &str) -> PathBuf {
+            Path::new(root)
+                .join("candle-store/us")
+                .join(".layout-marker.json")
+        }
+
+        pub(crate) fn identity_dir(root: &str) -> PathBuf {
+            Path::new(root).join("shared/us-identity")
+        }
+
+        pub(crate) fn detect_layout(_root: &str) -> Result<UsStoreLayout> {
+            Ok(UsStoreLayout::Empty)
+        }
+
+        pub(crate) fn by_id_csv_path(
+            _root: &str,
+            _period: &str,
+            _key: &super::UsSecurityKey,
+        ) -> Result<PathBuf> {
+            anyhow::bail!("by-id coordinates are unavailable in the N13 fixture harness")
+        }
+    }
+}
 // Test-profile compilation of the shared sources also needs the temp-dir fixture.
 #[cfg(test)]
 #[path = "../src/test_temp.rs"]
@@ -251,6 +326,8 @@ fn historical_key(symbol: &str) -> HistoricalKey {
         market: "krx".to_string(),
         symbol: symbol.to_string(),
         timeframe: "1m".to_string(),
+        physical_id: None,
+        identity_map_revision: None,
     }
 }
 
