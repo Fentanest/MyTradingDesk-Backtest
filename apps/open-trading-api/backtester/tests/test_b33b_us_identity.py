@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+from lean_backend.forming import prepare_forming
 from lean_backend.historical_store import CandleStoreDataError, HistoricalCandleStore
+from lean_backend.preroll import current as preroll_current
 from lean_backend.us_identity import (
     LAYOUT_CORRUPT,
     MAP_UNAVAILABLE,
@@ -181,7 +184,10 @@ async def test_two_lives_are_isolated_without_any_legacy_csv(tmp_path: Path) -> 
         tmp_path,
         "1m",
         old["security_key"],
-        [f"{_minute_ts(date(2012, 1, 3))},10,11,9,10.5,100"],
+        [
+            f"{_minute_ts(date(2009, 12, 1))},10,11,9,10.5,100",
+            f"{_minute_ts(date(2012, 1, 3))},10,11,9,10.5,100",
+        ],
     )
     _write_rows(
         tmp_path,
@@ -225,9 +231,11 @@ async def test_two_lives_are_isolated_without_any_legacy_csv(tmp_path: Path) -> 
     assert WARNING_LIFECYCLE_CLIPPED in resolved.warnings
     assert resolved.prior_lifecycle_registered is True
 
-    assert store.has_equity_period(
-        "us", "SPLT", "D", start_date=date(2012, 1, 2), end_date=date(2012, 1, 6)
-    ) is True
+    with collect_identity_warnings() as probe_warnings:
+        assert store.has_equity_period(
+            "us", "SPLT", "D", start_date=date(2012, 1, 2), end_date=date(2012, 1, 6)
+        ) is True
+    assert probe_warnings == []
     assert store.has_equity_period(
         "us", "HALF", "D", start_date=date(2012, 1, 2), end_date=date(2012, 1, 6)
     ) is False
@@ -236,10 +244,12 @@ async def test_two_lives_are_isolated_without_any_legacy_csv(tmp_path: Path) -> 
     ) is True
     assert store.latest_confirmed_end_date(["SPLT"], "1d", "us", "us") == "2021-01-05"
 
-    current_labels = await store.native_minute_labels("us", "SPLT", "1m")
+    with collect_identity_warnings() as label_warnings:
+        current_labels = await store.native_minute_labels("us", "SPLT", "1m")
     assert current_labels == [_minute_ts(date(2021, 1, 4))]
+    assert label_warnings == []
     old_labels = await store.native_minute_labels(
-        "us", "SPLT", "1m", start_date=date(2012, 1, 3), end_date=date(2012, 1, 3)
+        "us", "SPLT", "1m", start_date=date(2009, 1, 1), end_date=date(2012, 12, 31)
     )
     assert old_labels == [_minute_ts(date(2012, 1, 3))]
 
@@ -299,6 +309,12 @@ async def test_prior_lifecycle_unregistered_and_period_boundary(tmp_path: Path) 
         gpro["security_key"],
         _daily_rows([date(2014, 6, 26), date(2014, 6, 27)]),
     )
+    _write_rows(
+        tmp_path,
+        "1m",
+        gpro["security_key"],
+        [f"{_minute_ts(date(2021, 1, 4))},10,11,9,10.5,100"],
+    )
     _write_rows(tmp_path, "W", boundary["security_key"], _daily_rows([date(2020, 1, 6), date(2020, 1, 13)]))
     store = _store(tmp_path)
 
@@ -322,6 +338,10 @@ async def test_prior_lifecycle_unregistered_and_period_boundary(tmp_path: Path) 
         end_date=date(2014, 6, 30),
     )
     assert [bar.time.date() for bar in bars] == [date(2014, 6, 26), date(2014, 6, 27)]
+    with collect_identity_warnings() as gpro_labels:
+        labels = await store.native_minute_labels("us", "GPRO", "1m")
+        assert labels == [_minute_ts(date(2021, 1, 4))]
+    assert gpro_labels == []
 
     weekly = await store.fetch_equity(
         market="us",
@@ -390,6 +410,15 @@ async def test_sckt_synthetic_rows_and_alias_continuity(tmp_path: Path) -> None:
     )
     _write_rows(
         tmp_path,
+        "1m",
+        sckt["security_key"],
+        [
+            f"{_minute_ts(date(2012, 6, 1))},10,10,10,10,0",
+            f"{_minute_ts(date(2012, 6, 4))},10,11,9,10.5,100",
+        ],
+    )
+    _write_rows(
+        tmp_path,
         "D",
         meta["security_key"],
         _daily_rows([date(2015, 1, 5), date(2015, 1, 6)]),
@@ -420,6 +449,10 @@ async def test_sckt_synthetic_rows_and_alias_continuity(tmp_path: Path) -> None:
         end_date=date(2012, 6, 10),
     )
     assert [bar.time.date() for bar in weekly] == [date(2012, 6, 4)]
+    labels = await store.native_minute_labels(
+        "us", "SCKT", "1m", start_date=date(2012, 6, 1), end_date=date(2012, 6, 30)
+    )
+    assert labels == [_minute_ts(date(2012, 6, 4))]
 
     record = next(
         record for record in load_identity_map(tmp_path).records if record.symbol == "SCKT"
@@ -473,6 +506,10 @@ async def test_alias_exchange_ambiguity_fails_closed(tmp_path: Path) -> None:
         tmp_path, "XYZ", "NAS", date(2021, 1, 1), date(2021, 12, 31)
     )
     assert resolved.security_key.as_str() == nas["security_key"]
+    store = _store(tmp_path)
+    with pytest.raises(CandleStoreDataError) as probe:
+        store.latest_confirmed_end_date(["XYZ"], "1d", "us", "us")
+    assert "same_symbol_exchange_ambiguous" in str(probe.value)
 
 
 @pytest.mark.asyncio
@@ -524,6 +561,12 @@ async def test_provisional_warning_then_revision_conflict_fails_closed(tmp_path:
         str(conflict.value)
         == "historical_data_unavailable: pending_boundary_verification"
     )
+    with pytest.raises(CandleStoreDataError) as probe_conflict:
+        store.latest_confirmed_end_date(["PRVV"], "1d", "us", "us")
+    assert "pending_boundary_verification" in str(probe_conflict.value)
+    with pytest.raises(CandleStoreDataError) as presence_conflict:
+        store.has_equity_period("us", "PRVV", "D")
+    assert "pending_boundary_verification" in str(presence_conflict.value)
 
 
 @pytest.mark.asyncio
@@ -600,3 +643,111 @@ def test_map_and_key_validation_is_strict(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError):
         UsSecurityKey.issue("A_x_", "NAS", None, None, None, 1)
+
+
+@pytest.mark.asyncio
+async def test_preroll_keeps_same_life_warmup_and_drops_older_rows(tmp_path: Path) -> None:
+    life = _life("SPLT", "NAS", 2, valid_from=date(2019, 12, 1))
+    _write_marker(tmp_path)
+    _write_map(tmp_path, [life])
+    _write_rows(
+        tmp_path,
+        "D",
+        life["security_key"],
+        _daily_rows(
+            [date(2019, 6, 3), date(2019, 12, 30), date(2021, 1, 4), date(2021, 1, 5)]
+        ),
+    )
+    store = _store(tmp_path)
+
+    token = preroll_current.set(object())
+    try:
+        warm = await store.fetch_equity(
+            market="us",
+            symbol="SPLT",
+            timeframe="D",
+            start_date=date(2021, 1, 4),
+            end_date=date(2021, 1, 8),
+            execution=True,
+        )
+    finally:
+        preroll_current.reset(token)
+    assert [bar.time.date() for bar in warm] == [
+        date(2019, 12, 30),
+        date(2021, 1, 4),
+        date(2021, 1, 5),
+    ]
+
+    bounded = await store.fetch_equity(
+        market="us",
+        symbol="SPLT",
+        timeframe="D",
+        start_date=date(2021, 1, 4),
+        end_date=date(2021, 1, 8),
+        execution=True,
+    )
+    assert [bar.time.date() for bar in bounded] == [date(2021, 1, 4), date(2021, 1, 5)]
+
+
+@pytest.mark.asyncio
+async def test_forming_requests_the_old_life_labels_with_dates(tmp_path: Path) -> None:
+    old = _life("SPLT", "NAS", 1, valid_from=date(2010, 1, 1), valid_to=date(2015, 1, 1))
+    new = _life("SPLT", "NAS", 2, valid_from=date(2020, 1, 1))
+    _write_marker(tmp_path)
+    _write_map(tmp_path, [old, new])
+    _write_rows(
+        tmp_path,
+        "5m",
+        old["security_key"],
+        [f"{_minute_ts(date(2012, 1, 3))},10,11,9,10.5,100"],
+    )
+    _write_rows(
+        tmp_path,
+        "5m",
+        new["security_key"],
+        [f"{_minute_ts(date(2021, 1, 4))},10,11,9,10.5,100"],
+    )
+    store = _store(tmp_path)
+    captured: dict[str, object] = {}
+
+    real_has = store.has_equity_period
+
+    def has_period(market, symbol, period, **kwargs):
+        captured["has"] = kwargs
+        return real_has(market, symbol, period, **kwargs)
+
+    store.has_equity_period = has_period
+
+    real_native = store.native_minute_labels
+
+    async def native(market, symbol, timeframe, **kwargs):
+        labels = await real_native(market, symbol, timeframe, **kwargs)
+        captured["native"] = kwargs
+        captured["labels"] = labels
+        return labels
+
+    store.native_minute_labels = native
+
+    workspace = SimpleNamespace(data_dir=tmp_path / "workspace")
+    primary = workspace.data_dir / "equity" / "usa" / "minute" / "splt.csv"
+    primary.parent.mkdir(parents=True)
+    primary.write_text("20120103 09:30:00,10,11,9,10.5,100\n", encoding="utf-8")
+
+    async def equity_reader(*_args, **_kwargs):
+        return []
+
+    await prepare_forming(
+        store,
+        workspace,
+        ["SPLT"],
+        {("SPLT", "5m"): {"forming", "context"}},
+        "1m",
+        date(2012, 1, 3),
+        date(2012, 1, 3),
+        "us",
+        equity_reader,
+    )
+
+    assert captured["has"] == {"start_date": date(2012, 1, 3), "end_date": date(2012, 1, 3)}
+    assert captured["native"] == {"start_date": date(2012, 1, 3), "end_date": date(2012, 1, 3)}
+    assert captured["labels"] == [_minute_ts(date(2012, 1, 3))]

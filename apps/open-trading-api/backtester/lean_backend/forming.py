@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from .auxiliary import INDEX_MARKETS, availability, missing_series_input, prepare
+from .historical_store import HistoricalCandleStore
 
 PERIOD_SECONDS = {'1d': 86400, '1w': 604800, '1mo': 2592000, '1y': 31536000}
 
@@ -108,16 +109,25 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
                     lower = []
             native_labels = []
             source = symbol if target == 'self' else target
-            if timeframe.endswith('m') and target not in INDEX_MARKETS and getattr(store, 'has_equity_period', lambda *args: False)(market, source, timeframe):
-                try:
-                    native_labels = await store.native_minute_labels(market, source, timeframe)
-                    if market == 'us':
-                        from .equity_data import us_backtest_minute_start
-                        native_labels = [at for at in native_labels if us_backtest_minute_start(datetime.fromtimestamp(at, clock))]
-                except (RuntimeError, ValueError) as error:
-                    if not missing_series_input(error):
-                        raise
-                    pass  # Only an absent upper input is optional.
+            has_period = getattr(store, 'has_equity_period', None)
+            if timeframe.endswith('m') and target not in INDEX_MARKETS and has_period is not None:
+                # The real store resolves the requested life; test doubles keep
+                # their positional-only probes.
+                dated = isinstance(store, HistoricalCandleStore)
+                present = (has_period(market, source, timeframe, start_date=start, end_date=end)
+                           if dated else has_period(market, source, timeframe))
+                if present:
+                    try:
+                        native_labels = (await store.native_minute_labels(
+                            market, source, timeframe, start_date=start, end_date=end,
+                        ) if dated else await store.native_minute_labels(market, source, timeframe))
+                        if market == 'us':
+                            from .equity_data import us_backtest_minute_start
+                            native_labels = [at for at in native_labels if us_backtest_minute_start(datetime.fromtimestamp(at, clock))]
+                    except (RuntimeError, ValueError) as error:
+                        if not missing_series_input(error):
+                            raise
+                        pass  # Only an absent upper input is optional.
             projected = forming_rows(base, lower, timeframe, base_timeframe, market, native_labels)
             path = workspace.data_dir / 'auxiliary' / key / f'{symbol.lower()}.forming.csv'
             path.parent.mkdir(parents=True, exist_ok=True)
