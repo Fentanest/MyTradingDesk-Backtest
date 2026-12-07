@@ -89,6 +89,7 @@ async fn b33b_s2c_new_install_round_trip_sckt_and_proof() {
     .await
     .unwrap();
     assert!(!temp.0.join("candle-store/us/D/FOO.csv").exists());
+    assert_eq!(read_candles(root, "D", "FOO").len(), 2);
     let foo_key = key_for(root, "FOO");
     let foo_path = coords::by_id_csv_path(root, "D", &foo_key).unwrap();
     let foo_rows = crate::candle_csv::read(&foo_path).unwrap();
@@ -155,6 +156,9 @@ async fn b33b_s2c_new_install_round_trip_sckt_and_proof() {
     );
     assert_eq!(gpro.len(), 1);
     assert_eq!(gpro[0].close, 9.5);
+    let gpro_all = read_candles(root, "D", "GPRO");
+    assert_eq!(gpro_all.len(), 1, "unbounded read must not clip current history");
+    assert_eq!(gpro_all[0].close, 9.5);
     assert!(!temp.0.join("candle-store/us/D/GPRO.csv").exists());
 
     // (d) SCKT keeps TR-1: inside-interval flat V0 is quarantined, the normal
@@ -180,6 +184,8 @@ async fn b33b_s2c_new_install_round_trip_sckt_and_proof() {
     );
     assert_eq!(sckt_rows.len(), 2);
     assert!(sckt_rows.iter().all(|row| row.close != 3.));
+    let sckt_all = read_candles(root, "D", "SCKT");
+    assert_eq!(sckt_all.len(), 2, "surviving SCKT rows must read back unbounded");
     // Non-trading W label inside the quarantine interval is dropped.
     write_with_proof(
         root,
@@ -197,8 +203,76 @@ async fn b33b_s2c_new_install_round_trip_sckt_and_proof() {
     assert!(!temp.0.join("candle-store/us/W/SCKT.csv").exists());
 }
 
+#[tokio::test]
+async fn b33b_s2c_paused_by_id_store_does_not_start_or_write() {
+    let _serial = crate::test_update_gate::us().await;
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    let _owner = crate::series_ledger_store::test_owner(&temp.0);
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    crate::provider_bad_rows::tests::initialize(root);
+    write_manifest(root, &[("FOO", "NAS")]);
+    write_with_proof(root, "D", "FOO", &[bar("2026-09-01", 1., 2., 0.5, 1.5, 10.)])
+        .await
+        .unwrap();
+    let foo_key = key_for(root, "FOO");
+    let foo_path = coords::by_id_csv_path(root, "D", &foo_key).unwrap();
+    let foo_bytes = std::fs::read(&foo_path).unwrap();
+    let map_path = coords::identity_dir(root).join("identity-map.json");
+    let map_bytes = std::fs::read(&map_path).unwrap();
+    let ledger_path = crate::data_integrity_ledger::series_ledger_path_for_test(root);
+    let ledger_bytes = std::fs::read(&ledger_path).ok();
+    let update_state = update_state_path(root);
+    assert!(!update_state.exists());
+
+    crate::candle_store::collection_gate::control(root, "drain").unwrap();
+    let state = Arc::new(EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: None,
+        candle_ingestion: Arc::new(
+            crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+        ),
+        data_root: root.to_string(),
+        gateway_internal_url: String::new(),
+        backtest_jobs: crate::backtester::JobStore::new(),
+    });
+    // Backfill and incremental campaigns share this admission.
+    assert!(crate::candle_store::collection_gate::us_campaign(root, None).is_err());
+    assert!(crate::candle_store::collection_gate::collector(root).is_err());
+    // The 30s retry loop must not read state or start an incremental/retry
+    // worker while the durable pause latch is set. L7 keeps the poll loop alive
+    // for `update_enabled`, so the invariant is "nothing starts", not the bool.
+    let starts = crate::backfill_util::test_watch_worker_starts(root);
+    let pending_before = DAILY_UPDATE_PENDING.swap(false, Ordering::SeqCst);
+    let parses = daily_tick_parse_count(root);
+    let _keep = daily_retry_tick(state.clone(), 20, true, Utc::now());
+    assert_eq!(daily_tick_parse_count(root), parses);
+    assert!(starts.snapshot().is_empty());
+    // With the schedule switch off the paused latch also stops the loop.
+    assert!(!daily_retry_tick(state.clone(), 20, false, Utc::now()));
+    assert!(starts.snapshot().is_empty());
+    DAILY_UPDATE_PENDING.store(pending_before, Ordering::SeqCst);
+
+    // Requery is read-only even while paused and must return the stored row.
+    let rows = read_candles(root, "D", "FOO");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].close, 1.5);
+    assert_eq!(std::fs::read(&foo_path).unwrap(), foo_bytes);
+    assert_eq!(std::fs::read(&map_path).unwrap(), map_bytes);
+    assert_eq!(std::fs::read(&ledger_path).ok(), ledger_bytes);
+    // No legacy coordinate or updater state was created by the paused store.
+    assert!(!temp.0.join("candle-store/us/D/FOO.csv").exists());
+    assert!(!update_state.exists());
+}
+
 #[test]
-fn b33b_s2c_paused_by_id_store_does_not_start_or_write() {
+fn b33b_s2c_delisted_prior_life_gap_write_is_refused() {
+    use crate::us_ticker_identity::identity_map::{
+        AttributionGrade, IdentityRecord, ValidityBasis,
+    };
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -208,29 +282,36 @@ fn b33b_s2c_paused_by_id_store_does_not_start_or_write() {
     let _owner = crate::series_ledger_store::test_owner(&temp.0);
     coords::initialize_by_id_layout(root, "generation-1").unwrap();
     crate::provider_bad_rows::tests::initialize(root);
-    write_manifest(root, &[("FOO", "NAS")]);
-    runtime.block_on(write_with_proof(
-        root,
-        "D",
-        "FOO",
-        &[bar("2026-09-01", 1., 2., 0.5, 1.5, 10.)],
-    ))
-    .unwrap();
-    let foo_key = key_for(root, "FOO");
-    let foo_path = coords::by_id_csv_path(root, "D", &foo_key).unwrap();
-    let foo_bytes = std::fs::read(&foo_path).unwrap();
-    let map_path = coords::identity_dir(root).join("identity-map.json");
-    let map_bytes = std::fs::read(&map_path).unwrap();
-    let ledger_path = crate::data_integrity_ledger::series_ledger_path_for_test(root);
-    let ledger_bytes = std::fs::read(&ledger_path).ok();
+    write_manifest(root, &[("DELST", "NAS")]);
 
-    crate::candle_store::collection_gate::control(root, "drain").unwrap();
-    // Backfill and incremental campaigns share this admission.
-    assert!(crate::candle_store::collection_gate::us_campaign(root, None).is_err());
-    assert!(crate::candle_store::collection_gate::collector(root).is_err());
-    // Requery is read-only even while paused.
-    let _ = read_candles(root, "D", "FOO");
-    assert_eq!(std::fs::read(&foo_path).unwrap(), foo_bytes);
-    assert_eq!(std::fs::read(&map_path).unwrap(), map_bytes);
-    assert_eq!(std::fs::read(&ledger_path).ok(), ledger_bytes);
+    let mut old = IdentityRecord::new("DELST", "NAS", None, None, None, 1).unwrap();
+    old.valid_from = Some(
+        chrono::NaiveDate::parse_from_str("2010-01-01", "%Y-%m-%d").unwrap(),
+    );
+    old.valid_to = Some(
+        chrono::NaiveDate::parse_from_str("2013-07-02", "%Y-%m-%d").unwrap(),
+    );
+    old.validity_basis = ValidityBasis::RegistryOverride;
+    old.grade = AttributionGrade::FinalProven;
+    old.evidence_urls = vec!["https://example.test/filing".into()];
+    let old_key = old.security_key().clone();
+    crate::us_ticker_identity::IdentityMapStore::new(&coords::identity_dir(root))
+        .register(old)
+        .unwrap();
+
+    // A bar after the proven close must not mint a fresh provisional life.
+    let error = runtime
+        .block_on(write_with_proof(
+            root,
+            "D",
+            "DELST",
+            &[bar("2016-07-01", 7., 8., 6., 7.5, 10.)],
+        ))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("no_active_ticker_lifecycle"),
+        "{error}"
+    );
+    assert!(!coords::by_id_csv_path(root, "D", &old_key).unwrap().exists());
+    assert!(!temp.0.join("candle-store/us/D/DELST.csv").exists());
 }

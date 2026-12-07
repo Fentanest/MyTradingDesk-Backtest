@@ -323,23 +323,22 @@ impl IdentityMap {
                 for &(other_from, other_to, other_state, other_index) in claims.iter() {
                     if ordered(from, other_to) && ordered(other_from, to) {
                         // Two concurrently valid rows for one ticker are only
-                        // admissible when every overlapping record is already
-                        // flagged for conflict, or when the rows are provably
-                        // different SEC securities (distinct CIK/series/class
-                        // identity). The latter keeps same-ticker distinct
-                        // securities registrable without merging into one key.
-                        let other = &self.records[other_index];
-                        let distinct_security = record.security_key()
-                            != other.security_key()
-                            && (record.cik != other.cik
-                                || record.series_id != other.series_id
-                                || record.class_id != other.class_id);
+                        // admissible when both sides are already flagged for a
+                        // concrete conflict. Distinct SEC identity alone never
+                        // permits an unflagged overlap: that would let the
+                        // resolver silently pick one life.
                         ensure!(
                             index != other_index
-                                && (distinct_security
-                                    || (record.conflict_state
-                                        == ConflictState::OverlappingAliasConflict
-                                        && other_state == ConflictState::OverlappingAliasConflict)),
+                                && matches!(
+                                    record.conflict_state,
+                                    ConflictState::OverlappingAliasConflict
+                                        | ConflictState::SameCikSecurityAmbiguous
+                                )
+                                && matches!(
+                                    other_state,
+                                    ConflictState::OverlappingAliasConflict
+                                        | ConflictState::SameCikSecurityAmbiguous
+                                ),
                             "overlapping US ticker aliases"
                         );
                     }
@@ -437,6 +436,23 @@ impl IdentityMapStore {
 
     pub fn register(&self, record: IdentityRecord) -> Result<u64> {
         self.commit(|map| {
+            map.records.push(record);
+            Ok(())
+        })
+    }
+
+    /// Register a new security key and mark every overlapping record in the
+    /// same atomic ledger replacement. A conflicting observation must never be
+    /// published with only one side flagged (§3-1 case 5).
+    pub(crate) fn register_with_conflicts(
+        &self,
+        record: IdentityRecord,
+        conflicts: &[(UsSecurityKey, ConflictState)],
+    ) -> Result<u64> {
+        self.commit(|map| {
+            for (key, state) in conflicts {
+                map.record_mut(key)?.conflict_state = *state;
+            }
             map.records.push(record);
             Ok(())
         })

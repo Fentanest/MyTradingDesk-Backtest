@@ -1855,6 +1855,16 @@ fn equity_us_store_path(
             &security_key,
         );
     }
+    if matches!(
+        crate::us_ticker_identity::coords::detect_layout(data_root)?,
+        crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }
+    ) {
+        // A `by-id` store has no legacy coordinate to fall back to. Refusing
+        // here keeps an unresolvable identity from writing `{symbol}.csv`.
+        return Err(anyhow!(
+            "equity_us ingestion key lacks a physical_id under us_by_id_v1"
+        ));
+    }
     Ok(Path::new(data_root)
         .join("candle-store/us")
         .join(&key.timeframe)
@@ -1891,6 +1901,11 @@ fn validate_registration_key(key: &IngestionKey) -> Result<()> {
     }
     if key.asset == "equity_us" && matches!(key.market.as_str(), "krx"|"nxt"|"unified"|"J"|"NX"|"UN") {
         return Err(anyhow!("asset/market/symbol mismatch: US equity cannot use a domestic venue"));
+    }
+    if let Some(physical_id) = key.physical_id.as_deref() {
+        physical_id
+            .parse::<crate::us_ticker_identity::UsSecurityKey>()
+            .map_err(|_| anyhow!("invalid registration physical_id"))?;
     }
     if key.asset.starts_with("bond_") && key.timeframe != "D" {
         return Err(anyhow!("bond candles support daily timeframe only"));

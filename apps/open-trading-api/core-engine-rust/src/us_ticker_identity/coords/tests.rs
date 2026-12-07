@@ -556,6 +556,129 @@ fn b33b_s2c_continuous_sync_never_moves_an_issued_key() {
     }
 }
 
+#[test]
+fn b33b_s2c_offline_fund_key_survives_sec_activation_round_trip() {
+    use crate::us_ticker_identity::tests::TempRoot;
+    use chrono::Utc;
+
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    initialize_by_id_layout(root, "generation-1").unwrap();
+    let observed = Utc::now();
+
+    // Offline registration has no CIK/series: it must still be the one key the
+    // later SEC fund identity and a later offline re-observation reuse.
+    let offline = register_or_observe_symbol(root, "FDFF", "NAS", None, None, None, observed)
+        .unwrap();
+    let key = offline.security_key().clone();
+    let sec = register_or_observe_symbol(
+        root,
+        "FDFF",
+        "NAS",
+        Some("0001112223"),
+        Some("S000000123"),
+        None,
+        observed,
+    )
+    .unwrap();
+    assert_eq!(sec.security_key(), &key);
+    assert_eq!(sec.cik.as_deref(), Some("0001112223"));
+    assert_eq!(sec.series_id.as_deref(), Some("S000000123"));
+
+    let again = register_or_observe_symbol(root, "FDFF", "NAS", None, None, None, observed)
+        .unwrap();
+    assert_eq!(again.security_key(), &key);
+    // The later offline observation never erases the confirmed SEC identity.
+    assert_eq!(again.cik.as_deref(), Some("0001112223"));
+    assert_eq!(again.series_id.as_deref(), Some("S000000123"));
+}
+
+#[test]
+fn b33b_s2c_closed_prior_life_is_not_reused_for_a_successor() {
+    use crate::us_ticker_identity::tests::TempRoot;
+
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    initialize_by_id_layout(root, "generation-1").unwrap();
+
+    let mut old = IdentityRecord::new("OLDCO", "NAS", None, None, None, 1).unwrap();
+    old.valid_from = Some(d("2010-01-01"));
+    old.valid_to = Some(d("2013-07-02"));
+    old.validity_basis = ValidityBasis::RegistryOverride;
+    old.grade = AttributionGrade::FinalProven;
+    old.evidence_urls = vec!["https://example.test/filing".into()];
+    let old_key = old.security_key().clone();
+    IdentityMapStore::new(&identity_dir(root)).register(old).unwrap();
+
+    let observed: chrono::DateTime<Utc> = "2026-12-01T15:00:00Z".parse().unwrap();
+    let fresh = register_or_observe_symbol(root, "OLDCO", "NAS", None, None, None, observed)
+        .unwrap();
+    assert_ne!(fresh.security_key(), &old_key, "closed life must not be reused");
+
+    let map = IdentityMapStore::new(&identity_dir(root)).load().unwrap();
+    // An unknown successor start overlaps the closed life mathematically, so
+    // both sides stay fail-closed instead of silently attributing rows.
+    assert_eq!(
+        map.record(fresh.security_key()).unwrap().conflict_state,
+        ConflictState::OverlappingAliasConflict
+    );
+    assert_eq!(
+        map.record(&old_key).unwrap().conflict_state,
+        ConflictState::OverlappingAliasConflict
+    );
+}
+
+#[test]
+fn b33b_s2c_same_cik_distinct_series_split_and_mark_both() {
+    use crate::us_ticker_identity::tests::TempRoot;
+    use chrono::Utc;
+
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    initialize_by_id_layout(root, "generation-1").unwrap();
+    let observed = Utc::now();
+
+    let first = register_or_observe_symbol(
+        root,
+        "SAMESEC",
+        "NAS",
+        Some("0007654321"),
+        Some("S000000010"),
+        None,
+        observed,
+    )
+    .unwrap();
+    let second = register_or_observe_symbol(
+        root,
+        "SAMESEC",
+        "NAS",
+        Some("0007654321"),
+        Some("S000000011"),
+        None,
+        observed,
+    )
+    .unwrap();
+    assert_ne!(first.security_key(), second.security_key());
+
+    let map = IdentityMapStore::new(&identity_dir(root)).load().unwrap();
+    assert_eq!(
+        map.record(first.security_key()).unwrap().conflict_state,
+        ConflictState::SameCikSecurityAmbiguous
+    );
+    assert_eq!(
+        map.record(second.security_key()).unwrap().conflict_state,
+        ConflictState::SameCikSecurityAmbiguous
+    );
+
+    // §3-1 case 5: both registrations fail closed for a read.
+    let error = resolve_us_coordinate(root, "SAMESEC", None, d("2026-01-01"), d("2026-12-31"))
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        "historical_data_unavailable: same_cik_security_ambiguous"
+    );
+}
+
 #[tokio::test]
 async fn b33b_s2c_conflict_bumps_revision_demotes_only_provisional_dates() {
     use crate::us_ticker_identity::tests::TempRoot;

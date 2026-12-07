@@ -576,12 +576,10 @@ pub fn read_range(
             };
             let start = from_ts
                 .and_then(|ts| crate::us_ticker_identity::coords::row_date(period, ts))
-                .or_else(|| to_ts.and_then(|ts| crate::us_ticker_identity::coords::row_date(period, ts)))
-                .unwrap_or(today);
+                .unwrap_or(NaiveDate::MIN);
             let end = to_ts
                 .and_then(|ts| crate::us_ticker_identity::coords::row_date(period, ts))
-                .unwrap_or(today)
-                .max(start);
+                .unwrap_or(today);
             let Ok(resolved) =
                 crate::us_ticker_identity::coords::resolve_us_coordinate(
                     data_root, &symbol, None, start, end,
@@ -639,11 +637,19 @@ pub fn read_range(
     }
     out.sort_by_key(|c| c.ts);
     if let Some(resolved) = by_id_record {
+        // `from_ts = None` must not clip stored history; only a proven close
+        // bounds the read when the caller gave no explicit upper timestamp.
+        let lower = resolved.effective_start;
+        let upper = if to_ts.is_some() {
+            resolved.effective_end
+        } else {
+            resolved.record.valid_to.unwrap_or(NaiveDate::MAX)
+        };
         out.retain(|candle| {
             let Some(date) = crate::us_ticker_identity::coords::row_date(period, candle.ts) else {
                 return false;
             };
-            if date < resolved.effective_start || date > resolved.effective_end {
+            if date < lower || date > upper {
                 return false;
             }
             matches!(
@@ -739,6 +745,23 @@ struct UsWriteCoordinate {
     path: PathBuf,
 }
 
+/// Whether the identity map already registers this symbol (primary or alias).
+/// A registered symbol without an active life must not be provisionally
+/// re-registered: that would write post-delisting gap bars to a fresh key.
+fn identity_map_has_symbol(data_root: &str, symbol: &str) -> Result<bool> {
+    let map = crate::us_ticker_identity::IdentityMapStore::new(
+        &crate::us_ticker_identity::coords::identity_dir(data_root),
+    )
+    .load()?;
+    Ok(map.records().iter().any(|record| {
+        record.symbol == symbol
+            || record
+                .aliases()
+                .iter()
+                .any(|alias| alias.symbol == symbol)
+    }))
+}
+
 /// Resolve the write target for `ByIdV1`. An explicit key is validated against
 /// the identity map; a symbol-only write resolves the active life for the bar
 /// window (or registers a provisional record for a new ticker). A pending
@@ -780,6 +803,12 @@ fn resolve_write_coordinate(
         ) {
             Ok(resolved) => resolved.security_key().clone(),
             Err(error) if error.code().ends_with("no_active_ticker_lifecycle") => {
+                if identity_map_has_symbol(data_root, symbol)? {
+                    // The symbol is registered; its life is simply closed at
+                    // these bar dates. Never turn a delisting gap into a new
+                    // provisional life.
+                    return Err(anyhow!("{}", error.code()));
+                }
                 let exchange = hint.context(
                     "US writer cannot register a new ticker without a manifest exchange",
                 )?;
@@ -1546,6 +1575,34 @@ pub fn read_universe_manifest(data_root: &str) -> Result<Vec<UsSymbol>> {
     }
 }
 
+/// Attach the active `by-id` security key to each symbol. A symbol with an
+/// ambiguous/closed/unresolvable identity keeps `security_key = None` and falls
+/// back to the legacy symbol scope; it is never attached to a wrong life.
+fn attach_active_security_keys(data_root: &str, symbols: &mut [UsSymbol]) -> Result<()> {
+    let map = crate::us_ticker_identity::IdentityMapStore::new(
+        &crate::us_ticker_identity::coords::identity_dir(data_root),
+    )
+    .load()?;
+    let today = Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    for symbol in symbols {
+        if !matches!(symbol.exchange.as_str(), "NAS" | "NYS" | "AMS") {
+            continue;
+        }
+        if let Ok(resolved) = crate::us_ticker_identity::coords::resolve_in_map(
+            &map,
+            &symbol.symbol,
+            Some(symbol.exchange.as_str()),
+            today,
+            today,
+        ) {
+            symbol.security_key = Some(resolved.security_key().as_str().to_owned());
+        }
+    }
+    Ok(())
+}
+
 /// 이번 캠페인이 돌 종목(C3, PLAN-v0.3 §3.3) — **수집 대상 실효 집합**의 매니페스트 행,
 /// 종목순. 전체 = 매니페스트 전 종목, 목록 = 목록 ∩ 매니페스트(휴지통 제외).
 /// D/W/M/Y·분봉 구성원의 유일한 입력이다 — 종전 `active`·`US_CANDLE_MAX_SYMBOLS`(64)·
@@ -1566,21 +1623,7 @@ fn target_universe(data_root: &str) -> Result<Vec<UsSymbol>> {
         crate::us_ticker_identity::coords::detect_layout(data_root)?,
         crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }
     ) {
-        let map = crate::us_ticker_identity::IdentityMapStore::new(
-            &crate::us_ticker_identity::coords::identity_dir(data_root),
-        )
-        .load()?;
-        for symbol in &mut out {
-            let mut matching = map
-                .records()
-                .iter()
-                .filter(|record| record.symbol == symbol.symbol);
-            if let Some(record) = matching.next() {
-                if matching.next().is_none() {
-                    symbol.security_key = Some(record.security_key().as_str().to_owned());
-                }
-            }
-        }
+        attach_active_security_keys(data_root, &mut out)?;
     }
     Ok(out)
 }
@@ -3183,6 +3226,19 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
         }
     } else {
         Vec::new()
+    };
+    let minute_symbols = if by_id && !minute_symbols.is_empty() {
+        // A frozen cohort resolved from the catalog carries no security key;
+        // attach the same active life so it cannot duplicate a daily symbol
+        // under a second scope.
+        let mut symbols = minute_symbols;
+        if let Err(error) = attach_active_security_keys(&state.data_root, &mut symbols) {
+            tracing::warn!("us candle backfill: minute cohort identity unavailable: {error:#}");
+            return;
+        }
+        symbols
+    } else {
+        minute_symbols
     };
     let minute_scope: HashSet<String> = minute_symbols
         .iter()

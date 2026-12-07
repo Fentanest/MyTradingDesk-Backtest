@@ -522,14 +522,37 @@ pub(crate) fn resolve_in_map(
     Err(ResolveError::unavailable("no_active_ticker_lifecycle"))
 }
 
-fn record_has_symbol(record: &IdentityRecord, symbol: &str) -> bool {
-    record.symbol == symbol || record.aliases().iter().any(|alias| alias.symbol == symbol)
+/// A record or one of its proven aliases claims this `(symbol, exchange)`.
+fn record_claims(
+    record: &IdentityRecord,
+    symbol: &str,
+    exchange: &str,
+) -> bool {
+    (record.symbol == symbol && record.exchange == exchange)
+        || record
+            .aliases()
+            .iter()
+            .any(|alias| alias.symbol == symbol && alias.exchange == exchange)
+}
+
+/// A record is observable at `observed` when its primary symbol or an alias is
+/// not closed before that date. Closed lives and expired aliases are never
+/// reused for a new observation (§2-1); their rows already have their own key.
+fn record_observable_at(record: &IdentityRecord, symbol: &str, observed: NaiveDate) -> bool {
+    let active = |to: Option<NaiveDate>| to.is_none_or(|to| to >= observed);
+    (record.symbol == symbol && active(record.valid_to))
+        || record
+            .aliases()
+            .iter()
+            .any(|alias| alias.symbol == symbol && active(alias.valid_to))
 }
 
 /// Two observations describe different SEC securities when their proven CIK
-/// differs, or when one is a fund series and the other is not / a different
-/// series. A class-id change on the same series is an observation refinement of
-/// the same security and must not move the key (§2-1).
+/// differs, or when both carry an SEC identity but one is a fund series and the
+/// other is not / a different series. A missing series beside an offline
+/// observation (`cik = None`) is not a conflict: an offline registration that is
+/// later confirmed by SEC must keep its issued key (§2-1). A class-id change on
+/// the same series is an observation refinement of the same security.
 fn identity_conflicts(
     record: &IdentityRecord,
     cik: Option<&str>,
@@ -540,10 +563,10 @@ fn identity_conflicts(
         .as_deref()
         .zip(cik)
         .is_some_and(|(known, observed)| known != observed);
+    let both_sec = record.cik.is_some() && cik.is_some();
     let series_conflict = match (record.series_id.as_deref(), series) {
         (Some(known), Some(observed)) => known != observed,
-        (Some(_), None) | (None, Some(_)) => true,
-        (None, None) => false,
+        (known, observed) => both_sec && known.is_some() != observed.is_some(),
     };
     cik_conflict || series_conflict
 }
@@ -580,15 +603,40 @@ pub(crate) fn register_or_observe_symbol(
     );
     let store = IdentityMapStore::new(&identity_dir(data_root));
     let map = store.load()?;
-
-    let reusable = map
+    let observed_date = observed_at
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    let candidates: Vec<&IdentityRecord> = map
         .records()
         .iter()
-        .filter(|record| record_has_symbol(record, &symbol))
-        .find(|record| !identity_conflicts(record, cik, series_id))
-        .map(IdentityRecord::security_key)
-        .cloned();
-    if let Some(key) = reusable {
+        .filter(|record| record_observable_at(record, &symbol, observed_date))
+        .collect();
+    // Fail closed while any active candidate is still under boundary/alias
+    // verification: an unresolved conflict must never pick a side silently.
+    if let Some(conflicted) = candidates
+        .iter()
+        .find(|record| record.conflict_state != ConflictState::None)
+    {
+        bail!(
+            "US ticker observation is ambiguous (existing {:?} record): {symbol}",
+            conflicted.conflict_state
+        );
+    }
+    let compatible: Vec<&IdentityRecord> = candidates
+        .iter()
+        .copied()
+        .filter(|record| !identity_conflicts(record, cik, series_id))
+        .collect();
+    if compatible.len() > 1 {
+        bail!("US ticker observation is ambiguous: multiple active records for {symbol}");
+    }
+    if let Some(record) = compatible.first() {
+        // Reuse only when this is the single active candidate. Mixed active
+        // candidates would need a proven alias merge and must not be guessed.
+        if candidates.len() > 1 {
+            bail!("US ticker observation is ambiguous: active conflicting securities for {symbol}");
+        }
+        let key = record.security_key().clone();
         store.update(&key, |record| {
             if record.first_observed_at.is_none() {
                 record.first_observed_at = Some(observed_at);
@@ -615,6 +663,35 @@ pub(crate) fn register_or_observe_symbol(
             .with_context(|| format!("US security key disappeared: {key:?}"));
     }
 
+    // No reusable life. A separate security key is issued, but every existing
+    // record claiming the same (symbol, exchange) overlaps the new record's
+    // unknown start...end window, so both sides are marked atomically.
+    let active_conflicts: Vec<&IdentityRecord> = candidates
+        .iter()
+        .copied()
+        .filter(|record| identity_conflicts(record, cik, series_id))
+        .collect();
+    let observed_cik = cik;
+    let conflict_state = if !active_conflicts.is_empty()
+        && observed_cik.is_some()
+        && active_conflicts
+            .iter()
+            .all(|record| record.cik.is_some() && record.cik.as_deref() == observed_cik)
+    {
+        ConflictState::SameCikSecurityAmbiguous
+    } else {
+        // Different CIK, or only closed prior lives: the boundary between the
+        // old and new life is not proven, so both sides stay fail-closed.
+        ConflictState::OverlappingAliasConflict
+    };
+    let overlapping: Vec<UsSecurityKey> = map
+        .records()
+        .iter()
+        .filter(|record| record_claims(record, &symbol, exchange))
+        .map(IdentityRecord::security_key)
+        .cloned()
+        .collect();
+
     let mut generation = 1u16;
     loop {
         let mut record =
@@ -623,7 +700,17 @@ pub(crate) fn register_or_observe_symbol(
         record.last_observed_at = Some(observed_at);
         let key = record.security_key().clone();
         if map.record(&key).is_none() {
-            store.register(record)?;
+            if overlapping.is_empty() {
+                store.register(record)?;
+            } else {
+                record.conflict_state = conflict_state;
+                let marks: Vec<(UsSecurityKey, ConflictState)> = overlapping
+                    .iter()
+                    .filter(|other| **other != key)
+                    .map(|other| (other.clone(), conflict_state))
+                    .collect();
+                store.register_with_conflicts(record, &marks)?;
+            }
             return store
                 .load()?
                 .record(&key)
