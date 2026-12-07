@@ -184,6 +184,15 @@ fn main() {
         }
         return;
     }
+    if option_env!("CARGO_BIN_NAME") == Some("core-engine-rust")
+        && args.first().is_some_and(|a| a == us_ticker_identity::by_id_migration::COMMAND)
+    {
+        if let Err(error) = us_ticker_identity::by_id_migration::run(&args[1..]) {
+            eprintln!("US identity migration failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if option_env!("CARGO_BIN_NAME") == Some("series-ledger-tool") {
         std::process::exit(series_ledger_store::tool::run(std::env::args().skip(1)));
     }
