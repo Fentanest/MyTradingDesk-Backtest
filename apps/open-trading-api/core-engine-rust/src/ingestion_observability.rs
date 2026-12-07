@@ -560,12 +560,17 @@ fn ectl(service: &CandleIngestionService) -> Result<Arc<Block>> {
         ] {
             filters.insert(k.into(), v.into());
         }
-        rows.push(Row::new(r.request_id.clone(),json!({"row_id":r.request_id,"request_id":r.request_id,"key":r.key,
+        let mut row = json!({"row_id":r.request_id,"request_id":r.request_id,"key":r.key,
             "request_source":r.request_source,"source":r.source,"state":r.state,"attempt":r.attempt,
             "durable_rows_written":r.checkpoint.rows_written,"last_timestamp":r.checkpoint.last_timestamp,
             "created_at":utc(&json!(r.created_at))?,"updated_at":utc(&json!(r.updated_at))?,
             "last_error_class":r.error.as_ref().map(|e| e.error_class.as_str()),
-            "last_error_summary":r.error.as_ref().map(|_|"Request processing failed; inspect private diagnostics")}),filters));
+            "last_error_summary":r.error.as_ref().map(|_|"Request processing failed; inspect private diagnostics")});
+        if let Some(key) = r.key.physical_id.as_deref() {
+            filters.insert("security_key".into(), key.into());
+            row["security_key"] = json!(key);
+        }
+        rows.push(Row::new(r.request_id.clone(), row, filters));
     }
     let mut summary = base("ectl");
     summary["source_updated_at"] = source_time;
@@ -687,20 +692,37 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
     }) {
         return Err(Failure("invalid", "invalid_source"));
     }
+    let mut security_key: Option<String> = None;
     if let Some(key) = key {
-        let expected = if owner == "kr_incremental" {
-            format!(
+        if owner == "kr_incremental" {
+            let expected = format!(
                 "{}:equity:kr:{}:{}:{}:{}",
                 state.campaign_id, state.venue, state.symbol, state.timeframe, state.bucket_id
-            )
+            );
+            if key != expected {
+                return Err(Failure("invalid", "invalid_source"));
+            }
         } else {
-            format!(
+            // US keys are either `us:regular:{symbol}:{tf}:{bucket}` or
+            // `us:regular:{symbol}:{security_key}:{tf}:{bucket}`. The bucket
+            // label may itself contain a colon, so match the exact prefix and
+            // suffix instead of guessing by token count.
+            let legacy = format!(
                 "us:regular:{}:{}:{}",
                 state.symbol, state.timeframe, state.bucket_id
-            )
-        };
-        if key != expected {
-            return Err(Failure("invalid", "invalid_source"));
+            );
+            if key != legacy {
+                let prefix = format!("us:regular:{}:", state.symbol);
+                let suffix = format!(":{}:{}", state.timeframe, state.bucket_id);
+                let resolved = key
+                    .strip_prefix(&prefix)
+                    .and_then(|rest| rest.strip_suffix(&suffix))
+                    .ok_or(Failure("invalid", "invalid_source"))?;
+                resolved
+                    .parse::<crate::us_ticker_identity::UsSecurityKey>()
+                    .map_err(|_| Failure("invalid", "invalid_source"))?;
+                security_key = Some(resolved.to_string());
+            }
         }
     }
     if (owner == "kr_incremental" && (state.asset != "equity" || state.market != "kr"))
@@ -772,11 +794,15 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
     ] {
         filters.insert(key.into(), value.into());
     }
+    // Two lives of one ticker differ only by `security_key`; it joins the row
+    // identity and becomes a filterable field.
+    if let Some(key) = &security_key {
+        identity.push(key.clone());
+        filters.insert("security_key".into(), key.as_str().into());
+    }
     let tuple = serde_json::to_string(&identity).unwrap();
     let row_id = URL_SAFE_NO_PAD.encode(tuple.as_bytes());
-    Ok(Row::new(
-        tuple,
-        json!({"row_id":row_id,"owner":owner,"snapshot_campaign_id":campaign,"origin_campaign_id":state.campaign_id,
+    let mut row = json!({"row_id":row_id,"owner":owner,"snapshot_campaign_id":campaign,"origin_campaign_id":state.campaign_id,
         "asset":state.asset,"market":state.market,"venue":state.venue,"symbol":state.symbol,"timeframe":state.timeframe,"bucket_id":state.bucket_id,
         "execution_state":state.execution_state,"coverage_state":state.coverage_state,"was_isolated":state.was_isolated,
         "resolved_at":utc(&raw["resolved_at"])?,"next_retry_at":utc(&raw["next_retry_at"])?,
@@ -785,9 +811,12 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
         "source":if state.source.is_empty(){Value::Null}else{json!(state.source)},"source_reason":if state.source.is_empty(){json!("not_recorded")}else{Value::Null},
         "proof_ids":state.proof_ids,"proof_validation":"not_performed","tx_id":null,"tx_id_reason":"not_recorded_in_checkpoint",
         "last_error_class":if state.last_error_class.is_empty(){Value::Null}else{json!(state.last_error_class)},
-        "last_error_summary":last_error_summary}),
-        filters,
-    ))
+        "last_error_summary":last_error_summary});
+    if let Some(key) = &security_key {
+        row["security_key"] = json!(key);
+        row["display_symbol"] = json!(state.symbol);
+    }
+    Ok(Row::new(tuple, row, filters))
 }
 
 // Borrow simple manifest strings from the bounded input. Materializing a Value
@@ -845,6 +874,9 @@ struct UsManifestLeg {
     daily_back_days: i64,
     target_date: String,
     bucket_id: String,
+    /// Resolved `UsSecurityKey`; omitted for legacy `{symbol}` legs.
+    #[serde(default)]
+    security_key: Option<String>,
 }
 fn manifest_count(
     bytes: &[u8], kr: bool, retain_minutes: bool,
@@ -883,9 +915,27 @@ fn manifest_count(
             {
                 return Err(Failure("invalid", "invalid_source"));
             }
+            if let Some(key) = task.security_key.as_deref() {
+                if key
+                    .parse::<crate::us_ticker_identity::UsSecurityKey>()
+                    .is_err()
+                {
+                    return Err(Failure("invalid", "invalid_source"));
+                }
+            }
             if retain_minutes && crate::candle_store::minute_ncnt(&task.period).is_some() {
+                let key = match task.security_key.as_deref() {
+                    Some(security_key) => format!(
+                        "us:regular:{}:{security_key}:{}:{}",
+                        task.symbol.symbol, task.period, task.bucket_id
+                    ),
+                    None => format!(
+                        "us:regular:{}:{}:{}",
+                        task.symbol.symbol, task.period, task.bucket_id
+                    ),
+                };
                 minutes.push((
-                    format!("us:regular:{}:{}:{}", task.symbol.symbol, task.period, task.bucket_id),
+                    key,
                     chrono::NaiveDate::parse_from_str(&task.target_date, "%Y-%m-%d")
                         .map_err(|_| invalid())?,
                 ));
@@ -1128,12 +1178,25 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         if !raw["inflight"].is_null() {
             let i = &raw["inflight"];
             let s = &i["state"];
-            let key = format!(
-                "us:regular:{}:{}:{}",
-                string(s, "symbol")?,
-                string(s, "timeframe")?,
-                string(s, "bucket_id")?
-            );
+            let key = match i["leg"]["security_key"].as_str() {
+                Some(security_key) => {
+                    security_key
+                        .parse::<crate::us_ticker_identity::UsSecurityKey>()
+                        .map_err(|_| Failure("invalid", "invalid_source"))?;
+                    format!(
+                        "us:regular:{}:{security_key}:{}:{}",
+                        string(s, "symbol")?,
+                        string(s, "timeframe")?,
+                        string(s, "bucket_id")?
+                    )
+                }
+                None => format!(
+                    "us:regular:{}:{}:{}",
+                    string(s, "symbol")?,
+                    string(s, "timeframe")?,
+                    string(s, "bucket_id")?
+                ),
+            };
             if i["leg"]["symbol"]["symbol"] != s["symbol"]
                 || i["leg"]["period"] != s["timeframe"]
                 || i["leg"]["bucket_id"] != s["bucket_id"]
@@ -1594,6 +1657,7 @@ impl PageQuery {
                 "venue",
                 "symbol",
                 "timeframe",
+                "security_key",
                 "execution_state",
                 "coverage_state",
                 "source",
@@ -1608,6 +1672,7 @@ impl PageQuery {
                 "market",
                 "symbol",
                 "timeframe",
+                "security_key",
                 "request_source",
                 "state",
             ][..]
@@ -2660,6 +2725,58 @@ mod n7s9 {
         assert!(row["tx_id"].is_null());
         assert!(!row.to_string().contains("SECRET"));
     }
+    #[test]
+    fn b33b_s2d_two_lives_project_and_filter_independently() {
+        let root = Root::new();
+        let mut checkpoint = fixture(&root, false);
+        checkpoint["next_leg"] = json!(2);
+        checkpoint["done"] = json!(2);
+        checkpoint["execution_settled"] = json!(true);
+        checkpoint["unresolved_count"] = json!(2);
+        let old_key = "cik-0001500435__sym-GPRO__g-001";
+        let new_key = "cik-0001500435__sym-GPRO__g-002";
+        let old_coordinate = format!("us:regular:GPRO:{old_key}:D:D:2026-09-04");
+        let new_coordinate = format!("us:regular:GPRO:{new_key}:D:D:2026-09-04");
+        let state = row("GPRO", false);
+        let leg = |security_key: &str| {
+            json!({"symbol":{"symbol":"GPRO"},"period":"D","bucket_id":"D:2026-09-04","security_key":security_key})
+        };
+        let mut isolated = serde_json::Map::new();
+        isolated.insert(old_coordinate, json!({"state":state.clone(),"leg":leg(old_key)}));
+        isolated.insert(new_coordinate, json!({"state":state,"leg":leg(new_key)}));
+        checkpoint["isolated"] = Value::Object(isolated);
+        save(&root, false, &checkpoint);
+
+        let block = campaign(root.str(), OWNERS[2], &mut VecDeque::new()).unwrap();
+        assert_eq!(block.rows.len(), 2);
+        let decoded: Vec<Value> = block
+            .rows
+            .iter()
+            .map(|row| serde_json::from_str(&row.json).unwrap())
+            .collect();
+        assert!(decoded.iter().any(|row| {
+            row["security_key"] == json!(old_key) && row["display_symbol"] == json!("GPRO")
+        }));
+        assert!(decoded.iter().any(|row| {
+            row["security_key"] == json!(new_key) && row["display_symbol"] == json!("GPRO")
+        }));
+        assert_ne!(decoded[0]["row_id"], decoded[1]["row_id"]);
+
+        // `security_key` is an accepted query filter and each life filters alone.
+        assert!(PageQuery::parse(
+            Some(&format!("owner=us_incremental&security_key={old_key}")),
+            true,
+        )
+        .is_ok());
+        let filter = BTreeMap::from([("security_key".to_string(), old_key.to_string())]);
+        let selected: Vec<&Row> = block.rows.iter().filter(|row| row.matches(&filter)).collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&selected[0].json).unwrap()["security_key"],
+            json!(old_key)
+        );
+    }
+
     /// C3(PLAN-v0.3 §3.3): 레그 직전 판정의 `target_removed` 정산은 관측에서도 결손이
     /// 아니라 분모 안의 정산으로 읽힌다(국장 완료 합계·미장 미해결 계수와 일치).
     #[test]

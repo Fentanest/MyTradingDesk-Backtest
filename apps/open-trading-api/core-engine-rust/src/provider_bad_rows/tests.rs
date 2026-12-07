@@ -470,8 +470,8 @@ fn read_cache_reuses_validated_snapshot_and_buckets_until_files_change() {
     let b_id = record(&f.root, b.clone(), f.now).unwrap().id;
     record(&f.root, c.clone(), f.now).unwrap();
 
-    let first_file = canonical_path(&f.root, &a);
-    let second_file = canonical_path(&f.root, &c);
+    let first_file = canonical_path(&f.root, &a).unwrap();
+    let second_file = canonical_path(&f.root, &c).unwrap();
     let first_row = format!("{},10,11,9,10,1\n", a.timestamp.unwrap());
     let second_row = format!("{},10,11,9,10,1\n", b.timestamp.unwrap());
     crate::backfill_util::write_atomic(&first_file, &first_row).unwrap();
@@ -592,7 +592,7 @@ fn summary_rejects_mapped_csv_damage_with_unchanged_file_stamp() {
     let f = Fixture::new();
     let o = observed(&f, "2026-10-20", "D");
     record(&f.root, o.clone(), f.now).unwrap();
-    let path = canonical_path(&f.root, &o);
+    let path = canonical_path(&f.root, &o).unwrap();
     let timestamp = o.timestamp.unwrap().to_string();
     let row = format!("{timestamp},10,11,9,10,1\n");
     crate::backfill_util::write_atomic(&path, &row).unwrap();
@@ -627,7 +627,7 @@ fn warm_canonical_cache_still_rejects_damaged_wal() {
     let f = Fixture::new();
     let _owner = crate::series_ledger_store::test_owner(Path::new(&f.root));
     let o = observed(&f, "2026-10-20", "D");
-    let file = canonical_path(&f.root, &o);
+    let file = canonical_path(&f.root, &o).unwrap();
     let row = format!("{},10,11,9,10,1\n", o.timestamp.unwrap());
     crate::backfill_util::write_atomic(&file, &row).unwrap();
     assert_eq!(CanonicalLookup::default().present(&f.root, &o).unwrap(), Some(true));
@@ -1259,4 +1259,94 @@ fn degate_i_existing_source_directory_missing_seed_file_fails() {
     assert!(ensure_migrated(r).unwrap_err().to_string().contains("seed_raw_unavailable"));
     assert!(!path(r).exists() && !marker(r).exists());
     std::fs::remove_dir_all(base).unwrap();
+}
+
+fn us_observed(f: &Fixture, symbol: &str, key: Option<String>, date: &str) -> Observation {
+    let mut o = f.item().observation;
+    o.market = "us".into();
+    o.venue = "us".into();
+    o.session = "regular".into();
+    o.provider = "ls".into();
+    o.tr_id = "g3204".into();
+    o.price_basis = "adjusted".into();
+    o.symbol = symbol.into();
+    o.period = "D".into();
+    o.security_key = key;
+    o.date = Some(date.into());
+    o.timestamp = Some(
+        NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp(),
+    );
+    o.raw_row = json!({"date": date.replace('-', ""), "open": "broken", "high": "110", "low": "90", "close": "105", "volume": "1"});
+    o.row_hash_version = "kis-raw-row-strings-v1".into();
+    o.raw_row_sha256 = row_hash(&o.raw_row, &o.row_hash_version).unwrap();
+    let raw = serde_json::to_string(&json!({"rsp_cd": "00000", "g3204OutBlock1": [o.raw_row]})).unwrap();
+    o.response_sha256 = crate::candle_csv::sha(raw.as_bytes());
+    o.raw_response_ref = format!("candle-ingestion/provider-raw/{}.json", o.response_sha256);
+    o.source_evidence.response_sha256 = o.response_sha256.clone();
+    o.source_evidence.raw_response_ref = o.raw_response_ref.clone();
+    crate::candle_provenance::immutable(&Path::new(&f.root).join(&o.raw_response_ref), &raw).unwrap();
+    o
+}
+
+#[test]
+fn b33b_s2d_badrow_security_key_isolation_and_prefix_fail_closed() {
+    let f = Fixture::new();
+    let old_key = "cik-0001500435__sym-GPRO__g-001".to_string();
+    let new_key = "cik-0001500435__sym-GPRO__g-002".to_string();
+    let old = us_observed(&f, "GPRO", Some(old_key.clone()), "2026-10-20");
+    let new = us_observed(&f, "GPRO", Some(new_key.clone()), "2026-10-20");
+
+    // Two lives of one ticker never collapse to one item identity.
+    assert_ne!(identity(&old).unwrap(), identity(&new).unwrap());
+    assert_ne!(coordinate_key(&old), coordinate_key(&new));
+    let old_path = canonical_path(&f.root, &old).unwrap();
+    let new_path = canonical_path(&f.root, &new).unwrap();
+    assert_ne!(old_path, new_path);
+    assert!(old_path
+        .to_string_lossy()
+        .ends_with(&format!("candle-store/us/by-id/D/{old_key}.csv")));
+
+    let mut overlength = old.clone();
+    overlength.security_key = Some(format!("{old_key}{}", "0".repeat(64)));
+    assert_eq!(
+        validate_observation(&overlength).unwrap_err().to_string(),
+        "invalid_security_key"
+    );
+
+    let item_old = record(&f.root, old.clone(), f.now).unwrap();
+    let item_new = record(&f.root, new.clone(), f.now).unwrap();
+    assert_ne!(item_old.id, item_new.id);
+    let old_filter = Filter { security_key: Some(old_key.clone()), ..Default::default() };
+    let new_filter = Filter { security_key: Some(new_key.clone()), ..Default::default() };
+    let old_list = list(&f.root, &old_filter).unwrap();
+    let new_list = list(&f.root, &new_filter).unwrap();
+    assert_eq!(old_list["total"], 1);
+    assert_eq!(old_list["items"][0]["id"], json!(item_old.id));
+    assert_eq!(new_list["total"], 1);
+    assert_eq!(new_list["items"][0]["id"], json!(item_new.id));
+    assert_eq!(new_list["items"][0]["security_key"], json!(new_key));
+
+    // Approving the old life's row cannot touch the new life.
+    let approved = mutate(&f.root, "approve", &f.mutation(&item_old, "op-b33b-s2d"), f.now).unwrap();
+    assert_eq!(approved.items[&item_old.id].status, Status::ApprovedExcluded);
+    let after = load(&f.root).unwrap();
+    assert_eq!(after.items[&item_new.id].status, Status::DetectedUnhandled);
+    assert_eq!(canonical_path(&f.root, &new).unwrap(), new_path);
+
+    // Under a by-id store a US observation without a key must fail closed.
+    let marker = crate::us_ticker_identity::coords::layout_marker_path(&f.root);
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(
+        &marker,
+        json!({"schema_version": 1, "layout_marker": "us_by_id_v1", "active_generation": "g1"}).to_string(),
+    )
+    .unwrap();
+    let mut no_key = old.clone();
+    no_key.security_key = None;
+    assert!(canonical_path(&f.root, &no_key).is_err());
 }

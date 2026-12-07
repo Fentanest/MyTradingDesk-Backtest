@@ -26,11 +26,11 @@ func ingestionObservationProxy(d *Deps, route string) fiber.Handler {
 			for _, key := range []string{"snapshot_id", "cursor", "limit"} {
 				allowed[key] = true
 			}
-			fields := []string{"asset", "market", "symbol", "timeframe", "request_source", "state"}
+			fields := []string{"asset", "market", "symbol", "timeframe", "security_key", "request_source", "state"}
 			if route == "coordinates" {
-				fields = []string{"owner", "origin_campaign_id", "market", "venue", "symbol", "timeframe", "execution_state", "coverage_state", "source", "error_class", "was_isolated", "issue_kind", "held"}
+				fields = []string{"owner", "origin_campaign_id", "market", "venue", "symbol", "timeframe", "security_key", "execution_state", "coverage_state", "source", "error_class", "was_isolated", "issue_kind", "held"}
 			} else if route == "expected-coordinates" {
-				fields = []string{"owner", "origin_campaign_id", "market", "venue", "symbol", "timeframe", "bucket_id", "execution_state", "coverage_state", "source", "error_class"}
+				fields = []string{"owner", "origin_campaign_id", "market", "venue", "symbol", "timeframe", "security_key", "bucket_id", "execution_state", "coverage_state", "source", "error_class"}
 			}
 			for _, key := range fields {
 				allowed[key] = true

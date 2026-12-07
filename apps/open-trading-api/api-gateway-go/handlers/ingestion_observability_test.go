@@ -74,6 +74,40 @@ func TestN7S9FixedProxyPreservesCursorTypedErrorsAndBounds(t *testing.T) {
 	}
 }
 
+func TestB33BS2DSecurityKeyQueryBounds(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	app := fiber.New()
+	RegisterCandleIngestionPublic(app.Group("/api/candles/ingestion"), &Deps{RustEngine: upstream.URL})
+	// 96B is the global `UsSecurityKey` cap; 129B must never reach the core.
+	key96 := strings.Repeat("a", 96)
+	key129 := strings.Repeat("a", 129)
+	for _, route := range []string{"requests", "coordinates", "expected-coordinates"} {
+		prefix := ""
+		if route != "requests" {
+			prefix = "owner=us_incremental&"
+		}
+		ok, err := app.Test(httptest.NewRequest("GET", "/api/candles/ingestion/"+route+"?"+prefix+"security_key="+key96, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok.Body.Close()
+		if ok.StatusCode != http.StatusOK {
+			t.Fatalf("%s accepted 96B key with %d", route, ok.StatusCode)
+		}
+		bad, err := app.Test(httptest.NewRequest("GET", "/api/candles/ingestion/"+route+"?"+prefix+"security_key="+key129, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bad.Body.Close()
+		if bad.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s accepted 129B key with %d", route, bad.StatusCode)
+		}
+	}
+}
+
 func TestN15SupplyUnavailableCoordinatePassesGateway(t *testing.T) {
 	const upstreamPage = `{"schema_version":1,"population":"retained_coordinate_states","owner":"us_incremental","snapshot_id":"us-1","observed_at":"2026-09-04T00:00:00Z","total":1,"returned_count":1,"next_cursor":null,"rows":[{"coverage_state":"supply_unavailable","last_error_class":"supply_unavailable"}]}`
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

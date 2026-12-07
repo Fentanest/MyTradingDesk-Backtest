@@ -29,8 +29,17 @@ export type TargetView = MinuteSettings & {
   progress?: { symbols: { code: string; state: string; requests: { market: string; timeframe: string; state: string; progress_percent: number | null }[] }[] };
 };
 type CandleCoordinate = { coordinate: string; timeframe?: string | null };
-export type StoredSymbol = { market: Market; symbol: string; coordinates: (CandleCoordinate & { bytes: number; range: { from_ts: number | null; to_ts: number | null } })[]; collection_target: boolean | null; delete_allowed: boolean; delete_reason: string | null };
-export type TrashItem = { id: string; symbol: string; coordinates: (string | CandleCoordinate)[]; status: string; state: string; remaining_seconds: number; expires_at: string };
+type IdentityProjection = { security_key?: string | null; display_symbol?: string | null; cik?: string | null };
+export type StoredSymbol = IdentityProjection & { market: Market; symbol: string; coordinates: (CandleCoordinate & { bytes: number; range: { from_ts: number | null; to_ts: number | null } })[]; collection_target: boolean | null; delete_allowed: boolean; delete_reason: string | null };
+export type TrashItem = IdentityProjection & { id: string; symbol: string; coordinates: (string | CandleCoordinate)[]; status: string; state: string; remaining_seconds: number; expires_at: string };
+
+// A `UsSecurityKey` keeps its lower-case `cik-`/`fb__` segments; a legacy
+// ticker keeps the existing uppercase normalization.
+const securityKeyLike = /^(?:cik-[0-9]|fb__exch-)/;
+export function normalizeTargetCode(code: string) {
+  const trimmed = code.trim();
+  return securityKeyLike.test(trimmed) ? trimmed : trimmed.toUpperCase();
+}
 
 export function coordinateLabels(value: string | CandleCoordinate) {
   const coordinate = typeof value === "string" ? value : value.coordinate;
@@ -99,7 +108,7 @@ export async function targetBinding(market: Market, action: Action, key: string)
 }
 
 export async function changeTargets(market: Market, token: string, action: Action, key: string): Promise<BatchResult | TargetView> {
-  const normalized = "codes" in action ? { ...action, codes: action.codes.map(code => code.trim().toUpperCase()) } : action;
+  const normalized = "codes" in action ? { ...action, codes: action.codes.map(normalizeTargetCode) } : action;
   const binding = await targetBinding(market, normalized, key);
   const challenge = await issueOperatorChallenge(token, binding);
   const authorization = { Authorization: `Bearer ${token}` };
