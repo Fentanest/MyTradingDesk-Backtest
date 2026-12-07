@@ -8,6 +8,7 @@ use crate::{
     intraday_generation,
 };
 use anyhow::{bail, Context, Result};
+#[cfg(test)]
 use axum::{
     extract::{Query, State},
     http::{header, StatusCode},
@@ -15,11 +16,13 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDate, TimeZone};
 use chrono_tz::America::New_York;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+// Consumed only by the test-preserved desk_context chain (validation-warning-baseline BT-P2-F5).
+#[allow(dead_code)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Authority {
     pub schema_version: u8,
@@ -39,6 +42,7 @@ pub(crate) struct Authority {
     pub authority_generation: Option<String>,
 }
 impl Authority {
+    #[allow(dead_code)]
     pub(crate) fn empty(exchange: &str, at: i64, state: &str, reason: &str) -> Self {
         Self {
             schema_version: 1,
@@ -59,18 +63,18 @@ impl Authority {
         }
     }
 }
+#[cfg(test)]
 #[derive(Clone)]
 struct AuthorityState {
     root: String,
     clock: fn() -> i64,
 }
+#[cfg(test)]
 #[derive(Deserialize)]
 struct AuthorityQuery {
     exchange: String,
 }
-pub(crate) fn routes<S: Clone + Send + Sync + 'static>(root: String) -> Router<S> {
-    routes_with_clock(root, || Utc::now().timestamp())
-}
+#[cfg(test)]
 fn routes_with_clock<S: Clone + Send + Sync + 'static>(
     root: String,
     clock: fn() -> i64,
@@ -79,6 +83,7 @@ fn routes_with_clock<S: Clone + Send + Sync + 'static>(
         .route("/api/overseas/session-authority", get(handler))
         .with_state(AuthorityState { root, clock })
 }
+#[cfg(test)]
 async fn handler(
     State(state): State<AuthorityState>,
     Query(query): Query<AuthorityQuery>,
@@ -104,6 +109,7 @@ async fn handler(
         Json(json!(answer)),
     )
 }
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct Window {
     code: String,
@@ -134,6 +140,7 @@ pub(crate) struct DeskAuthorityContext {
     pub calendar_generation: String,
     pub slot_generation: String,
 }
+#[allow(dead_code)]
 fn local_epoch(date: NaiveDate, seconds: i64) -> Result<i64> {
     let local = date
         .and_hms_opt(0, 0, 0)
@@ -146,6 +153,7 @@ fn local_epoch(date: NaiveDate, seconds: i64) -> Result<i64> {
         .context("ambiguous_or_nonexistent_boundary")?
         .timestamp())
 }
+#[allow(dead_code)]
 fn session(code: &str) -> Result<&str> {
     match code {
         "daytime_previous" | "daytime_current" => Ok("daytime"),
@@ -153,6 +161,7 @@ fn session(code: &str) -> Result<&str> {
         _ => bail!("unknown_session_window"),
     }
 }
+#[allow(dead_code)]
 fn unknown_import_window(
     contract: &Contract,
     entry: &MarketCalendarEntry,
@@ -188,6 +197,7 @@ fn unknown_import_window(
     Ok(false)
 }
 
+#[allow(dead_code)]
 fn windows(
     contract: &Contract,
     entry: &MarketCalendarEntry,
@@ -233,6 +243,7 @@ fn windows(
     }
     Ok(joined)
 }
+#[cfg(test)]
 fn evaluate(root: &str, exchange: &str, at: i64, after_decision: impl FnOnce()) -> Authority {
     let mut answer = Authority::empty(exchange, at, "unknown", "calendar_unverified");
     let Some(instant) = DateTime::from_timestamp(at, 0) else {
