@@ -967,7 +967,10 @@ impl ReadView {
         })
         .map_err(|e| {
             let message = e.to_string();
-            if message.starts_with("capacity:") || message.contains("CapacityExceeded") {
+            if message.starts_with("capacity:")
+                || message.contains("CapacityExceeded")
+                || message.contains("memory cap")
+            {
                 StoreError::new(ErrorKind::CapacityExceeded, message)
             } else if let Some(error) = io_error.borrow_mut().take() {
                 StoreError::storage("old ledger read", error)

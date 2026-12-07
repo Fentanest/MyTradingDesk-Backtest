@@ -1551,7 +1551,8 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
             &owner,
             &|c| permit.check_coordinate(Path::new(root), c).map(|_| ()).map_err(Into::into),
             &cleanup_items,
-        )?;
+        );
+        drop(view);
         for (c, outcome) in outcomes {
             match outcome {
                 empty_wal_cleanup::CleanupOutcome::Cleaned => {
@@ -3214,6 +3215,214 @@ mod tests {
         }
     }
 
+
+    fn b48_write_us_layout(root: &str) {
+        let path = Path::new(root).join("candle-store/us/.layout-marker.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version":1,"layout_marker":"us_by_id_v1",
+                "active_generation":"generation-test"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn b48_physical_v2_unrelated_recovery_marker_is_refused() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = Path::new(&root).join("candle-store/krx/D/000112.csv");
+        let c = coordinate(&root, &path).unwrap();
+        b48_inject_wal(&root, &c, MAGIC);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let marker_path = b48_marker_reason(&root, &c);
+        let marker = serde_json::to_vec(&serde_json::json!({
+            "coordinate":c,"error_class":"other","reason":"not #44"
+        }))
+        .unwrap();
+        fs::write(&marker_path, &marker).unwrap();
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert_eq!(fs::read(&marker_path).unwrap(), marker);
+        assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+        assert!(owner.projection_pending(&c));
+    }
+
+    #[test]
+    fn b48_prepare_period_reset_cleans_w_wal_and_skips_d() {
+        let root_dir = root("b48-period-reset-wal");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        for (period, symbol, expected_clean) in [("W", "005930", true), ("D", "000123", false)] {
+            let path = Path::new(&root).join(format!("candle-store/krx/{period}/{symbol}.csv"));
+            let c = coordinate(&root, &path).unwrap();
+            let line = b48_six_col_line(&candle(DAY, 100.0));
+            b48_write_csv(&root, &c, &line);
+            let (date, rows, hash) = b48_aggregate(&root, &c, &line);
+            b48_write_ledger(
+                &root,
+                vec![b48_series(
+                    &c,
+                    vec![b48_date(&date, rows, &hash, "canonical_rows")],
+                )],
+            );
+            b48_inject_wal(&root, &c, MAGIC);
+            let permit = crate::series_ledger_store::runtime_write(&root).unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            let result = prepare_period_reset(&root, &c, &permit);
+            if expected_clean {
+                result.unwrap();
+                assert!(!wal_path(&root, &c).exists(), "{period} WAL remains");
+                assert!(b48_archive_dir(&root, &c, MAGIC).exists(), "{period} archive");
+            } else {
+                assert!(result.is_err(), "D must not be auto-cleaned");
+                assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+                assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn b48_physical_v2_wal_commit_proof_kind_refused() {
+        let root_dir = root("b48-v2-wal-commit");
+        let root = root_dir.as_str().to_owned();
+        let path = Path::new(&root).join("candle-store/krx/D/000124.csv");
+        let c = coordinate(&root, &path).unwrap();
+        let line = b48_six_col_line(&candle(DAY, 100.0));
+        b48_write_csv(&root, &c, &line);
+        let (date, rows, hash) = b48_aggregate(&root, &c, &line);
+        let ledger = crate::data_integrity_ledger::SeriesDateLedger {
+            schema_version: 1,
+            reconciled_at: "2026-09-06T00:00:00Z".into(),
+            window_start: "20260901".into(),
+            window_end: "20261231".into(),
+            scan_complete: true,
+            stats: b48_scan_stats(),
+            series: vec![b48_series(
+                &c,
+                vec![b48_date(&date, rows, &hash, "wal_commit")],
+            )],
+        };
+        let owner = crate::series_ledger_store::test_owner(&root);
+        crate::series_ledger_store::test_materialize_physical(Path::new(&root), &ledger);
+        b48_strip_projection_receipt(&owner, &root, &c);
+        b48_inject_wal(&root, &c, MAGIC);
+        let csv_before = fs::read(&path).unwrap();
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert_eq!(fs::read(&path).unwrap(), csv_before);
+        assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+        assert!(owner.projection_pending(&c));
+    }
+
+    #[test]
+    fn b48_by_id_layout_refuses_conflict_unregistered_and_non_by_id() {
+        use crate::us_ticker_identity::coords::{self, identity_dir};
+        use crate::us_ticker_identity::identity_map::{ConflictState, IdentityMap, IdentityMapStore};
+        use crate::us_ticker_identity::UsSecurityKey;
+
+        // Unknown key under ByIdV1.
+        let root_dir = root("b48-us-unregistered");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        b48_write_us_layout(&root);
+        IdentityMapStore::new(&identity_dir(&root))
+            .initialize_from_registry()
+            .unwrap();
+        let unregistered = UsSecurityKey::issue("ABCD", "NAS", None, None, None, 1).unwrap();
+        let path = coords::by_id_csv_path(&root, "D", &unregistered).unwrap();
+        let c = coordinate(&root, &path).unwrap();
+        b48_inject_wal(&root, &c, MAGIC);
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+
+        // Registered key with a conflict state.
+        let root_dir = self::root("b48-us-conflict");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        b48_write_us_layout(&root);
+        let seeded = IdentityMapStore::new(&identity_dir(&root))
+            .initialize_from_registry()
+            .unwrap();
+        let mut record = seeded.records()[0].clone();
+        record.conflict_state = ConflictState::OverlappingAliasConflict;
+        let map_bytes = serde_json::to_vec(&IdentityMap::test_map(vec![record.clone()])).unwrap();
+        let map_path = identity_dir(&root).join("identity-map.json");
+        fs::create_dir_all(map_path.parent().unwrap()).unwrap();
+        fs::write(&map_path, map_bytes).unwrap();
+        let path = coords::by_id_csv_path(&root, "D", record.security_key()).unwrap();
+        let c = coordinate(&root, &path).unwrap();
+        b48_inject_wal(&root, &c, MAGIC);
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+
+        // Legacy-shaped US path while the layout marker says ByIdV1.
+        let root_dir = self::root("b48-us-non-by-id");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        b48_write_us_layout(&root);
+        let path = Path::new(&root).join("candle-store/us/D/ABCD.csv");
+        let c = coordinate(&root, &path).unwrap();
+        b48_inject_wal(&root, &c, MAGIC);
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+    }
+
+    #[test]
+    fn b48_legacy_series_subset_reversed_key_and_cap() {
+        // Reversed key order: `dates` appears before `store_ref` in the JSON.
+        let root_dir = root("b48-subset-reversed");
+        let root = root_dir.as_str().to_owned();
+        let c = "candle-store/krx/D/005930.csv";
+        let entry = b48_date("20260901", 1, &"a".repeat(64), "canonical_rows");
+        let body = format!(
+            r#"{{"schema_version":1,"reconciled_at":"2026-09-06T00:00:00Z","window_start":"20260901","window_end":"20261231","scan_complete":true,"stats":{},"series":[{{"asset":"equity_kr","market":"kr","venue":"krx","symbol":"005930","timeframe":"D","eligibility":{},"dates":[{}],"store_ref":"{}"}}]}}"#,
+            serde_json::to_string(&b48_scan_stats()).unwrap(),
+            serde_json::to_string(&b48_eligibility()).unwrap(),
+            serde_json::to_string(&entry).unwrap(),
+            c,
+        );
+        assert!(body.find("\"dates\"").unwrap() < body.find("\"store_ref\"").unwrap());
+        let ledger_path = Path::new(&root).join("candle-ingestion/series-date-ledger.json");
+        fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+        fs::write(&ledger_path, body).unwrap();
+        let owner = crate::series_ledger_store::test_owner(&root);
+        let view = owner.try_read_view().unwrap();
+        let targets: BTreeSet<String> = std::iter::once(c.to_owned()).collect();
+        let subset = view.legacy_series_subset(&targets).unwrap();
+        assert_eq!(subset.get(c).unwrap().dates.len(), 1);
+        assert_eq!(subset.get(c).unwrap().store_ref, c);
+
+        // A single series beyond max_coordinate_bytes is refused.
+        let root_dir = self::root("b48-subset-cap");
+        let root = root_dir.as_str().to_owned();
+        let c = "candle-store/krx/D/005931.csv";
+        let dates: Vec<_> = (0..40)
+            .map(|i| b48_date(&format!("202601{:02}", (i % 28) + 1), 1, &"b".repeat(64), "canonical_rows"))
+            .collect();
+        b48_write_ledger(&root, vec![b48_series(c, dates)]);
+        let mut caps = crate::series_ledger_store::Caps::default();
+        caps.max_coordinate_bytes = 1024;
+        let owner = crate::series_ledger_store::StoreHandle::open_owner(
+            Path::new(&root),
+            &caps,
+            std::sync::Arc::new(|coordinate: &str| {
+                crate::data_integrity_ledger::series_identity_for_store_ref(coordinate)
+            }),
+        )
+        .unwrap();
+        let view = owner.try_read_view().unwrap();
+        let targets: BTreeSet<String> = std::iter::once(c.to_owned()).collect();
+        let error = view.legacy_series_subset(&targets).unwrap_err();
+        assert_eq!(error.kind, crate::series_ledger_store::ErrorKind::CapacityExceeded);
+    }
+
     // ---- B#48 empty-first-PREPARE WAL cleanup regressions ----
 
     fn b48_scan_stats() -> crate::data_integrity_ledger::SeriesScanStats {
@@ -3749,9 +3958,9 @@ mod tests {
             )
             .unwrap();
         }
-        super::empty_wal_cleanup::test_limits::set_settled_max_files(1);
+        let limit_guard = super::empty_wal_cleanup::test_limits::set_settled_max_files(1);
         crate::candle_wal::recover_startup(&root).unwrap();
-        super::empty_wal_cleanup::test_limits::set_settled_max_files(0);
+        drop(limit_guard);
         let handle = StoreHandle::for_registered_root(Path::new(&root)).unwrap();
         assert!(handle.check_startup_write().is_ok());
         assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
@@ -3927,7 +4136,7 @@ fn recover_new_wal(
                 permit.handle(),
                 &|c| permit.check_coordinate(Path::new(root), c).map(|_| ()).map_err(Into::into),
                 &cleanup_items,
-            )?;
+            );
             for (c, outcome) in outcomes {
                 match outcome {
                     empty_wal_cleanup::CleanupOutcome::Cleaned => {
@@ -4439,27 +4648,43 @@ pub(crate) fn prepare_period_reset(root: &str, coordinate: &str, permit: &Runtim
     if periodic {
         let outcome = match permit {
             RuntimeWritePermit::Legacy(p) => {
-                let handle = StoreHandle::for_registered_root(Path::new(root))?;
-                let view = handle.try_read_view()?;
-                empty_wal_cleanup::cleanup_coordinate(
-                    root,
-                    view.selection(),
-                    &view,
-                    &handle,
-                    &|c| p.check_coordinate(Path::new(root), c).map(|_| ()).map_err(Into::into),
-                    coordinate,
-                    true,
-                )?
+                // Cleanup is an optional pre-screen. Owner/view failure must not
+                // replace the existing recover_coordinate contract below.
+                match StoreHandle::for_registered_root(Path::new(root)) {
+                    Ok(handle) => match handle.try_read_view() {
+                        Ok(view) => empty_wal_cleanup::cleanup_coordinate(
+                            root,
+                            view.selection(),
+                            &view,
+                            &handle,
+                            &|c| {
+                                p.check_coordinate(Path::new(root), c)
+                                    .map(|_| ())
+                                    .map_err(Into::into)
+                            },
+                            coordinate,
+                        ),
+                        Err(error) => empty_wal_cleanup::CleanupOutcome::Refused {
+                            reason: format!("cleanup_view: {error}"),
+                        },
+                    },
+                    Err(error) => empty_wal_cleanup::CleanupOutcome::Refused {
+                        reason: format!("cleanup_owner: {error}"),
+                    },
+                }
             }
             RuntimeWritePermit::New(p) => empty_wal_cleanup::cleanup_coordinate(
                 root,
                 StoreSelection::New,
                 p.view(),
                 p.handle(),
-                &|c| p.check_coordinate(Path::new(root), c).map(|_| ()).map_err(Into::into),
+                &|c| {
+                    p.check_coordinate(Path::new(root), c)
+                        .map(|_| ())
+                        .map_err(Into::into)
+                },
                 coordinate,
-                true,
-            )?,
+            ),
         };
         match outcome {
             empty_wal_cleanup::CleanupOutcome::Cleaned => {

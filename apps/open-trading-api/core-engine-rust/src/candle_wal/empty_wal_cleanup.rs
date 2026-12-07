@@ -53,16 +53,22 @@ pub(super) enum CleanupOutcome {
 
 #[cfg(test)]
 pub(super) mod test_limits {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    pub(super) static SETTLED_MAX_FILES: AtomicUsize = AtomicUsize::new(0);
-    pub(crate) fn settled_max_files() -> Option<usize> {
-        match SETTLED_MAX_FILES.load(Ordering::Relaxed) {
-            0 => None,
-            n => Some(n),
+    use std::cell::Cell;
+    thread_local! {
+        static SETTLED_MAX_FILES: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+    pub(crate) struct SettledLimitGuard;
+    impl Drop for SettledLimitGuard {
+        fn drop(&mut self) {
+            SETTLED_MAX_FILES.with(|value| value.set(None));
         }
     }
-    pub(crate) fn set_settled_max_files(n: usize) {
-        SETTLED_MAX_FILES.store(n, Ordering::Relaxed);
+    pub(crate) fn settled_max_files() -> Option<usize> {
+        SETTLED_MAX_FILES.with(|value| value.get())
+    }
+    pub(crate) fn set_settled_max_files(n: usize) -> SettledLimitGuard {
+        SETTLED_MAX_FILES.with(|value| value.set(Some(n)));
+        SettledLimitGuard
     }
 }
 
@@ -259,7 +265,7 @@ fn probe_wal_bytes(
             .grow((len as usize).saturating_sub(HEADER))
             .map_err(|error| format!("wal_authority_budget: {error}"))?;
     }
-    let mut bytes = Vec::with_capacity(HEADER + frame_len);
+    let mut bytes = Vec::with_capacity(len as usize);
     bytes.extend_from_slice(&header);
     file.take(len - HEADER as u64)
         .read_to_end(&mut bytes)
@@ -269,7 +275,37 @@ fn probe_wal_bytes(
         _memory: memory,
     }))
 }
-fn c2_new(view: &ReadView, coordinate: &str) -> Outcome {
+/// Shared `#44` marker gate. Only the exact prior-isolation reason is accepted;
+/// a symlink, unreadable/unparseable or unrelated marker is a refusal so the
+/// archive step can never delete a marker this cleanup does not own.
+fn verify_recovery_marker(root: &str, coordinate: &str) -> std::result::Result<bool, String> {
+    let csv = canonical(root, coordinate).map_err(|e| format!("coordinate: {e}"))?;
+    let marker_path = marker(&csv);
+    match fs::symlink_metadata(&marker_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("recovery_marker_symlink".into());
+            }
+            let bytes = read_nofollow_bounded(&marker_path, MAX_SETTLEMENT_BYTES)
+                .map_err(|e| format!("recovery_marker_read: {e}"))?;
+            let value: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("recovery_marker_parse: {e}"))?;
+            if value.get("error_class").and_then(|v| v.as_str()) == Some("recovery_conflict")
+                && value.get("reason").and_then(|v| v.as_str()) == Some("WAL has no valid frame")
+            {
+                Ok(true)
+            } else {
+                Err("recovery_marker_reason".into())
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("recovery_marker_stat: {e}")),
+    }
+}
+
+fn c2_new(root: &str, view: &ReadView, coordinate: &str) -> Outcome {
+    // A marker that this cleanup does not own must block the archive/unlink.
+    verify_recovery_marker(root, coordinate)?;
     match view.metadata_entry(coordinate) {
         Ok(None) => Ok(()),
         Ok(Some(_)) => {
@@ -302,28 +338,7 @@ fn c2_legacy(
     coordinate: &str,
     series: Option<&crate::data_integrity_ledger::SeriesLedgerSeries>,
 ) -> Outcome {
-    let csv = canonical(root, coordinate).map_err(|e| format!("coordinate: {e}"))?;
-    let marker_path = marker(&csv);
-    let prior_b44 = match fs::symlink_metadata(&marker_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err("recovery_marker_symlink".into());
-            }
-            let bytes = read_nofollow_bounded(&marker_path, MAX_SETTLEMENT_BYTES)
-                .map_err(|e| format!("recovery_marker_read: {e}"))?;
-            let value: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|e| format!("recovery_marker_parse: {e}"))?;
-            if value.get("error_class").and_then(|v| v.as_str()) == Some("recovery_conflict")
-                && value.get("reason").and_then(|v| v.as_str()) == Some("WAL has no valid frame")
-            {
-                true
-            } else {
-                return Err("recovery_marker_reason".into());
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(format!("recovery_marker_stat: {e}")),
-    };
+    let prior_b44 = verify_recovery_marker(root, coordinate)?;
     if let Some(series) = series {
         for date in &series.dates {
             let kind = date.proof_kind.as_str();
@@ -511,52 +526,32 @@ fn c4(
     })
 }
 
-fn c5(root: &str, coordinate: &str, wal: &Path, check: &dyn Fn(&str) -> AnyResult<()>) -> AnyResult<Outcome> {
+fn c5(root: &str, coordinate: &str, wal: &Path, check: &dyn Fn(&str) -> AnyResult<()>) -> Outcome {
     if wal != wal_path(root, coordinate) {
-        return Ok(Err("wal_path_mismatch".into()));
+        return Err("wal_path_mismatch".into());
     }
     if let Err(error) = canonical(root, coordinate) {
-        return Ok(Err(format!("coordinate: {error}")));
+        return Err(format!("coordinate: {error}"));
     }
     let descriptor = wal.with_extension("coordinate");
     let bytes = match read_nofollow_bounded(&descriptor, MAX_DESCRIPTOR_BYTES) {
         Ok(bytes) => bytes,
-        Err(e) => return Ok(Err(format!("descriptor_read: {e}"))),
+        Err(e) => return Err(format!("descriptor_read: {e}")),
     };
     if bytes != coordinate.as_bytes() {
-        return Ok(Err("descriptor_mismatch".into()));
+        return Err("descriptor_mismatch".into());
     }
-    // Global trust checks stay global; transient parser/resource contention is
-    // a coordinate-local refusal, matching validate_recovery_scope.
+    // This is a pre-screen only. A refusal (including a global trust error)
+    // falls through to the canonical path immediately below, which enforces the
+    // full global/coordinate contract without cleanup hiding it.
     if let Err(error) = check(coordinate) {
-        let retryable = error
-            .downcast_ref::<crate::series_ledger_store::StoreError>()
-            .is_some_and(|error| {
-                matches!(
-                    error.kind,
-                    crate::series_ledger_store::ErrorKind::GenerationBusy
-                        | crate::series_ledger_store::ErrorKind::CapacityExceeded
-                ) || (error.kind == crate::series_ledger_store::ErrorKind::StorageUnavailable
-                    && error.io.as_ref().is_some_and(|io| {
-                        matches!(
-                            io.kind(),
-                            std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::Interrupted
-                                | std::io::ErrorKind::TimedOut
-                        )
-                    }))
-            });
-        if retryable {
-            return Ok(Err(format!("scope_busy: {error}")));
-        }
-        return Err(error);
+        return Err(format!("scope: {error}"));
     }
     if let Err(error) = crate::candle_store::period_reset::check_ready(root, coordinate) {
-        return Ok(Err(format!("period_reset: {error}")));
+        return Err(format!("period_reset: {error}"));
     }
-    Ok(Ok(()))
+    Ok(())
 }
-
 fn settled_matches(root: &str, targets: &BTreeSet<String>) -> std::result::Result<BTreeSet<String>, String> {
     let dir = directory(root);
     let entries = match fs::read_dir(&dir) {
@@ -578,6 +573,9 @@ fn settled_matches(root: &str, targets: &BTreeSet<String>) -> std::result::Resul
             continue;
         }
         files += 1;
+        if files.is_multiple_of(4096) {
+            crate::boot_recovery_metrics::progress(false, "empty_wal_settled_scan");
+        }
         if files > max_files {
             return Err("settled_scan_cap_exceeded".into());
         }
@@ -722,10 +720,10 @@ pub(super) fn startup_cleanup(
     handle: &StoreHandle,
     check: &dyn Fn(&str) -> AnyResult<()>,
     items: &[(String, PathBuf)],
-) -> AnyResult<BTreeMap<String, CleanupOutcome>> {
+) -> BTreeMap<String, CleanupOutcome> {
     let mut outcomes = BTreeMap::new();
     if items.is_empty() {
-        return Ok(outcomes);
+        return outcomes;
     }
     let budget = view.authority_budget();
     let mut probes: Vec<(String, PathBuf, Option<ProbedWal>)> = Vec::new();
@@ -751,7 +749,7 @@ pub(super) fn startup_cleanup(
         }
     }
     if targets.is_empty() {
-        return Ok(outcomes);
+        return outcomes;
     }
     let legacy = if selection == StoreSelection::Legacy {
         match view.legacy_series_subset(&targets) {
@@ -765,7 +763,7 @@ pub(super) fn startup_cleanup(
                         },
                     );
                 }
-                return Ok(outcomes);
+                return outcomes;
             }
         }
     } else {
@@ -786,7 +784,7 @@ pub(super) fn startup_cleanup(
             legacy.get(&coordinate)
         };
         let ledger = match selection {
-            StoreSelection::New => c2_new(view, &coordinate),
+            StoreSelection::New => c2_new(root, view, &coordinate),
             StoreSelection::Legacy | StoreSelection::NoStore => {
                 c2_legacy(root, &coordinate, series)
             }
@@ -802,12 +800,9 @@ pub(super) fn startup_cleanup(
                 continue;
             }
         };
-        match c5(root, &coordinate, &wal, check)? {
-            Ok(()) => {}
-            Err(reason) => {
-                outcomes.insert(coordinate, CleanupOutcome::Refused { reason });
-                continue;
-            }
+        if let Err(reason) = c5(root, &coordinate, &wal, check) {
+            outcomes.insert(coordinate, CleanupOutcome::Refused { reason });
+            continue;
         }
         candidates.push(Candidate {
             wal_sha256: sha(&bytes),
@@ -820,9 +815,13 @@ pub(super) fn startup_cleanup(
         });
     }
     if candidates.is_empty() {
-        return Ok(outcomes);
+        return outcomes;
     }
-    let matched = match settled_matches(root, &targets) {
+    let candidate_targets: BTreeSet<String> = candidates
+        .iter()
+        .map(|candidate| candidate.coordinate.clone())
+        .collect();
+    let matched = match settled_matches(root, &candidate_targets) {
         Ok(matched) => matched,
         Err(reason) => {
             for candidate in &candidates {
@@ -833,7 +832,7 @@ pub(super) fn startup_cleanup(
                     },
                 );
             }
-            return Ok(outcomes);
+            return outcomes;
         }
     };
     for candidate in candidates.drain(..) {
@@ -846,7 +845,18 @@ pub(super) fn startup_cleanup(
             );
             continue;
         }
-        let csv_path = canonical(root, &candidate.coordinate)?;
+        let csv_path = match canonical(root, &candidate.coordinate) {
+            Ok(path) => path,
+            Err(error) => {
+                outcomes.insert(
+                    candidate.coordinate,
+                    CleanupOutcome::Refused {
+                        reason: format!("coordinate: {error}"),
+                    },
+                );
+                continue;
+            }
+        };
         let lock = crate::backfill_util::file_lock(&csv_path);
         let _guard = match lock.try_lock() {
             Ok(guard) => guard,
@@ -928,7 +938,7 @@ pub(super) fn startup_cleanup(
             }
         }
     }
-    Ok(outcomes)
+    outcomes
 }
 
 /// Single-coordinate variant used by `prepare_period_reset` (`W`/`M`/`Y`).
@@ -941,17 +951,22 @@ pub(super) fn cleanup_coordinate(
     handle: &StoreHandle,
     check: &dyn Fn(&str) -> AnyResult<()>,
     coordinate: &str,
-    lock_held: bool,
-) -> AnyResult<CleanupOutcome> {
+) -> CleanupOutcome {
     let wal = wal_path(root, coordinate);
-    if !wal.try_exists()? {
-        return Ok(CleanupOutcome::NotCandidate);
+    match wal.try_exists() {
+        Ok(true) => {}
+        Ok(false) => return CleanupOutcome::NotCandidate,
+        Err(error) => {
+            return CleanupOutcome::Refused {
+                reason: format!("wal_stat: {error}"),
+            }
+        }
     }
     let budget = view.authority_budget();
     let probed = match probe_wal_bytes(&wal, coordinate, Some(&budget)) {
         Ok(Some(probed)) => probed,
-        Ok(None) => return Ok(CleanupOutcome::NotCandidate),
-        Err(reason) => return Ok(CleanupOutcome::Refused { reason }),
+        Ok(None) => return CleanupOutcome::NotCandidate,
+        Err(reason) => return CleanupOutcome::Refused { reason },
     };
     let original_sha = sha(&probed.bytes);
     let series = match selection {
@@ -961,9 +976,9 @@ pub(super) fn cleanup_coordinate(
             match view.legacy_series_subset(&targets) {
                 Ok(mut series) => series.remove(coordinate),
                 Err(error) => {
-                    return Ok(CleanupOutcome::Refused {
+                    return CleanupOutcome::Refused {
                         reason: format!("legacy_ledger_read: {error}"),
-                    })
+                    }
                 }
             }
         }
@@ -971,49 +986,39 @@ pub(super) fn cleanup_coordinate(
         StoreSelection::NoStore => None,
     };
     let ledger = match selection {
-        StoreSelection::New => c2_new(view, coordinate),
+        StoreSelection::New => c2_new(root, view, coordinate),
         StoreSelection::Legacy | StoreSelection::NoStore => {
             c2_legacy(root, coordinate, series.as_ref())
         }
     };
     if let Err(reason) = ledger {
-        return Ok(CleanupOutcome::Refused { reason });
+        return CleanupOutcome::Refused { reason };
     }
     let csv = match c4(root, coordinate, series.as_ref()) {
         Ok(csv) => csv,
-        Err(reason) => return Ok(CleanupOutcome::Refused { reason }),
+        Err(reason) => return CleanupOutcome::Refused { reason },
     };
-    match c5(root, coordinate, &wal, check)? {
-        Ok(()) => {}
-        Err(reason) => return Ok(CleanupOutcome::Refused { reason }),
+    if let Err(reason) = c5(root, coordinate, &wal, check) {
+        return CleanupOutcome::Refused { reason };
     }
     let targets: BTreeSet<String> = std::iter::once(coordinate.to_owned()).collect();
     let matched = match settled_matches(root, &targets) {
         Ok(matched) => matched,
-        Err(reason) => return Ok(CleanupOutcome::Refused { reason }),
+        Err(reason) => return CleanupOutcome::Refused { reason },
     };
     if matched.contains(coordinate) {
-        return Ok(CleanupOutcome::Refused {
+        return CleanupOutcome::Refused {
             reason: "settled_receipt_present".into(),
-        });
+        };
     }
-    let lock = if lock_held {
-        None
-    } else {
-        Some(crate::backfill_util::file_lock(&canonical(root, coordinate)?))
-    };
-    let _guard = match &lock {
-        Some(lock) => Some(
-            lock.try_lock()
-                .map_err(|_| anyhow::anyhow!("writer_busy"))?,
-        ),
-        None => None,
-    };
+    // The `prepare_period_reset` caller already holds the coordinate CSV lock.
     let current = match probe_wal_bytes(&wal, coordinate, Some(&budget)) {
         Ok(Some(probed)) if sha(&probed.bytes) == original_sha => probed,
-        _ => return Ok(CleanupOutcome::Refused {
-            reason: "wal_changed".into(),
-        }),
+        _ => {
+            return CleanupOutcome::Refused {
+                reason: "wal_changed".into(),
+            }
+        }
     };
     let candidate = Candidate {
         coordinate: coordinate.to_owned(),
@@ -1025,14 +1030,37 @@ pub(super) fn cleanup_coordinate(
         _memory: current._memory,
     };
     match archive_and_remove(root, &candidate, handle) {
-        Ok(()) => Ok(CleanupOutcome::Cleaned),
-        Err(reason) => Ok(CleanupOutcome::Refused { reason }),
+        Ok(()) => CleanupOutcome::Cleaned,
+        Err(reason) => CleanupOutcome::Refused { reason },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn b48_torn_prepare_allocation_is_bounded_by_file_length() {
+        let root_dir = crate::test_temp::TestTempDir::new("b48-torn-alloc");
+        let wal = root_dir.to_path_buf().join("torn.wal");
+        let mut bytes = [0u8; HEADER + 5];
+        bytes[..4].copy_from_slice(MAGIC);
+        bytes[4..8].copy_from_slice(&(MAX_FRAME as u32).to_be_bytes());
+        bytes[HEADER..].copy_from_slice(br#"{"kin"#);
+        fs::write(&wal, &bytes).unwrap();
+        let probed = probe_wal_bytes(&wal, "candle-store/krx/D/005930.csv", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(probed.bytes.len(), bytes.len());
+        assert!(
+            probed.bytes.capacity() <= bytes.len(),
+            "capacity {} exceeds file length {}",
+            probed.bytes.capacity(),
+            bytes.len()
+        );
+        assert!(probed.bytes.capacity() < HEADER + MAX_FRAME);
+    }
 
     #[test]
     fn b48_wal_over_single_frame_cap_is_refused_before_read() {
