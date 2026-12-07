@@ -12,10 +12,9 @@
 
 use super::coords::{self, ParsedUsCoordinate, RowAttribution};
 use super::identity_map::{
-    AttributionGrade, ConflictState, IdentityMapStore, IdentityRecord,
+    AttributionGrade, ConflictState, IdentityMap, IdentityMapStore, IdentityRecord,
 };
 use super::security_key::UsSecurityKey;
-use super::{registry, Status};
 use crate::candle_csv::{sha, Row};
 use crate::candle_provenance::{self, Proof};
 use crate::series_ledger_store::{Caps, StoreHandle};
@@ -34,8 +33,8 @@ const LEGACY_V0: &str = "legacy_v0";
 /// Previous-generation auxiliary state preserved so rollback restores the whole
 /// generation, not only the CSVs. Absent paths are simply not recorded.
 const AUX_PATHS: &[&str] = &[
-    "_us_update.json",
-    "_us_period_update.json",
+    "candle-store/_us_update.json",
+    "candle-store/_us_period_update.json",
     "shared/candle-trash",
     "shared/collection-targets/us.json",
     "shared/provider-bad-rows",
@@ -308,56 +307,61 @@ fn resolve_target(source: &str, requested: Option<&str>) -> Result<String> {
     Ok(target)
 }
 
-/// Registry seed used only in memory when `identity-map.json` is absent. Mirrors
-/// `IdentityMap::seeded` so plan and apply classify identically without a write.
-fn seeded_records() -> Result<Vec<IdentityRecord>> {
-    let source = registry();
-    let mut records = Vec::with_capacity(source.entries.len());
-    for entry in &source.entries {
-        if entry.status == Status::IdentityUnverified {
+fn valid_exchange(token: &str) -> bool {
+    matches!(token, "NAS" | "NYS" | "AMS")
+}
+
+/// Legacy-store symbols that are not in the confirmed registry seed but whose
+/// `shared/catalog/us/symbols.json` hints resolve to exactly one valid exchange.
+/// Produced in memory only and deterministically ordered; ambiguous/unknown
+/// exchanges are omitted so their rows keep failing closed into quarantine.
+fn provisional_extras(
+    root: &Path,
+    coordinates: &[String],
+    seed: &[IdentityRecord],
+) -> Result<Vec<IdentityRecord>> {
+    let root_s = root.to_str().context("migration root is not UTF-8")?;
+    let universe = crate::us_candle_store::load_universe(root_s);
+    let mut seen = BTreeSet::new();
+    let mut extras = Vec::new();
+    for coordinate in coordinates {
+        let Some(ParsedUsCoordinate::Legacy { symbol, .. }) =
+            coords::parse_us_coordinate(coordinate)
+        else {
+            continue;
+        };
+        if seed.iter().any(|record| claims_symbol(record, &symbol))
+            || !seen.insert(symbol.clone())
+        {
             continue;
         }
-        let Some(exchange) = entry.exchange.as_deref() else {
-            continue;
-        };
-        let mut record = IdentityRecord::new(
-            &entry.symbol,
-            exchange,
-            entry.cik.as_deref(),
-            entry.series_id.as_deref(),
-            None,
-            1,
-        )?;
-        record.validity_basis = match entry.status {
-            Status::ReuseConfirmed | Status::SameCompanySyntheticRows => {
-                super::identity_map::ValidityBasis::RegistryOverride
-            }
-            Status::SameCompanyVerified => super::identity_map::ValidityBasis::SameCompanyVerified,
-            Status::IdentityUnverified => unreachable!("filtered above"),
-        };
-        record.grade = match record.validity_basis {
-            super::identity_map::ValidityBasis::RegistryOverride
-            | super::identity_map::ValidityBasis::SecFilingProven
-            | super::identity_map::ValidityBasis::SameCompanyVerified => {
-                AttributionGrade::FinalProven
-            }
-            super::identity_map::ValidityBasis::FallbackUncontested
-            | super::identity_map::ValidityBasis::SecListedUncontested => {
-                AttributionGrade::ProvisionalUnverified
-            }
-        };
-        record.valid_from = entry.valid_from;
-        record.quarantine_from = entry.quarantine_from;
-        record.quarantine_to = entry.quarantine_to;
-        record.rules = entry.rules.clone();
-        record.evidence_urls = entry.evidence_urls.clone();
-        records.push(record);
+        let exchanges: BTreeSet<&str> = universe
+            .iter()
+            .filter(|hint| hint.symbol == symbol && valid_exchange(&hint.exchange))
+            .map(|hint| hint.exchange.as_str())
+            .collect();
+        if exchanges.len() == 1 {
+            extras.push(IdentityRecord::new(
+                &symbol,
+                exchanges.iter().next().expect("single exchange"),
+                None,
+                None,
+                None,
+                1,
+            )?);
+        }
     }
-    Ok(records)
+    Ok(extras)
 }
 
 /// `(records, revision, identity_map_sha256)` — `"absent"` when no map exists.
-fn load_plan_map(root: &Path) -> Result<(Vec<IdentityRecord>, u64, String)> {
+/// With no map on a legacy store the registry seed plus single-exchange
+/// manifest hints are materialised in memory only.
+fn load_plan_map(
+    root: &Path,
+    legacy: bool,
+    coordinates: &[String],
+) -> Result<(Vec<IdentityRecord>, u64, String)> {
     let path = identity_map_file(root);
     match fs::read(&path) {
         Ok(bytes) => {
@@ -368,7 +372,12 @@ fn load_plan_map(root: &Path) -> Result<(Vec<IdentityRecord>, u64, String)> {
             Ok((map.records().to_vec(), map.revision(), sha(&bytes)))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok((seeded_records()?, 1, "absent".into()))
+            let seed = IdentityMap::seeded()?;
+            let mut records = seed.records().to_vec();
+            if legacy {
+                records.extend(provisional_extras(root, coordinates, &records)?);
+            }
+            Ok((records, 1, "absent".into()))
         }
         Err(error) => Err(error.into()),
     }
@@ -527,10 +536,23 @@ fn claims_symbol(record: &IdentityRecord, symbol: &str) -> bool {
 
 fn candidates<'a>(records: &'a [IdentityRecord], input: &InputFile) -> Vec<&'a IdentityRecord> {
     match &input.parsed {
-        ParsedUsCoordinate::ById { security_key, .. } => records
-            .iter()
-            .filter(|record| record.security_key() == security_key)
-            .collect(),
+        // A `by-id` source file is keyed to one issued key, but a later proven
+        // boundary can split its rows onto a registered `S_old` that shares the
+        // ticker. Consider every record claiming the source record's symbol, not
+        // just the source key itself.
+        ParsedUsCoordinate::ById { security_key, .. } => {
+            let Some(source) = records
+                .iter()
+                .find(|record| record.security_key() == security_key)
+            else {
+                return Vec::new();
+            };
+            let symbol = source.symbol.as_str();
+            records
+                .iter()
+                .filter(|record| claims_symbol(record, symbol))
+                .collect()
+        }
         ParsedUsCoordinate::Legacy { symbol, .. } => records
             .iter()
             .filter(|record| claims_symbol(record, symbol))
@@ -586,11 +608,21 @@ fn choose_keep(
     if keeps.len() > 1 {
         return Ok(Err("ambiguous_lifecycle"));
     }
-    let reason = if reasons.contains(&"boundary_straddling_period_bar") {
-        "boundary_straddling_period_bar"
-    } else {
-        reasons.first().copied().unwrap_or("outside_proven_lifecycle")
-    };
+    // Record order must never decide the quarantine class for a multi-candidate
+    // store, so the most specific reason wins by a fixed priority.
+    const PRIORITY: &[&str] = &[
+        "boundary_straddling_period_bar",
+        "post_delisting_gap",
+        "prior_lifecycle_unregistered_quarantined",
+        "synthetic_flat_zero_volume",
+        "non_trading_period_label",
+        "outside_proven_lifecycle",
+    ];
+    let reason = PRIORITY
+        .iter()
+        .find(|reason| reasons.contains(reason))
+        .copied()
+        .unwrap_or("outside_proven_lifecycle");
     Ok(Err(reason))
 }
 
@@ -689,8 +721,10 @@ fn classify_row(
                 source_proof_id: Some(row.proof_id.clone()),
             },
         )),
+        // Provenance was already verified above; a lifecycle/boundary reason
+        // here must not be conflated with a provenance-verification failure.
         Err(reason) => Ok((
-            SourceClass::RejectedV2,
+            SourceClass::VerifiedV2,
             Route::Quarantine { reason },
         )),
     }
@@ -917,7 +951,8 @@ pub(crate) fn plan(root: &Path, requested_target: Option<&str>) -> Result<Plan> 
     let layout = coords::detect_layout(&root_s)?;
     let (source_generation, coordinates) = scan_sources(&root, &layout)?;
     let target_generation = resolve_target(&source_generation, requested_target)?;
-    let (records, revision, map_sha) = load_plan_map(&root)?;
+    let legacy = matches!(layout, coords::UsStoreLayout::LegacyV0);
+    let (records, revision, map_sha) = load_plan_map(&root, legacy, &coordinates)?;
     let inputs = read_inputs(&root, &source_generation, &coordinates, false, None)?;
     let draft = draft(&root_s, &records, &inputs)?;
     let row_mapping_digest = digest(&draft.mappings)?;
@@ -959,6 +994,18 @@ fn read_state(dir: &Path, plan_sha256: &str) -> Result<u8> {
     }
 }
 
+fn receipt_matches(dir: &Path, plan: &Plan) -> Result<bool> {
+    let bytes = match fs::read(dir.join("receipt.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let receipt: Receipt = serde_json::from_slice(&bytes)?;
+    Ok(receipt.plan_sha256 == plan.plan_sha256
+        && receipt.state == "activated"
+        && receipt.row_mapping_digest == plan.row_mapping_digest)
+}
+
 fn write_state(dir: &Path, plan_sha256: &str, step: u8) -> Result<()> {
     let state = State {
         plan_sha256: plan_sha256.to_owned(),
@@ -968,7 +1015,8 @@ fn write_state(dir: &Path, plan_sha256: &str, step: u8) -> Result<()> {
 }
 
 fn staleness_check(root: &Path, plan: &Plan) -> Result<()> {
-    let layout = coords::detect_layout(root.to_str().context("migration root is not UTF-8")?)?;
+    let root_s = root.to_str().context("migration root is not UTF-8")?;
+    let layout = coords::detect_layout(root_s)?;
     match (&layout, plan.source_generation.as_str()) {
         (coords::UsStoreLayout::LegacyV0, LEGACY_V0) => {}
         (
@@ -977,17 +1025,32 @@ fn staleness_check(root: &Path, plan: &Plan) -> Result<()> {
         ) if active_generation == source => {}
         _ => bail!("{STALE}: layout changed since plan"),
     }
-    let (_, _, map_sha) = load_plan_map(root)?;
-    ensure!(
-        map_sha == plan.identity_map_sha256,
-        "{STALE}: identity map changed since plan"
-    );
+    let coordinates: Vec<String> = plan
+        .entries
+        .iter()
+        .map(|entry| entry.source_coordinate.clone())
+        .collect();
+    // Settle any unresolved WAL before comparing the pinned bytes. Without a
+    // live owner we cannot settle; a lingering WAL is then refused outright.
+    let has_owner = StoreHandle::for_registered_root(root).is_ok();
+    if has_owner {
+        crate::candle_wal::recover_coordinates(root_s, &coordinates)?;
+    }
     for entry in &plan.entries {
         let path = root.join(&entry.source_coordinate);
         ensure_clean(root, &path)?;
+        let wal = crate::candle_wal::wal_path(root_s, &entry.source_coordinate);
+        if wal.try_exists()? {
+            ensure!(
+                has_owner
+                    && crate::candle_wal::is_committed(root_s, &entry.source_coordinate),
+                "{STALE}: unsettled WAL for {}",
+                entry.source_coordinate
+            );
+        }
         ensure!(
             crate::candle_wal::readable(&path),
-            "{STALE}: unsettled WAL for {}",
+            "{STALE}: recovery conflict for {}",
             entry.source_coordinate
         );
         let current = sha(&fs::read(&path)?);
@@ -997,6 +1060,12 @@ fn staleness_check(root: &Path, plan: &Plan) -> Result<()> {
             entry.source_coordinate
         );
     }
+    let legacy = plan.source_generation == LEGACY_V0;
+    let (_, _, map_sha) = load_plan_map(root, legacy, &coordinates)?;
+    ensure!(
+        map_sha == plan.identity_map_sha256,
+        "{STALE}: identity map changed since plan"
+    );
     Ok(())
 }
 
@@ -1077,24 +1146,43 @@ fn backup_generation(
     Ok(manifest)
 }
 
-fn ensure_map_for_apply(root: &Path, manifest: &BackupManifest) -> Result<()> {
-    if !manifest.identity_map_present {
-        IdentityMapStore::new(&coords::identity_dir(
-            root.to_str().context("migration root is not UTF-8")?,
-        ))
-        .initialize_from_registry()?;
+fn ensure_map_for_apply(root: &Path, plan: &Plan, manifest: &BackupManifest) -> Result<()> {
+    if manifest.identity_map_present {
+        return Ok(());
+    }
+    let root_s = root.to_str().context("migration root is not UTF-8")?;
+    let store = IdentityMapStore::new(&coords::identity_dir(root_s));
+    store.initialize_from_registry()?;
+    let coordinates: Vec<String> = plan
+        .entries
+        .iter()
+        .map(|entry| entry.source_coordinate.clone())
+        .collect();
+    let seed = IdentityMap::seeded()?.records().to_vec();
+    let extras = if plan.source_generation == LEGACY_V0 {
+        provisional_extras(root, &coordinates, &seed)?
+    } else {
+        Vec::new()
+    };
+    let existing = store.load()?;
+    for record in extras {
+        // Registration is idempotent across an interrupted resume: a key that
+        // already exists from an earlier attempt is left untouched.
+        if existing.record(record.security_key()).is_none() {
+            store.register(record)?;
+        }
     }
     Ok(())
 }
 
 fn rebuild(root: &Path, plan: &Plan, backup: &Path) -> Result<Assembly> {
     let root_s = root.to_str().context("migration root is not UTF-8")?;
-    let (records, _, _) = load_plan_map(root)?;
     let coordinates: Vec<String> = plan
         .entries
         .iter()
         .map(|entry| entry.source_coordinate.clone())
         .collect();
+    let (records, _, _) = load_plan_map(root, plan.source_generation == LEGACY_V0, &coordinates)?;
     let inputs = read_inputs(
         root,
         &plan.source_generation,
@@ -1123,6 +1211,7 @@ fn publish_destinations(
     root: &Path,
     plan: &Plan,
     assembly: &Assembly,
+    dir: &Path,
 ) -> Result<()> {
     let root_s = root.to_str().context("migration root is not UTF-8")?;
     for (coordinate, rows) in &assembly.dest {
@@ -1149,10 +1238,33 @@ fn publish_destinations(
                 "rebound proof id differs from the approved plan"
             );
         }
+        // Stage and fsync under the migration work directory, then promote to
+        // the final by-id coordinate atomically (same filesystem rename).
+        let staged = dir.join("staged").join(coordinate);
+        let bytes: String = rows.iter().map(Row::encode).collect();
+        write_atomic(&staged, bytes.as_bytes())?;
         let path = root.join(coordinate);
         ensure_clean(root, &path)?;
-        let bytes: String = rows.iter().map(Row::encode).collect();
-        write_atomic(&path, bytes.as_bytes())?;
+        crate::backfill_util::create_parent(&path)?;
+        fs::rename(&staged, &path)?;
+        crate::backfill_util::sync_parent(&path)?;
+    }
+    // A `by-id -> generation_next` correction may leave a previous-generation
+    // source file whose every row moved to another key or into quarantine. It is
+    // backed up, so remove it from the live store (`rollback` restores it).
+    if plan.source_generation != LEGACY_V0 {
+        for entry in &plan.entries {
+            if assembly.dest.contains_key(&entry.source_coordinate) {
+                continue;
+            }
+            let path = root.join(&entry.source_coordinate);
+            ensure_clean(root, &path)?;
+            match fs::remove_file(&path) {
+                Ok(()) => crate::backfill_util::sync_parent(&path)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
     Ok(())
 }
@@ -1175,6 +1287,18 @@ fn verify_destinations(root: &Path, plan: &Plan, assembly: &Assembly) -> Result<
             ensure!(
                 proof.coordinate == *coordinate,
                 "migrated proof coordinate mismatch"
+            );
+        }
+    }
+    if plan.source_generation != LEGACY_V0 {
+        for entry in &plan.entries {
+            if assembly.dest.contains_key(&entry.source_coordinate) {
+                continue;
+            }
+            ensure!(
+                !root.join(&entry.source_coordinate).try_exists()?,
+                "stale previous-generation by-id source remains: {}",
+                entry.source_coordinate
             );
         }
     }
@@ -1239,35 +1363,40 @@ pub(crate) fn apply(
     let backup = backup_dir(&dir);
     let state = read_state(&dir, &plan.plan_sha256)?;
     if state >= 3 {
-        let manifest: BackupManifest =
-            serde_json::from_slice(&fs::read(backup.join("manifest.json"))?)?;
         let assembly = rebuild(&root, plan, &backup)?;
         verify_destinations(&root, plan, &assembly)?;
-        let _ = manifest;
         return Ok(());
     }
     if state == 0 {
-        match coords::detect_layout(root_s)? {
+        let backup_ready = backup.join("manifest.json").exists();
+        let target_active = matches!(
+            coords::detect_layout(root_s)?,
             coords::UsStoreLayout::ByIdV1 { active_generation }
-                if active_generation == plan.target_generation =>
-            {
-                let assembly = rebuild(&root, plan, &backup).or_else(|_| {
-                    let (records, _, _) = load_plan_map(&root)?;
-                    let coordinates: Vec<String> =
-                        plan.entries.iter().map(|e| e.source_coordinate.clone()).collect();
-                    let inputs = read_inputs(&root, &plan.source_generation, &coordinates, false, None)?;
-                    let draft = draft(root_s, &records, &inputs)?;
-                    finalize(root_s, draft, &plan.plan_sha256)
-                })?;
-                return verify_destinations(&root, plan, &assembly);
-            }
-            _ => staleness_check(&root, plan)?,
+                if active_generation == plan.target_generation
+        );
+        if target_active {
+            // An activated generation is only idempotent when the durable
+            // receipt and backup manifest both agree with this exact plan.
+            ensure!(
+                backup_ready && receipt_matches(&dir, plan)?,
+                "{STALE}: already activated without a matching receipt"
+            );
+            let assembly = rebuild(&root, plan, &backup)?;
+            return verify_destinations(&root, plan, &assembly);
+        }
+        if !backup_ready {
+            staleness_check(&root, plan)?;
         }
     }
     if state < 1 {
-        fs::create_dir_all(&backup)?;
-        let manifest = backup_generation(&root, plan, &backup)?;
-        ensure_map_for_apply(&root, &manifest)?;
+        let manifest_path = backup.join("manifest.json");
+        let manifest: BackupManifest = if manifest_path.exists() {
+            serde_json::from_slice(&fs::read(&manifest_path)?)?
+        } else {
+            fs::create_dir_all(&backup)?;
+            backup_generation(&root, plan, &backup)?
+        };
+        ensure_map_for_apply(&root, plan, &manifest)?;
         let assembly = rebuild(&root, plan, &backup)?;
         write_atomic(
             &dir.join("quarantine-ledger.json"),
@@ -1278,7 +1407,7 @@ pub(crate) fn apply(
     }
     if state < 2 {
         let assembly = rebuild(&root, plan, &backup)?;
-        publish_destinations(&root, plan, &assembly)?;
+        publish_destinations(&root, plan, &assembly, &dir)?;
         write_state(&dir, &plan.plan_sha256, 2)?;
         checkpoint(2)?;
     }
@@ -1414,18 +1543,28 @@ pub(crate) fn rollback(root: &Path, plan: &Plan) -> Result<()> {
         for row in &restored.rows {
             if row.source == "legacy_unattributed" {
                 ensure!(row.proof_id.is_empty(), "legacy row claims a proof");
-                continue;
             }
-            // Only the rows whose original evidence is still intact can be
-            // re-verified; fixture-injected corrupt rows are restored byte for
-            // byte above but were already rejected by plan/apply.
-            if row.row_hash == sha(format!("{}{}", row.content_hash(), row.proof_id).as_bytes()) {
-                let _ = candle_provenance::verify(
-                    root_s,
-                    &entry.source_coordinate,
-                    std::slice::from_ref(row),
-                );
-            }
+        }
+        // Rows the plan classified as `verified_v2` were pin-verified on this
+        // exact source coordinate; a rollback must reproduce that proof or fail.
+        for mapping in plan.mappings.iter().filter(|mapping| {
+            mapping.source_coordinate == entry.source_coordinate
+                && mapping.source_class == "verified_v2"
+        }) {
+            let row = restored
+                .rows
+                .get(mapping.input_row_ordinal)
+                .with_context(|| {
+                    format!(
+                        "rollback row {} missing from {}",
+                        mapping.input_row_ordinal, entry.source_coordinate
+                    )
+                })?;
+            candle_provenance::verify(
+                root_s,
+                &entry.source_coordinate,
+                std::slice::from_ref(row),
+            )?;
         }
     }
     let layout = coords::detect_layout(root_s)?;

@@ -356,7 +356,7 @@ impl IdentityMap {
             .context("US security key is not registered")
     }
 
-    fn seeded() -> Result<Self> {
+    pub(crate) fn seeded() -> Result<Self> {
         let source = registry();
         let mut records = Vec::with_capacity(source.entries.len());
         for entry in &source.entries {

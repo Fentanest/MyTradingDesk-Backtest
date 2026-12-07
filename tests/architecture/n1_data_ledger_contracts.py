@@ -75,6 +75,7 @@ M2_RAW_ACCESS_OWNERS = {
     "apps/open-trading-api/core-engine-rust/src/candle_store/kis_reimport/operator.rs": "P5F3 maintenance admission and post-WAL state settlement",
     "apps/open-trading-api/core-engine-rust/src/candle_store/kis_reimport/tests.rs": "P5F2 synthetic replacement projection/recovery fixtures",
     "apps/open-trading-api/core-engine-rust/src/candle_provenance.rs": "cfg(test) fsync proof fixture",
+    "apps/open-trading-api/core-engine-rust/src/us_ticker_identity/by_id_migration.rs": "B#33(b) offline US identity migration owner: settles pinned source coordinates through recover_coordinates before plan staleness refusal",
     "apps/open-trading-api/core-engine-rust/src/candle_ingestion.rs": "admitted non-equity/staging writer",
     # 851b9589 / N15-R2: release when the synthetic display-only storage
     # refusal regression no longer calls the WAL commit/merge entry points.
@@ -109,7 +110,7 @@ def _m2_repo_sources():
 
 def test_m2_repo_wide_raw_access_has_exact_owners():
     # Exact synthetic owners include INC-WAL-1 and MK-2; no directory exemption.
-    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 31
+    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 32
 
 
 def test_m2_repo_scanner_rejects_zero_and_new_unowned_consumer():

@@ -82,15 +82,20 @@ fn b33b_s3_zero_legacy_by_id_to_next_gen_correction_and_rollback() {
 
     let d_coord = coords::by_id_store_ref("D", &key).unwrap();
     let w_coord = coords::by_id_store_ref("W", &key).unwrap();
+    let m_coord = coords::by_id_store_ref("M", &key).unwrap();
     let old_d = candle("2020-01-02", 10., 11., 9., 10.5, 100.);
     let new_d = candle("2020-01-15", 20., 21., 19., 20.5, 200.);
     let straddle_w = candle("2020-01-06", 30., 31., 29., 30.5, 300.);
     let new_w = candle("2020-01-13", 40., 41., 39., 40.5, 400.);
+    let straddle_m = candle("2020-01-06", 50., 51., 49., 50.5, 500.);
     let d_rows = v2_rows(root_s, &d_coord, "D", &[old_d, new_d]);
     let w_rows = v2_rows(root_s, &w_coord, "W", &[straddle_w, new_w]);
+    let m_rows = v2_rows(root_s, &m_coord, "M", &[straddle_m]);
     write_rows(&root, &d_coord, &d_rows);
     write_rows(&root, &w_coord, &w_rows);
+    write_rows(&root, &m_coord, &m_rows);
     let original_d_bytes = std::fs::read(root.join(&d_coord)).unwrap();
+    let original_m_bytes = std::fs::read(root.join(&m_coord)).unwrap();
 
     // §3-2 conflict discovery then an evidence-backed boundary confirmation.
     coords::mark_conflict_and_invalidate(
@@ -116,6 +121,17 @@ fn b33b_s3_zero_legacy_by_id_to_next_gen_correction_and_rollback() {
             record.evidence_urls = vec!["https://example.test/filing".into()];
             Ok(())
         })
+        .unwrap();
+    // A registered `S_old` shares the ticker across a proven, closed window.
+    let mut old = IdentityRecord::new("MIGQ", "NAS", None, None, None, 2).unwrap();
+    old.valid_from = Some(d("2019-01-01"));
+    old.valid_to = Some(d("2020-01-07"));
+    old.validity_basis = ValidityBasis::RegistryOverride;
+    old.grade = AttributionGrade::FinalProven;
+    old.evidence_urls = vec!["https://example.test/filing".into()];
+    let old_key = old.security_key().clone();
+    IdentityMapStore::new(&coords::identity_dir(root_s))
+        .register(old)
         .unwrap();
 
     let plan = super::plan(&root, None).unwrap();
@@ -144,6 +160,28 @@ fn b33b_s3_zero_legacy_by_id_to_next_gen_correction_and_rollback() {
 
     let read = crate::us_candle_store::read_range(root_s, "D", "MIGQ", None, None);
     assert_eq!(read, vec![new_d]);
+
+    // ① The registered S_old receives the pre-boundary rows on its own by-id
+    // coordinate, and an explicit old-window read resolves it.
+    let old_d_coord = coords::by_id_store_ref("D", &old_key).unwrap();
+    let old_rows = crate::candle_csv::read(&root.join(&old_d_coord)).unwrap();
+    assert_eq!(old_rows.len(), 1);
+    assert_eq!(old_rows[0].candle, old_d);
+    candle_provenance::verify(root_s, &old_d_coord, &old_rows).unwrap();
+    let old_ts = old_d.ts;
+    let old_read = crate::us_candle_store::read_range(
+        root_s,
+        "D",
+        "MIGQ",
+        Some(old_ts),
+        Some(old_ts),
+    );
+    assert_eq!(old_read, vec![old_d]);
+
+    // ② A previous-generation by-id file whose rows were all quarantined (the
+    // straddling M bar) is removed from the live store after activation.
+    assert!(!root.join(&m_coord).exists());
+
     let mappings: usize = plan.mappings.len();
     let quarantined = plan
         .mappings
@@ -164,6 +202,10 @@ fn b33b_s3_zero_legacy_by_id_to_next_gen_correction_and_rollback() {
     let restored = crate::candle_csv::read(&root.join(&d_coord)).unwrap();
     assert_eq!(restored, d_rows);
     candle_provenance::verify(root_s, &d_coord, &restored).unwrap();
+    // The newly split S_old file is removed and the fully-quarantined M source
+    // is restored byte for byte from the pinned backup.
+    assert!(!root.join(&old_d_coord).exists());
+    assert_eq!(std::fs::read(root.join(&m_coord)).unwrap(), original_m_bytes);
 }
 
 #[test]
@@ -219,6 +261,63 @@ fn b33b_s3_sckt_four_row_types_migration_preserves_real_and_outside_rows() {
             .len(),
         3
     );
+}
+
+#[test]
+fn b33b_s3_missing_map_manifest_symbol_and_aux_rollback() {
+    let temp = TempRoot::new();
+    let root = temp.0.clone();
+    let root_s = root.to_str().unwrap();
+
+    // A registry-external symbol is only migratable through the US catalog hint.
+    let universe = serde_json::json!([{
+        "symbol": "ZZZZ",
+        "exchcd": "82",
+        "exchange": "NAS",
+        "active": true,
+        "source": ["master"],
+    }]);
+    let universe_path = root.join("shared/catalog/us/symbols.json");
+    std::fs::create_dir_all(universe_path.parent().unwrap()).unwrap();
+    std::fs::write(&universe_path, serde_json::to_vec(&universe).unwrap()).unwrap();
+
+    let coordinate = "candle-store/us/D/ZZZZ.csv".to_owned();
+    let candle = candle("2021-03-01", 70., 71., 69., 70.5, 700.);
+    let rows = v2_rows(root_s, &coordinate, "D", &[candle]);
+    write_rows(&root, &coordinate, &rows);
+    let aux_path = root.join("candle-store/_us_update.json");
+    let aux_original = br#"{"fixture":"pre-migration"}"#.to_vec();
+    std::fs::write(&aux_path, &aux_original).unwrap();
+
+    let plan = super::plan(&root, None).unwrap();
+    assert_eq!(plan.identity_map_sha256, "absent");
+    assert!(plan.source_generation == LEGACY_V0);
+    // plan stayed fully read-only.
+    assert!(!root.join("shared/us-identity/identity-map.json").exists());
+    assert_eq!(std::fs::read(&aux_path).unwrap(), aux_original);
+
+    apply(&root, &plan, |_| Ok(())).unwrap();
+    verify(&root, &plan).unwrap();
+    let map = IdentityMapStore::new(&coords::identity_dir(root_s))
+        .load()
+        .unwrap();
+    let record = map
+        .records()
+        .iter()
+        .find(|record| record.symbol == "ZZZZ")
+        .expect("manifest-derived provisional record");
+    assert_eq!(record.grade, AttributionGrade::ProvisionalUnverified);
+    assert!(record.valid_from.is_none());
+    let read = crate::us_candle_store::read_range(root_s, "D", "ZZZZ", None, None);
+    assert_eq!(read, vec![candle]);
+
+    // A writer-touched checkpoint is restored byte for byte from the backup.
+    std::fs::write(&aux_path, b"changed-after-backup").unwrap();
+    rollback(&root, &plan).unwrap();
+    assert_eq!(coords::detect_layout(root_s).unwrap(), UsStoreLayout::LegacyV0);
+    assert!(!root.join("shared/us-identity/identity-map.json").exists());
+    assert_eq!(std::fs::read(&aux_path).unwrap(), aux_original);
+    assert_eq!(crate::candle_csv::read(&root.join(&coordinate)).unwrap(), rows);
 }
 
 struct Mixed {
@@ -309,7 +408,45 @@ fn assert_mixed_plan(plan: &Plan) {
 
 #[test]
 fn b33b_s3_mixed_legacy_migration_wal_stale_three_crashes_and_legacy_rollback() {
-    // WAL settlement / external change invalidates the approved plan.
+    // A real committed-but-unapplied WAL is settled first; the settlement
+    // changes the pinned bytes and the plan is refused.
+    {
+        let mixed = mixed_fixture();
+        let owner = test_owner(&mixed.root);
+        let root_s = mixed.root.to_str().unwrap();
+        let plan = super::plan(&mixed.root, None).unwrap();
+        assert_mixed_plan(&plan);
+        let path = mixed.root.join(&mixed.coordinate);
+        let settled_rows = v2_rows(
+            root_s,
+            &mixed.coordinate,
+            "D",
+            &[candle("2026-01-05", 60., 61., 59., 60.5, 600.)],
+        );
+        let permit = owner.try_legacy_write().unwrap();
+        crate::candle_wal::test_committed_unapplied(&permit, root_s, &path, &settled_rows)
+            .unwrap();
+        drop(permit);
+        // A real WAL now backs a settled image that no longer matches the plan.
+        assert!(crate::candle_wal::wal_path(root_s, &mixed.coordinate).exists());
+        let settled_body: String = settled_rows.iter().map(Row::encode).collect();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), settled_body);
+        let error = apply(&mixed.root, &plan, |_| Ok(())).unwrap_err();
+        assert!(
+            error.to_string().contains(STALE),
+            "expected {STALE}: {error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), settled_body);
+        assert_eq!(
+            coords::detect_layout(root_s).unwrap(),
+            UsStoreLayout::LegacyV0
+        );
+        drop(owner);
+        drop(mixed.temp);
+    }
+
+    // An external byte change after plan is likewise refused, then a fresh plan
+    // completes, verifies and restores the legacy generation.
     let mixed = mixed_fixture();
     let plan = super::plan(&mixed.root, None).unwrap();
     assert_mixed_plan(&plan);
