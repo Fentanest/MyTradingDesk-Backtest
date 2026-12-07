@@ -11,6 +11,7 @@ actual output set for comparison with that fixed manifest.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -285,6 +286,17 @@ def validate_contracts() -> None:
             )
         rollover = require_object(policy.get("order_date_rollover"), f"{where}.order_date_rollover")
         require(
+            set(rollover)
+            == {
+                "mode",
+                "rollover_et_min",
+                "effective_from",
+                "legacy_mode",
+                "legacy_rollover_et_min",
+            },
+            f"{where}.order_date_rollover: 필드 집합이 계약과 다릅니다",
+        )
+        require(
             rollover.get("mode") in ("et_minute", "et_date"),
             f"{where}.order_date_rollover.mode: et_minute|et_date",
         )
@@ -299,6 +311,36 @@ def validate_contracts() -> None:
                 rollover.get("rollover_et_min") is None,
                 f"{where}.order_date_rollover.rollover_et_min: et_date 면 null",
             )
+        effective_from = rollover.get("effective_from")
+        legacy_mode = rollover.get("legacy_mode")
+        legacy_minute = rollover.get("legacy_rollover_et_min")
+        if effective_from is None:
+            require(
+                legacy_mode is None and legacy_minute is None,
+                f"{where}.order_date_rollover: effective_from 이 null 이면 legacy_* 도 null",
+            )
+        else:
+            require(
+                isinstance(effective_from, str)
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", effective_from) is not None,
+                f"{where}.order_date_rollover.effective_from: YYYY-MM-DD 문자열이어야 합니다",
+            )
+            require(
+                legacy_mode in ("et_minute", "et_date"),
+                f"{where}.order_date_rollover.legacy_mode: et_minute|et_date",
+            )
+            if legacy_mode == "et_minute":
+                require(
+                    isinstance(legacy_minute, int)
+                    and not isinstance(legacy_minute, bool)
+                    and 0 <= legacy_minute < 1_440,
+                    f"{where}.order_date_rollover.legacy_rollover_et_min: 0~1439 분이어야 합니다",
+                )
+            else:
+                require(
+                    legacy_minute is None,
+                    f"{where}.order_date_rollover.legacy_rollover_et_min: et_date 면 null",
+                )
     for index, value in enumerate(
         require_list(broker.get("broker_order_cases"), "broker.broker_order_cases")
     ):
