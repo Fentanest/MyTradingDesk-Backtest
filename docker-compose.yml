@@ -311,6 +311,11 @@ services:
       LS_COORDINATOR_CALLER: core-engine
       LS_COORDINATOR_AUTH_SECRET_FILE: /run/secrets/ls_coordinator_core_engine
       LS_COORDINATOR_INGESTION_AUTH_SECRET_FILE: /run/secrets/ls_coordinator_ingestion
+      # SEC 티커↔CIK 대조. UA 가 비면 SEC 호출을 끄고, WTS 와 같은 egress 락·상태 파일을 공유한다.
+      SEC_API_USER_AGENT: ${SEC_API_USER_AGENT:-}
+      SEC_EGRESS_DIAGNOSTICS_ROOT: /app/data/sec-egress-diagnostics
+      SEC_REQUEST_MIN_INTERVAL_SECONDS: ${SEC_REQUEST_MIN_INTERVAL_SECONDS:-1.1}
+      SEC_RECOVERY_FILE_GID: ${SEC_RECOVERY_FILE_GID:-1000}
     secrets:
       - ls_coordinator_core_engine
       - ls_coordinator_ingestion
@@ -330,6 +335,7 @@ services:
       - ${NXT_ARCHIVER_DATA_DIR:-./data/nxt-archiver}:/app/data/nxt-archiver:ro
       - ${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data/backtester
       - ${OPERATIONS_DATA_DIR:-./data/operations}:/app/data/operations:ro
+      - ${SEC_EGRESS_DIAGNOSTICS_HOST_DIR:-./data/diagnostics/sec-egress}:/app/data/sec-egress-diagnostics
     depends_on:
       ls-coordinator:
         # Firewall refresh needs the running core identity, so health ordering

@@ -1,6 +1,8 @@
 //! SEC listings synchronization using WTS's persistent egress rate protocol.
 //! One replacement publishes both validated listings as a single snapshot.
 
+use super::coords::{self, UsStoreLayout};
+use super::identity_map::{SecObservation, SecReconcileSummary};
 use super::storage;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
@@ -8,10 +10,10 @@ use reqwest::{header, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env, fs, io,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 const STATE_NAME: &str = "sec-egress-rate-state.json";
@@ -22,6 +24,11 @@ const EXCHANGE_NAME: &str = "company_tickers_exchange.json";
 const FUNDS_NAME: &str = "company_tickers_mf.json";
 const SEC_FILES: &str = "https://www.sec.gov/files/";
 const REQUEST_TIMEOUT: f64 = 25.0;
+/// WTS refreshes the SEC ticker map once a day (`us_sec.py:876-883, 1306`).
+pub(crate) const SEC_SYNC_INTERVAL_SECS: f64 = 86_400.0;
+const ERROR_RETRY_SECS: f64 = 3_600.0;
+const MIN_BACKOFF_SECS: f64 = 60.0;
+const MAX_BACKOFF_SECS: f64 = 86_400.0;
 /// WTS refuses to cache a partial ticker map below this complete row count
 /// (`us_sec.py:45, 886-894, 916-920, 1316-1328`).
 const MIN_EXCHANGE_ROWS: usize = 5_000;
@@ -29,6 +36,7 @@ const MIN_EXCHANGE_ROWS: usize = 5_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SecSyncOutcome {
     DisabledNoUserAgent,
+    FreshSnapshot,
     Updated,
 }
 
@@ -36,9 +44,16 @@ impl SecSyncOutcome {
     pub fn diagnostic(self) -> &'static str {
         match self {
             Self::DisabledNoUserAgent => "sec_cik_sync: disabled_no_user_agent",
+            Self::FreshSnapshot => "sec_cik_sync: fresh_snapshot",
             Self::Updated => "sec_cik_sync: updated",
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct SecSyncRunReport {
+    pub outcome: SecSyncOutcome,
+    pub reconcile: Option<SecReconcileSummary>,
 }
 
 #[derive(Debug)]
@@ -201,10 +216,301 @@ fn coded(value: &Value, prefix: char) -> bool {
     })
 }
 
-/// data_root defaults the shared rate-state location. snapshot_directory is
-/// caller-owned and independent of the shared WTS diagnostics directory.
-pub(crate) async fn sync(data_root: &Path, snapshot_directory: &Path) -> Result<SecSyncOutcome> {
-    sync_from(data_root, snapshot_directory, &Url::parse(SEC_FILES)?).await
+/// §2-1 no-guess row normalization: padded positive CIK, normalized ticker,
+/// mapped SEC exchange (or the universe manifest), and fund series/class
+/// aggregation. Ambiguous fund series stay separate observations so the
+/// identity map flags them instead of picking one.
+pub(crate) fn sec_observations(
+    data_root: &str,
+    snapshot: &SecTickerSnapshot,
+) -> Result<Vec<SecObservation>> {
+    snapshot.validate()?;
+    let universe: HashMap<String, String> = crate::us_candle_store::load_universe(data_root)
+        .into_iter()
+        .filter(|entry| matches!(entry.exchange.as_str(), "NAS" | "NYS" | "AMS"))
+        .map(|entry| (entry.symbol, entry.exchange))
+        .collect();
+    let exchange_for = |symbol: &str, raw: Option<&str>| {
+        mapped_exchange(raw)
+            .map(str::to_owned)
+            .or_else(|| universe.get(symbol).cloned())
+    };
+    // Aggregate the fund file first. A fund row and an exchange row for the
+    // same (cik, symbol) describe one security; emitting a `series_id: None`
+    // row for it would flag the fund against itself (`SameCikSecurityAmbiguous`).
+    let (fields, rows) = listing(
+        &snapshot.funds,
+        &["cik", "seriesId", "classId", "symbol"],
+    )?;
+    let (cik_column, series_column, class_column, symbol_column) = (
+        column(fields, "cik"),
+        column(fields, "seriesId"),
+        column(fields, "classId"),
+        column(fields, "symbol"),
+    );
+    let mut funds: BTreeMap<(String, String), BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
+    for row in rows.iter().filter_map(Value::as_array) {
+        let Some(cik) = numeric_cik(&row[cik_column]) else {
+            continue;
+        };
+        let Some(symbol) = ticker_text(&row[symbol_column])
+            .and_then(|text| crate::us_candle_store::normalize_symbol(&text))
+        else {
+            continue;
+        };
+        let (Some(series), Some(class)) = (
+            row[series_column].as_str(),
+            row[class_column].as_str(),
+        ) else {
+            continue;
+        };
+        if !coded(&row[series_column], 'S') || !coded(&row[class_column], 'C') {
+            continue;
+        }
+        funds
+            .entry((cik, symbol))
+            .or_default()
+            .entry(series.to_owned())
+            .or_default()
+            .insert(class.to_owned());
+    }
+    let fund_keys: BTreeSet<(String, String)> = funds.keys().cloned().collect();
+    let mut observations = Vec::new();
+    let mut seen = BTreeSet::new();
+    let (fields, rows) = listing(&snapshot.exchange, &["cik", "ticker", "exchange"])?;
+    let (cik_column, ticker_column, exchange_column) = (
+        column(fields, "cik"),
+        column(fields, "ticker"),
+        column(fields, "exchange"),
+    );
+    for row in rows.iter().filter_map(Value::as_array) {
+        let Some(cik) = numeric_cik(&row[cik_column]) else {
+            continue;
+        };
+        let Some(ticker) = ticker_text(&row[ticker_column]) else {
+            continue;
+        };
+        let Some(symbol) = crate::us_candle_store::normalize_symbol(&ticker) else {
+            continue;
+        };
+        let fund_key = (cik.clone(), symbol.clone());
+        if let Some(series) = funds.remove(&fund_key) {
+            if let Some(exchange) = exchange_for(&symbol, row[exchange_column].as_str()) {
+                push_fund_observations(&mut observations, &symbol, &exchange, &cik, series);
+            }
+            continue;
+        }
+        // A duplicated exchange row for a fund already emitted above must not
+        // become a second, `series_id: None` view of the same security.
+        if fund_keys.contains(&fund_key) {
+            continue;
+        }
+        let Some(exchange) = exchange_for(&symbol, row[exchange_column].as_str()) else {
+            continue;
+        };
+        if seen.insert((symbol.clone(), exchange.clone(), cik.clone())) {
+            observations.push(SecObservation {
+                symbol,
+                exchange,
+                cik,
+                series_id: None,
+                class_id: None,
+            });
+        }
+    }
+    // Funds without an exchange row still need a manifest exchange; never
+    // guess one.
+    for ((cik, symbol), series) in funds {
+        let Some(exchange) = universe.get(&symbol).cloned() else {
+            continue;
+        };
+        push_fund_observations(&mut observations, &symbol, &exchange, &cik, series);
+    }
+    observations.sort_by(|left, right| {
+        left.symbol
+            .cmp(&right.symbol)
+            .then_with(|| left.exchange.cmp(&right.exchange))
+            .then_with(|| left.cik.cmp(&right.cik))
+            .then_with(|| left.series_id.cmp(&right.series_id))
+            .then_with(|| left.class_id.cmp(&right.class_id))
+    });
+    Ok(observations)
+}
+
+fn push_fund_observations(
+    observations: &mut Vec<SecObservation>,
+    symbol: &str,
+    exchange: &str,
+    cik: &str,
+    series: BTreeMap<String, BTreeSet<String>>,
+) {
+    for (series_id, classes) in series {
+        // §2-3: an unverified class stays `None`; only an exactly-one class is
+        // attached to the issued key.
+        let class_id = if classes.len() == 1 {
+            classes.into_iter().next()
+        } else {
+            None
+        };
+        observations.push(SecObservation {
+            symbol: symbol.to_owned(),
+            exchange: exchange.to_owned(),
+            cik: cik.to_owned(),
+            series_id: Some(series_id),
+            class_id,
+        });
+    }
+}
+
+fn mapped_exchange(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "nasdaq" => Some("NAS"),
+        "nyse" => Some("NYS"),
+        "nyse american" | "amex" | "nyse mkt" => Some("AMS"),
+        _ => None,
+    }
+}
+
+fn numeric_cik(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.trim().to_owned(),
+        _ => return None,
+    };
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let cik: u64 = text.parse().ok()?;
+    (1..=9_999_999_999)
+        .contains(&cik)
+        .then(|| format!("{cik:010}"))
+}
+
+/// Daily SEC ticker sync plus `identity-map.json` reconciliation. A disabled
+/// client (no `SEC_API_USER_AGENT`) returns before any HTTP or disk write.
+pub(crate) async fn sync_and_reconcile(data_root: &Path) -> Result<SecSyncRunReport> {
+    sync_and_reconcile_from(data_root, &Url::parse(SEC_FILES)?).await
+}
+
+/// Loopback-injectable variant of [`sync_and_reconcile`].
+pub(crate) async fn sync_and_reconcile_from(
+    data_root: &Path,
+    files: &Url,
+) -> Result<SecSyncRunReport> {
+    if configured_user_agent()?.is_none() {
+        return Ok(SecSyncRunReport {
+            outcome: SecSyncOutcome::DisabledNoUserAgent,
+            reconcile: None,
+        });
+    }
+    let root = data_root
+        .to_str()
+        .context("SEC sync data root must be UTF-8")?;
+    let directory = coords::identity_dir(root);
+    let (outcome, snapshot) = match fresh_snapshot(&directory) {
+        Some(snapshot) => (SecSyncOutcome::FreshSnapshot, snapshot),
+        None => {
+            let outcome = sync_from(data_root, &directory, files).await?;
+            (outcome, SecTickerSnapshot::load(&directory)?)
+        }
+    };
+    let reconcile = match coords::detect_layout(root)? {
+        // Never initialize `by-id` over unmigrated legacy CSVs; keep the
+        // validated snapshot for the explicit migration command.
+        UsStoreLayout::LegacyV0 => {
+            tracing::warn!(
+                "SEC ticker snapshot stored; legacy US store is not migrated (us_identity_migration_required)"
+            );
+            None
+        }
+        UsStoreLayout::Empty => {
+            coords::initialize_by_id_layout(root, "generation-1")?;
+            Some(reconcile_sec_off_thread(root.to_owned(), snapshot).await?)
+        }
+        // Idempotent even on a fresh snapshot: a migration or an offline
+        // single-symbol registration right before boot must not wait 24h.
+        UsStoreLayout::ByIdV1 { .. } => {
+            Some(reconcile_sec_off_thread(root.to_owned(), snapshot).await?)
+        }
+    };
+    Ok(SecSyncRunReport { outcome, reconcile })
+}
+
+async fn reconcile_sec_off_thread(
+    data_root: String,
+    snapshot: SecTickerSnapshot,
+) -> Result<SecReconcileSummary> {
+    // The identity batch reads/writes the map and ledger on disk; keep it off
+    // the Tokio worker thread for 7k+ symbol reconciles.
+    tokio::task::spawn_blocking(move || {
+        super::reconcile_sec_snapshot(&data_root, &snapshot, Utc::now())
+    })
+    .await
+    .context("SEC identity reconcile worker panicked")?
+}
+
+fn fresh_snapshot(directory: &Path) -> Option<SecTickerSnapshot> {
+    let modified = fs::metadata(directory.join(SNAPSHOT_NAME))
+        .ok()?
+        .modified()
+        .ok()?;
+    let age = SystemTime::now().duration_since(modified).ok()?;
+    if age >= Duration::from_secs_f64(SEC_SYNC_INTERVAL_SECS) {
+        return None;
+    }
+    SecTickerSnapshot::load(directory).ok()
+}
+
+/// Spawn the non-blocking SEC sync loop: one run at boot, then every 24h.
+/// `collectors-paused` does not gate this path (it is identity evidence, not
+/// broker candle collection) and a failure never blocks readiness.
+pub(crate) fn spawn_sec_sync(state: std::sync::Arc<crate::state::EngineState>) {
+    use crate::candle_store::collection_gate as shutdown_gate;
+    tokio::spawn(async move {
+        loop {
+            let delay = match sync_and_reconcile(Path::new(&state.data_root)).await {
+                Ok(report) => {
+                    match &report.reconcile {
+                        Some(summary) => tracing::info!(
+                            outcome = report.outcome.diagnostic(),
+                            added = summary.added,
+                            updated = summary.updated,
+                            conflicted = summary.conflicted,
+                            skipped_conflicted = summary.skipped_conflicted,
+                            demoted_dates = summary.demoted_dates,
+                            revision = summary.revision,
+                            changed = summary.changed,
+                            "US identity SEC reconcile"
+                        ),
+                        None => tracing::info!(
+                            outcome = report.outcome.diagnostic(),
+                            "US identity SEC sync without identity-map reconcile"
+                        ),
+                    }
+                    SEC_SYNC_INTERVAL_SECS
+                }
+                Err(error) => {
+                    let backoff = error
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<SecRateBackoff>());
+                    match backoff {
+                        Some(backoff) => backoff
+                            .retry_after_seconds
+                            .clamp(MIN_BACKOFF_SECS, MAX_BACKOFF_SECS),
+                        None => {
+                            // Never log the user agent or the request header.
+                            tracing::warn!("US identity SEC sync failed: {error:#}");
+                            ERROR_RETRY_SECS
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                _ = shutdown_gate::wait_for_shutdown(&state.data_root) => return,
+                _ = tokio::time::sleep(Duration::from_secs_f64(delay)) => {}
+            }
+        }
+    });
 }
 
 async fn sync_from(

@@ -415,6 +415,7 @@ async fn engine_main() -> i32 {
     // BT-C3-F1: 목록→전체 전환의 재적재 대기는 재기동·잠금 경합 뒤에도 30초 틱이 이어 간다.
     if ledger_writable {
         collection_targets::spawn_reseed_tick(state.clone());
+        us_ticker_identity::sec_sync::spawn_sec_sync(state.clone());
         candle_trash::spawn_maintenance(state.clone());
     }
     let us_checkpoint = us_candle_store::current_progress(&state.data_root);
