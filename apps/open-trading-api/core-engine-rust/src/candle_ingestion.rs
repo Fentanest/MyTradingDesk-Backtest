@@ -1859,9 +1859,12 @@ fn equity_us_store_path(
     if matches!(
         crate::us_ticker_identity::coords::detect_layout(data_root)?,
         crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }
+            | crate::us_ticker_identity::coords::UsStoreLayout::Empty
     ) {
-        // A `by-id` store has no legacy coordinate to fall back to. Refusing
-        // here keeps an unresolvable identity from writing `{symbol}.csv`.
+        // A `by-id` store (and an empty store on its way to `by-id`) has no
+        // legacy coordinate to fall back to. Refusing here keeps an
+        // unresolvable identity from writing `{symbol}.csv`. This path is also
+        // used by read-only audits, so it never initializes the layout.
         return Err(anyhow!(
             "equity_us ingestion key lacks a physical_id under us_by_id_v1"
         ));
@@ -4605,8 +4608,9 @@ where
                         let payload:Value=serde_json::from_str(&proof.raw_response).unwrap_or(Value::Null);
                         let field=if ncnt.is_some() {"g3203OutBlock1"} else {"g3204OutBlock1"};
                         if payload[field].is_array() && payload["rsp_cd"].as_str().is_some_and(crate::ls_rest::chart_response_success) {
-                            crate::provider_bad_rows::ingestion::classify(&state.data_root,&request.request_id,
+                            crate::provider_bad_rows::ingestion::classify_with_key(&state.data_root,&request.request_id,
                                 &crate::provider_bad_rows::ingestion::Coordinate{market:"us",venue:"us",session:"regular",symbol:&request.key.symbol,period:&request.key.timeframe},
+                                request.key.physical_id.as_deref(),
                                 proof,None,|ts|Ok(Some(crate::provider_bad_rows::ingestion::ls_store_start_from_raw_end(ts,ncnt))),clock(),replaying_response)?;
                         }
                     }
@@ -4749,8 +4753,9 @@ where
         }
         crate::candle_provenance::capture(provider_proof.clone());
         let rows = if classify_ls {
-            let page=crate::provider_bad_rows::ingestion::classify(&state.data_root,&request.request_id,
+            let page=crate::provider_bad_rows::ingestion::classify_with_key(&state.data_root,&request.request_id,
                 &crate::provider_bad_rows::ingestion::Coordinate{market:"us",venue:"us",session:"regular",symbol:&request.key.symbol,period:&request.key.timeframe},
+                request.key.physical_id.as_deref(),
                 &mut provider_proof,None,|ts|Ok(Some(crate::provider_bad_rows::ingestion::ls_store_start_from_raw_end(ts,ncnt))),Utc::now(),replaying_response)?;
             anyhow::ensure!(!page.unknown_date,"provider_row_date_unknown: LS request range unverified");
             crate::provider_bad_rows::ingestion::retain_normal(&fetched.rows,&page)
@@ -9107,7 +9112,13 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         for found in [false,true] {
         let (root,service)=service("unit2-ls-refetch");let _owner=crate::series_ledger_store::test_owner(&root);
-        crate::collection_targets::test_admit(&root,&[],&["AAPL"]);let root_str=root.to_str().unwrap();
+        crate::collection_targets::test_admit(&root,&[],&["AAPL"]);
+        // Physical-id-less ingestion is a legacy-coordinate contract; keep the
+        // unmigrated layout explicit (an Empty store now starts `by-id`).
+        let anchor=root.join("candle-store/us/D/SEED.csv");
+        std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+        std::fs::write(&anchor,"1786060800,1,2,0.5,1.5,10\n").unwrap();
+        let root_str=root.to_str().unwrap();
         crate::provider_bad_rows::tests::initialize(root_str);
         let raw=json!({"rsp_cd":"00000","g3204OutBlock1":[{"date":"20260902","open":140,"high":1,"low":130,"close":145,"volume":10}]}).to_string();
         let checked=Utc::now()-chrono::Duration::days(8);
@@ -9208,6 +9219,11 @@ mod tests {
             let _owner = crate::series_ledger_store::test_owner(&root);
             let root_str = root.to_str().unwrap();
             crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+            // Physical-id-less ingestion is a legacy-coordinate contract; keep
+            // the unmigrated layout explicit.
+            let anchor = root.join("candle-store/us/D/SEED.csv");
+            std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+            std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
             br::tests::initialize(root_str);
             let period = format!("{ncnt}m");
             let expected_start = match (ncnt, bad_end) {

@@ -1880,7 +1880,13 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
     fn root(label: &str) -> crate::test_temp::TestTempDir {
-        crate::test_temp::TestTempDir::new(&format!("n7b-{label}"))
+        let dir = crate::test_temp::TestTempDir::new(&format!("n7b-{label}"));
+        // Legacy-coordinate campaign fixtures: keep `LegacyV0` explicit so the
+        // D511 empty-store auto-initialization does not move their paths.
+        let anchor = dir.to_path_buf().join("candle-store/us/D/SEED.csv");
+        std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+        std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
+        dir
     }
     pub(super) fn leg(i: usize) -> UpdateLeg {
         UpdateLeg {

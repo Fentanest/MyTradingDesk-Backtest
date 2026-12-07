@@ -176,6 +176,16 @@ fn proof(period: &str, provider: &str) -> ProviderProof {
 }
 
 async fn seed_official(root: &str) {
+    // Legacy-coordinate display fixture: keep `LegacyV0` explicit so D511's
+    // empty-store auto-initialization does not move the asserted paths.
+    if matches!(
+        crate::us_ticker_identity::coords::detect_layout(root).unwrap(),
+        crate::us_ticker_identity::coords::UsStoreLayout::Empty
+    ) {
+        let anchor = Path::new(root).join("candle-store/us/D/SEED.csv");
+        std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+        std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
+    }
     if !crate::provider_bad_rows::path(root).exists() {
         crate::provider_bad_rows::tests::initialize(root);
     }
