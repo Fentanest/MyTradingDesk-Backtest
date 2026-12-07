@@ -4,6 +4,7 @@ use crate::us_ticker_identity::identity_map::{
     ConflictState, IdentityRecord, ValidityBasis,
 };
 use crate::us_ticker_identity::tests::TempRoot;
+use crate::us_ticker_identity::IdentityMapStore;
 use axum::{routing::get, Json, Router};
 use serde_json::{json, Value};
 
@@ -28,7 +29,24 @@ fn configure_env(user_agent: Option<&str>) {
 
 /// Listing with 5,000 complete rows (the WTS completeness floor). Fillers use
 /// an unmapped exchange, so only explicit extras reach the identity map.
+const DEFAULT_FUNDS: &[(u64, &str, &str, &str)] = &[
+    (36405, "S000002640", "C000007315", "VTSAX"),
+    // Matches the embedded registry seed (cik + series, class verified later).
+    (1064642, "S000006973", "C000019999", "SPTM"),
+];
+
 fn fixture(extra: &[(&str, &str)]) -> (Value, Value) {
+    let rows: Vec<(&str, &str, &str)> = extra
+        .iter()
+        .map(|(ticker, cik)| (*ticker, *cik, "Nasdaq"))
+        .collect();
+    listing_fixture(&rows, DEFAULT_FUNDS)
+}
+
+fn listing_fixture(
+    extra: &[(&str, &str, &str)],
+    funds: &[(u64, &str, &str, &str)],
+) -> (Value, Value) {
     let mut data = Vec::new();
     for index in 0..5_000u32 {
         data.push(json!([
@@ -38,16 +56,20 @@ fn fixture(extra: &[(&str, &str)]) -> (Value, Value) {
             "NYSE Arca"
         ]));
     }
-    for (ticker, cik) in extra {
-        data.push(json!([cik, format!("{ticker} Corp"), ticker, "Nasdaq"]));
+    for (ticker, cik, exchange) in extra {
+        data.push(json!([cik, format!("{ticker} Corp"), ticker, exchange]));
     }
     let exchange = json!({
         "fields": ["cik", "name", "ticker", "exchange"],
         "data": data,
     });
+    let fund_data: Vec<Value> = funds
+        .iter()
+        .map(|(cik, series, class, symbol)| json!([cik, series, class, symbol]))
+        .collect();
     let funds = json!({
         "fields": ["cik", "seriesId", "classId", "symbol"],
-        "data": [[36405, "S000002640", "C000007315", "VTSAX"]],
+        "data": fund_data,
     });
     (exchange, funds)
 }
@@ -73,7 +95,8 @@ async fn serve_files(exchange: Value, funds: Value) -> (Url, tokio::task::JoinHa
     (files, server)
 }
 
-fn write_universe(root: &Path, entries: &[(&str, &str)]) {    let symbols: Vec<crate::us_candle_store::UsSymbol> = entries
+fn write_universe(root: &Path, entries: &[(&str, &str)]) {
+    let symbols: Vec<crate::us_candle_store::UsSymbol> = entries
         .iter()
         .map(|(symbol, exchange)| crate::us_candle_store::UsSymbol {
             symbol: (*symbol).into(),
@@ -206,6 +229,7 @@ async fn sec_sync_populates_empty_store_and_reconciles_equities_and_funds() {
         fund.security_key().as_str(),
         "cik-0000036405__s-S000002640__c-C000007315"
     );
+    assert_eq!(fund.conflict_state, ConflictState::None);
 
     // Same snapshot again: no substantive change and no revision bump.
     let revision = map.revision();
@@ -219,10 +243,15 @@ async fn sec_sync_populates_empty_store_and_reconciles_equities_and_funds() {
     assert!(!again.changed);
     assert_eq!(again.revision, revision);
 
-    // A fresh on-disk snapshot skips the HTTP call and the second reconcile.
+    // A fresh snapshot skips the HTTP call but still runs the idempotent
+    // reconcile: unchanged input means 0 writes and an unchanged revision.
     let rerun = sync_and_reconcile_from(&temp.0, &files).await.unwrap();
     assert_eq!(rerun.outcome, SecSyncOutcome::FreshSnapshot);
-    assert!(rerun.reconcile.is_none());
+    let rerun_summary = rerun
+        .reconcile
+        .expect("fresh snapshot still reconciles idempotently");
+    assert!(!rerun_summary.changed);
+    assert_eq!(rerun_summary.revision, revision);
     assert_eq!(store.load().unwrap().revision(), revision);
 }
 
@@ -259,7 +288,7 @@ async fn sec_sync_marks_conflict_and_demotes_provisional_ledger_dates() {
     coords::initialize_by_id_layout(root, "generation-1").unwrap();
     let store = IdentityMapStore::new(&coords::identity_dir(root));
     let record =
-        IdentityRecord::new("BTTEST", "NAS", Some("0000000001"), None, None, 1).unwrap();
+        IdentityRecord::new("BTTEST", "NYS", Some("0000000001"), None, None, 1).unwrap();
     let key = record.security_key().clone();
     store.register(record).unwrap();
     let revision_before = store.load().unwrap().revision();
@@ -273,7 +302,7 @@ async fn sec_sync_marks_conflict_and_demotes_provisional_ledger_dates() {
     crate::backfill_util::create_parent(&ledger_path).unwrap();
     std::fs::write(&ledger_path, serde_json::to_vec(&ledger).unwrap()).unwrap();
 
-    let (exchange, funds) = fixture(&[("BTTEST", "2")]);
+    let (exchange, funds) = fixture(&[("BTTEST", "2"), ("AAPL", "320193")]);
     let (files, _server) = serve_files(exchange, funds).await;
     let report = sync_and_reconcile_from(&temp.0, &files).await.unwrap();
     let summary = report.reconcile.expect("conflict reconcile ran");
@@ -292,6 +321,18 @@ async fn sec_sync_marks_conflict_and_demotes_provisional_ledger_dates() {
         })
         .expect("new CIK registered separately");
     assert_eq!(new.conflict_state, ConflictState::OverlappingAliasConflict);
+    // The cross-exchange conflict must isolate only this symbol; a normal
+    // symbol in the same batch still registers unflagged.
+    let aapl = map
+        .records()
+        .iter()
+        .find(|record| record.symbol == "AAPL")
+        .expect("normal symbol registered in the same batch");
+    assert_eq!(aapl.conflict_state, ConflictState::None);
+    assert_eq!(
+        aapl.security_key().as_str(),
+        "cik-0000320193__sym-AAPL__g-001"
+    );
 
     let ledger: crate::data_integrity_ledger::SeriesDateLedger =
         serde_json::from_slice(&std::fs::read(&ledger_path).unwrap()).unwrap();
@@ -301,6 +342,93 @@ async fn sec_sync_marks_conflict_and_demotes_provisional_ledger_dates() {
         crate::data_integrity_ledger::SeriesDateState::Retry
     );
     assert_eq!(date.proof_kind, "provisional_invalidated");
+}
+
+#[tokio::test]
+async fn sec_sync_merges_exchange_and_fund_rows_without_self_conflict() {
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    // Empty store: the sync seeds the registry, then reconciles one ETF listed in
+    // both files and one fund already seeded with a series.
+    let rows = [
+        ("VTSAX", "36405", "Nasdaq"),
+        ("SPTM", "1064642", "NYSE American"),
+    ];
+    let (exchange, funds) = listing_fixture(&rows, DEFAULT_FUNDS);
+    let (files, _server) = serve_files(exchange, funds).await;
+    let report = sync_and_reconcile_from(&temp.0, &files).await.unwrap();
+    assert!(report.reconcile.is_some());
+
+    let store = IdentityMapStore::new(&coords::identity_dir(root));
+    let map = store.load().unwrap();
+    let vtsax: Vec<_> = map
+        .records()
+        .iter()
+        .filter(|record| record.symbol == "VTSAX")
+        .collect();
+    assert_eq!(vtsax.len(), 1, "exchange row must not add a second VTSAX");
+    assert_eq!(
+        vtsax[0].security_key().as_str(),
+        "cik-0000036405__s-S000002640__c-C000007315"
+    );
+    assert_eq!(vtsax[0].conflict_state, ConflictState::None);
+
+    // The registry seed (same cik + series) keeps its issued `u-` key and only
+    // gains the verified class; `series_id: None` must never be emitted for it.
+    let seed_key: crate::us_ticker_identity::UsSecurityKey =
+        "cik-0001064642__s-S000006973__u-SPTM__g-001"
+            .parse()
+            .unwrap();
+    let sptm = map.record(&seed_key).expect("registry seed key preserved");
+    assert_eq!(sptm.class_id.as_deref(), Some("C000019999"));
+    assert_eq!(sptm.conflict_state, ConflictState::None);
+    assert_eq!(
+        map.records()
+            .iter()
+            .filter(|record| record.symbol == "SPTM")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn sec_sync_isolates_fund_key_collision_without_aborting_batch() {
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    write_universe(&temp.0, &[("FONE", "NAS"), ("FTWO", "NAS")]);
+    let rows = [("AAPL", "320193", "Nasdaq")];
+    // Two fund symbols point at one (cik, seriesId, classId); the issued key has
+    // no generation suffix, so a generation loop would spin 999 times.
+    let funds = [
+        (5_000_001u64, "S000009001", "C000009001", "FONE"),
+        (5_000_001u64, "S000009001", "C000009001", "FTWO"),
+    ];
+    let (exchange, funds) = listing_fixture(&rows, &funds);
+    let (files, _server) = serve_files(exchange, funds).await;
+    let report = sync_and_reconcile_from(&temp.0, &files)
+        .await
+        .expect("fund key collision must not abort the batch");
+    assert!(report.reconcile.is_some());
+
+    let store = IdentityMapStore::new(&coords::identity_dir(root));
+    let map = store.load().unwrap();
+    let fund_key: crate::us_ticker_identity::UsSecurityKey =
+        "cik-0005000001__s-S000009001__c-C000009001"
+            .parse()
+            .unwrap();
+    let fund = map.record(&fund_key).expect("first fund key retained");
+    assert_eq!(fund.conflict_state, ConflictState::SameCikSecurityAmbiguous);
+    assert!(!map.records().iter().any(|record| record.symbol == "FTWO"));
+    let aapl = map
+        .records()
+        .iter()
+        .find(|record| record.symbol == "AAPL")
+        .expect("normal symbol registered despite the fund collision");
+    assert_eq!(aapl.conflict_state, ConflictState::None);
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@ use crate::us_candle_store::normalize_symbol;
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -278,6 +278,37 @@ pub(crate) struct SecObservation {
 pub(crate) struct SecReconcileOutcome {
     pub summary: SecReconcileSummary,
     pub conflicted_keys: Vec<UsSecurityKey>,
+}
+
+fn ambiguous_conflict_state(
+    map: &IdentityMap,
+    candidates: &[usize],
+    cik: &str,
+) -> ConflictState {
+    if !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|index| map.records[*index].cik.as_deref() == Some(cik))
+    {
+        ConflictState::SameCikSecurityAmbiguous
+    } else {
+        ConflictState::OverlappingAliasConflict
+    }
+}
+
+fn mark_conflicts(
+    map: &mut IdentityMap,
+    indexes: impl IntoIterator<Item = usize>,
+    state: ConflictState,
+    conflicted_keys: &mut Vec<UsSecurityKey>,
+) {
+    for index in indexes {
+        let record = &mut map.records[index];
+        if record.conflict_state == ConflictState::None {
+            record.conflict_state = state;
+            conflicted_keys.push(record.security_key().clone());
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -562,19 +593,39 @@ impl IdentityMapStore {
             ..SecReconcileSummary::default()
         };
         let mut conflicted_keys = Vec::new();
+        // Local indexes keep a 7k+ record map from being rescanned per
+        // observation and make generation-independent key collisions cheap.
+        let mut by_symbol: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, record) in map.records.iter().enumerate() {
+            by_symbol
+                .entry(record.symbol.clone())
+                .or_default()
+                .push(index);
+            for alias in record.aliases() {
+                by_symbol.entry(alias.symbol.clone()).or_default().push(index);
+            }
+        }
+        let mut key_index: HashMap<UsSecurityKey, usize> = map
+            .records
+            .iter()
+            .enumerate()
+            .map(|(index, record)| (record.security_key().clone(), index))
+            .collect();
         for observation in observations {
-            let candidates: Vec<usize> = map
-                .records
-                .iter()
-                .enumerate()
-                .filter(|(_, record)| {
+            let candidates: Vec<usize> = by_symbol
+                .get(&observation.symbol)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|index| {
                     super::coords::record_observable_at(
-                        record,
+                        &map.records[*index],
                         &observation.symbol,
                         observed_date,
                     )
                 })
-                .map(|(index, _)| index)
                 .collect();
             // §3-2: an unresolved conflict keeps its state; never pick a side.
             if candidates
@@ -595,19 +646,22 @@ impl IdentityMapStore {
                     )
                 })
                 .collect();
-            if compatible.len() > 1 {
-                anyhow::bail!(
-                    "US ticker observation is ambiguous: multiple active records for {}",
-                    observation.symbol
+            // A symbol-level ambiguity must isolate only this ticker; aborting
+            // the whole batch would drop every other symbol's evidence.
+            if compatible.len() > 1
+                || (compatible.len() == 1 && candidates.len() > 1)
+            {
+                let state = ambiguous_conflict_state(&map, &candidates, &observation.cik);
+                mark_conflicts(
+                    &mut map,
+                    candidates.iter().copied(),
+                    state,
+                    &mut conflicted_keys,
                 );
+                summary.skipped_conflicted += 1;
+                continue;
             }
             if let Some(&index) = compatible.first() {
-                if candidates.len() > 1 {
-                    anyhow::bail!(
-                        "US ticker observation is ambiguous: active conflicting securities for {}",
-                        observation.symbol
-                    );
-                }
                 let record = &mut map.records[index];
                 // §2-1: only None fields may be backfilled. Key, basis, grade,
                 // lifecycle boundaries, rules, registry status, evidence and
@@ -645,32 +699,29 @@ impl IdentityMapStore {
                 }
                 continue;
             }
-            let all_same_cik = !candidates.is_empty()
-                && candidates.iter().all(|index| {
-                    map.records[*index].cik.as_deref() == Some(observation.cik.as_str())
-                });
-            let conflict_state = if all_same_cik {
-                ConflictState::SameCikSecurityAmbiguous
-            } else {
-                ConflictState::OverlappingAliasConflict
-            };
-            // Records already claiming this (symbol, exchange) overlap the new
-            // unknown start..end window; both sides are marked in one publish.
-            let overlapping: Vec<usize> = map
-                .records
-                .iter()
-                .enumerate()
-                .filter(|(_, record)| {
-                    super::coords::record_claims(
-                        record,
-                        &observation.symbol,
-                        &observation.exchange,
-                    )
-                })
-                .map(|(index, _)| index)
-                .collect();
+            let conflict_state = ambiguous_conflict_state(&map, &candidates, &observation.cik);
+            // Both the active conflicting records (any exchange) and every
+            // record claiming this (symbol, exchange) overlap the new record's
+            // unknown start..end window; mark the union in one publish.
+            let mut targets: BTreeSet<usize> = candidates.iter().copied().collect();
+            targets.extend(
+                by_symbol
+                    .get(&observation.symbol)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|index| {
+                        super::coords::record_claims(
+                            &map.records[*index],
+                            &observation.symbol,
+                            &observation.exchange,
+                        )
+                    }),
+            );
             let mut generation = 1u16;
-            loop {
+            'issue: loop {
                 let mut record = IdentityRecord::new(
                     &observation.symbol,
                     &observation.exchange,
@@ -682,35 +733,71 @@ impl IdentityMapStore {
                 record.first_observed_at = Some(observed_at);
                 record.last_observed_at = Some(observed_at);
                 let key = record.security_key().clone();
-                if map.record(&key).is_some() {
-                    generation = generation
-                        .checked_add(1)
-                        .filter(|next| *next <= 999)
-                        .context("US security key generation exhausted")?;
+                if let Some(&index) = key_index.get(&key) {
+                    // A fund key (`cik-...__s-...__c-...`) has no generation
+                    // suffix, so incrementing never frees it.
+                    let next_generation = generation.checked_add(1).filter(|next| *next <= 999);
+                    let generation_changes_key = match next_generation {
+                        Some(next) => {
+                            UsSecurityKey::issue(
+                                &observation.symbol,
+                                &observation.exchange,
+                                Some(&observation.cik),
+                                observation.series_id.as_deref(),
+                                observation.class_id.as_deref(),
+                                next,
+                            )? != key
+                        }
+                        None => false,
+                    };
+                    if !generation_changes_key {
+                        mark_conflicts(
+                            &mut map,
+                            std::iter::once(index),
+                            ConflictState::SameCikSecurityAmbiguous,
+                            &mut conflicted_keys,
+                        );
+                        summary.skipped_conflicted += 1;
+                        break 'issue;
+                    }
+                    generation =
+                        next_generation.context("US security key generation exhausted")?;
                     continue;
                 }
                 summary.added += 1;
-                if overlapping.is_empty() {
+                if targets.is_empty() {
+                    let index = map.records.len();
+                    by_symbol
+                        .entry(observation.symbol.clone())
+                        .or_default()
+                        .push(index);
+                    key_index.insert(key, index);
                     map.records.push(record);
                 } else {
                     record.conflict_state = conflict_state;
-                    conflicted_keys.push(key);
-                    for index in &overlapping {
-                        let other = &mut map.records[*index];
-                        if other.conflict_state == ConflictState::None {
-                            other.conflict_state = conflict_state;
-                            conflicted_keys.push(other.security_key().clone());
-                        }
-                    }
+                    conflicted_keys.push(key.clone());
+                    mark_conflicts(
+                        &mut map,
+                        targets.iter().copied(),
+                        conflict_state,
+                        &mut conflicted_keys,
+                    );
+                    let index = map.records.len();
+                    by_symbol
+                        .entry(observation.symbol.clone())
+                        .or_default()
+                        .push(index);
+                    key_index.insert(key, index);
                     map.records.push(record);
                 }
-                break;
+                break 'issue;
             }
         }
         conflicted_keys.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         conflicted_keys.dedup();
         summary.conflicted = conflicted_keys.len();
-        summary.changed = summary.added + summary.updated > 0;
+        summary.changed =
+            summary.added + summary.updated > 0 || !conflicted_keys.is_empty();
         if summary.changed {
             map.revision = map
                 .revision

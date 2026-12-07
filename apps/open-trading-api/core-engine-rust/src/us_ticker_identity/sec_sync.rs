@@ -2,7 +2,7 @@
 //! One replacement publishes both validated listings as a single snapshot.
 
 use super::coords::{self, UsStoreLayout};
-use super::identity_map::{IdentityMapStore, SecObservation, SecReconcileSummary};
+use super::identity_map::{SecObservation, SecReconcileSummary};
 use super::storage;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
@@ -235,38 +235,9 @@ pub(crate) fn sec_observations(
             .map(str::to_owned)
             .or_else(|| universe.get(symbol).cloned())
     };
-    let mut observations = Vec::new();
-    let (fields, rows) = listing(&snapshot.exchange, &["cik", "ticker", "exchange"])?;
-    let (cik_column, ticker_column, exchange_column) = (
-        column(fields, "cik"),
-        column(fields, "ticker"),
-        column(fields, "exchange"),
-    );
-    let mut seen = BTreeSet::new();
-    for row in rows.iter().filter_map(Value::as_array) {
-        let Some(cik) = numeric_cik(&row[cik_column]) else {
-            continue;
-        };
-        let Some(ticker) = ticker_text(&row[ticker_column]) else {
-            continue;
-        };
-        let Some(symbol) = crate::us_candle_store::normalize_symbol(&ticker) else {
-            continue;
-        };
-        let Some(exchange) = exchange_for(&symbol, row[exchange_column].as_str()) else {
-            continue;
-        };
-        if seen.insert((symbol.clone(), exchange.clone(), cik.clone())) {
-            observations.push(SecObservation {
-                symbol,
-                exchange,
-                cik,
-                series_id: None,
-                class_id: None,
-            });
-        }
-    }
-
+    // Aggregate the fund file first. A fund row and an exchange row for the
+    // same (cik, symbol) describe one security; emitting a `series_id: None`
+    // row for it would flag the fund against itself (`SameCikSecurityAmbiguous`).
     let (fields, rows) = listing(
         &snapshot.funds,
         &["cik", "seriesId", "classId", "symbol"],
@@ -282,16 +253,11 @@ pub(crate) fn sec_observations(
         let Some(cik) = numeric_cik(&row[cik_column]) else {
             continue;
         };
-        let Some(symbol) =
-            ticker_text(&row[symbol_column]).and_then(|text| crate::us_candle_store::normalize_symbol(&text))
+        let Some(symbol) = ticker_text(&row[symbol_column])
+            .and_then(|text| crate::us_candle_store::normalize_symbol(&text))
         else {
             continue;
         };
-        // The fund file carries no exchange; without a manifest exchange the
-        // row stays unregistered (never guessed).
-        if !universe.contains_key(&symbol) {
-            continue;
-        }
         let (Some(series), Some(class)) = (
             row[series_column].as_str(),
             row[class_column].as_str(),
@@ -308,26 +274,57 @@ pub(crate) fn sec_observations(
             .or_default()
             .insert(class.to_owned());
     }
+    let fund_keys: BTreeSet<(String, String)> = funds.keys().cloned().collect();
+    let mut observations = Vec::new();
+    let mut seen = BTreeSet::new();
+    let (fields, rows) = listing(&snapshot.exchange, &["cik", "ticker", "exchange"])?;
+    let (cik_column, ticker_column, exchange_column) = (
+        column(fields, "cik"),
+        column(fields, "ticker"),
+        column(fields, "exchange"),
+    );
+    for row in rows.iter().filter_map(Value::as_array) {
+        let Some(cik) = numeric_cik(&row[cik_column]) else {
+            continue;
+        };
+        let Some(ticker) = ticker_text(&row[ticker_column]) else {
+            continue;
+        };
+        let Some(symbol) = crate::us_candle_store::normalize_symbol(&ticker) else {
+            continue;
+        };
+        let fund_key = (cik.clone(), symbol.clone());
+        if let Some(series) = funds.remove(&fund_key) {
+            if let Some(exchange) = exchange_for(&symbol, row[exchange_column].as_str()) {
+                push_fund_observations(&mut observations, &symbol, &exchange, &cik, series);
+            }
+            continue;
+        }
+        // A duplicated exchange row for a fund already emitted above must not
+        // become a second, `series_id: None` view of the same security.
+        if fund_keys.contains(&fund_key) {
+            continue;
+        }
+        let Some(exchange) = exchange_for(&symbol, row[exchange_column].as_str()) else {
+            continue;
+        };
+        if seen.insert((symbol.clone(), exchange.clone(), cik.clone())) {
+            observations.push(SecObservation {
+                symbol,
+                exchange,
+                cik,
+                series_id: None,
+                class_id: None,
+            });
+        }
+    }
+    // Funds without an exchange row still need a manifest exchange; never
+    // guess one.
     for ((cik, symbol), series) in funds {
         let Some(exchange) = universe.get(&symbol).cloned() else {
             continue;
         };
-        for (series_id, classes) in series {
-            // §2-3: an unverified class stays `None`; only an exactly-one
-            // class is attached to the issued key.
-            let class_id = if classes.len() == 1 {
-                classes.into_iter().next()
-            } else {
-                None
-            };
-            observations.push(SecObservation {
-                symbol: symbol.clone(),
-                exchange: exchange.clone(),
-                cik: cik.clone(),
-                series_id: Some(series_id),
-                class_id,
-            });
-        }
+        push_fund_observations(&mut observations, &symbol, &exchange, &cik, series);
     }
     observations.sort_by(|left, right| {
         left.symbol
@@ -338,6 +335,31 @@ pub(crate) fn sec_observations(
             .then_with(|| left.class_id.cmp(&right.class_id))
     });
     Ok(observations)
+}
+
+fn push_fund_observations(
+    observations: &mut Vec<SecObservation>,
+    symbol: &str,
+    exchange: &str,
+    cik: &str,
+    series: BTreeMap<String, BTreeSet<String>>,
+) {
+    for (series_id, classes) in series {
+        // §2-3: an unverified class stays `None`; only an exactly-one class is
+        // attached to the issued key.
+        let class_id = if classes.len() == 1 {
+            classes.into_iter().next()
+        } else {
+            None
+        };
+        observations.push(SecObservation {
+            symbol: symbol.to_owned(),
+            exchange: exchange.to_owned(),
+            cik: cik.to_owned(),
+            series_id: Some(series_id),
+            class_id,
+        });
+    }
 }
 
 fn mapped_exchange(raw: Option<&str>) -> Option<&'static str> {
@@ -403,20 +425,28 @@ pub(crate) async fn sync_and_reconcile_from(
         }
         UsStoreLayout::Empty => {
             coords::initialize_by_id_layout(root, "generation-1")?;
-            Some(super::reconcile_sec_snapshot(root, &snapshot, Utc::now())?)
+            Some(reconcile_sec_off_thread(root.to_owned(), snapshot).await?)
         }
+        // Idempotent even on a fresh snapshot: a migration or an offline
+        // single-symbol registration right before boot must not wait 24h.
         UsStoreLayout::ByIdV1 { .. } => {
-            // A fresh snapshot still fills a seed-only map; an already
-            // reconciled map needs no second pass until the next 24h refresh.
-            let seed_only = IdentityMapStore::new(&directory).load()?.revision() == 1;
-            if outcome == SecSyncOutcome::FreshSnapshot && !seed_only {
-                None
-            } else {
-                Some(super::reconcile_sec_snapshot(root, &snapshot, Utc::now())?)
-            }
+            Some(reconcile_sec_off_thread(root.to_owned(), snapshot).await?)
         }
     };
     Ok(SecSyncRunReport { outcome, reconcile })
+}
+
+async fn reconcile_sec_off_thread(
+    data_root: String,
+    snapshot: SecTickerSnapshot,
+) -> Result<SecReconcileSummary> {
+    // The identity batch reads/writes the map and ledger on disk; keep it off
+    // the Tokio worker thread for 7k+ symbol reconciles.
+    tokio::task::spawn_blocking(move || {
+        super::reconcile_sec_snapshot(&data_root, &snapshot, Utc::now())
+    })
+    .await
+    .context("SEC identity reconcile worker panicked")?
 }
 
 fn fresh_snapshot(directory: &Path) -> Option<SecTickerSnapshot> {
