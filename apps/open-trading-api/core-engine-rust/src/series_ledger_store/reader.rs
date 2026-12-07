@@ -7,7 +7,7 @@ use super::{
     owner::{SharedLease, StoreHandle, Ticket},
     paths, ErrorKind, Result, StoreError,
 };
-use crate::data_integrity_ledger::{EligibilityEvidence, SeriesDateLedger};
+use crate::data_integrity_ledger::{EligibilityEvidence, SeriesDateLedger, SeriesLedgerSeries};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -301,6 +301,94 @@ impl<R: Read> Read for LegacyTokenRead<R> {
             }
         }
         Ok(n)
+    }
+}
+// #48 C2: retain only the requested series from the old JSON in one streaming
+// pass. A whole series is decoded through StrictValueSeed, so a store_ref after
+// the dates array cannot bypass the single-series byte cap.
+struct LegacySubsetSeed<'a> {
+    targets: &'a BTreeSet<String>,
+    max_coordinate_bytes: usize,
+    out: &'a mut BTreeMap<String, SeriesLedgerSeries>,
+}
+impl<'de> DeserializeSeed<'de> for LegacySubsetSeed<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        d: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+impl<'de> Visitor<'de> for LegacySubsetSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("old series-date ledger object")
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> std::result::Result<Self::Value, M::Error> {
+        let mut series = None;
+        while let Some(key) = m.next_key::<String>()? {
+            if key == "series" {
+                if series.is_some() {
+                    return Err(serde::de::Error::duplicate_field("series"));
+                }
+                series = Some(m.next_value_seed(LegacySubsetEntriesSeed {
+                    targets: self.targets,
+                    max_coordinate_bytes: self.max_coordinate_bytes,
+                    out: self.out,
+                })?);
+            } else {
+                m.next_value::<IgnoredAny>()?;
+            }
+        }
+        series.ok_or_else(|| serde::de::Error::missing_field("series"))
+    }
+}
+struct LegacySubsetEntriesSeed<'a> {
+    targets: &'a BTreeSet<String>,
+    max_coordinate_bytes: usize,
+    out: &'a mut BTreeMap<String, SeriesLedgerSeries>,
+}
+impl<'de> DeserializeSeed<'de> for LegacySubsetEntriesSeed<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        d: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+impl<'de> Visitor<'de> for LegacySubsetEntriesSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("old series-date ledger series array")
+    }
+    fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> std::result::Result<Self::Value, S::Error> {
+        while let Some(value) = s.next_element_seed(StrictValueSeed {
+            limit: self.max_coordinate_bytes,
+        })? {
+            let Some(store_ref) = value
+                .get("store_ref")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+            else {
+                return Err(serde::de::Error::custom("missing store_ref"));
+            };
+            if !self.targets.contains(&store_ref) {
+                continue;
+            }
+            let encoded = serde_json::to_vec(&value)
+                .map_err(|e| serde::de::Error::custom(e.to_string()))?;
+            if encoded.len() > self.max_coordinate_bytes {
+                return Err(serde::de::Error::custom(
+                    "capacity: old series coordinate bytes",
+                ));
+            }
+            let series: SeriesLedgerSeries = serde_json::from_value(value)
+                .map_err(|e| serde::de::Error::custom(e.to_string()))?;
+            self.out.insert(store_ref, series);
+        }
+        Ok(())
     }
 }
 impl Listing {
@@ -827,6 +915,70 @@ impl ReadView {
             receipt_binding: receipt,
             _memory: h.transient.reserve(n)?,
         })
+    }
+    /// #48 C2: batch single-pass subset of the old ledger for startup cleanup.
+    /// `NoStore` has no old ledger; `New` must not read it here.
+    pub(crate) fn legacy_series_subset(
+        &self,
+        targets: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, SeriesLedgerSeries>> {
+        if targets.is_empty() || self.selection != StoreSelection::Legacy {
+            return Ok(BTreeMap::new());
+        }
+        let h = &self.lease.handle;
+        let _parse = h
+            .parse
+            .try_lock()
+            .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+        let file = h.root.regular(paths::LEGACY, h.uid, false)?;
+        if file
+            .metadata()
+            .map_err(|e| StoreError::storage("old ledger stat", e))?
+            .len()
+            > h.caps.max_input_bytes as u64
+        {
+            return Err(StoreError::new(
+                ErrorKind::CapacityExceeded,
+                "old ledger input cap",
+            ));
+        }
+        let scalar_limit = h.caps.max_coordinate_bytes;
+        let _scratch = h.transient.reserve(h.transient.remaining())?;
+        let io_error = Rc::new(RefCell::new(None));
+        let input = LegacyTokenRead {
+            inner: file.take(h.caps.max_input_bytes as u64 + 1),
+            quoted: false,
+            escaped: false,
+            token: 0,
+            limit: scalar_limit,
+            io_error: io_error.clone(),
+        };
+        let mut out = BTreeMap::new();
+        let mut d = serde_json::Deserializer::from_reader(BufReader::new(input));
+        LegacySubsetSeed {
+            targets,
+            max_coordinate_bytes: h.caps.max_coordinate_bytes,
+            out: &mut out,
+        }
+        .deserialize(&mut d)
+        .and_then(|()| {
+            d.end()?;
+            Ok(())
+        })
+        .map_err(|e| {
+            let message = e.to_string();
+            if message.starts_with("capacity:")
+                || message.contains("CapacityExceeded")
+                || message.contains("memory cap")
+            {
+                StoreError::new(ErrorKind::CapacityExceeded, message)
+            } else if let Some(error) = io_error.borrow_mut().take() {
+                StoreError::storage("old ledger read", error)
+            } else {
+                format::invalid(message)
+            }
+        })?;
+        Ok(out)
     }
     #[allow(dead_code)] // Explicit reader/tool or pin-audit API, tested without startup full scans.
     pub fn legacy_full(&self) -> Result<SeriesDateLedger> {
