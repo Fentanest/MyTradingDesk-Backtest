@@ -17,14 +17,13 @@ pub(crate) mod by_id_migration;
 #[allow(dead_code)]
 pub(crate) mod identity_map;
 pub(crate) mod migration;
-#[allow(dead_code)]
 pub(crate) mod sec_sync;
 #[allow(dead_code)]
 pub(crate) mod security_key;
 mod storage;
 
 pub(crate) use coords::ParsedUsCoordinate;
-pub(crate) use identity_map::IdentityMapStore;
+pub(crate) use identity_map::{IdentityMapStore, SecReconcileSummary};
 pub(crate) use security_key::UsSecurityKey;
 
 pub(crate) const SOURCE: &str = include_str!("us_ticker_identity/registry.json");
@@ -328,6 +327,29 @@ pub(crate) fn summary() -> serde_json::Value {
     serde_json::json!({"registry_revision":registry().revision,
         "identity_unverified":registry().entries.iter()
             .filter(|e| e.status == Status::IdentityUnverified).map(|e| &e.symbol).collect::<Vec<_>>()})
+}
+
+/// §2-1/§3-2 SEC snapshot reconciliation. Only the writable `by-id` layout is
+/// touched: an unmigrated legacy store returns zero changes instead of
+/// auto-initializing a second layout. All record edits (adds, metadata
+/// backfill, conflict marks) are committed as one atomic `identity-map.json`
+/// replacement; a pure observation-timestamp refresh never bumps `revision`.
+pub(crate) fn reconcile_sec_snapshot(
+    data_root: &str,
+    snapshot: &sec_sync::SecTickerSnapshot,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) -> Result<SecReconcileSummary> {
+    if !matches!(coords::detect_layout(data_root)?, coords::UsStoreLayout::ByIdV1 { .. }) {
+        return Ok(SecReconcileSummary::default());
+    }
+    let observations = sec_sync::sec_observations(data_root, snapshot)?;
+    let outcome = IdentityMapStore::new(&coords::identity_dir(data_root))
+        .reconcile_sec(&observations, observed_at)?;
+    let mut summary = outcome.summary;
+    for key in &outcome.conflicted_keys {
+        summary.demoted_dates += coords::demote_conflicted_key(data_root, key)?;
+    }
+    Ok(summary)
 }
 
 #[cfg(test)]
