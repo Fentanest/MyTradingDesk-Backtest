@@ -717,17 +717,7 @@ pub async fn merge_write<'a>(
     symbol: &str,
     new: impl Into<crate::candle_wal::write_admission::WriteInput<'a, Candle>>,
 ) -> Result<usize> {
-    merge_write_impl(
-        data_root,
-        period,
-        symbol,
-        None,
-        None,
-        new,
-        "ls:g3203,g3204",
-        false,
-    )
-    .await
+    merge_write_source(data_root, period, symbol, new, "ls:g3203,g3204", false).await
 }
 
 /// Manifest exchange token (`NAS`/`NYS`/`AMS`) for identity resolution. The

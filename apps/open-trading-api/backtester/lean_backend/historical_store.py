@@ -417,7 +417,9 @@ class HistoricalCandleStore:
             )
         security_key = None if resolved is None else resolved.security_key.as_str()
         if index:
-            path = self.root / "index" / market / timeframe / f"{symbol}.csv"
+            path = self.root
+            path = path / "index"
+            path = path / market / timeframe / f"{symbol}.csv"
         else:
             path = self._physical_path(market, timeframe, symbol, security_key)
         metadata = _source_metadata(path)
