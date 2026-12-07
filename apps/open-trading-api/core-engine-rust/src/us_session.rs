@@ -63,7 +63,7 @@
 
 use anyhow::{bail, Context, Result};
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Weekday};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike, Weekday};
 
 /// 판정에 쓰는 유일한 타임존. 계약본 `timezone` 과 같아야 한다.
 pub const ZONE_NAME: &str = "America/New_York";
@@ -506,6 +506,297 @@ pub fn shift_yyyymmdd(date: &str, days: i64) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 브로커 주문창 — 시장 세션과 **다른 축**
+//
+// 시장 세션(`at`)은 시장 사실이고, 브로커 주문창은 브로커 정책이다. 키움은
+// 2026-12-07 시행 미국주식 23시간 30분 거래에서도 ET 20:00~20:30 정산 공백이
+// 있고(공지 seqid=70), 원장 `ord_dt`/`bus_dt` 는 ET 20:30 에 다음 날로 넘어간다
+// (seqid=71). 표의 정본은 계약본 `broker_order_windows` 이며, 미등록 브로커는
+// fail-closed 다. 정본 파일은 us-broker-order-window-contract.json 이다.
+//
+// 실제 소비자는 WTS 게이트웨이(watch_bot·order_execution_window)다 — BT 백테스트
+// 바이너리에는 아직 직접 소비자가 없어 dead_code 경고가 나므로 진입점에
+// allow(dead_code) 를 붙인다. 계약 테스트는 test 빌드에서 전 필드를 쓴다.
+// ---------------------------------------------------------------------------
+
+/// 원장 주문일자(ord_dt) 롤오버 규칙.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum OrderDateRolloverMode {
+    /// ET 벽시계 분이 `rollover_et_min` 이상이면 익일.
+    EtMinute,
+    /// 롤오버 없이 ET 날짜 그대로.
+    EtDate,
+}
+
+/// 주문일자 롤오버 한 줄.
+#[derive(Debug, Clone, Copy)]
+pub struct OrderDateRollover {
+    pub mode: OrderDateRolloverMode,
+    pub rollover_et_min: Option<i32>,
+}
+
+/// 브로커별 주문창 정책(계약본과 같은 필드 집합).
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub struct BrokerOrderPolicy {
+    pub source: &'static str,
+    pub daytime_enabled: bool,
+    pub daytime_start_et_min: Option<i32>,
+    pub daytime_start_kst_min: Option<i32>,
+    pub daytime_end_et_min: Option<i32>,
+    pub premarket_enabled: bool,
+    pub regular_enabled: bool,
+    pub after_enabled: bool,
+    pub after_end_et_min: Option<i32>,
+    pub after_end_kst_min: Option<i32>,
+    pub order_date_rollover: OrderDateRollover,
+}
+
+/// 계약본 `broker_order_windows` 의 Rust 사본. 테스트가 같은 JSON 을 읽어
+/// 1:1 동치를 강제한다.
+pub const BROKER_ORDER_WINDOWS: [(&str, BrokerOrderPolicy); 4] = [
+    (
+        "kiwoom",
+        BrokerOrderPolicy {
+            source: "kiwoom notice seqid=70 (2026-12-03, effective 2026-12-07) & seqid=71 (2026-12-04)",
+            daytime_enabled: true,
+            daytime_start_et_min: Some(1230),
+            daytime_start_kst_min: None,
+            daytime_end_et_min: Some(240),
+            premarket_enabled: true,
+            regular_enabled: true,
+            after_enabled: true,
+            after_end_et_min: Some(1200),
+            after_end_kst_min: None,
+            order_date_rollover: OrderDateRollover {
+                mode: OrderDateRolloverMode::EtMinute,
+                rollover_et_min: Some(1230),
+            },
+        },
+    ),
+    (
+        "kis",
+        BrokerOrderPolicy {
+            source: "kis notice 6caae658-bf12-462b-955a-e44d7770ccab (2026-12-02) & kis-us-reservation-contract.json",
+            daytime_enabled: true,
+            daytime_start_et_min: Some(1200),
+            daytime_start_kst_min: Some(600),
+            daytime_end_et_min: Some(240),
+            premarket_enabled: true,
+            regular_enabled: true,
+            after_enabled: true,
+            after_end_et_min: Some(1200),
+            after_end_kst_min: None,
+            order_date_rollover: OrderDateRollover {
+                mode: OrderDateRolloverMode::EtDate,
+                rollover_et_min: None,
+            },
+        },
+    ),
+    (
+        "toss",
+        BrokerOrderPolicy {
+            source: "toss openapi 1.2.32 OrderCreateRequest.timeInForce.DAY",
+            daytime_enabled: true,
+            daytime_start_et_min: Some(1200),
+            daytime_start_kst_min: None,
+            daytime_end_et_min: Some(240),
+            premarket_enabled: true,
+            regular_enabled: true,
+            after_enabled: true,
+            after_end_et_min: Some(1200),
+            after_end_kst_min: None,
+            order_date_rollover: OrderDateRollover {
+                mode: OrderDateRolloverMode::EtDate,
+                rollover_et_min: None,
+            },
+        },
+    ),
+    (
+        "ls",
+        BrokerOrderPolicy {
+            source: "ls COSAT00301 official spec (daytime unsupported)",
+            daytime_enabled: false,
+            daytime_start_et_min: None,
+            daytime_start_kst_min: None,
+            daytime_end_et_min: None,
+            premarket_enabled: true,
+            regular_enabled: true,
+            after_enabled: true,
+            after_end_et_min: Some(1200),
+            after_end_kst_min: None,
+            order_date_rollover: OrderDateRollover {
+                mode: OrderDateRolloverMode::EtDate,
+                rollover_et_min: None,
+            },
+        },
+    ),
+];
+
+/// 브로커 정책 조회. 미등록이면 `None` — 호출부는 fail-closed 로 다룬다.
+#[allow(dead_code)]
+pub fn broker_order_policy(provider: &str) -> Option<&'static BrokerOrderPolicy> {
+    let provider = provider.trim();
+    BROKER_ORDER_WINDOWS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(provider))
+        .map(|(_, policy)| policy)
+}
+
+/// 한 순간의 브로커 주문창 판정.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerOrderWindow {
+    pub open: bool,
+    pub daytime: bool,
+    pub general: bool,
+    pub phase: &'static str,
+    /// `YYYY-MM-DD` — 원장 ord_dt/bus_dt 대사용.
+    pub order_date: String,
+}
+
+fn et_minute_of_day(utc_ts: i64) -> i32 {
+    let local = local_naive_from_epoch(utc_ts);
+    local.time().hour() as i32 * 60 + local.time().minute() as i32
+}
+
+/// 거래일의 브로커 주간거래 시작(절대 epoch). ET 시작과 KST 시작 중 늦은 쪽이다.
+/// 미등록/비활성 브로커면 `None` — 후보 창에 넣지 않는다.
+#[allow(dead_code)]
+pub fn broker_daytime_start_utc(provider: &str, trading_date: NaiveDate) -> Option<i64> {
+    let policy = broker_order_policy(provider)?;
+    if !policy.daytime_enabled {
+        return None;
+    }
+    let start_min = policy.daytime_start_et_min?;
+    let prev = trading_date - Duration::days(1);
+    let mut start = prev
+        .and_hms_opt((start_min / 60) as u32, (start_min % 60) as u32, 0)
+        .map(local_naive_to_epoch)?;
+    if let Some(kst_min) = policy.daytime_start_kst_min {
+        // 한국 표준시는 UTC+9 고정(서머타임 없음).
+        let kst_start = trading_date
+            .and_hms_opt((kst_min / 60) as u32, (kst_min % 60) as u32, 0)?
+            .and_utc()
+            .timestamp()
+            - 9 * 3600;
+        start = start.max(kst_start);
+    }
+    Some(start)
+}
+
+fn broker_daytime_end_utc(policy: &BrokerOrderPolicy, trading_date: NaiveDate) -> Option<i64> {
+    let end_min = policy.daytime_end_et_min?;
+    trading_date
+        .and_hms_opt((end_min / 60) as u32, (end_min % 60) as u32, 0)
+        .map(local_naive_to_epoch)
+}
+
+fn broker_order_date(provider: &str, utc_ts: i64) -> Option<String> {
+    let policy = broker_order_policy(provider)?;
+    let local = local_naive_from_epoch(utc_ts);
+    let rollover = local.date()
+        + if policy.order_date_rollover.mode == OrderDateRolloverMode::EtMinute
+            && policy
+                .order_date_rollover
+                .rollover_et_min
+                .is_some_and(|rollover| et_minute_of_day(utc_ts) >= rollover)
+        {
+            Duration::days(1)
+        } else {
+            Duration::days(0)
+        };
+    Some(rollover.format("%Y-%m-%d").to_string())
+}
+
+/// 원장 주문일자(`YYYYMMDD`). 미등록 브로커면 `None`.
+#[allow(dead_code)]
+pub fn broker_order_date_yyyymmdd(provider: &str, utc_ts: i64) -> Option<String> {
+    broker_order_date(provider, utc_ts).map(|date| date.replace('-', ""))
+}
+
+/// `(provider, 현재 순간)` 의 브로커 주문창 판정. 시장 세션이 닫혔거나 브로커가
+/// 그 세션 주문을 받지 않으면 `open=false` 다.
+#[allow(dead_code)]
+pub fn broker_order_window_at(provider: &str, utc_ts: i64) -> BrokerOrderWindow {
+    let session = at(utc_ts);
+    let mut window = BrokerOrderWindow {
+        open: false,
+        daytime: false,
+        general: false,
+        phase: CLOSED,
+        order_date: broker_order_date(provider, utc_ts).unwrap_or_else(|| session.et_date.clone()),
+    };
+    let Some(policy) = broker_order_policy(provider) else {
+        return window;
+    };
+    if !session.open {
+        return window;
+    }
+    match session.code {
+        DAYTIME => {
+            if !policy.daytime_enabled {
+                return window;
+            }
+            let Ok(trading_date) =
+                NaiveDate::parse_from_str(&session.trading_date, "%Y-%m-%d")
+            else {
+                return window;
+            };
+            let (Some(start), Some(end)) = (
+                broker_daytime_start_utc(provider, trading_date),
+                broker_daytime_end_utc(policy, trading_date),
+            ) else {
+                return window;
+            };
+            if utc_ts >= start && utc_ts < end {
+                window.open = true;
+                window.daytime = true;
+                window.phase = DAYTIME;
+            }
+        }
+        PREMARKET => {
+            if !policy.premarket_enabled {
+                return window;
+            }
+            window.open = true;
+            window.general = true;
+            window.phase = PREMARKET;
+        }
+        REGULAR => {
+            if !policy.regular_enabled {
+                return window;
+            }
+            window.open = true;
+            window.general = true;
+            window.phase = REGULAR;
+        }
+        AFTER => {
+            if !policy.after_enabled {
+                return window;
+            }
+            if policy
+                .after_end_et_min
+                .is_some_and(|end| et_minute_of_day(utc_ts) >= end)
+            {
+                return window;
+            }
+            if let Some(end) = policy.after_end_kst_min {
+                let kst_minute = ((utc_ts + 9 * 3600).rem_euclid(86_400) / 60) as i32;
+                if kst_minute >= end {
+                    return window;
+                }
+            }
+            window.open = true;
+            window.general = true;
+            window.phase = AFTER;
+        }
+        _ => {}
+    }
+    window
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,6 +809,10 @@ mod tests {
     const CONTRACT_PATH: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../contracts/us-session-contract.json"
+    );
+    const BROKER_CONTRACT_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../contracts/us-broker-order-window-contract.json"
     );
 
     #[derive(Deserialize)]
@@ -545,11 +840,60 @@ mod tests {
         cases: Vec<ContractCase>,
     }
 
+    #[derive(Deserialize)]
+    struct BrokerContract {
+        version: i32,
+        timezone: String,
+        extends: String,
+        broker_order_windows: std::collections::BTreeMap<String, ContractBrokerPolicy>,
+        broker_order_cases: Vec<ContractBrokerCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct ContractRollover {
+        mode: String,
+        rollover_et_min: Option<i32>,
+    }
+
+    #[derive(Deserialize)]
+    struct ContractBrokerPolicy {
+        source: String,
+        daytime_enabled: bool,
+        daytime_start_et_min: Option<i32>,
+        daytime_start_kst_min: Option<i32>,
+        daytime_end_et_min: Option<i32>,
+        premarket_enabled: bool,
+        regular_enabled: bool,
+        after_enabled: bool,
+        after_end_et_min: Option<i32>,
+        after_end_kst_min: Option<i32>,
+        order_date_rollover: ContractRollover,
+    }
+
+    #[derive(Deserialize)]
+    struct ContractBrokerCase {
+        why: String,
+        provider: String,
+        instant: String,
+        open: bool,
+        phase: String,
+        order_date: String,
+    }
+
     fn load_contract() -> Contract {
         let raw = std::fs::read_to_string(CONTRACT_PATH).unwrap_or_else(|e| {
             panic!("계약본을 읽지 못했다({CONTRACT_PATH}): {e} — 구현이 조용히 갈라진다")
         });
         serde_json::from_str(&raw).expect("계약본 JSON 파싱 실패")
+    }
+
+    fn load_broker_contract() -> BrokerContract {
+        let raw = std::fs::read_to_string(BROKER_CONTRACT_PATH).unwrap_or_else(|e| {
+            panic!(
+                "브로커 주문창 계약본을 읽지 못했다({BROKER_CONTRACT_PATH}): {e} — 구현이 조용히 갈라진다"
+            )
+        });
+        serde_json::from_str(&raw).expect("브로커 주문창 계약본 JSON 파싱 실패")
     }
 
     /// 시간표가 계약본과 같은가. 상수 하나만 옮겨도 여기서 잡힌다.
@@ -612,6 +956,64 @@ mod tests {
                 case.why
             );
             assert_eq!(state.open, case.open, "[{}] open", case.why);
+        }
+    }
+
+    // ---- 브로커 주문창 계약 ------------------------------------------------
+
+    /// 브로커 주문창 표가 계약본과 **전 필드** 1:1 인가.
+    #[test]
+    fn broker_order_windows_match_the_shared_contract() {
+        let c = load_broker_contract();
+        assert_eq!(c.version, 1);
+        assert_eq!(c.timezone, ZONE_NAME);
+        assert_eq!(c.extends, "us-session-contract.json");
+        assert_eq!(BROKER_ORDER_WINDOWS.len(), c.broker_order_windows.len());
+        for (provider, want) in &c.broker_order_windows {
+            let got = broker_order_policy(provider)
+                .unwrap_or_else(|| panic!("{provider}: Rust 표에 없다"));
+            assert_eq!(got.source, want.source, "{provider} source");
+            assert_eq!(got.daytime_enabled, want.daytime_enabled, "{provider} daytime");
+            assert_eq!(got.daytime_start_et_min, want.daytime_start_et_min, "{provider} start et");
+            assert_eq!(got.daytime_start_kst_min, want.daytime_start_kst_min, "{provider} start kst");
+            assert_eq!(got.daytime_end_et_min, want.daytime_end_et_min, "{provider} end et");
+            assert_eq!(got.premarket_enabled, want.premarket_enabled, "{provider} premarket");
+            assert_eq!(got.regular_enabled, want.regular_enabled, "{provider} regular");
+            assert_eq!(got.after_enabled, want.after_enabled, "{provider} after");
+            assert_eq!(got.after_end_et_min, want.after_end_et_min, "{provider} after end et");
+            assert_eq!(got.after_end_kst_min, want.after_end_kst_min, "{provider} after end kst");
+            let mode = match got.order_date_rollover.mode {
+                OrderDateRolloverMode::EtMinute => "et_minute",
+                OrderDateRolloverMode::EtDate => "et_date",
+            };
+            assert_eq!(mode, want.order_date_rollover.mode, "{provider} rollover mode");
+            assert_eq!(
+                got.order_date_rollover.rollover_et_min, want.order_date_rollover.rollover_et_min,
+                "{provider} rollover minute"
+            );
+        }
+        assert!(broker_order_policy("unknown").is_none(), "미등록 브로커는 fail-closed");
+    }
+
+    /// 계약본의 브로커 주문 경계 케이스를 고정 시각으로 전수 검증한다.
+    #[test]
+    fn broker_order_cases_match_the_shared_contract() {
+        let c = load_broker_contract();
+        assert!(!c.broker_order_cases.is_empty());
+        for case in c.broker_order_cases {
+            let dt = chrono::DateTime::parse_from_rfc3339(&case.instant)
+                .unwrap_or_else(|e| panic!("instant 파싱 실패({}): {e}", case.instant));
+            let got = broker_order_window_at(&case.provider, dt.timestamp());
+            assert_eq!(got.open, case.open, "[{}] open", case.why);
+            assert_eq!(got.phase, case.phase, "[{}] phase", case.why);
+            assert_eq!(got.order_date, case.order_date, "[{}] order_date", case.why);
+            let compact = case.order_date.replace('-', "");
+            assert_eq!(
+                broker_order_date_yyyymmdd(&case.provider, dt.timestamp()).as_deref(),
+                Some(compact.as_str()),
+                "[{}] yyyymmdd",
+                case.why
+            );
         }
     }
 
