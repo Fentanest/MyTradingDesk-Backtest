@@ -219,6 +219,12 @@ impl Store {
             .into_owned();
         let owner = crate::series_ledger_store::test_owner(&root);
         crate::provider_bad_rows::tests::initialize(&root);
+        // These are legacy-coordinate scheduler/WAL fixtures; an existing
+        // legacy CSV keeps the store on `LegacyV0` (D511 only auto-initializes
+        // a completely empty store).
+        let anchor = std::path::Path::new(&root).join("candle-store/us/D/SEED.csv");
+        std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+        std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
         Self {
             root,
             _owner: owner,
@@ -976,6 +982,11 @@ async fn cal0k_crash_child() {
 async fn cal0k_hard_process_restart_has_zero_duplicate_sends() {
     let root_dir = crate::test_temp::TestTempDir::new("cal0k-hard");
     let root = root_dir.as_str().to_owned();
+    // Child and parent share this legacy-coordinate fixture; the anchor keeps
+    // the store on `LegacyV0` across the subprocess boundary.
+    let anchor = root_dir.to_path_buf().join("candle-store/us/D/SEED.csv");
+    std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+    std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",

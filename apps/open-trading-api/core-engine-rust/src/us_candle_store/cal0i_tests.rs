@@ -24,6 +24,10 @@ fn fixture(symbols: usize) -> (Fixture, UpdatePlan) {
         .into_owned();
     std::fs::create_dir_all(&root).unwrap();
     let owner = crate::series_ledger_store::test_owner(&root);
+    // Legacy-coordinate WAL/rebase fixture: keep `LegacyV0` explicit.
+    let anchor = Path::new(&root).join("candle-store/us/D/SEED.csv");
+    std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+    std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
     let mut entries = Vec::new();
     let mut d = date("2025-01-01").unwrap();
     while d <= date("2027-01-10").unwrap() {

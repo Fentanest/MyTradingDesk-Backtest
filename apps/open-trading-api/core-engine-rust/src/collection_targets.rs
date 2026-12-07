@@ -1996,6 +1996,11 @@ mod tests {
         };
         let root_dir = root("c2");
         let root = root_dir.as_str().to_owned();
+        // Physical-id-less registration is a legacy-coordinate contract; the
+        // anchor keeps `LegacyV0` (D511 initializes only a completely empty store).
+        let anchor = Path::new(&root).join("candle-store/us/D/SEED.csv");
+        std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+        std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
         write_masters(&root);
         ensure_migrated(&root).unwrap();
         let service = CandleIngestionService::open(&root).unwrap();

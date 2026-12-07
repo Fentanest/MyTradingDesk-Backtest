@@ -11,6 +11,10 @@ async fn unit2_uc3_accounts_numeric_rows_before_parse_errors_and_empty_guards() 
     for all_bad in [false,true] {
         let root_dir = root("unit2-badrow");
         let root = root_dir.as_str().to_owned();let _owner=crate::series_ledger_store::test_owner(&root);
+        // Physical-id-less ingest is a legacy-coordinate contract; keep it explicit.
+        let anchor = std::path::Path::new(&root).join("candle-store/us/D/SEED.csv");
+        std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+        std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
         crate::provider_bad_rows::tests::initialize(&root);
         let rows=vec![candle_m("20260902","1000",100.),candle_m("20260902","1001",100.),candle_m("20260902","1002",100.)];
         let mut payload=g3203_payload(&rows);
@@ -197,6 +201,16 @@ fn synthetic_proof(tr: &str) -> ProviderProof {
 const SYNTHETIC_RAW: &str = "{\"rsp_cd\":\"00000\",\"g3203OutBlock1\":[],\"g3204OutBlock1\":[]}";
 
 async fn seed(root: &str, period: &str, symbol: &str, bars: &[Candle]) {
+    // These reconcile fixtures assert the legacy `{symbol}.csv` coordinate;
+    // an existing legacy CSV keeps `LegacyV0` (D511 initializes only empty).
+    if matches!(
+        crate::us_ticker_identity::coords::detect_layout(root).unwrap(),
+        crate::us_ticker_identity::coords::UsStoreLayout::Empty
+    ) {
+        let anchor = std::path::Path::new(root).join("candle-store/us/D/SEED.csv");
+        std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+        std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
+    }
     if !crate::provider_bad_rows::path(root).exists() {
         crate::provider_bad_rows::tests::initialize(root);
     }

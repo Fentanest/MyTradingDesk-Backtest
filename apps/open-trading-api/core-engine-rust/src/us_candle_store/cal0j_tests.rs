@@ -16,6 +16,11 @@ impl Fixture {
             .to_string_lossy()
             .into_owned();
         let owner = crate::series_ledger_store::test_owner(&root);
+        // Legacy-coordinate WAL fixture: keep `LegacyV0` explicit so D511's
+        // empty-store auto-initialization does not move these paths.
+        let anchor = std::path::Path::new(&root).join("candle-store/us/D/SEED.csv");
+        std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+        std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
         Self {
             root,
             _owner: owner,

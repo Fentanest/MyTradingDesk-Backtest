@@ -69,12 +69,11 @@ fn b33b_s2c_equity_us_store_path_uses_physical_id_only() {
         .unwrap()
     );
     assert!(!resolved.ends_with("candle-store/us/D/LIFE.csv"));
+    // An empty store is on its way to `by-id`, so a physical-id-less key is
+    // refused instead of falling back to the legacy `{symbol}.csv`.
     let legacy = us_key(None, None);
-    assert_eq!(
-        equity_us_store_path(root, &legacy, "LIFE").unwrap(),
-        std::path::Path::new(root)
-            .join("candle-store/us/D/LIFE.csv")
-    );
+    let error = equity_us_store_path(root, &legacy, "LIFE").unwrap_err();
+    assert!(error.to_string().contains("physical_id"), "{error}");
 }
 
 #[test]
