@@ -159,6 +159,15 @@ pub(crate) fn classify_with_key(
     replay_page: bool,
 ) -> Result<Page> {
     let c = coordinate;
+    // A `by-id` store refuses bad-row observations without a life key
+    // (`canonical_path`). Refuse at record time too, so the error is reported
+    // where the unkeyed capture is classified instead of at a later consumer.
+    let refuse_unkeyed_by_id_observation = security_key.is_none()
+        && c.market == "us"
+        && matches!(
+            crate::us_ticker_identity::coords::detect_layout(root)?,
+            crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }
+        );
     let observed_at = DateTime::parse_from_rfc3339(&proof.response_at)
         .ok()
         .map(|at| at.with_timezone(&Utc));
@@ -378,6 +387,11 @@ pub(crate) fn classify_with_key(
             security_key: security_key.map(str::to_owned),
         };
         let bad_item_id = if kind.is_some() {
+            ensure!(
+                !refuse_unkeyed_by_id_observation,
+                "{}: US observation lacks security_key",
+                crate::us_ticker_identity::coords::MIGRATION_REQUIRED
+            );
             ensure!(observed_at.is_some(), "provider observation time missing");
             let id = identity(&o)?;
             let replay = replayed_or_older(root, &o, now, replay_page)?;

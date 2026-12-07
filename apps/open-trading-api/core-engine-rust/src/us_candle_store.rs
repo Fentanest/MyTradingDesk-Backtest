@@ -3991,13 +3991,47 @@ async fn update_symbol_period(
         let verified_target_zero_volume =
             period == "D" && verified_daily_zero(&fetched, target_trading_date);
         let bars = to_store_candles(&fetched.candles);
+        // `target_universe` attaches keys only for lives already in the map, so
+        // an unregistered ticker's first leg still arrives with `None`. Resolve
+        // its provisional/pre-existing `by-id` life before classification (a
+        // bad-row observation under `ByIdV1` refuses a missing key). Storage
+        // admission is taken first: this resolution can register the life and
+        // must not mutate before the writer gate. `LegacyV0` keeps `None`.
+        let security_key = match sym.security_key.as_deref() {
+            Some(key) => Some(key.to_owned()),
+            None => match crate::us_ticker_identity::coords::detect_layout(&state.data_root)? {
+                crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. } => {
+                    let permit = crate::series_ledger_store::runtime_write_after_contention(
+                        &state.data_root,
+                    )
+                    .await?;
+                    let key = writer_coordinate(
+                        &state.data_root,
+                        period,
+                        &sym.symbol,
+                        None,
+                        Some(sym.exchange.as_str()),
+                        &bars,
+                    )?
+                    .security_key;
+                    drop(permit);
+                    key
+                }
+                crate::us_ticker_identity::coords::UsStoreLayout::LegacyV0
+                | crate::us_ticker_identity::coords::UsStoreLayout::Empty => None,
+            },
+        };
         let badrows=crate::provider_bad_rows::ingestion::captured_ls_with_key(
-            &state.data_root,&sym.symbol,period,sym.security_key.as_deref())?;
+            &state.data_root,&sym.symbol,period,security_key.as_deref())?;
         let target_bad=badrows.labels.iter().any(|l|l.bad_item_id.is_some() && l.source.date.as_deref()==Some(target_trading_date));
         let complete = (fetched.candles.iter()
             .filter(|c| c.trading_date == target_trading_date).count() == 1 || target_bad)
             && !fetched.truncated && (fetched.end_signal.is_some() || fetched.reached_floor);
-        let write = merge_write_for_symbol(&state.data_root, period, sym, &bars);
+        let mut write_symbol = sym.clone();
+        if write_symbol.security_key.is_none() {
+            write_symbol.security_key = security_key;
+        }
+        let write = merge_write_for_symbol(&state.data_root, period, &write_symbol, &bars);
         let stored_rows = if complete { write.await? } else {
             crate::candle_wal::collection_scope(String::new(), write).await?
         };
@@ -4031,9 +4065,13 @@ pub(crate) fn committed_target_proofs(
 ) -> Result<Vec<String>> {
     let target_date = NaiveDate::parse_from_str(target, "%Y-%m-%d")
         .or_else(|_| NaiveDate::parse_from_str(target, "%Y%m%d"))?;
-    let path = read_store_target(root, period, symbol, target_date, target_date)
-        .map(|(path, _)| path)
-        .unwrap_or_else(|| csv_path(root, period, symbol));
+    // `LegacyV0`/`Empty` already return `Some(legacy path)`. `None` means the
+    // `by-id` life is unresolved (or the layout is corrupt): never fall back
+    // to a legacy `{symbol}.csv` for a `ByIdV1` store.
+    let Some((path, _)) = read_store_target(root, period, symbol, target_date, target_date)
+    else {
+        return Ok(Vec::new());
+    };
     let rows = crate::candle_csv::read(&path)?;
     let minute = crate::candle_store::minute_ncnt(period).is_some();
     let belongs_to_target = |ts| {
@@ -10194,6 +10232,91 @@ mod tests {
         assert_eq!(symbol.security_key.as_deref(), Some(key.as_str()));
     }
 
+    /// D511 Neon 1차 검수 차단 1: an unregistered ticker's first leg carries no
+    /// attached key. Resolving it before classification lets a bad-row capture
+    /// record normally; the same capture without a key stays fail-closed.
+    #[tokio::test]
+    async fn d511_by_id_unregistered_bad_row_requires_resolved_security_key() {
+        let root_dir = tmp_root("d511-badrow-key");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::us_ticker_identity::coords::initialize_by_id_layout(&root, "generation-1")
+            .unwrap();
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
+        crate::provider_bad_rows::tests::initialize(&root);
+        let bars = [Candle::new(bar_ts(2026, 9, 2), 100., 101., 99., 100., 1.)];
+        let key = writer_coordinate(&root, "D", "AAPL", None, Some("NAS"), &bars)
+            .unwrap()
+            .security_key
+            .expect("provisional by-id key");
+
+        let proof = |date: &str| {
+            let raw = format!(
+                r#"{{"rsp_cd":"00000","g3204OutBlock1":[{{"date":"{date}","open":"broken","high":"110","low":"90","close":"105","volume":"1"}}]}}"#
+            );
+            crate::candle_ingestion::ProviderProof {
+                provider: "ls".into(),
+                endpoint_tr: "g3204".into(),
+                raw_response: raw.clone(),
+                response_hash: crate::candle_csv::sha(raw.as_bytes()),
+                response_at: "2026-09-02T20:00:00Z".into(),
+                http_status: 200,
+                ..Default::default()
+            }
+        };
+
+        let page = crate::candle_provenance::scope(async {
+            crate::candle_provenance::capture(proof("20260902"));
+            crate::provider_bad_rows::ingestion::captured_ls_with_key(
+                &root,
+                "AAPL",
+                "D",
+                Some(&key),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            page.labels.iter().filter(|label| label.bad_item_id.is_some()).count(),
+            1
+        );
+
+        let error = match crate::candle_provenance::scope(async {
+            crate::candle_provenance::capture(proof("20260903"));
+            crate::provider_bad_rows::ingestion::captured_ls(&root, "AAPL", "D")
+        })
+        .await
+        {
+            Ok(_) => panic!("unkeyed by-id bad-row capture must fail closed"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("US observation lacks security_key"),
+            "{error:#}"
+        );
+    }
+
+    /// D511 Neon 1차 검수 차단 2: an unresolved `ByIdV1` symbol never falls
+    /// back to a leftover legacy `{symbol}.csv`.
+    #[test]
+    fn d511_committed_target_proofs_does_not_fall_back_to_legacy_under_by_id() {
+        let root_dir = tmp_root("d511-committed-legacy");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::us_ticker_identity::coords::initialize_by_id_layout(&root, "generation-1")
+            .unwrap();
+        let legacy = us_store_dir(&root).join("D").join("ZZZZ.csv");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(
+            &legacy,
+            format!("{},10,11,9,10,1\n", bar_ts(2026, 9, 2)),
+        )
+        .unwrap();
+        assert_eq!(
+            committed_target_proofs(&root, "D", "ZZZZ", "2026-09-02").unwrap(),
+            Vec::<String>::new()
+        );
+    }
 }
 
 #[cfg(test)]
