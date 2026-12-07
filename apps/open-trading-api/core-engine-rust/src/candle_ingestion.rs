@@ -308,6 +308,7 @@ pub struct IngestionKey {
 impl IngestionKey {
     /// Same shape as `HistoricalKey::idempotency_key`; `None` keeps the legacy
     /// string byte for byte.
+    #[cfg(test)]
     pub(crate) fn idempotency_key(&self) -> String {
         let base = format!(
             "{}:{}:{}:{}",
