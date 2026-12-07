@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -77,6 +78,145 @@ func TestCollectionTargetsMutationsRequireOperatorChallenge(t *testing.T) {
 	}
 	if !strings.HasPrefix(seen[0], "POST /api/collection-targets/us/symbols ") || seen[1] != "DELETE /api/collection-targets/us/symbols/AAPL " {
 		t.Fatalf("wrong core requests: %q", seen)
+	}
+}
+
+// by-id 좌표는 대문자로 바꾸지 않고 그대로 core 에 보내고, 챌린지 범위만
+// OperatorScope.normalized() 의 대문자 규칙으로 맞춘다.
+func TestCollectionTargetsByIDUsSecurityKeysReachCoreUnchanged(t *testing.T) {
+	for _, key := range []string{
+		"cik-0001500435__sym-GPRO__g-001",
+		"fb__exch-NAS__sym-BRK_d_B__g-001",
+	} {
+		t.Run(key, func(t *testing.T) {
+			control, _ := newTestOperatorControl(t)
+			var seen []string
+			core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if r.Header.Get("Authorization") != "" {
+					t.Error("operator bearer forwarded to core")
+				}
+				seen = append(seen, r.Method+" "+r.URL.Path+" "+string(body))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"status":"success"}`)
+			}))
+			defer core.Close()
+			app := fiber.New()
+			deps := &Deps{Operator: control, RustEngine: core.URL, DataRoot: t.TempDir()}
+			RegisterCollectionTargets(app.Group("/api/collection-targets"), deps)
+			RegisterSystemOps(app.Group("/api/system/ops", control.RequireOperator), deps)
+
+			trash := OperatorBinding{OperationClass: candleTrashDeleteClass, Scope: collectionTargetsValueScope(candleTrashDeleteClass, "us", key), IdempotencyKey: "trash-byid-001"}
+			response, _ := operatorJSONRequest(t, app, http.MethodPost, "/api/collection-targets/us/trash", collectionTargetsBody{Scope: trash.Scope, IdempotencyKey: trash.IdempotencyKey, ChallengeID: issueHTTPChallenge(t, app, trash, ""), Codes: []string{" " + key}}, "")
+			if response.StatusCode != http.StatusOK {
+				t.Fatalf("trash status=%d", response.StatusCode)
+			}
+			restore := OperatorBinding{OperationClass: candleTrashRestoreClass, Scope: collectionTargetsValueScope(candleTrashRestoreClass, "us", key), IdempotencyKey: "trash-byid-002"}
+			response, _ = operatorJSONRequest(t, app, http.MethodPost, "/api/collection-targets/us/trash/restore", collectionTargetsBody{Scope: restore.Scope, IdempotencyKey: restore.IdempotencyKey, ChallengeID: issueHTTPChallenge(t, app, restore, ""), Codes: []string{key}}, "")
+			if response.StatusCode != http.StatusOK {
+				t.Fatalf("restore status=%d", response.StatusCode)
+			}
+
+			const policyKey = "minute-byid-001"
+			enabled := false
+			policy := collectionTargetsBody{
+				Scope:          collectionTargetsValueScope(collectionTargetsMinutePolicyClass, "us", "bulk_selected|false|"+key+"||"),
+				IdempotencyKey: policyKey, Action: "bulk_selected", Enabled: &enabled, Codes: []string{key},
+			}
+			policy.ChallengeID = issueHTTPChallenge(t, app, OperatorBinding{OperationClass: collectionTargetsMinutePolicyClass, Scope: policy.Scope, IdempotencyKey: policyKey}, "")
+			payload, err := json.Marshal(policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := httptest.NewRequest(http.MethodPost, "/api/collection-targets/us/minute-policy", bytes.NewReader(payload))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Idempotency-Key", policyKey)
+			request.Header.Set("Authorization", "Bearer "+testOperatorToken)
+			policyResponse, err := app.Test(request, -1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policyResponse.Body.Close()
+			if policyResponse.StatusCode != http.StatusOK {
+				t.Fatalf("minute-policy status=%d", policyResponse.StatusCode)
+			}
+
+			remove := OperatorBinding{OperationClass: collectionTargetsRemoveClass, Scope: OperatorScope{Symbol: "US:" + key}, IdempotencyKey: "targets-remove-byid"}
+			response, _ = operatorJSONRequest(t, app, http.MethodDelete, "/api/collection-targets/us/symbols/"+key, collectionTargetsBody{Scope: remove.Scope, IdempotencyKey: remove.IdempotencyKey, ChallengeID: issueHTTPChallenge(t, app, remove, "")}, "")
+			if response.StatusCode != http.StatusOK {
+				t.Fatalf("remove status=%d", response.StatusCode)
+			}
+
+			want := []string{
+				`POST /api/candle-trash/us {"codes":["` + key + `"]}`,
+				`POST /api/candle-trash/us/restore {"codes":["` + key + `"]}`,
+				`POST /api/collection-targets/us/minute-policy {"action":"bulk_selected","enabled":false,"codes":["` + key + `"]}`,
+				`DELETE /api/collection-targets/us/symbols/` + key + ` `,
+			}
+			if len(seen) != len(want) {
+				t.Fatalf("core calls=%v", seen)
+			}
+			for i := range want {
+				if seen[i] != want[i] {
+					t.Fatalf("core call %d=%q want %q", i, seen[i], want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestCollectionTargetsRejectCodesOutsideBothGrammars(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var calls atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"success"}`)
+	}))
+	defer core.Close()
+	app := fiber.New()
+	deps := &Deps{Operator: control, RustEngine: core.URL, DataRoot: t.TempDir()}
+	RegisterCollectionTargets(app.Group("/api/collection-targets"), deps)
+	RegisterSystemOps(app.Group("/api/system/ops", control.RequireOperator), deps)
+
+	for _, tc := range []struct{ name, code string }{
+		{"over-96", "cik-" + strings.Repeat("1", 93)},
+		{"unsafe-char", "cik-0001500435__sym-GPRO.g-001"},
+		{"legacy-17", "AAAAAAAAAAAAAAAAA"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, path := range []string{"/api/collection-targets/us/trash", "/api/collection-targets/us/symbols"} {
+				response, _ := operatorJSONRequest(t, app, http.MethodPost, path, collectionTargetsBody{Codes: []string{tc.code}}, "")
+				if response.StatusCode != http.StatusBadRequest {
+					t.Fatalf("%s status=%d", path, response.StatusCode)
+				}
+			}
+			const policyKey = "minute-invalid-001"
+			enabled := false
+			payload, err := json.Marshal(collectionTargetsBody{IdempotencyKey: policyKey, Action: "bulk_selected", Enabled: &enabled, Codes: []string{tc.code}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := httptest.NewRequest(http.MethodPost, "/api/collection-targets/us/minute-policy", bytes.NewReader(payload))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Idempotency-Key", policyKey)
+			request.Header.Set("Authorization", "Bearer "+testOperatorToken)
+			policyResponse, err := app.Test(request, -1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policyResponse.Body.Close()
+			if policyResponse.StatusCode != http.StatusUnprocessableEntity {
+				t.Fatalf("minute-policy status=%d", policyResponse.StatusCode)
+			}
+			response, _ := operatorJSONRequest(t, app, http.MethodDelete, "/api/collection-targets/us/symbols/"+tc.code, collectionTargetsBody{}, "")
+			if response.StatusCode != http.StatusBadRequest {
+				t.Fatalf("remove status=%d", response.StatusCode)
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("invalid code reached core %d times", calls.Load())
+			}
+		})
 	}
 }
 

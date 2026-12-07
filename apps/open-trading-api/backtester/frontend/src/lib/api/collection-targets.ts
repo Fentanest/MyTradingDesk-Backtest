@@ -41,6 +41,12 @@ export function normalizeTargetCode(code: string) {
   return securityKeyLike.test(trimmed) ? trimmed : trimmed.toUpperCase();
 }
 
+// `by-id` rows keep the immutable `UsSecurityKey` in `symbol`; the name lookup
+// and the label both use the current ticker when the core projects one.
+export function displayTargetSymbol(item: { symbol: string; display_symbol?: string | null }) {
+  return item.display_symbol ?? item.symbol;
+}
+
 export function coordinateLabels(value: string | CandleCoordinate) {
   const coordinate = typeof value === "string" ? value : value.coordinate;
   const segments = coordinate.split("/");
