@@ -1366,6 +1366,8 @@ mod tests {
                     source: "ls".into(),
                     price_basis: "adjusted".into(),
                     krx_finality: None,
+                    migrated_from_proof_id: None,
+                    migration_plan_sha256: None,
                     provider_proofs: vec![crate::candle_ingestion::ProviderProof {
                         provider: "ls".into(),
                         endpoint_tr: if spec.market == "us" {

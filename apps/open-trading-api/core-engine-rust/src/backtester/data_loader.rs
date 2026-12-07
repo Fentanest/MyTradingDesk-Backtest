@@ -1404,7 +1404,8 @@ mod tests {
             let content = row.content_hash();
             let proof = crate::candle_provenance::Proof { schema_version: 3, coordinate: coordinate.into(),
                 source: "kis".into(), price_basis: "adjusted".into(), provider_proofs: vec![],
-                row_content_hashes: vec![content.clone()], krx_finality: verdict.map(|v| [(content, v)].into()) };
+                row_content_hashes: vec![content.clone()], krx_finality: verdict.map(|v| [(content, v)].into()),
+                migrated_from_proof_id: None, migration_plan_sha256: None };
             let bytes = serde_json::to_vec(&proof).unwrap(); row.proof_id = sha(&bytes); row.seal();
             let proof_path = crate::candle_provenance::path(data_root, &row.proof_id);
             std::fs::create_dir_all(proof_path.parent().unwrap()).unwrap();

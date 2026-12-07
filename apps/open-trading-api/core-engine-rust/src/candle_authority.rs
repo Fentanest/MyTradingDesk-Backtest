@@ -507,6 +507,8 @@ mod scalar_tests {
             provider_proofs: vec![],
             row_content_hashes: vec![row.content_hash()],
             krx_finality: None,
+            migrated_from_proof_id: None,
+            migration_plan_sha256: None,
         };
         let encoded = serde_json::to_vec(&proof).unwrap();
         row.proof_id = sha(&encoded);

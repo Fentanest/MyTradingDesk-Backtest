@@ -12,6 +12,8 @@ use std::{
 // The by-id writer and readers are wired in B#33(b) stage 2.
 #[allow(dead_code)]
 pub(crate) mod coords;
+// B#33(b) stage 3: offline `--us-identity-migrate` plan/apply/verify/rollback.
+pub(crate) mod by_id_migration;
 #[allow(dead_code)]
 pub(crate) mod identity_map;
 pub(crate) mod migration;

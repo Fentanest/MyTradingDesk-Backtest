@@ -15,7 +15,7 @@ use crate::{
     candle_csv::{sha, Row},
     candle_ingestion::ProviderProof,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -51,12 +51,79 @@ pub struct Proof {
     /// Absence means the pre-2026-10-27 protection policy, never a new final row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub krx_finality: Option<std::collections::BTreeMap<String, bool>>,
+    /// B#33(b) stage 3: set only on a proof re-sealed for a new `by-id`
+    /// coordinate. The original proof and provider raw stay immutable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrated_from_proof_id: Option<String>,
+    /// The `plan_sha256` that authorized this re-seal. Non-migrated proofs keep
+    /// the exact pre-existing serialized bytes (`None` is skipped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_plan_sha256: Option<String>,
 }
 
 pub fn path(root: &str, id: &str) -> PathBuf {
     Path::new(root)
         .join("candle-ingestion/row-proofs")
         .join(format!("{id}.json"))
+}
+
+/// Deterministic encoded bytes/id for a proof re-sealed onto a new `by-id`
+/// coordinate. Pure: the caller publishes it only when the plan is applied. The
+/// source proof keeps its original `provider_proofs`, `source`, `price_basis`
+/// and `krx_finality`; only the coordinate and migration markers change.
+pub(crate) fn migrated_proof(
+    source: &Proof,
+    source_proof_id: &str,
+    dest_coordinate: &str,
+    row_content_hashes: &[String],
+    migration_plan_sha256: &str,
+) -> Result<(String, String)> {
+    let mut hashes = row_content_hashes.to_vec();
+    hashes.sort();
+    hashes.dedup();
+    let mut proof = source.clone();
+    proof.coordinate = dest_coordinate.to_owned();
+    proof.row_content_hashes = hashes;
+    proof.migrated_from_proof_id = Some(source_proof_id.to_owned());
+    proof.migration_plan_sha256 = Some(migration_plan_sha256.to_owned());
+    let encoded = serde_json::to_string(&serde_json::to_value(&proof)?)?;
+    let id = sha(encoded.as_bytes());
+    Ok((id, encoded))
+}
+
+/// Re-seal the supplied verified rows under a new immutable proof bound to
+/// `dest_coordinate` and confirm the destination coordinate verifies at once.
+/// `legacy_unattributed` rows must never reach this helper (no new proof id).
+pub(crate) fn rebind_migrated_proof(
+    root: &str,
+    source_proof_id: &str,
+    dest_coordinate: &str,
+    rows: &[Row],
+    migration_plan_sha256: &str,
+) -> Result<Vec<Row>> {
+    ensure!(
+        !rows.is_empty() && rows.iter().all(|row| row.source != "legacy_unattributed"),
+        "legacy rows cannot be rebound to a provider proof"
+    );
+    let source_bytes = std::fs::read(path(root, source_proof_id))?;
+    ensure!(sha(&source_bytes) == source_proof_id, "source proof_id mismatch");
+    let source: Proof = serde_json::from_slice(&source_bytes)?;
+    let hashes: Vec<String> = rows.iter().map(Row::content_hash).collect();
+    let (new_id, encoded) = migrated_proof(
+        &source,
+        source_proof_id,
+        dest_coordinate,
+        &hashes,
+        migration_plan_sha256,
+    )?;
+    immutable(&path(root, &new_id), &encoded)?;
+    let mut rebound = rows.to_vec();
+    for row in &mut rebound {
+        row.proof_id = new_id.clone();
+        row.seal();
+    }
+    verify(root, dest_coordinate, &rebound)?;
+    Ok(rebound)
 }
 
 /// Publish once, refuse different contents. Same-directory hard-link publishes a
@@ -188,6 +255,8 @@ pub(crate) fn attribute_with_calendar(
         price_basis: basis.into(),
         provider_proofs: pages,
         row_content_hashes: hashes,
+        migrated_from_proof_id: None,
+        migration_plan_sha256: None,
     };
     // Value's object keys are sorted by serde_json (without preserve_order).
     let encoded = serde_json::to_string(&serde_json::to_value(&proof)?)?;
