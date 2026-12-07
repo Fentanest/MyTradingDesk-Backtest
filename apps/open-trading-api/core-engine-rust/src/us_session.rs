@@ -531,10 +531,18 @@ pub enum OrderDateRolloverMode {
 }
 
 /// 주문일자 롤오버 한 줄.
+///
+/// `effective_from`(YYYY-MM-DD)부터는 `mode`/`rollover_et_min`(신 규칙)을, 그
+/// 이전 거래일에는 `legacy_mode`/`legacy_rollover_et_min`(구 규칙)을 쓴다.
+/// 비교 기준은 **session.trading_date** 다 — 시행 첫날 아침(ET 전날 20:15)부터
+/// 신 규칙이 적용되어야 과거 대사 창이 하루 어긋나지 않는다.
 #[derive(Debug, Clone, Copy)]
 pub struct OrderDateRollover {
     pub mode: OrderDateRolloverMode,
     pub rollover_et_min: Option<i32>,
+    pub effective_from: Option<&'static str>,
+    pub legacy_mode: Option<OrderDateRolloverMode>,
+    pub legacy_rollover_et_min: Option<i32>,
 }
 
 /// 브로커별 주문창 정책(계약본과 같은 필드 집합).
@@ -573,6 +581,9 @@ pub const BROKER_ORDER_WINDOWS: [(&str, BrokerOrderPolicy); 4] = [
             order_date_rollover: OrderDateRollover {
                 mode: OrderDateRolloverMode::EtMinute,
                 rollover_et_min: Some(1230),
+                effective_from: Some("2026-12-07"),
+                legacy_mode: Some(OrderDateRolloverMode::EtMinute),
+                legacy_rollover_et_min: Some(1200),
             },
         },
     ),
@@ -592,6 +603,9 @@ pub const BROKER_ORDER_WINDOWS: [(&str, BrokerOrderPolicy); 4] = [
             order_date_rollover: OrderDateRollover {
                 mode: OrderDateRolloverMode::EtDate,
                 rollover_et_min: None,
+                effective_from: None,
+                legacy_mode: None,
+                legacy_rollover_et_min: None,
             },
         },
     ),
@@ -611,6 +625,9 @@ pub const BROKER_ORDER_WINDOWS: [(&str, BrokerOrderPolicy); 4] = [
             order_date_rollover: OrderDateRollover {
                 mode: OrderDateRolloverMode::EtDate,
                 rollover_et_min: None,
+                effective_from: None,
+                legacy_mode: None,
+                legacy_rollover_et_min: None,
             },
         },
     ),
@@ -630,6 +647,9 @@ pub const BROKER_ORDER_WINDOWS: [(&str, BrokerOrderPolicy); 4] = [
             order_date_rollover: OrderDateRollover {
                 mode: OrderDateRolloverMode::EtDate,
                 rollover_et_min: None,
+                effective_from: None,
+                legacy_mode: None,
+                legacy_rollover_et_min: None,
             },
         },
     ),
@@ -696,18 +716,32 @@ fn broker_daytime_end_utc(policy: &BrokerOrderPolicy, trading_date: NaiveDate) -
 fn broker_order_date(provider: &str, utc_ts: i64) -> Option<String> {
     let policy = broker_order_policy(provider)?;
     let local = local_naive_from_epoch(utc_ts);
-    let rollover = local.date()
-        + if policy.order_date_rollover.mode == OrderDateRolloverMode::EtMinute
-            && policy
-                .order_date_rollover
-                .rollover_et_min
-                .is_some_and(|rollover| et_minute_of_day(utc_ts) >= rollover)
+    let session = at(utc_ts);
+    let rollover = policy.order_date_rollover;
+    // 시행일 분기는 et_date 가 아니라 거래일 기준이다. 시행 첫날 아침
+    // (ET 전날 20:15, trading_date=시행일)부터 신 규칙이어야 한다.
+    let use_legacy = rollover
+        .effective_from
+        .is_some_and(|effective| session.trading_date.as_str() < effective);
+    let mode = if use_legacy {
+        rollover.legacy_mode.unwrap_or(OrderDateRolloverMode::EtDate)
+    } else {
+        rollover.mode
+    };
+    let threshold = if use_legacy {
+        rollover.legacy_rollover_et_min
+    } else {
+        rollover.rollover_et_min
+    };
+    let date = local.date()
+        + if mode == OrderDateRolloverMode::EtMinute
+            && threshold.is_some_and(|minute| et_minute_of_day(utc_ts) >= minute)
         {
             Duration::days(1)
         } else {
             Duration::days(0)
         };
-    Some(rollover.format("%Y-%m-%d").to_string())
+    Some(date.format("%Y-%m-%d").to_string())
 }
 
 /// 원장 주문일자(`YYYYMMDD`). 미등록 브로커면 `None`.
@@ -853,6 +887,9 @@ mod tests {
     struct ContractRollover {
         mode: String,
         rollover_et_min: Option<i32>,
+        effective_from: Option<String>,
+        legacy_mode: Option<String>,
+        legacy_rollover_et_min: Option<i32>,
     }
 
     #[derive(Deserialize)]
@@ -990,6 +1027,25 @@ mod tests {
             assert_eq!(
                 got.order_date_rollover.rollover_et_min, want.order_date_rollover.rollover_et_min,
                 "{provider} rollover minute"
+            );
+            assert_eq!(
+                got.order_date_rollover.effective_from,
+                want.order_date_rollover.effective_from.as_deref(),
+                "{provider} rollover effective_from"
+            );
+            let legacy_mode = got.order_date_rollover.legacy_mode.map(|mode| match mode {
+                OrderDateRolloverMode::EtMinute => "et_minute",
+                OrderDateRolloverMode::EtDate => "et_date",
+            });
+            assert_eq!(
+                legacy_mode,
+                want.order_date_rollover.legacy_mode.as_deref(),
+                "{provider} rollover legacy_mode"
+            );
+            assert_eq!(
+                got.order_date_rollover.legacy_rollover_et_min,
+                want.order_date_rollover.legacy_rollover_et_min,
+                "{provider} rollover legacy minute"
             );
         }
         assert!(broker_order_policy("unknown").is_none(), "미등록 브로커는 fail-closed");
