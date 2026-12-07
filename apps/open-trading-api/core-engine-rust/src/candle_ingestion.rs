@@ -296,6 +296,48 @@ pub struct IngestionKey {
     pub market: String,
     pub symbol: String,
     pub timeframe: String,
+    /// `us_by_id_v1` physical security key, mirrored 1:1 from `HistoricalKey`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_id: Option<String>,
+    /// Identity-map revision that produced `physical_id`; a bump must never
+    /// collide with the previous life's pending/completed/failure request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_map_revision: Option<u64>,
+}
+
+impl IngestionKey {
+    /// Same shape as `HistoricalKey::idempotency_key`; `None` keeps the legacy
+    /// string byte for byte.
+    #[cfg(test)]
+    pub(crate) fn idempotency_key(&self) -> String {
+        let base = format!(
+            "{}:{}:{}:{}",
+            self.asset,
+            self.market.trim().to_ascii_lowercase(),
+            self.symbol.trim().to_ascii_uppercase(),
+            normalize_timeframe(&self.timeframe),
+        );
+        match &self.physical_id {
+            Some(physical_id) => format!(
+                "{base}:id={physical_id}:rev={}",
+                self.identity_map_revision.unwrap_or(0)
+            ),
+            None => base,
+        }
+    }
+}
+
+impl From<&crate::historical_reader::HistoricalKey> for IngestionKey {
+    fn from(key: &crate::historical_reader::HistoricalKey) -> Self {
+        Self {
+            asset: key.asset.as_str().to_string(),
+            market: key.market.clone(),
+            symbol: key.symbol.clone(),
+            timeframe: normalize_timeframe(&key.timeframe),
+            physical_id: key.physical_id.clone(),
+            identity_map_revision: key.identity_map_revision,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -465,7 +507,7 @@ impl CandleIngestionService {
         for (id,job) in jobs {
             if ledger.badrow_jobs.contains_key(&id) {continue;}
             let o=&job.item.observation;
-            let key=IngestionKey{asset:if o.market=="kr" {"equity_kr"} else {"equity_us"}.into(),market:if o.market=="kr" {o.venue.clone()} else {"us".into()},symbol:o.symbol.clone(),timeframe:o.period.clone()};
+            let key=IngestionKey{asset:if o.market=="kr" {"equity_kr"} else {"equity_us"}.into(),market:if o.market=="kr" {o.venue.clone()} else {"us".into()},symbol:o.symbol.clone(),timeframe:o.period.clone(),physical_id: o.security_key.clone(),identity_map_revision: None};
             validate_registration_key(&key)?;
             let ts=o.timestamp.context("refetch_date_unknown")?;
             ledger.requests.push(IngestionRequest{request_id:id.clone(),source:provider_for(&key)?.into(),key,request_source:"provider_bad_row_refetch".into(),
@@ -603,7 +645,9 @@ impl CandleIngestionService {
                     market: seed.market.clone(),
                     symbol: seed.symbol.clone(),
                     timeframe: timeframe.clone(),
-                };
+
+                    physical_id: None,
+                    identity_map_revision: None,};
                 if ledger.requests.iter().any(|item| {
                     item.key == key
                         && item.source == seed.source
@@ -1122,7 +1166,9 @@ impl CandleIngestionService {
                     market: "krx".into(),
                     symbol: symbol.into(),
                     timeframe: "D".into(),
-                },
+
+                    physical_id: None,
+                    identity_map_revision: None,},
                 "consumer_store_miss", // calendar evidence schedule reuses this source
                 None,
                 Some(represented_ts),
@@ -1455,7 +1501,7 @@ impl CandleIngestionService {
         if let Some(key) = completed_key {
             let path = if key.asset == "equity_kr" {
                 Path::new(&self.data_root).join("candle-store").join(&key.market).join(&key.timeframe).join(format!("{}.csv", key.symbol))
-            } else if key.asset == "equity_us" { Path::new(&self.data_root).join("candle-store/us").join(&key.timeframe).join(format!("{}.csv",key.symbol)) } else if key.asset == "index_kr" { store_path(&self.data_root, &key, "")? } else { return Ok(state) };
+            } else if key.asset == "equity_us" { equity_us_store_path(&self.data_root, &key, &key.symbol)? } else if key.asset == "index_kr" { store_path(&self.data_root, &key, "")? } else { return Ok(state) };
             let coordinate = crate::candle_wal::coordinate(&self.data_root, &path)?;
             crate::candle_store::period_reset::finish_receiving(&self.data_root, &coordinate)?;
             if staged_krx_period(&key) {
@@ -1793,6 +1839,39 @@ pub fn store_path(data_root: &str, key: &IngestionKey, resolved_symbol: &str) ->
         .join(format!("{symbol}.csv")))
 }
 
+/// US equity physical path. A resolved `physical_id` never falls back to the
+/// legacy `{symbol}.csv` coordinate.
+fn equity_us_store_path(
+    data_root: &str,
+    key: &IngestionKey,
+    symbol: &str,
+) -> Result<PathBuf> {
+    if let Some(physical_id) = key.physical_id.as_deref() {
+        let security_key: crate::us_ticker_identity::UsSecurityKey = physical_id
+            .parse()
+            .context("invalid ingestion physical_id")?;
+        return crate::us_ticker_identity::coords::by_id_csv_path(
+            data_root,
+            &normalize_timeframe(&key.timeframe),
+            &security_key,
+        );
+    }
+    if matches!(
+        crate::us_ticker_identity::coords::detect_layout(data_root)?,
+        crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }
+    ) {
+        // A `by-id` store has no legacy coordinate to fall back to. Refusing
+        // here keeps an unresolvable identity from writing `{symbol}.csv`.
+        return Err(anyhow!(
+            "equity_us ingestion key lacks a physical_id under us_by_id_v1"
+        ));
+    }
+    Ok(Path::new(data_root)
+        .join("candle-store/us")
+        .join(&key.timeframe)
+        .join(format!("{symbol}.csv")))
+}
+
 fn validate_registration_key(key: &IngestionKey) -> Result<()> {
     let assets = [
         "equity_kr",
@@ -1823,6 +1902,11 @@ fn validate_registration_key(key: &IngestionKey) -> Result<()> {
     }
     if key.asset == "equity_us" && matches!(key.market.as_str(), "krx"|"nxt"|"unified"|"J"|"NX"|"UN") {
         return Err(anyhow!("asset/market/symbol mismatch: US equity cannot use a domestic venue"));
+    }
+    if let Some(physical_id) = key.physical_id.as_deref() {
+        physical_id
+            .parse::<crate::us_ticker_identity::UsSecurityKey>()
+            .map_err(|_| anyhow!("invalid registration physical_id"))?;
     }
     if key.asset.starts_with("bond_") && key.timeframe != "D" {
         return Err(anyhow!("bond candles support daily timeframe only"));
@@ -2540,10 +2624,10 @@ fn coverage_audit(data_root: &str, request: &IngestionRequest) -> CoverageAudit 
             .join(&request.key.market)
             .join(&request.key.timeframe)
             .join(format!("{}.csv", request.key.symbol)),
-        "equity_us" => Path::new(data_root)
-            .join("candle-store/us")
-            .join(&request.key.timeframe)
-            .join(format!("{}.csv", request.key.symbol)),
+        "equity_us" => match equity_us_store_path(data_root, &request.key, resolved) {
+            Ok(path) => path,
+            Err(_) => return CoverageAudit::default(),
+        },
         _ => match store_path(data_root, &request.key, resolved) {
             Ok(path) => path,
             Err(_) => return CoverageAudit::default(),
@@ -2828,7 +2912,9 @@ pub async fn registration_handler(
         market: body.market.trim().to_ascii_lowercase(),
         symbol: body.symbol.trim().to_ascii_uppercase(),
         timeframe: normalize_timeframe(&body.timeframe),
-    };
+
+        physical_id: None,
+        identity_map_revision: None,};
     body.validate_required_range(&key)
         .and_then(|end| state
         .candle_ingestion
@@ -2900,7 +2986,9 @@ pub async fn integrity_recollection_handler(
         market: body.market.trim().to_ascii_lowercase(),
         symbol: body.symbol.trim().to_ascii_uppercase(),
         timeframe: normalize_timeframe(&body.timeframe),
-    };
+
+        physical_id: None,
+        identity_map_revision: None,};
     let provider = provider_for(&key).map_err(|error| {
         (
             StatusCode::BAD_REQUEST,
@@ -3021,12 +3109,7 @@ pub async fn store_miss_handler(
         // Registration is idempotent: a retained failed request is not a new
         // runnable job. Report the current provider's exact request, without
         // restarting it or exposing provider messages to the consumer UI.
-        let key = IngestionKey {
-            asset: request.key.asset.as_str().to_string(),
-            market: request.key.market.clone(),
-            symbol: request.key.symbol.clone(),
-            timeframe: normalize_timeframe(&request.key.timeframe),
-        };
+        let key = IngestionKey::from(&request.key);
         let provider = provider_for(&key).ok();
         let ledger = state.candle_ingestion.ledger.lock().unwrap();
         let ingestion = ledger.requests.iter().find(|item| {
@@ -3530,12 +3613,7 @@ pub async fn dq_index_us_requery_handler(
 
 impl crate::historical_reader::BackfillSink for CandleIngestionService {
     fn submit(&self, request: crate::historical_reader::BackfillRequest) -> Result<(), String> {
-        let key = IngestionKey {
-            asset: request.key.asset.as_str().to_string(),
-            market: request.key.market,
-            symbol: request.key.symbol,
-            timeframe: normalize_timeframe(&request.key.timeframe),
-        };
+        let key = IngestionKey::from(&request.key);
         self.register_required(
             key,
             "consumer_store_miss",
@@ -4679,7 +4757,11 @@ where
         } else {fetched.rows};
         let count = crate::provider_bad_rows::ingestion::replay_scope(replaying_response,async {Ok::<usize,anyhow::Error>(if rows.is_empty() && !period_staging && matches!(request.key.asset.as_str(),"equity_kr"|"equity_us") {
             let venue=if request.key.asset=="equity_us" {"us"} else {match request.key.market.as_str() {"krx"|"J"=>"krx","nxt"|"NX"=>"nxt",_=>"unified"}};
-            crate::candle_csv::read(&Path::new(&state.data_root).join("candle-store").join(venue).join(&request.key.timeframe).join(format!("{}.csv",request.key.symbol)))?.len()
+            crate::candle_csv::read(&if request.key.asset == "equity_us" {
+                equity_us_store_path(&state.data_root, &request.key, &request.key.symbol)?
+            } else {
+                Path::new(&state.data_root).join("candle-store").join(venue).join(&request.key.timeframe).join(format!("{}.csv",request.key.symbol))
+            })?.len()
         } else {match request.key.asset.as_str() {
             "equity_kr" if period_staging => {
                 stage_page_and_commit(&state.data_root, &request.request_id, &request.key,
@@ -4696,10 +4778,11 @@ where
                 .await?
             }
             "equity_us" => {
-                crate::us_candle_store::merge_write(
+                crate::us_candle_store::merge_write_with_physical_id(
                     &state.data_root,
                     &request.key.timeframe,
                     &request.key.symbol,
+                    request.key.physical_id.as_deref(),
                     &rows,
                 )
                 .await?
@@ -4956,7 +5039,7 @@ mod tests {
             market:"us", venue:"us", session:"regular", symbol:"AAPL", period:"5m",
         }, &mut proof, None, |end| Ok(Some(end - 300)), Utc::now(), false).unwrap();
 
-        let key = HistoricalKey { asset:AssetClass::EquityUs, market:"us".into(), symbol:"AAPL".into(), timeframe:"5m".into() };
+        let key = HistoricalKey { asset:AssetClass::EquityUs, market:"us".into(), symbol:"AAPL".into(), timeframe:"5m".into(), physical_id: None, identity_map_revision: None };
         let present = Candle::new(ts("040000"),100.,110.,90.,105.,10.);
         let path = key.store_path(root_str).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -5130,7 +5213,7 @@ mod tests {
     fn uncover_d5_mismatched_new_registration_preserves_existing_ledger() {
         let (root,service)=service("uncover-market-symbol");
         crate::collection_targets::test_admit(&root,&["005930"],&["AAPL"]);
-        let key=|asset:&str,market:&str,symbol:&str|IngestionKey{asset:asset.into(),market:market.into(),symbol:symbol.into(),timeframe:"D".into()};
+        let key=|asset:&str,market:&str,symbol:&str|IngestionKey{asset:asset.into(),market:market.into(),symbol:symbol.into(),timeframe:"D".into(),physical_id: None,identity_map_revision: None};
         service.register(key("equity_kr","krx","005930"),"user_registration").unwrap();
         let before=std::fs::read(&service.path).unwrap();
         let requests=serde_json::to_value(service.snapshot()).unwrap();
@@ -5187,7 +5270,9 @@ mod tests {
                     market: "krx".into(),
                     symbol: "005930".into(),
                     timeframe: "D".into(),
-                },
+
+                    physical_id: None,
+                    identity_map_revision: None,},
                 "consumer_store_miss",
                 None,
                 None,
@@ -5275,7 +5360,9 @@ mod tests {
         let _owner=crate::series_ledger_store::test_owner(&root);
         crate::provider_bad_rows::tests::initialize(root.to_str().unwrap());
         let ts=integrity_date_timestamp("20260914").unwrap();
-        let key=|symbol: &str| IngestionKey {asset:"equity_kr".into(),market:"krx".into(),symbol:symbol.into(),timeframe:"W".into()};
+        let key=|symbol: &str| IngestionKey {asset:"equity_kr".into(),market:"krx".into(),symbol:symbol.into(),timeframe:"W".into(),
+                physical_id: None,
+                identity_map_revision: None,};
         let scope=|id: &str| ControlScope {request_id:Some(id.into()),..Default::default()};
         // Even a formerly manual request must not gain a new startup grant.
         let (old, _)=service.register_required(key("005930"),"user_registration",Some(ts),Some(ts)).unwrap();
@@ -5341,7 +5428,9 @@ mod tests {
             ("index_kr", "krx", "001", "Y", "20250101", "20260101"),
             ("equity_us", "us", "AAPL", "W", "20250106", "20261012"),
         ] {
-            let key = IngestionKey { asset: asset.into(), market: market.into(), symbol: symbol.into(), timeframe: period.into() };
+            let key = IngestionKey { asset: asset.into(), market: market.into(), symbol: symbol.into(), timeframe: period.into(),
+                             physical_id: None,
+                             identity_map_revision: None,};
             let mut body = RegistrationBody { asset: asset.into(), market: market.into(), symbol: symbol.into(), timeframe: period.into(),
                 required_start_ts: Some(integrity_date_timestamp(start).unwrap()),
                 required_end_ts: Some(integrity_date_timestamp(end).unwrap()) };
@@ -5370,7 +5459,9 @@ mod tests {
     fn datepin_registration_range_survives_reopen_and_rejects_conflicting_duplicate() {
         let (root, service) = service("datepin-persistence");
         crate::collection_targets::test_admit(&root, &["005930", "000660"], &[]);
-        let key = IngestionKey { asset: "equity_kr".into(), market: "krx".into(), symbol: "005930".into(), timeframe: "W".into() };
+        let key = IngestionKey { asset: "equity_kr".into(), market: "krx".into(), symbol: "005930".into(), timeframe: "W".into(),
+                         physical_id: None,
+                         identity_map_revision: None,};
         let start = Some(integrity_date_timestamp("20250106").unwrap());
         let end = Some(integrity_date_timestamp("20261005").unwrap());
         let (id, duplicate) = service.register_required(key.clone(), "user_registration", start, end).unwrap();
@@ -5419,7 +5510,9 @@ mod tests {
             std::fs::write(receipt_dir.join(format!("{}.json", crate::candle_csv::sha(coordinate.as_bytes()))),
                 json!({"execution_id":"datepin-fixture","coordinate":coordinate,"old_sha":null,
                        "wal_sha":null,"stage":"Settled","receiving":true}).to_string()).unwrap();
-            let key = IngestionKey { asset: asset.into(), market: "krx".into(), symbol: symbol.into(), timeframe: "W".into() };
+            let key = IngestionKey { asset: asset.into(), market: "krx".into(), symbol: symbol.into(), timeframe: "W".into(),
+                             physical_id: None,
+                             identity_map_revision: None,};
             let ts = Some(integrity_date_timestamp("20250106").unwrap());
             let (id, _) = state.candle_ingestion.register_required(key, "user_registration", ts, ts).unwrap();
             let reopened = CandleIngestionService::open(root.to_str().unwrap()).unwrap();
@@ -5468,7 +5561,9 @@ mod tests {
                     market: "krx".into(),
                     symbol: symbol.into(),
                     timeframe: "D".into(),
-                },
+
+                    physical_id: None,
+                    identity_map_revision: None,},
                 "consumer_store_miss",
                 None,
                 Some(represented_ts),
@@ -5502,7 +5597,9 @@ mod tests {
             market: "nas".into(),
             symbol: "NFLX".into(),
             timeframe: "1m".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         let (id, _) = service
             .register_required(
                 key.clone(),
@@ -5551,7 +5648,9 @@ mod tests {
             market: "nas".into(),
             symbol: "NFLX".into(),
             timeframe: "1m".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         let (id, _) = service
             .register_required(
                 key,
@@ -5712,7 +5811,9 @@ mod tests {
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &["000001"], &[]);
         crate::provider_bad_rows::tests::initialize(root.to_str().unwrap());
-        let key = |symbol: &str| IngestionKey {asset:"equity_kr".into(), market:"krx".into(), symbol:symbol.into(),timeframe:"W".into()};
+        let key = |symbol: &str| IngestionKey {asset:"equity_kr".into(), market:"krx".into(), symbol:symbol.into(),timeframe:"W".into(),
+                    physical_id: None,
+                    identity_map_revision: None,};
         let (auto,_) = service.register(key("000001"), crate::collection_targets::TARGET_REQUEST_SOURCE).unwrap();
         crate::candle_store::collection_gate::control(root.to_str().unwrap(), "drain").unwrap();
         let mut engine = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
@@ -5762,8 +5863,10 @@ mod tests {
         let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
         state.gateway_internal_url = url;
         let (id, _) = state.candle_ingestion.register_required(IngestionKey {
-            asset:"equity_kr".into(), market:"krx".into(), symbol:"005930".into(), timeframe:"W".into()
-        }, "consumer_store_miss", Some(integrity_date_timestamp("20260914").unwrap()),
+            asset:"equity_kr".into(), market:"krx".into(), symbol:"005930".into(), timeframe:"W".into(),
+
+            physical_id: None,
+            identity_map_revision: None,}, "consumer_store_miss", Some(integrity_date_timestamp("20260914").unwrap()),
             Some(integrity_date_timestamp("20260914").unwrap())).unwrap();
         let scope = ControlScope { request_id: Some(id.clone()), ..ControlScope::default() };
         state.candle_ingestion.start(&scope).unwrap();
@@ -5841,8 +5944,10 @@ mod tests {
         let start = Seoul.with_ymd_and_hms(2026,9,30,9,1,0).unwrap().timestamp();
         let end = Seoul.with_ymd_and_hms(2026,9,30,15,30,0).unwrap().timestamp();
         let (id, _) = state.candle_ingestion.register_required(IngestionKey {
-            asset:"equity_kr".into(),market:"krx".into(),symbol:"005930".into(),timeframe:"1m".into()
-        }, "consumer_store_miss", Some(start), Some(end)).unwrap();
+            asset:"equity_kr".into(),market:"krx".into(),symbol:"005930".into(),timeframe:"1m".into(),
+
+            physical_id: None,
+            identity_map_revision: None,}, "consumer_store_miss", Some(start), Some(end)).unwrap();
         state.candle_ingestion.start(&ControlScope { request_id: Some(id.clone()), ..ControlScope::default() }).unwrap();
         let state = Arc::new(state);
         let request = tokio::time::timeout(Duration::from_secs(10), async {
@@ -5910,7 +6015,9 @@ mod tests {
         let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&format!("http://{addr}")));
         state.gateway_internal_url = format!("http://{addr}");
         let ts = today.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-        let key = IngestionKey { asset: "index_kr".into(), market: "krx".into(), symbol: "001".into(), timeframe: "D".into() };
+        let key = IngestionKey { asset: "index_kr".into(), market: "krx".into(), symbol: "001".into(), timeframe: "D".into(),
+                         physical_id: None,
+                         identity_map_revision: None,};
         let (id, _) = state.candle_ingestion.register_required(key.clone(), "integrity_recollection", Some(ts), Some(ts)).unwrap();
         let request = state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
         let result = ingest_one(&state, &request).await.unwrap();
@@ -5958,7 +6065,9 @@ mod tests {
         let _owner = crate::series_ledger_store::test_owner(&root);
         std::fs::remove_file(root.join("shared/market-calendar/market-ledger.json")).unwrap();
         let ts = |y, m, d| Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap().timestamp();
-        let key = IngestionKey { asset:"index_kr".into(), market:"krx".into(), symbol:"001".into(), timeframe:"W".into() };
+        let key = IngestionKey { asset:"index_kr".into(), market:"krx".into(), symbol:"001".into(), timeframe:"W".into(),
+                     physical_id: None,
+                     identity_map_revision: None,};
         let (old, _) = service.register_required(key.clone(), "consumer_store_miss",
             Some(ts(2026,8,31)), Some(ts(2026,9,4))).unwrap();
         service.start(&ControlScope { request_id:Some(old.clone()), ..Default::default() }).unwrap();
@@ -6042,7 +6151,9 @@ mod tests {
             market: "krx".into(),
             symbol: "001".into(),
             timeframe: "D".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         let (id, _) = state
             .candle_ingestion
             .register_required(
@@ -6208,7 +6319,9 @@ mod tests {
         // non-resumable coverage_unattainable failure after saving 102 bars.
         let (minute_id, _) = state.candle_ingestion.register_required(
             IngestionKey { asset: "index_kr".into(), market: "krx".into(),
-                symbol: "001".into(), timeframe: "1m".into() },
+                symbol: "001".into(), timeframe: "1m".into(),
+                        physical_id: None,
+                        identity_map_revision: None,},
             "consumer_store_miss", Some(start), Some(end + 3 * 86400),
         ).unwrap();
         state.candle_ingestion.start(&ControlScope {
@@ -6295,7 +6408,9 @@ mod tests {
         let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"));
         state.gateway_internal_url = format!("http://{addr}");
         let ts = |y, m, d| Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap().timestamp();
-        let key = IngestionKey { asset:"index_kr".into(), market:"krx".into(), symbol:"001".into(), timeframe:"M".into() };
+        let key = IngestionKey { asset:"index_kr".into(), market:"krx".into(), symbol:"001".into(), timeframe:"M".into(),
+                     physical_id: None,
+                     identity_map_revision: None,};
         let (id, _) = state.candle_ingestion.register_required(key.clone(), "integrity_recollection",
             Some(ts(2021, 7, 13)), Some(ts(2026, 8, 30))).unwrap();
         let mut request = state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
@@ -6432,7 +6547,9 @@ mod tests {
                     market: "krx".into(),
                     symbol: "001".into(),
                     timeframe: "D".into(),
-                },
+
+                    physical_id: None,
+                    identity_map_revision: None,},
                 "consumer_store_miss",
                 None,
                 Some(represented_ts),
@@ -6628,7 +6745,9 @@ mod tests {
                     market: "krx".into(),
                     symbol: "001".into(),
                     timeframe: "D".into(),
-                },
+
+                    physical_id: None,
+                    identity_map_revision: None,},
                 "consumer_store_miss",
                 None,
                 Some(old_ts),
@@ -6786,7 +6905,9 @@ mod tests {
             market: "krx".into(),
             symbol: "001".into(),
             timeframe: "D".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         let (first_id, _) = service
             .register_required(key.clone(), "consumer_store_miss", None, Some(old_ts))
             .unwrap();
@@ -7131,7 +7252,9 @@ mod tests {
                     market: market.into(),
                     symbol: symbol.into(),
                     timeframe: timeframe.into(),
-                },
+
+                    physical_id: None,
+                    identity_map_revision: None,},
                 "consumer_store_miss",
                 None,
                 Some(required_end_ts),
@@ -7346,7 +7469,9 @@ mod tests {
     async fn integrity_recollection_rejects_unassigned_provider_without_transport() {
         assert_recollection_rejected_without_transport(
             IngestionKey { asset: "bond_security".into(), market: "krx".into(),
-                symbol: "KR103502GA34".into(), timeframe: "D".into() },
+                symbol: "KR103502GA34".into(), timeframe: "D".into(),
+                        physical_id: None,
+                        identity_map_revision: None,},
             StatusCode::BAD_REQUEST,
             "B recollection permits assigned candle providers only",
         ).await;
@@ -7356,7 +7481,9 @@ mod tests {
     async fn integrity_recollection_rejects_us_daily_without_transport() {
         assert_recollection_rejected_without_transport(
             IngestionKey { asset: "equity_us".into(), market: "nas".into(),
-                symbol: "AAPL".into(), timeframe: "D".into() },
+                symbol: "AAPL".into(), timeframe: "D".into(),
+                        physical_id: None,
+                        identity_map_revision: None,},
             StatusCode::CONFLICT,
             "US equity D belongs to the F daily-prefilter pipeline",
         ).await;
@@ -7373,7 +7500,9 @@ mod tests {
                     market: "krx".into(),
                     symbol: "005930".into(),
                     timeframe: "1m".into(),
-                },
+
+                    physical_id: None,
+                    identity_map_revision: None,},
                 "integrity_recollection",
                 Some(1_788_508_800),
                 Some(1_791_100_800),
@@ -7424,7 +7553,9 @@ mod tests {
                         market: "krx".into(),
                         symbol: format!("{index:06}"),
                         timeframe: "D".into(),
-                    },
+
+                        physical_id: None,
+                        identity_map_revision: None,},
                     "consumer_store_miss",
                 )
                 .unwrap();
@@ -7436,7 +7567,9 @@ mod tests {
                     market: "krx".into(),
                     symbol: "001".into(),
                     timeframe: "D".into(),
-                },
+
+                    physical_id: None,
+                    identity_map_revision: None,},
                 "consumer_store_miss",
             )
             .unwrap();
@@ -7468,7 +7601,9 @@ mod tests {
                     market: "krx".into(),
                     symbol: "001".into(),
                     timeframe: "D".into(),
-                },
+
+                    physical_id: None,
+                    identity_map_revision: None,},
                 "consumer_store_miss",
             )
             .unwrap();
@@ -7604,6 +7739,8 @@ mod tests {
                 market: "us".into(),
                 symbol: "BRK.B".into(),
                 timeframe: "1d".into(),
+                physical_id: None,
+                identity_map_revision: None,
             },
             Some(100),
             Some(200),
@@ -7623,6 +7760,8 @@ mod tests {
                 market: "us".into(),
                 symbol: "BRK.B".into(),
                 timeframe: "D".into(),
+                physical_id: None,
+                identity_map_revision: None,
             },
             Some(50),
             Some(250),
@@ -7646,7 +7785,9 @@ mod tests {
             market: "us".into(),
             symbol: "AAPL".into(),
             timeframe: "D".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         service
             .register(key.clone(), "consumer_store_miss")
             .unwrap();
@@ -7685,7 +7826,9 @@ mod tests {
             market: "krx".into(),
             symbol: "005930".into(),
             timeframe: "D".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         let (id, _) = service
             .register_required(key.clone(), "consumer_store_miss", Some(200), Some(300))
             .unwrap();
@@ -7720,7 +7863,9 @@ mod tests {
             market: "us".into(),
             symbol: "SPX".into(),
             timeframe: "D".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         let (id, _) = service
             .register_required(key.clone(), "consumer_store_miss", Some(200), Some(300))
             .unwrap();
@@ -8290,7 +8435,9 @@ mod tests {
                         market: "krx".into(),
                         symbol: "001".into(),
                         timeframe: timeframe.into(),
-                    },
+
+                        physical_id: None,
+                        identity_map_revision: None,},
                     "consumer_store_miss",
                     None,
                     Some(required_end),
@@ -8437,7 +8584,9 @@ mod tests {
                     market: "krx".into(),
                     symbol: "001".into(),
                     timeframe: "D".into(),
-                },
+
+                    physical_id: None,
+                    identity_map_revision: None,},
                 "consumer_store_miss",
                 None,
                 Some(previous),
@@ -8546,7 +8695,9 @@ mod tests {
                     market: "krx".into(),
                     symbol: "001".into(),
                     timeframe: "D".into(),
-                },
+
+                    physical_id: None,
+                    identity_map_revision: None,},
                 "consumer_store_miss",
             )
             .unwrap();
@@ -8674,7 +8825,9 @@ mod tests {
             market: "cme".into(),
             symbol: "@NQ_FRONT".into(),
             timeframe: "D".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         let row = Candle::new(1_788_220_800, 10.0, 12.0, 9.0, 11.0, 1.0);
         assert_eq!(
             merge_write(&root.to_string_lossy(), &key, "NQU26", "fixture", &[row])
@@ -9014,7 +9167,9 @@ mod tests {
         let key = IngestionKey {
             asset: "equity_us".into(), market: "us".into(),
             symbol: "AAPL".into(), timeframe: "5m".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         let (id, _) = service.register_required(key, "user_registration", None, None).unwrap();
         service.start(&ControlScope { request_id: Some(id.clone()), ..Default::default() }).unwrap();
         let manual = BTreeSet::from([id.clone()]);
@@ -9092,7 +9247,9 @@ mod tests {
             let url = format!("http://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
-            let key = IngestionKey { asset: "equity_us".into(), market: "us".into(), symbol: "AAPL".into(), timeframe: period.clone() };
+            let key = IngestionKey { asset: "equity_us".into(), market: "us".into(), symbol: "AAPL".into(), timeframe: period.clone(),
+                             physical_id: None,
+                             identity_map_revision: None,};
             let (initial, _) = state.candle_ingestion.register_required(
                 key, "user_registration", Some(expected_ts), Some(expected_ts + i64::from(ncnt) * 60),
             ).unwrap();
@@ -9230,7 +9387,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let state = Arc::new(offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url)));
         let miss = |timeframe: &str| Json(StoreMissBody {
-            key: HistoricalKey { asset: AssetClass::EquityUs, market: "us".into(), symbol: "AAPL".into(), timeframe: timeframe.into() },
+            key: HistoricalKey { asset: AssetClass::EquityUs, market: "us".into(), symbol: "AAPL".into(), timeframe: timeframe.into(), physical_id: None, identity_map_revision: None },
             required_start_ts: None,
             required_end_ts: None,
         });
@@ -9266,7 +9423,7 @@ mod tests {
             let (root,_service)=service("unit2-latest-bad");let _owner=crate::series_ledger_store::test_owner(&root);
             let root_str=root.to_str().unwrap();crate::collection_targets::test_admit(&root,&["005930"],&[]);
             crate::provider_bad_rows::tests::initialize(root_str);
-            let key=IngestionKey{asset:"equity_kr".into(),market:"krx".into(),symbol:"005930".into(),timeframe:"W".into()};
+            let key=IngestionKey{asset:"equity_kr".into(),market:"krx".into(),symbol:"005930".into(),timeframe:"W".into(),physical_id: None,identity_map_revision: None};
             let earlier=Candle::new(integrity_date_timestamp("20021230").unwrap(),100.,110.,90.,105.,10.);
             let latest=Candle::new(integrity_date_timestamp("20030102").unwrap(),140.,150.,130.,145.,10.);
             let other=Candle::new(integrity_date_timestamp("20030109").unwrap(),200.,210.,190.,205.,10.);
@@ -9304,7 +9461,9 @@ mod tests {
         let _owner = crate::series_ledger_store::test_owner(&root);
         let root_str = root.to_str().unwrap();
         crate::collection_targets::test_admit(&root, &["005930"], &[]);
-        let key = IngestionKey { asset:"equity_kr".into(),market:"krx".into(),symbol:"005930".into(),timeframe:"W".into() };
+        let key = IngestionKey { asset:"equity_kr".into(),market:"krx".into(),symbol:"005930".into(),timeframe:"W".into(),
+                  physical_id: None,
+                  identity_map_revision: None,};
         assert!(store_path(root_str, &key, "005930").is_err(), "global equity rejection stays intact");
         let coordinate = "candle-store/krx/W/005930.csv";
         crate::candle_store::period_reset::reset(root_str, "u30-restart", &[coordinate.into()]).unwrap();
@@ -9383,13 +9542,13 @@ mod tests {
         let maintenance = crate::candle_store::collection_gate::maintenance(root_str).unwrap();
         assert!(stage_page_and_commit(root_str, &id, &key, "005930", &first.source, &[], true).await.is_err());
         drop(maintenance);
-        let excluded = IngestionKey { symbol:"008500".into(), ..key };
+        let excluded = IngestionKey { symbol:"008500".into(), ..key};
         assert!(stage_page_and_commit(root_str, &id, &excluded, "008500", &first.source, &[], true)
             .await.unwrap_err().to_string().contains("excluded"));
         assert_eq!(std::fs::read(&path).unwrap(), committed);
         let marker = path.with_extension("csv.recovery-conflict");
         std::fs::write(&marker, "synthetic isolation").unwrap();
-        let allowed = IngestionKey { symbol:"005930".into(), ..excluded };
+        let allowed = IngestionKey { symbol:"005930".into(), ..excluded};
         assert_eq!(stage_page_and_commit(root_str, &id, &allowed, "005930", &first.source, &[], true)
             .await.unwrap(), 1);
         assert_eq!(crate::candle_csv::read(&path).unwrap(), vec![chosen]);
@@ -9408,7 +9567,9 @@ mod tests {
             market: "krx".into(),
             symbol: "001".into(),
             timeframe: "D".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         let first = Candle::new(1_788_220_800, 10.0, 12.0, 9.0, 11.0, 1.0);
         let second = Candle::new(1_788_307_200, 11.0, 13.0, 10.0, 12.0, 2.0);
         let invalid = Candle::new(1_788_307_200, 11.0, 10.0, 9.0, 12.0, 2.0);
@@ -9468,7 +9629,9 @@ mod tests {
             market: "us".into(),
             symbol: "SPI@SPX".into(),
             timeframe: "D".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         let canonical = store_path(&root.to_string_lossy(), &key, "SPI@SPX").unwrap();
         assert_eq!(
             stage_page_and_commit(
@@ -9583,7 +9746,9 @@ mod tests {
                 market: market.into(),
                 symbol: symbol.into(),
                 timeframe: timeframe.into(),
-            };
+
+                physical_id: None,
+                identity_map_revision: None,};
             let first = service.register(key.clone(), "user_registration").unwrap();
             let second = service.register(key, "user_registration").unwrap();
             assert!(!first.1, "{asset}");
@@ -9597,7 +9762,9 @@ mod tests {
                     market: "kr".into(),
                     symbol: "KR_BOND_10Y".into(),
                     timeframe: "D".into(),
-                },
+
+                    physical_id: None,
+                    identity_map_revision: None,},
                 "user_registration",
             )
             .unwrap_err();
@@ -9609,7 +9776,9 @@ mod tests {
             market: "us".into(),
             symbol: "MSFT".into(),
             timeframe: "1m".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         let miss = service
             .register(key.clone(), "consumer_store_miss")
             .unwrap();
@@ -9638,7 +9807,9 @@ mod tests {
             market: "krx".into(),
             symbol: "KR2033022D33".into(),
             timeframe: "D".into(),
-        };
+
+            physical_id: None,
+            identity_map_revision: None,};
         service.register_seed_manifest().unwrap();
         service.register(key, "user_registration").unwrap();
         let matching = service
@@ -9706,7 +9877,9 @@ mod tests {
     async fn w3c_merge_write_rejects_fresh_duplicates_before_wal_dedup() {
         let (root, _) = service("w3c-duplicates");
         let _owner = crate::series_ledger_store::test_owner(&root);
-        let key = IngestionKey {asset:"index_us".into(),market:"us".into(),symbol:"SPI@SPX".into(),timeframe:"M".into()};
+        let key = IngestionKey {asset:"index_us".into(),market:"us".into(),symbol:"SPI@SPX".into(),timeframe:"M".into(),
+                physical_id: None,
+                identity_map_revision: None,};
         let row=Candle::new(1_767_225_600,100.,125.,99.,120.,7.);
         let result=merge_write(root.to_str().unwrap(),&key,"SPI@SPX","ls:t3518",&[row,row]).await;
         assert!(result.is_err(), "fresh duplicate labels must be quarantined before dedup: {result:?}");
@@ -9719,7 +9892,9 @@ mod tests {
         let (root, _) = service("w3c-permit");
         let owner = crate::series_ledger_store::test_owner(&root);
         let lease=owner.try_exclusive(crate::series_ledger_store::ExclusivePurpose::ReconcileLegacy).unwrap();
-        let key = IngestionKey {asset:"index_us".into(),market:"us".into(),symbol:"SPI@SPX".into(),timeframe:"M".into()};
+        let key = IngestionKey {asset:"index_us".into(),market:"us".into(),symbol:"SPI@SPX".into(),timeframe:"M".into(),
+                physical_id: None,
+                identity_map_revision: None,};
         let row=Candle::new(1_767_225_600,100.,125.,99.,120.,7.);
         assert!(merge_write(root.to_str().unwrap(),&key,"SPI@SPX","ls:t3518",&[row]).await.is_err());
         assert!(!store_path(root.to_str().unwrap(),&key,"SPI@SPX").unwrap().exists());
@@ -9732,3 +9907,7 @@ mod tests {
 }
 
 // C2-F1 exercises the actual registration gate against native official inputs.
+
+#[cfg(test)]
+#[path = "candle_ingestion/tests/b33b_s2c.rs"]
+mod b33b_s2c_tests;

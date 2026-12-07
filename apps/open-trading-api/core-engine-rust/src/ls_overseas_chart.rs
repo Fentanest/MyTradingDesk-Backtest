@@ -1674,6 +1674,8 @@ async fn build_chart(
                         market: "us".to_string(),
                         symbol: symbol.to_string(),
                         timeframe: timeframe.clone(),
+                        physical_id: None,
+                        identity_map_revision: None,
                     },
                     history_floor_ts,
                     history_ceil_ts,
@@ -1914,6 +1916,8 @@ async fn build_chart(
                         market: "us".to_string(),
                         symbol: symbol.to_string(),
                         timeframe: period.to_string(),
+                        physical_id: None,
+                        identity_map_revision: None,
                     },
                     store_floor,
                     Some(ceil_ts),
@@ -2138,6 +2142,8 @@ pub(crate) fn load_us_store_proven(
         market: "us".to_string(),
         symbol: symbol.to_string(),
         timeframe: period,
+        physical_id: None,
+        identity_map_revision: None,
     };
     state
         .historical_candles
@@ -5159,6 +5165,8 @@ mod tests {
             market: "us".to_string(),
             symbol: "AAPL".to_string(),
             timeframe: period.to_string(),
+            physical_id: None,
+            identity_map_revision: None,
         };
         let mut rows =
             match crate::historical_reader::read_required(root, key, None, None, &TestSink) {

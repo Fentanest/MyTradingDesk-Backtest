@@ -101,6 +101,8 @@ pub fn read(
         market,
         symbol,
         timeframe,
+        physical_id: None,
+        identity_map_revision: None,
     };
     let authority = crate::historical_reader::HistoricalAuthorityProof::capture(data_root)?;
     let snapshot = crate::historical_reader::HistoricalReadSnapshot::new(authority);
@@ -131,7 +133,7 @@ pub(crate) fn read_optional(
     let asset=match market.as_str(){"krx"=>crate::historical_reader::AssetClass::IndexKr,
         "us"=>crate::historical_reader::AssetClass::IndexUs,_=>return Err("unsupported optional index market".into())};
     let _authority=crate::historical_reader::HistoricalAuthorityProof::capture(data_root)?;
-    let key=crate::historical_reader::HistoricalKey{asset,market:market.clone(),symbol,timeframe:physical};
+    let key=crate::historical_reader::HistoricalKey{asset,market:market.clone(),symbol,timeframe:physical, physical_id: None, identity_map_revision: None };
     if crate::historical_reader::read_optional(data_root,key,true).map_err(|e|e.to_string())?.is_none(){return Ok(vec![]);}
     read(cache,data_root,&market,timeframe,target)
 }

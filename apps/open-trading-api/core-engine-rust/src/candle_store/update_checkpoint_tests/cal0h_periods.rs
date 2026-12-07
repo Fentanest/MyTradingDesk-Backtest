@@ -1295,7 +1295,9 @@ async fn k2_u30_weekly_response_survives_calendar_gap_and_missing_period() {
     let state = fixture_engine_with_gateway(&root, None, &gateway.url);
     let request = IngestionRequest {
         request_id: "k2-u30-weekly".into(),
-        key: IngestionKey { asset: "equity_kr".into(), market: "krx".into(), symbol: "005930".into(), timeframe: "W".into() },
+        key: IngestionKey { asset: "equity_kr".into(), market: "krx".into(), symbol: "005930".into(), timeframe: "W".into(),
+                       physical_id: None,
+                       identity_map_revision: None,},
         source: "kis".into(), request_source: "consumer_store_miss".into(), seed_depth_days: 30,
         required_start_ts: Some(candle("1984-12-31").ts), required_end_ts: Some(candle("1985-01-07").ts),
         resolver: None, state: RequestState::Running, attempt: 1, progress_percent: 0,
@@ -1352,7 +1354,9 @@ async fn u28b_f1_m7_queue_preserves_supplied_period_buckets() {
     let state = fixture_engine_with_gateway(&root, None, &gateway.url);
     let request = IngestionRequest {
         request_id: "u28b-f1-m7".into(),
-        key: IngestionKey { asset: "equity_kr".into(), market: "krx".into(), symbol: "000001".into(), timeframe: "W".into() },
+        key: IngestionKey { asset: "equity_kr".into(), market: "krx".into(), symbol: "000001".into(), timeframe: "W".into(),
+                       physical_id: None,
+                       identity_map_revision: None,},
         source: "kis".into(), request_source: "consumer_store_miss".into(), seed_depth_days: 30,
         required_start_ts: Some(candle(&closed.to_string()).ts), required_end_ts: Some(candle(&end.to_string()).ts),
         resolver: None, state: RequestState::Running, attempt: 1, progress_percent: 0,
@@ -1476,7 +1480,9 @@ async fn u30_archived_weekly_depth_preserves_raw_buckets_and_terminal_price_guar
     let state = fixture_engine_with_gateway(&root, None, &url);
     let mut request = IngestionRequest {
         request_id:"u30-depth".into(),
-        key:IngestionKey { asset:"equity_kr".into(),market:"krx".into(),symbol:"005930".into(),timeframe:"W".into() },
+        key:IngestionKey { asset:"equity_kr".into(),market:"krx".into(),symbol:"005930".into(),timeframe:"W".into(),
+               physical_id: None,
+               identity_map_revision: None,},
         source:"kis:primary".into(),request_source:"user_registration".into(),seed_depth_days:30,
         required_start_ts:Some(candle("1984-12-31").ts),required_end_ts:Some(candle("2026-10-05").ts),
         resolver:None,state:RequestState::Running,attempt:0,progress_percent:0,checkpoint:Checkpoint::default(),

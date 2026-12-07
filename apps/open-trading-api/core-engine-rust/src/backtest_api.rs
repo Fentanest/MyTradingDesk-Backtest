@@ -1191,6 +1191,7 @@ async fn execute_backtest(
     )
     .map(|mut result| {
         result.preroll_diagnostics = load_summary.preroll_diagnostics;
+        result.data_warnings.extend(load_summary.data_warnings);
         result
     })
     .map_err(|err| err.to_string()))

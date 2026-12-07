@@ -81,7 +81,7 @@ pub(crate) struct ProvenAlias {
     pub evidence: AliasEvidence,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IdentityRecord {
     security_key: UsSecurityKey,
@@ -156,6 +156,12 @@ impl IdentityRecord {
 
     pub fn aliases(&self) -> &[ProvenAlias] {
         &self.aliases
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_aliases(mut self, aliases: Vec<ProvenAlias>) -> Self {
+        self.aliases = aliases;
+        self
     }
 
     fn validate(&self) -> Result<()> {
@@ -266,6 +272,22 @@ impl IdentityMap {
         &self.records
     }
 
+    pub fn record(&self, key: &UsSecurityKey) -> Option<&IdentityRecord> {
+        self.records
+            .iter()
+            .find(|record| &record.security_key == key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_map(records: Vec<IdentityRecord>) -> Self {
+        Self {
+            schema_version: 1,
+            revision: 1,
+            registry_revision: "test-registry".into(),
+            records,
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.schema_version == 1
@@ -300,10 +322,23 @@ impl IdentityMap {
                 let claims = claims.entry((symbol, exchange)).or_default();
                 for &(other_from, other_to, other_state, other_index) in claims.iter() {
                     if ordered(from, other_to) && ordered(other_from, to) {
+                        // Two concurrently valid rows for one ticker are only
+                        // admissible when both sides are already flagged for a
+                        // concrete conflict. Distinct SEC identity alone never
+                        // permits an unflagged overlap: that would let the
+                        // resolver silently pick one life.
                         ensure!(
                             index != other_index
-                                && record.conflict_state == ConflictState::OverlappingAliasConflict
-                                && other_state == ConflictState::OverlappingAliasConflict,
+                                && matches!(
+                                    record.conflict_state,
+                                    ConflictState::OverlappingAliasConflict
+                                        | ConflictState::SameCikSecurityAmbiguous
+                                )
+                                && matches!(
+                                    other_state,
+                                    ConflictState::OverlappingAliasConflict
+                                        | ConflictState::SameCikSecurityAmbiguous
+                                ),
                             "overlapping US ticker aliases"
                         );
                     }
@@ -401,6 +436,23 @@ impl IdentityMapStore {
 
     pub fn register(&self, record: IdentityRecord) -> Result<u64> {
         self.commit(|map| {
+            map.records.push(record);
+            Ok(())
+        })
+    }
+
+    /// Register a new security key and mark every overlapping record in the
+    /// same atomic ledger replacement. A conflicting observation must never be
+    /// published with only one side flagged (§3-1 case 5).
+    pub(crate) fn register_with_conflicts(
+        &self,
+        record: IdentityRecord,
+        conflicts: &[(UsSecurityKey, ConflictState)],
+    ) -> Result<u64> {
+        self.commit(|map| {
+            for (key, state) in conflicts {
+                map.record_mut(key)?.conflict_state = *state;
+            }
             map.records.push(record);
             Ok(())
         })

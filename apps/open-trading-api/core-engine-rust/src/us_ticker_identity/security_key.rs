@@ -67,6 +67,12 @@ impl From<UsSecurityKey> for String {
     }
 }
 
+impl std::fmt::Display for UsSecurityKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
 pub(super) fn digits(raw: &str, count: usize) -> bool {
     raw.len() == count && raw.bytes().all(|b| b.is_ascii_digit())
 }

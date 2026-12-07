@@ -24,6 +24,14 @@ import httpx
 from kis_backtest.models.market_data import Bar, IndexBar
 
 from .canonical_read import read_canonical_text
+from .us_identity import (
+    WARNING_HISTORICAL_LIFECYCLE_SELECTED,
+    ResolveError,
+    classify_row_for_record,
+    detect_layout,
+    record_identity_warnings,
+    resolve_us_coordinate,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +168,7 @@ class HistoricalCandleStore:
         timeout: float = 10.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        self.data_root = data_root
         self.root = data_root / "candle-store"
         self.core_engine_url = core_engine_url.rstrip("/")
         self.timeout = timeout
@@ -173,6 +182,7 @@ class HistoricalCandleStore:
         timeframe = normalize_timeframe(interval)
         if timeframe not in DAILY_TIMEFRAMES or not symbols:
             return None
+        layout = detect_layout(self.data_root) if market == "us" else None
         latest = []
         for symbol in symbols:
             symbol = symbol.strip().upper()
@@ -183,7 +193,12 @@ class HistoricalCandleStore:
                 raise ValueError("종목 코드를 확인하세요")
             if is_trashed(self.root.parent, market, symbol):
                 return None
-            path = self.root / physical / timeframe / f"{symbol}.csv"
+            security_key = None
+            if layout is not None and layout.by_id:
+                security_key = self._current_us_security_key(symbol)
+                if security_key is None:
+                    return None
+            path = self._physical_path(physical, timeframe, symbol, security_key)
             if not path.is_file():
                 return None
             lines = read_canonical_text(path).splitlines()
@@ -201,7 +216,7 @@ class HistoricalCandleStore:
                          date(bucket.year, bucket.month, 1) if timeframe == "M" else date(bucket.year, 1, 1))
                 last = (first + timedelta(days=6) if timeframe == "W" else
                         date(bucket.year, bucket.month, monthrange(bucket.year, bucket.month)[1]) if timeframe == "M" else date(bucket.year, 12, 31))
-                daily_path = self.root / physical / "D" / f"{symbol}.csv"
+                daily_path = self._physical_path(physical, "D", symbol, security_key)
                 if not daily_path.is_file():
                     return None
                 found = None
@@ -218,17 +233,70 @@ class HistoricalCandleStore:
             latest.append(found)
         return min(latest)
 
-    def has_equity_period(self, market, symbol, period):
+    def _physical_path(self, physical, timeframe, symbol, security_key):
+        if security_key is None:
+            return self.root / physical / timeframe / f"{symbol}.csv"
+        return self.root / "us" / "by-id" / timeframe / f"{security_key}.csv"
+
+    def _current_us_security_key(self, symbol):
+        today = datetime.now(ET).date()
+        try:
+            resolved = resolve_us_coordinate(self.data_root, symbol, None, today, today)
+        except ResolveError as exc:
+            if exc.code.endswith(
+                ("no_active_ticker_lifecycle", "prior_ticker_lifecycle_unregistered")
+            ):
+                return None
+            raise CandleStoreDataError(str(exc)) from exc
+        return resolved.security_key.as_str()
+
+    def _resolve_us(self, symbol, start_date, end_date, *, record=True):
+        try:
+            resolved = resolve_us_coordinate(
+                self.data_root, symbol, None, start_date, end_date
+            )
+        except ResolveError as exc:
+            raise CandleStoreDataError(str(exc)) from exc
+        if record:
+            record_identity_warnings(resolved.warnings)
+        return resolved
+
+    def has_equity_period(self, market, symbol, period, *, start_date=None, end_date=None):
+        if market.strip().lower() == "us":
+            layout = detect_layout(self.data_root)
+            if layout.by_id:
+                today = datetime.now(ET).date()
+                start = start_date or end_date or today
+                try:
+                    resolved = resolve_us_coordinate(
+                        self.data_root, symbol, None, start, end_date or start
+                    )
+                except ResolveError as exc:
+                    if exc.code.endswith(
+                        ("no_active_ticker_lifecycle", "prior_ticker_lifecycle_unregistered")
+                    ):
+                        return False
+                    raise CandleStoreDataError(str(exc)) from exc
+                path = self.root / "us" / "by-id" / _safe_component(period) / f"{resolved.security_key.as_str()}.csv"
+                metadata = _source_metadata(path)
+                return metadata is not None and metadata.st_size > 0
         path = self.root / _safe_component(market) / _safe_component(period) / f"{_safe_component(symbol.upper())}.csv"
         metadata = _source_metadata(path)
         return metadata is not None and metadata.st_size > 0
 
-    async def native_minute_labels(self, market, symbol, timeframe):
+    async def native_minute_labels(self, market, symbol, timeframe, *, start_date=None, end_date=None):
         """Canonical native label history; no range padding/ingestion for metadata."""
         market = market.strip().lower()
         symbol = _safe_component(symbol.upper().removeprefix('A') if market == 'krx' else symbol.upper())
+        if start_date is None and end_date is None:
+            today = datetime.now(ET).date()
+            start_date, end_date = today, today
+        elif start_date is None:
+            start_date = end_date
+        elif end_date is None:
+            end_date = start_date
         rows = await self._fetch(asset='equity_us' if market == 'us' else 'equity_kr', market=market,
-                                 symbol=symbol,timeframe=normalize_timeframe(timeframe),start_date=date.min,end_date=date.max,
+                                 symbol=symbol,timeframe=normalize_timeframe(timeframe),start_date=start_date,end_date=end_date,
                                  index=False,execution=True,label_history=True)
         zone = self._wall_zone(market,normalize_timeframe(timeframe))
         return [int(row.time.replace(tzinfo=zone).timestamp()) for row in rows]
@@ -342,19 +410,33 @@ class HistoricalCandleStore:
         symbol = _safe_component(symbol)
         if not index and is_trashed(self.root.parent, "us" if market == "us" else "kr", symbol):
             raise CandleStoreRangeError(asset, market, symbol, timeframe, start_date, end_date, not_collected="휴지통")
-        path = self.root
+        resolved = None
+        if not index and market == "us" and detect_layout(self.data_root).by_id:
+            resolved = self._resolve_us(
+                symbol, start_date, end_date, record=not label_history
+            )
+        security_key = None if resolved is None else resolved.security_key.as_str()
         if index:
+            path = self.root
             path = path / "index"
-        path = path / market / timeframe / f"{symbol}.csv"
+            path = path / market / timeframe / f"{symbol}.csv"
+        else:
+            path = self._physical_path(market, timeframe, symbol, security_key)
         metadata = _source_metadata(path)
         if metadata is None or metadata.st_size == 0:
+            if resolved is not None and WARNING_HISTORICAL_LIFECYCLE_SELECTED in resolved.warnings:
+                raise CandleStoreDataError("historical_data_unavailable: ticker_lifecycle_unproven")
             if label_history:
                 return []
             await self._raise_range(
-                asset, market, symbol, timeframe, start_date, end_date
+                asset, market, symbol, timeframe, start_date, end_date,
+                physical_id=security_key,
+                identity_map_revision=None if resolved is None else resolved.identity_map_revision,
             )
 
         zone = self._wall_zone(market, timeframe)
+        from .preroll import current as preroll
+        preroll_active = preroll.get() is not None
         bars: list[Bar] = []
         previous_ts: int | None = None
         try:
@@ -385,21 +467,36 @@ class HistoricalCandleStore:
                 if timeframe in DAILY_TIMEFRAMES
                 else instant.astimezone(zone).replace(tzinfo=None)
             )
-            bars.append(
-                Bar(
-                    time=wall,
-                    open=values[0],
-                    high=values[1],
-                    low=values[2],
-                    close=values[3],
-                    volume=values[4],
-                )
+            bar = Bar(
+                time=wall,
+                open=values[0],
+                high=values[1],
+                low=values[2],
+                close=values[3],
+                volume=values[4],
             )
+            if resolved is not None:
+                if (
+                    classify_row_for_record(
+                        self.data_root, resolved.record, timeframe, bar
+                    )
+                    is not None
+                ):
+                    continue
+                if not label_history:
+                    day = bar.time.date()
+                    if day > resolved.effective_end:
+                        continue
+                    # Warm-up rows of the same proven life stay for preroll SMA
+                    # windows; classify above already removed rows before
+                    # valid_from and every other unproven row.
+                    if not (preroll_active and execution) and day < resolved.effective_start:
+                        continue
+            bars.append(bar)
 
-        from .preroll import current as preroll
         if label_history:
             return bars  # Full validated history for a forming reference.
-        if preroll.get() is not None and execution:
+        if preroll_active and execution:
             if not index and timeframe in DAILY_TIMEFRAMES:
                 # Match Native's period view for older KST-midnight labels
                 # and multiple provider labels in the same period.
@@ -421,22 +518,30 @@ class HistoricalCandleStore:
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise CandleStoreError('provider_gap_state_unavailable: backing proof unavailable') from exc
         slack = timedelta(days={"W": 10, "M": 35, "Y": 366}.get(timeframe, 4))
+        range_start = start_date if resolved is None else resolved.effective_start
+        range_end = end_date if resolved is None else resolved.effective_end
         if (
             not bars
-            or bars[0].time.date() > start_date + slack
-            or bars[-1].time.date() < end_date - slack
+            or bars[0].time.date() > range_start + slack
+            or bars[-1].time.date() < range_end - slack
         ):
             missing = set()
             if bars:
-                missing = {start_date + timedelta(days=n) for n in range((end_date-start_date).days+1)
-                           if start_date + timedelta(days=n) < bars[0].time.date() or start_date + timedelta(days=n) > bars[-1].time.date()}
+                missing = {range_start + timedelta(days=n) for n in range((range_end-range_start).days+1)
+                           if range_start + timedelta(days=n) < bars[0].time.date() or range_start + timedelta(days=n) > bars[-1].time.date()}
             if gap_input is None or not await gap_input.explained(self, market, symbol, timeframe, missing):
-                await self._raise_range(asset, market, symbol, timeframe, start_date, end_date)
+                await self._raise_range(
+                    asset, market, symbol, timeframe, start_date, end_date,
+                    physical_id=security_key,
+                    identity_map_revision=None if resolved is None else resolved.identity_map_revision,
+                )
         selected = [bar for bar in bars if label_in_requested_window(
-            bar.time, start_date, end_date, timeframe=timeframe)]
+            bar.time, range_start, range_end, timeframe=timeframe)]
         if not selected:
             await self._raise_range(
-                asset, market, symbol, timeframe, start_date, end_date
+                asset, market, symbol, timeframe, start_date, end_date,
+                physical_id=security_key,
+                identity_map_revision=None if resolved is None else resolved.identity_map_revision,
             )
         return selected
 
@@ -454,6 +559,9 @@ class HistoricalCandleStore:
         timeframe: str,
         start_date: date,
         end_date: date,
+        *,
+        physical_id: str | None = None,
+        identity_map_revision: int | None = None,
     ) -> None:
         zone = self._wall_zone(market, timeframe)
         start = datetime.combine(start_date, time.min, zone)
@@ -463,6 +571,15 @@ class HistoricalCandleStore:
         not_collected: str | None = None
         ingestion_state: str | None = None
         ingestion_error_class: str | None = None
+        key = {
+            "asset": asset,
+            "market": market,
+            "symbol": symbol,
+            "timeframe": timeframe,
+        }
+        if physical_id is not None:
+            key["physical_id"] = physical_id
+            key["identity_map_revision"] = identity_map_revision
         try:
             async with httpx.AsyncClient(
                 timeout=self.timeout,
@@ -471,12 +588,7 @@ class HistoricalCandleStore:
                 response = await client.post(
                     f"{self.core_engine_url}/internal/candles/ingestion/store-misses",
                     json={
-                        "key": {
-                            "asset": asset,
-                            "market": market,
-                            "symbol": symbol,
-                            "timeframe": timeframe,
-                        },
+                        "key": key,
                         "required_start_ts": int(start.timestamp()),
                         "required_end_ts": int(end.timestamp()),
                     },

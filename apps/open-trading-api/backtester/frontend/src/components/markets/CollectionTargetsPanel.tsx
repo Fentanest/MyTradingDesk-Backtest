@@ -16,6 +16,15 @@ const minuteLabel = (enabled: boolean) => enabled ? minuteOnLabel : minuteOffLab
 type MinuteFilter = "all" | "minute" | "period";
 const rowStyle = { display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" } as const;
 
+// `by-id` rows carry both the immutable `security_key` and its current ticker.
+// Show the ticker as the primary label and a compact key badge so two lives of
+// one ticker stay distinguishable. `item.symbol` remains the row identity.
+function identityBadge(item: { security_key?: string | null; cik?: string | null }) {
+  if (!item.security_key) return null;
+  const label = item.cik ? `CIK ${item.cik}` : item.security_key.length > 20 ? `${item.security_key.slice(0, 17)}…` : item.security_key;
+  return <span className="ds-muted" title={item.security_key}> · {label}</span>;
+}
+
 export function CollectionTargetsPanel() {
   const [market, setMarket] = useState<Market>("kr");
   const [token, setToken] = useState("");
@@ -276,7 +285,7 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
       <div className="ds-table-scroll"><table className="ds-table" style={{ width: "100%" }}><thead><tr><th>선택</th><th>종목·시장</th><th>봉·기간·크기</th><th>수집 대상</th><th>삭제</th></tr></thead>
         <tbody>{data?.items.map(item => <tr key={item.symbol}>
           <td><input type="checkbox" aria-label={`${item.symbol} 선택`} checked={selected.includes(item.symbol)} disabled={blocked || !item.delete_allowed} onChange={e => selectCode(item.symbol, e.target.checked)} /></td>
-          <td>{nameOf(item.market, item.symbol) || "종목명 미확인"}<br /><small className="ds-muted">{item.symbol} · {item.market === "kr" ? "국내 주식" : "미국 주식"}</small></td>
+          <td>{nameOf(item.market, item.display_symbol ?? item.symbol) || "종목명 미확인"}<br /><small className="ds-muted">{item.display_symbol ?? item.symbol} · {item.market === "kr" ? "국내 주식" : "미국 주식"}{identityBadge(item)}</small></td>
           <td>{item.coordinates.map(c => {
             const { coordinate, venue, timeframe } = coordinateLabels(c);
             return <div key={coordinate}>{candleMarketLabel(venue)} · {candlePeriodLabel(timeframe)} · {dateLabel(c.range.from_ts)} ~ {dateLabel(c.range.to_ts)} · {c.bytes.toLocaleString()} B</div>;
@@ -290,7 +299,7 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
     {tab === "trash" && <>
       <h2>삭제 이력</h2><p>새 삭제 요청은 바로 처리합니다. 이전 휴지통 기록은 기존 복원 기한을 따릅니다.</p>
       <div className="ds-table-scroll"><table className="ds-table" style={{ width: "100%" }}><thead><tr><th>종목</th><th>시장·봉 주기</th><th>남은 기간</th><th>복원</th></tr></thead>
-        <tbody>{trash?.items.map(item => <tr key={item.id}><td>{nameOf(market, item.symbol) || "종목명 미확인"}<br /><small className="ds-muted">{item.symbol}</small></td><td>{item.coordinates.map(c => {
+        <tbody>{trash?.items.map(item => <tr key={item.id}><td>{nameOf(market, item.display_symbol ?? item.symbol) || "종목명 미확인"}<br /><small className="ds-muted">{item.display_symbol ?? item.symbol}{identityBadge(item)}</small></td><td>{item.coordinates.map(c => {
           const { coordinate, venue, timeframe } = coordinateLabels(c);
           return <div key={coordinate}>{candleMarketLabel(venue)} · {candlePeriodLabel(timeframe)}</div>;
         })}</td><td>{item.state === "deleted" ? "삭제 완료" : item.state === "restored" ? "복원됨" : item.status === "permanent_delete_pending" || item.remaining_seconds <= 0 ? "영구 삭제 대기" : `${Math.ceil(item.remaining_seconds / 86400)}일`}<small> · {statusTimestamp(item.expires_at)}</small></td><td><button className="ds-btn" disabled={blocked || item.state !== "trashed" || item.remaining_seconds <= 0} onClick={() => void mutate({ kind: "restore", codes: [item.symbol] })}>복원</button></td></tr>)}</tbody>

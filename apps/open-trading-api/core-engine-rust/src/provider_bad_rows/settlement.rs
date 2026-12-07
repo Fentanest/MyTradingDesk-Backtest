@@ -32,18 +32,7 @@ pub(crate) fn normal_stored(
                 continue;
             }
         }
-        let path = if o.market == "us" {
-            Path::new(root)
-                .join("candle-store/us")
-                .join(period)
-                .join(format!("{}.csv", o.symbol))
-        } else {
-            Path::new(root)
-                .join("candle-store")
-                .join(&o.venue)
-                .join(period)
-                .join(format!("{}.csv", o.symbol))
-        };
+        let path = canonical_path(root, o)?;
         let rows = canonical_rows(root, o)?;
         let Some(row) = rows.iter().find(|r| r.candle.ts == label.timestamp) else {
             continue;

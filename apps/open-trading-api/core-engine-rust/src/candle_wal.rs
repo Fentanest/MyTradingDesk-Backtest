@@ -266,6 +266,31 @@ fn calendar_projection_preflight(
 thread_local! {
     pub(crate) static COMMIT_FAULT: std::cell::RefCell<Option<(PathBuf, StoreError)>> =
         const { std::cell::RefCell::new(None) };
+    /// Distinct from `COMMIT_FAULT`: fires after the COMMIT frame is durable
+    /// but before physical-v2 publication, modelling a crash at the old
+    /// `committed=true` boundary. `COMMIT_FAULT` itself keeps its original
+    /// pre-frame meaning for the existing consumers.
+    pub(crate) static AFTER_COMMIT_FAULT: std::cell::RefCell<Option<(PathBuf, StoreError)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_commit_fault(wal: &Path) -> Result<()> {
+    let fault = AFTER_COMMIT_FAULT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|(root, _)| wal.starts_with(root))
+        {
+            slot.take().map(|(_, error)| error)
+        } else {
+            None
+        }
+    });
+    if let Some(error) = fault {
+        return Err(error.into());
+    }
+    Ok(())
 }
 /// Process-local notification for readers holding a frozen evaluation snapshot.
 /// Filesystem directory generations remain the durable proof across restarts.
@@ -1039,6 +1064,8 @@ fn commit_new_after_recovery<'a>(
             publish_commit(path);
             crate::backfill_util::sync_parent(path)?;
             append(&wal, &Record::Commit { tx_id: tx.clone() })?;
+            #[cfg(test)]
+            after_commit_fault(&wal)?;
             committed = true;
             Ok(())
         },
@@ -2791,7 +2818,7 @@ mod tests {
                 panic!("손상 재현에서 수집 요청 금지");
             }
         }
-        let key = HistoricalKey { asset: AssetClass::EquityKr, market: "krx".into(), symbol: "005930".into(), timeframe: "D".into() };
+        let key = HistoricalKey { asset: AssetClass::EquityKr, market: "krx".into(), symbol: "005930".into(), timeframe: "D".into(), physical_id: None, identity_map_revision: None };
         let cache = history::HistoricalCandleCache::new();
         let snapshot = history::HistoricalReadSnapshot::new(history::HistoricalAuthorityProof::capture(&root).unwrap());
         let cold = cache.load_required(&root, key.clone(), "uncover", None, None, &snapshot,
@@ -3038,6 +3065,95 @@ mod tests {
         b.unwrap();
         assert_eq!(crate::candle_csv::read(&series(&root)).unwrap().len(), 2);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn b33b_s2a_longest_87b_security_key_wal_round_trip() {
+        use crate::us_ticker_identity::coords;
+        use crate::us_ticker_identity::identity_map::IdentityRecord;
+        use crate::us_ticker_identity::{IdentityMapStore, UsSecurityKey};
+
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let key = UsSecurityKey::issue(
+            &"-".repeat(16),
+            "NAS",
+            Some("0001432353"),
+            Some("S000061717"),
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(key.as_str().len(), 87);
+        coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+        let record = IdentityRecord::new(
+            &"-".repeat(16),
+            "NAS",
+            Some("0001432353"),
+            Some("S000061717"),
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(record.security_key(), &key);
+        IdentityMapStore::new(&coords::identity_dir(&root))
+            .register(record)
+            .unwrap();
+
+        let path = coords::by_id_csv_path(&root, "D", &key).unwrap();
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        let c = coordinate(&root, &path).unwrap();
+        assert_eq!(
+            c,
+            format!("candle-store/us/by-id/D/{}.csv", key.as_str())
+        );
+        // Crash fixture through the real writer: PREPARE/rename/COMMIT cross
+        // the durable boundary, then the dedicated post-commit hook fails
+        // before physical-v2 publication/APPLIED. The shared COMMIT_FAULT
+        // keeps its original pre-frame meaning for existing consumers.
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            AFTER_COMMIT_FAULT.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    PathBuf::from(&root),
+                    StoreError::new(
+                        crate::series_ledger_store::ErrorKind::StorageUnavailable,
+                        "B#33(b) 2A injected post-commit interruption",
+                    ),
+                ))
+            });
+            let error = commit_new(&permit, &root, &path, &rows).unwrap_err();
+            assert!(format!("{error:#}").contains("projection failed"));
+        }
+        // The durable COMMIT frame exists; physical-v2 still has no entry.
+        let (records, _) = decode_records(&fs::read(wal_path(&root, &c)).unwrap()).unwrap();
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::Prepare { .. })));
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::Commit { .. })));
+        assert!(!records
+            .iter()
+            .any(|record| matches!(record, Record::Applied { .. })));
+        assert!(owner.try_read_view().unwrap().coordinate(&c).is_err());
+
+        crate::candle_wal::recover_all(&root).unwrap();
+
+        let stored = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(stored.len(), 1);
+        crate::candle_provenance::verify(&root, &c, &rows).unwrap();
+        let view = owner.try_read_view().unwrap();
+        let entry = view.coordinate(&c).unwrap();
+        assert_eq!(entry.envelope.logical.symbol, key.as_str());
+        assert_eq!(entry.envelope.logical.timeframe, "D");
+        assert_eq!(entry.envelope.logical.dates[0].trading_date, "20260901");
+        assert_eq!(entry.envelope.logical.dates[0].observed_rows, 1);
+        drop(view);
+        drop(owner);
+        let _restart = crate::series_ledger_store::test_recover_physical_store(&root);
+        assert_eq!(crate::candle_csv::read(&path).unwrap(), stored);
     }
 }
 

@@ -335,6 +335,8 @@ mod store_entry_budget_tests {
             market: "krx".into(),
             symbol: "001".into(),
             timeframe: "D".into(),
+            physical_id: None,
+            identity_map_revision: None,
         };
         let path = key.store_path(&data_root).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

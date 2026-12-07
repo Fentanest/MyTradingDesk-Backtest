@@ -86,6 +86,8 @@ fn historical_key(
         market: market.to_string(),
         symbol: symbol.trim().to_ascii_uppercase(),
         timeframe: timeframe.to_string(),
+        physical_id: None,
+        identity_map_revision: None,
     }
 }
 

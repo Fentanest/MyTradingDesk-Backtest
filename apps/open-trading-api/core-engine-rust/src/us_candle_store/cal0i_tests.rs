@@ -71,6 +71,7 @@ fn fixture(symbols: usize) -> (Fixture, UpdatePlan) {
     .unwrap();
     let all: Vec<_> = (0..symbols)
         .map(|i| UsSymbol {
+            security_key: None,
             symbol: format!("S{i:05}"),
             exchcd: "82".into(),
             exchange: "NAS".into(),
@@ -278,6 +279,7 @@ async fn cal0i_12203_plan_is_after_daily_checkpoint_and_measured() {
         .iter()
         .chain(&u.boundary_cold)
         .map(|symbol| UpdateLeg {
+            security_key: None,
             symbol: symbol.clone(),
             period: "D".into(),
             tier: UpdateTier::BoundaryCold,

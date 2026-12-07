@@ -151,6 +151,7 @@ mod tests {
 
     fn symbol(name: &str, active: bool) -> UsSymbol {
         UsSymbol {
+            security_key: None,
             symbol: name.into(),
             exchcd: "82".into(),
             exchange: "NAS".into(),

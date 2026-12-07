@@ -262,7 +262,10 @@ mod tests {
         let _ = expectations;
         let cache = crate::historical_reader::HistoricalCandleCache::new();
         let physical = crate::historical_reader::HistoricalKey { asset: crate::historical_reader::AssetClass::EquityKr,
-            market: "krx".into(), symbol: "005930".into(), timeframe: "D".into() };
+            market: "krx".into(), symbol: "005930".into(), timeframe: "D".into(),
+            physical_id: None,
+            identity_map_revision: None,
+            };
         let (input_a, _) = cache.load_required_with_generation(root_s, physical.clone(), "badrow-race", None, None,
             &snapshot, || Ok(bars.clone())).unwrap();
         let (_, generation_a) = cache.load_required_with_generation(root_s, physical, "badrow-race", None, None,

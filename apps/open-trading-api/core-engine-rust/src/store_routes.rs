@@ -150,6 +150,8 @@ pub(crate) async fn historical_candles_read(
         market: market.trim().to_ascii_lowercase(),
         symbol: symbol.trim().to_ascii_uppercase(),
         timeframe: timeframe.clone(),
+        physical_id: None,
+        identity_map_revision: None,
     };
     // Keep the public error classes from the typed reader while binding a
     // successful response to the same physical generation as its cache proof.
@@ -1176,6 +1178,8 @@ async fn candles_read_legacy(
                 market: venue.to_string(),
                 symbol: code.clone(),
                 timeframe: period.clone(),
+                physical_id: None,
+                identity_map_revision: None,
             },
             required_start_ts,
             required_end_ts,
@@ -1604,6 +1608,8 @@ fn load_domestic_store_proven(
         market: venue.to_string(),
         symbol: code.to_string(),
         timeframe: period,
+        physical_id: None,
+        identity_map_revision: None,
     };
     let view = format!("desk:{venue}:{timeframe}:tail={tail_rows:?}");
     state
@@ -1660,6 +1666,8 @@ fn domestic_backing_period(
             market: venue.to_string(),
             symbol: code.to_string(),
             timeframe: direct.clone(),
+            physical_id: None,
+            identity_map_revision: None,
         };
         let direct_has_rows = key
             .store_path(data_root)

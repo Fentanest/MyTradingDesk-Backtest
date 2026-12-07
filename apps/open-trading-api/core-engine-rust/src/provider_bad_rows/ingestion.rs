@@ -348,6 +348,7 @@ pub(crate) fn classify(
                 close: values[3],
                 volume: values[4],
             },
+            security_key: None,
         };
         let bad_item_id = if kind.is_some() {
             ensure!(observed_at.is_some(), "provider observation time missing");
