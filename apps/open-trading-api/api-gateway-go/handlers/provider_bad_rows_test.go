@@ -133,6 +133,48 @@ func TestProviderBadRowsReadProtectionAndNarrowProxy(t *testing.T) {
 	}
 }
 
+func TestProviderBadRowsSecurityKeyFilterPassesUsSecurityKeys(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var seen []string
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.Path+"?"+r.URL.RawQuery)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"items":[],"total":0}`)
+	}))
+	defer core.Close()
+	app := fiber.New()
+	RegisterProviderBadRows(app.Group("/api"), &Deps{Operator: control, RustEngine: core.URL})
+	const key = "cik-0001500435__sym-GPRO__g-001"
+	response, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/candles/provider-bad-rows?market=us&security_key="+key, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("valid security_key status=%d", response.StatusCode)
+	}
+	if len(seen) != 1 || seen[0] != badRowPrefix+"?market=us&security_key="+key {
+		t.Fatalf("core query=%v", seen)
+	}
+	for _, bad := range []string{
+		"cik-" + strings.Repeat("1", 93),
+		"cik-0001500435__sym-GPRO.g-001",
+		"AAAAAAAABBBB",
+	} {
+		r, e := app.Test(httptest.NewRequest(http.MethodGet, "/api/candles/provider-bad-rows?market=us&security_key="+bad, nil))
+		if e != nil {
+			t.Fatal(e)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid security_key %q status=%d", bad, r.StatusCode)
+		}
+	}
+	if len(seen) != 1 {
+		t.Fatalf("invalid security_key reached core: %v", seen)
+	}
+}
+
 func TestProviderBadRowsRateLimitsArePerOperationClass(t *testing.T) {
 	control, _ := newTestOperatorControl(t)
 	control.now = func() time.Time { return time.Unix(1000, 0) }
