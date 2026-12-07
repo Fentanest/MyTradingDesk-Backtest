@@ -470,7 +470,6 @@ async fn engine_main() -> i32 {
     initialization.finish(true);
     let routing = boot_recovery_metrics::Phase::start("router");
     let app = Router::new()
-        .merge(us_session_authority::routes(state.data_root.clone()))
         .merge(collection_targets::routes(state.clone()))
         .merge(provider_bad_rows::routes(state.clone()))
         .merge(candle_trash::routes(state.clone()))

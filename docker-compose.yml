@@ -188,9 +188,6 @@ services:
       LEAN_BACKTESTER_URL: http://lean-backtester:8002
       LS_COORDINATOR_URL: http://ls-coordinator:2996
       DATA_ROOT: /app/data
-      # N14-R1b read-only request-shape diagnosis; opt-in for the next trading day.
-      MARKET_CANDLE_CAPTURE_ENABLED: ${MARKET_CANDLE_CAPTURE_ENABLED:-false}
-      MARKET_CANDLE_CAPTURE_DIR: /app/data/diagnostics/candle-request-capture
       API_GATEWAY_CREDENTIALS_DIR: /run/secrets/api-gateway
       # KIS #1~3 arrive as kis-prod-app/sec-1~3 owner files on the RO mount.
       # Optional #2/#3 are excluded by the collection pool when unpaired.
@@ -264,7 +261,6 @@ services:
       CANDLE_INGESTION_AUTO_PROMOTE: ${CANDLE_INGESTION_AUTO_PROMOTE:-true}
       CANDLE_INGESTION_RUN_REQUEST_CAP: ${CANDLE_INGESTION_RUN_REQUEST_CAP:-8}
       CANDLE_INGESTION_RUN_WALL_SECONDS: ${CANDLE_INGESTION_RUN_WALL_SECONDS:-1800}
-      CANDLE_INGESTION_PROVIDER_CALL_CAP: ${CANDLE_INGESTION_PROVIDER_CALL_CAP:-512}
       # N1 startup series-date reconcile is read-only and recent-31-day bounded.
       # Any cap breach retains the last good ledger and emits a durable failure;
       # it never publishes a partial snapshot or starts broker work itself.
@@ -284,14 +280,6 @@ services:
       CANDLE_UPDATE_AT_KRX: ${CANDLE_UPDATE_AT_KRX:-20:10}
       CANDLE_UPDATE_AT_NXT: ${CANDLE_UPDATE_AT_NXT:-20:30}
       CANDLE_UPDATE_THROTTLE_MS: ${CANDLE_UPDATE_THROTTLE_MS:-250}
-      # KIS 첫 줄은 보험이며 운영 기본 OFF. 활성화 시 저장된 과거 기록도 재조정된다.
-      N1_KR_CALENDAR_KIS_FIRST_ROW_EMERGENCY: ${N1_KR_CALENDAR_KIS_FIRST_ROW_EMERGENCY:-false}
-      # 국장 달력 확정 대기 중 당일 재시도와 거래일 경보.
-      CANDLE_UPDATE_CALENDAR_RETRY_VENUES: ${CANDLE_UPDATE_CALENDAR_RETRY_VENUES:-krx}
-      CANDLE_UPDATE_CALENDAR_RETRY_POLL_SECS: ${CANDLE_UPDATE_CALENDAR_RETRY_POLL_SECS:-300}
-      CANDLE_UPDATE_CALENDAR_RETRY_UNTIL: ${CANDLE_UPDATE_CALENDAR_RETRY_UNTIL:-23:30}
-      CANDLE_UPDATE_CALENDAR_RETRY_MAX: ${CANDLE_UPDATE_CALENDAR_RETRY_MAX:-12}
-      CANDLE_UPDATE_CALENDAR_WAIT_CRITICAL_DAYS: ${CANDLE_UPDATE_CALENDAR_WAIT_CRITICAL_DAYS:-2}
       # D 최근 재조회 창. 1..400일만 허용하며 W/M/Y 창은 고정.
       CANDLE_UPDATE_WINDOW_DAYS_D: ${CANDLE_UPDATE_WINDOW_DAYS_D:-30}
       # 캔들 스토어 거래소 차원: 매일 업데이트할 venue(krx=KRX정규장/nxt=넥스트레이드).
