@@ -140,8 +140,36 @@ nxt-archiver는 P3에서 C1 scheduler를 호출하지 않으므로 core revision
 `candle-ingestion/wal/<sha256(coordinate)>.wal`에 MAGIC(`NCW2`) 4바이트만 남을 수 있다.
 새 바이너리는 이 파일을 자르거나 빈 WAL로 성공 처리하지 않고 해당 좌표만 격리한다
 (`candle_wal.rs:662–679`, `1249–1269`). 격리 좌표는 WAL을 수동으로 치우기 전까지
-조회·수집·기간 초기화가 거절되고 기동 감사는 Nonterminal이다. 자동 정리는
-[#48](https://github.com/Fentanest/MyTradingDesk-Backtest/issues/48)(B#33(b) 뒤) 범위이며 이 절차는 수동 전용이다.
+조회·수집·기간 초기화가 거절되고 기동 감사는 Nonterminal이다.
+[#48](https://github.com/Fentanest/MyTradingDesk-Backtest/issues/48) 자동 정리는
+C1~C6 구별 근거를 모두 통과한 경우에만 기동 복구 2단계 배치와 `W/M/Y` 기간 초기화에서
+수행되고, 증명되지 않는 표본은 기존 `#44` 수동 절차로 남는다.
+
+**자동 정리 (#48, 증거 보존 조건부)**
+
+- 실행 위치: `recover_startup` 의 기동 복구(`RecoveryContext::Startup`) 2단계 배치와
+  `prepare_period_reset`(`W`/`M`/`Y` 전용). 런타임 핫 쓰기(`merge_runtime`, `commit_new`,
+  `recover_coordinate`, `ensure_new_wal_ready`)는 자동 정리를 하지 않는다.
+- 판정(C1~C6 AND): ① 유효 프레임 0개인 **미완성 첫 `PREPARE`**(`0B`, `1..=3B` MAGIC 접두사,
+  `4..=39B` MAGIC, `40B` 이상은 선언 `length` 프레임 끝 전 절단 + `{"kind":"PREPARE",` 접두사와
+  완전한 `"coordinate"` 값 일치) ② 원장 이전 WAL 커밋/투영 이력 0건(허용 `proof_kind` 6종;
+  Legacy 는 이전 `#44` `reason:"WAL has no valid frame"` 마커가 있을 때만 `recovery_conflict`
+  추가 허용) ③ 동일 좌표 `*.settled.json` 0건(후보가 있을 때만 1패스, 파일 2,000,000건·120초
+  상한) ④ 정본 CSV 가 비어 있지 않고 **모든 줄이 엄격 6열**이며 원장 날짜별
+  `(observed_rows, observed_rows_hash)` 와 정확히 일치(빈 줄·10열·`v2` 행·`max` 이후 날짜·
+  창 내부 누락 날짜·미등재 CSV 는 거절), US 는 `LAYOUT_CORRUPT`/`ByIdV1` 미등재·충돌 키/
+  `LegacyV0` 기존 CSV 를 보수적으로 거절 ⑤ 경로·descriptor 일치, `period_reset` 준비,
+  심볼릭 링크 거부 ⑥ 좌표 락 재획득 + SHA 재확인.
+- 증거 아카이브: `candle-ingestion/wal-quarantine/empty-first-prepare/<coord_hash>-<wal_sha256>/`
+  에 `original.wal`(원본 바이트), `original.coordinate`, `original.recovery-conflict`(있으면),
+  `receipt.json`(`csv_sibling_tmps`, `archived_at_utc`, `checks`)을 바이너리 원자 쓰기로 보존한다.
+  아카이브 SHA 재확인 뒤 (Legacy) 마커 unlink, 빈 `.wal` unlink, 메모리 pending 해제만 한다.
+  원장 `Complete` 승격은 하지 않는다. 데이터 복구는 재수집으로만 한다.
+- 기동 상한 초과·읽기/파싱/아카이브 오류는 **전역 기동 차단으로 승격하지 않고** 해당 좌표만
+  기존 `#44` 격리로 폴백한다. 상한 초과(`settled_scan_cap_exceeded`)나 증명 불가는 아래 수동
+  절차로 처리한다.
+- `D`·분봉은 `period_reset` 자동 정리 대상이 아니며 기동 배치에서만 판정한다. 기동 상한을
+  넘는 대규모 디렉터리는 수동 절차로 넘긴다.
 
 **증상**
 
@@ -178,8 +206,13 @@ cat "$ROOT/candle-ingestion/wal/$HASH.coordinate"   # 정확히 $COORD 여야 �
 find "$ROOT/candle-store" -name '*.recovery-conflict' -type f
 ```
 
-- 대상은 `*.wal` 크기가 **40바이트(HEADER) 미만**이고 descriptor가 그 좌표인 경우다.
-  보통 MAGIC 4바이트다. 40바이트 이상이면 이 절차 대상이 아니며 별도 손상 분류다.
+- 대상은 `*.wal` 크기가 **HEADER(40B) 미만**이거나, **40B 이상이면서 선언된 `length` 프레임
+  끝 전에 절단된 미완성 첫 `PREPARE`**이고 descriptor가 그 좌표인 경우다.
+  보통 MAGIC 4바이트이거나 `MAGIC + length + checksum + {"kind":"PREPARE",…` 접두사다.
+  완료 프레임(`file_len >= HEADER + frame_len`)·`COMMIT` 절단·부분 `coordinate` 불일치는
+  자동 정리 대상이 아니며 기존 격리·별도 손상 분류로 남긴다.
+- 자동 정리가 `settled_scan_cap_exceeded`·읽기/파싱/아카이브 오류로 폴백한 경우, 또는
+  C1~C6 중 하나라도 증명되지 않는 경우에만 아래 수동 절차를 쓴다.
 - 같은 디렉터리의 `*.tmp`(첫 게시 중단 잔여), 다른 `.wal`, 다른 좌표의 `.coordinate`는
   이 사건 대상이 아니다. 손대지 않는다.
 
