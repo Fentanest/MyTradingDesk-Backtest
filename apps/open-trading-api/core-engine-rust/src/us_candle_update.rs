@@ -307,16 +307,24 @@ impl Executor for Production<'_> {
 
 /// "regular" is the legacy checkpoint namespace, including for all-session
 /// direct minute bars. Old and new manifests must resolve the same coordinate.
+/// A resolved `security_key` keeps two lives of one ticker apart.
 pub(super) fn key(leg: &UpdateLeg) -> String {
-    format!(
-        "us:regular:{}:{}:{}",
-        leg.symbol.symbol, leg.period, leg.bucket_id
-    )
+    match &leg.security_key {
+        Some(key) => format!(
+            "us:regular:{}:{key}:{}:{}",
+            leg.symbol.symbol, leg.period, leg.bucket_id
+        ),
+        None => format!(
+            "us:regular:{}:{}:{}",
+            leg.symbol.symbol, leg.period, leg.bucket_id
+        ),
+    }
 }
 pub(super) fn same_coordinate(item: &Isolation, leg: &UpdateLeg) -> bool {
     item.leg.symbol.symbol == leg.symbol.symbol
         && item.leg.symbol.exchange == leg.symbol.exchange
         && item.leg.symbol.exchcd == leg.symbol.exchcd
+        && item.leg.security_key == leg.security_key
         && item.leg.period == leg.period
         && item.leg.target_date == leg.target_date
         && item.leg.bucket_id == leg.bucket_id
@@ -1876,8 +1884,10 @@ mod tests {
     }
     pub(super) fn leg(i: usize) -> UpdateLeg {
         UpdateLeg {
+            security_key: None,
             completion: None,
             symbol: UsSymbol {
+                security_key: None,
                 symbol: format!("C{i:02}"),
                 exchcd: "82".into(),
                 exchange: "NAS".into(),
@@ -3807,6 +3817,10 @@ mod tests {
 #[cfg(test)]
 #[path = "us_candle_update/c0_tests.rs"]
 mod c0_tests;
+
+#[cfg(test)]
+#[path = "us_candle_update/tests/b33b_s2c.rs"]
+mod b33b_s2c_tests;
 
 #[cfg(test)]
 #[path = "us_candle_store/cal0k_tests.rs"]

@@ -34,6 +34,7 @@ fn at(date: &str) -> chrono::DateTime<Utc> {
 }
 fn old_campaign(root: &str) -> UsUpdateState {
     let sym = UsSymbol {
+        security_key: None,
         symbol: "AAPL".into(),
         exchcd: "82".into(),
         exchange: "NAS".into(),
@@ -446,6 +447,7 @@ async fn degate_weekday_minute_plan_without_calendar_stores_response_and_finishe
     let f = Fixture::new();
     crate::collection_targets::test_admit(&f.root, &[], &["AAPL"]);
     let plan = target_plan(vec![UsSymbol { symbol:"AAPL".into(), exchcd:"82".into(),
+        security_key: None,
         exchange:"NAS".into(), active:true, source:vec![], extra:BTreeMap::new() }]);
     let calendar = Path::new(&f.root).join("shared/market-calendar/market-ledger.json");
     std::fs::remove_file(&calendar).unwrap();

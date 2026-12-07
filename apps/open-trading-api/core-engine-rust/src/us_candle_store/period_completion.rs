@@ -54,6 +54,7 @@ pub(super) fn plan(
             st.frozen_legs.push(UpdateLeg {
                 symbol: symbol.clone(),
                 period: tf.into(),
+                security_key: symbol.security_key.clone(),
                 tier: UpdateTier::BoundaryCold,
                 daily_back_days: 0,
                 target_date: target.to_string(),

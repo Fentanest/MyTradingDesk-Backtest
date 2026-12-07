@@ -15,6 +15,7 @@ impl Fixture {
         let root = root_dir.as_str().to_owned();
         let owner = crate::series_ledger_store::test_owner(&root);
         let symbol = UsSymbol {
+            security_key: None,
             symbol: "AAPL".into(),
             exchcd: "82".into(),
             exchange: "NAS".into(),

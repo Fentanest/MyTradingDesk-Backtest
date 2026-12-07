@@ -567,7 +567,45 @@ pub fn read_range(
     let Some(symbol) = normalize_symbol(symbol) else {
         return vec![];
     };
-    let path = csv_path(data_root, period, &symbol);
+    let by_id_record = match crate::us_ticker_identity::coords::detect_layout(data_root) {
+        Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }) => {
+            let today = {
+                Utc::now()
+                    .with_timezone(&chrono_tz::America::New_York)
+                    .date_naive()
+            };
+            let start = from_ts
+                .and_then(|ts| crate::us_ticker_identity::coords::row_date(period, ts))
+                .unwrap_or(NaiveDate::MIN);
+            let end = to_ts
+                .and_then(|ts| crate::us_ticker_identity::coords::row_date(period, ts))
+                .unwrap_or(today);
+            let Ok(resolved) =
+                crate::us_ticker_identity::coords::resolve_us_coordinate(
+                    data_root, &symbol, None, start, end,
+                )
+            else {
+                return vec![];
+            };
+            let Ok(path) = crate::us_ticker_identity::coords::by_id_csv_path(
+                data_root,
+                period,
+                resolved.security_key(),
+            ) else {
+                return vec![];
+            };
+            Some((path, resolved))
+        }
+        Ok(
+            crate::us_ticker_identity::coords::UsStoreLayout::LegacyV0
+            | crate::us_ticker_identity::coords::UsStoreLayout::Empty,
+        ) => None,
+        Err(_) => return vec![],
+    };
+    let (path, by_id_record) = match by_id_record {
+        Some((path, resolved)) => (path, Some(resolved)),
+        None => (csv_path(data_root, period, &symbol), None),
+    };
     if !crate::candle_wal::readable(&path) {
         return vec![];
     }
@@ -598,6 +636,33 @@ pub fn read_range(
         out.push(c);
     }
     out.sort_by_key(|c| c.ts);
+    if let Some(resolved) = by_id_record {
+        // `from_ts = None` must not clip stored history; only a proven close
+        // bounds the read when the caller gave no explicit upper timestamp.
+        let lower = resolved.effective_start;
+        let upper = if to_ts.is_some() {
+            resolved.effective_end
+        } else {
+            resolved.record.valid_to.unwrap_or(NaiveDate::MAX)
+        };
+        out.retain(|candle| {
+            let Some(date) = crate::us_ticker_identity::coords::row_date(period, candle.ts) else {
+                return false;
+            };
+            if date < lower || date > upper {
+                return false;
+            }
+            matches!(
+                crate::us_ticker_identity::coords::classify_row_for_record(
+                    data_root,
+                    &resolved.record,
+                    period,
+                    candle,
+                ),
+                Ok(crate::us_ticker_identity::coords::RowAttribution::Keep)
+            )
+        });
+    }
     if daily {
         return fold_daily_buckets(out, period);
     }
@@ -652,13 +717,201 @@ pub async fn merge_write<'a>(
     symbol: &str,
     new: impl Into<crate::candle_wal::write_admission::WriteInput<'a, Candle>>,
 ) -> Result<usize> {
-    merge_write_source(data_root, period, symbol, new, "ls:g3203,g3204", false).await
+    merge_write_impl(
+        data_root,
+        period,
+        symbol,
+        None,
+        None,
+        new,
+        "ls:g3203,g3204",
+        false,
+    )
+    .await
+}
+
+/// Manifest exchange token (`NAS`/`NYS`/`AMS`) for identity resolution. The
+/// US store never guesses an exchange from `exchcd`: `81` folds NYSE and AMEX.
+fn exchange_hint(data_root: &str, symbol: &str) -> Option<String> {
+    load_universe(data_root)
+        .into_iter()
+        .find(|entry| entry.symbol == symbol)
+        .map(|entry| entry.exchange)
+        .filter(|exchange| matches!(exchange.as_str(), "NAS" | "NYS" | "AMS"))
+}
+
+struct UsWriteCoordinate {
+    coordinate: String,
+    path: PathBuf,
+}
+
+/// Whether the identity map already registers this symbol (primary or alias).
+/// A registered symbol without an active life must not be provisionally
+/// re-registered: that would write post-delisting gap bars to a fresh key.
+fn identity_map_has_symbol(data_root: &str, symbol: &str) -> Result<bool> {
+    let map = crate::us_ticker_identity::IdentityMapStore::new(
+        &crate::us_ticker_identity::coords::identity_dir(data_root),
+    )
+    .load()?;
+    Ok(map.records().iter().any(|record| {
+        record.symbol == symbol
+            || record
+                .aliases()
+                .iter()
+                .any(|alias| alias.symbol == symbol)
+    }))
+}
+
+/// Resolve the write target for `ByIdV1`. An explicit key is validated against
+/// the identity map; a symbol-only write resolves the active life for the bar
+/// window (or registers a provisional record for a new ticker). A pending
+/// conflict refuses the write before any byte is touched.
+fn resolve_write_coordinate(
+    data_root: &str,
+    period: &str,
+    symbol: &str,
+    security_key: Option<&str>,
+    exchange: Option<&str>,
+    bars: &[Candle],
+) -> Result<UsWriteCoordinate> {
+    use crate::us_ticker_identity::coords as identity_coords;
+    let key = if let Some(raw) = security_key {
+        raw.parse::<crate::us_ticker_identity::UsSecurityKey>()
+            .context("invalid US writer security_key")?
+    } else {
+        let mut dates: Vec<NaiveDate> = bars
+            .iter()
+            .filter_map(|candle| identity_coords::row_date(period, candle.ts))
+            .collect();
+        dates.sort();
+        let today_et = {
+            Utc::now()
+                .with_timezone(&chrono_tz::America::New_York)
+                .date_naive()
+        };
+        let start = dates.first().copied().unwrap_or(today_et);
+        let end = dates.last().copied().unwrap_or(today_et);
+        let hint = exchange
+            .map(str::to_owned)
+            .or_else(|| exchange_hint(data_root, symbol));
+        match identity_coords::resolve_us_coordinate(
+            data_root,
+            symbol,
+            hint.as_deref(),
+            start,
+            end,
+        ) {
+            Ok(resolved) => resolved.security_key().clone(),
+            Err(error) if error.code().ends_with("no_active_ticker_lifecycle") => {
+                if identity_map_has_symbol(data_root, symbol)? {
+                    // The symbol is registered; its life is simply closed at
+                    // these bar dates. Never turn a delisting gap into a new
+                    // provisional life.
+                    return Err(anyhow!("{}", error.code()));
+                }
+                let exchange = hint.context(
+                    "US writer cannot register a new ticker without a manifest exchange",
+                )?;
+                identity_coords::register_or_observe_symbol(
+                    data_root,
+                    symbol,
+                    &exchange,
+                    None,
+                    None,
+                    None,
+                    Utc::now(),
+                )?
+                .security_key()
+                .clone()
+            }
+            Err(error) => return Err(anyhow!("{}", error.code())),
+        }
+    };
+    let map = crate::us_ticker_identity::IdentityMapStore::new(
+        &identity_coords::identity_dir(data_root),
+    )
+    .load()?;
+    let record = map.record(&key).context("US writer security key is not registered")?;
+    if record.conflict_state != crate::us_ticker_identity::identity_map::ConflictState::None {
+        anyhow::bail!(
+            "US writer refuses conflicted security key: {:?}",
+            record.conflict_state
+        );
+    }
+    Ok(UsWriteCoordinate {
+        coordinate: identity_coords::by_id_store_ref(period, &key)?,
+        path: identity_coords::by_id_csv_path(data_root, period, &key)?,
+    })
+}
+
+/// Ingestion path: the request already carries the resolved physical key and
+/// must never re-resolve or write the legacy coordinate.
+pub(crate) async fn merge_write_with_physical_id<'a>(
+    data_root: &str,
+    period: &str,
+    symbol: &str,
+    physical_id: Option<&str>,
+    new: impl Into<crate::candle_wal::write_admission::WriteInput<'a, Candle>>,
+) -> Result<usize> {
+    merge_write_impl(
+        data_root,
+        period,
+        symbol,
+        physical_id,
+        None,
+        new,
+        "ls:g3203,g3204",
+        false,
+    )
+    .await
+}
+
+async fn merge_write_for_symbol<'a>(
+    data_root: &str,
+    period: &str,
+    symbol: &UsSymbol,
+    new: impl Into<crate::candle_wal::write_admission::WriteInput<'a, Candle>>,
+) -> Result<usize> {
+    merge_write_impl(
+        data_root,
+        period,
+        &symbol.symbol,
+        symbol.security_key.as_deref(),
+        Some(symbol.exchange.as_str()),
+        new,
+        "ls:g3203,g3204",
+        false,
+    )
+    .await
 }
 
 async fn merge_write_source<'a>(
     data_root: &str,
     period: &str,
     symbol: &str,
+    new: impl Into<crate::candle_wal::write_admission::WriteInput<'a, Candle>>,
+    source: &str,
+    missing_only: bool,
+) -> Result<usize> {
+    merge_write_impl(
+        data_root,
+        period,
+        symbol,
+        None,
+        None,
+        new,
+        source,
+        missing_only,
+    )
+    .await
+}
+
+async fn merge_write_impl<'a>(
+    data_root: &str,
+    period: &str,
+    symbol: &str,
+    security_key: Option<&str>,
+    exchange: Option<&str>,
     new: impl Into<crate::candle_wal::write_admission::WriteInput<'a, Candle>>,
     source: &str,
     missing_only: bool,
@@ -672,11 +925,27 @@ async fn merge_write_source<'a>(
     let Some(symbol) = normalize_symbol(symbol) else {
         anyhow::bail!("us candle store: 티커 형식이 아니다: {symbol}");
     };
-    let filtered = crate::us_ticker_identity::filter(
-        data_root,
-        &format!("candle-store/us/{period}/{symbol}.csv"),
-        new,
-    )?;
+    let layout = crate::us_ticker_identity::coords::detect_layout(data_root)?;
+    let (path, coordinate) = match layout {
+        crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. } => {
+            let resolved = resolve_write_coordinate(
+                data_root,
+                period,
+                &symbol,
+                security_key,
+                exchange,
+                new,
+            )?;
+            (resolved.path, resolved.coordinate)
+        }
+        crate::us_ticker_identity::coords::UsStoreLayout::LegacyV0
+        | crate::us_ticker_identity::coords::UsStoreLayout::Empty => {
+            let path = csv_path(data_root, period, &symbol);
+            let coordinate = format!("candle-store/us/{period}/{symbol}.csv");
+            (path, coordinate)
+        }
+    };
+    let filtered = crate::us_ticker_identity::filter(data_root, &coordinate, new)?;
     let new = filtered.as_slice();
     let badrows=crate::provider_bad_rows::ingestion::captured_ls(data_root,&symbol,period)?;
     let normal=crate::provider_bad_rows::ingestion::retain_normal(new,&badrows);
@@ -688,13 +957,12 @@ async fn merge_write_source<'a>(
         new,
     )?;
     if new.is_empty() && badrows.labels.iter().any(|l|l.bad_item_id.is_some()) {
-        return Ok(crate::candle_csv::read(&csv_path(data_root,period,&symbol))?.len());
+        return Ok(crate::candle_csv::read(&path)?.len());
     }
-    let lock = crate::backfill_util::file_lock(&csv_path(data_root, period, &symbol));
+    let lock = crate::backfill_util::file_lock(&path);
     let lock_timer = update_metrics::timer(update_metrics::Phase::StorageLock);
     let _guard = lock.lock().await;
     drop(lock_timer);
-    let path = csv_path(data_root, period, &symbol);
     if missing_only && matches!(period, "W" | "M" | "Y") {
         let old: Vec<_> = crate::candle_csv::read(&path)?
             .iter()
@@ -745,16 +1013,24 @@ async fn write_period(
     replace: bool,
 ) -> Result<usize> {
     let permit = crate::series_ledger_store::runtime_write_after_contention(root).await?;
-    let filtered = crate::us_ticker_identity::filter(
-        root,
-        &format!("candle-store/us/{period}/{symbol}.csv"),
-        bars,
-    )?;
+    let layout = crate::us_ticker_identity::coords::detect_layout(root)?;
+    let (path, coordinate) = match layout {
+        crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. } => {
+            let resolved = resolve_write_coordinate(root, period, symbol, None, None, bars)?;
+            (resolved.path, resolved.coordinate)
+        }
+        crate::us_ticker_identity::coords::UsStoreLayout::LegacyV0
+        | crate::us_ticker_identity::coords::UsStoreLayout::Empty => {
+            let path = csv_path(root, period, symbol);
+            let coordinate = format!("candle-store/us/{period}/{symbol}.csv");
+            (path, coordinate)
+        }
+    };
+    let filtered = crate::us_ticker_identity::filter(root, &coordinate, bars)?;
     let bars = filtered.as_slice();
     let badrows=crate::provider_bad_rows::ingestion::captured_ls(root,symbol,period)?;
     let normal=crate::provider_bad_rows::ingestion::retain_normal(bars,&badrows);
     let bars=normal.as_slice();
-    let path = csv_path(root, period, symbol);
     let lock = crate::backfill_util::file_lock(&path);
     let _lock = lock.lock().await;
     let old = crate::candle_csv::read(&path)?;
@@ -803,6 +1079,10 @@ async fn write_period(
 
 #[cfg(test)]
 mod tr1_tests;
+
+#[cfg(test)]
+#[path = "us_candle_store/tests/b33b_s2c.rs"]
+mod b33b_s2c_tests;
 
 /// `1m` base 를 UTC-epoch 격자로 집계했을 때 **LS 네이티브 봉과 같은 격자**가
 /// 되는 주기인가.
@@ -1178,6 +1458,10 @@ pub struct UsSymbol {
     pub active: bool,
     /// 어디서 발견됐는가(`watchlist` / `feed` / `master`).
     pub source: Vec<String>,
+    /// `us_by_id_v1` 생애 좌표. 있으면 캠페인·증분 키가 티커 문자열 대신 이
+    /// 값을 쓴다. `None` 이면 종전 `{symbol}` 키 계약을 그대로 보존한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_key: Option<String>,
     /// 이 구조체가 이름을 알지 못하는 매니페스트 필드 전부.
     ///
     /// # 왜 필요한가 — 5필드 왕복이 마스터 판정을 매 런 지웠다
@@ -1291,6 +1575,34 @@ pub fn read_universe_manifest(data_root: &str) -> Result<Vec<UsSymbol>> {
     }
 }
 
+/// Attach the active `by-id` security key to each symbol. A symbol with an
+/// ambiguous/closed/unresolvable identity keeps `security_key = None` and falls
+/// back to the legacy symbol scope; it is never attached to a wrong life.
+fn attach_active_security_keys(data_root: &str, symbols: &mut [UsSymbol]) -> Result<()> {
+    let map = crate::us_ticker_identity::IdentityMapStore::new(
+        &crate::us_ticker_identity::coords::identity_dir(data_root),
+    )
+    .load()?;
+    let today = Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    for symbol in symbols {
+        if !matches!(symbol.exchange.as_str(), "NAS" | "NYS" | "AMS") {
+            continue;
+        }
+        if let Ok(resolved) = crate::us_ticker_identity::coords::resolve_in_map(
+            &map,
+            &symbol.symbol,
+            Some(symbol.exchange.as_str()),
+            today,
+            today,
+        ) {
+            symbol.security_key = Some(resolved.security_key().as_str().to_owned());
+        }
+    }
+    Ok(())
+}
+
 /// 이번 캠페인이 돌 종목(C3, PLAN-v0.3 §3.3) — **수집 대상 실효 집합**의 매니페스트 행,
 /// 종목순. 전체 = 매니페스트 전 종목, 목록 = 목록 ∩ 매니페스트(휴지통 제외).
 /// D/W/M/Y·분봉 구성원의 유일한 입력이다 — 종전 `active`·`US_CANDLE_MAX_SYMBOLS`(64)·
@@ -1307,6 +1619,12 @@ fn target_universe(data_root: &str) -> Result<Vec<UsSymbol>> {
         .collect();
     out.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     out.dedup_by(|a, b| a.symbol == b.symbol);
+    if matches!(
+        crate::us_ticker_identity::coords::detect_layout(data_root)?,
+        crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }
+    ) {
+        attach_active_security_keys(data_root, &mut out)?;
+    }
     Ok(out)
 }
 
@@ -2730,7 +3048,7 @@ async fn backfill_symbol_period(
         let rows = if bars.is_empty() {
             0
         } else {
-            merge_write(&state.data_root, period, &sym.symbol, &bars).await?
+            merge_write_for_symbol(&state.data_root, period, sym, &bars).await?
         };
         if let Some(admission) = &weekend_admission {
             if fetched.truncated || fetched.end_signal.is_none() {
@@ -2862,10 +3180,27 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
             return;
         }
     };
-    let daily_scope: HashSet<String> = daily_symbols
-        .iter()
-        .map(|symbol| symbol.symbol.clone())
-        .collect();
+    let by_id = match crate::us_ticker_identity::coords::detect_layout(&state.data_root) {
+        Ok(layout) => matches!(
+            layout,
+            crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }
+        ),
+        Err(error) => {
+            tracing::warn!("us candle backfill: identity layout unavailable: {error:#}");
+            return;
+        }
+    };
+    let scope_key = |symbol: &UsSymbol| {
+        if by_id {
+            symbol
+                .security_key
+                .clone()
+                .unwrap_or_else(|| symbol.symbol.clone())
+        } else {
+            symbol.symbol.clone()
+        }
+    };
+    let daily_scope: HashSet<String> = daily_symbols.iter().map(scope_key).collect();
     let has_minute = periods
         .iter()
         .any(|period| crate::candle_store::minute_ncnt(period).is_some());
@@ -2892,37 +3227,51 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
     } else {
         Vec::new()
     };
+    let minute_symbols = if by_id && !minute_symbols.is_empty() {
+        // A frozen cohort resolved from the catalog carries no security key;
+        // attach the same active life so it cannot duplicate a daily symbol
+        // under a second scope.
+        let mut symbols = minute_symbols;
+        if let Err(error) = attach_active_security_keys(&state.data_root, &mut symbols) {
+            tracing::warn!("us candle backfill: minute cohort identity unavailable: {error:#}");
+            return;
+        }
+        symbols
+    } else {
+        minute_symbols
+    };
     let minute_scope: HashSet<String> = minute_symbols
         .iter()
-        .map(|symbol| symbol.symbol.clone())
+        .map(scope_key)
         .collect();
     // The outer loop is the union, while the two scopes below keep minute
     // expansion from changing the D/W/M/Y denominator.
     let mut by_symbol: BTreeMap<String, UsSymbol> = daily_symbols.into_iter()
-        .map(|symbol| (symbol.symbol.clone(), symbol)).collect();
+        .map(|symbol| (scope_key(&symbol), symbol)).collect();
     for symbol in minute_symbols {
-        by_symbol.entry(symbol.symbol.clone()).or_insert(symbol);
+        by_symbol.entry(scope_key(&symbol)).or_insert(symbol);
     }
     let symbols: Vec<UsSymbol> = by_symbol.into_values().collect();
-    campaign.freeze(symbols.iter().map(|s| s.symbol.clone()));
+    campaign.freeze(symbols.iter().map(scope_key));
     let mut legs = Vec::new();
     let mut minute_legs = Vec::new();
     for period in &periods {
         for symbol in &symbols {
+            let key = scope_key(symbol);
             if crate::candle_store::minute_ncnt(period).is_some() {
-                if minute_scope.contains(&symbol.symbol)
+                if minute_scope.contains(&key)
                     && minute_leg_admitted(&state.data_root, &symbol.symbol, period)
                 {
                     minute_legs.push((symbol, period));
                 }
-            } else if daily_scope.contains(&symbol.symbol) {
+            } else if daily_scope.contains(&key) {
                 legs.push((symbol, period));
             }
         }
     }
-    minute_legs.sort_by_key(|(symbol, period)| format!("{}:{period}", symbol.symbol));
+    minute_legs.sort_by_key(|(symbol, period)| format!("{}:{period}", scope_key(symbol)));
     rotate_after(&mut minute_legs, |(symbol, period)| {
-        format!("{}:{period}", symbol.symbol)
+        format!("{}:{period}", scope_key(symbol))
     }, &progress.minute_cursor);
     legs.extend(minute_legs);
     // BT-C3-F1: 목록→전체 전환으로 새로 든 종목은 완료 키·재개 커서를 지워 처음부터 다시
@@ -3515,7 +3864,7 @@ async fn update_symbol_period(
                 || fetched.candles.iter().any(|c| c.trading_date == target_trading_date);
             let complete = observed_target && !fetched.truncated
                 && (fetched.end_signal.is_some() || fetched.reached_floor);
-            let write = merge_write(&state.data_root, period, &sym.symbol, &bars);
+            let write = merge_write_for_symbol(&state.data_root, period, sym, &bars);
             let stored_rows = if complete { write.await? } else {
                 crate::candle_wal::collection_scope(String::new(), write).await?
             };
@@ -3616,7 +3965,7 @@ async fn update_symbol_period(
         let complete = (fetched.candles.iter()
             .filter(|c| c.trading_date == target_trading_date).count() == 1 || target_bad)
             && !fetched.truncated && (fetched.end_signal.is_some() || fetched.reached_floor);
-        let write = merge_write(&state.data_root, period, &sym.symbol, &bars);
+        let write = merge_write_for_symbol(&state.data_root, period, sym, &bars);
         let stored_rows = if complete { write.await? } else {
             crate::candle_wal::collection_scope(String::new(), write).await?
         };
@@ -3839,6 +4188,8 @@ impl UpdateTier {
 struct UpdateLeg {
     symbol: UsSymbol,
     period: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    security_key: Option<String>,
     tier: UpdateTier,
     /// D 레그 조회 창(캘린더일). 티어마다 다르다.
     daily_back_days: i64,
@@ -3908,6 +4259,7 @@ fn build_update_legs_for_periods(
             completion: None,
             symbol: symbol.clone(),
             period: period.into(),
+            security_key: symbol.security_key.clone(),
             tier,
             daily_back_days,
             target_date: target_date.to_string(),
@@ -5093,6 +5445,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             break;
         }
         let sym = UsSymbol {
+            security_key: None,
             symbol: retry.symbol.clone(),
             exchcd: retry.exchcd.clone(),
             exchange: retry.exchange.clone(),
@@ -5580,7 +5933,7 @@ async fn deepen_symbol(
             DeepenVerdict::Honored => {
                 let bars = settled_store_bars(&fetched.candles, period, Utc::now().timestamp());
                 if !bars.is_empty() {
-                    merge_write(&state.data_root, period, &sym.symbol, &bars).await?;
+                    merge_write_for_symbol(&state.data_root, period, sym, &bars).await?;
                 }
                 Ok(DeepenOutcome::Advanced {
                     truncated: fetched.truncated,
@@ -7065,6 +7418,7 @@ mod tests {
 
     fn usym(symbol: &str, active: bool) -> UsSymbol {
         UsSymbol {
+            security_key: None,
             symbol: symbol.to_string(),
             exchcd: "82".to_string(),
             exchange: "NAS".to_string(),
@@ -7590,6 +7944,7 @@ mod tests {
     #[test]
     fn legacy_cold_cursor_never_advances_on_partial_symbol() {
         let leg = |period: &str| UpdateLeg {
+            security_key: None,
             completion: None,
             symbol: usym("C01", false),
             period: period.to_string(),
@@ -8306,6 +8661,7 @@ mod tests {
             backtest_jobs: crate::backtester::JobStore::new(),
         };
         let mut leg = UpdateLeg {
+            security_key: None,
             symbol: usym("AAPL", true), period: "1m".into(), tier: UpdateTier::Hot,
             daily_back_days: 2, target_date: "2026-11-23".into(), bucket_id: "2026-11-23".into(),
             completion: None,
@@ -9720,6 +10076,7 @@ mod backfill_all_tests {
 
     fn sym(symbol: &str, active: bool) -> UsSymbol {
         UsSymbol {
+            security_key: None,
             symbol: symbol.to_string(),
             exchcd: "82".to_string(),
             exchange: "NAS".to_string(),

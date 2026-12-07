@@ -1145,7 +1145,9 @@ async fn m2_caller_actual_writers_block_on_storage_admission_before_hidden_mutat
         market: "krx".into(),
         symbol: "001".into(),
         timeframe: "D".into(),
-    };
+
+        physical_id: None,
+        identity_map_revision: None,};
     let staging = crate::candle_ingestion::stage_page_and_commit(
         root, "m2", &key, "001", "fixture", &bad, false,
     )
@@ -1432,7 +1434,9 @@ fn m2_caller_three_coverage_consumers_use_current_admission() {
                 market: "us".into(),
                 symbol: "AAPL".into(),
                 timeframe: "D".into(),
-            },
+
+                physical_id: None,
+                identity_map_revision: None,},
             "consumer_store_miss",
             Some(1788220800),
             Some(1788220800),

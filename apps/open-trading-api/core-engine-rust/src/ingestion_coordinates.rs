@@ -158,6 +158,7 @@ struct Member {
     symbol: String,
     timeframe: String,
     bucket_id: String,
+    security_key: Option<String>,
     bucket_kind: String,
     listing_exchange: Option<String>,
     timezone: String,
@@ -169,18 +170,34 @@ struct Member {
 
 impl Member {
     fn coordinate_id(&self) -> String {
-        format!(
-            "coord1:{}",
-            typed_hash(&(
-                "n7-coordinate.v1",
-                &self.asset,
-                &self.market,
-                &self.venue,
-                &self.symbol,
-                &self.timeframe,
-                &self.bucket_id,
-            ))
-        )
+        match &self.security_key {
+            Some(key) => format!(
+                "coord1:{}",
+                typed_hash(&(
+                    "n7-coordinate.v2",
+                    &self.asset,
+                    &self.market,
+                    &self.venue,
+                    &self.symbol,
+                    &self.timeframe,
+                    &self.bucket_id,
+                    key,
+                ))
+            ),
+            // Byte-identical to the pre-by-id coordinate contract.
+            None => format!(
+                "coord1:{}",
+                typed_hash(&(
+                    "n7-coordinate.v1",
+                    &self.asset,
+                    &self.market,
+                    &self.venue,
+                    &self.symbol,
+                    &self.timeframe,
+                    &self.bucket_id,
+                ))
+            ),
+        }
     }
 
     fn row_id(&self) -> String {
@@ -196,7 +213,7 @@ impl Member {
     }
 
     fn sort_key(&self) -> String {
-        [
+        let mut key = [
             self.owner.as_str(),
             self.campaign.as_str(),
             self.asset.as_str(),
@@ -206,7 +223,12 @@ impl Member {
             self.timeframe.as_str(),
             self.bucket_id.as_str(),
         ]
-        .join("\0")
+        .join("\0");
+        if let Some(security_key) = &self.security_key {
+            key.push('\0');
+            key.push_str(security_key);
+        }
+        key
     }
 
     fn identity_filter(&self, filters: &BTreeMap<String, String>) -> bool {
@@ -251,6 +273,8 @@ struct UsLeg {
     period: String,
     target_date: String,
     bucket_id: String,
+    #[serde(default)]
+    security_key: Option<String>,
 }
 
 fn reported_map(owner: &str, checkpoint: &Value) -> Result<BTreeMap<String, Value>> {
@@ -415,6 +439,7 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
                 symbol: task.code.clone(),
                 timeframe: task.period.clone(),
                 bucket_id,
+                security_key: None,
                 bucket_kind: if crate::candle_store::minute_ncnt(&task.period).is_some() {
                     "trading_date_scope".into()
                 } else {
@@ -456,10 +481,31 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
             {
                 return Err(Failure("invalid", "invalid_source"));
             }
-            let native_key = format!(
-                "us:regular:{}:{}:{}",
-                leg.symbol.symbol, leg.period, leg.bucket_id
-            );
+            let security_key = match leg.security_key.as_deref() {
+                Some(raw) => Some(
+                    raw.parse::<crate::us_ticker_identity::UsSecurityKey>()
+                        .map_err(|_| Failure("invalid", "invalid_source"))?,
+                ),
+                None => None,
+            };
+            let native_key = match &security_key {
+                Some(key) => format!(
+                    "us:regular:{}:{key}:{}:{}",
+                    leg.symbol.symbol, leg.period, leg.bucket_id
+                ),
+                None => format!(
+                    "us:regular:{}:{}:{}",
+                    leg.symbol.symbol, leg.period, leg.bucket_id
+                ),
+            };
+            let store_ref = match &security_key {
+                Some(key) => crate::us_ticker_identity::coords::by_id_store_ref(
+                    &leg.period,
+                    key,
+                )
+                .map_err(|_| Failure("invalid", "invalid_source"))?,
+                None => format!("candle-store/us/{}/{}.csv", leg.period, leg.symbol.symbol),
+            };
             members.push(Member {
                 owner: owner.into(),
                 campaign: campaign.clone(),
@@ -471,6 +517,7 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
                 symbol: leg.symbol.symbol.clone(),
                 timeframe: leg.period.clone(),
                 bucket_id: leg.bucket_id.clone(),
+                security_key: security_key.map(|key| key.as_str().to_owned()),
                 bucket_kind: if crate::candle_store::minute_ncnt(&leg.period).is_some() {
                     "trading_date_scope".into()
                 } else {
@@ -478,7 +525,7 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
                 },
                 listing_exchange: Some(leg.symbol.exchange),
                 timezone: "America/New_York".into(),
-                store_ref: format!("candle-store/us/{}/{}.csv", leg.period, leg.symbol.symbol),
+                store_ref,
                 native_key: native_key.clone(),
                 reported: reported.get(&native_key).cloned(),
                 _boundary: us_boundary
@@ -1237,13 +1284,17 @@ fn build_block(
         };
         let request_binding = json!({"state":"none","request_ids":[],
             "reason":"native_campaign_has_no_ectl_request"});
+        let mut identity = json!({"asset":member.asset,"market":member.market,"venue":member.venue,
+                "symbol":member.symbol,"timeframe":member.timeframe,"bucket_id":member.bucket_id,
+                "bucket_kind":member.bucket_kind,"listing_exchange":member.listing_exchange,
+                "market_timezone":member.timezone});
+        if let Some(security_key) = &member.security_key {
+            identity["security_key"] = json!(security_key);
+        }
         let body = json!({
             "row_id":member.row_id(),"coordinate_id":member.coordinate_id(),
             "owner":member.owner,"snapshot_campaign_id":member.campaign,
-            "identity":{"asset":member.asset,"market":member.market,"venue":member.venue,
-                "symbol":member.symbol,"timeframe":member.timeframe,"bucket_id":member.bucket_id,
-                "bucket_kind":member.bucket_kind,"listing_exchange":member.listing_exchange,
-                "market_timezone":member.timezone},
+            "identity":identity,
             "expected":true,"expected_reason":"frozen_manifest",
             "reported":reported,"ledger":ledger,"evidence":evidence,
             "request_binding":request_binding,
@@ -1948,6 +1999,7 @@ mod tests {
             symbol: "005930".into(),
             timeframe: "D".into(),
             bucket_id: bucket.into(),
+            security_key: None,
             bucket_kind: "trading_date_scope".into(),
             listing_exchange: None,
             timezone: "Asia/Seoul".into(),
@@ -2070,6 +2122,7 @@ mod tests {
             symbol: "005930".into(),
             timeframe: "D".into(),
             bucket_id: "2026-09-18".into(),
+            security_key: None,
             bucket_kind: "calendar_period".into(),
             listing_exchange: None,
             timezone: "Asia/Seoul".into(),
@@ -2148,6 +2201,7 @@ mod tests {
             symbol: "005930".into(),
             timeframe: "D".into(),
             bucket_id: "2026-09-18".into(),
+            security_key: None,
             bucket_kind: "trading_date_scope".into(),
             listing_exchange: None,
             timezone: "Asia/Seoul".into(),
@@ -2472,3 +2526,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "ingestion_coordinates/tests/b33b_s2c.rs"]
+mod b33b_s2c_tests;

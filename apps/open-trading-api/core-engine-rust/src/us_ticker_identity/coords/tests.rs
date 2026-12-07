@@ -418,6 +418,388 @@ fn b33b_s2a_symbol_normalization_and_hint_ambiguity() {
 }
 
 #[test]
+fn b33b_s2c_continuous_sync_never_moves_an_issued_key() {
+    use crate::us_ticker_identity::tests::TempRoot;
+    use chrono::Utc;
+    use std::fs;
+
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    initialize_by_id_layout(root, "generation-1").unwrap();
+    let observed = Utc::now();
+
+    // Offline fallback observation, later SEC activation and exchange correction.
+    let first = register_or_observe_symbol(
+        root, "FOO", "NAS", None, None, None, observed,
+    )
+    .unwrap();
+    let first_key = first.security_key().clone();
+    assert!(first.valid_from.is_none());
+    assert_eq!(first.first_observed_at, Some(observed));
+    let sentinel = by_id_csv_path(root, "D", &first_key).unwrap();
+    crate::backfill_util::create_parent(&sentinel).unwrap();
+    fs::write(&sentinel, b"sentinel\n").unwrap();
+    let bytes = fs::read(&sentinel).unwrap();
+
+    let sec = register_or_observe_symbol(
+        root,
+        "FOO",
+        "NAS",
+        Some("0001234567"),
+        None,
+        None,
+        observed,
+    )
+    .unwrap();
+    assert_eq!(sec.security_key(), &first_key);
+    assert_eq!(sec.cik.as_deref(), Some("0001234567"));
+    let moved = register_or_observe_symbol(
+        root,
+        "FOO",
+        "NYS",
+        Some("0001234567"),
+        None,
+        None,
+        observed,
+    )
+    .unwrap();
+    assert_eq!(moved.security_key(), &first_key);
+    assert_eq!(moved.exchange, "NAS");
+    assert_eq!(moved.observed_exchange.as_deref(), Some("NYS"));
+    assert_eq!(fs::read(&sentinel).unwrap(), bytes, "issued by-id bytes move");
+
+    // A second class on the same SERIES keeps the issued class-unconfirmed key.
+    let fund = register_or_observe_symbol(
+        root,
+        "FUNDQ",
+        "NAS",
+        Some("0007654321"),
+        Some("S000000001"),
+        None,
+        observed,
+    )
+    .unwrap();
+    let fund_key = fund.security_key().clone();
+    let second_class = register_or_observe_symbol(
+        root,
+        "FUNDQ",
+        "NAS",
+        Some("0007654321"),
+        Some("S000000001"),
+        Some("C000000001"),
+        observed,
+    )
+    .unwrap();
+    assert_eq!(second_class.security_key(), &fund_key);
+    assert_eq!(second_class.class_id.as_deref(), Some("C000000001"));
+
+    // Two unknown classes of one series on different symbols are separate keys.
+    let left = register_or_observe_symbol(
+        root,
+        "UF1",
+        "NAS",
+        Some("0007654321"),
+        Some("S000000009"),
+        None,
+        observed,
+    )
+    .unwrap();
+    let right = register_or_observe_symbol(
+        root,
+        "UF2",
+        "NAS",
+        Some("0007654321"),
+        Some("S000000009"),
+        None,
+        observed,
+    )
+    .unwrap();
+    assert_ne!(left.security_key(), right.security_key());
+
+    // Same CIK, same initial ticker, different SERIES = distinct securities.
+    let series_a = register_or_observe_symbol(
+        root,
+        "SAMESEC",
+        "NAS",
+        Some("0007654321"),
+        Some("S000000010"),
+        None,
+        observed,
+    )
+    .unwrap();
+    let series_b = register_or_observe_symbol(
+        root,
+        "SAMESEC",
+        "NAS",
+        Some("0007654321"),
+        Some("S000000011"),
+        None,
+        observed,
+    )
+    .unwrap();
+    assert_ne!(series_a.security_key(), series_b.security_key());
+    let map = IdentityMapStore::new(&identity_dir(root)).load().unwrap();
+    assert!(map.record(series_a.security_key()).is_some());
+    assert!(map.record(series_b.security_key()).is_some());
+    for key in [
+        first_key,
+        fund_key,
+        left.security_key().clone(),
+        right.security_key().clone(),
+        series_a.security_key().clone(),
+        series_b.security_key().clone(),
+    ] {
+        let record = map.record(&key).unwrap();
+        assert!(record.valid_from.is_none());
+        assert!(record.first_observed_at.is_some());
+        assert_eq!(record.first_observed_at, record.last_observed_at);
+    }
+}
+
+#[test]
+fn b33b_s2c_offline_fund_key_survives_sec_activation_round_trip() {
+    use crate::us_ticker_identity::tests::TempRoot;
+    use chrono::Utc;
+
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    initialize_by_id_layout(root, "generation-1").unwrap();
+    let observed = Utc::now();
+
+    // Offline registration has no CIK/series: it must still be the one key the
+    // later SEC fund identity and a later offline re-observation reuse.
+    let offline = register_or_observe_symbol(root, "FDFF", "NAS", None, None, None, observed)
+        .unwrap();
+    let key = offline.security_key().clone();
+    let sec = register_or_observe_symbol(
+        root,
+        "FDFF",
+        "NAS",
+        Some("0001112223"),
+        Some("S000000123"),
+        None,
+        observed,
+    )
+    .unwrap();
+    assert_eq!(sec.security_key(), &key);
+    assert_eq!(sec.cik.as_deref(), Some("0001112223"));
+    assert_eq!(sec.series_id.as_deref(), Some("S000000123"));
+
+    let again = register_or_observe_symbol(root, "FDFF", "NAS", None, None, None, observed)
+        .unwrap();
+    assert_eq!(again.security_key(), &key);
+    // The later offline observation never erases the confirmed SEC identity.
+    assert_eq!(again.cik.as_deref(), Some("0001112223"));
+    assert_eq!(again.series_id.as_deref(), Some("S000000123"));
+}
+
+#[test]
+fn b33b_s2c_closed_prior_life_is_not_reused_for_a_successor() {
+    use crate::us_ticker_identity::tests::TempRoot;
+
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    initialize_by_id_layout(root, "generation-1").unwrap();
+
+    let mut old = IdentityRecord::new("OLDCO", "NAS", None, None, None, 1).unwrap();
+    old.valid_from = Some(d("2010-01-01"));
+    old.valid_to = Some(d("2013-07-02"));
+    old.validity_basis = ValidityBasis::RegistryOverride;
+    old.grade = AttributionGrade::FinalProven;
+    old.evidence_urls = vec!["https://example.test/filing".into()];
+    let old_key = old.security_key().clone();
+    IdentityMapStore::new(&identity_dir(root)).register(old).unwrap();
+
+    let observed: chrono::DateTime<Utc> = "2026-12-01T15:00:00Z".parse().unwrap();
+    let fresh = register_or_observe_symbol(root, "OLDCO", "NAS", None, None, None, observed)
+        .unwrap();
+    assert_ne!(fresh.security_key(), &old_key, "closed life must not be reused");
+
+    let map = IdentityMapStore::new(&identity_dir(root)).load().unwrap();
+    // An unknown successor start overlaps the closed life mathematically, so
+    // both sides stay fail-closed instead of silently attributing rows.
+    assert_eq!(
+        map.record(fresh.security_key()).unwrap().conflict_state,
+        ConflictState::OverlappingAliasConflict
+    );
+    assert_eq!(
+        map.record(&old_key).unwrap().conflict_state,
+        ConflictState::OverlappingAliasConflict
+    );
+}
+
+#[test]
+fn b33b_s2c_same_cik_distinct_series_split_and_mark_both() {
+    use crate::us_ticker_identity::tests::TempRoot;
+    use chrono::Utc;
+
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    initialize_by_id_layout(root, "generation-1").unwrap();
+    let observed = Utc::now();
+
+    let first = register_or_observe_symbol(
+        root,
+        "SAMESEC",
+        "NAS",
+        Some("0007654321"),
+        Some("S000000010"),
+        None,
+        observed,
+    )
+    .unwrap();
+    let second = register_or_observe_symbol(
+        root,
+        "SAMESEC",
+        "NAS",
+        Some("0007654321"),
+        Some("S000000011"),
+        None,
+        observed,
+    )
+    .unwrap();
+    assert_ne!(first.security_key(), second.security_key());
+
+    let map = IdentityMapStore::new(&identity_dir(root)).load().unwrap();
+    assert_eq!(
+        map.record(first.security_key()).unwrap().conflict_state,
+        ConflictState::SameCikSecurityAmbiguous
+    );
+    assert_eq!(
+        map.record(second.security_key()).unwrap().conflict_state,
+        ConflictState::SameCikSecurityAmbiguous
+    );
+
+    // §3-1 case 5: both registrations fail closed for a read.
+    let error = resolve_us_coordinate(root, "SAMESEC", None, d("2026-01-01"), d("2026-12-31"))
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        "historical_data_unavailable: same_cik_security_ambiguous"
+    );
+}
+
+#[tokio::test]
+async fn b33b_s2c_conflict_bumps_revision_demotes_only_provisional_dates() {
+    use crate::us_ticker_identity::tests::TempRoot;
+    use chrono::Utc;
+
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    let _owner = crate::series_ledger_store::test_owner(&temp.0);
+    initialize_by_id_layout(root, "generation-1").unwrap();
+    let record = register_or_observe_symbol(
+        root, "CONF", "NAS", None, None, None, Utc::now(),
+    )
+    .unwrap();
+    let key = record.security_key().clone();
+    let coordinate = by_id_store_ref("D", &key).unwrap();
+    let ledger_series = crate::data_integrity_ledger::SeriesLedgerSeries {
+        asset: "equity_us".into(),
+        market: "us".into(),
+        venue: "regular".into(),
+        symbol: key.as_str().into(),
+        timeframe: "D".into(),
+        eligibility: crate::data_integrity_ledger::EligibilityEvidence {
+            listing_start_date: None,
+            listing_start_proof: "test".into(),
+            listing_end_date: None,
+            listing_end_proof: "test".into(),
+            eligibility_start_date: "20260901".into(),
+            eligibility_start_proof: "test".into(),
+            eligibility_end_date: None,
+            eligibility_end_proof: "test".into(),
+        },
+        store_ref: coordinate.clone(),
+        dates: vec![crate::data_integrity_ledger::SeriesDateEntry {
+            provider_bad_rows: Vec::new(),
+            trading_date: "20260901".into(),
+            state: crate::data_integrity_ledger::SeriesDateState::Complete,
+            expected: true,
+            attempt_count: 0,
+            next_retry_at: None,
+            last_error_class: None,
+            proof_id: "proof".into(),
+            request_hash: "request".into(),
+            calendar_proof_id: "calendar".into(),
+            observed_rows: 3,
+            observed_rows_hash: "hash".into(),
+            proof_kind: "canonical_rows".into(),
+        }],
+    };
+    let ledger = crate::data_integrity_ledger::SeriesDateLedger {
+        schema_version: crate::data_integrity_ledger::SERIES_LEDGER_SCHEMA,
+        reconciled_at: Utc::now().to_rfc3339(),
+        window_start: "20260901".into(),
+        window_end: "20260901".into(),
+        scan_complete: true,
+        stats: crate::data_integrity_ledger::SeriesScanStats {
+            files_discovered: 1,
+            series_scanned: 1,
+            bytes_read: 1,
+            entries_written: 1,
+            limits: crate::data_integrity_ledger::ReconcileLimits {
+                max_series: 1,
+                max_bytes: 1,
+                max_entries: 1,
+                max_wall_seconds: 1,
+            },
+        },
+        series: vec![ledger_series],
+    };
+    let ledger_path = crate::data_integrity_ledger::series_ledger_path_for_test(root);
+    crate::backfill_util::create_parent(&ledger_path).unwrap();
+    crate::data_integrity_ledger::write_json_durable(&ledger_path, &ledger).unwrap();
+    let csv = by_id_csv_path(root, "D", &key).unwrap();
+    crate::backfill_util::create_parent(&csv).unwrap();
+    std::fs::write(&csv, b"1,2,3,4,5,6\n").unwrap();
+    let csv_bytes = std::fs::read(&csv).unwrap();
+
+    let before = IdentityMapStore::new(&identity_dir(root))
+        .load()
+        .unwrap()
+        .revision();
+    let after = mark_conflict_and_invalidate(
+        root,
+        &key,
+        ConflictState::PendingBoundaryVerification,
+    )
+    .unwrap();
+    assert_eq!(after, before + 1);
+    let map = IdentityMapStore::new(&identity_dir(root)).load().unwrap();
+    assert_eq!(
+        map.record(&key).unwrap().conflict_state,
+        ConflictState::PendingBoundaryVerification
+    );
+    let stored: crate::data_integrity_ledger::SeriesDateLedger =
+        serde_json::from_slice(&std::fs::read(&ledger_path).unwrap()).unwrap();
+    let date = &stored.series[0].dates[0];
+    assert_eq!(date.state, crate::data_integrity_ledger::SeriesDateState::Retry);
+    assert_eq!(date.proof_kind, "provisional_invalidated");
+    assert_eq!(
+        date.last_error_class.as_deref(),
+        Some("provisional_invalidated")
+    );
+    assert_eq!(date.observed_rows, 3);
+    assert_eq!(std::fs::read(&csv).unwrap(), csv_bytes);
+
+    // Any later write for the conflicted key fails closed without touching bytes.
+    let later = crate::candle::Candle::new(
+        d("2026-09-02").and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(),
+        1.,
+        2.,
+        0.5,
+        1.5,
+        10.,
+    );
+    let error = crate::us_candle_store::merge_write(root, "D", "CONF", &[later])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("pending_boundary_verification"));
+    assert_eq!(std::fs::read(&csv).unwrap(), csv_bytes);
+}
+
+#[test]
 fn b33b_s2a_series_identity_rejects_invalid_by_id_periods() {
     let key = UsSecurityKey::issue("AAPL", "NAS", Some("0000320193"), None, None, 1).unwrap();
     let valid = format!("candle-store/us/by-id/D/{}.csv", key.as_str());

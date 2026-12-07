@@ -15,7 +15,7 @@ use super::storage;
 use super::Status;
 use crate::candle::Candle;
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{Datelike, Days, NaiveDate, Weekday};
+use chrono::{DateTime, Datelike, Days, NaiveDate, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -520,6 +520,278 @@ pub(crate) fn resolve_in_map(
         return Ok(resolve(old, start_date.max(from), to, warnings, false));
     }
     Err(ResolveError::unavailable("no_active_ticker_lifecycle"))
+}
+
+/// A record or one of its proven aliases claims this `(symbol, exchange)`.
+fn record_claims(
+    record: &IdentityRecord,
+    symbol: &str,
+    exchange: &str,
+) -> bool {
+    (record.symbol == symbol && record.exchange == exchange)
+        || record
+            .aliases()
+            .iter()
+            .any(|alias| alias.symbol == symbol && alias.exchange == exchange)
+}
+
+/// A record is observable at `observed` when its primary symbol or an alias is
+/// not closed before that date. Closed lives and expired aliases are never
+/// reused for a new observation (§2-1); their rows already have their own key.
+fn record_observable_at(record: &IdentityRecord, symbol: &str, observed: NaiveDate) -> bool {
+    let active = |to: Option<NaiveDate>| to.is_none_or(|to| to >= observed);
+    (record.symbol == symbol && active(record.valid_to))
+        || record
+            .aliases()
+            .iter()
+            .any(|alias| alias.symbol == symbol && active(alias.valid_to))
+}
+
+/// Two observations describe different SEC securities when their proven CIK
+/// differs, or when both carry an SEC identity but one is a fund series and the
+/// other is not / a different series. A missing series beside an offline
+/// observation (`cik = None`) is not a conflict: an offline registration that is
+/// later confirmed by SEC must keep its issued key (§2-1). A class-id change on
+/// the same series is an observation refinement of the same security.
+fn identity_conflicts(
+    record: &IdentityRecord,
+    cik: Option<&str>,
+    series: Option<&str>,
+) -> bool {
+    let cik_conflict = record
+        .cik
+        .as_deref()
+        .zip(cik)
+        .is_some_and(|(known, observed)| known != observed);
+    let both_sec = record.cik.is_some() && cik.is_some();
+    let series_conflict = match (record.series_id.as_deref(), series) {
+        (Some(known), Some(observed)) => known != observed,
+        (known, observed) => both_sec && known.is_some() != observed.is_some(),
+    };
+    cik_conflict || series_conflict
+}
+
+/// §2-1 writer registration: observe a symbol without ever moving an already
+/// issued physical key. Only the `by-id` layout is writable; unmigrated legacy
+/// stores fail closed instead of silently initializing a second layout.
+pub(crate) fn register_or_observe_symbol(
+    data_root: &str,
+    symbol: &str,
+    exchange: &str,
+    cik: Option<&str>,
+    series_id: Option<&str>,
+    class_id: Option<&str>,
+    observed_at: DateTime<Utc>,
+) -> Result<IdentityRecord> {
+    ensure!(
+        matches!(detect_layout(data_root)?, UsStoreLayout::ByIdV1 { .. }),
+        "{MIGRATION_REQUIRED}"
+    );
+    let symbol = crate::us_candle_store::normalize_symbol(symbol)
+        .context("invalid US writer symbol")?;
+    ensure!(
+        super::security_key::valid_exchange(exchange),
+        "invalid US writer exchange"
+    );
+    ensure!(
+        series_id.is_none() || cik.is_some(),
+        "incomplete SEC fund identity"
+    );
+    ensure!(
+        class_id.is_none() || series_id.is_some(),
+        "incomplete SEC fund class identity"
+    );
+    let store = IdentityMapStore::new(&identity_dir(data_root));
+    let map = store.load()?;
+    let observed_date = observed_at
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    let candidates: Vec<&IdentityRecord> = map
+        .records()
+        .iter()
+        .filter(|record| record_observable_at(record, &symbol, observed_date))
+        .collect();
+    // Fail closed while any active candidate is still under boundary/alias
+    // verification: an unresolved conflict must never pick a side silently.
+    if let Some(conflicted) = candidates
+        .iter()
+        .find(|record| record.conflict_state != ConflictState::None)
+    {
+        bail!(
+            "US ticker observation is ambiguous (existing {:?} record): {symbol}",
+            conflicted.conflict_state
+        );
+    }
+    let compatible: Vec<&IdentityRecord> = candidates
+        .iter()
+        .copied()
+        .filter(|record| !identity_conflicts(record, cik, series_id))
+        .collect();
+    if compatible.len() > 1 {
+        bail!("US ticker observation is ambiguous: multiple active records for {symbol}");
+    }
+    if let Some(record) = compatible.first() {
+        // Reuse only when this is the single active candidate. Mixed active
+        // candidates would need a proven alias merge and must not be guessed.
+        if candidates.len() > 1 {
+            bail!("US ticker observation is ambiguous: active conflicting securities for {symbol}");
+        }
+        let key = record.security_key().clone();
+        store.update(&key, |record| {
+            if record.first_observed_at.is_none() {
+                record.first_observed_at = Some(observed_at);
+            }
+            record.last_observed_at = Some(observed_at);
+            if exchange != record.exchange {
+                record.observed_exchange = Some(exchange.to_owned());
+            }
+            if record.cik.is_none() {
+                record.cik = cik.map(str::to_owned);
+            }
+            if record.series_id.is_none() {
+                record.series_id = series_id.map(str::to_owned);
+            }
+            if record.class_id.is_none() {
+                record.class_id = class_id.map(str::to_owned);
+            }
+            Ok(())
+        })?;
+        return store
+            .load()?
+            .record(&key)
+            .cloned()
+            .with_context(|| format!("US security key disappeared: {key:?}"));
+    }
+
+    // No reusable life. A separate security key is issued, but every existing
+    // record claiming the same (symbol, exchange) overlaps the new record's
+    // unknown start...end window, so both sides are marked atomically.
+    let active_conflicts: Vec<&IdentityRecord> = candidates
+        .iter()
+        .copied()
+        .filter(|record| identity_conflicts(record, cik, series_id))
+        .collect();
+    let observed_cik = cik;
+    let conflict_state = if !active_conflicts.is_empty()
+        && observed_cik.is_some()
+        && active_conflicts
+            .iter()
+            .all(|record| record.cik.is_some() && record.cik.as_deref() == observed_cik)
+    {
+        ConflictState::SameCikSecurityAmbiguous
+    } else {
+        // Different CIK, or only closed prior lives: the boundary between the
+        // old and new life is not proven, so both sides stay fail-closed.
+        ConflictState::OverlappingAliasConflict
+    };
+    let overlapping: Vec<UsSecurityKey> = map
+        .records()
+        .iter()
+        .filter(|record| record_claims(record, &symbol, exchange))
+        .map(IdentityRecord::security_key)
+        .cloned()
+        .collect();
+
+    let mut generation = 1u16;
+    loop {
+        let mut record =
+            IdentityRecord::new(&symbol, exchange, cik, series_id, class_id, generation)?;
+        record.first_observed_at = Some(observed_at);
+        record.last_observed_at = Some(observed_at);
+        let key = record.security_key().clone();
+        if map.record(&key).is_none() {
+            if overlapping.is_empty() {
+                store.register(record)?;
+            } else {
+                record.conflict_state = conflict_state;
+                let marks: Vec<(UsSecurityKey, ConflictState)> = overlapping
+                    .iter()
+                    .filter(|other| **other != key)
+                    .map(|other| (other.clone(), conflict_state))
+                    .collect();
+                store.register_with_conflicts(record, &marks)?;
+            }
+            return store
+                .load()?
+                .record(&key)
+                .cloned()
+                .with_context(|| format!("US security key disappeared: {key:?}"));
+        }
+        generation = generation
+            .checked_add(1)
+            .filter(|next| *next <= 999)
+            .context("US security key generation exhausted")?;
+    }
+}
+
+/// Existing `by-id` coordinates of `key` across every period directory that is
+/// actually on disk. Used by the §3-2 conflict demotion.
+pub(crate) fn by_id_coordinates_for_key(
+    data_root: &str,
+    key: &UsSecurityKey,
+) -> Result<Vec<String>> {
+    let dir = Path::new(data_root).join("candle-store/us/by-id");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("{LAYOUT_CORRUPT}: {}", dir.display()))
+        }
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("{LAYOUT_CORRUPT}: {}", dir.display()))?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let period = entry.file_name().to_string_lossy().into_owned();
+        if !valid_period(&period) {
+            continue;
+        }
+        let file = entry.path().join(format!("{}.csv", key.as_str()));
+        if file.try_exists()? {
+            out.push(by_id_store_ref(&period, key)?);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// §3-2 conflict discovery: bump the map revision first (invalidating earlier
+/// authority proofs), then demote every completed provisional date of the
+/// key's `by-id` series to `Retry`. CSV bytes and observed row counts are not
+/// touched.
+pub(crate) fn mark_conflict_and_invalidate(
+    data_root: &str,
+    key: &UsSecurityKey,
+    conflict_state: ConflictState,
+) -> Result<u64> {
+    ensure!(
+        conflict_state != ConflictState::None,
+        "conflict demotion requires a concrete conflict state"
+    );
+    ensure!(
+        matches!(detect_layout(data_root)?, UsStoreLayout::ByIdV1 { .. }),
+        "{MIGRATION_REQUIRED}"
+    );
+    let store = IdentityMapStore::new(&identity_dir(data_root));
+    let revision = store.update(key, |record| {
+        record.conflict_state = conflict_state;
+        Ok(())
+    })?;
+    let coordinates = by_id_coordinates_for_key(data_root, key)?;
+    crate::data_integrity_ledger::demote_provisional_series_dates(
+        data_root,
+        &coordinates,
+        "provisional_invalidated",
+    )?;
+    Ok(revision)
+}
+
+/// Public-to-crate date projection used by writers/readers to resolve the
+/// active record for a bar without duplicating the ET/UTC contract.
+pub(crate) fn row_date(period: &str, ts: i64) -> Option<NaiveDate> {
+    candle_date(period, ts)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -84,7 +84,7 @@ use crate::calendar_contract::{
     self, BoundaryOverrides, Contract, MARKET_LEDGER_READ_VERSIONS, MARKET_LEDGER_WRITE_VERSION,
     PROVIDER_CACHE_READ_VERSIONS,
 };
-const SERIES_LEDGER_SCHEMA: u32 = 1;
+pub(crate) const SERIES_LEDGER_SCHEMA: u32 = 1;
 const RECENT_CALENDAR_DAYS: i64 = 30;
 pub const HOLIDAY_WRITER_REVISION: &str = "n14-holiday-observation-writer-v1";
 const HOLIDAY_PROOF_DOMAIN: &str = "n14-holiday-observation-v1";
@@ -3009,6 +3009,8 @@ pub(crate) fn wal_ingestion_key(
         market: key.request_market,
         symbol: key.symbol,
         timeframe: key.timeframe,
+        physical_id: None,
+        identity_map_revision: None,
     })
 }
 
@@ -3083,6 +3085,50 @@ pub(crate) fn apply_wal_image(
     }
     ledger.series.sort_by(|a, b| a.store_ref.cmp(&b.store_ref));
     write_json_durable(&ledger_path, &ledger)
+}
+
+/// §3-2 conflict demotion for existing warning-free series. Completed dates of
+/// the named `by-id` coordinates become `Retry` with the `provisional_invalidated`
+/// proof/error class. The CSV bytes, observed row counts, proof ids and original
+/// proofs are left untouched.
+pub(crate) fn demote_provisional_series_dates(
+    data_root: &str,
+    by_id_coordinates: &[String],
+    proof_kind: &str,
+) -> Result<usize> {
+    if by_id_coordinates.is_empty() {
+        return Ok(0);
+    }
+    let _writer = SERIES_WRITE_LOCK
+        .lock()
+        .map_err(|_| anyhow!("series ledger lock poisoned"))?;
+    let path = series_ledger_path(Path::new(data_root));
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut ledger: SeriesDateLedger = serde_json::from_slice(&bytes)?;
+    let targets: std::collections::HashSet<&str> =
+        by_id_coordinates.iter().map(String::as_str).collect();
+    let mut demoted = 0;
+    for series in &mut ledger.series {
+        if !targets.contains(series.store_ref.as_str()) {
+            continue;
+        }
+        for date in &mut series.dates {
+            if date.state == SeriesDateState::Complete {
+                date.state = SeriesDateState::Retry;
+                date.proof_kind = proof_kind.to_string();
+                date.last_error_class = Some(proof_kind.to_string());
+                demoted += 1;
+            }
+        }
+    }
+    if demoted > 0 {
+        write_json_durable(&path, &ledger)?;
+    }
+    Ok(demoted)
 }
 
 /// U30 retires observations and their old date slots, preserving shared calendar
@@ -3347,6 +3393,13 @@ fn series_ledger_path(root: &Path) -> PathBuf {
     root.join("candle-ingestion/series-date-ledger.json")
 }
 
+/// Test-only accessor so fixtures can snapshot the ledger without repeating its
+/// repository path literal (the M2 ownership scanner forbids new literals).
+#[cfg(test)]
+pub(crate) fn series_ledger_path_for_test(data_root: &str) -> PathBuf {
+    series_ledger_path(Path::new(data_root))
+}
+
 fn record_reconcile_failure(data_root: &str, stage: &str, error: &anyhow::Error) -> Result<()> {
     let failure = ReconcileFailure {
         schema_version: 1,
@@ -3465,7 +3518,7 @@ impl Drop for DurableReplace {
     }
 }
 
-fn write_json_durable(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn write_json_durable(path: &Path, value: &impl Serialize) -> Result<()> {
     let mut replacement = DurableReplace::new(path)?;
     serde_json::to_writer_pretty(&mut replacement, value)?;
     replacement.write_all(b"\n")?;
@@ -4737,7 +4790,9 @@ mod tests {
                 market: "us".into(),
                 symbol: "AAPL".into(),
                 timeframe: "1m".into(),
-            },
+
+                physical_id: None,
+                identity_map_revision: None,},
             source: "ls:g3203".into(),
             request_source: "consumer_store_miss".into(),
             seed_depth_days: 30,

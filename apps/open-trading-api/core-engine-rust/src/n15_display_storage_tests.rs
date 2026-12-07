@@ -289,7 +289,9 @@ async fn n15_r2_official_same_date_staging_legacy_and_kis_remain_writable() {
         market: "krx".into(),
         symbol: "001".into(),
         timeframe: "D".into(),
-    };
+
+        physical_id: None,
+        identity_map_revision: None,};
     let bars = [Candle::new(DAY, 100.0, 102.0, 99.0, 101.0, 10.0)];
     crate::candle_provenance::scope(async {
         let mut page = proof("D", "ls");
