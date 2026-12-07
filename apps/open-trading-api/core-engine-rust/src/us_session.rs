@@ -617,7 +617,7 @@ pub const BROKER_ORDER_WINDOWS: [(&str, BrokerOrderPolicy); 4] = [
     (
         "ls",
         BrokerOrderPolicy {
-            source: "ls COSAT00301 official spec (daytime unsupported)",
+            source: "ls overseas stock order official spec (daytime unsupported)",
             daytime_enabled: false,
             daytime_start_et_min: None,
             daytime_start_kst_min: None,

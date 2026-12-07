@@ -62,7 +62,7 @@
       }
     },
     "ls": {
-      "source": "ls COSAT00301 official spec (daytime unsupported)",
+      "source": "ls overseas stock order official spec (daytime unsupported)",
       "daytime_enabled": false,
       "daytime_start_et_min": null,
       "daytime_start_kst_min": null,
