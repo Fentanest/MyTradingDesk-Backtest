@@ -39,6 +39,34 @@ pub(crate) fn layout_marker_path(data_root: &str) -> PathBuf {
         .join(LAYOUT_MARKER_FILE)
 }
 
+/// Atomically publish the `by-id` layout marker. Used only by the offline
+/// migration after a full destination verify; ordinary writers never edit it.
+pub(crate) fn publish_layout_marker(data_root: &str, active_generation: &str) -> Result<()> {
+    ensure!(
+        !active_generation.trim().is_empty(),
+        "{LAYOUT_CORRUPT}: empty active generation"
+    );
+    let marker = LayoutMarker {
+        schema_version: 1,
+        layout_marker: LAYOUT_MARKER.into(),
+        active_generation: active_generation.into(),
+    };
+    let marker_path = layout_marker_path(data_root);
+    crate::backfill_util::create_parent(&marker_path)?;
+    storage::publish(&marker_path, &serde_json::to_vec(&marker)?, None)
+}
+
+/// Remove the marker so `detect_layout` falls back to the legacy/empty layout.
+/// A missing marker is not an error (rollback is idempotent).
+pub(crate) fn remove_layout_marker(data_root: &str) -> Result<()> {
+    let marker_path = layout_marker_path(data_root);
+    match fs::remove_file(&marker_path) {
+        Ok(()) => crate::backfill_util::sync_parent(&marker_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LayoutMarker {
