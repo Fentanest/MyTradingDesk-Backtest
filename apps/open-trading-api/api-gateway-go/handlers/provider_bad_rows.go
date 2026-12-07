@@ -120,7 +120,7 @@ func badRowRead(d *Deps, kind string) fiber.Handler {
 				path += "/" + kind
 			}
 		}
-		allowed := map[string]bool{"market": true, "venue": true, "session": true, "symbol": true, "period": true, "status": true, "violation_kind": true, "date_from": true, "date_to": true, "page": true, "page_size": true}
+		allowed := map[string]bool{"market": true, "venue": true, "session": true, "symbol": true, "security_key": true, "period": true, "status": true, "violation_kind": true, "date_from": true, "date_to": true, "page": true, "page_size": true}
 		values := url.Values{}
 		valid := true
 		c.Context().QueryArgs().VisitAll(func(k, v []byte) {
@@ -150,6 +150,10 @@ func validBadRowFilter(key, value string) bool {
 		return oneOf(value, "detected_unhandled", "approved_excluded", "resolved_by_provider")
 	case "period":
 		return oneOf(value, "D", "W", "M", "Y", "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m")
+	case "security_key":
+		// Core matches this against the stored `UsSecurityKey`; the key grammar
+		// keeps its lower-case segments, so it is not uppercased.
+		return usSecurityKeyPrefix.MatchString(value) && usSecurityKeyPattern.MatchString(value)
 	case "date_from", "date_to":
 		_, err := time.Parse("2006-01-02", value)
 		return err == nil

@@ -551,7 +551,7 @@ pub(crate) fn resolve_in_map(
 }
 
 /// A record or one of its proven aliases claims this `(symbol, exchange)`.
-fn record_claims(
+pub(crate) fn record_claims(
     record: &IdentityRecord,
     symbol: &str,
     exchange: &str,
@@ -566,7 +566,7 @@ fn record_claims(
 /// A record is observable at `observed` when its primary symbol or an alias is
 /// not closed before that date. Closed lives and expired aliases are never
 /// reused for a new observation (§2-1); their rows already have their own key.
-fn record_observable_at(record: &IdentityRecord, symbol: &str, observed: NaiveDate) -> bool {
+pub(crate) fn record_observable_at(record: &IdentityRecord, symbol: &str, observed: NaiveDate) -> bool {
     let active = |to: Option<NaiveDate>| to.is_none_or(|to| to >= observed);
     (record.symbol == symbol && active(record.valid_to))
         || record
@@ -581,7 +581,7 @@ fn record_observable_at(record: &IdentityRecord, symbol: &str, observed: NaiveDa
 /// observation (`cik = None`) is not a conflict: an offline registration that is
 /// later confirmed by SEC must keep its issued key (§2-1). A class-id change on
 /// the same series is an observation refinement of the same security.
-fn identity_conflicts(
+pub(crate) fn identity_conflicts(
     record: &IdentityRecord,
     cik: Option<&str>,
     series: Option<&str>,
@@ -807,13 +807,22 @@ pub(crate) fn mark_conflict_and_invalidate(
         record.conflict_state = conflict_state;
         Ok(())
     })?;
+    demote_conflicted_key(data_root, key)?;
+    Ok(revision)
+}
+
+/// §3-2 demotion for a key already marked conflicted in an atomic map publish.
+/// Returns the number of completed dates demoted; no completion is invented.
+pub(crate) fn demote_conflicted_key(data_root: &str, key: &UsSecurityKey) -> Result<usize> {
     let coordinates = by_id_coordinates_for_key(data_root, key)?;
+    if coordinates.is_empty() {
+        return Ok(0);
+    }
     crate::data_integrity_ledger::demote_provisional_series_dates(
         data_root,
         &coordinates,
         "provisional_invalidated",
-    )?;
-    Ok(revision)
+    )
 }
 
 /// Public-to-crate date projection used by writers/readers to resolve the

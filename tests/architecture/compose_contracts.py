@@ -776,6 +776,19 @@ def test_compose_keeps_quantconnect_lean_and_go_rust_boundaries():
     assert core_engine_env["API_GATEWAY_INTERNAL_URL"] == "http://api-gateway:2997"
     assert "CONTEXT_SERVICE_URL" not in core_engine_env
     assert core_engine_env["LS_COORDINATOR_URL"] == "http://ls-coordinator:2996"
+    # BT #1: SEC identity sync is core-only and shares the WTS egress protocol.
+    assert core_engine_env["SEC_API_USER_AGENT"] == "${SEC_API_USER_AGENT:-}"
+    assert (
+        core_engine_env["SEC_EGRESS_DIAGNOSTICS_ROOT"]
+        == "/app/data/sec-egress-diagnostics"
+    )
+    assert (
+        core_engine_env["SEC_REQUEST_MIN_INTERVAL_SECONDS"]
+        == "${SEC_REQUEST_MIN_INTERVAL_SECONDS:-1.1}"
+    )
+    assert core_engine_env["SEC_RECOVERY_FILE_GID"] == "${SEC_RECOVERY_FILE_GID:-1000}"
+    assert "SEC_API_USER_AGENT" not in gateway_env
+    assert "SEC_API_USER_AGENT" not in lean_env
     # 단일 진입 계약: 웹 트래픽은 web-gateway(8080) 하위 경로만 쓴다. UI·피드·
     # 스크리너의 host publish는 폐기됐고, 게이트웨이/엔진/저장소는 호스트 진단
     # 전용 127.0.0.1 바인딩으로만 남는다(LAN 노출 금지).
@@ -838,6 +851,7 @@ def test_track_d_volume_cutover_uses_app_roots_and_exact_domain_mounts():
             "${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data/backtester",
             "${OPERATIONS_DATA_DIR:-./data/operations}:/app/data/operations:ro",
             "${NXT_ARCHIVER_DATA_DIR:-./data/nxt-archiver}:/app/data/nxt-archiver:ro",
+            "${SEC_EGRESS_DIAGNOSTICS_HOST_DIR:-./data/diagnostics/sec-egress}:/app/data/sec-egress-diagnostics",
         },
         "nxt-archiver": {
             "${NXT_ARCHIVER_DATA_DIR:-./data/nxt-archiver}:/app/data",

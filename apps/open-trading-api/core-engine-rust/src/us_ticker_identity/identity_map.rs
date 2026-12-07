@@ -7,7 +7,7 @@ use crate::us_candle_store::normalize_symbol;
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -250,6 +250,65 @@ fn validate_symbol_exchange(symbol: &str, exchange: &str) -> Result<()> {
         "invalid identity symbol or exchange"
     );
     Ok(())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SecReconcileSummary {
+    pub added: usize,
+    pub updated: usize,
+    pub conflicted: usize,
+    pub skipped_conflicted: usize,
+    pub demoted_dates: usize,
+    pub revision: u64,
+    pub changed: bool,
+}
+
+/// One normalized SEC listing row ready for the identity-map batch. The caller
+/// has already applied the no-guess rules (padded CIK, normalized symbol,
+/// exchange from SEC or the universe manifest, fund series/class aggregation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SecObservation {
+    pub symbol: String,
+    pub exchange: String,
+    pub cik: String,
+    pub series_id: Option<String>,
+    pub class_id: Option<String>,
+}
+
+pub(crate) struct SecReconcileOutcome {
+    pub summary: SecReconcileSummary,
+    pub conflicted_keys: Vec<UsSecurityKey>,
+}
+
+fn ambiguous_conflict_state(
+    map: &IdentityMap,
+    candidates: &[usize],
+    cik: &str,
+) -> ConflictState {
+    if !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|index| map.records[*index].cik.as_deref() == Some(cik))
+    {
+        ConflictState::SameCikSecurityAmbiguous
+    } else {
+        ConflictState::OverlappingAliasConflict
+    }
+}
+
+fn mark_conflicts(
+    map: &mut IdentityMap,
+    indexes: impl IntoIterator<Item = usize>,
+    state: ConflictState,
+    conflicted_keys: &mut Vec<UsSecurityKey>,
+) {
+    for index in indexes {
+        let record = &mut map.records[index];
+        if record.conflict_state == ConflictState::None {
+            record.conflict_state = state;
+            conflicted_keys.push(record.security_key().clone());
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -513,6 +572,244 @@ impl IdentityMapStore {
             .context("identity map revision overflow")?;
         self.publish(&map)?;
         Ok(map.revision)
+    }
+
+    /// SEC snapshot reconciliation: one lock, one load, and one atomic publish
+    /// only when a substantive change (record add, metadata backfill, conflict
+    /// mark) occurred. Refreshing `last_observed_at` alone never invalidates
+    /// the revision-keyed caches.
+    pub(crate) fn reconcile_sec(
+        &self,
+        observations: &[SecObservation],
+        observed_at: DateTime<Utc>,
+    ) -> Result<SecReconcileOutcome> {
+        let _lock = self.lock()?;
+        let mut map = self.load()?;
+        let observed_date = observed_at
+            .with_timezone(&chrono_tz::America::New_York)
+            .date_naive();
+        let mut summary = SecReconcileSummary {
+            revision: map.revision(),
+            ..SecReconcileSummary::default()
+        };
+        let mut conflicted_keys = Vec::new();
+        // Local indexes keep a 7k+ record map from being rescanned per
+        // observation and make generation-independent key collisions cheap.
+        let mut by_symbol: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, record) in map.records.iter().enumerate() {
+            by_symbol
+                .entry(record.symbol.clone())
+                .or_default()
+                .push(index);
+            for alias in record.aliases() {
+                by_symbol.entry(alias.symbol.clone()).or_default().push(index);
+            }
+        }
+        let mut key_index: HashMap<UsSecurityKey, usize> = map
+            .records
+            .iter()
+            .enumerate()
+            .map(|(index, record)| (record.security_key().clone(), index))
+            .collect();
+        for observation in observations {
+            let candidates: Vec<usize> = by_symbol
+                .get(&observation.symbol)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|index| {
+                    super::coords::record_observable_at(
+                        &map.records[*index],
+                        &observation.symbol,
+                        observed_date,
+                    )
+                })
+                .collect();
+            // §3-2: an unresolved conflict keeps its state; never pick a side.
+            if candidates
+                .iter()
+                .any(|index| map.records[*index].conflict_state != ConflictState::None)
+            {
+                summary.skipped_conflicted += 1;
+                continue;
+            }
+            let compatible: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|index| {
+                    !super::coords::identity_conflicts(
+                        &map.records[*index],
+                        Some(&observation.cik),
+                        observation.series_id.as_deref(),
+                    )
+                })
+                .collect();
+            // A symbol-level ambiguity must isolate only this ticker; aborting
+            // the whole batch would drop every other symbol's evidence.
+            if compatible.len() > 1
+                || (compatible.len() == 1 && candidates.len() > 1)
+            {
+                let state = ambiguous_conflict_state(&map, &candidates, &observation.cik);
+                mark_conflicts(
+                    &mut map,
+                    candidates.iter().copied(),
+                    state,
+                    &mut conflicted_keys,
+                );
+                summary.skipped_conflicted += 1;
+                continue;
+            }
+            if let Some(&index) = compatible.first() {
+                let record = &mut map.records[index];
+                // §2-1: only None fields may be backfilled. Key, basis, grade,
+                // lifecycle boundaries, rules, registry status, evidence and
+                // aliases stay byte-identical.
+                let before = (
+                    record.cik.clone(),
+                    record.series_id.clone(),
+                    record.class_id.clone(),
+                    record.observed_exchange.clone(),
+                );
+                if record.cik.is_none() {
+                    record.cik = Some(observation.cik.clone());
+                }
+                if record.series_id.is_none() {
+                    record.series_id = observation.series_id.clone();
+                }
+                if record.class_id.is_none() {
+                    record.class_id = observation.class_id.clone();
+                }
+                if record.exchange != observation.exchange {
+                    record.observed_exchange = Some(observation.exchange.clone());
+                }
+                if record.first_observed_at.is_none() {
+                    record.first_observed_at = Some(observed_at);
+                }
+                record.last_observed_at = Some(observed_at);
+                let after = (
+                    record.cik.clone(),
+                    record.series_id.clone(),
+                    record.class_id.clone(),
+                    record.observed_exchange.clone(),
+                );
+                if before != after {
+                    summary.updated += 1;
+                }
+                continue;
+            }
+            let conflict_state = ambiguous_conflict_state(&map, &candidates, &observation.cik);
+            // Both the active conflicting records (any exchange) and every
+            // record claiming this (symbol, exchange) overlap the new record's
+            // unknown start..end window; mark the union in one publish.
+            let mut targets: BTreeSet<usize> = candidates.iter().copied().collect();
+            targets.extend(
+                by_symbol
+                    .get(&observation.symbol)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|index| {
+                        super::coords::record_claims(
+                            &map.records[*index],
+                            &observation.symbol,
+                            &observation.exchange,
+                        )
+                    }),
+            );
+            let mut generation = 1u16;
+            'issue: loop {
+                let mut record = IdentityRecord::new(
+                    &observation.symbol,
+                    &observation.exchange,
+                    Some(&observation.cik),
+                    observation.series_id.as_deref(),
+                    observation.class_id.as_deref(),
+                    generation,
+                )?;
+                record.first_observed_at = Some(observed_at);
+                record.last_observed_at = Some(observed_at);
+                let key = record.security_key().clone();
+                if let Some(&index) = key_index.get(&key) {
+                    // A fund key (`cik-...__s-...__c-...`) has no generation
+                    // suffix, so incrementing never frees it.
+                    let next_generation = generation.checked_add(1).filter(|next| *next <= 999);
+                    let generation_changes_key = match next_generation {
+                        Some(next) => {
+                            UsSecurityKey::issue(
+                                &observation.symbol,
+                                &observation.exchange,
+                                Some(&observation.cik),
+                                observation.series_id.as_deref(),
+                                observation.class_id.as_deref(),
+                                next,
+                            )? != key
+                        }
+                        None => false,
+                    };
+                    if !generation_changes_key {
+                        mark_conflicts(
+                            &mut map,
+                            std::iter::once(index),
+                            ConflictState::SameCikSecurityAmbiguous,
+                            &mut conflicted_keys,
+                        );
+                        summary.skipped_conflicted += 1;
+                        break 'issue;
+                    }
+                    generation =
+                        next_generation.context("US security key generation exhausted")?;
+                    continue;
+                }
+                summary.added += 1;
+                if targets.is_empty() {
+                    let index = map.records.len();
+                    by_symbol
+                        .entry(observation.symbol.clone())
+                        .or_default()
+                        .push(index);
+                    key_index.insert(key, index);
+                    map.records.push(record);
+                } else {
+                    record.conflict_state = conflict_state;
+                    conflicted_keys.push(key.clone());
+                    mark_conflicts(
+                        &mut map,
+                        targets.iter().copied(),
+                        conflict_state,
+                        &mut conflicted_keys,
+                    );
+                    let index = map.records.len();
+                    by_symbol
+                        .entry(observation.symbol.clone())
+                        .or_default()
+                        .push(index);
+                    key_index.insert(key, index);
+                    map.records.push(record);
+                }
+                break 'issue;
+            }
+        }
+        conflicted_keys.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        conflicted_keys.dedup();
+        summary.conflicted = conflicted_keys.len();
+        summary.changed =
+            summary.added + summary.updated > 0 || !conflicted_keys.is_empty();
+        if summary.changed {
+            map.revision = map
+                .revision
+                .checked_add(1)
+                .context("identity map revision overflow")?;
+            self.publish(&map)?;
+        }
+        summary.revision = map.revision();
+        Ok(SecReconcileOutcome {
+            summary,
+            conflicted_keys,
+        })
     }
 }
 

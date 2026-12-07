@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { changeTargets, coordinateLabels, getStoredData, normalizeTargetCode, targetBinding } from "./collection-targets";
+import { changeTargets, coordinateLabels, displayTargetSymbol, getStoredData, normalizeTargetCode, targetBinding, type StoredSymbol, type TrashItem } from "./collection-targets";
 import { ApiError } from "./client";
 
 test("operator scope binds values; 207 stays a partial result and DELETE carries auth/body", async () => {
@@ -23,6 +23,29 @@ test("operator scope binds values; 207 stays a partial result and DELETE carries
     assert.equal(calls[3].init?.method, "DELETE");
     assert.equal(JSON.parse(String(calls[3].init?.body)).scope.symbol, "US:AAPL");
   } finally { globalThis.fetch = original; }
+});
+
+test("by-id US rows label the projected ticker and bind every action to the preserved key", async () => {
+  const key = "cik-0001500435__sym-GPRO__g-001";
+  const stored: StoredSymbol = { market: "us", symbol: key, display_symbol: "GPRO", security_key: key, coordinates: [], collection_target: true, delete_allowed: true, delete_reason: null };
+  const trashItem: TrashItem = { id: "trash-1", symbol: key, display_symbol: "GPRO", security_key: key, coordinates: [], status: "trashed", state: "trashed", remaining_seconds: 60, expires_at: "2026-12-09T00:00:00Z" };
+  assert.equal(displayTargetSymbol(stored), "GPRO");
+  assert.equal(displayTargetSymbol(trashItem), "GPRO");
+  assert.equal(displayTargetSymbol({ symbol: key, display_symbol: null }), key);
+  assert.equal(displayTargetSymbol({ ...stored, display_symbol: undefined }), key);
+  assert.equal(normalizeTargetCode(` ${key} `), key);
+  assert.equal(displayTargetSymbol({ symbol: "aapl", display_symbol: "AAPL" }), "AAPL");
+
+  const requestId = (operation: string, value: string) =>
+    `targets1:${createHash("sha256").update(`${operation}|us|${value}`).digest("hex")}`;
+  const code = normalizeTargetCode(key);
+  assert.deepEqual((await targetBinding("us", { kind: "trash", codes: [code] }, "key")).scope, { request_id: requestId("candle_trash_delete", code) });
+  assert.deepEqual((await targetBinding("us", { kind: "restore", codes: [code] }, "key")).scope, { request_id: requestId("candle_trash_restore", code) });
+  assert.deepEqual((await targetBinding("us", { kind: "add", codes: [code] }, "key")).scope, { request_id: requestId("collection_targets_add", code) });
+  assert.deepEqual((await targetBinding("us", { kind: "minute-policy", action: "bulk_selected", enabled: false, codes: [code] }, "key")).scope, {
+    request_id: requestId("collection_targets_minute_policy", `bulk_selected|false|${code}||`),
+  });
+  assert.deepEqual((await targetBinding("us", { kind: "remove", codes: [code] }, "key")).scope, { symbol: `US:${key}` });
 });
 
 test("cold data scan shares pending read; failed scans release lock and preserve error envelope", async () => {

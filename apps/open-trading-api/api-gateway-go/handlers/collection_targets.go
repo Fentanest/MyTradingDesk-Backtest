@@ -16,7 +16,8 @@ package handlers
 // 범위는 값까지 묶는다(C2 — 같은 챌린지로 다른 값을 보낼 수 없게):
 //   - mode = {request_id:"targets1:" + sha256hex("collection_targets_mode|<market>|<mode>")}
 //   - 추가 = {request_id:"targets1:" + sha256hex("collection_targets_add|<market>|<CODE1>,<CODE2>,...")}
-//     (각 코드는 앞뒤 공백 제거·대문자, 보낸 순서 그대로; 코드에는 쉼표가 올 수 없다)
+//     (각 코드는 앞뒤 공백 제거, 레거시 티커는 대문자·UsSecurityKey는 대소문자 보존, 보낸 순서 그대로;
+//     코드에는 쉼표가 올 수 없다)
 //   - 빼기 = {symbol:"<MARKET>:<CODE>"}
 
 import (
@@ -26,6 +27,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -41,6 +43,27 @@ const (
 	collectionTargetsRemoveClass       = "collection_targets_remove"
 	collectionTargetsMinutePolicyClass = "collection_targets_minute_policy"
 )
+
+var (
+	// `by-id` US identities are `UsSecurityKey` values: the grammar keeps their
+	// lower-case segments, so they must never be uppercased like a legacy ticker.
+	usSecurityKeyPrefix  = regexp.MustCompile(`^(?:cik-[0-9]|fb__exch-)`)
+	usSecurityKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{8,96}$`)
+)
+
+// normalizeCollectionTargetCode keeps the legacy ticker rule untouched and only
+// adds the `UsSecurityKey` grammar (case preserved, 8..96B, `_`/`-` allowed).
+func normalizeCollectionTargetCode(raw string) (string, bool) {
+	code := strings.TrimSpace(raw)
+	if usSecurityKeyPrefix.MatchString(code) && usSecurityKeyPattern.MatchString(code) {
+		return code, true
+	}
+	upper := strings.ToUpper(code)
+	if upper == "" || len(upper) > 16 || !operatorSafePart.MatchString(upper) {
+		return "", false
+	}
+	return upper, true
+}
 
 // collectionTargetOperationClass is consulted by validOperatorOperationClass.
 func collectionTargetOperationClass(value string) bool {
@@ -146,11 +169,11 @@ func (p *minutePolicy) validate() (int, string) {
 			return fiber.StatusBadRequest, "enabled and codes are required"
 		}
 		for i, raw := range p.Codes {
-			code := strings.TrimSpace(raw)
-			if len(code) > 16 || !operatorSafePart.MatchString(code) {
+			code, ok := normalizeCollectionTargetCode(raw)
+			if !ok {
 				return fiber.StatusUnprocessableEntity, "symbol code is invalid"
 			}
-			p.Codes[i] = strings.ToUpper(code)
+			p.Codes[i] = code
 		}
 	case "set_periods":
 		if p.Enabled != nil || len(p.Codes) > 0 || len(p.Periods) == 0 {
@@ -210,8 +233,8 @@ func mutateCollectionTargets(d *Deps, operationClass string) fiber.Handler {
 			}
 			codes := make([]string, 0, len(body.Codes))
 			for _, raw := range body.Codes {
-				code := strings.ToUpper(strings.TrimSpace(raw))
-				if code == "" || len(code) > 16 || !operatorSafePart.MatchString(code) {
+				code, ok := normalizeCollectionTargetCode(raw)
+				if !ok {
 					return operatorError(c, fiber.StatusBadRequest, "invalid_targets_codes", "validation", "symbol code is invalid", false)
 				}
 				codes = append(codes, code)
@@ -226,11 +249,18 @@ func mutateCollectionTargets(d *Deps, operationClass string) fiber.Handler {
 			}
 			upstream = fiber.Map{"codes": codes}
 		default:
-			code := strings.ToUpper(strings.TrimSpace(c.Params("code")))
-			if code == "" || len(code) > 16 || !operatorSafePart.MatchString(code) {
+			code, ok := normalizeCollectionTargetCode(c.Params("code"))
+			if !ok {
 				return operatorError(c, fiber.StatusBadRequest, "invalid_targets_code", "validation", "symbol code is invalid", false)
 			}
-			expected = OperatorScope{Symbol: strings.ToUpper(market) + ":" + code}
+			// `OperatorScope.normalized()` uppercases Symbol on both the challenge
+			// and mutation sides, so the comparison scope must take the same path;
+			// the key itself stays byte-for-byte on the core request path.
+			symbolScope, scopeErr := (OperatorScope{Symbol: strings.ToUpper(market) + ":" + code}).normalized()
+			if scopeErr != nil {
+				return operatorError(c, fiber.StatusBadRequest, "invalid_targets_code", "validation", "symbol code is invalid", false)
+			}
+			expected = symbolScope
 			path += "/symbols/" + url.PathEscape(code)
 		}
 		scope, err := body.Scope.normalized()
