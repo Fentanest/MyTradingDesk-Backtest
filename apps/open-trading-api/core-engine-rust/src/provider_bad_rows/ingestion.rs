@@ -131,6 +131,33 @@ pub(crate) fn classify(
     now: DateTime<Utc>,
     replay_page: bool,
 ) -> Result<Page> {
+    classify_with_key(
+        root,
+        request_id,
+        coordinate,
+        None,
+        proof,
+        bounds,
+        normalize,
+        now,
+        replay_page,
+    )
+}
+
+/// [`classify`] with the resolved `by-id` security key. A `by-id` store refuses
+/// observations without a key (`canonical_path`), so a writer that already
+/// resolved the life records it here instead of dropping it to `None`.
+pub(crate) fn classify_with_key(
+    root: &str,
+    request_id: &str,
+    coordinate: &Coordinate<'_>,
+    security_key: Option<&str>,
+    proof: &mut ProviderProof,
+    bounds: Option<(i64, i64)>,
+    normalize: impl Fn(i64) -> Result<Option<i64>>,
+    now: DateTime<Utc>,
+    replay_page: bool,
+) -> Result<Page> {
     let c = coordinate;
     let observed_at = DateTime::parse_from_rfc3339(&proof.response_at)
         .ok()
@@ -348,7 +375,7 @@ pub(crate) fn classify(
                 close: values[3],
                 volume: values[4],
             },
-            security_key: None,
+            security_key: security_key.map(str::to_owned),
         };
         let bad_item_id = if kind.is_some() {
             ensure!(observed_at.is_some(), "provider observation time missing");
@@ -437,6 +464,17 @@ pub(crate) fn ls_store_start_from_raw_end(raw_ts: i64, ncnt: Option<u32>) -> i64
 }
 
 pub(crate) fn captured_ls(root: &str, symbol: &str, period: &str) -> Result<Page> {
+    captured_ls_with_key(root, symbol, period, None)
+}
+
+/// [`captured_ls`] with the writer's resolved `by-id` security key. Without it
+/// a `by-id` store cannot map the observation back to its life and refuses it.
+pub(crate) fn captured_ls_with_key(
+    root: &str,
+    symbol: &str,
+    period: &str,
+    security_key: Option<&str>,
+) -> Result<Page> {
     let mut result = Page::default();
     if !super::valid_period(Some("us"), period) {
         return Ok(result);
@@ -464,7 +502,7 @@ pub(crate) fn captured_ls(root: &str, symbol: &str, period: &str) -> Result<Page
             continue;
         }
         let request = format!("ls-row-{index}");
-        let page = classify(
+        let page = classify_with_key(
             root,
             &request,
             &Coordinate {
@@ -474,6 +512,7 @@ pub(crate) fn captured_ls(root: &str, symbol: &str, period: &str) -> Result<Page
                 symbol,
                 period,
             },
+            security_key,
             &mut proof,
             None,
             |ts| Ok(Some(ls_store_start_from_raw_end(ts, ncnt))),

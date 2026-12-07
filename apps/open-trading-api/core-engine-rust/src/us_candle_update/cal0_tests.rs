@@ -353,6 +353,15 @@ impl Executor for Cal0ProjectionExecutor {
     }
 }
 
+/// These CAL-0 campaign/WAL fixtures assert the legacy `{symbol}.csv`
+/// coordinate. An existing legacy CSV keeps the store on `LegacyV0`; D511 only
+/// auto-initializes a completely empty store.
+fn legacy_anchor(root: &str) {
+    let anchor = std::path::Path::new(root).join("candle-store/us/D/SEED.csv");
+    std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+    std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
+}
+
 async fn cal0_seed_old_coordinate(root: &str, leg: &UpdateLeg) {
     let calendar_path = Path::new(root).join("shared/market-calendar/market-ledger.json");
     let mut calendar: Value =
@@ -387,6 +396,7 @@ async fn cal0_seed_old_coordinate(root: &str, leg: &UpdateLeg) {
 #[tokio::test]
 async fn missing_historical_calendar_preserves_old_rows_and_advances_both_coordinates() {
     let (_data, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    legacy_anchor(&root);
     let legs = [leg(0), leg(1)];
     cal0_seed_old_coordinate(&root, &legs[0]).await;
     let path = csv_path(&root, "D", &legs[0].symbol.symbol);
@@ -409,6 +419,7 @@ async fn missing_historical_calendar_preserves_old_rows_and_advances_both_coordi
 #[tokio::test]
 async fn cal0_committed_projection_failure_stops_with_reason_and_limited_redo() {
     let (_data, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    legacy_anchor(&root);
     let legs = [leg(0), leg(1)];
     let mut st = state();
     let mut executor = Cal0ProjectionExecutor {
@@ -456,6 +467,7 @@ async fn cal0_committed_projection_failure_stops_with_reason_and_limited_redo() 
 #[tokio::test]
 async fn missing_calendar_axis_stores_actual_values_for_both_coordinates() {
     let (_data, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    legacy_anchor(&root);
     let calendar = Path::new(&root).join("shared/market-calendar/market-ledger.json");
     std::fs::remove_file(&calendar).unwrap();
     let mut st = state();
@@ -475,6 +487,7 @@ async fn missing_calendar_axis_stores_actual_values_for_both_coordinates() {
 #[tokio::test]
 async fn cal0_fix2_failure_preserves_boot_resume() {
     let (_data, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    legacy_anchor(&root);
     let mut st = state();
     let mut executor = Cal0ProjectionExecutor {
         root: root.clone(),
@@ -535,6 +548,7 @@ impl Executor for Cal0QueueFailureExecutor {
 #[tokio::test]
 async fn cal0_fix2_queue_io_preserves_durable_intent_and_only_stop_fields_change() {
     let (_data, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    legacy_anchor(&root);
     let mut st = state();
     let mut first = weekend_leg(0, "W");
     first.symbol.exchange = "other-period-consumer".into();
@@ -592,6 +606,7 @@ async fn cal0_fix2_queue_io_preserves_durable_intent_and_only_stop_fields_change
 #[tokio::test]
 async fn cal0_fix2_commit_append_failure_after_rename_stops() {
     let (_data, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    legacy_anchor(&root);
     let mut cause = crate::series_ledger_store::StoreError::new(
         crate::series_ledger_store::ErrorKind::StorageUnavailable,
         "market calendar proof absent for us:regular on 20120116",

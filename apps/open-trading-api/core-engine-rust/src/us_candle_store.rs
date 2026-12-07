@@ -545,6 +545,41 @@ pub fn read_candles(data_root: &str, period: &str, symbol: &str) -> Vec<Candle> 
     read_range(data_root, period, symbol, None, None)
 }
 
+/// File a reader opens for `(symbol, period)` and the resolved `by-id` life, if
+/// any. Read-only: an `Empty` store stays empty here — a paused startup or a
+/// chart request must not create the `by-id` marker/map.
+fn read_store_target(
+    data_root: &str,
+    period: &str,
+    symbol: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Option<(
+    std::path::PathBuf,
+    Option<crate::us_ticker_identity::coords::ResolvedUsCoordinate>,
+)> {
+    match crate::us_ticker_identity::coords::detect_layout(data_root) {
+        Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }) => {
+            let resolved = crate::us_ticker_identity::coords::resolve_us_coordinate(
+                data_root, symbol, None, start, end,
+            )
+            .ok()?;
+            let path = crate::us_ticker_identity::coords::by_id_csv_path(
+                data_root,
+                period,
+                resolved.security_key(),
+            )
+            .ok()?;
+            Some((path, Some(resolved)))
+        }
+        Ok(
+            crate::us_ticker_identity::coords::UsStoreLayout::LegacyV0
+            | crate::us_ticker_identity::coords::UsStoreLayout::Empty,
+        ) => Some((csv_path(data_root, period, symbol), None)),
+        Err(_) => None,
+    }
+}
+
 /// [`read_candles`] 의 구간 한정판. **파일을 통째로 메모리에 올리지 않는다.**
 ///
 /// 1m 1년치는 종목당 약 315,000행 / 14MB 다. 상세차트가 요청하는 구간은 길어야
@@ -567,44 +602,18 @@ pub fn read_range(
     let Some(symbol) = normalize_symbol(symbol) else {
         return vec![];
     };
-    let by_id_record = match crate::us_ticker_identity::coords::detect_layout(data_root) {
-        Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }) => {
-            let today = {
-                Utc::now()
-                    .with_timezone(&chrono_tz::America::New_York)
-                    .date_naive()
-            };
-            let start = from_ts
-                .and_then(|ts| crate::us_ticker_identity::coords::row_date(period, ts))
-                .unwrap_or(NaiveDate::MIN);
-            let end = to_ts
-                .and_then(|ts| crate::us_ticker_identity::coords::row_date(period, ts))
-                .unwrap_or(today);
-            let Ok(resolved) =
-                crate::us_ticker_identity::coords::resolve_us_coordinate(
-                    data_root, &symbol, None, start, end,
-                )
-            else {
-                return vec![];
-            };
-            let Ok(path) = crate::us_ticker_identity::coords::by_id_csv_path(
-                data_root,
-                period,
-                resolved.security_key(),
-            ) else {
-                return vec![];
-            };
-            Some((path, resolved))
-        }
-        Ok(
-            crate::us_ticker_identity::coords::UsStoreLayout::LegacyV0
-            | crate::us_ticker_identity::coords::UsStoreLayout::Empty,
-        ) => None,
-        Err(_) => return vec![],
-    };
-    let (path, by_id_record) = match by_id_record {
-        Some((path, resolved)) => (path, Some(resolved)),
-        None => (csv_path(data_root, period, &symbol), None),
+    let today = Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    let start = from_ts
+        .and_then(|ts| crate::us_ticker_identity::coords::row_date(period, ts))
+        .unwrap_or(NaiveDate::MIN);
+    let end = to_ts
+        .and_then(|ts| crate::us_ticker_identity::coords::row_date(period, ts))
+        .unwrap_or(today);
+    let Some((path, by_id_record)) = read_store_target(data_root, period, &symbol, start, end)
+    else {
+        return vec![];
     };
     if !crate::candle_wal::readable(&path) {
         return vec![];
@@ -733,6 +742,7 @@ fn exchange_hint(data_root: &str, symbol: &str) -> Option<String> {
 struct UsWriteCoordinate {
     coordinate: String,
     path: PathBuf,
+    security_key: Option<String>,
 }
 
 /// Whether the identity map already registers this symbol (primary or alias).
@@ -831,7 +841,40 @@ fn resolve_write_coordinate(
     Ok(UsWriteCoordinate {
         coordinate: identity_coords::by_id_store_ref(period, &key)?,
         path: identity_coords::by_id_csv_path(data_root, period, &key)?,
+        security_key: Some(key.as_str().to_owned()),
     })
+}
+
+/// Writer target for a US write. An empty store starts the `by-id` layout on
+/// the first US write (D509/D511), an unmigrated legacy store stays on the
+/// legacy coordinate unchanged, and a `by-id` store resolves one life key.
+/// The identity resolver never guesses an exchange; an empty store therefore
+/// needs the manifest hint (or an explicit key) exactly as `by-id` did before.
+fn writer_coordinate(
+    data_root: &str,
+    period: &str,
+    symbol: &str,
+    security_key: Option<&str>,
+    exchange: Option<&str>,
+    bars: &[Candle],
+) -> Result<UsWriteCoordinate> {
+    match crate::us_ticker_identity::coords::detect_layout(data_root)? {
+        crate::us_ticker_identity::coords::UsStoreLayout::Empty => {
+            crate::us_ticker_identity::coords::initialize_by_id_layout(
+                data_root,
+                "generation-1",
+            )?;
+        }
+        crate::us_ticker_identity::coords::UsStoreLayout::LegacyV0 => {
+            return Ok(UsWriteCoordinate {
+                coordinate: format!("candle-store/us/{period}/{symbol}.csv"),
+                path: csv_path(data_root, period, symbol),
+                security_key: None,
+            });
+        }
+        crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. } => {}
+    }
+    resolve_write_coordinate(data_root, period, symbol, security_key, exchange, bars)
 }
 
 /// Ingestion path: the request already carries the resolved physical key and
@@ -915,29 +958,19 @@ async fn merge_write_impl<'a>(
     let Some(symbol) = normalize_symbol(symbol) else {
         anyhow::bail!("us candle store: 티커 형식이 아니다: {symbol}");
     };
-    let layout = crate::us_ticker_identity::coords::detect_layout(data_root)?;
-    let (path, coordinate) = match layout {
-        crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. } => {
-            let resolved = resolve_write_coordinate(
-                data_root,
-                period,
-                &symbol,
-                security_key,
-                exchange,
-                new,
-            )?;
-            (resolved.path, resolved.coordinate)
-        }
-        crate::us_ticker_identity::coords::UsStoreLayout::LegacyV0
-        | crate::us_ticker_identity::coords::UsStoreLayout::Empty => {
-            let path = csv_path(data_root, period, &symbol);
-            let coordinate = format!("candle-store/us/{period}/{symbol}.csv");
-            (path, coordinate)
-        }
-    };
+    let resolved = writer_coordinate(
+        data_root,
+        period,
+        &symbol,
+        security_key,
+        exchange,
+        new,
+    )?;
+    let (path, coordinate) = (resolved.path, resolved.coordinate);
     let filtered = crate::us_ticker_identity::filter(data_root, &coordinate, new)?;
     let new = filtered.as_slice();
-    let badrows=crate::provider_bad_rows::ingestion::captured_ls(data_root,&symbol,period)?;
+    let badrows=crate::provider_bad_rows::ingestion::captured_ls_with_key(
+        data_root,&symbol,period,resolved.security_key.as_deref())?;
     let normal=crate::provider_bad_rows::ingestion::retain_normal(new,&badrows);
     let new=normal.as_slice();
     crate::candle_integrity::validate_or_quarantine(
@@ -1003,22 +1036,12 @@ async fn write_period(
     replace: bool,
 ) -> Result<usize> {
     let permit = crate::series_ledger_store::runtime_write_after_contention(root).await?;
-    let layout = crate::us_ticker_identity::coords::detect_layout(root)?;
-    let (path, coordinate) = match layout {
-        crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. } => {
-            let resolved = resolve_write_coordinate(root, period, symbol, None, None, bars)?;
-            (resolved.path, resolved.coordinate)
-        }
-        crate::us_ticker_identity::coords::UsStoreLayout::LegacyV0
-        | crate::us_ticker_identity::coords::UsStoreLayout::Empty => {
-            let path = csv_path(root, period, symbol);
-            let coordinate = format!("candle-store/us/{period}/{symbol}.csv");
-            (path, coordinate)
-        }
-    };
+    let resolved = writer_coordinate(root, period, symbol, None, None, bars)?;
+    let (path, coordinate) = (resolved.path, resolved.coordinate);
     let filtered = crate::us_ticker_identity::filter(root, &coordinate, bars)?;
     let bars = filtered.as_slice();
-    let badrows=crate::provider_bad_rows::ingestion::captured_ls(root,symbol,period)?;
+    let badrows=crate::provider_bad_rows::ingestion::captured_ls_with_key(
+        root,symbol,period,resolved.security_key.as_deref())?;
     let normal=crate::provider_bad_rows::ingestion::retain_normal(bars,&badrows);
     let bars=normal.as_slice();
     let lock = crate::backfill_util::file_lock(&path);
@@ -1192,7 +1215,11 @@ pub fn timeframe_coverage(
 pub fn coverage(data_root: &str, period: &str, symbol: &str) -> Option<(String, String)> {
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
     let symbol = normalize_symbol(symbol)?;
-    let mut file = std::fs::File::open(csv_path(data_root, period, &symbol)).ok()?;
+    let today = Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    let (path, _) = read_store_target(data_root, period, &symbol, NaiveDate::MIN, today)?;
+    let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     if len == 0 {
         return None;
@@ -1609,9 +1636,23 @@ fn target_universe(data_root: &str) -> Result<Vec<UsSymbol>> {
         .collect();
     out.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     out.dedup_by(|a, b| a.symbol == b.symbol);
+    let layout = crate::us_ticker_identity::coords::detect_layout(data_root)?;
     if matches!(
-        crate::us_ticker_identity::coords::detect_layout(data_root)?,
-        crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }
+        layout,
+        crate::us_ticker_identity::coords::UsStoreLayout::Empty
+    ) {
+        // The first campaign over an empty store starts `by-id`, so every
+        // symbol of its very first leg carries the security key. Read-only
+        // callers (paused startup) never reach `target_universe`.
+        crate::us_ticker_identity::coords::initialize_by_id_layout(
+            data_root,
+            "generation-1",
+        )?;
+    }
+    if matches!(
+        layout,
+        crate::us_ticker_identity::coords::UsStoreLayout::Empty
+            | crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }
     ) {
         attach_active_security_keys(data_root, &mut out)?;
     }
@@ -3950,7 +3991,8 @@ async fn update_symbol_period(
         let verified_target_zero_volume =
             period == "D" && verified_daily_zero(&fetched, target_trading_date);
         let bars = to_store_candles(&fetched.candles);
-        let badrows=crate::provider_bad_rows::ingestion::captured_ls(&state.data_root,&sym.symbol,period)?;
+        let badrows=crate::provider_bad_rows::ingestion::captured_ls_with_key(
+            &state.data_root,&sym.symbol,period,sym.security_key.as_deref())?;
         let target_bad=badrows.labels.iter().any(|l|l.bad_item_id.is_some() && l.source.date.as_deref()==Some(target_trading_date));
         let complete = (fetched.candles.iter()
             .filter(|c| c.trading_date == target_trading_date).count() == 1 || target_bad)
@@ -3987,7 +4029,11 @@ pub(crate) fn committed_target_proofs(
     symbol: &str,
     target: &str,
 ) -> Result<Vec<String>> {
-    let path = csv_path(root, period, symbol);
+    let target_date = NaiveDate::parse_from_str(target, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(target, "%Y%m%d"))?;
+    let path = read_store_target(root, period, symbol, target_date, target_date)
+        .map(|(path, _)| path)
+        .unwrap_or_else(|| csv_path(root, period, symbol));
     let rows = crate::candle_csv::read(&path)?;
     let minute = crate::candle_store::minute_ncnt(period).is_some();
     let belongs_to_target = |ts| {
@@ -6808,6 +6854,49 @@ mod tests {
         crate::test_temp::TestTempDir::new(&format!("us-candle-{tag}"))
     }
 
+    /// `shared/catalog/us/symbols.json` fixture. An empty store starts `by-id`
+    /// on its first write, and the writer takes the manifest exchange for a
+    /// ticker outside the SEC registry seed (it never guesses one).
+    fn write_us_manifest(root: &str, entries: &[(&str, &str)]) {
+        let rows: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(symbol, exchange)| {
+                serde_json::json!({
+                    "symbol": symbol,
+                    "exchcd": if *exchange == "NYS" { "81" } else { "82" },
+                    "exchange": exchange,
+                    "active": true,
+                    "source": ["test"],
+                })
+            })
+            .collect();
+        let path = manifest_path(root);
+        crate::backfill_util::create_parent(&path).unwrap();
+        std::fs::write(path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    }
+
+    /// Physical file a writer/reader uses for a symbol under either layout.
+    fn store_file_path(root: &str, period: &str, symbol: &str) -> PathBuf {
+        match crate::us_ticker_identity::coords::detect_layout(root) {
+            Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }) => {
+                let map = crate::us_ticker_identity::IdentityMapStore::new(
+                    &crate::us_ticker_identity::coords::identity_dir(root),
+                )
+                .load()
+                .unwrap();
+                let key = map
+                    .records()
+                    .iter()
+                    .find(|record| record.symbol == symbol)
+                    .unwrap_or_else(|| panic!("no identity record for {symbol}"))
+                    .security_key()
+                    .clone();
+                crate::us_ticker_identity::coords::by_id_csv_path(root, period, &key).unwrap()
+            }
+            _ => csv_path(root, period, symbol),
+        }
+    }
+
     // ---- 요구 3: 규약 일관성 ------------------------------------------------
 
     /// **스토어에서 읽은 봉과 LS 에서 갓 받은 봉이 같은 규약이어야 한다.**
@@ -6820,6 +6909,7 @@ mod tests {
         let root_dir = tmp_root("labeling");
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
         let fresh = ls_fresh_bars(1);
         // 정규장 개장 물량(56,235주)은 **09:30** 봉이어야 한다(구간 [09:30,09:31)).
         let open_bar = fresh
@@ -6876,6 +6966,7 @@ mod tests {
         let root_dir = tmp_root("sessions");
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
         let fresh = ls_fresh_bars(1);
         merge_write(&root, "1m", "AAPL", &to_store_candles(&fresh))
             .await
@@ -7009,6 +7100,7 @@ mod tests {
         let root_dir = tmp_root("idem");
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
         let bars = to_store_candles(&ls_fresh_bars(1));
         let n1 = merge_write(&root, "1m", "AAPL", &bars).await.unwrap();
         let n2 = merge_write(&root, "1m", "AAPL", &bars).await.unwrap();
@@ -7036,6 +7128,7 @@ mod tests {
         let root_dir = tmp_root("daily-dedup");
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
         let day = NaiveDate::from_ymd_opt(2026, 8, 7)
             .unwrap()
             .and_hms_opt(0, 0, 0)
@@ -7576,9 +7669,23 @@ mod tests {
                 assert_eq!(after.daily_retries[1..], retry_state.daily_retries[1..]);
 
                 for symbol in symbols {
-                    let path = csv_path(&root, "1m", symbol);
-                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                    std::fs::write(path, format!("{},10,12,9,11,100\n", Utc::now().timestamp() / 60 * 60)).unwrap();
+                    // The store is already `by-id`; deepen only takes a symbol
+                    // whose minute coverage is visible on its physical file.
+                    merge_write(
+                        &root,
+                        "1m",
+                        symbol,
+                        &[Candle::new(
+                            Utc::now().timestamp() / 60 * 60,
+                            10.,
+                            12.,
+                            9.,
+                            11.,
+                            100.,
+                        )],
+                    )
+                    .await
+                    .unwrap();
                 }
                 let campaign = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
                 run_deepen(state, 0, false, None, campaign, false).await;
@@ -8700,7 +8807,7 @@ mod tests {
         let received = seen.lock().unwrap().last().unwrap().clone();
         assert_eq!((received["sdate"].as_str(), received["edate"].as_str(), received["ncnt"].as_u64()),
             (Some("20261201"), Some("20261202"), Some(5)));
-        let csv = crate::candle_csv::read(&csv_path(&root, "5m", "AAPL")).unwrap();
+        let csv = crate::candle_csv::read(&store_file_path(&root, "5m", "AAPL")).unwrap();
         assert_eq!(csv.len(), 1);
         assert_eq!(csv[0].candle.ts, five_start);
         assert_eq!(chrono::DateTime::from_timestamp(five_start, 0).unwrap().to_rfc3339(),
@@ -8845,6 +8952,7 @@ mod tests {
         let root_dir = tmp_root("range");
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
         let base = 1_786_000_000i64;
         let bars: Vec<Candle> = (0..10)
             .map(|i| Candle::new(base + i * 60, 1.0, 1.0, 1.0, 1.0, 1.0))
@@ -8864,6 +8972,7 @@ mod tests {
         let root_dir = tmp_root("coverage");
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
         let fresh = ls_fresh_bars(1);
         merge_write(&root, "1m", "AAPL", &to_store_candles(&fresh))
             .await
@@ -8882,6 +8991,7 @@ mod tests {
         let root_dir = tmp_root("coverage-big");
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
         // 09:30 ET 부터 1분씩 400봉 — 파일이 4KB 를 훌쩍 넘는다.
         let base = et_epoch(
             NaiveDate::from_ymd_opt(2026, 8, 7)
@@ -8893,7 +9003,7 @@ mod tests {
             .map(|i| Candle::new(base + i * 60, 100.0, 101.0, 99.0, 100.5, 1234.0))
             .collect();
         merge_write(&root, "1m", "AAPL", &bars).await.unwrap();
-        let path = us_store_dir(&root).join("1m").join("AAPL.csv");
+        let path = store_file_path(&root, "1m", "AAPL");
         assert!(
             std::fs::metadata(&path).unwrap().len() > 4096,
             "꼬리 창보다 큰 파일이어야 이 테스트가 의미가 있다"
@@ -8975,6 +9085,7 @@ mod tests {
         let root_dir = tmp_root("coverage-gate");
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
         let bars = to_store_candles(&ls_fresh_bars(1)); // 20260806~20260807
         merge_write(&root, "1m", "AAPL", &bars).await.unwrap();
         // 하한이 커버리지 안이면 스토어를 쓴다.
@@ -9037,6 +9148,7 @@ mod tests {
         let root_dir = tmp_root("grid");
         let root = root_dir.as_str().to_owned();
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
         // 1m 을 하루치 채운다(라벨은 무관 — 라우팅만 본다).
         let base: Vec<Candle> = (0..60)
             .map(|i| {
@@ -9942,6 +10054,146 @@ mod tests {
         assert!(bar_labeling_note_for("W").contains("되돌리면 안 된다"));
         assert_eq!(bar_labeling_note_for("1m"), us_session::BAR_LABELING_NOTE);
     }
+    /// D509/D511: a fully empty store starts `by-id` on the first US write.
+    /// Reads stay read-only (no marker/map), the first write lands only under
+    /// `candle-store/us/by-id`, and the domestic `krx` path is untouched.
+    #[tokio::test]
+    async fn d511_empty_store_initializes_by_id_on_first_us_write_and_leaves_kr_and_paused_untouched() {
+        let root_dir = tmp_root("d511-empty");
+        let root = root_dir.as_str().to_owned();
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let marker = crate::us_ticker_identity::coords::layout_marker_path(&root);
+        let identity_map =
+            crate::us_ticker_identity::coords::identity_dir(&root).join("identity-map.json");
+
+        // (1) A read over `Empty` returns nothing and writes nothing.
+        assert!(read_range(&root, "D", "AAPL", None, None).is_empty());
+        assert!(!marker.exists(), "read must not create the layout marker");
+        assert!(!identity_map.exists(), "read must not create the identity map");
+
+        // (2) The first US writes switch the store to `by-id`.
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
+        merge_write(
+            &root,
+            "D",
+            "AAPL",
+            &[Candle::new(bar_ts(2026, 8, 7), 1.0, 2.0, 0.5, 1.5, 10.0)],
+        )
+        .await
+        .unwrap();
+        write_period(
+            &root,
+            "AAPL",
+            "W",
+            &[Candle::new(bar_ts(2026, 8, 7), 1.0, 2.0, 0.5, 1.5, 10.0)],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::us_ticker_identity::coords::detect_layout(&root).unwrap(),
+            crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 {
+                active_generation: "generation-1".into()
+            }
+        );
+        assert!(identity_map.exists());
+        let by_id = store_file_path(&root, "D", "AAPL");
+        assert!(by_id.starts_with(us_store_dir(&root).join("by-id")), "{by_id:?}");
+        assert!(!us_store_dir(&root).join("D").join("AAPL.csv").exists());
+        assert!(!us_store_dir(&root).join("W").join("AAPL.csv").exists());
+        assert_eq!(read_range(&root, "D", "AAPL", None, None).len(), 1);
+
+        // (3) The domestic `krx` coordinate is not part of the US layout.
+        let krx = root_dir.to_path_buf().join("candle-store/krx/D/005930.csv");
+        std::fs::create_dir_all(krx.parent().unwrap()).unwrap();
+        std::fs::write(&krx, "1786060800,1,2,0.5,1.5,10\n").unwrap();
+        assert_eq!(
+            crate::us_ticker_identity::coords::detect_layout(&root).unwrap(),
+            crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 {
+                active_generation: "generation-1".into()
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(&krx).unwrap(),
+            "1786060800,1,2,0.5,1.5,10\n"
+        );
+
+        // (4) An unmigrated legacy store is never auto-initialized.
+        let legacy_dir = tmp_root("d511-legacy");
+        let legacy_root = legacy_dir.as_str().to_owned();
+        let _legacy_owner = crate::series_ledger_store::test_owner(&legacy_root);
+        let legacy_aaa = legacy_dir.to_path_buf().join("candle-store/us/D/AAA.csv");
+        std::fs::create_dir_all(legacy_aaa.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_aaa, "1786060800,1,2,0.5,1.5,10\n").unwrap();
+        merge_write(
+            &legacy_root,
+            "D",
+            "AAPL",
+            &[Candle::new(bar_ts(2026, 8, 8), 1.0, 2.0, 0.5, 1.5, 10.0)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::us_ticker_identity::coords::detect_layout(&legacy_root).unwrap(),
+            crate::us_ticker_identity::coords::UsStoreLayout::LegacyV0
+        );
+        assert!(!crate::us_ticker_identity::coords::layout_marker_path(&legacy_root).exists());
+        assert!(
+            !crate::us_ticker_identity::coords::identity_dir(&legacy_root)
+                .join("identity-map.json")
+                .exists()
+        );
+        assert!(legacy_dir
+            .to_path_buf()
+            .join("candle-store/us/D/AAPL.csv")
+            .exists());
+        assert_eq!(
+            std::fs::read_to_string(&legacy_aaa).unwrap(),
+            "1786060800,1,2,0.5,1.5,10\n"
+        );
+    }
+
+    /// D509/D511: an empty store's first campaign is planned on `by-id` and its
+    /// symbols carry the active security key from the start.
+    #[tokio::test]
+    async fn d511_empty_target_universe_initializes_by_id_and_attaches_security_keys() {
+        let root_dir = tmp_root("d511-targets");
+        let root = root_dir.as_str().to_owned();
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        // GPRO is in the SEC registry seed, so the active key is resolvable
+        // before the first write (an unregistered ticker is keyed by the write).
+        crate::collection_targets::test_admit(&root, &[], &["GPRO"]);
+
+        let universe = target_universe(&root).unwrap();
+        assert_eq!(
+            crate::us_ticker_identity::coords::detect_layout(&root).unwrap(),
+            crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 {
+                active_generation: "generation-1".into()
+            }
+        );
+        assert!(
+            crate::us_ticker_identity::coords::identity_dir(&root)
+                .join("identity-map.json")
+                .exists()
+        );
+        let symbol = universe
+            .iter()
+            .find(|symbol| symbol.symbol == "GPRO")
+            .expect("GPRO target");
+        let map = crate::us_ticker_identity::IdentityMapStore::new(
+            &crate::us_ticker_identity::coords::identity_dir(&root),
+        )
+        .load()
+        .unwrap();
+        let key = map
+            .records()
+            .iter()
+            .find(|record| record.symbol == "GPRO")
+            .unwrap()
+            .security_key();
+        assert_eq!(symbol.security_key.as_deref(), Some(key.as_str()));
+    }
+
 }
 
 #[cfg(test)]
@@ -10027,6 +10279,7 @@ mod resume_on_boot_tests {
         assert_eq!(round.current, "us:ORCL:D(cold)");
         assert_eq!(round.failed_cold, vec!["MSFT"]);
     }
+
 }
 
 #[cfg(test)]

@@ -1124,6 +1124,11 @@ async fn b26_off_minute_refetch_blocks_queue_and_send_but_replays_pending() {
     let root = Path::new(&f.root);
     let _owner = crate::series_ledger_store::test_owner(root);
     collection_targets::test_admit(root, &[], &["AAPL"]);
+    // This refetch fixture asserts the legacy `{symbol}.csv` coordinate; an
+    // existing legacy CSV keeps it on `LegacyV0` (D511 initializes only empty).
+    let anchor = root.join("candle-store/us/D/SEED.csv");
+    std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+    std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
     let set_enabled = |enabled| {
         let mut policy = collection_targets::load(&f.root, Market::Us).unwrap();
         policy.schema_version = 2;

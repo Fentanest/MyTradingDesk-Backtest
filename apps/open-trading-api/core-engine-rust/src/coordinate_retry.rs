@@ -1479,6 +1479,11 @@ mod tests {
         let _ledger_owner = crate::series_ledger_store::test_owner(data_root);
         // C3: 좌표 재시도는 수집 대상 종목만 받는다.
         crate::collection_targets::test_admit(data_root, &[], &["N14DY"]);
+        // This native-executor fixture asserts the legacy `{symbol}.csv`
+        // coordinate; the anchor keeps `LegacyV0` (D511 initializes only empty).
+        let anchor = root.join("candle-store/us/D/SEED.csv");
+        std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+        std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
         let now = DateTime::parse_from_rfc3339("2026-09-05T00:09:00Z")
             .unwrap()
             .with_timezone(&Utc);
