@@ -115,6 +115,10 @@ pub(crate) struct Observation {
     pub violation_kinds: Vec<String>,
     pub problem_fields: Vec<String>,
     pub parsed_ohlcv: ParsedOhlcv,
+    /// Resolved `UsSecurityKey` for a `by-id` observation. Legacy/stored rows
+    /// omit it so their identity hash and JSON stay byte-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -279,6 +283,15 @@ fn validate_observation(o: &Observation) -> Result<()> {
         safe(&o.session) && safe(&o.tr_id) && safe(&o.price_basis),
         "invalid_context"
     );
+    if let Some(key) = o.security_key.as_deref() {
+        ensure!(
+            o.market == "us"
+                && key
+                    .parse::<crate::us_ticker_identity::UsSecurityKey>()
+                    .is_ok(),
+            "invalid_security_key"
+        );
+    }
     ensure!(
         row_hash(&o.raw_row, &o.row_hash_version)? == o.raw_row_sha256,
         "row_hash_mismatch"
@@ -348,17 +361,34 @@ fn identity(o: &Observation) -> Result<String> {
         (Some(date), Some(ts)) => format!("label:{date}:{ts}"),
         _ => format!("unknown:{}:{:?}", o.response_sha256, o.row_index),
     };
-    Ok(crate::candle_csv::sha(&serde_json::to_vec(&(
-        o.market.as_str(),
-        o.venue.as_str(),
-        o.session.as_str(),
-        o.symbol.as_str(),
-        o.period.as_str(),
-        o.provider.as_str(),
-        o.tr_id.as_str(),
-        o.price_basis.as_str(),
-        label,
-    ))?))
+    // A resolved key joins the hash input so two lives of one ticker never share
+    // an item id. Rows without a key keep the exact legacy byte sequence.
+    let bytes = match o.security_key.as_deref() {
+        None => serde_json::to_vec(&(
+            o.market.as_str(),
+            o.venue.as_str(),
+            o.session.as_str(),
+            o.symbol.as_str(),
+            o.period.as_str(),
+            o.provider.as_str(),
+            o.tr_id.as_str(),
+            o.price_basis.as_str(),
+            label,
+        ))?,
+        Some(key) => serde_json::to_vec(&(
+            o.market.as_str(),
+            o.venue.as_str(),
+            o.session.as_str(),
+            o.symbol.as_str(),
+            o.period.as_str(),
+            o.provider.as_str(),
+            o.tr_id.as_str(),
+            o.price_basis.as_str(),
+            key,
+            label,
+        ))?,
+    };
+    Ok(crate::candle_csv::sha(&bytes))
 }
 
 // Current correction/resolution guards also validate archived target frames.
@@ -720,6 +750,7 @@ fn migrate(root: &str, seed_sha: &str, seed: &Value, now: DateTime<Utc>) -> Resu
                 .into()],
             problem_fields,
             parsed_ohlcv: serde_json::from_value(Value::Object(parsed))?,
+            security_key: None,
         };
         validate_observation(&o)?;
         preserve_seed_raw(root, &o)?;
@@ -1128,28 +1159,47 @@ pub(crate) fn refetch_guard(
     Ok(())
 }
 
-fn coordinate_key(o: &Observation) -> (&str, &str, &str, &str) {
-    (&o.market, &o.venue, &o.symbol, &o.period)
+fn coordinate_key(o: &Observation) -> (&str, &str, &str, &str, Option<&str>) {
+    (
+        &o.market,
+        &o.venue,
+        &o.symbol,
+        &o.period,
+        o.security_key.as_deref(),
+    )
 }
 
 fn canonical_rows(root: &str, o: &Observation) -> Result<Vec<crate::candle_csv::Row>> {
     validate_observation(o)?;
-    let rows = crate::candle_csv::read(&canonical_path(root, o))?;
+    let rows = crate::candle_csv::read(&canonical_path(root, o)?)?;
     validate_canonical_rows(&rows)?;
     Ok(rows)
 }
 
-fn canonical_path(root: &str, o: &Observation) -> PathBuf {
+fn canonical_path(root: &str, o: &Observation) -> Result<PathBuf> {
+    use crate::us_ticker_identity::coords::{self, UsStoreLayout, MIGRATION_REQUIRED};
+    if o.market == "us" {
+        if let Some(raw) = o.security_key.as_deref() {
+            let key: crate::us_ticker_identity::UsSecurityKey = raw
+                .parse()
+                .context("invalid_security_key")?;
+            // A resolved key never falls back to the legacy `{symbol}.csv`.
+            return coords::by_id_csv_path(root, &o.period, &key);
+        }
+        if matches!(coords::detect_layout(root)?, UsStoreLayout::ByIdV1 { .. }) {
+            anyhow::bail!("{MIGRATION_REQUIRED}: US observation lacks security_key");
+        }
+    }
     let venue = if o.market == "us" {
         "us"
     } else {
         o.venue.as_str()
     };
-    Path::new(root)
+    Ok(Path::new(root)
         .join("candle-store")
         .join(venue)
         .join(&o.period)
-        .join(format!("{}.csv", o.symbol))
+        .join(format!("{}.csv", o.symbol)))
 }
 
 fn validate_canonical_rows(rows: &[crate::candle_csv::Row]) -> Result<()> {
@@ -1207,7 +1257,7 @@ impl CanonicalLookup {
         let Some(wanted) = bucket(o)? else {
             return Ok(None);
         };
-        let coordinate = (canonical_path(root, o), o.period.clone());
+        let coordinate = (canonical_path(root, o)?, o.period.clone());
         let buckets = match self.0.entry(coordinate) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1283,9 +1333,11 @@ pub(crate) fn public_item(root: &str, item: &Item) -> Result<Value> {
 
 fn public_item_with_lookup(root: &str, item: &Item, lookup: &mut CanonicalLookup) -> Result<Value> {
     let o = &item.observation;
-    Ok(
-        json!({"id":item.id,"revision":item.revision,"observation_revision":item.observation_revision,"market":o.market,"venue":o.venue,"session":o.session,"symbol":o.symbol,"period":o.period,"provider":o.provider,"tr_id":o.tr_id,"price_basis":o.price_basis,"date":o.date,"timestamp":o.timestamp,"bucket":bucket(o)?,"status":item.status,"violation_kinds":o.violation_kinds,"problem_fields":o.problem_fields,"parsed_ohlcv":o.parsed_ohlcv,"raw_row_sha256":o.raw_row_sha256,"current_raw_row_sha256s":current_hashes(item),"conflict_count":item.conflicting_observations.len(),"first_detected_at":item.first_detected_at,"last_seen_at":item.last_seen_at,"last_checked_at":item.last_checked_at,"next_check_at":item.next_check_at,"canonical_present":lookup.present(root,o)?,"refetch":item.refetch,"refetch_is_current":item.refetch.as_ref().is_some_and(|r|r.observation_revision==item.observation_revision),"correction":item.correction,"resolution":item.resolution}),
-    )
+    let mut value = json!({"id":item.id,"revision":item.revision,"observation_revision":item.observation_revision,"market":o.market,"venue":o.venue,"session":o.session,"symbol":o.symbol,"period":o.period,"provider":o.provider,"tr_id":o.tr_id,"price_basis":o.price_basis,"date":o.date,"timestamp":o.timestamp,"bucket":bucket(o)?,"status":item.status,"violation_kinds":o.violation_kinds,"problem_fields":o.problem_fields,"parsed_ohlcv":o.parsed_ohlcv,"raw_row_sha256":o.raw_row_sha256,"current_raw_row_sha256s":current_hashes(item),"conflict_count":item.conflicting_observations.len(),"first_detected_at":item.first_detected_at,"last_seen_at":item.last_seen_at,"last_checked_at":item.last_checked_at,"next_check_at":item.next_check_at,"canonical_present":lookup.present(root,o)?,"refetch":item.refetch,"refetch_is_current":item.refetch.as_ref().is_some_and(|r|r.observation_revision==item.observation_revision),"correction":item.correction,"resolution":item.resolution});
+    if let Some(key) = o.security_key.as_deref() {
+        value["security_key"] = json!(key);
+    }
+    Ok(value)
 }
 
 #[derive(Default, Deserialize)]
@@ -1296,6 +1348,7 @@ pub(crate) struct Filter {
     pub session: Option<String>,
     pub symbol: Option<String>,
     pub period: Option<String>,
+    pub security_key: Option<String>,
     pub status: Option<Status>,
     pub violation_kind: Option<String>,
     pub date_from: Option<String>,
@@ -1314,6 +1367,9 @@ fn matches(item: &Item, f: &Filter) -> bool {
     ]
     .iter()
     .all(|(wanted, v)| wanted.is_none_or(|w| w == *v))
+        && f.security_key
+            .as_ref()
+            .is_none_or(|w| o.security_key.as_ref() == Some(w))
         && f.status.as_ref().is_none_or(|s| s == &item.status)
         && f.violation_kind
             .as_ref()

@@ -506,7 +506,7 @@ impl CandleIngestionService {
         for (id,job) in jobs {
             if ledger.badrow_jobs.contains_key(&id) {continue;}
             let o=&job.item.observation;
-            let key=IngestionKey{asset:if o.market=="kr" {"equity_kr"} else {"equity_us"}.into(),market:if o.market=="kr" {o.venue.clone()} else {"us".into()},symbol:o.symbol.clone(),timeframe:o.period.clone(),physical_id: None,identity_map_revision: None};
+            let key=IngestionKey{asset:if o.market=="kr" {"equity_kr"} else {"equity_us"}.into(),market:if o.market=="kr" {o.venue.clone()} else {"us".into()},symbol:o.symbol.clone(),timeframe:o.period.clone(),physical_id: o.security_key.clone(),identity_map_revision: None};
             validate_registration_key(&key)?;
             let ts=o.timestamp.context("refetch_date_unknown")?;
             ledger.requests.push(IngestionRequest{request_id:id.clone(),source:provider_for(&key)?.into(),key,request_source:"provider_bad_row_refetch".into(),

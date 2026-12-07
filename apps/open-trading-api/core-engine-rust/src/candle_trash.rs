@@ -42,8 +42,23 @@ pub(crate) struct Record {
 fn directory(root: &str) -> PathBuf {
     Path::new(root).join("shared/candle-trash")
 }
+
+/// Trash identity: KR keeps its 6/12-character code grammar, while US accepts
+/// both a legacy ticker (uppercased, <=16B) and a valid 96B-max `UsSecurityKey`.
+/// A key's lower-case `cik-`/`fb__` segments are grammatical, so it is preserved
+/// verbatim instead of being corrupted by ticker uppercasing.
+pub(crate) fn normalize_identity(market: Market, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if market == Market::Us {
+        if let Ok(key) = raw.parse::<crate::us_ticker_identity::UsSecurityKey>() {
+            return Some(key.as_str().to_owned());
+        }
+    }
+    targets::normalize_code(market, raw)
+}
+
 fn path(root: &str, market: Market, code: &str) -> Result<PathBuf> {
-    let code = targets::normalize_code(market, code).ok_or_else(|| invalid("invalid_symbol"))?;
+    let code = normalize_identity(market, code).ok_or_else(|| invalid("invalid_symbol"))?;
     Ok(directory(root).join(format!("{}-{code}.json", market.as_str())))
 }
 fn load(root: &str, market: Market, code: &str) -> Result<Option<Record>> {
@@ -52,7 +67,7 @@ fn load(root: &str, market: Market, code: &str) -> Result<Option<Record>> {
             let r: Record = serde_json::from_slice(&bytes).context("trash record malformed")?;
             anyhow::ensure!(
                 r.market == market.as_str()
-                    && targets::normalize_code(market, code).as_deref() == Some(&r.symbol)
+                    && normalize_identity(market, code).as_deref() == Some(&r.symbol)
                     && matches!(
                         r.state.as_str(),
                         "trashed" | "deleting" | "deleted" | "restored"
@@ -74,18 +89,9 @@ fn save(root: &str, r: &Record) -> Result<()> {
 mod predicate;
 pub(crate) use predicate::require_visible;
 pub(crate) fn is_trashed(root: &str, market: Market, symbol: &str) -> Result<bool> {
-    let market = market.as_str();
-    let symbol = symbol.trim().to_ascii_uppercase();
-    anyhow::ensure!(
-        matches!(market, "kr" | "us")
-            && !symbol.is_empty()
-            && symbol.len() <= if market == "kr" { 12 } else { 16 }
-            && !symbol.contains("..")
-            && symbol
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
-        "invalid trash identity"
-    );
+    let market_name = market.as_str();
+    let symbol = normalize_identity(market, symbol).ok_or_else(|| anyhow!("invalid trash identity"))?;
+    let market = market_name;
     let p = Path::new(root)
         .join("shared/candle-trash")
         .join(format!("{market}-{symbol}.json"));
@@ -206,22 +212,40 @@ fn disk_inventory(root: &str, market: Market) -> Result<BTreeMap<String, BTreeSe
             if !dir.file_type()?.is_dir() {
                 continue;
             }
-            for file in std::fs::read_dir(dir.path())? {
-                let file = file?;
-                let p = file.path();
-                if p.extension().is_none_or(|e| e != "csv") {
+            // `by-id` holds one level of period folders; it is never itself a
+            // period folder. Scan its children explicitly instead of skipping
+            // them as non-CSV entries.
+            let nested_by_id = market == Market::Us
+                && *venue == "us"
+                && dir.file_name().to_str() == Some("by-id");
+            let scan_dirs: Vec<PathBuf> = if nested_by_id {
+                std::fs::read_dir(dir.path())?
+                    .map(|entry| Ok(entry?.path()))
+                    .collect::<Result<_>>()?
+            } else {
+                vec![dir.path()]
+            };
+            for scan_dir in scan_dirs {
+                if !scan_dir.is_dir() {
                     continue;
                 }
-                let c = p
-                    .strip_prefix(root)?
-                    .to_str()
-                    .context("coordinate encoding")?
-                    .to_string();
-                if validate_coordinate(&c).is_err() {
-                    continue;
+                for file in std::fs::read_dir(&scan_dir)? {
+                    let file = file?;
+                    let p = file.path();
+                    if p.extension().is_none_or(|e| e != "csv") {
+                        continue;
+                    }
+                    let c = p
+                        .strip_prefix(root)?
+                        .to_str()
+                        .context("coordinate encoding")?
+                        .to_string();
+                    if validate_coordinate(&c).is_err() {
+                        continue;
+                    }
+                    let code = p.file_stem().unwrap().to_string_lossy().into_owned();
+                    out.entry(code).or_default().insert(c);
                 }
-                let code = p.file_stem().unwrap().to_string_lossy().into_owned();
-                out.entry(code).or_default().insert(c);
             }
         }
     }
@@ -252,21 +276,38 @@ fn inventory_for_symbols(
                 continue;
             }
             let name = dir.file_name();
-            let Some(timeframe) = name.to_str() else {
+            let Some(base) = name.to_str() else {
                 continue;
             };
-            for code in selected {
-                let c = format!("candle-store/{venue}/{timeframe}/{code}.csv");
-                if validate_coordinate(&c).is_err() {
-                    continue;
-                }
-                match fs::symlink_metadata(Path::new(root).join(&c)) {
-                    Ok(meta) if meta.is_file() => {
-                        out.entry(code.clone()).or_default().insert(c);
+            let by_id = market == Market::Us && *venue == "us" && base == "by-id";
+            let timeframes: Vec<String> = if by_id {
+                fs::read_dir(dir.path())?
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+                    .collect()
+            } else {
+                vec![base.to_owned()]
+            };
+            for timeframe in &timeframes {
+                let prefix = if by_id {
+                    format!("candle-store/{venue}/by-id/{timeframe}")
+                } else {
+                    format!("candle-store/{venue}/{timeframe}")
+                };
+                for code in selected {
+                    let c = format!("{prefix}/{code}.csv");
+                    if validate_coordinate(&c).is_err() {
+                        continue;
                     }
-                    Ok(_) => {}
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
+                    match fs::symlink_metadata(Path::new(root).join(&c)) {
+                        Ok(meta) if meta.is_file() => {
+                            out.entry(code.clone()).or_default().insert(c);
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
         }
@@ -282,8 +323,14 @@ fn inventory_for_symbols(
             if e.asset != "equity" && e.asset != market.equity_asset() {
                 continue;
             }
-            let venue = if market == Market::Us { "us" } else { &e.venue };
-            let c = format!("candle-store/{venue}/{}/{}.csv", e.timeframe, e.symbol);
+            let c = if market == Market::Us
+                && e.symbol.parse::<crate::us_ticker_identity::UsSecurityKey>().is_ok()
+            {
+                format!("candle-store/us/by-id/{}/{}.csv", e.timeframe, e.symbol)
+            } else {
+                let venue = if market == Market::Us { "us" } else { &e.venue };
+                format!("candle-store/{venue}/{}/{}.csv", e.timeframe, e.symbol)
+            };
             validate_coordinate(&c)?;
             if selected.contains(&e.symbol) {
                 out.entry(e.symbol.clone()).or_default().insert(c);
@@ -294,6 +341,19 @@ fn inventory_for_symbols(
 }
 pub(crate) fn validate_coordinate(c: &str) -> Result<()> {
     let p: Vec<_> = c.split('/').collect();
+    // Five-segment `by-id` coordinate: candle-store/us/by-id/{period}/{key}.csv
+    if p.len() == 5 && p[0] == "candle-store" && p[1] == "us" && p[2] == "by-id" {
+        anyhow::ensure!(
+            crate::us_ticker_identity::coords::valid_period(p[3]),
+            "retirement outside equity candles"
+        );
+        let key = p[4]
+            .strip_suffix(".csv")
+            .context("invalid retirement filename")?;
+        key.parse::<crate::us_ticker_identity::UsSecurityKey>()
+            .context("invalid retirement security key")?;
+        return Ok(());
+    }
     anyhow::ensure!(
         p.len() == 4
             && p[0] == "candle-store"
@@ -334,7 +394,7 @@ fn delete_saved(root: &str, market: Market, codes: &[String], service: Option<&c
     if codes.is_empty() { return Err(invalid("empty_symbols")); }
     let selected = codes
         .iter()
-        .map(|raw| targets::normalize_code(market, raw).ok_or_else(|| invalid("invalid_symbol")))
+        .map(|raw| normalize_identity(market, raw).ok_or_else(|| invalid("invalid_symbol")))
         .collect::<Result<BTreeSet<_>>>()?;
     let _targets = targets::lock()?;
     let inventory = inventory_for_symbols(root, market, &selected)?;
@@ -376,16 +436,41 @@ fn delete_saved(root: &str, market: Market, codes: &[String], service: Option<&c
         match item {
             Ok(r) => result.push(r),
             Err(cause) => return Err(BatchFailure {
-                items: result.iter().map(projected).collect(), restored: vec![],
+                items: result.iter().map(|r| projected(root, r)).collect(), restored: vec![],
                 failed_symbol: code.clone(), pending: selected[index+1..].to_vec(), cause,
             }.into()),
         }
     }
     Ok(result)
 }
-fn projected(r: &Record) -> Value {
+
+/// Selected identity-map projection for a `by-id` key. Legacy symbols and KR
+/// codes keep their exact JSON shape; only a parseable key that resolves in the
+/// map gains the `security_key`/`display_symbol` fields.
+fn identity_projection(root: &str, symbol: &str) -> Option<serde_json::Map<String, Value>> {
+    let key: crate::us_ticker_identity::UsSecurityKey = symbol.parse().ok()?;
+    let store = crate::us_ticker_identity::IdentityMapStore::new(
+        &crate::us_ticker_identity::coords::identity_dir(root),
+    );
+    let map = store.load().ok()?;
+    let record = map.record(&key)?;
+    let mut extra = serde_json::Map::new();
+    extra.insert("security_key".into(), json!(key.as_str()));
+    extra.insert("display_symbol".into(), json!(record.symbol));
+    if let Some(cik) = record.cik.as_deref() {
+        extra.insert("cik".into(), json!(cik));
+    }
+    Some(extra)
+}
+
+fn projected(root: &str, r: &Record) -> Value {
     let pending = r.state == "deleting" || r.state == "trashed" && Utc::now() >= r.expires_at;
     let mut v = json!(r);
+    if let Some(extra) = identity_projection(root, &r.symbol) {
+        if let Some(object) = v.as_object_mut() {
+            object.extend(extra);
+        }
+    }
     v["status"] = json!(if pending {
         "permanent_delete_pending"
     } else {
@@ -533,13 +618,14 @@ async fn list_handler(
     Query(page): Query<Page>,
 ) -> ApiResult {
     let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(|e| error(e, "candle_trash/list"))?;
+    let root = s.data_root.as_str();
     let all: Vec<_> = records(&s.data_root)
         .map_err(|e| error(e, "candle_trash/list"))?
         .into_iter()
         .filter(|r| r.market == m.as_str() && r.state != "restored" && r.state != "deleted")
         .collect();
     Ok(Json(
-        json!({"items":all.iter().skip(page.offset).take(page.limit.unwrap_or(100).min(500)).map(projected).collect::<Vec<_>>(),"total":all.len()}),
+        json!({"items":all.iter().skip(page.offset).take(page.limit.unwrap_or(100).min(500)).map(|r| projected(root, r)).collect::<Vec<_>>(),"total":all.len()}),
     ))
 }
 async fn delete_handler(
@@ -548,12 +634,13 @@ async fn delete_handler(
     Json(body): Json<Codes>,
 ) -> ApiResult {
     let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(|e| error(e, "candle_trash/delete"))?;
+    let root = s.data_root.clone();
     let r = tokio::task::spawn_blocking(move || delete_saved(&s.data_root, m, &body.codes, Some(&s.candle_ingestion)))
         .await
         .map_err(|e| error(e.into(), "candle_trash/delete"))?
         .map_err(|e| error(e, "candle_trash/delete"))?;
     Ok(Json(
-        json!({"status":"ok","partial":false,"items":r.iter().map(projected).collect::<Vec<_>>()}),
+        json!({"status":"ok","partial":false,"items":r.iter().map(|r| projected(&root, r)).collect::<Vec<_>>()}),
     ))
 }
 async fn restore_handler(
@@ -569,7 +656,7 @@ async fn restore_handler(
 fn restore_batch(root: &str, m: Market, codes: &[String]) -> Result<Vec<String>> {
         let _guard = targets::lock()?;
         if codes.is_empty() { return Err(invalid("empty_symbols")); }
-        let codes: Vec<_> = codes.iter().map(|code| targets::normalize_code(m, code)
+        let codes: Vec<_> = codes.iter().map(|code| normalize_identity(m, code)
             .ok_or_else(|| invalid("invalid_symbol"))).collect::<Result<BTreeSet<_>>>()?.into_iter().collect();
         let mut restored = vec![];
         for (index, code) in codes.iter().enumerate() {
@@ -603,8 +690,14 @@ fn saved_page(root: &str, market: Market, page: &Page) -> Result<Value> {
         .map(|(symbol, files)| -> Result<Value> {
             let files = saved_files(root, files)?;
             let collected = targets.as_ref().ok().map(|codes| codes.contains(symbol));
-            Ok(json!({"symbol":symbol,"market":market.as_str(),"coordinates":files,
-                "collection_target":collected,"delete_allowed":true,"delete_reason":null}))
+            let mut item = json!({"symbol":symbol,"market":market.as_str(),"coordinates":files,
+                "collection_target":collected,"delete_allowed":true,"delete_reason":null});
+            if let Some(extra) = identity_projection(root, symbol) {
+                if let Some(object) = item.as_object_mut() {
+                    object.extend(extra);
+                }
+            }
+            Ok(item)
         }).collect::<Result<_>>()?;
     Ok(json!({"total":visible.len(),"items":items,"data_observed_at":observed_at}))
 }
@@ -731,8 +824,10 @@ fn collect_saved_rows(root: &str, market: Market) -> Result<SavedSnapshot> {
         let mut files = vec![];
         for c in coordinates {
             let path = Path::new(root).join(&c);
+            let segments: Vec<_> = c.split('/').collect();
+            let timeframe = if segments.get(2) == Some(&"by-id") { 3 } else { 2 };
             match std::fs::metadata(&path) {
-                Ok(meta) if meta.len() > 0 => files.push(json!({"coordinate":c,"timeframe":c.split('/').nth(2),"bytes":meta.len()})),
+                Ok(meta) if meta.len() > 0 => files.push(json!({"coordinate":c,"timeframe":segments.get(timeframe),"bytes":meta.len()})),
                 Ok(_) => {},
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound => {},
                 Err(e) => return Err(e.into()),
@@ -1276,6 +1371,114 @@ mod tests {
         assert_eq!(trash(root, market, &["AAPL".into()]).unwrap()[0].state, "deleted");
         let overrides = targets::load(root, market).unwrap().symbol_minute_overrides;
         assert_eq!(overrides, std::collections::BTreeMap::from([("MSFT".into(), false)]));
+    }
+
+    #[test]
+    fn b33b_s2d_trash_by_id_identity_isolation_and_projection() {
+        use crate::us_ticker_identity::identity_map::{IdentityMap, IdentityRecord};
+
+        let dir = crate::test_temp::TestTempDir::new("b33b-s2d-trash");
+        let root_path = dir.to_path_buf();
+        let root = dir.as_str();
+        let _owner = crate::series_ledger_store::test_owner(&root_path);
+        targets::test_admit(root, &[], &["GPRO"]);
+        let market = Market::Us;
+
+        // 87B is the longest grammatical key (fund, 48B encoded symbol).
+        let encoded = "_h_".repeat(16);
+        let key_long = format!("cik-0001500435__s-S000061717__u-{encoded}__g-001");
+        let key_restore = format!("cik-0001500435__s-S000061717__u-{encoded}__g-002");
+        assert_eq!(key_long.len(), 87);
+        assert!(key_long.parse::<crate::us_ticker_identity::UsSecurityKey>().is_ok());
+        assert!(validate_coordinate(&format!("candle-store/us/by-id/D/{key_long}.csv")).is_ok());
+        for len in [96, 97] {
+            let over = format!("{key_long}{}", "0".repeat(len - key_long.len()));
+            assert!(over.parse::<crate::us_ticker_identity::UsSecurityKey>().is_err());
+            assert!(validate_coordinate(&format!("candle-store/us/by-id/D/{over}.csv")).is_err());
+        }
+
+        let key_old = "cik-0001500435__sym-GPRO__g-001";
+        let key_new = "cik-0001500435__sym-GPRO__g-002";
+        for key in [key_long.as_str(), key_old, key_new] {
+            let csv = root_path.join(format!("candle-store/us/by-id/D/{key}.csv"));
+            std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
+            std::fs::write(&csv, "1788739200,1,2,1,2,3\n").unwrap();
+        }
+
+        // Two lives of one ticker carry independent minute overrides.
+        let targets_path = targets::path(root, market);
+        let mut policy: Value = serde_json::from_slice(&std::fs::read(&targets_path).unwrap()).unwrap();
+        let mut overrides = serde_json::Map::new();
+        overrides.insert(key_old.into(), json!(false));
+        overrides.insert(key_new.into(), json!(false));
+        policy["symbol_minute_overrides"] = Value::Object(overrides);
+        std::fs::write(&targets_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+
+        // 87B key: trash/retire through the same durable path as a ticker.
+        let deleted = trash(root, market, &[key_long.clone()]).unwrap().remove(0);
+        assert_eq!(deleted.state, "deleted");
+        assert!(is_trashed(root, market, &key_long).unwrap());
+        assert!(!root_path
+            .join(format!("candle-store/us/by-id/D/{key_long}.csv"))
+            .exists());
+
+        // 87B key: restore a pending-trash record.
+        save(
+            root,
+            &Record {
+                id: "b33b-restore".into(),
+                market: "us".into(),
+                symbol: key_restore.clone(),
+                coordinates: vec![],
+                deleted_at: Utc::now(),
+                expires_at: Utc::now() + Duration::days(7),
+                state: "trashed".into(),
+                reason: None,
+                retired_at: None,
+                restored_at: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            restore_batch(root, market, &[key_restore.clone()]).unwrap(),
+            vec![key_restore]
+        );
+
+        // Retiring S_old must not hide or clear S_new's own by-id CSV/override.
+        assert_eq!(trash(root, market, &[key_old.into()]).unwrap()[0].state, "deleted");
+        assert!(is_trashed(root, market, key_old).unwrap());
+        assert!(!is_trashed(root, market, key_new).unwrap());
+        assert!(root_path
+            .join(format!("candle-store/us/by-id/D/{key_new}.csv"))
+            .is_file());
+        let doc = targets::load(root, market).unwrap();
+        assert_eq!(doc.symbol_minute_overrides.get(key_old), None);
+        assert_eq!(doc.symbol_minute_overrides.get(key_new), Some(&false));
+        assert!(!targets::is_minute_enabled_in_doc(&doc, market, key_new));
+
+        // Saved-row projection carries the resolved identity without disturbing
+        // the legacy `symbol` field.
+        let record = IdentityRecord::new("GPRO", "NAS", Some("0001500435"), None, None, 2).unwrap();
+        assert_eq!(record.security_key().as_str(), key_new);
+        let identity_dir = crate::us_ticker_identity::coords::identity_dir(root);
+        std::fs::create_dir_all(&identity_dir).unwrap();
+        std::fs::write(
+            identity_dir.join("identity-map.json"),
+            serde_json::to_vec(&IdentityMap::test_map(vec![record])).unwrap(),
+        )
+        .unwrap();
+        invalidate_saved_rows(root, market);
+        let page = saved_page(root, market, &Page { offset: 0, limit: Some(50) }).unwrap();
+        let item = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["symbol"] == json!(key_new))
+            .unwrap();
+        assert_eq!(item["security_key"], json!(key_new));
+        assert_eq!(item["display_symbol"], json!("GPRO"));
+        assert_eq!(item["cik"], json!("0001500435"));
+        assert_eq!(item["coordinates"][0]["timeframe"], json!("D"));
     }
 
     #[test]

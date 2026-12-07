@@ -238,6 +238,7 @@ impl Member {
             "symbol" => &self.symbol == expected,
             "timeframe" => &self.timeframe == expected,
             "bucket_id" => &self.bucket_id == expected,
+            "security_key" => self.security_key.as_deref() == Some(expected.as_str()),
             _ => true,
         })
     }
@@ -1038,6 +1039,7 @@ impl Query {
             "symbol",
             "timeframe",
             "bucket_id",
+            "security_key",
             "execution_state",
             "coverage_state",
             "source",
@@ -1062,6 +1064,9 @@ impl Query {
                     _ => value == "regular",
                 },
                 "timeframe" => valid_timeframe(value),
+                "security_key" => value
+                    .parse::<crate::us_ticker_identity::UsSecurityKey>()
+                    .is_ok(),
                 "execution_state" => [
                     "queued",
                     "ls_inflight",
@@ -2148,6 +2153,50 @@ mod tests {
         assert!(Query::parse(Some("owner=us_incremental&venue=krx")).is_err());
         assert!(Query::parse(Some("owner=us_incremental&owner=us_incremental")).is_err());
         assert!(Query::parse(Some("owner=us_incremental&unknown=1")).is_err());
+    }
+
+    #[test]
+    fn b33b_s2d_expected_coordinates_security_key_filter() {
+        let old = "cik-0001500435__sym-GPRO__g-001";
+        let new = "cik-0001500435__sym-GPRO__g-002";
+        let query =
+            Query::parse(Some(&format!("owner=us_incremental&security_key={old}"))).unwrap();
+        assert_eq!(
+            query.filters.get("security_key").map(String::as_str),
+            Some(old)
+        );
+        assert!(Query::parse(Some("owner=us_incremental&security_key=not-a-key")).is_err());
+        assert!(Query::parse(Some(&format!(
+            "owner=us_incremental&security_key={}",
+            "a".repeat(97)
+        )))
+        .is_err());
+
+        let member = |key: &str| Member {
+            owner: "us_incremental".into(),
+            campaign: "campaign-a".into(),
+            manifest: "a".repeat(64),
+            target: "2026-09-04".into(),
+            asset: "equity_us".into(),
+            market: "us".into(),
+            venue: "regular".into(),
+            symbol: "GPRO".into(),
+            timeframe: "D".into(),
+            bucket_id: "D:2026-09-04".into(),
+            security_key: Some(key.into()),
+            bucket_kind: "calendar_period".into(),
+            listing_exchange: None,
+            timezone: "America/New_York".into(),
+            store_ref: format!("candle-store/us/by-id/D/{key}.csv"),
+            native_key: "native".into(),
+            reported: None,
+            _boundary: None,
+        };
+        let filter = |key: &str| BTreeMap::from([("security_key".to_string(), key.to_string())]);
+        assert!(member(old).identity_filter(&filter(old)));
+        assert!(!member(old).identity_filter(&filter(new)));
+        assert!(member(new).identity_filter(&filter(new)));
+        assert_ne!(member(old).coordinate_id(), member(new).coordinate_id());
     }
 
     #[test]

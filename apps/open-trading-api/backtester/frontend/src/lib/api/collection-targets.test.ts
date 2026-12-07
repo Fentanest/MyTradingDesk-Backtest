@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { changeTargets, coordinateLabels, getStoredData, targetBinding } from "./collection-targets";
+import { changeTargets, coordinateLabels, getStoredData, normalizeTargetCode, targetBinding } from "./collection-targets";
 import { ApiError } from "./client";
 
 test("operator scope binds values; 207 stays a partial result and DELETE carries auth/body", async () => {
@@ -78,4 +78,24 @@ test("candle coordinates prefer the explicit timeframe and read both path forms"
   assert.deepEqual(coordinateLabels(coordinate), { coordinate, venue: "us", timeframe: "120m" });
   assert.equal(coordinateLabels({ coordinate, timeframe: "240m" }).timeframe, "240m");
   assert.equal(coordinateLabels("candle-store/krx/D/0009K0.csv").timeframe, "D");
+});
+
+test("UsSecurityKey keeps its case while legacy tickers uppercase, and by-id labels derive the period", async () => {
+  const key = "cik-0001500435__sym-GPRO__g-001";
+  assert.equal(normalizeTargetCode(` ${key} `), key);
+  assert.equal(normalizeTargetCode(" aapl "), "AAPL");
+  const coordinate = `candle-store/us/by-id/D/${key}.csv`;
+  assert.deepEqual(coordinateLabels(coordinate), { coordinate, venue: "us", timeframe: "D" });
+  assert.equal(coordinateLabels({ coordinate, timeframe: null }).timeframe, "D");
+  // The signed binding forwards the preserved, trimmed key byte-for-byte.
+  const original = globalThis.fetch;
+  const calls: { path: string; init?: RequestInit }[] = [];
+  globalThis.fetch = async (path, init) => {
+    calls.push({ path: String(path), init });
+    return Response.json(String(path).endsWith("challenges") ? { challenge_id: "challenge" } : { status: "ok" });
+  };
+  try {
+    await changeTargets("us", "synthetic-token", { kind: "trash", codes: [` ${key} `] }, "key-sec");
+    assert.deepEqual(JSON.parse(String(calls[1].init?.body)).codes, [key]);
+  } finally { globalThis.fetch = original; }
 });

@@ -351,7 +351,7 @@ fn admitted_snapshot_locked(
 
 /// 분봉 설정만 판정한다. 호출자는 문서와 동일한 잠금 아래 대상 자격을 확인한다.
 pub(crate) fn is_minute_enabled_in_doc(doc: &CollectionTargets, market: Market, raw: &str) -> bool {
-    normalize_code(market, raw).is_some_and(|code| {
+    normalize_override_key(market, raw).is_some_and(|code| {
         doc.symbol_minute_overrides.get(&code).copied().unwrap_or(doc.minute_collection_default)
     })
 }
@@ -387,6 +387,28 @@ pub(crate) fn evaluate_minute_leg_locked(
     code: &str,
     period: &str,
 ) -> MinuteLegDecision {
+    // A `UsSecurityKey` is a physical identity fixed by the identity map, not a
+    // ticker membership query. Evaluate its own trash state and override.
+    if market == Market::Us {
+        if let Some(key) = normalize_override_key(market, code) {
+            if key.parse::<crate::us_ticker_identity::UsSecurityKey>().is_ok() {
+                match crate::candle_trash::is_trashed(data_root, market, &key) {
+                    Ok(true) => return MinuteLegDecision::Trashed,
+                    Err(error) => return MinuteLegDecision::Unknown(error.to_string()),
+                    Ok(false) => {}
+                }
+                let doc = match load(data_root, market) {
+                    Ok(doc) => doc,
+                    Err(error) => return MinuteLegDecision::Unknown(format!("{error:#}")),
+                };
+                return if is_period_enabled_in_doc(&doc, market, &key, period) {
+                    MinuteLegDecision::Admitted
+                } else {
+                    MinuteLegDecision::MinuteDisabled(MINUTE_DISABLED)
+                };
+            }
+        }
+    }
     match admitted_snapshot_locked(data_root, market, code) {
         Ok((doc, code)) => {
             if is_period_enabled_in_doc(&doc, market, &code, period) {
@@ -796,7 +818,7 @@ fn write_revision(data_root: &str, market: Market, doc: &mut CollectionTargets) 
 
 /// 휴지통 변경과 같은 TARGETS_LOCK 범위에서 호출한다.
 pub(crate) fn clear_minute_overrides_locked(data_root: &str, market: Market, code: &str) -> Result<()> {
-    let code = normalize_code(market, code).context("invalid collection target code")?;
+    let code = normalize_override_key(market, code).context("invalid collection target code")?;
     let mut doc = load(data_root, market)?;
     if doc.symbol_minute_overrides.remove(&code).is_some() {
         write_revision(data_root, market, &mut doc)?;
@@ -847,10 +869,27 @@ fn set_minute_policy(
                 let mut selected = BTreeSet::new();
                 let mut rejected = Vec::new();
                 for raw in codes {
-                    let Some(code) = normalize_code(market, &raw) else {
+                    let Some(code) = normalize_override_key(market, &raw) else {
                         rejected.push(json!({"code": raw, "reason": "형식 오류"}));
                         continue;
                     };
+                    // A valid `UsSecurityKey` is an explicit physical identity:
+                    // its membership is already fixed by the identity map, so
+                    // only the per-key trash gate applies here.
+                    if market == Market::Us
+                        && code.parse::<crate::us_ticker_identity::UsSecurityKey>().is_ok()
+                    {
+                        match crate::candle_trash::is_trashed(data_root, market, &code) {
+                            Ok(true) => rejected.push(json!({"code": code, "reason": "휴지통"})),
+                            Ok(false) => { selected.insert(code); }
+                            Err(_) => {
+                                return Err(TargetError::Unavailable(
+                                    TARGET_UNKNOWN_REASON.to_string(),
+                                ))
+                            }
+                        }
+                        continue;
+                    }
                     match judge(data_root, market, doc, &known, &code) {
                         Admission::Admitted => { selected.insert(code); }
                         Admission::Unknown(detail) => return Err(TargetError::Unavailable(detail)),
@@ -923,6 +962,19 @@ pub(crate) fn normalize_code(market: Market, raw: &str) -> Option<String> {
         Market::Kr => normalize_kr_code(raw),
         Market::Us => crate::us_candle_store::normalize_symbol(raw),
     }
+}
+
+/// Minute-override identity. A US `UsSecurityKey` (up to the 96B grammar cap,
+/// case preserved) is a first-class override key so two lives of one ticker
+/// keep independent minute settings. Legacy tickers still use `normalize_code`.
+pub(crate) fn normalize_override_key(market: Market, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if market == Market::Us {
+        if let Ok(key) = raw.parse::<crate::us_ticker_identity::UsSecurityKey>() {
+            return Some(key.as_str().to_owned());
+        }
+    }
+    normalize_code(market, raw)
 }
 
 /// 마스터 코드(국장) / 매니페스트 종목 → 거래소(미장).
@@ -1705,6 +1757,57 @@ mod tests {
         std::fs::remove_file(path(&root, market)).unwrap();
         assert!(matches!(evaluate_minute_leg(&root, market, "MSFT", "1m"), MinuteLegDecision::Unknown(_)));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn b33b_s2d_minute_override_keys_are_isolated() {
+        let root_dir = root("b33b-s2d-key");
+        let root = root_dir.as_str().to_owned();
+        let market = Market::Us;
+        test_admit(&root, &[], &["GPRO"]);
+        let key_old = "cik-0001500435__sym-GPRO__g-001";
+        let key_new = "cik-0001500435__sym-GPRO__g-002";
+        let doc = policy(
+            &root,
+            market,
+            json!({"action":"bulk_selected","codes":[key_old, key_new],"enabled":false}),
+        )
+        .unwrap();
+        assert_eq!(doc.symbol_minute_overrides.get(key_old), Some(&false));
+        assert_eq!(doc.symbol_minute_overrides.get(key_new), Some(&false));
+
+        // Clearing S_old's override (retirement) leaves S_new untouched.
+        {
+            let _guard = lock().unwrap();
+            clear_minute_overrides_locked(&root, market, key_old).unwrap();
+        }
+        let after = load(&root, market).unwrap();
+        assert_eq!(after.symbol_minute_overrides.get(key_old), None);
+        assert_eq!(after.symbol_minute_overrides.get(key_new), Some(&false));
+        assert!(!is_minute_enabled_in_doc(&after, market, key_new));
+        assert!(is_minute_enabled_in_doc(&after, market, key_old)); // default
+
+        // Trashing S_old blocks only its own minute leg.
+        let trash = Path::new(&root).join("shared/candle-trash");
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::write(
+            trash.join(format!("us-{key_old}.json")),
+            json!({
+                "id":"trash-b33b","market":"us","symbol":key_old,"coordinates":[],
+                "deleted_at":"2026-10-01T00:00:00Z","expires_at":"2026-10-08T00:00:00Z","state":"trashed"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _guard = lock().unwrap();
+        assert_eq!(
+            evaluate_minute_leg_locked(&root, market, key_old, "1m"),
+            MinuteLegDecision::Trashed
+        );
+        assert!(matches!(
+            evaluate_minute_leg_locked(&root, market, key_new, "1m"),
+            MinuteLegDecision::MinuteDisabled(_)
+        ));
     }
 
     #[test]
