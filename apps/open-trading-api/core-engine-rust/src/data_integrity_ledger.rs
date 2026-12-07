@@ -2966,6 +2966,47 @@ fn observed_rows_hash(observed: &ObservedDate) -> String {
     sha256_hex(hashes.join("|").as_bytes())
 }
 
+/// #48 C4-b: streaming aggregate of a canonical 6-column CSV using the same
+/// `parse_series_line`/`observed_rows_hash` contract as `reconcile`. Callers
+/// keep ownership of the file/budget; this helper never reads a CSV itself.
+pub(crate) struct SixColumnCsvDates {
+    key: SeriesKey,
+    observed: BTreeMap<String, ObservedDate>,
+}
+
+impl SixColumnCsvDates {
+    pub(crate) fn for_store_ref(root: &str, coordinate: &str) -> Result<Self> {
+        let path = Path::new(root).join(coordinate);
+        let key = series_key_from_path(Path::new(root), &path)
+            .ok_or_else(|| anyhow!("unsupported coordinate for CSV aggregation"))?;
+        Ok(Self {
+            key,
+            observed: BTreeMap::new(),
+        })
+    }
+
+    pub(crate) fn push(&mut self, line: &str) -> Result<()> {
+        let Some((date, _volume, row_hash)) = parse_series_line(line, &self.key)? else {
+            return Ok(());
+        };
+        let date = domestic_periods::date_key(&self.key, &date)?;
+        let observed = self.observed.entry(date).or_default();
+        observed.rows += 1;
+        observed.row_hashes.push(row_hash);
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> BTreeMap<String, (usize, String)> {
+        self.observed
+            .into_iter()
+            .map(|(date, observed)| {
+                let hash = observed_rows_hash(&observed);
+                (date, (observed.rows, hash))
+            })
+            .collect()
+    }
+}
+
 fn series_date_identity(key: &SeriesKey, date: &str) -> String {
     // Timeframe is intentionally excluded: a g3204 D row is the independent
     // evidence used to classify a missing g3203 minute series for the same

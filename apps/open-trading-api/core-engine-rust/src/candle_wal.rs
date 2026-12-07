@@ -24,6 +24,7 @@
 use crate::candle_csv::{sha, Row};
 pub(crate) mod krx_finality;
 mod frames;
+mod empty_wal_cleanup;
 mod startup;
 use crate::series_ledger_store::{
     ErrorKind, LegacyWritePermit, NewWritePermit, ProjectionCheck, ReadView, RuntimeWritePermit,
@@ -1500,7 +1501,6 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
         drop(view);
         return recover_new_wal(root, &owner.try_new_write()?, selected, context);
     }
-    drop(view);
     let permit = owner.try_legacy_write()?;
     let started = std::time::Instant::now();
     let mut wal_files = 0usize;
@@ -1517,7 +1517,8 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
     }
     // WAL filenames are hashes; PREPARE supplies the path. A damaged first frame
     // is mapped through the durable coordinate descriptor beside each journal.
-    for item in fs::read_dir(dir)? {
+    let mut items: Vec<(PathBuf, String)> = Vec::new();
+    for item in fs::read_dir(&dir)? {
         let path = item?.path();
         if path.extension().and_then(|x| x.to_str()) != Some("wal")
             || selected.is_some_and(|paths| !paths.contains(&path))
@@ -1531,6 +1532,41 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
             .with_context(|| format!("read WAL coordinate {}", descriptor.display()))?;
         if crate::candle_store::period_reset::check_ready(root, &c).is_err() {
             owner.set_projection_pending(&c, Some("period_reset_incomplete"));
+            continue;
+        }
+        items.push((path, c));
+    }
+    // #48 startup-only batch cleanup precedes ordinary recovery. A refusal
+    // keeps the existing per-coordinate #44 isolation path.
+    let mut cleaned = BTreeSet::new();
+    if context == RecoveryContext::Startup && !items.is_empty() {
+        let cleanup_items: Vec<(String, PathBuf)> = items
+            .iter()
+            .map(|(path, c)| (c.clone(), path.clone()))
+            .collect();
+        let outcomes = empty_wal_cleanup::startup_cleanup(
+            root,
+            view.selection(),
+            &view,
+            &owner,
+            &|c| permit.check_coordinate(Path::new(root), c).map(|_| ()).map_err(Into::into),
+            &cleanup_items,
+        );
+        drop(view);
+        for (c, outcome) in outcomes {
+            match outcome {
+                empty_wal_cleanup::CleanupOutcome::Cleaned => {
+                    cleaned.insert(c);
+                }
+                empty_wal_cleanup::CleanupOutcome::Refused { reason } => {
+                    tracing::warn!(coordinate=%c, reason=%reason, "empty WAL cleanup refused; keeping #44 fallback");
+                }
+                empty_wal_cleanup::CleanupOutcome::NotCandidate => {}
+            }
+        }
+    }
+    for (path, c) in items {
+        if cleaned.contains(&c) {
             continue;
         }
         if let Err(e) = recover_file(root, &path, &c, &permit) {
@@ -3155,6 +3191,798 @@ mod tests {
         let _restart = crate::series_ledger_store::test_recover_physical_store(&root);
         assert_eq!(crate::candle_csv::read(&path).unwrap(), stored);
     }
+
+    #[test]
+    fn boot_fast_startup_opens_only_wal_coordinates() {
+        use crate::boot_recovery_metrics::{Capture, Source};
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = Path::new(&root).join("candle-store/krx/D/000111.csv");
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.)]);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows).unwrap();
+        }
+        let capture = Capture::start(false);
+        crate::candle_wal::recover_startup(&root).unwrap();
+        let counts = capture.counts();
+        for source in [Source::Csv, Source::Proof, Source::Raw] {
+            assert_eq!(counts.bytes[source as usize], 0, "{source:?} opened at startup");
+        }
+        for source in [Source::Wal, Source::Descriptor, Source::Settled, Source::Metadata] {
+            assert!(counts.bytes[source as usize] > 0, "{source:?} not read");
+        }
+    }
+
+
+    fn b48_write_us_layout(root: &str) {
+        let path = Path::new(root).join("candle-store/us/.layout-marker.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version":1,"layout_marker":"us_by_id_v1",
+                "active_generation":"generation-test"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn b48_physical_v2_unrelated_recovery_marker_is_refused() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = Path::new(&root).join("candle-store/krx/D/000112.csv");
+        let c = coordinate(&root, &path).unwrap();
+        b48_inject_wal(&root, &c, MAGIC);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let marker_path = b48_marker_reason(&root, &c);
+        let marker = serde_json::to_vec(&serde_json::json!({
+            "coordinate":c,"error_class":"other","reason":"not #44"
+        }))
+        .unwrap();
+        fs::write(&marker_path, &marker).unwrap();
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert_eq!(fs::read(&marker_path).unwrap(), marker);
+        assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+        assert!(owner.projection_pending(&c));
+    }
+
+    #[test]
+    fn b48_prepare_period_reset_cleans_w_wal_and_skips_d() {
+        let root_dir = root("b48-period-reset-wal");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        for (period, symbol, expected_clean) in [("W", "005930", true), ("D", "000123", false)] {
+            let path = Path::new(&root).join(format!("candle-store/krx/{period}/{symbol}.csv"));
+            let c = coordinate(&root, &path).unwrap();
+            let line = b48_six_col_line(&candle(DAY, 100.0));
+            b48_write_csv(&root, &c, &line);
+            let (date, rows, hash) = b48_aggregate(&root, &c, &line);
+            b48_write_ledger(
+                &root,
+                vec![b48_series(
+                    &c,
+                    vec![b48_date(&date, rows, &hash, "canonical_rows")],
+                )],
+            );
+            b48_inject_wal(&root, &c, MAGIC);
+            let permit = crate::series_ledger_store::runtime_write(&root).unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            let result = prepare_period_reset(&root, &c, &permit);
+            if expected_clean {
+                result.unwrap();
+                assert!(!wal_path(&root, &c).exists(), "{period} WAL remains");
+                assert!(b48_archive_dir(&root, &c, MAGIC).exists(), "{period} archive");
+            } else {
+                assert!(result.is_err(), "D must not be auto-cleaned");
+                assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+                assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn b48_physical_v2_wal_commit_proof_kind_refused() {
+        let root_dir = root("b48-v2-wal-commit");
+        let root = root_dir.as_str().to_owned();
+        let path = Path::new(&root).join("candle-store/krx/D/000124.csv");
+        let c = coordinate(&root, &path).unwrap();
+        let line = b48_six_col_line(&candle(DAY, 100.0));
+        b48_write_csv(&root, &c, &line);
+        let (date, rows, hash) = b48_aggregate(&root, &c, &line);
+        let ledger = crate::data_integrity_ledger::SeriesDateLedger {
+            schema_version: 1,
+            reconciled_at: "2026-09-06T00:00:00Z".into(),
+            window_start: "20260901".into(),
+            window_end: "20261231".into(),
+            scan_complete: true,
+            stats: b48_scan_stats(),
+            series: vec![b48_series(
+                &c,
+                vec![b48_date(&date, rows, &hash, "wal_commit")],
+            )],
+        };
+        let owner = crate::series_ledger_store::test_owner(&root);
+        crate::series_ledger_store::test_materialize_physical(Path::new(&root), &ledger);
+        b48_strip_projection_receipt(&owner, &root, &c);
+        b48_inject_wal(&root, &c, MAGIC);
+        let csv_before = fs::read(&path).unwrap();
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert_eq!(fs::read(&path).unwrap(), csv_before);
+        assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+        assert!(owner.projection_pending(&c));
+    }
+
+    #[test]
+    fn b48_by_id_layout_refuses_conflict_unregistered_and_non_by_id() {
+        use crate::us_ticker_identity::coords::{self, identity_dir};
+        use crate::us_ticker_identity::identity_map::{ConflictState, IdentityMap, IdentityMapStore};
+        use crate::us_ticker_identity::UsSecurityKey;
+
+        // Unknown key under ByIdV1.
+        let root_dir = root("b48-us-unregistered");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        b48_write_us_layout(&root);
+        IdentityMapStore::new(&identity_dir(&root))
+            .initialize_from_registry()
+            .unwrap();
+        let unregistered = UsSecurityKey::issue("ABCD", "NAS", None, None, None, 1).unwrap();
+        let path = coords::by_id_csv_path(&root, "D", &unregistered).unwrap();
+        let c = coordinate(&root, &path).unwrap();
+        b48_inject_wal(&root, &c, MAGIC);
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+
+        // Registered key with a conflict state.
+        let root_dir = self::root("b48-us-conflict");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        b48_write_us_layout(&root);
+        let seeded = IdentityMapStore::new(&identity_dir(&root))
+            .initialize_from_registry()
+            .unwrap();
+        let mut record = seeded.records()[0].clone();
+        record.conflict_state = ConflictState::OverlappingAliasConflict;
+        let map_bytes = serde_json::to_vec(&IdentityMap::test_map(vec![record.clone()])).unwrap();
+        let map_path = identity_dir(&root).join("identity-map.json");
+        fs::create_dir_all(map_path.parent().unwrap()).unwrap();
+        fs::write(&map_path, map_bytes).unwrap();
+        let path = coords::by_id_csv_path(&root, "D", record.security_key()).unwrap();
+        let c = coordinate(&root, &path).unwrap();
+        b48_inject_wal(&root, &c, MAGIC);
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+
+        // Legacy-shaped US path while the layout marker says ByIdV1.
+        let root_dir = self::root("b48-us-non-by-id");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        b48_write_us_layout(&root);
+        let path = Path::new(&root).join("candle-store/us/D/ABCD.csv");
+        let c = coordinate(&root, &path).unwrap();
+        b48_inject_wal(&root, &c, MAGIC);
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+    }
+
+    #[test]
+    fn b48_legacy_series_subset_reversed_key_and_cap() {
+        // Reversed key order: `dates` appears before `store_ref` in the JSON.
+        let root_dir = root("b48-subset-reversed");
+        let root = root_dir.as_str().to_owned();
+        let c = "candle-store/krx/D/005930.csv";
+        let entry = b48_date("20260901", 1, &"a".repeat(64), "canonical_rows");
+        let body = format!(
+            r#"{{"schema_version":1,"reconciled_at":"2026-09-06T00:00:00Z","window_start":"20260901","window_end":"20261231","scan_complete":true,"stats":{},"series":[{{"asset":"equity_kr","market":"kr","venue":"krx","symbol":"005930","timeframe":"D","eligibility":{},"dates":[{}],"store_ref":"{}"}}]}}"#,
+            serde_json::to_string(&b48_scan_stats()).unwrap(),
+            serde_json::to_string(&b48_eligibility()).unwrap(),
+            serde_json::to_string(&entry).unwrap(),
+            c,
+        );
+        assert!(body.find("\"dates\"").unwrap() < body.find("\"store_ref\"").unwrap());
+        let ledger_path = Path::new(&root).join("candle-ingestion/series-date-ledger.json");
+        fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+        fs::write(&ledger_path, body).unwrap();
+        let owner = crate::series_ledger_store::test_owner(&root);
+        let view = owner.try_read_view().unwrap();
+        let targets: BTreeSet<String> = std::iter::once(c.to_owned()).collect();
+        let subset = view.legacy_series_subset(&targets).unwrap();
+        assert_eq!(subset.get(c).unwrap().dates.len(), 1);
+        assert_eq!(subset.get(c).unwrap().store_ref, c);
+
+        // A single series beyond max_coordinate_bytes is refused.
+        let root_dir = self::root("b48-subset-cap");
+        let root = root_dir.as_str().to_owned();
+        let c = "candle-store/krx/D/005931.csv";
+        let dates: Vec<_> = (0..40)
+            .map(|i| b48_date(&format!("202601{:02}", (i % 28) + 1), 1, &"b".repeat(64), "canonical_rows"))
+            .collect();
+        b48_write_ledger(&root, vec![b48_series(c, dates)]);
+        let mut caps = crate::series_ledger_store::Caps::default();
+        caps.max_coordinate_bytes = 1024;
+        let owner = crate::series_ledger_store::StoreHandle::open_owner(
+            Path::new(&root),
+            &caps,
+            std::sync::Arc::new(|coordinate: &str| {
+                crate::data_integrity_ledger::series_identity_for_store_ref(coordinate)
+            }),
+        )
+        .unwrap();
+        let view = owner.try_read_view().unwrap();
+        let targets: BTreeSet<String> = std::iter::once(c.to_owned()).collect();
+        let error = view.legacy_series_subset(&targets).unwrap_err();
+        assert_eq!(error.kind, crate::series_ledger_store::ErrorKind::CapacityExceeded);
+    }
+
+    // ---- B#48 empty-first-PREPARE WAL cleanup regressions ----
+
+    fn b48_scan_stats() -> crate::data_integrity_ledger::SeriesScanStats {
+        use crate::data_integrity_ledger::{ReconcileLimits, SeriesScanStats};
+        SeriesScanStats {
+            files_discovered: 0,
+            series_scanned: 0,
+            bytes_read: 0,
+            entries_written: 0,
+            limits: ReconcileLimits {
+                max_series: 100_000,
+                max_bytes: 1 << 30,
+                max_entries: 1_000_000,
+                max_wall_seconds: 600,
+            },
+        }
+    }
+
+    fn b48_eligibility() -> crate::data_integrity_ledger::EligibilityEvidence {
+        use crate::data_integrity_ledger::EligibilityEvidence;
+        EligibilityEvidence {
+            listing_start_date: None,
+            listing_start_proof: String::new(),
+            listing_end_date: None,
+            listing_end_proof: String::new(),
+            eligibility_start_date: "20200101".into(),
+            eligibility_start_proof: String::new(),
+            eligibility_end_date: None,
+            eligibility_end_proof: String::new(),
+        }
+    }
+
+    fn b48_series(
+        c: &str,
+        dates: Vec<crate::data_integrity_ledger::SeriesDateEntry>,
+    ) -> crate::data_integrity_ledger::SeriesLedgerSeries {
+        let parts: Vec<&str> = c.split('/').collect();
+        let (asset, market, venue, timeframe) = match parts.as_slice() {
+            ["candle-store", "krx", tf, _] => ("equity_kr", "kr", "krx", *tf),
+            ["candle-store", "nxt", tf, _] => ("equity_kr", "kr", "nxt", *tf),
+            ["candle-store", "us", tf, _] => ("equity_us", "us", "regular", *tf),
+            _ => ("equity_kr", "kr", "krx", "D"),
+        };
+        crate::data_integrity_ledger::SeriesLedgerSeries {
+            asset: asset.into(),
+            market: market.into(),
+            venue: venue.into(),
+            symbol: parts
+                .last()
+                .unwrap_or(&"UNKNOWN.csv")
+                .trim_end_matches(".csv")
+                .to_owned(),
+            timeframe: timeframe.into(),
+            eligibility: b48_eligibility(),
+            store_ref: c.into(),
+            dates,
+        }
+    }
+
+    fn b48_date(
+        date: &str,
+        rows: usize,
+        hash: &str,
+        proof_kind: &str,
+    ) -> crate::data_integrity_ledger::SeriesDateEntry {
+        use crate::data_integrity_ledger::{SeriesDateEntry, SeriesDateState};
+        SeriesDateEntry {
+            provider_bad_rows: vec![],
+            trading_date: date.into(),
+            state: SeriesDateState::Retry,
+            expected: true,
+            attempt_count: 0,
+            next_retry_at: None,
+            last_error_class: Some("recovery_conflict".into()),
+            proof_id: "a".repeat(64),
+            request_hash: String::new(),
+            calendar_proof_id: String::new(),
+            observed_rows: rows,
+            observed_rows_hash: hash.into(),
+            proof_kind: proof_kind.into(),
+        }
+    }
+
+    fn b48_write_ledger(root: &str, series: Vec<crate::data_integrity_ledger::SeriesLedgerSeries>) {
+        let ledger = crate::data_integrity_ledger::SeriesDateLedger {
+            schema_version: 1,
+            reconciled_at: "2026-09-06T00:00:00Z".into(),
+            window_start: "20260901".into(),
+            window_end: "20261231".into(),
+            scan_complete: true,
+            stats: b48_scan_stats(),
+            series,
+        };
+        let path = Path::new(root).join("candle-ingestion/series-date-ledger.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+    }
+
+    fn b48_six_col_line(c: &Candle) -> String {
+        format!("{},{},{},{},{},{}\n", c.ts, c.open, c.high, c.low, c.close, c.volume)
+    }
+
+    fn b48_aggregate(root: &str, c: &str, line: &str) -> (String, usize, String) {
+        let mut aggregate =
+            crate::data_integrity_ledger::SixColumnCsvDates::for_store_ref(root, c).unwrap();
+        aggregate.push(line.trim_end_matches('\n')).unwrap();
+        let dates = aggregate.finish();
+        assert_eq!(dates.len(), 1);
+        let (date, (rows, hash)) = dates.into_iter().next().unwrap();
+        (date, rows, hash)
+    }
+
+    fn b48_write_csv(root: &str, c: &str, body: &str) {
+        let path = Path::new(root).join(c);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+    }
+
+    fn b48_inject_wal(root: &str, c: &str, bytes: &[u8]) {
+        let wal = wal_path(root, c);
+        fs::create_dir_all(wal.parent().unwrap()).unwrap();
+        fs::write(&wal, bytes).unwrap();
+        fs::write(wal.with_extension("coordinate"), c).unwrap();
+    }
+
+    fn b48_marker_reason(root: &str, c: &str) -> PathBuf {
+        let path = Path::new(root).join(c);
+        marker(&path)
+    }
+
+    fn b48_archive_dir(root: &str, c: &str, bytes: &[u8]) -> PathBuf {
+        Path::new(root)
+            .join("candle-ingestion/wal-quarantine/empty-first-prepare")
+            .join(format!("{}-{}", sha(c.as_bytes()), sha(bytes)))
+    }
+
+    fn b48_header(frame_len: u32) -> Vec<u8> {
+        let mut header = [0u8; HEADER];
+        header[..4].copy_from_slice(MAGIC);
+        header[4..8].copy_from_slice(&frame_len.to_be_bytes());
+        header.to_vec()
+    }
+
+    fn b48_torn_60() -> Vec<u8> {
+        let mut bytes = b48_header(60);
+        bytes.extend_from_slice(br#"{"kind":"PREPARE","#);
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        bytes
+    }
+
+    fn b48_strip_projection_receipt(owner: &std::sync::Arc<StoreHandle>, root: &str, c: &str) {
+        let view = owner.try_read_view().unwrap();
+        let entry = view.metadata_entry(c).unwrap().unwrap();
+        drop(view);
+        let caps = crate::series_ledger_store::Caps::default();
+        let path = Path::new(root)
+            .join(crate::series_ledger_store::paths::NAMESPACE)
+            .join(&entry.payload_ref);
+        let bytes = fs::read(&path).unwrap();
+        let (mut envelope, _) =
+            crate::series_ledger_store::format::decode_coordinate(&bytes, &caps).unwrap();
+        envelope.projection_receipt = None;
+        fs::write(
+            &path,
+            crate::series_ledger_store::format::encode(&envelope).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn b48_physical_v2_brand_new_torn_first_prepare_auto_archives_and_recovers() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let shapes: Vec<(&str, Vec<u8>)> = vec![
+            ("0B", vec![]),
+            ("2B", b"NC".to_vec()),
+            ("4B", MAGIC.to_vec()),
+            ("40B", b48_header(60)),
+            ("60B", b48_torn_60()),
+        ];
+        let mut targets = Vec::new();
+        for (index, (name, bytes)) in shapes.iter().enumerate() {
+            let path = Path::new(&root).join(format!("candle-store/krx/D/{:06}.csv", index + 1));
+            let c = coordinate(&root, &path).unwrap();
+            b48_inject_wal(&root, &c, bytes);
+            targets.push((name.to_string(), c, bytes.clone(), path));
+        }
+        crate::candle_wal::recover_startup(&root).unwrap();
+        for (name, c, bytes, path) in &targets {
+            assert!(!wal_path(&root, c).exists(), "{name} WAL remains");
+            let bundle = b48_archive_dir(&root, c, bytes);
+            assert_eq!(fs::read(bundle.join("original.wal")).unwrap(), *bytes, "{name}");
+            assert!(bundle.join("receipt.json").exists(), "{name} receipt");
+            assert!(!owner.projection_pending(c), "{name} pending");
+            let rows = proof_rows(&root, path, "ls", &[candle(DAY, 100.)]);
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, path, &rows).unwrap();
+            assert!(owner.try_read_view().unwrap().coordinate(c).unwrap().envelope.projection_receipt.is_some());
+        }
+    }
+
+    #[test]
+    fn b48_reconcile_six_col_csv_and_prior_b44_marker_auto_archives_and_unblocks() {
+        // Legacy: six-column reconcile image, prior #44 marker, W reset support.
+        let root_dir = root("b48-legacy-w");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = Path::new(&root).join("candle-store/krx/W/005930.csv");
+        let c = coordinate(&root, &path).unwrap();
+        let line = b48_six_col_line(&candle(DAY, 100.0));
+        b48_write_csv(&root, &c, &line);
+        let (date, rows, hash) = b48_aggregate(&root, &c, &line);
+        b48_write_ledger(
+            &root,
+            vec![b48_series(&c, vec![b48_date(&date, rows, &hash, "canonical_rows")])],
+        );
+        let wal_bytes = b48_header(60);
+        b48_inject_wal(&root, &c, &wal_bytes);
+        let marker_path = b48_marker_reason(&root, &c);
+        fs::write(
+            &marker_path,
+            serde_json::to_vec(&serde_json::json!({
+                "coordinate":c,"error_class":"recovery_conflict",
+                "severity":"critical","reason":"WAL has no valid frame"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let csv_before = fs::read(&path).unwrap();
+        let ledger_before =
+            fs::read(Path::new(&root).join("candle-ingestion/series-date-ledger.json")).unwrap();
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert!(!wal_path(&root, &c).exists());
+        assert!(!marker_path.exists());
+        assert_eq!(fs::read(&path).unwrap(), csv_before);
+        assert_eq!(
+            fs::read(Path::new(&root).join("candle-ingestion/series-date-ledger.json")).unwrap(),
+            ledger_before,
+            "ledger must not be promoted to Complete"
+        );
+        assert!(b48_archive_dir(&root, &c, &wal_bytes).join("original.recovery-conflict").exists());
+        let handle = StoreHandle::for_registered_root(Path::new(&root)).unwrap();
+        assert!(!handle.projection_pending(&c));
+        let permit = crate::series_ledger_store::runtime_write(&root).unwrap();
+        prepare_period_reset(&root, &c, &permit).unwrap();
+
+        // physical-v2: six-column reconcile image with no projection receipt.
+        let root_dir = self::root("b48-new-w");
+        let root = root_dir.as_str().to_owned();
+        let path = Path::new(&root).join("candle-store/krx/W/005930.csv");
+        let c = coordinate(&root, &path).unwrap();
+        let line = b48_six_col_line(&candle(DAY + 7 * 86400, 100.0));
+        b48_write_csv(&root, &c, &line);
+        let (date, rows, hash) = b48_aggregate(&root, &c, &line);
+        let ledger = crate::data_integrity_ledger::SeriesDateLedger {
+            schema_version: 1,
+            reconciled_at: "2026-09-06T00:00:00Z".into(),
+            window_start: "20260901".into(),
+            window_end: "20261231".into(),
+            scan_complete: true,
+            stats: b48_scan_stats(),
+            series: vec![b48_series(&c, vec![b48_date(&date, rows, &hash, "canonical_rows")])],
+        };
+        let owner = crate::series_ledger_store::test_owner(&root);
+        crate::series_ledger_store::test_materialize_physical(Path::new(&root), &ledger);
+        b48_strip_projection_receipt(&owner, &root, &c);
+        let wal_bytes = b48_header(60);
+        b48_inject_wal(&root, &c, &wal_bytes);
+        let csv_before = fs::read(&path).unwrap();
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert!(!wal_path(&root, &c).exists());
+        assert_eq!(fs::read(&path).unwrap(), csv_before);
+        assert!(owner
+            .try_read_view()
+            .unwrap()
+            .coordinate(&c)
+            .unwrap()
+            .envelope
+            .projection_receipt
+            .is_none());
+        let permit = crate::series_ledger_store::runtime_write(&root).unwrap();
+        prepare_period_reset(&root, &c, &permit).unwrap();
+    }
+
+    #[test]
+    fn b48_crash_between_marker_unlink_and_wal_unlink_is_idempotent() {
+        let root_dir = root("b48-crash-idempotent");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = Path::new(&root).join("candle-store/krx/D/000333.csv");
+        let c = coordinate(&root, &path).unwrap();
+        let bytes = MAGIC.to_vec();
+        b48_inject_wal(&root, &c, &bytes);
+        // Reproduce the state after C6 step 3: the content-addressed bundle
+        // exists, the #44 marker is already unlinked, the empty WAL remains.
+        let bundle = b48_archive_dir(&root, &c, &bytes);
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(bundle.join("original.wal"), &bytes).unwrap();
+        fs::write(bundle.join("original.coordinate"), &c).unwrap();
+        fs::write(bundle.join("original.recovery-conflict"), b"{}").unwrap();
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert!(!wal_path(&root, &c).exists());
+        assert_eq!(fs::read(bundle.join("original.wal")).unwrap(), bytes);
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert!(!wal_path(&root, &c).exists());
+        assert_eq!(fs::read(bundle.join("original.wal")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn b48_counterexample_legacy_10col_without_settled_after_isolate_refused() {
+        let root_dir = root("b48-legacy-10col");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let c = coordinate(&root, &path).unwrap();
+        let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+        let lock = crate::backfill_util::file_lock(&path);
+        let _csv = lock.try_lock().unwrap();
+        merge(
+            &permit,
+            &root,
+            &path,
+            vec![Row::legacy(candle(DAY, 100.0))],
+            "D",
+            MergeMode::Upsert,
+        )
+        .unwrap();
+        let wal = wal_path(&root, &c);
+        OpenOptions::new()
+            .write(true)
+            .open(&wal)
+            .unwrap()
+            .set_len(MAGIC.len() as u64)
+            .unwrap();
+        let error = recover_coordinate(&permit, &root, &path).unwrap_err();
+        assert!(format!("{error:#}").contains("WAL has no valid frame"));
+        let wal_before = fs::read(&wal).unwrap();
+        let csv_before = fs::read(&path).unwrap();
+        let marker_path = b48_marker_reason(&root, &c);
+        let marker_before = fs::read(&marker_path).unwrap();
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(&wal).unwrap(), wal_before);
+        assert_eq!(fs::read(&path).unwrap(), csv_before);
+        assert_eq!(fs::read(&marker_path).unwrap(), marker_before);
+        assert!(!b48_archive_dir(&root, &c, &wal_before).exists());
+    }
+
+    #[test]
+    fn b48_counterexample_zero_byte_csv_and_hash_mismatch_refused() {
+        enum Case {
+            EmptyCsv,
+            HashMismatch,
+            NewDateAfterMax,
+            MissingMiddleDate,
+            EmptyLine,
+            Unregistered,
+            TenColumn,
+        }
+        let cases = [
+            Case::EmptyCsv,
+            Case::HashMismatch,
+            Case::NewDateAfterMax,
+            Case::MissingMiddleDate,
+            Case::EmptyLine,
+            Case::Unregistered,
+            Case::TenColumn,
+        ];
+        for (index, case) in cases.into_iter().enumerate() {
+            let root_dir = root(&format!("b48-counter-{index}"));
+            let root = root_dir.as_str().to_owned();
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            let path = Path::new(&root).join("candle-store/krx/D/000444.csv");
+            let c = coordinate(&root, &path).unwrap();
+            let line = b48_six_col_line(&candle(DAY, 100.0));
+            let (date, rows, hash) = b48_aggregate(&root, &c, &line);
+            let series = match case {
+                Case::EmptyCsv => {
+                    b48_write_csv(&root, &c, "");
+                    vec![b48_series(&c, vec![b48_date(&date, rows, &hash, "canonical_rows")])]
+                }
+                Case::HashMismatch => {
+                    b48_write_csv(&root, &c, &line);
+                    vec![b48_series(&c, vec![b48_date(&date, rows, &"0".repeat(64), "canonical_rows")])]
+                }
+                Case::NewDateAfterMax => {
+                    let second = b48_six_col_line(&candle(DAY + 86400, 101.0));
+                    b48_write_csv(&root, &c, &format!("{line}{second}"));
+                    vec![b48_series(&c, vec![b48_date(&date, rows, &hash, "canonical_rows")])]
+                }
+                Case::MissingMiddleDate => {
+                    let middle = b48_six_col_line(&candle(DAY + 86400, 100.5));
+                    let later = b48_six_col_line(&candle(DAY + 2 * 86400, 101.0));
+                    b48_write_csv(&root, &c, &format!("{line}{middle}{later}"));
+                    let (_, later_rows, later_hash) = b48_aggregate(&root, &c, &later);
+                    vec![b48_series(
+                        &c,
+                        vec![
+                            b48_date(&date, rows, &hash, "canonical_rows"),
+                            b48_date(
+                                &chrono::DateTime::from_timestamp(DAY + 2 * 86400, 0)
+                                    .unwrap()
+                                    .format("%Y%m%d")
+                                    .to_string(),
+                                later_rows,
+                                &later_hash,
+                                "canonical_rows",
+                            ),
+                        ],
+                    )]
+                }
+                Case::EmptyLine => {
+                    b48_write_csv(&root, &c, &format!("{line}\n"));
+                    vec![b48_series(&c, vec![b48_date(&date, rows, &hash, "canonical_rows")])]
+                }
+                Case::Unregistered => {
+                    b48_write_csv(&root, &c, &line);
+                    vec![]
+                }
+                Case::TenColumn => {
+                    b48_write_csv(&root, &c, &Row::legacy(candle(DAY, 100.0)).encode());
+                    vec![b48_series(&c, vec![b48_date(&date, rows, &hash, "canonical_rows")])]
+                }
+            };
+            b48_write_ledger(&root, series);
+            let wal_bytes = MAGIC.to_vec();
+            b48_inject_wal(&root, &c, &wal_bytes);
+            let csv_before = fs::read(&path).unwrap();
+            crate::candle_wal::recover_startup(&root).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), csv_before, "case {index}");
+            assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), wal_bytes, "case {index}");
+            assert!(!b48_archive_dir(&root, &c, &wal_bytes).exists(), "case {index}");
+        }
+    }
+
+    #[test]
+    fn b48_negative_guards_c1_c2_c3_c4c_refused() {
+        // C1: non-MAGIC prefix and a complete frame with a damaged checksum.
+        let root_dir = root("b48-negative-c1");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = Path::new(&root).join("candle-store/krx/D/000555.csv");
+        let c = coordinate(&root, &path).unwrap();
+        b48_inject_wal(&root, &c, b"XXXX");
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), b"XXXX");
+        assert!(!b48_archive_dir(&root, &c, b"XXXX").exists());
+        fs::remove_file(wal_path(&root, &c).with_extension("coordinate")).unwrap();
+        fs::remove_file(wal_path(&root, &c)).unwrap();
+        let malformed = {
+            let payload = b"{\"kind\":\"PREPARE\",\"tx_id\":\"t\",\"coordinate\":\"candle-store/krx/D/000555.csv\",\"new_sha\":\"x\"}";
+            let frame_len = payload.len() as u32;
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend_from_slice(&frame_len.to_be_bytes());
+            bytes.extend_from_slice(&[0u8; 32]);
+            bytes.extend_from_slice(payload);
+            bytes
+        };
+        b48_inject_wal(&root, &c, &malformed);
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), malformed);
+        assert!(!b48_archive_dir(&root, &c, &malformed).exists());
+
+        // C2: Legacy marker with a non-#44 reason is not accepted.
+        let root_dir = self::root("b48-negative-c2");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = Path::new(&root).join("candle-store/krx/D/000556.csv");
+        let c = coordinate(&root, &path).unwrap();
+        b48_inject_wal(&root, &c, MAGIC);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            b48_marker_reason(&root, &c),
+            serde_json::to_vec(&serde_json::json!({
+                "coordinate":c,"error_class":"other","reason":"not #44"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+
+        // C3: a matching settled receipt blocks cleanup.
+        let root_dir = self::root("b48-negative-c3");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = Path::new(&root).join("candle-store/krx/D/000557.csv");
+        let c = coordinate(&root, &path).unwrap();
+        b48_inject_wal(&root, &c, MAGIC);
+        fs::write(
+            directory(&root).join("tx-negative.settled.json"),
+            serde_json::to_vec(&serde_json::json!({"coordinate":c})).unwrap(),
+        )
+        .unwrap();
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+
+        // C4-c: LegacyV0 US CSV is conservatively refused.
+        let root_dir = self::root("b48-negative-c4c");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = Path::new(&root).join("candle-store/us/D/ABCD.csv");
+        let c = coordinate(&root, &path).unwrap();
+        let line = b48_six_col_line(&candle(DAY, 100.0));
+        b48_write_csv(&root, &c, &line);
+        let (date, rows, hash) = b48_aggregate(&root, &c, &line);
+        b48_write_ledger(
+            &root,
+            vec![b48_series(&c, vec![b48_date(&date, rows, &hash, "canonical_rows")])],
+        );
+        b48_inject_wal(&root, &c, MAGIC);
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert!(!b48_archive_dir(&root, &c, MAGIC).exists());
+    }
+
+    #[test]
+    fn b48_refused_and_errors_never_escalate_to_global_startup_block() {
+        // Legacy: settled-scan cap exceeded only isolates this coordinate.
+        let root_dir = root("b48-global-legacy");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = Path::new(&root).join("candle-store/krx/D/000666.csv");
+        let c = coordinate(&root, &path).unwrap();
+        b48_inject_wal(&root, &c, MAGIC);
+        fs::create_dir_all(directory(&root)).unwrap();
+        for name in ["a.settled.json", "b.settled.json"] {
+            fs::write(
+                directory(&root).join(name),
+                serde_json::to_vec(&serde_json::json!({"coordinate":"other"})).unwrap(),
+            )
+            .unwrap();
+        }
+        let limit_guard = super::empty_wal_cleanup::test_limits::set_settled_max_files(1);
+        crate::candle_wal::recover_startup(&root).unwrap();
+        drop(limit_guard);
+        let handle = StoreHandle::for_registered_root(Path::new(&root)).unwrap();
+        assert!(handle.check_startup_write().is_ok());
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        let healthy = Path::new(&root).join("candle-store/krx/D/000667.csv");
+        b48_write_csv(&root, coordinate(&root, &healthy).unwrap().as_str(), "");
+        assert!(readable(&healthy));
+
+        // physical-v2: a corrupt settled receipt is a coordinate refusal only.
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = Path::new(&root).join("candle-store/krx/D/000668.csv");
+        let c = coordinate(&root, &path).unwrap();
+        b48_inject_wal(&root, &c, MAGIC);
+        fs::create_dir_all(directory(&root)).unwrap();
+        fs::write(directory(&root).join("broken.settled.json"), b"{not json").unwrap();
+        crate::candle_wal::recover_startup(&root).unwrap();
+        assert!(owner.check_startup_write().is_ok());
+        assert_eq!(fs::read(wal_path(&root, &c)).unwrap(), MAGIC);
+        assert!(owner.projection_pending(&c));
+        let healthy = Path::new(&root).join("candle-store/krx/D/000669.csv");
+        let healthy_c = coordinate(&root, &healthy).unwrap();
+        assert!(!owner.projection_pending(&healthy_c));
+    }
 }
 
 /// Distinguish IO/admission failures from actual framing/CSV/proof conflicts.
@@ -3261,6 +4089,7 @@ fn recover_new_wal(
         if let Some(p) = enumeration {
             p.finish(true);
         }
+        let mut items: Vec<(PathBuf, String)> = Vec::new();
         for entry in entries {
             let path = entry?.path();
             if path.extension().and_then(|x| x.to_str()) != Some("wal")
@@ -3288,6 +4117,43 @@ fn recover_new_wal(
                     .set_projection_pending(&c, Some("period_reset_incomplete"));
                 crate::boot_recovery_metrics::reason("period_reset_incomplete");
                 crate::boot_recovery_metrics::coordinate(false);
+                continue;
+            }
+            items.push((path, c));
+        }
+        // #48 startup-only batch cleanup. Refusals fall through to ordinary
+        // coordinate recovery, which keeps the existing #44 isolation semantics.
+        let mut cleaned = BTreeSet::new();
+        if context == RecoveryContext::Startup && !items.is_empty() {
+            let cleanup_items: Vec<(String, PathBuf)> = items
+                .iter()
+                .map(|(path, c)| (c.clone(), path.clone()))
+                .collect();
+            let outcomes = empty_wal_cleanup::startup_cleanup(
+                root,
+                StoreSelection::New,
+                permit.view(),
+                permit.handle(),
+                &|c| permit.check_coordinate(Path::new(root), c).map(|_| ()).map_err(Into::into),
+                &cleanup_items,
+            );
+            for (c, outcome) in outcomes {
+                match outcome {
+                    empty_wal_cleanup::CleanupOutcome::Cleaned => {
+                        cleaned.insert(c);
+                    }
+                    empty_wal_cleanup::CleanupOutcome::Refused { reason } => {
+                        tracing::warn!(coordinate=%c, reason=%reason, "empty WAL cleanup refused; keeping #44 fallback");
+                    }
+                    empty_wal_cleanup::CleanupOutcome::NotCandidate => {}
+                }
+            }
+        }
+        for (path, c) in items {
+            crate::boot_recovery_metrics::current_coordinate(&c);
+            if cleaned.contains(&c) {
+                crate::boot_recovery_metrics::coordinate(true);
+                permit.view().release_cached_metadata_pages()?;
                 continue;
             }
             // All access recovery shares the caller's CSV lock. A busy coordinate
@@ -3775,6 +4641,61 @@ pub(crate) use identity_cleanup::identity_cleanup_replace;
 
 pub(crate) fn prepare_period_reset(root: &str, coordinate: &str, permit: &RuntimeWritePermit) -> Result<()> {
     let path = canonical(root, coordinate)?;
+    // #48: `W`/`M`/`Y` are the only period_reset-supported timeframes; the
+    // single-coordinate cleanup uses the same finite settled-scan limits.
+    let periodic = crate::data_integrity_ledger::series_identity_for_store_ref(coordinate)
+        .is_some_and(|identity| matches!(identity.timeframe.as_str(), "W" | "M" | "Y"));
+    if periodic {
+        let outcome = match permit {
+            RuntimeWritePermit::Legacy(p) => {
+                // Cleanup is an optional pre-screen. Owner/view failure must not
+                // replace the existing recover_coordinate contract below.
+                match StoreHandle::for_registered_root(Path::new(root)) {
+                    Ok(handle) => match handle.try_read_view() {
+                        Ok(view) => empty_wal_cleanup::cleanup_coordinate(
+                            root,
+                            view.selection(),
+                            &view,
+                            &handle,
+                            &|c| {
+                                p.check_coordinate(Path::new(root), c)
+                                    .map(|_| ())
+                                    .map_err(Into::into)
+                            },
+                            coordinate,
+                        ),
+                        Err(error) => empty_wal_cleanup::CleanupOutcome::Refused {
+                            reason: format!("cleanup_view: {error}"),
+                        },
+                    },
+                    Err(error) => empty_wal_cleanup::CleanupOutcome::Refused {
+                        reason: format!("cleanup_owner: {error}"),
+                    },
+                }
+            }
+            RuntimeWritePermit::New(p) => empty_wal_cleanup::cleanup_coordinate(
+                root,
+                StoreSelection::New,
+                p.view(),
+                p.handle(),
+                &|c| {
+                    p.check_coordinate(Path::new(root), c)
+                        .map(|_| ())
+                        .map_err(Into::into)
+                },
+                coordinate,
+            ),
+        };
+        match outcome {
+            empty_wal_cleanup::CleanupOutcome::Cleaned => {
+                tracing::warn!(coordinate, "empty first-PREPARE WAL cleaned before period reset");
+            }
+            empty_wal_cleanup::CleanupOutcome::Refused { reason } => {
+                tracing::warn!(coordinate, reason=%reason, "empty WAL cleanup refused; keeping #44 fallback");
+            }
+            empty_wal_cleanup::CleanupOutcome::NotCandidate => {}
+        }
+    }
     match permit {
         RuntimeWritePermit::Legacy(p) => recover_coordinate(p, root, &path),
         RuntimeWritePermit::New(p) => ensure_new_wal_ready(p, root, coordinate),
