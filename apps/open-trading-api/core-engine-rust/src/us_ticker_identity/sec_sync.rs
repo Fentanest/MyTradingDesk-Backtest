@@ -32,9 +32,12 @@ const MAX_BACKOFF_SECS: f64 = 86_400.0;
 /// WTS refuses to cache a partial ticker map below this complete row count
 /// (`us_sec.py:45, 886-894, 916-920, 1316-1328`).
 const MIN_EXCHANGE_ROWS: usize = 5_000;
+const DIAGNOSTICS_NAME: &str = "sec-sync-diagnostics.json";
+const MAX_QUARANTINE_SAMPLES: usize = 20;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum SecSyncOutcome {
+    #[default]
     DisabledNoUserAgent,
     FreshSnapshot,
     Updated,
@@ -50,10 +53,78 @@ impl SecSyncOutcome {
     }
 }
 
-#[derive(Debug)]
+/// Per-row quarantine summary for one SEC listing. Invalid rows are isolated
+/// instead of aborting the whole snapshot, but they are counted and sampled so
+/// the drop is never silent.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SecListingQuarantine {
+    pub total_rows: usize,
+    pub valid_rows: usize,
+    pub quarantined_rows: usize,
+    pub reasons: BTreeMap<String, usize>,
+    pub samples: Vec<SecQuarantinedRowSample>,
+}
+
+impl SecListingQuarantine {
+    fn new(total_rows: usize) -> Self {
+        Self {
+            total_rows,
+            ..Self::default()
+        }
+    }
+
+    fn accept(&mut self) {
+        self.valid_rows += 1;
+    }
+
+    fn quarantine(
+        &mut self,
+        row_index: usize,
+        reason: &'static str,
+        cik: Option<String>,
+        series_id: Option<String>,
+        class_id: Option<String>,
+        symbol: Option<String>,
+    ) {
+        *self.reasons.entry(reason.to_owned()).or_insert(0) += 1;
+        self.quarantined_rows += 1;
+        if self.samples.len() < MAX_QUARANTINE_SAMPLES {
+            self.samples.push(SecQuarantinedRowSample {
+                row_index,
+                reason: reason.to_owned(),
+                cik,
+                series_id,
+                class_id,
+                symbol,
+            });
+        }
+    }
+}
+
+/// Bounded representative sample of a quarantined row (no secrets: only the
+/// public SEC listing columns).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SecQuarantinedRowSample {
+    pub row_index: usize,
+    pub reason: String,
+    pub cik: Option<String>,
+    pub series_id: Option<String>,
+    pub class_id: Option<String>,
+    pub symbol: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SecSnapshotValidation {
+    pub exchange: SecListingQuarantine,
+    pub funds: SecListingQuarantine,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct SecSyncRunReport {
     pub outcome: SecSyncOutcome,
     pub reconcile: Option<SecReconcileSummary>,
+    pub exchange_quarantine: SecListingQuarantine,
+    pub funds_quarantine: SecListingQuarantine,
 }
 
 #[derive(Debug)]
@@ -89,9 +160,11 @@ impl SecTickerSnapshot {
         Ok(snapshot)
     }
 
-    fn validate(&self) -> Result<()> {
-        validate_exchange_listing(&self.exchange)?;
-        validate_funds_listing(&self.funds)
+    fn validate(&self) -> Result<SecSnapshotValidation> {
+        Ok(SecSnapshotValidation {
+            exchange: validate_exchange_listing(&self.exchange)?,
+            funds: validate_funds_listing(&self.funds)?,
+        })
     }
 }
 
@@ -125,29 +198,6 @@ fn column(fields: &[Value], name: &str) -> usize {
         .expect("required SEC listing field")
 }
 
-fn numeric(value: &Value) -> bool {
-    match value {
-        // WTS drops a falsy 0 (`row[c] or ""`) and `"-1".isdigit()` is false.
-        Value::Number(number) => {
-            number.as_i64().is_some_and(|value| value > 0)
-                || number.as_u64().is_some_and(|value| value > 0)
-        }
-        Value::String(text) => {
-            let text = text.trim();
-            !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
-        }
-        _ => false,
-    }
-}
-
-fn nonblank(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::String(text) => !text.trim().is_empty(),
-        _ => true,
-    }
-}
-
 /// Python `str.strip()` also removes the ASCII information separators
 /// `\x1c`-`\x1f`, which Rust's Unicode `str::trim` keeps. WTS uses
 /// `str(row[t] or "").strip().upper()` (`us_sec.py:1233`), so match its set.
@@ -168,27 +218,93 @@ fn ticker_text(value: &Value) -> Option<String> {
 /// WTS completeness rule: rows with a positive numeric cik and non-blank
 /// string ticker are collected into a map keyed by the uppercased ticker, and
 /// a refresh below 5,000 distinct keys is rejected as partial (`us_sec.py:886-894,
-/// 1216-1247, 1316-1328`).
-fn validate_exchange_listing(payload: &Value) -> Result<()> {
+/// 1216-1247, 1316-1328`). Invalid individual rows are quarantined and counted
+/// rather than silently dropped.
+fn validate_exchange_listing(payload: &Value) -> Result<SecListingQuarantine> {
     let (fields, rows) = listing(payload, &["cik", "ticker", "exchange"])?;
     let (cik, ticker) = (column(fields, "cik"), column(fields, "ticker"));
-    let tickers: HashSet<String> = rows
-        .iter()
-        .filter_map(|row| row.as_array())
-        .filter(|row| numeric(&row[cik]))
-        .filter_map(|row| ticker_text(&row[ticker]))
-        .collect();
+    let mut quarantine = SecListingQuarantine::new(rows.len());
+    let mut tickers: HashSet<String> = HashSet::new();
+    for (row_index, row) in rows.iter().enumerate() {
+        let Some(row) = row.as_array() else {
+            continue;
+        };
+        if numeric_cik(&row[cik]).is_none() {
+            quarantine.quarantine(
+                row_index,
+                "invalid_cik",
+                sample_text(&row[cik]),
+                None,
+                None,
+                sample_text(&row[ticker]),
+            );
+            continue;
+        }
+        match &row[ticker] {
+            Value::Null => {
+                quarantine.quarantine(
+                    row_index,
+                    "blank_ticker",
+                    sample_text(&row[cik]),
+                    None,
+                    None,
+                    None,
+                );
+                continue;
+            }
+            Value::String(text) if text.trim_matches(python_whitespace).is_empty() => {
+                quarantine.quarantine(
+                    row_index,
+                    "blank_ticker",
+                    sample_text(&row[cik]),
+                    None,
+                    None,
+                    sample_text(&row[ticker]),
+                );
+                continue;
+            }
+            Value::String(_) => {}
+            _ => {
+                quarantine.quarantine(
+                    row_index,
+                    "invalid_ticker_type",
+                    sample_text(&row[cik]),
+                    None,
+                    None,
+                    sample_text(&row[ticker]),
+                );
+                continue;
+            }
+        }
+        let Some(symbol) = ticker_text(&row[ticker])
+            .and_then(|text| crate::us_candle_store::normalize_symbol(&text))
+        else {
+            quarantine.quarantine(
+                row_index,
+                "invalid_ticker_format",
+                sample_text(&row[cik]),
+                None,
+                None,
+                sample_text(&row[ticker]),
+            );
+            continue;
+        };
+        quarantine.accept();
+        tickers.insert(symbol);
+    }
     ensure!(
         tickers.len() >= MIN_EXCHANGE_ROWS,
         "SEC exchange listing is incomplete: {} valid tickers (< {MIN_EXCHANGE_ROWS})",
         tickers.len()
     );
-    Ok(())
+    Ok(quarantine)
 }
 
 /// The fund listing has no WTS completeness rule, so only row validity is
 /// enforced (cik numeric, seriesId/classId S/C + 9 digits, non-blank symbol).
-fn validate_funds_listing(payload: &Value) -> Result<()> {
+/// Invalid rows are quarantined per row; a file with zero valid rows is still
+/// rejected as corrupt.
+fn validate_funds_listing(payload: &Value) -> Result<SecListingQuarantine> {
     let (fields, rows) = listing(payload, &["cik", "seriesId", "classId", "symbol"])?;
     let (cik, series, class, symbol) = (
         column(fields, "cik"),
@@ -196,16 +312,77 @@ fn validate_funds_listing(payload: &Value) -> Result<()> {
         column(fields, "classId"),
         column(fields, "symbol"),
     );
+    let mut quarantine = SecListingQuarantine::new(rows.len());
+    for (row_index, row) in rows.iter().enumerate() {
+        let Some(row) = row.as_array() else {
+            continue;
+        };
+        match classify_fund_row(row, cik, series, class, symbol) {
+            Ok(_) => quarantine.accept(),
+            Err(reason) => quarantine.quarantine(
+                row_index,
+                reason,
+                sample_text(&row[cik]),
+                sample_text(&row[series]),
+                sample_text(&row[class]),
+                sample_text(&row[symbol]),
+            ),
+        }
+    }
     ensure!(
-        rows.iter().all(|row| row.as_array().is_some_and(|row| {
-            numeric(&row[cik])
-                && coded(&row[series], 'S')
-                && coded(&row[class], 'C')
-                && nonblank(&row[symbol])
-        })),
-        "invalid SEC fund listing row"
+        quarantine.valid_rows > 0,
+        "SEC fund listing has no valid rows"
     );
-    Ok(())
+    Ok(quarantine)
+}
+
+/// Single-row fund classifier shared by snapshot validation and
+/// `sec_observations`, so the validation and observation rules cannot drift.
+fn classify_fund_row(
+    row: &[Value],
+    cik_col: usize,
+    series_col: usize,
+    class_col: usize,
+    symbol_col: usize,
+) -> std::result::Result<(String, String, String, String), &'static str> {
+    let Some(cik) = numeric_cik(&row[cik_col]) else {
+        return Err("invalid_cik");
+    };
+    if !coded(&row[series_col], 'S') {
+        return Err("invalid_series_id");
+    }
+    if !coded(&row[class_col], 'C') {
+        return Err("invalid_class_id");
+    }
+    match &row[symbol_col] {
+        Value::Null => return Err("blank_symbol"),
+        Value::String(text) if text.trim_matches(python_whitespace).is_empty() => {
+            return Err("blank_symbol")
+        }
+        Value::String(_) => {}
+        _ => return Err("invalid_symbol_type"),
+    }
+    let Some(symbol) = ticker_text(&row[symbol_col])
+        .and_then(|text| crate::us_candle_store::normalize_symbol(&text))
+    else {
+        return Err("invalid_symbol_format");
+    };
+    Ok((
+        cik,
+        row[series_col].as_str().unwrap_or_default().to_owned(),
+        row[class_col].as_str().unwrap_or_default().to_owned(),
+        symbol,
+    ))
+}
+
+/// Original column value for a diagnostic sample: strings verbatim, other
+/// scalars as their JSON text, null as `None`.
+fn sample_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
+    }
 }
 
 fn coded(value: &Value, prefix: char) -> bool {
@@ -250,29 +427,17 @@ pub(crate) fn sec_observations(
     );
     let mut funds: BTreeMap<(String, String), BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
     for row in rows.iter().filter_map(Value::as_array) {
-        let Some(cik) = numeric_cik(&row[cik_column]) else {
-            continue;
-        };
-        let Some(symbol) = ticker_text(&row[symbol_column])
-            .and_then(|text| crate::us_candle_store::normalize_symbol(&text))
+        let Ok((cik, series, class, symbol)) =
+            classify_fund_row(row, cik_column, series_column, class_column, symbol_column)
         else {
             continue;
         };
-        let (Some(series), Some(class)) = (
-            row[series_column].as_str(),
-            row[class_column].as_str(),
-        ) else {
-            continue;
-        };
-        if !coded(&row[series_column], 'S') || !coded(&row[class_column], 'C') {
-            continue;
-        }
         funds
             .entry((cik, symbol))
             .or_default()
-            .entry(series.to_owned())
+            .entry(series)
             .or_default()
-            .insert(class.to_owned());
+            .insert(class);
     }
     let fund_keys: BTreeSet<(String, String)> = funds.keys().cloned().collect();
     let mut observations = Vec::new();
@@ -398,10 +563,7 @@ pub(crate) async fn sync_and_reconcile_from(
     files: &Url,
 ) -> Result<SecSyncRunReport> {
     if configured_user_agent()?.is_none() {
-        return Ok(SecSyncRunReport {
-            outcome: SecSyncOutcome::DisabledNoUserAgent,
-            reconcile: None,
-        });
+        return Ok(SecSyncRunReport::default());
     }
     let root = data_root
         .to_str()
@@ -414,6 +576,7 @@ pub(crate) async fn sync_and_reconcile_from(
             (outcome, SecTickerSnapshot::load(&directory)?)
         }
     };
+    let validation = snapshot.validate()?;
     let reconcile = match coords::detect_layout(root)? {
         // Never initialize `by-id` over unmigrated legacy CSVs; keep the
         // validated snapshot for the explicit migration command.
@@ -433,7 +596,29 @@ pub(crate) async fn sync_and_reconcile_from(
             Some(reconcile_sec_off_thread(root.to_owned(), snapshot).await?)
         }
     };
-    Ok(SecSyncRunReport { outcome, reconcile })
+    // The sibling diagnostics file records quarantined rows; the snapshot's own
+    // JSON key set stays exactly the two SEC files.
+    let diagnostics_path = directory.join(DIAGNOSTICS_NAME);
+    if outcome == SecSyncOutcome::Updated || !diagnostics_path.exists() {
+        let diagnostics = json!({
+            "schema_version": 1,
+            "recorded_at_utc": Utc::now().to_rfc3339(),
+            "outcome": outcome.diagnostic(),
+            "exchange_quarantine": &validation.exchange,
+            "funds_quarantine": &validation.funds,
+        });
+        storage::publish(
+            &diagnostics_path,
+            &serde_json::to_vec(&diagnostics)?,
+            None,
+        )?;
+    }
+    Ok(SecSyncRunReport {
+        outcome,
+        reconcile,
+        exchange_quarantine: validation.exchange,
+        funds_quarantine: validation.funds,
+    })
 }
 
 async fn reconcile_sec_off_thread(
@@ -480,12 +665,31 @@ pub(crate) fn spawn_sec_sync(state: std::sync::Arc<crate::state::EngineState>) {
                             demoted_dates = summary.demoted_dates,
                             revision = summary.revision,
                             changed = summary.changed,
+                            funds_valid = report.funds_quarantine.valid_rows,
+                            funds_quarantined = report.funds_quarantine.quarantined_rows,
+                            exchange_quarantined = report.exchange_quarantine.quarantined_rows,
                             "US identity SEC reconcile"
                         ),
                         None => tracing::info!(
                             outcome = report.outcome.diagnostic(),
+                            funds_valid = report.funds_quarantine.valid_rows,
+                            funds_quarantined = report.funds_quarantine.quarantined_rows,
+                            exchange_quarantined = report.exchange_quarantine.quarantined_rows,
                             "US identity SEC sync without identity-map reconcile"
                         ),
+                    }
+                    // Never log the user agent or request headers: only public
+                    // SEC listing columns and counts.
+                    if report.funds_quarantine.quarantined_rows > 0
+                        || report.exchange_quarantine.quarantined_rows > 0
+                    {
+                        tracing::warn!(
+                            funds_quarantined = report.funds_quarantine.quarantined_rows,
+                            funds_reasons = ?report.funds_quarantine.reasons,
+                            exchange_quarantined = report.exchange_quarantine.quarantined_rows,
+                            exchange_reasons = ?report.exchange_quarantine.reasons,
+                            "US identity SEC listings quarantined invalid rows"
+                        );
                     }
                     SEC_SYNC_INTERVAL_SECS
                 }
