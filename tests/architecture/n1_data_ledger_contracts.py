@@ -66,6 +66,7 @@ M2_RAW_ACCESS_OWNERS = {
     "apps/open-trading-api/core-engine-rust/src/series_ledger_store/inc_wal_tests.rs": "INC-WAL-1 synthetic receipt/redo actual caller regressions",
     "apps/open-trading-api/core-engine-rust/src/series_ledger_store/boot_fast_tests.rs": "BT-BOOT-FAST: synthetic proof/redo/performance fixtures only",
     "apps/open-trading-api/core-engine-rust/src/series_ledger_store/boot_fast_startup_tests.rs": "BT-BOOT-FAST: synthetic startup/runtime separation fixtures only",
+    "apps/open-trading-api/core-engine-rust/src/fresh_install_startup_tests.rs": "L9 fresh-install boot fixture: empty v2 ledger + bad-row + by-id startup sequence only",
     "apps/open-trading-api/core-engine-rust/src/state.rs": "owner precedes startup recovery",
     "apps/open-trading-api/core-engine-rust/src/us_candle_update/c0_tests.rs": "C0 denominator fixture",
     "apps/open-trading-api/core-engine-rust/src/us_candle_store.rs": "admitted US writer",
@@ -110,7 +111,7 @@ def _m2_repo_sources():
 
 def test_m2_repo_wide_raw_access_has_exact_owners():
     # Exact synthetic owners include INC-WAL-1 and MK-2; no directory exemption.
-    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 32
+    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 33
 
 
 def test_m2_repo_scanner_rejects_zero_and_new_unowned_consumer():

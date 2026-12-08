@@ -1058,3 +1058,101 @@ def test_compose_candle_project_names_and_startup_graph_are_isolated():
             visit(dependency, stack + [name])
     for name in services:
         visit(name, [])
+
+
+def _bind_mount(volume: object):
+    """Parse one compose bind string into (source, container_target, mode)."""
+    text = str(volume)
+    mode = "rw"
+    if text.endswith(":ro"):
+        text = text[:-3]
+        mode = "ro"
+    elif text.endswith(":rw"):
+        text = text[:-3]
+    # The source may itself contain ':' inside ${VAR:-default}; the separator is
+    # the last ':' immediately followed by the absolute container target.
+    split = text.rfind(":/")
+    if split < 0:
+        return None
+    source, target = text[:split], text[split + 1:]
+    if not target.startswith("/"):
+        return None
+    if not (source.startswith(".") or source.startswith("/") or source.startswith("$")):
+        return None
+    return source, target, mode
+
+
+def _source_default(source: str) -> str:
+    match = re.fullmatch(r"\$\{[^}:]+:-(.*)\}", source)
+    return match.group(1) if match else source
+
+
+def _default_under(child: str, parent: str) -> bool:
+    parent = parent.rstrip("/")
+    return child == parent or child.startswith(parent + "/")
+
+
+def _source_inside(child: str, parent: str) -> bool:
+    return (
+        child == parent
+        or child.startswith(parent.rstrip("/") + "/")
+        or _default_under(_source_default(child), _source_default(parent))
+    )
+
+
+def _depends_chain(services: dict, name: str) -> set[str]:
+    seen: set[str] = set()
+    pending = [name]
+    while pending:
+        current = pending.pop()
+        deps = services[current].get("depends_on") or {}
+        names = deps if isinstance(deps, dict) else {dep: None for dep in deps}
+        for dependency in names:
+            if dependency not in seen:
+                seen.add(dependency)
+                pending.append(dependency)
+    return seen
+
+
+def test_nested_ro_sibling_mounts_wait_for_rw_parent_provisioner():
+    services = _load_compose()["services"]
+    lean_deps = services["lean-backtester"]["depends_on"]
+    assert lean_deps["core-engine"]["condition"] == "service_started"
+
+    for name, service in services.items():
+        mounts = [parsed for parsed in map(_bind_mount, service.get("volumes") or []) if parsed]
+        ancestors = _depends_chain(services, name)
+        for parent_source, parent_target, parent_mode in mounts:
+            if parent_mode != "ro":
+                continue
+            prefix = parent_target.rstrip("/") + "/"
+            external_nested = [
+                (nested_target, nested_source)
+                for nested_source, nested_target, _mode in mounts
+                if nested_target.startswith(prefix)
+                and not _source_inside(nested_source, parent_source)
+            ]
+            if not external_nested:
+                continue
+            providers = []
+            for candidate, other in services.items():
+                if candidate == name:
+                    continue
+                candidate_mounts = [
+                    parsed for parsed in map(_bind_mount, other.get("volumes") or []) if parsed
+                ]
+                parent_rw = any(
+                    source == parent_source and target == parent_target and mode == "rw"
+                    for source, target, mode in candidate_mounts
+                )
+                nested_rw = all(
+                    any(target == nested_target and mode == "rw" for _src, target, mode in candidate_mounts)
+                    for nested_target, _nested_source in external_nested
+                )
+                if parent_rw and nested_rw:
+                    providers.append(candidate)
+            assert providers, f"{name}: no service provisions the RW parent {parent_target}"
+            assert set(providers) & ancestors, (
+                f"{name}: nested :ro sibling mounts require a RW parent provisioner "
+                f"({providers}) to start first, but depends_on has {sorted(ancestors)}"
+            )

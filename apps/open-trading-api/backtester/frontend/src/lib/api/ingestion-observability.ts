@@ -107,6 +107,16 @@ export function decodeIngestionObservability(payload: unknown, nested = false): 
   return view;
 }
 export type ObservationFreshness = { receivedAtMs: number | null; readFailed: boolean };
+/** Gate for owner-detail requests. While the summary is still loading, or when
+ * it already reports no checkpoint, the detail endpoints must not be called:
+ * they are fail-closed 503 by design and would only paint console errors for a
+ * legitimately empty store. Any other state asks and surfaces real failures. */
+export function ownerDetailGate(observations: ObservationView | null, freshness: ObservationFreshness, owner: ObservationOwner): "loading" | "absent" | "ready" {
+  if (observations === null) return freshness.readFailed ? "ready" : "loading";
+  if (freshness.readFailed) return "ready";
+  const block = observations[owner];
+  return block?.status === "ok" && block.value.availability === "absent" ? "absent" : "ready";
+}
 export function observationPresentation(block: DecodedBlock, freshness?: ObservationFreshness, nowMs = performance.now()) {
   if (block.status !== "ok") return { complete: false, label: coordinateStateLabel(block.status), processing: block.legacyProcessing === undefined ? "—" : `${block.legacyProcessing.toFixed(1)}%`, coverage: "—", target: "—" };
   const v = block.value;
