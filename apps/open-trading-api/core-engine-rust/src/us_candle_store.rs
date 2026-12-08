@@ -1316,8 +1316,37 @@ fn premature_daily_bar_dates(root: &str, sym: &UsSymbol) -> Vec<NaiveDate> {
     let today = Utc::now()
         .with_timezone(&chrono_tz::America::New_York)
         .date_naive();
-    let Some((path, _)) = read_store_target(root, "D", &sym.symbol, NaiveDate::MIN, today) else {
-        return Vec::new();
+    let path = match crate::us_ticker_identity::coords::detect_layout(root) {
+        Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }) => {
+            if let Some(key) = sym.security_key.as_deref() {
+                // 이미 해석된 생애 키가 있으면 심볼 역해석을 다시 타지 않는다.
+                let Ok(key) = key.parse::<crate::us_ticker_identity::UsSecurityKey>()
+                else {
+                    return Vec::new();
+                };
+                let Ok(path) =
+                    crate::us_ticker_identity::coords::by_id_csv_path(root, "D", &key)
+                else {
+                    return Vec::new();
+                };
+                path
+            } else {
+                // 키가 없는 호출은 **현재 활성 생애의 오늘 하루**로 해석한다.
+                // `NaiveDate::MIN` 전 기간 조회는 과거 재사용 생애와 겹쳐
+                // `same_symbol_exchange_ambiguous` 로 조용히 0건이 될 수 있다.
+                let Some((path, _)) =
+                    read_store_target(root, "D", &sym.symbol, today, today)
+                else {
+                    return Vec::new();
+                };
+                path
+            }
+        }
+        Ok(
+            crate::us_ticker_identity::coords::UsStoreLayout::LegacyV0
+            | crate::us_ticker_identity::coords::UsStoreLayout::Empty,
+        ) => csv_path(root, "D", &sym.symbol),
+        Err(_) => return Vec::new(),
     };
     if !crate::candle_wal::readable(&path) {
         return Vec::new();
@@ -1331,8 +1360,11 @@ fn premature_daily_bar_dates(root: &str, sym: &UsSymbol) -> Vec<NaiveDate> {
         if row.source != "ls" || row.proof_id.is_empty() {
             continue;
         }
-        let Some(bar_date) = chrono::DateTime::from_timestamp(row.candle.ts, 0)
-            .map(|dt| dt.date_naive())
+        let Some(bar_date) = chrono::DateTime::from_timestamp(
+            crate::candle_store::normalize_daily_ts(row.candle.ts),
+            0,
+        )
+        .map(|dt| dt.date_naive())
         else {
             continue;
         };
@@ -9420,8 +9452,8 @@ mod tests {
         // 추수감사절(2026-11-26) 09:30 ET 에 11-25 봉이 부분 거래량으로 1회 저장돼도,
         // 다음 영업일(11-27) 30일 재조회 창은 정산된 11-25 행을 포함해 Upsert 로 덮는다.
         assert!(
-            us_session::shift_yyyymmdd("20261127", -UPDATE_HOT_DAILY_BACK_DAYS)
-                <= "20261125".to_string()
+            us_session::shift_yyyymmdd("20261127", -UPDATE_HOT_DAILY_BACK_DAYS).as_str()
+                <= "20261125"
         );
         let holiday = daily_overseas_bar(bar_ts(2026, 11, 25), "20261125");
         let kept = filter_update_store_bars(
@@ -9487,49 +9519,120 @@ mod tests {
         }
     }
 
-    /// 기존 스토어의 미정산 D 행은 검출→durable retry 적재→정산 행 덮어쓰기 뒤
-    /// 재스캔 0건이 된다(100% 멱등).
-    #[test]
-    fn premature_daily_repair_enqueue_and_rescan_are_idempotent() {
-        let root_dir = tmp_root("premature-daily");
-        let root = root_dir.as_str().to_owned();
-        let sym = usym("AAPL", true);
-        let ts = bar_ts(2026, 12, 7);
-        let csv = Path::new(&root).join("candle-store/us/D/AAPL.csv");
-        std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
-        let write_row = |proof_id: &str, response_at: &str, volume: f64| {
-            let proof = crate::candle_provenance::Proof {
-                schema_version: 1,
-                coordinate: "candle-store/us/D/AAPL.csv".into(),
-                source: "ls".into(),
-                price_basis: "adjusted".into(),
-                provider_proofs: vec![crate::candle_ingestion::ProviderProof {
-                    response_at: response_at.into(),
-                    ..Default::default()
-                }],
-                row_content_hashes: Vec::new(),
-                krx_finality: None,
-                migrated_from_proof_id: None,
-                migration_plan_sha256: None,
-            };
-            let proof_path = crate::candle_provenance::path(&root, proof_id);
-            std::fs::create_dir_all(proof_path.parent().unwrap()).unwrap();
-            std::fs::write(&proof_path, serde_json::to_vec(&proof).unwrap()).unwrap();
-            let mut row = crate::candle_csv::Row {
-                candle: Candle::new(ts, 348.84, 352.16, 345.33, 349.46, volume),
-                source: "ls".into(),
-                price_basis: "adjusted".into(),
-                proof_id: proof_id.into(),
-                row_hash: String::new(),
-            };
-            row.seal();
-            std::fs::write(&csv, row.encode()).unwrap();
+    /// LS g3204 응답 proof(테스트). `merge_write_for_symbol` 의 provenance 캡처가
+    /// 실제 WAL/proof 를 만들도록 response_at 만 바꿔 재사용한다.
+    fn g3204_test_proof(response_at: &str) -> crate::candle_ingestion::ProviderProof {
+        let raw = r#"{"rsp_cd":"00000","g3204OutBlock1":[]}"#.to_string();
+        crate::candle_ingestion::ProviderProof {
+            provider: "ls".into(),
+            endpoint_tr: "g3204".into(),
+            request_date_start: "20260101".into(),
+            request_date_end: "20261231".into(),
+            raw_response: raw.clone(),
+            response_hash: crate::candle_csv::sha(raw.as_bytes()),
+            response_at: response_at.into(),
+            http_status: 200,
+            provider_code: "00000".into(),
+            ..Default::default()
+        }
+    }
+
+    /// 실제 BT 저장 경로(`merge_write_for_symbol` → WAL `MergeMode::Upsert`)로
+    /// LS proof 를 붙여 D 봉을 쓴다.
+    async fn merge_daily_with_proof(
+        root: &str,
+        sym: &UsSymbol,
+        candle: Candle,
+        response_at: &str,
+    ) {
+        crate::candle_provenance::scope(async {
+            crate::candle_provenance::capture(g3204_test_proof(response_at));
+            merge_write_for_symbol(root, "D", sym, &[candle]).await
+        })
+        .await
+        .expect("merge_write_for_symbol");
+    }
+
+    fn write_attributed_daily_row(
+        root: &str,
+        path: &Path,
+        coordinate: &str,
+        candle: Candle,
+        proof_id: &str,
+        response_at: &str,
+    ) {
+        let proof = crate::candle_provenance::Proof {
+            schema_version: 1,
+            coordinate: coordinate.into(),
+            source: "ls".into(),
+            price_basis: "adjusted".into(),
+            provider_proofs: vec![g3204_test_proof(response_at)],
+            row_content_hashes: Vec::new(),
+            krx_finality: None,
+            migrated_from_proof_id: None,
+            migration_plan_sha256: None,
         };
-        write_row(&"a".repeat(64), "2026-12-07T20:05:00-05:00", 3_827_528.0);
-        assert_eq!(
-            premature_daily_bar_dates(&root, &sym),
-            vec![NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()]
+        let proof_path = crate::candle_provenance::path(root, proof_id);
+        std::fs::create_dir_all(proof_path.parent().unwrap()).unwrap();
+        std::fs::write(&proof_path, serde_json::to_vec(&proof).unwrap()).unwrap();
+        let mut row = crate::candle_csv::Row {
+            candle,
+            source: "ls".into(),
+            price_basis: "adjusted".into(),
+            proof_id: proof_id.into(),
+            row_hash: String::new(),
+        };
+        row.seal();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, row.encode()).unwrap();
+    }
+
+    /// 기존 스토어의 미정산 D 행은 실제 WAL Upsert 로 검출·적재·정산 덮어쓰기
+    /// 뒤 재스캔 0건이 된다(100% 멱등). 저장은 `std::fs::write` 가 아니라
+    /// `merge_write_for_symbol`(MergeMode::Upsert) 경로를 쓴다.
+    #[tokio::test]
+    async fn premature_daily_repair_enqueue_and_rescan_are_idempotent() {
+        let root_dir = tmp_root("premature-daily-merge");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
+        let sym = usym("AAPL", true);
+        let date = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let candle = |volume| Candle::new(bar_ts(2026, 12, 7), 348.84, 352.16, 345.33, 349.46, volume);
+        merge_daily_with_proof(
+            &root,
+            &sym,
+            candle(3_827_528.0),
+            "2026-12-07T20:05:00-05:00",
+        )
+        .await;
+        assert!(
+            matches!(
+                crate::us_ticker_identity::coords::detect_layout(&root),
+                Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. })
+            ),
+            "첫 실제 쓰기는 by-id 저장소를 만든다"
         );
+        assert_eq!(premature_daily_bar_dates(&root, &sym), vec![date]);
+        // 은퇴 생애가 섞이지 않도록, 해석된 키가 있는 경로도 같은 날짜를 검출한다.
+        let key = {
+            let map = crate::us_ticker_identity::IdentityMapStore::new(
+                &crate::us_ticker_identity::coords::identity_dir(&root),
+            )
+            .load()
+            .unwrap();
+            map.records()
+                .iter()
+                .find(|record| record.symbol == "AAPL")
+                .expect("AAPL identity")
+                .security_key()
+                .as_str()
+                .to_string()
+        };
+        let mut keyed = sym.clone();
+        keyed.security_key = Some(key.clone());
+        assert_eq!(premature_daily_bar_dates(&root, &keyed), vec![date]);
+
         let mut st = UsUpdateState::default();
         let now = et_epoch(
             NaiveDate::from_ymd_opt(2026, 12, 7)
@@ -9542,19 +9645,159 @@ mod tests {
         assert_eq!(st.daily_retries[0].trading_date, "2026-12-07");
         assert_eq!(
             st.daily_retries[0].retry_at,
-            retry_rfc3339(daily_storage_settled_at(
-                NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
-                "D"
-            ))
+            retry_rfc3339(daily_storage_settled_at(date, "D"))
         );
         // 이미 활성 retry 가 있으면 중복 적재하지 않는다.
         assert_eq!(enqueue_premature_daily_repairs(&root, &mut st, std::slice::from_ref(&sym), now), 0);
-        // 정산 시각(09:31 ET) 응답으로 덮어쓴 뒤 재스캔은 0건이다.
-        write_row(&"b".repeat(64), "2026-12-08T09:31:00-05:00", 30_017_582.0);
+
+        // 정산 시각(09:31 ET) 응답으로 실제 Upsert 덮어쓰기.
+        merge_daily_with_proof(
+            &root,
+            &sym,
+            candle(30_017_582.0),
+            "2026-12-08T09:31:00-05:00",
+        )
+        .await;
         assert!(premature_daily_bar_dates(&root, &sym).is_empty());
+        assert!(premature_daily_bar_dates(&root, &keyed).is_empty());
+        let keyed_key = key.parse::<crate::us_ticker_identity::UsSecurityKey>().unwrap();
+        let path = crate::us_ticker_identity::coords::by_id_csv_path(&root, "D", &keyed_key)
+            .unwrap();
+        let rows = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].candle.volume, 30_017_582.0);
+        let proof: crate::candle_provenance::Proof = serde_json::from_slice(
+            &std::fs::read(crate::candle_provenance::path(&root, &rows[0].proof_id)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(proof.provider_proofs[0].response_at, "2026-12-08T09:31:00-05:00");
         let stored = read_candles(&root, "D", "AAPL");
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].volume, 30_017_582.0);
+    }
+
+    /// `ByIdV1` 에서 같은 티커의 은퇴 생애와 활성 생애가 함께 있어도, 미정산 검출은
+    /// 은퇴 생애 행을 읽지 않고 활성 생애(오늘 범위로 해석한 키)의 날짜만 돌려준다.
+    #[test]
+    fn premature_daily_detection_reads_the_active_life() {
+        use crate::us_ticker_identity::coords;
+        use crate::us_ticker_identity::identity_map::{
+            AttributionGrade, IdentityMap, IdentityRecord, ValidityBasis,
+        };
+        let root_dir = tmp_root("premature-by-id-lives");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+        let mut old = IdentityRecord::new("AAPL", "NAS", None, None, None, 1).unwrap();
+        old.valid_to = Some(NaiveDate::from_ymd_opt(2024, 12, 31).unwrap());
+        old.validity_basis = ValidityBasis::RegistryOverride;
+        old.grade = AttributionGrade::FinalProven;
+        old.evidence_urls = vec!["https://example.test/old".into()];
+        let mut active = IdentityRecord::new("AAPL", "NAS", None, None, None, 2).unwrap();
+        active.valid_from = Some(NaiveDate::from_ymd_opt(2025, 1, 1).unwrap());
+        active.validity_basis = ValidityBasis::RegistryOverride;
+        active.grade = AttributionGrade::FinalProven;
+        active.evidence_urls = vec!["https://example.test/new".into()];
+        let old_key = old.security_key().clone();
+        let active_key = active.security_key().clone();
+        let dir = coords::identity_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("identity-map.json"),
+            serde_json::to_vec(&IdentityMap::test_map(vec![old, active])).unwrap(),
+        )
+        .unwrap();
+        let old_path = coords::by_id_csv_path(&root, "D", &old_key).unwrap();
+        let active_path = coords::by_id_csv_path(&root, "D", &active_key).unwrap();
+        // 키 없는 호출은 오늘 하루 범위로 활성 생애를 고른다.
+        let today = Utc::now()
+            .with_timezone(&chrono_tz::America::New_York)
+            .date_naive();
+        let resolved = coords::resolve_us_coordinate(&root, "AAPL", None, today, today).unwrap();
+        assert_eq!(resolved.security_key().as_str(), active_key.as_str());
+        write_attributed_daily_row(
+            &root,
+            &old_path,
+            &format!("candle-store/us/by-id/D/{}.csv", old_key.as_str()),
+            Candle::new(bar_ts(2024, 6, 3), 10.0, 11.0, 9.0, 10.5, 100.0),
+            &"c".repeat(64),
+            "2024-06-03T20:05:00-04:00",
+        );
+        write_attributed_daily_row(
+            &root,
+            &active_path,
+            &format!("candle-store/us/by-id/D/{}.csv", active_key.as_str()),
+            Candle::new(bar_ts(2026, 12, 7), 348.84, 352.16, 345.33, 349.46, 3_827_528.0),
+            &"d".repeat(64),
+            "2026-12-07T20:05:00-05:00",
+        );
+        let sym = usym("AAPL", true);
+        assert_eq!(
+            premature_daily_bar_dates(&root, &sym),
+            vec![NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()]
+        );
+        let mut keyed = sym.clone();
+        keyed.security_key = Some(active_key.as_str().to_string());
+        assert_eq!(
+            premature_daily_bar_dates(&root, &keyed),
+            vec![NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()]
+        );
+    }
+
+    /// 총괄 결정(`82b672dc`): 추수감사절 09:30 ET 에 부분 거래량이 1회 저장돼도,
+    /// 다음 영업일 정기 수집의 30일 재조회 Upsert 가 실제 CSV 를 정산값으로 덮는다.
+    #[tokio::test]
+    async fn holiday_unsettled_daily_bar_is_healed_by_30_day_upsert_on_next_trading_day() {
+        let root_dir = tmp_root("holiday-daily-heal");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
+        let sym = usym("AAPL", true);
+        merge_daily_with_proof(
+            &root,
+            &sym,
+            Candle::new(bar_ts(2026, 11, 25), 348.84, 352.16, 345.33, 349.46, 3_827_528.0),
+            "2026-11-26T09:30:00-05:00",
+        )
+        .await;
+        assert_eq!(read_candles(&root, "D", "AAPL")[0].volume, 3_827_528.0);
+
+        // 2026-11-27(금) 16:00 ET 정기 수집: 30일 재조회 창이 11-25 를 덮는다.
+        let (back, _) = catch_up_back_days(
+            UPDATE_HOT_DAILY_BACK_DAYS,
+            Some("20261125"),
+            "20261127",
+        );
+        assert!(
+            us_session::shift_yyyymmdd("20261127", -back).as_str() <= "20261125",
+            "30일 재조회 창이 11-25 를 포함해야 한다: back={back}"
+        );
+        let now = et_epoch(
+            NaiveDate::from_ymd_opt(2026, 11, 27)
+                .unwrap()
+                .and_hms_opt(16, 0, 0)
+                .unwrap(),
+        );
+        let settled = daily_overseas_bar(bar_ts(2026, 11, 25), "20261125");
+        let mut settled = settled;
+        settled.volume = 30_017_582.0;
+        let forming = daily_overseas_bar(bar_ts(2026, 11, 27), "20261127");
+        let fetched = [settled, forming];
+        let filtered = filter_update_store_bars(&fetched, "D", "2026-11-25", now);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].volume, 30_017_582.0);
+        merge_daily_with_proof(
+            &root,
+            &sym,
+            filtered[0],
+            "2026-11-27T16:00:00-05:00",
+        )
+        .await;
+        let stored = read_candles(&root, "D", "AAPL");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].volume, 30_017_582.0);
+        assert_eq!(stored[0].ts, bar_ts(2026, 11, 25));
+        assert!(premature_daily_bar_dates(&root, &sym).is_empty());
     }
 
     /// 구간 한정 읽기는 파일 전체를 담지 않는다(경계 포함/제외 규약 확인).
