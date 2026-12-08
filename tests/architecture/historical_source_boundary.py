@@ -255,6 +255,14 @@ REGISTRY_ALLOWLIST = {
         "N14-A gateway calendar evidence replay owner (Codx)",
         "revalidates only immutable raw references from the published ledger; TR names select parsers and cannot send requests",
     ),
+    "apps/open-trading-api/contracts/us-daily-settlement-contract.json": Allowance(
+        "L9 US daily settlement contract owner (Codx)",
+        "static shared WTS/BT settlement contract names the exact g3204 TR; contains no executable transport",
+    ),
+    "scripts/check-generated-drift.py": Allowance(
+        "L9 generated-drift validation owner (Codx)",
+        "compares the checked-in settlement contract's g3204 label with its schema; performs no provider request",
+    ),
     "apps/open-trading-api/contracts/candle-slot-fixtures.json": Allowance(
         "N2 expectation-contract owner",
         "retained provider observations and slot policy metadata; contains no transport implementation",
