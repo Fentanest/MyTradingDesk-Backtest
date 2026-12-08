@@ -724,6 +724,10 @@ impl LegacyWritePermit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExclusivePurpose {
     BootstrapLegacy,
+    // Fresh-install bootstrap writes an empty physical-v2 store before any
+    // legacy checkpoint can be created. Retained for diagnostics only.
+    #[allow(dead_code)]
+    BootstrapEmptyNew,
     #[allow(dead_code)] // Explicit reconciliation API is retained for the later tool.
     ReconcileLegacy,
 }

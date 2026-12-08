@@ -7,7 +7,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { IngestionObservationCards } from "../../components/markets/IngestionObservationCards";
 import { symbolLookupKey, useSymbolNames } from "../use-symbol-names";
 import { ApiError } from "./client";
-import { coordinateFailureText, haltStatusLabel, campaignHealth, issueKindLabel, stoppedReasonLabel, observationError, decodeObservationBlock, coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation } from "./ingestion-observability";
+import { coordinateFailureText, haltStatusLabel, campaignHealth, issueKindLabel, stoppedReasonLabel, observationError, decodeObservationBlock, coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation, ownerDetailGate } from "./ingestion-observability";
 
 const block = (extra = {}) => ({ market_timezone: "Asia/Seoul", authority: "kr_update_checkpoint", scope: "frozen_campaign", unit: "planned_task", snapshot_id: "kr-one", observed_at: "2026-09-04T01:00:00Z", source_updated_at: "2026-09-04T01:00:00Z", availability: "available", reason: null, target: { target_date: "2026-09-04" }, coverage_state: "reported_complete", coverage_complete: true, reported_coverage_complete: true, total: 2, processed_count: 2, processing_rate_percent: 100, coverage_rate_percent: 100, blocker_count: 0, projection_age_ms: 1, projection_stale: false, target_freshness: "not_evaluated", evidence_level: "checkpoint_reported", current_store_verification: "not_performed", ...extra });
 const envelope = (kr = block()) => ({ schema_version: 3, ingestion_observability: { schema_version: 1, ectl: block({ authority: "ectl_request_ledger", scope: "retained_request_history", unit: "request", market_timezone: null, evidence_level: "request_state_reported", coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null, coverage_rate_percent: null, reason: "expected_bucket_evidence_not_projected" }), kr_incremental: kr, us_incremental: block({ authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg", market_timezone: "America/New_York", reported_coverage_complete: false, coverage_complete: false, coverage_state: "reported_incomplete", retained_unresolved_count: 1 }) } });
@@ -474,4 +474,30 @@ test("BT-FIX-QA excluded membership retains historical totals without a completi
   assert.match(html, /당시 전체 범위 누적 기록/);
   assert.equal(observationPresentation(v.kr_incremental).complete, false);
   for (const recorded_totals of [{ total: -1, processed_count: 3, processing_rate_percent: 80 }, { total: 3 }]) assert.equal(decodeObservationBlock(block({ recorded_totals })).status, "protocol_error");
+});
+
+test("FRESH-INSTALL detail gate skips only while loading or checkpoint-absent", () => {
+  const fresh = { receivedAtMs: performance.now(), readFailed: false };
+  const absent = (reason: string, extra = {}) => block({
+    availability: "absent", reason, coverage_state: "unavailable", coverage_complete: false,
+    reported_coverage_complete: null, total: null, processed_count: null,
+    processing_rate_percent: null, coverage_rate_percent: null, blocker_count: null, ...extra,
+  });
+  // Summary has not arrived yet: do not ask detail endpoints.
+  assert.equal(ownerDetailGate(null, fresh, "kr_incremental"), "loading");
+  assert.equal(ownerDetailGate(null, { receivedAtMs: null, readFailed: true }, "kr_incremental"), "ready");
+  const empty = decodeIngestionObservability(envelope(absent("checkpoint_absent")));
+  assert.equal(ownerDetailGate(empty, fresh, "kr_incremental"), "absent");
+  const manifestBlock = decodeObservationBlock(absent("manifest_absent", { authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg", market_timezone: "America/New_York" }));
+  assert.equal(manifestBlock.status, "ok");
+  assert.equal(ownerDetailGate({ ...empty, us_incremental: manifestBlock }, fresh, "us_incremental"), "absent");
+  // A failed refresh must show the real error rather than silently suppressing requests.
+  assert.equal(ownerDetailGate(empty, { receivedAtMs: performance.now(), readFailed: true }, "kr_incremental"), "ready");
+  // Available, invalid, io_error all make the normal request.
+  const available = decodeIngestionObservability(envelope());
+  assert.equal(ownerDetailGate(available, fresh, "kr_incremental"), "ready");
+  const invalid = decodeIngestionObservability(envelope(block({ availability: "invalid", reason: "malformed_checkpoint", coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null, total: null, processed_count: null, processing_rate_percent: null, coverage_rate_percent: null, blocker_count: null })));
+  assert.equal(ownerDetailGate(invalid, fresh, "kr_incremental"), "ready");
+  const ioError = decodeIngestionObservability(envelope(block({ availability: "io_error", reason: "checkpoint_io_error", coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null, total: null, processed_count: null, processing_rate_percent: null, coverage_rate_percent: null, blocker_count: null })));
+  assert.equal(ownerDetailGate(ioError, fresh, "kr_incremental"), "ready");
 });

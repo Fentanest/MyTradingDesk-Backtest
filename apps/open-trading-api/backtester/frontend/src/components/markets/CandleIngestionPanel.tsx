@@ -19,7 +19,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 
 import { ApiError } from "@/lib/api/client";
-import { candlePeriodLabel, candleMarketLabel, observationError, coordinateStateLabel, coordinateFailureText, getIngestionSummary, getIngestionPage, type ObservationView, type ObservationPage, type ObservationOwner } from "@/lib/api/ingestion-observability";
+import { candlePeriodLabel, candleMarketLabel, observationError, coordinateStateLabel, coordinateFailureText, getIngestionSummary, getIngestionPage, ownerDetailGate, type ObservationFreshness, type ObservationView, type ObservationPage, type ObservationOwner } from "@/lib/api/ingestion-observability";
 import {
   coordinateRetryRef,
   expectedRequestIsCurrent,
@@ -40,7 +40,7 @@ import { CoordinateIssuesPanel } from "./CoordinateIssuesPanel";
 
 export function CandleIngestionPanel() {
   const [status, setStatus] = useState<ObservationView | null>(null);
-  const [observationFreshness, setObservationFreshness] = useState<{ receivedAtMs: number | null; readFailed: boolean }>({ receivedAtMs: null, readFailed: false });
+  const [observationFreshness, setObservationFreshness] = useState<ObservationFreshness>({ receivedAtMs: null, readFailed: false });
   const [detailOwner, setDetailOwner] = useState<ObservationOwner>("ectl");
   const [filterSymbol, setFilterSymbol] = useState("");
   const [filterState, setFilterState] = useState("");
@@ -105,9 +105,15 @@ export function CandleIngestionPanel() {
     };
   }, [refresh]);
 
+  const detailGate = ownerDetailGate(status, observationFreshness, detailOwner);
   const loadPage = useCallback(async (cursor?: string, signal?: AbortSignal) => {
     const sequence = ++pageSequence.current;
     if (!cursor) { setTrail([]); cur.current = undefined; }
+    if (detailGate !== "ready") {
+      setPage(null); setDetailError(""); setDetailLoading(false);
+      setDetailNotice(detailGate === "absent" ? "아직 수집 기록이 없습니다." : "");
+      return;
+    }
     setDetailLoading(true); setDetailNotice("");
     try {
       const filters: Record<string, string> = filterSymbol ? { symbol: filterSymbol } : {};
@@ -123,15 +129,21 @@ export function CandleIngestionPanel() {
       if (!signal?.aborted && sequence === pageSequence.current) { setPage(next); setDetailError(""); setDetailNotice(expired ? "목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다." : ""); }
     } catch (cause) { if (!signal?.aborted && sequence === pageSequence.current) setDetailError(observationError(cause)); }
     finally { if (!signal?.aborted && sequence === pageSequence.current) setDetailLoading(false); }
-  }, [detailOwner, filterSymbol, filterState]);
+  }, [detailOwner, filterSymbol, filterState, detailGate]);
   useEffect(() => {
     const controller = new AbortController(); setPage(null); void loadPage(undefined, controller.signal);
     return () => controller.abort();
   }, [loadPage]);
 
+  const expectedGate = ownerDetailGate(status, observationFreshness, expectedOwner);
   const loadExpected = useCallback(async (cursor?: string, signal?: AbortSignal) => {
     const sequence = ++expectedSequence.current;
     if (!cursor) { setExpTrail([]); expCur.current = undefined; }
+    if (expectedGate !== "ready") {
+      setExpected(null); setExpectedError(""); setExpectedLoading(false);
+      setExpectedNotice(expectedGate === "absent" ? "아직 수집 기록이 없습니다." : "");
+      return;
+    }
     setExpectedLoading(true); setExpectedNotice("");
     try {
       const filters: Record<string, string> = {};
@@ -151,7 +163,7 @@ export function CandleIngestionPanel() {
     } finally {
       if (expectedRequestIsCurrent(sequence, expectedSequence.current, signal?.aborted)) setExpectedLoading(false);
     }
-  }, [expectedOwner, expectedSymbol, expectedTimeframe]);
+  }, [expectedOwner, expectedSymbol, expectedTimeframe, expectedGate]);
 
   useEffect(() => {
     const controller = new AbortController();
