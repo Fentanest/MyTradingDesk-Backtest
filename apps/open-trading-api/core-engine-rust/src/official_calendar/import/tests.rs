@@ -243,6 +243,106 @@ fn install_krx_row(
     Bundle::load(root).unwrap()
 }
 
+/// Rebuilds the shared v1 reader fixture as a v2 publication: rows drop
+/// `sources`, scopes drop the v1-only evidence fields and gain `basis`, and the
+/// manifest carries the v2 library/cross-check evidence. Installs it through the
+/// producer path, so the reader accepts the real v2 envelope.
+fn install_v2_bundle(root: &Path, generation: &str) -> Bundle {
+    let state: Value =
+        serde_json::from_slice(&fs::read(root.join(STORE).join("state.json")).unwrap()).unwrap();
+    let cur = root.join(STORE).join("bundles").join(text(&state["current"]["bundle"]));
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(cur.join("manifest.json")).unwrap()).unwrap();
+    manifest["schema_version"] = json!(2);
+    manifest["generation_id"] = json!(generation);
+    manifest["library_versions"] = json!({"holidays": "0.60.0"});
+    manifest["cross_check"] = json!({"venues": ["nyse", "nasdaq"], "result": "agree"});
+    for scope in manifest["scopes"].as_array_mut().unwrap() {
+        let s = scope.as_object_mut().unwrap();
+        for key in [
+            "evidence_generation",
+            "unpublished",
+            "unpublished_evidence",
+            "annual_evidence",
+            "source_manifest_sha256",
+        ] {
+            s.remove(key);
+        }
+        s.insert("basis".into(), json!("library_rules"));
+    }
+    let mut files = BTreeMap::new();
+    for f in arr(&manifest["files"]) {
+        let name = text(&f["path"]).to_string();
+        let mut rows: Vec<Value> =
+            serde_json::from_slice(&fs::read(cur.join(&name)).unwrap()).unwrap();
+        for row in rows.iter_mut() {
+            row.as_object_mut().unwrap().remove("sources");
+        }
+        files.insert(name, serde_json::to_vec(&rows).unwrap());
+    }
+    for f in manifest["files"].as_array_mut().unwrap() {
+        f["sha256"] = json!(hash(&files[text(&f["path"])]));
+    }
+    let raw = serde_json::to_vec(&manifest).unwrap();
+    let now = Utc::now();
+    let mut state = json!({"schema_version":1});
+    producer::record_manifest(&mut state, &manifest, &raw, now);
+    producer::install(root, &mut state, &manifest, &raw, &files, now).unwrap();
+    Bundle::load(root).unwrap()
+}
+
+#[test]
+fn import_accepts_v2_and_keeps_v1_while_rejecting_other_schema_versions() {
+    let (root, v, b) = fixture();
+    let now = timestamp(&v["now"]).unwrap();
+    // The retained v1 bundle keeps replaying exactly as before.
+    assert!(b.entry(&select(&v, "krx", "20261012"), now).is_ok());
+    // Only integer versions 1|2 are accepted by the reader.
+    let mut v3 = b.manifest.clone();
+    v3["schema_version"] = json!(3);
+    let raw = serde_json::to_vec(&v3).unwrap();
+    let id = hash(&raw);
+    let dir = root.join(STORE).join("bundles").join(&id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("manifest.json"), &raw).unwrap();
+    let mut state = b.state.clone();
+    state["current"]["bundle"] = json!(id);
+    assert!(Bundle::with_state(&root, state).is_err());
+    // v2 install publishes and replays; the scope basis becomes source grades.
+    let v2 = install_v2_bundle(&root, "G2-v2");
+    let at = Utc::now();
+    let (row, _) = v2.projection("kr", "krx", "20261012", at).unwrap();
+    assert_eq!(row["proof"]["source_grades"], json!({"krx": "library_rules"}));
+    let e = v2.entry(&row, at).unwrap();
+    assert!(admitted_at(&e, at));
+    save(&root, &ledger(vec![e]));
+    let read = ledger::load_market_calendar(root.to_str().unwrap()).unwrap();
+    assert_eq!(read.entries[0].state, CalendarState::ConfirmedOpen);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn import_v2_us_held_without_unpublished_fails_closed() {
+    let (root, _v, _b) = fixture();
+    install_v2_bundle(&root, "G2-held");
+    let b = Bundle::load(&root).unwrap();
+    // A v2 annual hold omits `unpublished`, so the published peer must not be
+    // used: the US date stays unverified instead of borrowing NYSE.
+    let err = b
+        .projection("us", "regular", "20270105", Utc::now())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("held/stale/absent"), "{err}");
+    let read = ledger::load_market_calendar(root.to_str().unwrap()).unwrap();
+    let held = read
+        .entries
+        .iter()
+        .find(|e| e.market == "us" && e.date == "20270105")
+        .unwrap();
+    assert_eq!(held.state, CalendarState::Unverified);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn import_freshness_warning_expiry_and_held_cache_invalidation() {
     let (root, v, b) = fixture();

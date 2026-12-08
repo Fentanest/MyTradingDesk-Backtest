@@ -141,6 +141,15 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(entries[("kr", "krx", "20260905")]["state"], "confirmed_closed")
         self.assertEqual(entries[("kr", "krx", "20261020")]["proof"]["kind"], "market-calendar-import-v1")
 
+    def test_manifest_accepts_v2_and_rejects_other_versions(self):
+        base = {"generation_id": "G2", "files": [], "scopes": []}
+        for version in (1, 2):
+            self.assertEqual(m.parse_manifest(json.dumps(dict(base, schema_version=version)).encode())["schema_version"], version)
+        # 3 is not an envelope this consumer knows; True is an int subclass trap.
+        for version in (3, 0, True, 1.0, "2"):
+            with self.subTest(version=version), self.assertRaises(m.BundleError):
+                m.parse_manifest(json.dumps(dict(base, schema_version=version)).encode())
+
     def test_clock_parser_matches_consumer_boundaries(self):
         self.assertEqual(m.secs("23:59:59"), 86_399)
         self.assertEqual(m.secs("24:00:00"), 86_400)

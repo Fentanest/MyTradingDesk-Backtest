@@ -23,6 +23,23 @@ async fn bounded<T>(
     out
 }
 
+#[test]
+fn manifest_accepts_integer_versions_one_and_two_and_rejects_others() {
+    let base = json!({"generation_id":"G",
+        "files":[{"path":"calendar-2026.json","year":2026,"sha256":"0".repeat(64)}],
+        "scopes":[]});
+    for version in [json!(1), json!(2)] {
+        let mut m = base.clone();
+        m["schema_version"] = version;
+        assert!(manifest(&serde_json::to_vec(&m).unwrap()).is_ok(), "{m}");
+    }
+    for version in [json!(0), json!(3), json!(1.5), json!("2"), json!(true)] {
+        let mut m = base.clone();
+        m["schema_version"] = version;
+        assert!(manifest(&serde_json::to_vec(&m).unwrap()).is_err(), "{m}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn every_completed_attempt_waits_five_minutes_without_retry_limit() {
     let mut completed = timestamp(&json!("2026-10-18T21:29:00Z")).unwrap();

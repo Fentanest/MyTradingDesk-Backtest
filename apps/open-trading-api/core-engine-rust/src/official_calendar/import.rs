@@ -80,7 +80,7 @@ impl Bundle {
         let raw = read(dir.join("manifest.json"))?;
         let manifest: Value = serde_json::from_slice(&raw)?;
         if hash(&raw) != id
-            || manifest["schema_version"] != 1
+            || !matches!(manifest["schema_version"].as_u64(), Some(1 | 2))
             || manifest["generation_id"] != state["current"]["generation_id"]
             || !manifest["files"].is_array()
             || !manifest["scopes"].is_array()

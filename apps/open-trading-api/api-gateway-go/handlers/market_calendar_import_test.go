@@ -290,6 +290,117 @@ func TestCalendarImportDiagnostics(t *testing.T) {
 	}
 }
 
+func TestCalendarImportV2BundleAcceptance(t *testing.T) {
+	root := t.TempDir()
+	s := NewMarketCalendarService(&Deps{DataRoot: root})
+	raw, err := os.ReadFile(filepath.Join(slotContractDir(), "fixtures/market-calendar/import-reader-v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v officialObject
+	if err = json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path string, raw []byte) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, raw := range oo(v["files"]) {
+		write(filepath.Join(s.root, "import", path), []byte(osText(raw)))
+	}
+	fixtureNow, _ := time.Parse(time.RFC3339Nano, osText(v["now"]))
+	// The retained v1 bundle keeps its unpublished-peer fallback.
+	v1, err := s.importBundle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := v1.projection("us", "regular", "20270105", fixtureNow); err != nil {
+		t.Fatalf("v1 unpublished peer fallback: %v", err)
+	}
+	// Rebuild the installed bundle as a v2 publication: rows omit `sources`,
+	// scopes drop v1-only evidence and carry `basis`, the manifest adds the v2
+	// library/cross-check fields.
+	m := oc(v1.manifest)
+	m["schema_version"] = float64(2)
+	m["generation_id"] = "G2-v2"
+	m["library_versions"] = officialObject{"holidays": "0.60.0"}
+	m["cross_check"] = officialObject{"venues": []any{"nyse", "nasdaq"}, "result": "agree"}
+	for _, sv := range oa(m["scopes"]) {
+		scope := oo(sv)
+		for _, key := range []string{"evidence_generation", "unpublished", "unpublished_evidence", "annual_evidence", "source_manifest_sha256"} {
+			delete(scope, key)
+		}
+		scope["basis"] = "library_rules"
+	}
+	oldDir := filepath.Join(s.root, "import/bundles", osText(oo(v1.state["current"])["bundle"]))
+	files := officialObject{}
+	inventory := officialObject{}
+	for _, fv := range oa(m["files"]) {
+		f := oo(fv)
+		name := osText(f["path"])
+		yearRaw, err := os.ReadFile(filepath.Join(oldDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows []officialObject
+		if err = json.Unmarshal(yearRaw, &rows); err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			delete(row, "sources")
+		}
+		content := oj(rows)
+		f["sha256"] = calendarHash(content)
+		files[name] = content
+		inventory[name] = f["sha256"]
+	}
+	mr := oj(m)
+	id := calendarHash(mr)
+	write(filepath.Join(s.root, "import/bundles", id, "manifest.json"), mr)
+	for name, content := range files {
+		write(filepath.Join(s.root, "import/bundles", id, name), content.([]byte))
+	}
+	state := oc(v1.state)
+	oo(state["current"])["bundle"] = id
+	oo(state["current"])["generation_id"] = "G2-v2"
+	oo(state["current"])["files"] = inventory
+	// A v2 publication carries no v1 unpublished evidence; drop the retained
+	// v1 downgrade snapshots so the manifest scopes are authoritative.
+	state["pending_downgrades"] = officialObject{}
+	write(filepath.Join(s.root, "import/state.json"), oj(state))
+	b, err := s.importBundle()
+	if err != nil {
+		t.Fatalf("v2 manifest rejected: %v", err)
+	}
+	row, _, err := b.projection("kr", "krx", "20261012", fixtureNow)
+	if err != nil {
+		t.Fatalf("v2 projection: %v", err)
+	}
+	if grade := osText(oo(oo(row["proof"])["source_grades"])["krx"]); grade != "library_rules" {
+		t.Fatalf("v2 basis grade: %q %s", grade, oj(row))
+	}
+	// v2 annual holds carry no `unpublished` evidence, so the held peer cannot
+	// be bypassed: the US date fails closed instead of borrowing NYSE.
+	if _, _, err := b.projection("us", "regular", "20270105", fixtureNow); err == nil {
+		t.Fatal("v2 held scope admitted without unpublished evidence")
+	}
+	// Only integer schema versions 1|2 are accepted.
+	m["schema_version"] = float64(3)
+	bad := oj(m)
+	badID := calendarHash(bad)
+	write(filepath.Join(s.root, "import/bundles", badID, "manifest.json"), bad)
+	oo(state["current"])["bundle"] = badID
+	write(filepath.Join(s.root, "import/state.json"), oj(state))
+	if _, err := s.importBundle(); err == nil {
+		t.Fatal("schema_version 3 admitted")
+	}
+}
+
 func TestCalendarHistoricalProjection(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(slotContractDir(), "fixtures/market-calendar/projection-history-test.json"))
 	if err != nil {
