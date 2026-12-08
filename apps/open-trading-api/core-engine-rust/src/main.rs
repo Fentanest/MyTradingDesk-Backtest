@@ -24,7 +24,7 @@
 use std::{
     future::Future,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -117,6 +117,8 @@ mod store_routes;
 mod test_latency;
 #[cfg(test)]
 mod test_temp;
+#[cfg(test)]
+mod fresh_install_startup_tests;
 #[cfg(test)]
 mod test_update_gate;
 mod strategy;
@@ -273,6 +275,22 @@ async fn engine_main() -> i32 {
         phase.finish(result.is_ok());
         if let Err(error) = result {
             tracing::error!("collection targets migration failed: {error:#}");
+        }
+    }
+    if root_admitted {
+        let phase = boot_recovery_metrics::Phase::start("series_ledger_empty_init");
+        let result = series_ledger_store::initialize_empty_new_store(
+            Path::new(&state.data_root),
+            chrono::Utc::now(),
+            data_integrity_ledger::ReconcileLimits::from_env(),
+        );
+        phase.finish(result.is_ok());
+        match result {
+            Ok(true) => tracing::info!("fresh empty data root initialized as physical-v2 ledger"),
+            Ok(false) => {}
+            // Log only; startup continues. The later runtime write admission
+            // decides whether collectors may run.
+            Err(error) => tracing::warn!("fresh series ledger initialization failed: {error}"),
         }
     }
     let ledger_writable = series_ledger_store::runtime_write(&state.data_root).is_ok();

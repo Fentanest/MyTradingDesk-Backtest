@@ -7,9 +7,9 @@ use super::{
     format::{
         self, decode_active, decode_coordinate, decode_page, decode_root, encode, logical_identity,
         projection_digest, ActiveV2, CoordinateEnvelopeV2, Identity, MetadataEntryV2,
-        MetadataPageV2, MetadataRootV2, ProjectionReceiptV2,
+        MetadataPageV2, MetadataRootV2, PageRefV2, ProjectionReceiptV2,
     },
-    owner::{NewWritePermit, StoreHandle},
+    owner::{ExclusivePurpose, NewWritePermit, StoreHandle},
     paths::{self, AtomicMode},
     reader, ErrorKind, Result, StoreError,
 };
@@ -17,8 +17,192 @@ use super::{
 mod intent;
 pub(crate) use intent::{cleanup_settled_publication, redo_new_coordinate};
 
-use crate::{candle_csv::Row, data_integrity_ledger::project_wal_coordinate};
+use crate::{
+    candle_csv::Row,
+    data_integrity_ledger::{project_wal_coordinate, ReconcileLimits, SeriesScanStats},
+};
+use chrono::{DateTime, Utc};
 use std::{io, path::Path, time::Instant};
+
+/// Fresh-install bootstrap: only a genuinely empty installation may start as
+/// physical-v2. An existing legacy store (CSV or ledger present) or a store
+/// already at some other selection is left untouched (`Ok(false)`).
+pub(crate) fn initialize_empty_new_store(
+    data_root: &Path,
+    now: DateTime<Utc>,
+    limits: ReconcileLimits,
+) -> Result<bool> {
+    let handle = StoreHandle::for_registered_root(data_root)?;
+    if reader::select(&handle)? != reader::StoreSelection::NoStore {
+        return Ok(false);
+    }
+    let store = data_root.join("candle-store");
+    if csv_exists_below(&store)? {
+        return Ok(false);
+    }
+    let _lease = match handle.try_exclusive(ExclusivePurpose::BootstrapEmptyNew) {
+        Ok(lease) => lease,
+        // Another writer activated a store between the checks above.
+        Err(error) if error.kind == ErrorKind::NewActiveReadOnly => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    // Recheck under the exclusive generation lease: the decision to create a
+    // new store is made once, with no concurrent writer.
+    if reader::select(&handle)? != reader::StoreSelection::NoStore {
+        return Ok(false);
+    }
+    if csv_exists_below(&store)? {
+        return Ok(false);
+    }
+    let epoch = fresh_epoch()?;
+    let mut pages = Vec::with_capacity(256);
+    for index in 0..256 {
+        let bucket = format!("{index:02x}");
+        let page = MetadataPageV2 {
+            physical_format_version: 2,
+            ledger_epoch: epoch.clone(),
+            bucket: bucket.clone(),
+            entries: Vec::new(),
+        };
+        let bytes = encode(&page)?;
+        if bytes.len() > handle.caps.max_metadata_page_bytes {
+            return Err(StoreError::new(
+                ErrorKind::CapacityExceeded,
+                "fresh metadata page cap",
+            ));
+        }
+        let digest = format::sha(&bytes);
+        let path = paths::page_ref(&epoch, &bucket, &digest);
+        handle
+            .namespace
+            .atomic_write(&path, &bytes, handle.uid, AtomicMode::CreateOnly, true)?;
+        handle.namespace.sync_file_chain(&path, handle.uid)?;
+        pages.push(PageRefV2 {
+            bucket,
+            path,
+            sha256: digest,
+        });
+    }
+    let root = MetadataRootV2 {
+        physical_format_version: 2,
+        ledger_epoch: epoch.clone(),
+        metadata_generation: 1,
+        logical_schema_version: 1,
+        reconciled_at: now.to_rfc3339(),
+        window_start: String::new(),
+        window_end: String::new(),
+        scan_complete: true,
+        stats: SeriesScanStats {
+            files_discovered: 0,
+            series_scanned: 0,
+            bytes_read: 0,
+            entries_written: 0,
+            limits,
+        },
+        pages,
+    };
+    let root_bytes = encode(&root)?;
+    if root_bytes.len() > handle.caps.max_metadata_root_bytes {
+        return Err(StoreError::new(
+            ErrorKind::CapacityExceeded,
+            "fresh metadata root cap",
+        ));
+    }
+    let root_path = paths::root_ref(&epoch, 1);
+    handle.namespace.atomic_write(
+        &root_path,
+        &root_bytes,
+        handle.uid,
+        AtomicMode::CreateOnly,
+        true,
+    )?;
+    handle
+        .namespace
+        .sync_file_chain(&root_path, handle.uid)?;
+    let active = ActiveV2 {
+        physical_format_version: 2,
+        ledger_epoch: epoch,
+        metadata_generation: 1,
+        metadata_root_ref: root_path,
+        metadata_root_sha256: format::sha(&root_bytes),
+        migration_id: "fresh-install-v2".into(),
+    };
+    reader::validate_root(&active, &root)?;
+    let active_bytes = encode(&active)?;
+    if active_bytes.len() > handle.caps.max_metadata_root_bytes {
+        return Err(StoreError::new(
+            ErrorKind::CapacityExceeded,
+            "fresh ACTIVE cap",
+        ));
+    }
+    handle.namespace.atomic_write(
+        "ACTIVE.json",
+        &active_bytes,
+        handle.uid,
+        AtomicMode::CreateOnly,
+        false,
+    )?;
+    handle.clear_readiness();
+    if reader::select(&handle)? != reader::StoreSelection::New {
+        return Err(StoreError::new(
+            ErrorKind::StorageUnavailable,
+            "fresh ACTIVE not observed",
+        ));
+    }
+    Ok(true)
+}
+
+/// Any canonical CSV means this is a legacy store to recover, not a fresh
+/// installation. Non-CSV files never elevate a new store by themselves.
+fn csv_exists_below(dir: &Path) -> Result<bool> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(StoreError::storage("fresh store scan", error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| StoreError::storage("fresh store scan", error))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| StoreError::storage("fresh store scan", error))?;
+        if file_type.is_dir() {
+            if csv_exists_below(&entry.path())? {
+                return Ok(true);
+            }
+        } else if file_type.is_file()
+            && entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("csv"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn fresh_epoch() -> Result<String> {
+    let mut random = [0u8; 32];
+    let mut at = 0;
+    while at < random.len() {
+        let n = unsafe { libc::getrandom(random[at..].as_mut_ptr().cast(), random.len() - at, 0) };
+        if n < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(StoreError::storage("fresh ledger entropy", error));
+        }
+        if n == 0 {
+            return Err(StoreError::new(
+                ErrorKind::StorageUnavailable,
+                "empty fresh ledger entropy",
+            ));
+        }
+        at += n as usize;
+    }
+    Ok(hex::encode(random))
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HotWriteMetrics {

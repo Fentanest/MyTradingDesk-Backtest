@@ -1939,6 +1939,16 @@ pub async fn coordinates_handler(
     detail(engine, query, true).await
 }
 
+/// Test-only equivalent of one owner's entry in `ProjectionCache::summary`,
+/// without starting the background projection cache or any transport.
+#[cfg(test)]
+pub(crate) fn campaign_summary_for_test(root: &str, owner: &str) -> Value {
+    match campaign(root, owner, &mut VecDeque::new()) {
+        Ok(block) => block.summary(None),
+        Err(failure) => unavailable(owner, failure),
+    }
+}
+
 #[cfg(test)]
 mod n7s9 {
     use super::*;

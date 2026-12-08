@@ -1254,12 +1254,32 @@ fn degate_i_fresh_install_initializes_empty_then_quarantines_observed_bad_row() 
 }
 
 #[test]
+fn degate_i_empty_source_directory_is_fresh_install() {
+    let base_dir = crate::test_temp::TestTempDir::new("badrow-empty-source");
+    let base = base_dir.to_path_buf();
+    let root = base.join("core");
+    std::fs::create_dir_all(&root).unwrap();
+    // docker-compose bind-mounts the sibling even on a brand-new installation,
+    // so its presence alone must not be read as an old reimport.
+    std::fs::create_dir_all(base.join("core-kis-reimport")).unwrap();
+    let r = root.to_str().unwrap();
+    ensure_migrated(r).unwrap();
+    let doc = load(r).unwrap();
+    assert_eq!(doc.seed_migration.count, 0);
+    assert!(doc.items.is_empty());
+    assert!(doc.events.is_empty());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn degate_i_existing_source_directory_missing_seed_file_fails() {
     let base_dir = crate::test_temp::TestTempDir::new("badrow-missing");
     let base = base_dir.to_path_buf();
     let root = base.join("core");
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::create_dir_all(base.join("core-kis-reimport")).unwrap();
+    // A nonempty source directory is an old reimport; the 18 raw files must be
+    // verified and this empty one fails closed.
+    std::fs::create_dir_all(base.join("core-kis-reimport/run-1")).unwrap();
     let r = root.to_str().unwrap();
     assert!(ensure_migrated(r).unwrap_err().to_string().contains("seed_raw_unavailable"));
     assert!(!path(r).exists() && !marker(r).exists());

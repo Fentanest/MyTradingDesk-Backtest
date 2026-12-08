@@ -353,7 +353,7 @@ pub struct ReconcileLimits {
 }
 
 impl ReconcileLimits {
-    fn from_env() -> Self {
+    pub(crate) fn from_env() -> Self {
         Self {
             max_series: env_usize("N1_RECONCILE_MAX_SERIES", 100_000).clamp(1, 200_000),
             max_bytes: env_u64("N1_RECONCILE_MAX_BYTES", 8 * 1024 * 1024 * 1024)
@@ -502,6 +502,24 @@ pub fn bootstrap(state: Arc<EngineState>) {
                 STORE_MIGRATION.store(0, std::sync::atomic::Ordering::Release);
                 return;
             };
+            // A genuinely empty root starts as physical-v2; only an existing
+            // legacy store (CSV present) falls through to the old scan.
+            match crate::series_ledger_store::initialize_empty_new_store(
+                Path::new(&series_root),
+                Utc::now(),
+                ReconcileLimits::from_env(),
+            ) {
+                Ok(true) => {
+                    STORE_MIGRATION.store(0, std::sync::atomic::Ordering::Release);
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!("fresh series ledger initialization failed: {error}");
+                    STORE_MIGRATION.store(2, std::sync::atomic::Ordering::Release);
+                    return;
+                }
+            }
             let Some(market) = market else {
                 STORE_MIGRATION.store(2, std::sync::atomic::Ordering::Release);
                 return;
@@ -530,7 +548,10 @@ pub fn bootstrap(state: Arc<EngineState>) {
         tracing::info!("N1 series-date checkpoint retained; startup full-store scan skipped");
     }
 
-    crate::official_calendar::import::producer::start(data_root);
+    // Tests must not fetch the public calendar; production keeps the producer.
+    if !cfg!(test) {
+        crate::official_calendar::import::producer::start(data_root);
+    }
 }
 
 pub(crate) const CALENDAR_EVIDENCE_INDEX_SYMBOLS: [&str; 3] = ["001", "101", "301"];

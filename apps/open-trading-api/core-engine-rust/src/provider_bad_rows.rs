@@ -647,12 +647,27 @@ pub(crate) fn ensure_migrated(root: &str) -> Result<()> {
     let root_path = Path::new(root).canonicalize()?;
     let name = root_path.file_name().and_then(|s| s.to_str()).context("seed_root_invalid")?;
     // The embedded approvals describe an old reimport, not every installation.
-    // Missing source directory means a fresh install. If it exists, migration
-    // must still verify every raw file and fail on missing/corrupt evidence.
-    if !root_path.with_file_name(format!("{name}-kis-reimport")).try_exists()? {
+    // A missing or empty source directory means a fresh install (docker-compose
+    // always creates the bind-mounted sibling even before any reimport). If it
+    // holds any entry, or cannot be read, migration must still verify every raw
+    // file and fail on missing/corrupt evidence.
+    let source = root_path.with_file_name(format!("{name}-kis-reimport"));
+    if source_is_absent_or_empty(&source).context("seed_source_unreadable")? {
         seed["entries"] = json!([]);
     }
     migrate(root, &hash, &seed, Utc::now())
+}
+
+fn source_is_absent_or_empty(source: &Path) -> std::io::Result<bool> {
+    match std::fs::read_dir(source) {
+        Ok(mut entries) => match entries.next() {
+            None => Ok(true),
+            Some(Ok(_)) => Ok(false),
+            Some(Err(error)) => Err(error),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 fn migrate(root: &str, seed_sha: &str, seed: &Value, now: DateTime<Utc>) -> Result<()> {

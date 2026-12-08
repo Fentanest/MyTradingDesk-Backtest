@@ -53,6 +53,16 @@ pub fn legacy_write(root: &str) -> Result<LegacyWritePermit> {
     StoreHandle::for_registered_root(std::path::Path::new(root))?.try_legacy_write()
 }
 
+/// Create the empty physical-v2 store for a genuinely new installation. Returns
+/// `Ok(false)` for any existing legacy/new store so recovery paths stay intact.
+pub(crate) fn initialize_empty_new_store(
+    data_root: &std::path::Path,
+    now: chrono::DateTime<chrono::Utc>,
+    limits: crate::data_integrity_ledger::ReconcileLimits,
+) -> Result<bool> {
+    writer::initialize_empty_new_store(data_root, now, limits)
+}
+
 /// Production admission follows the durable store selection. The returned
 /// shared generation permit must be acquired before the caller's CSV lock.
 pub fn runtime_write(root: &str) -> Result<RuntimeWritePermit> {

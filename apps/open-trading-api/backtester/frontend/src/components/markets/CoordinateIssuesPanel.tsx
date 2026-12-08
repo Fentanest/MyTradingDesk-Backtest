@@ -7,7 +7,7 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "@/lib/api/client";
 import {
-  candleMarketLabel, candlePeriodLabel, coordinateStateLabel, coordinateFailureText, getIngestionPage, issueKindLabel, issueKindNote, observationError,
+  candleMarketLabel, candlePeriodLabel, coordinateStateLabel, coordinateFailureText, getIngestionPage, issueKindLabel, issueKindNote, observationError, ownerDetailGate,
   type ObservationFreshness, type ObservationOwner, type ObservationPage, type ObservationView,
 } from "@/lib/api/ingestion-observability";
 import { useSymbolNames } from "@/lib/use-symbol-names";
@@ -54,9 +54,15 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
     if (window.location.hash === "#coordinate-issues") document.getElementById("coordinate-issues")?.scrollIntoView();
   }, [queryOwner, queryKind]);
 
+  const gate = ownerDetailGate(observations, freshness, owner);
   const load = useCallback(async (cursor?: string, signal?: AbortSignal) => {
     const mine = ++sequence.current;
     if (!cursor) { setTrail([]); cur.current = undefined; }
+    if (gate !== "ready") {
+      setPage(null); setError(""); setLoading(false);
+      setNotice(gate === "absent" ? "아직 수집 기록이 없습니다." : "");
+      return;
+    }
     setLoading(true); setNotice("");
     const filters: Record<string, string> = { held: "true" };
     if (kind) filters.issue_kind = kind;
@@ -72,7 +78,7 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
       if (!signal?.aborted && mine === sequence.current) { setPage(next); setError(""); setNotice(expired ? "목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다." : ""); }
     } catch (cause) { if (!signal?.aborted && mine === sequence.current) setError(observationError(cause)); }
     finally { if (!signal?.aborted && mine === sequence.current) setLoading(false); }
-  }, [owner, kind, timeframe, symbol]);
+  }, [owner, kind, timeframe, symbol, gate]);
 
   // 선택이 바뀌면 이전 행·cursor 를 버리고 첫 페이지부터 다시 읽는다.
   useEffect(() => {
