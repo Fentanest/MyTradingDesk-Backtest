@@ -175,7 +175,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{anyhow, Context, Result};
-use chrono::{Datelike, Duration, NaiveDate, Timelike, Utc, Weekday};
+use chrono::{Datelike, Duration, NaiveDate, TimeZone, Timelike, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1269,10 +1269,178 @@ pub fn to_store_candles(bars: &[OverseasCandle]) -> Vec<Candle> {
 /// settlement diagnostics. Their timestamps, OHLCV and volume are unchanged.
 pub(crate) fn settled_store_bars(
     bars: &[OverseasCandle],
-    _period: &str,
-    _now_ts: i64,
+    period: &str,
+    now_ts: i64,
 ) -> Vec<Candle> {
-    to_store_candles(bars)
+    if period != "D" {
+        return to_store_candles(bars);
+    }
+    let kept: Vec<OverseasCandle> = bars
+        .iter()
+        .filter(|candle| !is_unsettled_daily_bar(candle.ts, "D", now_ts))
+        .cloned()
+        .collect();
+    to_store_candles(&kept)
+}
+
+/// Incremental D 레그의 canonical 출력 필터.
+///
+/// `target_trading_date` 이후 행(관측용으로만 받은 당일 행)과 아직 저장 확정
+/// 전인 D 행을 제외한다. W/M/Y·분봉은 기존 [`to_store_candles`] 그대로다.
+fn filter_update_store_bars(
+    candles: &[OverseasCandle],
+    period: &str,
+    target_trading_date: &str,
+    now_ts: i64,
+) -> Vec<Candle> {
+    if period != "D" {
+        return to_store_candles(candles);
+    }
+    let kept: Vec<OverseasCandle> = candles
+        .iter()
+        .filter(|candle| {
+            candle.trading_date.as_str() <= target_trading_date
+                && !is_unsettled_daily_bar(candle.ts, "D", now_ts)
+        })
+        .cloned()
+        .collect();
+    to_store_candles(&kept)
+}
+
+/// 저장된 D 행 중 **정산 경계 이전 응답**(`proof.response_at <
+/// next_weekday(bucket_end) 09:30 ET`)으로 기록된 날짜.
+///
+/// 새 저장 경계를 적용하기 전에 이미 스토어에 남은 부분 거래량 행을 찾는다.
+/// `proof_id` 없는 레거시·비-`ls` 행은 오탐하지 않는다.
+fn premature_daily_bar_dates(root: &str, sym: &UsSymbol) -> Vec<NaiveDate> {
+    let today = Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    let path = match crate::us_ticker_identity::coords::detect_layout(root) {
+        Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }) => {
+            if let Some(key) = sym.security_key.as_deref() {
+                // 이미 해석된 생애 키가 있으면 심볼 역해석을 다시 타지 않는다.
+                let Ok(key) = key.parse::<crate::us_ticker_identity::UsSecurityKey>()
+                else {
+                    return Vec::new();
+                };
+                let Ok(path) =
+                    crate::us_ticker_identity::coords::by_id_csv_path(root, "D", &key)
+                else {
+                    return Vec::new();
+                };
+                path
+            } else {
+                // 키가 없는 호출은 **현재 활성 생애의 오늘 하루**로 해석한다.
+                // `NaiveDate::MIN` 전 기간 조회는 과거 재사용 생애와 겹쳐
+                // `same_symbol_exchange_ambiguous` 로 조용히 0건이 될 수 있다.
+                let Some((path, _)) =
+                    read_store_target(root, "D", &sym.symbol, today, today)
+                else {
+                    return Vec::new();
+                };
+                path
+            }
+        }
+        Ok(
+            crate::us_ticker_identity::coords::UsStoreLayout::LegacyV0
+            | crate::us_ticker_identity::coords::UsStoreLayout::Empty,
+        ) => csv_path(root, "D", &sym.symbol),
+        Err(_) => return Vec::new(),
+    };
+    if !crate::candle_wal::readable(&path) {
+        return Vec::new();
+    }
+    let Ok(rows) = crate::candle_csv::read(&path) else {
+        return Vec::new();
+    };
+    let mut proofs: BTreeMap<String, Option<i64>> = BTreeMap::new();
+    let mut dates = Vec::new();
+    for row in rows {
+        if row.source != "ls" || row.proof_id.is_empty() {
+            continue;
+        }
+        let Some(bar_date) = chrono::DateTime::from_timestamp(
+            crate::candle_store::normalize_daily_ts(row.candle.ts),
+            0,
+        )
+        .map(|dt| dt.date_naive())
+        else {
+            continue;
+        };
+        let response_at = *proofs.entry(row.proof_id.clone()).or_insert_with(|| {
+            std::fs::read(crate::candle_provenance::path(root, &row.proof_id))
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<crate::candle_provenance::Proof>(&bytes).ok()
+                })
+                .and_then(|proof| {
+                    proof
+                        .provider_proofs
+                        .iter()
+                        .filter_map(|p| {
+                            chrono::DateTime::parse_from_rfc3339(&p.response_at)
+                                .ok()
+                                .map(|at| at.timestamp())
+                        })
+                        .min()
+                })
+        });
+        if response_at.is_some_and(|at| at < daily_storage_settled_at(bar_date, "D")) {
+            dates.push(bar_date);
+        }
+    }
+    dates.sort_unstable();
+    dates.dedup();
+    dates
+}
+
+/// `target_already_complete` 로 스킵되는 기존 사용자 스토어의 미정산 D 행을
+/// durable retry 원장에 올린다. 각 종목의 최신 미정산 날짜 하나만 적재하고,
+/// 이미 활성 `retry_at` 이 있는 종목은 건드리지 않는다.
+fn enqueue_premature_daily_repairs(
+    root: &str,
+    st: &mut UsUpdateState,
+    universe: &[UsSymbol],
+    now_ts: i64,
+) -> usize {
+    let mut queued = 0;
+    for sym in universe {
+        let Some(date) = premature_daily_bar_dates(root, sym).last().copied() else {
+            continue;
+        };
+        if st
+            .daily_retries
+            .iter()
+            .any(|entry| entry.symbol == sym.symbol && !entry.retry_at.is_empty())
+        {
+            continue;
+        }
+        let trading_date = date.format("%Y-%m-%d").to_string();
+        let settle_at = daily_storage_settled_at(date, "D");
+        let retry_at = if now_ts >= settle_at {
+            now_ts
+        } else {
+            settle_at
+        };
+        st.daily_retries
+            .retain(|entry| entry.symbol != sym.symbol || entry.trading_date == trading_date);
+        st.daily_retries.push(UsDailyRetry {
+            symbol: sym.symbol.clone(),
+            exchcd: sym.exchcd.clone(),
+            exchange: sym.exchange.clone(),
+            trading_date,
+            first_seen_at: retry_rfc3339(now_ts),
+            retry_at: retry_rfc3339(retry_at),
+            outcome: "premature_daily_repair".into(),
+            ..Default::default()
+        });
+        queued += 1;
+    }
+    if queued > 0 {
+        save_update_state(root, st);
+    }
+    queued
 }
 
 /// 스토어 봉 → 응답용 LS 봉 모양. 세션·거래일·현지 벽시계를 **ts 에서 다시 판정**한다
@@ -1374,6 +1542,81 @@ pub fn full_session_settled_date(now_ts: i64) -> String {
     // "버킷 마지막 거래일 > 오늘" 의 참/거짓이 전 케이스 동일하다(회귀 테스트
     // `weekend_observation_keeps_settlement_judgements` 가 고정).
     last_weekday_on_or_before(date)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// LS g3204 미국 주식 기간봉(D/W/M/Y) 저장 확정 경계의 ET 시각.
+///
+/// `contracts/us-daily-settlement-contract.json` 의 `next_weekday(bucket_end)
+/// 09:30:00 ET` 와 같은 값이다. 2026-12-07 ET AAPL·NVDA 실측에서 ET 20:06 에도
+/// 거래량이 전체의 ~12~13% 부분치였고 익일 08:46:25 ET 조회에서 7.5~7.8배 야간
+/// 정산이 완료됐다. 09:30 ET 는 그 실측보다 43분 35초 늦은 단일 확정 경계다.
+pub const DAILY_STORAGE_SETTLEMENT_ET_HOUR: u32 = 9;
+pub const DAILY_STORAGE_SETTLEMENT_ET_MINUTE: u32 = 30;
+
+fn next_weekday_after(mut date: NaiveDate) -> NaiveDate {
+    date += Duration::days(1);
+    while matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
+        date += Duration::days(1);
+    }
+    date
+}
+
+fn prev_weekday_before(mut date: NaiveDate) -> NaiveDate {
+    date -= Duration::days(1);
+    while matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
+        date -= Duration::days(1);
+    }
+    date
+}
+
+/// `bar_date`(ET 달력일)의 기간봉 버킷이 저장 확정되는 절대 시각.
+///
+/// 버킷 마지막 거래일의 **다음 평일** 09:30 ET 다. 달력(휴장)은 보지 않는다 —
+/// `bucket_final_trading_day` 와 같이 주말만 건너뛰는 순수 규칙이다.
+pub fn daily_storage_settled_at(bar_date: NaiveDate, period: &str) -> i64 {
+    let bucket_end = crate::candle_store::bucket_final_trading_day(bar_date, period);
+    let settle_day = next_weekday_after(bucket_end);
+    chrono_tz::America::New_York
+        .from_local_datetime(
+            &settle_day
+                .and_hms_opt(
+                    DAILY_STORAGE_SETTLEMENT_ET_HOUR,
+                    DAILY_STORAGE_SETTLEMENT_ET_MINUTE,
+                    0,
+                )
+                .expect("valid ET 09:30:00"),
+        )
+        .single()
+        .expect("ET 09:30 is unambiguous")
+        .timestamp()
+}
+
+fn daily_storage_settled_date_naive(now_ts: i64) -> NaiveDate {
+    let local = chrono::DateTime::from_timestamp(now_ts, 0)
+        .unwrap_or_else(Utc::now)
+        .with_timezone(&chrono_tz::America::New_York);
+    let is_weekend = matches!(local.weekday(), Weekday::Sat | Weekday::Sun);
+    let minute_of_day = local.hour() * 60 + local.minute();
+    let cutoff_min =
+        DAILY_STORAGE_SETTLEMENT_ET_HOUR * 60 + DAILY_STORAGE_SETTLEMENT_ET_MINUTE;
+    let latest_settle_weekday = if is_weekend {
+        last_weekday_on_or_before(local.date_naive())
+    } else if minute_of_day >= cutoff_min {
+        local.date_naive()
+    } else {
+        prev_weekday_before(local.date_naive())
+    };
+    prev_weekday_before(latest_settle_weekday)
+}
+
+/// 마지막으로 **저장 확정된** 기간봉(D/W/M/Y)의 bar_date(YYYY-MM-DD).
+///
+/// `daily_storage_settled_at` 의 역함수다. ET 09:30 경계를 지나야 그 전 평일 봉이
+/// 확정되므로, `full_session_settled_date`(ET 20:00)보다 항상 하루 이르다.
+pub fn daily_storage_settled_date(now_ts: i64) -> String {
+    daily_storage_settled_date_naive(now_ts)
         .format("%Y-%m-%d")
         .to_string()
 }
@@ -3002,6 +3245,8 @@ async fn backfill_symbol_period(
         let started = Utc::now();
         let today = if crate::candle_store::minute_ncnt(period).is_some() {
             full_session_settled_date(started.timestamp()).replace('-', "")
+        } else if period == "D" {
+            daily_storage_settled_date(started.timestamp()).replace('-', "")
         } else {
             us_session::today_local_yyyymmdd()
         };
@@ -3938,6 +4183,17 @@ async fn update_symbol_period(
             .await;
         }
         let edate = incremental_daily_end(target_trading_date, observe_trading_date);
+        let now_ts = weekend_now.unwrap_or_else(|| Utc::now().timestamp());
+        // 이미 저장된 미정산 D 행이 있으면 그 가장 이른 날짜까지 창을 넓혀
+        // 정산된 거래량 + 새 proof 로 한 번 덮어쓴다. 정상 스토어에서는 0건이다.
+        let premature_earliest = if period == "D" {
+            premature_daily_bar_dates(&state.data_root, sym)
+                .into_iter()
+                .filter(|date| date.format("%Y-%m-%d").to_string().as_str() <= target_trading_date)
+                .min()
+        } else {
+            None
+        };
         // 일봉 계열은 진행 중 버킷을 덮도록 창을 넓게 잡는다(W 400 / M 1200 / Y 4000일).
         let back_days: i64 = match period {
             "W" => 400,
@@ -3947,8 +4203,14 @@ async fn update_symbol_period(
             // 근거와 세 가지 실패 모드는 [`catch_up_back_days`] 문서에 있다.
             _ => {
                 let store_to = coverage(&state.data_root, period, &sym.symbol).map(|(_, to)| to);
-                let (back, over_cap) =
+                let (mut back, over_cap) =
                     catch_up_back_days(daily_back_days, store_to.as_deref(), &edate);
+                if let Some(earliest) = premature_earliest {
+                    if let Ok(end) = NaiveDate::parse_from_str(&edate, "%Y%m%d") {
+                        let needed = (end - earliest).num_days() + 1;
+                        back = back.max(needed).min(CATCH_UP_MAX_BACK_DAYS);
+                    }
+                }
                 if over_cap {
                     tracing::warn!(
                         "us candle update {} {period}: 스토어 최신 {} 이후 결손이 한 레그 상한\
@@ -3990,7 +4252,12 @@ async fn update_symbol_period(
         });
         let verified_target_zero_volume =
             period == "D" && verified_daily_zero(&fetched, target_trading_date);
-        let bars = to_store_candles(&fetched.candles);
+        let bars = filter_update_store_bars(
+            &fetched.candles,
+            period,
+            target_trading_date,
+            now_ts,
+        );
         // `target_universe` attaches keys only for lives already in the map, so
         // an unregistered ticker's first leg still arrives with `None`. Resolve
         // its provisional/pre-existing `by-id` life before classification (a
@@ -4031,9 +4298,13 @@ async fn update_symbol_period(
         if write_symbol.security_key.is_none() {
             write_symbol.security_key = security_key;
         }
-        let write = merge_write_for_symbol(&state.data_root, period, &write_symbol, &bars);
-        let stored_rows = if complete { write.await? } else {
-            crate::candle_wal::collection_scope(String::new(), write).await?
+        let stored_rows = if bars.is_empty() {
+            0
+        } else {
+            let write = merge_write_for_symbol(&state.data_root, period, &write_symbol, &bars);
+            if complete { write.await? } else {
+                crate::candle_wal::collection_scope(String::new(), write).await?
+            }
         };
         anyhow::ensure!(complete, "ls_no_data_without_proof: exact due target row missing or duplicated");
         if let Some(admission) = &weekend_admission {
@@ -4312,7 +4583,9 @@ fn update_periods() -> Vec<String> {
 
 #[cfg(test)]
 fn build_requested_update_legs(plan: &UpdatePlan, date: NaiveDate, minute_members: &[UsSymbol]) -> Vec<UpdateLeg> {
-    build_update_legs_for_periods(plan, date, minute_members, &["1m".into()])
+    // 그 날짜 봉이 저장 확정되는 순간을 관측 시각으로 고정하면 D 목표일 == date 다.
+    let now = daily_storage_settled_at(date, "D");
+    build_update_legs_for_periods(plan, date, minute_members, &["1m".into()], now)
 }
 
 fn build_update_legs_for_periods(
@@ -4320,7 +4593,12 @@ fn build_update_legs_for_periods(
     target_date: NaiveDate,
     minute_members: &[UsSymbol],
     minutes: &[String],
+    now_ts: i64,
 ) -> Vec<UpdateLeg> {
+    // 분봉 캠페인 기준일은 ET 20:00(`full_session_settled_date`) 그대로 두고,
+    // D 레그만 저장 확정된 마지막 평일로 분리한다. 정규 16:00 런에서는 둘이 같고,
+    // 20:05~익일 09:29 ET 런에서는 D 가 하루 이르다.
+    let daily_target = target_date.min(daily_storage_settled_date_naive(now_ts));
     let mut legs = vec![];
     let mut add = |symbol: &UsSymbol, period: &str, tier, daily_back_days| {
         let tf = if crate::candle_store::minute_ncnt(period).is_some() {
@@ -4329,6 +4607,7 @@ fn build_update_legs_for_periods(
             period
         };
         let timeframe = crate::candle_expectations::Timeframe::parse(tf).expect("collection timeframe");
+        let leg_target = if period == "D" { daily_target } else { target_date };
         legs.push(UpdateLeg {
             completion: None,
             symbol: symbol.clone(),
@@ -4336,8 +4615,8 @@ fn build_update_legs_for_periods(
             security_key: symbol.security_key.clone(),
             tier,
             daily_back_days,
-            target_date: target_date.to_string(),
-            bucket_id: timeframe.label(target_date),
+            target_date: leg_target.to_string(),
+            bucket_id: timeframe.label(leg_target),
         });
     };
     for sym in &plan.hot {
@@ -4685,19 +4964,26 @@ fn retry_slot_epoch(trading_date: &str, hh: u32, mm: u32) -> Option<i64> {
 }
 
 fn next_daily_retry_at(trading_date: &str, now: i64, row_seen: bool) -> Option<i64> {
-    let next = DAILY_RETRY_ET_SLOTS
-        .iter()
-        .filter(|(hh, _)| !row_seen || *hh == 20)
-        .filter_map(|(hh, mm)| retry_slot_epoch(trading_date, *hh, *mm))
-        .find(|candidate| *candidate > now);
-    if next.is_none() && row_seen && full_session_settled_date(now).as_str() >= trading_date {
-        // 정규 런이 16:00 전에 시작했지만 20:00 뒤 끝난 경우, 그 런은 당일 행을
-        // provisional로 관측만 하고 canonical store에는 쓰지 않았다. 다음 30초
-        // worker가 D-only 승격 페치를 즉시 수행하게 한다.
-        Some(now + 1)
-    } else {
-        next
+    let settle_at = NaiveDate::parse_from_str(trading_date, "%Y-%m-%d")
+        .ok()
+        .map(|date| daily_storage_settled_at(date, "D"));
+    if row_seen {
+        return settle_at.map(|settle_at| {
+            if now < settle_at {
+                // 중간 폴링 없이 익일 평일 09:30 ET 1회 승격만 대기한다.
+                settle_at
+            } else {
+                // 장기 런이 정산 경계를 넘겼다면 즉시 승격한다.
+                now + 1
+            }
+        });
     }
+    let settle_at = settle_at?;
+    DAILY_RETRY_ET_SLOTS
+        .iter()
+        .filter_map(|(hh, mm)| retry_slot_epoch(trading_date, *hh, *mm))
+        .chain(std::iter::once(settle_at))
+        .find(|candidate| *candidate > now)
 }
 
 fn retry_error_message(raw: &str) -> String {
@@ -4995,6 +5281,7 @@ fn plan_daily_update_work(
     target: NaiveDate,
     start_symbol: Option<&str>,
     minute_cursor: &str,
+    now_ts: i64,
 ) -> Result<(UpdatePlan, Vec<UpdateLeg>)> {
     if let Some(symbol) = start_symbol {
         // The catalog is sorted; if the symbol was removed, start at its
@@ -5004,7 +5291,7 @@ fn plan_daily_update_work(
     }
     let plan = target_plan(universe);
     let minutes = minute_periods(root)?;
-    let mut legs = build_update_legs_for_periods(&plan, target, &plan.hot, &minutes);
+    let mut legs = build_update_legs_for_periods(&plan, target, &plan.hot, &minutes, now_ts);
     legs.retain(|leg| {
         leg.period == "D" || (crate::candle_store::minute_ncnt(&leg.period).is_some()
             && minute_leg_admitted(root, &leg.symbol.symbol, &leg.period))
@@ -5165,7 +5452,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             };
             let scope_widened = || -> Result<bool> {
                 let universe = target_universe(&state.data_root)?;
-                let (_, legs) = plan_daily_update_work(&state.data_root, universe, target_date, None, "")?;
+                let (_, legs) = plan_daily_update_work(&state.data_root, universe, target_date, None, "", now)?;
                 let (_, frozen): (UpdatePlan, Vec<UpdateLeg>) =
                     crate::candle_due::thaw_work(&state.data_root, &previous.frozen_work_ref)?;
                 let visited: HashSet<_> = frozen.iter().map(|leg| {
@@ -5181,6 +5468,21 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                 }
             };
             if !widened {
+                // 기존 사용자 스토어에 남은 미정산 D 행은 이 캠페인이 이미
+                // "완료"로 끝났더라도 정산 경계 뒤에서 한 번 덮어써야 한다.
+                match target_universe(&state.data_root) {
+                    Ok(universe) => {
+                        enqueue_premature_daily_repairs(
+                            &state.data_root,
+                            &mut previous,
+                            &universe,
+                            now,
+                        );
+                    }
+                    Err(error) => tracing::warn!(
+                        "US completed campaign: premature daily rescan unavailable: {error:#}"
+                    ),
+                }
                 previous.running = false;
                 previous.execution_settled = true;
                 previous.stopped_because = "target_already_complete".into();
@@ -5239,7 +5541,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         };
         let (plan, legs) = match plan_daily_update_work(
             &state.data_root, universe.clone(), target_date,
-            st.replacement_start_symbol.as_deref(), &st.minute_cursor,
+            st.replacement_start_symbol.as_deref(), &st.minute_cursor, now,
         ) {
             Ok(work) => work,
             Err(error) => {
@@ -5528,7 +5830,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             extra: BTreeMap::new(),
         };
         let attempt_now = Utc::now().timestamp();
-        let settled_target = full_session_settled_date(attempt_now);
+        let settled_target = daily_storage_settled_date(attempt_now);
         let promote = settled_target.as_str() >= retry.trading_date.as_str();
         let storage_target = if promote {
             retry.trading_date.as_str()
@@ -5558,7 +5860,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                     entry.symbol != retry.symbol || entry.trading_date != retry.trading_date
                 });
                 tracing::info!(
-                    "us candle D retry 승격: {}/{} ET 20:00 경계 이후 canonical 저장",
+                    "us candle D retry 승격: {}/{} 익일 ET 09:30 정산 경계 이후 canonical 저장",
                     retry.symbol,
                     retry.trading_date
                 );
@@ -6724,15 +7026,14 @@ fn daily_retry_tick(
 /// 미장 일봉 계열 봉이 **미확정(진행 중)** 인가 — ET 기준.
 ///
 /// 국장 `candle_store::is_unsettled_daily_bar` 는 KST 벽시계 + venue 정산 시각이라
-/// 그대로 쓸 수 없다. 미장의 정산 시각은 거래일 경계인 **ET 20:00** 하나이고, 그
-/// 순간이 [`full_session_settled_date`] 에 이미 접혀 있다. 그래서 판정은 한 줄이다:
+/// 그대로 쓸 수 없다. 미장 g3204 기간봉의 저장 확정 시각은
+/// [`daily_storage_settled_at`] 의 **`next_weekday(bucket_end) 09:30:00 ET`** 하나다.
+/// 2026-12-07 ET 실측에서 ET 20:06 에도 거래량이 부분치였으므로 ET 20:00 을
+/// 확정 경계로 쓰지 않는다.
 ///
-/// > 이 봉이 속한 버킷의 **마지막 거래일**이 방금 닫힌 거래일보다 뒤면 진행 중이다.
-///
-/// - D 08-07 봉을 08-07 ET 20:05 에 보면 → `08-07 > 08-07` 거짓 = **확정**.
-///   (국장에서 "봉 날짜 < 오늘" 날짜 비교가 마감 후 확정봉을 8시간 버렸던 함정을
-///   여기서 재현하지 않는다.)
-/// - 수요일에 보는 그 주의 W 봉 → 버킷 마지막 거래일(금) > 수 = **미확정**.
+/// - D 08-07 봉을 08-10(월) 09:29:59 ET 에 보면 → 미확정.
+/// - 같은 봉을 08-10 09:30:00 ET 에 보면 → 확정.
+/// - 수요일에 보는 그 주의 W 봉 → 버킷 마지막 거래일(금)의 다음 평일(월) 09:30 전 = 미확정.
 /// - 지난 주/달/해 봉 → 항상 확정.
 ///
 /// 버킷 마지막 거래일 계산은 국장 [`crate::candle_store::bucket_final_trading_day`]
@@ -6741,11 +7042,7 @@ pub fn is_unsettled_daily_bar(ts: i64, period: &str, now_ts: i64) -> bool {
     let Some(bar_date) = chrono::DateTime::from_timestamp(ts, 0).map(|dt| dt.date_naive()) else {
         return false;
     };
-    let Ok(today) = NaiveDate::parse_from_str(&full_session_settled_date(now_ts), "%Y-%m-%d")
-    else {
-        return false;
-    };
-    crate::candle_store::bucket_final_trading_day(bar_date, period) > today
+    now_ts < daily_storage_settled_at(bar_date, period)
 }
 
 /// ET 벽시계 문자열(`YYYY-MM-DD HH:MM:SS`) — 로그/응답용.
@@ -7289,10 +7586,18 @@ mod tests {
     }
 
     #[test]
-    fn daily_no_row_retry_is_bounded_through_et_2000_and_durable_state_is_redacted() {
+    fn daily_no_row_retry_is_bounded_through_next_weekday_0930_and_durable_state_is_redacted() {
         let et = |hh, mi| {
             et_epoch(
                 NaiveDate::from_ymd_opt(2026, 8, 7)
+                    .unwrap()
+                    .and_hms_opt(hh, mi, 0)
+                    .unwrap(),
+            )
+        };
+        let monday = |hh, mi| {
+            et_epoch(
+                NaiveDate::from_ymd_opt(2026, 8, 10)
                     .unwrap()
                     .and_hms_opt(hh, mi, 0)
                     .unwrap(),
@@ -7314,16 +7619,25 @@ mod tests {
             next_daily_retry_at("2026-08-07", et(19, 1), false),
             Some(et(20, 0))
         );
-        assert_eq!(next_daily_retry_at("2026-08-07", et(20, 1), false), None);
         assert_eq!(
-            next_daily_retry_at("2026-08-07", et(16, 10), true),
-            Some(et(20, 0)),
-            "provisional 행을 봤으면 중간 조회를 건너뛰고 승격 경계만 기다린다"
+            next_daily_retry_at("2026-08-07", et(20, 1), false),
+            Some(monday(9, 30)),
+            "금요일 행이 없으면 다음 평일 09:30 ET 정산 슬롯까지 유한하다"
         );
         assert_eq!(
-            next_daily_retry_at("2026-08-07", et(20, 1), true),
-            Some(et(20, 1) + 1),
-            "16시 전에 시작한 장기 런도 20시 뒤 즉시 D-only 승격을 이어야 한다"
+            next_daily_retry_at("2026-08-07", monday(9, 31), false),
+            None,
+            "정산 슬롯도 지나면 공휴일 등에서 무한 루프를 만들지 않는다"
+        );
+        assert_eq!(
+            next_daily_retry_at("2026-08-07", et(16, 10), true),
+            Some(monday(9, 30)),
+            "provisional 행을 봤으면 중간 조회 없이 익일 평일 09:30 ET 승격만 기다린다"
+        );
+        assert_eq!(
+            next_daily_retry_at("2026-08-07", monday(9, 31), true),
+            Some(monday(9, 31) + 1),
+            "정산 경계를 넘긴 장기 런은 즉시 승격한다"
         );
 
         let redacted = retry_error_message(
@@ -7489,10 +7803,10 @@ mod tests {
         assert_ne!(full_session_settled_date(fire(2026, 8, 11)), "2026-08-11");
     }
 
-    /// (A3) 주말 소급이 [`is_unsettled_daily_bar`] 의 확정/미확정 판정을 바꾸지
-    /// 않는다 — 비교 상대 `bucket_final_trading_day` 가 주말을 반환하지 않으므로
-    /// "버킷 마지막 거래일 > 오늘"의 참/거짓이 소급 전과 전 케이스 동일하다.
-    /// include_today=0 필터가 주말에 확정 금요봉을 버리거나 미확정 봉을 확정으로
+    /// (A3) 주말 소급과 새 저장 확정 경계(`next_weekday(bucket_end) 09:30 ET`)가
+    /// [`is_unsettled_daily_bar`] 판정을 흔들지 않는다. 금요일 봉은 금 20:05·토
+    /// 09:30·일 16:00·월 09:29:59 ET 모두 미확정이고 월 09:30:00 ET 부터 확정이다.
+    /// include_today=0 필터가 그 전에 확정 금요봉을 버리거나 미확정 봉을 확정으로
     /// 내보내면 이 테스트가 깨진다.
     #[test]
     fn weekend_observation_keeps_settlement_judgements() {
@@ -7504,19 +7818,22 @@ mod tests {
                     .unwrap(),
             )
         };
-        // 금요일(08-14) D 확정봉 — 토 21:00 / 일 16:00 관찰 모두 확정 유지.
+        // 금요일(08-14) D 봉은 월요일(08-17) 09:30 ET 에 확정된다.
+        for now in [
+            at(2026, 8, 14, 20, 5),
+            at(2026, 8, 15, 9, 30),
+            at(2026, 8, 16, 16, 0),
+            at(2026, 8, 17, 9, 29),
+        ] {
+            assert!(is_unsettled_daily_bar(bar_ts(2026, 8, 14), "D", now));
+        }
         assert!(!is_unsettled_daily_bar(
             bar_ts(2026, 8, 14),
             "D",
-            at(2026, 8, 15, 21, 0)
+            at(2026, 8, 17, 9, 30)
         ));
-        assert!(!is_unsettled_daily_bar(
-            bar_ts(2026, 8, 14),
-            "D",
-            at(2026, 8, 16, 16, 0)
-        ));
-        // 방금 끝난 주(08-10~14)의 W 봉(수요일 스탬프) — 주말 관찰에서 확정이다.
-        assert!(!is_unsettled_daily_bar(
+        // 방금 끝난 주(08-10~14)의 W 봉(수요일 스탬프)도 같은 경계를 쓴다.
+        assert!(is_unsettled_daily_bar(
             bar_ts(2026, 8, 12),
             "W",
             at(2026, 8, 15, 21, 0)
@@ -7746,7 +8063,15 @@ mod tests {
         crate::collection_targets::test_admit(&root, &[], &["A", "B", "C", "D"]);
         let universe = target_universe(&root).unwrap();
         let old_target = NaiveDate::from_ymd_opt(2026, 9, 3).unwrap();
-        let (plan, legs) = plan_daily_update_work(&root, universe.clone(), old_target, None, "").unwrap();
+        let (plan, legs) = plan_daily_update_work(
+            &root,
+            universe.clone(),
+            old_target,
+            None,
+            "",
+            daily_storage_settled_at(old_target, "D"),
+        )
+        .unwrap();
         let reference = crate::candle_due::freeze_work(&root, &(&plan, &legs)).unwrap();
         let mut st = UsUpdateState {
             campaign_id: "us-equity-old".into(),
@@ -7769,13 +8094,21 @@ mod tests {
         let archive: SupersededDailyCampaign = crate::candle_due::thaw_work(&root, &summary.archive_ref).unwrap();
         assert_eq!(archive.state.frozen_work_ref, reference);
         let target = NaiveDate::parse_from_str(&replacement.target_date, "%Y-%m-%d").unwrap();
-        let (_, new_legs) = plan_daily_update_work(&root, universe, target, replacement.replacement_start_symbol.as_deref(), "").unwrap();
+        let (_, new_legs) = plan_daily_update_work(
+            &root,
+            universe,
+            target,
+            replacement.replacement_start_symbol.as_deref(),
+            "",
+            now.timestamp(),
+        )
+        .unwrap();
         let order: Vec<_> = new_legs.iter().take_while(|leg| leg.period == "D")
             .map(|leg| leg.symbol.symbol.as_str()).collect();
         assert_eq!(order, ["C", "D", "A", "B"]);
         assert!(new_legs[order.len()..].iter().all(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some()));
         let (_, rotated) = plan_daily_update_work(
-            &root, target_universe(&root).unwrap(), target, None, "B:1m",
+            &root, target_universe(&root).unwrap(), target, None, "B:1m", now.timestamp(),
         ).unwrap();
         let minutes: Vec<_> = rotated.iter().skip(order.len()).map(minute_order_key).collect();
         assert_eq!(minutes[0], "B:30m");
@@ -8939,11 +9272,11 @@ mod tests {
         ));
     }
 
-    /// 미확정 판정은 ET 20:00 정산 기준이다 — 방금 닫힌 거래일 봉은 **확정**이어야
-    /// 한다(국장에서 "봉 날짜 < 오늘" 날짜 비교가 마감 후 확정봉을 8시간 버렸던
-    /// 그 함정의 미장 판).
+    /// 일봉 계열 확정 판정은 `next_weekday(bucket_end) 09:30 ET` 다. 방금 닫힌
+    /// 거래일(ET 20:00) 봉도 익일 평일 09:30 ET 전에는 미확정이다(2026-12-07 실측:
+    /// ET 20:06 거래량이 부분치).
     #[test]
-    fn settled_bar_of_the_just_closed_day_is_not_unsettled() {
+    fn daily_bar_is_settled_only_after_next_weekday_0930_et() {
         let et = |y, m, d, hh, mi| {
             et_epoch(
                 NaiveDate::from_ymd_opt(y, m, d)
@@ -8960,8 +9293,9 @@ mod tests {
                 .and_utc()
                 .timestamp()
         };
-        let now = et(2026, 8, 7, 20, 5); // 08-07(금) 거래일이 방금 닫혔다
-        assert!(!is_unsettled_daily_bar(bar_ts(2026, 8, 7), "D", now));
+        let now = et(2026, 8, 7, 20, 5); // 08-07(금) 거래일이 닫혔지만 정산 전
+        assert!(is_unsettled_daily_bar(bar_ts(2026, 8, 7), "D", now));
+        // 08-06(목) 봉은 08-07(금) 09:30 ET 에 이미 확정됐다.
         assert!(!is_unsettled_daily_bar(bar_ts(2026, 8, 6), "D", now));
         // 아직 오지 않은 거래일 봉은 미확정.
         assert!(is_unsettled_daily_bar(bar_ts(2026, 8, 10), "D", now));
@@ -8969,19 +9303,501 @@ mod tests {
         let intraday = et(2026, 8, 7, 11, 0);
         assert!(is_unsettled_daily_bar(bar_ts(2026, 8, 7), "D", intraday));
         // **진행 중 W/M/Y 버킷**: 수요일에 보는 그 주 주봉은 아직 안 끝났다.
-        // (버킷 마지막 거래일 == 금요일 > 방금 닫힌 거래일 == 수요일)
         let wed = et(2026, 8, 5, 21, 0);
         assert!(
             is_unsettled_daily_bar(bar_ts(2026, 8, 3), "W", wed),
             "진행 중 주봉"
         );
-        // 그 주 금요일 마감 뒤에는 확정된다.
-        assert!(!is_unsettled_daily_bar(bar_ts(2026, 8, 3), "W", now));
+        // 그 주 금요일 봉도 다음 평일 09:30 ET 전에는 미확정이다.
+        assert!(is_unsettled_daily_bar(bar_ts(2026, 8, 3), "W", now));
+        assert!(!is_unsettled_daily_bar(
+            bar_ts(2026, 8, 3),
+            "W",
+            et(2026, 8, 10, 9, 30)
+        ));
         // 지난 주/달/해 봉은 언제 봐도 확정이다.
         assert!(!is_unsettled_daily_bar(bar_ts(2026, 7, 27), "W", now));
         assert!(!is_unsettled_daily_bar(bar_ts(2025, 6, 15), "Y", now));
-        // 올해 연봉은 12월 마지막 평일 전까지 진행 중이다.
+        // 올해 연봉은 12월 마지막 평일의 다음 평일 09:30 ET 전까지 진행 중이다.
         assert!(is_unsettled_daily_bar(bar_ts(2026, 3, 2), "Y", now));
+    }
+
+    /// 계약 정본(`us-daily-settlement-contract.json`)의 16개 case 전수를 실제
+    /// 경계 함수와 대조한다. 파일이 없거나 case 가 줄면 skip 없이 실패한다.
+    #[test]
+    fn us_daily_settlement_contract_matches_storage_boundary() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../contracts/us-daily-settlement-contract.json"
+        );
+        let raw = std::fs::read_to_string(path).expect("us daily settlement contract");
+        let doc: serde_json::Value = serde_json::from_str(&raw).expect("contract json");
+        assert_eq!(doc["version"], 1);
+        assert_eq!(doc["timezone"], "America/New_York");
+        assert_eq!(doc["extends"], "us-session-contract.json");
+        assert_eq!(doc["provider"], "LS");
+        assert_eq!(doc["tr"], "g3204");
+        assert_eq!(doc["market"], "us");
+        assert_eq!(doc["asset_class"], "equity");
+        assert_eq!(doc["periods"], serde_json::json!(["D", "W", "M", "Y"]));
+        let storage = &doc["us_equity_daily_storage_settlement"];
+        assert_eq!(storage["mode"], "next_weekday_et_hhmm");
+        assert_eq!(storage["hour"], 9);
+        assert_eq!(storage["minute"], 30);
+        assert_eq!(storage["et_minute_of_day"], 570);
+        assert_eq!(storage["et_wall_clock"], "09:30:00");
+        assert_eq!(storage["calendar_independent"], true);
+        assert!(storage["holiday_unsettled_recovery"]["bt"].is_string());
+        assert!(storage["holiday_unsettled_recovery"]["wts"].is_string());
+        let cases = doc["cases"].as_array().expect("cases array");
+        assert_eq!(cases.len(), 16);
+        for case in cases {
+            let id = case["id"].as_str().expect("case id");
+            let bar_date = NaiveDate::parse_from_str(
+                case["bar_date"].as_str().expect("bar_date"),
+                "%Y-%m-%d",
+            )
+            .expect("bar_date format");
+            let period = case["period"].as_str().expect("period");
+            let bucket_end = NaiveDate::parse_from_str(
+                case["bucket_end"].as_str().expect("bucket_end"),
+                "%Y-%m-%d",
+            )
+            .expect("bucket_end format");
+            let settled_at_ts = case["settled_at_ts"].as_i64().expect("settled_at_ts");
+            let received_at_ts = case["received_at_ts"].as_i64().expect("received_at_ts");
+            let settled = case["settled"].as_bool().expect("settled");
+            assert_eq!(
+                crate::candle_store::bucket_final_trading_day(bar_date, period),
+                bucket_end,
+                "{id}: bucket_end"
+            );
+            assert_eq!(
+                daily_storage_settled_at(bar_date, period),
+                settled_at_ts,
+                "{id}: settled_at_ts"
+            );
+            let ts = bar_date.and_hms_opt(0, 0, 0).expect("midnight").and_utc().timestamp();
+            assert_eq!(
+                is_unsettled_daily_bar(ts, period, received_at_ts),
+                !settled,
+                "{id}: settlement verdict"
+            );
+            if period == "D" {
+                assert_eq!(
+                    (bar_date.format("%Y-%m-%d").to_string()
+                        <= daily_storage_settled_date(received_at_ts)),
+                    settled,
+                    "{id}: settled date"
+                );
+            }
+        }
+    }
+
+    /// 저장 전 필터는 미정산 D 행만 제외한다. 16:05·20:05·익일 09:29:59 ET 의
+    /// 당일 D 는 빠지고 09:30:00 ET 부터 들어간다(분봉·W/M/Y 는 불변).
+    #[test]
+    fn daily_storage_filters_exclude_only_unsettled_d_rows() {
+        let at = |y, m, d, hh, mi| {
+            et_epoch(
+                NaiveDate::from_ymd_opt(y, m, d)
+                    .unwrap()
+                    .and_hms_opt(hh, mi, 0)
+                    .unwrap(),
+            )
+        };
+        let today = daily_overseas_bar(bar_ts(2026, 12, 7), "20261207");
+        let prior = daily_overseas_bar(bar_ts(2026, 12, 4), "20261204");
+        let rows = [today.clone(), prior.clone()];
+        for now in [
+            at(2026, 12, 7, 16, 5),
+            at(2026, 12, 7, 20, 5),
+            at(2026, 12, 8, 9, 29),
+        ] {
+            let kept: Vec<i64> = settled_store_bars(&rows, "D", now)
+                .iter()
+                .map(|candle| candle.ts)
+                .collect();
+            assert_eq!(kept, vec![bar_ts(2026, 12, 4)]);
+            let filtered: Vec<i64> =
+                filter_update_store_bars(&rows, "D", "2026-12-07", now)
+                    .iter()
+                    .map(|candle| candle.ts)
+                    .collect();
+            assert_eq!(filtered, vec![bar_ts(2026, 12, 4)]);
+        }
+        let settled_at = at(2026, 12, 8, 9, 30);
+        let kept: Vec<i64> = settled_store_bars(&rows, "D", settled_at)
+            .iter()
+            .map(|candle| candle.ts)
+            .collect();
+        assert_eq!(kept, vec![bar_ts(2026, 12, 7), bar_ts(2026, 12, 4)]);
+        assert_eq!(
+            filter_update_store_bars(&rows, "D", "2026-12-07", settled_at).len(),
+            2
+        );
+        // W/M/Y 는 저장 전 필터를 적용하지 않는다.
+        for period in ["W", "M", "Y"] {
+            assert_eq!(settled_store_bars(&rows, period, at(2026, 12, 7, 16, 5)).len(), 2);
+        }
+        // 분봉도 그대로다.
+        let minute = from_store_candle(
+            &Candle::new(at(2026, 12, 7, 15, 59), 1.0, 1.0, 1.0, 1.0, 1.0),
+            true,
+        );
+        assert_eq!(
+            settled_store_bars(std::slice::from_ref(&minute), "1m", at(2026, 12, 7, 16, 5)).len(),
+            1
+        );
+        // 추수감사절(2026-11-26) 09:30 ET 에 11-25 봉이 부분 거래량으로 1회 저장돼도,
+        // 다음 영업일(11-27) 30일 재조회 창은 정산된 11-25 행을 포함해 Upsert 로 덮는다.
+        assert!(
+            us_session::shift_yyyymmdd("20261127", -UPDATE_HOT_DAILY_BACK_DAYS).as_str()
+                <= "20261125"
+        );
+        let holiday = daily_overseas_bar(bar_ts(2026, 11, 25), "20261125");
+        let kept = filter_update_store_bars(
+            std::slice::from_ref(&holiday),
+            "D",
+            "2026-11-27",
+            at(2026, 11, 27, 16, 0),
+        );
+        assert_eq!(kept.len(), 1);
+    }
+
+    /// 20:05·주말 런은 분봉 레그 목표일(방금 닫힌 날)과 D 레그 목표일(정산 완료된
+    /// 이전 평일)을 분리한다. 16:00 정기 런에서는 둘이 같다.
+    #[test]
+    fn daily_plan_separates_minute_and_daily_targets_after_full_session_close() {
+        let root_dir = tmp_root("daily-plan-split");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+        let universe = target_universe(&root).unwrap();
+        let target = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let (_, legs) = plan_daily_update_work(
+            &root,
+            universe.clone(),
+            target,
+            None,
+            "",
+            et_epoch(
+                NaiveDate::from_ymd_opt(2026, 12, 7)
+                    .unwrap()
+                    .and_hms_opt(20, 5, 0)
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+        assert!(legs.iter().any(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some()));
+        for leg in legs.iter().filter(|leg| leg.period == "D") {
+            assert_eq!(leg.target_date, "2026-12-04", "{}", leg.symbol.symbol);
+            assert_eq!(leg.bucket_id, "2026-12-04");
+        }
+        for leg in legs.iter().filter(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some()) {
+            assert_eq!(leg.target_date, "2026-12-07", "{} {}", leg.symbol.symbol, leg.period);
+        }
+        // 평일 ET 16:00 정기 런의 캠페인 목표일은 직전 평일이고 D 도 같다.
+        let regular_target = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let (_, regular) = plan_daily_update_work(
+            &root,
+            universe,
+            regular_target,
+            None,
+            "",
+            et_epoch(
+                NaiveDate::from_ymd_opt(2026, 12, 7)
+                    .unwrap()
+                    .and_hms_opt(16, 0, 0)
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+        for leg in regular.iter().filter(|leg| leg.period == "D") {
+            assert_eq!(leg.target_date, "2026-12-04");
+            assert_eq!(leg.bucket_id, "2026-12-04");
+        }
+    }
+
+    /// LS g3204 응답 proof(테스트). `merge_write_for_symbol` 의 provenance 캡처가
+    /// 실제 WAL/proof 를 만들도록 response_at 만 바꿔 재사용한다.
+    fn g3204_test_proof(response_at: &str) -> crate::candle_ingestion::ProviderProof {
+        let raw = r#"{"rsp_cd":"00000","g3204OutBlock1":[]}"#.to_string();
+        crate::candle_ingestion::ProviderProof {
+            provider: "ls".into(),
+            endpoint_tr: "g3204".into(),
+            request_date_start: "20260101".into(),
+            request_date_end: "20261231".into(),
+            raw_response: raw.clone(),
+            response_hash: crate::candle_csv::sha(raw.as_bytes()),
+            response_at: response_at.into(),
+            http_status: 200,
+            provider_code: "00000".into(),
+            ..Default::default()
+        }
+    }
+
+    /// 실제 BT 저장 경로(`merge_write_for_symbol` → WAL `MergeMode::Upsert`)로
+    /// LS proof 를 붙여 D 봉을 쓴다.
+    async fn merge_daily_with_proof(
+        root: &str,
+        sym: &UsSymbol,
+        candle: Candle,
+        response_at: &str,
+    ) {
+        crate::candle_provenance::scope(async {
+            crate::candle_provenance::capture(g3204_test_proof(response_at));
+            merge_write_for_symbol(root, "D", sym, &[candle]).await
+        })
+        .await
+        .expect("merge_write_for_symbol");
+    }
+
+    fn write_attributed_daily_row(
+        root: &str,
+        path: &Path,
+        coordinate: &str,
+        candle: Candle,
+        proof_id: &str,
+        response_at: &str,
+    ) {
+        let proof = crate::candle_provenance::Proof {
+            schema_version: 1,
+            coordinate: coordinate.into(),
+            source: "ls".into(),
+            price_basis: "adjusted".into(),
+            provider_proofs: vec![g3204_test_proof(response_at)],
+            row_content_hashes: Vec::new(),
+            krx_finality: None,
+            migrated_from_proof_id: None,
+            migration_plan_sha256: None,
+        };
+        let proof_path = crate::candle_provenance::path(root, proof_id);
+        std::fs::create_dir_all(proof_path.parent().unwrap()).unwrap();
+        std::fs::write(&proof_path, serde_json::to_vec(&proof).unwrap()).unwrap();
+        let mut row = crate::candle_csv::Row {
+            candle,
+            source: "ls".into(),
+            price_basis: "adjusted".into(),
+            proof_id: proof_id.into(),
+            row_hash: String::new(),
+        };
+        row.seal();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, row.encode()).unwrap();
+    }
+
+    /// 기존 스토어의 미정산 D 행은 실제 WAL Upsert 로 검출·적재·정산 덮어쓰기
+    /// 뒤 재스캔 0건이 된다(100% 멱등). 저장은 `std::fs::write` 가 아니라
+    /// `merge_write_for_symbol`(MergeMode::Upsert) 경로를 쓴다.
+    #[tokio::test]
+    async fn premature_daily_repair_enqueue_and_rescan_are_idempotent() {
+        let root_dir = tmp_root("premature-daily-merge");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
+        let sym = usym("AAPL", true);
+        let date = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let candle = |volume| Candle::new(bar_ts(2026, 12, 7), 348.84, 352.16, 345.33, 349.46, volume);
+        merge_daily_with_proof(
+            &root,
+            &sym,
+            candle(3_827_528.0),
+            "2026-12-07T20:05:00-05:00",
+        )
+        .await;
+        assert!(
+            matches!(
+                crate::us_ticker_identity::coords::detect_layout(&root),
+                Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. })
+            ),
+            "첫 실제 쓰기는 by-id 저장소를 만든다"
+        );
+        assert_eq!(premature_daily_bar_dates(&root, &sym), vec![date]);
+        // 은퇴 생애가 섞이지 않도록, 해석된 키가 있는 경로도 같은 날짜를 검출한다.
+        let key = {
+            let map = crate::us_ticker_identity::IdentityMapStore::new(
+                &crate::us_ticker_identity::coords::identity_dir(&root),
+            )
+            .load()
+            .unwrap();
+            map.records()
+                .iter()
+                .find(|record| record.symbol == "AAPL")
+                .expect("AAPL identity")
+                .security_key()
+                .as_str()
+                .to_string()
+        };
+        let mut keyed = sym.clone();
+        keyed.security_key = Some(key.clone());
+        assert_eq!(premature_daily_bar_dates(&root, &keyed), vec![date]);
+
+        let mut st = UsUpdateState::default();
+        let now = et_epoch(
+            NaiveDate::from_ymd_opt(2026, 12, 7)
+                .unwrap()
+                .and_hms_opt(20, 5, 0)
+                .unwrap(),
+        );
+        assert_eq!(enqueue_premature_daily_repairs(&root, &mut st, std::slice::from_ref(&sym), now), 1);
+        assert_eq!(st.daily_retries.len(), 1);
+        assert_eq!(st.daily_retries[0].trading_date, "2026-12-07");
+        assert_eq!(
+            st.daily_retries[0].retry_at,
+            retry_rfc3339(daily_storage_settled_at(date, "D"))
+        );
+        // 이미 활성 retry 가 있으면 중복 적재하지 않는다.
+        assert_eq!(enqueue_premature_daily_repairs(&root, &mut st, std::slice::from_ref(&sym), now), 0);
+
+        // 정산 시각(09:31 ET) 응답으로 실제 Upsert 덮어쓰기.
+        merge_daily_with_proof(
+            &root,
+            &sym,
+            candle(30_017_582.0),
+            "2026-12-08T09:31:00-05:00",
+        )
+        .await;
+        assert!(premature_daily_bar_dates(&root, &sym).is_empty());
+        assert!(premature_daily_bar_dates(&root, &keyed).is_empty());
+        let keyed_key = key.parse::<crate::us_ticker_identity::UsSecurityKey>().unwrap();
+        let path = crate::us_ticker_identity::coords::by_id_csv_path(&root, "D", &keyed_key)
+            .unwrap();
+        let rows = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].candle.volume, 30_017_582.0);
+        let proof: crate::candle_provenance::Proof = serde_json::from_slice(
+            &std::fs::read(crate::candle_provenance::path(&root, &rows[0].proof_id)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(proof.provider_proofs[0].response_at, "2026-12-08T09:31:00-05:00");
+        let stored = read_candles(&root, "D", "AAPL");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].volume, 30_017_582.0);
+    }
+
+    /// `ByIdV1` 에서 같은 티커의 은퇴 생애와 활성 생애가 함께 있어도, 미정산 검출은
+    /// 은퇴 생애 행을 읽지 않고 활성 생애(오늘 범위로 해석한 키)의 날짜만 돌려준다.
+    #[test]
+    fn premature_daily_detection_reads_the_active_life() {
+        use crate::us_ticker_identity::coords;
+        use crate::us_ticker_identity::identity_map::{
+            AttributionGrade, IdentityMap, IdentityRecord, ValidityBasis,
+        };
+        let root_dir = tmp_root("premature-by-id-lives");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+        let mut old = IdentityRecord::new("AAPL", "NAS", None, None, None, 1).unwrap();
+        old.valid_to = Some(NaiveDate::from_ymd_opt(2024, 12, 31).unwrap());
+        old.validity_basis = ValidityBasis::RegistryOverride;
+        old.grade = AttributionGrade::FinalProven;
+        old.evidence_urls = vec!["https://example.test/old".into()];
+        let mut active = IdentityRecord::new("AAPL", "NAS", None, None, None, 2).unwrap();
+        active.valid_from = Some(NaiveDate::from_ymd_opt(2025, 1, 1).unwrap());
+        active.validity_basis = ValidityBasis::RegistryOverride;
+        active.grade = AttributionGrade::FinalProven;
+        active.evidence_urls = vec!["https://example.test/new".into()];
+        let old_key = old.security_key().clone();
+        let active_key = active.security_key().clone();
+        let dir = coords::identity_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("identity-map.json"),
+            serde_json::to_vec(&IdentityMap::test_map(vec![old, active])).unwrap(),
+        )
+        .unwrap();
+        let old_path = coords::by_id_csv_path(&root, "D", &old_key).unwrap();
+        let active_path = coords::by_id_csv_path(&root, "D", &active_key).unwrap();
+        // 키 없는 호출은 오늘 하루 범위로 활성 생애를 고른다.
+        let today = Utc::now()
+            .with_timezone(&chrono_tz::America::New_York)
+            .date_naive();
+        let resolved = coords::resolve_us_coordinate(&root, "AAPL", None, today, today).unwrap();
+        assert_eq!(resolved.security_key().as_str(), active_key.as_str());
+        write_attributed_daily_row(
+            &root,
+            &old_path,
+            &format!("candle-store/us/by-id/D/{}.csv", old_key.as_str()),
+            Candle::new(bar_ts(2024, 6, 3), 10.0, 11.0, 9.0, 10.5, 100.0),
+            &"c".repeat(64),
+            "2024-06-03T20:05:00-04:00",
+        );
+        write_attributed_daily_row(
+            &root,
+            &active_path,
+            &format!("candle-store/us/by-id/D/{}.csv", active_key.as_str()),
+            Candle::new(bar_ts(2026, 12, 7), 348.84, 352.16, 345.33, 349.46, 3_827_528.0),
+            &"d".repeat(64),
+            "2026-12-07T20:05:00-05:00",
+        );
+        let sym = usym("AAPL", true);
+        assert_eq!(
+            premature_daily_bar_dates(&root, &sym),
+            vec![NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()]
+        );
+        let mut keyed = sym.clone();
+        keyed.security_key = Some(active_key.as_str().to_string());
+        assert_eq!(
+            premature_daily_bar_dates(&root, &keyed),
+            vec![NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()]
+        );
+    }
+
+    /// 총괄 결정(`82b672dc`): 추수감사절 09:30 ET 에 부분 거래량이 1회 저장돼도,
+    /// 다음 영업일 정기 수집의 30일 재조회 Upsert 가 실제 CSV 를 정산값으로 덮는다.
+    #[tokio::test]
+    async fn holiday_unsettled_daily_bar_is_healed_by_30_day_upsert_on_next_trading_day() {
+        let root_dir = tmp_root("holiday-daily-heal");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
+        let sym = usym("AAPL", true);
+        merge_daily_with_proof(
+            &root,
+            &sym,
+            Candle::new(bar_ts(2026, 11, 25), 348.84, 352.16, 345.33, 349.46, 3_827_528.0),
+            "2026-11-26T09:30:00-05:00",
+        )
+        .await;
+        assert_eq!(read_candles(&root, "D", "AAPL")[0].volume, 3_827_528.0);
+
+        // 2026-11-27(금) 16:00 ET 정기 수집: 30일 재조회 창이 11-25 를 덮는다.
+        let (back, _) = catch_up_back_days(
+            UPDATE_HOT_DAILY_BACK_DAYS,
+            Some("20261125"),
+            "20261127",
+        );
+        assert!(
+            us_session::shift_yyyymmdd("20261127", -back).as_str() <= "20261125",
+            "30일 재조회 창이 11-25 를 포함해야 한다: back={back}"
+        );
+        let now = et_epoch(
+            NaiveDate::from_ymd_opt(2026, 11, 27)
+                .unwrap()
+                .and_hms_opt(16, 0, 0)
+                .unwrap(),
+        );
+        let settled = daily_overseas_bar(bar_ts(2026, 11, 25), "20261125");
+        let mut settled = settled;
+        settled.volume = 30_017_582.0;
+        let forming = daily_overseas_bar(bar_ts(2026, 11, 27), "20261127");
+        let fetched = [settled, forming];
+        let filtered = filter_update_store_bars(&fetched, "D", "2026-11-25", now);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].volume, 30_017_582.0);
+        merge_daily_with_proof(
+            &root,
+            &sym,
+            filtered[0],
+            "2026-11-27T16:00:00-05:00",
+        )
+        .await;
+        let stored = read_candles(&root, "D", "AAPL");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].volume, 30_017_582.0);
+        assert_eq!(stored[0].ts, bar_ts(2026, 11, 25));
+        assert!(premature_daily_bar_dates(&root, &sym).is_empty());
     }
 
     /// 구간 한정 읽기는 파일 전체를 담지 않는다(경계 포함/제외 규약 확인).

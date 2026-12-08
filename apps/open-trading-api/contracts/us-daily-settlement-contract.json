@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "timezone": "America/New_York",
+  "extends": "us-session-contract.json",
+  "_doc": [
+    "LS g3204 미국 주식 기간봉(D/W/M/Y)의 저장·확정·재검증 경계 공용 계약본(WTS·BT 바이트 동일).",
+    "2026-12-07 ET AAPL·NVDA 4시점 실측(RESULT.md)에서 ET 20:06에도 거래량이 전체의 ~12~13% 부분치이고",
+    "익일 08:46:25 ET 조회에서 7.5~7.8배 야간 통합 테이프 정산이 완료됨을 확인했다.",
+    "실측 대비 +43분 35초 안전 마진을 확보한 next_weekday(bucket_end) 09:30 ET를 단일 확정 경계로 고정한다.",
+    "TZ 변환은 양 저장소 모두 chrono_tz::America::New_York 단일 구현만 사용한다.",
+    "2026-11-09 사용자 결정(project-contracts.md)에 따라 달력으로 저장 시점을 바꾸지 않는 순수 규칙이며,",
+    "미국 평일 공휴일 09:30 ET에 미정산 값이 1회 저장되더라도 다음 영업일 조회에서 BT는 30일 재조회 Upsert",
+    "(UPDATE_HOT_DAILY_BACK_DAYS), WTS는 최신 2봉 확정 앵커 겹침 검증으로 정산값을 덮어써 자동 교정한다.",
+    "워치봇 신호 평가 시점(Closed)은 별도 사용자 결정 축이며 본 계약은 저장·확정·표시 정직화의 공용 경계다."
+  ],
+  "provider": "LS",
+  "tr": "g3204",
+  "market": "us",
+  "asset_class": "equity",
+  "periods": ["D", "W", "M", "Y"],
+  "us_equity_daily_storage_settlement": {
+    "mode": "next_weekday_et_hhmm",
+    "hour": 9,
+    "minute": 30,
+    "et_minute_of_day": 570,
+    "et_wall_clock": "09:30:00",
+    "calendar_independent": true,
+    "holiday_unsettled_recovery": {
+      "bt": "UPDATE_HOT_DAILY_BACK_DAYS 30-day refetch upsert overwrites unsettled row on next regular collection",
+      "wts": "history_cache latest-2-settled-anchor overlap detects volume delta and heals via discard+refetch on next trading day"
+    }
+  },
+  "cases": [
+    { "id": "weekday_est_before", "bar_date": "2026-12-07", "period": "D", "bucket_end": "2026-12-07", "settled_at_et": "2026-12-08T09:30:00-05:00", "settled_at_ts": 1796740200, "received_at_et": "2026-12-08T09:29:59-05:00", "received_at_ts": 1796740199, "settled": false },
+    { "id": "weekday_est_at", "bar_date": "2026-12-07", "period": "D", "bucket_end": "2026-12-07", "settled_at_et": "2026-12-08T09:30:00-05:00", "settled_at_ts": 1796740200, "received_at_et": "2026-12-08T09:30:00-05:00", "received_at_ts": 1796740200, "settled": true },
+    { "id": "friday_sat_unsettled", "bar_date": "2026-12-04", "period": "D", "bucket_end": "2026-12-04", "settled_at_et": "2026-12-07T09:30:00-05:00", "settled_at_ts": 1796653800, "received_at_et": "2026-12-05T09:30:00-05:00", "received_at_ts": 1796481000, "settled": false },
+    { "id": "friday_sun_unsettled", "bar_date": "2026-12-04", "period": "D", "bucket_end": "2026-12-04", "settled_at_et": "2026-12-07T09:30:00-05:00", "settled_at_ts": 1796653800, "received_at_et": "2026-12-06T09:30:00-05:00", "received_at_ts": 1796567400, "settled": false },
+    { "id": "friday_mon_before", "bar_date": "2026-12-04", "period": "D", "bucket_end": "2026-12-04", "settled_at_et": "2026-12-07T09:30:00-05:00", "settled_at_ts": 1796653800, "received_at_et": "2026-12-07T09:29:59-05:00", "received_at_ts": 1796653799, "settled": false },
+    { "id": "friday_mon_at", "bar_date": "2026-12-04", "period": "D", "bucket_end": "2026-12-04", "settled_at_et": "2026-12-07T09:30:00-05:00", "settled_at_ts": 1796653800, "received_at_et": "2026-12-07T09:30:00-05:00", "received_at_ts": 1796653800, "settled": true },
+    { "id": "dst_spring_before", "bar_date": "2026-03-06", "period": "D", "bucket_end": "2026-03-06", "settled_at_et": "2026-03-09T09:30:00-04:00", "settled_at_ts": 1773063000, "received_at_et": "2026-03-09T09:29:59-04:00", "received_at_ts": 1773062999, "settled": false },
+    { "id": "dst_spring_at", "bar_date": "2026-03-06", "period": "D", "bucket_end": "2026-03-06", "settled_at_et": "2026-03-09T09:30:00-04:00", "settled_at_ts": 1773063000, "received_at_et": "2026-03-09T09:30:00-04:00", "received_at_ts": 1773063000, "settled": true },
+    { "id": "dst_fall_before", "bar_date": "2026-10-30", "period": "D", "bucket_end": "2026-10-30", "settled_at_et": "2026-11-02T09:30:00-05:00", "settled_at_ts": 1793629800, "received_at_et": "2026-11-02T09:29:59-05:00", "received_at_ts": 1793629799, "settled": false },
+    { "id": "dst_fall_at", "bar_date": "2026-10-30", "period": "D", "bucket_end": "2026-10-30", "settled_at_et": "2026-11-02T09:30:00-05:00", "settled_at_ts": 1793629800, "received_at_et": "2026-11-02T09:30:00-05:00", "received_at_ts": 1793629800, "settled": true },
+    { "id": "weekly_before", "bar_date": "2026-12-07", "period": "W", "bucket_end": "2026-12-11", "settled_at_et": "2026-12-14T09:30:00-05:00", "settled_at_ts": 1797258600, "received_at_et": "2026-12-14T09:29:59-05:00", "received_at_ts": 1797258599, "settled": false },
+    { "id": "weekly_at", "bar_date": "2026-12-07", "period": "W", "bucket_end": "2026-12-11", "settled_at_et": "2026-12-14T09:30:00-05:00", "settled_at_ts": 1797258600, "received_at_et": "2026-12-14T09:30:00-05:00", "received_at_ts": 1797258600, "settled": true },
+    { "id": "monthly_weekend_end_before", "bar_date": "2026-10-01", "period": "M", "bucket_end": "2026-10-30", "settled_at_et": "2026-11-02T09:30:00-05:00", "settled_at_ts": 1793629800, "received_at_et": "2026-11-02T09:29:59-05:00", "received_at_ts": 1793629799, "settled": false },
+    { "id": "monthly_weekend_end_at", "bar_date": "2026-10-01", "period": "M", "bucket_end": "2026-10-30", "settled_at_et": "2026-11-02T09:30:00-05:00", "settled_at_ts": 1793629800, "received_at_et": "2026-11-02T09:30:00-05:00", "received_at_ts": 1793629800, "settled": true },
+    { "id": "yearly_weekend_end_before", "bar_date": "2028-01-01", "period": "Y", "bucket_end": "2028-12-29", "settled_at_et": "2029-01-01T09:30:00-05:00", "settled_at_ts": 1861972200, "received_at_et": "2029-01-01T09:29:59-05:00", "received_at_ts": 1861972199, "settled": false },
+    { "id": "yearly_weekend_end_at", "bar_date": "2028-01-01", "period": "Y", "bucket_end": "2028-12-29", "settled_at_et": "2029-01-01T09:30:00-05:00", "settled_at_ts": 1861972200, "received_at_et": "2029-01-01T09:30:00-05:00", "received_at_ts": 1861972200, "settled": true }
+  ]
+}

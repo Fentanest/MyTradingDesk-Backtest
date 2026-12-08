@@ -431,6 +431,27 @@ fn uc3_classifies_read_failure_and_no_overlap() {
     assert_eq!(hole.counts.api_only, 1);
 }
 
+/// 기간봉 저장 확정은 분봉 거래일(ET 20:00)보다 하루 늦은 `next_weekday 09:30 ET`
+/// 다. 대조 창이 이 차이를 따라간다.
+#[test]
+fn uc3_daily_settled_date_uses_next_weekday_0930_boundary() {
+    let calendar = TradingCalendar::with_closed([]);
+    // 2026-12-07(월) 20:05 ET — 분봉은 12-07 까지, 기간봉 저장 확정은 12-04 까지.
+    let now = us_session::local_yyyymmdd_hhmmss_to_epoch("20261207", "200500");
+    assert_eq!(
+        fmt_date(calendar.latest_settled_for_period("1m", now).unwrap()),
+        "20261207"
+    );
+    assert_eq!(
+        fmt_date(calendar.latest_settled_for_period("D", now).unwrap()),
+        "20261204"
+    );
+    assert_eq!(
+        fmt_date(calendar.latest_settled_for_period("W", now).unwrap()),
+        "20261204"
+    );
+}
+
 /// 현재봉(미정산 거래일)·부분 가능 구간은 교정 입력에서 빠진다.
 #[test]
 fn uc3_excludes_current_bar_and_partial_oldest_from_correction_input() {
@@ -478,9 +499,11 @@ fn uc3_excludes_current_bar_and_partial_oldest_from_correction_input() {
         ],
         true,
     );
-    let window = api_window(&daily, "D", now, settled);
-    assert_eq!(window.excluded_current, 1);
-    assert_eq!(window.bars.len(), 2);
+    // D: 09-23(수) 봉은 익일 09:30 ET 에 확정되므로 21:00 ET 에는 아직 제외된다.
+    let daily_settled = calendar.latest_settled_for_period("D", now).unwrap();
+    let window = api_window(&daily, "D", now, daily_settled);
+    assert_eq!(window.excluded_current, 2);
+    assert_eq!(window.bars.len(), 1);
     // W: 진행 중 주 제외 + 가장 이른 버킷(부분 가능) 제외.
     let weekly = api_rows(
         vec![

@@ -162,8 +162,13 @@ async fn requested_daily_run_freezes_date_and_minute_legs_without_due_calendar()
     assert!(st.boundary_plan.wait_calendar());
     assert!(!st.boundary_plan.due("D"));
     assert!(!legs.is_empty());
-    assert!(legs.iter().all(|leg| leg.target_date == "2026-10-16"
-        && leg.bucket_id == "2026-10-16"));
+    // 주말 런(2026-10-17(토) 17:00 ET) 의 분봉 목표일은 방금 닫힌 금요일이지만,
+    // D 저장 확정은 다음 평일 09:30 ET 이므로 D 레그는 목요일을 대상으로 한다.
+    for leg in &legs {
+        let expected = if leg.period == "D" { "2026-10-15" } else { "2026-10-16" };
+        assert_eq!(leg.target_date, expected, "{} {}", leg.symbol.symbol, leg.period);
+        assert_eq!(leg.bucket_id, expected, "{} {}", leg.symbol.symbol, leg.period);
+    }
     assert_eq!(legs.iter().map(|leg| leg.period.clone()).collect::<BTreeSet<_>>(),
         update_periods().into_iter().filter(|tf| !matches!(tf.as_str(), "W" | "M" | "Y"))
             .collect::<BTreeSet<_>>());

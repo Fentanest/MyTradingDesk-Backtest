@@ -289,6 +289,21 @@ impl TradingCalendar {
         }
         None
     }
+    /// 주기별 저장 확정 거래일. 분봉 거래일은 ET 20:00, 기간봉(D/W/M/Y)은
+    /// `next_weekday(bucket_end) 09:30 ET` 다(`us-daily-settlement-contract.json`).
+    pub(crate) fn latest_settled_for_period(&self, period: &str, now: i64) -> Option<NaiveDate> {
+        if crate::candle_store::minute_ncnt(period).is_none() {
+            let mut date = parse_date(&crate::us_candle_store::daily_storage_settled_date(now))?;
+            for _ in 0..40 {
+                if self.is_trading(date) {
+                    return Some(date);
+                }
+                date = date.pred_opt()?;
+            }
+            return None;
+        }
+        self.latest_settled(now)
+    }
     fn next_trading_after(&self, date: NaiveDate) -> Option<NaiveDate> {
         let mut next = date.succ_opt()?;
         for _ in 0..40 {
@@ -2509,7 +2524,7 @@ pub(crate) async fn observe_now(state: Arc<EngineState>, obs: Observation) -> Re
         return report;
     }
     let calendar = TradingCalendar::load(&root);
-    let settled = calendar.latest_settled(obs.now);
+    let settled = calendar.latest_settled_for_period(&period, obs.now);
     let window = match (&obs.api, settled) {
         (Some(api), Some(settled)) => api_window(api, &period, obs.now, settled),
         _ => ApiWindow::default(),

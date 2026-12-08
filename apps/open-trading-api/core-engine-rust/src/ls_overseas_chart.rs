@@ -2407,21 +2407,28 @@ fn rfc3339_epoch(ts: i64) -> String {
         .unwrap_or_default()
 }
 
-/// D 현재 봉의 권위 단계가 바뀌는 다음 ET 경계(16:00 또는 20:00)를 TTL 상한으로
-/// 돌려준다. 경계가 기본 TTL보다 멀면 다음 정상 재조회가 다시 계산하므로 표식을
-/// 세우지 않는다.
+/// D 현재 봉의 권위 단계가 바뀌는 다음 ET 경계(평일 09:30 / 16:00 / 20:00)를
+/// TTL 상한으로 돌려준다. 경계가 기본 TTL보다 멀면 다음 정상 재조회가 다시 계산하므로
+/// 표식을 세우지 않는다.
 fn daily_authority_retry(now: i64, ttl: std::time::Duration) -> (i64, bool) {
     let default_retry = now + ttl.as_secs() as i64;
     let local = us_session::local_naive_from_epoch(now);
     let minute = local.time().hour() * 60 + local.time().minute();
-    let hour = if minute < 16 * 60 {
+    let weekend = matches!(local.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun);
+    let hour = if !weekend && minute < 9 * 60 + 30 {
+        Some(9)
+    } else if minute < 16 * 60 {
         Some(16)
     } else if minute < 20 * 60 {
         Some(20)
     } else {
         None
     };
-    let Some(boundary_local) = hour.and_then(|hour| local.date().and_hms_opt(hour, 0, 0)) else {
+    let boundary_local = hour.and_then(|hour| {
+        let minute = if hour == 9 { 30 } else { 0 };
+        local.date().and_hms_opt(hour, minute, 0)
+    });
+    let Some(boundary_local) = boundary_local else {
         return (default_retry, false);
     };
     let boundary = us_session::local_naive_to_epoch(boundary_local);
@@ -2532,12 +2539,12 @@ fn current_bar_finality(period: &str, ncnt: Option<u32>, exists: bool, now: i64)
     }
     let local = us_session::local_naive_from_epoch(now);
     let minute = local.time().hour() * 60 + local.time().minute();
+    // g3204 당일 봉은 ET 20:00 에도 야간 정산 전 부분 거래량이다(2026-12-07 실측).
+    // 저장 확정은 익일 평일 09:30 ET 이므로 그 전까지 "final" 로 표기하지 않는다.
     if minute < 16 * 60 {
         "forming"
-    } else if minute < 20 * 60 {
-        "provisional"
     } else {
-        "final"
+        "provisional"
     }
     .to_string()
 }
@@ -4691,6 +4698,31 @@ mod tests {
         assert!(entry.stale_expires_at <= retry_at);
         drop(cache);
         reset_cache_for_test();
+    }
+
+    /// g3204 D 저장 확정(익일 평일 09:30 ET) 경계를 캐시 TTL 이 가로지르지 않는다.
+    #[test]
+    fn daily_settlement_0930_boundary_cuts_0925_cache_and_finality_stays_provisional() {
+        let et = |y, m, d, hh, mi| {
+            us_session::local_naive_to_epoch(
+                chrono::NaiveDate::from_ymd_opt(y, m, d)
+                    .unwrap()
+                    .and_hms_opt(hh, mi, 0)
+                    .unwrap(),
+            )
+        };
+        let long = std::time::Duration::from_secs(8 * 3600);
+        let (retry, is_boundary) = daily_authority_retry(et(2026, 12, 7, 9, 25), long);
+        assert_eq!(retry, et(2026, 12, 7, 9, 30));
+        assert!(is_boundary, "09:25 ET 캐시는 09:30 ET 정산 경계에서 절단된다");
+        let (retry, is_boundary) = daily_authority_retry(et(2026, 12, 7, 9, 31), long);
+        assert_eq!(retry, et(2026, 12, 7, 16, 0));
+        assert!(is_boundary);
+        // ET 20:05 에도 당일 D 현재 봉은 부분 거래량이므로 final 이 아니다.
+        assert_eq!(
+            current_bar_finality("D", None, true, et(2026, 12, 7, 20, 5)),
+            "provisional"
+        );
     }
 
     #[test]

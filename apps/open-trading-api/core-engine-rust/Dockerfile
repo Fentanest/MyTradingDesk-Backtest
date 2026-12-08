@@ -45,7 +45,7 @@ WORKDIR /app
 
 COPY --from=builder /usr/src/app/target/release/core-engine-rust .
 COPY core-engine-rust/src/backtester/fonts/OFL.txt /app/licenses/NanumGothic-OFL.txt
-COPY contracts/candle-slot-contract.json contracts/domestic-session-contract.json contracts/us-session-contract.json contracts/us-broker-order-window-contract.json contracts/calendar-projection-contract.json /app/contracts/
+COPY contracts/candle-slot-contract.json contracts/domestic-session-contract.json contracts/us-session-contract.json contracts/us-broker-order-window-contract.json contracts/us-daily-settlement-contract.json contracts/calendar-projection-contract.json /app/contracts/
 COPY contracts/candle-slot-fixtures.json /app/contracts/
 # C2 native official replay: reviewed semantics plus the bound wire schema.
 COPY contracts/official-calendar-v1.schema.json /app/contracts/
