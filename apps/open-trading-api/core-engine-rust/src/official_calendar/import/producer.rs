@@ -4,7 +4,7 @@ use crate::candle_store::collection_gate as gate;
 use std::fs;
 
 const BASE: &str =
-    "https://raw.githubusercontent.com/Fentanest/WorklazyTools/market-calendar-data/public/v1/";
+    "https://raw.githubusercontent.com/Fentanest/WorklazyTools/market-calendar-data/public/v2/";
 
 fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
@@ -25,7 +25,10 @@ fn save_state(root: &Path, state: &Value) -> Result<()> {
 }
 fn manifest(raw: &[u8]) -> Result<Value> {
     let m: Value = serde_json::from_slice(raw)?;
-    if m["schema_version"] != 1 || text(&m["generation_id"]).is_empty() || !m["scopes"].is_array() {
+    if !matches!(m["schema_version"].as_u64(), Some(1 | 2))
+        || text(&m["generation_id"]).is_empty()
+        || !m["scopes"].is_array()
+    {
         bail!("import manifest schema")
     }
     let mut seen = BTreeSet::new();

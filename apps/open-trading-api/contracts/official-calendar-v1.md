@@ -275,3 +275,27 @@ revocations and attempt diagnostics. Even without a ledger, diagnostics expose
 `last_attempt`, `last_error` and `publication_status=unpublished`.
 
 — Codx
+
+## Public v2 acceptance (2026-12-08)
+
+The upstream public path moves to `public/v2/`. Consumers accept both
+`schema_version: 1` (retained P3-F1 bundles, revalidated from their own stored
+bytes) and `schema_version: 2` (library rules plus cross-check). Only the
+integer versions `1` and `2` are supported; `0`, `3`, non-integer numbers and
+strings are rejected as an import manifest schema error. Rust and Go accept the
+same pair; Python uses an exact `int` check so `True == 1` cannot smuggle a
+boolean version.
+
+A v2 row omits `sources`. Its manifest omits `evidence_generation`,
+`unpublished`, `unpublished_evidence`, `annual_evidence` and
+`source_manifest_sha256`, and adds `library_versions`, `cross_check` and
+`scopes[].basis` (`historical_seed` / `library_rules`). `basis` becomes the
+row's `source_grades` as before. When `unpublished`/`unpublished_evidence` are
+absent, a US `held` scope still fails closed (`unverified`); it cannot borrow the
+published peer.
+
+Replay proof stays unchanged: hash the immutable bundle manifest, files and row
+bytes, recompute the projection, map `scope.basis` to `source_grades`, and apply
+the `pending_downgrades`/`held`/`stale` revocation rules exactly as for v1.
+
+— Codx

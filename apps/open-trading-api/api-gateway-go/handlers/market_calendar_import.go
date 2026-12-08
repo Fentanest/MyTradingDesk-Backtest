@@ -130,7 +130,7 @@ func (s *MarketCalendarService) importBundleWithState(state officialObject) (*im
 		return nil, err
 	}
 	var m officialObject
-	if json.Unmarshal(raw, &m) != nil || calendarHash(raw) != id || m["schema_version"] != float64(1) || m["generation_id"] != current["generation_id"] || oa(m["files"]) == nil || oa(m["scopes"]) == nil {
+	if json.Unmarshal(raw, &m) != nil || calendarHash(raw) != id || (m["schema_version"] != float64(1) && m["schema_version"] != float64(2)) || m["generation_id"] != current["generation_id"] || oa(m["files"]) == nil || oa(m["scopes"]) == nil {
 		return nil, fmt.Errorf("manifest integrity")
 	}
 	b := &importBundle{state: state, manifest: m, rows: map[[2]string]officialObject{}, hashes: map[[2]string]string{}, duplicates: map[[2]string]bool{}}

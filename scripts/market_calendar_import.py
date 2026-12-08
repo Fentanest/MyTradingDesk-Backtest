@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
 
-BASE_URL = "https://raw.githubusercontent.com/Fentanest/WorklazyTools/market-calendar-data/public/v1/"
+BASE_URL = "https://raw.githubusercontent.com/Fentanest/WorklazyTools/market-calendar-data/public/v2/"
 CONVERTER_VERSION = "calimp-p1-v1"
 # §7-4: warn after the existing 48h stale threshold; scope unverified after 7 days.
 WARN_AFTER = dt.timedelta(hours=48)
@@ -90,7 +90,8 @@ def scope_key(venue, year):
 
 def parse_manifest(raw):
     manifest = json.loads(raw)
-    if manifest.get("schema_version") != 1 or not isinstance(manifest.get("files"), list) \
+    if type(manifest.get("schema_version")) is not int or manifest.get("schema_version") not in (1, 2) \
+            or not isinstance(manifest.get("files"), list) \
             or not isinstance(manifest.get("scopes"), list) or not manifest.get("generation_id"):
         raise BundleError("manifest schema")
     for item in manifest["files"]:
