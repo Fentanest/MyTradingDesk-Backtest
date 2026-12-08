@@ -361,9 +361,74 @@ def validate_contracts() -> None:
 
 
 
+    settlement = load_contract("us-daily-settlement-contract.json")
+    require_integer(settlement.get("version"), "settlement.version")
+    require(settlement["version"] == 1, "settlement.version: 1이어야 합니다")
+    require(settlement.get("timezone") == "America/New_York", "settlement.timezone")
+    require(
+        settlement.get("extends") == "us-session-contract.json",
+        "settlement.extends: us-session-contract.json",
+    )
+    require(settlement.get("provider") == "LS", "settlement.provider: LS")
+    require(settlement.get("tr") == "g3204", "settlement.tr: g3204")
+    require(settlement.get("market") == "us", "settlement.market: us")
+    require(settlement.get("asset_class") == "equity", "settlement.asset_class: equity")
+    require(
+        settlement.get("periods") == ["D", "W", "M", "Y"],
+        "settlement.periods: [D, W, M, Y]",
+    )
+    storage = require_object(
+        settlement.get("us_equity_daily_storage_settlement"),
+        "settlement.us_equity_daily_storage_settlement",
+    )
+    require(
+        storage.get("mode") == "next_weekday_et_hhmm",
+        "settlement.mode: next_weekday_et_hhmm",
+    )
+    require(storage.get("hour") == 9, "settlement.hour: 9")
+    require(storage.get("minute") == 30, "settlement.minute: 30")
+    require(storage.get("et_minute_of_day") == 570, "settlement.et_minute_of_day: 570")
+    require(storage.get("et_wall_clock") == "09:30:00", "settlement.et_wall_clock: 09:30:00")
+    require(
+        storage.get("calendar_independent") is True,
+        "settlement.calendar_independent: true",
+    )
+    recovery = require_object(
+        storage.get("holiday_unsettled_recovery"),
+        "settlement.holiday_unsettled_recovery",
+    )
+    for key in ("bt", "wts"):
+        require_string(recovery.get(key), f"settlement.holiday_unsettled_recovery.{key}")
+    cases = require_list(settlement.get("cases"), "settlement.cases")
+    require(bool(cases), "settlement.cases: 비어 있지 않은 리스트여야 합니다")
+    for index, value in enumerate(cases):
+        where = f"settlement.cases[{index}]"
+        case = require_object(value, where)
+        for key in (
+            "id",
+            "bar_date",
+            "bucket_end",
+            "settled_at_et",
+            "received_at_et",
+        ):
+            require_string(case.get(key), f"{where}.{key}")
+        require(case["period"] in ("D", "W", "M", "Y"), f"{where}.period")
+        require_boolean(case.get("settled"), f"{where}.settled")
+        for key in ("settled_at_ts", "received_at_ts"):
+            require_integer(case.get(key), f"{where}.{key}")
+        for key in ("bar_date", "bucket_end"):
+            require(
+                re.fullmatch(r"\d{4}-\d{2}-\d{2}", case[key]) is not None,
+                f"{where}.{key}: YYYY-MM-DD 문자열이어야 합니다",
+            )
+        require(
+            case["settled"] == (case["received_at_ts"] >= case["settled_at_ts"]),
+            f"{where}.settled: received_at_ts >= settled_at_ts 와 일치해야 합니다",
+        )
+
     print(
         "Validated contract schemas: domestic-session-contract.json, "
-        "us-session-contract.json"
+        "us-session-contract.json, us-daily-settlement-contract.json"
     )
 
 def run(label: str, *command: str, cwd: Path = OPEN_API_ROOT, quiet: bool = False) -> None:
