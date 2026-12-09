@@ -171,6 +171,8 @@ pub(crate) struct RetryService {
     test_now: Mutex<Option<DateTime<Utc>>>,
     #[cfg(test)]
     test_persist_failure: Mutex<Option<&'static str>>,
+    #[cfg(test)]
+    worker_done: tokio::sync::Notify,
 }
 
 fn validate_journal(journal: &RetryJournal) -> Result<()> {
@@ -320,6 +322,8 @@ impl RetryService {
             test_now: Mutex::new(None),
             #[cfg(test)]
             test_persist_failure: Mutex::new(None),
+            #[cfg(test)]
+            worker_done: tokio::sync::Notify::new(),
         })
     }
 
@@ -344,6 +348,32 @@ impl RetryService {
     #[cfg(test)]
     fn set_test_persist_failure(&self, stage: Option<&'static str>) {
         *self.test_persist_failure.lock().unwrap() = stage;
+    }
+
+    /// Wait for the current dispatcher generation to clear `worker`. Unlike a
+    /// fixed polling loop, this survives arbitrarily slow fsyncs while still
+    /// failing instead of hanging forever if the worker never exits.
+    #[cfg(test)]
+    pub(crate) async fn wait_worker_idle(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if !self.worker.load(Ordering::SeqCst) {
+                return;
+            }
+            let notified = self.worker_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.worker.load(Ordering::SeqCst) {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                assert!(
+                    !self.worker.load(Ordering::SeqCst),
+                    "coordinate retry dispatcher did not become idle within 30s"
+                );
+                return;
+            }
+        }
     }
 
     fn persist_candidate(&self, journal: &RetryJournal) -> Result<()> {
@@ -793,6 +823,17 @@ pub async fn post_handler(
     {
         return Err(error(StatusCode::BAD_REQUEST, "invalid_retry_request"));
     }
+    // A durable replay wins before the live checkpoint is re-read: the
+    // dispatcher's settle legitimately advances the coordinate revision, so an
+    // identical idempotent retransmission must still return its accepted body.
+    if let Some(body) = engine
+        .candle_ingestion
+        .coordinate_retries
+        .replay(&request)
+        .map_err(|error| mapped_error(&error.to_string()))?
+    {
+        return Ok((StatusCode::OK, Json(body)));
+    }
     let descriptor = engine
         .candle_ingestion
         .expected_coordinates
@@ -824,14 +865,6 @@ pub async fn post_handler(
         &request.coordinate_revision,
     )
     .map_err(|failure| failure.response())?;
-    if let Some(body) = engine
-        .candle_ingestion
-        .coordinate_retries
-        .replay(&request)
-        .map_err(|error| mapped_error(&error.to_string()))?
-    {
-        return Ok((StatusCode::OK, Json(body)));
-    }
     let preflight = match request.owner.as_str() {
         "kr_incremental" => crate::candle_store::manual_retry_preflight(&engine, &current)
             .map(RetryPreflight::immediate),
@@ -986,6 +1019,8 @@ pub(crate) fn spawn_dispatcher(engine: Arc<EngineState>) {
             }
         }
         service.worker.store(false, Ordering::SeqCst);
+        #[cfg(test)]
+        service.worker_done.notify_waiters();
         if let Some(delay) = service.next_wake() {
             let engine = engine.clone();
             tokio::spawn(async move {
@@ -1470,6 +1505,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn n7s9_replay_precedes_stale_checkpoint_revision_revalidation() {
+        let root = temp("replay-stale-revision");
+        let _ = std::fs::remove_dir_all(&root);
+        let data_root = root.to_str().unwrap();
+        let _owner = crate::series_ledger_store::test_owner(data_root);
+        crate::collection_targets::test_admit(data_root, &["005930"], &[]);
+        let target = "2026-09-21";
+        let campaign = "replay-stale-campaign";
+        let native_key = format!("{campaign}:equity:kr:krx:005930:D:{target}");
+        let manifest = serde_json::to_vec(&json!([
+            {"venue":"krx","code":"005930","period":"D","key":"krx:005930:D"}
+        ]))
+        .unwrap();
+        let reference = crate::calendar_contract::hash(&manifest);
+        std::fs::create_dir_all(root.join("candle-store/update-campaigns")).unwrap();
+        std::fs::write(
+            root.join("candle-store/update-campaigns")
+                .join(format!("{reference}.json")),
+            &manifest,
+        )
+        .unwrap();
+        let reported = json!({
+            "campaign_id":campaign,"asset":"equity","market":"kr","venue":"krx",
+            "symbol":"005930","timeframe":"D","bucket_id":target,
+            "execution_state":"ls_retry_wait","coverage_state":"missing_retryable",
+            "ls_attempts":0,"kis_attempts":0,"source":"","last_seen_at":"2026-09-21T00:00:00Z",
+            "next_retry_at":null,"last_error_class":"provider_transient","last_error":"fixture",
+            "proof_ids":[],"resolved_at":null,"was_isolated":false
+        });
+        let checkpoint = json!({
+            "campaign_id":campaign,"target_date":target,"updated_at":"2026-09-21T00:00:00Z",
+            "frozen_work_ref":reference,
+            "denominator":{"coordinates_count":1,"coordinates_hash":reference},
+            "coordinates":{native_key.clone():reported.clone()},
+            "inflight":null
+        });
+        let checkpoint_path = root.join("candle-store/_update.json");
+        std::fs::write(&checkpoint_path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        let ingestion =
+            Arc::new(crate::candle_ingestion::CandleIngestionService::open(data_root).unwrap());
+        let service = ingestion.coordinate_retries.clone();
+        let descriptor =
+            crate::ingestion_coordinates::test_current_retry_descriptors(data_root, "kr_incremental")
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+        let mut request = InternalRetryRequest {
+            schema_version: 1,
+            owner: "kr_incremental".into(),
+            origin_campaign_id: campaign.into(),
+            coordinate_id: descriptor.coordinate_id.clone(),
+            coordinate_revision: descriptor.revision.clone(),
+            snapshot_id: "replay-stale-snapshot".into(),
+            operator_request_id: "op-replay-stale".into(),
+            principal_digest: "a".repeat(64),
+            idempotency_digest: "b".repeat(64),
+            payload_digest: String::new(),
+            operation_digest: "c".repeat(64),
+        };
+        request.payload_digest = request_payload_digest(&request);
+        let (admitted, deduplicated) = service
+            .admit(&request, descriptor.clone(), RetryPreflight::immediate(None))
+            .unwrap();
+        assert!(!deduplicated);
+        let retry_id = admitted["retry_id"].as_str().unwrap().to_string();
+        // The dispatcher's settle advances the native attempt counter, so the
+        // live checkpoint no longer reports the revision admitted above.
+        let mut advanced = checkpoint.clone();
+        advanced["coordinates"][&native_key]["ls_attempts"] = json!(1);
+        std::fs::write(&checkpoint_path, serde_json::to_vec(&advanced).unwrap()).unwrap();
+        assert!(crate::ingestion_coordinates::resolve_current_retry(
+            data_root,
+            "kr_incremental",
+            campaign,
+            &descriptor.coordinate_id,
+            &descriptor.revision,
+        )
+        .is_err());
+        ingestion
+            .expected_coordinates
+            .insert_retry_fixture("replay-stale-snapshot", descriptor.clone());
+        let engine = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: ingestion,
+            data_root: data_root.into(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let (status, Json(body)) = post_handler(State(engine), Json(request)).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["retry_id"], retry_id);
+        assert_eq!(body["deduplicated"], true);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn n7s9_2f_immediate_retry_preserves_failure_and_restart_dispatch() {
         let _update_gate = crate::test_update_gate::us().await;
         let root = temp("go-rust-next-window");
@@ -1711,17 +1846,11 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
 
-        for _ in 0..200 {
-            if !engine
-                .candle_ingestion
-                .coordinate_retries
-                .worker
-                .load(Ordering::SeqCst)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        engine
+            .candle_ingestion
+            .coordinate_retries
+            .wait_worker_idle()
+            .await;
 
         let first_window=now;
         assert_eq!(
@@ -1861,17 +1990,11 @@ mod tests {
             .coordinate_retries
             .set_test_now(next_b);
         spawn_dispatcher(restarted_engine.clone());
-        for _ in 0..200 {
-            if !restarted_engine
-                .candle_ingestion
-                .coordinate_retries
-                .worker
-                .load(Ordering::SeqCst)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        restarted_engine
+            .candle_ingestion
+            .coordinate_retries
+            .wait_worker_idle()
+            .await;
         assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
         assert!(!root.join("candle-store/_us_update.json").exists());
         assert!(

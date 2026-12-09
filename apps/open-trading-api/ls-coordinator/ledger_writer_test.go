@@ -16,13 +16,29 @@ func TestLedgerWriterSlowDiskKeepsHeartbeatAndDurableGrantOrder(t *testing.T) {
 	for _, mode := range []string{"fsync", "ledger_lock"} {
 		t.Run(mode, func(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})
+			firstSynced, secondSynced := make(chan struct{}), make(chan struct{})
 			var calls atomic.Int32
 			syncFile := func(file *os.File) error {
-				if mode == "fsync" && calls.Add(1) == 2 {
+				n := calls.Add(1)
+				if mode == "fsync" && n == 2 {
 					close(entered)
 					<-release
 				}
-				return file.Sync()
+				started := time.Now()
+				err := file.Sync()
+				switch n {
+				case 2:
+					close(firstSynced)
+					if elapsed := time.Since(started); elapsed > time.Second {
+						t.Logf("%s: first grant fsync took %s", mode, elapsed)
+					}
+				case 3:
+					close(secondSynced)
+					if elapsed := time.Since(started); elapsed > time.Second {
+						t.Logf("%s: second grant fsync took %s", mode, elapsed)
+					}
+				}
+				return err
 			}
 			c := newCoordinatorWithSync(filepath.Join(t.TempDir(), "ledger.jsonl"), map[string]time.Duration{"read": time.Millisecond}, nil, syncFile)
 			defer c.Close()
@@ -100,9 +116,19 @@ func TestLedgerWriterSlowDiskKeepsHeartbeatAndDurableGrantOrder(t *testing.T) {
 			unlocked = true
 			var a, b answer
 			select {
+			case <-firstSynced:
+			case <-time.After(30 * time.Second):
+				t.Fatal("first grant fsync did not complete")
+			}
+			select {
 			case a = <-first:
 			case <-time.After(3 * time.Second):
 				t.Fatal("first grant not delivered")
+			}
+			select {
+			case <-secondSynced:
+			case <-time.After(30 * time.Second):
+				t.Fatal("second grant fsync did not complete")
 			}
 			select {
 			case b = <-second:
