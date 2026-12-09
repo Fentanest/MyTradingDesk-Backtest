@@ -47,6 +47,14 @@ fn listing_fixture(
     extra: &[(&str, &str, &str)],
     funds: &[(u64, &str, &str, &str)],
 ) -> (Value, Value) {
+    let fund_rows: Vec<Value> = funds
+        .iter()
+        .map(|(cik, series, class, symbol)| json!([cik, series, class, symbol]))
+        .collect();
+    listing_fixture_rows(extra, fund_rows)
+}
+
+fn listing_fixture_rows(extra: &[(&str, &str, &str)], fund_rows: Vec<Value>) -> (Value, Value) {
     let mut data = Vec::new();
     for index in 0..5_000u32 {
         data.push(json!([
@@ -63,13 +71,9 @@ fn listing_fixture(
         "fields": ["cik", "name", "ticker", "exchange"],
         "data": data,
     });
-    let fund_data: Vec<Value> = funds
-        .iter()
-        .map(|(cik, series, class, symbol)| json!([cik, series, class, symbol]))
-        .collect();
     let funds = json!({
         "fields": ["cik", "seriesId", "classId", "symbol"],
-        "data": fund_data,
+        "data": fund_rows,
     });
     (exchange, funds)
 }
@@ -429,6 +433,151 @@ async fn sec_sync_isolates_fund_key_collision_without_aborting_batch() {
         .find(|record| record.symbol == "AAPL")
         .expect("normal symbol registered despite the fund collision");
     assert_eq!(aapl.conflict_state, ConflictState::None);
+}
+
+#[tokio::test]
+async fn sec_sync_quarantines_blank_symbol_and_invalid_fund_rows_with_diagnostics() {
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    write_universe(&temp.0, &[("VTSAX", "NAS"), ("SPTM", "NAS")]);
+    let fund_rows = vec![
+        // Valid fund rows kept in the snapshot and identity map.
+        json!([36405, "S000002640", "C000007315", "VTSAX"]),
+        json!([1064642, "S000006973", "C000019999", "SPTM"]),
+        // Real SEC EDGAR shape (index=3314): a class with no ticker.
+        json!([356514, "S000009005", "C000109061", ""]),
+        json!([356515, "S000009006", "C000109062", null]),
+        json!([356516, "X000009007", "C000109063", "FUNDX"]),
+        json!([356517, "S000009008", "X000109064", "FUNDY"]),
+        json!([0, "S000009009", "C000109065", "FUNDZ"]),
+    ];
+    let (exchange, funds) =
+        listing_fixture_rows(&[("AAPL", "320193", "Nasdaq")], fund_rows);
+    let (files, _server) = serve_files(exchange, funds).await;
+
+    let report = sync_and_reconcile_from(&temp.0, &files).await.unwrap();
+    assert_eq!(report.outcome, SecSyncOutcome::Updated);
+    assert!(report.reconcile.is_some());
+
+    let quarantine = &report.funds_quarantine;
+    assert_eq!(quarantine.total_rows, 7);
+    assert_eq!(quarantine.valid_rows, 2);
+    assert_eq!(quarantine.quarantined_rows, 5);
+    assert_eq!(quarantine.reasons.get("blank_symbol"), Some(&2));
+    assert_eq!(quarantine.reasons.get("invalid_series_id"), Some(&1));
+    assert_eq!(quarantine.reasons.get("invalid_class_id"), Some(&1));
+    assert_eq!(quarantine.reasons.get("invalid_cik"), Some(&1));
+    let sample = quarantine
+        .samples
+        .iter()
+        .find(|sample| sample.row_index == 2 && sample.reason == "blank_symbol")
+        .expect("real SEC blank-symbol row sampled");
+    assert_eq!(sample.cik.as_deref(), Some("356514"));
+    assert_eq!(sample.series_id.as_deref(), Some("S000009005"));
+    assert_eq!(sample.class_id.as_deref(), Some("C000109061"));
+    assert_eq!(sample.symbol.as_deref(), Some(""));
+
+    // Invalid rows are isolated, not dropped: the empty store still initializes
+    // `by-id` and registers the valid symbols only.
+    assert!(matches!(
+        coords::detect_layout(root).unwrap(),
+        UsStoreLayout::ByIdV1 { .. }
+    ));
+    assert!(coords::layout_marker_path(root).exists());
+    let store = IdentityMapStore::new(&coords::identity_dir(root));
+    let map = store.load().unwrap();
+    for symbol in ["AAPL", "VTSAX", "SPTM"] {
+        assert!(
+            map.records().iter().any(|record| record.symbol == symbol),
+            "{symbol} registered from the valid rows"
+        );
+    }
+    for symbol in ["FUNDX", "FUNDY", "FUNDZ"] {
+        assert!(
+            !map.records().iter().any(|record| record.symbol == symbol),
+            "{symbol} must stay quarantined"
+        );
+    }
+
+    // Sibling diagnostics file records the same quarantine summary.
+    let diagnostics: Value = serde_json::from_slice(
+        &std::fs::read(coords::identity_dir(root).join("sec-sync-diagnostics.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(diagnostics["schema_version"], json!(1));
+    assert_eq!(diagnostics["outcome"], json!("sec_cik_sync: updated"));
+    let recorded: SecListingQuarantine =
+        serde_json::from_value(diagnostics["funds_quarantine"].clone()).unwrap();
+    assert_eq!(&recorded, quarantine);
+
+    // The snapshot itself keeps exactly the two SEC file keys.
+    let snapshot: Value = serde_json::from_slice(
+        &std::fs::read(coords::identity_dir(root).join("sec-ticker-snapshot.json")).unwrap(),
+    )
+    .unwrap();
+    let keys: BTreeSet<String> = snapshot
+        .as_object()
+        .expect("snapshot object")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "company_tickers_exchange.json".to_owned(),
+            "company_tickers_mf.json".to_owned(),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn sec_sync_rejects_fund_listing_with_zero_valid_rows() {
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    let fund_rows = vec![json!([356514, "S000009005", "C000109061", ""])];
+    let (exchange, funds) =
+        listing_fixture_rows(&[("AAPL", "320193", "Nasdaq")], fund_rows);
+    let (files, _server) = serve_files(exchange, funds).await;
+
+    let error = sync_and_reconcile_from(&temp.0, &files).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("SEC fund listing has no valid rows"),
+        "{error:#}"
+    );
+    assert!(!coords::identity_dir(root)
+        .join("sec-ticker-snapshot.json")
+        .exists());
+    assert!(!coords::layout_marker_path(root).exists());
+    assert!(!coords::identity_dir(root)
+        .join("identity-map.json")
+        .exists());
+}
+
+#[tokio::test]
+async fn sec_sync_rejects_fund_listing_schema_row_length_mismatch() {
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    let mut fund_rows = vec![json!([36405, "S000002640", "C000007315", "VTSAX"])];
+    // Four declared fields, but this row only has three.
+    fund_rows.push(json!([356514, "S000009005", "C000109061"]));
+    let (exchange, funds) =
+        listing_fixture_rows(&[("AAPL", "320193", "Nasdaq")], fund_rows);
+    let (files, _server) = serve_files(exchange, funds).await;
+
+    let error = sync_and_reconcile_from(&temp.0, &files).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("invalid SEC listing schema"),
+        "{error:#}"
+    );
+    assert!(!coords::identity_dir(root)
+        .join("sec-ticker-snapshot.json")
+        .exists());
 }
 
 #[tokio::test]
