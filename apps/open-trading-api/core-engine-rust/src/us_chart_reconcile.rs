@@ -2749,7 +2749,7 @@ pub(crate) async fn observe_now(state: Arc<EngineState>, obs: Observation) -> Re
         let unresolved = result.unresolved_obligations(&spec);
         let done = result.succeeded();
         report.recollections.push(result);
-        match finish(&key, chrono::Utc::now().timestamp(), unresolved) {
+        match finish(&key, obs.now, unresolved) {
             Some(follow) => {
                 journal_beyond_cap(&root, &spec, &id, &follow.beyond_cap, obs.now);
                 spec.from = follow.window.0;
