@@ -2493,6 +2493,9 @@ pub(crate) fn dispatch(state: &Arc<EngineState>, obs: Observation) {
 
 /// 비교 → journal → (필요 시) 재수집까지 한 번에. 테스트와 `dispatch` 가 같은 경로를 쓴다.
 pub(crate) async fn observe_now(state: Arc<EngineState>, obs: Observation) -> Report {
+    // 재시도 대기는 재수집이 끝난 시점부터 센다. 기준은 관측 시계(`obs.now`)에 이 호출의
+    // 경과 시간을 더한 값 — 운영에서는 벽시계와 같고, 시험의 고정 시각 주입과도 일관된다.
+    let started = std::time::Instant::now();
     let mut report = Report::default();
     let root = state.data_root.clone();
     // PLAN-v0.3 §2-7: 수집 대상 밖·휴지통 종목은 대조·재수집하지 않는다(사유를 남기고 건너뜀).
@@ -2749,7 +2752,10 @@ pub(crate) async fn observe_now(state: Arc<EngineState>, obs: Observation) -> Re
         let unresolved = result.unresolved_obligations(&spec);
         let done = result.succeeded();
         report.recollections.push(result);
-        match finish(&key, obs.now, unresolved) {
+        let finished_at = obs
+            .now
+            .saturating_add(i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX));
+        match finish(&key, finished_at, unresolved) {
             Some(follow) => {
                 journal_beyond_cap(&root, &spec, &id, &follow.beyond_cap, obs.now);
                 spec.from = follow.window.0;
