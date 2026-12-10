@@ -14,6 +14,7 @@
 |---|---|---|---|---|
 | Neon | `antigravity/gemini-4-neon-high` | `full-access` | — | 부총괄(`neon-<작업>`): 묶음의 원인 찾기·구현자 지시·검수·총괄 보고, 어려운 작업은 직접 수정. 화면 전용(`neon-screen`): 실제 화면 재순회·버그 재현. 운영 전용(`neon-ops`): 서비스 기동·전환·Docker 이미지 배포·승인된 운영 명령. 대리(임시) 총괄(`neon-deputy`): Claude 총괄이 없을 때 |
 | DeepSeek | `opencode/opencode-go/deepseek-v4.1-flash` | `build`(+`features.auto_accept=true`) | `high` | 구현 주력 (2026-12-05 Codex→OpenCode DeepSeek V4.1 Flash 유료) |
+| Neon 구현(OpenCode, ~2027-01-09) | `opencode/google-ai-plan/gemini-4-neon` | `build`(+`features.auto_accept=true`) | `high` | **구현자 추가**(2026-12-10 사용자: Google AI Ultra 플랜 1/9까지 — 「neon high 도 구현자에 추가해서 겁나게 써먹어」). DeepSeek 와 같은 구현자 자리: 어려운 구현·병렬 구현에 적극 사용. 2027-01-09 이후엔 이 줄 무효 |
 | Sonnet | `claude/claude-sonnet-5-5` | `bypassPermissions` | (기본) | 구현자(여러 일을 병렬로 할 때 DeepSeek 와 함께) |
 | Opus | `claude/claude-opus-5-5` | `bypassPermissions` | (기본) | Neon 이 직접 고친 것의 검수(`opus-review-<작업>`), 디자인, 화면·운영 전용 Neon 한도 시 그 일(`opus-screen`·`opus-ops`). 총괄(Fable 부재 시)은 사용자가 직접 띄운다 |
 | Neon(계획 검토) | `antigravity/gemini-4-neon-high` | `full-access` | — | 묶음 Neon 과 다른 별도 세션(`neon-plan-<작업>`)의 계획 검토(`!계획!`·`!계획만!`·큰 기능), 5회 규칙 끝 단계의 원인·설계 검토. 구현하지 않음 |
@@ -115,6 +116,7 @@ worktree를 사용할 때 실제 호스트의 trusted 프로젝트 설정, linke
 | §0 자리 | 대비 명령(작업 worktree 에서 실행) |
 |---|---|
 | DeepSeek(V4.1 Flash, 사고 수준 high) | `(cd "$WORKTREE" && opencode run -m opencode-go/deepseek-v4.1-flash#high --auto "작업서 <경로> 를 읽고 수행하라…")` |
+| Neon 구현(OpenCode, ~2027-01-09) | `(cd "$WORKTREE" && opencode run -m google-ai-plan/gemini-4-neon --auto "작업서 <경로> 를 읽고 수행하라…")` |
 | Muse(Hy4 Flash, high — 사용자가 요구할 때만) | `(cd "$WORKTREE" && opencode run -m opencode-go/hy4-flash#high --auto "…")` |
 | Sonnet·Opus·Fable(Claude) | `(cd "$WORKTREE" && claude -p --model claude-opus-5-5 --dangerously-skip-permissions "…")` — Sonnet 은 `claude-sonnet-5-5`, Fable 은 `claude-fable-5-2` |
 | Neon(계획 검토 포함)·Hydrogen·Flash(Gemini) | §3 `agy -p`(`--model` 은 §0 값: `gemini-4-neon-high`·`gemini-4-hydrogen-high`·`gemini-3.8-flash-high`) |
