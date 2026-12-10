@@ -69,19 +69,20 @@ type Permit struct {
 }
 
 type Report struct {
-	KeyID      string `json:"key_id,omitempty"`
-	ID         string `json:"id"`
-	Caller     string `json:"caller,omitempty"`
-	TR         string `json:"tr"`
-	Lane       string `json:"lane,omitempty"`
-	Cursor     string `json:"cursor,omitempty"`
-	WorkUnit   string `json:"work_unit,omitempty"`
-	ExpectedMS int64  `json:"expected_ms,omitempty"`
-	Sent       bool   `json:"sent"`
-	Result     string `json:"result"`
-	Progress   bool   `json:"progress,omitempty"`
-	Done       bool   `json:"done,omitempty"`
-	Detail     string `json:"detail,omitempty"`
+	callerCanceled bool   // internal classification; retain the public report/audit shape
+	KeyID          string `json:"key_id,omitempty"`
+	ID             string `json:"id"`
+	Caller         string `json:"caller,omitempty"`
+	TR             string `json:"tr"`
+	Lane           string `json:"lane,omitempty"`
+	Cursor         string `json:"cursor,omitempty"`
+	WorkUnit       string `json:"work_unit,omitempty"`
+	ExpectedMS     int64  `json:"expected_ms,omitempty"`
+	Sent           bool   `json:"sent"`
+	Result         string `json:"result"`
+	Progress       bool   `json:"progress,omitempty"`
+	Done           bool   `json:"done,omitempty"`
+	Detail         string `json:"detail,omitempty"`
 }
 
 type pending struct {
@@ -259,10 +260,7 @@ func newCoordinatorWithSync(ledger string, rates map[string]time.Duration, appen
 }
 
 func (c *Coordinator) Ready() error {
-	if !c.healthy.Load() {
-		return errors.New("LS coordinator ledger is not durable")
-	}
-	if err := c.schedulerReady(); err != nil {
+	if err := c.admissionReady(); err != nil {
 		return err
 	}
 	status := c.LedgerStatus()
@@ -270,6 +268,16 @@ func (c *Coordinator) Ready() error {
 		return fmt.Errorf("LS coordinator ledger delayed: pending_records=%d oldest_pending_ms=%d", status.Pending, status.OldestMS)
 	}
 	return nil
+}
+
+func (c *Coordinator) admissionReady() error {
+	if !c.healthy.Load() {
+		return errors.New("LS coordinator ledger is not durable")
+	}
+	if stopped(c.stop) {
+		return errors.New("LS coordinator stopped")
+	}
+	return c.schedulerReady()
 }
 
 func (c *Coordinator) Close() {
@@ -329,6 +337,16 @@ func (c *Coordinator) Report(report Report) {
 	}
 }
 
+// ReportTransport classifies caller context cancellation separately from broker
+// or network faults so canceled callers do not trip the TR circuit breaker.
+func (c *Coordinator) ReportTransport(ctx context.Context, transportErr error, report Report) {
+	report.callerCanceled = errors.Is(ctx.Err(), context.Canceled) && errors.Is(transportErr, context.Canceled)
+	if report.callerCanceled {
+		report.Detail += " caller_canceled=true"
+	}
+	c.Report(report)
+}
+
 func effectiveLane(p *pending, now time.Time) Lane {
 	// Background work gains one lane every 15 seconds and can eventually reach
 	// the front. This proves non-starvation without letting a queued sweep reserve
@@ -385,6 +403,16 @@ func compactCanceled(queue []*pending) []*pending {
 	return out
 }
 
+func (c *Coordinator) permitAdmissionError(req AcquireRequest) error {
+	if !c.healthy.Load() {
+		return errors.New("LS coordinator ledger is not durable")
+	}
+	if c.pool != nil && req.targetKey == "" && c.pool.allUnavailable(req.TR, req.Lane) {
+		return errCredentialUnavailable
+	}
+	return nil
+}
+
 func (c *Coordinator) run() {
 	defer close(c.done)
 	states := map[string]*trState{}
@@ -403,17 +431,15 @@ func (c *Coordinator) run() {
 		c.heartbeat.Store(time.Now().UnixNano())
 		now := time.Now()
 		queue = compactCanceled(queue)
-		if c.pool != nil {
-			live := queue[:0]
-			for _, p := range queue {
-				if p.request.targetKey == "" && c.pool.allUnavailable(p.request.TR, p.request.Lane) {
-					p.response <- permitResult{err: errCredentialUnavailable}
-				} else {
-					live = append(live, p)
-				}
+		live := queue[:0]
+		for _, p := range queue {
+			if err := c.permitAdmissionError(p.request); err != nil {
+				p.response <- permitResult{err: err}
+			} else {
+				live = append(live, p)
 			}
-			queue = live
 		}
+		queue = live
 		for {
 			// Failed durability closes admission. Slow durability pauses new grants,
 			// while this loop continues processing completions, reports and shutdown.
@@ -500,10 +526,12 @@ func (c *Coordinator) run() {
 		case fn := <-c.stateOps:
 			fn(states)
 		case job := <-c.ledgerCompleted:
-			job.complete(job.err)
+			if job.complete != nil {
+				job.complete(job.err)
+			}
 		case p := <-c.requests:
-			if c.pool != nil && p.request.targetKey == "" && c.pool.allUnavailable(p.request.TR, p.request.Lane) {
-				p.response <- permitResult{err: errCredentialUnavailable}
+			if err := c.permitAdmissionError(p.request); err != nil {
+				p.response <- permitResult{err: err}
 				continue
 			}
 			c.registerExpectedWork(p.request, p.enqueued)
@@ -585,17 +613,19 @@ func (c *Coordinator) applyReport(states map[string]*trState, report Report) {
 	report.Result = strings.ToLower(strings.TrimSpace(report.Result))
 	state := states[rateKey(report.KeyID, report.TR)]
 	if state != nil && report.Sent {
-		switch report.Result {
-		case "throttle", "transport_error", "http_5xx":
-			state.failures++
-			if report.Result == "throttle" {
-				state.nextAllowed = time.Now().Add(c.rates[report.TR] * time.Duration(min(state.failures+1, 10)))
+		if !report.callerCanceled {
+			switch report.Result {
+			case "throttle", "transport_error", "http_5xx":
+				state.failures++
+				if report.Result == "throttle" {
+					state.nextAllowed = time.Now().Add(c.rates[report.TR] * time.Duration(min(state.failures+1, 10)))
+				}
+				if state.failures >= 12 {
+					state.circuitOpen = time.Now().Add(30 * time.Second)
+				}
+			case "success", "empty", "http_4xx", "broker_rejected":
+				state.failures = 0
 			}
-			if state.failures >= 12 {
-				state.circuitOpen = time.Now().Add(30 * time.Second)
-			}
-		case "success", "empty", "http_4xx", "broker_rejected":
-			state.failures = 0
 		}
 		if c.reportIsRunaway(report) {
 			state.circuitOpen = time.Now().Add(30 * time.Second)

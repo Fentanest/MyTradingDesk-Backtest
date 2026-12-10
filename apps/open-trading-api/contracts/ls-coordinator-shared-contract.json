@@ -1,0 +1,538 @@
+{
+  "schema_version": 1,
+  "contract_id": "ls-coordinator-shared-v1",
+  "ledger": {
+    "relative_path": "repair-ledger/ls-request-ledger.jsonl",
+    "max_bytes": 52428800,
+    "keep_rotations": 5,
+    "stall_limit_ms": 5000,
+    "scheduler_heartbeat_limit_ms": 5000,
+    "max_pending_records": 1024,
+    "shared_kinds": [
+      "coordinator_start",
+      "grant",
+      "key_health",
+      "rate_state",
+      "report",
+      "restart_restore",
+      "send_started",
+      "send_terminal",
+      "shutdown_reject"
+    ],
+    "required_fields_by_kind": {
+      "coordinator_start": [
+        "kind",
+        "timestamp"
+      ],
+      "grant": [
+        "caller",
+        "id",
+        "key_id",
+        "kind",
+        "lane",
+        "timestamp",
+        "tr"
+      ],
+      "key_health": [
+        "key_id",
+        "kind",
+        "timestamp",
+        "until"
+      ],
+      "rate_state": [
+        "circuit_open",
+        "failures",
+        "key_id",
+        "kind",
+        "next_allowed",
+        "timestamp",
+        "tr"
+      ],
+      "report": [
+        "kind",
+        "report",
+        "timestamp"
+      ],
+      "restart_restore": [
+        "kind",
+        "rate_key",
+        "remaining_ms",
+        "timestamp"
+      ],
+      "send_started": [
+        "caller",
+        "id",
+        "key_id",
+        "kind",
+        "lane",
+        "request_id",
+        "timestamp",
+        "tr"
+      ],
+      "send_terminal": [
+        "caller",
+        "id",
+        "key_id",
+        "kind",
+        "lane",
+        "request_id",
+        "response",
+        "timestamp",
+        "tr"
+      ],
+      "shutdown_reject": [
+        "caller",
+        "detail",
+        "id",
+        "kind",
+        "lane",
+        "timestamp",
+        "tr"
+      ]
+    }
+  },
+  "wire_protocol": {
+    "execute_response_shared_fields": [
+      "all_eligible_unavailable",
+      "attempts",
+      "broker_wait_ms",
+      "headers",
+      "outcome_unknown",
+      "queue_wait_ms",
+      "request_id",
+      "result",
+      "retryable",
+      "status",
+      "tr"
+    ],
+    "execute_http_status": {
+      "invalid_request": 422,
+      "unavailable_or_canceled": 503,
+      "deadline_exceeded": 504,
+      "internal_error": 500
+    },
+    "auth_signature_header": "X-LS-Signature"
+  },
+  "rate_and_retry": {
+    "safety_margin_percent": 10,
+    "read_max_attempts": 3,
+    "read_retry_backoff_base_ms": 250,
+    "throttle_backoff_max_multiplier": 10,
+    "circuit_breaker_failure_threshold": 12,
+    "circuit_breaker_open_ms": 30000,
+    "runaway_repeated_cursor_threshold": 12,
+    "caller_cancel_trips_circuit": false,
+    "shared_rates": {
+      "g3101": {
+        "requests_per_second": 10,
+        "interval_ns": 110000000
+      },
+      "g3104": {
+        "requests_per_second": 10,
+        "interval_ns": 110000000
+      },
+      "g3106": {
+        "requests_per_second": 10,
+        "interval_ns": 110000000
+      },
+      "g3190": {
+        "requests_per_second": 10,
+        "interval_ns": 110000000
+      },
+      "g3203": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "g3204": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "o3101": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "o3103": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "o3105": {
+        "requests_per_second": 2,
+        "interval_ns": 550000000
+      },
+      "o3106": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "o3108": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "o3117": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "o3139": {
+        "requests_per_second": 10,
+        "interval_ns": 110000000
+      },
+      "oauth2-token": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t1101": {
+        "requests_per_second": 10,
+        "interval_ns": 110000000
+      },
+      "t1102": {
+        "requests_per_second": 10,
+        "interval_ns": 110000000
+      },
+      "t1405": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t1511": {
+        "requests_per_second": 10,
+        "interval_ns": 110000000
+      },
+      "t1514": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t1665": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t1702": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t1752": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t1901": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t1904": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t1926": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t1927": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t1941": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t1950": {
+        "requests_per_second": 10,
+        "interval_ns": 110000000
+      },
+      "t1971": {
+        "requests_per_second": 10,
+        "interval_ns": 110000000
+      },
+      "t2111": {
+        "requests_per_second": 10,
+        "interval_ns": 110000000
+      },
+      "t2112": {
+        "requests_per_second": 10,
+        "interval_ns": 110000000
+      },
+      "t2216": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t2424": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t2541": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t3320": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t3518": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t3521": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t8412": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t8424": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t8429": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t8430": {
+        "requests_per_second": 2,
+        "interval_ns": 550000000
+      },
+      "t8434": {
+        "requests_per_second": 3,
+        "interval_ns": 366666667
+      },
+      "t8436": {
+        "requests_per_second": 2,
+        "interval_ns": 550000000
+      },
+      "t8451": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t8452": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t8461": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t8464": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t8465": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t8466": {
+        "requests_per_second": 1,
+        "interval_ns": 1100000000
+      },
+      "t9943": {
+        "requests_per_second": 2,
+        "interval_ns": 550000000
+      },
+      "t9945": {
+        "requests_per_second": 2,
+        "interval_ns": 550000000
+      }
+    },
+    "shared_tr_paths": {
+      "g3101": "/overseas-stock/market-data",
+      "g3104": "/overseas-stock/market-data",
+      "g3106": "/overseas-stock/market-data",
+      "g3190": "/overseas-stock/market-data",
+      "g3203": "/overseas-stock/chart",
+      "g3204": "/overseas-stock/chart",
+      "o3101": "/overseas-futureoption/market-data",
+      "o3103": "/overseas-futureoption/chart",
+      "o3105": "/overseas-futureoption/market-data",
+      "o3106": "/overseas-futureoption/market-data",
+      "o3108": "/overseas-futureoption/chart",
+      "o3117": "/overseas-futureoption/chart",
+      "o3139": "/overseas-futureoption/chart",
+      "t1101": "/stock/market-data",
+      "t1102": "/stock/market-data",
+      "t1405": "/stock/market-data",
+      "t1511": "/indtp/market-data",
+      "t1514": "/indtp/market-data",
+      "t1665": "/stock/chart",
+      "t1702": "/stock/frgr-itt",
+      "t1752": "/stock/exchange",
+      "t1901": "/stock/etf",
+      "t1904": "/stock/etf",
+      "t1926": "/stock/etc",
+      "t1927": "/stock/etc",
+      "t1941": "/stock/etc",
+      "t1950": "/stock/elw",
+      "t1971": "/stock/elw",
+      "t2111": "/futureoption/market-data",
+      "t2112": "/futureoption/market-data",
+      "t2216": "/futureoption/chart",
+      "t2424": "/futureoption/market-data",
+      "t2541": "/futureoption/investor",
+      "t3320": "/stock/investinfo",
+      "t3518": "/stock/investinfo",
+      "t3521": "/stock/investinfo",
+      "t8412": "/stock/chart",
+      "t8424": "/indtp/market-data",
+      "t8429": "/indtp/chart",
+      "t8430": "/stock/etc",
+      "t8434": "/futureoption/market-data",
+      "t8436": "/stock/etc",
+      "t8451": "/stock/chart",
+      "t8452": "/stock/chart",
+      "t8461": "/futureoption/chart",
+      "t8464": "/futureoption/chart",
+      "t8465": "/futureoption/chart",
+      "t8466": "/futureoption/chart",
+      "t9943": "/futureoption/market-data",
+      "t9945": "/stock/market-data"
+    }
+  },
+  "request_validation": {
+    "max_body_bytes": 1048576,
+    "t8451_allowed_exchgubun": [
+      "K",
+      "N",
+      "U"
+    ],
+    "minute_chart_trs": [
+      "t8412",
+      "t8452"
+    ],
+    "minute_chart_allowed_krx_mmk_gubun": [
+      " ",
+      "Y"
+    ]
+  },
+  "oauth_token": {
+    "daily_expiry_timezone": "Asia/Seoul",
+    "daily_expiry_hour": 7,
+    "daily_expiry_minute": 0,
+    "refresh_margin_seconds": 300
+  },
+  "read_response_classification": {
+    "throttle_code": "IGW00201",
+    "empty_code": "IGW40011",
+    "invalid_token_code": "IGW00121",
+    "read_success_codes": [
+      "00000",
+      "00001",
+      "00136"
+    ],
+    "message_substring_matching_allowed": false,
+    "vectors": [
+      {
+        "name": "transport-error",
+        "status": 0,
+        "payload": "",
+        "transport_error": true,
+        "want": "transport_error"
+      },
+      {
+        "name": "http-429-empty",
+        "status": 429,
+        "payload": "",
+        "transport_error": false,
+        "want": "throttle"
+      },
+      {
+        "name": "http-200-igw00201",
+        "status": 200,
+        "payload": "{\"rsp_cd\":\"IGW00201\",\"rsp_msg\":\"quota\"}",
+        "transport_error": false,
+        "want": "throttle"
+      },
+      {
+        "name": "message-only-quota-with-other-code",
+        "status": 200,
+        "payload": "{\"rsp_cd\":\"OTHER01\",\"rsp_msg\":\"IGW00201 거래건수를 초과\"}",
+        "transport_error": false,
+        "want": "broker_rejected"
+      },
+      {
+        "name": "message-only-quota-with-success-code",
+        "status": 200,
+        "payload": "{\"rsp_cd\":\"00000\",\"rsp_msg\":\"거래건수를 초과\"}",
+        "transport_error": false,
+        "want": "success"
+      },
+      {
+        "name": "message-only-igw40011-with-success-code",
+        "status": 200,
+        "payload": "{\"rsp_cd\":\"00000\",\"rsp_msg\":\"IGW40011\"}",
+        "transport_error": false,
+        "want": "success"
+      },
+      {
+        "name": "http-500",
+        "status": 500,
+        "payload": "{\"rsp_cd\":\"00000\"}",
+        "transport_error": false,
+        "want": "http_5xx"
+      },
+      {
+        "name": "http-503",
+        "status": 503,
+        "payload": "",
+        "transport_error": false,
+        "want": "http_5xx"
+      },
+      {
+        "name": "http-401-invalid-token",
+        "status": 401,
+        "payload": "{\"rsp_cd\":\"IGW00121\"}",
+        "transport_error": false,
+        "want": "http_4xx"
+      },
+      {
+        "name": "http-200-empty-body",
+        "status": 200,
+        "payload": "   ",
+        "transport_error": false,
+        "want": "empty"
+      },
+      {
+        "name": "http-200-igw40011",
+        "status": 200,
+        "payload": "{\"rsp_cd\":\"IGW40011\"}",
+        "transport_error": false,
+        "want": "empty"
+      },
+      {
+        "name": "http-200-invalid-token",
+        "status": 200,
+        "payload": "{\"rsp_cd\":\"IGW00121\",\"rsp_msg\":\"invalid\"}",
+        "transport_error": false,
+        "want": "broker_rejected"
+      },
+      {
+        "name": "http-200-business-reject",
+        "status": 200,
+        "payload": "{\"rsp_cd\":\"99999\",\"rsp_msg\":\"fail\"}",
+        "transport_error": false,
+        "want": "broker_rejected"
+      },
+      {
+        "name": "http-200-success-00000",
+        "status": 200,
+        "payload": "{\"rsp_cd\":\"00000\"}",
+        "transport_error": false,
+        "want": "success"
+      },
+      {
+        "name": "http-200-success-00001",
+        "status": 200,
+        "payload": "{\"rsp_cd\":\"00001\"}",
+        "transport_error": false,
+        "want": "success"
+      },
+      {
+        "name": "http-200-success-00136",
+        "status": 200,
+        "payload": "{\"rsp_cd\":\"00136\"}",
+        "transport_error": false,
+        "want": "success"
+      },
+      {
+        "name": "http-200-oauth-without-rsp-cd",
+        "status": 200,
+        "payload": "{\"access_token\":\"tok\",\"expires_in\":3600}",
+        "transport_error": false,
+        "want": "success"
+      }
+    ]
+  }
+}

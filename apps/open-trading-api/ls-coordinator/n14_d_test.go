@@ -138,7 +138,7 @@ func TestN7S92FKRPageCapCountsPhysicalEgressSends(t *testing.T) {
 	pages := 0
 	for remaining > 0 {
 		req := executeFixture("t8451", "background", map[string]any{
-			"t8451InBlock": map[string]any{"shcode": "005930", "gubun": "2"},
+			"t8451InBlock": map[string]any{"shcode": "005930", "gubun": "2", "exchgubun": "K"},
 		})
 		req.RequestID = fmt.Sprintf("n7s9-2f-kr-page-%d", pages)
 		req.LogicalWorkID = fmt.Sprintf("kr:krx:005930:D:page-%d", pages)
@@ -179,7 +179,7 @@ func TestN7S92FKRPageCapCountsPhysicalEgressSends(t *testing.T) {
 		_, _ = w.Write([]byte(`{"rsp_cd":"IGW00201"}`))
 	})
 	req := executeFixture("t8451", "background", map[string]any{
-		"t8451InBlock": map[string]any{"shcode": "005930", "gubun": "2"},
+		"t8451InBlock": map[string]any{"shcode": "005930", "gubun": "2", "exchgubun": "K"},
 	})
 	req.RequestID = "n7s9-2f-kr-first-503"
 	req.MaxPhysicalAttempts = 1

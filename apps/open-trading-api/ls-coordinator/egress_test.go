@@ -75,7 +75,7 @@ func TestV2ReadRetriesCentrallyAndDeduplicatesRequestID(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{"rsp_cd":"00000","t8451OutBlock":{}}`))
 	})
-	req := executeFixture("t8451", "interactive-market-data", map[string]any{"t8451InBlock": map[string]any{"shcode": "005930"}})
+	req := executeFixture("t8451", "interactive-market-data", map[string]any{"t8451InBlock": map[string]any{"shcode": "005930", "exchgubun": "K"}})
 	first, err := egress.Execute(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +108,7 @@ func TestOAuthCacheIsSingleflightAcrossConcurrentCallers(t *testing.T) {
 	for index := 0; index < cap(errors); index++ {
 		go func(index int) {
 			<-start
-			req := executeFixture("t8451", "interactive-market-data", map[string]any{"t8451InBlock": map[string]any{"shcode": "005930"}})
+			req := executeFixture("t8451", "interactive-market-data", map[string]any{"t8451InBlock": map[string]any{"shcode": "005930", "exchgubun": "K"}})
 			req.RequestID = fmt.Sprintf("parallel-%d", index)
 			_, err := egress.Execute(context.Background(), req)
 			errors <- err
@@ -148,7 +148,7 @@ func TestV2ReadRefreshesExactlyRejectedOAuthToken(t *testing.T) {
 
 	result, err := egress.Execute(
 		context.Background(),
-		executeFixture("t8451", "interactive-market-data", map[string]any{"t8451InBlock": map[string]any{"shcode": "005930"}}),
+		executeFixture("t8451", "interactive-market-data", map[string]any{"t8451InBlock": map[string]any{"shcode": "005930", "exchgubun": "K"}}),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -269,10 +269,16 @@ func TestIngestionPrincipalUsesExactBackgroundChartMatrix(t *testing.T) {
 			t.Fatalf("overseas derivative contract drifted: %s=%+v", tr, contract)
 		}
 	}
-	for _, tr := range []string{"t1901", "t1904", "t1950", "t1971"} {
+	for _, tr := range []string{"t1901", "t1904"} {
 		contract := officialTRContracts()[tr]
-		if contract.Path != "/stock/market-data" {
-			t.Fatalf("ETF/ELW contract drifted: %s=%+v", tr, contract)
+		if contract.Path != "/stock/etf" {
+			t.Fatalf("ETF contract drifted: %s=%+v", tr, contract)
+		}
+	}
+	for _, tr := range []string{"t1950", "t1971"} {
+		contract := officialTRContracts()[tr]
+		if contract.Path != "/stock/elw" {
+			t.Fatalf("ELW contract drifted: %s=%+v", tr, contract)
 		}
 	}
 	if contract := officialTRContracts()["t2541"]; contract.Path != "/futureoption/investor" {
@@ -320,7 +326,7 @@ func TestNotReadyCoordinatorAndFirewallSendNothing(t *testing.T) {
 				t.Fatal("not-ready egress reached broker")
 			})
 			test.breakGate(egress)
-			req := executeFixture("t8451", "interactive-market-data", map[string]any{"t8451InBlock": map[string]any{"shcode": "005930"}})
+			req := executeFixture("t8451", "interactive-market-data", map[string]any{"t8451InBlock": map[string]any{"shcode": "005930", "exchgubun": "K"}})
 			if _, err := egress.Execute(context.Background(), req); err == nil {
 				t.Fatal("not-ready egress accepted a request")
 			}
@@ -401,7 +407,7 @@ func TestHMACSecretIsCreatedWithNarrowModeAndRequired(t *testing.T) {
 func TestN6MasterMembershipContractHasNoOrderTransport(t *testing.T) {
 	realSends := 0
 	contract, ok := officialTRContracts()["t9945"]
-	if !ok || contract.Path != "/stock/etc" {
+	if !ok || contract.Path != "/stock/market-data" {
 		t.Fatalf("t9945 contract=%+v", contract)
 	}
 	if officialRateTable()["t9945"] != 550*time.Millisecond {
@@ -417,6 +423,9 @@ func TestN6MasterMembershipContractHasNoOrderTransport(t *testing.T) {
 func TestP1ExecutionLaneRejectedForEveryContract(t *testing.T) {
 	for tr, contract := range officialTRContracts() {
 		block := map[string]any{}
+		if tr == "t8451" {
+			block["exchgubun"] = "K"
+		}
 		if tr == "t8412" || tr == "t8452" {
 			block["krx_mmk_gubun"] = "Y"
 		}

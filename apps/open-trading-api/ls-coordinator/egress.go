@@ -39,8 +39,8 @@ func officialTRContracts() map[string]trContract {
 		"t2111": "/futureoption/market-data", "t2112": "/futureoption/market-data", "t2424": "/futureoption/market-data", "t8434": "/futureoption/market-data", "t9943": "/futureoption/market-data",
 		"t1405": "/stock/market-data", "t1752": "/stock/exchange", "t1101": "/stock/market-data", "t1102": "/stock/market-data", "t3320": "/stock/investinfo", "t3518": "/stock/investinfo", "t3521": "/stock/investinfo",
 		"t1665": "/stock/chart", "t8412": "/stock/chart", "t8451": "/stock/chart", "t8452": "/stock/chart", "g3101": "/overseas-stock/market-data", "g3104": "/overseas-stock/market-data", "g3106": "/overseas-stock/market-data", "g3190": "/overseas-stock/market-data",
-		"t9945": "/stock/etc", "t1926": "/stock/etc", "t1927": "/stock/etc", "t1941": "/stock/etc", "t8430": "/stock/etc", "t8436": "/stock/etc",
-		"t1901": "/stock/market-data", "t1904": "/stock/market-data", "t1950": "/stock/market-data", "t1971": "/stock/market-data",
+		"t9945": "/stock/market-data", "t1926": "/stock/etc", "t1927": "/stock/etc", "t1941": "/stock/etc", "t8430": "/stock/etc", "t8436": "/stock/etc",
+		"t1901": "/stock/etf", "t1904": "/stock/etf", "t1950": "/stock/elw", "t1971": "/stock/elw",
 		"t1702": "/stock/frgr-itt", "t1602": "/stock/investor", "t1514": "/indtp/market-data", "t8424": "/indtp/market-data", "t1511": "/indtp/market-data",
 		"t2541": "/futureoption/investor",
 		"t8409": "/indtp/chart", "t8429": "/indtp/chart",
@@ -265,6 +265,16 @@ func envDefault(key, fallback string) string {
 	return fallback
 }
 
+// executeInvalid marks a request that violates the execute contract.
+type executeInvalid struct{ error }
+
+func (e executeInvalid) Unwrap() error { return e.error }
+
+// executeUnavailable marks a readiness, credential issuance, or durability failure.
+type executeUnavailable struct{ error }
+
+func (e executeUnavailable) Unwrap() error { return e.error }
+
 func (e *Egress) Ready() error {
 	return e.readyWithFirewall(e.firewall.Ready)
 }
@@ -273,6 +283,17 @@ func (e *Egress) readyWithFirewall(check func() error) error {
 	if err := e.coordinator.Ready(); err != nil {
 		return err
 	}
+	return e.dependenciesReady(check)
+}
+
+func (e *Egress) admissionReady() error {
+	if err := e.coordinator.admissionReady(); err != nil {
+		return err
+	}
+	return e.dependenciesReady(e.firewall.Ready)
+}
+
+func (e *Egress) dependenciesReady(check func() error) error {
 	if err := check(); err != nil {
 		return err
 	}
@@ -336,19 +357,33 @@ func validateExecuteRequest(req ExecuteRequest, contract trContract) error {
 			return fmt.Errorf("body block %q does not belong to TR %s", key, req.TR)
 		}
 	}
+	if req.TR == "t8451" {
+		// docs/broker-apis LS t8451: exchgubun is a required 1-character field
+		// (K:KRX / N:NXT / U:통합). The broker silently treats any other value as
+		// KRX, which would return the wrong venue's series without an error, so an
+		// empty or unknown code is rejected before any send.
+		var blocks map[string]map[string]any
+		if json.Unmarshal(req.Body, &blocks) != nil {
+			return errors.New("t8451 input block must be an object")
+		}
+		venue, _ := blocks["t8451InBlock"]["exchgubun"].(string)
+		if venue != "K" && venue != "N" && venue != "U" {
+			return errors.New("t8451 exchgubun must be K, N or U")
+		}
+	}
 	if req.TR == "t8412" || req.TR == "t8452" {
 		// docs/broker-apis LS t8412/t8452 (ls_t8412_detail_20261111.json:102,
 		// ls_t8452_detail_20261111.json:110, in force since 2026-10-22): krx_mmk_gubun
-		// is a required 1-character field ('Y' regular session only; a blank or any
-		// other value returns the whole series). The caller chooses the meaning, but
+		// is a required 1-character field (Y regular session only; a blank
+		// returns the whole series). Only those two values pass; the caller chooses which, but
 		// the coordinator never sends a minute-chart request that omits it.
 		var blocks map[string]map[string]any
 		if json.Unmarshal(req.Body, &blocks) != nil {
 			return fmt.Errorf("%s input block must be an object", req.TR)
 		}
 		gubun, ok := blocks[req.TR+"InBlock"]["krx_mmk_gubun"].(string)
-		if !ok || len(gubun) != 1 {
-			return fmt.Errorf("%s krx_mmk_gubun is required: one character, Y for the regular session or a blank for all", req.TR)
+		if !ok || (gubun != "Y" && gubun != " ") {
+			return fmt.Errorf("%s krx_mmk_gubun is required: \"Y\" for the regular session or one blank for all", req.TR)
 		}
 	}
 	lane, err := parseLane(req.Lane)
@@ -425,12 +460,66 @@ func authorizeCaller(caller, tr string, lane Lane) error {
 	}
 }
 
+func lsResponseCode(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return ""
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return ""
+	}
+	var code string
+	seenRspCD := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return ""
+		}
+		var val any
+		if err := dec.Decode(&val); err != nil {
+			return ""
+		}
+		if key == "rsp_cd" {
+			if seenRspCD {
+				return ""
+			}
+			seenRspCD = true
+			s, ok := val.(string)
+			if !ok {
+				return ""
+			}
+			code = strings.TrimSpace(s)
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return ""
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return ""
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return ""
+	}
+	return code
+}
+
 func classifyLS(status int, payload []byte, transportErr error) string {
 	if transportErr != nil {
 		return "transport_error"
 	}
-	text := string(payload)
-	if status == http.StatusTooManyRequests || strings.Contains(text, "IGW00201") || strings.Contains(text, "거래건수를 초과") {
+	code := lsResponseCode(payload)
+	if status == http.StatusTooManyRequests || code == "IGW00201" {
 		return "throttle"
 	}
 	if status >= 500 {
@@ -439,23 +528,17 @@ func classifyLS(status int, payload []byte, transportErr error) string {
 	if status >= 400 {
 		return "http_4xx"
 	}
-	if len(bytes.TrimSpace(payload)) == 0 || strings.Contains(text, "IGW40011") {
+	if len(bytes.TrimSpace(payload)) == 0 || code == "IGW40011" {
 		return "empty"
 	}
-	var envelope struct {
-		Code string `json:"rsp_cd"`
-	}
-	if json.Unmarshal(payload, &envelope) == nil && envelope.Code != "" && !lsSuccessResponseCode(envelope.Code) {
+	if code != "" && !lsSuccessResponseCode(code) {
 		return "broker_rejected"
 	}
 	return "success"
 }
 
 func lsInvalidToken(payload []byte) bool {
-	var envelope struct {
-		Code string `json:"rsp_cd"`
-	}
-	return json.Unmarshal(payload, &envelope) == nil && strings.TrimSpace(envelope.Code) == "IGW00121"
+	return lsResponseCode(payload) == "IGW00121"
 }
 
 // LS uses endpoint-specific completion codes. P1 removed the order acceptance
@@ -478,17 +561,33 @@ func (e *Egress) token(ctx context.Context, profile string) (string, error) {
 	if profile != "prod" {
 		return "", errors.New("LS coordinator supports only the configured prod profile")
 	}
-	e.recoverCredentials(ctx, "oauth2-token", "execution")
+	e.recoverCredentials(ctx, "oauth2-token", "execution", false)
 	return e.tokenFor(ctx, profile, e.appKey, e.appSecret, "ls:prod")
 }
 
 // REST and WS share this exact key identity and generation. Only an OAuth
 // credential rejection quarantines the key before waking singleflight waiters.
 func (e *Egress) tokenFor(ctx context.Context, cacheID, appKey, appSecret, logical string) (string, error) {
-	entry, err := e.tokenLease(ctx, appKey, appSecret, logical, false)
+	entry, err := e.tokenLease(ctx, appKey, appSecret, logical, false, false)
 	return entry.value, err
 }
-func (e *Egress) tokenLease(ctx context.Context, appKey, appSecret, logical string, probe bool) (tokenEntry, error) {
+
+// LS expires tokens at the first 07:00 KST after issuance, regardless of an
+// overlong expires_in. Explicit market time keeps host TZ out of this contract.
+func lsDailyTokenExpiry(now time.Time) (time.Time, error) {
+	location, err := time.LoadLocation("Asia/Seoul")
+	if err != nil {
+		return time.Time{}, err
+	}
+	local := now.In(location)
+	cutoff := time.Date(local.Year(), local.Month(), local.Day(), 7, 0, 0, 0, location)
+	if !now.Before(cutoff) {
+		cutoff = cutoff.AddDate(0, 0, 1)
+	}
+	return cutoff, nil
+}
+
+func (e *Egress) tokenLease(ctx context.Context, appKey, appSecret, logical string, probe, waitForLedger bool) (tokenEntry, error) {
 	id := keyFingerprint(appKey)
 	credential, ok := e.pool.credential(id)
 	if !ok {
@@ -496,13 +595,23 @@ func (e *Egress) tokenLease(ctx context.Context, appKey, appSecret, logical stri
 	}
 	appKey, appSecret = credential.App, credential.Sec
 	for {
+		now := e.nowUTC()
+		cutoff, err := lsDailyTokenExpiry(now)
+		if err != nil {
+			return tokenEntry{}, err
+		}
 		e.mu.Lock()
 		if !probe && !e.pool.healthy(id) {
 			e.mu.Unlock()
 			return tokenEntry{}, errCredentialUnavailable
 		}
 		cached := e.tokens[id]
-		if !probe && cached.value != "" && time.Now().Add(5*time.Minute).Before(cached.expires) {
+		// A daily-capped token stays usable until 07:00, including tokens
+		// issued at 06:55-07:00. Applying the five-minute margin there would
+		// mint again on every request. Other expiries keep the usual margin.
+		usable := now.Add(5*time.Minute).Before(cached.expires) ||
+			(cached.expires.Equal(cutoff) && now.Before(cached.expires))
+		if !probe && cached.value != "" && usable {
 			e.mu.Unlock()
 			return cached, nil
 		}
@@ -518,7 +627,7 @@ func (e *Egress) tokenLease(ctx context.Context, appKey, appSecret, logical stri
 		pending := make(chan struct{})
 		e.tokenPending[id] = pending
 		e.mu.Unlock()
-		value, expires, err := e.issueToken(ctx, id, appKey, appSecret, logical)
+		value, expires, err := e.issueToken(ctx, id, appKey, appSecret, logical, waitForLedger)
 		e.mu.Lock()
 		entry := tokenEntry{value: value, expires: expires, keyID: id, generation: cached.generation + 1}
 		if err == nil {
@@ -557,11 +666,11 @@ func (e *Egress) invalidateGeneration(rejected tokenEntry) bool {
 	}
 	return false
 }
-func (e *Egress) recoverCredentials(ctx context.Context, tr, lane string) {
+func (e *Egress) recoverCredentials(ctx context.Context, tr, lane string, waitForLedger bool) {
 	l, _ := parseLane(lane)
 	for _, k := range e.pool.eligible(tr, l, "") {
 		if e.pool.beginProbe(k.ID) {
-			_, _ = e.tokenLease(ctx, k.App, k.Sec, "ls:key:"+k.ID, true)
+			_, _ = e.tokenLease(ctx, k.App, k.Sec, "ls:key:"+k.ID, true, waitForLedger)
 		}
 	}
 }
@@ -582,8 +691,12 @@ func (e *Egress) checkCredentialBoundary(permit Permit, entry tokenEntry, reques
 	return e.coordinator.BeginSend(permit, entry.keyID)
 }
 
-func (e *Egress) issueToken(ctx context.Context, profile, appKey, appSecret, logical string) (string, time.Time, error) {
-	if err := e.Ready(); err != nil {
+func (e *Egress) issueToken(ctx context.Context, profile, appKey, appSecret, logical string, waitForLedger bool) (string, time.Time, error) {
+	ready := e.Ready
+	if waitForLedger {
+		ready = e.admissionReady
+	}
+	if err := ready(); err != nil {
 		return "", time.Time{}, err
 	}
 	permit, err := e.coordinator.Acquire(ctx, AcquireRequest{Caller: "ls-coordinator-egress", TR: "oauth2-token", Lane: "execution/account-critical", WorkUnit: "oauth:" + profile, targetKey: keyFingerprint(appKey), hold: true})
@@ -609,6 +722,7 @@ func (e *Egress) issueToken(ctx context.Context, profile, appKey, appSecret, log
 	}
 	client := *e.http
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	issuedAt := e.nowUTC()
 	response, transportErr := client.Do(request)
 	status := 0
 	payload := []byte(nil)
@@ -634,7 +748,7 @@ func (e *Egress) issueToken(ctx context.Context, profile, appKey, appSecret, log
 			log.Printf("LS credential observation recorder failed: %v", err)
 		}
 	}
-	e.coordinator.Report(Report{KeyID: permit.KeyID, ID: permit.ID, Caller: "ls-coordinator-egress", TR: "oauth2-token", Lane: permit.Lane, Sent: true, Result: result, Done: true, Detail: fmt.Sprintf("HTTP %d", status)})
+	e.coordinator.ReportTransport(ctx, transportErr, Report{KeyID: permit.KeyID, ID: permit.ID, Caller: "ls-coordinator-egress", TR: "oauth2-token", Lane: permit.Lane, Sent: true, Result: result, Done: true, Detail: fmt.Sprintf("HTTP %d", status)})
 	if transportErr != nil {
 		return "", time.Time{}, transportErr
 	}
@@ -654,7 +768,15 @@ func (e *Egress) issueToken(ctx context.Context, profile, appKey, appSecret, log
 	if parsed.ExpiresIn <= 0 {
 		parsed.ExpiresIn = 12 * 60 * 60
 	}
-	return parsed.AccessToken, time.Now().Add(time.Duration(parsed.ExpiresIn) * time.Second), nil
+	cutoff, err := lsDailyTokenExpiry(issuedAt)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	expires := issuedAt.Add(time.Duration(parsed.ExpiresIn) * time.Second)
+	if cutoff.Before(expires) {
+		expires = cutoff
+	}
+	return parsed.AccessToken, expires, nil
 }
 
 func (e *Egress) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResponse, error) {
@@ -663,16 +785,16 @@ func (e *Egress) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 	req.Body = append(json.RawMessage(nil), req.Body...)
 	contract, ok := e.contracts[req.TR]
 	if !ok {
-		return ExecuteResponse{}, fmt.Errorf("LS TR %s has no transport allowlist entry", req.TR)
+		return ExecuteResponse{}, executeInvalid{fmt.Errorf("LS TR %s has no transport allowlist entry", req.TR)}
 	}
 	if err := validateExecuteRequest(req, contract); err != nil {
-		return ExecuteResponse{}, err
+		return ExecuteResponse{}, executeInvalid{err}
 	}
-	if err := e.Ready(); err != nil {
+	if err := e.admissionReady(); err != nil {
 		if errors.Is(err, errCredentialUnavailable) {
 			return e.credentialUnavailable(req, 0), nil
 		}
-		return ExecuteResponse{}, err
+		return ExecuteResponse{}, executeUnavailable{err}
 	}
 	fingerprintBody, _ := json.Marshal(req)
 	fingerprint := sha256.Sum256(fingerprintBody)
@@ -682,7 +804,7 @@ func (e *Egress) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 		if prior, exists := e.completed[key]; exists {
 			e.mu.Unlock()
 			if prior.fingerprintKnown && prior.fingerprint != fingerprint {
-				return ExecuteResponse{}, errors.New("request_id was reused with a different LS payload")
+				return ExecuteResponse{}, executeInvalid{errors.New("request_id was reused with a different LS payload")}
 			}
 			return prior.response, nil
 		}
@@ -719,7 +841,18 @@ func (e *Egress) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 }
 
 func (e *Egress) executeOwned(ctx context.Context, req ExecuteRequest, contract trContract) (ExecuteResponse, error) {
-	e.recoverCredentials(ctx, req.TR, req.Lane)
+	e.recoverCredentials(ctx, req.TR, req.Lane, true)
+	if err := ctx.Err(); err != nil {
+		return ExecuteResponse{}, err
+	}
+	// A recovery probe may have waited while the scheduler or ledger failed.
+	// Recheck readiness before interpreting the still-quarantined key.
+	if err := e.admissionReady(); err != nil {
+		if errors.Is(err, errCredentialUnavailable) {
+			return e.credentialUnavailable(req, 0), nil
+		}
+		return ExecuteResponse{}, executeUnavailable{err}
+	}
 	maxAttempts := 3
 	if req.MaxPhysicalAttempts > 0 && req.MaxPhysicalAttempts < maxAttempts {
 		maxAttempts = req.MaxPhysicalAttempts
@@ -732,25 +865,26 @@ func (e *Egress) executeOwned(ctx context.Context, req ExecuteRequest, contract 
 			return e.credentialUnavailable(req, attempt-1), nil
 		}
 		if err != nil {
-			return ExecuteResponse{}, err
+			return ExecuteResponse{}, executeUnavailable{err}
 		}
-		defer e.coordinator.Release(permit)
+		release := sync.OnceFunc(func() { e.coordinator.Release(permit) })
+		defer release()
 		credential, ok := e.pool.credential(permit.KeyID)
 		if !ok {
-			return ExecuteResponse{}, errors.New("unknown permit credential")
+			return ExecuteResponse{}, executeUnavailable{errors.New("unknown permit credential")}
 		}
 		logical := "ls:key:" + credential.ID
 		if credential.Prod {
 			logical = "ls:prod"
 		}
-		entry, tokenErr := e.tokenLease(ctx, credential.App, credential.Sec, logical, false)
+		entry, tokenErr := e.tokenLease(ctx, credential.App, credential.Sec, logical, false, true)
 		if tokenErr != nil {
-			e.coordinator.Release(permit)
+			release()
 			if ctx.Err() != nil {
 				return ExecuteResponse{}, ctx.Err()
 			}
 			if !errors.Is(tokenErr, errCredentialUnavailable) {
-				return ExecuteResponse{}, tokenErr
+				return ExecuteResponse{}, executeUnavailable{tokenErr}
 			}
 			if e.pool.allUnavailable(req.TR, req.Lane) {
 				return e.credentialUnavailable(req, attempt-1), nil
@@ -760,12 +894,12 @@ func (e *Egress) executeOwned(ctx context.Context, req ExecuteRequest, contract 
 		}
 		token := entry.value
 		if !sameExecutionWindow(req.ExecutionWindow, permit.ExecutionWindow) {
-			return ExecuteResponse{}, errors.New("coordinator permit lost execution_window")
+			return ExecuteResponse{}, executeUnavailable{errors.New("coordinator permit lost execution_window")}
 		}
 
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+contract.Path, bytes.NewReader(req.Body))
 		if err != nil {
-			return ExecuteResponse{}, err
+			return ExecuteResponse{}, executeUnavailable{err}
 		}
 		httpReq.Header.Set("Content-Type", "application/json; charset=utf-8")
 		httpReq.Header.Set("authorization", "Bearer "+token)
@@ -777,23 +911,23 @@ func (e *Egress) executeOwned(ctx context.Context, req ExecuteRequest, contract 
 			httpReq.Header.Set("tr_cont", "N")
 			httpReq.Header.Set("tr_cont_key", "")
 		}
-		sentAt := time.Now().UTC()
+		sentAt := e.nowUTC()
 		if err := e.coordinator.AppendTransportEvent(permit, "send_started", sentAt, req.RequestID, req.Caller); err != nil {
-			return ExecuteResponse{}, err
+			return ExecuteResponse{}, executeUnavailable{err}
 		}
 		copied := *e.http
 		copied.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		client := &copied
 		if err := e.checkCredentialBoundary(permit, entry, httpReq); err != nil {
 			if errors.Is(err, errCredentialUnavailable) {
-				e.coordinator.Release(permit)
+				release()
 				if !e.pool.allUnavailable(req.TR, req.Lane) {
 					attempt-- // quarantine raced token preparation; no physical send consumed
 					continue
 				}
 				return e.credentialUnavailable(req, attempt-1), nil
 			}
-			return ExecuteResponse{}, err
+			return ExecuteResponse{}, executeUnavailable{err}
 		}
 
 		brokerStarted := time.Now()
@@ -856,12 +990,12 @@ func (e *Egress) executeOwned(ctx context.Context, req ExecuteRequest, contract 
 		if transportErr != nil {
 			out.Error = transportErr.Error()
 		}
-		e.coordinator.Report(Report{KeyID: permit.KeyID, ID: permit.ID, Caller: req.Caller, TR: req.TR, Lane: permit.Lane, Cursor: req.Cursor, WorkUnit: req.LogicalWorkID, Sent: true, Result: out.Result, Progress: out.Result == "success", Done: true, Detail: fmt.Sprintf("request_id=%s HTTP=%d broker_wait_ms=%d", req.RequestID, status, out.BrokerWaitMS)})
+		e.coordinator.ReportTransport(ctx, transportErr, Report{KeyID: permit.KeyID, ID: permit.ID, Caller: req.Caller, TR: req.TR, Lane: permit.Lane, Cursor: req.Cursor, WorkUnit: req.LogicalWorkID, Sent: true, Result: out.Result, Progress: out.Result == "success", Done: true, Detail: fmt.Sprintf("request_id=%s HTTP=%d broker_wait_ms=%d", req.RequestID, status, out.BrokerWaitMS)})
 		transportLedgerErr := e.coordinator.AppendTransportTerminal(permit, time.Now().UTC(), req.RequestID, req.Caller, out)
 		if transportLedgerErr != nil {
-			return out, transportLedgerErr
+			return out, executeUnavailable{transportLedgerErr}
 		}
-		e.coordinator.Release(permit)
+		release()
 		if credentialFailure && attempt < maxAttempts && !out.AllEligibleUnavailable {
 			continue
 		}
