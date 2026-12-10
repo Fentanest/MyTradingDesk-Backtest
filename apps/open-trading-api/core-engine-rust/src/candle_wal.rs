@@ -989,8 +989,9 @@ fn commit_new_after_recovery<'a>(
         bail!("recovery_conflict: coordinate isolated");
     }
     crate::candle_authority::verify_received(root, &c, &mut crate::candle_authority::Rows::Slice(rows), None)?;
+    let gate = crate::us_ticker_identity::CoordinateGate::prepare(root, &c)?;
     anyhow::ensure!(
-        !crate::us_ticker_identity::any_excluded(root, &c, rows.iter().map(|r| &r.candle))?,
+        !gate.any_excluded(rows.iter().map(|r| &r.candle))?,
         "ticker_identity_boundary: direct commit contains excluded rows"
     );
     let tx = collection_tx_id();
@@ -1191,8 +1192,9 @@ fn commit_steps<'a>(
     }
     let c = coordinate(root, path)?;
     crate::candle_authority::verify_received(root, &c, &mut crate::candle_authority::Rows::Slice(rows), None)?;
+    let gate = crate::us_ticker_identity::CoordinateGate::prepare(root, &c)?;
     anyhow::ensure!(
-        !crate::us_ticker_identity::any_excluded(root, &c, rows.iter().map(|r| &r.candle))?,
+        !gate.any_excluded(rows.iter().map(|r| &r.candle))?,
         "ticker_identity_boundary: direct commit contains excluded rows"
     );
     checkpoint(1)?;
@@ -1812,15 +1814,16 @@ fn merged_rows(
         normalize(&mut row, period)?;
         map.insert(row.candle.ts, row);
     }
+    let gate = crate::us_ticker_identity::CoordinateGate::prepare(root, &c)?;
     // Existing contamination belongs to the explicit, lossless migration.
     // Never silently discard stored bytes during an ordinary provider write.
     anyhow::ensure!(
-        !crate::us_ticker_identity::any_excluded(root, &c, map.values().map(|r| &r.candle))?,
+        !gate.any_excluded(map.values().map(|r| &r.candle))?,
         "ticker_identity_boundary: run TR-1 migration before updating contaminated history"
     );
     let mut incoming = Vec::with_capacity(new.len());
     for r in new {
-        if crate::us_ticker_identity::coordinate_excluded(root, &c, &r.candle)? {
+        if gate.excluded(&r.candle)? {
             tracing::warn!(coordinate=%c, ts=r.candle.ts, reason="ticker_identity_boundary", "provider row excluded at WAL");
         } else {
             incoming.push(r);

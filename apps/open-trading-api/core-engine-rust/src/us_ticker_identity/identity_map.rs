@@ -9,7 +9,9 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -311,7 +313,7 @@ fn mark_conflicts(
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IdentityMap {
     schema_version: u32,
@@ -408,11 +410,23 @@ impl IdentityMap {
         Ok(())
     }
 
-    fn record_mut(&mut self, key: &UsSecurityKey) -> Result<&mut IdentityRecord> {
+    pub(crate) fn record_mut(&mut self, key: &UsSecurityKey) -> Result<&mut IdentityRecord> {
         self.records
             .iter_mut()
             .find(|record| &record.security_key == key)
             .context("US security key is not registered")
+    }
+
+    pub(crate) fn push_record(&mut self, record: IdentityRecord) {
+        self.records.push(record);
+    }
+
+    pub(crate) fn bump_revision(&mut self) -> Result<u64> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .context("identity map revision overflow")?;
+        Ok(self.revision)
     }
 
     pub(crate) fn seeded() -> Result<Self> {
@@ -464,6 +478,46 @@ pub(crate) struct IdentityMapStore {
     path: PathBuf,
 }
 
+/// `load()` 캐시 키 — 원자적 publish 가 rename 이므로 inode 가 바뀐다. 같은
+/// 파일을 mtime/size 만으로 비교하면 같은 초·같은 크기의 교체를 놓칠 수 있어
+/// dev/ino/ctime 까지 포함한다.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct MapFileId {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+fn map_file_id(metadata: &fs::Metadata) -> MapFileId {
+    use std::os::unix::fs::MetadataExt;
+    MapFileId {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        size: metadata.size(),
+        mtime: metadata.mtime(),
+        mtime_nsec: metadata.mtime_nsec(),
+        ctime: metadata.ctime(),
+        ctime_nsec: metadata.ctime_nsec(),
+    }
+}
+
+/// 한 프로세스가 같은 map 을 쓰기마다 다시 파싱하지 않도록 마지막으로 검증한
+/// 스냅샷을 보관한다. 다른 주체가 교체하면 파일 정체가 바뀌므로 다음 load 가
+/// 새 파일을 읽는다(낡은 map 으로 쓰지 않는다).
+struct CachedIdentityMap {
+    identity: MapFileId,
+    map: Arc<IdentityMap>,
+}
+
+static MAP_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedIdentityMap>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const MAP_CACHE_LIMIT: usize = 16;
+
 impl IdentityMapStore {
     /// directory is the identity-store directory chosen by the caller.
     pub fn new(directory: &Path) -> Self {
@@ -472,13 +526,41 @@ impl IdentityMapStore {
         }
     }
 
-    pub fn load(&self) -> Result<IdentityMap> {
-        (|| -> Result<IdentityMap> {
-            let map: IdentityMap = serde_json::from_slice(&fs::read(&self.path)?)?;
+    fn load_shared(&self) -> Result<Arc<IdentityMap>> {
+        (|| -> Result<Arc<IdentityMap>> {
+            let mut file = fs::File::open(&self.path)?;
+            let id = map_file_id(&file.metadata()?);
+            if let Ok(cache) = MAP_CACHE.lock() {
+                if let Some(cached) = cache.get(&self.path) {
+                    if cached.identity == id {
+                        return Ok(cached.map.clone());
+                    }
+                }
+            }
+            let mut bytes = Vec::with_capacity(id.size as usize);
+            file.read_to_end(&mut bytes)?;
+            let map: IdentityMap = serde_json::from_slice(&bytes)?;
             map.validate()?;
+            let map = Arc::new(map);
+            if let Ok(mut cache) = MAP_CACHE.lock() {
+                if cache.len() >= MAP_CACHE_LIMIT {
+                    cache.clear();
+                }
+                cache.insert(
+                    self.path.clone(),
+                    CachedIdentityMap {
+                        identity: id,
+                        map: map.clone(),
+                    },
+                );
+            }
             Ok(map)
         })()
         .context("us_identity_map_unavailable")
+    }
+
+    pub fn load(&self) -> Result<IdentityMap> {
+        Ok((*self.load_shared()?).clone())
     }
 
     pub fn initialize_from_registry(&self) -> Result<IdentityMap> {
@@ -493,6 +575,8 @@ impl IdentityMapStore {
         Ok(map)
     }
 
+    /// Register a new security key. Callers that must also flag overlapping
+    /// records use [`IdentityMapStore::commit_batch`] directly.
     pub fn register(&self, record: IdentityRecord) -> Result<u64> {
         self.commit(|map| {
             map.records.push(record);
@@ -500,25 +584,9 @@ impl IdentityMapStore {
         })
     }
 
-    /// Register a new security key and mark every overlapping record in the
-    /// same atomic ledger replacement. A conflicting observation must never be
-    /// published with only one side flagged (§3-1 case 5).
-    pub(crate) fn register_with_conflicts(
-        &self,
-        record: IdentityRecord,
-        conflicts: &[(UsSecurityKey, ConflictState)],
-    ) -> Result<u64> {
-        self.commit(|map| {
-            for (key, state) in conflicts {
-                map.record_mut(key)?.conflict_state = *state;
-            }
-            map.records.push(record);
-            Ok(())
-        })
-    }
-
     // Alias edits go through merge_alias so updates cannot transfer an alias
     // or turn an SEC listing observation into evidence of continuity.
+    #[allow(dead_code)]
     pub fn update(
         &self,
         key: &UsSecurityKey,
@@ -545,6 +613,7 @@ impl IdentityMapStore {
         })
     }
 
+    #[allow(dead_code)]
     pub fn merge_alias(&self, key: &UsSecurityKey, alias: ProvenAlias) -> Result<u64> {
         self.commit(|map| {
             map.record_mut(key)?.aliases.push(alias);
@@ -562,16 +631,26 @@ impl IdentityMapStore {
         storage::publish(&self.path, &serde_json::to_vec(map)?, None)
     }
 
-    fn commit(&self, edit: impl FnOnce(&mut IdentityMap) -> Result<()>) -> Result<u64> {
+    pub(crate) fn commit_batch(
+        &self,
+        edit: impl FnOnce(&mut IdentityMap) -> Result<bool>,
+    ) -> Result<(u64, bool)> {
         let _lock = self.lock()?;
         let mut map = self.load()?;
-        edit(&mut map)?;
-        map.revision = map
-            .revision
-            .checked_add(1)
-            .context("identity map revision overflow")?;
-        self.publish(&map)?;
-        Ok(map.revision)
+        let changed = edit(&mut map)?;
+        if changed {
+            map.bump_revision()?;
+            self.publish(&map)?;
+        }
+        Ok((map.revision(), changed))
+    }
+
+    fn commit(&self, edit: impl FnOnce(&mut IdentityMap) -> Result<()>) -> Result<u64> {
+        let (revision, _) = self.commit_batch(|map| {
+            edit(map)?;
+            Ok(true)
+        })?;
+        Ok(revision)
     }
 
     /// SEC snapshot reconciliation: one lock, one load, and one atomic publish

@@ -630,81 +630,155 @@ pub(crate) fn register_or_observe_symbol(
         "incomplete SEC fund class identity"
     );
     let store = IdentityMapStore::new(&identity_dir(data_root));
-    let map = store.load()?;
     let observed_date = observed_at
         .with_timezone(&chrono_tz::America::New_York)
         .date_naive();
-    let candidates: Vec<&IdentityRecord> = map
+    let mut observed = None;
+    store.commit_batch(|map| {
+        let (key, changed) = observe_in_map(
+            map, &symbol, exchange, cik, series_id, class_id, observed_at, observed_date,
+        )?;
+        observed = map.record(&key).cloned();
+        Ok(changed)
+    })?;
+    observed.with_context(|| format!("US security key disappeared: {symbol:?}"))
+}
+
+/// 캠페인 계획에서 미매핑 종목을 한 번에 잠정 등록한다. 종목별 판정은
+/// [`observe_in_map`] 하나만 쓰고, 잠금·load·publish 는 묶음당 1회다.
+pub(crate) struct PendingSymbolRegistration<'a> {
+    pub symbol: &'a str,
+    pub exchange: &'a str,
+}
+
+pub(crate) fn register_or_observe_symbols(
+    data_root: &str,
+    pending: &[PendingSymbolRegistration<'_>],
+    observed_at: DateTime<Utc>,
+) -> Result<Vec<Result<UsSecurityKey, String>>> {
+    ensure!(
+        matches!(detect_layout(data_root)?, UsStoreLayout::ByIdV1 { .. }),
+        "{MIGRATION_REQUIRED}"
+    );
+    let store = IdentityMapStore::new(&identity_dir(data_root));
+    let observed_date = observed_at
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    let mut outcomes = Vec::with_capacity(pending.len());
+    store.commit_batch(|map| {
+        let mut changed = false;
+        for item in pending {
+            let outcome = (|| -> Result<(UsSecurityKey, bool)> {
+                let symbol = crate::us_candle_store::normalize_symbol(item.symbol)
+                    .context("invalid US writer symbol")?;
+                ensure!(
+                    super::security_key::valid_exchange(item.exchange),
+                    "invalid US writer exchange"
+                );
+                observe_in_map(
+                    map, &symbol, item.exchange, None, None, None, observed_at, observed_date,
+                )
+            })();
+            match outcome {
+                Ok((key, item_changed)) => {
+                    changed |= item_changed;
+                    outcomes.push(Ok(key));
+                }
+                // 충돌·모호는 그 종목만 fail-closed 로 남기고 묶음은 계속한다.
+                Err(error) => outcomes.push(Err(format!("{error:#}"))),
+            }
+        }
+        Ok(changed)
+    })?;
+    Ok(outcomes)
+}
+
+/// 종목 하나의 잠정 등록·관측 판정(§2-1). 이미 발급된 키는 움직이지 않고,
+/// 겹치는 관측은 양쪽을 원자적으로 충돌 표시한다. 실질 변경이 없으면
+/// `changed = false` 이므로 호출자는 publish/revision 증가를 하지 않는다.
+#[allow(clippy::too_many_arguments)]
+fn observe_in_map(
+    map: &mut IdentityMap,
+    symbol: &str,
+    exchange: &str,
+    cik: Option<&str>,
+    series_id: Option<&str>,
+    class_id: Option<&str>,
+    observed_at: DateTime<Utc>,
+    observed_date: NaiveDate,
+) -> Result<(UsSecurityKey, bool)> {
+    let candidates: Vec<usize> = map
         .records()
         .iter()
-        .filter(|record| record_observable_at(record, &symbol, observed_date))
+        .enumerate()
+        .filter(|(_, record)| record_observable_at(record, symbol, observed_date))
+        .map(|(index, _)| index)
         .collect();
     // Fail closed while any active candidate is still under boundary/alias
     // verification: an unresolved conflict must never pick a side silently.
-    if let Some(conflicted) = candidates
+    if let Some(index) = candidates
         .iter()
-        .find(|record| record.conflict_state != ConflictState::None)
+        .copied()
+        .find(|&index| map.records()[index].conflict_state != ConflictState::None)
     {
         bail!(
             "US ticker observation is ambiguous (existing {:?} record): {symbol}",
-            conflicted.conflict_state
+            map.records()[index].conflict_state
         );
     }
-    let compatible: Vec<&IdentityRecord> = candidates
+    let compatible: Vec<usize> = candidates
         .iter()
         .copied()
-        .filter(|record| !identity_conflicts(record, cik, series_id))
+        .filter(|&index| !identity_conflicts(&map.records()[index], cik, series_id))
         .collect();
     if compatible.len() > 1 {
         bail!("US ticker observation is ambiguous: multiple active records for {symbol}");
     }
-    if let Some(record) = compatible.first() {
+    if let Some(&index) = compatible.first() {
         // Reuse only when this is the single active candidate. Mixed active
         // candidates would need a proven alias merge and must not be guessed.
         if candidates.len() > 1 {
             bail!("US ticker observation is ambiguous: active conflicting securities for {symbol}");
         }
-        let key = record.security_key().clone();
-        store.update(&key, |record| {
-            if record.first_observed_at.is_none() {
-                record.first_observed_at = Some(observed_at);
-            }
-            record.last_observed_at = Some(observed_at);
-            if exchange != record.exchange {
-                record.observed_exchange = Some(exchange.to_owned());
-            }
-            if record.cik.is_none() {
-                record.cik = cik.map(str::to_owned);
-            }
-            if record.series_id.is_none() {
-                record.series_id = series_id.map(str::to_owned);
-            }
-            if record.class_id.is_none() {
-                record.class_id = class_id.map(str::to_owned);
-            }
-            Ok(())
-        })?;
-        return store
-            .load()?
-            .record(&key)
-            .cloned()
-            .with_context(|| format!("US security key disappeared: {key:?}"));
+        let key = map.records()[index].security_key().clone();
+        let record = map.record_mut(&key)?;
+        let mut changed = false;
+        if record.first_observed_at.is_none() {
+            record.first_observed_at = Some(observed_at);
+        }
+        record.last_observed_at = Some(observed_at);
+        if exchange != record.exchange && record.observed_exchange.as_deref() != Some(exchange) {
+            record.observed_exchange = Some(exchange.to_owned());
+            changed = true;
+        }
+        if record.cik.is_none() && cik.is_some() {
+            record.cik = cik.map(str::to_owned);
+            changed = true;
+        }
+        if record.series_id.is_none() && series_id.is_some() {
+            record.series_id = series_id.map(str::to_owned);
+            changed = true;
+        }
+        if record.class_id.is_none() && class_id.is_some() {
+            record.class_id = class_id.map(str::to_owned);
+            changed = true;
+        }
+        return Ok((key, changed));
     }
 
     // No reusable life. A separate security key is issued, but every existing
     // record claiming the same (symbol, exchange) overlaps the new record's
     // unknown start...end window, so both sides are marked atomically.
-    let active_conflicts: Vec<&IdentityRecord> = candidates
+    let active_conflicts: Vec<usize> = candidates
         .iter()
         .copied()
-        .filter(|record| identity_conflicts(record, cik, series_id))
+        .filter(|&index| identity_conflicts(&map.records()[index], cik, series_id))
         .collect();
-    let observed_cik = cik;
     let conflict_state = if !active_conflicts.is_empty()
-        && observed_cik.is_some()
-        && active_conflicts
-            .iter()
-            .all(|record| record.cik.is_some() && record.cik.as_deref() == observed_cik)
+        && cik.is_some()
+        && active_conflicts.iter().all(|&index| {
+            map.records()[index].cik.is_some() && map.records()[index].cik.as_deref() == cik
+        })
     {
         ConflictState::SameCikSecurityAmbiguous
     } else {
@@ -715,7 +789,7 @@ pub(crate) fn register_or_observe_symbol(
     let overlapping: Vec<UsSecurityKey> = map
         .records()
         .iter()
-        .filter(|record| record_claims(record, &symbol, exchange))
+        .filter(|record| record_claims(record, symbol, exchange))
         .map(IdentityRecord::security_key)
         .cloned()
         .collect();
@@ -723,27 +797,21 @@ pub(crate) fn register_or_observe_symbol(
     let mut generation = 1u16;
     loop {
         let mut record =
-            IdentityRecord::new(&symbol, exchange, cik, series_id, class_id, generation)?;
+            IdentityRecord::new(symbol, exchange, cik, series_id, class_id, generation)?;
         record.first_observed_at = Some(observed_at);
         record.last_observed_at = Some(observed_at);
         let key = record.security_key().clone();
         if map.record(&key).is_none() {
             if overlapping.is_empty() {
-                store.register(record)?;
+                map.push_record(record);
             } else {
                 record.conflict_state = conflict_state;
-                let marks: Vec<(UsSecurityKey, ConflictState)> = overlapping
-                    .iter()
-                    .filter(|other| **other != key)
-                    .map(|other| (other.clone(), conflict_state))
-                    .collect();
-                store.register_with_conflicts(record, &marks)?;
+                for other in overlapping.iter().filter(|other| **other != key) {
+                    map.record_mut(other)?.conflict_state = conflict_state;
+                }
+                map.push_record(record);
             }
-            return store
-                .load()?
-                .record(&key)
-                .cloned()
-                .with_context(|| format!("US security key disappeared: {key:?}"));
+            return Ok((key, true));
         }
         generation = generation
             .checked_add(1)
