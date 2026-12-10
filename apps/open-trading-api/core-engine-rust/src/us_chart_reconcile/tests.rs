@@ -113,6 +113,18 @@ fn trading_days(calendar: &TradingCalendar, settled: NaiveDate, n: usize) -> Vec
     out
 }
 
+/// D 저장 확정(다음 평일 09:30 ET)이 분봉 확정(20:00 ET)과 갈라지는 구간의 고정 시각.
+/// 2026-12-08(화) 21:00 ET = 2026-12-09(수) 11:00 KST — 이때 분봉 기준 최신 확정은
+/// 12-08 이지만 D 기준 저장 확정은 12-07 이다. 벽시계에 기대지 않고 그 구간을 재현한다.
+fn daily_gap_now() -> i64 {
+    us_session::local_yyyymmdd_hhmmss_to_epoch("20261208", "210000")
+}
+
+/// 일봉(D) 저장 확정 거래일. 분봉 경계(`latest_settled`)로 일봉 픽스처를 시드하지 않는다.
+fn daily_settled(calendar: &TradingCalendar, now: i64) -> NaiveDate {
+    calendar.latest_settled_for_period("D", now).unwrap()
+}
+
 fn root(tag: &str) -> crate::test_temp::TestTempDir {
     crate::test_temp::TestTempDir::new(&format!("uc3-{tag}"))
 }
@@ -452,6 +464,20 @@ fn uc3_daily_settled_date_uses_next_weekday_0930_boundary() {
     );
 }
 
+/// 픽스처 고정 시각이 20:00~09:30 ET 구간에 있고, 분봉 확정과 D 저장 확정이 실제로
+/// 갈라지는지 명시 단언한다(이 전제가 깨지면 아래 D 시험들의 의미도 바뀐다).
+#[test]
+fn uc3_daily_gap_fixture_clock_sits_between_20et_and_next_0930et() {
+    let calendar = TradingCalendar::with_closed([]);
+    let now = daily_gap_now();
+    assert_eq!(fmt_date(calendar.latest_settled(now).unwrap()), "20261208");
+    assert_eq!(fmt_date(daily_settled(&calendar, now)), "20261207");
+    assert_ne!(
+        calendar.latest_settled(now).unwrap(),
+        daily_settled(&calendar, now)
+    );
+}
+
 /// 현재봉(미정산 거래일)·부분 가능 구간은 교정 입력에서 빠진다.
 #[test]
 fn uc3_excludes_current_bar_and_partial_oldest_from_correction_input() {
@@ -735,8 +761,8 @@ async fn uc3_daily_recollection_repairs_through_ledger_proof_cache_and_route() {
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
-    let now = chrono::Utc::now().timestamp();
-    let settled = calendar.latest_settled(now).unwrap();
+    let now = daily_gap_now();
+    let settled = daily_settled(&calendar, now);
     let days = trading_days(&calendar, settled, 25);
     let symbol = "UCDAY";
     // 저장본: 25거래일. 뒤에서 4번째 = 가격 오류, 뒤에서 3번째 = 누락, 뒤에서 6번째 =
@@ -806,7 +832,7 @@ async fn uc3_daily_recollection_repairs_through_ledger_proof_cache_and_route() {
     candles.push(candle_d(&today, 107.0));
     let report = observe_now(
         state.clone(),
-        obs(symbol, "D", Some(api_rows(candles, true)), None),
+        at(obs(symbol, "D", Some(api_rows(candles, true)), None), now),
     )
     .await;
     let cmp = report.comparison.clone().unwrap();
@@ -885,17 +911,20 @@ async fn uc3_daily_recollection_repairs_through_ledger_proof_cache_and_route() {
     // 같은 입력의 두 번째 관측은 journal·재수집을 반복하지 않는다(중복 억제).
     let again = observe_now(
         state.clone(),
-        obs(
-            symbol,
-            "D",
-            Some(api_rows(
-                api_days
-                    .iter()
-                    .map(|(day, close)| candle_d(day, *close))
-                    .collect(),
-                true,
-            )),
-            None,
+        at(
+            obs(
+                symbol,
+                "D",
+                Some(api_rows(
+                    api_days
+                        .iter()
+                        .map(|(day, close)| candle_d(day, *close))
+                        .collect(),
+                    true,
+                )),
+                None,
+            ),
+            now,
         ),
     )
     .await;
@@ -923,9 +952,8 @@ async fn uc3_recollection_failure_is_journaled_and_cools_down() {
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
-    let settled = calendar
-        .latest_settled(chrono::Utc::now().timestamp())
-        .unwrap();
+    let now = daily_gap_now();
+    let settled = daily_settled(&calendar, now);
     let days = trading_days(&calendar, settled, 6);
     let symbol = "UCFAIL";
     seed(
@@ -955,7 +983,11 @@ async fn uc3_recollection_failure_is_journaled_and_cools_down() {
             true,
         )
     };
-    let report = observe_now(state.clone(), obs(symbol, "D", Some(api(101.0)), None)).await;
+    let report = observe_now(
+        state.clone(),
+        at(obs(symbol, "D", Some(api(101.0)), None), now),
+    )
+    .await;
     let rec = &report.recollections[0];
     assert_eq!(rec.outcome, "failed");
     assert!(
@@ -971,7 +1003,11 @@ async fn uc3_recollection_failure_is_journaled_and_cools_down() {
     assert_eq!(lines[1]["report"]["outcome"], "failed");
     // 다른 차이(새 지문)라도 재시도 대기 중이면 intent 를 받지 않는다.
     let calls = mock.seen.lock().unwrap().len();
-    let second = observe_now(state.clone(), obs(symbol, "D", Some(api(102.0)), None)).await;
+    let second = observe_now(
+        state.clone(),
+        at(obs(symbol, "D", Some(api(102.0)), None), now),
+    )
+    .await;
     assert!(
         matches!(second.submit, Some(Submit::SuppressedCooldown { .. })),
         "{second:#?}"
@@ -991,9 +1027,8 @@ async fn uc3_dispatch_does_not_block_and_suppresses_in_flight_duplicates() {
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
-    let settled = calendar
-        .latest_settled(chrono::Utc::now().timestamp())
-        .unwrap();
+    let now = daily_gap_now();
+    let settled = daily_settled(&calendar, now);
     let days = trading_days(&calendar, settled, 6);
     let symbol = "UCSPAWN";
     seed(
@@ -1027,7 +1062,7 @@ async fn uc3_dispatch_does_not_block_and_suppresses_in_flight_duplicates() {
     // instead of hanging; how quickly it returned is not judged.
     let dispatched = {
         let state = state.clone();
-        let observation = obs(symbol, "D", Some(api(101.0, 1_000.0)), None);
+        let observation = at(obs(symbol, "D", Some(api(101.0, 1_000.0)), None), now);
         tokio::task::spawn_blocking(move || dispatch(&state, observation))
     };
     tokio::time::timeout(std::time::Duration::from_secs(30), dispatched)
@@ -1055,7 +1090,7 @@ async fn uc3_dispatch_does_not_block_and_suppresses_in_flight_duplicates() {
     // 진짜 중복(같은 값) → 진행 중 intent 에 포함돼 억제.
     let duplicate = observe_now(
         state.clone(),
-        obs(symbol, "D", Some(api(101.0, 1_000.0)), None),
+        at(obs(symbol, "D", Some(api(101.0, 1_000.0)), None), now),
     )
     .await;
     assert_eq!(
@@ -1064,7 +1099,11 @@ async fn uc3_dispatch_does_not_block_and_suppresses_in_flight_duplicates() {
         "{duplicate:#?}"
     );
     // 같은 좌표의 새 관측값(거래량 차이) → 수리 8: 버리지 않고 후속으로 합류.
-    let newer = observe_now(state.clone(), obs(symbol, "D", Some(api(100.0, 5.0)), None)).await;
+    let newer = observe_now(
+        state.clone(),
+        at(obs(symbol, "D", Some(api(100.0, 5.0)), None), now),
+    )
+    .await;
     assert_eq!(newer.submit, Some(Submit::MergedFollowup), "{newer:#?}");
     gate.add_permits(10);
     for _ in 0..300 {
@@ -1106,9 +1145,8 @@ async fn uc3_early_return_store_paths_reach_reconciliation() {
     let _owner = crate::series_ledger_store::test_owner(&root);
     crate::collection_targets::test_admit(&root, &[], &["UCSTALE", "UCSHALLOW", "UCMINUTE"]);
     let calendar = TradingCalendar::load(&root);
-    let settled = calendar
-        .latest_settled(chrono::Utc::now().timestamp())
-        .unwrap();
+    let now = daily_gap_now();
+    let settled = daily_settled(&calendar, now);
     let days = trading_days(&calendar, settled, 40);
     let responder: Responder = {
         let api_days: Vec<(String, f64)> = days.iter().map(|day| (day.clone(), 100.0)).collect();
@@ -1185,7 +1223,7 @@ async fn uc3_early_return_store_paths_reach_reconciliation() {
         .find(|o| o.symbol == "UCSTALE")
         .unwrap()
         .clone();
-    let report = observe_now(state.clone(), stale_obs).await;
+    let report = observe_now(state.clone(), at(stale_obs, now)).await;
     assert_eq!(report.comparison.as_ref().unwrap().outcome, "read_failed");
     assert_eq!(
         report.comparison.as_ref().unwrap().findings[0].kind,
@@ -1221,7 +1259,7 @@ async fn uc3_early_return_store_paths_reach_reconciliation() {
         .find(|o| o.symbol == "UCSHALLOW")
         .unwrap()
         .clone();
-    let report = observe_now(state.clone(), shallow_obs).await;
+    let report = observe_now(state.clone(), at(shallow_obs, now)).await;
     assert_eq!(report.comparison.as_ref().unwrap().outcome, "read_failed");
     assert_eq!(report.decision, Some(Decision::DeferredTailFresh));
     // (c) 저장 파일이 없으면 부분 저장본을 새로 만들지 않는다.
@@ -1230,7 +1268,7 @@ async fn uc3_early_return_store_paths_reach_reconciliation() {
         .find(|o| o.symbol == "UCMINUTE")
         .unwrap()
         .clone();
-    let report = observe_now(state.clone(), minute_obs).await;
+    let report = observe_now(state.clone(), at(minute_obs, now)).await;
     assert_eq!(
         report.decision,
         Some(Decision::DeferredNoStore),
@@ -1360,9 +1398,8 @@ async fn repair_fixture(
     let owner = crate::series_ledger_store::test_owner(&root);
     std::mem::forget(owner);
     let calendar = TradingCalendar::load(&root);
-    let settled = calendar
-        .latest_settled(chrono::Utc::now().timestamp())
-        .unwrap();
+    let now = daily_gap_now();
+    let settled = daily_settled(&calendar, now);
     let days = trading_days(&calendar, settled, 6);
     seed(
         &root,
@@ -1414,7 +1451,7 @@ fn at(mut obs: Observation, now: i64) -> Observation {
 async fn uc3_failed_recollection_is_retried_after_cooldown_with_same_input() {
     let (_root_dir, root, state, mock, days) =
         repair_fixture("retry-same", "UCRETRY", 1, None).await;
-    let t0 = chrono::Utc::now().timestamp();
+    let t0 = daily_gap_now();
     let first = observe_now(
         state.clone(),
         at(obs("UCRETRY", "D", Some(daily_api(&days, 101.0)), None), t0),
@@ -1467,7 +1504,7 @@ async fn uc3_failed_recollection_is_retried_after_cooldown_with_same_input() {
 async fn uc3_observation_suppressed_during_cooldown_is_retried_after_expiry() {
     let (_root_dir, root, state, mock, days) =
         repair_fixture("retry-cooling", "UCCOOL", 1, None).await;
-    let t0 = chrono::Utc::now().timestamp();
+    let t0 = daily_gap_now();
     let first = observe_now(
         state.clone(),
         at(obs("UCCOOL", "D", Some(daily_api(&days, 101.0)), None), t0),
@@ -1508,9 +1545,8 @@ async fn uc3_obligation_missing_from_recollection_response_is_unresolved() {
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
-    let settled = calendar
-        .latest_settled(chrono::Utc::now().timestamp())
-        .unwrap();
+    let now = daily_gap_now();
+    let settled = daily_settled(&calendar, now);
     let days = trading_days(&calendar, settled, 6);
     let symbol = "UCMISS";
     // 저장본에는 days[4] 가 없다(API 전용), days[5] 는 가격 차이.
@@ -1532,7 +1568,7 @@ async fn uc3_obligation_missing_from_recollection_response_is_unresolved() {
     let state = engine(&root, Some(&mock.base));
     let report = observe_now(
         state.clone(),
-        obs(symbol, "D", Some(daily_api(&days, 101.0)), None),
+        at(obs(symbol, "D", Some(daily_api(&days, 101.0)), None), now),
     )
     .await;
     let cmp = report.comparison.clone().unwrap();
@@ -1569,7 +1605,10 @@ async fn uc3_reader_failure_after_merge_is_not_success() {
     test_hooks::force_reader_error(&root, true);
     let report = observe_now(
         state.clone(),
-        obs("UCREAD", "D", Some(daily_api(&days, 101.0)), None),
+        at(
+            obs("UCREAD", "D", Some(daily_api(&days, 101.0)), None),
+            daily_gap_now(),
+        ),
     )
     .await;
     test_hooks::force_reader_error(&root, false);
@@ -1641,9 +1680,8 @@ async fn uc3_late_pre_correction_query_is_not_published_after_correction() {
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
-    let settled = calendar
-        .latest_settled(chrono::Utc::now().timestamp())
-        .unwrap();
+    let now = daily_gap_now();
+    let settled = daily_settled(&calendar, now);
     let days = trading_days(&calendar, settled, 25);
     let symbol = "UCLATE";
     let wrong = days[23].clone();
@@ -1700,14 +1738,17 @@ async fn uc3_late_pre_correction_query_is_not_published_after_correction() {
     // 그 사이 background 교정이 끝난다(병합 + 캐시 무효화).
     let report = observe_now(
         state.clone(),
-        obs(
-            symbol,
-            "D",
-            Some(api_rows(
-                api_days.iter().map(|(d, c)| candle_d(d, *c)).collect(),
-                true,
-            )),
-            None,
+        at(
+            obs(
+                symbol,
+                "D",
+                Some(api_rows(
+                    api_days.iter().map(|(d, c)| candle_d(d, *c)).collect(),
+                    true,
+                )),
+                None,
+            ),
+            now,
         ),
     )
     .await;
@@ -1787,9 +1828,8 @@ async fn uc3_daily_followup_stays_inside_cap_and_keeps_beyond_cap_unresolved() {
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let calendar = TradingCalendar::load(&root);
-    let settled = calendar
-        .latest_settled(chrono::Utc::now().timestamp())
-        .unwrap();
+    let now = daily_gap_now();
+    let settled = daily_settled(&calendar, now);
     let cap = daily_cap_days() as usize;
     let days = trading_days(&calendar, settled, cap + 10);
     let floor = fmt_date(cap_floor(&calendar, settled, cap as u32));
@@ -1830,7 +1870,7 @@ async fn uc3_daily_followup_stays_inside_cap_and_keeps_beyond_cap_unresolved() {
             true,
         )
     };
-    dispatch(&state, obs(symbol, "D", Some(api(false)), None));
+    dispatch(&state, at(obs(symbol, "D", Some(api(false)), None), now));
     for _ in 0..200 {
         if !mock.seen.lock().unwrap().is_empty() {
             break;
@@ -1838,7 +1878,11 @@ async fn uc3_daily_followup_stays_inside_cap_and_keeps_beyond_cap_unresolved() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     // 재수집 중 새 좌표 합류.
-    let merged = observe_now(state.clone(), obs(symbol, "D", Some(api(true)), None)).await;
+    let merged = observe_now(
+        state.clone(),
+        at(obs(symbol, "D", Some(api(true)), None), now),
+    )
+    .await;
     assert_eq!(merged.submit, Some(Submit::MergedFollowup), "{merged:#?}");
     gate.add_permits(10);
     for _ in 0..300 {
