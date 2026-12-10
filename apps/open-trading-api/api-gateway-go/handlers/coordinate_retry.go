@@ -174,7 +174,7 @@ func callCoordinateRetryRust(parent context.Context, method, target string, body
 	if strings.TrimSpace(target) == "" {
 		return 0, nil, errors.New("rust engine unavailable")
 	}
-	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
 	if err != nil {

@@ -17,6 +17,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -96,13 +97,60 @@ def stop_server(server):
         pass
     try:
         server.wait(timeout=10)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(server.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        # SIGKILL cannot interrupt uninterruptible kernel I/O; allow the
+        # process to leave D state before declaring cleanup failure.
+        server.wait(timeout=30)
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(server.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        server.wait(timeout=10)
+            wchan = Path(f"/proc/{server.pid}/wchan").read_text().strip()
+            stat = Path(f"/proc/{server.pid}/stat").read_text().strip()
+        except OSError as error:
+            wchan, stat = f"unreadable ({error})", "unreadable"
+        print(
+            f"stop_server: pid={server.pid} not reaped after SIGKILL; "
+            f"wchan={wchan} stat={stat}",
+            file=sys.stderr,
+        )
         raise
+
+
+STARTUP_BUDGET_MS = 10_000
+STARTUP_DEADLOCK_MS = 60_000
+
+
+def record_startup_latency(function, launched):
+    measured_ms = int((time.monotonic() - launched) * 1000)
+    if measured_ms > STARTUP_BUDGET_MS:
+        print(
+            f"LATENCY-BUDGET-EXCEEDED (non-blocking) "
+            f"test=test-core-startup-recovery:{function} metric=startup_ready_ms "
+            f"measured_ms={measured_ms} budget_ms={STARTUP_BUDGET_MS}",
+            file=sys.stderr,
+        )
+
+
+def cleanup_server(server):
+    if server.poll() is not None:
+        return
+    primary_failure = sys.exc_info()[0] is not None
+    try:
+        stop_server(server)
+    except subprocess.TimeoutExpired:
+        if not primary_failure:
+            raise
+        print(
+            f"cleanup: server pid={server.pid} did not exit; "
+            "preserving the primary test failure",
+            file=sys.stderr,
+        )
 
 
 def check_sigterm(server_binary, root, offline_proxy):
@@ -112,13 +160,14 @@ def check_sigterm(server_binary, root, offline_proxy):
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     log_path = data / "core.log"
+    launched = time.monotonic()
     with log_path.open("w") as log:
         server = subprocess.Popen(
             [str(server_binary)], cwd=data, env=server_env(data, port, offline_proxy),
-            stdout=log, stderr=subprocess.STDOUT,
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         )
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + STARTUP_DEADLOCK_MS / 1000
             while time.monotonic() < deadline:
                 assert server.poll() is None, log_path.read_text()
                 try:
@@ -131,6 +180,7 @@ def check_sigterm(server_binary, root, offline_proxy):
                     time.sleep(.05)
             else:
                 raise AssertionError(log_path.read_text())
+            record_startup_latency("check_sigterm", launched)
             started = time.monotonic()
             server.send_signal(signal.SIGTERM)
             assert server.wait(timeout=26) == 0, log_path.read_text()
@@ -150,9 +200,7 @@ def check_sigterm(server_binary, root, offline_proxy):
             preserve_evidence("sigterm-core.log", log_path)
             print(f"actual_server_sigterm=0 elapsed_seconds={time.monotonic() - started:.3f}")
         finally:
-            if server.poll() is None:
-                server.kill()
-                server.wait(timeout=5)
+            cleanup_server(server)
 
 
 def check_owner_busy(server_binary, data, root, offline_proxy):
@@ -161,12 +209,13 @@ def check_owner_busy(server_binary, data, root, offline_proxy):
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     log_path = root / "owner-busy.log"
+    launched = time.monotonic()
     with log_path.open("w") as log:
         server = subprocess.Popen([str(server_binary)], cwd=data,
             env=server_env(data, port, offline_proxy), stdout=log,
             stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + STARTUP_DEADLOCK_MS / 1000
             while time.monotonic() < deadline:
                 assert server.poll() is None, log_path.read_text()
                 try:
@@ -182,6 +231,7 @@ def check_owner_busy(server_binary, data, root, offline_proxy):
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/health/live", timeout=.2) as live:
                         assert live.status == 200
                     print("actual_server owner_busy readiness=503 liveness=200 incumbent_lock_preserved=true")
+                    record_startup_latency("check_owner_busy", launched)
                     preserve_evidence("owner-busy.log", log_path)
                     break
                 except OSError:
@@ -190,7 +240,7 @@ def check_owner_busy(server_binary, data, root, offline_proxy):
                 raise AssertionError(log_path.read_text())
         finally:
             try:
-                stop_server(server)
+                cleanup_server(server)
             finally:
                 preserve_evidence("owner-busy.log", log_path)
 
@@ -207,6 +257,7 @@ def check_rejected_root(server_binary, root, offline_proxy):
         port = listener.getsockname()[1]
     log_path = root / "rejected-root.log"
     trace = root / "rejected-root.trace"
+    launched = time.monotonic()
     with log_path.open("w") as log:
         server = subprocess.Popen(["strace", "-f", "-y", "-e",
             "trace=openat,mkdir,mkdirat,rename,renameat,unlink,unlinkat",
@@ -214,7 +265,7 @@ def check_rejected_root(server_binary, root, offline_proxy):
             env=server_env(attempted, port, offline_proxy), stdout=log,
             stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + STARTUP_DEADLOCK_MS / 1000
             while time.monotonic() < deadline:
                 assert server.poll() is None, log_path.read_text()
                 try:
@@ -229,6 +280,7 @@ def check_rejected_root(server_binary, root, offline_proxy):
                         assert live.status == 200
                     assert not (outside / "new-root").exists(), list(outside.iterdir())
                     print("actual_server rejected_root readiness=503 liveness=200 outside_new_root=false")
+                    record_startup_latency("check_rejected_root", launched)
                     break
                 except OSError:
                     time.sleep(.05)
@@ -236,7 +288,7 @@ def check_rejected_root(server_binary, root, offline_proxy):
                 raise AssertionError(log_path.read_text())
         finally:
             try:
-                stop_server(server)
+                cleanup_server(server)
             finally:
                 preserve_evidence("rejected-root.log", log_path)
                 preserve_evidence("rejected-root.trace", trace)

@@ -9254,7 +9254,7 @@ mod tests {
                         Json(json!({"request_id":request["request_id"], "tr":request["tr"],
                             "status":200, "headers":{"tr_cont":"N"},
                             "payload":{"rsp_cd":"00000","g3203OutBlock":{},"g3203OutBlock1":rows},
-                            "sent_at":Utc::now().to_rfc3339(),"attempts":1,"result":"success",
+                            "sent_at":"2026-09-09T18:00:00Z","attempts":1,"result":"success",
                             "outcome_unknown":false,"error":null}))
                     }
                 },
@@ -9297,7 +9297,11 @@ mod tests {
                     reason: "isolated minute response".into(),
                     ledger_request_id: format!("op-b26-ls-minute-{attempt}"),
                 };
-                let registered = br::recheck::register(&state, &mutation, false, Utc::now() + chrono::Duration::minutes(attempt * 2)).unwrap();
+                let recheck_at = chrono::DateTime::parse_from_rfc3339("2026-09-09T18:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+                    + chrono::Duration::minutes(attempt * 2);
+                let registered = br::recheck::register(&state, &mutation, false, recheck_at).unwrap();
                 let id = registered["items"][0]["request_id"].as_str().unwrap();
                 let request = state.candle_ingestion.dispatch_next().unwrap().unwrap();
                 assert_eq!(request.request_id, id);
@@ -9347,6 +9351,16 @@ mod tests {
                 } else {
                     br::RefetchOutcome::ResolvedByProvider
                 });
+                if absent_first && attempt == 0 {
+                    // Physical sends reserve the wall clock. Align that fixture
+                    // reservation with the injected fixture clock so the second
+                    // registration's cooldown is deterministic, not run-time
+                    // dependent.
+                    let mut ledger = state.candle_ingestion.ledger.lock().unwrap();
+                    for at in &mut ledger.badrow_jobs.get_mut(id).unwrap().reservations {
+                        *at = "2026-09-09T18:00:00Z".into();
+                    }
+                }
             }
             {
                 let bodies = bodies.lock().unwrap();
