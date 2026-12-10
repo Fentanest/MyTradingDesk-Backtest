@@ -255,6 +255,10 @@ REGISTRY_ALLOWLIST = {
         "N14-A gateway calendar evidence replay owner (Codx)",
         "revalidates only immutable raw references from the published ledger; TR names select parsers and cannot send requests",
     ),
+    "apps/open-trading-api/contracts/ls-coordinator-shared-contract.json": Allowance(
+        "CM-17 / C3 shared ls-coordinator contract owner (Neon)",
+        "static canonical WTS/BT shared ls-coordinator contract (rates, paths, wire schema, read classification); contains no executable transport",
+    ),
     "apps/open-trading-api/contracts/us-daily-settlement-contract.json": Allowance(
         "L9 US daily settlement contract owner (Codx)",
         "static shared WTS/BT settlement contract names the exact g3204 TR; contains no executable transport",
