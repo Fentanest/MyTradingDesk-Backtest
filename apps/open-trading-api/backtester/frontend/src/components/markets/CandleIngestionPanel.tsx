@@ -271,14 +271,14 @@ export function CandleIngestionPanel() {
   const sectionStyle = { padding: 16, marginTop: 14, display: "flex", flexDirection: "column", gap: 12 } as const;
   const tableStyle = { width: "100%", tableLayout: "fixed", overflowWrap: "anywhere" } as const;
   return (
-      <div style={{ width: "100%", maxWidth: 1500, margin: "0 auto", padding: 24 }}>
+      <div style={{ width: "100%", maxWidth: 1500, margin: "0 auto", padding: "clamp(12px, 3vw, 24px)" }}>
         <style>{".ing-table td, .ing-table th { white-space: normal; }"}</style>
         <header style={{ marginBottom: 18, display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
           <div>
             <h1 style={{ margin: 0 }}>수집 현황</h1>
             <p className="ds-muted" style={{ margin: "4px 0 0" }}>수집 요청의 처리 내역과 저장 기록을 확인합니다. 요청이 끝나도 저장된 데이터에 누락이 있을 수 있습니다.</p>
           </div>
-          <Link href="/provider-bad-rows" className="ds-btn ds-btn--sm">잘못된 봉 처리</Link><Link href="/markets/candle-reimport" className="ds-btn ds-btn--sm">이력 다시 적재</Link>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><Link href="/provider-bad-rows" className="ds-btn ds-btn--sm">잘못된 봉 처리</Link><Link href="/markets/candle-reimport" className="ds-btn ds-btn--sm">이력 다시 적재</Link></div>
         </header>
 
         {error ? <div className="ds-card ds-negative" role="alert" style={{ padding: 12, marginBottom: 14 }}>{error}</div> : null}
@@ -347,7 +347,7 @@ export function CandleIngestionPanel() {
               </tr>;
             })}</tbody>
           </table></div>
-          <div style={{ display: "flex", gap: 8 }}><button className="ds-btn" disabled={expectedLoading || expTrail.length === 0} onClick={() => { const prev = expTrail[expTrail.length - 1]; setExpTrail(t => t.slice(0, -1)); expCur.current = prev; void loadExpected(prev); }}>이전</button><button className="ds-btn" disabled={expectedLoading || !expected?.next_cursor} onClick={() => { const from = expCur.current; setExpTrail(t => [...t, from]); expCur.current = expected?.next_cursor ?? undefined; void loadExpected(expected?.next_cursor ?? undefined); }}>다음 (20줄씩)</button></div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><button className="ds-btn" disabled={expectedLoading || expTrail.length === 0} onClick={() => { const prev = expTrail[expTrail.length - 1]; setExpTrail(t => t.slice(0, -1)); expCur.current = prev; void loadExpected(prev); }}>이전</button><button className="ds-btn" disabled={expectedLoading || !expected?.next_cursor} onClick={() => { const from = expCur.current; setExpTrail(t => [...t, from]); expCur.current = expected?.next_cursor ?? undefined; void loadExpected(expected?.next_cursor ?? undefined); }}>다음 (20줄씩)</button></div>
         </section>
 
         <section className="ds-card" style={sectionStyle}>
@@ -381,7 +381,7 @@ export function CandleIngestionPanel() {
                 <td>{detailOwner === "ectl" ? coordinateStateLabel(row.last_error_class) : coordinateFailureText(row)}</td></tr>;
             })}</tbody>
           </table></div>
-          <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button className="ds-btn" disabled={detailLoading} onClick={() => void loadPage()}>처음부터 갱신</button>
             <button className="ds-btn" disabled={detailLoading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void loadPage(prev); }}>이전</button>
             <button className="ds-btn" disabled={detailLoading || !page?.next_cursor} onClick={() => { const from = cur.current; setTrail(t => [...t, from]); cur.current = page?.next_cursor ?? undefined; void loadPage(page?.next_cursor ?? undefined); }}>다음 (20줄씩)</button>

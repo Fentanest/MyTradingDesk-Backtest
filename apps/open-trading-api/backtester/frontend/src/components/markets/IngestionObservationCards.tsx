@@ -41,14 +41,15 @@ export function IngestionObservationCards({ observations, freshness }: { observa
     : views.some(x => x.view.label === "관측 갱신 지연") ? { text: "갱신 지연", cls: "ds-badge--muted" }
     : { text: "정상", cls: "ds-badge--up" };
   const paused = views.some(x => x.health.label.startsWith("수집 일시 정지 중"));
-  const row = (name: string, value: string, hint?: string) => <div style={{ padding: "3px 0" }}><div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}><dt className="ds-muted">{name}</dt><dd style={{ margin: 0, textAlign: "right" }}>{value}</dd></div>{hint ? <small className="ds-muted">{hint}</small> : null}</div>;
+  const row = (name: string, value: string, hint?: string) => <div style={{ padding: "3px 0" }}><div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", gap: "2px 8px" }}><dt className="ds-muted" style={{ flexShrink: 0, whiteSpace: "nowrap" }}>{name}</dt><dd style={{ margin: 0, marginLeft: "auto", minWidth: 0, textAlign: "right", wordBreak: "keep-all", overflowWrap: "break-word" }}>{value}</dd></div>{hint ? <small className="ds-muted">{hint}</small> : null}</div>;
   const tile = (name: string, value: string, tone?: string) => <div className="ds-stat" style={{ minWidth: 0 }}><div className="ds-stat-label">{name}</div><div className="ds-stat-value" style={tone ? { color: tone } : undefined}>{value}</div></div>;
   return <section aria-label="시세 데이터 수집 상태" style={{ marginTop: 14 }}>
+    <style>{".ing-obs-tiles .ds-stat-value { font-size: 18px; line-height: 1.25; white-space: nowrap; }"}</style>
     <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 10 }}>
       <span className={`ds-badge ${overall.cls}`} style={{ flexShrink: 0, whiteSpace: "nowrap" }} role={overall.text === "정상" ? undefined : "status"}>{paused && !freshness.readFailed ? "수집 일시 정지 중" : overall.text}</span>
       <span className="ds-muted">{paused && !freshness.readFailed ? "마지막 수집 기록에 일시 정지가 남아 있습니다. 아래 숫자는 당시 누적 기록입니다." : overall.text === "정상" ? "수집 기록이 최신입니다" : overall.text === "갱신 지연" ? "화면 자료가 15초 넘게 갱신되지 않았습니다" : overall.text === "지연" ? "수집 기록이 15분 넘게 갱신되지 않은 항목이 있습니다 (일시 중지일 수 있음)" : "일부 자료를 확인하지 못했습니다"}</span>
     </div>
-    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 12 }}>
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(260px, 100%), 1fr))", gap: 12 }}>
     {views.map(({ owner, block, view, health }) => {
       const v = block.status === "ok" ? block.value : null;
       const counts = v?.issue_counts;
@@ -59,10 +60,10 @@ export function IngestionObservationCards({ observations, freshness }: { observa
       const pct = totals?.processing_rate_percent ?? null;
       const hasProgress = totals != null && totals.total !== null && totals.processed_count !== null;
       const stale = view.label === "관측 갱신 지연";
-      return <article className="ds-card" key={owner} style={{ padding: 16, minWidth: 0, overflowWrap: "anywhere", display: "flex", flexDirection: "column", gap: 12 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-          <h3 style={{ margin: 0 }}>{labels[owner]}</h3>
-          {stale ? null : <span className={`ds-badge ${view.complete ? "ds-badge--up" : "ds-badge--muted"}`} data-coverage-complete={view.complete}>{view.label}</span>}
+      return <article className="ds-card" key={owner} style={{ padding: 16, minWidth: 0, wordBreak: "keep-all", overflowWrap: "break-word", display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+          <h3 style={{ margin: 0, minWidth: 0 }}>{labels[owner]}</h3>
+          {stale ? null : <span className={`ds-badge ${view.complete ? "ds-badge--up" : "ds-badge--muted"}`} data-coverage-complete={view.complete} style={{ whiteSpace: "normal", maxWidth: "100%" }}>{view.label}</span>}
         </div>
         {block.status !== "ok" && block.legacyDiagnostics ? <p className="ds-muted" style={{ margin: 0 }}>{block.legacyDiagnostics}</p> : null}
         {owner === "ectl" ? <>
@@ -74,7 +75,7 @@ export function IngestionObservationCards({ observations, freshness }: { observa
             {hasProgress ? <div className="ds-stat-value" style={{ fontSize: 22 }}>{totals!.processed_count!.toLocaleString("ko-KR")}<span className="ds-muted" style={{ fontSize: 14, fontWeight: 400 }}> / {totals!.total!.toLocaleString("ko-KR")} 처리</span></div> : <div className="ds-stat-value" style={{ fontSize: 22 }}>—</div>}
             <div className="ds-progress" style={{ marginTop: 6 }} role="progressbar" aria-label="처리율" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct ?? undefined}><span style={{ width: `${pct ?? 0}%` }} /></div>
           </div>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8 }}>
+          <div className="ing-obs-tiles" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(72px, 1fr))", gap: 8 }}>
             {tile("처리율", pct === null ? "—" : `${pct.toFixed(1)}%`)}
             {tile("보류", counts === undefined || counts === null ? "—" : held.toLocaleString("ko-KR"), held > 0 ? "var(--ds-down)" : undefined)}
             {tile("범위 차단", v?.blocker_count == null ? "—" : v.blocker_count.toLocaleString("ko-KR"))}
