@@ -69,13 +69,18 @@ pub fn runtime_write(root: &str) -> Result<RuntimeWritePermit> {
     StoreHandle::for_registered_root(std::path::Path::new(root))?.try_runtime_write()
 }
 
+static CONTENTION_JITTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Retry only generation contention before any coordinate or provider work.
-/// Keep the domestic updater's original four admission attempts and delays.
+/// Bounded staggered async retries break thundering-herd lockstep across
+/// concurrent US/KR writers and bad-row summary readers.
 pub async fn runtime_write_after_contention(root: &str) -> Result<RuntimeWritePermit> {
-    for delay_ms in [25, 100, 400] {
+    for base_ms in [15u64, 30, 60, 120, 200, 300, 400] {
         match runtime_write(root) {
             Err(error) if error.kind == ErrorKind::GenerationBusy => {
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                let jitter =
+                    CONTENTION_JITTER.fetch_add(7, std::sync::atomic::Ordering::Relaxed) % 17;
+                tokio::time::sleep(std::time::Duration::from_millis(base_ms + jitter)).await;
             }
             result => return result,
         }

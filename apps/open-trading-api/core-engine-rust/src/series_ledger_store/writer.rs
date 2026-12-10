@@ -782,7 +782,14 @@ thread_local! {
 }
 
 fn lock_metadata_publication(handle: &StoreHandle) -> Result<std::sync::MutexGuard<'_, ()>> {
-    retry_projection(|| {
+    // Bounded wait (~650ms total) to absorb concurrent new-coordinate fsync
+    // publications across markets without switching try_lock() to blocking lock().
+    const BACKOFF_MS: [u64; 7] = [10, 20, 40, 80, 120, 180, 200];
+    for delay_ms in BACKOFF_MS
+        .into_iter()
+        .map(Some)
+        .chain(std::iter::once(None))
+    {
         let result = handle.metadata_publication.try_lock();
         #[cfg(test)]
         TEST_METADATA_ATTEMPT.with(|hook| {
@@ -790,13 +797,21 @@ fn lock_metadata_publication(handle: &StoreHandle) -> Result<std::sync::MutexGua
                 hook(result.is_ok());
             }
         });
-        result.map_err(|_| {
-            StoreError::new(
-                ErrorKind::GenerationBusy,
-                "metadata publication already in progress",
-            )
-        })
-    })
+        match result {
+            Ok(guard) => return Ok(guard),
+            Err(_) => {
+                if let Some(delay_ms) = delay_ms {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                } else {
+                    return Err(StoreError::new(
+                        ErrorKind::GenerationBusy,
+                        "metadata publication already in progress",
+                    ));
+                }
+            }
+        }
+    }
+    unreachable!()
 }
 
 /// Apply one already-authorized canonical CSV image to the active v2 ledger.
@@ -931,7 +946,7 @@ fn with_projection_input(
 ) -> anyhow::Result<HotCommit> {
     let _hot_projection = permit.begin_hot_projection()?;
     let started = Instant::now();
-    let identity = permit.check_coordinate(Path::new(data_root), coordinate)?;
+    let identity = retry_projection(|| permit.check_coordinate(Path::new(data_root), coordinate))?;
     let handle = permit.handle().clone();
     let lock = handle.coordinate_lock(coordinate)?;
     let _coordinate = lock.try_lock().map_err(|_| {

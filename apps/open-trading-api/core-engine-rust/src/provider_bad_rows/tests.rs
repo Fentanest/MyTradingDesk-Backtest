@@ -1375,3 +1375,498 @@ fn b33b_s2d_badrow_security_key_isolation_and_prefix_fail_closed() {
     no_key.security_key = None;
     assert!(canonical_path(&f.root, &no_key).is_err());
 }
+
+fn l9_us_bad_observation(root: &str, symbol: &str, date: &str) -> Observation {
+    let raw_row = json!({
+        "date": date.replace('-', ""),
+        "open": "broken",
+        "high": "110",
+        "low": "90",
+        "close": "105",
+        "volume": "1"
+    });
+    let row_hash_version = KIS_HASH.to_owned();
+    let raw_row_sha256 = row_hash(&raw_row, &row_hash_version).unwrap();
+    let raw = serde_json::to_string(&json!({"rsp_cd": "00000", "g3204OutBlock1": [raw_row]})).unwrap();
+    let response_sha256 = crate::candle_csv::sha(raw.as_bytes());
+    let raw_response_ref = format!("candle-ingestion/provider-raw/{response_sha256}.json");
+    crate::candle_provenance::immutable(&Path::new(root).join(&raw_response_ref), &raw).unwrap();
+    let ts = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    let provider_document_id = crate::candle_csv::sha(format!("ls-doc-{symbol}-{date}").as_bytes());
+    Observation {
+        market: "us".into(),
+        venue: "us".into(),
+        session: "regular".into(),
+        symbol: symbol.into(),
+        period: "D".into(),
+        provider: "ls".into(),
+        tr_id: "g3204".into(),
+        price_basis: "adjusted".into(),
+        date: Some(date.into()),
+        timestamp: Some(ts),
+        raw_row,
+        row_hash_version,
+        raw_row_sha256,
+        response_sha256: response_sha256.clone(),
+        raw_response_ref: raw_response_ref.clone(),
+        provider_document_id: provider_document_id.clone(),
+        row_index: Some(0),
+        source_evidence: SourceEvidence {
+            run_id: None,
+            request_id: Some("l9-fixture".into()),
+            coordinate_index: None,
+            page_index: 0,
+            raw_response_ref,
+            response_sha256,
+            provider_document_id,
+        },
+        violation_kinds: vec!["invalid_ohlcv".into()],
+        problem_fields: vec!["open".into()],
+        parsed_ohlcv: ParsedOhlcv {
+            open: None,
+            high: Some(110.0),
+            low: Some(90.0),
+            close: Some(105.0),
+            volume: Some(1.0),
+        },
+        security_key: None,
+    }
+}
+
+#[test]
+fn l9_summary_returns_last_confirmed_on_transient_busy_and_never_masks_real_faults() {
+    let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    initialize(&root);
+    let now = DateTime::parse_from_rfc3339("2026-10-25T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let obs = l9_us_bad_observation(&root, "AAPL", "2026-09-02");
+    record(&root, obs.clone(), now).unwrap();
+    let csv_path = canonical_path(&root, &obs).unwrap();
+    let coord = crate::candle_wal::coordinate(&root, &csv_path).unwrap();
+    let day = NaiveDate::from_ymd_opt(2026, 9, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    let rows = vec![crate::candle_csv::Row::legacy(crate::candle::Candle::new(
+        day, 100.0, 101.0, 99.0, 100.0, 10.0,
+    ))];
+    {
+        let permit = owner.try_new_write().unwrap();
+        let lock = crate::backfill_util::file_lock(&csv_path);
+        let _csv = lock.try_lock().unwrap();
+        crate::candle_wal::commit_new(&permit, &root, &csv_path, &rows).unwrap();
+    }
+    let filter = Filter {
+        market: Some("us".into()),
+        ..Default::default()
+    };
+
+    // (a) Cold start with parser occupied: no prior confirmed summary -> MUST fail closed.
+    {
+        let _parse = owner.parse.lock().unwrap();
+        assert!(
+            summary(&root, &filter, now).is_err(),
+            "cold summary under GenerationBusy must fail closed"
+        );
+    }
+
+    // First confirmed summary populates VERIFIED_COORDINATE_RECEIPTS and LAST_CONFIRMED_SUMMARY.
+    crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| c.set(0));
+    crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| c.set(0));
+    let confirmed = summary(&root, &filter, now).unwrap();
+    assert_eq!(confirmed["unhandled_count"], 1);
+    assert_eq!(confirmed["unhandled_gap_count"], 1);
+    crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| assert_eq!(c.get(), 1));
+
+    // Warm summary hits VERIFIED_COORDINATE_RECEIPTS without reparsing the coordinate JSON.
+    crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| c.set(0));
+    crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| c.set(0));
+    assert_eq!(summary(&root, &filter, now).unwrap(), confirmed);
+    crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| assert_eq!(c.get(), 1));
+    crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| assert_eq!(c.get(), 0));
+
+    // Transient GenerationBusy after confirmation -> returns last confirmed summary.
+    {
+        let _parse = owner.parse.lock().unwrap();
+        let fallback = summary(&root, &filter, now).unwrap();
+        assert_eq!(fallback, confirmed);
+    }
+
+    // 1-byte tampering of series/<xx>/<hash>.json -> SHA-256 misses receipt cache -> Err(recovery_conflict).
+    let payload_path = {
+        let view = owner.try_read_view().unwrap();
+        let entry = view.metadata_entry(&coord).unwrap().unwrap();
+        Path::new(&root)
+            .join(crate::series_ledger_store::paths::NAMESPACE)
+            .join(entry.payload_ref)
+    };
+    let original_payload = std::fs::read(&payload_path).unwrap();
+    let mut tampered = original_payload.clone();
+    let idx = tampered
+        .iter()
+        .position(|&b| b == b'2')
+        .unwrap_or(tampered.len() - 1);
+    tampered[idx] = if tampered[idx] == b'2' { b'3' } else { b'2' };
+    std::fs::write(&payload_path, &tampered).unwrap();
+    crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| c.set(0));
+    let tamper_err = summary(&root, &filter, now).unwrap_err();
+    assert!(
+        format!("{tamper_err:#}").contains("recovery_conflict"),
+        "tampered coordinate payload must fail with recovery_conflict, got: {tamper_err:#}"
+    );
+    crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| assert_eq!(c.get(), 1));
+    std::fs::write(&payload_path, &original_payload).unwrap();
+    assert_eq!(summary(&root, &filter, now).unwrap(), confirmed);
+
+    // (b) Damaged WAL while LAST_CONFIRMED_SUMMARY is warm -> MUST fail with recovery_conflict.
+    let wal_file = crate::candle_wal::wal_path(&root, &coord);
+    let original_wal = std::fs::read(&wal_file).unwrap();
+    std::fs::write(&wal_file, b"damaged wal bytes").unwrap();
+    let wal_err = summary(&root, &filter, now).unwrap_err();
+    assert!(
+        format!("{wal_err:#}").contains("recovery_conflict"),
+        "damaged WAL must never be masked by LAST_CONFIRMED_SUMMARY: {wal_err:#}"
+    );
+    std::fs::write(&wal_file, &original_wal).unwrap();
+    assert_eq!(summary(&root, &filter, now).unwrap(), confirmed);
+
+    // (c) Corrupt state.json while LAST_CONFIRMED_SUMMARY is warm -> MUST fail closed.
+    std::fs::write(path(&root), b"{not valid json").unwrap();
+    assert!(
+        summary(&root, &filter, now).is_err(),
+        "corrupt state.json must never be masked by LAST_CONFIRMED_SUMMARY"
+    );
+}
+
+#[test]
+fn l9_realistic_scale_us_summary_reuses_read_view_and_receipt_cache() {
+    use crate::data_integrity_ledger::{
+        EligibilityEvidence, ReconcileLimits, SeriesDateEntry, SeriesDateLedger, SeriesDateState,
+        SeriesLedgerSeries, SeriesScanStats,
+    };
+    const COORD_COUNT: usize = 183;
+    const DATES_PER_SERIES: usize = 200;
+
+    let root_dir = crate::test_temp::TestTempDir::new("l9-scale-183");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    initialize(&root);
+    let now = DateTime::parse_from_rfc3339("2026-10-25T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let start_date = NaiveDate::from_ymd_opt(2020, 1, 2).unwrap();
+    let sample_dates: Vec<SeriesDateEntry> = (0..DATES_PER_SERIES)
+        .map(|d| {
+            let day = start_date + Duration::days(d as i64);
+            let ymd = day.format("%Y%m%d").to_string();
+            SeriesDateEntry {
+                provider_bad_rows: Vec::new(),
+                trading_date: ymd.clone(),
+                state: SeriesDateState::Complete,
+                expected: true,
+                attempt_count: 1,
+                next_retry_at: None,
+                last_error_class: None,
+                proof_id: format!("proof-{ymd}-{}", "a".repeat(24)),
+                request_hash: "b".repeat(64),
+                calendar_proof_id: format!("cal:us:regular:{ymd}"),
+                observed_rows: 1,
+                observed_rows_hash: "c".repeat(64),
+                proof_kind: "canonical_rows".into(),
+            }
+        })
+        .collect();
+
+    let mut series_list = Vec::with_capacity(COORD_COUNT);
+    let mut doc = load(&root).unwrap();
+    let csv_day_ts = NaiveDate::from_ymd_opt(2026, 9, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    let csv_body = format!("{csv_day_ts},100,101,99,100,10\n");
+    let csv_sha = crate::candle_csv::sha(csv_body.as_bytes());
+    let mut wal_targets = Vec::with_capacity(COORD_COUNT);
+
+    for i in 0..COORD_COUNT {
+        let sym = format!("US{:03}", i);
+        let obs = l9_us_bad_observation(&root, &sym, "2026-09-02");
+        let id = identity(&obs).unwrap();
+        doc.items.insert(
+            id.clone(),
+            Item {
+                id,
+                revision: 1,
+                observation_revision: 1,
+                observation: obs.clone(),
+                conflicting_observations: Vec::new(),
+                status: Status::DetectedUnhandled,
+                decision: None,
+                first_detected_at: time(now),
+                last_seen_at: time(now),
+                seen_count: 1,
+                last_checked_at: Some(time(now)),
+                next_check_at: None,
+                refetch: None,
+                correction: None,
+                resolution: None,
+            },
+        );
+        let csv_path = canonical_path(&root, &obs).unwrap();
+        std::fs::create_dir_all(csv_path.parent().unwrap()).unwrap();
+        std::fs::write(&csv_path, &csv_body).unwrap();
+        let store_ref = crate::candle_wal::coordinate(&root, &csv_path).unwrap();
+        let ident = crate::data_integrity_ledger::series_identity_for_store_ref(&store_ref)
+            .expect("valid US store_ref");
+        series_list.push(SeriesLedgerSeries {
+            asset: ident.asset,
+            market: ident.market,
+            venue: ident.venue,
+            symbol: ident.symbol,
+            timeframe: ident.timeframe,
+            eligibility: EligibilityEvidence {
+                listing_start_date: Some("20200102".into()),
+                listing_start_proof: "fixture".into(),
+                listing_end_date: None,
+                listing_end_proof: String::new(),
+                eligibility_start_date: "20200102".into(),
+                eligibility_start_proof: "fixture".into(),
+                eligibility_end_date: None,
+                eligibility_end_proof: String::new(),
+            },
+            store_ref: store_ref.clone(),
+            dates: sample_dates.clone(),
+        });
+        wal_targets.push(store_ref);
+    }
+    doc.revision += 1;
+    save(&root, &doc).unwrap();
+
+    let ledger = SeriesDateLedger {
+        schema_version: 1,
+        reconciled_at: time(now),
+        window_start: "20200102".into(),
+        window_end: "20261231".into(),
+        scan_complete: true,
+        stats: SeriesScanStats {
+            files_discovered: COORD_COUNT,
+            series_scanned: COORD_COUNT,
+            bytes_read: (COORD_COUNT * csv_body.len()) as u64,
+            entries_written: COORD_COUNT * DATES_PER_SERIES,
+            limits: ReconcileLimits::from_env(),
+        },
+        series: series_list,
+    };
+    crate::series_ledger_store::test_materialize_physical(Path::new(&root), &ledger);
+    for store_ref in &wal_targets {
+        let tx = format!("synthetic:{store_ref}");
+        crate::candle_wal::test_write_settled_wal(&root, store_ref, &tx, &csv_sha);
+    }
+
+    let filter = Filter {
+        market: Some("us".into()),
+        ..Default::default()
+    };
+
+    // Cold summary: decodes all 183 multi-hundred-KB series/*.json payloads once.
+    crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| c.set(0));
+    crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| c.set(0));
+    let cold_start = std::time::Instant::now();
+    let cold = summary(&root, &filter, now).unwrap();
+    let cold_elapsed = cold_start.elapsed();
+    assert_eq!(cold["unhandled_count"], COORD_COUNT);
+    assert_eq!(cold["unhandled_gap_count"], COORD_COUNT);
+    crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| assert_eq!(c.get(), COORD_COUNT));
+    crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| assert_eq!(c.get(), 0));
+
+    // Warm summary: 0 full coordinate JSON decodes, 183 streaming SHA-256 receipt hits.
+    crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| c.set(0));
+    crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| c.set(0));
+    let warm_start = std::time::Instant::now();
+    let warm = summary(&root, &filter, now).unwrap();
+    let warm_elapsed = warm_start.elapsed();
+    assert_eq!(warm, cold);
+    crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| assert_eq!(c.get(), COORD_COUNT));
+    crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| assert_eq!(c.get(), 0));
+    let total_payload_bytes: u64 = wal_targets
+        .iter()
+        .map(|store_ref| {
+            let rel = crate::series_ledger_store::paths::payload_ref(&"a".repeat(64), store_ref);
+            std::fs::metadata(
+                Path::new(&root)
+                    .join(crate::series_ledger_store::paths::NAMESPACE)
+                    .join(rel),
+            )
+            .unwrap()
+            .len()
+        })
+        .sum();
+    eprintln!(
+        "l9_realistic_scale_us_summary: coords={COORD_COUNT} dates_per_series={DATES_PER_SERIES} payload_total_bytes={total_payload_bytes} cold_ms={} warm_ms={}",
+        cold_elapsed.as_millis(),
+        warm_elapsed.as_millis(),
+    );
+    assert!(
+        warm_elapsed < std::time::Duration::from_secs(1),
+        "warm summary across {COORD_COUNT} coordinates took too long: {warm_elapsed:?}"
+    );
+    assert!(
+        warm_elapsed * 3 < cold_elapsed,
+        "warm summary ({warm_elapsed:?}) must be substantially faster than cold ({cold_elapsed:?})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l9_concurrent_us_kr_writes_and_summary_polling_zero_busy_errors() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let (_fixture, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    initialize(&root);
+    let now = DateTime::parse_from_rfc3339("2026-10-25T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let day = NaiveDate::from_ymd_opt(2026, 9, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    // Anchor legacy US path layout so us_candle_store::merge_write writes candle-store/us/D/{sym}.csv.
+    let anchor = Path::new(&root).join("candle-store/us/D/SEED.csv");
+    std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+    std::fs::write(&anchor, format!("{day},10,11,9,10,1\n")).unwrap();
+
+    // Seed US bad rows for symbols that will also be concurrently written.
+    for i in 0..4 {
+        let obs = l9_us_bad_observation(&root, &format!("USW{i}"), "2026-09-02");
+        record(&root, obs, now).unwrap();
+    }
+    // Warm confirmed summaries for both US and KR before concurrent stress.
+    let us_filter = Filter {
+        market: Some("us".into()),
+        ..Default::default()
+    };
+    let kr_filter = Filter {
+        market: Some("kr".into()),
+        ..Default::default()
+    };
+    summary(&root, &us_filter, now).unwrap();
+    summary(&root, &kr_filter, now).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let summary_errors = Arc::new(AtomicUsize::new(0));
+    let summary_polls = Arc::new(AtomicUsize::new(0));
+
+    let poller = {
+        let root = root.clone();
+        let stop = stop.clone();
+        let summary_errors = summary_errors.clone();
+        let summary_polls = summary_polls.clone();
+        tokio::task::spawn_blocking(move || {
+            let us_f = Filter {
+                market: Some("us".into()),
+                ..Default::default()
+            };
+            let kr_f = Filter {
+                market: Some("kr".into()),
+                ..Default::default()
+            };
+            while !stop.load(Ordering::Relaxed) {
+                for f in [&us_f, &kr_f] {
+                    summary_polls.fetch_add(1, Ordering::Relaxed);
+                    if let Err(err) = summary(&root, f, now) {
+                        eprintln!("concurrent summary error: {err:#}");
+                        summary_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })
+    };
+
+    let bars = vec![
+        crate::candle::Candle::new(day, 100.0, 105.0, 98.0, 103.0, 50.0),
+        crate::candle::Candle::new(day + 86_400, 103.0, 107.0, 101.0, 106.0, 60.0),
+    ];
+
+    // 4 concurrent market writers (2 US + 2 KR, exceeding hot_projection_concurrency=2)
+    // each persisting 4 brand-new coordinates (= 16 new series total) alongside
+    // continuous bad-row summary polling.
+    let mut handles = Vec::new();
+    for worker in 0..2usize {
+        let root = root.clone();
+        let bars = bars.clone();
+        handles.push(tokio::spawn(async move {
+            let mut results = Vec::new();
+            for offset in 0..4usize {
+                let i = worker * 4 + offset;
+                let sym = format!("USW{i}");
+                let res = crate::us_candle_store::merge_write(&root, "D", &sym, &bars)
+                    .await
+                    .map(|count| ("us", sym, count));
+                results.push(res);
+            }
+            results
+        }));
+    }
+    for worker in 0..2usize {
+        let root = root.clone();
+        let bars = bars.clone();
+        handles.push(tokio::spawn(async move {
+            let mut results = Vec::new();
+            for offset in 0..4usize {
+                let i = worker * 4 + offset;
+                let code = format!("9000{:02}", i);
+                let res = crate::candle_store::merge_write(&root, "krx", "D", &code, &bars)
+                    .await
+                    .map(|count| ("kr", code, count));
+                results.push(res);
+            }
+            results
+        }));
+    }
+
+    let mut write_failures = Vec::new();
+    for h in handles {
+        for res in h.await.unwrap() {
+            match res {
+                Ok((market, sym, count)) => assert_eq!(count, 2, "{market}/{sym}"),
+                Err(err) => write_failures.push(format!("{err:#}")),
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    poller.await.unwrap();
+
+    assert!(
+        write_failures.is_empty(),
+        "concurrent US+KR writes had failures: {write_failures:?}"
+    );
+    assert_eq!(
+        summary_errors.load(Ordering::Relaxed),
+        0,
+        "concurrent summary polling had errors"
+    );
+    let polls = summary_polls.load(Ordering::Relaxed);
+    eprintln!(
+        "l9_concurrent_us_kr_writes_and_summary_polling: writes=16 (8 US + 8 KR) summary_polls={polls} write_failures=0 summary_errors=0"
+    );
+    assert!(polls > 0);
+    // Verify all 8 US and 8 KR series persisted with zero missing rows.
+    for i in 0..8usize {
+        let us_csv = Path::new(&root).join(format!("candle-store/us/D/USW{i}.csv"));
+        assert_eq!(crate::candle_csv::read(&us_csv).unwrap().len(), 2);
+        let kr_csv = Path::new(&root).join(format!("candle-store/krx/D/9000{:02}.csv", i));
+        assert_eq!(crate::candle_csv::read(&kr_csv).unwrap().len(), 2);
+    }
+}

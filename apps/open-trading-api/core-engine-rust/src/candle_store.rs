@@ -1182,7 +1182,7 @@ async fn merge_write_from_source(
         let permit = crate::series_ledger_store::runtime_write(data_root)?;
         Ok(permit)
     })();
-    let permit = match first {
+    let mut permit = match first {
         Err(error) if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy => {
             runtime_write_after_contention(data_root).await?
         }
@@ -1200,35 +1200,55 @@ async fn merge_write_from_source(
         source,
         new,
     )?;
-    let lock = crate::backfill_util::file_lock(&csv_path(data_root, venue, period, code));
-    let _guard = lock.lock().await;
     let path = csv_path(data_root, venue, period, code);
-    let coordinate = crate::candle_wal::coordinate(data_root, &path)?;
-    let normalized: Vec<_> = new
-        .iter()
-        .copied()
-        .map(|mut c| {
-            if minute_ncnt(period).is_none() {
-                c.ts = normalize_daily_ts(c.ts);
+    let lock = crate::backfill_util::file_lock(&path);
+    let mode = if source == "kis:primary" {
+        crate::candle_wal::MergeMode::KisAfterLegacy
+    } else if missing_only {
+        crate::candle_wal::MergeMode::MissingOnly
+    } else {
+        crate::candle_wal::MergeMode::Upsert
+    };
+    let mut attributed_rows: Option<Vec<crate::candle_csv::Row>> = None;
+    let mut retry_idx = 0usize;
+    loop {
+        let guard = lock.lock().await;
+        let rows = match &attributed_rows {
+            Some(rows) => rows.clone(),
+            None => {
+                let coordinate = crate::candle_wal::coordinate(data_root, &path)?;
+                let normalized: Vec<_> = new
+                    .iter()
+                    .copied()
+                    .map(|mut c| {
+                        if minute_ncnt(period).is_none() {
+                            c.ts = normalize_daily_ts(c.ts);
+                        }
+                        c
+                    })
+                    .collect();
+                let rows =
+                    crate::candle_provenance::attribute(data_root, &coordinate, &normalized, period)?;
+                attributed_rows = Some(rows.clone());
+                rows
             }
-            c
-        })
-        .collect();
-    let rows = crate::candle_provenance::attribute(data_root, &coordinate, &normalized, period)?;
-    crate::candle_wal::merge_runtime(
-        &permit,
-        data_root,
-        &path,
-        rows,
-        period,
-        if source == "kis:primary" {
-            crate::candle_wal::MergeMode::KisAfterLegacy
-        } else if missing_only {
-            crate::candle_wal::MergeMode::MissingOnly
-        } else {
-            crate::candle_wal::MergeMode::Upsert
-        },
-    )
+        };
+        match crate::candle_wal::merge_runtime(&permit, data_root, &path, rows, period, mode) {
+            Ok(count) => return Ok(count),
+            Err(error)
+                if crate::candle_wal::is_pre_commit_generation_busy(&error)
+                    && retry_idx < crate::candle_wal::PRE_COMMIT_BUSY_BACKOFF_MS.len() =>
+            {
+                let delay_ms = crate::candle_wal::PRE_COMMIT_BUSY_BACKOFF_MS[retry_idx];
+                retry_idx += 1;
+                drop(guard);
+                drop(permit);
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                permit = runtime_write_after_contention(data_root).await?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

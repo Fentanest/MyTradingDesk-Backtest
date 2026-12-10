@@ -563,6 +563,22 @@ impl StoreHandle {
             .expect("projection status")
             .contains_key(coordinate)
     }
+    pub(crate) fn projection_pending_reason(&self, coordinate: &str) -> Option<String> {
+        self.recovery_pending
+            .lock()
+            .expect("projection status")
+            .get(coordinate)
+            .cloned()
+    }
+    pub(crate) fn coordinate_projection_busy(&self, coordinate: &str) -> bool {
+        let Ok(locks) = self.coordinate_locks.lock() else {
+            return false;
+        };
+        locks
+            .get(coordinate)
+            .and_then(Weak::upgrade)
+            .is_some_and(|lock| lock.try_lock().is_err())
+    }
     pub(crate) fn audit_recovery_snapshot(&self) -> Result<(Option<String>, BTreeMap<String, String>)> {
         let startup = self.startup_write_error.lock()
             .map_err(|_| StoreError::new(ErrorKind::OwnerMismatch, "startup recovery status poisoned"))?;
