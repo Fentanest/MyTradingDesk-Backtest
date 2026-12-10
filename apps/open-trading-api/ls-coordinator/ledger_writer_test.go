@@ -279,7 +279,7 @@ func TestLedgerWriterBeginSendWaitsOutsideScheduler(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := make(chan error, 1)
-	go func() { result <- c.BeginSend(p, p.KeyID) }()
+	go func() { result <- c.BeginSend(p, p.KeyID, time.Time{}) }()
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):

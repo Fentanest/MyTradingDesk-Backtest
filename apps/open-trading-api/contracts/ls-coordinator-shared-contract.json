@@ -117,6 +117,7 @@
     "safety_margin_percent": 10,
     "read_max_attempts": 3,
     "read_retry_backoff_base_ms": 250,
+    "read_response_protection_ms": 500,
     "throttle_backoff_max_multiplier": 10,
     "circuit_breaker_failure_threshold": 12,
     "circuit_breaker_open_ms": 30000,

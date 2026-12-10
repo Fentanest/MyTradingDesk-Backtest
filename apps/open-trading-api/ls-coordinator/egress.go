@@ -26,6 +26,8 @@ import (
 	"time"
 )
 
+const brokerHTTPTimeout = 25 * time.Second
+
 // P1 (2026-10-22): the candle project sends market-data TRs only. Every LS
 // order and account TR was removed from this table, so no caller can reach an
 // order or account endpoint through the coordinator (check-n18 keeps it so).
@@ -209,7 +211,7 @@ func newEgressTransport(coordinator *Coordinator, dataRoot string) (*Egress, err
 		baseURL:     strings.TrimRight(envDefault("LS_PROD_URL", "https://openapi.ls-sec.co.kr:8080"), "/"),
 		appKey:      strings.TrimSpace(os.Getenv("LS_PROD_APP")), appSecret: strings.TrimSpace(os.Getenv("LS_PROD_SEC")),
 		wsKeys: loadLSWSKeys(os.Getenv),
-		http:   &http.Client{Timeout: 25 * time.Second}, contracts: officialTRContracts(),
+		http:   &http.Client{Timeout: brokerHTTPTimeout}, contracts: officialTRContracts(),
 		authSecrets: secrets, authRequired: authRequired, tokens: map[string]tokenEntry{}, tokenPending: map[string]chan struct{}{},
 		completed: map[string]dedupeEntry{}, inflight: map[string]chan struct{}{},
 		firewall:    newFirewallStateGate(),
@@ -688,7 +690,8 @@ func (e *Egress) checkCredentialBoundary(permit Permit, entry tokenEntry, reques
 	if !allowed {
 		return errors.New("credential policy mismatch")
 	}
-	return e.coordinator.BeginSend(permit, entry.keyID)
+	deadline, _ := request.Context().Deadline()
+	return e.coordinator.BeginSend(permit, entry.keyID, deadline)
 }
 
 func (e *Egress) issueToken(ctx context.Context, profile, appKey, appSecret, logical string, waitForLedger bool) (string, time.Time, error) {
@@ -717,7 +720,7 @@ func (e *Egress) issueToken(ctx context.Context, profile, appKey, appSecret, log
 	if err := e.coordinator.AppendTransportEvent(permit, "send_started", started, "", "ls-coordinator-egress"); err != nil {
 		return "", time.Time{}, err
 	}
-	if err := e.coordinator.BeginSend(permit, keyFingerprint(appKey)); err != nil {
+	if err := e.coordinator.BeginSend(permit, keyFingerprint(appKey), time.Time{}); err != nil {
 		return "", time.Time{}, err
 	}
 	client := *e.http
@@ -918,6 +921,17 @@ func (e *Egress) executeOwned(ctx context.Context, req ExecuteRequest, contract 
 		copied := *e.http
 		copied.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		client := &copied
+		if guardsResponse(permit.Lane) {
+			// Share the existing HTTP upper bound with the scheduler's flight lease.
+			// Execution requests keep their original context and timing.
+			timeout := client.Timeout
+			if timeout <= 0 {
+				timeout = brokerHTTPTimeout
+			}
+			sendContext, cancelSend := context.WithTimeout(httpReq.Context(), timeout)
+			defer cancelSend()
+			httpReq = httpReq.WithContext(sendContext)
+		}
 		if err := e.checkCredentialBoundary(permit, entry, httpReq); err != nil {
 			if errors.Is(err, errCredentialUnavailable) {
 				release()

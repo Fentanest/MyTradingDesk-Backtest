@@ -40,14 +40,15 @@ type sharedCoordinatorContract struct {
 		AuthSignatureHeader string `json:"auth_signature_header"`
 	} `json:"wire_protocol"`
 	RateAndRetry struct {
-		SafetyMarginPercent            int `json:"safety_margin_percent"`
-		ReadMaxAttempts                int `json:"read_max_attempts"`
-		ReadRetryBackoffBaseMS         int `json:"read_retry_backoff_base_ms"`
-		ThrottleBackoffMaxMultiplier   int `json:"throttle_backoff_max_multiplier"`
-		CircuitBreakerFailureThreshold int `json:"circuit_breaker_failure_threshold"`
-		CircuitBreakerOpenMS           int `json:"circuit_breaker_open_ms"`
-		RunawayRepeatedCursorThreshold int `json:"runaway_repeated_cursor_threshold"`
-		CallerCancelTripsCircuit       bool `json:"caller_cancel_trips_circuit"`
+		SafetyMarginPercent            int   `json:"safety_margin_percent"`
+		ReadMaxAttempts                int   `json:"read_max_attempts"`
+		ReadRetryBackoffBaseMS         int   `json:"read_retry_backoff_base_ms"`
+		ReadResponseProtectionMS       int64 `json:"read_response_protection_ms"`
+		ThrottleBackoffMaxMultiplier   int   `json:"throttle_backoff_max_multiplier"`
+		CircuitBreakerFailureThreshold int   `json:"circuit_breaker_failure_threshold"`
+		CircuitBreakerOpenMS           int   `json:"circuit_breaker_open_ms"`
+		RunawayRepeatedCursorThreshold int   `json:"runaway_repeated_cursor_threshold"`
+		CallerCancelTripsCircuit       bool  `json:"caller_cancel_trips_circuit"`
 		SharedRates                    map[string]struct {
 			RequestsPerSecond int   `json:"requests_per_second"`
 			IntervalNS        int64 `json:"interval_ns"`
@@ -160,6 +161,9 @@ func TestSharedContractConstantsRatesAndPaths(t *testing.T) {
 	}
 	if runawayRepeatedCursor != contract.RateAndRetry.RunawayRepeatedCursorThreshold {
 		t.Errorf("runawayRepeatedCursor=%d want %d", runawayRepeatedCursor, contract.RateAndRetry.RunawayRepeatedCursorThreshold)
+	}
+	if responseProtectionInterval.Milliseconds() != contract.RateAndRetry.ReadResponseProtectionMS {
+		t.Errorf("responseProtectionInterval=%dms want %dms", responseProtectionInterval.Milliseconds(), contract.RateAndRetry.ReadResponseProtectionMS)
 	}
 
 	rates := officialRateTable()

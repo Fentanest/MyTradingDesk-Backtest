@@ -91,19 +91,19 @@ func TestMK1Fix1TransientOAuth5xxQuarantinesProd(t *testing.T) {
 	}
 }
 
-// R3: single-key env. Concurrency per (key,TR): the held permit is released at
-// the send boundary, so three same-TR requests must all reach the broker while
-// none of them has been answered. Each broker handler holds its response until
-// all three sends have arrived (event, not wall-clock). A serialized
-// implementation never reaches three arrivals and the bounded wait fails.
+// R3: single-key env. Execution lane (oauth2-token in candle-only BT) keeps its
+// send-only interval: the held permit is released at the send boundary, so three
+// concurrent same-TR sends must all reach the broker while none of them has been
+// answered. Read-lane response serialization (+500ms) is covered by
+// TestResponseGuardActualEgressAcrossReadTRs.
 func TestMK1Fix1HeldPermitSerializesSameTR(t *testing.T) {
 	const sends = 3
 	var arrived atomic.Int64
 	allArrived := make(chan struct{})
 	var serialized atomic.Bool
 	e, _ := testEgress(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/oauth2/token" {
-			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":3600}`))
+		if r.URL.Path != "/oauth2/token" {
+			t.Errorf("unexpected path %s", r.URL.Path)
 			return
 		}
 		if arrived.Add(1) == sends {
@@ -114,28 +114,25 @@ func TestMK1Fix1HeldPermitSerializesSameTR(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			serialized.Store(true)
 		}
-		_, _ = w.Write([]byte(`{"rsp_cd":"00000","t8451OutBlock":{}}`))
+		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":3600}`))
 	})
-	if _, err := e.token(context.Background(), "prod"); err != nil {
-		t.Fatal(err)
-	}
 	var wg sync.WaitGroup
 	for i := 0; i < sends; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			out, err := e.Execute(context.Background(), chartRequest("ser-"+string(rune('a'+i))))
-			if err != nil || out.Result != "success" {
-				t.Errorf("concurrent request: %+v err=%v", out, err)
+			tok, _, err := e.issueToken(context.Background(), "prod-"+string(rune('a'+i)), e.appKey, e.appSecret, "ls:prod", false)
+			if err != nil || tok != "tok" {
+				t.Errorf("concurrent execution-lane request: tok=%q err=%v", tok, err)
 			}
 		}(i)
 	}
 	wg.Wait()
 	if got := arrived.Load(); got != sends {
-		t.Fatalf("business sends=%d", got)
+		t.Fatalf("execution-lane sends=%d", got)
 	}
 	if serialized.Load() {
-		t.Errorf("same-TR sends waited for broker responses: not all %d sends arrived before any response", sends)
+		t.Errorf("same-TR execution-lane sends waited for broker responses: not all %d sends arrived before any response", sends)
 	}
 }
 
