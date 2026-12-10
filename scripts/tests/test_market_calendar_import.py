@@ -33,9 +33,9 @@ def scope(venue, year, checked="2026-10-18T11:00:00+00:00", validity="valid", in
             "last_checked_at": checked, "evidence_generation": "e" * 64 if included else None, **extra}
 
 
-def publication(rows_by_year, scopes, generation="G1", corrupt=None):
+def publication(rows_by_year, scopes, generation="G1", corrupt=None, schema_version=1):
     files = {f"calendar-{y}.json": json.dumps(rows).encode() for y, rows in rows_by_year.items()}
-    manifest = {"schema_version": 1, "generation_id": generation, "created_at": NOW.isoformat(),
+    manifest = {"schema_version": schema_version, "generation_id": generation, "created_at": NOW.isoformat(),
                 "files": [{"path": n, "year": int(n[9:13]), "sha256": hashlib.sha256(raw).hexdigest()}
                           for n, raw in files.items()], "scopes": scopes}
     served = {m.BASE_URL + "manifest.json": json.dumps(manifest).encode()}
@@ -324,6 +324,83 @@ class ImportTest(unittest.TestCase):
         base = m.settle_base({"close": 72000, "after_close": 72000}, self.contracts)
         self.assertEqual(base + lag, 20 * 3600 + 10 * 60)
         self.assertEqual(m.settle_base({"close": 55800, "after_close": None}, self.contracts) + lag, 20 * 3600 + 10 * 60)
+
+    def test_f2_held_revoked_year_is_not_promoted_and_republish_recovers(self):
+        year_open_krx = [{"code": "closing_auction", "start": "15:20:00", "end": "15:30:00", "tz": KST},
+                         {"code": "opening_auction", "start": "09:30:00", "end": "10:00:00", "tz": KST},
+                         {"code": "regular", "start": "10:00:00", "end": "15:30:00", "tz": KST}]
+        rows = {2026: [row("20261012", "krx"), row("20261013", "krx", sessions=year_open_krx)]}
+        scopes = [scope("krx", 2026, checked="2026-10-18T11:00:00+00:00", basis="library_rules")]
+        first = m.fetch(self.store, publication(rows, scopes, "G1", schema_version=2), now=NOW)
+        special = self.convert(first)[("kr", "krx", "20261013")]
+        self.assertTrue(special["special"])
+        self.assertEqual(special["proof"]["source_grades"], {"krx": "library_rules"})
+
+        # The hold is published, then the next bundle omits 2026 entirely.
+        held = [scope("krx", 2026, checked="2026-10-18T22:00:00+00:00", validity="held", basis="library_rules"),
+                scope("krx", 2027, checked="2026-10-18T22:00:00+00:00", basis="library_rules")]
+        omitted = m.fetch(self.store, publication({2027: [row("20270105", "krx")]}, held, "G2", schema_version=2), now=NOW)
+        self.assertEqual(omitted["pending_downgrades"]["krx-2026"]["validity"], "held")
+        self.assertEqual(m.effective_scopes(omitted)["krx-2026"]["validity"], "held")
+        converted = self.convert(omitted)
+        self.assertNotIn(("kr", "krx", "20261012"), converted)  # omission does not promote
+        self.assertNotIn(("kr", "krx", "20261013"), converted)
+        self.assertEqual(converted[("kr", "krx", "20270105")]["state"], "confirmed_open")
+
+        # A verified re-publication releases the hold and restores the rows.
+        recovered_scopes = [scope("krx", 2026, checked="2026-10-18T23:00:00+00:00", basis="library_rules"),
+                            scope("krx", 2027, checked="2026-10-18T23:00:00+00:00", basis="library_rules")]
+        rows3 = {2026: [row("20261012", "krx"), row("20261013", "krx", sessions=year_open_krx)],
+                 2027: [row("20270105", "krx")]}
+        recovered = m.fetch(self.store, publication(rows3, recovered_scopes, "G3", schema_version=2), now=NOW)
+        self.assertNotIn("krx-2026", recovered["pending_downgrades"])
+        entries = self.convert(recovered)
+        for key in (("kr", "krx", "20261012"), ("kr", "krx", "20261013")):
+            self.assertEqual(entries[key]["state"], "confirmed_open", key)
+            self.assertEqual(entries[key]["proof"]["generation_id"], "G3", key)
+            self.assertEqual(entries[key]["proof"]["source_grades"], {"krx": "library_rules"}, key)
+        restored = entries[("kr", "krx", "20261013")]
+        self.assertTrue(restored["special"])
+        self.assertEqual([w["window_code"] for w in restored["boundary_overrides"]["windows"]],
+                         ["opening_auction", "regular", "closing_auction"])
+        self.assertEqual(restored["boundary_overrides"]["windows"][1],
+                         {"window_code": "regular", "start": "10:00:00", "end": "15:20:00"})
+
+    def test_f2_v2_projection_keeps_special_grades_and_clock_format(self):
+        year_open_krx = [{"code": "closing_auction", "start": "15:20:00", "end": "15:30:00", "tz": KST},
+                         {"code": "opening_auction", "start": "09:30:00", "end": "10:00:00", "tz": KST},
+                         {"code": "regular", "start": "10:00:00", "end": "15:30:00", "tz": KST}]
+        rows = {2026: [row("20261012", "krx"), row("20261013", "krx", sessions=year_open_krx)],
+                2027: [row("20270105", "krx")]}
+        scopes = [scope("krx", 2026, checked="2026-10-18T11:00:00+00:00", basis="library_rules"),
+                  scope("krx", 2027, checked="2026-10-18T11:00:00+00:00", basis="library_rules")]
+        state = m.fetch(self.store, publication(rows, scopes, "G1", schema_version=2), now=NOW)
+        # A later bundle that omits 2026 must not alter the retained v2 conversion.
+        m.fetch(self.store, publication({2027: [row("20270105", "krx")]},
+                [scope("krx", 2027, checked="2026-10-18T12:00:00+00:00", basis="library_rules")], "G2", schema_version=2), now=NOW)
+        retained = self.convert(state)[("kr", "krx", "20261013")]
+        self.assertTrue(retained["special"])
+        self.assertEqual(retained["proof"]["source_grades"], {"krx": "library_rules"})
+        self.assertEqual([w["window_code"] for w in retained["boundary_overrides"]["windows"]],
+                         ["opening_auction", "regular", "closing_auction"])
+        # `Z` and `+00:00` denote the same instant; neither lowers the judgment.
+        zulu = dict(state, current=dict(state["current"], downloaded_at="2026-10-19T00:00:00Z"))
+        plus = dict(state, current=dict(state["current"], downloaded_at="2026-10-19T00:00:00+00:00"))
+        for variant in (zulu, plus):
+            got = self.convert(variant)[("kr", "krx", "20261013")]
+            self.assertEqual((got["state"], got["special"], got["boundary_overrides"]["windows"]),
+                             (retained["state"], retained["special"], retained["boundary_overrides"]["windows"]))
+            self.assertEqual(got["proof"]["downloaded_at"], variant["current"]["downloaded_at"])
+
+    def test_f2_excluded_past_year_is_not_promoted(self):
+        # Python is a single-bundle shadow converter: an omitted year produces no
+        # rows at all, so an unregistered <= 2025 year is never invented.
+        state = m.fetch(self.store, publication({2026: [row("20261012", "krx")]},
+                [scope("krx", 2026, checked="2026-10-18T11:00:00+00:00", basis="library_rules")],
+                "G1", schema_version=2), now=NOW)
+        entries = self.convert(state)
+        self.assertFalse([e for e in entries.values() if e["date"] < "20260101"])
+
 
 class ReaderVectorTest(unittest.TestCase):
     def test_shared_reader_vectors_match_python_converter(self):
