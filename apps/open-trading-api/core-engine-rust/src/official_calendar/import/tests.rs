@@ -730,6 +730,7 @@ fn producer_switch_failure_retention_and_legacy_reconcile_guard() {
 }
 
 mod f1;
+mod f2;
 mod bootstrap;
 
 #[test]
