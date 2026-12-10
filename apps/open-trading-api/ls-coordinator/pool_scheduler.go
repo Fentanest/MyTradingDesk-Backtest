@@ -166,13 +166,19 @@ func (c *Coordinator) Release(permit Permit) {
 	if !permit.held {
 		return
 	}
-	c.stateOp(func(states map[string]*trState) {
+	// The scheduler queues the rate state before it can issue another grant.
+	// That grant waits for its own fsync behind the rate write in the FIFO.
+	// A canceled caller can return as soon as the scheduler takes the release.
+	select {
+	case c.stateOps <- func(states map[string]*trState) {
 		state := poolState(states, permit.KeyID, permit.TR)
 		if state.owner == permit.ID {
 			state.owner = ""
 			_ = c.persistRate(permit.KeyID, permit.TR, state)
 		}
-	})
+	}:
+	case <-c.stop:
+	}
 }
 func (c *Coordinator) persistRate(key, tr string, s *trState) error {
 	_, err := c.queueLedger(map[string]any{"kind": "rate_state", "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "key_id": key, "tr": tr, "next_allowed": s.nextAllowed.UTC().Format(time.RFC3339Nano), "circuit_open": s.circuitOpen.UTC().Format(time.RFC3339Nano), "failures": s.failures}, nil)

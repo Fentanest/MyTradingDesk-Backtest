@@ -119,7 +119,9 @@ func (c *Coordinator) runLedgerWriter() {
 		w.lastCompleted = time.Now()
 		w.mu.Unlock()
 		close(job.done)
-		if job.complete != nil {
+		// Wake queued permits after a slow write clears or a write fails,
+		// including records without a permit completion callback.
+		if job.complete != nil || job.err != nil || time.Since(job.at) >= ledgerStallLimit {
 			select {
 			case c.ledgerCompleted <- job:
 			case <-c.stop:
