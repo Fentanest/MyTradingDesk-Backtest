@@ -3377,10 +3377,19 @@ pub(crate) fn project_wal_summary(
         series.dates = normalized.into_values().collect();
     }
     let dates = &summary.dates;
+    let identity_map = match crate::us_ticker_identity::coords::parse_us_coordinate(coordinate) {
+        Some(crate::us_ticker_identity::ParsedUsCoordinate::ById { .. }) => {
+            Some(crate::us_ticker_identity::IdentityMapStore::new(
+                &crate::us_ticker_identity::coords::identity_dir(data_root),
+            )
+            .load()?)
+        }
+        _ => None,
+    };
     let mut retain_error = None;
     series.dates.retain(|entry| {
-        match crate::us_ticker_identity::retain_projected_date(
-            data_root,
+        match crate::us_ticker_identity::retain_projected_date_with(
+            identity_map.as_ref(),
             coordinate,
             &entry.trading_date,
             dates.contains_key(&entry.trading_date),

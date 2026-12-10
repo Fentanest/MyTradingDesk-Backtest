@@ -203,24 +203,64 @@ pub(crate) fn excluded(symbol: &str, period: &str, c: &Candle) -> bool {
     }
 }
 
-pub(crate) fn coordinate_excluded(root: &str, coordinate: &str, c: &Candle) -> Result<bool> {
-    match coords::parse_us_coordinate(coordinate) {
-        Some(ParsedUsCoordinate::ById {
-            period,
-            security_key,
-        }) => {
-            let map = IdentityMapStore::new(&coords::identity_dir(root)).load()?;
-            let record = map
-                .record(&security_key)
-                .with_context(|| format!("{}: {security_key:?}", coords::MAP_UNAVAILABLE))?;
-            Ok(matches!(
-                coords::classify_row_for_record(root, record, &period, c)?,
-                coords::RowAttribution::Quarantine(_)
-            ))
-        }
-        Some(ParsedUsCoordinate::Legacy { .. }) => legacy_coordinate_excluded(root, coordinate, c),
-        None => Ok(false),
+/// 한 번의 쓰기(또는 한 파일의 행 묶음) 안에서 identity map 을 행마다 다시
+/// 읽지 않도록 미리 해석한 행 배제 판정기. ById 좌표만 map 을 읽는다.
+pub(crate) struct CoordinateGate<'a> {
+    root: &'a str,
+    coordinate: &'a str,
+    by_id: Option<(String, UsSecurityKey, identity_map::IdentityMap)>,
+}
+
+impl<'a> CoordinateGate<'a> {
+    pub(crate) fn prepare(root: &'a str, coordinate: &'a str) -> Result<Self> {
+        let by_id = match coords::parse_us_coordinate(coordinate) {
+            Some(ParsedUsCoordinate::ById {
+                period,
+                security_key,
+            }) => Some((
+                period,
+                security_key,
+                IdentityMapStore::new(&coords::identity_dir(root)).load()?,
+            )),
+            _ => None,
+        };
+        Ok(Self {
+            root,
+            coordinate,
+            by_id,
+        })
     }
+
+    pub(crate) fn excluded(&self, c: &Candle) -> Result<bool> {
+        match &self.by_id {
+            Some((period, security_key, map)) => {
+                let record = map
+                    .record(security_key)
+                    .with_context(|| format!("{}: {security_key:?}", coords::MAP_UNAVAILABLE))?;
+                Ok(matches!(
+                    coords::classify_row_for_record(self.root, record, period, c)?,
+                    coords::RowAttribution::Quarantine(_)
+                ))
+            }
+            None => legacy_coordinate_excluded(self.root, self.coordinate, c),
+        }
+    }
+
+    pub(crate) fn any_excluded<'b>(
+        &self,
+        candles: impl IntoIterator<Item = &'b Candle>,
+    ) -> Result<bool> {
+        for c in candles {
+            if self.excluded(c)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub(crate) fn coordinate_excluded(root: &str, coordinate: &str, c: &Candle) -> Result<bool> {
+    CoordinateGate::prepare(root, coordinate)?.excluded(c)
 }
 
 /// Pre-migration `candle-store/us/{period}/{symbol}.csv` TR-1 behavior is
@@ -285,23 +325,11 @@ fn legacy_coordinate_excluded(root: &str, coordinate: &str, c: &Candle) -> Resul
     Ok(false)
 }
 
-pub(crate) fn any_excluded<'a>(
-    root: &str,
-    coordinate: &str,
-    candles: impl IntoIterator<Item = &'a Candle>,
-) -> Result<bool> {
-    for c in candles {
-        if coordinate_excluded(root, coordinate, c)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 pub(crate) fn filter(root: &str, coordinate: &str, candles: &[Candle]) -> Result<Vec<Candle>> {
+    let gate = CoordinateGate::prepare(root, coordinate)?;
     let mut kept = Vec::with_capacity(candles.len());
     for c in candles {
-        if !coordinate_excluded(root, coordinate, c)? {
+        if !gate.excluded(c)? {
             kept.push(*c);
         }
     }
@@ -327,6 +355,15 @@ pub(crate) fn summary() -> serde_json::Value {
     serde_json::json!({"registry_revision":registry().revision,
         "identity_unverified":registry().entries.iter()
             .filter(|e| e.status == Status::IdentityUnverified).map(|e| &e.symbol).collect::<Vec<_>>()})
+}
+
+/// 캠페인 계획 때 1회 원자적으로 쓰는 미장 식별 진단(거래소 불일치·미해석).
+pub(crate) fn publish_identity_diagnostics(data_root: &str, bytes: &[u8]) -> Result<()> {
+    storage::publish(
+        &coords::identity_dir(data_root).join("exchange-mismatch-diagnostics.json"),
+        bytes,
+        None,
+    )
 }
 
 /// §2-1/§3-2 SEC snapshot reconciliation. Only the writable `by-id` layout is
@@ -357,8 +394,27 @@ pub(crate) mod tests;
 
 /// WAL receives the complete canonical image. Retire former-security dates
 /// from the projection too; keep unrelated expected/missing dates intact.
+#[allow(dead_code)]
 pub(crate) fn retain_projected_date(
     root: &str,
+    coordinate: &str,
+    date: &str,
+    present: bool,
+    observed_rows: usize,
+) -> Result<bool> {
+    let map = match coords::parse_us_coordinate(coordinate) {
+        Some(ParsedUsCoordinate::ById { .. }) => {
+            Some(IdentityMapStore::new(&coords::identity_dir(root)).load()?)
+        }
+        _ => None,
+    };
+    retain_projected_date_with(map.as_ref(), coordinate, date, present, observed_rows)
+}
+
+/// 이미 읽은 map 을 재사용하는 변형 — 완료 원장 투영은 날짜마다 이 함수를
+/// 부르므로 호출자가 map 을 한 번만 읽는다.
+pub(crate) fn retain_projected_date_with(
+    map: Option<&identity_map::IdentityMap>,
     coordinate: &str,
     date: &str,
     present: bool,
@@ -369,7 +425,7 @@ pub(crate) fn retain_projected_date(
         security_key,
     }) = coords::parse_us_coordinate(coordinate)
     {
-        let map = IdentityMapStore::new(&coords::identity_dir(root)).load()?;
+        let map = map.context(coords::MAP_UNAVAILABLE)?;
         let record = map
             .record(&security_key)
             .with_context(|| format!("{}: {security_key:?}", coords::MAP_UNAVAILABLE))?;
