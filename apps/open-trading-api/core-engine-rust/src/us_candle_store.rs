@@ -1975,7 +1975,8 @@ fn plan_campaign_identities(
     let mut mismatches = Vec::new();
     let mut unresolved = Vec::new();
     let mut pending: Vec<(usize, String, String)> = Vec::new();
-    for (index, symbol) in symbols.iter_mut().enumerate() {
+    let index = crate::us_ticker_identity::coords::SymbolIndex::new(&map);
+    for (position, symbol) in symbols.iter_mut().enumerate() {
         if !matches!(symbol.exchange.as_str(), "NAS" | "NYS" | "AMS") {
             unresolved.push(UnresolvedIdentity {
                 symbol: symbol.symbol.clone(),
@@ -1983,8 +1984,8 @@ fn plan_campaign_identities(
             });
             continue;
         }
-        match crate::us_ticker_identity::coords::resolve_in_map(
-            &map,
+        match crate::us_ticker_identity::coords::resolve_in_index(
+            &index,
             &symbol.symbol,
             None,
             today,
@@ -2003,14 +2004,14 @@ fn plan_campaign_identities(
                 symbol.security_key = Some(record.security_key().as_str().to_owned());
             }
             Err(error) if error.code().ends_with("no_active_ticker_lifecycle") => {
-                if map_has_symbol(&map, &symbol.symbol) {
+                if index.has_symbol(&symbol.symbol) {
                     // 등록된 생애가 이 날짜에 닫혀 있을 뿐이다 — 새 생애를 만들지 않는다.
                     unresolved.push(UnresolvedIdentity {
                         symbol: symbol.symbol.clone(),
                         reason: error.code().to_owned(),
                     });
                 } else {
-                    pending.push((index, symbol.symbol.clone(), symbol.exchange.clone()));
+                    pending.push((position, symbol.symbol.clone(), symbol.exchange.clone()));
                 }
             }
             Err(error) => unresolved.push(UnresolvedIdentity {
@@ -2087,12 +2088,13 @@ fn attach_active_security_keys(data_root: &str, symbols: &mut [UsSymbol]) -> Res
     let today = Utc::now()
         .with_timezone(&chrono_tz::America::New_York)
         .date_naive();
+    let index = crate::us_ticker_identity::coords::SymbolIndex::new(&map);
     for symbol in symbols {
         if !matches!(symbol.exchange.as_str(), "NAS" | "NYS" | "AMS") {
             continue;
         }
-        if let Ok(resolved) = crate::us_ticker_identity::coords::resolve_in_map(
-            &map,
+        if let Ok(resolved) = crate::us_ticker_identity::coords::resolve_in_index(
+            &index,
             &symbol.symbol,
             None,
             today,

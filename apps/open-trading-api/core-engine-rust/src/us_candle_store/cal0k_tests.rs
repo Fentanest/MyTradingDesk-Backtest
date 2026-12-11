@@ -1888,3 +1888,26 @@ async fn us_update_speed_due_retry_precedes_fresh() {
     })
     .await;
 }
+
+#[test]
+fn bt28_intermediate_snapshot_projects_prefix_and_isolated_summary() {
+    let f = Store::new();
+    let legs: Vec<_> = (0..6).map(super::tests::leg).collect();
+    let mut st = campaign(&f.root, &legs);
+    st.frozen_legs = legs.clone();
+    st.journal.campaign = st.campaign_id.clone();
+    for leg in &legs[..3] {
+        st.journal.settled.insert(key(leg), true);
+    }
+    for i in 100..103 {
+        let leg = super::tests::leg(i);
+        st.isolated.insert(key(&leg), fresh(&st, &leg));
+    }
+    parallel_update::snapshot(&f.root, &st).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(native_update_path(&f.root, false)).unwrap()).unwrap();
+    assert_eq!(saved["next_leg"], 3);
+    assert_eq!(saved["legs_attempted"], 3);
+    assert_eq!(saved["unresolved_count"], 3);
+    assert_eq!(saved["isolated"].as_object().unwrap().len(), 3);
+}

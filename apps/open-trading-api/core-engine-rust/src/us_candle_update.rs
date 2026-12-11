@@ -507,20 +507,8 @@ pub(super) fn persist(root: &str, st: &mut UsUpdateState, budget: &RunBudget) ->
     st.updated_at = Utc::now().to_rfc3339();
     st.budget_left = budget.remaining;
     st.calls_used = budget.used;
-    st.unresolved_count = st
-        .isolated
-        .values()
-        .filter(|i| !i.state.coverage_state.is_complete())
-        .count();
-    st.failed_cold = st
-        .isolated
-        .values()
-        .filter(|i| i.leg.tier.is_cold() && !i.state.coverage_state.is_complete())
-        .map(|i| i.leg.symbol.symbol.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
     scrub_retired_update(root, st)?;
+    parallel_update::sync_isolated_summary(st);
     let body = serde_json::to_string(st)?;
     crate::backfill_util::write_atomic(&native_update_path(root, st.period_only), &body)?;
     update_metrics::checkpoint_write(body.len());
