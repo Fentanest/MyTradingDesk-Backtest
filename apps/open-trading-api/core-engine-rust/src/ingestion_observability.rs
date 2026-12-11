@@ -58,6 +58,88 @@ const OWNERS: [&str; 4] = [
     "us_incremental",
     "us_period_incremental",
 ];
+/// Declarative per-owner table: every owner-specific label, cap and validation
+/// rule lives here so a market is added or audited in one place.
+struct OwnerSpec {
+    owner: &'static str,
+    authority: &'static str,
+    scope: &'static str,
+    unit: &'static str,
+    zone: Option<&'static str>,
+    evidence_level: &'static str,
+    /// Frozen-campaign owner backed by a checkpoint file (`campaign`/`coordinate`).
+    campaign: Option<&'static str>,
+    is_kr: bool,
+    expected_market: &'static str,
+    /// US only: coordinate venue must be `regular`.
+    expects_regular_venue: bool,
+    task_cap: usize,
+    tracks_minute_backlog: bool,
+}
+const OWNER_SPECS: &[OwnerSpec] = &[
+    OwnerSpec {
+        owner: "ectl",
+        authority: "ectl_request_ledger",
+        scope: "retained_request_history",
+        unit: "request",
+        zone: None,
+        evidence_level: "request_state_reported",
+        campaign: None,
+        is_kr: false,
+        expected_market: "",
+        expects_regular_venue: false,
+        task_cap: ROW_CAP,
+        tracks_minute_backlog: false,
+    },
+    OwnerSpec {
+        owner: "kr_incremental",
+        authority: "kr_update_checkpoint",
+        scope: "frozen_campaign",
+        unit: "planned_task",
+        zone: Some("Asia/Seoul"),
+        evidence_level: "checkpoint_reported",
+        campaign: Some("_update.json"),
+        is_kr: true,
+        expected_market: "kr",
+        expects_regular_venue: false,
+        task_cap: ROW_CAP,
+        tracks_minute_backlog: false,
+    },
+    OwnerSpec {
+        owner: "us_incremental",
+        authority: "us_update_checkpoint",
+        scope: "frozen_run_with_retained_isolation",
+        unit: "planned_leg",
+        zone: Some("America/New_York"),
+        evidence_level: "checkpoint_reported",
+        campaign: Some("_us_update.json"),
+        is_kr: false,
+        expected_market: "us",
+        expects_regular_venue: true,
+        task_cap: US_DAILY_TASK_CAP,
+        tracks_minute_backlog: true,
+    },
+    OwnerSpec {
+        owner: "us_period_incremental",
+        authority: "us_update_checkpoint",
+        scope: "frozen_run_with_retained_isolation",
+        unit: "planned_leg",
+        zone: Some("America/New_York"),
+        evidence_level: "checkpoint_reported",
+        campaign: Some("_us_period_update.json"),
+        is_kr: false,
+        expected_market: "us",
+        expects_regular_venue: true,
+        task_cap: ROW_CAP,
+        tracks_minute_backlog: false,
+    },
+];
+fn owner_spec(owner: &str) -> Option<&'static OwnerSpec> {
+    OWNER_SPECS.iter().find(|spec| spec.owner == owner)
+}
+fn campaign_spec(owner: &str) -> Option<&'static OwnerSpec> {
+    owner_spec(owner).filter(|spec| spec.campaign.is_some())
+}
 const EXECUTIONS: &[&str] = &[
     "queued",
     "ls_inflight",
@@ -499,29 +581,13 @@ impl Block {
     }
 }
 fn base(owner: &str) -> Value {
-    let (authority, scope, unit, zone) = match owner {
-        "ectl" => (
-            "ectl_request_ledger",
-            "retained_request_history",
-            "request",
-            Value::Null,
-        ),
-        "kr_incremental" => (
-            "kr_update_checkpoint",
-            "frozen_campaign",
-            "planned_task",
-            json!("Asia/Seoul"),
-        ),
-        _ => (
-            "us_update_checkpoint",
-            "frozen_run_with_retained_isolation",
-            "planned_leg",
-            json!("America/New_York"),
-        ),
-    };
+    // Unknown owners keep the historical US fallback.
+    let spec = owner_spec(owner).unwrap_or(&OWNER_SPECS[2]);
+    let (authority, scope, unit) = (spec.authority, spec.scope, spec.unit);
+    let zone = spec.zone.map_or(Value::Null, |z| json!(z));
     json!({"authority":authority,"scope":scope,"unit":unit,"snapshot_id":null,"observed_at":null,
         "source_updated_at":null,"availability":"available","reason":null,"target":null,"market_timezone":zone,
-        "target_freshness":"not_evaluated","evidence_level":if owner=="ectl" {"request_state_reported"} else {"checkpoint_reported"},
+        "target_freshness":"not_evaluated","evidence_level":spec.evidence_level,
         "current_store_verification":"not_performed","coverage_complete":false,"coverage_state":"unavailable",
         "total":null,"processed_count":null,"processing_rate_percent":null,"coverage_rate_percent":null,
         "reported_coverage_complete":null,"blocker_count":null})
@@ -698,7 +764,7 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
     }
     let mut security_key: Option<String> = None;
     if let Some(key) = key {
-        if owner == "kr_incremental" {
+        if owner_spec(owner).is_some_and(|spec| spec.is_kr) {
             let expected = format!(
                 "{}:equity:kr:{}:{}:{}:{}",
                 state.campaign_id, state.venue, state.symbol, state.timeframe, state.bucket_id
@@ -729,10 +795,11 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
             }
         }
     }
-    if (owner == "kr_incremental" && (state.asset != "equity" || state.market != "kr"))
-        || (matches!(owner, "us_incremental" | "us_period_incremental")
-            && (state.asset != "equity" || state.market != "us" || state.venue != "regular"))
-    {
+    if campaign_spec(owner).is_some_and(|spec| {
+        state.asset != "equity"
+            || state.market != spec.expected_market
+            || (spec.expects_regular_venue && state.venue != "regular")
+    }) {
         return Err(Failure("invalid", "invalid_source"));
     }
     if !matches!(state.source.as_str(), "" | "ls" | "kis")
@@ -968,14 +1035,12 @@ fn signature(path: &Path) -> Result<(u64, u64, u64, std::time::SystemTime)> {
     ))
 }
 fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Result<Arc<Block>> {
-    let kr = owner == "kr_incremental";
-    let path = Path::new(root).join("candle-store").join(if kr {
-        "_update.json"
-    } else if owner == "us_period_incremental" {
-        "_us_period_update.json"
-    } else {
-        "_us_update.json"
-    });
+    // Unknown owners keep the historical `_us_update.json` fallback.
+    let spec = campaign_spec(owner).unwrap_or(&OWNER_SPECS[2]);
+    let kr = spec.is_kr;
+    let path = Path::new(root)
+        .join("candle-store")
+        .join(spec.campaign.expect("campaign owner has a checkpoint file"));
     let (raw, generation) = checkpoint::read(&path, CHECKPOINT_CAP)?;
     required(
         &raw,
@@ -1032,7 +1097,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     let done = count(&raw, "done")?;
     let processed = count(&raw, if kr { "settled_count" } else { "next_leg" })?;
     let unresolved = count(&raw, "unresolved_count")?;
-    let task_cap = if owner == "us_incremental" { US_DAILY_TASK_CAP } else { ROW_CAP };
+    let task_cap = spec.task_cap;
     if total > task_cap as u64 {
         return Err(Failure("too_large", "too_large"));
     }
@@ -1115,7 +1180,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
             if hash(&bytes) != reference {
                 return Err(Failure("invalid", "manifest_hash_mismatch"));
             }
-            let (task_count, minutes) = manifest_count(&bytes, kr, owner == "us_incremental")?;
+            let (task_count, minutes) = manifest_count(&bytes, kr, spec.tracks_minute_backlog)?;
             if task_count as u64 != total {
                 return Err(invalid());
             }
@@ -1324,7 +1389,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         Value::Null
     };
     let mut block = Block::new(summary, rows, format!("{owner}-{generation}"))?;
-    if owner == "us_incremental" {
+    if spec.tracks_minute_backlog {
         if let Some(manifest) = manifests.iter().find(|m| m.hash == reference) {
             Arc::get_mut(&mut block).expect("new snapshot").minute_work =
                 Some(MinuteWork::project(&raw, &manifest.minutes));
@@ -1347,6 +1412,34 @@ struct CacheState {
 /// 테스트 전용 워커 게이트. 실시간 sleep(지연 ms) 대신 워커가 시작했음을 신호로
 /// 알리고, 테스트가 열어 줄 때까지 워커를 세워 둔다 — 호출자 마감과 워커 완료의
 /// 순서가 스레드 기동 지연·부하와 무관해진다.
+#[cfg(test)]
+mod owner_spec_tests {
+    use super::*;
+    #[test]
+    fn owner_table_matches_registered_owners_and_invariants() {
+        let table: Vec<&str> = OWNER_SPECS.iter().map(|s| s.owner).collect();
+        assert_eq!(table, OWNERS.to_vec());
+        let kr = owner_spec("kr_incremental").unwrap();
+        assert!(kr.is_kr && kr.expected_market == "kr" && !kr.expects_regular_venue);
+        assert_eq!(kr.zone, Some("Asia/Seoul"));
+        assert_eq!((kr.authority, kr.scope, kr.unit), ("kr_update_checkpoint", "frozen_campaign", "planned_task"));
+        assert_eq!((kr.campaign, kr.task_cap, kr.tracks_minute_backlog), (Some("_update.json"), ROW_CAP, false));
+        let us = owner_spec("us_incremental").unwrap();
+        assert_eq!((us.campaign, us.task_cap, us.tracks_minute_backlog), (Some("_us_update.json"), US_DAILY_TASK_CAP, true));
+        let period = owner_spec("us_period_incremental").unwrap();
+        assert_eq!((period.campaign, period.task_cap, period.tracks_minute_backlog), (Some("_us_period_update.json"), ROW_CAP, false));
+        for spec in [us, period] {
+            assert!(!spec.is_kr && spec.expected_market == "us" && spec.expects_regular_venue);
+            assert_eq!(spec.zone, Some("America/New_York"));
+            assert_eq!((spec.authority, spec.scope, spec.unit), ("us_update_checkpoint", "frozen_run_with_retained_isolation", "planned_leg"));
+        }
+        let ectl = owner_spec("ectl").unwrap();
+        assert!(ectl.campaign.is_none() && ectl.zone.is_none());
+        assert_eq!(ectl.evidence_level, "request_state_reported");
+        assert_eq!(OWNER_SPECS.iter().filter(|s| s.tracks_minute_backlog).count(), 1);
+        assert!(campaign_spec("ectl").is_none() && owner_spec("nope").is_none());
+    }
+}
 #[cfg(test)]
 #[derive(Default)]
 struct WorkerGate {
@@ -1588,13 +1681,14 @@ pub async fn summary_handler(
             item["reason"]=json!("collection_targets_filtered"); item["excluded_count"]=json!(excluded);
         }
     }
-    let minute_block = cache.state.lock().unwrap().current.get("us_incremental")
+    let minute_owner = OWNER_SPECS.iter().find(|s| s.tracks_minute_backlog).expect("minute owner").owner;
+    let minute_block = cache.state.lock().unwrap().current.get(minute_owner)
         .and_then(|current| current.block.clone());
     if let Some(work) = minute_block.as_ref().and_then(|block| block.minute_work.as_ref()) {
         let keys = crate::us_candle_store::minute_health(&engine).await;
         let overhead = minute_config("US_MINUTE_OVERHEAD_FACTOR", 1.15, 1.0, f64::MAX);
         let threshold = minute_config("US_MINUTE_EVICTION_RISK_THRESHOLD", 0.75, f64::EPSILON, 1.0);
-        summary["ingestion_observability"]["us_incremental"]["minute_backlog"] =
+        summary["ingestion_observability"][minute_owner]["minute_backlog"] =
             work.summary(Utc::now(), keys, overhead, threshold);
     }
     Ok(Json(summary))
@@ -1635,12 +1729,7 @@ impl PageQuery {
         let owner = if coordinates {
             pairs
                 .remove("owner")
-                .filter(|v| {
-                    matches!(
-                        v.as_str(),
-                        "kr_incremental" | "us_incremental" | "us_period_incremental"
-                    )
-                })
+                .filter(|v| campaign_spec(v).is_some())
                 .ok_or(Failure("invalid", "invalid_query"))?
         } else {
             "ectl".into()

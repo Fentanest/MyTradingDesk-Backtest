@@ -85,7 +85,10 @@ impl Record {
         st.failed_legs.retain(|id| id != &self.id);
         // Successful ordinary coordinates live only in the compact settled map.
         // Keep previously isolated coordinates for their recovery diagnostics.
-        if self.item.state.coverage_state.is_complete() && !self.item.state.was_isolated {
+        if !should_retain_isolated(
+            self.item.state.coverage_state.is_complete(),
+            self.item.state.was_isolated,
+        ) {
             st.isolated.remove(&self.id);
         } else {
             st.isolated.insert(self.id, self.item);
@@ -110,6 +113,11 @@ impl Record {
         }
         sync_isolated_summary(st);
     }
+}
+/// A coordinate leaves the isolated map only when complete AND never isolated;
+/// previously isolated coordinates stay for recovery diagnostics (B#31).
+fn should_retain_isolated(is_complete: bool, was_isolated: bool) -> bool {
+    !is_complete || was_isolated
 }
 /// `unresolved_count` and `failed_cold` are derived from `isolated`; every
 /// writer that changes `isolated` must refresh them before persisting.
@@ -698,4 +706,16 @@ pub(super) fn retire_coordinate_journals(root: &str, st: &UsUpdateState, symbol:
         if record.item.leg.symbol.symbol==symbol && period.is_none_or(|p|record.item.leg.period==p) { std::fs::remove_file(&p)?; crate::backfill_util::sync_parent(&p)?; }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod retain_isolated_tests {
+    use super::should_retain_isolated;
+    #[test]
+    fn only_complete_never_isolated_is_dropped() {
+        assert!(!should_retain_isolated(true, false));
+        assert!(should_retain_isolated(true, true));
+        assert!(should_retain_isolated(false, false));
+        assert!(should_retain_isolated(false, true));
+    }
 }
