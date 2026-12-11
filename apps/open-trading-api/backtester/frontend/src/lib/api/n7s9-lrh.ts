@@ -29,9 +29,10 @@ export type ExpectedCoordinateRow = Obj & {
 };
 export type ExpectedCoordinatePage = {
   schema_version: 1; population: "frozen_expected_coordinates"; owner: "kr_incremental" | "us_incremental" | "us_period_incremental";
-  snapshot_campaign_id: string; manifest_sha256: string; snapshot_id: string;
+  snapshot_campaign_id: string; manifest_sha256: string | null; snapshot_id: string;
   snapshot_semantics: "materialized_coordinate_read_set"; snapshot_started_at: string; observed_at: string;
-  target: { target_date: string; market_timezone: string }; authority: "frozen_manifest_with_coordinate_evidence";
+  target: { target_date: string; market_timezone: string }; authority: "frozen_manifest_with_coordinate_evidence" | "campaign_scope_blocked";
+  coverage_state?: "blocked"; reason?: string | null; stopped_reason?: string | null; blocker_count?: number; scope_blocks?: Array<{ scope: string; reason: string }>;
   evidence_level: "mixed_coordinate_evidence"; projection_age_ms: number; projection_stale: boolean;
   total: number; returned_count: number; next_cursor: string | null;
   counts: { certified: number; incomplete: number; unavailable: number; conflict: number };
@@ -61,7 +62,13 @@ function expectedSourceMix(value: unknown): boolean {
 }
 
 export function decodeExpectedCoordinatePage(raw: unknown, owner: ExpectedCoordinatePage["owner"]): ExpectedCoordinatePage {
-  if (!object(raw) || !has(raw, expectedPageRequired) || raw.schema_version !== 1 || raw.population !== "frozen_expected_coordinates" || raw.owner !== owner || !nonempty(raw.snapshot_campaign_id) || raw.snapshot_semantics !== "materialized_coordinate_read_set" || raw.authority !== "frozen_manifest_with_coordinate_evidence" || raw.evidence_level !== "mixed_coordinate_evidence" || !hash(raw.manifest_sha256) || !nonempty(raw.snapshot_id) || !utcOrNull(raw.snapshot_started_at) || !utcOrNull(raw.observed_at) || !count(raw.projection_age_ms) || typeof raw.projection_stale !== "boolean" || !count(raw.total) || !count(raw.returned_count) || raw.returned_count > raw.total || !nullableText(raw.next_cursor) || !object(raw.target) || !nonempty(raw.target.target_date) || !nonempty(raw.target.market_timezone) || !object(raw.counts) || !allCounts(raw.counts, ["certified", "incomplete", "unavailable", "conflict"]) || Object.values(raw.counts).reduce<number>((sum, value) => sum + Number(value), 0) !== raw.total || !Array.isArray(raw.rows) || raw.rows.length !== raw.returned_count || raw.rows.length > 200) throw new Error("protocol_error");
+  if (!object(raw) || !has(raw, expectedPageRequired) || raw.schema_version !== 1 || raw.population !== "frozen_expected_coordinates" || raw.owner !== owner || !nonempty(raw.snapshot_campaign_id) || raw.snapshot_semantics !== "materialized_coordinate_read_set" || raw.evidence_level !== "mixed_coordinate_evidence" || !nonempty(raw.snapshot_id) || !utcOrNull(raw.snapshot_started_at) || !utcOrNull(raw.observed_at) || !count(raw.projection_age_ms) || typeof raw.projection_stale !== "boolean" || !count(raw.total) || !count(raw.returned_count) || raw.returned_count > raw.total || !nullableText(raw.next_cursor) || !object(raw.target) || !nonempty(raw.target.target_date) || !nonempty(raw.target.market_timezone) || !object(raw.counts) || !allCounts(raw.counts, ["certified", "incomplete", "unavailable", "conflict"]) || Object.values(raw.counts).reduce<number>((sum, value) => sum + Number(value), 0) !== raw.total || !Array.isArray(raw.rows) || raw.rows.length !== raw.returned_count || raw.rows.length > 200) throw new Error("protocol_error");
+  const blockedFields = ["coverage_state", "reason", "stopped_reason", "blocker_count", "scope_blocks"];
+  if (raw.authority === "frozen_manifest_with_coordinate_evidence") {
+    if (!hash(raw.manifest_sha256) || blockedFields.some(key => key in raw)) throw new Error("protocol_error");
+  } else if (raw.authority === "campaign_scope_blocked") {
+    if (raw.manifest_sha256 !== null || raw.coverage_state !== "blocked" || raw.reason !== "campaign_scope_blocked" || !nullableText(raw.stopped_reason) || raw.total !== 0 || raw.returned_count !== 0 || raw.next_cursor !== null || raw.rows.length !== 0 || !count(raw.blocker_count) || raw.blocker_count < 1 || !Array.isArray(raw.scope_blocks) || !raw.scope_blocks.every(item => object(item) && nonempty(item.scope) && nonempty(item.reason))) throw new Error("protocol_error");
+  } else throw new Error("protocol_error");
   for (const row of raw.rows) {
     if (!object(row) || !has(row, expectedRowRequired) || !hash(row.row_id, "row1:") || !hash(row.coordinate_id, "coord1:") || row.owner !== owner || !nonempty(row.snapshot_campaign_id) || row.snapshot_campaign_id !== raw.snapshot_campaign_id || !object(row.identity) || !allNonempty(row.identity, ["asset", "market", "venue", "symbol", "timeframe", "bucket_id", "bucket_kind", "market_timezone"]) || !oneOf(row.identity.bucket_kind, ["trading_date_scope", "calendar_period"]) || !(row.identity.listing_exchange === null || nonempty(row.identity.listing_exchange)) || !(row.expected === null || typeof row.expected === "boolean") || !nullableText(row.expected_reason) || !object(row.reported) || !object(row.ledger) || !expectedLedger(row.ledger) || !object(row.evidence) || !has(row.evidence, evidenceRequired) || !object(row.request_binding) || !object(row.retry)) throw new Error("protocol_error");
     const evidence = row.evidence;

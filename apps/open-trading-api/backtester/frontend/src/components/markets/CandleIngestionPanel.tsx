@@ -325,6 +325,7 @@ export function CandleIngestionPanel() {
             <button className="ds-btn" disabled={expectedLoading} onClick={() => void loadExpected()}>최신 상태 새로고침</button>
           </div>
           {expectedNotice && <p role="status" style={secondary}>{expectedNotice}</p>}
+          {expected?.authority === "campaign_scope_blocked" ? <p role="status" style={secondary}>수집이 막혀 있어 조회 대상이 아직 없습니다: {coordinateStateLabel(expected.reason ?? "campaign_scope_blocked")} · {expected.blocker_count ?? 0}건</p> : null}
           {expectedError ? <p role="alert" className="ds-negative" style={secondary}>{expectedError}</p> : null}
           <div role="status" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: 12 }}>
             {tile("조회 대상", expected?.total)}{tile("자료 확인 완료", expected?.counts.certified)}{tile("미완료", expected?.counts.incomplete)}{tile("자료 확인 필요", expected?.counts.unavailable)}{tile("충돌", expected?.counts.conflict, expected?.counts.conflict ? "var(--ds-down)" : undefined)}

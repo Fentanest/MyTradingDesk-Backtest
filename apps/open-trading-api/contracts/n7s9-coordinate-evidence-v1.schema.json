@@ -5,15 +5,21 @@
   "type": "object",
   "required": ["schema_version", "population", "owner", "snapshot_campaign_id", "manifest_sha256", "snapshot_id", "snapshot_semantics", "snapshot_started_at", "observed_at", "target", "authority", "evidence_level", "projection_age_ms", "projection_stale", "total", "returned_count", "next_cursor", "counts", "rows"],
   "properties": {
-    "schema_version": {"const": 1}, "population": {"const": "frozen_expected_coordinates"}, "owner": {"enum": ["kr_incremental", "us_incremental"]},
-    "snapshot_campaign_id": {"type": "string", "minLength": 1}, "manifest_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "snapshot_id": {"type": "string", "minLength": 1},
+    "schema_version": {"const": 1}, "population": {"const": "frozen_expected_coordinates"}, "owner": {"enum": ["kr_incremental", "us_incremental", "us_period_incremental"]},
+    "snapshot_campaign_id": {"type": "string", "minLength": 1}, "manifest_sha256": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"}, "snapshot_id": {"type": "string", "minLength": 1},
     "snapshot_semantics": {"const": "materialized_coordinate_read_set"}, "snapshot_started_at": {"type": "string", "format": "date-time"}, "observed_at": {"type": "string", "format": "date-time"},
     "target": {"type": "object", "required": ["target_date", "market_timezone"], "properties": {"target_date": {"type": "string"}, "market_timezone": {"type": "string"}}},
-    "authority": {"const": "frozen_manifest_with_coordinate_evidence"}, "evidence_level": {"const": "mixed_coordinate_evidence"}, "projection_age_ms": {"type": "integer", "minimum": 0}, "projection_stale": {"type": "boolean"},
+    "authority": {"enum": ["frozen_manifest_with_coordinate_evidence", "campaign_scope_blocked"]},
+    "coverage_state": {"const": "blocked"}, "reason": {"type": ["string", "null"]}, "stopped_reason": {"type": ["string", "null"]}, "blocker_count": {"type": "integer", "minimum": 1},
+    "scope_blocks": {"type": "array", "items": {"type": "object", "required": ["scope", "reason"], "properties": {"scope": {"type": "string", "minLength": 1, "maxLength": 128}, "reason": {"type": "string", "minLength": 1}}}}, "evidence_level": {"const": "mixed_coordinate_evidence"}, "projection_age_ms": {"type": "integer", "minimum": 0}, "projection_stale": {"type": "boolean"},
     "total": {"type": "integer", "minimum": 0}, "returned_count": {"type": "integer", "minimum": 0}, "next_cursor": {"type": ["string", "null"], "maxLength": 4096},
     "counts": {"type": "object", "required": ["certified", "incomplete", "unavailable", "conflict"], "properties": {"certified": {"type": "integer", "minimum": 0}, "incomplete": {"type": "integer", "minimum": 0}, "unavailable": {"type": "integer", "minimum": 0}, "conflict": {"type": "integer", "minimum": 0}}},
     "rows": {"type": "array", "maxItems": 200, "items": {"$ref": "#/$defs/row"}}
   },
+  "oneOf": [
+    {"properties": {"authority": {"const": "frozen_manifest_with_coordinate_evidence"}, "manifest_sha256": {"type": "string"}}, "not": {"anyOf": [{"required": ["coverage_state"]}, {"required": ["reason"]}, {"required": ["stopped_reason"]}, {"required": ["blocker_count"]}, {"required": ["scope_blocks"]}]}},
+    {"properties": {"authority": {"const": "campaign_scope_blocked"}, "manifest_sha256": {"type": "null"}, "total": {"const": 0}, "returned_count": {"const": 0}, "next_cursor": {"type": "null"}, "rows": {"maxItems": 0}, "reason": {"const": "campaign_scope_blocked"}}, "required": ["coverage_state", "reason", "stopped_reason", "blocker_count", "scope_blocks"]}
+  ],
   "$defs": {
     "row": {
       "type": "object", "required": ["row_id", "coordinate_id", "owner", "snapshot_campaign_id", "identity", "expected", "expected_reason", "reported", "ledger", "evidence", "request_binding", "retry"],

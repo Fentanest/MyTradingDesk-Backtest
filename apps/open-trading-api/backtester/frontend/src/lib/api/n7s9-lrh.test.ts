@@ -70,6 +70,44 @@ test("N7S9 L rejects every certified-field omission and invalid ledger enum", ()
   }
 });
 
+function blockedCoordinateFixture() {
+  const base = expectedCoordinateFixture();
+  return {
+    ...base, manifest_sha256: null as string | null, authority: "campaign_scope_blocked",
+    coverage_state: "blocked", reason: "campaign_scope_blocked", stopped_reason: "scope_blocked", blocker_count: 1,
+    scope_blocks: [{ scope: "universe:listing_validity", reason: "listing_validity_unavailable" }],
+    total: 0, returned_count: 0, next_cursor: null as string | null, rows: [] as unknown[],
+    counts: { certified: 0, incomplete: 0, unavailable: 0, conflict: 0 },
+  };
+}
+
+test("BT28 campaign_scope_blocked page decodes and mixed/missing variants are protocol errors", () => {
+  const page = decodeExpectedCoordinatePage(blockedCoordinateFixture(), "kr_incremental");
+  assert.equal(page.authority, "campaign_scope_blocked");
+  assert.equal(page.manifest_sha256, null);
+  const mutations: Array<[string, (value: Record<string, unknown>) => void]> = [
+    ["blocked with hash", value => { value.manifest_sha256 = hash; }],
+    ["blocked with rows", value => { value.rows = [expectedCoordinateFixture().rows[0]]; }],
+    ["blocker_count 0", value => { value.blocker_count = 0; }],
+    ["no blocker_count", value => { delete value.blocker_count; }],
+    ["wrong coverage_state", value => { value.coverage_state = "complete"; }],
+    ["wrong reason", value => { value.reason = "other"; }],
+    ["scope_blocks missing", value => { delete value.scope_blocks; }],
+    ["scope item empty", value => { value.scope_blocks = [{ scope: "", reason: "x" }]; }],
+    ["next_cursor", value => { value.next_cursor = "c"; }],
+    ["unknown authority", value => { value.authority = "other"; }],
+  ];
+  for (const [name, mutate] of mutations) {
+    const candidate = structuredClone(blockedCoordinateFixture()) as unknown as Record<string, unknown>;
+    mutate(candidate);
+    assert.throws(() => decodeExpectedCoordinatePage(candidate, "kr_incremental"), /protocol_error/, name);
+  }
+  const frozenNull = { ...expectedCoordinateFixture(), manifest_sha256: null };
+  assert.throws(() => decodeExpectedCoordinatePage(frozenNull, "kr_incremental"), /protocol_error/);
+  const frozenMixed = { ...expectedCoordinateFixture(), coverage_state: "blocked" };
+  assert.throws(() => decodeExpectedCoordinatePage(frozenMixed, "kr_incremental"), /protocol_error/);
+});
+
 test("N7S9 UI invalidates stale/read-failed snapshots and backs off failed polling", () => {
   const page = decodeExpectedCoordinatePage(expectedCoordinateFixture(), "kr_incremental");
   const observed = Date.parse(page.observed_at);

@@ -322,7 +322,148 @@ fn reported_map(owner: &str, checkpoint: &Value) -> Result<BTreeMap<String, Valu
     Ok(result)
 }
 
-fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String, String)> {
+/// Normal "campaign blocked before a manifest could be frozen" state. It is a
+/// valid checkpoint (not corruption) and carries no coordinate membership.
+#[derive(Clone, Debug)]
+struct BlockedState {
+    stopped_reason: &'static str,
+    scopes: Vec<Value>,
+}
+
+struct Loaded {
+    members: Vec<Member>,
+    campaign: String,
+    target: String,
+    manifest: String,
+    blocked: Option<BlockedState>,
+}
+
+fn inconsistent() -> Failure {
+    Failure("invalid", "inconsistent_checkpoint")
+}
+
+fn checkpoint_count(checkpoint: &Value, key: &str) -> Result<u64> {
+    required(checkpoint, key)?
+        .as_u64()
+        .ok_or(Failure("invalid", "malformed_checkpoint"))
+}
+
+fn checkpoint_bool(checkpoint: &Value, key: &str) -> Result<bool> {
+    required(checkpoint, key)?
+        .as_bool()
+        .ok_or(Failure("invalid", "malformed_checkpoint"))
+}
+
+fn safe_code(raw: &str, max: usize) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let sensitive = ["://", "bearer ", "appsecret", "authorization="]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    (!raw.is_empty()
+        && raw.len() <= max
+        && !sensitive
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.' | b'-' | b'(' | b')')))
+    .then(|| raw.to_string())
+}
+
+/// Accepts a checkpoint with no frozen manifest only when every invariant of
+/// the real scope-blocked state holds; anything else stays a 503.
+fn classify_scope_blocked_without_manifest(owner: &str, checkpoint: &Value) -> Result<BlockedState> {
+    let updated = required(checkpoint, "updated_at")?
+        .as_str()
+        .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok());
+    if updated.is_none() {
+        return Err(Failure("invalid", "malformed_checkpoint"));
+    }
+    if checkpoint_bool(checkpoint, "execution_settled")?
+        || checkpoint_bool(checkpoint, "coverage_complete")?
+    {
+        return Err(inconsistent());
+    }
+    if owner == "kr_incremental" {
+        if checkpoint_count(checkpoint, "total")? != 0
+            || checkpoint_count(checkpoint, "done")? != 0
+            || checkpoint_count(checkpoint, "settled_count")? != 0
+        {
+            return Err(inconsistent());
+        }
+        let blocks = required(checkpoint, "scope_blocks")?
+            .as_object()
+            .ok_or(Failure("invalid", "malformed_checkpoint"))?;
+        if blocks.is_empty() {
+            return Err(Failure("invalid", "malformed_checkpoint"));
+        }
+        if checkpoint_count(checkpoint, "unresolved_count")? != blocks.len() as u64 {
+            return Err(inconsistent());
+        }
+        if !required(checkpoint, "coordinates")?
+            .as_object()
+            .is_some_and(|coordinates| coordinates.is_empty())
+        {
+            return Err(inconsistent());
+        }
+        if checkpoint.get("stopped_reason").and_then(Value::as_str) != Some("scope_blocked") {
+            return Err(inconsistent());
+        }
+        let mut scopes = blocks
+            .iter()
+            .map(|(key, value)| {
+                let scope = safe_code(key, 128).unwrap_or_else(|| "scope_blocked".into());
+                let reason = value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(|reason| reason.split_once(':').map_or(reason, |(code, _)| code))
+                    .and_then(|code| safe_code(code, 64))
+                    .unwrap_or_else(|| "scope_blocked".into());
+                (scope, reason)
+            })
+            .collect::<Vec<_>>();
+        scopes.sort();
+        return Ok(BlockedState {
+            stopped_reason: "scope_blocked",
+            scopes: scopes
+                .into_iter()
+                .map(|(scope, reason)| json!({"scope": scope, "reason": reason}))
+                .collect(),
+        });
+    }
+    if checkpoint_count(checkpoint, "legs_total")? != 0
+        || checkpoint_count(checkpoint, "done")? != 0
+        || checkpoint_count(checkpoint, "next_leg")? != 0
+    {
+        return Err(inconsistent());
+    }
+    let plan: crate::candle_due::BoundaryPlan =
+        serde_json::from_value(required(checkpoint, "boundary_plan")?.clone())
+            .map_err(|_| Failure("invalid", "malformed_checkpoint"))?;
+    let mut scopes = plan
+        .decisions
+        .iter()
+        .filter(|(_, decision)| {
+            matches!(decision, crate::candle_due::Decision::BoundaryWaitCalendar { .. })
+        })
+        .map(|(timeframe, _)| {
+            safe_code(timeframe, 32)
+                .map(|tf| json!({"scope": format!("boundary:{tf}"), "reason": "boundary_wait_calendar"}))
+                .ok_or(inconsistent())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if scopes.is_empty() {
+        return Err(inconsistent());
+    }
+    scopes.sort_by_key(|scope| scope["scope"].as_str().unwrap_or_default().to_string());
+    if !required(checkpoint, "isolated")?.is_object() || !required(checkpoint, "inflight")?.is_null() {
+        return Err(inconsistent());
+    }
+    Ok(BlockedState {
+        stopped_reason: "boundary_wait_calendar",
+        scopes,
+    })
+}
+
+fn load_members(root: &str, owner: &str) -> Result<Loaded> {
     let kr = owner == "kr_incremental";
     let checkpoint_path = Path::new(root).join("candle-store").join(if kr {
         "_update.json"
@@ -335,6 +476,18 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
         .map_err(|error| Failure(error.0, error.1))?;
     let campaign = required_string(&checkpoint, "campaign_id")?.to_string();
     let target = normalize_date(required_string(&checkpoint, "target_date")?)?;
+    if required(&checkpoint, "frozen_work_ref")?.as_str() == Some("")
+        && required(&checkpoint, "denominator")?.is_null()
+    {
+        let blocked = classify_scope_blocked_without_manifest(owner, &checkpoint)?;
+        return Ok(Loaded {
+            members: Vec::new(),
+            campaign,
+            target,
+            manifest: String::new(),
+            blocked: Some(blocked),
+        });
+    }
     let reference = required_string(&checkpoint, "frozen_work_ref")?.to_ascii_lowercase();
     if reference.len() != 64 || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Failure("invalid", "invalid_source"));
@@ -548,7 +701,13 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
             return Err(Failure("invalid", "invalid_source"));
         }
     }
-    Ok((members, campaign, target, reference))
+    Ok(Loaded {
+        members,
+        campaign,
+        target,
+        manifest: reference,
+        blocked: None,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1203,6 +1362,7 @@ struct Block {
     created: Instant,
     acquired: Mutex<Option<Instant>>,
     rows: Box<[MaterializedRow]>,
+    blocked: Option<BlockedState>,
     _charge: crate::ingestion_observability::Charge,
 }
 
@@ -1257,7 +1417,7 @@ fn build_block(
     snapshot_sequence: u64,
 ) -> Result<Arc<Block>> {
     let started_at = now();
-    let (members, campaign, target, manifest) = load_members(root, &query.owner)?;
+    let Loaded { members, campaign, target, manifest, blocked } = load_members(root, &query.owner)?;
     let mut members = members
         .into_iter()
         .filter(|member| member.identity_filter(&query.filters))
@@ -1267,7 +1427,7 @@ fn build_block(
         .map(|member| member.store_ref.as_str())
         .collect::<BTreeSet<_>>()
         .len();
-    let deep = members.len() <= DEEP_BUCKET_CAP && series <= DEEP_SERIES_CAP;
+    let deep = blocked.is_none() && members.len() <= DEEP_BUCKET_CAP && series <= DEEP_SERIES_CAP;
     let view = if deep {
         owner.try_read_view().ok()
     } else {
@@ -1343,6 +1503,7 @@ fn build_block(
         &campaign,
         &manifest,
         &rows,
+        blocked.as_ref(),
     );
     Ok(Arc::new(Block {
         id,
@@ -1356,6 +1517,7 @@ fn build_block(
         created: Instant::now(),
         acquired: Mutex::new(None),
         rows: rows.into_boxed_slice(),
+        blocked,
         _charge: charge,
     }))
 }
@@ -1367,6 +1529,7 @@ fn snapshot_id(
     campaign: &str,
     manifest: &str,
     rows: &[MaterializedRow],
+    blocked: Option<&BlockedState>,
 ) -> String {
     let digest = typed_hash(&(
         "n7-expected-snapshot.v1",
@@ -1376,6 +1539,7 @@ fn snapshot_id(
         campaign,
         manifest,
         rows.iter().map(|row| row.json.as_ref()).collect::<Vec<_>>(),
+        blocked.map(|state| (state.stopped_reason, &state.scopes)),
     ));
     format!("expected1:{digest}")
 }
@@ -1532,6 +1696,23 @@ impl ExpectedCoordinateCache {
         {
             return Err(Failure("invalid", "invalid_query"));
         }
+        if let Some(blocked) = &block.blocked {
+            let age = block.created.elapsed().as_millis() as u64;
+            return Ok(json!({
+                "schema_version":1,"population":"frozen_expected_coordinates","owner":block.owner,
+                "snapshot_campaign_id":block.campaign,"manifest_sha256":Value::Null,
+                "snapshot_id":block.id,"snapshot_semantics":"materialized_coordinate_read_set",
+                "snapshot_started_at":block.started_at,"observed_at":block.observed_at,
+                "target":{"target_date":block.target,"market_timezone":if block.owner=="kr_incremental"{"Asia/Seoul"}else{"America/New_York"}},
+                "authority":"campaign_scope_blocked","evidence_level":"mixed_coordinate_evidence",
+                "coverage_state":"blocked","reason":"campaign_scope_blocked",
+                "stopped_reason":blocked.stopped_reason,"blocker_count":blocked.scopes.len(),
+                "scope_blocks":blocked.scopes,
+                "projection_age_ms":age,"projection_stale":age>15_000,"total":0,
+                "returned_count":0,"next_cursor":Value::Null,
+                "counts":{"certified":0,"incomplete":0,"unavailable":0,"conflict":0},"rows":[]
+            }));
+        }
         let mut visibility = crate::candle_trash::ObservationFilter::new(root);
         let mut visible_rows=Vec::new();
         for row in block.rows.iter() {
@@ -1679,7 +1860,7 @@ pub(crate) fn resolve_current_retry(
     coordinate: &str,
     revision: &str,
 ) -> Result<RetryDescriptor> {
-    let (members, current_campaign, _, _) = load_members(root, owner)?;
+    let Loaded { members, campaign: current_campaign, .. } = load_members(root, owner)?;
     if current_campaign != campaign {
         return Err(Failure("invalid", "coordinate_changed"));
     }
@@ -1705,7 +1886,7 @@ pub(crate) fn resolve_recovered_native_retry(
     campaign: &str,
     native_key: &str,
 ) -> Result<RetryDescriptor> {
-    let (members, current_campaign, _, _) = load_members(root, owner)?;
+    let Loaded { members, campaign: current_campaign, .. } = load_members(root, owner)?;
     if current_campaign != campaign {
         return Err(Failure("invalid", "coordinate_changed"));
     }
@@ -1721,7 +1902,7 @@ pub(crate) fn test_current_retry_descriptors(
     root: &str,
     owner: &str,
 ) -> Result<Vec<RetryDescriptor>> {
-    let (members, _, _, _) = load_members(root, owner)?;
+    let Loaded { members, .. } = load_members(root, owner)?;
     Ok(members
         .iter()
         .filter_map(|member| reported_fields(member).1)
@@ -2466,6 +2647,7 @@ mod tests {
                 retry: None,
             }]
             .into_boxed_slice(),
+            blocked: None,
             _charge: crate::ingestion_observability::reserve_shared_snapshot(512).unwrap(),
         });
         engine
@@ -2519,6 +2701,115 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    fn bt28_scope_blocked_checkpoint() -> Value {
+        let mut v = serde_json::to_value(crate::candle_store::UpdateProgress::default()).unwrap();
+        v["campaign_id"] = json!("kr-equity-2026-12-11-1796987400001");
+        v["target_date"] = json!("2026-12-11");
+        v["updated_at"] = json!("2026-12-11T11:10:00.001481158+00:00");
+        v["unresolved_count"] = json!(1);
+        v["stopped_because"] = json!("scope_blocked");
+        v["scope_blocks"] = json!({"universe:listing_validity":{"scope":"universe:listing_validity",
+            "reason":"listing_validity_unavailable:GenerationBusy: parser occupied /secret/path appsecret=X"}});
+        v["denominator"] = Value::Null;
+        v["frozen_work_ref"] = json!("");
+        v["coordinates"] = json!({});
+        v
+    }
+
+    fn bt28_write(root: &Path, value: &Value) {
+        n7s9_2g_write(
+            root.join("candle-store/_update.json"),
+            value.to_string().as_bytes(),
+        );
+    }
+
+    #[test]
+    fn bt28_scope_blocked_kr_is_200_blocked_page_without_writes() {
+        let dir = crate::test_temp::TestTempDir::new("bt28-scope-blocked-200");
+        let root = dir.to_path_buf();
+        bt28_write(&root, &bt28_scope_blocked_checkpoint());
+        let store = crate::series_ledger_store::test_owner(&root);
+        let before = n7s9_2f_tree_bytes(&root);
+        let query = Query::parse(Some("owner=kr_incremental")).unwrap();
+        let root_str = root.to_str().unwrap();
+        let block = build_block(root_str, store, &query, "bt28", 0).unwrap();
+        let cache = ExpectedCoordinateCache::default();
+        let page = cache.page(&query, block.clone(), root_str).unwrap();
+        assert_eq!(page["authority"], "campaign_scope_blocked");
+        assert!(page["manifest_sha256"].is_null());
+        assert_eq!(page["coverage_state"], "blocked");
+        assert_eq!(page["reason"], "campaign_scope_blocked");
+        assert_eq!(page["stopped_reason"], "scope_blocked");
+        assert_eq!(page["blocker_count"], 1);
+        assert_eq!(
+            page["scope_blocks"],
+            json!([{"scope":"universe:listing_validity","reason":"listing_validity_unavailable"}])
+        );
+        assert_eq!(page["total"], 0);
+        assert_eq!(page["returned_count"], 0);
+        assert!(page["next_cursor"].is_null());
+        assert_eq!(page["rows"], json!([]));
+        assert_eq!(
+            page["counts"],
+            json!({"certified":0,"incomplete":0,"unavailable":0,"conflict":0})
+        );
+        assert!(!page.to_string().contains("secret"));
+        assert!(page["snapshot_id"].as_str().unwrap().starts_with("expected1:"));
+        assert_eq!(n7s9_2f_tree_bytes(&root), before, "GET must not write");
+        // No members: retries are refused, never invented.
+        let campaign = "kr-equity-2026-12-11-1796987400001";
+        assert_eq!(
+            resolve_current_retry(root_str, "kr_incremental", campaign, "coord1:x", "rev1:x")
+                .unwrap_err()
+                .1,
+            "coordinate_not_found"
+        );
+        assert_eq!(
+            resolve_recovered_native_retry(root_str, "kr_incremental", campaign, "k")
+                .unwrap_err()
+                .1,
+            "coordinate_not_found"
+        );
+        assert_eq!(
+            resolve_current_retry(root_str, "kr_incremental", "other", "c", "r")
+                .unwrap_err()
+                .1,
+            "coordinate_changed"
+        );
+    }
+
+    #[test]
+    fn bt28_corrupt_scope_blocked_checkpoints_stay_503() {
+        let dir = crate::test_temp::TestTempDir::new("bt28-scope-blocked-corrupt");
+        let root = dir.to_path_buf();
+        let cases: Vec<(&str, Value, &str)> = vec![
+            ("campaign_id", json!(""), "malformed_checkpoint"),
+            ("updated_at", json!(""), "malformed_checkpoint"),
+            ("updated_at", json!("not-a-time"), "malformed_checkpoint"),
+            ("execution_settled", json!(true), "inconsistent_checkpoint"),
+            ("coverage_complete", json!(true), "inconsistent_checkpoint"),
+            ("total", json!(1), "inconsistent_checkpoint"),
+            ("done", json!(1), "inconsistent_checkpoint"),
+            ("settled_count", json!(1), "inconsistent_checkpoint"),
+            ("unresolved_count", json!(2), "inconsistent_checkpoint"),
+            ("coordinates", json!({"k":{}}), "inconsistent_checkpoint"),
+            ("scope_blocks", json!({}), "malformed_checkpoint"),
+            ("stopped_because", json!("collectors_paused"), "inconsistent_checkpoint"),
+            ("denominator", json!({"coordinates_count":1}), "malformed_checkpoint"),
+            ("frozen_work_ref", json!("a".repeat(64)), "malformed_checkpoint"),
+        ];
+        for (key, value, code) in cases {
+            let mut v = bt28_scope_blocked_checkpoint();
+            v[key] = value;
+            bt28_write(&root, &v);
+            let error = load_members(root.to_str().unwrap(), "kr_incremental")
+                .err()
+                .unwrap_or_else(|| panic!("{key} accepted"));
+            assert_eq!(error.1, code, "{key}");
+            assert_eq!(error.response().0, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
     #[test]
     fn n7s9_stage2_snapshot_boot_nonce_changes_per_cache_instance() {
         let first = ExpectedCoordinateCache::default();
@@ -2530,15 +2821,15 @@ mod tests {
             filters: BTreeMap::new(),
             retry: None,
         }];
-        let first_id = snapshot_id(&first.boot_nonce, 0, "kr_incremental", "c", "m", &rows);
+        let first_id = snapshot_id(&first.boot_nonce, 0, "kr_incremental", "c", "m", &rows, None);
         assert_ne!(
             first_id,
-            snapshot_id(&first.boot_nonce, 1, "kr_incremental", "c", "m", &rows),
+            snapshot_id(&first.boot_nonce, 1, "kr_incremental", "c", "m", &rows, None),
             "same rows regenerated in one process need a new immutable snapshot id"
         );
         assert_ne!(
             first_id,
-            snapshot_id(&second.boot_nonce, 0, "kr_incremental", "c", "m", &rows),
+            snapshot_id(&second.boot_nonce, 0, "kr_incremental", "c", "m", &rows, None),
             "restart/boot identity must participate in the snapshot id"
         );
     }
@@ -2558,6 +2849,7 @@ mod tests {
             created: Instant::now() - RETENTION - Duration::from_millis(1),
             acquired: Mutex::new(None),
             rows: Vec::new().into_boxed_slice(),
+            blocked: None,
             _charge: crate::ingestion_observability::reserve_shared_snapshot(256).unwrap(),
         });
         let weak = Arc::downgrade(&block);

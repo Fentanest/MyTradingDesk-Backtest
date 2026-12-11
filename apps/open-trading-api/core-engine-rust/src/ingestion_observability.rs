@@ -1080,6 +1080,13 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     }
     let reference = string(&raw, "frozen_work_ref")?;
     let no_manifest = blocked > 0 && reference.is_empty();
+    if no_manifest
+        && (total != 0
+            || !raw["denominator"].is_null()
+            || (kr && !raw["coordinates"].as_object().is_some_and(|c| c.is_empty())))
+    {
+        return Err(invalid());
+    }
     if !no_manifest {
         if raw["denominator"].is_null() || reference.is_empty() {
             return Err(Failure("legacy", "required_checkpoint_field_missing"));
@@ -2579,6 +2586,65 @@ mod n7s9 {
         save(&root, true, &v);
         assert!(campaign(root.str(), OWNERS[1], &mut manifests).is_err());
     }
+    fn scope_blocked_kr() -> Value {
+        let mut v = serde_json::to_value(crate::candle_store::UpdateProgress::default()).unwrap();
+        v["campaign_id"] = json!("kr-equity-2026-12-11-1796987400001");
+        v["target_date"] = json!("2026-12-11");
+        v["updated_at"] = json!("2026-12-11T11:10:00.001481158+00:00");
+        v["unresolved_count"] = json!(1);
+        v["stopped_because"] = json!("scope_blocked");
+        v["scope_blocks"] = json!({"universe:listing_validity":{"scope":"universe:listing_validity",
+            "reason":"listing_validity_unavailable:GenerationBusy: parser occupied"}});
+        v["denominator"] = Value::Null;
+        v["frozen_work_ref"] = json!("");
+        v["coordinates"] = json!({});
+        v
+    }
+
+    #[test]
+    fn real_kr_scope_blocked_checkpoint_is_a_normal_blocked_state() {
+        let root = Root::new();
+        let mut manifests = VecDeque::new();
+        save(&root, true, &scope_blocked_kr());
+        let s = campaign(root.str(), OWNERS[1], &mut manifests).unwrap().summary(None);
+        assert_eq!(s["availability"], "available");
+        assert_eq!(s["coverage_state"], "blocked");
+        assert_eq!(s["reason"], "campaign_scope_blocked");
+        assert_eq!(s["stopped_reason"], "scope_blocked");
+        assert_eq!(s["blocker_count"], 1);
+        assert!(s["total"].is_null());
+    }
+
+    #[test]
+    fn corrupt_scope_blocked_variants_stay_fail_closed() {
+        let root = Root::new();
+        let mut manifests = VecDeque::new();
+        let cases: [(&str, Value); 5] = [
+            ("campaign_id", json!("")),
+            ("updated_at", json!("")),
+            ("total", json!(1)),
+            ("denominator", json!({"coordinates_count":1})),
+            ("scope_blocks", json!({})),
+        ];
+        for (key, value) in cases {
+            let mut v = scope_blocked_kr();
+            v[key] = value;
+            if key == "scope_blocks" {
+                v["unresolved_count"] = json!(0);
+            }
+            save(&root, true, &v);
+            let error = campaign(root.str(), OWNERS[1], &mut manifests).err();
+            assert!(error.is_some(), "{key} must not be accepted");
+        }
+        let mut v = scope_blocked_kr();
+        v["coordinates"] = json!({"krx:a:D":{}});
+        save(&root, true, &v);
+        assert_eq!(
+            campaign(root.str(), OWNERS[1], &mut manifests).err().unwrap().1,
+            "inconsistent_checkpoint"
+        );
+    }
+
     #[test]
     fn large_native_checkpoints_are_readable_for_both_markets() {
         let root = Root::new();
