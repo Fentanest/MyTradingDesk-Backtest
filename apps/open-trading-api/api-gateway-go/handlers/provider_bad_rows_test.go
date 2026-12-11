@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -187,5 +188,26 @@ func TestProviderBadRowsRateLimitsArePerOperationClass(t *testing.T) {
 		if _, err := control.AllowOperation(operatorPrincipal, class); err == nil {
 			t.Fatal("seventh operation allowed")
 		}
+	}
+}
+
+func TestProviderBadRowsGetTimeoutLongerThanWrite(t *testing.T) {
+	if badRowGetTimeout != 30*time.Second || badRowWriteTimeout != 10*time.Second {
+		t.Fatalf("defaults get=%v write=%v", badRowGetTimeout, badRowWriteTimeout)
+	}
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(70 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"ok":true}`)
+	}))
+	defer core.Close()
+	oldGet, oldWrite := badRowGetTimeout, badRowWriteTimeout
+	t.Cleanup(func() { badRowGetTimeout, badRowWriteTimeout = oldGet, oldWrite })
+	badRowGetTimeout, badRowWriteTimeout = 120*time.Millisecond, 40*time.Millisecond
+	if status, _ := forwardBadRows(context.Background(), core.URL, http.MethodGet, "/x", nil); status != 200 {
+		t.Fatalf("GET status=%d, want 200", status)
+	}
+	if status, _ := forwardBadRows(context.Background(), core.URL, http.MethodPost, "/x", map[string]any{}); status != 502 {
+		t.Fatalf("POST status=%d, want 502", status)
 	}
 }

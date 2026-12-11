@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, Condvar, LazyLock, Mutex},
     time::SystemTime,
 };
 
@@ -1587,11 +1587,117 @@ pub(crate) fn list(root: &str, f: &Filter) -> Result<Value> {
         json!({"schema_version":2,"revision":doc.revision,"approval_revision":doc.approval_revision,"total":items.len(),"page":page,"page_size":size,"items":view}),
     )
 }
+type SummaryFlightKey = (SummaryCacheKey, u64, u64);
+type SummaryFlightOutcome = std::result::Result<Value, Arc<anyhow::Error>>;
+#[derive(Default)]
+struct SummaryFlight {
+    outcome: Mutex<Option<SummaryFlightOutcome>>,
+    done: Condvar,
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
+}
+static INFLIGHT_SUMMARY: LazyLock<Mutex<HashMap<SummaryFlightKey, Arc<SummaryFlight>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(test)]
+static SUMMARY_COMPUTE_CALLS: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(test)]
+static SUMMARY_LEADER_HOLD: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Error handed to followers of a failed flight; keeps the leader's message and chain.
+#[derive(Debug)]
+struct SharedSummaryError(Arc<anyhow::Error>);
+impl std::fmt::Display for SharedSummaryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for SharedSummaryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.chain().nth(1)
+    }
+}
+
+/// Removes the flight and wakes followers even if the leader panics.
+struct SummaryFlightGuard {
+    key: SummaryFlightKey,
+    flight: Arc<SummaryFlight>,
+}
+impl Drop for SummaryFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut outcome = self.flight.outcome.lock().unwrap_or_else(|e| e.into_inner());
+            if outcome.is_none() {
+                *outcome = Some(Err(Arc::new(anyhow!("summary_compute_aborted"))));
+            }
+        }
+        INFLIGHT_SUMMARY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        self.flight.done.notify_all();
+    }
+}
+
+fn singleflight_summary(
+    key: SummaryFlightKey,
+    compute: impl FnOnce() -> Result<Value>,
+) -> SummaryFlightOutcome {
+    let (flight, leader) = {
+        let mut inflight = INFLIGHT_SUMMARY.lock().unwrap_or_else(|e| e.into_inner());
+        match inflight.get(&key) {
+            Some(existing) => (existing.clone(), false),
+            None => {
+                let flight = Arc::new(SummaryFlight::default());
+                inflight.insert(key.clone(), flight.clone());
+                (flight, true)
+            }
+        }
+    };
+    if !leader {
+        #[cfg(test)]
+        flight.waiters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut outcome = flight.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        while outcome.is_none() {
+            outcome = flight.done.wait(outcome).unwrap_or_else(|e| e.into_inner());
+        }
+        return outcome.clone().expect("flight outcome set");
+    }
+    let guard = SummaryFlightGuard { key: key.clone(), flight: flight.clone() };
+    #[cfg(test)]
+    {
+        let want = SUMMARY_LEADER_HOLD
+            .lock()
+            .unwrap()
+            .get(&key.0.canonical_root)
+            .copied();
+        if let Some(want) = want {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while flight.waiters.load(std::sync::atomic::Ordering::SeqCst) < want
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        *SUMMARY_COMPUTE_CALLS
+            .lock()
+            .unwrap()
+            .entry(key.0.canonical_root.clone())
+            .or_insert(0) += 1;
+    }
+    let result = compute().map_err(Arc::new);
+    *flight.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
+    drop(guard);
+    result
+}
+
 pub(crate) fn summary(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
     validate_filter(f)?;
     let doc = load_cached(root)?;
     let cache_key = SummaryCacheKey::new(root, f);
-    match compute_summary(root, &doc, f, now) {
+    let flight_key = (cache_key.clone(), doc.revision, doc.approval_revision);
+    match singleflight_summary(flight_key, || compute_summary(root, &doc, f, now)) {
         Ok(value) => {
             if let Ok(mut cache) = LAST_CONFIRMED_SUMMARY.lock() {
                 if cache.len() >= LAST_CONFIRMED_SUMMARY_CAPACITY && !cache.contains_key(&cache_key)
@@ -1602,20 +1708,47 @@ pub(crate) fn summary(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Valu
             }
             Ok(value)
         }
-        Err(error) if is_transient_canonical_contention(&error) => {
-            if let Ok(cache) = LAST_CONFIRMED_SUMMARY.lock() {
-                if let Some(confirmed) = cache.get(&cache_key) {
-                    tracing::warn!(
-                        error = %error,
-                        "provider-bad-rows summary transient contention; returning last confirmed summary"
-                    );
-                    return Ok(confirmed.clone());
+        Err(shared) => {
+            let error = anyhow::Error::new(SharedSummaryError(shared.clone()));
+            if is_transient_canonical_contention(&shared) {
+                if let Ok(cache) = LAST_CONFIRMED_SUMMARY.lock() {
+                    if let Some(confirmed) = cache.get(&cache_key) {
+                        tracing::warn!(
+                            error = %shared,
+                            "provider-bad-rows summary transient contention; returning last confirmed summary"
+                        );
+                        return Ok(confirmed.clone());
+                    }
                 }
             }
             Err(error)
         }
-        Err(error) => Err(error),
     }
+}
+
+/// Fills the canonical/receipt caches once so the first operator request is warm.
+/// Failures only warn; a corrupt coordinate is never stored as a confirmed summary.
+pub(crate) fn warmup_summaries(root: &str, now: DateTime<Utc>) -> usize {
+    let mut ok = 0;
+    for market in [Some("kr"), Some("us"), None] {
+        let filter = Filter { market: market.map(str::to_owned), ..Default::default() };
+        match summary(root, &filter, now) {
+            Ok(_) => ok += 1,
+            Err(error) => tracing::warn!(
+                market = market.unwrap_or("all"),
+                error = %format!("{error:#}"),
+                "provider-bad-rows startup warmup failed"
+            ),
+        }
+    }
+    ok
+}
+
+/// Non-blocking: readiness never waits for this.
+pub(crate) fn spawn_startup_warmup(root: String) {
+    tokio::task::spawn_blocking(move || {
+        warmup_summaries(&root, Utc::now());
+    });
 }
 
 fn compute_summary(root: &str, doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -> Result<Value> {

@@ -680,6 +680,9 @@ async fn engine_main() -> i32 {
     if root_admitted {
         tokio::task::spawn_blocking(move || data_integrity_ledger::bootstrap(state));
     }
+    if root_admitted {
+        provider_bad_rows::spawn_startup_warmup(data_root.clone());
+    }
     // Establish the validated calendar generation in the background so the
     // first readiness probe reads metadata instead of replaying history.
     let readiness_root = data_root.clone();

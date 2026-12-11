@@ -17,6 +17,13 @@ import (
 	"github.com/gofiber/fiber/v2"
 )
 
+// Cold first summary after a core restart can parse the whole canonical store;
+// reads get a longer budget, writes keep the short one.
+var (
+	badRowGetTimeout   = 30 * time.Second
+	badRowWriteTimeout = 10 * time.Second
+)
+
 const badRowPrefix = "/internal/candles/provider-bad-rows"
 
 func badRowOperationClass(v string) bool {
@@ -223,7 +230,11 @@ func forwardBadRows(ctx context.Context, base, method, path string, payload any)
 		}
 		body = bytes.NewReader(raw)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	timeout := badRowWriteTimeout
+	if method == http.MethodGet {
+		timeout = badRowGetTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(base, "/")+path, body)
 	if err != nil {
