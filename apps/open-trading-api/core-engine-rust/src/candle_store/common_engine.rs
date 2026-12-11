@@ -100,10 +100,12 @@ pub(crate) fn is_generation_busy_error(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind == crate::series_ledger_store::ErrorKind::GenerationBusy)
 }
 
-/// Idempotent: an existing WAL intent is kept so a restart re-checks it; only an
-/// empty slot gets a fresh transaction id.
-pub(crate) fn ensure_commit_intent(slot: &mut Option<String>) -> String {
-    slot.get_or_insert_with(crate::candle_wal::tx_id).clone()
+/// Assigns a fresh WAL intent transaction id for a new collection attempt so a
+/// retry never reuses an earlier failed attempt's intent id.
+pub(crate) fn issue_commit_intent(slot: &mut Option<String>) -> String {
+    let id = crate::candle_wal::tx_id();
+    *slot = Some(id.clone());
+    id
 }
 
 pub(crate) fn is_collection_intent_committed(
@@ -129,13 +131,15 @@ mod tests {
     }
 
     #[test]
-    fn commit_intent_is_idempotent() {
+    fn commit_intent_issues_fresh_id_per_attempt() {
         let mut slot = None;
-        let first = ensure_commit_intent(&mut slot);
+        let first = issue_commit_intent(&mut slot);
         assert!(!first.is_empty());
-        assert_eq!(ensure_commit_intent(&mut slot), first);
-        let mut kept = Some("existing".to_string());
-        assert_eq!(ensure_commit_intent(&mut kept), "existing");
+        assert_eq!(slot.as_deref(), Some(first.as_str()));
+        let second = issue_commit_intent(&mut slot);
+        assert!(!second.is_empty());
+        assert_ne!(second, first);
+        assert_eq!(slot.as_deref(), Some(second.as_str()));
     }
 
     const DAY: i64 = 1788220800; // 2026-09-01T00:00:00Z

@@ -941,7 +941,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             item.state.manual_retry_ls_budget = 0;
         }
         item.state.execution_state = Execution::LsInflight;
-        crate::candle_store::common_engine::ensure_commit_intent(&mut item.state.commit_intent);
+        crate::candle_store::common_engine::issue_commit_intent(&mut item.state.commit_intent);
         st.inflight = Some(item.clone());
         persist(root, st, budget)?; // inability to preserve intent means no provider call
         update_metrics::execution(false);

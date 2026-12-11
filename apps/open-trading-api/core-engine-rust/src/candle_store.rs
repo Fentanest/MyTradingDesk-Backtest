@@ -4410,7 +4410,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
                 state.manual_retry_kis_remaining = Some(kis - 1);
             }
             executor.set_physical_cap(None);
-            common_engine::ensure_commit_intent(&mut state.commit_intent);
+            common_engine::issue_commit_intent(&mut state.commit_intent);
             state.execution_state = UpdateExecutionState::KisInflight;
             state.kis_attempts = attempts;
         }
