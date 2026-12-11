@@ -1939,3 +1939,76 @@ async fn l9_recheck_tick_absorbs_transient_generation_busy() {
     recheck::tick_once_async(&state, now).await.unwrap();
     thread.join().unwrap();
 }
+
+fn l9_stale_view_commit(
+    owner: &std::sync::Arc<crate::series_ledger_store::StoreHandle>,
+    root: &str,
+    obs: &Observation,
+    day: (u32, u32),
+    price: f64,
+) {
+    let path = canonical_path(root, obs).unwrap();
+    let ts = NaiveDate::from_ymd_opt(2026, day.0, day.1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    let rows = vec![crate::candle_csv::Row::legacy(crate::candle::Candle::new(
+        ts, price, price + 1.0, price - 1.0, price, 10.0,
+    ))];
+    let permit = owner.try_new_write().unwrap();
+    let lock = crate::backfill_util::file_lock(&path);
+    let _csv = lock.try_lock().unwrap();
+    crate::candle_wal::commit_new(&permit, root, &path, &rows).unwrap();
+}
+
+#[test]
+fn l9_pinned_view_refreshes_once_after_later_generation_and_still_fails_closed_on_damage() {
+    let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    initialize(&root);
+    let now = DateTime::parse_from_rfc3339("2026-10-25T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let aapl = l9_us_bad_observation(&root, "AAPL", "2026-09-02");
+    let msft = l9_us_bad_observation(&root, "MSFT", "2026-09-02");
+    record(&root, aapl.clone(), now).unwrap();
+    record(&root, msft.clone(), now).unwrap();
+    l9_stale_view_commit(&owner, &root, &aapl, (9, 1), 100.0);
+    l9_stale_view_commit(&owner, &root, &msft, (9, 1), 100.0);
+
+    // (a) The lookup pins its view at generation G on AAPL; a writer then
+    // commits MSFT at G+1. MSFT must verify against a refreshed view.
+    let mut lookup = CanonicalLookup::default();
+    assert_eq!(lookup.present(&root, &aapl).unwrap(), Some(false));
+    // Load MSFT's ledger page into the pinned view (pages are read lazily).
+    let msft_path = canonical_path(&root, &msft).unwrap();
+    let msft_sha = crate::candle_csv::sha(&std::fs::read(&msft_path).unwrap());
+    let msft_stamp = FileStamp::read(&msft_path).unwrap();
+    lookup.check_canonical_readable(&msft_path, Some(&msft_sha), &msft_stamp).unwrap();
+    l9_stale_view_commit(&owner, &root, &msft, (9, 2), 101.0);
+    assert_eq!(lookup.present(&root, &msft).unwrap(), Some(true));
+
+    // (b) Real damage on a coordinate survives the one refresh and stays a
+    // recovery conflict; the last confirmed summary must not hide it.
+    let filter = Filter { market: Some("us".into()), ..Default::default() };
+    summary(&root, &filter, now).unwrap();
+    let mut lookup = CanonicalLookup::default();
+    assert_eq!(lookup.present(&root, &aapl).unwrap(), Some(false));
+    let path = canonical_path(&root, &msft).unwrap();
+    let ts = NaiveDate::from_ymd_opt(2026, 9, 2)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    // A validly sealed row that differs from the WAL/ledger image.
+    let damaged = crate::candle_csv::Row::legacy(crate::candle::Candle::new(
+        ts, 150.0, 151.0, 149.0, 150.0, 10.0,
+    ))
+    .encode();
+    crate::backfill_util::write_atomic(&path, &damaged).unwrap();
+    let error = lookup.present(&root, &msft).unwrap_err();
+    assert!(error.to_string().contains("recovery_conflict"), "{error:#}");
+    assert!(summary(&root, &filter, now).is_err());
+}
