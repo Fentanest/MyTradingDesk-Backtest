@@ -763,6 +763,21 @@ impl PreparedProjection {
 
 // Four attempts total, 5/10/20 ms backoff. Only transient busy errors may
 // be retried. The WAL callback itself is never retried.
+/// More concurrent writers than `hot_projection_concurrency` is expected load
+/// (US + KR writers share one handle): queue for a slot with a bounded wait.
+/// `begin_hot_projection` itself still fails immediately at the cap.
+fn wait_hot_projection_slot(permit: &NewWritePermit) -> Result<super::owner::HotProjectionSlot> {
+    for delay_ms in [5u64, 10, 20, 40, 80, 160, 320] {
+        match permit.begin_hot_projection() {
+            Err(error) if error.kind == ErrorKind::GenerationBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    permit.begin_hot_projection()
+}
+
 fn retry_projection<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
     for retry in 0..4 {
         match attempt() {
@@ -944,7 +959,7 @@ fn with_projection_input(
     calendar: Option<&crate::data_integrity_ledger::MarketCalendarLedger>,
     before_publish: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<HotCommit> {
-    let _hot_projection = permit.begin_hot_projection()?;
+    let _hot_projection = wait_hot_projection_slot(permit)?;
     let started = Instant::now();
     let identity = retry_projection(|| permit.check_coordinate(Path::new(data_root), coordinate))?;
     let handle = permit.handle().clone();

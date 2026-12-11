@@ -928,13 +928,15 @@ impl ReadView {
                 .cloned()
                 .ok_or_else(|| format::invalid("coordinate absent from metadata"))
         })?;
+        // Disk read + SHA-256 happen before `h.parse`, like `load_page`, so the
+        // parser mutex only covers decode and validation.
+        let raw = h
+            .namespace
+            .read(&entry.payload_ref, h.uid, h.caps.max_coordinate_bytes)?;
         let _parse = h
             .parse
             .try_lock()
             .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
-        let raw = h
-            .namespace
-            .read(&entry.payload_ref, h.uid, h.caps.max_coordinate_bytes)?;
         let mut caps = h.caps.clone();
         caps.max_hot_transient_bytes = caps.max_hot_transient_bytes.min(h.transient.remaining());
         let (envelope, n) = decode_coordinate(&raw.bytes, &caps)?;

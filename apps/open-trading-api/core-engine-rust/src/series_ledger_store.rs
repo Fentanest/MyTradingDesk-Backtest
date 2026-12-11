@@ -75,7 +75,7 @@ static CONTENTION_JITTER: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Bounded staggered async retries break thundering-herd lockstep across
 /// concurrent US/KR writers and bad-row summary readers.
 pub async fn runtime_write_after_contention(root: &str) -> Result<RuntimeWritePermit> {
-    for base_ms in [15u64, 30, 60, 120, 200, 300, 400] {
+    for base_ms in [15u64, 30, 60, 120, 200, 300, 400, 500, 600] {
         match runtime_write(root) {
             Err(error) if error.kind == ErrorKind::GenerationBusy => {
                 let jitter =

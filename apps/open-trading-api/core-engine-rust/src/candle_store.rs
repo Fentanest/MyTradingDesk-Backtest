@@ -4030,6 +4030,14 @@ fn prioritize_daily_family(tasks: &mut [UpdateTask]) {
     tasks.sort_by_key(|task| (minute_ncnt(&task.period).is_some(), task.key.clone()));
 }
 
+/// Order the frozen list, then hash that order. The denominator hash must cover
+/// the same bytes `freeze_work` stores, or the checkpoint's `frozen_work_ref`
+/// never equals `denominator.coordinates_hash` (`manifest_hash_mismatch`).
+fn ordered_coordinates_hash(tasks: &mut [UpdateTask]) -> Result<String> {
+    prioritize_daily_family(tasks);
+    Ok(crate::calendar_contract::hash(&serde_json::to_vec(&*tasks)?))
+}
+
 // A retired coordinate belongs to its original venue and trading date. Save it
 // before replacing the active campaign, whose keyed journals may be cleaned up.
 fn preserve_retired_kr_minutes(root: &str, previous: &UpdateProgress) -> Result<()> {
@@ -5058,9 +5066,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
                         universe_hash: progress.universe_proof_id.clone(),
                         roster_hashes: progress.roster_proof_ids.clone(),
                         listing_validity_hash,
-                        coordinates_hash: crate::calendar_contract::hash(&serde_json::to_vec(
-                            &plan.tasks,
-                        )?),
+                        coordinates_hash: ordered_coordinates_hash(&mut plan.tasks)?,
                         coordinates_count: plan.tasks.len(),
                     });
                 }
@@ -5079,7 +5085,6 @@ async fn run_update_admitted<E: UpdateExecutor>(
                 }
             }
         }
-        prioritize_daily_family(&mut plan.tasks);
         progress.frozen_tasks = plan.tasks;
         if progress.frozen_tasks.is_empty() {
             if progress
@@ -9325,5 +9330,33 @@ mod c3_f2_tests {
         progress.completed.insert("krx:005930:D".into()); // The partial run finished D.
         apply_reseed_scope(&mut progress,&reseed,&parse_venues("krx,nxt"),&parse_periods_arg(Some("D,W,M,Y,1m,15m")),&applied);
         assert_eq!(progress.completed, HashSet::from(["krx:005930:D".into()]));
+    }
+}
+
+#[cfg(test)]
+mod l9_manifest_hash_tests {
+    use super::*;
+
+    fn task(period: &str, code: &str) -> UpdateTask {
+        UpdateTask {
+            venue: "krx".into(),
+            code: code.into(),
+            period: period.into(),
+            key: format!("krx:{code}:{period}"),
+            catch_up: None,
+        }
+    }
+
+    #[test]
+    fn denominator_hash_matches_frozen_manifest_after_daily_first_ordering() {
+        let root = crate::test_temp::TestTempDir::new("l9-manifest-hash");
+        let root = root.to_string_lossy().into_owned();
+        // Key order puts 1m before D for 005930, so prioritising really reorders.
+        let mut tasks = vec![task("1m", "005930"), task("D", "005930"), task("D", "000660")];
+        let before: Vec<String> = tasks.iter().map(|t| t.key.clone()).collect();
+        let denominator_hash = ordered_coordinates_hash(&mut tasks).unwrap();
+        assert_ne!(before, tasks.iter().map(|t| t.key.clone()).collect::<Vec<_>>());
+        let frozen_work_ref = crate::candle_due::freeze_work(&root, &tasks).unwrap();
+        assert_eq!(denominator_hash, frozen_work_ref);
     }
 }

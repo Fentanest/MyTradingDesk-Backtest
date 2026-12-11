@@ -9,7 +9,7 @@ use super::{
     reader, Caps, ErrorKind, Result, StoreError,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
@@ -134,6 +134,7 @@ pub struct StoreHandle {
     lease: Arc<RwLock<()>>,
     startup_write_error: Mutex<Option<String>>,
     recovery_pending: Mutex<BTreeMap<String, String>>,
+    active_commits: Mutex<HashMap<String, usize>>,
     pub(crate) metadata: Arc<Budget>,
     pub(crate) transient: Arc<Budget>,
     pub(crate) parse: Mutex<()>,
@@ -263,6 +264,7 @@ impl StoreHandle {
             lease: Arc::new(RwLock::new(())),
             startup_write_error: Mutex::new(None),
             recovery_pending: Mutex::new(BTreeMap::new()),
+            active_commits: Mutex::new(HashMap::new()),
             metadata,
             transient: Budget::new(caps.max_hot_transient_bytes),
             parse: Mutex::new(()),
@@ -563,12 +565,23 @@ impl StoreHandle {
             .expect("projection status")
             .contains_key(coordinate)
     }
-    pub(crate) fn projection_pending_reason(&self, coordinate: &str) -> Option<String> {
-        self.recovery_pending
+    /// RAII guard marking an in-process physical-v2 commit as actively executing
+    /// on `coordinate`. Automatically clears on both `Ok` completion and `Err`
+    /// / unwind so a failed or stalled `projection_pending` entry is never
+    /// misclassified as transient contention.
+    pub(crate) fn begin_active_commit(self: &Arc<Self>, coordinate: &str) -> ActiveCommitGuard {
+        let mut active = self.active_commits.lock().expect("active commits");
+        *active.entry(coordinate.to_owned()).or_insert(0) += 1;
+        ActiveCommitGuard {
+            handle: Arc::clone(self),
+            coordinate: coordinate.to_owned(),
+        }
+    }
+    pub(crate) fn is_commit_active(&self, coordinate: &str) -> bool {
+        self.active_commits
             .lock()
-            .expect("projection status")
-            .get(coordinate)
-            .cloned()
+            .ok()
+            .is_some_and(|active| active.get(coordinate).copied().unwrap_or(0) > 0)
     }
     pub(crate) fn coordinate_projection_busy(&self, coordinate: &str) -> bool {
         let Ok(locks) = self.coordinate_locks.lock() else {
@@ -619,6 +632,37 @@ impl StoreHandle {
             ));
         }
         Ok(())
+    }
+}
+/// A writer already holds the generation permit, so a reader briefly occupying
+/// the parser while it decodes is contention, not a store fault. `select` only
+/// try-locks the parser; wait out that short occupancy (bounded) rather than
+/// failing a write that has already passed admission.
+fn select_during_write(handle: &StoreHandle) -> Result<reader::StoreSelection> {
+    for delay_ms in [5u64, 10, 20, 40, 80, 160] {
+        match reader::select(handle) {
+            Err(error) if error.kind == ErrorKind::GenerationBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    reader::select(handle)
+}
+pub(crate) struct ActiveCommitGuard {
+    handle: Arc<StoreHandle>,
+    coordinate: String,
+}
+impl Drop for ActiveCommitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.handle.active_commits.lock() {
+            if let Some(count) = active.get_mut(&self.coordinate) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    active.remove(&self.coordinate);
+                }
+            }
+        }
     }
 }
 pub(crate) struct SharedLease {
@@ -676,7 +720,7 @@ impl NewWritePermit {
                 "new permit root mismatch",
             ));
         }
-        if reader::select(handle)? != reader::StoreSelection::New {
+        if select_during_write(handle)? != reader::StoreSelection::New {
             return Err(StoreError::new(
                 ErrorKind::StorageUnavailable,
                 "ACTIVE disappeared during new write",

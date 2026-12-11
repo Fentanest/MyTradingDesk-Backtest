@@ -280,19 +280,8 @@ impl std::fmt::Display for TransientRecoveryPending {
 
 impl std::error::Error for TransientRecoveryPending {}
 
-fn is_transient_pending_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "projection_incomplete" | "writer_busy" | "generation_busy"
-    )
-}
-
 fn is_active_projection_pending(owner: &StoreHandle, c: &str) -> bool {
-    owner
-        .projection_pending_reason(c)
-        .as_deref()
-        .is_some_and(is_transient_pending_reason)
-        || owner.coordinate_projection_busy(c)
+    owner.is_commit_active(c) || owner.coordinate_projection_busy(c)
 }
 
 fn retry_store_busy<T>(
@@ -674,8 +663,8 @@ fn check_commit_readable_new(permit: &NewWritePermit, root: &str, c: &str) -> Re
     let check = (|| -> Result<()> {
         crate::candle_store::period_reset::check_ready(root, c)?;
         permit.handle().check_startup_write()?;
-        if let Some(reason) = permit.handle().projection_pending_reason(c) {
-            if is_transient_pending_reason(&reason) {
+        if permit.handle().projection_pending(c) {
+            if is_active_projection_pending(permit.handle(), c) {
                 return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                     "recovery_pending: {c}"
                 ))));
@@ -773,8 +762,8 @@ pub(crate) fn check_readable_with_reusable_view(
         return Ok(());
     };
     owner.check_startup_write()?;
-    if let Some(reason) = owner.projection_pending_reason(&c) {
-        if is_transient_pending_reason(&reason) {
+    if owner.projection_pending(&c) {
+        if is_active_projection_pending(owner, &c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: {c}"
             ))));
@@ -799,8 +788,8 @@ fn read_owner(root: &str, c: &str) -> Result<Option<std::sync::Arc<StoreHandle>>
         Err(e) => return Err(e.into()),
     };
     owner.check_startup_write()?;
-    if let Some(reason) = owner.projection_pending_reason(c) {
-        if is_transient_pending_reason(&reason) {
+    if owner.projection_pending(c) {
+        if is_active_projection_pending(&owner, c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: {c}"
             ))));
@@ -1354,6 +1343,7 @@ fn commit_new_after_recovery<'a>(
     let _projection_timer = crate::us_candle_store::update_metrics::timer(
         crate::us_candle_store::update_metrics::Phase::CalendarProjection,
     );
+    let active_commit = permit.handle().begin_active_commit(&c);
     let result = crate::series_ledger_store::writer::with_wal_image_projection(
         input.replace_image,
         root,
@@ -1446,6 +1436,7 @@ fn commit_new_after_recovery<'a>(
     )?;
     append(&wal, &Record::Applied { tx_id: tx.clone() })?;
     permit.handle().set_projection_pending(&c, None);
+    drop(active_commit);
     if commit.metrics.new_coordinate {
         // The transaction is already durable. Report cleanup failure without
         // reporting a failed commit or reopening the coordinate's pending gate.
