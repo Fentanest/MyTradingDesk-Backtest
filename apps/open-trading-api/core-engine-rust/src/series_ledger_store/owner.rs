@@ -142,6 +142,7 @@ pub struct StoreHandle {
     coordinate_locks: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     hot_projection_count: AtomicUsize,
     readiness_cache: Mutex<Option<ReadinessSnapshot>>,
+    pub(crate) metadata_index: Mutex<Option<super::writer::VerifiedMetadataIndex>>,
     _memory: Ticket,
 }
 impl StoreHandle {
@@ -272,6 +273,7 @@ impl StoreHandle {
             coordinate_locks: Mutex::new(BTreeMap::new()),
             hot_projection_count: AtomicUsize::new(0),
             readiness_cache: Mutex::new(None),
+            metadata_index: Mutex::new(None),
             _memory: memory,
         });
         handle.assert_owner()?;
@@ -414,7 +416,13 @@ impl StoreHandle {
         let cache = self.readiness_cache.lock().ok()?;
         cache.as_ref().filter(|snapshot| snapshot.current()).cloned()
     }
+    pub(crate) fn clear_metadata_index(&self) {
+        if let Ok(mut index) = self.metadata_index.lock() {
+            *index = None;
+        }
+    }
     pub(crate) fn clear_readiness(&self) {
+        self.clear_metadata_index();
         if let Ok(mut cache) = self.readiness_cache.lock() {
             *cache = None;
         }
@@ -481,6 +489,7 @@ impl StoreHandle {
                 "shared generation holders remain",
             )
         })?;
+        self.clear_metadata_index();
         if reader::select(self)? == reader::StoreSelection::New {
             return Err(StoreError::new(
                 ErrorKind::NewActiveReadOnly,
@@ -506,6 +515,7 @@ impl StoreHandle {
                 "shared generation holders remain",
             )
         })?;
+        self.clear_metadata_index();
         let actual =
             match self
                 .namespace

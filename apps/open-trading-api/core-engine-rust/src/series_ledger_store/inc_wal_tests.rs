@@ -2295,6 +2295,150 @@ fn wf1_initial_global_identity_scan_and_redo_memory_budget() {
     assert_applied(&data, &handle, COORDINATE);
 }
 
+fn wf1_bucket(c: &str) -> usize {
+    usize::from_str_radix(&sha(c.as_bytes())[..2], 16).unwrap()
+}
+fn wf1_distinct(avoid: &[&str]) -> String {
+    (0..100_000)
+        .map(|i| format!("candle-store/us/D/WF{i:06}.csv"))
+        .find(|v| avoid.iter().all(|a| wf1_bucket(a) != wf1_bucket(v)))
+        .unwrap()
+}
+fn wf1_trace_pages() -> BTreeSet<String> {
+    paths::READ_TRACE.with(|r| {
+        r.borrow()
+            .iter()
+            .filter(|p| p.contains("metadata/pages/"))
+            .cloned()
+            .collect()
+    })
+}
+fn wf1_root_page_path(data: &Temp, index: usize) -> String {
+    let ns = data.path().join(paths::NAMESPACE);
+    let active: Value = serde_json::from_slice(&fs::read(ns.join("ACTIVE.json")).unwrap()).unwrap();
+    let root: Value = serde_json::from_slice(
+        &fs::read(ns.join(active["metadata_root_ref"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    root["pages"][index]["path"].as_str().unwrap().to_owned()
+}
+fn wf1_store_with(caps: &Caps) -> (Temp, Arc<StoreHandle>) {
+    let data = Temp::new();
+    let handle = StoreHandle::open_owner(data.path(), caps, resolver()).unwrap();
+    let mut ledger = logical();
+    ledger.series.clear();
+    materialize(&data, 1, &ledger);
+    (data, handle)
+}
+
+#[test]
+fn wf1_warm_new_coordinates_validate_incrementally_and_preserve_global_invariants() {
+    let (data, handle) = empty_store();
+    let c1 = "candle-store/krx/D/005930.csv";
+    let alias = "candle-store/bonds/equity_kr/krx/D/005930.csv";
+    let c2 = wf1_distinct(&[c1, alias]);
+    let c3 = wf1_distinct(&[c1, alias, &c2]);
+    paths::READ_TRACE.with(|r| r.borrow_mut().clear());
+    commit(&data, &handle, c1, &rows(&data, c1, DAY)).unwrap();
+    assert_eq!(wf1_trace_pages().len(), 256);
+    for c in [&c2, &c3] {
+        paths::READ_TRACE.with(|r| r.borrow_mut().clear());
+        commit(&data, &handle, c, &rows(&data, c, DAY)).unwrap();
+        let pages = wf1_trace_pages();
+        assert!(pages.len() <= 3, "warm commit re-read {} pages", pages.len());
+        assert_applied(&data, &handle, c);
+    }
+    // Cross-bucket Identity alias is still rejected from the warm index.
+    let input = rows(&data, alias, DAY);
+    let before = tree_bytes(data.path());
+    let error = commit(&data, &handle, alias, &input).unwrap_err();
+    assert!(format!("{error:?}").contains("collides"), "{error:?}");
+    assert_eq!(tree_bytes(data.path()), before);
+    assert!(!wal(&data, alias).exists());
+
+    // max_series is enforced from the warm index as well.
+    let caps = Caps {
+        max_series: 2,
+        ..Caps::default()
+    };
+    let (data, handle) = wf1_store_with(&caps);
+    let a = wf1_distinct(&[]);
+    let b = wf1_distinct(&[&a]);
+    let c = wf1_distinct(&[&a, &b]);
+    commit(&data, &handle, &a, &rows(&data, &a, DAY)).unwrap();
+    commit(&data, &handle, &b, &rows(&data, &b, DAY)).unwrap();
+    let input = rows(&data, &c, DAY);
+    let before = tree_bytes(data.path());
+    let error = commit(&data, &handle, &c, &input).unwrap_err();
+    assert!(format!("{error:?}").contains("series cap"), "{error:?}");
+    assert_eq!(tree_bytes(data.path()), before);
+    assert!(!wal(&data, &c).exists());
+}
+
+#[test]
+fn wf1_warm_cache_fails_closed_on_unchanged_bucket_delete_tamper_fault_and_invalidation() {
+    for case in ["delete", "tamper", "fault"] {
+        let (data, handle) = empty_store();
+        let c1 = wf1_distinct(&[]);
+        let c2 = wf1_distinct(&[&c1]);
+        let c3 = wf1_distinct(&[&c1, &c2]);
+        commit(&data, &handle, &c1, &rows(&data, &c1, DAY)).unwrap();
+        commit(&data, &handle, &c2, &rows(&data, &c2, DAY)).unwrap();
+        let victim = (0..256)
+            .find(|i| ![&c1, &c2, &c3].iter().any(|c| wf1_bucket(c) == *i))
+            .unwrap();
+        let rel = wf1_root_page_path(&data, victim);
+        let file = data.path().join(paths::NAMESPACE).join(&rel);
+        let input = rows(&data, &c3, DAY);
+        match case {
+            "delete" => fs::remove_file(&file).unwrap(),
+            "tamper" => fs::write(&file, b"{\"tampered\":true}").unwrap(),
+            _ => paths::READ_FAULT.with(|f| *f.borrow_mut() = Some((rel.clone(), libc::EIO))),
+        }
+        let before = tree_bytes(data.path());
+        let result = commit(&data, &handle, &c3, &input);
+        paths::READ_FAULT.with(|f| *f.borrow_mut() = None);
+        assert!(result.is_err(), "{case} must fail closed");
+        assert_eq!(tree_bytes(data.path()), before, "{case}");
+        assert!(!wal(&data, &c3).exists(), "{case}");
+        assert!(handle.metadata_index.lock().unwrap().is_none(), "{case}");
+    }
+
+    // clear_readiness drops the index: next new coordinate is a full cold scan.
+    let (data, handle) = empty_store();
+    let c1 = wf1_distinct(&[]);
+    let c2 = wf1_distinct(&[&c1]);
+    let c3 = wf1_distinct(&[&c1, &c2]);
+    commit(&data, &handle, &c1, &rows(&data, &c1, DAY)).unwrap();
+    commit(&data, &handle, &c2, &rows(&data, &c2, DAY)).unwrap();
+    assert!(handle.metadata_index.lock().unwrap().is_some());
+    handle.clear_readiness();
+    paths::READ_TRACE.with(|r| r.borrow_mut().clear());
+    commit(&data, &handle, &c3, &rows(&data, &c3, DAY)).unwrap();
+    assert_eq!(wf1_trace_pages().len(), 256);
+
+    // The index is retained only within the metadata cache budget; a cap
+    // below its estimate means "do not retain" (uncached scan next commit).
+    let estimated = handle
+        .metadata_index
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|i| i.estimated_bytes())
+        .unwrap();
+    let index = handle.metadata_index.lock().unwrap();
+    let index = index.as_ref().unwrap();
+    assert!(estimated > 0);
+    assert!(index.retainable(handle.caps.max_metadata_lock_pin_cache_bytes));
+    assert!(!index.retainable(estimated - 1));
+    // Empty 256-bucket skeleton + 100k coordinates (Identity + 160 B overhead +
+    // 128 B of strings each) must still fit the default cache budget (stay warm).
+    assert!(
+        estimated + 100_000 * (std::mem::size_of::<Identity>() + 160 + 128)
+            <= Caps::default().max_metadata_lock_pin_cache_bytes
+    );
+}
+
 #[test]
 fn wf1_published_candidate_settled_and_applied_interruptions_use_existing_recovery() {
     for settled_exists in [false, true] {
