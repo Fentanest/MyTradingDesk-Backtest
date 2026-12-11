@@ -1,28 +1,20 @@
 //! CAL-0k: one FIFO capacity pool for daily/period campaigns, daily retry and UC-3.
 //! The coordinator remains the only authority for physical TR/key pacing.
 use super::*;
-use std::collections::{HashMap, VecDeque};
+use crate::candle_store::collection_gate::{
+    canonical_root_path, max_inflight_cap, TrSlotPool,
+};
+use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
+
+// 기존 호출자(`parallel_update`, 시험)는 `collection_gate::cap()` 이름을 쓴다.
+pub(super) use crate::candle_store::collection_gate::max_inflight_cap as cap;
 
 #[derive(Debug, thiserror::Error)]
 #[error("collectors_paused")]
 pub(super) struct CollectorsPaused;
 
-#[derive(Default)]
-struct Active {
-    total: usize,
-    next: u64,
-    queue: VecDeque<u64>,
-    trs: HashMap<&'static str, usize>,
-}
-static ACTIVE: LazyLock<Mutex<HashMap<PathBuf, Active>>> = LazyLock::new(Default::default);
-pub(super) fn cap() -> usize {
-    std::env::var("CANDLE_UPDATE_MAX_INFLIGHT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(4)
-        .clamp(1, 64)
-}
+static ACTIVE: LazyLock<Mutex<HashMap<PathBuf, TrSlotPool>>> = LazyLock::new(Default::default);
 pub(super) struct Ticket {
     root: PathBuf,
     id: u64,
@@ -34,33 +26,28 @@ pub(super) struct Slot {
 }
 impl Ticket {
     pub(super) fn new(root: &str, period: &str) -> Self {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
+        let root = canonical_root_path(root);
         let mut all = ACTIVE.lock().unwrap();
-        let active = all.entry(root.clone()).or_default();
-        active.next += 1;
-        active.queue.push_back(active.next);
+        let pool = all.entry(root.clone()).or_default();
+        let id = pool.enqueue();
         Self {
             root,
-            id: active.next,
+            id,
             tr: collection_tr(period),
         }
     }
     pub(super) fn enter(&self, healthy: usize) -> Option<Slot> {
         let mut all = ACTIVE.lock().unwrap();
-        let a = all.get_mut(&self.root).unwrap();
-        if a.queue.front() != Some(&self.id)
-            || a.total >= cap()
-            || a.trs.get(self.tr).copied().unwrap_or(0) >= healthy.min(cap())
-        {
-            return None;
+        let pool = all.get_mut(&self.root).unwrap();
+        let cap = max_inflight_cap();
+        if pool.try_admit(self.id, self.tr, cap, Some(healthy.min(cap))) {
+            Some(Slot {
+                root: self.root.clone(),
+                tr: self.tr,
+            })
+        } else {
+            None
         }
-        a.queue.pop_front();
-        a.total += 1;
-        *a.trs.entry(self.tr).or_default() += 1;
-        Some(Slot {
-            root: self.root.clone(),
-            tr: self.tr,
-        })
     }
 }
 impl Drop for Ticket {
@@ -70,16 +57,17 @@ impl Drop for Ticket {
             .unwrap()
             .get_mut(&self.root)
             .unwrap()
-            .queue
-            .retain(|id| *id != self.id);
+            .cancel(self.id);
     }
 }
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut all = ACTIVE.lock().unwrap();
-        let a = all.get_mut(&self.root).unwrap();
-        a.total -= 1;
-        *a.trs.get_mut(self.tr).unwrap() -= 1;
+        ACTIVE
+            .lock()
+            .unwrap()
+            .get_mut(&self.root)
+            .unwrap()
+            .release(self.tr);
     }
 }
 tokio::task_local! { static ADMITTED: (); static DEADLINE: Option<std::time::Instant>; }

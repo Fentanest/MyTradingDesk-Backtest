@@ -1170,6 +1170,50 @@ pub(crate) fn uc3_test_query(
     }
 }
 
+/// K2-5/D14-c: 분봉 차트의 `pre`/`regular`/`after` 는 폐기된 「정규장만」 모드다.
+/// 분봉은 전 세션 실제 관측 봉을 시간순 한 줄로 보여 주므로 라우트가 그 토큰을
+/// `None`(응답 `session: "all"`)으로 정규화한다. `daytime` 은 자기 필터를 유지하고,
+/// 일봉 계열(`ncnt.is_none()`)의 세션 필터는 기존 바이트 그대로 둔다.
+fn normalize_chart_session(
+    ncnt: Option<u32>,
+    token: Option<&'static str>,
+) -> Option<&'static str> {
+    match token {
+        Some(code)
+            if ncnt.is_some()
+                && matches!(
+                    code,
+                    us_session::PREMARKET | us_session::REGULAR | us_session::AFTER
+                ) =>
+        {
+            None
+        }
+        _ => token,
+    }
+}
+
+/// 분봉 한 칸의 끝(절대 epoch). 봉 라벨은 구간 **시작**이므로 주기만큼 더한다.
+/// 세션 경계를 넘는 240m 봉(16:00~20:00)도 이 끝 시각으로 판정한다.
+fn chronological_minute_end(start: i64, minutes: u32) -> i64 {
+    start + i64::from(minutes.max(1)) * 60
+}
+
+/// 시간순 미장 분봉에 포함되는가 — 프리·정규·애프터로 시작하고 끝나며 같은
+/// 거래일이어야 한다(WTS `is_us_chronological_minute_bar` 와 같은 계약).
+/// 주간거래(`daytime`, ET 20:00~04:00) 봉은 시간순 한 줄에서 제외된다.
+fn is_us_chronological_minute_bar(start: i64, minutes: u32) -> bool {
+    let end = chronological_minute_end(start, minutes);
+    let first = us_session::at(start);
+    let last = us_session::at(end - 1);
+    let chronological = |code| {
+        matches!(
+            code,
+            us_session::PREMARKET | us_session::REGULAR | us_session::AFTER
+        )
+    };
+    chronological(first.code) && chronological(last.code) && first.trading_date == last.trading_date
+}
+
 /// `include_today` 파싱 — 이 경로는 **기본 true**(위 필드 주석의 근거).
 fn parse_include_today(raw: Option<&str>) -> bool {
     !matches!(
@@ -1230,7 +1274,10 @@ async fn ls_overseas_candles_inner(
     let (ncnt, period) = normalize_period(q.period.as_deref());
     // 세션 토큰 해석은 계약본 판정기에 위임한다(데스크 탭 id `pre` 와 버스 코드
     // `premarket` 을 모두 받는다). 미상/`all` 은 None = 전체.
-    let session_filter = us_session::parse_session_token(q.session.as_deref());
+    let session_filter = normalize_chart_session(
+        ncnt,
+        us_session::parse_session_token(q.session.as_deref()),
+    );
     // 기본 상한은 주기 계열마다 다르다(`default_limit`) — 일봉 계열에서 종전 3,000
     // 은 15년치를 적재해 놓고 12년만 내보내는 값이었다.
     let limit = q
@@ -2865,7 +2912,9 @@ fn render(
             // 세션 필터는 **정확히 일치**할 때만 통과시킨다. 라벨이 없는 봉
             // (일봉, 또는 시각이 깨진 행)을 슬쩍 끼워 넣으면 그게 곧 세션 혼입이다.
             Some(want) => c.session == Some(want),
-            None => true,
+            // 분봉의 세션 미지정(=`all`)은 프리·정규·애프터를 시간순 한 줄로
+            // 내보낸다. 주간거래 봉만 제외한다(WTS 동일 계약, D14-c).
+            None => ncnt.is_none_or(|minutes| is_us_chronological_minute_bar(c.ts, minutes)),
         })
         .collect();
     // `limit` 이 가진 것보다 크면 **가진 만큼 전부** 나간다(아래 drain 은 초과분
@@ -4276,10 +4325,10 @@ mod tests {
         assert_eq!(bars.len(), 2, "요청 일수보다 적으면 그대로 둔다");
     }
 
-    /// 세션 필터는 **정확히 일치**만 통과 — 다른 세션 봉이 한 개도 섞이면 안 된다
-    /// (CLAUDE.md 12).
+    /// D14-c: 분봉의 `pre`/`regular`/`after` 는 한 줄 시간순이고, `daytime` 만
+    /// 따로 남는다. 세션 필터가 정확히 일치해야 하는 것은 `daytime` 과 일봉뿐이다.
     #[test]
-    fn session_filter_never_mixes_other_sessions() {
+    fn minute_session_tokens_are_chronological_and_daytime_stays_separate() {
         // 2026-08-06 은 목요일이다. 목요일 21:30 ET 야간은 거래일이 금요일이라
         // 열려 있고(주간거래), 금요일 21:30 이었다면 거래일이 토요일이라 closed 다
         // — 계약본의 거래일 기준 주말 판정을 그대로 탄다.
@@ -4290,39 +4339,75 @@ mod tests {
             bar("20260807", "151500"), // regular
             bar("20260807", "171500"), // after
         ]));
-        for (want, expect) in [
-            (us_session::PREMARKET, 1),
-            (us_session::REGULAR, 2),
-            (us_session::AFTER, 1),
-            (us_session::DAYTIME, 1),
+        for token in [
+            us_session::PREMARKET,
+            us_session::REGULAR,
+            us_session::AFTER,
         ] {
-            let out = render(
-                "AAPL",
-                "82",
-                "1m",
-                Some(1),
-                Some(want),
-                3000,
-                &data,
-                false,
-                None,
-            );
-            assert_eq!(out["count"], expect, "{want}");
+            let filter = normalize_chart_session(Some(1), Some(token));
+            assert_eq!(filter, None, "{token} 분봉 요청은 시간순으로 정규화된다");
+            let out = render("AAPL", "82", "1m", Some(1), filter, 3000, &data, false, None);
+            assert_eq!(out["count"], 4, "{token}");
+            assert_eq!(out["session"], "all", "{token}");
+            let times: Vec<_> = out["candles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["local_time"].as_str().unwrap())
+                .collect();
+            assert_eq!(times, ["061500", "093000", "151500", "171500"], "{token}");
             for c in out["candles"].as_array().unwrap() {
-                assert_eq!(c["session"], want);
+                assert_ne!(c["session"], "daytime");
             }
         }
+        // daytime 만 자기 필터를 유지한다.
+        let filter = normalize_chart_session(Some(1), Some(us_session::DAYTIME));
+        assert_eq!(filter, Some(us_session::DAYTIME));
+        let daytime = render("AAPL", "82", "1m", Some(1), filter, 3000, &data, false, None);
+        assert_eq!(daytime["count"], 1);
+        assert_eq!(daytime["session"], "daytime");
+        assert_eq!(daytime["candles"][0]["session"], "daytime");
+        // 야간 봉의 거래일은 익일이다 — 이 값으로 잘라야 오버나이트 곡선이
+        // 자정에서 두 조각 나지 않는다.
+        assert_eq!(daytime["candles"][0]["trading_date"], "2026-08-07");
+        assert_eq!(daytime["candles"][0]["local_date"], "20260806");
+
         let all = render("AAPL", "82", "1m", Some(1), None, 3000, &data, false, None);
-        assert_eq!(all["count"], 5);
+        assert_eq!(all["count"], 4);
+        assert_eq!(all["total_count"], 5);
         assert_eq!(all["session_counts"]["regular"], 2);
         assert_eq!(all["session_counts"]["after"], 1);
         assert_eq!(all["session_counts"]["daytime"], 1);
         assert_eq!(all["session_counts"]["closed"], 0);
         assert_eq!(all["session_unlabeled"], 0);
-        // 야간 봉의 거래일은 익일이다 — 이 값으로 잘라야 오버나이트 곡선이
-        // 자정에서 두 조각 나지 않는다.
-        assert_eq!(all["candles"][0]["trading_date"], "2026-08-07");
-        assert_eq!(all["candles"][0]["local_date"], "20260806");
+
+        // 일봉 계열의 세션 정규화는 기존 그대로다(정확 일치).
+        let filter = normalize_chart_session(None, Some(us_session::REGULAR));
+        assert_eq!(filter, Some(us_session::REGULAR));
+        let daily = render("AAPL", "82", "D", None, filter, 3000, &data, false, None);
+        assert_eq!(daily["count"], 2);
+        assert_eq!(daily["session"], "regular");
+    }
+
+    /// 240m 경계 봉: 16:00 시작(애프터)은 포함, 20:00 시작(주간거래)은 제외.
+    #[test]
+    fn chronological_minute_filter_keeps_the_after_boundary_bar() {
+        let data = Arc::new(fetch_with(vec![
+            bar("20260806", "040000"), // premarket 04:00~08:00
+            bar("20260806", "080000"), // premarket→regular 08:00~12:00
+            bar("20260806", "160000"), // after 16:00~20:00
+            bar("20260806", "200000"), // daytime 20:00~24:00
+        ]));
+        let out = render("AAPL", "82", "240m", Some(240), None, 3000, &data, false, None);
+        let times: Vec<_> = out["candles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["local_time"].as_str().unwrap())
+            .collect();
+        assert_eq!(times, ["040000", "080000", "160000"]);
+        assert_eq!(out["count"], 3);
+        assert_eq!(out["session_counts"]["daytime"], 1);
     }
 
     /// 봉이 없을 때 **왜** 없는지가 항상 실린다. 조용한 빈 배열은 프론트가
@@ -5760,8 +5845,9 @@ mod label_boundary_tests {
         }
     }
 
-    /// 응답까지 통과했을 때도 같은 답이 나오는가 — 세션 탭(`session=regular`)으로
-    /// 걸러도 개장·마감 물량이 그 안에 있어야 한다(요구 1 의 화면 쪽 확인).
+    /// 응답까지 통과했을 때도 같은 답이 나오는가 — 분봉 `session=regular` 요청은
+    /// D14-c 로 `all`(프리·정규·애프터 시간순)로 정규화되고, 그 안에 개장·마감
+    /// 물량이 그대로 있어야 한다(요구 1 의 화면 쪽 확인).
     #[test]
     fn rendered_regular_tab_contains_both_auctions() {
         let mut fetch = OverseasChartFetch {
@@ -5780,25 +5866,25 @@ mod label_boundary_tests {
                 ..Default::default()
             },
         });
-        let out = render(
-            "AAPL",
-            "82",
-            "1m",
-            Some(1),
-            Some(us_session::REGULAR),
-            3000,
-            &data,
-            false,
-            None,
-        );
+        let session = normalize_chart_session(Some(1), Some(us_session::REGULAR));
+        let out = render("AAPL", "82", "1m", Some(1), session, 3000, &data, false, None);
+        assert_eq!(out["session"], "all");
         let rows = out["candles"].as_array().unwrap();
-        assert_eq!(rows.first().unwrap()["local_time"], "093000");
-        assert_eq!(rows.first().unwrap()["volume"], 56235.0);
-        assert_eq!(rows.last().unwrap()["local_time"], "155900");
-        assert_eq!(rows.last().unwrap()["volume"], 74588.0);
-        assert_eq!(rows.last().unwrap()["close"], 313.37);
+        // 주간거래(20:00~04:00) 봉은 시간순에서 빠지고 04:00 프리마켓부터 시작한다.
+        assert_eq!(rows.first().unwrap()["local_time"], "040000");
+        // LS 애프터 공급은 e_time(18:00 라벨)에서 끊긴다 — 마지막은 17:59 시작 봉.
+        assert_eq!(rows.last().unwrap()["local_time"], "175900");
+        assert!(rows.iter().all(|c| c["session"] != "daytime"));
+        let row = |time: &str| {
+            rows.iter()
+                .find(|c| c["local_time"] == time)
+                .unwrap_or_else(|| panic!("{time} 봉이 없다"))
+        };
+        assert_eq!(row("093000")["volume"], 56235.0);
+        assert_eq!(row("155900")["volume"], 74588.0);
+        assert_eq!(row("155900")["close"], 313.37);
         // 구간 끝(= LS 원문 라벨)도 함께 나가 대조가 가능하다.
-        assert_eq!(rows.last().unwrap()["local_time_end"], "160000");
+        assert_eq!(row("155900")["local_time_end"], "160000");
         assert_eq!(out["bar_labeling"], "interval_start");
         assert_eq!(out["session_exact"], true);
     }

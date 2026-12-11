@@ -21,6 +21,43 @@ pub struct PeriodExhaustion {
     pub error_class: String,
 }
 
+/// 저장 봉 집합의 해시. 가격 교정처럼 membership 이 그대로여도 값이 바뀐 경우를
+/// 구분해야 하므로 봉 직렬화 전체를 해시한다(KR·US 공용).
+pub(crate) fn candles_hash(rows: &[Candle]) -> String {
+    crate::calendar_contract::hash(&serde_json::to_vec(rows).expect("candle encoding"))
+}
+
+/// 봉 ts 를 버킷 id 집합으로. KR·US 가 같은 버킷 판정(`bucket`)을 쓴다.
+pub(crate) fn bucket_membership(rows: &[Candle], period: &str) -> BTreeSet<String> {
+    rows.iter().filter_map(|c| bucket(c, period)).collect()
+}
+
+/// 봉 하나가 `[start, end]` 날짜 범위에 있는가. 일봉 계열 ts 는 날짜 표현이다.
+pub(crate) fn candle_date_in_range(candle: &Candle, start: &str, end: &str) -> bool {
+    DateTime::from_timestamp(candle.ts, 0).is_some_and(|at| {
+        let date = at.date_naive().to_string();
+        start <= date.as_str() && date.as_str() <= end
+    })
+}
+
+pub(crate) fn has_candle_in_range(rows: &[Candle], start: &str, end: &str) -> bool {
+    rows.iter().any(|c| candle_date_in_range(c, start, end))
+}
+
+/// 결손 bucket 이 전부 provider 결손으로 설명되는가 — 그러면 일반 재시도 대신
+/// provider_row_pending/excluded 로 소진 기록한다.
+pub(crate) fn gap_only_buckets(
+    coverage: UpdateCoverageState,
+    missing: &BTreeSet<String>,
+    known: &BTreeSet<String>,
+) -> bool {
+    matches!(
+        coverage,
+        UpdateCoverageState::ProviderGapUnhandled | UpdateCoverageState::ProviderGapExcluded
+    ) && !missing.is_empty()
+        && missing.is_subset(known)
+}
+
 /// Persist after partial writes and terminal provider budgets, including LS-only
 /// recovery conflicts: KIS cannot safely repair an adjusted-price mismatch.
 /// Deferred/generation-busy coordinates are not exhausted. On crash recovery,
@@ -39,7 +76,7 @@ pub(super) fn record_exhausted(root: &str, progress: &mut UpdateProgress, tasks:
         };
         let missing=plan.remaining(root,task);
         let known=crate::provider_bad_rows::ingestion::buckets_for_items(root,&state.provider_bad_rows).unwrap_or_default();
-        let gap_only=matches!(state.coverage_state,UpdateCoverageState::ProviderGapUnhandled|UpdateCoverageState::ProviderGapExcluded) && !missing.is_empty() && missing.is_subset(&known);
+        let gap_only=gap_only_buckets(state.coverage_state,&missing,&known);
         if state.coverage_state.is_complete() {
             progress.period_exhausted.remove(&task.key);
         } else if state.execution_state == UpdateExecutionState::Settled
@@ -48,26 +85,16 @@ pub(super) fn record_exhausted(root: &str, progress: &mut UpdateProgress, tasks:
         {
             progress.period_exhausted.insert(
                 task.key.clone(),
-                PeriodExhaustion {
-                    stored_hash: Some(stored_hash(root, task)),
-                    allowed: plan.allowed.clone(),
+                PeriodExhaustion::build_exhaustion(
+                    candles_hash(&read_candles(root, &task.venue, &task.period, &task.code)),
+                    plan.allowed.clone(),
                     missing,
-                    campaign_id: progress.campaign_id.clone(),
-                    error_class: if gap_only {if state.coverage_state==UpdateCoverageState::ProviderGapExcluded {"provider_row_excluded"} else {"provider_row_pending"}.into()} else {state.last_error_class.clone()},
-                },
+                    progress.campaign_id.clone(),
+                    if gap_only {if state.coverage_state==UpdateCoverageState::ProviderGapExcluded {"provider_row_excluded"} else {"provider_row_pending"}.into()} else {state.last_error_class.clone()},
+                ),
             );
         }
     }
-}
-
-// Hash the stored values, not only bucket membership: an external price repair
-// may unblock rebase without changing the missing set. Old checkpoints default
-// to the pre-fix allowed/missing comparison until their next terminal attempt.
-fn stored_hash(root: &str, task: &UpdateTask) -> String {
-    crate::calendar_contract::hash(
-        &serde_json::to_vec(&read_candles(root, &task.venue, &task.period, &task.code))
-            .expect("stored candle serialization"),
-    )
 }
 
 pub(crate) fn bucket(candle: &Candle, period: &str) -> Option<String> {
@@ -98,22 +125,51 @@ impl PeriodCompletion {
     }
 
     pub(super) fn stored(&self, root: &str, task: &UpdateTask) -> bool {
-        read_candles(root, &task.venue, &task.period, &task.code).iter().any(|c| {
-            DateTime::from_timestamp(c.ts, 0).is_some_and(|at| {
-                let date = at.date_naive().to_string();
-                date >= self.start && date <= self.end
-            })
-        })
+        has_candle_in_range(
+            &read_candles(root, &task.venue, &task.period, &task.code),
+            &self.start,
+            &self.end,
+        )
     }
 
     fn remaining(&self, root: &str, task: &UpdateTask) -> BTreeSet<String> {
-        let stored: BTreeSet<_> = read_candles(root, &task.venue, &task.period, &task.code)
-            .iter()
-            .filter_map(|c| bucket(c, &task.period))
-            .collect();
+        let stored = bucket_membership(
+            &read_candles(root, &task.venue, &task.period, &task.code),
+            &task.period,
+        );
         self.missing.difference(&stored).cloned().collect()
     }
 
+    /// W/M/Y 요청 범위. `calendar_start: None` 은 달력 기대가 없다는 계약이다.
+    pub(crate) fn for_range(floor: NaiveDate, target: NaiveDate, period: &str) -> Result<Self> {
+        let timeframe = crate::candle_expectations::Timeframe::parse(period)?;
+        Ok(Self {
+            calendar_start: None,
+            start: timeframe.bounds(floor.min(target))?.0.to_string(),
+            end: target.to_string(),
+            // Retain the old manifest fields without inferring market-day sets.
+            allowed: BTreeSet::new(),
+            missing: BTreeSet::new(),
+        })
+    }
+}
+
+impl PeriodExhaustion {
+    pub(crate) fn build_exhaustion(
+        stored_hash: String,
+        allowed: BTreeSet<String>,
+        missing: BTreeSet<String>,
+        campaign_id: String,
+        error_class: String,
+    ) -> Self {
+        Self {
+            stored_hash: Some(stored_hash),
+            allowed,
+            missing,
+            campaign_id,
+            error_class,
+        }
+    }
 }
 
 pub(super) fn plan(
@@ -139,16 +195,9 @@ pub(super) fn plan(
             .map(|at| at.date_naive()).min();
         let floor = if receiving { None } else { observed }
             .unwrap_or(parse_target_date(FLOOR_DATE).expect("history floor"));
-        let timeframe = crate::candle_expectations::Timeframe::parse(&task.period)?;
-        task.catch_up = Some(PeriodCompletion {
-            calendar_start: None,
-            start: timeframe.bounds(floor.min(date))?.0.to_string(),
-            end: date.to_string(),
-            // Retain the old manifest fields without inferring market-day sets.
-            // calendar_start=None records the absent calendar expectation.
-            allowed: BTreeSet::new(),
-            missing: BTreeSet::new(),
-        });
+        // Retain the old manifest fields without inferring market-day sets.
+        // calendar_start=None records the absent calendar expectation.
+        task.catch_up = Some(PeriodCompletion::for_range(floor, date, &task.period)?);
     }
     Ok(())
 }
@@ -174,6 +223,34 @@ mod f1_tests {
         progress.period_exhausted.clear();task.catch_up.as_mut().unwrap().allowed.insert("2003-W02".into());task.catch_up.as_mut().unwrap().missing.insert("2003-W02".into());
         record_exhausted(root_str,&mut progress,&[task]);assert!(progress.period_exhausted.is_empty(),"unexplained missing bucket keeps its ordinary fill path");
         let _=std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shared_helpers_keep_range_bucket_and_exhaustion_contracts() {
+        let day = |d: &str| {
+            let ts = DateTime::parse_from_rfc3339(&format!("{d}T00:00:00Z")).unwrap().timestamp();
+            Candle::new(ts, 1., 2., 1., 2., 10.)
+        };
+        let rows = [day("2026-09-01"), day("2026-09-15")];
+        assert!(has_candle_in_range(&rows, "2026-09-15", "2026-09-30"), "경계 포함");
+        assert!(!has_candle_in_range(&rows, "2026-09-16", "2026-09-30"));
+        assert_eq!(bucket_membership(&rows, "M").len(), 1);
+        assert_ne!(candles_hash(&rows), candles_hash(&rows[..1]));
+        let range = PeriodCompletion::for_range(
+            NaiveDate::from_ymd_opt(2026, 9, 15).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 10, 3).unwrap(),
+            "M",
+        )
+        .unwrap();
+        assert_eq!(range.calendar_start, None);
+        assert_eq!(range.start, "2026-09-01");
+        assert_eq!(range.end, "2026-10-03");
+        assert!(range.allowed.is_empty() && range.missing.is_empty());
+        let ex = PeriodExhaustion::build_exhaustion("h".into(), BTreeSet::new(), BTreeSet::new(), "c".into(), "e".into());
+        assert_eq!(ex.stored_hash.as_deref(), Some("h"));
+        let known = BTreeSet::from(["a".to_string()]);
+        assert!(gap_only_buckets(UpdateCoverageState::ProviderGapUnhandled, &known, &known));
+        assert!(!gap_only_buckets(UpdateCoverageState::ProviderGapUnhandled, &BTreeSet::new(), &known));
     }
 
     #[tokio::test]

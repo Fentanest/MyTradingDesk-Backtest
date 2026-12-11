@@ -1,6 +1,9 @@
 //! Requested US period ranges; UTC midnight labels are dates, never ET instants.
 use super::*;
-use crate::candle_store::period_completion::{bucket, PeriodCompletion, PeriodExhaustion};
+use crate::candle_store::period_completion::{
+    bucket, bucket_membership, candle_date_in_range, candles_hash, gap_only_buckets,
+    PeriodCompletion, PeriodExhaustion,
+};
 use std::collections::BTreeSet;
 
 fn coord(leg: &UpdateLeg) -> String {
@@ -9,11 +12,10 @@ fn coord(leg: &UpdateLeg) -> String {
 fn rows(root: &str, leg: &UpdateLeg) -> Vec<Candle> {
     read_range(root, &leg.period, &leg.symbol.symbol, None, None)
 }
-fn hash(rows: &[Candle]) -> String {
-    crate::calendar_contract::hash(&serde_json::to_vec(rows).expect("candle encoding"))
-}
+/// `us_candle_store.rs` 의 기존 호출 이름을 유지하는 얇은 별칭 — 계산은 공용
+/// `candle_store::period_completion::bucket_membership` 한 곳이다.
 pub(super) fn membership(rows: &[Candle], period: &str) -> BTreeSet<String> {
-    rows.iter().filter_map(|c| bucket(c, period)).collect()
+    bucket_membership(rows, period)
 }
 fn date(raw: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(raw, "%Y-%m-%d")
@@ -59,14 +61,8 @@ pub(super) fn plan(
                 daily_back_days: 0,
                 target_date: target.to_string(),
                 bucket_id: timeframe.label(target),
-                completion: Some(PeriodCompletion {
-                    calendar_start: None,
-                    start: timeframe.bounds(floor.min(target))?.0.to_string(),
-                    end: target.to_string(),
-                    // Keep old manifest fields without inferring market-day sets.
-                    allowed: BTreeSet::new(),
-                    missing: BTreeSet::new(),
-                }),
+                // Keep old manifest fields without inferring market-day sets.
+                completion: Some(PeriodCompletion::for_range(floor, target, tf)?),
             });
         }
     }
@@ -95,7 +91,7 @@ pub(super) fn record_exhausted(root: &str, st: &mut UsUpdateState) {
         let stored = rows(root, &item.leg);
         let missing: BTreeSet<_> = plan.missing.difference(&membership(&stored, &item.leg.period)).cloned().collect();
         let known=crate::provider_bad_rows::ingestion::buckets_for_items(root,&item.state.provider_bad_rows).unwrap_or_default();
-        let gap_only=matches!(item.state.coverage_state,crate::candle_store::UpdateCoverageState::ProviderGapUnhandled|crate::candle_store::UpdateCoverageState::ProviderGapExcluded) && !missing.is_empty() && missing.is_subset(&known);
+        let gap_only=gap_only_buckets(item.state.coverage_state,&missing,&known);
         if item.state.last_error_class == "generation_busy"
             || item.state.execution_state != crate::candle_store::UpdateExecutionState::Settled
             || (item.state.ls_attempts < 2 && !gap_only)
@@ -123,13 +119,13 @@ pub(super) fn record_exhausted(root: &str, st: &mut UsUpdateState) {
         {
             st.period_exhausted.insert(
                 key,
-                PeriodExhaustion {
-                    stored_hash: Some(hash(&stored)),
-                    allowed: plan.allowed.clone(),
+                PeriodExhaustion::build_exhaustion(
+                    candles_hash(&stored),
+                    plan.allowed.clone(),
                     missing,
-                    campaign_id: item.state.campaign_id.clone(),
-                    error_class: if gap_only {if item.state.coverage_state==crate::candle_store::UpdateCoverageState::ProviderGapExcluded {"provider_row_excluded"} else {"provider_row_pending"}.into()} else {item.state.last_error_class.clone()},
-                },
+                    item.state.campaign_id.clone(),
+                    if gap_only {if item.state.coverage_state==crate::candle_store::UpdateCoverageState::ProviderGapExcluded {"provider_row_excluded"} else {"provider_row_pending"}.into()} else {item.state.last_error_class.clone()},
+                ),
             );
         }
     }
@@ -148,10 +144,7 @@ pub(super) fn complete(
     } else { false };
     let stored = crate::candle_csv::read(&path)?;
     let in_range = |row: &&crate::candle_csv::Row| {
-        chrono::DateTime::from_timestamp(row.candle.ts, 0).is_some_and(|at| {
-            let date = at.date_naive().to_string();
-            date >= plan.start && date <= plan.end
-        })
+        candle_date_in_range(&row.candle, &plan.start, &plan.end)
     };
     anyhow::ensure!(stored.iter().find(in_range).is_some() || has_gaps,
         "ls_no_data_without_proof: no stored period rows in requested range");

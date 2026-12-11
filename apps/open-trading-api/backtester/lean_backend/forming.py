@@ -1,6 +1,7 @@
 """C2 projection of stored lower rows, using the Rust forming_series contract."""
 import csv
 from bisect import bisect_left, bisect_right
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -11,8 +12,34 @@ from .historical_store import HistoricalCandleStore
 PERIOD_SECONDS = {'1d': 86400, '1w': 604800, '1mo': 2592000, '1y': 31536000}
 
 
+@dataclass(frozen=True)
+class MarketFormingSpec:
+    """시장별 forming 입력 규약 — 시장 차이는 이 표의 값뿐이다."""
+    minute_zone: ZoneInfo
+    daily_bucket_zone: ZoneInfo
+    lean_dir: str
+    lower_labels_are_starts: bool
+    filter_native_starts: bool
+
+
+MARKET_FORMING_SPECS = {
+    # US 봉은 구간 시작 라벨이고, 네이티브 분봉도 백테스트 시작 라벨만 쓴다.
+    'us': MarketFormingSpec(ZoneInfo('America/New_York'), ZoneInfo('America/New_York'),
+                            'usa', True, True),
+    # 국장 봉은 구간 종료 라벨이고 LEAN 디렉터리는 krx 다.
+    'krx': MarketFormingSpec(ZoneInfo('Asia/Seoul'), UTC, 'krx', False, False),
+}
+MARKET_FORMING_SPECS['kr'] = MARKET_FORMING_SPECS['krx']
+
+
+def market_forming_spec(market):
+    """표에 없는 시장은 기존처럼 국장 규약으로 다룬다."""
+    return MARKET_FORMING_SPECS.get(market, MARKET_FORMING_SPECS['krx'])
+
+
 def forming_rows(base, lower, timeframe, base_timeframe, market, native_labels=()):
     """Return (base timestamp, OHLCV); never consume a later lower timestamp."""
+    spec = market_forming_spec(market)
     width = lambda tf: PERIOD_SECONDS.get(tf, int(tf[:-1]) * 60 if tf.endswith('m') else 0)
     if width(timeframe) <= width(base_timeframe):
         return []
@@ -20,11 +47,14 @@ def forming_rows(base, lower, timeframe, base_timeframe, market, native_labels=(
     anchor = None
     def bucket(stamp):
         if seconds:
-            source = stamp - width(base_timeframe) if market == 'us' else stamp
+            source = stamp - width(base_timeframe) if spec.lower_labels_are_starts else stamp
             origin = 0 if anchor is None else anchor
-            return origin + (source - origin if market == 'us' else source - origin - 1) // seconds * seconds
-        at = datetime.fromtimestamp(stamp, ZoneInfo('America/New_York') if market == 'us'
-                                    else ZoneInfo('Asia/Seoul') if base_timeframe.endswith('m') else UTC)
+            adjust = 0 if spec.lower_labels_are_starts else 1
+            return origin + (source - origin - adjust) // seconds * seconds
+        at = datetime.fromtimestamp(
+            stamp,
+            spec.minute_zone if base_timeframe.endswith('m') else spec.daily_bucket_zone,
+        )
         if timeframe == '1d': return at.year, at.month, at.day
         if timeframe == '1w': return at.isocalendar()[:2]
         if timeframe == '1mo': return at.year, at.month
@@ -33,12 +63,12 @@ def forming_rows(base, lower, timeframe, base_timeframe, market, native_labels=(
     lower_stamps = [row[0] for row in lower] if seconds else []
     for stamp in base:
         if seconds:
-            count = bisect_right(native_labels, stamp - seconds if market == 'us' else stamp)
+            count = bisect_right(native_labels, stamp - seconds if spec.lower_labels_are_starts else stamp)
             anchor = native_labels[count - 1] if count else None
             expected = bucket(stamp)
             if key != expected:
                 key, priced, last, volume = None, None, None, 0
-                cursor = (bisect_left(lower_stamps, expected + width(base_timeframe)) if market == 'us'
+                cursor = (bisect_left(lower_stamps, expected + width(base_timeframe)) if spec.lower_labels_are_starts
                           else bisect_right(lower_stamps, expected))
         while cursor < len(lower) and lower[cursor][0] <= stamp:
             at, values = lower[cursor]
@@ -58,8 +88,9 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
                           market, equity_reader):
     """Use the already projected primary clock and the same lower-row readers."""
     from kis_backtest.codegen.generator import LeanCodeGenerator
+    spec = market_forming_spec(market)
     daily = base_timeframe in PERIOD_SECONDS
-    clock = UTC if daily else ZoneInfo('America/New_York' if market == 'us' else 'Asia/Seoul')
+    clock = UTC if daily else spec.minute_zone
     for (target, timeframe), kinds in references.items():
         if 'forming' not in kinds:
             continue
@@ -79,7 +110,7 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
                     path = workspace.data_dir / 'auxiliary' / key / f'{symbol.lower()}.csv'
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text('')
-            primary = workspace.data_dir / 'equity' / ('usa' if market == 'us' else 'krx') / ('daily' if daily else 'minute') / f'{symbol.lower()}.csv'
+            primary = workspace.data_dir / 'equity' / spec.lean_dir / ('daily' if daily else 'minute') / f'{symbol.lower()}.csv'
             base, base_rows, labels = [], [], {}
             for cols in csv.reader(primary.open()):
                 fmt = '%Y%m%d' if len(cols[0]) == 8 else '%Y%m%d %H:%M:%S' if len(cols[0]) == 17 else '%Y%m%d %H:%M'
@@ -121,7 +152,7 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
                         native_labels = (await store.native_minute_labels(
                             market, source, timeframe, start_date=start, end_date=end,
                         ) if dated else await store.native_minute_labels(market, source, timeframe))
-                        if market == 'us':
+                        if spec.filter_native_starts:
                             from .equity_data import us_backtest_minute_start
                             native_labels = [at for at in native_labels if us_backtest_minute_start(datetime.fromtimestamp(at, clock))]
                     except (RuntimeError, ValueError) as error:
