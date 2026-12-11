@@ -105,6 +105,12 @@ if [[ -d "${WTS_ROOT}/apps/open-trading-api/frontend-shared" ]]; then
 else
   echo "⏭️ frontend-shared cross-repo drift: 형제 WTS 경로 없음 — 건너뜀"
 fi
+if [[ -f "${WTS_ROOT}/apps/open-trading-api/contracts/ls-coordinator-shared-contract.json" ]]; then
+  run_step "ls-coordinator-shared-contract cross-repo drift" \
+    bash "${ROOT}/apps/open-trading-api/scripts/check-ls-coordinator-contract-drift.sh" "${WTS_ROOT}"
+else
+  echo "⏭️ ls-coordinator-shared-contract cross-repo drift: 형제 WTS 계약 파일 없음 — 건너뜀"
+fi
 
 if [[ "${validation_mode}" == "baseline" ]]; then
   run_step "시간대 행렬 (FAST, 기존 기본 판정)" \
@@ -117,6 +123,7 @@ else
 fi
 
 shell_tests=(
+  ls-coordinator-contract-drift.test.sh
   monitor-candle-store-quality.test.sh
   nxt-archive-status.test.sh
   runtime-entrypoint-templates.test.sh

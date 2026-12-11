@@ -65,6 +65,9 @@ func (c *Coordinator) setPool(pool *credentialPool) {
 						if old.circuitOpen.After(current.circuitOpen) {
 							current.circuitOpen = old.circuitOpen
 						}
+						if old.responseReady.After(current.responseReady) {
+							current.responseReady = old.responseReady
+						}
 						delete(states, tr)
 					}
 				}
@@ -103,6 +106,11 @@ func (c *Coordinator) choosePool(queue []*pending, states map[string]*trState, n
 				continue
 			}
 			at := state.nextAllowed
+			if p.lane != LaneExecution {
+				if ready := responseDue(state, now); ready.After(at) {
+					at = ready
+				}
+			}
 			if state.circuitOpen.After(at) {
 				at = state.circuitOpen
 			}
@@ -130,9 +138,9 @@ func (c *Coordinator) choosePool(queue []*pending, states map[string]*trState, n
 
 // A held permit excludes subsequent grants on the same (key, TR) while token
 // preparation is pending. The durable send timestamp, not the early grant,
-// starts the next interval. Release ownership at this send boundary so response
-// latency does not serialize subsequent requests on the same (key, TR).
-func (c *Coordinator) BeginSend(permit Permit, key string) error {
+// starts the next interval. Prepared ownership is released here; read responses
+// have their separate bounded completion gate so execution grants stay unchanged.
+func (c *Coordinator) BeginSend(permit Permit, key string, deadline time.Time) error {
 	err := errors.New("coordinator stopped")
 	persisted := c.stateOp(func(states map[string]*trState) {
 		state := poolState(states, permit.KeyID, permit.TR)
@@ -157,6 +165,12 @@ func (c *Coordinator) BeginSend(permit Permit, key string) error {
 		state := poolState(states, permit.KeyID, permit.TR)
 		// Disk latency cannot compress actual sends after the durable boundary.
 		state.nextAllowed = time.Now().Add(c.rates[permit.TR])
+		if guardsResponse(permit.Lane) {
+			if deadline.IsZero() {
+				deadline = time.Now().Add(brokerHTTPTimeout)
+			}
+			state.inFlightID, state.inFlightUntil = permit.ID, deadline
+		}
 		if permit.held && state.owner == permit.ID {
 			state.owner = ""
 		}
