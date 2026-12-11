@@ -256,6 +256,14 @@ fn is_generation_busy(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind == ErrorKind::GenerationBusy)
 }
 
+fn is_capacity_exceeded(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<StoreError>()
+            .is_some_and(|e| e.kind == ErrorKind::CapacityExceeded)
+    })
+}
+
 fn tag_pre_commit_busy<T>(result: Result<T>) -> Result<T> {
     result.map_err(|error| {
         if is_generation_busy(&error) && error.downcast_ref::<PreCommitGenerationBusy>().is_none() {
@@ -770,13 +778,29 @@ pub(crate) fn check_readable_with_reusable_view(
         }
         bail!("recovery_pending: {c}");
     }
-    check_transaction_data_with_csv_sha_inner(
-        root,
-        &c,
-        view,
-        |_| Ok(csv_sha.map(str::to_owned)),
-        true,
-    )
+    let check = || {
+        check_transaction_data_with_csv_sha_inner(
+            root,
+            &c,
+            view,
+            |_| Ok(csv_sha.map(str::to_owned)),
+            true,
+        )
+    };
+    let mut result = check();
+    // One reused view serves a whole scan. Pages of finished coordinates stay
+    // cached for speed, but are released once the budget is exhausted (one
+    // retry) or half used, so a long scan cannot starve concurrent users.
+    if result.as_ref().err().is_some_and(is_capacity_exceeded) {
+        view.release_cached_metadata_pages()?;
+        result = check();
+    }
+    if owner.metadata.remaining() < owner.caps.max_metadata_lock_pin_cache_bytes / 2 {
+        let release = view.release_cached_metadata_pages();
+        result?;
+        return Ok(release?);
+    }
+    result
 }
 
 fn read_owner(root: &str, c: &str) -> Result<Option<std::sync::Arc<StoreHandle>>> {

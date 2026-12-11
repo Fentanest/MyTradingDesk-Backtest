@@ -1939,3 +1939,114 @@ async fn l9_recheck_tick_absorbs_transient_generation_busy() {
     recheck::tick_once_async(&state, now).await.unwrap();
     thread.join().unwrap();
 }
+
+fn l9_commit_us_row(
+    owner: &std::sync::Arc<crate::series_ledger_store::StoreHandle>,
+    root: &str,
+    obs: &Observation,
+    price: f64,
+) {
+    let path = canonical_path(root, obs).unwrap();
+    let ts = NaiveDate::from_ymd_opt(2026, 9, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    let rows = vec![crate::candle_csv::Row::legacy(crate::candle::Candle::new(
+        ts, price, price + 1.0, price - 1.0, price, 10.0,
+    ))];
+    let permit = owner.try_new_write().unwrap();
+    let lock = crate::backfill_util::file_lock(&path);
+    let _csv = lock.try_lock().unwrap();
+    crate::candle_wal::commit_new(&permit, root, &path, &rows).unwrap();
+}
+
+// Root cause of the US summary 503: one reused ReadView pinned every scanned
+// coordinate's metadata page and exhausted the metadata budget.
+#[test]
+fn l9_summary_scan_releases_metadata_pages_between_coordinates() {
+    use crate::series_ledger_store::{Caps, StoreHandle};
+    const N: usize = 12;
+    let (_fixture, handle, root) = crate::series_ledger_store::test_empty_physical_store();
+    initialize(&root);
+    let now = DateTime::parse_from_rfc3339("2026-10-25T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut buckets = HashSet::new();
+    let mut observations = Vec::new();
+    for value in 0..10_000 {
+        let symbol = format!("ZZ{value:05}");
+        let obs = l9_us_bad_observation(&root, &symbol, "2026-09-02");
+        let path = canonical_path(&root, &obs).unwrap();
+        let c = crate::candle_wal::coordinate(&root, &path).unwrap();
+        if buckets.insert(crate::candle_csv::sha(c.as_bytes())[..2].to_owned()) {
+            observations.push(obs);
+        }
+        if observations.len() == N {
+            break;
+        }
+    }
+    assert_eq!(observations.len(), N);
+    for obs in &observations {
+        record(&root, obs.clone(), now).unwrap();
+        l9_commit_us_row(&handle, &root, obs, 100.0);
+    }
+    // Measure the fixed footprint with a view open and the footprint with one
+    // page pinned, then allow only ~2 pages: N pinned pages cannot fit.
+    let view = handle.try_read_view().unwrap();
+    let base = handle.memory_usage().0;
+    let first = canonical_path(&root, &observations[0]).unwrap();
+    view.coordinate(&crate::candle_wal::coordinate(&root, &first).unwrap()).unwrap();
+    let per_page = handle.memory_usage().0 - base;
+    assert!(per_page > 0);
+    drop(view);
+    drop(handle);
+    let caps = Caps {
+        max_metadata_lock_pin_cache_bytes: base + per_page * 2 + per_page / 2,
+        ..Caps::default()
+    };
+    let bounded = StoreHandle::open_owner(
+        Path::new(&root),
+        &caps,
+        std::sync::Arc::new(crate::data_integrity_ledger::series_identity_for_store_ref),
+    )
+    .unwrap();
+    let idle = bounded.memory_usage().0;
+    let filter = Filter { market: Some("us".into()), ..Default::default() };
+    let result = summary(&root, &filter, now).unwrap();
+    assert_eq!(result["unhandled_count"], N);
+    assert_eq!(bounded.memory_usage().0, idle, "pages must not stay pinned");
+}
+
+#[test]
+fn l9_reused_view_still_fails_closed_on_real_damage() {
+    let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    initialize(&root);
+    let now = DateTime::parse_from_rfc3339("2026-10-25T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let aapl = l9_us_bad_observation(&root, "AAPL", "2026-09-02");
+    let msft = l9_us_bad_observation(&root, "MSFT", "2026-09-02");
+    for obs in [&aapl, &msft] {
+        record(&root, obs.clone(), now).unwrap();
+        l9_commit_us_row(&owner, &root, obs, 100.0);
+    }
+    let filter = Filter { market: Some("us".into()), ..Default::default() };
+    summary(&root, &filter, now).unwrap();
+    let path = canonical_path(&root, &msft).unwrap();
+    let ts = NaiveDate::from_ymd_opt(2026, 9, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    // A validly sealed row that differs from the WAL/ledger image.
+    let damaged = crate::candle_csv::Row::legacy(crate::candle::Candle::new(
+        ts, 150.0, 151.0, 149.0, 150.0, 10.0,
+    ))
+    .encode();
+    crate::backfill_util::write_atomic(&path, &damaged).unwrap();
+    let error = summary(&root, &filter, now).unwrap_err();
+    assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+}

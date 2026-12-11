@@ -82,7 +82,10 @@ fn reply(result: Result<Value>) -> Reply {
                     (StatusCode::TOO_MANY_REQUESTS, msg.as_str())
                 }
                 // Never leak paths or lower-level error strings to public APIs.
-                _ => (StatusCode::SERVICE_UNAVAILABLE, "badrow_state_unavailable"),
+                _ => {
+                    tracing::warn!(error = %format!("{e:#}"), "provider-bad-rows request mapped to 503");
+                    (StatusCode::SERVICE_UNAVAILABLE, "badrow_state_unavailable")
+                }
             };
             (
                 status,
