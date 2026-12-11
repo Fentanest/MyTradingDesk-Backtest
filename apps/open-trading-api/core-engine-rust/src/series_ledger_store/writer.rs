@@ -22,7 +22,13 @@ use crate::{
     data_integrity_ledger::{project_wal_coordinate, ReconcileLimits, SeriesScanStats},
 };
 use chrono::{DateTime, Utc};
-use std::{io, path::Path, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+    path::Path,
+    sync::Arc,
+    time::Instant,
+};
 
 /// Fresh-install bootstrap: only a genuinely empty installation may start as
 /// physical-v2. An existing legacy store (CSV or ledger present) or a store
@@ -234,6 +240,7 @@ struct Latest {
     active: ActiveV2,
     root: MetadataRootV2,
     page: MetadataPageV2,
+    page_stamp: paths::FileStamp,
     page_index: usize,
 }
 
@@ -285,6 +292,7 @@ fn latest(handle: &StoreHandle, coordinate: &str, metrics: &mut HotWriteMetrics)
         active,
         root,
         page,
+        page_stamp: page_raw.stamp,
         page_index,
     })
 }
@@ -482,6 +490,157 @@ fn prepare_existing(
     })
 }
 
+struct VerifiedBucket {
+    path: String,
+    sha256: String,
+    stamp: paths::FileStamp,
+    entries: Vec<(Arc<str>, Arc<Identity>)>,
+    cost: usize,
+}
+
+/// Per-handle record of the 256 metadata pages already SHA-256/decode
+/// verified for one ledger epoch. A page is trusted again only while its
+/// referenced path+sha256 are unchanged AND a no-follow `fstatat` stamp
+/// (dev/inode/len/mtime/ctime) still equals the stamp taken while it was read.
+/// Any mismatch or error falls back to the full read+verify (fail-closed).
+pub(crate) struct VerifiedMetadataIndex {
+    ledger_epoch: String,
+    buckets: Vec<Option<VerifiedBucket>>,
+    total_series: usize,
+    store_refs: HashMap<Arc<str>, usize>,
+    identities: BTreeMap<Arc<Identity>, usize>,
+    estimated_bytes: usize,
+}
+
+impl VerifiedMetadataIndex {
+    /// Retained only while its own estimate stays within the cap; otherwise
+    /// the caller drops it and the next commit does the full uncached scan.
+    pub(crate) fn retainable(&self, budget_cap: usize) -> bool {
+        self.estimated_bytes <= budget_cap
+    }
+    #[cfg(test)]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes
+    }
+    fn new(ledger_epoch: &str) -> Self {
+        Self {
+            ledger_epoch: ledger_epoch.to_owned(),
+            buckets: (0..256).map(|_| None).collect(),
+            total_series: 0,
+            store_refs: HashMap::new(),
+            identities: BTreeMap::new(),
+            estimated_bytes: std::mem::size_of::<Self>() + 256 * std::mem::size_of::<Option<VerifiedBucket>>(),
+        }
+    }
+    fn remove_bucket(&mut self, index: usize) {
+        let Some(old) = self.buckets[index].take() else {
+            return;
+        };
+        self.estimated_bytes = self.estimated_bytes.saturating_sub(old.cost);
+        self.total_series = self.total_series.saturating_sub(old.entries.len());
+        for (store_ref, identity) in old.entries {
+            if let Some(count) = self.store_refs.get_mut(&store_ref) {
+                *count -= 1;
+                if *count == 0 {
+                    self.store_refs.remove(&store_ref);
+                }
+            }
+            if let Some(count) = self.identities.get_mut(&identity) {
+                *count -= 1;
+                if *count == 0 {
+                    self.identities.remove(&identity);
+                }
+            }
+        }
+    }
+    fn replace_bucket(
+        &mut self,
+        index: usize,
+        reference: &PageRefV2,
+        stamp: paths::FileStamp,
+        page: &MetadataPageV2,
+    ) -> Result<()> {
+        self.remove_bucket(index);
+        let total = self
+            .total_series
+            .checked_add(page.entries.len())
+            .ok_or_else(|| StoreError::new(ErrorKind::CapacityExceeded, "series count"))?;
+        let mut cost = reference.path.len() + reference.sha256.len() + 128;
+        let mut entries = Vec::with_capacity(page.entries.len());
+        for entry in &page.entries {
+            let store_ref: Arc<str> = Arc::from(entry.store_ref.as_str());
+            let identity = Arc::new(entry.identity());
+            // store_ref and Identity are each allocated once and shared by the
+            // bucket list and the maps; 160 B covers map/Arc/Vec overhead.
+            cost += std::mem::size_of::<Identity>()
+                + store_ref.len()
+                + identity.asset.len()
+                + identity.market.len()
+                + identity.venue.len()
+                + identity.symbol.len()
+                + identity.timeframe.len()
+                + 160;
+            *self.store_refs.entry(store_ref.clone()).or_insert(0) += 1;
+            *self.identities.entry(identity.clone()).or_insert(0) += 1;
+            entries.push((store_ref, identity));
+        }
+        self.total_series = total;
+        self.estimated_bytes = self.estimated_bytes.saturating_add(cost);
+        self.buckets[index] = Some(VerifiedBucket {
+            path: reference.path.clone(),
+            sha256: reference.sha256.clone(),
+            stamp,
+            entries,
+            cost,
+        });
+        Ok(())
+    }
+}
+
+fn refresh_index(
+    handle: &StoreHandle,
+    latest: &Latest,
+    idx: &mut VerifiedMetadataIndex,
+    metrics: &mut HotWriteMetrics,
+) -> Result<()> {
+    for (index, reference) in latest.root.pages.iter().enumerate() {
+        if index == latest.page_index {
+            let same = idx.buckets[index].as_ref().is_some_and(|b| {
+                b.path == reference.path && b.sha256 == reference.sha256 && b.stamp == latest.page_stamp
+            });
+            if !same {
+                idx.replace_bucket(index, reference, latest.page_stamp, &latest.page)?;
+            }
+            continue;
+        }
+        if let Some(cached) = idx.buckets[index]
+            .as_ref()
+            .filter(|b| b.path == reference.path && b.sha256 == reference.sha256)
+        {
+            let current = handle.namespace.stat_regular(
+                &reference.path,
+                handle.uid,
+                handle.caps.max_metadata_page_bytes,
+            )?;
+            if current == cached.stamp {
+                continue;
+            }
+        }
+        let raw = handle.namespace.read(
+            &reference.path,
+            handle.uid,
+            handle.caps.max_metadata_page_bytes,
+        )?;
+        metrics.metadata_page_reads += 1;
+        if raw.sha256 != reference.sha256 {
+            return Err(format::invalid("metadata page digest"));
+        }
+        let page = decode_page(&raw.bytes, &handle.caps)?.0;
+        idx.replace_bucket(index, reference, raw.stamp, &page)?;
+    }
+    Ok(())
+}
+
 fn validate_new_identity_and_count(
     handle: &StoreHandle,
     latest: &Latest,
@@ -489,38 +648,34 @@ fn validate_new_identity_and_count(
     coordinate: &str,
     metrics: &mut HotWriteMetrics,
 ) -> Result<()> {
-    let mut total = 0usize;
-    for (index, reference) in latest.root.pages.iter().enumerate() {
-        let page = if index == latest.page_index {
-            latest.page.clone()
-        } else {
-            let raw = handle.namespace.read(
-                &reference.path,
-                handle.uid,
-                handle.caps.max_metadata_page_bytes,
-            )?;
-            metrics.metadata_page_reads += 1;
-            if raw.sha256 != reference.sha256 {
-                return Err(format::invalid("metadata page digest"));
-            }
-            decode_page(&raw.bytes, &handle.caps)?.0
-        };
-        total = total
-            .checked_add(page.entries.len())
-            .ok_or_else(|| StoreError::new(ErrorKind::CapacityExceeded, "series count"))?;
-        for entry in &page.entries {
-            if entry.store_ref == coordinate || entry.identity() == *identity {
-                return Err(StoreError::new(
-                    ErrorKind::IdentityMismatch,
-                    "new coordinate collides with existing store_ref/identity",
-                ));
-            }
-        }
+    let budget_cap = handle.caps.max_metadata_lock_pin_cache_bytes;
+    let mut guard = handle
+        .metadata_index
+        .lock()
+        .map_err(|_| StoreError::new(ErrorKind::OwnerMismatch, "metadata index poisoned"))?;
+    // Taking the index out means every early error leaves the slot empty.
+    let mut idx = match guard.take() {
+        Some(idx) if idx.ledger_epoch == latest.active.ledger_epoch => idx,
+        _ => VerifiedMetadataIndex::new(&latest.active.ledger_epoch),
+    };
+    if let Err(error) = refresh_index(handle, latest, &mut idx, metrics) {
+        return Err(error);
     }
-    if total >= handle.caps.max_series {
-        return Err(StoreError::new(ErrorKind::CapacityExceeded, "series cap"));
+    let verdict = if idx.store_refs.contains_key(coordinate) || idx.identities.contains_key(identity) {
+        Err(StoreError::new(
+            ErrorKind::IdentityMismatch,
+            "new coordinate collides with existing store_ref/identity",
+        ))
+    } else if idx.total_series >= handle.caps.max_series {
+        Err(StoreError::new(ErrorKind::CapacityExceeded, "series cap"))
+    } else {
+        Ok(())
+    };
+    // The snapshot is fully verified even when the candidate is rejected.
+    if idx.retainable(budget_cap) {
+        *guard = Some(idx);
     }
-    Ok(())
+    verdict
 }
 
 #[allow(clippy::too_many_arguments)]
