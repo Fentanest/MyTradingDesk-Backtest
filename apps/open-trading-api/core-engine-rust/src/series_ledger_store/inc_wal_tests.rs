@@ -2417,7 +2417,7 @@ fn wf1_warm_cache_fails_closed_on_unchanged_bucket_delete_tamper_fault_and_inval
     commit(&data, &handle, &c3, &rows(&data, &c3, DAY)).unwrap();
     assert_eq!(wf1_trace_pages().len(), 256);
 
-    // The index is retained only within half the metadata pin budget; a cap
+    // The index is retained only within the metadata cache budget; a cap
     // below its estimate means "do not retain" (uncached scan next commit).
     let estimated = handle
         .metadata_index
@@ -2429,8 +2429,14 @@ fn wf1_warm_cache_fails_closed_on_unchanged_bucket_delete_tamper_fault_and_inval
     let index = handle.metadata_index.lock().unwrap();
     let index = index.as_ref().unwrap();
     assert!(estimated > 0);
-    assert!(index.retainable(handle.caps.max_metadata_lock_pin_cache_bytes / 2));
+    assert!(index.retainable(handle.caps.max_metadata_lock_pin_cache_bytes));
     assert!(!index.retainable(estimated - 1));
+    // Empty 256-bucket skeleton + 100k coordinates (Identity + 160 B overhead +
+    // 128 B of strings each) must still fit the default cache budget (stay warm).
+    assert!(
+        estimated + 100_000 * (std::mem::size_of::<Identity>() + 160 + 128)
+            <= Caps::default().max_metadata_lock_pin_cache_bytes
+    );
 }
 
 #[test]

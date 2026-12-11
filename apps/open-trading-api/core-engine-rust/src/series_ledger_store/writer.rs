@@ -494,7 +494,7 @@ struct VerifiedBucket {
     path: String,
     sha256: String,
     stamp: paths::FileStamp,
-    entries: Vec<(Arc<str>, Identity)>,
+    entries: Vec<(Arc<str>, Arc<Identity>)>,
     cost: usize,
 }
 
@@ -508,7 +508,7 @@ pub(crate) struct VerifiedMetadataIndex {
     buckets: Vec<Option<VerifiedBucket>>,
     total_series: usize,
     store_refs: HashMap<Arc<str>, usize>,
-    identities: BTreeMap<Identity, usize>,
+    identities: BTreeMap<Arc<Identity>, usize>,
     estimated_bytes: usize,
 }
 
@@ -569,15 +569,17 @@ impl VerifiedMetadataIndex {
         let mut entries = Vec::with_capacity(page.entries.len());
         for entry in &page.entries {
             let store_ref: Arc<str> = Arc::from(entry.store_ref.as_str());
-            let identity = entry.identity();
-            // Two map entries plus the bucket copy, with conservative overhead.
-            cost += 3 * (store_ref.len()
+            let identity = Arc::new(entry.identity());
+            // store_ref and Identity are each allocated once and shared by the
+            // bucket list and the maps; 160 B covers map/Arc/Vec overhead.
+            cost += std::mem::size_of::<Identity>()
+                + store_ref.len()
                 + identity.asset.len()
                 + identity.market.len()
                 + identity.venue.len()
                 + identity.symbol.len()
                 + identity.timeframe.len()
-                + 160);
+                + 160;
             *self.store_refs.entry(store_ref.clone()).or_insert(0) += 1;
             *self.identities.entry(identity.clone()).or_insert(0) += 1;
             entries.push((store_ref, identity));
@@ -646,7 +648,7 @@ fn validate_new_identity_and_count(
     coordinate: &str,
     metrics: &mut HotWriteMetrics,
 ) -> Result<()> {
-    let budget_cap = handle.caps.max_metadata_lock_pin_cache_bytes / 2;
+    let budget_cap = handle.caps.max_metadata_lock_pin_cache_bytes;
     let mut guard = handle
         .metadata_index
         .lock()
