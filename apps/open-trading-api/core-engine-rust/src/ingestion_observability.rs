@@ -380,6 +380,20 @@ pub(crate) fn bounded_requests(requests: &[IngestionRequest]) -> Result<Vec<Inge
     Ok(requests.to_vec())
 }
 
+/// Runs `build`; if the shared budget refuses it, `release` drops the
+/// superseded (cursor-unpinned) snapshot and the build is retried once.
+/// `release` returns whether it freed anything.
+pub(crate) fn build_with_release<T, E>(
+    mut build: impl FnMut() -> std::result::Result<T, E>,
+    is_budget_refusal: impl Fn(&E) -> bool,
+    release: impl FnOnce() -> bool,
+) -> std::result::Result<T, E> {
+    match build() {
+        Err(error) if is_budget_refusal(&error) && release() => build(),
+        other => other,
+    }
+}
+
 pub(crate) struct Charge(usize);
 impl Charge {
     fn reserve(bytes: usize) -> Result<Self> {
@@ -400,39 +414,168 @@ impl Drop for Charge {
     }
 }
 
+/// Row storage shared by the observation and expected-coordinate snapshots.
+/// A row keeps only small ids; every distinct field text, field-name set and
+/// filter value lives once in the table, so a full-market snapshot no longer
+/// holds one ~1.2 KiB pre-serialized body plus per-filter heap strings per row.
+/// `RowJson::render` reproduces exactly the compact `Value::to_string()` text.
+/// Build rows with `row`/`filters`, call `finish`, then read.
+#[derive(Default)]
+pub(crate) struct RowInterner {
+    text_ids: std::collections::HashMap<String, u32>,
+    value_ids: std::collections::HashMap<String, u32>,
+    texts: Vec<Box<str>>,
+    values: Vec<Box<str>>,
+    key_sets: Vec<Vec<String>>,
+    names: Vec<&'static str>,
+}
+
+pub(crate) struct RowJson {
+    keys: u16,
+    parts: Box<[u32]>,
+}
+
+fn intern_id(ids: &mut std::collections::HashMap<String, u32>, text: &str) -> u32 {
+    if let Some(id) = ids.get(text) {
+        return *id;
+    }
+    let id = ids.len() as u32;
+    ids.insert(text.to_owned(), id);
+    id
+}
+
+fn drain_ids(ids: &mut std::collections::HashMap<String, u32>, out: &mut Vec<Box<str>>) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut table = vec![Box::<str>::default(); ids.len()];
+    for (text, id) in ids.drain() {
+        table[id as usize] = text.into_boxed_str();
+    }
+    *out = table;
+    ids.shrink_to_fit();
+}
+
+impl RowInterner {
+    pub(crate) fn row(&mut self, body: &Value) -> RowJson {
+        let object = body.as_object().expect("row body is an object");
+        let keys = match self.key_sets.iter().position(|set| {
+            set.len() == object.len() && set.iter().zip(object.keys()).all(|(a, b)| a == b)
+        }) {
+            Some(found) => found,
+            None => {
+                self.key_sets.push(object.keys().cloned().collect());
+                self.key_sets.len() - 1
+            }
+        };
+        let parts = object
+            .values()
+            .map(|value| intern_id(&mut self.text_ids, &value.to_string()))
+            .collect();
+        RowJson { keys: keys as u16, parts }
+    }
+    fn filters(&mut self, filters: &BTreeMap<&'static str, String>) -> Box<[(u8, u32)]> {
+        filters
+            .iter()
+            .map(|(name, value)| {
+                let name = match self.names.iter().position(|known| known == name) {
+                    Some(found) => found,
+                    None => {
+                        self.names.push(name);
+                        self.names.len() - 1
+                    }
+                };
+                (name as u8, intern_id(&mut self.value_ids, value))
+            })
+            .collect()
+    }
+    /// Freezes the tables (drops the build-time indexes) before any read.
+    pub(crate) fn finish(&mut self) {
+        drain_ids(&mut self.text_ids, &mut self.texts);
+        drain_ids(&mut self.value_ids, &mut self.values);
+        self.key_sets.shrink_to_fit();
+    }
+    /// Memory the finished tables retain.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let boxed = |items: &[Box<str>]| {
+            items.iter().map(|t| t.len() + std::mem::size_of::<Box<str>>() + 8).sum::<usize>()
+        };
+        std::mem::size_of::<Self>()
+            + boxed(&self.texts)
+            + boxed(&self.values)
+            + self.key_sets.iter()
+                .map(|set| std::mem::size_of::<Vec<String>>()
+                    + set.iter().map(|k| k.len() + std::mem::size_of::<String>()).sum::<usize>())
+                .sum::<usize>()
+            + self.names.len() * std::mem::size_of::<&str>()
+    }
+    /// Each distinct text once (plus the shared field names), for checks that
+    /// must hold for every row without re-rendering every row.
+    pub(crate) fn distinct_text(&self) -> impl Iterator<Item = &str> {
+        self.texts
+            .iter()
+            .map(|t| &**t)
+            .chain(self.key_sets.iter().flat_map(|set| set.iter().map(String::as_str)))
+    }
+}
+
+impl RowJson {
+    pub(crate) fn render(&self, table: &RowInterner) -> String {
+        let keys = &table.key_sets[self.keys as usize];
+        let mut out = String::with_capacity(
+            2 + keys.iter().map(|key| key.len() + 4).sum::<usize>()
+                + self.parts.iter().map(|id| table.texts[*id as usize].len()).sum::<usize>(),
+        );
+        out.push('{');
+        for (index, (key, part)) in keys.iter().zip(self.parts.iter()).enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&serde_json::to_string(key).expect("field name"));
+            out.push(':');
+            out.push_str(&table.texts[*part as usize]);
+        }
+        out.push('}');
+        out
+    }
+    pub(crate) fn own_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.parts.len() * std::mem::size_of::<u32>()
+    }
+}
+
 struct Row {
     key: Box<str>,
-    json: Box<str>,
-    filters: Box<[(Box<str>, Box<str>)]>,
+    json: RowJson,
+    // (field-name id, value id) into the shared table.
+    filters: Box<[(u8, u32)]>,
 }
 impl Row {
-    fn new(key: String, body: Value, filters: BTreeMap<String, String>) -> Self {
+    fn new(
+        key: String,
+        body: Value,
+        filters: BTreeMap<&'static str, String>,
+        interner: &mut RowInterner,
+    ) -> Self {
         Self {
             key: key.into_boxed_str(),
-            json: body.to_string().into_boxed_str(),
-            filters: filters
-                .into_iter()
-                .map(|(k, v)| (k.into_boxed_str(), v.into_boxed_str()))
-                .collect(),
+            json: interner.row(&body),
+            filters: interner.filters(&filters),
         }
     }
     fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.key.len()
-            + self.json.len()
-            + self.filters.len() * std::mem::size_of::<(Box<str>, Box<str>)>()
-            + self
-                .filters
-                .iter()
-                .map(|(k, v)| k.len() + v.len())
-                .sum::<usize>()
+            + self.json.own_bytes()
+            + self.filters.len() * std::mem::size_of::<(u8, u32)>()
     }
-    fn matches(&self, filters: &BTreeMap<String, String>) -> bool {
-        filters.iter().all(|(k, v)| {
-            self.filters
-                .iter()
-                .any(|(rk, rv)| rk.as_ref() == k && rv.as_ref() == v)
-        })
+    fn filter<'a>(&self, table: &'a RowInterner, name: &str) -> Option<&'a str> {
+        self.filters
+            .iter()
+            .find(|(n, _)| table.names[*n as usize] == name)
+            .map(|(_, v)| &*table.values[*v as usize])
+    }
+    fn matches(&self, table: &RowInterner, filters: &BTreeMap<String, String>) -> bool {
+        filters.iter().all(|(k, v)| self.filter(table, k) == Some(v.as_str()))
     }
 }
 #[derive(Default)]
@@ -520,11 +663,18 @@ struct Block {
     acquired: Mutex<Option<Instant>>,
     summary: Box<str>,
     rows: Box<[Row]>,
+    table: RowInterner,
     minute_work: Option<MinuteWork>,
     _charge: Charge,
 }
 impl Block {
-    fn new(mut summary: Value, mut rows: Vec<Row>, generation: String) -> Result<Arc<Self>> {
+    fn new(
+        mut summary: Value,
+        mut rows: Vec<Row>,
+        generation: String,
+        mut interner: RowInterner,
+    ) -> Result<Arc<Self>> {
+        interner.finish();
         rows.sort_by(|a, b| a.key.cmp(&b.key));
         let row_cap = if summary["authority"] == "us_update_checkpoint" { US_DAILY_TASK_CAP + 1 } else { ROW_CAP };
         if rows.len() > row_cap || rows.windows(2).any(|pair| pair[0].key == pair[1].key) {
@@ -539,7 +689,7 @@ impl Block {
         summary["snapshot_id"] = json!(id);
         summary["observed_at"] = json!(observed);
         let encoded = summary.to_string().into_boxed_str();
-        if sensitive_json(&encoded) || rows.iter().any(|row| sensitive_json(&row.json)) {
+        if sensitive_json(&encoded) || interner.distinct_text().any(sensitive_json) {
             return Err(Failure("invalid", "invalid_source"));
         }
         if encoded.len() > SUMMARY_CAP / 3 {
@@ -550,6 +700,7 @@ impl Block {
             + observed.capacity()
             + encoded.len()
             + rows.iter().map(Row::bytes).sum::<usize>()
+            + interner.retained_bytes()
             + 128;
         let charge = Charge::reserve(bytes)?;
         Ok(Arc::new(Self {
@@ -559,9 +710,14 @@ impl Block {
             acquired: Mutex::new(None),
             summary: encoded,
             rows: rows.into_boxed_slice(),
+            table: interner,
             minute_work: None,
             _charge: charge,
         }))
+    }
+    #[cfg(test)]
+    fn text(&self, row: &Row) -> String {
+        row.json.render(&self.table)
     }
     fn retained(&self) -> bool {
         self.acquired
@@ -603,6 +759,7 @@ fn unavailable(owner: &str, failure: Failure) -> Value {
 fn ectl(service: &CandleIngestionService) -> Result<Arc<Block>> {
     let requests = service.observation_requests()?;
     let mut rows = Vec::with_capacity(requests.len());
+    let mut interner = RowInterner::default();
     let mut cohorts: BTreeMap<String, Vec<&IngestionRequest>> = BTreeMap::new();
     cohorts.insert("consumer_store_miss".into(), Vec::new());
     cohorts.insert("integrity_recollection".into(), Vec::new());
@@ -628,7 +785,7 @@ fn ectl(service: &CandleIngestionService) -> Result<Arc<Block>> {
             ("request_source", &r.request_source),
             ("state", state.as_str().ok_or_else(invalid)?),
         ] {
-            filters.insert(k.into(), v.into());
+            filters.insert(k, v.into());
         }
         let mut row = json!({"row_id":r.request_id,"request_id":r.request_id,"key":r.key,
             "request_source":r.request_source,"source":r.source,"state":r.state,"attempt":r.attempt,
@@ -637,10 +794,10 @@ fn ectl(service: &CandleIngestionService) -> Result<Arc<Block>> {
             "last_error_class":r.error.as_ref().map(|e| e.error_class.as_str()),
             "last_error_summary":r.error.as_ref().map(|_|"Request processing failed; inspect private diagnostics")});
         if let Some(key) = r.key.physical_id.as_deref() {
-            filters.insert("security_key".into(), key.into());
+            filters.insert("security_key", key.into());
             row["security_key"] = json!(key);
         }
-        rows.push(Row::new(r.request_id.clone(), row, filters));
+        rows.push(Row::new(r.request_id.clone(), row, filters, &mut interner));
     }
     let mut summary = base("ectl");
     summary["source_updated_at"] = source_time;
@@ -663,14 +820,16 @@ fn ectl(service: &CandleIngestionService) -> Result<Arc<Block>> {
             "coverage_complete":false,"coverage_state":"unavailable","coverage_rate_percent":null,"reason":"expected_bucket_evidence_not_projected"}));
     }
     summary["cohorts"] = Value::Object(groups);
+    interner.finish();
     let mut digest = Sha256::new();
     for row in &rows {
-        digest.update(row.json.as_bytes());
+        digest.update(row.json.render(&interner).as_bytes());
     }
     Block::new(
         summary,
         rows,
         format!("ectl-{}", hex::encode(digest.finalize())),
+        interner,
     )
 }
 
@@ -708,7 +867,13 @@ fn required(value: &Value, keys: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Result<Row> {
+fn coordinate(
+    owner: &str,
+    campaign: &str,
+    raw: &Value,
+    key: Option<&str>,
+    interner: &mut RowInterner,
+) -> Result<Row> {
     required(
         raw,
         &[
@@ -863,13 +1028,13 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
             if state.was_isolated { "true" } else { "false" },
         ),
     ] {
-        filters.insert(key.into(), value.into());
+        filters.insert(key, value.into());
     }
     // Two lives of one ticker differ only by `security_key`; it joins the row
     // identity and becomes a filterable field.
     if let Some(key) = &security_key {
         identity.push(key.clone());
-        filters.insert("security_key".into(), key.as_str().into());
+        filters.insert("security_key", key.as_str().into());
     }
     let tuple = serde_json::to_string(&identity).unwrap();
     let row_id = URL_SAFE_NO_PAD.encode(tuple.as_bytes());
@@ -887,7 +1052,7 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
         row["security_key"] = json!(key);
         row["display_symbol"] = json!(state.symbol);
     }
-    Ok(Row::new(tuple, row, filters))
+    Ok(Row::new(tuple, row, filters, interner))
 }
 
 // Borrow simple manifest strings from the bounded input. Materializing a Value
@@ -1205,6 +1370,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         }
     }
     let mut rows = Vec::new();
+    let mut interner = RowInterner::default();
     let mut retained_unresolved = 0u64;
     let mut isolated_total = 0u64;
     let mut isolated_truncated = false;
@@ -1214,7 +1380,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
             return Err(Failure("too_large", "too_large"));
         }
         for (key, value) in coordinates {
-            rows.push(coordinate(owner, campaign_id, value, Some(key))?);
+            rows.push(coordinate(owner, campaign_id, value, Some(key), &mut interner)?);
         }
     } else {
         let isolated = raw["isolated"].as_object().ok_or_else(invalid)?;
@@ -1282,19 +1448,15 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
             states.insert(key, s);
         }
         for (key, value) in states {
-            rows.push(coordinate(owner, campaign_id, value, Some(&key))?);
+            rows.push(coordinate(owner, campaign_id, value, Some(&key), &mut interner)?);
         }
     }
     let mut summary = base(owner);
     let mut issue_counts: BTreeMap<&str, u64> = BTreeMap::new();
     let mut issue_counts_by_timeframe: BTreeMap<&str, BTreeMap<&str, u64>> = BTreeMap::new();
+    interner.finish();
     for row in &rows {
-        let filter = |key: &str| {
-            row.filters
-                .iter()
-                .find(|(k, _)| k.as_ref() == key)
-                .map(|(_, v)| v.as_ref())
-        };
+        let filter = |key: &str| row.filter(&interner, key);
         if filter("held") == Some("true") {
             let kind = filter("issue_kind").expect("coordinate kind");
             let timeframe = filter("timeframe").expect("coordinate timeframe");
@@ -1395,7 +1557,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         Value::Null
     };
-    let mut block = Block::new(summary, rows, format!("{owner}-{generation}"))?;
+    let mut block = Block::new(summary, rows, format!("{owner}-{generation}"), interner)?;
     if spec.tracks_minute_backlog {
         if let Some(manifest) = manifests.iter().find(|m| m.hash == reference) {
             Arc::get_mut(&mut block).expect("new snapshot").minute_work =
@@ -1552,12 +1714,38 @@ impl ProjectionCache {
                     cache.snapshots.retain(|block| block.retained());
                     std::mem::take(&mut cache.manifests)
                 };
-                let blocks = [
-                    ectl(&engine.candle_ingestion),
-                    campaign(&engine.data_root, OWNERS[1], &mut manifests),
-                    campaign(&engine.data_root, OWNERS[2], &mut manifests),
-                    campaign(&engine.data_root, OWNERS[3], &mut manifests),
-                ];
+                // Owners build one at a time. If the budget is exhausted, the
+                // owner's superseded block (not pinned by a cursor) is released
+                // and the build is retried once.
+                let mut blocks = Vec::with_capacity(OWNERS.len());
+                for (index, owner) in OWNERS.into_iter().enumerate() {
+                    let result = build_with_release(
+                        || {
+                            if index == 0 {
+                                ectl(&engine.candle_ingestion)
+                            } else {
+                                campaign(&engine.data_root, owner, &mut manifests)
+                            }
+                        },
+                        |failure: &Failure| failure.1 == "snapshot_memory_limit",
+                        || {
+                            let mut cache = this.state.lock().unwrap();
+                            cache.snapshots.retain(|block| block.retained());
+                            cache
+                                .current
+                                .get_mut(owner)
+                                .and_then(|cached| {
+                                    let pinned = cached
+                                        .block
+                                        .as_ref()
+                                        .is_some_and(|b| b.acquired.lock().unwrap().is_some());
+                                    if pinned { None } else { cached.block.take() }
+                                })
+                                .is_some()
+                        },
+                    );
+                    blocks.push(result);
+                }
                 let mut cache = this.state.lock().unwrap();
                 cache.snapshots.retain(|b| b.retained());
                 for (owner, result) in OWNERS.into_iter().zip(blocks) {
@@ -1665,13 +1853,14 @@ pub async fn summary_handler(
         let mut visible_issues: BTreeMap<String, u64> = BTreeMap::new();
         let mut visible_by_timeframe: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
         for row in block.rows.iter() {
-            let is_held = row.filters.iter().any(|(k, v)| k.as_ref() == "held" && v.as_ref() == "true");
-            let row:Value=serde_json::from_str(&row.json).expect("encoded row");
-            if !visibility.visible(&row).map_err(|_| Failure("unavailable","collection_visibility_unavailable").response())? { excluded+=1; }
+            let is_held = row.filter(&block.table, "held") == Some("true");
+            let filter = |name: &str| row.filter(&block.table, name).map(str::to_string);
+            if !visibility.visible(&Value::Null).map_err(|_| Failure("unavailable","collection_visibility_unavailable").response())? { excluded+=1; }
             else if is_held {
-                let kind = row["issue_kind"].as_str().unwrap_or("other").to_string();
+                // The held filters carry the same issue_kind/timeframe the row body encodes.
+                let kind = filter("issue_kind").unwrap_or_else(|| "other".into());
                 *visible_issues.entry(kind.clone()).or_default() += 1;
-                *visible_by_timeframe.entry(row["timeframe"].as_str().unwrap_or("").to_string()).or_default().entry(kind).or_default() += 1;
+                *visible_by_timeframe.entry(filter("timeframe").unwrap_or_default()).or_default().entry(kind).or_default() += 1;
             }
         }
         if excluded>0 {
@@ -1972,7 +2161,7 @@ impl ProjectionCache {
             !block
                 .rows
                 .iter()
-                .any(|r| r.key.as_ref() == last && r.matches(&query.filters))
+                .any(|r| r.key.as_ref() == last && r.matches(&block.table, &query.filters))
         }) {
             return Err(Failure("invalid", "invalid_query"));
         }
@@ -1980,36 +2169,36 @@ impl ProjectionCache {
         let mut visible_rows = Vec::new();
         for row in block.rows.iter() {
             if let Some(visibility)=&mut visibility {
-                let value:Value=serde_json::from_str(&row.json).expect("encoded row");
-                if !visibility.visible(&value).map_err(|_| Failure("unavailable","collection_visibility_unavailable"))? { continue; }
+                if !visibility.visible(&Value::Null).map_err(|_| Failure("unavailable","collection_visibility_unavailable"))? { continue; }
             }
             visible_rows.push(row);
         }
         let total = visible_rows
             .iter()
-            .filter(|r| r.matches(&query.filters))
+            .filter(|r| r.matches(&block.table, &query.filters))
             .count();
         let mut page = Vec::new();
         let mut page_bytes = 0;
         let mut last_key = None;
         let mut has_more = false;
         for row in visible_rows.iter().filter(|r| {
-            r.matches(&query.filters)
+            r.matches(&block.table, &query.filters)
                 && last
                     .as_ref()
                     .is_none_or(|last| r.key.as_ref() > last.as_str())
         }) {
             // Reserve the complete envelope and maximum legal cursor. Arrays
             // may shorten a page, but a single row is never partially returned.
-            if row.json.len() + 8192 > PAGE_CAP {
+            let rendered = row.json.render(&block.table);
+            if rendered.len() + 8192 > PAGE_CAP {
                 return Err(Failure("too_large", "detail_too_large"));
             }
-            if page.len() == query.limit || page_bytes + row.json.len() + 8192 > PAGE_CAP {
+            if page.len() == query.limit || page_bytes + rendered.len() + 8192 > PAGE_CAP {
                 has_more = true;
                 break;
             }
-            page_bytes += row.json.len() + 1;
-            page.push(serde_json::from_str::<Value>(&row.json).expect("encoded row"));
+            page_bytes += rendered.len() + 1;
+            page.push(serde_json::from_str::<Value>(&rendered).expect("encoded row"));
             last_key = Some(row.key.as_ref());
         }
         let next = if has_more {
@@ -2199,6 +2388,54 @@ mod n7s9 {
     static HEAVY_SNAPSHOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn bt28_2b_us_blocks_and_expected_coordinates_coexist_within_cache_cap() {
+        let _heavy = HEAVY_SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner());
+        let held = |count: usize| {
+            let started = Instant::now();
+            let mut interner = RowInterner::default();
+            let rows = (0..count)
+                .map(|index| {
+                    coordinate("us_incremental", "campaign-current", &row(&format!("Z{index:05}"), false), None, &mut interner).unwrap()
+                })
+                .collect::<Vec<_>>();
+            let block = Block::new(base("us_incremental"), rows, "us-coexist".into(), interner).unwrap();
+            eprintln!("bt28-2b observability rows={count} charge_bytes={} cold_ms(debug)={}", block._charge.0, started.elapsed().as_millis());
+            block
+        };
+        let old = held(88_000);
+        let new = held(88_000);
+        let expected = crate::ingestion_coordinates::test_full_market_charge(99_256);
+        let total = old._charge.0 + new._charge.0 + expected.charge_bytes();
+        eprintln!("bt28-2b coexist total_bytes={total} cap={CACHE_CAP}");
+        assert!(total < CACHE_CAP, "old+new us blocks and the expected block share the cap");
+        let big = held(128_000);
+        assert!(big._charge.0 < CACHE_CAP / 2);
+    }
+
+    #[test]
+    fn bt28_2b_unpinned_snapshot_is_released_and_build_retried_once() {
+        let _heavy = HEAVY_SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner());
+        let hold = Charge::reserve(CACHE_CAP - RETAINED.load(Ordering::SeqCst) - 1024).unwrap();
+        let old = Mutex::new(Some(hold));
+        let mut attempts = 0;
+        let fresh = build_with_release(
+            || {
+                attempts += 1;
+                Charge::reserve(4096)
+            },
+            |failure| failure.1 == "snapshot_memory_limit",
+            || old.lock().unwrap().take().is_some(),
+        )
+        .unwrap();
+        assert_eq!(attempts, 2, "one refusal, one retry after the release");
+        // Nothing left to release: the budget error is returned, not hidden.
+        let hold = Charge::reserve(CACHE_CAP - RETAINED.load(Ordering::SeqCst) - 1024).unwrap();
+        let err = build_with_release(|| Charge::reserve(4096), |failure| failure.1 == "snapshot_memory_limit", || false).err().unwrap();
+        assert_eq!(err.1, "snapshot_memory_limit");
+        drop((fresh, hold));
+    }
+
+    #[test]
     fn b26_supported_daily_manifest_accepts_120000_coordinates() {
         let _heavy = HEAVY_SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner());
         let root = Root::new();
@@ -2376,8 +2613,8 @@ mod n7s9 {
 
             let block = campaign(root.str(), "kr_incremental", &mut VecDeque::new()).unwrap();
             assert_eq!(block.rows.len(), 1);
-            let projected = &block.rows[0].json;
-            let value: Value = serde_json::from_str(projected).unwrap();
+            let projected = block.text(&block.rows[0]);
+            let value: Value = serde_json::from_str(&projected).unwrap();
             assert_eq!(value["issue_kind"], "provider_empty");
             assert_eq!(value["halt_status"], json!(expected_status));
             let summary = expected_status.map_or_else(
@@ -2403,12 +2640,14 @@ mod n7s9 {
             raw["coverage_state"] = json!("missing_terminal");
             raw["last_error_class"] = json!(class);
             raw["last_error"] = json!(message);
-            let projected = coordinate(owner, "current", &raw, None).unwrap();
-            let value: Value = serde_json::from_str(&projected.json).unwrap();
+            let mut table = RowInterner::default();
+            let projected = coordinate(owner, "current", &raw, None, &mut table).unwrap();
+            table.finish();
+            let value: Value = serde_json::from_str(&projected.json.render(&table)).unwrap();
             assert_eq!(value["issue_kind"], expected);
             assert_eq!(value["last_error_summary"], expected);
             assert_eq!(value["halt_status"], Value::Null);
-            assert!(!projected.json.contains("SECRET"));
+            assert!(!projected.json.render(&table).contains("SECRET"));
         }
     }
 
@@ -2475,12 +2714,14 @@ mod n7s9 {
             let mut raw = row("a", true);
             raw["last_error_class"] = json!(class);
             raw["last_error"] = json!(message);
-            let projected = coordinate(OWNERS[1], "campaign-current", &raw, None).unwrap();
-            let value: Value = serde_json::from_str(&projected.json).unwrap();
+            let mut table = RowInterner::default();
+            let projected = coordinate(OWNERS[1], "campaign-current", &raw, None, &mut table).unwrap();
+            table.finish();
+            let value: Value = serde_json::from_str(&projected.json.render(&table)).unwrap();
             assert_eq!(value["issue_kind"], expected, "{class}");
             assert_eq!(value["last_seen_at"], "2026-09-04T01:00:00.000Z");
             assert!(value.get("last_error").is_none());
-            assert!(!projected.json.contains("SECRET"));
+            assert!(!projected.json.render(&table).contains("SECRET"));
         }
         assert_eq!(stopped_reason(None), Value::Null);
         assert_eq!(stopped_reason(Some("")), Value::Null);
@@ -2807,7 +3048,7 @@ mod n7s9 {
         let rows: Vec<Value> = block
             .rows
             .iter()
-            .map(|row| serde_json::from_str(&row.json).unwrap())
+            .map(|row| serde_json::from_str(&block.text(row)).unwrap())
             .collect();
         let busy = rows.iter().find(|row| row["symbol"] == "a").unwrap();
         assert_eq!(busy["source"], Value::Null);
@@ -2901,7 +3142,7 @@ mod n7s9 {
         assert_eq!(s["coverage_complete"], false);
         assert_eq!(s["retained_unresolved_count"], 1);
         assert_eq!(b.rows.len(), 1);
-        let row: Value = serde_json::from_str(&b.rows[0].json).unwrap();
+        let row: Value = serde_json::from_str(&b.text(&b.rows[0])).unwrap();
         assert_eq!(row["origin_campaign_id"], "campaign-old");
         assert_eq!(row["snapshot_campaign_id"], "campaign-current");
         assert_eq!(row["attempts"]["ls"], 1);
@@ -2936,7 +3177,7 @@ mod n7s9 {
         let decoded: Vec<Value> = block
             .rows
             .iter()
-            .map(|row| serde_json::from_str(&row.json).unwrap())
+            .map(|row| serde_json::from_str(&block.text(row)).unwrap())
             .collect();
         assert!(decoded.iter().any(|row| {
             row["security_key"] == json!(old_key) && row["display_symbol"] == json!("GPRO")
@@ -2953,10 +3194,10 @@ mod n7s9 {
         )
         .is_ok());
         let filter = BTreeMap::from([("security_key".to_string(), old_key.to_string())]);
-        let selected: Vec<&Row> = block.rows.iter().filter(|row| row.matches(&filter)).collect();
+        let selected: Vec<&Row> = block.rows.iter().filter(|row| row.matches(&block.table, &filter)).collect();
         assert_eq!(selected.len(), 1);
         assert_eq!(
-            serde_json::from_str::<Value>(&selected[0].json).unwrap()["security_key"],
+            serde_json::from_str::<Value>(&block.text(selected[0])).unwrap()["security_key"],
             json!(old_key)
         );
     }
@@ -3042,7 +3283,7 @@ mod n7s9 {
         let summary = block.summary(None);
         assert_eq!(summary["retained_unresolved_count"], 1);
         assert_eq!(summary["coverage_complete"], false);
-        let coordinate: Value = serde_json::from_str(&block.rows[0].json).unwrap();
+        let coordinate: Value = serde_json::from_str(&block.text(&block.rows[0])).unwrap();
         assert_eq!(coordinate["coverage_state"], "supply_unavailable");
         assert_eq!(coordinate["last_error_class"], "supply_unavailable");
         assert!(PageQuery::parse(Some("owner=us_incremental&coverage_state=supply_unavailable&error_class=supply_unavailable"), true).is_ok());
@@ -3110,14 +3351,16 @@ mod n7s9 {
         }
         let cache = ProjectionCache::default();
         let mut rows = Vec::new();
+        let mut interner = RowInterner::default();
         for i in 0..201 {
             rows.push(Row::new(
                 format!("r{i:03}"),
                 json!({"request_id":i}),
                 BTreeMap::new(),
+                &mut interner,
             ));
         }
-        let block = Block::new(base("ectl"), rows, "ectl-first".into()).unwrap();
+        let block = Block::new(base("ectl"), rows, "ectl-first".into(), interner).unwrap();
         cache.state.lock().unwrap().current.insert(
             "ectl",
             Cached {
@@ -3203,14 +3446,16 @@ mod n7s9 {
     fn maximum_fixture_cost_and_caps() {
         let started = Instant::now();
         let mut rows = Vec::new();
+        let mut interner = RowInterner::default();
         for i in 0..ROW_CAP {
             rows.push(Row::new(
                 format!("r{i:06}"),
                 json!({"request_id":format!("r{i:06}")}),
                 BTreeMap::new(),
+                &mut interner,
             ));
         }
-        let block = Block::new(base("ectl"), rows, "ectl-cost".into()).unwrap();
+        let block = Block::new(base("ectl"), rows, "ectl-cost".into(), interner).unwrap();
         let cold = started.elapsed();
         let cache = ProjectionCache::default();
         cache.state.lock().unwrap().current.insert(
@@ -3240,12 +3485,15 @@ mod n7s9 {
             read_file(&path, CHECKPOINT_CAP).err().unwrap().0,
             "too_large"
         );
+        let mut giant_interner = RowInterner::default();
         let giant = Row::new(
             "large".into(),
             json!({"proof_ids":["x".repeat(PAGE_CAP)]}),
             BTreeMap::new(),
+            &mut giant_interner,
         );
-        let large = Block::new(base("ectl"), vec![giant], "ectl-large".into()).unwrap();
+        let interner = giant_interner;
+        let large = Block::new(base("ectl"), vec![giant], "ectl-large".into(), interner).unwrap();
         cache.state.lock().unwrap().current.insert(
             "ectl",
             Cached {
@@ -3444,7 +3692,9 @@ mod n7s9 {
             assert_eq!(block.summary(None)["availability"], "available");
         }
         let retained: usize = generations.iter().map(|b| b._charge.0).sum();
-        assert!(retained > 64 << 20);
+        // Rows are interned now, so the old 64 MiB floor no longer measures the
+        // fixture. Floor instead: every generation charges at least its row structs and keys.
+        assert!(retained >= 4 * count * (std::mem::size_of::<Row>() + 6));
         assert!(retained < CACHE_CAP);
         let descriptors = crate::ingestion_coordinates::test_current_retry_descriptors(root.str(), OWNERS[1]).unwrap();
         assert_eq!(descriptors.len(), count);

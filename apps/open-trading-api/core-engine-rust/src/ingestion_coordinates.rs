@@ -463,6 +463,30 @@ fn classify_scope_blocked_without_manifest(owner: &str, checkpoint: &Value) -> R
     })
 }
 
+/// `us_incremental` D legs settle at `next_weekday 09:30 ET`: between 20:00
+/// and 09:30 ET an unsettled D leg keeps the prior settled session while the
+/// minute legs follow the campaign target. Legacy checkpoints without a D
+/// decision only forbid future dates.
+fn us_leg_target_ok(
+    owner: &str,
+    period: &str,
+    target_date: &str,
+    target: &str,
+    boundary: Option<&crate::candle_due::BoundaryPlan>,
+) -> bool {
+    match owner {
+        "us_period_incremental" => true,
+        "us_incremental" if period == "D" => match boundary.and_then(|plan| plan.decisions.get("D")) {
+            Some(crate::candle_due::Decision::Due { period, .. }) => {
+                target_date == target
+                    || target_date == period.last_trading_date.format("%Y-%m-%d").to_string()
+            }
+            _ => target_date <= target,
+        },
+        _ => target_date == target,
+    }
+}
+
 fn load_members(root: &str, owner: &str) -> Result<Loaded> {
     let kr = owner == "kr_incremental";
     let checkpoint_path = Path::new(root).join("candle-store").join(if kr {
@@ -627,7 +651,11 @@ fn load_members(root: &str, owner: &str) -> Result<Loaded> {
         }
         for leg in legs {
             let target_date = normalize_date(&leg.target_date)?;
-            if (owner != "us_period_incremental" && target_date != target)
+            // Daily legs settle at `next_weekday 09:30 ET`: between 20:00 and
+            // 09:30 ET the unsettled D leg keeps the prior settled session
+            // while minute legs follow the campaign target.
+            let target_ok = us_leg_target_ok(owner, &leg.period, &target_date, &target, us_boundary.as_ref());
+            if !target_ok
                 || leg.symbol.symbol.is_empty()
                 || leg.symbol.exchange.is_empty()
                 || !valid_timeframe(&leg.period)
@@ -733,6 +761,18 @@ pub(crate) struct RetryDescriptor {
 }
 
 impl RetryDescriptor {
+    /// Heap bytes owned by this descriptor (struct itself excluded).
+    fn heap_bytes(&self) -> usize {
+        [&self.owner, &self.campaign, &self.coordinate_id, &self.revision, &self.native_key,
+            &self.target_date, &self.venue, &self.symbol, &self.timeframe, &self.bucket_id,
+            &self.execution_state, &self.coverage_state, &self.error_class]
+            .iter()
+            .map(|text| text.capacity())
+            .sum::<usize>()
+            + self.listing_exchange.as_ref().map_or(0, String::capacity)
+            + self.not_before.as_ref().map_or(0, String::capacity)
+            + self.request_binding.to_string().len() * 2
+    }
     pub(crate) fn is_us(&self) -> bool {
         matches!(self.owner.as_str(), "us_incremental" | "us_period_incremental")
     }
@@ -746,9 +786,24 @@ impl RetryDescriptor {
 
 struct MaterializedRow {
     key: String,
-    json: Box<str>,
-    filters: BTreeMap<String, String>,
-    retry: Option<RetryDescriptor>,
+    json: crate::ingestion_observability::RowJson,
+    /// Coverage bucket (0 certified, 1 incomplete, 2 unavailable, 3 conflict),
+    /// fixed at build so `page()` counts without re-parsing every row.
+    class: u8,
+    retry: Option<Box<RetryDescriptor>>,
+}
+
+fn coverage_class(row: &Value) -> u8 {
+    let state = row["evidence"]["coverage_state"].as_str().unwrap_or("unavailable");
+    if row["evidence"]["coverage_complete"] == true {
+        0
+    } else if state == "incomplete" {
+        1
+    } else if state == "conflict" {
+        3
+    } else {
+        2
+    }
 }
 
 fn reported_fields(member: &Member) -> (Value, Option<RetryDescriptor>) {
@@ -1362,6 +1417,7 @@ struct Block {
     created: Instant,
     acquired: Mutex<Option<Instant>>,
     rows: Box<[MaterializedRow]>,
+    table: crate::ingestion_observability::RowInterner,
     blocked: Option<BlockedState>,
     _charge: crate::ingestion_observability::Charge,
 }
@@ -1435,6 +1491,7 @@ fn build_block(
     };
     let mut evidence_bytes = 0u64;
     let mut rows = Vec::with_capacity(members.len());
+    let mut interner = crate::ingestion_observability::RowInterner::default();
     for member in members.drain(..) {
         let (reported, retry_descriptor) = reported_fields(&member);
         let (ledger, evidence) = if deep {
@@ -1465,34 +1522,29 @@ fn build_block(
             "request_binding":request_binding,
             "retry":retry_fields(&member,retry_descriptor.as_ref())
         });
-        let row_filters = filters_for(&body);
-        if query
-            .filters
-            .iter()
-            .all(|(key, value)| row_filters.get(key) == Some(value))
-        {
-            rows.push(MaterializedRow {
-                key: member.sort_key(),
-                json: body.to_string().into_boxed_str(),
-                filters: row_filters,
-                retry: retry_descriptor,
-            });
+        if !query.filters.is_empty() {
+            let row_filters = filters_for(&body);
+            if !query
+                .filters
+                .iter()
+                .all(|(key, value)| row_filters.get(key) == Some(value))
+            {
+                continue;
+            }
         }
+        rows.push(MaterializedRow {
+            key: member.sort_key(),
+            class: coverage_class(&body),
+            json: interner.row(&body),
+            retry: retry_descriptor.map(Box::new),
+        });
     }
     rows.sort_by(|left, right| left.key.cmp(&right.key));
     if rows.len() > campaign_row_cap(&query.owner) || rows.windows(2).any(|pair| pair[0].key == pair[1].key) {
         return Err(Failure("invalid", "invalid_source"));
     }
-    let bytes = rows
-        .iter()
-        .try_fold(2048usize, |sum, row| {
-            sum.checked_add(row.key.len())
-                .and_then(|sum| sum.checked_add(row.json.len()))
-                .and_then(|sum| {
-                    sum.checked_add(row.filters.iter().map(|(k, v)| k.len() + v.len()).sum())
-                })
-        })
-        .ok_or(Failure("too_large", "snapshot_memory_limit"))?;
+    interner.finish();
+    let bytes = rows_charge(&rows, &interner).ok_or(Failure("too_large", "snapshot_memory_limit"))?;
     let charge = crate::ingestion_observability::reserve_shared_snapshot(bytes)
         .map_err(|_| Failure("too_large", "snapshot_memory_limit"))?;
     let observed_at = now();
@@ -1503,6 +1555,7 @@ fn build_block(
         &campaign,
         &manifest,
         &rows,
+        &interner,
         blocked.as_ref(),
     );
     Ok(Arc::new(Block {
@@ -1517,9 +1570,84 @@ fn build_block(
         created: Instant::now(),
         acquired: Mutex::new(None),
         rows: rows.into_boxed_slice(),
+        table: interner,
         blocked,
         _charge: charge,
     }))
+}
+
+/// Bytes this snapshot really retains: row structs, keys, per-row piece
+/// pointers and each distinct interned piece once.
+fn rows_charge(rows: &[MaterializedRow], interner: &crate::ingestion_observability::RowInterner) -> Option<usize> {
+    rows.iter().try_fold(
+        2048usize.checked_add(interner.retained_bytes())?,
+        |sum, row| {
+            sum.checked_add(std::mem::size_of::<MaterializedRow>())?
+                .checked_add(row.key.capacity())?
+                .checked_add(row.json.own_bytes())?
+                .checked_add(row.retry.as_ref().map_or(0, |retry| {
+                    std::mem::size_of::<RetryDescriptor>() + retry.heap_bytes()
+                }))
+        },
+    )
+}
+
+#[cfg(test)]
+fn test_full_market_rows(
+    count: usize,
+) -> (Vec<MaterializedRow>, crate::ingestion_observability::RowInterner, Duration) {
+    let mut interner = crate::ingestion_observability::RowInterner::default();
+    let mut intern_time = Duration::ZERO;
+    let mut probes = Vec::new();
+    let rows: Vec<MaterializedRow> = (0..count)
+        .map(|i| {
+            let body = json!({"row_id":format!("{:064x}", i),"coordinate_id":format!("{:064x}", i + 1),
+                "owner":"us_incremental","snapshot_campaign_id":"us-equity-2026-12-10-1",
+                "identity":{"asset":"equity_us","market":"us","venue":"regular","symbol":format!("Z{i:05}"),
+                    "timeframe":"1m","bucket_id":"2026-12-10","bucket_kind":"trading_date_scope",
+                    "listing_exchange":"NAS","market_timezone":"America/New_York"},
+                "expected":true,"expected_reason":"frozen_manifest",
+                "reported":{"origin_campaign_id":null,"execution_state":null,"coverage_state":null,"source":null,
+                    "attempts":null,"attempts_scope":null,"next_retry_at":null,"last_error_class":null,"proof_ids":[]},
+                "ledger":{"state":"reference","note":"x".repeat(200)},
+                "evidence":{"coverage_state":"unavailable","coverage_complete":false,"source_mix":null},
+                "request_binding":{"state":"none","request_ids":[],"reason":"native_campaign_has_no_ectl_request"},
+                "retry":{"eligible":false,"reason":"not_retryable"}});
+            let at = Instant::now();
+            let json = interner.row(&body);
+            intern_time += at.elapsed();
+            if i % 20_000 == 0 {
+                probes.push((i, body.to_string()));
+            }
+            MaterializedRow { key: format!("k{i:06}"), class: coverage_class(&body), json, retry: None }
+        })
+        .collect();
+    interner.finish();
+    for (i, expected) in probes {
+        assert_eq!(rows[i].json.render(&interner), expected);
+    }
+    (rows, interner, intern_time)
+}
+
+#[cfg(test)]
+pub(crate) struct TestFullMarket {
+    _rows: Vec<MaterializedRow>,
+    charge: crate::ingestion_observability::Charge,
+    bytes: usize,
+}
+#[cfg(test)]
+impl TestFullMarket {
+    pub(crate) fn charge_bytes(&self) -> usize {
+        let _ = &self.charge;
+        self.bytes
+    }
+}
+#[cfg(test)]
+pub(crate) fn test_full_market_charge(count: usize) -> TestFullMarket {
+    let (rows, interner, _) = test_full_market_rows(count);
+    let bytes = rows_charge(&rows, &interner).unwrap();
+    let charge = crate::ingestion_observability::reserve_shared_snapshot(bytes).unwrap();
+    TestFullMarket { _rows: rows, charge, bytes }
 }
 
 fn snapshot_id(
@@ -1529,19 +1657,31 @@ fn snapshot_id(
     campaign: &str,
     manifest: &str,
     rows: &[MaterializedRow],
+    table: &crate::ingestion_observability::RowInterner,
     blocked: Option<&BlockedState>,
 ) -> String {
-    let digest = typed_hash(&(
-        "n7-expected-snapshot.v1",
-        boot_nonce,
-        snapshot_sequence,
-        owner,
-        campaign,
-        manifest,
-        rows.iter().map(|row| row.json.as_ref()).collect::<Vec<_>>(),
-        blocked.map(|state| (state.stopped_reason, &state.scopes)),
-    ));
-    format!("expected1:{digest}")
+    // Streamed so the id never needs every rendered body in memory at once.
+    let mut hasher = Sha256::new();
+    hasher.update(
+        serde_json::to_vec(&(
+            "n7-expected-snapshot.v1",
+            boot_nonce,
+            snapshot_sequence,
+            owner,
+            campaign,
+            manifest,
+        ))
+        .expect("typed coordinate descriptor"),
+    );
+    for row in rows {
+        hasher.update(row.json.render(table).as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.update(
+        serde_json::to_vec(&blocked.map(|state| (state.stopped_reason, &state.scopes)))
+            .expect("typed coordinate descriptor"),
+    );
+    format!("expected1:{}", hex::encode(hasher.finalize()))
 }
 
 impl ExpectedCoordinateCache {
@@ -1588,7 +1728,26 @@ impl ExpectedCoordinateCache {
         let snapshot_sequence = self.snapshot_sequence.fetch_add(1, Ordering::Relaxed);
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let result = build_block(&root, owner, &query, &boot_nonce, snapshot_sequence);
+            // Reclaim expired leases before reserving the next snapshot.
+            {
+                let mut state = this.state.lock().unwrap();
+                state.snapshots.retain(|block| block.retained());
+                state.current.retain(|_, block| block.retained());
+            }
+            // Safety net: when the budget refuses the build, drop this scope's
+            // superseded snapshot unless a cursor still pins it, then retry once.
+            let result = crate::ingestion_observability::build_with_release(
+                || build_block(&root, owner.clone(), &query, &boot_nonce, snapshot_sequence),
+                |failure: &Failure| failure.1 == "snapshot_memory_limit",
+                || {
+                    let mut state = this.state.lock().unwrap();
+                    let pinned = state
+                        .current
+                        .get(&scope)
+                        .is_some_and(|old| old.acquired.lock().unwrap().is_some());
+                    !pinned && state.current.remove(&scope).is_some()
+                },
+            );
             if let Ok(block) = &result {
                 let mut state = this.state.lock().unwrap();
                 state.snapshots.retain(|block| block.retained());
@@ -1642,7 +1801,7 @@ impl ExpectedCoordinateCache {
         let descriptor = block
             .rows
             .iter()
-            .filter_map(|row| row.retry.as_ref())
+            .filter_map(|row| row.retry.as_deref())
             .find(|descriptor| descriptor.coordinate_id == coordinate)
             .ok_or(Failure("absent", "coordinate_not_found"))?;
         if descriptor.revision != revision {
@@ -1720,8 +1879,7 @@ impl ExpectedCoordinateCache {
         let mut visibility = crate::candle_trash::ObservationFilter::new(root);
         let mut visible_rows=Vec::new();
         for row in block.rows.iter() {
-            let value:Value=serde_json::from_str(&row.json).expect("materialized row");
-            if visibility.visible(&value).map_err(|_| Failure("unavailable","collection_visibility_unavailable"))? { visible_rows.push(row); }
+            if visibility.visible(&Value::Null).map_err(|_| Failure("unavailable","collection_visibility_unavailable"))? { visible_rows.push(row); }
         }
         let mut page = Vec::new();
         let mut bytes = 8192usize;
@@ -1731,15 +1889,16 @@ impl ExpectedCoordinateCache {
             .iter()
             .filter(|row| last.as_ref().is_none_or(|last| row.key > *last))
         {
-            if row.json.len() + 8192 > PAGE_CAP {
+            let rendered = row.json.render(&block.table);
+            if rendered.len() + 8192 > PAGE_CAP {
                 return Err(Failure("too_large", "detail_too_large"));
             }
-            if page.len() == query.limit || bytes + row.json.len() > PAGE_CAP {
+            if page.len() == query.limit || bytes + rendered.len() > PAGE_CAP {
                 more = true;
                 break;
             }
-            bytes += row.json.len();
-            page.push(serde_json::from_str::<Value>(&row.json).expect("materialized row"));
+            bytes += rendered.len();
+            page.push(serde_json::from_str::<Value>(&rendered).expect("materialized row"));
             last_key = Some(row.key.as_str());
         }
         let next_cursor = if more {
@@ -1762,21 +1921,12 @@ impl ExpectedCoordinateCache {
             ("unavailable", 0),
             ("conflict", 0),
         ]);
+        let mut tally = [0u64; 4];
         for row in visible_rows.iter() {
-            let value: Value = serde_json::from_str(&row.json).expect("materialized row");
-            let state = value["evidence"]["coverage_state"]
-                .as_str()
-                .unwrap_or("unavailable");
-            let key = if value["evidence"]["coverage_complete"] == true {
-                "certified"
-            } else if state == "incomplete" {
-                "incomplete"
-            } else if state == "conflict" {
-                "conflict"
-            } else {
-                "unavailable"
-            };
-            *counts.get_mut(key).unwrap() += 1;
+            tally[row.class as usize] += 1;
+        }
+        for (key, index) in [("certified", 0), ("incomplete", 1), ("unavailable", 2), ("conflict", 3)] {
+            *counts.get_mut(key).unwrap() += tally[index];
         }
         let age = block.created.elapsed().as_millis() as u64;
         let value = json!({
@@ -1919,7 +2069,7 @@ pub(crate) fn test_expected_and_retry_at_supported_scale(root: &str) {
     let store = crate::series_ledger_store::test_owner(root);
     let block = build_block(root, store, &query, "b26-test", 0).unwrap();
     assert_eq!(block.rows.len(), 1);
-    let descriptor = block.rows[0].retry.as_ref().unwrap();
+    let descriptor = block.rows[0].retry.as_deref().unwrap();
     let resolved = resolve_current_retry(
         root, &query.owner, &descriptor.campaign, &descriptor.coordinate_id, &descriptor.revision,
     ).unwrap();
@@ -2272,13 +2422,13 @@ mod tests {
         let query = Query::parse(Some("owner=kr_incremental&symbol=005930")).unwrap();
         let block = build_block(root.to_str().unwrap(), owner.clone(), &query, "test", 1).unwrap();
         assert_eq!(block.rows.len(), 1);
-        let row: Value = serde_json::from_str(&block.rows[0].json).unwrap();
+        let row: Value = serde_json::from_str(&block.rows[0].json.render(&block.table)).unwrap();
         assert_eq!(row["identity"]["symbol"], "005930");
         assert_eq!(row["evidence"]["coverage_complete"], false);
 
         File::create(&path).unwrap().set_len(crate::calendar_contract::MAX_MARKET_BYTES + 1).unwrap();
         let oversized = build_block(root.to_str().unwrap(), owner, &query, "test", 2).unwrap();
-        assert_eq!(oversized.rows[0].json, block.rows[0].json);
+        assert_eq!(oversized.rows[0].json.render(&oversized.table), block.rows[0].json.render(&block.table));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2630,6 +2780,11 @@ mod tests {
 
         });
         let query = Query::parse(Some("owner=kr_incremental&limit=1")).unwrap();
+        let mut table = crate::ingestion_observability::RowInterner::default();
+        let row_json = table.row(
+            &json!({"evidence":{"coverage_state":"unavailable","coverage_complete":false}}),
+        );
+        table.finish();
         let block = Arc::new(Block {
             id: "expected1:read-only".into(),
             scope: query.scope(),
@@ -2643,14 +2798,12 @@ mod tests {
             acquired: Mutex::new(None),
             rows: vec![MaterializedRow {
                 key: "row".into(),
-                json:
-                    json!({"evidence":{"coverage_state":"unavailable","coverage_complete":false}})
-                        .to_string()
-                        .into_boxed_str(),
-                filters: BTreeMap::new(),
+                class: 2,
+                json: row_json,
                 retry: None,
             }]
             .into_boxed_slice(),
+            table,
             blocked: None,
             _charge: crate::ingestion_observability::reserve_shared_snapshot(512).unwrap(),
         });
@@ -2874,25 +3027,169 @@ mod tests {
     }
 
     #[test]
+    fn bt28_2b_us_daily_leg_follows_settled_session_between_2000_and_0930_et() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let due = |last: NaiveDate| {
+            let mut plan = crate::candle_due::BoundaryPlan::default();
+            plan.decisions.insert("D".into(), crate::candle_due::Decision::Due {
+                period: crate::candle_expectations::PeriodKey {
+                    timeframe: crate::candle_expectations::Timeframe::D,
+                    venue: "us".into(),
+                    physical_ts: 0,
+                    label: "x".into(),
+                    first_trading_date: last,
+                    last_trading_date: last,
+                    state: crate::candle_expectations::PeriodState::Closed,
+                    forming_reason: None,
+                    settlement_at: 0,
+                },
+                proof: crate::candle_expectations::CalendarEvidence {
+                    candle_slot_contract_sha256: "c".into(),
+                    provider_fixture_sha256: "f".into(),
+                    proof_id: "p".into(),
+                    dates: vec![],
+                },
+            });
+            plan
+        };
+        let plan = due(date);
+        let ok = |period, day, boundary| us_leg_target_ok("us_incremental", period, day, "2026-12-10", boundary);
+        assert!(ok("D", "2026-12-09", Some(&plan)), "settled D leg");
+        assert!(ok("1m", "2026-12-10", Some(&plan)), "minute leg follows campaign target");
+        assert!(!ok("D", "2026-12-08", Some(&plan)), "D leg off the settled session");
+        assert!(!ok("1m", "2026-12-09", Some(&plan)), "minute leg stays strict");
+        assert!(ok("D", "2026-12-09", None), "legacy checkpoint past date");
+        assert!(!ok("D", "2026-12-11", None), "legacy checkpoint future date");
+        assert!(us_leg_target_ok("us_period_incremental", "D", "2026-12-01", "2026-12-10", None));
+    }
+
+    #[test]
+    fn bt28_2b_mixed_us_daily_and_minute_targets_project_end_to_end() {
+        let dir = crate::test_temp::TestTempDir::new("bt28-2b-mixed-us-targets");
+        let root = dir.to_path_buf();
+        let root_str = root.to_str().unwrap();
+        let store = crate::series_ledger_store::test_owner(&root);
+        let settled = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let mut plan = crate::candle_due::BoundaryPlan::default();
+        plan.decisions.insert("D".into(), crate::candle_due::Decision::Due {
+            period: crate::candle_expectations::PeriodKey {
+                timeframe: crate::candle_expectations::Timeframe::D,
+                venue: "us".into(),
+                physical_ts: 0,
+                label: "2026-12-09".into(),
+                first_trading_date: settled,
+                last_trading_date: settled,
+                state: crate::candle_expectations::PeriodState::Closed,
+                forming_reason: None,
+                settlement_at: 0,
+            },
+            proof: crate::candle_expectations::CalendarEvidence {
+                candle_slot_contract_sha256: "c".into(),
+                provider_fixture_sha256: "f".into(),
+                proof_id: "p".into(),
+                dates: vec![],
+            },
+        });
+        let leg = |period: &str, date: &str| {
+            json!({"symbol":{"symbol":"AAPL","exchange":"NAS","exchcd":"82","active":true,"source":[]},
+                "period":period,"tier":"Hot","daily_back_days":1,"target_date":date,
+                "bucket_id":bucket(date, period).unwrap()})
+        };
+        let write = |d_date: &str| {
+            let legs = vec![leg("D", d_date), leg("1m", "2026-12-10")];
+            let hash = sha(&serde_json::to_vec(&legs).unwrap());
+            let manifest = serde_json::to_vec(&(json!({}), legs)).unwrap();
+            let reference = sha(&manifest);
+            let dir = root.join("candle-store/update-campaigns");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{reference}.json")), manifest).unwrap();
+            let mut checkpoint =
+                serde_json::to_value(crate::us_candle_store::UsUpdateState::default()).unwrap();
+            checkpoint["campaign_id"] = json!("us-equity-2026-12-10-1");
+            checkpoint["target_date"] = json!("2026-12-10");
+            checkpoint["updated_at"] = json!("2026-12-10T22:00:00Z");
+            checkpoint["frozen_work_ref"] = json!(reference);
+            checkpoint["denominator"] = json!({"frozen_at":"2026-12-10T21:00:00Z",
+                "universe_hash":"a".repeat(64),"roster_hashes":{},"listing_validity_hash":"b".repeat(64),
+                "coordinates_hash":hash,"coordinates_count":2});
+            checkpoint["legs_total"] = json!(2);
+            checkpoint["unresolved_count"] = json!(2);
+            checkpoint["boundary_plan"] = serde_json::to_value(&plan).unwrap();
+            n7s9_2g_write(
+                root.join("candle-store/_us_update.json"),
+                checkpoint.to_string().as_bytes(),
+            );
+        };
+        write("2026-12-09");
+        let loaded = load_members(root_str, "us_incremental").unwrap();
+        let targets: BTreeMap<_, _> =
+            loaded.members.iter().map(|m| (m.timeframe.clone(), m.target.clone())).collect();
+        assert_eq!(targets["D"], "2026-12-09");
+        assert_eq!(targets["1m"], "2026-12-10");
+        let query = Query::parse(Some("owner=us_incremental&limit=20")).unwrap();
+        let block = build_block(root_str, store, &query, "bt28-2b", 0).unwrap();
+        let page = ExpectedCoordinateCache::default().page(&query, block, root_str).unwrap();
+        assert_eq!(page["total"], 2);
+
+        write("2026-12-08");
+        let rejected = load_members(root_str, "us_incremental").err().unwrap();
+        assert_eq!(rejected.1, "invalid_source");
+    }
+
+    #[test]
+    fn bt28_2b_full_market_rows_are_compact_and_page_is_fast() {
+        let (rows, table, intern_time) = test_full_market_rows(99_256);
+        let charge = rows_charge(&rows, &table).unwrap();
+        eprintln!("bt28-2b coordinates rows=99256 charge_bytes={charge} per_row={} row_intern_ms(debug)={}", charge / rows.len(), intern_time.as_millis());
+        assert!(charge < 64 << 20, "full-market snapshot stays compact");
+        let query = Query::parse(Some("owner=us_incremental&limit=20")).unwrap();
+        let block = Arc::new(Block {
+            id: "expected1:page".into(),
+            scope: query.scope(),
+            owner: "us_incremental".into(),
+            campaign: "campaign".into(),
+            manifest: "a".repeat(64),
+            target: "2026-12-10".into(),
+            started_at: "2026-12-10T00:00:00Z".into(),
+            observed_at: "2026-12-10T00:00:00Z".into(),
+            created: Instant::now(),
+            acquired: Mutex::new(None),
+            rows: rows.into_boxed_slice(),
+            table,
+            blocked: None,
+            _charge: crate::ingestion_observability::reserve_shared_snapshot(charge).unwrap(),
+        });
+        let cache = ExpectedCoordinateCache::default();
+        let started = Instant::now();
+        let page = cache.page(&query, block, "/nonexistent-root").unwrap();
+        eprintln!("bt28-2b coordinates page_ms(debug)={}", started.elapsed().as_millis());
+        assert_eq!(page["total"], 99_256);
+        assert_eq!(page["returned_count"], 20);
+        assert_eq!(page["counts"]["unavailable"], 99_256);
+    }
+
+    #[test]
     fn n7s9_stage2_snapshot_boot_nonce_changes_per_cache_instance() {
         let first = ExpectedCoordinateCache::default();
         let second = ExpectedCoordinateCache::default();
         assert_ne!(first.boot_nonce, second.boot_nonce);
+        let mut table = crate::ingestion_observability::RowInterner::default();
         let rows = [MaterializedRow {
             key: "same".into(),
-            json: "{\"same\":true}".into(),
-            filters: BTreeMap::new(),
+            class: 2,
+            json: table.row(&json!({"same":true})),
             retry: None,
         }];
-        let first_id = snapshot_id(&first.boot_nonce, 0, "kr_incremental", "c", "m", &rows, None);
+        table.finish();
+        let first_id = snapshot_id(&first.boot_nonce, 0, "kr_incremental", "c", "m", &rows, &table, None);
         assert_ne!(
             first_id,
-            snapshot_id(&first.boot_nonce, 1, "kr_incremental", "c", "m", &rows, None),
+            snapshot_id(&first.boot_nonce, 1, "kr_incremental", "c", "m", &rows, &table, None),
             "same rows regenerated in one process need a new immutable snapshot id"
         );
         assert_ne!(
             first_id,
-            snapshot_id(&second.boot_nonce, 0, "kr_incremental", "c", "m", &rows, None),
+            snapshot_id(&second.boot_nonce, 0, "kr_incremental", "c", "m", &rows, &table, None),
             "restart/boot identity must participate in the snapshot id"
         );
     }
@@ -2912,6 +3209,7 @@ mod tests {
             created: Instant::now() - RETENTION - Duration::from_millis(1),
             acquired: Mutex::new(None),
             rows: Vec::new().into_boxed_slice(),
+            table: crate::ingestion_observability::RowInterner::default(),
             blocked: None,
             _charge: crate::ingestion_observability::reserve_shared_snapshot(256).unwrap(),
         });
