@@ -387,37 +387,40 @@ pub(crate) fn run_single_symbol(
             strategy::SignalResult { code:symbol.into(), name:symbol.into(), action:Action::Sell, strength:-1.0, reason:reason.into() }
         } else if let Some(plan) = graph_plan {
             let context = session_definition.as_ref().and_then(|definition| {
-                let trading_date = if candle_interval.is_intraday() {
-                    definition.trading_date(candle.ts).ok()?
+                // Intraday: the real bar settlement is the evaluation clock, so
+                // a boundary fires only on the bar that actually reaches it.
+                // Daily+: one bar per day cannot separate open from close, so
+                // the day is evaluated at its close with a grace that still
+                // covers the same day's open boundary.
+                let (trading_date, evaluation_at, grace, started_at) = if let CandleInterval::Minute(n) = candle_interval {
+                    let bar_seconds = i64::from(n) * 60;
+                    (
+                        definition.trading_date(candle.ts).ok()?,
+                        settled_at,
+                        bar_seconds,
+                        candles.first().map(|row| row.ts).unwrap_or(candle.ts).min(candle.ts).saturating_sub(86_400),
+                    )
                 } else {
-                    chrono::DateTime::from_timestamp(candle.ts, 0)?.date_naive()
+                    let date = chrono::DateTime::from_timestamp(candle.ts, 0)?.date_naive();
+                    let open = definition.boundary_epoch(date, crate::session_evaluation::BoundaryKind::Open).ok()?;
+                    let close = definition.boundary_epoch(date, crate::session_evaluation::BoundaryKind::Close).ok()?;
+                    (date, close + 60, close + 60 - open, candles.first().map(|row| row.ts).unwrap_or(open - 1).min(open - 1))
                 };
-                let boundary_kind = if plan
-                    .entrypoints
-                    .iter()
-                    .any(|entrypoint| entrypoint.trigger == "session_open")
-                {
-                    crate::session_evaluation::BoundaryKind::Open
-                } else {
-                    crate::session_evaluation::BoundaryKind::Close
-                };
-                let boundary = definition
-                    .boundary_epoch(trading_date, boundary_kind)
-                    .ok()?;
                 Some(
                     crate::session_evaluation::SessionEvaluationContext::injected(
                         definition.clone(),
                         trading_date,
                         crate::session_evaluation::SessionCalendarState::KnownOpen { axes: vec![] },
-                        boundary + 60,
-                        candles.first().map(|row| row.ts).unwrap_or(boundary - 1),
+                        evaluation_at,
+                        started_at,
                         Some(crate::session_evaluation::BoundaryEvidence {
                             axis: definition.axis.clone(),
-                            completed_at: boundary + 60,
-                            available_at: boundary + 60,
-                            source: "backtest_deterministic_calendar_fixture".to_string(),
+                            completed_at: evaluation_at,
+                            available_at: evaluation_at,
+                            source: "backtest_bar_settlement".to_string(),
                         }),
                     )
+                    .with_grace_seconds(grace)
                     .scoped(&req.strategy_id, symbol),
                 )
             });
@@ -878,24 +881,135 @@ mod fill_price_tests {
             initial_capital: 1_000_000.0,
             ..RunRequest::default()
         };
-        for (interval, stamp) in [
-            (CandleInterval::Daily, daily_stamp),
-            (CandleInterval::Minute(240), kst_open),
+        let kst_close = kst_open + (15 * 60 + 30 - 9 * 60) * 60;
+        let run = |interval: CandleInterval, label: &str, stamps: &[i64], trigger: &str| {
+            let candles: Vec<_> = stamps
+                .iter()
+                .map(|stamp| Candle::new(*stamp, 100.0, 100.0, 100.0, 100.0, 10_000.0))
+                .collect();
+            let request = RunRequest { interval: label.into(), ..request.clone() };
+            run_single_symbol(
+                "005930", request.initial_capital, &candles, None, None,
+                Some(&session_trigger_plan(trigger)), None, &request, interval,
+            ).1.trades.len()
+        };
+        for trigger in ["session_open", "session_close"] {
+            assert_eq!(run(CandleInterval::Daily, "1d", &[daily_stamp], trigger), 1, "1d/{trigger}");
+        }
+        // Domestic minute labels are bar-end labels: the 09:00-labelled 240m bar
+        // settles at the open, the 15:30-labelled one at the close. The close
+        // trigger must not fire on the opening bar (old `boundary + 60` fake).
+        assert_eq!(run(CandleInterval::Minute(240), "240m", &[kst_open], "session_open"), 1);
+        assert_eq!(run(CandleInterval::Minute(240), "240m", &[kst_open], "session_close"), 0);
+        assert_eq!(run(CandleInterval::Minute(240), "240m", &[kst_open, kst_open + 4 * 3600], "session_close"), 0);
+        assert_eq!(run(CandleInterval::Minute(240), "240m", &[kst_open, kst_open + 4 * 3600, kst_close], "session_close"), 1);
+    }
+
+    fn two_trigger_plan(open: Option<&str>, close: Option<&str>) -> RuntimeGraphPlan {
+        use crate::graph_runtime::model::{RuntimeGraphEdge, RuntimeGraphNode};
+        let node = |id: &str, kind: &str, key: &str, value: &str| RuntimeGraphNode {
+            id: id.into(), kind: kind.into(), title: id.into(),
+            data: serde_json::Map::from_iter([(key.into(), serde_json::Value::String(value.into()))]),
+        };
+        // Exits are deliberately not gated by session triggers; two *entry*
+        // actions (buy, then scale_in) prove each trigger fires on its own bar.
+        let mut nodes = vec![node("buy", "action", "action", "buy"), node("scale", "action", "action", "scale_in")];
+        for n in nodes.iter_mut() {
+            n.data.insert("size_mode".into(), "fraction".into());
+            n.data.insert("size_value".into(), serde_json::Value::from(0.4));
+        }
+        let mut edges = vec![];
+        for (id, trigger, field, hhmm, action) in [
+            ("t_open", "session_open", "open", open, "buy"),
+            ("t_close", "session_close", "close", close, "scale"),
         ] {
-            for trigger in ["session_open", "session_close"] {
-                let candles = vec![Candle::new(stamp, 100.0, 100.0, 100.0, 100.0, 10_000.0)];
-                let (_, stats) = run_single_symbol(
-                    "005930",
-                    request.initial_capital,
-                    &candles,
-                    None,
-                    None,
-                    Some(&session_trigger_plan(trigger)),
-                    None,
-                    &request,
-                    interval,
-                );
-                assert_eq!(stats.trades.len(), 1, "{interval:?}/{trigger}");
+            let mut trigger_node = node(id, "trigger", "trigger", trigger);
+            if let Some(value) = hhmm {
+                trigger_node.data.insert(field.into(), serde_json::Value::String(value.into()));
+            }
+            nodes.push(trigger_node);
+            edges.push(RuntimeGraphEdge { source: id.into(), target: action.into(), branch: None });
+        }
+        let entrypoints = vec![
+            crate::graph_runtime::model::RuntimeGraphEntrypoint { id: "t_open".into(), trigger: "session_open".into() },
+            crate::graph_runtime::model::RuntimeGraphEntrypoint { id: "t_close".into(), trigger: "session_close".into() },
+        ];
+        crate::graph_runtime::model::build_plan_with_entrypoints(
+            "session_open".into(), entrypoints, BTreeMap::new(), BTreeMap::new(), Default::default(), nodes, edges,
+        ).unwrap()
+    }
+
+    /// Trades after feeding the first `k` bars of `stamps`, as "B" letters.
+    fn minute_trades(market: &str, session: &str, interval: &str, stamps: &[i64], plan: &RuntimeGraphPlan) -> String {
+        let candles: Vec<_> = stamps
+            .iter()
+            .map(|stamp| Candle::new(*stamp, 100.0, 100.0, 100.0, 100.0, 10_000.0))
+            .collect();
+        let request = RunRequest {
+            krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
+            strategy_id: "n2-boundary".into(), strategy_name: "n2-boundary".into(),
+            market: market.into(), session: Some(session.into()), interval: interval.into(),
+            venue: Some(if market == "kr" { "krx" } else { "regular" }.into()),
+            initial_capital: 1_000_000.0, ..RunRequest::default()
+        };
+        let symbol = if market == "kr" { "005930" } else { "AAPL" };
+        let interval = request.candle_interval().unwrap();
+        let (_, stats) = run_single_symbol(symbol, request.initial_capital, &candles, None, None, Some(plan), None, &request, interval);
+        stats.trades.iter().map(|t| if t.direction == "Buy" { 'B' } else { 'S' }).collect()
+    }
+
+    fn assert_boundary_progression(market: &str, session: &str, interval: &str, stamps: &[i64], plan: &RuntimeGraphPlan, expected: &[&str]) {
+        for (k, want) in expected.iter().enumerate() {
+            assert_eq!(&minute_trades(market, session, interval, &stamps[..=k], plan), want, "{market}/{session} bar#{k}");
+        }
+    }
+
+    #[test]
+    fn bt25_domestic_open_and_close_fire_on_their_own_bars_only() {
+        let kst = |h, m| chrono_tz::Asia::Seoul.with_ymd_and_hms(2026, 9, 4, h, m, 0).single().unwrap().timestamp();
+        let plan = two_trigger_plan(None, None);
+        // J 09:00-15:30: close never fires on/after the opening bar.
+        assert_boundary_progression("kr", "J", "5m",
+            &[kst(9, 5), kst(12, 0), kst(15, 25), kst(15, 30)], &plan, &["B", "B", "B", "BB"]);
+        // NX 08:00-20:00.
+        assert_boundary_progression("kr", "NX", "5m",
+            &[kst(8, 5), kst(12, 0), kst(19, 55), kst(20, 0)], &plan, &["B", "B", "B", "BB"]);
+        // Close-only strategy must stay silent until the close bar.
+        assert_boundary_progression("kr", "J", "5m",
+            &[kst(9, 5), kst(12, 0), kst(15, 25), kst(15, 30)], &session_trigger_plan("session_close"), &["", "", "", "B"]);
+    }
+
+    #[test]
+    fn bt25_custom_hhmm_overrides_fire_only_when_reached() {
+        let kst = |h, m| chrono_tz::Asia::Seoul.with_ymd_and_hms(2026, 9, 4, h, m, 0).single().unwrap().timestamp();
+        let plan = two_trigger_plan(Some("10:00"), Some("14:50"));
+        assert_boundary_progression("kr", "J", "5m",
+            &[kst(9, 5), kst(9, 55), kst(10, 0), kst(14, 45), kst(14, 50)], &plan, &["", "", "B", "B", "BB"]);
+    }
+
+    #[test]
+    fn bt25_us_selected_sessions_follow_est_and_edt_boundaries() {
+        let plan = two_trigger_plan(None, None);
+        // (session, [(day offset from Monday, h, m) of 5m bar START labels])
+        let cases: [(&str, [(u32, u32, u32); 4]); 4] = [
+            ("premarket", [(0, 4, 0), (0, 8, 0), (0, 9, 20), (0, 9, 25)]),
+            ("regular", [(0, 9, 30), (0, 12, 0), (0, 15, 50), (0, 15, 55)]),
+            ("after", [(0, 16, 0), (0, 18, 0), (0, 19, 50), (0, 19, 55)]),
+            ("daytime", [(0, 20, 0), (0, 23, 0), (1, 3, 50), (1, 3, 55)]),
+        ];
+        // Winter (EST, Mon 2026-01-12) and summer (EDT, Mon 2026-07-13).
+        for (year_month_day, utc_open_hour) in [((2026, 1, 12), 14), ((2026, 7, 13), 13)] {
+            let regular_open = chrono_tz::America::New_York
+                .with_ymd_and_hms(year_month_day.0, year_month_day.1, year_month_day.2, 9, 30, 0)
+                .single().unwrap().timestamp();
+            assert_eq!(regular_open % 86_400, i64::from(utc_open_hour) * 3600 + 30 * 60, "{year_month_day:?}");
+            for (session, bars) in cases {
+                let stamps: Vec<i64> = bars.iter().map(|(day, h, m)| {
+                    chrono_tz::America::New_York
+                        .with_ymd_and_hms(year_month_day.0, year_month_day.1, year_month_day.2 + day, *h, *m, 0)
+                        .single().unwrap().timestamp()
+                }).collect();
+                assert_boundary_progression("us", session, "5m", &stamps, &plan, &["B", "B", "B", "BB"]);
             }
         }
     }
