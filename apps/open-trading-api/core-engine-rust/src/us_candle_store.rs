@@ -4805,9 +4805,13 @@ fn build_update_legs_for_periods(
         };
         let timeframe = crate::candle_expectations::Timeframe::parse(tf).expect("collection timeframe");
         let leg_target = if period == "D" { daily_target } else { target_date };
+        // Catalog display metadata is never read by execution or observation.
+        let mut slim = symbol.clone();
+        slim.extra.clear();
+        slim.source.clear();
         legs.push(UpdateLeg {
             completion: None,
-            symbol: symbol.clone(),
+            symbol: slim,
             period: period.into(),
             security_key: symbol.security_key.clone(),
             tier,
@@ -5412,16 +5416,8 @@ fn prepare_daily_target(
     {
         next.minute_cursor = minute_order_key(leg);
     }
-    for original in st.frozen_legs.iter().skip(st.next_leg) {
-        if crate::candle_store::minute_ncnt(&original.period).is_none() {
-            continue;
-        }
-        let leg = incremental::normalized_legacy_leg(st, original);
-        let id = incremental::key(&leg);
-        if !st.journal.settled.contains_key(&id) {
-            next.isolated.entry(id).or_insert_with(|| incremental::fresh(st, &leg));
-        }
-    }
+    // Unvisited minute legs are not carried over: the replacement plan
+    // re-freezes them from the minute cursor.
     next.campaign_id = replacement_id;
     next.target_date = latest;
     next.denominator = None;
@@ -5452,6 +5448,8 @@ fn prepare_daily_target(
     next.stopped_because = "replacement_pending".into();
     next.superseded_count = next.superseded_count.saturating_add(1);
     next.last_superseded = Some(summary.clone());
+    parallel_update::prune_unvisited_superseded_minute_carry(&mut next);
+    parallel_update::sync_isolated_summary(&mut next);
     crate::backfill_util::write_atomic(&update_state_path(root), &serde_json::to_string(&next)?)?;
     *st = next;
     tracing::info!(event = "us_update_campaign_superseded", schema = 1,
@@ -8315,6 +8313,56 @@ mod tests {
         };
         assert_eq!(members(&new_legs), members(&legs));
         assert_eq!(new_legs.len(), legs.len());
+    }
+
+    #[test]
+    fn bt28_replacement_does_not_carry_unvisited_minute_legs() {
+        let root_dir = tmp_root("bt28-no-unvisited-carry");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["A", "B", "C", "D"]);
+        let old_target = NaiveDate::from_ymd_opt(2026, 9, 3).unwrap();
+        let (plan, legs) = plan_daily_update_work(
+            &root, target_universe(&root).unwrap(), old_target, None, "",
+            daily_storage_settled_at(old_target, "D"),
+        ).unwrap();
+        let mut st = UsUpdateState {
+            campaign_id: "us-equity-old".into(),
+            target_date: old_target.to_string(),
+            frozen_work_ref: crate::candle_due::freeze_work(&root, &(&plan, &legs)).unwrap(),
+            legs_total: legs.len(),
+            frozen_legs: legs.clone(),
+            next_leg: 2,
+            done: 2,
+            ..Default::default()
+        };
+        let minute: Vec<_> = legs.iter()
+            .filter(|l| crate::candle_store::minute_ncnt(&l.period).is_some()).cloned().collect();
+        assert!(minute.len() > 10);
+        let mut kept = Vec::new();
+        for (i, leg) in minute.iter().enumerate() {
+            let mut item = incremental::fresh(&st, leg);
+            match i {
+                0 => item.state.was_isolated = true,
+                1 => item.state.ls_attempts = 1,
+                2 => item.policy_retired_execution = Some(crate::candle_store::UpdateExecutionState::Queued),
+                3 => item.minute_resume = Some(incremental::MinuteResume {
+                    cursor: ("A".into(), "1m".into()), observed_target: false }),
+                4 => item.state.commit_intent = Some("intent".into()),
+                _ => {}
+            }
+            if i < 5 { kept.push(incremental::key(leg)); }
+            st.isolated.insert(incremental::key(leg), item);
+        }
+        let now = chrono::DateTime::parse_from_rfc3339("2026-09-05T01:00:00Z").unwrap().to_utc();
+        assert!(!prepare_daily_target(&root, &mut st, true, now).unwrap());
+        let replacement = checked_update_state(&root, false).unwrap();
+        let mut got: Vec<_> = replacement.isolated.keys().cloned().collect();
+        let mut want = kept.clone();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(replacement.unresolved_count, kept.len());
     }
 
     /// One worker thread: immediate local failures must yield to /health/live,

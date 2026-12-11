@@ -1911,3 +1911,39 @@ fn bt28_intermediate_snapshot_projects_prefix_and_isolated_summary() {
     assert_eq!(saved["unresolved_count"], 3);
     assert_eq!(saved["isolated"].as_object().unwrap().len(), 3);
 }
+
+#[test]
+fn bt28_snapshot_prunes_only_old_unvisited_minute_carry() {
+    let f = Store::new();
+    let mut minute = super::tests::leg(0);
+    minute.period = "1m".into();
+    minute.bucket_id = "2026-09-03".into();
+    let mut st = campaign(&f.root, &[super::tests::leg(0)]);
+    st.target_date = "2026-09-04".into();
+    st.journal.campaign = st.campaign_id.clone();
+    let mut kept = Vec::new();
+    for i in 0..10 {
+        let mut leg = minute.clone();
+        leg.symbol.symbol = format!("M{i:02}");
+        let mut item = fresh(&st, &leg);
+        match i {
+            0 => item.state.was_isolated = true,
+            1 => item.state.ls_attempts = 1,
+            2 => item.state.last_error_class = "transient".into(),
+            _ => {}
+        }
+        if i < 3 { kept.push(key(&leg)); }
+        st.isolated.insert(key(&leg), item);
+    }
+    let daily = super::tests::leg(100);
+    kept.push(key(&daily));
+    st.isolated.insert(key(&daily), fresh(&st, &daily));
+    parallel_update::snapshot(&f.root, &st).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(native_update_path(&f.root, false)).unwrap()).unwrap();
+    let mut got: Vec<_> = saved["isolated"].as_object().unwrap().keys().cloned().collect();
+    kept.sort();
+    got.sort();
+    assert_eq!(got, kept);
+    assert_eq!(saved["unresolved_count"], kept.len());
+}

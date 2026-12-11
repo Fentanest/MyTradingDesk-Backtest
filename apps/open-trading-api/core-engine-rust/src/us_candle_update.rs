@@ -508,6 +508,7 @@ pub(super) fn persist(root: &str, st: &mut UsUpdateState, budget: &RunBudget) ->
     st.budget_left = budget.remaining;
     st.calls_used = budget.used;
     scrub_retired_update(root, st)?;
+    parallel_update::prune_unvisited_superseded_minute_carry(st);
     parallel_update::sync_isolated_summary(st);
     let body = serde_json::to_string(st)?;
     crate::backfill_util::write_atomic(&native_update_path(root, st.period_only), &body)?;
@@ -2597,7 +2598,10 @@ mod tests {
         };
         let mut checkpoint = state();
         let old = minute(0, "2026-09-03");
-        checkpoint.isolated.insert(key(&old), fresh(&checkpoint, &old));
+        // Carry means real history; never-visited legs are re-planned, not carried (BT #28).
+        let mut carried = fresh(&checkpoint, &old);
+        carried.state.was_isolated = true;
+        checkpoint.isolated.insert(key(&old), carried);
         let mut executor = Fixture::default();
         for (day, first) in [("2026-09-04", "C01"), ("2026-09-05", "C00")] {
             checkpoint.target_date = day.into();
@@ -2667,7 +2671,10 @@ mod tests {
         let mut st = state();
         for symbol in 2..10 {
             let carry = minute(symbol, "2026-09-03");
-            st.isolated.insert(key(&carry), fresh(&st, &carry));
+            // Carry means real history; never-visited legs are re-planned (BT #28).
+            let mut item = fresh(&st, &carry);
+            item.state.was_isolated = true;
+            st.isolated.insert(key(&carry), item);
         }
         let current = vec![minute(0, "2026-09-04"), minute(1, "2026-09-04")];
         let calls = Arc::new(Mutex::new(Vec::new()));

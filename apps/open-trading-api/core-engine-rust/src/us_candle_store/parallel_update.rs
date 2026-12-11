@@ -136,6 +136,30 @@ pub(super) fn sync_isolated_summary(st: &mut UsUpdateState) {
         .into_iter()
         .collect();
 }
+/// Drops minute legs left in `isolated` by an older campaign that were never
+/// visited (no attempt, error, retry, resume or policy state). They are
+/// re-planned from the minute cursor, so keeping them only bloats the
+/// checkpoint. Anything with real execution history is preserved.
+pub(super) fn prune_unvisited_superseded_minute_carry(st: &mut UsUpdateState) {
+    if st.target_date.is_empty() {
+        return;
+    }
+    let target = st.target_date.clone();
+    st.isolated.retain(|_, item| {
+        let unvisited = crate::candle_store::minute_ncnt(&item.leg.period).is_some()
+            && item.leg.bucket_id != target
+            && !item.state.was_isolated
+            && item.state.execution_state == crate::candle_store::UpdateExecutionState::Queued
+            && item.state.ls_attempts == 0
+            && item.state.kis_attempts == 0
+            && item.state.commit_intent.is_none()
+            && item.state.manual_retry_id.is_none()
+            && item.state.last_error_class.is_empty()
+            && item.minute_resume.is_none()
+            && item.policy_retired_execution.is_none();
+        !unvisited
+    });
+}
 pub(super) fn project(st: &mut UsUpdateState, legs: &[UpdateLeg]) {
     while let Some(leg) = legs.get(st.next_leg) {
         if !st
@@ -339,6 +363,7 @@ pub(super) fn snapshot(root: &str, st: &UsUpdateState) -> Result<()> {
     crate::candle_trash::checkpoint_scope(|| {
     let mut clean = st.clone();
     scrub_retired_update(root, &mut clean)?;
+    prune_unvisited_superseded_minute_carry(&mut clean);
     sync_isolated_summary(&mut clean);
     // Intermediate snapshots must project the contiguous settled prefix too,
     // otherwise a long campaign reads next_leg/legs_attempted == 0.
