@@ -557,24 +557,6 @@ impl SessionEvaluationContext {
         self
     }
 
-    /// Whether `evaluation_at` lies inside an effective activity window of the
-    /// selected session for this trading date (window ends are inclusive).
-    pub fn is_within_activity_window(&self) -> Result<bool, String> {
-        let midnight = self
-            .trading_date
-            .and_hms_opt(0, 0, 0)
-            .ok_or_else(|| "invalid trading date".to_string())?;
-        let local = DateTime::<Utc>::from_timestamp(self.evaluation_at, 0)
-            .ok_or_else(|| "invalid evaluation timestamp".to_string())?
-            .with_timezone(&self.definition.timezone)
-            .naive_local();
-        let relative = (local - midnight).num_seconds();
-        Ok(self
-            .effective_activity_windows()?
-            .iter()
-            .any(|(start, end)| relative >= *start && relative <= *end))
-    }
-
     pub fn scoped(mut self, job_id: impl Into<String>, symbol: impl Into<String>) -> Self {
         self.job_id = job_id.into();
         self.symbol = symbol.into();
