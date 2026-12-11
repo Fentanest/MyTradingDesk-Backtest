@@ -403,16 +403,18 @@ impl Drop for Charge {
 struct Row {
     key: Box<str>,
     json: Box<str>,
-    filters: Box<[(Box<str>, Box<str>)]>,
+    // Filter names are static literals; only values are owned, so a row no
+    // longer allocates a name string per filter.
+    filters: Box<[(&'static str, Box<str>)]>,
 }
 impl Row {
-    fn new(key: String, body: Value, filters: BTreeMap<String, String>) -> Self {
+    fn new(key: String, body: Value, filters: BTreeMap<&'static str, String>) -> Self {
         Self {
             key: key.into_boxed_str(),
             json: body.to_string().into_boxed_str(),
             filters: filters
                 .into_iter()
-                .map(|(k, v)| (k.into_boxed_str(), v.into_boxed_str()))
+                .map(|(k, v)| (k, v.into_boxed_str()))
                 .collect(),
         }
     }
@@ -420,18 +422,14 @@ impl Row {
         std::mem::size_of::<Self>()
             + self.key.len()
             + self.json.len()
-            + self.filters.len() * std::mem::size_of::<(Box<str>, Box<str>)>()
-            + self
-                .filters
-                .iter()
-                .map(|(k, v)| k.len() + v.len())
-                .sum::<usize>()
+            + self.filters.len() * std::mem::size_of::<(&'static str, Box<str>)>()
+            + self.filters.iter().map(|(_, v)| v.len()).sum::<usize>()
     }
     fn matches(&self, filters: &BTreeMap<String, String>) -> bool {
         filters.iter().all(|(k, v)| {
             self.filters
                 .iter()
-                .any(|(rk, rv)| rk.as_ref() == k && rv.as_ref() == v)
+                .any(|(rk, rv)| *rk == k && rv.as_ref() == v)
         })
     }
 }
@@ -628,7 +626,7 @@ fn ectl(service: &CandleIngestionService) -> Result<Arc<Block>> {
             ("request_source", &r.request_source),
             ("state", state.as_str().ok_or_else(invalid)?),
         ] {
-            filters.insert(k.into(), v.into());
+            filters.insert(k, v.into());
         }
         let mut row = json!({"row_id":r.request_id,"request_id":r.request_id,"key":r.key,
             "request_source":r.request_source,"source":r.source,"state":r.state,"attempt":r.attempt,
@@ -637,7 +635,7 @@ fn ectl(service: &CandleIngestionService) -> Result<Arc<Block>> {
             "last_error_class":r.error.as_ref().map(|e| e.error_class.as_str()),
             "last_error_summary":r.error.as_ref().map(|_|"Request processing failed; inspect private diagnostics")});
         if let Some(key) = r.key.physical_id.as_deref() {
-            filters.insert("security_key".into(), key.into());
+            filters.insert("security_key", key.into());
             row["security_key"] = json!(key);
         }
         rows.push(Row::new(r.request_id.clone(), row, filters));
@@ -863,13 +861,13 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
             if state.was_isolated { "true" } else { "false" },
         ),
     ] {
-        filters.insert(key.into(), value.into());
+        filters.insert(key, value.into());
     }
     // Two lives of one ticker differ only by `security_key`; it joins the row
     // identity and becomes a filterable field.
     if let Some(key) = &security_key {
         identity.push(key.clone());
-        filters.insert("security_key".into(), key.as_str().into());
+        filters.insert("security_key", key.as_str().into());
     }
     let tuple = serde_json::to_string(&identity).unwrap();
     let row_id = URL_SAFE_NO_PAD.encode(tuple.as_bytes());
@@ -1292,7 +1290,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         let filter = |key: &str| {
             row.filters
                 .iter()
-                .find(|(k, _)| k.as_ref() == key)
+                .find(|(k, _)| *k == key)
                 .map(|(_, v)| v.as_ref())
         };
         if filter("held") == Some("true") {
@@ -1552,12 +1550,38 @@ impl ProjectionCache {
                     cache.snapshots.retain(|block| block.retained());
                     std::mem::take(&mut cache.manifests)
                 };
-                let blocks = [
-                    ectl(&engine.candle_ingestion),
-                    campaign(&engine.data_root, OWNERS[1], &mut manifests),
-                    campaign(&engine.data_root, OWNERS[2], &mut manifests),
-                    campaign(&engine.data_root, OWNERS[3], &mut manifests),
-                ];
+                // Owners build one at a time. If the budget is exhausted, the
+                // owner's superseded block (not pinned by a cursor) is released
+                // and the build is retried once.
+                let mut blocks = Vec::with_capacity(OWNERS.len());
+                for (index, owner) in OWNERS.into_iter().enumerate() {
+                    let build = |manifests: &mut VecDeque<Manifest>| {
+                        if index == 0 {
+                            ectl(&engine.candle_ingestion)
+                        } else {
+                            campaign(&engine.data_root, owner, manifests)
+                        }
+                    };
+                    let mut result = build(&mut manifests);
+                    if matches!(&result, Err(Failure(_, "snapshot_memory_limit"))) {
+                        let released = {
+                            let mut cache = this.state.lock().unwrap();
+                            cache.snapshots.retain(|block| block.retained());
+                            cache.current.get_mut(owner).and_then(|cached| {
+                                let pinned = cached
+                                    .block
+                                    .as_ref()
+                                    .is_some_and(|b| b.acquired.lock().unwrap().is_some());
+                                if pinned { None } else { cached.block.take() }
+                            })
+                        };
+                        if released.is_some() {
+                            drop(released);
+                            result = build(&mut manifests);
+                        }
+                    }
+                    blocks.push(result);
+                }
                 let mut cache = this.state.lock().unwrap();
                 cache.snapshots.retain(|b| b.retained());
                 for (owner, result) in OWNERS.into_iter().zip(blocks) {
@@ -1665,7 +1689,7 @@ pub async fn summary_handler(
         let mut visible_issues: BTreeMap<String, u64> = BTreeMap::new();
         let mut visible_by_timeframe: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
         for row in block.rows.iter() {
-            let is_held = row.filters.iter().any(|(k, v)| k.as_ref() == "held" && v.as_ref() == "true");
+            let is_held = row.filters.iter().any(|(k, v)| *k == "held" && v.as_ref() == "true");
             let row:Value=serde_json::from_str(&row.json).expect("encoded row");
             if !visibility.visible(&row).map_err(|_| Failure("unavailable","collection_visibility_unavailable").response())? { excluded+=1; }
             else if is_held {
