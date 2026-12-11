@@ -10,29 +10,96 @@ struct Active {
     shutting_down: bool,
     shutdown: Arc<tokio::sync::Notify>,
     named_ops: BTreeMap<&'static str, usize>,
-    total: usize,
     writers: usize,
     collectors: usize,
     retirement_pending: bool,
     us_campaigns: HashMap<u64, Option<std::collections::BTreeSet<String>>>,
     maintenance: bool,
     next_ticket: u64,
-    waiters: VecDeque<u64>,
     changed: Arc<tokio::sync::Notify>,
-    trs: HashMap<&'static str, usize>,
+    slots: TrSlotPool,
 }
 #[derive(Debug, thiserror::Error)]
 #[error("core_engine_shutting_down")]
 pub(crate) struct ShuttingDown;
 
 static ACTIVE: LazyLock<Mutex<HashMap<String, Active>>> = LazyLock::new(Default::default);
-pub(super) fn cap() -> usize {
+
+/// KR/U S 공용 admission 상한. 두 스토어가 같은 환경변수와 같은 clamp 를 쓴다.
+pub(crate) fn max_inflight_cap() -> usize {
     std::env::var("CANDLE_UPDATE_MAX_INFLIGHT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(4)
         .clamp(1, 64)
 }
+pub(super) fn cap() -> usize {
+    max_inflight_cap()
+}
+
+/// 루트 경로 정규화 — 두 스토어의 slot key 가 같은 형태를 갖게 한다.
+pub(crate) fn canonical_root_path(root: &str) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root))
+}
+
+/// FIFO TR slot pool. total·TR별 사용량·대기열을 한 곳에서 관리하므로 KR 과 US
+/// collection gate 가 같은 순서·상한·해제 규칙을 쓴다. 락과 shutdown/maintenance
+/// 같은 스토어별 상태는 호출자의 Active 가 소유한다.
+#[derive(Default)]
+pub(crate) struct TrSlotPool {
+    total: usize,
+    next_ticket: u64,
+    queue: VecDeque<u64>,
+    trs: HashMap<&'static str, usize>,
+}
+
+impl TrSlotPool {
+    /// 대기열 끝에 티켓을 등록한다. 반환값은 취소·입장에 쓰는 티켓 id.
+    pub(crate) fn enqueue(&mut self) -> u64 {
+        self.next_ticket += 1;
+        let ticket = self.next_ticket;
+        self.queue.push_back(ticket);
+        ticket
+    }
+
+    /// 대기열 맨 앞 티켓만, 전역 상한과 TR별 상한 안에서 입장시킨다.
+    /// `tr_limit: None` 은 TR별 제한 없음(기존 KR 대기 경로)이다.
+    pub(crate) fn try_admit(
+        &mut self,
+        ticket: u64,
+        tr: &'static str,
+        total_limit: usize,
+        tr_limit: Option<usize>,
+    ) -> bool {
+        let used = self.trs.get(tr).copied().unwrap_or(0);
+        if self.queue.front() != Some(&ticket)
+            || self.total >= total_limit
+            || tr_limit.is_some_and(|limit| used >= limit)
+        {
+            return false;
+        }
+        self.queue.pop_front();
+        self.total += 1;
+        *self.trs.entry(tr).or_default() += 1;
+        true
+    }
+
+    /// 입장한 슬롯을 반납한다.
+    pub(crate) fn release(&mut self, tr: &'static str) {
+        self.total -= 1;
+        *self.trs.get_mut(tr).expect("admitted TR") -= 1;
+    }
+
+    /// 아직 입장하지 못한 티켓을 대기열에서 제거한다.
+    pub(crate) fn cancel(&mut self, ticket: u64) {
+        self.queue.retain(|queued| *queued != ticket);
+    }
+
+    pub(crate) fn inflight(&self) -> usize {
+        self.total
+    }
+}
+
 fn tr(period: &str) -> &'static str {
     if minute_ncnt(period).is_some() {
         "FHKST03010230"
@@ -41,10 +108,7 @@ fn tr(period: &str) -> &'static str {
     }
 }
 fn root_key(root: &str) -> String {
-    std::fs::canonicalize(root)
-        .unwrap_or_else(|_| PathBuf::from(root))
-        .to_string_lossy()
-        .into_owned()
+    canonical_root_path(root).to_string_lossy().into_owned()
 }
 pub(crate) struct Slot {
     root: String,
@@ -54,8 +118,7 @@ impl Drop for Slot {
     fn drop(&mut self) {
         let mut all = ACTIVE.lock().unwrap();
         let active = all.get_mut(&self.root).expect("admitted store");
-        active.total -= 1;
-        *active.trs.get_mut(self.tr).expect("admitted TR") -= 1;
+        active.slots.release(self.tr);
         active.changed.notify_waiters();
     }
 }
@@ -64,17 +127,17 @@ pub(crate) fn try_enter(root: &str, period: &str, healthy: usize, ceiling: usize
     let tr = tr(period);
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
-    let used = active.trs.get(tr).copied().unwrap_or(0);
-    if active.shutting_down || active.maintenance
-        || !active.waiters.is_empty()
-        || active.total >= healthy.min(ceiling)
-        || used >= healthy.min(ceiling)
-    {
+    if active.shutting_down || active.maintenance {
         return None;
     }
-    active.total += 1;
-    *active.trs.entry(tr).or_default() += 1;
-    Some(Slot { root, tr })
+    let limit = healthy.min(ceiling);
+    let ticket = active.slots.enqueue();
+    if active.slots.try_admit(ticket, tr, limit, Some(limit)) {
+        Some(Slot { root, tr })
+    } else {
+        active.slots.cancel(ticket);
+        None
+    }
 }
 pub(crate) fn changed(root: &str) -> Arc<tokio::sync::Notify> {
     ACTIVE
@@ -167,7 +230,7 @@ pub(crate) fn active_summary(root: &str) -> ShutdownPending {
         ShutdownPending {
             writers: a.writers,
             collectors: a.collectors,
-            inflight: a.total,
+            inflight: a.slots.inflight(),
             us_campaigns: a.us_campaigns.len(),
             maintenance: a.maintenance,
             named_ops: a.named_ops.clone(),
@@ -220,9 +283,7 @@ impl Waiter {
         let root = root_key(root);
         let mut all = ACTIVE.lock().unwrap();
         let active = all.entry(root.clone()).or_default();
-        active.next_ticket += 1;
-        let ticket = active.next_ticket;
-        active.waiters.push_back(ticket);
+        let ticket = active.slots.enqueue();
         Self {
             root,
             ticket,
@@ -233,27 +294,28 @@ impl Waiter {
     pub(crate) fn try_enter(&self, healthy: usize, ceiling: usize) -> Option<Slot> {
         let mut all = ACTIVE.lock().unwrap();
         let active = all.get_mut(&self.root).expect("queued store");
-        if active.shutting_down || active.maintenance
-            || active.waiters.front() != Some(&self.ticket)
-            || active.total >= healthy.min(ceiling)
-        {
+        if active.shutting_down || active.maintenance {
             return None;
         }
-        active.waiters.pop_front();
-        active.total += 1;
-        *active.trs.entry(self.tr).or_default() += 1;
-        active.changed.notify_waiters();
-        Some(Slot {
-            root: self.root.clone(),
-            tr: self.tr,
-        })
+        if active
+            .slots
+            .try_admit(self.ticket, self.tr, healthy.min(ceiling), None)
+        {
+            active.changed.notify_waiters();
+            Some(Slot {
+                root: self.root.clone(),
+                tr: self.tr,
+            })
+        } else {
+            None
+        }
     }
 }
 impl Drop for Waiter {
     fn drop(&mut self) {
         let mut all = ACTIVE.lock().unwrap();
         let active = all.get_mut(&self.root).expect("queued store");
-        active.waiters.retain(|t| *t != self.ticket);
+        active.slots.cancel(self.ticket);
         active.changed.notify_waiters();
     }
 }
@@ -347,7 +409,7 @@ pub(crate) fn maintenance(root: &str) -> Result<Maintenance> {
     let active = all.entry(root.clone()).or_default();
     anyhow::ensure!(!active.shutting_down, ShuttingDown);
     anyhow::ensure!(
-        !active.maintenance && active.writers == 0 && active.total == 0 && active.us_campaigns.is_empty(),
+        !active.maintenance && active.writers == 0 && active.slots.inflight() == 0 && active.us_campaigns.is_empty(),
         "reimport_writer_busy"
     );
     active.maintenance = true;
@@ -405,7 +467,7 @@ pub(crate) fn control(root: &str, action: &str) -> Result<Value> {
             active.changed.notify_waiters();
         }
         "resume" => {
-            anyhow::ensure!(!active.maintenance && active.writers == 0 && active.total == 0 && active.us_campaigns.is_empty(), "collectors_not_drained");
+            anyhow::ensure!(!active.maintenance && active.writers == 0 && active.slots.inflight() == 0 && active.us_campaigns.is_empty(), "collectors_not_drained");
             let path = pause_path(&root);
             if path.try_exists()? { std::fs::remove_file(&path)?; crate::backfill_util::sync_parent(&path)?; }
             active.changed.notify_waiters();
@@ -413,8 +475,8 @@ pub(crate) fn control(root: &str, action: &str) -> Result<Value> {
         "status" => {},
         _ => anyhow::bail!("unknown collector action"),
     }
-    Ok(serde_json::json!({"paused":paused(&root), "drained":paused(&root) && active.writers == 0 && active.total == 0 && active.us_campaigns.is_empty() && !active.maintenance,
-        "writers":active.writers,"us_campaigns":active.us_campaigns.len(),"inflight":active.total,"maintenance":active.maintenance,"observed_at":Utc::now().to_rfc3339()}))
+    Ok(serde_json::json!({"paused":paused(&root), "drained":paused(&root) && active.writers == 0 && active.slots.inflight() == 0 && active.us_campaigns.is_empty() && !active.maintenance,
+        "writers":active.writers,"us_campaigns":active.us_campaigns.len(),"inflight":active.slots.inflight(),"maintenance":active.maintenance,"observed_at":Utc::now().to_rfc3339()}))
 }
 pub(crate) async fn get_handler(axum::extract::State(state): axum::extract::State<Arc<EngineState>>) -> axum::Json<Value> {
     let root = state.data_root.clone();
@@ -471,6 +533,35 @@ mod u10_tests {
         std::fs::remove_dir_all(root).unwrap();
         started.expect("periodic maintenance should be tracked before acquiring the targets lock");
         assert_eq!(pending.unwrap_err().named_ops, BTreeMap::from([("trash_maintenance", 1)]));
+    }
+
+    #[test]
+    fn tr_slot_pool_keeps_fifo_cap_and_per_tr_limits() {
+        let mut pool = TrSlotPool::default();
+        let a = pool.enqueue();
+        let b = pool.enqueue();
+        // 전역 상한: 1. 대기열 맨 앞만 입장한다.
+        assert!(pool.try_admit(a, "A", 1, Some(1)));
+        assert!(!pool.try_admit(b, "B", 1, Some(1)));
+        assert_eq!(pool.inflight(), 1);
+        // 반납하면 다음 대기자가 들어온다.
+        pool.release("A");
+        assert!(pool.try_admit(b, "B", 1, Some(1)));
+        // TR별 상한.
+        let c = pool.enqueue();
+        pool.release("B");
+        assert!(pool.try_admit(c, "A", 2, Some(1)));
+        let d = pool.enqueue();
+        assert!(!pool.try_admit(d, "A", 2, Some(1)), "같은 TR 상한 도달");
+        pool.release("A");
+        assert!(pool.try_admit(d, "A", 2, Some(1)));
+        // 취소된 티켓은 대기열에서 빠져 다음 티켓이 맨 앞이 된다.
+        let e = pool.enqueue();
+        let f = pool.enqueue();
+        pool.cancel(e);
+        pool.release("A");
+        assert!(pool.try_admit(f, "B", 2, Some(2)));
+        assert_eq!(pool.inflight(), 1);
     }
 
     #[tokio::test]
@@ -536,7 +627,7 @@ pub(crate) fn retirement_maintenance(root: &str, market: crate::collection_targe
     anyhow::ensure!(market == crate::collection_targets::Market::Kr || a.us_campaigns.values().all(|s| s.as_ref().is_some_and(|s| !s.contains(symbol))), "retirement_frozen_plan_contains_symbol");
     // Reserve the next gap: physical transactions drain before the next tick.
     a.retirement_pending = true;
-    anyhow::ensure!(a.writers == 0 && a.total == 0, "retirement_transactions_draining");
+    anyhow::ensure!(a.writers == 0 && a.slots.inflight() == 0, "retirement_transactions_draining");
     a.retirement_pending = false; a.maintenance = true; Ok(Maintenance {root})
 }
 

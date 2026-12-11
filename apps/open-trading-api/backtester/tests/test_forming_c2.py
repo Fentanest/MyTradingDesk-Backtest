@@ -22,6 +22,25 @@ D10 = 1788998400
 T1 = 1788999900
 
 
+def test_market_forming_specs_table_lookup_and_equivalence():
+    from zoneinfo import ZoneInfo
+    from lean_backend.forming import MARKET_FORMING_SPECS, market_forming_spec
+    assert MARKET_FORMING_SPECS['kr'] is MARKET_FORMING_SPECS['krx']
+    assert market_forming_spec('unknown') is MARKET_FORMING_SPECS['krx']
+    assert market_forming_spec('us').lean_dir == 'usa'
+    assert market_forming_spec('us').minute_zone == ZoneInfo('America/New_York')
+    assert market_forming_spec('us').lower_labels_are_starts is True
+    assert market_forming_spec('krx').lean_dir == 'krx'
+    assert market_forming_spec('krx').minute_zone == ZoneInfo('Asia/Seoul')
+    assert market_forming_spec('krx').daily_bucket_zone == UTC
+    assert market_forming_spec('krx').lower_labels_are_starts is False
+    # 표 조회를 거쳐도 두 시장의 forming 결과는 같다.
+    rows = [(D10, (100, 105, 99, 102, 3)), (D10 + 900, (102, 110, 101, 108, 2))]
+    expected = [rows[0], (D10 + 900, (100, 110, 99, 108, 5))]
+    assert forming_rows([r[0] for r in rows], rows, '1d', '15m', 'us') == expected
+    assert forming_rows([r[0] for r in rows], rows, '1d', '15m', 'krx') == expected
+
+
 def generator(reference='forming', timeframe='1d', indicator='close', indicator_id='volume_sma'):
     document = {'version': '1.0', 'metadata': {'name': 'C2'}, 'strategy': {
         'id': 'c2', 'category': 'swing',
