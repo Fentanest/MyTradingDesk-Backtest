@@ -9,6 +9,10 @@
 //! C3 (PLAN-v0.3 §3.3): collection targets are the only membership input. A
 //! campaign that already holds a reference finishes on it (frozen); new
 //! campaigns never set one. No reference no longer means "active symbols".
+//!
+//! The N14-R2 stage promotion gate (500/2000/6000/all) is retired by P1 and C3.
+//! Current capacity and budget are given by `collection_targets`'s
+//! `capacity_projection` and `docs/open-trading-api/us-collection-throughput-budget.md`.
 
 use super::UsSymbol;
 use anyhow::{bail, Context, Result};
