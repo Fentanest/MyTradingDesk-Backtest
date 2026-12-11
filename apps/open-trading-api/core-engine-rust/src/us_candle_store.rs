@@ -7365,7 +7365,7 @@ mod tests {
 
     /// 전역 `PROGRESS` 를 읽고/비우고/채우는 시험끼리 병렬 실행 중 서로 끼어들지 않게 직렬화한다.
     static PROGRESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    fn progress_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn progress_test_guard() -> std::sync::MutexGuard<'static, ()> {
         PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
