@@ -247,8 +247,44 @@ pub fn thaw_work<T: serde::de::DeserializeOwned>(root: &str, hash: &str) -> Resu
 /// Consume N1 eligibility only; skip the large dates arrays while deserializing.
 /// This creates no new listing authority or ledger.
 pub fn listing_validity_hash(root: &str, market: &str) -> Result<String> {
-    let owner = crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(root))?;
-    Ok(owner.try_read_view()?.listing(market)?.hash()?)
+    listing_validity_hash_with_retry(
+        LISTING_BUSY_BACKOFF_MS,
+        std::thread::sleep,
+        || {
+            let owner =
+                crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(root))?;
+            Ok(owner.try_read_view()?.listing(market)?.hash()?)
+        },
+    )
+}
+
+/// The parser holds the ledger generation briefly while it publishes. Only that
+/// transient `GenerationBusy` is retried; every other failure returns at once.
+const LISTING_BUSY_BACKOFF_MS: &[u64] = &[
+    25, 50, 50, 100, 100, 100, 100, 150, 150, 150, 150, 150, 150, 150, 150, 150,
+];
+
+fn is_generation_busy(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::series_ledger_store::StoreError>()
+        .is_some_and(|e| matches!(e.kind, crate::series_ledger_store::ErrorKind::GenerationBusy))
+}
+
+fn listing_validity_hash_with_retry(
+    backoff_ms: &[u64],
+    sleep: impl Fn(std::time::Duration),
+    mut attempt: impl FnMut() -> Result<String>,
+) -> Result<String> {
+    let mut waits = backoff_ms.iter();
+    loop {
+        match attempt() {
+            Err(error) if is_generation_busy(&error) => match waits.next() {
+                Some(ms) => sleep(std::time::Duration::from_millis(*ms)),
+                None => return Err(error),
+            },
+            other => return other,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -346,6 +382,55 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
+    fn busy() -> anyhow::Error {
+        crate::series_ledger_store::StoreError::new(
+            crate::series_ledger_store::ErrorKind::GenerationBusy,
+            "parser occupied",
+        )
+        .into()
+    }
+
+    #[test]
+    fn listing_hash_retries_only_transient_generation_busy() {
+        let slept = std::cell::Cell::new(0u32);
+        let calls = std::cell::Cell::new(0u32);
+        let ok = listing_validity_hash_with_retry(
+            &[1, 1, 1],
+            |_| slept.set(slept.get() + 1),
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() <= 2 { Err(busy()) } else { Ok("h".into()) }
+            },
+        );
+        assert_eq!(ok.unwrap(), "h");
+        assert_eq!((calls.get(), slept.get()), (3, 2));
+
+        calls.set(0);
+        let exhausted = listing_validity_hash_with_retry(&[1, 1], |_| {}, || {
+            calls.set(calls.get() + 1);
+            Err(busy())
+        });
+        assert!(is_generation_busy(&exhausted.unwrap_err()));
+        assert_eq!(calls.get(), 3);
+
+        calls.set(0);
+        let other = listing_validity_hash_with_retry(&[1, 1], |_| {}, || {
+            calls.set(calls.get() + 1);
+            Err(crate::series_ledger_store::StoreError::new(
+                crate::series_ledger_store::ErrorKind::InvalidFormat,
+                "bad",
+            )
+            .into())
+        });
+        assert!(other.is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn listing_backoff_budget_is_bounded() {
+        assert!(LISTING_BUSY_BACKOFF_MS.len() <= 20);
+        assert!(LISTING_BUSY_BACKOFF_MS.iter().sum::<u64>() <= 2_000);
+    }
     use super::*;
 
     #[test]

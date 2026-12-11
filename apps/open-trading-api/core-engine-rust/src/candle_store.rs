@@ -1578,6 +1578,37 @@ pub fn cleanup_update_journals_at_startup(data_root: &str) {
             Err(error) => return Err(error.into()),
         };
         let progress: UpdateProgress = serde_json::from_reader(&file)?;
+        // An old backfill overwrite left an empty checkpoint that no campaign
+        // owns. Keep the bytes but move them aside so readers stop reporting a
+        // corrupt checkpoint. Real scope-blocked/progress files never match.
+        if progress.campaign_id.is_empty()
+            && progress.updated_at.is_empty()
+            && progress.denominator.is_none()
+            && progress.frozen_work_ref.is_empty()
+            && progress.total == 0
+            && progress.done == 0
+            && !progress.coordinate_checkpoint
+            && progress.scope_blocks.is_empty()
+        {
+            drop(file);
+            let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+            let dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let mut target = dir.join(format!("_update.legacy-backfill-quarantined.{stamp}.json"));
+            let mut suffix = 1;
+            while target.exists() {
+                target = dir.join(format!(
+                    "_update.legacy-backfill-quarantined.{stamp}.{suffix}.json"
+                ));
+                suffix += 1;
+            }
+            std::fs::rename(&path, &target)?;
+            crate::backfill_util::sync_parent(&path)?;
+            tracing::warn!(
+                quarantined = %target.display(),
+                "empty legacy backfill _update.json quarantined at startup"
+            );
+            return Ok(());
+        }
         file.sync_all()?;
         crate::backfill_util::sync_parent(&path)?;
         parallel_update::cleanup_obsolete(data_root, &progress.campaign_id);
@@ -5793,6 +5824,47 @@ fn spawn_scheduled_update(
 
 #[cfg(test)]
 mod update_checkpoint_tests {
+    #[test]
+    fn startup_quarantines_only_empty_legacy_backfill_checkpoint() {
+        let root_dir = temp_data_root("legacy-quarantine");
+        let root = root_dir.as_str().to_owned();
+        let path = update_progress_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let empty = serde_json::to_vec(&UpdateProgress::default()).unwrap();
+        std::fs::write(&path, &empty).unwrap();
+        cleanup_update_journals_at_startup(&root);
+        assert!(!path.exists());
+        let moved: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("_update.legacy-backfill-quarantined.")
+            })
+            .collect();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(std::fs::read(moved[0].path()).unwrap(), empty);
+    }
+    #[test]
+    fn startup_keeps_real_scope_blocked_checkpoint() {
+        let root_dir = temp_data_root("scope-blocked-keep");
+        let root = root_dir.as_str().to_owned();
+        let path = update_progress_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut progress = UpdateProgress::default();
+        progress.campaign_id = "kr-equity-2026-12-11-1".into();
+        progress.updated_at = "2026-12-11T11:10:00+00:00".into();
+        progress.stopped_because = "scope_blocked".into();
+        progress.scope_blocks.insert(
+            "universe:listing_validity".into(),
+            UpdateScopeBlock::default(),
+        );
+        let bytes = serde_json::to_vec(&progress).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        cleanup_update_journals_at_startup(&root);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
     mod genbusy;
     mod cal0c_target;
     mod cal0h_periods;
