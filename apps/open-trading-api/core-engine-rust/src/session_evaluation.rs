@@ -550,6 +550,13 @@ impl SessionEvaluationContext {
         }
     }
 
+    /// Multi-minute bars settle `bar_seconds` after the boundary; widen the
+    /// evidence grace accordingly, never below the recorded N2 floor.
+    pub fn with_grace_seconds(mut self, grace_seconds: i64) -> Self {
+        self.grace_seconds = grace_seconds.max(BOUNDARY_EVIDENCE_GRACE_SECONDS);
+        self
+    }
+
     pub fn scoped(mut self, job_id: impl Into<String>, symbol: impl Into<String>) -> Self {
         self.job_id = job_id.into();
         self.symbol = symbol.into();
