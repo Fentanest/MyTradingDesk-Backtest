@@ -19,9 +19,9 @@ use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs::File,
-    io::Read,
+    io::{Read, Write},
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -69,12 +69,38 @@ impl Failure {
     }
 }
 
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn sha(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+fn typed_hash_prefixed<T: serde::Serialize>(prefix: &str, value: &T) -> String {
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(Sha256Writer(&mut hasher), value).expect("typed coordinate descriptor");
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(prefix.len() + 64);
+    out.push_str(prefix);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 fn typed_hash<T: serde::Serialize>(value: &T) -> String {
-    sha(&serde_json::to_vec(value).expect("typed coordinate descriptor"))
+    typed_hash_prefixed("", value)
 }
 
 fn now() -> String {
@@ -89,11 +115,15 @@ fn read_bounded(path: &Path, cap: usize, absent: &'static str) -> Result<Vec<u8>
             Failure("io_error", "checkpoint_io_error")
         }
     })?;
-    if file.metadata().map_err(|_| Failure("io_error", "checkpoint_io_error"))?.len() > cap as u64 {
+    let len = file
+        .metadata()
+        .map_err(|_| Failure("io_error", "checkpoint_io_error"))?
+        .len();
+    if len > cap as u64 {
         return Err(Failure("too_large", "too_large"));
     }
-    let mut bytes = Vec::new();
-    file.by_ref()
+    let mut bytes = Vec::with_capacity((len as usize).saturating_add(1));
+    Read::by_ref(&mut file)
         .take(cap as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Failure("io_error", "checkpoint_io_error"))?;
@@ -171,9 +201,9 @@ struct Member {
 impl Member {
     fn coordinate_id(&self) -> String {
         match &self.security_key {
-            Some(key) => format!(
-                "coord1:{}",
-                typed_hash(&(
+            Some(key) => typed_hash_prefixed(
+                "coord1:",
+                &(
                     "n7-coordinate.v2",
                     &self.asset,
                     &self.market,
@@ -182,12 +212,12 @@ impl Member {
                     &self.timeframe,
                     &self.bucket_id,
                     key,
-                ))
+                ),
             ),
             // Byte-identical to the pre-by-id coordinate contract.
-            None => format!(
-                "coord1:{}",
-                typed_hash(&(
+            None => typed_hash_prefixed(
+                "coord1:",
+                &(
                     "n7-coordinate.v1",
                     &self.asset,
                     &self.market,
@@ -195,21 +225,21 @@ impl Member {
                     &self.symbol,
                     &self.timeframe,
                     &self.bucket_id,
-                ))
+                ),
             ),
         }
     }
 
-    fn row_id(&self) -> String {
-        format!(
-            "row1:{}",
-            typed_hash(&(
-                "n7-campaign-row.v1",
-                &self.owner,
-                &self.campaign,
-                self.coordinate_id(),
-            ))
+    fn row_id_for(&self, coordinate_id: &str) -> String {
+        typed_hash_prefixed(
+            "row1:",
+            &("n7-campaign-row.v1", &self.owner, &self.campaign, coordinate_id),
         )
+    }
+
+    #[cfg(test)]
+    fn row_id(&self) -> String {
+        self.row_id_for(&self.coordinate_id())
     }
 
     fn sort_key(&self) -> String {
@@ -358,6 +388,7 @@ struct BlockedState {
 
 struct Loaded {
     members: Vec<Member>,
+    coordinate_ids: Vec<String>,
     campaign: String,
     target: String,
     manifest: String,
@@ -545,6 +576,7 @@ fn load_members(root: &str, owner: &str) -> Result<Loaded> {
         let blocked = classify_scope_blocked_without_manifest(owner, &checkpoint)?;
         return Ok(Loaded {
             members: Vec::new(),
+            coordinate_ids: Vec::new(),
             campaign,
             target,
             manifest: String::new(),
@@ -759,20 +791,20 @@ fn load_members(root: &str, owner: &str) -> Result<Loaded> {
             });
         }
     }
-    // Materialized rows are sorted once below. Sorting members too recreated
-    // nine joined identity strings per comparison on full-market manifests.
-    let mut identity = BTreeMap::<String, Option<String>>::new();
+    // Materialized rows are sorted once below. Compute each coordinate_id once
+    // here for duplicate detection and reuse it during row materialization.
+    let mut seen = HashSet::<String>::with_capacity(members.len());
+    let mut coordinate_ids = Vec::with_capacity(members.len());
     for member in &members {
         let id = member.coordinate_id();
-        if let Some(old) = identity.insert(id, member.listing_exchange.clone()) {
-            if old != member.listing_exchange {
-                return Err(Failure("invalid", "invalid_source"));
-            }
+        if !seen.insert(id.clone()) {
             return Err(Failure("invalid", "invalid_source"));
         }
+        coordinate_ids.push(id);
     }
     Ok(Loaded {
         members,
+        coordinate_ids,
         campaign,
         target,
         manifest: reference,
@@ -849,6 +881,13 @@ fn coverage_class(row: &Value) -> u8 {
 }
 
 fn reported_fields(member: &Member) -> (Value, Option<RetryDescriptor>) {
+    reported_fields_with_id(member, &member.coordinate_id())
+}
+
+fn reported_fields_with_id(
+    member: &Member,
+    coordinate_id: &str,
+) -> (Value, Option<RetryDescriptor>) {
     let Some(raw) = member.reported.as_ref() else {
         return (
             json!({"origin_campaign_id":null,"execution_state":null,"coverage_state":null,
@@ -871,13 +910,13 @@ fn reported_fields(member: &Member) -> (Value, Option<RetryDescriptor>) {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let revision = format!(
-        "rev1:{}",
-        typed_hash(&(
+    let revision = typed_hash_prefixed(
+        "rev1:",
+        &(
             "n7-coordinate-revision.v1",
             &member.owner,
             &member.campaign,
-            member.coordinate_id(),
+            coordinate_id,
             execution,
             coverage,
             ls,
@@ -886,12 +925,12 @@ fn reported_fields(member: &Member) -> (Value, Option<RetryDescriptor>) {
             &proofs,
             error,
             &member.manifest,
-        ))
+        ),
     );
     let descriptor = RetryDescriptor {
         owner: member.owner.clone(),
         campaign: member.campaign.clone(),
-        coordinate_id: member.coordinate_id(),
+        coordinate_id: coordinate_id.to_owned(),
         revision: revision.clone(),
         native_key: member.native_key.clone(),
         target_date: member.target.clone(),
@@ -1483,6 +1522,7 @@ pub(crate) struct ExpectedCoordinateCache {
     boot_nonce: String,
     snapshot_sequence: AtomicU64,
     build: Arc<tokio::sync::Mutex<()>>,
+    notify: tokio::sync::Notify,
     #[cfg(test)]
     retry_fixtures: Mutex<BTreeMap<String, RetryDescriptor>>,
 }
@@ -1501,10 +1541,44 @@ impl Default for ExpectedCoordinateCache {
             boot_nonce,
             snapshot_sequence: AtomicU64::new(0),
             build: Arc::new(tokio::sync::Mutex::new(())),
+            notify: tokio::sync::Notify::new(),
             #[cfg(test)]
             retry_fixtures: Mutex::new(BTreeMap::new()),
         }
     }
+}
+
+/// Top-level JSON field order matching `serde_json::Map` (alphabetical).
+const EXPECTED_ROW_KEYS: [&str; 12] = [
+    "coordinate_id",
+    "evidence",
+    "expected",
+    "expected_reason",
+    "identity",
+    "ledger",
+    "owner",
+    "reported",
+    "request_binding",
+    "retry",
+    "row_id",
+    "snapshot_campaign_id",
+];
+
+/// Flat identity serializer in exact alphabetical field order matching
+/// `serde_json::Map`, avoiding per-row `BTreeMap`/`Value` tree allocation.
+#[derive(serde::Serialize)]
+struct IdentityBody<'a> {
+    asset: &'a str,
+    bucket_id: &'a str,
+    bucket_kind: &'a str,
+    listing_exchange: Option<&'a str>,
+    market: &'a str,
+    market_timezone: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    security_key: Option<&'a str>,
+    symbol: &'a str,
+    timeframe: &'a str,
+    venue: &'a str,
 }
 
 fn build_block(
@@ -1515,17 +1589,27 @@ fn build_block(
     snapshot_sequence: u64,
 ) -> Result<Arc<Block>> {
     let started_at = now();
-    let Loaded { members, campaign, target, manifest, blocked } = load_members(root, &query.owner)?;
+    let Loaded {
+        members,
+        coordinate_ids,
+        campaign,
+        target,
+        manifest,
+        blocked,
+    } = load_members(root, &query.owner)?;
     let mut members = members
         .into_iter()
-        .filter(|member| member.identity_filter(&query.filters))
+        .zip(coordinate_ids)
+        .filter(|(member, _)| member.identity_filter(&query.filters))
         .collect::<Vec<_>>();
-    let series = members
-        .iter()
-        .map(|member| member.store_ref.as_str())
-        .collect::<BTreeSet<_>>()
-        .len();
-    let deep = blocked.is_none() && members.len() <= DEEP_BUCKET_CAP && series <= DEEP_SERIES_CAP;
+    let deep = blocked.is_none()
+        && members.len() <= DEEP_BUCKET_CAP
+        && members
+            .iter()
+            .map(|(member, _)| member.store_ref.as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+            <= DEEP_SERIES_CAP;
     let view = if deep {
         owner.try_read_view().ok()
     } else {
@@ -1534,52 +1618,150 @@ fn build_block(
     let mut evidence_bytes = 0u64;
     let mut rows = Vec::with_capacity(members.len());
     let mut interner = crate::ingestion_observability::RowInterner::default();
-    for member in members.drain(..) {
-        let (reported, retry_descriptor) = reported_fields(&member);
-        let (ledger, evidence) = if deep {
-            evidence(
-                root,
-                &member,
-                view.as_ref(),
-                &mut evidence_bytes,
-            )
-        } else {
-            reference_evidence()
-        };
-        let request_binding = json!({"state":"none","request_ids":[],
-            "reason":"native_campaign_has_no_ectl_request"});
-        let mut identity = json!({"asset":member.asset,"market":member.market,"venue":member.venue,
-                "symbol":member.symbol,"timeframe":member.timeframe,"bucket_id":member.bucket_id,
-                "bucket_kind":member.bucket_kind,"listing_exchange":member.listing_exchange,
-                "market_timezone":member.timezone});
-        if let Some(security_key) = &member.security_key {
-            identity["security_key"] = json!(security_key);
+    if !deep && query.filters.is_empty() {
+        let keys_id = interner.key_set(&EXPECTED_ROW_KEYS);
+        let (ref_ledger, ref_evidence) = reference_evidence();
+        let ref_class = coverage_class(&json!({ "evidence": &ref_evidence }));
+        let evidence_id = interner.intern_text(&ref_evidence.to_string());
+        let ledger_id = interner.intern_text(&ref_ledger.to_string());
+        let expected_id = interner.intern_text("true");
+        let expected_reason_id = interner.intern_text("\"frozen_manifest\"");
+        let owner_id = interner.intern_text(&serde_json::to_string(&query.owner).expect("owner"));
+        let campaign_id = interner.intern_text(&serde_json::to_string(&campaign).expect("campaign"));
+        let request_binding_id = interner.intern_text(
+            &json!({"state":"none","request_ids":[],"reason":"native_campaign_has_no_ectl_request"})
+                .to_string(),
+        );
+        let unreported_id = interner.intern_text(
+            &json!({"origin_campaign_id":null,"execution_state":null,"coverage_state":null,
+                "source":null,"attempts":null,"attempts_scope":null,"next_retry_at":null,
+                "last_error_class":null,"proof_ids":[]})
+            .to_string(),
+        );
+        let unreported_retry_daily_id = interner.intern_text(
+            &json!({"supported":true,"eligible":false,"reason":"native_state_not_reported",
+                "native_owner":&query.owner,"coordinate_revision":null,"not_before":null})
+            .to_string(),
+        );
+        let unreported_retry_minute_id = interner.intern_text(
+            &json!({"supported":false,"eligible":false,"reason":"native_state_not_reported",
+                "native_owner":&query.owner,"coordinate_revision":null,"not_before":null})
+            .to_string(),
+        );
+        let mut quoted = String::with_capacity(80);
+        for (member, coord_id) in members.drain(..) {
+            let row_id = member.row_id_for(&coord_id);
+            let identity_json = serde_json::to_string(&IdentityBody {
+                asset: &member.asset,
+                bucket_id: &member.bucket_id,
+                bucket_kind: &member.bucket_kind,
+                listing_exchange: member.listing_exchange.as_deref(),
+                market: &member.market,
+                market_timezone: &member.timezone,
+                security_key: member.security_key.as_deref(),
+                symbol: &member.symbol,
+                timeframe: &member.timeframe,
+                venue: &member.venue,
+            })
+            .expect("identity json");
+            let (reported_part, retry_part, retry_descriptor) = if member.reported.is_none() {
+                let daily = matches!(member.timeframe.as_str(), "D" | "W" | "M" | "Y");
+                (
+                    unreported_id,
+                    if daily {
+                        unreported_retry_daily_id
+                    } else {
+                        unreported_retry_minute_id
+                    },
+                    None,
+                )
+            } else {
+                let (reported, descriptor) = reported_fields_with_id(&member, &coord_id);
+                let retry = retry_fields(&member, descriptor.as_ref());
+                (
+                    interner.intern_text(&reported.to_string()),
+                    interner.intern_text(&retry.to_string()),
+                    descriptor,
+                )
+            };
+            quoted.clear();
+            quoted.push('"');
+            quoted.push_str(&coord_id);
+            quoted.push('"');
+            let coord_part = interner.intern_text(&quoted);
+            quoted.clear();
+            quoted.push('"');
+            quoted.push_str(&row_id);
+            quoted.push('"');
+            let row_id_part = interner.intern_text(&quoted);
+            let identity_part = interner.intern_text(&identity_json);
+            let json = interner.row_parts(
+                keys_id,
+                Box::new([
+                    coord_part,
+                    evidence_id,
+                    expected_id,
+                    expected_reason_id,
+                    identity_part,
+                    ledger_id,
+                    owner_id,
+                    reported_part,
+                    request_binding_id,
+                    retry_part,
+                    row_id_part,
+                    campaign_id,
+                ]),
+            );
+            rows.push(MaterializedRow {
+                key: member.sort_key(),
+                class: ref_class,
+                json,
+                retry: retry_descriptor.map(Box::new),
+            });
         }
-        let body = json!({
-            "row_id":member.row_id(),"coordinate_id":member.coordinate_id(),
-            "owner":member.owner,"snapshot_campaign_id":member.campaign,
-            "identity":identity,
-            "expected":true,"expected_reason":"frozen_manifest",
-            "reported":reported,"ledger":ledger,"evidence":evidence,
-            "request_binding":request_binding,
-            "retry":retry_fields(&member,retry_descriptor.as_ref())
-        });
-        if !query.filters.is_empty() {
-            let row_filters = filters_for(&body);
-            if !query
-                .filters
-                .iter()
-                .all(|(key, value)| row_filters.get(key) == Some(value))
-            {
-                continue;
+    } else {
+        for (member, coord_id) in members.drain(..) {
+            let (reported, retry_descriptor) = reported_fields_with_id(&member, &coord_id);
+            let (ledger, evidence) = if deep {
+                evidence(root, &member, view.as_ref(), &mut evidence_bytes)
+            } else {
+                reference_evidence()
+            };
+            let request_binding = json!({"state":"none","request_ids":[],
+                "reason":"native_campaign_has_no_ectl_request"});
+            let mut identity = json!({"asset":member.asset,"market":member.market,"venue":member.venue,
+                    "symbol":member.symbol,"timeframe":member.timeframe,"bucket_id":member.bucket_id,
+                    "bucket_kind":member.bucket_kind,"listing_exchange":member.listing_exchange,
+                    "market_timezone":member.timezone});
+            if let Some(security_key) = &member.security_key {
+                identity["security_key"] = json!(security_key);
             }
+            let body = json!({
+                "row_id":member.row_id_for(&coord_id),"coordinate_id":coord_id,
+                "owner":member.owner,"snapshot_campaign_id":member.campaign,
+                "identity":identity,
+                "expected":true,"expected_reason":"frozen_manifest",
+                "reported":reported,"ledger":ledger,"evidence":evidence,
+                "request_binding":request_binding,
+                "retry":retry_fields(&member,retry_descriptor.as_ref())
+            });
+            if !query.filters.is_empty() {
+                let row_filters = filters_for(&body);
+                if !query
+                    .filters
+                    .iter()
+                    .all(|(key, value)| row_filters.get(key) == Some(value))
+                {
+                    continue;
+                }
+            }
+            rows.push(MaterializedRow {
+                key: member.sort_key(),
+                class: coverage_class(&body),
+                json: interner.row(&body),
+                retry: retry_descriptor.map(Box::new),
+            });
         }
-        rows.push(MaterializedRow {
-            key: member.sort_key(),
-            class: coverage_class(&body),
-            json: interner.row(&body),
-            retry: retry_descriptor.map(Box::new),
-        });
     }
     rows.sort_by(|left, right| left.key.cmp(&right.key));
     if rows.len() > campaign_row_cap(&query.owner) || rows.windows(2).any(|pair| pair[0].key == pair[1].key) {
@@ -1716,7 +1898,7 @@ fn snapshot_id(
         .expect("typed coordinate descriptor"),
     );
     for row in rows {
-        hasher.update(row.json.render(table).as_bytes());
+        row.json.hash_into(table, &mut hasher);
         hasher.update(b"\n");
     }
     hasher.update(
@@ -1746,29 +1928,18 @@ impl ExpectedCoordinateCache {
             .cloned()
     }
 
-    async fn ensure(
+    fn spawn_build(
         self: &Arc<Self>,
+        permit: tokio::sync::OwnedMutexGuard<()>,
         root: String,
         owner: Arc<crate::series_ledger_store::StoreHandle>,
         query: Query,
-    ) -> Result<Arc<Block>> {
-        let scope = query.scope();
-        if let Some(block) = self.find(&scope, None, true) {
-            return Ok(block);
-        }
-        // Another scope's completed build cannot satisfy this request. Queue
-        // behind it, recheck our own scope, then build under the same bound.
-        let deadline = tokio::time::Instant::now() + crate::ingestion_observability::PROJECTION_TIMEOUT;
-        let permit = tokio::time::timeout_at(deadline, self.build.clone().lock_owned())
-            .await
-            .map_err(|_| Failure("unavailable", "projection_busy"))?;
-        if let Some(block) = self.find(&scope, None, true) {
-            return Ok(block);
-        }
+        scope: String,
+    ) -> tokio::task::JoinHandle<Result<Arc<Block>>> {
         let this = self.clone();
         let boot_nonce = self.boot_nonce.clone();
         let snapshot_sequence = self.snapshot_sequence.fetch_add(1, Ordering::Relaxed);
-        let task = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let _permit = permit;
             // Reclaim expired leases before reserving the next snapshot.
             {
@@ -1800,12 +1971,100 @@ impl ExpectedCoordinateCache {
                     }
                 }
             }
+            this.notify.notify_waiters();
             result
-        });
+        })
+    }
+
+    async fn ensure(
+        self: &Arc<Self>,
+        root: String,
+        owner: Arc<crate::series_ledger_store::StoreHandle>,
+        query: Query,
+    ) -> Result<Arc<Block>> {
+        let scope = query.scope();
+        if let Some(block) = self.find(&scope, None, true) {
+            return Ok(block);
+        }
+        // Mirror `ProjectionCache`: when a retained snapshot exists for this
+        // scope (`age < RETENTION`), kick off a single-flight background
+        // refresh, give it `STALE_WAIT` to land, and otherwise serve the
+        // retained snapshot (with accurate `projection_age_ms`/`projection_stale`)
+        // instead of failing with a 503 timeout.
+        if let Some(retained) = self.find(&scope, None, false) {
+            if let Ok(permit) = self.build.clone().try_lock_owned() {
+                let task = self.spawn_build(permit, root, owner, query, scope);
+                return match tokio::time::timeout(
+                    crate::ingestion_observability::STALE_WAIT,
+                    task,
+                )
+                .await
+                {
+                    Ok(Ok(Ok(fresh))) => Ok(fresh),
+                    // Propagate fast fail-closed rejections (e.g. corrupt/absent
+                    // checkpoint) instead of masking them behind an older block.
+                    Ok(Ok(Err(failure))) => Err(failure),
+                    Ok(Err(_)) | Err(_) => Ok(retained),
+                };
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _ = tokio::time::timeout(crate::ingestion_observability::STALE_WAIT, notified)
+                .await;
+            if let Some(fresh) = self.find(&scope, None, true) {
+                return Ok(fresh);
+            }
+            return Ok(retained);
+        }
+        // Another scope's completed build cannot satisfy this request. Queue
+        // behind it, recheck our own scope, then build under the same bound.
+        let deadline =
+            tokio::time::Instant::now() + crate::ingestion_observability::PROJECTION_TIMEOUT;
+        let permit = tokio::time::timeout_at(deadline, self.build.clone().lock_owned())
+            .await
+            .map_err(|_| Failure("unavailable", "projection_busy"))?;
+        if let Some(block) = self.find(&scope, None, true) {
+            return Ok(block);
+        }
+        let task = self.spawn_build(permit, root, owner, query, scope);
         match tokio::time::timeout_at(deadline, task).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Failure("unavailable", "projection_unavailable")),
             Err(_) => Err(Failure("unavailable", "projection_timeout")),
+        }
+    }
+
+    /// Non-blocking startup warmup for the three default unfiltered owner
+    /// scopes so the first post-restart UI read shares or hits a warmed cache.
+    pub(crate) async fn warmup_defaults(
+        self: &Arc<Self>,
+        root: String,
+        owner: Arc<crate::series_ledger_store::StoreHandle>,
+    ) {
+        const DEFAULTS: [(&str, &str); 3] = [
+            ("kr_incremental", "_update.json"),
+            ("us_incremental", "_us_update.json"),
+            ("us_period_incremental", "_us_period_update.json"),
+        ];
+        for (target_owner, checkpoint_file) in DEFAULTS {
+            let checkpoint_path = Path::new(&root)
+                .join("candle-store")
+                .join(checkpoint_file);
+            if !checkpoint_path.exists() {
+                continue;
+            }
+            let Ok(query) = Query::parse(Some(&format!("owner={target_owner}"))) else {
+                continue;
+            };
+            if let Err(failure) = self.ensure(root.clone(), owner.clone(), query).await {
+                tracing::warn!(
+                    owner = target_owner,
+                    availability = failure.0,
+                    code = failure.1,
+                    "expected-coordinates startup warmup finished without cached block"
+                );
+            }
         }
     }
 
@@ -3406,6 +3665,238 @@ mod tests {
             weak.upgrade().is_none(),
             "expired cache entry retained its memory budget"
         );
+    }
+
+    #[test]
+    fn bt28_fast_row_materialization_and_hash_into_are_byte_identical_to_json_value_path() {
+        let dir = crate::test_temp::TestTempDir::new("bt28-fast-row-parity");
+        let root = dir.to_path_buf();
+        let root_str = root.to_str().unwrap();
+        let store = crate::series_ledger_store::test_owner(&root);
+        let due_1210 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let mut plan = crate::candle_due::BoundaryPlan::default();
+        plan.decisions.insert(
+            "D".into(),
+            crate::candle_due::Decision::Due {
+                period: crate::candle_expectations::PeriodKey {
+                    timeframe: crate::candle_expectations::Timeframe::D,
+                    venue: "us".into(),
+                    physical_ts: 0,
+                    label: "2026-12-10".into(),
+                    first_trading_date: due_1210,
+                    last_trading_date: due_1210,
+                    state: crate::candle_expectations::PeriodState::Closed,
+                    forming_reason: None,
+                    settlement_at: 0,
+                },
+                proof: crate::candle_expectations::CalendarEvidence {
+                    candle_slot_contract_sha256: "c".into(),
+                    provider_fixture_sha256: "f".into(),
+                    proof_id: "p".into(),
+                    dates: vec![],
+                },
+            },
+        );
+        // Build > DEEP_BUCKET_CAP (257) legs so `build_block` takes the `!deep` fast path,
+        // mixing by-id daily, legacy minute, and reported entries.
+        let mut legs = Vec::with_capacity(260);
+        for i in 0..260 {
+            let sym = format!("T{i:04}");
+            let (period, date) = if i % 2 == 0 {
+                ("D", "2026-12-09")
+            } else {
+                ("1m", "2026-12-10")
+            };
+            let mut leg = json!({
+                "symbol":{"symbol":sym,"exchange":"NAS","exchcd":"82","active":true,"source":[]},
+                "period":period,"tier":"Hot","daily_back_days":1,"target_date":date,
+                "bucket_id":bucket(date, period).unwrap()
+            });
+            if i % 3 == 0 {
+                leg["security_key"] = json!(format!("fb__exch-NAS__sym-T{i:04}__g-001"));
+            }
+            legs.push(leg);
+        }
+        let hash = sha(&serde_json::to_vec(&legs).unwrap());
+        let manifest = serde_json::to_vec(&(json!({}), legs.clone())).unwrap();
+        let reference = sha(&manifest);
+        let campaigns_dir = root.join("candle-store/update-campaigns");
+        std::fs::create_dir_all(&campaigns_dir).unwrap();
+        std::fs::write(campaigns_dir.join(format!("{reference}.json")), manifest).unwrap();
+        let mut cp = serde_json::to_value(crate::us_candle_store::UsUpdateState::default()).unwrap();
+        cp["campaign_id"] = json!("us-equity-2026-12-10-parity");
+        cp["target_date"] = json!("2026-12-10");
+        cp["started_at"] = json!("2026-12-11T11:01:56.064505720+00:00");
+        cp["updated_at"] = json!("2026-12-11T17:10:06.170671411+00:00");
+        cp["frozen_work_ref"] = json!(reference);
+        cp["denominator"] = json!({
+            "frozen_at": "2026-12-11T11:01:56.064505720+00:00",
+            "universe_hash": "a".repeat(64),
+            "roster_hashes": {},
+            "listing_validity_hash": "b".repeat(64),
+            "coordinates_hash": hash,
+            "coordinates_count": legs.len(),
+        });
+        cp["legs_total"] = json!(legs.len());
+        cp["unresolved_count"] = json!(1);
+        cp["boundary_plan"] = serde_json::to_value(&plan).unwrap();
+        cp["isolated"] = json!({
+            "us:regular:T0000:fb__exch-NAS__sym-T0000__g-001:D:2026-12-09": {
+                "leg": legs[0],
+                "state": {
+                    "campaign_id": "us-equity-2026-12-10-parity",
+                    "symbol": "T0000", "timeframe": "D", "bucket_id": "2026-12-09",
+                    "execution_state": "ls_retry_wait", "coverage_state": "missing_retryable",
+                    "source": "ls", "ls_attempts": 1, "kis_attempts": 0,
+                    "next_retry_at": null, "last_error_class": "provider_transient",
+                    "proof_ids": []
+                }
+            }
+        });
+        n7s9_2g_write(root.join("candle-store/_us_update.json"), cp.to_string().as_bytes());
+
+        let loaded = load_members(root_str, "us_incremental").unwrap();
+        let query = Query::parse(Some("owner=us_incremental&limit=20")).unwrap();
+        let fast_block = build_block(root_str, store, &query, "parity", 7).unwrap();
+        assert_eq!(fast_block.rows.len(), 260);
+
+        // Compare every materialized row byte-for-byte against the reference
+        // `serde_json::Value` builder and verify `RowJson::hash_into` parity.
+        let mut ref_by_key = BTreeMap::new();
+        for (member, coord_id) in loaded.members.iter().zip(loaded.coordinate_ids.iter()) {
+            let legacy_coord = format!(
+                "coord1:{}",
+                sha(&serde_json::to_vec(&match &member.security_key {
+                    Some(k) => json!(["n7-coordinate.v2", member.asset, member.market, member.venue, member.symbol, member.timeframe, member.bucket_id, k]),
+                    None => json!(["n7-coordinate.v1", member.asset, member.market, member.venue, member.symbol, member.timeframe, member.bucket_id]),
+                }).unwrap())
+            );
+            assert_eq!(coord_id, &legacy_coord);
+            let (reported, desc) = reported_fields(member);
+            let (ledger, ev) = reference_evidence();
+            let mut identity = json!({
+                "asset": member.asset, "market": member.market, "venue": member.venue,
+                "symbol": member.symbol, "timeframe": member.timeframe, "bucket_id": member.bucket_id,
+                "bucket_kind": member.bucket_kind, "listing_exchange": member.listing_exchange,
+                "market_timezone": member.timezone
+            });
+            if let Some(sk) = &member.security_key {
+                identity["security_key"] = json!(sk);
+            }
+            let body = json!({
+                "row_id": member.row_id(), "coordinate_id": member.coordinate_id(),
+                "owner": member.owner, "snapshot_campaign_id": member.campaign,
+                "identity": identity, "expected": true, "expected_reason": "frozen_manifest",
+                "reported": reported, "ledger": ledger, "evidence": ev,
+                "request_binding": {"state":"none","request_ids":[],"reason":"native_campaign_has_no_ectl_request"},
+                "retry": retry_fields(member, desc.as_ref())
+            });
+            ref_by_key.insert(member.sort_key(), body.to_string());
+        }
+        let mut h_render = Sha256::new();
+        let mut h_stream = Sha256::new();
+        for row in fast_block.rows.iter() {
+            let rendered = row.json.render(&fast_block.table);
+            assert_eq!(rendered, ref_by_key[&row.key], "row JSON must be byte-identical");
+            h_render.update(rendered.as_bytes());
+            row.json.hash_into(&fast_block.table, &mut h_stream);
+        }
+        assert_eq!(h_render.finalize(), h_stream.finalize(), "hash_into must match render bytes");
+    }
+
+    #[tokio::test]
+    async fn bt28_expected_coordinates_warmup_defaults_and_stale_while_revalidate_avoid_503() {
+        let (root, owner) = live2_projection_fixture();
+        let root_str = root.to_string_lossy().into_owned();
+        let cache = Arc::new(ExpectedCoordinateCache::default());
+
+        // Startup warmup populates present owners (`kr_incremental`) and skips absent ones cleanly.
+        cache.warmup_defaults(root_str.clone(), owner.clone()).await;
+        let query = Query::parse(Some("owner=kr_incremental&limit=20")).unwrap();
+        let scope = query.scope();
+        let warmed = cache.find(&scope, None, true).expect("kr_incremental warmed");
+        let warmed_id = warmed.id.clone();
+
+        // Subsequent ensure hits warm cache without rebuilding.
+        let hit = cache
+            .ensure(root_str.clone(), owner.clone(), query.clone())
+            .await
+            .unwrap();
+        assert_eq!(hit.id, warmed_id);
+
+        // Age the warmed block past FRESH (5s) but still within RETENTION (60s),
+        // then hold `cache.build` to simulate a busy builder: ensure must serve
+        // the retained snapshot (200) instead of failing with 503 projection_busy.
+        let aged = Arc::new(Block {
+            id: warmed.id.clone(),
+            scope: warmed.scope.clone(),
+            owner: warmed.owner.clone(),
+            campaign: warmed.campaign.clone(),
+            manifest: warmed.manifest.clone(),
+            target: warmed.target.clone(),
+            started_at: warmed.started_at.clone(),
+            observed_at: warmed.observed_at.clone(),
+            created: Instant::now() - FRESH - Duration::from_secs(1),
+            acquired: Mutex::new(None),
+            rows: Vec::new().into_boxed_slice(),
+            table: crate::ingestion_observability::RowInterner::default(),
+            blocked: warmed.blocked.clone(),
+            _charge: crate::ingestion_observability::reserve_shared_snapshot(256).unwrap(),
+        });
+        cache
+            .state
+            .lock()
+            .unwrap()
+            .current
+            .insert(scope.clone(), aged.clone());
+        let held = cache.build.clone().lock_owned().await;
+        let served_stale = cache
+            .ensure(root_str.clone(), owner.clone(), query.clone())
+            .await
+            .unwrap();
+        assert_eq!(served_stale.id, aged.id);
+        drop(held);
+
+        // Once the builder is free, ensure refreshes within STALE_WAIT and returns a new fresh block.
+        let refreshed = cache
+            .ensure(root_str.clone(), owner.clone(), query.clone())
+            .await
+            .unwrap();
+        assert_ne!(refreshed.id, aged.id);
+        assert!(refreshed.created.elapsed() < FRESH);
+
+        // Fail-closed: corrupting the checkpoint while a stale retained block exists
+        // must propagate the error instead of masking corruption behind the stale block.
+        let aged2 = Arc::new(Block {
+            id: refreshed.id.clone(),
+            scope: refreshed.scope.clone(),
+            owner: refreshed.owner.clone(),
+            campaign: refreshed.campaign.clone(),
+            manifest: refreshed.manifest.clone(),
+            target: refreshed.target.clone(),
+            started_at: refreshed.started_at.clone(),
+            observed_at: refreshed.observed_at.clone(),
+            created: Instant::now() - FRESH - Duration::from_secs(1),
+            acquired: Mutex::new(None),
+            rows: Vec::new().into_boxed_slice(),
+            table: crate::ingestion_observability::RowInterner::default(),
+            blocked: refreshed.blocked.clone(),
+            _charge: crate::ingestion_observability::reserve_shared_snapshot(256).unwrap(),
+        });
+        cache
+            .state
+            .lock()
+            .unwrap()
+            .current
+            .insert(scope, aged2);
+        std::fs::write(root.join("candle-store/_update.json"), b"{corrupt").unwrap();
+        let err = cache
+            .ensure(root_str, owner, query)
+            .await
+            .err()
+            .expect("corrupt checkpoint must fail closed");
+        assert_eq!(err.1, "malformed_checkpoint");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

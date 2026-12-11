@@ -651,7 +651,7 @@ async fn engine_main() -> i32 {
         .route("/api/ls/overseas/candles/:symbol", get(ls_overseas_candles))
         .layer(middleware::from_fn(http_error::normalize_http_errors))
         .layer(cors)
-        .layer(axum::Extension(ledger_startup))
+        .layer(axum::Extension(ledger_startup.clone()))
         .with_state(state.clone());
 
     let port: u16 = std::env::var("PORT")
@@ -678,10 +678,27 @@ async fn engine_main() -> i32 {
     // Only initial projection of a store without a checkpoint may scan history,
     // after the socket opens. Its status never gates process-local readiness.
     if root_admitted {
+        let warmup_state = state.clone();
+        let warmup_owner = ledger_startup.owner.clone();
         tokio::task::spawn_blocking(move || data_integrity_ledger::bootstrap(state));
-    }
-    if root_admitted {
         provider_bad_rows::spawn_startup_warmup(data_root.clone());
+        // Warm ingestion observability and default expected-coordinate caches
+        // asynchronously after listen bind so the first post-restart UI read
+        // never hits a cold 15s projection timeout without delaying /health/ready.
+        tokio::spawn(async move {
+            warmup_state
+                .candle_ingestion
+                .observations
+                .warmup(warmup_state.clone())
+                .await;
+            if let Some(owner) = warmup_owner {
+                warmup_state
+                    .candle_ingestion
+                    .expected_coordinates
+                    .warmup_defaults(warmup_state.data_root.clone(), owner)
+                    .await;
+            }
+        });
     }
     // Establish the validated calendar generation in the background so the
     // first readiness probe reads metadata instead of replaying history.

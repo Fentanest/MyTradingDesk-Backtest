@@ -49,7 +49,7 @@ const REFRESH: Duration = Duration::from_secs(5);
 /// Same threshold as `projection_stale` (age > 15s) in the served summary.
 const STALE: Duration = Duration::from_secs(15);
 /// A caller finding an already-stale cache waits this long for the refresh.
-const STALE_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const STALE_WAIT: Duration = Duration::from_secs(2);
 const RETENTION: Duration = Duration::from_secs(60);
 static RETAINED: AtomicUsize = AtomicUsize::new(0);
 const OWNERS: [&str; 4] = [
@@ -474,6 +474,25 @@ impl RowInterner {
             .collect();
         RowJson { keys: keys as u16, parts }
     }
+    pub(crate) fn key_set(&mut self, keys: &[&str]) -> u16 {
+        match self.key_sets.iter().position(|set| {
+            set.len() == keys.len() && set.iter().zip(keys.iter()).all(|(a, b)| a == b)
+        }) {
+            Some(found) => found as u16,
+            None => {
+                self.key_sets
+                    .push(keys.iter().map(|key| (*key).to_owned()).collect());
+                (self.key_sets.len() - 1) as u16
+            }
+        }
+    }
+    pub(crate) fn intern_text(&mut self, text: &str) -> u32 {
+        intern_id(&mut self.text_ids, text)
+    }
+    pub(crate) fn row_parts(&self, keys: u16, parts: Box<[u32]>) -> RowJson {
+        debug_assert_eq!(self.key_sets[keys as usize].len(), parts.len());
+        RowJson { keys, parts }
+    }
     fn filters(&mut self, filters: &BTreeMap<&'static str, String>) -> Box<[(u8, u32)]> {
         filters
             .iter()
@@ -537,6 +556,29 @@ impl RowJson {
         }
         out.push('}');
         out
+    }
+    pub(crate) fn hash_into(&self, table: &RowInterner, hasher: &mut Sha256) {
+        let keys = &table.key_sets[self.keys as usize];
+        hasher.update(b"{");
+        for (index, (key, part)) in keys.iter().zip(self.parts.iter()).enumerate() {
+            if index > 0 {
+                hasher.update(b",");
+            }
+            if key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                hasher.update(b"\"");
+                hasher.update(key.as_bytes());
+                hasher.update(b"\":");
+            } else {
+                let encoded = serde_json::to_string(key).expect("field name");
+                hasher.update(encoded.as_bytes());
+                hasher.update(b":");
+            }
+            hasher.update(table.texts[*part as usize].as_bytes());
+        }
+        hasher.update(b"}");
     }
     pub(crate) fn own_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.parts.len() * std::mem::size_of::<u32>()
@@ -1808,6 +1850,18 @@ impl ProjectionCache {
             .await
             .map_err(|_| Failure("unavailable", "projection_timeout"))?;
         Ok(())
+    }
+    /// Non-blocking startup warmup: populates all owners and the immutable
+    /// manifest cache via the same single-flight path so the first summary or
+    /// coordinates request after restart does not pay a cold multi-owner build.
+    pub(crate) async fn warmup(self: &Arc<Self>, engine: Arc<EngineState>) {
+        if let Err(failure) = self.ensure(engine).await {
+            tracing::warn!(
+                availability = failure.0,
+                code = failure.1,
+                "ingestion observability startup warmup finished without cached summary"
+            );
+        }
     }
     fn summary(&self) -> Result<Value> {
         let cache = self.state.lock().unwrap();
@@ -3824,5 +3878,24 @@ mod n7s9 {
         println!("n7s9 combined_max_input cold_ms={} checkpoint_bytes_each={} manifest_bytes_each={} kr_tasks={} us_tasks=2 ectl_requests=0 retained_bytes={}",started.elapsed().as_millis(),CHECKPOINT_CAP,MANIFEST_CAP,ROW_CAP,blocks.iter().map(|b|b._charge.0).sum::<usize>());
         // The coordinator records this whole-worker measurement separately;
         // parallel correctness tests must not enforce a CPU scheduling target.
+    }
+
+    #[tokio::test]
+    async fn bt28_observability_warmup_populates_summary_without_cold_503() {
+        let root = Root::new();
+        let state = engine(&root);
+        let cache = state.candle_ingestion.observations.clone();
+        let frozen = Instant::now();
+        *cache.test_freshness_now.lock().unwrap() = Some(frozen);
+        cache.warmup(state.clone()).await;
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
+        let summary = summary_handler(State(state)).await.unwrap().0;
+        assert_eq!(summary["schema_version"], 3);
+        assert_eq!(
+            summary["ingestion_observability"]["ectl"]["availability"],
+            "available"
+        );
+        // Subsequent summary hits warm cache without starting a second worker.
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
     }
 }
