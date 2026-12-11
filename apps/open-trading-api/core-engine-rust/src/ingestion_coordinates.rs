@@ -302,7 +302,11 @@ fn us_native_key(
     }
 }
 
-fn insert_us_reported(result: &mut BTreeMap<String, Value>, entry: &Value) -> Result<()> {
+fn insert_us_reported(
+    result: &mut BTreeMap<String, Value>,
+    entry: &Value,
+    allow_override: bool,
+) -> Result<()> {
     let state = required(entry, "state")?.clone();
     let raw_security_key = match entry.get("leg").and_then(|leg| leg.get("security_key")) {
         Some(Value::Null) | None => None,
@@ -316,7 +320,7 @@ fn insert_us_reported(result: &mut BTreeMap<String, Value>, entry: &Value) -> Re
         required_string(&state, "timeframe")?,
         required_string(&state, "bucket_id")?,
     );
-    if result.insert(key, state).is_some() {
+    if result.insert(key, state).is_some() && !allow_override {
         return Err(Failure("invalid", "invalid_source"));
     }
     Ok(())
@@ -339,10 +343,16 @@ fn reported_map(owner: &str, checkpoint: &Value) -> Result<BTreeMap<String, Valu
             .as_object()
             .ok_or(Failure("invalid", "malformed_checkpoint"))?;
         for value in isolated.values() {
-            insert_us_reported(&mut result, value)?;
+            insert_us_reported(&mut result, value, false)?;
         }
+        // Producer `us_candle_update` intentionally retains `isolated[id]` while
+        // persisting `inflight = Some(item)` across mid-send, pause, shutdown and
+        // deferral checkpoints (`unresolved_count` is counted from `isolated`).
+        // Match `ingestion_observability` and producer readers: `inflight` takes
+        // precedence over the older `isolated` entry for the same coordinate key,
+        // while duplicate keys within `isolated` remain fail-closed.
         if !required(checkpoint, "inflight")?.is_null() {
-            insert_us_reported(&mut result, required(checkpoint, "inflight")?)?;
+            insert_us_reported(&mut result, required(checkpoint, "inflight")?, true)?;
         }
     }
     Ok(result)
@@ -3406,6 +3416,196 @@ mod tests {
             weak.upgrade().is_none(),
             "expired cache entry retained its memory budget"
         );
+    }
+
+    #[test]
+    fn bt28_us_inflight_overrides_same_key_in_isolated_while_isolated_duplicates_fail_closed() {
+        let dir = crate::test_temp::TestTempDir::new("bt28-inflight-isolated");
+        let root = dir.to_path_buf();
+        let root_str = root.to_str().unwrap();
+        let store = crate::series_ledger_store::test_owner(&root);
+        let due_1210 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let mut plan = crate::candle_due::BoundaryPlan::default();
+        plan.decisions.insert(
+            "D".into(),
+            crate::candle_due::Decision::Due {
+                period: crate::candle_expectations::PeriodKey {
+                    timeframe: crate::candle_expectations::Timeframe::D,
+                    venue: "us".into(),
+                    physical_ts: 0,
+                    label: "2026-12-10".into(),
+                    first_trading_date: due_1210,
+                    last_trading_date: due_1210,
+                    state: crate::candle_expectations::PeriodState::Closed,
+                    forming_reason: None,
+                    settlement_at: 0,
+                },
+                proof: crate::candle_expectations::CalendarEvidence {
+                    candle_slot_contract_sha256: "c".into(),
+                    provider_fixture_sha256: "f".into(),
+                    proof_id: "p".into(),
+                    dates: vec![],
+                },
+            },
+        );
+        let sk_a = "cik-0001551950__s-S000097584__c-C000267034";
+        let sk_b = "fb__exch-AMS__sym-AAAC__g-001";
+        let make_leg = |period: &str, date: &str, sk: Option<&str>| {
+            let mut value = json!({
+                "symbol":{"symbol":"AAAC","exchange":"NAS","exchcd":"82","active":true,"source":[]},
+                "period":period,"tier":"Hot","daily_back_days":1,"target_date":date,
+                "bucket_id":bucket(date, period).unwrap()
+            });
+            if let Some(sk) = sk {
+                value["security_key"] = json!(sk);
+            }
+            value
+        };
+        let state_row = |period: &str, date: &str, exec: &str, cov: &str, ls: u64, err: &str| {
+            json!({
+                "campaign_id": "us-equity-2026-12-10-live",
+                "symbol": "AAAC", "timeframe": period, "bucket_id": date,
+                "execution_state": exec, "coverage_state": cov,
+                "source": "ls", "ls_attempts": ls, "kis_attempts": 0,
+                "next_retry_at": null, "last_error_class": err,
+                "proof_ids": []
+            })
+        };
+        let write_checkpoint = |legs: &[Value], isolated: Value, inflight: Value| {
+            let hash = sha(&serde_json::to_vec(legs).unwrap());
+            let manifest = serde_json::to_vec(&(json!({}), legs)).unwrap();
+            let reference = sha(&manifest);
+            let campaigns_dir = root.join("candle-store/update-campaigns");
+            std::fs::create_dir_all(&campaigns_dir).unwrap();
+            std::fs::write(campaigns_dir.join(format!("{reference}.json")), manifest).unwrap();
+            let mut cp = serde_json::to_value(crate::us_candle_store::UsUpdateState::default()).unwrap();
+            cp["campaign_id"] = json!("us-equity-2026-12-10-live");
+            cp["target_date"] = json!("2026-12-10");
+            cp["started_at"] = json!("2026-12-11T11:01:56.064505720+00:00");
+            cp["updated_at"] = json!("2026-12-11T17:10:06.170671411+00:00");
+            cp["frozen_work_ref"] = json!(reference);
+            cp["denominator"] = json!({
+                "frozen_at": "2026-12-11T11:01:56.064505720+00:00",
+                "universe_hash": "a".repeat(64),
+                "roster_hashes": {},
+                "listing_validity_hash": "b".repeat(64),
+                "coordinates_hash": hash,
+                "coordinates_count": legs.len(),
+            });
+            cp["legs_total"] = json!(legs.len());
+            cp["unresolved_count"] = json!(1);
+            cp["boundary_plan"] = serde_json::to_value(&plan).unwrap();
+            cp["isolated"] = isolated;
+            cp["inflight"] = inflight;
+            n7s9_2g_write(root.join("candle-store/_us_update.json"), cp.to_string().as_bytes());
+        };
+
+        // 1. By-id overlap (exact `us_candle_update` pause/shutdown/mid-send shape):
+        // `sk_a` exists in both `isolated` (older retry_wait) and `inflight` (newer ls_inflight).
+        let by_id_legs = vec![
+            make_leg("D", "2026-12-09", Some(sk_a)),
+            make_leg("D", "2026-12-09", Some(sk_b)),
+            make_leg("1m", "2026-12-10", Some(sk_a)),
+        ];
+        write_checkpoint(
+            &by_id_legs,
+            json!({
+                format!("us:regular:AAAC:{sk_a}:D:2026-12-09"): {
+                    "leg": by_id_legs[0],
+                    "state": state_row("D", "2026-12-09", "ls_retry_wait", "missing_retryable", 1, "provider_transient"),
+                },
+                format!("us:regular:AAAC:{sk_b}:D:2026-12-09"): {
+                    "leg": by_id_legs[1],
+                    "state": state_row("D", "2026-12-09", "settled", "complete_ls", 1, ""),
+                },
+            }),
+            json!({
+                "leg": by_id_legs[0],
+                "state": state_row("D", "2026-12-09", "ls_inflight", "missing_retryable", 2, ""),
+            }),
+        );
+        let loaded = load_members(root_str, "us_incremental").unwrap();
+        assert_eq!(loaded.members.len(), 3);
+        let m_a = loaded
+            .members
+            .iter()
+            .find(|m| m.timeframe == "D" && m.security_key.as_deref() == Some(sk_a))
+            .unwrap();
+        let rep_a = m_a.reported.as_ref().unwrap();
+        assert_eq!(rep_a["execution_state"], "ls_inflight");
+        assert_eq!(rep_a["ls_attempts"], 2);
+        assert_eq!(rep_a["last_error_class"], "");
+        let m_b = loaded
+            .members
+            .iter()
+            .find(|m| m.timeframe == "D" && m.security_key.as_deref() == Some(sk_b))
+            .unwrap();
+        assert_eq!(m_b.reported.as_ref().unwrap()["coverage_state"], "complete_ls");
+
+        // End-to-end materialized page also reflects the fresher inflight state.
+        let query = Query::parse(Some("owner=us_incremental&limit=20")).unwrap();
+        let block = build_block(root_str, store, &query, "bt28-inflight", 0).unwrap();
+        let page = ExpectedCoordinateCache::default().page(&query, block, root_str).unwrap();
+        assert_eq!(page["total"], 3);
+        let row_a = page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["identity"]["timeframe"] == "D" && r["identity"]["security_key"] == sk_a)
+            .unwrap();
+        assert_eq!(row_a["reported"]["execution_state"], "ls_inflight");
+        assert_eq!(row_a["reported"]["attempts"]["ls"], 2);
+
+        // 2. Legacy 3-segment overlap without `security_key`: `inflight` supersedes `isolated`.
+        let legacy_legs = vec![make_leg("D", "2026-12-09", None)];
+        write_checkpoint(
+            &legacy_legs,
+            json!({
+                "us:regular:AAAC:D:2026-12-09": {
+                    "leg": legacy_legs[0],
+                    "state": state_row("D", "2026-12-09", "ls_retry_wait", "missing_retryable", 1, "provider_transient"),
+                },
+            }),
+            json!({
+                "leg": legacy_legs[0],
+                "state": state_row("D", "2026-12-09", "ls_inflight", "missing_retryable", 2, ""),
+            }),
+        );
+        let loaded_legacy = load_members(root_str, "us_incremental").unwrap();
+        assert_eq!(loaded_legacy.members[0].reported.as_ref().unwrap()["execution_state"], "ls_inflight");
+        assert_eq!(loaded_legacy.members[0].reported.as_ref().unwrap()["ls_attempts"], 2);
+
+        // 3. Fail-closed: duplicate derived keys *within* `isolated` still fail with 503 invalid_source.
+        write_checkpoint(
+            &by_id_legs,
+            json!({
+                "dup-key-1": {
+                    "leg": by_id_legs[0],
+                    "state": state_row("D", "2026-12-09", "ls_retry_wait", "missing_retryable", 1, "provider_transient"),
+                },
+                "dup-key-2": {
+                    "leg": by_id_legs[0],
+                    "state": state_row("D", "2026-12-09", "ls_retry_wait", "missing_retryable", 2, "provider_transient"),
+                },
+            }),
+            Value::Null,
+        );
+        let dup_err = load_members(root_str, "us_incremental").err().unwrap();
+        assert_eq!((dup_err.0, dup_err.1), ("invalid", "invalid_source"));
+
+        // 4. Fail-closed: non-string `inflight.leg.security_key` still fails with 503 invalid_source.
+        let mut bad_leg = by_id_legs[0].clone();
+        bad_leg["security_key"] = json!(12345);
+        write_checkpoint(
+            &by_id_legs,
+            json!({}),
+            json!({
+                "leg": bad_leg,
+                "state": state_row("D", "2026-12-09", "ls_inflight", "missing_retryable", 2, ""),
+            }),
+        );
+        let bad_err = load_members(root_str, "us_incremental").err().unwrap();
+        assert_eq!((bad_err.0, bad_err.1), ("invalid", "invalid_source"));
     }
 }
 
