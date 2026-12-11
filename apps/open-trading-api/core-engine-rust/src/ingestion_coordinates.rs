@@ -278,6 +278,54 @@ struct UsLeg {
     security_key: Option<String>,
 }
 
+fn parse_optional_security_key(
+    raw: Option<&str>,
+) -> Result<Option<crate::us_ticker_identity::UsSecurityKey>> {
+    match raw {
+        Some(raw) => Ok(Some(
+            raw.parse::<crate::us_ticker_identity::UsSecurityKey>()
+                .map_err(|_| Failure("invalid", "invalid_source"))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn us_native_key(
+    symbol: &str,
+    security_key: Option<&crate::us_ticker_identity::UsSecurityKey>,
+    period: &str,
+    bucket_id: &str,
+) -> String {
+    match security_key {
+        Some(key) => format!("us:regular:{symbol}:{key}:{period}:{bucket_id}"),
+        None => format!("us:regular:{symbol}:{period}:{bucket_id}"),
+    }
+}
+
+fn insert_us_reported(result: &mut BTreeMap<String, Value>, entry: &Value) -> Result<()> {
+    let state = required(entry, "state")?.clone();
+    let raw_security_key = match entry.get("leg").and_then(|leg| leg.get("security_key")) {
+        Some(Value::Null) | None => match state.get("security_key") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(raw)) => Some(raw.as_str()),
+            Some(_) => return Err(Failure("invalid", "invalid_source")),
+        },
+        Some(Value::String(raw)) => Some(raw.as_str()),
+        Some(_) => return Err(Failure("invalid", "invalid_source")),
+    };
+    let security_key = parse_optional_security_key(raw_security_key)?;
+    let key = us_native_key(
+        required_string(&state, "symbol")?,
+        security_key.as_ref(),
+        required_string(&state, "timeframe")?,
+        required_string(&state, "bucket_id")?,
+    );
+    if result.insert(key, state).is_some() {
+        return Err(Failure("invalid", "invalid_source"));
+    }
+    Ok(())
+}
+
 fn reported_map(owner: &str, checkpoint: &Value) -> Result<BTreeMap<String, Value>> {
     let mut result = BTreeMap::new();
     if owner == "kr_incremental" {
@@ -295,28 +343,10 @@ fn reported_map(owner: &str, checkpoint: &Value) -> Result<BTreeMap<String, Valu
             .as_object()
             .ok_or(Failure("invalid", "malformed_checkpoint"))?;
         for value in isolated.values() {
-            let state = required(value, "state")?.clone();
-            let key = format!(
-                "us:regular:{}:{}:{}",
-                required_string(&state, "symbol")?,
-                required_string(&state, "timeframe")?,
-                required_string(&state, "bucket_id")?
-            );
-            if result.insert(key, state).is_some() {
-                return Err(Failure("invalid", "invalid_source"));
-            }
+            insert_us_reported(&mut result, value)?;
         }
         if !required(checkpoint, "inflight")?.is_null() {
-            let state = required(required(checkpoint, "inflight")?, "state")?.clone();
-            let key = format!(
-                "us:regular:{}:{}:{}",
-                required_string(&state, "symbol")?,
-                required_string(&state, "timeframe")?,
-                required_string(&state, "bucket_id")?
-            );
-            if result.insert(key, state).is_some() {
-                return Err(Failure("invalid", "invalid_source"));
-            }
+            insert_us_reported(&mut result, required(checkpoint, "inflight")?)?;
         }
     }
     Ok(result)
@@ -692,23 +722,13 @@ fn load_members(root: &str, owner: &str) -> Result<Loaded> {
             {
                 return Err(Failure("invalid", "invalid_source"));
             }
-            let security_key = match leg.security_key.as_deref() {
-                Some(raw) => Some(
-                    raw.parse::<crate::us_ticker_identity::UsSecurityKey>()
-                        .map_err(|_| Failure("invalid", "invalid_source"))?,
-                ),
-                None => None,
-            };
-            let native_key = match &security_key {
-                Some(key) => format!(
-                    "us:regular:{}:{key}:{}:{}",
-                    leg.symbol.symbol, leg.period, leg.bucket_id
-                ),
-                None => format!(
-                    "us:regular:{}:{}:{}",
-                    leg.symbol.symbol, leg.period, leg.bucket_id
-                ),
-            };
+            let security_key = parse_optional_security_key(leg.security_key.as_deref())?;
+            let native_key = us_native_key(
+                &leg.symbol.symbol,
+                security_key.as_ref(),
+                &leg.period,
+                &leg.bucket_id,
+            );
             let store_ref = match &security_key {
                 Some(key) => crate::us_ticker_identity::coords::by_id_store_ref(
                     &leg.period,
@@ -3204,6 +3224,74 @@ mod tests {
         n7s9_2g_write(root.join("candle-store/_us_update.json"), cp_live.to_string().as_bytes());
         let loaded_live = load_members(root_str, "us_incremental").unwrap();
         assert_eq!(loaded_live.members.len(), 2);
+
+        // Verify by-id `security_key` reported matching: `isolated` and `inflight`
+        // entries with `leg.security_key` match 4-segment `native_key` (including two
+        // distinct security lives of the same ticker without collision).
+        let sk_a = "cik-0001551950__s-S000097584__c-C000267034";
+        let sk_b = "fb__exch-AMS__sym-AAAC__g-001";
+        let leg_sk = |period: &str, date: &str, sk: &str| {
+            json!({"symbol":{"symbol":"AAAC","exchange":"NAS","exchcd":"82","active":true,"source":[]},
+                "period":period,"security_key":sk,"tier":"Hot","daily_back_days":1,"target_date":date,
+                "bucket_id":bucket(date, period).unwrap()})
+        };
+        let by_id_legs = vec![
+            leg_sk("D", "2026-12-09", sk_a),
+            leg_sk("D", "2026-12-09", sk_b),
+            leg_sk("1m", "2026-12-10", sk_a),
+        ];
+        let by_id_hash = sha(&serde_json::to_vec(&by_id_legs).unwrap());
+        let by_id_manifest = serde_json::to_vec(&(json!({}), by_id_legs.clone())).unwrap();
+        let by_id_ref = sha(&by_id_manifest);
+        std::fs::write(root.join("candle-store/update-campaigns").join(format!("{by_id_ref}.json")), by_id_manifest).unwrap();
+        let state_row = |period: &str, date: &str, cov: &str, err: &str| {
+            json!({
+                "symbol": "AAAC", "timeframe": period, "bucket_id": date,
+                "origin_campaign_id": "us-equity-2026-12-10-live",
+                "execution_state": "retry_wait", "coverage_state": cov,
+                "source": "ls", "ls_attempts": 1, "kis_attempts": 0,
+                "next_retry_at": null, "last_error_class": err,
+                "provider_bad_rows": []
+            })
+        };
+        let mut cp_by_id = cp_live.clone();
+        cp_by_id["frozen_work_ref"] = json!(by_id_ref);
+        cp_by_id["denominator"]["coordinates_hash"] = json!(by_id_hash);
+        cp_by_id["denominator"]["coordinates_count"] = json!(3);
+        cp_by_id["legs_total"] = json!(3);
+        cp_by_id["unresolved_count"] = json!(2);
+        cp_by_id["isolated"] = json!({
+            format!("us:regular:AAAC:{sk_a}:D:2026-12-09"): {
+                "leg": by_id_legs[0],
+                "state": state_row("D", "2026-12-09", "missing_retryable", "provider_transient"),
+            },
+            format!("us:regular:AAAC:{sk_b}:D:2026-12-09"): {
+                "leg": by_id_legs[1],
+                "state": state_row("D", "2026-12-09", "complete_ls", ""),
+            },
+        });
+        cp_by_id["inflight"] = json!({
+            "leg": by_id_legs[2],
+            "state": state_row("1m", "2026-12-10", "missing_retryable", "provider_throttled"),
+        });
+        n7s9_2g_write(root.join("candle-store/_us_update.json"), cp_by_id.to_string().as_bytes());
+        let loaded_by_id = load_members(root_str, "us_incremental").unwrap();
+        assert_eq!(loaded_by_id.members.len(), 3);
+        for member in &loaded_by_id.members {
+            assert!(
+                member.reported.is_some(),
+                "by-id member {} must match its reported state",
+                member.native_key
+            );
+        }
+        let by_sk: BTreeMap<_, _> = loaded_by_id
+            .members
+            .iter()
+            .filter(|m| m.timeframe == "D")
+            .map(|m| (m.security_key.as_deref().unwrap(), m.reported.as_ref().unwrap()["coverage_state"].as_str().unwrap()))
+            .collect();
+        assert_eq!(by_sk[sk_a], "missing_retryable");
+        assert_eq!(by_sk[sk_b], "complete_ls");
 
         write("2026-12-08");
         let rejected = load_members(root_str, "us_incremental").err().unwrap();
