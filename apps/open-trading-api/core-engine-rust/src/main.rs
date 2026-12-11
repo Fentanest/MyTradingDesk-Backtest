@@ -154,7 +154,8 @@ use state::EngineState;
 use store_routes::{
     candle_backfill_start, candle_backfill_status, candle_update_start, candle_update_status,
     candles_read, historical_candles_read, investor_backfill_start, investor_backfill_status,
-    investor_update_start, us_candle_backfill_start, us_candle_backfill_status,
+    investor_update_start, market_backfill_start, market_backfill_status, market_update_start,
+    market_update_status, us_candle_backfill_start, us_candle_backfill_status,
     us_candle_deepen_start, us_candle_update_start, us_candle_update_status, us_master_collect,
     us_nasdaq_parity,
 };
@@ -517,6 +518,19 @@ async fn engine_main() -> i32 {
         .route("/api/candles/backfill/status", get(candle_backfill_status))
         .route("/api/candles/update", post(candle_update_start))
         .route("/api/candles/update/status", get(candle_update_status))
+        .route(
+            "/api/candles/markets/:market/backfill/start",
+            post(market_backfill_start),
+        )
+        .route(
+            "/api/candles/markets/:market/backfill/status",
+            get(market_backfill_status),
+        )
+        .route("/api/candles/markets/:market/update", post(market_update_start))
+        .route(
+            "/api/candles/markets/:market/update/status",
+            get(market_update_status),
+        )
         .route(
             "/api/candles/ingestion/status",
             get(candle_ingestion::status_handler),
