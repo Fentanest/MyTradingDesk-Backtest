@@ -228,31 +228,42 @@ func privateDomesticIndexCandles(d *Deps) fiber.Handler {
 		if d == nil || d.KIS == nil {
 			return errJSON(c, fiber.StatusServiceUnavailable, "KIS ingestion client unavailable")
 		}
-		raw, headers, err := d.KIS.CallWithHeadersLimitBeforeSend(
-			ingestionKISContext(c.Context()), "default", "prod", http.MethodGet,
-			path, tr, query, nil, nil, 1, nil,
-		)
-		if err != nil {
-			if retry := headers.Get("Retry-After"); retry != "" {
-				c.Set("Retry-After", retry)
-			}
-			return ingestionPageFailure(c, fiber.StatusServiceUnavailable, raw, headers, "", describeKISError(err, raw))
-		}
-		payload, err := parseKISBody(raw)
-		if err != nil {
-			return ingestionPageFailure(c, fiber.StatusBadGateway, raw, headers, "parse", "invalid KIS index JSON")
-		}
-		if err := ensureKISResult(payload); err != nil {
-			return ingestionPageFailure(c, fiber.StatusServiceUnavailable, raw, headers, "broker", err.Error())
-		}
-		if _, ok := payload["output2"].([]any); !ok {
-			return ingestionPageFailure(c, fiber.StatusBadGateway, raw, headers, "parse", "KIS index output2 must be an array")
-		}
-		return c.JSON(fiber.Map{
-			"request":  fiber.Map{"method": http.MethodGet, "path": path, "tr_id": tr, "query": query},
-			"response": payload, "response_sha256": fmt.Sprintf("%x", sha256.Sum256(raw)), "raw_response": string(raw),
-		})
+		return callKISIngestionPage(c, d, path, tr, query, nil, "invalid KIS index JSON", true, "KIS index output2 must be an array")
 	}
+}
+
+// callKISIngestionPage performs one KIS GET page and shapes the shared ingestion
+// response (request/response/response_sha256/raw_response). requireOutput2Array
+// demands output2 be an array; otherwise only its presence is required.
+func callKISIngestionPage(c *fiber.Ctx, d *Deps, path, tr string, query map[string]string, beforeSend func() error, parseErrMsg string, requireOutput2Array bool, output2ErrMsg string) error {
+	raw, headers, err := d.KIS.CallWithHeadersLimitBeforeSend(
+		ingestionKISContext(c.Context()), "default", "prod", http.MethodGet,
+		path, tr, query, nil, nil, 1, beforeSend,
+	)
+	if err != nil {
+		if retryAfter := headers.Get("Retry-After"); retryAfter != "" {
+			c.Set("Retry-After", retryAfter)
+		}
+		return ingestionPageFailure(c, fiber.StatusServiceUnavailable, raw, headers, "", describeKISError(err, raw))
+	}
+	payload, err := parseKISBody(raw)
+	if err != nil {
+		return ingestionPageFailure(c, fiber.StatusBadGateway, raw, headers, "parse", parseErrMsg)
+	}
+	if err := ensureKISResult(payload); err != nil {
+		return ingestionPageFailure(c, fiber.StatusServiceUnavailable, raw, headers, "broker", err.Error())
+	}
+	output2, ok := payload["output2"]
+	if requireOutput2Array {
+		_, ok = output2.([]any)
+	}
+	if !ok {
+		return ingestionPageFailure(c, fiber.StatusBadGateway, raw, headers, "parse", output2ErrMsg)
+	}
+	return c.JSON(fiber.Map{
+		"request":  fiber.Map{"method": http.MethodGet, "path": path, "tr_id": tr, "query": query},
+		"response": payload, "response_sha256": fmt.Sprintf("%x", sha256.Sum256(raw)), "raw_response": string(raw),
+	})
 }
 
 func privateDomesticEquityCandles(d *Deps) fiber.Handler {
@@ -314,35 +325,7 @@ func privateDomesticEquityCandles(d *Deps) fiber.Handler {
 		if windowErr != nil {
 			return errJSON(c, fiber.StatusServiceUnavailable, windowErr.Error())
 		}
-		raw, headers, err := d.KIS.CallWithHeadersLimitBeforeSend(
-			ingestionKISContext(c.Context()), "default", "prod", http.MethodGet,
-			path, tr, query, nil, nil, 1, beforeSend,
-		)
-		if err != nil {
-			if retryAfter := headers.Get("Retry-After"); retryAfter != "" {
-				c.Set("Retry-After", retryAfter)
-			}
-			return ingestionPageFailure(c, fiber.StatusServiceUnavailable, raw, headers, "", describeKISError(err, raw))
-		}
-		payload, err := parseKISBody(raw)
-		if err != nil {
-			return ingestionPageFailure(c, fiber.StatusBadGateway, raw, headers, "parse", "KIS domestic-equity chart response is not JSON")
-		}
-		if err := ensureKISResult(payload); err != nil {
-			return ingestionPageFailure(c, fiber.StatusServiceUnavailable, raw, headers, "broker", err.Error())
-		}
-		if _, ok := payload["output2"]; !ok {
-			return ingestionPageFailure(c, fiber.StatusBadGateway, raw, headers, "parse", "KIS domestic-equity chart response missing output2")
-		}
-		return c.JSON(fiber.Map{
-			"request": fiber.Map{
-				"method": http.MethodGet, "path": path,
-				"tr_id": tr, "query": query,
-			},
-			"response":        payload,
-			"response_sha256": fmt.Sprintf("%x", sha256.Sum256(raw)),
-			"raw_response":    string(raw),
-		})
+		return callKISIngestionPage(c, d, path, tr, query, beforeSend, "KIS domestic-equity chart response is not JSON", false, "KIS domestic-equity chart response missing output2")
 	}
 }
 

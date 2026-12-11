@@ -305,6 +305,92 @@ fn resolve_venues(raw: Option<&str>, default: &str) -> Vec<String> {
     candle_store::parse_venues(raw.filter(|s| !s.trim().is_empty()).unwrap_or(default))
 }
 
+/// 통합 수집 라우트의 시장 키 — `kr`/`us` 만 받는다(대소문자 무시, 공백 trim).
+fn parse_ingest_market(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "kr" => Some("kr"),
+        "us" => Some("us"),
+        _ => None,
+    }
+}
+
+fn unsupported_market() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": "unsupported market"})),
+    )
+        .into_response()
+}
+
+fn query_from_raw<T: serde::de::DeserializeOwned>(raw: Option<String>) -> Result<Query<T>, Response> {
+    let uri: axum::http::Uri = format!("/?{}", raw.unwrap_or_default())
+        .parse()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid query").into_response())?;
+    Query::try_from_uri(&uri).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())
+}
+
+/// POST /api/candles/markets/:market/backfill/start — 기존 국장/미장 핸들러로 위임.
+pub(crate) async fn market_backfill_start(
+    state: State<Arc<EngineState>>,
+    Path(market): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    match parse_ingest_market(&market) {
+        Some("kr") => match query_from_raw::<BackfillStartQuery>(raw) {
+            Ok(q) => candle_backfill_start(state, q).await.into_response(),
+            Err(e) => e,
+        },
+        Some(_) => match query_from_raw::<UsBackfillStartQuery>(raw) {
+            Ok(q) => us_candle_backfill_start(state, q).await.into_response(),
+            Err(e) => e,
+        },
+        None => unsupported_market(),
+    }
+}
+
+/// GET /api/candles/markets/:market/backfill/status
+pub(crate) async fn market_backfill_status(
+    state: State<Arc<EngineState>>,
+    Path(market): Path<String>,
+) -> Response {
+    match parse_ingest_market(&market) {
+        Some("kr") => candle_backfill_status(state).await.into_response(),
+        Some(_) => us_candle_backfill_status(state).await.into_response(),
+        None => unsupported_market(),
+    }
+}
+
+/// POST /api/candles/markets/:market/update
+pub(crate) async fn market_update_start(
+    state: State<Arc<EngineState>>,
+    Path(market): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    match parse_ingest_market(&market) {
+        Some("kr") => match query_from_raw::<BackfillStartQuery>(raw) {
+            Ok(q) => candle_update_start(state, q).await.into_response(),
+            Err(e) => e,
+        },
+        Some(_) => match query_from_raw::<UsRunQuery>(raw) {
+            Ok(q) => us_candle_update_start(state, q).await.into_response(),
+            Err(e) => e,
+        },
+        None => unsupported_market(),
+    }
+}
+
+/// GET /api/candles/markets/:market/update/status
+pub(crate) async fn market_update_status(
+    state: State<Arc<EngineState>>,
+    Path(market): Path<String>,
+) -> Response {
+    match parse_ingest_market(&market) {
+        Some("kr") => candle_update_status(state).await.into_response(),
+        Some(_) => us_candle_update_status(state).await.into_response(),
+        None => unsupported_market(),
+    }
+}
+
 /// Kick off the slow all-symbols (KOSPI/KOSDAQ) D/W/M/Y candle backfill into the
 /// on-disk store. Runs in the background; poll /status. Re-runs resume from the
 /// checkpoint (already-done symbols are skipped).
@@ -817,13 +903,30 @@ pub(crate) struct CandlesReadQuery {
 /// `market_daily.go:123`, 분봉 `market_minute_candles.go:71`, LEAN 백테스터
 /// `gateway_client.py:376`)는 코드 한 줄 안 고쳐도 지금까지와 똑같이 확정봉만 받는다.
 fn parse_include_today(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(str::trim)
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    parse_include_today_or(raw, false)
+}
+
+/// 국장·미장 공용 `include_today` 어휘. 켬(1/true/yes/on)·끔(0/false/no/off) 밖의
+/// 값(빈 값 포함)은 경로별 기본값을 따른다 — 국장은 false(fail-safe), 미장은 true.
+pub(crate) fn parse_include_today_or(raw: Option<&str>, default: bool) -> bool {
+    match raw
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+/// `empty_kind` 기계 분기용 공용 어휘 — 국장(`empty_series_verdict`)·미장(LS 차트) 공유.
+pub(crate) mod empty_kind {
+    pub(crate) const FETCH_FAILED: &str = "fetch_failed";
+    pub(crate) const WINDOW: &str = "window";
+    pub(crate) const NOT_INGESTED: &str = "not_ingested";
+    pub(crate) const AXIS_EMPTY: &str = "axis_empty";
 }
 
 /// 일봉 계열(D/W/M/Y) 응답에서 **한 캘린더 버킷당 1행**만 남긴다. 대표 행은 그
@@ -1813,7 +1916,7 @@ fn empty_series_verdict(f: EmptySeriesFacts<'_>) -> Option<(String, &'static str
     if let Some(err) = f.live.failure() {
         return Some((
             format!("{axis} {unit} 오늘 봉 조회 실패 — {err}"),
-            "fetch_failed",
+            empty_kind::FETCH_FAILED,
         ));
     }
     if f.store_rows_before_window > 0 {
@@ -1828,7 +1931,7 @@ fn empty_series_verdict(f: EmptySeriesFacts<'_>) -> Option<(String, &'static str
                 "{axis} 요청 구간{window}에 {unit}이 없습니다 — 이 축에는 {}봉이 적재돼 있습니다",
                 f.store_rows_before_window
             ),
-            "window",
+            empty_kind::WINDOW,
         ));
     }
     // NXT 로스터 게이트(A1) — 명단 밖 코드는 **단정할 수 있다**: 거래소 공개 일별
@@ -1844,7 +1947,7 @@ fn empty_series_verdict(f: EmptySeriesFacts<'_>) -> Option<(String, &'static str
                  (거래소 공개 일별 원천, 개장 2025-03-04~{covers_to} 전 거래일 기준). \
                  {covers_to} 이후 상장·신규 편입 가능성은 반영되지 않습니다"
             ),
-            "axis_empty",
+            empty_kind::AXIS_EMPTY,
         ));
     }
     // 분봉이 비었는데 **같은 축 일봉에는 파일이 차 있는** 경우. 분봉 백필이 미완주
@@ -1855,7 +1958,7 @@ fn empty_series_verdict(f: EmptySeriesFacts<'_>) -> Option<(String, &'static str
             format!(
                 "{axis} {unit}이 아직 적재되지 않았습니다 — 같은 축 일봉에는 데이터가 있습니다"
             ),
-            "not_ingested",
+            empty_kind::NOT_INGESTED,
         ));
     }
     match f.file_state {
@@ -1863,20 +1966,20 @@ fn empty_series_verdict(f: EmptySeriesFacts<'_>) -> Option<(String, &'static str
             format!(
                 "{axis} {unit}이 아직 적재되지 않았습니다 — 이 종목·축은 캔들 적재 대상이 된 적이 없습니다"
             ),
-            "not_ingested",
+            empty_kind::NOT_INGESTED,
         )),
         // "거래가 없다"가 아니라 "조회되지 않는다"까지만 말한다(위 한계 참조).
         // 오늘 봉을 실제로 물어 확정 답을 받았을 때만 그 사실을 덧붙인다 —
         // 가드가 LS 를 안 부른 구간(휴장·장전)에서는 근거가 하나뿐이다.
         _ if f.live.confirmed_no_bar() => Some((
             format!("{axis} 구간에 {unit}이 없습니다 — 적재된 봉이 없고 오늘 LS 조회도 0건입니다"),
-            "axis_empty",
+            empty_kind::AXIS_EMPTY,
         )),
         _ => Some((
             format!(
                 "{axis} 구간에 {unit}이 없습니다 — 이 종목의 {axis} 체결 기록이 조회되지 않습니다"
             ),
-            "axis_empty",
+            empty_kind::AXIS_EMPTY,
         )),
     }
 }
@@ -2007,6 +2110,66 @@ mod tests {
         assert_eq!(std::fs::read(us_path).unwrap(), us_before);
         assert_eq!(std::fs::read(kr_path).unwrap(), kr_before);
         assert_eq!(std::fs::read(update_path).unwrap(), update_before);
+    }
+
+    #[tokio::test]
+    async fn market_ingestion_routes_delegate_kr_us_and_reject_other_markets() {
+        let root_dir = crate::test_temp::TestTempDir::new("market-ingest-dispatch");
+        let root = root_dir.to_path_buf();
+        let state = n7s9_2f_engine(&root, None);
+        let body = |r: Response| async move {
+            let status = r.status();
+            let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+        for market in ["kr", " US ", "Kr"] {
+            let r = market_backfill_start(
+                State(state.clone()),
+                Path(market.into()),
+                RawQuery(Some("periods=bogus&force=true".into())),
+            )
+            .await;
+            let (status, v) = body(r).await;
+            assert_eq!(status, StatusCode::OK, "{market}");
+            assert_eq!(v["status"], "invalid_periods", "{market}");
+        }
+        for market in ["jp", ""] {
+            let r = market_backfill_start(State(state.clone()), Path(market.into()), RawQuery(None)).await;
+            let (status, v) = body(r).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(v["error"], "unsupported market");
+            for r in [
+                market_backfill_status(State(state.clone()), Path(market.into())).await,
+                market_update_start(State(state.clone()), Path(market.into()), RawQuery(None)).await,
+                market_update_status(State(state.clone()), Path(market.into())).await,
+            ] {
+                assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            }
+        }
+        for market in ["kr", "us"] {
+            assert_eq!(
+                market_backfill_status(State(state.clone()), Path(market.into())).await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                market_update_status(State(state.clone()), Path(market.into())).await.status(),
+                StatusCode::OK
+            );
+        }
+    }
+
+    #[test]
+    fn include_today_default_differs_per_market_but_explicit_values_are_shared() {
+        assert!(!parse_include_today_or(None, false));
+        assert!(parse_include_today_or(None, true));
+        assert!(parse_include_today_or(Some(" On "), false));
+        assert!(!parse_include_today_or(Some("OFF"), true));
+        assert!(!parse_include_today_or(Some("maybe"), false));
+        assert!(parse_include_today_or(Some("maybe"), true));
+        assert_eq!(empty_kind::AXIS_EMPTY, "axis_empty");
+        assert_eq!(empty_kind::FETCH_FAILED, "fetch_failed");
+        assert_eq!(empty_kind::WINDOW, "window");
+        assert_eq!(empty_kind::NOT_INGESTED, "not_ingested");
     }
 
     #[test]

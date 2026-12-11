@@ -1216,13 +1216,7 @@ fn is_us_chronological_minute_bar(start: i64, minutes: u32) -> bool {
 
 /// `include_today` 파싱 — 이 경로는 **기본 true**(위 필드 주석의 근거).
 fn parse_include_today(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(str::trim)
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "false" | "no" | "off"
-    )
+    crate::store_routes::parse_include_today_or(raw, true)
 }
 
 /// GET /api/ls/overseas/candles/:symbol — LS 해외주식 차트(분/일주월년).
@@ -2969,7 +2963,7 @@ fn render(
     let (empty_reason, empty_kind): (Value, Value) = if !rows.is_empty() {
         (Value::Null, Value::Null)
     } else if let Some(err) = error {
-        (json!(err), json!("fetch_failed"))
+        (json!(err), json!(crate::store_routes::empty_kind::FETCH_FAILED))
     } else if let Some(err) = prov.live_error.as_deref() {
         // 분봉은 store-miss provider가 요청 밖 봉만 돌려준 경우도 이 경로다.
         // 그 실패를 "오늘 봉"이나 시장 무자료로 좁혀 말하지 않는다.
@@ -2978,7 +2972,7 @@ fn render(
         } else {
             "오늘 봉 LS 조회 실패"
         };
-        (json!(format!("{label}: {err}")), json!("fetch_failed"))
+        (json!(format!("{label}: {err}")), json!(crate::store_routes::empty_kind::FETCH_FAILED))
     } else if session_filter.is_some() && !data.candles.is_empty() {
         (
             json!(format!(
@@ -2986,17 +2980,17 @@ fn render(
                 session_filter.unwrap_or("-"),
                 data.candles.len()
             )),
-            json!("window"),
+            json!(crate::store_routes::empty_kind::WINDOW),
         )
     } else if data.genuine_empty {
         (
             json!("LS가 이 종목/구간에 자료 없음(IGW40011 또는 0행)으로 응답"),
-            json!("axis_empty"),
+            json!(crate::store_routes::empty_kind::AXIS_EMPTY),
         )
     } else if prov.store_rows == 0 && prov.live_rows == 0 {
-        (json!("LS 응답에 봉이 없다"), json!("axis_empty"))
+        (json!("LS 응답에 봉이 없다"), json!(crate::store_routes::empty_kind::AXIS_EMPTY))
     } else {
-        (json!("요청 구간에 남은 봉이 없다"), json!("window"))
+        (json!("요청 구간에 남은 봉이 없다"), json!(crate::store_routes::empty_kind::WINDOW))
     };
 
     let mut body = json!({

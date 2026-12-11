@@ -99,22 +99,57 @@ pub(crate) struct WeekendTransportCapability {
 
 
 
+/// Declarative per-market daily-period (W/M/Y) axis table.
+pub(crate) struct MarketDailyPeriodSpec {
+    /// `market` key as stored (e.g. `kr`, `us`).
+    pub market: &'static str,
+    /// Accepted `venue` aliases for that market key.
+    pub venues: &'static [&'static str],
+    /// When true, `market` may also be the venue itself (`krx`/`nxt` axes: market == venue).
+    pub venue_as_market: &'static [&'static str],
+}
+
+const MARKET_DAILY_PERIOD_SPECS: [MarketDailyPeriodSpec; 2] = [
+    MarketDailyPeriodSpec {
+        market: "kr",
+        venues: &["krx", "nxt", "K", "N"],
+        venue_as_market: &["krx", "nxt"],
+    },
+    MarketDailyPeriodSpec {
+        market: "us",
+        venues: &["regular", "us", "NAS", "NYS", "AMS", "81", "82"],
+        venue_as_market: &[],
+    },
+];
+
+/// Shared daily-period (W/M/Y) predicate for the market table. `spec_market` is the
+/// table key (`kr`/`us`); unified and overseas/index axes keep the original N14-D contract.
+pub(crate) fn is_market_daily_period(
+    spec_market: &str,
+    market: &str,
+    venue: &str,
+    period: &str,
+) -> bool {
+    if !matches!(period, "W" | "M" | "Y") {
+        return false;
+    }
+    MARKET_DAILY_PERIOD_SPECS
+        .iter()
+        .filter(|spec| spec.market == spec_market)
+        .any(|spec| {
+            (market == spec.market && spec.venues.contains(&venue))
+                || (spec.venue_as_market.contains(&market) && venue == market)
+        })
+}
+
 /// Exact domestic equity axes used by the updater, N1 fetcher and DQ reader.
-/// Unified and overseas/index axes keep the original N14-D transport contract.
 pub(crate) fn domestic_daily_period(market: &str, venue: &str, period: &str) -> bool {
-    matches!(period, "W" | "M" | "Y")
-        && ((market == "kr" && matches!(venue, "krx" | "nxt" | "K" | "N"))
-            || (matches!(market, "krx" | "nxt") && venue == market))
+    is_market_daily_period("kr", market, venue, period)
 }
 
 /// CAL-0i: US equity aliases used by canonical storage, updater and N1 readers.
 pub(crate) fn us_daily_period(market: &str, venue: &str, period: &str) -> bool {
-    market == "us"
-        && matches!(
-            venue,
-            "regular" | "us" | "NAS" | "NYS" | "AMS" | "81" | "82"
-        )
-        && matches!(period, "W" | "M" | "Y")
+    is_market_daily_period("us", market, venue, period)
 }
 
 pub(crate) struct WeekendPeriodQueue {
@@ -775,6 +810,30 @@ fn persist(path: &Path, items: &[PeriodQueueItem]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn market_daily_period_table_matches_kr_and_us_axes() {
+        for p in ["W", "M", "Y"] {
+            for v in ["krx", "nxt", "K", "N"] {
+                assert!(domestic_daily_period("kr", v, p));
+                assert!(!us_daily_period("kr", v, p));
+            }
+            assert!(domestic_daily_period("krx", "krx", p));
+            assert!(domestic_daily_period("nxt", "nxt", p));
+            assert!(!domestic_daily_period("krx", "nxt", p));
+            for v in ["regular", "us", "NAS", "NYS", "AMS", "81", "82"] {
+                assert!(us_daily_period("us", v, p));
+                assert!(!domestic_daily_period("us", v, p));
+            }
+            assert!(!domestic_daily_period("kr", "unified", p));
+            assert!(!us_daily_period("kr", "NAS", p));
+            assert!(!us_daily_period("us", "krx", p));
+        }
+        for p in ["D", "1m", "5m", ""] {
+            assert!(!domestic_daily_period("kr", "krx", p));
+            assert!(!us_daily_period("us", "regular", p));
+        }
+    }
+
     use super::*;
 
     fn root(label: &str) -> crate::test_temp::TestTempDir {
