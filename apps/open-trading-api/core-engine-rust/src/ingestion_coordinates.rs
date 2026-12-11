@@ -464,25 +464,41 @@ fn classify_scope_blocked_without_manifest(owner: &str, checkpoint: &Value) -> R
 }
 
 /// `us_incremental` D legs settle at `next_weekday 09:30 ET`: between 20:00
-/// and 09:30 ET an unsettled D leg keeps the prior settled session while the
-/// minute legs follow the campaign target. Legacy checkpoints without a D
-/// decision only forbid future dates.
+/// and 09:30 ET `us_candle_store::build_update_legs_for_periods` clamps D legs
+/// to `target.min(daily_storage_settled_date(frozen_at))`, even when
+/// `boundary_plan.decisions["D"]` already lists the newer `Due` session.
+/// Legacy checkpoints without a D decision only forbid future dates.
 fn us_leg_target_ok(
     owner: &str,
     period: &str,
     target_date: &str,
     target: &str,
     boundary: Option<&crate::candle_due::BoundaryPlan>,
+    frozen_at_ts: Option<i64>,
 ) -> bool {
     match owner {
         "us_period_incremental" => true,
-        "us_incremental" if period == "D" => match boundary.and_then(|plan| plan.decisions.get("D")) {
-            Some(crate::candle_due::Decision::Due { period, .. }) => {
-                target_date == target
-                    || target_date == period.last_trading_date.format("%Y-%m-%d").to_string()
+        "us_incremental" if period == "D" => {
+            if target_date == target {
+                return true;
             }
-            _ => target_date <= target,
-        },
+            if let Some(ts) = frozen_at_ts {
+                // Probe `ts` and `ts - 60` in case freeze crossed the 09:30 ET cutoff.
+                for probe in [ts, ts.saturating_sub(60)] {
+                    let settled = crate::us_candle_store::daily_storage_settled_date(probe);
+                    let expected = target.min(settled.as_str());
+                    if target_date == expected {
+                        return true;
+                    }
+                }
+            }
+            match boundary.and_then(|plan| plan.decisions.get("D")) {
+                Some(crate::candle_due::Decision::Due { period, .. }) => {
+                    target_date == period.last_trading_date.format("%Y-%m-%d").to_string()
+                }
+                _ => target_date <= target,
+            }
+        }
         _ => target_date == target,
     }
 }
@@ -517,6 +533,12 @@ fn load_members(root: &str, owner: &str) -> Result<Loaded> {
         return Err(Failure("invalid", "invalid_source"));
     }
     let denominator = required(&checkpoint, "denominator")?;
+    let frozen_at_ts = denominator
+        .get("frozen_at")
+        .and_then(Value::as_str)
+        .or_else(|| checkpoint.get("started_at").and_then(Value::as_str))
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .map(|dt| dt.timestamp());
     let expected_count = required(denominator, "coordinates_count")?
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
@@ -654,7 +676,14 @@ fn load_members(root: &str, owner: &str) -> Result<Loaded> {
             // Daily legs settle at `next_weekday 09:30 ET`: between 20:00 and
             // 09:30 ET the unsettled D leg keeps the prior settled session
             // while minute legs follow the campaign target.
-            let target_ok = us_leg_target_ok(owner, &leg.period, &target_date, &target, us_boundary.as_ref());
+            let target_ok = us_leg_target_ok(
+                owner,
+                &leg.period,
+                &target_date,
+                &target,
+                us_boundary.as_ref(),
+                frozen_at_ts,
+            );
             if !target_ok
                 || leg.symbol.symbol.is_empty()
                 || leg.symbol.exchange.is_empty()
@@ -3053,14 +3082,29 @@ mod tests {
             plan
         };
         let plan = due(date);
-        let ok = |period, day, boundary| us_leg_target_ok("us_incremental", period, day, "2026-12-10", boundary);
-        assert!(ok("D", "2026-12-09", Some(&plan)), "settled D leg");
-        assert!(ok("1m", "2026-12-10", Some(&plan)), "minute leg follows campaign target");
-        assert!(!ok("D", "2026-12-08", Some(&plan)), "D leg off the settled session");
-        assert!(!ok("1m", "2026-12-09", Some(&plan)), "minute leg stays strict");
-        assert!(ok("D", "2026-12-09", None), "legacy checkpoint past date");
-        assert!(!ok("D", "2026-12-11", None), "legacy checkpoint future date");
-        assert!(us_leg_target_ok("us_period_incremental", "D", "2026-12-01", "2026-12-10", None));
+        let ok = |period, day, boundary, frozen_ts| {
+            us_leg_target_ok("us_incremental", period, day, "2026-12-10", boundary, frozen_ts)
+        };
+        assert!(ok("D", "2026-12-09", Some(&plan), None), "settled D leg");
+        assert!(ok("1m", "2026-12-10", Some(&plan), None), "minute leg follows campaign target");
+        assert!(!ok("D", "2026-12-08", Some(&plan), None), "D leg off the settled session");
+        assert!(!ok("1m", "2026-12-09", Some(&plan), None), "minute leg stays strict");
+        assert!(ok("D", "2026-12-09", None, None), "legacy checkpoint past date");
+        assert!(!ok("D", "2026-12-11", None, None), "legacy checkpoint future date");
+        assert!(us_leg_target_ok("us_period_incremental", "D", "2026-12-01", "2026-12-10", None, None));
+
+        // Live-observed case: `boundary_plan.decisions["D"]` already names 2026-12-10 as Due,
+        // while the campaign froze at 2026-12-11 06:01 ET (< 09:30 ET), so `build_update_legs`
+        // froze D legs at 2026-12-09 via `daily_storage_settled_date(frozen_at)`.
+        let due_1210 = due(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap());
+        let before_0930_et = chrono::DateTime::parse_from_rfc3339("2026-12-11T11:01:56Z").unwrap().timestamp();
+        let after_0930_et = chrono::DateTime::parse_from_rfc3339("2026-12-11T15:00:00Z").unwrap().timestamp();
+        assert!(ok("D", "2026-12-09", Some(&due_1210), Some(before_0930_et)), "pre-09:30 ET settled D leg");
+        assert!(!ok("D", "2026-12-08", Some(&due_1210), Some(before_0930_et)), "wrong earlier D leg still rejected");
+        assert!(!ok("D", "2026-12-11", Some(&due_1210), Some(before_0930_et)), "future D leg still rejected");
+        assert!(!ok("1m", "2026-12-09", Some(&due_1210), Some(before_0930_et)), "minute leg stays strict pre-09:30 ET");
+        assert!(!ok("D", "2026-12-09", Some(&due_1210), Some(after_0930_et)), "post-09:30 ET stale D leg rejected");
+        assert!(ok("D", "2026-12-10", Some(&due_1210), Some(after_0930_et)), "post-09:30 ET settled D leg accepted");
     }
 
     #[test]
@@ -3130,6 +3174,36 @@ mod tests {
         let block = build_block(root_str, store, &query, "bt28-2b", 0).unwrap();
         let page = ExpectedCoordinateCache::default().page(&query, block, root_str).unwrap();
         assert_eq!(page["total"], 2);
+
+        // Also verify the live campaign shape where `boundary_plan.decisions["D"]`
+        // already lists 2026-12-10 as Due while `frozen_at` is 2026-12-11 06:01 ET (< 09:30 ET).
+        let due_1210 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let mut plan_1210 = plan.clone();
+        if let Some(crate::candle_due::Decision::Due { period, .. }) = plan_1210.decisions.get_mut("D") {
+            period.label = "2026-12-10".into();
+            period.first_trading_date = due_1210;
+            period.last_trading_date = due_1210;
+        }
+        let legs = vec![leg("D", "2026-12-09"), leg("1m", "2026-12-10")];
+        let hash = sha(&serde_json::to_vec(&legs).unwrap());
+        let manifest = serde_json::to_vec(&(json!({}), legs)).unwrap();
+        let reference = sha(&manifest);
+        std::fs::write(root.join("candle-store/update-campaigns").join(format!("{reference}.json")), manifest).unwrap();
+        let mut cp_live = serde_json::to_value(crate::us_candle_store::UsUpdateState::default()).unwrap();
+        cp_live["campaign_id"] = json!("us-equity-2026-12-10-live");
+        cp_live["target_date"] = json!("2026-12-10");
+        cp_live["started_at"] = json!("2026-12-11T11:01:56.064505720+00:00");
+        cp_live["updated_at"] = json!("2026-12-11T17:10:06.170671411+00:00");
+        cp_live["frozen_work_ref"] = json!(reference);
+        cp_live["denominator"] = json!({"frozen_at":"2026-12-11T11:01:56.064505720+00:00",
+            "universe_hash":"a".repeat(64),"roster_hashes":{},"listing_validity_hash":"b".repeat(64),
+            "coordinates_hash":hash,"coordinates_count":2});
+        cp_live["legs_total"] = json!(2);
+        cp_live["unresolved_count"] = json!(2);
+        cp_live["boundary_plan"] = serde_json::to_value(&plan_1210).unwrap();
+        n7s9_2g_write(root.join("candle-store/_us_update.json"), cp_live.to_string().as_bytes());
+        let loaded_live = load_members(root_str, "us_incremental").unwrap();
+        assert_eq!(loaded_live.members.len(), 2);
 
         write("2026-12-08");
         let rejected = load_members(root_str, "us_incremental").err().unwrap();
