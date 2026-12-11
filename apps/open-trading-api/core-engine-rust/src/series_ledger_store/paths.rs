@@ -29,6 +29,17 @@ pub struct ReadFile {
     pub sha256: String,
     pub dev: u64,
     pub inode: u64,
+    pub stamp: FileStamp,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub dev: u64,
+    pub inode: u64,
+    pub len: u64,
+    pub mtime: i64,
+    pub mtime_nsec: i64,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtomicMode {
@@ -251,6 +262,8 @@ impl Dir {
             || before.len() != after.len()
             || before.mtime() != after.mtime()
             || before.mtime_nsec() != after.mtime_nsec()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
             || bytes.len() as u64 != before.len()
         {
             return Err(StoreError::new(
@@ -263,6 +276,69 @@ impl Dir {
             bytes,
             dev: before.dev(),
             inode: before.ino(),
+            stamp: FileStamp {
+                dev: before.dev(),
+                inode: before.ino(),
+                len: before.len(),
+                mtime: before.mtime(),
+                mtime_nsec: before.mtime_nsec(),
+                ctime: before.ctime(),
+                ctime_nsec: before.ctime_nsec(),
+            },
+        })
+    }
+    /// One no-follow `fstatat` of a regular file under this dirfd. Same
+    /// owner/nlink/cap rules as `read`, without reading content. Honors
+    /// READ_FAULT but is not recorded in READ_TRACE (no content read).
+    pub fn stat_regular(&self, path: &str, uid: u32, cap: usize) -> Result<FileStamp> {
+        #[cfg(test)]
+        if let Some(errno) = READ_FAULT.with(|f| {
+            f.borrow()
+                .as_ref()
+                .filter(|(p, _)| p == path)
+                .map(|(_, e)| *e)
+        }) {
+            return Err(StoreError::storage(
+                path,
+                std::io::Error::from_raw_os_error(errno),
+            ));
+        }
+        let (parent, name) = self.parent(path)?;
+        let c = cstr(&name)?;
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let rc = unsafe {
+            libc::fstatat(
+                parent.0.as_raw_fd(),
+                c.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(StoreError::storage(path, std::io::Error::last_os_error()));
+        }
+        // SAFETY: fstatat returned 0, so the stat buffer is initialized.
+        let st = unsafe { st.assume_init() };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != uid || st.st_nlink != 1 {
+            return Err(StoreError::new(
+                ErrorKind::OwnerMismatch,
+                "regular file/effective uid/nlink=1 required",
+            ));
+        }
+        if st.st_size < 0 || (st.st_size as u64) > cap as u64 {
+            return Err(StoreError::new(
+                ErrorKind::CapacityExceeded,
+                format!("file cap: {path}"),
+            ));
+        }
+        Ok(FileStamp {
+            dev: st.st_dev as u64,
+            inode: st.st_ino as u64,
+            len: st.st_size as u64,
+            mtime: st.st_mtime as i64,
+            mtime_nsec: st.st_mtime_nsec as i64,
+            ctime: st.st_ctime as i64,
+            ctime_nsec: st.st_ctime_nsec as i64,
         })
     }
     /// Hash a regular file under this dirfd using a fixed 8 KiB stack buffer
