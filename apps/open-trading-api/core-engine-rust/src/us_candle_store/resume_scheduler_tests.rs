@@ -368,3 +368,119 @@ async fn unchanged_update_state_skips_the_large_reparse() {
     assert_eq!(starts.snapshot().get("us_daily_retry"), Some(&1));
 }
 
+
+fn legacy_csv_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            legacy_csv_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "csv") {
+            out.push(path);
+        }
+    }
+}
+
+/// BT #15: a list→all switch while collectors are drained records the newly
+/// admitted symbol durably but sends nothing; after a restart (volatile flag
+/// gone) resume + the reseed tick entry reach the first real US collection leg.
+#[tokio::test]
+async fn bt15_target_mode_switch_while_paused_resumes_into_first_us_leg() {
+    use crate::collection_targets::{self as targets, Market, Mode};
+    let _progress = super::tests::progress_test_guard();
+    let _serial = crate::test_update_gate::us().await;
+    let root_dir = crate::test_temp::TestTempDir::new("bt15-us-mode-switch");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    TARGET_CAMPAIGN_PENDING.store(false, Ordering::SeqCst);
+    targets::test_admit(&root, &[], &["AAPL", "MSFT"]);
+    // Start from a list-mode doc that already holds AAPL only.
+    let policy = targets::path(&root, Market::Us);
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&policy).unwrap()).unwrap();
+    doc["mode"] = serde_json::json!("list");
+    doc["symbols"] = serde_json::json!([{"code":"AAPL","exchange":"NAS","added_at":"2026-10-01T00:00:00Z"}]);
+    doc["minute_periods"] = serde_json::json!(["1m"]);
+    std::fs::write(&policy, serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert_eq!(targets::load(&root, Market::Us).unwrap().mode, Mode::List);
+
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let seen = requests.clone();
+    let app = axum::Router::new()
+        .route("/v2/capabilities", axum::routing::get(|| async {
+            axum::Json(serde_json::json!({"key_pool":"v1","trs":{"g3204":{"healthy_keys":1,"unique_keys":1}}}))
+        }))
+        .route("/v2/execute", axum::routing::post(
+            move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let seen = seen.clone();
+                async move {
+                    let tr = request["tr"].as_str().unwrap().to_owned();
+                    let key = request["body"][format!("{tr}InBlock")]["keysymbol"].as_str().unwrap_or("").to_owned();
+                    seen.lock().unwrap().push((tr, key));
+                    axum::Json(serde_json::json!({
+                        "status":200,"headers":{"tr_cont":"N"},"payload":{"rsp_cd":"00000",
+                        "g3203OutBlock1":[],"g3204OutBlock1":[]},
+                        "attempts":1,"result":"success","outcome_unknown":false,
+                    }))
+                }
+            }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = Arc::new(EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&url)),
+        candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+        data_root: root.clone(),
+        gateway_internal_url: url.clone(),
+        backtest_jobs: crate::backtester::JobStore::new(),
+    });
+    let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", api.local_addr().unwrap());
+    let router = targets::routes::<()>(state.clone());
+    let api_server = tokio::spawn(async move { axum::serve(api, router).await.unwrap() });
+
+    shutdown_gate::control(&root, "drain").unwrap();
+    let response = reqwest::Client::new()
+        .put(format!("{api_url}/api/collection-targets/us/mode"))
+        .json(&serde_json::json!({"mode":"all"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["changed"], true, "{body}");
+    assert_eq!(body["campaign_started"], false, "{body}");
+    assert_eq!(targets::reseed_pending(&root, Market::Us).unwrap(),
+        BTreeSet::from(["MSFT".to_string()]), "only the newly admitted symbol is recorded");
+    assert!(requests.lock().unwrap().is_empty(), "paused switch must not call the provider");
+
+    // Restart boundary: the volatile pending flag is gone; the durable reseed file is not.
+    TARGET_CAMPAIGN_PENDING.store(false, Ordering::SeqCst);
+    shutdown_gate::control(&root, "resume").unwrap();
+    assert!(targets::start_reseed(&state, Market::Us), "durable reseed must start the first US leg");
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while RUNNING.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("campaign finishes");
+    {
+        let seen = requests.lock().unwrap();
+        assert!(!seen.is_empty(), "no collection leg reached the provider");
+        assert!(seen.iter().any(|(_, key)| key.contains("MSFT")), "MSFT leg missing: {seen:?}");
+    }
+    assert!(!load_progress(&root).running);
+    let mut csv = Vec::new();
+    for period in ["D", "W", "M", "Y", "1m"] {
+        legacy_csv_files(&Path::new(&root).join("candle-store/us").join(period), &mut csv);
+    }
+    assert!(csv.is_empty(), "legacy CSV written: {csv:?}");
+
+    shutdown_gate::control(&root, "resume").unwrap();
+    TARGET_CAMPAIGN_PENDING.store(false, Ordering::SeqCst);
+    api_server.abort();
+    let _ = api_server.await;
+    server.abort();
+    let _ = server.await;
+}

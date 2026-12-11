@@ -311,13 +311,14 @@ def check_new_namespace(test_binary, server_binary, root, offline_proxy):
     runtime_cwd = data / "startup-cwd"
     runtime_cwd.mkdir()
     trace, log_path = root / "new-reader.trace", root / "new-reader.log"
+    launched = time.monotonic()
     with log_path.open("w") as log:
         server = subprocess.Popen([
             "strace", "-f", "-y", "-e", "trace=openat", "-o", str(trace), str(server_binary),
         ], cwd=runtime_cwd, env=server_env(Path(".."), port, offline_proxy), stdout=log,
            stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + STARTUP_DEADLOCK_MS / 1000
             while time.monotonic() < deadline:
                 assert server.poll() is None, log_path.read_text()
                 try:
@@ -325,6 +326,11 @@ def check_new_namespace(test_binary, server_binary, root, offline_proxy):
                         payload = json.load(response)
                         assert response.status == 200, payload
                         assert payload["series_ledger"] == {"ready": True, "selection": "New", "write": "new", "pending_count": 0, "pending_reasons": {}}, payload
+                        assert isinstance(payload["calendar_reader"], dict), payload
+                        assert payload["store_migration"] == "done", payload
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health/live", timeout=.2) as live:
+                            assert live.status == 200
+                        record_startup_latency("check_new_namespace", launched)
                         break
                 except OSError:
                     time.sleep(.05)
@@ -382,10 +388,13 @@ def check_new_namespace(test_binary, server_binary, root, offline_proxy):
             assert not pages and not payloads and not csv, (pages, payloads, csv)
             for relative, digest in before.items():
                 assert hashlib.sha256((data / relative).read_bytes()).hexdigest() == digest, relative
+            plain = re.sub(r"\x1b\[[0-9;]*m", "", logs)
+            check_boot_progress_log(plain, expect_complete=True)
             namespace = "candle-ingestion/series-ledger-v2/"
             after_namespace = {str(p.relative_to(data)): hashlib.sha256(p.read_bytes()).hexdigest()
                                for p in (data / namespace).rglob("*") if p.is_file()}
             assert after_namespace == {p: h for p, h in before.items() if p.startswith(namespace)}
+            check_collector_boundary(port)
             preserve_evidence("new-reader.trace", trace)
             preserve_evidence("new-reader.log", log_path)
             manifest = root / "new-reader-input-hashes.json"
@@ -398,6 +407,122 @@ def check_new_namespace(test_binary, server_binary, root, offline_proxy):
             finally:
                 preserve_evidence("new-reader.trace", trace)
                 preserve_evidence("new-reader.log", log_path)
+
+def http_json(method, url):
+    request = urllib.request.Request(url, method=method, data=b"" if method == "POST" else None)
+    with urllib.request.urlopen(request, timeout=5) as response:
+        assert response.status == 200, response.status
+        return json.load(response)
+
+
+def check_collector_boundary(port):
+    """After a valid New startup, collectors are admitted and drain/resume work."""
+    base = f"http://127.0.0.1:{port}/internal/candles/collectors"
+    status = http_json("GET", f"{base}/status")
+    assert status["paused"] is False and status["writers"] == 0 and status["inflight"] == 0, status
+    assert http_json("POST", f"{base}/drain")["paused"] is True
+    assert http_json("GET", f"{base}/status")["paused"] is True
+    assert http_json("POST", f"{base}/resume")["paused"] is False
+    status = http_json("GET", f"{base}/status")
+    assert status["paused"] is False and status["inflight"] == 0, status
+    print("actual_server collectors_status=200 drain->paused=true resume->paused=false writers=0 inflight=0")
+
+
+def check_boot_progress_log(plain, expect_complete):
+    """Structured BT #16 boot events: phases and the startup recovery summary."""
+    for phase in ("owner_admission", "wal_recovery", "bind_listen", "ready"):
+        assert re.search(rf'event="?core_startup_phase"?.*\bphase="?{phase}"?', plain), (phase, plain)
+    progress = [line for line in plain.splitlines() if "candle_wal_recovery_progress" in line]
+    assert any(re.search(r'\bscope="?startup"?', line) for line in progress), plain
+    if expect_complete:
+        assert any(re.search(r'\boutcome="?complete"?', line) and re.search(r'\bpending=0\b', line)
+                   for line in progress), progress
+    return progress
+
+
+def boot_with_wal_fixture(test_binary, server_binary, root, offline_proxy, name, descriptor, settled):
+    """Boot the actual server over a New fixture holding one damaged WAL.
+
+    Readiness may answer 503 transiently before the first ledger confirmation,
+    so this polls until `settled(status, payload)` holds (or the deadline) and
+    returns the last (ready_status, ready_payload, plain_log); liveness must be 200.
+    """
+    fixture_test = "series_ledger_store::tests::m2_caller_startup_fixture_child"
+    data = root / f"{name}-data"
+    subprocess.run([test_binary, "--exact", fixture_test, "--nocapture"],
+                   env={**os.environ, "M2_CALLER_STARTUP_FIXTURE": str(data)},
+                   stdout=subprocess.DEVNULL, check=True)
+    coordinate = "candle-store/krx/D/000000.csv"
+    wal_name = hashlib.sha256(coordinate.encode()).hexdigest()
+    wal = data / "candle-ingestion/wal"
+    wal.mkdir(parents=True, exist_ok=True)
+    (wal / f"{wal_name}.coordinate").write_text(descriptor or coordinate)
+    (wal / f"{wal_name}.wal").write_bytes(b"NCW2" + b"\xff" * 40)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    log_path = root / f"{name}.log"
+    launched = time.monotonic()
+    with log_path.open("w") as log:
+        server = subprocess.Popen([str(server_binary)], cwd=data,
+            env=server_env(data, port, offline_proxy), stdout=log,
+            stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            deadline = time.monotonic() + STARTUP_DEADLOCK_MS / 1000
+            while time.monotonic() < deadline:
+                assert server.poll() is None, log_path.read_text()
+                try:
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health/ready", timeout=.2) as response:
+                            status, payload = response.status, json.load(response)
+                    except urllib.error.HTTPError as error:
+                        status, payload = error.code, json.load(error)
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health/live", timeout=.2) as live:
+                        assert live.status == 200
+                    if not settled(status, payload):
+                        time.sleep(.05)
+                        continue
+                    record_startup_latency(f"boot_with_wal_fixture:{name}", launched)
+                    plain = re.sub(r"\x1b\[[0-9;]*m", "", log_path.read_text())
+                    return status, payload, plain
+                except OSError:
+                    time.sleep(.05)
+            raise AssertionError(log_path.read_text())
+        finally:
+            try:
+                cleanup_server(server)
+            finally:
+                preserve_evidence(f"{name}.log", log_path)
+
+
+def check_corrupt_wal_startup_fail_closed(test_binary, server_binary, root, offline_proxy):
+    """Damaged WAL never reaches a clean ready state; liveness is kept."""
+    # (a) Damaged journal with a valid descriptor: the coordinate is isolated
+    # (candle_wal.rs recover_new_coordinate -> set_projection_pending) while the
+    # process stays live and reports the pending coordinate in readiness.
+    status, payload, plain = boot_with_wal_fixture(
+        test_binary, server_binary, root, offline_proxy, "corrupt-wal-isolated", None,
+        lambda status, payload: status == 200)
+    ledger = payload["series_ledger"]
+    assert status == 200 and ledger["pending_count"] >= 1, payload
+    assert ledger["pending_reasons"], payload
+    progress = check_boot_progress_log(plain, expect_complete=False)
+    assert any(re.search(r'\bpending=[1-9]', line) for line in progress), progress
+    print(f"actual_server corrupt_wal isolated readiness={status} liveness=200 "
+          f"pending_count={ledger['pending_count']} reasons={ledger['pending_reasons']}")
+    # (b) Descriptor naming another coordinate: the recovery scope cannot be
+    # resolved, so startup writes are blocked and readiness fails closed.
+    status, payload, plain = boot_with_wal_fixture(
+        test_binary, server_binary, root, offline_proxy, "corrupt-wal-scope",
+        "candle-store/krx/D/999999.csv",
+        lambda status, payload: status == 503 and "recovery_scope_unresolved" in json.dumps(payload))
+    assert status == 503, payload
+    ledger = payload["details"]["series_ledger"]  # same envelope as owner_busy / rejected_root
+    assert ledger["ready"] is False and str(ledger.get("reason", "")).strip(), payload
+    progress = [line for line in plain.splitlines() if "candle_wal_recovery_progress" in line]
+    assert any(re.search(r'\boutcome="?failed"?', line) for line in progress), plain
+    print(f"actual_server corrupt_wal scope_unresolved readiness=503 liveness=200 reason_set=true")
+
 
 def frame(record):
     payload = json.dumps(record, separators=(",", ":")).encode()
@@ -474,6 +599,7 @@ def main():
         check_sigterm(server_binary, root, offline_proxy)
         check_rejected_root(server_binary, root, offline_proxy)
         check_new_namespace(binary, server_binary, root, offline_proxy)
+        check_corrupt_wal_startup_fail_closed(binary, server_binary, root, offline_proxy)
         with log_path.open("w") as log:
             server = subprocess.Popen([
                 "strace", "-f", "-e", "trace=openat", "-o", str(server_trace),
@@ -482,7 +608,7 @@ def main():
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             started = time.monotonic()
             try:
-                while time.monotonic() - started < 10:
+                while time.monotonic() - started < STARTUP_DEADLOCK_MS / 1000:
                     assert server.poll() is None, log_path.read_text()
                     try:
                         with urllib.request.urlopen(
@@ -505,6 +631,7 @@ def main():
                 }
                 preserve_evidence("old-server.trace", server_trace)
                 preserve_evidence("old-server.log", log_path)
+                record_startup_latency("main", started)
                 assert opened == expected, opened
                 print(f"actual_server store_csv=10000 wal_coordinates=3 "
                       f"distinct_csv_opened={len(opened)} readiness=200 "
