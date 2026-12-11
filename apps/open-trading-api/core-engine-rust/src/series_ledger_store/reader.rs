@@ -605,32 +605,41 @@ impl ReadView {
     pub(crate) fn open(lease: SharedLease) -> Result<Self> {
         let (selection, new) = {
             let h = &lease.handle;
-            // Validate selection and pin ACTIVE/metadata_root under a single parser
-            // lock acquisition instead of calling `select(h)` and reparsing both
-            // files a second time.
+            // Disk reads and root digest checks happen before `h.parse`, like
+            // `load_page`, so file I/O and SHA-256 never serialize every
+            // concurrent view/admission behind the parser mutex (measured ~6 ms
+            // holds that starved writers under continuous summary polling).
+            let pre = if h.namespace.entry_exists("ACTIVE.json")? {
+                let active_raw = h
+                    .namespace
+                    .read("ACTIVE.json", h.uid, h.caps.max_metadata_root_bytes)?;
+                // Pinned root ref is only known after decoding ACTIVE; decode it
+                // here for the path, then re-decode under the parser lock below.
+                let (peek, _) = decode_active(&active_raw.bytes, &h.caps)?;
+                if peek.metadata_root_ref
+                    != paths::root_ref(&peek.ledger_epoch, peek.metadata_generation)
+                {
+                    return Err(StoreError::new(ErrorKind::InvalidPath, "active root ref"));
+                }
+                let root_raw = h.namespace.read(
+                    &peek.metadata_root_ref,
+                    h.uid,
+                    h.caps.max_metadata_root_bytes,
+                )?;
+                if root_raw.sha256 != peek.metadata_root_sha256 {
+                    return Err(format::invalid("metadata root digest"));
+                }
+                Some((active_raw, root_raw))
+            } else {
+                None
+            };
             let _parse = h
                 .parse
                 .try_lock()
                 .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
-            if h.namespace.entry_exists("ACTIVE.json")? {
-                let raw = h
-                    .namespace
-                    .read("ACTIVE.json", h.uid, h.caps.max_metadata_root_bytes)?;
-                let (active, an) = decode_active(&raw.bytes, &h.caps)?;
-                if active.metadata_root_ref
-                    != paths::root_ref(&active.ledger_epoch, active.metadata_generation)
-                {
-                    return Err(StoreError::new(ErrorKind::InvalidPath, "active root ref"));
-                }
-                let raw = h.namespace.read(
-                    &active.metadata_root_ref,
-                    h.uid,
-                    h.caps.max_metadata_root_bytes,
-                )?;
-                if raw.sha256 != active.metadata_root_sha256 {
-                    return Err(format::invalid("metadata root digest"));
-                }
-                let (root, rn) = decode_root(&raw.bytes, &h.caps)?;
+            if let Some((active_raw, root_raw)) = pre {
+                let (active, an) = decode_active(&active_raw.bytes, &h.caps)?;
+                let (root, rn) = decode_root(&root_raw.bytes, &h.caps)?;
                 validate_root(&active, &root)?;
                 let memory = h
                     .metadata
