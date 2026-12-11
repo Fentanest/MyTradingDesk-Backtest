@@ -98,6 +98,21 @@ type ActiveBacktestJobSnapshot = {
   savedAt: number;
 };
 
+// 시장·거래소 입력 → 백테스트 요청 값. KR 은 거래소 선택값, US 는 고정 "us".
+function resolveBacktestVenue(market: "kr" | "us", venue: string): string {
+  return market === "kr" ? venue : "us";
+}
+
+// 시장·거래소·미장 세션 → 백테스트 세션 코드(KR: J/NX/UN, US: 미장 세션).
+function resolveBacktestSession<U extends UsOrderWindow | undefined>(
+  market: "kr" | "us",
+  venue: string,
+  usSession: U,
+): U | "J" | "NX" | "UN" {
+  if (market === "us") return usSession;
+  return venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J";
+}
+
 function readActiveBacktestJob(): ActiveBacktestJobSnapshot | null {
   if (typeof window === "undefined") return null;
   try {
@@ -575,7 +590,7 @@ export default function BacktestPage() {
   const [venue, setVenue] = useState("krx");
   const intervalSupport = backtestIntervalSupport(
     market,
-    market === "us" ? usSession ?? "" : venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J",
+    resolveBacktestSession(market, venue, usSession) ?? "",
   );
   useEffect(() => {
     if (!intervalSupport.options.some(option => option.value === interval)) {
@@ -634,8 +649,8 @@ export default function BacktestPage() {
   const checkRequest: BacktestRequest = {
     ...(importedYaml ? { yaml_content: importedYaml } : { strategy_id: selectedId ?? undefined, ...(savedYaml ? { yaml_content: savedYaml } : {}) }),
     symbols: selectedStocks, start_date: startDate, end_date: endDate, interval, market,
-    venue: market === "kr" ? venue : "us",
-    session: market === "us" ? usSession : venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J",
+    venue: resolveBacktestVenue(market, venue),
+    session: resolveBacktestSession(market, venue, usSession),
     initial_capital: initialCapital, param_overrides: paramOverrides,
   };
   const checkKey = JSON.stringify(checkRequest);
@@ -734,8 +749,8 @@ export default function BacktestPage() {
       try {
         const totals = await Promise.all(periods.map(async (physical) => {
           const rows = await Promise.all(selectedStocks.map(symbol => {
-            const query = new URLSearchParams({ market, venue: market === "us" ? "us" : venue, symbol,
-              session: market === "us" ? "regular" : venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J",
+            const query = new URLSearchParams({ market, venue: resolveBacktestVenue(market, venue), symbol,
+              session: resolveBacktestSession(market, venue, "regular"),
               period: physical, date_from: startDate, date_to: endDate });
             return apiGet<{ schema_version: number; unhandled_gap_count: number; approved_excluded_gap_count: number }>(
               `/api/candles/provider-bad-rows/summary?${query}`, { signal: controller.signal });
@@ -997,15 +1012,9 @@ export default function BacktestPage() {
           commission,
           tax,
           slip,
-          market === "kr" ? venue : "us",
+          resolveBacktestVenue(market, venue),
           market,
-          market === "us"
-            ? usSession
-            : venue === "nxt"
-              ? "NX"
-              : venue === "unified"
-                ? "UN"
-                : "J",
+          resolveBacktestSession(market, venue, usSession),
           {
             param_overrides: paramOverrides,
             oos_fraction: oosFractionPct / 100,
@@ -1032,14 +1041,8 @@ export default function BacktestPage() {
           interval,
           market,
           session:
-            market === "us"
-              ? usSession
-              : venue === "nxt"
-                ? "NX"
-                : venue === "unified"
-                  ? "UN"
-                  : "J",
-          venue: market === "kr" ? venue : "us",
+            resolveBacktestSession(market, venue, usSession),
+          venue: resolveBacktestVenue(market, venue),
           initial_capital: initialCapital,
           commission_rate: commission,
           tax_rate: tax,
