@@ -1586,6 +1586,7 @@ pub fn cleanup_update_journals_at_startup(data_root: &str) {
             && progress.denominator.is_none()
             && progress.frozen_work_ref.is_empty()
             && progress.total == 0
+            && progress.done == 0
             && !progress.coordinate_checkpoint
             && progress.scope_blocks.is_empty()
         {

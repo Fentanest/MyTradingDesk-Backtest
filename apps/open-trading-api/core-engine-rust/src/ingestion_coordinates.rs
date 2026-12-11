@@ -1698,7 +1698,7 @@ impl ExpectedCoordinateCache {
         }
         if let Some(blocked) = &block.blocked {
             let age = block.created.elapsed().as_millis() as u64;
-            return Ok(json!({
+            let value = json!({
                 "schema_version":1,"population":"frozen_expected_coordinates","owner":block.owner,
                 "snapshot_campaign_id":block.campaign,"manifest_sha256":Value::Null,
                 "snapshot_id":block.id,"snapshot_semantics":"materialized_coordinate_read_set",
@@ -1711,7 +1711,11 @@ impl ExpectedCoordinateCache {
                 "projection_age_ms":age,"projection_stale":age>15_000,"total":0,
                 "returned_count":0,"next_cursor":Value::Null,
                 "counts":{"certified":0,"incomplete":0,"unavailable":0,"conflict":0},"rows":[]
-            }));
+            });
+            if value.to_string().len() > PAGE_CAP {
+                return Err(Failure("too_large", "detail_too_large"));
+            }
+            return Ok(value);
         }
         let mut visibility = crate::candle_trash::ObservationFilter::new(root);
         let mut visible_rows=Vec::new();
@@ -2808,6 +2812,65 @@ mod tests {
             assert_eq!(error.1, code, "{key}");
             assert_eq!(error.response().0, StatusCode::SERVICE_UNAVAILABLE);
         }
+    }
+
+    #[test]
+    fn bt28_scope_blocked_with_symbol_filter_and_us_calendar_wait_return_200() {
+        let dir = crate::test_temp::TestTempDir::new("bt28-scope-blocked-filter-us");
+        let root = dir.to_path_buf();
+        let root_str = root.to_str().unwrap();
+        let store = crate::series_ledger_store::test_owner(&root);
+        let cache = ExpectedCoordinateCache::default();
+
+        // Default UI filter (?owner=kr_incremental&symbol=005930&limit=20) still returns 200 blocked.
+        bt28_write(&root, &bt28_scope_blocked_checkpoint());
+        let kr_query = Query::parse(Some("owner=kr_incremental&symbol=005930&limit=20")).unwrap();
+        let kr_block = build_block(root_str, store.clone(), &kr_query, "bt28-filter", 0).unwrap();
+        let kr_page = cache.page(&kr_query, kr_block, root_str).unwrap();
+        assert_eq!(kr_page["authority"], "campaign_scope_blocked");
+        assert!(kr_page["manifest_sha256"].is_null());
+        assert_eq!(kr_page["blocker_count"], 1);
+        assert_eq!(kr_page["rows"], json!([]));
+
+        // US boundary_wait_calendar without manifest returns 200 blocked; empty decisions stays 503.
+        let mut us = json!({
+            "campaign_id": "us-equity-2026-12-11-1",
+            "target_date": "2026-12-11",
+            "updated_at": "2026-12-11T11:10:00Z",
+            "execution_settled": false,
+            "coverage_complete": false,
+            "legs_total": 0,
+            "done": 0,
+            "next_leg": 0,
+            "unresolved_count": 0,
+            "denominator": Value::Null,
+            "frozen_work_ref": "",
+            "isolated": {},
+            "inflight": Value::Null,
+            "boundary_plan": {
+                "decisions": {
+                    "D": {"BoundaryWaitCalendar": {"reason": "calendar unavailable"}}
+                }
+            }
+        });
+        n7s9_2g_write(root.join("candle-store/_us_update.json"), us.to_string().as_bytes());
+        let us_query = Query::parse(Some("owner=us_incremental&symbol=AAPL&limit=20")).unwrap();
+        let us_block = build_block(root_str, store, &us_query, "bt28-us", 1).unwrap();
+        let us_page = cache.page(&us_query, us_block, root_str).unwrap();
+        assert_eq!(us_page["authority"], "campaign_scope_blocked");
+        assert!(us_page["manifest_sha256"].is_null());
+        assert_eq!(us_page["stopped_reason"], "boundary_wait_calendar");
+        assert_eq!(us_page["blocker_count"], 1);
+        assert_eq!(
+            us_page["scope_blocks"],
+            json!([{"scope":"boundary:D","reason":"boundary_wait_calendar"}])
+        );
+
+        us["boundary_plan"] = json!({"decisions": {}});
+        n7s9_2g_write(root.join("candle-store/_us_update.json"), us.to_string().as_bytes());
+        let err = load_members(root_str, "us_incremental").err().unwrap();
+        assert_eq!(err.1, "inconsistent_checkpoint");
+        assert_eq!(err.response().0, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

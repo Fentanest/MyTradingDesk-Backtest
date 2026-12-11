@@ -93,6 +93,7 @@ test("BT28 campaign_scope_blocked page decodes and mixed/missing variants are pr
     ["wrong coverage_state", value => { value.coverage_state = "complete"; }],
     ["wrong reason", value => { value.reason = "other"; }],
     ["scope_blocks missing", value => { delete value.scope_blocks; }],
+    ["scope_blocks count mismatch", value => { value.scope_blocks = []; }],
     ["scope item empty", value => { value.scope_blocks = [{ scope: "", reason: "x" }]; }],
     ["next_cursor", value => { value.next_cursor = "c"; }],
     ["unknown authority", value => { value.authority = "other"; }],
