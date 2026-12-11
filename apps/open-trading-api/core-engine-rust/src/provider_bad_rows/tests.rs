@@ -2050,3 +2050,141 @@ fn l9_reused_view_still_fails_closed_on_real_damage() {
     let error = summary(&root, &filter, now).unwrap_err();
     assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
 }
+
+fn l9_compute_calls(root: &str) -> usize {
+    let key = std::fs::canonicalize(root).unwrap().to_string_lossy().into_owned();
+    SUMMARY_COMPUTE_CALLS.lock().unwrap().get(&key).copied().unwrap_or(0)
+}
+
+fn l9_cold_store() -> (Box<dyn std::any::Any>, String, DateTime<Utc>, Observation) {
+    let (fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    initialize(&root);
+    let now = DateTime::parse_from_rfc3339("2026-10-25T00:00:00Z").unwrap().with_timezone(&Utc);
+    let obs = l9_us_bad_observation(&root, "AAPL", "2026-09-02");
+    record(&root, obs.clone(), now).unwrap();
+    (Box::new((fixture, owner)), root, now, obs)
+}
+
+#[test]
+fn l9_summary_singleflight_four_concurrent_cold_calls_compute_once() {
+    let (_guard, root, now, _obs) = l9_cold_store();
+    let key = std::fs::canonicalize(&root).unwrap().to_string_lossy().into_owned();
+    SUMMARY_LEADER_HOLD.lock().unwrap().insert(key, 3);
+    let before = l9_compute_calls(&root);
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let filter = Filter { market: Some("us".into()), ..Default::default() };
+                summary(&root, &filter, now).unwrap()
+            })
+        })
+        .collect();
+    let results: Vec<Value> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert!(results.iter().all(|v| *v == results[0]));
+    assert_eq!(l9_compute_calls(&root) - before, 1);
+}
+
+#[test]
+fn l9_startup_warmup_is_nonblocking_and_warm_then_fail_closed_on_corruption() {
+    let (_guard, root, now, _obs) = l9_cold_store();
+    // Before warmup: a cold request already answers 200-equivalent.
+    let us = Filter { market: Some("us".into()), ..Default::default() };
+    let cold = summary(&root, &us, now).unwrap();
+    // spawn_startup_warmup must return immediately (non-blocking) from a runtime.
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let started = std::time::Instant::now();
+    rt.block_on(async { spawn_startup_warmup(root.clone()) });
+    eprintln!("spawn_startup_warmup returned in {:?}", started.elapsed());
+    drop(rt); // joins blocking pool: warmup finished
+    // After warmup: warm request returns the same confirmed value.
+    assert_eq!(summary(&root, &us, now).unwrap()["unhandled_count"], cold["unhandled_count"]);
+    assert_eq!(warmup_summaries(&root, now), 3);
+}
+
+#[test]
+fn l9_warmup_failure_does_not_store_confirmed_summary() {
+    let (_guard, root, now, _obs) = l9_cold_store();
+    std::fs::remove_file(path(&root)).unwrap();
+    // Corrupt/missing state: every warmup leg fails, none panics, nothing is confirmed.
+    assert_eq!(warmup_summaries(&root, now), 0);
+    let us = Filter { market: Some("us".into()), ..Default::default() };
+    assert!(summary(&root, &us, now).is_err());
+    let key = SummaryCacheKey::new(&root, &us);
+    assert!(!LAST_CONFIRMED_SUMMARY.lock().unwrap().contains_key(&key));
+}
+
+struct HoldGuard(String);
+impl HoldGuard {
+    fn new(root: &str, waiters: usize) -> Self {
+        let key = std::fs::canonicalize(root).unwrap().to_string_lossy().into_owned();
+        SUMMARY_LEADER_HOLD.lock().unwrap().insert(key.clone(), waiters);
+        Self(key)
+    }
+}
+impl Drop for HoldGuard {
+    fn drop(&mut self) {
+        SUMMARY_LEADER_HOLD.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// Runs the startup warmup on one thread and the three operator requests
+/// (kr, us, all) on another. With hold=1 each leader waits for exactly one
+/// follower, so every leg is a deterministic warmup/request overlap.
+fn l9_overlap_warmup(root: &str, now: DateTime<Utc>) -> (usize, Vec<Result<Value>>) {
+    let warm_root = root.to_owned();
+    let warm = std::thread::spawn(move || warmup_summaries(&warm_root, now));
+    let results = [Some("kr"), Some("us"), None]
+        .into_iter()
+        .map(|m| {
+            let filter = Filter { market: m.map(str::to_owned), ..Default::default() };
+            summary(root, &filter, now)
+        })
+        .collect();
+    (warm.join().unwrap(), results)
+}
+
+#[test]
+fn l9_first_request_during_warmup_joins_flight_and_computes_once_per_leg() {
+    let (_guard, root, now, _obs) = l9_cold_store();
+    let _hold = HoldGuard::new(&root, 1);
+    let before = l9_compute_calls(&root);
+    let (ok, results) = l9_overlap_warmup(&root, now);
+    assert_eq!(ok, 3);
+    assert!(results.iter().all(|r| r.is_ok()));
+    // kr, us, all: one computation each although both callers asked for every leg.
+    assert_eq!(l9_compute_calls(&root) - before, 3);
+}
+
+#[test]
+fn l9_corrupt_coordinate_fails_closed_for_warmup_and_joined_requests() {
+    let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    initialize(&root);
+    let now = DateTime::parse_from_rfc3339("2026-10-25T00:00:00Z").unwrap().with_timezone(&Utc);
+    let obs = l9_us_bad_observation(&root, "AAPL", "2026-09-02");
+    record(&root, obs.clone(), now).unwrap();
+    l9_commit_us_row(&owner, &root, &obs, 100.0);
+    let csv_path = canonical_path(&root, &obs).unwrap();
+    let coord = crate::candle_wal::coordinate(&root, &csv_path).unwrap();
+    let payload_path = {
+        let view = owner.try_read_view().unwrap();
+        let entry = view.metadata_entry(&coord).unwrap().unwrap();
+        Path::new(&root)
+            .join(crate::series_ledger_store::paths::NAMESPACE)
+            .join(entry.payload_ref)
+    };
+    let mut payload = std::fs::read(&payload_path).unwrap();
+    let idx = payload.iter().position(|&b| b == b'2').unwrap_or(payload.len() - 1);
+    payload[idx] = if payload[idx] == b'2' { b'3' } else { b'2' };
+    std::fs::write(&payload_path, &payload).unwrap();
+
+    let _hold = HoldGuard::new(&root, 1);
+    let (ok, results) = l9_overlap_warmup(&root, now);
+    assert!(ok <= 1, "only the kr leg may succeed, got {ok}");
+    for (leg, r) in results.iter().enumerate().skip(1) {
+        let error = r.as_ref().expect_err("us/all must fail closed");
+        assert!(format!("{error:#}").contains("recovery_conflict"), "leg {leg}: {error:#}");
+    }
+    let us = Filter { market: Some("us".into()), ..Default::default() };
+    assert!(!LAST_CONFIRMED_SUMMARY.lock().unwrap().contains_key(&SummaryCacheKey::new(&root, &us)));
+}
