@@ -763,6 +763,21 @@ impl PreparedProjection {
 
 // Four attempts total, 5/10/20 ms backoff. Only transient busy errors may
 // be retried. The WAL callback itself is never retried.
+/// More concurrent writers than `hot_projection_concurrency` is expected load
+/// (US + KR writers share one handle): queue for a slot with a bounded wait.
+/// `begin_hot_projection` itself still fails immediately at the cap.
+fn wait_hot_projection_slot(permit: &NewWritePermit) -> Result<super::owner::HotProjectionSlot> {
+    for delay_ms in [5u64, 10, 20, 40, 80, 160, 320] {
+        match permit.begin_hot_projection() {
+            Err(error) if error.kind == ErrorKind::GenerationBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    permit.begin_hot_projection()
+}
+
 fn retry_projection<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
     for retry in 0..4 {
         match attempt() {
@@ -782,7 +797,14 @@ thread_local! {
 }
 
 fn lock_metadata_publication(handle: &StoreHandle) -> Result<std::sync::MutexGuard<'_, ()>> {
-    retry_projection(|| {
+    // Bounded wait (~650ms total) to absorb concurrent new-coordinate fsync
+    // publications across markets without switching try_lock() to blocking lock().
+    const BACKOFF_MS: [u64; 7] = [10, 20, 40, 80, 120, 180, 200];
+    for delay_ms in BACKOFF_MS
+        .into_iter()
+        .map(Some)
+        .chain(std::iter::once(None))
+    {
         let result = handle.metadata_publication.try_lock();
         #[cfg(test)]
         TEST_METADATA_ATTEMPT.with(|hook| {
@@ -790,13 +812,21 @@ fn lock_metadata_publication(handle: &StoreHandle) -> Result<std::sync::MutexGua
                 hook(result.is_ok());
             }
         });
-        result.map_err(|_| {
-            StoreError::new(
-                ErrorKind::GenerationBusy,
-                "metadata publication already in progress",
-            )
-        })
-    })
+        match result {
+            Ok(guard) => return Ok(guard),
+            Err(_) => {
+                if let Some(delay_ms) = delay_ms {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                } else {
+                    return Err(StoreError::new(
+                        ErrorKind::GenerationBusy,
+                        "metadata publication already in progress",
+                    ));
+                }
+            }
+        }
+    }
+    unreachable!()
 }
 
 /// Apply one already-authorized canonical CSV image to the active v2 ledger.
@@ -929,9 +959,9 @@ fn with_projection_input(
     calendar: Option<&crate::data_integrity_ledger::MarketCalendarLedger>,
     before_publish: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<HotCommit> {
-    let _hot_projection = permit.begin_hot_projection()?;
+    let _hot_projection = wait_hot_projection_slot(permit)?;
     let started = Instant::now();
-    let identity = permit.check_coordinate(Path::new(data_root), coordinate)?;
+    let identity = retry_projection(|| permit.check_coordinate(Path::new(data_root), coordinate))?;
     let handle = permit.handle().clone();
     let lock = handle.coordinate_lock(coordinate)?;
     let _coordinate = lock.try_lock().map_err(|_| {

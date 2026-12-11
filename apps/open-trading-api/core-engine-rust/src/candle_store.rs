@@ -1182,7 +1182,7 @@ async fn merge_write_from_source(
         let permit = crate::series_ledger_store::runtime_write(data_root)?;
         Ok(permit)
     })();
-    let permit = match first {
+    let mut permit = match first {
         Err(error) if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy => {
             runtime_write_after_contention(data_root).await?
         }
@@ -1200,35 +1200,55 @@ async fn merge_write_from_source(
         source,
         new,
     )?;
-    let lock = crate::backfill_util::file_lock(&csv_path(data_root, venue, period, code));
-    let _guard = lock.lock().await;
     let path = csv_path(data_root, venue, period, code);
-    let coordinate = crate::candle_wal::coordinate(data_root, &path)?;
-    let normalized: Vec<_> = new
-        .iter()
-        .copied()
-        .map(|mut c| {
-            if minute_ncnt(period).is_none() {
-                c.ts = normalize_daily_ts(c.ts);
+    let lock = crate::backfill_util::file_lock(&path);
+    let mode = if source == "kis:primary" {
+        crate::candle_wal::MergeMode::KisAfterLegacy
+    } else if missing_only {
+        crate::candle_wal::MergeMode::MissingOnly
+    } else {
+        crate::candle_wal::MergeMode::Upsert
+    };
+    let mut attributed_rows: Option<Vec<crate::candle_csv::Row>> = None;
+    let mut retry_idx = 0usize;
+    loop {
+        let guard = lock.lock().await;
+        let rows = match &attributed_rows {
+            Some(rows) => rows.clone(),
+            None => {
+                let coordinate = crate::candle_wal::coordinate(data_root, &path)?;
+                let normalized: Vec<_> = new
+                    .iter()
+                    .copied()
+                    .map(|mut c| {
+                        if minute_ncnt(period).is_none() {
+                            c.ts = normalize_daily_ts(c.ts);
+                        }
+                        c
+                    })
+                    .collect();
+                let rows =
+                    crate::candle_provenance::attribute(data_root, &coordinate, &normalized, period)?;
+                attributed_rows = Some(rows.clone());
+                rows
             }
-            c
-        })
-        .collect();
-    let rows = crate::candle_provenance::attribute(data_root, &coordinate, &normalized, period)?;
-    crate::candle_wal::merge_runtime(
-        &permit,
-        data_root,
-        &path,
-        rows,
-        period,
-        if source == "kis:primary" {
-            crate::candle_wal::MergeMode::KisAfterLegacy
-        } else if missing_only {
-            crate::candle_wal::MergeMode::MissingOnly
-        } else {
-            crate::candle_wal::MergeMode::Upsert
-        },
-    )
+        };
+        match crate::candle_wal::merge_runtime(&permit, data_root, &path, rows, period, mode) {
+            Ok(count) => return Ok(count),
+            Err(error)
+                if crate::candle_wal::is_pre_commit_generation_busy(&error)
+                    && retry_idx < crate::candle_wal::PRE_COMMIT_BUSY_BACKOFF_MS.len() =>
+            {
+                let delay_ms = crate::candle_wal::PRE_COMMIT_BUSY_BACKOFF_MS[retry_idx];
+                retry_idx += 1;
+                drop(guard);
+                drop(permit);
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                permit = runtime_write_after_contention(data_root).await?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1369,7 +1389,19 @@ async fn backfill_symbol_period(
         }
         result
     } else {
-        kis_pages::collect(state, &task, &target, now, &mut progress, false).await?
+        // D/W/M/Y backfills start fresh each run. Their page checkpoints must
+        // never reach the campaign-wide `_update.json` via save_update_progress.
+        let hash = hex::encode(Sha256::digest(task.key.as_bytes()));
+        let checkpoint = store_dir(&state.data_root).join("kis-backfill").join(format!("{hash}.json"));
+        let result = KIS_PAGE_CHECKPOINT.scope(
+            checkpoint.clone(), kis_pages::collect(state, &task, &target, now, &mut progress, false),
+        ).await;
+        match std::fs::remove_file(&checkpoint) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(%error, "KIS backfill checkpoint cleanup failed"),
+        }
+        result?
     };
     match outcome {
         UpdateProviderSuccess::Complete { rows, .. } => Ok(rows),
@@ -4010,6 +4042,14 @@ fn prioritize_daily_family(tasks: &mut [UpdateTask]) {
     tasks.sort_by_key(|task| (minute_ncnt(&task.period).is_some(), task.key.clone()));
 }
 
+/// Order the frozen list, then hash that order. The denominator hash must cover
+/// the same bytes `freeze_work` stores, or the checkpoint's `frozen_work_ref`
+/// never equals `denominator.coordinates_hash` (`manifest_hash_mismatch`).
+fn ordered_coordinates_hash(tasks: &mut [UpdateTask]) -> Result<String> {
+    prioritize_daily_family(tasks);
+    Ok(crate::calendar_contract::hash(&serde_json::to_vec(&*tasks)?))
+}
+
 // A retired coordinate belongs to its original venue and trading date. Save it
 // before replacing the active campaign, whose keyed journals may be cleaned up.
 fn preserve_retired_kr_minutes(root: &str, previous: &UpdateProgress) -> Result<()> {
@@ -5038,9 +5078,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
                         universe_hash: progress.universe_proof_id.clone(),
                         roster_hashes: progress.roster_proof_ids.clone(),
                         listing_validity_hash,
-                        coordinates_hash: crate::calendar_contract::hash(&serde_json::to_vec(
-                            &plan.tasks,
-                        )?),
+                        coordinates_hash: ordered_coordinates_hash(&mut plan.tasks)?,
                         coordinates_count: plan.tasks.len(),
                     });
                 }
@@ -5059,7 +5097,6 @@ async fn run_update_admitted<E: UpdateExecutor>(
                 }
             }
         }
-        prioritize_daily_family(&mut plan.tasks);
         progress.frozen_tasks = plan.tasks;
         if progress.frozen_tasks.is_empty() {
             if progress
@@ -7981,6 +8018,53 @@ mod update_checkpoint_tests {
         let _ = server.await;
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[tokio::test]
+    async fn bt28_non_minute_backfill_never_touches_the_campaign_update_json() {
+        use serde_json::json;
+        let root_dir = temp_data_root("bt28-backfill-update-json");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        write_master(&root, &["005930"]);
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
+        let seen = Arc::new(Mutex::new(0usize));
+        let captured = seen.clone();
+        let app = axum::Router::new().route(
+            "/internal/candle-ingestion/domestic-equity/005930",
+            axum::routing::get(move || {
+                let captured = captured.clone();
+                async move {
+                    *captured.lock().unwrap() += 1;
+                    (axum::http::StatusCode::BAD_GATEWAY,
+                     axum::Json(json!({"error": "fixture failure"})))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = fixture_engine_with_gateway(&root, None, &url);
+        let update_json = update_progress_path(&root);
+        std::fs::create_dir_all(update_json.parent().unwrap()).unwrap();
+        let original = serde_json::to_vec(&json!({
+            "campaign_id": "kr-campaign-1",
+            "frozen_work_ref": "frozen-ref",
+            "denominator": null,
+            "coordinates": {"campaign:equity:kr:krx:000001:D:2026-12-10": {}},
+        })).unwrap();
+        std::fs::write(&update_json, &original).unwrap();
+
+        for period in ["M", "D"] {
+            let _ = backfill_symbol_period(&state, "krx", "005930", period).await;
+            assert_eq!(std::fs::read(&update_json).unwrap(), original, "{period} backfill rewrote _update.json");
+        }
+        assert!(*seen.lock().unwrap() >= 1, "the backfill must actually have reached the provider");
+        let leftovers = store_dir(&root).join("kis-backfill");
+        assert!(!leftovers.exists() || std::fs::read_dir(leftovers).unwrap().count() == 0);
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -9305,5 +9389,33 @@ mod c3_f2_tests {
         progress.completed.insert("krx:005930:D".into()); // The partial run finished D.
         apply_reseed_scope(&mut progress,&reseed,&parse_venues("krx,nxt"),&parse_periods_arg(Some("D,W,M,Y,1m,15m")),&applied);
         assert_eq!(progress.completed, HashSet::from(["krx:005930:D".into()]));
+    }
+}
+
+#[cfg(test)]
+mod l9_manifest_hash_tests {
+    use super::*;
+
+    fn task(period: &str, code: &str) -> UpdateTask {
+        UpdateTask {
+            venue: "krx".into(),
+            code: code.into(),
+            period: period.into(),
+            key: format!("krx:{code}:{period}"),
+            catch_up: None,
+        }
+    }
+
+    #[test]
+    fn denominator_hash_matches_frozen_manifest_after_daily_first_ordering() {
+        let root = crate::test_temp::TestTempDir::new("l9-manifest-hash");
+        let root = root.to_string_lossy().into_owned();
+        // Key order puts 1m before D for 005930, so prioritising really reorders.
+        let mut tasks = vec![task("1m", "005930"), task("D", "005930"), task("D", "000660")];
+        let before: Vec<String> = tasks.iter().map(|t| t.key.clone()).collect();
+        let denominator_hash = ordered_coordinates_hash(&mut tasks).unwrap();
+        assert_ne!(before, tasks.iter().map(|t| t.key.clone()).collect::<Vec<_>>());
+        let frozen_work_ref = crate::candle_due::freeze_work(&root, &tasks).unwrap();
+        assert_eq!(denominator_hash, frozen_work_ref);
     }
 }

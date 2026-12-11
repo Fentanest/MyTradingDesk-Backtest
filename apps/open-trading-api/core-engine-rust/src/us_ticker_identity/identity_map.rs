@@ -613,7 +613,7 @@ impl IdentityMapStore {
         })
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn merge_alias(&self, key: &UsSecurityKey, alias: ProvenAlias) -> Result<u64> {
         self.commit(|map| {
             map.record_mut(key)?.aliases.push(alias);

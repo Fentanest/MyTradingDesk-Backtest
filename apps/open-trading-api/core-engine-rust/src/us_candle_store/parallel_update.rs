@@ -108,7 +108,25 @@ impl Record {
         if !self.stopped.is_empty() {
             st.stopped_because = self.stopped;
         }
+        sync_isolated_summary(st);
     }
+}
+/// `unresolved_count` and `failed_cold` are derived from `isolated`; every
+/// writer that changes `isolated` must refresh them before persisting.
+pub(super) fn sync_isolated_summary(st: &mut UsUpdateState) {
+    st.unresolved_count = st
+        .isolated
+        .values()
+        .filter(|i| !i.state.coverage_state.is_complete())
+        .count();
+    st.failed_cold = st
+        .isolated
+        .values()
+        .filter(|i| i.leg.tier.is_cold() && !i.state.coverage_state.is_complete())
+        .map(|i| i.leg.symbol.symbol.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
 }
 pub(super) fn project(st: &mut UsUpdateState, legs: &[UpdateLeg]) {
     while let Some(leg) = legs.get(st.next_leg) {
@@ -309,10 +327,18 @@ pub(super) fn save(root: &str, local: &UsUpdateState, budget: &RunBudget) -> Opt
         .ok()
     })
 }
-fn snapshot(root: &str, st: &UsUpdateState) -> Result<()> {
+pub(super) fn snapshot(root: &str, st: &UsUpdateState) -> Result<()> {
     crate::candle_trash::checkpoint_scope(|| {
     let mut clean = st.clone();
     scrub_retired_update(root, &mut clean)?;
+    sync_isolated_summary(&mut clean);
+    // Intermediate snapshots must project the contiguous settled prefix too,
+    // otherwise a long campaign reads next_leg/legs_attempted == 0.
+    if !clean.frozen_legs.is_empty() {
+        let legs = std::mem::take(&mut clean.frozen_legs);
+        project(&mut clean, &legs);
+        clean.frozen_legs = legs;
+    }
     let st = &clean;
     let body = serde_json::to_string(st)?;
     crate::backfill_util::write_atomic(&native_update_path(root, st.period_only), &body)?;

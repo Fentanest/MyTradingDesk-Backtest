@@ -277,3 +277,22 @@ fn exchange_mismatch_resolves_like_reads_and_is_recorded() {
         .iter()
         .any(|item| item["symbol"] == "TWO"));
 }
+
+/// Contract (BT #60 N5): a by-id layout whose `identity-map.json` is absent is
+/// unreadable, so even a zero-row filter fails closed instead of "nothing to
+/// exclude". Callers must never treat an empty batch as proof the map exists.
+#[test]
+fn by_id_layout_without_identity_map_fails_closed_even_for_empty_rows() {
+    let dir = tmp_root("map-absent");
+    let root = dir.as_str().to_owned();
+    coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+    coords::register_or_observe_symbol(&root, "FOO", "NAS", None, None, None, Utc::now()).unwrap();
+    let coordinate = writer_coordinate(&root, "D", "FOO", None, Some("NAS"), &bars())
+        .unwrap()
+        .coordinate;
+    assert!(crate::us_ticker_identity::filter(&root, &coordinate, &[]).is_ok());
+
+    std::fs::remove_file(identity_dir(&root).join("identity-map.json")).unwrap();
+    assert!(crate::us_ticker_identity::CoordinateGate::prepare(&root, &coordinate).is_err());
+    assert!(crate::us_ticker_identity::filter(&root, &coordinate, &[]).is_err());
+}

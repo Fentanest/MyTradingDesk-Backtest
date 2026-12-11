@@ -394,7 +394,7 @@ pub(crate) mod tests;
 
 /// WAL receives the complete canonical image. Retire former-security dates
 /// from the projection too; keep unrelated expected/missing dates intact.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn retain_projected_date(
     root: &str,
     coordinate: &str,
