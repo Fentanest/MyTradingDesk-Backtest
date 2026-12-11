@@ -121,6 +121,7 @@ fn mark_scheduled_done(data_root: &str, venue: &str, date: NaiveDate) {
 }
 
 pub(crate) mod collection_gate;
+pub(crate) mod common_engine;
 mod halt;
 pub(crate) mod kis_pages;
 pub(crate) mod period_reset;
@@ -1182,7 +1183,7 @@ async fn merge_write_from_source(
         let permit = crate::series_ledger_store::runtime_write(data_root)?;
         Ok(permit)
     })();
-    let mut permit = match first {
+    let permit = match first {
         Err(error) if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy => {
             runtime_write_after_contention(data_root).await?
         }
@@ -1201,7 +1202,6 @@ async fn merge_write_from_source(
         new,
     )?;
     let path = csv_path(data_root, venue, period, code);
-    let lock = crate::backfill_util::file_lock(&path);
     let mode = if source == "kis:primary" {
         crate::candle_wal::MergeMode::KisAfterLegacy
     } else if missing_only {
@@ -1209,46 +1209,19 @@ async fn merge_write_from_source(
     } else {
         crate::candle_wal::MergeMode::Upsert
     };
-    let mut attributed_rows: Option<Vec<crate::candle_csv::Row>> = None;
-    let mut retry_idx = 0usize;
-    loop {
-        let guard = lock.lock().await;
-        let rows = match &attributed_rows {
-            Some(rows) => rows.clone(),
-            None => {
-                let coordinate = crate::candle_wal::coordinate(data_root, &path)?;
-                let normalized: Vec<_> = new
-                    .iter()
-                    .copied()
-                    .map(|mut c| {
-                        if minute_ncnt(period).is_none() {
-                            c.ts = normalize_daily_ts(c.ts);
-                        }
-                        c
-                    })
-                    .collect();
-                let rows =
-                    crate::candle_provenance::attribute(data_root, &coordinate, &normalized, period)?;
-                attributed_rows = Some(rows.clone());
-                rows
-            }
-        };
-        match crate::candle_wal::merge_runtime(&permit, data_root, &path, rows, period, mode) {
-            Ok(count) => return Ok(count),
-            Err(error)
-                if crate::candle_wal::is_pre_commit_generation_busy(&error)
-                    && retry_idx < crate::candle_wal::PRE_COMMIT_BUSY_BACKOFF_MS.len() =>
-            {
-                let delay_ms = crate::candle_wal::PRE_COMMIT_BUSY_BACKOFF_MS[retry_idx];
-                retry_idx += 1;
-                drop(guard);
-                drop(permit);
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                permit = runtime_write_after_contention(data_root).await?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    common_engine::merge_runtime_with_precommit_retry(
+        data_root,
+        &path,
+        permit,
+        new,
+        period,
+        || (),
+        || Ok(()),
+        |permit, rows| {
+            crate::candle_wal::merge_runtime(permit, data_root, &path, rows, period, mode)
+        },
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3007,8 +2980,8 @@ pub(crate) fn classify_attempt_error(
             proof_ids: vec![],
         };
     }
-    if let Some(store_error) = error.downcast_ref::<crate::series_ledger_store::StoreError>() {
-        if store_error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy {
+    if let Some(_store_error) = error.downcast_ref::<crate::series_ledger_store::StoreError>() {
+        if common_engine::is_generation_busy_error(&error) {
             return UpdateAttemptError {
                 kind: UpdateErrorKind::GenerationBusy,
                 error_class: "generation_busy".into(),
@@ -4467,7 +4440,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
                 state.manual_retry_kis_remaining = Some(kis - 1);
             }
             executor.set_physical_cap(None);
-            state.commit_intent = Some(crate::candle_wal::tx_id());
+            common_engine::issue_commit_intent(&mut state.commit_intent);
             state.execution_state = UpdateExecutionState::KisInflight;
             state.kis_attempts = attempts;
         }

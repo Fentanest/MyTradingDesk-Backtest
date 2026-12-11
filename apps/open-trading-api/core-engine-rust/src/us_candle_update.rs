@@ -685,7 +685,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
     ) {
         if let Some(intent) = &item.state.commit_intent {
             let path = csv_path(root, &leg.period, &leg.symbol.symbol);
-            if crate::candle_wal::collection_committed(root, &path, intent)? {
+            if crate::candle_store::common_engine::is_collection_intent_committed(root, &path, intent)? {
                 let proofs = if let Some(plan) = &leg.completion {
                     period_completion::complete(root, &leg.symbol.symbol, &leg.period, plan)?
                 } else {
@@ -941,7 +941,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             item.state.manual_retry_ls_budget = 0;
         }
         item.state.execution_state = Execution::LsInflight;
-        item.state.commit_intent = Some(crate::candle_wal::tx_id());
+        crate::candle_store::common_engine::issue_commit_intent(&mut item.state.commit_intent);
         st.inflight = Some(item.clone());
         persist(root, st, budget)?; // inability to preserve intent means no provider call
         update_metrics::execution(false);
@@ -1070,11 +1070,8 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                 return Ok(Disposition::Settled(complete));
             }
             Err(error) => {
-                let generation_busy = error
-                    .downcast_ref::<crate::series_ledger_store::StoreError>()
-                    .is_some_and(|cause| {
-                        cause.kind == crate::series_ledger_store::ErrorKind::GenerationBusy
-                    });
+                let generation_busy =
+                    crate::candle_store::common_engine::is_generation_busy_error(&error);
                 if generation_busy {
                     return isolate_generation_busy(root, st, leg, budget, item, error);
                 }
