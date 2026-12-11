@@ -1947,3 +1947,36 @@ fn bt28_snapshot_prunes_only_old_unvisited_minute_carry() {
     assert_eq!(got, kept);
     assert_eq!(saved["unresolved_count"], kept.len());
 }
+
+#[test]
+fn bt28_load_prunes_legacy_unvisited_minute_carry_in_memory() {
+    let f = Store::new();
+    let mut st = campaign(&f.root, &[super::tests::leg(0)]);
+    st.target_date = "2026-09-04".into();
+    let mut minute = super::tests::leg(0);
+    minute.period = "1m".into();
+    minute.bucket_id = "2026-09-03".into();
+    let mut kept = Vec::new();
+    for i in 0..6 {
+        let mut leg = minute.clone();
+        leg.symbol.symbol = format!("M{i:02}");
+        let mut item = fresh(&st, &leg);
+        if i == 0 {
+            item.state.ls_attempts = 1;
+            kept.push(key(&leg));
+        }
+        st.isolated.insert(key(&leg), item);
+    }
+    let daily = super::tests::leg(100);
+    kept.push(key(&daily));
+    st.isolated.insert(key(&daily), fresh(&st, &daily));
+    let path = native_update_path(&f.root, false);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&st).unwrap()).unwrap();
+    let loaded = parallel_update::load(&f.root, false).unwrap();
+    let mut got: Vec<_> = loaded.isolated.keys().cloned().collect();
+    kept.sort();
+    got.sort();
+    assert_eq!(got, kept);
+    assert_eq!(loaded.unresolved_count, kept.len());
+}

@@ -140,10 +140,11 @@ pub(super) fn sync_isolated_summary(st: &mut UsUpdateState) {
 /// visited (no attempt, error, retry, resume or policy state). They are
 /// re-planned from the minute cursor, so keeping them only bloats the
 /// checkpoint. Anything with real execution history is preserved.
-pub(super) fn prune_unvisited_superseded_minute_carry(st: &mut UsUpdateState) {
+pub(super) fn prune_unvisited_superseded_minute_carry(st: &mut UsUpdateState) -> bool {
     if st.target_date.is_empty() {
-        return;
+        return false;
     }
+    let before = st.isolated.len();
     let target = st.target_date.clone();
     st.isolated.retain(|_, item| {
         let unvisited = crate::candle_store::minute_ncnt(&item.leg.period).is_some()
@@ -159,6 +160,7 @@ pub(super) fn prune_unvisited_superseded_minute_carry(st: &mut UsUpdateState) {
             && item.policy_retired_execution.is_none();
         !unvisited
     });
+    st.isolated.len() != before
 }
 pub(super) fn project(st: &mut UsUpdateState, legs: &[UpdateLeg]) {
     while let Some(leg) = legs.get(st.next_leg) {
@@ -217,6 +219,14 @@ pub(super) fn load(root: &str, periods: bool) -> Result<UsUpdateState> {
     load_measured(root, periods, &mut LoadIo::default())
 }
 pub(super) fn load_measured(root: &str, periods: bool, io: &mut LoadIo) -> Result<UsUpdateState> {
+    let mut st = load_unpruned(root, periods, io)?;
+    // A legacy bloated checkpoint must not enter memory with its old carry.
+    if prune_unvisited_superseded_minute_carry(&mut st) {
+        sync_isolated_summary(&mut st);
+    }
+    Ok(st)
+}
+fn load_unpruned(root: &str, periods: bool, io: &mut LoadIo) -> Result<UsUpdateState> {
     let path = native_update_path(root, periods);
     io.file_reads += 1;
     let mut st: UsUpdateState = match std::fs::read(&path) {
