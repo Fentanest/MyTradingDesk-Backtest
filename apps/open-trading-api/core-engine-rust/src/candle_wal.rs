@@ -228,6 +228,177 @@ pub(crate) fn bounded_error_chain(error: &anyhow::Error) -> String {
     format!("{}...", &chain[..end])
 }
 
+/// Bounded async backoff for pre-commit `GenerationBusy` retries in runtime
+/// candle merge writers (`us_candle_store`, `candle_store`, `candle_ingestion`).
+pub(crate) const PRE_COMMIT_BUSY_BACKOFF_MS: [u64; 4] = [50, 150, 300, 600];
+const READ_VIEW_BUSY_BACKOFF_MS: [u64; 3] = [10, 20, 40];
+
+/// Attached strictly before the WAL callback begins (`!wal_started && !committed`)
+/// when a `StoreError::GenerationBusy` prevents admission or projection setup.
+/// Any failure after WAL staging/rename/commit starts — including `committed=true`
+/// projection failures — never carries this marker and is never retried.
+#[derive(Debug)]
+struct PreCommitGenerationBusy(String);
+
+impl std::fmt::Display for PreCommitGenerationBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub(crate) fn is_pre_commit_generation_busy(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<PreCommitGenerationBusy>().is_some() && is_generation_busy(error)
+}
+
+fn is_generation_busy(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<StoreError>()
+        .is_some_and(|e| e.kind == ErrorKind::GenerationBusy)
+}
+
+fn tag_pre_commit_busy<T>(result: Result<T>) -> Result<T> {
+    result.map_err(|error| {
+        if is_generation_busy(&error) && error.downcast_ref::<PreCommitGenerationBusy>().is_none() {
+            let msg = error.to_string();
+            error.context(PreCommitGenerationBusy(msg))
+        } else {
+            error
+        }
+    })
+}
+
+/// Typed marker for active in-process projection pending states so readers can
+/// distinguish transient concurrent writes from durable `recovery_conflict` damage.
+#[derive(Debug)]
+pub(crate) struct TransientRecoveryPending(pub String);
+
+impl std::fmt::Display for TransientRecoveryPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TransientRecoveryPending {}
+
+fn is_active_projection_pending(owner: &StoreHandle, c: &str) -> bool {
+    owner.is_commit_active(c) || owner.coordinate_projection_busy(c)
+}
+
+fn retry_store_busy<T>(
+    retry_busy: bool,
+    mut f: impl FnMut() -> crate::series_ledger_store::Result<T>,
+) -> crate::series_ledger_store::Result<T> {
+    if !retry_busy {
+        return f();
+    }
+    for delay_ms in READ_VIEW_BUSY_BACKOFF_MS {
+        match f() {
+            Err(error) if error.kind == ErrorKind::GenerationBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    f()
+}
+
+const VERIFIED_RECEIPT_CACHE_CAPACITY: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VerifiedReceiptKey {
+    canonical_root: String,
+    coordinate: String,
+    ledger_epoch: String,
+    payload_ref: String,
+    eligibility_digest: String,
+    raw_payload_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedReceipt {
+    receipt: Option<crate::series_ledger_store::format::ProjectionReceiptV2>,
+    receipt_binding: crate::series_ledger_store::reader::ReceiptBinding,
+}
+
+static VERIFIED_COORDINATE_RECEIPTS: LazyLock<Mutex<HashMap<VerifiedReceiptKey, VerifiedReceipt>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static VERIFIED_RECEIPT_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static VERIFIED_RECEIPT_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Validate a coordinate's ledger receipt against the exact on-disk payload
+/// bytes. On a warm hit for the same `(root, coordinate, epoch, payload_ref,
+/// eligibility, raw_payload_sha256)`, the payload bytes have already passed
+/// `decode_coordinate` + `validate_coordinate`, so we avoid reparsing the
+/// multi-megabyte coordinate JSON and avoid acquiring `h.parse`.
+fn verified_coordinate_receipt(
+    view: &ReadView,
+    c: &str,
+    retry_busy: bool,
+) -> Result<Option<VerifiedReceipt>> {
+    let Some(entry) = retry_store_busy(retry_busy, || view.metadata_entry(c))? else {
+        return Ok(None);
+    };
+    let active = view.active().context("physical ledger active missing")?;
+    let raw_payload_sha256 = view.payload_sha256(&entry.payload_ref)?;
+    let eligibility_digest = crate::series_ledger_store::format::sha(
+        &crate::series_ledger_store::format::encode(&entry.eligibility)?,
+    );
+    let key = VerifiedReceiptKey {
+        canonical_root: view.handle().audit_root().to_owned(),
+        coordinate: c.to_owned(),
+        ledger_epoch: active.ledger_epoch.clone(),
+        payload_ref: entry.payload_ref.clone(),
+        eligibility_digest,
+        raw_payload_sha256,
+    };
+    let cached = VERIFIED_COORDINATE_RECEIPTS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("verified_receipt_lock_unavailable"))?
+        .get(&key)
+        .cloned();
+    if let Some(verified) = cached {
+        #[cfg(test)]
+        VERIFIED_RECEIPT_HITS.with(|count| count.set(count.get() + 1));
+        return Ok(Some(verified));
+    }
+    #[cfg(test)]
+    VERIFIED_RECEIPT_MISSES.with(|count| count.set(count.get() + 1));
+    let coordinate = retry_store_busy(retry_busy, || view.coordinate(c))?;
+    let verified = VerifiedReceipt {
+        receipt: coordinate.envelope.projection_receipt,
+        receipt_binding: coordinate.receipt_binding,
+    };
+    let insert_key = VerifiedReceiptKey {
+        raw_payload_sha256: coordinate.payload_sha256,
+        ..key
+    };
+    let mut cache = VERIFIED_COORDINATE_RECEIPTS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("verified_receipt_lock_unavailable"))?;
+    let retired = (cache.len() >= VERIFIED_RECEIPT_CACHE_CAPACITY
+        && !cache.contains_key(&insert_key))
+    .then(|| std::mem::take(&mut *cache));
+    cache.insert(insert_key, verified.clone());
+    drop(cache);
+    drop(retired);
+    Ok(Some(verified))
+}
+
+/// Reusable per-request `ReadView` cache entry for batch canonical verification
+/// (`provider_bad_rows::CanonicalLookup`), sharing one `ReadView::open` and
+/// decoded metadata page cache across all coordinates in a root.
+pub(crate) enum RootReadView {
+    Unregistered,
+    Registered {
+        owner: std::sync::Arc<StoreHandle>,
+        view: Box<ReadView>,
+    },
+}
+
 /// Attached only before the WAL callback starts. `committed=false` alone is
 /// insufficient: rename can succeed before COMMIT append/fsync fails.
 pub(crate) struct CalendarProjectionPreflight {
@@ -273,6 +444,7 @@ thread_local! {
     /// pre-frame meaning for the existing consumers.
     pub(crate) static AFTER_COMMIT_FAULT: std::cell::RefCell<Option<(PathBuf, StoreError)>> =
         const { std::cell::RefCell::new(None) };
+    static MERGE_RUNTIME_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -449,22 +621,68 @@ pub fn readable(path: &Path) -> bool {
     // Legacy exclusive reconciliation has no physical receipt to reopen.
     // Runtime consumers additionally validate the actual WAL/CSV image; when
     // WAL is absent, an existing physical receipt still cannot contradict CSV.
-    if let Some(store) = path.ancestors().find(|p| p.file_name().is_some_and(|n| n == "candle-store")) {
+    check_commit_readable(path).is_ok()
+}
+
+/// Preserves `StoreError::GenerationBusy` instead of swallowing transient
+/// parser contention into `recovery_conflict: coordinate isolated`.
+fn check_commit_readable(path: &Path) -> Result<()> {
+    if let Some(store) = path
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "candle-store"))
+    {
         if let Some(root) = store.parent().and_then(Path::to_str) {
-            return coordinate(root, path).and_then(|c| {
+            let c = coordinate(root, path)?;
+            let check = (|| -> Result<()> {
                 let owner = read_owner(root, &c)?;
                 if !wal_path(root, &c).try_exists()? {
                     if let Some(owner) = owner {
-                        if crate::series_ledger_store::reader::select(&owner)? == StoreSelection::New {
-                            check_transaction_data(root, &c, &owner.try_read_view()?)?;
+                        let view = owner.try_read_view()?;
+                        if view.selection() == StoreSelection::New {
+                            check_transaction_data(root, &c, &view)?;
                         }
                     }
                 }
                 Ok(())
-            }).is_ok();
+            })();
+            if let Err(error) = check {
+                if is_generation_busy(&error) {
+                    return Err(error);
+                }
+                return Err(error.context("recovery_conflict: coordinate isolated"));
+            }
         }
     }
-    true
+    Ok(())
+}
+
+/// Post-recovery readability check for active physical-v2 commits. Reuses the
+/// caller's `NewWritePermit` view instead of repeating `select` + `try_read_view`,
+/// while keeping damage/isolation fail-closed and preserving `GenerationBusy`.
+fn check_commit_readable_new(permit: &NewWritePermit, root: &str, c: &str) -> Result<()> {
+    let check = (|| -> Result<()> {
+        crate::candle_store::period_reset::check_ready(root, c)?;
+        permit.handle().check_startup_write()?;
+        if permit.handle().projection_pending(c) {
+            if is_active_projection_pending(permit.handle(), c) {
+                return Err(anyhow::Error::new(TransientRecoveryPending(format!(
+                    "recovery_pending: {c}"
+                ))));
+            }
+            bail!("recovery_pending: {c}");
+        }
+        if !wal_path(root, c).try_exists()? {
+            check_transaction_data(root, c, permit.view())?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = check {
+        if is_generation_busy(&error) {
+            return Err(error);
+        }
+        return Err(error.context("recovery_conflict: coordinate isolated"));
+    }
+    Ok(())
 }
 
 /// A marker or absent proof is not evidence of damage. Check the actual
@@ -479,15 +697,86 @@ pub(crate) fn check_readable_with_csv_sha(
     path: &Path,
     csv_sha: impl FnOnce(&Path) -> Result<Option<String>>,
 ) -> Result<()> {
-    if let Some(store) = path.ancestors().find(|p| p.file_name().is_some_and(|n| n == "candle-store")) {
+    if let Some(store) = path
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "candle-store"))
+    {
         if let Some(root) = store.parent().and_then(Path::to_str) {
             let c = coordinate(root, path)?;
             if let Some(owner) = read_owner(root, &c)? {
-                check_transaction_data_with_csv_sha(root, &c, &owner.try_read_view()?, csv_sha)?;
+                check_transaction_data_with_csv_sha_inner(
+                    root,
+                    &c,
+                    &owner.try_read_view()?,
+                    csv_sha,
+                    false,
+                )?;
             }
         }
     }
     Ok(())
+}
+
+/// Batch variant of `check_readable_with_csv_sha` that reuses a single
+/// `(Arc<StoreHandle>, ReadView)` per root across coordinates and applies
+/// short bounded retries (`[10, 20, 40]` ms) on `StoreError::GenerationBusy`.
+pub(crate) fn check_readable_with_reusable_view(
+    views: &mut HashMap<String, RootReadView>,
+    path: &Path,
+    csv_sha: Option<&str>,
+) -> Result<()> {
+    let Some(store) = path
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "candle-store"))
+    else {
+        return Ok(());
+    };
+    let Some(root) = store.parent().and_then(Path::to_str) else {
+        return Ok(());
+    };
+    let c = coordinate(root, path)?;
+    crate::candle_store::period_reset::check_ready(root, &c)?;
+    if !views.contains_key(root) {
+        match StoreHandle::for_registered_root(Path::new(root)) {
+            Ok(owner) => {
+                owner.check_startup_write()?;
+                let view = retry_store_busy(true, || owner.try_read_view())?;
+                views.insert(
+                    root.to_owned(),
+                    RootReadView::Registered {
+                        owner,
+                        view: Box::new(view),
+                    },
+                );
+            }
+            Err(e) if e.kind == ErrorKind::OwnerMismatch && e.detail == "root is not registered" => {
+                views.insert(root.to_owned(), RootReadView::Unregistered);
+            }
+            Err(e) if e.is_not_found() && !wal_path(root, &c).try_exists()? => {
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let Some(RootReadView::Registered { owner, view }) = views.get(root) else {
+        return Ok(());
+    };
+    owner.check_startup_write()?;
+    if owner.projection_pending(&c) {
+        if is_active_projection_pending(owner, &c) {
+            return Err(anyhow::Error::new(TransientRecoveryPending(format!(
+                "recovery_pending: {c}"
+            ))));
+        }
+        bail!("recovery_pending: {c}");
+    }
+    check_transaction_data_with_csv_sha_inner(
+        root,
+        &c,
+        view,
+        |_| Ok(csv_sha.map(str::to_owned)),
+        true,
+    )
 }
 
 fn read_owner(root: &str, c: &str) -> Result<Option<std::sync::Arc<StoreHandle>>> {
@@ -499,7 +788,14 @@ fn read_owner(root: &str, c: &str) -> Result<Option<std::sync::Arc<StoreHandle>>
         Err(e) => return Err(e.into()),
     };
     owner.check_startup_write()?;
-    anyhow::ensure!(!owner.projection_pending(c), "recovery_pending: {c}");
+    if owner.projection_pending(c) {
+        if is_active_projection_pending(&owner, c) {
+            return Err(anyhow::Error::new(TransientRecoveryPending(format!(
+                "recovery_pending: {c}"
+            ))));
+        }
+        bail!("recovery_pending: {c}");
+    }
     Ok(Some(owner))
 }
 
@@ -512,51 +808,92 @@ pub(crate) fn check_recovery_state(root: &str, c: &str) -> Result<()> {
 /// Optional WAL/receipt absence permits ordinary received rows. An existing
 /// unfinished or damaged transaction, or contradictory values, does not.
 pub(crate) fn check_transaction_data(root: &str, c: &str, view: &ReadView) -> Result<()> {
-    check_transaction_data_with_csv_sha(root, c, view, file_sha)
+    check_transaction_data_with_csv_sha_inner(root, c, view, file_sha, false)
 }
 
-fn check_transaction_data_with_csv_sha(
+fn check_transaction_data_with_csv_sha_inner(
     root: &str,
     c: &str,
     view: &ReadView,
     csv_sha: impl FnOnce(&Path) -> Result<Option<String>>,
+    retry_busy: bool,
 ) -> Result<()> {
     let wal = wal_path(root, c);
     if !wal.try_exists()? {
         // Missing WAL is allowed. A present receipt still cannot contradict
         // the actual image or its own logical digest.
-        if view.selection() == StoreSelection::New && view.metadata_entry(c)?.is_some() {
-            let coordinate = view.coordinate(c)?;
-            if let Some(receipt) = &coordinate.envelope.projection_receipt {
-                anyhow::ensure!(coordinate.receipt_binding == crate::series_ledger_store::reader::ReceiptBinding::Bound,
-                    "recovery_conflict: ledger digest mismatch for {c}");
-                anyhow::ensure!(csv_sha(&canonical(root, c)?)?.as_deref() == Some(receipt.new_sha.as_str()),
-                    "recovery_conflict: ledger/CSV checksum mismatch for {c}");
+        if view.selection() == StoreSelection::New {
+            if let Some(verified) = verified_coordinate_receipt(view, c, retry_busy)? {
+                if let Some(receipt) = &verified.receipt {
+                    anyhow::ensure!(
+                        verified.receipt_binding
+                            == crate::series_ledger_store::reader::ReceiptBinding::Bound,
+                        "recovery_conflict: ledger digest mismatch for {c}"
+                    );
+                    if csv_sha(&canonical(root, c)?)?.as_deref() != Some(receipt.new_sha.as_str()) {
+                        if is_active_projection_pending(view.handle(), c) {
+                            return Err(anyhow::Error::new(TransientRecoveryPending(format!(
+                                "recovery_pending: active projection in progress for {c}"
+                            ))));
+                        }
+                        bail!("recovery_conflict: ledger/CSV checksum mismatch for {c}");
+                    }
+                }
             }
         }
         return Ok(());
     }
     let state = match startup::transaction(&wal, view)? {
         startup::Decoded::Complete(state) => state,
-        startup::Decoded::Missing => bail!("recovery_pending: incomplete WAL for {c}"),
+        startup::Decoded::Missing => {
+            if is_active_projection_pending(view.handle(), c) {
+                return Err(anyhow::Error::new(TransientRecoveryPending(format!(
+                    "recovery_pending: incomplete WAL for {c}"
+                ))));
+            }
+            bail!("recovery_pending: incomplete WAL for {c}");
+        }
         startup::Decoded::Conflict => bail!("recovery_conflict: damaged WAL for {c}"),
     };
     let Some(Record::Prepare { coordinate: stored, tx_id, new_sha, old_sha, .. }) = &state.prepare else {
         return Ok(());
     };
     anyhow::ensure!(stored == c, "recovery_conflict: WAL coordinate mismatch for {c}");
-    anyhow::ensure!(state.replacement_aborted || (state.committed && state.applied && state.last_applied), "recovery_pending: unapplied WAL for {c}");
+    if !(state.replacement_aborted || (state.committed && state.applied && state.last_applied)) {
+        if is_active_projection_pending(view.handle(), c) {
+            return Err(anyhow::Error::new(TransientRecoveryPending(format!(
+                "recovery_pending: unapplied WAL for {c}"
+            ))));
+        }
+        bail!("recovery_pending: unapplied WAL for {c}");
+    }
     let expected = if state.replacement_aborted { old_sha.as_deref() } else { Some(new_sha.as_str()) };
-    anyhow::ensure!(csv_sha(&canonical(root, c)?)?.as_deref() == expected, "recovery_conflict: WAL/CSV checksum mismatch for {c}");
-    if !state.replacement_aborted && view.selection() == StoreSelection::New && view.metadata_entry(c)?.is_some() {
-        let coordinate = view.coordinate(c)?;
-        if coordinate.envelope.projection_receipt.is_some() {
-            let epoch = &view.root().context("physical ledger root missing")?.ledger_epoch;
-            let status = crate::series_ledger_store::reader::validate_wal_projection(
-                &coordinate.envelope, epoch,
-                &crate::series_ledger_store::WalProjection { tx_id, new_sha, canonical_and_evidence_valid: true, storage_available: true },
-            )?;
-            anyhow::ensure!(status == ProjectionCheck::Satisfied, "recovery_conflict: WAL/ledger values mismatch for {c}");
+    if csv_sha(&canonical(root, c)?)?.as_deref() != expected {
+        if is_active_projection_pending(view.handle(), c) {
+            return Err(anyhow::Error::new(TransientRecoveryPending(format!(
+                "recovery_pending: active projection in progress for {c}"
+            ))));
+        }
+        bail!("recovery_conflict: WAL/CSV checksum mismatch for {c}");
+    }
+    if !state.replacement_aborted && view.selection() == StoreSelection::New {
+        if let Some(verified) = verified_coordinate_receipt(view, c, retry_busy)? {
+            if let Some(receipt) = &verified.receipt {
+                let epoch = &view.root().context("physical ledger root missing")?.ledger_epoch;
+                let satisfied = verified.receipt_binding
+                    == crate::series_ledger_store::reader::ReceiptBinding::Bound
+                    && receipt.ledger_epoch == *epoch
+                    && receipt.tx_id == *tx_id
+                    && receipt.new_sha == *new_sha;
+                if !satisfied {
+                    if is_active_projection_pending(view.handle(), c) {
+                        return Err(anyhow::Error::new(TransientRecoveryPending(format!(
+                            "recovery_pending: active projection in progress for {c}"
+                        ))));
+                    }
+                    bail!("recovery_conflict: WAL/ledger values mismatch for {c}");
+                }
+            }
         }
     }
     Ok(())
@@ -983,11 +1320,12 @@ fn commit_new_after_recovery<'a>(
     // Must precede even the immutable coordinate descriptor, not only CSV temp.
     let input = rows.into();
     let rows = input.admit()?;
+    // Both callers (`commit_new`, `merge_runtime`) already verified
+    // `permit.check_coordinate` and `ensure_new_wal_ready`, and
+    // `with_projection_input` verifies `permit.check_coordinate` again right
+    // before publication. Avoid an extra redundant `select` / `h.parse` lock.
     let c = coordinate(root, path)?;
-    permit.check_coordinate(Path::new(root), &c)?;
-    if !readable(path) {
-        bail!("recovery_conflict: coordinate isolated");
-    }
+    tag_pre_commit_busy(check_commit_readable_new(permit, root, &c))?;
     crate::candle_authority::verify_received(root, &c, &mut crate::candle_authority::Rows::Slice(rows), None)?;
     let gate = crate::us_ticker_identity::CoordinateGate::prepare(root, &c)?;
     anyhow::ensure!(
@@ -1005,6 +1343,7 @@ fn commit_new_after_recovery<'a>(
     let _projection_timer = crate::us_candle_store::update_metrics::timer(
         crate::us_candle_store::update_metrics::Phase::CalendarProjection,
     );
+    let active_commit = permit.handle().begin_active_commit(&c);
     let result = crate::series_ledger_store::writer::with_wal_image_projection(
         input.replace_image,
         root,
@@ -1081,6 +1420,9 @@ fn commit_new_after_recovery<'a>(
         // isolation. A matching diagnostic or committed=false is insufficient.
         let error = if let Some(preflight) = calendar_projection_preflight(&error, wal_started) {
             error.context(preflight)
+        } else if !wal_started && !committed && is_generation_busy(&error) {
+            let msg = error.to_string();
+            error.context(PreCommitGenerationBusy(msg))
         } else {
             error
         };
@@ -1094,6 +1436,7 @@ fn commit_new_after_recovery<'a>(
     )?;
     append(&wal, &Record::Applied { tx_id: tx.clone() })?;
     permit.handle().set_projection_pending(&c, None);
+    drop(active_commit);
     if commit.metrics.new_coordinate {
         // The transaction is already durable. Report cleanup failure without
         // reporting a failed commit or reopening the coordinate's pending gate.
@@ -1185,11 +1528,13 @@ fn commit_steps<'a>(
     // Independent final check before checkpoint 1 and the first filesystem write.
     let input = rows.into();
     let rows = input.admit()?;
-    permit.check_coordinate(Path::new(root), &coordinate(root, path)?)?;
+    tag_pre_commit_busy(
+        permit
+            .check_coordinate(Path::new(root), &coordinate(root, path)?)
+            .map_err(Into::into),
+    )?;
     crate::candle_store::period_reset::check_ready(root, &coordinate(root, path)?)?;
-    if !readable(path) {
-        bail!("recovery_conflict: coordinate isolated");
-    }
+    tag_pre_commit_busy(check_commit_readable(path))?;
     let c = coordinate(root, path)?;
     crate::candle_authority::verify_received(root, &c, &mut crate::candle_authority::Rows::Slice(rows), None)?;
     let gate = crate::us_ticker_identity::CoordinateGate::prepare(root, &c)?;
@@ -1783,15 +2128,24 @@ pub fn merge_runtime<'a>(
     period: &str,
     mode: MergeMode,
 ) -> Result<usize> {
+    #[cfg(test)]
+    MERGE_RUNTIME_CALLS.with(|count| count.set(count.get() + 1));
     let mut input = new.into();
     input.admit()?;
     match permit {
         RuntimeWritePermit::Legacy(legacy) => merge(legacy, root, path, input, period, mode),
         RuntimeWritePermit::New(new_permit) => {
             let c = coordinate(root, path)?;
-            new_permit.check_coordinate(Path::new(root), &c)?;
-            ensure_new_wal_ready(new_permit, root, &c)?;
-            let rows = merged_rows(root, path, input.take_rows()?, period, mode)?;
+            tag_pre_commit_busy(
+                new_permit
+                    .check_coordinate(Path::new(root), &c)
+                    .map_err(Into::into),
+            )?;
+            tag_pre_commit_busy(ensure_new_wal_ready(new_permit, root, &c))?;
+            // `ensure_new_wal_ready` already verified WAL/ledger readability under
+            // the caller's CSV lock; read the CSV directly without opening a
+            // duplicate `ReadView` or re-locking `h.parse`.
+            let rows = merged_rows_inner(root, path, input.take_rows()?, period, mode, true)?;
             let mut image = input.with_rows(rows)?;
             image.replace_image &= matches!(mode, MergeMode::Replace);
             commit_new_after_recovery(new_permit, root, path, image)
@@ -1806,8 +2160,27 @@ fn merged_rows(
     period: &str,
     mode: MergeMode,
 ) -> Result<Vec<Row>> {
+    merged_rows_inner(root, path, new, period, mode, false)
+}
+
+fn merged_rows_inner(
+    root: &str,
+    path: &Path,
+    new: Vec<Row>,
+    period: &str,
+    mode: MergeMode,
+    readability_already_checked: bool,
+) -> Result<Vec<Row>> {
     let c = coordinate(root, path)?;
-    let old = crate::candle_csv::read(path)?;
+    let old = if readability_already_checked {
+        match fs::read_to_string(path) {
+            Ok(body) => body.lines().map(Row::parse).collect::<Result<Vec<_>>>()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        crate::candle_csv::read(path)?
+    };
     crate::candle_authority::verify_received(root, &c, &mut crate::candle_authority::Rows::Slice(&old), None)?;
     let mut map: BTreeMap<i64, Row> = BTreeMap::new();
     for mut row in old {
@@ -3986,6 +4359,82 @@ mod tests {
         let healthy_c = coordinate(&root, &healthy).unwrap();
         assert!(!owner.projection_pending(&healthy_c));
     }
+
+    #[test]
+    fn l9_commit_new_after_recovery_preserves_generation_busy_not_recovery_conflict() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = series(&root);
+        let c = coordinate(&root, &path).unwrap();
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows).unwrap();
+        }
+        // Remove the WAL so check_commit_readable_new inspects the physical
+        // coordinate receipt, clear the verified-receipt cache, and hold parse.
+        fs::remove_file(wal_path(&root, &c)).unwrap();
+        VERIFIED_COORDINATE_RECEIPTS.lock().unwrap().clear();
+        let permit = owner.try_new_write().unwrap();
+        let lock = crate::backfill_util::file_lock(&path);
+        let _csv = lock.try_lock().unwrap();
+        let next = proof_rows(&root, &path, "ls", &[candle(DAY + 86_400, 101.0)]);
+        let _parser = owner.parse.lock().unwrap();
+        let error = commit_new_after_recovery(&permit, &root, &path, &next).unwrap_err();
+        let chain = format!("{error:#}");
+        assert!(
+            !chain.contains("recovery_conflict"),
+            "GenerationBusy was misclassified as recovery_conflict: {chain}"
+        );
+        assert_eq!(
+            error.downcast_ref::<StoreError>().unwrap().kind,
+            ErrorKind::GenerationBusy
+        );
+        assert!(is_pre_commit_generation_busy(&error));
+    }
+
+    #[tokio::test]
+    async fn l9_post_commit_error_never_retried_by_merge_write() {
+        let (_fixture, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        // Anchor legacy US path layout so merge_write targets candle-store/us/D/AAPL.csv.
+        let anchor = Path::new(&root).join("candle-store/us/D/SEED.csv");
+        fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+        fs::write(&anchor, format!("{DAY},10,11,9,10,1\n")).unwrap();
+
+        AFTER_COMMIT_FAULT.with(|slot| {
+            *slot.borrow_mut() = Some((
+                PathBuf::from(&root),
+                StoreError::new(ErrorKind::GenerationBusy, "injected post-commit busy"),
+            ));
+        });
+        MERGE_RUNTIME_CALLS.with(|count| count.set(0));
+        let error = crate::us_candle_store::merge_write(&root, "D", "AAPL", &[candle(DAY, 100.0)])
+            .await
+            .unwrap_err();
+        assert!(
+            !is_pre_commit_generation_busy(&error),
+            "post-commit error must never be marked pre-commit retryable: {error:#}"
+        );
+        assert_eq!(
+            MERGE_RUNTIME_CALLS.with(|count| count.get()),
+            1,
+            "post-commit error must fail immediately without retrying merge_runtime"
+        );
+        // Committed CSV image already exists because fault fired after COMMIT.
+        assert!(Path::new(&root).join("candle-store/us/D/AAPL.csv").exists());
+        // Synthetic committed=true or non-GenerationBusy errors are never retryable.
+        let committed_true = anyhow::Error::new(StoreError::new(
+            ErrorKind::GenerationBusy,
+            "parser occupied",
+        ))
+        .context("projection failed for candle-store/us/D/AAPL.csv, tx t1, committed=true");
+        assert!(!is_pre_commit_generation_busy(&committed_true));
+        let non_busy =
+            anyhow::Error::new(StoreError::new(ErrorKind::InvalidFormat, "corrupt"))
+                .context(PreCommitGenerationBusy("corrupt".into()));
+        assert!(!is_pre_commit_generation_busy(&non_busy));
+    }
 }
 
 /// Distinguish IO/admission failures from actual framing/CSV/proof conflicts.
@@ -3996,6 +4445,39 @@ fn is_storage_error(error: &anyhow::Error) -> bool {
         || error
             .downcast_ref::<crate::series_ledger_store::StoreError>()
             .is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn test_write_settled_wal(root: &str, c: &str, tx_id: &str, new_sha: &str) {
+    let wal = wal_path(root, c);
+    crate::candle_provenance::immutable(&wal.with_extension("coordinate"), c).unwrap();
+    append(
+        &wal,
+        &Record::Prepare {
+            tx_id: tx_id.to_owned(),
+            coordinate: c.to_owned(),
+            old_sha: None,
+            new_sha: new_sha.to_owned(),
+            proof_ids: vec![],
+            temp_name: format!("fixture.{tx_id}.tmp"),
+            replace_image: false,
+        },
+    )
+    .unwrap();
+    append(
+        &wal,
+        &Record::Commit {
+            tx_id: tx_id.to_owned(),
+        },
+    )
+    .unwrap();
+    append(
+        &wal,
+        &Record::Applied {
+            tx_id: tx_id.to_owned(),
+        },
+    )
+    .unwrap();
 }
 
 #[cfg(test)]

@@ -265,6 +265,76 @@ impl Dir {
             inode: before.ino(),
         })
     }
+    /// Hash a regular file under this dirfd using a fixed 8 KiB stack buffer
+    /// without retaining the file bytes in memory. Preserves O_NOFOLLOW, uid,
+    /// cap, and pre/post-read race checks identical to `read`.
+    pub fn sha256_streaming(&self, path: &str, uid: u32, cap: usize) -> Result<String> {
+        #[cfg(test)]
+        READ_TRACE.with(|reads| reads.borrow_mut().push(path.to_owned()));
+        #[cfg(test)]
+        if let Some(errno) = READ_FAULT.with(|f| {
+            f.borrow()
+                .as_ref()
+                .filter(|(p, _)| p == path)
+                .map(|(_, e)| *e)
+        }) {
+            return Err(StoreError::storage(
+                path,
+                std::io::Error::from_raw_os_error(errno),
+            ));
+        }
+        let f = self.regular(path, uid, false)?;
+        let before = f
+            .metadata()
+            .map_err(|e| StoreError::storage("fstat before", e))?;
+        if before.len() > cap as u64 {
+            return Err(StoreError::new(
+                ErrorKind::CapacityExceeded,
+                format!("file cap: {path}"),
+            ));
+        }
+        use sha2::{Digest, Sha256};
+        let mut reader = crate::boot_recovery_metrics::CountRead {
+            inner: &f,
+            source: crate::boot_recovery_metrics::Source::Metadata,
+        }
+        .take((cap as u64).saturating_add(1));
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 8192];
+        let mut total = 0usize;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| StoreError::storage(path, e))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n);
+            if total > cap {
+                return Err(StoreError::new(
+                    ErrorKind::CapacityExceeded,
+                    format!("file cap: {path}"),
+                ));
+            }
+            hasher.update(&buf[..n]);
+        }
+        let after = f
+            .metadata()
+            .map_err(|e| StoreError::storage("fstat after", e))?;
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || before.len() != after.len()
+            || before.mtime() != after.mtime()
+            || before.mtime_nsec() != after.mtime_nsec()
+            || total as u64 != before.len()
+        {
+            return Err(StoreError::new(
+                ErrorKind::StorageUnavailable,
+                "file changed during read",
+            ));
+        }
+        Ok(hex::encode(hasher.finalize()))
+    }
     pub fn entry_exists(&self, name: &str) -> Result<bool> {
         let c = cstr(name)?;
         let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();

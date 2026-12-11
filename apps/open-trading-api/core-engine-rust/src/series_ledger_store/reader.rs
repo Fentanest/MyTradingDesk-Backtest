@@ -403,6 +403,7 @@ impl Listing {
 pub struct CoordinateRead {
     pub envelope: CoordinateEnvelopeV2,
     pub receipt_binding: ReceiptBinding,
+    pub(crate) payload_sha256: String,
     _memory: Ticket,
 }
 impl CoordinateRead {
@@ -602,43 +603,64 @@ impl ReadView {
         Ok((bytes, ticket))
     }
     pub(crate) fn open(lease: SharedLease) -> Result<Self> {
-        let h = &lease.handle;
-        let selection = select(h)?;
-        let new = if selection == StoreSelection::New {
+        let (selection, new) = {
+            let h = &lease.handle;
+            // Validate selection and pin ACTIVE/metadata_root under a single parser
+            // lock acquisition instead of calling `select(h)` and reparsing both
+            // files a second time.
             let _parse = h
                 .parse
                 .try_lock()
                 .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
-            let raw = h
-                .namespace
-                .read("ACTIVE.json", h.uid, h.caps.max_metadata_root_bytes)?;
-            let (active, an) = decode_active(&raw.bytes, &h.caps)?;
-            if active.metadata_root_ref
-                != paths::root_ref(&active.ledger_epoch, active.metadata_generation)
-            {
-                return Err(StoreError::new(ErrorKind::InvalidPath, "active root ref"));
+            if h.namespace.entry_exists("ACTIVE.json")? {
+                let raw = h
+                    .namespace
+                    .read("ACTIVE.json", h.uid, h.caps.max_metadata_root_bytes)?;
+                let (active, an) = decode_active(&raw.bytes, &h.caps)?;
+                if active.metadata_root_ref
+                    != paths::root_ref(&active.ledger_epoch, active.metadata_generation)
+                {
+                    return Err(StoreError::new(ErrorKind::InvalidPath, "active root ref"));
+                }
+                let raw = h.namespace.read(
+                    &active.metadata_root_ref,
+                    h.uid,
+                    h.caps.max_metadata_root_bytes,
+                )?;
+                if raw.sha256 != active.metadata_root_sha256 {
+                    return Err(format::invalid("metadata root digest"));
+                }
+                let (root, rn) = decode_root(&raw.bytes, &h.caps)?;
+                validate_root(&active, &root)?;
+                let memory = h
+                    .metadata
+                    .reserve(an + rn + std::mem::size_of::<NewSnapshot>())?;
+                (
+                    StoreSelection::New,
+                    Some(NewSnapshot {
+                        active,
+                        root,
+                        pages: Mutex::new(BTreeMap::new()),
+                        _memory: memory,
+                    }),
+                )
+            } else {
+                let selection = match h.root.regular(paths::LEGACY, h.uid, false) {
+                    Ok(_) => StoreSelection::Legacy,
+                    Err(e) if e.is_not_found() => {
+                        if h.namespace.owner_shell_only()? {
+                            StoreSelection::NoStore
+                        } else {
+                            return Err(StoreError::new(
+                                ErrorKind::NoStoreWithCandidate,
+                                "nonempty inactive namespace",
+                            ));
+                        }
+                    }
+                    Err(e) => return Err(e),
+                };
+                (selection, None)
             }
-            let raw = h.namespace.read(
-                &active.metadata_root_ref,
-                h.uid,
-                h.caps.max_metadata_root_bytes,
-            )?;
-            if raw.sha256 != active.metadata_root_sha256 {
-                return Err(format::invalid("metadata root digest"));
-            }
-            let (root, rn) = decode_root(&raw.bytes, &h.caps)?;
-            validate_root(&active, &root)?;
-            let memory = h
-                .metadata
-                .reserve(an + rn + std::mem::size_of::<NewSnapshot>())?;
-            Some(NewSnapshot {
-                active,
-                root,
-                pages: Mutex::new(BTreeMap::new()),
-                _memory: memory,
-            })
-        } else {
-            None
         };
         Ok(Self {
             lease,
@@ -686,17 +708,19 @@ impl ReadView {
             .new
             .as_ref()
             .ok_or_else(|| format::invalid("new snapshot required"))?;
-        let _parse = h
-            .parse
-            .try_lock()
-            .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
         let reference = &s.root.pages[index];
+        // Read and digest-check the immutable page file before acquiring
+        // `h.parse`, so disk I/O and SHA-256 never hold the parser mutex.
         let raw = h
             .namespace
             .read(&reference.path, h.uid, h.caps.max_metadata_page_bytes)?;
         if raw.sha256 != reference.sha256 {
             return Err(format::invalid("metadata page digest"));
         }
+        let _parse = h
+            .parse
+            .try_lock()
+            .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
         let (page, n) = decode_page(&raw.bytes, &h.caps)?;
         validate_page(h, &s.active, reference, &page)?;
         Ok((page, n))
@@ -883,6 +907,11 @@ impl ReadView {
             _memory: memory,
         })
     }
+    pub(crate) fn payload_sha256(&self, payload_ref: &str) -> Result<String> {
+        let h = &self.lease.handle;
+        h.namespace
+            .sha256_streaming(payload_ref, h.uid, h.caps.max_coordinate_bytes)
+    }
     pub fn coordinate(&self, store_ref: &str) -> Result<CoordinateRead> {
         let h = &self.lease.handle;
         let identity = resolve(h, store_ref)?;
@@ -899,13 +928,15 @@ impl ReadView {
                 .cloned()
                 .ok_or_else(|| format::invalid("coordinate absent from metadata"))
         })?;
+        // Disk read + SHA-256 happen before `h.parse`, like `load_page`, so the
+        // parser mutex only covers decode and validation.
+        let raw = h
+            .namespace
+            .read(&entry.payload_ref, h.uid, h.caps.max_coordinate_bytes)?;
         let _parse = h
             .parse
             .try_lock()
             .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
-        let raw = h
-            .namespace
-            .read(&entry.payload_ref, h.uid, h.caps.max_coordinate_bytes)?;
         let mut caps = h.caps.clone();
         caps.max_hot_transient_bytes = caps.max_hot_transient_bytes.min(h.transient.remaining());
         let (envelope, n) = decode_coordinate(&raw.bytes, &caps)?;
@@ -913,6 +944,7 @@ impl ReadView {
         Ok(CoordinateRead {
             envelope,
             receipt_binding: receipt,
+            payload_sha256: raw.sha256,
             _memory: h.transient.reserve(n)?,
         })
     }

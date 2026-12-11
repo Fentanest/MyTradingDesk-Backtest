@@ -37,6 +37,44 @@ type CanonicalCache = HashMap<(CanonicalCoordinate, String), Arc<HashSet<String>
 static CANONICAL_CACHE: LazyLock<Mutex<CanonicalCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+const LAST_CONFIRMED_SUMMARY_CAPACITY: usize = 64;
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SummaryCacheKey {
+    canonical_root: String,
+    market: Option<String>,
+    venue: Option<String>,
+    session: Option<String>,
+    symbol: Option<String>,
+    period: Option<String>,
+    security_key: Option<String>,
+    status: Option<Status>,
+    violation_kind: Option<String>,
+    date_from: Option<String>,
+    date_to: Option<String>,
+}
+impl SummaryCacheKey {
+    fn new(root: &str, f: &Filter) -> Self {
+        let canonical_root = std::fs::canonicalize(root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| root.to_owned());
+        Self {
+            canonical_root,
+            market: f.market.clone(),
+            venue: f.venue.clone(),
+            session: f.session.clone(),
+            symbol: f.symbol.clone(),
+            period: f.period.clone(),
+            security_key: f.security_key.clone(),
+            status: f.status.clone(),
+            violation_kind: f.violation_kind.clone(),
+            date_from: f.date_from.clone(),
+            date_to: f.date_to.clone(),
+        }
+    }
+}
+static LAST_CONFIRMED_SUMMARY: LazyLock<Mutex<HashMap<SummaryCacheKey, Value>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 #[cfg(test)]
 thread_local! {
     static SNAPSHOT_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -82,7 +120,7 @@ impl FileStamp {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Status {
     DetectedUnhandled,
@@ -1263,8 +1301,44 @@ fn represented(o: &Observation, rows: &[crate::candle_csv::Row]) -> Result<Optio
     Ok(Some(false))
 }
 
+#[derive(Debug)]
+struct CanonicalTransientContention(String);
+
+impl std::fmt::Display for CanonicalTransientContention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CanonicalTransientContention {}
+
+fn is_transient_wal_contention(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::series_ledger_store::StoreError>()
+        .is_some_and(|e| e.kind == crate::series_ledger_store::ErrorKind::GenerationBusy)
+        || error
+            .downcast_ref::<crate::candle_wal::TransientRecoveryPending>()
+            .is_some()
+}
+
+fn is_checksum_mismatch_during_write(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let msg = cause.to_string();
+        msg.contains("WAL/CSV checksum mismatch") || msg.contains("ledger/CSV checksum mismatch")
+    })
+}
+
+fn is_transient_canonical_contention(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<CanonicalTransientContention>()
+        .is_some()
+}
+
 #[derive(Default)]
-struct CanonicalLookup(HashMap<CanonicalCoordinate, Arc<HashSet<String>>>);
+struct CanonicalLookup {
+    buckets: HashMap<CanonicalCoordinate, Arc<HashSet<String>>>,
+    views: HashMap<String, crate::candle_wal::RootReadView>,
+}
 
 impl CanonicalLookup {
     fn present(&mut self, root: &str, o: &Observation) -> Result<Option<bool>> {
@@ -1273,73 +1347,134 @@ impl CanonicalLookup {
             return Ok(None);
         };
         let coordinate = (canonical_path(root, o)?, o.period.clone());
-        let buckets = match self.0.entry(coordinate) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let buckets = canonical_buckets(entry.key())?;
-                entry.insert(buckets)
+        if let Some(buckets) = self.buckets.get(&coordinate) {
+            return Ok(Some(buckets.contains(&wanted)));
+        }
+        let buckets = self.canonical_buckets_with_retry(&coordinate)?;
+        let present = buckets.contains(&wanted);
+        self.buckets.insert(coordinate, buckets);
+        Ok(Some(present))
+    }
+
+    fn invalidate_view_for(&mut self, path: &Path) {
+        if let Some(store) = path
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|n| n == "candle-store"))
+        {
+            if let Some(root) = store.parent().and_then(Path::to_str) {
+                self.views.remove(root);
             }
+        }
+    }
+
+    fn canonical_buckets_with_retry(
+        &mut self,
+        coordinate: &CanonicalCoordinate,
+    ) -> Result<Arc<HashSet<String>>> {
+        const RETRY_DELAYS_MS: [u64; 2] = [10, 20];
+        for delay_ms in RETRY_DELAYS_MS {
+            match self.canonical_buckets_once(coordinate) {
+                Ok(buckets) => return Ok(buckets),
+                Err(error) if is_transient_canonical_contention(&error) => {
+                    self.invalidate_view_for(&coordinate.0);
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.canonical_buckets_once(coordinate)
+    }
+
+    fn canonical_buckets_once(
+        &mut self,
+        coordinate: &CanonicalCoordinate,
+    ) -> Result<Arc<HashSet<String>>> {
+        let (path, period) = coordinate;
+        // The stamp only checks for replacement during the read/WAL check. It
+        // cannot establish content identity for a subsequent request.
+        let stamp = FileStamp::read(path)?;
+        let Some(body) = read_optional(path).context("canonical_integrity_unavailable")? else {
+            self.check_canonical_readable(path, None, &stamp)?;
+            return Ok(Arc::default());
         };
-        Ok(Some(buckets.contains(&wanted)))
+        #[cfg(test)]
+        CANONICAL_HASHES.with(|count| count.set(count.get() + 1));
+        let actual_csv_sha = crate::candle_csv::sha(&body);
+        let key = (coordinate.clone(), actual_csv_sha.clone());
+        let cached = CANONICAL_CACHE
+            .lock()
+            .map_err(|_| anyhow!("badrow_lock_unavailable"))?
+            .get(&key)
+            .cloned();
+        if let Some(buckets) = cached {
+            self.check_canonical_readable(path, Some(&actual_csv_sha), &stamp)?;
+            return Ok(buckets);
+        }
+
+        #[cfg(test)]
+        CANONICAL_VALIDATIONS.with(|count| count.set(count.get() + 1));
+        let rows = std::str::from_utf8(&body)
+            .context("canonical_integrity_unavailable")?
+            .lines()
+            .map(crate::candle_csv::Row::parse)
+            .collect::<Result<Vec<_>>>()
+            .context("canonical_integrity_unavailable")?;
+        validate_canonical_rows(&rows)?;
+        let timeframe = canonical_timeframe(period)?;
+        let buckets = Arc::new(
+            rows.iter()
+                .map(|r| canonical_bucket(r.candle.ts, timeframe))
+                .collect::<Result<HashSet<_>>>()?,
+        );
+
+        self.check_canonical_readable(path, Some(&actual_csv_sha), &stamp)?;
+        let mut cache = CANONICAL_CACHE
+            .lock()
+            .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
+        let retired = (cache.len() == CANONICAL_CACHE_CAPACITY && !cache.contains_key(&key))
+            .then(|| std::mem::take(&mut *cache));
+        cache.insert(key, Arc::clone(&buckets));
+        drop(cache);
+        drop(retired);
+        Ok(buckets)
     }
-}
 
-fn canonical_buckets(coordinate: &CanonicalCoordinate) -> Result<Arc<HashSet<String>>> {
-    let (path, period) = coordinate;
-    // The stamp only checks for replacement during the read/WAL check. It
-    // cannot establish content identity for a subsequent request.
-    let stamp = FileStamp::read(path)?;
-    let Some(body) = read_optional(path).context("canonical_integrity_unavailable")? else {
-        check_canonical_readable(path, None, &stamp)?;
-        return Ok(Arc::default());
-    };
-    #[cfg(test)]
-    CANONICAL_HASHES.with(|count| count.set(count.get() + 1));
-    let actual_csv_sha = crate::candle_csv::sha(&body);
-    let key = (coordinate.clone(), actual_csv_sha.clone());
-    let cached = CANONICAL_CACHE
-        .lock()
-        .map_err(|_| anyhow!("badrow_lock_unavailable"))?
-        .get(&key)
-        .cloned();
-    if let Some(buckets) = cached {
-        check_canonical_readable(path, Some(actual_csv_sha), &stamp)?;
-        return Ok(buckets);
+    fn check_canonical_readable(
+        &mut self,
+        path: &Path,
+        sha: Option<&str>,
+        stamp: &FileStamp,
+    ) -> Result<()> {
+        let result = crate::candle_wal::check_readable_with_reusable_view(
+            &mut self.views,
+            path,
+            sha,
+        );
+        let current_stamp = FileStamp::read(path)?;
+        match result {
+            Ok(()) => {
+                if current_stamp != *stamp {
+                    return Err(anyhow::Error::new(CanonicalTransientContention(
+                        "canonical_file_changed".into(),
+                    )));
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if is_transient_wal_contention(&error) {
+                    return Err(error.context(CanonicalTransientContention(
+                        "canonical_transient_contention".into(),
+                    )));
+                }
+                if current_stamp != *stamp && is_checksum_mismatch_during_write(&error) {
+                    return Err(anyhow::Error::new(CanonicalTransientContention(
+                        "canonical_file_changed".into(),
+                    )));
+                }
+                Err(error.context("recovery_conflict: isolated CSV"))
+            }
+        }
     }
-
-    #[cfg(test)]
-    CANONICAL_VALIDATIONS.with(|count| count.set(count.get() + 1));
-    let rows = std::str::from_utf8(&body)
-        .context("canonical_integrity_unavailable")?
-        .lines()
-        .map(crate::candle_csv::Row::parse)
-        .collect::<Result<Vec<_>>>()
-        .context("canonical_integrity_unavailable")?;
-    validate_canonical_rows(&rows)?;
-    let timeframe = canonical_timeframe(period)?;
-    let buckets = Arc::new(
-        rows.iter()
-            .map(|r| canonical_bucket(r.candle.ts, timeframe))
-            .collect::<Result<HashSet<_>>>()?,
-    );
-
-    check_canonical_readable(path, Some(actual_csv_sha), &stamp)?;
-    let mut cache = CANONICAL_CACHE
-        .lock()
-        .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
-    let retired = (cache.len() == CANONICAL_CACHE_CAPACITY && !cache.contains_key(&key))
-        .then(|| std::mem::take(&mut *cache));
-    cache.insert(key, Arc::clone(&buckets));
-    drop(cache);
-    drop(retired);
-    Ok(buckets)
-}
-
-fn check_canonical_readable(path: &Path, sha: Option<String>, stamp: &FileStamp) -> Result<()> {
-    crate::candle_wal::check_readable_with_csv_sha(path, |_| Ok(sha))
-        .context("recovery_conflict: isolated CSV")?;
-    ensure!(FileStamp::read(path)? == *stamp, "canonical_file_changed");
-    Ok(())
 }
 
 pub(crate) fn public_item(root: &str, item: &Item) -> Result<Value> {
@@ -1455,6 +1590,35 @@ pub(crate) fn list(root: &str, f: &Filter) -> Result<Value> {
 pub(crate) fn summary(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
     validate_filter(f)?;
     let doc = load_cached(root)?;
+    let cache_key = SummaryCacheKey::new(root, f);
+    match compute_summary(root, &doc, f, now) {
+        Ok(value) => {
+            if let Ok(mut cache) = LAST_CONFIRMED_SUMMARY.lock() {
+                if cache.len() >= LAST_CONFIRMED_SUMMARY_CAPACITY && !cache.contains_key(&cache_key)
+                {
+                    cache.clear();
+                }
+                cache.insert(cache_key, value.clone());
+            }
+            Ok(value)
+        }
+        Err(error) if is_transient_canonical_contention(&error) => {
+            if let Ok(cache) = LAST_CONFIRMED_SUMMARY.lock() {
+                if let Some(confirmed) = cache.get(&cache_key) {
+                    tracing::warn!(
+                        error = %error,
+                        "provider-bad-rows summary transient contention; returning last confirmed summary"
+                    );
+                    return Ok(confirmed.clone());
+                }
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn compute_summary(root: &str, doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
     let (mut unhandled, mut approved, mut resolved, mut old, mut ug, mut ag, mut unknown) =
         (0, 0, 0, 0, 0, 0, 0);
     let mut unhandled_keys = BTreeSet::new();
@@ -1507,7 +1671,7 @@ pub(crate) fn summary(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Valu
     ug += unhandled_keys.len();
     // A gap with any unhandled row is not simultaneously a fully approved gap.
     ag += approved_keys.difference(&unhandled_keys).count();
-    let rechecks = recheck_summary(root, &doc, f, now)?;
+    let rechecks = recheck_summary(root, doc, f, now)?;
     Ok(
         json!({"schema_version":2,"revision":doc.revision,"approval_revision":doc.approval_revision,"checked_at":time(now),"unhandled_count":unhandled,"approved_excluded_count":approved,"resolved_count":resolved,"old_unhandled_count":old,"unhandled_gap_count":ug,"approved_excluded_gap_count":ag,"unknown_gap_count":unknown,"refetch":rechecks}),
     )

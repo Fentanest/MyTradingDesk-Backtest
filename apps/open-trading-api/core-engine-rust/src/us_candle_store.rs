@@ -964,7 +964,7 @@ async fn merge_write_impl<'a>(
     // quarantine, attribution or any file creation. Source is diagnostic only.
     let input = new.into();
     let new = input.candles()?;
-    let permit = crate::series_ledger_store::runtime_write_after_contention(data_root).await?;
+    let mut permit = crate::series_ledger_store::runtime_write_after_contention(data_root).await?;
     let Some(symbol) = normalize_symbol(symbol) else {
         anyhow::bail!("us candle store: 티커 형식이 아니다: {symbol}");
     };
@@ -993,47 +993,82 @@ async fn merge_write_impl<'a>(
         return Ok(crate::candle_csv::read(&path)?.len());
     }
     let lock = crate::backfill_util::file_lock(&path);
-    let lock_timer = update_metrics::timer(update_metrics::Phase::StorageLock);
-    let _guard = lock.lock().await;
-    drop(lock_timer);
-    if missing_only && matches!(period, "W" | "M" | "Y") {
-        let old: Vec<_> = crate::candle_csv::read(&path)?
-            .iter()
-            .map(|r| r.candle)
-            .collect();
-        let stored = period_completion::membership(&old, period);
-        let incoming = period_completion::membership(new, period);
-        anyhow::ensure!(
-            old.is_empty()
-                || (!stored.is_disjoint(&incoming)
-                    && !period_completion::mismatch(&old, new, period)),
-            "recovery_conflict: KIS price basis overlap missing or changed"
-        );
-    }
-    let coordinate = crate::candle_wal::coordinate(data_root, &path)?;
-    let normalized: Vec<_> = new
-        .iter()
-        .copied()
-        .map(|mut c| {
-            if crate::candle_store::minute_ncnt(period).is_none() {
-                c.ts = crate::candle_store::normalize_daily_ts(c.ts);
+    let mode = if missing_only {
+        crate::candle_wal::MergeMode::MissingOnly
+    } else {
+        crate::candle_wal::MergeMode::Upsert
+    };
+    let mut attributed_rows: Option<Vec<crate::candle_csv::Row>> = None;
+    let count = {
+        let mut retry_idx = 0usize;
+        loop {
+            let lock_timer = update_metrics::timer(update_metrics::Phase::StorageLock);
+            let guard = lock.lock().await;
+            drop(lock_timer);
+            if missing_only && matches!(period, "W" | "M" | "Y") {
+                let old: Vec<_> = crate::candle_csv::read(&path)?
+                    .iter()
+                    .map(|r| r.candle)
+                    .collect();
+                let stored = period_completion::membership(&old, period);
+                let incoming = period_completion::membership(new, period);
+                anyhow::ensure!(
+                    old.is_empty()
+                        || (!stored.is_disjoint(&incoming)
+                            && !period_completion::mismatch(&old, new, period)),
+                    "recovery_conflict: KIS price basis overlap missing or changed"
+                );
             }
-            c
-        })
-        .collect();
-    let rows = crate::candle_provenance::attribute(data_root, &coordinate, &normalized, period)?;
-    let count=crate::candle_wal::merge_runtime(
-        &permit,
-        data_root,
-        &path,
-        input.attributed(rows)?,
-        period,
-        if missing_only {
-            crate::candle_wal::MergeMode::MissingOnly
-        } else {
-            crate::candle_wal::MergeMode::Upsert
-        },
-    )?;
+            let rows = match &attributed_rows {
+                Some(rows) => rows.clone(),
+                None => {
+                    let coordinate = crate::candle_wal::coordinate(data_root, &path)?;
+                    let normalized: Vec<_> = new
+                        .iter()
+                        .copied()
+                        .map(|mut c| {
+                            if crate::candle_store::minute_ncnt(period).is_none() {
+                                c.ts = crate::candle_store::normalize_daily_ts(c.ts);
+                            }
+                            c
+                        })
+                        .collect();
+                    let rows = crate::candle_provenance::attribute(
+                        data_root,
+                        &coordinate,
+                        &normalized,
+                        period,
+                    )?;
+                    attributed_rows = Some(rows.clone());
+                    rows
+                }
+            };
+            match crate::candle_wal::merge_runtime(
+                &permit,
+                data_root,
+                &path,
+                input.attributed(rows)?,
+                period,
+                mode,
+            ) {
+                Ok(count) => break count,
+                Err(error)
+                    if crate::candle_wal::is_pre_commit_generation_busy(&error)
+                        && retry_idx < crate::candle_wal::PRE_COMMIT_BUSY_BACKOFF_MS.len() =>
+                {
+                    let delay_ms = crate::candle_wal::PRE_COMMIT_BUSY_BACKOFF_MS[retry_idx];
+                    retry_idx += 1;
+                    drop(guard);
+                    drop(permit);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    permit =
+                        crate::series_ledger_store::runtime_write_after_contention(data_root)
+                            .await?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
     crate::provider_bad_rows::settlement::normal_stored(data_root,&badrows.labels,"ls-writer",period,Utc::now())?;
     Ok(count)
 }

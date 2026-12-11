@@ -627,13 +627,14 @@ pub(crate) fn spawn(state: Arc<EngineState>) {
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             tick.tick().await;
-            if let Err(error) = tick_once(&state, Utc::now()) {
+            if let Err(error) = tick_once_async(&state, Utc::now()).await {
                 tracing::warn!(error_class=%error,"provider bad row recheck tick failed");
             }
             crate::candle_ingestion::spawn_worker(state.clone());
         }
     });
 }
+#[cfg(test)]
 pub(crate) fn tick_once(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
     // Paused/draining/maintenance: skip the whole tick without writing; existing
     // reservations resume on the first tick after resume.
@@ -641,6 +642,19 @@ pub(crate) fn tick_once(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
         return Ok(());
     };
     let _permit = crate::series_ledger_store::runtime_write(&state.data_root)?;
+    tick_with_permit(state, now)
+}
+/// Production tick: generation contention from concurrent ingestion is absorbed
+/// by bounded staggered retries (same admission as the collectors) instead of
+/// failing the whole tick with `GenerationBusy`. Other errors fail immediately.
+pub(crate) async fn tick_once_async(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
+    let Ok(_collector) = crate::candle_store::collection_gate::collector(&state.data_root) else {
+        return Ok(());
+    };
+    let _permit = crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await?;
+    tick_with_permit(state, now)
+}
+fn tick_with_permit(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
     {
         let _lock = LOCK
             .lock()

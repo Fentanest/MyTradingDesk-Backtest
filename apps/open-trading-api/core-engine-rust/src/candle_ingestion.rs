@@ -2034,7 +2034,8 @@ pub async fn merge_write(
     source: &str,
     fresh: &[Candle],
 ) -> Result<usize> {
-    let permit = crate::series_ledger_store::runtime_write(data_root)?;
+    let mut permit =
+        crate::series_ledger_store::runtime_write_after_contention(data_root).await?;
     crate::candle_integrity::validate_or_quarantine(
         data_root,
         &format!(
@@ -2046,32 +2047,63 @@ pub async fn merge_write(
     )?;
     let path = store_path(data_root, key, resolved_symbol)?;
     let lock = crate::backfill_util::file_lock(&path);
-    let _guard = lock.lock().await;
-    let coordinate = crate::candle_wal::coordinate(data_root, &path)?;
-    let normalized: Vec<_> = fresh
-        .iter()
-        .copied()
-        .map(|mut c| {
-            if crate::candle_store::minute_ncnt(&key.timeframe).is_none() {
-                c.ts = crate::candle_store::normalize_daily_ts(c.ts);
+    let mode = if key.asset == "index_kr" && source.starts_with("kis:") {
+        crate::candle_wal::MergeMode::KisAfterLegacy
+    } else {
+        crate::candle_wal::MergeMode::Upsert
+    };
+    let mut attributed_rows: Option<Vec<crate::candle_csv::Row>> = None;
+    let mut retry_idx = 0usize;
+    loop {
+        let guard = lock.lock().await;
+        let rows = match &attributed_rows {
+            Some(rows) => rows.clone(),
+            None => {
+                let coordinate = crate::candle_wal::coordinate(data_root, &path)?;
+                let normalized: Vec<_> = fresh
+                    .iter()
+                    .copied()
+                    .map(|mut c| {
+                        if crate::candle_store::minute_ncnt(&key.timeframe).is_none() {
+                            c.ts = crate::candle_store::normalize_daily_ts(c.ts);
+                        }
+                        c
+                    })
+                    .collect();
+                let rows = crate::candle_provenance::attribute(
+                    data_root,
+                    &coordinate,
+                    &normalized,
+                    &key.timeframe,
+                )?;
+                attributed_rows = Some(rows.clone());
+                rows
             }
-            c
-        })
-        .collect();
-    let rows =
-        crate::candle_provenance::attribute(data_root, &coordinate, &normalized, &key.timeframe)?;
-    crate::candle_wal::merge_runtime(
-        &permit,
-        data_root,
-        &path,
-        rows,
-        &key.timeframe,
-        if key.asset == "index_kr" && source.starts_with("kis:") {
-            crate::candle_wal::MergeMode::KisAfterLegacy
-        } else {
-            crate::candle_wal::MergeMode::Upsert
-        },
-    )
+        };
+        match crate::candle_wal::merge_runtime(
+            &permit,
+            data_root,
+            &path,
+            rows,
+            &key.timeframe,
+            mode,
+        ) {
+            Ok(count) => return Ok(count),
+            Err(error)
+                if crate::candle_wal::is_pre_commit_generation_busy(&error)
+                    && retry_idx < crate::candle_wal::PRE_COMMIT_BUSY_BACKOFF_MS.len() =>
+            {
+                let delay_ms = crate::candle_wal::PRE_COMMIT_BUSY_BACKOFF_MS[retry_idx];
+                retry_idx += 1;
+                drop(guard);
+                drop(permit);
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                permit =
+                    crate::series_ledger_store::runtime_write_after_contention(data_root).await?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn staged_krx_period(key: &IngestionKey) -> bool {
