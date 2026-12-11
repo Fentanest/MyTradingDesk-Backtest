@@ -1324,9 +1324,7 @@ fn is_transient_wal_contention(error: &anyhow::Error) -> bool {
 fn is_checksum_mismatch_during_write(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         let msg = cause.to_string();
-        msg.contains("WAL/CSV checksum mismatch")
-            || msg.contains("ledger/CSV checksum mismatch")
-            || msg.contains("WAL/ledger values mismatch")
+        msg.contains("WAL/CSV checksum mismatch") || msg.contains("ledger/CSV checksum mismatch")
     })
 }
 
@@ -1358,20 +1356,14 @@ impl CanonicalLookup {
         Ok(Some(present))
     }
 
-    fn view_root(path: &Path) -> Option<&str> {
-        path.ancestors()
-            .find(|p| p.file_name().is_some_and(|n| n == "candle-store"))
-            .and_then(Path::parent)
-            .and_then(Path::to_str)
-    }
-
-    fn has_view_for(&self, path: &Path) -> bool {
-        Self::view_root(path).is_some_and(|root| self.views.contains_key(root))
-    }
-
     fn invalidate_view_for(&mut self, path: &Path) {
-        if let Some(root) = Self::view_root(path) {
-            self.views.remove(root);
+        if let Some(store) = path
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|n| n == "candle-store"))
+        {
+            if let Some(root) = store.parent().and_then(Path::to_str) {
+                self.views.remove(root);
+            }
         }
     }
 
@@ -1453,31 +1445,12 @@ impl CanonicalLookup {
         sha: Option<&str>,
         stamp: &FileStamp,
     ) -> Result<()> {
-        let reused_view = self.has_view_for(path);
-        let mut result = crate::candle_wal::check_readable_with_reusable_view(
+        let result = crate::candle_wal::check_readable_with_reusable_view(
             &mut self.views,
             path,
             sha,
         );
-        let mut current_stamp = FileStamp::read(path)?;
-        // A view pinned at an older generation can disagree with a coordinate a
-        // writer committed after the pin. Re-verify once with a fresh view; a
-        // mismatch that survives it is a real conflict and stays fail-closed.
-        if reused_view
-            && current_stamp == *stamp
-            && result
-                .as_ref()
-                .err()
-                .is_some_and(is_checksum_mismatch_during_write)
-        {
-            self.invalidate_view_for(path);
-            result = crate::candle_wal::check_readable_with_reusable_view(
-                &mut self.views,
-                path,
-                sha,
-            );
-            current_stamp = FileStamp::read(path)?;
-        }
+        let current_stamp = FileStamp::read(path)?;
         match result {
             Ok(()) => {
                 if current_stamp != *stamp {

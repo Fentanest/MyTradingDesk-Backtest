@@ -770,13 +770,18 @@ pub(crate) fn check_readable_with_reusable_view(
         }
         bail!("recovery_pending: {c}");
     }
-    check_transaction_data_with_csv_sha_inner(
+    let result = check_transaction_data_with_csv_sha_inner(
         root,
         &c,
         view,
         |_| Ok(csv_sha.map(str::to_owned)),
         true,
-    )
+    );
+    // One reused view serves a whole scan; pages of finished coordinates would
+    // otherwise stay pinned and exhaust the metadata budget.
+    let release = view.release_cached_metadata_pages();
+    result?;
+    Ok(release?)
 }
 
 fn read_owner(root: &str, c: &str) -> Result<Option<std::sync::Arc<StoreHandle>>> {
