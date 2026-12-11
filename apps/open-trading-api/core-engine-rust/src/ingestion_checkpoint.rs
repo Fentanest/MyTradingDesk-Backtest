@@ -109,7 +109,7 @@ impl View {
             Self::Halt => key == "status",
             Self::Journal => key == "settled",
             Self::Isolation => key == "policy_retired_execution",
-            Self::Leg => matches!(key, "period" | "bucket_id" | "target_date"),
+            Self::Leg => matches!(key, "period" | "bucket_id" | "target_date" | "security_key"),
             Self::Symbol => key == "symbol",
             _ => false,
         }
@@ -233,7 +233,7 @@ mod tests {
     }
     #[test]
     fn skips_private_payloads_without_filling_missing_required_fields() {
-        let value = from_slice(br#"{"coordinates":{"k":{"symbol":"005930","kis_pages":{"pages":[{"request":{"large":"unused"}}]},"last_error":"private"}},"isolated":{"k":{"state":{"kis_pages":[1,2,3],"symbol":"AAPL"},"leg":{"symbol":{"symbol":"AAPL","name":"unused"},"completion":{"allowed":["unused"]}}}},"period_exhausted":{"unused":[1,2,3]},"inflight":null}"#).unwrap();
+        let value = from_slice(br#"{"coordinates":{"k":{"symbol":"005930","kis_pages":{"pages":[{"request":{"large":"unused"}}]},"last_error":"private"}},"isolated":{"k":{"state":{"kis_pages":[1,2,3],"symbol":"AAPL"},"leg":{"symbol":{"symbol":"AAPL","name":"unused"},"security_key":"cik-0000320193__sym-AAPL__g-001","completion":{"allowed":["unused"]}}}},"period_exhausted":{"unused":[1,2,3]},"inflight":{"state":{"symbol":"AAPL"},"leg":{"period":"1m","security_key":"fb__exch-NAS__sym-AAPL__g-002","completion":{"allowed":["unused"]}}}}"#).unwrap();
         assert_eq!(
             value["coordinates"]["k"],
             serde_json::json!({"symbol":"005930","issue_kind":"other"})
@@ -241,6 +241,15 @@ mod tests {
         assert!(value["coordinates"]["k"].get("last_error").is_none());
         assert!(value["isolated"]["k"]["state"].get("kis_pages").is_none());
         assert!(value["isolated"]["k"]["leg"].get("completion").is_none());
+        assert_eq!(
+            value["isolated"]["k"]["leg"]["security_key"],
+            "cik-0000320193__sym-AAPL__g-001"
+        );
+        assert_eq!(
+            value["inflight"]["leg"]["security_key"],
+            "fb__exch-NAS__sym-AAPL__g-002"
+        );
+        assert!(value["inflight"]["leg"].get("completion").is_none());
         assert!(value.get("period_exhausted").is_none());
         assert!(value.get("campaign_id").is_none());
         assert!(from_slice(br#"{"coordinates":{"k":{"kis_pages":[}}}"#).is_err());

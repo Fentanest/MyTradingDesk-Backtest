@@ -305,11 +305,7 @@ fn us_native_key(
 fn insert_us_reported(result: &mut BTreeMap<String, Value>, entry: &Value) -> Result<()> {
     let state = required(entry, "state")?.clone();
     let raw_security_key = match entry.get("leg").and_then(|leg| leg.get("security_key")) {
-        Some(Value::Null) | None => match state.get("security_key") {
-            Some(Value::Null) | None => None,
-            Some(Value::String(raw)) => Some(raw.as_str()),
-            Some(_) => return Err(Failure("invalid", "invalid_source")),
-        },
+        Some(Value::Null) | None => None,
         Some(Value::String(raw)) => Some(raw.as_str()),
         Some(_) => return Err(Failure("invalid", "invalid_source")),
     };
@@ -513,13 +509,10 @@ fn us_leg_target_ok(
                 return true;
             }
             if let Some(ts) = frozen_at_ts {
-                // Probe `ts` and `ts - 60` in case freeze crossed the 09:30 ET cutoff.
-                for probe in [ts, ts.saturating_sub(60)] {
-                    let settled = crate::us_candle_store::daily_storage_settled_date(probe);
-                    let expected = target.min(settled.as_str());
-                    if target_date == expected {
-                        return true;
-                    }
+                let settled = crate::us_candle_store::daily_storage_settled_date(ts);
+                let expected = target.min(settled.as_str());
+                if target_date == expected {
+                    return true;
                 }
             }
             match boundary.and_then(|plan| plan.decisions.get("D")) {
@@ -3292,6 +3285,31 @@ mod tests {
             .collect();
         assert_eq!(by_sk[sk_a], "missing_retryable");
         assert_eq!(by_sk[sk_b], "complete_ls");
+
+        // Exact 09:30 ET cutoff check (EST = UTC-5): 09:29:59 ET accepts prior settled
+        // D leg (2026-12-09), while 09:30:05 ET rejects it when Due is 2026-12-10.
+        let before_cutoff = chrono::DateTime::parse_from_rfc3339("2026-12-11T14:29:59Z")
+            .unwrap()
+            .timestamp();
+        let after_cutoff = chrono::DateTime::parse_from_rfc3339("2026-12-11T14:30:05Z")
+            .unwrap()
+            .timestamp();
+        assert!(us_leg_target_ok(
+            "us_incremental",
+            "D",
+            "2026-12-09",
+            "2026-12-10",
+            Some(&plan_1210),
+            Some(before_cutoff),
+        ));
+        assert!(!us_leg_target_ok(
+            "us_incremental",
+            "D",
+            "2026-12-09",
+            "2026-12-10",
+            Some(&plan_1210),
+            Some(after_cutoff),
+        ));
 
         write("2026-12-08");
         let rejected = load_members(root_str, "us_incremental").err().unwrap();
