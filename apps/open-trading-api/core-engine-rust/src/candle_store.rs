@@ -1389,7 +1389,19 @@ async fn backfill_symbol_period(
         }
         result
     } else {
-        kis_pages::collect(state, &task, &target, now, &mut progress, false).await?
+        // D/W/M/Y backfills start fresh each run. Their page checkpoints must
+        // never reach the campaign-wide `_update.json` via save_update_progress.
+        let hash = hex::encode(Sha256::digest(task.key.as_bytes()));
+        let checkpoint = store_dir(&state.data_root).join("kis-backfill").join(format!("{hash}.json"));
+        let result = KIS_PAGE_CHECKPOINT.scope(
+            checkpoint.clone(), kis_pages::collect(state, &task, &target, now, &mut progress, false),
+        ).await;
+        match std::fs::remove_file(&checkpoint) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(%error, "KIS backfill checkpoint cleanup failed"),
+        }
+        result?
     };
     match outcome {
         UpdateProviderSuccess::Complete { rows, .. } => Ok(rows),
@@ -8002,6 +8014,53 @@ mod update_checkpoint_tests {
 
         let _ = backfill_symbol_period(&state, "krx", "005930", "1m").await.unwrap_err();
         assert_eq!(*seen.lock().unwrap(), 1, "the next backfill opens a fresh journal and sends");
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bt28_non_minute_backfill_never_touches_the_campaign_update_json() {
+        use serde_json::json;
+        let root_dir = temp_data_root("bt28-backfill-update-json");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        write_master(&root, &["005930"]);
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
+        let seen = Arc::new(Mutex::new(0usize));
+        let captured = seen.clone();
+        let app = axum::Router::new().route(
+            "/internal/candle-ingestion/domestic-equity/005930",
+            axum::routing::get(move || {
+                let captured = captured.clone();
+                async move {
+                    *captured.lock().unwrap() += 1;
+                    (axum::http::StatusCode::BAD_GATEWAY,
+                     axum::Json(json!({"error": "fixture failure"})))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = fixture_engine_with_gateway(&root, None, &url);
+        let update_json = update_progress_path(&root);
+        std::fs::create_dir_all(update_json.parent().unwrap()).unwrap();
+        let original = serde_json::to_vec(&json!({
+            "campaign_id": "kr-campaign-1",
+            "frozen_work_ref": "frozen-ref",
+            "denominator": null,
+            "coordinates": {"campaign:equity:kr:krx:000001:D:2026-12-10": {}},
+        })).unwrap();
+        std::fs::write(&update_json, &original).unwrap();
+
+        for period in ["M", "D"] {
+            let _ = backfill_symbol_period(&state, "krx", "005930", period).await;
+            assert_eq!(std::fs::read(&update_json).unwrap(), original, "{period} backfill rewrote _update.json");
+        }
+        assert!(*seen.lock().unwrap() >= 1, "the backfill must actually have reached the provider");
+        let leftovers = store_dir(&root).join("kis-backfill");
+        assert!(!leftovers.exists() || std::fs::read_dir(leftovers).unwrap().count() == 0);
         server.abort();
         let _ = server.await;
         std::fs::remove_dir_all(root).unwrap();

@@ -402,6 +402,78 @@ pub(crate) fn resolve_in_map(
         .iter()
         .filter(|record| record_matches(record, &symbol, exchange_hint))
         .collect();
+    resolve_candidates(map, symbol, candidates, start_date, end_date)
+}
+
+/// One-pass `symbol -> records` index over a validated map (primary symbol and
+/// proven aliases), so bulk callers avoid an O(map) scan per symbol.
+pub(crate) struct SymbolIndex<'a> {
+    map: &'a IdentityMap,
+    by_symbol: std::collections::HashMap<&'a str, Vec<&'a IdentityRecord>>,
+}
+
+impl<'a> SymbolIndex<'a> {
+    pub(crate) fn new(map: &'a IdentityMap) -> Self {
+        let mut by_symbol: std::collections::HashMap<&'a str, Vec<&'a IdentityRecord>> =
+            std::collections::HashMap::new();
+        for record in map.records() {
+            let keys = std::iter::once(record.symbol.as_str())
+                .chain(record.aliases().iter().map(|alias| alias.symbol.as_str()));
+            for key in keys {
+                let list = by_symbol.entry(key).or_default();
+                // A record claiming the same symbol twice is still one candidate.
+                if !list.last().is_some_and(|last| std::ptr::eq(*last, record)) {
+                    list.push(record);
+                }
+            }
+        }
+        Self { map, by_symbol }
+    }
+
+    /// Registered under this exact symbol (primary or alias), any exchange.
+    pub(crate) fn has_symbol(&self, symbol: &str) -> bool {
+        self.by_symbol.contains_key(symbol)
+    }
+}
+
+/// Same contract as [`resolve_in_map`], with candidates taken from the index.
+pub(crate) fn resolve_in_index(
+    index: &SymbolIndex<'_>,
+    symbol: &str,
+    exchange_hint: Option<&str>,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+) -> Result<ResolvedUsCoordinate, ResolveError> {
+    if start_date > end_date {
+        return Err(ResolveError::new(
+            "historical_data_unavailable: invalid_date_range",
+            format!("{start_date} > {end_date}"),
+        ));
+    }
+    let Some(symbol) = crate::us_candle_store::normalize_symbol(symbol) else {
+        return Err(ResolveError::unavailable("invalid_symbol"));
+    };
+    let candidates: Vec<&IdentityRecord> = index
+        .by_symbol
+        .get(symbol.as_str())
+        .map(|list| {
+            list.iter()
+                .copied()
+                .filter(|record| record_matches(record, &symbol, exchange_hint))
+                .collect()
+        })
+        .unwrap_or_default();
+    resolve_candidates(index.map, symbol, candidates, start_date, end_date)
+}
+
+/// Case 0a–5 decision over already extracted candidates (map order).
+fn resolve_candidates(
+    map: &IdentityMap,
+    symbol: String,
+    candidates: Vec<&IdentityRecord>,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+) -> Result<ResolvedUsCoordinate, ResolveError> {
     if candidates.is_empty() {
         return Err(ResolveError::unavailable("no_active_ticker_lifecycle"));
     }

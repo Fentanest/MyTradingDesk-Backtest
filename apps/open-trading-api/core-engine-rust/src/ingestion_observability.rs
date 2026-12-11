@@ -46,6 +46,10 @@ const CACHE_CAP: usize = 256 << 20;
 // singleflight per reader; timeout does not release a still-running worker.
 pub(crate) const PROJECTION_TIMEOUT: Duration = Duration::from_secs(15);
 const REFRESH: Duration = Duration::from_secs(5);
+/// Same threshold as `projection_stale` (age > 15s) in the served summary.
+const STALE: Duration = Duration::from_secs(15);
+/// A caller finding an already-stale cache waits this long for the refresh.
+const STALE_WAIT: Duration = Duration::from_secs(2);
 const RETENTION: Duration = Duration::from_secs(60);
 static RETAINED: AtomicUsize = AtomicUsize::new(0);
 const OWNERS: [&str; 4] = [
@@ -1490,13 +1494,28 @@ impl ProjectionCache {
                 this.notify.notify_waiters();
             });
         }
-        if !self.state.lock().unwrap().current.is_empty() {
-            return Ok(());
-        }
         #[cfg(not(test))]
         let deadline = PROJECTION_TIMEOUT;
         #[cfg(test)]
         let deadline = Duration::from_millis(self.deadline_ms.load(Ordering::SeqCst) as u64);
+        let (has_cache, stale) = {
+            let cache = self.state.lock().unwrap();
+            (
+                !cache.current.is_empty(),
+                cache
+                    .refreshed
+                    .is_some_and(|at| self.freshness_now().saturating_duration_since(at) >= STALE),
+            )
+        };
+        if has_cache {
+            if stale {
+                // After idle the cache can be hours old. Give the single-flight
+                // refresh a short bounded chance to land, then keep serving the
+                // cached snapshot (flagged projection_stale) instead of failing.
+                let _ = tokio::time::timeout(STALE_WAIT.min(deadline), notified).await;
+            }
+            return Ok(());
+        }
         tokio::time::timeout(deadline, notified)
             .await
             .map_err(|_| Failure("unavailable", "projection_timeout"))?;
@@ -3170,6 +3189,25 @@ mod n7s9 {
             assert!(summary_handler(State(state.clone())).await.is_ok());
         }
         assert_eq!(cache.workers_started.load(Ordering::SeqCst), 2);
+    }
+    #[tokio::test]
+    async fn stale_cache_waits_for_refresh_instead_of_serving_idle_snapshot() {
+        let root = Root::new();
+        let state = engine(&root);
+        let cache = state.candle_ingestion.observations.clone();
+        let frozen = Instant::now();
+        *cache.test_freshness_now.lock().unwrap() = Some(frozen);
+        let Json(first) = summary_handler(State(state.clone())).await.unwrap();
+        assert_eq!(first["ingestion_observability"][OWNERS[1]]["reason"], "checkpoint_absent");
+        drop(cache.refresh.lock().await);
+        std::fs::write(root.0.join("candle-store/_update.json"), "{").unwrap();
+        // Past STALE the caller receives the refreshed snapshot, not the idle one.
+        *cache.test_freshness_now.lock().unwrap() = Some(frozen + STALE + Duration::from_secs(6_000));
+        let Json(fresh) = summary_handler(State(state.clone())).await.unwrap();
+        assert_eq!(
+            fresh["ingestion_observability"][OWNERS[1]]["reason"],
+            "malformed_checkpoint"
+        );
     }
     #[test]
     fn immutable_manifest_cache_detects_changed_file_and_byte_cap() {

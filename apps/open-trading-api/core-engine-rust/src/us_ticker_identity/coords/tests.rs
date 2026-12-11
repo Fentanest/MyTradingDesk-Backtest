@@ -872,3 +872,88 @@ fn b33b_s2a_parse_us_coordinate_round_trip() {
     assert_eq!(parse_us_coordinate("candle-store/krx/D/005930.csv"), None);
     assert_eq!(parse_us_coordinate("candle-store/us/by-id/D/not-a-key.csv"), None);
 }
+
+#[test]
+fn bt60_n4_index_resolution_equals_map_scan() {
+    let meta = record("META", "NAS", 1, None, None).test_with_aliases(vec![ProvenAlias {
+        symbol: "FB".into(),
+        exchange: "NAS".into(),
+        valid_from: Some(d("2012-05-18")),
+        valid_to: Some(d("2022-06-09")),
+        evidence: AliasEvidence::SecFilingProven {
+            form: FilingForm::EightK,
+            url: "https://example.test/8-K".into(),
+        },
+    }]);
+    let mut conflicted = record("CNF", "NAS", 1, None, None);
+    conflicted.conflict_state = ConflictState::OverlappingAliasConflict;
+    let map = IdentityMap::test_map(vec![
+        record("AAA", "NAS", 1, None, None),
+        meta,
+        record("XYZ", "NAS", 1, None, None),
+        record("XYZ", "NYS", 2, None, None),
+        record("DDD", "NAS", 1, Some("2010-01-01"), Some("2015-01-01")),
+        record("DDD", "NAS", 2, Some("2020-01-01"), None),
+        record("CLS", "NYS", 1, Some("2010-01-01"), Some("2015-01-01")),
+        provisional("PRV", "AMS"),
+        conflicted,
+    ]);
+    let index = SymbolIndex::new(&map);
+    let ranges = [
+        ("2011-01-01", "2012-01-01"),
+        ("2014-06-01", "2021-06-01"),
+        ("2021-01-01", "2021-12-31"),
+        ("2016-01-01", "2018-01-01"),
+        ("2022-01-01", "2021-01-01"),
+    ];
+    let shape = |r: Result<ResolvedUsCoordinate, ResolveError>| {
+        r.map(|v| {
+            (
+                v.security_key().as_str().to_owned(),
+                format!("{:?}", v.warnings),
+                v.effective_start,
+                v.effective_end,
+                v.prior_lifecycle_registered,
+            )
+        })
+        .map_err(|e| e.code().to_owned())
+    };
+    for symbol in ["AAA", "META", "FB", "XYZ", "DDD", "CLS", "PRV", "CNF", "NONE", " aaa ", "A A"] {
+        for hint in [None, Some("NAS"), Some("NYS"), Some("AMS")] {
+            for (start, end) in ranges {
+                assert_eq!(
+                    shape(resolve_in_index(&index, symbol, hint, d(start), d(end))),
+                    shape(resolve_in_map(&map, symbol, hint, d(start), d(end))),
+                    "{symbol} {hint:?} {start}..{end}"
+                );
+            }
+        }
+    }
+    assert!(index.has_symbol("FB") && index.has_symbol("CLS") && !index.has_symbol("NONE"));
+}
+
+#[test]
+fn bt60_n4_index_scale_12407_symbols_over_12305_records() {
+    let records: Vec<_> = (0..12_305)
+        .map(|i| record(&format!("S{i}"), "NAS", 1, None, None))
+        .collect();
+    let map = IdentityMap::test_map(records);
+    let symbols: Vec<String> = (0..12_407).map(|i| format!("S{i}")).collect();
+    let today = d("2026-12-10");
+    let started = std::time::Instant::now();
+    let index = SymbolIndex::new(&map);
+    let indexed: Vec<bool> = symbols
+        .iter()
+        .map(|s| resolve_in_index(&index, s, None, today, today).is_ok())
+        .collect();
+    let index_ms = started.elapsed().as_millis();
+    let started = std::time::Instant::now();
+    let scanned: Vec<bool> = symbols
+        .iter()
+        .map(|s| resolve_in_map(&map, s, None, today, today).is_ok())
+        .collect();
+    let scan_ms = started.elapsed().as_millis();
+    assert_eq!(indexed, scanned);
+    assert_eq!(indexed.iter().filter(|ok| **ok).count(), 12_305);
+    println!("BT60_N4 symbols=12407 records=12305 index_ms={index_ms} scan_ms={scan_ms}");
+}
