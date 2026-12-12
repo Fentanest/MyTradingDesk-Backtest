@@ -141,11 +141,28 @@ pub struct StoreHandle {
     pub(crate) metadata_publication: Mutex<()>,
     coordinate_locks: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     hot_projection_count: AtomicUsize,
+    hot_slot_notify: (Mutex<u64>, std::sync::Condvar),
+    metadata_publication_notify: (Mutex<u64>, std::sync::Condvar),
     readiness_cache: Mutex<Option<ReadinessSnapshot>>,
     pub(crate) metadata_index: Mutex<Option<super::writer::VerifiedMetadataIndex>>,
     _memory: Ticket,
 }
 impl StoreHandle {
+    pub(crate) fn hot_slot_notify(&self) -> &(Mutex<u64>, std::sync::Condvar) {
+        &self.hot_slot_notify
+    }
+    pub(crate) fn metadata_publication_notify(&self) -> &(Mutex<u64>, std::sync::Condvar) {
+        &self.metadata_publication_notify
+    }
+    pub(crate) fn guard_metadata_publication<'a>(
+        &'a self,
+        guard: std::sync::MutexGuard<'a, ()>,
+    ) -> MetadataPublicationGuard<'a> {
+        MetadataPublicationGuard {
+            guard: Some(guard),
+            handle: self,
+        }
+    }
     pub fn open_owner(root: &Path, caps: &Caps, resolver: IdentityResolver) -> Result<Arc<Self>> {
         Self::open_owner_inner(root, caps, resolver, true)
     }
@@ -272,6 +289,8 @@ impl StoreHandle {
             metadata_publication: Mutex::new(()),
             coordinate_locks: Mutex::new(BTreeMap::new()),
             hot_projection_count: AtomicUsize::new(0),
+            hot_slot_notify: (Mutex::new(0), std::sync::Condvar::new()),
+            metadata_publication_notify: (Mutex::new(0), std::sync::Condvar::new()),
             readiness_cache: Mutex::new(None),
             metadata_index: Mutex::new(None),
             _memory: memory,
@@ -451,9 +470,28 @@ impl StoreHandle {
             )),
         }
     }
+    /// Write admission: a reader decoding under the parser mutex for a few ms
+    /// is contention, not a store fault. Spin-yield for at most ~5 ms of wall
+    /// clock to absorb that very short occupancy; a longer occupancy still
+    /// reports `GenerationBusy: parser occupied` to the callers' own retries.
+    fn open_view_for_write(self: &Arc<Self>) -> Result<reader::ReadView> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5);
+        loop {
+            match reader::ReadView::open(self.shared()?) {
+                Err(error)
+                    if error.kind == ErrorKind::GenerationBusy
+                        && error.detail == "parser occupied"
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::yield_now();
+                }
+                result => return result,
+            }
+        }
+    }
     pub fn try_new_write(self: &Arc<Self>) -> Result<NewWritePermit> {
         self.check_startup_write()?;
-        let view = match reader::ReadView::open(self.shared()?) {
+        let view = match self.open_view_for_write() {
             Ok(view) if view.selection() == reader::StoreSelection::New => view,
             Ok(_) => {
                 return Err(StoreError::new(
@@ -470,7 +508,7 @@ impl StoreHandle {
     }
     pub fn try_runtime_write(self: &Arc<Self>) -> Result<RuntimeWritePermit> {
         self.check_startup_write()?;
-        let view = self.try_read_view()?;
+        let view = self.open_view_for_write()?;
         if view.selection() == reader::StoreSelection::New {
             return Ok(RuntimeWritePermit::New(NewWritePermit {
                 view,
@@ -649,15 +687,20 @@ impl StoreHandle {
 /// try-locks the parser; wait out that short occupancy (bounded) rather than
 /// failing a write that has already passed admission.
 fn select_during_write(handle: &StoreHandle) -> Result<reader::StoreSelection> {
-    for delay_ms in [5u64, 10, 20, 40, 80, 160] {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+    let mut delay_ms = 1u64;
+    loop {
         match reader::select(handle) {
-            Err(error) if error.kind == ErrorKind::GenerationBusy => {
+            Err(error)
+                if error.kind == ErrorKind::GenerationBusy
+                    && std::time::Instant::now() < deadline =>
+            {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(20);
             }
             result => return result,
         }
     }
-    reader::select(handle)
 }
 pub(crate) struct ActiveCommitGuard {
     handle: Arc<StoreHandle>,
@@ -691,6 +734,46 @@ impl Drop for HotProjectionSlot {
         self.handle
             .hot_projection_count
             .fetch_sub(1, Ordering::AcqRel);
+        self.handle.hot_slot_notify.bump();
+    }
+}
+/// Release notification: a sequence counter plus condvar so bounded waiters
+/// wake on release instead of sleep-polling (no lost wakeup: waiters compare
+/// the sequence they observed before their failed attempt).
+pub(crate) trait SeqNotify {
+    fn seq(&self) -> u64;
+    fn bump(&self);
+    /// Wait until the sequence differs from `seen` or `timeout` elapses.
+    fn wait_changed(&self, seen: u64, timeout: std::time::Duration);
+}
+impl SeqNotify for (Mutex<u64>, std::sync::Condvar) {
+    fn seq(&self) -> u64 {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn bump(&self) {
+        let mut n = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.wrapping_add(1);
+        drop(n);
+        self.1.notify_all();
+    }
+    fn wait_changed(&self, seen: u64, timeout: std::time::Duration) {
+        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *g != seen {
+            return;
+        }
+        let _ = self.1.wait_timeout(g, timeout);
+    }
+}
+/// Holds `metadata_publication`; on drop releases the mutex first, then wakes
+/// waiters.
+pub(crate) struct MetadataPublicationGuard<'a> {
+    guard: Option<std::sync::MutexGuard<'a, ()>>,
+    handle: &'a StoreHandle,
+}
+impl Drop for MetadataPublicationGuard<'_> {
+    fn drop(&mut self) {
+        self.guard.take();
+        self.handle.metadata_publication_notify.bump();
     }
 }
 pub struct NewWritePermit {

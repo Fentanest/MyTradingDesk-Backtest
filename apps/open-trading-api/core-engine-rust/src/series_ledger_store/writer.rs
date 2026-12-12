@@ -922,15 +922,25 @@ impl PreparedProjection {
 /// (US + KR writers share one handle): queue for a slot with a bounded wait.
 /// `begin_hot_projection` itself still fails immediately at the cap.
 fn wait_hot_projection_slot(permit: &NewWritePermit) -> Result<super::owner::HotProjectionSlot> {
-    for delay_ms in [5u64, 10, 20, 40, 80, 160, 320] {
+    use super::owner::SeqNotify;
+    let handle = permit.handle();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+    loop {
+        let seen = handle.hot_slot_notify().seq();
         match permit.begin_hot_projection() {
             Err(error) if error.kind == ErrorKind::GenerationBusy => {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(error);
+                }
+                handle.hot_slot_notify().wait_changed(
+                    seen,
+                    (deadline - now).min(std::time::Duration::from_millis(25)),
+                );
             }
             result => return result,
         }
     }
-    permit.begin_hot_projection()
 }
 
 fn retry_projection<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
@@ -951,15 +961,14 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
-fn lock_metadata_publication(handle: &StoreHandle) -> Result<std::sync::MutexGuard<'_, ()>> {
-    // Bounded wait (~650ms total) to absorb concurrent new-coordinate fsync
-    // publications across markets without switching try_lock() to blocking lock().
-    const BACKOFF_MS: [u64; 7] = [10, 20, 40, 80, 120, 180, 200];
-    for delay_ms in BACKOFF_MS
-        .into_iter()
-        .map(Some)
-        .chain(std::iter::once(None))
-    {
+fn lock_metadata_publication(
+    handle: &StoreHandle,
+) -> Result<super::owner::MetadataPublicationGuard<'_>> {
+    // Bounded wait (1200ms total) for concurrent new-coordinate fsync
+    // publications across markets; woken on release instead of blind sleeps.
+    use super::owner::SeqNotify;
+    let attempt = || {
+        let seen = handle.metadata_publication_notify().seq();
         let result = handle.metadata_publication.try_lock();
         #[cfg(test)]
         TEST_METADATA_ATTEMPT.with(|hook| {
@@ -967,21 +976,34 @@ fn lock_metadata_publication(handle: &StoreHandle) -> Result<std::sync::MutexGua
                 hook(result.is_ok());
             }
         });
-        match result {
-            Ok(guard) => return Ok(guard),
-            Err(_) => {
-                if let Some(delay_ms) = delay_ms {
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                } else {
-                    return Err(StoreError::new(
-                        ErrorKind::GenerationBusy,
-                        "metadata publication already in progress",
-                    ));
-                }
-            }
+        (seen, result.ok())
+    };
+    let (mut seen, first) = attempt();
+    if let Some(guard) = first {
+        return Ok(handle.guard_metadata_publication(guard));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return match handle.metadata_publication.try_lock() {
+                Ok(guard) => Ok(handle.guard_metadata_publication(guard)),
+                Err(_) => Err(StoreError::new(
+                    ErrorKind::GenerationBusy,
+                    "metadata publication already in progress",
+                )),
+            };
+        }
+        handle.metadata_publication_notify().wait_changed(
+            seen,
+            (deadline - now).min(std::time::Duration::from_millis(25)),
+        );
+        let (s, got) = attempt();
+        seen = s;
+        if let Some(guard) = got {
+            return Ok(handle.guard_metadata_publication(guard));
         }
     }
-    unreachable!()
 }
 
 /// Apply one already-authorized canonical CSV image to the active v2 ledger.

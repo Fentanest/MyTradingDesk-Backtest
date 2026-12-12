@@ -219,6 +219,35 @@ impl Dir {
         )?;
         Ok(f)
     }
+    /// Like `regular(.., false)` for read paths, but tolerates a file that an
+    /// atomic `renameat` replacement unlinked between `openat` and `fstat`
+    /// (`nlink == 0`): returns `Ok(None)` so the caller re-opens the new
+    /// generation. Hardlinks (`nlink > 1`), foreign uids and non-regular files
+    /// are still rejected immediately.
+    fn regular_for_read(&self, path: &str, uid: u32) -> Result<Option<File>> {
+        let (parent, name) = self.parent(path)?;
+        let c = cstr(&name)?;
+        let fd = unsafe {
+            libc::openat(
+                parent.0.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                0o600,
+            )
+        };
+        let f = opened(fd, path)?;
+        let m = f.metadata().map_err(|e| StoreError::storage("fstat", e))?;
+        if !m.is_file() || m.uid() != uid || m.nlink() > 1 {
+            return Err(StoreError::new(
+                ErrorKind::OwnerMismatch,
+                "regular file/effective uid/nlink=1 required",
+            ));
+        }
+        if m.nlink() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(f))
+    }
     pub fn read(&self, path: &str, uid: u32, cap: usize) -> Result<ReadFile> {
         #[cfg(test)]
         READ_TRACE.with(|reads| reads.borrow_mut().push(path.to_owned()));
@@ -234,7 +263,23 @@ impl Dir {
                 std::io::Error::from_raw_os_error(errno),
             ));
         }
-        let f = self.regular(path, uid, false)?;
+        for _ in 0..READ_REPLACE_RETRIES {
+            if let Some(r) = self.read_attempt(path, uid, cap)? {
+                return Ok(r);
+            }
+            std::thread::yield_now();
+        }
+        Err(StoreError::new(
+            ErrorKind::GenerationBusy,
+            "file replaced during read",
+        ))
+    }
+    /// One read attempt; `Ok(None)` means the file was atomically replaced
+    /// (unlinked, `nlink == 0`) while being read and the caller may retry.
+    fn read_attempt(&self, path: &str, uid: u32, cap: usize) -> Result<Option<ReadFile>> {
+        let Some(f) = self.regular_for_read(path, uid)? else {
+            return Ok(None);
+        };
         let before = f
             .metadata()
             .map_err(|e| StoreError::storage("fstat before", e))?;
@@ -257,21 +302,25 @@ impl Dir {
         let after = f
             .metadata()
             .map_err(|e| StoreError::storage("fstat after", e))?;
-        if before.dev() != after.dev()
-            || before.ino() != after.ino()
-            || before.len() != after.len()
-            || before.mtime() != after.mtime()
-            || before.mtime_nsec() != after.mtime_nsec()
-            || before.ctime() != after.ctime()
-            || before.ctime_nsec() != after.ctime_nsec()
-            || bytes.len() as u64 != before.len()
-        {
+        let content_same = before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.len() == after.len()
+            && before.mtime() == after.mtime()
+            && before.mtime_nsec() == after.mtime_nsec()
+            && bytes.len() as u64 == before.len();
+        let ctime_same =
+            before.ctime() == after.ctime() && before.ctime_nsec() == after.ctime_nsec();
+        if content_same && !ctime_same && after.nlink() == 0 {
+            // Only the unlink of an atomic replacement bumped ctime.
+            return Ok(None);
+        }
+        if !content_same || !ctime_same {
             return Err(StoreError::new(
                 ErrorKind::StorageUnavailable,
                 "file changed during read",
             ));
         }
-        Ok(ReadFile {
+        Ok(Some(ReadFile {
             sha256: format::sha(&bytes),
             bytes,
             dev: before.dev(),
@@ -285,7 +334,7 @@ impl Dir {
                 ctime: before.ctime(),
                 ctime_nsec: before.ctime_nsec(),
             },
-        })
+        }))
     }
     /// One no-follow `fstatat` of a regular file under this dirfd. Same
     /// owner/nlink/cap rules as `read`, without reading content. Honors
@@ -359,7 +408,23 @@ impl Dir {
                 std::io::Error::from_raw_os_error(errno),
             ));
         }
-        let f = self.regular(path, uid, false)?;
+        for _ in 0..READ_REPLACE_RETRIES {
+            if let Some(h) = self.sha256_attempt(path, uid, cap)? {
+                return Ok(h);
+            }
+            std::thread::yield_now();
+        }
+        Err(StoreError::new(
+            ErrorKind::GenerationBusy,
+            "file replaced during read",
+        ))
+    }
+    /// One hash attempt; `Ok(None)` means the file was atomically replaced
+    /// (unlinked, `nlink == 0`) before it could be read and may be retried.
+    fn sha256_attempt(&self, path: &str, uid: u32, cap: usize) -> Result<Option<String>> {
+        let Some(f) = self.regular_for_read(path, uid)? else {
+            return Ok(None);
+        };
         let before = f
             .metadata()
             .map_err(|e| StoreError::storage("fstat before", e))?;
@@ -409,7 +474,7 @@ impl Dir {
                 "file changed during read",
             ));
         }
-        Ok(hex::encode(hasher.finalize()))
+        Ok(Some(hex::encode(hasher.finalize())))
     }
     pub fn entry_exists(&self, name: &str) -> Result<bool> {
         let c = cstr(name)?;
@@ -805,6 +870,7 @@ thread_local! {
     pub(crate) static WRITE_FAULT: std::cell::RefCell<Option<(String, String)>> =
         const { std::cell::RefCell::new(None) };
 }
+const READ_REPLACE_RETRIES: usize = 4;
 fn check_regular(m: &Metadata, uid: u32) -> Result<()> {
     if !m.is_file() || m.uid() != uid || m.nlink() != 1 {
         return Err(StoreError::new(

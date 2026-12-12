@@ -3399,3 +3399,57 @@ fn readiness_preserves_the_acquire_error_when_owner_is_absent() {
     assert_eq!(status["reason"], "InvalidPath: rejected root");
     assert_eq!(status["failure_scope"], "global_trust");
 }
+
+#[test]
+fn dir_read_and_sha256_survive_concurrent_atomic_replace_while_rejecting_hardlinks() {
+    use std::sync::atomic::AtomicBool;
+    let t = Temp::new();
+    let dir = paths::Dir::open_root(t.path()).unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let gens: Vec<Vec<u8>> = (0..8).map(|i| format!("generation-{i}").into_bytes()).collect();
+    dir.atomic_write("ACTIVE.json", &gens[0], uid, paths::AtomicMode::Replace, false)
+        .unwrap();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut i = 0usize;
+            while !stop.load(Ordering::Acquire) {
+                i += 1;
+                dir.atomic_write(
+                    "ACTIVE.json",
+                    &gens[i % gens.len()],
+                    uid,
+                    paths::AtomicMode::Replace,
+                    false,
+                )
+                .unwrap();
+            }
+        });
+        for _ in 0..600 {
+            let r = dir.read("ACTIVE.json", uid, 4096).unwrap();
+            assert!(gens.contains(&r.bytes));
+            let h = dir.sha256_streaming("ACTIVE.json", uid, 4096).unwrap();
+            assert!(gens.iter().any(|g| format::sha(g) == h));
+        }
+        stop.store(true, Ordering::Release);
+    });
+    // fail-closed contracts stay immediate
+    fs::hard_link(t.path().join("ACTIVE.json"), t.path().join("linked.json")).unwrap();
+    for path in ["ACTIVE.json", "linked.json"] {
+        assert_eq!(dir.read(path, uid, 4096).unwrap_err().kind, ErrorKind::OwnerMismatch);
+        assert_eq!(
+            dir.sha256_streaming(path, uid, 4096).unwrap_err().kind,
+            ErrorKind::OwnerMismatch
+        );
+    }
+    std::os::unix::fs::symlink("ACTIVE.json", t.path().join("sym.json")).unwrap();
+    assert_eq!(dir.read("sym.json", uid, 4096).unwrap_err().kind, ErrorKind::InvalidPath);
+    assert_eq!(
+        dir.sha256_streaming("sym.json", uid, 4096).unwrap_err().kind,
+        ErrorKind::InvalidPath
+    );
+    assert_eq!(
+        dir.read("missing.json", uid, 4096).unwrap_err().kind,
+        ErrorKind::StorageUnavailable
+    );
+}

@@ -25,27 +25,41 @@ pub enum StoreSelection {
     NoStore,
     New,
 }
+/// Disk reads and root digest check for the active generation, done before
+/// `h.parse` is taken so file I/O and SHA-256 never serialize concurrent
+/// views/admissions behind the parser mutex.
+fn pre_read_active_and_root(
+    h: &StoreHandle,
+) -> Result<Option<(paths::ReadFile, paths::ReadFile)>> {
+    if !h.namespace.entry_exists("ACTIVE.json")? {
+        return Ok(None);
+    }
+    let active_raw = h
+        .namespace
+        .read("ACTIVE.json", h.uid, h.caps.max_metadata_root_bytes)?;
+    let (peek, _) = decode_active(&active_raw.bytes, &h.caps)?;
+    if peek.metadata_root_ref != paths::root_ref(&peek.ledger_epoch, peek.metadata_generation) {
+        return Err(StoreError::new(ErrorKind::InvalidPath, "active root ref"));
+    }
+    let root_raw = h.namespace.read(
+        &peek.metadata_root_ref,
+        h.uid,
+        h.caps.max_metadata_root_bytes,
+    )?;
+    if root_raw.sha256 != peek.metadata_root_sha256 {
+        return Err(format::invalid("metadata root digest"));
+    }
+    Ok(Some((active_raw, root_raw)))
+}
 pub(crate) fn select(h: &StoreHandle) -> Result<StoreSelection> {
+    let pre = pre_read_active_and_root(h)?;
     let _parse = h
         .parse
         .try_lock()
         .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
-    if h.namespace.entry_exists("ACTIVE.json")? {
-        let bytes = h
-            .namespace
-            .read("ACTIVE.json", h.uid, h.caps.max_metadata_root_bytes)?;
-        let (a, _) = decode_active(&bytes.bytes, &h.caps)?;
-        if a.metadata_root_ref != paths::root_ref(&a.ledger_epoch, a.metadata_generation) {
-            return Err(StoreError::new(ErrorKind::InvalidPath, "active root ref"));
-        }
-        // Admission must validate the referenced root, not only presence/version.
-        let root = h
-            .namespace
-            .read(&a.metadata_root_ref, h.uid, h.caps.max_metadata_root_bytes)?;
-        if root.sha256 != a.metadata_root_sha256 {
-            return Err(format::invalid("metadata root digest"));
-        }
-        let (r, _) = decode_root(&root.bytes, &h.caps)?;
+    if let Some((active_raw, root_raw)) = pre {
+        let (a, _) = decode_active(&active_raw.bytes, &h.caps)?;
+        let (r, _) = decode_root(&root_raw.bytes, &h.caps)?;
         validate_root(&a, &r)?;
         return Ok(StoreSelection::New);
     }
@@ -609,34 +623,11 @@ impl ReadView {
             // `load_page`, so file I/O and SHA-256 never serialize every
             // concurrent view/admission behind the parser mutex (measured ~6 ms
             // holds that starved writers under continuous summary polling).
-            let pre = if h.namespace.entry_exists("ACTIVE.json")? {
-                let active_raw = h
-                    .namespace
-                    .read("ACTIVE.json", h.uid, h.caps.max_metadata_root_bytes)?;
-                // Pinned root ref is only known after decoding ACTIVE; decode it
-                // here for the path, then re-decode under the parser lock below.
-                let (peek, _) = decode_active(&active_raw.bytes, &h.caps)?;
-                if peek.metadata_root_ref
-                    != paths::root_ref(&peek.ledger_epoch, peek.metadata_generation)
-                {
-                    return Err(StoreError::new(ErrorKind::InvalidPath, "active root ref"));
-                }
-                let root_raw = h.namespace.read(
-                    &peek.metadata_root_ref,
-                    h.uid,
-                    h.caps.max_metadata_root_bytes,
-                )?;
-                if root_raw.sha256 != peek.metadata_root_sha256 {
-                    return Err(format::invalid("metadata root digest"));
-                }
-                Some((active_raw, root_raw))
-            } else {
-                None
-            };
+            let pre = pre_read_active_and_root(h)?;
             let _parse = h
-                .parse
-                .try_lock()
-                .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+            .parse
+            .try_lock()
+            .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
             if let Some((active_raw, root_raw)) = pre {
                 let (active, an) = decode_active(&active_raw.bytes, &h.caps)?;
                 let (root, rn) = decode_root(&root_raw.bytes, &h.caps)?;
