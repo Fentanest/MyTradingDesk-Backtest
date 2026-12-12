@@ -394,6 +394,11 @@ pub(crate) fn build_with_release<T, E>(
     }
 }
 
+/// Bytes currently charged against the shared snapshot budget.
+pub(crate) fn retained_total() -> usize {
+    RETAINED.load(Ordering::SeqCst)
+}
+
 pub(crate) struct Charge(usize);
 impl Charge {
     fn reserve(bytes: usize) -> Result<Self> {
@@ -428,7 +433,12 @@ pub(crate) struct RowInterner {
     values: Vec<Box<str>>,
     key_sets: Vec<Vec<String>>,
     names: Vec<&'static str>,
+    /// Nested objects (a part id with `OBJ_PART` set indexes here); their
+    /// field values are ordinary shared texts.
+    objs: Vec<RowJson>,
 }
+
+const OBJ_PART: u32 = 1 << 31;
 
 pub(crate) struct RowJson {
     keys: u16,
@@ -489,6 +499,13 @@ impl RowInterner {
     pub(crate) fn intern_text(&mut self, text: &str) -> u32 {
         intern_id(&mut self.text_ids, text)
     }
+    /// Interns a nested object whose fields are text ids; returns a part id
+    /// to use in a parent row's `parts`.
+    pub(crate) fn object_part(&mut self, keys: u16, parts: Box<[u32]>) -> u32 {
+        debug_assert_eq!(self.key_sets[keys as usize].len(), parts.len());
+        self.objs.push(RowJson { keys, parts });
+        OBJ_PART | (self.objs.len() - 1) as u32
+    }
     pub(crate) fn row_parts(&self, keys: u16, parts: Box<[u32]>) -> RowJson {
         debug_assert_eq!(self.key_sets[keys as usize].len(), parts.len());
         RowJson { keys, parts }
@@ -513,6 +530,7 @@ impl RowInterner {
         drain_ids(&mut self.text_ids, &mut self.texts);
         drain_ids(&mut self.value_ids, &mut self.values);
         self.key_sets.shrink_to_fit();
+        self.objs.shrink_to_fit();
     }
     /// Memory the finished tables retain.
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -527,6 +545,7 @@ impl RowInterner {
                     + set.iter().map(|k| k.len() + std::mem::size_of::<String>()).sum::<usize>())
                 .sum::<usize>()
             + self.names.len() * std::mem::size_of::<&str>()
+            + self.objs.iter().map(|o| o.own_bytes() + 16).sum::<usize>()
     }
     /// Each distinct text once (plus the shared field names), for checks that
     /// must hold for every row without re-rendering every row.
@@ -540,11 +559,12 @@ impl RowInterner {
 
 impl RowJson {
     pub(crate) fn render(&self, table: &RowInterner) -> String {
+        let mut out = String::with_capacity(512);
+        self.render_into(table, &mut out);
+        out
+    }
+    fn render_into(&self, table: &RowInterner, out: &mut String) {
         let keys = &table.key_sets[self.keys as usize];
-        let mut out = String::with_capacity(
-            2 + keys.iter().map(|key| key.len() + 4).sum::<usize>()
-                + self.parts.iter().map(|id| table.texts[*id as usize].len()).sum::<usize>(),
-        );
         out.push('{');
         for (index, (key, part)) in keys.iter().zip(self.parts.iter()).enumerate() {
             if index > 0 {
@@ -552,10 +572,13 @@ impl RowJson {
             }
             out.push_str(&serde_json::to_string(key).expect("field name"));
             out.push(':');
-            out.push_str(&table.texts[*part as usize]);
+            if part & OBJ_PART != 0 {
+                table.objs[(part & !OBJ_PART) as usize].render_into(table, out);
+            } else {
+                out.push_str(&table.texts[*part as usize]);
+            }
         }
         out.push('}');
-        out
     }
     pub(crate) fn hash_into(&self, table: &RowInterner, hasher: &mut Sha256) {
         let keys = &table.key_sets[self.keys as usize];
@@ -576,7 +599,11 @@ impl RowJson {
                 hasher.update(encoded.as_bytes());
                 hasher.update(b":");
             }
-            hasher.update(table.texts[*part as usize].as_bytes());
+            if part & OBJ_PART != 0 {
+                table.objs[(part & !OBJ_PART) as usize].hash_into(table, hasher);
+            } else {
+                hasher.update(table.texts[*part as usize].as_bytes());
+            }
         }
         hasher.update(b"}");
     }
@@ -1759,7 +1786,6 @@ impl ProjectionCache {
                 // Owners build one at a time. If the budget is exhausted, the
                 // owner's superseded block (not pinned by a cursor) is released
                 // and the build is retried once.
-                let mut blocks = Vec::with_capacity(OWNERS.len());
                 for (index, owner) in OWNERS.into_iter().enumerate() {
                     let result = build_with_release(
                         || {
@@ -1777,20 +1803,22 @@ impl ProjectionCache {
                                 .current
                                 .get_mut(owner)
                                 .and_then(|cached| {
-                                    let pinned = cached
-                                        .block
-                                        .as_ref()
-                                        .is_some_and(|b| b.acquired.lock().unwrap().is_some());
+                                    // A block another holder still references would
+                                    // free nothing, so only sole-owned unpinned ones go.
+                                    let pinned = cached.block.as_ref().is_some_and(|b| {
+                                        Arc::strong_count(b) > 1
+                                            || b.acquired.lock().unwrap().is_some()
+                                    });
                                     if pinned { None } else { cached.block.take() }
                                 })
                                 .is_some()
                         },
                     );
-                    blocks.push(result);
-                }
-                let mut cache = this.state.lock().unwrap();
-                cache.snapshots.retain(|b| b.retained());
-                for (owner, result) in OWNERS.into_iter().zip(blocks) {
+                    // Swap each owner in as soon as it builds, so the superseded
+                    // block is released before the next owner builds instead of
+                    // all four old+new generations coexisting.
+                    let mut cache = this.state.lock().unwrap();
+                    cache.snapshots.retain(|b| b.retained());
                     match result {
                         Ok(block) => {
                             if let Some(old) = cache.current.remove(owner).and_then(|c| c.block) {
@@ -1818,6 +1846,7 @@ impl ProjectionCache {
                         }
                     }
                 }
+                let mut cache = this.state.lock().unwrap();
                 cache.manifests = manifests;
                 cache.refreshed = Some(this.freshness_now());
                 drop(cache);
@@ -2464,6 +2493,82 @@ mod n7s9 {
         assert!(total < CACHE_CAP, "old+new us blocks and the expected block share the cap");
         let big = held(128_000);
         assert!(big._charge.0 < CACHE_CAP / 2);
+    }
+
+    #[test]
+    fn bt110_live_scale_three_owners_warmup_and_stale_refresh_fit_under_cache_cap() {
+        let _heavy = HEAVY_SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner());
+        let obs = |owner: &str, count: usize| {
+            let mut interner = RowInterner::default();
+            let rows = (0..count)
+                .map(|index| {
+                    coordinate(owner, "campaign-current", &row(&format!("Z{index:05}"), owner == "kr_incremental"), None, &mut interner).unwrap()
+                })
+                .collect::<Vec<_>>();
+            Block::new(base(owner), rows, format!("{owner}-live"), interner).unwrap()
+        };
+        let us_tf = ["1m", "3m", "5m", "15m", "30m", "60m", "D", "H"];
+        let kr_tf = ["1m", "5m", "15m", "30m", "D"];
+        let up_tf = ["W", "M", "Y"];
+        let exp = |owner: &str, symbols: usize, tfs: &[&str], nested: bool| {
+            crate::ingestion_coordinates::test_live_scale_expected(owner, symbols, tfs, nested)
+        };
+        let peak = std::cell::Cell::new(0usize);
+        let note = |label: &str| {
+            let now = RETAINED.load(Ordering::SeqCst);
+            peak.set(peak.get().max(now));
+            eprintln!("bt110 {label} retained={now} cap={CACHE_CAP}");
+        };
+        // Per-row cost, before (single identity string) vs after (nested interned).
+        let (before, after) = (exp("us_incremental", 12_407, &us_tf, false), exp("us_incremental", 12_407, &us_tf, true));
+        eprintln!("bt110 expected_us rows=99256 before_bytes={} ({}/row) after_bytes={} ({}/row)",
+            before.charge_bytes(), before.charge_bytes() / 99_256, after.charge_bytes(), after.charge_bytes() / 99_256);
+        assert!(after.charge_bytes() < before.charge_bytes());
+        drop(before);
+        drop(after);
+
+        // Warmup: every owner's observation + expected snapshot coexists.
+        let _ectl = obs("ectl", 8);
+        let obs_us = obs("us_incremental", 99_256);
+        let obs_kr = obs("kr_incremental", 21_540);
+        let obs_up = obs("us_period_incremental", 37_221);
+        let exp_us = exp("us_incremental", 12_407, &us_tf, true);
+        let exp_kr = exp("kr_incremental", 4_308, &kr_tf, true);
+        let exp_up = exp("us_period_incremental", 12_407, &up_tf, true);
+        note("warm");
+        // Cold probes inside RETENTION. us: a cursor pins the old observation,
+        // so the new one is built alongside it; the unpinned expected one is
+        // released as soon as its replacement lands.
+        *obs_us.acquired.lock().unwrap() = Some(Instant::now());
+        let pinned_old = obs_us;
+        let obs_us = obs("us_incremental", 99_256);
+        note("us obs old+new");
+        let new_exp = exp("us_incremental", 12_407, &us_tf, true);
+        note("us exp old+new");
+        drop(exp_us);
+        let exp_us = new_exp;
+        note("us exp swapped");
+        // kr / us_period: unpinned old blocks are dropped as the new ones land.
+        let new_obs = obs("kr_incremental", 21_540);
+        note("kr obs old+new");
+        drop(obs_kr);
+        let obs_kr = new_obs;
+        let new_exp = exp("kr_incremental", 4_308, &kr_tf, true);
+        note("kr exp old+new");
+        drop(exp_kr);
+        let exp_kr = new_exp;
+        let new_obs = obs("us_period_incremental", 37_221);
+        note("up obs old+new");
+        drop(obs_up);
+        let obs_up = new_obs;
+        let new_exp = exp("us_period_incremental", 12_407, &up_tf, true);
+        note("up exp old+new");
+        drop(exp_up);
+        let exp_up = new_exp;
+        note("done");
+        eprintln!("bt110 PEAK retained={} ({} MiB) of cap {}", peak.get(), peak.get() >> 20, CACHE_CAP);
+        assert!(peak.get() < CACHE_CAP);
+        drop((pinned_old, obs_us, obs_kr, obs_up, exp_us, exp_kr, exp_up));
     }
 
     #[test]
