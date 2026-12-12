@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
 import ts from "typescript";
+import { resolveBacktestSession, resolveBacktestVenue } from "./backtest-run-check";
 
 // Execute the real callback with the existing page-helper test approach.
 const source = fs.readFileSync(new URL("../../app/backtest/page.tsx", import.meta.url), "utf8");
@@ -33,6 +34,7 @@ for (const scenario of ["network", "unavailable", "invalid-document", "hash-chan
       costRateInput: () => 0.1, paramOverrides: {}, oosFractionPct: 20, bootstrapSamples: 10,
       validationSeed: 1, volumeParticipationPct: 10, membershipMode: "warn", portfolioAllocation: "equal",
       rebalanceEveryBars: 1, usSession: "regular",
+      resolveBacktestVenue, resolveBacktestSession,
       setIsRunning: noop, setJobProgress: noop, setJobStatusMessage: noop, setError: (e: unknown) => errors.push(e),
       setResult: noop, setComparison: noop, setComparisonError: noop, setSupport: noop, clearActiveBacktestJob: noop,
       checkBacktest: async () => {
@@ -55,6 +57,9 @@ for (const scenario of ["network", "unavailable", "invalid-document", "hash-chan
       unsupported: "실행 조건 검사 실패 사유", supported: "실행 서버의 실제 오류",
     };
     assert.equal(errors.at(-1), expected[scenario]);
-    if (submissions.length) assert.deepEqual(submissions[0].slice(0, 4), ["fixture yaml", ["005930"], "2026-01-01", "2026-01-02"]);
+    if (submissions.length) {
+      assert.deepEqual(submissions[0].slice(0, 4), ["fixture yaml", ["005930"], "2026-01-01", "2026-01-02"]);
+      assert.ok(submissions[0].includes("krx") && submissions[0].includes("J"), "real venue/session resolvers reach the submission");
+    }
   });
 }

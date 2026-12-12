@@ -27,6 +27,8 @@ import type { StrategyCheckResult } from "@/types/file";
 import { benchmarkSeriesForResult, resultMarketDisplay } from "@/lib/api/backtest-benchmark";
 import { US_CHRONOLOGICAL_MINUTE_LABEL, BACKTEST_INTERVAL_OPTIONS as INTERVAL_OPTIONS, backtestIntervalSupport } from "@/lib/api/backtest-intervals";
 import { candlePeriodLabel } from "@/lib/api/ingestion-observability";
+import { buildGapPreviewParams, resolveBacktestSession, resolveBacktestVenue } from "@/lib/api/backtest-run-check";
+import Link from "next/link";
 import { providerGapMessages } from "@/types/backtest";
 import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
 import { useSymbolNames } from "@/lib/use-symbol-names";
@@ -97,21 +99,6 @@ type ActiveBacktestJobSnapshot = {
   jobId: string;
   savedAt: number;
 };
-
-// 시장·거래소 입력 → 백테스트 요청 값. KR 은 거래소 선택값, US 는 고정 "us".
-function resolveBacktestVenue(market: "kr" | "us", venue: string): string {
-  return market === "kr" ? venue : "us";
-}
-
-// 시장·거래소·미장 세션 → 백테스트 세션 코드(KR: J/NX/UN, US: 미장 세션).
-function resolveBacktestSession<U extends UsOrderWindow | undefined>(
-  market: "kr" | "us",
-  venue: string,
-  usSession: U,
-): U | "J" | "NX" | "UN" {
-  if (market === "us") return usSession;
-  return venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J";
-}
 
 function readActiveBacktestJob(): ActiveBacktestJobSnapshot | null {
   if (typeof window === "undefined") return null;
@@ -749,9 +736,7 @@ export default function BacktestPage() {
       try {
         const totals = await Promise.all(periods.map(async (physical) => {
           const rows = await Promise.all(selectedStocks.map(symbol => {
-            const query = new URLSearchParams({ market, venue: resolveBacktestVenue(market, venue), symbol,
-              session: resolveBacktestSession(market, venue, "regular"),
-              period: physical, date_from: startDate, date_to: endDate });
+            const query = buildGapPreviewParams({ market, venue, usSession, symbol, period: physical, dateFrom: startDate, dateTo: endDate });
             return apiGet<{ schema_version: number; unhandled_gap_count: number; approved_excluded_gap_count: number }>(
               `/api/candles/provider-bad-rows/summary?${query}`, { signal: controller.signal });
           }));
@@ -764,7 +749,7 @@ export default function BacktestPage() {
       }
     }, 250);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [selectedStocks, startDate, endDate, interval, market, venue]);
+  }, [selectedStocks, startDate, endDate, interval, market, venue, usSession]);
 
   const [isRunning, setIsRunning] = useState(false);
   const [jobProgress, setJobProgress] = useState(0);
@@ -1308,7 +1293,7 @@ export default function BacktestPage() {
   }, []);
 
   return (
-    <div className="ds-backtest-workbench">
+    <div className="ds-backtest-workbench" data-market={market === "us" ? "us" : "kr"}>
       {/* 로딩 오버레이 */}
       {isRunning && (
         <div
@@ -1448,7 +1433,7 @@ export default function BacktestPage() {
             )}
           </div>
 
-          <div className="ds-card ds-caption" role="status">{gapPreview} <a className="ds-link" href="/backtest/provider-bad-rows">잘못된 봉 처리</a></div>
+          <div className="ds-card ds-caption" role="status">{gapPreview} <Link className="ds-link" href="/provider-bad-rows">잘못된 봉 처리</Link></div>
 
           {/* 파라미터 설정 (전략 선택 시만 표시) */}
           {executionParams.length > 0 ? <RuntimeParamInputs params={executionParams} values={paramOverrides} onChange={handleParamChange} /> : !activeYaml && selectedStrategy?.params &&
@@ -1786,6 +1771,7 @@ export default function BacktestPage() {
         <div
           ref={resultSectionRef}
           id="backtest-results"
+          data-market={result ? (result.assumptions?.market === "us" ? "us" : "kr") : undefined}
           tabIndex={-1}
           aria-label="백테스트 성과 분석"
           className={cn(
@@ -1928,9 +1914,9 @@ export default function BacktestPage() {
                 {result.provider_gaps?.schema_version === 1 && result.provider_gaps.determinate ? <>
                   {providerGapMessages(result.provider_gaps).map(message => <p key={message}>{message}</p>)}
                   <p>실행 시점 기준</p>
-                  {result.provider_gaps.items.map(g => <a className="ds-link" key={[g.market,g.venue,g.session,g.symbol,g.period,g.bucket].join(":")}
-                    href={`/backtest/provider-bad-rows?${new URLSearchParams({ market: g.market, venue: g.venue, session: g.session, symbol: g.symbol, period: g.period, ...(g.warmup ? {} : { date_from: result.start_date, date_to: result.end_date }) })}`}>
-                    {g.symbol} {g.period} {g.bucket} {g.warmup ? "워밍업" : ""} · 오류 관리 </a>)}
+                  {result.provider_gaps.items.map(g => <Link className="ds-link" key={[g.market,g.venue,g.session,g.symbol,g.period,g.bucket].join(":")}
+                    href={`/provider-bad-rows?${new URLSearchParams({ market: g.market, venue: g.venue, session: g.session, symbol: g.symbol, period: g.period, ...(g.warmup ? {} : { date_from: result.start_date, date_to: result.end_date }) })}`}>
+                    {g.symbol} {g.period} {g.bucket} {g.warmup ? "워밍업" : ""} · 오류 관리 </Link>)}
                 </> : <p>{providerGapMessages()[0]}</p>}
               </div>
 

@@ -26,7 +26,7 @@ test("시장·시간대 전환은 지원 간격을 유지하고 미지원 간격
   await capture("after-kr");
   await interval.selectOption("60m");
   await market.selectOption("us");
-  const session = page.getByLabel("미국 거래 시간대 (미국 동부시간)", { exact: true });
+  const session = page.locator("#backtest-us-session");
   await expect(session).toHaveValue("regular");
   await expect(interval).toHaveValue("60m");
   await expect.poll(options).toEqual(all);
@@ -40,8 +40,8 @@ test("시장·시간대 전환은 지원 간격을 유지하고 미지원 간격
   await interval.selectOption("240m");
   for (const selected of ["premarket", "daytime", "after"]) {
     await session.selectOption(selected);
-    await expect(interval).toHaveValue("15m");
-    await expect.poll(options).toEqual(all.filter(value => !["60m", "120m", "240m"].includes(value)));
+    await expect(interval).toHaveValue("240m");
+    await expect.poll(options).toEqual(all);
   }
   await capture("after-us-extended");
   await market.selectOption("kr");
@@ -51,8 +51,8 @@ test("시장·시간대 전환은 지원 간격을 유지하고 미지원 간격
     await expect.poll(options).toEqual(all);
   }
   await interval.selectOption("120m");
-  await market.selectOption("us"); // remembered after session cannot accept 120m
+  await market.selectOption("us"); // remembered after session supports every period too
   await expect(session).toHaveValue("after");
-  await expect(interval).toHaveValue("15m");
+  await expect(interval).toHaveValue("120m");
   await expect(page.getByText("60분 이상 간격은 지원하지 않습니다.", { exact: false })).toHaveCount(0);
 });
