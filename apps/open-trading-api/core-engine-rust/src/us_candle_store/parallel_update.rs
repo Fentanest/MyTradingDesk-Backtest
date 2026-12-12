@@ -504,7 +504,12 @@ pub(super) async fn run<E: Executor>(
     let mut failure = None;
     let limited = budget.limited;
     let mut available = budget.remaining.max(0);
+    let changed = collection_gate::changed(root);
     loop {
+        // Registered before any admission attempt so a slot release is never missed.
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if crate::candle_store::collection_gate::paused(root) {
             shared.lock().unwrap().stopped_because = "collectors_paused".into();
         }
@@ -691,6 +696,24 @@ pub(super) async fn run<E: Executor>(
         {
             break;
         }
+        let wait = {
+            let state = shared.lock().unwrap();
+            let now = incremental::retry_now();
+            retry_wait
+                .iter()
+                .filter_map(|index| {
+                    let leg = incremental::normalized_legacy_leg(st, &legs[*index]);
+                    state
+                        .isolated
+                        .get(&incremental::key(&leg))
+                        .and_then(|item| item.state.next_retry_at.as_deref())
+                        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                        .map(|at| at.signed_duration_since(now).to_std().unwrap_or_default())
+                })
+                .min()
+                .unwrap_or(std::time::Duration::from_secs(1))
+                .clamp(std::time::Duration::from_millis(10), std::time::Duration::from_secs(1))
+        };
         tokio::select! {
             result = workers.next(), if !workers.is_empty() => {
                 if let Some((index, result, unused)) = result {
@@ -710,7 +733,8 @@ pub(super) async fn run<E: Executor>(
                 }
             },
             _ = shutdown_gate::wait_for_shutdown(root), if !stopped => {},
-            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+            _ = &mut notified, if !stopped => {},
+            _ = tokio::time::sleep(wait) => {},
         }
     }
     *st = shared.lock().unwrap().clone();

@@ -5243,6 +5243,16 @@ fn upsert_daily_retry(
         });
         st.daily_retries.last_mut().expect("just pushed")
     };
+    apply_daily_retry_outcome(entry, trading_date, row_seen, error, now);
+}
+
+fn apply_daily_retry_outcome(
+    entry: &mut UsDailyRetry,
+    trading_date: &str,
+    row_seen: bool,
+    error: Option<&str>,
+    now: i64,
+) {
     entry.attempts = entry.attempts.saturating_add(1);
     entry.last_attempt_at = retry_rfc3339(now);
     entry.outcome = if error.is_some() {
@@ -5961,6 +5971,158 @@ fn retry_due_at(raw: &str, now: i64) -> bool {
         .unwrap_or(false)
 }
 
+const DAILY_RETRY_FLUSH_BATCH: usize = 64;
+const DAILY_RETRY_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(test)]
+pub(crate) static DAILY_RETRY_FLUSHES: LazyLock<std::sync::Mutex<HashMap<String, usize>>> =
+    LazyLock::new(Default::default);
+
+/// `daily_retries` positions keyed by (symbol, trading_date) so promotion and
+/// upsert are O(1). Removed entries are tombstoned and compacted at flush time;
+/// the stored `Vec<UsDailyRetry>` order and schema are unchanged.
+struct DailyRetryLedger {
+    index: HashMap<(String, String), usize>,
+    by_symbol: HashMap<String, Vec<usize>>,
+    dead: HashSet<usize>,
+}
+
+impl DailyRetryLedger {
+    fn new(entries: &[UsDailyRetry]) -> Self {
+        let mut ledger = Self {
+            index: HashMap::with_capacity(entries.len()),
+            by_symbol: HashMap::new(),
+            dead: HashSet::new(),
+        };
+        for (position, entry) in entries.iter().enumerate() {
+            ledger.track(entry, position);
+        }
+        ledger
+    }
+    fn track(&mut self, entry: &UsDailyRetry, position: usize) {
+        self.index
+            .insert((entry.symbol.clone(), entry.trading_date.clone()), position);
+        self.by_symbol.entry(entry.symbol.clone()).or_default().push(position);
+    }
+    fn remove(&mut self, symbol: &str, trading_date: &str) {
+        if let Some(position) = self.index.remove(&(symbol.to_string(), trading_date.to_string())) {
+            self.dead.insert(position);
+        }
+    }
+    fn upsert(
+        &mut self,
+        st: &mut UsUpdateState,
+        sym: &UsSymbol,
+        trading_date: &str,
+        row_seen: bool,
+        error: Option<&str>,
+        now: i64,
+    ) {
+        // 심볼당 열린 거래일 하나: 다른 거래일 항목은 교체된다.
+        let others: Vec<String> = self
+            .by_symbol
+            .get(&sym.symbol)
+            .into_iter()
+            .flatten()
+            .filter(|position| !self.dead.contains(position))
+            .map(|position| st.daily_retries[*position].trading_date.clone())
+            .filter(|date| date != trading_date)
+            .collect();
+        for date in others {
+            self.remove(&sym.symbol, &date);
+        }
+        let key = (sym.symbol.clone(), trading_date.to_string());
+        let position = match self.index.get(&key) {
+            Some(position) => *position,
+            None => {
+                st.daily_retries.push(UsDailyRetry {
+                    symbol: sym.symbol.clone(),
+                    exchcd: sym.exchcd.clone(),
+                    exchange: sym.exchange.clone(),
+                    trading_date: trading_date.to_string(),
+                    first_seen_at: retry_rfc3339(now),
+                    ..Default::default()
+                });
+                let position = st.daily_retries.len() - 1;
+                self.track(&st.daily_retries[position].clone(), position);
+                position
+            }
+        };
+        apply_daily_retry_outcome(&mut st.daily_retries[position], trading_date, row_seen, error, now);
+    }
+    /// Drops tombstones, preserving order, and rebuilds the index.
+    fn compact(&mut self, st: &mut UsUpdateState) {
+        if self.dead.is_empty() {
+            return;
+        }
+        let dead = std::mem::take(&mut self.dead);
+        let mut position = 0usize;
+        st.daily_retries.retain(|_| {
+            let keep = !dead.contains(&position);
+            position += 1;
+            keep
+        });
+        *self = Self::new(&st.daily_retries);
+    }
+}
+
+/// Batched, non-blocking checkpoint writer for the daily retry loop. The 5MB
+/// serialisation and atomic write run on the blocking pool; one write is in
+/// flight at a time so checkpoints land in order.
+struct DailyRetryFlusher {
+    root: String,
+    dirty: usize,
+    last: std::time::Instant,
+    pending: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl DailyRetryFlusher {
+    fn new(root: &str) -> Self {
+        Self { root: root.to_string(), dirty: 0, last: std::time::Instant::now(), pending: None }
+    }
+    async fn changed(&mut self, ledger: &mut DailyRetryLedger, st: &mut UsUpdateState) {
+        self.dirty += 1;
+        let due = self.dirty >= DAILY_RETRY_FLUSH_BATCH || self.last.elapsed() >= DAILY_RETRY_FLUSH_INTERVAL;
+        // A write still in flight absorbs further changes; they ride the next flush
+        // instead of stalling dispatch behind the disk.
+        if due && self.pending.as_ref().is_none_or(|handle| handle.is_finished()) {
+            self.flush(ledger, st).await;
+        }
+    }
+    async fn flush(&mut self, ledger: &mut DailyRetryLedger, st: &mut UsUpdateState) {
+        if let Some(handle) = self.pending.take() {
+            let _ = handle.await;
+        }
+        ledger.compact(st);
+        let snapshot = st.clone();
+        let root = self.root.clone();
+        self.pending = Some(tokio::task::spawn_blocking(move || {
+            save_update_state(&root, &snapshot);
+            #[cfg(test)]
+            {
+                *DAILY_RETRY_FLUSHES.lock().unwrap().entry(root).or_default() += 1;
+            }
+        }));
+        self.dirty = 0;
+        self.last = std::time::Instant::now();
+    }
+    async fn finish(mut self, ledger: &mut DailyRetryLedger, st: &mut UsUpdateState) {
+        self.flush(ledger, st).await;
+        if let Some(handle) = self.pending.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+struct DailyRetryDone {
+    retry: UsDailyRetry,
+    sym: UsSymbol,
+    attempt_now: i64,
+    promote: bool,
+    result: Result<UpdatePeriodOutcome>,
+    unused: i64,
+}
+
 async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
     if !observe_ls_credentials(&state.data_root, "daily_retry", state.ls_auth.is_some()) {
         return;
@@ -5994,73 +6156,109 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
     }
     st.daily_retry_running = true;
     save_update_state(&state.data_root, &st);
-    let mut budget = RunBudget::new(max_calls);
-    for retry in due {
-        if budget.exhausted() || shutdown_gate::is_shutting_down(&state.data_root) || shutdown_gate::paused(&state.data_root) {
-            break;
-        }
-        // 레그 직전 판정(§3.3): 수집 대상에서 빠진 종목의 D 재시도는 부르지 않고 지운다.
-        if us_leg_removed(&state.data_root, &retry.symbol).is_some() {
-            st.daily_retries.retain(|entry| {
-                entry.symbol != retry.symbol || entry.trading_date != retry.trading_date
+    let budget = RunBudget::new(max_calls);
+    let limited = budget.limited;
+    let mut available = budget.remaining.max(0);
+    let mut ledger = DailyRetryLedger::new(&st.daily_retries);
+    let mut flusher = DailyRetryFlusher::new(&state.data_root);
+    let mut pending = due.into_iter().peekable();
+    let mut workers = futures::stream::FuturesUnordered::new();
+    let mut stop = false;
+    loop {
+        // Dispatch up to min(healthy keys, shared cap) concurrent retries; the
+        // gate inside update_symbol_period admits each one exactly once.
+        while !stop && pending.peek().is_some() {
+            if limited && available <= 0 {
+                break;
+            }
+            if shutdown_gate::is_shutting_down(&state.data_root) || shutdown_gate::paused(&state.data_root) {
+                stop = true;
+                break;
+            }
+            // Admission maps an unavailable capabilities response to zero keys and
+            // otherwise waits for the full leg window. Leave due entries untouched
+            // when the shared g3204 pool cannot admit a retry.
+            let healthy = ls.healthy_collection_keys(collection_tr("D")).await;
+            if healthy == 0 {
+                tracing::warn!(path = "daily_retry", error_class = "coordinator_capacity_unavailable",
+                    "us candle collection: provider_breaker");
+                stop = true;
+                break;
+            }
+            let concurrency = healthy.min(collection_gate::cap());
+            if workers.len() >= concurrency {
+                break;
+            }
+            let retry = pending.next().expect("peeked");
+            // 레그 직전 판정(§3.3): 수집 대상에서 빠진 종목의 D 재시도는 부르지 않고 지운다.
+            if us_leg_removed(&state.data_root, &retry.symbol).is_some() {
+                ledger.remove(&retry.symbol, &retry.trading_date);
+                flusher.changed(&mut ledger, &mut st).await;
+                continue;
+            }
+            let allowance = if limited {
+                let free = concurrency.saturating_sub(workers.len()).max(1);
+                (available / free as i64).max(1) as u32
+            } else {
+                0
+            };
+            available -= i64::from(allowance);
+            let state = &state;
+            workers.push(async move {
+                let sym = UsSymbol {
+                    security_key: None,
+                    symbol: retry.symbol.clone(),
+                    exchcd: retry.exchcd.clone(),
+                    exchange: retry.exchange.clone(),
+                    active: true,
+                    source: vec!["daily_retry".to_string()],
+                    extra: BTreeMap::new(),
+                };
+                let attempt_now = Utc::now().timestamp();
+                let settled_target = daily_storage_settled_date(attempt_now);
+                let promote = settled_target.as_str() >= retry.trading_date.as_str();
+                let storage_target = if promote {
+                    retry.trading_date.clone()
+                } else {
+                    // 20:00 전에는 당일 D를 canonical store에 쓰지 않는다.
+                    settled_target
+                };
+                let mut local_budget = RunBudget::new(allowance);
+                let result = update_symbol_period(
+                    state,
+                    UpdatePeriodRequest {
+                        completion: None,
+                        sym: &sym,
+                        period: "D",
+                        target_trading_date: &storage_target,
+                        bucket_id: &storage_target,
+                        observe_trading_date: Some(&retry.trading_date),
+                        daily_back_days: UPDATE_HOT_DAILY_BACK_DAYS,
+                        budget: &mut local_budget,
+                        max_physical_attempts: None,
+                        weekend_now: None,
+                    },
+                )
+                .await;
+                let unused = if limited { local_budget.remaining.max(0) } else { 0 };
+                DailyRetryDone { retry, sym, attempt_now, promote, result, unused }
             });
-            save_update_state(&state.data_root, &st);
-            continue;
         }
-        // Admission maps an unavailable capabilities response to zero keys and
-        // otherwise waits for the full leg window. Leave due entries untouched
-        // when the shared g3204 pool cannot admit a retry.
-        if ls.healthy_collection_keys(collection_tr("D")).await == 0 {
-            tracing::warn!(path = "daily_retry", error_class = "coordinator_capacity_unavailable",
-                "us candle collection: provider_breaker");
+        let Some(done) = futures::StreamExt::next(&mut workers).await else {
             break;
-        }
-        let sym = UsSymbol {
-            security_key: None,
-            symbol: retry.symbol.clone(),
-            exchcd: retry.exchcd.clone(),
-            exchange: retry.exchange.clone(),
-            active: true,
-            source: vec!["daily_retry".to_string()],
-            extra: BTreeMap::new(),
         };
-        let attempt_now = Utc::now().timestamp();
-        let settled_target = daily_storage_settled_date(attempt_now);
-        let promote = settled_target.as_str() >= retry.trading_date.as_str();
-        let storage_target = if promote {
-            retry.trading_date.as_str()
-        } else {
-            // 20:00 전에는 당일 D를 canonical store에 쓰지 않는다.
-            settled_target.as_str()
-        };
-        match update_symbol_period(
-            &state,
-            UpdatePeriodRequest {
-                completion: None,
-                sym: &sym,
-                period: "D",
-                target_trading_date: storage_target,
-                bucket_id: storage_target,
-                observe_trading_date: Some(&retry.trading_date),
-                daily_back_days: UPDATE_HOT_DAILY_BACK_DAYS,
-                budget: &mut budget,
-                max_physical_attempts: None,
-                weekend_now: None,
-            },
-        )
-        .await
-        {
+        available += done.unused;
+        let DailyRetryDone { retry, sym, attempt_now, promote, result, .. } = done;
+        match result {
             Ok(outcome) if promote && outcome.observed_target_row => {
-                st.daily_retries.retain(|entry| {
-                    entry.symbol != retry.symbol || entry.trading_date != retry.trading_date
-                });
+                ledger.remove(&retry.symbol, &retry.trading_date);
                 tracing::info!(
                     "us candle D retry 승격: {}/{} 익일 ET 09:30 정산 경계 이후 canonical 저장",
                     retry.symbol,
                     retry.trading_date
                 );
             }
-            Ok(outcome) => upsert_daily_retry(
+            Ok(outcome) => ledger.upsert(
                 &mut st,
                 &sym,
                 &retry.trading_date,
@@ -6068,15 +6266,19 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                 None,
                 attempt_now,
             ),
-            Err(error) if error.is::<collection_gate::CollectorsPaused>() => break,
+            Err(error) if error.is::<collection_gate::CollectorsPaused>() => {
+                stop = true;
+                continue;
+            }
             Err(error) if error.to_string() == "collection_window_exceeded" => {
                 tracing::warn!(path = "daily_retry", error_class = "coordinator_admission_wait",
                     "us candle collection: provider_breaker");
-                break;
+                stop = true;
+                continue;
             }
             Err(error) => {
                 let retry_error = error.to_string();
-                upsert_daily_retry(
+                ledger.upsert(
                     &mut st,
                     &sym,
                     &retry.trading_date,
@@ -6085,15 +6287,14 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                     attempt_now,
                 );
                 if stop_on_ls_collection_error("daily_retry", error) {
-                    break;
+                    stop = true;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         }
-        save_update_state(&state.data_root, &st);
+        flusher.changed(&mut ledger, &mut st).await;
     }
     st.daily_retry_running = false;
-    save_update_state(&state.data_root, &st);
+    flusher.finish(&mut ledger, &mut st).await;
 }
 
 fn spawn_due_daily_retries(state: Arc<EngineState>, max_calls: u32) -> bool {
@@ -11383,6 +11584,8 @@ mod tests {
 #[cfg(test)]
 #[path = "us_candle_store/resume_scheduler_tests.rs"]
 mod resume_scheduler_tests;
+#[cfg(test)]
+mod daily_retry_scale_tests;
 
 #[cfg(test)]
 mod resume_on_boot_tests {
