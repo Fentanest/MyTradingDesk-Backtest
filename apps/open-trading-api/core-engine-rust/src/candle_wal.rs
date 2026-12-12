@@ -3040,7 +3040,12 @@ mod tests {
     }
 
     fn pause_crash_child(root: &str, stage: u8) -> std::io::Result<()> {
-        fs::write(Path::new(root).join("stage-hit"), stage.to_string())?;
+        // Publish atomically: the parent polls this marker, so it must never
+        // observe a created-but-unwritten or partial file.
+        let marker = Path::new(root).join("stage-hit");
+        let staged = Path::new(root).join("stage-hit.tmp");
+        fs::write(&staged, stage.to_string())?;
+        fs::rename(&staged, &marker)?;
         loop {
             std::thread::park();
         }
@@ -3105,11 +3110,14 @@ mod tests {
         let old = format!("{DAY},100,101,99,100,100\n");
         fs::write(&path, &old).unwrap();
         drop(_ledger_owner);
+        // Kept outside `root` so it never joins the store/WAL directory scans.
+        let child_log = std::env::temp_dir().join(format!("n7d-crash-{stage}-{}.log", std::process::id()));
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "candle_wal::tests::crash_child", "--nocapture"])
             .env("N7D_FIXTURE_ROOT", &root)
             .env("N7D_FIXTURE_STAGE", stage.to_string())
             .stdout(Stdio::null())
+            .stderr(Stdio::from(fs::File::create(&child_log).unwrap()))
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -3128,7 +3136,12 @@ mod tests {
         // indefinitely, including when the parent timed out while descheduled.
         let killed = child.kill();
         let status = child.wait().unwrap();
-        assert!(hit, "child did not reach stage {stage} before deadline: {status}");
+        let child_stderr = fs::read_to_string(&child_log).unwrap_or_default();
+        let _ = fs::remove_file(&child_log);
+        assert!(
+            hit,
+            "child did not reach stage {stage} before deadline: {status}\nchild stderr:\n{child_stderr}"
+        );
         killed.unwrap();
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(9));

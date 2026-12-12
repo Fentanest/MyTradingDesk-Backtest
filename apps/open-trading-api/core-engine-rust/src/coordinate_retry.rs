@@ -2034,4 +2034,55 @@ mod tests {
         provider_server.abort();
         let _ = std::fs::remove_dir_all(root);
     }
+
+    /// N14-D single-send guard for the coordinator's HTTP 200 envelope that
+    /// carries a broker `status: 503` throttle (distinct from a raw HTTP 503).
+    #[tokio::test]
+    async fn n14_d_http_200_envelope_with_broker_503_is_one_send_and_throttle_failure() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let captured = seen.clone();
+        let app = axum::Router::new().route(
+            "/v2/execute",
+            axum::routing::post(move |Json(request): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    captured.lock().unwrap().push(request.clone());
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "request_id":request["request_id"], "tr":"g3204", "status":503,
+                            "headers":{}, "payload":{"rsp_cd":"IGW00201"},
+                            "sent_at":"2026-09-05T00:10:01Z", "attempts":1,
+                            "result":"throttle", "outcome_unknown":false, "retryable":true,
+                            "error":null
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = crate::ls_rest::LsAuth::test_fixture_at(&format!("http://{address}"));
+        let body = json!({"g3204InBlock":{"keysymbol":"82N14DY","gubun":"5","qrycnt":1,
+            "sdate":"20260901","edate":"20260904","cts_date":""}});
+        let error = crate::ls_rest::single_send_scope(client.call_ingestion_page(
+            "g3204", body, "", false,
+        ))
+        .await
+        .err()
+        .expect("broker 503 envelope must fail the page");
+        let message = error.to_string();
+        assert!(
+            message.contains("g3204 throttled/errored after central retry policy"),
+            "{message}"
+        );
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1, "no retry storm after a 200-envelope 503");
+        assert_eq!(requests[0]["max_physical_attempts"], 1);
+        drop(requests);
+        server.abort();
+    }
 }

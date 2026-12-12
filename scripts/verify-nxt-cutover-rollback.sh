@@ -89,13 +89,27 @@ install_rust_harness() {
         >> "$crate/Cargo.toml"
 }
 
+# `go test -run` exits 0 with "[no tests to run]" when nothing matches; require
+# that the pinned reader test really ran and passed.
+assert_go_reader_ran() {
+    local out=$1
+    if grep -q '\[no tests to run\]' "$out" \
+        || ! grep -Eq '^=== RUN[[:space:]]+TestWf2PinnedCutoverReader$' "$out" \
+        || ! grep -Eq '^--- PASS:[[:space:]]+TestWf2PinnedCutoverReader\b' "$out"; then
+        echo "W_F2_CHECK FAIL: go test did not run and pass TestWf2PinnedCutoverReader (0 tests or no PASS)" >&2
+        return 1
+    fi
+}
+
 run_go_reader() {
     local archived_repo=$1
     local revision=$2
     local contract=$3
     local expected_status=$4
     local expected_hash=$5
-    (
+    local go_out
+    go_out=$(mktemp)
+    if ! (
         cd "$archived_repo/apps/open-trading-api/api-gateway-go"
         CANDLE_SLOT_CONTRACT_DIR="$contract" \
         W_F2_DATA_ROOT="$data_root" \
@@ -103,7 +117,14 @@ run_go_reader() {
         W_F2_EXPECT_NXT_STATUS="$expected_status" \
         W_F2_EXPECT_CONTRACT_SHA256="$expected_hash" \
             go test ./handlers -run '^TestWf2PinnedCutoverReader$' -count=1 -v
-    )
+    ) 2>&1 | tee "$go_out"; then
+        rm -f "$go_out"
+        return 1
+    fi
+    local rc=0
+    assert_go_reader_ran "$go_out" || rc=$?
+    rm -f "$go_out"
+    return "$rc"
 }
 
 run_rust_reader() {
