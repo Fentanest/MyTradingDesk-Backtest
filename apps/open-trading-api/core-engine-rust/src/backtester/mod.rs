@@ -23,7 +23,7 @@ mod validation;
 
 #[cfg(test)]
 pub(crate) use data_loader::load_candle_map;
-pub(crate) use data_loader::load_candle_map_with_requirements;
+pub(crate) use data_loader::load_candle_map_with_cache;
 pub(crate) use data_loader::prepare_bar_settlements;
 pub use engine::{run, run_with_series};
 pub(crate) use historical::{unsupported_reason as historical_unsupported_reason, validate_document as validate_historical_document};
@@ -285,27 +285,28 @@ impl RunRequest {
         self.market_label() == "us"
     }
 
-    /// 이 종목의 수수료율(매수·매도).
-    pub fn commission_rate_for(&self, symbol: &str) -> f64 {
+    /// 이 종목의 수수료율(매수·매도). 비용표가 요청 종목을 덮지 않으면 오류.
+    pub fn commission_rate_for(&self, symbol: &str) -> Result<f64, String> {
         match &self.costs {
-            Some(costs) => *costs
+            Some(costs) => costs
                 .commission_rates
                 .get(symbol)
-                .expect("resolved costs cover every requested symbol"),
-            None => self.commission_rate,
+                .copied()
+                .ok_or_else(|| format!("COMMISSION_RATE_UNAVAILABLE: {symbol}")),
+            None => Ok(self.commission_rate),
         }
     }
 
     /// 이 종목·체결일 매도의 세금·규제 비용(원장 단위): 국장은 증권거래세·농특세
-    /// 각각 절사, 미장은 SEC + TAF(센트 올림).
-    pub fn sell_charge_units(&self, symbol: &str, trading_date: &str, gross_units: i64, quantity: i64, scale: i64) -> i64 {
+    /// 각각 절사, 미장은 SEC + TAF(센트 올림). 기간표를 벗어나면 오류.
+    pub fn sell_charge_units(&self, symbol: &str, trading_date: &str, gross_units: i64, quantity: i64, scale: i64) -> Result<i64, String> {
         match &self.costs {
             Some(costs) if costs.us_sell_fees.is_some() => costs.us_sell_fee_units(symbol, trading_date, gross_units, quantity, scale),
             Some(costs) => {
-                let (securities, rural) = costs.sell_taxes(symbol, trading_date);
-                portfolio::ledger_charge(gross_units, securities) + portfolio::ledger_charge(gross_units, rural)
+                let (securities, rural) = costs.sell_taxes(symbol, trading_date)?;
+                Ok(portfolio::ledger_charge(gross_units, securities) + portfolio::ledger_charge(gross_units, rural))
             }
-            None => portfolio::ledger_charge(gross_units, self.tax_rate),
+            None => Ok(portfolio::ledger_charge(gross_units, self.tax_rate)),
         }
     }
 

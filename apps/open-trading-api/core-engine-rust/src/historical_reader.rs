@@ -412,6 +412,7 @@ pub(crate) struct HistoricalCacheMetrics {
     pub rejections: u64,
 }
 
+#[derive(Clone)]
 pub(crate) struct HistoricalCandleCache {
     inner: Arc<Mutex<HistoricalCacheState>>,
     budget: crate::candle_cache_budget::SharedCandleBudget,
@@ -610,6 +611,7 @@ impl HistoricalCandleCache {
         Ok((pinned, generation))
     }
 
+    #[allow(dead_code)] // Observed by the regression tests and the standalone release harness.
     pub(crate) fn metrics(&self) -> HistoricalCacheMetrics {
         let state = self.inner.lock().unwrap();
         let budget = self.budget.metrics();

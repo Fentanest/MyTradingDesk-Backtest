@@ -114,7 +114,7 @@ async fn krus4_target_missing_auxiliary_store_is_reported_and_received_rows_need
     let plan = prepared("QQQ", "us", "1d");
     let state = f.state();
     // A genuinely absent auxiliary store is reported as such.
-    let missing = execute_backtest(&state, &req, None, None, Some(plan.clone())).await.unwrap_err();
+    let missing = execute_backtest(&state, &req, None, None, Some(plan.clone())).unwrap_err();
     assert!(missing.starts_with("historical_data_unavailable:")
         && missing.contains("backfill request rejected"), "{missing}");
     // A received row is used as it is: no row proof and no calendar ledger needed.
@@ -123,10 +123,10 @@ async fn krus4_target_missing_auxiliary_store_is_reported_and_received_rows_need
     row.source = "ls".into(); row.price_basis = "provider_official".into();
     row.proof_id = "a".repeat(64); row.seal();
     f.write("candle-store/us/D/QQQ.csv", &row.encode());
-    let unproved = execute_backtest(&state, &req, None, None, Some(plan.clone())).await.unwrap();
+    let unproved = execute_backtest(&state, &req, None, None, Some(plan.clone())).unwrap();
     assert_eq!(buys(&unproved), 1, "auxiliary close=200 buys; primary close=50 cannot: {:?}", unproved.trades);
     std::fs::remove_file(f.root.join("shared/market-calendar/market-ledger.json")).unwrap();
-    let no_calendar = execute_backtest(&state, &req, None, None, Some(plan)).await.unwrap();
+    let no_calendar = execute_backtest(&state, &req, None, None, Some(plan)).unwrap();
     assert_eq!(buys(&no_calendar), 1, "{:?}", no_calendar.trades);
 }
 
@@ -142,13 +142,13 @@ async fn degate_unreadable_comparison_benchmark_only_drops_the_curve_with_a_noti
     row.source = "ls".into(); row.price_basis = "provider_official".into(); row.seal();
     f.write("candle-store/index/us/D/SPI@SPX.csv", &row.encode());
     let state = f.state();
-    let result = execute_backtest(&state, &req, None, None, Some(prepared("QQQ", "us", "1d"))).await.unwrap();
+    let result = execute_backtest(&state, &req, None, None, Some(prepared("QQQ", "us", "1d"))).unwrap();
     assert_eq!(result.trades.iter().filter(|t| t.direction == "Buy").count(), 1);
     assert!(result.benchmark_curve.is_none());
     assert!(result.data_warnings.iter().any(|w| w.contains("비교 곡선 없이 실행")), "{:?}", result.data_warnings);
     // No benchmark file at all: also runs, without a curve.
     std::fs::remove_file(f.root.join("candle-store/index/us/D/SPI@SPX.csv")).unwrap();
-    let none = execute_backtest(&state, &req, None, None, Some(prepared("QQQ", "us", "1d"))).await.unwrap();
+    let none = execute_backtest(&state, &req, None, None, Some(prepared("QQQ", "us", "1d"))).unwrap();
     assert_eq!(none.trades.iter().filter(|t| t.direction == "Buy").count(), 1);
     assert!(none.benchmark_curve.is_none());
     assert_eq!(none.data_warnings.iter().filter(|w|w.contains("비교 곡선 없이 실행")).count(),1,"{:?}",none.data_warnings);
@@ -211,7 +211,6 @@ async fn c2_fix_missing_comparison_must_emit_notice() {
         None,
         Some(prepared("QQQ", "us", "1d")),
     )
-    .await
     .unwrap();
     assert_eq!(
         result

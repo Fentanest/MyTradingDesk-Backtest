@@ -223,9 +223,10 @@ pub(crate) fn run_single_symbol(
     sell: Option<&Condition>,
     graph_plan: Option<&RuntimeGraphPlan>,
     series_context: Option<&RuntimeSeriesContext>,
+    session_definition: Option<&crate::session_evaluation::SessionDefinition>,
     req: &RunRequest,
     candle_interval: CandleInterval,
-) -> (BTreeMap<String, f64>, SymbolStats) {
+) -> Result<(BTreeMap<String, f64>, SymbolStats), String> {
     let feature_rows = req
         .feature_observations
         .get(symbol)
@@ -256,11 +257,6 @@ pub(crate) fn run_single_symbol(
     // Restrict changed session history semantics to historical replay, preserving WTS.
     row.graph_state.insert("__historical_replay".into(), true.into());
     row.graph_state.insert("__historical_date_bars".into(), (!candle_interval.is_intraday()).into());
-    let session_definition = req.session.as_deref().and_then(|session| {
-        crate::session_evaluation::SessionContracts::load()
-            .ok()
-            .and_then(|contracts| contracts.session(session).cloned().ok())
-    });
     let terminal_day = req
         .membership_evidence
         .iter()
@@ -295,10 +291,14 @@ pub(crate) fn run_single_symbol(
                     utc.format("%Y%m%d").to_string()
                 }
             })
-            .unwrap_or_default();
-        let fill_tick = |price| if req.is_us() { 0.0 } else {
+            .ok_or_else(|| format!("CANDLE_TIMESTAMP_UNSUPPORTED: {symbol} {}", candle.ts))?;
+        let fill_tick = |price| -> Result<f64, String> {
+            if req.is_us() { return Ok(0.0); }
             let date = format!("{}-{}-{}", &candle_day[..4], &candle_day[4..6], &candle_day[6..]);
-            super::krx_tick::tick_size(price, &date, &req.krx_instruments[symbol]).expect("preflight tick metadata/date")
+            let instrument = req.krx_instruments.get(symbol)
+                .ok_or_else(|| format!("KRX_TICK_METADATA_UNAVAILABLE: {symbol}"))?;
+            super::krx_tick::tick_size(price, &date, instrument)
+                .map_err(|error| error.to_string())
         };
         let candle_key = candle_time_key_for_market(candle.ts, candle_interval, req.is_us());
         let book = req
@@ -334,8 +334,12 @@ pub(crate) fn run_single_symbol(
         let history = &candles[..=index];
         // ROAD-DATA-3/LOOP-4: the availability timestamp is the only admission
         // clock. Later revisions and future news/fundamentals remain invisible.
-        let settled_at = req.bar_settlements.get(&candle.ts).copied()
-            .unwrap_or_else(|| super::data_loader::bar_available_at(req, candle.ts).expect("validated replay clock"));
+        let settled_at = req
+            .bar_settlements
+            .get(&candle.ts)
+            .copied()
+            .map(Ok)
+            .unwrap_or_else(|| super::data_loader::bar_available_at(req, candle.ts))?;
         let fundamentals = crate::backtester::point_in_time_features(feature_rows, settled_at);
         if position_qty > 0 {
             row.strategy_peak_price = Some(
@@ -358,7 +362,7 @@ pub(crate) fn run_single_symbol(
         } else {
             sync_builtin_state_from_price(&mut row, None);
         }
-        let submission_date = super::data_loader::bar_trading_date(req, candle.ts).expect("validated bar date");
+        let submission_date = super::data_loader::bar_trading_date(req, candle.ts)?;
         if submission_date != daily_date { daily_date = submission_date; daily_buys = 0; }
         let regime = regimes.as_ref().map(|r| r[index]);
         let bull = regime.and_then(|r| r.bull);
@@ -377,7 +381,7 @@ pub(crate) fn run_single_symbol(
         let mut graph_position_adjustment = false;
         // U8: domestic stored minutes use interval-end labels; US minutes use
         // interval-start labels. Both clocks use the bar end, without calendar proof.
-        let local_minutes = session_definition.as_ref()
+        let local_minutes = session_definition
             .and_then(|definition| definition.local_minutes(settled_at).ok());
         let priority_exit = graph_plan.and_then(|plan|
             plan.risk.policy.priority_exit(position_qty, close, local_minutes));
@@ -386,7 +390,7 @@ pub(crate) fn run_single_symbol(
         let mut signal = if let Some(reason) = forced_reason {
             strategy::SignalResult { code:symbol.into(), name:symbol.into(), action:Action::Sell, strength:-1.0, reason:reason.into() }
         } else if let Some(plan) = graph_plan {
-            let context = session_definition.as_ref().and_then(|definition| {
+            let context = session_definition.and_then(|definition| {
                 // Intraday: the real bar settlement is the evaluation clock, so
                 // a boundary fires only on the bar that actually reaches it.
                 // Daily+: one bar per day cannot separate open from close, so
@@ -408,7 +412,7 @@ pub(crate) fn run_single_symbol(
                 };
                 Some(
                     crate::session_evaluation::SessionEvaluationContext::injected(
-                        definition.clone(),
+                        (*definition).clone(),
                         trading_date,
                         crate::session_evaluation::SessionCalendarState::KnownOpen { axes: vec![] },
                         evaluation_at,
@@ -516,10 +520,10 @@ pub(crate) fn run_single_symbol(
                     })
                     .unwrap_or(0.0)
                 } else {
-                    market_fill_price(close, req.slippage, true, req.is_us(), fill_tick(close))
+                    market_fill_price(close, req.slippage, true, req.is_us(), fill_tick(close)?)
                 };
                 let fill = ledger_price(reference_price, scale) as f64 / scale as f64;
-                let unit_cost = fill * (1.0 + req.commission_rate_for(symbol));
+                let unit_cost = fill * (1.0 + req.commission_rate_for(symbol)?);
                 let affordable = if unit_cost > 0.0 {
                     (cash / unit_cost).floor() as i64
                 } else {
@@ -567,7 +571,7 @@ pub(crate) fn run_single_symbol(
                                 let fill = ledger_price(book_vwap, scale) as f64 / scale as f64;
                                 let gross_units = ledger_price(fill, scale) * qty;
                     let gross = gross_units as f64 / scale as f64;
-                                let fee_units = ledger_charge(gross_units, req.commission_rate_for(symbol));
+                                let fee_units = ledger_charge(gross_units, req.commission_rate_for(symbol)?);
                                 let fee = fee_units as f64 / scale as f64;
                                 let total = (gross_units + fee_units) as f64 / scale as f64;
                                 if total <= cash {
@@ -624,7 +628,7 @@ pub(crate) fn run_single_symbol(
                     // 거래마다 쌓여, 수백 거래 뒤 `floor(현금 ÷ 주당비용)`
                     // 경계에서 1주가 갈렸다(619거래 중 4건 실측). 절사하면
                     // 현금이 정수로 유지되어 잔차가 원천적으로 없다.
-                    let fee_units = ledger_charge(gross_units, req.commission_rate_for(symbol));
+                    let fee_units = ledger_charge(gross_units, req.commission_rate_for(symbol)?);
                     let fee = fee_units as f64 / scale as f64;
                     let total = (gross_units + fee_units) as f64 / scale as f64;
                     cash -= total;
@@ -705,17 +709,18 @@ pub(crate) fn run_single_symbol(
                         })
                         .map(|_| candle.open)
                         .unwrap_or(close);
+                    let sell_tick = fill_tick(stop_reference)?;
                     let fill = book_vwap.unwrap_or_else(|| {
-                        market_fill_price(stop_reference, req.slippage, false, req.is_us(), fill_tick(stop_reference))
+                        market_fill_price(stop_reference, req.slippage, false, req.is_us(), sell_tick)
                     });
                     let fill = ledger_price(fill, scale) as f64 / scale as f64;
                     let gross_units = ledger_price(fill, scale) * qty;
                     let gross = gross_units as f64 / scale as f64;
                     // 수수료·거래세 **각각** 원 미만 절사(KRX 실무). 매도세는 종목의
                     // 체결일 기간표(ETF·ETN 0), 미장은 거래세 대신 SEC·TAF(센트 올림).
-                    let fee_units = ledger_charge(gross_units, req.commission_rate_for(symbol));
+                    let fee_units = ledger_charge(gross_units, req.commission_rate_for(symbol)?);
                     let trading_date = format!("{}-{}-{}", &candle_day[..4], &candle_day[4..6], &candle_day[6..]);
-                    let tax_units = req.sell_charge_units(symbol, &trading_date, gross_units, qty, scale);
+                    let tax_units = req.sell_charge_units(symbol, &trading_date, gross_units, qty, scale)?;
                     let fee = fee_units as f64 / scale as f64;
                     let tax = tax_units as f64 / scale as f64;
                     let net_units = gross_units - fee_units - tax_units;
@@ -815,7 +820,7 @@ pub(crate) fn run_single_symbol(
     // 마지막 값을 `cash` 로 덮어쓰던 것도 함께 없앤다.
     let _ = last_ts;
 
-    (curve, stats)
+    Ok((curve, stats))
 }
 
 #[cfg(test)]
@@ -882,6 +887,8 @@ mod fill_price_tests {
             ..RunRequest::default()
         };
         let kst_close = kst_open + (15 * 60 + 30 - 9 * 60) * 60;
+        let session = crate::session_evaluation::SessionContracts::load().unwrap()
+            .session("J").unwrap().clone();
         let run = |interval: CandleInterval, label: &str, stamps: &[i64], trigger: &str| {
             let candles: Vec<_> = stamps
                 .iter()
@@ -890,8 +897,8 @@ mod fill_price_tests {
             let request = RunRequest { interval: label.into(), ..request.clone() };
             run_single_symbol(
                 "005930", request.initial_capital, &candles, None, None,
-                Some(&session_trigger_plan(trigger)), None, &request, interval,
-            ).1.trades.len()
+                Some(&session_trigger_plan(trigger)), None, Some(&session), &request, interval,
+            ).unwrap().1.trades.len()
         };
         for trigger in ["session_open", "session_close"] {
             assert_eq!(run(CandleInterval::Daily, "1d", &[daily_stamp], trigger), 1, "1d/{trigger}");
@@ -954,7 +961,9 @@ mod fill_price_tests {
         };
         let symbol = if market == "kr" { "005930" } else { "AAPL" };
         let interval = request.candle_interval().unwrap();
-        let (_, stats) = run_single_symbol(symbol, request.initial_capital, &candles, None, None, Some(plan), None, &request, interval);
+        let session_definition = crate::session_evaluation::SessionContracts::load().unwrap()
+            .session(session).unwrap().clone();
+        let (_, stats) = run_single_symbol(symbol, request.initial_capital, &candles, None, None, Some(plan), None, Some(&session_definition), &request, interval).unwrap();
         stats.trades.iter().map(|t| if t.direction == "Buy" { 'B' } else { 'S' }).collect()
     }
 
@@ -1111,9 +1120,25 @@ strategy:
         let bar = Candle::new(midnight, 100., 100., 100., 100., 1000.);
         // The raw portfolio test isolates the clock after execution preflight.
         let (_, stats) = run_single_symbol(
-            "AAPL", 10000., &[bar], None, None, Some(&plan), None, &req, CandleInterval::Daily,
-        );
+            "AAPL", 10000., &[bar], None, None, Some(&plan), None, None, &req, CandleInterval::Daily,
+        ).unwrap();
         assert_eq!(stats.trades.len(), 1);
         assert_eq!(stats.trades[0].price, 100.);
+    }
+
+    /// BT #92: 비정상 candle.ts 는 `&candle_day[..4]` 슬라이싱 패닉이 아니라 오류다.
+    #[test]
+    fn bt92_invalid_candle_timestamp_returns_error_instead_of_panicking() {
+        let request = RunRequest {
+            krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
+            market: "kr".into(), venue: Some("krx".into()),
+            initial_capital: 1_000_000.0, ..Default::default()
+        };
+        let candles = [Candle::new(i64::MAX, 100., 100., 100., 100., 10.)];
+        let error = run_single_symbol(
+            "005930", request.initial_capital, &candles, None, None, None, None, None,
+            &request, CandleInterval::Daily,
+        ).unwrap_err();
+        assert!(error.starts_with("CANDLE_TIMESTAMP_UNSUPPORTED"), "{error}");
     }
 }
