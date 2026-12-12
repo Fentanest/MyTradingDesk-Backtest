@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -89,7 +90,12 @@ class JobStore:
         self.cleanup()
 
     def _job_path(self, job_id: str) -> Path:
-        return _JOB_STORE_DIR / f"{job_id}.json"
+        if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", job_id):
+            raise ValueError("잘못된 job_id입니다.")
+        path = _JOB_STORE_DIR / f"{job_id}.json"
+        if not path.resolve().is_relative_to(_JOB_STORE_DIR.resolve()):
+            raise ValueError("잘못된 job_id입니다.")
+        return path
 
     def save(self, job: BacktestJob) -> None:
         self._cache[job.job_id] = job
@@ -123,7 +129,10 @@ class JobStore:
     def get(self, job_id: str) -> Optional[BacktestJob]:
         if job_id in self._cache:
             return self._cache[job_id]
-        path = self._job_path(job_id)
+        try:
+            path = self._job_path(job_id)
+        except ValueError:
+            return None
         if not path.exists():
             return None
         try:

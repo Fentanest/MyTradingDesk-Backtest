@@ -1,13 +1,13 @@
 version: "1.0"
 
 metadata:
-  name: "강한 종가 (Strong Close - IBS)"
-  description: "Internal Bar Strength가 높으면(종가가 고가 근처) 매수, 낮으면 매도"
-  author: "kis_backtest"
+  name: "강한 종가"
+  description: "하루 범위 안에서 종가 위치(0=저가, 1=고가)가 0.8 이상이면 매수, 0.2 미만이면 매도 (손절 5%)"
+  author: "기본 제공"
   tags:
-    - momentum
-    - strong_close
-    - ibs
+    - "모멘텀"
+    - "강한 종가"
+    - "종가 위치"
 
 strategy:
   id: strong_close
@@ -20,12 +20,6 @@ strategy:
       max: 0.99
       type: float
       description: "최소 종가 비율 (IBS 임계치)"
-    stop_loss_pct:
-      default: 5.0
-      min: 1.0
-      max: 15.0
-      type: float
-      description: "손절 %"
 
   indicators:
     - id: ibs

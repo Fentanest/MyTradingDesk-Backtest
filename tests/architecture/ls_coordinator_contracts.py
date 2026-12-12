@@ -157,6 +157,8 @@ def test_deployment_tree_has_one_ls_rest_domain_and_credential_owner():
         "tests/architecture/compose_contracts.py",
         "tests/architecture/ls_coordinator_contracts.py",
         "tests/architecture/mk4_kis_pool_contracts.py",
+        # 분류 시험 — 키 이름과 명백한 가짜 값만, 실제 값을 읽거나 보내지 않음.
+        "tests/architecture/public_push_contracts.py",
     }
     # MK-1 numbered keys serve WS and the closed REST chart pool under one owner.
     assert ws_credential_owners == {

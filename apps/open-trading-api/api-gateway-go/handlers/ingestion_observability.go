@@ -19,6 +19,9 @@ import (
 
 func ingestionObservationProxy(d *Deps, route string) fiber.Handler {
 	return func(c *fiber.Ctx) error {
+		if d == nil {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"code": "gateway_unavailable"}})
+		}
 		query := string(c.Request().URI().QueryString())
 		values, err := url.ParseQuery(query)
 		allowed := map[string]bool{}

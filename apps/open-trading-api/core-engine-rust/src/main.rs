@@ -1194,18 +1194,25 @@ fn extract_yaml(body: &str) -> String {
     body.to_string()
 }
 
+/// 단조 증가 카운터를 함께 넣어 밀리초/나노초가 겹쳐도 job_id 가 유일하다.
+static BACKTEST_JOB_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn new_backtest_job_id() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    format!("bt-{nanos}")
+    let seq = BACKTEST_JOB_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("bt-{nanos}-{seq}")
 }
 
 pub(crate) fn load_strategy_doc(
     state: &EngineState,
     id: &str,
 ) -> anyhow::Result<parser::KisStrategy> {
+    if !strategy_build::is_valid_strategy_id(id) {
+        anyhow::bail!("invalid strategy_id: {}", id);
+    }
     for path in strategy_candidates(&state.data_root, id) {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             return parser::parse_yaml_str(&raw).map_err(|e| anyhow::anyhow!(e.to_string()));
@@ -1455,5 +1462,22 @@ strategy:
             .expect("saved strategy")
             .expect("saved graph");
         assert_eq!(graph_runtime::model::live_only_entry_triggers(&saved_plan), vec!["quote_tick"]);
+    }
+
+    /// BT #92: 밀리초가 겹쳐도 job_id 는 유일하다(동시 생성 포함).
+    #[test]
+    fn bt92_new_backtest_job_ids_are_unique_across_threads() {
+        let handles = (0..8)
+            .map(|_| std::thread::spawn(|| (0..500).map(|_| new_backtest_job_id()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        let mut ids = handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        let total = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), total);
+        assert!(ids.iter().all(|id| id.starts_with("bt-")));
     }
 }

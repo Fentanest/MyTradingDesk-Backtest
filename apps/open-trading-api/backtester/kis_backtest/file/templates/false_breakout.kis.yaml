@@ -1,14 +1,14 @@
 version: "1.0"
 
 metadata:
-  name: "추세 돌파 후 이탈 (False Breakout)"
-  description: "N일 고점을 돌파한 후 다시 하락하면 매도하는 반전 전략"
-  author: "kis_backtest"
+  name: "추세 돌파 후 이탈"
+  description: "종가가 직전 20일 최고가(고가 기준)를 상향 돌파하면 매수, 다시 그 아래로 내려오면 매도 (손절 3%)"
+  author: "기본 제공"
   tags:
-    - trend
-    - breakout
-    - false_breakout
-    - reversal
+    - "추세"
+    - "돌파"
+    - "돌파 실패"
+    - "반전"
 
 strategy:
   id: false_breakout
@@ -21,24 +21,14 @@ strategy:
       max: 60
       type: int
       description: "전고점 계산 기간"
-    exit_days:
-      default: 3
-      min: 1
-      max: 10
-      type: int
-      description: "이탈 확인 일수"
-    stop_loss_pct:
-      default: 3.0
-      min: 1
-      max: 10
-      type: float
-      description: "손절 %"
 
+  # 직전 N개 완성봉의 최고 고가(오늘 봉 제외, offset_bars: 1) — 오늘 종가를 포함한 최고가와 비교하면 돌파가 성립하지 않는다.
   indicators:
-    - id: max
+    - id: highest_high
       alias: prev_high
       params:
-        period: $lookback
+        lookback_bars: $lookback
+        offset_bars: 1
 
   entry:
     logic: AND

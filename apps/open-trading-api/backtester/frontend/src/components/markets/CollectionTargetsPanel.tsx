@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { CapacityProjectionCard } from "./CapacityProjectionCard";
 import { candlePeriodLabel, candleMarketLabel, coordinateStateLabel } from "@/lib/api/ingestion-observability";
 import { ApiError } from "@/lib/api/client";
 import { changeTargets, coordinateLabels, displayTargetSymbol, getStoredData, getTargetProgress, getTargets, getTrash, searchTargetSymbols, type Action, type BatchResult, type DataPage, type Market, type MinutePolicyChange, type TargetView, type TrashPage } from "@/lib/api/collection-targets";
@@ -227,8 +228,8 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
               </div>
               {periods.length === 0 && <p>수집 주기를 하나 이상 선택하세요.</p>}
             </fieldset>}
-            {scenario && <CallBudget scenario={scenario} />}
           </>}
+        <CapacityProjectionCard market={market} projection={targets?.capacity_projection} scenario={scenario} />
       </section>
       {targets?.targets.mode === "all" && <p>전체 모드 · 종목 원본 목록에서 수집 제외·휴지통 종목을 뺀 대상입니다. 지정 목록은 별도로 보존됩니다.</p>}
       <form onSubmit={search} style={rowStyle}><input className="ds-input" aria-label="수집 종목 검색" placeholder="종목명·코드" value={query} onChange={e => { setQuery(e.target.value); setMatches([]); setNotice(""); searchSequence.current++; }} /><button className="ds-btn" disabled={searching || !query.trim()}>검색</button></form>
@@ -309,16 +310,3 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
   </section>;
 }
 
-
-function CallBudget({ scenario }: { scenario: NonNullable<TargetView["call_budget_scenario"]> }) {
-  const hours = (calls: number) => (calls * scenario.seconds_per_call / 3600).toFixed(1);
-  const min = scenario.seven_period_calls_per_day_min;
-  const max = scenario.seven_period_calls_per_day_max;
-  return <div className="ds-muted">
-    <p><strong>추정 시나리오 · SLA 아님</strong></p>
-    <p>{scenario.symbols.toLocaleString()}종목 · 7주기 기준 거래일당 {min.toLocaleString()}–{max.toLocaleString()}회 호출.
-      단일 키로 호출당 {scenario.seconds_per_call.toFixed(2)}초 적용 시 {hours(min)}–{hours(max)}시간.</p>
-    <p>120·240분을 더한 9주기는 거래일당 {scenario.nine_period_additional_calls_per_day.toLocaleString()}회 추가.
-      재시도·겹침 등 추정 보정계수 {scenario.overhead_factor}.</p>
-  </div>;
-}

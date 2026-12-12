@@ -7,6 +7,7 @@ Docs:
 """
 
 import logging
+from html import escape as html_escape
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Union, TYPE_CHECKING
@@ -122,7 +123,7 @@ class PortfolioReportGenerator:
         now = datetime.now().strftime("%Y-%m-%d %H:%M")
         return f"""
         <header class="report-header">
-            <h1>{title}</h1>
+            <h1>{html_escape(str(title), quote=True)}</h1>
             <p class="report-date">생성일시: {now}</p>
         </header>
         """
@@ -260,7 +261,7 @@ class PortfolioReportGenerator:
             max_sharpe = frontier.loc[max_idx]
             
             weights_str = ", ".join([
-                f"{symbol_names.get(s, s)}: {max_sharpe.get(f'weight_{s}', 0):.1%}"
+                f"{html_escape(str(symbol_names.get(s, s)), quote=True)}: {max_sharpe.get(f'weight_{s}', 0):.1%}"
                 for s in metrics.weights.index
             ])
             
@@ -339,8 +340,8 @@ class PortfolioReportGenerator:
             
             rows.append(f"""
                 <tr>
-                    <td>{name}</td>
-                    <td>{symbol}</td>
+                    <td>{html_escape(str(name), quote=True)}</td>
+                    <td>{html_escape(str(symbol), quote=True)}</td>
                     <td>{weight:.1%}</td>
                     <td class="{'positive' if ret > 0 else 'negative'}">{ret:+.2%}</td>
                     <td>{vol:.2%}</td>
@@ -385,7 +386,7 @@ class PortfolioReportGenerator:
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{title}</title>
+    <title>{html_escape(str(title), quote=True)}</title>
     <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
     <style>
         {self._get_css()}

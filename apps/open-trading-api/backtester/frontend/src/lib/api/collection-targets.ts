@@ -18,6 +18,27 @@ type CallBudgetScenario = {
   seconds_per_call: number;
   overhead_factor: number;
 };
+type CapacityDaily = { estimated_seconds: number; pct_of_window: number; fits_budget: boolean; max_symbols_in_budget: number };
+type CapacityMinute = {
+  min_seconds: number; max_seconds: number; min_pct_of_window: number; max_pct_of_window: number;
+  fits_budget_min: boolean; fits_budget_max: boolean;
+  max_symbols_in_budget_conservative: number | null; max_symbols_in_budget_optimistic: number | null;
+};
+type CapacityCalls = { calls_per_symbol?: number; estimated_calls?: number; min_calls_per_symbol?: number; max_calls_per_symbol?: number; min_calls?: number; max_calls?: number };
+export type CapacityProjection = {
+  non_sla_estimate?: boolean;
+  market?: Market;
+  provider_label?: string;
+  effective_daily_symbols: number;
+  effective_minute_symbols: number;
+  active_minute_periods: string[];
+  budget_seconds?: number;
+  daily?: CapacityCalls;
+  minute?: CapacityCalls;
+  daily_g3204?: CapacityCalls;
+  minute_g3203?: CapacityCalls;
+  by_key_count: { keys: number; daily?: CapacityDaily; minute?: CapacityMinute; daily_g3204?: CapacityDaily; minute_g3203?: CapacityMinute }[];
+};
 export type Targets = MinuteSettings & { version: number; mode: "all" | "list"; symbols: { code: string; exchange?: string }[]; updated_at: string };
 export type TargetView = MinuteSettings & {
   targets: Targets;
@@ -26,6 +47,7 @@ export type TargetView = MinuteSettings & {
   effective_minute_count?: number;
   minute_supported_periods?: string[];
   call_budget_scenario?: CallBudgetScenario | null;
+  capacity_projection?: CapacityProjection | null;
   progress?: { symbols: { code: string; state: string; requests: { market: string; timeframe: string; state: string; progress_percent: number | null }[] }[] };
 };
 type CandleCoordinate = { coordinate: string; timeframe?: string | null };
@@ -132,4 +154,38 @@ export async function changeTargets(market: Market, token: string, action: Actio
     ...envelope,
     ...(normalized.kind === "mode" ? { mode: normalized.mode } : { codes: normalized.codes }),
   }, { headers: authorization });
+}
+
+export type CapacitySeverity = "ok" | "warn" | "over";
+export function formatDurationHours(seconds: number) {
+  return seconds >= 3600 ? `${(seconds / 3600).toFixed(1)}시간` : `${Math.round(seconds / 60)}분`;
+}
+/** Canonical `daily`/`minute` first; older US-only responses used `daily_g3204`/`minute_g3203`. */
+export function capacityRows(projection: CapacityProjection) {
+  return {
+    daily: projection.daily ?? projection.daily_g3204,
+    minute: projection.minute ?? projection.minute_g3203,
+    keys: projection.by_key_count.map(row => ({ keys: row.keys, daily: row.daily ?? row.daily_g3204, minute: row.minute ?? row.minute_g3203 })),
+  };
+}
+export function summarizeCapacityProjection(projection: CapacityProjection | null | undefined) {
+  if (!projection) return null;
+  const rows = capacityRows(projection).keys;
+  const fits = (row?: { daily?: CapacityDaily; minute?: CapacityMinute }) =>
+    (row?.daily?.fits_budget ?? true) && (row?.minute?.fits_budget_max ?? true);
+  const one = rows.find(row => row.keys === 1);
+  const two = rows.find(row => row.keys === 2);
+  const severity: CapacitySeverity = fits(one) ? "ok" : fits(two) ? "warn" : "over";
+  const best = two ?? one;
+  const conservative = best?.minute?.max_symbols_in_budget_conservative ?? null;
+  const dailyMax = best?.daily?.max_symbols_in_budget ?? null;
+  let advice = "";
+  if (severity !== "ok") {
+    const limits = [
+      conservative !== null && !(best?.minute?.fits_budget_max ?? true) ? `분봉 보수적 최대 ${conservative.toLocaleString()}종목` : "",
+      dailyMax !== null && !(best?.daily?.fits_budget ?? true) ? `일봉 최대 ${dailyMax.toLocaleString()}종목` : "",
+    ].filter(Boolean).join(" · ");
+    advice = `현재 설정으로는 5시간 수집 창(90% 예산) 내 완주가 어렵습니다${limits ? ` (${limits})` : ""}. 지정 목록 전환 또는 분봉 주기 축소를 권장합니다.`;
+  }
+  return { severity, overBudget: severity !== "ok", advice, conservativeMaxSymbols: conservative };
 }

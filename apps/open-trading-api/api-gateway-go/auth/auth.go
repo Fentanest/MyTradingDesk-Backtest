@@ -19,6 +19,9 @@ import (
 )
 
 // TokenResponse mirrors the KIS /oauth2/tokenP response.
+// maxTokenResponseBytes bounds the OAuth tokenP response read.
+const maxTokenResponseBytes = 1 << 20
+
 type TokenResponse struct {
 	AccessToken             string `json:"access_token"`
 	AccessTokenTokenExpired string `json:"access_token_token_expired"`
@@ -318,7 +321,10 @@ func (m *Manager) issueToken(ctx context.Context, mode string) (TokenResponse, e
 		return empty, fmt.Errorf("token request: %w", err)
 	}
 	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(resp.Body)
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
+	if err == nil && len(responseBody) > maxTokenResponseBytes {
+		err = fmt.Errorf("token response exceeds %d bytes", maxTokenResponseBytes)
+	}
 	m.observe(OutboundObservation{Origin: KISOrigin(ctx), Mode: mode, Method: http.MethodPost, Path: "/oauth2/tokenP", TRID: "oauth2/tokenP", StatusCode: resp.StatusCode, Duration: time.Since(startedAt)})
 	if err != nil {
 		return empty, err

@@ -149,21 +149,28 @@ impl<'a> ExpressionContext<'a> {
     }
 
     /// Bars belonging to the selected market/session trading date as the most
-    /// recent bar. US daytime wraps ET midnight into one trading date.
-    fn session_bars(&self) -> &[Candle] {
+    /// recent bar. US daytime wraps ET midnight into one trading date. For US
+    /// intraday input only bars inside the selected session window count, and a
+    /// current bar outside that window has no session (`session.*` convention).
+    fn session_bars(&self) -> Vec<&Candle> {
         let Some(current) = self.current_index() else {
-            return &[];
+            return Vec::new();
         };
         let upto_current = &self.candles[..=current];
         let Some(last) = upto_current.last() else {
-            return &[];
+            return Vec::new();
         };
+        if !in_selected_us_session(last.ts, self.state) {
+            return Vec::new();
+        }
         let day = session_day_key(last.ts, self.state);
-        let start = upto_current
+        upto_current
             .iter()
-            .position(|candle| session_day_key(candle.ts, self.state) == day)
-            .unwrap_or(upto_current.len());
-        &upto_current[start..]
+            .filter(|candle| {
+                session_day_key(candle.ts, self.state) == day
+                    && in_selected_us_session(candle.ts, self.state)
+            })
+            .collect()
     }
 
     /// Opening-range high/low over the first `minutes` minutes of the current
@@ -1770,5 +1777,79 @@ mod tests {
         assert_eq!(session_field_value_with_state(&candles[..3], "volume", &state), None);
         let series = historical_session_series(&candles, "volume", &state);
         assert!(series[0].is_nan() && series[1] == 3.0 && series[2].is_nan());
+    }
+
+    /// 5-minute US bars on 2024-07-01 (EDT). Pre-market highs are 500+i, every
+    /// other bar's high is 100+i so the session that produced a value is visible.
+    fn orb_us_bars(from: (u32, u32), count: usize, base: f64, day: u32) -> Vec<Candle> {
+        use chrono::TimeZone;
+        let start = chrono_tz::America::New_York
+            .with_ymd_and_hms(2024, 7, day, from.0, from.1, 0)
+            .unwrap()
+            .timestamp();
+        (0..count)
+            .map(|i| {
+                let high = base + i as f64;
+                Candle::new(start + 300 * i as i64, high - 0.5, high, high - 1.0, high - 0.5, 1.0)
+            })
+            .collect()
+    }
+
+    fn orb_value(session: &str, zone: &str, candles: &[Candle], cursor: usize, want_high: bool) -> Value {
+        let state = BTreeMap::from([
+            ("__n2_session_timezone".to_string(), Value::String(zone.into())),
+            ("__n2_market_session".to_string(), Value::String(session.into())),
+        ]);
+        let params = BTreeMap::new();
+        let indicators = HashMap::new();
+        let fundamentals = BTreeMap::<String, f64>::new();
+        let ctx = ExpressionContext {
+            candles,
+            state: &state,
+            params: &params,
+            indicator_series: &indicators,
+            fundamentals: &fundamentals,
+            cursor,
+        };
+        ctx.opening_range(30.0, want_high)
+    }
+
+    #[test]
+    fn us_opening_range_follows_the_selected_session_window() {
+        // premarket 04:00..09:25 (66 bars), regular 09:30..10:25 (12 bars), after 16:00 (4 bars)
+        let mut candles = orb_us_bars((4, 0), 66, 500.0, 1);
+        candles.extend(orb_us_bars((9, 30), 12, 100.0, 1));
+        candles.extend(orb_us_bars((16, 0), 4, 300.0, 1));
+        let ny = "America/New_York";
+        // regular: premarket bar (08:00) has no opening range; 10:00 bar sees 09:30..09:55.
+        assert!(orb_value("regular", ny, &candles, 48, true).is_null());
+        assert_eq!(orb_value("regular", ny, &candles, 72, true).as_f64(), Some(105.0));
+        assert_eq!(orb_value("regular", ny, &candles, 72, false).as_f64(), Some(99.0));
+        // after-hours bar is outside the regular window.
+        assert!(orb_value("regular", ny, &candles, 79, true).is_null());
+        // premarket: 04:00..04:25.
+        assert_eq!(orb_value("premarket", ny, &candles, 12, true).as_f64(), Some(505.0));
+        // after: 16:00..16:25 cursor at 16:15.
+        assert_eq!(orb_value("after", ny, &candles, 81, true).as_f64(), Some(303.0));
+    }
+
+    #[test]
+    fn us_opening_range_daytime_needs_daytime_bars_and_starts_at_2000() {
+        let mut candles = orb_us_bars((9, 30), 6, 100.0, 1);
+        let ny = "America/New_York";
+        // No daytime bars: the current regular bar is outside the daytime window.
+        assert!(orb_value("daytime", ny, &candles, 5, true).is_null());
+        // 20:00 start, crossing ET midnight into the same trading date.
+        candles.extend(orb_us_bars((23, 40), 8, 10.0, 1));
+        let last = candles.len() - 1;
+        assert_eq!(orb_value("daytime", ny, &candles, last, true).as_f64(), Some(15.0));
+        assert_eq!(orb_value("daytime", ny, &candles, last, false).as_f64(), Some(9.0));
+    }
+
+    #[test]
+    fn non_us_opening_range_keeps_the_first_day_bar_reference() {
+        let candles = orb_us_bars((4, 0), 20, 500.0, 1);
+        // Korean session: untouched, the first bar of the day is the start.
+        assert_eq!(orb_value("J", "Asia/Seoul", &candles, 19, true).as_f64(), Some(505.0));
     }
 }

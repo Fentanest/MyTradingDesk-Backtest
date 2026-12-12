@@ -305,3 +305,15 @@ async fn u28b_whole_bucket_pages_pending_resume_and_original_labels() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn page_failure_evidence_parses_from_standard_error_envelope() {
+    let sha = "a".repeat(64);
+    let body = json!({"code":"service_unavailable","message":"KIS public page fetch failed",
+        "details":{"error":"KIS public page fetch failed","page_failure":{"http_status":500,"msg_cd":"EGW00201","classification":"http","body_sha256":sha}}}).to_string();
+    let f = PageFetchFailure::new("http", Some(503), Some("17"), Some(body.as_bytes()));
+    assert_eq!(f.provider["http_status"], 500);
+    assert_eq!(f.provider["msg_cd"], "EGW00201");
+    assert_eq!(f.provider["classification"], "http");
+    assert_eq!(f.provider["body_sha256"], sha.as_str());
+}

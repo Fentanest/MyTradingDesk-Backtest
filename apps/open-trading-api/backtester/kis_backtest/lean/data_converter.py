@@ -90,15 +90,15 @@ class DataConverter:
         df_out = df_out.drop_duplicates(subset=['date_str'], keep='first')
         df_out = df_out.sort_values('date_str')
         
-        # 가격 포맷: KRX는 정수(원), US는 소수점 2자리(달러)
+        # 가격 포맷: KRX는 정수(원), US는 소수점 4자리(달러)
         if market_type == "krx":
             # 한국 주식: 원 단위 (정수)
             for col in required_cols:
                 df_out[col] = df_out[col].astype(float).round(0).astype(int)
         else:
-            # 미국 주식: 달러 단위 (소수점 2자리)
+            # 미국 주식: 달러 단위 (소수점 4자리, 서브센트 정밀도 보존)
             for col in ['open', 'high', 'low', 'close']:
-                df_out[col] = df_out[col].astype(float).round(2)
+                df_out[col] = df_out[col].astype(float).round(4)
             df_out['volume'] = df_out['volume'].astype(int)
         
         # CSV 출력 (헤더 없음)

@@ -78,6 +78,9 @@ func TestReadinessReportsMissingAndCorruptLedgerAsFailure(t *testing.T) {
 	missing := NewMarketCalendarService(&Deps{DataRoot: missingRoot})
 	first := calendarReaderReadinessFor(&Deps{DataRoot: missingRoot, MarketCalendar: missing})
 	second := calendarReaderReadinessFor(&Deps{DataRoot: missingRoot, MarketCalendar: missing})
+	if first["status"] != "degraded" {
+		t.Fatalf("failed calendar must report degraded: %v", first)
+	}
 	if first["calendar_generation"] != "failed" || oo(first["import_calendar"])["status"] != "input_unavailable" {
 		t.Fatalf("missing ledger not reported: %v", first)
 	}
@@ -97,6 +100,9 @@ func TestReadinessReportsMissingAndCorruptLedgerAsFailure(t *testing.T) {
 		t.Fatal("corrupt ledger did not record a failure")
 	}
 	failed := calendarReaderReadinessFor(&Deps{DataRoot: corruptRoot, MarketCalendar: corrupt})
+	if failed["status"] != "degraded" {
+		t.Fatalf("corrupt calendar must report degraded: %v", failed)
+	}
 	if failed["calendar_generation"] != "failed" || oo(failed["import_calendar"])["status"] != "input_unavailable" {
 		t.Fatalf("corrupt ledger not reported: %v", failed)
 	}

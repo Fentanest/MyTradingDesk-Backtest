@@ -324,7 +324,7 @@ fn degate_period_clock_week_and_year_boundaries_and_us_labels_stay_unchanged() {
     let f = Fixture::new();
     let friday = vec![bar(ts("20260911"), 200.)];
     f.bars("candle-store/us/W/AAPL.csv", &friday);
-    let loader = ProvenHistoricalLoader::capture(f.root(), &request("1w", "2026-09-14")).unwrap();
+    let loader = ProvenHistoricalLoader::capture(f.root(), &request("1w", "2026-09-14"), &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
     let stored = crate::candle_csv::read(&f.0.join("candle-store/us/W/AAPL.csv")).unwrap();
     assert_eq!(stored.into_iter().map(|row| row.candle).collect::<Vec<_>>(), friday);
     assert_eq!(loader.us(f.root(), "AAPL", "W", None, None).unwrap(),
@@ -339,7 +339,7 @@ fn degate_period_clock_week_and_year_boundaries_and_us_labels_stay_unchanged() {
 #[test]
 fn krus2_period_store_adapters_keep_exact_period_and_missing_proof_boundary() {
     let f = Fixture::new();
-    let loader = ProvenHistoricalLoader::capture(f.root(), &request("1w", "2026-09-14")).unwrap();
+    let loader = ProvenHistoricalLoader::capture(f.root(), &request("1w", "2026-09-14"), &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
     for (timeframe, period, labels) in [
         ("1d", "D", ["20250827", "20250828"]),
         ("1w", "W", ["20250827", "20250828"]),

@@ -6,8 +6,93 @@
 # 값은 메모리에서만 쓰고 화면에는 키 이름·커밋·경로만 찍는다(값·일부도 출력하지 않음).
 #
 # 사용: scripts/check-public-push.sh [기준=origin/main] [대상=HEAD]
+#   분류 조회(값은 읽거나 출력하지 않음, 시험용):
+#     --classify-key KEY
+#     --classify-keys-from [--include-commented] FILE
+#   .env 의 모든 키는 기본 비밀이다. 아래 NON_SECRET_KEYS(명백한 운영 설정)만 제외한다(fail-closed).
 #   추가 값 파일: PUBLIC_PUSH_SECRET_FILES="경로1 경로2" (KEY=VALUE 형식, 읽을 수 있는 것만)
 set -euo pipefail
+
+NON_SECRET_KEYS=" \
+  API_GATEWAY_DATA_DIR API_GATEWAY_PORT AWS_DEFAULT_REGION BACKTESTER_DATA_DIR \
+  CANDLE_BONDS_DATA_DIR CANDLE_DERIVATIVES_DATA_DIR CANDLE_INDEX_CALENDAR_EVIDENCE_AT \
+  CANDLE_INDEX_DATA_DIR CANDLE_INGESTION_AUTO_PROMOTE CANDLE_INGESTION_RUN_REQUEST_CAP \
+  CANDLE_INGESTION_RUN_WALL_SECONDS CANDLE_INGESTION_SEED_ASSET CANDLE_INGESTION_SEED_ONCE \
+  CANDLE_INGESTION_SEED_SYMBOL CANDLE_MINUTE_PERIODS CANDLE_SLOT_CONTRACT_DIR \
+  CANDLE_STORE_DATA_DIR CANDLE_UPDATE_AT CANDLE_UPDATE_AT_KRX CANDLE_UPDATE_AT_NXT \
+  CANDLE_UPDATE_ENABLED CANDLE_UPDATE_THROTTLE_MS CANDLE_UPDATE_VENUES \
+  CANDLE_UPDATE_WINDOW_DAYS_D CONTEXT_SERVICE_DATA_DIR CONTEXT_SERVICE_KR_BUNDLE_TOSS_LIMIT \
+  CORE_ENGINE_DATA_DIR CORE_ENGINE_PORT DAILY_PORTFOLIO_SNAPSHOT_ENABLED DIAGNOSTICS_DATA_DIR \
+  FEED_AUCTION_INDICATION FEED_FILL_BUDGET_MODE FILL_NOTICE_SOURCE IMAGE_TAG \
+  INVESTOR_FLOW_DATA_DIR KIS_API_TIMEOUT KIS_COLLECTION_RPS KIS_PRODUCT_CODE \
+  KIS_PROD_COLLECTION_PERCENT KIS_PROD_URL KIS_PROD_WS_URL KIWOOM_PRODUCT_CODE KIWOOM_PROD_URL \
+  KIWOOM_PROD_WS_URL LEAN_BACKTEST_TIMEOUT_SECONDS LEAN_CONTAINER_CPUS LEAN_CONTAINER_MEMORY \
+  LEAN_CONTAINER_PIDS_LIMIT LEAN_ENGINE_IMAGE LEAN_IMAGE_PULL_TIMEOUT_SECONDS \
+  LEAN_MAX_CONCURRENT_RUNS LS_COORDINATOR_PORT LS_COORDINATOR_SECRETS_DIR \
+  LS_EGRESS_FIREWALL_STATE_REQUIRED LS_FEED_AUTHORITY_DATA_DIR LS_FEED_AUTHORITY_GID \
+  LS_FEED_AUTHORITY_UID LS_FEED_CONNECT_STAGGER_MS LS_FEED_INCLUDE_NONCOMMON LS_FEED_MARKETS \
+  LS_FEED_MARKET_MODE LS_FEED_REGISTER_INTERVAL_MS LS_FEED_SUBSCRIBE \
+  LS_FEED_WATCHLIST_POLL_SECONDS LS_FEED_WATCHLIST_ROOT LS_PROD_URL LS_PROD_WS_URL \
+  MARKET_CANDLE_CAPTURE_ENABLED MCP_HOST MCP_PORT N1_RECONCILE_MAX_BYTES \
+  N1_RECONCILE_MAX_ENTRIES N1_RECONCILE_MAX_SERIES N1_RECONCILE_MAX_WALL_SECONDS \
+  NXT_ARCHIVER_DATA_DIR OLLAMA_BASE_URL OPENAI_API_VERSION OPEN_TRADING_API_MODE \
+  OPERATIONS_DATA_DIR ORDER_ACCOUNT_PROFILE_DEFAULT ORDER_BROKER_PROVIDER_DEFAULT \
+  POSTGRES_DATA_DIR POSTGRES_DB POSTGRES_PORT POSTGRES_USER \
+  PREDICTION_MARKET_SNAPSHOT_SCHEDULER_ENABLED REDIS_PORT RUST_LOG \
+  SEC_EGRESS_DIAGNOSTICS_HOST_DIR SEC_RECOVERY_DIAGNOSTIC_ANCHOR SEC_RECOVERY_FILE_GID \
+  SEC_REQUEST_MIN_INTERVAL_SECONDS SHARED_DATA_DIR STRATEGY_BUILDER_DATA_DIR \
+  TOSSINVEST_COMMUNITY_EXPORT_DIR TOSSINVEST_COMMUNITY_EXPORT_PATH TOSSINVEST_COMMUNITY_HTML \
+  TOSSINVEST_PROD_URL TRADINGAGENTS_ANTHROPIC_EFFORT TRADINGAGENTS_BENCHMARK_TICKER \
+  TRADINGAGENTS_CACHE_DIR TRADINGAGENTS_CHECKPOINT_ENABLED TRADINGAGENTS_DATA_DIR \
+  TRADINGAGENTS_DEEP_THINK_LLM TRADINGAGENTS_GID TRADINGAGENTS_GOOGLE_THINKING_LEVEL \
+  TRADINGAGENTS_LLM_BACKEND_URL TRADINGAGENTS_LLM_MAX_RETRIES TRADINGAGENTS_LLM_PROVIDER \
+  TRADINGAGENTS_MARKET_PROFILE TRADINGAGENTS_MAX_DEBATE_ROUNDS TRADINGAGENTS_MAX_RISK_ROUNDS \
+  TRADINGAGENTS_MEMORY_LOG_PATH TRADINGAGENTS_OPENAI_REASONING_EFFORT \
+  TRADINGAGENTS_OUTPUT_LANGUAGE TRADINGAGENTS_QUICK_THINK_LLM TRADINGAGENTS_RESULTS_DIR \
+  TRADINGAGENTS_STATE_DIR TRADINGAGENTS_TEMPERATURE TRADINGAGENTS_TOSS_EXPORTS_DIR \
+  TRADINGAGENTS_UID TZ US_CANDLE_DEEPEN_AT_KST US_CANDLE_DEEPEN_ENABLED US_CANDLE_UPDATE_AT_ET \
+  US_CANDLE_UPDATE_ENABLED WATCH_BOT_DEFAULT_LIMIT_AMOUNT WATCH_BOT_DEFAULT_LIMIT_BASIS \
+  WATCH_BOT_DEFAULT_LIMIT_RATIO_PCT WEB_GATEWAY_BIND WEB_GATEWAY_PORT WTS_AUTH_DISABLED \
+  WTS_LIVE_ORDERS_ENABLED \
+"
+
+is_non_secret() { case " $NON_SECRET_KEYS " in *" $1 "*) return 0 ;; esac; return 1; }
+
+# 한 줄 파싱 → PK(키)·PV(값). 건너뛸 줄이면 1. $2=1 이면 "# KEY=" 주석도 키로 본다.
+parse_env_line() {
+  local line="$1" inc="${2:-0}"
+  line="${line%$'\r'}"
+  line="${line#"${line%%[![:space:]]*}"}"
+  if [ "${line:0:1}" = "#" ]; then
+    [ "$inc" = 1 ] || return 1
+    line="${line#\#}"; line="${line#"${line%%[![:space:]]*}"}"
+  fi
+  [ -n "$line" ] || return 1
+  case "$line" in export[[:space:]]*) line="${line#export}"; line="${line#"${line%%[![:space:]]*}"}" ;; esac
+  case "$line" in *=*) ;; *) return 1 ;; esac
+  PK="${line%%=*}"; PV="${line#*=}"
+  [[ "$PK" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  if [ "${#PV}" -ge 2 ]; then
+    case "$PV" in \"*\") PV="${PV:1:${#PV}-2}" ;; \'*\') PV="${PV:1:${#PV}-2}" ;; esac
+  fi
+  return 0
+}
+
+if [ "${1:-}" = "--classify-key" ]; then
+  [[ "${2:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "유효하지 않은 키 이름" >&2; exit 2; }
+  if is_non_secret "$2"; then echo non-secret; else echo secret; fi
+  exit 0
+fi
+if [ "${1:-}" = "--classify-keys-from" ]; then
+  shift; inc=0
+  if [ "${1:-}" = "--include-commented" ]; then inc=1; shift; fi
+  [ -r "${1:-}" ] || { echo "읽을 수 없는 파일" >&2; exit 2; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    parse_env_line "$line" "$inc" || continue
+    if is_non_secret "$PK"; then echo "$PK=non-secret"; else echo "$PK=secret"; fi
+  done < "$1" | sort -u
+  exit 0
+fi
 
 root="$(git rev-parse --show-toplevel)"
 base="${1:-origin/main}"
@@ -20,15 +105,28 @@ fi
 
 # 2) 비밀값 수집(메모리만). .env.example 의 공개 기본값은 제외.
 declare -A secret=()
-mark() { # key value source-file
+declare -A example_loaded=()
+declare -A example_val=()
+load_example() { # 파일 경로 — 키\0값 을 example_val["경로|키"] 로 적재
+  local ex="$1" line
+  [ -n "${example_loaded[$ex]:-}" ] && return 0
+  example_loaded["$ex"]=1
+  [ -f "$ex" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    parse_env_line "$line" 0 || continue
+    example_val["$ex|$PK"]="$PV"
+  done < "$ex"
+}
+mark() { # key value source-file (value 는 이미 따옴표 제거됨)
   local k="$1" v="$2" src="${3:-}"
-  v="${v%$'\r'}"; v="${v#\"}"; v="${v%\"}"; v="${v#\'}"; v="${v%\'}"
+  is_non_secret "$k" && return 0
   [ "${#v}" -ge 6 ] || return 0
-  case "$v" in /*|./*|http://*|https://*|true|false|changeme*|example*|your_*|YOUR_*|xxx*) return 0 ;; esac
+  case "$v" in true|false|changeme*|example*|your_*|YOUR_*|xxx*|http://localhost*|https://localhost*|http://127.0.0.1*|https://127.0.0.1*) return 0 ;; esac
   # 공개 기본값(.env.example 에 같은 값으로 적힌 것)은 비밀이 아니다 — 값 파일 옆과 이 저장소의 예시 둘 다 본다.
   local ex
   for ex in "$root/.env.example" "${src%/*}/.env.example"; do
-    [ -f "$ex" ] && grep -qE "^[[:space:]]*(export[[:space:]]+)?$k=[\"']?$(printf '%s' "$v" | sed 's/[][\.*^$/]/\\&/g')[\"']?[[:space:]]*$" "$ex" 2>/dev/null && return 0
+    load_example "$ex"
+    [ "${example_val["$ex|$k"]-__unset__}" = "$v" ] && return 0
   done
   secret["$k"]="$v"
   local d="${v//-/}"
@@ -37,13 +135,12 @@ mark() { # key value source-file
 }
 files=("$root/.env" "$root/.env.local")
 for f in ${PUBLIC_PUSH_SECRET_FILES:-}; do files+=("$f"); done
-pattern='^[[:space:]]*(export[[:space:]]+)?[A-Z0-9_]*(APPKEY|APP_KEY|APPSECRET|APP_SECRET|SECRET|TOKEN|ACCOUNT|CANO|ACNT|ACCT|HTS|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY)[A-Z0-9_]*='
 for f in "${files[@]}"; do
   [ -r "$f" ] || continue
-  while IFS= read -r line; do
-    line="${line#export }"
-    mark "${line%%=*}" "${line#*=}" "$f"
-  done < <(grep -E "$pattern" "$f" || true)
+  while IFS= read -r line || [ -n "$line" ]; do
+    parse_env_line "$line" 0 || continue
+    mark "$PK" "$PV" "$f"
+  done < "$f"
 done
 
 if [ "${#secret[@]}" -eq 0 ]; then
