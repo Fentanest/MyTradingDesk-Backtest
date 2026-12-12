@@ -711,7 +711,12 @@ export default function BacktestPage() {
       return;
     }
     setEndDateHint("마지막 확정 봉 날짜를 확인하고 있습니다.");
-    void fetchConfirmedEndDateChunked(selectedStocks, { interval, market, venue: market === "us" ? "us" : venue }, apiGet, controller.signal)
+    void fetchConfirmedEndDateChunked(selectedStocks, chunk =>
+      apiGet<{ data: { end_date: string | null } }>(
+        `/api/backtest/confirmed-end-date?${new URLSearchParams({ symbols: chunk.join(","), interval, market, venue: market === "us" ? "us" : venue })}`,
+        { signal: controller.signal },
+      ),
+    )
       .then(confirmedEndDate => {
         if (controller.signal.aborted || endDateEdited.current) return;
         setEndDate(confirmedEndDate ?? "");

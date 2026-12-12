@@ -19,11 +19,11 @@ test('fetchConfirmedEndDateChunked returns earliest date, null if any chunk is n
   const three = Array.from({ length: 80 }, (_, i) => String(200000 + i));
   let calls = 0;
   const fetcher = async () => ({ data: { end_date: dates[calls++] } });
-  assert.equal(await fetchConfirmedEndDateChunked(three, { interval: 'D' }, fetcher), '2026-09-01');
+  assert.equal(await fetchConfirmedEndDateChunked(three, fetcher), '2026-09-01');
   assert.equal(calls, 3);
   let n = 0;
   const withNull = async () => ({ data: { end_date: n++ === 1 ? null : '2026-09-05' } });
-  assert.equal(await fetchConfirmedEndDateChunked(three, {}, withNull), null);
+  assert.equal(await fetchConfirmedEndDateChunked(three, withNull), null);
 });
 
 test('paginateTrades slices 250 trades into 3 pages and clamps', () => {

@@ -24,17 +24,14 @@ export function chunkSymbolsByLength(
   return chunks;
 }
 
-export type ConfirmedEndDateFetcher = (
-  path: string,
-  options?: { signal?: AbortSignal },
+export type ConfirmedEndDateChunkFetcher = (
+  chunk: string[],
 ) => Promise<{ data: { end_date: string | null } }>;
 
 /** 종목을 256자 단위로 나눠 조회하고, 모두 확정일이 있을 때만 가장 이른 날짜를 돌려준다. */
 export async function fetchConfirmedEndDateChunked(
   symbols: readonly string[],
-  params: Record<string, string>,
-  fetcher: ConfirmedEndDateFetcher,
-  signal?: AbortSignal,
+  fetchChunk: ConfirmedEndDateChunkFetcher,
 ): Promise<string | null> {
   const chunks = chunkSymbolsByLength(symbols);
   const dates: Array<string | null> = new Array(chunks.length).fill(null);
@@ -42,8 +39,7 @@ export async function fetchConfirmedEndDateChunked(
   const worker = async () => {
     while (next < chunks.length) {
       const index = next++;
-      const query = new URLSearchParams({ symbols: chunks[index].join(","), ...params });
-      const response = await fetcher(`/api/backtest/confirmed-end-date?${query}`, { signal });
+      const response = await fetchChunk(chunks[index]);
       dates[index] = response.data.end_date;
     }
   };
