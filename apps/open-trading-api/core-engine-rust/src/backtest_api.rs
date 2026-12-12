@@ -437,7 +437,7 @@ pub(crate) async fn backtest_run(
             json!({"success": false, "message": "재배분 주기는 1개 이상의 캔들로 설정해 주세요."}),
         );
     }
-    let costs = {
+    let (costs, krx_instruments) = {
         let state_for_costs = Arc::clone(&state);
         let req_for_costs = req.clone();
         let market_for_costs = market.to_string();
@@ -446,7 +446,7 @@ pub(crate) async fn backtest_run(
         })
         .await
         {
-            Ok(Ok(costs)) => costs,
+            Ok(Ok(resolved)) => resolved,
             Ok(Err(message)) => return preflight_rejection(&message),
             Err(_) => return Json(json!({
                 "success": false,
@@ -522,7 +522,7 @@ pub(crate) async fn backtest_run(
         let request = backtester::RunRequest {
         provider_gap_context: None,
             bar_settlements: BTreeMap::new(),
-            krx_instruments: BTreeMap::new(),
+            krx_instruments: krx_instruments.clone(),
             strategy_id: if req.strategy_id.trim().is_empty() {
                 format!("inline:{}", strategy_doc.metadata.name)
             } else {
@@ -598,7 +598,7 @@ pub(crate) async fn backtest_run(
         let request = backtester::RunRequest {
         provider_gap_context: None,
             bar_settlements: BTreeMap::new(),
-            krx_instruments: BTreeMap::new(),
+            krx_instruments: krx_instruments.clone(),
             strategy_id: req.strategy_id.trim().to_string(),
             strategy_name: strategy_doc.metadata.name.clone(),
             symbols: req.symbols.clone(),
@@ -643,7 +643,7 @@ pub(crate) async fn backtest_run(
     let request = backtester::RunRequest {
         provider_gap_context: None,
             bar_settlements: BTreeMap::new(),
-            krx_instruments: BTreeMap::new(),
+            krx_instruments: krx_instruments.clone(),
         strategy_id: req.strategy_id.trim().to_string(),
         strategy_name: strategy_doc.metadata.name.clone(),
         symbols: req.symbols.clone(),
@@ -755,7 +755,7 @@ fn resolve_request_costs(
     state: &EngineState,
     req: &BacktestRunRequest,
     market: &str,
-) -> Result<backtester::costs::ResolvedCosts, String> {
+) -> Result<(backtester::costs::ResolvedCosts, BTreeMap<String, backtester::krx_tick::KrxInstrument>), String> {
     let is_us = market.eq_ignore_ascii_case("us");
     let instruments = if is_us {
         BTreeMap::new()
@@ -767,7 +767,7 @@ fn resolve_request_costs(
     // 미장 상품(ETF·ETN 분리)은 SEC·TAF 적용 상태를 정한다. 카탈로그가 없으면
     // 모든 종목이 미확인 → 비용은 붙이고 「예상 비용」으로 표시(면제·거부 아님).
     let us_catalog = if is_us { backtester::costs::load_us_catalog(&state.data_root) } else { BTreeMap::new() };
-    backtester::costs::resolve(
+    let costs = backtester::costs::resolve(
         is_us,
         venue,
         &req.symbols,
@@ -781,7 +781,8 @@ fn resolve_request_costs(
             tax_rate: req.tax_rate,
             slippage: req.slippage,
         },
-    )
+    )?;
+    Ok((costs, instruments))
 }
 
 // Shared preflight for raw YAML, saved documents and each grid candidate.
@@ -1202,7 +1203,7 @@ fn execute_backtest(
     let mut resolved_request = request.clone();
     resolved_request.provider_gap_context = Some(std::sync::Arc::new(
         backtester::provider_gaps::GapContext::capture(&state.data_root).map_err(|e| e.to_string())?));
-    if !request.is_us() {
+    if !request.is_us() && resolved_request.krx_instruments.is_empty() {
         resolved_request.krx_instruments = backtester::krx_tick::load_instruments(&state.data_root, &request.symbols, &request.start_date, &request.end_date).map_err(|e| e.to_string())?;
     }
     let request = &resolved_request;

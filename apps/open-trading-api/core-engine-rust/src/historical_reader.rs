@@ -611,7 +611,6 @@ impl HistoricalCandleCache {
         Ok((pinned, generation))
     }
 
-    #[allow(dead_code)] // Observed by the regression tests and the standalone release harness.
     pub(crate) fn metrics(&self) -> HistoricalCacheMetrics {
         let state = self.inner.lock().unwrap();
         let budget = self.budget.metrics();

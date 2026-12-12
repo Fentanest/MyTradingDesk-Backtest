@@ -98,6 +98,7 @@ impl JobStore {
         inner
             .jobs
             .retain(|_, job| job.finished_at.is_none_or(|at| at.elapsed() <= inner.ttl));
+        inner.cancels.retain(|id, _| inner.jobs.contains_key(id));
         while inner.jobs.len() > inner.max_jobs {
             let oldest = inner
                 .jobs
@@ -241,6 +242,7 @@ impl JobStore {
         };
         Self::apply_result(job, result);
         guard.cancels.remove(job_id);
+        Self::evict(&mut guard);
         true
     }
 
@@ -256,6 +258,7 @@ impl JobStore {
             job.status.logs.push(message.to_string());
             job.finished_at = Some(Instant::now());
             guard.cancels.remove(job_id);
+            Self::evict(&mut guard);
         }
     }
 
