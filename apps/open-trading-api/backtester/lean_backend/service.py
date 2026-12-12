@@ -42,7 +42,7 @@ from kis_backtest.codegen.generator import (
     resolve_runtime_benchmark_targets,
 )
 from kis_backtest.file.loader import StrategyFileLoader, StrategyYamlLoader
-from kis_backtest.lean.executor import LeanExecutor, LeanRun
+from kis_backtest.lean.executor import LeanExecutor, LeanRun, lean_container_name
 from kis_backtest.lean.project_manager import LeanProject
 from kis_backtest.lean.result_formatter import parse_lean_value
 from kis_backtest.models.market_data import Bar, IndexBar
@@ -636,6 +636,17 @@ def parse_krx_master_bytes(content: bytes, exchange: str) -> list[dict[str, str]
     return symbols
 
 
+def _atomic_write(destination: Path, content: bytes) -> None:
+    # Readers share these files; replace atomically so none sees a torn write.
+    tmp = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
+    try:
+        tmp.write_bytes(content)
+        os.replace(tmp, destination)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def append_krx_symbol_properties(path: Path, symbols: list[dict[str, str]]) -> int:
     preserved_lines: list[str] = []
     krx_by_code: dict[str, str] = {}
@@ -658,7 +669,7 @@ def append_krx_symbol_properties(path: Path, symbols: list[dict[str, str]]) -> i
         krx_by_code[code] = f"krx,{code},equity,{symbol['name']},KRW,1,1,1,{code},1,1,1"
 
     rewritten = preserved_lines + list(krx_by_code.values())
-    path.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+    _atomic_write(path, ("\n".join(rewritten) + "\n").encode("utf-8"))
     return len(krx_by_code) - existing_count
 
 
@@ -710,6 +721,8 @@ class LeanBacktestService:
         self.max_concurrent_runs = max(1, min(int(max_concurrent_runs), 8))
         self.support_cache_root = self.workspace_root / "_support_cache"
         self._lean_runtime_lock = asyncio.Lock()
+        self._support_files_lock = asyncio.Lock()
+        self._active_tasks: dict[str, asyncio.Task[None]] = {}
         self._lean_run_semaphore = asyncio.Semaphore(self.max_concurrent_runs)
         self._stale_cleanup_done = False
 
@@ -736,7 +749,7 @@ class LeanBacktestService:
             end_date=request.end_date,
             interval=request.interval,
         )
-        asyncio.create_task(self._run_job(job_id, request))
+        self._active_tasks[job_id] = asyncio.create_task(self._run_job(job_id, request))
         return job_id
 
     async def get_jobs(self) -> list[dict[str, Any]]:
@@ -765,10 +778,24 @@ class LeanBacktestService:
         deleted = await self.jobs.delete(job_id)
         if deleted is None:
             return False
+        task = self._active_tasks.pop(job_id, None)
+        if task is not None:
+            task.cancel()
+        # The LEAN container outlives the cancelled task; remove it explicitly.
+        await asyncio.to_thread(LeanExecutor._remove_container, lean_container_name(job_id))
         shutil.rmtree(self._job_workspace_root(job_id), ignore_errors=True)
         return True
 
     async def _run_job(self, job_id: str, request: BacktestRunRequest) -> None:
+        try:
+            await self._run_job_body(job_id, request)
+        except asyncio.CancelledError:
+            # delete() cancelled this job; it must not be resurrected.
+            logger.info("LEAN backtest cancelled: job=%s", job_id)
+        finally:
+            self._active_tasks.pop(job_id, None)
+
+    async def _run_job_body(self, job_id: str, request: BacktestRunRequest) -> None:
         try:
             await self.jobs.update(
                 job_id, state="running", progress=5, append_log="백테스트를 시작했습니다."
@@ -1112,6 +1139,10 @@ class LeanBacktestService:
         )
 
     async def _prepare_support_files(self, workspace: JobWorkspace) -> None:
+        async with self._support_files_lock:
+            await self._prepare_support_files_locked(workspace)
+
+    async def _prepare_support_files_locked(self, workspace: JobWorkspace) -> None:
         market_hours = (
             self.support_cache_root
             / "data"
@@ -1150,7 +1181,7 @@ class LeanBacktestService:
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.get(url)
             response.raise_for_status()
-            destination.write_bytes(response.content)
+            _atomic_write(destination, response.content)
 
     async def _augment_krx_symbol_properties(self, symbol_props_path: Path) -> None:
         symbol_props_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1170,7 +1201,7 @@ class LeanBacktestService:
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.get(url)
             response.raise_for_status()
-            destination.write_bytes(response.content)
+            _atomic_write(destination, response.content)
             return response.content
 
     async def _prepare_krx_data(

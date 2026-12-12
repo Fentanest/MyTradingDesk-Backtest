@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 def utc_now_iso() -> str:
@@ -98,7 +102,8 @@ class JobStore:
                 self.root.mkdir(parents=True, exist_ok=True)
                 self._load_existing()
                 self._mark_incomplete_jobs_interrupted()
-            except OSError:
+            except OSError as exc:
+                logger.warning("job store disk unavailable, falling back to memory: %s: %s", self.root, exc)
                 self.root = None
 
     def _path(self, job_id: str) -> Path | None:
@@ -113,7 +118,8 @@ class JobStore:
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
                 job = JobRecord.from_dict(payload)
-            except Exception:
+            except Exception as exc:
+                logger.warning("skipping unreadable job file %s: %s", path, exc)
                 continue
             self._items[job.job_id] = job
 
@@ -121,10 +127,16 @@ class JobStore:
         path = self._path(job.job_id)
         if path is None:
             return
-        path.write_text(
-            json.dumps(job.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(
+                json.dumps(job.to_dict(), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def _mark_incomplete_jobs_interrupted(self) -> None:
         for job in self._items.values():
