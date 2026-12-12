@@ -1,6 +1,6 @@
-FROM docker:cli AS docker-cli
+FROM docker:cli@sha256:7033d6e9290fd5ef08d3844decb87257ec87670a62865d5be57f8fa10bbb3a08 AS docker-cli
 
-FROM rust:1.95-slim-bookworm AS core-builder
+FROM rust:1.95-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS core-builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config ca-certificates \
@@ -18,7 +18,7 @@ COPY backtester/lean_backend/backtest_user_errors.json /usr/src/backtester/lean_
 COPY core-engine-rust/src ./src
 RUN cargo build --release --locked --bin core-engine-rust
 
-FROM python:3.14-slim
+FROM python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 
 ARG VCS_REF="unversioned"
 LABEL org.opencontainers.image.revision="${VCS_REF}"

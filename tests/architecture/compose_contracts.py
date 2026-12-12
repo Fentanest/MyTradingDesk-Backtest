@@ -526,6 +526,36 @@ def test_source_image_build_contexts_contain_every_build_input():
     assert not problems, f"build inputs missing from Docker build contexts: {problems}"
 
 
+_IGNORED_PROBES = [".env", ".env.local", "secrets/a.key", "cert.pem", "node_modules/pkg/index.js",
+                   "target/debug/bin", ".venv-tests/bin/python", "backtester/tests/fixtures/x.json"]
+
+
+def test_dockerignores_exclude_secrets_and_debris_and_stale_copies_are_gone():
+    root_ignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
+    api_ignore = (ROOT / "apps/open-trading-api/.dockerignore").read_text(encoding="utf-8")
+    for path in _IGNORED_PROBES[:-1]:
+        assert _dockerignore_excludes(root_ignore, f"apps/web-gateway/{path}"), ("root", path)
+    for path in _IGNORED_PROBES:
+        assert _dockerignore_excludes(api_ignore, path), ("open-trading-api", path)
+    assert not _dockerignore_excludes(api_ignore, "backtester/.env.example")
+    assert not _dockerignore_excludes(root_ignore, "apps/web-gateway/nginx.conf")
+    for stale in ("api-gateway-go", "backtester", "core-engine-rust"):
+        assert not (ROOT / "apps/open-trading-api" / stale / ".dockerignore").exists(), stale
+
+
+def test_every_dockerfile_base_image_is_digest_pinned_and_web_gateway_is_not_root():
+    dockerfiles = [p for p in ROOT.joinpath("apps").rglob("Dockerfile")
+                   if not {"node_modules", "target", ".next"} & set(p.parts)]
+    dockerfiles.append(ROOT / "scripts/nxt-archiver.Dockerfile")
+    assert len(dockerfiles) == 7, dockerfiles
+    for dockerfile in dockerfiles:
+        for line in dockerfile.read_text(encoding="utf-8").splitlines():
+            if line.startswith("FROM "):
+                assert re.search(r"@sha256:[0-9a-f]{64}", line), (dockerfile.name, line)
+    gateway = (ROOT / "apps/web-gateway/Dockerfile").read_text(encoding="utf-8")
+    assert re.search(r"^USER nginx$", gateway, re.M)
+
+
 def test_build_context_gate_reports_excluded_inputs_and_missing_copy_sources(tmp_path, monkeypatch):
     # Mutation fixture: the ignore file drops one Go dependency file and one contract file, and
     # the Dockerfile copies a path that does not exist. The gate must name each of them.
@@ -733,7 +763,7 @@ def test_compose_keeps_quantconnect_lean_and_go_rust_boundaries():
 
     assert (
         lean_env["LEAN_ENGINE_IMAGE"]
-        == "${LEAN_ENGINE_IMAGE:-quantconnect/lean:latest}"
+        == "${LEAN_ENGINE_IMAGE:-quantconnect/lean@sha256:a6dae7702a0762f3f6d7a9754c4e53e53b92f80a49db50161fed8e5dd94eaae4}"
     )
     assert lean_env["TRADING_API_GATEWAY_URL"] == "http://api-gateway:2997"
     assert "KIS_API_BASE_URL" not in lean_env

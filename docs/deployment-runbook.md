@@ -52,6 +52,16 @@ Manifest는 JSON 최상위에 `schema_version: 1`과 `services` 객체를 둔다
 - **게시(다중 아키텍처)**: `bash scripts/build-images.sh --tag vX.Y.Z --with-latest --multi-arch` — 2단계로 `docker buildx bake`(push 없음, linux/amd64,linux/arm64, 빌더 캐시에만) → 첫 bake 직후 `require_clean_build_inputs`(HEAD 불변·작업 트리 clean·Compose 해석 결과 불변)를 다시 검사하고, 통과해야만 `buildx bake --push`(캐시 적중)로 게시한다. 태그는 서비스별 `--set <service>.tags=`로 전달하며, `latest`는 `buildx imagetools create`로 복사한다. 다중 아키텍처 이미지는 로컬에 적재되지 않아 로컬 revision 대조를 생략한다(라벨은 이미지에 포함). buildx 빌더와 레지스트리 로그인이 필요하다.
 - push·게시는 사용자 승인 뒤에만 실행한다.
 
+## LEAN 이미지 올리는 절차 (BT #97-a)
+
+`LEAN_ENGINE_IMAGE` 기본값은 `quantconnect/lean@sha256:<multi-arch digest>`로 핀 고정한다(`:latest` 금지). 올릴 때는 아래 순서를 지킨다.
+
+1. **새 digest 조회**: 상류 `quantconnect/lean` 의 multi-arch manifest digest(`docker buildx imagetools inspect quantconnect/lean:latest`의 Digest)를 조회해 amd64·arm64 가 모두 들어 있는지 확인한다.
+2. **임시 pull·격리 검증**: 새 digest 를 `docker pull` 하고, 운영 데이터·운영 컨테이너와 분리된 환경에서 `LEAN_ENGINE_IMAGE=<새 digest>`로 백테스트를 실제로 돌려 결과가 나오는지 확인한다. 운영 서비스는 건드리지 않는다.
+3. **동시 교체**: 같은 digest 로 다음 여섯 곳을 한 커밋에서 바꾼다 — `docker-compose.yml`(`LEAN_ENGINE_IMAGE` 기본값), `.env.example`, `apps/open-trading-api/backtester/kis_backtest/lean/executor.py`(`DEFAULT_LEAN_IMAGE`), `apps/open-trading-api/backtester/kis_backtest/client.py`, `scripts/prefetch-lean-image.sh`, `tests/architecture/compose_contracts.py`. README 두 곳(`README.md`, `apps/open-trading-api/backtester/README.md`)의 기본값 표기도 맞춘다.
+4. **확인**: `bash scripts/prefetch-lean-image.sh`가 새 digest 를 받고, `tests/architecture/compose_contracts.py`가 `@sha256:` 핀을 통과하는지 본다.
+5. **롤백**: 이전 digest 로 위 여섯 곳을 되돌리는 커밋을 만들거나, 운영 `.env`의 `LEAN_ENGINE_IMAGE`를 이전 digest 로 지정해 `lean-backtester`만 재생성한다. 이전 digest 이미지는 호스트에 남아 있는 동안 즉시 쓸 수 있다.
+
 ## 운영 설정·이미지 확인
 
 실행 컨테이너의 이미지 ID/digest·revision·상태를 배포 대상과 비교한다. `docker inspect`는 필요한 필드만 조회하고 전체 환경변수나 인증값을 출력하지 않는다.

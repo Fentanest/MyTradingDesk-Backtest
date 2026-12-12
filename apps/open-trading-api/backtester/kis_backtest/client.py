@@ -42,7 +42,7 @@ class LeanClient:
     def __init__(
         self,
         workspace_dir: Optional[Path] = None,
-        engine_image: str = "quantconnect/lean:latest",
+        engine_image: str = "quantconnect/lean@sha256:a6dae7702a0762f3f6d7a9754c4e53e53b92f80a49db50161fed8e5dd94eaae4",
         data_provider: Optional[DataProvider] = None,
         brokerage_provider: Optional[BrokerageProvider] = None,
         report_theme: Optional[BaseTheme] = None
