@@ -141,6 +141,14 @@ func (b OperatorBinding) normalized() (OperatorBinding, error) {
 			return OperatorBinding{}, errors.New("reimport requires immutable request digest")
 		}
 	}
+	if operationClass == "ingestion_manual_backfill" || operationClass == "ingestion_manual_update" {
+		if scope.Asset != "equity_kr" && scope.Asset != "equity_us" {
+			return OperatorBinding{}, errors.New("manual ingestion requires equity_kr or equity_us asset scope")
+		}
+	}
+	if operationClass == "ingestion_manual_deepen" && scope.Asset != "equity_us" {
+		return OperatorBinding{}, errors.New("manual deepen requires equity_us asset scope")
+	}
 	if operationClass == "ingestion_coordinate_retry" {
 		if !operatorCoordinateRef.MatchString(scope.CoordinateRef) {
 			return OperatorBinding{}, errors.New("coordinate retry requires coordinate_ref")
@@ -158,7 +166,7 @@ func validOperatorOperationClass(value string) bool {
 	switch value {
 	case "ingestion_collectors_drain", "ingestion_collectors_resume", "symbols_collect_kr", "symbols_collect_us":
 		return true
-	case "ingestion_period_reset_stop", "ingestion_reimport_stop", "ingestion_period_reset_inspect", "ingestion_period_reset_apply", "ingestion_period_reset_acknowledge", "ingestion_period_reset_confirm_release", "ingestion_period_reset_cleanup", "ingestion_reimport_acknowledge", "ingestion_reimport_inspect", "ingestion_reimport_apply", "credential_validation", "ingestion_start", "ingestion_pause", "ingestion_resume", "ingestion_restart", "ingestion_coordinate_retry":
+	case "ingestion_period_reset_stop", "ingestion_reimport_stop", "ingestion_period_reset_inspect", "ingestion_period_reset_apply", "ingestion_period_reset_acknowledge", "ingestion_period_reset_confirm_release", "ingestion_period_reset_cleanup", "ingestion_reimport_acknowledge", "ingestion_reimport_inspect", "ingestion_reimport_apply", "credential_validation", "ingestion_start", "ingestion_pause", "ingestion_resume", "ingestion_restart", "ingestion_coordinate_retry", "ingestion_manual_backfill", "ingestion_manual_update", "ingestion_manual_deepen":
 		return true
 	default:
 		return false

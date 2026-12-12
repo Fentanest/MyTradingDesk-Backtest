@@ -37,6 +37,7 @@ import { collectSymbolMaster } from "@/lib/api/symbols";
 import { IngestionObservationCards } from "./IngestionObservationCards";
 import { ReimportFailureDetails } from "./ReimportFailureDetails";
 import { CoordinateIssuesPanel } from "./CoordinateIssuesPanel";
+import { ManualIngestionPanel } from "./ManualIngestionPanel";
 
 export function CandleIngestionPanel() {
   const [status, setStatus] = useState<ObservationView | null>(null);
@@ -308,6 +309,8 @@ export function CandleIngestionPanel() {
             {masterResults.us ? <p style={secondary}>미국 주식: {masterResults.us}</p> : null}
           </div>
         </section>
+
+        <ManualIngestionPanel token={operatorToken} />
 
         <section className="ds-card" style={sectionStyle}>
           <div>

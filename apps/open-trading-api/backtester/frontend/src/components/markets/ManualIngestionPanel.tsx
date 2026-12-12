@@ -1,0 +1,137 @@
+"use client";
+
+/**
+ * BT #70 B2 — 국장·미장 공용 수동 백필·증분 갱신·미장 1분봉 심도 딥닝 패널.
+ * 운영자 토큰이 없으면 어떤 API 도 부르지 않는다. 배경 폴링은 기존 상태·안내를 지우지 않고
+ * 오류만 statusError 로 따로 둔다. 실행은 인라인 확인(alertdialog)을 거친다.
+ */
+
+import { useCallback, useEffect, useState } from "react";
+
+import { formatOperatorError } from "@/lib/api/system-status";
+import {
+  MANUAL_BACKFILL_PERIODS,
+  getManualRunsStatus,
+  summarizeManualRun,
+  triggerManualIngestion,
+  type ManualAction,
+  type ManualMarket,
+  type ManualRunsStatus,
+} from "@/lib/api/manual-ingestion";
+
+const POLL_MS = 5000;
+const ACTION_LABEL: Record<ManualAction, string> = {
+  update: "증분 갱신 시작",
+  backfill: "백필 시작",
+  deepen: "미장 1분봉 심도 딥닝 시작",
+};
+
+function RunCard({ title, raw }: { title: string; raw: unknown }) {
+  const s = summarizeManualRun(raw);
+  return (
+    <div className="ds-card" style={{ padding: 10, flex: "1 1 240px" }}>
+      <strong>{title}</strong>: {s.running ? "실행 중" : "대기"}
+      <div className="ds-muted">
+        {s.done.toLocaleString()} / {s.total.toLocaleString()}{s.progressPct === null ? "" : ` (${s.progressPct}%)`} · 오류 {s.errors}건
+      </div>
+      {s.currentKey ? <div className="ds-muted">현재 대상: {s.currentKey}</div> : null}
+      {s.updatedAt ? <div className="ds-muted">마지막 갱신: {s.updatedAt}</div> : null}
+      {s.stoppedBecause ? <div className="ds-muted">중단 사유: {s.stoppedBecause}</div> : null}
+      {s.deepen ? <div className="ds-muted">심도 딥닝: {s.deepen}</div> : null}
+    </div>
+  );
+}
+
+export function ManualIngestionPanel({ token }: { token: string }) {
+  const [market, setMarket] = useState<ManualMarket>("kr");
+  const [runs, setRuns] = useState<ManualRunsStatus | null>(null);
+  const [statusError, setStatusError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [pending, setPending] = useState<ManualAction | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [periods, setPeriods] = useState<string[]>([]);
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => { setRuns(null); setPending(null); setPeriods([]); }, [market]);
+
+  useEffect(() => {
+    if (!token) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      try {
+        const next = await getManualRunsStatus(market, token, controller.signal);
+        if (controller.signal.aborted) return;
+        setRuns(next);
+        setStatusError("");
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        setStatusError(formatOperatorError(cause));
+      }
+      if (!controller.signal.aborted) timer = setTimeout(() => void poll(), POLL_MS);
+    };
+    void poll();
+    return () => { controller.abort(); if (timer) clearTimeout(timer); };
+  }, [market, token, tick]);
+
+  const run = useCallback(async (action: ManualAction) => {
+    setPending(null);
+    setBusy(true);
+    try {
+      await triggerManualIngestion(market, action, token, { periods });
+      setNotice(`${ACTION_LABEL[action]} 요청을 접수했습니다.`);
+      setTick(value => value + 1);
+    } catch (cause) {
+      setNotice(formatOperatorError(cause));
+    } finally {
+      setBusy(false);
+    }
+  }, [market, token, periods]);
+
+  const toggle = (period: string) => setPeriods(current => current.includes(period) ? current.filter(item => item !== period) : [...current, period]);
+  const actions: ManualAction[] = market === "us" ? ["update", "backfill", "deepen"] : ["update", "backfill"];
+
+  return (
+    <section className="ds-card" aria-label="수동 백필·증분 갱신" style={{ padding: 16, display: "grid", gap: 10 }}>
+      <h2 style={{ margin: 0 }}>수동 백필·증분 갱신</h2>
+      <div role="tablist" style={{ display: "flex", gap: 8 }}>
+        {(["kr", "us"] as const).map(value => (
+          <button key={value} role="tab" aria-selected={market === value} className={market === value ? "ds-btn ds-btn--primary" : "ds-btn"} onClick={() => setMarket(value)}>
+            {value === "kr" ? "국내 주식" : "미국 주식"}
+          </button>
+        ))}
+      </div>
+      {!token ? <p className="ds-muted" style={{ margin: 0 }}>운영자 토큰을 입력하면 수동 백필·증분 갱신 상태를 조회하고 실행할 수 있습니다.</p> : null}
+      {statusError ? <p role="alert" className="ds-negative" style={{ margin: 0 }}>{statusError}</p> : null}
+      {runs ? (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <RunCard title="백필" raw={runs.backfill} />
+          <RunCard title="증분 갱신" raw={runs.update} />
+        </div>
+      ) : null}
+      <fieldset style={{ border: 0, padding: 0, margin: 0 }} disabled={!token}>
+        <legend className="ds-muted">백필 주기(선택 없으면 기본 전체)</legend>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {MANUAL_BACKFILL_PERIODS[market].map(period => (
+            <label key={period}><input type="checkbox" checked={periods.includes(period)} onChange={() => toggle(period)} /> {period}</label>
+          ))}
+        </div>
+      </fieldset>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        {actions.map(action => (
+          <button key={action} className="ds-btn" disabled={!token || busy} onClick={() => setPending(action)}>{ACTION_LABEL[action]}</button>
+        ))}
+      </div>
+      {pending ? (
+        <div role="alertdialog" aria-label="실행 확인" className="ds-card" style={{ padding: 12 }}>
+          <p style={{ margin: "0 0 8px" }}>「{ACTION_LABEL[pending]}」를 {market === "kr" ? "국내 주식" : "미국 주식"}에 실행합니다. 증권사 호출 한도를 사용합니다. 계속할까요?</p>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button className="ds-btn ds-btn--primary" onClick={() => void run(pending)}>확인하고 실행</button>
+            <button className="ds-btn" onClick={() => setPending(null)}>취소</button>
+          </div>
+        </div>
+      ) : null}
+      {notice ? <p role="status" aria-live="polite" style={{ margin: 0 }}>{notice}</p> : null}
+    </section>
+  );
+}
