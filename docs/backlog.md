@@ -1460,7 +1460,7 @@ endpoint sequence는 `[ticker_map]`, submissions/companyfacts와 artifact는 0�
 **2026-08-29 05:06:04.961234 UTC / 14:06:04.961234 KST 이후**다. 그 전에는 민감값을 제거한
 Chrome HAR/Copy-as-cURL을 비발신 비교한다.
 
-2026-08-28 05:41 UTC 후속 종결: 구 `MyTradingDesk better0101@naver.com` 대신
+2026-08-28 05:41 UTC 후속 종결: 구 `MyTradingDesk <legacy-email>` 대신
 `MyTradingDesk choiks0515@gmail.com`을 선언한 표준 `requests` 경로에서 운영 one-shot의
 ticker-map·MSFT submissions·companyfacts가 각각 HTTP 200이었다. ticker-map 10,391행,
 AAPL/MSFT CIK, submissions/companyfacts artifact가 모두 유효하다. 최초 내부 verdict의 유일한

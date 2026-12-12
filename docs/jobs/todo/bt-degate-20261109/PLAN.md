@@ -21,8 +21,8 @@
 
 - 작업 ID: `BT-DEGATE-PLAN`; 작성: Codx(Sol 배정, `sol-bt-degate-plan-r2`).
 - 요청: `!계획!`. 요청 모드: **plan-and-implement**(사용자 결정의 전체 절차). **이번 세션의 허용 범위는 계획 r2 보완·보존 커밋뿐**이며 제품 구현 허가는 없음. 계획 상태: **r2 보완 / Astra 재검토·Claude 정본화 대기**. 정본화만으로 이 세션이 구현을 시작하지 않는다.
-- 기준 소스: `72d62759c628a6ea90ec6b94698c521a8c7b9419`; 브랜치 `bt-degate-plan`; worktree `/home/better0101/projects/mytradingdesk/mytradingdesk-backtest-wt/bt-degate-plan`. 시작 시 staged/unstaged/일반 untracked 변경 없음.
-- 승인 입력: `.team/briefs/BT-DEGATE-PLAN-sol.md` 전문, `.team/reviews/RULES-AUDIT-BT/REPORT.md` A~F 전문, `.team/decisions.md` 마지막 「2026-11-09 22:2x KST」 절. `.team`의 기준 절대 위치는 `/home/better0101/projects/mytradingdesk/.team/`이다. 11/10로 적힌 과거 결정·계획보다 **마지막 사용자 결정**을 우선한다.
+- 기준 소스: `72d62759c628a6ea90ec6b94698c521a8c7b9419`; 브랜치 `bt-degate-plan`; worktree `<workspace>/mytradingdesk-backtest-wt/bt-degate-plan`. 시작 시 staged/unstaged/일반 untracked 변경 없음.
+- 승인 입력: `.team/briefs/BT-DEGATE-PLAN-sol.md` 전문, `.team/reviews/RULES-AUDIT-BT/REPORT.md` A~F 전문, `.team/decisions.md` 마지막 「2026-11-09 22:2x KST」 절. `.team`의 기준 위치는 `<workspace>/.team/`이다. 11/10로 적힌 과거 결정·계획보다 **마지막 사용자 결정**을 우선한다.
 - r2 승인 입력: `.team/briefs/BT-DEGATE-PLAN-r2-sol.md`의 총괄 확정 C1~C3, `.team/reviews/RV-PLAN-BT-DEGATE/REPORT.md` C1~C3. 보완 기준 초안은 `deeda5cebd41221d5d0f80a4900c5e89953f3364`이며 새 커밋으로 보존한다.
 - 소유 산출물: 이 `PLAN.md`, `.sol-logs/BT-DEGATE-PLAN/REPORT-r2.md`. `.team`, `.env`, 제품 코드·시험·설정은 수정하지 않는다. 운영 데이터 열람·수집 재개·이관·서비스 변경·push는 이번 작업에 없다.
 

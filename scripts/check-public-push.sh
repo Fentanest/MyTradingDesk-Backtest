@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# 공개 저장소 push 전 비밀값 검사 (PROJECT_RULES 「공개 저장소 — 비밀값·계좌 정보」).
+# 공개 저장소 push 전 비밀값·호스트 홈 경로 검사 (PROJECT_RULES 「공개 저장소 — 비밀값·계좌 정보」).
 #
 # 이 저장소는 공개다. push 하려는 커밋 범위(기본: origin/main..HEAD)의 추가·삭제 줄과
-# 커밋 메시지에 로컬 설정(.env 등)의 실제 비밀값·계좌번호·HTS ID 가 들어 있으면 실패한다.
+# 커밋 메시지에 로컬 설정(.env 등)의 실제 비밀값·계좌번호·HTS ID 가 들어 있거나,
+# 추가 줄·커밋 메시지에 호스트 홈 경로 표기가 들어 있으면 실패한다.
 # 값은 메모리에서만 쓰고 화면에는 키 이름·커밋·경로만 찍는다(값·일부도 출력하지 않음).
 #
 # 사용: scripts/check-public-push.sh [기준=origin/main] [대상=HEAD]
@@ -176,7 +177,66 @@ for k in "${!secret[@]}"; do
   fi
 done
 
-# 4) 패턴 경고(값을 몰라도 잡히는 형태): 추가 줄의 장문 JWT·KIS 형 토큰.
+# 4) 호스트 홈 경로 표기 검출(차단): 추가 줄과 커밋 메시지에 절대 홈 경로·WSL·JSON 이스케이프·작업폴더 홈 표기가 들어가면 실패.
+#    컨테이너/CI 기본 사용자(appuser·node·runner·ubuntu·vscode·linuxbrew)와 문서 자리표시(user·username 등)만 허용한다.
+home_path_re='(^|[^A-Za-z0-9._-])(((\\)?/home(\\)?/|(\\)?/Users(\\)?/|/mnt/[A-Za-z]/[Uu]sers/|-home-)[A-Za-z0-9._-]+|[A-Za-z]:[\\/]+[Uu]sers[\\/]+[A-Za-z0-9._-]+)'
+home_allow_re='^((\\)?/home(\\)?/(appuser|node|runner|ubuntu|vscode|linuxbrew|user|username|yourname|your_user|example)|(\\)?/Users(\\)?/(Shared|you|user|username|yourname|your_user|example)|/mnt/[A-Za-z]/[Uu]sers/(user|username|yourname|your_user|example)|-home-(appuser|node|runner|ubuntu|vscode|linuxbrew|user|username|yourname|your_user|example)|[A-Za-z]:[\\/]+[Uu]sers[\\/]+(user|username|yourname|your_user|example))$'
+host_home=""
+host_user=""
+if [ -n "${HOME:-}" ]; then
+  host_home="${HOME%/}"
+  case "$host_home" in
+    /|/root|/home/appuser|/home/node|/home/runner|/home/ubuntu|/home/vscode|/home/user|/Users/user) host_home="" ;;
+    /*/*)
+      cand_user="${host_home##*/}"
+      case "$cand_user" in
+        ""|root|appuser|node|runner|ubuntu|vscode|linuxbrew|user|username|yourname|your_user|example|Shared|you) ;;
+        *) [ "${#cand_user}" -ge 4 ] && host_user="$cand_user" ;;
+      esac
+      ;;
+    *) host_home="" ;;
+  esac
+fi
+
+has_host_home_path() {
+  local text="$1"
+  if [ -n "$host_home" ] && grep -aFq -- "$host_home" <<<"$text"; then
+    return 0
+  fi
+  if [ -n "$host_user" ] && grep -aFq -- "-home-${host_user}" <<<"$text"; then
+    return 0
+  fi
+  local matches
+  matches="$(grep -aoE "$home_path_re" <<<"$text" || true)"
+  [ -n "$matches" ] || return 1
+  if printf '%s\n' "$matches" \
+      | sed -E 's#^.*((\\)?/home(\\)?/|(\\)?/Users(\\)?/|/mnt/[A-Za-z]/[Uu]sers/|-home-|[A-Za-z]:[\\/]+[Uu]sers[\\/]+)#\1#' \
+      | grep -avE "$home_allow_re" >/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+for c in $commits; do
+  short_c="$(git -C "$root" rev-parse --short "$c")"
+  commit_added="$(git -C "$root" show --format= -m --first-parent "$c" 2>/dev/null | grep -aE '^\+' | grep -av '^+++' | sed 's/^+//' || true)"
+  if [ -n "$commit_added" ] && has_host_home_path "$commit_added"; then
+    fail=1
+    paths="$(git -C "$root" diff-tree --root -m --first-parent --no-commit-id --name-only -r --diff-filter=AMRC "$c" | while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      file_added="$(git -C "$root" show --format= -m --first-parent "$c" -- "$p" 2>/dev/null | grep -aE '^\+' | grep -av '^+++' | sed 's/^+//' || true)"
+      [ -n "$file_added" ] && has_host_home_path "$file_added" && printf '%s\n' "$p"
+    done | tr '\n' ' ')"
+    echo "✗ 호스트 홈 경로 표기가 커밋 $short_c 의 추가 줄에 있음: ${paths:-(경로 확인 필요)}"
+  fi
+  commit_msg="$(git -C "$root" log -1 --format='%B' "$c" 2>/dev/null || true)"
+  if [ -n "$commit_msg" ] && has_host_home_path "$commit_msg"; then
+    fail=1
+    echo "✗ 호스트 홈 경로 표기가 커밋 $short_c 의 메시지에 있음"
+  fi
+done
+
+# 5) 패턴 경고(값을 몰라도 잡히는 형태): 추가 줄의 장문 JWT·KIS 형 토큰.
 added="$(git -C "$root" log -p --format= "$range" | grep -E '^\+' | grep -v '^+++' || true)"
 jwt=$(grep -cE 'eyJ[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{40,}\.' <<<"$added" || true)
 if [ "${jwt:-0}" -gt 0 ]; then
@@ -184,7 +244,7 @@ if [ "${jwt:-0}" -gt 0 ]; then
 fi
 
 if [ "$fail" -ne 0 ]; then
-  echo "push 금지: 위 커밋에서 비밀값을 빼고(이력에서 제거) 다시 검사하라." >&2
+  echo "push 금지: 위 커밋에서 비밀값·호스트 홈 경로를 빼고(이력에서 제거) 다시 검사하라." >&2
   exit 1
 fi
-echo "통과: $range ($(wc -l <<<"$commits")커밋) 에 로컬 비밀값·계좌·HTS ID 없음(대조 ${#secret[@]}종)."
+echo "통과: $range ($(wc -l <<<"$commits")커밋) 에 로컬 비밀값·계좌·HTS ID·호스트 홈 경로 없음(대조 ${#secret[@]}종)."
