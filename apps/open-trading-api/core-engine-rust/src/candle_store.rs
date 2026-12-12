@@ -5165,7 +5165,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
 
     // New campaigns freeze the actual due task set before the first provider call.
     // Legacy interrupted checkpoints acquire their first snapshot here.
-    if !resuming || progress.denominator.is_none() {
+    if (!resuming && !same_day_merge) || progress.denominator.is_none() {
         let loaded = match load_target_symbols(data_root) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -6067,10 +6067,26 @@ fn spawn_scheduled_update(
                     && progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(&venue))
                     && periods.iter().all(|period| progress.periods.contains(period))
             });
-        if finished {
-            mark_scheduled_done(&state.data_root, &venue, fire_date);
+        if let (true, Some(progress)) = (finished, result.as_ref()) {
+            mark_campaign_venues_done(&state.data_root, &venue, progress, fire_date);
         }
     })
+}
+
+/// BT #68: one finished campaign can cover several venues (same-day merge, or a
+/// resumed merged campaign requested for a subset). Every venue it covers has had
+/// its scheduled fire finished; marking only the requested one would let the other
+/// venue's poll start a second campaign that replaces the merged `_update.json`.
+fn mark_campaign_venues_done(
+    data_root: &str,
+    requested: &str,
+    progress: &UpdateProgress,
+    fire_date: NaiveDate,
+) {
+    mark_scheduled_done(data_root, requested, fire_date);
+    for venue in &progress.venues {
+        mark_scheduled_done(data_root, venue, fire_date);
+    }
 }
 
 #[cfg(test)]

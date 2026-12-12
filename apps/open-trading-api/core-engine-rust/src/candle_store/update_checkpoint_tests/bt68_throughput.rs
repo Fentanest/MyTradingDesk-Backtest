@@ -282,6 +282,21 @@ fn backfill_root(label: &str, symbols: usize) -> (crate::test_temp::TestTempDir,
     write_master(&root, &borrowed(&all));
     (dir, root)
 }
+// Real-fetch backfill stores rows through the real ledger, so it must not sit on
+// the synthetic ledger fixtures `write_master` lays down for planning tests.
+fn backfill_root_real_store(label: &str, symbols: usize) -> (crate::test_temp::TestTempDir, String) {
+    let dir = temp_data_root(label);
+    let root = dir.as_str().to_owned();
+    crate::collection_targets::ensure_migrated(&root).expect("collection targets");
+    let path = Path::new(&root).join("shared/catalog/kr/symbols.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let list: Vec<Symbol> = codes(symbols)
+        .into_iter()
+        .map(|code| Symbol { name: format!("fixture-{code}"), code, market: "KOSPI".to_string() })
+        .collect();
+    std::fs::write(path, serde_json::to_vec(&list).unwrap()).unwrap();
+    (dir, root)
+}
 
 async fn wait_backfill_idle() {
     for _ in 0..500 {
@@ -291,42 +306,6 @@ async fn wait_backfill_idle() {
         tokio::time::sleep(StdDuration::from_millis(10)).await;
     }
     panic!("another backfill kept the process-wide RUNNING flag");
-}
-
-// A drain must not end the backfill for good: it stays resumable, and the watcher
-// continues it once collection is allowed again.
-#[tokio::test]
-async fn backfill_pause_is_resumable_not_finished_and_watcher_continues() {
-    let _serial = crate::test_update_gate::kr().await;
-    let (_dir, root) = backfill_root("bt68-backfill-pause", 40);
-    let _owner = crate::series_ledger_store::test_owner(&root);
-    let state = fixture_engine(&root, None);
-    // Fill every shared slot so the dispatched legs wait; then drain.
-    let held: Vec<_> = (0..collection_gate::cap())
-        .map(|_| collection_gate::try_enter(&root, "D", collection_gate::cap(), collection_gate::cap()).unwrap())
-        .collect();
-    let run = tokio::spawn(run_backfill(state.clone(), vec!["krx".into()], vec!["D".into()], 0, false));
-    tokio::time::sleep(StdDuration::from_millis(300)).await;
-    collection_gate::control(&root, "drain").unwrap();
-    drop(held);
-    tokio::time::timeout(StdDuration::from_secs(20), run).await.unwrap().unwrap();
-    let stored = load_progress(&root);
-    assert!(!stored.running);
-    assert!(stored.finished_at.is_none(), "a pause must not close the campaign");
-    assert!(stored.paused_resume_pending);
-    assert!(stored.current.is_empty());
-    assert_eq!(stored.venues, ["krx"]);
-    assert!(stored.completed.len() < stored.total || stored.total == 0 || stored.errors > 0 || stored.done <= stored.total);
-
-    // Still paused: the watcher does nothing.
-    wait_backfill_idle().await;
-    assert!(!resume_paused_backfill_if_due(&state));
-    collection_gate::control(&root, "resume").unwrap();
-    assert!(resume_paused_backfill_if_due(&state), "the watcher must continue the paused run");
-    wait_backfill_idle().await;
-    let resumed = load_progress(&root);
-    assert!(!resumed.paused_resume_pending);
-    assert!(resumed.finished_at.is_some());
 }
 
 // Legs run concurrently: with one coordinate blocked the other workers keep
@@ -371,4 +350,262 @@ fn legacy_backfill_checkpoint_without_the_new_field_still_loads() {
     let p: BackfillProgress = serde_json::from_str(old).unwrap();
     assert!(!p.paused_resume_pending);
     let _ = AtomicUsize::new(0);
+}
+
+fn update_bytes(root: &str) -> Vec<u8> {
+    std::fs::read(update_progress_path(root)).unwrap()
+}
+fn fire_day() -> NaiveDate {
+    fixture_now().with_timezone(&crate::util::kst_offset()).date_naive()
+}
+fn kst_at(hour: u32, minute: u32) -> chrono::NaiveDateTime {
+    fire_day().and_hms_opt(hour, minute, 0).unwrap()
+}
+async fn krx_then_nxt_merged(root: &str, e: &mut Fx) -> UpdateProgress {
+    write_master(root, &["000001", "000002"]);
+    let today = fixture_now().with_timezone(&crate::util::kst_offset()).format("%Y%m%d").to_string();
+    write_nxt_roster(root, &today, &["000001"]);
+    run_update_with_executor(root, vec!["krx".into()], vec!["D".into()], 0, fixture_now(), fixture_timing(), e)
+        .await
+        .unwrap();
+    let mut paused = parallel_update::load(root).unwrap();
+    paused.running = false;
+    paused.stopped_because = "collectors_paused".into();
+    save_update_progress(root, &paused).unwrap();
+    run_update_with_executor(
+        root, vec!["nxt".into()], vec!["D".into()], 0, fixture_now() + Duration::minutes(20), fixture_timing(), e,
+    )
+    .await
+    .unwrap()
+}
+
+// B1 (a): KRX was drained, NXT's fire runs first and finishes the merged campaign.
+// The campaign covers KRX too, so KRX's own poll must see its fire as done instead
+// of starting a single-venue campaign over the merged `_update.json`.
+#[tokio::test]
+async fn nxt_fire_finishing_a_merged_campaign_completes_krx_fire_and_krx_poll_keeps_the_file() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt68-b1-a");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    let mut e = Fx::new(2);
+    let merged = krx_then_nxt_merged(&root, &mut e).await;
+    assert_eq!(names(&merged.venues), ["krx", "nxt"]);
+    assert!(!scheduled_done(&root, "krx", fire_day()));
+    mark_campaign_venues_done(&root, "nxt", &merged, fire_day());
+    assert!(scheduled_done(&root, "nxt", fire_day()));
+    assert!(scheduled_done(&root, "krx", fire_day()), "the merged campaign finished KRX's fire too");
+    let before = update_bytes(&root);
+    assert!(!scheduled_fire_tick(&state, "krx", &["D".to_string()], 0, fire_day(), kst_at(20, 40), (20, 10)));
+    assert_eq!(update_bytes(&root), before, "KRX's poll must not replace the merged campaign");
+    assert_eq!(parallel_update::load(&root).unwrap().campaign_id, merged.campaign_id);
+}
+
+// B1 (b): a merged campaign restarts paused; both venues' boot fires are due.
+// Whichever finishes the campaign first closes both fires; the other poll is a
+// no-op and the file is never replaced.
+#[tokio::test]
+async fn merged_paused_restart_converges_to_one_campaign_for_both_venues() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt68-b1-b");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    let mut e = Fx::new(2);
+    let merged = krx_then_nxt_merged(&root, &mut e).await;
+    let mut paused = parallel_update::load(&root).unwrap();
+    paused.running = false;
+    paused.stopped_because = "collectors_paused".into();
+    save_update_progress(&root, &paused).unwrap();
+    let now = kst_at(21, 30);
+    assert_eq!(scheduled_boot_fire(&paused, "krx", now, (20, 10)), Some(fire_day()));
+    assert_eq!(scheduled_boot_fire(&paused, "nxt", now, (20, 30)), Some(fire_day()));
+    // KRX's poll wins the race and resumes the merged campaign for its request.
+    let resumed = run_update_with_executor(
+        &root, vec!["krx".into()], vec!["D".into()], 0, fixture_now() + Duration::minutes(40), fixture_timing(), &mut e,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.campaign_id, merged.campaign_id);
+    assert_eq!(names(&resumed.venues), ["krx", "nxt"]);
+    mark_campaign_venues_done(&root, "krx", &resumed, fire_day());
+    let before = update_bytes(&root);
+    assert!(!scheduled_fire_tick(&state, "nxt", &["D".to_string()], 0, fire_day(), kst_at(21, 35), (20, 30)));
+    assert_eq!(update_bytes(&root), before, "NXT's poll must not replace the merged campaign");
+}
+
+// B2: a merge that cannot plan the added venue fails BEFORE touching the saved
+// campaign, so the previous KRX checkpoint stays exactly as consumers last read it.
+#[tokio::test]
+async fn merge_that_cannot_plan_the_added_venue_leaves_the_checkpoint_untouched_and_readable() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt68-b2");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001", "000002"]);
+    let today = fixture_now().with_timezone(&crate::util::kst_offset()).format("%Y%m%d").to_string();
+    write_nxt_roster(&root, &today, &["000001"]);
+    let mut e = Fx::new(2);
+    let first = run_update_with_executor(
+        &root, vec!["krx".into()], vec!["D".into()], 0, fixture_now(), fixture_timing(), &mut e,
+    )
+    .await
+    .unwrap();
+    let before = update_bytes(&root);
+    std::fs::write(Path::new(&root).join("shared/catalog/kr/symbols.json"), b"{not json").unwrap();
+    let outcome = run_update_with_executor(
+        &root, vec!["nxt".into()], vec!["D".into()], 0, fixture_now() + Duration::minutes(20), fixture_timing(), &mut e,
+    )
+    .await;
+    assert!(outcome.is_err(), "an unplannable added venue is a failed (retryable) fire, not a finished one");
+    assert_eq!(update_bytes(&root), before, "the KRX campaign must not be rewritten");
+    let loaded = parallel_update::load(&root).unwrap();
+    assert_eq!((loaded.total, loaded.done), (first.total, first.done));
+    let summary = crate::ingestion_observability::campaign_summary_for_test(&root, "kr_incremental");
+    assert!(
+        !matches!(
+            summary["availability"].as_str(),
+            Some("absent" | "malformed_checkpoint" | "inconsistent_checkpoint" | "too_large" | "io_error")
+        ),
+        "{summary}"
+    );
+}
+
+struct MockGateway {
+    url: String,
+    hits: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    server: tokio::task::JoinHandle<()>,
+}
+struct InFlight(Arc<AtomicUsize>);
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+fn fixture_bar_date() -> NaiveDate {
+    let mut day = Utc::now().with_timezone(&crate::util::kst_offset()).date_naive() - Duration::days(45);
+    while day.weekday().number_from_monday() > 5 {
+        day -= Duration::days(1);
+    }
+    day
+}
+// Local KIS gateway answering every domestic-equity page after `delay_ms`.
+async fn mock_gateway(delay_ms: u64) -> MockGateway {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let (h, pk, ac) = (hits.clone(), peak.clone(), active.clone());
+    let app = axum::Router::new()
+        .route(
+            "/v2/capabilities",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"key_pool":"v1","trs":{"t8451":{"unique_keys":4,"healthy_keys":4}}}))
+            }),
+        )
+        .route(
+            "/internal/candle-ingestion/domestic-equity/:code",
+            axum::routing::get(move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+                let (h, pk, ac) = (h.clone(), pk.clone(), ac.clone());
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let now = ac.fetch_add(1, Ordering::SeqCst) + 1;
+                    pk.fetch_max(now, Ordering::SeqCst);
+                    let _guard = InFlight(ac);
+                    tokio::time::sleep(StdDuration::from_millis(delay_ms)).await;
+                    let ymd = fixture_bar_date().format("%Y%m%d").to_string();
+                    let rows: Vec<Value> = if q["from"].as_str() <= ymd.as_str() && q["to"].as_str() >= ymd.as_str() {
+                        vec![serde_json::json!({"stck_bsop_date":ymd,"stck_oprc":"100","stck_hgpr":"101","stck_lwpr":"99","stck_clpr":"100","acml_vol":"10"})]
+                    } else {
+                        vec![]
+                    };
+                    let raw = serde_json::json!({"rt_cd":"0","output2":rows}).to_string();
+                    axum::Json(serde_json::json!({"request":q,"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes())}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    MockGateway { url, hits, peak, server }
+}
+fn gateway_engine(root: &str, gateway: &MockGateway) -> Arc<EngineState> {
+    crate::provider_bad_rows::tests::initialize(root);
+    fixture_engine_with_gateway(root, Some(crate::ls_rest::LsAuth::test_fixture_at(&gateway.url)), &gateway.url)
+}
+
+// A drain mid-run keeps the campaign resumable (not finished); the watcher then
+// completes every remaining key once collection is allowed again.
+#[tokio::test]
+async fn backfill_pause_keeps_remaining_keys_and_resume_completes_all_of_them() {
+    let _serial = crate::test_update_gate::kr().await;
+    // One daily leg walks ~170 KIS windows back to the 1985 floor, so a leg is
+    // many gateway calls; 8 legs keep the run bounded.
+    let total = 8usize;
+    let (_dir, root) = backfill_root_real_store("bt68-backfill-pause-real", total);
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let gateway = mock_gateway(10).await;
+    let state = gateway_engine(&root, &gateway);
+    let run = tokio::spawn(run_backfill(state.clone(), vec!["krx".into()], vec!["D".into()], 0, false));
+    // The checkpoint is flushed at a leg completion once 5 s have passed.
+    let began = Instant::now();
+    while current_progress(&root).completed.is_empty() {
+        assert!(began.elapsed() < StdDuration::from_secs(1500), "no leg ever completed");
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    }
+    collection_gate::control(&root, "drain").unwrap();
+    tokio::time::timeout(StdDuration::from_secs(1500), run).await.unwrap().unwrap();
+    let paused = load_progress(&root);
+    assert!(!paused.running);
+    assert!(paused.finished_at.is_none(), "a pause must not close the campaign");
+    assert!(paused.paused_resume_pending);
+    assert!(paused.current.is_empty());
+    assert_eq!(paused.total, total);
+    assert!(!paused.completed.is_empty() && paused.completed.len() < total, "completed before pause: {}", paused.completed.len());
+    assert_eq!(paused.done, paused.completed.len());
+
+    wait_backfill_idle().await;
+    let state_ref = state.clone();
+    assert!(!resume_paused_backfill_if_due(&state_ref), "still paused: the watcher must wait");
+    collection_gate::control(&root, "resume").unwrap();
+    assert!(resume_paused_backfill_if_due(&state_ref));
+    wait_backfill_idle().await;
+    let resumed = load_progress(&root);
+    assert!(!resumed.paused_resume_pending);
+    assert!(resumed.finished_at.is_some());
+    assert!(!resumed.running);
+    assert_eq!((resumed.done, resumed.total, resumed.errors), (total, total, 0));
+    assert_eq!(resumed.completed.len(), total);
+    gateway.server.abort();
+}
+
+// Effective throughput (gateway calls per second, the unit the KIS rate limit is
+// written in) against a local gateway with 10 ms per call and 4 workers.
+#[tokio::test]
+async fn backfill_throughput_against_a_local_gateway_meets_three_calls_per_second() {
+    let _serial = crate::test_update_gate::kr().await;
+    let legs = 8usize;
+    let (_dir, root) = backfill_root_real_store("bt68-backfill-rps", legs);
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let gateway = mock_gateway(10).await;
+    let state = gateway_engine(&root, &gateway);
+    TEST_BACKFILL_SAVES_BY_ROOT.lock().unwrap().remove(&root);
+    let begun = Instant::now();
+    run_backfill(state.clone(), vec!["krx".into()], vec!["D".into()], 0, false).await;
+    let elapsed = begun.elapsed();
+    let calls = gateway.hits.load(Ordering::SeqCst);
+    let rate = calls as f64 / elapsed.as_secs_f64();
+    let saves = *TEST_BACKFILL_SAVES_BY_ROOT.lock().unwrap().get(&root).unwrap();
+    let progress = load_progress(&root);
+    eprintln!(
+        "BT68 rps legs={legs} elapsed={elapsed:?} rate={rate:.1}/s peak_inflight={} calls={} checkpoint_writes={saves}",
+        gateway.peak.load(Ordering::SeqCst),
+        gateway.hits.load(Ordering::SeqCst)
+    );
+    assert_eq!((progress.done, progress.errors), (legs, 0));
+    assert!(rate >= 3.0, "{rate:.2} gateway calls/s");
+    assert!(gateway.peak.load(Ordering::SeqCst) >= 2, "legs must overlap");
+    assert!(saves <= 2 + legs / BACKFILL_FLUSH_BATCH + 2 && saves < legs, "checkpoint writes {saves} for {legs} legs");
+    gateway.server.abort();
 }
