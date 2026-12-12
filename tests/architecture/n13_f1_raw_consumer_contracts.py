@@ -456,7 +456,9 @@ def _check_sources(sources: dict[str, str]) -> tuple[set[tuple[str, str]], int]:
     data_loader = sources["apps/open-trading-api/core-engine-rust/src/backtester/data_loader.rs"]
     conversion = _function(data_loader, "read_historical_series")
     assert "self.load(" in conversion
-    assert "(inputs.read_period)(" in conversion
+    assert "convert_verified(" in conversion
+    assert "candle_store::read_candles(" not in data_loader
+    assert "us_candle_store::read_range(" not in data_loader
 
     historical = _function(data_loader, "load_historical_series")
     assert "self.read_historical_series(" in historical
@@ -469,7 +471,7 @@ def _check_sources(sources: dict[str, str]) -> tuple[set[tuple[str, str]], int]:
     loader = _function(data_loader, "load")
     # BADROW passes the same protected loader generation to its physical-gap read.
     assert "load_required_with_generation(" in loader
-    assert "read_required(" in loader
+    assert "read_required_verified(" in loader
 
     # series_fetch's small canonical validator is part of the same wrapper.
     series_fetch = sources["apps/open-trading-api/core-engine-rust/src/series_fetch.rs"]

@@ -35,6 +35,7 @@
     "RISK_LEGACY_KEY_REMOVED": "더 이상 지원하지 않는 위험 관리 항목이 있습니다. 전략의 위험 관리 설정을 갱신해 주세요.",
     "RISK_FIELD_INVALID": "위험 관리 입력값이 올바르지 않습니다. 범위와 필수 항목을 확인해 주세요.",
     "RISK_POLICY_UNRESOLVED": "위험 관리 설정을 적용할 수 없습니다. 위험 관리 항목과 거래 시간대를 확인해 주세요.",
+    "GRAPH_RUNTIME_ERROR": "전략 조건을 계산하는 중 오류가 발생했습니다. 전략 조건과 지표 설정을 확인해 주세요.",
     "HISTORICAL_EVENT_UNSUPPORTED": "과거 캔들로 재현할 수 없는 실시간 조건입니다. 전략의 실행 조건을 확인해 주세요.",
     "HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE": "당시 시점의 재무 자료가 없어 실행할 수 없습니다. 전략의 재무 조건을 확인해 주세요.",
     "LEAN_MARKET_CONTEXT_UNSUPPORTED": "선택한 시장, 거래소 또는 거래 시간대는 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",

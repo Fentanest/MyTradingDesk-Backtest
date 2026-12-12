@@ -19,6 +19,8 @@ from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 from typing import Any
 
+from kis_backtest.codegen.krx_ticks import normalize_iso_range
+
 COST_TABLE_PATH = Path(__file__).with_name("backtest_cost_defaults.json")
 OPEN_END = "9999-12-31"
 
@@ -169,6 +171,10 @@ def resolve_costs(
     profile = table["market_profiles"].get(market)
     if profile is None:
         raise CostResolutionError(f"COST_INPUT_INVALID: market={market}")
+    try:
+        start_date, end_date = normalize_iso_range(start_date, end_date)
+    except ValueError as exc:
+        raise CostResolutionError(str(exc)) from exc
     commission_input = _explicit_rate("commission_rate", commission_rate)
     tax_input = _explicit_rate("tax_rate", tax_rate)
     slippage_value = _explicit_rate("slippage", slippage) or 0.0

@@ -179,6 +179,23 @@ func TestBacktestRuntimeSelectionRoutesNXTAndUnifiedToRust(t *testing.T) {
 	}
 }
 
+func TestBacktestRuntimeSelectionRoutesEqualRebalanceToRust(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		rust bool
+	}{
+		{`{"market":"us","session":"regular","interval":"1d","portfolio_allocation":"equal_rebalance"}`, true},
+		{`{"market":"kr","venue":"krx","session":"J","portfolio_allocation":" equal_rebalance "}`, true},
+		{`{"market":"kr","venue":"krx","session":"J","portfolio_allocation":"equal_static"}`, false},
+		// An explicit LEAN choice still reaches LEAN, which refuses it with its own code.
+		{`{"market":"kr","venue":"krx","session":"J","engine":"lean","portfolio_allocation":"equal_rebalance"}`, false},
+	} {
+		if got := backtestUsesStageRuntime([]byte(tc.body), &Deps{}); got != tc.rust {
+			t.Fatalf("route=%v want=%v: %s", got, tc.rust, tc.body)
+		}
+	}
+}
+
 func TestBacktestRuntimeSelectionUsesSharedCapabilities(t *testing.T) {
 	for _, tc := range []struct {
 		body string

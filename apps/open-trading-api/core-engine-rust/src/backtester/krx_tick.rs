@@ -39,7 +39,9 @@ pub fn tick_size(price: f64, date: &str, instrument: &KrxInstrument) -> Result<f
     else if p < 500_000.0 { 500.0 } else { 1_000.0 })
 }
 
-pub fn load_instruments(data_root: &str, symbols: &[String], start: &str, _end: &str) -> Result<BTreeMap<String, KrxInstrument>> {
+pub fn load_instruments(data_root: &str, symbols: &[String], start: &str, end: &str) -> Result<BTreeMap<String, KrxInstrument>> {
+    let (start, _end) = super::costs::normalize_iso_range(start, end).map_err(anyhow::Error::msg)?;
+    let start = start.as_str();
     let path = Path::new(data_root).join("shared/catalog/kr/symbols.json");
     let rows: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(path)
         .map_err(|_| anyhow::anyhow!("KRX_TICK_METADATA_UNAVAILABLE: catalog"))?)?;

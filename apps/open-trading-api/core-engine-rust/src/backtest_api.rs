@@ -422,13 +422,18 @@ pub(crate) async fn backtest_run(
             "message": "호가 기준 체결에는 시각별 호가 데이터가 필요합니다. 데이터를 추가하거나 체결 방식을 변경해 주세요."
         }));
     }
-    if !matches!(
-        req.portfolio_allocation.as_str(),
-        "equal_static" | "equal_rebalance"
-    ) {
+    if req.portfolio_allocation.trim() == "equal_rebalance" {
+        return Json(json!({"success": false, "message": EQUAL_REBALANCE_BLOCKED}));
+    }
+    if !matches!(req.portfolio_allocation.as_str(), "equal_static") {
         return Json(
-            json!({"success": false, "message": "자본 배분 방식을 균등 고정 또는 주기적 균등 재배분으로 선택해 주세요."}),
+            json!({"success": false, "message": "자본 배분 방식을 균등 고정으로 선택해 주세요."}),
         );
+    }
+    if let Some(fraction) = req.oos_fraction {
+        if !valid_oos_fraction(fraction) {
+            return Json(json!({"success": false, "message": OOS_FRACTION_INVALID}));
+        }
     }
     if req.portfolio_allocation == "equal_rebalance"
         && req.rebalance_every_bars.unwrap_or_default() == 0
@@ -518,6 +523,9 @@ pub(crate) async fn backtest_run(
             Ok(prepared) => prepared,
             Err(message) => return preflight_rejection(&message),
         };
+        if let Some(message) = session_context_rejection(graph_plan.as_ref(), req.session.as_deref()) {
+            return Json(json!({"success": false, "message": message}));
+        }
 
         let request = backtester::RunRequest {
         provider_gap_context: None,
@@ -593,6 +601,9 @@ pub(crate) async fn backtest_run(
                 Ok(prepared) => prepared,
                 Err(message) => return preflight_rejection(&message),
             };
+            if let Some(message) = session_context_rejection(graph_plan.as_ref(), req.session.as_deref()) {
+                return Json(json!({"success": false, "message": message}));
+            }
             prepared.push((params, buy, sell, graph_plan));
         }
         let request = backtester::RunRequest {
@@ -640,6 +651,9 @@ pub(crate) async fn backtest_run(
         Ok(prepared) => prepared,
         Err(message) => return preflight_rejection(&message),
     };
+    if let Some(message) = session_context_rejection(graph_plan.as_ref(), req.session.as_deref()) {
+        return Json(json!({"success": false, "message": message}));
+    }
     let request = backtester::RunRequest {
         provider_gap_context: None,
             bar_settlements: BTreeMap::new(),
@@ -673,6 +687,24 @@ pub(crate) async fn backtest_run(
         feature_observations: req.feature_observations.clone(),
     };
     enqueue_backtest_job(state, request, buy, sell, graph_plan, input_settings)
+}
+
+/// 주기적 균등 리밸런싱은 원장 점검 완료 전까지 모든 실행 경로에서 막는다.
+pub(crate) const EQUAL_REBALANCE_BLOCKED: &str = "주기적 균등 리밸런싱은 포트폴리오 원장 점검 완료 전까지 일시적으로 사용할 수 없습니다. 균등 고정 방식을 선택해 주세요.";
+const OOS_FRACTION_INVALID: &str = "검증 구간 비율은 0.05 이상 0.9 이하의 숫자로 입력해 주세요.";
+pub(crate) const SESSION_CONTEXT_REQUIRED: &str = "거래 시간대 조건을 사용하는 전략은 거래 시간대를 선택해 주세요.";
+
+fn valid_oos_fraction(value: f64) -> bool {
+    value.is_finite() && (0.05..=0.9).contains(&value)
+}
+
+/// 거래 시간대가 필요한 전략인데 선택된 시간대가 없으면 거절 문구를 돌려준다.
+fn session_context_rejection(
+    plan: Option<&graph_runtime::model::RuntimeGraphPlan>,
+    session: Option<&str>,
+) -> Option<&'static str> {
+    let missing = session.map(str::trim).is_none_or(str::is_empty);
+    (missing && plan.is_some_and(|plan| plan.requires_session_context())).then_some(SESSION_CONTEXT_REQUIRED)
 }
 
 /// 프리플라이트 입력 상한. 목록·자본·기간을 실행 전에 거부해 무의미한 작업을 막는다.
@@ -1888,6 +1920,46 @@ mod response_tests {
             "success": false, "error_code": "COST_INPUT_INVALID",
             "message": "비용 입력값이 올바르지 않습니다. 증권사, 수수료, 매도세와 슬리피지를 확인해 주세요."
         }));
+    }
+
+    #[tokio::test]
+    async fn equal_rebalance_and_invalid_validation_fraction_are_refused_in_plain_korean() {
+        for message in [EQUAL_REBALANCE_BLOCKED, OOS_FRACTION_INVALID, SESSION_CONTEXT_REQUIRED] {
+            assert!(is_user_sentence(message), "{message}");
+        }
+        let blocked = rejected_response(json!({"portfolio_allocation": "equal_rebalance", "rebalance_every_bars": 5})).await;
+        assert_eq!(blocked, json!({"success": false, "message": EQUAL_REBALANCE_BLOCKED}));
+        let padded = rejected_response(json!({"portfolio_allocation": " equal_rebalance ", "rebalance_every_bars": 5})).await;
+        assert_eq!(padded, json!({"success": false, "message": EQUAL_REBALANCE_BLOCKED}));
+        for fraction in [0.0, 0.04, 0.91, 1.5, -0.1] {
+            let refused = rejected_response(json!({"oos_fraction": fraction, "commission_rate": 0.0})).await;
+            assert_eq!(refused, json!({"success": false, "message": OOS_FRACTION_INVALID}), "{fraction}");
+        }
+    }
+
+    #[test]
+    fn oos_fraction_bounds_are_inclusive_and_finite() {
+        assert!(valid_oos_fraction(0.05) && valid_oos_fraction(0.9) && valid_oos_fraction(0.3));
+        assert!(!valid_oos_fraction(0.049) && !valid_oos_fraction(0.901));
+        assert!(!valid_oos_fraction(f64::NAN) && !valid_oos_fraction(f64::INFINITY));
+    }
+
+    #[test]
+    fn session_trigger_strategy_needs_a_selected_session() {
+        let plan = graph_runtime::model::RuntimeGraphPlan {
+            entrypoints: vec![graph_runtime::model::RuntimeGraphEntrypoint { id: "t".into(), trigger: "session_open".into() }],
+            params: BTreeMap::new(),
+            state_defaults: BTreeMap::new(),
+            risk: Default::default(),
+            position_sizing: None,
+            nodes: Default::default(),
+            incoming: Default::default(),
+            outgoing: Default::default(),
+        };
+        assert_eq!(session_context_rejection(Some(&plan), None), Some(SESSION_CONTEXT_REQUIRED));
+        assert_eq!(session_context_rejection(Some(&plan), Some("  ")), Some(SESSION_CONTEXT_REQUIRED));
+        assert_eq!(session_context_rejection(Some(&plan), Some("J")), None);
+        assert_eq!(session_context_rejection(None, None), None);
     }
 
     #[test]

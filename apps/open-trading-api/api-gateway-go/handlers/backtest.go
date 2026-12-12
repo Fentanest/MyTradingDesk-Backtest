@@ -87,6 +87,8 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 		Session        *string        `json:"session"`
 		Venue          string         `json:"venue"`
 		Interval       string         `json:"interval"`
+		// LEAN has no periodic-rebalance ledger; the Rust engine owns this choice.
+		PortfolioAllocation string `json:"portfolio_allocation"`
 	}
 	_ = json.Unmarshal(body, &req)
 	// Explicit engine choice wins. LEAN owns pre-job capability rejection and
@@ -95,6 +97,9 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 	case "lean":
 		return false
 	case "rust":
+		return true
+	}
+	if strings.TrimSpace(req.PortfolioAllocation) == "equal_rebalance" {
 		return true
 	}
 	if !leanCSVCapability(req.Market, req.Session, req.Venue, req.Interval) {
