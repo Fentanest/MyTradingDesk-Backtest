@@ -99,25 +99,24 @@ class ParameterGrid:
         Returns:
             무작위로 선택된 파라미터 조합 리스트
         """
-        if seed is not None:
-            random.seed(seed)
+        rng = random.Random(seed)
         
         total = len(self)
         
         if n >= total:
             # 전체보다 많이 요청하면 전체 반환 (셔플)
             all_combos = list(self)
-            random.shuffle(all_combos)
+            rng.shuffle(all_combos)
             return all_combos
         
         # 큰 그리드: 인덱스 기반 샘플링
         if total > 10000:
-            indices = random.sample(range(total), n)
+            indices = rng.sample(range(total), n)
             return [self._get_by_index(i) for i in indices]
         
         # 작은 그리드: 전체 생성 후 샘플링
         all_combos = list(self)
-        return random.sample(all_combos, n)
+        return rng.sample(all_combos, n)
     
     def _get_by_index(self, index: int) -> Dict[str, Any]:
         """인덱스로 특정 조합 얻기 (대용량 그리드용)"""

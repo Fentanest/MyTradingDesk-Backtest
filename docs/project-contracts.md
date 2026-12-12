@@ -207,3 +207,15 @@ Go/Rust PROD 발급자는 동일 앱키 SHA-256 앞 16바이트 지문과 `data/
 core-engine은 시작 즉시, 각 갱신 종료 후 5분마다 공개 manifest를 확인하고 검증한 번들을 반영한다. 실패 시 이전 `current`와 원장은 보존하고 최신 철회·시도 진단은 기록하며 다음 회차에 재시도한다. 원장이 없는 최초 실패·미발행 상태에서도 `last_attempt`·`last_error`·발행 상태를 진단에 노출한다. scope별 마지막 valid 확인 후 48시간 초과는 경고, 오늘·미래의 7일 초과와 held/stale는 미확인이다. 과거 import 보존은 기존 F1/F2의 시장 현지 마지막 valid 확인일+7일 범위 및 원 proof 재생 조건에 한하며, 최신 철회는 보존보다 우선한다. 미국 한쪽 거래소 연간 근거 미공표는 기존 증거를 동반한 예외만 허용한다.
 
 **이 백테스트 저장소에서 달력은 휴장·거래시간 변경의 표시와 진단 전용이다.** 공개 번들 검증·주기 갱신·실패 진단·기존 달력 자료 보존은 달력 자체의 상태를 설명한다. 범위 밖·미발행·부재·실패·만료·철회는 달력 미확인으로 표시하되, 증권사가 반환한 정상 봉의 수집·저장·원장 반영·기간 집계·조회·백테스트를 거부하지 않는다. 달력 미확인 날짜를 공식 개장·휴장으로 추정하지 않는다. 정상 봉을 사용하기 위해 달력 원장·동결 이력·행 proof를 준비할 필요는 없다. 첫 proof-optional 쓰기 전 일관 데이터 스냅샷을 보존한다. 새 쓰기 후에는 현재 자료와 호환 이미지(이번 후보 이상)를 쓰거나 스냅샷과 구 이미지를 함께 복원한다. 후자는 스냅샷 이후 받은 봉·원문·승인/취소 이력을 활성 자료에서 잃는다. 구 이미지 단독 복귀는 성공이 아니며 proof를 조작하지 않는다(§7.5). 상세 달력 형식은 `apps/open-trading-api/contracts/official-calendar-v1.md`를 따른다. — Codx
+
+## BT·WTS 공유 계약 차이 추적 (BT #105, 감사 T5-15)
+
+두 저장소 사이에서 바이트가 다른 공유 계약 파일의 경계 분류다. 「의도 분리」는 저장소 경계 때문에 달라야 하는 것이고, 「추적」은 WTS 쪽 변경을 BT 확장 때 역동기화할지 검토할 대상이다.
+
+| 파일 | 분류 | 차이 사유 |
+|---|---|---|
+| `apps/open-trading-api/contracts/http-error-contract.json` | 의도 분리 | BT 는 `lean-backtester`·`core-engine`, WTS 는 `context-service`·`tradingagents-web`·`ls-market-feed` 서비스를 다룬다 |
+| `apps/open-trading-api/contracts/intraday-evidence-bundle.inputs.json`, `contracts/generated/intraday-evidence-policy-v1.json` | 의도 분리 | WTS 전용 `api-gateway-go/intraday`·`strategy_builder` 를 BT 는 제외한다 |
+| `apps/open-trading-api/contracts/fixtures/session-authority-v1/wire.json` | 추적 | WTS 의 `kr_un_*`·`kr_nxt_pre` 6케이스가 BT 에 없다. BT 가 해당 세션을 확장할 때 역동기화를 검토한다 |
+| `apps/open-trading-api/contracts/fixtures/market-calendar/{cal0e-requery-rounds,reader-parity,projection-history-test}.json` | 의도 분리·추적 | BT 는 LS 전용이며 `19851227 historical_library_seed` 차이가 있다 |
+| `apps/open-trading-api/contracts/official-calendar-v1.md` | 추적 | WTS 는 `B7 producer_revision`·W/M/Y closure, BT 는 `CALIMP P2 reader extension` 이다 |

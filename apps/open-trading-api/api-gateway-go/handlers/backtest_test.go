@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gofiber/fiber/v2"
@@ -175,6 +176,23 @@ func TestBacktestRuntimeSelectionRoutesNXTAndUnifiedToRust(t *testing.T) {
 	}
 	if backtestUsesStageRuntime([]byte(`{"market":"kr","venue":"krx","session":"J"}`), &Deps{}) {
 		t.Fatal("plain KRX request should remain eligible for LEAN")
+	}
+}
+
+func TestBacktestRuntimeSelectionRoutesEqualRebalanceToRust(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		rust bool
+	}{
+		{`{"market":"us","session":"regular","interval":"1d","portfolio_allocation":"equal_rebalance"}`, true},
+		{`{"market":"kr","venue":"krx","session":"J","portfolio_allocation":" equal_rebalance "}`, true},
+		{`{"market":"kr","venue":"krx","session":"J","portfolio_allocation":"equal_static"}`, false},
+		// An explicit LEAN choice still reaches LEAN, which refuses it with its own code.
+		{`{"market":"kr","venue":"krx","session":"J","engine":"lean","portfolio_allocation":"equal_rebalance"}`, false},
+	} {
+		if got := backtestUsesStageRuntime([]byte(tc.body), &Deps{}); got != tc.rust {
+			t.Fatalf("route=%v want=%v: %s", got, tc.rust, tc.body)
+		}
 	}
 }
 
@@ -353,5 +371,38 @@ func TestRegisterBacktestCompareAndFactsheetProxyToRust(t *testing.T) {
 		if !bytes.HasPrefix(factsheetBody, []byte("%PDF-1.4")) {
 			t.Fatalf("unexpected factsheet response: %q", string(factsheetBody))
 		}
+	}
+}
+
+func TestMergeBacktestJobsDoesNotHideUpstreamFailure(t *testing.T) {
+	t.Parallel()
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }))
+	defer bad.Close()
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("{not json")) }))
+	defer broken.Close()
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"data":[{"job_id":"lean-1"}]}`))
+	}))
+	defer good.Close()
+	do := func(d *Deps) (int, string) {
+		app := fiber.New()
+		RegisterBacktest(app.Group("/api/backtest"), d)
+		resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/backtest/jobs", nil), -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if s, b := do(&Deps{RustEngine: bad.URL, LeanBacktest: broken.URL}); s != http.StatusBadGateway {
+		t.Fatalf("all upstreams failed: want 502, got %d %s", s, b)
+	}
+	if s, b := do(&Deps{}); s != http.StatusServiceUnavailable {
+		t.Fatalf("no upstream: want 503, got %d %s", s, b)
+	}
+	s, b := do(&Deps{RustEngine: bad.URL, LeanBacktest: good.URL})
+	if s != http.StatusOK || !strings.Contains(b, `"warnings"`) || !strings.Contains(b, "lean-1") {
+		t.Fatalf("partial: want 200 with warnings, got %d %s", s, b)
 	}
 }

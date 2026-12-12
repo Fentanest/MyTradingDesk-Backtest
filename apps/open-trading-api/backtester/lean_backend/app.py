@@ -117,7 +117,9 @@ def create_app(service: LeanBacktestService | None = None) -> FastAPI:
         try:
             store = HistoricalCandleStore(runtime.data_root, "")
             value = store.latest_confirmed_end_date(symbols.split(","), interval, market, venue)
-        except (OSError, ValueError, CandleStoreError) as exc:
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc) or "요청 파라미터를 확인하세요.") from exc
+        except (OSError, CandleStoreError) as exc:
             raise HTTPException(status_code=503, detail="마지막 확정 봉을 확인할 수 없습니다. 종료일을 직접 선택하세요.") from exc
         return {"success": True, "data": {"end_date": value}}
 

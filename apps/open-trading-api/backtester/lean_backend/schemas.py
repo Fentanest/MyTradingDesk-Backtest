@@ -67,6 +67,9 @@ class BacktestRunRequest(BaseModel):
     tax_rate: float | None = None
     slippage: float | None = None
     param_overrides: dict[str, Any] = Field(default_factory=dict)
+    # Rust 전용 배분 선택. LEAN 은 equal_static 만 실행하며 다른 값은 조용히 무시하지 않고 거절한다.
+    portfolio_allocation: str = "equal_static"
+    rebalance_every_bars: int | None = None
     # 이 프로젝트는 KIS 모의투자를 쓰지 않는다. 종전 기본값이 "vps" 라
     # 백테스터가 **모의 도메인 시세로 백테스트를 돌리고 있었다** — 모의는
     # 시세 커버리지가 실전과 달라서 검증 결과가 실전에서 성립하지 않는다.

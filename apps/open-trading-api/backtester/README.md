@@ -63,7 +63,7 @@ bash scripts/start_mcp.sh
 - `KIS_MCP_DATA_DIR` 기본값 `../../../data/backtester/mcp` 또는 `DATA_ROOT/mcp`
 - `BACKTEST_TEMPLATE_DIR` 기본값 `../../../data/backtester/templates` 또는 compose의 `/app/data/templates`
 - workspace 기본값 `../../../data/backtester/workspace` 또는 compose의 `/app/data/workspace`
-- `LEAN_ENGINE_IMAGE` 기본값 `quantconnect/lean:latest`
+- `LEAN_ENGINE_IMAGE` 기본값 `quantconnect/lean@sha256:a6dae7702a0762f3f6d7a9754c4e53e53b92f80a49db50161fed8e5dd94eaae4`
 - `LEAN_BACKTEST_TIMEOUT_SECONDS` 기본값 `900`
 - `LEAN_IMAGE_PULL_TIMEOUT_SECONDS` 기본값 `1800`
 - `LEAN_MAX_CONCURRENT_RUNS` 기본값 `2` (서비스별 `1~8`)

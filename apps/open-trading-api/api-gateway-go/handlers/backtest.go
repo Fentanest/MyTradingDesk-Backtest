@@ -3,11 +3,15 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -83,6 +87,8 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 		Session        *string        `json:"session"`
 		Venue          string         `json:"venue"`
 		Interval       string         `json:"interval"`
+		// LEAN has no periodic-rebalance ledger; the Rust engine owns this choice.
+		PortfolioAllocation string `json:"portfolio_allocation"`
 	}
 	_ = json.Unmarshal(body, &req)
 	// Explicit engine choice wins. LEAN owns pre-job capability rejection and
@@ -91,6 +97,9 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 	case "lean":
 		return false
 	case "rust":
+		return true
+	}
+	if strings.TrimSpace(req.PortfolioAllocation) == "equal_rebalance" {
 		return true
 	}
 	if !leanCSVCapability(req.Market, req.Session, req.Venue, req.Interval) {
@@ -109,6 +118,11 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 	return false
 }
 
+var (
+	leanCapabilityOnce sync.Once
+	leanCapabilityRaw  []byte
+)
+
 // Read the same input table as the LEAN pre-job guard. An unreadable table keeps
 // automatic routing on Rust; explicit engine choice still reaches its own guard.
 func leanCSVCapability(market string, session *string, venue, interval string) bool {
@@ -120,19 +134,22 @@ func leanCSVCapability(market string, session *string, venue, interval string) b
 		SchemaVersion int                `json:"schema_version"`
 		Lean          map[string]profile `json:"lean"`
 	}
-	var raw []byte
-	for _, path := range []string{
-		"/app/contracts/backtest_engine_capabilities.json",
-		"../backtester/lean_backend/backtest_engine_capabilities.json",
-		"../../backtester/lean_backend/backtest_engine_capabilities.json",
-		"apps/open-trading-api/backtester/lean_backend/backtest_engine_capabilities.json",
-	} {
-		if data, err := os.ReadFile(path); err == nil {
-			raw = data
-			break
+	leanCapabilityOnce.Do(func() {
+		var raw []byte
+		for _, path := range []string{
+			"/app/contracts/backtest_engine_capabilities.json",
+			"../backtester/lean_backend/backtest_engine_capabilities.json",
+			"../../backtester/lean_backend/backtest_engine_capabilities.json",
+			"apps/open-trading-api/backtester/lean_backend/backtest_engine_capabilities.json",
+		} {
+			if data, err := os.ReadFile(path); err == nil {
+				raw = data
+				break
+			}
 		}
-	}
-	if json.Unmarshal(raw, &table) != nil || table.SchemaVersion != 1 {
+		leanCapabilityRaw = raw
+	})
+	if json.Unmarshal(leanCapabilityRaw, &table) != nil || table.SchemaVersion != 1 {
 		return false
 	}
 	market = strings.ToLower(strings.TrimSpace(market))
@@ -195,23 +212,43 @@ func readStrategyFile(dataRoot, id string) (string, bool) {
 func mergeBacktestJobs(c *fiber.Ctx, d *Deps) error {
 	query := string(c.Request().URI().QueryString())
 	merged := make([]json.RawMessage, 0)
-	for _, base := range []string{d.RustEngine, d.LeanBacktest} {
-		if strings.TrimSpace(base) == "" {
+	configured := 0
+	var failures []string
+	for _, up := range []struct{ name, base string }{{"rust", d.RustEngine}, {"lean", d.LeanBacktest}} {
+		if strings.TrimSpace(up.base) == "" {
 			continue
 		}
-		raw, err := fetchUpstreamJSON(c.Context(), base, "/api/backtest/jobs", query)
+		configured++
+		raw, err := fetchUpstreamJSON(c.Context(), up.base, "/api/backtest/jobs", query)
 		if err != nil {
+			failures = append(failures, up.name+": "+err.Error())
 			continue
 		}
 		var parsed struct {
 			Data []json.RawMessage `json:"data"`
 		}
-		if json.Unmarshal(raw, &parsed) == nil {
-			merged = append(merged, parsed.Data...)
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			failures = append(failures, up.name+": invalid JSON: "+err.Error())
+			continue
 		}
+		merged = append(merged, parsed.Data...)
 	}
-	return c.JSON(fiber.Map{"success": true, "data": merged})
+	if configured == 0 {
+		return errJSON(c, fiber.StatusServiceUnavailable, "백테스트 엔진이 설정되어 있지 않습니다.")
+	}
+	if len(failures) == configured {
+		return errJSON(c, fiber.StatusBadGateway, "백테스트 작업 목록을 가져오지 못했습니다: "+strings.Join(failures, "; "))
+	}
+	out := fiber.Map{"success": true, "data": merged}
+	if len(failures) > 0 {
+		out["warnings"] = failures
+	}
+	return c.JSON(out)
 }
+
+var upstreamJSONClient = &http.Client{Timeout: 10 * time.Second}
+
+const upstreamJSONMaxBytes = 16 << 20
 
 func fetchUpstreamJSON(ctx context.Context, base, path, query string) ([]byte, error) {
 	url := strings.TrimRight(base, "/") + path
@@ -222,10 +259,20 @@ func fetchUpstreamJSON(ctx context.Context, base, path, query string) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := upstreamJSONClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("upstream status %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, upstreamJSONMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > upstreamJSONMaxBytes {
+		return nil, errors.New("upstream response too large")
+	}
+	return raw, nil
 }

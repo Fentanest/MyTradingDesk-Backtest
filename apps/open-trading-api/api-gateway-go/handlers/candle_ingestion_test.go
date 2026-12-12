@@ -562,6 +562,7 @@ func TestU10F6PublicPageFailureEvidence(t *testing.T) {
 	defer server.Close()
 	manager := auth.NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: server.URL})
 	app := fiber.New()
+	app.Use(StandardizeHTTPErrors)
 	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: kis.NewClient(manager)})
 	request := httptest.NewRequest(http.MethodGet,
 		"/internal/candle-ingestion/domestic-equity/001440?venue=J&period=D&from=19860219&to=19860224", nil)
@@ -579,7 +580,12 @@ func TestU10F6PublicPageFailureEvidence(t *testing.T) {
 	if strings.Contains(string(encoded), "synthetic-private") || response.Header.Get("Authorization") != "" {
 		t.Fatal("private evidence leaked")
 	}
-	failure := payload["page_failure"].(map[string]any)
+	// Standardized Track 12 envelope: evidence lives under details.page_failure.
+	details, _ := payload["details"].(map[string]any)
+	failure, _ := details["page_failure"].(map[string]any)
+	if failure == nil || payload["code"] != "service_unavailable" {
+		t.Fatalf("missing standardized envelope: %v", payload)
+	}
 	if response.StatusCode != 503 || response.Header.Get("Retry-After") != "17" || failure["http_status"] != float64(500) || failure["msg_cd"] != "EGW00201" || failure["classification"] != "http" || len(failure["body_sha256"].(string)) != 64 {
 		t.Fatalf("missing evidence: %v", payload)
 	}

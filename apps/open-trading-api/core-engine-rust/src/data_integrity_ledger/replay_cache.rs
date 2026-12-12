@@ -359,9 +359,27 @@ fn record_failure(data_root: &str, files: &Signatures, reason: String) {
     }
 }
 
+/// `REBUILDING` 표시를 반드시 해제하는 RAII 가드. `load_generation` 이 패닉해도
+/// 해당 `data_root` 가 영구히 "재구성 중"으로 남지 않는다(poison 복구 포함).
+struct RebuildGuard(String);
+
+impl Drop for RebuildGuard {
+    fn drop(&mut self) {
+        let mut rebuilding = match REBUILDING.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        rebuilding.remove(&self.0);
+        drop(rebuilding);
+        #[cfg(test)]
+        notify_rebuild_idle();
+    }
+}
+
 fn spawn_rebuild(data_root: &str) {
-    let Ok(mut rebuilding) = REBUILDING.lock() else {
-        return;
+    let mut rebuilding = match REBUILDING.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     };
     if !rebuilding.insert(data_root.to_owned()) {
         return;
@@ -369,11 +387,43 @@ fn spawn_rebuild(data_root: &str) {
     drop(rebuilding);
     let root = data_root.to_owned();
     std::thread::spawn(move || {
-        let _ = load_generation(&root);
-        if let Ok(mut rebuilding) = REBUILDING.lock() {
-            rebuilding.remove(&root);
-        }
+        let guard = RebuildGuard(root);
+        let _ = load_generation(&guard.0);
     });
+}
+
+// Test synchronization for background rebuilds. Waiting on the condvar instead
+// of polling with fixed sleeps lets tests judge the completed replay immediately.
+#[cfg(test)]
+static REBUILD_IDLE: LazyLock<(Mutex<()>, std::sync::Condvar)> =
+    LazyLock::new(|| (Mutex::new(()), std::sync::Condvar::new()));
+
+#[cfg(test)]
+fn notify_rebuild_idle() {
+    let _guard = REBUILD_IDLE.0.lock().unwrap();
+    REBUILD_IDLE.1.notify_all();
+}
+
+/// Wait until no background replay is rebuilding `data_root`. `true` means the
+/// rebuild finished within `timeout`; the timeout is only a hang guard.
+#[cfg(test)]
+pub(crate) fn wait_for_rebuild_idle(data_root: &str, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut guard = REBUILD_IDLE.0.lock().unwrap();
+    loop {
+        let busy = REBUILDING
+            .lock()
+            .map(|rebuilding| rebuilding.contains(data_root))
+            .unwrap_or(false);
+        if !busy {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        guard = REBUILD_IDLE.1.wait_timeout(guard, deadline - now).unwrap().0;
+    }
 }
 
 #[cfg(test)]
@@ -590,14 +640,17 @@ mod tests {
         let second_root = name.clone();
         let second = tokio::spawn(async move { load_market_calendar(&second_root) });
         tokio::task::yield_now().await;
-        // Both direct loads now block on the held replay. The light timer must
-        // complete while it is still held; how long it took is not judged.
-        let timer_started = std::time::Instant::now();
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        let timer_elapsed = timer_started.elapsed();
+        // Both direct loads now block on the held replay. A light async task must
+        // still be able to complete while it is held. The task signals its own
+        // completion instead of relying on a fixed sleep duration.
+        let (light_tx, light_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = light_tx.send(());
+        });
+        light_rx.await.expect("light async task ran");
         assert!(
             !held.release(),
-            "light async timer ran only after the held replay was released ({timer_elapsed:?})"
+            "light async task ran only after the held replay was released"
         );
         first.await.unwrap().unwrap();
         second.await.unwrap().unwrap();
@@ -801,5 +854,24 @@ mod tests {
             .is_none());
         assert!(format!("{error:#}").contains("market calendar required for WAL projection"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// BT #92: 재구성 스레드가 패닉해도 `REBUILDING` 표시는 해제된다.
+    #[test]
+    fn bt92_rebuild_guard_releases_flag_on_panic() {
+        let root = "/tmp/bt92-replay-guard";
+        match REBUILDING.lock() {
+            Ok(mut rebuilding) => { rebuilding.insert(root.to_string()); }
+            Err(poisoned) => { poisoned.into_inner().insert(root.to_string()); }
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = RebuildGuard(root.to_string());
+            panic!("simulated rebuilder panic");
+        }));
+        let rebuilding = match REBUILDING.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        assert!(!rebuilding.contains(root), "flag must be cleared by the guard");
     }
 }

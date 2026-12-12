@@ -83,6 +83,7 @@ mod dsl;
 mod graph_runtime;
 mod ingestion_coordinates;
 mod ingestion_observability;
+mod ingestion_progress;
 // E1's provider-neutral store reader is the only historical read/miss boundary.
 // Consumers remain crate-private so the path cannot become an unaudited broker API.
 mod generated_intraday_bundle;
@@ -252,9 +253,32 @@ async fn engine_main() -> i32 {
     }
 
     let started = std::time::Instant::now();
+    // As container PID 1 the kernel drops SIGTERM until a handler exists, and
+    // WAL recovery below can run for minutes. Register before building state.
+    let early_root = state::resolve_data_root();
+    let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(signal) => signal,
+        Err(error) => {
+            tracing::error!("core-engine SIGTERM registration failed: {error}");
+            candle_store::collection_gate::begin_shutdown(&early_root);
+            return finish_writers(&early_root, 1).await;
+        }
+    };
+    let shutdown_root = early_root.clone();
+    let stopping = tokio::spawn(async move {
+        termination_signal(sigterm).await;
+        let started = std::time::Instant::now();
+        candle_store::collection_gate::begin_shutdown(&shutdown_root);
+        started
+    });
     let initial_state = boot_recovery_metrics::Phase::start("state");
-    let (engine, ledger_startup) = EngineState::new_with_ledger_owner();
+    let (engine, ledger_startup) = tokio::task::spawn_blocking(EngineState::new_with_ledger_owner)
+        .await
+        .expect("engine startup task");
     initial_state.finish(ledger_startup.error.is_none());
+    if startup_stop_requested(&stopping, &early_root, &engine.data_root) {
+        return finish_writers(&early_root, 0).await;
+    }
     let initialization = boot_recovery_metrics::Phase::start("settlement_migration_bootstrap");
     let root_admitted = ledger_startup.owner.is_some();
     let ledger_startup = Arc::new(ledger_startup);
@@ -268,6 +292,9 @@ async fn engine_main() -> i32 {
             // Settlement alarms belong to the affected run, not root admission.
         }
     }
+    if startup_stop_requested(&stopping, &early_root, &state.data_root) {
+        return finish_writers(&early_root, 0).await;
+    }
     // PLAN-v0.3 §3.1: the collection-target migration record (kr/us = all) is
     // written before any campaign below can start or resume.
     if root_admitted {
@@ -277,6 +304,9 @@ async fn engine_main() -> i32 {
         if let Err(error) = result {
             tracing::error!("collection targets migration failed: {error:#}");
         }
+    }
+    if startup_stop_requested(&stopping, &early_root, &state.data_root) {
+        return finish_writers(&early_root, 0).await;
     }
     if root_admitted {
         let phase = boot_recovery_metrics::Phase::start("series_ledger_empty_init");
@@ -294,6 +324,9 @@ async fn engine_main() -> i32 {
             Err(error) => tracing::warn!("fresh series ledger initialization failed: {error}"),
         }
     }
+    if startup_stop_requested(&stopping, &early_root, &state.data_root) {
+        return finish_writers(&early_root, 0).await;
+    }
     let ledger_writable = series_ledger_store::runtime_write(&state.data_root).is_ok();
     if root_admitted {
         let phase = boot_recovery_metrics::Phase::start("provider_bad_rows_migration");
@@ -304,6 +337,9 @@ async fn engine_main() -> i32 {
             tracing::error!("provider bad rows migration unavailable; state remains unknown");
         }
     }
+    if startup_stop_requested(&stopping, &early_root, &state.data_root) {
+        return finish_writers(&early_root, 0).await;
+    }
     // Migrate any legacy venue-less candle store → candle-store/krx/ before reads.
     let phase = boot_recovery_metrics::Phase::start("legacy_layout");
     candle_store::migrate_legacy_layout(&state.data_root);
@@ -311,21 +347,9 @@ async fn engine_main() -> i32 {
     // Daily timestamp normalization already runs on each read/merge. Scanning
     // all historical CSVs here adds no reader protection and delays readiness.
     let data_root = state.data_root.clone();
-    let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(signal) => signal,
-        Err(error) => {
-            tracing::error!("core-engine SIGTERM registration failed: {error}");
-            candle_store::collection_gate::begin_shutdown(&data_root);
-            return finish_writers(&data_root, 1).await;
-        }
-    };
-    let shutdown_root = data_root.clone();
-    let stopping = tokio::spawn(async move {
-        termination_signal(sigterm).await;
-        let started = std::time::Instant::now();
-        candle_store::collection_gate::begin_shutdown(&shutdown_root);
-        started
-    });
+    if startup_stop_requested(&stopping, &early_root, &data_root) {
+        return finish_writers(&data_root, 0).await;
+    }
     if ledger_writable {
         let phase = boot_recovery_metrics::Phase::start("ingestion_bootstrap_registration");
         candle_ingestion::bootstrap(state.clone());
@@ -540,6 +564,10 @@ async fn engine_main() -> i32 {
             get(ingestion_observability::summary_http_handler),
         )
         .route(
+            "/api/candles/ingestion/timeframe-progress",
+            get(ingestion_progress::handler),
+        )
+        .route(
             "/api/candles/ingestion/requests",
             get(ingestion_observability::requests_handler),
         )
@@ -726,6 +754,24 @@ async fn engine_main() -> i32 {
         }
     }
     finish_writers(&data_root, exit_code).await
+}
+
+/// True once SIGTERM/SIGINT was seen during startup. Also latches the gate on
+/// the engine's own root key in case it resolves differently from `early_root`.
+fn startup_stop_requested(
+    stopping: &tokio::task::JoinHandle<std::time::Instant>,
+    early_root: &str,
+    engine_root: &str,
+) -> bool {
+    let requested = stopping.is_finished()
+        || candle_store::collection_gate::is_shutting_down(early_root)
+        || candle_store::collection_gate::is_shutting_down(engine_root);
+    if requested {
+        candle_store::collection_gate::begin_shutdown(early_root);
+        candle_store::collection_gate::begin_shutdown(engine_root);
+        info!("core-engine shutdown requested during startup; exiting cleanly");
+    }
+    requested
 }
 
 async fn finish_writers(data_root: &str, exit_code: i32) -> i32 {
@@ -1194,18 +1240,25 @@ fn extract_yaml(body: &str) -> String {
     body.to_string()
 }
 
+/// 단조 증가 카운터를 함께 넣어 밀리초/나노초가 겹쳐도 job_id 가 유일하다.
+static BACKTEST_JOB_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn new_backtest_job_id() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    format!("bt-{nanos}")
+    let seq = BACKTEST_JOB_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("bt-{nanos}-{seq}")
 }
 
 pub(crate) fn load_strategy_doc(
     state: &EngineState,
     id: &str,
 ) -> anyhow::Result<parser::KisStrategy> {
+    if !strategy_build::is_valid_strategy_id(id) {
+        anyhow::bail!("invalid strategy_id: {}", id);
+    }
     for path in strategy_candidates(&state.data_root, id) {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             return parser::parse_yaml_str(&raw).map_err(|e| anyhow::anyhow!(e.to_string()));
@@ -1455,5 +1508,22 @@ strategy:
             .expect("saved strategy")
             .expect("saved graph");
         assert_eq!(graph_runtime::model::live_only_entry_triggers(&saved_plan), vec!["quote_tick"]);
+    }
+
+    /// BT #92: 밀리초가 겹쳐도 job_id 는 유일하다(동시 생성 포함).
+    #[test]
+    fn bt92_new_backtest_job_ids_are_unique_across_threads() {
+        let handles = (0..8)
+            .map(|_| std::thread::spawn(|| (0..500).map(|_| new_backtest_job_id()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        let mut ids = handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        let total = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), total);
+        assert!(ids.iter().all(|id| id.starts_with("bt-")));
     }
 }

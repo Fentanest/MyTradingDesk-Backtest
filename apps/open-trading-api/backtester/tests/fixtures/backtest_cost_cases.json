@@ -749,5 +749,213 @@
     }
    ]
   }
+ },
+ {
+  "name": "YYYYMMDD 입력도 같은 체결일 기간표로 해소",
+  "venue": "krx",
+  "start_date": "20251201",
+  "end_date": "20260131",
+  "symbols": {
+   "005930": {
+    "market": "KOSPI",
+    "product": "STOCK"
+   },
+   "035720": {
+    "market": "KOSDAQ",
+    "product": "STOCK"
+   },
+   "069500": {
+    "market": "KOSPI",
+    "product": "ETF"
+   },
+   "530001": {
+    "market": "KOSPI",
+    "product": "ETN"
+   }
+  },
+  "input": {
+   "broker": "kiwoom"
+  },
+  "expect": {
+   "commission_rates": {
+    "005930": 0.00015,
+    "035720": 0.00015,
+    "069500": 0.00015,
+    "530001": 0.00015
+   },
+   "slippage": 0,
+   "tax_rate": null,
+   "fee_schedule": "official_basic_2026-10-22",
+   "sell_taxes_on": {
+    "005930": {
+     "2025-12-26": [
+      0,
+      0.0015
+     ],
+     "2025-12-29": [
+      0.0005,
+      0.0015
+     ]
+    },
+    "035720": {
+     "2025-12-26": [
+      0.0015,
+      0
+     ],
+     "2025-12-29": [
+      0.002,
+      0
+     ]
+    },
+    "069500": {
+     "2026-01-05": [
+      0,
+      0
+     ]
+    },
+    "530001": {
+     "2025-12-26": [
+      0,
+      0
+     ]
+    }
+   }
+  }
+ },
+ {
+  "name": "KONEX 주식은 매도세 미입력이면 거부",
+  "venue": "krx",
+  "start_date": "2026-03-04",
+  "end_date": "2026-06-30",
+  "symbols": {
+   "900001": {
+    "market": "KONEX",
+    "product": "STOCK"
+   }
+  },
+  "input": {
+   "broker": "kiwoom"
+  },
+  "error": "COST_HISTORY_UNAVAILABLE"
+ },
+ {
+  "name": "KONEX 매도세 명시 입력이면 해소",
+  "venue": "krx",
+  "start_date": "2026-03-04",
+  "end_date": "2026-06-30",
+  "symbols": {
+   "900001": {
+    "market": "KONEX",
+    "product": "STOCK"
+   }
+  },
+  "input": {
+   "commission_rate": 0.00015,
+   "tax_rate": 0.0018
+  },
+  "expect": {
+   "commission_rates": {
+    "900001": 0.00015
+   },
+   "slippage": 0,
+   "tax_rate": 0.0018,
+   "fee_schedule": "user_explicit_rates",
+   "sell_taxes_on": {
+    "900001": {
+     "2026-03-04": [
+      0.0018,
+      0.0
+     ],
+     "2026-06-30": [
+      0.0018,
+      0.0
+     ]
+    }
+   }
+  }
+ },
+ {
+  "name": "ELW 매도세 명시 입력이면 해소",
+  "venue": "krx",
+  "start_date": "2026-03-04",
+  "end_date": "2026-06-30",
+  "symbols": {
+   "580001": {
+    "market": "KOSPI",
+    "product": "ELW"
+   }
+  },
+  "input": {
+   "commission_rate": 0.00015,
+   "tax_rate": 0.0018
+  },
+  "expect": {
+   "commission_rates": {
+    "580001": 0.00015
+   },
+   "slippage": 0,
+   "tax_rate": 0.0018,
+   "fee_schedule": "user_explicit_rates",
+   "sell_taxes_on": {
+    "580001": {
+     "2026-03-04": [
+      0.0018,
+      0.0
+     ],
+     "2026-06-30": [
+      0.0018,
+      0.0
+     ]
+    }
+   }
+  }
+ },
+ {
+  "name": "시작일이 종료일보다 늦으면 거부",
+  "venue": "krx",
+  "start_date": "2026-06-30",
+  "end_date": "2026-03-04",
+  "symbols": {
+   "005930": {
+    "market": "KOSPI",
+    "product": "STOCK"
+   }
+  },
+  "input": {
+   "broker": "kiwoom"
+  },
+  "error": "COST_INPUT_INVALID"
+ },
+ {
+  "name": "YYYYMMDD 시작일이 종료일보다 늦으면 거부",
+  "venue": "krx",
+  "start_date": "20260630",
+  "end_date": "2026-03-04",
+  "symbols": {
+   "005930": {
+    "market": "KOSPI",
+    "product": "STOCK"
+   }
+  },
+  "input": {
+   "broker": "kiwoom"
+  },
+  "error": "COST_INPUT_INVALID"
+ },
+ {
+  "name": "달력에 없는 날짜는 거부",
+  "venue": "krx",
+  "start_date": "2026-02-30",
+  "end_date": "2026-03-04",
+  "symbols": {
+   "005930": {
+    "market": "KOSPI",
+    "product": "STOCK"
+   }
+  },
+  "input": {
+   "broker": "kiwoom"
+  },
+  "error": "COST_INPUT_INVALID"
  }
 ]

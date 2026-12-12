@@ -41,7 +41,7 @@ load_env_value() {
 }
 
 LEAN_IMAGE="$(load_env_value LEAN_ENGINE_IMAGE)"
-LEAN_IMAGE="${LEAN_IMAGE:-quantconnect/lean:latest}"
+LEAN_IMAGE="${LEAN_IMAGE:-quantconnect/lean@sha256:a6dae7702a0762f3f6d7a9754c4e53e53b92f80a49db50161fed8e5dd94eaae4}"
 
 echo "Prefetching Lean image: ${LEAN_IMAGE}"
 docker pull "${LEAN_IMAGE}"

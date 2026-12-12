@@ -2281,6 +2281,53 @@ use chrono::TimeZone;
         assert!(matches!(evaluate_graph_plan_with_context(&plan,&row,&primary,Some(&context),&BTreeMap::new()).unwrap().action,Action::Hold));
     }
 
+
+    #[test]
+    fn us_session_state_rescopes_opening_range_aliases_only() {
+        use chrono::TimeZone;
+        let et = |day: u32, h: u32, m: u32| {
+            chrono_tz::America::New_York.with_ymd_and_hms(2024, 7, day, h, m, 0).unwrap().timestamp()
+        };
+        // 04:00..09:25 premarket (high 500+i), then 09:30.. regular (high 100+i).
+        let mut candles: Vec<Candle> = (0..66)
+            .map(|i| Candle::new(et(1, 4, 0) + 300 * i, 1.0, 500.0 + i as f64, 400.0, 1.0, 1.0))
+            .collect();
+        candles.extend((0..6).map(|i| {
+            Candle::new(et(1, 9, 30) + 300 * i, 1.0, 100.0 + i as f64, 90.0 + i as f64, 1.0, 1.0)
+        }));
+        let plan = crate::graph_runtime::model::build_plan("bar_close".into(),
+            BTreeMap::new(), BTreeMap::new(), Default::default(),
+            vec![
+                indicator_node("n1", "orb", "opening_range", Some("high"), &[("opening_bars", json!(3))]),
+                indicator_node("n2", "sma3", "sma", Some("value"), &[("period", json!(3))]),
+            ], Vec::new()).unwrap();
+        let base = build_indicator_cache(&plan, &candles, None);
+        // The session-blind cache groups by KST date and folds premarket into the range.
+        assert_eq!(base["orb"][2], 502.0);
+        let us = |session: &str| BTreeMap::from([
+            ("__n2_session_timezone".to_string(), json!("America/New_York")),
+            ("__n2_market_session".to_string(), json!(session)),
+        ]);
+        let replaced = session_opening_range_cache(&plan, &candles, None, &us("regular"), &base).unwrap();
+        assert!(replaced["orb"][..68].iter().all(|v| v.is_nan()));
+        assert_eq!(replaced["orb"][68], 102.0);
+        assert_eq!(replaced["orb"][71], 102.0);
+        // Other aliases are carried over untouched.
+        assert_eq!(replaced["sma3"][10].to_bits(), base["sma3"][10].to_bits());
+        let premarket = session_opening_range_cache(&plan, &candles, None, &us("premarket"), &base).unwrap();
+        assert_eq!(premarket["orb"][2], 502.0);
+        assert!(premarket["orb"][66].is_nan());
+        // Non-US selections and date bars keep the plain cache.
+        let kr = BTreeMap::from([
+            ("__n2_session_timezone".to_string(), json!("Asia/Seoul")),
+            ("__n2_market_session".to_string(), json!("J")),
+        ]);
+        assert!(session_opening_range_cache(&plan, &candles, None, &kr, &base).is_none());
+        let mut date_bars = us("regular");
+        date_bars.insert("__historical_date_bars".into(), json!(true));
+        assert!(session_opening_range_cache(&plan, &candles, None, &date_bars, &base).is_none());
+        assert!(session_opening_range_cache(&plan, &candles, None, &BTreeMap::new(), &base).is_none());
+    }
 }
 
 #[path = "momentum_tests.rs"]

@@ -4,9 +4,10 @@
 import { useEffect, useState } from "react";
 import { getSymbolByCode } from "@/lib/api/symbols";
 import { indexName } from "@/lib/api/ingestion-display";
+import { createSymbolNameStores, fetchSymbolNameOnce } from "@/lib/api/symbol-names-cache";
 
-const cache = new Map<string, string>(); // 빈 문자열 = 이름 없음
-const inflight = new Set<string>();
+const stores = createSymbolNameStores(); // cache 빈 문자열 = 이름 없음. 오류는 캐시하지 않는다.
+const { cache } = stores;
 const listeners = new Set<() => void>();
 export type SymbolRef = { market: unknown; code: string; asset?: unknown };
 const marketOf = (market: unknown): "kr" | "us" => String(market).toLowerCase().startsWith("us") ? "us" : "kr";
@@ -31,12 +32,9 @@ export function useSymbolNames(refs: SymbolRef[]): (market: unknown, code: strin
     .join(",");
   useEffect(() => {
     for (const k of key ? key.split(",") : []) {
-      if (inflight.has(k)) continue;
-      inflight.add(k);
       const [market, code] = k.split(":");
-      void getSymbolByCode(code, market as "kr" | "us")
-        .then(found => found?.name ?? "", () => "")
-        .then(name => { cache.set(k, name); inflight.delete(k); listeners.forEach(fn => fn()); });
+      void fetchSymbolNameOnce(k, async () => (await getSymbolByCode(code, market as "kr" | "us"))?.name, stores, Date.now())
+        .then(changed => { if (changed) listeners.forEach(fn => fn()); });
     }
   }, [key]);
   return (market, code, asset) => {

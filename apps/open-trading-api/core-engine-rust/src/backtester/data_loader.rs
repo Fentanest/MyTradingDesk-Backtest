@@ -73,7 +73,6 @@ enum UsProbeCoordinate {
 struct EquityStoreInputs {
     label: crate::minute_backing::MinuteLabel,
     allow_1m_fallback: bool,
-    read_period: fn(&ProvenHistoricalLoader, &str, &crate::historical_reader::HistoricalKey, &HistoricalSeriesSpec<'_>) -> Result<Vec<Candle>, String>,
     backing_error: fn(&HistoricalSeriesSpec<'_>) -> String,
 }
 
@@ -84,7 +83,6 @@ fn equity_store_inputs(market: &str) -> Result<EquityStoreInputs, String> {
         "us" => return Ok(EquityStoreInputs {
             label: MinuteLabel::Start,
             allow_1m_fallback: false,
-            read_period: |_, root, key, spec| Ok(crate::us_candle_store::read_range(root, &key.timeframe, &key.symbol, spec.from_ts, spec.to_ts)),
             backing_error: |spec| format!("historical_data_unavailable: no US backing period for {}/{}", spec.symbol, spec.timeframe),
         }),
         _ => return Err("historical_data_unavailable: unsupported minute axis".into()),
@@ -92,17 +90,43 @@ fn equity_store_inputs(market: &str) -> Result<EquityStoreInputs, String> {
     Ok(EquityStoreInputs {
         label: MinuteLabel::End,
         allow_1m_fallback: true,
-        read_period: |loader, root, key, _spec| loader.domestic_raw(root, key),
         backing_error: |spec| format!("historical_data_unavailable: unsupported timeframe {}", spec.timeframe),
     })
 }
 
+/// Convert verified rows of one physical key into the requested period view.
+/// Only KR daily-family rows and legacy-layout US daily-family rows reach here
+/// with work to do; minute rows keep their provider labels.
+fn convert_verified(
+    key: &crate::historical_reader::HistoricalKey,
+    from_ts: Option<i64>,
+    to_ts: Option<i64>,
+    verified: Vec<Candle>,
+) -> Result<Vec<Candle>, String> {
+    let period = key.timeframe.as_str();
+    if key.asset == crate::historical_reader::AssetClass::EquityUs
+        && crate::candle_store::minute_ncnt(period).is_none()
+    {
+        let mut rows = verified;
+        for row in &mut rows {
+            row.ts = crate::candle_store::normalize_daily_ts(row.ts);
+        }
+        rows.retain(|c| from_ts.is_none_or(|ts| c.ts >= ts) && to_ts.is_none_or(|ts| c.ts <= ts));
+        return Ok(crate::candle_store::collapse_daily_rows(rows, period));
+    }
+    Ok(crate::candle_store::collapse_daily_rows(verified, period))
+}
+
 impl ProvenHistoricalLoader {
-    pub(super) fn capture(data_root: &str, req: &RunRequest) -> Result<Self, String> {
+    pub(super) fn capture(
+        data_root: &str,
+        req: &RunRequest,
+        cache: &crate::historical_reader::HistoricalCandleCache,
+    ) -> Result<Self, String> {
         let authority = crate::historical_reader::HistoricalAuthorityProof::capture(data_root)?;
         let snapshot = crate::historical_reader::HistoricalReadSnapshot::new(authority);
         Ok(Self {
-            cache: crate::historical_reader::HistoricalCandleCache::new(),
+            cache: cache.clone(),
             snapshot,
             as_of: chrono::Utc::now(),
             request: req.clone(),
@@ -112,12 +136,15 @@ impl ProvenHistoricalLoader {
         })
     }
 
+    /// One verified disk read per physical key. `transform` receives the rows
+    /// already validated by `read_required_verified` (row shape, v2 codec hash,
+    /// strictly increasing timestamps); no second read of the same file exists.
     fn load(
         &self,
         data_root: &str,
         key: crate::historical_reader::HistoricalKey,
         view: String,
-        raw_loader: impl FnOnce() -> Result<Vec<Candle>, String>,
+        transform: impl FnOnce(Vec<Candle>) -> Result<Vec<Candle>, String>,
     ) -> Result<(Vec<Candle>, crate::historical_reader::HistoricalGeneration), String> {
         self.cache
             .load_required_with_generation(
@@ -128,29 +155,21 @@ impl ProvenHistoricalLoader {
                 None,
                 &self.snapshot,
                 || {
-                    if key.asset == crate::historical_reader::AssetClass::EquityUs
+                    let direct_us = key.asset == crate::historical_reader::AssetClass::EquityUs
                         && (crate::candle_store::minute_ncnt(&key.timeframe).is_some()
-                            || key.physical_id.is_some())
-                    {
-                        // Direct minute rows and every `by-id` period carry the
-                        // required start labels; never read a legacy symbol file.
-                        let candles = crate::historical_reader::read_required_verified(
-                            data_root, key, &BacktestBackfillUnavailable,
-                        ).map_err(|error| format!("historical_data_unavailable: {error}"))?;
-                        if candles.iter().any(|row| chrono::DateTime::from_timestamp(row.ts, 0).is_none()) {
-                            return Err("historical_data_unavailable: invalid US minute timestamp".into());
-                        }
-                        return Ok(candles);
+                            || key.physical_id.is_some());
+                    let verified = crate::historical_reader::read_required_verified(
+                        data_root, key, &BacktestBackfillUnavailable,
+                    ).map_err(|error| format!("historical_data_unavailable: {error}"))?;
+                    if verified.iter().any(|row| chrono::DateTime::from_timestamp(row.ts, 0).is_none()) {
+                        return Err("historical_data_unavailable: invalid candle timestamp".into());
                     }
-                    crate::historical_reader::read_required(
-                        data_root,
-                        key,
-                        None,
-                        None,
-                        &BacktestBackfillUnavailable,
-                    )
-                    .map_err(|error| format!("historical_data_unavailable: {error}"))?;
-                    let candles = raw_loader()?;
+                    if direct_us {
+                        // Direct minute rows and every `by-id` period carry the
+                        // required start labels; session/range selection stays with the caller.
+                        return Ok(verified);
+                    }
+                    let candles = transform(verified)?;
                     if candles.is_empty() {
                         Err("historical_data_unavailable: proved store conversion is empty".into())
                     } else {
@@ -174,22 +193,6 @@ impl ProvenHistoricalLoader {
             asset: crate::historical_reader::AssetClass::EquityKr,
             market: venue, symbol, timeframe, from_ts: None, to_ts: None,
         })
-    }
-
-    fn domestic_raw(
-        &self, data_root: &str, key: &crate::historical_reader::HistoricalKey,
-    ) -> Result<Vec<Candle>, String> {
-        let venue = key.market.as_str();
-        let symbol = key.symbol.as_str();
-        let period = key.timeframe.as_str();
-        if venue == "krx" && matches!(period, "D" | "W" | "M" | "Y") {
-            let path = key.store_path(data_root).map_err(|e| e.to_string())?;
-            let rows = crate::candle_csv::read(&path).map_err(|e| e.to_string())?;
-            return Ok(crate::candle_store::collapse_daily_rows(rows.into_iter().map(|row| row.candle).collect(), period));
-        }
-        // The caller has already selected/proved the physical period. A raw
-        // adapter must not silently select a different fallback after that.
-        Ok(crate::candle_store::read_candles(data_root, venue, period, symbol))
     }
 
     /// Apply the selected market visibility input after the shared proven read.
@@ -290,7 +293,7 @@ impl ProvenHistoricalLoader {
             key.physical_id = Some(resolved.security_key().as_str().to_owned());
             key.identity_map_revision = Some(resolved.identity_map_revision);
         }
-        if crate::historical_reader::read_optional(root, key, false).map_err(|e| e.to_string())?.is_none() {
+        if crate::historical_reader::read_optional(root, key, true).map_err(|e| e.to_string())?.is_none() {
             return Ok(vec![]);
         }
         self.equity(root,symbol,timeframe,None,None)
@@ -301,7 +304,7 @@ impl ProvenHistoricalLoader {
     /// final OHLCV is never used to construct a forming value.
     pub(super) fn native_minute_labels(&self, root: &str, symbol: &str, timeframe: &str) -> Result<Vec<i64>, String> {
         let market = if self.request.is_us() { "us".into() } else { self.request.venue_label() };
-        let inputs = equity_store_inputs(&market)?;
+        equity_store_inputs(&market)?;
         let spec = HistoricalSeriesSpec {asset:if self.request.is_us() {crate::historical_reader::AssetClass::EquityUs} else {crate::historical_reader::AssetClass::EquityKr},
             market:&market,symbol,timeframe,from_ts:None,to_ts:None};
         let probe = self.us_probe_coordinate(root, symbol)?;
@@ -313,8 +316,8 @@ impl ProvenHistoricalLoader {
             key.physical_id = Some(resolved.security_key().as_str().to_owned());
             key.identity_map_revision = Some(resolved.identity_map_revision);
         }
-        if crate::historical_reader::read_optional(root,key.clone(),false).map_err(|e|e.to_string())?.is_none(){return Ok(vec![]);}
-        let (rows,_) = self.load(root,key.clone(),format!("backtest:native-labels:{timeframe}"),|| (inputs.read_period)(self,root,&key,&spec))?;
+        if crate::historical_reader::read_optional(root,key.clone(),true).map_err(|e|e.to_string())?.is_none(){return Ok(vec![]);}
+        let (rows,_) = self.load(root,key.clone(),format!("backtest:native-labels:{timeframe}"),|verified| convert_verified(&key, spec.from_ts, spec.to_ts, verified))?;
         let rows = if let UsProbeCoordinate::ById(resolved) = &probe {
             classify_by_id_rows(root, &resolved.record, timeframe, rows)?
         } else {
@@ -447,19 +450,16 @@ impl ProvenHistoricalLoader {
         };
         let view = format!("{view_prefix}:{}:{:?}:{:?}", spec.timeframe, spec.from_ts, spec.to_ts);
         let us_direct_minutes = spec.market == "us" && crate::candle_store::minute_ncnt(spec.timeframe).is_some();
-        let (mut raw, generation) = self.load(data_root, key.clone(), view, || {
-            let candles = if let Some(minutes) = crate::candle_store::minute_ncnt(spec.timeframe).filter(|m| *m > 1 && period == "1m") {
-                // Read the very same canonical key proved by load(), never a
-                // second timeframe chosen independently by the raw adapter.
-                let path = key.store_path(data_root).map_err(|e| e.to_string())?;
-                let mut base: Vec<_> = crate::candle_csv::read(&path).map_err(|e| e.to_string())?
-                    .into_iter().map(|row| row.candle).collect();
+        let (mut raw, generation) = self.load(data_root, key.clone(), view, |verified| {
+            if let Some(minutes) = crate::candle_store::minute_ncnt(spec.timeframe).filter(|m| *m > 1 && period == "1m") {
+                // Aggregate the very same verified canonical key rows, never a
+                // second read or a timeframe chosen independently.
+                let mut base = verified;
                 base.retain(|c| spec.from_ts.is_none_or(|ts| c.ts >= ts) && spec.to_ts.is_none_or(|ts| c.ts <= ts));
-                crate::minute_backing::aggregate_minutes(&base, minutes, inputs.label)
+                Ok(crate::minute_backing::aggregate_minutes(&base, minutes, inputs.label))
             } else {
-                (inputs.read_period)(self, data_root, &key, &spec)?
-            };
-            Ok(candles)
+                convert_verified(&key, spec.from_ts, spec.to_ts, verified)
+            }
         }).map_err(|error| {
             if us_direct_minutes {
                 format!("historical_data_unavailable: direct {period} input for {}: {error}", spec.symbol)
@@ -662,11 +662,34 @@ pub struct CandleLoadSummary {
 
 #[cfg(test)]
 pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<CandleLoadSummary> {
-    load_candle_map_with_requirements(data_root, req, &preparation::Requirements::default()).await
+    load_candle_map_with_cache(
+        data_root,
+        req,
+        &preparation::Requirements::default(),
+        &crate::historical_reader::HistoricalCandleCache::new(),
+    )
 }
 
+/// Async compatibility wrapper for older unit callers; the body is synchronous.
+#[allow(dead_code)]
 pub(crate) async fn load_candle_map_with_requirements(
     data_root: &str, req: &RunRequest, requirements: &preparation::Requirements,
+) -> Result<CandleLoadSummary> {
+    load_candle_map_with_cache(
+        data_root,
+        req,
+        requirements,
+        &crate::historical_reader::HistoricalCandleCache::new(),
+    )
+}
+
+/// Uses the caller's shared historical candle cache so one backtest reuses
+/// already-loaded series instead of allocating a per-request cache.
+pub(crate) fn load_candle_map_with_cache(
+    data_root: &str,
+    req: &RunRequest,
+    requirements: &preparation::Requirements,
+    cache: &crate::historical_reader::HistoricalCandleCache,
 ) -> Result<CandleLoadSummary> {
     let mut summary = CandleLoadSummary::default();
     let candle_interval = req.candle_interval()?;
@@ -676,7 +699,7 @@ pub(crate) async fn load_candle_map_with_requirements(
                 .map_err(anyhow::Error::msg)?,
             crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }
         );
-    let proven = ProvenHistoricalLoader::capture(data_root, req).map_err(anyhow::Error::msg)?;
+    let proven = ProvenHistoricalLoader::capture(data_root, req, cache).map_err(anyhow::Error::msg)?;
     let cache_root = PathBuf::from(data_root).join("backtest-cache");
     std::fs::create_dir_all(&cache_root)
         .with_context(|| format!("create cache dir: {}", cache_root.display()))?;
@@ -1027,6 +1050,25 @@ fn read_candles_parquet(path: &Path) -> Result<Vec<Candle>> {
         }
     }
 
+    // Same row invariants as the canonical CSV reader (`historical_reader::parse_row`).
+    for (index, c) in candles.iter().enumerate() {
+        let finite = [c.open, c.high, c.low, c.close, c.volume].into_iter().all(f64::is_finite);
+        let valid = c.ts > 0
+            && chrono::DateTime::from_timestamp(c.ts, 0).is_some()
+            && finite
+            && c.open > 0.0 && c.high > 0.0 && c.low > 0.0 && c.close > 0.0
+            && c.low <= c.high
+            && c.volume >= 0.0
+            && (c.volume == 0.0 || (c.low <= c.open.min(c.close) && c.high >= c.open.max(c.close)));
+        if !valid {
+            anyhow::bail!(
+                "historical_data_unavailable: invalid parquet candle row {} in {}",
+                index + 1,
+                path.display()
+            );
+        }
+    }
+
     candles.sort_by_key(|candle| candle.ts);
     Ok(candles)
 }
@@ -1299,7 +1341,7 @@ mod tests {
                     rows[2],
                 ].into_iter().map(|c| crate::candle_csv::Row::legacy(c).encode()).collect::<String>()).unwrap();
             }
-            let mut loader=ProvenHistoricalLoader::capture(root.to_str().unwrap(),&req).unwrap();
+            let mut loader=ProvenHistoricalLoader::capture(root.to_str().unwrap(),&req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
             let bucket=if market=="us" {ts} else {ts+120};
             loader.as_of=chrono::DateTime::from_timestamp(bucket+if market=="us" {240} else {60},0).unwrap();
             assert_eq!(loader.equity(root.to_str().unwrap(),symbol,"3m",None,None).unwrap(),vec![Candle::new(bucket,10.,15.,9.,14.,5.)]);
@@ -1337,7 +1379,7 @@ mod tests {
                     initial_capital: 10_000., ..Default::default()
                 };
                 let data_root = root.path().to_str().unwrap();
-                let mut loader = ProvenHistoricalLoader::capture(data_root, &req).unwrap();
+                let mut loader = ProvenHistoricalLoader::capture(data_root, &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
                 loader.as_of = parse(&case["as_of_et"]).to_utc();
                 let (bars, _) = loader.prepared_equity(data_root, "AAPL", &timeframe, "self", 0).unwrap();
                 let expected: Vec<_> = rows.iter().filter(|row| row["include"] == true).collect();
@@ -1410,7 +1452,7 @@ mod tests {
             let proof_path = crate::candle_provenance::path(data_root, &row.proof_id);
             std::fs::create_dir_all(proof_path.parent().unwrap()).unwrap();
             std::fs::write(proof_path, bytes).unwrap(); std::fs::write(&path, row.encode()).unwrap();
-            let loader = ProvenHistoricalLoader::capture(data_root, &req).unwrap();
+            let loader = ProvenHistoricalLoader::capture(data_root, &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
             let result = loader.domestic(data_root, "krx", "005930", "1d");
             assert_eq!(result.unwrap(), vec![row.candle]);
         }
@@ -1419,7 +1461,7 @@ mod tests {
         for corrupt in [false, true] {
             if corrupt { std::fs::write(&proof_path, b"broken proof").unwrap(); }
             else { std::fs::remove_file(&proof_path).unwrap(); }
-            assert_eq!(ProvenHistoricalLoader::capture(data_root, &req).unwrap()
+            assert_eq!(ProvenHistoricalLoader::capture(data_root, &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap()
                 .domestic(data_root, "krx", "005930", "1d").unwrap(), vec![row.candle]);
         }
         // The request's older window does not inherit refusal from a later row.
@@ -1437,8 +1479,33 @@ mod tests {
             let path = root.join(format!("candle-store/{venue}/D/005930.csv"));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, Row::legacy(row.candle).encode()).unwrap();
-            assert_eq!(ProvenHistoricalLoader::capture(data_root, &req).unwrap().domestic(data_root, venue, "005930", "1d").unwrap().len(), 1);
+            assert_eq!(ProvenHistoricalLoader::capture(data_root, &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap().domestic(data_root, venue, "005930", "1d").unwrap().len(), 1);
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// BT #92: 전달한 공유 캐시를 실제로 쓰는지(히트) 확인한다.
+    #[test]
+    fn bt92_capture_reuses_the_supplied_historical_cache() {
+        use crate::candle_csv::Row;
+        let root_dir = crate::test_temp::TestTempDir::new("bt92-cache-reuse");
+        let root = root_dir.to_path_buf();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let data_root = root.to_str().unwrap();
+        let day = daily_ts("2026-10-23");
+        let req = RunRequest {
+            symbols: vec!["005930".into()], start_date: "2026-10-23".into(),
+            end_date: "2026-10-23".into(), interval: "1d".into(), ..RunRequest::default()
+        };
+        let path = root.join("candle-store/krx/D/005930.csv");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let row = Row::legacy(Candle::new(day, 100., 101., 99., 100., 1000.));
+        std::fs::write(&path, row.encode()).unwrap();
+
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let loader = ProvenHistoricalLoader::capture(data_root, &req, &cache).unwrap();
+        assert_eq!(loader.domestic(data_root, "krx", "005930", "1d").unwrap(), vec![row.candle]);
+        assert!(cache.metrics().entries > 0, "loaded series must be stored in the supplied cache");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1531,7 +1598,7 @@ mod tests {
         assert!(corrupt.contains("candle row_hash mismatch"), "{corrupt}");
         write_rows(&aaa_path, &[Candle::new(i64::MAX, 10., 12., 9., 11., 2.)]);
         let invalid_time = load_candle_map(data_root, &minute_req("us", &["AAA", "BBB"], "5m")).await.unwrap_err().to_string();
-        assert!(invalid_time.contains("invalid US minute timestamp"), "{invalid_time}");
+        assert!(invalid_time.contains("invalid candle timestamp"), "{invalid_time}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1554,7 +1621,7 @@ mod tests {
                 start_date: "2025-01-02".into(), end_date: "2025-01-02".into(), interval: "15m".into(),
                 ..RunRequest::default() };
             let data_root = root.path().to_str().unwrap();
-            let load = || ProvenHistoricalLoader::capture(data_root, &req).unwrap()
+            let load = || ProvenHistoricalLoader::capture(data_root, &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap()
                 .equity(data_root, symbol, "15m", None, None);
             let native = Candle::new(first.ts, 500., 590., 480., 550., 999.);
             if market == "us" {
@@ -1579,7 +1646,7 @@ mod tests {
         let root = root_dir.to_path_buf();
         let req = RunRequest { start_date: "2026-01-02".into(), end_date: "2026-01-02".into(),
             interval: "1d".into(), ..Default::default() };
-        let loader = ProvenHistoricalLoader::capture(root.to_str().unwrap(), &req).unwrap();
+        let loader = ProvenHistoricalLoader::capture(root.to_str().unwrap(), &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
         let error = loader.equity(root.to_str().unwrap(), "005930", "1d", None, None).unwrap_err();
         assert!(error.starts_with("historical_data_unavailable:"), "{error}");
         assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
@@ -1604,6 +1671,27 @@ mod tests {
         assert_eq!(loaded[1].close, candles[1].close);
 
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn parquet_rows_must_satisfy_canonical_candle_invariants() {
+        let base_dir = crate::test_temp::TestTempDir::new("open-trading-api-parquet-invalid");
+        let base = base_dir.to_path_buf();
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("invalid.parquet");
+        for bad in [
+            Candle::new(2, 10.0, 9.0, 11.0, 10.0, 100.0),   // low > high
+            Candle::new(2, 0.0, 11.0, 9.0, 10.0, 100.0),    // non-positive price
+            Candle::new(2, 10.0, 11.0, 9.0, 10.0, -1.0),    // negative volume
+            Candle::new(2, 12.0, 11.0, 9.0, 10.0, 100.0),   // open outside range with volume
+            Candle::new(2, f64::NAN, 11.0, 9.0, 10.0, 1.0), // non-finite
+            Candle::new(0, 10.0, 11.0, 9.0, 10.0, 1.0),     // non-positive timestamp
+        ] {
+            write_candles_parquet(&path, &[Candle::new(1, 10.0, 11.0, 9.0, 10.5, 100.0), bad]).unwrap();
+            let error = read_candles_parquet(&path).unwrap_err().to_string();
+            assert!(error.starts_with("historical_data_unavailable: invalid parquet candle row 2"), "{error}");
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -2007,7 +2095,7 @@ mod b33b_s2b_tests {
         );
         fixture.write("W", &sckt, &[day_candle("2012-06-02")]);
         let daily_req = us_req("SCKT", "2012-01-01", "2016-12-31");
-        let daily_loader = ProvenHistoricalLoader::capture(root, &daily_req).unwrap();
+        let daily_loader = ProvenHistoricalLoader::capture(root, &daily_req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
         let daily = daily_loader.us(root, "SCKT", "1d", None, None).unwrap();
         assert_eq!(daily.len(), 2, "{daily:?}");
         assert_eq!(
@@ -2015,7 +2103,7 @@ mod b33b_s2b_tests {
             vec![day_ts("2012-06-04"), day_ts("2016-09-01")]
         );
         let weekly_req = us_req("SCKT", "2012-06-01", "2012-06-30");
-        let weekly_loader = ProvenHistoricalLoader::capture(root, &weekly_req).unwrap();
+        let weekly_loader = ProvenHistoricalLoader::capture(root, &weekly_req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
         assert!(weekly_loader
             .us(root, "SCKT", "1w", None, None)
             .unwrap()
@@ -2148,7 +2236,7 @@ mod b33b_s2b_tests {
         fixture.write("1m", &new_key, &[unrelated]);
 
         let probe = us_req("S2BPROB", "2020-06-01", "2020-06-30");
-        let loader = ProvenHistoricalLoader::capture(root, &probe).unwrap();
+        let loader = ProvenHistoricalLoader::capture(root, &probe, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
         let optional = loader.optional_equity(root, "S2BPROB", "1d").unwrap();
         assert_eq!(
             optional.iter().map(|candle| candle.ts).collect::<Vec<_>>(),
@@ -2175,7 +2263,7 @@ mod b33b_s2b_tests {
             ],
         );
         let prepared_req = us_req("S2BPREP", "2024-02-01", "2024-02-05");
-        let prepared_loader = ProvenHistoricalLoader::capture(root, &prepared_req).unwrap();
+        let prepared_loader = ProvenHistoricalLoader::capture(root, &prepared_req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
         let (rows, diagnostic) = prepared_loader
             .prepared_equity(root, "S2BPREP", "1d", "self", 2)
             .unwrap();

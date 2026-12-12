@@ -1,5 +1,6 @@
 """LEAN adapter for the core's offline strategy preparation and row selection."""
 import json
+import math
 import os
 import subprocess
 from contextvars import ContextVar
@@ -20,9 +21,19 @@ def _prepare(**request):
     binary = next((path for path in paths if path.is_file() and os.access(path, os.X_OK)), None)
     if binary is None:
         raise RuntimeError("preroll preparation binary unavailable: " + ", ".join(map(str, paths)))
-    result = subprocess.run(
-        [str(binary), "--prepare-preroll"], input=json.dumps(request), text=True, capture_output=True,
-    )
+    try:
+        timeout = float(os.getenv("CORE_ENGINE_PREPARE_TIMEOUT", "60"))
+    except ValueError:
+        timeout = 0.0
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise RuntimeError("CORE_ENGINE_PREPARE_TIMEOUT must be a positive number")
+    try:
+        result = subprocess.run(
+            [str(binary), "--prepare-preroll"], input=json.dumps(request), text=True,
+            capture_output=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"preroll preparation timed out after {timeout:g}s") from exc
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or f"preroll preparation failed (exit {result.returncode})")
     return json.loads(result.stdout)

@@ -630,10 +630,9 @@ func (e *Egress) tokenLease(ctx context.Context, appKey, appSecret, logical stri
 		e.tokenPending[id] = pending
 		e.mu.Unlock()
 		value, expires, err := e.issueToken(ctx, id, appKey, appSecret, logical, waitForLedger)
-		e.mu.Lock()
-		entry := tokenEntry{value: value, expires: expires, keyID: id, generation: cached.generation + 1}
+		// Ledger-fsync work (recoverKey/quarantine) runs without e.mu. The
+		// tokenPending entry keeps singleflight waiters parked until it is done.
 		if err == nil {
-			e.tokens[id] = entry
 			if probe {
 				e.coordinator.recoverKey(id)
 			}
@@ -647,6 +646,11 @@ func (e *Egress) tokenLease(ctx context.Context, appKey, appSecret, logical stri
 			h.Probing = false
 			e.pool.health[id] = h
 			e.pool.mu.Unlock()
+		}
+		e.mu.Lock()
+		entry := tokenEntry{value: value, expires: expires, keyID: id, generation: cached.generation + 1}
+		if err == nil {
+			e.tokens[id] = entry
 		}
 		delete(e.tokenPending, id)
 		close(pending)
@@ -672,7 +676,11 @@ func (e *Egress) recoverCredentials(ctx context.Context, tr, lane string, waitFo
 	l, _ := parseLane(lane)
 	for _, k := range e.pool.eligible(tr, l, "") {
 		if e.pool.beginProbe(k.ID) {
-			_, _ = e.tokenLease(ctx, k.App, k.Sec, "ls:key:"+k.ID, true, waitForLedger)
+			logical := "ls:key:" + k.ID
+			if k.Prod {
+				logical = "ls:prod"
+			}
+			_, _ = e.tokenLease(ctx, k.App, k.Sec, logical, true, waitForLedger)
 		}
 	}
 }

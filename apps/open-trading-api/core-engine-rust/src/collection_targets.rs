@@ -1352,36 +1352,57 @@ const CAPACITY_BUDGET_SECONDS: f64 = 16_200.0;
 const CAPACITY_SECONDS_PER_CALL: f64 = 1.10;
 const CAPACITY_OVERHEAD_FACTOR: f64 = 1.15;
 const CAPACITY_READ_PROTECTION_MS: u64 = 500;
+/// KIS 수집 한도 5 req/s(0.20s) + 10% 마진.
+const KR_CAPACITY_SECONDS_PER_CALL: f64 = 0.22;
+/// 정규장 390분 ÷ 30봉/페이지 = 13 페이지(1m 전체 갱신).
+const KR_CAPACITY_MAX_PAGES_PER_SYMBOL: usize = 13;
 
 fn capacity_round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
 
-/// 미장 수집 처리량 투영(비 SLA 추정). LS `g3204`(일봉)·`g3203`(분봉)은 키당 1 req/s 이며
-/// 10% 마진(1.10s)·재시도 보정(1.15)을 곱해 5시간 창의 90% 예산(16,200s)과 견준다.
-fn us_capacity_projection(
+/// 국장·미장 공용 처리량 투영 본체(비 SLA 추정). `daily`·`minute` 정규 필드를 채우고
+/// 미장은 기존 `#32` 계약의 `daily_g3204`·`minute_g3203` 별칭도 병행한다.
+fn capacity_projection(
+    market: Market,
     effective_daily_symbols: usize,
     effective_minute_symbols: usize,
     active_minute_periods: &[&str],
 ) -> Value {
-    let supported = Market::Us.supported_minute_periods();
+    let supported = market.supported_minute_periods();
     let mut active: Vec<&str> = Vec::new();
     for period in active_minute_periods {
         if supported.contains(period) && !active.contains(period) {
             active.push(period);
         }
     }
+    let is_us = market == Market::Us;
     let period_count = active.len();
     let has_1m = active.contains(&"1m");
-    let min_per = period_count;
-    let max_per = period_count + if has_1m { 2 } else { 0 };
+    let (min_per, max_per) = if is_us {
+        (period_count, period_count + if has_1m { 2 } else { 0 })
+    } else if has_1m {
+        (1, KR_CAPACITY_MAX_PAGES_PER_SYMBOL)
+    } else {
+        (0, 0)
+    };
+    let seconds_per_call = if is_us { CAPACITY_SECONDS_PER_CALL } else { KR_CAPACITY_SECONDS_PER_CALL };
     let min_calls = effective_minute_symbols * min_per;
     let max_calls = effective_minute_symbols * max_per;
     let daily_calls = effective_daily_symbols;
-    let cost = CAPACITY_SECONDS_PER_CALL * CAPACITY_OVERHEAD_FACTOR;
+    let cost = seconds_per_call * CAPACITY_OVERHEAD_FACTOR;
     let pct = |seconds: f64| capacity_round1(seconds / CAPACITY_WINDOW_SECONDS * 100.0);
     let max_symbols = |keys: f64, per: usize| {
         (per > 0).then(|| (CAPACITY_BUDGET_SECONDS * keys / (per as f64 * cost)).floor() as usize)
+    };
+    let with_legacy = |mut v: Value, daily: &Value, minute: &Value| {
+        v["daily"] = daily.clone();
+        v["minute"] = minute.clone();
+        if is_us {
+            v["daily_g3204"] = daily.clone();
+            v["minute_g3203"] = minute.clone();
+        }
+        v
     };
     let by_key_count: Vec<Value> = [1usize, 2].iter().map(|&keys| {
         let k = keys as f64;
@@ -1389,46 +1410,57 @@ fn us_capacity_projection(
         let min_seconds = min_calls as f64 * cost / k;
         let max_seconds = max_calls as f64 * cost / k;
         let no_minute = effective_minute_symbols == 0 || period_count == 0;
-        json!({
-            "keys": keys,
-            "daily_g3204": {
-                "estimated_seconds": capacity_round1(daily_seconds),
-                "pct_of_window": pct(daily_seconds),
-                "fits_budget": daily_seconds <= CAPACITY_BUDGET_SECONDS,
-                "max_symbols_in_budget": (CAPACITY_BUDGET_SECONDS * k / cost).floor() as usize,
-            },
-            "minute_g3203": {
-                "min_seconds": capacity_round1(min_seconds),
-                "max_seconds": capacity_round1(max_seconds),
-                "min_pct_of_window": pct(min_seconds),
-                "max_pct_of_window": pct(max_seconds),
-                "fits_budget_min": no_minute || min_seconds <= CAPACITY_BUDGET_SECONDS,
-                "fits_budget_max": no_minute || max_seconds <= CAPACITY_BUDGET_SECONDS,
-                "max_symbols_in_budget_conservative": max_symbols(k, max_per),
-                "max_symbols_in_budget_optimistic": max_symbols(k, min_per),
-            },
-        })
+        let daily = json!({
+            "estimated_seconds": capacity_round1(daily_seconds),
+            "pct_of_window": pct(daily_seconds),
+            "fits_budget": daily_seconds <= CAPACITY_BUDGET_SECONDS,
+            "max_symbols_in_budget": (CAPACITY_BUDGET_SECONDS * k / cost).floor() as usize,
+        });
+        let minute = json!({
+            "min_seconds": capacity_round1(min_seconds),
+            "max_seconds": capacity_round1(max_seconds),
+            "min_pct_of_window": pct(min_seconds),
+            "max_pct_of_window": pct(max_seconds),
+            "fits_budget_min": no_minute || min_seconds <= CAPACITY_BUDGET_SECONDS,
+            "fits_budget_max": no_minute || max_seconds <= CAPACITY_BUDGET_SECONDS,
+            "max_symbols_in_budget_conservative": max_symbols(k, max_per),
+            "max_symbols_in_budget_optimistic": max_symbols(k, min_per),
+        });
+        with_legacy(json!({"keys": keys}), &daily, &minute)
     }).collect();
-    json!({
+    let daily = json!({"calls_per_symbol": 1, "estimated_calls": daily_calls});
+    let minute = json!({
+        "min_calls_per_symbol": min_per,
+        "max_calls_per_symbol": max_per,
+        "min_calls": min_calls,
+        "max_calls": max_calls,
+    });
+    let mut view = with_legacy(json!({
         "non_sla_estimate": true,
+        "market": if is_us { "us" } else { "kr" },
+        "provider_label": if is_us { "LS g3204·g3203 (키당 1 req/s)" } else { "KIS 5 req/s 수집 예산(1m 조립)" },
         "effective_daily_symbols": effective_daily_symbols,
         "effective_minute_symbols": effective_minute_symbols,
         "active_minute_periods": active,
         "window_seconds": CAPACITY_WINDOW_SECONDS as u64,
         "budget_ratio": CAPACITY_BUDGET_RATIO,
         "budget_seconds": CAPACITY_BUDGET_SECONDS as u64,
-        "seconds_per_call": CAPACITY_SECONDS_PER_CALL,
-        "read_response_protection_ms": CAPACITY_READ_PROTECTION_MS,
+        "seconds_per_call": seconds_per_call,
         "overhead_factor": CAPACITY_OVERHEAD_FACTOR,
-        "daily_g3204": {"calls_per_symbol": 1, "estimated_calls": daily_calls},
-        "minute_g3203": {
-            "min_calls_per_symbol": min_per,
-            "max_calls_per_symbol": max_per,
-            "min_calls": min_calls,
-            "max_calls": max_calls,
-        },
-        "by_key_count": by_key_count,
-    })
+    }), &daily, &minute);
+    if is_us {
+        view["read_response_protection_ms"] = json!(CAPACITY_READ_PROTECTION_MS);
+    }
+    view["by_key_count"] = json!(by_key_count);
+    view
+}
+
+fn us_capacity_projection(daily: usize, minute: usize, periods: &[&str]) -> Value {
+    capacity_projection(Market::Us, daily, minute, periods)
+}
+
+fn kr_capacity_projection(daily: usize, minute: usize, periods: &[&str]) -> Value {
+    capacity_projection(Market::Kr, daily, minute, periods)
 }
 
 fn target_read_view(root: &str, market: Market) -> Result<(CollectionTargets, Value), TargetError> {
@@ -1453,10 +1485,10 @@ fn target_read_view(root: &str, market: Market) -> Result<(CollectionTargets, Va
         "seconds_per_call": 1.10,
         "overhead_factor": 1.15,
     }));
-    let capacity_projection = (market == Market::Us).then(|| {
+    let capacity_projection = {
         let periods: Vec<&str> = doc.minute_periods(market).collect();
-        us_capacity_projection(symbols.len(), effective_minute_count, &periods)
-    });
+        capacity_projection(market, symbols.len(), effective_minute_count, &periods)
+    };
     let view = json!({
         "effective_symbols": symbols,
         "observed_at": now_rfc3339(),
@@ -1775,7 +1807,46 @@ mod tests {
         assert_eq!(view["capacity_projection"]["minute_g3203"]["max_calls"], 0);
 
         let (_, kr) = target_read_view(&root, Market::Kr).unwrap();
-        assert!(kr["capacity_projection"].is_null());
+        assert_eq!(kr["capacity_projection"]["market"], "kr");
+        assert!(kr["capacity_projection"]["daily_g3204"].is_null());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn kr_capacity_projection_bounds_and_policy_tracking() {
+        let two = |p: &Value| p["by_key_count"][1].clone();
+        let p = kr_capacity_projection(100, 100, &["1m"]);
+        assert_eq!(p["market"], "kr");
+        assert_eq!(p["minute"]["min_calls"], 100);
+        assert_eq!(p["minute"]["max_calls"], 1_300);
+        assert_eq!(p["daily"]["estimated_calls"], 100);
+        assert_eq!(two(&p)["minute"]["fits_budget_max"], true);
+        let p = kr_capacity_projection(12_000, 12_000, &["1m"]);
+        assert_eq!(two(&p)["minute"]["fits_budget_min"], true);
+        assert_eq!(two(&p)["minute"]["fits_budget_max"], false);
+        assert_eq!(p["by_key_count"][0]["minute"]["fits_budget_max"], false);
+        let p = kr_capacity_projection(5_000, 0, &["1m"]);
+        assert_eq!(p["minute"]["max_calls"], 0);
+        assert_eq!(two(&p)["minute"]["fits_budget_max"], true);
+        let p = kr_capacity_projection(5_000, 5_000, &[]);
+        assert_eq!(p["minute"]["max_calls"], 0);
+        assert!(two(&p)["minute"]["max_symbols_in_budget_conservative"].is_null());
+
+        let root_dir = root("kr-capacity-projection");
+        let root = root_dir.as_str().to_owned();
+        test_admit(&root, &["005930", "000660"], &["AAPL"]);
+        let (_, view) = target_read_view(&root, Market::Kr).unwrap();
+        let cp = &view["capacity_projection"];
+        assert_eq!(cp["effective_daily_symbols"], 2);
+        assert_eq!(cp["minute"]["max_calls"], 26);
+        set_mode(&root, Market::Kr, Mode::List, |_| Ok(())).unwrap();
+        let (_, view) = target_read_view(&root, Market::Kr).unwrap();
+        assert_eq!(view["capacity_projection"]["effective_daily_symbols"], 0);
+        set_mode(&root, Market::Kr, Mode::All, |_| Ok(())).unwrap();
+        policy(&root, Market::Kr, json!({"action":"set_default","enabled":false})).unwrap();
+        let (_, view) = target_read_view(&root, Market::Kr).unwrap();
+        assert_eq!(view["capacity_projection"]["effective_minute_symbols"], 0);
+        assert_eq!(view["capacity_projection"]["minute"]["max_calls"], 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 

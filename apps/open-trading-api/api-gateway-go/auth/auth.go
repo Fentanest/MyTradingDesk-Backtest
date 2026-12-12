@@ -19,6 +19,9 @@ import (
 )
 
 // TokenResponse mirrors the KIS /oauth2/tokenP response.
+// maxTokenResponseBytes bounds the OAuth tokenP response read.
+const maxTokenResponseBytes = 1 << 20
+
 type TokenResponse struct {
 	AccessToken             string `json:"access_token"`
 	AccessTokenTokenExpired string `json:"access_token_token_expired"`
@@ -46,7 +49,6 @@ type Manager struct {
 	cache      map[cacheKey]TokenResponse
 	pending    map[string]*tokenFlight
 	activeMode map[string]string
-	lastSwitch map[string]time.Time
 	sessionOn  map[string]bool
 	observerMu sync.RWMutex
 	observer   OutboundObserver
@@ -125,8 +127,6 @@ func (m *Manager) observe(observation OutboundObservation) {
 	}
 }
 
-const switchCooldown = time.Minute
-
 const tokenCacheVersion = 1
 
 type diskTokenCache struct {
@@ -160,7 +160,6 @@ func newManager(cfg *config.Config, cacheDir string) *Manager {
 		cache:           make(map[cacheKey]TokenResponse),
 		pending:         make(map[string]*tokenFlight),
 		activeMode:      make(map[string]string),
-		lastSwitch:      make(map[string]time.Time),
 		sessionOn:       make(map[string]bool),
 	}
 	manager.restoreDiskToken("prod")
@@ -318,7 +317,10 @@ func (m *Manager) issueToken(ctx context.Context, mode string) (TokenResponse, e
 		return empty, fmt.Errorf("token request: %w", err)
 	}
 	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(resp.Body)
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
+	if err == nil && len(responseBody) > maxTokenResponseBytes {
+		err = fmt.Errorf("token response exceeds %d bytes", maxTokenResponseBytes)
+	}
 	m.observe(OutboundObservation{Origin: KISOrigin(ctx), Mode: mode, Method: http.MethodPost, Path: "/oauth2/tokenP", TRID: "oauth2/tokenP", StatusCode: resp.StatusCode, Duration: time.Since(startedAt)})
 	if err != nil {
 		return empty, err
@@ -502,52 +504,6 @@ func (m *Manager) SetActiveMode(user, mode string) {
 	defer m.mu.Unlock()
 	m.activeMode[user] = normalized
 	m.sessionOn[user] = true
-}
-
-// RecordModeSwitch stores the selected mode and starts the switch cooldown.
-func (m *Manager) RecordModeSwitch(user, mode string) {
-	normalized, ok := normalizeMode(mode)
-	if !ok {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.activeMode[user] = normalized
-	m.lastSwitch[user] = time.Now()
-	m.sessionOn[user] = true
-}
-
-// Logout clears the browser-facing auth session while preserving cached KIS tokens.
-func (m *Manager) Logout(user string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.sessionOn, user)
-	delete(m.activeMode, user)
-	delete(m.lastSwitch, user)
-}
-
-// CooldownRemaining returns the remaining switch cooldown in seconds.
-func (m *Manager) CooldownRemaining(user string) int {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	last, ok := m.lastSwitch[user]
-	if !ok {
-		return 0
-	}
-	remaining := time.Until(last.Add(switchCooldown))
-	if remaining <= 0 {
-		return 0
-	}
-	seconds := int(remaining.Seconds())
-	if remaining > time.Duration(seconds)*time.Second {
-		seconds++
-	}
-	return seconds
-}
-
-// CanSwitchMode reports whether the user's switch cooldown has expired.
-func (m *Manager) CanSwitchMode(user string) bool {
-	return m.CooldownRemaining(user) == 0
 }
 
 // 국장 벽시계 존. KIS 응답의 날짜·시각 문자열은 오프셋을 달고 오지 않으므로

@@ -1,2 +1,16 @@
+# Context for apps/web-gateway/Dockerfile: only what it COPYs (last matching rule wins).
 *
-!apps/
+!apps/web-gateway/
+!apps/web-gateway/**
+!apps/open-trading-api/frontend-shared/src/design/
+!apps/open-trading-api/frontend-shared/src/design/**
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/node_modules/
+**/target/
+**/.next/
+**/.venv*/
+**/__pycache__/
+**/*.pyc

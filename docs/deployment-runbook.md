@@ -52,6 +52,16 @@ Manifest는 JSON 최상위에 `schema_version: 1`과 `services` 객체를 둔다
 - **게시(다중 아키텍처)**: `bash scripts/build-images.sh --tag vX.Y.Z --with-latest --multi-arch` — 2단계로 `docker buildx bake`(push 없음, linux/amd64,linux/arm64, 빌더 캐시에만) → 첫 bake 직후 `require_clean_build_inputs`(HEAD 불변·작업 트리 clean·Compose 해석 결과 불변)를 다시 검사하고, 통과해야만 `buildx bake --push`(캐시 적중)로 게시한다. 태그는 서비스별 `--set <service>.tags=`로 전달하며, `latest`는 `buildx imagetools create`로 복사한다. 다중 아키텍처 이미지는 로컬에 적재되지 않아 로컬 revision 대조를 생략한다(라벨은 이미지에 포함). buildx 빌더와 레지스트리 로그인이 필요하다.
 - push·게시는 사용자 승인 뒤에만 실행한다.
 
+## LEAN 이미지 올리는 절차 (BT #97-a)
+
+`LEAN_ENGINE_IMAGE` 기본값은 `quantconnect/lean@sha256:<multi-arch digest>`로 핀 고정한다(`:latest` 금지). 올릴 때는 아래 순서를 지킨다.
+
+1. **새 digest 조회**: 상류 `quantconnect/lean` 의 multi-arch manifest digest(`docker buildx imagetools inspect quantconnect/lean:latest`의 Digest)를 조회해 amd64·arm64 가 모두 들어 있는지 확인한다.
+2. **임시 pull·격리 검증**: 새 digest 를 `docker pull` 하고, 운영 데이터·운영 컨테이너와 분리된 환경에서 `LEAN_ENGINE_IMAGE=<새 digest>`로 백테스트를 실제로 돌려 결과가 나오는지 확인한다. 운영 서비스는 건드리지 않는다.
+3. **동시 교체**: 같은 digest 로 다음 여섯 곳을 한 커밋에서 바꾼다 — `docker-compose.yml`(`LEAN_ENGINE_IMAGE` 기본값), `.env.example`, `apps/open-trading-api/backtester/kis_backtest/lean/executor.py`(`DEFAULT_LEAN_IMAGE`), `apps/open-trading-api/backtester/kis_backtest/client.py`, `scripts/prefetch-lean-image.sh`, `tests/architecture/compose_contracts.py`. README 두 곳(`README.md`, `apps/open-trading-api/backtester/README.md`)의 기본값 표기도 맞춘다.
+4. **확인**: `bash scripts/prefetch-lean-image.sh`가 새 digest 를 받고, `tests/architecture/compose_contracts.py`가 `@sha256:` 핀을 통과하는지 본다.
+5. **롤백**: 이전 digest 로 위 여섯 곳을 되돌리는 커밋을 만들거나, 운영 `.env`의 `LEAN_ENGINE_IMAGE`를 이전 digest 로 지정해 `lean-backtester`만 재생성한다. 이전 digest 이미지는 호스트에 남아 있는 동안 즉시 쓸 수 있다.
+
 ## 운영 설정·이미지 확인
 
 실행 컨테이너의 이미지 ID/digest·revision·상태를 배포 대상과 비교한다. `docker inspect`는 필요한 필드만 조회하고 전체 환경변수나 인증값을 출력하지 않는다.
@@ -539,3 +549,20 @@ proof 없는 정상 행을 한 번이라도 쓴 뒤에는 **구 이미지 단독
 **캔들 날짜 원장 옛 형식 되돌리기 폐지(2026-12-02 사용자 결정, B#24):** 신형 캔들 날짜 원장(`series-ledger-v2`)을 옛 단일 JSON(`series-date-ledger.json`)으로 되돌리는 `series-ledger-tool export` 경로(역내보내기)는 폐지·제거했다. 이제 `series-ledger-tool`은 `inspect`/`import`/`resume`/`verify`/`activate`만 받으며 `export`는 입력 오류(종료코드 2, `rejected`)로 거부한다. 캔들 날짜 원장을 포함한 복구는 오직 **반영 전 일관 데이터 사본(`data/bt-reflect-rollback-…`)과 그 자료를 지원하는 호환 이미지를 함께 복원**하는 방법으로만 한다. 신형 원장에서 옛 파일을 새로 만들어 복귀하지 않는다.
 
 복귀 뒤 선택한 이미지로 실제 자료 읽기를 확인한다. 호환 이미지 경로는 새 proof 없는 행과 기존 이력이 함께 읽혀야 하고, 구 이미지 경로는 복원 스냅샷과 기존 이력이 읽혀야 한다. 스냅샷·호환 이미지가 없으면 구 이미지 단독 전환으로 성공 처리하지 않고 후보를 유지해 수리한다. 이 문안은 운영 복원·수집 재개 권한 자체가 아니며 실제 실행은 지정된 반영 작업 범위를 따른다. — Codx
+
+## 비-루트 컨테이너 전환 및 데이터 소유권 이관 (BT #97-b)
+
+`ls-coordinator`·`api-gateway`·`core-engine`·`nxt-archiver`·`lean-backtester` 5개 서비스는 `APP_UID:APP_GID`(기본 `1000:1000`)로 실행된다(`web-gateway`는 `USER nginx`, `backtester-ui`는 `USER nextjs`). 따라서 기존 `./data`는 한 번 이 사용자 소유로 옮겨야 한다. 운영 `./data`에 직접 `chown`을 치지 말고 반드시 `scripts/migrate-data-ownership.sh`를 쓴다(멱등·`--dry-run`·`--rollback` 지원, 심볼릭 링크를 따라가지 않고 모드는 바꾸지 않는다).
+
+1. **사전 확인**: `stat -c '%g' /var/run/docker.sock`으로 호스트 `DOCKER_GID`를 확인하고 `.env`에 `APP_UID`·`APP_GID`·`DOCKER_GID`를 설정한다(`.env.example` 참고). 비밀값은 출력하지 않는다.
+2. **`docker.sock` 보안 고지(필수)**: `lean-backtester`는 비-루트 사용자(`APP_UID`)와 `DOCKER_GID` 보조 그룹으로 실행되더라도 호스트 `/var/run/docker.sock`에 쓸 수 있으므로 Docker 데몬을 통해 **사실상 호스트 root와 동등한 권한**을 가진다. 신뢰된 호스트에서만 실행하며, 소켓 프록시로 분리하기 전까지 이 전제를 유지한다.
+3. **반영 순서(운영 Neon 체크리스트)**:
+   - [ ] 수집기 drain: `/api/system/ops/candle-ingestion/collectors/drain`
+   - [ ] 서비스 중지: `docker compose stop`(또는 대상 5개 서비스)
+   - [ ] 미리보기: `sudo bash scripts/migrate-data-ownership.sh --dry-run` (변경 예정 수·디렉터리만 출력. root 소유 `0750` 디렉터리가 있어 `sudo` 없이 읽을 수 없으면 `find` 실패로 종료코드 1이 되어 누락 집계를 정상으로 넘기지 않는다)
+   - [ ] 적용: `sudo bash scripts/migrate-data-ownership.sh --manifest ./data/operations/ownership-migration-$(date -u +%Y%m%dT%H%M%SZ).manifest` (2회차 실행은 변경 0건)
+   - [ ] `data/secrets` 모드 확인: 디렉터리 `0700`·파일 `0600` 유지(값은 열람·출력하지 않는다)
+   - [ ] 이미지 빌드·반영·검증: `deploy-compose.sh --build-only` → `deploy-compose.sh` → `deploy-compose.sh --verify`
+   - [ ] 비-루트·동작 확인: 7개 컨테이너 모두 `docker exec <svc> id -u` 결과가 `0`이 아님, `api-gateway`·`core-engine`·`ls-coordinator` `/health/ready` 200, `lean-backtester`에서 `docker version` 접근, `data/operations`·`data/api-gateway` 쓰기 오류 0
+   - [ ] 수집기 resume
+4. **되돌리기**: 이전 롤백 태그 이미지로 복귀한 뒤 `sudo bash scripts/migrate-data-ownership.sh --rollback <manifest>`로 원래 소유자를 복원한다(필요하면 `--dry-run`을 먼저). manifest 경로가 `--root` 밖이거나 `..`를 포함하면 거부된다. 데이터 디렉터리를 저장소 밖 절대 경로로 둔 호스트는 `--root`를 그 상위 경로로 넓혀 실행한다.

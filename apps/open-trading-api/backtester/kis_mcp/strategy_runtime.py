@@ -9,6 +9,7 @@ The repository source of truth for preset strategies remains
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Mapping
@@ -111,9 +112,16 @@ def get_preset_summary(strategy_id: str) -> StrategyTemplateSummary:
     )
 
 
+_STRATEGY_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def template_path(strategy_id: str) -> Path:
+    if not isinstance(strategy_id, str) or not _STRATEGY_ID_RE.fullmatch(strategy_id):
+        raise ValueError("잘못된 전략 ID입니다.")
     for templates_root in template_dirs():
         candidate = templates_root / f"{strategy_id}.kis.yaml"
+        if not candidate.resolve().is_relative_to(templates_root.resolve()):
+            raise ValueError("잘못된 전략 ID입니다.")
         if candidate.exists():
             return candidate
     raise ValueError(f"전략 '{strategy_id}'를 찾을 수 없습니다.")

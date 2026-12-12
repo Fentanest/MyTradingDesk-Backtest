@@ -42,7 +42,7 @@ class LeanClient:
     def __init__(
         self,
         workspace_dir: Optional[Path] = None,
-        engine_image: str = "quantconnect/lean:latest",
+        engine_image: str = "quantconnect/lean@sha256:a6dae7702a0762f3f6d7a9754c4e53e53b92f80a49db50161fed8e5dd94eaae4",
         data_provider: Optional[DataProvider] = None,
         brokerage_provider: Optional[BrokerageProvider] = None,
         report_theme: Optional[BaseTheme] = None
@@ -347,7 +347,7 @@ class LeanClient:
             end_date_dt = end_date
 
         # 캐시 디렉토리 (workspace)
-        workspace = Path(".lean-workspace")
+        workspace = LeanProjectManager.workspace
         cache_dir = workspace / "data" / "equity" / market_type / "daily"
 
         data_dict = {}
@@ -370,7 +370,8 @@ class LeanClient:
                 if first_date <= start_date_dt + tolerance and last_date >= end_date_dt - tolerance:
                     return True
                 return False
-            except Exception:
+            except (OSError, ValueError, IndexError) as e:
+                logger.warning(f"캐시 커버리지 확인 실패 ({csv_path}): {e}")
                 return False
 
         def load_from_cache(csv_path: Path) -> pd.DataFrame:

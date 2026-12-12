@@ -41,3 +41,16 @@
 **/*.pyc
 !docker/
 !docker/runtime-entrypoint.sh
+# Re-exclude secrets and build/test debris last (the last matching rule wins).
+**/.env
+**/.env.*
+!backtester/.env.example
+**/*.key
+**/*.pem
+**/node_modules/
+**/target/
+**/.next/
+**/.venv*/
+**/tests/fixtures/
+**/__pycache__/
+**/*.pyc

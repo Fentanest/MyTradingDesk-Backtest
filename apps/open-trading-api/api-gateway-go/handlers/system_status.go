@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -54,9 +55,10 @@ type probeResult struct {
 }
 
 type systemStatusCache struct {
-	mu      sync.Mutex
-	value   map[string]any
-	expires time.Time
+	mu       sync.Mutex
+	value    map[string]any
+	expires  time.Time
+	inflight chan struct{}
 }
 
 func RegisterSystem(g fiber.Router, d *Deps, configLoaded bool) {
@@ -66,17 +68,39 @@ func RegisterSystem(g fiber.Router, d *Deps, configLoaded bool) {
 	})
 }
 
+// get single-flights cache refreshes: concurrent misses wait for the one
+// collector and share its result instead of probing every upstream again.
 func (s *systemStatusCache) get(d *Deps, configLoaded bool) map[string]any {
-	now := time.Now().UTC()
-	s.mu.Lock()
-	if s.value != nil && s.expires.After(now) {
-		value := cloneJSONMap(s.value)
+	for {
+		now := time.Now().UTC()
+		s.mu.Lock()
+		if s.value != nil && s.expires.After(now) {
+			value := cloneJSONMap(s.value)
+			s.mu.Unlock()
+			value["cache"] = map[string]any{"hit": true, "ttl_seconds": int(systemStatusCacheTTL.Seconds())}
+			return value
+		}
+		if wait := s.inflight; wait != nil {
+			s.mu.Unlock()
+			<-wait
+			continue
+		}
+		done := make(chan struct{})
+		s.inflight = done
 		s.mu.Unlock()
-		value["cache"] = map[string]any{"hit": true, "ttl_seconds": int(systemStatusCacheTTL.Seconds())}
-		return value
-	}
-	s.mu.Unlock()
 
+		return s.refresh(d, configLoaded, now, done)
+	}
+}
+
+func (s *systemStatusCache) refresh(d *Deps, configLoaded bool, now time.Time, done chan struct{}) map[string]any {
+	// Runs even if collectSystemStatus panics, so waiters never block forever.
+	defer func() {
+		s.mu.Lock()
+		s.inflight = nil
+		s.mu.Unlock()
+		close(done)
+	}()
 	value := collectSystemStatus(d, configLoaded, now)
 	s.mu.Lock()
 	s.value = cloneJSONMap(value)
@@ -346,9 +370,15 @@ func gatewayCredentialStatus(d *Deps) []map[string]any {
 	ids := []string{"kis:prod"}
 	if d.Auth != nil && d.Auth.Config() != nil {
 		cfg := d.Auth.Config()
-		if cfg.KISApp2 != "" && cfg.KISSec2 != "" && cfg.KISApp2 != cfg.MyApp {
-			ids = append(ids, "kis:collection:2")
-			configured["kis:collection:2"] = true
+		seen := map[string]bool{cfg.MyApp: true}
+		for i, pair := range [][2]string{{cfg.KISApp2, cfg.KISSec2}, {cfg.KISApp3, cfg.KISSec3}} {
+			if pair[0] == "" || pair[1] == "" || seen[pair[0]] {
+				continue
+			}
+			seen[pair[0]] = true
+			id := fmt.Sprintf("kis:collection:%d", i+2)
+			ids = append(ids, id)
+			configured[id] = true
 		}
 	}
 	items := make([]map[string]any, 0, len(configured))

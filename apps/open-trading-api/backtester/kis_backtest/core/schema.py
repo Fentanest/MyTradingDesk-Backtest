@@ -73,7 +73,15 @@ PRICE_FIELDS = frozenset({"close", "open", "high", "low", "volume", "price"})
 
 def _validate_codegen_text(value: Optional[str], field_name: str) -> Optional[str]:
     """생성 Python의 문자열/주석 경계를 깨는 제어문자를 거부한다."""
-    if value is not None and any(char in value for char in ("'", "\\", "\r", "\n")):
+    if value is not None and any(char in value for char in ("'", '"', "\\", "\r", "\n")):
+        raise ValueError(f"{field_name} contains unsupported code-generation characters")
+    return value
+
+
+def _validate_codegen_alias(value: Optional[str], field_name: str) -> Optional[str]:
+    """alias 는 생성 코드 식별자 문자(영문·숫자·밑줄)만 허용한다."""
+    _validate_codegen_text(value, field_name)
+    if value is not None and not re.fullmatch(r"[A-Za-z0-9_]+", value):
         raise ValueError(f"{field_name} contains unsupported code-generation characters")
     return value
 
@@ -93,7 +101,7 @@ class CandlestickSchema(BaseModel):
     @field_validator("alias")
     @classmethod
     def validate_alias(cls, value: Optional[str]) -> Optional[str]:
-        return _validate_codegen_text(value, "candlestick.alias")
+        return _validate_codegen_alias(value, "candlestick.alias")
 
     @model_validator(mode='after')
     def set_default_alias(self) -> 'CandlestickSchema':
@@ -128,7 +136,7 @@ class IndicatorSchema(BaseModel):
     @field_validator("alias")
     @classmethod
     def validate_alias(cls, value: Optional[str]) -> Optional[str]:
-        return _validate_codegen_text(value, "indicator.alias")
+        return _validate_codegen_alias(value, "indicator.alias")
 
     @field_validator("name")
     @classmethod

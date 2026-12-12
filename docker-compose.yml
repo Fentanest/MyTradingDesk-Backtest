@@ -93,6 +93,10 @@ services:
     restart: unless-stopped
 
   lean-backtester:
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    # docker.sock 소유 그룹. 소켓 접근은 호스트 root 와 사실상 동등(런북 참고).
+    group_add:
+      - "${DOCKER_GID:-984}"
     image: *source-image-lean-backtester
     pull_policy: missing
     build:
@@ -111,7 +115,7 @@ services:
       # 백테스터도 본다 — 종전에는 백테스터만 따로 KIS 를 다시 긁었다.
       CORE_ENGINE_URL: http://core-engine:2998
       LEAN_WORKSPACE_ROOT: /app/data/workspace/lean
-      LEAN_ENGINE_IMAGE: ${LEAN_ENGINE_IMAGE:-quantconnect/lean:latest}
+      LEAN_ENGINE_IMAGE: ${LEAN_ENGINE_IMAGE:-quantconnect/lean@sha256:a6dae7702a0762f3f6d7a9754c4e53e53b92f80a49db50161fed8e5dd94eaae4}
       LEAN_BACKTEST_TIMEOUT_SECONDS: ${LEAN_BACKTEST_TIMEOUT_SECONDS:-900}
       LEAN_IMAGE_PULL_TIMEOUT_SECONDS: ${LEAN_IMAGE_PULL_TIMEOUT_SECONDS:-1800}
       LEAN_MAX_CONCURRENT_RUNS: ${LEAN_MAX_CONCURRENT_RUNS:-2}
@@ -140,6 +144,7 @@ services:
     restart: unless-stopped
 
   ls-coordinator:
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
     image: *source-image-ls-coordinator
     pull_policy: missing
     labels:
@@ -179,6 +184,7 @@ services:
     restart: unless-stopped
 
   api-gateway:
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
     image: *source-image-api-gateway
     pull_policy: missing
     labels:
@@ -237,6 +243,7 @@ services:
     restart: unless-stopped
 
   core-engine:
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
     stop_grace_period: 30s
     image: *source-image-core-engine
     pull_policy: missing
@@ -350,6 +357,7 @@ services:
   # `_roster.json` 원자 교체를 허용하고, 실제 캔들 소유권은 core에만 남도록 5개 CSV
   # 버킷을 RO로 재-overlay한다. nxt 전체를 RW로만 두는 구성은 CSV 불가침을 깨므로 기각한다.
   nxt-archiver:
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
     init: true
     stop_grace_period: 15s
     image: *source-image-nxt-archiver

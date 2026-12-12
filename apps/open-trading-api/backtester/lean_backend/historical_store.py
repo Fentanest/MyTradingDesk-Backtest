@@ -207,7 +207,10 @@ class HistoricalCandleStore:
             columns = lines[-1].split(",")
             if len(columns) not in (6, 10):
                 raise CandleStoreDataError("봉 자료를 확인할 수 없습니다")
-            found = datetime.fromtimestamp(int(columns[0]), UTC).date().isoformat()
+            try:
+                found = datetime.fromtimestamp(int(columns[0]), UTC).date().isoformat()
+            except (ValueError, OverflowError, OSError) as exc:
+                raise CandleStoreDataError("봉 자료를 확인할 수 없습니다") from exc
             if timeframe != "D":
                 # W/M/Y labels may be a period's first day. The date input needs
                 # an actual final trading day, not that bucket label or a guessed weekday.
@@ -224,7 +227,10 @@ class HistoricalCandleStore:
                     columns = line.split(",")
                     if len(columns) not in (6, 10):
                         raise CandleStoreDataError("확정 봉 자료를 확인할 수 없습니다")
-                    day = datetime.fromtimestamp(int(columns[0]), UTC).date()
+                    try:
+                        day = datetime.fromtimestamp(int(columns[0]), UTC).date()
+                    except (ValueError, OverflowError, OSError) as exc:
+                        raise CandleStoreDataError("확정 봉 자료를 확인할 수 없습니다") from exc
                     if first <= day <= last:
                         found = day.isoformat()
                         break

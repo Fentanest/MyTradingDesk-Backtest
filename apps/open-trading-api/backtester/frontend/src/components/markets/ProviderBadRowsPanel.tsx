@@ -31,11 +31,11 @@ const marketTime = (ts: number, market: "kr" | "us", withLabel = true) => {
   return `${text} ${market === "us" ? "ET(미국 동부)" : "KST"}${withLabel ? ` · 라벨 ${ts}` : ""}`;
 };
 const VENUES: Record<string, string[]> = { kr: ["krx", "nxt", "unified"], us: ["us"] };
-const SESSIONS: Record<string, string[]> = { kr: ["J", "NX", "UN"], us: [] };
+const SESSIONS: Record<string, string[]> = { kr: ["J", "NX", "UN"], us: ["premarket", "regular", "after", "daytime"] };
 const US_MINUTE_PERIODS = ["1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"];
 const isMinutePeriod = (period: string) => US_MINUTE_PERIODS.includes(period);
 const kindText = (k: string) => KIND_LABEL[k] ?? "기타 오류";
-const SESSION_LABEL: Record<string, string> = { J: "한국거래소", NX: "넥스트레이드", UN: "통합", regular: "정규장", premarket: "프리마켓", after: "애프터마켓" };
+const SESSION_LABEL: Record<string, string> = { J: "한국거래소", NX: "넥스트레이드", UN: "통합", regular: "정규장", premarket: "프리마켓", after: "애프터마켓", daytime: "주간거래" };
 /** `11/03 19:44` (KST) from the shared full timestamp; invalid values keep the shared fallback. */
 const statusTimestamp = (value: unknown, fallback = "미확인") => { const t = fullTimestamp(value, ""); return t ? `${t.slice(5, 7)}/${t.slice(8, 10)} ${t.slice(11, 16)}` : fallback; };
 const venueLabel = (v: string) => v === "unified" ? "통합" : candleMarketLabel(v) === "시장 미확인" ? v : candleMarketLabel(v);
@@ -246,7 +246,7 @@ export function ProviderBadRowsPanel() {
     </div>;
   const warn = summary && (stale || summary.old_unhandled_count > 0 || (r && (!r.connected || workerNotice(r, summary.checked_at) === "stopped" || r.failure_count > 0)));
 
-  return <div style={{ maxWidth: 1200, margin: "0 auto", padding: 24, display: "flex", flexDirection: "column", gap: 16 }}>
+  return <div data-market={draft.market === "us" ? "us" : "kr"} style={{ maxWidth: 1200, margin: "0 auto", padding: 24, display: "flex", flexDirection: "column", gap: 16 }}>
     <header>
       <div style={{ ...row, justifyContent: "space-between" }}><h1 style={{ margin: 0, fontSize: 24, fontWeight: 700 }}>잘못된 봉 처리</h1><Link className="ds-btn" href="/markets/candle-reimport">이력 다시 적재</Link></div>
       <p className="ds-muted" style={{ margin: "4px 0 0" }}>일·주·월·연봉과 분봉의 원문 오류를 확인합니다. 행을 선택해 예외 처리하거나 다시 받아볼 수 있습니다.</p>

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM rust:1.95-slim-bookworm AS builder
+FROM rust:1.95-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS builder
 
 # reqwest는 rustls-tls 사용 (openssl 빌드 의존성 제거)
 RUN apt-get update \
@@ -30,7 +30,7 @@ RUN find src -name "*.rs" -exec touch {} + \
     && cargo build --release --locked --bin core-engine-rust
 
 # 런타임 이미지
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 ARG VCS_REF="unversioned"
 LABEL org.opencontainers.image.revision="${VCS_REF}"
@@ -56,7 +56,10 @@ COPY docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint.sh
 COPY backtester/templates /opt/mytradingdesk/default-templates
 COPY backtester/default-templates-legacy.sha256 /opt/mytradingdesk/default-templates-legacy.sha256
 
-RUN command -v sha256sum && command -v flock && chmod +x /usr/local/bin/runtime-entrypoint.sh
+RUN command -v sha256sum && command -v flock && chmod +x /usr/local/bin/runtime-entrypoint.sh \
+    && groupadd -g 1000 app && useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin app \
+    && mkdir -p /app/data && chown -R 1000:1000 /app /opt/mytradingdesk
+USER 1000:1000
 
 EXPOSE 2998
 ENTRYPOINT ["/usr/local/bin/runtime-entrypoint.sh"]

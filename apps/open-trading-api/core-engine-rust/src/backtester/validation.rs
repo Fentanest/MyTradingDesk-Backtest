@@ -144,8 +144,14 @@ pub fn rolling_oos(
 struct XorShift64(u64);
 
 impl XorShift64 {
+    /// 시드 0 은 xorshift 의 고정점이라 쓸 수 없다. 1 과 겹치지 않는 비영 상수로
+    /// 바꿔 seed 0 과 seed 1 이 서로 다른 수열을 만들게 한다(seed >= 1 은 그대로).
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+    }
+
     fn next(&mut self) -> u64 {
-        let mut x = self.0.max(1);
+        let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
@@ -185,7 +191,7 @@ pub fn trade_order_bootstrap(
         0.5
     };
     let ruin_threshold = initial_capital * ruin_fraction;
-    let mut rng = XorShift64(seed);
+    let mut rng = XorShift64::new(seed);
     let mut terminal_profits = Vec::with_capacity(sample_count as usize);
     let mut max_drawdowns = Vec::with_capacity(sample_count as usize);
     let mut ruined = 0_u32;
@@ -250,6 +256,12 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xorshift_seed_zero_and_one_differ() {
+        let (mut a, mut b) = (XorShift64::new(0), XorShift64::new(1));
+        assert_ne!(a.next(), b.next());
+    }
 
     fn sell(profit: f64) -> TradeInfo {
         TradeInfo {

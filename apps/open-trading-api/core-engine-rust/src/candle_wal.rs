@@ -1835,7 +1835,19 @@ pub fn recover_all(root: &str) -> Result<()> {
     recover(root, RecoveryContext::Runtime)
 }
 
+/// Startup-only stop point at a coordinate/phase boundary: SIGTERM must not wait
+/// out a multi-minute recovery. Runtime recovery never consults the gate.
+fn startup_interrupted(root: &str, context: RecoveryContext) -> Result<()> {
+    if context == RecoveryContext::Startup
+        && crate::candle_store::collection_gate::is_shutting_down(root)
+    {
+        return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+    }
+    Ok(())
+}
+
 fn recover(root: &str, context: RecoveryContext) -> Result<()> {
+    startup_interrupted(root, context)?;
     // A prior U30 receipt may own a coordinate needed by trash settlement.
     // Settle receipts first; both operations still precede all WAL replay.
     let phase = crate::boot_recovery_metrics::startup_phase("period_reset");
@@ -1844,12 +1856,14 @@ fn recover(root: &str, context: RecoveryContext) -> Result<()> {
         p.finish(result.is_ok());
     }
     result?;
+    startup_interrupted(root, context)?;
     let phase = crate::boot_recovery_metrics::startup_phase("trash");
     let result = crate::candle_trash::recover_started(root);
     if let Some(p) = phase {
         p.finish(result.is_ok());
     }
     result?;
+    startup_interrupted(root, context)?;
     let phase = crate::boot_recovery_metrics::startup_phase("wal_recovery");
     let result = recover_wals(root, None, context);
     if let Some(p) = phase {
@@ -1890,6 +1904,7 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
     // is mapped through the durable coordinate descriptor beside each journal.
     let mut items: Vec<(PathBuf, String)> = Vec::new();
     for item in fs::read_dir(&dir)? {
+        startup_interrupted(root, context)?;
         let path = item?.path();
         if path.extension().and_then(|x| x.to_str()) != Some("wal")
             || selected.is_some_and(|paths| !paths.contains(&path))
@@ -1924,6 +1939,7 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
             &cleanup_items,
         );
         drop(view);
+        startup_interrupted(root, context)?;
         for (c, outcome) in outcomes {
             match outcome {
                 empty_wal_cleanup::CleanupOutcome::Cleaned => {
@@ -1937,6 +1953,7 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
         }
     }
     for (path, c) in items {
+        startup_interrupted(root, context)?;
         if cleaned.contains(&c) {
             continue;
         }
@@ -3630,6 +3647,24 @@ mod tests {
     }
 
 
+    #[test]
+    fn startup_recovery_stops_cleanly_between_coordinates_on_shutdown() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = Path::new(&root).join("candle-store/krx/D/000113.csv");
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.)]);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows).unwrap();
+        }
+        crate::candle_store::collection_gate::begin_shutdown(&root);
+        let error = crate::candle_wal::recover_startup(&root).unwrap_err();
+        assert!(error.is::<crate::candle_store::collection_gate::ShuttingDown>(), "{error:#}");
+        // An interrupted scan is not a recovery failure: no startup write latch.
+        assert_eq!(owner.audit_recovery_snapshot().unwrap().0, None);
+    }
+
     fn b48_write_us_layout(root: &str) {
         let path = Path::new(root).join("candle-store/us/.layout-marker.json");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -4614,6 +4649,7 @@ fn recover_new_wal(
         }
         let mut items: Vec<(PathBuf, String)> = Vec::new();
         for entry in entries {
+            startup_interrupted(root, context)?;
             let path = entry?.path();
             if path.extension().and_then(|x| x.to_str()) != Some("wal")
                 || selected.is_some_and(|paths| !paths.contains(&path))
@@ -4660,6 +4696,7 @@ fn recover_new_wal(
                 &|c| permit.check_coordinate(Path::new(root), c).map(|_| ()).map_err(Into::into),
                 &cleanup_items,
             );
+            startup_interrupted(root, context)?;
             for (c, outcome) in outcomes {
                 match outcome {
                     empty_wal_cleanup::CleanupOutcome::Cleaned => {
@@ -4672,7 +4709,9 @@ fn recover_new_wal(
                 }
             }
         }
+        startup_interrupted(root, context)?;
         for (path, c) in items {
+            startup_interrupted(root, context)?;
             crate::boot_recovery_metrics::current_coordinate(&c);
             if cleaned.contains(&c) {
                 crate::boot_recovery_metrics::coordinate(true);
@@ -4725,6 +4764,7 @@ fn recover_new_wal(
         if !error
             .downcast_ref::<StoreError>()
             .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy)
+            && !error.is::<crate::candle_store::collection_gate::ShuttingDown>()
         {
             crate::boot_recovery_metrics::scope_failed();
             permit.handle().block_startup_writes(format!("{error:#}"));

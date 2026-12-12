@@ -157,6 +157,8 @@ fn spl_harness_a_f15_f18() {
             }
 
             for (symbol, candles) in &candles_by_symbol {
+                let session_definition = crate::session_evaluation::SessionContracts::load().unwrap()
+                    .session("J").unwrap().clone();
                 let (_, stats) = super::portfolio::run_single_symbol(
                     symbol,
                     req.initial_capital / req.symbols.len() as f64,
@@ -165,9 +167,10 @@ fn spl_harness_a_f15_f18() {
                     None,
                     Some(&plan),
                     None,
+                    Some(&session_definition),
                     &req,
                     req.candle_interval().unwrap(),
-                );
+                ).unwrap();
                 actual.insert(symbol.clone(), json!(stats.trace));
             }
             compare(&wanted["trace"], &Value::Object(actual.clone()), id);
@@ -290,9 +293,10 @@ risk:
         None,
         plan.as_ref(),
         None,
+        None,
         &req,
         CandleInterval::Minute(1),
-    );
+    ).unwrap();
     assert_eq!(stats.trace[0]["after"]["cost"], 3_004_452); // gross 3,003,702 + floor(750.9255)
     assert_eq!(stats.trace[1]["after"]["cost"], 2_002_968);
     assert_eq!(stats.realized_profits[0], 0.8264); // (1,010,000 - 252 - 1,001,484) / 10,000
@@ -398,9 +402,10 @@ risk: {stop_loss: {enabled: true, percent: 5}}
         None,
         Some(&plan),
         None,
+        None,
         &req,
         CandleInterval::Minute(1),
-    );
+    ).unwrap();
     assert_eq!(stats.trades.len(), 1);
     assert_eq!(stats.trades[0].direction, "Buy");
     assert_eq!(stats.trades[0].quantity, 10);
@@ -524,6 +529,8 @@ fn spl_f1_s0_f4_full_exit_priority() {
         initial_capital: 1000.0,
         ..Default::default()
     };
+    let session_definition = crate::session_evaluation::SessionContracts::load().unwrap()
+        .session("J").unwrap().clone();
     for (extra_risk, reason) in [
         ("", "BREAK_EVEN"),
         ("  trailing_stop: {enabled: true, percent: 5}\n", "PROTECT_TRAIL"),
@@ -532,7 +539,7 @@ fn spl_f1_s0_f4_full_exit_priority() {
         let yaml = format!("metadata: {{name: priority}}\nstrategy: {{id: priority, position_sizing: {{basis: fixed_qty, value: 10}}, entry: {{conditions: [{{indicator: volume, operator: equal, value: 7}}]}}}}\nrisk:\n  break_even: {{enabled: true, percent: 5}}\n  regime_guard: {{enabled: true, bull_floor: 0, regime_lookback: 1, rsi_period: 1, trend_period: 1, bull_sell_fraction: 0.2}}\n{extra_risk}");
         let doc = parser::parse_yaml_str(&yaml).unwrap();
         let (_, _, plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default(), "kr").unwrap();
-        let (_, stats) = super::portfolio::run_single_symbol("S", 1000.0, &candles, None, None, plan.as_ref(), None, &req, CandleInterval::Minute(1));
+        let (_, stats) = super::portfolio::run_single_symbol("S", 1000.0, &candles, None, None, plan.as_ref(), None, Some(&session_definition), &req, CandleInterval::Minute(1)).unwrap();
         assert_eq!(stats.trades.len(), 2, "{reason}");
         assert_eq!(stats.trades[1].reason, reason);
         assert_eq!(stats.trades[1].quantity, 10);
@@ -708,6 +715,8 @@ fn spl_s6_lean_candidate_variants_rust_side() {
         .unwrap()
         .clone();
     let doc = parser::parse_yaml_str(&serde_yaml::to_string(&case["document"]).unwrap()).unwrap();
+    let session_definition = crate::session_evaluation::SessionContracts::load().unwrap()
+        .session("J").unwrap().clone();
     let run = |auto_sell: bool, slippage: f64, closes: &[f64]| {
         let job = serde_json::from_value(json!({ "auto_sell": auto_sell })).unwrap();
         let (_, _, plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "5m", &job, "kr").unwrap();
@@ -737,9 +746,10 @@ fn spl_s6_lean_candidate_variants_rust_side() {
             })
             .collect::<Vec<_>>();
         let (_, stats) = super::portfolio::run_single_symbol(
-            "S1", req.initial_capital, &candles, None, None, Some(&plan), None, &req,
+            "S1", req.initial_capital, &candles, None, None, Some(&plan), None,
+            Some(&session_definition), &req,
             req.candle_interval().unwrap(),
-        );
+        ).unwrap();
         stats.trace
     };
     // (1) auto_sell=false: Rust protect exit ignores auto_sell (C6) -> still PROTECT_TRAIL at bar 5.
@@ -964,7 +974,7 @@ risk: {max_daily_buys_per_symbol: 1}
     let bars = vec![Candle::new(month_close - 120,100.,100.,100.,100.,1000.),
         Candle::new(month_close - 60,100.,100.,100.,100.,1000.)];
     assert_eq!(super::data_loader::bar_available_at(&req, bars[1].ts).unwrap(), month_close);
-    let (_, stats) = super::portfolio::run_single_symbol("AAPL",1000.,&bars,None,None,Some(&plan),None,&req,CandleInterval::Minute(1));
+    let (_, stats) = super::portfolio::run_single_symbol("AAPL",1000.,&bars,None,None,Some(&plan),None,Some(&crate::session_evaluation::SessionContracts::load().unwrap().session("regular").unwrap().clone()),&req,CandleInterval::Minute(1)).unwrap();
     assert_eq!(stats.trace[0]["daily_buys"], 1);
     assert_eq!(stats.trace[1]["daily_buys"], 1);
     assert_eq!(stats.trace[1]["blocked"], "DAILY_BUY_LIMIT");
@@ -999,7 +1009,7 @@ risk: {max_daily_buys_per_symbol: 1}
         Candle::new(label + 3600, 100., 100., 100., 100., 1000.),
         Candle::new(label + 86400, 100., 100., 100., 100., 1000.)];
     assert_eq!(super::data_loader::bar_trading_date(&req, bars[1].ts).unwrap(), "2026-11-30");
-    let (_, stats) = super::portfolio::run_single_symbol("S", 100000., &bars, None, None, Some(&plan), None, &req, CandleInterval::Daily);
+    let (_, stats) = super::portfolio::run_single_symbol("S", 100000., &bars, None, None, Some(&plan), None, None, &req, CandleInterval::Daily).unwrap();
     assert_eq!(stats.trace[0]["daily_buys"], 1);
     assert_eq!(stats.trace[1]["daily_buys"], 1);
     assert_eq!(stats.trace[1]["blocked"], "DAILY_BUY_LIMIT");

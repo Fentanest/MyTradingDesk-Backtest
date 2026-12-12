@@ -104,6 +104,9 @@ func RegisterProviderBadRows(api fiber.Router, d *Deps) {
 		ops.Post("/"+action, mutateBadRows(d, action))
 	}
 	ops.Get("/refetch/:request_id", func(c *fiber.Ctx) error {
+		if d == nil {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"code": "gateway_unavailable"}})
+		}
 		id := c.Params("request_id")
 		if len(id) > 128 || !operatorSafePart.MatchString(id) {
 			return c.SendStatus(fiber.StatusBadRequest)
@@ -114,6 +117,9 @@ func RegisterProviderBadRows(api fiber.Router, d *Deps) {
 }
 func badRowRead(d *Deps, kind string) fiber.Handler {
 	return func(c *fiber.Ctx) error {
+		if d == nil {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"code": "gateway_unavailable"}})
+		}
 		path := badRowPrefix
 		switch kind {
 		case "summary":
@@ -173,6 +179,9 @@ func validBadRowFilter(key, value string) bool {
 }
 func mutateBadRows(d *Deps, action string) fiber.Handler {
 	return func(c *fiber.Ctx) error {
+		if d == nil {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"code": "gateway_unavailable"}})
+		}
 		var body badRowBody
 		dec := json.NewDecoder(bytes.NewReader(c.Body()))
 		dec.DisallowUnknownFields()

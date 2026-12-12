@@ -17,6 +17,7 @@ use crate::{
     candle::Candle,
     dsl::{self, Operand},
     indicator_map::resolve_indicator,
+    indicators,
     strategy::Action,
     strategy_runtime_types::WatchBotStockRuntime,
 };
@@ -295,6 +296,46 @@ fn indicator_node_series_until(
     series_context: Option<&RuntimeSeriesContext>,
     through: Option<i64>,
 ) -> Option<(String, Vec<f64>)> {
+    indicator_node_series_with_state(node, plan_params, candles, series_context, through, None)
+}
+
+/// `opening_range_*` is the one indicator whose value depends on the selected
+/// session: US intraday input is a single chronological pre/regular/after line,
+/// so the range must be scoped to the selected window and ET trading date. Date
+/// bars (`__historical_date_bars`) and non-US selections return `None` and keep
+/// the plain KST computation.
+fn opening_range_session_series(
+    name: &str,
+    params: &[f64],
+    candles: &[Candle],
+    state: &BTreeMap<String, Value>,
+) -> Option<Vec<f64>> {
+    if state.get("__historical_date_bars").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let timezone = state.get("__n2_session_timezone").and_then(Value::as_str);
+    let session = state.get("__n2_market_session").and_then(Value::as_str);
+    indicators::us_opening_session_code(timezone, session)?;
+    let opening_bars = (params.first().copied().unwrap_or(0.0) as usize).max(1);
+    let (high, low, mid, range_pct) =
+        indicators::opening_range_components_for_session(candles, opening_bars, timezone, session);
+    match name.to_lowercase().as_str() {
+        "opening_range_high" => Some(high),
+        "opening_range_low" => Some(low),
+        "opening_range_mid" => Some(mid),
+        "opening_range_range_pct" => Some(range_pct),
+        _ => None,
+    }
+}
+
+fn indicator_node_series_with_state(
+    node: &RuntimeGraphNode,
+    plan_params: &BTreeMap<String, Value>,
+    candles: &[Candle],
+    series_context: Option<&RuntimeSeriesContext>,
+    through: Option<i64>,
+    state: Option<&BTreeMap<String, Value>>,
+) -> Option<(String, Vec<f64>)> {
     let base_timeframe = series_context
         .map(|context| context.base_timeframe.as_str())
         .unwrap_or("1d");
@@ -346,6 +387,10 @@ fn indicator_node_series_until(
             "open" | "high" | "low" | "close" | "volume" | "change"
         ) {
             price_series(&mapped.name, source_candles)
+        } else if let Some(series) = state
+            .and_then(|state| opening_range_session_series(&mapped.name, &mapped.params, source_candles, state))
+        {
+            series
         } else {
             dsl::resolve_series(
                 &Operand::Indicator {
@@ -1118,7 +1163,7 @@ fn evaluate_scoped_condition_node(
     let scoped_cache: HashMap<String, Vec<f64>> = plan.nodes.values()
         .filter(|n| n.kind == "indicator")
         .filter(|n| expression || read_string(&n.data, "alias").is_some_and(|a| aliases.contains(&a)))
-        .filter_map(|n| indicator_node_series_until(n, params, candles, series_context, Some(end)))
+        .filter_map(|n| indicator_node_series_with_state(n, params, candles, series_context, Some(end), Some(state)))
         .collect();
     evaluate_condition_node(node, candles, &scoped_cache, state, params, series_context, fundamentals)
 }
@@ -2008,6 +2053,60 @@ pub fn evaluate_graph_plan_with_session_context(
 /// trailing entries beyond the current bar are never observed.
 /// Historical auxiliary inputs are recalculated at the evaluation cutoff below:
 /// cursor bounds alone cannot undo a future-confirmed value at an earlier index.
+/// `base` with every `opening_range_*` indicator alias replaced by its US
+/// session-scoped series, or `None` when nothing needs replacing (no US intraday
+/// session in `state`, or the plan has no `opening_range_*` node). Replacing
+/// instead of mutating keeps the shared replay cache untouched.
+fn session_opening_range_cache(
+    plan: &RuntimeGraphPlan,
+    candles: &[Candle],
+    series_context: Option<&RuntimeSeriesContext>,
+    state: &BTreeMap<String, Value>,
+    base: &HashMap<String, Vec<f64>>,
+) -> Option<HashMap<String, Vec<f64>>> {
+    if state.get("__historical_date_bars").and_then(Value::as_bool) == Some(true)
+        || indicators::us_opening_session_code(
+            state.get("__n2_session_timezone").and_then(Value::as_str),
+            state.get("__n2_market_session").and_then(Value::as_str),
+        )
+        .is_none()
+    {
+        return None;
+    }
+    let end = (state.get("__historical_replay").and_then(Value::as_bool) == Some(true))
+        .then(|| candles.last().map(|c| c.ts))
+        .flatten();
+    let mut replaced: Option<HashMap<String, Vec<f64>>> = None;
+    for node in plan.nodes.values().filter(|node| node.kind == "indicator") {
+        let Some(indicator_id) = read_string(&node.data, "indicator_id") else {
+            continue;
+        };
+        let output = read_string(&node.data, "output").unwrap_or_else(|| "value".to_string());
+        let named_params = node
+            .data
+            .get("params")
+            .and_then(Value::as_object)
+            .map(|params| {
+                params
+                    .iter()
+                    .map(|(name, value)| (name.clone(), resolve_param_value(value, &plan.params)))
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
+        let is_opening_range = resolve_indicator(&indicator_id, &output, &named_params)
+            .is_some_and(|resolved| resolved.name.to_lowercase().starts_with("opening_range_"));
+        if !is_opening_range {
+            continue;
+        }
+        if let Some((alias, series)) =
+            indicator_node_series_with_state(node, &plan.params, candles, series_context, end, Some(state))
+        {
+            replaced.get_or_insert_with(|| base.clone()).insert(alias, series);
+        }
+    }
+    replaced
+}
+
 pub(crate) fn evaluate_graph_plan_with_prepared_cache(
     plan: &RuntimeGraphPlan,
     row: &WatchBotStockRuntime,
@@ -2074,11 +2173,24 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
         plan.nodes.values()
             .filter(|node| node.kind == "indicator")
             .filter_map(|node| {
-                indicator_node_series_until(node, &plan.params, candles, series_context, Some(end))
+                indicator_node_series_with_state(
+                    node, &plan.params, candles, series_context, Some(end), Some(&effective_state),
+                )
             })
             .collect::<HashMap<String, Vec<f64>>>()
     });
-    let indicator_cache = replay_indicator_cache.as_ref().unwrap_or(indicator_cache);
+    // The prepared/plain caches are built without the session selection. When the
+    // evaluation carries a US session, re-resolve only the session-dependent
+    // `opening_range_*` aliases from the current visible prefix.
+    let session_indicator_cache = if replay_indicator_cache.is_some() {
+        None
+    } else {
+        session_opening_range_cache(plan, candles, series_context, &effective_state, indicator_cache)
+    };
+    let indicator_cache = replay_indicator_cache
+        .as_ref()
+        .or(session_indicator_cache.as_ref())
+        .unwrap_or(indicator_cache);
     let mut actions = plan
         .nodes
         .values()

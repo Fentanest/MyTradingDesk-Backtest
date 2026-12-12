@@ -31,6 +31,40 @@ import (
 	lsbroker "github.com/koreainvestment/open-trading-api/api-gateway-go/ls"
 )
 
+// registerGatewayRoutes installs the middleware chain and every gateway route.
+func registerGatewayRoutes(app *fiber.App, deps *handlers.Deps, kisClient *kis.Client, cfgLoaded bool) {
+	app.Use(handlers.StandardizeHTTPErrors)
+	app.Use(recover.New())
+	app.Use(logger.New())
+	app.Use(gatewayCORS())
+	app.Use(handlers.RejectLegacyTradeMode)
+	handlers.RegisterHealth(app, deps, cfgLoaded)
+	app.Get("/metrics", func(c *fiber.Ctx) error {
+		c.Set(fiber.HeaderContentType, "text/plain; version=0.0.4; charset=utf-8")
+		return c.SendString(kisClient.Metrics())
+	})
+
+	api := app.Group("/api")
+	handlers.RegisterMarketCalendarQuery(api, deps)
+	handlers.RegisterStrategies(api.Group("/strategies"), deps)
+	handlers.RegisterFiles(api.Group("/files"), deps)
+	handlers.RegisterSymbols(api.Group("/symbols"), deps)
+	handlers.RegisterSymbolMasterCollections(api, deps)
+	handlers.RegisterBacktest(api.Group("/backtest"), deps)
+	handlers.RegisterWorkspaceState(api.Group("/workspace"), deps)
+	handlers.RegisterCandleIngestionPublic(api.Group("/candles/ingestion"), deps)
+	handlers.RegisterCollectionTargets(api.Group("/collection-targets"), deps)
+	handlers.RegisterProviderBadRows(api, deps)
+	handlers.RegisterSystem(api.Group("/system"), deps, cfgLoaded)
+	// Authentication is installed on the entire operator group once. Handlers
+	// below it cannot accidentally expose a mutation or manual credential probe.
+	handlers.RegisterSystemOps(api.Group("/system/ops", deps.Operator.RequireOperator), deps)
+
+	// Core-owned ingestion writer provider adapters. These are service-private
+	// read-only market-data routes and never live below /api.
+	handlers.RegisterCandleIngestion(app.Group("/internal/candle-ingestion", requireInternalIngestionBoundary), deps)
+}
+
 func main() {
 	cfg, err := config.LoadConfig()
 	if err != nil {
@@ -70,56 +104,9 @@ func main() {
 	// metadata instead of replaying the full history per probe.
 	go deps.MarketCalendar.Warm()
 	// CALIMP P3: readers remain; legacy calendar collectors no longer start.
-	app := fiber.New(fiber.Config{
-		AppName:     "open-trading-api gateway",
-		ReadTimeout: 30 * time.Second,
-		// 실시간 시세·호가·투자자 SSE는 장중 내내 열린다. 전역 WriteTimeout을
-		// 30초로 두면 heartbeat가 정상이어도 fasthttp가 본문을 강제로 끊어
-		// 브라우저가 REST fallback/reconnect를 반복한다. 개별 상류 REST 호출의
-		// timeout은 handlers의 HTTP client에서 별도로 제한한다.
-		WriteTimeout:          0,
-		DisableStartupMessage: false,
-	})
+	app := fiber.New(gatewayFiberConfig())
 
-	app.Use(handlers.StandardizeHTTPErrors)
-	app.Use(recover.New())
-	app.Use(logger.New())
-	app.Use(gatewayCORS())
-	app.Use(handlers.RejectLegacyTradeMode)
-	handlers.RegisterHealth(app, deps, cfg != nil)
-	app.Get("/metrics", func(c *fiber.Ctx) error {
-		c.Set(fiber.HeaderContentType, "text/plain; version=0.0.4; charset=utf-8")
-		return c.SendString(kisClient.Metrics())
-	})
-
-	api := app.Group("/api")
-	handlers.RegisterMarketCalendarQuery(api, deps)
-	handlers.RegisterStrategies(api.Group("/strategies"), deps)
-	handlers.RegisterFiles(api.Group("/files"), deps)
-	handlers.RegisterSymbols(api.Group("/symbols"), deps)
-	handlers.RegisterSymbolMasterCollections(api, deps)
-	handlers.RegisterBacktest(api.Group("/backtest"), deps)
-	handlers.RegisterWorkspaceState(api.Group("/workspace"), deps)
-	handlers.RegisterCandleIngestionPublic(api.Group("/candles/ingestion"), deps)
-	handlers.RegisterCollectionTargets(api.Group("/collection-targets"), deps)
-	handlers.RegisterProviderBadRows(api, deps)
-	handlers.RegisterSystem(api.Group("/system"), deps, cfg != nil)
-	// Authentication is installed on the entire operator group once. Handlers
-	// below it cannot accidentally expose a mutation or manual credential probe.
-	handlers.RegisterSystemOps(api.Group("/system/ops", deps.Operator.RequireOperator), deps)
-
-	// Core-owned ingestion writer provider adapters. These are service-private
-	// read-only market-data routes and never live below /api.
-	handlers.RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), deps)
-
-	// Catch-all proxy: anything under /api/engine/* goes straight to Rust.
-	app.All("/api/engine/*", func(c *fiber.Ctx) error {
-		path := c.Path()[len("/api/engine"):]
-		if path == "" {
-			path = "/"
-		}
-		return forwardEngine(c, deps.RustEngine, path)
-	})
+	registerGatewayRoutes(app, deps, kisClient, cfg != nil)
 
 	port := envDefault("PORT", "2997")
 	log.Printf("Starting Go API Gateway on :%s", port)
@@ -149,7 +136,7 @@ func main() {
 
 func gatewayCORS() fiber.Handler {
 	return cors.New(cors.Config{
-		AllowOrigins:     "*",
+		AllowOriginsFunc: isLoopbackOrigin,
 		AllowMethods:     "GET,POST,PUT,DELETE,PATCH,OPTIONS",
 		AllowHeaders:     "Origin,Content-Type,Accept,Authorization,X-User-Id,X-Trade-Mode,X-Execution-Broker,X-Execution-Profile,Idempotency-Key",
 		AllowCredentials: false,
@@ -177,15 +164,18 @@ func defaultDataRoot() string {
 	return filepath.Clean(".data")
 }
 
-// forwardEngine is a tiny pass-through proxy used by /api/engine/*.
-func forwardEngine(c *fiber.Ctx, base, path string) error {
-	if base == "" {
-		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": "no upstream"})
+// gatewayFiberConfig is the gateway's Fiber configuration.
+func gatewayFiberConfig() fiber.Config {
+	return fiber.Config{
+		// 4096B snapshot_id/cursor(전체 쿼리 16384B)가 핸들러에 닿도록 읽기 버퍼를 넓힌다.
+		ReadBufferSize: 32768,
+		AppName:        "open-trading-api gateway",
+		ReadTimeout:    30 * time.Second,
+		// 실시간 시세·호가·투자자 SSE는 장중 내내 열린다. 전역 WriteTimeout을
+		// 30초로 두면 heartbeat가 정상이어도 fasthttp가 본문을 강제로 끊어
+		// 브라우저가 REST fallback/reconnect를 반복한다. 개별 상류 REST 호출의
+		// timeout은 handlers의 HTTP client에서 별도로 제한한다.
+		WriteTimeout:          0,
+		DisableStartupMessage: false,
 	}
-	url := base + path
-	if q := c.Request().URI().QueryString(); len(q) > 0 {
-		url += "?" + string(q)
-	}
-	c.Request().Header.Set(fiber.HeaderHost, "")
-	return c.Redirect(url, fiber.StatusTemporaryRedirect)
 }

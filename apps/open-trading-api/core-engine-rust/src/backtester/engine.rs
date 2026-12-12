@@ -63,6 +63,9 @@ pub fn run_with_series(
     benchmark_curve: Option<&BTreeMap<String, f64>>,
     series_context_by_symbol: &HashMap<String, RuntimeSeriesContext>,
 ) -> Result<BacktestResult> {
+    if req.portfolio_allocation.trim() == "equal_rebalance" {
+        anyhow::bail!(crate::backtest_api::EQUAL_REBALANCE_BLOCKED);
+    }
     if let Some(reason) = graph_plan.and_then(super::historical_unsupported_reason) {
         anyhow::bail!(reason);
     }
@@ -70,21 +73,41 @@ pub fn run_with_series(
     let candle_interval = req.candle_interval()?;
     if let Some(plan) = graph_plan {
         plan.risk.policy.validate(candle_interval.is_intraday()).map_err(anyhow::Error::msg)?;
-        if plan.risk.policy.needs_clock() {
-            let session = req.session.as_deref().ok_or_else(|| anyhow::anyhow!("RISK_POLICY_UNRESOLVED: time policy requires selected market/session context"))?;
+        if plan.requires_session_context() {
+            let session = req.session.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow::anyhow!(crate::backtest_api::SESSION_CONTEXT_REQUIRED))?;
             crate::session_evaluation::SessionContracts::load()?.session(session).map_err(anyhow::Error::msg)?;
         }
     }
     if !req.is_us() {
         for symbol in &req.symbols {
-            let instrument = req.krx_instruments.get(symbol).ok_or_else(|| anyhow::anyhow!("KRX_TICK_METADATA_UNAVAILABLE: {symbol}"))?;
-            for candle in candles_by_symbol.get(symbol).into_iter().flatten() {
-                let at = chrono::DateTime::from_timestamp(candle.ts, 0).ok_or_else(|| anyhow::anyhow!("KRX_TICK_DATE_UNSUPPORTED"))?;
+            if !req.krx_instruments.contains_key(symbol) {
+                return Err(anyhow::anyhow!("KRX_TICK_METADATA_UNAVAILABLE: {symbol}"));
+            }
+        }
+    }
+    // Every market validates its candle timestamps: a non-epoch `ts` must fail
+    // before the portfolio slices it into a trading date.
+    for symbol in &req.symbols {
+        for candle in candles_by_symbol.get(symbol).into_iter().flatten() {
+            let at = chrono::DateTime::from_timestamp(candle.ts, 0)
+                .ok_or_else(|| anyhow::anyhow!("CANDLE_TIMESTAMP_UNSUPPORTED: {symbol} {}", candle.ts))?;
+            if let Some(instrument) = req.krx_instruments.get(symbol).filter(|_| !req.is_us()) {
                 let date = if candle_interval.is_intraday() { at.with_timezone(&chrono_tz::Asia::Seoul).date_naive() } else { at.date_naive() };
                 super::krx_tick::tick_size(candle.close, &date.to_string(), instrument)?;
             }
         }
     }
+    // One contract load per request; every symbol reuses the same definition.
+    let session_definition = match req.session.as_deref() {
+        Some(session) => Some(
+            crate::session_evaluation::SessionContracts::load()
+                .map_err(anyhow::Error::msg)?
+                .session(session)
+                .map_err(anyhow::Error::msg)?
+                .clone(),
+        ),
+        None => None,
+    };
     let symbol_count = req.symbols.len().max(1) as f64;
     let allocation = req.initial_capital / symbol_count;
 
@@ -114,9 +137,10 @@ pub fn run_with_series(
                     sell,
                     graph_plan,
                     series_context,
+                    session_definition.as_ref(),
                     req,
                     candle_interval,
-                );
+                ).map_err(anyhow::Error::msg)?;
                 total_fees += stats.fees;
                 total_turnover += stats.turnover;
                 realized_profits.extend(stats.realized_profits);
@@ -259,10 +283,16 @@ pub fn run_with_series(
         boundary_timezone,
     );
 
+    let commission_rates = req
+        .symbols
+        .iter()
+        .map(|symbol| Ok((symbol.clone(), req.commission_rate_for(symbol).map_err(anyhow::Error::msg)?)))
+        .collect::<Result<BTreeMap<String, f64>>>()?;
+
     Ok(BacktestResult {
         engine: "rust".to_string(),
         input_settings: None,
-        run_id: format!("bt-{}", chrono::Utc::now().timestamp_millis()),
+        run_id: crate::new_backtest_job_id(),
         strategy_id: req.strategy_id.clone(),
         strategy_name: req.strategy_name.clone(),
         start_date: req.start_date.clone(),
@@ -289,11 +319,7 @@ pub fn run_with_series(
             initial_capital: req.initial_capital,
             broker: req.costs.as_ref().and_then(|c| c.broker.clone()),
             commission_rate: req.costs.as_ref().map_or(Some(req.commission_rate), |c| c.commission_input),
-            commission_rates: req
-                .symbols
-                .iter()
-                .map(|symbol| (symbol.clone(), req.commission_rate_for(symbol)))
-                .collect(),
+            commission_rates,
             tax_rate: req.costs.as_ref().map_or(Some(req.tax_rate), |c| c.tax_rate_input),
             sell_tax_schedule: req.costs.as_ref().map(|c| c.sell_tax_schedule.clone()).unwrap_or_default(),
             us_sell_fees: req.costs.as_ref().and_then(|c| c.us_sell_fees.clone()),

@@ -418,7 +418,9 @@ impl PageFetchFailure {
             .map(str::to_owned);
         let mut provider = serde_json::json!({});
         if let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
-            let p = &v["page_failure"];
+            // Gateway wraps errors in the standard {code,message,details} envelope;
+            // keep the bare top-level shape for older gateways and mocks.
+            let p = if v["details"]["page_failure"].is_object() { &v["details"]["page_failure"] } else { &v["page_failure"] };
             if let Some(n) = p["http_status"].as_u64().filter(|n| (100..=599).contains(n)) {
                 provider["http_status"] = n.into();
             }
@@ -782,6 +784,12 @@ async fn collect_pages(
             anyhow::bail!("no_progress: KIS page cursor");
         }
         if journal.pending.is_none() {
+            // Every period (not only 1m) stops sending new pages on SIGTERM;
+            // this precedes the 1m admission test so a shutdown never reads as
+            // a not-admitted leg.
+            if collection_gate::is_shutting_down(&state.data_root) {
+                return Err(collection_gate::ShuttingDown.into());
+            }
             if !send_admitted() {
                 return Err(MinuteCollectionUnavailable.into());
             }
@@ -821,11 +829,14 @@ async fn collect_pages(
                 }
                 return Err(error);
             }
-            if !send_admitted() {
+            if collection_gate::is_shutting_down(&state.data_root) || !send_admitted() {
                 let coordinate = progress.coordinates.get_mut(&id).unwrap();
                 coordinate.kis_physical_calls -= 1;
                 coordinate.kis_pages.as_mut().unwrap().calls -= 1;
                 save_update_progress(&state.data_root, progress)?;
+                if collection_gate::is_shutting_down(&state.data_root) {
+                    return Err(collection_gate::ShuttingDown.into());
+                }
                 return Err(MinuteCollectionUnavailable.into());
             }
             let pending = fetch(state, task, &cursor, admission).await?;

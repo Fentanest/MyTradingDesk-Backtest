@@ -10,6 +10,8 @@ TEMPLATES_DIR = Path(__file__).parent
 
 def get_template_path(name: str) -> Path:
     """템플릿 파일 경로 반환"""
+    if not name or "/" in name or "\\" in name or ".." in name:
+        raise ValueError(f"Invalid template name: {name!r}")
     path = TEMPLATES_DIR / f"{name}.kis.yaml"
     if not path.exists():
         raise FileNotFoundError(f"Template not found: {name}")
@@ -18,4 +20,4 @@ def get_template_path(name: str) -> Path:
 
 def list_templates() -> list[str]:
     """사용 가능한 템플릿 목록"""
-    return [p.stem.replace(".kis", "") for p in TEMPLATES_DIR.glob("*.kis.yaml")]
+    return sorted(p.stem.replace(".kis", "") for p in TEMPLATES_DIR.glob("*.kis.yaml"))

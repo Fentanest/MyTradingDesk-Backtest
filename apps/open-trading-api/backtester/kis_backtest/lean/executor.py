@@ -24,8 +24,11 @@ DEFAULT_LEAN_CONTAINER_CPUS = "2.0"
 DEFAULT_LEAN_CONTAINER_PIDS_LIMIT = 512
 
 
+DEFAULT_LEAN_IMAGE = "quantconnect/lean@sha256:a6dae7702a0762f3f6d7a9754c4e53e53b92f80a49db50161fed8e5dd94eaae4"
+
+
 def lean_image() -> str:
-    return os.environ.get("LEAN_ENGINE_IMAGE", "quantconnect/lean:latest").strip() or "quantconnect/lean:latest"
+    return os.environ.get("LEAN_ENGINE_IMAGE", DEFAULT_LEAN_IMAGE).strip() or DEFAULT_LEAN_IMAGE
 
 
 def lean_container_memory() -> str:
@@ -340,6 +343,7 @@ class LeanExecutor:
             "docker", "run", "--rm",
             "--name", container_name,
             "--label", LEAN_CONTAINER_LABEL,
+            "--network", "none",
             "--memory", lean_container_memory(),
             "--cpus", lean_container_cpus(),
             "--pids-limit", str(lean_container_pids_limit()),

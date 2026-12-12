@@ -7,6 +7,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -33,6 +34,9 @@ func RegisterHealth(app *fiber.App, d *Deps, configLoaded bool) {
 		})
 	})
 
+	if d == nil {
+		d = &Deps{}
+	}
 	ready := func(c *fiber.Ctx) error {
 		calendar := calendarReaderReadinessFor(d)
 		upstreams := []UpstreamHealth{
@@ -42,6 +46,9 @@ func RegisterHealth(app *fiber.App, d *Deps, configLoaded bool) {
 		}
 
 		overallStatus := "healthy"
+		if calendar["status"] == "unavailable" {
+			overallStatus = "degraded"
+		}
 		for _, upstream := range upstreams {
 			if upstream.Status != "healthy" {
 				overallStatus = "degraded"
@@ -105,11 +112,20 @@ func probeUpstream(name, baseURL, healthPath string) UpstreamHealth {
 	defer resp.Body.Close()
 
 	payload := map[string]any{}
-	_ = json.NewDecoder(resp.Body).Decode(&payload)
+	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload)
 
 	status := "healthy"
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		status = "error"
+	} else if decodeErr != nil {
+		return UpstreamHealth{
+			Name:       name,
+			URL:        baseURL,
+			HealthPath: healthPath,
+			Status:     "error",
+			HTTPStatus: resp.StatusCode,
+			Message:    "upstream health body is not valid JSON: " + decodeErr.Error(),
+		}
 	} else if rawStatus, ok := payload["status"].(string); ok {
 		normalized := strings.ToLower(strings.TrimSpace(rawStatus))
 		if normalized != "" && normalized != "ok" && normalized != "healthy" && normalized != "ready" {

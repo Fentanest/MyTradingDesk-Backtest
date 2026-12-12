@@ -370,42 +370,20 @@ const EST_OFFSET_SECONDS: i64 = -5 * 3600;
 /// 미 동부 일광절약시(EDT) = UTC-4.
 const EDT_OFFSET_SECONDS: i64 = -4 * 3600;
 
-/// 그 해 `month` 의 `n` 번째 `weekday` 날짜(1-based).
-fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, n: u32) -> Option<NaiveDate> {
-    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
-    let shift = (7 + weekday.num_days_from_sunday() - first.weekday().num_days_from_sunday()) % 7;
-    let day = 1 + shift + n.checked_sub(1)? * 7;
-    NaiveDate::from_ymd_opt(year, month, day)
-}
-
 /// 이 UTC 순간이 미 동부 일광절약시(EDT) 구간인가.
 ///
-/// 규칙(**2007년 이후**): 3월 둘째 일요일 02:00 현지표준시(= 07:00 UTC)에 시작해
-/// 11월 첫째 일요일 02:00 현지일광시(= 06:00 UTC)에 끝난다 — `America/New_York`
-/// 의 현행 규칙 그대로다.
-///
-/// **한계**: 2007년 이전(4월 첫째 일요일~10월 마지막 일요일) 규칙은 구현하지
-/// 않았다. LS 해외 차트 히스토리는 길어야 수년이고 이 경로는 차트 표시 전용이라
-/// 실효 범위 밖이다 — 그보다 과거를 다루게 되면 여기부터 고쳐야 한다.
+/// `chrono_tz::America::New_York` 의 실제 오프셋으로 판정하므로 2007년 이전
+/// (4월 첫째 일요일~10월 마지막 일요일) 규칙도 포함한다.
 pub fn is_daylight_time(utc_ts: i64) -> bool {
+    use chrono::{Offset, TimeZone};
     let Some(dt) = chrono::DateTime::from_timestamp(utc_ts, 0) else {
         return false;
     };
-    let year = dt.naive_utc().year();
-    let Some(start_local) =
-        nth_weekday_of_month(year, 3, Weekday::Sun, 2).and_then(|d| d.and_hms_opt(2, 0, 0))
-    else {
-        return false;
-    };
-    let Some(end_local) =
-        nth_weekday_of_month(year, 11, Weekday::Sun, 1).and_then(|d| d.and_hms_opt(2, 0, 0))
-    else {
-        return false;
-    };
-    // 전환 시각을 UTC 로: 시작은 아직 EST(-5), 끝은 아직 EDT(-4)다.
-    let start_utc = start_local.and_utc().timestamp() - EST_OFFSET_SECONDS;
-    let end_utc = end_local.and_utc().timestamp() - EDT_OFFSET_SECONDS;
-    utc_ts >= start_utc && utc_ts < end_utc
+    let offset = chrono_tz::America::New_York
+        .offset_from_utc_datetime(&dt.naive_utc())
+        .fix()
+        .local_minus_utc();
+    i64::from(offset) == EDT_OFFSET_SECONDS
 }
 
 /// 절대 epoch → ET 현지 벽시계.
@@ -835,6 +813,29 @@ pub fn broker_order_window_at(provider: &str, utc_ts: i64) -> BrokerOrderWindow 
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    #[test]
+    fn daylight_time_boundaries_cover_pre_2007_and_current_rules() {
+        let utc = |y, m, d, h| {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(h, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+        };
+        // 2006: 4/2 07:00 UTC 시작, 10/29 06:00 UTC 종료.
+        assert!(!is_daylight_time(utc(2006, 3, 20, 12)));
+        assert!(!is_daylight_time(utc(2006, 4, 2, 6)));
+        assert!(is_daylight_time(utc(2006, 4, 2, 7)));
+        assert!(is_daylight_time(utc(2006, 10, 29, 5)));
+        assert!(!is_daylight_time(utc(2006, 10, 29, 6)));
+        // 2026: 3/8 07:00 UTC 시작, 11/1 06:00 UTC 종료.
+        assert!(!is_daylight_time(utc(2026, 3, 8, 6)));
+        assert!(is_daylight_time(utc(2026, 3, 8, 7)));
+        assert!(is_daylight_time(utc(2026, 11, 1, 5)));
+        assert!(!is_daylight_time(utc(2026, 11, 1, 6)));
+    }
 
     // ---- 계약본 대조 -------------------------------------------------------
 

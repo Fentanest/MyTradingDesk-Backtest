@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -96,7 +95,11 @@ func RegisterStrategies(g fiber.Router, d *Deps) {
 			return errJSON(c, fiber.StatusNotFound, "전략 파일을 찾을 수 없습니다. 전략 목록을 새로고침한 뒤 다시 선택해 주세요.")
 		}
 		defer f.Close()
-		raw, _ := io.ReadAll(f)
+		raw, err := readLimited(f, maxStrategyFileBytes)
+		if err != nil {
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 읽을 수 없습니다. 파일 내용을 확인한 뒤 다시 시도해 주세요.")
+		}
 
 		var doc map[string]any
 		if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -399,7 +402,7 @@ func readRegularTemplateFile(path string) ([]byte, os.FileInfo) {
 	if err != nil || !os.SameFile(expected, info) {
 		return nil, nil
 	}
-	data, err := io.ReadAll(file)
+	data, err := readLimited(file, maxStrategyFileBytes)
 	if err != nil {
 		return nil, nil
 	}
@@ -644,7 +647,8 @@ func buildStrategyHandler(d *Deps) fiber.Handler {
 			log.Print("strategy build upstream not configured")
 			return errJSON(c, fiber.StatusBadGateway, "전략 생성 서비스에 연결할 수 없습니다. 운영자 런북에 따라 코어 엔진 연결 설정을 확인해 주세요.")
 		}
-		req, err := http.NewRequest(
+		req, err := http.NewRequestWithContext(
+			c.UserContext(),
 			http.MethodPost,
 			strings.TrimRight(d.RustEngine, "/")+"/api/strategy/build",
 			bytes.NewReader(c.Body()),
@@ -655,14 +659,14 @@ func buildStrategyHandler(d *Deps) fiber.Handler {
 		}
 		req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := httpClientFactory(30 * time.Second).Do(req)
 		if err != nil {
 			log.Printf("strategy request failed: %v", err)
 			return errJSON(c, fiber.StatusBadGateway, "전략을 생성하지 못했습니다. 잠시 후 다시 시도하고, 계속 실패하면 운영자 런북에 따라 코어 엔진 연결 상태를 점검해 주세요.")
 		}
 		defer resp.Body.Close()
 
-		body, err := io.ReadAll(resp.Body)
+		body, err := readLimited(resp.Body, maxStrategyBuildResponseBytes)
 		if err != nil {
 			log.Printf("strategy request failed: %v", err)
 			return errJSON(c, fiber.StatusBadGateway, "전략을 생성하지 못했습니다. 잠시 후 다시 시도하고, 계속 실패하면 운영자 런북에 따라 코어 엔진 연결 상태를 점검해 주세요.")

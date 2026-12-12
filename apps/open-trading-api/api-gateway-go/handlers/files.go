@@ -2,16 +2,37 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 )
+
+const (
+	maxStrategyFileBytes          = 2 << 20
+	maxValidationResponseBytes    = 4 << 20
+	maxStrategyBuildResponseBytes = 8 << 20
+)
+
+// readLimited reads at most max bytes and fails loudly on overflow.
+func readLimited(r io.Reader, max int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > max {
+		return nil, fmt.Errorf("size limit exceeded (%d bytes)", max)
+	}
+	return data, nil
+}
 
 // RegisterFiles wires /api/files/* endpoints (.kis.yaml import/export/templates).
 func RegisterFiles(g fiber.Router, d *Deps) {
@@ -93,7 +114,10 @@ func RegisterFiles(g fiber.Router, d *Deps) {
 			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
 		}
 		defer f.Close()
-		raw, _ := io.ReadAll(f)
+		raw, err := readLimited(f, maxStrategyFileBytes)
+		if err != nil {
+			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+		}
 		parsed, err := parseStrategyFile(path)
 		if err != nil {
 			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
@@ -308,7 +332,7 @@ func readUploadedStrategyFile(c *fiber.Ctx) (string, string, error) {
 		return "", "", err
 	}
 	defer src.Close()
-	body, err := io.ReadAll(src)
+	body, err := readLimited(src, maxStrategyFileBytes)
 	if err != nil {
 		return "", "", err
 	}
@@ -332,7 +356,8 @@ func validateYAMLWithRust(d *Deps, yamlContent string) (rustValidationResponse, 
 	if err != nil {
 		return rustValidationResponse{}, err
 	}
-	req, err := http.NewRequest(
+	req, err := http.NewRequestWithContext(
+		context.Background(),
 		http.MethodPost,
 		strings.TrimRight(d.RustEngine, "/")+"/api/strategy/validate",
 		bytes.NewReader(payload),
@@ -342,13 +367,13 @@ func validateYAMLWithRust(d *Deps, yamlContent string) (rustValidationResponse, 
 	}
 	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClientFactory(15 * time.Second).Do(req)
 	if err != nil {
 		return rustValidationResponse{}, err
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readLimited(resp.Body, maxValidationResponseBytes)
 	if err != nil {
 		return rustValidationResponse{}, err
 	}
@@ -358,7 +383,7 @@ func validateYAMLWithRust(d *Deps, yamlContent string) (rustValidationResponse, 
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		if decoded.Message != "" {
-			return rustValidationResponse{}, fmt.Errorf(decoded.Message)
+			return rustValidationResponse{}, errors.New(decoded.Message)
 		}
 		return rustValidationResponse{}, fmt.Errorf("validate returned %s", resp.Status)
 	}

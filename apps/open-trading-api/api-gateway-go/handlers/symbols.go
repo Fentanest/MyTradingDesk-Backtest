@@ -93,20 +93,26 @@ func RegisterSymbols(g fiber.Router, d *Deps) {
 		if err != nil {
 			return errJSON(c, fiber.StatusInternalServerError, "종목 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
 		}
-		kospiCount, kosdaqCount := countExchanges(all)
 		var updated any
 		if !fetchedAt.IsZero() {
-			updated = fetchedAt.Format("2006-01-02 15:04:05")
+			updated = fetchedAt.UTC().Format(time.RFC3339)
 		}
-		return c.JSON(fiber.Map{
-			"kospi_count":    kospiCount,
-			"kosdaq_count":   kosdaqCount,
-			"total_count":    len(all),
-			"updated_at":     updated,
-			"kospi_updated":  updated,
-			"kosdaq_updated": updated,
-			"needs_update":   len(all) == 0 || fetchedAt.IsZero() || stale,
-		})
+		market := store.market
+		if market == "" {
+			market = "kr"
+		}
+		status := fiber.Map{
+			"market":       market,
+			"total_count":  len(all),
+			"updated_at":   updated,
+			"needs_update": len(all) == 0 || fetchedAt.IsZero() || stale,
+		}
+		// 코스피/코스닥 구분은 국장 전용이다. 미장에는 이 키를 싣지 않는다.
+		if market == "kr" {
+			status["kospi_count"], status["kosdaq_count"] = countExchanges(all)
+			status["kospi_updated"], status["kosdaq_updated"] = updated, updated
+		}
+		return c.JSON(status)
 	})
 
 	g.Get("/:code", func(c *fiber.Ctx) error {
@@ -233,9 +239,9 @@ func lsOverseasSymbolSearchHandler(store *lsOverseasSymbolStore) fiber.Handler {
 			})
 		}
 
-		natcode := strings.ToUpper(strings.TrimSpace(c.Query("natcode", "US")))
-		if natcode == "" {
-			natcode = "US"
+		natcode, natcodeOK := parseOverseasNatcode(c.Query("natcode", "US"))
+		if !natcodeOK {
+			return errJSON(c, fiber.StatusBadRequest, "invalid natcode")
 		}
 		exchangeFilter := strings.TrimSpace(c.Query("exchange", "all"))
 		exgubun := lsOverseasExchangeGroup(exchangeFilter)
@@ -596,6 +602,9 @@ func (s *lsOverseasSymbolStore) cachedLocked(natcode string, exgubun string) (ls
 }
 
 func (s *lsOverseasSymbolStore) loadLocked(profile string, natcode string, exgubun string) ([]lsOverseasSymbol, time.Time, bool, error) {
+	if !isValidOverseasNatcode(natcode) || !isValidOverseasExgubun(exgubun) {
+		return nil, time.Time{}, false, errors.New("invalid overseas symbol scope")
+	}
 	key := natcode + ":" + exgubun
 	entry, ok := s.cachedLocked(natcode, exgubun)
 	items := append([]lsOverseasSymbol(nil), entry.items...)
@@ -613,7 +622,7 @@ func (s *lsOverseasSymbolStore) loadLocked(profile string, natcode string, exgub
 		go func() {
 			items, err := s.fetch(context.Background(), profile, natcode, exgubun)
 			if err == nil {
-				fetchedAt := time.Now()
+				fetchedAt := time.Now().UTC()
 				s.storeMemory(key, items, fetchedAt)
 				_ = s.storeDisk(natcode, exgubun, items, fetchedAt)
 			}
@@ -725,6 +734,22 @@ func (s *lsOverseasSymbolStore) storeMemory(key string, items []lsOverseasSymbol
 	s.cache[key] = lsOverseasSymbolCache{items: append([]lsOverseasSymbol(nil), items...), fetchedAt: fetchedAt}
 }
 
+// parseOverseasNatcode normalizes the natcode query. LS g3190 is US-only today;
+// anything else must never reach the cache path, refresh map or LS goroutines.
+func parseOverseasNatcode(raw string) (string, bool) {
+	natcode := strings.ToUpper(strings.TrimSpace(raw))
+	if natcode == "" {
+		natcode = "US"
+	}
+	return natcode, isValidOverseasNatcode(natcode)
+}
+
+func isValidOverseasNatcode(natcode string) bool { return natcode == "US" }
+
+func isValidOverseasExgubun(exgubun string) bool {
+	return exgubun == "0" || exgubun == "1" || exgubun == "2"
+}
+
 func (s *lsOverseasSymbolStore) rootDir() string {
 	if strings.TrimSpace(s.root) == "" {
 		return "/app/data"
@@ -738,6 +763,9 @@ func (s *lsOverseasSymbolStore) cachePath(natcode string, exgubun string) string
 }
 
 func (s *lsOverseasSymbolStore) loadDisk(natcode string, exgubun string) ([]lsOverseasSymbol, time.Time, bool) {
+	if !isValidOverseasNatcode(natcode) || !isValidOverseasExgubun(exgubun) {
+		return nil, time.Time{}, false
+	}
 	path := s.cachePath(natcode, exgubun)
 	info, err := os.Stat(path)
 	if err != nil {
@@ -759,6 +787,9 @@ func (s *lsOverseasSymbolStore) loadDisk(natcode string, exgubun string) ([]lsOv
 }
 
 func (s *lsOverseasSymbolStore) storeDisk(natcode string, exgubun string, items []lsOverseasSymbol, fetchedAt time.Time) error {
+	if !isValidOverseasNatcode(natcode) || !isValidOverseasExgubun(exgubun) {
+		return errors.New("invalid overseas symbol scope")
+	}
 	if err := os.MkdirAll(s.rootDir(), 0o755); err != nil {
 		return err
 	}
@@ -766,14 +797,41 @@ func (s *lsOverseasSymbolStore) storeDisk(natcode string, exgubun string, items 
 		Source:    lsOverseasCacheSource,
 		Natcode:   natcode,
 		Exgubun:   exgubun,
-		FetchedAt: fetchedAt.Format(time.RFC3339),
+		FetchedAt: fetchedAt.UTC().Format(time.RFC3339),
 		Items:     items,
 	}
 	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.cachePath(natcode, exgubun), raw, 0o644)
+	tmp, err := os.CreateTemp(s.rootDir(), ".ls_overseas_symbols_*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, s.cachePath(natcode, exgubun)); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func parseLSOverseasSymbol(row map[string]any) lsOverseasSymbol {

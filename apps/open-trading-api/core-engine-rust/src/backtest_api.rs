@@ -27,7 +27,7 @@ use crate::{
     new_backtest_job_id, parser, strategy,
 };
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 pub(crate) struct BacktestRunRequest {
     #[serde(flatten)]
     pub(crate) risk_policy: graph_runtime::risk_policy::JobRiskPolicy,
@@ -330,6 +330,15 @@ pub(crate) async fn backtest_run(
         return Json(json!({"success": false, "message": "국내 주식 또는 미국 주식을 선택해 주세요."}));
     }
     let us = market.eq_ignore_ascii_case("us");
+    if let Err(message) = validate_backtest_inputs(
+        &req.symbols,
+        req.initial_capital,
+        &req.start_date,
+        &req.end_date,
+        us,
+    ) {
+        return Json(json!({"success": false, "message": message}));
+    }
     let interval = if us {
         match backtester::CandleInterval::parse(&req.interval) {
             Ok(interval) => Some(interval),
@@ -343,12 +352,16 @@ pub(crate) async fn backtest_run(
         return Json(json!({"success": false, "message": "거래 시간대를 선택해 주세요."}));
     }
     if let Some(session) = selected_session {
-        let definition = match crate::session_evaluation::SessionContracts::load()
-            .map_err(|error| error.to_string())
-            .and_then(|contracts| contracts.session(session).cloned())
+        let session_name = session.to_string();
+        let definition = match tokio::task::spawn_blocking(move || {
+            crate::session_evaluation::SessionContracts::load()
+                .map_err(|error| error.to_string())
+                .and_then(|contracts| contracts.session(&session_name).cloned())
+        })
+        .await
         {
-            Ok(definition) => definition,
-            Err(_message) => return Json(json!({"success":false,"message":"거래 시간대 정보를 확인할 수 없습니다. 시간대를 다시 선택하고, 계속 실패하면 운영자 런북에 따라 코어 엔진 상태를 점검해 주세요."})),
+            Ok(Ok(definition)) => definition,
+            Ok(Err(_)) | Err(_) => return Json(json!({"success":false,"message":"거래 시간대 정보를 확인할 수 없습니다. 시간대를 다시 선택하고, 계속 실패하면 운영자 런북에 따라 코어 엔진 상태를 점검해 주세요."})),
         };
         if definition.is_us() != us {
             return Json(json!({
@@ -409,13 +422,18 @@ pub(crate) async fn backtest_run(
             "message": "호가 기준 체결에는 시각별 호가 데이터가 필요합니다. 데이터를 추가하거나 체결 방식을 변경해 주세요."
         }));
     }
-    if !matches!(
-        req.portfolio_allocation.as_str(),
-        "equal_static" | "equal_rebalance"
-    ) {
+    if req.portfolio_allocation.trim() == "equal_rebalance" {
+        return Json(json!({"success": false, "message": EQUAL_REBALANCE_BLOCKED}));
+    }
+    if !matches!(req.portfolio_allocation.as_str(), "equal_static") {
         return Json(
-            json!({"success": false, "message": "자본 배분 방식을 균등 고정 또는 주기적 균등 재배분으로 선택해 주세요."}),
+            json!({"success": false, "message": "자본 배분 방식을 균등 고정으로 선택해 주세요."}),
         );
+    }
+    if let Some(fraction) = req.oos_fraction {
+        if !valid_oos_fraction(fraction) {
+            return Json(json!({"success": false, "message": OOS_FRACTION_INVALID}));
+        }
     }
     if req.portfolio_allocation == "equal_rebalance"
         && req.rebalance_every_bars.unwrap_or_default() == 0
@@ -424,9 +442,22 @@ pub(crate) async fn backtest_run(
             json!({"success": false, "message": "재배분 주기는 1개 이상의 캔들로 설정해 주세요."}),
         );
     }
-    let costs = match resolve_request_costs(&state, &req, market) {
-        Ok(costs) => costs,
-        Err(message) => return preflight_rejection(&message),
+    let (costs, krx_instruments) = {
+        let state_for_costs = Arc::clone(&state);
+        let req_for_costs = req.clone();
+        let market_for_costs = market.to_string();
+        match tokio::task::spawn_blocking(move || {
+            resolve_request_costs(&state_for_costs, &req_for_costs, &market_for_costs)
+        })
+        .await
+        {
+            Ok(Ok(resolved)) => resolved,
+            Ok(Err(message)) => return preflight_rejection(&message),
+            Err(_) => return Json(json!({
+                "success": false,
+                "message": "비용 기본표를 읽는 중 작업이 중단되었습니다. 잠시 후 다시 시도해 주세요."
+            })),
+        }
     };
     let yaml_content = req.yaml_content.trim();
     if yaml_content.is_empty() && req.strategy_id.trim().is_empty() {
@@ -435,25 +466,36 @@ pub(crate) async fn backtest_run(
             "message": "전략을 선택하거나 전략 파일을 올려 주세요.",
         }));
     }
-    let membership_evidence = match crate::master::point_in_time_membership_evidence(
-        &state.data_root,
-        &req.symbols,
-        &req.start_date,
-        &req.end_date,
-        &req.membership_mode,
-    ) {
-        Ok(evidence) => evidence,
-        Err(error) => {
-            warn!("backtest membership evidence unavailable: {error}");
-            req.symbols.iter().map(|symbol| crate::master::PointInTimeMembershipEvidence {
-                symbol: symbol.clone(),
-                status: "ledger_unavailable".into(),
-                reason: format!("{error:#}"),
-                generation: None,
-                requested_start: req.start_date.clone(), requested_end: req.end_date.clone(),
-                source: None, first_observed_date: None, last_observed_date: None,
-                terminal_position_policy: None,
-            }).collect()
+    let membership_evidence = {
+        let data_root = state.data_root.clone();
+        let symbols = req.symbols.clone();
+        let start = req.start_date.clone();
+        let end = req.end_date.clone();
+        let mode = req.membership_mode.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::master::point_in_time_membership_evidence(&data_root, &symbols, &start, &end, &mode)
+        })
+        .await
+        {
+            Ok(Ok(evidence)) => evidence,
+            Ok(Err(error)) => {
+                warn!("backtest membership evidence unavailable: {error}");
+                membership_unavailable_evidence(
+                    &req.symbols,
+                    &req.start_date,
+                    &req.end_date,
+                    format!("{error:#}"),
+                )
+            }
+            Err(error) => {
+                warn!("backtest membership evidence worker failed: {error}");
+                membership_unavailable_evidence(
+                    &req.symbols,
+                    &req.start_date,
+                    &req.end_date,
+                    format!("membership worker failed: {error}"),
+                )
+            }
         }
     };
 
@@ -464,19 +506,31 @@ pub(crate) async fn backtest_run(
                 "message": "설정값 탐색에는 저장된 전략이 필요합니다. 저장된 전략을 선택해 주세요."
             }));
         }
-        let strategy_doc = match parser::parse_yaml_str(req.yaml_content.as_str()) {
-            Ok(doc) => doc,
-            Err(err) => return strategy_read_rejection(&err.to_string()),
+        let yaml_for_parse = req.yaml_content.clone();
+        let strategy_doc = match tokio::task::spawn_blocking(move || {
+            parser::parse_yaml_str(&yaml_for_parse).map_err(|err| err.to_string())
+        })
+        .await
+        {
+            Ok(Ok(doc)) => doc,
+            Ok(Err(message)) => return strategy_read_rejection(&message),
+            Err(error) => return Json(json!({
+                "success": false,
+                "message": format!("전략 파일을 읽는 중 작업이 중단되었습니다. 잠시 후 다시 시도해 주세요. ({error})")
+            })),
         };
         let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &req.param_overrides, &req.interval, &req.risk_policy, &market.to_ascii_lowercase()) {
             Ok(prepared) => prepared,
             Err(message) => return preflight_rejection(&message),
         };
+        if let Some(message) = session_context_rejection(graph_plan.as_ref(), req.session.as_deref()) {
+            return Json(json!({"success": false, "message": message}));
+        }
 
         let request = backtester::RunRequest {
         provider_gap_context: None,
             bar_settlements: BTreeMap::new(),
-            krx_instruments: BTreeMap::new(),
+            krx_instruments: krx_instruments.clone(),
             strategy_id: if req.strategy_id.trim().is_empty() {
                 format!("inline:{}", strategy_doc.metadata.name)
             } else {
@@ -512,9 +566,19 @@ pub(crate) async fn backtest_run(
         return enqueue_backtest_job(state, request, buy, sell, graph_plan, input_settings);
     }
 
-    let strategy_doc = match load_strategy_doc(&state, &req.strategy_id) {
-        Ok(doc) => doc,
-        Err(err) => return strategy_read_rejection(&err.to_string()),
+    let state_for_strategy = Arc::clone(&state);
+    let strategy_id_for_read = req.strategy_id.clone();
+    let strategy_doc = match tokio::task::spawn_blocking(move || {
+        load_strategy_doc(&state_for_strategy, &strategy_id_for_read).map_err(|err| err.to_string())
+    })
+    .await
+    {
+        Ok(Ok(doc)) => doc,
+        Ok(Err(message)) => return strategy_read_rejection(&message),
+        Err(error) => return Json(json!({
+            "success": false,
+            "message": format!("전략 파일을 읽는 중 작업이 중단되었습니다. 잠시 후 다시 시도해 주세요. ({error})")
+        })),
     };
     let candidate_params = match expand_parameter_grid(
         &req.param_overrides,
@@ -537,12 +601,15 @@ pub(crate) async fn backtest_run(
                 Ok(prepared) => prepared,
                 Err(message) => return preflight_rejection(&message),
             };
+            if let Some(message) = session_context_rejection(graph_plan.as_ref(), req.session.as_deref()) {
+                return Json(json!({"success": false, "message": message}));
+            }
             prepared.push((params, buy, sell, graph_plan));
         }
         let request = backtester::RunRequest {
         provider_gap_context: None,
             bar_settlements: BTreeMap::new(),
-            krx_instruments: BTreeMap::new(),
+            krx_instruments: krx_instruments.clone(),
             strategy_id: req.strategy_id.trim().to_string(),
             strategy_name: strategy_doc.metadata.name.clone(),
             symbols: req.symbols.clone(),
@@ -584,10 +651,13 @@ pub(crate) async fn backtest_run(
         Ok(prepared) => prepared,
         Err(message) => return preflight_rejection(&message),
     };
+    if let Some(message) = session_context_rejection(graph_plan.as_ref(), req.session.as_deref()) {
+        return Json(json!({"success": false, "message": message}));
+    }
     let request = backtester::RunRequest {
         provider_gap_context: None,
             bar_settlements: BTreeMap::new(),
-            krx_instruments: BTreeMap::new(),
+            krx_instruments: krx_instruments.clone(),
         strategy_id: req.strategy_id.trim().to_string(),
         strategy_name: strategy_doc.metadata.name.clone(),
         symbols: req.symbols.clone(),
@@ -619,12 +689,105 @@ pub(crate) async fn backtest_run(
     enqueue_backtest_job(state, request, buy, sell, graph_plan, input_settings)
 }
 
+/// 주기적 균등 리밸런싱은 원장 점검 완료 전까지 모든 실행 경로에서 막는다.
+pub(crate) const EQUAL_REBALANCE_BLOCKED: &str = "주기적 균등 리밸런싱은 포트폴리오 원장 점검 완료 전까지 일시적으로 사용할 수 없습니다. 균등 고정 방식을 선택해 주세요.";
+const OOS_FRACTION_INVALID: &str = "검증 구간 비율은 0.05 이상 0.9 이하의 숫자로 입력해 주세요.";
+pub(crate) const SESSION_CONTEXT_REQUIRED: &str = "거래 시간대 조건을 사용하는 전략은 거래 시간대를 선택해 주세요.";
+
+fn valid_oos_fraction(value: f64) -> bool {
+    value.is_finite() && (0.05..=0.9).contains(&value)
+}
+
+/// 거래 시간대가 필요한 전략인데 선택된 시간대가 없으면 거절 문구를 돌려준다.
+fn session_context_rejection(
+    plan: Option<&graph_runtime::model::RuntimeGraphPlan>,
+    session: Option<&str>,
+) -> Option<&'static str> {
+    let missing = session.map(str::trim).is_none_or(str::is_empty);
+    (missing && plan.is_some_and(|plan| plan.requires_session_context())).then_some(SESSION_CONTEXT_REQUIRED)
+}
+
+/// 프리플라이트 입력 상한. 목록·자본·기간을 실행 전에 거부해 무의미한 작업을 막는다.
+const MAX_BACKTEST_SYMBOLS: usize = 100;
+
+fn parse_backtest_date(value: &str) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
+        .ok()
+        .or_else(|| chrono::NaiveDate::parse_from_str(value.trim(), "%Y%m%d").ok())
+}
+
+fn validate_backtest_inputs(
+    symbols: &[String],
+    initial_capital: f64,
+    start_date: &str,
+    end_date: &str,
+    us: bool,
+) -> Result<(), String> {
+    if symbols.is_empty() {
+        return Err("백테스트할 종목을 하나 이상 선택해 주세요.".to_string());
+    }
+    if symbols.len() > MAX_BACKTEST_SYMBOLS {
+        return Err(format!(
+            "백테스트 종목은 최대 {MAX_BACKTEST_SYMBOLS}개까지 선택할 수 있습니다."
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for symbol in symbols {
+        let key = if us {
+            symbol.trim().to_ascii_uppercase()
+        } else {
+            symbol.trim().to_string()
+        };
+        if key.is_empty() {
+            return Err("종목 코드가 비어 있습니다. 종목을 다시 선택해 주세요.".to_string());
+        }
+        if !seen.insert(key) {
+            return Err("같은 종목이 두 번 들어 있습니다. 종목을 다시 선택해 주세요.".to_string());
+        }
+    }
+    if !initial_capital.is_finite() || initial_capital <= 0.0 || initial_capital > 1e15 {
+        return Err("초기 자본금은 0보다 큰 유한한 값으로 입력해 주세요.".to_string());
+    }
+    let start = parse_backtest_date(start_date)
+        .ok_or_else(|| "시작일 형식이 올바르지 않습니다(YYYY-MM-DD).".to_string())?;
+    let end = parse_backtest_date(end_date)
+        .ok_or_else(|| "종료일 형식이 올바르지 않습니다(YYYY-MM-DD).".to_string())?;
+    if start > end {
+        return Err("시작일은 종료일보다 늦을 수 없습니다.".to_string());
+    }
+    Ok(())
+}
+
+/// 구성 이력을 읽지 못했을 때의 종목별 표시. 실행 자체는 계속한다(경고).
+fn membership_unavailable_evidence(
+    symbols: &[String],
+    start_date: &str,
+    end_date: &str,
+    reason: String,
+) -> Vec<crate::master::PointInTimeMembershipEvidence> {
+    symbols
+        .iter()
+        .map(|symbol| crate::master::PointInTimeMembershipEvidence {
+            symbol: symbol.clone(),
+            status: "ledger_unavailable".into(),
+            reason: reason.clone(),
+            generation: None,
+            requested_start: start_date.to_string(),
+            requested_end: end_date.to_string(),
+            source: None,
+            first_observed_date: None,
+            last_observed_date: None,
+            terminal_position_policy: None,
+        })
+        .collect()
+}
+
 /// 요청 비용을 비용 기본표로 해석한다. 정할 수 없으면 작업을 만들기 전에 거부한다.
 fn resolve_request_costs(
     state: &EngineState,
     req: &BacktestRunRequest,
     market: &str,
-) -> Result<backtester::costs::ResolvedCosts, String> {
+) -> Result<(backtester::costs::ResolvedCosts, BTreeMap<String, backtester::krx_tick::KrxInstrument>), String> {
     let is_us = market.eq_ignore_ascii_case("us");
     let instruments = if is_us {
         BTreeMap::new()
@@ -636,7 +799,7 @@ fn resolve_request_costs(
     // 미장 상품(ETF·ETN 분리)은 SEC·TAF 적용 상태를 정한다. 카탈로그가 없으면
     // 모든 종목이 미확인 → 비용은 붙이고 「예상 비용」으로 표시(면제·거부 아님).
     let us_catalog = if is_us { backtester::costs::load_us_catalog(&state.data_root) } else { BTreeMap::new() };
-    backtester::costs::resolve(
+    let costs = backtester::costs::resolve(
         is_us,
         venue,
         &req.symbols,
@@ -650,7 +813,8 @@ fn resolve_request_costs(
             tax_rate: req.tax_rate,
             slippage: req.slippage,
         },
-    )
+    )?;
+    Ok((costs, instruments))
 }
 
 // Shared preflight for raw YAML, saved documents and each grid candidate.
@@ -755,10 +919,24 @@ pub(crate) async fn backtest_factsheet(
             ))
             .unwrap();
     };
-    let body = if let Some(original) = state.backtest_jobs.result(&job_id) {
-        backtester::deterministic_factsheet_pdf(&original)
-    } else {
-        backtester::report::common_factsheet_pdf(&result)
+    let original = state.backtest_jobs.result(&job_id);
+    let body = match tokio::task::spawn_blocking(move || match original {
+        Some(original) => backtester::deterministic_factsheet_pdf(&original),
+        None => backtester::report::common_factsheet_pdf(&result),
+    })
+    .await
+    {
+        Ok(body) => body,
+        Err(error) => {
+            warn!("backtest factsheet worker failed: {error}");
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    "{\"success\":false,\"message\":\"리포트 생성 중 작업이 중단되었습니다. 잠시 후 다시 시도해 주세요.\"}",
+                ))
+                .unwrap();
+        }
     };
     let mut response = Response::new(Body::from(body));
     response.headers_mut().insert(
@@ -772,6 +950,39 @@ pub(crate) async fn backtest_factsheet(
     response
 }
 
+/// Spawns the monitoring task that awaits a blocking worker. A panic or abort
+/// surfaces as `JoinError`, which transitions the job to `failed` instead of
+/// leaving it stuck in `running`.
+fn spawn_backtest_worker<W>(
+    state: Arc<EngineState>,
+    job_id: String,
+    work: W,
+) -> tokio::task::AbortHandle
+where
+    W: FnOnce() -> Result<backtester::BacktestResult, String> + Send + 'static,
+{
+    let state_for_task = Arc::clone(&state);
+    let job_id_for_task = job_id.clone();
+    let handle = tokio::spawn(async move {
+        match tokio::task::spawn_blocking(work).await {
+            Ok(Ok(result)) => {
+                state_for_task
+                    .backtest_jobs
+                    .save_result_if_present(&job_id_for_task, &result);
+            }
+            Ok(Err(err)) => fail_job(&state_for_task, &job_id_for_task, &err),
+            Err(join_error) => fail_job(
+                &state_for_task,
+                &job_id_for_task,
+                &format!("backtest worker failed: {join_error}"),
+            ),
+        }
+    });
+    let abort = handle.abort_handle();
+    state.backtest_jobs.register_cancel(&job_id, abort.clone());
+    abort
+}
+
 fn enqueue_backtest_job(
     state: Arc<EngineState>,
     request: backtester::RunRequest,
@@ -782,28 +993,29 @@ fn enqueue_backtest_job(
 ) -> Json<Value> {
     let job_id = new_backtest_job_id();
     state.backtest_jobs.submit(&request, &job_id);
+    state.backtest_jobs.mark_running(
+        &job_id,
+        format!("종목 시세 데이터 준비 중 ({}개)", request.symbols.len()),
+    );
 
-    let state_for_task = Arc::clone(&state);
+    let state_for_execute = Arc::clone(&state);
     let request_for_task = request.clone();
     let job_id_for_task = job_id.clone();
-    tokio::spawn(async move {
-        state_for_task.backtest_jobs.mark_running(
+    spawn_backtest_worker(Arc::clone(&state), job_id.clone(), move || {
+        let mut result = execute_backtest(
+            &state_for_execute,
+            &request_for_task,
+            buy,
+            sell,
+            graph_plan,
+        )?;
+        result.run_id = job_id_for_task.clone();
+        result.input_settings = Some(input_settings);
+        state_for_execute.backtest_jobs.mark_running(
             &job_id_for_task,
-            format!("종목 시세 데이터 준비 중 ({}개)", request_for_task.symbols.len()),
+            "백테스트 연산 완료. 결과를 저장하고 있습니다.",
         );
-        match execute_backtest(&state_for_task, &request_for_task, buy, sell, graph_plan).await {
-            Ok(mut result) => {
-                result.run_id = job_id_for_task.clone();
-                result.input_settings = Some(input_settings);
-                state_for_task
-                    .backtest_jobs
-                    .mark_running(&job_id_for_task, "백테스트 연산 완료. 결과를 저장하고 있습니다.");
-                state_for_task
-                    .backtest_jobs
-                    .save_result(&job_id_for_task, &result);
-            }
-            Err(err) => fail_job(&state_for_task, &job_id_for_task, &err),
-        }
+        Ok(result)
     });
 
     Json(json!({
@@ -830,18 +1042,18 @@ fn enqueue_backtest_grid_job(
     let job_id = new_backtest_job_id();
     let candidate_count = candidates.len();
     state.backtest_jobs.submit(&request, &job_id);
+    state.backtest_jobs.mark_running(
+        &job_id,
+        format!(
+            "설정값 검증 중 ({}개 조합, 최대 {}개 동시 실행)",
+            candidates.len(),
+            max_parallelism
+        ),
+    );
     let state_for_task = Arc::clone(&state);
     let request_for_task = request.clone();
     let job_id_for_task = job_id.clone();
-    tokio::spawn(async move {
-        state_for_task.backtest_jobs.mark_running(
-            &job_id_for_task,
-            format!(
-                "설정값 검증 중 ({}개 조합, 최대 {}개 동시 실행)",
-                candidates.len(),
-                max_parallelism
-            ),
-        );
+    let handle = tokio::spawn(async move {
         let mut pending = candidates.into_iter().enumerate();
         let mut running = tokio::task::JoinSet::new();
         let mut completed = Vec::with_capacity(candidate_count);
@@ -859,9 +1071,9 @@ fn enqueue_backtest_grid_job(
                 }
                 let child_state = Arc::clone(&state_for_task);
                 let child_request = request_for_task.clone();
-                running.spawn(async move {
+                running.spawn_blocking(move || {
                     let result =
-                        execute_backtest(&child_state, &child_request, buy, sell, graph_plan).await;
+                        execute_backtest(&child_state, &child_request, buy, sell, graph_plan);
                     (index, params, result)
                 });
             }
@@ -953,8 +1165,10 @@ fn enqueue_backtest_grid_job(
         });
         state_for_task
             .backtest_jobs
-            .save_result(&job_id_for_task, &selected);
+            .save_result_if_present(&job_id_for_task, &selected);
     });
+    let abort = handle.abort_handle();
+    state.backtest_jobs.register_cancel(&job_id, abort.clone());
     Json(
         json!({"success": true, "job_id": job_id, "status": "pending", "grid_candidates": candidate_count}),
     )
@@ -969,7 +1183,7 @@ fn series_input_error(error: String) -> String {
     with_code("SERIES_INPUT_UNAVAILABLE", error)
 }
 
-async fn load_backtest_index_series(
+fn load_backtest_index_series(
     state: &Arc<EngineState>,
     spec: crate::series_fetch::IndexTargetSpec,
     target: &str,
@@ -988,7 +1202,7 @@ async fn load_backtest_index_series(
     Ok(candles)
 }
 
-async fn load_optional_backtest_index_series(
+fn load_optional_backtest_index_series(
     state: &Arc<EngineState>, spec: crate::series_fetch::IndexTargetSpec,
     target: &str, timeframe: &str,
 ) -> Result<Vec<crate::candle::Candle>, String> {
@@ -1006,7 +1220,7 @@ fn validate_backtest_index_series(
     Ok(())
 }
 
-async fn execute_backtest(
+fn execute_backtest(
     state: &Arc<EngineState>,
     request: &backtester::RunRequest,
     buy: Option<dsl::Condition>,
@@ -1021,7 +1235,7 @@ async fn execute_backtest(
     let mut resolved_request = request.clone();
     resolved_request.provider_gap_context = Some(std::sync::Arc::new(
         backtester::provider_gaps::GapContext::capture(&state.data_root).map_err(|e| e.to_string())?));
-    if !request.is_us() {
+    if !request.is_us() && resolved_request.krx_instruments.is_empty() {
         resolved_request.krx_instruments = backtester::krx_tick::load_instruments(&state.data_root, &request.symbols, &request.start_date, &request.end_date).map_err(|e| e.to_string())?;
     }
     let request = &resolved_request;
@@ -1086,9 +1300,9 @@ async fn execute_backtest(
             }
             if let Some(spec) = crate::series_fetch::index_target_spec(&series_ref.target) {
                 let candles=if forming_refs.contains(&series_ref) && !closed_refs.contains(&series_ref) {
-                    load_optional_backtest_index_series(state,spec,&series_ref.target,&series_ref.timeframe).await?
+                    load_optional_backtest_index_series(state,spec,&series_ref.target,&series_ref.timeframe)?
                 } else {
-                    load_backtest_index_series(state,spec,&series_ref.target,&series_ref.timeframe,request).await?
+                    load_backtest_index_series(state,spec,&series_ref.target,&series_ref.timeframe,request)?
                 };
                 index_map.insert(series_ref, candles);
             } else if !backtester::is_equity_series_target(&series_ref.target, request.market_label()) {
@@ -1104,7 +1318,7 @@ async fn execute_backtest(
                 continue;
             }
             if let Some(spec) = crate::series_fetch::index_target_spec(&series_ref.target) {
-                let candles=load_optional_backtest_index_series(state,spec,&series_ref.target,&source_ref.timeframe).await?;
+                let candles=load_optional_backtest_index_series(state,spec,&series_ref.target,&source_ref.timeframe)?;
                 index_map.insert(source_ref,candles);
             }
         }
@@ -1168,9 +1382,13 @@ async fn execute_backtest(
     let requirements = crate::c1_preparation::preparation::strategy_requirements(
         &request.interval, [buy.as_ref(), sell.as_ref()], graph_plan.as_ref(),
     )?;
-    let load_summary = backtester::load_candle_map_with_requirements(&state.data_root, request, &requirements)
-        .await
-        .map_err(|err| err.to_string())?;
+    let load_summary = backtester::load_candle_map_with_cache(
+        &state.data_root,
+        request,
+        &requirements,
+        &state.historical_candles,
+    )
+    .map_err(|err| err.to_string())?;
     info!(
         "backtest candles loaded: symbols={} cache_hits={} cache_misses={}",
         load_summary.candles_by_symbol.len(),
@@ -1211,11 +1429,24 @@ pub(crate) async fn auxiliary_visibility(
     State(state): State<Arc<EngineState>>,
     Json(req): Json<AuxiliaryVisibilityRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    backtester::domestic_auxiliary_timestamps(&state.data_root, &req.timeframe, &req.labels,
-        &req.start_date, &req.end_date)
-        .map(|timestamps| Json(json!({"timestamps": timestamps})))
-        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"error": format!("SERIES_INPUT_UNAVAILABLE: {e}")}))))
+    let data_root = state.data_root.clone();
+    let timeframe = req.timeframe;
+    let labels = req.labels;
+    let start_date = req.start_date;
+    let end_date = req.end_date;
+    let joined = tokio::task::spawn_blocking(move || {
+        backtester::domestic_auxiliary_timestamps(
+            &data_root, &timeframe, &labels, &start_date, &end_date,
+        )
+    })
+    .await;
+    match joined {
+        Ok(Ok(timestamps)) => Ok(Json(json!({"timestamps": timestamps}))),
+        Ok(Err(e)) => Err((StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": format!("SERIES_INPUT_UNAVAILABLE: {e}")})))),
+        Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("SERIES_INPUT_UNAVAILABLE: visibility worker failed: {error}")})))),
+    }
 }
 
 #[cfg(test)]
@@ -1235,12 +1466,12 @@ mod tests {
             std::fs::create_dir_all(&root).unwrap();
             let state=std::sync::Arc::new(crate::series_fetch::tests::n7f_test_state(&root,"http://127.0.0.1:1"));
             let spec=crate::series_fetch::index_target_spec(target).unwrap();
-            assert!(super::load_optional_backtest_index_series(&state,spec,target,timeframe).await.unwrap().is_empty());
+            assert!(super::load_optional_backtest_index_series(&state,spec,target,timeframe).unwrap().is_empty());
             let source_tf=if target=="spx" {"1mo"}else{timeframe};
             let path=crate::benchmark_store::csv_path(root.to_str().unwrap(),spec.market,source_tf,target).unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path,"broken,row\n").unwrap();
-            let failure=super::load_optional_backtest_index_series(&state,spec,target,timeframe).await.unwrap_err();
+            let failure=super::load_optional_backtest_index_series(&state,spec,target,timeframe).unwrap_err();
             assert!(failure.contains("invalid candle-store"),"{failure}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(),"broken,row\n");
             std::fs::remove_dir_all(root).unwrap();
@@ -1265,18 +1496,18 @@ mod tests {
             } else { vec![ts] };
             let csv = timestamps.iter().map(|ts| format!("{ts},10,12,9,11,2\n")).collect::<String>();
             std::fs::write(&path, csv).unwrap();
-            let rows = super::load_backtest_index_series(&state, spec, target, timeframe, &req).await.unwrap();
+            let rows = super::load_backtest_index_series(&state, spec, target, timeframe, &req).unwrap();
             assert_eq!(rows, timestamps.iter().map(|ts| crate::candle::Candle::new(*ts,10.,12.,9.,11.,2.)).collect::<Vec<_>>());
             let old = ts - 60*86400;
             std::fs::write(&path, format!("{old},10,12,9,11,2\n")).unwrap();
-            let loaded = super::load_backtest_index_series(&state, spec, target, timeframe, &req).await;
+            let loaded = super::load_backtest_index_series(&state, spec, target, timeframe, &req);
             // The entire received series is eligible for row-count preparation.
             assert_eq!(loaded.unwrap(), vec![crate::candle::Candle::new(old,10.,12.,9.,11.,2.)]);
             std::fs::remove_file(&path).unwrap();
-            assert!(super::load_backtest_index_series(&state, spec, target, timeframe, &req).await.unwrap_err()
+            assert!(super::load_backtest_index_series(&state, spec, target, timeframe, &req).unwrap_err()
                 .starts_with("SERIES_INPUT_UNAVAILABLE:"));
             std::fs::write(&path, "broken,row\n").unwrap();
-            assert!(super::load_backtest_index_series(&state, spec, target, timeframe, &req).await.unwrap_err()
+            assert!(super::load_backtest_index_series(&state, spec, target, timeframe, &req).unwrap_err()
                 .contains("invalid candle-store row"));
             std::fs::remove_dir_all(root).unwrap();
         }
@@ -1411,7 +1642,6 @@ mod tests {
             };
             let proof_id = write_years(&[2024, 2025]);
             let loaded = super::load_backtest_index_series(&state, spec, target, "1y", &req)
-                .await
                 .unwrap();
             assert_eq!(
                 loaded,
@@ -1435,7 +1665,6 @@ mod tests {
                 ))
                 .unwrap();
                 let again = super::load_backtest_index_series(&state, spec, target, "1y", &req)
-                    .await
                     .unwrap();
                 assert_eq!(again, loaded);
             } else {
@@ -1447,7 +1676,6 @@ mod tests {
                     "http://127.0.0.1:9",
                 ));
                 let error = super::load_backtest_index_series(&state, spec, target, "1y", &req)
-                    .await
                     .unwrap_err();
                 assert!(error.starts_with("SERIES_INPUT_UNAVAILABLE:"), "{error}");
             }
@@ -1461,13 +1689,11 @@ mod tests {
                 start_date: "2023-01-01".into(),
                 ..req.clone()
             };
-            let missing_year = super::load_backtest_index_series(&state, spec, target, "1y", &gap_req)
-                .await.unwrap();
+            let missing_year = super::load_backtest_index_series(&state, spec, target, "1y", &gap_req).unwrap();
             assert_eq!(missing_year.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![day(2023, 1), day(2025, 1)]);
             std::fs::remove_file(&path).unwrap();
             assert!(
                 super::load_backtest_index_series(&state, spec, target, "1y", &req)
-                    .await
                     .is_err()
             );
             std::fs::remove_dir_all(root).unwrap();
@@ -1696,6 +1922,46 @@ mod response_tests {
         }));
     }
 
+    #[tokio::test]
+    async fn equal_rebalance_and_invalid_validation_fraction_are_refused_in_plain_korean() {
+        for message in [EQUAL_REBALANCE_BLOCKED, OOS_FRACTION_INVALID, SESSION_CONTEXT_REQUIRED] {
+            assert!(is_user_sentence(message), "{message}");
+        }
+        let blocked = rejected_response(json!({"portfolio_allocation": "equal_rebalance", "rebalance_every_bars": 5})).await;
+        assert_eq!(blocked, json!({"success": false, "message": EQUAL_REBALANCE_BLOCKED}));
+        let padded = rejected_response(json!({"portfolio_allocation": " equal_rebalance ", "rebalance_every_bars": 5})).await;
+        assert_eq!(padded, json!({"success": false, "message": EQUAL_REBALANCE_BLOCKED}));
+        for fraction in [0.0, 0.04, 0.91, 1.5, -0.1] {
+            let refused = rejected_response(json!({"oos_fraction": fraction, "commission_rate": 0.0})).await;
+            assert_eq!(refused, json!({"success": false, "message": OOS_FRACTION_INVALID}), "{fraction}");
+        }
+    }
+
+    #[test]
+    fn oos_fraction_bounds_are_inclusive_and_finite() {
+        assert!(valid_oos_fraction(0.05) && valid_oos_fraction(0.9) && valid_oos_fraction(0.3));
+        assert!(!valid_oos_fraction(0.049) && !valid_oos_fraction(0.901));
+        assert!(!valid_oos_fraction(f64::NAN) && !valid_oos_fraction(f64::INFINITY));
+    }
+
+    #[test]
+    fn session_trigger_strategy_needs_a_selected_session() {
+        let plan = graph_runtime::model::RuntimeGraphPlan {
+            entrypoints: vec![graph_runtime::model::RuntimeGraphEntrypoint { id: "t".into(), trigger: "session_open".into() }],
+            params: BTreeMap::new(),
+            state_defaults: BTreeMap::new(),
+            risk: Default::default(),
+            position_sizing: None,
+            nodes: Default::default(),
+            incoming: Default::default(),
+            outgoing: Default::default(),
+        };
+        assert_eq!(session_context_rejection(Some(&plan), None), Some(SESSION_CONTEXT_REQUIRED));
+        assert_eq!(session_context_rejection(Some(&plan), Some("  ")), Some(SESSION_CONTEXT_REQUIRED));
+        assert_eq!(session_context_rejection(Some(&plan), Some("J")), None);
+        assert_eq!(session_context_rejection(None, None), None);
+    }
+
     #[test]
     fn user_error_inventory_rows() {
         // Same rows as LEAN tests/test_lean_http_error_contract.py::test_user_error_inventory_row.
@@ -1766,6 +2032,73 @@ mod response_tests {
             assert_eq!(response, json!({"success": false,
                 "message": "전략 파일을 읽을 수 없습니다. 전략 목록을 새로고침하거나 파일 내용을 확인한 뒤 다시 선택해 주세요."}));
         }
+    }
+
+    #[tokio::test]
+    async fn bt92_preflight_rejects_invalid_symbols_capital_and_dates() {
+        for (overrides, label) in [
+            (json!({"symbols": []}), "empty-symbols"),
+            (json!({"symbols": ["AAPL", " aapl "]}), "duplicate-symbols"),
+            (json!({"initial_capital": 0.0}), "zero-capital"),
+            (json!({"initial_capital": -5.0}), "negative-capital"),
+            (json!({"start_date": "2026-03-31", "end_date": "2026-01-02"}), "start-after-end"),
+            (json!({"start_date": "2026-13-01"}), "invalid-date"),
+        ] {
+            let response = rejected_response(overrides).await;
+            assert_eq!(response["success"], false, "{label}: {response}");
+            assert!(response.get("error_code").is_none(), "{label}: {response}");
+        }
+    }
+
+    #[test]
+    fn bt92_preflight_bounds_reject_oversized_and_nonfinite_inputs() {
+        use super::{validate_backtest_inputs, MAX_BACKTEST_SYMBOLS};
+        let symbols = vec!["AAPL".to_string()];
+        assert!(validate_backtest_inputs(&symbols, f64::NAN, "2026-01-02", "2026-01-02", true).is_err());
+        assert!(validate_backtest_inputs(&symbols, f64::INFINITY, "2026-01-02", "2026-01-02", true).is_err());
+        assert!(validate_backtest_inputs(&symbols, 1e16, "2026-01-02", "2026-01-02", true).is_err());
+        let too_many = (0..=MAX_BACKTEST_SYMBOLS).map(|i| format!("S{i}")).collect::<Vec<_>>();
+        assert!(validate_backtest_inputs(&too_many, 1_000., "2026-01-02", "2026-01-02", true).is_err());
+        assert!(validate_backtest_inputs(&symbols, 1_000., "20260102", "20261231", true).is_ok());
+        assert!(validate_backtest_inputs(&symbols, 1_000., "2026-01-02", "2026-01-02", true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn bt92_worker_panic_fails_the_job_instead_of_sticking_running() {
+        let root_dir = crate::test_temp::TestTempDir::new("bt92-worker-panic");
+        let root = root_dir.to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root.to_str().unwrap()).unwrap()),
+            data_root: root.to_str().unwrap().into(),
+            gateway_internal_url: "http://127.0.0.1:9".into(),
+            backtest_jobs: backtester::JobStore::new(),
+        });
+        let request = backtester::RunRequest {
+            symbols: vec!["AAPL".into()], ..Default::default()
+        };
+        state.backtest_jobs.submit(&request, "panic-job");
+        state.backtest_jobs.mark_running("panic-job", "started");
+        super::spawn_backtest_worker(Arc::clone(&state), "panic-job".into(), || {
+            panic!("simulated backtest worker panic")
+        });
+        let mut status = None;
+        for _ in 0..300 {
+            status = state.backtest_jobs.status("panic-job");
+            if status.as_ref().is_some_and(|status| status.state == "failed") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let status = status.expect("job remains in the store");
+        assert_eq!(status.state, "failed", "panic must not leave the job running");
+        assert!(status.error.is_some(), "{status:?}");
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
 }

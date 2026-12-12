@@ -1,6 +1,8 @@
 """Historical KRW tick rules. Keep in sync with Rust backtester/krx_tick.rs."""
 import inspect
 import json
+import re
+from datetime import date
 
 
 def krx_tick_size(price, trading_date, market, product):
@@ -38,7 +40,30 @@ def krx_tick_size(price, trading_date, market, product):
 TICK_SOURCE = inspect.getsource(krx_tick_size)
 
 
+def normalize_iso_date(raw):
+    """`YYYYMMDD`·`YYYY-MM-DD` 를 달력으로 엄격 해석해 `YYYY-MM-DD` 로 돌려준다(Rust `normalize_iso_date` 와 같다)."""
+    text = str(raw).strip()
+    try:
+        if re.fullmatch(r"[0-9]{8}", text):
+            return date(int(text[:4]), int(text[4:6]), int(text[6:])).isoformat()
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+            return date.fromisoformat(text).isoformat()
+    except ValueError:
+        pass
+    raise ValueError(f"COST_INPUT_INVALID: 날짜 {raw} (YYYY-MM-DD)")
+
+
+def normalize_iso_range(start, end):
+    """시작·종료일을 정규화하고 `start <= end` 를 확인한다."""
+    start, end = normalize_iso_date(start), normalize_iso_date(end)
+    if start > end:
+        raise ValueError(f"COST_INPUT_INVALID: 시작일 {start}이 종료일 {end}보다 늦습니다")
+    return start, end
+
+
 def load_krx_instruments(data_root, symbols, start=None, end=None):
+    if start is not None:
+        start, _ = normalize_iso_range(start, end if end is not None else start)
     try:
         rows = json.loads((data_root / "shared/catalog/kr/symbols.json").read_text())
     except (OSError, ValueError) as exc:

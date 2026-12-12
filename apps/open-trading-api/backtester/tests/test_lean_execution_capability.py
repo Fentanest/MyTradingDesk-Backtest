@@ -61,6 +61,15 @@ def test_context_guard_keeps_unverified_axes_closed():
             validate_lean_market_context(req.model_copy(update=update))
 
 
+def test_equal_rebalance_is_refused_not_silently_ignored():
+    req = build_us_daily_request()
+    assert req.portfolio_allocation == 'equal_static'
+    validate_lean_market_context(req)
+    for allocation in ('equal_rebalance', ' equal_rebalance ', 'unknown'):
+        with pytest.raises(LeanBacktestError, match='LEAN_MARKET_CONTEXT_UNSUPPORTED'):
+            validate_lean_market_context(req.model_copy(update={'portfolio_allocation': allocation, 'rebalance_every_bars': 5}))
+
+
 @pytest.mark.parametrize('session', [None, 'daytime'])
 def test_lean_preflight_accepts_us_direct_minutes_with_existing_order_window(session):
     from lean_backend.strategy_check import check_strategy

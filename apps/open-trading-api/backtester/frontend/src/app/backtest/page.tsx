@@ -18,19 +18,23 @@
 
 import { consumeHandoff, sourceHash } from "@/lib/strategy-editor/handoff";
 import { parseYamlToBuilderState } from "@/lib/strategy-editor/document";
-import { StrategyCheckDetails } from "@/components/backtest/StrategyCheckDetails";
+import { StrategyCheckDetails, strategyCheckErrorSummary } from "@/components/backtest/StrategyCheckDetails";
 import { RuntimeParamInputs } from "@/components/strategy-editor/RuntimeParamInputs";
 import { getStrategyYaml } from "@/lib/api/strategies";
 import { checkBacktest } from "@/lib/api/backtest";
+import { DEFAULT_INITIAL_CAPITAL, canSubmitBacktest, isValidInitialCapital, safeReturnPct } from "@/lib/api/bt99-guards";
 import type { BacktestRequest } from "@/types/backtest";
 import type { StrategyCheckResult } from "@/types/file";
 import { benchmarkSeriesForResult, resultMarketDisplay } from "@/lib/api/backtest-benchmark";
 import { US_CHRONOLOGICAL_MINUTE_LABEL, BACKTEST_INTERVAL_OPTIONS as INTERVAL_OPTIONS, backtestIntervalSupport } from "@/lib/api/backtest-intervals";
 import { candlePeriodLabel } from "@/lib/api/ingestion-observability";
+import { buildGapPreviewParams, resolveBacktestSession, resolveBacktestVenue } from "@/lib/api/backtest-run-check";
+import Link from "next/link";
 import { providerGapMessages } from "@/types/backtest";
 import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { apiGet } from "@/lib/api/client";
+import { fetchConfirmedEndDateChunked, paginateTrades, resolveGridParamLabel, TRADES_PAGE_SIZE } from "@/lib/api/backtest-workbench-helpers";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   Loader2,
@@ -97,21 +101,6 @@ type ActiveBacktestJobSnapshot = {
   jobId: string;
   savedAt: number;
 };
-
-// 시장·거래소 입력 → 백테스트 요청 값. KR 은 거래소 선택값, US 는 고정 "us".
-function resolveBacktestVenue(market: "kr" | "us", venue: string): string {
-  return market === "kr" ? venue : "us";
-}
-
-// 시장·거래소·미장 세션 → 백테스트 세션 코드(KR: J/NX/UN, US: 미장 세션).
-function resolveBacktestSession<U extends UsOrderWindow | undefined>(
-  market: "kr" | "us",
-  venue: string,
-  usSession: U,
-): U | "J" | "NX" | "UN" {
-  if (market === "us") return usSession;
-  return venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J";
-}
 
 function readActiveBacktestJob(): ActiveBacktestJobSnapshot | null {
   if (typeof window === "undefined") return null;
@@ -354,7 +343,7 @@ function buildBacktestChartData(
       const point: ChartDataPoint = {
         date,
         value: lastEquity,
-        returnPct: ((lastEquity - initialCapital) / initialCapital) * 100,
+        returnPct: safeReturnPct(lastEquity, initialCapital),
         benchmarkPct,
         benchmark: benchmarkValue,
         drawdown: peak > 0 ? ((lastEquity - peak) / peak) * 100 : 0,
@@ -723,11 +712,16 @@ export default function BacktestPage() {
       return;
     }
     setEndDateHint("마지막 확정 봉 날짜를 확인하고 있습니다.");
-    void apiGet<{ data: { end_date: string | null } }>(`/api/backtest/confirmed-end-date?${new URLSearchParams({ symbols: selectedStocks.join(","), interval, market, venue: market === "us" ? "us" : venue })}`, { signal: controller.signal })
-      .then(response => {
+    void fetchConfirmedEndDateChunked(selectedStocks, chunk =>
+      apiGet<{ data: { end_date: string | null } }>(
+        `/api/backtest/confirmed-end-date?${new URLSearchParams({ symbols: chunk.join(","), interval, market, venue: market === "us" ? "us" : venue })}`,
+        { signal: controller.signal },
+      ),
+    )
+      .then(confirmedEndDate => {
         if (controller.signal.aborted || endDateEdited.current) return;
-        setEndDate(response.data.end_date ?? "");
-        setEndDateHint(response.data.end_date ? "선택 종목 모두에 확정 근거가 있는 마지막 봉 날짜입니다. 기간을 늘리면 확정 대기로 실패할 수 있습니다." : "확정 봉을 확인할 수 없습니다. 수집 현황을 확인하고 종료일을 직접 선택하세요.");
+        setEndDate(confirmedEndDate ?? "");
+        setEndDateHint(confirmedEndDate ? "선택 종목 모두에 확정 근거가 있는 마지막 봉 날짜입니다. 기간을 늘리면 확정 대기로 실패할 수 있습니다." : "확정 봉을 확인할 수 없습니다. 수집 현황을 확인하고 종료일을 직접 선택하세요.");
       }).catch(() => {
         if (!controller.signal.aborted) setEndDateHint("확정 날짜 조회 실패. 수집 현황을 확인하고 종료일을 직접 선택하세요.");
       });
@@ -749,9 +743,7 @@ export default function BacktestPage() {
       try {
         const totals = await Promise.all(periods.map(async (physical) => {
           const rows = await Promise.all(selectedStocks.map(symbol => {
-            const query = new URLSearchParams({ market, venue: resolveBacktestVenue(market, venue), symbol,
-              session: resolveBacktestSession(market, venue, "regular"),
-              period: physical, date_from: startDate, date_to: endDate });
+            const query = buildGapPreviewParams({ market, venue, usSession, symbol, period: physical, dateFrom: startDate, dateTo: endDate });
             return apiGet<{ schema_version: number; unhandled_gap_count: number; approved_excluded_gap_count: number }>(
               `/api/candles/provider-bad-rows/summary?${query}`, { signal: controller.signal });
           }));
@@ -764,7 +756,7 @@ export default function BacktestPage() {
       }
     }, 250);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [selectedStocks, startDate, endDate, interval, market, venue]);
+  }, [selectedStocks, startDate, endDate, interval, market, venue, usSession]);
 
   const [isRunning, setIsRunning] = useState(false);
   const [jobProgress, setJobProgress] = useState(0);
@@ -780,6 +772,7 @@ export default function BacktestPage() {
   }, [settingsKey, result]);
   const [error, setError] = useState<string | null>(null);
   const [tradesOpen, setTradesOpen] = useState(false);
+  const [tradesPage, setTradesPage] = useState(0);
   const [compareJobId, setCompareJobId] = useState("");
   const [comparison, setComparison] = useState<BacktestComparison | null>(null);
   const [comparisonError, setComparisonError] = useState<string | null>(null);
@@ -847,10 +840,20 @@ export default function BacktestPage() {
     writeActiveBacktestJob(saved.run_id);
   }, []);
 
+  const jobAbortRef = useRef<AbortController | null>(null);
+  const jobSeqRef = useRef(0);
+  useEffect(() => () => { jobAbortRef.current?.abort(); }, []);
+
   const resolveBacktestJob = useCallback(
     async (jobId: string, options?: { restoring?: boolean }) => {
       const restoring = options?.restoring ?? false;
       let shouldClearStoredJob = false;
+      jobAbortRef.current?.abort();
+      const controller = new AbortController();
+      jobAbortRef.current = controller;
+      const signal = controller.signal;
+      const seq = ++jobSeqRef.current;
+      const stale = () => signal.aborted || seq !== jobSeqRef.current;
 
       setIsRunning(true);
       setJobProgress(5);
@@ -861,7 +864,8 @@ export default function BacktestPage() {
       );
 
       try {
-        const statusResponse = await getBacktestJobStatus(jobId);
+        const statusResponse = await getBacktestJobStatus(jobId, { signal });
+        if (stale()) return;
         if (!statusResponse.success || !statusResponse.data) {
           throw new Error(
             userMessage(statusResponse, "백테스트 상태를 확인할 수 없습니다."),
@@ -873,7 +877,8 @@ export default function BacktestPage() {
         setJobStatusMessage(getJobStatusMessage(initialStatus));
 
         if (initialStatus.state === "completed") {
-          const finalResponse = await getBacktestJobResult(jobId);
+          const finalResponse = await getBacktestJobResult(jobId, { signal });
+          if (stale()) return;
           if (finalResponse.success && finalResponse.data) {
             // Keep the completed job id: returning to this page reopens its result.
             restoreResult(finalResponse.data);
@@ -892,11 +897,14 @@ export default function BacktestPage() {
         }
 
         const finalResponse = await waitForBacktestJobResult(jobId, {
+          signal,
           onStatus: (status) => {
+            if (stale()) return;
             setJobProgress(Math.min(Math.max(status.progress || 5, 5), 100));
             setJobStatusMessage(getJobStatusMessage(status));
           },
         });
+        if (stale()) return;
         if (finalResponse.success && finalResponse.data) {
           restoreResult(finalResponse.data);
           setError(null);
@@ -907,9 +915,11 @@ export default function BacktestPage() {
           userMessage(finalResponse, "백테스트 결과 데이터가 비어 있습니다"),
         );
       } catch (e) {
+        if (stale() || (e instanceof DOMException && e.name === "AbortError")) return;
         if (e instanceof ApiError && [404, 410].includes(e.statusCode)) shouldClearStoredJob = true;
         setError(userMessage(e, "백테스트를 완료하지 못했습니다."));
       } finally {
+        if (stale()) return;
         if (shouldClearStoredJob) {
           clearActiveBacktestJob();
         }
@@ -942,8 +952,9 @@ export default function BacktestPage() {
 
   // 백테스트 실행
   const handleRun = useCallback(async () => {
-    const invalid = !selectedId && !importedYaml ? "전략을 선택하세요." : !selectedStocks.length ? "종목을 선택하세요." : !broker ? "증권사를 선택하세요." : !startDate || !endDate ? "시작일과 종료일을 선택하세요." : startDate > endDate ? "시작일은 종료일보다 늦을 수 없습니다." : null;
+    const invalid = !selectedId && !importedYaml ? "전략을 선택하세요." : !selectedStocks.length ? "종목을 선택하세요." : !broker ? "증권사를 선택하세요." : !isValidInitialCapital(initialCapital) ? "초기 자본은 0보다 큰 숫자여야 합니다." : !startDate || !endDate ? "시작일과 종료일을 선택하세요." : startDate > endDate ? "시작일은 종료일보다 늦을 수 없습니다." : null;
     if (invalid) { setError(invalid); return; }
+    jobAbortRef.current?.abort(); jobSeqRef.current += 1;
 
     setIsRunning(true);
     setJobProgress(5);
@@ -988,11 +999,13 @@ export default function BacktestPage() {
       }
       setSupport(checked);
       if (checked.document?.valid !== true) {
-        throw new Error(checked.document?.first_error?.message ?? checked.execution?.first_error?.message ??
+        const firstError = checked.document?.first_error ?? checked.execution?.first_error;
+        throw new Error(firstError?.code && !/[가-힣]/.test(firstError.message ?? "") ? strategyCheckErrorSummary(firstError, firstError === checked.document?.first_error) : firstError?.message ??
           "전략 사전 확인 결과를 받지 못했습니다. 연결 상태를 확인해 주세요.");
       }
       if (checked.execution?.status !== "supported") {
-        throw new Error(checked.execution?.first_error?.message ??
+        const executionError = checked.execution?.first_error;
+        throw new Error(executionError?.code && !/[가-힣]/.test(executionError.message ?? "") ? strategyCheckErrorSummary(executionError, false) : executionError?.message ??
           "실행 가능 여부를 확인하지 못했습니다. 설정과 연결을 확인해 주세요.");
       }
 
@@ -1151,6 +1164,9 @@ export default function BacktestPage() {
   }, [result]);
 
   const symbolName = useSymbolNames(Object.keys(result?.symbol_curves ?? {}).concat(result?.trades?.map(t => t.symbol) ?? []).map(code => ({ market: result?.assumptions?.market ?? "kr", code })));
+  const tradesRunId = result?.run_id;
+  useEffect(() => { setTradesPage(0); }, [tradesRunId]);
+  const tradesView = paginateTrades(result?.trades ?? [], tradesPage, TRADES_PAGE_SIZE);
   const symbolSeries: SymbolCurveSeries[] = useMemo(() => {
     if (!result?.symbol_curves) return [];
     return Object.keys(result.symbol_curves).map((symbol, index) => ({
@@ -1178,7 +1194,7 @@ export default function BacktestPage() {
     }));
   }, [chartData, result]);
 
-  const canRun = activeYaml && (selectedId || importedYaml) && selectedStocks.length > 0 && Boolean(startDate && endDate && startDate <= endDate);
+  const canRun = canSubmitBacktest({ activeYaml, selectedId, importedYaml, selectedStocks, startDate, endDate, broker, initialCapital });
   const usesRequestWindow = Boolean(result && resultEngine(result) === "rust");
   const handleCompare = useCallback(async () => {
     if (!result || !compareJobId.trim()) return;
@@ -1308,7 +1324,7 @@ export default function BacktestPage() {
   }, []);
 
   return (
-    <div className="ds-backtest-workbench">
+    <div className="ds-backtest-workbench" data-market={market === "us" ? "us" : "kr"}>
       {/* 로딩 오버레이 */}
       {isRunning && (
         <div
@@ -1448,7 +1464,7 @@ export default function BacktestPage() {
             )}
           </div>
 
-          <div className="ds-card ds-caption" role="status">{gapPreview} <a className="ds-link" href="/backtest/provider-bad-rows">잘못된 봉 처리</a></div>
+          <div className="ds-card ds-caption" role="status">{gapPreview} <Link className="ds-link" href="/provider-bad-rows">잘못된 봉 처리</Link></div>
 
           {/* 파라미터 설정 (전략 선택 시만 표시) */}
           {executionParams.length > 0 ? <RuntimeParamInputs params={executionParams} values={paramOverrides} onChange={handleParamChange} /> : !activeYaml && selectedStrategy?.params &&
@@ -1554,6 +1570,8 @@ export default function BacktestPage() {
                     const next = event.target.value as "kr" | "us";
                     setSelectedStocks([]);
                     setMarket(next);
+                    setInitialCapital(DEFAULT_INITIAL_CAPITAL[next]);
+                    endDateEdited.current = false;
                   }}
                   className="ds-select"
                 >
@@ -1786,6 +1804,7 @@ export default function BacktestPage() {
         <div
           ref={resultSectionRef}
           id="backtest-results"
+          data-market={result ? (result.assumptions?.market === "us" ? "us" : "kr") : undefined}
           tabIndex={-1}
           aria-label="백테스트 성과 분석"
           className={cn(
@@ -1928,9 +1947,9 @@ export default function BacktestPage() {
                 {result.provider_gaps?.schema_version === 1 && result.provider_gaps.determinate ? <>
                   {providerGapMessages(result.provider_gaps).map(message => <p key={message}>{message}</p>)}
                   <p>실행 시점 기준</p>
-                  {result.provider_gaps.items.map(g => <a className="ds-link" key={[g.market,g.venue,g.session,g.symbol,g.period,g.bucket].join(":")}
-                    href={`/backtest/provider-bad-rows?${new URLSearchParams({ market: g.market, venue: g.venue, session: g.session, symbol: g.symbol, period: g.period, ...(g.warmup ? {} : { date_from: result.start_date, date_to: result.end_date }) })}`}>
-                    {g.symbol} {g.period} {g.bucket} {g.warmup ? "워밍업" : ""} · 오류 관리 </a>)}
+                  {result.provider_gaps.items.map(g => <Link className="ds-link" key={[g.market,g.venue,g.session,g.symbol,g.period,g.bucket].join(":")}
+                    href={`/provider-bad-rows?${new URLSearchParams({ market: g.market, venue: g.venue, session: g.session, symbol: g.symbol, period: g.period, ...(g.warmup ? {} : { date_from: result.start_date, date_to: result.end_date }) })}`}>
+                    {g.symbol} {g.period} {g.bucket} {g.warmup ? "워밍업" : ""} · 오류 관리 </Link>)}
                 </> : <p>{providerGapMessages()[0]}</p>}
               </div>
 
@@ -2001,7 +2020,7 @@ export default function BacktestPage() {
                     {result.grid_search.candidate_count}개 후보 · 훈련 구간만으로 후보 #{result.grid_search.selected_candidate} 선택 · 병렬 {result.grid_search.max_parallelism}
                   </p>
                   <p className="ds-caption">
-                    선택 설정 {Object.entries(result.grid_search.selected_params).map(([name, value]) => `${allStrategies.find(strategy => strategy.name === strategyText(result.strategy_name))?.params?.[name]?.label ?? name}: ${value}`).join(" · ")} · 검증 구간은 설정 선택에 사용하지 않았습니다.
+                    선택 설정 {Object.entries(result.grid_search.selected_params).map(([name, value]) => `${resolveGridParamLabel(allStrategies, result.strategy_id ?? selectedId, strategyText(result.strategy_name), name)}: ${value}`).join(" · ")} · 검증 구간은 설정 선택에 사용하지 않았습니다.
                   </p>
                 </div>
               ) : null}
@@ -2249,8 +2268,8 @@ export default function BacktestPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {result.trades.map((trade, i) => (
-                          <tr key={i}>
+                        {tradesView.items.map((trade, i) => (
+                          <tr key={tradesView.startIndex + i}>
                             <td className="ds-data-md">
                               {formatTradeTimestamp(trade.time, result.interval)}
                             </td>
@@ -2274,6 +2293,13 @@ export default function BacktestPage() {
                         ))}
                       </tbody>
                     </table>
+                    {tradesView.totalPages > 1 && (
+                      <div className="ds-card-head" data-testid="backtest-trades-pager">
+                        <button type="button" className="ds-btn ds-btn--sm" disabled={tradesView.page === 0} onClick={() => setTradesPage(tradesView.page - 1)}>이전</button>
+                        <span className="ds-caption">페이지 {tradesView.page + 1} / {tradesView.totalPages} ({tradesView.startIndex + 1}~{tradesView.endIndex} / {tradesView.total}건)</span>
+                        <button type="button" className="ds-btn ds-btn--sm" disabled={tradesView.page >= tradesView.totalPages - 1} onClick={() => setTradesPage(tradesView.page + 1)}>다음</button>
+                      </div>
+                    )}
                   </div>
                 )}
               </>

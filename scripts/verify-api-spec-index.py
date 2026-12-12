@@ -4,7 +4,7 @@
 Track 3 keeps ``docs/broker-apis`` as a curated evidence set. The expected
 files and classifications are hard-coded: deriving the allowlist from a glob
 was rejected because a stray file would then approve itself. Context-service
-routes are deliberately excluded and checked by ``verify-context-api-index.py``.
+routes are WTS-only and deliberately excluded from this repository.
 """
 
 from __future__ import annotations

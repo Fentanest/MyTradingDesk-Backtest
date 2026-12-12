@@ -489,16 +489,70 @@ def require_tools() -> None:
     for tool in ("git", "node", "gofmt", "rustfmt"):
         require(shutil.which(tool) is not None, f"필수 생성 도구를 찾을 수 없습니다: {tool}")
 
+def snapshot_worktree(
+    paths: tuple[str, ...] | list[str], root: Path = REPO_ROOT
+) -> dict[str, bytes | None]:
+    """Capture generated paths before regeneration overwrites the worktree."""
+    return {
+        relative: (root / relative).read_bytes() if (root / relative).is_file() else None
+        for relative in paths
+    }
+
+def restore_worktree(
+    snapshot: dict[str, bytes | None], root: Path = REPO_ROOT
+) -> None:
+    """Restore the snapshot; delete files that did not exist before regeneration."""
+    for relative, content in snapshot.items():
+        target = root / relative
+        if content is None:
+            if target.exists():
+                target.unlink()
+        elif not target.is_file() or target.read_bytes() != content:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+
+def regeneration_drift(
+    snapshot: dict[str, bytes | None], root: Path = REPO_ROOT
+) -> list[str]:
+    """Report paths whose worktree bytes regeneration changed."""
+    drift = []
+    for relative, content in snapshot.items():
+        target = root / relative
+        after = target.read_bytes() if target.is_file() else None
+        if after != content:
+            drift.append(relative)
+    return drift
+
 def regenerate() -> None:
     run("N16 schema and content binding bundle", sys.executable, "tools/codegen/gen_intraday_evidence_bundle.py")
     run("Frontend shared mirrors", "node", "scripts/sync-frontend-shared.mjs")
 
 def main() -> int:
+    # regenerate() overwrites these files. Snapshot first and always restore in
+    # finally so a drift run never consumes an uncommitted worktree edit.
+    before = snapshot_worktree(EXPECTED_GENERATED_PATHS)
+    drift: list[str] = []
     try:
         require_tools()
         validate_contracts()
+        run(
+            "Strategy schema mirror drift",
+            sys.executable,
+            "scripts/sync-strategy-schema.py",
+            "--check",
+            cwd=REPO_ROOT,
+        )
         regenerate()
         validate_output_manifest()
+        drift = regeneration_drift(before)
+        if drift:
+            print(
+                "생성물 재생성 결과가 작업트리와 다릅니다(드리프트). "
+                "작업트리 수정본은 덮어쓰지 않고 복원합니다:",
+                file=sys.stderr,
+            )
+            for path in drift:
+                print(f"  {path}", file=sys.stderr)
         run(
             "Tracked generated allowlist",
             "git",
@@ -518,12 +572,16 @@ def main() -> int:
             *EXPECTED_GENERATED_PATHS,
             cwd=REPO_ROOT,
         )
+        if drift:
+            return 1
     except (ContractError, OSError) as exc:
         print(f"생성물 계약 검사 실패: {exc}", file=sys.stderr)
         return 1
     except subprocess.CalledProcessError as exc:
         print(f"생성물 계약 명령 실패(exit {exc.returncode}): {' '.join(exc.cmd)}", file=sys.stderr)
         return exc.returncode or 1
+    finally:
+        restore_worktree(before)
 
     print("\n✅ Track 9 generated drift: explicit allowlist diff 0")
     return 0

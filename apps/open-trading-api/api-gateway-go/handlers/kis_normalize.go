@@ -29,13 +29,11 @@ func describeKISError(err error, raw []byte) string {
 		return base
 	}
 
-	message := asString(doc["msg1"])
-	if message == "" {
-		message = asString(doc["message"])
-	}
-	if message == "" {
+	// 자유 형식 msg1/message는 응답에 싣지 않는다. 정형 코드(msg_cd/rt_cd)만 남긴다.
+	if asString(doc["msg1"]) == "" && asString(doc["message"]) == "" {
 		return base
 	}
+	message := "KIS request failed"
 
 	details := make([]string, 0, 3)
 	if strings.HasPrefix(base, "kis status ") {
