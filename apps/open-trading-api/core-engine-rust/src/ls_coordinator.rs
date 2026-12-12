@@ -44,6 +44,9 @@ pub struct Client {
     // Tokio's monotonic clock: identical to std time in production, while
     // paused-clock tests can place the 1s TTL boundary deterministically.
     collection_health: Arc<tokio::sync::Mutex<Option<(tokio::time::Instant, Value)>>>,
+    /// Data root whose shutdown gate ends transport retries. `None` (tests,
+    /// tools) never waits on or consults a gate.
+    shutdown_root: Option<String>,
 }
 
 /// One coordinator request's LS continuation headers. Keeping the broker key
@@ -184,6 +187,30 @@ impl Client {
             secret: Arc::new(vec![b'x'; 32]),
             sequence: Arc::new(AtomicU64::new(0)),
             collection_health: Default::default(),
+            shutdown_root: None,
+        }
+    }
+
+    pub(crate) fn with_shutdown_root(mut self, root: String) -> Self {
+        self.shutdown_root = Some(root);
+        self
+    }
+
+    /// Back off before the next transport attempt. Returns false when shutdown
+    /// began, so the caller returns the transport/5xx error it already has; the
+    /// request was sent, so no shutdown-typed error may replace that outcome.
+    async fn retry_backoff(&self, attempt: u8) -> bool {
+        let delay = coordinator_retry_delay(u32::from(attempt));
+        let Some(root) = &self.shutdown_root else {
+            tokio::time::sleep(delay).await;
+            return true;
+        };
+        if crate::candle_store::collection_gate::is_shutting_down(root) {
+            return false;
+        }
+        tokio::select! {
+            _ = crate::candle_store::collection_gate::wait_for_shutdown(root) => false,
+            _ = tokio::time::sleep(delay) => true,
         }
     }
 
@@ -242,6 +269,7 @@ impl Client {
             secret: Arc::new(secret),
             sequence: Arc::new(AtomicU64::new(0)),
             collection_health: Default::default(),
+            shutdown_root: None,
         })
     }
 
@@ -365,7 +393,9 @@ impl Client {
                 Ok(response) => response,
                 Err(error) if attempt < transport_attempts => {
                     metrics::unobserved();
-                    tokio::time::sleep(coordinator_retry_delay(u32::from(attempt))).await;
+                    if !self.retry_backoff(attempt).await {
+                        return Err(error).context("LS coordinator execute");
+                    }
                     tracing::warn!("LS coordinator execute retry {attempt}: {error}");
                     continue;
                 }
@@ -382,8 +412,10 @@ impl Client {
                 .text()
                 .await
                 .context("LS coordinator execute response body")?;
-            if status.is_server_error() && attempt < transport_attempts {
-                tokio::time::sleep(coordinator_retry_delay(u32::from(attempt))).await;
+            if status.is_server_error()
+                && attempt < transport_attempts
+                && self.retry_backoff(attempt).await
+            {
                 continue;
             }
             if !status.is_success() {
@@ -502,6 +534,46 @@ mod tests {
             assert!(calls.iter().all(|q|q==&calls[0]), "transport retries retain authenticated request identity");
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn execute_stops_retry_loop_immediately_on_shutdown() {
+        use super::*;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(move || {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error":"synthetic_503"})))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = crate::test_temp::TestTempDir::new("ls-shutdown-retry");
+        let root = root.to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.to_str().unwrap().to_string();
+        let client = Client::test_fixture(format!("http://{address}")).with_shutdown_root(root.clone());
+        crate::candle_store::collection_gate::begin_shutdown(&root);
+        let body = json!({"g3204InBlock":{"shcode":"AAPL"}});
+        let started = std::time::Instant::now();
+        let error = client
+            .execute(ExecuteInput {
+                tr: "g3204", lane: "background-repair/backfill", cursor: "", work_unit: "shutdown",
+                body: &body, continuation: Continuation::new("", false),
+                execution_window: None, max_physical_attempts: Some(3),
+            })
+            .await
+            .unwrap_err();
+        server.abort();
+        // The request had been sent: the provider outcome is returned, never a
+        // shutdown-typed error (that would refund the call budget upstream).
+        assert!(!error.is::<crate::candle_store::collection_gate::ShuttingDown>());
+        assert!(format!("{error:#}").contains("503"), "{error:#}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
     }
 
     #[tokio::test]

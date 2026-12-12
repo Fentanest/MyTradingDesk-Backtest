@@ -2067,6 +2067,9 @@ impl ExpectedCoordinateCache {
             ("us_period_incremental", "_us_period_update.json"),
         ];
         for (target_owner, checkpoint_file) in DEFAULTS {
+            if crate::candle_store::collection_gate::is_shutting_down(&root) {
+                break;
+            }
             let checkpoint_path = Path::new(&root)
                 .join("candle-store")
                 .join(checkpoint_file);

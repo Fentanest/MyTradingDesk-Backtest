@@ -1731,6 +1731,9 @@ pub(crate) fn summary(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Valu
 pub(crate) fn warmup_summaries(root: &str, now: DateTime<Utc>) -> usize {
     let mut ok = 0;
     for market in [Some("kr"), Some("us"), None] {
+        if crate::candle_store::collection_gate::is_shutting_down(root) {
+            break;
+        }
         let filter = Filter { market: market.map(str::to_owned), ..Default::default() };
         match summary(root, &filter, now) {
             Ok(_) => ok += 1,
