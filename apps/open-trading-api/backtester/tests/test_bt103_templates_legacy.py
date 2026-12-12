@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import time
 import warnings
 from pathlib import Path
 
+import pandas as pd
 import pytest
-
 from kis_backtest.file.templates import TEMPLATES_DIR, get_template_path, list_templates
+from kis_backtest.lean.data_converter import DataConverter
 from kis_backtest.lean.result_formatter import ResultFormatter
 from kis_mcp.report_html import render_backtest_report
 
@@ -67,10 +69,6 @@ def test_report_currency_kr_uses_won():
 
 
 def test_us_export_keeps_four_decimals(tmp_path):
-    import pandas as pd
-
-    from kis_backtest.lean.data_converter import DataConverter
-
     df = pd.DataFrame({"date": pd.to_datetime(["2024-01-02"]), "open": [123.4567],
                        "high": [123.4567], "low": [123.4567], "close": [123.4567], "volume": [10]})
     path = DataConverter.export({"AAPL": df}, str(tmp_path), "us")["AAPL"]
@@ -78,13 +76,15 @@ def test_us_export_keeps_four_decimals(tmp_path):
 
 
 def test_equity_curve_dates_are_utc(monkeypatch):
-    import time
-
-    monkeypatch.setenv("TZ", "Pacific/Kiritimati")
-    time.tzset()
     ts = 1704153600  # 2024-01-02 00:00:00 UTC
     res = {"charts": {"Strategy Equity": {"series": {"Equity": {"values": [[ts, 1, 1, 1, 1]]}}}}}
-    assert ResultFormatter._convert_equity_curve(res, 1)["dates"] == ["2024-01-02"]
+    try:
+        monkeypatch.setenv("TZ", "Pacific/Kiritimati")
+        time.tzset()
+        assert ResultFormatter._convert_equity_curve(res, 1)["dates"] == ["2024-01-02"]
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def test_usd_keeps_cents():
