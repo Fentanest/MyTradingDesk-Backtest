@@ -4,6 +4,7 @@
 """
 
 from datetime import datetime
+from html import escape as html_escape
 from typing import TYPE_CHECKING, Any, Dict, List, Union
 
 if TYPE_CHECKING:
@@ -60,7 +61,7 @@ class TradesTable:
             rows.append(f"""
                 <tr>
                     <td>{order.created_at.strftime('%Y-%m-%d')}</td>
-                    <td>{order.symbol}</td>
+                    <td>{html_escape(str(order.symbol), quote=True)}</td>
                     <td class="{direction_class}">{direction_text}</td>
                     <td class="number">{order.quantity:,}</td>
                     <td class="number">{order.average_price:,.0f}원</td>
@@ -110,8 +111,8 @@ class TradesTable:
 
             rows.append(f"""
                 <tr>
-                    <td>{trade_date}</td>
-                    <td>{symbol}</td>
+                    <td>{html_escape(str(trade_date), quote=True)}</td>
+                    <td>{html_escape(symbol, quote=True)}</td>
                     <td class="{direction_class}">{direction_text}</td>
                     <td class="number">{qty:,}</td>
                     <td class="number">{price:,.0f}원</td>

@@ -70,7 +70,7 @@ func registerWorkspaceStockRoutes(
 		file := workspaceStockFile{
 			User:      user(c),
 			Mode:      mode(c),
-			UpdatedAt: time.Now().Format(time.RFC3339),
+			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
 			Entries:   normalizeWorkspaceStocks(body.Entries),
 		}
 		if err := saveWorkspaceStockFile(pathFor(d, file.User, file.Mode), file); err != nil {

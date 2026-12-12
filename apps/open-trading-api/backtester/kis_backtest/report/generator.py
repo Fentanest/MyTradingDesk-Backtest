@@ -6,6 +6,7 @@ KISTheme 클래스명은 Python API 호환 표면이라 브랜딩 문자열과 �
 """
 
 import logging
+from html import escape as html_escape
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Union
@@ -120,13 +121,15 @@ class KISReportGenerator:
     ) -> str:
         """전체 HTML 빌드"""
         css = self._get_css()
+        safe_title = html_escape(str(title), quote=True)
+        safe_subtitle = html_escape(str(subtitle), quote=True)
 
         return f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{title}</title>
+    <title>{safe_title}</title>
     <link rel="preconnect" href="https://cdn.jsdelivr.net">
     <link href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/static/pretendard.css" rel="stylesheet">
     <script src="https://cdn.plot.ly/plotly-3.3.1.min.js"></script>
@@ -137,8 +140,8 @@ class KISReportGenerator:
 <body>
     <div class="container">
         <header class="report-header">
-            <h1>{title}</h1>
-            <p class="subtitle">{subtitle}</p>
+            <h1>{safe_title}</h1>
+            <p class="subtitle">{safe_subtitle}</p>
         </header>
 
         <main class="report-content">

@@ -161,12 +161,25 @@ fn template_location(var: &str, default: &str) -> PathBuf {
         .map_or_else(|| PathBuf::from(default), PathBuf::from)
 }
 
+/// `strategy_id`는 파일명 일부로 쓰이므로 `[A-Za-z0-9_-]+`(선택적 `custom:` 접두사)만 허용한다.
+pub(crate) fn is_valid_strategy_id(id: &str) -> bool {
+    let id = id.trim();
+    let body = id.strip_prefix("custom:").unwrap_or(id);
+    !body.is_empty()
+        && body
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
 fn strategy_candidates_with_defaults(
     data_root: &str,
     id: &str,
     image_dir: &Path,
     legacy_manifest: &Path,
 ) -> Vec<PathBuf> {
+    if !is_valid_strategy_id(id) {
+        return Vec::new();
+    }
     let mut ids = vec![id.trim().to_string()];
     if let Some(custom_name) = id.trim().strip_prefix("custom:") {
         ids.push(format!("custom_{}", sanitize_strategy_name(custom_name)));
@@ -465,6 +478,30 @@ fn operand_required_days(operand: &dsl::Operand, path: &str) -> Result<usize, St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strategy_id_rejects_path_traversal_and_accepts_legit_ids() {
+        for bad in [
+            "../secret", "/etc/passwd", "a/b", "a\\b", "custom:../escape", ".", "..", "", "  ",
+            "custom:", "a b", "a\0b", "a:b",
+        ] {
+            assert!(!is_valid_strategy_id(bad), "{bad:?}");
+            assert!(
+                strategy_candidates_with_defaults(
+                    "/tmp/data",
+                    bad,
+                    Path::new("/tmp/img"),
+                    Path::new("/tmp/legacy")
+                )
+                .is_empty(),
+                "{bad:?}"
+            );
+        }
+        for good in ["sma_crossover", "custom:my_strat", "custom_x-1"] {
+            assert!(is_valid_strategy_id(good), "{good:?}");
+        }
+        assert!(!strategy_candidates("/tmp/data", "sma_cross").is_empty());
+    }
+
     use super::*;
 
     #[test]
