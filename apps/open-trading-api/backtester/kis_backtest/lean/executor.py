@@ -340,6 +340,7 @@ class LeanExecutor:
             "docker", "run", "--rm",
             "--name", container_name,
             "--label", LEAN_CONTAINER_LABEL,
+            "--network", "none",
             "--memory", lean_container_memory(),
             "--cpus", lean_container_cpus(),
             "--pids-limit", str(lean_container_pids_limit()),

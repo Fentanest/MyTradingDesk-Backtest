@@ -515,7 +515,7 @@ INDICATOR_REGISTRY: Dict[str, IndicatorInfo] = {
         lean_class="RelativeVigorIndex",
         params=["period"],
         value_template="{name}.Current.Value",
-        init_template='{name} = RelativeVigorIndex("{name}", {period}, MovingAverageType.Simple)',
+        init_template='{name} = RelativeVigorIndex({name!r}, {period}, MovingAverageType.Simple)',
         description="상대 활력 지수",
         requires_tradebar=True,
     ),
