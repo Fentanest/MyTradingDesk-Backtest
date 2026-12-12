@@ -1913,6 +1913,13 @@ fn validate_watch_bot_nodes(
                         node.data.get("compare_scalar").and_then(Value::as_f64),
                         node.data.get("compare_operation").and_then(Value::as_str), &node.id)?;
                 }
+                if mode == "expression" {
+                    if let Some(raw) = read_json_string(node.data.get("expression")) {
+                        super::expression::validate_expression(&raw).map_err(|error| {
+                            format!("node `{}` data.expression is not a valid expression: {error}", node.id)
+                        })?;
+                    }
+                }
                 if !matches!(mode.as_str(), "condition" | "expression" | "logic_group") {
                     return Err(format!(
                         "watch-bot graph runtime does not support condition mode `{mode}` on node {}",
@@ -1947,6 +1954,11 @@ fn validate_watch_bot_nodes(
             }
             "state" => {
                 let state_action = read_json_string(node.data.get("state_action"));
+                if let Some(raw) = read_json_string(node.data.get("write_expression")) {
+                    super::expression::validate_expression(&raw).map_err(|error| {
+                        format!("node `{}` data.write_expression is not a valid expression: {error}", node.id)
+                    })?;
+                }
                 let has_legacy_state = node.data.get("state").is_some();
                 if state_action.as_deref() == Some("read")
                     || state_action.as_deref() == Some("write")
@@ -2387,6 +2399,30 @@ pub fn build_plan_from_strategy(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn f1_validate_watch_bot_nodes_rejects_invalid_expressions() {
+        for (kind, field, extra) in [
+            ("condition", "expression", ("mode", "expression")),
+            ("state", "write_expression", ("state_action", "write")),
+        ] {
+            let mut data = Map::new();
+            data.insert(extra.0.to_string(), Value::String(extra.1.to_string()));
+            data.insert(field.to_string(), Value::String("close > 1 2".to_string()));
+            let node = RuntimeGraphNode { id: "n1".into(), kind: kind.into(), title: "n".into(), data };
+            let trigger = RuntimeGraphNode {
+                id: "t".into(), kind: "trigger".into(), title: "t".into(),
+                data: Map::from_iter([("trigger".to_string(), Value::String("bar_close".into()))]),
+            };
+            let nodes = vec![trigger, node];
+            let entrypoints = single_entrypoint_for_nodes("bar_close", &nodes);
+            let error = validate_watch_bot_nodes(
+                &BTreeMap::new(), "bar_close", &entrypoints, &nodes, &[], &RuntimeRiskSettings::default(),
+            )
+            .expect_err(field);
+            assert!(error.contains("`n1`") && error.contains(field) && error.contains("position 10"), "{error}");
+        }
+    }
+
     #[test]
     fn retain_completed_bars_drops_forming_bucket() {
         let c = |ts| crate::candle::Candle::new(ts, 1.0, 1.0, 1.0, 1.0, 1.0);

@@ -346,6 +346,22 @@ mod tests {
     }
 
     #[test]
+    fn f1_condition_evaluation_error_is_propagated_not_swallowed() {
+        let mut plan = sample_plan();
+        plan.nodes.get_mut("gate").expect("gate").data.insert(
+            "expression".to_string(),
+            Value::String("no_such_function(close) > 0".to_string()),
+        );
+        let row = WatchBotStockRuntime::default();
+        let candles = vec![
+            Candle::new(1, 10.0, 10.0, 9.0, 10.0, 100.0),
+            Candle::new(2, 10.0, 12.0, 9.5, 11.0, 120.0),
+        ];
+        let error = evaluate_graph_plan(&plan, &row, &candles).expect_err("must not become Hold");
+        assert!(error.contains("gate") && error.contains("no_such_function"), "{error}");
+    }
+
+    #[test]
     fn graph_plan_generates_buy_and_state_update() {
         let plan = sample_plan();
         let row = WatchBotStockRuntime::default();

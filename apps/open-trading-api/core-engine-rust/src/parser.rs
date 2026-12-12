@@ -924,6 +924,22 @@ fn validate_graph_nodes(
             }
         }
 
+        let expression_field = match (node.kind.as_str(), yaml_string(node.data.get("mode")).as_deref()) {
+            ("condition", Some("expression")) => Some("expression"),
+            ("state", _) => Some("write_expression"),
+            _ => None,
+        };
+        if let Some(field) = expression_field {
+            if let Some(raw) = yaml_string(node.data.get(field)) {
+                if let Err(error) = crate::graph_runtime::expression::validate_expression(&raw) {
+                    errors.push(format!(
+                        "strategy.graph.nodes[{index}] (node `{}`).data.{field} is not a valid expression: {error}",
+                        node.id
+                    ));
+                }
+            }
+        }
+
         if node.kind == "state" {
             let variable_name = yaml_string(node.data.get("variable"));
             if let Some(variable_name) = variable_name {
@@ -1346,6 +1362,24 @@ strategy:
             let r = report(risk, &g);
             assert!(!r.valid && r.errors.iter().any(|e| e.contains("RISK_NODE_CONFIG_MISSING")), "{label} -> {:?}", r.errors);
         }
+    }
+
+    /// F1: invalid expression text is rejected at validation with node id, position and token.
+    #[test]
+    fn f1_invalid_expressions_are_rejected_with_node_position_and_token() {
+        let graph = |cond: &str, write: &str| {
+            format!(
+                "  graph:\n    nodes:\n      - id: t\n        kind: trigger\n        data: {{trigger: bar_close}}\n      - id: c1\n        kind: condition\n        data: {{mode: expression, expression: \"{cond}\"}}\n      - id: st1\n        kind: state\n        data: {{state_action: write, variable: v, write_expression: \"{write}\"}}\n    edges:\n      - {{id: e1, source: t, target: c1}}\n"
+            )
+        };
+        let strategy_extra = "  state:\n    variables:\n      - {id: v, name: v, value_type: number, initial_value: 0}\n";
+        let report = |g: &str| validate(&parse_yaml_str(&doc_with(strategy_extra, "", g)).expect("parse"));
+        let ok = report(&graph("close > 1 and close - 1 > 0", "close-1"));
+        assert!(ok.valid, "{:?}", ok.errors);
+        let bad_cond = report(&graph("close > 1 foo close < 30", "close"));
+        assert!(bad_cond.errors.iter().any(|e| e.contains("`c1`") && e.contains("position 10") && e.contains("`foo`")), "{:?}", bad_cond.errors);
+        let bad_write = report(&graph("close > 1", "close 2"));
+        assert!(bad_write.errors.iter().any(|e| e.contains("`st1`") && e.contains("write_expression") && e.contains("position")), "{:?}", bad_write.errors);
     }
 
     /// 운영 코드의 별칭 상수는 WTS·BT 공유 정본 contracts/strategy/defaults.json 과 100% 같아야 한다.
