@@ -1,0 +1,63 @@
+/**
+ * BT #70-B1: 수집 현황·이력 다시 적재 화면이 함께 쓰는 수집기 제어·표시 규칙.
+ * 시장 전용 복제 없이 국장·미장 공용으로 쓴다. 15초 신선도 계약(N7-§9-O)은
+ * ingestion-observability.ts·n7s9-lrh.ts 가 소유하며 여기서 완화하지 않는다.
+ */
+import { coordinateStateLabel, type ObservationView } from "./ingestion-observability";
+
+export const INGESTION_TIMEFRAMES = ["D", "W", "M", "Y", "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"] as const;
+/** 15초 신선도 창(`projection_age_ms + elapsed > 15_000`)보다 충분히 짧아야 한다. */
+export const SUMMARY_POLL_INTERVAL_MS = 5_000;
+export const EXPECTED_AUTO_REFRESH_INTERVAL_MS = 10_000;
+
+export type CollectorState = { paused: boolean; drained: boolean };
+export type CollectorSummary = { label: string; tone: "up" | "down" | "muted"; canResume: boolean; canDrain: boolean; pausedBanner: string | null };
+
+/** 토큰이 없으면 수집기 상태를 읽을 수 없다. 요약 기록의 일시 정지 표식만 보조로 알린다. */
+export function collectorStatusSummary(
+  collectors: CollectorState | null,
+  fresh: boolean,
+  summaryPausedFallback: boolean,
+  control: { hasToken: boolean; busy: boolean },
+): CollectorSummary {
+  const { hasToken, busy } = control;
+  const canDrain = hasToken && !busy;
+  if (!hasToken) {
+    return {
+      label: "수집기 상태 미확인", tone: "muted", canResume: false, canDrain,
+      pausedBanner: summaryPausedFallback ? "수집 일시 정지 중 · 운영자 토큰 입력 후 재개 가능" : null,
+    };
+  }
+  if (!fresh || !collectors) return { label: "수집기 상태 미확인", tone: "muted", canResume: false, canDrain, pausedBanner: null };
+  const canResume = !busy && (collectors.paused || collectors.drained);
+  if (collectors.drained) return { label: "수집기 정지 완료", tone: "down", canResume, canDrain, pausedBanner: null };
+  if (collectors.paused) return { label: "수집기 정지 대기", tone: "down", canResume, canDrain, pausedBanner: null };
+  return { label: "수집 허용 중", tone: "up", canResume, canDrain, pausedBanner: null };
+}
+
+/** 마지막 수집 기록이 수집 일시 정지로 끝났는지(운영자 토큰 없이 읽는 요약 기준). */
+export function summaryShowsPaused(status: ObservationView | null): boolean {
+  if (!status) return false;
+  return (["kr_incremental", "us_incremental", "us_period_incremental"] as const).some(owner => {
+    const block = status[owner];
+    return block?.status === "ok" && block.value.availability === "available" && block.value.stopped_reason === "collectors_paused";
+  });
+}
+
+export function formatTxIdDisplay(txId: unknown, txIdReason: unknown): string {
+  if (typeof txId === "string" && txId !== "") return `저장 처리 번호 ${txId}`;
+  if (txIdReason === "not_recorded_in_checkpoint") return "저장 처리 번호 미기록 (체크포인트 미기재)";
+  return txIdReason == null ? "저장 처리 번호 미기록" : `저장 처리 번호 미기록 (${coordinateStateLabel(txIdReason)})`;
+}
+
+export type EvidenceView = { coverage_complete: boolean; coverage_state: string; reason: string | null; validation: string };
+export type EvidencePresentation = { badge: string; tone: "up" | "muted"; note: string; scopeTooLarge: boolean };
+
+export function expectedEvidencePresentation(evidence: EvidenceView, untrusted: boolean): EvidencePresentation {
+  const scopeTooLarge = evidence.reason === "verification_scope_too_large";
+  if (untrusted) return { badge: "미확인", tone: "muted", note: "목록을 새로고침해 주세요", scopeTooLarge };
+  if (scopeTooLarge) return { badge: "범위 초과 · 미검증", tone: "muted", note: "넓은 조회 범위로 디스크 대조를 생략했습니다(실제 결손 아님). 종목을 좁혀 확인하세요.", scopeTooLarge };
+  const note = coordinateStateLabel(evidence.reason ?? evidence.validation);
+  if (evidence.coverage_complete) return { badge: "자료 있음", tone: "up", note, scopeTooLarge };
+  return { badge: evidence.coverage_state === "unavailable" ? "자료 확인 필요" : coordinateStateLabel(evidence.coverage_state), tone: "muted", note, scopeTooLarge };
+}

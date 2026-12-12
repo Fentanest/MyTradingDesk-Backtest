@@ -6,6 +6,7 @@ import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "@/lib/api/client";
+import { INGESTION_TIMEFRAMES } from "@/lib/api/ingestion-controls";
 import {
   candleMarketLabel, candlePeriodLabel, coordinateStateLabel, coordinateFailureText, getIngestionPage, issueKindLabel, issueKindNote, observationError, ownerDetailGate,
   type ObservationFreshness, type ObservationOwner, type ObservationPage, type ObservationView,
@@ -109,7 +110,7 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
         {OWNERS.map(([value, label]) => <button key={value} className={`ds-btn ds-btn--sm${owner === value ? " ds-btn--primary" : ""}`} aria-pressed={owner === value} onClick={() => select(value, "")}>{label}</button>)}
         <select className="ds-select" aria-label="보류 항목 봉 주기" value={timeframe} onChange={event => setTimeframe(event.target.value)}>
-          <option value="">모든 주기</option>{["D", "W", "M", "Y", "1m", "3m"].map(value => <option key={value} value={value}>{candlePeriodLabel(value)}</option>)}
+          <option value="">모든 주기</option>{INGESTION_TIMEFRAMES.map(value => <option key={value} value={value}>{candlePeriodLabel(value)}</option>)}
         </select>
         <input className="ds-input" aria-label="보류 항목 종목 코드" maxLength={128} value={symbol} onChange={event => setSymbol(event.target.value)} placeholder="종목 코드 정확히 입력" />
       </div>

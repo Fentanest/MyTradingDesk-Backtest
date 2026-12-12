@@ -5,6 +5,7 @@ import { useSymbolNames } from "@/lib/use-symbol-names";
 import { apiPost } from "@/lib/api/client";
 import { formatOperatorError } from "@/lib/api/system-status";
 import { candlePeriodLabel, candleMarketLabel } from "@/lib/api/ingestion-observability";
+import { CollectorControlBar } from "./CollectorControlBar";
 import { collectorAction, getCollectors, getMaintenanceRun, getMaintenanceRuns, maintenanceAction, phaseValue, reimportFamily, resetPath, validateCoordinates, type Collectors, type MaintenanceRun, type ReimportCoordinate, type ReimportFamily } from "@/lib/api/candle-reimport";
 
 const panel = { padding: 20, display: "grid", gap: 12, minWidth: 0, overflowWrap: "anywhere" } as const;
@@ -24,7 +25,7 @@ export function CandleReimportPanel() {
   const [approvedHash, setApprovedHash] = useState("");
   const [unknown, setUnknown] = useState(false); const [tick, setTick] = useState(0);
   const nameOf = useSymbolNames(plan.map(c => ({ market: c.venue === "us" ? "us" : "kr", code: c.code })));
-  const epoch = useRef(0); const gate = useRef(false);
+  const loadedScope = useRef(""); const epoch = useRef(0); const gate = useRef(false);
   const family: ReimportFamily = reimportFamily(period);
   const chosenFamily = active?.family ?? family;
   function restorePlan(selected: ReimportCoordinate[]) {
@@ -33,7 +34,10 @@ export function CandleReimportPanel() {
   }
   useEffect(() => {
     const revision = ++epoch.current; const controller = new AbortController(); let timer: ReturnType<typeof setTimeout>;
-    setObserved(0); setRun(null); setCollectors(null); setHistory([]);
+    // 새로고침(tick)만 바뀐 때는 화면 상태를 지우지 않는다. 토큰·주기군·작업이 바뀔 때만 초기화한다.
+    const scope = `${token ? "t" : ""}|${chosenFamily}|${active?.id ?? ""}`;
+    if (!token || scope !== loadedScope.current) { setObserved(0); setRun(null); setCollectors(null); setHistory([]); }
+    loadedScope.current = scope;
     if (!token) return () => controller.abort();
     const load = async () => {
       try {
@@ -59,12 +63,14 @@ export function CandleReimportPanel() {
       validateCoordinates(selected); setPlan(selected); setError("");
     } catch (cause) { setPlan([]); setError((cause as Error).message); }
   }
-  async function perform(action: "drain" | "stop" | "inspect" | "apply" | "receive" | "resume-inspect") {
+  async function perform(action: "drain" | "resume" | "stop" | "inspect" | "apply" | "receive" | "resume-inspect") {
     if (gate.current) return; gate.current = true;
     const revision = epoch.current; setBusy(true); setConfirm(null); setError(""); setNotice("");
     try {
       if (action === "drain") {
         await collectorAction("drain", token); setNotice("수집 일시 정지를 요청했습니다. 서버의 정지 완료 확인을 기다려 주세요.");
+      } else if (action === "resume") {
+        await collectorAction("resume", token); setNotice("수집 재개를 요청했습니다. 상태를 다시 확인합니다.");
       } else if (action === "receive") {
         if (!active || !run || chosenFamily !== "period-reset" || application !== "complete" || !ready || run.unsettled_count !== 0 || !run.coordinates || run.coordinates.length !== plan.length || !plan.every(c => run.coordinates!.includes(resetPath(c)))) throw new Error("수신 대상을 확인해 주세요.");
         validateCoordinates(plan);
@@ -92,7 +98,7 @@ export function CandleReimportPanel() {
       setTick(t => t + 1);
     } catch (cause) {
       if (revision === epoch.current) {
-        setUnknown(action !== "drain"); setObserved(0);
+        setUnknown(action !== "drain" && action !== "resume"); setObserved(0);
         setError(`${formatOperatorError(cause)} 결과는 미확인입니다. 작업 목록에서 같은 작업을 조회한 뒤 계속하세요.`);
         // Polling refreshes status and clears transport errors; keep recovery advice visible.
         if (action === "receive") setNotice("수집이 이미 허용되었을 수 있습니다. 상단에서 수집 일시 정지 → 정지 완료 확인 → 기존 작업에서 같은 작업 열기 순서로 확인하세요. 준비 확인 후 고정 범위 수신을 다시 시작하세요. 등록된 일부 대상은 그대로 남습니다.");
@@ -119,7 +125,7 @@ export function CandleReimportPanel() {
     <header style={rowStyle}><div style={{ flex: 1 }}><h1>이력 다시 적재</h1><p className="ds-muted">대상을 확인한 뒤 후보 검사·적용·수신을 순서대로 진행합니다.</p></div><Link href="/markets/candle-store" className="ds-btn">수집 현황</Link></header>
     <section className="ds-card" style={panel}>
       <label>운영자 토큰 <input type="password" className="ds-input" autoComplete="off" aria-label="재적재 운영자 토큰" value={token} disabled={busy} onChange={e => setToken(e.target.value)} /></label>
-      <div style={rowStyle}><b>{!fresh ? "수집기 상태 미확인" : collectors?.drained ? "수집기 정지 완료" : collectors?.paused ? "수집기 정지 대기" : "수집 허용 중"}</b><button className="ds-btn" disabled={!token || busy} onClick={() => void perform("drain")}>수집 일시 정지</button><button className="ds-btn" disabled={busy || !token} onClick={() => setTick(t => t + 1)}>상태 다시 확인</button></div>
+      <CollectorControlBar hasToken={token !== ""} collectors={collectors} fresh={fresh} busy={busy} summaryPausedFallback={false} onDrain={() => void perform("drain")} onResume={() => void perform("resume")} onRefresh={() => setTick(t => t + 1)} />
     </section>
     {error && <p role="alert" className="ds-card" style={{ padding: 16, color: "var(--ds-danger)" }}>{error}</p>}
     {notice && <p role="status">{notice}</p>}

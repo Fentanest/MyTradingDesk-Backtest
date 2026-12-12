@@ -1,0 +1,46 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { INGESTION_TIMEFRAMES, SUMMARY_POLL_INTERVAL_MS, collectorStatusSummary, expectedEvidencePresentation, formatTxIdDisplay, summaryShowsPaused } from "./ingestion-controls";
+
+const idle = { hasToken: true, busy: false };
+const evidence = (over: Record<string, unknown> = {}) => ({ coverage_complete: false, coverage_state: "incomplete", reason: null, validation: "not_performed", ...over });
+
+test("주기 필터는 5m~240m(10m 포함) 13종이다", () => {
+  assert.equal(INGESTION_TIMEFRAMES.length, 13);
+  for (const tf of ["5m", "10m", "60m", "240m"]) assert.ok((INGESTION_TIMEFRAMES as readonly string[]).includes(tf));
+});
+
+test("요약 폴링은 15초 신선도 창보다 짧다", () => assert.ok(SUMMARY_POLL_INTERVAL_MS < 15_000));
+
+test("저장 처리 번호는 실값을 보이고, 없으면 사유를 보인다", () => {
+  assert.equal(formatTxIdDisplay("tx-123", null), "저장 처리 번호 tx-123");
+  assert.equal(formatTxIdDisplay(null, "not_recorded_in_checkpoint"), "저장 처리 번호 미기록 (체크포인트 미기재)");
+  assert.equal(formatTxIdDisplay(null, null), "저장 처리 번호 미기록");
+});
+
+test("검증 범위 초과는 결손·미확인과 구분해 표시한다", () => {
+  const big = expectedEvidencePresentation(evidence({ reason: "verification_scope_too_large" }), false);
+  assert.equal(big.badge, "범위 초과 · 미검증");
+  assert.match(big.note, /실제 결손 아님/);
+  assert.equal(big.scopeTooLarge, true);
+  assert.equal(expectedEvidencePresentation(evidence({ coverage_state: "unavailable" }), false).badge, "자료 확인 필요");
+  assert.equal(expectedEvidencePresentation(evidence({ reason: "verification_scope_too_large" }), true).badge, "미확인");
+  assert.equal(expectedEvidencePresentation(evidence({ coverage_complete: true, coverage_state: "complete_ls", validation: "verified" }), false).badge, "자료 있음");
+});
+
+test("수집기 요약: 무토큰·정상·일시정지·재개 가능 조건", () => {
+  const none = collectorStatusSummary(null, false, true, { hasToken: false, busy: false });
+  assert.equal(none.pausedBanner, "수집 일시 정지 중 · 운영자 토큰 입력 후 재개 가능");
+  assert.equal(none.canResume, false);
+  assert.equal(collectorStatusSummary(null, false, false, { hasToken: false, busy: false }).pausedBanner, null);
+  const running = collectorStatusSummary({ paused: false, drained: false }, true, false, idle);
+  assert.equal(running.label, "수집 허용 중"); assert.equal(running.canResume, false); assert.equal(running.canDrain, true);
+  assert.equal(collectorStatusSummary({ paused: true, drained: false }, true, false, idle).canResume, true);
+  const drained = collectorStatusSummary({ paused: true, drained: true }, true, false, idle);
+  assert.equal(drained.label, "수집기 정지 완료"); assert.equal(drained.canResume, true);
+  assert.equal(collectorStatusSummary({ paused: true, drained: true }, false, false, idle).canResume, false);
+  assert.equal(collectorStatusSummary({ paused: true, drained: true }, true, false, { hasToken: true, busy: true }).canResume, false);
+  assert.equal(collectorStatusSummary({ paused: true, drained: true }, true, false, { hasToken: true, busy: true }).canDrain, false);
+});
+
+test("요약에 일시 정지 표식이 없으면 대체 안내를 쓰지 않는다", () => assert.equal(summaryShowsPaused(null), false));
