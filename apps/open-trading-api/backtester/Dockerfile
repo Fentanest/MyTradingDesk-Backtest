@@ -51,6 +51,11 @@ COPY backtester/.env.example ./.env.example
 RUN pip install --upgrade pip \
     && pip install -e .
 
+# BT #97-b: 비-루트 실행. docker.sock 접근은 compose group_add(DOCKER_GID)로 준다.
+RUN groupadd -g 1000 app && useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin app \
+    && mkdir -p /app/data && chown -R 1000:1000 /app
+USER 1000:1000
+
 ENV CORE_ENGINE_PREPARE_BIN=/usr/local/bin/core-engine-rust \
     PORT=8002 \
     DATA_ROOT=/app/data \
