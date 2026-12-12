@@ -686,7 +686,6 @@ pub(crate) async fn backtest_run(
     enqueue_backtest_job(state, request, buy, sell, graph_plan, input_settings)
 }
 
-/// 주기적 균등 리밸런싱은 원장 점검 완료 전까지 모든 실행 경로에서 막는다.
 const OOS_FRACTION_INVALID: &str = "검증 구간 비율은 0.05 이상 0.9 이하의 숫자로 입력해 주세요.";
 pub(crate) const SESSION_CONTEXT_REQUIRED: &str = "거래 시간대 조건을 사용하는 전략은 거래 시간대를 선택해 주세요.";
 

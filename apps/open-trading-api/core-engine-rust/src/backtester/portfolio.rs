@@ -393,6 +393,19 @@ impl<'a> SymbolSim<'a> {
         }
     }
 
+    /// 미장 분봉의 주문창(`premarket`/`regular`/`after`/`daytime`) 게이트. 지표 입력은 모든
+    /// 세션 봉을 쓰지만 진입 주문은 선택한 창의 봉(시작 시각 기준)에서만 낸다 — LEAN
+    /// 코드젠의 `order_window` 게이트와 같다. 국장·일봉 이상·창 미지정은 항상 열려 있다.
+    fn order_window_open(&self, ts: i64) -> bool {
+        if !self.req.is_us() || !self.candle_interval.is_intraday() {
+            return true;
+        }
+        match self.req.order_window() {
+            Some(window) => crate::us_session::at(ts).code == window,
+            None => true,
+        }
+    }
+
     pub(super) fn take_cash_delta_units(&mut self) -> i128 {
         std::mem::take(&mut self.cash_delta_units)
     }
@@ -850,6 +863,9 @@ impl<'a> SymbolSim<'a> {
         }) {
             signal.action = Action::Hold;
         }
+        if matches!(signal.action, Action::Buy) && !self.order_window_open(candle.ts) {
+            signal.action = Action::Hold;
+        }
         // ROAD-BT-5: an official terminal observation plus absence from the
         // current LS master is an explicit portfolio event.  Never carry the
         // stale last price beyond that day; liquidate an existing position and
@@ -1048,7 +1064,7 @@ impl<'a> SymbolSim<'a> {
         total_equity: f64,
     ) -> Result<(), String> {
         let Some(mut bar) = self.rebalance_bar(ts).cloned() else { return Ok(()) };
-        if self.position_qty <= 0 || self.protect_state.latched {
+        if self.position_qty <= 0 || self.protect_state.latched || !self.order_window_open(ts) {
             return Ok(());
         }
         if self.terminal_day.as_deref().is_some_and(|terminal| bar.candle_day.as_str() >= terminal) {
@@ -1783,5 +1799,66 @@ mod s2_ledger_tests {
         let terminal = sell_trade(&gap_bars(100.0, 1000.0), &plan, &req);
         assert_eq!(terminal.reason, "TERMINAL_LIQUIDATION");
         assert_eq!(terminal.price, 100.0);
+    }
+
+    fn et(hour: u32, minute: u32) -> i64 {
+        use chrono::TimeZone;
+        chrono_tz::America::New_York.with_ymd_and_hms(2024, 1, 8, hour, minute, 0).single().unwrap().timestamp()
+    }
+
+    fn four_session_bars() -> Vec<Candle> {
+        // premarket, regular, after and (Monday evening) daytime bar starts.
+        [et(4, 0), et(10, 0), et(16, 30), et(20, 0)]
+            .into_iter().map(|ts| Candle::new(ts, 100.0, 100.0, 100.0, 100.0, 1e6)).collect()
+    }
+
+    fn us_minute_request(window: Option<&str>) -> RunRequest {
+        RunRequest {
+            market: "us".into(), interval: "5m".into(), session: window.map(str::to_string),
+            symbols: vec!["AAA".into()], start_date: "2024-01-08".into(), end_date: "2024-01-09".into(),
+            initial_capital: 10_000.0, ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bt106_entries_are_gated_to_the_selected_us_order_window_while_all_sessions_feed_the_run() {
+        let candles = four_session_bars();
+        let buy = condition("close > 0");
+        for (window, entry_bar) in [("premarket", 0), ("regular", 1), ("after", 2), ("daytime", 3)] {
+            let req = us_minute_request(Some(window));
+            let interval = req.candle_interval().unwrap();
+            let (curve, stats) = run_single_symbol("AAA", 10_000.0, &candles, Some(&buy), None, None, None, None, &req, interval).unwrap();
+            assert_eq!(curve.len(), 4, "{window}: every session bar is still processed");
+            let ordered: Vec<usize> = stats.trace.iter()
+                .filter(|row| !row["order"].is_null()).map(|row| row["bar"].as_u64().unwrap() as usize).collect();
+            assert_eq!(ordered, vec![entry_bar], "{window}");
+        }
+        // No window selected: the first bar is the entry, as before.
+        let req = us_minute_request(None);
+        let interval = req.candle_interval().unwrap();
+        let (_, stats) = run_single_symbol("AAA", 10_000.0, &candles, Some(&buy), None, None, None, None, &req, interval).unwrap();
+        assert_eq!(stats.trace.iter().position(|row| !row["order"].is_null()), Some(0));
+    }
+
+    #[test]
+    fn bt106_rebalance_buy_is_blocked_outside_the_selected_order_window() {
+        let candles = four_session_bars();
+        let buy = condition("close > 0");
+        let added = |window: Option<&str>| -> i64 {
+            let req = us_minute_request(window);
+            let interval = req.candle_interval().unwrap();
+            let mut sim = SymbolSim::new("AAA", &candles[1..3], Some(&buy), None, None, None, None, &req, interval);
+            let mut cash = 10_000.0;
+            let shared = Some(SharedContext { others_value: 0.0, symbol_count: 2 });
+            // Window-open bar: half the equity goes in; then the after-hours bar passes.
+            sim.step(0, &mut cash, shared).unwrap();
+            let held = sim.position_qty;
+            sim.step(1, &mut cash, shared).unwrap();
+            let target_units = 10_000_i128 * 10_000;
+            sim.rebalance_buy(candles[2].ts, target_units, &mut cash, 10_000.0).unwrap();
+            sim.position_qty - held
+        };
+        assert_eq!(added(Some("regular")), 0, "after-hours bar is outside the regular window");
+        assert!(added(None) > 0, "control: without a window the rebalance tops up");
     }
 }
