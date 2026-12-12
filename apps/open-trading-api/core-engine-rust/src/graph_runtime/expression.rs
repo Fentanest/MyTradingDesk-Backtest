@@ -940,19 +940,21 @@ impl Parser {
                             break;
                         }
                     }
+                    let close_at = self.index;
                     match self.next() {
                         Some(Token::RParen) => Ok(Expr::Call { name, args }),
-                        _ => Err(format!("expected `)`, got {}", self.describe(self.index - 1))),
+                        _ => Err(format!("expected `)`, got {}", self.describe(close_at))),
                     }
                 } else if matches!(self.peek(), Some(Token::LBracket)) {
                     self.next();
                     let index = self.parse()?;
+                    let close_at = self.index;
                     match self.next() {
                         Some(Token::RBracket) => Ok(Expr::Indexed {
                             base: name,
                             index: Box::new(index),
                         }),
-                        _ => Err(format!("expected `]`, got {}", self.describe(self.index - 1))),
+                        _ => Err(format!("expected `]`, got {}", self.describe(close_at))),
                     }
                 } else {
                     Ok(Expr::Symbol(name))
@@ -960,9 +962,10 @@ impl Parser {
             }
             Some(Token::LParen) => {
                 let expr = self.parse()?;
+                let close_at = self.index;
                 match self.next() {
                     Some(Token::RParen) => Ok(expr),
-                    _ => Err(format!("expected `)`, got {}", self.describe(self.index - 1))),
+                    _ => Err(format!("expected `)`, got {}", self.describe(close_at))),
                 }
             }
             _ => Err(format!("unexpected {}", self.describe(at))),
@@ -1943,6 +1946,9 @@ mod tests {
             ("close > 1 2", "position 10"),
             ("close > 1 )", "position 10"),
             ("close > 1 # 2", "position 10"),
+            ("(close > 1", "end of expression"),
+            ("max(1, 2", "end of expression"),
+            ("close[0", "end of expression"),
         ] {
             let error = validate_expression(input).expect_err(input);
             assert!(error.contains(needle), "{input}: {error}");

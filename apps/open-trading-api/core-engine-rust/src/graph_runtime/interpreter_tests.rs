@@ -362,6 +362,46 @@ mod tests {
     }
 
     #[test]
+    fn f1_exit_condition_evaluation_error_is_propagated_while_holding() {
+        let node = |id: &str, kind: &str, data: Vec<(&str, &str)>| RuntimeGraphNode {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            title: id.to_string(),
+            data: Map::from_iter(data.into_iter().map(|(k, v)| (k.to_string(), Value::String(v.to_string())))),
+        };
+        let edge = |source: &str, target: &str, branch: Option<&str>| RuntimeGraphEdge {
+            source: source.to_string(),
+            target: target.to_string(),
+            branch: branch.map(str::to_string),
+        };
+        let plan = crate::graph_runtime::model::build_plan(
+            "bar_close".to_string(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            RuntimeRiskSettings::default(),
+            vec![
+                node("trigger", "trigger", vec![("trigger", "bar_close")]),
+                node("exit_cond", "condition", vec![("mode", "expression"), ("expression", "no_such_function(close) > 0")]),
+                node("sell", "action", vec![("action", "sell")]),
+            ],
+            vec![edge("trigger", "exit_cond", None), edge("exit_cond", "sell", Some("true"))],
+        )
+        .expect("plan");
+        let mut row = WatchBotStockRuntime::default();
+        row.holding_qty = Some(10);
+        row.graph_state = BTreeMap::from([(
+            "position_state".to_string(),
+            Value::String("long".to_string()),
+        )]);
+        let candles = vec![
+            Candle::new(1, 10.0, 10.0, 9.0, 10.0, 100.0),
+            Candle::new(2, 10.0, 12.0, 9.5, 11.0, 120.0),
+        ];
+        let error = evaluate_graph_plan(&plan, &row, &candles).expect_err("must not become Hold");
+        assert!(error.contains("exit_cond") && error.contains("no_such_function"), "{error}");
+    }
+
+    #[test]
     fn graph_plan_generates_buy_and_state_update() {
         let plan = sample_plan();
         let row = WatchBotStockRuntime::default();
