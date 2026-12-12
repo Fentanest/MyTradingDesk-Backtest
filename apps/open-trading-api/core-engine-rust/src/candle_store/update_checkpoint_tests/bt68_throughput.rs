@@ -10,10 +10,11 @@ struct Fx {
     keys: usize,
     calls: Arc<Mutex<Vec<String>>>,
     fail_once: Arc<Mutex<HashSet<String>>>,
+    global_fail: Arc<Mutex<HashSet<String>>>,
 }
 impl Fx {
     fn new(keys: usize) -> Self {
-        Self { keys, calls: Default::default(), fail_once: Default::default() }
+        Self { keys, calls: Default::default(), fail_once: Default::default(), global_fail: Default::default() }
     }
 }
 impl UpdateExecutor for Fx {
@@ -40,6 +41,13 @@ impl UpdateExecutor for Fx {
     > {
         Box::pin(async move {
             self.calls.lock().unwrap().push(task.key.clone());
+            if self.global_fail.lock().unwrap().contains(&task.key) {
+                return Err(fixture_error(
+                    UpdateErrorKind::Global,
+                    "provider_global",
+                    "fixture breaker",
+                ));
+            }
             if self.fail_once.lock().unwrap().remove(&task.key) {
                 return Err(fixture_error(
                     UpdateErrorKind::Transient,
@@ -542,17 +550,18 @@ async fn backfill_pause_keeps_remaining_keys_and_resume_completes_all_of_them() 
     let _serial = crate::test_update_gate::kr().await;
     // One daily leg walks ~170 KIS windows back to the 1985 floor, so a leg is
     // many gateway calls; 8 legs keep the run bounded.
-    let total = 8usize;
+    let total = 12usize;
     let (_dir, root) = backfill_root_real_store("bt68-backfill-pause-real", total);
     let _owner = crate::series_ledger_store::test_owner(&root);
     let gateway = mock_gateway(10).await;
     let state = gateway_engine(&root, &gateway);
     let run = tokio::spawn(run_backfill(state.clone(), vec!["krx".into()], vec!["D".into()], 0, false));
-    // The checkpoint is flushed at a leg completion once 5 s have passed.
+    // Drain once the first wave of 4 legs (~172 calls each) is done and the next
+    // wave is in flight: legs already started still finish, the rest stay queued.
     let began = Instant::now();
-    while current_progress(&root).completed.is_empty() {
-        assert!(began.elapsed() < StdDuration::from_secs(1500), "no leg ever completed");
-        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    while gateway.hits.load(Ordering::SeqCst) < 4 * 172 + 100 {
+        assert!(began.elapsed() < StdDuration::from_secs(1500), "the run never got going");
+        tokio::time::sleep(StdDuration::from_millis(20)).await;
     }
     collection_gate::control(&root, "drain").unwrap();
     tokio::time::timeout(StdDuration::from_secs(1500), run).await.unwrap().unwrap();
@@ -608,4 +617,65 @@ async fn backfill_throughput_against_a_local_gateway_meets_three_calls_per_secon
     assert!(gateway.peak.load(Ordering::SeqCst) >= 2, "legs must overlap");
     assert!(saves <= 2 + legs / BACKFILL_FLUSH_BATCH + 2 && saves < legs, "checkpoint writes {saves} for {legs} legs");
     gateway.server.abort();
+}
+
+// C1: a provider breaker raised while retired minutes resume (no worker running)
+// must keep both its stop reason and its critical alert through the end-of-run sync.
+#[tokio::test]
+async fn breaker_during_retired_minute_resume_keeps_the_critical_alert() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt68-c1");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["005930"]);
+    use_real_writer_ledger(&root);
+    let seed_day = NaiveDate::from_ymd_opt(2026, 8, 3).unwrap();
+    merge_write(&root, "krx", "D", "005930", &[Candle::new(
+        seed_day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(), 1., 2., 0.9, 1.5, 1.,
+    )]).await.unwrap();
+    merge_write(&root, "krx", "1m", "005930", &[Candle::new(
+        seed_day.and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp() - 9 * 3600, 1., 2., 0.9, 1.5, 1.,
+    )]).await.unwrap();
+    // A previous campaign retired this minute coordinate while collection was OFF.
+    let previous_task = task("krx:005930:1m");
+    let mut previous = UpdateProgress {
+        campaign_id: "retired-campaign".into(),
+        target_date: "2026-09-03".into(),
+        periods: vec!["D".into(), "1m".into()],
+        venues: vec!["krx".into()],
+        stopped_because: "settled_with_gaps".into(),
+        ..Default::default()
+    };
+    previous.coordinates.insert(
+        coordinate_id(&previous, &previous_task),
+        UpdateCoordinateState {
+            campaign_id: previous.campaign_id.clone(),
+            asset: "equity".into(),
+            market: "kr".into(),
+            venue: "krx".into(),
+            symbol: "005930".into(),
+            timeframe: "1m".into(),
+            bucket_id: previous.target_date.clone(),
+            execution_state: UpdateExecutionState::Settled,
+            minute_policy_execution: Some(UpdateExecutionState::Settled),
+            kis_pages: Some(kis_pages::Journal::new("1m", "20260903", "20260903").unwrap()),
+            ..Default::default()
+        },
+    );
+    save_update_progress(&root, &previous).unwrap();
+    let mut exec = Fx::new(2);
+    exec.global_fail.lock().unwrap().insert("krx:005930:1m".into());
+    let returned = run_update_with_executor(
+        &root, vec!["krx".into()], vec!["D".into(), "1m".into()], 0, fixture_now(), fixture_timing(), &mut exec,
+    )
+    .await
+    .unwrap();
+    for progress in [returned, parallel_update::load(&root).unwrap()] {
+        assert_eq!(progress.stopped_because, "provider_breaker");
+        assert!(
+            progress.alerts.values().any(|a| a.error_class == "provider_global" && a.severity == "critical"),
+            "alerts lost: {:?}",
+            progress.alerts
+        );
+    }
 }

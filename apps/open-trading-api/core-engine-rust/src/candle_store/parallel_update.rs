@@ -611,14 +611,24 @@ pub(super) async fn run<E: UpdateExecutor>(
                     continue;
                 }
                 carry_resumed = true;
+                // No worker is running here, so the shared copy is current. Work on
+                // an up-to-date `progress`, then publish EVERYTHING the carry run
+                // recorded (alerts, stop reason, coordinates...): the final
+                // `*progress = shared.clone()` would otherwise erase it.
+                {
+                    let reason = progress.stopped_because.clone();
+                    *progress = shared.lock().unwrap().clone();
+                    if !reason.is_empty() { progress.stopped_because = reason; }
+                }
                 project(progress, &tasks);
                 let mut carry_executor = executor.fork().expect("forkable executor");
-                super::resume_retired_kr_minutes(
+                let carried = super::resume_retired_kr_minutes(
                     root, &mut carry_executor, timing, started, progress,
-                ).await?;
+                ).await;
+                *shared.lock().unwrap() = progress.clone();
+                carried?;
                 if !progress.stopped_because.is_empty() {
                     stop = true;
-                    shared.lock().unwrap().stopped_because = progress.stopped_because.clone();
                     break;
                 }
                 continue;
