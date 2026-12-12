@@ -2972,6 +2972,15 @@ pub(crate) fn classify_attempt_error(
     error: anyhow::Error,
 ) -> UpdateAttemptError {
     let message: String = format!("{error:#}").chars().take(512).collect();
+    if error.is::<collection_gate::ShuttingDown>() {
+        return UpdateAttemptError {
+            kind: UpdateErrorKind::Transient,
+            error_class: "core_engine_shutting_down".into(),
+            message,
+            retry_after_secs: None,
+            proof_ids: vec![],
+        };
+    }
     if error.is::<MinuteCollectionUnavailable>() {
         return UpdateAttemptError {
             kind: UpdateErrorKind::Transient,
@@ -4519,6 +4528,17 @@ async fn run_one_update_task<E: UpdateExecutor>(
                 return Ok(TaskDisposition::Settled);
             }
             Err(error) => {
+                if error.error_class == "core_engine_shutting_down" {
+                    // Not a provider failure: no count, quarantine, breaker or
+                    // 1m retirement. The reserved attempt is returned and the
+                    // coordinate resumes from its journal next start.
+                    let state = progress.coordinates.get_mut(&id).expect("coordinate");
+                    state.commit_intent = None;
+                    state.kis_attempts = attempts.saturating_sub(1);
+                    state.execution_state = UpdateExecutionState::KisQueued;
+                    save_update_progress(data_root, progress)?;
+                    return Ok(TaskDisposition::WindowDeferred);
+                }
                 if error.error_class == "minute_collection_not_admitted" {
                     let state = progress.coordinates.get_mut(&id).expect("coordinate");
                     state.commit_intent = None;
