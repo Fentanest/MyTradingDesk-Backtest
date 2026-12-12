@@ -594,14 +594,29 @@ fn request_range_date(
     timestamp: Option<i64>,
     clock: MarketClock,
 ) -> Option<String> {
+    let shift = request.request_source == "provider_bad_row_refetch";
+    request_range_date_shifted(request, timestamp, clock, shift)
+}
+
+/// `shift_to_raw_end`: US minute store labels (interval start) are converted to the LS
+/// raw interval-end label before choosing the ET date, so a bar crossing midnight
+/// (e.g. 1m 23:59 -> raw 00:00 next day) lands on the date LS actually reports.
+fn request_range_date_shifted(
+    request: &IngestionRequest,
+    timestamp: Option<i64>,
+    clock: MarketClock,
+    shift_to_raw_end: bool,
+) -> Option<String> {
     let mut timestamp = timestamp?;
-    if request.request_source == "provider_bad_row_refetch" && request.key.asset == "equity_us" {
+    if shift_to_raw_end && request.key.asset == "equity_us" {
         if let Some(ncnt) = crate::candle_store::minute_ncnt(&request.key.timeframe) {
             timestamp = ls_raw_end_from_store_start(timestamp, ncnt)?;
         }
     }
     let instant = chrono::DateTime::from_timestamp(timestamp, 0)?;
-    if request.request_source == "integrity_recollection" || (matches!(request.request_source.as_str(),"provider_bad_row_refetch"|"user_registration") && !request.key.timeframe.ends_with('m')) {
+    if matches!(request.request_source.as_str(), "integrity_recollection" | "provider_bad_row_refetch" | "user_registration")
+        && !request.key.timeframe.ends_with('m')
+    {
         return Some(instant.format("%Y%m%d").to_string());
     }
     Some(match clock {
@@ -618,9 +633,12 @@ pub(crate) fn equity_request_dates(
     request: &IngestionRequest,
     clock: MarketClock,
 ) -> (String, String) {
-    let start = request_range_date(request, request.required_start_ts, clock)
+    let refetch = request.request_source == "provider_bad_row_refetch";
+    let start = request_range_date_shifted(request, request.required_start_ts, clock, refetch)
         .unwrap_or_else(|| date_floor_at(request.seed_depth_days, clock));
-    let end = request_range_date(request, request.required_end_ts, clock)
+    // `required_end_ts` is a stored interval start for every source, so the raw
+    // end label shift applies regardless of `request_source`.
+    let end = request_range_date_shifted(request, request.required_end_ts, clock, true)
         .unwrap_or_else(|| today_at(clock));
     (start, end)
 }
@@ -640,14 +658,14 @@ async fn fetch_overseas_equity(
     let (cts_date, cts_aux) = cursor_pair(old_cursor);
     let refetch = request.request_source == "provider_bad_row_refetch";
     let (required_start, end) = equity_request_dates(request, MarketClock::NewYork);
-    let start = if refetch && required_start == end {
+    let minute = request.key.timeframe.ends_with('m');
+    let start = if (refetch || minute) && required_start == end {
         crate::us_session::shift_yyyymmdd(&required_start, -1) // Equal dates mean unbounded history to LS.
     } else {
         required_start.clone()
     };
     let exchange = crate::us_candle_store::exchcd_for_symbol(&state.data_root, &request.key.symbol)
         .ok_or_else(|| anyhow!("US symbol is absent from canonical universe"))?;
-    let minute = request.key.timeframe.ends_with('m');
     let (tr, body) = if minute {
         let minutes = request
             .key
@@ -1832,6 +1850,152 @@ mod tests {
         request.required_start_ts = Some(stamp);
         request.required_end_ts = Some(stamp);
         assert_eq!(equity_request_dates(&request, MarketClock::Kst), ("20260909".into(), "20260909".into()));
+    }
+
+    fn us_minute_request(source: &str, timeframe: &str, start: i64, end: i64) -> IngestionRequest {
+        let mut request = incremental_index_request();
+        request.key.asset = "equity_us".into();
+        request.key.symbol = "AAPL".into();
+        request.key.timeframe = timeframe.into();
+        request.request_source = source.into();
+        request.required_start_ts = Some(start);
+        request.required_end_ts = Some(end);
+        request
+    }
+
+    fn et(date: (i32, u32, u32), hm: (u32, u32)) -> i64 {
+        crate::us_session::local_naive_to_epoch(
+            NaiveDate::from_ymd_opt(date.0, date.1, date.2)
+                .unwrap()
+                .and_hms_opt(hm.0, hm.1, 0)
+                .unwrap(),
+        )
+    }
+
+    const NCNT_STARTS: [(&str, u32, (u32, u32)); 6] = [
+        ("1m", 1, (23, 59)),
+        ("5m", 5, (23, 55)),
+        ("15m", 15, (23, 45)),
+        ("60m", 60, (23, 0)),
+        ("120m", 120, (22, 0)),
+        ("240m", 240, (20, 0)),
+    ];
+
+    #[test]
+    fn bt106_non_refetch_us_minute_end_date_follows_the_raw_midnight_label() {
+        for source in ["consumer_store_miss", "user_registration", "seed_manifest", "integrity_recollection"] {
+            for (tf, _, hm) in NCNT_STARTS {
+                let start = et((2026, 8, 6), hm);
+                let request = us_minute_request(source, tf, start, start);
+                let (s, e) = equity_request_dates(&request, MarketClock::NewYork);
+                assert_eq!(e, "20260807", "{source} {tf} end must be the raw LS date");
+                // The start keeps the stored interval-start ET date (no shift to 0807).
+                assert_eq!(s, "20260806", "{source} {tf} start");
+            }
+        }
+    }
+
+    #[test]
+    fn bt106_integrity_recollection_minute_uses_et_date_not_utc() {
+        // 2026-08-06 20:00 ET == 2026-08-07 00:00 UTC.
+        let ts = et((2026, 8, 6), (20, 0));
+        let request = us_minute_request("integrity_recollection", "1m", ts, ts);
+        assert_eq!(
+            request_range_date_shifted(&request, Some(ts), MarketClock::NewYork, false).as_deref(),
+            Some("20260806")
+        );
+        // Daily keeps the UTC calendar date.
+        let mut daily = us_minute_request("integrity_recollection", "D", ts, ts);
+        daily.key.timeframe = "D".into();
+        assert_eq!(request_range_date(&daily, Some(ts), MarketClock::NewYork).as_deref(), Some("20260807"));
+    }
+
+    #[test]
+    fn bt106_refetch_keeps_exact_single_bar_dates() {
+        let ts = et((2026, 8, 6), (23, 59));
+        let request = us_minute_request("provider_bad_row_refetch", "1m", ts, ts);
+        assert_eq!(equity_request_dates(&request, MarketClock::NewYork), ("20260807".into(), "20260807".into()));
+    }
+
+    fn g3203_payload(rows: &[(i64, u32)]) -> Value {
+        // Raw LS labels are interval ends.
+        let block: Vec<Value> = rows
+            .iter()
+            .map(|(start, ncnt)| {
+                let (d, t) = crate::us_session::local_yyyymmdd_hhmmss_from_epoch(start + i64::from(*ncnt) * 60);
+                json!({"date": d, "loctime": t, "open": "10", "high": "11", "low": "9", "close": "10.5", "exevol": "100", "amount": "1000"})
+            })
+            .collect();
+        json!({"g3203OutBlock1": block})
+    }
+
+    #[tokio::test]
+    async fn bt106_every_minute_period_roundtrips_daytime_bars_through_the_store() {
+        let spring = [(2026, 3, 8), (2026, 3, 9)];
+        let fall = [(2026, 11, 1), (2026, 11, 2)];
+        for ncnt in [1u32, 3, 5, 10, 15, 30, 60, 120, 240] {
+            let span = i64::from(ncnt) * 60;
+            let tf = format!("{ncnt}m");
+            // (start, expected session, expected trading_date or None)
+            let mut cases: Vec<(i64, &str, Option<&str>)> = vec![
+                (et((2026, 8, 2), (20, 0)), "daytime", Some("2026-08-03")),
+                (et((2026, 8, 3), (20, 0)) - span, "after", Some("2026-08-03")),
+                (et((2026, 8, 4), (0, 0)) - span, "daytime", Some("2026-08-04")),
+                (et((2026, 8, 7), (20, 0)), "closed", None),
+            ];
+            for (d, next, td) in [(spring, (2026, 3, 9), "2026-03-09"), (fall, (2026, 11, 2), "2026-11-02")] {
+                cases.push((et(d[0], (1, 55)), "closed", None));
+                cases.push((et(d[0], (3, 55)), "closed", None));
+                cases.push((et(d[0], (20, 0)), "daytime", Some(td)));
+                cases.push((et(next, (3, 55)), "daytime", Some(td)));
+            }
+            // KNOWN LIMIT (reported, not fixed here: us_session is outside this bundle): the LS
+            // raw label is wall-clock only, so a fall-back 01:xx EDT/EST bar whose end label lands
+            // in the repeated hour cannot round-trip. Closed-session Sunday bars only.
+            cases.retain(|(start, _, _)| {
+                let (d, t) = crate::us_session::local_yyyymmdd_hhmmss_from_epoch(start + span);
+                crate::us_session::local_yyyymmdd_hhmmss_to_epoch(&d, &t) == start + span
+            });
+            let rows: Vec<(i64, u32)> = cases.iter().map(|(s, _, _)| (*s, ncnt)).collect();
+            let mut parsed = crate::ls_rest::parse_g3203_candles(&g3203_payload(&rows));
+            assert_eq!(parsed.len(), cases.len(), "{tf} parse");
+            crate::ls_overseas_chart::relabel_minute_bars_to_interval_start(&mut parsed, ncnt);
+            let mut bars = crate::us_candle_store::settled_store_bars(&parsed, &tf, Utc::now().timestamp());
+            assert_eq!(bars.len(), cases.len(), "{tf} settled");
+            bars.sort_by_key(|bar| bar.ts);
+            for (bar, (start, session, td)) in parsed.iter().zip(&cases) {
+                assert_eq!(bar.ts, *start, "{tf} relabel start");
+                assert_eq!(bar.session, Some(*session), "{tf} session at {start}");
+                if let Some(td) = td {
+                    assert_eq!(bar.trading_date, *td, "{tf} trading_date at {start}");
+                }
+            }
+            let root_dir = crate::test_temp::TestTempDir::new("bt106-roundtrip");
+            let root = root_dir.as_str().to_owned();
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            let manifest = crate::us_candle_store::manifest_path(&root);
+            crate::backfill_util::create_parent(&manifest).unwrap();
+            std::fs::write(
+                &manifest,
+                serde_json::to_vec(&json!([{"symbol":"AAPL","exchcd":"82","exchange":"NAS","active":true,"source":["test"]}])).unwrap(),
+            )
+            .unwrap();
+            crate::us_candle_store::merge_write(&root, &tf, "AAPL", &bars).await.unwrap();
+            let stored = crate::us_candle_store::read_for_timeframe(&root, "AAPL", &tf, None, None);
+            let mut expected: Vec<i64> = cases.iter().map(|(s, _, _)| *s).collect();
+            expected.sort_unstable();
+            expected.dedup();
+            let got: Vec<i64> = stored.iter().map(|c| c.ts).collect();
+            assert_eq!(got, expected, "{tf} stored timestamps");
+            for c in &stored {
+                let state = crate::us_session::at(c.ts);
+                let case = cases.iter().find(|(s, _, _)| *s == c.ts).unwrap();
+                assert_eq!(state.code, case.1, "{tf} reread session at {}", c.ts);
+                if let Some(td) = case.2 {
+                    assert_eq!(state.trading_date, td, "{tf} reread trading_date at {}", c.ts);
+                }
+            }
+        }
     }
 
     fn incremental_index_request() -> IngestionRequest {
