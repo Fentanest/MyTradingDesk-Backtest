@@ -72,8 +72,6 @@ run_in_dir() {
   (cd "${ROOT}/${directory}" && "$@")
 }
 
-run_step "CALIMP importer" "${TEST_PYTHON}" -m unittest discover -s "${ROOT}/scripts/tests" -p test_market_calendar_import.py
-
 run_step "저장소 계약 정본" env MTD_TEST_PYTHON="${TEST_PYTHON}" \
   "${ROOT}/scripts/verify-repository-contracts.sh"
 
@@ -92,6 +90,55 @@ run_step "Track 6 env 계약" \
 
 run_step "Track 9 생성물 드리프트" \
   "${TEST_PYTHON}" "${ROOT}/scripts/check-generated-drift.py"
+
+run_step "전략 schema 미러 드리프트" \
+  "${TEST_PYTHON}" "${ROOT}/scripts/sync-strategy-schema.py" --check
+
+# 호스트에서 도는 Python 스위트. scripts/tests/test_*.py 는 tz-matrix 의
+# nxt-calendar 스위트가 이미 실행하는 test_nxt_calendar.py 를 포함하므로, 아래
+# 명시 허용목록과 발견된 파일을 대조해 새 시험이 조용히 빠지지 않게 한다.
+script_python_tests=(
+  test_core_startup_recovery.py
+  test_ls_minute_request_inputs.py
+  test_market_calendar_import.py
+  test_n14_r13_replay.py
+  test_official_calendar_c2.py
+  test_u10_health_sampler.py
+  test_u10_prep.py
+  test_u10_tool_f1.py
+  test_u10_tool_f2.py
+  test_u10_tool_f3.py
+  test_u10_tool_f4.py
+  test_u10_tool_f5.py
+)
+tz_matrix_python_tests=(
+  test_nxt_calendar.py
+)
+discovered_script_python_tests=("${ROOT}"/scripts/tests/test_*.py)
+if ! diff -u --label "등록된 python test" --label "발견된 python test" \
+  <(printf '%s\n' "${script_python_tests[@]}" "${tz_matrix_python_tests[@]}" | LC_ALL=C sort) \
+  <(printf '%s\n' "${discovered_script_python_tests[@]##*/}" | LC_ALL=C sort) >&2; then
+  echo "python test 정본과 scripts/tests의 파일 목록이 다릅니다" >&2
+  exit 2
+fi
+for script_python_test in "${script_python_tests[@]}"; do
+  # test_official_calendar_c2.py(약 52초)는 --full 에서 반드시 실행한다.
+  if [[ "${validation_mode}" == "full" || "${script_python_test}" != test_official_calendar_c2.py ]]; then
+    run_step "python test: scripts/tests/${script_python_test}" \
+      "${TEST_PYTHON}" -m pytest -q "${ROOT}/scripts/tests/${script_python_test}"
+  fi
+done
+
+host_python_tests=(
+  tests/test_egress_bootstrap_no_docker.py
+  tests/test_egress_policy_order.py
+  tests/agent_ops/test_agent_ops.py
+  scripts/m1-ledger-bench/test_m1_bench.py
+)
+for host_python_test in "${host_python_tests[@]}"; do
+  run_step "python test: ${host_python_test}" \
+    "${TEST_PYTHON}" -m pytest -q "${ROOT}/${host_python_test}"
+done
 
 WTS_ROOT="${MTD_WTS_ROOT:-}"
 if [[ -z "${WTS_ROOT}" ]]; then
