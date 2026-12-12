@@ -526,6 +526,5 @@ func ingestionPageFailure(c *fiber.Ctx, status int, raw []byte, headers http.Hea
 	} else if date, err := http.ParseTime(retry); err == nil {
 		c.Set("Retry-After", date.UTC().Format(http.TimeFormat))
 	}
-	preserveBrokerError(c)
 	return c.Status(status).JSON(fiber.Map{"error": "KIS public page fetch failed", "page_failure": failure})
 }
