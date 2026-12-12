@@ -7,9 +7,12 @@ test("BT98 미장 오류 영향 미리보기 세션·data-market 스코프·잘�
   test.skip(Boolean(isMobile), "데스크톱 설정 흐름");
   const summaries: URL[] = [];
   await page.route("**/api/workspace/backtester/stocks", route => route.fulfill(json({ status: "success", data: { entries: [] } })));
-  await page.route("**/api/symbols/status**", route => route.fulfill(json({ total_count: 6, needs_update: false })));
-  await page.route("**/api/symbols/AAPL", route => route.fulfill(json({ data: { code: "AAPL", name: "애플", exchange: "nasdaq" } })));
-  await page.route("**/api/symbols/**search**", route => route.fulfill(json({ items: [{ code: "AAPL", name: "애플", exchange: "nasdaq" }] })));
+  await page.route("**/api/symbols/**", route => {
+    const code = new URL(route.request().url()).pathname.split("/").at(-1)!;
+    if (code === "status") return route.fulfill(json({ total_count: 6, needs_update: false }));
+    if (code === "search") return route.fulfill(json({ items: [{ code: "AAPL", name: "애플", exchange: "nasdaq" }] }));
+    return route.fulfill(json({ data: { code, name: code === "AAPL" ? "애플" : code, exchange: "nasdaq" } }));
+  });
   await page.route("**/api/backtest/confirmed-end-date**", route => route.fulfill(json({ data: { end_date: "2026-09-03" } })));
   await page.route("**/api/candles/provider-bad-rows/summary**", route => {
     summaries.push(new URL(route.request().url()));
@@ -41,6 +44,7 @@ test("BT98 미장 오류 영향 미리보기 세션·data-market 스코프·잘�
 
 test("BT98 잘못된 봉 처리 화면은 미장 세션 4종·주간거래 라벨·미장 색 스코프를 가진다", async ({ page }) => {
   await page.route("**/api/candles/provider-bad-rows/summary**", route => route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "fixture_unavailable" }) }));
+  await page.route("**/api/candles/provider-bad-rows?**", route => route.fulfill(json({ schema_version: 2, revision: 1, approval_revision: 1, total: 0, page: 1, page_size: 50, items: [] })));
   await page.goto(`${gateway}/backtest/provider-bad-rows`);
   const root = page.locator("[data-market]").filter({ has: page.getByRole("heading", { name: "잘못된 봉 처리" }) }).last();
   await expect(root).toHaveAttribute("data-market", "kr");

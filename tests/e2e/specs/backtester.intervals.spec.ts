@@ -26,7 +26,7 @@ test("시장·시간대 전환은 지원 간격을 유지하고 미지원 간격
   await capture("after-kr");
   await interval.selectOption("60m");
   await market.selectOption("us");
-  const session = page.getByLabel("미국 거래 시간대 (미국 동부시간)", { exact: true });
+  const session = page.locator("#backtest-us-session");
   await expect(session).toHaveValue("regular");
   await expect(interval).toHaveValue("60m");
   await expect.poll(options).toEqual(all);
