@@ -509,9 +509,16 @@ pub fn bootstrap(state: Arc<EngineState>) {
             tracing::info!("NXT calendar unavailable until verified cutover: {e}")
         }
     }
+    if gate::is_shutting_down(&data_root) {
+        return;
+    }
     let market = match load_market_calendar(&data_root) {
         Ok(ledger) => Some(ledger),
         Err(error) => {
+            if error.is::<gate::ShuttingDown>() || gate::is_shutting_down(&data_root) {
+                tracing::info!("N1 integrity bootstrap interrupted by shutdown; next boot will continue");
+                return;
+            }
             let _ = record_reconcile_failure(&data_root, "market_calendar", &error);
             tracing::error!("N1 market calendar reconcile failed; last good retained: {error:#}");
             load_market_calendar(&data_root).ok()
@@ -588,7 +595,7 @@ pub fn bootstrap(state: Arc<EngineState>) {
     }
 
     // Tests must not fetch the public calendar; production keeps the producer.
-    if !cfg!(test) {
+    if !cfg!(test) && !gate::is_shutting_down(&data_root) {
         crate::official_calendar::import::producer::start(data_root);
     }
 }
@@ -1511,7 +1518,10 @@ fn replay_market_calendar(data_root: &str, ledger: &mut MarketCalendarLedger) ->
         return crate::official_calendar::replay(Path::new(data_root),ledger);
     }
     let root = Path::new(data_root);
-    for entry in &mut ledger.entries {
+    for (index, entry) in ledger.entries.iter_mut().enumerate() {
+        if index % 64 == 0 && crate::candle_store::collection_gate::is_shutting_down(data_root) {
+            return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+        }
         if weekend_rules::tagged(entry)
             || kr_provider::tagged(entry)
             || entry.holiday_observation.is_some()
@@ -1522,6 +1532,9 @@ fn replay_market_calendar(data_root: &str, ledger: &mut MarketCalendarLedger) ->
         {
             *entry = replay_holiday_entry(root, entry, &ledger.writer_revision)?;
         }
+    }
+    if crate::candle_store::collection_gate::is_shutting_down(data_root) {
+        return Err(crate::candle_store::collection_gate::ShuttingDown.into());
     }
     crate::official_calendar::replay(root, ledger)?;
     Ok(())
@@ -2455,6 +2468,12 @@ fn collect_series_files(
     let iter = fs::read_dir(directory)
         .with_context(|| format!("read candle-store directory {}", directory.display()))?;
     for item in iter {
+        if root
+            .to_str()
+            .is_some_and(crate::candle_store::collection_gate::is_shutting_down)
+        {
+            return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+        }
         let item = item?;
         let file_type = item.file_type()?;
         if file_type.is_symlink() {
