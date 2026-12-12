@@ -2,11 +2,10 @@
  * 파일 Import/Export API
  */
 
-import { apiGet, apiGetBlob, apiPostForm } from "./client";
+import { apiGet, apiPostForm } from "./client";
 import type {
   TemplateListResponse,
   TemplateDetailResponse,
-  ImportResult,
   ValidationResult,
 } from "@/types";
 
@@ -22,36 +21,6 @@ export async function listTemplates(): Promise<TemplateListResponse> {
  */
 export async function getTemplate(id: string): Promise<TemplateDetailResponse> {
   return apiGet(`/api/files/templates/${encodeURIComponent(id)}`);
-}
-
-/**
- * 템플릿 다운로드
- */
-export async function downloadTemplate(id: string): Promise<Blob> {
-  return apiGetBlob(`/api/files/templates/${encodeURIComponent(id)}/download`);
-}
-
-/**
- * 전략 Import (YAML 파일 업로드)
- */
-export async function importStrategy(file: File, replacement?: { expectedSha256: string }): Promise<ImportResult> {
-  const formData = new FormData();
-  formData.append("file", file);
-  if (replacement) {
-    formData.append("replace_existing", "true");
-    formData.append("expected_sha256", replacement.expectedSha256);
-  }
-  return apiPostForm("/api/files/import", formData);
-}
-
-/**
- * 전략 Export (YAML, Python, ZIP 파일 다운로드)
- */
-export async function exportStrategy(
-  strategyId: string,
-  format: "yaml" | "python" | "zip" = "yaml"
-): Promise<Blob> {
-  return apiGetBlob(`/api/files/export/${encodeURIComponent(strategyId)}?format=${format}`);
 }
 
 /**
