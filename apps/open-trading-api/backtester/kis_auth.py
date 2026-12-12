@@ -76,15 +76,18 @@ def _env_value(name, default=""):
 
 key_bytes = 32
 token_root = _env_value("KIS_TOKEN_DIR", os.path.join(os.path.expanduser("~"), ".kis"))
-os.makedirs(token_root, exist_ok=True)
 token_tmp = os.path.join(
     token_root, f"KIS{datetime.today().strftime('%Y%m%d')}"
 )  # 토큰 로컬저장시 파일명 년월일
 
-# 접근토큰 관리하는 파일 존재여부 체크, 없으면 생성
-if not os.path.exists(token_tmp):
-    with open(token_tmp, "w", encoding="utf-8"):
-        pass
+
+def _ensure_token_file():
+    """토큰 파일은 import 시점이 아니라 실제 저장·조회 때 만든다."""
+    os.makedirs(os.path.dirname(token_tmp), exist_ok=True)
+    if not os.path.exists(token_tmp):
+        with open(token_tmp, "w", encoding="utf-8"):
+            pass
+
 
 # 앱키, 앱시크리트, 계좌번호 등은 루트 `.env` 또는 현재 셸 환경변수에서 읽습니다.
 _cfg = {
@@ -127,6 +130,7 @@ def save_token(my_token, my_expired):
     # print(type(my_expired), my_expired)
     valid_date = datetime.strptime(my_expired, "%Y-%m-%d %H:%M:%S")
     # print('Save token date: ', valid_date)
+    _ensure_token_file()
     with open(token_tmp, "w", encoding="utf-8") as f:
         f.write(f"token: {my_token}\n")
         f.write(f"valid-date: {valid_date}\n")
@@ -136,8 +140,9 @@ def save_token(my_token, my_expired):
 def read_token():
     try:
         # 토큰이 저장된 파일 읽기
+        _ensure_token_file()
         with open(token_tmp, encoding="UTF-8") as f:
-            tkg_tmp = yaml.load(f, Loader=yaml.FullLoader)
+            tkg_tmp = yaml.safe_load(f)
 
         # 토큰 만료 일,시간
         exp_dt = datetime.strftime(tkg_tmp["valid-date"], "%Y-%m-%d %H:%M:%S")

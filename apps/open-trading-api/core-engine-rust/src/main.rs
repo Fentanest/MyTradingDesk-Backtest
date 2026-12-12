@@ -1206,6 +1206,9 @@ pub(crate) fn load_strategy_doc(
     state: &EngineState,
     id: &str,
 ) -> anyhow::Result<parser::KisStrategy> {
+    if !strategy_build::is_valid_strategy_id(id) {
+        anyhow::bail!("invalid strategy_id: {}", id);
+    }
     for path in strategy_candidates(&state.data_root, id) {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             return parser::parse_yaml_str(&raw).map_err(|e| anyhow::anyhow!(e.to_string()));
