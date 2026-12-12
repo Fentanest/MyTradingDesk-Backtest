@@ -347,7 +347,7 @@ class LeanClient:
             end_date_dt = end_date
 
         # 캐시 디렉토리 (workspace)
-        workspace = Path(".lean-workspace")
+        workspace = Path(self._workspace_dir) / ".lean-workspace"
         cache_dir = workspace / "data" / "equity" / market_type / "daily"
 
         data_dict = {}
@@ -370,7 +370,8 @@ class LeanClient:
                 if first_date <= start_date_dt + tolerance and last_date >= end_date_dt - tolerance:
                     return True
                 return False
-            except Exception:
+            except (OSError, ValueError, IndexError) as e:
+                logger.warning(f"캐시 커버리지 확인 실패 ({csv_path}): {e}")
                 return False
 
         def load_from_cache(csv_path: Path) -> pd.DataFrame:

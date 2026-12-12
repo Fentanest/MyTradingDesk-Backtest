@@ -4,7 +4,7 @@ Lean 백테스트 결과를 API 응답 형식으로 변환.
 """
 
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Dict, List, Optional
 
 from .executor import LeanRun
@@ -211,7 +211,7 @@ class ResultFormatter:
             value = point[4] if len(point) > 4 else point[1]
             
             try:
-                dt = datetime.fromtimestamp(timestamp)
+                dt = datetime.fromtimestamp(timestamp, tz=UTC)
                 dates.append(dt.strftime("%Y-%m-%d"))
             except (ValueError, OSError, TypeError):
                 dates.append(str(timestamp))
@@ -245,7 +245,7 @@ class ResultFormatter:
             value = point[1]
             
             try:
-                dt = datetime.fromtimestamp(timestamp)
+                dt = datetime.fromtimestamp(timestamp, tz=UTC)
                 dates.append(dt.strftime("%Y-%m-%d"))
             except (ValueError, OSError, TypeError):
                 dates.append(str(timestamp))
@@ -254,6 +254,19 @@ class ResultFormatter:
         
         return {"dates": dates, "values": dd_values}
     
+    @staticmethod
+    def _extract_order_fee(order: dict) -> float:
+        """주문의 orderFee.value.amount 를 추출 (없으면 0.0)"""
+        fee = order.get("orderFee")
+        if isinstance(fee, dict):
+            fee = fee.get("value", fee)
+            if isinstance(fee, dict):
+                fee = fee.get("amount")
+        try:
+            return abs(float(fee)) if fee is not None else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
     @classmethod
     def _convert_trades(cls, result: Dict) -> List[Dict]:
         """거래 내역 변환"""
@@ -277,7 +290,7 @@ class ResultFormatter:
             value = order.get("value", quantity * price)
             
             # 수수료 추출 (Lean은 orderFee가 없을 수 있음)
-            order_fee = 0
+            order_fee = cls._extract_order_fee(order)
             
             trades.append({
                 "datetime": order.get("time", ""),

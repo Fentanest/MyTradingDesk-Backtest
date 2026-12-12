@@ -1,14 +1,14 @@
 version: "1.0"
 
 metadata:
-  name: "변동성 축소 후 확장 (Volatility Squeeze Breakout)"
-  description: "ATR이 평균 이하로 축소된 후 일정 비율 돌파하면 매수"
-  author: "kis_backtest"
+  name: "변동성 축소 후 확장"
+  description: "평균 변동 폭(10일 정규화 ATR, 종가 대비 %)이 3% 이하로 줄어든 상태에서 하루 3% 넘게 오르면 매수, 하락으로 돌아서면 매도 (손절 5%)"
+  author: "기본 제공"
   tags:
-    - volatility
-    - atr
-    - breakout
-    - squeeze
+    - "변동성"
+    - "평균 변동 폭"
+    - "돌파"
+    - "수렴"
 
 strategy:
   id: volatility_breakout
@@ -20,23 +20,24 @@ strategy:
       min: 5
       max: 20
       type: int
-      description: "ATR 기간"
+      description: "정규화 ATR 기간"
+    max_natr:
+      default: 3.0
+      min: 1.0
+      max: 10.0
+      type: float
+      description: "변동성 축소 기준 (정규화 ATR %, 이하)"
     breakout_pct:
       default: 3.0
       min: 1.0
       max: 10.0
       type: float
       description: "돌파 기준 %"
-    stop_loss_pct:
-      default: 5.0
-      min: 2
-      max: 15
-      type: float
-      description: "손절 %"
 
   indicators:
-    - id: atr
-      alias: atr
+    # 정규화 ATR = ATR / 종가 × 100 — 변동성 축소를 상수와 비교한다(지표 위 지표 계산 없음).
+    - id: natr
+      alias: natr
       params:
         period: $atr_period
     - id: roc
@@ -47,6 +48,9 @@ strategy:
   entry:
     logic: AND
     conditions:
+      - indicator: natr
+        operator: less_equal
+        value: $max_natr
       - indicator: daily_return
         operator: greater_than
         value: $breakout_pct

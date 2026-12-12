@@ -1,14 +1,14 @@
 version: "1.0"
 
 metadata:
-  name: "이동평균 이격도 (MA Divergence Ratio)"
-  description: "주가가 이동평균 대비 일정 비율 이하로 이격되면 매수, 일정 비율 이상 이격되면 매도"
-  author: "kis_backtest"
+  name: "이동평균 이격도"
+  description: "이격도(현재가 ÷ 20일 이동평균 × 100)가 90 이하로 내려가면 매수, 110 이상으로 오르면 매도"
+  author: "기본 제공"
   tags:
-    - mean_reversion
-    - divergence
-    - sma
-    - ratio
+    - "평균회귀"
+    - "이격"
+    - "이동평균"
+    - "비율"
 
 strategy:
   id: ma_divergence
@@ -21,38 +21,39 @@ strategy:
       max: 60
       type: int
       description: "이동평균 기간"
-    buy_ratio:
-      default: 0.9
-      min: 0.8
-      max: 0.95
+    buy_level:
+      default: 90
+      min: 80
+      max: 95
       type: float
-      description: "매수 이격도 (price/SMA)"
-    sell_ratio:
-      default: 1.1
-      min: 1.05
-      max: 1.2
+      description: "매수 이격도 (이하)"
+    sell_level:
+      default: 110
+      min: 105
+      max: 120
       type: float
-      description: "매도 이격도 (price/SMA)"
+      description: "매도 이격도 (이상)"
 
+  # 이격도 = 현재가 / 이동평균 × 100. 매수·매도 기준을 실제 조건에 쓴다(설명과 실행 일치).
   indicators:
-    - id: sma
-      alias: ma
+    - id: disparity
+      alias: gap
       params:
         period: $period
 
   entry:
     logic: AND
     conditions:
-      - indicator: close
-        operator: less_than
-        compare_to: ma
+      - indicator: gap
+        operator: less_equal
+        value: $buy_level
 
   exit:
     logic: AND
     conditions:
-      - indicator: close
-        operator: greater_than
-        compare_to: ma
+      - indicator: gap
+        operator: greater_equal
+        value: $sell_level
 
 risk:
   stop_loss:
