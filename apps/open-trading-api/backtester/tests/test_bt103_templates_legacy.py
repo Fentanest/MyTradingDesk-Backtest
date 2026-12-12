@@ -64,3 +64,28 @@ def test_report_currency_us_uses_dollar():
 def test_report_currency_kr_uses_won():
     html = render_backtest_report("t", _payload(market="kr"))
     assert "₩" in html and "$1,000" not in html
+
+
+def test_us_export_keeps_four_decimals(tmp_path):
+    import pandas as pd
+
+    from kis_backtest.lean.data_converter import DataConverter
+
+    df = pd.DataFrame({"date": pd.to_datetime(["2024-01-02"]), "open": [123.4567],
+                       "high": [123.4567], "low": [123.4567], "close": [123.4567], "volume": [10]})
+    path = DataConverter.export({"AAPL": df}, str(tmp_path), "us")["AAPL"]
+    assert "123.4567" in path.read_text()
+
+
+def test_equity_curve_dates_are_utc(monkeypatch):
+    import time
+
+    monkeypatch.setenv("TZ", "Pacific/Kiritimati")
+    time.tzset()
+    ts = 1704153600  # 2024-01-02 00:00:00 UTC
+    res = {"charts": {"Strategy Equity": {"series": {"Equity": {"values": [[ts, 1, 1, 1, 1]]}}}}}
+    assert ResultFormatter._convert_equity_curve(res, 1)["dates"] == ["2024-01-02"]
+
+
+def test_usd_keeps_cents():
+    assert "$150.25" in render_backtest_report("t", _payload(market="us", initial_capital=150.25))

@@ -347,7 +347,7 @@ class LeanClient:
             end_date_dt = end_date
 
         # 캐시 디렉토리 (workspace)
-        workspace = Path(self._workspace_dir) / ".lean-workspace"
+        workspace = LeanProjectManager.workspace
         cache_dir = workspace / "data" / "equity" / market_type / "daily"
 
         data_dict = {}

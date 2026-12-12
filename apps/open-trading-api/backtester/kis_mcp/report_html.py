@@ -178,7 +178,7 @@ def _render_curve_svg(
     return "".join(svg)
 
 
-def _render_trades(trades: List[Any], currency: str = "KRW") -> str:
+def _render_trades(trades: list[Any], currency: str = "KRW") -> str:
     if not trades:
         return '<p class="empty">거래 내역이 없습니다.</p>'
 
@@ -242,7 +242,10 @@ def _detect_currency(result_data: dict[str, Any]) -> str:
 def _money(value: Any, signed: bool = False, currency: str = "KRW") -> str:
     number = _float(value)
     symbol = "$" if currency == "USD" else "₩"
-    text = f"{symbol}{abs(number):,.0f}" if abs(number) >= 100 else f"{symbol}{abs(number):,.2f}"
+    if currency == "USD" or abs(number) < 100:
+        text = f"{symbol}{abs(number):,.2f}"
+    else:
+        text = f"{symbol}{abs(number):,.0f}"
     if signed and number > 0:
         return f"+{text}"
     if signed and number < 0:
