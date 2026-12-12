@@ -4,6 +4,7 @@ import fs from "node:fs";
 import ts from "typescript";
 import { ApiError } from "./client";
 import { userMessage } from "./user-message";
+import { resolveBacktestSession, resolveBacktestVenue } from "./backtest-run-check";
 
 // Run the real page code (same extraction approach as qa-b-fix-a.test.ts).
 const source = fs.readFileSync(new URL("../../app/backtest/page.tsx", import.meta.url), "utf8");
@@ -76,7 +77,7 @@ test("LIVE3 F1 a pending new submission no longer points at the previous complet
   const resolved: string[] = [];
   const noop = () => {};
   const bindings: Record<string, unknown> = {
-    ...store, userMessage,
+    ...store, userMessage, resolveBacktestVenue, resolveBacktestSession,
     selectedId: "sma", importedYaml: null, selectedStocks: ["AAPL"], startDate: "2026-09-01", endDate: "2026-09-03",
     broker: "kis_bankis", commissionRate: "", taxRate: "", slippage: "", market: "us", usSession: "regular", venue: "krx",
     interval: "1d", initialCapital: 100000, oosFractionPct: 30, bootstrapSamples: 1000, validationSeed: 42,
