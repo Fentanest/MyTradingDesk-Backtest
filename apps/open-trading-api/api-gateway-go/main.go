@@ -110,16 +110,7 @@ func main() {
 
 	// Core-owned ingestion writer provider adapters. These are service-private
 	// read-only market-data routes and never live below /api.
-	handlers.RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), deps)
-
-	// Catch-all proxy: anything under /api/engine/* goes straight to Rust.
-	app.All("/api/engine/*", func(c *fiber.Ctx) error {
-		path := c.Path()[len("/api/engine"):]
-		if path == "" {
-			path = "/"
-		}
-		return forwardEngine(c, deps.RustEngine, path)
-	})
+	handlers.RegisterCandleIngestion(app.Group("/internal/candle-ingestion", requireInternalIngestionBoundary), deps)
 
 	port := envDefault("PORT", "2997")
 	log.Printf("Starting Go API Gateway on :%s", port)
@@ -149,7 +140,7 @@ func main() {
 
 func gatewayCORS() fiber.Handler {
 	return cors.New(cors.Config{
-		AllowOrigins:     "*",
+		AllowOriginsFunc: isLoopbackOrigin,
 		AllowMethods:     "GET,POST,PUT,DELETE,PATCH,OPTIONS",
 		AllowHeaders:     "Origin,Content-Type,Accept,Authorization,X-User-Id,X-Trade-Mode,X-Execution-Broker,X-Execution-Profile,Idempotency-Key",
 		AllowCredentials: false,
@@ -175,17 +166,4 @@ func defaultDataRoot() string {
 		return filepath.Clean("../.data")
 	}
 	return filepath.Clean(".data")
-}
-
-// forwardEngine is a tiny pass-through proxy used by /api/engine/*.
-func forwardEngine(c *fiber.Ctx, base, path string) error {
-	if base == "" {
-		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": "no upstream"})
-	}
-	url := base + path
-	if q := c.Request().URI().QueryString(); len(q) > 0 {
-		url += "?" + string(q)
-	}
-	c.Request().Header.Set(fiber.HeaderHost, "")
-	return c.Redirect(url, fiber.StatusTemporaryRedirect)
 }

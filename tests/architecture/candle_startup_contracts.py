@@ -59,9 +59,13 @@ def test_gateway_registers_only_fixed_candle_backtest_surface():
     assert "crate::official_calendar::import::producer::start(data_root);" in source(
         "core-engine-rust/src/data_integrity_ledger.rs"
     )
-    assert re.findall(r'app\.(Get|Post|All)\("([^"]+)"', main) == [
-        ("Get", "/metrics"), ("All", "/api/engine/*")
-    ]
+    assert re.findall(r'app\.(Get|Post|All)\("([^"]+)"', main) == [("Get", "/metrics")]
+    assert "/api/engine/*" not in main and "forwardEngine" not in source("api-gateway-go/main.go")
+    assert 'AllowOrigins:     "*"' not in source("api-gateway-go/main.go")
+    assert 'app.Group("/internal/candle-ingestion", requireInternalIngestionBoundary)' in main
+    sec = (ROOT.parent / "web-gateway/nginx.conf").read_text()
+    for needle in ("server_tokens off;", "X-Content-Type-Options", "X-Frame-Options", "Referrer-Policy"):
+        assert needle in sec
     assert 'g.Post("/execute"' not in source("api-gateway-go/handlers/strategies.go")
     assert "RegisterN18Supervised(g, d)" not in source("api-gateway-go/handlers/system_ops.go")
 
