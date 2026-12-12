@@ -337,7 +337,10 @@ func (c *Client) callWithHeadersLimitHook(ctx context.Context, user, mode, metho
 			return nil, nil, fmt.Errorf("kis call: %w", err)
 		}
 
-		respBody, readErr := io.ReadAll(resp.Body)
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+		if readErr == nil && len(respBody) > maxResponseBytes {
+			readErr = fmt.Errorf("kis response exceeds %d bytes", maxResponseBytes)
+		}
 		resp.Body.Close()
 		if readErr != nil {
 			c.metrics.finishSend("read_failure")
@@ -546,3 +549,6 @@ func extractMsgCD(body []byte) string {
 	}
 	return payload.MsgCD
 }
+
+// maxResponseBytes bounds one KIS REST response body.
+const maxResponseBytes = 16 << 20

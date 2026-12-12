@@ -592,10 +592,36 @@ func percentile(samples []uint64, quantile float64) uint64 {
 	return ordered[index]
 }
 
+const (
+	progressEntryTTL   = time.Hour
+	maxProgressEntries = 4096
+)
+
+// pruneProgress drops work-units that were cancelled or failed without a Done
+// report, so c.progress cannot grow for the life of the process.
+func (c *Coordinator) pruneProgress(now time.Time) {
+	for key, p := range c.progress {
+		if now.Sub(p.lastProgressAt) > progressEntryTTL {
+			delete(c.progress, key)
+		}
+	}
+	for len(c.progress) > maxProgressEntries {
+		oldestKey := ""
+		var oldest time.Time
+		for key, p := range c.progress {
+			if oldestKey == "" || p.lastProgressAt.Before(oldest) {
+				oldestKey, oldest = key, p.lastProgressAt
+			}
+		}
+		delete(c.progress, oldestKey)
+	}
+}
+
 func (c *Coordinator) registerExpectedWork(request AcquireRequest, startedAt time.Time) {
 	if strings.TrimSpace(request.WorkUnit) == "" {
 		return
 	}
+	c.pruneProgress(startedAt)
 	key := strings.Join([]string{strings.TrimSpace(request.Caller), strings.TrimSpace(request.TR), strings.TrimSpace(request.WorkUnit)}, "|")
 	progress := c.progress[key]
 	if progress == nil {
@@ -657,6 +683,7 @@ func (c *Coordinator) reportIsRunaway(report Report) bool {
 		return false
 	}
 	now := time.Now()
+	c.pruneProgress(now)
 	key := progressKey(report)
 	if report.Done {
 		delete(c.progress, key)

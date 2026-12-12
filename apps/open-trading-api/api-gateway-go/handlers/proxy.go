@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"fmt"
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/proxy"
 	"io"
@@ -149,9 +150,15 @@ func doForwardWithHTTPClient(
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProxyResponseBytes+1))
 	if err != nil {
 		return 0, nil, nil, false, err
 	}
+	if len(body) > maxProxyResponseBytes {
+		return 0, nil, nil, false, fmt.Errorf("upstream response exceeds %d bytes", maxProxyResponseBytes)
+	}
 	return resp.StatusCode, resp.Header.Clone(), body, false, nil
 }
+
+// maxProxyResponseBytes bounds a forwarded upstream response (PDF/large JSON allowed).
+const maxProxyResponseBytes = 32 << 20
