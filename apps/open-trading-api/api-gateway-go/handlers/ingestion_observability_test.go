@@ -259,3 +259,34 @@ func TestObservationColdDeadlineAndUnavailable(t *testing.T) {
 		t.Fatal("unknown availability accepted")
 	}
 }
+
+func TestBT70B3TimeframeProgressProxyRejectsQuery(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/api/candles/ingestion/timeframe-progress" || r.URL.RawQuery != "" {
+			t.Errorf("unexpected upstream %s?%s", r.URL.Path, r.URL.RawQuery)
+		}
+		io.WriteString(w, `{"schema_version":1,"markets":[]}`)
+	}))
+	defer upstream.Close()
+	app := fiber.New()
+	RegisterCandleIngestionPublic(app.Group("/api/candles/ingestion"), &Deps{RustEngine: upstream.URL})
+	response, err := app.Test(httptest.NewRequest("GET", "/api/candles/ingestion/timeframe-progress?limit=1", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != 400 || calls.Load() != 0 {
+		t.Fatalf("query accepted: %d calls=%d", response.StatusCode, calls.Load())
+	}
+	response, err = app.Test(httptest.NewRequest("GET", "/api/candles/ingestion/timeframe-progress", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	if response.StatusCode != 200 || !strings.Contains(string(body), `"schema_version":1`) {
+		t.Fatalf("proxy failed: %d %s", response.StatusCode, body)
+	}
+}
