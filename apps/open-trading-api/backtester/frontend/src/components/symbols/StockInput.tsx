@@ -7,6 +7,7 @@ import {
   getSymbolByCode,
   getMasterStatus,
 } from "@/lib/api/symbols";
+import { mapWithConcurrency } from "@/lib/api/symbol-names-cache";
 import {
   listBacktesterWorkspaceStocks,
   syncBacktesterWorkspaceStocks,
@@ -121,13 +122,9 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
   const resolveMultipleNames = useCallback(
     async (codes: string[]) => {
       const resolved: Record<string, string> = {};
-      // 순차 호출 (rate limit 준수)
-      for (const code of codes) {
-        const name = await resolveStockName(code);
-        if (name) {
-          resolved[code] = name;
-        }
-      }
+      // 동시 4건 제한 (rate limit 준수)
+      const names = await mapWithConcurrency(codes, 4, resolveStockName);
+      codes.forEach((code, i) => { const name = names[i]; if (name) resolved[code] = name; });
       return resolved;
     },
     [resolveStockName],
@@ -152,12 +149,10 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
     setPopularStocks([]);
     async function loadPopular() {
       try {
+        const codes = POPULAR_CODES[market];
+        const names = await mapWithConcurrency(codes, 4, resolveStockName, () => cancelled);
         const resolved: StockWithName[] = [];
-        for (const code of POPULAR_CODES[market]) {
-          if (cancelled) return;
-          const name = await resolveStockName(code);
-          if (name) resolved.push({ code, name });
-        }
+        codes.forEach((code, i) => { const name = names[i]; if (name) resolved.push({ code, name }); });
         if (!cancelled) setPopularStocks(resolved);
       } catch {
         // 마스터파일 미수집 시 빈 배열 유지

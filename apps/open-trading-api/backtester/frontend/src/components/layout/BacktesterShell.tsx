@@ -121,8 +121,13 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
           return <Link key={item.href} href={item.href}
             className={`ds-backtester-mobile-nav-item ds-m-nav-item${active ? " is-active" : ""}`}
             aria-current={active ? "page" : undefined}>
-            <item.icon className="ds-icon ds-icon--md" />
-            <span>{item.label}{badge(item.href)}</span>
+            <span style={{ position: "relative", display: "inline-flex" }}>
+              <item.icon className="ds-icon ds-icon--md" />
+              {item.href === "/provider-bad-rows" && (unhandled ?? 0) > 0
+                ? <span className="ds-badge ds-badge--down" style={{ position: "absolute", top: -6, right: -10 }} aria-label={`미처리 ${unhandled}건`}>{unhandled}</span>
+                : null}
+            </span>
+            <span>{item.label}</span>
           </Link>;
         })}
       </nav>
