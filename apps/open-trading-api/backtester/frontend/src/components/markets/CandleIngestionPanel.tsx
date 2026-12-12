@@ -331,7 +331,7 @@ export function CandleIngestionPanel() {
 
         <IngestionObservationCards observations={status} freshness={observationFreshness} />
 
-        <CoordinateIssuesPanel observations={status} freshness={observationFreshness} />
+        <CoordinateIssuesPanel observations={status} freshness={observationFreshness} operatorToken={operatorToken} />
 
         <section className="ds-card" style={sectionStyle}>
           <div>
