@@ -1402,22 +1402,7 @@ impl Query {
                     "none",
                 ]
                 .contains(&value.as_str()),
-                "error_class" => [
-                    "none",
-                    "recovery_conflict",
-                    "basis_mismatch",
-                    "provider_global",
-                    "provider_response_invalid",
-                    "provider_transient",
-                    "credential_unavailable",
-                    "nonpositive_price",
-                    "provider_empty",
-                    "integrity_rejected",
-                    "fallback_unsupported",
-                    "retry_exhausted",
-                    "label_unverified",
-                ]
-                .contains(&value.as_str()),
+                "error_class" => crate::ingestion_observability::ERRORS.contains(&value.as_str()),
                 _ => true,
             };
             if !valid {
@@ -4121,6 +4106,114 @@ mod tests {
         );
         let bad_err = load_members(root_str, "us_incremental").err().unwrap();
         assert_eq!((bad_err.0, bad_err.1), ("invalid", "invalid_source"));
+    }
+
+    #[test]
+    fn bt63_error_class_query_accepts_every_observability_error_and_rejects_unknown() {
+        assert!(crate::ingestion_observability::ERRORS.contains(&"generation_busy"));
+        for class in crate::ingestion_observability::ERRORS {
+            let query = Query::parse(Some(&format!("owner=us_incremental&error_class={class}")))
+                .unwrap_or_else(|_| panic!("error_class {class} must be accepted"));
+            assert_eq!(query.filters.get("error_class").map(String::as_str), Some(*class));
+        }
+        for bad in ["not_a_real_error_class", "Generation_Busy", "GENERATION_BUSY", " generation_busy", "generation_busy ", ""] {
+            let raw = format!("owner=us_incremental&error_class={}", bad.replace(' ', "%20"));
+            assert!(Query::parse(Some(&raw)).is_err(), "error_class {bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn bt63_expected_coordinates_filters_rows_by_generation_busy() {
+        let dir = crate::test_temp::TestTempDir::new("bt63-generation-busy");
+        let root = dir.to_path_buf();
+        let root_str = root.to_str().unwrap();
+        let store = crate::series_ledger_store::test_owner(&root);
+        let due = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let mut plan = crate::candle_due::BoundaryPlan::default();
+        plan.decisions.insert(
+            "D".into(),
+            crate::candle_due::Decision::Due {
+                period: crate::candle_expectations::PeriodKey {
+                    timeframe: crate::candle_expectations::Timeframe::D,
+                    venue: "us".into(),
+                    physical_ts: 0,
+                    label: "2026-12-10".into(),
+                    first_trading_date: due,
+                    last_trading_date: due,
+                    state: crate::candle_expectations::PeriodState::Closed,
+                    forming_reason: None,
+                    settlement_at: 0,
+                },
+                proof: crate::candle_expectations::CalendarEvidence {
+                    candle_slot_contract_sha256: "c".into(),
+                    provider_fixture_sha256: "f".into(),
+                    proof_id: "p".into(),
+                    dates: vec![],
+                },
+            },
+        );
+        let sk_a = "cik-0001551950__s-S000097584__c-C000267034";
+        let sk_b = "fb__exch-AMS__sym-AAAC__g-001";
+        let leg = |sk: &str| {
+            json!({
+                "symbol":{"symbol":"AAAC","exchange":"NAS","exchcd":"82","active":true,"source":[]},
+                "period":"D","security_key":sk,"tier":"Hot","daily_back_days":1,"target_date":"2026-12-09",
+                "bucket_id":bucket("2026-12-09", "D").unwrap()
+            })
+        };
+        let legs = vec![leg(sk_a), leg(sk_b)];
+        let state = |err: &str| {
+            json!({
+                "campaign_id": "us-equity-2026-12-10-live",
+                "symbol": "AAAC", "timeframe": "D", "bucket_id": "2026-12-09",
+                "execution_state": "settled", "coverage_state": "missing_retryable",
+                "source": "ls", "ls_attempts": 1, "kis_attempts": 0,
+                "next_retry_at": null, "last_error_class": err, "proof_ids": []
+            })
+        };
+        let hash = sha(&serde_json::to_vec(&legs).unwrap());
+        let manifest = serde_json::to_vec(&(json!({}), legs.clone())).unwrap();
+        let reference = sha(&manifest);
+        let campaigns_dir = root.join("candle-store/update-campaigns");
+        std::fs::create_dir_all(&campaigns_dir).unwrap();
+        std::fs::write(campaigns_dir.join(format!("{reference}.json")), manifest).unwrap();
+        let mut cp = serde_json::to_value(crate::us_candle_store::UsUpdateState::default()).unwrap();
+        cp["campaign_id"] = json!("us-equity-2026-12-10-live");
+        cp["target_date"] = json!("2026-12-10");
+        cp["started_at"] = json!("2026-12-11T11:01:56.064505720+00:00");
+        cp["updated_at"] = json!("2026-12-11T17:10:06.170671411+00:00");
+        cp["frozen_work_ref"] = json!(reference);
+        cp["denominator"] = json!({
+            "frozen_at": "2026-12-11T11:01:56.064505720+00:00",
+            "universe_hash": "a".repeat(64), "roster_hashes": {},
+            "listing_validity_hash": "b".repeat(64),
+            "coordinates_hash": hash, "coordinates_count": 2,
+        });
+        cp["legs_total"] = json!(2);
+        cp["unresolved_count"] = json!(2);
+        cp["boundary_plan"] = serde_json::to_value(&plan).unwrap();
+        cp["isolated"] = json!({
+            format!("us:regular:AAAC:{sk_a}:D:2026-12-09"): {"leg": legs[0], "state": state("generation_busy")},
+            format!("us:regular:AAAC:{sk_b}:D:2026-12-09"): {"leg": legs[1], "state": state("provider_transient")},
+        });
+        n7s9_2g_write(root.join("candle-store/_us_update.json"), cp.to_string().as_bytes());
+
+        let page_for = |raw: &str| {
+            let query = Query::parse(Some(raw)).unwrap();
+            let block = build_block(root_str, store.clone(), &query, "bt63", 0).unwrap();
+            ExpectedCoordinateCache::default().page(&query, block, root_str).unwrap()
+        };
+        let all = page_for("owner=us_incremental&limit=20");
+        assert_eq!(all["total"], 2);
+        let busy = page_for("owner=us_incremental&limit=20&error_class=generation_busy");
+        assert_eq!(busy["total"], 1);
+        let rows = busy["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["identity"]["security_key"], sk_a);
+        assert_eq!(rows[0]["reported"]["last_error_class"], "generation_busy");
+        let transient = page_for("owner=us_incremental&limit=20&error_class=provider_transient");
+        assert_eq!(transient["total"], 1);
+        assert_eq!(transient["rows"][0]["identity"]["security_key"], sk_b);
     }
 
     #[tokio::test]
