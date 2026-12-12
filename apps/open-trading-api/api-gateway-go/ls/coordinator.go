@@ -87,7 +87,10 @@ func (c *Client) executeV2(ctx context.Context, profile, tr, lane, cursor, conti
 			}
 			return nil, fmt.Errorf("LS coordinator v2 execute: %w", err)
 		}
-		payload, readErr := io.ReadAll(resp.Body)
+		payload, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+		if readErr == nil && len(payload) > maxResponseBytes {
+			readErr = fmt.Errorf("response exceeds %d bytes", maxResponseBytes)
+		}
 		_ = resp.Body.Close()
 		if readErr != nil {
 			lastErr = fmt.Errorf("LS coordinator v2 response read: %w", readErr)
@@ -132,3 +135,6 @@ func (c *Client) executeV2(ctx context.Context, profile, tr, lane, cursor, conti
 func laneForTR(string) string {
 	return "interactive-market-data"
 }
+
+// maxResponseBytes bounds one LS coordinator v2 execute response.
+const maxResponseBytes = 16 << 20

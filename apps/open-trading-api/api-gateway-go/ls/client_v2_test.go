@@ -72,3 +72,13 @@ func TestLSBusinessResponseRequiresProviderCodeAndTRSpecificOutBlock(t *testing.
 		t.Fatalf("typed provider no-data rejected: %v", err)
 	}
 }
+
+func TestBT102OversizedCoordinatorResponseIsExplicitError(t *testing.T) {
+	client := v2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(make([]byte, maxResponseBytes+1))
+	})
+	_, _, err := client.CallWithContinuation(context.Background(), "prod", "/ignored", "t1102", map[string]any{"t1102InBlock": map[string]any{"shcode": "005930"}}, "")
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("want explicit size error, got %v", err)
+	}
+}

@@ -214,8 +214,11 @@ func (t *traceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		_ = t.record(map[string]any{"phase": "transport_unknown", "physical_http": "unknown"})
 		return nil, errors.New("coordinator transport outcome unknown")
 	}
-	payload, readErr := io.ReadAll(response.Body)
+	payload, readErr := io.ReadAll(io.LimitReader(response.Body, maxCoordinatorResponseBytes+1))
 	_ = response.Body.Close()
+	if readErr == nil && len(payload) > maxCoordinatorResponseBytes {
+		readErr = errors.New("coordinator response too large")
+	}
 	response.Body = io.NopCloser(bytes.NewReader(payload))
 	if readErr != nil {
 		_ = t.record(map[string]any{"phase": "response_unknown", "physical_http": "unknown"})
@@ -306,3 +309,5 @@ func main() {
 	defer cancel()
 	os.Exit(run(ctx, os.Args[1:], os.Stdout))
 }
+
+const maxCoordinatorResponseBytes = 16 << 20
