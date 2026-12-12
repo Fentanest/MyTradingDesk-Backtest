@@ -1677,26 +1677,6 @@ fn rsi_divergence_signal(
     out
 }
 
-#[cfg(test)]
-pub fn rsi_divergence_bull(
-    values: &[f64],
-    period: usize,
-    pivot_span: usize,
-    lookback: usize,
-) -> Vec<f64> {
-    rsi_divergence_signal(values, period, pivot_span, lookback, true)
-}
-
-#[cfg(test)]
-pub fn rsi_divergence_bear(
-    values: &[f64],
-    period: usize,
-    pivot_span: usize,
-    lookback: usize,
-) -> Vec<f64> {
-    rsi_divergence_signal(values, period, pivot_span, lookback, false)
-}
-
 fn stochastic_divergence_signal(
     candles: &[Candle],
     k_period: usize,
