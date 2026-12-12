@@ -88,7 +88,7 @@ test("OBS-W23 좌표 단위 보류 목록: 칩·필터·2쪽 cursor·구 응답�
   await expect(panel(page).getByText("보류 항목 2건")).toBeVisible();
   expect(requests.at(-1)!.searchParams.get("issue_kind")).toBe("kis_scale_mismatch");
   // 처리 버튼·토큰 입력 없음(패널 안)
-  await expect(panel(page).getByText("이 화면에서는 처리할 수 없습니다")).toBeVisible();
+  await expect(panel(page).getByText("재수집은 운영자 토큰 입력 후 사용할 수 있습니다.")).toBeVisible();
   await expect(panel(page).locator("input[type=password]")).toHaveCount(0);
   await expect(panel(page).getByRole("button", { name: /다시 수집|재수집|처리$/ })).toHaveCount(0);
 });
