@@ -283,8 +283,9 @@ pub struct RiskConfig {
     pub activation_profit_pct: Option<f64>,
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
-    pub percent: f64,
+    /// 켜진(`enabled`) 블록은 정규화가 존재를 보장한다. 생략이 무음 `0.0` 이 되지 않게 Option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
     /// 손절 기준. `entry_pct`(진입가 대비, 기본) | `equity_pct`(총자본 대비).
     /// 손절에만 의미가 있고 다른 규칙은 무시한다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -545,7 +546,7 @@ pub fn validate(s: &KisStrategy) -> ValidationReport {
             ("risk.break_even", risk.break_even.as_ref()),
         ] {
             if let Some(cfg) = config {
-                if cfg.enabled && cfg.percent < 0.0 {
+                if cfg.enabled && cfg.percent.is_some_and(|p| p < 0.0) {
                     errors.push(format!(
                         "{label}.percent must be nonnegative when enabled"
                     ));
@@ -637,6 +638,7 @@ pub fn runtime_graph_limitations(s: &KisStrategy) -> Vec<String> {
                     "stop_loss"
                         | "take_profit"
                         | "trailing_stop"
+                        | "break_even"
                         | "time_stop"
                         | "time_window_guard"
                 ) {
@@ -672,7 +674,7 @@ pub fn runtime_graph_limitations(s: &KisStrategy) -> Vec<String> {
     }
     if unsupported_risk_nodes > 0 {
         warnings.push(format!(
-            "graph contains {unsupported_risk_nodes} unsupported risk node(s); native rules today are stop_loss/take_profit/trailing_stop/time_stop/time_window_guard"
+            "graph contains {unsupported_risk_nodes} unsupported risk node(s); native rules today are stop_loss/take_profit/trailing_stop/break_even/time_stop/time_window_guard"
         ));
     }
     if unsupported_flows > 0 {
@@ -709,7 +711,43 @@ fn validate_graph_contract(s: &KisStrategy, errors: &mut Vec<String>, warnings: 
     validate_graph_entrypoints(graph, errors, warnings);
     validate_graph_nodes(graph, &param_group_ids, s.strategy.state.as_ref(), errors);
     validate_graph_edges(graph, errors);
+    validate_graph_risk_node_pairing(s, graph, errors);
     warnings.extend(runtime_graph_limitations(s));
+}
+
+/// #130: 그래프 `risk` 노드는 짝이 되는 설정(`risk.<rule>` 활성 또는 노드 자체 값)이 있어야 한다.
+fn validate_graph_risk_node_pairing(s: &KisStrategy, graph: &StrategyGraph, errors: &mut Vec<String>) {
+    let enabled = |config: Option<&RiskConfig>| {
+        config.is_some_and(|c| c.enabled && c.percent.is_some())
+    };
+    let risk = s.risk.as_ref();
+    // 나가는 간선이 없는 risk 노드(빌더의 표시용 `risk_rules`)는 주문을 일으키거나 막지 못한다.
+    let edge_sources = graph.edges.iter().map(|e| e.source.as_str()).collect::<HashSet<_>>();
+    for node in graph.nodes.iter().filter(|n| n.kind == "risk" && edge_sources.contains(n.id.as_str())) {
+        let rule = yaml_string(node.data.get("rule"));
+        let paired = match rule.as_deref() {
+            Some("stop_loss") => enabled(risk.and_then(|r| r.stop_loss.as_ref())),
+            Some("take_profit") => enabled(risk.and_then(|r| r.take_profit.as_ref())),
+            Some("trailing_stop") => enabled(risk.and_then(|r| r.trailing_stop.as_ref())),
+            Some("break_even") => enabled(risk.and_then(|r| r.break_even.as_ref())),
+            Some("time_stop") => node
+                .data
+                .get("max_bars")
+                .and_then(YamlValue::as_f64)
+                .is_some_and(|v| v.is_finite() && v >= 1.0),
+            Some("time_window_guard") => ["after", "before"]
+                .iter()
+                .any(|k| yaml_string(node.data.get(*k)).is_some()),
+            _ => false,
+        };
+        if !paired {
+            errors.push(format!(
+                "RISK_NODE_CONFIG_MISSING: strategy.graph.nodes.{}: rule={}",
+                node.id,
+                rule.as_deref().unwrap_or("<missing>")
+            ));
+        }
+    }
 }
 
 fn collect_param_group_ids(raw: Option<&YamlValue>, errors: &mut Vec<String>) -> HashSet<String> {
@@ -1215,6 +1253,118 @@ strategy:
             .all(|message| !message.contains("trend") && !message.contains("sma")));
     }
 
+    fn doc_with(strategy_extra: &str, risk: &str, graph: &str) -> String {
+        format!(
+            r#"
+version: "1.2"
+metadata:
+  name: "t"
+strategy:
+  id: "t"
+  category: "test"
+{strategy_extra}{graph}  entry:
+    logic: "AND"
+    conditions:
+      - indicator: "close"
+        operator: "greater_than"
+        value: 0
+{risk}"#
+        )
+    }
+
+    fn parse_err(yaml: &str) -> String {
+        match parse_yaml_str(yaml) {
+            Ok(_) => panic!("expected rejection"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    /// #130: position_sizing 은 생략·null 만 미지정. 오타·누락·모순은 조용한 None 이 아니라 거절.
+    #[test]
+    fn position_sizing_is_fail_closed_when_present() {
+        let ok = |extra: &str| parse_yaml_str(&doc_with(extra, "", "")).unwrap_or_else(|e| panic!("{extra}: {e}"));
+        assert!(ok("").strategy.position_sizing.is_none());
+        assert!(ok("  position_sizing: null\n").strategy.position_sizing.is_none());
+        ok("  position_sizing:\n    basis: capital_pct\n    value: 10\n");
+        ok("  position_sizing:\n    fixed_cash: 1000\n");
+        for (extra, expect) in [
+            ("  position_sizing: [1]\n", "EXECUTION_TYPE_MISMATCH: strategy.position_sizing: expected mapping"),
+            ("  position_sizing:\n    basis: equity_percent\n    value: 10\n", "POSITION_SIZING_INVALID: strategy.position_sizing.basis"),
+            ("  position_sizing:\n    basis: equity_pct\n    value: 0\n", "POSITION_SIZING_INVALID: strategy.position_sizing.value"),
+            ("  position_sizing:\n    basis: equity_pct\n", "POSITION_SIZING_INVALID: strategy.position_sizing.value"),
+            ("  position_sizing:\n    value: 10\n", "POSITION_SIZING_INVALID: strategy.position_sizing.basis"),
+            ("  position_sizing: {}\n", "POSITION_SIZING_INVALID: strategy.position_sizing.basis"),
+            ("  position_sizing:\n    fixed_cash: -5\n", "POSITION_SIZING_INVALID: strategy.position_sizing.fixed_cash"),
+            ("  position_sizing:\n    fixed_cash: 1000\n    value: 5\n", "POSITION_SIZING_INVALID: strategy.position_sizing.basis"),
+        ] {
+            let err = parse_err(&doc_with(extra, "", ""));
+            assert!(err.contains(expect), "{extra:?} -> {err}");
+        }
+    }
+
+    /// #130: 존재하는 risk 블록은 enabled 필수, 켜졌으면 percent 필수, basis 는 별칭 표 안.
+    #[test]
+    fn risk_blocks_are_fail_closed_when_present() {
+        let risk = |body: &str| doc_with("", &format!("risk:\n{body}"), "");
+        parse_yaml_str(&risk("  stop_loss:\n    enabled: true\n    percent: 5\n    basis: account_pct\n")).expect("alias ok");
+        parse_yaml_str(&risk("  stop_loss:\n    enabled: false\n")).expect("disabled without percent ok");
+        for (body, expect) in [
+            ("  stop_loss:\n    percent: 5\n", "RISK_FIELD_INVALID: risk.stop_loss.enabled"),
+            ("  take_profit: {}\n", "RISK_FIELD_INVALID: risk.take_profit.enabled"),
+            ("  stop_loss:\n    enabled: true\n", "RISK_FIELD_INVALID: risk.stop_loss.percent"),
+            ("  trailing_stop:\n    enabled: true\n", "RISK_FIELD_INVALID: risk.trailing_stop.percent"),
+            ("  break_even:\n    enabled: true\n    percent: 1\n    basis: moon\n", "RISK_FIELD_INVALID: risk.break_even.basis"),
+            ("  stop_loss:\n    enabled: true\n    percent: -1\n", "RISK_FIELD_INVALID: risk.stop_loss.percent"),
+        ] {
+            let err = parse_err(&risk(body));
+            assert!(err.contains(expect), "{body:?} -> {err}");
+        }
+    }
+
+    /// #130: 청산 판정에 쓰이는(나가는 간선이 있는) 그래프 risk 노드는 짝 설정이 있어야 한다.
+    #[test]
+    fn graph_risk_nodes_require_their_pairing() {
+        let graph = |rule: &str, data: &str| {
+            format!(
+                "  graph:\n    nodes:\n      - id: t\n        kind: trigger\n        data: {{trigger: bar_close}}\n      - id: r\n        kind: risk\n        data: {{{rule}{data}}}\n      - id: s\n        kind: action\n        data: {{action: sell}}\n    edges:\n      - {{id: e1, source: t, target: r}}\n      - {{id: e2, source: r, target: s, branch: \"true\"}}\n"
+            )
+        };
+        let report = |risk: &str, g: &str| validate(&parse_yaml_str(&doc_with("", risk, g)).expect("parse"));
+        let risk_sl = "risk:\n  stop_loss:\n    enabled: true\n    percent: 5\n";
+        let paired = report(risk_sl, &graph("rule: stop_loss", ""));
+        assert!(paired.valid, "paired: {:?}", paired.errors);
+        let timed = report("", &graph("rule: time_stop", ", max_bars: 3"));
+        assert!(timed.valid, "time_stop with max_bars: {:?}", timed.errors);
+        for (risk, g, label) in [
+            ("", graph("rule: stop_loss", ""), "stop_loss unpaired"),
+            ("risk:\n  break_even:\n    enabled: false\n", graph("rule: break_even", ""), "break_even disabled"),
+            ("", graph("rule: time_stop", ", max_bars: 0"), "time_stop max_bars 0"),
+            ("", graph("rule: time_window_guard", ""), "guard without bounds"),
+            ("", graph("rule: bogus", ""), "unknown rule"),
+            ("", graph("max_bars: 3", ""), "missing rule"),
+        ] {
+            let r = report(risk, &g);
+            assert!(!r.valid && r.errors.iter().any(|e| e.contains("RISK_NODE_CONFIG_MISSING")), "{label} -> {:?}", r.errors);
+        }
+    }
+
+    /// 운영 코드의 별칭 상수는 WTS·BT 공유 정본 contracts/strategy/defaults.json 과 100% 같아야 한다.
+    #[test]
+    fn alias_constants_match_the_shared_defaults_contract() {
+        let defaults: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contracts/strategy/defaults.json"
+        ))
+        .expect("defaults.json");
+        let table = |name: &str| -> std::collections::BTreeMap<String, String> {
+            defaults[name].as_object().expect(name).iter()
+                .map(|(k, v)| (k.clone(), v.as_str().expect("alias").to_string())).collect()
+        };
+        let consts = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(consts(normalization::POSITION_SIZING_ALIASES), table("position_sizing_aliases"));
+        assert_eq!(consts(normalization::STOP_LOSS_BASIS_ALIASES), table("stop_loss_basis_aliases"));
+        assert_eq!(normalization::STOP_LOSS_BASIS_DEFAULT, defaults["stop_loss_basis_default"].as_str().unwrap());
+    }
+
     #[test]
     fn parse_disabled_risk_without_percent() {
         let yaml = r#"
@@ -1239,8 +1389,8 @@ risk:
 
         let parsed = parse_yaml_str(yaml).expect("parse disabled risk");
         let risk = parsed.risk.expect("risk");
-        assert_eq!(risk.stop_loss.expect("stop loss").percent, 0.0);
-        assert_eq!(risk.trailing_stop.expect("trailing stop").percent, 0.0);
+        assert!(risk.stop_loss.expect("stop loss").percent.is_none());
+        assert!(risk.trailing_stop.expect("trailing stop").percent.is_none());
     }
 
     #[test]

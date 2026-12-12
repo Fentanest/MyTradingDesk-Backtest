@@ -447,6 +447,90 @@ fn normalize_document_impl(doc: &mut Value, strict: bool) -> Result<()> {
         }
     }
     validate_spl_fields(doc)?;
+    validate_sizing_and_risk_blocks(doc)?;
+    Ok(())
+}
+
+/// `contracts/strategy/defaults.json` 의 별칭 표(WTS·BT 공유 정본). 운영 이미지는 저장소
+/// 루트 계약 폴더를 빌드 문맥에 담지 않아 상수로 두고, 계약 시험이 파일과 일치를 강제한다.
+pub(crate) const STOP_LOSS_BASIS_DEFAULT: &str = "entry_pct";
+pub(crate) const STOP_LOSS_BASIS_ALIASES: &[(&str, &str)] = &[
+    ("entry_pct", "entry_pct"),
+    ("equity_pct", "equity_pct"),
+    ("capital_pct", "equity_pct"),
+    ("account_pct", "equity_pct"),
+];
+pub(crate) const POSITION_SIZING_ALIASES: &[(&str, &str)] = &[
+    ("equity_pct", "equity_pct"),
+    ("capital_pct", "equity_pct"),
+    ("cash_pct", "cash_pct"),
+    ("available_cash_pct", "cash_pct"),
+    ("fixed_cash", "fixed_cash"),
+    ("fixed_amount", "fixed_cash"),
+    ("fixed_qty", "fixed_qty"),
+    ("fixed_quantity", "fixed_qty"),
+    ("risk_pct", "risk_pct"),
+];
+
+fn canonical_alias(table: &'static [(&str, &str)], raw: &str) -> Option<&'static str> {
+    let key = raw.trim().to_ascii_lowercase();
+    table.iter().find(|(alias, _)| *alias == key).map(|(_, canonical)| *canonical)
+}
+pub(crate) fn canonical_sizing_basis(raw: &str) -> Option<&'static str> {
+    canonical_alias(POSITION_SIZING_ALIASES, raw)
+}
+pub(crate) fn canonical_stop_loss_basis(raw: &str) -> Option<&'static str> {
+    canonical_alias(STOP_LOSS_BASIS_ALIASES, raw)
+}
+
+fn positive_finite(value: &Value) -> bool {
+    value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
+}
+
+/// #130: `strategy.position_sizing`·`risk.*` 블록의 누락·오타를 조용한 기본값 대신 거절한다.
+/// 기존 검사(F18 순서)가 모두 끝난 뒤에만 돈다.
+fn validate_sizing_and_risk_blocks(doc: &Value) -> Result<()> {
+    let sizing = &doc["strategy"]["position_sizing"];
+    if !sizing.is_null() {
+        if !sizing.is_mapping() {
+            return Err("EXECUTION_TYPE_MISMATCH: strategy.position_sizing: expected mapping".into());
+        }
+        let invalid = |field: &str| format!("POSITION_SIZING_INVALID: strategy.position_sizing.{field}");
+        let (cash, basis, value) = (&sizing["fixed_cash"], &sizing["basis"], &sizing["value"]);
+        if !cash.is_null() && !positive_finite(cash) {
+            return Err(invalid("fixed_cash"));
+        }
+        if !basis.is_null() && !basis.as_str().is_some_and(|b| canonical_sizing_basis(b).is_some()) {
+            return Err(invalid("basis"));
+        }
+        if !value.is_null() && !positive_finite(value) {
+            return Err(invalid("value"));
+        }
+        // basis 와 value 는 짝이다. fixed_cash 가 있어도 한쪽만 있으면 모순이다.
+        if basis.is_null() && (!value.is_null() || cash.is_null()) {
+            return Err(invalid("basis"));
+        }
+        if value.is_null() && !basis.is_null() {
+            return Err(invalid("value"));
+        }
+    }
+    let risk = &doc["risk"];
+    for block in ["stop_loss", "take_profit", "trailing_stop", "break_even"] {
+        let config = &risk[block];
+        if config.is_null() {
+            continue;
+        }
+        let invalid = |field: &str| format!("RISK_FIELD_INVALID: risk.{block}.{field}");
+        match config["enabled"].as_bool() {
+            None => return Err(invalid("enabled")),
+            Some(true) if config["percent"].is_null() => return Err(invalid("percent")),
+            _ => {}
+        }
+        let basis = &config["basis"];
+        if !basis.is_null() && !basis.as_str().is_some_and(|b| canonical_stop_loss_basis(b).is_some()) {
+            return Err(invalid("basis"));
+        }
+    }
     Ok(())
 }
 

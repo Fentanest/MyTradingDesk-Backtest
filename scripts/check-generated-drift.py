@@ -38,6 +38,7 @@ EXPECTED_GENERATED_PATHS = (
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/strategy/constants.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/strategy/file-types.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/strategy/fixtures/scope-counterexample.yaml",
+    "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/strategy/importError.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/strategy/movingAverageValidation.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/strategy/param-ref-cases.json",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/strategy/param-reference-fixture.ts",
