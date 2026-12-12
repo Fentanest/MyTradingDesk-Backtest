@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 # 1. 의존성 설치 단계
-FROM node:20-alpine AS deps
+FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS deps
 RUN apk add --no-cache libc6-compat
 WORKDIR /app
 COPY package.json package-lock.json* ./
@@ -11,7 +11,7 @@ RUN \
   fi
 
 # 2. 빌드 단계
-FROM node:20-alpine AS builder
+FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS builder
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
@@ -36,7 +36,7 @@ RUN mkdir -p public
 RUN npm run build
 
 # 3. 런타임 이미지 (Next.js standalone)
-FROM node:20-alpine AS runner
+FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS runner
 ARG VCS_REF="unversioned"
 LABEL org.opencontainers.image.revision="${VCS_REF}"
 WORKDIR /app

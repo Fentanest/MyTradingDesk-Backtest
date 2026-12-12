@@ -58,6 +58,8 @@ def test_compose_healthcheck_inventory_and_policy_are_explicit() -> None:
         assert marker in _health_command(probed[name]), name
 
     assert set(probed) == set(readiness_paths) | set(preserved_probes)
+    # nxt-archiver 는 HTTP 서버가 없는 상주 일일 스케줄러 데몬(nxt-archive-daily.py)이라 검사할
+    # 응답 경로가 없고, 프로세스 생존은 `restart: unless-stopped` 가 관할한다(총괄 승인).
     assert "healthcheck" not in services["nxt-archiver"]
 
 

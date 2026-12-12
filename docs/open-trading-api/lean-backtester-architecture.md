@@ -7,7 +7,7 @@
 - 사용자 UI는 `backtester-ui`(internal `3000`)입니다.
 - 외부 API 진입점은 `api-gateway`(`2997`)입니다.
 - 백테스트 잡 관리와 저장 캔들을 Lean 형식으로 투영하는 일은 `lean-backtester`가 담당합니다.
-- 실제 알고리즘 실행 엔진은 공식 Docker 이미지 `quantconnect/lean:latest`입니다.
+- 실제 알고리즘 실행 엔진은 공식 Docker 이미지 `quantconnect/lean@sha256:a6dae7702a0762f3f6d7a9754c4e53e53b92f80a49db50161fed8e5dd94eaae4`입니다.
 - `core-engine-rust`는 캔들 수집·저장과 Rust 재생 엔진을 담당합니다. 주문·계좌 런타임은 제거됐습니다.
 
 ## 현재 실행 흐름
@@ -30,7 +30,7 @@ lean-backtester (8002, internal)
   - Docker daemon에 quantconnect/lean 실행 요청
         |
         v
-quantconnect/lean:latest
+quantconnect/lean@sha256:a6dae7702a0762f3f6d7a9754c4e53e53b92f80a49db50161fed8e5dd94eaae4
   - 공식 Lean 엔진
   - statistics / charts / orders JSON 생성
 ```
@@ -131,7 +131,7 @@ Rust의 국장 로더는 요청 `venue`의 store 축을 읽습니다. 미장 기
 
 `lean-backtester`는 내부적으로 다시 Docker를 호출합니다. 그래서 compose에서 아래가 필요합니다.
 
-- `LEAN_ENGINE_IMAGE=quantconnect/lean:latest`
+- `LEAN_ENGINE_IMAGE=quantconnect/lean@sha256:a6dae7702a0762f3f6d7a9754c4e53e53b92f80a49db50161fed8e5dd94eaae4`
 - `LEAN_BACKTEST_TIMEOUT_SECONDS=900`
 - `LEAN_IMAGE_PULL_TIMEOUT_SECONDS=1800`
 - `LEAN_MAX_CONCURRENT_RUNS=2` (서비스별 `1~8`로 제한)
