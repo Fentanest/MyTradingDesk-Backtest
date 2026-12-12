@@ -892,49 +892,16 @@ fn inc_wal_r11_new_coordinate_weekend_writes_pass_preflight() {
 
 #[test]
 fn inc_wal_r8_five_operational_shapes_redo_and_ready() {
-    use crate::data_integrity_ledger::{
-        CALENDAR_BEFORE_COVERAGE, US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE,
-    };
     let (data, handle) = empty_store();
     weekday_calendar(&data, "20120103");
     let cases = [
-        (
-            "D",
-            "FEZ",
-            "2011-01-03T00:00:00Z",
-            "20110103",
-            CALENDAR_BEFORE_COVERAGE,
-        ),
-        (
-            "1m",
-            "NFLX",
-            "2026-07-20T00:30:00Z",
-            "20260719",
-            US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE,
-        ),
-        (
-            "1m",
-            "INTC",
-            "2026-07-20T00:30:00Z",
-            "20260719",
-            US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE,
-        ),
-        (
-            "1m",
-            "COST",
-            "2026-07-27T00:30:00Z",
-            "20260726",
-            US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE,
-        ),
-        (
-            "1m",
-            "FLEX",
-            "2026-07-27T00:30:00Z",
-            "20260726",
-            US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE,
-        ),
+        ("D", "FEZ", "2011-01-03T00:00:00Z", "20110103"),
+        ("1m", "NFLX", "2026-07-20T00:30:00Z", "20260719"),
+        ("1m", "INTC", "2026-07-20T00:30:00Z", "20260719"),
+        ("1m", "COST", "2026-07-27T00:30:00Z", "20260726"),
+        ("1m", "FLEX", "2026-07-27T00:30:00Z", "20260726"),
     ];
-    for (tf, symbol, timestamp, _, _) in cases {
+    for (tf, symbol, timestamp, _) in cases {
         let c = format!("candle-store/us/{tf}/{symbol}.csv");
         commit(&data, &handle, &c, &rows(&data, &c, DAY + 14 * 3600)).unwrap();
         let mut next = rows(&data, &c, utc(timestamp));
@@ -950,13 +917,13 @@ fn inc_wal_r8_five_operational_shapes_redo_and_ready() {
     let mut startup = Startup::acquire(data.path().to_str().unwrap());
     let csv: Vec<_> = cases
         .iter()
-        .map(|(tf, s, _, _, _)| fs::read(data.path().join(format!("candle-store/us/{tf}/{s}.csv"))))
+        .map(|(tf, s, _, _)| fs::read(data.path().join(format!("candle-store/us/{tf}/{s}.csv"))))
         .collect();
     startup.error = candle_wal::recover_all(data.path().to_str().unwrap())
         .err()
         .map(|e| e.to_string());
     assert_eq!(startup.readiness()["ready"], true, "{:?}", startup.error);
-    for (i, (tf, symbol, _, date, marker)) in cases.iter().enumerate() {
+    for (i, (tf, symbol, _, date)) in cases.iter().enumerate() {
         let c = format!("candle-store/us/{tf}/{symbol}.csv");
         let handle = startup.owner.as_ref().unwrap();
         assert_applied(&data, handle, &c);

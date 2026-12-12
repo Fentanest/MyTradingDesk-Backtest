@@ -622,7 +622,7 @@ fn n13_u11_cost_old130_against_whole_day_cold_and_warm() {
                     let costs = std::thread::scope(|scope| {
                         let handles: Vec<_> = (0..consumers)
                             .map(|_| {
-                                let (root, g, s) = (&root, &g, &s);
+                                let (root, g) = (&root, &g);
                                 scope.spawn(move || {
                                     if mode == "old130" {
                                         candle_store::u11_take_read_cost();
