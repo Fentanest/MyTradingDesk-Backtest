@@ -1980,7 +1980,30 @@ mod tests {
                 serde_json::to_vec(&json!([{"symbol":"AAPL","exchcd":"82","exchange":"NAS","active":true,"source":["test"]}])).unwrap(),
             )
             .unwrap();
-            crate::us_candle_store::merge_write(&root, &tf, "AAPL", &bars).await.unwrap();
+            // Attributed write (as the real ingestion path does) so the proof lookup can verify provenance.
+            crate::candle_provenance::scope(async {
+                let raw = json!({"rsp_cd":"00000","g3203OutBlock1":[]}).to_string();
+                crate::candle_provenance::capture(crate::candle_ingestion::ProviderProof {
+                    provider: "ls".into(),
+                    endpoint_tr: "g3203".into(),
+                    response_hash: crate::candle_csv::sha(raw.as_bytes()),
+                    raw_response: raw,
+                    response_at: Utc::now().to_rfc3339(),
+                    http_status: 200,
+                    ..Default::default()
+                });
+                crate::us_candle_store::merge_write(&root, &tf, "AAPL", &bars).await.unwrap();
+            })
+            .await;
+            if ncnt == 1 {
+                // The Sunday 20:00 ET daytime bar belongs to the next trading day (2026-08-03).
+                let proofs = crate::us_candle_store::committed_target_proofs(&root, "1m", "AAPL", "2026-08-03")
+                    .expect("committed proofs for the daytime bar's trading day");
+                assert!(!proofs.is_empty(), "daytime bar attributed to 2026-08-03");
+                let gaps = crate::us_candle_store::provider_gaps_in_range(&root, "AAPL", "1m", "2026-08-03", "2026-08-03")
+                    .expect("gap lookup covers the D-1 20:00 daytime window");
+                assert!(gaps.item_ids.is_empty());
+            }
             let stored = crate::us_candle_store::read_for_timeframe(&root, "AAPL", &tf, None, None);
             let mut expected: Vec<i64> = cases.iter().map(|(s, _, _)| *s).collect();
             expected.sort_unstable();
@@ -2154,6 +2177,77 @@ mod tests {
             .unwrap()
             .snapshot()
             .is_empty());
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // BT #106: the real transport body (g3203InBlock sdate/edate) for non-refetch US minute
+    // requests, and the relabeled rows the fetcher returns for midnight-crossing daytime bars.
+    #[tokio::test]
+    async fn bt106_us_minute_transport_dates_and_daytime_rows_through_fetch() {
+        let root_dir = crate::test_temp::TestTempDir::new("bt106-transport");
+        let root = root_dir.to_path_buf();
+        let root = root.to_str().unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        let _owner = crate::series_ledger_store::test_owner(root);
+        let path = crate::us_candle_store::manifest_path(root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            serde_json::to_vec(&json!([{"symbol":"AAPL","exchcd":"82","exchange":"NAS","active":true,"source":[]}])).unwrap(),
+        )
+        .unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let reply = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let (requests, labels) = (seen.clone(), reply.clone());
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+            let (requests, labels) = (requests.clone(), labels.clone());
+            async move {
+                requests.lock().unwrap().push(request.clone());
+                let rows: Vec<Value> = labels.lock().unwrap().iter().map(|(d, t)| json!({"date":d,"loctime":t,"open":"10","high":"11","low":"9","close":"10.5","exevol":"100","amount":"1000"})).collect();
+                axum::Json(json!({"request_id":request["request_id"],"tr":"g3203","status":200,"headers":{"tr_cont":"N","tr_cont_key":""},"payload":{"rsp_cd":"00000","g3203OutBlock":{"cts_date":"","cts_time":""},"g3203OutBlock1":rows},"sent_at":"2026-09-25T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"error":null}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let state = EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!("http://{address}"))),
+            candle_ingestion: std::sync::Arc::new(crate::candle_ingestion::CandleIngestionService::open(root).unwrap()),
+            data_root: root.into(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        };
+        // (timeframe, required ts, raw labels LS returns, expected sdate, expected edate, expected row starts)
+        let cases: Vec<(&str, i64, Vec<(&str, &str)>, &str, &str, Vec<i64>)> = vec![
+            // (a) one-day request: sdate must differ from edate and reach D-1 20:00.
+            ("1m", et((2026, 8, 6), (12, 0)), vec![("20260805", "200100"), ("20260806", "120100")],
+                "20260805", "20260806", vec![et((2026, 8, 5), (20, 0)), et((2026, 8, 6), (12, 0))]),
+            // (b) midnight-crossing daytime bars: edate is the raw next-day label.
+            ("1m", et((2026, 8, 6), (23, 59)), vec![("20260807", "000000")],
+                "20260806", "20260807", vec![et((2026, 8, 6), (23, 59))]),
+            ("240m", et((2026, 8, 6), (20, 0)), vec![("20260807", "000000")],
+                "20260806", "20260807", vec![et((2026, 8, 6), (20, 0))]),
+        ];
+        for (timeframe, ts, labels, sdate, edate, starts) in cases {
+            *reply.lock().unwrap() = labels.iter().map(|(d, t)| (d.to_string(), t.to_string())).collect();
+            let request = us_minute_request("consumer_store_miss", timeframe, ts, ts);
+            let outcome = fetch(&state, &request).await.unwrap_or_else(|e| panic!("{timeframe} {ts}: {e:?}"));
+            let wire = seen.lock().unwrap().last().unwrap().clone();
+            let block = &wire["body"]["g3203InBlock"];
+            assert_eq!(block["sdate"], sdate, "{timeframe} sdate");
+            assert_eq!(block["edate"], edate, "{timeframe} edate");
+            assert_ne!(block["sdate"], block["edate"] , "{timeframe} sdate must differ from edate or LS reads unbounded history");
+            let seed = match outcome {
+                FetchOutcome::Complete { rows, .. } | FetchOutcome::Partial { rows, .. } => rows,
+                other => panic!("{timeframe}: unexpected outcome {other:?}"),
+            };
+            let got: Vec<i64> = seed.rows.iter().map(|c| c.ts).collect();
+            assert_eq!(got, starts, "{timeframe} relabeled interval-start rows");
+        }
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
