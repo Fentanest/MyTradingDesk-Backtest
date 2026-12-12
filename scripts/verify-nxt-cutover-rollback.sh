@@ -95,7 +95,7 @@ assert_go_reader_ran() {
     local out=$1
     if grep -q '\[no tests to run\]' "$out" \
         || ! grep -Eq '^=== RUN[[:space:]]+TestWf2PinnedCutoverReader$' "$out" \
-        || ! grep -Eq '^--- PASS:[[:space:]]+TestWf2PinnedCutoverReader\b' "$out"; then
+        || ! grep -Eq '^--- PASS:[[:space:]]+TestWf2PinnedCutoverReader([[:space:]]|$)' "$out"; then
         echo "W_F2_CHECK FAIL: go test did not run and pass TestWf2PinnedCutoverReader (0 tests or no PASS)" >&2
         return 1
     fi
@@ -108,7 +108,7 @@ run_go_reader() {
     local expected_status=$4
     local expected_hash=$5
     local go_out
-    go_out=$(mktemp)
+    go_out=$(mktemp "$work_root/go-reader.XXXXXX")
     if ! (
         cd "$archived_repo/apps/open-trading-api/api-gateway-go"
         CANDLE_SLOT_CONTRACT_DIR="$contract" \

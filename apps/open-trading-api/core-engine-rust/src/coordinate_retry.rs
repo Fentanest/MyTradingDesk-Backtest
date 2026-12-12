@@ -2035,54 +2035,243 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// N14-D single-send guard for the coordinator's HTTP 200 envelope that
-    /// carries a broker `status: 503` throttle (distinct from a raw HTTP 503).
     #[tokio::test]
-    async fn n14_d_http_200_envelope_with_broker_503_is_one_send_and_throttle_failure() {
-        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-        let captured = seen.clone();
-        let app = axum::Router::new().route(
-            "/v2/execute",
-            axum::routing::post(move |Json(request): Json<Value>| {
-                let captured = captured.clone();
-                async move {
-                    captured.lock().unwrap().push(request.clone());
-                    (
-                        StatusCode::OK,
-                        Json(json!({
-                            "request_id":request["request_id"], "tr":"g3204", "status":503,
-                            "headers":{}, "payload":{"rsp_cd":"IGW00201"},
-                            "sent_at":"2026-09-05T00:10:01Z", "attempts":1,
-                            "result":"throttle", "outcome_unknown":false, "retryable":true,
-                            "error":null
-                        })),
-                    )
-                }
+    async fn n14_d_manual_y_retry_http_200_broker_503_is_one_send_and_clears_manual_state() {
+        let _update_gate = crate::test_update_gate::us().await;
+        let root = temp("n14d-200-503");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("candle-store/update-campaigns")).unwrap();
+        let data_root = root.to_str().unwrap();
+        let _ledger_owner = crate::series_ledger_store::test_owner(data_root);
+        // C3: 좌표 재시도는 수집 대상 종목만 받는다.
+        crate::collection_targets::test_admit(data_root, &[], &["N14DY"]);
+        // This native-executor fixture asserts the legacy `{symbol}.csv`
+        // coordinate; the anchor keeps `LegacyV0` (D511 initializes only empty).
+        let anchor = root.join("candle-store/us/D/SEED.csv");
+        std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+        std::fs::write(&anchor, "1786060800,1,2,0.5,1.5,10\n").unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-09-05T00:09:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let target = "2025-12-31".to_string();
+        let mut days = Vec::new();
+        let mut day = chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        while day < chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap() {
+            use chrono::Datelike;
+            days.push(json!({"market":"us","venue":"regular","date":day.format("%Y%m%d").to_string(),"basis":"","state":if matches!(day.weekday(),chrono::Weekday::Sat|chrono::Weekday::Sun){"confirmed_closed"}else{"confirmed_open"},"source":"fixture","proof":{"proof_id":format!("cal0i:{}",day),"kind":"fixture","provider_record_refs":[],"raw_response_refs":[],"request_hashes":[],"response_hashes":[],"end_proofs":[],"source_refs":[],"source_row_hashes":[]}}));
+            day = day.succ_opt().unwrap();
+        }
+        std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
+        std::fs::write(root.join("shared/market-calendar/market-ledger.json"), serde_json::to_vec(&json!({"schema_version":2,"writer_revision":"fixture","generated_at":"","entries":days})).unwrap()).unwrap();
+        let bucket_id = crate::weekend_period_queue::logical_bucket_id("Y", &target);
+        let leg = json!({
+            "symbol":{"symbol":"N14DY","exchcd":"82","exchange":"NAS","active":false,"source":["fixture"]},
+            "period":"Y","tier":"BoundaryCold","daily_back_days":33,
+            "target_date":target,"bucket_id":bucket_id,"completion":{"calendar_start":"2025-01-01","start":"2025-01-01","end":"2025-12-31","allowed":["2025"],"missing":["2025"]}
+        });
+        let plan = json!({
+            "hot": [], "retry": [], "cold": [], "boundary_cold": [],
+            "cold_total": 0, "rotation_days": 1
+        });
+        let (manifest, coordinates_hash) =
+            crate::us_candle_store::test_update_manifest(plan, json!([leg.clone()]));
+        let manifest_ref = crate::calendar_contract::hash(manifest.as_bytes());
+        std::fs::write(
+            root.join("candle-store/update-campaigns")
+                .join(format!("{manifest_ref}.json")),
+            manifest,
+        )
+        .unwrap();
+        let campaign = "n14-d-go-rust-campaign";
+        let native_key = format!("us:regular:N14DY:Y:{bucket_id}");
+        let denominator = json!({
+            "frozen_at":now.to_rfc3339(),"universe_hash":"a".repeat(64),"roster_hashes":{},
+            "listing_validity_hash":"b".repeat(64),"coordinates_hash":coordinates_hash,"coordinates_count":1
+        });
+        let coordinate_state = json!({
+            "campaign_id":campaign,"asset":"equity","market":"us","venue":"regular",
+            "symbol":"N14DY","timeframe":"Y","bucket_id":bucket_id,
+            "execution_state":"settled","coverage_state":"missing_terminal",
+            "ls_attempts":2,"kis_attempts":1,"source":"","first_seen_at":now.to_rfc3339(),
+            "last_seen_at":now.to_rfc3339(),"next_retry_at":(now+ChronoDuration::days(7)).to_rfc3339(),
+            "last_error_class":"provider_deterministic","last_error":"fixture","proof_ids":[],
+            "resolved_at":null,"was_isolated":true
+        });
+        let mut checkpoint =
+            serde_json::to_value(crate::us_candle_store::UsUpdateState::default()).unwrap();
+        checkpoint["campaign_id"] = json!(campaign);
+        checkpoint["target_date"] = json!("2026-09-04");
+        checkpoint["period_only"] = json!(true);
+        checkpoint["frozen_work_ref"] = json!(manifest_ref);
+        checkpoint["denominator"] = denominator.clone();
+        checkpoint["legs_total"] = json!(1);
+        checkpoint["unresolved_count"] = json!(1);
+        let mut isolated = serde_json::Map::new();
+        isolated.insert(
+            native_key.clone(),
+            json!({
+                "leg":leg,"state":coordinate_state,"due":null,"denominator":denominator
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let client = crate::ls_rest::LsAuth::test_fixture_at(&format!("http://{address}"));
-        let body = json!({"g3204InBlock":{"keysymbol":"82N14DY","gubun":"5","qrycnt":1,
-            "sdate":"20260901","edate":"20260904","cts_date":""}});
-        let error = crate::ls_rest::single_send_scope(client.call_ingestion_page(
-            "g3204", body, "", false,
-        ))
-        .await
-        .err()
-        .expect("broker 503 envelope must fail the page");
-        let message = error.to_string();
-        assert!(
-            message.contains("g3204 throttled/errored after central retry policy"),
-            "{message}"
+        checkpoint["isolated"] = Value::Object(isolated);
+        checkpoint["inflight"] = Value::Null;
+        std::fs::write(
+            root.join("candle-store/_us_period_update.json"),
+            serde_json::to_vec(&checkpoint).unwrap(),
+        )
+        .unwrap();
+
+        let members = crate::ingestion_coordinates::test_current_retry_descriptors(
+            data_root,
+            "us_period_incremental",
+        )
+        .unwrap();
+        let descriptor = members.into_iter().next().unwrap();
+
+        let initial = crate::weekend_period_queue::admit_confirmed_period_at(
+            data_root,
+            "us",
+            "NAS",
+            "N14DY",
+            "Y",
+            &bucket_id,
+            &target,
+            None,
+            "America/New_York:fixture",
+            "fixture",
+            "",
+            "fixture",
+            crate::weekend_period_queue::WeekendTransportCapability {
+                signed_start_end_window: true,
+            },
+            now.timestamp(),
         );
-        let requests = seen.lock().unwrap();
-        assert_eq!(requests.len(), 1, "no retry storm after a 200-envelope 503");
-        assert_eq!(requests[0]["max_physical_attempts"], 1);
-        drop(requests);
-        server.abort();
+        let _ = initial;
+        crate::weekend_period_queue::isolate_confirmed_period_if_present(
+            data_root,
+            crate::weekend_period_queue::ConfirmedPeriodTransition {
+                market: "us",
+                venue: "NAS",
+                symbol: "N14DY",
+                period: "Y",
+                bucket_id: &bucket_id,
+                occurred_at: now.timestamp(),
+                reason: "provider_attempts_exhausted",
+            },
+        )
+        .unwrap();
+
+        let candle_ingestion =
+            Arc::new(crate::candle_ingestion::CandleIngestionService::open(data_root).unwrap());
+        let snapshot = "n14-d-go-rust-snapshot";
+        candle_ingestion
+            .expected_coordinates
+            .insert_retry_fixture(snapshot, descriptor.clone());
+        let provider_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let execute_calls = provider_calls.clone();
+        let execute_seen = seen.clone();
+        let provider_app = axum::Router::new()
+            .route(
+                "/v2/capabilities",
+                axum::routing::get(|| async { Json(json!({"signed_execution_window":"v1"})) }),
+            )
+            .route(
+                "/v2/execute",
+                axum::routing::post(move |Json(request): Json<Value>| {
+                    let execute_calls = execute_calls.clone();
+                    let execute_seen = execute_seen.clone();
+                    async move {
+                        execute_calls.fetch_add(1, Ordering::SeqCst);
+                        execute_seen.lock().unwrap().push(request.clone());
+                        // HTTP 200 coordinator envelope carrying a broker 503 throttle.
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "request_id":request["request_id"], "tr":"g3204", "status":503,
+                                "headers":{}, "payload":{"rsp_cd":"IGW00201"},
+                                "sent_at":"2026-09-05T00:10:01Z", "attempts":1,
+                                "result":"throttle", "outcome_unknown":false, "retryable":true,
+                                "error":null
+                            })),
+                        )
+                    }
+                }),
+            );
+        let provider_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider_listener.local_addr().unwrap();
+        let provider_server = tokio::spawn(async move {
+            axum::serve(provider_listener, provider_app).await.unwrap();
+        });
+        let engine = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+
+            http: reqwest::Client::new(),
+
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!(
+                "http://{provider_address}"
+            ))),
+            candle_ingestion,
+            data_root: data_root.into(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+
+            backtest_jobs: crate::backtester::JobStore::new(),
+
+        });
+        engine.candle_ingestion.coordinate_retries.set_test_now(now);
+        let mut request = InternalRetryRequest {
+            schema_version: 1,
+            owner: "us_period_incremental".into(),
+            origin_campaign_id: campaign.into(),
+            coordinate_id: descriptor.coordinate_id.clone(),
+            coordinate_revision: descriptor.revision.clone(),
+            snapshot_id: snapshot.into(),
+            operator_request_id: "n14d-200-503-op".into(),
+            principal_digest: "a".repeat(64),
+            idempotency_digest: "b".repeat(64),
+            payload_digest: String::new(),
+            operation_digest: "c".repeat(64),
+        };
+        request.payload_digest = request_payload_digest(&request);
+        let (status, Json(body)) = post_handler(State(engine.clone()), Json(request))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        engine
+            .candle_ingestion
+            .coordinate_retries
+            .wait_worker_idle()
+            .await;
+        assert_eq!(
+            provider_calls.load(Ordering::SeqCst),
+            1,
+            "HTTP 200 + broker 503 must consume exactly one physical send"
+        );
+        {
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["max_physical_attempts"], 1);
+            assert_eq!(requests[0]["tr"], "g3204");
+        }
+        let failed_checkpoint: Value = serde_json::from_slice(
+            &std::fs::read(root.join("candle-store/_us_period_update.json")).unwrap(),
+        )
+        .unwrap();
+        let failed_state = &failed_checkpoint["isolated"][&native_key]["state"];
+        assert!(failed_state["manual_retry_id"].is_null());
+        assert_eq!(
+            failed_state["last_manual_retry_id"],
+            engine
+                .candle_ingestion
+                .coordinate_retries
+                .journal
+                .lock()
+                .unwrap()
+                .commands[0]
+                .retry_id
+        );
+        provider_server.abort();
+        let _ = std::fs::remove_dir_all(root);
     }
 }

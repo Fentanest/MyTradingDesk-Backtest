@@ -3110,8 +3110,10 @@ mod tests {
         let old = format!("{DAY},100,101,99,100,100\n");
         fs::write(&path, &old).unwrap();
         drop(_ledger_owner);
-        // Kept outside `root` so it never joins the store/WAL directory scans.
-        let child_log = std::env::temp_dir().join(format!("n7d-crash-{stage}-{}.log", std::process::id()));
+        // Separate guard directory: isolated from `root` scans, unique per call,
+        // and removed by `Drop` even when an assertion below panics.
+        let child_log_dir = crate::test_temp::TestTempDir::new(&format!("n7d-crash-log-{stage}"));
+        let child_log = child_log_dir.join("stderr.log");
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "candle_wal::tests::crash_child", "--nocapture"])
             .env("N7D_FIXTURE_ROOT", &root)
@@ -3137,7 +3139,6 @@ mod tests {
         let killed = child.kill();
         let status = child.wait().unwrap();
         let child_stderr = fs::read_to_string(&child_log).unwrap_or_default();
-        let _ = fs::remove_file(&child_log);
         assert!(
             hit,
             "child did not reach stage {stage} before deadline: {status}\nchild stderr:\n{child_stderr}"
