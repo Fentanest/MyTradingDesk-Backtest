@@ -94,6 +94,100 @@ def validate_risk_fields(risk):
         fail('max_daily_buys_per_symbol')
 
 
+# 단일 정의: contracts/strategy/defaults.json. 운영 이미지는 저장소 루트 계약 폴더를 담지 않아
+# 상수로 두고, 계약 시험(tests/test_defaults_contract.py)이 파일과 100% 일치를 강제한다.
+STOP_LOSS_BASIS_DEFAULT = 'entry_pct'
+STOP_LOSS_BASIS_ALIASES = {'entry_pct': 'entry_pct', 'equity_pct': 'equity_pct', 'capital_pct': 'equity_pct', 'account_pct': 'equity_pct'}
+POSITION_SIZING_ALIASES = {
+    'equity_pct': 'equity_pct', 'capital_pct': 'equity_pct', 'cash_pct': 'cash_pct', 'available_cash_pct': 'cash_pct',
+    'fixed_cash': 'fixed_cash', 'fixed_amount': 'fixed_cash', 'fixed_qty': 'fixed_qty', 'fixed_quantity': 'fixed_qty',
+    'risk_pct': 'risk_pct',
+}
+
+
+def _canonical(table, raw):
+    return table.get(raw.strip().lower()) if isinstance(raw, str) else None
+
+
+def canonical_sizing_basis(raw):
+    return _canonical(POSITION_SIZING_ALIASES, raw)
+
+
+def canonical_stop_loss_basis(raw):
+    return _canonical(STOP_LOSS_BASIS_ALIASES, raw)
+
+
+def _positive_finite(value):
+    return _number(value) and value > 0
+
+
+def validate_sizing_and_risk_blocks(doc):
+    """#130: position_sizing·risk.* 블록의 누락·오타를 조용한 기본값 대신 거절한다(Rust·TS 와 같은 규칙)."""
+    strategy = doc.get('strategy') if isinstance(doc.get('strategy'), dict) else {}
+    sizing = strategy.get('position_sizing')
+    if sizing is not None:
+        if not isinstance(sizing, dict):
+            raise ValueError('EXECUTION_TYPE_MISMATCH: strategy.position_sizing: expected mapping')
+
+        def invalid(field):
+            raise ValueError(f'POSITION_SIZING_INVALID: strategy.position_sizing.{field}')
+
+        cash, basis, value = sizing.get('fixed_cash'), sizing.get('basis'), sizing.get('value')
+        if cash is not None and not _positive_finite(cash):
+            invalid('fixed_cash')
+        if basis is not None and canonical_sizing_basis(basis) is None:
+            invalid('basis')
+        if value is not None and not _positive_finite(value):
+            invalid('value')
+        # basis 와 value 는 짝이다. fixed_cash 가 있어도 한쪽만 있으면 모순이다.
+        if basis is None and (value is not None or cash is None):
+            invalid('basis')
+        if value is None and basis is not None:
+            invalid('value')
+    risk = doc.get('risk') if isinstance(doc.get('risk'), dict) else {}
+    for block in ('stop_loss', 'take_profit', 'trailing_stop', 'break_even'):
+        config = risk.get(block)
+        if not isinstance(config, dict):
+            continue
+        if config.get('enabled') is None:
+            raise ValueError(f'RISK_FIELD_INVALID: risk.{block}.enabled')
+        # 존재하지만 bool 이 아닌 값은 이후 구조 검사(EXECUTION_TYPE_MISMATCH, F18 순서)가 거절한다.
+        if config['enabled'] is True and config.get('percent') is None:
+            raise ValueError(f'RISK_FIELD_INVALID: risk.{block}.percent')
+        basis = config.get('basis')
+        if basis is not None and canonical_stop_loss_basis(basis) is None:
+            raise ValueError(f'RISK_FIELD_INVALID: risk.{block}.basis')
+
+
+def validate_graph_risk_nodes(doc):
+    """#130: 나가는 간선이 있는 그래프 risk 노드는 짝이 되는 설정이 있어야 한다. 표시용 risk_rules(나가는 간선 없음)는 제외."""
+    strategy = doc.get('strategy') if isinstance(doc.get('strategy'), dict) else {}
+    graph = strategy.get('graph') if isinstance(strategy.get('graph'), dict) else {}
+    risk = doc.get('risk') if isinstance(doc.get('risk'), dict) else {}
+    sources = {e.get('source') for e in (graph.get('edges') or []) if isinstance(e, dict)}
+
+    def enabled(block):
+        return isinstance(block, dict) and block.get('enabled') is True and block.get('percent') is not None
+
+    def non_empty(value):
+        return isinstance(value, str) and value.strip() != ''
+
+    for node in graph.get('nodes') or []:
+        if not isinstance(node, dict) or node.get('kind') != 'risk' or node.get('id') not in sources:
+            continue
+        data = node.get('data') if isinstance(node.get('data'), dict) else {}
+        rule = data['rule'].strip() if non_empty(data.get('rule')) else None
+        paired = False
+        if rule in ('stop_loss', 'take_profit', 'trailing_stop', 'break_even'):
+            paired = enabled(risk.get(rule))
+        elif rule == 'time_stop':
+            paired = _number(data.get('max_bars')) and data['max_bars'] >= 1
+        elif rule == 'time_window_guard':
+            paired = non_empty(data.get('after')) or non_empty(data.get('before'))
+        if not paired:
+            raise ValueError(f"RISK_NODE_CONFIG_MISSING: strategy.graph.nodes.{node.get('id')}: rule={rule or '<missing>'}")
+
+
 def validate_state_semantics(strategy):
     """Contract 1.2: scope per_symbol only; write_mode omitted/overwrite/stamp_once only."""
     strategy = strategy if isinstance(strategy, dict) else {}
@@ -212,6 +306,8 @@ def normalize_document(value):
     watch = doc.get('watch_bot') or {}
     if 'signal_timeframe' in watch:
         timeframe_normalization(watch['signal_timeframe'], 'watch_bot.signal_timeframe')
+    validate_sizing_and_risk_blocks(doc)
+    validate_graph_risk_nodes(doc)
     return doc
 
 

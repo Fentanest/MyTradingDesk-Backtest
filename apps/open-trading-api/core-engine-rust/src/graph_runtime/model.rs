@@ -172,11 +172,11 @@ impl PositionSizingRule {
         if !value.is_finite() || value <= 0.0 {
             return None;
         }
-        match basis.trim().to_ascii_lowercase().as_str() {
-            "equity_pct" | "capital_pct" => Some(Self::EquityPct(value)),
-            "cash_pct" | "available_cash_pct" => Some(Self::CashPct(value)),
-            "fixed_cash" | "fixed_amount" => Some(Self::FixedCash(value)),
-            "fixed_qty" | "fixed_quantity" => Some(Self::FixedQty(value)),
+        match crate::parser::normalization::canonical_sizing_basis(basis)? {
+            "equity_pct" => Some(Self::EquityPct(value)),
+            "cash_pct" => Some(Self::CashPct(value)),
+            "fixed_cash" => Some(Self::FixedCash(value)),
+            "fixed_qty" => Some(Self::FixedQty(value)),
             "risk_pct" => Some(Self::RiskPct(value)),
             _ => None,
         }
@@ -734,9 +734,9 @@ fn collect_strategy_risk_settings(strategy: &KisStrategy) -> RuntimeRiskSettings
     };
     RuntimeRiskSettings {
         protection: super::protection::ProtectConfig {
-            trail: risk.trailing_stop.as_ref().filter(|c| c.enabled).map(|c| super::protection::TrailConfig {
-                percent: c.percent, bull_percent: c.bull_percent, activation_profit_pct: c.activation_profit_pct,
-            }),
+            trail: risk.trailing_stop.as_ref().filter(|c| c.enabled).and_then(|c| Some(super::protection::TrailConfig {
+                percent: c.percent?, bull_percent: c.bull_percent, activation_profit_pct: c.activation_profit_pct,
+            })),
             protect: risk.profit_protect.as_ref().filter(|c| c.enabled == Some(true)).map(|c| super::protection::ProfitConfig {
                 activation_profit_pct: c.activation_profit_pct.expect("validated protection activation"),
                 protect_profit_pct: c.protect_profit_pct.expect("validated protection floor"),
@@ -755,22 +755,22 @@ fn collect_strategy_risk_settings(strategy: &KisStrategy) -> RuntimeRiskSettings
             .stop_loss
             .as_ref()
             .filter(|config| config.enabled)
-            .map(|config| config.percent),
+            .and_then(|config| config.percent),
         take_profit_pct: risk
             .take_profit
             .as_ref()
             .filter(|config| config.enabled)
-            .map(|config| config.percent),
+            .and_then(|config| config.percent),
         trailing_stop_pct: risk
             .trailing_stop
             .as_ref()
             .filter(|config| config.enabled)
-            .map(|config| config.percent),
+            .and_then(|config| config.percent),
         break_even_pct: risk
             .break_even
             .as_ref()
             .filter(|config| config.enabled)
-            .map(|config| config.percent),
+            .and_then(|config| config.percent),
         stop_loss_basis: StopLossBasis::parse(
             risk.stop_loss
                 .as_ref()
@@ -1616,7 +1616,7 @@ fn build_plan_from_legacy_strategy(
 
     let entrypoints = single_entrypoint_for_nodes("bar_close", &nodes);
     prepare_condition_outputs(&mut nodes)?;
-    validate_watch_bot_nodes(params, "bar_close", &entrypoints, &nodes)?;
+    validate_watch_bot_nodes(params, "bar_close", &entrypoints, &nodes, &edges, risk)?;
     Ok(build_plan(
         "bar_close".to_string(),
         params.clone(),
@@ -1771,13 +1771,35 @@ fn prepare_condition_outputs(nodes: &mut Vec<RuntimeGraphNode>) -> Result<(), St
     Ok(())
 }
 
+/// #130: 그래프 `risk` 노드는 짝이 되는 설정이 있어야 한다. 설정이 없으면 노드가 조용히
+/// 영원히 거짓(청산 안 함)이 되므로 조립 단계에서 거절한다.
+fn validate_risk_node_pairing(node: &RuntimeGraphNode, risk: &RuntimeRiskSettings) -> Result<(), String> {
+    let missing = |what: &str| format!("RISK_NODE_CONFIG_MISSING: graph.nodes.{}: {what}", node.id);
+    let Some(rule) = read_json_string(node.data.get("rule")) else {
+        return Err(missing("data.rule"));
+    };
+    let configured = match rule.as_str() {
+        "stop_loss" => risk.stop_loss_pct.is_some(),
+        "take_profit" => risk.take_profit_pct.is_some(),
+        "trailing_stop" => risk.trailing_stop_pct.is_some(),
+        "break_even" => risk.break_even_pct.is_some(),
+        "time_stop" => value_as_f64(node.data.get("max_bars")).is_some_and(|v| v.is_finite() && v >= 1.0),
+        "time_window_guard" => ["after", "before"].iter().any(|k| read_json_string(node.data.get(*k)).is_some()),
+        _ => return Err(missing("data.rule")),
+    };
+    if configured { Ok(()) } else { Err(missing(&format!("rule={rule}"))) }
+}
+
 fn validate_watch_bot_nodes(
     effective_params: &BTreeMap<String, Value>,
     entry_trigger: &str,
     entrypoints: &[RuntimeGraphEntrypoint],
     nodes: &[RuntimeGraphNode],
+    edges: &[RuntimeGraphEdge],
+    risk: &RuntimeRiskSettings,
 ) -> Result<(), String> {
     validate_graph_trigger(entry_trigger)?;
+    let edge_sources = edges.iter().map(|edge| edge.source.as_str()).collect::<HashSet<_>>();
     let trigger_nodes = nodes
         .iter()
         .filter(|node| node.kind == "trigger")
@@ -1817,6 +1839,9 @@ fn validate_watch_bot_nodes(
                     .unwrap_or_else(|| entry_trigger.to_string());
                 validate_graph_trigger(&trigger)?;
             }
+            // 나가는 간선이 없는 risk 노드(빌더의 표시용 `risk_rules`)는 어떤 주문도 일으키거나
+            // 막지 못한다("runtime reads the top-level risk"). 청산 판정에 쓰이는 노드만 짝을 본다.
+            "risk" if edge_sources.contains(node.id.as_str()) => validate_risk_node_pairing(node, risk)?,
             "risk" => {}
             // 지표 노드가 **실행 가능한지** 조립 단계에서 확인한다.
             //
@@ -2055,32 +2080,52 @@ pub fn build_plan_from_builder_state(
     }
     prepare_condition_outputs(&mut nodes)?;
     let params = collect_builder_params(state, overrides);
-    validate_watch_bot_nodes(&params, &entry_trigger, &entrypoints, &nodes)?;
+    let risk = collect_builder_risk_settings(state)?;
+    validate_watch_bot_nodes(&params, &entry_trigger, &entrypoints, &nodes, &edges, &risk)?;
     Ok(build_plan_with_entrypoints(
         entry_trigger,
         entrypoints,
         params,
         collect_builder_state_defaults(state),
-        collect_builder_risk_settings(state)?,
+        risk,
         nodes,
         edges,
     ))
 }
 
-/// 전략 문서에서 진입 크기 규칙을 읽는다. 값이 없거나 알 수 없는 basis 면
-/// `None` — 종전대로 "살 수 있는 만큼 전부"가 된다.
-pub fn collect_position_sizing(strategy: &KisStrategy) -> Option<PositionSizingRule> {
-    let sizing = strategy.strategy.position_sizing.as_ref()?;
-    // 명시 금액이 가장 구체적인 지시라 비율 설정을 이긴다.
-    if let Some(cash) = sizing
-        .fixed_cash
-        .filter(|value| value.is_finite() && *value >= 0.0)
-    {
-        return Some(PositionSizingRule::FixedCash(cash));
+/// 전략 문서의 `position_sizing` 을 검증해 진입 크기 규칙으로 바꾼다(#130).
+/// 생략·null 만 `None`(미지정, 주문 가능 전액)이다. 존재하는데 유효하지 않으면
+/// 조용히 `None` 으로 삼키지 않고 오류를 돌려준다.
+pub fn validate_position_sizing(strategy: &KisStrategy) -> Result<Option<PositionSizingRule>, String> {
+    let Some(sizing) = strategy.strategy.position_sizing.as_ref() else {
+        return Ok(None);
+    };
+    let invalid = |field: &str| format!("POSITION_SIZING_INVALID: strategy.position_sizing.{field}");
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    if sizing.fixed_cash.is_some_and(|v| !positive(v)) {
+        return Err(invalid("fixed_cash"));
     }
-    let basis = sizing.basis.as_deref()?.trim();
-    let value = sizing.value?;
-    PositionSizingRule::parse(basis, value)
+    if sizing.value.is_some_and(|v| !positive(v)) {
+        return Err(invalid("value"));
+    }
+    let basis = sizing.basis.as_deref();
+    if basis.is_some_and(|b| crate::parser::normalization::canonical_sizing_basis(b).is_none()) {
+        return Err(invalid("basis"));
+    }
+    match (basis, sizing.value) {
+        (None, Some(_)) => return Err(invalid("basis")),
+        (Some(_), None) => return Err(invalid("value")),
+        (None, None) if sizing.fixed_cash.is_none() => return Err(invalid("basis")),
+        _ => {}
+    }
+    // 명시 금액이 가장 구체적인 지시라 비율 설정을 이긴다.
+    if let Some(cash) = sizing.fixed_cash {
+        return Ok(Some(PositionSizingRule::FixedCash(cash)));
+    }
+    let (Some(basis), Some(value)) = (basis, sizing.value) else {
+        return Err(invalid("basis"));
+    };
+    PositionSizingRule::parse(basis, value).map(Some).ok_or_else(|| invalid("basis"))
 }
 
 fn apply_stage_entrypoints(
@@ -2148,7 +2193,8 @@ fn apply_stage_entrypoints(
             Value::String(entrypoint.trigger.clone()),
         )]),
     }));
-    validate_watch_bot_nodes(&plan.params, &entrypoints[0].trigger, &entrypoints, &nodes)?;
+    let plan_edges = plan.incoming.values().flatten().cloned().collect::<Vec<_>>();
+    validate_watch_bot_nodes(&plan.params, &entrypoints[0].trigger, &entrypoints, &nodes, &plan_edges, &plan.risk)?;
     let position_sizing = plan.position_sizing;
     let rebuilt = build_plan_with_entrypoints(
         entrypoints[0].trigger.clone(),
@@ -2166,7 +2212,7 @@ fn apply_stage_entrypoints(
     })
 }
 
-/// 손절 기준. 파싱 실패나 미지정은 `EntryPct`(현행)로 둔다.
+/// 손절 기준. 생략만 `EntryPct`(계약 기본값)이고, 알 수 없는 문자열은 정규화가 거절한다.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum StopLossBasis {
     /// 진입가 대비 N% 하락(현행).
@@ -2179,13 +2225,8 @@ pub enum StopLossBasis {
 
 impl StopLossBasis {
     pub fn parse(raw: Option<&str>) -> Self {
-        match raw
-            .map(str::trim)
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "equity_pct" | "capital_pct" | "account_pct" => Self::EquityPct,
+        match raw.and_then(crate::parser::normalization::canonical_stop_loss_basis) {
+            Some("equity_pct") => Self::EquityPct,
             _ => Self::EntryPct,
         }
     }
@@ -2220,7 +2261,7 @@ pub fn build_plan_from_strategy(
             .unwrap_or_default(),
     );
     let risk = collect_strategy_risk_settings(strategy);
-    let sizing = collect_position_sizing(strategy);
+    let sizing = validate_position_sizing(strategy)?;
     if strategy.strategy.builder_mode.as_deref() == Some("stage_builder") {
         let mut plan = build_plan_from_legacy_strategy(strategy, &params, &state_defaults, &risk)?;
         if let Some(graph) = strategy.strategy.graph.as_ref() {
@@ -2316,7 +2357,7 @@ pub fn build_plan_from_strategy(
         entrypoints = single_entrypoint_for_nodes(&entry_trigger, &nodes);
     }
     prepare_condition_outputs(&mut nodes)?;
-    validate_watch_bot_nodes(&params, &entry_trigger, &entrypoints, &nodes)?;
+    validate_watch_bot_nodes(&params, &entry_trigger, &entrypoints, &nodes, &edges, &risk)?;
     Ok(build_plan_with_entrypoints(
         entry_trigger,
         entrypoints,
@@ -2419,6 +2460,73 @@ mod tests {
             &params,
         )
         .is_err());
+    }
+
+    /// #130: 구조체가 직접 만들어져 파서를 거치지 않아도 잘못된 position_sizing 은 None 으로 삼켜지지 않는다.
+    #[test]
+    fn validate_position_sizing_never_swallows_invalid_rules() {
+        use crate::parser::{KisStrategy, PositionSizing};
+        let base = parse_yaml_str("version: \"1.2\"\nmetadata:\n  name: t\nstrategy:\n  id: t\n  category: test\n")
+            .expect("base");
+        let with = |sizing: Option<PositionSizing>| {
+            let mut doc: KisStrategy = base.clone();
+            doc.strategy.position_sizing = sizing;
+            validate_position_sizing(&doc)
+        };
+        let sizing = |basis: Option<&str>, value: Option<f64>, cash: Option<f64>| {
+            Some(PositionSizing { basis: basis.map(str::to_string), value, fixed_cash: cash })
+        };
+        assert_eq!(with(None), Ok(None));
+        assert_eq!(with(sizing(Some("capital_pct"), Some(10.0), None)), Ok(Some(PositionSizingRule::EquityPct(10.0))));
+        assert_eq!(with(sizing(None, None, Some(1000.0))), Ok(Some(PositionSizingRule::FixedCash(1000.0))));
+        for bad in [
+            sizing(Some("equity_percent"), Some(10.0), None),
+            sizing(Some("equity_pct"), Some(0.0), None),
+            sizing(Some("equity_pct"), None, None),
+            sizing(None, Some(10.0), None),
+            sizing(None, None, None),
+            sizing(None, None, Some(-1.0)),
+            sizing(Some("equity_pct"), Some(f64::NAN), None),
+        ] {
+            assert!(with(bad.clone()).is_err(), "{bad:?}");
+        }
+    }
+
+    /// #130: 청산 판정에 쓰이는 그래프 risk 노드는 짝 설정 없이는 플랜 조립이 거절한다.
+    #[test]
+    fn graph_risk_node_without_pairing_is_rejected_at_plan_build() {
+        let yaml = |risk: &str| format!(
+            r#"
+version: "1.2"
+metadata:
+  name: t
+strategy:
+  id: t
+  category: test
+  graph:
+    entry_trigger: bar_close
+    nodes:
+      - id: trigger
+        kind: trigger
+        data: {{trigger: bar_close}}
+      - id: risk
+        kind: risk
+        data: {{rule: stop_loss}}
+      - id: sell
+        kind: action
+        data: {{action: sell}}
+    edges:
+      - {{id: e1, source: trigger, target: risk}}
+      - {{id: e2, source: risk, target: sell, branch: "true"}}
+{risk}"#
+        );
+        let build = |risk: &str| {
+            let strategy = parse_yaml_str(&yaml(risk)).expect("parse");
+            build_plan_from_strategy(&strategy, &BTreeMap::new())
+        };
+        let err = build("").expect_err("unpaired risk node must be rejected");
+        assert!(err.contains("RISK_NODE_CONFIG_MISSING"), "{err}");
+        build("risk:\n  stop_loss:\n    enabled: true\n    percent: 5\n").expect("paired risk node builds");
     }
 
     #[test]

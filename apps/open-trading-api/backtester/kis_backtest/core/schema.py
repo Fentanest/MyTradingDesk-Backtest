@@ -12,6 +12,7 @@ Generator, Loader, API 등 모든 컴포넌트가 이 스키마를 사용합니�
 from __future__ import annotations
 
 import logging
+import math
 import re
 from enum import Enum
 from typing import Any, ClassVar, Dict, List, Literal, Optional, Union
@@ -19,6 +20,8 @@ from typing import Any, ClassVar, Dict, List, Literal, Optional, Union
 logger = logging.getLogger(__name__)
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from kis_backtest.file.normalization import POSITION_SIZING_ALIASES, canonical_sizing_basis
 
 
 class OperatorType(str, Enum):
@@ -382,15 +385,21 @@ class RiskSchema(BaseModel):
 
 
 def _normalize_stop_loss_basis(raw: Any) -> str:
-    """손절 기준 정규화. Rust `StopLossBasis::parse` 와 같은 별칭이어야 한다.
+    """손절 기준 정규화. `contracts/strategy/defaults.json` 별칭 표(Rust·TS 와 같은 정의).
 
-    모르는 값은 **현행(진입가 대비)** 으로 떨어뜨린다 — 손절 기준을 못 읽었다고
-    손절을 아예 끄면 더 위험하다.
+    생략(None)만 기본값(진입가 대비)이다. 모르는 문자열·비문자열은 조용히 기본값으로
+    떨어뜨리지 않고 거절한다 — 오타가 다른 손절 기준으로 바뀌면 손실 폭이 달라진다.
     """
-    text = str(raw or "").strip().lower()
-    if text in {"equity_pct", "capital_pct", "account_pct"}:
-        return "equity_pct"
-    return "entry_pct"
+    from kis_backtest.file.normalization import (
+        STOP_LOSS_BASIS_DEFAULT, canonical_stop_loss_basis,
+    )
+
+    if raw is None:
+        return STOP_LOSS_BASIS_DEFAULT
+    canonical = canonical_stop_loss_basis(raw)
+    if canonical is None:
+        raise ValueError("RISK_FIELD_INVALID: risk.stop_loss.basis")
+    return canonical
 
 
 class PositionSizingSchema(BaseModel):
@@ -402,22 +411,20 @@ class PositionSizingSchema(BaseModel):
     basis: str = Field(..., description="equity_pct | cash_pct | fixed_cash | fixed_qty | risk_pct")
     value: float = Field(..., ge=0, description="비율(%) 또는 금액(원) 또는 수량(주)")
 
-    # Rust `PositionSizingRule::parse` 와 같은 별칭 표.
-    ALIASES: ClassVar[dict[str, str]] = {
-        "equity_pct": "equity_pct",
-        "capital_pct": "equity_pct",
-        "cash_pct": "cash_pct",
-        "available_cash_pct": "cash_pct",
-        "fixed_cash": "fixed_cash",
-        "fixed_amount": "fixed_cash",
-        "fixed_qty": "fixed_qty",
-        "fixed_quantity": "fixed_qty",
-        "risk_pct": "risk_pct",
-    }
+    # `contracts/strategy/defaults.json` 별칭 표(단일 정의, Rust·TS 와 같다).
+    ALIASES: ClassVar[dict[str, str]] = POSITION_SIZING_ALIASES
+
+    @model_validator(mode="after")
+    def _reject_invalid_sizing(self) -> "PositionSizingSchema":
+        if canonical_sizing_basis(self.basis) is None:
+            raise ValueError(f"POSITION_SIZING_INVALID: strategy.position_sizing.basis={self.basis!r}")
+        if not math.isfinite(self.value) or self.value <= 0:
+            raise ValueError("POSITION_SIZING_INVALID: strategy.position_sizing.value")
+        return self
 
     @property
     def normalized_basis(self) -> Optional[str]:
-        return self.ALIASES.get((self.basis or "").strip().lower())
+        return canonical_sizing_basis(self.basis)
 
 
 class StrategySchema(BaseModel):

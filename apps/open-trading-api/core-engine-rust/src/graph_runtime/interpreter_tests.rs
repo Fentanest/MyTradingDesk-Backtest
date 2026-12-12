@@ -1053,6 +1053,58 @@ mod tests {
         .expect("plan")
     }
 
+    /// #129: 위험 청산(STOP_LOSS·BREAK_EVEN·TIME_STOP) 매도는 동시 충족한 매수보다 우선한다.
+    /// 공용 대조 픽스처 F20 (BT 저장소에 바이트 동일 복사).
+    #[test]
+    fn f20_risk_exit_priority_fixture_matches_expected_output() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/strategy/fixtures/F20-risk-exit-priority.json"
+        ))
+        .expect("F20 json");
+        let cases = fixture["cases"].as_array().expect("cases");
+        assert_eq!(cases.len(), 7);
+        for case in cases {
+            let id = case["id"].as_str().unwrap();
+            let nodes = case["graph"]["nodes"].as_array().unwrap().iter().map(|n| RuntimeGraphNode {
+                id: n["id"].as_str().unwrap().to_string(),
+                kind: n["kind"].as_str().unwrap().to_string(),
+                title: n["title"].as_str().unwrap().to_string(),
+                data: n["data"].as_object().unwrap().clone(),
+            }).collect::<Vec<_>>();
+            let edges = case["graph"]["edges"].as_array().unwrap().iter().map(|e| RuntimeGraphEdge {
+                source: e["source"].as_str().unwrap().to_string(),
+                target: e["target"].as_str().unwrap().to_string(),
+                branch: e["branch"].as_str().map(str::to_string),
+            }).collect::<Vec<_>>();
+            let risk_json = case["risk"].as_object().unwrap();
+            let risk = RuntimeRiskSettings {
+                stop_loss_pct: risk_json.get("stop_loss_pct").and_then(Value::as_f64),
+                break_even_pct: risk_json.get("break_even_pct").and_then(Value::as_f64),
+                ..RuntimeRiskSettings::default()
+            };
+            let plan = crate::graph_runtime::model::build_plan(
+                "bar_close".to_string(), BTreeMap::new(), BTreeMap::new(), risk, nodes, edges,
+            ).unwrap_or_else(|| panic!("{id}: plan"));
+            let candles = case["candles"].as_array().unwrap().iter().map(|c| {
+                let c = c.as_array().unwrap();
+                Candle::new(c[0].as_i64().unwrap(), c[1].as_f64().unwrap(), c[2].as_f64().unwrap(),
+                    c[3].as_f64().unwrap(), c[4].as_f64().unwrap(), c[5].as_f64().unwrap())
+            }).collect::<Vec<_>>();
+            let mut row = WatchBotStockRuntime::default();
+            row.graph_state = case["graph_state"].as_object().unwrap().iter()
+                .map(|(k, v)| (k.clone(), v.clone())).collect();
+            let signal = evaluate_graph_plan(&plan, &row, &candles).unwrap_or_else(|e| panic!("{id}: {e}"));
+            let expected = &case["expected"];
+            assert_eq!(serde_json::to_value(&signal.action).unwrap(), expected["action"], "{id} action");
+            assert!(matches!(signal.size, GraphOrderSize::Full), "{id} size");
+            assert_eq!(signal.position_adjustment, expected["position_adjustment"].as_bool().unwrap(), "{id} adj");
+            assert_eq!(signal.reason, expected["reason"].as_str().unwrap(), "{id} reason");
+            let post: serde_json::Map<String, Value> =
+                signal.post_fill_state_updates.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            assert_eq!(Value::Object(post), expected["post_fill_state_updates"], "{id} post_fill");
+        }
+    }
+
     #[test]
     fn graph_plan_time_stop_risk_node_exits_after_max_bars() {
         let plan = risk_sell_plan("time_stop", vec![("max_bars", Value::from(3))]);
