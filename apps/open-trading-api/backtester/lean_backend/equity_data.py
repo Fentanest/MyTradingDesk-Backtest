@@ -18,6 +18,9 @@ INPUTS = {
 
 
 execution_as_of = ContextVar('equity_execution_as_of', default=None)
+# D528: the requested US order window decides whether the 20:00-04:00 ET daytime
+# session is part of the chronological minute input. Set per backtest run.
+execution_order_window = ContextVar('equity_execution_order_window', default=None)
 
 
 @lru_cache(maxsize=1)
@@ -31,6 +34,38 @@ def us_backtest_minute_start(wall):
     daytime = _us_daytime_window()
     minute = wall.hour * 60 + wall.minute
     return daytime['close_min'] <= minute < daytime['open_min']
+
+
+@lru_cache(maxsize=1)
+def _us_session_windows():
+    contract = json.loads(Path(__file__).with_name(INPUTS['us']['session_contract']).read_text())
+    return contract['windows'], _us_daytime_window()['open_min']
+
+
+def us_session_at(wall):
+    """(code, trading_date) of an ET wall time, like Rust ``us_session::at``.
+
+    The 20:00+ daytime session belongs to the next trading date, and a Saturday
+    or Sunday trading date is ``closed`` (Fri 20:00 .. Sun 19:59 ET)."""
+    windows, rollover = _us_session_windows()
+    minute = wall.hour * 60 + wall.minute
+    code = next((w['code'] for w in windows if w['start_min'] <= minute < w['end_min']), 'closed')
+    trading_date = wall.date() + timedelta(days=1 if minute >= rollover else 0)
+    return ('closed' if trading_date.weekday() >= 5 else code), trading_date
+
+
+def us_minute_admitted(start_epoch, minutes, daytime):
+    """Whether a native US minute bar belongs to the chronological input line.
+
+    ``chronological_with_daytime`` (order window ``daytime``) keeps every open
+    session; ``chronological_pre_reg_after`` keeps premarket/regular/after only.
+    Either way the whole bar must lie in one open session day: a bar crossing
+    the 20:00 ET trading-date edge is excluded (shared D528 contract)."""
+    zone = ZoneInfo(INPUTS['us']['zone'])
+    first = us_session_at(datetime.fromtimestamp(start_epoch, zone))
+    last = us_session_at(datetime.fromtimestamp(start_epoch + minutes * 60 - 1, zone))
+    allowed = {'premarket', 'regular', 'after', 'daytime'} if daytime else {'premarket', 'regular', 'after'}
+    return first[0] in allowed and last[0] in allowed and first[1] == last[1]
 
 
 def minute_labels(day, calendar, market):
@@ -66,9 +101,10 @@ def minute_labels(day, calendar, market):
     return labels
 
 
-def project_minutes(bars, minutes, market, *, native=False, as_of=None):
+def project_minutes(bars, minutes, market, *, native=False, as_of=None, order_window=None):
     """Aggregate received rows in the existing market grid; never fill gaps."""
     profile = INPUTS[market]
+    order_window = order_window or execution_order_window.get()
     zone = ZoneInfo(profile['zone'])
     as_of = as_of or execution_as_of.get() or datetime.now(UTC)
     width = minutes * 60
@@ -86,7 +122,7 @@ def project_minutes(bars, minutes, market, *, native=False, as_of=None):
         if previous is not None and stamp <= previous:
             raise ValueError('historical_data_unavailable: minute labels not increasing')
         previous = stamp
-        if market == 'us' and not us_backtest_minute_start(bar.time):
+        if market == 'us' and not us_minute_admitted(stamp, minutes, order_window == 'daytime'):
             continue
         key = stamp if native else (stamp - 1) // width * width + width
         if minutes > 1 and stamp % 60:

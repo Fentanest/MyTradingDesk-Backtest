@@ -267,13 +267,15 @@ pub(crate) fn common_factsheet_pdf(result: &input::ReportInput) -> Vec<u8> {
 
 fn common_factsheet_lines(result: &input::ReportInput) -> Vec<String> {
     let market = if result.assumptions["market"] == "us" { "미국 주식" } else { "국내 주식" };
-    let market_line = if result.assumption_text("input_minute_mode") == "chronological_pre_reg_after" {
+    let minute_mode = result.assumption_text("input_minute_mode");
+    let market_line = if matches!(minute_mode, "chronological_pre_reg_after" | "chronological_with_daytime") {
         let window = if let Some(window) = result.assumptions["order_window"].as_str() {
             session_label(window)
         } else {
             "미지정"
         };
-        format!("시장·분봉 입력: {market} · 전 세션 시간순 (주간 제외) · 주문·진입 허용 시간대 {window}")
+        let sessions = if minute_mode == "chronological_with_daytime" { "전 세션 시간순 (주간 포함)" } else { "전 세션 시간순 (주간 제외)" };
+        format!("시장·분봉 입력: {market} · {sessions} · 주문·진입 허용 시간대 {window}")
     } else {
         format!("시장·거래 시간대: {market} · {}", session_label(result.assumption_text("session")))
     };

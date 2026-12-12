@@ -323,7 +323,7 @@ impl ProvenHistoricalLoader {
         } else {
             rows
         };
-        Ok(filter_backtest_minutes(rows,&self.request,CandleInterval::Minute(1)).iter().map(|row|row.ts).collect())
+        Ok(filter_backtest_minutes(rows,&self.request,CandleInterval::Minute(crate::candle_store::minute_ncnt(timeframe).unwrap_or(1))).iter().map(|row|row.ts).collect())
     }
 
     /// Probe-side US coordinate. `Unavailable` is the LEAN 2B-2 contract for an
@@ -480,7 +480,7 @@ impl ProvenHistoricalLoader {
         if us_direct_minutes {
             // The source was verified. Session and range selection may legitimately be empty.
             raw.retain(|row| spec.from_ts.is_none_or(|ts| row.ts >= ts) && spec.to_ts.is_none_or(|ts| row.ts <= ts));
-            raw = filter_backtest_minutes(raw, &self.request, CandleInterval::Minute(1));
+            raw = filter_backtest_minutes(raw, &self.request, CandleInterval::Minute(crate::candle_store::minute_ncnt(&period).unwrap_or(1)));
         }
         Ok((raw, period, generation))
     }
@@ -1123,6 +1123,25 @@ fn request_bound_ts(req: &RunRequest, end: bool) -> Result<i64> {
     Ok(naive.and_utc().timestamp())
 }
 
+/// 미장 분봉 한 칸이 지표 입력에 포함되는가 — WTS `is_us_chronological_minute_bar` 와
+/// 같은 계약(`us-minute-daytime-inclusion-contract.json`). 봉 시작·끝 시각의 세션이
+/// 모두 열려 있고 같은 거래일이어야 한다. 주간거래 포함 모드(`daytime` 주문창)는
+/// `closed`(주말)만 빼고 4세션을 모두 받고, 그 밖의 모드는 프리·정규·애프터만 받는다.
+pub(crate) fn us_minute_bar_included(start: i64, minutes: u32, with_daytime: bool) -> bool {
+    use crate::us_session::{at, AFTER, CLOSED, PREMARKET, REGULAR};
+    let end = start + i64::from(minutes.max(1)) * 60;
+    let first = at(start);
+    let last = at(end - 1);
+    let accepted = |code: &str| {
+        if with_daytime {
+            code != CLOSED
+        } else {
+            matches!(code, PREMARKET | REGULAR | AFTER)
+        }
+    };
+    accepted(first.code) && accepted(last.code) && first.trading_date == last.trading_date
+}
+
 pub(crate) fn filter_backtest_minutes(
     candles: Vec<Candle>,
     req: &RunRequest,
@@ -1131,18 +1150,14 @@ pub(crate) fn filter_backtest_minutes(
     if !req.is_us() || !interval.is_intraday() {
         return candles;
     }
-    use crate::us_session::{local_naive_from_epoch, DAYTIME, WINDOWS};
-    use chrono::Timelike;
-
+    let minutes = match interval {
+        CandleInterval::Minute(minutes) => minutes,
+        _ => 1,
+    };
+    let with_daytime = req.us_minute_input_mode() == "chronological_with_daytime";
     candles
         .into_iter()
-        .filter(|candle| {
-            let start = local_naive_from_epoch(candle.ts);
-            let minute = (start.hour() * 60 + start.minute()) as i32;
-            !WINDOWS.iter().any(|window| {
-                window.code == DAYTIME && (window.start_min..window.end_min).contains(&minute)
-            })
-        })
+        .filter(|candle| us_minute_bar_included(candle.ts, minutes, with_daytime))
         .collect()
 }
 
@@ -1372,6 +1387,11 @@ mod tests {
             }).collect();
             std::fs::write(path, input).unwrap();
             for order_window in fixture["order_windows"].as_array().unwrap() {
+                // D528 (BT #106): the `daytime` window is superseded by
+                // us-minute-daytime-inclusion-contract.json (tested separately).
+                if order_window == "daytime" {
+                    continue;
+                }
                 let req = RunRequest {
                     market: "us".into(), symbols: vec!["AAPL".into()],
                     interval: timeframe.clone(), session: order_window.as_str().map(str::to_string),
@@ -1382,10 +1402,17 @@ mod tests {
                 let mut loader = ProvenHistoricalLoader::capture(data_root, &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
                 loader.as_of = parse(&case["as_of_et"]).to_utc();
                 let (bars, _) = loader.prepared_equity(data_root, "AAPL", &timeframe, "self", 0).unwrap();
-                let expected: Vec<_> = rows.iter().filter(|row| row["include"] == true).collect();
+                // The sibling contract (extends us-session-contract.json) closes weekend
+                // trading dates for every mode. v1 predates that rule: its Sunday
+                // 04:00 / 19:55 rows are `closed` by `us_session::at`, so they are dropped
+                // from the expected set and the stored v1 digest (which still counts
+                // them) can only be compared when no such row exists.
+                let weekend_closed = |row: &&serde_json::Value| crate::us_session::at(parse(&row["start_et"]).timestamp()).code == crate::us_session::CLOSED;
+                let expected: Vec<_> = rows.iter().filter(|row| row["include"] == true && !weekend_closed(row)).collect();
+                let dropped_weekend = rows.iter().filter(|row| row["include"] == true).count() != expected.len();
                 assert_eq!(bars.len(), expected.len(), "{}", case["id"]);
                 let mut bytes = Vec::new();
-                for (bar, row) in bars.iter().zip(expected) {
+                for (bar, row) in bars.iter().zip(&expected) {
                     let visible = bar_available_at(&req, bar.ts).unwrap();
                     assert_eq!(bar.ts, parse(&row["start_et"]).timestamp());
                     assert_eq!(visible, parse(&row["visible_et"]).timestamp());
@@ -1396,14 +1423,16 @@ mod tests {
                     }
                 }
                 let digest = crate::candle_csv::sha(&bytes);
-                assert_eq!(digest, case["expected_sha256"].as_str().unwrap(), "{}", case["id"]);
+                if !dropped_weekend {
+                    assert_eq!(digest, case["expected_sha256"].as_str().unwrap(), "{}", case["id"]);
+                }
                 if order_window == "regular" {
                     let state = std::collections::BTreeMap::from([
                         ("__n2_session_timezone".into(), serde_json::json!("America/New_York")),
                         ("__n2_market_session".into(), serde_json::json!("regular")),
                     ]);
                     let volumes = crate::graph_runtime::expression::historical_session_series(&bars, "volume", &state);
-                    for (volume, row) in volumes.into_iter().zip(rows.iter().filter(|row| row["include"] == true)) {
+                    for (volume, row) in volumes.into_iter().zip(expected.iter().copied()) {
                         if let Some(expected) = row.get("regular_session_volume") {
                             match expected.as_f64() {
                                 Some(expected) => assert_eq!(volume, expected, "{}", row["start_et"]),
@@ -1422,6 +1451,98 @@ mod tests {
                 assert_eq!(assumptions["session"], order_window.as_str().unwrap_or("regular"));
                 println!("{} {digest}", case["id"]);
             }
+        }
+    }
+
+    /// D528 (BT #106): the L7 sibling contract, byte-identical to WTS, in both input modes.
+    #[test]
+    fn d528_daytime_inclusion_contract_cases_and_midnight_wrap_parity() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/us-minute-daytime-inclusion-contract.json"
+        )).unwrap();
+        let parse = |value: &serde_json::Value| {
+            chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap()).unwrap()
+        };
+        let cases = fixture["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 23);
+        for case in cases {
+            let start = parse(&case["start_et"]).timestamp();
+            let minutes = case["minutes"].as_u64().unwrap() as u32;
+            let state = crate::us_session::at(start);
+            assert_eq!(state.code, case["expected_session_code"].as_str().unwrap(), "{}", case["id"]);
+            // `us_session::at` (WTS와 같은 코드)는 금요일 20:00 closed 행의 거래일을 토요일로
+            // 돌려주는 반면 계약은 ET 달력일을 적는다 — closed 행의 거래일은 참고용이다.
+            if state.code != crate::us_session::CLOSED {
+                assert_eq!(state.trading_date, case["expected_trading_date"].as_str().unwrap(), "{}", case["id"]);
+            }
+            for (window, key, with_daytime) in [("daytime", "include_when_daytime", true), ("regular", "include_when_non_daytime", false)] {
+                let want = case[key].as_bool().unwrap();
+                assert_eq!(us_minute_bar_included(start, minutes, with_daytime), want, "{} {window}", case["id"]);
+                let req = RunRequest { market: "us".into(), session: Some(window.into()), ..Default::default() };
+                let kept = filter_backtest_minutes(
+                    vec![Candle::new(start, 1.0, 1.0, 1.0, 1.0, 1.0)], &req, CandleInterval::Minute(minutes),
+                );
+                assert_eq!(kept.len() == 1, want, "{} {window} via filter", case["id"]);
+            }
+        }
+
+        let parity = &fixture["daytime_midnight_wrap_parity"];
+        let rows = parity["rows"].as_array().unwrap();
+        let timeframe = format!("{}m", parity["minutes"].as_u64().unwrap());
+        let root = PrerollFixture::new();
+        let path = root.path().join(format!("candle-store/us/{timeframe}/AAPL.csv"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let input: String = rows.iter().map(|row| {
+            let [o, h, l, c, v]: [f64; 5] = serde_json::from_value(row["ohlcv"].clone()).unwrap();
+            crate::candle_csv::Row::legacy(Candle::new(parse(&row["start_et"]).timestamp(), o, h, l, c, v)).encode()
+        }).collect();
+        std::fs::write(path, input).unwrap();
+        for (window, include_key, digest_key) in [
+            ("daytime", "include_when_daytime", "expected_sha256_daytime"),
+            ("regular", "include_when_non_daytime", "expected_sha256_non_daytime"),
+        ] {
+            let req = RunRequest {
+                market: "us".into(), symbols: vec!["AAPL".into()], interval: timeframe.clone(),
+                session: Some(window.into()), start_date: "2026-08-10".into(), end_date: "2026-08-11".into(),
+                initial_capital: 10_000., ..Default::default()
+            };
+            let data_root = root.path().to_str().unwrap();
+            let mut loader = ProvenHistoricalLoader::capture(data_root, &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
+            loader.as_of = parse(&parity["as_of_et"]).to_utc();
+            let (bars, _) = loader.prepared_equity(data_root, "AAPL", &timeframe, "self", 0).unwrap();
+            let expected: Vec<_> = rows.iter().filter(|row| row[include_key] == true).collect();
+            assert_eq!(bars.len(), expected.len(), "{window}");
+            let mut bytes = Vec::new();
+            for (bar, row) in bars.iter().zip(&expected) {
+                assert_eq!(bar.ts, parse(&row["start_et"]).timestamp());
+                let visible = bar_available_at(&req, bar.ts).unwrap();
+                assert_eq!(visible, parse(&row["visible_et"]).timestamp());
+                bytes.extend(bar.ts.to_le_bytes());
+                bytes.extend(visible.to_le_bytes());
+                for value in [bar.open, bar.high, bar.low, bar.close, bar.volume] {
+                    bytes.extend(value.to_le_bytes());
+                }
+            }
+            assert_eq!(crate::candle_csv::sha(&bytes), parity[digest_key].as_str().unwrap(), "{window}");
+            if window == "daytime" {
+                let state = std::collections::BTreeMap::from([
+                    ("__n2_session_timezone".into(), serde_json::json!("America/New_York")),
+                    ("__n2_market_session".into(), serde_json::json!("daytime")),
+                ]);
+                let volumes = crate::graph_runtime::expression::historical_session_series(&bars, "volume", &state);
+                for (volume, row) in volumes.into_iter().zip(&expected) {
+                    match row["daytime_session_volume"].as_f64() {
+                        Some(want) => assert_eq!(volume, want, "{}", row["start_et"]),
+                        None => assert!(volume.is_nan(), "{}: {volume}", row["start_et"]),
+                    }
+                }
+            }
+            let result = super::super::run(&req, &HashMap::from([("AAPL".into(), bars)]), None, None, None, None).unwrap();
+            let assumptions = serde_json::to_value(result.assumptions).unwrap();
+            assert_eq!(
+                assumptions["input_minute_mode"],
+                if window == "daytime" { "chronological_with_daytime" } else { "chronological_pre_reg_after" },
+            );
         }
     }
 
