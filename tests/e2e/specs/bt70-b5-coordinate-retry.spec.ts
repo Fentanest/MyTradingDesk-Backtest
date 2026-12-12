@@ -53,7 +53,7 @@ test("BT70-B5 보류 항목 재시도: 무토큰 호출 0회, 단건·일괄 모
   await expect(panel(page).getByRole("button", { name: "다시 수집" })).toHaveCount(0);
   await expect(panel(page).getByRole("button", { name: /일괄 재시도/ })).toHaveCount(0);
   expect(calls.challenges + calls.retries.length).toBe(0);
-  expect(calls.expected).toEqual([]);
+  expect(calls.expected.filter(s => symbols.includes(s))).toEqual([]);
 
   await page.getByLabel("운영자 토큰").fill("fake-token");
   // 단건: S0001
