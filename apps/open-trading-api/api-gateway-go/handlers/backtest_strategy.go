@@ -165,8 +165,13 @@ func hasMinuteDivergence(source, interval string) bool {
 		return false
 	}
 	s := backtestStrategy(source)
-	return walkBacktestMappings(s["indicators"], func(m map[string]any) bool {
-		id, _ := m["id"].(string)
-		return strings.HasSuffix(id, "_divergence")
+	// Builder indicators carry `id`; graph nodes carry `data.indicator_id`.
+	return walkBacktestMappings(s, func(m map[string]any) bool {
+		for _, key := range []string{"id", "indicator_id"} {
+			if id, _ := m[key].(string); strings.HasSuffix(id, "_divergence") {
+				return true
+			}
+		}
+		return false
 	})
 }

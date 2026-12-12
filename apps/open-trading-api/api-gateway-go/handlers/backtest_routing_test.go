@@ -97,10 +97,13 @@ func TestU3StandaloneScopeAutomaticallyRoutesToRust(t *testing.T) {
 func TestBT108MinuteDivergenceAutomaticallyRoutesToRust(t *testing.T) {
 	source := "strategy:\n  indicators:\n    - id: rsi_divergence\n      alias: div\n  entry:\n    conditions:\n      - indicator: div\n        operator: greater_than\n        value: 0\n"
 	plain := "strategy:\n  indicators:\n    - id: rsi\n      alias: r\n  entry:\n    conditions:\n      - indicator: r\n        operator: greater_than\n        value: 30\n"
+	graph := "strategy:\n  algorithm:\n    graph:\n      nodes:\n        - id: n1\n          kind: indicator\n          data:\n            indicator_id: macd_divergence\n            alias: d\n"
 	for _, c := range []struct {
 		source, interval, engine string
 		want                     bool
 	}{
+		{graph, "5m", "", true},
+		{graph, "1d", "", false},
 		{source, "5m", "", true},
 		{source, "1m", "", true},
 		{source, "1d", "", false},

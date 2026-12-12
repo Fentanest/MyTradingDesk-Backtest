@@ -589,7 +589,24 @@ pub fn minute_reproducibility_bars(
         "ema" => ema_convergence(p(0)?),
         "rsi" => wilder_convergence(p(0)?),
         "atr" => wilder_convergence(p(0)?),
-        "adx" | "adx_plus_di" | "adx_minus_di" => wilder_convergence(p(0)?) + p(0)?,
+        // Two Wilder stages (ADX14 = 404).
+        "adx" => 2 * wilder_convergence(p(0)?),
+        "adx_plus_di" | "adx_minus_di" => wilder_convergence(p(0)?) + p(0)?,
+        "ema_distance_pct" | "keltner_middle" => ema_convergence(p(0)?),
+        "apo" => ema_convergence(p(0)?.max(p(1)?)),
+        "keltner_upper" | "keltner_lower" => ema_convergence(p(0)?).max(wilder_convergence(p(0)?)),
+        "atr_trailing_stop" => wilder_convergence(p(0)?),
+        "rsi_regime_bull" | "rsi_regime_bear" => wilder_convergence(p(0)?) + p(1)?,
+        // Finite-window or run-length indicators: the plain requirement is exact.
+        "consecutive_up" | "consecutive_down" | "pivot_high" | "pivot_low" | "ma_gap_pct"
+        | "ma_gap_change_pct" => base.bars,
+        n if n.starts_with("adaptive_exit_") => {
+            ema_convergence(p(2)?).max(wilder_convergence(p(3)?) + p(4)?)
+        }
+        n if n.starts_with("supercycle_") => (ema_convergence(p(0)?) + p(1)?)
+            .max(wilder_convergence(p(2)?) + p(3)?)
+            .max(wilder_convergence(p(5)?))
+            .max(wilder_convergence(p(6)?)),
         "macd" | "macd_signal" | "macd_hist" => {
             ema_convergence(p(0)?.max(p(1)?)) + if name == "macd" { 0 } else { ema_convergence(p(2)?) }
         }
@@ -666,6 +683,8 @@ fn minute_rule_table() {
         Err(MinuteRule::Reject(m)) if m.contains("완성되지")));
     assert!(matches!(minute_reproducibility_bars("higher_tf_ema", &[5.0, 700.0], MinuteLine::Us, 1),
         Err(MinuteRule::Reject(m)) if m.contains("상한")));
+    assert_eq!(minute_reproducibility_bars("adx", &[14.0], MinuteLine::Us, 1), Ok(404));
+    assert!(minute_reproducibility_bars("rsi_regime_bull", &[14.0, 3.0], MinuteLine::Us, 1).is_ok());
     assert!(matches!(minute_reproducibility_bars("kama", &[10.0], MinuteLine::Us, 1), Err(MinuteRule::Unconfirmed)));
     assert!(minute_reproducibility_bars("sma", &[20.0], MinuteLine::Us, 1).is_ok());
     assert!(minute_reproducibility_bars("rsi_divergence_bull", &[14.0, 3.0, 20.0], MinuteLine::Us, 1).unwrap() == 225);
