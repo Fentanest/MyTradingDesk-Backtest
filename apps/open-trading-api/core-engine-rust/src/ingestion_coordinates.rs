@@ -1971,19 +1971,49 @@ impl ExpectedCoordinateCache {
                     !pinned && state.current.remove(&scope).is_some()
                 },
             );
-            if let Ok(block) = &result {
-                let mut state = this.state.lock().unwrap();
-                state.snapshots.retain(|block| block.retained());
-                state.current.retain(|_, block| block.retained());
-                if let Some(old) = state.current.insert(scope, block.clone()) {
-                    if old.retained() {
-                        state.snapshots.push_back(old);
+            match &result {
+                Ok(block) => {
+                    let mut state = this.state.lock().unwrap();
+                    state.snapshots.retain(|block| block.retained());
+                    state.current.retain(|_, block| block.retained());
+                    if let Some(old) = state.current.insert(scope, block.clone()) {
+                        if old.retained() {
+                            state.snapshots.push_back(old);
+                        }
                     }
+                }
+                Err(failure) => {
+                    tracing::warn!(
+                        owner = %query.owner,
+                        availability = failure.0,
+                        code = failure.1,
+                        "expected-coordinates projection build failed"
+                    );
                 }
             }
             this.notify.notify_waiters();
             result
         })
+    }
+
+    fn resolve_stale_refresh(
+        outcome: std::result::Result<
+            std::result::Result<Result<Arc<Block>>, tokio::task::JoinError>,
+            tokio::time::error::Elapsed,
+        >,
+        retained: Arc<Block>,
+    ) -> Result<Arc<Block>> {
+        match outcome {
+            Ok(Ok(Ok(fresh))) => Ok(fresh),
+            // Propagate fast fail-closed rejections (e.g. corrupt/absent
+            // checkpoint) instead of masking them behind an older block.
+            Ok(Ok(Err(failure))) => Err(failure),
+            // Never mask a panicked/aborted blocking worker behind a stale block.
+            Ok(Err(_)) => Err(Failure("unavailable", "projection_unavailable")),
+            // Refresh exceeded STALE_WAIT; serve the retained snapshot while
+            // the detached worker completes in the background.
+            Err(_) => Ok(retained),
+        }
     }
 
     async fn ensure(
@@ -2004,18 +2034,12 @@ impl ExpectedCoordinateCache {
         if let Some(retained) = self.find(&scope, None, false) {
             if let Ok(permit) = self.build.clone().try_lock_owned() {
                 let task = self.spawn_build(permit, root, owner, query, scope);
-                return match tokio::time::timeout(
+                let outcome = tokio::time::timeout(
                     crate::ingestion_observability::STALE_WAIT,
                     task,
                 )
-                .await
-                {
-                    Ok(Ok(Ok(fresh))) => Ok(fresh),
-                    // Propagate fast fail-closed rejections (e.g. corrupt/absent
-                    // checkpoint) instead of masking them behind an older block.
-                    Ok(Ok(Err(failure))) => Err(failure),
-                    Ok(Err(_)) | Err(_) => Ok(retained),
-                };
+                .await;
+                return Self::resolve_stale_refresh(outcome, retained);
             }
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -4097,6 +4121,47 @@ mod tests {
         );
         let bad_err = load_members(root_str, "us_incremental").err().unwrap();
         assert_eq!((bad_err.0, bad_err.1), ("invalid", "invalid_source"));
+    }
+
+    #[tokio::test]
+    async fn bt28_stale_refresh_propagates_join_error_instead_of_masking_panic() {
+        let retained = Arc::new(Block {
+            id: "expected1:retained".into(),
+            scope: "owner=us_incremental".into(),
+            owner: "us_incremental".into(),
+            campaign: "c".into(),
+            manifest: "a".repeat(64),
+            target: "2026-12-10".into(),
+            started_at: "2026-12-10T00:00:00Z".into(),
+            observed_at: "2026-12-10T00:00:00Z".into(),
+            created: Instant::now() - FRESH - Duration::from_secs(1),
+            acquired: Mutex::new(None),
+            rows: Vec::new().into_boxed_slice(),
+            table: crate::ingestion_observability::RowInterner::default(),
+            blocked: None,
+            _charge: crate::ingestion_observability::reserve_shared_snapshot(256).unwrap(),
+        });
+        let panicked = tokio::task::spawn_blocking(|| -> Result<Arc<Block>> {
+            panic!("simulated worker panic");
+        });
+        let join_outcome = tokio::time::timeout(Duration::from_secs(1), panicked).await;
+        let err = ExpectedCoordinateCache::resolve_stale_refresh(join_outcome, retained.clone())
+            .err()
+            .expect("worker panic must not be masked by retained block");
+        assert_eq!((err.0, err.1), ("unavailable", "projection_unavailable"));
+
+        // Timeout (slow worker, not a panic) still serves the retained block.
+        let slow = tokio::time::timeout(
+            Duration::from_millis(10),
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Err(Failure("unavailable", "unused"))
+            }),
+        )
+        .await;
+        let served =
+            ExpectedCoordinateCache::resolve_stale_refresh(slow, retained.clone()).unwrap();
+        assert_eq!(served.id, retained.id);
     }
 }
 
