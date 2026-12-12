@@ -107,7 +107,93 @@ func slotContractDir() string {
 	return "/app/contracts"
 }
 func loadSlotContract() (slotContract, error) { return readSlotContract(slotContractDir()) }
+
+type slotContractDep struct {
+	path string
+	size int64
+	mod  int64
+}
+
+type slotContractCacheEntry struct {
+	deps     []slotContractDep
+	contract slotContract
+}
+
+var (
+	slotContractCacheMu sync.Mutex
+	slotContractCache   = map[string]slotContractCacheEntry{}
+)
+
+func slotContractDepFor(path string) (slotContractDep, bool) {
+	info, e := os.Stat(path)
+	if e != nil {
+		return slotContractDep{}, false
+	}
+	return slotContractDep{path: path, size: info.Size(), mod: info.ModTime().UnixNano()}, true
+}
+
+func cloneSlotContract(c slotContract) slotContract {
+	out := c
+	out.BoundaryProofCompatibility.ReadSHA256 = append([]string(nil), c.BoundaryProofCompatibility.ReadSHA256...)
+	out.Windows = make(map[string][]slotWindow, len(c.Windows))
+	for k, v := range c.Windows {
+		out.Windows[k] = append([]slotWindow(nil), v...)
+	}
+	out.Sources = make(map[string]struct {
+		File   string `json:"file"`
+		SHA256 string `json:"sha256"`
+	}, len(c.Sources))
+	for k, v := range c.Sources {
+		out.Sources[k] = v
+	}
+	out.legacyKRXWindows = append([]slotWindow(nil), c.legacyKRXWindows...)
+	return out
+}
+
+// readSlotContract caches successful parses keyed by the contract file and its
+// source files (path, size, mtime), so /health/ready stops re-reading and
+// re-hashing them on every call while any file change is an immediate miss.
 func readSlotContract(dir string) (slotContract, error) {
+	key := filepath.Clean(dir)
+	slotContractCacheMu.Lock()
+	if entry, ok := slotContractCache[key]; ok {
+		fresh := true
+		for _, dep := range entry.deps {
+			if now, ok := slotContractDepFor(dep.path); !ok || now != dep {
+				fresh = false
+				break
+			}
+		}
+		if fresh {
+			c := cloneSlotContract(entry.contract)
+			slotContractCacheMu.Unlock()
+			return c, nil
+		}
+	}
+	slotContractCacheMu.Unlock()
+
+	var deps []slotContractDep
+	if dep, ok := slotContractDepFor(filepath.Join(dir, "candle-slot-contract.json")); ok {
+		deps = append(deps, dep)
+	}
+	c, err := readSlotContractUncached(dir)
+	if err != nil {
+		return c, err
+	}
+	for _, source := range c.Sources {
+		dep, ok := slotContractDepFor(filepath.Join(dir, source.File))
+		if !ok {
+			return c, nil
+		}
+		deps = append(deps, dep)
+	}
+	slotContractCacheMu.Lock()
+	slotContractCache[key] = slotContractCacheEntry{deps: deps, contract: cloneSlotContract(c)}
+	slotContractCacheMu.Unlock()
+	return c, nil
+}
+
+func readSlotContractUncached(dir string) (slotContract, error) {
 	var c slotContract
 	raw, e := os.ReadFile(filepath.Join(dir, "candle-slot-contract.json"))
 	if e != nil {

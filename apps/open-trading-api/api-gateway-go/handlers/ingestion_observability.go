@@ -42,7 +42,7 @@ func ingestionObservationProxy(d *Deps, route string) fiber.Handler {
 		invalid := err != nil || len(query) > 16384
 		for key, items := range values {
 			cap := 128
-			if key == "cursor" {
+			if key == "cursor" || key == "snapshot_id" {
 				cap = 4096
 			}
 			if !allowed[key] || len(items) != 1 || len(items[0]) == 0 || len(items[0]) > cap {
