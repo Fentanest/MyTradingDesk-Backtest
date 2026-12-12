@@ -5,10 +5,22 @@ from pathlib import Path
 FIELDS = frozenset({'open', 'high', 'low', 'close', 'volume', 'value', 'turnover', 'change_pct'})
 
 
+def _contract_path():
+    # Container image ships the byte-synced mirror next to lean_backend; the
+    # repo layout keeps the original under contracts/.
+    root = Path(__file__).resolve()
+    candidates = (root.parents[2] / 'lean_backend/generated_us_session_contract.json',
+                  root.parents[3] / 'contracts/us-session-contract.json')
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise FileNotFoundError('us session contract not found: ' + ', '.join(map(str, candidates)))
+
+
 def us_session_window(session):
     """The contract's ET window for ``session``: zone, [open_min, close_min) and the
     minute-of-day at which a bar belongs to the next trading date (1440 = never)."""
-    contract = json.loads((Path(__file__).resolve().parents[3] / 'contracts/us-session-contract.json').read_text())
+    contract = json.loads(_contract_path().read_text())
     definition = contract['projections']['evaluation_sessions'][session]
     rollover = definition['open_min'] if definition['open_trading_date_offset_days'] == -1 else 1440
     return dict(zone=contract['timezone'], open_min=definition['open_min'],
