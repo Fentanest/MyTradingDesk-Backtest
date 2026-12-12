@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { changeTargets, coordinateLabels, displayTargetSymbol, getStoredData, normalizeTargetCode, targetBinding, type StoredSymbol, type TrashItem } from "./collection-targets";
+import { summarizeCapacityProjection, formatDurationHours, changeTargets, coordinateLabels, displayTargetSymbol, getStoredData, normalizeTargetCode, targetBinding, type StoredSymbol, type TrashItem } from "./collection-targets";
 import { ApiError } from "./client";
 
 test("operator scope binds values; 207 stays a partial result and DELETE carries auth/body", async () => {
@@ -121,4 +121,26 @@ test("UsSecurityKey keeps its case while legacy tickers uppercase, and by-id lab
     await changeTargets("us", "synthetic-token", { kind: "trash", codes: [` ${key} `] }, "key-sec");
     assert.deepEqual(JSON.parse(String(calls[1].init?.body)).codes, [key]);
   } finally { globalThis.fetch = original; }
+});
+
+const cap = (daily: boolean, minOk: boolean, maxOk: boolean, cons: number | null, legacy = false) => {
+  const d = { estimated_seconds: 1, pct_of_window: 1, fits_budget: daily, max_symbols_in_budget: 9000 };
+  const m = { min_seconds: 1, max_seconds: 2, min_pct_of_window: 1, max_pct_of_window: 2, fits_budget_min: minOk, fits_budget_max: maxOk, max_symbols_in_budget_conservative: cons, max_symbols_in_budget_optimistic: cons };
+  return { effective_daily_symbols: 1, effective_minute_symbols: 1, active_minute_periods: ["1m"],
+    by_key_count: [1, 2].map(keys => legacy ? { keys, daily_g3204: d, minute_g3203: m } : { keys, daily: d, minute: m }) };
+};
+test("summarizeCapacityProjection covers KR, minute-off, over budget, US and legacy shapes", () => {
+  assert.equal(summarizeCapacityProjection(null), null);
+  assert.equal(summarizeCapacityProjection(cap(true, true, true, 5000))?.severity, "ok");
+  assert.equal(summarizeCapacityProjection(cap(true, true, true, null))?.overBudget, false);
+  const over = summarizeCapacityProjection(cap(true, false, false, 2845));
+  assert.equal(over?.severity, "over");
+  assert.match(over!.advice, /2,845종목/);
+  assert.match(over!.advice, /지정 목록/);
+  assert.equal(summarizeCapacityProjection(cap(true, false, false, 2845, true))?.severity, "over");
+  const warn = cap(true, true, true, 100);
+  warn.by_key_count[0] = { keys: 1, daily: warn.by_key_count[0].daily!, minute: { ...warn.by_key_count[0].minute!, fits_budget_max: false } };
+  assert.equal(summarizeCapacityProjection(warn)?.severity, "warn");
+  assert.equal(formatDurationHours(7200), "2.0시간");
+  assert.equal(formatDurationHours(600), "10분");
 });
