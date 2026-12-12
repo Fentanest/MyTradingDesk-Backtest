@@ -962,6 +962,7 @@ export default function BacktestPage() {
   const handleRun = useCallback(async () => {
     const invalid = !selectedId && !importedYaml ? "전략을 선택하세요." : !selectedStocks.length ? "종목을 선택하세요." : !broker ? "증권사를 선택하세요." : !isValidInitialCapital(initialCapital) ? "초기 자본은 0보다 큰 숫자여야 합니다." : !startDate || !endDate ? "시작일과 종료일을 선택하세요." : startDate > endDate ? "시작일은 종료일보다 늦을 수 없습니다." : null;
     if (invalid) { setError(invalid); return; }
+    jobAbortRef.current?.abort(); jobSeqRef.current += 1;
 
     setIsRunning(true);
     setJobProgress(5);

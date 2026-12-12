@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
 import ts from "typescript";
+import { isValidInitialCapital } from "./bt99-guards";
 
 // Execute the real callback with the existing page-helper test approach.
 const source = fs.readFileSync(new URL("../../app/backtest/page.tsx", import.meta.url), "utf8");
@@ -22,6 +23,7 @@ for (const scenario of ["network", "unavailable", "invalid-document", "hash-chan
     const noop = () => {};
     const latestCheckKey = { current: "settings" };
     const bindings = {
+      isValidInitialCapital, jobAbortRef: { current: null }, jobSeqRef: { current: 0 },
       selectedId: null, importedYaml: "fixture yaml", selectedStocks: ["005930"],
       broker: "kiwoom", startDate: "2026-01-01", endDate: "2026-01-02", market: "kr", venue: "krx",
       interval: "1d", initialCapital: 100000, commissionRate: "0.1", taxRate: "0.1", slippage: "0",

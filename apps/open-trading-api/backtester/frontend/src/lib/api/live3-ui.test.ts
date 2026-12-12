@@ -4,6 +4,7 @@ import fs from "node:fs";
 import ts from "typescript";
 import { ApiError } from "./client";
 import { userMessage } from "./user-message";
+import { isValidInitialCapital } from "./bt99-guards";
 
 // Run the real page code (same extraction approach as qa-b-fix-a.test.ts).
 const source = fs.readFileSync(new URL("../../app/backtest/page.tsx", import.meta.url), "utf8");
@@ -90,8 +91,7 @@ test("LIVE3 F1 a pending new submission no longer points at the previous complet
     setSupport: noop,
     runBacktest: () => new Promise(resolve => { release = resolve; submitted(); }),
     runCustomBacktest: () => { throw new Error("not used"); },
-    resolveBacktestSession: () => "regular", resolveBacktestVenue: () => "us",
-    isValidInitialCapital: (value: number) => Number.isFinite(value) && value > 0,
+    isValidInitialCapital, jobAbortRef: { current: null }, jobSeqRef: { current: 0 },
     resolveBacktestJob: async (jobId: string) => { resolved.push(jobId); },
     setIsRunning: noop, setJobProgress: noop, setJobStatusMessage: noop, setError: noop, setResult: noop,
     setComparison: noop, setComparisonError: noop,

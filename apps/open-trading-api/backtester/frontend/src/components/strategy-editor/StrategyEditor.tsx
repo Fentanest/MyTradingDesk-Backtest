@@ -38,15 +38,17 @@ export function StrategyEditor() {
   const [check, setCheck] = useState<StrategyCheckResult | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
   const guard = useRef<HTMLDialogElement>(null), errorRef = useRef<HTMLDivElement>(null), pending = useRef<(() => void) | null>(null), returnFocus = useRef<HTMLElement | null>(null);
-  const session = useRef(createStrategyValidationSession()), openSeq = useRef(0), loadedYamlRef = useRef(false);
+  const session = useRef(createStrategyValidationSession()), openSeq = useRef(0), openGenRef = useRef(0), consumedOpenGenRef = useRef(0);
   const yaml = useMemo(() => base ? editDocument(base.source, base.state, state) : buildYamlString(state), [base, state]);
   const dirty = yaml !== savedSource || draft !== null;
   const current = useRef(yaml); current.current = yaml;
+  const seenYamlRef = useRef(yaml);
   useEffect(() => {
-    if (loadedYamlRef.current) return; // open() just loaded this yaml: keep its check and message
+    if (yaml === seenYamlRef.current) return; // effect re-run (StrictMode) without a yaml change
+    seenYamlRef.current = yaml;
+    if (openGenRef.current > consumedOpenGenRef.current) { consumedOpenGenRef.current = openGenRef.current; return; } // open() just loaded this yaml
     session.current.invalidate(); setCheck(null); setMessage(""); setError("");
   }, [yaml]);
-  useEffect(() => { loadedYamlRef.current = false; });
   const refresh = useCallback(async () => {
     setLoading(true); setListError("");
     const results = await Promise.allSettled([listStrategies(), listTemplates()]);
@@ -77,7 +79,7 @@ export function StrategyEditor() {
       if (sequence !== openSeq.current) return;
       setCheck(result);
       if (!result?.document?.valid) throw new Error(result?.document ? "전략 내용을 확인해 주세요. 오류 상세에서 위치를 확인할 수 있습니다." : "전략을 확인하지 못했습니다. 연결을 확인하고 다시 적용해 주세요.");
-      loadedYamlRef.current = true; builder.loadState(parsed); setBase({ source, state: parsed }); setArtifact(next); setSavedSource(loaded ? next && !next.readonly ? source : "" : savedSource); setDraft(null); setFormError(""); setCheck(result); setMessage("전략을 열었습니다.");
+      if (editDocument(source, parsed, parsed) !== current.current) openGenRef.current++; builder.loadState(parsed); setBase({ source, state: parsed }); setArtifact(next); setSavedSource(loaded ? next && !next.readonly ? source : "" : savedSource); setDraft(null); setFormError(""); setCheck(result); setMessage("전략을 열었습니다.");
     } catch (e) { report(builderYamlErrorText(e, "전략 파일 형식을 확인해 주세요.")); }
     finally { if (sequence === openSeq.current) setBusy(false); }
   }
