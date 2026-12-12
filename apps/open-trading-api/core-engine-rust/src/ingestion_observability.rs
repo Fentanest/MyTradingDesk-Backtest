@@ -164,7 +164,7 @@ const COVERAGES: &[&str] = &[
     "supply_unavailable",
     "target_removed",
 ];
-const ERRORS: &[&str] = &[
+pub(crate) const ERRORS: &[&str] = &[
     "none",
     "recovery_conflict",
     "basis_mismatch",

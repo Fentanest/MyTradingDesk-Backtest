@@ -296,6 +296,43 @@ struct HistoricalCacheKey {
     view: String,
 }
 
+/// Bytes charged to the candle budget for the per-entry metadata that outlives
+/// the candle vector: the index entry, both cache-key copies (the map key and
+/// the one owned by the eviction cleanup closure) with their heap strings, the
+/// proof's path heap, the content hash string, and the cleanup closure's other
+/// captures (`Weak` index handle and `WeakCandles`).
+///
+/// Out of scope: allocator rounding/headers and `HashMap` bucket/control-byte
+/// overhead, which cannot be measured portably from here.
+fn historical_entry_bookkeeping_bytes(
+    cache_key: &HistoricalCacheKey,
+    proof: &HistoricalStoreProof,
+    content_sha256: &String,
+) -> usize {
+    let key_heap = cache_key
+        .view
+        .capacity()
+        .saturating_add(cache_key.physical.market.capacity())
+        .saturating_add(cache_key.physical.symbol.capacity())
+        .saturating_add(cache_key.physical.timeframe.capacity())
+        .saturating_add(
+            cache_key
+                .physical
+                .physical_id
+                .as_ref()
+                .map_or(0, String::capacity),
+        );
+    let key_structs = std::mem::size_of::<HistoricalCacheKey>().saturating_mul(2);
+    let cleanup_captures = std::mem::size_of::<std::sync::Weak<()>>()
+        .saturating_add(std::mem::size_of::<crate::candle_cache_budget::WeakCandles>());
+    std::mem::size_of::<HistoricalCacheEntry>()
+        .saturating_add(key_structs)
+        .saturating_add(key_heap.saturating_mul(2))
+        .saturating_add(proof.authority.contract_dir.capacity())
+        .saturating_add(content_sha256.capacity())
+        .saturating_add(cleanup_captures)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HistoricalStoreProof {
     authority: HistoricalAuthorityProof,
@@ -553,22 +590,8 @@ impl HistoricalCandleCache {
                 "historical_cache_proof: canonical file changed during hash".into(),
             ));
         }
-        // The eviction cleanup owns a second cache-key copy until this
-        // resident is removed, so both copies participate in the budget.
-        let key_bytes = cache_key
-            .view
-            .capacity()
-            .saturating_add(cache_key.physical.market.capacity())
-            .saturating_add(cache_key.physical.symbol.capacity())
-            .saturating_add(cache_key.physical.timeframe.capacity())
-            .saturating_add(
-                cache_key
-                    .physical
-                    .physical_id
-                    .as_ref()
-                    .map_or(0, String::capacity),
-            );
-        let bookkeeping_bytes = key_bytes.saturating_mul(2).saturating_add(512);
+        let bookkeeping_bytes =
+            historical_entry_bookkeeping_bytes(&cache_key, &after, &content_sha256);
         let pinned = self
             .budget
             .admit(candles, bookkeeping_bytes)
@@ -1028,6 +1051,57 @@ mod tests {
             physical_id: None,
             identity_map_revision: None,
         }
+    }
+
+    fn file_gen() -> FileGeneration {
+        FileGeneration {
+            len: 0,
+            modified: None,
+            #[cfg(unix)]
+            device: 0,
+            #[cfg(unix)]
+            inode: 0,
+            #[cfg(unix)]
+            ctime_seconds: 0,
+            #[cfg(unix)]
+            ctime_nanoseconds: 0,
+        }
+    }
+
+    #[test]
+    fn entry_bookkeeping_covers_measured_floor() {
+        let cache_key = HistoricalCacheKey {
+            physical: key(),
+            view: "view-raw".to_string(),
+        };
+        let dir = std::env::temp_dir().join("bookkeeping-floor-probe");
+        let proof = HistoricalStoreProof {
+            authority: HistoricalAuthorityProof {
+                contract_dir: dir.clone(),
+                candle_slot_contract: file_gen(),
+                domestic_session_contract: file_gen(),
+                us_session_contract: file_gen(),
+                candle_slot_fixtures: file_gen(),
+                us_identity: None,
+            },
+            directory: DirectoryGeneration {
+                filesystem: file_gen(),
+                process_commit: 0,
+            },
+            file: file_gen(),
+        };
+        let sha = format!("{:x}", Sha256::digest(b"x"));
+        let measured_floor = std::mem::size_of::<HistoricalCacheEntry>()
+            + 2 * std::mem::size_of::<HistoricalCacheKey>()
+            + 2 * (cache_key.view.capacity()
+                + cache_key.physical.market.capacity()
+                + cache_key.physical.symbol.capacity()
+                + cache_key.physical.timeframe.capacity())
+            + proof.authority.contract_dir.capacity()
+            + sha.capacity();
+        let got = historical_entry_bookkeeping_bytes(&cache_key, &proof, &sha);
+        assert!(got >= measured_floor, "{got} < {measured_floor}");
+        assert!(got >= 963, "{got} below audited floor");
     }
 
     #[test]

@@ -39,7 +39,7 @@ pub async fn handler(
 
 async fn projection(root: &str, ttl: Duration) -> Result<Value, ()> {
     let slot: Slot = {
-        let mut map = CACHE.lock().unwrap();
+        let mut map = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         map.get_or_insert_with(HashMap::new).entry(root.to_string()).or_default().clone()
     };
     let mut guard = slot.lock().await; // per-root single flight
@@ -87,11 +87,10 @@ fn scan_market(root: &str, market: Market) -> Value {
         }
         Market::Us => {
             for tf in US_TF {
-                let by_id = store.join("us/by-id").join(tf);
-                let legacy = store.join("us").join(tf);
+                let by_id = scan_dirs(&[store.join("us/by-id").join(tf)], tf, market);
                 // Legacy per-symbol files are counted only until by-id holds data.
-                let dirs = if scan_dirs(&[by_id.clone()], tf, market).0 > 0 { vec![by_id] } else { vec![legacy] };
-                push("us", tf, dirs);
+                let (stored, oldest, newest) = if by_id.0 > 0 { by_id } else { scan_dirs(&[store.join("us").join(tf)], tf, market) };
+                rows.push(row(market, "us", tf, target, stored, oldest, newest));
             }
         }
     }

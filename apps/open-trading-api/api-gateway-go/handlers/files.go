@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -93,7 +94,10 @@ func RegisterFiles(g fiber.Router, d *Deps) {
 			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
 		}
 		defer f.Close()
-		raw, _ := io.ReadAll(f)
+		raw, err := io.ReadAll(f)
+		if err != nil {
+			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+		}
 		parsed, err := parseStrategyFile(path)
 		if err != nil {
 			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
@@ -358,7 +362,7 @@ func validateYAMLWithRust(d *Deps, yamlContent string) (rustValidationResponse, 
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		if decoded.Message != "" {
-			return rustValidationResponse{}, fmt.Errorf(decoded.Message)
+			return rustValidationResponse{}, errors.New(decoded.Message)
 		}
 		return rustValidationResponse{}, fmt.Errorf("validate returned %s", resp.Status)
 	}

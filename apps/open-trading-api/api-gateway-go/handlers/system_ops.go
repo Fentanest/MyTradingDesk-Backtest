@@ -55,6 +55,7 @@ func RegisterSystemOps(g fiber.Router, d *Deps) {
 	g.Get("/candle-ingestion/collectors/status", getCandleCollectors(d))
 	g.Post("/candle-ingestion/collectors/:action", controlCandleCollectors(d))
 	registerCoordinateRetryRoutes(g, d)
+	registerCandleManualOpsRoutes(g, d)
 	g.Post("/candle-ingestion/period-reset/:action", maintenanceCandleIngestion(d, true))
 	g.Get("/candle-ingestion/period-reset/:run_id", getMaintenanceCandleIngestion(d, "period-reset"))
 	g.Post("/candle-ingestion/reimport/:action", reimportCandleIngestion(d))

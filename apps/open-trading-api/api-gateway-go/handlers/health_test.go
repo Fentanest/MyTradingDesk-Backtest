@@ -235,3 +235,12 @@ func TestCandleReadinessDoesNotRequireDormantN18Revision(t *testing.T) {
 		}
 	}
 }
+
+func TestProbeUpstreamClassifiesNonJSON200AsError(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("<html>not json")) }))
+	defer srv.Close()
+	if probe := probeUpstream("x", srv.URL, "/health"); probe.Status != "error" || probe.Message == "" {
+		t.Fatalf("non-JSON 200 must be error, got %+v", probe)
+	}
+}
