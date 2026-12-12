@@ -2,6 +2,12 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
+/// (in flight, max in flight, total calls, per-symbol (in flight, max in flight))
+type Stats = (AtomicUsize, AtomicUsize, AtomicUsize, Mutex<HashMap<String, (usize, usize)>>);
+fn new_stats() -> Arc<Stats> {
+    Arc::new((AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), Mutex::new(HashMap::new())))
+}
+
 fn state_for(root: &str, url: &str) -> Arc<EngineState> {
     Arc::new(EngineState {
         candles: crate::candle::CandleStore::new(),
@@ -15,24 +21,35 @@ fn state_for(root: &str, url: &str) -> Arc<EngineState> {
     })
 }
 
-async fn serve(healthy: u64, delay_ms: u64, date: String, inflight: Arc<(AtomicUsize, AtomicUsize, AtomicUsize)>)
+async fn serve(healthy: u64, delay_ms: u64, date: String, inflight: Arc<Stats>)
     -> (String, tokio::task::JoinHandle<()>)
 {
+    let tr = collection_tr("D");
+    let (out_block, out_rows, in_block) = (format!("{tr}OutBlock"), format!("{tr}OutBlock1"), format!("{tr}InBlock"));
     let app = axum::Router::new()
         .route("/v2/capabilities", axum::routing::get(move || async move {
-            axum::Json(serde_json::json!({"key_pool":"v1","trs":{"g3204":{"healthy_keys":healthy,"unique_keys":healthy}}}))
+            axum::Json(serde_json::json!({"key_pool":"v1","trs":{ tr: {"healthy_keys":healthy,"unique_keys":healthy}}}))
         }))
-        .route("/v2/execute", axum::routing::post(move |axum::Json(_): axum::Json<serde_json::Value>| {
+        .route("/v2/execute", axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+            let (out_block, out_rows) = (out_block.clone(), out_rows.clone());
+            let symbol = request["body"][in_block.as_str()]["symbol"].as_str().unwrap_or("").to_owned();
             let inflight = inflight.clone();
             let date = date.clone();
             async move {
                 inflight.2.fetch_add(1, Ordering::SeqCst);
+                {
+                    let mut by = inflight.3.lock().unwrap();
+                    let entry = by.entry(symbol.clone()).or_default();
+                    entry.0 += 1;
+                    entry.1 = entry.1.max(entry.0);
+                }
                 let now = inflight.0.fetch_add(1, Ordering::SeqCst) + 1;
                 inflight.1.fetch_max(now, Ordering::SeqCst);
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                 inflight.0.fetch_sub(1, Ordering::SeqCst);
+                inflight.3.lock().unwrap().get_mut(&symbol).unwrap().0 -= 1;
                 axum::Json(serde_json::json!({"status":200,"headers":{"tr_cont":"N"},
-                    "payload":{"rsp_cd":"00000","g3204OutBlock":{},"g3204OutBlock1":[
+                    "payload":{"rsp_cd":"00000", out_block: {}, out_rows: [
                         {"date":date,"open":100,"high":110,"low":90,"close":105,"volume":1}]},
                     "attempts":1,"result":"success","outcome_unknown":false}))
             }
@@ -55,40 +72,48 @@ struct Case {
     calls: usize,
     elapsed: std::time::Duration,
     flushes: usize,
+    max_per_symbol: usize,
     after: UsUpdateState,
 }
 
 async fn run_case(tag: &str, healthy: u64, count: usize, delay_ms: u64) -> Case {
+    let symbols: Vec<String> = (0..count).map(|i| format!("T{i:03}")).collect();
+    let entries = symbols.iter().map(|s| (s.clone(), "2099-01-02".to_string())).collect();
+    run_entries(tag, healthy, entries, delay_ms, 0).await
+}
+
+async fn run_entries(tag: &str, healthy: u64, entries: Vec<(String, String)>, delay_ms: u64, max_calls: u32) -> Case {
     let _gate = crate::test_update_gate::us().await;
     let root_dir = crate::test_temp::TestTempDir::new(tag);
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
-    let symbols: Vec<String> = (0..count).map(|i| format!("T{i:03}")).collect();
-    let refs: Vec<&str> = symbols.iter().map(String::as_str).collect();
-    crate::collection_targets::test_admit(&root, &[], &refs);
-    // A far-future trading date is never promoted, so every retry stays in the ledger
+    let mut symbols: Vec<&str> = entries.iter().map(|(s, _)| s.as_str()).collect();
+    symbols.dedup();
+    crate::collection_targets::test_admit(&root, &[], &symbols);
+    // Far-future trading dates are never promoted, so every retry stays in the ledger
     // and the run measures dispatch, not canonical promotion.
-    let date = "2099-01-02".to_string();
     let settled = daily_storage_settled_date(Utc::now().timestamp());
-    let inflight = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)));
+    let inflight = new_stats();
     let (url, server) = serve(healthy, delay_ms, settled.replace('-', ""), inflight.clone()).await;
     let state = state_for(&root, &url);
     save_update_state(&root, &UsUpdateState {
-        daily_retries: symbols.iter().map(|s| retry_entry(s, &date)).collect(),
+        daily_retries: entries.iter().map(|(s, d)| retry_entry(s, d)).collect(),
         ..Default::default()
     });
     DAILY_RETRY_FLUSHES.lock().unwrap().remove(&root);
     let started = std::time::Instant::now();
-    run_due_daily_retries(state, 0).await;
+    run_due_daily_retries(state, max_calls).await;
     let elapsed = started.elapsed();
     let flushes = DAILY_RETRY_FLUSHES.lock().unwrap().get(&root).copied().unwrap_or(0);
     let after = checked_update_state(&root, false).unwrap();
     server.abort();
+    let max_per_symbol = inflight.3.lock().unwrap().values().map(|v| v.1).max().unwrap_or(0);
     Case {
         max_inflight: inflight.1.load(Ordering::SeqCst),
         calls: inflight.2.load(Ordering::SeqCst),
         elapsed,
         flushes,
+        max_per_symbol,
         after,
     }
 }
@@ -184,7 +209,7 @@ async fn released_slot_wakes_waiter_immediately_and_four_way_contention_complete
     let root_dir = crate::test_temp::TestTempDir::new("bt67-notify");
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
-    let inflight = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)));
+    let inflight = new_stats();
     let (url, server) = serve(1, 0, "20260904".into(), inflight).await;
     let state = state_for(&root, &url);
     let held = collection_gate::Ticket::new(&root, "D").enter(1).expect("first slot");
@@ -222,4 +247,43 @@ async fn released_slot_wakes_waiter_immediately_and_four_way_contention_complete
     }).await.expect("no deadlock");
     assert_eq!(done.load(Ordering::SeqCst), 20);
     server.abort();
+}
+
+/// Wait times only count strictly-future retry times; a retry already due is woken by
+/// a finishing worker or a released slot, never by a timer (no 10ms busy loop).
+#[test]
+fn retry_wait_ignores_due_entries_and_returns_remaining_future_time() {
+    use std::time::Duration;
+    let now: chrono::DateTime<Utc> = "2026-09-05T00:00:00Z".parse().unwrap();
+    let at = |secs: i64| (now + chrono::Duration::milliseconds(secs)).fixed_offset();
+    let wait = |times: Vec<chrono::DateTime<chrono::FixedOffset>>| parallel_update::retry_wait_duration(times, now);
+    assert_eq!(wait(vec![]), Duration::from_secs(1));
+    assert_eq!(wait(vec![at(-5_000), at(0)]), Duration::from_secs(1), "already due: no timer");
+    assert_eq!(wait(vec![at(-5_000), at(300)]), Duration::from_millis(300));
+    assert_eq!(wait(vec![at(60_000), at(450)]), Duration::from_millis(450));
+    assert_eq!(wait(vec![at(60_000)]), Duration::from_secs(1));
+    assert_eq!(wait(vec![at(2)]), Duration::from_millis(10));
+}
+
+/// Two trading dates of one symbol are due together; the coordinate lock keeps that
+/// symbol to one request at a time even with two healthy keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_symbol_two_trading_dates_never_overlap() {
+    let entries = vec![
+        ("XSAME".to_string(), "2099-01-02".to_string()),
+        ("XSAME".to_string(), "2099-01-03".to_string()),
+        ("YOTHER".to_string(), "2099-01-02".to_string()),
+    ];
+    let case = run_entries("bt67-same-symbol", 2, entries, 80, 0).await;
+    assert!(case.calls >= 3);
+    assert_eq!(case.max_per_symbol, 1);
+    assert_eq!(case.max_inflight, 2, "different symbols still overlap");
+}
+
+/// A finite call budget is split between workers and never exceeded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finite_call_budget_is_not_exceeded_with_two_keys() {
+    let entries = (0..12).map(|i| (format!("B{i:02}"), "2099-01-02".to_string())).collect();
+    let case = run_entries("bt67-budget", 2, entries, 20, 5).await;
+    assert!(case.calls >= 1 && case.calls <= 5, "calls={}", case.calls);
 }

@@ -6205,6 +6205,13 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             available -= i64::from(allowance);
             let state = &state;
             workers.push(async move {
+                // Same coordinate lock as the sibling collectors: two trading dates of
+                // one symbol may both be due, and must not run `D` concurrently.
+                let _coordinate = crate::backfill_util::file_lock(
+                    &csv_path(&state.data_root, "D", &retry.symbol).with_extension("collection-lock"),
+                )
+                .lock_owned()
+                .await;
                 let sym = UsSymbol {
                     security_key: None,
                     symbol: retry.symbol.clone(),
@@ -6266,7 +6273,10 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                 None,
                 attempt_now,
             ),
-            Err(error) if error.is::<collection_gate::CollectorsPaused>() => {
+            Err(error)
+                if error.is::<collection_gate::CollectorsPaused>()
+                    || error.is::<shutdown_gate::ShuttingDown>() =>
+            {
                 stop = true;
                 continue;
             }

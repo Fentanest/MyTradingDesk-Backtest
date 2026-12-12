@@ -698,21 +698,17 @@ pub(super) async fn run<E: Executor>(
         }
         let wait = {
             let state = shared.lock().unwrap();
-            let now = incremental::retry_now();
-            retry_wait
-                .iter()
-                .filter_map(|index| {
+            retry_wait_duration(
+                retry_wait.iter().filter_map(|index| {
                     let leg = incremental::normalized_legacy_leg(st, &legs[*index]);
                     state
                         .isolated
                         .get(&incremental::key(&leg))
                         .and_then(|item| item.state.next_retry_at.as_deref())
                         .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-                        .map(|at| at.signed_duration_since(now).to_std().unwrap_or_default())
-                })
-                .min()
-                .unwrap_or(std::time::Duration::from_secs(1))
-                .clamp(std::time::Duration::from_millis(10), std::time::Duration::from_secs(1))
+                }),
+                incremental::retry_now(),
+            )
         };
         tokio::select! {
             result = workers.next(), if !workers.is_empty() => {
@@ -751,6 +747,23 @@ pub(super) async fn run<E: Executor>(
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// How long the scheduler may sleep before the nearest *future* retry time. Entries
+/// already due are woken by a finishing worker or a released slot (`notified`), so a
+/// timer for them would only spin; with nothing in the future the 1s guard applies.
+pub(super) fn retry_wait_duration(
+    times: impl IntoIterator<Item = chrono::DateTime<chrono::FixedOffset>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> std::time::Duration {
+    const GUARD: std::time::Duration = std::time::Duration::from_secs(1);
+    times
+        .into_iter()
+        .filter(|at| at.with_timezone(&chrono::Utc) > now)
+        .filter_map(|at| at.signed_duration_since(now).to_std().ok())
+        .min()
+        .unwrap_or(GUARD)
+        .clamp(std::time::Duration::from_millis(10), GUARD)
 }
 
 pub(super) fn retire_journals(root: &str, st: &UsUpdateState, symbol: &str) -> Result<()> {
