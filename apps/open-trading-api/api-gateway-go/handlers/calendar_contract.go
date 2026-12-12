@@ -525,6 +525,7 @@ func calendarReaderReadinessFor(d *Deps) map[string]any {
 	out := map[string]any{"status": "healthy", "reader_revision": os.Getenv("IMAGE_REVISION"), "market_ledger_read_versions": MARKET_LEDGER_READ_VERSIONS, "market_ledger_write_version": MARKET_LEDGER_WRITE_VERSION, "provider_cache_read_versions": PROVIDER_CACHE_READ_VERSIONS, "provider_cache_write_version": PROVIDER_CACHE_WRITE_VERSION, "candle_slot_contract_sha256": c.hash, "boundary_proof_write_sha256": c.BoundaryProofCompatibility.WriteSHA256, "boundary_proof_read_sha256": c.BoundaryProofCompatibility.ReadSHA256, "nxt_calendar": nxt, "official_schema_sha256": officialSchemaHash(), "schedule_contract_sha256": officialScheduleHash(), "official_calendar": cachedOfficialReadiness(root, now)}
 	switch state {
 	case readinessFailed:
+		out["status"] = "degraded"
 		out["calendar_generation"] = "failed"
 		out["generation_error"] = failure.reason
 		out["import_calendar"] = service.failureDiagnostics(failure, now)

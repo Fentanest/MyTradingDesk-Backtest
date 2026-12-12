@@ -418,7 +418,9 @@ impl PageFetchFailure {
             .map(str::to_owned);
         let mut provider = serde_json::json!({});
         if let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
-            let p = &v["page_failure"];
+            // Gateway wraps errors in the standard {code,message,details} envelope;
+            // keep the bare top-level shape for older gateways and mocks.
+            let p = if v["details"]["page_failure"].is_object() { &v["details"]["page_failure"] } else { &v["page_failure"] };
             if let Some(n) = p["http_status"].as_u64().filter(|n| (100..=599).contains(n)) {
                 provider["http_status"] = n.into();
             }
