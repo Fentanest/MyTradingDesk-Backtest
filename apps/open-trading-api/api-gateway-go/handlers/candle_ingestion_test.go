@@ -562,6 +562,7 @@ func TestU10F6PublicPageFailureEvidence(t *testing.T) {
 	defer server.Close()
 	manager := auth.NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: server.URL})
 	app := fiber.New()
+	app.Use(StandardizeHTTPErrors)
 	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: kis.NewClient(manager)})
 	request := httptest.NewRequest(http.MethodGet,
 		"/internal/candle-ingestion/domestic-equity/001440?venue=J&period=D&from=19860219&to=19860224", nil)

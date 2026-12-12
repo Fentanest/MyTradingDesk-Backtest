@@ -96,7 +96,11 @@ func RegisterStrategies(g fiber.Router, d *Deps) {
 			return errJSON(c, fiber.StatusNotFound, "전략 파일을 찾을 수 없습니다. 전략 목록을 새로고침한 뒤 다시 선택해 주세요.")
 		}
 		defer f.Close()
-		raw, _ := io.ReadAll(f)
+		raw, err := io.ReadAll(f)
+		if err != nil {
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 읽을 수 없습니다. 파일 내용을 확인한 뒤 다시 시도해 주세요.")
+		}
 
 		var doc map[string]any
 		if err := yaml.Unmarshal(raw, &doc); err != nil {
