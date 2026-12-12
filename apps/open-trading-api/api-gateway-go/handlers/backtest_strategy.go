@@ -155,23 +155,30 @@ var backtestMinuteInterval = regexp.MustCompile(`^[0-9]+[mh]$`)
 
 // hasMinuteDivergence prefers the Rust engine for minute strategies that use a
 // `*_divergence` indicator (BT #108). The minute definition re-seeds its
-// oscillator from a fixed window at every bar; measured on LEAN's Python
-// runtime that costs about 80 us/bar per indicator (about 8 s for one year of
-// KR 1m bars, about 20 s for US), against well under a second in Rust. This is
-// only an automatic-routing preference: an explicit engine choice still reaches
-// LEAN, which runs the same definition.
+// oscillator from a fixed window at every bar. Measured: LEAN's Python costs about
+// 80 us/bar per indicator (about 8 s for one year of KR 1m bars, about 20 s for US).
+// Rust evaluates one cursor over only the bars the conditions read (release build,
+// per-bar prefix replay of 7,800 1m bars: 0.18 s; the same replay re-seeding every
+// prefix bar took 0.58 s for just 1,000 bars). This is only an automatic-routing
+// preference: an explicit engine choice still reaches LEAN, which runs the same
+// definition.
 func hasMinuteDivergence(source, interval string) bool {
 	if !backtestMinuteInterval.MatchString(strings.ToLower(strings.TrimSpace(interval))) {
 		return false
 	}
 	s := backtestStrategy(source)
-	// Builder indicators carry `id`; graph nodes carry `data.indicator_id`.
+	isDivergence := func(value any) bool {
+		id, _ := value.(string)
+		return strings.HasSuffix(id, "_divergence")
+	}
+	// Only indicator declarations count: builder `indicators[].id` and graph nodes of
+	// kind "indicator" (`data.indicator_id`). The strategy's own `id` or a name such
+	// as the shipped `ma_divergence` template must not route a job.
+	if walkBacktestMappings(s["indicators"], func(m map[string]any) bool { return isDivergence(m["id"]) }) {
+		return true
+	}
 	return walkBacktestMappings(s, func(m map[string]any) bool {
-		for _, key := range []string{"id", "indicator_id"} {
-			if id, _ := m[key].(string); strings.HasSuffix(id, "_divergence") {
-				return true
-			}
-		}
-		return false
+		data, _ := m["data"].(map[string]any)
+		return m["kind"] == "indicator" && data != nil && isDivergence(data["indicator_id"])
 	})
 }

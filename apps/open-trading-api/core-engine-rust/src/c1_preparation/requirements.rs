@@ -521,18 +521,30 @@ pub const US_LINE_MINUTES: (u64, u64) = (780, 960);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MinuteLine {
-    /// Korean market while the venue is unknown (BT validation): shortest KRX day,
-    /// longest NXT day. WTS #134 Phase B selects `KRX_LINE_MINUTES` /
-    /// `NXT_LINE_MINUTES` from the job's exchange axis.
+    /// KRX (`J`).
+    KrKrx,
+    /// NXT (`NX`) or unified (`UN`).
+    KrNxtUnified,
+    /// Korean market while the venue is unknown: shortest KRX day, longest NXT day.
     KrAny,
     /// US `pre+regular+after` line, 04:00-20:00 ET.
     Us,
 }
 
 impl MinuteLine {
+    /// Korean line of a request venue (`krx` | `nxt` | `unified`); unknown -> `KrAny`.
+    pub fn kr(venue: Option<&str>) -> Self {
+        match venue.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("krx" | "j") => Self::KrKrx,
+            Some("nxt" | "nx" | "unified" | "un" | "sor") => Self::KrNxtUnified,
+            _ => Self::KrAny,
+        }
+    }
     /// (shortest, longest) trading-day line length in minutes.
     pub const fn day_minutes(self) -> (u64, u64) {
         match self {
+            Self::KrKrx => KRX_LINE_MINUTES,
+            Self::KrNxtUnified => NXT_LINE_MINUTES,
             Self::KrAny => (KRX_LINE_MINUTES.0, NXT_LINE_MINUTES.1),
             Self::Us => US_LINE_MINUTES,
         }
@@ -547,11 +559,11 @@ impl MinuteLine {
 /// Why a minute indicator cannot be proven reproducible from a bounded window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MinuteRule {
-    /// A recursive indicator without a convergence formula in this table. A full
-    /// BT history can still compute it, so BT keeps accepting it (346 shipped
-    /// 15m presets use `supercycle_*`, `adaptive_exit_*`, `rsi_regime_*`,
-    /// `atr_trailing_stop`, `sar`); a bounded live window (WTS #134 Phase B)
-    /// decides for itself.
+    /// A recursive indicator without a convergence formula in this table (today
+    /// `sar`, `kama`, `supertrend`, `mfi`, ...). A full BT history still computes it,
+    /// so BT keeps accepting it; a bounded live window (WTS #134 Phase B) decides
+    /// for itself. `supercycle_*`, `adaptive_exit_*`, `rsi_regime_*`, `atr_trailing_stop`,
+    /// `ema_distance_pct`, `apo` and `keltner_*` have explicit formulas and are `Ok`.
     Unconfirmed,
     /// The strategy cannot be reproduced: `MAX_BARS` overflow or a `higher_tf`
     /// group that never completes on the shortest trading day.
@@ -672,6 +684,10 @@ fn minute_rule_table() {
     assert_eq!(ema_convergence(26), 206);
     assert_eq!(MinuteLine::KrAny.bars_per_day(5), (66, 144));
     assert_eq!(MinuteLine::Us.bars_per_day(1), (780, 960));
+    // a KRX 1m `higher_tf_ema(15,14)` fits (1170 bars); the venue-blind line over-rejects NXT-sized days
+    assert!(minute_reproducibility_bars("higher_tf_ema", &[15.0, 14.0], MinuteLine::kr(Some("krx")), 1).is_ok());
+    assert!(minute_reproducibility_bars("higher_tf_ema", &[15.0, 14.0], MinuteLine::kr(Some("nxt")), 1).is_err());
+    assert!(minute_reproducibility_bars("higher_tf_ema", &[15.0, 14.0], MinuteLine::kr(None), 1).is_err());
     // (group_bars, period) pairs from the work order fit MAX_BARS on every line at 5m.
     for line in [MinuteLine::KrAny, MinuteLine::Us] {
         for (g, p) in [(5.0, 20.0), (15.0, 14.0)] {

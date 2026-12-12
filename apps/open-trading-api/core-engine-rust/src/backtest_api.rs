@@ -519,7 +519,7 @@ pub(crate) async fn backtest_run(
                 "message": format!("전략 파일을 읽는 중 작업이 중단되었습니다. 잠시 후 다시 시도해 주세요. ({error})")
             })),
         };
-        let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &req.param_overrides, &req.interval, &req.risk_policy, &market.to_ascii_lowercase()) {
+        let (buy, sell, graph_plan) = match prepare_risk_strategy_on(&strategy_doc, &req.param_overrides, &req.interval, &req.risk_policy, &market.to_ascii_lowercase(), req.venue.as_deref()) {
             Ok(prepared) => prepared,
             Err(message) => return preflight_rejection(&message),
         };
@@ -597,7 +597,7 @@ pub(crate) async fn backtest_run(
         }
         let mut prepared = Vec::with_capacity(candidate_params.len());
         for params in candidate_params {
-            let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &params, &req.interval, &req.risk_policy, &market.to_ascii_lowercase()) {
+            let (buy, sell, graph_plan) = match prepare_risk_strategy_on(&strategy_doc, &params, &req.interval, &req.risk_policy, &market.to_ascii_lowercase(), req.venue.as_deref()) {
                 Ok(prepared) => prepared,
                 Err(message) => return preflight_rejection(&message),
             };
@@ -647,7 +647,7 @@ pub(crate) async fn backtest_run(
         );
     }
     let params = candidate_params.into_iter().next().unwrap_or_default();
-    let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &params, &req.interval, &req.risk_policy, &market.to_ascii_lowercase()) {
+    let (buy, sell, graph_plan) = match prepare_risk_strategy_on(&strategy_doc, &params, &req.interval, &req.risk_policy, &market.to_ascii_lowercase(), req.venue.as_deref()) {
         Ok(prepared) => prepared,
         Err(message) => return preflight_rejection(&message),
     };
@@ -820,6 +820,10 @@ fn resolve_request_costs(
 // Shared preflight for raw YAML, saved documents and each grid candidate.
 type PreparedStrategy = (Option<dsl::Condition>, Option<dsl::Condition>, Option<graph_runtime::model::RuntimeGraphPlan>);
 pub(crate) fn prepare_strategy(doc: &parser::KisStrategy, overrides: &BTreeMap<String, Value>, interval: &str, market: &str) -> Result<PreparedStrategy, String> {
+    prepare_strategy_on(doc, overrides, interval, market, None)
+}
+/// `venue` (`krx` | `nxt` | `unified`) selects the Korean minute line of the reproducibility rule.
+pub(crate) fn prepare_strategy_on(doc: &parser::KisStrategy, overrides: &BTreeMap<String, Value>, interval: &str, market: &str, venue: Option<&str>) -> Result<PreparedStrategy, String> {
     backtester::validate_historical_document(doc, overrides)?;
     let plan = graph_runtime::model::build_plan_from_strategy(doc, overrides)?;
     if let Some(error) = historical_replay_unsupported_reason(plan.as_ref(), interval, market) { return Err(error); }
@@ -827,7 +831,7 @@ pub(crate) fn prepare_strategy(doc: &parser::KisStrategy, overrides: &BTreeMap<S
         strategy::ensure_strategy_runtime_supported(doc)?;
         strategy::conditions_from_strategy_with_params(doc, overrides)?
     };
-    crate::c1_preparation::preparation::validate_minute_reproducibility(interval, market, [buy.as_ref(), sell.as_ref()], plan.as_ref())?;
+    crate::c1_preparation::preparation::validate_minute_reproducibility(interval, market, venue, [buy.as_ref(), sell.as_ref()], plan.as_ref())?;
     Ok((buy, sell, plan))
 }
 
@@ -1847,11 +1851,14 @@ fn reviewer_bound_indicator_alias() {
 
 // U8 wrapper keeps the U5 historical preflight unchanged.
 pub(crate) fn prepare_risk_strategy(doc: &parser::KisStrategy, overrides: &BTreeMap<String, Value>, interval: &str, job: &graph_runtime::risk_policy::JobRiskPolicy, market: &str) -> Result<PreparedStrategy, String> {
+    prepare_risk_strategy_on(doc, overrides, interval, job, market, None)
+}
+pub(crate) fn prepare_risk_strategy_on(doc: &parser::KisStrategy, overrides: &BTreeMap<String, Value>, interval: &str, job: &graph_runtime::risk_policy::JobRiskPolicy, market: &str, venue: Option<&str>) -> Result<PreparedStrategy, String> {
     let effective_doc = job.apply(doc)?;
     let policy = graph_runtime::risk_policy::EffectiveRiskPolicy::resolve(doc, job);
     let intraday = backtester::CandleInterval::parse(interval).map_err(|e| e.to_string())?.is_intraday();
     policy.validate(intraday)?;
-    let (buy, sell, mut plan) = prepare_strategy(&effective_doc, overrides, interval, market)?;
+    let (buy, sell, mut plan) = prepare_strategy_on(&effective_doc, overrides, interval, market, venue)?;
     if let Some(plan) = &mut plan { plan.risk.policy = policy; }
     Ok((buy, sell, plan))
 }

@@ -357,7 +357,7 @@ pub fn resolve_series_with_context(
     candles: &[Candle],
     ctx: Option<&crate::indicator_context::IndicatorEvalContext>,
 ) -> Vec<f64> {
-    let intraday = ctx.is_some_and(|c| c.is_intraday);
+    let minute_from = ctx.filter(|c| c.is_intraday).map(|c| c.eval_from);
     match op {
         Operand::Number(n) => vec![*n; candles.len()],
         Operand::Var(name) => candles
@@ -520,7 +520,7 @@ pub fn resolve_series_with_context(
                     p(3).max(1),
                     p(4).max(2),
                     name.eq_ignore_ascii_case("macd_divergence_bull"),
-                    intraday,
+                    minute_from,
                 ),
                 "rsi_divergence_bull" | "rsi_divergence_bear" => indicators::rsi_divergence_with(
                     &close,
@@ -528,7 +528,7 @@ pub fn resolve_series_with_context(
                     p(1).max(1),
                     p(2).max(2),
                     name.eq_ignore_ascii_case("rsi_divergence_bull"),
-                    intraday,
+                    minute_from,
                 ),
                 "stochastic_divergence_bull" | "stochastic_divergence_bear" => {
                     indicators::stochastic_divergence_with(
@@ -538,7 +538,7 @@ pub fn resolve_series_with_context(
                         p(2).max(1),
                         p(3).max(2),
                         name.eq_ignore_ascii_case("stochastic_divergence_bull"),
-                        intraday,
+                        minute_from,
                     )
                 }
                 "adaptive_exit_trail_level" => indicators::adaptive_exit_trail_level(

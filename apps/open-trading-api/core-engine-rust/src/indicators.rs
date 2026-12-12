@@ -1476,18 +1476,18 @@ pub fn macd_divergence_with(
     pivot_span: usize,
     lookback: usize,
     bullish: bool,
-    intraday: bool,
+    minute_from: Option<usize>,
 ) -> Vec<f64> {
-    if !intraday {
+    let Some(eval_from) = minute_from else {
         return macd_divergence_signal(values, fast, slow, signal_p, pivot_span, lookback, bullish);
-    }
+    };
     if fast == 0 || slow == 0 || signal_p == 0 || pivot_span == 0 || lookback == 0 {
         return vec![f64::NAN; values.len()];
     }
     let window = crate::c1_preparation::requirements::macd_divergence_window(
         fast as u64, slow as u64, pivot_span as u64, lookback as u64,
     ) as usize;
-    fixed_window_divergence(values, window, pivot_span, lookback, bullish, true, |range| {
+    fixed_window_divergence(values, window, pivot_span, lookback, bullish, true, eval_from, |range| {
         macd(&values[range], fast, slow, signal_p).macd
     })
 }
@@ -1499,18 +1499,18 @@ pub fn rsi_divergence_with(
     pivot_span: usize,
     lookback: usize,
     bullish: bool,
-    intraday: bool,
+    minute_from: Option<usize>,
 ) -> Vec<f64> {
-    if !intraday {
+    let Some(eval_from) = minute_from else {
         return rsi_divergence_signal(values, period, pivot_span, lookback, bullish);
-    }
+    };
     if period == 0 || pivot_span == 0 || lookback < 2 {
         return vec![f64::NAN; values.len()];
     }
     let window = crate::c1_preparation::requirements::rsi_divergence_window(
         period as u64, pivot_span as u64, lookback as u64,
     ) as usize;
-    fixed_window_divergence(values, window, pivot_span, lookback, bullish, false, |range| {
+    fixed_window_divergence(values, window, pivot_span, lookback, bullish, false, eval_from, |range| {
         rsi(&values[range], period)
     })
 }
@@ -1523,11 +1523,11 @@ pub fn stochastic_divergence_with(
     pivot_span: usize,
     lookback: usize,
     bullish: bool,
-    intraday: bool,
+    minute_from: Option<usize>,
 ) -> Vec<f64> {
-    if !intraday {
+    let Some(eval_from) = minute_from else {
         return stochastic_divergence_signal(candles, k_period, d_period, pivot_span, lookback, bullish);
-    }
+    };
     if k_period == 0 || d_period == 0 || pivot_span == 0 || lookback < 2 {
         return vec![f64::NAN; candles.len()];
     }
@@ -1537,7 +1537,7 @@ pub fn stochastic_divergence_with(
     let high: Vec<f64> = candles.iter().map(|c| c.high).collect();
     let low: Vec<f64> = candles.iter().map(|c| c.low).collect();
     let close: Vec<f64> = candles.iter().map(|c| c.close).collect();
-    fixed_window_divergence(&close, window, pivot_span, lookback, bullish, false, |range| {
+    fixed_window_divergence(&close, window, pivot_span, lookback, bullish, false, eval_from, |range| {
         stoch_direct_d(&high[range.clone()], &low[range.clone()], &close[range], k_period, d_period)
     })
 }
@@ -1562,7 +1562,9 @@ fn stoch_direct_d(high: &[f64], low: &[f64], close: &[f64], k_period: usize, d_p
 /// window `[i + 1 - window ..= i]` and pivots are searched only up to
 /// `i - pivot_span` inside that window, so the value depends on exactly `window`
 /// bars (identical for a 5,000-bar BT history and a 2,048-bar live window) and
-/// can never read a bar after `i`. `i + 1 < window` is not ready (NaN).
+/// can never read a bar after `i`. `i + 1 < window` is not ready (NaN). Bars
+/// before `eval_from` are not computed (NaN): the value at `i` never depends on
+/// them, so a single-cursor evaluation costs O((n - eval_from) * window).
 #[allow(clippy::too_many_arguments)]
 fn fixed_window_divergence(
     price: &[f64],
@@ -1571,6 +1573,7 @@ fn fixed_window_divergence(
     lookback: usize,
     bullish: bool,
     require_finite_line: bool,
+    eval_from: usize,
     oscillator: impl Fn(std::ops::Range<usize>) -> Vec<f64>,
 ) -> Vec<f64> {
     let n = price.len();
@@ -1583,7 +1586,7 @@ fn fixed_window_divergence(
         return out;
     }
     let start = rel_i + 1 - lookback;
-    for (i, slot) in out.iter_mut().enumerate().skip(window - 1) {
+    for (i, slot) in out.iter_mut().enumerate().skip((window - 1).max(eval_from)) {
         let range = i + 1 - window..i + 1;
         let line = oscillator(range.clone());
         let prices = &price[range];
@@ -1646,7 +1649,8 @@ fn rsi_divergence_signal(
         }
         let start = i + 1 - lookback;
         let mut pivots: Vec<usize> = Vec::new();
-        for index in start..=i {
+        // Both confirmation sides stay inside the known prefix `..=i`.
+        for index in start..=i - pivot_span {
             let pivot_hit = if bullish {
                 is_local_pivot_low(values, index, pivot_span)
             } else {
@@ -1700,7 +1704,7 @@ fn stochastic_divergence_signal(
         }
         let start = i + 1 - lookback;
         let mut pivots: Vec<usize> = Vec::new();
-        for index in start..=i {
+        for index in start..=i - pivot_span {
             let pivot_hit = if bullish {
                 is_local_pivot_low(&close, index, pivot_span)
             } else {

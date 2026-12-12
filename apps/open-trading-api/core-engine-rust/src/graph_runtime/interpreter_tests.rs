@@ -1953,30 +1953,40 @@ mod tests {
         }
     }
 
-    /// Proof that the divergence family genuinely IS prefix-dependent (i.e. the
-    /// whitelist exclusion is not cosmetic): a pivot low at the last-but-one bar is
-    /// only *confirmed* by the following bar, so the full-range series sees a pivot
-    /// the prefix cannot — flipping the divergence flag at that bar.
+    /// No divergence value may depend on a later bar: a pivot low at bar 5 is only
+    /// *confirmed* by bar 6, so bar 5's flag must be the same whether or not bar 6
+    /// exists. (The daily rsi/stochastic loops used to search pivots up to `i`, so the
+    /// full-range series confirmed pivot 5 with the future bar and flipped the flag to
+    /// 1.0 while the prefix said 0.0; all three divergence kinds now stop at
+    /// `i - pivot_span`.) `dsl_indicator_prefix_stable` still lists the family as
+    /// prefix-dependent: that second guard stays.
     #[test]
-    fn divergence_indicator_is_prefix_dependent() {
-        // closes 10,8,9,7,9,6,9 → pivot lows at 1(8), 3(7), 5(6). At bar 5 the
-        // prefix [..=5] cannot confirm the pivot at 5 (needs bar 6): only pivot 3
-        // is in the lookback window → 0.0 (fewer than two pivots). The full range
-        // confirms pivot 5: price low 6 < 7 while RSI rises → bull divergence 1.0.
+    fn divergence_indicator_never_reads_a_later_bar() {
+        // closes 10,8,9,7,9,6,9 → pivot lows at 1(8), 3(7), 5(6).
         let closes = [10.0, 8.0, 9.0, 7.0, 9.0, 6.0, 9.0];
         let candles: Vec<Candle> = closes
             .iter()
             .enumerate()
             .map(|(i, close)| Candle::new(i as i64 + 1, *close, *close, *close, *close, 100.0))
             .collect();
-        let op = Operand::Indicator {
-            name: "rsi_divergence_bull".to_string(),
-            params: vec![2.0, 1.0, 4.0],
-        };
-        let full = dsl::resolve_series(&op, &candles);
-        let prefix = dsl::resolve_series(&op, &candles[..6]);
-        assert_eq!(prefix[5].to_bits(), 0.0_f64.to_bits());
-        assert_eq!(full[5].to_bits(), 1.0_f64.to_bits());
+        for (name, params) in [
+            ("rsi_divergence_bull", vec![2.0, 1.0, 4.0]),
+            ("stochastic_divergence_bull", vec![2.0, 1.0, 1.0, 4.0]),
+        ] {
+            let op = Operand::Indicator { name: name.to_string(), params };
+            let full = dsl::resolve_series(&op, &candles);
+            for prefix_len in 1..=candles.len() {
+                let prefix = dsl::resolve_series(&op, &candles[..prefix_len]);
+                assert_eq!(
+                    full[prefix_len - 1].to_bits(),
+                    prefix[prefix_len - 1].to_bits(),
+                    "{name} bar {} reads a later bar",
+                    prefix_len - 1
+                );
+            }
+            // bar 5 sees only pivot 3 in its confirmed window → fewer than two pivots → 0.0
+            assert_eq!(full[5].to_bits(), 0.0_f64.to_bits(), "{name}");
+        }
     }
 
 #[test]

@@ -1913,13 +1913,24 @@ class Algorithm(QCAlgorithm):
     def _minute_us(self) -> str:
         return "True" if self.config.market == "us" else "False"
 
+    def _minute_shift(self) -> int:
+        """US minute bars reach LEAN end-labelled (``lean_backend/equity_data.py``) while
+        the Rust engine keys on the bar start: shift back one interval. KR: 0."""
+        if self.config.market != "us":
+            return 0
+        text = self._normalize_tf(self.config.interval)
+        digits = text[:-1]
+        if not digits.isdigit():
+            raise ValueError(f"MINUTE_INTERVAL_UNSUPPORTED: {self.config.interval}")
+        return int(digits) * (60 if text.endswith("h") else 1)
+
     def _minute_init_lines(self, ind, alias) -> tuple:
         """(초기화 줄, 워밍업 봉 수)."""
         us = self._minute_us()
         p = ind.params
         slot = f"self.indicators[symbol]['{alias}']"
         if ind.id == "obv":
-            return [f"            {slot} = SessionOBV({us})"], 1
+            return [f"            {slot} = SessionOBV({us}, {self._minute_shift()})"], 1
         nan_pair = "{'bull': float('nan'), 'bear': float('nan')}"
         if ind.id == "macd_divergence":
             window = self._minute_window(ind)
@@ -1943,7 +1954,7 @@ class Algorithm(QCAlgorithm):
         else:
             window = self._minute_window(ind)
             lines = [f"            {slot} = {nan_pair}"]
-        lines.append(f"            {slot[:-2]}__state'] = MinuteHigherTf({us}, {group}, {window})")
+        lines.append(f"            {slot[:-2]}__state'] = MinuteHigherTf({us}, {group}, {window}, {self._minute_shift()})")
         return lines, window
 
     def _minute_update_lines(self, ind, alias) -> list:

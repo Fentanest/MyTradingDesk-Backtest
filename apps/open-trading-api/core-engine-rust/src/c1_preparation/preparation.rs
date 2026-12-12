@@ -72,13 +72,14 @@ fn minute_tf_minutes(timeframe: &str) -> Option<u64> {
 pub(crate) fn validate_minute_reproducibility(
     interval: &str,
     market: &str,
+    venue: Option<&str>,
     conditions: [Option<&Condition>; 2],
     graph: Option<&RuntimeGraphPlan>,
 ) -> Result<(), String> {
     let line = if market.eq_ignore_ascii_case("us") {
         requirements::MinuteLine::Us
     } else {
-        requirements::MinuteLine::KrAny
+        requirements::MinuteLine::kr(venue)
     };
     let check = |name: &str, params: &[f64], tf_min: u64, legacy: bool| -> Result<(), String> {
         let lower = name.to_ascii_lowercase();

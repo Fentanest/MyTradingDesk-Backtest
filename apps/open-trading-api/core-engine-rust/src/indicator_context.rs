@@ -65,11 +65,15 @@ impl EvalMarket {
 pub struct IndicatorEvalContext {
     pub(crate) market_tz: MarketTimezone,
     pub is_intraday: bool,
+    /// First index a caller will read (the evaluation cursor minus the largest
+    /// look-back offset). Minute divergence leaves earlier bars NaN, which turns
+    /// a per-bar prefix replay from O(N^2 W) into O(offset W). `0` = every bar.
+    pub(crate) eval_from: usize,
 }
 
 impl IndicatorEvalContext {
     pub(crate) fn new(market_tz: MarketTimezone, timeframe: &str) -> Self {
-        Self { market_tz, is_intraday: is_intraday_timeframe(timeframe) }
+        Self { market_tz, is_intraday: is_intraday_timeframe(timeframe), eval_from: 0 }
     }
 }
 

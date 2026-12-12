@@ -1093,7 +1093,7 @@ mod minute_reproducibility {
         }
     }
     fn check(id: &str, params: Value, timeframe: &str, interval: &str, market: &str) -> Result<(), String> {
-        validate_minute_reproducibility(interval, market, [None, None], Some(&plan(id, params, timeframe)))
+        validate_minute_reproducibility(interval, market, None, [None, None], Some(&plan(id, params, timeframe)))
     }
 
     #[test]
@@ -1123,12 +1123,12 @@ mod minute_reproducibility {
     fn legacy_minute_conditions_with_session_dependent_indicators_are_rejected() {
         let legacy = |text: &str| {
             let condition = crate::dsl::parse_condition(text, crate::dsl::Logic::And).unwrap();
-            validate_minute_reproducibility("5m", "kr", [Some(&condition), None], None)
+            validate_minute_reproducibility("5m", "kr", None, [Some(&condition), None], None)
         };
         assert!(legacy("rsi(14) < 30").is_ok());
         assert!(legacy("obv() > 0").is_err());
         assert!(validate_minute_reproducibility(
-            "1d", "kr",
+            "1d", "kr", None,
             [Some(&crate::dsl::parse_condition("obv() > 0", crate::dsl::Logic::And).unwrap()), None],
             None
         ).is_ok());

@@ -3,6 +3,7 @@ import ast
 
 import pytest
 import yaml
+
 from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator
 from kis_backtest.file.loader import StrategyFileLoader
 
@@ -39,11 +40,12 @@ def _code(market, interval):
 def test_minute_primary_series_uses_rust_definitions_and_daily_obv_keeps_lean_builtin(market, us):
     code = _code(market, '5m')
     ast.parse(code)
-    assert f"self.indicators[symbol]['obv_min'] = SessionOBV({us})" in code
+    shift = 5 if us == 'True' else 0  # US minute bars are end-labelled in LEAN; KR needs no shift
+    assert f"self.indicators[symbol]['obv_min'] = SessionOBV({us}, {shift})" in code
     assert "OnBalanceVolume()" in code  # obv@1d keeps the daily definition
     assert "self.indicators[symbol]['obv_day'] = SessionOBV" not in code
     assert "mtd_rsi_divergence(closes, 14, 3, 20)" in code
-    assert f"MinuteHigherTf({us}, 5, 60)" in code
+    assert f"MinuteHigherTf({us}, 5, 60, {shift})" in code
 
 
 def test_daily_strategy_does_not_embed_minute_definitions():

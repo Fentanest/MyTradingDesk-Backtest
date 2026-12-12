@@ -56,8 +56,16 @@ def mtd_macd_window(fast, slow, pivot_span, lookback):
     return mtd_ema_convergence(max(fast, slow)) + lookback + pivot_span
 
 
-def mtd_session_key(stamp, us):
-    """(year, ordinal) of the market-local trading day of a naive local datetime."""
+def mtd_session_key(stamp, us, shift_minutes=0):
+    """(year, ordinal) of the market-local trading day of a naive local datetime.
+
+    ``shift_minutes`` converts an interval-END label to the interval START that
+    the Rust engine keys on: LEAN US minute bars are end-labelled (the last
+    after-hours bar 19:59-20:00 arrives as 20:00, which would already belong to
+    the next trading day). KR is end-labelled in both engines: pass 0.
+    """
+    if shift_minutes:
+        stamp = stamp - timedelta(minutes=shift_minutes)
     day = stamp.date()
     if us and stamp.hour >= 20:
         day = day + timedelta(days=1)
@@ -234,8 +242,9 @@ class SessionOBV:
     class _Current:
         Value = _NAN
 
-    def __init__(self, us):
+    def __init__(self, us, shift_minutes=0):
         self._us = us
+        self._shift = shift_minutes
         self._day = None
         self._previous_close = None
         self._value = _NAN
@@ -246,7 +255,7 @@ class SessionOBV:
         return self._value == self._value
 
     def Update(self, bar):
-        key = mtd_session_key(bar.Time, self._us)
+        key = mtd_session_key(bar.Time, self._us, self._shift)
         close = float(bar.Close)
         volume = float(bar.Volume)
         if self._previous_close is None or key != self._day:
@@ -264,8 +273,9 @@ class SessionOBV:
 class MinuteHigherTf:
     """Completed higher bars of the trading days after the first; fixed-window re-seed."""
 
-    def __init__(self, us, group_bars, window):
+    def __init__(self, us, group_bars, window, shift_minutes=0):
         self._us = us
+        self._shift = shift_minutes
         self._group = group_bars
         self._window = window
         self._day = None
@@ -276,7 +286,7 @@ class MinuteHigherTf:
 
     def update(self, stamp, close):
         """Feed one base bar; True when this bar completes a higher bar."""
-        key = mtd_session_key(stamp, self._us)
+        key = mtd_session_key(stamp, self._us, self._shift)
         if self._day is None:
             self._day = key
         elif key != self._day:
