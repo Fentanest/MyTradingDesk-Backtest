@@ -4,46 +4,85 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
 
+// officialFixtureFiles is the parsed parity fixture, serialized wire bytes, and
+// raw source assets. Loading it costs a 3.6 MB parity.json decode plus a 15 MB
+// asset copy per call, so parse once per test process; each test still gets its
+// own t.TempDir() populated from the cached bytes.
+type officialFixtureFiles struct {
+	parity officialObject
+	wire   []byte
+	assets [][2]string // sha256, raw bytes
+}
+
+var (
+	officialFixtureOnce sync.Once
+	officialFixtureData *officialFixtureFiles
+	officialFixtureErr  error
+)
+
+func loadOfficialFixture() (*officialFixtureFiles, error) {
+	officialFixtureOnce.Do(func() {
+		dir := filepath.Join(slotContractDir(), "fixtures/official-calendar")
+		raw, err := os.ReadFile(filepath.Join(dir, "parity.json"))
+		if err != nil {
+			officialFixtureErr = err
+			return
+		}
+		var p officialObject
+		if err := json.Unmarshal(raw, &p); err != nil {
+			officialFixtureErr = err
+			return
+		}
+		var manifest officialObject
+		raw, err = os.ReadFile(filepath.Join(dir, "source-manifest.json"))
+		if err != nil {
+			officialFixtureErr = err
+			return
+		}
+		if err := json.Unmarshal(raw, &manifest); err != nil {
+			officialFixtureErr = err
+			return
+		}
+		fixture := &officialFixtureFiles{parity: p, wire: oj(p["wire"])}
+		for _, v := range oa(manifest["assets"]) {
+			s := oo(v)
+			raw, err := os.ReadFile(filepath.Join(dir, osText(s["path"])))
+			if err != nil {
+				officialFixtureErr = err
+				return
+			}
+			fixture.assets = append(fixture.assets, [2]string{osText(s["sha256"]), string(raw)})
+		}
+		officialFixtureData = fixture
+	})
+	return officialFixtureData, officialFixtureErr
+}
+
 func officialTestRoot(t *testing.T) (string, officialObject) {
 	t.Helper()
+	fixture, err := loadOfficialFixture()
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := t.TempDir()
-	dir := filepath.Join(slotContractDir(), "fixtures/official-calendar")
-	raw, e := os.ReadFile(filepath.Join(dir, "parity.json"))
-	if e != nil {
-		t.Fatal(e)
-	}
-	var p officialObject
-	if e = json.Unmarshal(raw, &p); e != nil {
-		t.Fatal(e)
-	}
 	archive := filepath.Join(root, "nxt-archiver")
-	if e = os.MkdirAll(filepath.Join(archive, "calendar-raw"), 0755); e != nil {
-		t.Fatal(e)
+	if err := os.MkdirAll(filepath.Join(archive, "calendar-raw"), 0755); err != nil {
+		t.Fatal(err)
 	}
-	if e = os.WriteFile(filepath.Join(archive, "official-calendar.json"), oj(p["wire"]), 0644); e != nil {
-		t.Fatal(e)
+	if err := os.WriteFile(filepath.Join(archive, "official-calendar.json"), fixture.wire, 0644); err != nil {
+		t.Fatal(err)
 	}
-	var manifest officialObject
-	raw, e = os.ReadFile(filepath.Join(dir, "source-manifest.json"))
-	if e != nil {
-		t.Fatal(e)
-	}
-	_ = json.Unmarshal(raw, &manifest)
-	for _, v := range oa(manifest["assets"]) {
-		s := oo(v)
-		raw, e = os.ReadFile(filepath.Join(dir, osText(s["path"])))
-		if e != nil {
-			t.Fatal(e)
-		}
-		if e = os.WriteFile(filepath.Join(archive, "calendar-raw", osText(s["sha256"])+".json"), raw, 0644); e != nil {
-			t.Fatal(e)
+	for _, asset := range fixture.assets {
+		if err := os.WriteFile(filepath.Join(archive, "calendar-raw", asset[0]+".json"), []byte(asset[1]), 0644); err != nil {
+			t.Fatal(err)
 		}
 	}
-	return root, p
+	return root, fixture.parity
 }
 
 func TestOfficialReaderReadinessLabelsLegacyWithoutChangingC1Status(t *testing.T) {

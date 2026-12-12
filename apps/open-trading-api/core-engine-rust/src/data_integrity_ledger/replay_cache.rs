@@ -370,6 +370,9 @@ impl Drop for RebuildGuard {
             Err(poisoned) => poisoned.into_inner(),
         };
         rebuilding.remove(&self.0);
+        drop(rebuilding);
+        #[cfg(test)]
+        notify_rebuild_idle();
     }
 }
 
@@ -387,6 +390,40 @@ fn spawn_rebuild(data_root: &str) {
         let guard = RebuildGuard(root);
         let _ = load_generation(&guard.0);
     });
+}
+
+// Test synchronization for background rebuilds. Waiting on the condvar instead
+// of polling with fixed sleeps lets tests judge the completed replay immediately.
+#[cfg(test)]
+static REBUILD_IDLE: LazyLock<(Mutex<()>, std::sync::Condvar)> =
+    LazyLock::new(|| (Mutex::new(()), std::sync::Condvar::new()));
+
+#[cfg(test)]
+fn notify_rebuild_idle() {
+    let _guard = REBUILD_IDLE.0.lock().unwrap();
+    REBUILD_IDLE.1.notify_all();
+}
+
+/// Wait until no background replay is rebuilding `data_root`. `true` means the
+/// rebuild finished within `timeout`; the timeout is only a hang guard.
+#[cfg(test)]
+pub(crate) fn wait_for_rebuild_idle(data_root: &str, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut guard = REBUILD_IDLE.0.lock().unwrap();
+    loop {
+        let busy = REBUILDING
+            .lock()
+            .map(|rebuilding| rebuilding.contains(data_root))
+            .unwrap_or(false);
+        if !busy {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        guard = REBUILD_IDLE.1.wait_timeout(guard, deadline - now).unwrap().0;
+    }
 }
 
 #[cfg(test)]
@@ -603,14 +640,17 @@ mod tests {
         let second_root = name.clone();
         let second = tokio::spawn(async move { load_market_calendar(&second_root) });
         tokio::task::yield_now().await;
-        // Both direct loads now block on the held replay. The light timer must
-        // complete while it is still held; how long it took is not judged.
-        let timer_started = std::time::Instant::now();
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        let timer_elapsed = timer_started.elapsed();
+        // Both direct loads now block on the held replay. A light async task must
+        // still be able to complete while it is held. The task signals its own
+        // completion instead of relying on a fixed sleep duration.
+        let (light_tx, light_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = light_tx.send(());
+        });
+        light_rx.await.expect("light async task ran");
         assert!(
             !held.release(),
-            "light async timer ran only after the held replay was released ({timer_elapsed:?})"
+            "light async task ran only after the held replay was released"
         );
         first.await.unwrap().unwrap();
         second.await.unwrap().unwrap();
