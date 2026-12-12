@@ -2,7 +2,7 @@
  * 백테스트 API
  */
 
-import { apiDelete, apiGet, apiGetBlob, apiPost } from "./client";
+import { apiGet, apiGetBlob, apiPost } from "./client";
 import type {
   BacktestJobStatus,
   BacktestRequest,
@@ -109,15 +109,6 @@ export async function waitForBacktestJobResult(
   }
 
   throw new Error("백테스트 결과 대기 시간이 초과되었습니다.");
-}
-
-/**
- * 저장된 백테스트 작업 삭제
- */
-export async function deleteBacktestJob(
-  jobId: string
-): Promise<{ success: boolean; job_id?: string; message?: string }> {
-  return apiDelete(`/api/backtest/${encodeURIComponent(jobId)}`);
 }
 
 export async function compareBacktests(

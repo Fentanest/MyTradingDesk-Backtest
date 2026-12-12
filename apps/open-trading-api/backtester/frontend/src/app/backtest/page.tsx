@@ -31,6 +31,7 @@ import { providerGapMessages } from "@/types/backtest";
 import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { apiGet } from "@/lib/api/client";
+import { fetchConfirmedEndDateChunked, paginateTrades, resolveGridParamLabel, TRADES_PAGE_SIZE } from "@/lib/api/backtest-workbench-helpers";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   Loader2,
@@ -723,11 +724,11 @@ export default function BacktestPage() {
       return;
     }
     setEndDateHint("마지막 확정 봉 날짜를 확인하고 있습니다.");
-    void apiGet<{ data: { end_date: string | null } }>(`/api/backtest/confirmed-end-date?${new URLSearchParams({ symbols: selectedStocks.join(","), interval, market, venue: market === "us" ? "us" : venue })}`, { signal: controller.signal })
-      .then(response => {
+    void fetchConfirmedEndDateChunked(selectedStocks, { interval, market, venue: market === "us" ? "us" : venue }, apiGet, controller.signal)
+      .then(confirmedEndDate => {
         if (controller.signal.aborted || endDateEdited.current) return;
-        setEndDate(response.data.end_date ?? "");
-        setEndDateHint(response.data.end_date ? "선택 종목 모두에 확정 근거가 있는 마지막 봉 날짜입니다. 기간을 늘리면 확정 대기로 실패할 수 있습니다." : "확정 봉을 확인할 수 없습니다. 수집 현황을 확인하고 종료일을 직접 선택하세요.");
+        setEndDate(confirmedEndDate ?? "");
+        setEndDateHint(confirmedEndDate ? "선택 종목 모두에 확정 근거가 있는 마지막 봉 날짜입니다. 기간을 늘리면 확정 대기로 실패할 수 있습니다." : "확정 봉을 확인할 수 없습니다. 수집 현황을 확인하고 종료일을 직접 선택하세요.");
       }).catch(() => {
         if (!controller.signal.aborted) setEndDateHint("확정 날짜 조회 실패. 수집 현황을 확인하고 종료일을 직접 선택하세요.");
       });
@@ -780,6 +781,7 @@ export default function BacktestPage() {
   }, [settingsKey, result]);
   const [error, setError] = useState<string | null>(null);
   const [tradesOpen, setTradesOpen] = useState(false);
+  const [tradesPage, setTradesPage] = useState(0);
   const [compareJobId, setCompareJobId] = useState("");
   const [comparison, setComparison] = useState<BacktestComparison | null>(null);
   const [comparisonError, setComparisonError] = useState<string | null>(null);
@@ -1151,6 +1153,9 @@ export default function BacktestPage() {
   }, [result]);
 
   const symbolName = useSymbolNames(Object.keys(result?.symbol_curves ?? {}).concat(result?.trades?.map(t => t.symbol) ?? []).map(code => ({ market: result?.assumptions?.market ?? "kr", code })));
+  const tradesRunId = result?.run_id;
+  useEffect(() => { setTradesPage(0); }, [tradesRunId]);
+  const tradesView = paginateTrades(result?.trades ?? [], tradesPage, TRADES_PAGE_SIZE);
   const symbolSeries: SymbolCurveSeries[] = useMemo(() => {
     if (!result?.symbol_curves) return [];
     return Object.keys(result.symbol_curves).map((symbol, index) => ({
@@ -2001,7 +2006,7 @@ export default function BacktestPage() {
                     {result.grid_search.candidate_count}개 후보 · 훈련 구간만으로 후보 #{result.grid_search.selected_candidate} 선택 · 병렬 {result.grid_search.max_parallelism}
                   </p>
                   <p className="ds-caption">
-                    선택 설정 {Object.entries(result.grid_search.selected_params).map(([name, value]) => `${allStrategies.find(strategy => strategy.name === strategyText(result.strategy_name))?.params?.[name]?.label ?? name}: ${value}`).join(" · ")} · 검증 구간은 설정 선택에 사용하지 않았습니다.
+                    선택 설정 {Object.entries(result.grid_search.selected_params).map(([name, value]) => `${resolveGridParamLabel(allStrategies, result.strategy_id ?? selectedId, strategyText(result.strategy_name), name)}: ${value}`).join(" · ")} · 검증 구간은 설정 선택에 사용하지 않았습니다.
                   </p>
                 </div>
               ) : null}
@@ -2249,8 +2254,8 @@ export default function BacktestPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {result.trades.map((trade, i) => (
-                          <tr key={i}>
+                        {tradesView.items.map((trade, i) => (
+                          <tr key={tradesView.startIndex + i}>
                             <td className="ds-data-md">
                               {formatTradeTimestamp(trade.time, result.interval)}
                             </td>
@@ -2274,6 +2279,13 @@ export default function BacktestPage() {
                         ))}
                       </tbody>
                     </table>
+                    {tradesView.totalPages > 1 && (
+                      <div className="ds-card-head" data-testid="backtest-trades-pager">
+                        <button type="button" className="ds-btn ds-btn--sm" disabled={tradesView.page === 0} onClick={() => setTradesPage(tradesView.page - 1)}>이전</button>
+                        <span className="ds-caption">페이지 {tradesView.page + 1} / {tradesView.totalPages} ({tradesView.startIndex + 1}~{tradesView.endIndex} / {tradesView.total}건)</span>
+                        <button type="button" className="ds-btn ds-btn--sm" disabled={tradesView.page >= tradesView.totalPages - 1} onClick={() => setTradesPage(tradesView.page + 1)}>다음</button>
+                      </div>
+                    )}
                   </div>
                 )}
               </>
