@@ -2542,7 +2542,7 @@ fn scan_series_file(
     total_bytes: &mut u64,
     lease: &crate::series_ledger_store::ExclusiveLease,
 ) -> Result<SeriesScan> {
-    if !crate::candle_wal::readable(&file.path) {
+    if !crate::candle_wal::readable_under_exclusive(&file.path, lease) {
         return Ok(SeriesScan::default());
     }
     let metadata = fs::metadata(&file.path)?;
