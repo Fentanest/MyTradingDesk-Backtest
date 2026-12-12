@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -112,6 +113,11 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 	return false
 }
 
+var (
+	leanCapabilityOnce sync.Once
+	leanCapabilityRaw  []byte
+)
+
 // Read the same input table as the LEAN pre-job guard. An unreadable table keeps
 // automatic routing on Rust; explicit engine choice still reaches its own guard.
 func leanCSVCapability(market string, session *string, venue, interval string) bool {
@@ -123,19 +129,22 @@ func leanCSVCapability(market string, session *string, venue, interval string) b
 		SchemaVersion int                `json:"schema_version"`
 		Lean          map[string]profile `json:"lean"`
 	}
-	var raw []byte
-	for _, path := range []string{
-		"/app/contracts/backtest_engine_capabilities.json",
-		"../backtester/lean_backend/backtest_engine_capabilities.json",
-		"../../backtester/lean_backend/backtest_engine_capabilities.json",
-		"apps/open-trading-api/backtester/lean_backend/backtest_engine_capabilities.json",
-	} {
-		if data, err := os.ReadFile(path); err == nil {
-			raw = data
-			break
+	leanCapabilityOnce.Do(func() {
+		var raw []byte
+		for _, path := range []string{
+			"/app/contracts/backtest_engine_capabilities.json",
+			"../backtester/lean_backend/backtest_engine_capabilities.json",
+			"../../backtester/lean_backend/backtest_engine_capabilities.json",
+			"apps/open-trading-api/backtester/lean_backend/backtest_engine_capabilities.json",
+		} {
+			if data, err := os.ReadFile(path); err == nil {
+				raw = data
+				break
+			}
 		}
-	}
-	if json.Unmarshal(raw, &table) != nil || table.SchemaVersion != 1 {
+		leanCapabilityRaw = raw
+	})
+	if json.Unmarshal(leanCapabilityRaw, &table) != nil || table.SchemaVersion != 1 {
 		return false
 	}
 	market = strings.ToLower(strings.TrimSpace(market))
