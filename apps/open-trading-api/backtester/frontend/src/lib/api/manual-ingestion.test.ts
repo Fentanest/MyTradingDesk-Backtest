@@ -14,6 +14,17 @@ test("summarizeManualRun 은 진행률·오류·현재 키를 요약하고 빈 �
   assert.equal(empty.progressPct, null);
 });
 
+test("실제 Rust 미장 증분 응답은 legs_total 로 진행률을 낸다", () => {
+  const s = summarizeManualRun({ running: true, legs_total: 200, done: 50, errors: 0, current: "AAPL", updated_at: "t", stopped_because: null });
+  assert.deepEqual([s.total, s.progressPct, s.currentKey, s.stoppedBecause], [200, 25, "AAPL", ""]);
+});
+
+test("실제 Rust 미장 백필 응답의 평탄 deepen_* 필드를 요약한다", () => {
+  const s = summarizeManualRun({ running: true, mode: "deepen", total: 10, done: 1, deepen_note: "edate 확인 중", deepen_bottomed: [{ s: "A" }, { s: "B" }], deepen_partial_day: [{ s: "C" }], deepen_past_edate_supported: null });
+  assert.equal(s.deepen, "딥닝 · edate 확인 중 · 바닥 2건 · 부분절단 1건");
+  assert.equal(summarizeManualRun({ mode: "backfill", deepen_bottomed: [], deepen_partial_day: [] }).deepen, "");
+});
+
 test("주기 목록은 국장 5종, 미장 13종", () => {
   assert.equal(MANUAL_BACKFILL_PERIODS.kr.length, 5);
   assert.equal(MANUAL_BACKFILL_PERIODS.us.length, 13);

@@ -133,11 +133,15 @@ func TestManualIngestionRejectsBadRequests(t *testing.T) {
 
 func TestManualIngestionRunsStatus(t *testing.T) {
 	control, _ := newTestOperatorControl(t)
-	fail := false
+	fail, badBody := false, false
 	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if fail && r.URL.Path == "/api/candles/markets/us/update/status" {
 			w.WriteHeader(500)
 			_, _ = io.WriteString(w, `{"secret":"internal"}`)
+			return
+		}
+		if badBody && r.URL.Path == "/api/candles/markets/us/update/status" {
+			_, _ = io.WriteString(w, `not json`)
 			return
 		}
 		_, _ = io.WriteString(w, `{"running":false}`)
@@ -158,5 +162,10 @@ func TestManualIngestionRunsStatus(t *testing.T) {
 	resp, body = get("us")
 	if resp.StatusCode != 503 || body["error"].(map[string]any)["code"] != "manual_runs_status_unavailable" {
 		t.Fatalf("status=%d %#v", resp.StatusCode, body)
+	}
+	fail, badBody = false, true
+	resp, body = get("us")
+	if resp.StatusCode != 503 || body["error"].(map[string]any)["code"] != "manual_runs_status_unavailable" {
+		t.Fatalf("invalid upstream body: status=%d %#v", resp.StatusCode, body)
 	}
 }

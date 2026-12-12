@@ -205,7 +205,7 @@ func getManualRunsStatus(d *Deps) fiber.Handler {
 		out := map[string]json.RawMessage{}
 		for _, name := range []string{"backfill", "update"} {
 			status, payload, err := callCoordinateRetryRust(ctx, http.MethodGet, base+"/"+name+"/status", nil)
-			if err != nil || status < 200 || status >= 300 {
+			if err != nil || status < 200 || status >= 300 || !json.Valid(payload) {
 				return unavailable()
 			}
 			out[name] = payload

@@ -55,10 +55,14 @@ export function ManualIngestionPanel({ token }: { token: string }) {
   useEffect(() => { setRuns(null); setPending(null); setPeriods([]); }, [market]);
 
   useEffect(() => {
-    if (!token) return;
+    if (!token) { setRuns(null); setStatusError(""); setPending(null); return; }
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
+      if (document.visibilityState === "hidden") {
+        timer = setTimeout(() => void poll(), POLL_MS);
+        return;
+      }
       try {
         const next = await getManualRunsStatus(market, token, controller.signal);
         if (controller.signal.aborted) return;
@@ -78,8 +82,9 @@ export function ManualIngestionPanel({ token }: { token: string }) {
     setPending(null);
     setBusy(true);
     try {
-      await triggerManualIngestion(market, action, token, { periods });
-      setNotice(`${ACTION_LABEL[action]} 요청을 접수했습니다.`);
+      const result = await triggerManualIngestion(market, action, token, { periods });
+      const upstream = (result as { upstream?: { status?: string } } | null)?.upstream;
+      setNotice(upstream?.status === "already_running" ? "이미 실행 중입니다." : `${ACTION_LABEL[action]} 요청을 접수했습니다.`);
       setTick(value => value + 1);
     } catch (cause) {
       setNotice(formatOperatorError(cause));

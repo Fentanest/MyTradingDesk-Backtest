@@ -78,12 +78,30 @@ function str(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+function arrLen(value: unknown): number {
+  return Array.isArray(value) ? value.length : 0;
+}
+
+/** 미장 백필 상태의 평탄 deepen_* 필드를 우선 요약하고, 중첩 deepen 객체는 폴백으로 둔다. */
+function deepenSummary(r: Record<string, unknown>): string {
+  const parts: string[] = [];
+  if (r.mode === "deepen") parts.push("딥닝");
+  const note = str(r.deepen_note);
+  if (note) parts.push(note);
+  const bottomed = arrLen(r.deepen_bottomed);
+  if (bottomed > 0) parts.push(`바닥 ${bottomed}건`);
+  const partial = arrLen(r.deepen_partial_day);
+  if (partial > 0) parts.push(`부분절단 ${partial}건`);
+  if (parts.length > 0) return parts.join(" · ");
+  const nested = r.deepen && typeof r.deepen === "object" && !Array.isArray(r.deepen) ? (r.deepen as Record<string, unknown>) : null;
+  return nested ? [str(nested.state), str(nested.stopped_because)].filter(Boolean).join(" · ") : "";
+}
+
 /** Rust 상태 응답(국장·미장 필드 차이 포함)을 화면용 요약으로 줄인다. */
 export function summarizeManualRun(raw: unknown): ManualRunSummary {
   const r = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const done = num(r.done);
-  const total = num(r.total);
-  const deepen = r.deepen && typeof r.deepen === "object" ? (r.deepen as Record<string, unknown>) : null;
+  const total = num(r.total) || num(r.legs_total);
   return {
     running: r.running === true,
     done,
@@ -93,6 +111,6 @@ export function summarizeManualRun(raw: unknown): ManualRunSummary {
     currentKey: str(r.current_key) || str(r.current),
     updatedAt: str(r.updated_at) || str(r.last_update_at),
     stoppedBecause: str(r.stopped_because),
-    deepen: deepen ? [str(deepen.state), str(deepen.stopped_because)].filter(Boolean).join(" · ") : "",
+    deepen: deepenSummary(r),
   };
 }

@@ -355,14 +355,14 @@ export function CandleIngestionPanel() {
           </div>
         </section>
 
-        <ManualIngestionPanel token={operatorToken} />
-
         <section className="ds-card" style={sectionStyle}>
           <h2 style={{ margin: 0 }}>수집기 제어</h2>
           <CollectorControlBar hasToken={operatorToken !== ""} collectors={collectors} fresh={collectorsObserved > 0 && performance.now() - collectorsObserved < 15000} busy={collectorBusy} summaryPausedFallback={!observationFreshness.readFailed && summaryShowsPaused(status)} onDrain={() => void runCollector("drain")} onResume={() => void runCollector("resume")} onRefresh={() => setCollectorTick(t => t + 1)} />
           {collectorError ? <p role="alert" className="ds-negative" style={secondary}>{collectorError}</p> : null}
           {collectorNotice ? <p role="status" style={secondary}>{collectorNotice}</p> : null}
         </section>
+
+        <ManualIngestionPanel token={operatorToken} />
 
         <section className="ds-card" style={sectionStyle}>
           <div>
