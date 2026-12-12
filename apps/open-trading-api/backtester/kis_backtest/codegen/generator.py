@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from kis_backtest.benchmark import RESULT_BENCHMARKS
 from kis_backtest.codegen.session import FIELDS as SESSION_FIELDS
-from kis_backtest.codegen.session import session_helper
+from kis_backtest.codegen.session import session_helper, us_bar_start_lines
 from kis_backtest.codegen.validator import IndicatorValidator
 from kis_backtest.core.candlestick import CANDLESTICK_REGISTRY
 from kis_backtest.core.converters import from_definition
@@ -2509,7 +2509,9 @@ class Algorithm(QCAlgorithm):
 
             elif ind.id == "opening_range":
                 opening_bars = max(int(ind.params['opening_bars']), 1)
+                us_intraday = self.config.market == "us" and not self._is_daily_interval()
                 lines.append(f"            # opening_range 세션 첫 N개 봉 기준 범위 계산")
+                body_start = len(lines)
                 lines.append(f"            session_key = bar.Time.strftime('%Y-%m-%d')")
                 lines.append(f"            if self.indicators[symbol]['{alias}__session'] != session_key:")
                 lines.append(f"                self.indicators[symbol]['{alias}__session'] = session_key")
@@ -2546,6 +2548,22 @@ class Algorithm(QCAlgorithm):
                     f"                self.indicators[symbol]['{alias}'] = "
                     "{'high': float('nan'), 'low': float('nan'), 'mid': float('nan'), 'range_pct': float('nan')}"
                 )
+                if us_intraday:
+                    # US minute bars form one chronological pre/regular/after line:
+                    # only bars inside the selected session count toward the opening
+                    # range, grouped by the ET trading date (daytime rolls at 20:00).
+                    body = lines[body_start + 1:]
+                    del lines[body_start:]
+                    lines.extend(us_bar_start_lines(
+                        self.config.session or "regular", self.config.interval, 12))
+                    lines.append("            if not inside:")
+                    lines.append(
+                        f"                self.indicators[symbol]['{alias}'] = "
+                        "{'high': float('nan'), 'low': float('nan'), 'mid': float('nan'), 'range_pct': float('nan')}"
+                    )
+                    lines.append("            else:")
+                    lines.append("                session_key = trading_day.isoformat()")
+                    lines.extend("    " + line for line in body)
 
             elif ind.id == "time_window_guard":
                 allow_after = max(int(ind.params.get("allow_entry_after_hhmm", 0)), 0)

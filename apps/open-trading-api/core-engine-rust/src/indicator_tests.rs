@@ -404,6 +404,110 @@ mod tests {
         assert!(approx(ratio[4], 0.9, 1e-9));
     }
 
+    fn et_ts(day: u32, hour: u32, minute: u32) -> i64 {
+        use chrono::TimeZone;
+        chrono_tz::America::New_York
+            .with_ymd_and_hms(2024, 7, day, hour, minute, 0)
+            .unwrap()
+            .timestamp()
+    }
+
+    /// 5-minute US bars from `from` (day, h, m) for `count` bars; the high encodes
+    /// the bar index (`base + i`) and the low is `high - 1`.
+    fn us_bars(from: (u32, u32, u32), count: usize, base: f64) -> Vec<Candle> {
+        (0..count)
+            .map(|i| {
+                let ts = et_ts(from.0, from.1, from.2) + 300 * i as i64;
+                let high = base + i as f64;
+                Candle::new(ts, high - 0.5, high, high - 1.0, high - 0.5, 10.0)
+            })
+            .collect()
+    }
+
+    const NY: Option<&str> = Some("America/New_York");
+
+    #[test]
+    fn us_opening_range_regular_ignores_premarket_and_kst_midnight() {
+        // 04:00..09:25 premarket (high 500+), then 09:30.. regular (high 100+).
+        let mut candles = us_bars((1, 4, 0), 66, 500.0);
+        candles.extend(us_bars((1, 9, 30), 12, 100.0));
+        candles.extend(us_bars((2, 4, 0), 3, 700.0));
+        let (high, low, mid, pct) =
+            opening_range_components_for_session(&candles, 3, NY, Some("regular"));
+        assert!(high[..68].iter().all(|v| v.is_nan()), "premarket + first two regular bars");
+        // Frozen on the third regular bar: highs 100,101,102 / lows 99,100,101.
+        assert!(approx(high[68], 102.0, 1e-9) && approx(low[68], 99.0, 1e-9));
+        assert!(approx(mid[68], 100.5, 1e-9));
+        assert!(approx(pct[68], 3.0 / 99.0 * 100.0, 1e-9));
+        // 10:00 ET (= 23:00 KST) and 11:00 ET (= 00:00 KST next day) do not reset.
+        for index in 66 + 6..66 + 12 {
+            assert!(approx(high[index], 102.0, 1e-9), "bar {index}");
+        }
+        // Next day's premarket bars stay outside the regular window.
+        assert!(high[78..].iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn us_opening_range_premarket_and_after_use_their_own_window_start() {
+        let mut candles = us_bars((1, 4, 0), 4, 50.0);
+        candles.extend(us_bars((1, 9, 30), 4, 100.0));
+        candles.extend(us_bars((1, 16, 0), 4, 200.0));
+        let pre = opening_range_components_for_session(&candles, 2, NY, Some("premarket"));
+        assert!(pre.0[0].is_nan() && approx(pre.0[1], 51.0, 1e-9) && approx(pre.1[1], 49.0, 1e-9));
+        assert!(approx(pre.0[3], 51.0, 1e-9));
+        assert!(pre.0[4..].iter().all(|v| v.is_nan()));
+        let after = opening_range_components_for_session(&candles, 2, NY, Some("after"));
+        assert!(after.0[..9].iter().all(|v| v.is_nan()));
+        assert!(approx(after.0[9], 201.0, 1e-9) && approx(after.1[9], 199.0, 1e-9));
+    }
+
+    #[test]
+    fn us_opening_range_daytime_starts_at_2000_and_crosses_midnight() {
+        // 2024-07-01 19:55 after-hours bar, then 20:00 start through 00:10 next day.
+        let mut candles = us_bars((1, 19, 55), 1, 900.0);
+        candles.extend(us_bars((1, 23, 55), 1, 10.0));
+        candles.extend(us_bars((2, 0, 0), 3, 11.0));
+        let day = opening_range_components_for_session(&candles, 3, NY, Some("daytime"));
+        assert!(day.0[..3].iter().all(|v| v.is_nan()));
+        // 23:55 / 00:00 / 00:05 are one trading date: highs 10, 11, 12.
+        assert!(approx(day.0[3], 12.0, 1e-9) && approx(day.1[3], 9.0, 1e-9));
+        // A 20:00 start on the next ET date opens a new trading date.
+        let mut candles = us_bars((1, 20, 0), 3, 30.0);
+        candles.extend(us_bars((2, 20, 0), 3, 60.0));
+        let day = opening_range_components_for_session(&candles, 3, NY, Some("daytime"));
+        assert!(approx(day.0[2], 32.0, 1e-9) && approx(day.0[5], 62.0, 1e-9));
+        // No daytime bars in the input => nothing is produced.
+        let regular = us_bars((1, 9, 30), 6, 100.0);
+        let none = opening_range_components_for_session(&regular, 3, NY, Some("daytime"));
+        assert!(none.0.iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn opening_range_for_session_delegates_when_not_a_us_session() {
+        let candles = vec![
+            Candle::new(ts(2026, 1, 2, 9, 0), 10.0, 11.0, 9.0, 10.5, 100.0),
+            Candle::new(ts(2026, 1, 2, 9, 1), 10.5, 12.0, 8.0, 11.0, 120.0),
+            Candle::new(ts(2026, 1, 3, 9, 0), 20.0, 21.0, 19.0, 20.5, 100.0),
+            Candle::new(ts(2026, 1, 3, 9, 1), 20.5, 22.0, 18.0, 21.0, 120.0),
+        ];
+        let base = opening_range_components(&candles, 2);
+        for (zone, session) in [
+            (Some("Asia/Seoul"), Some("J")),
+            (Some("Asia/Seoul"), Some("regular")),
+            (None, None),
+            (NY, None),
+            (NY, Some("unknown")),
+        ] {
+            let got = opening_range_components_for_session(&candles, 2, zone, session);
+            for (a, b) in [(&got.0, &base.0), (&got.1, &base.1), (&got.2, &base.2), (&got.3, &base.3)] {
+                assert_eq!(
+                    a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
     #[test]
     fn opening_range_freezes_per_session_and_resets_next_day() {
         let candles = vec![

@@ -1085,6 +1085,119 @@ pub(crate) fn opening_range_components(
     (high_out, low_out, mid_out, range_pct_out)
 }
 
+/// The US session code (`premarket`/`regular`/`after`/`daytime`) an opening-range
+/// calculation must be scoped to, or `None` when the input is not a US intraday
+/// selection (Korean/default, unknown code) and the legacy KST path applies.
+pub(crate) fn us_opening_session_code(
+    session_timezone: Option<&str>,
+    market_session: Option<&str>,
+) -> Option<&'static str> {
+    if session_timezone != Some(crate::us_session::ZONE_NAME) {
+        return None;
+    }
+    let code = market_session?;
+    crate::us_session::WINDOWS
+        .iter()
+        .find(|window| window.code == code)
+        .map(|window| window.code)
+}
+
+/// Opening range scoped to the selected US session. US intraday bars arrive as one
+/// chronological daytime/pre/regular/after line, so the KST-date grouping of
+/// [`opening_range_components`] would reset at Korean midnight and fold pre-market
+/// bars into the regular opening range. Here only bars whose start lies in the
+/// selected session window count; the first `opening_bars` of each ET trading date
+/// (daytime rolls into the next date at 20:00) freeze the range. Bars outside the
+/// window stay NaN. Anything that is not a US session selection is delegated
+/// unchanged to [`opening_range_components`].
+pub(crate) fn opening_range_components_for_session(
+    candles: &[Candle],
+    opening_bars: usize,
+    session_timezone: Option<&str>,
+    market_session: Option<&str>,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let Some(code) = us_opening_session_code(session_timezone, market_session) else {
+        return opening_range_components(candles, opening_bars);
+    };
+    let n = candles.len();
+    let mut high_out = vec![f64::NAN; n];
+    let mut low_out = vec![f64::NAN; n];
+    let mut mid_out = vec![f64::NAN; n];
+    let mut range_pct_out = vec![f64::NAN; n];
+    if opening_bars == 0 || n == 0 {
+        return (high_out, low_out, mid_out, range_pct_out);
+    }
+
+    let daytime_start = crate::us_session::WINDOWS
+        .iter()
+        .filter(|window| window.code == crate::us_session::DAYTIME)
+        .map(|window| window.start_min)
+        .max()
+        .unwrap_or(i32::MAX);
+    let mut current_session: Option<chrono::NaiveDate> = None;
+    let mut session_count = 0usize;
+    let mut range_high = f64::NAN;
+    let mut range_low = f64::NAN;
+    let mut frozen_high = f64::NAN;
+    let mut frozen_low = f64::NAN;
+
+    for (i, candle) in candles.iter().enumerate() {
+        let local = crate::us_session::local_naive_from_epoch(candle.ts);
+        let minute = (local.hour() * 60 + local.minute()) as i32;
+        let in_window = crate::us_session::WINDOWS.iter().any(|window| {
+            window.code == code && (window.start_min..window.end_min).contains(&minute)
+        });
+        if !in_window {
+            continue;
+        }
+        let mut date = local.date();
+        if code == crate::us_session::DAYTIME && minute >= daytime_start {
+            if let Some(next) = date.succ_opt() {
+                date = next;
+            }
+        }
+        if current_session != Some(date) {
+            current_session = Some(date);
+            session_count = 0;
+            range_high = f64::NAN;
+            range_low = f64::NAN;
+            frozen_high = f64::NAN;
+            frozen_low = f64::NAN;
+        }
+
+        session_count += 1;
+        if session_count <= opening_bars {
+            range_high = if range_high.is_nan() {
+                candle.high
+            } else {
+                range_high.max(candle.high)
+            };
+            range_low = if range_low.is_nan() {
+                candle.low
+            } else {
+                range_low.min(candle.low)
+            };
+            if session_count == opening_bars {
+                frozen_high = range_high;
+                frozen_low = range_low;
+            }
+        }
+
+        if !frozen_high.is_nan() && !frozen_low.is_nan() {
+            high_out[i] = frozen_high;
+            low_out[i] = frozen_low;
+            mid_out[i] = (frozen_high + frozen_low) / 2.0;
+            range_pct_out[i] = if frozen_low > 0.0 {
+                (frozen_high - frozen_low) / frozen_low * 100.0
+            } else {
+                f64::NAN
+            };
+        }
+    }
+
+    (high_out, low_out, mid_out, range_pct_out)
+}
+
 pub fn opening_range_high(candles: &[Candle], opening_bars: usize) -> Vec<f64> {
     opening_range_components(candles, opening_bars).0
 }
