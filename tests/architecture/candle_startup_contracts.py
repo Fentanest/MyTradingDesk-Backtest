@@ -39,7 +39,7 @@ def test_core_candle_startup_has_zero_wts_entries():
     assert "--checkpoint-workspace" not in main
 
 def test_gateway_registers_only_fixed_candle_backtest_surface():
-    main = source("api-gateway-go/main.go").split("func main() {", 1)[1].split("\nfunc gatewayCORS", 1)[0]
+    main = source("api-gateway-go/main.go").split("func registerGatewayRoutes(", 1)[1].split("\nfunc gatewayCORS", 1)[0]
     assert re.findall(r'handlers\.(Register\w+)\(', main) == [
         "RegisterHealth", "RegisterMarketCalendarQuery", "RegisterStrategies",
         "RegisterFiles", "RegisterSymbols", "RegisterSymbolMasterCollections", "RegisterBacktest", "RegisterWorkspaceState",
@@ -61,7 +61,7 @@ def test_gateway_registers_only_fixed_candle_backtest_surface():
     )
     assert re.findall(r'app\.(Get|Post|All)\("([^"]+)"', main) == [("Get", "/metrics")]
     assert "/api/engine/*" not in main and "forwardEngine" not in source("api-gateway-go/main.go")
-    assert 'AllowOrigins:     "*"' not in source("api-gateway-go/main.go")
+    assert not re.search(r'AllowOrigins\s*:\s*"\*"', source("api-gateway-go/main.go"))
     assert 'app.Group("/internal/candle-ingestion", requireInternalIngestionBoundary)' in main
     sec = (ROOT.parent / "web-gateway/nginx.conf").read_text()
     for needle in ("server_tokens off;", "X-Content-Type-Options", "X-Frame-Options", "Referrer-Policy"):

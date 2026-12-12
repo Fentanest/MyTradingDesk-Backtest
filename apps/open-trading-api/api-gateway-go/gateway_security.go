@@ -45,7 +45,7 @@ func requireInternalIngestionBoundary(c *fiber.Ctx) error {
 		return internalBoundaryDenied(c)
 	}
 	// Unspecified (0.0.0.0) is only the in-memory test transport peer.
-	if ip := net.ParseIP(c.IP()); ip != nil && !ip.IsUnspecified() && !ip.IsLoopback() && !ip.IsPrivate() {
+	if ip := net.ParseIP(c.IP()); ip == nil || (!ip.IsUnspecified() && !ip.IsLoopback() && !ip.IsPrivate()) {
 		return internalBoundaryDenied(c)
 	}
 	return c.Next()

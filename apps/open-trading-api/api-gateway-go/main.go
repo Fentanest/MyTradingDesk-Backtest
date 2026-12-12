@@ -31,6 +31,40 @@ import (
 	lsbroker "github.com/koreainvestment/open-trading-api/api-gateway-go/ls"
 )
 
+// registerGatewayRoutes installs the middleware chain and every gateway route.
+func registerGatewayRoutes(app *fiber.App, deps *handlers.Deps, kisClient *kis.Client, cfgLoaded bool) {
+	app.Use(handlers.StandardizeHTTPErrors)
+	app.Use(recover.New())
+	app.Use(logger.New())
+	app.Use(gatewayCORS())
+	app.Use(handlers.RejectLegacyTradeMode)
+	handlers.RegisterHealth(app, deps, cfgLoaded)
+	app.Get("/metrics", func(c *fiber.Ctx) error {
+		c.Set(fiber.HeaderContentType, "text/plain; version=0.0.4; charset=utf-8")
+		return c.SendString(kisClient.Metrics())
+	})
+
+	api := app.Group("/api")
+	handlers.RegisterMarketCalendarQuery(api, deps)
+	handlers.RegisterStrategies(api.Group("/strategies"), deps)
+	handlers.RegisterFiles(api.Group("/files"), deps)
+	handlers.RegisterSymbols(api.Group("/symbols"), deps)
+	handlers.RegisterSymbolMasterCollections(api, deps)
+	handlers.RegisterBacktest(api.Group("/backtest"), deps)
+	handlers.RegisterWorkspaceState(api.Group("/workspace"), deps)
+	handlers.RegisterCandleIngestionPublic(api.Group("/candles/ingestion"), deps)
+	handlers.RegisterCollectionTargets(api.Group("/collection-targets"), deps)
+	handlers.RegisterProviderBadRows(api, deps)
+	handlers.RegisterSystem(api.Group("/system"), deps, cfgLoaded)
+	// Authentication is installed on the entire operator group once. Handlers
+	// below it cannot accidentally expose a mutation or manual credential probe.
+	handlers.RegisterSystemOps(api.Group("/system/ops", deps.Operator.RequireOperator), deps)
+
+	// Core-owned ingestion writer provider adapters. These are service-private
+	// read-only market-data routes and never live below /api.
+	handlers.RegisterCandleIngestion(app.Group("/internal/candle-ingestion", requireInternalIngestionBoundary), deps)
+}
+
 func main() {
 	cfg, err := config.LoadConfig()
 	if err != nil {
@@ -81,36 +115,7 @@ func main() {
 		DisableStartupMessage: false,
 	})
 
-	app.Use(handlers.StandardizeHTTPErrors)
-	app.Use(recover.New())
-	app.Use(logger.New())
-	app.Use(gatewayCORS())
-	app.Use(handlers.RejectLegacyTradeMode)
-	handlers.RegisterHealth(app, deps, cfg != nil)
-	app.Get("/metrics", func(c *fiber.Ctx) error {
-		c.Set(fiber.HeaderContentType, "text/plain; version=0.0.4; charset=utf-8")
-		return c.SendString(kisClient.Metrics())
-	})
-
-	api := app.Group("/api")
-	handlers.RegisterMarketCalendarQuery(api, deps)
-	handlers.RegisterStrategies(api.Group("/strategies"), deps)
-	handlers.RegisterFiles(api.Group("/files"), deps)
-	handlers.RegisterSymbols(api.Group("/symbols"), deps)
-	handlers.RegisterSymbolMasterCollections(api, deps)
-	handlers.RegisterBacktest(api.Group("/backtest"), deps)
-	handlers.RegisterWorkspaceState(api.Group("/workspace"), deps)
-	handlers.RegisterCandleIngestionPublic(api.Group("/candles/ingestion"), deps)
-	handlers.RegisterCollectionTargets(api.Group("/collection-targets"), deps)
-	handlers.RegisterProviderBadRows(api, deps)
-	handlers.RegisterSystem(api.Group("/system"), deps, cfg != nil)
-	// Authentication is installed on the entire operator group once. Handlers
-	// below it cannot accidentally expose a mutation or manual credential probe.
-	handlers.RegisterSystemOps(api.Group("/system/ops", deps.Operator.RequireOperator), deps)
-
-	// Core-owned ingestion writer provider adapters. These are service-private
-	// read-only market-data routes and never live below /api.
-	handlers.RegisterCandleIngestion(app.Group("/internal/candle-ingestion", requireInternalIngestionBoundary), deps)
+	registerGatewayRoutes(app, deps, kisClient, cfg != nil)
 
 	port := envDefault("PORT", "2997")
 	log.Printf("Starting Go API Gateway on :%s", port)

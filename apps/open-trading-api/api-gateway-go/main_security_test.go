@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/gofiber/fiber/v2"
+
+	"github.com/koreainvestment/open-trading-api/api-gateway-go/handlers"
 )
 
 func TestGatewayCORSLoopbackOnly(t *testing.T) {
@@ -63,13 +65,50 @@ func TestInternalIngestionBoundary(t *testing.T) {
 	}
 }
 
-func TestEngineProxyRouteRemoved(t *testing.T) {
+func newAssembledGatewayApp(t *testing.T) *fiber.App {
+	t.Helper()
+	dir := t.TempDir()
+	deps := &handlers.Deps{DataRoot: dir, Operator: handlers.NewOperatorControl("", dir)}
 	app := fiber.New()
-	resp, err := app.Test(httptest.NewRequest("GET", "/api/engine/health", nil))
-	if err != nil {
-		t.Fatal(err)
+	registerGatewayRoutes(app, deps, nil, false)
+	return app
+}
+
+func TestAssembledGatewaySecurity(t *testing.T) {
+	app := newAssembledGatewayApp(t)
+	do := func(method, url string, hdr map[string]string) *http.Response {
+		req := httptest.NewRequest(method, url, nil)
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
 	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("status %d want 404", resp.StatusCode)
+	if st := do("GET", "/api/engine/health", nil).StatusCode; st != http.StatusNotFound {
+		t.Fatalf("/api/engine/health status %d want 404", st)
+	}
+	if do("GET", "/api/engine/health", nil).Header.Get("Location") != "" {
+		t.Fatal("engine redirect must not exist")
+	}
+	r := do("GET", "/health", map[string]string{"Origin": "https://evil.example"})
+	if r.Header.Get("Access-Control-Allow-Origin") != "" {
+		t.Fatal("evil origin must not get CORS allow")
+	}
+	r = do("GET", "/health", map[string]string{"Origin": "http://localhost:8081"})
+	if r.Header.Get("Access-Control-Allow-Origin") == "" {
+		t.Fatal("loopback origin must get CORS allow")
+	}
+	const internal = "/internal/candle-ingestion/domestic-halt/ready"
+	if st := do("GET", "http://api-gateway:2997"+internal, map[string]string{"Origin": "https://evil.example"}).StatusCode; st != http.StatusForbidden {
+		t.Fatalf("browser origin status %d want 403", st)
+	}
+	if st := do("GET", "http://evil.example"+internal, nil).StatusCode; st != http.StatusForbidden {
+		t.Fatalf("bad host status %d want 403", st)
+	}
+	if st := do("GET", "http://api-gateway:2997"+internal, nil).StatusCode; st == http.StatusForbidden {
+		t.Fatal("internal caller must pass the boundary")
 	}
 }
