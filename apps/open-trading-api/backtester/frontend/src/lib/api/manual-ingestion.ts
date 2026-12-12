@@ -1,7 +1,4 @@
-/**
- * BT #70 B2 — 수동 백필·증분 갱신·미장 1분봉 심도 딥닝 운영자 클라이언트.
- * 운영자 토큰은 인자로만 받는다(저장 금지). 변경 조작은 일회용 challenge 를 먼저 받는다.
- */
+/** BT #70 B2 — 수동 백필·증분 갱신·미장 딥닝 운영자 클라이언트(토큰은 인자로만 받는다). */
 
 import { apiGet, apiPost, type ApiRequestOptions } from "./client";
 import { issueOperatorChallenge } from "./system-status";

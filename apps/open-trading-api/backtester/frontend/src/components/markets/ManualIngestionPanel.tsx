@@ -1,10 +1,6 @@
 "use client";
 
-/**
- * BT #70 B2 — 국장·미장 공용 수동 백필·증분 갱신·미장 1분봉 심도 딥닝 패널.
- * 운영자 토큰이 없으면 어떤 API 도 부르지 않는다. 배경 폴링은 기존 상태·안내를 지우지 않고
- * 오류만 statusError 로 따로 둔다. 실행은 인라인 확인(alertdialog)을 거친다.
- */
+/** BT #70 B2 — 국장·미장 공용 수동 백필·증분 갱신·딥닝 패널. 토큰이 없으면 API 를 부르지 않는다. */
 
 import { useCallback, useEffect, useState } from "react";
 

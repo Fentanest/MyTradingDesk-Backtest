@@ -1,7 +1,4 @@
-/**
- * BT #70 B2: 수동 백필·증분 갱신·미장 딥닝 공용 패널. 로컬 격리 next start + API mock 전용.
- * 무토큰 호출 0회, 토큰 후 상태 표시, 확인 대화상자 → 챌린지+POST 계약, 배경 폴링 무깜빡임.
- */
+/** BT #70 B2: 수동 백필·증분 갱신·딥닝 공용 패널(API mock 전용). */
 import { expect, test } from "../support/n13-offline";
 import type { Page } from "@playwright/test";
 

@@ -1,9 +1,7 @@
 package handlers
 
-// BT #70 B2: operator proxy for manual backfill / incremental update / US 1m
-// deepening. Every mutation goes through authorizeOperatorOperation (one-shot
-// challenge, rate limit, durable intent ledger, idempotency replay) before the
-// bounded Rust call. Upstream error bodies are never relayed.
+// BT #70 B2: manual backfill/update/US deepen operator proxy. Every mutation goes through
+// authorizeOperatorOperation; upstream error bodies are never relayed.
 
 import (
 	"context"
