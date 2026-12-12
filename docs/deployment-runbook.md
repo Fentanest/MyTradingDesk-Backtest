@@ -559,7 +559,7 @@ proof 없는 정상 행을 한 번이라도 쓴 뒤에는 **구 이미지 단독
 3. **반영 순서(운영 Neon 체크리스트)**:
    - [ ] 수집기 drain: `/api/system/ops/candle-ingestion/collectors/drain`
    - [ ] 서비스 중지: `docker compose stop`(또는 대상 5개 서비스)
-   - [ ] 미리보기: `bash scripts/migrate-data-ownership.sh --dry-run` (변경 예정 수·디렉터리만 출력)
+   - [ ] 미리보기: `sudo bash scripts/migrate-data-ownership.sh --dry-run` (변경 예정 수·디렉터리만 출력. root 소유 `0750` 디렉터리가 있어 `sudo` 없이 읽을 수 없으면 `find` 실패로 종료코드 1이 되어 누락 집계를 정상으로 넘기지 않는다)
    - [ ] 적용: `sudo bash scripts/migrate-data-ownership.sh --manifest ./data/operations/ownership-migration-$(date -u +%Y%m%dT%H%M%SZ).manifest` (2회차 실행은 변경 0건)
    - [ ] `data/secrets` 모드 확인: 디렉터리 `0700`·파일 `0600` 유지(값은 열람·출력하지 않는다)
    - [ ] 이미지 빌드·반영·검증: `deploy-compose.sh --build-only` → `deploy-compose.sh` → `deploy-compose.sh --verify`

@@ -6,9 +6,10 @@
 #
 # - Idempotent: entries already owned by uid:gid are neither changed nor recorded.
 # - Never follows symlinks (find -P, chown -h) and never changes permission modes.
-# - Reads only APP_UID/APP_GID/*_DATA_DIR from .env; no other key or value is read or printed.
+# - Reads only APP_UID/APP_GID/*_DATA_DIR/SEC_EGRESS_DIAGNOSTICS_HOST_DIR/LS_COORDINATOR_SECRETS_DIR from .env; no other key or value is read or printed.
 # - Every target and every rollback path must stay inside --root (default: repository root).
-# - Run as root (sudo) for a real migration; stop the services first (docs/deployment-runbook.md).
+# - Run as root (sudo), also for --dry-run: root-owned 0750 dirs make find fail, which fails the run (exit 1).
+#   Stop the services first for a real migration; stop the services first (docs/deployment-runbook.md).
 # - Test seam: MIGRATE_CHOWN overrides the chown command (default: chown).
 set -euo pipefail
 
@@ -41,6 +42,8 @@ while [ $# -gt 0 ]; do
 done
 
 is_num() { [[ "$1" =~ ^[0-9]+$ ]]; }
+BATCH_SIZE="${MIGRATE_BATCH_SIZE:-500}"
+is_num "$BATCH_SIZE" && [ "$BATCH_SIZE" -ge 1 ] || die_usage "MIGRATE_BATCH_SIZE must be an integer >= 1"
 
 [ -d "$ROOT" ] || die_usage "--root is not a directory"
 ROOT_REAL="$(realpath -e -- "$ROOT")"
@@ -74,6 +77,19 @@ if [ -n "$ROLLBACK" ]; then
     inside_root "$opath" || die_usage "manifest path escapes --root or contains '..'"
     R_UID+=("$ouid"); R_GID+=("$ogid"); R_PATH+=("$opath")
   done < "$ROLLBACK"
+  declare -a RB=()
+  rb_owner=""
+  flush_rollback() {
+    [ "${#RB[@]}" -gt 0 ] || return 0
+    if "$CHOWN_BIN" -h -- "$rb_owner" "${RB[@]}"; then changed=$((changed + ${#RB[@]}))
+    else
+      local one
+      for one in "${RB[@]}"; do
+        if "$CHOWN_BIN" -h -- "$rb_owner" "$one"; then changed=$((changed + 1)); else errors=$((errors + 1)); fi
+      done
+    fi
+    RB=()
+  }
   for i in "${!R_PATH[@]}"; do
     rows=$((rows + 1))
     p="${R_PATH[$i]}"
@@ -81,8 +97,11 @@ if [ -n "$ROLLBACK" ]; then
     cur="$(stat -c '%u %g' -- "$p")"   # stat does not follow the final symlink without -L
     if [ "$cur" = "${R_UID[$i]} ${R_GID[$i]}" ]; then skipped=$((skipped + 1)); continue; fi
     if [ "$DRY_RUN" -eq 1 ]; then changed=$((changed + 1)); continue; fi
-    if "$CHOWN_BIN" -h -- "${R_UID[$i]}:${R_GID[$i]}" "$p"; then changed=$((changed + 1)); else errors=$((errors + 1)); fi
+    cur_owner="${R_UID[$i]}:${R_GID[$i]}"
+    if [ "${#RB[@]}" -gt 0 ] && { [ "$cur_owner" != "$rb_owner" ] || [ "${#RB[@]}" -ge "$BATCH_SIZE" ]; }; then flush_rollback; fi
+    rb_owner="$cur_owner"; RB+=("$p")
   done
+  flush_rollback
   mode="restored"; [ "$DRY_RUN" -eq 1 ] && mode="would restore"
   echo "rollback: $rows manifest rows, $mode $changed, unchanged/missing $skipped, errors $errors"
   [ "$errors" -eq 0 ] || exit 1
@@ -97,7 +116,7 @@ read_env_file() {
   [ -f "$f" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
-    [[ "$line" =~ ^(APP_UID|APP_GID|[A-Z_]+_DATA_DIR)=(.*)$ ]] || continue
+    [[ "$line" =~ ^(APP_UID|APP_GID|SEC_EGRESS_DIAGNOSTICS_HOST_DIR|LS_COORDINATOR_SECRETS_DIR|[A-Z_]+_DATA_DIR)=(.*)$ ]] || continue
     key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
     val="${val%\"}"; val="${val#\"}"; val="${val%\'}"; val="${val#\'}"
     CFG["$key"]="$val"
@@ -131,6 +150,8 @@ DIR_KEYS=(
   "NXT_ARCHIVER_DATA_DIR ./data/nxt-archiver"
   "OPERATIONS_DATA_DIR ./data/operations"
   "SHARED_DATA_DIR ./data/shared"
+  "SEC_EGRESS_DIAGNOSTICS_HOST_DIR ./data/diagnostics/sec-egress"
+  "LS_COORDINATOR_SECRETS_DIR ./data/secrets/ls-coordinator"
   "SECRETS ./data/secrets"
 )
 
@@ -182,20 +203,49 @@ fi
 
 # ---------------------------------------------------------------- walk
 total_changed=0; total_seen=0; errors=0
+find_failed() {
+  errors=$((errors + 1))
+  echo "migrate-data-ownership: find failed on ${1#"$ROOT_REAL"/}; rerun with sudo if root-owned 0750 directories exist" >&2
+}
+declare -a BATCH=() BATCH_ROWS=()
+flush_batch() {
+  [ "${#BATCH[@]}" -gt 0 ] || return 0
+  printf '%s\n' "${BATCH_ROWS[@]}" >> "$MANIFEST"
+  if ! "$CHOWN_BIN" -h -- "$TARGET_UID:$TARGET_GID" "${BATCH[@]}"; then
+    local one
+    for one in "${BATCH[@]}"; do
+      "$CHOWN_BIN" -h -- "$TARGET_UID:$TARGET_GID" "$one" || errors=$((errors + 1))
+    done
+  fi
+  BATCH=(); BATCH_ROWS=()
+}
 for dir in "${ROOTS[@]:-}"; do
   [ -n "$dir" ] || continue
   seen=0; todo=0
-  while IFS= read -r -d '' rec; do
-    ouid="${rec%% *}"; rest="${rec#* }"; ogid="${rest%% *}"; path="${rest#* }"
-    seen=$((seen + 1))
-    [ -n "$MANIFEST_REAL" ] && [ "$path" = "$MANIFEST_REAL" ] && continue
-    [ "$ouid" = "$TARGET_UID" ] && [ "$ogid" = "$TARGET_GID" ] && continue
-    case "$path" in *$'\n'*) errors=$((errors + 1)); continue ;; esac
-    todo=$((todo + 1))
-    [ "$DRY_RUN" -eq 1 ] && continue
-    printf '%s %s %s\n' "$ouid" "$ogid" "$path" >> "$MANIFEST"
-    "$CHOWN_BIN" -h -- "$TARGET_UID:$TARGET_GID" "$path" || errors=$((errors + 1))
-  done < <(find -P "$dir" -printf '%U %G %p\0')
+  if [ "$DRY_RUN" -eq 1 ]; then
+    # One find + one awk pass; pipefail turns an unreadable directory into a failure.
+    if counts="$(find -P "$dir" -printf '%U %G\n' | awk -v u="$TARGET_UID" -v g="$TARGET_GID" \
+        '{s++; if ($1 != u || $2 != g) t++} END {print s + 0, t + 0}')"; then :; else find_failed "$dir"; fi
+    seen="${counts%% *}"; todo="${counts#* }"
+    if nl="$(find -P "$dir" \( ! -uid "$TARGET_UID" -o ! -gid "$TARGET_GID" \) -path $'*\n*' -printf '.' 2>/dev/null | wc -c)"; then
+      errors=$((errors + nl)); todo=$((todo - nl))
+    fi
+  else
+    if seen="$(find -P "$dir" -printf '.\n' | wc -l)"; then :; else find_failed "$dir"; fi
+    exec 3< <(find -P "$dir" \( ! -uid "$TARGET_UID" -o ! -gid "$TARGET_GID" \) -printf '%U %G %p\0')
+    find_pid=$!
+    while IFS= read -r -d '' rec <&3; do
+      ouid="${rec%% *}"; rest="${rec#* }"; ogid="${rest%% *}"; path="${rest#* }"
+      [ "$path" = "$MANIFEST_REAL" ] && continue
+      case "$path" in *$'\n'*) errors=$((errors + 1)); continue ;; esac
+      todo=$((todo + 1))
+      BATCH+=("$path"); BATCH_ROWS+=("$ouid $ogid $path")
+      [ "${#BATCH[@]}" -lt "$BATCH_SIZE" ] || flush_batch
+    done
+    exec 3<&-
+    flush_batch
+    wait "$find_pid" || find_failed "$dir"
+  fi
   echo "dir ${dir#"$ROOT_REAL"/}: $seen entries, $todo to change"
   total_seen=$((total_seen + seen)); total_changed=$((total_changed + todo))
 done

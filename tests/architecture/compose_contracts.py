@@ -1270,9 +1270,58 @@ def test_migrate_is_idempotent_follows_no_symlink_and_keeps_modes(tmp_path):
     assert all(c.startswith("-h -- 4242:4242 ") for c in calls)
     assert not any(c.endswith(" /etc") for c in calls)
     rows = manifest.read_text(encoding="utf-8").splitlines()
-    assert len(rows) == len(calls) and rows[0].startswith(f"{uid} {gid} ")
+    assert rows[0].startswith(f"{uid} {gid} ")
+    batched = [path for c in calls for path in c.removeprefix("-h -- 4242:4242 ").split(" ")]
+    assert sorted(batched) == sorted(r.split(" ", 2)[2] for r in rows)
     assert oct((root / "data/secrets").stat().st_mode & 0o777) == "0o700"
     assert oct((root / "data/secrets/owner/key").stat().st_mode & 0o777) == "0o600"
+
+
+def test_migrate_unreadable_directory_fails_closed(tmp_path):
+    root, log = _migration_tree(tmp_path), tmp_path / "chown.log"
+    locked = root / "data/api-gateway/locked"
+    locked.mkdir()
+    (locked / "inner").write_text("x", encoding="utf-8")
+    locked.chmod(0o000)
+    try:
+        result = _migrate(tmp_path, root, "--dry-run", "--uid", "4242", "--gid", "4242", log=log)
+    finally:
+        locked.chmod(0o700)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "find failed" in result.stderr and "errors 0" not in result.stdout
+
+
+def test_migrate_batches_chown_and_rollback(tmp_path):
+    root, log = _migration_tree(tmp_path), tmp_path / "chown.log"
+    manifest = tmp_path / "m.manifest"
+    env = {"MIGRATE_BATCH_SIZE": "2"}
+    migrate = subprocess.run(
+        ["bash", str(MIGRATE_SCRIPT), "--root", str(root), "--uid", "4242", "--gid", "4242",
+         "--manifest", str(manifest)],
+        env={**_migration_env(tmp_path, log), **env}, capture_output=True, text=True,
+    )
+    assert migrate.returncode == 0, migrate.stderr
+    rows = manifest.read_text(encoding="utf-8").splitlines()
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert len(calls) < len(rows)
+    batched = [p for c in calls for p in c.removeprefix("-h -- 4242:4242 ").split(" ")]
+    assert sorted(batched) == sorted(r.split(" ", 2)[2] for r in rows)
+    # The fake chown changed nothing; hand-write rows whose recorded owner differs from the current one.
+    log.unlink()
+    files = [root / f"data/api-gateway/rb{i}" for i in range(5)]
+    for f in files:
+        f.write_text("x", encoding="utf-8")
+    rb = tmp_path / "rb.manifest"
+    rb.write_text("".join(f"4242 4242 {f}\n" for f in files), encoding="utf-8")
+    back = subprocess.run(
+        ["bash", str(MIGRATE_SCRIPT), "--root", str(root), "--rollback", str(rb)],
+        env={**_migration_env(tmp_path, log), **env}, capture_output=True, text=True,
+    )
+    assert back.returncode == 0, back.stderr
+    rcalls = log.read_text(encoding="utf-8").splitlines()
+    assert len(rcalls) == 3 and all(c.startswith("-h -- 4242:4242 ") for c in rcalls)
+    restored = [p for c in rcalls for p in c.removeprefix("-h -- 4242:4242 ").split(" ")]
+    assert sorted(restored) == sorted(str(f) for f in files)
 
 
 def test_migrate_rejects_bad_ids_and_escaping_rollback_manifests(tmp_path):
