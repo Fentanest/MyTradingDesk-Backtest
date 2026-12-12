@@ -56,7 +56,10 @@ COPY docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint.sh
 COPY backtester/templates /opt/mytradingdesk/default-templates
 COPY backtester/default-templates-legacy.sha256 /opt/mytradingdesk/default-templates-legacy.sha256
 
-RUN command -v sha256sum && command -v flock && chmod +x /usr/local/bin/runtime-entrypoint.sh
+RUN command -v sha256sum && command -v flock && chmod +x /usr/local/bin/runtime-entrypoint.sh \
+    && groupadd -g 1000 app && useradd -m -u 1000 -g 1000 -s /usr/sbin/nologin app \
+    && mkdir -p /app/data && chown -R 1000:1000 /app /opt/mytradingdesk
+USER 1000:1000
 
 EXPOSE 2998
 ENTRYPOINT ["/usr/local/bin/runtime-entrypoint.sh"]

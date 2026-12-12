@@ -1186,3 +1186,112 @@ def test_nested_ro_sibling_mounts_wait_for_rw_parent_provisioner():
                 f"{name}: nested :ro sibling mounts require a RW parent provisioner "
                 f"({providers}) to start first, but depends_on has {sorted(ancestors)}"
             )
+
+
+# ---- BT #97-b: non-root containers and the data-ownership migration script ----
+NONROOT_COMPOSE_USER = "${APP_UID:-1000}:${APP_GID:-1000}"
+NONROOT_SERVICES = ("ls-coordinator", "api-gateway", "core-engine", "nxt-archiver", "lean-backtester")
+MIGRATE_SCRIPT = ROOT / "scripts" / "migrate-data-ownership.sh"
+
+
+def _final_stage_user_lines(dockerfile: Path) -> list[str]:
+    stages = re.split(r"(?im)^FROM\b", dockerfile.read_text(encoding="utf-8"))
+    return re.findall(r"(?im)^USER\s+(\S+)", stages[-1])
+
+
+def test_every_built_service_runs_its_final_stage_as_non_root():
+    services = _load_compose()["services"]
+    built = {n: s for n, s in services.items() if "build" in s}
+    assert len(built) == 7
+    for name, service in built.items():
+        build = service["build"]
+        dockerfile = (ROOT / build["context"] / build.get("dockerfile", "Dockerfile")).resolve()
+        users = _final_stage_user_lines(dockerfile)
+        assert users, f"{name}: final stage has no USER"
+        assert users[-1].split(":")[0] not in {"root", "0"}, f"{name}: runs as root"
+
+
+def test_compose_runs_five_services_as_app_user_and_lean_joins_docker_group():
+    services = _load_compose()["services"]
+    for name in NONROOT_SERVICES:
+        assert services[name].get("user") == NONROOT_COMPOSE_USER, name
+    assert services["lean-backtester"].get("group_add") == ["${DOCKER_GID:-984}"]
+
+
+def _migration_env(tmp_path: Path, log: Path) -> dict:
+    fake = tmp_path / "fakechown"
+    fake.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\n', encoding="utf-8")
+    fake.chmod(0o755)
+    return {**os.environ, "MIGRATE_CHOWN": str(fake)}
+
+
+def _migration_tree(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    (root / "data/operations").mkdir(parents=True)
+    (root / "data/secrets/owner").mkdir(parents=True)
+    (root / "data/api-gateway").mkdir()
+    (root / "data/api-gateway/file").write_text("x", encoding="utf-8")
+    (root / "data/secrets/owner/key").write_text("not-a-secret", encoding="utf-8")
+    (root / "data/api-gateway/link").symlink_to("/etc")
+    (root / "data/secrets").chmod(0o700)
+    (root / "data/secrets/owner/key").chmod(0o600)
+    return root
+
+
+def _migrate(tmp_path: Path, root: Path, *args: str, log: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", str(MIGRATE_SCRIPT), "--root", str(root), *args],
+        env=_migration_env(tmp_path, log), capture_output=True, text=True,
+    )
+
+
+def test_migrate_dry_run_changes_nothing_and_writes_no_manifest(tmp_path):
+    root, log = _migration_tree(tmp_path), tmp_path / "chown.log"
+    manifest = tmp_path / "m.manifest"
+    result = _migrate(tmp_path, root, "--dry-run", "--uid", "4242", "--gid", "4242",
+                      "--manifest", str(manifest), log=log)
+    assert result.returncode == 0, result.stderr
+    assert "would change" in result.stdout
+    assert not log.exists() and not manifest.exists()
+
+
+def test_migrate_is_idempotent_follows_no_symlink_and_keeps_modes(tmp_path):
+    root, log = _migration_tree(tmp_path), tmp_path / "chown.log"
+    manifest = tmp_path / "m.manifest"
+    uid, gid = str(os.getuid()), str(os.getgid())
+    # Already owned by the target: zero changes, zero chown calls.
+    same = _migrate(tmp_path, root, "--uid", uid, "--gid", gid, "--manifest", str(manifest), log=log)
+    assert same.returncode == 0 and "changed 0 of" in same.stdout, same.stdout
+    assert not log.exists()
+    # Different target: every entry changes, the symlink itself via -h, never its target.
+    moved = _migrate(tmp_path, root, "--uid", "4242", "--gid", "4242", "--manifest", str(manifest), log=log)
+    assert moved.returncode == 0, moved.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert all(c.startswith("-h -- 4242:4242 ") for c in calls)
+    assert not any(c.endswith(" /etc") for c in calls)
+    rows = manifest.read_text(encoding="utf-8").splitlines()
+    assert len(rows) == len(calls) and rows[0].startswith(f"{uid} {gid} ")
+    assert oct((root / "data/secrets").stat().st_mode & 0o777) == "0o700"
+    assert oct((root / "data/secrets/owner/key").stat().st_mode & 0o777) == "0o600"
+
+
+def test_migrate_rejects_bad_ids_and_escaping_rollback_manifests(tmp_path):
+    root, log = _migration_tree(tmp_path), tmp_path / "chown.log"
+    assert _migrate(tmp_path, root, "--uid", "abc", log=log).returncode == 2
+    assert _migrate(tmp_path, root, "--gid", "-1", log=log).returncode == 2
+    good = tmp_path / "good.manifest"
+    good.write_text(f"0 0 {root}/data/api-gateway/file\n", encoding="utf-8")
+    ok = _migrate(tmp_path, root, "--rollback", str(good), "--dry-run", log=log)
+    assert ok.returncode == 0 and "would restore" in ok.stdout, ok.stdout
+    for bad_path in (f"{root}/data/../../etc/passwd", "/etc/passwd"):
+        bad = tmp_path / "bad.manifest"
+        bad.write_text(f"0 0 {bad_path}\n", encoding="utf-8")
+        assert _migrate(tmp_path, root, "--rollback", str(bad), "--dry-run", log=log).returncode == 2
+    assert not log.exists()
+
+
+def test_runbook_documents_ownership_migration_and_docker_sock_root_equivalence():
+    runbook = (ROOT / "docs/deployment-runbook.md").read_text(encoding="utf-8")
+    section = runbook.split("## 비-루트 컨테이너 전환 및 데이터 소유권 이관 (BT #97-b)", 1)[1]
+    assert "migrate-data-ownership.sh" in section and "--rollback" in section and "--dry-run" in section
+    assert "docker.sock" in section and "사실상 호스트 root와 동등" in section

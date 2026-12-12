@@ -10,5 +10,9 @@ LABEL org.opencontainers.image.revision="${VCS_REF}"
 RUN apk add --no-cache ca-certificates tzdata
 ENV TZ=Asia/Seoul
 COPY --from=build /out/ls-coordinator /usr/local/bin/ls-coordinator
+# BT #97-b: 비-루트 실행. 쓰기 경로는 compose 가 마운트하는 /app/data 하나.
+RUN addgroup -g 1000 app && adduser -D -H -u 1000 -G app app \
+    && mkdir -p /app/data && chown 1000:1000 /app/data
+USER 1000:1000
 EXPOSE 2996
 ENTRYPOINT ["ls-coordinator"]
