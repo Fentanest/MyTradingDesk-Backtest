@@ -40,6 +40,7 @@ import { CollectorControlBar } from "./CollectorControlBar";
 import { IngestionObservationCards } from "./IngestionObservationCards";
 import { ReimportFailureDetails } from "./ReimportFailureDetails";
 import { CoordinateIssuesPanel } from "./CoordinateIssuesPanel";
+import { ManualIngestionPanel } from "./ManualIngestionPanel";
 
 export function CandleIngestionPanel() {
   const [status, setStatus] = useState<ObservationView | null>(null);
@@ -360,6 +361,8 @@ export function CandleIngestionPanel() {
           {collectorError ? <p role="alert" className="ds-negative" style={secondary}>{collectorError}</p> : null}
           {collectorNotice ? <p role="status" style={secondary}>{collectorNotice}</p> : null}
         </section>
+
+        <ManualIngestionPanel token={operatorToken} />
 
         <section className="ds-card" style={sectionStyle}>
           <div>
