@@ -105,14 +105,14 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 	if !leanCSVCapability(req.Market, req.Session, req.Venue, req.Interval) {
 		return true
 	}
-	if hasStageMarkers(req.YAMLContent, req.ParamOverrides) {
+	if hasStageMarkers(req.YAMLContent, req.ParamOverrides) || hasMinuteDivergence(req.YAMLContent, req.Interval) {
 		return true
 	}
 	if strings.TrimSpace(req.YAMLContent) == "" &&
 		strings.TrimSpace(req.StrategyID) != "" &&
 		d != nil && d.DataRoot != "" {
 		if content, ok := readStrategyFile(d.DataRoot, req.StrategyID); ok {
-			return hasStageMarkers(content, req.ParamOverrides)
+			return hasStageMarkers(content, req.ParamOverrides) || hasMinuteDivergence(content, req.Interval)
 		}
 	}
 	return false

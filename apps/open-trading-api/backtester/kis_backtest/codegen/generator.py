@@ -1111,7 +1111,7 @@ from AlgorithmImports import *
 from datetime import datetime, timedelta
 from collections import deque
 from zoneinfo import ZoneInfo
-import math{candlestick_imports}'''
+import math{candlestick_imports}{self._minute_defs_source()}'''
     
     def _generate_data_class(self) -> str:
         """커스텀 데이터 클래스 생성"""
@@ -1862,6 +1862,154 @@ class Algorithm(QCAlgorithm):
                 (self._last_bar_time.strftime("%Y%m%d %H:%M"), float(self.Portfolio.TotalPortfolioValue))
             )'''
     
+    # ------------------------------------------------------------------
+    # 분봉 obv / *_divergence / higher_tf_* — Rust 엔진과 같은 유한 기준점 정의 (BT #108)
+    # ------------------------------------------------------------------
+    _MINUTE_DEF_IDS = {
+        "obv", "macd_divergence", "rsi_divergence", "stochastic_divergence",
+        "higher_tf_ema", "higher_tf_rsi_regime",
+    }
+
+    def _minute_primary(self, indicator) -> bool:
+        """주 봉(분봉 구독)으로 갱신되는 지표만 분봉 정의를 쓴다.
+
+        보조 계열(예: 분봉 전략 안의 ``obv@1d``)은 일봉 프레임이라 기존 정의를 유지한다.
+        """
+        return (
+            indicator.id in self._MINUTE_DEF_IDS
+            and not self._is_daily_interval()
+            and (indicator.alias or indicator.id) not in self._alias_series
+        )
+
+    def _minute_defs_source(self) -> str:
+        """``minute_defs.py`` 를 생성 코드에 그대로 싣는다(LEAN 안에서 import 불가)."""
+        if not any(self._minute_primary(ind) for ind in self._unique_indicators):
+            return ""
+        from pathlib import Path
+        source = (Path(__file__).with_name("minute_defs.py")).read_text(encoding="utf-8")
+        body = source.split('"""', 2)[2]
+        return "\n\n# ── minute_defs.py (Rust 엔진과 같은 분봉 지표 정의) ──" + body
+
+    @staticmethod
+    def _minute_window(ind) -> int:
+        """분봉 고정 창 길이(봉 수). Rust ``requirements.rs`` 규칙표와 같은 식."""
+        from kis_backtest.codegen import minute_defs as md
+        p = ind.params
+        if ind.id == "macd_divergence":
+            return md.mtd_macd_window(max(int(p['fast']), 1), max(int(p['slow']), 1),
+                                      max(int(p['pivot_span']), 1), max(int(p['lookback_bars']), 2))
+        if ind.id == "rsi_divergence":
+            return md.mtd_rsi_window(max(int(p['period']), 1), max(int(p['pivot_span']), 1),
+                                     max(int(p['lookback_bars']), 2))
+        if ind.id == "stochastic_divergence":
+            return md.mtd_stochastic_window(max(int(p['k_period']), 1), max(int(p['d_period']), 1),
+                                            max(int(p['pivot_span']), 1), max(int(p['lookback_bars']), 2))
+        if ind.id == "higher_tf_ema":
+            return md.mtd_higher_tf_ema_window(max(int(p['period']), 1))
+        if ind.id == "higher_tf_rsi_regime":
+            return md.mtd_higher_tf_rsi_window(max(int(p['period']), 1), max(int(p['lookback_bars']), 1))
+        return 1
+
+    def _minute_us(self) -> str:
+        return "True" if self.config.market == "us" else "False"
+
+    def _minute_shift(self) -> int:
+        """US minute bars reach LEAN end-labelled (``lean_backend/equity_data.py``) while
+        the Rust engine keys on the bar start: shift back one interval. KR: 0."""
+        if self.config.market != "us":
+            return 0
+        text = self._normalize_tf(self.config.interval)
+        digits = text[:-1]
+        if not digits.isdigit():
+            raise ValueError(f"MINUTE_INTERVAL_UNSUPPORTED: {self.config.interval}")
+        return int(digits) * (60 if text.endswith("h") else 1)
+
+    def _minute_init_lines(self, ind, alias) -> tuple:
+        """(초기화 줄, 워밍업 봉 수)."""
+        us = self._minute_us()
+        p = ind.params
+        slot = f"self.indicators[symbol]['{alias}']"
+        if ind.id == "obv":
+            return [f"            {slot} = SessionOBV({us}, {self._minute_shift()})"], 1
+        nan_pair = "{'bull': float('nan'), 'bear': float('nan')}"
+        if ind.id == "macd_divergence":
+            window = self._minute_window(ind)
+            return [f"            {slot} = {nan_pair}", f"            {slot[:-2]}__closes'] = []"], window
+        if ind.id == "rsi_divergence":
+            window = self._minute_window(ind)
+            return [f"            {slot} = {nan_pair}", f"            {slot[:-2]}__closes'] = []"], window
+        if ind.id == "stochastic_divergence":
+            window = self._minute_window(ind)
+            return [
+                f"            {slot} = {nan_pair}",
+                f"            {slot[:-2]}__closes'] = []",
+                f"            {slot[:-2]}__highs'] = []",
+                f"            {slot[:-2]}__lows'] = []",
+            ], window
+        group = max(int(p['group_bars']), 1)
+        period = max(int(p['period']), 1)
+        if ind.id == "higher_tf_ema":
+            window = self._minute_window(ind)
+            lines = [f"            {slot} = float('nan')"]
+        else:
+            window = self._minute_window(ind)
+            lines = [f"            {slot} = {nan_pair}"]
+        lines.append(f"            {slot[:-2]}__state'] = MinuteHigherTf({us}, {group}, {window}, {self._minute_shift()})")
+        return lines, window
+
+    def _minute_update_lines(self, ind, alias) -> list:
+        us = self._minute_us()
+        p = ind.params
+        slot = f"self.indicators[symbol]['{alias}']"
+        buf = lambda name: f"self.indicators[symbol]['{alias}__{name}']"  # noqa: E731
+        lines = [f"            # {ind.id} 분봉: 고정 창 재시드 정의(Rust 엔진과 동일)"]
+        if ind.id in {"macd_divergence", "rsi_divergence", "stochastic_divergence"}:
+            if ind.id == "macd_divergence":
+                fast, slow = max(int(p['fast']), 1), max(int(p['slow']), 1)
+                signal = max(int(p['signal']), 1)
+                span, lookback = max(int(p['pivot_span']), 1), max(int(p['lookback_bars']), 2)
+                window = self._minute_window(ind)
+                call = f"mtd_macd_divergence(closes, {fast}, {slow}, {signal}, {span}, {lookback})"
+            elif ind.id == "rsi_divergence":
+                period = max(int(p['period']), 1)
+                span, lookback = max(int(p['pivot_span']), 1), max(int(p['lookback_bars']), 2)
+                window = self._minute_window(ind)
+                call = f"mtd_rsi_divergence(closes, {period}, {span}, {lookback})"
+            else:
+                k, d = max(int(p['k_period']), 1), max(int(p['d_period']), 1)
+                span, lookback = max(int(p['pivot_span']), 1), max(int(p['lookback_bars']), 2)
+                window = self._minute_window(ind)
+                call = f"mtd_stochastic_divergence(highs, lows, closes, {k}, {d}, {span}, {lookback})"
+            lines.append(f"            closes = {buf('closes')}")
+            lines.append("            closes.append(price)")
+            lines.append(f"            if len(closes) > {window}: closes.pop(0)")
+            if ind.id == "stochastic_divergence":
+                lines.append(f"            highs = {buf('highs')}")
+                lines.append(f"            lows = {buf('lows')}")
+                lines.append("            highs.append(float(bar.High))")
+                lines.append("            lows.append(float(bar.Low))")
+                lines.append(f"            if len(highs) > {window}: highs.pop(0)")
+                lines.append(f"            if len(lows) > {window}: lows.pop(0)")
+            lines.append(f"            if len(closes) >= {window}:")
+            lines.append(f"                bull_signal, bear_signal = {call}")
+            lines.append(f"                {slot} = {{'bull': bull_signal, 'bear': bear_signal}}")
+            lines.append("            else:")
+            lines.append(f"                {slot} = {{'bull': float('nan'), 'bear': float('nan')}}")
+            return lines
+        period = max(int(p['period']), 1)
+        lines.append(f"            htf_state = {buf('state')}")
+        lines.append("            if htf_state.update(bar.Time, price):")
+        if ind.id == "higher_tf_ema":
+            lines.append(f"                {slot} = mtd_higher_tf_ema(htf_state, {period})")
+        else:
+            lookback = max(int(p['lookback_bars']), 1)
+            lines.append(
+                f"                bull_signal, bear_signal = mtd_higher_tf_rsi_regime("
+                f"htf_state, {period}, {lookback}, {float(p['bull_floor'])!r}, {float(p['bear_ceiling'])!r})"
+            )
+            lines.append(f"                {slot} = {{'bull': bull_signal, 'bear': bear_signal}}")
+        return lines
+
     def _generate_indicator_init(self) -> tuple:
         """지표 초기화 코드 생성 (중복 제거)
 
@@ -1879,6 +2027,12 @@ class Algorithm(QCAlgorithm):
             if alias in initialized_aliases:
                 continue
             initialized_aliases.add(alias)
+
+            if self._minute_primary(indicator):
+                minute_lines, minute_warmup = self._minute_init_lines(indicator, alias)
+                lines.extend(minute_lines)
+                max_warmup = max(max_warmup, minute_warmup)
+                continue
 
             # 커스텀 지표 처리
             if indicator.id == "consecutive":
@@ -2331,6 +2485,10 @@ class Algorithm(QCAlgorithm):
 
         for ind in custom_indicators:
             alias = ind.alias or ind.id
+
+            if series_key is None and self._minute_primary(ind):
+                lines.extend(self._minute_update_lines(ind, alias))
+                continue
 
             if ind.id in {"beta", "alpha"}:
                 lines.append(

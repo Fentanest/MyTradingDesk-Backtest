@@ -21,18 +21,17 @@ def render_template(template_name: str) -> str:
 def test_lean_generator_renders_stochastic_divergence_buffers_and_logic() -> None:
     code = render_template("stoch_bull_divergence_adaptive_exit_3m.kis.yaml")
 
-    assert "stochastic_divergence 최근 price pivot과 Stochastic %D divergence 계산" in code
-    assert "stoch_div__k_raw_values" in code
-    assert "stoch_div__stoch_values" in code
-    assert "if close_buf[right] < close_buf[left] and stoch_buf[right] > stoch_buf[left]:" in code
-    assert "if close_buf[right] > close_buf[left] and stoch_buf[right] < stoch_buf[left]:" in code
+    # BT #108: the 3m series uses the fixed-window minute definition shared with Rust.
+    assert "stochastic_divergence 분봉: 고정 창 재시드 정의" in code
+    assert "stoch_div__closes" in code and "stoch_div__highs" in code and "stoch_div__lows" in code
+    assert "mtd_stochastic_divergence(highs, lows, closes," in code
     assert "self.indicators[symbol]['stoch_div'] = {'bull': bull_signal, 'bear': bear_signal}" in code
 
 
 def test_lean_generator_renders_mtf_stochastic_divergence_dependencies() -> None:
     code = render_template("higher_tf_stoch_bull_divergence_adaptive_exit_3m.kis.yaml")
 
-    assert "stochastic_divergence 최근 price pivot과 Stochastic %D divergence 계산" in code
+    assert "stochastic_divergence 분봉: 고정 창 재시드 정의" in code
     assert "higher_regime" in code
     assert "higher_trend" in code
     assert "adaptive_guard" in code

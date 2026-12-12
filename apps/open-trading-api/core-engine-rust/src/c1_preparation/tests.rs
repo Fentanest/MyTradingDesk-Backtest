@@ -1069,3 +1069,68 @@ fn c1_registry_missing_preserves_dependency_order_and_unsupported() {
         Ok(json!(true))
     );
 }
+
+mod minute_reproducibility {
+    use super::super::preparation::validate_minute_reproducibility;
+    use crate::graph_runtime::model::{RuntimeGraphNode, RuntimeGraphPlan};
+    use serde_json::{json, Value};
+    use std::collections::{BTreeMap, HashMap};
+
+    fn plan(indicator_id: &str, params: Value, timeframe: &str) -> RuntimeGraphPlan {
+        let node = RuntimeGraphNode {
+            id: "i".into(),
+            kind: "indicator".into(),
+            title: "i".into(),
+            data: json!({"alias":"a","indicator_id":indicator_id,"params":params,
+                "series_target":"self","series_timeframe":timeframe})
+                .as_object().unwrap().clone(),
+        };
+        RuntimeGraphPlan {
+            entrypoints: vec![], params: BTreeMap::new(), state_defaults: BTreeMap::new(),
+            risk: Default::default(), position_sizing: None,
+            nodes: HashMap::from([("i".to_string(), node)]),
+            incoming: HashMap::new(), outgoing: HashMap::new(),
+        }
+    }
+    fn check(id: &str, params: Value, timeframe: &str, interval: &str, market: &str) -> Result<(), String> {
+        validate_minute_reproducibility(interval, market, None, [None, None], Some(&plan(id, params, timeframe)))
+    }
+
+    #[test]
+    fn minute_strategy_rejects_unreproducible_combinations_and_daily_passes() {
+        // supported minute indicators
+        assert!(check("rsi", json!({"period":14}), "5m", "5m", "us").is_ok());
+        assert!(check("higher_tf_ema", json!({"group_bars":5,"period":20}), "5m", "5m", "kr").is_ok());
+        // recursive indicators without a convergence formula stay valid in BT (shipped presets)
+        assert!(check("kama", json!({"period":10}), "5m", "5m", "kr").is_ok());
+        assert!(check("sar", json!({"step":0.02,"max_step":0.2}), "5m", "5m", "kr").is_ok());
+        // MAX_BARS overflow
+        let err = check("ema", json!({"period":500}), "1m", "1m", "kr").unwrap_err();
+        assert!(err.contains("상한"), "{err}");
+        // higher_tf group longer than the shortest trading day (330 min on 1m)
+        let err = check("higher_tf_ema", json!({"group_bars":400,"period":5}), "1m", "1m", "kr").unwrap_err();
+        assert!(err.contains("완성되지"), "{err}");
+        // the same combinations on a daily series / daily strategy stay valid
+        assert!(check("kama", json!({"period":10}), "1d", "1d", "kr").is_ok());
+        assert!(check("ema", json!({"period":500}), "1d", "1d", "kr").is_ok());
+        assert!(check("higher_tf_ema", json!({"group_bars":400,"period":5}), "1d", "1d", "kr").is_ok());
+        // a daily series inside a minute strategy keeps the daily rule (obv@1d, kama@1d)
+        assert!(check("obv", json!({}), "1d", "5m", "us").is_ok());
+        assert!(check("kama", json!({"period":10}), "1d", "5m", "kr").is_ok());
+    }
+
+    #[test]
+    fn legacy_minute_conditions_with_session_dependent_indicators_are_rejected() {
+        let legacy = |text: &str| {
+            let condition = crate::dsl::parse_condition(text, crate::dsl::Logic::And).unwrap();
+            validate_minute_reproducibility("5m", "kr", None, [Some(&condition), None], None)
+        };
+        assert!(legacy("rsi(14) < 30").is_ok());
+        assert!(legacy("obv() > 0").is_err());
+        assert!(validate_minute_reproducibility(
+            "1d", "kr", None,
+            [Some(&crate::dsl::parse_condition("obv() > 0", crate::dsl::Logic::And).unwrap()), None],
+            None
+        ).is_ok());
+    }
+}

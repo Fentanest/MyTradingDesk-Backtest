@@ -123,6 +123,9 @@ pub struct RuntimeSeriesContext {
     /// (node id, base bar `ts`) pairs evaluated without a forming bar; a node
     /// evaluated again on the same bar (state passes) is counted once.
     pub forming_missing: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<(String, i64)>>>,
+    /// Market of the evaluated candles. Minute `obv`/`*_divergence`/`higher_tf_*`
+    /// need it for the trading-day boundary; `None` keeps the daily definition.
+    pub market: Option<crate::indicator_context::EvalMarket>,
 }
 
 #[derive(Debug, Clone)]

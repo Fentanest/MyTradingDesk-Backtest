@@ -1,3 +1,9 @@
+## 미출고 — BT #108 분봉 obv·다이버전스·상위봉 재현 정의 (2026-12-12)
+
+- Claude: 분봉에서만 `obv`(거래일 첫 봉 0 리셋), `macd/rsi/stochastic_divergence`(매 봉 고정 창 `W` 재시드·직접 합산 %D·피벗 `index <= i - pivot_span`), `higher_tf_*`(거래일 키·첫 세션 폐기·고정 창 `3*period` / `4*period+lookback` 재시드)를 유한 기준점 정의로 바꿨다. 판단은 평가 중인 개별 시리즈의 주기로 하므로 분봉 전략 안의 `obv@1d`는 일봉 정의 그대로다. 5,000봉(BT)과 세션 중간에서 잘린 2,048봉(WTS 창)이 비트 단위로 같음을 KR(330분 단축일 포함)·US(서머타임 주·조기 폐장일)에서 시험한다.
+- Claude: 공용 세션 거래일 키 `session_day_key`/`IndicatorEvalContext`(`indicator_context.rs`)와 분봉 재현 규칙표(`c1_preparation/requirements.rs`: `MAX_BARS=2048`, `MinuteLine` B_min/B_max, 수렴 공식, `W_htf`)를 신설하고 BT 전략 검증(`prepare_strategy`)에서 `MAX_BARS` 초과·`higher_tf` 묶음 > 최단 거래일·Legacy 분봉 obv/다이버전스/상위봉을 한국어 사유로 거절한다. `supercycle_*`·`adaptive_exit_*`·`rsi_regime_*`·`atr_trailing_stop`·`apo`·`keltner_*` 등은 명시 수렴 공식으로 허용하고(15분 프리셋 346건 보호), 공식이 없는 재귀 지표(`sar`·`kama` 등)는 BT가 전체 이력으로 계산하므로 거절하지 않고 `Unconfirmed`로만 표시한다(WTS Phase B 판단). 한국 분봉 거래일 길이는 요청 venue(KRX 330/390, NXT·통합 580/720)로 고른다.
+- Claude: LEAN 생성기가 같은 정의를 `minute_defs.py`로 실어 주 봉 분봉 지표에 쓴다. Rust↔Python은 `contracts/fixtures/minute-reproducibility-v1.json` 해시로 교차 고정한다. 분봉 다이버전스는 LEAN Python에서 지표당 약 80µs/봉(KR 1분 1년 약 8초, US 약 20초)이라 자동 배정은 Rust로 보낸다(명시 `engine=lean`은 그대로 LEAN). 미장 LEAN 분봉은 끝 라벨이라 `SessionOBV`·`MinuteHigherTf`가 주기 폭만큼 앞당겨 거래일을 정한다. Rust 단일 커서 평가는 조건이 읽는 과거 오프셋까지만 divergence를 계산해(`tail_offsets`) 봉마다 접두 전체를 재시드하던 O(N²·W)를 없앴다.
+
 ## 미출고 — BT-DEGATE W3C 보완 (2026-11-11)
 
 - Codx: 구 수집 요청을 재개할 때 남은 스테이징 행을 기존 제품 writer로 먼저 병합해 앞 페이지를 보존한다. 검증·단일 작성자·provenance·원자 WAL과 공급자 커서는 유지한다.

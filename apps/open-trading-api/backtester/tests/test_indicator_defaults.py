@@ -11,17 +11,19 @@ from kis_backtest.codegen.validator import IndicatorValidator
 from kis_backtest.file.loader import StrategyFileLoader
 
 
-def _generator(params, indicator="macd_divergence"):
+def _generator(params, indicator="macd_divergence", interval='1d'):
+    # Daily-and-above keeps the LEAN built-in definitions pinned by the C1 contract;
+    # the minute definitions (BT #108) are exercised with interval='1m' explicitly.
     doc = {'version': '1.2', 'metadata': {'name': 'defaults'}, 'strategy': {
         'id': 'defaults', 'indicators': [{'id': indicator, 'alias': 'div', 'params': params}],
         'entry': {'conditions': [{'indicator': 'div', 'operator': 'greater_than', 'value': 0}]}}}
     schema = StrategyFileLoader.load_schema_with_params(yaml.safe_dump(doc), {})
-    return LeanCodeGenerator(schema, CodeGenConfig(market='krx', interval='1m', symbol_markets={'005930': 'KOSPI'}))
+    return LeanCodeGenerator(schema, CodeGenConfig(market='krx', interval=interval, symbol_markets={'005930': 'KOSPI'}))
 
 
 def test_macd_divergence_omission_matches_explicit_generation_and_warmup():
     explicit = {'fast': 12, 'slow': 26, 'signal': 9, 'pivot_span': 3, 'lookback_bars': 20}
-    omitted, supplied = _generator({}), _generator(explicit)
+    omitted, supplied = _generator({}, interval='1d'), _generator(explicit, interval='1d')
     assert omitted.schema.indicators[0].params == explicit
     assert omitted._generate_indicator_init() == supplied._generate_indicator_init()
     init, warmup = omitted._generate_indicator_init()
@@ -35,8 +37,22 @@ def test_macd_divergence_omission_matches_explicit_generation_and_warmup():
         ast.Module(body=generated[1].body[1:], type_ignores=[]))
 
 
+def test_minute_macd_divergence_uses_the_fixed_window_definition():
+    """BT #108: the minute definition has no LEAN MACD object and warms up on W bars."""
+    from kis_backtest.codegen import minute_defs as md
+    explicit = {'fast': 12, 'slow': 26, 'signal': 9, 'pivot_span': 3, 'lookback_bars': 20}
+    omitted, supplied = _generator({}, interval='1m'), _generator(explicit, interval='1m')
+    init, warmup = omitted._generate_indicator_init()
+    assert (init, warmup) == supplied._generate_indicator_init()
+    assert 'MovingAverageConvergenceDivergence' not in init and "div__closes'] = []" in init
+    assert warmup == md.mtd_macd_window(12, 26, 3, 20) == 229
+    code = omitted.generate(['005930'], '2026-07-01', '2026-07-02')
+    assert 'mtd_macd_divergence(closes, 12, 26, 9, 3, 20)' in code and 'class SessionOBV' in code
+    ast.parse(code)
+
+
 def test_explicit_custom_values_keep_priority_and_invalid_values_fail():
-    generator = _generator({'fast': 5, 'slow': 15, 'signal': 4, 'pivot_span': 2, 'lookback_bars': 12})
+    generator = _generator({'fast': 5, 'slow': 15, 'signal': 4, 'pivot_span': 2, 'lookback_bars': 12}, interval='1d')
     init, warmup = generator._generate_indicator_init()
     assert 'MovingAverageConvergenceDivergence(5, 15, 4, MovingAverageType.Exponential)' in init
     assert warmup == 26  # (15 - 1) + 12
@@ -58,9 +74,10 @@ DEFAULTS = json.loads((Path(__file__).parent / 'fixtures/indicator_defaults.json
 assert len(DEFAULTS) == 26
 
 
+@pytest.mark.parametrize('interval', ['1d', '1m'])
 @pytest.mark.parametrize('indicator,explicit', DEFAULTS.items())
-def test_all_custom_defaults_keep_explicit_init_update_warmup_and_executable_ast(indicator, explicit):
-    omitted, supplied = _generator({}, indicator), _generator(explicit, indicator)
+def test_all_custom_defaults_keep_explicit_init_update_warmup_and_executable_ast(indicator, explicit, interval):
+    omitted, supplied = _generator({}, indicator, interval), _generator(explicit, indicator, interval)
     assert omitted.schema.indicators[0].params == explicit
     # These formulas own primitive/dict results; no native-object Update loop.
     assert omitted._get_tradebar_indicator_aliases() == ([], [])
@@ -94,7 +111,7 @@ def _ready_guard(method):
 
 @pytest.mark.parametrize('indicator,helper', [('higher_tf_ema','higher_ema'), ('higher_tf_rsi_regime','higher_rsi')])
 def test_manual_helper_consumes_bar_before_its_readiness_gate(indicator, helper):
-    generator = _generator({}, indicator)
+    generator = _generator({}, indicator, interval='1d')
     method = _algorithm_method(generator.generate(['005930'],'2025-01-02','2025-01-03'),'OnData')
     gate = _ready_guard(method)
     updates = [node for node in ast.walk(method) if isinstance(node, ast.Call)

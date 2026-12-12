@@ -92,6 +92,7 @@ mod minute_backing;
 mod store_timeframe;
 mod http_error;
 mod indicator_map;
+mod indicator_context;
 mod indicators;
 mod intraday_adapter;
 mod intraday_evidence;

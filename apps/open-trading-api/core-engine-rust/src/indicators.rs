@@ -399,6 +399,9 @@ pub fn disparity(values: &[f64], period: usize) -> Vec<f64> {
 }
 
 #[cfg(test)]
+#[path = "minute_repro_tests.rs"]
+mod minute_repro_tests;
+#[cfg(test)]
 #[path = "indicator_tests.rs"]
 mod test_suite;
 
@@ -707,6 +710,37 @@ pub fn obv(close: &[f64], volume: &[f64]) -> Vec<f64> {
                 volume[i]
             } else if close[i] < close[i - 1] {
                 -volume[i]
+            } else {
+                0.0
+            };
+    }
+    out
+}
+
+/// Minute OBV: resets to 0.0 on the first bar of each market-local trading day
+/// (`session_day_key` changes against the previous bar of the input line) and
+/// accumulates only inside that day. The reference point is the session start,
+/// so BT and a live window that contains the session start agree bit for bit.
+pub(crate) fn obv_session(
+    candles: &[Candle],
+    tz: crate::indicator_context::MarketTimezone,
+) -> Vec<f64> {
+    let n = candles.len();
+    let mut out = vec![f64::NAN; n];
+    let mut day = None;
+    for i in 0..n {
+        let key = crate::indicator_context::session_day_key(candles[i].ts, tz);
+        if i == 0 || key != day {
+            day = key;
+            out[i] = 0.0;
+            continue;
+        }
+        let (close, previous) = (candles[i].close, candles[i - 1].close);
+        out[i] = out[i - 1]
+            + if close > previous {
+                candles[i].volume
+            } else if close < previous {
+                -candles[i].volume
             } else {
                 0.0
             };
@@ -1421,6 +1455,7 @@ fn macd_divergence_signal(
     out
 }
 
+#[cfg(test)]
 pub fn macd_divergence_bull(
     values: &[f64],
     fast: usize,
@@ -1432,6 +1467,158 @@ pub fn macd_divergence_bull(
     macd_divergence_signal(values, fast, slow, signal_p, pivot_span, lookback, true)
 }
 
+/// `macd_divergence_{bull,bear}` with the minute definition selectable.
+pub fn macd_divergence_with(
+    values: &[f64],
+    fast: usize,
+    slow: usize,
+    signal_p: usize,
+    pivot_span: usize,
+    lookback: usize,
+    bullish: bool,
+    minute_from: Option<usize>,
+) -> Vec<f64> {
+    let Some(eval_from) = minute_from else {
+        return macd_divergence_signal(values, fast, slow, signal_p, pivot_span, lookback, bullish);
+    };
+    if fast == 0 || slow == 0 || signal_p == 0 || pivot_span == 0 || lookback == 0 {
+        return vec![f64::NAN; values.len()];
+    }
+    let window = crate::c1_preparation::requirements::macd_divergence_window(
+        fast as u64, slow as u64, pivot_span as u64, lookback as u64,
+    ) as usize;
+    fixed_window_divergence(values, window, pivot_span, lookback, bullish, true, eval_from, |range| {
+        macd(&values[range], fast, slow, signal_p).macd
+    })
+}
+
+/// `rsi_divergence_{bull,bear}` with the minute definition selectable.
+pub fn rsi_divergence_with(
+    values: &[f64],
+    period: usize,
+    pivot_span: usize,
+    lookback: usize,
+    bullish: bool,
+    minute_from: Option<usize>,
+) -> Vec<f64> {
+    let Some(eval_from) = minute_from else {
+        return rsi_divergence_signal(values, period, pivot_span, lookback, bullish);
+    };
+    if period == 0 || pivot_span == 0 || lookback < 2 {
+        return vec![f64::NAN; values.len()];
+    }
+    let window = crate::c1_preparation::requirements::rsi_divergence_window(
+        period as u64, pivot_span as u64, lookback as u64,
+    ) as usize;
+    fixed_window_divergence(values, window, pivot_span, lookback, bullish, false, eval_from, |range| {
+        rsi(&values[range], period)
+    })
+}
+
+/// `stochastic_divergence_{bull,bear}` with the minute definition selectable.
+pub fn stochastic_divergence_with(
+    candles: &[Candle],
+    k_period: usize,
+    d_period: usize,
+    pivot_span: usize,
+    lookback: usize,
+    bullish: bool,
+    minute_from: Option<usize>,
+) -> Vec<f64> {
+    let Some(eval_from) = minute_from else {
+        return stochastic_divergence_signal(candles, k_period, d_period, pivot_span, lookback, bullish);
+    };
+    if k_period == 0 || d_period == 0 || pivot_span == 0 || lookback < 2 {
+        return vec![f64::NAN; candles.len()];
+    }
+    let window = crate::c1_preparation::requirements::stochastic_divergence_window(
+        k_period as u64, d_period as u64, pivot_span as u64, lookback as u64,
+    ) as usize;
+    let high: Vec<f64> = candles.iter().map(|c| c.high).collect();
+    let low: Vec<f64> = candles.iter().map(|c| c.low).collect();
+    let close: Vec<f64> = candles.iter().map(|c| c.close).collect();
+    fixed_window_divergence(&close, window, pivot_span, lookback, bullish, false, eval_from, |range| {
+        stoch_direct_d(&high[range.clone()], &low[range.clone()], &close[range], k_period, d_period)
+    })
+}
+
+/// %K as in [`stoch`], %D as a direct per-window sum (no running cumulative sum,
+/// so a float start-point drift cannot differ between two window starts).
+fn stoch_direct_d(high: &[f64], low: &[f64], close: &[f64], k_period: usize, d_period: usize) -> Vec<f64> {
+    let n = close.len();
+    let (k, _) = stoch(high, low, close, k_period, 1);
+    let mut d = vec![f64::NAN; n];
+    if k_period == 0 || d_period == 0 || n + 1 < k_period + d_period {
+        return d;
+    }
+    for i in (k_period + d_period - 2)..n {
+        let sum: f64 = k[i + 1 - d_period..=i].iter().sum();
+        d[i] = sum / d_period as f64;
+    }
+    d
+}
+
+/// Minute divergence: at each bar `i` the oscillator is re-seeded from the fixed
+/// window `[i + 1 - window ..= i]` and pivots are searched only up to
+/// `i - pivot_span` inside that window, so the value depends on exactly `window`
+/// bars (identical for a 5,000-bar BT history and a 2,048-bar live window) and
+/// can never read a bar after `i`. `i + 1 < window` is not ready (NaN). Bars
+/// before `eval_from` are not computed (NaN): the value at `i` never depends on
+/// them, so a single-cursor evaluation costs O((n - eval_from) * window).
+#[allow(clippy::too_many_arguments)]
+fn fixed_window_divergence(
+    price: &[f64],
+    window: usize,
+    pivot_span: usize,
+    lookback: usize,
+    bullish: bool,
+    require_finite_line: bool,
+    eval_from: usize,
+    oscillator: impl Fn(std::ops::Range<usize>) -> Vec<f64>,
+) -> Vec<f64> {
+    let n = price.len();
+    let mut out = vec![f64::NAN; n];
+    if window == 0 || window > n || lookback > window {
+        return out;
+    }
+    let rel_i = window - 1;
+    if rel_i < pivot_span {
+        return out;
+    }
+    let start = rel_i + 1 - lookback;
+    for (i, slot) in out.iter_mut().enumerate().skip((window - 1).max(eval_from)) {
+        let range = i + 1 - window..i + 1;
+        let line = oscillator(range.clone());
+        let prices = &price[range];
+        if require_finite_line && line[start..=rel_i].iter().any(|v| !v.is_finite()) {
+            continue;
+        }
+        let pivots: Vec<usize> = (start..=rel_i - pivot_span)
+            .filter(|&index| {
+                let hit = if bullish {
+                    is_local_pivot_low(prices, index, pivot_span)
+                } else {
+                    is_local_pivot_high(prices, index, pivot_span)
+                };
+                hit && !line[index].is_nan()
+            })
+            .collect();
+        if pivots.len() < 2 {
+            *slot = 0.0;
+            continue;
+        }
+        let (left, right) = (pivots[pivots.len() - 2], pivots[pivots.len() - 1]);
+        let hit = if bullish {
+            prices[right] < prices[left] && line[right] > line[left]
+        } else {
+            prices[right] > prices[left] && line[right] < line[left]
+        };
+        *slot = if hit { 1.0 } else { 0.0 };
+    }
+    out
+}
+
+#[cfg(test)]
 pub fn macd_divergence_bear(
     values: &[f64],
     fast: usize,
@@ -1462,7 +1649,8 @@ fn rsi_divergence_signal(
         }
         let start = i + 1 - lookback;
         let mut pivots: Vec<usize> = Vec::new();
-        for index in start..=i {
+        // Both confirmation sides stay inside the known prefix `..=i`.
+        for index in start..=i - pivot_span {
             let pivot_hit = if bullish {
                 is_local_pivot_low(values, index, pivot_span)
             } else {
@@ -1493,24 +1681,6 @@ fn rsi_divergence_signal(
     out
 }
 
-pub fn rsi_divergence_bull(
-    values: &[f64],
-    period: usize,
-    pivot_span: usize,
-    lookback: usize,
-) -> Vec<f64> {
-    rsi_divergence_signal(values, period, pivot_span, lookback, true)
-}
-
-pub fn rsi_divergence_bear(
-    values: &[f64],
-    period: usize,
-    pivot_span: usize,
-    lookback: usize,
-) -> Vec<f64> {
-    rsi_divergence_signal(values, period, pivot_span, lookback, false)
-}
-
 fn stochastic_divergence_signal(
     candles: &[Candle],
     k_period: usize,
@@ -1534,7 +1704,7 @@ fn stochastic_divergence_signal(
         }
         let start = i + 1 - lookback;
         let mut pivots: Vec<usize> = Vec::new();
-        for index in start..=i {
+        for index in start..=i - pivot_span {
             let pivot_hit = if bullish {
                 is_local_pivot_low(&close, index, pivot_span)
             } else {
@@ -1565,6 +1735,7 @@ fn stochastic_divergence_signal(
     out
 }
 
+#[cfg(test)]
 pub fn stochastic_divergence_bull(
     candles: &[Candle],
     k_period: usize,
@@ -1575,6 +1746,7 @@ pub fn stochastic_divergence_bull(
     stochastic_divergence_signal(candles, k_period, d_period, pivot_span, lookback, true)
 }
 
+#[cfg(test)]
 pub fn stochastic_divergence_bear(
     candles: &[Candle],
     k_period: usize,
@@ -2008,8 +2180,62 @@ fn higher_tf_grouped_closes(
     (higher_closes, mapping)
 }
 
+/// Minute grouping: buckets are cut per market-local trading day and the first
+/// run of the input (a possibly partial session when a live window starts mid
+/// session) is discarded, so every completed bucket starts at a session start
+/// and BT history and a bounded window group identically after that boundary.
+fn higher_tf_grouped_closes_intraday(
+    candles: &[Candle],
+    group_bars: usize,
+    tz: crate::indicator_context::MarketTimezone,
+) -> (Vec<f64>, Vec<Option<usize>>) {
+    let n = candles.len();
+    let mut higher_closes = Vec::new();
+    let mut mapping = vec![None; n];
+    if n == 0 || group_bars == 0 {
+        return (higher_closes, mapping);
+    }
+    let first_key = crate::indicator_context::session_day_key(candles[0].ts, tz);
+    let mut current = first_key;
+    let mut in_first_run = true;
+    let mut bucket_count = 0usize;
+    let mut last_completed: Option<usize> = None;
+    for (i, candle) in candles.iter().enumerate() {
+        let key = crate::indicator_context::session_day_key(candle.ts, tz);
+        if key != current {
+            current = key;
+            in_first_run = false;
+            bucket_count = 0;
+        }
+        if in_first_run {
+            continue;
+        }
+        bucket_count += 1;
+        if bucket_count == group_bars {
+            higher_closes.push(candle.close);
+            last_completed = Some(higher_closes.len() - 1);
+            bucket_count = 0;
+        }
+        mapping[i] = last_completed;
+    }
+    (higher_closes, mapping)
+}
+
+/// Last value of `f` over each fixed window `[m + 1 - window ..= m]` of `series`
+/// (NaN while `m + 1 < window`): a deterministic finite re-seed per higher bar.
+fn fixed_window_last(series: &[f64], window: usize, f: impl Fn(&[f64]) -> f64) -> Vec<f64> {
+    let mut out = vec![f64::NAN; series.len()];
+    if window == 0 {
+        return out;
+    }
+    for m in (window.saturating_sub(1))..series.len() {
+        out[m] = f(&series[m + 1 - window..=m]);
+    }
+    out
+}
+
 fn align_higher_tf_series(series: &[f64], mapping: &[Option<usize>], base_len: usize) -> Vec<f64> {
-    let mut out = vec![NAN; base_len];
+    let mut out = vec![f64::NAN; base_len];
     for (index, mapped) in mapping.iter().enumerate() {
         if let Some(series_index) = mapped {
             if let Some(value) = series.get(*series_index) {
@@ -2020,33 +2246,57 @@ fn align_higher_tf_series(series: &[f64], mapping: &[Option<usize>], base_len: u
     out
 }
 
-pub fn higher_tf_ema(candles: &[Candle], group_bars: usize, period: usize) -> Vec<f64> {
+type IntradayTz = Option<crate::indicator_context::MarketTimezone>;
+
+/// `Some(tz)` only when the series is intraday and its market is known.
+fn intraday_tz(ctx: Option<&crate::indicator_context::IndicatorEvalContext>) -> IntradayTz {
+    ctx.filter(|c| c.is_intraday).map(|c| c.market_tz)
+}
+
+pub(crate) fn higher_tf_ema_with(
+    candles: &[Candle],
+    group_bars: usize,
+    period: usize,
+    ctx: Option<&crate::indicator_context::IndicatorEvalContext>,
+) -> Vec<f64> {
+    if let Some(tz) = intraday_tz(ctx) {
+        let (closes, mapping) = higher_tf_grouped_closes_intraday(candles, group_bars, tz);
+        let window = crate::c1_preparation::requirements::higher_tf_ema_window(period as u64) as usize;
+        let series = fixed_window_last(&closes, window, |w| {
+            ema(w, period).last().copied().unwrap_or(f64::NAN)
+        });
+        return align_higher_tf_series(&series, &mapping, candles.len());
+    }
     let (higher_closes, mapping) = higher_tf_grouped_closes(candles, group_bars);
     let higher_series = ema(&higher_closes, period);
     align_higher_tf_series(&higher_series, &mapping, candles.len())
 }
 
-pub fn higher_tf_rsi_regime_bull(
+pub(crate) fn higher_tf_rsi_regime_with(
     candles: &[Candle],
     group_bars: usize,
     period: usize,
     lookback: usize,
-    bull_floor: f64,
+    threshold: f64,
+    bull: bool,
+    ctx: Option<&crate::indicator_context::IndicatorEvalContext>,
 ) -> Vec<f64> {
+    let regime = |values: &[f64]| {
+        if bull {
+            rsi_regime_bull(values, period, lookback, threshold)
+        } else {
+            rsi_regime_bear(values, period, lookback, threshold)
+        }
+    };
+    if let Some(tz) = intraday_tz(ctx) {
+        let (closes, mapping) = higher_tf_grouped_closes_intraday(candles, group_bars, tz);
+        let window =
+            crate::c1_preparation::requirements::higher_tf_rsi_window(period as u64, lookback as u64) as usize;
+        let series = fixed_window_last(&closes, window, |w| regime(w).last().copied().unwrap_or(f64::NAN));
+        return align_higher_tf_series(&series, &mapping, candles.len());
+    }
     let (higher_closes, mapping) = higher_tf_grouped_closes(candles, group_bars);
-    let higher_series = rsi_regime_bull(&higher_closes, period, lookback, bull_floor);
-    align_higher_tf_series(&higher_series, &mapping, candles.len())
-}
-
-pub fn higher_tf_rsi_regime_bear(
-    candles: &[Candle],
-    group_bars: usize,
-    period: usize,
-    lookback: usize,
-    bear_ceiling: f64,
-) -> Vec<f64> {
-    let (higher_closes, mapping) = higher_tf_grouped_closes(candles, group_bars);
-    let higher_series = rsi_regime_bear(&higher_closes, period, lookback, bear_ceiling);
+    let higher_series = regime(&higher_closes);
     align_higher_tf_series(&higher_series, &mapping, candles.len())
 }
 
