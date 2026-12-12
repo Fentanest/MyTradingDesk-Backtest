@@ -23,6 +23,7 @@ const strategies = [
 
 test("BT104-B: 250건 거래 100건씩 페이지, 동명 전략 라벨, 비교·팩트시트", async ({ page }) => {
   await page.route("**/api/strategies", route => route.fulfill(json({ strategies })));
+  await page.route("**/api/strategies/*/yaml", route => route.fulfill({ status: 404, ...json({ success: false }) }));
   await page.route("**/api/symbols/status", route => route.fulfill(json({ total_count: 0, needs_update: false })));
   await page.route(`**/api/backtest/${JOB}/status`, route => route.fulfill(json({ success: true, data: { state: "completed", progress: 100 } })));
   await page.route(`**/api/backtest/${JOB}/result`, route => route.fulfill(json({ success: true, data: result })));
