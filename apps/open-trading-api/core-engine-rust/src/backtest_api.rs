@@ -827,6 +827,7 @@ pub(crate) fn prepare_strategy(doc: &parser::KisStrategy, overrides: &BTreeMap<S
         strategy::ensure_strategy_runtime_supported(doc)?;
         strategy::conditions_from_strategy_with_params(doc, overrides)?
     };
+    crate::c1_preparation::preparation::validate_minute_reproducibility(interval, market, [buy.as_ref(), sell.as_ref()], plan.as_ref())?;
     Ok((buy, sell, plan))
 }
 

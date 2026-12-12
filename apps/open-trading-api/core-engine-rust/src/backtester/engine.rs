@@ -125,6 +125,7 @@ pub fn run_with_series(
                 per_symbol_adv.push(average_daily_traded_value(candles));
                 let base_context = RuntimeSeriesContext {
                     base_timeframe: crate::graph_runtime::model::normalize_series_timeframe(&req.interval, "1d"),
+                    market: Some(crate::indicator_context::EvalMarket::new(req.is_us())),
                     ..Default::default()
                 };
                 let series_context = series_context_by_symbol.get(symbol)

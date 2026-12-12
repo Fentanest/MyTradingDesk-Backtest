@@ -451,6 +451,179 @@ pub fn native(name: &str, params: &[f64], offset: u64) -> Checked<Requirement> {
     req(n, offset, authority, grouped, recursive)
 }
 
+// ───────── minute reproducibility rule table (BT #108 / WTS #134 shared) ─────────
+// Single definition of when a minute-fixed strategy is reproducible between the
+// full BT history and a bounded live window (`MAX_BARS`). WTS syncs this file.
+
+/// Largest input-line window (bars) a minute strategy may require.
+pub const MAX_BARS: u64 = 2048;
+/// `ln(1e6)`: recursive filters are seeded from a finite window until the seed
+/// contribution is below 1e-6.
+const CONVERGENCE_LN: f64 = 13.815_510_557_964_274;
+
+/// Wilder smoothing (`alpha = 1/p`) warm-up: `ceil(ln(1e6)/-ln(1-1/p)) + p + 1`.
+/// `wilder_convergence(14) == 202`.
+pub fn wilder_convergence(period: u64) -> u64 {
+    if period <= 1 {
+        return period + 1;
+    }
+    let p = period as f64;
+    (CONVERGENCE_LN / -(1.0 - 1.0 / p).ln()).ceil() as u64 + period + 1
+}
+
+/// EMA (`alpha = 2/(p+1)`) warm-up: `ceil(ln(1e6)/-ln(1-alpha)) + p`.
+/// `ema_convergence(26) == 206`.
+pub fn ema_convergence(period: u64) -> u64 {
+    if period <= 1 {
+        return period;
+    }
+    let alpha = 2.0 / (period as f64 + 1.0);
+    (CONVERGENCE_LN / -(1.0 - alpha).ln()).ceil() as u64 + period
+}
+
+/// Fixed re-seed window (higher bars) of minute `higher_tf_ema`: `3 * period`.
+/// 1e-6 convergence (~7 periods) does not fit `MAX_BARS` for `group_bars = 15,
+/// period = 14` (KR 5 days, US 2 days); 3 periods keeps the seed error of the
+/// SMA-seeded EMA below 0.3% of the seed gap and fits both markets.
+pub fn higher_tf_ema_window(period: u64) -> u64 {
+    period.saturating_mul(3)
+}
+/// Fixed re-seed window (higher bars) of minute `higher_tf_rsi_regime_*`.
+pub fn higher_tf_rsi_window(period: u64, lookback: u64) -> u64 {
+    period.saturating_mul(4).saturating_add(lookback)
+}
+/// Fixed window (bars) of minute `stochastic_divergence`.
+pub fn stochastic_divergence_window(k: u64, d: u64, pivot_span: u64, lookback: u64) -> u64 {
+    lookback + pivot_span + (k + d - 1)
+}
+/// Fixed window (bars) of minute `rsi_divergence`.
+pub fn rsi_divergence_window(period: u64, pivot_span: u64, lookback: u64) -> u64 {
+    wilder_convergence(period) + lookback + pivot_span
+}
+/// Fixed window (bars) of minute `macd_divergence`.
+pub fn macd_divergence_window(fast: u64, slow: u64, pivot_span: u64, lookback: u64) -> u64 {
+    ema_convergence(fast.max(slow)) + lookback + pivot_span
+}
+
+/// Trading-day line length in minutes (shortest, longest) of the input line a
+/// minute strategy reads. The selected session is only the order window, never an
+/// indicator input filter.
+///
+/// KRX (`J`): 330 (delayed 10:00 open, e.g. CSAT day) / 390.
+/// NXT/UN (`NX`, `UN`): 580 (confirmed delayed-open days 20250304 · 20251113 ·
+/// 20260102 in `contracts/fixtures/nxt-calendar/boundary-fixtures.json`: 10:00
+/// open, break 15:20/16:20 to 15:40/16:40, close 20:00 = 580 / 579.5 slot
+/// minutes) / 720 (08:00-20:00).
+/// US `pre+regular+after` line: 780 (early close 04:00-17:00 ET) / 960 (04:00-20:00 ET).
+pub const KRX_LINE_MINUTES: (u64, u64) = (330, 390);
+pub const NXT_LINE_MINUTES: (u64, u64) = (580, 720);
+pub const US_LINE_MINUTES: (u64, u64) = (780, 960);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinuteLine {
+    /// Korean market while the venue is unknown (BT validation): shortest KRX day,
+    /// longest NXT day. WTS #134 Phase B selects `KRX_LINE_MINUTES` /
+    /// `NXT_LINE_MINUTES` from the job's exchange axis.
+    KrAny,
+    /// US `pre+regular+after` line, 04:00-20:00 ET.
+    Us,
+}
+
+impl MinuteLine {
+    /// (shortest, longest) trading-day line length in minutes.
+    pub const fn day_minutes(self) -> (u64, u64) {
+        match self {
+            Self::KrAny => (KRX_LINE_MINUTES.0, NXT_LINE_MINUTES.1),
+            Self::Us => US_LINE_MINUTES,
+        }
+    }
+    /// (B_min, B_max) bars per trading day for a `tf_min`-minute timeframe.
+    pub fn bars_per_day(self, tf_min: u64) -> (u64, u64) {
+        let (lo, hi) = self.day_minutes();
+        (lo / tf_min.max(1), hi.div_ceil(tf_min.max(1)))
+    }
+}
+
+/// Why a minute indicator cannot be proven reproducible from a bounded window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MinuteRule {
+    /// A recursive indicator without a convergence formula in this table. A full
+    /// BT history can still compute it, so BT keeps accepting it (346 shipped
+    /// 15m presets use `supercycle_*`, `adaptive_exit_*`, `rsi_regime_*`,
+    /// `atr_trailing_stop`, `sar`); a bounded live window (WTS #134 Phase B)
+    /// decides for itself.
+    Unconfirmed,
+    /// The strategy cannot be reproduced: `MAX_BARS` overflow or a `higher_tf`
+    /// group that never completes on the shortest trading day.
+    Reject(String),
+}
+
+fn minute_limit(bars: u64) -> Result<u64, MinuteRule> {
+    if bars > MAX_BARS {
+        Err(MinuteRule::Reject(format!(
+            "분봉 재현에 필요한 봉이 {bars}개로 상한 {MAX_BARS}개를 넘습니다. 기간을 줄이거나 지표 설정을 낮추세요."
+        )))
+    } else {
+        Ok(bars)
+    }
+}
+
+/// Bars a minute-fixed strategy needs for `name(params)` to be identical
+/// between BT and a bounded live window, or a Korean reason ([`MinuteRule`]).
+/// `params` are the runtime (`resolve_indicator`) parameters.
+pub fn minute_reproducibility_bars(
+    name: &str,
+    params: &[f64],
+    line: MinuteLine,
+    tf_min: u64,
+) -> Result<u64, MinuteRule> {
+    let p = |i: usize| {
+        integer(params.get(i).copied().unwrap_or(0.0), 1)
+            .map_err(|_| MinuteRule::Reject(format!("{name}: 기간 값이 올바르지 않습니다.")))
+    };
+    let (b_min, b_max) = line.bars_per_day(tf_min);
+    let base = native(name, params, 0)
+        .map_err(|e| MinuteRule::Reject(format!("{name}: 요구 봉을 계산할 수 없습니다({e:?}).")))?;
+    let bars = match name {
+        "obv" => b_max,
+        "ema" => ema_convergence(p(0)?),
+        "rsi" => wilder_convergence(p(0)?),
+        "atr" => wilder_convergence(p(0)?),
+        "adx" | "adx_plus_di" | "adx_minus_di" => wilder_convergence(p(0)?) + p(0)?,
+        "macd" | "macd_signal" | "macd_hist" => {
+            ema_convergence(p(0)?.max(p(1)?)) + if name == "macd" { 0 } else { ema_convergence(p(2)?) }
+        }
+        "macd_divergence_bull" | "macd_divergence_bear" => {
+            macd_divergence_window(p(0)?, p(1)?, p(3)?, p(4)?)
+        }
+        "rsi_divergence_bull" | "rsi_divergence_bear" => rsi_divergence_window(p(0)?, p(1)?, p(2)?),
+        "stochastic_divergence_bull" | "stochastic_divergence_bear" => {
+            stochastic_divergence_window(p(0)?, p(1)?, p(2)?, p(3)?)
+        }
+        "higher_tf_ema" | "higher_tf_rsi_regime_bull" | "higher_tf_rsi_regime_bear" => {
+            let group = p(0)?;
+            let window = if name == "higher_tf_ema" {
+                higher_tf_ema_window(p(1)?)
+            } else {
+                higher_tf_rsi_window(p(1)?, p(2)?)
+            };
+            let per_short_day = b_min / group;
+            if per_short_day == 0 {
+                return Err(MinuteRule::Reject(format!(
+                    "{name}: 묶음 봉 수({group})가 가장 짧은 거래일 봉 수({b_min})보다 커서 상위봉이 완성되지 않는 날이 있습니다."
+                )));
+            }
+            window.div_ceil(per_short_day) * b_max + b_max
+        }
+        _ if base.recursive => {
+            // `{name}` depends on its whole past; no convergence formula is confirmed.
+            return Err(MinuteRule::Unconfirmed);
+        }
+        _ => base.bars,
+    };
+    minute_limit(bars)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,6 +648,28 @@ mod tests {
         assert!(validate_u36_native("supertrend", &[10.0, 0.0], "entry.conditions[0].left").is_ok());
         println!("{error}; builder={:?}; explicit multiplier=0 accepted", resolved.params);
     }
+
+#[test]
+fn minute_rule_table() {
+    assert_eq!(wilder_convergence(14), 202);
+    assert_eq!(ema_convergence(26), 206);
+    assert_eq!(MinuteLine::KrAny.bars_per_day(5), (66, 144));
+    assert_eq!(MinuteLine::Us.bars_per_day(1), (780, 960));
+    // (group_bars, period) pairs from the work order fit MAX_BARS on every line at 5m.
+    for line in [MinuteLine::KrAny, MinuteLine::Us] {
+        for (g, p) in [(5.0, 20.0), (15.0, 14.0)] {
+            let r = minute_reproducibility_bars("higher_tf_ema", &[g, p], line, 5);
+            assert!(r.is_ok(), "{line:?} g={g} p={p}: {r:?}");
+        }
+    }
+    assert!(matches!(minute_reproducibility_bars("higher_tf_ema", &[400.0, 20.0], MinuteLine::KrAny, 1),
+        Err(MinuteRule::Reject(m)) if m.contains("완성되지")));
+    assert!(matches!(minute_reproducibility_bars("higher_tf_ema", &[5.0, 700.0], MinuteLine::Us, 1),
+        Err(MinuteRule::Reject(m)) if m.contains("상한")));
+    assert!(matches!(minute_reproducibility_bars("kama", &[10.0], MinuteLine::Us, 1), Err(MinuteRule::Unconfirmed)));
+    assert!(minute_reproducibility_bars("sma", &[20.0], MinuteLine::Us, 1).is_ok());
+    assert!(minute_reproducibility_bars("rsi_divergence_bull", &[14.0, 3.0, 20.0], MinuteLine::Us, 1).unwrap() == 225);
+}
 
 #[test]
 fn visible_prefix_count_limit() {

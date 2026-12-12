@@ -83,7 +83,7 @@ def assert_generated_contract_case(case):
         'entry':{'conditions':[{'indicator':'div','indicator_output':'bull','operator':'equal','value':0}]}}}
     from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator
     from kis_backtest.file.loader import StrategyFileLoader
-    gen=LeanCodeGenerator(StrategyFileLoader.load_schema_with_params(yaml.safe_dump(document),{}),CodeGenConfig(market='us',interval='1m'))
+    gen=LeanCodeGenerator(StrategyFileLoader.load_schema_with_params(yaml.safe_dump(document),{}),CodeGenConfig(market='us',interval='1d'))
     class Line:
         Samples=0
         Current=SimpleNamespace(Value=0.)

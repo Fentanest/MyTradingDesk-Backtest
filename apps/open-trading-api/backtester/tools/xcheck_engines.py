@@ -12,6 +12,11 @@
     docker compose exec lean-backtester python /app/tools/xcheck_engines.py \
         "ma_divergence,sma_crossover" '[["005930","2026-01-02","2026-05-29","1d"]]'
 
+분봉 obv·*_divergence·higher_tf_* 는 서비스 없이도 Rust↔LEAN 생성 코드 정의를 맞춘다:
+`core-engine-rust` 시험 `minute_definitions_match_the_cross_engine_golden_fixture` 와
+`backtester/tests/test_minute_defs.py` 가 `contracts/fixtures/minute-reproducibility-v1.json`
+의 같은 해시를 각자 재현한다(BT #108). 아래 실서비스 비교는 그 위의 신호·체결 대조다.
+
 주의: LEAN 이 못 돌리는 전략(다단계·다시계열)은 대상이 아니다. 그건 Rust
 전용이라 비교 대상이 없다 — 게이트웨이 `hasStageMarkers` 가 거르는 것들이다.
 """

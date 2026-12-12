@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -148,4 +149,24 @@ func hasStageMarkers(source string, overrides ...map[string]any) bool {
 		}
 	}
 	return false
+}
+
+var backtestMinuteInterval = regexp.MustCompile(`^[0-9]+[mh]$`)
+
+// hasMinuteDivergence prefers the Rust engine for minute strategies that use a
+// `*_divergence` indicator (BT #108). The minute definition re-seeds its
+// oscillator from a fixed window at every bar; measured on LEAN's Python
+// runtime that costs about 80 us/bar per indicator (about 8 s for one year of
+// KR 1m bars, about 20 s for US), against well under a second in Rust. This is
+// only an automatic-routing preference: an explicit engine choice still reaches
+// LEAN, which runs the same definition.
+func hasMinuteDivergence(source, interval string) bool {
+	if !backtestMinuteInterval.MatchString(strings.ToLower(strings.TrimSpace(interval))) {
+		return false
+	}
+	s := backtestStrategy(source)
+	return walkBacktestMappings(s["indicators"], func(m map[string]any) bool {
+		id, _ := m["id"].(string)
+		return strings.HasSuffix(id, "_divergence")
+	})
 }
