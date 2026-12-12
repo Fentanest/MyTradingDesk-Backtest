@@ -11,20 +11,16 @@ import (
 
 // Config stores broker credentials and account settings loaded at startup.
 type Config struct {
-	KISApp3      string
-	KISSec3      string
-	KISApp2      string
-	KISSec2      string
-	MyApp        string
-	MySec        string
-	MyHtsId      string
-	MyAcctStock  string
-	MyAcctFuture string
-	MyProd       string
-	MyAgent      string
-	MyToken      string
-	ProdUrl      string
-	ProdWsUrl    string
+	KISApp3   string
+	KISSec3   string
+	KISApp2   string
+	KISSec2   string
+	MyApp     string
+	MySec     string
+	MyAgent   string
+	MyToken   string
+	ProdUrl   string
+	ProdWsUrl string
 }
 
 var dotenvOnce sync.Once
@@ -48,7 +44,7 @@ func LoadConfig() (*Config, error) {
 	// 모의 자격증명은 세지 않는다 — 모의 키만 있는 환경은 "설정 안 됨"이다.
 	// P1: the gateway holds KIS credentials only; Kiwoom/Toss/LS account and
 	// order-default settings were WTS order-path inputs and are no longer read.
-	if cfg.MyApp == "" && cfg.MyAcctStock == "" {
+	if cfg.MyApp == "" {
 		return nil, fmt.Errorf("no broker credentials/account configured via environment or owner secret files")
 	}
 	return &cfg, nil
@@ -107,10 +103,6 @@ func applyEnvOverrides(cfg *Config) {
 	override(&cfg.KISSec2, "KIS_PROD_SEC_2", "KIS_WS_SEC_2")
 	override(&cfg.KISSec3, "KIS_PROD_SEC_3")
 	override(&cfg.MySec, "KIS_PROD_SEC_1", "KIS_PROD_SEC")
-	override(&cfg.MyHtsId, "KIS_HTS_ID")
-	override(&cfg.MyAcctStock, "KIS_PROD_ACCOUNT")
-	override(&cfg.MyAcctFuture, "KIS_PROD_FUTURE_ACCOUNT")
-	override(&cfg.MyProd, "KIS_PRODUCT_CODE")
 	override(&cfg.MyAgent, "KIS_USER_AGENT")
 	override(&cfg.MyToken, "KIS_TOKEN")
 	override(&cfg.ProdUrl, "KIS_PROD_URL")

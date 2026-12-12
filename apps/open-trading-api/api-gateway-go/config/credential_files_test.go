@@ -83,3 +83,13 @@ func TestMK4AdditionalKISOwnerFiles(t *testing.T) {
 		t.Fatal("additional key changed execution credentials")
 	}
 }
+
+func TestLoadConfigRejectsAccountOnlyEnvironment(t *testing.T) {
+	for _, key := range []string{"KIS_PROD_APP_1", "KIS_PROD_APP", "API_GATEWAY_CREDENTIALS_DIR"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("KIS_PROD_ACCOUNT", "00000000")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("LoadConfig must fail when only KIS_PROD_ACCOUNT is set")
+	}
+}

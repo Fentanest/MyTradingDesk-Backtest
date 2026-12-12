@@ -9,6 +9,9 @@ if [[ ! -x "$task_python" ]]; then
   exit 2
 fi
 task_artifacts="$(mktemp -d /tmp/bt-uncover-final.XXXXXX)"
+if [[ "${BT_UNCOVER_KEEP_ARTIFACTS:-0}" != "1" ]]; then
+  trap 'rm -rf -- "$task_artifacts"' EXIT
+fi
 echo "BT_UNCOVER_FINAL_ARTIFACTS=$task_artifacts"
 export PYTHONPATH="$task_root/apps/open-trading-api/backtester${PYTHONPATH:+:$PYTHONPATH}"
 PYTEST_ADDOPTS='' nice -n 15 "$task_python" -m pytest -q \
