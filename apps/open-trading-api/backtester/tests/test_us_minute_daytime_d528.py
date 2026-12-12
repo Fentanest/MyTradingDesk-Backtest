@@ -53,8 +53,7 @@ def test_lean_minute_input_matches_d528_cases(case):
     start = wall(case['start_et'])
     code, trading_date = us_session_at(start)
     assert code == case['expected_session_code']
-    if code != 'closed':  # the contract's trading_date of a closed row is informational only
-        assert trading_date.isoformat() == case['expected_trading_date']
+    assert trading_date.isoformat() == case['expected_trading_date']
     row = dict(start_et=case['start_et'], ohlcv=[1.0, 2.0, 0.5, 1.5, 3.0])
     assert (kept([row], case['minutes'], 'daytime') == [start]) is case['include_when_daytime']
     for window in (None, 'premarket', 'regular', 'after'):

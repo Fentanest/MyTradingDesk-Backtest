@@ -72,7 +72,7 @@
       "start_et": "2026-08-07T20:00:00-04:00",
       "minutes": 5,
       "expected_session_code": "closed",
-      "expected_trading_date": "2026-08-07",
+      "expected_trading_date": "2026-08-08",
       "include_when_daytime": false,
       "include_when_non_daytime": false,
       "note": "Friday 20:00 ET enters weekend closed state for both modes"

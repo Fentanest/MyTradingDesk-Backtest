@@ -1470,11 +1470,7 @@ mod tests {
             let minutes = case["minutes"].as_u64().unwrap() as u32;
             let state = crate::us_session::at(start);
             assert_eq!(state.code, case["expected_session_code"].as_str().unwrap(), "{}", case["id"]);
-            // `us_session::at` (WTS와 같은 코드)는 금요일 20:00 closed 행의 거래일을 토요일로
-            // 돌려주는 반면 계약은 ET 달력일을 적는다 — closed 행의 거래일은 참고용이다.
-            if state.code != crate::us_session::CLOSED {
-                assert_eq!(state.trading_date, case["expected_trading_date"].as_str().unwrap(), "{}", case["id"]);
-            }
+            assert_eq!(state.trading_date, case["expected_trading_date"].as_str().unwrap(), "{}", case["id"]);
             for (window, key, with_daytime) in [("daytime", "include_when_daytime", true), ("regular", "include_when_non_daytime", false)] {
                 let want = case[key].as_bool().unwrap();
                 assert_eq!(us_minute_bar_included(start, minutes, with_daytime), want, "{} {window}", case["id"]);
