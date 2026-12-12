@@ -3,6 +3,7 @@
 다양한 포지션 사이징 방법을 Lean 코드로 변환.
 """
 
+import warnings
 from enum import Enum
 from typing import Any, Dict
 
@@ -34,6 +35,12 @@ class PositionSizer:
         method: SizingMethod = SizingMethod.EQUAL_WEIGHT,
         params: Dict[str, Any] = None,
     ):
+        warnings.warn(
+            "PositionSizer 는 미사용 레거시 모듈입니다 (KELLY 코드의 승률 0.5·손익비 1.5 는 "
+            "실제 통계가 아닌 예시 상수).",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.method = method
         self.params = params or {}
     
@@ -122,7 +129,7 @@ class PositionSizer:
         
         elif self.method == SizingMethod.KELLY:
             # 단순화된 켈리 (실제 계산은 승률/손익비 필요)
-            return '''# 켈리 공식 (단순화)
+            return '''# 켈리 공식 (단순화, deprecated: 아래 상수는 예시값이며 실제 통계가 아님)
             # 실제 구현 시 과거 거래 데이터 필요
             win_rate = 0.5  # 예상 승률
             win_loss_ratio = 1.5  # 예상 손익비

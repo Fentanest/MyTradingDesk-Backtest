@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from html import escape
 from typing import Any, Dict, List, Tuple
 
@@ -17,6 +18,9 @@ def render_backtest_report(title: str, result_data: Dict[str, Any]) -> str:
     trades = result_data.get("trades", [])
     if not isinstance(trades, list):
         trades = []
+
+    currency = _detect_currency(result_data)
+    money = partial(_money, currency=currency)
 
     return f"""<!doctype html>
 <html lang="ko">
@@ -78,9 +82,9 @@ def render_backtest_report(title: str, result_data: Dict[str, Any]) -> str:
     <p>{escape(str(result_data.get("start_date", "")))} ~ {escape(str(result_data.get("end_date", "")))} · {escape(", ".join(result_data.get("symbols", [])))}</p>
 
     <section class="grid">
-      {_metric_card("초기 자본", _won(result_data.get("initial_capital", 0)))}
-      {_metric_card("최종 자본", _won(result_data.get("final_capital", 0)))}
-      {_metric_card("순이익", _won(result_data.get("net_profit", 0)), signed=True)}
+      {_metric_card("초기 자본", money(result_data.get("initial_capital", 0)))}
+      {_metric_card("최종 자본", money(result_data.get("final_capital", 0)))}
+      {_metric_card("순이익", money(result_data.get("net_profit", 0)), signed=True)}
       {_metric_card("총 수익률", _pct(result_data.get("net_profit_percent", 0)), signed=True)}
       {_metric_card("샤프 비율", _num(risk.get("sharpe_ratio", 0), 4))}
       {_metric_card("최대 낙폭", _pct(basic.get("max_drawdown", 0)))}
@@ -101,11 +105,11 @@ def render_backtest_report(title: str, result_data: Dict[str, Any]) -> str:
         <tbody>
           <tr><th>연환산 수익률</th><td>{_pct(basic.get("annual_return", 0))}</td></tr>
           <tr><th>승률</th><td>{_pct(trading.get("win_rate", 0))}</td></tr>
-          <tr><th>평균 이익</th><td>{_won(trading.get("avg_win", 0), signed=True)}</td></tr>
-          <tr><th>평균 손실</th><td>{_won(trading.get("avg_loss", 0), signed=True)}</td></tr>
+          <tr><th>평균 이익</th><td>{money(trading.get("avg_win", 0), signed=True)}</td></tr>
+          <tr><th>평균 손실</th><td>{money(trading.get("avg_loss", 0), signed=True)}</td></tr>
           <tr><th>손익비</th><td>{_num(trading.get("profit_loss_ratio", 0), 4)}</td></tr>
-          <tr><th>기대값</th><td>{_won(trading.get("expectancy", 0), signed=True)}</td></tr>
-          <tr><th>총 수수료</th><td>{_won(other.get("total_fees", 0))}</td></tr>
+          <tr><th>기대값</th><td>{money(trading.get("expectancy", 0), signed=True)}</td></tr>
+          <tr><th>총 수수료</th><td>{money(other.get("total_fees", 0))}</td></tr>
           <tr><th>포트폴리오 회전율</th><td>{_num(other.get("portfolio_turnover", 0), 4)}</td></tr>
         </tbody>
       </table>
@@ -113,7 +117,7 @@ def render_backtest_report(title: str, result_data: Dict[str, Any]) -> str:
 
     <section class="panel">
       <h2>거래 내역</h2>
-      {_render_trades(trades)}
+      {_render_trades(trades, currency)}
     </section>
   </div>
 </body>
@@ -174,7 +178,7 @@ def _render_curve_svg(
     return "".join(svg)
 
 
-def _render_trades(trades: List[Any]) -> str:
+def _render_trades(trades: list[Any], currency: str = "KRW") -> str:
     if not trades:
         return '<p class="empty">거래 내역이 없습니다.</p>'
 
@@ -183,14 +187,14 @@ def _render_trades(trades: List[Any]) -> str:
         if not isinstance(trade, dict):
             continue
         profit = trade.get("profit")
-        profit_text = "-" if profit is None else _won(profit, signed=True)
+        profit_text = "-" if profit is None else _money(profit, signed=True, currency=currency)
         rows.append(
             "<tr>"
             f"<td class=\"mono\">{escape(str(trade.get('time', '')))}</td>"
             f"<td>{escape(str(trade.get('symbol', '')))}</td>"
             f"<td>{escape(str(trade.get('direction', '')))}</td>"
             f"<td>{escape(str(trade.get('quantity', '')))}</td>"
-            f"<td>{escape(_won(trade.get('price', 0)))}</td>"
+            f"<td>{escape(_money(trade.get('price', 0), currency=currency))}</td>"
             f"<td>{escape(profit_text)}</td>"
             "</tr>"
         )
@@ -222,9 +226,26 @@ def _ensure_mapping(value: Any) -> Dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _won(value: Any, signed: bool = False) -> str:
+def _detect_currency(result_data: dict[str, Any]) -> str:
+    """결과 payload 에서 통화 판별: USD(미장) 또는 KRW(기본)."""
+    assumptions = _ensure_mapping(result_data.get("assumptions"))
+    input_settings = _ensure_mapping(result_data.get("input_settings"))
+    currency = assumptions.get("currency") or result_data.get("currency")
+    if str(currency or "").upper() == "USD":
+        return "USD"
+    for source in (assumptions, result_data, input_settings):
+        if str(source.get("market") or "").lower() in ("us", "usa", "nasdaq", "nyse"):
+            return "USD"
+    return "KRW"
+
+
+def _money(value: Any, signed: bool = False, currency: str = "KRW") -> str:
     number = _float(value)
-    text = f"₩{abs(number):,.0f}" if abs(number) >= 100 else f"₩{abs(number):,.2f}"
+    symbol = "$" if currency == "USD" else "₩"
+    if currency == "USD" or abs(number) < 100:
+        text = f"{symbol}{abs(number):,.2f}"
+    else:
+        text = f"{symbol}{abs(number):,.0f}"
     if signed and number > 0:
         return f"+{text}"
     if signed and number < 0:
