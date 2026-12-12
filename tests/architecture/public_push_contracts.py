@@ -78,12 +78,25 @@ def test_wts_keys_and_unknown_keys_fail_closed():
     assert run(["--classify-key", "bad key"]).returncode == 2
 
 
+def test_classify_works_outside_git(tmp_path):
+    out = run(["--classify-key", "KIS_PROD_APP_1"], cwd=tmp_path)
+    assert (out.returncode, out.stdout.strip()) == (0, "secret")
+
+
 # --- 합성 git 저장소 E2E ---------------------------------------------------
 
 LEAKS = {
     "KIS_PROD_APP_1": "FAKEkisAppTokenA1b2C3",
+    "KIS_PROD_APP_2": "FAKEkisAppTokenB4d5E6",
+    "KIS_PROD_APP_3": "FAKEkisAppTokenC7f8G9",
     "KIS_PROD_SEC_1": "Zq+(x)|y?{w}9fakeSecret",
+    "KIS_PROD_SEC_2": "fakeKisSecretTwo+/abc1234",
+    "KIS_PROD_SEC_3": "fakeKisSecretThree9876xy",
+    "LS_PROD_APP_1": "FAKElsAppKeyOne112233",
     "LS_PROD_APP_2": "/fakeBase64Slash+AbC123==",
+    "LS_PROD_APP_3": "FAKElsAppKeyThree445566",
+    "LS_PROD_SEC_1": "fake-ls-secret-one-1122",
+    "LS_PROD_SEC_2": "fake-ls-secret-two-3344",
     "LS_PROD_SEC_3": "fake-ls-secret-9876543210",
     "FINNHUB_API_KEY": "fakefinnhubkey12345",
     "SEC_API_USER_AGENT": "Fake Agent fake.person@fake-invalid.test",
