@@ -57,24 +57,44 @@ export async function runCustomBacktest(
 /**
  * 저장된 백테스트 작업 목록 조회
  */
-export async function listBacktestJobs(): Promise<{ success: boolean; data: BacktestJobStatus[] }> {
-  return apiGet("/api/backtest/jobs");
+export async function listBacktestJobs(
+  _limit?: number,
+  opts?: { signal?: AbortSignal },
+): Promise<{ success: boolean; data: BacktestJobStatus[] }> {
+  return apiGet("/api/backtest/jobs", { signal: opts?.signal });
 }
 
 /**
  * 백테스트 작업 상태 조회
  */
 export async function getBacktestJobStatus(
-  jobId: string
+  jobId: string,
+  opts?: { signal?: AbortSignal },
 ): Promise<{ success: boolean; data?: BacktestJobStatus; message?: string }> {
-  return apiGet(`/api/backtest/${encodeURIComponent(jobId)}/status`);
+  return apiGet(`/api/backtest/${encodeURIComponent(jobId)}/status`, { signal: opts?.signal });
 }
 
 /**
  * 백테스트 작업 결과 조회
  */
-export async function getBacktestJobResult(jobId: string): Promise<BacktestResponse> {
-  return apiGet(`/api/backtest/${encodeURIComponent(jobId)}/result`);
+export async function getBacktestJobResult(
+  jobId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<BacktestResponse> {
+  return apiGet(`/api/backtest/${encodeURIComponent(jobId)}/result`, { signal: opts?.signal });
+}
+
+function abortError(): Error {
+  return new DOMException("백테스트 대기가 취소되었습니다.", "AbortError");
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
+    const onAbort = () => { clearTimeout(timer); reject(abortError()); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export async function waitForBacktestJobResult(
@@ -83,14 +103,17 @@ export async function waitForBacktestJobResult(
     pollIntervalMs?: number;
     timeoutMs?: number;
     onStatus?: (status: BacktestJobStatus) => void;
+    signal?: AbortSignal;
   }
 ): Promise<BacktestResponse> {
   const pollIntervalMs = options?.pollIntervalMs ?? 2000;
   const timeoutMs = options?.timeoutMs ?? 10 * 60 * 1000;
+  const signal = options?.signal;
   const startedAt = Date.now();
 
   while (Date.now() - startedAt < timeoutMs) {
-    const status = await getBacktestJobStatus(jobId);
+    if (signal?.aborted) throw abortError();
+    const status = await getBacktestJobStatus(jobId, { signal });
     if (!status.success || !status.data) {
       throw new Error(status.message || "백테스트 상태를 확인할 수 없습니다.");
     }
@@ -98,14 +121,14 @@ export async function waitForBacktestJobResult(
     options?.onStatus?.(status.data);
 
     if (status.data.state === "completed") {
-      return getBacktestJobResult(jobId);
+      return getBacktestJobResult(jobId, { signal });
     }
 
     if (status.data.state === "failed") {
       throw new Error(status.data.error || status.message || "백테스트가 실패했습니다.");
     }
 
-    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    await abortableSleep(pollIntervalMs, signal);
   }
 
   throw new Error("백테스트 결과 대기 시간이 초과되었습니다.");

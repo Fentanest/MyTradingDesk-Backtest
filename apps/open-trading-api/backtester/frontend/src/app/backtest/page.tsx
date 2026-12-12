@@ -18,10 +18,11 @@
 
 import { consumeHandoff, sourceHash } from "@/lib/strategy-editor/handoff";
 import { parseYamlToBuilderState } from "@/lib/strategy-editor/document";
-import { StrategyCheckDetails } from "@/components/backtest/StrategyCheckDetails";
+import { StrategyCheckDetails, strategyCheckErrorSummary } from "@/components/backtest/StrategyCheckDetails";
 import { RuntimeParamInputs } from "@/components/strategy-editor/RuntimeParamInputs";
 import { getStrategyYaml } from "@/lib/api/strategies";
 import { checkBacktest } from "@/lib/api/backtest";
+import { DEFAULT_INITIAL_CAPITAL, canSubmitBacktest, isValidInitialCapital, safeReturnPct } from "@/lib/api/bt99-guards";
 import type { BacktestRequest } from "@/types/backtest";
 import type { StrategyCheckResult } from "@/types/file";
 import { benchmarkSeriesForResult, resultMarketDisplay } from "@/lib/api/backtest-benchmark";
@@ -342,7 +343,7 @@ function buildBacktestChartData(
       const point: ChartDataPoint = {
         date,
         value: lastEquity,
-        returnPct: ((lastEquity - initialCapital) / initialCapital) * 100,
+        returnPct: safeReturnPct(lastEquity, initialCapital),
         benchmarkPct,
         benchmark: benchmarkValue,
         drawdown: peak > 0 ? ((lastEquity - peak) / peak) * 100 : 0,
@@ -839,10 +840,20 @@ export default function BacktestPage() {
     writeActiveBacktestJob(saved.run_id);
   }, []);
 
+  const jobAbortRef = useRef<AbortController | null>(null);
+  const jobSeqRef = useRef(0);
+  useEffect(() => () => { jobAbortRef.current?.abort(); }, []);
+
   const resolveBacktestJob = useCallback(
     async (jobId: string, options?: { restoring?: boolean }) => {
       const restoring = options?.restoring ?? false;
       let shouldClearStoredJob = false;
+      jobAbortRef.current?.abort();
+      const controller = new AbortController();
+      jobAbortRef.current = controller;
+      const signal = controller.signal;
+      const seq = ++jobSeqRef.current;
+      const stale = () => signal.aborted || seq !== jobSeqRef.current;
 
       setIsRunning(true);
       setJobProgress(5);
@@ -853,7 +864,8 @@ export default function BacktestPage() {
       );
 
       try {
-        const statusResponse = await getBacktestJobStatus(jobId);
+        const statusResponse = await getBacktestJobStatus(jobId, { signal });
+        if (stale()) return;
         if (!statusResponse.success || !statusResponse.data) {
           throw new Error(
             userMessage(statusResponse, "백테스트 상태를 확인할 수 없습니다."),
@@ -865,7 +877,8 @@ export default function BacktestPage() {
         setJobStatusMessage(getJobStatusMessage(initialStatus));
 
         if (initialStatus.state === "completed") {
-          const finalResponse = await getBacktestJobResult(jobId);
+          const finalResponse = await getBacktestJobResult(jobId, { signal });
+          if (stale()) return;
           if (finalResponse.success && finalResponse.data) {
             // Keep the completed job id: returning to this page reopens its result.
             restoreResult(finalResponse.data);
@@ -884,11 +897,14 @@ export default function BacktestPage() {
         }
 
         const finalResponse = await waitForBacktestJobResult(jobId, {
+          signal,
           onStatus: (status) => {
+            if (stale()) return;
             setJobProgress(Math.min(Math.max(status.progress || 5, 5), 100));
             setJobStatusMessage(getJobStatusMessage(status));
           },
         });
+        if (stale()) return;
         if (finalResponse.success && finalResponse.data) {
           restoreResult(finalResponse.data);
           setError(null);
@@ -899,9 +915,11 @@ export default function BacktestPage() {
           userMessage(finalResponse, "백테스트 결과 데이터가 비어 있습니다"),
         );
       } catch (e) {
+        if (stale() || (e instanceof DOMException && e.name === "AbortError")) return;
         if (e instanceof ApiError && [404, 410].includes(e.statusCode)) shouldClearStoredJob = true;
         setError(userMessage(e, "백테스트를 완료하지 못했습니다."));
       } finally {
+        if (stale()) return;
         if (shouldClearStoredJob) {
           clearActiveBacktestJob();
         }
@@ -934,8 +952,9 @@ export default function BacktestPage() {
 
   // 백테스트 실행
   const handleRun = useCallback(async () => {
-    const invalid = !selectedId && !importedYaml ? "전략을 선택하세요." : !selectedStocks.length ? "종목을 선택하세요." : !broker ? "증권사를 선택하세요." : !startDate || !endDate ? "시작일과 종료일을 선택하세요." : startDate > endDate ? "시작일은 종료일보다 늦을 수 없습니다." : null;
+    const invalid = !selectedId && !importedYaml ? "전략을 선택하세요." : !selectedStocks.length ? "종목을 선택하세요." : !broker ? "증권사를 선택하세요." : !isValidInitialCapital(initialCapital) ? "초기 자본은 0보다 큰 숫자여야 합니다." : !startDate || !endDate ? "시작일과 종료일을 선택하세요." : startDate > endDate ? "시작일은 종료일보다 늦을 수 없습니다." : null;
     if (invalid) { setError(invalid); return; }
+    jobAbortRef.current?.abort(); jobSeqRef.current += 1;
 
     setIsRunning(true);
     setJobProgress(5);
@@ -980,11 +999,13 @@ export default function BacktestPage() {
       }
       setSupport(checked);
       if (checked.document?.valid !== true) {
-        throw new Error(checked.document?.first_error?.message ?? checked.execution?.first_error?.message ??
+        const firstError = checked.document?.first_error ?? checked.execution?.first_error;
+        throw new Error(firstError?.code && !/[가-힣]/.test(firstError.message ?? "") ? strategyCheckErrorSummary(firstError, firstError === checked.document?.first_error) : firstError?.message ??
           "전략 사전 확인 결과를 받지 못했습니다. 연결 상태를 확인해 주세요.");
       }
       if (checked.execution?.status !== "supported") {
-        throw new Error(checked.execution?.first_error?.message ??
+        const executionError = checked.execution?.first_error;
+        throw new Error(executionError?.code && !/[가-힣]/.test(executionError.message ?? "") ? strategyCheckErrorSummary(executionError, false) : executionError?.message ??
           "실행 가능 여부를 확인하지 못했습니다. 설정과 연결을 확인해 주세요.");
       }
 
@@ -1173,7 +1194,7 @@ export default function BacktestPage() {
     }));
   }, [chartData, result]);
 
-  const canRun = activeYaml && (selectedId || importedYaml) && selectedStocks.length > 0 && Boolean(startDate && endDate && startDate <= endDate);
+  const canRun = canSubmitBacktest({ activeYaml, selectedId, importedYaml, selectedStocks, startDate, endDate, broker, initialCapital });
   const usesRequestWindow = Boolean(result && resultEngine(result) === "rust");
   const handleCompare = useCallback(async () => {
     if (!result || !compareJobId.trim()) return;
@@ -1549,6 +1570,8 @@ export default function BacktestPage() {
                     const next = event.target.value as "kr" | "us";
                     setSelectedStocks([]);
                     setMarket(next);
+                    setInitialCapital(DEFAULT_INITIAL_CAPITAL[next]);
+                    endDateEdited.current = false;
                   }}
                   className="ds-select"
                 >

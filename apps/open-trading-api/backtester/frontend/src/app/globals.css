@@ -843,6 +843,9 @@ body {
   .ds-backtester-main:has(.ds-backtest-mobile-run-bar) .ds-backtest-workbench {
     padding-bottom: calc(var(--backtest-run-bar-height, 202px) + var(--ds-mobile-nav-h) + 2 * var(--ds-space-md));
   }
+  .ds-backtester-footer {
+    padding-bottom: calc(var(--ds-mobile-nav-h) + env(safe-area-inset-bottom) + 16px);
+  }
   .ds-sidebar.ds-backtester-sidebar {
     display: none;
   }
@@ -894,6 +897,7 @@ body {
 
   .ds-backtest-workbench {
     padding: var(--ds-space-md);
+    padding-bottom: calc(var(--ds-mobile-nav-h) + 76px + env(safe-area-inset-bottom));
   }
 
   .ds-backtest-page-head {

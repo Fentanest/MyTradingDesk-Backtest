@@ -4,7 +4,9 @@ import fs from "node:fs";
 import ts from "typescript";
 import { ApiError } from "./client";
 import { userMessage } from "./user-message";
+import { isValidInitialCapital } from "./bt99-guards";
 import { resolveBacktestSession, resolveBacktestVenue } from "./backtest-run-check";
+import { strategyCheckErrorSummary } from "../../components/backtest/StrategyCheckDetails";
 
 // Run the real page code (same extraction approach as qa-b-fix-a.test.ts).
 const source = fs.readFileSync(new URL("../../app/backtest/page.tsx", import.meta.url), "utf8");
@@ -40,6 +42,7 @@ test("LIVE3 N03 completed result keeps the stored job, a failed job clears it", 
     const noop = () => {};
     const bindings = {
       userMessage, ApiError,
+      jobAbortRef: { current: null }, jobSeqRef: { current: 0 },
       getBacktestJobStatus: async () => ({ success: true, data: { state: item.state, progress: 50, error: "실패" } }),
       getBacktestJobResult: async () => ({ success: true, data: result }),
       waitForBacktestJobResult: async () => ({ success: true, data: result }),
@@ -77,7 +80,7 @@ test("LIVE3 F1 a pending new submission no longer points at the previous complet
   const resolved: string[] = [];
   const noop = () => {};
   const bindings: Record<string, unknown> = {
-    ...store, userMessage, resolveBacktestVenue, resolveBacktestSession,
+    ...store, userMessage, resolveBacktestVenue, resolveBacktestSession, strategyCheckErrorSummary,
     selectedId: "sma", importedYaml: null, selectedStocks: ["AAPL"], startDate: "2026-09-01", endDate: "2026-09-03",
     broker: "kis_bankis", commissionRate: "", taxRate: "", slippage: "", market: "us", usSession: "regular", venue: "krx",
     interval: "1d", initialCapital: 100000, oosFractionPct: 30, bootstrapSamples: 1000, validationSeed: 42,
@@ -90,6 +93,7 @@ test("LIVE3 F1 a pending new submission no longer points at the previous complet
     setSupport: noop,
     runBacktest: () => new Promise(resolve => { release = resolve; submitted(); }),
     runCustomBacktest: () => { throw new Error("not used"); },
+    isValidInitialCapital, jobAbortRef: { current: null }, jobSeqRef: { current: 0 },
     resolveBacktestJob: async (jobId: string) => { resolved.push(jobId); },
     setIsRunning: noop, setJobProgress: noop, setJobStatusMessage: noop, setError: noop, setResult: noop,
     setComparison: noop, setComparisonError: noop,

@@ -1,6 +1,6 @@
 import type { StrategyCheckError } from "@/types/file";
 
-function errorSummary(error: StrategyCheckError, document: boolean): string {
+export function strategyCheckErrorSummary(error: StrategyCheckError, document: boolean): string {
   const locations: [string, string][] = [
     ["metadata.name", "전략 정보의 전략 이름"], ["metadata", "전략 정보"],
     ["strategy.graph.entrypoints", "평가 시점"], ["strategy.graph", "노드·연결"],
@@ -42,7 +42,7 @@ export function StrategyCheckDetails({ documentError, executionError }: {
   if (!documentError && !executionError) return null;
   return <details>
     <summary>오류 상세</summary>
-    <ul>{[documentError, executionError].map((error, index) => error && <li key={index}>{errorSummary(error, index === 0)}</li>)}</ul>
+    <ul>{[documentError, executionError].map((error, index) => error && <li key={index}>{strategyCheckErrorSummary(error, index === 0)}</li>)}</ul>
     <details>
       <summary>기술 정보 보기</summary>
       {[documentError, executionError].map((error, index) => error && <pre key={index} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(error, null, 2)}</pre>)}
