@@ -3453,3 +3453,108 @@ fn dir_read_and_sha256_survive_concurrent_atomic_replace_while_rejecting_hardlin
         ErrorKind::StorageUnavailable
     );
 }
+
+#[test]
+fn bt69_new_coordinate_commit_fsync_count_cut_by_60_percent() {
+    let t = Temp::new();
+    let h = owner(&t);
+    materialize(&t, 1, &logical());
+    let permit = h.try_new_write().unwrap();
+    paths::FSYNC_COUNT.with(|c| c.set(0));
+    let commit = writer::apply_wal_rows(
+        t.path().to_str().unwrap(),
+        "candle-store/krx/D/777777.csv",
+        &[row(1_788_220_800)],
+        None,
+        "bt69-fsync",
+        &new_sha('f'),
+        &permit,
+    )
+    .unwrap();
+    assert!(commit.metrics.new_coordinate);
+    let n = paths::FSYNC_COUNT.with(|c| c.get());
+    eprintln!("BT69_FSYNC_COUNT={n}");
+    // Baseline before BT #69 (sync_file_chain after every immutable write):
+    // 79 fsyncs per new-coordinate commit. Require at least a 60% cut.
+    const BASELINE: usize = 79;
+    assert!(n * 10 <= BASELINE * 4, "fsync count {n} vs baseline {BASELINE}");
+    assert!(n > 0);
+}
+
+#[test]
+fn bt69_concurrent_kr_us_new_coordinate_commits_complete_without_races() {
+    let t = Temp::new();
+    let h = owner(&t);
+    materialize(&t, 1, &logical());
+    let root = t.path().to_str().unwrap().to_owned();
+    const PER_MARKET: usize = 12;
+    let mut latencies: Vec<std::time::Duration> = Vec::new();
+    let mut coordinates: Vec<String> = Vec::new();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = ["krx", "us"]
+            .into_iter()
+            .enumerate()
+            .map(|(m, market)| {
+                let (h, root) = (h.clone(), root.clone());
+                scope.spawn(move || {
+                    let mut out = Vec::new();
+                    for i in 0..PER_MARKET {
+                        let coordinate = format!("candle-store/{market}/D/{:06}.csv", 900_000 + i);
+                        let permit = loop {
+                            match h.try_new_write() {
+                                Ok(permit) => break permit,
+                                Err(e) if e.kind == ErrorKind::GenerationBusy => {
+                                    std::thread::sleep(std::time::Duration::from_millis(1))
+                                }
+                                Err(e) => panic!("{e:?}"),
+                            }
+                        };
+                        let started = std::time::Instant::now();
+                        let commit = writer::apply_wal_rows(
+                            &root,
+                            &coordinate,
+                            &[row(1_788_220_800)],
+                            None,
+                            &format!("bt69-conc-{m}-{i}"),
+                            &new_sha(char::from_digit(((m * PER_MARKET + i) % 16) as u32, 16).unwrap()),
+                            &permit,
+                        )
+                        .unwrap();
+                        assert!(commit.metrics.new_coordinate);
+                        out.push((coordinate, started.elapsed()));
+                    }
+                    out
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (coordinate, elapsed) in worker.join().unwrap() {
+                coordinates.push(coordinate);
+                latencies.push(elapsed);
+            }
+        }
+    });
+    latencies.sort();
+    let p95 = latencies[(latencies.len() * 95 / 100).min(latencies.len() - 1)];
+    let p50 = latencies[latencies.len() / 2];
+    let probe = std::fs::File::create(t.path().join("bt69-probe")).unwrap();
+    let probe_started = std::time::Instant::now();
+    probe.sync_all().unwrap();
+    eprintln!(
+        "BT69_CONCURRENT_P50_MS={} P95_MS={} EMPTY_FILE_FSYNC_MS={}",
+        p50.as_millis(),
+        p95.as_millis(),
+        probe_started.elapsed().as_millis()
+    );
+    let view = h.try_read_view().unwrap();
+    for coordinate in &coordinates {
+        assert!(view.coordinate(coordinate).is_ok(), "{coordinate}");
+    }
+    assert_eq!(
+        view.root().unwrap().metadata_generation,
+        1 + (2 * PER_MARKET) as u64
+    );
+    // Hang guard only: absolute latency depends on host disk load and is
+    // reported (not asserted) in the BT #69 report.
+    assert!(p95 < std::time::Duration::from_secs(10), "p95 {p95:?}");
+}

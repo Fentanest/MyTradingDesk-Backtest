@@ -119,6 +119,7 @@ pub(super) fn persist(
         root: blob(&metadata.root_path, &metadata.root_bytes),
         active: blob("ACTIVE.json", &metadata.active_bytes),
     };
+    let mut written: Vec<String> = Vec::new();
     // A durable reservation protects a candidate even before its final root is
     // written. Never delete reservations/partial intents by name or age.
     for (path, bytes, cap) in [
@@ -148,17 +149,22 @@ pub(super) fn persist(
             handle.caps.max_metadata_root_bytes,
         ),
     ] {
-        write_immutable(handle, &path, bytes, cap)?;
-        handle.namespace.sync_file_chain(&path, handle.uid)?;
+        write_immutable_deferred(handle, &path, bytes, cap)?;
+        written.push(path);
     }
+    // Every blob is durable (file fsynced) and every directory on their
+    // chains is synced once, before the intent that names them is written.
+    let refs: Vec<&str> = written.iter().map(String::as_str).collect();
+    handle.namespace.sync_dirs_of(&refs)?;
+    // The intent's ancestors are already durable; the atomic write syncs its
+    // own parent after the rename.
     let path = format!("{dir}/intent.json");
     write_immutable(
         handle,
         &path,
         &encode(&intent)?,
         handle.caps.max_metadata_root_bytes,
-    )?;
-    handle.namespace.sync_file_chain(&path, handle.uid)
+    )
 }
 
 /// The caller holds the canonical CSV lock, as for WAL append and recovery.
