@@ -5,9 +5,9 @@ import { INGESTION_TIMEFRAMES, SUMMARY_POLL_INTERVAL_MS, collectorStatusSummary,
 const idle = { hasToken: true, busy: false };
 const evidence = (over: Record<string, unknown> = {}) => ({ coverage_complete: false, coverage_state: "incomplete", reason: null, validation: "not_performed", ...over });
 
-test("주기 필터는 5m~240m 를 포함한 12종이다", () => {
-  assert.equal(INGESTION_TIMEFRAMES.length, 12);
-  for (const tf of ["5m", "60m", "240m"]) assert.ok((INGESTION_TIMEFRAMES as readonly string[]).includes(tf));
+test("주기 필터는 5m~240m(10m 포함) 13종이다", () => {
+  assert.equal(INGESTION_TIMEFRAMES.length, 13);
+  for (const tf of ["5m", "10m", "60m", "240m"]) assert.ok((INGESTION_TIMEFRAMES as readonly string[]).includes(tf));
 });
 
 test("요약 폴링은 15초 신선도 창보다 짧다", () => assert.ok(SUMMARY_POLL_INTERVAL_MS < 15_000));

@@ -59,7 +59,7 @@ test("BT70-B1 수집 현황: 무토큰 안내·단독 재개·주기 필터·범
   expect(c.status).toBe(0);
 
   const timeframe = page.getByLabel("수집 항목 봉 주기");
-  for (const value of ["5m", "60m", "240m"]) await expect(timeframe.locator(`option[value="${value}"]`)).toHaveCount(1);
+  for (const value of ["5m", "10m", "60m", "240m"]) await expect(timeframe.locator(`option[value="${value}"]`)).toHaveCount(1);
 
   await expect(page.getByText("범위 초과 · 미검증")).toBeVisible();
   await expect(page.getByText("넓은 조회 범위로 디스크 대조를 생략했습니다(실제 결손 아님)")).toBeVisible();

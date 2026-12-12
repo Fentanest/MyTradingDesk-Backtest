@@ -76,6 +76,7 @@ export function CandleIngestionPanel() {
   const [collectorBusy, setCollectorBusy] = useState(false);
   const [collectorTick, setCollectorTick] = useState(0);
   const [collectorNotice, setCollectorNotice] = useState("");
+  const [collectorError, setCollectorError] = useState("");
   const expectedFilterKey = useRef("");
 
   const nameOf = useSymbolNames([
@@ -106,7 +107,7 @@ export function CandleIngestionPanel() {
     const controller = new AbortController();
     void refresh(controller.signal);
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refresh();
+      if (document.visibilityState === "visible") void refresh(controller.signal);
     }, SUMMARY_POLL_INTERVAL_MS);
     return () => {
       controller.abort();
@@ -186,19 +187,20 @@ export function CandleIngestionPanel() {
   // 15초 신선도 창이 지나 「다시 수집」이 침묵 비활성되지 않도록 첫 페이지를 배경 갱신한다.
   useEffect(() => {
     if (expectedGate !== "ready" || retryBusy !== "") return;
+    const controller = new AbortController();
     const timer = window.setInterval(() => {
-      if (expCur.current === undefined && document.visibilityState === "visible") void loadExpected(undefined, undefined, true);
+      if (expCur.current === undefined && document.visibilityState === "visible") void loadExpected(undefined, controller.signal, true);
     }, EXPECTED_AUTO_REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(timer);
+    return () => { controller.abort(); window.clearInterval(timer); };
   }, [loadExpected, expectedGate, retryBusy]);
 
   // 운영자 토큰이 있을 때만 수집기 상태를 읽는다. 배경 갱신은 기존 상태를 지우지 않는다.
   useEffect(() => {
-    if (!operatorToken) { setCollectors(null); setCollectorsObserved(0); return; }
+    if (!operatorToken) { setCollectors(null); setCollectorsObserved(0); setCollectorError(""); return; }
     const controller = new AbortController();
     const load = () => getCollectors(operatorToken, controller.signal)
-      .then(next => { if (!controller.signal.aborted) { setCollectors(next); setCollectorsObserved(performance.now()); } })
-      .catch(cause => { if (!controller.signal.aborted) { setCollectorsObserved(0); setCollectorNotice(formatOperatorError(cause)); } });
+      .then(next => { if (!controller.signal.aborted) { setCollectors(next); setCollectorsObserved(performance.now()); setCollectorError(""); } })
+      .catch(cause => { if (!controller.signal.aborted) { setCollectorsObserved(0); setCollectorError(formatOperatorError(cause)); } });
     void load();
     const timer = window.setInterval(() => { if (document.visibilityState === "visible") void load(); }, SUMMARY_POLL_INTERVAL_MS);
     return () => { controller.abort(); window.clearInterval(timer); };
@@ -355,6 +357,7 @@ export function CandleIngestionPanel() {
         <section className="ds-card" style={sectionStyle}>
           <h2 style={{ margin: 0 }}>수집기 제어</h2>
           <CollectorControlBar hasToken={operatorToken !== ""} collectors={collectors} fresh={collectorsObserved > 0 && performance.now() - collectorsObserved < 15000} busy={collectorBusy} summaryPausedFallback={!observationFreshness.readFailed && summaryShowsPaused(status)} onDrain={() => void runCollector("drain")} onResume={() => void runCollector("resume")} onRefresh={() => setCollectorTick(t => t + 1)} />
+          {collectorError ? <p role="alert" className="ds-negative" style={secondary}>{collectorError}</p> : null}
           {collectorNotice ? <p role="status" style={secondary}>{collectorNotice}</p> : null}
         </section>
 

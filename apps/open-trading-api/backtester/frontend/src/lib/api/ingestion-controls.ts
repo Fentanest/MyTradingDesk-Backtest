@@ -5,7 +5,7 @@
  */
 import { coordinateStateLabel, type ObservationView } from "./ingestion-observability";
 
-export const INGESTION_TIMEFRAMES = ["D", "W", "M", "Y", "1m", "3m", "5m", "15m", "30m", "60m", "120m", "240m"] as const;
+export const INGESTION_TIMEFRAMES = ["D", "W", "M", "Y", "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"] as const;
 /** 15초 신선도 창(`projection_age_ms + elapsed > 15_000`)보다 충분히 짧아야 한다. */
 export const SUMMARY_POLL_INTERVAL_MS = 5_000;
 export const EXPECTED_AUTO_REFRESH_INTERVAL_MS = 10_000;
