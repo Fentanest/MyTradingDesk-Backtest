@@ -43,6 +43,8 @@ function fixtureFor(method: string, url: URL) {
   if (pathname === "/api/candles/provider-bad-rows/summary") return { kind: "fixture" as const, response: json({ schema_version: 2, unhandled_gap_count: 0, approved_excluded_gap_count: 0, unhandled_count: 0, approved_count: 0, resolved_count: 0 }) };
   // 수집 현황 화면의 보류 좌표 패널: 보류 없음. 보류 목록이 필요한 spec 은 자체 page.route 가 우선한다.
   if (pathname === "/api/candles/ingestion/coordinates") return { kind: "fixture" as const, response: json({ schema_version: 1, population: "retained_coordinate_states", owner: url.searchParams.get("owner"), snapshot_id: "n13-empty", observed_at: "2026-11-03T01:00:00Z", total: 0, returned_count: 0, next_cursor: null, rows: [] }) };
+  // 수집 현황 화면의 주기별 진행률: 빈 정상 응답. 값이 필요한 spec 은 자체 page.route 가 우선한다.
+  if (pathname === "/api/candles/ingestion/timeframe-progress") return { kind: "fixture" as const, response: json({ schema_version: 1, observed_at: "2026-12-12T00:00:00Z", cached: false, markets: [] }) };
   const denied = deniedReadOwners.find(([pattern]) => pattern.test(pathname));
   if (denied) return { kind: "denied-read" as const, pathname, owner: denied[1] };
   return { kind: "unknown" as const, pathname };

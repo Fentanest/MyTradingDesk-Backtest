@@ -83,6 +83,7 @@ mod dsl;
 mod graph_runtime;
 mod ingestion_coordinates;
 mod ingestion_observability;
+mod ingestion_progress;
 // E1's provider-neutral store reader is the only historical read/miss boundary.
 // Consumers remain crate-private so the path cannot become an unaudited broker API.
 mod generated_intraday_bundle;
@@ -538,6 +539,10 @@ async fn engine_main() -> i32 {
         .route(
             "/api/candles/ingestion/summary",
             get(ingestion_observability::summary_http_handler),
+        )
+        .route(
+            "/api/candles/ingestion/timeframe-progress",
+            get(ingestion_progress::handler),
         )
         .route(
             "/api/candles/ingestion/requests",

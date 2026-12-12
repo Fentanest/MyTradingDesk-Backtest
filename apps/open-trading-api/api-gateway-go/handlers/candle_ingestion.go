@@ -466,7 +466,7 @@ func RegisterCandleIngestion(g fiber.Router, d *Deps) {
 // RegisterCandleIngestionPublic exposes only status and registration. The E-CTL
 // start/pause/resume/restart methods remain core-process private in P4a.
 func RegisterCandleIngestionPublic(g fiber.Router, d *Deps) {
-	for _, name := range []string{"summary", "requests", "coordinates", "expected-coordinates"} {
+	for _, name := range []string{"summary", "timeframe-progress", "requests", "coordinates", "expected-coordinates"} {
 		g.Get("/"+name, ingestionObservationProxy(d, name))
 	}
 	g.Get("/status", func(c *fiber.Ctx) error {

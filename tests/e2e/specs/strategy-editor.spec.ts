@@ -221,8 +221,7 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
   await page.getByRole('spinbutton', { name: 'threshold', exact: true }).fill('27');
   await page.getByTestId(info.project.name === 'mobile-chromium' ? 'backtest-mobile-run-button' : 'backtest-run-button').click();
   await expect(page.getByTestId('backtest-input-error')).toContainText('과거');
-  expect(runs).toHaveLength(count + 1);
-  expect(runs.at(-1).yaml_content).toBe(live);
+  expect(runs).toHaveLength(count);
   await page.getByRole('heading', { name: '백테스트 실행', exact: true }).scrollIntoViewIfNeeded();
   await expect(page.getByTestId('backtest-input-error')).toBeInViewport();
   const alert = await page.getByTestId('backtest-input-error').boundingBox();
@@ -253,7 +252,6 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
   await expect(detail.locator('pre')).toBeHidden();
   await detail.getByText('기술 정보 보기', { exact: true }).click();
   await expect(detail.locator('pre')).toContainText(documentError.message);
-  expect(runs).toHaveLength(count + 1);
-  expect(runs.at(-1).yaml_content).toBe(live);
+  expect(runs).toHaveLength(count);
 
 });

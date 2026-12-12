@@ -38,6 +38,7 @@ import { collectorAction, getCollectors, type Collectors } from "@/lib/api/candl
 import { EXPECTED_AUTO_REFRESH_INTERVAL_MS, INGESTION_TIMEFRAMES, SUMMARY_POLL_INTERVAL_MS, expectedEvidencePresentation, formatTxIdDisplay, summaryShowsPaused } from "@/lib/api/ingestion-controls";
 import { CollectorControlBar } from "./CollectorControlBar";
 import { IngestionObservationCards } from "./IngestionObservationCards";
+import { TimeframeProgressTable } from "./TimeframeProgressTable";
 import { ReimportFailureDetails } from "./ReimportFailureDetails";
 import { CoordinateIssuesPanel } from "./CoordinateIssuesPanel";
 import { ManualIngestionPanel } from "./ManualIngestionPanel";
@@ -330,6 +331,8 @@ export function CandleIngestionPanel() {
         {error ? <div className="ds-card ds-negative" role="alert" style={{ padding: 12, marginBottom: 14 }}>{error}</div> : null}
 
         <IngestionObservationCards observations={status} freshness={observationFreshness} />
+
+        <TimeframeProgressTable />
 
         <CoordinateIssuesPanel observations={status} freshness={observationFreshness} operatorToken={operatorToken} />
 

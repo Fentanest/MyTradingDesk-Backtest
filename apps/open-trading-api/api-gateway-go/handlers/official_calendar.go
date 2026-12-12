@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -174,6 +175,25 @@ func officialKASI(raw []byte, year string, publication bool) (officialObject, er
 	sort.Strings(out)
 	return officialObject{"year": year, "holidays": out}, nil
 }
+
+// officialSemanticCache memoizes officialSemantic by (raw sha256, parser). The
+// caller has already verified calendarHash(raw) == h on every read, so a changed
+// or tampered raw misses the cache; the semantic hash is still compared per read.
+// Re-deriving it for every ledger read cost minutes under -race (#100).
+var officialSemanticCache sync.Map
+
+func officialSemanticCached(h string, raw []byte, parser string) ([]byte, error) {
+	key := h + "\x00" + parser
+	if v, ok := officialSemanticCache.Load(key); ok {
+		return v.([]byte), nil
+	}
+	sem, err := officialSemantic(raw, parser)
+	if err == nil {
+		officialSemanticCache.Store(key, sem)
+	}
+	return sem, err
+}
+
 func officialSemantic(raw []byte, parser string) ([]byte, error) {
 	s := string(raw)
 	if strings.HasPrefix(parser, "kasi_") {
@@ -643,7 +663,7 @@ func readOfficialCalendar(root, dir string, read func(string) ([]byte, error)) (
 			localFailures[id] = f
 			continue
 		}
-		sem, e := officialSemantic(raw, osText(s["parser"]))
+		sem, e := officialSemanticCached(h, raw, osText(s["parser"]))
 		if e != nil || calendarHash(sem) != s["semantic_sha256"] || oh(s["request"]) != s["request_sha256"] {
 			return nil, fmt.Errorf("official semantic/request: %s", id)
 		}
@@ -862,18 +882,35 @@ func (s *MarketCalendarService) replayOfficial(ledger *marketCalendarLedger) err
 	for _, e := range ledger.Entries {
 		hasKR = hasKR || e.Market == "kr"
 	}
+	// The official generation is needed by the projection pass and by the tagged
+	// replay below. Read it once per replay instead of parsing the whole
+	// generation twice; both passes are pure readers of the same snapshot.
+	var (
+		c            *officialCalendar
+		officialErr  error
+		binding      officialObject
+		bindingErr   error
+		officialRead bool
+	)
+	loadOfficial := func() {
+		if officialRead {
+			return
+		}
+		officialRead = true
+		c, officialErr = readOfficialCalendar(root, slotContractDir(), s.readLedgerReplayFile)
+		binding, bindingErr = readOfficialBinding(root, s.readLedgerReplayFile)
+	}
 	if hasKR {
 		raw, _ := s.readLedgerReplayFile(filepath.Join(root, "shared/market-calendar/nxt-cutover.json"))
 		var mode officialObject
 		_ = json.Unmarshal(raw, &mode)
 		if mode["schema_version"] == float64(4) || mode["mode"] == "official" {
-			c, ce := readOfficialCalendar(root, slotContractDir(), s.readLedgerReplayFile)
-			b, be := readOfficialBinding(root, s.readLedgerReplayFile)
+			loadOfficial()
 			for i, e := range ledger.Entries {
 				if e.Market == "kr" && !officialTagged(e) {
 					// Project from independently verified official bytes during the
 					// binding-to-writer interval; legacy labels grant no authority.
-					if ce == nil && be == nil && b["producer_revision"] == c.doc["producer_revision"] {
+					if officialErr == nil && bindingErr == nil && binding["producer_revision"] == c.doc["producer_revision"] {
 						want := c.ledgerEntry(e.Venue, e.Date, time.Now())
 						reconcileOfficialObservation(&want, e)
 						ledger.Entries[i] = want
@@ -891,13 +928,12 @@ func (s *MarketCalendarService) replayOfficial(ledger *marketCalendarLedger) err
 	if !tagged {
 		return nil
 	}
-	c, err := readOfficialCalendar(root, slotContractDir(), s.readLedgerReplayFile)
-	binding, be := readOfficialBinding(root, s.readLedgerReplayFile)
+	loadOfficial()
 	for i, e := range ledger.Entries {
 		if !officialTagged(e) || importTagged(e) {
 			continue
 		}
-		valid := err == nil && be == nil && ledger.SchemaVersion == 3 && binding["producer_revision"] == c.doc["producer_revision"]
+		valid := officialErr == nil && bindingErr == nil && ledger.SchemaVersion == 3 && binding["producer_revision"] == c.doc["producer_revision"]
 		if valid {
 			expected := c.ledgerEntry(e.Venue, e.Date, time.Now())
 			if officialGenerationRefreshable(e, expected) {

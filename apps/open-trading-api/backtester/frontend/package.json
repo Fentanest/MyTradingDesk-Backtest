@@ -8,7 +8,7 @@
     "build": "npm run sync:shared && next build",
     "start": "next start --hostname 127.0.0.1 -p 3001",
     "lint": "eslint",
-    "test": "node --import tsx --test src/hooks/*.test.ts src/lib/api/*.test.ts src/lib/strategy-editor/*.test.ts ../../frontend-shared/src/strategy/*.test.ts"
+    "test": "node --import ./scripts/test-resolve-shared.mjs --import tsx --test src/hooks/*.test.ts src/lib/api/*.test.ts src/lib/strategy-editor/*.test.ts ../../frontend-shared/src/strategy/*.test.ts"
   },
   "dependencies": {
     "clsx": "^2.1.1",

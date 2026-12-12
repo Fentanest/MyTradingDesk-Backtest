@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError } from "./client";
 import { userMessage } from "./user-message";
 import { benchmarkSeriesForResult } from "./backtest-benchmark";
+import { canSubmitBacktest, isValidInitialCapital, safeReturnPct } from "./bt99-guards";
 import { formatKstYmd } from "../markets/shared/desk-format";
 
 // Exercise the actual page helpers without mounting Next's router.
@@ -14,7 +15,7 @@ const source = fs.readFileSync(new URL("../../app/backtest/page.tsx", import.met
 const ast = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const names = new Set(["dateInput", "fixed", "buildBacktestChartData", "compareBacktestChartKeys", "parseBacktestDateKey", "buildSymbolCurveDataKey"]);
 const code = ast.statements.filter(node => ts.isFunctionDeclaration(node) ? names.has(node.name?.text ?? "") : ts.isVariableStatement(node) && node.declarationList.declarations.some(declaration => names.has(declaration.name.getText(ast)))).map(node => node.getText(ast)).join("\n");
-const helpers = new Function("formatKstYmd", "benchmarkSeriesForResult", ts.transpile(`${code}\nreturn { dateInput, fixed, buildBacktestChartData };`, { target: ts.ScriptTarget.ES2022 }))(formatKstYmd, benchmarkSeriesForResult);
+const helpers = new Function("formatKstYmd", "benchmarkSeriesForResult", "safeReturnPct", ts.transpile(`${code}\nreturn { dateInput, fixed, buildBacktestChartData };`, { target: ts.ScriptTarget.ES2022 }))(formatKstYmd, benchmarkSeriesForResult, safeReturnPct);
 
 test("QA-B result returns use stored capital and US has no invented benchmark", () => {
   const result = { initial_capital: 100000, assumptions: { market: "us" }, equity_curve: { "2026-10-01": 100500 }, benchmark_curve: { "2026-10-01": 10 } };
@@ -39,8 +40,8 @@ test("QA-B restoring 404 clears the job, transport loss retains it", async () =>
   for (const status of [404, 503]) {
     let cleared = false;
     const noop = () => {};
-    const resolve = new Function("userMessage", "ApiError", "getBacktestJobStatus", "setIsRunning", "setJobProgress", "setJobStatusMessage", "setError", "clearActiveBacktestJob", js)(userMessage, ApiError,
-      async () => { throw new ApiError(status, "synthetic failure"); }, noop, noop, noop, noop, () => { cleared = true; });
+    const resolve = new Function("userMessage", "ApiError", "getBacktestJobStatus", "setIsRunning", "setJobProgress", "setJobStatusMessage", "setError", "clearActiveBacktestJob", "jobAbortRef", "jobSeqRef", js)(userMessage, ApiError,
+      async () => { throw new ApiError(status, "synthetic failure"); }, noop, noop, noop, noop, () => { cleared = true; }, { current: null }, { current: 0 });
     await resolve("bt-missing", { restoring: true });
     assert.equal(cleared, status === 404);
   }
@@ -77,7 +78,7 @@ test("LIVE2 failed execution renders its error beside the desktop run button", a
     setIsRunning: (value: boolean) => { isRunning = value; },
     setError: (value: string) => { error = value; },
     setJobProgress: noop, setJobStatusMessage: noop, clearActiveBacktestJob: noop,
-    getJobStatusMessage: () => "실패",
+    getJobStatusMessage: () => "실패", jobAbortRef: { current: null }, jobSeqRef: { current: 0 },
   };
   await new Function(...Object.keys(bindings), ts.transpile(`return (${source.slice(start, end)});`))(...Object.values(bindings))("bt-fixture");
   const render = new Function("React", "isRunning", "result", "error", "cn", "resultActionLabel",
@@ -111,7 +112,7 @@ test("B03 a failed YAML replacement clears the previous strategy and blocks exec
   let runStarts = 0;
   let valid = true;
   const noop = () => {};
-  const state = () => ({ selectedId, importedYaml, activeYaml: importedYaml, selectedStocks: ["005930"], broker: "kis_bankis", startDate: "2026-10-01", endDate: "2026-10-02" });
+  const state = () => ({ selectedId, importedYaml, activeYaml: importedYaml, selectedStocks: ["005930"], broker: "kis_bankis", startDate: "2026-10-01", endDate: "2026-10-02", initialCapital: 100000, canSubmitBacktest, isValidInitialCapital });
   const bindings = {
     setImportedYaml: (value: string | null) => { importedYaml = value; },
     setSelectedId: (value: string | null) => { selectedId = value; },

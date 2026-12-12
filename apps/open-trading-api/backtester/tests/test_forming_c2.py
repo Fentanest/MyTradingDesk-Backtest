@@ -24,6 +24,7 @@ T1 = 1788999900
 
 def test_market_forming_specs_table_lookup_and_equivalence():
     from zoneinfo import ZoneInfo
+
     from lean_backend.forming import MARKET_FORMING_SPECS, market_forming_spec
     assert MARKET_FORMING_SPECS['kr'] is MARKET_FORMING_SPECS['krx']
     assert market_forming_spec('unknown') is MARKET_FORMING_SPECS['krx']

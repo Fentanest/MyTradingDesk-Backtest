@@ -736,14 +736,16 @@ mod tests {
         let root_str = temp.as_str();
         let first = readiness_for(root_str);
         assert_eq!(first["status"], "healthy");
-        let mut failed = first;
-        for _ in 0..200 {
-            failed = readiness_for(root_str);
-            if failed["calendar_generation"] == "failed" {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        // The corrupt ledger is replayed by the background rebuild. Wait for that
+        // rebuild to finish instead of polling readiness with fixed sleeps.
+        assert!(
+            crate::data_integrity_ledger::replay_cache::wait_for_rebuild_idle(
+                root_str,
+                std::time::Duration::from_secs(30),
+            ),
+            "corrupt ledger rebuild did not finish"
+        );
+        let failed = readiness_for(root_str);
         assert_eq!(failed["calendar_generation"], "failed");
         assert_eq!(failed["official_calendar"]["status"], "input_unavailable");
         let reason = failed["official_calendar"]["reason"].as_str().unwrap_or("");
@@ -766,15 +768,17 @@ mod tests {
                     "provider_record_refs":[],"raw_response_refs":[],"request_hashes":[],
                     "response_hashes":[],"end_proofs":[],"source_refs":[],"source_row_hashes":[]}}]});
         fs::write(&ledger_path, serde_json::to_vec(&valid).unwrap()).unwrap();
-        let mut ready = readiness_for(root_str);
-        for _ in 0..200 {
-            ready = readiness_for(root_str);
-            if ready["calendar_generation"] == "ready" {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("fixed ledger did not recover: {ready}");
+        let building = readiness_for(root_str);
+        assert_eq!(building["calendar_generation"], "building");
+        assert!(
+            crate::data_integrity_ledger::replay_cache::wait_for_rebuild_idle(
+                root_str,
+                std::time::Duration::from_secs(30),
+            ),
+            "fixed ledger rebuild did not finish"
+        );
+        let ready = readiness_for(root_str);
+        assert_eq!(ready["calendar_generation"], "ready");
     }
 
     #[test]

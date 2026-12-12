@@ -8,6 +8,7 @@ that must match the shell tests in the repository.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -526,6 +527,118 @@ def test_tz_matrix_control_only_failure_prints_failing_test_excerpt(
     assert "대조군 TZ=UTC ❌ 실패 (exit 1)" in result.stdout
     assert "TestControlOnly" in result.stdout
     assert "feed_test.go:87: control replay mismatch" in result.stdout
+
+
+def _fake_gateway_env(tmp_path: Path, script_body: str) -> dict[str, str]:
+    fake_root = tmp_path / "repo"
+    (fake_root / "apps/open-trading-api/api-gateway-go").mkdir(parents=True)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_go = fake_bin / "go"
+    fake_go.write_text(script_body, encoding="utf-8")
+    fake_go.chmod(0o755)
+    env = os.environ.copy()
+    env["TZ_MATRIX_ROOT"] = os.fspath(fake_root)
+    env["TZ_MATRIX_GO_CACHE"] = os.fspath(tmp_path / "gocache")
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+    return env
+
+
+def _run_tz_matrix(env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", os.fspath(ROOT / "scripts/tz-matrix-test.sh"), "gateway", *args],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def test_tz_matrix_detects_indented_go_subtest_failures(tmp_path: Path) -> None:
+    # `go test` 들여쓰기 실패(`    --- FAIL: TestX/sub`)를 시그니처에서 놓치면
+    # 한 존만 실패해도 "네 존 통과" 로 읽혔다. 실패 시그니처가 이를 담아야 한다.
+    env = _fake_gateway_env(
+        tmp_path,
+        "#!/usr/bin/env bash\n"
+        'if [ "$TZ" = Asia/Seoul ]; then\n'
+        "  printf '    --- FAIL: TestSplit/subcase (0.01s)\\nFAIL\\n'\n"
+        "  exit 1\n"
+        "fi\n"
+        "printf 'ok  \\tgithub.com/x/feed\\t0.1s\\n'\n"
+        "exit 0\n",
+    )
+
+    result = _run_tz_matrix(env)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "시간대 결함" in result.stdout
+    assert "TestSplit/subcase" in result.stdout
+
+
+def test_tz_matrix_treats_all_skipped_zones_as_not_run(tmp_path: Path) -> None:
+    # 러너가 0건을 실행하고 exit 0 하면 미실행이다. 이를 uniform("네 존에서
+    # 똑같이 실패")으로 분류하면 검사하지 않은 스위트가 판정된 것처럼 보인다.
+    env = _fake_gateway_env(
+        tmp_path,
+        "#!/usr/bin/env bash\n"
+        "printf 'ok  \\tgithub.com/x/feed\\t[no tests to run]\\n'\n"
+        "exit 0\n",
+    )
+
+    default = _run_tz_matrix(env)
+    strict = _run_tz_matrix(env, "--strict")
+
+    assert default.returncode == 0, default.stdout + default.stderr
+    assert "똑같이 실패" not in default.stdout
+    assert "실행된 테스트가 없다" in default.stdout
+    assert strict.returncode == 1
+    assert "strict 판정" in strict.stdout
+
+
+def test_check_generated_drift_restores_uncommitted_worktree_edits(
+    tmp_path: Path,
+) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "check_generated_drift", ROOT / "scripts/check-generated-drift.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    generated = tmp_path / "generated.txt"
+    generated.write_bytes(b"uncommitted edit\n")
+    snapshot = module.snapshot_worktree(("generated.txt", "added.txt"), tmp_path)
+    # 재생성은 작업트리 수정본을 덮어쓰고, 이전에 없던 산출물을 만든다.
+    generated.write_bytes(b"regenerated\n")
+    added = tmp_path / "added.txt"
+    added.write_bytes(b"new\n")
+    assert module.regeneration_drift(snapshot, tmp_path) == ["generated.txt", "added.txt"]
+
+    module.restore_worktree(snapshot, tmp_path)
+
+    assert generated.read_bytes() == b"uncommitted edit\n"
+    assert not added.exists()
+
+
+def test_validate_all_runs_strategy_schema_and_python_suite_allowlist() -> None:
+    script = (ROOT / "scripts/validate-all.sh").read_text(encoding="utf-8")
+    assert "scripts/sync-strategy-schema.py" in script
+    assert '"${ROOT}/scripts/sync-strategy-schema.py" --check' in script
+
+    allowlist = script.split("script_python_tests=(\n", 1)[1].split("\n)", 1)[0].split()
+    tz_matrix = script.split("tz_matrix_python_tests=(\n", 1)[1].split("\n)", 1)[0].split()
+    assert sorted(allowlist + tz_matrix) == sorted(
+        path.name for path in (ROOT / "scripts/tests").glob("test_*.py")
+    )
+    assert "test_official_calendar_c2.py" in allowlist
+    for suite in (
+        "tests/test_egress_bootstrap_no_docker.py",
+        "tests/test_egress_policy_order.py",
+        "tests/agent_ops/test_agent_ops.py",
+        "scripts/m1-ledger-bench/test_m1_bench.py",
+    ):
+        assert suite in script
 
 
 def _run_ruff_upi_checker(
