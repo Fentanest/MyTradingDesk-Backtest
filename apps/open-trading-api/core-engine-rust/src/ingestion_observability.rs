@@ -532,6 +532,10 @@ impl RowInterner {
         self.key_sets.shrink_to_fit();
         self.objs.shrink_to_fit();
     }
+    #[cfg(test)]
+    pub(crate) fn nested_object_count(&self) -> usize {
+        self.objs.len()
+    }
     /// Memory the finished tables retain.
     pub(crate) fn retained_bytes(&self) -> usize {
         let boxed = |items: &[Box<str>]| {
@@ -1646,6 +1650,10 @@ struct CacheState {
     snapshots: VecDeque<Arc<Block>>,
     manifests: VecDeque<Manifest>,
     refreshed: Option<Instant>,
+    /// Set to `true` only after all 4 owners have been built in a single
+    /// spawn_blocking pass. Guards against premature `ensure()` short-circuit
+    /// when only a subset of owners is loaded (e.g. during cold start).
+    populated: bool,
 }
 /// 테스트 전용 워커 게이트. 실시간 sleep(지연 ms) 대신 워커가 시작했음을 신호로
 /// 알리고, 테스트가 열어 줄 때까지 워커를 세워 둔다 — 호출자 마감과 워커 완료의
@@ -1849,6 +1857,7 @@ impl ProjectionCache {
                 let mut cache = this.state.lock().unwrap();
                 cache.manifests = manifests;
                 cache.refreshed = Some(this.freshness_now());
+                cache.populated = true;
                 drop(cache);
                 this.notify.notify_waiters();
             });
@@ -1860,7 +1869,7 @@ impl ProjectionCache {
         let (has_cache, stale) = {
             let cache = self.state.lock().unwrap();
             (
-                !cache.current.is_empty(),
+                cache.populated && !cache.current.is_empty(),
                 cache
                     .refreshed
                     .is_some_and(|at| self.freshness_now().saturating_duration_since(at) >= STALE),
@@ -4002,5 +4011,59 @@ mod n7s9 {
         );
         // Subsequent summary hits warm cache without starting a second worker.
         assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
+    }
+
+    // T-1a: populated=false 상태에서 current에 항목이 있어도 ensure()가 조기 Ok를 반환하지 않고
+    //        전 오너 적재 완료(populated=true) 까지 대기함을 검증한다.
+    #[tokio::test]
+    async fn bt110_cold_partial_current_does_not_shortcircuit_ensure() {
+        let root = Root::new();
+        let state = engine(&root);
+        let cache = state.candle_ingestion.observations.clone();
+        cache.deadline_ms.store(50, Ordering::SeqCst);
+        // Hold refresh permit so no worker can start and set populated=true.
+        let _permit = cache.refresh.clone().lock_owned().await;
+        // Inject ectl-only partial state: current is non-empty, populated stays false.
+        {
+            let mut cs = cache.state.lock().unwrap();
+            cs.current.insert(
+                "ectl",
+                Cached {
+                    block: None,
+                    failure: Some(Failure("unavailable", "projection_unavailable")),
+                },
+            );
+        }
+        // ensure() must NOT return Ok() because populated=false.
+        // Without the fix (!current.is_empty() alone) it would return Ok immediately.
+        let err = cache.ensure(state.clone()).await.unwrap_err();
+        assert_eq!(
+            err.1, "projection_timeout",
+            "partial cold cache (populated=false) must not short-circuit ensure to Ok"
+        );
+    }
+
+    // T-1b: 갱신 완료 후 고정되지 않은 구 블록이 snapshots에 누적되지 않음을 검증한다.
+    //        (Fix C — per-owner 즉시 교체가 보유 세대를 누적하지 않음)
+    #[tokio::test]
+    async fn bt110_per_owner_refresh_does_not_leak_unpinned_blocks_to_snapshots() {
+        let root = Root::new();
+        let state = engine(&root);
+        let cache = state.candle_ingestion.observations.clone();
+        // First full build.
+        cache.ensure(state.clone()).await.unwrap();
+        drop(cache.refresh.lock().await);
+        assert!(
+            cache.state.lock().unwrap().snapshots.is_empty(),
+            "cold build leaked unread blocks to snapshots"
+        );
+        // Second full refresh replaces all 4 owners; none were pinned.
+        cache.state.lock().unwrap().refreshed = None;
+        cache.ensure(state.clone()).await.unwrap();
+        drop(cache.refresh.lock().await);
+        assert!(
+            cache.state.lock().unwrap().snapshots.is_empty(),
+            "refresh leaked unpinned superseded blocks to snapshots"
+        );
     }
 }

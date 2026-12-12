@@ -2024,6 +2024,22 @@ impl ExpectedCoordinateCache {
             .cloned()
     }
 
+    /// Pins `block` for reading — acquires the `acquired` timestamp (if not
+    /// already set) under `self.state` lock first so the locking order matches
+    /// `spawn_build` / `release_unpinned` (state → acquired). If the block is
+    /// no longer in `current` or `snapshots` but is still alive and within its
+    /// retention window, it is rescued back into `snapshots` so a concurrent
+    /// cursor read is not evicted mid-flight.
+    fn pin_for_read(&self, block: &Arc<Block>) {
+        let mut state = self.state.lock().unwrap();
+        block.acquired.lock().unwrap().get_or_insert_with(Instant::now);
+        let in_current = state.current.values().any(|b| Arc::ptr_eq(b, block));
+        let in_snapshots = state.snapshots.iter().any(|b| Arc::ptr_eq(b, block));
+        if !in_current && !in_snapshots && block.retained() {
+            state.snapshots.push_back(block.clone());
+        }
+    }
+
     fn spawn_build(
         self: &Arc<Self>,
         permit: tokio::sync::OwnedMutexGuard<()>,
@@ -2079,22 +2095,33 @@ impl ExpectedCoordinateCache {
 
     /// Budget-refusal release: frees expired and never-pinned snapshots that
     /// only this cache holds (`strong_count == 1`; a block an in-flight request
-    /// still holds would free nothing). Returns whether bytes were freed.
+    /// still holds would free nothing). Returns whether any blocks were actually
+    /// released (counts removals, not the global RETAINED delta, to avoid racing
+    /// with concurrent allocations in other caches).
     fn release_unpinned(&self, scope: &str) -> bool {
-        let before = crate::ingestion_observability::retained_total();
+        let mut released = 0usize;
         let mut state = self.state.lock().unwrap();
+        // Drop expired entries before counting sole-owned blocks.
         state.snapshots.retain(|block| block.retained());
         state.current.retain(|_, block| block.retained());
+        // Release unretained/sole-owned snapshots (no cursor holds them).
+        let snap_before = state.snapshots.len();
         state.snapshots.retain(|block| {
             Arc::strong_count(block) > 1 || block.acquired.lock().unwrap().is_some()
         });
+        released += snap_before - state.snapshots.len();
+        // Release sole-owned, evictable current entries.
         state.current.retain(|key, block| {
             let sole = Arc::strong_count(block) == 1 && block.acquired.lock().unwrap().is_none();
             let evictable = key == scope || block.created.elapsed() >= FRESH;
-            !(sole && evictable)
+            if sole && evictable {
+                released += 1;
+                false
+            } else {
+                true
+            }
         });
-        drop(state);
-        crate::ingestion_observability::retained_total() < before
+        released > 0
     }
 
     fn resolve_stale_refresh(
@@ -2281,10 +2308,7 @@ impl ExpectedCoordinateCache {
                 return Err(Failure("invalid", "invalid_query"));
             }
         }
-        {
-            let mut acquired = block.acquired.lock().unwrap();
-            acquired.get_or_insert_with(Instant::now);
-        }
+        self.pin_for_read(&block);
         if last
             .as_ref()
             .is_some_and(|last| !block.rows.iter().any(|row| &row.key == last))
@@ -4438,6 +4462,78 @@ mod tests {
         drop(held);
         assert!(cache.release_unpinned("mine"), "sole-owned own scope is released");
         assert!(!cache.state.lock().unwrap().current.contains_key("mine"));
+    }
+
+    // T-1c: pin_for_read이 current에서 교체된 직후의 블록을 snapshots로 복구해
+    //        find(id=old_id)가 snapshot_expired 없이 성공함을 검증한다.
+    #[tokio::test]
+    async fn bt110_pin_for_read_rescues_replaced_block_from_eviction() {
+        let (root, owner) = live2_projection_fixture();
+        let root_str = root.to_string_lossy().into_owned();
+        let cache = Arc::new(ExpectedCoordinateCache::default());
+        cache.warmup_defaults(root_str.clone(), owner.clone()).await;
+        let query = Query::parse(Some("owner=kr_incremental&limit=20")).unwrap();
+        let scope = query.scope();
+        let old = cache.find(&scope, None, true).expect("warmed block");
+        let old_id = old.id.clone();
+        // Simulate a concurrent replacement: remove old from current while still holding Arc.
+        {
+            let mut state = cache.state.lock().unwrap();
+            state.current.remove(&scope);
+        }
+        // pin_for_read must rescue old into snapshots (it's retained, alive, not in current/snap).
+        cache.pin_for_read(&old);
+        assert!(
+            cache.find(&scope, Some(&old_id), false).is_some(),
+            "pinned block must remain findable after current eviction"
+        );
+        // A block already in current is not double-pushed into snapshots.
+        let (root2, owner2) = live2_projection_fixture();
+        let root_str2 = root2.to_string_lossy().into_owned();
+        let cache2 = Arc::new(ExpectedCoordinateCache::default());
+        cache2.warmup_defaults(root_str2.clone(), owner2.clone()).await;
+        let q2 = Query::parse(Some("owner=kr_incremental&limit=20")).unwrap();
+        let sc2 = q2.scope();
+        let current_block = cache2.find(&sc2, None, true).expect("warmed");
+        let snap_before = cache2.state.lock().unwrap().snapshots.len();
+        cache2.pin_for_read(&current_block);
+        let snap_after = cache2.state.lock().unwrap().snapshots.len();
+        assert_eq!(snap_before, snap_after, "block still in current must not be pushed to snapshots");
+    }
+
+    // T-2: 실제 build_block !deep fast path에서 생성된 Block의 table에 nested objs가
+    //       행 수만큼 적재됨을 검증한다 — Fix D를 단일 문자열로 되돌리면 이 시험이 실패한다.
+    //       fast path 조건: members.len() > DEEP_BUCKET_CAP(256).
+    #[test]
+    fn bt110_build_block_nested_identity_objs_count_matches_row_count() {
+        let root = crate::test_temp::TestTempDir::new("bt110-fast-path");
+        let owner = crate::series_ledger_store::test_owner(&root);
+        // 257 members → members.len() > DEEP_BUCKET_CAP=256 → !deep → fast path with object_part
+        let members: Vec<_> = (0u32..257)
+            .map(|i| json!({"venue":"krx","code":format!("{i:06}"),"period":"D","key":format!("krx:{i:06}:D")}))
+            .collect();
+        let manifest = serde_json::to_string(&members).unwrap();
+        let hash = sha(manifest.as_bytes());
+        let dir = root.join("candle-store/update-campaigns");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{hash}.json")), &manifest).unwrap();
+        std::fs::write(
+            root.join("candle-store/_update.json"),
+            json!({
+                "campaign_id":"bt110-fast","target_date":"2026-10-23","frozen_work_ref":hash,
+                "denominator":{"coordinates_count":257,"coordinates_hash":hash},"coordinates":{}
+            }).to_string(),
+        ).unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let query = Query::parse(Some("owner=kr_incremental")).unwrap();
+        let block = build_block(&root_str, owner, &query, "test-nonce", 0).unwrap();
+        let row_count = block.rows.len();
+        assert_eq!(row_count, 257, "fixture must produce 257 rows via fast path");
+        let obj_count = block.table.nested_object_count();
+        assert_eq!(
+            obj_count, row_count,
+            "fast path must intern exactly one nested identity object per row via object_part"
+        );
     }
 
     #[test]
