@@ -608,14 +608,18 @@ fn request_range_date_shifted(
     shift_to_raw_end: bool,
 ) -> Option<String> {
     let mut timestamp = timestamp?;
-    if shift_to_raw_end && request.key.asset == "equity_us" {
+    // `integrity_recollection` carries a calendar date encoded as UTC midnight
+    // (`integrity_date_timestamp`), not a bar time: no raw-end shift, UTC date.
+    let integrity = request.request_source == "integrity_recollection";
+    if shift_to_raw_end && !integrity && request.key.asset == "equity_us" {
         if let Some(ncnt) = crate::candle_store::minute_ncnt(&request.key.timeframe) {
             timestamp = ls_raw_end_from_store_start(timestamp, ncnt)?;
         }
     }
     let instant = chrono::DateTime::from_timestamp(timestamp, 0)?;
-    if matches!(request.request_source.as_str(), "integrity_recollection" | "provider_bad_row_refetch" | "user_registration")
-        && !request.key.timeframe.ends_with('m')
+    if integrity
+        || (matches!(request.request_source.as_str(), "provider_bad_row_refetch" | "user_registration")
+            && !request.key.timeframe.ends_with('m'))
     {
         return Some(instant.format("%Y%m%d").to_string());
     }
@@ -837,7 +841,7 @@ async fn fetch_overseas_equity(
     }
     // A terminal response only needs to reach the target date. A partial page
     // on that date can still be followed by the exact time on the next page.
-    let range_floor = if refetch && !matches!(outcome, FetchOutcome::Partial { .. }) {
+    let range_floor = if (refetch || minute) && !matches!(outcome, FetchOutcome::Partial { .. }) {
         &required_start
     } else {
         &start
@@ -1883,7 +1887,7 @@ mod tests {
 
     #[test]
     fn bt106_non_refetch_us_minute_end_date_follows_the_raw_midnight_label() {
-        for source in ["consumer_store_miss", "user_registration", "seed_manifest", "integrity_recollection"] {
+        for source in ["consumer_store_miss", "user_registration", "seed_manifest"] {
             for (tf, _, hm) in NCNT_STARTS {
                 let start = et((2026, 8, 6), hm);
                 let request = us_minute_request(source, tf, start, start);
@@ -1896,18 +1900,17 @@ mod tests {
     }
 
     #[test]
-    fn bt106_integrity_recollection_minute_uses_et_date_not_utc() {
-        // 2026-08-06 20:00 ET == 2026-08-07 00:00 UTC.
-        let ts = et((2026, 8, 6), (20, 0));
-        let request = us_minute_request("integrity_recollection", "1m", ts, ts);
-        assert_eq!(
-            request_range_date_shifted(&request, Some(ts), MarketClock::NewYork, false).as_deref(),
-            Some("20260806")
-        );
-        // Daily keeps the UTC calendar date.
-        let mut daily = us_minute_request("integrity_recollection", "D", ts, ts);
-        daily.key.timeframe = "D".into();
-        assert_eq!(request_range_date(&daily, Some(ts), MarketClock::NewYork).as_deref(), Some("20260807"));
+    fn bt106_integrity_recollection_keeps_its_utc_calendar_date_encoding() {
+        // integrity_date_timestamp encodes date D as D 00:00:00Z; it is not a bar time.
+        let ts = chrono::NaiveDate::from_ymd_opt(2026, 8, 6).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        for tf in ["1m", "5m", "240m", "D"] {
+            let request = us_minute_request("integrity_recollection", tf, ts, ts);
+            assert_eq!(
+                equity_request_dates(&request, MarketClock::NewYork),
+                ("20260806".into(), "20260806".into()),
+                "{tf}"
+            );
+        }
     }
 
     #[test]
@@ -1949,12 +1952,17 @@ mod tests {
                 cases.push((et(d[0], (20, 0)), "daytime", Some(td)));
                 cases.push((et(next, (3, 55)), "daytime", Some(td)));
             }
-            // KNOWN LIMIT (reported, not fixed here: us_session is outside this bundle): the LS
-            // raw label is wall-clock only, so a fall-back 01:xx EDT/EST bar whose end label lands
-            // in the repeated hour cannot round-trip. Closed-session Sunday bars only.
+            // KNOWN LIMIT (reported, not fixed: us_session is outside this bundle): the LS raw
+            // label is wall-clock only, so the fall-back (2026-11-01) 01:55 EDT bar whose end label
+            // lands in the repeated 01:xx hour cannot round-trip (1h shift). Excluded explicitly,
+            // by start instant only; every other bar must round-trip.
+            let fall_back_ambiguous = et((2026, 11, 1), (1, 55));
             cases.retain(|(start, _, _)| {
-                let (d, t) = crate::us_session::local_yyyymmdd_hhmmss_from_epoch(start + span);
-                crate::us_session::local_yyyymmdd_hhmmss_to_epoch(&d, &t) == start + span
+                !(*start == fall_back_ambiguous && {
+                    let end = start + span;
+                    let (d, t) = crate::us_session::local_yyyymmdd_hhmmss_from_epoch(end);
+                    crate::us_session::local_yyyymmdd_hhmmss_to_epoch(&d, &t) != end
+                })
             });
             let rows: Vec<(i64, u32)> = cases.iter().map(|(s, _, _)| (*s, ncnt)).collect();
             let mut parsed = crate::ls_rest::parse_g3203_candles(&g3203_payload(&rows));
@@ -2004,7 +2012,7 @@ mod tests {
                     .expect("gap lookup covers the D-1 20:00 daytime window");
                 assert!(gaps.item_ids.is_empty());
             }
-            let stored = crate::us_candle_store::read_for_timeframe(&root, "AAPL", &tf, None, None);
+            let stored = crate::us_candle_store::read_range(&root, &tf, "AAPL", None, None);
             let mut expected: Vec<i64> = cases.iter().map(|(s, _, _)| *s).collect();
             expected.sort_unstable();
             expected.dedup();
@@ -2222,19 +2230,27 @@ mod tests {
             backtest_jobs: crate::backtester::JobStore::new(),
         };
         // (timeframe, required ts, raw labels LS returns, expected sdate, expected edate, expected row starts)
-        let cases: Vec<(&str, i64, Vec<(&str, &str)>, &str, &str, Vec<i64>)> = vec![
+        let cases: Vec<(&str, &str, i64, Vec<(&str, &str)>, &str, &str, Vec<i64>)> = vec![
             // (a) one-day request: sdate must differ from edate and reach D-1 20:00.
-            ("1m", et((2026, 8, 6), (12, 0)), vec![("20260805", "200100"), ("20260806", "120100")],
+            ("consumer_store_miss", "1m", et((2026, 8, 6), (12, 0)), vec![("20260805", "200100"), ("20260806", "120100")],
                 "20260805", "20260806", vec![et((2026, 8, 5), (20, 0)), et((2026, 8, 6), (12, 0))]),
             // (b) midnight-crossing daytime bars: edate is the raw next-day label.
-            ("1m", et((2026, 8, 6), (23, 59)), vec![("20260807", "000000")],
+            ("consumer_store_miss", "1m", et((2026, 8, 6), (23, 59)), vec![("20260807", "000000")],
                 "20260806", "20260807", vec![et((2026, 8, 6), (23, 59))]),
-            ("240m", et((2026, 8, 6), (20, 0)), vec![("20260807", "000000")],
+            ("consumer_store_miss", "240m", et((2026, 8, 6), (20, 0)), vec![("20260807", "000000")],
                 "20260806", "20260807", vec![et((2026, 8, 6), (20, 0))]),
+            // (c) Sunday 20:00 ET daytime open, no Saturday bars: a terminal page still completes.
+            ("consumer_store_miss", "1m", et((2026, 8, 2), (20, 0)), vec![("20260802", "200100")],
+                "20260801", "20260802", vec![et((2026, 8, 2), (20, 0))]),
+            // integrity_recollection carries date D as D 00:00:00Z (integrity_date_timestamp).
+            ("integrity_recollection", "1m",
+                chrono::NaiveDate::from_ymd_opt(2026, 8, 6).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(),
+                vec![("20260805", "200100"), ("20260806", "120100")],
+                "20260805", "20260806", vec![et((2026, 8, 5), (20, 0)), et((2026, 8, 6), (12, 0))]),
         ];
-        for (timeframe, ts, labels, sdate, edate, starts) in cases {
+        for (source, timeframe, ts, labels, sdate, edate, starts) in cases {
             *reply.lock().unwrap() = labels.iter().map(|(d, t)| (d.to_string(), t.to_string())).collect();
-            let request = us_minute_request("consumer_store_miss", timeframe, ts, ts);
+            let request = us_minute_request(source, timeframe, ts, ts);
             let outcome = fetch(&state, &request).await.unwrap_or_else(|e| panic!("{timeframe} {ts}: {e:?}"));
             let wire = seen.lock().unwrap().last().unwrap().clone();
             let block = &wire["body"]["g3203InBlock"];
@@ -2242,8 +2258,8 @@ mod tests {
             assert_eq!(block["edate"], edate, "{timeframe} edate");
             assert_ne!(block["sdate"], block["edate"] , "{timeframe} sdate must differ from edate or LS reads unbounded history");
             let seed = match outcome {
-                FetchOutcome::Complete { rows, .. } | FetchOutcome::Partial { rows, .. } => rows,
-                other => panic!("{timeframe}: unexpected outcome {other:?}"),
+                FetchOutcome::Complete { rows, .. } => rows,
+                other => panic!("{source} {timeframe} {ts}: expected Complete, got {other:?}"),
             };
             let got: Vec<i64> = seed.rows.iter().map(|c| c.ts).collect();
             assert_eq!(got, starts, "{timeframe} relabeled interval-start rows");
