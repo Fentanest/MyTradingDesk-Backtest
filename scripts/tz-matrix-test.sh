@@ -58,6 +58,13 @@ if [ ! -d "$ROOT/apps" ]; then
 fi
 cd "$ROOT"
 
+# 한 러너로 통일한다. 예전에는 nxt-calendar 만 시스템 python3 를 불러, 검증용
+# 가상환경(MTD_TEST_PYTHON)이 빠진 채 통과할 수 있었다.
+TEST_PYTHON="${MTD_TEST_PYTHON:-$ROOT/.venv-tests/bin/python}"
+if [ ! -x "$TEST_PYTHON" ]; then
+	TEST_PYTHON=python3
+fi
+
 ZONES=(UTC Asia/Seoul America/New_York Pacific/Kiritimati)
 # A changed TZ can make Go request build-cache entries that were not present
 # during the preceding zone. Codex's workspace-write sandbox exposes the host
@@ -81,7 +88,7 @@ run_suite() {
 	    "${MTD_TEST_PYTHON:-$ROOT/.venv-tests/bin/python}" -m pytest -q \
 	    apps/open-trading-api/backtester/tests/test_lean_service_intraday_equity_curve.py \
 	    apps/open-trading-api/backtester/tests/test_lean_service_intraday_symbol_curve.py ) ;;
-	nxt-calendar) python3 -m unittest discover -s "$ROOT/scripts/tests" -p "test_nxt_calendar.py" ;;
+	nxt-calendar) (cd "$ROOT" && "$TEST_PYTHON" -m unittest discover -s "$ROOT/scripts/tests" -p "test_nxt_calendar.py") ;;
 	*) echo "unknown suite: $1" >&2; return 2 ;;
 	esac
 }
@@ -95,6 +102,25 @@ SLOW=(engine)
 print_failure_excerpt() {
 	echo "$1" | grep -E "^(---|\s+---) FAIL|^FAIL|panicked at|^E   |assert" | head -8 | sed 's/^/        /'
 	echo "$1" | grep -E "_test\.go:[0-9]+:" | head -20 | sed 's/^/        /'
+}
+
+# 존별 결과 비교용 실패 시그니처. Go 하위 테스트 실패는 `    --- FAIL: TestX/sub`
+# 처럼 들여쓰여 출력되므로 줄 머리 앵커만으로는 잡히지 않았다(#100).
+failure_signature() {
+	echo "$1" | grep -E "^FAILED|^[[:space:]]*--- FAIL:" | sort | tr '\n' ';'
+}
+
+# 실행된 테스트가 0건인데 종료 코드만 0인 경우를 통과로 읽지 않는다. 러너가
+# 명시적으로 남기는 0건 마커만 거부하고(지연 기록만 출력하는 목과 구분), Go 의
+# `running 0 tests` 는 실제 실행 표시(`test result: ok. N`)가 없을 때만 0건이다.
+zero_test_run() {
+	if echo "$1" | grep -qE "\[no tests to run\]|collected 0 items|Ran 0 tests"; then
+		return 0
+	fi
+	if echo "$1" | grep -q "running 0 tests" && ! echo "$1" | grep -qE "test result: ok\. [1-9]"; then
+		return 0
+	fi
+	return 1
 }
 
 STRICT=0
@@ -164,9 +190,14 @@ for suite in "${SUITES[@]}"; do
 			printf "   %-20s ⏭  미실행 — 러너/의존 없음(검사 안 됨)\n" "TZ=$tz"
 			continue
 		fi
+		if zero_test_run "$out"; then
+			skip=1
+			printf "   %-20s ⏭  미실행 — 테스트 0건(검사 안 됨)\n" "TZ=$tz"
+			continue
+		fi
 		# 존별 결과를 모은다 — 실패한 테스트 이름 집합으로 비교해야 "같은 실패" 를
 		# 판별할 수 있다(개수만 보면 불안정 테스트에 흔들린다).
-		signature=$(echo "$out" | grep -E "^FAILED|^--- FAIL" | sort | tr '\n' ';')
+		signature=$(failure_signature "$out")
 		suite_results="${suite_results}[${rc}:${signature}]"
 		if [ $rc -eq 0 ]; then
 			printf "   %-20s ✅ 통과\n" "TZ=$tz"
@@ -176,6 +207,14 @@ for suite in "${SUITES[@]}"; do
 			print_failure_excerpt "$out"
 		fi
 	done
+	# 네 존 모두 실행 자체가 없었으면(러너 없음·0건) `suite_results` 가 비어 있다.
+	# 이를 "네 존에서 똑같이 실패"(uniform)로 읽으면 미실행이 시간대 무관 실패로
+	# 둔갑한다. 미실행은 skip 으로 남기고 대조군도 돌리지 않는다.
+	if [ -z "$suite_results" ]; then
+		echo "   ⟹ 실행된 테스트가 없다(미실행·0건) — 시간대 판정 대상이 아니다."
+		echo
+		continue
+	fi
 	# **대조군: 같은 존을 한 번 더 돌린다.**
 	#
 	# 존마다 결과가 다르다고 바로 "시간대 결함" 이라 판정하면 안 된다 — 스위트 자체가
@@ -190,17 +229,24 @@ for suite in "${SUITES[@]}"; do
 	control_rc=$?
 	# 대조군 실행의 기록 줄도 같은 이유로 남긴다.
 	echo "$control_out" | grep -F "LATENCY-BUDGET-EXCEEDED" | sed 's/^/        /'
-	control_sig="[${control_rc}:$(echo "$control_out" | grep -E "^FAILED|^--- FAIL" | sort | tr '\n' ';')]"
+	control_zero=0
+	if zero_test_run "$control_out"; then
+		# 대조군이 0건이면 판정 근거가 없다 — 통과로도 실패로도 읽지 않는다.
+		skip=1
+		control_zero=1
+		printf "   대조군 TZ=%s ⏭  미실행 — 테스트 0건(검사 안 됨)\n" "$control_tz"
+	fi
+	control_sig="[${control_rc}:$(failure_signature "$control_out")]"
 	first_sig=$(echo "$suite_results" | grep -o '^\[[^]]*\]')
 	nondeterministic=0
-	if [ -n "$first_sig" ] && [ "$control_sig" != "$first_sig" ]; then
+	if [ "$control_zero" -eq 0 ] && [ -n "$first_sig" ] && [ "$control_sig" != "$first_sig" ]; then
 		nondeterministic=1
 	fi
 
 	# 대조군 결과가 실패이거나 첫 존 결과와 다르면 그 출력의 실패 발췌도 남긴다 —
 	# #90·#47: 네 존 통과 뒤 대조군만 실패했을 때 판정만 남고 어느 시험이 깨졌는지
 	# 로그에서 알 수 없었다. 실행 불가(러너·의존 없음)는 실패가 아니므로 제외한다.
-	if ! echo "$control_out" | grep -qE "No module named (pytest|cargo)|command not found|errors during collection"; then
+	if [ "$control_zero" -eq 0 ] && ! echo "$control_out" | grep -qE "No module named (pytest|cargo)|command not found|errors during collection"; then
 		if [ "$control_rc" -ne 0 ]; then
 			printf "   대조군 TZ=%s ❌ 실패 (exit %d)\n" "$control_tz" "$control_rc"
 			print_failure_excerpt "$control_out"
