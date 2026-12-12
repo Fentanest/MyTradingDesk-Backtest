@@ -3722,9 +3722,9 @@
    "id": "R319",
    "form": "sentence",
    "path": "preflight",
-   "reason": "자본 배분 방식을 균등 고정 또는 주기적 균등 재배분으로 선택해 주세요.",
+   "reason": "자본 배분 방식을 균등 고정으로 선택해 주세요.",
    "error_code": null,
-   "message": "자본 배분 방식을 균등 고정 또는 주기적 균등 재배분으로 선택해 주세요.",
+   "message": "자본 배분 방식을 균등 고정으로 선택해 주세요.",
    "sites": [
     "rust:core-engine-rust/src/backtest_api.rs:412:backtest_run"
    ]
@@ -4444,6 +4444,90 @@
    "reason": "KRX_PROOF_UNAVAILABLE: /app/data/005930.csv: 2026-10-23",
    "error_code": "KRX_PROOF_UNAVAILABLE",
    "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."
+  },
+  {
+   "id": "BT-S1-GRAPH-job",
+   "form": "code",
+   "path": "job",
+   "reason": "GRAPH_RUNTIME_ERROR: 005930 20260105: indicator input missing",
+   "error_code": "GRAPH_RUNTIME_ERROR",
+   "message": "백테스트 실행 중 실패했습니다. 전략 조건을 계산하는 중 오류가 발생했습니다. 전략 조건과 지표 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/portfolio.rs:run_single_symbol"
+   ],
+   "manual": true
+  },
+  {
+   "id": "BT-S1-GRAPH-preflight",
+   "form": "code",
+   "path": "preflight",
+   "reason": "GRAPH_RUNTIME_ERROR: 005930 20260105: indicator input missing",
+   "error_code": "GRAPH_RUNTIME_ERROR",
+   "message": "전략 조건을 계산하는 중 오류가 발생했습니다. 전략 조건과 지표 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/portfolio.rs:run_single_symbol"
+   ],
+   "manual": true
+  },
+  {
+   "id": "BT-S1-SESSION-required-preflight",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "거래 시간대 조건을 사용하는 전략은 거래 시간대를 선택해 주세요.",
+   "error_code": null,
+   "message": "거래 시간대 조건을 사용하는 전략은 거래 시간대를 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:session_context_rejection"
+   ],
+   "manual": true
+  },
+  {
+   "id": "BT-S1-SESSION-required-job",
+   "form": "sentence",
+   "path": "job",
+   "reason": "거래 시간대 조건을 사용하는 전략은 거래 시간대를 선택해 주세요.",
+   "error_code": null,
+   "message": "거래 시간대 조건을 사용하는 전략은 거래 시간대를 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/engine.rs:run_with_series"
+   ],
+   "manual": true
+  },
+  {
+   "id": "BT-S1-OOS-range",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "검증 구간 비율은 0.05 이상 0.9 이하의 숫자로 입력해 주세요.",
+   "error_code": null,
+   "message": "검증 구간 비율은 0.05 이상 0.9 이하의 숫자로 입력해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:valid_oos_fraction"
+   ],
+   "manual": true
+  },
+  {
+   "id": "BT-S1-EQUAL-REBALANCE-preflight",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "주기적 균등 리밸런싱은 포트폴리오 원장 점검 완료 전까지 일시적으로 사용할 수 없습니다. 균등 고정 방식을 선택해 주세요.",
+   "error_code": null,
+   "message": "주기적 균등 리밸런싱은 포트폴리오 원장 점검 완료 전까지 일시적으로 사용할 수 없습니다. 균등 고정 방식을 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ],
+   "manual": true
+  },
+  {
+   "id": "BT-S1-EQUAL-REBALANCE-job",
+   "form": "sentence",
+   "path": "job",
+   "reason": "주기적 균등 리밸런싱은 포트폴리오 원장 점검 완료 전까지 일시적으로 사용할 수 없습니다. 균등 고정 방식을 선택해 주세요.",
+   "error_code": null,
+   "message": "주기적 균등 리밸런싱은 포트폴리오 원장 점검 완료 전까지 일시적으로 사용할 수 없습니다. 균등 고정 방식을 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/engine.rs:run_with_series"
+   ],
+   "manual": true
   }
  ]
 }

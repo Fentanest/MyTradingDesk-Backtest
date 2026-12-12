@@ -63,6 +63,9 @@ pub fn run_with_series(
     benchmark_curve: Option<&BTreeMap<String, f64>>,
     series_context_by_symbol: &HashMap<String, RuntimeSeriesContext>,
 ) -> Result<BacktestResult> {
+    if req.portfolio_allocation == "equal_rebalance" {
+        anyhow::bail!(crate::backtest_api::EQUAL_REBALANCE_BLOCKED);
+    }
     if let Some(reason) = graph_plan.and_then(super::historical_unsupported_reason) {
         anyhow::bail!(reason);
     }
@@ -70,8 +73,8 @@ pub fn run_with_series(
     let candle_interval = req.candle_interval()?;
     if let Some(plan) = graph_plan {
         plan.risk.policy.validate(candle_interval.is_intraday()).map_err(anyhow::Error::msg)?;
-        if plan.risk.policy.needs_clock() {
-            let session = req.session.as_deref().ok_or_else(|| anyhow::anyhow!("RISK_POLICY_UNRESOLVED: time policy requires selected market/session context"))?;
+        if plan.requires_session_context() {
+            let session = req.session.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow::anyhow!(crate::backtest_api::SESSION_CONTEXT_REQUIRED))?;
             crate::session_evaluation::SessionContracts::load()?.session(session).map_err(anyhow::Error::msg)?;
         }
     }

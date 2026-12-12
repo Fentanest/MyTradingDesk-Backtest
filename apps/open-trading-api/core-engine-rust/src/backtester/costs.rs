@@ -272,6 +272,31 @@ fn load(table_json: &str) -> Result<Table, String> {
     Ok(table)
 }
 
+/// `YYYYMMDD` 와 `YYYY-MM-DD` 를 달력으로 엄격 해석해 `YYYY-MM-DD` 로 돌려준다.
+/// 기간표 비교는 문자열 순서에 기대므로 표기가 섞이면 기간 판정이 틀어진다.
+pub(crate) fn normalize_iso_date(raw: &str) -> Result<String, String> {
+    let text = raw.trim();
+    let parsed = if text.len() == 8 && text.bytes().all(|b| b.is_ascii_digit()) {
+        chrono::NaiveDate::parse_from_str(text, "%Y%m%d").ok()
+    } else if text.len() == 10 {
+        chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()
+    } else {
+        None
+    };
+    parsed
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .ok_or_else(|| format!("COST_INPUT_INVALID: 날짜 {raw} (YYYY-MM-DD)"))
+}
+
+/// 시작·종료일을 정규화하고 순서를 확인한다.
+pub(crate) fn normalize_iso_range(start: &str, end: &str) -> Result<(String, String), String> {
+    let (start, end) = (normalize_iso_date(start)?, normalize_iso_date(end)?);
+    if start > end {
+        return Err(format!("COST_INPUT_INVALID: 시작일 {start}이 종료일 {end}보다 늦습니다"));
+    }
+    Ok((start, end))
+}
+
 fn explicit(name: &str, value: Option<f64>) -> Result<Option<f64>, String> {
     match value {
         Some(v) if !v.is_finite() || !(0.0..1.0).contains(&v) => {
@@ -307,6 +332,8 @@ fn resolve_with(
     end_date: &str,
     inputs: &CostInputs,
 ) -> Result<ResolvedCosts, String> {
+    let (start_date, end_date) = normalize_iso_range(start_date, end_date)?;
+    let (start_date, end_date) = (start_date.as_str(), end_date.as_str());
     let table = load(table_json)?;
     // 시장명은 입력 어댑터에서만 선택한다. 이하 해석은 같은 프로필·종목 루프다.
     let market = if is_us { "us" } else { "kr" };

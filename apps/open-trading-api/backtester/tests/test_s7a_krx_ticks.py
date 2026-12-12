@@ -92,3 +92,16 @@ strategy:
     asset = SimpleNamespace(Price=100, GetLastData=lambda: SimpleNamespace(Time=datetime(2026, 9, 4)))
     assert model.GetSlippageApproximation(asset, SimpleNamespace(Direction=0)) == 1
     assert model.GetSlippageApproximation(asset, SimpleNamespace(Direction=1)) == 1
+
+
+def test_compact_dates_cannot_bypass_the_tick_history_lower_bound(tmp_path):
+    catalog = tmp_path / "shared/catalog/kr"
+    catalog.mkdir(parents=True)
+    catalog.joinpath("symbols.json").write_text(json.dumps([dict(code="S", market="KOSPI", etf_gubun="0", security_group="ST")]))
+    with pytest.raises(ValueError, match="KRX_TICK_DATE_UNSUPPORTED"):
+        load_krx_instruments(tmp_path, ["S"], "19980301", "20000101")
+    assert load_krx_instruments(tmp_path, ["S"], "19980302", "20000101")["S"]["product"] == "STOCK"
+    with pytest.raises(ValueError, match="COST_INPUT_INVALID"):
+        load_krx_instruments(tmp_path, ["S"], "2026-02-30", "2026-03-01")
+    with pytest.raises(ValueError, match="COST_INPUT_INVALID"):
+        load_krx_instruments(tmp_path, ["S"], "20260301", "20260201")

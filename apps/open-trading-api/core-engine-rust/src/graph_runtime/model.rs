@@ -54,6 +54,18 @@ pub struct RuntimeGraphPlan {
     pub outgoing: HashMap<String, Vec<RuntimeGraphEdge>>,
 }
 
+impl RuntimeGraphPlan {
+    /// A plan whose result depends on the market clock cannot be evaluated
+    /// without a selected trading session.
+    pub(crate) fn requires_session_context(&self) -> bool {
+        self.risk.policy.needs_clock()
+            || self
+                .entrypoints
+                .iter()
+                .any(|e| matches!(e.trigger.as_str(), "session_open" | "session_close"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeGraphEntrypoint {
     pub id: String,
@@ -2358,6 +2370,28 @@ mod tests {
         candle::Candle, graph_runtime::interpreter::evaluate_graph_plan, parser::parse_yaml_str,
         strategy::Action, strategy_runtime_types::WatchBotStockRuntime,
     };
+
+    #[test]
+    fn session_context_is_required_by_session_triggers_and_clock_policy() {
+        let plan = |triggers: &[&str], needs_clock: bool| {
+            let mut plan = RuntimeGraphPlan {
+                entrypoints: triggers.iter().map(|t| RuntimeGraphEntrypoint { id: (*t).into(), trigger: (*t).into() }).collect(),
+                params: BTreeMap::new(),
+                state_defaults: BTreeMap::new(),
+                risk: RuntimeRiskSettings::default(),
+                position_sizing: None,
+                nodes: HashMap::new(),
+                incoming: HashMap::new(),
+                outgoing: HashMap::new(),
+            };
+            if needs_clock { plan.risk.policy.entry_after = Some(9 * 60); }
+            plan
+        };
+        assert!(!plan(&["bar_close"], false).requires_session_context());
+        assert!(plan(&["session_open"], false).requires_session_context());
+        assert!(plan(&["bar_close", "session_close"], false).requires_session_context());
+        assert!(plan(&["bar_close"], true).requires_session_context());
+    }
 
     #[test]
     fn fund_operand_string_synthesizes_to_fundamental_type() {

@@ -134,6 +134,12 @@ def candle_store_guidance(exc: CandleStoreError, symbol: str, kind: str) -> str:
 
 def validate_lean_market_context(request: BacktestRunRequest) -> None:
     """Select a verified CSV execution capability; never relabel another axis."""
+    if request.portfolio_allocation != "equal_static":
+        raise LeanBacktestError(
+            "LEAN_MARKET_CONTEXT_UNSUPPORTED: "
+            f"request.portfolio_allocation={request.portfolio_allocation}; "
+            "실행 방식에서 캔들 재생을 선택해 주세요."
+        )
     path = Path(__file__).with_name("backtest_engine_capabilities.json")
     table = json.loads(path.read_text())
     profile = table["lean"].get(request.market, {}) if table.get("schema_version") == 1 else {}

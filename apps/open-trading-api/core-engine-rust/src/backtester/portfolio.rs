@@ -442,16 +442,7 @@ pub(crate) fn run_single_symbol(
                 // validate. The HTTP product path rejects an absent session.
                 evaluate_graph_plan_with_context(plan, &row, history, series_context, &fundamentals)
             }
-            .unwrap_or_else(|err| {
-                crate::graph_runtime::interpreter::RuntimeGraphSignal {
-                    action: Action::Hold,
-                    size: GraphOrderSize::Full,
-                    position_adjustment: false,
-                    reason: format!("graph runtime error: {err}"),
-                    immediate_state_updates: BTreeMap::new(),
-                    post_fill_state_updates: BTreeMap::new(),
-                }
-            });
+            .map_err(|err| format!("GRAPH_RUNTIME_ERROR: {symbol} {candle_day}: {err}"))?;
             if !graph_signal.immediate_state_updates.is_empty() {
                 apply_graph_state_updates(&mut row, &graph_signal.immediate_state_updates);
             }

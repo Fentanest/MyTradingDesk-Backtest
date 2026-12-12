@@ -73,7 +73,6 @@ enum UsProbeCoordinate {
 struct EquityStoreInputs {
     label: crate::minute_backing::MinuteLabel,
     allow_1m_fallback: bool,
-    read_period: fn(&ProvenHistoricalLoader, &str, &crate::historical_reader::HistoricalKey, &HistoricalSeriesSpec<'_>) -> Result<Vec<Candle>, String>,
     backing_error: fn(&HistoricalSeriesSpec<'_>) -> String,
 }
 
@@ -84,7 +83,6 @@ fn equity_store_inputs(market: &str) -> Result<EquityStoreInputs, String> {
         "us" => return Ok(EquityStoreInputs {
             label: MinuteLabel::Start,
             allow_1m_fallback: false,
-            read_period: |_, root, key, spec| Ok(crate::us_candle_store::read_range(root, &key.timeframe, &key.symbol, spec.from_ts, spec.to_ts)),
             backing_error: |spec| format!("historical_data_unavailable: no US backing period for {}/{}", spec.symbol, spec.timeframe),
         }),
         _ => return Err("historical_data_unavailable: unsupported minute axis".into()),
@@ -92,9 +90,31 @@ fn equity_store_inputs(market: &str) -> Result<EquityStoreInputs, String> {
     Ok(EquityStoreInputs {
         label: MinuteLabel::End,
         allow_1m_fallback: true,
-        read_period: |loader, root, key, _spec| loader.domestic_raw(root, key),
         backing_error: |spec| format!("historical_data_unavailable: unsupported timeframe {}", spec.timeframe),
     })
+}
+
+/// Convert verified rows of one physical key into the requested period view.
+/// Only KR daily-family rows and legacy-layout US daily-family rows reach here
+/// with work to do; minute rows keep their provider labels.
+fn convert_verified(
+    key: &crate::historical_reader::HistoricalKey,
+    from_ts: Option<i64>,
+    to_ts: Option<i64>,
+    verified: Vec<Candle>,
+) -> Result<Vec<Candle>, String> {
+    let period = key.timeframe.as_str();
+    if key.asset == crate::historical_reader::AssetClass::EquityUs
+        && crate::candle_store::minute_ncnt(period).is_none()
+    {
+        let mut rows = verified;
+        for row in &mut rows {
+            row.ts = crate::candle_store::normalize_daily_ts(row.ts);
+        }
+        rows.retain(|c| from_ts.is_none_or(|ts| c.ts >= ts) && to_ts.is_none_or(|ts| c.ts <= ts));
+        return Ok(crate::candle_store::collapse_daily_rows(rows, period));
+    }
+    Ok(crate::candle_store::collapse_daily_rows(verified, period))
 }
 
 impl ProvenHistoricalLoader {
@@ -116,12 +136,15 @@ impl ProvenHistoricalLoader {
         })
     }
 
+    /// One verified disk read per physical key. `transform` receives the rows
+    /// already validated by `read_required_verified` (row shape, v2 codec hash,
+    /// strictly increasing timestamps); no second read of the same file exists.
     fn load(
         &self,
         data_root: &str,
         key: crate::historical_reader::HistoricalKey,
         view: String,
-        raw_loader: impl FnOnce() -> Result<Vec<Candle>, String>,
+        transform: impl FnOnce(Vec<Candle>) -> Result<Vec<Candle>, String>,
     ) -> Result<(Vec<Candle>, crate::historical_reader::HistoricalGeneration), String> {
         self.cache
             .load_required_with_generation(
@@ -132,29 +155,21 @@ impl ProvenHistoricalLoader {
                 None,
                 &self.snapshot,
                 || {
-                    if key.asset == crate::historical_reader::AssetClass::EquityUs
+                    let direct_us = key.asset == crate::historical_reader::AssetClass::EquityUs
                         && (crate::candle_store::minute_ncnt(&key.timeframe).is_some()
-                            || key.physical_id.is_some())
-                    {
-                        // Direct minute rows and every `by-id` period carry the
-                        // required start labels; never read a legacy symbol file.
-                        let candles = crate::historical_reader::read_required_verified(
-                            data_root, key, &BacktestBackfillUnavailable,
-                        ).map_err(|error| format!("historical_data_unavailable: {error}"))?;
-                        if candles.iter().any(|row| chrono::DateTime::from_timestamp(row.ts, 0).is_none()) {
-                            return Err("historical_data_unavailable: invalid US minute timestamp".into());
-                        }
-                        return Ok(candles);
+                            || key.physical_id.is_some());
+                    let verified = crate::historical_reader::read_required_verified(
+                        data_root, key, &BacktestBackfillUnavailable,
+                    ).map_err(|error| format!("historical_data_unavailable: {error}"))?;
+                    if verified.iter().any(|row| chrono::DateTime::from_timestamp(row.ts, 0).is_none()) {
+                        return Err("historical_data_unavailable: invalid candle timestamp".into());
                     }
-                    crate::historical_reader::read_required(
-                        data_root,
-                        key,
-                        None,
-                        None,
-                        &BacktestBackfillUnavailable,
-                    )
-                    .map_err(|error| format!("historical_data_unavailable: {error}"))?;
-                    let candles = raw_loader()?;
+                    if direct_us {
+                        // Direct minute rows and every `by-id` period carry the
+                        // required start labels; session/range selection stays with the caller.
+                        return Ok(verified);
+                    }
+                    let candles = transform(verified)?;
                     if candles.is_empty() {
                         Err("historical_data_unavailable: proved store conversion is empty".into())
                     } else {
@@ -178,22 +193,6 @@ impl ProvenHistoricalLoader {
             asset: crate::historical_reader::AssetClass::EquityKr,
             market: venue, symbol, timeframe, from_ts: None, to_ts: None,
         })
-    }
-
-    fn domestic_raw(
-        &self, data_root: &str, key: &crate::historical_reader::HistoricalKey,
-    ) -> Result<Vec<Candle>, String> {
-        let venue = key.market.as_str();
-        let symbol = key.symbol.as_str();
-        let period = key.timeframe.as_str();
-        if venue == "krx" && matches!(period, "D" | "W" | "M" | "Y") {
-            let path = key.store_path(data_root).map_err(|e| e.to_string())?;
-            let rows = crate::candle_csv::read(&path).map_err(|e| e.to_string())?;
-            return Ok(crate::candle_store::collapse_daily_rows(rows.into_iter().map(|row| row.candle).collect(), period));
-        }
-        // The caller has already selected/proved the physical period. A raw
-        // adapter must not silently select a different fallback after that.
-        Ok(crate::candle_store::read_candles(data_root, venue, period, symbol))
     }
 
     /// Apply the selected market visibility input after the shared proven read.
@@ -294,7 +293,7 @@ impl ProvenHistoricalLoader {
             key.physical_id = Some(resolved.security_key().as_str().to_owned());
             key.identity_map_revision = Some(resolved.identity_map_revision);
         }
-        if crate::historical_reader::read_optional(root, key, false).map_err(|e| e.to_string())?.is_none() {
+        if crate::historical_reader::read_optional(root, key, true).map_err(|e| e.to_string())?.is_none() {
             return Ok(vec![]);
         }
         self.equity(root,symbol,timeframe,None,None)
@@ -305,7 +304,7 @@ impl ProvenHistoricalLoader {
     /// final OHLCV is never used to construct a forming value.
     pub(super) fn native_minute_labels(&self, root: &str, symbol: &str, timeframe: &str) -> Result<Vec<i64>, String> {
         let market = if self.request.is_us() { "us".into() } else { self.request.venue_label() };
-        let inputs = equity_store_inputs(&market)?;
+        equity_store_inputs(&market)?;
         let spec = HistoricalSeriesSpec {asset:if self.request.is_us() {crate::historical_reader::AssetClass::EquityUs} else {crate::historical_reader::AssetClass::EquityKr},
             market:&market,symbol,timeframe,from_ts:None,to_ts:None};
         let probe = self.us_probe_coordinate(root, symbol)?;
@@ -317,8 +316,8 @@ impl ProvenHistoricalLoader {
             key.physical_id = Some(resolved.security_key().as_str().to_owned());
             key.identity_map_revision = Some(resolved.identity_map_revision);
         }
-        if crate::historical_reader::read_optional(root,key.clone(),false).map_err(|e|e.to_string())?.is_none(){return Ok(vec![]);}
-        let (rows,_) = self.load(root,key.clone(),format!("backtest:native-labels:{timeframe}"),|| (inputs.read_period)(self,root,&key,&spec))?;
+        if crate::historical_reader::read_optional(root,key.clone(),true).map_err(|e|e.to_string())?.is_none(){return Ok(vec![]);}
+        let (rows,_) = self.load(root,key.clone(),format!("backtest:native-labels:{timeframe}"),|verified| convert_verified(&key, spec.from_ts, spec.to_ts, verified))?;
         let rows = if let UsProbeCoordinate::ById(resolved) = &probe {
             classify_by_id_rows(root, &resolved.record, timeframe, rows)?
         } else {
@@ -451,19 +450,16 @@ impl ProvenHistoricalLoader {
         };
         let view = format!("{view_prefix}:{}:{:?}:{:?}", spec.timeframe, spec.from_ts, spec.to_ts);
         let us_direct_minutes = spec.market == "us" && crate::candle_store::minute_ncnt(spec.timeframe).is_some();
-        let (mut raw, generation) = self.load(data_root, key.clone(), view, || {
-            let candles = if let Some(minutes) = crate::candle_store::minute_ncnt(spec.timeframe).filter(|m| *m > 1 && period == "1m") {
-                // Read the very same canonical key proved by load(), never a
-                // second timeframe chosen independently by the raw adapter.
-                let path = key.store_path(data_root).map_err(|e| e.to_string())?;
-                let mut base: Vec<_> = crate::candle_csv::read(&path).map_err(|e| e.to_string())?
-                    .into_iter().map(|row| row.candle).collect();
+        let (mut raw, generation) = self.load(data_root, key.clone(), view, |verified| {
+            if let Some(minutes) = crate::candle_store::minute_ncnt(spec.timeframe).filter(|m| *m > 1 && period == "1m") {
+                // Aggregate the very same verified canonical key rows, never a
+                // second read or a timeframe chosen independently.
+                let mut base = verified;
                 base.retain(|c| spec.from_ts.is_none_or(|ts| c.ts >= ts) && spec.to_ts.is_none_or(|ts| c.ts <= ts));
-                crate::minute_backing::aggregate_minutes(&base, minutes, inputs.label)
+                Ok(crate::minute_backing::aggregate_minutes(&base, minutes, inputs.label))
             } else {
-                (inputs.read_period)(self, data_root, &key, &spec)?
-            };
-            Ok(candles)
+                convert_verified(&key, spec.from_ts, spec.to_ts, verified)
+            }
         }).map_err(|error| {
             if us_direct_minutes {
                 format!("historical_data_unavailable: direct {period} input for {}: {error}", spec.symbol)
@@ -1054,6 +1050,25 @@ fn read_candles_parquet(path: &Path) -> Result<Vec<Candle>> {
         }
     }
 
+    // Same row invariants as the canonical CSV reader (`historical_reader::parse_row`).
+    for (index, c) in candles.iter().enumerate() {
+        let finite = [c.open, c.high, c.low, c.close, c.volume].into_iter().all(f64::is_finite);
+        let valid = c.ts > 0
+            && chrono::DateTime::from_timestamp(c.ts, 0).is_some()
+            && finite
+            && c.open > 0.0 && c.high > 0.0 && c.low > 0.0 && c.close > 0.0
+            && c.low <= c.high
+            && c.volume >= 0.0
+            && (c.volume == 0.0 || (c.low <= c.open.min(c.close) && c.high >= c.open.max(c.close)));
+        if !valid {
+            anyhow::bail!(
+                "historical_data_unavailable: invalid parquet candle row {} in {}",
+                index + 1,
+                path.display()
+            );
+        }
+    }
+
     candles.sort_by_key(|candle| candle.ts);
     Ok(candles)
 }
@@ -1583,7 +1598,7 @@ mod tests {
         assert!(corrupt.contains("candle row_hash mismatch"), "{corrupt}");
         write_rows(&aaa_path, &[Candle::new(i64::MAX, 10., 12., 9., 11., 2.)]);
         let invalid_time = load_candle_map(data_root, &minute_req("us", &["AAA", "BBB"], "5m")).await.unwrap_err().to_string();
-        assert!(invalid_time.contains("invalid US minute timestamp"), "{invalid_time}");
+        assert!(invalid_time.contains("invalid candle timestamp"), "{invalid_time}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1656,6 +1671,27 @@ mod tests {
         assert_eq!(loaded[1].close, candles[1].close);
 
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn parquet_rows_must_satisfy_canonical_candle_invariants() {
+        let base_dir = crate::test_temp::TestTempDir::new("open-trading-api-parquet-invalid");
+        let base = base_dir.to_path_buf();
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("invalid.parquet");
+        for bad in [
+            Candle::new(2, 10.0, 9.0, 11.0, 10.0, 100.0),   // low > high
+            Candle::new(2, 0.0, 11.0, 9.0, 10.0, 100.0),    // non-positive price
+            Candle::new(2, 10.0, 11.0, 9.0, 10.0, -1.0),    // negative volume
+            Candle::new(2, 12.0, 11.0, 9.0, 10.0, 100.0),   // open outside range with volume
+            Candle::new(2, f64::NAN, 11.0, 9.0, 10.0, 1.0), // non-finite
+            Candle::new(0, 10.0, 11.0, 9.0, 10.0, 1.0),     // non-positive timestamp
+        ] {
+            write_candles_parquet(&path, &[Candle::new(1, 10.0, 11.0, 9.0, 10.5, 100.0), bad]).unwrap();
+            let error = read_candles_parquet(&path).unwrap_err().to_string();
+            assert!(error.starts_with("historical_data_unavailable: invalid parquet candle row 2"), "{error}");
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 
