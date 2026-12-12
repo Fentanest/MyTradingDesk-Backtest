@@ -107,7 +107,7 @@ pub(super) fn migrate(progress: &mut UpdateProgress, tasks: &[UpdateTask], prefi
 // Each atomic coordinate record is authoritative after the snapshot watermark.
 // A record carries absolute global fallback counts: overwriting an earlier record
 // for the same coordinate cannot lose an increment during replay.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CoordinateRecord {
     revision: u64,
     id: String,
@@ -214,6 +214,33 @@ impl CoordinateRecord {
         progress.updated_at = self.updated_at;
     }
 }
+// BT #68: parsed coordinate records are cached by file signature (same pattern as
+// the US store). Every lookup still stats the file, so atomic replacement,
+// in-place rewrite and removal stay observable; only the re-parse is skipped.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    identity: (u64, u64, i64, i64, u32),
+}
+fn stamp(path: &std::path::Path) -> std::io::Result<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path)?;
+    Ok(Stamp {
+        len: m.len(),
+        modified: m.modified()?,
+        identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.mode()),
+    })
+}
+#[derive(Default)]
+struct ReadCache {
+    directory: PathBuf,
+    records: HashMap<PathBuf, (Stamp, Arc<CoordinateRecord>)>,
+}
+static READ_CACHE: LazyLock<Mutex<Vec<ReadCache>>> = LazyLock::new(Default::default);
+#[cfg(test)]
+pub(super) static RECORD_PARSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub(super) fn load(root: &str) -> Result<UpdateProgress> {
     let path = update_progress_path(root);
     let bytes = match std::fs::read(&path) {
@@ -244,26 +271,57 @@ pub(super) fn load(root: &str) -> Result<UpdateProgress> {
     if !progress.coordinate_checkpoint {
         return Ok(progress);
     }
-    let entries = match std::fs::read_dir(records_dir(root, &progress.campaign_id)) {
+    let directory = records_dir(root, &progress.campaign_id);
+    let entries = match std::fs::read_dir(&directory) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(progress),
         Err(e) => return Err(e.into()),
     };
+    let mut caches = READ_CACHE.lock().unwrap();
+    let index = if let Some(index) = caches.iter().position(|c| c.directory == directory) {
+        index
+    } else {
+        if caches.len() == 4 {
+            caches.remove(0);
+        }
+        caches.push(ReadCache { directory, ..Default::default() });
+        caches.len() - 1
+    };
+    let cache = &mut caches[index].records;
+    let mut seen = HashSet::new();
     let mut records = Vec::new();
     for entry in entries {
         let path = entry?.path();
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let record: CoordinateRecord = serde_json::from_slice(&std::fs::read(path)?)?;
+        let before = stamp(&path)?;
+        let record = match cache.get(&path).filter(|(old, _)| old == &before) {
+            Some((_, record)) => record.clone(),
+            None => {
+                #[cfg(test)]
+                RECORD_PARSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let record: Arc<CoordinateRecord> =
+                    Arc::new(serde_json::from_slice(&std::fs::read(&path)?)?);
+                // A racing writer is safe to replay, but never cache under
+                // metadata that describes different bytes.
+                if before == stamp(&path)? {
+                    cache.insert(path.clone(), (before, record.clone()));
+                }
+                record
+            }
+        };
+        seen.insert(path);
         if record.revision > progress.coordinate_revision {
             records.push(record);
         }
     }
+    cache.retain(|path, _| seen.contains(path));
+    drop(caches);
     records.sort_by_key(|r| r.revision);
     if !records.is_empty() {
         for record in records {
-            record.apply(&mut progress);
+            (*record).clone().apply(&mut progress);
         }
         let tasks: Vec<UpdateTask> = crate::candle_due::thaw_work(root, &progress.frozen_work_ref)?;
         project(&mut progress, &tasks);
@@ -466,7 +524,19 @@ pub(super) async fn run<E: UpdateExecutor>(
     let mut exhausted = 0;
     let mut carry_resumed = false;
     let mut status_refresh = std::time::Instant::now();
+    // BT #68: coordinates waiting for a persisted retry time hold neither their
+    // coordinate lock nor a collection slot; peers overtake them meanwhile.
+    let mut retry_wait: Vec<(DateTime<Utc>, UpdateTask)> = Vec::new();
     loop {
+        let due_at = Utc::now();
+        let mut index = 0;
+        while index < retry_wait.len() {
+            if retry_wait[index].0 <= due_at {
+                pending.push_front(retry_wait.swap_remove(index).1);
+            } else {
+                index += 1;
+            }
+        }
         let notified = changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -625,13 +695,13 @@ pub(super) async fn run<E: UpdateExecutor>(
                                 _ = tokio::time::sleep(timing.throttle) => {}
                             }
                         }
-                        result.map(|r| (id, r))
+                        result.map(|r| (id, task, r))
                     })
                     .await
             });
         }
         if workers.is_empty() {
-            if stop || pending.is_empty() {
+            if stop || (pending.is_empty() && retry_wait.is_empty()) {
                 break;
             }
             tokio::select! {
@@ -647,7 +717,17 @@ pub(super) async fn run<E: UpdateExecutor>(
                 project(progress, &tasks);
                 if !reason.is_empty() { progress.stopped_because = reason; }
                 match result.expect("worker") {
-                    Ok((id, TaskDisposition::Settled)) => {
+                    Ok((id, task, TaskDisposition::RetryWait)) => {
+                        let due = progress
+                            .coordinates
+                            .get(&id)
+                            .and_then(|state| state.next_retry_at.as_deref())
+                            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                            .map(|at| at.with_timezone(&Utc))
+                            .unwrap_or_else(Utc::now);
+                        retry_wait.push((due, task));
+                    }
+                    Ok((id, _, TaskDisposition::Settled)) => {
                         let transient = progress.coordinates.get(&id).is_some_and(|s| s.source == "kis" && s.last_error_class == "provider_transient");
                         exhausted = if transient { exhausted + 1 } else { 0 };
                         if exhausted == 3 && progress.done < progress.total {
