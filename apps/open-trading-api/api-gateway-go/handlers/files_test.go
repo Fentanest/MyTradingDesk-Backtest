@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -73,5 +74,26 @@ func TestSendExportedStrategyRejectsPythonAndZip(t *testing.T) {
 				t.Fatalf("unexpected %s export body: %s", format, body)
 			}
 		})
+	}
+}
+
+func TestValidateYAMLWithRustKeepsPercentMessageVerbatim(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"bad value %s here"}`))
+	}))
+	defer srv.Close()
+	_, err := validateYAMLWithRust(&Deps{RustEngine: srv.URL}, "a: 1")
+	if err == nil || err.Error() != "bad value %s here" {
+		t.Fatalf("message must be verbatim, got %v", err)
+	}
+}
+
+func TestCallCoordinateRetryPostRejectsEmptyBaseURL(t *testing.T) {
+	t.Parallel()
+	_, _, err := callCoordinateRetryPost(context.Background(), "", internalCoordinateRetry{})
+	if err == nil || err.Error() != "rust engine unavailable" {
+		t.Fatalf("empty base must fail before dialing, got %v", err)
 	}
 }

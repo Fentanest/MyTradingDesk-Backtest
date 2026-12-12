@@ -173,6 +173,7 @@ func callCoordinateRetryGet(parent context.Context, baseURL, retryID string) (in
 func callCoordinateRetryRust(parent context.Context, method, target string, body []byte) (int, []byte, error) {
 	// An empty RustEngine base yields a relative "/internal/..." target; reject
 	// anything that is not an absolute http(s) URL before it can be dialed.
+	target = strings.TrimSpace(target)
 	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
 		return 0, nil, errors.New("rust engine unavailable")
 	}
