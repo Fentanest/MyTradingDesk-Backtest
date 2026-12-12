@@ -1,10 +1,13 @@
 "use client";
 import type { BuilderState, BuilderRuntimeParam, BuilderStateVariable } from "@/generated/frontend-shared/strategy/builder-types";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 function JsonField({ label, value, onChange, onDraftError }: { label: string; value: unknown; onChange: (v: unknown) => void; onDraftError: (error: string) => void }) {
   const [error, setError] = useState("");
-  return <label>{label}<textarea rows={3} defaultValue={JSON.stringify(value, null, 2)} onBlur={e => { try { onChange(JSON.parse(e.target.value)); setError(""); onDraftError(""); } catch { setError("입력 형식을 확인해 주세요."); onDraftError("매개변수·상태의 입력 형식을 확인해 주세요."); } }} />{error && <span role="alert">{error}</span>}</label>;
+  const serialized = JSON.stringify(value, null, 2);
+  const [text, setText] = useState(serialized);
+  useEffect(() => { setText(serialized); setError(""); }, [serialized]);
+  return <label>{label}<textarea rows={3} value={text} onChange={e => setText(e.target.value)} onBlur={e => { try { onChange(JSON.parse(e.target.value)); setError(""); onDraftError(""); } catch { setError("입력 형식을 확인해 주세요."); onDraftError("매개변수·상태의 입력 형식을 확인해 주세요."); } }} />{error && <span role="alert">{error}</span>}</label>;
 }
 export function DefinitionEditor({ state, onChange, onDraftError }: { state: BuilderState; onChange: (s: BuilderState) => void; onDraftError: (error: string) => void }) {
   const a = state.algorithm;

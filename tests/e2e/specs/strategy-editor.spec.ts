@@ -169,7 +169,7 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
   await expect(page.getByLabel('저장 이름 (영문·숫자·밑줄)')).toHaveValue('ui_changed');
   failSave = 0; await page.getByRole('button', { name: '저장', exact: true }).click();
   await expect(page.getByRole('status').filter({ hasText: '저장됨' })).toBeVisible();
-  await expect(page.locator('.se-status')).toHaveText('저장됨');
+  await expect(page.locator('.se-status')).toHaveText('저장됨 · 전략을 저장했습니다.');
   const nameLabel = page.locator('label[for=strategy-name]');
   const nameBox = await nameLabel.boundingBox(), requiredBox = await nameLabel.locator('span').boundingBox();
   expect(requiredBox!.y - nameBox!.y).toBeLessThan(6);

@@ -39,6 +39,7 @@ test("LIVE3 N03 completed result keeps the stored job, a failed job clears it", 
     const noop = () => {};
     const bindings = {
       userMessage, ApiError,
+      jobAbortRef: { current: null }, jobSeqRef: { current: 0 },
       getBacktestJobStatus: async () => ({ success: true, data: { state: item.state, progress: 50, error: "실패" } }),
       getBacktestJobResult: async () => ({ success: true, data: result }),
       waitForBacktestJobResult: async () => ({ success: true, data: result }),
@@ -89,6 +90,8 @@ test("LIVE3 F1 a pending new submission no longer points at the previous complet
     setSupport: noop,
     runBacktest: () => new Promise(resolve => { release = resolve; submitted(); }),
     runCustomBacktest: () => { throw new Error("not used"); },
+    resolveBacktestSession: () => "regular", resolveBacktestVenue: () => "us",
+    isValidInitialCapital: (value: number) => Number.isFinite(value) && value > 0,
     resolveBacktestJob: async (jobId: string) => { resolved.push(jobId); },
     setIsRunning: noop, setJobProgress: noop, setJobStatusMessage: noop, setError: noop, setResult: noop,
     setComparison: noop, setComparisonError: noop,

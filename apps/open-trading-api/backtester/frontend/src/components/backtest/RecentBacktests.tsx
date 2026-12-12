@@ -21,15 +21,16 @@ export function RecentBacktests({ currentRun, busy, onOpen }: {
   const refresh = useCallback(() => setRevision(value => value + 1), []);
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setError("");
-    listBacktestJobs().then(response => {
+    listBacktestJobs(undefined, { signal: controller.signal }).then(response => {
       if (!response.success) throw new Error("list unavailable");
       if (!cancelled) setJobs([...response.data].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 10));
     }).catch(() => {
       if (!cancelled) setError("최근 실행 목록을 불러오지 못했습니다. 다시 시도해 주세요.");
     }).finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
+    return () => { cancelled = true; controller.abort(); };
   }, [currentRun, revision]);
 
   return <section className="ds-card ds-stack" aria-label="최근 실행" style={{ padding: 16, minWidth: 0 }}>

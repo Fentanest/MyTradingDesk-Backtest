@@ -38,11 +38,15 @@ export function StrategyEditor() {
   const [check, setCheck] = useState<StrategyCheckResult | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
   const guard = useRef<HTMLDialogElement>(null), errorRef = useRef<HTMLDivElement>(null), pending = useRef<(() => void) | null>(null), returnFocus = useRef<HTMLElement | null>(null);
-  const session = useRef(createStrategyValidationSession()), openSeq = useRef(0);
+  const session = useRef(createStrategyValidationSession()), openSeq = useRef(0), loadedYamlRef = useRef(false);
   const yaml = useMemo(() => base ? editDocument(base.source, base.state, state) : buildYamlString(state), [base, state]);
   const dirty = yaml !== savedSource || draft !== null;
   const current = useRef(yaml); current.current = yaml;
-  useEffect(() => { session.current.invalidate(); setCheck(null); setMessage(""); setError(""); }, [yaml]);
+  useEffect(() => {
+    if (loadedYamlRef.current) return; // open() just loaded this yaml: keep its check and message
+    session.current.invalidate(); setCheck(null); setMessage(""); setError("");
+  }, [yaml]);
+  useEffect(() => { loadedYamlRef.current = false; });
   const refresh = useCallback(async () => {
     setLoading(true); setListError("");
     const results = await Promise.allSettled([listStrategies(), listTemplates()]);
@@ -73,7 +77,7 @@ export function StrategyEditor() {
       if (sequence !== openSeq.current) return;
       setCheck(result);
       if (!result?.document?.valid) throw new Error(result?.document ? "전략 내용을 확인해 주세요. 오류 상세에서 위치를 확인할 수 있습니다." : "전략을 확인하지 못했습니다. 연결을 확인하고 다시 적용해 주세요.");
-      builder.loadState(parsed); setBase({ source, state: parsed }); setArtifact(next); setSavedSource(loaded ? next && !next.readonly ? source : "" : savedSource); setDraft(null); setFormError(""); setCheck(result); setMessage("전략을 열었습니다.");
+      loadedYamlRef.current = true; builder.loadState(parsed); setBase({ source, state: parsed }); setArtifact(next); setSavedSource(loaded ? next && !next.readonly ? source : "" : savedSource); setDraft(null); setFormError(""); setCheck(result); setMessage("전략을 열었습니다.");
     } catch (e) { report(builderYamlErrorText(e, "전략 파일 형식을 확인해 주세요.")); }
     finally { if (sequence === openSeq.current) setBusy(false); }
   }
@@ -83,7 +87,7 @@ export function StrategyEditor() {
       const response = preset ? (await getTemplate(id)).data : (await getStrategyYaml(id)).data;
       if (sequence !== openSeq.current) return;
       await open(response.yaml, preset ? { ...response, storage_id: id, source_sha256: "", readonly: true, template: true } : response as StrategyYamlArtifact);
-    } catch { report("전략을 불러오지 못했습니다. 다시 시도해 주세요."); setBusy(false); }
+    } catch { if (sequence !== openSeq.current) return; report("전략을 불러오지 못했습니다. 다시 시도해 주세요."); setBusy(false); }
   }
   async function validate() {
     const result = await session.current.check(yaml, "document", "rust");
@@ -98,7 +102,7 @@ export function StrategyEditor() {
       if (!await validate() || current.current !== snapshot) { report("전략 내용을 확인한 뒤 다시 저장해 주세요."); return false; }
       const result = await saveStrategyYaml(state.metadata.id, snapshot, artifact && artifact.storage_id === state.metadata.id && !artifact.readonly ? artifact.source_sha256 : null);
       if (current.current !== snapshot) return false;
-      setArtifact(result.data); setSavedSource(snapshot); setMessage(""); void refresh(); return true;
+      setArtifact(result.data); setSavedSource(snapshot); setMessage("전략을 저장했습니다."); void refresh(); return true;
     } catch (e) { report(e instanceof ApiError && e.statusCode === 409 ? "다른 곳에서 바뀌었거나 같은 이름의 전략이 있습니다. 새 저장 이름으로 저장하거나 다시 불러오세요." : "저장하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요."); return false; }
     finally { setBusy(false); }
   }
