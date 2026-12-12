@@ -25,7 +25,7 @@ cd "$P2_DIR"
 
 if ! curl -fsS http://127.0.0.1:${API_GATEWAY_PORT:-3097}/health/ready >/dev/null 2>&1; then
     echo "[Warn] API Gateway가 실행 중이 아닙니다."
-    echo "       먼저 레포 루트에서 'make up' 또는 'docker compose up -d api-gateway core-engine' 를 실행하세요."
+    echo "       먼저 레포 루트에서 'docker compose up -d api-gateway core-engine' 를 실행하세요."
     echo ""
 fi
 
@@ -38,5 +38,13 @@ if [ -f ".env" ]; then
     echo "[.env] 환경변수 로드 완료"
 fi
 
+if [ -n "${PYTHON_BIN:-}" ]; then
+    MCP_PYTHON="$PYTHON_BIN"
+elif [ -x ".venv-tests/bin/python" ]; then
+    MCP_PYTHON=".venv-tests/bin/python"
+else
+    MCP_PYTHON="python3"
+fi
+
 MCP_HOST="$HOST" MCP_PORT="$PORT" \
-    uv run python -m kis_mcp.server
+    "$MCP_PYTHON" -m kis_mcp.server

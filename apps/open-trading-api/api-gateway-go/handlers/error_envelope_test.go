@@ -129,3 +129,14 @@ func TestWriteErrorEnvelopeNeverDropsMessage(t *testing.T) {
 		t.Fatal("message must be present")
 	}
 }
+
+func TestErrorMessageExtractsNestedErrorObject(t *testing.T) {
+	got := errorMessage(map[string]any{"error": map[string]any{"code": "invalid_query", "message": "bad query"}}, 400)
+	if got != "bad query" {
+		t.Fatalf("got %q", got)
+	}
+	got = errorMessage(map[string]any{"error": map[string]any{"code": "invalid_query"}}, 400)
+	if got != "invalid_query" {
+		t.Fatalf("got %q", got)
+	}
+}

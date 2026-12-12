@@ -63,6 +63,13 @@ func errorMessage(details any, status int) string {
 				return strings.TrimSpace(message)
 			}
 		}
+		if nested, ok := payload["error"].(map[string]any); ok {
+			for _, key := range []string{"message", "detail", "code"} {
+				if message, ok := nested[key].(string); ok && strings.TrimSpace(message) != "" {
+					return strings.TrimSpace(message)
+				}
+			}
+		}
 	}
 	if status == fiber.StatusUnprocessableEntity {
 		return "request validation failed"
