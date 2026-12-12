@@ -63,7 +63,7 @@ pub fn run_with_series(
     benchmark_curve: Option<&BTreeMap<String, f64>>,
     series_context_by_symbol: &HashMap<String, RuntimeSeriesContext>,
 ) -> Result<BacktestResult> {
-    if req.portfolio_allocation == "equal_rebalance" {
+    if req.portfolio_allocation.trim() == "equal_rebalance" {
         anyhow::bail!(crate::backtest_api::EQUAL_REBALANCE_BLOCKED);
     }
     if let Some(reason) = graph_plan.and_then(super::historical_unsupported_reason) {

@@ -422,7 +422,7 @@ pub(crate) async fn backtest_run(
             "message": "호가 기준 체결에는 시각별 호가 데이터가 필요합니다. 데이터를 추가하거나 체결 방식을 변경해 주세요."
         }));
     }
-    if req.portfolio_allocation == "equal_rebalance" {
+    if req.portfolio_allocation.trim() == "equal_rebalance" {
         return Json(json!({"success": false, "message": EQUAL_REBALANCE_BLOCKED}));
     }
     if !matches!(req.portfolio_allocation.as_str(), "equal_static") {
@@ -1929,6 +1929,8 @@ mod response_tests {
         }
         let blocked = rejected_response(json!({"portfolio_allocation": "equal_rebalance", "rebalance_every_bars": 5})).await;
         assert_eq!(blocked, json!({"success": false, "message": EQUAL_REBALANCE_BLOCKED}));
+        let padded = rejected_response(json!({"portfolio_allocation": " equal_rebalance ", "rebalance_every_bars": 5})).await;
+        assert_eq!(padded, json!({"success": false, "message": EQUAL_REBALANCE_BLOCKED}));
         for fraction in [0.0, 0.04, 0.91, 1.5, -0.1] {
             let refused = rejected_response(json!({"oos_fraction": fraction, "commission_rate": 0.0})).await;
             assert_eq!(refused, json!({"success": false, "message": OOS_FRACTION_INVALID}), "{fraction}");
