@@ -25,6 +25,8 @@ test("BT98 미장 오류 영향 미리보기 세션·data-market 스코프·잘�
   await expect(workbench).toHaveAttribute("data-market", "us");
   await page.getByTestId("backtest-quick-stock-AAPL").click();
   await page.getByLabel("캔들 간격", { exact: true }).selectOption("1m");
+  await expect(page.locator("input[type=date]").last()).toHaveValue("2026-09-03");
+  await expect(page.getByRole("status").filter({ hasText: "증권사 데이터 오류 영향" })).toContainText("미처리 0개");
   const lastSession = async () => { await expect.poll(() => summaries.length).toBeGreaterThan(0); const n = summaries.length; await page.waitForTimeout(600); expect(summaries.length).toBeGreaterThanOrEqual(n); return summaries.at(-1)!.searchParams; };
   const session = page.locator("#backtest-us-session");
   for (const selected of ["premarket", "daytime"]) {
