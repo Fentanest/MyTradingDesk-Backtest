@@ -490,6 +490,11 @@ pub fn us_point_in_time_membership_evidence(
                                     "pre_listing_window",
                                     "requested window begins before the proven US identity validity start".to_string(),
                                 )
+                            } else if record.valid_to.is_some_and(|to| to < start) {
+                                (
+                                    "unknown_or_inactive",
+                                    "proven US identity validity ended before the requested window".to_string(),
+                                )
                             } else if record.valid_to.is_some_and(|to| to < end) {
                                 terminal_position_policy =
                                     Some("liquidate_at_last_observed_close".to_string());
@@ -1382,6 +1387,7 @@ mod us_membership_tests {
             proven("ZZOK", None, None),
             proven("ZZEND", Some("2020-01-01"), Some("2024-06-30")),
             proven("ZZLATE", Some("2024-03-01"), None),
+            proven("ZZOLD", Some("2020-01-01"), Some("2023-06-30")),
             IdentityRecord::new("ZZPRV", "NAS", None, None, None, 1).unwrap(),
             conflicted,
         ]);
@@ -1392,6 +1398,9 @@ mod us_membership_tests {
         assert_eq!(t[0].status, "verified_terminal");
         assert_eq!(t[0].terminal_position_policy.as_deref(), Some("liquidate_at_last_observed_close"));
         assert_eq!(t[0].last_observed_date.as_deref(), Some("2024-06-30"));
+        let old = one(&dr, "ZZOLD", "warn");
+        assert_eq!(old[0].status, "unknown_or_inactive");
+        assert!(old[0].terminal_position_policy.is_none());
         assert_eq!(one(&dr, "ZZLATE", "warn")[0].status, "pre_listing_window");
         assert_eq!(one(&dr, "ZZNONE", "warn")[0].status, "symbol_unobserved");
         assert_eq!(one(&dr, "ZZPRV", "warn")[0].status, "unverified");
