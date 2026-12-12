@@ -22,7 +22,7 @@ func ingestionObservationProxy(d *Deps, route string) fiber.Handler {
 		query := string(c.Request().URI().QueryString())
 		values, err := url.ParseQuery(query)
 		allowed := map[string]bool{}
-		if route != "summary" {
+		if route != "summary" && route != "timeframe-progress" {
 			for _, key := range []string{"snapshot_id", "cursor", "limit"} {
 				allowed[key] = true
 			}
