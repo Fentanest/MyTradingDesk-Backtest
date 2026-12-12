@@ -93,20 +93,26 @@ func RegisterSymbols(g fiber.Router, d *Deps) {
 		if err != nil {
 			return errJSON(c, fiber.StatusInternalServerError, "종목 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
 		}
-		kospiCount, kosdaqCount := countExchanges(all)
 		var updated any
 		if !fetchedAt.IsZero() {
-			updated = fetchedAt.Format("2006-01-02 15:04:05")
+			updated = fetchedAt.UTC().Format(time.RFC3339)
 		}
-		return c.JSON(fiber.Map{
-			"kospi_count":    kospiCount,
-			"kosdaq_count":   kosdaqCount,
-			"total_count":    len(all),
-			"updated_at":     updated,
-			"kospi_updated":  updated,
-			"kosdaq_updated": updated,
-			"needs_update":   len(all) == 0 || fetchedAt.IsZero() || stale,
-		})
+		market := store.market
+		if market == "" {
+			market = "kr"
+		}
+		status := fiber.Map{
+			"market":       market,
+			"total_count":  len(all),
+			"updated_at":   updated,
+			"needs_update": len(all) == 0 || fetchedAt.IsZero() || stale,
+		}
+		// 코스피/코스닥 구분은 국장 전용이다. 미장에는 이 키를 싣지 않는다.
+		if market == "kr" {
+			status["kospi_count"], status["kosdaq_count"] = countExchanges(all)
+			status["kospi_updated"], status["kosdaq_updated"] = updated, updated
+		}
+		return c.JSON(status)
 	})
 
 	g.Get("/:code", func(c *fiber.Ctx) error {
