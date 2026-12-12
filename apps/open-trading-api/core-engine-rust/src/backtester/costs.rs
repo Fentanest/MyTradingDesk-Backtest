@@ -178,8 +178,9 @@ pub struct ResolvedCosts {
 }
 
 impl ResolvedCosts {
-    /// 이 종목·체결일의 (증권거래세, 농특세). 사전 검사로 구간이 덮였으므로 없으면 불변식 위반.
-    pub fn sell_taxes(&self, symbol: &str, trading_date: &str) -> (f64, f64) {
+    /// 이 종목·체결일의 (증권거래세, 농특세). 사전 검사로 구간이 덮였어야 하며,
+    /// 표를 벗어나면 패닉 대신 오류를 돌려 실행을 실패시킨다.
+    pub fn sell_taxes(&self, symbol: &str, trading_date: &str) -> Result<(f64, f64), String> {
         self.sell_tax_schedule
             .get(symbol)
             .and_then(|rows| {
@@ -189,21 +190,21 @@ impl ResolvedCosts {
                 })
             })
             .map(|row| (row.securities_tax, row.rural_tax))
-            .unwrap_or_else(|| panic!("COST_HISTORY_UNAVAILABLE: {symbol} {trading_date} outside preflighted schedule"))
+            .ok_or_else(|| format!("COST_HISTORY_UNAVAILABLE: {symbol} {trading_date} outside preflighted schedule"))
     }
 
     /// 미장 매도 규제 비용(SEC + TAF), 원장 단위. 국장·면제 확인 종목은 0.
-    pub fn us_sell_fee_units(&self, symbol: &str, trading_date: &str, gross_units: i64, quantity: i64, scale: i64) -> i64 {
-        let Some(fees) = &self.us_sell_fees else { return 0 };
+    pub fn us_sell_fee_units(&self, symbol: &str, trading_date: &str, gross_units: i64, quantity: i64, scale: i64) -> Result<i64, String> {
+        let Some(fees) = &self.us_sell_fees else { return Ok(0) };
         if fees.status.get(symbol).map(String::as_str) == Some("exempt") {
-            return 0;
+            return Ok(0);
         }
         let in_period = |from: &str, to: &Option<String>| from <= trading_date && trading_date <= to.as_deref().unwrap_or(OPEN_END);
         let sec = fees.sec.iter().find(|row| in_period(&row.from, &row.to))
-            .unwrap_or_else(|| panic!("COST_HISTORY_UNAVAILABLE: SEC {trading_date} outside preflighted schedule"));
+            .ok_or_else(|| format!("COST_HISTORY_UNAVAILABLE: SEC {trading_date} outside preflighted schedule"))?;
         let taf = fees.taf.iter().find(|row| in_period(&row.from, &row.to))
-            .unwrap_or_else(|| panic!("COST_HISTORY_UNAVAILABLE: TAF {trading_date} outside preflighted schedule"));
-        sec_fee_units(gross_units, sec.rate, scale) + taf_fee_units(quantity, taf.per_share, taf.cap, scale)
+            .ok_or_else(|| format!("COST_HISTORY_UNAVAILABLE: TAF {trading_date} outside preflighted schedule"))?;
+        Ok(sec_fee_units(gross_units, sec.rate, scale) + taf_fee_units(quantity, taf.per_share, taf.cap, scale))
     }
 }
 
@@ -484,7 +485,7 @@ mod tests {
                     for (symbol, checks) in want["sell_taxes_on"].as_object().unwrap() {
                         for (day, pair) in checks.as_object().unwrap() {
                             let pair = pair.as_array().unwrap();
-                            assert_eq!(got.sell_taxes(symbol, day), (pair[0].as_f64().unwrap(), pair[1].as_f64().unwrap()), "{name} {symbol} {day}");
+                            assert_eq!(got.sell_taxes(symbol, day).unwrap(), (pair[0].as_f64().unwrap(), pair[1].as_f64().unwrap()), "{name} {symbol} {day}");
                         }
                     }
                     if let Some(checks) = want.get("us_fee_units") {
@@ -494,7 +495,7 @@ mod tests {
                         assert_eq!(serde_json::to_value(&fees.status).unwrap(), want["status"], "{name}");
                         for row in checks.as_array().unwrap() {
                             assert_eq!(got.us_sell_fee_units(row["symbol"].as_str().unwrap(), row["date"].as_str().unwrap(),
-                                row["gross_units"].as_i64().unwrap(), row["quantity"].as_i64().unwrap(), row["scale"].as_i64().unwrap()),
+                                row["gross_units"].as_i64().unwrap(), row["quantity"].as_i64().unwrap(), row["scale"].as_i64().unwrap()).unwrap(),
                                 row["fee"].as_i64().unwrap(), "{name} {row}");
                         }
                     }
@@ -519,9 +520,9 @@ mod tests {
             let costs = resolve(false, case["venue"].as_str().unwrap(), &[symbol.clone()], &instruments, &BTreeMap::new(), date, date, &inputs).unwrap();
             let request = super::super::RunRequest { costs: Some(costs), ..Default::default() };
             let gross = case["price"].as_i64().unwrap() * case["quantity"].as_i64().unwrap();
-            let mut fee = super::super::portfolio::ledger_charge(gross, request.commission_rate_for(&symbol));
+            let mut fee = super::super::portfolio::ledger_charge(gross, request.commission_rate_for(&symbol).unwrap());
             if case["side"] == "sell" {
-                fee += request.sell_charge_units(&symbol, date, gross, case["quantity"].as_i64().unwrap(), 1);
+                fee += request.sell_charge_units(&symbol, date, gross, case["quantity"].as_i64().unwrap(), 1).unwrap();
             }
             assert_eq!(fee, case["fee"].as_i64().unwrap(), "{}", case["name"]);
         }
@@ -549,7 +550,7 @@ mod tests {
         assert_eq!(fees_schedule.status["VXX"], "unknown");
         assert_eq!(fees_schedule.status["ZZZZ"], "unknown");
         // 체결일 기준(결제일 환산). 매도 10,000달러·100주.
-        let fees = |symbol, day| got.us_sell_fee_units(symbol, day, 10_000 * 10_000, 100, 10_000);
+        let fees = |symbol, day| got.us_sell_fee_units(symbol, day, 10_000 * 10_000, 100, 10_000).unwrap();
         assert_eq!(fees("AAPL", "2026-04-01"), 200); // SEC 0 + TAF 100×0.000195=0.0195 → 0.02
         assert_eq!(fees("AAPL", "2026-04-02"), 2_100 + 200); // 결제 4/6(4/3 Good Friday) → $20.60
         assert_eq!(fees("VXX", "2026-04-02"), 2_100 + 200); // ETN 도 같은 비용(예상 비용 표시)
@@ -588,5 +589,28 @@ mod tests {
         assert_eq!(sec_fee_units(100 * 10_000, 0.0000206, 10_000), 100); // 0.00206 → 최소 0.01
         assert_eq!(sec_fee_units(10_000 * 10_000, 0.0, 10_000), 0);
         assert_eq!(taf_fee_units(1_000_000, 0.000195, 9.79, 10_000), 97_900); // 상한 9.79
+    }
+
+    /// BT #92: 표 밖 체결일/종목은 패닉이 아니라 오류로 끝난다.
+    #[test]
+    fn bt92_schedule_misses_return_errors_instead_of_panicking() {
+        let symbols = vec!["005930".to_string()];
+        let inst = BTreeMap::from([("005930".to_string(), kr("KOSPI", "STOCK"))]);
+        let inputs = CostInputs { broker: Some("kiwoom".into()), ..CostInputs::default() };
+        let kr_costs = resolve(false, "krx", &symbols, &inst, &BTreeMap::new(), "2026-01-02", "2026-03-31", &inputs).unwrap();
+        let unknown_symbol = kr_costs.sell_taxes("999999", "2026-01-05").unwrap_err();
+        assert!(unknown_symbol.starts_with("COST_HISTORY_UNAVAILABLE"), "{unknown_symbol}");
+        let outside_range = kr_costs.sell_taxes("005930", "1900-01-01").unwrap_err();
+        assert!(outside_range.starts_with("COST_HISTORY_UNAVAILABLE"), "{outside_range}");
+
+        let row = UsCatalogRow { security_type: "2".into(), classification: String::new() };
+        let catalog = BTreeMap::from([("AAPL".to_string(), row)]);
+        let toss = CostInputs { broker: Some("toss".into()), ..CostInputs::default() };
+        let us_costs = resolve(true, "", &["AAPL".to_string()], &BTreeMap::new(), &catalog, "2011-01-03", "2026-10-21", &toss).unwrap();
+        let sec_outside = us_costs.us_sell_fee_units("AAPL", "1990-01-01", 10_000 * 10_000, 100, 10_000).unwrap_err();
+        assert!(sec_outside.starts_with("COST_HISTORY_UNAVAILABLE"), "{sec_outside}");
+
+        let request = super::super::RunRequest { costs: Some(kr_costs), ..Default::default() };
+        assert!(request.commission_rate_for("999999").unwrap_err().starts_with("COMMISSION_RATE_UNAVAILABLE"));
     }
 }

@@ -98,11 +98,15 @@ fn equity_store_inputs(market: &str) -> Result<EquityStoreInputs, String> {
 }
 
 impl ProvenHistoricalLoader {
-    pub(super) fn capture(data_root: &str, req: &RunRequest) -> Result<Self, String> {
+    pub(super) fn capture(
+        data_root: &str,
+        req: &RunRequest,
+        cache: &crate::historical_reader::HistoricalCandleCache,
+    ) -> Result<Self, String> {
         let authority = crate::historical_reader::HistoricalAuthorityProof::capture(data_root)?;
         let snapshot = crate::historical_reader::HistoricalReadSnapshot::new(authority);
         Ok(Self {
-            cache: crate::historical_reader::HistoricalCandleCache::new(),
+            cache: cache.clone(),
             snapshot,
             as_of: chrono::Utc::now(),
             request: req.clone(),
@@ -662,11 +666,34 @@ pub struct CandleLoadSummary {
 
 #[cfg(test)]
 pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<CandleLoadSummary> {
-    load_candle_map_with_requirements(data_root, req, &preparation::Requirements::default()).await
+    load_candle_map_with_cache(
+        data_root,
+        req,
+        &preparation::Requirements::default(),
+        &crate::historical_reader::HistoricalCandleCache::new(),
+    )
 }
 
+/// Async compatibility wrapper for older unit callers; the body is synchronous.
+#[allow(dead_code)]
 pub(crate) async fn load_candle_map_with_requirements(
     data_root: &str, req: &RunRequest, requirements: &preparation::Requirements,
+) -> Result<CandleLoadSummary> {
+    load_candle_map_with_cache(
+        data_root,
+        req,
+        requirements,
+        &crate::historical_reader::HistoricalCandleCache::new(),
+    )
+}
+
+/// Uses the caller's shared historical candle cache so one backtest reuses
+/// already-loaded series instead of allocating a per-request cache.
+pub(crate) fn load_candle_map_with_cache(
+    data_root: &str,
+    req: &RunRequest,
+    requirements: &preparation::Requirements,
+    cache: &crate::historical_reader::HistoricalCandleCache,
 ) -> Result<CandleLoadSummary> {
     let mut summary = CandleLoadSummary::default();
     let candle_interval = req.candle_interval()?;
@@ -676,7 +703,7 @@ pub(crate) async fn load_candle_map_with_requirements(
                 .map_err(anyhow::Error::msg)?,
             crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }
         );
-    let proven = ProvenHistoricalLoader::capture(data_root, req).map_err(anyhow::Error::msg)?;
+    let proven = ProvenHistoricalLoader::capture(data_root, req, cache).map_err(anyhow::Error::msg)?;
     let cache_root = PathBuf::from(data_root).join("backtest-cache");
     std::fs::create_dir_all(&cache_root)
         .with_context(|| format!("create cache dir: {}", cache_root.display()))?;
@@ -1299,7 +1326,7 @@ mod tests {
                     rows[2],
                 ].into_iter().map(|c| crate::candle_csv::Row::legacy(c).encode()).collect::<String>()).unwrap();
             }
-            let mut loader=ProvenHistoricalLoader::capture(root.to_str().unwrap(),&req).unwrap();
+            let mut loader=ProvenHistoricalLoader::capture(root.to_str().unwrap(),&req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
             let bucket=if market=="us" {ts} else {ts+120};
             loader.as_of=chrono::DateTime::from_timestamp(bucket+if market=="us" {240} else {60},0).unwrap();
             assert_eq!(loader.equity(root.to_str().unwrap(),symbol,"3m",None,None).unwrap(),vec![Candle::new(bucket,10.,15.,9.,14.,5.)]);
@@ -1337,7 +1364,7 @@ mod tests {
                     initial_capital: 10_000., ..Default::default()
                 };
                 let data_root = root.path().to_str().unwrap();
-                let mut loader = ProvenHistoricalLoader::capture(data_root, &req).unwrap();
+                let mut loader = ProvenHistoricalLoader::capture(data_root, &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
                 loader.as_of = parse(&case["as_of_et"]).to_utc();
                 let (bars, _) = loader.prepared_equity(data_root, "AAPL", &timeframe, "self", 0).unwrap();
                 let expected: Vec<_> = rows.iter().filter(|row| row["include"] == true).collect();
@@ -1410,7 +1437,7 @@ mod tests {
             let proof_path = crate::candle_provenance::path(data_root, &row.proof_id);
             std::fs::create_dir_all(proof_path.parent().unwrap()).unwrap();
             std::fs::write(proof_path, bytes).unwrap(); std::fs::write(&path, row.encode()).unwrap();
-            let loader = ProvenHistoricalLoader::capture(data_root, &req).unwrap();
+            let loader = ProvenHistoricalLoader::capture(data_root, &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
             let result = loader.domestic(data_root, "krx", "005930", "1d");
             assert_eq!(result.unwrap(), vec![row.candle]);
         }
@@ -1419,7 +1446,7 @@ mod tests {
         for corrupt in [false, true] {
             if corrupt { std::fs::write(&proof_path, b"broken proof").unwrap(); }
             else { std::fs::remove_file(&proof_path).unwrap(); }
-            assert_eq!(ProvenHistoricalLoader::capture(data_root, &req).unwrap()
+            assert_eq!(ProvenHistoricalLoader::capture(data_root, &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap()
                 .domestic(data_root, "krx", "005930", "1d").unwrap(), vec![row.candle]);
         }
         // The request's older window does not inherit refusal from a later row.
@@ -1437,8 +1464,33 @@ mod tests {
             let path = root.join(format!("candle-store/{venue}/D/005930.csv"));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, Row::legacy(row.candle).encode()).unwrap();
-            assert_eq!(ProvenHistoricalLoader::capture(data_root, &req).unwrap().domestic(data_root, venue, "005930", "1d").unwrap().len(), 1);
+            assert_eq!(ProvenHistoricalLoader::capture(data_root, &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap().domestic(data_root, venue, "005930", "1d").unwrap().len(), 1);
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// BT #92: 전달한 공유 캐시를 실제로 쓰는지(히트) 확인한다.
+    #[test]
+    fn bt92_capture_reuses_the_supplied_historical_cache() {
+        use crate::candle_csv::Row;
+        let root_dir = crate::test_temp::TestTempDir::new("bt92-cache-reuse");
+        let root = root_dir.to_path_buf();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let data_root = root.to_str().unwrap();
+        let day = daily_ts("2026-10-23");
+        let req = RunRequest {
+            symbols: vec!["005930".into()], start_date: "2026-10-23".into(),
+            end_date: "2026-10-23".into(), interval: "1d".into(), ..RunRequest::default()
+        };
+        let path = root.join("candle-store/krx/D/005930.csv");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let row = Row::legacy(Candle::new(day, 100., 101., 99., 100., 1000.));
+        std::fs::write(&path, row.encode()).unwrap();
+
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let loader = ProvenHistoricalLoader::capture(data_root, &req, &cache).unwrap();
+        assert_eq!(loader.domestic(data_root, "krx", "005930", "1d").unwrap(), vec![row.candle]);
+        assert!(cache.metrics().entries > 0, "loaded series must be stored in the supplied cache");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1554,7 +1606,7 @@ mod tests {
                 start_date: "2025-01-02".into(), end_date: "2025-01-02".into(), interval: "15m".into(),
                 ..RunRequest::default() };
             let data_root = root.path().to_str().unwrap();
-            let load = || ProvenHistoricalLoader::capture(data_root, &req).unwrap()
+            let load = || ProvenHistoricalLoader::capture(data_root, &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap()
                 .equity(data_root, symbol, "15m", None, None);
             let native = Candle::new(first.ts, 500., 590., 480., 550., 999.);
             if market == "us" {
@@ -1579,7 +1631,7 @@ mod tests {
         let root = root_dir.to_path_buf();
         let req = RunRequest { start_date: "2026-01-02".into(), end_date: "2026-01-02".into(),
             interval: "1d".into(), ..Default::default() };
-        let loader = ProvenHistoricalLoader::capture(root.to_str().unwrap(), &req).unwrap();
+        let loader = ProvenHistoricalLoader::capture(root.to_str().unwrap(), &req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
         let error = loader.equity(root.to_str().unwrap(), "005930", "1d", None, None).unwrap_err();
         assert!(error.starts_with("historical_data_unavailable:"), "{error}");
         assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
@@ -2007,7 +2059,7 @@ mod b33b_s2b_tests {
         );
         fixture.write("W", &sckt, &[day_candle("2012-06-02")]);
         let daily_req = us_req("SCKT", "2012-01-01", "2016-12-31");
-        let daily_loader = ProvenHistoricalLoader::capture(root, &daily_req).unwrap();
+        let daily_loader = ProvenHistoricalLoader::capture(root, &daily_req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
         let daily = daily_loader.us(root, "SCKT", "1d", None, None).unwrap();
         assert_eq!(daily.len(), 2, "{daily:?}");
         assert_eq!(
@@ -2015,7 +2067,7 @@ mod b33b_s2b_tests {
             vec![day_ts("2012-06-04"), day_ts("2016-09-01")]
         );
         let weekly_req = us_req("SCKT", "2012-06-01", "2012-06-30");
-        let weekly_loader = ProvenHistoricalLoader::capture(root, &weekly_req).unwrap();
+        let weekly_loader = ProvenHistoricalLoader::capture(root, &weekly_req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
         assert!(weekly_loader
             .us(root, "SCKT", "1w", None, None)
             .unwrap()
@@ -2148,7 +2200,7 @@ mod b33b_s2b_tests {
         fixture.write("1m", &new_key, &[unrelated]);
 
         let probe = us_req("S2BPROB", "2020-06-01", "2020-06-30");
-        let loader = ProvenHistoricalLoader::capture(root, &probe).unwrap();
+        let loader = ProvenHistoricalLoader::capture(root, &probe, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
         let optional = loader.optional_equity(root, "S2BPROB", "1d").unwrap();
         assert_eq!(
             optional.iter().map(|candle| candle.ts).collect::<Vec<_>>(),
@@ -2175,7 +2227,7 @@ mod b33b_s2b_tests {
             ],
         );
         let prepared_req = us_req("S2BPREP", "2024-02-01", "2024-02-05");
-        let prepared_loader = ProvenHistoricalLoader::capture(root, &prepared_req).unwrap();
+        let prepared_loader = ProvenHistoricalLoader::capture(root, &prepared_req, &crate::historical_reader::HistoricalCandleCache::new()).unwrap();
         let (rows, diagnostic) = prepared_loader
             .prepared_equity(root, "S2BPREP", "1d", "self", 2)
             .unwrap();

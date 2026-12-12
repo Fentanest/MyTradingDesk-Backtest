@@ -449,6 +449,7 @@ pub(crate) struct HistoricalCacheMetrics {
     pub rejections: u64,
 }
 
+#[derive(Clone)]
 pub(crate) struct HistoricalCandleCache {
     inner: Arc<Mutex<HistoricalCacheState>>,
     budget: crate::candle_cache_budget::SharedCandleBudget,

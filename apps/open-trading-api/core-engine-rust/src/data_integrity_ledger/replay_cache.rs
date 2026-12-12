@@ -359,9 +359,24 @@ fn record_failure(data_root: &str, files: &Signatures, reason: String) {
     }
 }
 
+/// `REBUILDING` 표시를 반드시 해제하는 RAII 가드. `load_generation` 이 패닉해도
+/// 해당 `data_root` 가 영구히 "재구성 중"으로 남지 않는다(poison 복구 포함).
+struct RebuildGuard(String);
+
+impl Drop for RebuildGuard {
+    fn drop(&mut self) {
+        let mut rebuilding = match REBUILDING.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        rebuilding.remove(&self.0);
+    }
+}
+
 fn spawn_rebuild(data_root: &str) {
-    let Ok(mut rebuilding) = REBUILDING.lock() else {
-        return;
+    let mut rebuilding = match REBUILDING.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     };
     if !rebuilding.insert(data_root.to_owned()) {
         return;
@@ -369,10 +384,8 @@ fn spawn_rebuild(data_root: &str) {
     drop(rebuilding);
     let root = data_root.to_owned();
     std::thread::spawn(move || {
-        let _ = load_generation(&root);
-        if let Ok(mut rebuilding) = REBUILDING.lock() {
-            rebuilding.remove(&root);
-        }
+        let guard = RebuildGuard(root);
+        let _ = load_generation(&guard.0);
     });
 }
 
@@ -801,5 +814,24 @@ mod tests {
             .is_none());
         assert!(format!("{error:#}").contains("market calendar required for WAL projection"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// BT #92: 재구성 스레드가 패닉해도 `REBUILDING` 표시는 해제된다.
+    #[test]
+    fn bt92_rebuild_guard_releases_flag_on_panic() {
+        let root = "/tmp/bt92-replay-guard";
+        match REBUILDING.lock() {
+            Ok(mut rebuilding) => { rebuilding.insert(root.to_string()); }
+            Err(poisoned) => { poisoned.into_inner().insert(root.to_string()); }
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = RebuildGuard(root.to_string());
+            panic!("simulated rebuilder panic");
+        }));
+        let rebuilding = match REBUILDING.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        assert!(!rebuilding.contains(root), "flag must be cleared by the guard");
     }
 }

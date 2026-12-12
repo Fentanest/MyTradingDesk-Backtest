@@ -135,7 +135,11 @@ pub fn required_benchmark_through_ts(
     index_series: &HashMap<RuntimeSeriesRef, Vec<Candle>>,
 ) -> Result<Option<i64>, String> {
     super::validate_series_targets(plan, &req.interval, req.market_label())?;
-    let proven = super::data_loader::ProvenHistoricalLoader::capture(data_root, req)?;
+    let proven = super::data_loader::ProvenHistoricalLoader::capture(
+        data_root,
+        req,
+        &crate::historical_reader::HistoricalCandleCache::new(),
+    )?;
     let market = crate::series_fetch::benchmark_market_for_symbol(data_root, symbol)?;
     let is_us = market == RuntimeBenchmarkMarket::Us;
     let base_tf = normalize_series_timeframe(&req.interval, "1d");
@@ -353,7 +357,7 @@ pub fn build_graph_series(
     index_series: &HashMap<RuntimeSeriesRef, Vec<Candle>>,
 ) -> Result<GraphSeriesData, String> {
     super::validate_series_targets(plan, &req.interval, req.market_label())?;
-    let proven = super::data_loader::ProvenHistoricalLoader::capture(data_root, req)?;
+    let proven = super::data_loader::ProvenHistoricalLoader::capture(data_root, req, cache)?;
     let base_tf = normalize_series_timeframe(&req.interval, "1d");
     let venue = req.venue_label();
     let base_is_intraday = req
@@ -673,7 +677,11 @@ pub fn domestic_auxiliary_timestamps(
     let req = RunRequest { start_date: start.into(), end_date: end.into(),
         interval: timeframe.into(), market: "kr".into(), venue: Some("krx".into()),
         ..Default::default() };
-    let proven = super::data_loader::ProvenHistoricalLoader::capture(data_root, &req)?;
+    let proven = super::data_loader::ProvenHistoricalLoader::capture(
+        data_root,
+        &req,
+        &crate::historical_reader::HistoricalCandleCache::new(),
+    )?;
     let mut result = std::collections::BTreeMap::new();
     for label in labels {
         let input = vec![Candle::new(*label, 1., 1., 1., 1., 0.)];
