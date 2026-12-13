@@ -212,8 +212,10 @@ fn spl_us_ledger_and_latch_settlement() {
         BarInput {
             ts: 1,
             settled_at: 2,
+            high: 111.0,
             close: 111.0,
             bull: None,
+            atr: None,
         },
     );
     assert_eq!(result.protect_line, Some(103.0));
@@ -224,8 +226,10 @@ fn spl_us_ledger_and_latch_settlement() {
         BarInput {
             ts: 2,
             settled_at: 3,
+            high: 102.0,
             close: 102.0,
             bull: None,
+            atr: None,
         },
     );
     on_fill(&mut state, FillSide::Sell, 0, 102.0, false);
@@ -235,6 +239,43 @@ fn spl_us_ledger_and_latch_settlement() {
     assert_eq!(state.cursor_ts, Some(2));
     assert!(settle_latch(&mut state, 0, 0));
     assert!(!state.latched);
+}
+
+#[test]
+fn s2_peak_advances_from_confirmed_bar_high_and_atr_trail_is_fail_safe() {
+    use crate::graph_runtime::protection::{on_bar, on_fill, BarInput, FillSide, LedgerView, ProtectConfig, ProtectState, TrailConfig};
+    let config = ProtectConfig {
+        trail: Some(TrailConfig {
+            percent: 0.0,
+            bull_percent: None,
+            activation_profit_pct: None,
+            atr_period: Some(14),
+            atr_multiplier: Some(2.0),
+        }),
+        ..Default::default()
+    };
+    let ledger = LedgerView { qty: 10, cost: 10_000_000, scale: 10_000 };
+    let bar = |ts: i64, high: f64, close: f64, atr: Option<f64>| BarInput {
+        ts, settled_at: ts + 1, high, close, bull: None, atr,
+    };
+    // Warm-up / NaN / non-positive ATR: no line, no latch, even far below the peak.
+    for atr in [None, Some(f64::NAN), Some(0.0), Some(-1.0)] {
+        let mut state = ProtectState::default();
+        on_fill(&mut state, FillSide::Buy, 10, 100.0, true);
+        let out = on_bar(&config, &mut state, ledger, bar(1, 120.0, 90.0, atr));
+        assert_eq!(out.trail_line, None, "{atr:?}");
+        assert!(!state.latched, "{atr:?}");
+        assert_eq!(state.peak, Some(120.0), "peak follows bar high, not close");
+    }
+    // Valid ATR: line = peak(high) - ATR*mult; a close at/below it latches PROTECT_TRAIL.
+    let mut state = ProtectState::default();
+    on_fill(&mut state, FillSide::Buy, 10, 100.0, true);
+    let out = on_bar(&config, &mut state, ledger, bar(1, 120.0, 118.0, Some(3.0)));
+    assert_eq!(out.trail_line, Some(114.0));
+    assert!(!state.latched);
+    on_bar(&config, &mut state, ledger, bar(2, 119.0, 113.0, Some(3.0)));
+    assert!(state.latched);
+    assert_eq!(state.latch_reason.map(|r| r.as_str()), Some("PROTECT_TRAIL"));
 }
 
 #[test]

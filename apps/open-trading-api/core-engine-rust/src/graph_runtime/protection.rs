@@ -16,9 +16,15 @@ impl ProtectConfig {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrailConfig {
+    #[serde(default)]
     pub percent: f64,
     pub bull_percent: Option<f64>,
     pub activation_profit_pct: Option<f64>,
+    /// ATR trailing (S2): both set => trail line = peak - ATR * multiplier.
+    #[serde(default)]
+    pub atr_period: Option<usize>,
+    #[serde(default)]
+    pub atr_multiplier: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfitConfig {
@@ -89,8 +95,12 @@ impl LedgerView {
 pub struct BarInput {
     pub ts: i64,
     pub settled_at: i64,
+    /// Completed-bar high (U3: peak is advanced from the confirmed bar high).
+    pub high: f64,
     pub close: f64,
     pub bull: Option<bool>,
+    /// Wilder ATR at this completed bar; `None` while warming up.
+    pub atr: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct BarOutcome {
@@ -137,7 +147,8 @@ pub fn on_bar(
     }
     debug_assert!(bar.settled_at >= bar.ts);
     state.cursor_ts = Some(bar.ts);
-    let peak = state.peak.unwrap_or(bar.close).max(bar.close);
+    let bar_high = if bar.high.is_finite() { bar.high.max(bar.close) } else { bar.close };
+    let peak = state.peak.unwrap_or(bar_high).max(bar_high);
     state.peak = Some(peak);
     let average = ledger.average().expect("positive quantity");
     let mut trail_line = None;
@@ -149,12 +160,20 @@ pub fn on_bar(
             state.trail_armed = true;
         }
         if state.trail_armed {
-            let width = if bar.bull == Some(true) {
-                trail.bull_percent.unwrap_or(trail.percent)
+            if let (Some(_), Some(multiplier)) = (trail.atr_period, trail.atr_multiplier) {
+                // Warm-up / NaN / non-positive ATR never produces a line (no false exit).
+                trail_line = bar
+                    .atr
+                    .filter(|a| a.is_finite() && *a > 0.0)
+                    .map(|a| peak - a * multiplier);
             } else {
-                trail.percent
-            };
-            trail_line = Some(peak * (1.0 - width / 100.0));
+                let width = if bar.bull == Some(true) {
+                    trail.bull_percent.unwrap_or(trail.percent)
+                } else {
+                    trail.percent
+                };
+                trail_line = Some(peak * (1.0 - width / 100.0));
+            }
         }
     }
     if let Some(protect) = &config.protect {
