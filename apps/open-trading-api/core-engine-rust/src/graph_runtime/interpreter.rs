@@ -507,6 +507,17 @@ fn indicator_series_over(
             "open" | "high" | "low" | "close" | "volume" | "change"
         ) {
             price_series(&mapped.name, source_candles)
+        } else if super::model::INVESTOR_FLOW_INDICATOR_IDS
+            .iter()
+            .any(|id| mapped.name.strip_suffix("_qty").or_else(|| mapped.name.strip_suffix("_consecutive")).unwrap_or(&mapped.name) == *id)
+        {
+            let period = mapped.params.first().copied().filter(|p| p.is_finite() && *p >= 1.0).map(|p| p as usize).unwrap_or(0);
+            let base_tf = series_context.map(|c| c.base_timeframe.as_str()).unwrap_or("1d");
+            let intraday = crate::indicator_context::is_intraday_timeframe(&node_series_ref(node, base_tf).timeframe);
+            match series_context.and_then(|c| c.investor_flow.as_deref()) {
+                Some(rows) => indicators::investor_flow_indicator_series(source_candles, intraday, rows, &mapped.name, period),
+                None => vec![f64::NAN; source_candles.len()],
+            }
         } else if let Some(series) = state
             .and_then(|state| opening_range_session_series(&mapped.name, &mapped.params, source_candles, state))
             .or_else(|| {
@@ -722,6 +733,9 @@ fn dsl_indicator_prefix_stable(name: &str) -> bool {
             | "session_vwap"
             | "volume_ema"
             | "turnover"
+            | "foreign_net_buy" | "inst_net_buy" | "retail_net_buy"
+            | "foreign_net_buy_qty" | "inst_net_buy_qty" | "retail_net_buy_qty"
+            | "foreign_net_buy_consecutive" | "inst_net_buy_consecutive" | "retail_net_buy_consecutive"
             | "supertrend_direction"
             | "atr"
             | "atr_trailing_stop"

@@ -8,9 +8,9 @@ const manifest = JSON.parse(
 ) as { ui_indicator_outputs: { id: string; outputs: string[] }[] };
 
 test("indicator catalog matches the shared manifest and the Slice A indicators are implemented", () => {
-  assert.equal(INDICATORS.length, 109);
+  assert.equal(INDICATORS.length, 112);
   assert.equal(RUNTIME_UNSUPPORTED_INDICATOR_IDS.size, 0);
-  for (const id of ["supertrend", "bollinger", "stochastic", "session_vwap", "volume_ema", "turnover"]) {
+  for (const id of ["supertrend", "bollinger", "stochastic", "session_vwap", "volume_ema", "turnover", "foreign_net_buy", "inst_net_buy", "retail_net_buy"]) {
     const def = INDICATORS.find((item) => item.id === id);
     const expected = manifest.ui_indicator_outputs.find((item) => item.id === id);
     assert.ok(def, `${id} missing from catalog`);

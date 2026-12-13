@@ -181,6 +181,7 @@ fn extra_outputs(indicator_id: &str) -> &'static [&'static str] {
         "bollinger" => &["upper", "middle", "lower", "percent_b", "bandwidth"],
         "keltner" | "accbands" => &["upper", "middle", "lower"],
         "supertrend" => &["direction"],
+        "foreign_net_buy" | "inst_net_buy" | "retail_net_buy" => &["qty", "consecutive_days"],
         "stochastic" | "stoch" => &["k", "d"],
         "aroon" => &["aroon_up", "up", "aroon_down", "down"],
         "donchian" => &["upper", "lower"],
@@ -324,6 +325,12 @@ pub fn resolve_indicator(
     // Runtime-native aliases remain valid authoring inputs. Route them back
     // through the same builder mapping instead of maintaining a second table.
     let alias = match indicator_id {
+        "foreign_net_buy_qty" => Some(("foreign_net_buy", "qty")),
+        "foreign_net_buy_consecutive" => Some(("foreign_net_buy", "consecutive_days")),
+        "inst_net_buy_qty" => Some(("inst_net_buy", "qty")),
+        "inst_net_buy_consecutive" => Some(("inst_net_buy", "consecutive_days")),
+        "retail_net_buy_qty" => Some(("retail_net_buy", "qty")),
+        "retail_net_buy_consecutive" => Some(("retail_net_buy", "consecutive_days")),
         "kvo_signal" => Some(("kvo", "signal")),
         "adx_plus_di" => Some(("adx", "plus_di")),
         "adx_minus_di" => Some(("adx", "minus_di")),
@@ -490,6 +497,14 @@ pub fn resolve_indicator(
         "volume_sma" => ResolvedIndicator::new("volume_sma", vec![param(params, "period", 20.0)]),
         "volume_ema" => ResolvedIndicator::new("volume_ema", vec![param(params, "period", 20.0)]),
         "turnover" => ResolvedIndicator::new("turnover", vec![param(params, "period", 1.0)]),
+        "foreign_net_buy" | "inst_net_buy" | "retail_net_buy" => {
+            let name = match output {
+                "qty" => format!("{indicator_id}_qty"),
+                "consecutive_days" => format!("{indicator_id}_consecutive"),
+                _ => indicator_id.to_string(),
+            };
+            ResolvedIndicator::new(&name, vec![param(params, "period", 1.0)])
+        }
         "session_vwap" => ResolvedIndicator::new("session_vwap", vec![]),
         "volume_ratio" => ResolvedIndicator::new(
             "volume_ratio",

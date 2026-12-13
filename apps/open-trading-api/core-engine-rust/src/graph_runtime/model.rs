@@ -126,7 +126,35 @@ pub struct RuntimeSeriesContext {
     /// Market of the evaluated candles. Minute `obv`/`*_divergence`/`higher_tf_*`
     /// need it for the trading-day boundary; `None` keeps the daily definition.
     pub market: Option<crate::indicator_context::EvalMarket>,
+    /// KIS FHPTJ04160001 daily investor-flow rows (date ascending) for the
+    /// evaluated symbol; `None` = no source loaded (indicators stay NaN).
+    pub investor_flow: Option<Vec<RuntimeInvestorFlowRow>>,
 }
+
+/// One KIS daily investor-flow row. Amounts are million KRW, quantities shares;
+/// missing/non-finite fields are `NAN`.
+#[derive(Debug, Clone)]
+pub struct RuntimeInvestorFlowRow {
+    pub date: String,
+    pub foreign_amount: f64,
+    pub foreign_qty: f64,
+    pub inst_amount: f64,
+    pub inst_qty: f64,
+    pub retail_amount: f64,
+    pub retail_qty: f64,
+}
+
+pub const INVESTOR_FLOW_INDICATOR_IDS: [&str; 3] = ["foreign_net_buy", "inst_net_buy", "retail_net_buy"];
+
+/// Whether any indicator node needs the KIS investor-flow series.
+pub fn plan_uses_investor_flow(plan: &RuntimeGraphPlan) -> bool {
+    plan.nodes.values().filter(|node| node.kind == "indicator").any(|node| {
+        read_json_string(node.data.get("indicator_id"))
+            .is_some_and(|id| INVESTOR_FLOW_INDICATOR_IDS.contains(&id.as_str()))
+    })
+}
+
+pub const INVESTOR_FLOW_MARKET_UNSUPPORTED: &str = "INVESTOR_FLOW_MARKET_UNSUPPORTED: 투자자 수급 지표(외국인·기관·개인 순매수)는 국내(KR) 시장 전용입니다. 미국(US) 시장은 투자자별 수급 원천을 제공하지 않습니다.";
 
 #[derive(Debug, Clone)]
 pub struct RuntimeBenchmarkSeries {

@@ -383,8 +383,8 @@
     "operators": "C@1c86a588:apps/open-trading-api/backtester/kis_backtest/core/schema.py:29,42; C/W:graph_runtime/interpreter.rs:1067; C:yamlSerializer.ts:105"
   },
   "catalog_counts": {
-    "indicator_registry": 106,
-    "ui_indicators": 109,
+    "indicator_registry": 109,
+    "ui_indicators": 112,
     "candlestick_registry": 66,
     "ui_patterns": 66
   },
@@ -494,7 +494,10 @@
     {"id": "returns", "lean_class": "", "params": ["period"], "outputs": ["value"]},
     {"id": "session_vwap", "lean_class": "SessionVWAP", "params": [], "outputs": ["value"]},
     {"id": "volume_ema", "lean_class": "", "params": ["period"], "outputs": ["value"]},
-    {"id": "turnover", "lean_class": "", "params": ["period"], "outputs": ["value"]}
+    {"id": "turnover", "lean_class": "", "params": ["period"], "outputs": ["value"]},
+    {"id": "foreign_net_buy", "lean_class": "", "params": ["period"], "outputs": ["value", "qty", "consecutive_days"]},
+    {"id": "inst_net_buy", "lean_class": "", "params": ["period"], "outputs": ["value", "qty", "consecutive_days"]},
+    {"id": "retail_net_buy", "lean_class": "", "params": ["period"], "outputs": ["value", "qty", "consecutive_days"]}
   ],
   "ui_indicator_outputs": [
     {"id": "sma", "outputs": ["value"]},
@@ -605,7 +608,10 @@
     {"id": "returns", "outputs": ["value"]},
     {"id": "session_vwap", "outputs": ["value"]},
     {"id": "volume_ema", "outputs": ["value"]},
-    {"id": "turnover", "outputs": ["value"]}
+    {"id": "turnover", "outputs": ["value"]},
+    {"id": "foreign_net_buy", "outputs": ["value", "qty", "consecutive_days"]},
+    {"id": "inst_net_buy", "outputs": ["value", "qty", "consecutive_days"]},
+    {"id": "retail_net_buy", "outputs": ["value", "qty", "consecutive_days"]}
   ],
   "candlestick_catalog": [
     {

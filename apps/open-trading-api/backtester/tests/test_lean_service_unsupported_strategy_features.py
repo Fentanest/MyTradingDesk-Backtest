@@ -53,3 +53,27 @@ async def test_service_accepts_multi_series_without_stages(tmp_path: Path) -> No
         template_path.read_text(encoding="utf-8")
     )
     assert unsupported == []
+
+
+def test_lean_refuses_kis_investor_flow_indicators() -> None:
+    """수급 지표(외국인·기관·개인 순매수)는 Rust 캔들 재생 전용이다 — LEAN 은 거짓 통과 없이 거절한다."""
+    from lean_backend.service import collect_lean_unsupported_strategy_features
+
+    source = """version: "1.0"
+metadata: {name: flow}
+strategy:
+  id: flow
+  indicators:
+    - {id: foreign_net_buy, alias: flow, params: {period: 3}}
+  entry:
+    logic: AND
+    conditions:
+      - {indicator: flow, operator: greater_than, value: 0}
+  exit:
+    logic: OR
+    conditions:
+      - {indicator: close, operator: less_than, value: 0}
+"""
+    assert collect_lean_unsupported_strategy_features(source) == [
+        "LEAN_INVESTOR_FLOW_UNSUPPORTED: strategy.indicators.flow"
+    ]

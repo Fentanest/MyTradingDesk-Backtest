@@ -471,6 +471,82 @@ pub fn turnover(candles: &[Candle], period: usize) -> Vec<f64> {
     }
 }
 
+/// KIS daily investor-flow indicator (`foreign_net_buy` / `inst_net_buy` /
+/// `retail_net_buy`, optionally suffixed `_qty` / `_consecutive`) aligned to
+/// `candles`. Visibility is lookahead-free: a daily bar on KST date `D` sees rows
+/// `<= D`; an intraday bar sees rows `< D` before 15:40 KST (KIS publishes the day
+/// after the close) and rows `<= D` from 15:40.
+pub fn investor_flow_indicator_series(
+    candles: &[Candle],
+    intraday: bool,
+    flow_rows: &[crate::graph_runtime::model::RuntimeInvestorFlowRow],
+    name: &str,
+    period: usize,
+) -> Vec<f64> {
+    let (subject, kind) = match name.strip_suffix("_consecutive") {
+        Some(base) => (base, 2),
+        None => match name.strip_suffix("_qty") {
+            Some(base) => (base, 1),
+            None => (name, 0),
+        },
+    };
+    let pick = |r: &crate::graph_runtime::model::RuntimeInvestorFlowRow| match (subject, kind) {
+        ("foreign_net_buy", 1) => r.foreign_qty,
+        ("foreign_net_buy", _) => r.foreign_amount,
+        ("inst_net_buy", 1) => r.inst_qty,
+        ("inst_net_buy", _) => r.inst_amount,
+        ("retail_net_buy", 1) => r.retail_qty,
+        ("retail_net_buy", _) => r.retail_amount,
+        _ => NAN,
+    };
+    let Some(kst) = chrono::FixedOffset::east_opt(KST_OFFSET_SECONDS as i32) else {
+        return vec![NAN; candles.len()];
+    };
+    candles
+        .iter()
+        .map(|c| {
+            let Some(local) = kst.timestamp_opt(c.ts, 0).single() else { return NAN };
+            let day = local.format("%Y%m%d").to_string();
+            let hhmm = local.hour() * 100 + local.minute();
+            let before_publish = intraday && hhmm < 1540;
+            let visible = flow_rows.partition_point(|r| {
+                if before_publish { r.date.as_str() < day.as_str() } else { r.date.as_str() <= day.as_str() }
+            });
+            if visible == 0 {
+                return NAN;
+            }
+            let idx = visible - 1;
+            if kind == 2 {
+                let mut count = 0.0;
+                for r in flow_rows[..=idx].iter().rev() {
+                    let v = pick(r);
+                    if v.is_nan() {
+                        return NAN;
+                    }
+                    if v <= 0.0 {
+                        break;
+                    }
+                    count += 1.0;
+                }
+                return count;
+            }
+            if period == 0 || idx + 1 < period {
+                return NAN;
+            }
+            let window = &flow_rows[idx + 1 - period..=idx];
+            let mut sum = 0.0;
+            for r in window {
+                let v = pick(r);
+                if !v.is_finite() {
+                    return NAN;
+                }
+                sum += v;
+            }
+            sum
+        })
+        .collect()
+}
+
 /// Rolling population variance over closing values.
 pub fn variance(values: &[f64], period: usize) -> Vec<f64> {
     let n = values.len();

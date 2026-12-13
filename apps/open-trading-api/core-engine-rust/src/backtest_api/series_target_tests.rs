@@ -5,12 +5,12 @@ use crate::graph_runtime::model::RuntimeSeriesRef;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-struct Fixture {
+pub(super) struct Fixture {
     root: PathBuf,
     _owner: Arc<crate::series_ledger_store::StoreHandle>,
 }
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = std::env::temp_dir().join(format!("krus4-target-{}", crate::candle_wal::tx_id()));
         let owner = crate::series_ledger_store::test_owner(&root);
         let f = Self { root, _owner: owner };
@@ -23,28 +23,28 @@ impl Fixture {
         f.write("shared/catalog/kr/symbols.json", r#"[{"code":"005930","name":"삼성전자","market":"KOSPI","security_group":"01","etf_gubun":"0","is_spac":false}]"#);
         f
     }
-    fn root(&self) -> &str { self.root.to_str().unwrap() }
-    fn write(&self, path: &str, text: &str) {
+    pub(super) fn root(&self) -> &str { self.root.to_str().unwrap() }
+    pub(super) fn write(&self, path: &str, text: &str) {
         let path = self.root.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-    fn bars(&self, market: &str, period: &str, symbol: &str, bars: &[Candle]) {
+    pub(super) fn bars(&self, market: &str, period: &str, symbol: &str, bars: &[Candle]) {
         self.write(&format!("candle-store/{market}/{period}/{symbol}.csv"),
             &bars.iter().map(|c| crate::candle_csv::Row::legacy(*c).encode()).collect::<String>());
     }
-    fn state(&self) -> Arc<EngineState> {
+    pub(super) fn state(&self) -> Arc<EngineState> {
         Arc::new(crate::series_fetch::tests::n7f_test_state(&self.root, "http://127.0.0.1:9"))
     }
 }
 impl Drop for Fixture {
     fn drop(&mut self) { std::fs::remove_dir_all(&self.root).unwrap(); }
 }
-fn day(date: &str) -> i64 {
+pub(super) fn day(date: &str) -> i64 {
     chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap()
         .and_hms_opt(0,0,0).unwrap().and_utc().timestamp()
 }
-fn bar(ts: i64, close: f64) -> Candle { Candle::new(ts, close, close, close, close, 1000.) }
+pub(super) fn bar(ts: i64, close: f64) -> Candle { Candle::new(ts, close, close, close, close, 1000.) }
 fn document(target: &str) -> parser::KisStrategy {
     parser::parse_yaml_str(&serde_yaml::to_string(&json!({
         "version":"1.1", "metadata":{"name":"auxiliary equity"}, "strategy":{
@@ -59,7 +59,7 @@ fn prepared(target: &str, market: &str, interval: &str) -> graph_runtime::model:
     prepare_risk_strategy(&document(target), &BTreeMap::new(), interval, &Default::default(), market)
         .unwrap().2.unwrap()
 }
-fn request(market: &str, symbol: &str, interval: &str) -> backtester::RunRequest {
+pub(super) fn request(market: &str, symbol: &str, interval: &str) -> backtester::RunRequest {
     backtester::RunRequest { market: market.into(), symbols: vec![symbol.into()],
         start_date:"2026-07-01".into(), end_date:"2026-07-02".into(), interval:interval.into(),
         venue:Some(if market == "us" { "us" } else { "krx" }.into()),

@@ -344,7 +344,8 @@ pub fn native(name: &str, params: &[f64], offset: u64) -> Checked<Requirement> {
         "ma" | "sma" | "ema" | "volume_sma" | "std" | "variance" | "midpoint" | "midprice"
         | "cci" | "williams_r" | "disparity" | "ema_distance_pct" | "vwap" | "vwma"
         | "bb_upper" | "bb_middle" | "bb_lower" | "bb_percent_b" | "bb_bandwidth"
-        | "volume_ema" | "turnover" | "donchian_upper" | "donchian_lower"
+        | "volume_ema" | "turnover" | "foreign_net_buy" | "inst_net_buy" | "retail_net_buy"
+        | "foreign_net_buy_qty" | "inst_net_buy_qty" | "retail_net_buy_qty" | "donchian_upper" | "donchian_lower"
         | "keltner_upper" | "keltner_middle" | "keltner_lower" | "accbands_upper"
         | "accbands_middle" | "accbands_lower" | "highest" | "lowest" | "max" | "min"
         | "maximum" | "minimum" | "atr" => p(0)?,

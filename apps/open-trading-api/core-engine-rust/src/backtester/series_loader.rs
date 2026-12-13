@@ -405,6 +405,13 @@ pub fn build_graph_series(
             market: Some(crate::indicator_context::EvalMarket::new(is_us)),
             ..Default::default()
         };
+        if crate::graph_runtime::model::plan_uses_investor_flow(plan) {
+            let rows = crate::investor_flow_store::read_kis_flow_rows(data_root, &venue, symbol)?;
+            if rows.is_empty() {
+                return Err(format!("INVESTOR_FLOW_UNAVAILABLE: {symbol}의 KIS 일별 투자자 수급(FHPTJ04160001) 데이터가 없습니다. 먼저 수급 데이터를 수집해 주세요."));
+            }
+            context.investor_flow = Some(rows);
+        }
         // One auxiliary-series read: raw rows -> end bound -> calculation clock.
         let load_rows = |series_ref: &RuntimeSeriesRef, lower: bool, optional: bool| -> Result<Vec<Candle>, String> {
             let other_equity = super::is_equity_series_target(&series_ref.target, req.market_label());
