@@ -134,10 +134,13 @@ pub(super) fn record_exhausted(root: &str, st: &mut UsUpdateState) {
 pub(super) fn complete(
     root: &str,
     symbol: &str,
+    security_key: Option<&str>,
     period: &str,
     plan: &PeriodCompletion,
 ) -> Result<Vec<String>> {
-    let path = csv_path(root, period, symbol);
+    let range = |d: &str| NaiveDate::parse_from_str(d, "%Y-%m-%d");
+    let path = collection_csv_path(root, period, symbol, security_key, range(&plan.start)?, range(&plan.end)?)
+        .ok_or_else(|| anyhow::anyhow!("us_by_id_coordinate_unresolved: {symbol}/{period}"))?;
     let has_gaps = if crate::provider_bad_rows::path(root).try_exists()? {
         let gaps = provider_gaps_in_range(root, symbol, period, &plan.start, &plan.end)?;
         gaps.unhandled + gaps.excluded > 0
@@ -243,7 +246,7 @@ pub(super) async fn collect(
         "ls_no_data_without_proof: empty period response");
     // A capped walk keeps received rows, but does not claim provider completion.
     anyhow::ensure!(rebase || !fetch.truncated, "period_range_incomplete: provider walk truncated");
-    let proof_ids = complete(&state.data_root, &sym.symbol, period, plan)?;
+    let proof_ids = complete(&state.data_root, &sym.symbol, sym.security_key.as_deref(), period, plan)?;
     Ok(UpdatePeriodOutcome {
         provider_gaps,
         stored_rows,

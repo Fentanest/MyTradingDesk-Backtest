@@ -685,15 +685,25 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         Execution::LsInflight | Execution::KisInflight
     ) {
         if let Some(intent) = &item.state.commit_intent {
-            let path = csv_path(root, &leg.period, &leg.symbol.symbol);
-            if crate::candle_store::common_engine::is_collection_intent_committed(root, &path, intent)? {
+            let key = leg.security_key.as_deref().or(leg.symbol.security_key.as_deref());
+            // `None`: an unresolved `by-id` life has nothing committed; never read the legacy path.
+            let committed_path = match leg_collection_csv_path(root, leg) {
+                Some(path)
+                    if crate::candle_store::common_engine::is_collection_intent_committed(root, &path, intent)? =>
+                {
+                    Some(path)
+                }
+                _ => None,
+            };
+            if let Some(path) = committed_path {
                 let proofs = if let Some(plan) = &leg.completion {
-                    period_completion::complete(root, &leg.symbol.symbol, &leg.period, plan)?
+                    period_completion::complete(root, &leg.symbol.symbol, key, &leg.period, plan)?
                 } else {
-                    committed_target_proofs(
+                    committed_target_proofs_keyed(
                         root,
                         &leg.period,
                         &leg.symbol.symbol,
+                        key,
                         &leg.target_date,
                     )?
                 };
@@ -1568,7 +1578,7 @@ async fn run_inner<E: Executor>(
                     campaign: st.campaign_id.clone(),
                     ..Default::default()
                 };
-                st.isolated.retain(|_, item| item.state.was_isolated || !item.state.coverage_state.is_complete());
+                parallel_update::prune_resolved_prior_campaign_isolated(st);
             }
             retire_minute(&mut item);
             st.isolated.insert(id.clone(), item);
@@ -1850,9 +1860,9 @@ async fn seed_legacy_kis_fixture(
     )
     .await?;
     let proof_ids = if let Some(plan) = &leg.completion {
-        period_completion::complete(root, &leg.symbol.symbol, &leg.period, plan)?
+        period_completion::complete(root, &leg.symbol.symbol, leg.symbol.security_key.as_deref(), &leg.period, plan)?
     } else {
-        committed_target_proofs(root, &leg.period, &leg.symbol.symbol, &leg.target_date)?
+        committed_target_proofs_keyed(root, &leg.period, &leg.symbol.symbol, leg.symbol.security_key.as_deref(), &leg.target_date)?
     };
     Ok(UpdatePeriodOutcome {
         stored_rows,
@@ -2651,6 +2661,237 @@ mod tests {
                 })
             })
         }
+    }
+
+    /// `ParallelFixture` whose first `blind` health polls report no healthy key.
+    #[derive(Clone)]
+    struct BlindThenHealthy {
+        inner: ParallelFixture,
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+        blind: usize,
+    }
+    impl Executor for BlindThenHealthy {
+        fn fork(&self) -> Option<Self> {
+            Some(self.clone())
+        }
+        fn healthy_keys(&self, _period: &str) -> Pin<Box<dyn Future<Output = usize> + Send + '_>> {
+            let seen = self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let healthy = if seen < self.blind { 0 } else { 4 };
+            Box::pin(async move { healthy })
+        }
+        fn execute<'a>(
+            &'a mut self,
+            leg: &'a UpdateLeg,
+            provider: Provider,
+            budget: &'a mut RunBudget,
+            max_physical_attempts: Option<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<UpdatePeriodOutcome>> + Send + 'a>> {
+            self.inner.execute(leg, provider, budget, max_physical_attempts)
+        }
+    }
+
+    fn carry_minute(i: usize) -> UpdateLeg {
+        let mut item = leg(i);
+        item.period = "1m".into();
+        item.tier = UpdateTier::Hot;
+        item.target_date = "2026-09-03".into();
+        item.bucket_id = item.target_date.clone();
+        item
+    }
+
+    /// BT #71 item 2: a carried leg whose coordinate is held elsewhere is requeued
+    /// (not lost) and does not stop later legs from using the free worker slots.
+    #[tokio::test]
+    async fn bt71_locked_carry_leg_is_requeued_and_does_not_starve_others() {
+        let root_dir = root("bt71-locked-carry");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00", "C02", "C03"]);
+        let mut st = state();
+        for symbol in [2, 3] {
+            let carry = carry_minute(symbol);
+            let mut item = fresh(&st, &carry);
+            item.state.was_isolated = true;
+            st.isolated.insert(key(&carry), item);
+        }
+        let current = carry_minute(0);
+        let held = collection_gate::coordinate(&root, &carry_minute(2));
+        let guard = held.lock_owned().await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut executor = ParallelFixture { calls: calls.clone(), delay_ms: 0 };
+        let release = async {
+            tokio::time::sleep(StdDuration::from_millis(1500)).await;
+            drop(guard);
+        };
+        let legs = [current];
+        let mut budget = RunBudget::new(0);
+        let run_policy = policy();
+        let (result, ()) = tokio::join!(
+            run(&root, &mut st, &legs, &mut executor, &mut budget, &run_policy),
+            release
+        );
+        result.unwrap();
+        let seen = calls.lock().unwrap().clone();
+        assert!(seen.iter().any(|s| s == "C02"), "locked carry leg must not be lost: {seen:?}");
+        let position = |name: &str| seen.iter().position(|s| s == name).unwrap_or(usize::MAX);
+        assert!(position("C03") < position("C02"), "others must not starve behind the locked leg: {seen:?}");
+        assert!(position("C00") < position("C02"), "{seen:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// BT #71 item 2: a carried leg popped just before admission refuses (no healthy
+    /// key) is requeued and runs once admission recovers.
+    #[tokio::test]
+    async fn bt71_carry_leg_survives_admission_refusal() {
+        let root_dir = root("bt71-admission-carry");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C02"]);
+        let mut st = state();
+        let carry = carry_minute(2);
+        let mut item = fresh(&st, &carry);
+        item.state.was_isolated = true;
+        st.isolated.insert(key(&carry), item);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut executor = BlindThenHealthy {
+            inner: ParallelFixture { calls: calls.clone(), delay_ms: 0 },
+            polls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            blind: 1,
+        };
+        run(&root, &mut st, &[], &mut executor, &mut RunBudget::new(0), &policy())
+            .await
+            .unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec!["C02".to_string()]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Every key down and any provider call counted: a committed intent must settle offline.
+    #[derive(Clone)]
+    struct NoBrokerExecutor {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Executor for NoBrokerExecutor {
+        fn fork(&self) -> Option<Self> {
+            Some(self.clone())
+        }
+        fn healthy_keys(&self, _period: &str) -> Pin<Box<dyn Future<Output = usize> + Send + '_>> {
+            Box::pin(async { 0 })
+        }
+        fn execute<'a>(
+            &'a mut self,
+            _leg: &'a UpdateLeg,
+            _provider: Provider,
+            _budget: &'a mut RunBudget,
+            _max_physical_attempts: Option<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<UpdatePeriodOutcome>> + Send + 'a>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err(anyhow!("broker must not be called")) })
+        }
+    }
+
+    /// BT #71 item 1: WAL commit on the `by-id` file, crash before the checkpoint.
+    #[tokio::test]
+    async fn bt71_by_id_wal_committed_crash_recovery_settles_without_refetch() {
+        use crate::candle_ingestion::{EndProof, ProviderProof};
+        let root_dir = crate::test_temp::TestTempDir::new("bt71-by-id-wal");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::us_ticker_identity::coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+        crate::collection_targets::test_admit(&root, &[], &["C00"]);
+        let record = crate::us_ticker_identity::coords::register_or_observe_symbol(
+            &root, "C00", "NAS", None, None, None, Utc::now(),
+        )
+        .unwrap();
+        let key_text = record.security_key().as_str().to_owned();
+        let mut leg = leg(0);
+        leg.security_key = Some(key_text.clone());
+        leg.symbol.security_key = Some(key_text.clone());
+        let by_id = crate::us_ticker_identity::coords::by_id_csv_path(&root, "D", record.security_key()).unwrap();
+        let legacy = csv_path(&root, "D", "C00");
+        let intent = "bt71-intent";
+        let raw = r#"{"rsp_cd":"00000","g3204OutBlock1":[]}"#;
+        let day = NaiveDate::parse_from_str(&leg.target_date, "%Y-%m-%d").unwrap();
+        let bar = Candle::new(day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(), 10.0, 11.0, 9.0, 10.5, 100.0);
+        let proof = ProviderProof {
+            provider: "ls".into(),
+            endpoint_tr: "g3204".into(),
+            request_date_start: "20260904".into(),
+            request_date_end: "20260904".into(),
+            request_hash: crate::candle_csv::sha(b"fixture GET query"),
+            raw_response: raw.into(),
+            response_hash: crate::candle_csv::sha(raw.as_bytes()),
+            response_at: "2026-09-10T00:00:00Z".into(),
+            end_proof: Some(EndProof::TrContN),
+            http_status: 200,
+            provider_code: "00000".into(),
+            ..Default::default()
+        };
+        // Production writer path: `writer_coordinate` -> `candle_wal::merge_runtime`.
+        crate::candle_wal::collection_scope(
+            intent.into(),
+            crate::candle_provenance::scope(async {
+                crate::candle_provenance::capture(proof);
+                merge_write_for_symbol(&root, "D", &leg.symbol, &[bar]).await
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(by_id.exists() && !legacy.exists());
+        assert!(crate::candle_wal::collection_committed(&root, &by_id, intent).unwrap());
+
+        let mut st = state();
+        let mut item = fresh(&st, &leg);
+        item.state.was_isolated = true;
+        item.state.execution_state = Execution::LsInflight;
+        item.state.commit_intent = Some(intent.into());
+        st.isolated.insert(key(&leg), item);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut executor = NoBrokerExecutor { calls: calls.clone() };
+        let legs = [leg.clone()];
+        let mut budget = RunBudget::new(0);
+        let run_policy = policy();
+        tokio::time::timeout(
+            StdDuration::from_secs(5),
+            run(&root, &mut st, &legs, &mut executor, &mut budget, &run_policy),
+        )
+        .await
+        .expect("committed ByIdV1 WAL must recover immediately even with 0 healthy keys")
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no broker call");
+        assert_eq!(st.done, 1);
+        assert_eq!(st.isolated[&key(&leg)].state.coverage_state, Coverage::CompleteLs);
+        assert!(!legacy.exists(), "legacy ticker file must stay absent");
+    }
+
+    /// BT #71 item 4: resolved `was_isolated` items of earlier campaigns are dropped
+    /// at rollover; unfinished and current-campaign diagnostics stay.
+    #[test]
+    fn bt71_campaign_rollover_bounds_resolved_isolated_items() {
+        let mut st = state();
+        let mut longest = 0;
+        for round in 0..10 {
+            st.campaign_id = format!("campaign-{round}");
+            let resolved = leg(round);
+            let mut item = fresh(&st, &resolved);
+            item.state.was_isolated = true;
+            item.state.coverage_state = Coverage::CompleteLs;
+            st.isolated.insert(key(&resolved), item);
+            let open = leg(100 + round);
+            let mut item = fresh(&st, &open);
+            item.state.was_isolated = true;
+            item.state.coverage_state = Coverage::MissingRetryable;
+            st.isolated.insert(key(&open), item);
+            parallel_update::prune_resolved_prior_campaign_isolated(&mut st);
+            // current campaign's own resolved diagnostic is kept
+            assert!(st.isolated.contains_key(&key(&resolved)));
+            longest = longest.max(st.isolated.len());
+            // next rollover: this campaign's resolved item becomes "prior"
+        }
+        st.campaign_id = "campaign-final".into();
+        parallel_update::prune_resolved_prior_campaign_isolated(&mut st);
+        assert_eq!(st.isolated.len(), 10, "only the 10 unfinished items remain");
+        assert_eq!(st.unresolved_count, 10);
+        assert!(longest <= 20 + 1);
     }
 
     #[tokio::test]
