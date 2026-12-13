@@ -47,10 +47,10 @@ def from_preset(strategy: "BaseStrategy") -> StrategySchema:
         StrategySchema
     
     Example:
-        from kis_backtest.strategies.preset import MACDSignalStrategy
-        
-        strategy = MACDSignalStrategy(fast=12, slow=26, signal=9)
-        schema = from_preset(strategy)
+        @StrategyRegistry.register("my_strategy")
+        class MyStrategy(BaseStrategy): ...
+
+        schema = from_preset(MyStrategy())
     """
     # 지표 변환
     indicators = _convert_indicators_from_preset(strategy.indicators())

@@ -178,7 +178,7 @@ class LeanClient:
             )
         """
         # 전략 검증
-        if StrategyRegistry.get(strategy_id) is None:
+        if not StrategyRegistry.has_strategy(strategy_id):
             raise ConfigurationError(f"알 수 없는 전략: {strategy_id}")
         
         # Docker 확인
@@ -608,7 +608,7 @@ class LeanClient:
         from .lean.optimizer import StrategyOptimizer
         
         # 전략 검증
-        if StrategyRegistry.get(strategy_id) is None:
+        if not StrategyRegistry.has_strategy(strategy_id):
             raise ConfigurationError(f"알 수 없는 전략: {strategy_id}")
         
         # Docker 확인

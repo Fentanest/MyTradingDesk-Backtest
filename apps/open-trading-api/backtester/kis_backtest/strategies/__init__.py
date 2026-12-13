@@ -6,20 +6,6 @@
 from kis_backtest.strategies.base import BaseStrategy
 from kis_backtest.strategies.registry import StrategyRegistry, register, STRATEGY_REGISTRY
 
-# Import all preset strategies to trigger registration
-from kis_backtest.strategies.preset import (
-    SMACrossoverStrategy,
-    MomentumStrategy,
-    Week52HighStrategy,
-    ConsecutiveMovesStrategy,
-    MADivergenceStrategy,
-    FalseBreakoutStrategy,
-    StrongCloseStrategy,
-    VolatilityBreakoutStrategy,
-    ShortTermReversalStrategy,
-    TrendFilterSignalStrategy,
-)
-
 # Re-export DSL components from dsl module
 from kis_backtest.dsl.builder import RuleBuilder, StrategyRule
 from kis_backtest.dsl.helpers import (
@@ -102,15 +88,4 @@ __all__ = [
     "WILLR",  # alias
     "OBV",
     "VWAP",
-    # Preset Strategies
-    "SMACrossoverStrategy",
-    "MomentumStrategy",
-    "Week52HighStrategy",
-    "ConsecutiveMovesStrategy",
-    "MADivergenceStrategy",
-    "FalseBreakoutStrategy",
-    "StrongCloseStrategy",
-    "VolatilityBreakoutStrategy",
-    "ShortTermReversalStrategy",
-    "TrendFilterSignalStrategy",
 ]

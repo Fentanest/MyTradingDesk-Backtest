@@ -1,3 +1,7 @@
+## 미출고 — BT #117 프리셋 단일 정본화 (2026-12-13)
+
+- Claude: 어디에서도 쓰지 않던 `kis_backtest/strategies/preset/*.py`(10종)를 지우고, `StrategyGenerator`·`StrategyRegistry`(`list_all`·`list_all_with_params`·`get_metadata`·`get_param_definitions`·신규 `has_strategy`)·`BacktestClient` 의 전략 존재 확인이 정본 `templates/*.kis.yaml` 14종을 직접 읽도록 바꿨다(사용자 `@StrategyRegistry.register` 클래스는 그대로 우선). 옛 프리셋의 `consecutive_moves`·`false_breakout`·`week52_high` 의미 불일치, `ma_divergence` `RHS_MISSING` 크래시, `stop_loss_pct` 누락, 4종 템플릿 누락은 정본 하나로 합쳐져 사라졌다. 없는 ID는 `Unknown strategy: ...` 그대로다.
+
 ## 미출고 — BT #76 지표 공식·실행 의미 통일 (2026-12-13)
 
 - Claude·Gemini: 같은 전략 YAML 이 BT Rust · BT LEAN · WTS 워치봇 · WTS 차트에서 같은 지표값과 매매 신호를 내도록 공식을 통일했다(LEAN ATR=Wilder RMA, 켈트너 중심=EMA, `volatility_ind`=모표준편차 `ddof=0`·% 단위, `sma`/`vwma` NaN 창 이탈 복구, `wma` 명칭을 Wilder 이동평균으로 명확화). **이에 따라 이전 백테스트 결과와 지표값·매매 시점·수익률 수치가 달라질 수 있다.**

@@ -14,6 +14,8 @@ from kis_backtest.strategies.registry import StrategyRegistry
 from kis_backtest.codegen.generator import LeanCodeGenerator, CodeGenConfig
 from kis_backtest.core.schema import StrategySchema
 from kis_backtest.core.converters import from_preset
+from kis_backtest.file.loader import StrategyFileLoader
+from kis_backtest.file.templates import get_template_path, list_templates
 
 logger = logging.getLogger(__name__)
 
@@ -59,16 +61,16 @@ class StrategyGenerator:
 
     def _build_schema(self) -> StrategySchema:
         """전략 스키마 빌드"""
-        # 레지스트리에서 전략 클래스 가져오기
+        # 사용자가 등록한 클래스가 우선, 그 외 기본 전략은 정본 templates/*.kis.yaml
         strategy_cls = StrategyRegistry.get(self.strategy_id)
-        if strategy_cls is None:
+        if strategy_cls is not None:
+            schema = from_preset(strategy_cls(**self.params))
+        elif self.strategy_id in list_templates():
+            schema = StrategyFileLoader.load_schema_with_params(
+                get_template_path(self.strategy_id), self.params or None
+            )
+        else:
             raise ValueError(f"Unknown strategy: {self.strategy_id}")
-
-        # 파라미터로 인스턴스 생성
-        strategy_instance = strategy_cls(**self.params)
-
-        # BaseStrategy 인스턴스를 스키마로 변환
-        schema = from_preset(strategy_instance)
 
         if schema is None:
             raise ValueError(f"Failed to create schema for strategy: {self.strategy_id}")
