@@ -346,9 +346,11 @@ pub struct KrRead<'a> {
     pub raw: Option<&'a crate::candle_store::today::RawDay>,
 }
 #[cfg(test)]
-type KrHook = Box<dyn FnMut(&str, &str)>;
+type KrHook = Box<dyn FnMut(&str, &str) + Send>;
 #[cfg(test)]
-thread_local! { static KR_HOOK: std::cell::RefCell<Option<KrHook>> = std::cell::RefCell::new(None); }
+type SharedKrHook = std::sync::Arc<std::sync::Mutex<KrHook>>;
+#[cfg(test)]
+thread_local! { static KR_HOOK: std::cell::RefCell<Option<SharedKrHook>> = const { std::cell::RefCell::new(None) }; }
 #[cfg(test)]
 pub(crate) struct KrHookGuard;
 #[cfg(test)]
@@ -359,6 +361,15 @@ impl Drop for KrHookGuard {
 }
 #[cfg(test)]
 pub(crate) fn kr_test_hook(hook: KrHook) -> KrHookGuard {
+    attach_kr_hook(std::sync::Arc::new(std::sync::Mutex::new(hook)))
+}
+/// BT #126: this thread's hook, to be attached on a blocking worker.
+#[cfg(test)]
+pub(crate) fn current_kr_hook() -> Option<SharedKrHook> {
+    KR_HOOK.with(|h| h.borrow().clone())
+}
+#[cfg(test)]
+pub(crate) fn attach_kr_hook(hook: SharedKrHook) -> KrHookGuard {
     KR_HOOK.with(|h| {
         assert!(h.borrow().is_none());
         *h.borrow_mut() = Some(hook);
@@ -367,11 +378,9 @@ pub(crate) fn kr_test_hook(hook: KrHook) -> KrHookGuard {
 }
 pub(crate) fn kr_phase(data_root: &str, phase: &str) {
     #[cfg(test)]
-    KR_HOOK.with(|hook| {
-        if let Some(hook) = hook.borrow_mut().as_mut() {
-            hook(data_root, phase);
-        }
-    });
+    if let Some(hook) = current_kr_hook() {
+        (hook.lock().unwrap())(data_root, phase);
+    }
     #[cfg(not(test))]
     let _ = (data_root, phase);
 }
