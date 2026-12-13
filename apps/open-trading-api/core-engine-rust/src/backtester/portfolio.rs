@@ -850,7 +850,7 @@ impl<'a> SymbolSim<'a> {
         } else {
             strategy::evaluate(symbol, history, self.buy, self.sell)
         };
-        let full_risk_exit = matches!(signal.reason.as_str(), "STOP_LOSS" | "BREAK_EVEN" | "TIME_STOP");
+        let full_risk_exit = matches!(signal.reason.as_str(), "STOP_LOSS" | "BREAK_EVEN" | "TRAILING_STOP" | "TIME_STOP" | "TIME_WINDOW_GUARD");
         if full_risk_exit { graph_size = GraphOrderSize::Full; }
         // Ordinary graph exits honor the WTS job auto_sell gate. The official
         // terminal-position policy below remains an independent forced event.

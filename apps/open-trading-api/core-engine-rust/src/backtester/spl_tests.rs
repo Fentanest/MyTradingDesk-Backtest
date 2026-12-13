@@ -549,6 +549,41 @@ fn spl_f1_s0_f4_full_exit_priority() {
     }
 }
 
+/// #129 N1 B2: graph risk exits `trailing_stop` and `time_window_guard` are full risk exits (③),
+/// exempt from the bull-market sell fraction; `take_profit` stays an ordinary sell (④) and is cut.
+#[test]
+fn spl_n1_b2_graph_protective_exits_ignore_bull_sell_fraction() {
+    let start = chrono::DateTime::parse_from_rfc3339("2019-03-04T09:00:00+09:00").unwrap().timestamp();
+    let candles = [80.0, 90.0, 100.0, 110.0, 100.0].into_iter().enumerate()
+        .map(|(i, price)| Candle::new(start + i as i64 * 60, price, price, price, price, if i == 0 { 7.0 } else { 1000.0 }))
+        .collect::<Vec<_>>();
+    let req = RunRequest {
+        krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
+        interval: "1m".into(), market: "kr".into(), session: Some("J".into()), venue: Some("krx".into()),
+        initial_capital: 1000.0,
+        ..Default::default()
+    };
+    let session_definition = crate::session_evaluation::SessionContracts::load().unwrap()
+        .session("J").unwrap().clone();
+    for (rule, risk_extra, reason, expected_qty) in [
+        ("trailing_stop", "  trailing_stop: {enabled: true, percent: 5}\n", "TRAILING_STOP", 10),
+        ("time_window_guard", "", "TIME_WINDOW_GUARD", 10),
+        ("take_profit", "  take_profit: {enabled: true, percent: 20}\n", "graph exit matched: Sell", 5),
+    ] {
+        let window = if rule == "time_window_guard" { ", after: '09:00', before: '09:03'" } else { "" };
+        let yaml = format!("version: '1.2'\nmetadata: {{name: n1}}\nstrategy:\n  id: n1\n  position_sizing: {{basis: fixed_qty, value: 10}}\n  graph:\n    nodes:\n      - {{id: trigger, kind: trigger, data: {{trigger: bar_close}}}}\n      - {{id: entry, kind: condition, data: {{mode: expression, expression: \"volume == 7\"}}}}\n      - {{id: buy, kind: action, title: Buy, data: {{action: buy}}}}\n      - {{id: risk, kind: risk, data: {{rule: {rule}{window}}}}}\n      - {{id: sell, kind: action, title: Sell, data: {{action: sell}}}}\n    edges: [{{source: trigger, target: entry}}, {{source: entry, target: buy, branch: 'true'}}, {{source: trigger, target: risk}}, {{source: risk, target: sell, branch: 'true'}}]\nrisk:\n  regime_guard: {{enabled: true, bull_floor: 0, regime_lookback: 1, rsi_period: 1, trend_period: 1, bull_sell_fraction: 0.5}}\n{risk_extra}");
+        let doc = parser::parse_yaml_str(&yaml).unwrap();
+        let (_, _, mut plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default(), "kr").unwrap();
+        // Isolate the graph `risk` node: drop the protection-latch trail so ② does not fire first.
+        if let Some(plan) = plan.as_mut() { plan.risk.protection.trail = None; }
+        let (_, stats) = super::portfolio::run_single_symbol("S", 1000.0, &candles, None, None, plan.as_ref(), None, Some(&session_definition), &req, CandleInterval::Minute(1)).unwrap();
+        println!("{rule}: {:?}", stats.trades.iter().map(|t| (&t.direction, t.quantity, &t.reason)).collect::<Vec<_>>());
+        let sell = stats.trades.iter().find(|t| t.direction == "Sell").unwrap_or_else(|| panic!("{rule}: no sell"));
+        assert_eq!(sell.reason, reason, "{rule}");
+        assert_eq!(sell.quantity, expected_qty, "{rule}");
+    }
+}
+
 /// SPL-S7b U11 F04 (candle Rust replay): the indicator-reference part of F04 (indicators + entry;
 /// graph/state/trading/exit/risk/watch_bot removed, as in `u2_tests::condition_f04_*`) runs through
 /// the real preflight and portfolio loop; the first BUY is the first bar where the legacy DSL says
