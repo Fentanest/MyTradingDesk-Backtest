@@ -148,3 +148,14 @@ async def test_lean_service_rejects_daily_ma_longer_than_secured_bars(tmp_path, 
     else:
         with pytest.raises(RuntimeError, match='past-codegen'):
             await service._perform_backtest('job-daily-ma', request)
+
+
+def test_zero_bar_record_matches_self_and_auxiliary_symbol_lookup():
+    from lean_backend.preroll import Preparation
+    from datetime import UTC, date, datetime
+    prep = Preparation({'series': [], 'benchmarks': []}, date(2026, 1, 2), date(2026, 2, 2),
+                       'krx', '1d', 'regular', datetime.now(UTC))
+    prep.record_available('005930', 'self', '1d', 0)
+    assert prep.available_bars_for_symbol('005930') == {('self', '1d'): 0}
+    prep.record_available('000660', '000660', '1d', 0)
+    assert prep.available_bars_for_symbol('005930') == {('self', '1d'): 0, ('000660', '1d'): 0}

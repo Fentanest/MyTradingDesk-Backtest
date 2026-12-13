@@ -112,7 +112,7 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
                     path.write_text('')
                     from .preroll import current
                     if current.get() is not None:
-                        current.get().record_available(target, target, timeframe, 0)
+                        current.get().record_available(symbol if target == 'self' else target, target, timeframe, 0)
             primary = workspace.data_dir / 'equity' / spec.lean_dir / ('daily' if daily else 'minute') / f'{symbol.lower()}.csv'
             base, base_rows, labels = [], [], {}
             for cols in csv.reader(primary.open()):
