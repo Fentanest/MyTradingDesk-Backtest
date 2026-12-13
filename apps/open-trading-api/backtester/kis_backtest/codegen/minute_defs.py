@@ -270,6 +270,41 @@ class SessionOBV:
         return True
 
 
+class SessionVWAP:
+    """VWAP of the typical price that restarts on the first bar of each trading day."""
+
+    class _Current:
+        Value = _NAN
+
+    def __init__(self, us, shift_minutes=0):
+        self._us = us
+        self._shift = shift_minutes
+        self._day = None
+        self._cum_pv = 0.0
+        self._cum_vol = 0.0
+        self.Current = SessionVWAP._Current()
+
+    @property
+    def IsReady(self):
+        return self.Current.Value == self.Current.Value
+
+    def Update(self, bar):
+        key = mtd_session_key(bar.Time, self._us, self._shift)
+        if self._day is None or key != self._day:
+            self._day = key
+            self._cum_pv = 0.0
+            self._cum_vol = 0.0
+        typical = (float(bar.High) + float(bar.Low) + float(bar.Close)) / 3.0
+        volume = float(bar.Volume)
+        self._cum_pv += typical * volume
+        self._cum_vol += volume
+        if self._cum_vol > 2.220446049250313e-16:
+            self.Current.Value = self._cum_pv / self._cum_vol
+        else:
+            self.Current.Value = _NAN
+        return True
+
+
 class MinuteHigherTf:
     """Completed higher bars of the trading days after the first; fixed-window re-seed."""
 

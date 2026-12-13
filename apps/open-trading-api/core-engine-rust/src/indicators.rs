@@ -28,7 +28,7 @@ mod selected_oscillators;
 pub use selected_oscillators::{kst, ppo, regression, schaff, stochrsi, tsi, ultosc};
 #[path = "indicators_volume.rs"]
 mod volume_volatility;
-pub use volume_volatility::{ad, adxr, adx_output, cho, cmf, force, kvo, mfi, natr, supertrend};
+pub use volume_volatility::{ad, adxr, adx_output, cho, cmf, force, kvo, mfi, natr, supertrend, supertrend_components, supertrend_direction};
 
 /// Simple Moving Average over `period` bars.
 pub fn sma(values: &[f64], period: usize) -> Vec<f64> {
@@ -259,6 +259,18 @@ pub fn stoch(
     k_period: usize,
     d_period: usize,
 ) -> (Vec<f64>, Vec<f64>) {
+    stoch_slow(high, low, close, k_period, d_period, 1)
+}
+
+/// Fast (`smooth_k <= 1`) / Slow stochastic: slow %K = SMA(fast %K, smooth_k), %D = SMA(slow %K, d_period).
+pub fn stoch_slow(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    k_period: usize,
+    d_period: usize,
+    smooth_k: usize,
+) -> (Vec<f64>, Vec<f64>) {
     let n = close.len();
     let mut k = vec![NAN; n];
     if k_period == 0 || k_period > n || high.len() != n || low.len() != n {
@@ -280,16 +292,28 @@ pub fn stoch(
             (close[i] - ll) / range * 100.0
         };
     }
-    let start = k.iter().position(|v| !v.is_nan()).unwrap_or(n);
-    let mut d = vec![NAN; n];
+    let slow_k = if smooth_k <= 1 {
+        k
+    } else {
+        stoch_sma_tail(&k, smooth_k)
+    };
+    let d = stoch_sma_tail(&slow_k, d_period);
+    (slow_k, d)
+}
+
+/// SMA over the finite tail of `values` (leading NaN warm-up is skipped, not averaged).
+fn stoch_sma_tail(values: &[f64], period: usize) -> Vec<f64> {
+    let n = values.len();
+    let start = values.iter().position(|v| !v.is_nan()).unwrap_or(n);
+    let mut out = vec![NAN; n];
     if start < n {
-        let tail: Vec<f64> = k[start..].to_vec();
-        let d_tail = sma(&tail, d_period);
-        for (i, value) in d_tail.iter().enumerate() {
-            d[start + i] = *value;
+        let tail: Vec<f64> = values[start..].to_vec();
+        let t = sma(&tail, period);
+        for (i, value) in t.iter().enumerate() {
+            out[start + i] = *value;
         }
     }
-    (k, d)
+    out
 }
 
 /// ADX and its selectors share the LEAN 17744 state/readiness implementation.
@@ -369,6 +393,82 @@ pub fn vwap(candles: &[Candle], period: usize) -> Vec<f64> {
         }
     }
     out
+}
+
+/// Session-reset VWAP of the typical price. Cumulative sums restart whenever the
+/// market-local trading-day key (`session_day_key`) changes against the previous bar.
+pub fn session_vwap_with_context(
+    candles: &[Candle],
+    ctx: Option<&crate::indicator_context::IndicatorEvalContext>,
+) -> Vec<f64> {
+    let tz = ctx
+        .map(|c| c.market_tz)
+        .unwrap_or(crate::indicator_context::MarketTimezone::Kr);
+    let n = candles.len();
+    let mut out = vec![NAN; n];
+    let (mut cum_pv, mut cum_vol) = (0.0, 0.0);
+    let mut day = None;
+    for i in 0..n {
+        let key = crate::indicator_context::session_day_key(candles[i].ts, tz);
+        if i == 0 || key != day {
+            day = key;
+            cum_pv = 0.0;
+            cum_vol = 0.0;
+        }
+        let typical = (candles[i].high + candles[i].low + candles[i].close) / 3.0;
+        cum_pv += typical * candles[i].volume;
+        cum_vol += candles[i].volume;
+        out[i] = if cum_vol > f64::EPSILON { cum_pv / cum_vol } else { NAN };
+    }
+    out
+}
+
+/// Bollinger %B = (value - lower) / (upper - lower); flat or undefined bands give NaN.
+pub fn bb_percent_b(values: &[f64], period: usize, k: f64) -> Vec<f64> {
+    let b = bbands(values, period, k);
+    (0..values.len())
+        .map(|i| {
+            let width = b.upper[i] - b.lower[i];
+            if width.is_nan() || width <= f64::EPSILON {
+                NAN
+            } else {
+                (values[i] - b.lower[i]) / width
+            }
+        })
+        .collect()
+}
+
+/// Bollinger bandwidth in percent = (upper - lower) / middle * 100.
+pub fn bb_bandwidth(values: &[f64], period: usize, k: f64) -> Vec<f64> {
+    let b = bbands(values, period, k);
+    (0..values.len())
+        .map(|i| {
+            let mid = b.middle[i];
+            if mid.is_nan() || b.upper[i].is_nan() || mid.abs() <= f64::EPSILON {
+                NAN
+            } else {
+                (b.upper[i] - b.lower[i]) / mid * 100.0
+            }
+        })
+        .collect()
+}
+
+/// EMA of volume (SMA seed).
+pub fn volume_ema(volume: &[f64], period: usize) -> Vec<f64> {
+    ema(volume, period)
+}
+
+/// Turnover = close * volume; `period > 1` averages it with an SMA.
+pub fn turnover(candles: &[Candle], period: usize) -> Vec<f64> {
+    if period == 0 {
+        return vec![NAN; candles.len()];
+    }
+    let raw: Vec<f64> = candles.iter().map(|c| c.close * c.volume).collect();
+    if period <= 1 {
+        raw
+    } else {
+        sma(&raw, period)
+    }
 }
 
 /// Rolling population variance over closing values.

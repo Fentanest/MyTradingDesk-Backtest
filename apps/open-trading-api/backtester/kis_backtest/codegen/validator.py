@@ -86,6 +86,12 @@ class IndicatorValidator:
             "max": 100,
             "description": "%D 기간 (1~100)",
         },
+        "smooth_k": {
+            "type": int,
+            "min": 1,
+            "max": 50,
+            "description": "%K 평활 기간 (1~50, 1=Fast)",
+        },
         "pivot_span": {
             "type": int,
             "min": 1,
@@ -275,9 +281,9 @@ class IndicatorValidator:
         },
         "stochastic": {
             # Stochastic(k_period, slowing, d_period)
-            "params": ["k_period", "d_period"],
-            "init_template": "Stochastic({k_period}, 1, {d_period})",
-            "warning": "Stochastic은 slowing=1이 기본값입니다.",
+            "params": ["k_period", "d_period", "smooth_k"],
+            "init_template": "Stochastic({k_period}, {smooth_k}, {d_period})",
+            "warning": "Stochastic은 smooth_k=1(Fast)이 기본값입니다.",
         },
         "ichimoku": {
             # IchimokuKinkoHyo(tenkan, kijun, senkou_a, senkou_b, chikou)
@@ -320,6 +326,18 @@ class IndicatorValidator:
             "params": ["period"],
             "init_template": "float('nan')",
             "warning": "volume_sma는 최근 거래량 평균을 계산하는 커스텀 지표입니다.",
+            "is_custom": True,
+        },
+        "volume_ema": {
+            "params": ["period"],
+            "init_template": "float('nan')",
+            "warning": "volume_ema는 거래량 지수이동평균(SMA 시드)을 계산하는 커스텀 지표입니다.",
+            "is_custom": True,
+        },
+        "turnover": {
+            "params": ["period"],
+            "init_template": "float('nan')",
+            "warning": "turnover는 종가×거래량(period>1이면 SMA)을 계산하는 커스텀 지표입니다.",
             "is_custom": True,
         },
         "volume_ratio": {
@@ -487,9 +505,21 @@ class IndicatorValidator:
                     'lookback_bars': params.get('lookback_bars', 20),
                     'offset_bars': params.get('offset_bars', 1),
                     }
+        if indicator_id == 'stochastic':
+            return {**params,
+                    'smooth_k': params.get('smooth_k', 1),
+                    }
         if indicator_id == 'volume_sma':
             return {**params,
                     'period': params.get('period', 20),
+                    }
+        if indicator_id == 'volume_ema':
+            return {**params,
+                    'period': params.get('period', 20),
+                    }
+        if indicator_id == 'turnover':
+            return {**params,
+                    'period': params.get('period', 1),
                     }
         if indicator_id == 'volume_ratio':
             return {**params,
@@ -795,8 +825,16 @@ class IndicatorValidator:
         elif indicator_id == "bollinger":
             return params.get("period", 20) + 1
         elif indicator_id == "stochastic":
-            return params.get("k_period", 14) + params.get("d_period", 3)
+            return (
+                params.get("k_period", 14)
+                + params.get("smooth_k", 1) - 1
+                + params.get("d_period", 3)
+            )
+        elif indicator_id == "session_vwap":
+            return 2
         elif indicator_id == "volume_sma":
+            return params['period'] + 2
+        elif indicator_id in ("volume_ema", "turnover"):
             return params['period'] + 2
         elif indicator_id == "volume_ratio":
             return params['period'] + params['offset_bars'] + 2

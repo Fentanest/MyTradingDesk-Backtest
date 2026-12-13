@@ -186,9 +186,24 @@ pub fn natr(candles: &[Candle], period: usize) -> Vec<f64> {
 
 /// SuperTrend.cs:78-133: ATR.Update returns readiness; bands start on that bar.
 pub fn supertrend(candles: &[Candle], period: usize, multiplier: f64) -> Vec<f64> {
+    supertrend_components(candles, period, multiplier).0
+}
+
+/// SuperTrend direction: +1.0 while the line is the lower band (uptrend), -1.0 on the upper band.
+pub fn supertrend_direction(candles: &[Candle], period: usize, multiplier: f64) -> Vec<f64> {
+    supertrend_components(candles, period, multiplier).1
+}
+
+/// (value, direction) from one pass of the SuperTrend loop.
+pub fn supertrend_components(
+    candles: &[Candle],
+    period: usize,
+    multiplier: f64,
+) -> (Vec<f64>, Vec<f64>) {
     let mut out = vec![f64::NAN; candles.len()];
+    let mut dir = vec![f64::NAN; candles.len()];
     if period == 0 || period > candles.len() || !multiplier.is_finite() {
-        return out;
+        return (out, dir);
     }
     let atr = wma(&true_ranges(candles), period);
     let (mut upper, mut lower, mut previous_super, mut value) = (0.0, 0.0, -1.0, 0.0);
@@ -221,9 +236,10 @@ pub fn supertrend(candles: &[Candle], period: usize, multiplier: f64) -> Vec<f64
             };
         }
         out[i] = value;
+        dir[i] = if value == next_lower { 1.0 } else { -1.0 };
         (previous_super, upper, lower) = (value, next_upper, next_lower);
     }
-    out
+    (out, dir)
 }
 
 /// AverageDirectionalIndex.cs:138-168,176-243. Equal positive moves belong to +DM.
