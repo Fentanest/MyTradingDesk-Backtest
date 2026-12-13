@@ -994,7 +994,8 @@ pub fn binding(root: &Path) -> Result<Value> {
     Ok(b)
 }
 pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) -> Result<()> {
-    import::replay(root, l);
+    import::replay(root, l)?;
+    let stop = || root.to_str().is_some_and(crate::candle_store::collection_gate::is_shutting_down);
     let had_tagged = l.entries.iter().any(|e| tagged(e) && !import::tagged(e));
     let requested = if l.entries.iter().any(|e| e.market == "kr") {
         read(root.join("shared/market-calendar/nxt-cutover.json"))
@@ -1006,7 +1007,10 @@ pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) -> Result<()> {
     };
     let c = OfficialCalendar::load(root);
     let b = binding(root);
-    for e in &mut l.entries {
+    for (index, e) in l.entries.iter_mut().enumerate() {
+        if index % 64 == 0 && stop() {
+            return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+        }
         if requested && e.market == "kr" && !tagged(e) {
             if let Some(mut want) = c
                 .as_ref()
@@ -1030,7 +1034,10 @@ pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) -> Result<()> {
     if !had_tagged {
         return Ok(());
     };
-    for e in &mut l.entries {
+    for (index, e) in l.entries.iter_mut().enumerate() {
+        if index % 64 == 0 && stop() {
+            return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+        }
         if !tagged(e) || import::tagged(e) {
             continue;
         };

@@ -381,6 +381,9 @@ fn spawn_rebuild(data_root: &str) {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
+    if crate::candle_store::collection_gate::is_shutting_down(data_root) {
+        return;
+    }
     if !rebuilding.insert(data_root.to_owned()) {
         return;
     }
@@ -489,6 +492,10 @@ fn load_generation_sync(
         let _ = release.recv();
     }
     for retry in 0..=MAX_REPLAY_RETRIES {
+        // Shutdown is not a replay failure: stop before reading or replaying.
+        if crate::candle_store::collection_gate::is_shutting_down(data_root) {
+            return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+        }
         #[cfg(test)]
         if let Ok(mut attempts) = REPLAY_ATTEMPTS.lock() {
             *attempts.entry(data_root.to_owned()).or_insert(0) += 1;
@@ -498,6 +505,15 @@ fn load_generation_sync(
             replay_market_calendar(data_root, &mut ledger)?;
             Ok(ledger)
         });
+        // A shutdown interrupt must not be cached as a failed replay, retried,
+        // or turned into readiness facts.
+        if replayed
+            .as_ref()
+            .is_err_and(|e| e.is::<crate::candle_store::collection_gate::ShuttingDown>())
+            || crate::candle_store::collection_gate::is_shutting_down(data_root)
+        {
+            return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+        }
         // Compute readiness reads inside the recording only on a successful
         // replay. A failed replay still checks for a changed input first so a
         // half-written file is retried, exactly as before the cache change.
@@ -782,6 +798,90 @@ mod tests {
         let loaded = worker.join().unwrap().expect("changed input retried");
         assert_eq!(loaded.generated_at, "recovered");
         assert_eq!(loaded.entries.len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // BT #111: shutdown arriving while the bootstrap replay is in flight is
+    // not a replay failure. It must stop at once, leave no failure cache or
+    // reconcile diagnostic, and release the named writer immediately.
+    #[test]
+    fn shutdown_during_bootstrap_replay_stops_without_recording_failure() {
+        use crate::candle_store::collection_gate as gate;
+        let (root, _, _) = fixture();
+        let name = root.to_str().unwrap().to_owned();
+        let path = market_ledger_path(&root);
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        pause_after_read(&path, reached_tx, proceed_rx);
+        let writer = gate::enter_named_writer(&name, "integrity_bootstrap").unwrap();
+        let worker_root = name.clone();
+        let worker = std::thread::spawn(move || {
+            let result = super::super::load_market_calendar(&worker_root);
+            drop(writer);
+            result
+        });
+        reached_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("replay read the ledger");
+        gate::begin_shutdown(&name);
+        proceed_tx.send(()).unwrap();
+        let error = worker.join().unwrap().expect_err("shutdown interrupts the replay");
+        assert!(error.is::<gate::ShuttingDown>(), "{error:#}");
+        assert_eq!(REPLAY_ATTEMPTS.lock().unwrap().get(&name).copied(), Some(1), "no retry");
+        assert!(!FAILURES.lock().unwrap().contains_key(&name));
+        assert!(!PUBLISHED.lock().unwrap().contains_key(&name));
+        assert!(!matches!(readiness_cached(&name), ReadinessCache::Failed(_)));
+        assert!(!root.join("shared/data-integrity/reconcile-failures").exists());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(gate::wait_for_writers_drained(&name, std::time::Duration::from_millis(200)))
+            .expect("integrity_bootstrap writer was released immediately");
+        // A root that is not shutting down still replays normally.
+        let (other, entry, _) = fixture();
+        let loaded = load(other.to_str().unwrap()).unwrap();
+        assert_eq!(loaded.entries[0], entry);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(other).unwrap();
+    }
+
+    // BT #111 r2: drive bootstrap() itself. A shutdown during its first load
+    // must return without the second load, a reconcile failure record, or a
+    // cached failure, and must release the integrity_bootstrap writer.
+    #[test]
+    fn bootstrap_interrupted_by_shutdown_does_not_retry_or_record_failure() {
+        use crate::candle_store::collection_gate as gate;
+        let (root, _, _) = fixture();
+        let name = root.to_str().unwrap().to_owned();
+        let path = market_ledger_path(&root);
+        let state = Arc::new(crate::state::EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(&name).unwrap(),
+            ),
+            data_root: name.clone(),
+            gateway_internal_url: String::new(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        pause_after_read(&path, reached_tx, proceed_rx);
+        let worker = std::thread::spawn(move || super::super::bootstrap(state));
+        reached_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("bootstrap read the ledger");
+        gate::begin_shutdown(&name);
+        proceed_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(REPLAY_ATTEMPTS.lock().unwrap().get(&name).copied(), Some(1), "no second load");
+        assert!(!FAILURES.lock().unwrap().contains_key(&name));
+        assert!(!root.join("shared/data-integrity/reconcile-failures").exists());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(gate::wait_for_writers_drained(&name, std::time::Duration::from_millis(200)))
+            .expect("integrity_bootstrap writer was released immediately");
         fs::remove_dir_all(root).unwrap();
     }
 
