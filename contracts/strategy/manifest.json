@@ -383,8 +383,8 @@
     "operators": "C@1c86a588:apps/open-trading-api/backtester/kis_backtest/core/schema.py:29,42; C/W:graph_runtime/interpreter.rs:1067; C:yamlSerializer.ts:105"
   },
   "catalog_counts": {
-    "indicator_registry": 103,
-    "ui_indicators": 106,
+    "indicator_registry": 106,
+    "ui_indicators": 109,
     "candlestick_registry": 66,
     "ui_patterns": 66
   },
@@ -404,7 +404,7 @@
     {"id": "frama", "lean_class": "FractalAdaptiveMovingAverage", "params": ["period"], "outputs": ["value"]},
     {"id": "vidya", "lean_class": "VariableIndexDynamicAverage", "params": ["period"], "outputs": ["value"]},
     {"id": "rsi", "lean_class": "RelativeStrengthIndex", "params": ["period"], "outputs": ["value"]},
-    {"id": "stochastic", "lean_class": "Stochastic", "params": ["k_period", "d_period"], "outputs": ["value", "k", "d"]},
+    {"id": "stochastic", "lean_class": "Stochastic", "params": ["k_period", "d_period", "smooth_k"], "outputs": ["value", "k", "d"]},
     {"id": "stochrsi", "lean_class": "StochasticRelativeStrengthIndex", "params": ["rsi_period", "stoch_period", "k_period", "d_period"], "outputs": ["value", "k", "d"]},
     {"id": "macd", "lean_class": "MovingAverageConvergenceDivergence", "params": ["fast", "slow", "signal"], "outputs": ["value", "value", "signal", "histogram"]},
     {"id": "cci", "lean_class": "CommodityChannelIndex", "params": ["period"], "outputs": ["value"]},
@@ -431,7 +431,7 @@
     {"id": "chop", "lean_class": "ChoppinessIndex", "params": ["period"], "outputs": ["value"]},
     {"id": "kst", "lean_class": "KnowSureThing", "params": ["roc1", "roc2", "roc3", "roc4"], "outputs": ["value", "value", "signal"]},
     {"id": "coppock", "lean_class": "CoppockCurve", "params": ["short_roc", "long_roc", "wma"], "outputs": ["value"]},
-    {"id": "supertrend", "lean_class": "SuperTrend", "params": ["period", "multiplier"], "outputs": ["value"]},
+    {"id": "supertrend", "lean_class": "SuperTrend", "params": ["period", "multiplier"], "outputs": ["value", "direction"]},
     {"id": "mass_index", "lean_class": "MassIndex", "params": ["ema_period", "sum_period"], "outputs": ["value"]},
     {"id": "schaff", "lean_class": "SchaffTrendCycle", "params": ["cycle", "fast", "slow"], "outputs": ["value"]},
     {"id": "fisher", "lean_class": "FisherTransform", "params": ["period"], "outputs": ["value"]},
@@ -446,7 +446,7 @@
     {"id": "eom", "lean_class": "EaseOfMovementValue", "params": ["period", "scale"], "outputs": ["value"]},
     {"id": "atr", "lean_class": "AverageTrueRange", "params": ["period"], "outputs": ["value"]},
     {"id": "natr", "lean_class": "NormalizedAverageTrueRange", "params": ["period"], "outputs": ["value"]},
-    {"id": "bollinger", "lean_class": "BollingerBands", "params": ["period", "std"], "outputs": ["value", "upper", "middle", "lower"]},
+    {"id": "bollinger", "lean_class": "BollingerBands", "params": ["period", "std"], "outputs": ["value", "upper", "middle", "lower", "percent_b", "bandwidth"]},
     {"id": "keltner", "lean_class": "KeltnerChannels", "params": ["period", "multiplier"], "outputs": ["value", "upper", "middle", "lower"]},
     {"id": "donchian", "lean_class": "DonchianChannel", "params": ["period"], "outputs": ["value", "upper", "lower"]},
     {"id": "std", "lean_class": "StandardDeviation", "params": ["period"], "outputs": ["value"]},
@@ -491,7 +491,10 @@
     {"id": "disparity", "lean_class": "", "params": ["period"], "outputs": ["value"]},
     {"id": "volatility_ind", "lean_class": "", "params": ["period"], "outputs": ["value"]},
     {"id": "change", "lean_class": "", "params": [], "outputs": ["value"]},
-    {"id": "returns", "lean_class": "", "params": ["period"], "outputs": ["value"]}
+    {"id": "returns", "lean_class": "", "params": ["period"], "outputs": ["value"]},
+    {"id": "session_vwap", "lean_class": "SessionVWAP", "params": [], "outputs": ["value"]},
+    {"id": "volume_ema", "lean_class": "", "params": ["period"], "outputs": ["value"]},
+    {"id": "turnover", "lean_class": "", "params": ["period"], "outputs": ["value"]}
   ],
   "ui_indicator_outputs": [
     {"id": "sma", "outputs": ["value"]},
@@ -537,7 +540,7 @@
     {"id": "chop", "outputs": ["value"]},
     {"id": "kst", "outputs": ["value", "signal"]},
     {"id": "coppock", "outputs": ["value"]},
-    {"id": "supertrend", "outputs": ["value"]},
+    {"id": "supertrend", "outputs": ["value", "direction"]},
     {"id": "mass_index", "outputs": ["value"]},
     {"id": "schaff", "outputs": ["value"]},
     {"id": "fisher", "outputs": ["value"]},
@@ -569,7 +572,7 @@
     {"id": "atr", "outputs": ["value"]},
     {"id": "atr_trailing_stop", "outputs": ["value"]},
     {"id": "natr", "outputs": ["value"]},
-    {"id": "bollinger", "outputs": ["upper", "middle", "lower"]},
+    {"id": "bollinger", "outputs": ["upper", "middle", "lower", "percent_b", "bandwidth"]},
     {"id": "keltner", "outputs": ["upper", "middle", "lower"]},
     {"id": "donchian", "outputs": ["upper", "lower"]},
     {"id": "std", "outputs": ["value"]},
@@ -599,7 +602,10 @@
     {"id": "disparity", "outputs": ["value"]},
     {"id": "volatility_ind", "outputs": ["value"]},
     {"id": "change", "outputs": ["value"]},
-    {"id": "returns", "outputs": ["value"]}
+    {"id": "returns", "outputs": ["value"]},
+    {"id": "session_vwap", "outputs": ["value"]},
+    {"id": "volume_ema", "outputs": ["value"]},
+    {"id": "turnover", "outputs": ["value"]}
   ],
   "candlestick_catalog": [
     {
