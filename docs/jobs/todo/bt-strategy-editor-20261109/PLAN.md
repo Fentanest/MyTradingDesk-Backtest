@@ -21,7 +21,7 @@
 ## 0. 요청·권한·기준
 
 - 상위 요청 모드: `plan-and-implement`(11/06 사용자 「구현 11/07」, `.team/decisions.md:212`). **이번 배정은 계획서 작성·자기 브랜치 커밋까지만**이다. 제품 구현 허가: 이번 세션에는 없음. 계획 상태: 초안, Astra 기술 검토·총괄 정본화 대기. 이 문서는 구현·검수 통과·반영 승인을 만들지 않는다.
-- 작업서: `/home/better0101/projects/mytradingdesk/.team/briefs/BT-STRAT-EDITOR-PLAN-sol.md`. 백테스트 작업 공간: `/home/better0101/projects/mytradingdesk/mytradingdesk-backtest-wt/bt-strat-editor`, 브랜치 `bt-strat-editor`, 기준 `0b2a70ed`. WTS 대조 소스: `/home/better0101/projects/mytradingdesk/mytradingdesk`, HEAD `ac81ac5dcee116f7eba9bdbd5d10a3d379b571dc`.
+- 작업서: `<workspace>/.team/briefs/BT-STRAT-EDITOR-PLAN-sol.md`. 백테스트 작업 공간: `<workspace>/mytradingdesk-backtest-wt/bt-strat-editor`, 브랜치 `bt-strat-editor`, 기준 `0b2a70ed`. WTS 대조 소스: `<workspace>/mytradingdesk`, HEAD `ac81ac5dcee116f7eba9bdbd5d10a3d379b571dc`.
 - 시작 시 백테스트 staged/unstaged/untracked 변경 없음, 기존 PLAN-draft.md 없음. WTS에는 다른 작업의 `docs/agent-dispatch-runbook.md`, `docs/backlog.md` 변경과 `PROGRESS-2026-10-15.md`가 있었다. WTS는 읽기만 했으며 이 변경을 포함·수정하지 않는다. WTS git 상태 조회는 일부 data 디렉터리 권한 경고가 있었으므로 운영 자료 전체를 확인했다는 뜻이 아니다.
 - 새 세션 인계·장부·결정의 관련 현황을 읽었다. BT-01과 WTS-CARRY4·NXT 조사·배포 준비 작업이 열려 있다. WTS 구현 발주 전 총괄이 공용 nav·API·스타일·계약 파일 소유권과 현재 기준을 다시 고정한다. 이번 작성자는 `.team`을 편집하지 않는다.
 - 고정 결정: 전략 작성·편집 화면은 **백테스트 한 곳**. WTS는 YAML 가져오기·실행만. 국장·미장은 같은 편집기와 같은 검증·실행 흐름에 입력만 달리한다. 배포 형태는 오픈소스 Docker 이미지이며 개인 호스트 주소를 새 제품 링크에 박지 않는다. 수집 재개·데이터 이관·실주문·push·개인 환경 반영은 이번 작업 밖이다.

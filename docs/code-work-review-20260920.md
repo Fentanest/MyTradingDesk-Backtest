@@ -37,6 +37,6 @@ commit·push·배포·운영 데이터 변경은 없다. 상세 지시·검수 �
 
 ## 후속 main 통합
 
-사용자 지시에 따라 위 검수 뒤 미커밋 구현 후보를 `ff51c9692c8c78100730684178aa43fcf0f9696b`로 고정해 `main`에 push했다. GitHub 기본 브랜치와 원격 HEAD를 `main`으로 바꾸고, 내포가 확인된 local·remote `dev`와 여섯 detached 작업 worktree를 정리했다. 원본 patch·untracked·jobs·refs bundle과 복원 검증은 [통합 결과 기록](jobs/archive/main-consolidation-20260920/INTEGRATION-RESULT.md)에 보존했다.
+사용자 지시에 따라 위 검수 뒤 미커밋 구현 후보를 `ff51c9692c8c78100730684178aa43fcf0f9696b`로 고정해 `main`에 push했다. GitHub 기본 브랜치와 원격 HEAD를 `main`으로 바꾸고, 내포가 확인된 local·remote `dev`와 여섯 detached 작업 worktree를 정리했다. 원본 patch·untracked·jobs·refs bundle과 복원 검증은 `docs/jobs/archive/main-consolidation-20260920/INTEGRATION-RESULT.md`(저장소 밖 로컬 보관함으로 이관)에 보존했다.
 
 통합 후보의 `validate-all --full`은 저장소 계약 단계에서 267건 통과, 6건 실패, 경고 2건으로 중단되어 이후 언어·브라우저 단계는 실행되지 않았다. 한 건은 `.env` 미복제로 인한 환경 미충족이고, 계약 실패 다섯 건 중 N1 durable write와 M2 raw owner 두 건은 앞선 검수 이후 추가 확인됐다. 요청 범위에 따라 이 실패와 미구현 항목을 수정하지 않고 그대로 기록했다.

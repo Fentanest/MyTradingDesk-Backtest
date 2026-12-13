@@ -434,18 +434,18 @@ writer가 신규 target을 선점했던 1차 실패를 막기 위해**, code che
 스크립트 교체는 이 quiescence 판정 뒤에만 수행하거나 실행 파일을 별도 staging한다.
 
 ```bash
-systemctl stop mytradingdesk-candle-quality@better0101.timer
-systemctl stop mytradingdesk-ls-investor-u3@better0101.timer
-systemctl stop mytradingdesk-ls-nqes-live@better0101.timer
-systemctl stop mytradingdesk-nasdaq-ls-live@better0101.timer
+systemctl stop mytradingdesk-candle-quality@<user>.timer
+systemctl stop mytradingdesk-ls-investor-u3@<user>.timer
+systemctl stop mytradingdesk-ls-nqes-live@<user>.timer
+systemctl stop mytradingdesk-nasdaq-ls-live@<user>.timer
 systemctl stop mytradingdesk-ls-egress-refresh.timer
 systemctl stop mytradingdesk-ls-egress-refresh.service
 # crontab: keepalive/nightly 두 줄을 exact match로 주석 처리(전체 파일 선백업)
 docker compose stop
-systemctl is-active mytradingdesk-candle-quality@better0101.service \
-  mytradingdesk-ls-investor-u3@better0101.service \
-  mytradingdesk-ls-nqes-live@better0101.service \
-  mytradingdesk-nasdaq-ls-live@better0101.service \
+systemctl is-active mytradingdesk-candle-quality@<user>.service \
+  mytradingdesk-ls-investor-u3@<user>.service \
+  mytradingdesk-ls-nqes-live@<user>.service \
+  mytradingdesk-nasdaq-ls-live@<user>.service \
   mytradingdesk-ls-egress-refresh.service
 pgrep -af 'nxt-archive|candle-repair|us-backfill|observe-ls|monitor-candle' || true
 ```

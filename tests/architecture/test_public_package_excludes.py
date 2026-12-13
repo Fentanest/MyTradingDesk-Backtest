@@ -82,3 +82,96 @@ def test_package_script_builds_mirror_with_git_head_and_exclusions(public):
         assert {p.decode() for p in listed.split(b"\0") if p} == public
         assert not (out / "CLAUDE.md").exists() and not (out / "docs/deployment-runbook.md").exists()
         assert (out / "scripts/deploy-compose.sh").exists()
+
+
+def test_docs_jobs_archive_not_tracked_and_codex_config_valid_toml():
+    import tomllib
+
+    tracked_archive = subprocess.run(
+        ["git", "ls-files", "docs/jobs/archive"], cwd=ROOT, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert tracked_archive == ""
+
+    codex_cfg = (ROOT / ".codex/config.toml").read_text(encoding="utf-8")
+    parsed = tomllib.loads(codex_cfg)
+    assert parsed.get("sandbox_workspace_write", {}).get("network_access") is True
+    assert not re.search(r"/(?:home|Users)/[A-Za-z0-9._-]+", codex_cfg)
+
+
+def test_check_public_push_blocks_host_home_paths_and_allows_safe_patterns():
+    """scripts/check-public-push.sh 가 호스트 홈 경로 추가를 차단하고 컨테이너·자리표시·URL·삭제 줄은 허용한다."""
+    names = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
+    clean = {k: v for k, v in os.environ.items() if k not in names}
+    script_src = (ROOT / "scripts/check-public-push.sh").read_text(encoding="utf-8")
+    linux_home = "/ho" + "me/alice/projects/repo"
+    macos_home = "/Us" + "ers/alice/projects/repo"
+    win_home = "C:\\Us" + "ers\\alice\\repo"
+    file_url_home = "file:///ho" + "me/alice/repo"
+
+    def git(repo, *args):
+        return subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+            env=clean, check=True, capture_output=True, text=True,
+        ).stdout
+
+    def run_check(repo, env_extra=None):
+        env = dict(clean, **(env_extra or {}))
+        return subprocess.run(
+            ["bash", str(repo / "scripts/check-public-push.sh"), "base", "HEAD"],
+            cwd=repo, env=env, capture_output=True, text=True,
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        (repo / "scripts").mkdir(parents=True)
+        (repo / "scripts/check-public-push.sh").write_text(script_src, encoding="utf-8")
+        (repo / ".env").write_text("DUMMY_API_KEY=not_a_real_secret_123456\n", encoding="utf-8")
+        (repo / "notes.md").write_text(f"legacy: {linux_home}\n", encoding="utf-8")
+        git(repo, "init", "-q")
+        git(repo, "add", "scripts/check-public-push.sh", "notes.md")
+        git(repo, "commit", "-q", "-m", "base")
+        git(repo, "branch", "base")
+
+        # 1) 허용 케이스: 기존 홈 경로 삭제 + 컨테이너/CI/자리표시/URL/슬러그 추가 -> 통과
+        safe_text = "\n".join([
+            "container: /ho" + "me/appuser/.cache",
+            "node: /ho" + "me/node/app",
+            "ci: /ho" + "me/runner/work",
+            "doc: /Us" + "ers/username/.local/bin/uv",
+            "shared: /Us" + "ers/Shared/cache",
+            "slug: my-home-page",
+            "url: https://www1.example.com/e/m/home/event/123",
+            "rel: data/tradingagents/home/reports/000660.KS",
+        ]) + "\n"
+        (repo / "notes.md").write_text(safe_text, encoding="utf-8")
+        git(repo, "add", "notes.md")
+        git(repo, "commit", "-q", "-m", "sanitize old host paths")
+        res = run_check(repo, {"HOME": "/ho" + "me/alice"})
+        assert res.returncode == 0, res.stdout + res.stderr
+
+        # 2) 차단 케이스: Linux / macOS / Windows / file:// / JSON 이스케이프 / WSL / Claude tmp / allowlist 접두사 / HOME 고정 / 커밋 메시지
+        json_escaped = r"\/ho" + r"me\/alice\/repo"
+        wsl_home = "/mnt/c/Us" + "ers/alice/repo"
+        claude_tmp = "/tmp/claude-1000/-ho" + "me-alice-projects-repo"
+        prefix_bypass = "/ho" + "me/user2/repo"
+        custom_home = "/opt/al" + "ice"
+        for label, content, msg, home_env in (
+            ("linux", f"path = {linux_home}\n", "add linux path", "/ho" + "me/otheruser"),
+            ("macos", f"path = {macos_home}\n", "add macos path", "/ho" + "me/otheruser"),
+            ("windows", f"path = {win_home}\n", "add windows path", "/ho" + "me/otheruser"),
+            ("file-url", f"link = {file_url_home}\n", "add file url", "/ho" + "me/otheruser"),
+            ("json-escaped", f'{{"p":"{json_escaped}"}}\n', "add json path", "/ho" + "me/otheruser"),
+            ("wsl", f"path = {wsl_home}\n", "add wsl path", "/ho" + "me/otheruser"),
+            ("claude-tmp", f"tmp = {claude_tmp}\n", "add claude tmp", "/ho" + "me/otheruser"),
+            ("prefix-bypass", f"path = {prefix_bypass}\n", "add user2 path", "/ho" + "me/otheruser"),
+            ("custom-home-env", f"path = {custom_home}/work\n", "add custom home", custom_home),
+            ("commit-msg", "clean line\n", f"ref {linux_home}", "/ho" + "me/otheruser"),
+        ):
+            git(repo, "checkout", "-q", "-B", f"case-{label}", "base")
+            (repo / "case.md").write_text(content, encoding="utf-8")
+            git(repo, "add", "case.md")
+            git(repo, "commit", "-q", "-m", msg)
+            res = run_check(repo, {"HOME": home_env})
+            assert res.returncode == 1, f"{label} should fail: {res.stdout}\n{res.stderr}"
+            assert "호스트 홈 경로" in res.stdout, f"{label}: {res.stdout}"
+            assert "alice" not in res.stdout and "alice" not in res.stderr
