@@ -317,3 +317,53 @@ fn page_failure_evidence_parses_from_standard_error_envelope() {
     assert_eq!(f.provider["classification"], "http");
     assert_eq!(f.provider["body_sha256"], sha.as_str());
 }
+
+fn bt121_pending(cursor: &Cursor) -> Pending {
+    Pending {
+        provider: crate::candle_ingestion::ProviderProof::default(),
+        page: PageProof {
+            request: serde_json::json!({}),
+            response_hash: String::new(),
+            provider_document_id: String::new(),
+            reason: String::new(),
+            cursor_before: cursor.clone(),
+            cursor_after: cursor.clone(),
+        },
+    }
+}
+
+#[test]
+fn bt121_run_budget_resets_only_for_a_walk_that_stopped_at_the_cap() {
+    let spent = |termination: Option<Termination>| {
+        let mut journal = Journal::new("1m", "20260908", "20260911").unwrap();
+        journal.calls = 7;
+        journal.deadline_utc = 1;
+        journal.cursor.termination = termination;
+        journal
+    };
+    // Both cap outcomes reset the per-run counters and keep the cursor.
+    for cap in [Termination::CapReached, Termination::RangeUnverified] {
+        let mut journal = spent(Some(cap));
+        let cursor = journal.cursor.inner_end;
+        assert!(journal.reset_run_budget_for_resume());
+        assert_eq!((journal.calls, journal.cursor.termination), (0, None));
+        assert!(journal.deadline_utc > 1);
+        assert_eq!(journal.cursor.inner_end, cursor);
+    }
+    // Every other state stays exactly as it was.
+    let mut pending = spent(Some(Termination::CapReached));
+    pending.pending = Some(bt121_pending(&pending.cursor));
+    let mut staged = spent(Some(Termination::RangeUnverified));
+    staged.staged.push(bt121_pending(&staged.cursor));
+    for mut journal in [
+        pending,
+        staged,
+        spent(Some(Termination::NoProgress)),
+        spent(Some(Termination::RangeComplete)),
+        spent(None),
+    ] {
+        let termination = journal.cursor.termination;
+        assert!(!journal.reset_run_budget_for_resume());
+        assert_eq!((journal.calls, journal.deadline_utc, journal.cursor.termination), (7, 1, termination));
+    }
+}

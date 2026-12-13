@@ -2,6 +2,8 @@
 //! crash replay, visible leg failures, and the single backfill throttle contract.
 use super::*;
 use super::super::kis_pages::{self, Journal};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
 
 struct Gateway {
     url: String,
@@ -201,4 +203,122 @@ fn bt121_backfill_throttle_default_and_resume_remove_400ms_floor() {
     assert_eq!(resumed_backfill_throttle_ms(400), 0, "the old hard-coded default is not carried forward");
     assert_eq!(resumed_backfill_throttle_ms(0), 0);
     assert_eq!(resumed_backfill_throttle_ms(750), 750);
+}
+
+/// KRX minute mock: a weekday request returns 30 regular-session minutes of the
+/// requested KST day (a short page, so the walk sees `short_seen` at once);
+/// weekends return nothing.
+async fn minute_gateway() -> Gateway {
+    use chrono::Datelike;
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let seen = queries.clone();
+    let app = axum::Router::new().route(
+        "/internal/candle-ingestion/domestic-equity/:code",
+        axum::routing::get(
+            move |axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(query.clone());
+                    let day = query["from"].clone();
+                    let weekday = chrono::NaiveDate::parse_from_str(&day, "%Y%m%d")
+                        .unwrap().weekday().number_from_monday() <= 5;
+                    let rows: Vec<_> = (1..=30u32).filter(|_| weekday).rev()
+                        .map(|m| serde_json::json!({"stck_bsop_date": day,
+                            "stck_cntg_hour": format!("09{m:02}00"), "stck_oprc": "10",
+                            "stck_hgpr": "11", "stck_lwpr": "9", "stck_prpr": "10", "cntg_vol": "5"}))
+                        .collect();
+                    let raw = serde_json::json!({"rt_cd":"0","msg_cd":"MCA00000","msg1":"ok","output2":rows}).to_string();
+                    axum::Json(serde_json::json!({
+                        "request": {"from": query["from"], "to": query["to"]},
+                        "response": serde_json::from_str::<Value>(&raw).unwrap(),
+                        "response_sha256": crate::candle_csv::sha(raw.as_bytes()),
+                        "raw_response": raw,
+                    }))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Gateway { url, queries, server }
+}
+
+/// Write the saved minute-backfill checkpoint for `krx:005930:1m`.
+fn minute_checkpoint(root: &str, journal: Journal) -> (UpdateTask, PathBuf) {
+    let task = task("krx:005930:1m");
+    let mut checkpoint = UpdateProgress { target_date: "2026-09-10".into(), ..Default::default() };
+    checkpoint.coordinates.insert(coordinate_id(&checkpoint, &task), UpdateCoordinateState {
+        venue: "krx".into(), symbol: "005930".into(), timeframe: "1m".into(),
+        bucket_id: "2026-09-10".into(), kis_pages: Some(journal), ..Default::default() });
+    let path = super::super::store_dir(root).join("minute-backfill")
+        .join(format!("{}.json", hex::encode(Sha256::digest(task.key.as_bytes()))));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+    (task, path)
+}
+
+fn minute_root(label: &str) -> (crate::test_temp::TestTempDir, String) {
+    let root_dir = temp_data_root(label);
+    let root = root_dir.as_str().to_owned();
+    crate::provider_bad_rows::tests::initialize(&root);
+    write_master(&root, &["005930"]);
+    crate::collection_targets::test_admit(&root, &["005930"], &[]);
+    use_real_writer_ledger(&root);
+    (root_dir, root)
+}
+
+#[tokio::test]
+async fn bt121_range_unverified_cap_keeps_the_cursor_and_the_next_run_completes() {
+    let (_dir, root) = minute_root("bt121-range-unverified");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let gateway = minute_gateway().await;
+    let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+    // Four trading days, two pages per run: the cap hits after a short page,
+    // which is how every real minute walk reaches it (`RangeUnverified`).
+    let mut journal = Journal::new("1m", "20260908", "20260911").unwrap();
+    journal.call_cap = 2;
+    let (task, path) = minute_checkpoint(&root, journal);
+
+    let error = backfill_symbol_period(&state, "krx", "005930", "1m").await.unwrap_err();
+    assert!(error.to_string().contains("cap_reached"), "{error:#}");
+    let kept: UpdateProgress = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let journal = kept.coordinates.values().next().unwrap().kis_pages.as_ref().unwrap();
+    assert_eq!(journal.cursor.termination, Some(kis_pages::Termination::RangeUnverified));
+    assert!(journal.cursor.short_seen);
+    assert_eq!(gateway.queries.lock().unwrap().len(), 2);
+    let resume_to = journal.cursor.date(journal.cursor.inner_end);
+
+    backfill_symbol_period(&state, "krx", "005930", "1m").await.unwrap();
+    let queries = gateway.queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), 4, "the second run sends only the two remaining days");
+    assert_eq!(queries[2]["to"], resume_to, "it resumes at the preserved depth");
+    assert!(queries[2..].iter().all(|q| q["to"] <= resume_to));
+    assert!(!path.exists(), "a completed walk removes its checkpoint");
+    let path = csv_path(&root, "krx", "1m", &task.code);
+    let rows = crate::candle_csv::read(&path).unwrap();
+    assert_eq!(rows.len(), 4 * 30);
+    let coordinate = crate::candle_wal::coordinate(&root, &path).unwrap();
+    crate::candle_provenance::verify(&root, &coordinate, &rows).unwrap();
+    gateway.server.abort();
+}
+
+#[tokio::test]
+async fn bt121_minute_backfill_batches_pages_with_full_provenance() {
+    let (_dir, root) = minute_root("bt121-minute-batch");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let gateway = minute_gateway().await;
+    let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+    // 71 KST days = 71 pages (weekends answer with an empty page).
+    let (task, path) = minute_checkpoint(&root, Journal::new("1m", "20260701", "20260909").unwrap());
+    backfill_symbol_period(&state, "krx", "005930", "1m").await.unwrap();
+    let requests = gateway.queries.lock().unwrap().len();
+    let merges = merge_count(&root);
+    eprintln!("BT121 minute requests={requests} merges={merges}");
+    assert!(requests >= 64);
+    assert!(merges >= 1 && merges <= requests / 16 + 1, "{merges} merges for {requests} pages");
+    let weekdays = weekdays("20260701", "20260909").len();
+    stored_rows_verify(&root, &task, weekdays * 30);
+    assert!(!path.exists());
+    gateway.server.abort();
 }
