@@ -124,6 +124,24 @@ impl ResultBenchmark {
         }
     }
 
+    /// 요청 종목이 속한 시장의 지수. 미장은 S&P 500, 국장은 요청 종목 전부가 KOSDAQ
+    /// 이면 KOSDAQ(`301`), 그 밖(KOSPI·혼합·시장 미확인)은 KOSPI(`001`).
+    pub fn for_symbols(
+        market: &str,
+        symbols: &[String],
+        krx_instruments: &BTreeMap<String, super::krx_tick::KrxInstrument>,
+    ) -> Self {
+        let all_kosdaq = !symbols.is_empty()
+            && symbols
+                .iter()
+                .all(|symbol| krx_instruments.get(symbol).is_some_and(|i| i.market == "KOSDAQ"));
+        if market != "us" && all_kosdaq {
+            Self { market: "kr", id: "kosdaq", label: "KOSDAQ", source: "candle-store/index/krx/D/301.csv", currency: "KRW", session: "J" }
+        } else {
+            Self::for_market(market)
+        }
+    }
+
     fn store_market(&self) -> &str {
         if self.market == "us" { "us" } else { "krx" }
     }
@@ -147,7 +165,7 @@ pub struct BacktestResult {
     pub net_profit: f64,
     pub net_profit_percent: f64,
     pub metrics: PerformanceMetrics,
-    pub equity_curve: BTreeMap<String, f64>,
+    pub equity_curve: super::OrderedCurve,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub benchmark_curve: Option<BTreeMap<String, f64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -346,11 +364,20 @@ pub fn load_benchmark_curve(
     start_date: &str,
     end_date: &str,
 ) -> Result<Option<BTreeMap<String, f64>>, String> {
+    load_benchmark_curve_for(cache, data_root, &ResultBenchmark::for_market(market), start_date, end_date)
+}
+
+pub fn load_benchmark_curve_for(
+    cache: &crate::historical_reader::HistoricalCandleCache,
+    data_root: &str,
+    benchmark: &ResultBenchmark,
+    start_date: &str,
+    end_date: &str,
+) -> Result<Option<BTreeMap<String, f64>>, String> {
     let start = chrono::NaiveDate::parse_from_str(start_date, "%Y-%m-%d")
         .map_err(|error| format!("benchmark_curve: invalid start date: {error}"))?;
     let end = chrono::NaiveDate::parse_from_str(end_date, "%Y-%m-%d")
         .map_err(|error| format!("benchmark_curve: invalid end date: {error}"))?;
-    let benchmark = ResultBenchmark::for_market(market);
     let csv_path = crate::benchmark_store::csv_path(data_root, benchmark.store_market(), "1d", benchmark.id)
         .ok_or_else(|| "benchmark_curve: invalid canonical index coordinate".to_string())?;
     if !crate::candle_wal::readable(&csv_path) {
@@ -603,6 +630,46 @@ mod n13_tests {
         assert!(load_benchmark_curve(&cache, data_root, "us", "2024-01-02", "2024-02-01").unwrap().is_none());
         std::fs::write(&path, body.replacen(",100,100,100,100,", ",100,100,100,99,", 1)).unwrap();
         assert!(load_benchmark_curve(&cache, data_root, "us", "2024-01-02", "2024-01-03").unwrap_err().contains("row_hash"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn benchmark_follows_the_market_of_the_requested_symbols() {
+        let instruments = |pairs: &[(&str, &str)]| -> BTreeMap<String, super::super::krx_tick::KrxInstrument> {
+            pairs.iter().map(|(s, m)| (s.to_string(), super::super::krx_tick::KrxInstrument { market: m.to_string(), product: "STOCK".into() })).collect()
+        };
+        let symbols = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let kosdaq = instruments(&[("247540", "KOSDAQ"), ("091990", "KOSDAQ"), ("005930", "KOSPI")]);
+        let id = |market, names: &[&str]| ResultBenchmark::for_symbols(market, &symbols(names), &kosdaq);
+        assert_eq!(id("us", &["AAPL"]).id, "spx");
+        assert_eq!(id("us", &["247540"]).id, "spx", "미장은 종목 시장 조회와 무관하게 S&P 500");
+        let all_kosdaq = id("kr", &["247540", "091990"]);
+        assert_eq!((all_kosdaq.id, all_kosdaq.label, all_kosdaq.source), ("kosdaq", "KOSDAQ", "candle-store/index/krx/D/301.csv"));
+        assert_eq!(id("kr", &["005930"]).id, "kospi");
+        assert_eq!(id("kr", &["247540", "005930"]).id, "kospi", "혼합은 KOSPI");
+        assert_eq!(id("kr", &["999999"]).id, "kospi", "시장 미확인은 KOSPI");
+        assert_eq!(id("kr", &[]).id, "kospi");
+    }
+
+    #[test]
+    fn kosdaq_benchmark_curve_reads_the_301_index_file() {
+        let (root, kospi_path) = crate::benchmark_store::n13_fixture();
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let data_root = root.to_str().unwrap();
+        let kosdaq = ResultBenchmark::for_symbols("kr", &["247540".to_string()], &BTreeMap::from([
+            ("247540".to_string(), super::super::krx_tick::KrxInstrument { market: "KOSDAQ".into(), product: "STOCK".into() }),
+        ]));
+        let path = crate::benchmark_store::csv_path(data_root, "krx", "1d", kosdaq.id).unwrap();
+        assert!(path.ends_with("candle-store/index/krx/1d/301.csv") || path.ends_with("301.csv"), "{path:?}");
+        assert_ne!(path, kospi_path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&kospi_path, "1704153600,100,100,100,100,10\n1704240000,110,110,110,110,10\n").unwrap();
+        std::fs::write(&path, "1704153600,200,200,200,200,10\n1704240000,240,240,240,240,10\n").unwrap();
+        let curve = load_benchmark_curve_for(&cache, data_root, &kosdaq, "2024-01-02", "2024-01-03").unwrap().unwrap();
+        assert_eq!(curve, BTreeMap::from([("2024-01-02".into(), 0.0), ("2024-01-03".into(), 20.0)]));
+        let kospi = ResultBenchmark::for_market("kr");
+        let kospi_curve = load_benchmark_curve_for(&cache, data_root, &kospi, "2024-01-02", "2024-01-03").unwrap().unwrap();
+        assert_eq!(kospi_curve.get("2024-01-03"), Some(&10.0));
         std::fs::remove_dir_all(root).unwrap();
     }
 

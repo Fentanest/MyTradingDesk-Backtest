@@ -77,9 +77,10 @@ fn round4(value: f64) -> f64 {
 }
 
 pub fn rolling_oos(
-    curve: &BTreeMap<String, f64>,
+    curve: &BTreeMap<i64, f64>,
     oos_fraction: Option<f64>,
     boundary_timezone: &str,
+    label: impl Fn(i64) -> String,
 ) -> Option<RollingOosSummary> {
     let fraction =
         oos_fraction.filter(|value| value.is_finite() && (0.05..=0.9).contains(value))?;
@@ -107,10 +108,10 @@ pub fn rolling_oos(
         aggregate_oos_factor *= 1.0 + oos_return / 100.0;
         folds.push(RollingOosFold {
             fold: index + 1,
-            train_start: train.first()?.0.clone(),
-            train_end: train.last()?.0.clone(),
-            oos_start: oos.first()?.0.clone(),
-            oos_end: oos.last()?.0.clone(),
+            train_start: label(*train.first()?.0),
+            train_end: label(*train.last()?.0),
+            oos_start: label(*oos.first()?.0),
+            oos_end: label(*oos.last()?.0),
             train_observations: train.len(),
             oos_observations: oos.len(),
             train_return_pct: round4(pct(*train.first()?.1, *train.last()?.1)),
@@ -126,10 +127,10 @@ pub fn rolling_oos(
         aggregate_oos_return_pct: round4((aggregate_oos_factor - 1.0) * 100.0),
         boundary_timezone: boundary_timezone.to_string(),
         selection_mode: "submitted_configuration_no_parameter_search".to_string(),
-        train_start: train.first()?.0.clone(),
-        train_end: train.last()?.0.clone(),
-        oos_start: oos.first()?.0.clone(),
-        oos_end: oos.last()?.0.clone(),
+        train_start: label(*train.first()?.0),
+        train_end: label(*train.last()?.0),
+        oos_start: label(*oos.first()?.0),
+        oos_end: label(*oos.last()?.0),
         train_return_pct: round4(pct(*train.first()?.1, *train.last()?.1)),
         // Compatibility summary uses the same carried boundary as the folds.
         oos_return_pct: round4(pct(
@@ -229,7 +230,7 @@ pub fn trade_order_bootstrap(
 }
 
 pub fn build(
-    curve: &BTreeMap<String, f64>,
+    curve: &BTreeMap<i64, f64>,
     trades: &[TradeInfo],
     initial_capital: f64,
     oos_fraction: Option<f64>,
@@ -237,8 +238,9 @@ pub fn build(
     seed: u64,
     ruin_fraction: f64,
     boundary_timezone: &str,
+    label: impl Fn(i64) -> String,
 ) -> Option<ValidationSummary> {
-    let rolling_oos = rolling_oos(curve, oos_fraction, boundary_timezone);
+    let rolling_oos = rolling_oos(curve, oos_fraction, boundary_timezone, label);
     let bootstrap = trade_order_bootstrap(
         trades,
         initial_capital,
@@ -279,10 +281,12 @@ mod tests {
 
     #[test]
     fn split_stores_an_unambiguous_boundary() {
+        let base = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
         let curve = (1..=10)
-            .map(|day| (format!("2026-01-{day:02}"), 100.0 + day as f64))
+            .map(|day| (base + (day - 1) * 86_400, 100.0 + day as f64))
             .collect::<BTreeMap<_, _>>();
-        let split = rolling_oos(&curve, Some(0.3), "UTC-date").unwrap();
+        let label = |ts: i64| chrono::DateTime::from_timestamp(ts, 0).unwrap().format("%Y-%m-%d").to_string();
+        let split = rolling_oos(&curve, Some(0.3), "UTC-date", label).unwrap();
         assert_eq!(split.train_end, "2026-01-07");
         assert_eq!(split.oos_start, "2026-01-08");
         assert_eq!(split.fold_count, 1);

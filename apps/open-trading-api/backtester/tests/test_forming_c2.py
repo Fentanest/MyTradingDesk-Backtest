@@ -449,3 +449,35 @@ async def test_review_historical_source_metadata_keeps_io_and_absence_distinct(t
         with pytest.raises(CandleStoreDataError, match=expected):
             await read()
         assert requests == [], 'I/O damage must not enter the missing-input request path'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('window', 'expected_labels'), [
+    (None, ['regular']), ('regular', ['regular']), ('daytime', ['daytime', 'regular']),
+])
+async def test_d528_forming_native_labels_admit_daytime_only_for_the_daytime_order_window(tmp_path, monkeypatch, window, expected_labels):
+    from zoneinfo import ZoneInfo
+
+    import lean_backend.forming as forming
+    from lean_backend.equity_data import execution_order_window
+    et = ZoneInfo('America/New_York')
+    stamps = {'daytime': int(datetime(2026, 3, 2, 21, 0, tzinfo=et).timestamp()),   # Mon 21:00 ET (daytime)
+              'regular': int(datetime(2026, 3, 3, 10, 0, tzinfo=et).timestamp()),
+              'weekend': int(datetime(2026, 3, 7, 10, 0, tzinfo=et).timestamp())}   # Saturday: closed for both modes
+    work = SimpleNamespace(data_dir=tmp_path / 'workspace')
+    primary = work.data_dir / 'equity/usa/minute/aapl.csv'
+    primary.parent.mkdir(parents=True)
+    primary.write_text('20260303 10:01:00,1,1,1,1,1\n')
+    async def labels(*args, **kwargs):
+        return list(stamps.values())
+    store = SimpleNamespace(fetch_equity=AsyncMock(return_value=[]), fetch_index=AsyncMock(return_value=[]),
+                            has_equity_period=lambda *args, **kwargs: True, native_minute_labels=labels)
+    seen = []
+    monkeypatch.setattr(forming, 'forming_rows', lambda base, lower, tf, base_tf, market, native_labels=(): seen.append(list(native_labels)) or [])
+    token = execution_order_window.set(window)
+    try:
+        await prepare_forming(store, work, ['AAPL'], {('self', '60m'): {'forming'}}, '1m',
+                              date(2026, 3, 3), date(2026, 3, 3), 'us', AsyncMock(return_value=[]))
+    finally:
+        execution_order_window.reset(token)
+    assert seen == [[stamps[name] for name in expected_labels]]

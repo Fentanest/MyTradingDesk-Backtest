@@ -17,8 +17,7 @@ from lean_backend.service import resample_daily_bars, write_equity_csv
 FIXTURE = json.loads((Path(__file__).parents[4] / 'tests/fixtures/provider-gaps.json').read_text())
 
 
-@pytest.mark.asyncio
-async def test_b26_us_5m_gaps_follow_input_window_and_use_exact_start_labels(tmp_path, monkeypatch):
+def _us_5m_state(tmp_path):
     day = date(2026, 9, 9)
     zone = ZoneInfo('America/New_York')
     base = next(item for item in FIXTURE['state']['items'].values()
@@ -53,6 +52,12 @@ async def test_b26_us_5m_gaps_follow_input_window_and_use_exact_start_labels(tmp
     state_path.parent.mkdir(parents=True)
     state_path.write_text(json.dumps(state))
     request = SimpleNamespace(start_date=day.isoformat(), end_date=day.isoformat(), symbols=['AAPL'], market='us', session='regular', interval='5m')
+    return day, zone, timestamps, request
+
+
+@pytest.mark.asyncio
+async def test_b26_us_5m_gaps_follow_input_window_and_use_exact_start_labels(tmp_path, monkeypatch):
+    day, zone, timestamps, request = _us_5m_state(tmp_path)
     gap = GapInput(tmp_path, request)
     gap.observe_prepared('us', 'AAPL', '5m', [], [], minutes=5)
     summary = gap.result()
@@ -318,3 +323,21 @@ async def test_c_range_error_keeps_original_reason_across_context_manager(tmp_pa
         assert 'range insufficient' in str(failure.value) and '2026-08-03..2026-08-21' in str(failure.value)
     finally:
         current.reset(token)
+
+
+@pytest.mark.parametrize(('window', 'expected_hours'), [
+    (None, {(4, 0), (19, 55)}),
+    ('regular', {(4, 0), (19, 55)}),
+    ('daytime', {(4, 0), (19, 55), (20, 0)}),
+])
+def test_d528_provider_gaps_admit_daytime_labels_only_for_the_daytime_order_window(tmp_path, window, expected_hours):
+    """Gap diagnostics use the same D528 admission as the LEAN input line."""
+    from lean_backend.equity_data import execution_order_window
+    day, _, timestamps, request = _us_5m_state(tmp_path)
+    token = execution_order_window.set(window)
+    try:
+        gap = GapInput(tmp_path, request)
+        gap.observe_prepared('us', 'AAPL', '5m', [], [], minutes=5)
+    finally:
+        execution_order_window.reset(token)
+    assert {entry['bucket'] for entry in gap.result()['items']} == {timestamps[hour] for hour in expected_hours}

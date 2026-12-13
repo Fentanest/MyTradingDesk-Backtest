@@ -7,10 +7,10 @@ import { ApiError } from "@/lib/api/client";
 import { changeTargets, coordinateLabels, displayTargetSymbol, getStoredData, getTargetProgress, getTargets, getTrash, searchTargetSymbols, type Action, type BatchResult, type DataPage, type Market, type MinutePolicyChange, type TargetView, type TrashPage } from "@/lib/api/collection-targets";
 import { formatOperatorError } from "@/lib/api/system-status";
 import { statusTimestamp } from "@/lib/display";
+import { formatCollectionDateLabel as dateLabel } from "@/lib/backtest-time";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 
 const progressLabel = (state?: string) => ({ waiting: "대기", queued: "대기", new: "대기", running: "진행", completed: "완료", failed: "실패", unknown: "미확인" }[state ?? ""] ?? "미확인");
-const dateLabel = (ts: number | null) => ts === null ? "미확인" : new Date(ts * 1000).toISOString().slice(0, 10);
 const minuteOnLabel = "분봉도 수집";
 const minuteOffLabel = "일·주·월·연봉만";
 const minuteLabel = (enabled: boolean) => enabled ? minuteOnLabel : minuteOffLabel;
@@ -289,7 +289,7 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
           <td>{nameOf(item.market, displayTargetSymbol(item)) || "종목명 미확인"}<br /><small className="ds-muted">{displayTargetSymbol(item)} · {item.market === "kr" ? "국내 주식" : "미국 주식"}{identityBadge(item)}</small></td>
           <td>{item.coordinates.map(c => {
             const { coordinate, venue, timeframe } = coordinateLabels(c);
-            return <div key={coordinate}>{candleMarketLabel(venue)} · {candlePeriodLabel(timeframe)} · {dateLabel(c.range.from_ts)} ~ {dateLabel(c.range.to_ts)} · {c.bytes.toLocaleString()} B</div>;
+            return <div key={coordinate}>{candleMarketLabel(venue)} · {candlePeriodLabel(timeframe)} · {dateLabel(c.range.from_ts, timeframe, item.market)} ~ {dateLabel(c.range.to_ts, timeframe, item.market)} · {c.bytes.toLocaleString()} B</div>;
           })}</td>
           <td>{item.collection_target === null ? "미확인" : item.collection_target ? "대상" : "대상 아님"}</td>
           <td><button className="ds-btn" disabled={blocked || !item.delete_allowed} onClick={() => void mutate({ kind: "trash", codes: [item.symbol] })}>삭제</button>{!item.delete_allowed && <small> {item.delete_reason && /[가-힣]/.test(item.delete_reason) ? item.delete_reason : coordinateStateLabel(item.delete_reason)}</small>}</td>

@@ -14,6 +14,6 @@ def test_load_trades_normalizes_symbol_direction_and_quantity_fields(tmp_path: P
             "direction": "Sell",
             "quantity": 3,
             "price": 182.5,
-            "time": "2024-05-01T22:30:00",
+            "time": "2024-05-01T18:30:00-04:00",
         }
     ]

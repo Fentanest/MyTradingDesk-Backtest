@@ -93,17 +93,18 @@ export interface PerformanceMetrics {
     probabilistic_sharpe: number;
   };
   greeks: {
-    alpha: number;
-    beta: number;
+    /** null: 벤치마크 곡선 없음(분봉은 항상 null). */
+    alpha: number | null;
+    beta: number | null;
   };
   volatility: {
     annual_std_dev: number;
     annual_variance: number;
   };
   benchmark: {
-    information_ratio: number;
-    tracking_error: number;
-    treynor_ratio: number;
+    information_ratio: number | null;
+    tracking_error: number | null;
+    treynor_ratio: number | null;
   };
   trading: {
     total_orders: number;
@@ -119,7 +120,7 @@ export interface PerformanceMetrics {
     total_fees: number;
     portfolio_turnover: number;
     estimated_capacity: number;
-    drawdown_recovery: number;
+    drawdown_recovery: number | null;
   };
 }
 
@@ -210,7 +211,7 @@ export interface BacktestResult {
   /** Producer identity; US curves without a verified identity remain hidden. */
   benchmark?: {
     market: "kr" | "us";
-    id: string;
+    id: "kospi" | "kosdaq" | "spx" | string;
     label: string;
     source: string;
     currency: string;

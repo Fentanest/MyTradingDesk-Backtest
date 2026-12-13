@@ -154,6 +154,27 @@ async fn degate_unreadable_comparison_benchmark_only_drops_the_curve_with_a_noti
     assert_eq!(none.data_warnings.iter().filter(|w|w.contains("비교 곡선 없이 실행")).count(),1,"{:?}",none.data_warnings);
 }
 
+#[tokio::test]
+async fn minute_run_names_the_missing_minute_benchmark_instead_of_borrowing_the_daily_index() {
+    let f = Fixture::new();
+    // A readable daily S&P 500 index exists, but a minute run must not use it.
+    let mut index = Vec::new();
+    for (i, close) in [100.0, 101.0].iter().enumerate() {
+        let mut row = crate::candle_csv::Row::legacy(bar(day("2026-07-01") + i as i64 * 86_400, *close));
+        row.source = "ls".into(); row.price_basis = "provider_official".into(); row.seal();
+        index.push(row.encode());
+    }
+    f.write("candle-store/index/us/D/SPI@SPX.csv", &index.concat());
+    let open = chrono::DateTime::parse_from_rfc3339("2026-07-01T13:30:00Z").unwrap().timestamp();
+    f.bars("us", "5m", "AAPL", &(0..6).map(|i| bar(open + i * 300, 50.0 + i as f64)).collect::<Vec<_>>());
+    let req = request("us", "AAPL", "5m");
+    let result = execute_backtest(&f.state(), &req, None, None, None).unwrap();
+    assert!(result.benchmark_curve.is_none() && result.benchmark.is_none());
+    assert_eq!(result.metrics.greeks.alpha, None);
+    assert!(result.data_warnings.iter().any(|w| w.starts_with("분봉 벤치마크 없음:")), "{:?}", result.data_warnings);
+    assert!(result.data_warnings.iter().all(|w| !w.contains("비교 곡선 없이 실행")), "{:?}", result.data_warnings);
+}
+
 #[test]
 fn krus4_target_market_grammar_and_closed_bar_clock_are_shared() {
     for (market, target) in [("us","QQQ"),("us","BRK.B"),("us","BRK-B"),("us","qqq"),("kr","000660")] {

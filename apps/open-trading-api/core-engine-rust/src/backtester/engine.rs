@@ -156,7 +156,12 @@ pub fn run_with_series(
             }
         }
         let mut curve = outcome.curve;
-        curve.entry(req.start_date.clone()).or_insert(req.initial_capital);
+        // 일 이상 봉은 시작일 기준점을 두되, 분봉 곡선에는 합성 날짜 키를 섞지 않는다.
+        if !candle_interval.is_intraday() || curve.is_empty() {
+            if let Some(start) = start_epoch(&req.start_date) {
+                curve.entry(start).or_insert(req.initial_capital);
+            }
+        }
         curve
     } else {
         let mut symbol_curves = Vec::new();
@@ -189,13 +194,17 @@ pub fn run_with_series(
             };
             symbol_curves.push(curve);
         }
-        aggregate_curves(&symbol_curves, allocation, &req.start_date)
+        aggregate_curves(&symbol_curves, allocation, start_epoch(&req.start_date), candle_interval.is_intraday())
     };
     let mut aggregate_curve = aggregate_curve;
 
     if aggregate_curve.is_empty() {
-        aggregate_curve.insert(req.start_date.clone(), req.initial_capital);
+        if let Some(start) = start_epoch(&req.start_date) {
+            aggregate_curve.insert(start, req.initial_capital);
+        }
     }
+    // 분봉에는 일봉 지수를 대신 쓰지 않는다(비교 곡선·알파·베타 없음).
+    let benchmark_curve = benchmark_curve.filter(|_| !candle_interval.is_intraday());
 
     let final_capital = aggregate_curve
         .values()
@@ -315,6 +324,7 @@ pub fn run_with_series(
         req.validation_seed,
         req.ruin_fraction,
         boundary_timezone,
+        |ts| super::metrics::candle_time_key_for_market(ts, candle_interval, req.is_us()),
     );
 
     let commission_rates = req
@@ -378,12 +388,13 @@ pub fn run_with_series(
         net_profit: round2(net_profit),
         net_profit_percent: round2(net_profit_percent),
         metrics: performance_metrics,
-        equity_curve: aggregate_curve
-            .into_iter()
-            .map(|(date, value)| (date, round2(value)))
-            .collect(),
+        equity_curve: super::OrderedCurve::from_epoch_curve(
+            aggregate_curve.into_iter().map(|(ts, value)| (ts, round2(value))).collect(),
+            candle_interval,
+            req.is_us(),
+        ),
         benchmark_curve: benchmark_curve.cloned(),
-        benchmark: benchmark_curve.map(|_| ResultBenchmark::for_market(req.market_label())),
+        benchmark: benchmark_curve.map(|_| ResultBenchmark::for_symbols(req.market_label(), &req.symbols, &req.krx_instruments)),
         trades_count: all_trades.len(),
         trades: all_trades,
         validation,
@@ -397,32 +408,44 @@ pub fn run_with_series(
     })
 }
 
-fn aggregate_curves(
-    symbol_curves: &[BTreeMap<String, f64>],
-    default_value: f64,
-    start_key: &str,
-) -> BTreeMap<String, f64> {
-    let mut timeline = BTreeSet::new();
-    timeline.insert(start_key.to_string());
-    for curve in symbol_curves {
-        timeline.extend(curve.keys().cloned());
-    }
-
-    let mut aggregate_curve = BTreeMap::new();
-    for date in timeline {
-        let total = symbol_curves
-            .iter()
-            .map(|curve| carry_forward_value(curve, date.as_str(), default_value))
-            .sum::<f64>();
-        aggregate_curve.insert(date, total);
-    }
-
-    aggregate_curve
+fn start_epoch(start_date: &str) -> Option<i64> {
+    super::metrics::parse_curve_key_epoch(start_date)
 }
 
-fn carry_forward_value(curve: &BTreeMap<String, f64>, date: &str, default_value: f64) -> f64 {
+/// 종목별 epoch 곡선을 합친다. 일 이상 봉은 시작일 기준점을 타임라인에 넣고,
+/// 분봉은 합성 날짜 키 없이 실제 봉 시각만 쓴다(전체가 비었을 때만 시작일).
+fn aggregate_curves(
+    symbol_curves: &[BTreeMap<i64, f64>],
+    default_value: f64,
+    start_key: Option<i64>,
+    intraday: bool,
+) -> BTreeMap<i64, f64> {
+    let mut timeline = BTreeSet::new();
+    if let Some(start) = start_key.filter(|_| !intraday) {
+        timeline.insert(start);
+    }
+    for curve in symbol_curves {
+        timeline.extend(curve.keys().copied());
+    }
+    if timeline.is_empty() {
+        timeline.extend(start_key);
+    }
+
+    timeline
+        .into_iter()
+        .map(|ts| {
+            let total = symbol_curves
+                .iter()
+                .map(|curve| carry_forward_value(curve, ts, default_value))
+                .sum::<f64>();
+            (ts, total)
+        })
+        .collect()
+}
+
+fn carry_forward_value(curve: &BTreeMap<i64, f64>, ts: i64, default_value: f64) -> f64 {
     curve
-        .range(..=date.to_string())
+        .range(..=ts)
         .next_back()
         .map(|(_, value)| *value)
         .unwrap_or(default_value)
@@ -459,6 +482,66 @@ mod tests {
         assert!(!result.data_warnings.join(" ").contains("private_reason"));
         assert_eq!(result.membership_evidence[0].status, "unverified");
         assert_eq!(result.membership_evidence[0].reason, "private_reason");
+    }
+
+    #[test]
+    fn aggregate_curves_carry_forward_by_epoch_and_add_no_synthetic_start_key_for_minutes() {
+        let a = BTreeMap::from([(100_i64, 10.0), (300, 30.0)]);
+        let b = BTreeMap::from([(200_i64, 7.0)]);
+        // 분봉: 합성 시작 키 없음. 늦게 시작한 종목은 배분 기본값(5)으로 이어 붙는다.
+        let minute = aggregate_curves(&[a.clone(), b.clone()], 5.0, Some(0), true);
+        assert_eq!(minute, BTreeMap::from([(100, 10.0 + 5.0), (200, 10.0 + 7.0), (300, 30.0 + 7.0)]));
+        // 일 이상 봉: 시작일 기준점이 타임라인에 들어간다.
+        let daily = aggregate_curves(&[a, b], 5.0, Some(0), false);
+        assert_eq!(daily.keys().copied().collect::<Vec<_>>(), vec![0, 100, 200, 300]);
+        assert_eq!(daily[&0], 10.0);
+        // 전체가 비었을 때만 시작일이 대신 들어간다.
+        assert_eq!(aggregate_curves(&[BTreeMap::new()], 5.0, Some(0), true), BTreeMap::from([(0, 5.0)]));
+        assert_eq!(carry_forward_value(&BTreeMap::from([(10, 1.0)]), 9, 7.0), 7.0);
+    }
+
+    #[test]
+    fn minute_runs_ignore_the_daily_benchmark_and_report_null_benchmark_metrics() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        let candles = HashMap::from([("AAPL".to_string(), vec![
+            Candle::new(at("2026-03-04T14:30:00Z"), 10.0, 10.0, 10.0, 10.0, 100.0),
+            Candle::new(at("2026-03-04T14:35:00Z"), 11.0, 11.0, 11.0, 11.0, 100.0),
+            Candle::new(at("2026-03-04T14:40:00Z"), 12.0, 12.0, 12.0, 12.0, 100.0),
+        ])]);
+        let req = RunRequest {
+            symbols: vec!["AAPL".into()], market: "us".into(), interval: "5m".into(),
+            start_date: "2026-03-04".into(), end_date: "2026-03-04".into(), initial_capital: 1000.0, ..Default::default()
+        };
+        let daily_benchmark = BTreeMap::from([("2026-03-04".to_string(), 0.0), ("2026-03-05".to_string(), 1.0)]);
+        let result = run(&req, &candles, None, None, None, Some(&daily_benchmark)).unwrap();
+        assert!(result.benchmark_curve.is_none() && result.benchmark.is_none());
+        assert_eq!(result.metrics.greeks.alpha, None);
+        assert_eq!(result.metrics.greeks.beta, None);
+        assert_eq!(result.metrics.benchmark.tracking_error, None);
+        // 합성 날짜 키가 아니라 실제 봉 시각(시장 오프셋)만 곡선에 있다.
+        let keys: Vec<&str> = result.equity_curve.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["2026-03-04T09:30:00-05:00", "2026-03-04T09:35:00-05:00", "2026-03-04T09:40:00-05:00"]);
+        let json = serde_json::to_value(&result.metrics).unwrap();
+        assert!(json["greeks"]["alpha"].is_null() && json["other"]["drawdown_recovery"] == 0.0, "{json}");
+    }
+
+    #[test]
+    fn split_and_merge_price_jumps_surface_in_result_data_warnings() {
+        let start = chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        let run_closes = |closes: &[f64]| {
+            let candles = HashMap::from([("AAPL".to_string(), closes.iter().enumerate()
+                .map(|(i, c)| Candle::new(start + i as i64 * 86_400, *c, *c, *c, *c, 100.0)).collect::<Vec<_>>())]);
+            let req = RunRequest {
+                symbols: vec!["AAPL".into()], market: "us".into(), interval: "1d".into(),
+                start_date: "2024-01-02".into(), end_date: "2024-01-31".into(), initial_capital: 1000.0, ..Default::default()
+            };
+            run(&req, &candles, None, None, None, None).unwrap().data_warnings
+        };
+        let split = run_closes(&[100.0, 100.0, 20.0, 20.0]); // 1:5 액면분할
+        assert!(split.iter().any(|w| w.contains("2024-01-04") && w.contains("0.20배") && w.contains("신뢰할 수 없습니다")), "{split:?}");
+        let merge = run_closes(&[20.0, 20.0, 100.0, 100.0]); // 5:1 병합
+        assert!(merge.iter().any(|w| w.contains("2024-01-04") && w.contains("5.00배") && w.contains("신뢰할 수 없습니다")), "{merge:?}");
+        assert!(run_closes(&[100.0, 101.0, 102.0]).iter().all(|w| !w.contains("신뢰할 수 없습니다")));
     }
 
     #[test]

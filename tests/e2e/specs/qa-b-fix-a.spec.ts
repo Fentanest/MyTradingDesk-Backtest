@@ -18,9 +18,9 @@ const resultFixture = {
   metrics: {
     basic: { total_return: 1, annual_return: 12, max_drawdown: 1, start_equity: 100_000_000, end_equity: 101_000_000 },
     risk: { sharpe_ratio: 1, sortino_ratio: 1, calmar_ratio: 1, probabilistic_sharpe: 50 },
-    greeks: { alpha: 0, beta: 1 },
+    greeks: { alpha: null, beta: null },
     volatility: { annual_std_dev: 10, annual_variance: 1 },
-    benchmark: { information_ratio: 0, tracking_error: 0, treynor_ratio: 0 },
+    benchmark: { information_ratio: null, tracking_error: null, treynor_ratio: null },
     trading: { total_orders: 1, win_rate: 100, loss_rate: 0, avg_win: 1, avg_loss: 0, profit_loss_ratio: 1, profit_factor: 1, expectancy: 1 },
     other: { total_fees: 0, portfolio_turnover: 1, estimated_capacity: 0, drawdown_recovery: 1 },
   },

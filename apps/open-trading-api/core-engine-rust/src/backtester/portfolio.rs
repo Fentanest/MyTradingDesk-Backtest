@@ -198,7 +198,7 @@ fn book_fill(
 
 use super::{
     metrics::{
-        candle_time_key_for_market, percent_change, round2, round4, trade_time_string_for_market,
+        candle_time_key_for_market, curve_epoch_key, legacy_naive_time_keys, percent_change, round2, round4, trade_time_string_for_market,
     },
     report::TradeInfo,
     CandleInterval, RunRequest,
@@ -444,8 +444,13 @@ impl<'a> SymbolSim<'a> {
     }
 
     fn book_at(&self, ts: i64) -> Option<&'a super::HistoricalBookSnapshot> {
+        let rows = self.req.book_snapshots.get(self.symbol)?;
         let key = candle_time_key_for_market(ts, self.candle_interval, self.req.is_us());
-        self.req.book_snapshots.get(self.symbol).and_then(|rows| rows.get(&key))
+        rows.get(&key).or_else(|| {
+            legacy_naive_time_keys(ts, self.candle_interval, self.req.is_us())
+                .iter()
+                .find_map(|legacy| rows.get(legacy))
+        })
     }
 
     /// 같은 봉에서 이미 체결된 수량을 뺀 참여율 잔여 한도(I5). 상한이 없으면 `None`.
@@ -1131,7 +1136,7 @@ pub(crate) fn run_single_symbol(
     session_definition: Option<&crate::session_evaluation::SessionDefinition>,
     req: &RunRequest,
     candle_interval: CandleInterval,
-) -> Result<(BTreeMap<String, f64>, SymbolStats), String> {
+) -> Result<(BTreeMap<i64, f64>, SymbolStats), String> {
     let mut sim = SymbolSim::new(
         symbol, candles, buy, sell, graph_plan, series_context, session_definition, req, candle_interval,
     );
@@ -1145,10 +1150,7 @@ pub(crate) fn run_single_symbol(
         }
         let candle = candles[index];
         let equity = cash + sim.position_qty as f64 * candle.close.max(0.0);
-        curve.insert(
-            candle_time_key_for_market(candle.ts, candle_interval, req.is_us()),
-            equity,
-        );
+        curve.insert(curve_epoch_key(candle.ts, candle_interval), equity);
     }
 
     // 기간 종료 시 잔여 포지션은 **청산하지 않는다.**
@@ -1188,7 +1190,7 @@ impl LedgerAudit {
 }
 
 pub(super) struct LedgerOutcome {
-    pub curve: BTreeMap<String, f64>,
+    pub curve: BTreeMap<i64, f64>,
     /// `req.symbols` 순서의 종목별 통계.
     pub stats: Vec<SymbolStats>,
     pub audit: LedgerAudit,
@@ -1264,7 +1266,7 @@ pub(super) fn run_portfolio_ledger<'a>(
         }
         let equity = to_cash(cash_units)
             + sims.iter().map(|sim| sim.position_qty as f64 * sim.last_close).sum::<f64>();
-        curve.insert(candle_time_key_for_market(ts, candle_interval, req.is_us()), equity);
+        curve.insert(curve_epoch_key(ts, candle_interval), equity);
     }
     let audit = LedgerAudit {
         initial_cash_units,
@@ -1818,6 +1820,49 @@ mod s2_ledger_tests {
             symbols: vec!["AAA".into()], start_date: "2024-01-08".into(), end_date: "2024-01-09".into(),
             initial_capital: 10_000.0, ..Default::default()
         }
+    }
+
+    #[test]
+    fn book_snapshots_resolve_by_offset_key_with_a_naive_fallback_outside_the_dst_fold() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        let snapshot = |price: f64| super::super::HistoricalBookSnapshot {
+            asks: vec![super::super::HistoricalBookLevel { price, quantity: 1 }], ..Default::default()
+        };
+        // 11월 폴백 날(ET 01:30 이 두 번) + 평범한 날 + KR(옛 키는 UTC 벽시계).
+        let fold_edt = at("2026-11-01T05:30:00Z");
+        let fold_est = at("2026-11-01T06:30:00Z");
+        let plain = at("2026-03-04T15:00:00Z"); // 10:00 EST
+        let candles = vec![
+            Candle::new(fold_edt, 1.0, 1.0, 1.0, 1.0, 1e6),
+            Candle::new(fold_est, 1.0, 1.0, 1.0, 1.0, 1e6),
+            Candle::new(plain, 1.0, 1.0, 1.0, 1.0, 1e6),
+        ];
+        let mut req = us_minute_request(None);
+        req.book_snapshots.insert("AAA".into(), BTreeMap::from([
+            ("2026-11-01T01:30:00-04:00".to_string(), snapshot(10.0)),
+            ("2026-11-01T01:30:00-05:00".to_string(), snapshot(20.0)),
+            ("2026-03-04T10:00:00".to_string(), snapshot(30.0)), // 오프셋 없는 옛 키
+        ]));
+        let interval = CandleInterval::Minute(5);
+        let sim = SymbolSim::new("AAA", &candles, None, None, None, None, None, &req, interval);
+        let ask = |ts: i64| sim.book_at(ts).map(|b| b.asks[0].price);
+        assert_eq!(ask(fold_edt), Some(10.0));
+        assert_eq!(ask(fold_est), Some(20.0), "폴백 두 시각은 오프셋으로 구분된다");
+        assert_eq!(ask(plain), Some(30.0), "모호하지 않은 구간은 옛 naive 키로도 찾는다");
+        // 모호 구간의 naive 키는 어느 쪽에도 붙지 않는다.
+        req.book_snapshots.insert("AAA".into(), BTreeMap::from([("2026-11-01T01:30:00".to_string(), snapshot(99.0))]));
+        let sim = SymbolSim::new("AAA", &candles, None, None, None, None, None, &req, interval);
+        assert!(sim.book_at(fold_edt).is_none() && sim.book_at(fold_est).is_none());
+        // KR 옛 키는 UTC 벽시계, 새 키는 +09:00.
+        let mut kr = RunRequest { interval: "5m".into(), symbols: vec!["AAA".into()], ..Default::default() };
+        let kr_ts = at("2026-03-04T00:05:00Z");
+        kr.book_snapshots.insert("AAA".into(), BTreeMap::from([("2026-03-04T09:05:00+09:00".to_string(), snapshot(1.0))]));
+        let kr_candles = vec![Candle::new(kr_ts, 1.0, 1.0, 1.0, 1.0, 1e6)];
+        let sim = SymbolSim::new("AAA", &kr_candles, None, None, None, None, None, &kr, interval);
+        assert_eq!(sim.book_at(kr_ts).map(|b| b.asks[0].price), Some(1.0));
+        kr.book_snapshots.insert("AAA".into(), BTreeMap::from([("2026-03-04T00:05:00".to_string(), snapshot(2.0))]));
+        let sim = SymbolSim::new("AAA", &kr_candles, None, None, None, None, None, &kr, interval);
+        assert_eq!(sim.book_at(kr_ts).map(|b| b.asks[0].price), Some(2.0));
     }
 
     #[test]

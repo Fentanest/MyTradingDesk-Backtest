@@ -9,13 +9,14 @@ import { userMessage } from "./user-message";
 import { benchmarkSeriesForResult } from "./backtest-benchmark";
 import { canSubmitBacktest, isValidInitialCapital, safeReturnPct } from "./bt99-guards";
 import { formatKstYmd } from "../markets/shared/desk-format";
+import { compareBacktestChartKeys } from "../backtest-time";
 
 // Exercise the actual page helpers without mounting Next's router.
 const source = fs.readFileSync(new URL("../../app/backtest/page.tsx", import.meta.url), "utf8");
 const ast = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const names = new Set(["dateInput", "fixed", "buildBacktestChartData", "compareBacktestChartKeys", "parseBacktestDateKey", "buildSymbolCurveDataKey"]);
+const names = new Set(["dateInput", "fixed", "buildBacktestChartData", "buildSymbolCurveDataKey"]);
 const code = ast.statements.filter(node => ts.isFunctionDeclaration(node) ? names.has(node.name?.text ?? "") : ts.isVariableStatement(node) && node.declarationList.declarations.some(declaration => names.has(declaration.name.getText(ast)))).map(node => node.getText(ast)).join("\n");
-const helpers = new Function("formatKstYmd", "benchmarkSeriesForResult", "safeReturnPct", ts.transpile(`${code}\nreturn { dateInput, fixed, buildBacktestChartData };`, { target: ts.ScriptTarget.ES2022 }))(formatKstYmd, benchmarkSeriesForResult, safeReturnPct);
+const helpers = new Function("formatKstYmd", "benchmarkSeriesForResult", "safeReturnPct", "compareBacktestChartKeys", ts.transpile(`${code}\nreturn { dateInput, fixed, buildBacktestChartData };`, { target: ts.ScriptTarget.ES2022 }))(formatKstYmd, benchmarkSeriesForResult, safeReturnPct, compareBacktestChartKeys);
 
 test("QA-B result returns use stored capital and US has no invented benchmark", () => {
   const result = { initial_capital: 100000, assumptions: { market: "us" }, equity_curve: { "2026-10-01": 100500 }, benchmark_curve: { "2026-10-01": 10 } };
@@ -170,4 +171,75 @@ test("verified US benchmark reaches chart in USD; mismatched identities remain h
   for (const patch of [{ market: "kr" }, { id: "kospi" }, { source: "unknown" }, { currency: "KRW" }, { session: "after" }]) {
     assert.equal(benchmarkSeriesForResult({ ...result, benchmark: { ...benchmark, ...patch } } as unknown as import("@/types/backtest").BacktestResult), null);
   }
+});
+
+test("N5 US DST fall-back keys sort by epoch and stay distinct in chart data", () => {
+  const keys = ["2026-11-01T01:30:00-05:00", "2026-11-01T01:05:00-05:00", "2026-11-01T01:30:00-04:00", "2026-11-01T01:05:00-04:00"];
+  const equity_curve = Object.fromEntries(keys.map((key, index) => [key, 100000 + index]));
+  const result = { initial_capital: 100000, interval: "5m", assumptions: { market: "us" }, equity_curve };
+  assert.deepEqual(helpers.buildBacktestChartData(result, 100000).map((point: { date: string }) => point.date),
+    ["2026-11-01T01:05:00-04:00", "2026-11-01T01:30:00-04:00", "2026-11-01T01:05:00-05:00", "2026-11-01T01:30:00-05:00"]);
+});
+
+test("N4 drawdown recovery renders null as 미복구, zero as 0, positive as bars", () => {
+  let value: ts.Expression | undefined;
+  const visit = (node: ts.Node) => {
+    if (ts.isObjectLiteralExpression(node) && node.properties.some(property => ts.isPropertyAssignment(property) &&
+      property.name.getText(ast) === "label" && property.initializer.getText(ast) === '"낙폭 회복"')) {
+      value = node.properties.flatMap(property => ts.isPropertyAssignment(property) && property.name.getText(ast) === "value" ? [property.initializer] : [])[0];
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  assert.ok(value, "actual drawdown recovery metric");
+  const render = new Function("result", "fixed", "isDailyBacktestInterval", `return ${ts.transpile(`(${value.getText(ast)})`, { target: ts.ScriptTarget.ES2022 })}`);
+  const fixed = (n: number, digits: number) => n.toFixed(digits);
+  const daily = (interval?: string) => !interval || interval === "1d";
+  const show = (drawdown_recovery: number | null, interval: string) => render({ interval, metrics: { other: { drawdown_recovery } } }, fixed, daily);
+  assert.equal(show(null, "1d"), "미복구");
+  assert.equal(show(0, "1d"), "0일");
+  assert.equal(show(0, "5m"), "0봉");
+  assert.equal(show(3, "1d"), "3일");
+  assert.equal(show(3, "5m"), "3봉");
+});
+
+test("minute results show '-' with the 분봉 벤치마크 없음 reason, not a daily-index stand-in", () => {
+  assert.match(source, /intradayNoBenchmark \? "분봉 벤치마크 없음"/);
+  const metric = source.match(/const benchmarkMetric = [\s\S]*?: "-";/)?.[0];
+  assert.ok(metric, "actual benchmarkMetric helper");
+  const render = new Function("hasBenchmark", "fixed", `${ts.transpile(metric)}; return benchmarkMetric;`);
+  const fixed = (value: number, digits: number) => value.toFixed(digits);
+  assert.equal(render(false, fixed)(0.5, 4), "-");
+  assert.equal(render(true, fixed)(null, 4), "-");
+  assert.equal(render(true, fixed)(undefined, 4), "-");
+  assert.equal(render(true, fixed)(0.5, 4), "0.5000");
+});
+
+test("KOSDAQ benchmark identity selects the KOSDAQ curve; mismatches stay hidden", () => {
+  const benchmark = { market: "kr", id: "kosdaq", label: "KOSDAQ", source: "candle-store/index/krx/D/301.csv", currency: "KRW", session: "J" };
+  const result = { initial_capital: 100000, assumptions: { market: "kr" }, equity_curve: { "2026-10-01": 100000 }, benchmark_curve: { "2026-10-01": 3 }, benchmark };
+  assert.equal(benchmarkSeriesForResult(result as unknown as import("@/types/backtest").BacktestResult)?.label, "KOSDAQ");
+  assert.equal(benchmarkSeriesForResult({ ...result, benchmark: { ...benchmark, source: "candle-store/index/krx/D/001.csv" } } as unknown as import("@/types/backtest").BacktestResult), null);
+});
+
+test("split/merge price-jump data_warnings are listed on the result screen and mark it low-confidence", () => {
+  const warnings = ["005930 2026-10-01: 직전 캔들 대비 종가가 0.20배로 변했습니다. 이 구간을 포함한 수익률은 신뢰할 수 없습니다.", "000660 2026-10-02: 직전 캔들 대비 종가가 5.00배로 변했습니다."];
+  let confidence: ts.Expression | undefined;
+  let list: ts.JsxElement | undefined;
+  const visit = (node: ts.Node) => {
+    if (ts.isVariableDeclaration(node) && node.name.getText(ast) === "isLowConfidence") confidence = node.initializer;
+    if (ts.isJsxElement(node) && node.openingElement.attributes.properties.some(attribute =>
+      ts.isJsxAttribute(attribute) && attribute.name.getText(ast) === "className" &&
+      attribute.initializer?.getText(ast) === '"ds-backtest-list ds-data-md"') &&
+      node.getText(ast).includes("data_warnings.map")) list = node;
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  assert.ok(confidence && list, "actual low-confidence flag and warning list");
+  const result = { data_warnings: warnings, membership_evidence: [] };
+  assert.equal(new Function("result", `return ${ts.transpile(`(${confidence.getText(ast)})`, { target: ts.ScriptTarget.ES2022 })}`)(result), true);
+  assert.equal(new Function("result", `return ${ts.transpile(`(${confidence.getText(ast)})`, { target: ts.ScriptTarget.ES2022 })}`)({ data_warnings: [], membership_evidence: [] }), false);
+  const html = renderToStaticMarkup(new Function("React", "result", ts.transpile(`const out = (${list.getText(ast)}); return out;`, { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React }))(React, result));
+  for (const warning of warnings) assert.ok(html.includes(warning.replace(/&/g, "&amp;")), `rendered: ${warning}`);
+  assert.ok(html.includes("직전 캔들 대비 종가가 0.20배로 변했습니다"));
 });

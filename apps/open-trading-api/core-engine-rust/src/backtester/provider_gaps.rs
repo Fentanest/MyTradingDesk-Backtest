@@ -93,7 +93,7 @@ impl GapContext {
             if o.market != market || o.venue != venue || o.symbol != symbol || o.period != period
                 || (!chronological_us && o.session != session) { continue; }
             let ts = o.timestamp.ok_or_else(|| anyhow::anyhow!("provider_gap_state_unavailable: unknown label"))?;
-            if chronological_us && !us_minute_in_input(ts) { continue; }
+            if chronological_us && !us_minute_in_input(req, ts) { continue; }
             let available = crate::c1_preparation::preparation::availability(ts, &venue, period, !req.is_us())
                 .map_err(anyhow::Error::msg)?;
             if available > end || (available < start && first_preroll.is_none_or(|first| ts < first)) {
@@ -137,14 +137,14 @@ fn contains_row(page: &serde_json::Value, row: &serde_json::Value) -> bool {
         serde_json::Value::Array(a) => a.iter().any(|v| contains_row(v, row)), _ => false }
 }
 
-fn us_minute_in_input(ts: i64) -> bool {
-    use crate::us_session::{local_naive_from_epoch, DAYTIME, WINDOWS};
-    use chrono::Timelike;
-    let start = local_naive_from_epoch(ts);
-    let minute = (start.hour() * 60 + start.minute()) as i32;
-    !WINDOWS.iter().any(|window| {
-        window.code == DAYTIME && (window.start_min..window.end_min).contains(&minute)
-    })
+/// D528 미장 분봉 투입 계약(`data_loader::us_minute_bar_included`)과 같은 판정. 주간거래
+/// 주문창(`daytime`)을 고르면 주간 분봉도 투입 대상이고, 그 밖의 창에서는 제외된다.
+fn us_minute_in_input(req: &RunRequest, ts: i64) -> bool {
+    let minutes = match req.candle_interval() {
+        Ok(super::CandleInterval::Minute(minutes)) => minutes,
+        _ => 1,
+    };
+    super::data_loader::us_minute_bar_included(ts, minutes, req.us_minute_input_mode() == "chronological_with_daytime")
 }
 
 pub fn require_signal(req: &RunRequest, candles: &std::collections::HashMap<String, Vec<Candle>>) -> Result<()> {
@@ -181,7 +181,11 @@ fn all_expected_are_gaps(req: &RunRequest, gaps: &ProviderGaps) -> Result<bool> 
             return Ok(false);
         }
         let sessions = if req.is_us() {
-            vec!["premarket".into(), "regular".into(), "after".into()]
+            let mut sessions: Vec<String> = vec!["premarket".into(), "regular".into(), "after".into()];
+            if req.us_minute_input_mode() == "chronological_with_daytime" {
+                sessions.insert(0, "daytime".into());
+            }
+            sessions
         } else {
             vec![req.session_label()]
         };
@@ -193,7 +197,7 @@ fn all_expected_are_gaps(req: &RunRequest, gaps: &ProviderGaps) -> Result<bool> 
                 match engine.expected_slots(session, day, &period)? {
                     SlotOutcome::Available { slots, .. } => {
                         expected.extend(slots.iter().filter(|slot| {
-                            !req.is_us() || (us_minute_in_input(slot.ts) && slot.ts + width <= end_bound)
+                            !req.is_us() || (us_minute_in_input(req, slot.ts) && slot.ts + width <= end_bound)
                         }).map(|slot| slot.ts.to_string()));
                     }
                     SlotOutcome::KnownClosed { .. } => (), _ => return Ok(false),
@@ -231,6 +235,28 @@ pub(crate) use super::data_loader::filter_backtest_minutes;
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn us_minute_input_follows_the_d528_daytime_contract() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        let daytime_bar = at("2026-03-03T02:00:00Z"); // 11:00 KST, Mon 21:00 ET
+        let regular_bar = at("2026-03-03T15:00:00Z"); // 10:00 ET
+        let closed_bar = at("2026-03-07T15:00:00Z"); // Saturday
+        assert_eq!(crate::us_session::at(daytime_bar).code, crate::us_session::DAYTIME);
+        let request = |window: Option<&str>| RunRequest {
+            market: "us".into(), interval: "5m".into(), session: window.map(Into::into), ..Default::default()
+        };
+        for window in [None, Some("regular"), Some("premarket"), Some("after")] {
+            let req = request(window);
+            assert!(!us_minute_in_input(&req, daytime_bar), "{window:?} excludes daytime bars");
+            assert!(us_minute_in_input(&req, regular_bar), "{window:?}");
+            assert!(!us_minute_in_input(&req, closed_bar), "{window:?} weekend closed");
+        }
+        let req = request(Some("daytime"));
+        assert!(us_minute_in_input(&req, daytime_bar), "daytime order window admits daytime bars");
+        assert!(us_minute_in_input(&req, regular_bar));
+        assert!(!us_minute_in_input(&req, closed_bar), "weekend closed stays excluded");
+    }
 
     #[tokio::test]
     async fn badrow_shared_fixture_preserves_snapshot_and_rejects_warmup_only() {

@@ -205,7 +205,7 @@ fn u28c_aux_index_benchmark_graph_waits_for_settlement() {
             .filter(|t| t.direction == "Buy")
             .collect();
         assert_eq!(buys.len(), 1);
-        assert_eq!(buys[0].time, "2026-09-13T16:00:00");
+        assert_eq!(buys[0].time, "2026-09-14T01:00:00+09:00");
         let daily_req = request("1d", "2026-09-14");
         let daily =
             crate::backtester::build_graph_series(&cache, f.root(), &daily_req, &plan, &indices)

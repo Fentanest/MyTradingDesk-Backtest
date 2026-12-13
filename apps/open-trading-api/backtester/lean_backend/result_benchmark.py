@@ -8,8 +8,8 @@ from kis_backtest.benchmark import RESULT_BENCHMARKS
 from .canonical_read import read_canonical_text
 
 
-async def load(store, data_root, market, start, end):
-    identity = RESULT_BENCHMARKS[market]
+async def load(store, data_root, market, start, end, identity=None):
+    identity = identity or RESULT_BENCHMARKS[market]
     bars = await store.fetch_index(market=market, symbol=identity["id"], timeframe="D",
                                    start_date=start, end_date=end)
     previous = None
