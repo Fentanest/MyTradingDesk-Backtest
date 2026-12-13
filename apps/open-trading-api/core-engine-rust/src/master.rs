@@ -1237,6 +1237,43 @@ mod tests {
     }
 
     #[test]
+    fn official_ledger_coexists_with_lifecycle_ledger_at_canonical_path() {
+        let fixture_dir = crate::test_temp::TestTempDir::new("symbol_lifecycle_official");
+        let dir = fixture_dir.to_path_buf();
+        let root = dir.to_str().unwrap();
+        let symbols_path = domestic_symbols_path(root);
+        std::fs::create_dir_all(symbols_path.parent().unwrap()).unwrap();
+        // Only lifecycle-backed cases depend on the ledger path.
+        update_lifecycle_ledger(
+            &symbols_path,
+            &[lifecycle_row("000001", "첫회사", "KOSPI"), lifecycle_row("000020", "일반주", "KOSPI")],
+            "2026-01-01T00:00:00+00:00",
+        )
+        .unwrap();
+        let official_dir = Path::new(root).join("operations/repair-ledger");
+        std::fs::create_dir_all(&official_dir).unwrap();
+        std::fs::write(
+            official_dir.join("krx-official-membership.json"),
+            r#"{"schema_version":1,"source":"fixture-krx","global_last_day":"20260130",
+            "trading_days":["20260102","20260130"],
+            "symbols":{"000020":{"first_day":"20260102","last_day":"20260130"}}}"#,
+        )
+        .unwrap();
+        let check = |symbol: &str, start: &str, end: &str| {
+            point_in_time_membership_evidence(root, &[symbol.to_string()], start, end, "strict")
+                .unwrap()
+                .remove(0)
+        };
+        let inside = check("000020", "2026-01-02", "2026-01-30");
+        assert_eq!(inside.status, "verified_official", "{inside:?}");
+        let not_in_official = check("000001", "2026-01-02", "2026-01-30");
+        assert_eq!(not_in_official.status, "verified", "{not_in_official:?}");
+        let after_global_last_day = check("000020", "2026-02-02", "2026-02-27");
+        assert_eq!(after_global_last_day.status, "verified", "{after_global_last_day:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn point_in_time_membership_is_advisory_without_proof() {
         let fixture_dir = crate::test_temp::TestTempDir::new("symbol_lifecycle_pit");
         let dir = fixture_dir.to_path_buf();
