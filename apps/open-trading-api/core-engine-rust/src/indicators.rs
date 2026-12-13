@@ -37,11 +37,27 @@ pub fn sma(values: &[f64], period: usize) -> Vec<f64> {
     if period == 0 || period > n {
         return out;
     }
-    let mut sum: f64 = values[..period].iter().sum();
-    out[period - 1] = sum / period as f64;
-    for i in period..n {
-        sum += values[i] - values[i - period];
-        out[i] = sum / period as f64;
+    // Finite values only enter `sum`; non-finite values are counted so one NaN in the
+    // window yields NaN for that window and the sum recovers once it leaves the window.
+    let mut sum = 0.0;
+    let mut non_finite = 0usize;
+    for (i, &v) in values.iter().enumerate() {
+        if v.is_finite() {
+            sum += v;
+        } else {
+            non_finite += 1;
+        }
+        if i >= period {
+            let old = values[i - period];
+            if old.is_finite() {
+                sum -= old;
+            } else {
+                non_finite -= 1;
+            }
+        }
+        if i + 1 >= period && non_finite == 0 {
+            out[i] = sum / period as f64;
+        }
     }
     out
 }
@@ -757,14 +773,25 @@ pub fn vwma(close: &[f64], volume: &[f64], period: usize) -> Vec<f64> {
     }
     let mut price_volume_sum = 0.0;
     let mut volume_sum = 0.0;
+    let mut non_finite = 0usize;
+    let finite_at = |i: usize| close[i].is_finite() && volume[i].is_finite();
     for i in 0..n {
-        price_volume_sum += close[i] * volume[i];
-        volume_sum += volume[i];
-        if i >= period {
-            price_volume_sum -= close[i - period] * volume[i - period];
-            volume_sum -= volume[i - period];
+        if finite_at(i) {
+            price_volume_sum += close[i] * volume[i];
+            volume_sum += volume[i];
+        } else {
+            non_finite += 1;
         }
-        if i + 1 >= period && volume_sum.abs() > f64::EPSILON {
+        if i >= period {
+            let j = i - period;
+            if finite_at(j) {
+                price_volume_sum -= close[j] * volume[j];
+                volume_sum -= volume[j];
+            } else {
+                non_finite -= 1;
+            }
+        }
+        if i + 1 >= period && non_finite == 0 && volume_sum.abs() > f64::EPSILON {
             out[i] = price_volume_sum / volume_sum;
         }
     }
