@@ -134,7 +134,10 @@ pub struct StoreHandle {
     lease: Arc<RwLock<()>>,
     startup_write_error: Mutex<Option<String>>,
     recovery_pending: Mutex<BTreeMap<String, String>>,
-    active_commits: Mutex<HashMap<String, usize>>,
+    /// Per coordinate: (active commit count, monotonic commit sequence). The
+    /// sequence advances at every begin and end, so a reader can prove that no
+    /// commit started or finished on its coordinate while it was reading.
+    active_commits: Mutex<HashMap<String, (usize, u64)>>,
     active_commits_changed: std::sync::Condvar,
     /// Latest SHA-256-verified decoded ACTIVE/root pair (content addressed).
     pub(crate) root_cache: Mutex<Option<reader::RootCacheEntry>>,
@@ -630,17 +633,28 @@ impl StoreHandle {
     /// misclassified as transient contention.
     pub(crate) fn begin_active_commit(self: &Arc<Self>, coordinate: &str) -> ActiveCommitGuard {
         let mut active = self.active_commits.lock().expect("active commits");
-        *active.entry(coordinate.to_owned()).or_insert(0) += 1;
+        let slot = active.entry(coordinate.to_owned()).or_insert((0, 0));
+        slot.0 += 1;
+        slot.1 = slot.1.wrapping_add(1);
         ActiveCommitGuard {
             handle: Arc::clone(self),
             coordinate: coordinate.to_owned(),
         }
     }
+    /// Monotonic per-coordinate commit sequence (changes at every commit begin
+    /// and end on exactly this coordinate; siblings never touch it).
+    pub(crate) fn coordinate_commit_seq(&self, coordinate: &str) -> u64 {
+        self.active_commits
+            .lock()
+            .ok()
+            .and_then(|active| active.get(coordinate).map(|slot| slot.1))
+            .unwrap_or(0)
+    }
     pub(crate) fn is_commit_active(&self, coordinate: &str) -> bool {
         self.active_commits
             .lock()
             .ok()
-            .is_some_and(|active| active.get(coordinate).copied().unwrap_or(0) > 0)
+            .is_some_and(|active| active.get(coordinate).map_or(0, |slot| slot.0) > 0)
     }
     /// Event-based wait for an in-process commit on `coordinate` to finish.
     /// Returns `true` immediately when none is active (so a stale pending marker
@@ -655,7 +669,7 @@ impl StoreHandle {
         let Ok(mut active) = self.active_commits.lock() else {
             return false;
         };
-        while active.get(coordinate).copied().unwrap_or(0) > 0 {
+        while active.get(coordinate).map_or(0, |slot| slot.0) > 0 {
             let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 return false;
             };
@@ -744,10 +758,10 @@ pub(crate) struct ActiveCommitGuard {
 impl Drop for ActiveCommitGuard {
     fn drop(&mut self) {
         if let Ok(mut active) = self.handle.active_commits.lock() {
-            if let Some(count) = active.get_mut(&self.coordinate) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    active.remove(&self.coordinate);
+            if let Some(slot) = active.get_mut(&self.coordinate) {
+                slot.0 = slot.0.saturating_sub(1);
+                slot.1 = slot.1.wrapping_add(1);
+                if slot.0 == 0 {
                     self.handle.active_commits_changed.notify_all();
                 }
             }

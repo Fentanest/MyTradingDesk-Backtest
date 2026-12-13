@@ -313,6 +313,27 @@ impl std::fmt::Display for TransientRecoveryPending {
 
 impl std::error::Error for TransientRecoveryPending {}
 
+/// Sampled before a read begins; `torn` then proves whether a commit on exactly
+/// this coordinate was active, started, or finished during the read.
+struct ReadStamp {
+    active: bool,
+    seq: u64,
+}
+impl ReadStamp {
+    fn sample(owner: &StoreHandle, c: &str) -> Self {
+        let seq = owner.coordinate_commit_seq(c);
+        Self {
+            active: is_active_projection_pending(owner, c),
+            seq,
+        }
+    }
+    fn torn(&self, owner: &StoreHandle, c: &str) -> bool {
+        self.active
+            || is_active_projection_pending(owner, c)
+            || owner.coordinate_commit_seq(c) != self.seq
+    }
+}
+
 fn is_active_projection_pending(owner: &StoreHandle, c: &str) -> bool {
     owner.is_commit_active(c)
         || owner.coordinate_projection_busy(c)
@@ -722,9 +743,9 @@ fn check_commit_readable_new(permit: &NewWritePermit, root: &str, c: &str) -> Re
         permit.handle().check_startup_write()?;
         // Sample activity before the pending flag: a commit that finishes in
         // between must not turn a transient state into recovery damage.
-        let active_before = is_active_projection_pending(permit.handle(), c);
+        let stamp = ReadStamp::sample(permit.handle(), c);
         if permit.handle().projection_pending(c) {
-            if active_before || is_active_projection_pending(permit.handle(), c) {
+            if stamp.torn(permit.handle(), c) {
                 return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                     "recovery_pending: {c}"
                 ))));
@@ -850,9 +871,9 @@ pub(crate) fn check_readable_with_reusable_view(
     owner.check_startup_write()?;
     // Sample activity before the pending flag: a commit that finishes in
     // between must not turn a transient state into recovery damage.
-    let active_before = is_active_projection_pending(owner, &c);
+    let stamp = ReadStamp::sample(owner, &c);
     if owner.projection_pending(&c) {
-        if active_before || is_active_projection_pending(owner, &c) {
+        if stamp.torn(owner, &c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: {c}"
             ))));
@@ -895,9 +916,9 @@ fn read_owner(root: &str, c: &str) -> Result<Option<std::sync::Arc<StoreHandle>>
     owner.check_startup_write()?;
     // Sample activity before the pending flag: a commit that finishes in
     // between must not turn a transient state into recovery damage.
-    let active_before = is_active_projection_pending(&owner, c);
+    let stamp = ReadStamp::sample(&owner, c);
     if owner.projection_pending(c) {
-        if active_before || is_active_projection_pending(&owner, c) {
+        if stamp.torn(&owner, c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: {c}"
             ))));
@@ -928,7 +949,7 @@ fn check_transaction_data_with_csv_sha_inner(
 ) -> Result<()> {
     // Sampled before any WAL/receipt read so a commit finishing mid-check is
     // still recognised as contention rather than damage.
-    let active_before = is_active_projection_pending(view.handle(), c);
+    let stamp = ReadStamp::sample(view.handle(), c);
     let wal = wal_path(root, c);
     if !wal.try_exists()? {
         // Missing WAL is allowed. A present receipt still cannot contradict
@@ -936,13 +957,18 @@ fn check_transaction_data_with_csv_sha_inner(
         if view.selection() == StoreSelection::New {
             if let Some(verified) = verified_coordinate_receipt(view, c, retry_busy)? {
                 if let Some(receipt) = &verified.receipt {
-                    anyhow::ensure!(
-                        verified.receipt_binding
-                            == crate::series_ledger_store::reader::ReceiptBinding::Bound,
-                        "recovery_conflict: ledger digest mismatch for {c}"
-                    );
+                    if verified.receipt_binding
+                        != crate::series_ledger_store::reader::ReceiptBinding::Bound
+                    {
+                        if stamp.torn(view.handle(), c) {
+                            return Err(anyhow::Error::new(TransientRecoveryPending(format!(
+                                "recovery_pending: commit during read for {c}"
+                            ))));
+                        }
+                        bail!("recovery_conflict: ledger digest mismatch for {c}");
+                    }
                     if csv_sha(&canonical(root, c)?)?.as_deref() != Some(receipt.new_sha.as_str()) {
-                        if active_before || is_active_projection_pending(view.handle(), c) {
+                        if stamp.torn(view.handle(), c) {
                             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                                 "recovery_pending: active projection in progress for {c}"
                             ))));
@@ -957,21 +983,28 @@ fn check_transaction_data_with_csv_sha_inner(
     let state = match startup::transaction(&wal, view)? {
         startup::Decoded::Complete(state) => state,
         startup::Decoded::Missing => {
-            if active_before || is_active_projection_pending(view.handle(), c) {
+            if stamp.torn(view.handle(), c) {
                 return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                     "recovery_pending: incomplete WAL for {c}"
                 ))));
             }
             bail!("recovery_pending: incomplete WAL for {c}");
         }
-        startup::Decoded::Conflict => bail!("recovery_conflict: damaged WAL for {c}"),
+        startup::Decoded::Conflict => {
+            if stamp.torn(view.handle(), c) {
+                return Err(anyhow::Error::new(TransientRecoveryPending(format!(
+                    "recovery_pending: commit during read for {c}"
+                ))));
+            }
+            bail!("recovery_conflict: damaged WAL for {c}");
+        }
     };
     let Some(Record::Prepare { coordinate: stored, tx_id, new_sha, old_sha, .. }) = &state.prepare else {
         return Ok(());
     };
     anyhow::ensure!(stored == c, "recovery_conflict: WAL coordinate mismatch for {c}");
     if !(state.replacement_aborted || (state.committed && state.applied && state.last_applied)) {
-        if active_before || is_active_projection_pending(view.handle(), c) {
+        if stamp.torn(view.handle(), c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: unapplied WAL for {c}"
             ))));
@@ -980,7 +1013,7 @@ fn check_transaction_data_with_csv_sha_inner(
     }
     let expected = if state.replacement_aborted { old_sha.as_deref() } else { Some(new_sha.as_str()) };
     if csv_sha(&canonical(root, c)?)?.as_deref() != expected {
-        if active_before || is_active_projection_pending(view.handle(), c) {
+        if stamp.torn(view.handle(), c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: active projection in progress for {c}"
             ))));
@@ -997,7 +1030,7 @@ fn check_transaction_data_with_csv_sha_inner(
                     && receipt.tx_id == *tx_id
                     && receipt.new_sha == *new_sha;
                 if !satisfied {
-                    if active_before || is_active_projection_pending(view.handle(), c) {
+                    if stamp.torn(view.handle(), c) {
                         return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                             "recovery_pending: active projection in progress for {c}"
                         ))));
@@ -4890,6 +4923,37 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::CapacityExceeded);
         }
         owner.try_read_view().unwrap().coordinate(&c).unwrap();
+    }
+
+    #[test]
+    fn bt122_torn_read_across_completed_commit_retries_instead_of_recovery_conflict() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let mut committed = false;
+        // The WAL (generation N-1) is read first; inside the CSV-hash callback a
+        // whole commit on the same coordinate begins and finishes, so the CSV
+        // is generation N when it is hashed.
+        check_readable_with_csv_sha(&path, |p| {
+            if !committed {
+                committed = true;
+                crate::candle_wal::bt122_fixture::merge_day(&owner, &root, p, 1).unwrap();
+            }
+            file_sha(p)
+        })
+        .expect("torn read across a completed commit must retry, not fail");
+        assert!(committed);
+        // Real corruption: no commit, sequence unchanged -> immediate conflict.
+        let c = coordinate(&root, &path).unwrap();
+        let seq = owner.coordinate_commit_seq(&c);
+        let mut calls = 0;
+        let error = check_readable_with_csv_sha(&path, |_| {
+            calls += 1;
+            Ok(Some("0".repeat(64)))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1, "real damage must not be retried");
+        assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+        assert!(!is_transient_read_contention(&error));
+        assert_eq!(owner.coordinate_commit_seq(&c), seq);
     }
 
     #[test]
