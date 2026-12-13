@@ -4775,7 +4775,14 @@ where
             ensure_current_finalization_date(request, clock())?;
         }
         let integrity_recollection = matches!(request.request_source.as_str(),"integrity_recollection"|"provider_bad_row_refetch");
+        // A rolling index minute seed is always "covered" by its own store tail,
+        // so the generic shortcut would return `coverage_satisfied` and skip the
+        // provider window. D537 requires one official poll per promoted slot.
+        let rolling_index_minute_seed = request.request_source == "seed_manifest"
+            && matches!(request.key.asset.as_str(), "index_kr" | "index_us")
+            && request.key.timeframe.ends_with('m');
         if before.target_satisfied && !force_period_finalization && !integrity_recollection
+            && !rolling_index_minute_seed
             && !(period_staging && (request.required_start_ts.is_some()
                 || request.required_end_ts.is_some() || staging.try_exists()?)) {
             return Ok(IngestOutcome {
@@ -5100,6 +5107,14 @@ where
                 Some(provider_proof.provider_message.clone())
             } else if request.key.asset == "index_kr" && provider_complete
                 && request.key.timeframe.ends_with('m')
+                // D537: a seed-manifest KIS index minute seed is an unbounded
+                // rolling series that accumulates one official 102-bar window
+                // per slot. Treating it as unattainable made the worker record a
+                // non-resumable failure on the first completed window, so the
+                // daily promotion could never re-queue it and forward
+                // accumulation stopped forever. An explicit bounded demand keeps
+                // the terminal unattainable verdict below.
+                && request.request_source != "seed_manifest"
                 && (request.required_start_ts.is_none() || !coverage_audit(&state.data_root, request).target_satisfied) {
                 Some("coverage_unattainable: KIS index minute window exhausted (past=Y, max 102, no continuation); P8 실측 이월".into())
             } else { None },
@@ -10436,6 +10451,433 @@ mod tests {
             Some(last)
         );
         drop(service);
+    }
+
+    fn bt116_kis_index_minute_row(date: &str, time: &str) -> Value {
+        json!({
+            "stck_bsop_date": date,
+            "stck_cntg_hour": time,
+            "bstp_nmix_oprc": "100",
+            "bstp_nmix_hgpr": "112",
+            "bstp_nmix_lwpr": "99",
+            "bstp_nmix_prpr": "110",
+            "acml_vol": "7",
+            "cntg_vol": "7",
+        })
+    }
+
+    fn bt116_kis_index_minute_envelope(rows: &[Value]) -> Value {
+        let raw = json!({"rt_cd":"0","output1":{"bstp_cls_code":"0001"},"output2":rows}).to_string();
+        json!({
+            "request": {"tr_id":"FHKUP03500200","query":{"FID_INPUT_ISCD":"0001"}},
+            "response": serde_json::from_str::<Value>(&raw).unwrap(),
+            "response_sha256": crate::candle_csv::sha(raw.as_bytes()),
+            "raw_response": raw,
+        })
+    }
+
+    /// The production worker keeps dispatching round-robin until the queue
+    /// drains, so one dispatch call may intentionally pick another queued seed
+    /// first. Claim exactly this promoted request with the same ledger
+    /// transition the worker applies, then run the real provider/write path.
+    fn bt116_claim_request(state: &EngineState, request_id: &str) -> IngestionRequest {
+        let mut ledger = state.candle_ingestion.ledger.lock().unwrap();
+        let index = ledger
+            .requests
+            .iter()
+            .position(|request| request.request_id == request_id)
+            .expect("promoted index minute request must exist");
+        let request = &mut ledger.requests[index];
+        assert_eq!(
+            request.state,
+            RequestState::Queued,
+            "promotion must queue the request before it is claimed"
+        );
+        request.state = RequestState::Running;
+        request.attempt += 1;
+        request.updated_at = Utc::now().to_rfc3339();
+        let claimed = request.clone();
+        ledger.wake_pending = ledger
+            .requests
+            .iter()
+            .any(|request| request.state == RequestState::Queued);
+        claimed
+    }
+
+    /// Mirrors one worker iteration: claim, run the real provider/write path,
+    /// persist the checkpoint, and then let a terminal message become the same
+    /// non-resumable failure the worker records.
+    async fn bt116_run_index_minute_slot(
+        state: &EngineState,
+        request_id: &str,
+    ) -> (RequestState, Option<String>) {
+        let request = bt116_claim_request(state, request_id);
+        let outcome = ingest_one(state, &request).await.unwrap();
+        let complete = outcome.complete && outcome.terminal_error.is_none();
+        let progress = if complete { 100 } else { request.progress_percent };
+        let mut request_state = state
+            .candle_ingestion
+            .checkpoint(
+                &request.request_id,
+                outcome.checkpoint.clone(),
+                progress,
+                complete,
+            )
+            .unwrap();
+        if let Some(message) = outcome.terminal_error.clone() {
+            state
+                .candle_ingestion
+                .fail(
+                    &request.request_id,
+                    "coverage_recheck",
+                    "coverage_unattainable",
+                    &message,
+                    false,
+                )
+                .unwrap();
+            request_state = RequestState::Failed;
+        }
+        (request_state, outcome.terminal_error)
+    }
+
+    fn bt116_seed_request_id(state: &EngineState, asset: &str, timeframe: &str, symbol: &str) -> String {
+        state
+            .candle_ingestion
+            .snapshot()
+            .into_iter()
+            .find(|request| {
+                request.request_source == "seed_manifest"
+                    && request.key.asset == asset
+                    && request.key.timeframe == timeframe
+                    && request.key.symbol == symbol
+            })
+            .map(|request| request.request_id)
+            .expect("seed manifest must register the requested index minute series")
+    }
+
+    #[tokio::test]
+    async fn bt116_s2_kis_index_minute_forward_accumulation_and_benchmark_read() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
+        use std::sync::atomic::AtomicUsize;
+
+        // Slot 2 mixes an overlapping bar, new completed bars and a bar whose
+        // interval is still forming at the real clock.
+        let forming = (Utc::now() + chrono::Duration::minutes(10)).with_timezone(&Seoul);
+        let forming_date = forming.format("%Y%m%d").to_string();
+        let forming_time = forming.format("%H%M00").to_string();
+        let scripts = vec![
+            vec![
+                bt116_kis_index_minute_row("20260902", "090000"),
+                bt116_kis_index_minute_row("20260902", "090100"),
+                bt116_kis_index_minute_row("20260902", "102900"),
+            ],
+            vec![
+                bt116_kis_index_minute_row("20260902", "102900"),
+                bt116_kis_index_minute_row("20260902", "103000"),
+                bt116_kis_index_minute_row("20260902", "115900"),
+                bt116_kis_index_minute_row(&forming_date, &forming_time),
+            ],
+        ];
+        let scripts = Arc::new(Mutex::new(scripts.into_iter()));
+        let kis_calls = Arc::new(AtomicUsize::new(0));
+        let ls_calls = Arc::new(AtomicUsize::new(0));
+        let kis_seen = kis_calls.clone();
+        let ls_seen = ls_calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/internal/candle-ingestion/domestic-index/:symbol",
+                axum::routing::get(
+                    move |AxumPath(symbol): AxumPath<String>,
+                          axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
+                        let seen = kis_seen.clone();
+                        let scripts = scripts.clone();
+                        async move {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(symbol, "0001");
+                            assert_eq!(query.get("period").map(String::as_str), Some("1m"));
+                            assert_eq!(query.get("past").map(String::as_str), Some("Y"));
+                            assert_eq!(query.len(), 2, "{query:?}");
+                            let rows = scripts
+                                .lock()
+                                .unwrap()
+                                .next()
+                                .expect("unscripted KIS index minute page");
+                            Json(bt116_kis_index_minute_envelope(&rows))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v2/execute",
+                axum::routing::post(move || {
+                    let seen = ls_seen.clone();
+                    async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (root, service) = service("bt116-s2-forward");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let calendar = root.join("shared/market-calendar/market-ledger.json");
+        std::fs::create_dir_all(calendar.parent().unwrap()).unwrap();
+        std::fs::write(&calendar, "authority").unwrap();
+        assert!(service.register_seed_manifest().unwrap() > 0);
+        let mut engine = offline_engine(
+            &root,
+            service,
+            crate::ls_rest::LsAuth::test_fixture_at(&format!("http://{addr}")),
+        );
+        engine.gateway_internal_url = format!("http://{addr}");
+        let state = Arc::new(engine);
+        let at = |hour, minute| Utc.with_ymd_and_hms(2026, 9, 2, hour, minute, 0).unwrap();
+        let request_id = bt116_seed_request_id(&state, "index_kr", "1m", "001");
+        let path = root.join("candle-store/index/krx/1m/001.csv");
+        let kst = |hour, minute| Seoul.with_ymd_and_hms(2026, 9, 2, hour, minute, 0).unwrap().timestamp();
+
+        // Slot 1 (10:30 KST): 3 domestic 1m + 27 overseas minute seeds are due.
+        assert_eq!(state.candle_ingestion.promote_index_minute_schedules(at(1, 30)).unwrap(), 30);
+        assert_eq!(
+            bt116_state_of(&state.candle_ingestion, "index_kr", "1m", "001"),
+            (RequestState::Queued, String::new())
+        );
+        let (first_state, first_terminal) = bt116_run_index_minute_slot(&state, &request_id).await;
+        assert_eq!(first_terminal, None);
+        assert_eq!(first_state, RequestState::Completed);
+        assert_eq!(
+            bt116_state_of(&state.candle_ingestion, "index_kr", "1m", "001").0,
+            RequestState::Completed
+        );
+        assert_eq!(
+            crate::candle_csv::read(&path)
+                .unwrap()
+                .iter()
+                .map(|row| row.candle.ts)
+                .collect::<Vec<_>>(),
+            vec![kst(9, 0), kst(9, 1), kst(10, 29)]
+        );
+
+        // Slot 2 (12:00 KST): only the completed 1m request is re-promoted and
+        // its provider cursor is reset for the next non-contiguous window.
+        {
+            let mut ledger = state.candle_ingestion.ledger.lock().unwrap();
+            let request = ledger
+                .requests
+                .iter_mut()
+                .find(|request| request.request_id == request_id)
+                .unwrap();
+            request.checkpoint.cursor = "stale-kis-index:20260902".into();
+        }
+        assert_eq!(state.candle_ingestion.promote_index_minute_schedules(at(3, 0)).unwrap(), 1);
+        assert_eq!(
+            bt116_state_of(&state.candle_ingestion, "index_kr", "1m", "001"),
+            (RequestState::Queued, String::new())
+        );
+        let (second_state, second_terminal) = bt116_run_index_minute_slot(&state, &request_id).await;
+        assert_eq!(second_terminal, None);
+        assert_eq!(second_state, RequestState::Completed);
+
+        let stored: Vec<_> = crate::candle_csv::read(&path)
+            .unwrap()
+            .iter()
+            .map(|row| row.candle)
+            .collect();
+        let candle = |ts| Candle::new(ts, 100., 112., 99., 110., 7.);
+        assert_eq!(
+            stored,
+            vec![
+                candle(kst(9, 0)),
+                candle(kst(9, 1)),
+                candle(kst(10, 29)),
+                candle(kst(10, 30)),
+                candle(kst(11, 59)),
+            ],
+            "overlap deduplicated, new bars appended in ascending order"
+        );
+        assert!(
+            !stored.iter().any(|row| row.ts == forming.timestamp()),
+            "the still-forming bar must never be stored: {forming_date} {forming_time}"
+        );
+
+        // The real consumer reads exactly the accumulated completed bars.
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let read = crate::benchmark_store::read(
+            &cache,
+            root.to_str().unwrap(),
+            "krx",
+            "1m",
+            "kospi",
+        )
+        .unwrap();
+        assert_eq!(read, stored);
+
+        assert_eq!(kis_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ls_calls.load(Ordering::SeqCst), 0, "LS t3518 sends");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bt116_s2_kis_index_minute_pause_and_transient_failure_preserve_history() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
+        use std::sync::atomic::AtomicUsize;
+
+        // Call 1 stores two past bars, call 2 returns a transient HTTP 503 and
+        // call 3 appends two new completed bars.
+        let scripts = vec![
+            Some(vec![
+                bt116_kis_index_minute_row("20260902", "090000"),
+                bt116_kis_index_minute_row("20260902", "090100"),
+            ]),
+            None,
+            Some(vec![
+                bt116_kis_index_minute_row("20260902", "103000"),
+                bt116_kis_index_minute_row("20260902", "115900"),
+            ]),
+        ];
+        let scripts = Arc::new(Mutex::new(scripts.into_iter()));
+        let kis_calls = Arc::new(AtomicUsize::new(0));
+        let kis_seen = kis_calls.clone();
+        let app = axum::Router::new().route(
+            "/internal/candle-ingestion/domestic-index/:symbol",
+            axum::routing::get(
+                move |AxumPath(symbol): AxumPath<String>,
+                      axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
+                    let seen = kis_seen.clone();
+                    let scripts = scripts.clone();
+                    async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(symbol, "0001");
+                        assert_eq!(query.get("period").map(String::as_str), Some("1m"));
+                        assert_eq!(query.get("past").map(String::as_str), Some("Y"));
+                        match scripts.lock().unwrap().next().expect("unscripted KIS index minute page") {
+                            Some(rows) => (StatusCode::OK, Json(bt116_kis_index_minute_envelope(&rows))),
+                            None => (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({"error": "provider unavailable"})),
+                            ),
+                        }
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (root, service) = service("bt116-s2-transient");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let calendar = root.join("shared/market-calendar/market-ledger.json");
+        std::fs::create_dir_all(calendar.parent().unwrap()).unwrap();
+        std::fs::write(&calendar, "authority").unwrap();
+        assert!(service.register_seed_manifest().unwrap() > 0);
+        let mut engine = offline_engine(
+            &root,
+            service,
+            crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"),
+        );
+        engine.gateway_internal_url = format!("http://{addr}");
+        let state = Arc::new(engine);
+        let at = |hour, minute| Utc.with_ymd_and_hms(2026, 9, 2, hour, minute, 0).unwrap();
+        let request_id = bt116_seed_request_id(&state, "index_kr", "1m", "001");
+        let path = root.join("candle-store/index/krx/1m/001.csv");
+        let kst = |hour, minute| Seoul.with_ymd_and_hms(2026, 9, 2, hour, minute, 0).unwrap().timestamp();
+        let stored_ts = || {
+            crate::candle_csv::read(&path)
+                .unwrap()
+                .iter()
+                .map(|row| row.candle.ts)
+                .collect::<Vec<_>>()
+        };
+
+        // Slot 1 (10:30 KST) stores the two historical bars.
+        assert_eq!(state.candle_ingestion.promote_index_minute_schedules(at(1, 30)).unwrap(), 30);
+        let (first_state, first_terminal) = bt116_run_index_minute_slot(&state, &request_id).await;
+        assert_eq!(first_terminal, None);
+        assert_eq!(first_state, RequestState::Completed);
+        assert_eq!(stored_ts(), vec![kst(9, 0), kst(9, 1)]);
+        let saved = std::fs::read(&path).unwrap();
+
+        // Pause (D511): no promotion, no marker, no provider call, no data loss.
+        let pause_path = root.join("candle-ingestion/collectors-paused.json");
+        std::fs::create_dir_all(pause_path.parent().unwrap()).unwrap();
+        std::fs::write(&pause_path, "{\"paused\": true}").unwrap();
+        assert_eq!(
+            state
+                .candle_ingestion
+                .promote_index_minute_schedules(at(3, 0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            state
+                .candle_ingestion
+                .promotion_markers()
+                .get("index_minute:index_kr:1m:001")
+                .cloned(),
+            Some("20260902@1030".to_string())
+        );
+        assert_eq!(
+            bt116_state_of(&state.candle_ingestion, "index_kr", "1m", "001").0,
+            RequestState::Completed
+        );
+        assert_eq!(kis_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        std::fs::remove_file(&pause_path).unwrap();
+
+        // Slot 2 (12:00 KST): the provider answers HTTP 503. The request keeps
+        // its resumable failure and the two stored bars stay byte-identical.
+        assert_eq!(state.candle_ingestion.promote_index_minute_schedules(at(3, 0)).unwrap(), 1);
+        let request = bt116_claim_request(&state, &request_id);
+        let error = ingest_one(&state, &request)
+            .await
+            .expect_err("HTTP 503 must not complete the request");
+        record_ingestion_failure(&state.candle_ingestion, &request.request_id, &error).unwrap();
+        let failed = state
+            .candle_ingestion
+            .snapshot()
+            .into_iter()
+            .find(|request| request.request_id == request_id)
+            .unwrap();
+        assert_eq!(failed.state, RequestState::Failed);
+        let failure = failed.error.expect("transient failure must be recorded");
+        assert!(failure.resumable, "{failure:?}");
+        assert_eq!(kis_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        // Next slot (13:30 KST) re-promotes the resumable failure from scratch;
+        // the three domestic 3m seeds also reach their first slot in the same
+        // promotion wave, so four requests are queued.
+        assert_eq!(state.candle_ingestion.promote_index_minute_schedules(at(4, 30)).unwrap(), 4);
+        assert_eq!(
+            bt116_state_of(&state.candle_ingestion, "index_kr", "1m", "001"),
+            (RequestState::Queued, String::new())
+        );
+        let (third_state, third_terminal) = bt116_run_index_minute_slot(&state, &request_id).await;
+        assert_eq!(third_terminal, None);
+        assert_eq!(third_state, RequestState::Completed);
+        assert_eq!(
+            stored_ts(),
+            vec![kst(9, 0), kst(9, 1), kst(10, 30), kst(11, 59)]
+        );
+
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let read = crate::benchmark_store::read(
+            &cache,
+            root.to_str().unwrap(),
+            "krx",
+            "1m",
+            "kospi",
+        )
+        .unwrap();
+        assert_eq!(read.len(), 4);
+        assert_eq!(
+            read.iter().map(|candle| candle.ts).collect::<Vec<_>>(),
+            vec![kst(9, 0), kst(9, 1), kst(10, 30), kst(11, 59)]
+        );
+        assert_eq!(kis_calls.load(Ordering::SeqCst), 3);
+        server.abort();
     }
 
 }

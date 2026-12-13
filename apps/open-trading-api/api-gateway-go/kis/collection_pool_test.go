@@ -276,6 +276,45 @@ func TestP5BRetiredUSIngestionSendsNothing(t *testing.T) {
 	}
 }
 
+func TestBT116CollectionPoolDomesticIndexMinuteBounds(t *testing.T) {
+	timeframes := []string{"60", "180", "300", "600", "900", "1800", "3600", "7200", "14400"}
+	valid := func(code, seconds string) map[string]string {
+		return map[string]string{
+			"FID_COND_MRKT_DIV_CODE": "U",
+			"FID_INPUT_ISCD":         code,
+			"FID_INPUT_HOUR_1":       seconds,
+			"FID_ETC_CLS_CODE":       "1",
+			"FID_PW_DATA_INCU_YN":    "Y",
+		}
+	}
+	for _, code := range []string{"0001", "1001", "2001"} {
+		for _, seconds := range timeframes {
+			if !collectionPeriod("FHKUP03500200", valid(code, seconds)) {
+				t.Fatalf("%s/%s seconds rejected", code, seconds)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]string)
+	}{
+		{"below 60 seconds", func(q map[string]string) { q["FID_INPUT_HOUR_1"] = "30" }},
+		{"non-minute multiple", func(q map[string]string) { q["FID_INPUT_HOUR_1"] = "90" }},
+		{"above 240 minutes", func(q map[string]string) { q["FID_INPUT_HOUR_1"] = "14460" }},
+		{"etc class zero", func(q map[string]string) { q["FID_ETC_CLS_CODE"] = "0" }},
+		{"unmapped index code", func(q map[string]string) { q["FID_INPUT_ISCD"] = "9999" }},
+		{"wrong market division", func(q map[string]string) { q["FID_COND_MRKT_DIV_CODE"] = "J" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := valid("0001", "60")
+			tc.mutate(q)
+			if collectionPeriod("FHKUP03500200", q) {
+				t.Fatalf("boundary accepted: %v", q)
+			}
+		})
+	}
+}
+
 func TestP5IIndexSharesNumberedPoolAndExactAllowlist(t *testing.T) {
 	var keys []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
