@@ -1389,7 +1389,7 @@ async fn fetch_overseas_index(
             request,
             outcome,
             if old_cursor.is_empty() || request.key.timeframe.ends_with('m') {
-                crate::candle_ingestion::incremental_index_store_boundary(&state.data_root, request)
+                crate::candle_ingestion::incremental_index_store_boundary_async(&state.data_root, request).await?
             } else {
                 None
             },
