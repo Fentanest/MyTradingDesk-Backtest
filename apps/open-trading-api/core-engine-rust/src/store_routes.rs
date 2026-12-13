@@ -1190,6 +1190,7 @@ async fn candles_read_legacy(
     let history_snapshot = tokio::task::spawn_blocking(move || {
         crate::historical_reader::HistoricalAuthorityProof::capture(&data_root)
             .map(crate::historical_reader::HistoricalReadSnapshot::new)
+            .map(Arc::new)
     })
     .await
     .map_err(|error| error.to_string())
@@ -1216,41 +1217,53 @@ async fn candles_read_legacy(
     const TAIL_SLACK: usize = 16;
     let tail_rows =
         (from_ts.is_none() && to_ts.is_none()).then(|| limit.saturating_add(TAIL_SLACK));
-    let read_series = |venue: &str| -> Result<Vec<crate::candle::Candle>, (StatusCode, Value)> {
-        load_domestic_store_proven(
-            &state,
-            &history_snapshot,
-            venue,
-            &code,
-            &period,
-            (from_ts, to_ts),
-            tail_rows,
-        )
-        .map_err(|error| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({
-                    "code": "historical_data_unavailable",
-                    "error": error,
-                    "venue": venue,
-                    "period": period,
-                    "candles": [],
-                }),
-            )
-        })
+    // BT #124: the store read (check_readable can wait up to 2s, and a miss runs
+    // register_required) must stay off the Tokio worker thread.
+    let read_series = |venue: &str| {
+        let (venue, state, snapshot) = (venue.to_string(), state.clone(), history_snapshot.clone());
+        let (code, period) = (code.clone(), period.clone());
+        async move {
+            let (read_venue, read_code, read_period) = (venue.clone(), code, period.clone());
+            tokio::task::spawn_blocking(move || {
+                load_domestic_store_proven(
+                    &state,
+                    &snapshot,
+                    &read_venue,
+                    &read_code,
+                    &read_period,
+                    (from_ts, to_ts),
+                    tail_rows,
+                )
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+            .map_err(|error| -> (StatusCode, Value) {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({
+                        "code": "historical_data_unavailable",
+                        "error": error,
+                        "venue": venue,
+                        "period": period,
+                        "candles": [],
+                    }),
+                )
+            })
+        }
     };
     // U28: W/M/Y (including timeframe aliases) read the official stored UN
     // series with its original labels. D/minute keep the existing merge path.
     let store_period = candle_store::period_for_timeframe(&period);
     let mut candles = if venue == "unified" && !matches!(store_period, Some("W" | "M" | "Y")) {
-        let krx = read_series("krx")?;
-        let nxt = read_series("nxt")?;
+        let krx = read_series("krx").await?;
+        let nxt = read_series("nxt").await?;
         merge_unified_series(krx, nxt, &period)
     } else {
         // 단일 축도 같은 방어선을 지난다 — 스토어 자체에 W/M/Y 중복 스탬프가 남아
         // 있기 때문이다(실측 2026-08-03 000660 W: krx 400행 중 53버킷, nxt 122행 중
         // 51버킷이 한 버킷에 2행). 응답에 같은 주/월/년 봉이 두 번 실리지 않게 한다.
-        dedup_calendar_buckets(read_series(venue)?, &period)
+        dedup_calendar_buckets(read_series(venue).await?, &period)
     };
     // KRX daily miss/range shortage is demand for the single writer, never a
     // synchronous LS request. NXT empty can be a truthful no-trade axis and is
@@ -2032,6 +2045,25 @@ mod tests {
     use super::*;
 
     use std::time::{Duration, Instant};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt124_r1b_legacy_missing_file_read_registers_off_tokio_runtime_thread() {
+        let runtime_tid = std::thread::current().id();
+        let root_dir = crate::test_temp::TestTempDir::new("bt124-r1b-store-routes");
+        let root = root_dir.to_path_buf();
+        crate::collection_targets::test_admit(&root, &["000660"], &[]);
+        let state = n7s9_2f_engine(&root, None);
+        let query = CandlesReadQuery { _window: None, period: Some("D".into()),
+            venue: Some("krx".into()), from: None, to: None,
+            limit: Some(10), include_today: Some("0".into()) };
+        // No store file: read_series -> read_required -> emit_store_miss -> register_required.
+        let error = candles_read_legacy(State(state), Path("000660".into()), Query(query)).await.unwrap_err();
+        assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+        let threads: Vec<_> = crate::candle_ingestion::REGISTER_REQUIRED_THREADS.lock().unwrap().iter()
+            .filter(|(symbol, _)| symbol == "000660").map(|(_, tid)| *tid).collect();
+        assert!(!threads.is_empty());
+        assert!(threads.iter().all(|tid| *tid != runtime_tid));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn bt124_r1_legacy_store_miss_registers_off_tokio_runtime_thread() {
