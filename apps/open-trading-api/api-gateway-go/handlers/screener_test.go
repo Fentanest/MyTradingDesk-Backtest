@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gofiber/fiber/v2"
@@ -109,5 +110,27 @@ func TestScreenerRunProxiesToCore(t *testing.T) {
 	code, body := universeDo(t, app, http.MethodPost, "/api/screener/run", `{"mode":"pit","market":"us","as_of":"2024-01-02","industry_code":"530"}`)
 	if code != 400 || gotPath != "/api/screener/run" || !strings.Contains(gotBody, "industry_code") || !strings.Contains(body, "PIT_UNSUPPORTED_FILTER") {
 		t.Fatalf("proxy %d %s path=%s", code, body, gotPath)
+	}
+}
+
+func TestUniverseConcurrentSaveOfSameIDStaysValid(t *testing.T) {
+	app, deps := universeApp(t, "")
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if code, body := universeDo(t, app, http.MethodPost, "/api/universes", universeFixture); code != 200 {
+				t.Errorf("save %d %s", code, body)
+			}
+		}()
+	}
+	wg.Wait()
+	if code, body := universeDo(t, app, http.MethodGet, "/api/universes/pit-kr-1", ""); code != 200 || !strings.Contains(body, `"pit-kr-1"`) {
+		t.Fatalf("read back %d %s", code, body)
+	}
+	entries, _ := os.ReadDir(filepath.Join(deps.DataRoot, "shared", "universes"))
+	if len(entries) != 1 {
+		t.Fatalf("leftover temp files: %v", entries)
 	}
 }

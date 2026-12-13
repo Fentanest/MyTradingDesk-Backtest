@@ -55,7 +55,7 @@ export function UniverseScreenerPanel({ market, stocks, onApply }: Props) {
       min_price: num(minPrice), max_price: num(maxPrice),
       adv_days: num(minAdv) !== undefined || rankBy === "adv" ? num(advDays) : undefined, min_adv: num(minAdv),
       return_days: num(minReturn) !== undefined || rankBy === "return_pct" ? num(returnDays) : undefined, min_return_pct: num(minReturn),
-      volatility_days: num(maxVol) !== undefined ? 20 : undefined, max_volatility_pct: num(maxVol),
+      volatility_days: num(maxVol) !== undefined || rankBy === "volatility_pct" ? 20 : undefined, max_volatility_pct: num(maxVol),
       rank_by: rankBy || undefined, rank_order: "desc", limit: num(limit),
       industry_code: mode === "current_snapshot" && industry.trim() ? industry.trim() : undefined,
     };

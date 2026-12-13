@@ -221,12 +221,17 @@ func writeUniverseAtomic(d *Deps, id string, raw []byte) error {
 	if info, err := os.Lstat(target); err == nil && !info.Mode().IsRegular() {
 		return errors.New("universe target is not a regular file")
 	}
-	tmp, err := os.OpenFile(filepath.Join(dir, "."+id+".tmp"), os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
+	// CreateTemp uses O_CREATE|O_EXCL with a unique name, so concurrent saves of one id
+	// never share a temporary file and a planted symlink is never followed.
+	tmp, err := os.CreateTemp(dir, "."+id+".*.tmp")
 	if err != nil {
 		return err
 	}
 	tmpName := tmp.Name()
-	if _, err = tmp.Write(raw); err == nil {
+	if err = tmp.Chmod(0o644); err == nil {
+		_, err = tmp.Write(raw)
+	}
+	if err == nil {
 		err = tmp.Sync()
 	}
 	if cerr := tmp.Close(); err == nil {

@@ -85,6 +85,19 @@ pub fn screen(data_root: &str, req: &ScreenRequest) -> Res<Value> {
     for days in [req.adv_days, req.return_days, req.volatility_days, req.rsi_days, req.above_ma_days, req.below_ma_days].into_iter().flatten() {
         if !(1..=2000).contains(&days) { return bad("indicator days must be within 1..=2000"); }
     }
+    for (name, days, lo, hi, rank) in [
+        ("adv", req.adv_days, req.min_adv, req.max_adv, "adv"),
+        ("return", req.return_days, req.min_return_pct, req.max_return_pct, "return_pct"),
+        ("volatility", req.volatility_days, req.min_volatility_pct, req.max_volatility_pct, "volatility_pct"),
+        ("rsi", req.rsi_days, req.min_rsi, req.max_rsi, "rsi"),
+    ] {
+        if (lo.is_some() || hi.is_some() || req.rank_by.as_deref() == Some(rank)) && days.is_none() {
+            return bad(format!("{name}_days is required when a {name} filter or rank_by={rank} is used"));
+        }
+        if lo.zip(hi).is_some_and(|(l, h)| l > h) { return bad(format!("{name}: min must not exceed max")); }
+    }
+    if req.volatility_days == Some(1) { return bad("volatility_days must be at least 2"); }
+    if req.min_price.zip(req.max_price).is_some_and(|(l, h)| l > h) { return bad("min_price must not exceed max_price"); }
     let limit = req.limit.unwrap_or(DEFAULT_LIMIT);
     if limit == 0 || limit > MAX_LIMIT { return bad(format!("limit must be within 1..={MAX_LIMIT}")); }
 
@@ -284,6 +297,16 @@ mod tests {
         assert!(err.1.contains("PIT_UNSUPPORTED_FILTER"));
         assert!(serde_json::from_value::<ScreenRequest>(json!({"mode":"pit","market":"kr","as_of":"2024-01-02","min_market_cap":1})).is_err());
         assert_eq!(screen("/nonexistent", &req(json!({"mode":"pit","market":"kr"}))).unwrap_err().0, StatusCode::BAD_REQUEST);
+        for body in [
+            json!({"min_adv":1.0}), json!({"rank_by":"return_pct"}), json!({"max_volatility_pct":3.0}), json!({"min_rsi":30.0}),
+            json!({"volatility_days":1,"max_volatility_pct":3.0}), json!({"min_price":10.0,"max_price":5.0}),
+            json!({"return_days":5,"min_return_pct":9.0,"max_return_pct":1.0}),
+        ] {
+            let mut body = body;
+            body["mode"] = json!("pit"); body["market"] = json!("kr"); body["as_of"] = json!("2024-01-02");
+            let err = screen("/nonexistent", &req(body.clone())).unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "{body}");
+        }
     }
 
     #[test]
