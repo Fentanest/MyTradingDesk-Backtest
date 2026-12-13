@@ -1109,7 +1109,7 @@ mod tests {
         .expect("plan")
     }
 
-    /// #129: 위험 청산(STOP_LOSS·BREAK_EVEN·TIME_STOP) 매도는 동시 충족한 매수보다 우선한다.
+    /// #129: 보호성 위험 청산(STOP_LOSS·BREAK_EVEN·TRAILING_STOP·TIME_STOP·TIME_WINDOW_GUARD) 매도는 동시 충족한 매수보다 우선한다(take_profit 제외).
     /// 공용 대조 픽스처 F20 (BT 저장소에 바이트 동일 복사).
     #[test]
     fn f20_risk_exit_priority_fixture_matches_expected_output() {
