@@ -216,8 +216,8 @@ export function operator_normalization(value: unknown, path: string): string {
     equal: "equal", equals: "equal", "==": "equal", not_equal: "not_equal", "!=": "not_equal",
     cross_above: "cross_above", crosses_above: "cross_above", crossover: "cross_above", indicator_cross_above: "cross_above",
     cross_below: "cross_below", crosses_below: "cross_below", crossunder: "cross_below", indicator_cross_below: "cross_below", breaks: "breaks",
+    between: "between", rising: "rising", falling: "falling",
   };
-  if (typeof value === "string" && value.trim().toLowerCase() === "between") throw new Error(`OPERATOR_BETWEEN_UNRESOLVED: ${path}`);
   const op = typeof value === "string" ? aliases[value.trim().toLowerCase()] : undefined;
   if (!op) throw new Error(`OPERATOR_UNSUPPORTED: ${path}=${JSON.stringify(value)}`);
   return op;
@@ -243,12 +243,93 @@ export const LEGACY_CANDLESTICK_DECORATION_KEYS = ["is_candlestick", "candlestic
 export const NODE_DATA_KEYS_BY_KIND: Record<string, string> = {
   "trigger": "mode trigger open close",
   "indicator": "mode alias indicator_id params output benchmark_target series_target series_timeframe candle_reference candle_offset_bars param_group",
-  "condition": "mode expression operator compare_scalar compare_operation logic condition_count series_target series_timeframe candle_reference candle_offset_bars left_type left_value left_price_field left_indicator_alias left_output left_fundamental_field left_session_field left_event_field left_series_target left_series_timeframe right_type right_value right_price_field right_indicator_alias right_output right_fundamental_field right_session_field right_event_field right_series_target right_series_timeframe",
+  "condition": "mode expression operator compare_scalar compare_operation logic condition_count series_target series_timeframe candle_reference candle_offset_bars left_type left_value left_price_field left_indicator_alias left_output left_fundamental_field left_session_field left_event_field left_series_target left_series_timeframe right_type right_value right_price_field right_indicator_alias right_output right_fundamental_field right_session_field right_event_field right_series_target right_series_timeframe left_calendar_field right_calendar_field low_type low_value low_price_field low_indicator_alias low_output low_fundamental_field low_session_field low_event_field low_series_target low_series_timeframe low_calendar_field high_type high_value high_price_field high_indicator_alias high_output high_fundamental_field high_session_field high_event_field high_series_target high_series_timeframe high_calendar_field negate temporal_kind temporal_bars lookback_bars slope_bars",
   "state": "state_action variable write_expression write_mode state",
   "action": "mode action size_mode size_value sizing_basis sizing_value",
   "risk": "rule anchor max_bars after before",
   "flow": "flow position_states position_state bars"
 };
+
+const MAX_CONDITION_GROUP_DEPTH = 4;
+const PARAM_REF = /^\$(?:params\.)?[A-Za-z_][A-Za-z0-9_]*$/;
+const paramRef = (v: unknown): boolean => typeof v === "string" && PARAM_REF.test(v);
+const intInRange = (v: unknown, min: number): boolean => (integer(v) && (v as number) >= min && (v as number) <= 2000) || paramRef(v);
+const present = (v: unknown): boolean => v !== undefined && v !== null;
+
+/** 스테이지 그룹 재귀 정규화. 루트=깊이 1, 최대 4(초과=CONDITION_GROUP_DEPTH_EXCEEDED). */
+function normalizeConditionGroup(
+  group: ObjectValue, path: string, depth: number, defaultLogic: "AND" | "OR",
+  aliases: Set<string>, references: Map<string, string[]>,
+): void {
+  if (depth > MAX_CONDITION_GROUP_DEPTH) throw new Error(`CONDITION_GROUP_DEPTH_EXCEEDED: ${path}`);
+  knownKeys(group, "logic negate conditions groups", path);
+  booleanFields(group, "negate", path);
+  group.logic ??= defaultLogic;
+  const conditions = group.conditions as unknown[] | undefined;
+  if (conditions !== undefined && conditions !== null && !Array.isArray(conditions)) throw new Error(`EXECUTION_TYPE_MISMATCH: ${path}.conditions: expected sequence`);
+  conditions?.forEach((condition, i) => normalizeCondition(condition as ObjectValue, `${path}.conditions[${i}]`, aliases, references));
+  const groups = group.groups as unknown[] | undefined;
+  if (groups !== undefined && groups !== null && !Array.isArray(groups)) throw new Error(`EXECUTION_TYPE_MISMATCH: ${path}.groups: expected sequence`);
+  groups?.forEach((child, i) => {
+    if (!record(child)) throw new Error(`EXECUTION_TYPE_MISMATCH: ${path}.groups[${i}]: expected mapping`);
+    normalizeConditionGroup(child, `${path}.groups[${i}]`, depth + 1, defaultLogic, aliases, references);
+  });
+}
+
+const RHS_KEYS = ["compare_to", "value"];
+
+function normalizeCondition(condition: ObjectValue, path: string, aliases: Set<string>, references: Map<string, string[]>): void {
+  indicator_output_normalization(condition, path);
+  knownKeys(condition, "indicator operator compare_to value compare_low compare_high output compare_output compare_low_output compare_high_output compare_scalar compare_operation candlestick signal negate temporal lookback_bars slope_bars series_target series_timeframe candle_reference candle_offset_bars action sizing_basis sizing_value", path);
+  booleanFields(condition, "negate", path);
+  // 연산자 별칭은 RHS 검사 모양을 정한다. 잘못된 연산자는 아래 operator_normalization 이 기존 순서대로 거절한다.
+  let kind: string | undefined;
+  try { kind = condition.operator === undefined ? undefined : operator_normalization(condition.operator, `${path}.operator`); } catch { kind = undefined; }
+  const between = kind === "between", trend = kind === "rising" || kind === "falling";
+  if (!condition.candlestick) {
+    if (typeof condition.indicator !== "string") throw new Error(`EXECUTION_TYPE_MISMATCH: ${path}.indicator`);
+    const rhs = RHS_KEYS.filter(k => present(condition[k]));
+    if (between) {
+      if (!present(condition.compare_low) || !present(condition.compare_high)) throw new Error(`BETWEEN_BOUNDS_MISSING: ${path}`);
+      if (rhs.length > 0) throw new Error(`RHS_AMBIGUOUS: ${path}`);
+      if (condition.compare_scalar !== undefined || condition.compare_operation !== undefined) throw new Error(`BETWEEN_SCALAR_UNSUPPORTED: ${path}`);
+      if (finiteNumber(condition.compare_low) && finiteNumber(condition.compare_high) && condition.compare_low > condition.compare_high) throw new Error(`BETWEEN_BOUNDS_INVALID: ${path}`);
+    } else if (!trend) {
+      if (rhs.length === 2) throw new Error(`RHS_AMBIGUOUS: ${path}`);
+      if (rhs.length === 0) throw new Error(`RHS_MISSING: ${path}`);
+      const scalar = condition.compare_scalar, op = condition.compare_operation;
+      if ((op !== undefined && (scalar === undefined || !["mul", "div", "add", "sub"].includes(op as string))) || (scalar !== undefined && (typeof scalar !== "number" || !Number.isFinite(scalar)))) throw new Error(`COMPARE_OPERATION_INVALID: ${path}`);
+      if (op === "div" && scalar === 0) throw new Error(`COMPARE_DIV_ZERO: ${path}`);
+    }
+  }
+  if (!between && !trend && ["compare_low", "compare_high", "compare_low_output", "compare_high_output"].some(k => condition[k] !== undefined)) {
+    throw new Error(`BETWEEN_BOUNDS_UNEXPECTED: ${path}`);
+  }
+  if (condition.operator !== undefined) condition.operator = operator_normalization(condition.operator, `${path}.operator`);
+  if (condition.temporal !== undefined) {
+    const t = condition.temporal;
+    if (!record(t) || !["within_bars", "consecutive_bars"].includes(t.kind as string) || !intInRange(t.bars, 1)) throw new Error(`TEMPORAL_INVALID: ${path}`);
+    knownKeys(t, "kind bars", `${path}.temporal`);
+  }
+  if (trend) {
+    if (!intInRange(condition.lookback_bars, 2) || condition.lookback_bars === undefined) throw new Error(`TREND_LOOKBACK_INVALID: ${path}`);
+  } else if (condition.lookback_bars !== undefined) {
+    throw new Error(`TREND_LOOKBACK_UNEXPECTED: ${path}`);
+  }
+  if (condition.slope_bars !== undefined && (condition.candlestick || !intInRange(condition.slope_bars, 2))) throw new Error(`SLOPE_BARS_INVALID: ${path}`);
+  if (trend && ["compare_to", "value", "compare_low", "compare_high", "compare_low_output", "compare_high_output", "compare_scalar", "compare_operation"].some(k => condition[k] !== undefined)) {
+    throw new Error(`RHS_UNEXPECTED: ${path}`);
+  }
+  if (condition.series_timeframe !== undefined) timeframe_normalization(condition.series_timeframe, `${path}.series_timeframe`);
+  for (const key of ["indicator", "compare_to", "compare_low", "compare_high", "candlestick"]) {
+    const ref = condition[key];
+    if (typeof ref === "string" && !aliases.has(ref) && references.has(ref)) {
+      const targets = references.get(ref)!;
+      if (targets.length !== 1) throw new Error(`REFERENCE_AMBIGUOUS: ${path}.${key}=${ref}`);
+      condition[key] = targets[0];
+    }
+  }
+}
 
 export function normalizeDocument(doc: KisStrategyFile): KisStrategyFile {
   legacy_normalization(doc);
@@ -287,32 +368,7 @@ export function normalizeDocument(doc: KisStrategyFile): KisStrategyFile {
   for (const stage of ["entry", "trading", "exit"] as const) {
     const group = strategy[stage];
     if (!group) continue;
-    knownKeys(group, "logic conditions", `strategy.${stage}`);
-    group.logic ??= stage === "exit" ? "OR" : "AND";
-    group.conditions?.forEach((condition, i) => {
-      const path = `strategy.${stage}.conditions[${i}]`;
-      indicator_output_normalization(condition, path);
-      knownKeys(condition, "indicator operator compare_to value output compare_output compare_scalar compare_operation candlestick signal series_target series_timeframe candle_reference candle_offset_bars action sizing_basis sizing_value", path);
-      if (!condition.candlestick) {
-        if (typeof condition.indicator !== "string") throw new Error(`EXECUTION_TYPE_MISMATCH: ${path}.indicator`);
-        const rhs = [condition.compare_to, condition.value].filter(v => v !== undefined && v !== null);
-        if (rhs.length === 2) throw new Error(`RHS_AMBIGUOUS: ${path}`);
-        if (rhs.length === 0) throw new Error(`RHS_MISSING: ${path}`);
-        const scalar = condition.compare_scalar, op = condition.compare_operation;
-        if ((op !== undefined && (scalar === undefined || !["mul", "div", "add", "sub"].includes(op))) || (scalar !== undefined && (typeof scalar !== "number" || !Number.isFinite(scalar)))) throw new Error(`COMPARE_OPERATION_INVALID: ${path}`);
-        if (op === "div" && scalar === 0) throw new Error(`COMPARE_DIV_ZERO: ${path}`);
-      }
-      if (condition.operator !== undefined) condition.operator = operator_normalization(condition.operator, `${path}.operator`);
-      if (condition.series_timeframe !== undefined) timeframe_normalization(condition.series_timeframe, `${path}.series_timeframe`);
-      for (const key of ["indicator", "compare_to", "candlestick"] as const) {
-        const ref = condition[key];
-        if (typeof ref === "string" && !aliases.has(ref) && references.has(ref)) {
-          const targets = references.get(ref)!;
-          if (targets.length !== 1) throw new Error(`REFERENCE_AMBIGUOUS: ${path}.${key}=${ref}`);
-          condition[key] = targets[0];
-        }
-      }
-    });
+    normalizeConditionGroup(group, `strategy.${stage}`, 1, stage === "exit" ? "OR" : "AND", aliases, references);
   }
   knownKeys(strategy.state, "scope variables", "strategy.state");
   strategy.state?.variables?.forEach((v, i) => knownKeys(v, "id name value_type initial_value scope", `strategy.state.variables[${i}]`));
@@ -334,7 +390,8 @@ export function normalizeDocument(doc: KisStrategyFile): KisStrategyFile {
     for (const key of (LEGACY_BUILDER_DECORATION_KEYS[node.kind]?.split(/\s+/) || [])) delete data[key];
     knownKeys(data, keys, `${path}.data`);
     if (data.operator !== undefined) data.operator = operator_normalization(data.operator, `${path}.data.operator`);
-    for (const key of ["series_timeframe", "left_series_timeframe", "right_series_timeframe"]) if (data[key] !== undefined) timeframe_normalization(data[key], `${path}.data.${key}`);
+    booleanFields(data, "negate", `${path}.data`);
+    for (const key of ["series_timeframe", "left_series_timeframe", "right_series_timeframe", "low_series_timeframe", "high_series_timeframe"]) if (data[key] !== undefined) timeframe_normalization(data[key], `${path}.data.${key}`);
   });
   knownKeys(doc.risk, "stop_loss take_profit trailing_stop break_even max_position_size time_stop entry_window profit_protect regime_guard max_daily_buys_per_symbol", "risk");
   for (const [name, keys] of Object.entries({

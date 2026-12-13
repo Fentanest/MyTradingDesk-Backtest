@@ -124,3 +124,32 @@ async def test_u8_unresolved_refused_before_job(tmp_path):
         await service.submit(request)
     service.jobs.create.assert_not_called()
     service._run_job.assert_not_called()
+
+
+_OVERNIGHT_REASON = "force_exit_at_hhmm"
+_TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
+
+
+@pytest.mark.parametrize("interval", ["1m", "1d"])
+def test_overnight_ban_without_force_exit_is_refused(interval):
+    from kis_backtest.core.risk_policy import validate_policy
+    policy = resolve_policy({"watch_bot": {"time_window": {"allow_overnight": False}}})
+    assert policy["allow_overnight"] is False and policy["force_exit"] is None
+    with pytest.raises(ValueError, match=_OVERNIGHT_REASON):
+        validate_policy(policy, interval)
+
+
+def test_overnight_ban_with_force_exit_passes_on_minute_bars():
+    from kis_backtest.core.risk_policy import validate_policy
+    policy = resolve_policy({"watch_bot": {"time_window": {"allow_overnight": False, "force_exit_at_hhmm": "15:20"}}})
+    assert policy["force_exit"] == 15 * 60 + 20
+    validate_policy(policy, "1m")
+
+
+@pytest.mark.parametrize("name", ["surge_breakout_breakeven_1m", "surge_breakout_trailing_1m"])
+def test_builtin_surge_templates_pass_policy_validation(name):
+    from kis_backtest.core.risk_policy import validate_policy
+    doc = yaml.safe_load((_TEMPLATES / f"{name}.kis.yaml").read_text())
+    policy = resolve_policy(doc)
+    assert policy["force_exit"] == 15 * 60 + 20 and policy["allow_overnight"] is False
+    validate_policy(policy, "1m")

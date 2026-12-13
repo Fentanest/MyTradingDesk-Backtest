@@ -240,6 +240,12 @@ impl EffectiveRiskPolicy {
                 self.unresolved.join("; ")
             ));
         }
+        if !self.allow_overnight && self.force_exit.is_none() {
+            return Err(
+                "RISK_POLICY_UNRESOLVED: 오버나이트 금지(allow_overnight=false)를 쓰려면 장 마감 전 강제 청산 시각(force_exit_at_hhmm)을 함께 지정해야 합니다 — force_exit_at_hhmm(예: 국장 15:20, 미장 15:50)을 설정하거나 allow_overnight를 true로 변경하세요"
+                    .into(),
+            );
+        }
         if !intraday && self.needs_clock() {
             return Err(
                 "RISK_POLICY_UNRESOLVED: time policy requires intraday market wall-clock bars"
@@ -275,5 +281,44 @@ impl EffectiveRiskPolicy {
     pub fn entry_open(&self, minutes: u32) -> bool {
         self.entry_after.is_none_or(|x| minutes >= x)
             && self.entry_before.is_none_or(|x| minutes <= x)
+    }
+}
+
+#[cfg(test)]
+mod overnight_tests {
+    use super::*;
+
+    fn policy(allow_overnight: bool, force_exit: Option<u32>) -> EffectiveRiskPolicy {
+        EffectiveRiskPolicy { allow_overnight, force_exit, ..EffectiveRiskPolicy::default() }
+    }
+
+    #[test]
+    fn overnight_ban_without_force_exit_is_refused() {
+        for intraday in [true, false] {
+            let err = policy(false, None).validate(intraday).unwrap_err();
+            assert!(err.contains("RISK_POLICY_UNRESOLVED"), "{err}");
+            assert!(err.contains("force_exit_at_hhmm"), "{err}");
+        }
+    }
+
+    #[test]
+    fn overnight_ban_with_force_exit_or_overnight_allowed_passes() {
+        assert!(policy(false, Some(15 * 60 + 20)).validate(true).is_ok());
+        assert!(policy(true, None).validate(true).is_ok());
+    }
+
+    #[test]
+    fn builtin_surge_templates_pass_validation() {
+        for name in ["surge_breakout_breakeven_1m", "surge_breakout_trailing_1m"] {
+            let path = format!(
+                "{}/../backtester/templates/{name}.kis.yaml",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let doc = crate::parser::parse_yaml_str(&raw).unwrap();
+            let policy = EffectiveRiskPolicy::resolve(&doc, &JobRiskPolicy::default());
+            assert_eq!(policy.force_exit, Some(15 * 60 + 20), "{name}");
+            policy.validate(true).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
     }
 }

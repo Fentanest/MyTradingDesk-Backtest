@@ -57,6 +57,14 @@ export interface YamlConditionDef {
   output?: string;
   indicator_output?: string;
   compare_output?: string;
+  compare_low?: string | number | boolean;
+  compare_high?: string | number | boolean;
+  compare_low_output?: string;
+  compare_high_output?: string;
+  negate?: boolean;
+  temporal?: { kind: "within_bars" | "consecutive_bars"; bars: number | string };
+  lookback_bars?: number | string;
+  slope_bars?: number | string;
   compare_scalar?: number;
   compare_operation?: "mul" | "div" | "add" | "sub";
   series_target?: string;
@@ -73,6 +81,13 @@ export interface YamlConditionDef {
   sizing_value?: number | string;
   candlestick?: string;
   signal?: "bullish" | "bearish" | "detected";
+}
+
+export interface YamlConditionGroupDef {
+  logic?: "AND" | "OR";
+  negate?: boolean;
+  conditions?: Array<YamlConditionDef>;
+  groups?: Array<YamlConditionGroupDef>;
 }
 
 export interface KisStrategyParamDef {
@@ -171,6 +186,8 @@ export interface KisStrategyFile {
     entry: {
       logic?: "AND" | "OR";
       conditions: Array<YamlConditionDef>;
+      negate?: boolean;
+      groups?: Array<YamlConditionGroupDef>;
     };
     trading?: {
       logic?: "AND" | "OR";
@@ -179,6 +196,8 @@ export interface KisStrategyFile {
     exit: {
       logic?: "AND" | "OR";
       conditions: Array<YamlConditionDef>;
+      negate?: boolean;
+      groups?: Array<YamlConditionGroupDef>;
     };
   };
   risk?: {

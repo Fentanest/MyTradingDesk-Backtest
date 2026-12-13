@@ -99,6 +99,10 @@ def validate_policy(policy, interval):
     cap = policy.get("max_position_size")
     if cap is not None and (not isinstance(cap, (int, float)) or not math.isfinite(cap) or not 0 <= cap <= 1):
         reasons.append("risk.max_position_size must be within 0..=1")
+    if not policy.get("allow_overnight", True) and policy.get("force_exit") is None:
+        reasons.append(
+            "오버나이트 금지(allow_overnight=false)를 쓰려면 장 마감 전 강제 청산 시각(force_exit_at_hhmm)을 함께 지정해야 합니다 — force_exit_at_hhmm(예: 국장 15:20, 미장 15:50)을 설정하거나 allow_overnight를 true로 변경하세요"
+        )
     if interval in ("1d", "1w", "1mo", "1y") and (any(policy.get(k) is not None for k in ("entry_after", "entry_before")) or (not policy.get("allow_overnight", True) and policy.get("force_exit") is not None)):
         reasons.append("time policy requires intraday market wall-clock bars")
     if reasons:

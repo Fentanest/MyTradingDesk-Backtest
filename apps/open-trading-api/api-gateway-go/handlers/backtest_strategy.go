@@ -79,6 +79,33 @@ func leanStageMarker(s map[string]any) bool {
 		d && onlyBacktestKeys(data, "mode", "trigger") && (func() bool { mode, exists := data["mode"]; return !exists || mode == "trigger" })() && data["trigger"] == "bar_close"
 }
 
+// Five-axis condition syntax (nested groups, negate, between/rising/falling, temporal keys, weekday
+// operands) is evaluated only by the Rust engine. Called on every mapping of an execution section.
+func leanUnsupportedAxisSyntax(m map[string]any, bound func(any) any) bool {
+	if groups, ok := m["groups"].([]any); ok && len(groups) > 0 {
+		return true
+	}
+	if m["negate"] == true {
+		return true
+	}
+	op, _ := bound(m["operator"]).(string)
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case "between", "rising", "falling":
+		return true
+	}
+	for _, key := range []string{"compare_low", "compare_high", "compare_low_output", "compare_high_output", "temporal", "lookback_bars", "slope_bars"} {
+		if _, exists := m[key]; exists {
+			return true
+		}
+	}
+	for _, key := range []string{"indicator", "compare_to", "value", "compare_low", "compare_high"} {
+		if v, _ := bound(m[key]).(string); strings.ToLower(strings.TrimSpace(v)) == "weekday" {
+			return true
+		}
+	}
+	return false
+}
+
 // U3 capability boundary, kept in sync with Python by the shared acceptance fixture.
 // Only historical operand/scope values need binding here; backend schema/type validation remains authoritative.
 func leanUnsupportedStrategy(s map[string]any, overrides ...map[string]any) bool {
@@ -113,6 +140,9 @@ func leanUnsupportedStrategy(s map[string]any, overrides ...map[string]any) bool
 				if section != "graph" && m[key] != nil && m[key] != "" {
 					return true
 				}
+			}
+			if section != "graph" && leanUnsupportedAxisSyntax(m, bound) {
+				return true
 			}
 			for _, key := range []string{"entry_trigger", "trigger", "indicator", "compare_to", "type"} {
 				v, _ := bound(m[key]).(string)

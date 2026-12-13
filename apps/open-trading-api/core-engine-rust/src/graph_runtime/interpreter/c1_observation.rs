@@ -89,14 +89,14 @@ pub(crate) fn guard_observation_dependencies(
             continue;
         }
         if node.kind == "condition" {
-            let has_index_operand = ["left", "right"].into_iter().any(|side| {
+            let has_index_operand = crate::graph_runtime::model::CONDITION_OPERANDS.into_iter().any(|side| {
                 node.data
                     .get(&format!("{side}_series_target"))
                     .and_then(Value::as_str)
                     .map(crate::graph_runtime::model::normalize_series_target)
                     .is_some_and(|target| target != "self")
             });
-            let has_unbound_aux = ["left", "right"].into_iter().any(|side| {
+            let has_unbound_aux = crate::graph_runtime::model::CONDITION_OPERANDS.into_iter().any(|side| {
                 let target = node
                     .data
                     .get(&format!("{side}_series_target"))
@@ -131,7 +131,7 @@ pub(crate) fn guard_observation_dependencies(
                 .get("mode")
                 .and_then(Value::as_str)
                 .unwrap_or("condition");
-            let candle_operand = ["left", "right"].into_iter().any(|side| {
+            let candle_operand = crate::graph_runtime::model::CONDITION_OPERANDS.into_iter().any(|side| {
                 !matches!(
                     node.data
                         .get(&format!("{side}_type"))

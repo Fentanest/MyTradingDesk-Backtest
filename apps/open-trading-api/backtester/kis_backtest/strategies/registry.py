@@ -7,16 +7,46 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any, Callable, Dict, List, Optional, Type
 
 from kis_backtest.strategies.base import BaseStrategy
 from kis_backtest.core.strategy import StrategyDefinition
 
 
+def _template_ids() -> List[str]:
+    """정본 템플릿(kis_backtest/file/templates/*.kis.yaml) 전략 ID 목록"""
+    from kis_backtest.file.templates import list_templates
+
+    return list_templates()
+
+
+def _load_template(strategy_id: str):
+    from kis_backtest.file.loader import StrategyFileLoader
+    from kis_backtest.file.templates import get_template_path
+
+    return StrategyFileLoader.load(get_template_path(strategy_id))
+
+
+def _template_metadata(strategy_id: str) -> Dict[str, Any]:
+    template = _load_template(strategy_id)
+    return {
+        "id": strategy_id,
+        "name": template.metadata.name,
+        "category": template.strategy.category or "uncategorized",
+        "description": template.metadata.description or "",
+        "tags": list(template.metadata.tags or []),
+    }
+
+
+def _template_param_definitions(strategy_id: str) -> Dict[str, Dict[str, Any]]:
+    return copy.deepcopy(dict(_load_template(strategy_id).strategy.params or {}))
+
+
 class StrategyRegistry:
     """전략 레지스트리
 
-    프리셋 전략을 등록하고 조회합니다.
+    사용자 전략을 등록하고, 기본 전략은 정본 templates/*.kis.yaml 에서 조회합니다.
 
     Example:
         # 전략 등록 (데코레이터 사용)
@@ -91,9 +121,18 @@ class StrategyRegistry:
         return cls._strategies.get(strategy_id)
     
     @classmethod
+    def has_strategy(cls, strategy_id: str) -> bool:
+        """등록된 사용자 전략 또는 정본 템플릿(templates/*.kis.yaml)에 있는 ID인지"""
+        return strategy_id in cls._strategies or strategy_id in _template_ids()
+
+    @classmethod
     def get_metadata(cls, strategy_id: str) -> Optional[Dict[str, Any]]:
-        """전략 메타데이터 조회"""
-        return cls._metadata.get(strategy_id)
+        """전략 메타데이터 조회 (등록 전략 우선, 없으면 정본 템플릿)"""
+        if strategy_id in cls._metadata:
+            return cls._metadata[strategy_id]
+        if strategy_id in _template_ids():
+            return _template_metadata(strategy_id)
+        return None
     
     @classmethod
     def build(cls, strategy_id: str, **params: Any) -> Optional[StrategyDefinition]:
@@ -115,8 +154,12 @@ class StrategyRegistry:
     
     @classmethod
     def list_all(cls) -> List[Dict[str, Any]]:
-        """모든 등록된 전략 목록"""
-        return list(cls._metadata.values())
+        """등록된 사용자 전략 + 정본 템플릿(templates/*.kis.yaml) 전체 목록"""
+        return list(cls._metadata.values()) + [
+            _template_metadata(strategy_id)
+            for strategy_id in _template_ids()
+            if strategy_id not in cls._metadata
+        ]
     
     @classmethod
     def clear(cls) -> None:
@@ -181,6 +224,8 @@ class StrategyRegistry:
         """
         strategy_cls = cls.get(strategy_id)
         if strategy_cls is None:
+            if strategy_id in _template_ids():
+                return _template_param_definitions(strategy_id)
             return {}
 
         if hasattr(strategy_cls, 'PARAM_DEFINITIONS'):
@@ -199,14 +244,10 @@ class StrategyRegistry:
             전략 목록 (params 포함)
             [{"id": "rsi_oversold", "name": "RSI 과매도", "params": {...}}, ...]
         """
-        result = []
-        for strategy_id, meta in cls._metadata.items():
-            params = cls.get_param_definitions(strategy_id)
-            result.append({
-                **meta,
-                "params": params,
-            })
-        return result
+        return [
+            {**meta, "params": cls.get_param_definitions(meta["id"])}
+            for meta in cls.list_all()
+        ]
 
 
 # Alias for convenience

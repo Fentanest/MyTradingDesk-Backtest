@@ -1481,9 +1481,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
 ];
 
 /**
- * Catalog entries that remain available for discovery but cannot yet produce
- * a Rust graph-runtime series. Keep this list aligned with `indicator_map.rs`;
- * unsupported entries are disabled by IndicatorSelector with a "지원 예정" badge.
+ * Keep runtime support aligned with `indicator_map.rs`.
  * U36/WP1 implements the remaining 39 indicators and their approved outputs.
  * All current catalog entries are executable.
  */

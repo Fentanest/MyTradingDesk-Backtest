@@ -32,7 +32,9 @@ import type {
   RiskManagement,
   StopLossBasis,
 } from "./builder-types";
-import type { KisStrategyFile, KisStrategyParamDef, YamlConditionDef, ParamValue } from "./file-types";
+import type { KisStrategyFile, KisStrategyParamDef, YamlConditionDef, YamlConditionGroupDef, ParamValue } from "./file-types";
+
+type YamlGroupDef = YamlConditionGroupDef;
 import { ensureAlgorithmState } from "./algorithmGraph";
 import { getIndicatorById, CANDLESTICK_PATTERNS } from "./constants";
 import { isBuilderGraphTrigger } from "./runtimeSupport";
@@ -100,12 +102,18 @@ export function parseYamlToBuilderState(yamlString: string, runtimeParams: Recor
   }
   const indicatorAliases = new Set(indicators.map((ind) => ind.alias));
   const outputs = new Map(indicators.map(ind => [ind.alias, ind.output]));
-  for (const group of [parsed.strategy.entry, parsed.strategy.trading, parsed.strategy.exit]) {
+  const fillOutputs = (group: YamlGroupDef | undefined) => {
     for (const cond of group?.conditions ?? []) {
       if (cond.output === undefined && cond.indicator && outputs.get(cond.indicator)) cond.output = outputs.get(cond.indicator);
       if (cond.compare_output === undefined && typeof cond.compare_to === "string" && outputs.get(cond.compare_to)) cond.compare_output = outputs.get(cond.compare_to);
+      for (const [key, outKey] of [["compare_low", "compare_low_output"], ["compare_high", "compare_high_output"]] as const) {
+        const ref = cond[key];
+        if (cond[outKey] === undefined && typeof ref === "string" && outputs.get(ref)) cond[outKey] = outputs.get(ref);
+      }
     }
-  }
+    group?.groups?.forEach(fillOutputs);
+  };
+  for (const group of [parsed.strategy.entry, parsed.strategy.trading, parsed.strategy.exit]) fillOutputs(group);
   const candlestickAliases = new Set(
     indicators.filter((ind) => CANDLESTICK_IDS.has(ind.indicatorId)).map((ind) => ind.alias)
   );
@@ -435,6 +443,7 @@ function convertConditionGroup(
   candlestickAliases: Set<string>,
   strategyParamDefaults: Record<string, number | string>,
   warnings: string[],
+  idPath = "",
 ): BuilderConditionGroup {
   if (!group) {
     return { logic: "AND", conditions: [] };
@@ -444,17 +453,22 @@ function convertConditionGroup(
     (cond, i) =>
       convertCondition(
         cond,
-        i,
+        `${idPath}${i}`,
         indicatorAliases,
         candlestickAliases,
         strategyParamDefaults,
         warnings,
       )
   );
+  const groupsDeclared = Array.isArray((group as YamlGroupDef).groups);
+  const groups = ((group as YamlGroupDef).groups ?? []).map((child, gi) =>
+    convertConditionGroup(child as KisStrategyFile["strategy"]["entry"], indicatorAliases, candlestickAliases, strategyParamDefaults, warnings, `${idPath}g${gi}_`));
 
   return {
     logic: group.logic || "AND",
     conditions,
+    ...((group as YamlGroupDef).negate !== undefined ? { negate: (group as YamlGroupDef).negate } : {}),
+    ...(groupsDeclared ? { groups } : {}),
   };
 }
 
@@ -463,7 +477,7 @@ function convertConditionGroup(
  */
 function convertCondition(
   cond: YamlConditionDef,
-  index: number,
+  index: number | string,
   indicatorAliases: Set<string>,
   candlestickAliases: Set<string>,
   strategyParamDefaults: Record<string, number | string>,
@@ -502,26 +516,39 @@ function convertCondition(
   // Regular indicator condition
   const operator = resolveOperator(cond.operator);
   const left = resolveLeftOperand(cond, indicatorAliases);
-  const right = resolveRightOperand(
-    cond,
-    indicatorAliases,
-    strategyParamDefaults,
-    warnings,
-    left,
-  );
+  const right = operator === "rising" || operator === "falling" || operator === "between"
+    ? { type: "value", value: 0 } as ConditionOperand
+    : resolveRightOperand(
+        cond,
+        indicatorAliases,
+        strategyParamDefaults,
+        warnings,
+        left,
+      );
+  const bounds = operator === "between"
+    ? {
+        low: resolveBoundOperand(cond.compare_low, cond.compare_low_output, indicatorAliases, left),
+        high: resolveBoundOperand(cond.compare_high, cond.compare_high_output, indicatorAliases, left),
+      }
+    : {};
 
   return {
     id, operator,
-    left: { ...left, ...(cond.output !== undefined ? { indicatorOutput: cond.output } : {}) },
-    right: { ...right, ...(cond.compare_output !== undefined ? { indicatorOutput: cond.compare_output } : {}) },
+    left: { ...left, ...(cond.output !== undefined && left.type !== "calendar" ? { indicatorOutput: cond.output } : {}) },
+    right: { ...right, ...(cond.compare_output !== undefined && right.type !== "calendar" ? { indicatorOutput: cond.compare_output } : {}) },
+    ...bounds,
     ...extractConditionMetadata(cond),
     sourceSeriesTimeframe: cond.series_timeframe ?? "",
   };
 }
 
-function extractConditionMetadata(cond: YamlConditionDef): Pick<BuilderCondition, "candleScope" | "stageAction" | "compareScalar" | "compareOperation" | "rhsKey"> {
+function extractConditionMetadata(cond: YamlConditionDef): Pick<BuilderCondition, "candleScope" | "stageAction" | "compareScalar" | "compareOperation" | "rhsKey" | "negate" | "temporal" | "lookbackBars" | "slopeBars"> {
   const reference = normalizeCandleReference(cond.candle_reference);
   return {
+    ...(cond.negate !== undefined ? { negate: cond.negate } : {}),
+    ...(cond.temporal !== undefined ? { temporal: { kind: cond.temporal.kind, bars: cond.temporal.bars } } : {}),
+    ...(cond.lookback_bars !== undefined ? { lookbackBars: cond.lookback_bars } : {}),
+    ...(cond.slope_bars !== undefined ? { slopeBars: cond.slope_bars } : {}),
     compareScalar: cond.compare_scalar,
     compareOperation: cond.compare_operation,
     rhsKey: "value" in cond ? "value" : "compare_to",
@@ -586,7 +613,10 @@ function resolveOperator(op: string | undefined): ConditionOperator {
 /**
  * Build the left operand from a YAML condition.
  */
+const WEEKDAY_TOKEN = "weekday";
+
 function resolveLeftOperand(cond: YamlConditionDef, aliases: Set<string>): ConditionOperand {
+  if (cond.indicator === WEEKDAY_TOKEN && !aliases.has(WEEKDAY_TOKEN)) return { type: "calendar", calendarField: "weekday" };
   const raw: ConditionOperand = { type: "indicator", indicatorAlias: cond.indicator, indicatorOutput: cond.output };
   const shown = operandForDisplay(raw, [...aliases].map(alias => ({ alias })), [], "strategy.entry.conditions[].indicator").operand;
   return shown.type === "value" ? raw : shown;
@@ -599,6 +629,7 @@ function resolveRightOperand(
   warnings: string[],
   left: ConditionOperand,
 ): ConditionOperand {
+  if (cond.compare_to === WEEKDAY_TOKEN && !indicatorAliases.has(WEEKDAY_TOKEN)) return { type: "calendar", calendarField: "weekday" };
   const operand: ConditionOperand = { type: "value", value: cond.compare_to ?? cond.value ?? 0, ...(cond.compare_output !== undefined ? { indicatorOutput: cond.compare_output } : {}) };
   // Document constants and bindings retain their exact typed value. Display resolution
   // is independent, so loading/saving cannot replace $r or a quoted numeric string.
@@ -607,6 +638,22 @@ function resolveRightOperand(
     "strategy.entry.conditions[].compare_to",
     left.type === "event" && (left.eventField === "side" || left.eventField === "order_id") ? left.eventField : undefined).operand;
   return displayed.type === "value" ? operand : { ...displayed, ...(cond.compare_output !== undefined ? { indicatorOutput: cond.compare_output } : {}) };
+}
+
+/** between 의 양끝(compare_low/compare_high) 피연산자. 우변과 같은 규칙으로 읽는다. */
+function resolveBoundOperand(
+  raw: string | number | boolean | undefined,
+  output: string | undefined,
+  indicatorAliases: Set<string>,
+  left: ConditionOperand,
+): ConditionOperand {
+  if (raw === WEEKDAY_TOKEN && !indicatorAliases.has(WEEKDAY_TOKEN)) return { type: "calendar", calendarField: "weekday" };
+  const operand: ConditionOperand = { type: "value", value: raw ?? 0, ...(output !== undefined ? { indicatorOutput: output } : {}) };
+  if (typeof raw !== "string" || raw.includes("$")) return operand;
+  const displayed = operandForDisplay(operand, [...indicatorAliases].map(alias => ({ alias })), [],
+    "strategy.entry.conditions[].compare_to",
+    left.type === "event" && (left.eventField === "side" || left.eventField === "order_id") ? left.eventField : undefined).operand;
+  return displayed.type === "value" ? operand : { ...displayed, ...(output !== undefined ? { indicatorOutput: output } : {}) };
 }
 
 /**

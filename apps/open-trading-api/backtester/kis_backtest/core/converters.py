@@ -47,10 +47,10 @@ def from_preset(strategy: "BaseStrategy") -> StrategySchema:
         StrategySchema
     
     Example:
-        from kis_backtest.strategies.preset import MACDSignalStrategy
-        
-        strategy = MACDSignalStrategy(fast=12, slow=26, signal=9)
-        schema = from_preset(strategy)
+        @StrategyRegistry.register("my_strategy")
+        class MyStrategy(BaseStrategy): ...
+
+        schema = from_preset(MyStrategy())
     """
     # 지표 변환
     indicators = _convert_indicators_from_preset(strategy.indicators())
@@ -353,6 +353,10 @@ def _convert_condition_group(
         params: 파라미터 정의 딕셔너리 (선택)
         overrides: 파라미터 오버라이드 값 (선택)
     """
+    # LEAN 변환은 5축 확장(중첩 그룹·NOT·between·시간 양화사·추세·기울기·weekday)을 표현하지
+    # 못한다. 조용히 버리면 다른 전략이 실행되므로 명시 거절한다(Rust 엔진으로 라우팅된다).
+    if getattr(group, "negate", False) or getattr(group, "groups", None):
+        raise ValueError("LEAN_EXTENDED_CONDITION_UNSUPPORTED: nested groups and negate")
     if not group.conditions:
         # 조건이 없다 = **아무 때도 발동하지 않는다**.
         #
@@ -392,6 +396,14 @@ def _convert_yaml_condition(
         params: 파라미터 정의 딕셔너리 (선택)
         overrides: 파라미터 오버라이드 값 (선택)
     """
+    if getattr(cond, "negate", None) is True or any(
+        getattr(cond, name, None) is not None
+        for name in ("temporal", "compare_low", "compare_high", "lookback_bars", "slope_bars")
+    ) or any(
+        isinstance(getattr(cond, name, None), str) and getattr(cond, name).strip().lower() == "weekday"
+        for name in ("indicator", "compare_to", "value")
+    ):
+        raise ValueError("LEAN_EXTENDED_CONDITION_UNSUPPORTED: extended condition syntax")
     params = params or {}
 
     # 캔들스틱 조건 처리

@@ -185,8 +185,45 @@ pub struct GraphEdge {
 pub struct LogicNode {
     /// "AND" or "OR"
     pub logic: String,
+    /// NOT over the whole group. An empty group stays false even when negated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub negate: bool,
     #[serde(default)]
     pub conditions: Vec<Condition>,
+    /// Nested groups (stage group = depth 1, at most depth 4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<LogicNode>,
+}
+
+impl LogicNode {
+    /// True when this group or any nested group holds at least one condition.
+    pub fn has_any_condition(&self) -> bool {
+        !self.conditions.is_empty() || self.groups.iter().any(LogicNode::has_any_condition)
+    }
+
+    /// Conditions of this group and every nested group, depth first.
+    pub fn all_conditions(&self) -> Vec<&Condition> {
+        let mut out: Vec<&Condition> = self.conditions.iter().collect();
+        for group in &self.groups {
+            out.extend(group.all_conditions());
+        }
+        out
+    }
+
+    pub fn all_conditions_mut(&mut self) -> Vec<&mut Condition> {
+        let mut out: Vec<&mut Condition> = self.conditions.iter_mut().collect();
+        for group in &mut self.groups {
+            out.extend(group.all_conditions_mut());
+        }
+        out
+    }
+
+    /// Any construct the single-expression DSL cannot represent.
+    pub fn uses_extended_syntax(&self) -> bool {
+        self.negate
+            || !self.groups.is_empty()
+            || self.conditions.iter().any(Condition::uses_extended_syntax)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Default)]
@@ -230,6 +267,45 @@ pub struct Condition {
     pub sizing_basis: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sizing_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub negate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_low: Option<YamlValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_high: Option<YamlValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_low_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_high_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal: Option<Temporal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookback_bars: Option<YamlValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slope_bars: Option<YamlValue>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Temporal {
+    pub kind: String,
+    pub bars: YamlValue,
+}
+
+impl Condition {
+    /// Fields and operators the DSL path cannot evaluate.
+    pub fn uses_extended_syntax(&self) -> bool {
+        self.negate
+            || self.compare_low.is_some()
+            || self.compare_high.is_some()
+            || self.compare_low_output.is_some()
+            || self.compare_high_output.is_some()
+            || self.temporal.is_some()
+            || self.lookback_bars.is_some()
+            || self.slope_bars.is_some()
+            || matches!(self.operator.as_str(), "between" | "rising" | "falling")
+            || self.indicator.trim() == "weekday"
+            || self.compare_to.as_ref().or(self.value.as_ref()).and_then(YamlValue::as_str).is_some_and(|s| s.trim() == "weekday")
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -516,13 +592,14 @@ pub fn validate(s: &KisStrategy) -> ValidationReport {
                 node.logic
             ));
         }
-        if node.conditions.is_empty() {
+        if !node.has_any_condition() {
             errs.push(format!("{label} has no conditions"));
         }
-        for c in &node.conditions {
+        for c in node.all_conditions() {
+            let rhs_free = matches!(c.operator.as_str(), "between" | "rising" | "falling");
             if c.indicator.is_empty()
                 || c.operator.is_empty()
-                || (c.compare_to.is_none() && c.value.is_none())
+                || (!rhs_free && c.compare_to.is_none() && c.value.is_none())
             {
                 errs.push(format!("{label}: incomplete condition {:?}", c));
             }
@@ -569,19 +646,19 @@ pub fn validate(s: &KisStrategy) -> ValidationReport {
                 .strategy
                 .entry
                 .as_ref()
-                .map(|n| n.conditions.len())
+                .map(|n| n.all_conditions().len())
                 .unwrap_or(0),
             trading_conditions: s
                 .strategy
                 .trading
                 .as_ref()
-                .map(|n| n.conditions.len())
+                .map(|n| n.all_conditions().len())
                 .unwrap_or(0),
             exit_conditions: s
                 .strategy
                 .exit
                 .as_ref()
-                .map(|n| n.conditions.len())
+                .map(|n| n.all_conditions().len())
                 .unwrap_or(0),
             graph_nodes: graph.map(|item| item.nodes.len()).unwrap_or(0),
             graph_edges: graph.map(|item| item.edges.len()).unwrap_or(0),

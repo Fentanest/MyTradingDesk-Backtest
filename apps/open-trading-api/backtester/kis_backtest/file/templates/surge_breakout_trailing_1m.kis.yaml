@@ -57,5 +57,6 @@ watch_bot:
   time_window:
     allow_entry_after_hhmm: "09:00"
     allow_entry_before_hhmm: "15:20"
+    force_exit_at_hhmm: "15:20"
     allow_overnight: false
-  note: "1분봉 급등 포착. 초기 진입 수량은 watch-bot 실행 화면에서 고정 주수·비율·예수금 %로 지정."
+  note: "1분봉 급등 포착. 초기 진입 수량은 watch-bot 실행 화면에서 고정 주수·비율·예수금 %로 지정. 시간창·강제청산(09:00~15:20)은 국장 정규장 기준이며, 미장 적용 시 워치봇 작업 설정에서 ET 기준(예: 15:50)으로 덮어쓸 수 있음."

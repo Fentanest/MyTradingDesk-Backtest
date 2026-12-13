@@ -1,6 +1,6 @@
 import { resolveParamRef } from "./resolveParamRef";
 import type { ParamValue } from "./file-types";
-import type { BuilderIndicator, BuilderState } from "./builder-types";
+import type { BuilderConditionGroup, BuilderIndicator, BuilderState } from "./builder-types";
 import { getIndicatorById } from "./constants";
 
 type SeriesContext = Pick<BuilderState, "entry" | "trading" | "exit"> & {
@@ -64,10 +64,10 @@ export function legacyIndicatorTimeframe(indicator: BuilderIndicator, state: Ser
   // Rust collect_legacy_indicator_metadata merges only non-empty explicit
   // values, rejects conflicts before normalization, then resolves the node once.
   let timeframe: string | undefined;
-  for (const group of [state.entry, state.trading, state.exit]) {
+  const visit = (group: BuilderConditionGroup | undefined): void => {
     for (const condition of group?.conditions ?? []) {
-      for (const operand of [condition.left, condition.right]) {
-        if (operand.type === "indicator" && operand.indicatorAlias === indicator.alias) {
+      for (const operand of [condition.left, condition.right, condition.low, condition.high]) {
+        if (operand?.type === "indicator" && operand.indicatorAlias === indicator.alias) {
           const next = (condition.sourceSeriesTimeframe ??
             condition.candleScope?.timeframe ?? operand.seriesTimeframe)?.trim();
           if (!next) continue;
@@ -78,7 +78,9 @@ export function legacyIndicatorTimeframe(indicator: BuilderIndicator, state: Ser
         }
       }
     }
-  }
+    group?.groups?.forEach(visit);
+  };
+  for (const group of [state.entry, state.trading, state.exit]) visit(group);
   return timeframe;
 }
 

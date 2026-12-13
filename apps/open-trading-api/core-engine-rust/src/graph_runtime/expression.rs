@@ -221,8 +221,8 @@ impl<'a> ExpressionContext<'a> {
 
 /// Single source of truth for the trading date of a bar: selected-zone local
 /// date, US `daytime` rolling to the next date from 20:00 local, daily bars on
-/// their UTC date. Shared by `session_day_key` and `weekday()`.
-fn session_trading_date(ts: i64, state: &BTreeMap<String, Value>) -> Option<chrono::NaiveDate> {
+/// their UTC date. Shared by `session_day_key`, `weekday()`, and calendar operands.
+pub(super) fn session_trading_date(ts: i64, state: &BTreeMap<String, Value>) -> Option<chrono::NaiveDate> {
     use chrono::{TimeZone, Timelike};
     let zone = state
         .get("__n2_session_timezone")
@@ -238,11 +238,9 @@ fn session_trading_date(ts: i64, state: &BTreeMap<String, Value>) -> Option<chro
         return Some(utc.date_naive());
     }
     let local = utc.with_timezone(&zone);
-    let mut date = local.date_naive();
+    let date = local.date_naive();
     if session == "daytime" && local.hour() * 60 + local.minute() >= 20 * 60 {
-        if let Some(next) = date.succ_opt() {
-            date = next;
-        }
+        return date.succ_opt();
     }
     Some(date)
 }
@@ -1589,6 +1587,12 @@ pub fn validate_expression(raw: &str) -> Result<(), String> {
 pub fn eval_to_value(input: &str, ctx: &ExpressionContext<'_>) -> Result<Value, String> {
     let expr = Parser::from_input(input)?.parse_complete()?;
     eval_expr(&expr, ctx)
+}
+
+/// Kleene view of an expression: a `null` result is unknown (`None`), anything else is truthy/falsy.
+pub fn eval_to_tri(input: &str, ctx: &ExpressionContext<'_>) -> Result<Option<bool>, String> {
+    let value = eval_to_value(input, ctx)?;
+    Ok(if value.is_null() { None } else { Some(truthy(&value)) })
 }
 
 pub fn eval_to_bool(input: &str, ctx: &ExpressionContext<'_>) -> Result<bool, String> {

@@ -57,5 +57,6 @@ watch_bot:
   time_window:
     allow_entry_after_hhmm: "09:00"
     allow_entry_before_hhmm: "15:20"
+    force_exit_at_hhmm: "15:20"
     allow_overnight: false
-  note: "본전이동: 고점이 진입가 +1.5% 도달 후 진입가까지 되돌아오면 본전 청산. 1분봉 급등 포착."
+  note: "본전이동: 고점이 진입가 +1.5% 도달 후 진입가까지 되돌아오면 본전 청산. 1분봉 급등 포착. 시간창·강제청산(09:00~15:20)은 국장 정규장 기준이며, 미장 적용 시 워치봇 작업 설정에서 ET 기준(예: 15:50)으로 덮어쓸 수 있음."

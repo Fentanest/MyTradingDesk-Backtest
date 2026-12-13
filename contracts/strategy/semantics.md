@@ -43,7 +43,7 @@ U26/D38은 WTS 실행 정책으로, 400일 창의 실제 적격 봉 수로 일�
 | `PARAM_UNDEFINED` / `PARAM_TYPE_MISMATCH` / `PARAM_REFERENCE_INVALID` | 미정의·타입 불일치·허용되지 않은 참조 문법/위치 | U4 |
 | `REFERENCE_AMBIGUOUS` / `REFERENCE_UNKNOWN` | alias 충돌/중복 또는 해석할 수 없는 참조 | U1/U2 |
 | `RHS_AMBIGUOUS` / `RHS_MISSING` | compare_to와 value 동시 지정 / 비교 RHS 누락 | U2 |
-| `OPERATOR_UNSUPPORTED` / `OPERATOR_BETWEEN_UNRESOLVED` | 미지 operator / between 두 경계 표현 미확정 | U2 |
+| `OPERATOR_UNSUPPORTED` / `OPERATOR_BETWEEN_UNRESOLVED` | 미지 operator / (과거 코드, 1.2 확장 이후 between은 지원되어 더는 내지 않는다) | U2 |
 | `COMPARE_OPERATION_INVALID` / `COMPARE_DIV_ZERO` | 네 scalar 연산 외 값 / div의 scalar=0 | U2 |
 | `INDICATOR_UNSUPPORTED` / `OUTPUT_UNSUPPORTED` | 해석할 수 없는 지표 종류/출력. NaN 계열 성공 금지 | U2/U4 |
 | `INDICATOR_PARAMETER_INVALID` | U36A/B 지표의 최종 매개변수 오류: LEAN 생성자 조건·기존 checked 요구량 위반을 입력 경로·사유와 함께 백테스트/워치봇 활성화 전에 거부; 유효 입력의 봉 부족 missing은 유지 | U36 |
@@ -79,7 +79,7 @@ U26/D38은 WTS 실행 정책으로, 400일 창의 실제 적격 봉 수로 일�
 - `indicator_output_normalization`: entry/trading/exit 조건의 알려진 legacy `indicator_output`→`output`. 키 존재로 판단한다. 하나만 있으면 그 값을 `output`으로 보존, 둘 다 있고 값이 정확히 같으면 `output` 하나로 축약, 다르면 `OUTPUT_ALIAS_CONFLICT`로 명시 오류. 출력 기본값 적용 **전**에 정규화하며 현재 importer의 truthy 우선순위로 충돌을 감추지 않는다. 서로 다른 원문을 무음 삭제하지 않는다. 출력 문자열의 대소문자를 임의로 바꾸거나 새 출력 종류를 만들지 않는다; 지표별 출력 검사는 U2/U4의 기존 의미를 따르고 미지원 출력은 `OUTPUT_UNSUPPORTED`.
 - `timeframe_normalization`: 세 경로의 정본 이름은 `context`, `Nm`(양의 정수 분), `1d`, `1w`, **`1mo`**, `1y`. `context`는 **실행 base 주기**이며 1d 상수가 아니다. 조건·graph·watch_bot은 같은 이름을 전달하고 유효 scope의 context를 실제 실행 base에 해석한다. 분 접미사 `m`과 월 `mo`를 구별한다. 정본 이름은 대소문자 구분; `1M`을 신설하거나 소문자화해 `1m`으로 실행하지 않는다. 현 Rust/LEAN의 각기 다른 별칭 수용은 동일 정본 이름 사용을 증명한 것이 아니며 U1/U9에서 전달·해석을 맞춘다.
 - `default_normalization`: metadata.description=`""`, author=`"user"`, tags=`[]`, category=`"custom"`, params=`{}`, indicators/candlesticks=`[]`; entry/trading.logic=`AND`, exit.logic=`OR`, conditions=`[]`; **빈 그룹은 false**. 필수 metadata.name·strategy.id를 임의로 파일명에서 채우지 않는다. 지표 params의 알고리즘 기본값은 U2/U4가 고정하며 U0에서 새 값을 만들지 않는다. 날짜·strategy.version·state 초기값은 자동 생성하지 않는다.
-- `operator_normalization`: 앞뒤 공백 제거·소문자화 후 아래 표를 적용한다. schema enum은 정규화 후 값이다. between은 지원 enum에 없다. scalar의 compare_operation 생략은 scalar가 있을 때만 `mul`; RHS의 직전·현재값 모두 같은 scalar 연산을 적용한다.
+- `operator_normalization`: 앞뒤 공백 제거·소문자화 후 아래 표를 적용한다. schema enum은 정규화 후 값이다. between·rising·falling은 별칭 없이 그대로 지원한다(아래 「조건 표현력 5축」). scalar의 compare_operation 생략은 scalar가 있을 때만 `mul`; RHS의 직전·현재값 모두 같은 scalar 연산을 적용한다.
 - `indicator_id_normalization`: max/max./highest→maximum, min/min./lowest→minimum. 다른 이름은 manifest 노출 목록과 실제 소비자의 allowlist로 검사한다. 지표 id의 `$param`은 치환 뒤 이 검사를 받는다.
 - `alias_normalization`: 누락 alias만 정규화된 id와 선언 순서의 ordinal로 `{id}_{ordinal}` 생성(동일 id별 1부터). 명시 alias는 보존하고 생성 alias와의 충돌도 오류. legacy id 참조는 해당 id 선언이 유일할 때만 함께 고친다. 복수 선언 참조는 `REFERENCE_AMBIGUOUS`. 참조를 고치지 않고 alias만 바꾸는 왕복은 실패다.
 - `param_resolution`: 정확히 `$p`/`$params.p` 전체 문자열만 참조. 이름은 `[A-Za-z_][A-Za-z0-9_]*`. 앞뒤 공백이 붙은 `$` 문자열·부분 문자열 보간은 허용하지 않는다. 정의 default보다 요청 override가 우선한다. raw YAML/saved ID/grid의 **최종 typed plan과 effective params**가 같아야 한다. schema의 allowed_locations에서만 dict/list 재귀 치환하며 metadata/ui/name/note·편집 정보는 비치환 원문 보존. expression은 기존 표현식 언어의 param 참조만 사용하며 문자열 템플릿 언어를 추가하지 않는다. scope enum/offset 같은 참조는 치환 뒤 해당 타입을 다시 검사한다. boolean·숫자·숫자 문자열은 자동 동치가 아니다. 미정의·null·NaN을 유효 숫자로 실행하지 않는다. `type: select`와 `options[{value,label}]`는 기존 선택 정의로 보존한다. label은 비실행 표시이며 선택 value·default·override는 문자열/숫자/boolean 등 실제 typed param 의미와 타입을 유지한다. select를 number로 강제 변환하지 않는다. **목록 밖 override는 기존 빌더→Rust 경로처럼 허용**한다(U4 원문 확인). options는 표시 선택지이며 타입 검사·소비자 지원 검사는 그대로 적용한다. 숫자 문자열/boolean을 number로 바꾸지 않는다.
@@ -140,7 +140,7 @@ U26/D38은 WTS 실행 정책으로, 400일 창의 실제 적격 봉 수로 일�
 | indicators[].series_target/series_timeframe 직접 필드: 현 YAML 선언 아님 | 명시 거부(UNKNOWN_EXECUTION_KEY) | 동일 | 동일 | U1/U9; C/W:R/parser.rs:70~79; C:P/kis_backtest/file/schema.py:26~36 |
 | entry/exit.logic·conditions: AND/OR, 빈 그룹=false; stage 전체 경로 | 지원(예정) | 지원(예정) | 지원(예정) | U1/U2/U3; C/W:R/parser.rs:165~170; C:P/kis_backtest/core/schema.py:205~213 |
 | 조건 indicator: alias/OHLC, price=close, volume=봉 거래량; change 예약어 신설 없음 | 지원(예정) | 지원(예정) | 지원(예정) | U2; C:R/graph_runtime/model.rs:658~669; C:P/kis_backtest/core/schema.py:67 |
-| 조건 operator·compare_to/value: 정규화된 비교, RHS 한 개, alias 또는 typed 상수 | 지원(예정); between 명시 거부(OPERATOR_BETWEEN_UNRESOLVED) | 동일 | 동일 | U2; C:R/graph_runtime/model.rs:1111~1123; interpreter.rs:1067~1087; C:P/kis_backtest/core/converters.py:405~418 |
+| 조건 operator·compare_to/value: 정규화된 비교, RHS 한 개, alias 또는 typed 상수 | 지원(예정); between 지원(compare_low/compare_high) | 동일 | 동일 | U2; C:R/graph_runtime/model.rs:1111~1123; interpreter.rs:1067~1087; C:P/kis_backtest/core/converters.py:405~418 |
 | 조건 compare_scalar/compare_operation: 단일 RHS(value 또는 compare_to)에 mul/div/add/sub, 일반·교차 동일; scalar만으로 RHS를 대신하지 않음; operation 단독·잘못된 연산 및 div=0 오류 | 지원(예정) | 지원(예정) | 지원(예정) | U2; C:P/kis_backtest/codegen/generator.py:3071~3085,3120~3129 |
 | candlesticks[].id/alias, 조건 candlestick/signal: bullish>0/bearish<0/detected!=0; 기본 detected | **66종 지원** | **66종 지원** | **66종 생성 지원** | U10A~E/U31/U38; LEAN 17744(a2537513) 기본 설정. rising_three_methods·falling_three_methods는 모두 RiseFallThreeMethods의 ±1을 반환하며 조건 signal로 방향 선택. F07 fixture에서 신호·첫 준비 봉 및 묶음별 YAML 생성식 bool 대조; 실제 LEAN 엔진 실행은 별도 U11 |
 | 조건 series_target/series_timeframe: self·타 종목·국내/해외 지수와 base/aux; context=실행 base, 월=1mo; 지표 scope 조건에서 역수집 | 지원(예정), 미지원 target/미확보 계열 명시 거부 | 동일 | 지원(예정): **완성봉 보조 계열의 등록 custom 지표도 계산하는 U9 구현 의무**. 구현·확정 전만 임시 명시 오류(INDICATOR_UNSUPPORTED); 아래 종결 조건 충족 뒤 수용 | U9; C:R/graph_runtime/model.rs:936~964,1288~1298; C:P/kis_backtest/codegen/generator.py:344~384 |
@@ -236,7 +236,7 @@ F06은 `F06-daily-ma-limit.backtest.kis.yaml`(240 수용/241 거부)과 `F06-dai
 
 | 항목 | 담당·종결 증거 | 확정 전 처리 |
 |---|---|---|
-| between 두 경계 표현·포함 여부 | U2/F02 | OPERATOR_BETWEEN_UNRESOLVED; 지원 주장 금지 |
+| ~~between 두 경계 표현·포함 여부~~ | 확정(「조건 표현력 5축」 축2) | 해소: compare_low/compare_high, 양끝 포함 |
 | 지표별 default/type/output·조건 output override 실제 배열 | U2/U4/F04; 기존 국소 수치 입력 재사용 | 미지원 종류/출력/타입 명시 오류; 이름 같음만으로 동일 판정 금지 |
 | param scope 중첩·state 초기값 typed 해석·재시작 범위 | U4/U7/F03/F10; schema allowed_locations 안에서만 | PARAM_TYPE_MISMATCH/PARAM_REFERENCE_INVALID; 미정 state 실행 거부 |
 | session의 직전 누적값·펀더멘털 당시 snapshot 가시성 | U5/F11 | 과거 원천 없으면 HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE; live 보존 |
@@ -999,3 +999,44 @@ U2 집계: C 48개 복원으로 C/W 동일 바이트 행을 분리하여 471행�
 신규 3종은 Equal = HighLow, AveragePeriod=5, Factor=0.05이다. 현재 봉을 i(0부터)라 하면 i≥6에서 `0.05 × (Σ(high−low)[i−6:i−1] / 5)`를 사용한다(슬라이스 끝 제외). 비교 두 봉 i−1·i를 평균에서 제외하고 `첫 값−Equal ≤ 둘째 값 ≤ 첫 값+Equal` 경계를 포함한다. 그 이전에는 미준비·원신호 0이다. LEAN CandleColor 그대로 close≥open은 양봉(도지 포함), close<open은 음봉이다. BodyLong·그림자·추세 필터는 추가하지 않는다.
 
 근거: Gemini 조사 `split-review/p6/gemini/patterns.md` §5(2026-10-07), MatchingLow.cs:43–46,58–60,69–101, CandleSettings.cs:40, CandlestickPattern.cs:40–42. 웹 정의 출처는 [Matching High](https://www.candlescanner.com/candlestick-patterns/matching-high/), [Tweezer Top](https://thepatternsite.com/TweezersTop.html), [Tweezer Bottom](https://thepatternsite.com/TweezersBottom.html)이며 정량 규칙은 이 절의 승인된 프로젝트 규칙이다. F07 U10E는 9종 독립 Decimal·Rust 신호 및 첫 준비 봉, 동일 YAML 생성 코드 오프라인 trace를 비교한다. 네이티브 LEAN 클래스는 오프라인 double을 사용하므로 실제 LEAN 엔진 실행과 구분한다.
+
+## 조건 표현력 5축 (BT #79-C1)
+
+`entry`/`trading`/`exit` 조건에 다음 5축을 더한다. 문서·직렬화·실행은 Rust(`graph_runtime`)·Python 정규화·TS 공유 정규화가 같은 규칙을 쓴다. 이 5축은 LEAN 경로에서 지원하지 않으며 `LEAN_EXTENDED_CONDITION_UNSUPPORTED: <경로>`로 명시 거절하고 Rust 엔진으로 자동 라우팅한다.
+
+### 축1 중첩 조건 그룹과 부정
+
+- 그룹 `groups[]`는 스테이지 그룹(`strategy.entry|trading|exit`)을 깊이 1로 하여 최대 깊이 4까지 중첩한다. 깊이 5 이상은 `CONDITION_GROUP_DEPTH_EXCEEDED: <초과한 그룹 경로>`로 거절한다.
+- 그룹과 조건에 `negate: true`를 둘 수 있다. 값은 진짜 boolean이어야 하며 아니면 `EXECUTION_TYPE_MISMATCH: <경로>.negate: expected boolean`이다.
+- 평가: 그룹은 자식 조건·자식 그룹 결과를 `logic`(AND/OR)으로 합친 뒤 `negate`면 반전한다. 중첩 그룹의 `logic` 생략 기본값은 스테이지 기본값과 같다(entry/trading=AND, exit=OR).
+- **3치 논리(Kleene) — 주문 안전 불변식**: 조건·그룹의 값은 `참`/`거짓`/`미정` 셋이다. NaN·비유한 피연산자, `cross_*`의 직전 봉 부재, `rising`/`falling`/`slope_bars`/`temporal`의 이력 부족, 보조 시계열·forming 봉 결측, 표현식 `null`은 **미정**이다. 그룹은 `AND`(하나라도 거짓=거짓, 아니면 미정이 있으면 미정)·`OR`(하나라도 참=참, 아니면 미정이 있으면 미정)로 합친다. `negate`는 참↔거짓만 뒤집고 **미정은 미정으로 둔다**(`NOT(미정)`≠참). 액션·간선 경계에서 미정은 `false`로 읽는다. 따라서 하위 `conditions`·`groups`가 모두 비어 입력이 없는 그룹도 미정이며 `negate: true`여도 항상 `false`다(예열 중 `NOT(RSI>70)`이나 빈 그룹의 부정으로 매수되는 사고 금지).
+- `trading` 스테이지 중첩 그룹 안의 `action`(scale_in/scale_out)은 조용히 버리지 않고 `TRADING_NESTED_ACTION_UNSUPPORTED`로 거절한다.
+
+### 축2 구간 비교 `between`
+
+- `operator: between` + `compare_low` + `compare_high`(각각 `compare_to`와 같은 값 형식, 지표 별칭 가능, `compare_low_output`/`compare_high_output`으로 출력 선택). 양끝 포함: `low ≤ lhs ≤ high`; 세 값 중 하나라도 유한하지 않으면 거짓.
+- 오류(앞에서부터 첫 오류): 경계 하나라도 없음 `BETWEEN_BOUNDS_MISSING`; `compare_to`/`value` 동반 `RHS_AMBIGUOUS`; `compare_scalar`/`compare_operation` 동반 `BETWEEN_SCALAR_UNSUPPORTED`; 두 경계가 모두 유한 숫자 리터럴이고 low>high `BETWEEN_BOUNDS_INVALID`. between이 아닌 operator에 경계 키가 있으면 `BETWEEN_BOUNDS_UNEXPECTED`.
+
+### 축3 시간 양화사 `temporal`
+
+- `temporal: {kind: within_bars | consecutive_bars, bars: 정수 1..2000 또는 $param}`. 기준 봉에서 `bars`개(기준 봉 포함)를 모두 평가한다(단락 평가 없음, 오류 전파). `within_bars`는 하나라도 참, `consecutive_bars`는 전부 참이면 참. 이력이 `bars`봉 미만이면 두 종류 모두 **미정**(→ 경계에서 거짓). 창 안의 값은 3치 논리로 합친다: `within_bars`=Kleene OR, `consecutive_bars`=Kleene AND. 형식 위반은 `TEMPORAL_INVALID`.
+- `negate`는 `temporal` 결과를 감싼다: `NOT(within_bars(cond, n))`(미정은 반전하지 않는다). 캔들스틱 조건에도 `negate`·`temporal`을 쓸 수 있다.
+
+### 축4 추세 `rising`/`falling`과 기울기 `slope_bars`
+
+- `operator: rising|falling` + `lookback_bars`(정수 2..2000 또는 $param, 위반 `TREND_LOOKBACK_INVALID`). 우변을 쓰지 않으며 `compare_to`·`value`·`compare_low/high`(및 `_output`)·`compare_scalar`·`compare_operation`이 있으면 `RHS_UNEXPECTED`. `lookback_bars`를 다른 operator에 쓰면 `TREND_LOOKBACK_UNEXPECTED`.
+- 기준 봉 c에서 `[c-(n-1)..c]`의 n개 값이 모두 유한하고 인접 쌍이 모두 엄격 증가(rising)/감소(falling)이면 참, 아니면 거짓(이력 부족 포함).
+- `slope_bars: n`(정수 2..2000 또는 $param, 위반 `SLOPE_BARS_INVALID`, 캔들스틱 조건 금지): 좌변 시리즈를 `(x[i]-x[i-(n-1)])/(n-1)`로 바꿔 비교한다(n개 구간에 비유한 값이 있으면 NaN=거짓). 변환 결과에 모든 operator(between·rising 포함)를 적용한다.
+
+### 축5 달력 피연산자 `weekday`
+
+- 피연산자 `indicator`/`compare_to`/`value`/`compare_low`/`compare_high`에 `weekday`(같은 이름의 지표 별칭이 없을 때)를 쓰면 각 봉의 **거래일** ISO 요일(월=1…일=7)이다. 날짜봉은 UTC 날짜; 분봉은 세션 시간대(`Asia/Seoul` 기본) 현지 날짜이며, 미국 `daytime` 세션은 현지 20:00 이후 봉을 다음 거래일로 본다(`session.*`의 거래일 키와 같은 규칙).
+- 그래프 노드 data에서는 `<side>_type: calendar` + `<side>_calendar_field: weekday`이다.
+
+### 준비·관측 오프셋
+
+조건이 기준 봉보다 과거를 읽는 길이는 `(temporal.bars-1) + (lookback_bars-1) + (slope_bars-1)`(+cross 1봉)이며, 데이터 준비 요구량·꼬리 계산 오프셋·관측 슬롯이 모두 이를 더한다.
+
+### 파라미터
+
+`strategy.{entry,trading,exit}`의 임의 깊이 `groups[].conditions[]`에서 `compare_low`·`compare_high`·`lookback_bars`·`slope_bars`·`temporal.bars`에 `$param`을 쓸 수 있다. 바인딩 뒤 `lookback_bars`·`slope_bars`는 정수 2..2000, `temporal.bars`는 정수 1..2000이 아니면 `PARAM_TYPE_MISMATCH`.

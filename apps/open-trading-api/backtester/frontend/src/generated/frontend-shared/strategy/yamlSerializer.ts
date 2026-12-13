@@ -5,8 +5,10 @@ import type { KisStrategyFile, ParamValue } from "./file-types";
 
 import type {
   BuilderCondition,
+  BuilderConditionGroup,
   BuilderState,
   YamlCondition,
+  YamlConditionGroup,
   YamlIndicator,
   YamlStrategy,
   YamlCandlestick,
@@ -24,6 +26,14 @@ function serializeParamValue(value: ParamValue): ParamValue {
   return value;
 }
 
+function serializeConditionExtras(condition: BuilderCondition): Partial<YamlCondition> {
+  return {
+    ...(condition.negate !== undefined ? { negate: condition.negate } : {}),
+    ...(condition.temporal ? { temporal: { kind: condition.temporal.kind, bars: condition.temporal.bars } } : {}),
+    ...(condition.slopeBars !== undefined ? { slope_bars: condition.slopeBars } : {}),
+  };
+}
+
 function convertConditionToYaml(
   condition: BuilderCondition,
   candlestickAliases: Set<string>,
@@ -36,6 +46,7 @@ function convertConditionToYaml(
       candlestick: condition.candlestickAlias,
       signal: condition.candlestickSignal || "detected",
       ...serializeConditionScope(condition),
+      ...serializeConditionExtras(condition),
     };
   }
 
@@ -56,6 +67,7 @@ function convertConditionToYaml(
       candlestick: left.indicatorAlias,
       signal,
       ...serializeConditionScope(condition),
+      ...serializeConditionExtras(condition),
     };
   }
 
@@ -80,6 +92,8 @@ function convertConditionToYaml(
     indicatorName = `session.${left.sessionField || "high"}`;
   } else if (left.type === "event") {
     indicatorName = `event.${left.eventField || "side"}`;
+  } else if (left.type === "calendar") {
+    indicatorName = left.calendarField || "weekday";
   }
 
   if (right.type === "indicator") {
@@ -97,6 +111,8 @@ function convertConditionToYaml(
     compareTo = `session.${right.sessionField || "high"}`;
   } else if (right.type === "event") {
     compareTo = `event.${right.eventField || "side"}`;
+  } else if (right.type === "calendar") {
+    compareTo = right.calendarField || "weekday";
   }
 
   const operatorMap: Record<string, string> = {
@@ -109,16 +125,58 @@ function convertConditionToYaml(
     equals: "equals",
   };
 
+  const operator = operator_normalization(condition.operator, "condition.operator");
+  const rhs: Partial<YamlCondition> =
+    operator === "rising" || operator === "falling"
+      ? { lookback_bars: condition.lookbackBars }
+      : operator === "between"
+        ? {
+            ...operandBound("compare_low", condition.low),
+            ...operandBound("compare_high", condition.high),
+          }
+        : {
+            ...(condition.rhsKey === "value" ? { value: compareTo } : { compare_to: compareTo }),
+            compare_scalar: condition.compareScalar,
+            compare_operation: condition.compareOperation,
+          };
+
   return {
     indicator: indicatorName,
-    operator: operator_normalization(condition.operator, "condition.operator"),
-    ...(condition.rhsKey === "value" ? { value: compareTo } : { compare_to: compareTo }),
-    compare_scalar: condition.compareScalar,
-    compare_operation: condition.compareOperation,
+    operator,
+    ...rhs,
     output,
-    compare_output: compareOutput,
+    ...(operator === "between" || operator === "rising" || operator === "falling" ? {} : { compare_output: compareOutput }),
     ...serializeConditionScope(condition),
+    ...serializeConditionExtras(condition),
   };
+}
+
+/** between 양끝 피연산자 → compare_low/compare_high(+_output). 우변과 같은 토큰 규칙. */
+function operandBound(key: "compare_low" | "compare_high", operand: BuilderCondition["right"] | undefined): Partial<YamlCondition> {
+  if (!operand) return {};
+  let token: string | number | boolean = 0;
+  if (operand.type === "indicator") token = operand.indicatorAlias || "";
+  else if (operand.type === "value") token = operand.value ?? 0;
+  else if (operand.type === "price") token = operand.priceField || "close";
+  else if (operand.type === "fundamental") token = `fund.${operand.fundamentalField || "per"}`;
+  else if (operand.type === "session") token = `session.${operand.sessionField || "high"}`;
+  else if (operand.type === "event") token = `event.${operand.eventField || "side"}`;
+  else if (operand.type === "calendar") token = operand.calendarField || "weekday";
+  const output = operand.indicatorOutput !== "value" ? operand.indicatorOutput : undefined;
+  return { [key]: token, ...(output !== undefined ? { [`${key}_output`]: output } : {}) };
+}
+
+function convertGroupToYaml(group: BuilderConditionGroup, candlestickAliases: Set<string>): YamlConditionGroup {
+  return {
+    logic: group.logic,
+    ...(group.negate !== undefined ? { negate: group.negate } : {}),
+    conditions: group.conditions.map((condition) => convertConditionToYaml(condition, candlestickAliases)),
+    ...(group.groups !== undefined ? { groups: group.groups.map((child) => convertGroupToYaml(child, candlestickAliases)) } : {}),
+  };
+}
+
+function groupHasContent(group: BuilderConditionGroup | undefined): boolean {
+  return !!group && (group.conditions.length > 0 || (group.groups ?? []).some(groupHasContent));
 }
 
 export function buildYamlStrategy(state: BuilderState): YamlStrategy {
@@ -232,27 +290,12 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
       },
       indicators: yamlIndicators,
       candlesticks: yamlCandlesticks.length > 0 ? yamlCandlesticks : undefined,
-      entry: {
-        logic: state.entry.logic,
-        conditions: state.entry.conditions.map((condition) =>
-          convertConditionToYaml(condition, candlestickAliases),
-        ),
-      },
+      entry: convertGroupToYaml(state.entry, candlestickAliases),
       trading:
-        state.trading && state.trading.conditions.length > 0
-          ? {
-              logic: state.trading.logic,
-              conditions: state.trading.conditions.map((condition) =>
-                convertConditionToYaml(condition, candlestickAliases),
-              ),
-            }
+        state.trading && groupHasContent(state.trading)
+          ? convertGroupToYaml(state.trading, candlestickAliases)
           : undefined,
-      exit: {
-        logic: state.exit.logic,
-        conditions: state.exit.conditions.map((condition) =>
-          convertConditionToYaml(condition, candlestickAliases),
-        ),
-      },
+      exit: convertGroupToYaml(state.exit, candlestickAliases),
     },
     risk: {
       max_position_size: state.maxPositionSize,
