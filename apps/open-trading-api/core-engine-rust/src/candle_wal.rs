@@ -4754,6 +4754,7 @@ mod tests {
         check_readable(&path).unwrap();
         owner.try_read_view().unwrap().coordinate(&c).unwrap();
         // (a) parser permanently held.
+        let mut tamper = None;
         {
             let _parser = owner.parse.lock().unwrap();
             check_readable(&path).unwrap();
@@ -4773,11 +4774,23 @@ mod tests {
             let original = fs::read(&file).unwrap();
             let mut bad = original.clone();
             bad[0] ^= 0x01;
+            // While the parser is held, the cache-missing tampered root is
+            // refused (GenerationBusy); the real tamper check runs below.
             fs::write(&file, &bad).unwrap();
-            let miss = owner.try_read_view().map(|_| ());
+            let held = owner.try_read_view().map(|_| ());
             fs::write(&file, &original).unwrap();
-            assert!(miss.is_err(), "tampered root read as healthy");
+            assert!(held.is_err(), "tampered root read as healthy");
+            tamper = Some((file, original, bad));
         }
+        let (file, original, bad) = tamper.unwrap();
+        fs::write(&file, &bad).unwrap();
+        let miss = owner.try_read_view().map(|_| ());
+        fs::write(&file, &original).unwrap();
+        let error = miss.map(|_| ()).expect_err("tampered root read as healthy");
+        assert!(
+            error.kind != crate::series_ledger_store::ErrorKind::GenerationBusy,
+            "tamper must be rejected as damage, not busy: {error:#}"
+        );
         // (b) 14 real writers (7 new coordinates = WF-1 ACTIVE advances, 7
         // updates of existing coordinates) against warm hot-coordinate reads.
         let existing: Vec<PathBuf> = (0..7)
@@ -4799,13 +4812,18 @@ mod tests {
                 };
                 std::thread::spawn(move || {
                     start.wait();
-                    let mut n = 1;
-                    // Writers may be refused by writer-vs-writer contention; retry.
-                    while n <= 3 {
-                        if crate::candle_wal::bt122_fixture::merge_day(&owner, &root, &target, n).is_ok() {
-                            n += 1;
-                        } else {
-                            std::thread::sleep(Duration::from_millis(1));
+                    for n in 1..=3 {
+                        // Only transient contention is retried, with a finite cap.
+                        let mut attempts = 0;
+                        loop {
+                            match crate::candle_wal::bt122_fixture::merge_day(&owner, &root, &target, n) {
+                                Ok(_) => break,
+                                Err(e) if (is_transient_read_contention(&e) || is_generation_busy(&e)) && attempts < 400 => {
+                                    attempts += 1;
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                                Err(e) => panic!("writer failed after {attempts} retries: {e:#}"),
+                            }
                         }
                     }
                     done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -4824,6 +4842,12 @@ mod tests {
         }
         for w in writers {
             w.join().unwrap();
+        }
+        // Every written coordinate holds its rows (day 0 for existing ones plus 1..=3).
+        for i in 0..7 {
+            let created = Path::new(&root).join(format!("candle-store/krx/D/2000{i:02}.csv"));
+            assert_eq!(crate::candle_csv::read(&created).unwrap().len(), 3, "new {i}");
+            assert_eq!(crate::candle_csv::read(&existing[i]).unwrap().len(), 4, "existing {i}");
         }
     }
 

@@ -797,7 +797,16 @@ impl ReadView {
         }
         Ok((bytes, ticket))
     }
+    /// Read admission: a root-cache hit never takes `h.parse`.
     pub(crate) fn open(lease: SharedLease) -> Result<Self> {
+        Self::open_inner(lease, false)
+    }
+    /// Write admission: always checks the parser like `select`, so a held
+    /// parser fails fast here instead of spinning later in `select_during_write`.
+    pub(crate) fn open_for_write(lease: SharedLease) -> Result<Self> {
+        Self::open_inner(lease, true)
+    }
+    fn open_inner(lease: SharedLease, require_parse: bool) -> Result<Self> {
         #[cfg(test)]
         TEST_READ_VIEW_OPENS.with(|c| c.set(c.get() + 1));
         let (selection, new) = {
@@ -808,8 +817,18 @@ impl ReadView {
             // holds that starved writers under continuous summary polling).
             let pre = pre_read_active_and_root(h)?;
             if let Some((active_raw, root_raw)) = pre {
-                // Cache hits take no parser; a miss takes and releases it inside.
-                let decoded = decode_root_pair(h, &active_raw, &root_raw)?;
+                let decoded = if require_parse {
+                    let parse = h
+                        .parse
+                        .try_lock()
+                        .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+                    let decoded = decode_root_pair_parse_held(h, &active_raw, &root_raw)?;
+                    drop(parse);
+                    decoded
+                } else {
+                    // Cache hits take no parser; a miss takes and releases it inside.
+                    decode_root_pair(h, &active_raw, &root_raw)?
+                };
                 let memory = h.metadata.reserve(
                     decoded.active_bytes + decoded.root_bytes + std::mem::size_of::<NewSnapshot>(),
                 )?;
@@ -1110,8 +1129,8 @@ impl ReadView {
                 .cloned()
                 .ok_or_else(|| format::invalid("coordinate absent from metadata"))
         })?;
-        // Disk read + SHA-256 happen before `h.parse`, like `load_page`, so the
-        // parser mutex only covers decode and validation.
+        // Disk read + SHA-256 happen before `h.parse`, like `load_page`; the
+        // parser is taken only for a decode-cache miss (inside the cached decode).
         let raw = h
             .namespace
             .read(&entry.payload_ref, h.uid, h.caps.max_coordinate_bytes)?;
