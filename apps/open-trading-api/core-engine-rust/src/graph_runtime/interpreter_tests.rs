@@ -1062,7 +1062,7 @@ mod tests {
         ))
         .expect("F20 json");
         let cases = fixture["cases"].as_array().expect("cases");
-        assert_eq!(cases.len(), 7);
+        assert_eq!(cases.len(), 12);
         for case in cases {
             let id = case["id"].as_str().unwrap();
             let nodes = case["graph"]["nodes"].as_array().unwrap().iter().map(|n| RuntimeGraphNode {
@@ -1080,6 +1080,8 @@ mod tests {
             let risk = RuntimeRiskSettings {
                 stop_loss_pct: risk_json.get("stop_loss_pct").and_then(Value::as_f64),
                 break_even_pct: risk_json.get("break_even_pct").and_then(Value::as_f64),
+                trailing_stop_pct: risk_json.get("trailing_stop_pct").and_then(Value::as_f64),
+                take_profit_pct: risk_json.get("take_profit_pct").and_then(Value::as_f64),
                 ..RuntimeRiskSettings::default()
             };
             let plan = crate::graph_runtime::model::build_plan(
@@ -1096,6 +1098,7 @@ mod tests {
             let signal = evaluate_graph_plan(&plan, &row, &candles).unwrap_or_else(|e| panic!("{id}: {e}"));
             let expected = &case["expected"];
             assert_eq!(serde_json::to_value(&signal.action).unwrap(), expected["action"], "{id} action");
+            assert_eq!(expected["size"], "full", "{id} expected size");
             assert!(matches!(signal.size, GraphOrderSize::Full), "{id} size");
             assert_eq!(signal.position_adjustment, expected["position_adjustment"].as_bool().unwrap(), "{id} adj");
             assert_eq!(signal.reason, expected["reason"].as_str().unwrap(), "{id} reason");

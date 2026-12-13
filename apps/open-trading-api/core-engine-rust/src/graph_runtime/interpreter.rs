@@ -2360,10 +2360,16 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
             let Some(node) = plan.nodes.get(&edge.source).filter(|n| n.kind == "risk") else { continue; };
             if edge.branch.as_deref() != Some("true")
                 || session.evaluate_node(&node.id).predicate != Some(true) { continue; }
+            // Protective exits (loss limit, profit protection, trailing, holding-period cap,
+            // trading-window flatten) win over a simultaneous buy. `take_profit` is
+            // deliberately excluded: it is a strategy profit-taking signal, not a
+            // defensive/forced exit, so a simultaneous buy still holds.
             let reason = match read_string(&node.data, "rule").as_deref().unwrap_or("stop_loss") {
                 "stop_loss" => "STOP_LOSS",
                 "break_even" => "BREAK_EVEN",
+                "trailing_stop" => "TRAILING_STOP",
                 "time_stop" => "TIME_STOP",
+                "time_window_guard" => "TIME_WINDOW_GUARD",
                 _ => continue,
             };
             risk_reasons.entry(action.id.clone()).or_insert(reason);
