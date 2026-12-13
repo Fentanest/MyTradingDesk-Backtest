@@ -43,6 +43,8 @@ HOME_ALLOW_RE = re.compile(
 PRIVATE_IP_RE = re.compile(r"10\.20\.10\.\d+")
 SYSTEMD_UNIT_RE = re.compile(r"mytradingdesk-[a-z0-9_-]+@[A-Za-z0-9._-]+\.(?:service|timer)")
 # 이 두 파일은 위 패턴 자체를 정의·시험하므로 패턴 문자열이 들어 있다. 나머지 공개 파일은 예외 없이 검사한다.
+GENERIC_HOST_USERS = frozenset({"root", "appuser", "node", "runner", "ubuntu", "vscode", "linuxbrew", "user", "username",
+                                "yourname", "your_user", "example", "shared", "admin", "guest", "nobody", "default"})
 TRACE_SCAN_SELF = frozenset({"scripts/check-public-push.sh", "tests/architecture/test_public_package_excludes.py"})
 
 
@@ -95,7 +97,7 @@ def test_readme_has_no_personal_traces_and_public_links_resolve(public):
 def test_public_archive_has_no_personal_traces_across_all_files():
     data = subprocess.run(["git", "archive", "--format=tar", "HEAD"], cwd=ROOT, check=True, capture_output=True).stdout
     host_user = Path.home().name
-    host_re = re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(host_user)}(?![A-Za-z0-9._-])") if len(host_user) >= 4 else None
+    host_re = re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(host_user)}(?![A-Za-z0-9._-])") if len(host_user) >= 4 and host_user.lower() not in GENERIC_HOST_USERS else None
     scanned, hits = 0, []
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         for m in tar.getmembers():
@@ -130,7 +132,8 @@ def test_package_script_builds_mirror_with_git_head_and_exclusions(public):
         assert {p.decode() for p in listed.split(b"\0") if p} == public
         assert not (out / "CLAUDE.md").exists() and not (out / "docs/deployment-runbook.md").exists()
         assert not (out / "docs/data-volume-cutover-matrix-20260901.md").exists()
-        assert not [x for x in listed.split(b"\0") if x.startswith(b"docs/tradingagents")]  # git archive 는 빈 디렉터리 항목만 남길 수 있다
+        assert not (out / "docs/tradingagents").exists()
+        assert not [x for x in listed.split(b"\0") if x.startswith(b"docs/tradingagents")]
         assert (out / "scripts/deploy-compose.sh").exists()
 
 

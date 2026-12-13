@@ -21,6 +21,7 @@ PROJECT_RULES.md export-ignore
 /docs/implementation-plan-*.md export-ignore
 /docs/context-service-source-data-migration-manifest-*.md export-ignore
 /docs/data-volume-cutover-matrix-20260901.md export-ignore
+/docs/tradingagents export-ignore
 /docs/tradingagents/** export-ignore
 /docs/skill-installation.md export-ignore
 /docs/AGENT_OPS_MIGRATION.md export-ignore
