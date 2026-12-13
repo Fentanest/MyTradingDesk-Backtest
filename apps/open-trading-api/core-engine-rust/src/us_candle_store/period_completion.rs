@@ -107,6 +107,15 @@ pub(super) fn record_exhausted(root: &str, st: &mut UsUpdateState) {
         {
             continue;
         }
+        // An empty plan can never lose a bucket to disk contents, so the stored rows
+        // cannot change the outcome: only a stale record after two LS attempts is
+        // dropped (same as the old read path), everything else is left untouched.
+        if plan.missing.is_empty() {
+            if item.state.ls_attempts >= 2 {
+                st.period_exhausted.remove(&key);
+            }
+            continue;
+        }
         // In-memory filters first: disk reads below are O(rows) per item.
         let could_be_gap_only = matches!(
             item.state.coverage_state,
