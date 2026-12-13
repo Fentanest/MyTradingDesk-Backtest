@@ -94,6 +94,7 @@ def test_parent_and_child_must_share_a_series():
     document = yaml.safe_load(text)
     document["strategy"]["entry"]["conditions"][0]["series_timeframe"] = "1w"
     document["strategy"]["exit"]["conditions"][0]["indicator"] = "rsi14"
+    document["strategy"]["exit"]["conditions"][0]["series_timeframe"] = "1d"  # parent explicitly elsewhere
     with pytest.raises(ValueError, match="INDICATOR_SOURCE_INVALID"):
         _generate(yaml.safe_dump(document))
 
@@ -294,3 +295,36 @@ def test_golden_bollinger_and_three_level_chain_match_rust():
     r = _run(text, "e5", {"e5": ("e5", "value")},
              {"rsi14": lambda: _Rsi(14), "s5": lambda: _Sma(5), "e5": lambda: _Ema(5)})
     _close("EMA(SMA(RSI14,5),5)[39]", r["e5"][39])
+
+
+# ---- 교차 주기·벤치마크 부모 (WTS 2ca5d9e8 와 같은 규칙) -----------------------------------
+
+def _scoped(indicators: str, conditions: str) -> str:
+    return (f'version: "1.1"\nmetadata: {{name: sb}}\nstrategy:\n  id: sb\n  indicators:\n{indicators}'
+            f"  entry:\n    logic: AND\n    conditions:\n{conditions}"
+            "  exit:\n    logic: OR\n    conditions:\n      - {indicator: rsi_ma, operator: less_than, value: -1000000, series_timeframe: 1d}\n")
+
+
+def test_parent_without_explicit_series_inherits_child_series():
+    text = _scoped("    - {id: rsi, alias: rsi14, params: {period: 14}}\n"
+                   "    - {id: sma, alias: rsi_ma, params: {period: 9, source: rsi14}}\n",
+                   "      - {indicator: rsi_ma, operator: greater_than, value: 0, series_timeframe: 1d}\n")
+    schema = StrategyFileLoader.load_schema_with_params(text, {})
+    generator = LeanCodeGenerator(schema, CodeGenConfig(market="krx", interval="15m", currency="KRW"))
+    assert generator._alias_series["rsi14"] == generator._alias_series["rsi_ma"] is not None
+    generator.generate(["005930"], "2026-01-01", "2026-03-31")
+
+
+def test_explicit_series_mismatch_and_benchmark_parent_are_rejected():
+    mismatch = _scoped("    - {id: rsi, alias: rsi14, params: {period: 14}}\n"
+                       "    - {id: sma, alias: rsi_ma, params: {period: 9, source: rsi14}}\n",
+                       "      - {indicator: rsi_ma, operator: greater_than, value: 0, series_timeframe: 1d}\n"
+                       "      - {indicator: rsi14, operator: greater_than, value: 0}\n"
+                       "      - {indicator: rsi14, operator: greater_than, value: 0, series_timeframe: 1w}\n")
+    with pytest.raises(ValueError, match="INDICATOR_SOURCE_INVALID|다른 계열"):
+        _generate(mismatch)
+    beta = _scoped("    - {id: beta, alias: b, params: {period: 20}}\n"
+                   "    - {id: sma, alias: rsi_ma, params: {period: 9, source: b}}\n",
+                   "      - {indicator: rsi_ma, operator: greater_than, value: 0, series_timeframe: 1d}\n")
+    with pytest.raises(ValueError, match="INDICATOR_SOURCE_INVALID.*beta"):
+        _generate(beta)

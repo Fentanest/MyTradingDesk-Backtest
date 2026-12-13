@@ -367,12 +367,37 @@ pub(crate) fn validate_indicator_parameters(s: &KisStrategy) -> Result<(), Strin
             &indicator.id, output, &params,
             &format!("strategy.indicators[{i}].params"))?;
     }
+    // Explicit series coordinates come only from conditions that name them.
+    let mut scopes: BTreeMap<String, String> = BTreeMap::new();
+    for node in [&s.strategy.entry, &s.strategy.trading, &s.strategy.exit].into_iter().flatten() {
+        for condition in node.all_conditions() {
+            let has_scope = [&condition.series_target, &condition.series_timeframe]
+                .iter()
+                .any(|v| v.as_deref().is_some_and(|t| !t.trim().is_empty()));
+            if !has_scope {
+                continue;
+            }
+            let key = format!(
+                "{}@{}",
+                crate::graph_runtime::model::normalize_series_target(condition.series_target.as_deref().unwrap_or("")),
+                crate::graph_runtime::model::normalize_series_timeframe(condition.series_timeframe.as_deref().unwrap_or(""), ""),
+            );
+            let operands = [condition.compare_to.as_ref().or(condition.value.as_ref()), condition.compare_low.as_ref(), condition.compare_high.as_ref()];
+            for alias in std::iter::once(condition.indicator.trim().to_string())
+                .chain(operands.into_iter().filter_map(|o| o.and_then(YamlValue::as_str).map(|a| a.trim().to_string())))
+            {
+                scopes.entry(alias).or_insert_with(|| key.clone());
+            }
+        }
+    }
     let decls = s.strategy.indicators.iter().flatten().enumerate().map(|(i, indicator)| {
         let alias = if indicator.alias.trim().is_empty() { indicator.id.trim() } else { indicator.alias.trim() };
         crate::indicator_map::SourceDecl {
             alias,
             source: indicator.params.get("source").and_then(YamlValue::as_str),
-            series: String::new(), // coordinates come from condition metadata; checked on graph nodes
+            indicator_id: indicator.id.trim(),
+            series: scopes.get(alias).cloned().unwrap_or_else(|| "self@".to_string()),
+            series_explicit: scopes.contains_key(alias),
             path: format!("strategy.indicators[{i}].params"),
         }
     }).collect::<Vec<_>>();

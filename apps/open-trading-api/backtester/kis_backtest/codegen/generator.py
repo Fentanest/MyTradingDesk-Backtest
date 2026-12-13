@@ -974,16 +974,41 @@ class LeanCodeGenerator:
         return ordered
 
     def _validate_source_series(self) -> None:
-        """부모·자식 지표가 서로 다른 계열(종목·시간봉)이면 조용히 틀리게 계산하지 않고 거절한다."""
-        for ind in self._unique_indicators:
+        """부모·자식 지표의 계열(종목·시간봉) 정합.
+
+        부모가 조건에 직접 쓰이지 않아 명시 계열이 없으면 자식 계열을 상속한다.
+        명시 계열이 자식과 다르거나 부모가 beta/alpha 면 조용히 틀리게 계산하지 않고 거절한다.
+        """
+        scopes = collect_indicator_series(self.schema)
+        primary = ("self", self._normalize_tf(self.config.interval))
+
+        def series_key(alias: str):
+            if alias in scopes:
+                target, timeframe = scopes[alias]
+                pair = (target, self._effective_tf(timeframe))
+                return None if pair == primary else self._series_key(*pair)
+            return self._alias_series.get(alias)
+
+        for ind in reversed(self._unique_indicators):
             source = self._indicator_source(ind)
-            if source and not self._is_builtin_source(source):
-                alias = ind.alias or ind.id
-                if self._alias_series.get(alias) != self._alias_series.get(source):
+            if not source or self._is_builtin_source(source):
+                continue
+            alias = ind.alias or ind.id
+            parent = self._indicator_map[source]
+            if parent.id in ("beta", "alpha"):
+                raise ValueError(
+                    f"INDICATOR_SOURCE_INVALID: indicators.{alias}.source: 지표 '{alias}'의 입력 원천 "
+                    f"'{source}'은(는) 벤치마크 지표({parent.id})라 사용할 수 없습니다"
+                )
+            child_key = series_key(alias)
+            if source in scopes:
+                if series_key(source) != child_key:
                     raise ValueError(
                         f"INDICATOR_SOURCE_INVALID: indicators.{alias}.source: 지표 '{alias}'의 입력 원천 "
                         f"'{source}'은(는) 다른 종목·시간봉 계열이라 사용할 수 없습니다"
                     )
+            elif child_key is not None:
+                self._alias_series[source] = child_key
 
     def _generate_source_update_lines(
         self, series_key: Optional[str], bar_var: str, indent: str

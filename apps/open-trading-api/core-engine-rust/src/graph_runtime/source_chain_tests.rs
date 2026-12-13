@@ -27,7 +27,7 @@ fn bars40() -> Vec<Candle> {
 
 fn plan_of(yaml: &str) -> Result<RuntimeGraphPlan, String> {
     let strategy = crate::parser::parse_yaml_str(yaml).map_err(|e| e.to_string())?;
-    crate::graph_runtime::model::build_plan_from_strategy(&strategy, &BTreeMap::new()).map(|plan| plan.expect("plan"))
+    crate::graph_runtime::model::build_plan_from_strategy(&strategy, &BTreeMap::new()).map(|plan| plan.unwrap_or_else(|| panic!("no plan for {yaml}")))
 }
 
 fn series_of(yaml: &str, alias: &str) -> Vec<f64> {
@@ -246,4 +246,33 @@ fn sb_existing_kis_yaml_corpus_has_no_false_rejections() {
     }
     eprintln!("CORPUS files={} parsed={parsed} offenders={}", files.len(), offenders.len());
     assert!(offenders.is_empty(), "{offenders:#?}");
+}
+
+fn scoped_doc(indicators: &str, conditions: &str) -> String {
+    format!("{BASE_DOC}{indicators}  entry:\n    logic: AND\n    conditions:\n{conditions}  exit: {{logic: OR, conditions: []}}\n")
+}
+
+#[test]
+fn sb_parent_without_explicit_series_inherits_child_series() {
+    let ok = scoped_doc(
+        "    - {id: rsi, alias: rsi14, params: {period: 14}}\n    - {id: sma, alias: rsi_ma, params: {period: 9, source: rsi14}}\n",
+        "      - {indicator: rsi_ma, operator: greater_than, value: 0, series_timeframe: 15m}\n",
+    );
+    assert_eq!(err_of(&ok), "OK");
+}
+
+#[test]
+fn sb_explicit_series_mismatch_and_benchmark_parent_are_rejected() {
+    let mismatch = scoped_doc(
+        "    - {id: rsi, alias: rsi14, params: {period: 14}}\n    - {id: sma, alias: rsi_ma, params: {period: 9, source: rsi14}}\n",
+        "      - {indicator: rsi_ma, operator: greater_than, value: 0, series_timeframe: 15m}\n      - {indicator: rsi14, operator: greater_than, value: 0, series_timeframe: 1d}\n",
+    );
+    let e = err_of(&mismatch);
+    assert!(e.starts_with("INDICATOR_SOURCE_INVALID:") && e.contains("rsi14"), "{e}");
+    let beta = scoped_doc(
+        "    - {id: beta, alias: b, params: {period: 20}}\n    - {id: sma, alias: bma, params: {period: 9, source: b}}\n",
+        "      - {indicator: bma, operator: greater_than, value: 0}\n",
+    );
+    let e = err_of(&beta);
+    assert!(e.starts_with("INDICATOR_SOURCE_INVALID:") && e.contains("beta"), "{e}");
 }

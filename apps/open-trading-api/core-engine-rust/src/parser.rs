@@ -606,7 +606,9 @@ pub fn validate(s: &KisStrategy) -> ValidationReport {
             .map(|(index, ind)| crate::indicator_map::SourceDecl {
                 alias: if ind.alias.trim().is_empty() { ind.id.trim() } else { ind.alias.trim() },
                 source: ind.params.get("source").and_then(YamlValue::as_str).filter(|v| !v.trim().starts_with('$')),
+                indicator_id: ind.id.trim(),
                 series: String::new(),
+                series_explicit: false,
                 path: format!("strategy.indicators[{index}].params"),
             })
             .collect::<Vec<_>>();

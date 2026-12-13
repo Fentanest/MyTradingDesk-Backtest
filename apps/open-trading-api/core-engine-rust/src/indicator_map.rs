@@ -110,8 +110,12 @@ fn supports_source(indicator_id: &str) -> bool {
 pub struct SourceDecl<'a> {
     pub alias: &'a str,
     pub source: Option<&'a str>,
-    /// Series coordinate (`target@timeframe`); parent and child must agree.
+    pub indicator_id: &'a str,
+    /// Series coordinate (`target@timeframe`).
     pub series: String,
+    /// True only when the node itself declares a series target/timeframe. A parent
+    /// used only as a `source` has none and inherits its child's series.
+    pub series_explicit: bool,
     pub path: String,
 }
 
@@ -134,7 +138,13 @@ pub fn validate_source_graph(decls: &[SourceDecl]) -> Result<(), String> {
                 decl.path, decl.alias
             ));
         };
-        if parent.series != decl.series {
+        if matches!(parent.indicator_id, "beta" | "alpha") {
+            return Err(format!(
+                "INDICATOR_SOURCE_INVALID: {}.source: 지표 '{}'의 입력 원천 '{source}'은(는) 벤치마크 지표({})라 사용할 수 없습니다",
+                decl.path, decl.alias, parent.indicator_id
+            ));
+        }
+        if parent.series_explicit && parent.series != decl.series {
             return Err(format!(
                 "INDICATOR_SOURCE_INVALID: {}.source: 지표 '{}'의 입력 원천 '{source}'은(는) 다른 종목·시간봉 계열({} ≠ {})이라 사용할 수 없습니다",
                 decl.path, decl.alias, parent.series, decl.series

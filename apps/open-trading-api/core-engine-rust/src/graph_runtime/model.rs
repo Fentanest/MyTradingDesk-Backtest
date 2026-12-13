@@ -2005,6 +2005,10 @@ fn validate_indicator_node_sources(
         .iter()
         .map(|node| read_json_string(node.data.get("alias")).unwrap_or_else(|| node.id.clone()))
         .collect::<Vec<_>>();
+    let ids = indicators
+        .iter()
+        .map(|node| read_json_string(node.data.get("indicator_id")).unwrap_or_default())
+        .collect::<Vec<_>>();
     let sources = indicators
         .iter()
         .map(|node| node_source_param(node, effective_params))
@@ -2017,6 +2021,10 @@ fn validate_indicator_node_sources(
             crate::indicator_map::SourceDecl {
                 alias: aliases[i].as_str(),
                 source: sources[i].as_deref(),
+                indicator_id: ids[i].as_str(),
+                series_explicit: ["series_target", "series_timeframe"]
+                    .iter()
+                    .any(|key| read_json_string(node.data.get(*key)).is_some_and(|v| !v.trim().is_empty())),
                 series: format!("{}@{}", series.target, series.timeframe),
                 path: format!("graph.nodes.{}.data.params", node.id),
             }
