@@ -472,8 +472,9 @@ pub(crate) async fn backtest_run(
         let start = req.start_date.clone();
         let end = req.end_date.clone();
         let mode = req.membership_mode.clone();
+        let us_market = us;
         match tokio::task::spawn_blocking(move || {
-            crate::master::point_in_time_membership_evidence(&data_root, &symbols, &start, &end, &mode)
+            membership_evidence_for_market(us_market, &data_root, &symbols, &start, &end, &mode)
         })
         .await
         {
@@ -759,6 +760,23 @@ fn validate_backtest_inputs(
 }
 
 /// 구성 이력을 읽지 못했을 때의 종목별 표시. 실행 자체는 계속한다(경고).
+/// US requests are attributed by the US identity map only; the KR ledgers are
+/// never opened for them.
+pub(crate) fn membership_evidence_for_market(
+    us: bool,
+    data_root: &str,
+    symbols: &[String],
+    start: &str,
+    end: &str,
+    mode: &str,
+) -> anyhow::Result<Vec<crate::master::PointInTimeMembershipEvidence>> {
+    if us {
+        crate::master::us_point_in_time_membership_evidence(data_root, symbols, start, end, mode)
+    } else {
+        crate::master::point_in_time_membership_evidence(data_root, symbols, start, end, mode)
+    }
+}
+
 fn membership_unavailable_evidence(
     symbols: &[String],
     start_date: &str,

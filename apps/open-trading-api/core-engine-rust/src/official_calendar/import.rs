@@ -650,7 +650,11 @@ pub fn expires(e: &MarketCalendarEntry) -> Option<i64> {
         .filter(|at| *at > now.timestamp() && e.state != CalendarState::Unverified);
     Some(expiry.map_or(midnight, |at| at.min(midnight)))
 }
-pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) {
+pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) -> Result<()> {
+    let stop = || root.to_str().is_some_and(crate::candle_store::collection_gate::is_shutting_down);
+    if stop() {
+        return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+    }
     let bundle = l
         .entries
         .iter()
@@ -672,7 +676,10 @@ pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) {
     }
     let now = Utc::now();
     let mut retained = BTreeMap::new();
-    for e in l.entries.iter_mut().filter(|e| tagged(e)) {
+    for (index, e) in l.entries.iter_mut().filter(|e| tagged(e)).enumerate() {
+        if index % 64 == 0 && stop() {
+            return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+        }
         let expected = (|| -> Result<MarketCalendarEntry> {
             let p = e.proof.official.as_ref().context("import proof absent")?;
             let want = match e.proof.kind.as_str() {
@@ -714,6 +721,7 @@ pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) {
             }
         }
     }
+    Ok(())
 }
 
 pub fn windows(e: &MarketCalendarEntry, c: &Contract) -> Result<Vec<Window>> {

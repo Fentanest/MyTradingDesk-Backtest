@@ -177,7 +177,7 @@ fn f2_held_revoked_year_omitted_then_republished_recovers_krx() {
     );
     // Rust replay agrees: a missing downgraded year stays unverified.
     let mut replayed = revoked.clone();
-    replay(&root, &mut replayed);
+    replay(&root, &mut replayed).unwrap();
     unverified_row(find(&replayed, "krx", "20261116"));
     unverified_row(find(&replayed, "krx", "20261117"));
     unverified_row(find(&replayed, "krx", "20261118"));
@@ -229,7 +229,7 @@ fn f2_held_revoked_year_omitted_then_republished_recovers_krx() {
     assert_eq!(boundary.windows[1].end, "15:20:00");
     // Both layers verify the recovered ledger without a false unverified row.
     let mut replayed = recovered.clone();
-    replay(&root, &mut replayed);
+    replay(&root, &mut replayed).unwrap();
     for day in ["20261116", "20261117", "20270104"] {
         let e = find(&replayed, "krx", day);
         assert_eq!(e.state, CalendarState::ConfirmedOpen, "{day}");
@@ -298,7 +298,7 @@ fn f2_us_peer_partial_recovery_stays_fail_closed_until_both_venues_valid() {
     let partial = ledger::read_market_calendar_inputs(root.to_str().unwrap()).unwrap();
     unverified_row(find_group(&partial, "us", "regular", "20261116"));
     let mut replayed = partial.clone();
-    replay(&root, &mut replayed);
+    replay(&root, &mut replayed).unwrap();
     unverified_row(find_group(&replayed, "us", "regular", "20261116"));
 
     // Both peers valid: the exact US date returns.
@@ -321,7 +321,7 @@ fn f2_us_peer_partial_recovery_stays_fail_closed_until_both_venues_valid() {
     let generation4 = text(&state["current"]["bundle"]).to_string();
     assert!(state["pending_downgrades"].as_object().unwrap().is_empty());
     let mut recovered = ledger::read_market_calendar_inputs(root.to_str().unwrap()).unwrap();
-    replay(&root, &mut recovered);
+    replay(&root, &mut recovered).unwrap();
     let us = find_group(&recovered, "us", "regular", "20261116");
     assert_eq!(us.state, CalendarState::ConfirmedOpen);
     assert!(us.boundary_overrides.is_none());
@@ -389,7 +389,7 @@ fn f2_normal_omitted_year_survives_many_prunes_with_exact_v2_projection() {
         let special = find(&l, "krx", "20261117");
         assert!(special.boundary_overrides.is_some(), "G{i} lost special overrides");
         let mut replayed = l.clone();
-        replay(&root, &mut replayed);
+        replay(&root, &mut replayed).unwrap();
         for d in ["20261116", "20261117"] {
             assert_eq!(
                 find(&replayed, "krx", d).state,
@@ -484,7 +484,7 @@ fn f2_frozen_history_wins_over_excluded_and_conflicting_public_2025() {
     }
     // Replay keeps the frozen authority and never adopts the public 2025 rows.
     let mut replayed = l.clone();
-    replay(&root, &mut replayed);
+    replay(&root, &mut replayed).unwrap();
     assert_eq!(find(&replayed, "krx", "20251230").state, CalendarState::ConfirmedOpen);
     assert_eq!(find(&replayed, "nxt", "20250818").state, CalendarState::ConfirmedClosed);
     assert_eq!(

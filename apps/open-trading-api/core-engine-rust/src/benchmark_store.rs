@@ -242,16 +242,7 @@ mod tests {
 
     #[test]
     fn n13_f4_benchmark_and_candle_share_retained_and_pinned_budget() {
-        let name = format!("n13-f4-{}-{:x}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap());
         let root = crate::test_temp::TestTempDir::new("n13-f4");
-        // The cache charges two copies of the benchmark view string. Preserve
-        // the original payload headroom exactly when TMPDIR has a longer path.
-        let old_path_bytes = PathBuf::from("/tmp").join(&name).to_string_lossy().len();
-        let path_delta = root.to_string_lossy().len() as isize - old_path_bytes as isize;
-        let limit = (1_200_isize + 2 * path_delta) as usize;
-        let budget = crate::candle_cache_budget::SharedCandleBudget::with_limits(limit, 0, limit);
-        let candles = crate::candle::CandleStore::with_budget(budget.clone());
-        let cache = crate::historical_reader::HistoricalCandleCache::with_budget(budget.clone());
         let path = csv_path(root.to_str().unwrap(), "krx", "1d", "kospi").unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
@@ -262,9 +253,35 @@ mod tests {
         .unwrap();
         let data_root = root.to_str().unwrap();
         let candle = Candle::new(1, 1.0, 1.0, 1.0, 1.0, 1.0);
+        std::fs::write(&path, "1704153600,100,100,100,100,10\n").unwrap();
+        // The cache honestly charges its bookkeeping, which depends on the temp
+        // path length and struct sizes. Measure the real charge of each entry
+        // against roomy probe budgets, then size the shared limit to fit
+        // exactly one candle entry plus the benchmark entry, so a second candle
+        // entry must evict.
+        let candle_entry_bytes = {
+            let probe = crate::candle_cache_budget::SharedCandleBudget::with_limits(1 << 20, 0, 1 << 20);
+            let store = crate::candle::CandleStore::with_budget(probe.clone());
+            store.put("A", vec![candle]).unwrap();
+            probe.metrics().charged_bytes
+        };
+        let bench_entry_bytes = {
+            let probe = crate::candle_cache_budget::SharedCandleBudget::with_limits(1 << 20, 0, 1 << 20);
+            let probe_cache = crate::historical_reader::HistoricalCandleCache::with_budget(probe.clone());
+            assert_eq!(
+                read(&probe_cache, data_root, "krx", "1d", "kospi").unwrap().len(),
+                1
+            );
+            probe.metrics().charged_bytes
+        };
+        assert!(candle_entry_bytes > 0 && bench_entry_bytes > 0);
+        let limit = candle_entry_bytes + bench_entry_bytes;
+        assert!(limit >= bench_entry_bytes && limit < 2 * candle_entry_bytes + bench_entry_bytes);
+        let budget = crate::candle_cache_budget::SharedCandleBudget::with_limits(limit, 0, limit);
+        let candles = crate::candle::CandleStore::with_budget(budget.clone());
+        let cache = crate::historical_reader::HistoricalCandleCache::with_budget(budget.clone());
         candles.put("A", vec![candle]).unwrap();
         let pinned = candles.get("A").unwrap();
-        std::fs::write(&path, "1704153600,100,100,100,100,10\n").unwrap();
         assert_eq!(
             read(&cache, data_root, "krx", "1d", "kospi").unwrap().len(),
             1

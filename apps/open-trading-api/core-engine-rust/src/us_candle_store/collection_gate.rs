@@ -14,7 +14,23 @@ pub(super) use crate::candle_store::collection_gate::max_inflight_cap as cap;
 #[error("collectors_paused")]
 pub(super) struct CollectorsPaused;
 
-static ACTIVE: LazyLock<Mutex<HashMap<PathBuf, TrSlotPool>>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct PoolState {
+    pool: TrSlotPool,
+    changed: Arc<tokio::sync::Notify>,
+}
+static ACTIVE: LazyLock<Mutex<HashMap<PathBuf, PoolState>>> = LazyLock::new(Default::default);
+
+/// Wakes waiters the moment a slot is released or a queued ticket is cancelled.
+pub(super) fn changed(root: &str) -> Arc<tokio::sync::Notify> {
+    ACTIVE
+        .lock()
+        .unwrap()
+        .entry(canonical_root_path(root))
+        .or_default()
+        .changed
+        .clone()
+}
 pub(super) struct Ticket {
     root: PathBuf,
     id: u64,
@@ -28,8 +44,7 @@ impl Ticket {
     pub(super) fn new(root: &str, period: &str) -> Self {
         let root = canonical_root_path(root);
         let mut all = ACTIVE.lock().unwrap();
-        let pool = all.entry(root.clone()).or_default();
-        let id = pool.enqueue();
+        let id = all.entry(root.clone()).or_default().pool.enqueue();
         Self {
             root,
             id,
@@ -38,7 +53,7 @@ impl Ticket {
     }
     pub(super) fn enter(&self, healthy: usize) -> Option<Slot> {
         let mut all = ACTIVE.lock().unwrap();
-        let pool = all.get_mut(&self.root).unwrap();
+        let pool = &mut all.get_mut(&self.root).unwrap().pool;
         let cap = max_inflight_cap();
         if pool.try_admit(self.id, self.tr, cap, Some(healthy.min(cap))) {
             Some(Slot {
@@ -52,22 +67,18 @@ impl Ticket {
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
-        ACTIVE
-            .lock()
-            .unwrap()
-            .get_mut(&self.root)
-            .unwrap()
-            .cancel(self.id);
+        let mut all = ACTIVE.lock().unwrap();
+        let state = all.get_mut(&self.root).unwrap();
+        state.pool.cancel(self.id);
+        state.changed.notify_waiters();
     }
 }
 impl Drop for Slot {
     fn drop(&mut self) {
-        ACTIVE
-            .lock()
-            .unwrap()
-            .get_mut(&self.root)
-            .unwrap()
-            .release(self.tr);
+        let mut all = ACTIVE.lock().unwrap();
+        let state = all.get_mut(&self.root).unwrap();
+        state.pool.release(self.tr);
+        state.changed.notify_waiters();
     }
 }
 tokio::task_local! { static ADMITTED: (); static DEADLINE: Option<std::time::Instant>; }
@@ -85,12 +96,17 @@ pub(super) async fn enter(state: &EngineState, period: &str) -> Result<Option<Sl
         return Ok(None);
     }
     let ticket = Ticket::new(&state.data_root, period);
+    let changed = changed(&state.data_root);
     let deadline = DEADLINE
         .try_with(|d| *d)
         .ok()
         .flatten()
         .unwrap_or_else(|| std::time::Instant::now() + backfill_leg_budget(period).0);
     loop {
+        // Register before the admission attempt so a release in between is not lost.
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         anyhow::ensure!(
             std::time::Instant::now() < deadline,
             "collection_window_exceeded"
@@ -106,12 +122,17 @@ pub(super) async fn enter(state: &EngineState, period: &str) -> Result<Option<Sl
         if let Some(slot) = ticket.enter(healthy) {
             return Ok(Some(slot));
         }
-        tokio::time::sleep(
-            deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .min(std::time::Duration::from_secs(1)),
-        )
-        .await;
+        tokio::select! {
+            _ = &mut notified => {}
+            _ = shutdown_gate::wait_for_shutdown(&state.data_root) => {
+                return Err(shutdown_gate::ShuttingDown.into());
+            }
+            _ = tokio::time::sleep(
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_secs(1)),
+            ) => {}
+        }
     }
 }
 pub(super) fn coordinate(root: &str, leg: &UpdateLeg) -> Arc<tokio::sync::Mutex<()>> {

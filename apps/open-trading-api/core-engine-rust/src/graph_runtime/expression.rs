@@ -306,38 +306,58 @@ pub(crate) fn historical_session_series(
     }).collect()
 }
 
+fn describe_token(token: &Token) -> String {
+    match token {
+        Token::Number(v) => format!("number `{v}`"),
+        Token::String(v) => format!("string \"{v}\""),
+        Token::Ident(v) => format!("`{v}`"),
+        Token::LParen => "`(`".into(),
+        Token::RParen => "`)`".into(),
+        Token::LBracket => "`[`".into(),
+        Token::RBracket => "`]`".into(),
+        Token::Comma => "`,`".into(),
+        Token::Op(op) => format!("`{op}`"),
+    }
+}
+
 fn tokenize(input: &str) -> Result<Vec<Token>, String> {
-    let mut out = Vec::new();
+    Ok(tokenize_spanned(input)?.into_iter().map(|(token, _)| token).collect())
+}
+
+/// Tokens paired with their starting character position (0-based) in `input`.
+fn tokenize_spanned(input: &str) -> Result<Vec<(Token, usize)>, String> {
+    let mut out: Vec<(Token, usize)> = Vec::new();
     let chars = input.chars().collect::<Vec<_>>();
     let mut index = 0usize;
     while index < chars.len() {
         let current = chars[index];
+        let tok_start = index;
         if current.is_whitespace() {
             index += 1;
             continue;
         }
         if current == '(' {
-            out.push(Token::LParen);
+            out.push((Token::LParen, tok_start));
             index += 1;
             continue;
         }
         if current == ')' {
-            out.push(Token::RParen);
+            out.push((Token::RParen, tok_start));
             index += 1;
             continue;
         }
         if current == '[' {
-            out.push(Token::LBracket);
+            out.push((Token::LBracket, tok_start));
             index += 1;
             continue;
         }
         if current == ']' {
-            out.push(Token::RBracket);
+            out.push((Token::RBracket, tok_start));
             index += 1;
             continue;
         }
         if current == ',' {
-            out.push(Token::Comma);
+            out.push((Token::Comma, tok_start));
             index += 1;
             continue;
         }
@@ -348,9 +368,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 index += 1;
             }
             if index >= chars.len() {
-                return Err("unterminated string literal".to_string());
+                return Err(format!("unterminated string literal starting at position {tok_start}"));
             }
-            out.push(Token::String(chars[start..index].iter().collect()));
+            out.push((Token::String(chars[start..index].iter().collect()), tok_start));
             index += 1;
             continue;
         }
@@ -358,7 +378,8 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             || current == '.'
             || (current == '-'
                 && index + 1 < chars.len()
-                && (chars[index + 1].is_ascii_digit() || chars[index + 1] == '.'))
+                && (chars[index + 1].is_ascii_digit() || chars[index + 1] == '.')
+                && prev_allows_unary(out.last().map(|(token, _)| token)))
         {
             let start = index;
             index += 1;
@@ -368,8 +389,8 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             let raw = chars[start..index].iter().collect::<String>();
             let number = raw
                 .parse::<f64>()
-                .map_err(|_| format!("invalid number: {raw}"))?;
-            out.push(Token::Number(number));
+                .map_err(|_| format!("invalid number `{raw}` at position {tok_start}"))?;
+            out.push((Token::Number(number), tok_start));
             continue;
         }
 
@@ -390,7 +411,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 _ => None,
             };
             if let Some(op) = op {
-                out.push(Token::Op(op));
+                out.push((Token::Op(op), tok_start));
                 index += 2;
                 continue;
             }
@@ -407,7 +428,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             _ => None,
         };
         if let Some(op) = one {
-            out.push(Token::Op(op));
+            out.push((Token::Op(op), tok_start));
             index += 1;
             continue;
         }
@@ -423,17 +444,36 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                     break;
                 }
             }
-            out.push(Token::Ident(chars[start..index].iter().collect()));
+            let word: String = chars[start..index].iter().collect();
+            // Lowercase word aliases normalize to the symbolic operators so a
+            // single AST/precedence applies (`not`/`!` > comparison > `and`/`&&` > `or`/`||`).
+            let token = match word.as_str() {
+                "and" => Token::Op("&&"),
+                "or" => Token::Op("||"),
+                "not" => Token::Op("!"),
+                _ => Token::Ident(word),
+            };
+            out.push((token, tok_start));
             continue;
         }
 
-        return Err(format!("unexpected token: {current}"));
+        return Err(format!("unexpected token `{current}` at position {tok_start}"));
     }
     Ok(out)
 }
 
+/// A `-` starts a negative literal / unary minus only where an operand is
+/// expected; after an operand it is binary subtraction (`close-1`).
+fn prev_allows_unary(prev: Option<&Token>) -> bool {
+    matches!(
+        prev,
+        None | Some(Token::LParen | Token::LBracket | Token::Comma | Token::Op(_))
+    )
+}
+
 struct Parser {
     tokens: Vec<Token>,
+    spans: Vec<usize>,
     index: usize,
 }
 
@@ -694,17 +734,34 @@ pub(crate) fn observed_series_dependencies(
     indicator_aliases: &HashSet<String>,
     max_history: usize,
 ) -> Result<ObservedSeriesDependencies, String> {
-    let tokens = tokenize(input)?;
-    let mut parser = Parser::new(tokens);
-    let expr = parser.parse()?;
+    let expr = Parser::from_input(input)?.parse_complete()?;
     let mut out = ObservedSeriesDependencies::default();
     collect_observed_dependencies(&expr, 0, params, indicator_aliases, max_history, &mut out);
     Ok(out)
 }
 
 impl Parser {
-    fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, index: 0 }
+    fn from_input(input: &str) -> Result<Self, String> {
+        let spanned = tokenize_spanned(input)?;
+        let (tokens, spans) = spanned.into_iter().unzip();
+        Ok(Self { tokens, spans, index: 0 })
+    }
+
+    /// Describe the token at `index` (or end of input) with its position.
+    fn describe(&self, index: usize) -> String {
+        match self.tokens.get(index) {
+            Some(token) => format!("{} at position {}", describe_token(token), self.spans[index]),
+            None => "end of expression".to_string(),
+        }
+    }
+
+    /// Parse a whole expression; any leftover token is an error, never ignored.
+    fn parse_complete(&mut self) -> Result<Expr, String> {
+        let expr = self.parse()?;
+        if self.index < self.tokens.len() {
+            return Err(format!("unexpected trailing {}", self.describe(self.index)));
+        }
+        Ok(expr)
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -865,6 +922,7 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
+        let at = self.index;
         match self.next() {
             Some(Token::Number(value)) => Ok(Expr::Literal(Value::from(value))),
             Some(Token::String(value)) => Ok(Expr::Literal(Value::String(value))),
@@ -882,19 +940,21 @@ impl Parser {
                             break;
                         }
                     }
+                    let close_at = self.index;
                     match self.next() {
                         Some(Token::RParen) => Ok(Expr::Call { name, args }),
-                        other => Err(format!("expected ')', got {:?}", other)),
+                        _ => Err(format!("expected `)`, got {}", self.describe(close_at))),
                     }
                 } else if matches!(self.peek(), Some(Token::LBracket)) {
                     self.next();
                     let index = self.parse()?;
+                    let close_at = self.index;
                     match self.next() {
                         Some(Token::RBracket) => Ok(Expr::Indexed {
                             base: name,
                             index: Box::new(index),
                         }),
-                        other => Err(format!("expected ']', got {:?}", other)),
+                        _ => Err(format!("expected `]`, got {}", self.describe(close_at))),
                     }
                 } else {
                     Ok(Expr::Symbol(name))
@@ -902,12 +962,13 @@ impl Parser {
             }
             Some(Token::LParen) => {
                 let expr = self.parse()?;
+                let close_at = self.index;
                 match self.next() {
                     Some(Token::RParen) => Ok(expr),
-                    other => Err(format!("expected ')', got {:?}", other)),
+                    _ => Err(format!("expected `)`, got {}", self.describe(close_at))),
                 }
             }
-            other => Err(format!("unexpected token: {:?}", other)),
+            _ => Err(format!("unexpected {}", self.describe(at))),
         }
     }
 }
@@ -1400,10 +1461,13 @@ fn eval_expr(expr: &Expr, ctx: &ExpressionContext<'_>) -> Result<Value, String> 
     }
 }
 
+/// Validate that `raw` tokenizes and parses completely (no leftover tokens).
+pub fn validate_expression(raw: &str) -> Result<(), String> {
+    Parser::from_input(raw)?.parse_complete().map(|_| ())
+}
+
 pub fn eval_to_value(input: &str, ctx: &ExpressionContext<'_>) -> Result<Value, String> {
-    let tokens = tokenize(input)?;
-    let mut parser = Parser::new(tokens);
-    let expr = parser.parse()?;
+    let expr = Parser::from_input(input)?.parse_complete()?;
     eval_expr(&expr, ctx)
 }
 
@@ -1851,5 +1915,55 @@ mod tests {
         let candles = orb_us_bars((4, 0), 20, 500.0, 1);
         // Korean session: untouched, the first bar of the day is the start.
         assert_eq!(orb_value("J", "Asia/Seoul", &candles, 19, true).as_f64(), Some(505.0));
+    }
+
+    fn f1_ctx() -> ExpressionContext<'static> {
+        // close = 12 (see sample_context); `rsi` is a plain state number here.
+        let mut ctx = sample_context();
+        let mut state = ctx.state.clone();
+        state.insert("rsi".to_string(), serde_json::json!(25.0));
+        state.insert("rsi_high".to_string(), serde_json::json!(80.0));
+        ctx.state = Box::leak(Box::new(state));
+        ctx
+    }
+
+    #[test]
+    fn f1_word_aliases_evaluate_both_sides() {
+        let ctx = f1_ctx();
+        assert!(eval_to_bool("close > 1 and state.rsi < 30", &ctx).unwrap());
+        assert!(!eval_to_bool("close > 1 and state.rsi_high < 30", &ctx).unwrap());
+        assert!(eval_to_bool("close < 1 or state.rsi < 30", &ctx).unwrap());
+        assert!(eval_to_bool("not close < 1", &ctx).unwrap());
+        // `and` binds tighter than `or`.
+        assert!(eval_to_bool("close > 1 or close < 1 and close < 0", &ctx).unwrap());
+    }
+
+    #[test]
+    fn f1_trailing_or_unknown_tokens_are_rejected_with_position() {
+        for (input, needle) in [
+            ("close > 1 foo state.rsi < 30", "position 10"),
+            ("close > 1 and", "end of expression"),
+            ("close > 1 2", "position 10"),
+            ("close > 1 )", "position 10"),
+            ("close > 1 # 2", "position 10"),
+            ("(close > 1", "end of expression"),
+            ("max(1, 2", "end of expression"),
+            ("close[0", "end of expression"),
+        ] {
+            let error = validate_expression(input).expect_err(input);
+            assert!(error.contains(needle), "{input}: {error}");
+        }
+        assert!(validate_expression("close > 1 foo").unwrap_err().contains("`foo`"));
+    }
+
+    #[test]
+    fn f1_minus_after_operand_is_subtraction() {
+        let ctx = sample_context(); // close = 12, open = 10
+        assert!(eval_to_bool("close-1 == 11", &ctx).unwrap());
+        assert!(eval_to_bool("(close+open)-1 == 21", &ctx).unwrap());
+        assert!(eval_to_bool("close[0]-1 == 11", &ctx).unwrap());
+        assert!(eval_to_bool("-1 + close == 11", &ctx).unwrap());
+        assert!(eval_to_bool("close - -1 == 13", &ctx).unwrap());
+        assert!(eval_to_bool("max(-1, close-1) == 11", &ctx).unwrap());
     }
 }
