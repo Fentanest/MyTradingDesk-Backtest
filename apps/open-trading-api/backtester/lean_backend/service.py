@@ -226,7 +226,8 @@ def build_backtest_assumptions(
         "market": "us" if market == "us" else "kr",
         "session": (request.order_window or "regular") if market == "us" else "J",
         **({
-            "input_minute_mode": "chronological_pre_reg_after",
+            "input_minute_mode": ("chronological_with_daytime" if request.order_window == "daytime"
+                                  else "chronological_pre_reg_after"),
             "input_contract_version": 2,
             "order_window": request.order_window,
         } if request.uses_chronological_minutes else {}),
@@ -834,15 +835,17 @@ class LeanBacktestService:
         except ValueError as exc:
             raise LeanBacktestError(str(exc)) from exc
         token = current.set(gaps)
-        from .equity_data import execution_as_of
+        from .equity_data import execution_as_of, execution_order_window
         from .preroll import current as preroll
         preroll_token = preroll.set(None)
         as_of_token = execution_as_of.set(datetime.now(UTC))
+        window_token = execution_order_window.set(request.order_window)
         try:
             result = await self._perform_backtest_with_input(job_id, request)
             result['provider_gaps'] = gaps.result()
             return result
         finally:
+            execution_order_window.reset(window_token)
             execution_as_of.reset(as_of_token)
             preroll.reset(preroll_token)
             current.reset(token)
@@ -1646,7 +1649,7 @@ class LeanBacktestService:
                         "symbols": ",".join(request.symbols),
                         "start_date": request.start_date,
                         "end_date": request.end_date,
-                        "initial_capital": str(int(request.initial_capital)),
+                        "initial_capital": str(request.initial_capital),
                         "commission_rates": json.dumps(costs.commission_rates),
                         "sell_tax_schedule": json.dumps(costs.sell_tax_schedule),
                         "us_sell_fees": json.dumps(costs.us_sell_fees),

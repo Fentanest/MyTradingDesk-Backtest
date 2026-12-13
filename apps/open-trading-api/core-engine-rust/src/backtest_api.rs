@@ -422,12 +422,9 @@ pub(crate) async fn backtest_run(
             "message": "호가 기준 체결에는 시각별 호가 데이터가 필요합니다. 데이터를 추가하거나 체결 방식을 변경해 주세요."
         }));
     }
-    if req.portfolio_allocation.trim() == "equal_rebalance" {
-        return Json(json!({"success": false, "message": EQUAL_REBALANCE_BLOCKED}));
-    }
-    if !matches!(req.portfolio_allocation.as_str(), "equal_static") {
+    if !matches!(req.portfolio_allocation.as_str(), "equal_static" | "equal_rebalance") {
         return Json(
-            json!({"success": false, "message": "자본 배분 방식을 균등 고정으로 선택해 주세요."}),
+            json!({"success": false, "message": "자본 배분 방식을 균등 고정 또는 주기적 균등 리밸런싱으로 선택해 주세요."}),
         );
     }
     if let Some(fraction) = req.oos_fraction {
@@ -690,8 +687,6 @@ pub(crate) async fn backtest_run(
     enqueue_backtest_job(state, request, buy, sell, graph_plan, input_settings)
 }
 
-/// 주기적 균등 리밸런싱은 원장 점검 완료 전까지 모든 실행 경로에서 막는다.
-pub(crate) const EQUAL_REBALANCE_BLOCKED: &str = "주기적 균등 리밸런싱은 포트폴리오 원장 점검 완료 전까지 일시적으로 사용할 수 없습니다. 균등 고정 방식을 선택해 주세요.";
 const OOS_FRACTION_INVALID: &str = "검증 구간 비율은 0.05 이상 0.9 이하의 숫자로 입력해 주세요.";
 pub(crate) const SESSION_CONTEXT_REQUIRED: &str = "거래 시간대 조건을 사용하는 전략은 거래 시간대를 선택해 주세요.";
 
@@ -1949,14 +1944,15 @@ mod response_tests {
     }
 
     #[tokio::test]
-    async fn equal_rebalance_and_invalid_validation_fraction_are_refused_in_plain_korean() {
-        for message in [EQUAL_REBALANCE_BLOCKED, OOS_FRACTION_INVALID, SESSION_CONTEXT_REQUIRED] {
+    async fn invalid_rebalance_period_and_validation_fraction_are_refused_in_plain_korean() {
+        for message in [OOS_FRACTION_INVALID, SESSION_CONTEXT_REQUIRED] {
             assert!(is_user_sentence(message), "{message}");
         }
-        let blocked = rejected_response(json!({"portfolio_allocation": "equal_rebalance", "rebalance_every_bars": 5})).await;
-        assert_eq!(blocked, json!({"success": false, "message": EQUAL_REBALANCE_BLOCKED}));
-        let padded = rejected_response(json!({"portfolio_allocation": " equal_rebalance ", "rebalance_every_bars": 5})).await;
-        assert_eq!(padded, json!({"success": false, "message": EQUAL_REBALANCE_BLOCKED}));
+        let zero = rejected_response(json!({"portfolio_allocation": "equal_rebalance", "rebalance_every_bars": 0, "commission_rate": 0.0})).await;
+        assert_eq!(zero, json!({"success": false, "message": "재배분 주기는 1개 이상의 캔들로 설정해 주세요."}));
+        let unknown = rejected_response(json!({"portfolio_allocation": " equal_rebalance ", "rebalance_every_bars": 5})).await;
+        assert_eq!(unknown["success"], json!(false));
+        assert!(unknown["message"].as_str().unwrap().contains("자본 배분 방식"));
         for fraction in [0.0, 0.04, 0.91, 1.5, -0.1] {
             let refused = rejected_response(json!({"oos_fraction": fraction, "commission_rate": 0.0})).await;
             assert_eq!(refused, json!({"success": false, "message": OOS_FRACTION_INVALID}), "{fraction}");

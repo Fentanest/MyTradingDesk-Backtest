@@ -21,7 +21,7 @@ def test_fixture_generated_signals(name):
     conditions = schema.entry.conditions
     spec = raw['metadata']['u2']
     history, previous = {}, {}
-    stub = SimpleNamespace(prev_values={'s': previous})
+    stub = SimpleNamespace(prev_values={'s': previous}, indicators={'s': {}})
     stub._bar_ago = lambda symbol, var, back: history[var][-back] if len(history.get(var, [])) >= back else None
     for bar, close in enumerate(spec['close']):
         values = {'close': float('nan') if close == 'missing' else close, 'price': float('nan') if close == 'missing' else close,

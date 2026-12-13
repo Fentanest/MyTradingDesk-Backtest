@@ -316,6 +316,16 @@ impl RunRequest {
             .filter(|value| *value != crate::us_session::CLOSED)
     }
 
+    /// US minute input mode (D528). A `daytime` order window feeds the 주간거래 bars
+    /// into the indicators too; every other window keeps pre/regular/after only.
+    pub fn us_minute_input_mode(&self) -> &'static str {
+        if self.order_window() == Some(crate::us_session::DAYTIME) {
+            "chronological_with_daytime"
+        } else {
+            "chronological_pre_reg_after"
+        }
+    }
+
     pub fn session_label(&self) -> String {
         if self.is_us() {
             self.order_window()

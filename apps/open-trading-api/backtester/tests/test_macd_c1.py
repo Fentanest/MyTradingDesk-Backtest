@@ -50,7 +50,7 @@ def test_generated_macd_c1_full_window_and_signal_independence(signal):
         exec(crossing,scope);crosses.append(scope['entry_signal']);exec(previous,scope)
         # The private Signal line cannot hold the whole strategy behind its
         # IsReady once this custom indicator owns the C1 readiness definition.
-        if i==44:assert not eval(compile(ast.Expression(guard.test),'<actual readiness>','eval'),scope)
+        if i==44:assert eval(compile(ast.Expression(guard.value),'<actual readiness>','eval'),scope)
     assert crosses[44] is False
     assert crosses[63] is True
     assert generator._generate_indicator_init()[1]==45

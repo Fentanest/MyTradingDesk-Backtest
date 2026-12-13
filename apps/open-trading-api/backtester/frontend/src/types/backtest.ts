@@ -174,7 +174,7 @@ export interface BacktestResult {
     interval: string;
     market: "kr" | "us";
     session: "J" | "NX" | "UN" | UsOrderWindow;
-    input_minute_mode?: "chronological_pre_reg_after";
+    input_minute_mode?: "chronological_pre_reg_after" | "chronological_with_daytime";
     input_contract_version?: 2;
     order_window?: UsOrderWindow | null;
     venue: string;

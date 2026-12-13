@@ -102,11 +102,12 @@ def _algorithm_method(code, name):
 
 
 def _ready_guard(method):
-    return next(n for n in ast.walk(method) if isinstance(n, ast.If)
-                and isinstance(n.test, ast.UnaryOp) and isinstance(n.test.op, ast.Not)
-                and isinstance(n.test.operand, ast.Call) and isinstance(n.test.operand.func, ast.Name)
-                and n.test.operand.func.id == 'all'
-                and any(isinstance(item, ast.Constant) and item.value == 'IsReady' for item in ast.walk(n.test)))
+    """The readiness flag assignment (B6: a flag, never a `continue` that skips prev/history)."""
+    return next(n for n in ast.walk(method) if isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == 'indicators_ready' for t in n.targets)
+                and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name)
+                and n.value.func.id == 'all'
+                and any(isinstance(item, ast.Constant) and item.value == 'IsReady' for item in ast.walk(n.value)))
 
 
 @pytest.mark.parametrize('indicator,helper', [('higher_tf_ema','higher_ema'), ('higher_tf_rsi_regime','higher_rsi')])
@@ -159,14 +160,14 @@ def test_custom_observed_price_is_separate_from_first_ready_cross_history():
     def program(mode):
         guard = copy.deepcopy(gate)
         updates = generator._generate_indicator_values(updates_only=True)
-        if mode == 'legacy_public':
-            guard.body.insert(0,ast.parse("self.prev_values[symbol]['price'] = price").body[0])
-        elif mode == 'strategy_history_input':
+        if mode == 'strategy_history_input':
             updates = updates.replace("            self.prev_values[symbol]['__custom_price_None'] = price\n", "")
+        # Signal evaluation only is gated by the flag; prev/history updates always run.
+        evaluation = '\n'.join([textwrap.dedent(generator._generate_condition(schema.entry,'entry')),
+            "trace.append((entry_signal, self.indicators[symbol]['counter'], self.prev_values[symbol].get('price')))"])
         sections = [updates, ast.unparse(guard),
                     generator._generate_indicator_values(include_updates=False),
-                    generator._generate_condition(schema.entry,'entry'),
-                    "trace.append((entry_signal, self.indicators[symbol]['counter'], self.prev_values[symbol].get('price')))",
+                    'if indicators_ready:\n' + textwrap.indent(textwrap.dedent(evaluation), '    '),
                     generator._generate_prev_update()]
         body = '\n'.join(textwrap.indent(textwrap.dedent(section),'        ') for section in sections)
         source = 'def evaluate(self, symbol, bar, price):\n    trace = []\n    for _ in [0]:\n'+body+'\n    return trace\n'
@@ -193,9 +194,11 @@ def test_custom_observed_price_is_separate_from_first_ready_cross_history():
             previous.append(runtime.prev_values['s'].get('price'))
             observed.append(runtime.prev_values['s'].get('__custom_price_None'))
         return results, previous, observed
-    assert trace('current') == ([[],[],[(False,2,None)]],[None,None,101.],[98.,99.,101.])
-    assert trace('legacy_public') == ([[],[],[(True,2,99.)]],[98.,99.,101.],[98.,99.,101.])
-    assert trace('strategy_history_input') == ([[],[],[(False,0,None)]],[None,None,101.],[None,None,None])
+    # B6: the price cross history is recorded on every bar, so the first ready bar sees the
+    # real previous close (99 -> 101 crosses 100) while a not-ready indicator never feeds
+    # a fake previous value (see test_unready_indicator_never_records_previous_value).
+    assert trace('current') == ([[],[],[(True,2,99.)]],[98.,99.,101.],[98.,99.,101.])
+    assert trace('strategy_history_input') == ([[],[],[(True,0,99.)]],[98.,99.,101.],[None,None,None])
 
 
 @pytest.mark.parametrize('mutation', [None,'drop_pair','finite_count','nonfinite','unequal','empty','seen','exit','indicator','scripts_missing','scripts_failed'])

@@ -4,6 +4,12 @@
 - Claude: 공용 세션 거래일 키 `session_day_key`/`IndicatorEvalContext`(`indicator_context.rs`)와 분봉 재현 규칙표(`c1_preparation/requirements.rs`: `MAX_BARS=2048`, `MinuteLine` B_min/B_max, 수렴 공식, `W_htf`)를 신설하고 BT 전략 검증(`prepare_strategy`)에서 `MAX_BARS` 초과·`higher_tf` 묶음 > 최단 거래일·Legacy 분봉 obv/다이버전스/상위봉을 한국어 사유로 거절한다. `supercycle_*`·`adaptive_exit_*`·`rsi_regime_*`·`atr_trailing_stop`·`apo`·`keltner_*` 등은 명시 수렴 공식으로 허용하고(15분 프리셋 346건 보호), 공식이 없는 재귀 지표(`sar`·`kama` 등)는 BT가 전체 이력으로 계산하므로 거절하지 않고 `Unconfirmed`로만 표시한다(WTS Phase B 판단). 한국 분봉 거래일 길이는 요청 venue(KRX 330/390, NXT·통합 580/720)로 고른다.
 - Claude: LEAN 생성기가 같은 정의를 `minute_defs.py`로 실어 주 봉 분봉 지표에 쓴다. Rust↔Python은 `contracts/fixtures/minute-reproducibility-v1.json` 해시로 교차 고정한다. 분봉 다이버전스는 LEAN Python에서 지표당 약 80µs/봉(KR 1분 1년 약 8초, US 약 20초)이라 자동 배정은 Rust로 보낸다(명시 `engine=lean`은 그대로 LEAN). 미장 LEAN 분봉은 끝 라벨이라 `SessionOBV`·`MinuteHigherTf`가 주기 폭만큼 앞당겨 거래일을 정한다. Rust 단일 커서 평가는 조건이 읽는 과거 오프셋까지만 divergence를 계산해(`tail_offsets`) 봉마다 접두 전체를 재시드하던 O(N²·W)를 없앴다.
 
+## 미출고 — BT 엔진 정확성 Slice 2 (#89·#90·#106, 2026-12-12)
+
+- Claude: `equal_rebalance` 를 사후 곡선 스케일링 대신 단일 공유 현금 풀의 통합 타임스텝 원장(`PortfolioLedger`)으로 실행한다. `Full` 진입은 총자산÷종목 수로 상한하고, 리밸런싱은 보유·진입 가능 종목만 2패스(매도→매수)로 일반 체결과 같은 헬퍼(호가·참여율·수수료·세금)로 체결하며, 반올림 전 `i128` 원장 항등식을 단위 시험으로 단언한다. `equal_static` 은 종목별 독립 슬리브 그대로다. Slice 1 임시 차단은 해제했고 `rebalance_every_bars == 0` 거절과 LEAN 거절은 유지한다.
+- Claude: Rust↔LEAN 파리티 — 비손절 매도의 시가 갭 체결 제거(`STOP_LOSS` 만 시가)와 `TERMINAL_LIQUIDATION` 사유, `order_book` 최대 체결 가능 수량·peak/trough 초기화·호가 누락 신호 경고, LEAN `IsReady`/`series_ready_check` `continue` 제거와 지표별 보호, 소수점 `SetCash`·다종목 슬리브·손절 시가 갭 `CustomFillModel`.
+- Claude: D528 미장 분봉 `daytime` 주문창은 주간 봉을 지표 입력에 포함(`chronological_with_daytime`, 주말 closed 제외)하고 그 밖의 창은 주간 제외를 유지한다. 공용 형제 계약 `us-minute-daytime-inclusion-contract.json`(L7 WTS와 바이트 동일)을 배치하고 드리프트 검사에 `supersedes` 교차 검증을 추가했다. 기존 v1 계약 파일은 그대로이며 v1 시험은 대체된 `daytime` 창을 건너뛰고 주말 closed 행을 제외한다. 정식 검수·통합 대기.
+
 ## 미출고 — BT-DEGATE W3C 보완 (2026-11-11)
 
 - Codx: 구 수집 요청을 재개할 때 남은 스테이징 행을 기존 제품 writer로 먼저 병합해 앞 페이지를 보존한다. 검증·단일 작성자·provenance·원자 WAL과 공급자 커서는 유지한다.

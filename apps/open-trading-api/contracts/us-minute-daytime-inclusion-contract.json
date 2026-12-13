@@ -1,0 +1,376 @@
+{
+  "version": 1,
+  "extends": "us-session-contract.json",
+  "supersedes": {
+    "file": "us-minute-chronological-parity-v1.json",
+    "order_windows": [
+      "daytime"
+    ],
+    "decision": "D528"
+  },
+  "byte_encoding": "Rows in ascending absolute start order: little-endian i64 Unix start seconds, i64 Unix visible seconds, f64 open/high/low/close/volume.",
+  "default_input_mode": "chronological_pre_reg_after",
+  "strategy_input_modes": {
+    "premarket": {
+      "input_mode": "chronological_pre_reg_after",
+      "history_cache_session": "all",
+      "daytime_included": false,
+      "minutes_per_day": 960
+    },
+    "regular": {
+      "input_mode": "chronological_pre_reg_after",
+      "history_cache_session": "all",
+      "daytime_included": false,
+      "minutes_per_day": 960
+    },
+    "after": {
+      "input_mode": "chronological_pre_reg_after",
+      "history_cache_session": "all",
+      "daytime_included": false,
+      "minutes_per_day": 960
+    },
+    "daytime": {
+      "input_mode": "chronological_with_daytime",
+      "history_cache_session": "all_with_daytime",
+      "daytime_included": true,
+      "minutes_per_day": 1440
+    }
+  },
+  "cases": [
+    {
+      "id": "sunday_before_open_1955_edt_5m",
+      "start_et": "2026-08-09T19:55:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "closed",
+      "expected_trading_date": "2026-08-09",
+      "include_when_daytime": false,
+      "include_when_non_daytime": false,
+      "note": "Sunday before 20:00 ET is closed for both modes"
+    },
+    {
+      "id": "sunday_open_2000_edt_5m",
+      "start_et": "2026-08-09T20:00:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "daytime",
+      "expected_trading_date": "2026-08-10",
+      "include_when_daytime": true,
+      "include_when_non_daytime": false,
+      "note": "Sunday 20:00 ET opens Monday trading_date daytime session"
+    },
+    {
+      "id": "friday_close_1955_edt_5m",
+      "start_et": "2026-08-07T19:55:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "after",
+      "expected_trading_date": "2026-08-07",
+      "include_when_daytime": true,
+      "include_when_non_daytime": true,
+      "note": "Friday last after-hours 5m bar is included in both modes"
+    },
+    {
+      "id": "friday_closed_2000_edt_5m",
+      "start_et": "2026-08-07T20:00:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "closed",
+      "expected_trading_date": "2026-08-08",
+      "include_when_daytime": false,
+      "include_when_non_daytime": false,
+      "note": "Friday 20:00 ET enters weekend closed state for both modes"
+    },
+    {
+      "id": "saturday_midday_1000_edt_5m",
+      "start_et": "2026-08-08T10:00:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "closed",
+      "expected_trading_date": "2026-08-08",
+      "include_when_daytime": false,
+      "include_when_non_daytime": false,
+      "note": "Saturday midday is closed for both modes"
+    },
+    {
+      "id": "monday_after_end_1955_edt_5m",
+      "start_et": "2026-08-10T19:55:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "after",
+      "expected_trading_date": "2026-08-10",
+      "include_when_daytime": true,
+      "include_when_non_daytime": true,
+      "note": "Monday last after-hours bar is included in both modes"
+    },
+    {
+      "id": "monday_boundary_cross_1956_edt_5m",
+      "start_et": "2026-08-10T19:56:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "after",
+      "expected_trading_date": "2026-08-10",
+      "include_when_daytime": false,
+      "include_when_non_daytime": false,
+      "note": "Bar crossing 20:00 ET splits trading_date and is excluded in both modes"
+    },
+    {
+      "id": "monday_daytime_start_2000_edt_5m",
+      "start_et": "2026-08-10T20:00:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "daytime",
+      "expected_trading_date": "2026-08-11",
+      "include_when_daytime": true,
+      "include_when_non_daytime": false,
+      "note": "Monday 20:00 ET starts Tuesday trading_date daytime session"
+    },
+    {
+      "id": "monday_midnight_wrap_before_2355_edt_5m",
+      "start_et": "2026-08-10T23:55:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "daytime",
+      "expected_trading_date": "2026-08-11",
+      "include_when_daytime": true,
+      "include_when_non_daytime": false,
+      "note": "Last daytime bar before ET midnight belongs to next trading_date"
+    },
+    {
+      "id": "tuesday_midnight_wrap_after_0000_edt_5m",
+      "start_et": "2026-08-11T00:00:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "daytime",
+      "expected_trading_date": "2026-08-11",
+      "include_when_daytime": true,
+      "include_when_non_daytime": false,
+      "note": "First daytime bar after ET midnight shares same trading_date"
+    },
+    {
+      "id": "tuesday_daytime_end_0355_edt_5m",
+      "start_et": "2026-08-11T03:55:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "daytime",
+      "expected_trading_date": "2026-08-11",
+      "include_when_daytime": true,
+      "include_when_non_daytime": false,
+      "note": "Last daytime 5m bar before premarket"
+    },
+    {
+      "id": "tuesday_premarket_start_0400_edt_5m",
+      "start_et": "2026-08-11T04:00:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "premarket",
+      "expected_trading_date": "2026-08-11",
+      "include_when_daytime": true,
+      "include_when_non_daytime": true,
+      "note": "Tuesday premarket open is included in both modes"
+    },
+    {
+      "id": "monday_daytime_240m_2000_edt",
+      "start_et": "2026-08-10T20:00:00-04:00",
+      "minutes": 240,
+      "expected_session_code": "daytime",
+      "expected_trading_date": "2026-08-11",
+      "include_when_daytime": true,
+      "include_when_non_daytime": false,
+      "note": "Native 240m daytime bar 20:00-00:00 ET stays within next trading_date"
+    },
+    {
+      "id": "tuesday_daytime_240m_0000_edt",
+      "start_et": "2026-08-11T00:00:00-04:00",
+      "minutes": 240,
+      "expected_session_code": "daytime",
+      "expected_trading_date": "2026-08-11",
+      "include_when_daytime": true,
+      "include_when_non_daytime": false,
+      "note": "Native 240m daytime bar 00:00-04:00 ET stays within same trading_date"
+    },
+    {
+      "id": "dst_spring_sunday_0155_est_5m_closed",
+      "start_et": "2026-03-08T01:55:00-05:00",
+      "minutes": 5,
+      "expected_session_code": "closed",
+      "expected_trading_date": "2026-03-08",
+      "include_when_daytime": false,
+      "include_when_non_daytime": false,
+      "note": "Spring DST transition Sunday early morning is weekend closed in both modes"
+    },
+    {
+      "id": "dst_spring_sunday_0355_edt_5m_closed",
+      "start_et": "2026-03-08T03:55:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "closed",
+      "expected_trading_date": "2026-03-08",
+      "include_when_daytime": false,
+      "include_when_non_daytime": false,
+      "note": "Spring DST transition Sunday 03:55 EDT is weekend closed in both modes"
+    },
+    {
+      "id": "dst_spring_sunday_2000_edt_5m_daytime",
+      "start_et": "2026-03-08T20:00:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "daytime",
+      "expected_trading_date": "2026-03-09",
+      "include_when_daytime": true,
+      "include_when_non_daytime": false,
+      "note": "Spring DST Sunday 20:00 EDT opens Monday daytime session"
+    },
+    {
+      "id": "dst_spring_monday_0355_edt_5m_daytime",
+      "start_et": "2026-03-09T03:55:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "daytime",
+      "expected_trading_date": "2026-03-09",
+      "include_when_daytime": true,
+      "include_when_non_daytime": false,
+      "note": "Post-spring-DST Monday 03:55 EDT is included for daytime only"
+    },
+    {
+      "id": "dst_fall_sunday_0155_edt_5m_closed",
+      "start_et": "2026-11-01T01:55:00-04:00",
+      "minutes": 5,
+      "expected_session_code": "closed",
+      "expected_trading_date": "2026-11-01",
+      "include_when_daytime": false,
+      "include_when_non_daytime": false,
+      "note": "Fall DST first 01:55 EDT on Sunday is weekend closed in both modes"
+    },
+    {
+      "id": "dst_fall_sunday_0155_est_5m_closed",
+      "start_et": "2026-11-01T01:55:00-05:00",
+      "minutes": 5,
+      "expected_session_code": "closed",
+      "expected_trading_date": "2026-11-01",
+      "include_when_daytime": false,
+      "include_when_non_daytime": false,
+      "note": "Fall DST second 01:55 EST on Sunday is weekend closed in both modes"
+    },
+    {
+      "id": "dst_fall_sunday_0355_est_5m_closed",
+      "start_et": "2026-11-01T03:55:00-05:00",
+      "minutes": 5,
+      "expected_session_code": "closed",
+      "expected_trading_date": "2026-11-01",
+      "include_when_daytime": false,
+      "include_when_non_daytime": false,
+      "note": "Fall DST transition Sunday 03:55 EST is weekend closed in both modes"
+    },
+    {
+      "id": "dst_fall_sunday_2000_est_5m_daytime",
+      "start_et": "2026-11-01T20:00:00-05:00",
+      "minutes": 5,
+      "expected_session_code": "daytime",
+      "expected_trading_date": "2026-11-02",
+      "include_when_daytime": true,
+      "include_when_non_daytime": false,
+      "note": "Fall DST Sunday 20:00 EST opens Monday daytime session"
+    },
+    {
+      "id": "dst_fall_monday_0355_est_5m_daytime",
+      "start_et": "2026-11-02T03:55:00-05:00",
+      "minutes": 5,
+      "expected_session_code": "daytime",
+      "expected_trading_date": "2026-11-02",
+      "include_when_daytime": true,
+      "include_when_non_daytime": false,
+      "note": "Post-fall-DST Monday 03:55 EST is included for daytime only"
+    }
+  ],
+  "daytime_midnight_wrap_parity": {
+    "id": "daytime_midnight_wrap_5m_session_volume",
+    "minutes": 5,
+    "as_of_et": "2026-08-11T04:05:00-04:00",
+    "expected_sha256_daytime": "01ea79f235ae9f4e7fe6d89f08dafd49c8cabcec318eb6d1ad1042b5677b36ae",
+    "expected_sha256_non_daytime": "f4063da2c26a54592693f45343af2b5b7ac34427871a2b69690877208dde5be6",
+    "rows": [
+      {
+        "start_et": "2026-08-10T19:55:00-04:00",
+        "visible_et": "2026-08-10T20:00:00-04:00",
+        "ohlcv": [
+          100.0,
+          101.0,
+          99.5,
+          100.5,
+          5.0
+        ],
+        "expected_session_code": "after",
+        "expected_trading_date": "2026-08-10",
+        "include_when_daytime": true,
+        "include_when_non_daytime": true,
+        "daytime_session_volume": null
+      },
+      {
+        "start_et": "2026-08-10T20:00:00-04:00",
+        "visible_et": "2026-08-10T20:05:00-04:00",
+        "ohlcv": [
+          100.5,
+          101.5,
+          100.0,
+          101.0,
+          10.0
+        ],
+        "expected_session_code": "daytime",
+        "expected_trading_date": "2026-08-11",
+        "include_when_daytime": true,
+        "include_when_non_daytime": false,
+        "daytime_session_volume": 10.0
+      },
+      {
+        "start_et": "2026-08-10T23:55:00-04:00",
+        "visible_et": "2026-08-11T00:00:00-04:00",
+        "ohlcv": [
+          101.0,
+          102.0,
+          100.5,
+          101.5,
+          15.0
+        ],
+        "expected_session_code": "daytime",
+        "expected_trading_date": "2026-08-11",
+        "include_when_daytime": true,
+        "include_when_non_daytime": false,
+        "daytime_session_volume": 25.0
+      },
+      {
+        "start_et": "2026-08-11T00:00:00-04:00",
+        "visible_et": "2026-08-11T00:05:00-04:00",
+        "ohlcv": [
+          101.5,
+          102.5,
+          101.0,
+          102.0,
+          20.0
+        ],
+        "expected_session_code": "daytime",
+        "expected_trading_date": "2026-08-11",
+        "include_when_daytime": true,
+        "include_when_non_daytime": false,
+        "daytime_session_volume": 45.0
+      },
+      {
+        "start_et": "2026-08-11T03:55:00-04:00",
+        "visible_et": "2026-08-11T04:00:00-04:00",
+        "ohlcv": [
+          102.0,
+          103.0,
+          101.5,
+          102.5,
+          7.0
+        ],
+        "expected_session_code": "daytime",
+        "expected_trading_date": "2026-08-11",
+        "include_when_daytime": true,
+        "include_when_non_daytime": false,
+        "daytime_session_volume": 52.0
+      },
+      {
+        "start_et": "2026-08-11T04:00:00-04:00",
+        "visible_et": "2026-08-11T04:05:00-04:00",
+        "ohlcv": [
+          102.5,
+          103.5,
+          102.0,
+          103.0,
+          30.0
+        ],
+        "expected_session_code": "premarket",
+        "expected_trading_date": "2026-08-11",
+        "include_when_daytime": true,
+        "include_when_non_daytime": true,
+        "daytime_session_volume": null
+      }
+    ]
+  }
+}
