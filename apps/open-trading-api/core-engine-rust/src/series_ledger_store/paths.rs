@@ -498,6 +498,7 @@ impl Dir {
         }
     }
     pub fn sync(&self) -> Result<()> {
+        count_fsync();
         self.0
             .sync_all()
             .map_err(|e| StoreError::storage("sync directory", e))
@@ -506,6 +507,7 @@ impl Dir {
     /// Re-establish durability after an interrupted publication, including newly
     /// created directory ancestors. All components remain dirfd/no-follow bound.
     pub(crate) fn sync_file_chain(&self, path: &str, uid: u32) -> Result<()> {
+        count_fsync();
         self.regular(path, uid, false)?
             .sync_all()
             .map_err(|e| StoreError::storage("sync publication file", e))?;
@@ -601,6 +603,72 @@ impl Dir {
         max_bytes: usize,
         write: impl FnOnce(&mut File) -> std::io::Result<()>,
     ) -> Result<FileIdentity> {
+        self.atomic_write_inner(path, uid, mode, create_parents, max_bytes, true, write)
+    }
+
+    /// Like `atomic_write`, but the temporary file is fsynced and renamed
+    /// without syncing any directory. The caller MUST follow with
+    /// `sync_dirs_of` covering this path before relying on durability.
+    pub(crate) fn atomic_write_deferred_dirs(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        uid: u32,
+        mode: AtomicMode,
+        create_parents: bool,
+    ) -> Result<FileIdentity> {
+        self.atomic_write_inner(path, uid, mode, create_parents, bytes.len(), false, |file| {
+            file.write_all(bytes)
+        })
+    }
+
+    /// Fsync file data of an already-existing file (collision/resume path).
+    pub(crate) fn sync_file(&self, path: &str, uid: u32) -> Result<()> {
+        count_fsync();
+        self.regular(path, uid, false)?
+            .sync_all()
+            .map_err(|e| StoreError::storage("sync publication file", e))
+    }
+
+    /// Fsync every directory on the chains of `paths` (including the
+    /// namespace root) exactly once, deepest first. `parent_fsync` fault
+    /// injection still fires once per path.
+    pub(crate) fn sync_dirs_of(&self, paths: &[&str]) -> Result<()> {
+        for path in paths {
+            maybe_fault("parent_fsync", path)?;
+        }
+        let mut unique: Vec<Vec<&str>> = Vec::new();
+        for path in paths {
+            let parts = components(path)?;
+            for depth in 0..parts.len() {
+                let prefix = parts[..depth].to_vec();
+                if !unique.contains(&prefix) {
+                    unique.push(prefix);
+                }
+            }
+        }
+        unique.sort_by_key(|prefix| std::cmp::Reverse(prefix.len()));
+        for prefix in unique {
+            if prefix.is_empty() {
+                self.sync()?;
+            } else {
+                self.descend(&prefix.join("/"), false)?.sync()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn atomic_write_inner(
+        &self,
+        path: &str,
+        uid: u32,
+        mode: AtomicMode,
+        create_parents: bool,
+        max_bytes: usize,
+        sync_parent: bool,
+        write: impl FnOnce(&mut File) -> std::io::Result<()>,
+    ) -> Result<FileIdentity> {
         let parts = components(path)?;
         let mut parent = self.clone();
         for part in &parts[..parts.len() - 1] {
@@ -660,6 +728,7 @@ impl Dir {
             ));
         }
         maybe_fault("file_fsync", path)?;
+        count_fsync();
         file.sync_all()
             .map_err(|e| StoreError::storage("sync atomic temporary", e))?;
         drop(file);
@@ -693,11 +762,14 @@ impl Dir {
             ));
         }
         guard.armed = false;
-        maybe_fault("parent_fsync", path)?;
-        parent
-            .0
-            .sync_all()
-            .map_err(|e| StoreError::storage("sync published parent", e))?;
+        if sync_parent {
+            maybe_fault("parent_fsync", path)?;
+            count_fsync();
+            parent
+                .0
+                .sync_all()
+                .map_err(|e| StoreError::storage("sync published parent", e))?;
+        }
         let final_file = parent.regular(&target, uid, false)?;
         let m = final_file
             .metadata()
@@ -834,6 +906,16 @@ impl Dir {
         )?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FSYNC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[inline]
+fn count_fsync() {
+    #[cfg(test)]
+    FSYNC_COUNT.with(|c| c.set(c.get() + 1));
 }
 
 fn maybe_fault(stage: &str, path: &str) -> Result<()> {

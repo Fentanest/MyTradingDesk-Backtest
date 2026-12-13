@@ -322,6 +322,11 @@ EXACT_NON_RUNTIME_EXCLUSIONS = {
         "P5-i F1 / CAL-0h regression owner (Codx)",
         "cfg(test)-only LS observation proofs and loopback period fixtures; no production transport; retire with these regressions",
     ),
+    "apps/open-trading-api/core-engine-rust/src/candle_store/update_checkpoint_tests/bt68_throughput.rs": (
+        "test_fixture",
+        "BT #68 KR throughput regression owner (Codx)",
+        "cfg(test)-only loopback KIS gateway mock and synthetic campaign fixtures; retire with these regressions",
+    ),
     "apps/open-trading-api/core-engine-rust/src/candle_store/update_checkpoint_tests/halt1.rs": (
         "test_fixture",
         "HALT-1 repair regression owner (Codx)",

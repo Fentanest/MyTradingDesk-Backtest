@@ -458,6 +458,35 @@ pub fn store_migration_status() -> &'static str {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum NxtCutoverStartupStatus {
+    OfficialLoaded { verified_at: String },
+    OfficialUnavailable(String),
+    LegacyLoaded { watermark: String },
+    LegacyUnavailable(String),
+}
+
+/// v4 `official` cutover files carry no `watermark`; only v3 files go through
+/// the legacy loader.
+fn classify_nxt_cutover_startup(root: &Path) -> NxtCutoverStartupStatus {
+    let is_official = fs::read(root.join("shared/market-calendar/nxt-cutover.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .is_some_and(|b| b["schema_version"] == 4 || b["mode"] == "official");
+    if is_official {
+        return match crate::official_calendar::binding(root) {
+            Ok(b) => NxtCutoverStartupStatus::OfficialLoaded {
+                verified_at: b["verified_at"].as_str().unwrap_or_default().to_string(),
+            },
+            Err(e) => NxtCutoverStartupStatus::OfficialUnavailable(e.to_string()),
+        };
+    }
+    match calendar_contract::load_cutover(root) {
+        Ok(c) => NxtCutoverStartupStatus::LegacyLoaded { watermark: c.watermark.to_string() },
+        Err(e) => NxtCutoverStartupStatus::LegacyUnavailable(e.to_string()),
+    }
+}
+
 pub fn bootstrap(state: Arc<EngineState>) {
     use crate::candle_store::collection_gate as gate;
     let Ok(_bootstrap) = gate::enter_named_writer(&state.data_root, "integrity_bootstrap") else {
@@ -466,13 +495,30 @@ pub fn bootstrap(state: Arc<EngineState>) {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "integrity_reconcile");
     let data_root = state.data_root.clone();
-    match calendar_contract::load_cutover(Path::new(&data_root)) {
-        Ok(c) => tracing::info!(watermark=%c.watermark, "NXT cutover metadata loaded"),
-        Err(e) => tracing::info!("NXT calendar unavailable until verified cutover: {e}"),
+    match classify_nxt_cutover_startup(Path::new(&data_root)) {
+        NxtCutoverStartupStatus::OfficialLoaded { verified_at } => {
+            tracing::info!(mode = "official", verified_at = %verified_at, "NXT official calendar binding loaded")
+        }
+        NxtCutoverStartupStatus::OfficialUnavailable(e) => {
+            tracing::info!("NXT official calendar binding unavailable: {e}")
+        }
+        NxtCutoverStartupStatus::LegacyLoaded { watermark } => {
+            tracing::info!(watermark = %watermark, "NXT cutover metadata loaded")
+        }
+        NxtCutoverStartupStatus::LegacyUnavailable(e) => {
+            tracing::info!("NXT calendar unavailable until verified cutover: {e}")
+        }
+    }
+    if gate::is_shutting_down(&data_root) {
+        return;
     }
     let market = match load_market_calendar(&data_root) {
         Ok(ledger) => Some(ledger),
         Err(error) => {
+            if error.is::<gate::ShuttingDown>() || gate::is_shutting_down(&data_root) {
+                tracing::info!("N1 integrity bootstrap interrupted by shutdown; next boot will continue");
+                return;
+            }
             let _ = record_reconcile_failure(&data_root, "market_calendar", &error);
             tracing::error!("N1 market calendar reconcile failed; last good retained: {error:#}");
             load_market_calendar(&data_root).ok()
@@ -549,7 +595,7 @@ pub fn bootstrap(state: Arc<EngineState>) {
     }
 
     // Tests must not fetch the public calendar; production keeps the producer.
-    if !cfg!(test) {
+    if !cfg!(test) && !gate::is_shutting_down(&data_root) {
         crate::official_calendar::import::producer::start(data_root);
     }
 }
@@ -1472,7 +1518,10 @@ fn replay_market_calendar(data_root: &str, ledger: &mut MarketCalendarLedger) ->
         return crate::official_calendar::replay(Path::new(data_root),ledger);
     }
     let root = Path::new(data_root);
-    for entry in &mut ledger.entries {
+    for (index, entry) in ledger.entries.iter_mut().enumerate() {
+        if index % 64 == 0 && crate::candle_store::collection_gate::is_shutting_down(data_root) {
+            return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+        }
         if weekend_rules::tagged(entry)
             || kr_provider::tagged(entry)
             || entry.holiday_observation.is_some()
@@ -1483,6 +1532,9 @@ fn replay_market_calendar(data_root: &str, ledger: &mut MarketCalendarLedger) ->
         {
             *entry = replay_holiday_entry(root, entry, &ledger.writer_revision)?;
         }
+    }
+    if crate::candle_store::collection_gate::is_shutting_down(data_root) {
+        return Err(crate::candle_store::collection_gate::ShuttingDown.into());
     }
     crate::official_calendar::replay(root, ledger)?;
     Ok(())
@@ -2416,6 +2468,12 @@ fn collect_series_files(
     let iter = fs::read_dir(directory)
         .with_context(|| format!("read candle-store directory {}", directory.display()))?;
     for item in iter {
+        if root
+            .to_str()
+            .is_some_and(crate::candle_store::collection_gate::is_shutting_down)
+        {
+            return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+        }
         let item = item?;
         let file_type = item.file_type()?;
         if file_type.is_symlink() {
@@ -2542,7 +2600,7 @@ fn scan_series_file(
     total_bytes: &mut u64,
     lease: &crate::series_ledger_store::ExclusiveLease,
 ) -> Result<SeriesScan> {
-    if !crate::candle_wal::readable(&file.path) {
+    if !crate::candle_wal::readable_under_exclusive(&file.path, lease) {
         return Ok(SeriesScan::default());
     }
     let metadata = fs::metadata(&file.path)?;
@@ -4914,5 +4972,104 @@ mod degate_tests {
         let failed = project_wal_coordinate(root.to_str().unwrap(), coordinate, Some(reread), &rows, Some("provider_failure")).unwrap();
         assert!(failed.dates.iter().all(|d| d.state == SeriesDateState::Retry && d.last_error_class.as_deref() == Some("provider_failure")));
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod nxt_cutover_startup_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn write(root: &Path, v: serde_json::Value) {
+        let d = root.join("shared/market-calendar");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("nxt-cutover.json"), serde_json::to_vec(&v).unwrap()).unwrap();
+    }
+    fn v4(rev: &str) -> serde_json::Value {
+        let mut b = serde_json::json!({"schema_version":4,"mode":"official","producer_revision":rev,
+            "reader_revisions":{"rust":rev,"go":rev},"verified_at":"2026-10-14T00:00:00Z"});
+        for (k, f) in [
+            ("candle_slot_contract_sha256", "candle-slot-contract.json"),
+            ("schedule_contract_sha256", "domestic-session-contract.json"),
+            ("official_schema_sha256", "official-calendar-v1.schema.json"),
+        ] {
+            let bytes = fs::read(calendar_contract::contract_dir().join(f)).unwrap();
+            b[k] = serde_json::json!(format!("{:x}", Sha256::digest(bytes)));
+        }
+        b
+    }
+
+    #[test]
+    fn official_v4_valid_binding_loads_without_watermark() {
+        let test = "data_integrity_ledger::nxt_cutover_startup_tests::official_v4_valid_binding_loads_without_watermark";
+        if std::env::var("BT71_FIXTURE").ok().as_deref() != Some(test) {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env("BT71_FIXTURE", test)
+                .env("IMAGE_REVISION", "source-checkout")
+                .output()
+                .unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed;"));
+            return;
+        }
+        let dir = crate::test_temp::TestTempDir::new("bt71-v4-ok");
+        let root = dir.to_path_buf();
+        write(&root, v4("source-checkout"));
+        assert_eq!(
+            classify_nxt_cutover_startup(&root),
+            NxtCutoverStartupStatus::OfficialLoaded { verified_at: "2026-10-14T00:00:00Z".into() }
+        );
+    }
+
+    #[test]
+    fn official_v4_revision_mismatch_reports_real_reason() {
+        let dir = crate::test_temp::TestTempDir::new("bt71-v4-bad");
+        let root = dir.to_path_buf();
+        write(&root, v4("5d214254aaaaaaaa"));
+        match classify_nxt_cutover_startup(&root) {
+            NxtCutoverStartupStatus::OfficialUnavailable(m) => {
+                assert!(m.contains("official reader revision"), "{m}");
+                assert!(!m.contains("missing field watermark"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_v3_valid_watermark_loads() {
+        let test = "data_integrity_ledger::nxt_cutover_startup_tests::legacy_v3_valid_watermark_loads";
+        if std::env::var("BT71_FIXTURE").ok().as_deref() != Some(test) {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env("BT71_FIXTURE", test)
+                .env("IMAGE_REVISION", "source-checkout")
+                .output()
+                .unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed;"));
+            return;
+        }
+        let dir = crate::test_temp::TestTempDir::new("bt71-v3-ok");
+        let root = dir.to_path_buf();
+        let sha = format!(
+            "{:x}",
+            Sha256::digest(fs::read(calendar_contract::contract_dir().join("candle-slot-contract.json")).unwrap())
+        );
+        write(&root, serde_json::json!({"schema_version":3,"watermark":"20250304","verified_at":"2026-10-14T00:00:00Z",
+            "walk_ids":["w1"],"candle_slot_contract_sha256":sha,
+            "reader_revisions":{"rust":"source-checkout","go":"source-checkout"}}));
+        assert_eq!(
+            classify_nxt_cutover_startup(&root),
+            NxtCutoverStartupStatus::LegacyLoaded { watermark: "20250304".into() }
+        );
+    }
+
+    #[test]
+    fn legacy_v3_and_missing_file_keep_legacy_path() {
+        let dir = crate::test_temp::TestTempDir::new("bt71-legacy");
+        let root = dir.to_path_buf();
+        assert!(matches!(
+            classify_nxt_cutover_startup(&root),
+            NxtCutoverStartupStatus::LegacyUnavailable(_)
+        ));
     }
 }

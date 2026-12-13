@@ -414,6 +414,125 @@ pub fn point_in_time_membership_evidence(
     Ok(evidence)
 }
 
+/// US counterpart of [`point_in_time_membership_evidence`]. Reads only the US
+/// identity map (`shared/us-identity/identity-map.json`); the KR lifecycle,
+/// official-membership and catalog files are never opened. A corrupt map is an
+/// `Err` (surfaced as `ledger_unavailable`), never hidden.
+pub fn us_point_in_time_membership_evidence(
+    data_root: &str,
+    symbols: &[String],
+    start_date: &str,
+    end_date: &str,
+    mode: &str,
+) -> Result<Vec<PointInTimeMembershipEvidence>> {
+    use crate::us_ticker_identity::identity_map::{AttributionGrade, ConflictState};
+    if mode.eq_ignore_ascii_case("off") {
+        return Ok(Vec::new());
+    }
+    let start = chrono::NaiveDate::parse_from_str(start_date, "%Y-%m-%d")?;
+    let end = chrono::NaiveDate::parse_from_str(end_date, "%Y-%m-%d")?;
+    let identity_dir = crate::us_ticker_identity::coords::identity_dir(data_root);
+    let map_path = identity_dir.join("identity-map.json");
+    let map = match std::fs::symlink_metadata(&map_path) {
+        Ok(_) => Some(
+            crate::us_ticker_identity::IdentityMapStore::new(&identity_dir)
+                .load()
+                .with_context(|| format!("load {}", map_path.display()))?,
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(|| format!("read {}", map_path.display())),
+    };
+    let mut evidence = Vec::with_capacity(symbols.len());
+    for symbol in symbols {
+        let normalized = crate::us_candle_store::normalize_symbol(symbol);
+        let mut source = None;
+        let mut first_observed_date = None;
+        let mut last_observed_date = None;
+        let mut terminal_position_policy = None;
+        let (status, reason) = match (map.as_ref(), normalized.as_deref()) {
+            (None, _) => (
+                "unverified",
+                "US identity map (shared/us-identity/identity-map.json) has not been initialized".to_string(),
+            ),
+            (Some(_), None) => (
+                "unverified",
+                "symbol is not a valid US ticker, so the US identity map cannot attribute it".to_string(),
+            ),
+            (Some(map), Some(ticker)) => {
+                let candidates: Vec<_> = map
+                    .records()
+                    .iter()
+                    .filter(|record| {
+                        record.symbol == ticker
+                            || record.aliases().iter().any(|alias| alias.symbol == ticker)
+                    })
+                    .collect();
+                match candidates.as_slice() {
+                    [] => (
+                        "symbol_unobserved",
+                        "symbol is absent from the US identity map".to_string(),
+                    ),
+                    [record]
+                        if record.symbol == ticker
+                            && record.conflict_state == ConflictState::None =>
+                    {
+                        if record.grade != AttributionGrade::FinalProven {
+                            (
+                                "unverified",
+                                "US identity attribution is provisional, not proven".to_string(),
+                            )
+                        } else {
+                            source = Some("us_ticker_identity".to_string());
+                            first_observed_date = record.valid_from.map(|d| d.to_string());
+                            last_observed_date = record.valid_to.map(|d| d.to_string());
+                            if record.valid_from.is_some_and(|from| from > start) {
+                                (
+                                    "pre_listing_window",
+                                    "requested window begins before the proven US identity validity start".to_string(),
+                                )
+                            } else if record.valid_to.is_some_and(|to| to < start) {
+                                (
+                                    "unknown_or_inactive",
+                                    "proven US identity validity ended before the requested window".to_string(),
+                                )
+                            } else if record.valid_to.is_some_and(|to| to < end) {
+                                terminal_position_policy =
+                                    Some("liquidate_at_last_observed_close".to_string());
+                                (
+                                    "verified_terminal",
+                                    "proven US identity validity ends inside the requested window".to_string(),
+                                )
+                            } else {
+                                (
+                                    "verified",
+                                    "proven US identity validity covers the requested window".to_string(),
+                                )
+                            }
+                        }
+                    }
+                    _ => (
+                        "unverified",
+                        "US identity map has conflicting, alias or multiple records for this ticker; no single security can be chosen".to_string(),
+                    ),
+                }
+            }
+        };
+        evidence.push(PointInTimeMembershipEvidence {
+            symbol: symbol.clone(),
+            status: status.to_string(),
+            reason,
+            generation: None,
+            requested_start: start_date.to_string(),
+            requested_end: end_date.to_string(),
+            source,
+            first_observed_date,
+            last_observed_date,
+            terminal_position_policy,
+        });
+    }
+    Ok(evidence)
+}
+
 /// Normalize one LS t8436 bulk snapshot. Unknown market rows are rejected
 /// instead of being silently assigned to KOSPI.
 #[cfg(test)]
@@ -1221,5 +1340,97 @@ mod uncover_d4_tests {
         std::fs::remove_file(&path).unwrap();std::fs::create_dir(&path).unwrap();
         let error=format!("{:#}",read().unwrap_err());assert!(error.contains("read") && error.contains("symbols.json"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod us_membership_tests {
+    use super::*;
+    use crate::us_ticker_identity::identity_map::{
+        AttributionGrade, ConflictState, IdentityRecord, ValidityBasis,
+    };
+    use crate::us_ticker_identity::tests::TempRoot;
+    use crate::us_ticker_identity::{coords, IdentityMapStore};
+
+    fn proven(symbol: &str, from: Option<&str>, to: Option<&str>) -> IdentityRecord {
+        let mut record = IdentityRecord::new(symbol, "NAS", None, None, None, 1).unwrap();
+        record.validity_basis = ValidityBasis::RegistryOverride;
+        record.grade = AttributionGrade::FinalProven;
+        record.evidence_urls = vec!["https://example.com/evidence".into()];
+        record.valid_from = from.map(|d| d.parse().unwrap());
+        record.valid_to = to.map(|d| d.parse().unwrap());
+        record
+    }
+
+    fn seeded_root(records: Vec<IdentityRecord>) -> (TempRoot, String) {
+        let root = TempRoot::new();
+        let data_root = root.0.to_string_lossy().to_string();
+        let store = IdentityMapStore::new(&coords::identity_dir(&data_root));
+        std::fs::create_dir_all(coords::identity_dir(&data_root)).unwrap();
+        store.initialize_from_registry().unwrap();
+        for record in records {
+            store.register(record).unwrap();
+        }
+        (root, data_root)
+    }
+
+    fn one(root: &str, symbol: &str, mode: &str) -> Vec<PointInTimeMembershipEvidence> {
+        us_point_in_time_membership_evidence(root, &[symbol.to_string()], "2024-01-02", "2024-12-31", mode)
+            .unwrap()
+    }
+
+    #[test]
+    fn us_statuses_follow_identity_map() {
+        let mut conflicted = proven("ZZCF", None, None);
+        conflicted.conflict_state = ConflictState::SameCikSecurityAmbiguous;
+        let (_root, dr) = seeded_root(vec![
+            proven("ZZOK", None, None),
+            proven("ZZEND", Some("2020-01-01"), Some("2024-06-30")),
+            proven("ZZLATE", Some("2024-03-01"), None),
+            proven("ZZOLD", Some("2020-01-01"), Some("2023-06-30")),
+            IdentityRecord::new("ZZPRV", "NAS", None, None, None, 1).unwrap(),
+            conflicted,
+        ]);
+        let v = one(&dr, "zzok", "warn");
+        assert_eq!(v[0].status, "verified");
+        assert_eq!(v[0].source.as_deref(), Some("us_ticker_identity"));
+        let t = one(&dr, "ZZEND", "strict");
+        assert_eq!(t[0].status, "verified_terminal");
+        assert_eq!(t[0].terminal_position_policy.as_deref(), Some("liquidate_at_last_observed_close"));
+        assert_eq!(t[0].last_observed_date.as_deref(), Some("2024-06-30"));
+        let old = one(&dr, "ZZOLD", "warn");
+        assert_eq!(old[0].status, "unknown_or_inactive");
+        assert!(old[0].terminal_position_policy.is_none());
+        assert_eq!(one(&dr, "ZZLATE", "warn")[0].status, "pre_listing_window");
+        assert_eq!(one(&dr, "ZZNONE", "warn")[0].status, "symbol_unobserved");
+        assert_eq!(one(&dr, "ZZPRV", "warn")[0].status, "unverified");
+        assert_eq!(one(&dr, "ZZCF", "warn")[0].status, "unverified");
+        assert!(one(&dr, "ZZOK", "off").is_empty());
+        assert!(!one(&dr, "ZZNONE", "warn")[0].reason.contains("symbol-lifecycle"));
+    }
+
+    #[test]
+    fn us_never_opens_kr_ledgers_and_corrupt_us_map_is_an_error() {
+        let (_root, dr) = seeded_root(vec![proven("ZZOK", None, None)]);
+        let kr = Path::new(&dr);
+        std::fs::write(kr.join("symbol-lifecycle.json"), "{broken").unwrap();
+        std::fs::create_dir_all(kr.join("operations/repair-ledger")).unwrap();
+        std::fs::write(kr.join("operations/repair-ledger/krx-official-membership.json"), "{broken").unwrap();
+        std::fs::create_dir_all(kr.join("shared/catalog/kr")).unwrap();
+        std::fs::write(kr.join("shared/catalog/kr/symbols.json"), "{broken").unwrap();
+        let symbols = ["ZZOK".to_string()];
+        let us = crate::backtest_api::membership_evidence_for_market(true, &dr, &symbols, "2024-01-02", "2024-12-31", "warn").unwrap();
+        assert_eq!(us[0].status, "verified");
+        // control: the KR path does read those files and fails on them
+        assert!(crate::backtest_api::membership_evidence_for_market(false, &dr, &symbols, "2024-01-02", "2024-12-31", "warn").is_err());
+        std::fs::write(coords::identity_dir(&dr).join("identity-map.json"), "{broken").unwrap();
+        assert!(us_point_in_time_membership_evidence(&dr, &symbols, "2024-01-02", "2024-12-31", "warn").is_err());
+    }
+
+    #[test]
+    fn us_missing_map_is_unverified() {
+        let root = TempRoot::new();
+        let dr = root.0.to_string_lossy().to_string();
+        assert_eq!(one(&dr, "AAPL", "warn")[0].status, "unverified");
     }
 }
