@@ -16,16 +16,25 @@ fn reference(raw: &str) -> Option<&str> {
         .then_some(name)
 }
 
+/// `strategy.<stage>(.groups[])*.conditions[].<key>` -> `<key>` (any group depth).
+fn stage_condition_key(path: &str) -> Option<&str> {
+    let mut rest = ["entry", "trading", "exit"]
+        .iter()
+        .find_map(|stage| path.strip_prefix(&format!("strategy.{stage}")))?;
+    while let Some(next) = rest.strip_prefix(".groups[]") {
+        rest = next;
+    }
+    rest.strip_prefix(".conditions[].")
+}
+
 fn allowed(path: &str) -> bool {
     path == "strategy.indicators[].id"
         || path.starts_with("strategy.indicators[].params.")
         || path.starts_with("strategy.state.variables[].initial_value")
-        || ["entry", "trading", "exit"].iter().any(|stage| {
-            path.strip_prefix(&format!("strategy.{stage}.conditions[].")).is_some_and(|key|
-                "indicator compare_to value series_target series_timeframe candle_reference candle_offset_bars".split_whitespace().any(|k| k == key))
-        })
+        || stage_condition_key(path).is_some_and(|key|
+            "indicator compare_to compare_low compare_high value series_target series_timeframe candle_reference candle_offset_bars lookback_bars slope_bars temporal.bars".split_whitespace().any(|k| k == key))
         || path.strip_prefix("strategy.graph.nodes[].data.").is_some_and(|key|
-            key.starts_with("params.") || "indicator_id params left_value right_value series_target series_timeframe candle_reference candle_offset_bars size_value write_expression".split_whitespace().any(|k| k == key))
+            key.starts_with("params.") || "indicator_id params left_value right_value low_value high_value series_target series_timeframe candle_reference candle_offset_bars size_value write_expression lookback_bars slope_bars temporal_bars".split_whitespace().any(|k| k == key))
 }
 
 fn finite(value: &Value) -> bool {
@@ -71,7 +80,20 @@ fn validate_bound(value: &Value, path: &str) -> Result<()> {
     let indicator_param = path.contains(".params.");
     let numeric = (indicator_param && NUMERIC_INDICATOR_PARAMS.split_whitespace().any(|k| k == key)) || matches!(key, "candle_offset_bars" | "size_value");
     let string = (indicator_param && matches!(key, "direction" | "source" | "anchor_side" | "other_side_mode")) || matches!(key, "id" | "indicator_id" | "indicator" | "series_target" | "series_timeframe" | "candle_reference");
-    let rhs = matches!(key, "value" | "compare_to" | "left_value" | "right_value");
+    let rhs = matches!(key, "value" | "compare_to" | "compare_low" | "compare_high" | "left_value" | "right_value" | "low_value" | "high_value");
+    // Condition extension integers; `bars` is only a reference location under `temporal`.
+    let min_bars = match key {
+        "lookback_bars" | "slope_bars" if !path.contains(".params.") => Some(2),
+        "temporal_bars" => Some(1),
+        "bars" if path.contains(".temporal.") => Some(1),
+        _ => None,
+    };
+    if let Some(min) = min_bars {
+        let ok = value.as_u64().is_some_and(|n| (min..=crate::parser::normalization::MAX_TEMPORAL_BARS).contains(&n));
+        if !ok {
+            return Err(format!("PARAM_TYPE_MISMATCH: {path}: expected integer {min}..={}", crate::parser::normalization::MAX_TEMPORAL_BARS));
+        }
+    }
     if !finite(value) || (numeric && !value.is_number()) || (string && !value.is_string())
         || (rhs && !(value.is_number() || value.is_string()))
         || (rhs && value.as_str().is_some_and(|s| s.parse::<f64>().is_ok())) {

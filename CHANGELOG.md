@@ -10,6 +10,11 @@
 - Claude: 벤치마크는 종목 시장의 지수를 고른다(미장 S&P 500, 요청 종목 전부 KOSDAQ이면 `301.csv`, 그 밖의 국장 KOSPI). 분봉에는 일봉 지수를 대신 쓰지 않고 알파·베타·정보비율·추적오차·트레이너를 `null`로 내며 「분봉 벤치마크 없음」 사유를 결과에 남긴다. 화면은 `-` 와 사유를 보인다.
 - Claude: `provider_gaps`(Rust·LEAN)·`forming` 의 진단용 기대 봉 집합을 D528 `daytime` 계약(`us_minute_bar_included`/`us_minute_admitted`)으로 맞췄다. 프런트는 `lib/backtest-time.ts` 로 시각 표시를 모아 브라우저 로컬 시간대 의존을 없앴다. `backtester/README.md` 의 LEAN 라우팅 설명을 `backtest_engine_capabilities.json` 과 맞췄다.
 
+## 미출고 — BT #79-C1 전략 조건 표현력 5축 (2026-12-13)
+
+- Claude: 전략 계약 `kis-strategy.schema.json`에 ①중첩 조건 그룹 `groups[]`(최대 깊이 4)와 `negate`(Kleene 3치 논리 — NaN·이력 부족·결측·빈 그룹은 부정해도 항상 거짓), ②구간 비교 `between`(`compare_low`/`compare_high`, 양끝 포함), ③시간 양화사 `temporal`(`within_bars`/`consecutive_bars`, 이력 부족=미정/거짓), ④추세 `rising`/`falling`(`lookback_bars`)과 기울기 `slope_bars`, ⑤달력 피연산자 `weekday`(거래일 요일)를 더했다. 문서 검증(Rust·Python·TS 정규화 3곳 동일 오류 코드)·`$param` 바인딩(임의 깊이 `groups[].conditions[]`)·그래프 모델·인터프리터·준비 요구량/꼬리 오프셋/관측 슬롯(`temporal`·추세·기울기 길이 가산)·TS 공유 계층 YAML 왕복을 함께 확장했고, `OPERATOR_BETWEEN_UNRESOLVED`는 더는 내지 않는다.
+- Claude: 이 5축은 LEAN이 표현하지 못해 `LEAN_EXTENDED_CONDITION_UNSUPPORTED`로 명시 거절하고 Go 게이트웨이(`leanUnsupportedStrategy`)가 Rust 엔진으로 자동 라우팅한다. 단일 표현식 DSL 경로는 확장 구문을 조용히 평탄 조건으로 평가하지 않고 `EXTENDED_CONDITION_UNSUPPORTED`로 거절한다. 정식 검수·통합·출고 대기.
+
 ## 미출고 — BT #108 분봉 obv·다이버전스·상위봉 재현 정의 (2026-12-12)
 
 - Claude: 분봉에서만 `obv`(거래일 첫 봉 0 리셋), `macd/rsi/stochastic_divergence`(매 봉 고정 창 `W` 재시드·직접 합산 %D·피벗 `index <= i - pivot_span`), `higher_tf_*`(거래일 키·첫 세션 폐기·고정 창 `3*period` / `4*period+lookback` 재시드)를 유한 기준점 정의로 바꿨다. 판단은 평가 중인 개별 시리즈의 주기로 하므로 분봉 전략 안의 `obv@1d`는 일봉 정의 그대로다. 5,000봉(BT)과 세션 중간에서 잘린 2,048봉(WTS 창)이 비트 단위로 같음을 KR(330분 단축일 포함)·US(서머타임 주·조기 폐장일)에서 시험한다.

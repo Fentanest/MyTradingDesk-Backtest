@@ -57,6 +57,12 @@ class IndicatorConfig(ExecutionModel):
     )
 
 
+class TemporalConfig(ExecutionModel):
+    """시간 양화사: 최근 bars봉(현재 포함)에 대한 within_bars(하나라도) / consecutive_bars(모두)"""
+    kind: Literal["within_bars", "consecutive_bars"]
+    bars: int | str
+
+
 class ConditionConfig(ExecutionModel):
     """조건 설정"""
     indicator: Optional[str] = Field(default=None, description="지표 별칭")
@@ -65,6 +71,14 @@ class ConditionConfig(ExecutionModel):
     value: str | float | int | bool | None = Field(default=None, description="비교 값 (숫자 또는 $param_name 참조)")
     output: Optional[str] = Field(default=None, description="지표 출력값")
     compare_output: Optional[str] = Field(default=None, description="비교 지표 출력값")
+    compare_low: str | float | int | bool | None = Field(default=None, description="between 하한(양끝 포함)")
+    compare_high: str | float | int | bool | None = Field(default=None, description="between 상한(양끝 포함)")
+    compare_low_output: Optional[str] = Field(default=None, description="하한 지표 출력값")
+    compare_high_output: Optional[str] = Field(default=None, description="상한 지표 출력값")
+    negate: Optional[bool] = Field(default=None, description="조건 결과 반전")
+    temporal: Optional["TemporalConfig"] = Field(default=None, description="시간 양화사")
+    lookback_bars: int | str | None = Field(default=None, description="rising/falling 비교 봉 수(2..2000 또는 $param)")
+    slope_bars: int | str | None = Field(default=None, description="좌변 기울기 변환 봉 수(2..2000 또는 $param)")
     compare_scalar: Optional[float] = Field(default=None, description="비교 지표 스칼라/오프셋 (예: 0.9, 1000)")
     compare_operation: Optional[str] = Field(default=None, description="연산 종류 (mul, div, add, sub)")
     # 캔들스틱 조건용 필드
@@ -86,6 +100,12 @@ class ConditionGroupConfig(ExecutionModel):
     """조건 그룹 설정"""
     logic: Literal["AND", "OR"] = Field(default="AND", description="조건 결합 로직")
     conditions: List[ConditionConfig] = Field(default_factory=list, description="조건 목록")
+    groups: List["ConditionGroupConfig"] = Field(default_factory=list, description="중첩 조건 그룹(최대 깊이 4)")
+    negate: Optional[bool] = Field(default=None, description="그룹 결과 반전")
+
+
+ConditionConfig.model_rebuild()
+ConditionGroupConfig.model_rebuild()
 
 
 class PositionSizingConfig(ExecutionModel):
@@ -338,15 +358,19 @@ class StrategyConfig(ExecutionModel):
             group = values.get(stage) or {}
             if not isinstance(group, dict):
                 continue
-            for condition in group.get('conditions', []):
-                if not isinstance(condition, dict):
-                    continue
-                for key in ('indicator', 'compare_to', 'candlestick'):
-                    ref = condition.get(key)
-                    if isinstance(ref, str) and ref not in aliases and ref in references:
-                        if len(references[ref]) != 1:
-                            raise ValueError(f'REFERENCE_AMBIGUOUS: strategy.{stage}.{key}={ref}')
-                        condition[key] = references[ref][0]
+            pending = [group]
+            while pending:
+                node = pending.pop(0)
+                pending.extend(child for child in node.get('groups') or [] if isinstance(child, dict))
+                for condition in node.get('conditions', []):
+                    if not isinstance(condition, dict):
+                        continue
+                    for key in ('indicator', 'compare_to', 'compare_low', 'compare_high', 'candlestick'):
+                        ref = condition.get(key)
+                        if isinstance(ref, str) and ref not in aliases and ref in references:
+                            if len(references[ref]) != 1:
+                                raise ValueError(f'REFERENCE_AMBIGUOUS: strategy.{stage}.{key}={ref}')
+                            condition[key] = references[ref][0]
         return values
 
     @model_validator(mode='after')

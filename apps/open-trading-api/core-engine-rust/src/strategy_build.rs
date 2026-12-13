@@ -351,6 +351,8 @@ fn dsl_condition_to_logic_node(condition: &dsl::Condition) -> parser::LogicNode 
             dsl::Logic::And => "AND".to_string(),
             dsl::Logic::Or => "OR".to_string(),
         },
+        negate: false,
+        groups: Vec::new(),
         conditions: condition
             .exprs
             .iter()

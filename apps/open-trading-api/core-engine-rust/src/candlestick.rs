@@ -326,7 +326,7 @@ pub fn lower(strategy: &crate::parser::KisStrategy) -> Result<crate::parser::Kis
     .into_iter()
     .flatten()
     {
-        for condition in &mut group.conditions {
+        for condition in group.all_conditions_mut() {
             if let Some(alias) = condition.candlestick.take() {
                 if !aliases.contains(&alias) {
                     return Err(format!("CANDLESTICK_UNKNOWN: {alias}"));
@@ -337,6 +337,12 @@ pub fn lower(strategy: &crate::parser::KisStrategy) -> Result<crate::parser::Kis
                     || condition.value.is_some()
                     || condition.compare_scalar.is_some()
                     || condition.compare_operation.is_some()
+                    || condition.compare_low.is_some()
+                    || condition.compare_high.is_some()
+                    || condition.compare_low_output.is_some()
+                    || condition.compare_high_output.is_some()
+                    || condition.lookback_bars.is_some()
+                    || condition.slope_bars.is_some()
                 {
                     return Err("CANDLESTICK_CONDITION_CONFLICT".into());
                 }

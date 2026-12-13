@@ -91,7 +91,9 @@ pub(crate) fn operator_normalization(value: &Value, path: &str) -> Result<Value>
         "cross_above" | "crosses_above" | "crossover" | "indicator_cross_above" => "cross_above",
         "cross_below" | "crosses_below" | "crossunder" | "indicator_cross_below" => "cross_below",
         "breaks" => "breaks",
-        "between" => return Err(format!("OPERATOR_BETWEEN_UNRESOLVED: {path}")),
+        "between" => "between",
+        "rising" => "rising",
+        "falling" => "falling",
         _ => return Err(format!("OPERATOR_UNSUPPORTED: {path}={value:?}")),
     };
     Ok(Value::String(operator.into()))
@@ -146,13 +148,238 @@ pub(crate) fn node_data_keys(kind: &str, path: &str) -> Result<&'static str> {
     match kind {
         "trigger" => Ok("mode trigger open close"),
         "indicator" => Ok("mode alias indicator_id params output benchmark_target series_target series_timeframe candle_reference candle_offset_bars param_group"),
-        "condition" => Ok("mode expression operator compare_scalar compare_operation logic condition_count series_target series_timeframe candle_reference candle_offset_bars left_type left_value left_price_field left_indicator_alias left_output left_fundamental_field left_session_field left_event_field left_series_target left_series_timeframe right_type right_value right_price_field right_indicator_alias right_output right_fundamental_field right_session_field right_event_field right_series_target right_series_timeframe"),
+        "condition" => Ok("mode expression operator compare_scalar compare_operation logic condition_count series_target series_timeframe candle_reference candle_offset_bars left_type left_value left_price_field left_indicator_alias left_output left_fundamental_field left_session_field left_event_field left_series_target left_series_timeframe right_type right_value right_price_field right_indicator_alias right_output right_fundamental_field right_session_field right_event_field right_series_target right_series_timeframe left_calendar_field right_calendar_field low_type low_value low_price_field low_indicator_alias low_output low_fundamental_field low_session_field low_event_field low_series_target low_series_timeframe low_calendar_field high_type high_value high_price_field high_indicator_alias high_output high_fundamental_field high_session_field high_event_field high_series_target high_series_timeframe high_calendar_field negate temporal_kind temporal_bars lookback_bars slope_bars"),
         "state" => Ok("state_action variable write_expression write_mode state"),
         "action" => Ok("mode action size_mode size_value sizing_basis sizing_value"),
         "risk" => Ok("rule anchor max_bars after before"),
         "flow" => Ok("flow position_states position_state bars"),
         _ => Err(format!("UNKNOWN_EXECUTION_KEY: {path}.kind={kind}")),
     }
+}
+
+/// Stage group depth: the stage group itself is depth 1, `groups[]` children add one.
+pub(crate) const MAX_CONDITION_GROUP_DEPTH: usize = 4;
+pub(crate) const MAX_TEMPORAL_BARS: u64 = 2000;
+
+fn normalize_stage_group(
+    group: &mut Value,
+    stage: &str,
+    path: &str,
+    depth: usize,
+    aliases: &HashSet<String>,
+    refs: &HashMap<String, Vec<String>>,
+) -> Result<()> {
+    if depth > MAX_CONDITION_GROUP_DEPTH {
+        return Err(format!("CONDITION_GROUP_DEPTH_EXCEEDED: {path}"));
+    }
+    if !group.is_mapping() {
+        return Err(format!("EXECUTION_TYPE_MISMATCH: {path}: expected mapping"));
+    }
+    known_keys(group, "logic conditions negate groups", path)?;
+    boolean_fields(group, "negate", path)?;
+    if group.get("logic").is_none() {
+        let default = if stage == "exit" { "OR" } else { "AND" };
+        group["logic"] = Value::String(default.into());
+    }
+    if let Some(conditions) = group["conditions"].as_sequence_mut() {
+        for (i, condition) in conditions.iter_mut().enumerate() {
+            normalize_stage_condition(condition, &format!("{path}.conditions[{i}]"), aliases, refs)?;
+        }
+    }
+    if let Some(children) = group.get_mut("groups").and_then(Value::as_sequence_mut) {
+        for (i, child) in children.iter_mut().enumerate() {
+            normalize_stage_group(child, stage, &format!("{path}.groups[{i}]"), depth + 1, aliases, refs)?;
+        }
+    }
+    Ok(())
+}
+
+fn normalize_stage_condition(
+    condition: &mut Value,
+    path: &str,
+    aliases: &HashSet<String>,
+    refs: &HashMap<String, Vec<String>>,
+) -> Result<()> {
+    indicator_output_normalization(condition, path)?;
+    known_keys(condition, CONDITION_KEYS, path)?;
+    validate_condition_fields(condition, path)?;
+    if let Some(value) = condition.get("operator") {
+        condition["operator"] = operator_normalization(value, &format!("{path}.operator"))?;
+    }
+    if let Some(value) = condition.get("series_timeframe") {
+        timeframe_normalization(value, &format!("{path}.series_timeframe"))?;
+    }
+    for key in ["indicator", "compare_to", "compare_low", "compare_high", "candlestick"] {
+        if let Some(reference) = condition[key].as_str() {
+            if !aliases.contains(reference) {
+                if let Some(targets) = refs.get(reference) {
+                    if targets.len() != 1 {
+                        return Err(format!("REFERENCE_AMBIGUOUS: {path}.{key}={reference}"));
+                    }
+                    condition[key] = Value::String(targets[0].clone());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+const CONDITION_KEYS: &str = "indicator operator compare_to value compare_low compare_high output compare_output compare_low_output compare_high_output compare_scalar compare_operation candlestick signal series_target series_timeframe candle_reference candle_offset_bars action sizing_basis sizing_value negate temporal lookback_bars slope_bars";
+
+fn param_reference_text(value: &Value) -> bool {
+    value.as_str().is_some_and(|raw| {
+        raw.strip_prefix("$params.")
+            .or_else(|| raw.strip_prefix('$'))
+            .is_some_and(|name| {
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .enumerate()
+                        .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+            })
+    })
+}
+
+/// Integer in `min..=MAX_TEMPORAL_BARS`, or a `$param` reference awaiting binding.
+pub(crate) fn bars_in_range(value: &Value, min: u64) -> bool {
+    param_reference_text(value)
+        || value.as_u64().is_some_and(|n| (min..=MAX_TEMPORAL_BARS).contains(&n))
+}
+
+/// Condition-level extension rules shared by document normalization and the typed
+/// strategy path (`strategy::validate_condition`). Fail-closed; one place only.
+pub(crate) fn validate_condition_fields(condition: &Value, path: &str) -> Result<()> {
+    let has = |key: &str| condition.get(key).is_some_and(|v| !v.is_null());
+    if let Some(negate) = condition.get("negate") {
+        if !negate.is_bool() {
+            return Err(format!("EXECUTION_TYPE_MISMATCH: {path}.negate: expected boolean"));
+        }
+    }
+    let candlestick = has("candlestick");
+    let operator = condition
+        .get("operator")
+        .and_then(|raw| operator_normalization(raw, path).ok())
+        .and_then(|v| v.as_str().map(str::to_string));
+    let operator = operator.as_deref().unwrap_or("");
+    let bounds_present = has("compare_low") || has("compare_high") || has("compare_low_output") || has("compare_high_output");
+    if candlestick {
+        if bounds_present {
+            return Err(format!("BETWEEN_BOUNDS_UNEXPECTED: {path}"));
+        }
+        if has("lookback_bars") {
+            return Err(format!("TREND_LOOKBACK_UNEXPECTED: {path}"));
+        }
+        if has("slope_bars") {
+            return Err(format!("SLOPE_BARS_INVALID: {path}"));
+        }
+    } else {
+        match operator {
+            "between" => {
+                if !has("compare_low") || !has("compare_high") {
+                    return Err(format!("BETWEEN_BOUNDS_MISSING: {path}"));
+                }
+                if has("compare_to") || has("value") {
+                    return Err(format!("RHS_AMBIGUOUS: {path}"));
+                }
+                if has("compare_scalar") || has("compare_operation") {
+                    return Err(format!("BETWEEN_SCALAR_UNSUPPORTED: {path}"));
+                }
+                if has("lookback_bars") {
+                    return Err(format!("TREND_LOOKBACK_UNEXPECTED: {path}"));
+                }
+                if let (Some(low), Some(high)) = (
+                    condition["compare_low"].as_f64().filter(|n| n.is_finite()),
+                    condition["compare_high"].as_f64().filter(|n| n.is_finite()),
+                ) {
+                    if low > high {
+                        return Err(format!("BETWEEN_BOUNDS_INVALID: {path}"));
+                    }
+                }
+            }
+            "rising" | "falling" => {
+                if !condition.get("lookback_bars").is_some_and(|v| bars_in_range(v, 2)) {
+                    return Err(format!("TREND_LOOKBACK_INVALID: {path}"));
+                }
+                if ["compare_to", "value", "compare_scalar", "compare_operation"]
+                    .iter()
+                    .any(|key| has(key))
+                    || bounds_present
+                {
+                    return Err(format!("RHS_UNEXPECTED: {path}"));
+                }
+            }
+            _ => {
+                match (condition.get("compare_to"), condition.get("value")) {
+                    (Some(_), Some(_)) => return Err(format!("RHS_AMBIGUOUS: {path}")),
+                    (None, None) => return Err(format!("RHS_MISSING: {path}")),
+                    _ => {}
+                }
+                validate_scalar(
+                    condition.get("compare_scalar").and_then(Value::as_f64),
+                    condition.get("compare_operation").and_then(Value::as_str),
+                    path,
+                )?;
+                if bounds_present {
+                    return Err(format!("BETWEEN_BOUNDS_UNEXPECTED: {path}"));
+                }
+                if has("lookback_bars") {
+                    return Err(format!("TREND_LOOKBACK_UNEXPECTED: {path}"));
+                }
+            }
+        }
+    }
+    if let Some(slope) = condition.get("slope_bars").filter(|v| !v.is_null()) {
+        if !bars_in_range(slope, 2) {
+            return Err(format!("SLOPE_BARS_INVALID: {path}"));
+        }
+    }
+    if let Some(temporal) = condition.get("temporal").filter(|v| !v.is_null()) {
+        let kind_ok = matches!(temporal.get("kind").and_then(Value::as_str), Some("within_bars" | "consecutive_bars"));
+        let keys_ok = temporal.as_mapping().is_some_and(|map| {
+            map.keys().all(|key| matches!(key.as_str(), Some("kind" | "bars")))
+        });
+        if !kind_ok || !keys_ok || !temporal.get("bars").is_some_and(|v| bars_in_range(v, 1)) {
+            return Err(format!("TEMPORAL_INVALID: {path}"));
+        }
+    }
+    Ok(())
+}
+
+/// Graph condition nodes carry the same extension fields flattened (`temporal_kind`,
+/// `temporal_bars`, `low_*`, `high_*`). Reject the combinations that would otherwise
+/// evaluate to a silent constant false.
+fn validate_graph_condition_data(data: &Value, path: &str) -> Result<()> {
+    let has = |key: &str| data.get(key).is_some_and(|v| !v.is_null());
+    if let Some(negate) = data.get("negate") {
+        if !negate.is_bool() {
+            return Err(format!("EXECUTION_TYPE_MISMATCH: {path}.negate: expected boolean"));
+        }
+    }
+    match data.get("operator").and_then(Value::as_str) {
+        Some("between") if !(has("low_type") && has("high_type")) => {
+            return Err(format!("BETWEEN_BOUNDS_MISSING: {path}"));
+        }
+        Some("rising" | "falling") if !data.get("lookback_bars").is_some_and(|v| bars_in_range(v, 2)) => {
+            return Err(format!("TREND_LOOKBACK_INVALID: {path}"));
+        }
+        _ => {}
+    }
+    if has("lookback_bars") && !matches!(data.get("operator").and_then(Value::as_str), Some("rising" | "falling")) {
+        return Err(format!("TREND_LOOKBACK_UNEXPECTED: {path}"));
+    }
+    if let Some(slope) = data.get("slope_bars").filter(|v| !v.is_null()) {
+        if !bars_in_range(slope, 2) {
+            return Err(format!("SLOPE_BARS_INVALID: {path}"));
+        }
+    }
+    if has("temporal_kind") != has("temporal_bars")
+        || (has("temporal_kind")
+            && (!matches!(data["temporal_kind"].as_str(), Some("within_bars" | "consecutive_bars"))
+                || !bars_in_range(&data["temporal_bars"], 1)))
+    {
+        return Err(format!("TEMPORAL_INVALID: {path}"));
+    }
+    Ok(())
 }
 
 fn default_normalization(doc: &mut Value) {
@@ -262,47 +489,7 @@ fn normalize_document_impl(doc: &mut Value, strict: bool) -> Result<()> {
             continue;
         }
         let group = &mut strategy[stage];
-        known_keys(group, "logic conditions", &format!("strategy.{stage}"))?;
-        if group.get("logic").is_none() {
-            group["logic"] = Value::String(if stage == "exit" { "OR" } else { "AND" }.into());
-        }
-        if let Some(conditions) = group["conditions"].as_sequence_mut() {
-            for (i, condition) in conditions.iter_mut().enumerate() {
-                let path = format!("strategy.{stage}.conditions[{i}]");
-                indicator_output_normalization(condition, &path)?;
-                known_keys(condition, "indicator operator compare_to value output compare_output compare_scalar compare_operation candlestick signal series_target series_timeframe candle_reference candle_offset_bars action sizing_basis sizing_value", &path)?;
-                if condition.get("candlestick").is_none() {
-                    match (condition.get("compare_to"), condition.get("value")) {
-                        (Some(_), Some(_)) => return Err(format!("RHS_AMBIGUOUS: {path}")),
-                        (None, None) => return Err(format!("RHS_MISSING: {path}")),
-                        _ => {}
-                    }
-                    validate_scalar(condition.get("compare_scalar").and_then(Value::as_f64),
-                        condition.get("compare_operation").and_then(Value::as_str), &path)?;
-                }
-                if let Some(value) = condition.get("operator") {
-                    condition["operator"] =
-                        operator_normalization(value, &format!("{path}.operator"))?;
-                }
-                if let Some(value) = condition.get("series_timeframe") {
-                    timeframe_normalization(value, &format!("{path}.series_timeframe"))?;
-                }
-                for key in ["indicator", "compare_to", "candlestick"] {
-                    if let Some(reference) = condition[key].as_str() {
-                        if !aliases.contains(reference) {
-                            if let Some(targets) = refs.get(reference) {
-                                if targets.len() != 1 {
-                                    return Err(format!(
-                                        "REFERENCE_AMBIGUOUS: {path}.{key}={reference}"
-                                    ));
-                                }
-                                condition[key] = Value::String(targets[0].clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        normalize_stage_group(group, stage, &format!("strategy.{stage}"), 1, &aliases, &refs)?;
     }
     known_keys(&strategy["state"], "scope variables", "strategy.state")?;
     if let Some(items) = strategy["state"]["variables"].as_sequence() {
@@ -361,10 +548,15 @@ fn normalize_document_impl(doc: &mut Value, strict: bool) -> Result<()> {
                     data["operator"] =
                         operator_normalization(value, &format!("{path}.data.operator"))?;
                 }
+                if kind == "condition" {
+                    validate_graph_condition_data(data, &format!("{path}.data"))?;
+                }
                 for key in [
                     "series_timeframe",
                     "left_series_timeframe",
                     "right_series_timeframe",
+                    "low_series_timeframe",
+                    "high_series_timeframe",
                 ] {
                     if let Some(value) = data.get(key) {
                         timeframe_normalization(value, &format!("{path}.data.{key}"))?;

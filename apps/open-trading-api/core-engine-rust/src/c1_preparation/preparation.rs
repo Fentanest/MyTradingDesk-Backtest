@@ -223,7 +223,9 @@ pub(crate) fn strategy_requirements<'a>(
                 .get("operator")
                 .and_then(Value::as_str)
                 .is_some_and(|op| op.contains("cross"));
-            let offset = candle_offset + usize::from(cross);
+            let offset = candle_offset
+                + usize::from(cross)
+                + crate::graph_runtime::model::condition_extra_lookback(&node.data);
             for series in condition_input_series_refs(plan, node, &timeframe) {
                 // A coarser or peer series can carry its last closed price
                 // across the start boundary before its first active row.

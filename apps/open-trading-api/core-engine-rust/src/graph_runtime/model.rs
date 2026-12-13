@@ -470,7 +470,7 @@ pub fn condition_input_series_refs(
     base_timeframe: &str,
 ) -> Vec<RuntimeSeriesRef> {
     let mut refs = vec![node_series_ref(node, base_timeframe)];
-    for side in ["left", "right"] {
+    for side in CONDITION_OPERANDS {
         if read_json_string(node.data.get(&format!("{side}_type"))).as_deref() == Some("price") {
             refs.push(RuntimeSeriesRef::new(
                 read_json_string(node.data.get(&format!("{side}_series_target")))
@@ -498,11 +498,26 @@ pub(crate) fn condition_uses_indicator(condition: &RuntimeGraphNode, indicator: 
         return false;
     };
     read_json_string(condition.data.get("mode")).as_deref() == Some("expression")
-        || ["left_indicator_alias", "right_indicator_alias"]
+        || CONDITION_OPERANDS
             .iter()
-            .any(|key| {
-                read_json_string(condition.data.get(*key)).as_deref() == Some(alias.as_str())
+            .any(|side| {
+                read_json_string(condition.data.get(&format!("{side}_indicator_alias"))).as_deref() == Some(alias.as_str())
             })
+}
+
+/// Operand slots of a graph condition node: `between` reads `low`/`high` instead of `right`.
+pub(crate) const CONDITION_OPERANDS: [&str; 4] = ["left", "right", "low", "high"];
+
+fn bars_field(data: &Map<String, Value>, key: &str) -> usize {
+    data.get(key).and_then(Value::as_u64).unwrap_or(0) as usize
+}
+
+/// Extra older bars one condition reads beyond its cursor: temporal window, trend
+/// look-back and slope window each reach `n - 1` bars back (they nest, so they add).
+pub(crate) fn condition_extra_lookback(data: &Map<String, Value>) -> usize {
+    bars_field(data, "temporal_bars").saturating_sub(1)
+        + bars_field(data, "lookback_bars").saturating_sub(1)
+        + bars_field(data, "slope_bars").saturating_sub(1)
 }
 
 /// A forming primary series may lack final rows; any closed consumer still
@@ -945,7 +960,7 @@ fn collect_legacy_indicator_metadata(
     .into_iter()
     .flatten()
     {
-        for condition in &logic_node.conditions {
+        for condition in logic_node.all_conditions() {
             if indicator_aliases.contains(condition.indicator.trim()) {
                 merge_legacy_indicator_metadata(
                     &mut metadata,
@@ -953,15 +968,16 @@ fn collect_legacy_indicator_metadata(
                     condition,
                 )?;
             }
-            if let Some(alias) = yaml_string(condition.compare_to.as_ref())
-                .or_else(|| yaml_string(condition.value.as_ref()))
-                .filter(|alias| indicator_aliases.contains(alias.as_str()))
-            {
-                merge_legacy_indicator_metadata(
-                    &mut metadata,
-                    &alias,
-                    condition,
-                )?;
+            for operand in [
+                condition.compare_to.as_ref().or(condition.value.as_ref()),
+                condition.compare_low.as_ref(),
+                condition.compare_high.as_ref(),
+            ] {
+                if let Some(alias) = yaml_string(operand)
+                    .filter(|alias| indicator_aliases.contains(alias.as_str()))
+                {
+                    merge_legacy_indicator_metadata(&mut metadata, &alias, condition)?;
+                }
             }
         }
     }
@@ -1055,6 +1071,12 @@ fn insert_operand_from_string(
         );
         return Ok(());
     }
+    // Trading-date weekday (Mon=1..Sun=7); an indicator alias of the same name wins above.
+    if trimmed == "weekday" {
+        data.insert(format!("{prefix}_type"), Value::String("calendar".to_string()));
+        data.insert(format!("{prefix}_calendar_field"), Value::String("weekday".to_string()));
+        return Ok(());
+    }
     if let Ok(number) = trimmed.parse::<f64>() {
         data.insert(format!("{prefix}_type"), Value::String("value".to_string()));
         data.insert(format!("{prefix}_value"), Value::from(number));
@@ -1129,7 +1151,7 @@ fn data_string(data: &Map<String, Value>, key: &str) -> Option<String> {
 fn apply_condition_scope_metadata(data: &mut Map<String, Value>, condition: &Condition) {
     if let Some(target) = trimmed_non_empty(condition.series_target.as_deref()) {
         data.insert("series_target".to_string(), Value::String(target.clone()));
-        for prefix in ["left", "right"] {
+        for prefix in CONDITION_OPERANDS {
             if data_string(data, &format!("{prefix}_type")).as_deref() == Some("price") {
                 data.insert(
                     format!("{prefix}_series_target"),
@@ -1143,7 +1165,7 @@ fn apply_condition_scope_metadata(data: &mut Map<String, Value>, condition: &Con
             "series_timeframe".to_string(),
             Value::String(timeframe.clone()),
         );
-        for prefix in ["left", "right"] {
+        for prefix in CONDITION_OPERANDS {
             if data_string(data, &format!("{prefix}_type")).as_deref() == Some("price") {
                 data.insert(
                     format!("{prefix}_series_timeframe"),
@@ -1179,7 +1201,14 @@ fn normalize_stage_action(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn trading_stage_action_groups(logic_node: &LogicNode) -> BTreeMap<String, LogicNode> {
+fn trading_stage_action_groups(logic_node: &LogicNode) -> Result<BTreeMap<String, LogicNode>, String> {
+    // scale_in/scale_out are chosen from the stage's own conditions. An action inside a
+    // nested group would be dropped silently, so it is refused instead.
+    for (index, child) in logic_node.groups.iter().enumerate() {
+        if child.all_conditions().iter().any(|c| normalize_stage_action(c.action.as_deref()).is_some()) {
+            return Err(format!("TRADING_NESTED_ACTION_UNSUPPORTED: strategy.trading.groups[{index}]"));
+        }
+    }
     let mut groups = BTreeMap::<String, LogicNode>::new();
     let mut common_conditions = Vec::new();
     for condition in &logic_node.conditions {
@@ -1188,7 +1217,9 @@ fn trading_stage_action_groups(logic_node: &LogicNode) -> BTreeMap<String, Logic
                 .entry(action)
                 .or_insert_with(|| LogicNode {
                     logic: logic_node.logic.clone(),
+                    negate: logic_node.negate,
                     conditions: Vec::new(),
+                    groups: logic_node.groups.clone(),
                 })
                 .conditions
                 .push(condition.clone());
@@ -1205,7 +1236,7 @@ fn trading_stage_action_groups(logic_node: &LogicNode) -> BTreeMap<String, Logic
         }
     }
 
-    groups
+    Ok(groups)
 }
 
 fn apply_stage_action_sizing(data: &mut Map<String, Value>, condition: &Condition) {
@@ -1262,19 +1293,44 @@ fn append_strategy_logic_stage(
     nodes: &mut Vec<RuntimeGraphNode>,
     edges: &mut Vec<RuntimeGraphEdge>,
 ) -> Result<(), String> {
-    if logic_node.conditions.is_empty() {
+    if !logic_node.has_any_condition() {
         return Ok(());
     }
 
     let id_prefix = group_key
         .map(|key| format!("legacy_{stage}_{key}"))
         .unwrap_or_else(|| format!("legacy_{stage}"));
+    let group_id = append_logic_group(
+        stage,
+        &id_prefix,
+        &format!("Legacy {} Logic", stage.to_uppercase()),
+        logic_node,
+        gate_source,
+        indicator_aliases,
+        params,
+        nodes,
+        edges,
+    )?;
+    edges.push(runtime_edge(&group_id, action_target, Some("true")));
+    Ok(())
+}
+
+/// One `logic_group` node plus its conditions; nested `groups[]` become child
+/// `logic_group` nodes wired into the parent. A group without any condition or
+/// child group is still emitted so that it evaluates to false (even when negated).
+fn append_logic_group(
+    stage: &str,
+    id_prefix: &str,
+    title: &str,
+    logic_node: &LogicNode,
+    gate_source: Option<&str>,
+    indicator_aliases: &HashSet<String>,
+    params: &BTreeMap<String, Value>,
+    nodes: &mut Vec<RuntimeGraphNode>,
+    edges: &mut Vec<RuntimeGraphEdge>,
+) -> Result<String, String> {
     let group_id = format!("{id_prefix}_group");
-    let mut group = runtime_node(
-        &group_id,
-        "condition",
-        format!("Legacy {} Logic", stage.to_uppercase()),
-    );
+    let mut group = runtime_node(&group_id, "condition", title.to_string());
     group
         .data
         .insert("mode".to_string(), Value::String("logic_group".to_string()));
@@ -1289,6 +1345,9 @@ fn append_strategy_logic_stage(
         "condition_count".to_string(),
         Value::from(logic_node.conditions.len() as i64),
     );
+    if logic_node.negate {
+        group.data.insert("negate".to_string(), Value::Bool(true));
+    }
     nodes.push(group);
 
     for (index, condition) in logic_node.conditions.iter().enumerate() {
@@ -1305,19 +1364,36 @@ fn append_strategy_logic_stage(
             indicator_aliases,
             params,
         )?;
-        if let Some(compare_to) = condition.compare_to.as_ref().or(condition.value.as_ref()) {
-            insert_condition_right_operand(&mut node.data, compare_to, indicator_aliases, params)?;
-        } else {
-            return Err(format!(
-                "legacy {stage} condition {} is missing compare_to/value",
-                index + 1
-            ));
+        match condition.operator.as_str() {
+            "between" => {
+                let (Some(low), Some(high)) = (condition.compare_low.as_ref(), condition.compare_high.as_ref()) else {
+                    return Err(format!("BETWEEN_BOUNDS_MISSING: legacy {stage} condition {}", index + 1));
+                };
+                insert_operand_from_yaml(&mut node.data, "low", low, indicator_aliases, params)?;
+                insert_operand_from_yaml(&mut node.data, "high", high, indicator_aliases, params)?;
+            }
+            "rising" | "falling" => {}
+            _ => {
+                if let Some(compare_to) = condition.compare_to.as_ref().or(condition.value.as_ref()) {
+                    insert_condition_right_operand(&mut node.data, compare_to, indicator_aliases, params)?;
+                } else {
+                    return Err(format!(
+                        "legacy {stage} condition {} is missing compare_to/value",
+                        index + 1
+                    ));
+                }
+            }
         }
         node.data.insert(
             "operator".to_string(),
             Value::String(condition.operator.clone()),
         );
-        for (prefix, output) in [("left", &condition.output), ("right", &condition.compare_output)] {
+        for (prefix, output) in [
+            ("left", &condition.output),
+            ("right", &condition.compare_output),
+            ("low", &condition.compare_low_output),
+            ("high", &condition.compare_high_output),
+        ] {
             if let Some(output) = output { node.data.insert(format!("{prefix}_output"), Value::from(output.clone())); }
         }
         if let Some(scalar) = condition.compare_scalar {
@@ -1325,6 +1401,18 @@ fn append_strategy_logic_stage(
         }
         if let Some(operation) = &condition.compare_operation {
             node.data.insert("compare_operation".into(), Value::from(operation.clone()));
+        }
+        if condition.negate {
+            node.data.insert("negate".into(), Value::Bool(true));
+        }
+        if let Some(temporal) = &condition.temporal {
+            node.data.insert("temporal_kind".into(), Value::from(temporal.kind.clone()));
+            node.data.insert("temporal_bars".into(), yaml_to_json(&temporal.bars));
+        }
+        for (key, value) in [("lookback_bars", &condition.lookback_bars), ("slope_bars", &condition.slope_bars)] {
+            if let Some(value) = value {
+                node.data.insert(key.into(), yaml_to_json(value));
+            }
         }
         apply_condition_scope_metadata(&mut node.data, condition);
         nodes.push(node);
@@ -1334,8 +1422,21 @@ fn append_strategy_logic_stage(
         edges.push(runtime_edge(&condition_id, &group_id, None));
     }
 
-    edges.push(runtime_edge(&group_id, action_target, Some("true")));
-    Ok(())
+    for (index, child) in logic_node.groups.iter().enumerate() {
+        let child_id = append_logic_group(
+            stage,
+            &format!("{id_prefix}_g{}", index + 1),
+            &format!("Legacy {} Group {}", stage.to_uppercase(), index + 1),
+            child,
+            gate_source,
+            indicator_aliases,
+            params,
+            nodes,
+            edges,
+        )?;
+        edges.push(runtime_edge(&child_id, &group_id, None));
+    }
+    Ok(group_id)
 }
 
 /// `id: $signal_ma_type` 처럼 지표 종류를 파라미터로 고른 표기를 실제 지표 id 로 푼다.
@@ -1373,19 +1474,19 @@ fn build_plan_from_legacy_strategy(
         .strategy
         .entry
         .as_ref()
-        .map(|node| !node.conditions.is_empty())
+        .map(LogicNode::has_any_condition)
         .unwrap_or(false);
     let has_trading = strategy
         .strategy
         .trading
         .as_ref()
-        .map(|node| !node.conditions.is_empty())
+        .map(LogicNode::has_any_condition)
         .unwrap_or(false);
     let has_exit = strategy
         .strategy
         .exit
         .as_ref()
-        .map(|node| !node.conditions.is_empty())
+        .map(LogicNode::has_any_condition)
         .unwrap_or(false);
     let has_native_risk = risk.stop_loss_pct.is_some()
         || risk.take_profit_pct.is_some()
@@ -1562,7 +1663,7 @@ fn build_plan_from_legacy_strategy(
 
     if has_trading {
         let trading_logic = strategy.strategy.trading.as_ref().expect("trading checked");
-        let action_groups = trading_stage_action_groups(trading_logic);
+        let action_groups = trading_stage_action_groups(trading_logic)?;
         if action_groups.is_empty() {
             let mut manage = runtime_node("action_manage", "action", "Manage");
             manage
@@ -1800,7 +1901,7 @@ fn prepare_condition_outputs(nodes: &mut Vec<RuntimeGraphNode>) -> Result<(), St
         .filter_map(|n| data_string(&n.data, "alias").map(|alias| (alias, n.clone()))).collect();
     let mut selected = Vec::new();
     for node in nodes.iter_mut().filter(|n| n.kind == "condition") {
-        for prefix in ["left", "right"] {
+        for prefix in CONDITION_OPERANDS {
             if data_string(&node.data, &format!("{prefix}_type")).as_deref() != Some("indicator") { continue; }
             let alias = data_string(&node.data, &format!("{prefix}_indicator_alias")).unwrap_or_default();
             let Some(source) = sources.get(&alias) else { return Err(format!("REFERENCE_UNKNOWN: {}.{prefix}={alias}", node.id)); };
@@ -2313,7 +2414,7 @@ pub fn build_plan_from_strategy(
     let strategy = &lowered;
     crate::strategy::validate_indicator_parameters(strategy)?;
     for (stage, group) in [("entry", &strategy.strategy.entry), ("trading", &strategy.strategy.trading), ("exit", &strategy.strategy.exit)] {
-        for (i, condition) in group.iter().flat_map(|g| &g.conditions).enumerate() {
+        for (i, condition) in group.iter().flat_map(|g| g.all_conditions()).enumerate() {
             crate::strategy::validate_condition(condition, &format!("strategy.{stage}.conditions[{i}]"))?;
         }
     }
@@ -2351,7 +2452,7 @@ pub fn build_plan_from_strategy(
                     .strategy
                     .trading
                     .as_ref()
-                    .map(|node| !node.conditions.is_empty())
+                    .map(LogicNode::has_any_condition)
                     .unwrap_or(false)
                     || risk.stop_loss_pct.is_some()
                     || risk.take_profit_pct.is_some()

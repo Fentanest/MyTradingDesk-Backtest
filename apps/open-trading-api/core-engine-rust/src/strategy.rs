@@ -368,14 +368,14 @@ pub(crate) fn validate_indicator_parameters(s: &KisStrategy) -> Result<(), Strin
 }
 
 pub(crate) fn validate_condition(cond: &crate::parser::Condition, path: &str) -> Result<(), String> {
-    if cond.candlestick.is_some() { return Ok(()); }
-    map_operator(&cond.operator)?;
-    match (&cond.compare_to, &cond.value) {
-        (Some(_), Some(_)) => return Err(format!("RHS_AMBIGUOUS: {path}")),
-        (None, None) => return Err(format!("RHS_MISSING: {path}")),
-        _ => {}
+    // One rule set for documents and typed callers (negate/between/temporal/trend/slope + RHS).
+    let raw = serde_yaml::to_value(cond).map_err(|e| e.to_string())?;
+    if cond.candlestick.is_some() {
+        return crate::parser::normalization::validate_condition_fields(&raw, path);
     }
-    crate::parser::normalization::validate_scalar(cond.compare_scalar, cond.compare_operation.as_deref(), path)
+    // Operator spelling is checked first, as before.
+    crate::parser::normalization::operator_normalization(&YamlValue::from(cond.operator.as_str()), "condition.operator")?;
+    crate::parser::normalization::validate_condition_fields(&raw, path)
 }
 
 #[cfg(test)]
@@ -524,6 +524,14 @@ fn strategy_group_to_dsl(
     let logic = node.logic.to_uppercase();
     let connector = if logic == "OR" { " OR " } else { " AND " };
     let mut parts = Vec::new();
+    // The single-expression DSL cannot express NOT, nested groups, between, trend,
+    // slope, temporal or calendar operands; never evaluate them as a flat group.
+    for cond in node.all_conditions() {
+        validate_condition(cond, "legacy.condition")?;
+    }
+    if node.uses_extended_syntax() {
+        return Err("EXTENDED_CONDITION_UNSUPPORTED: nested groups, negate, between, rising/falling, temporal, slope_bars and weekday need the graph engine".into());
+    }
     for cond in &node.conditions {
         validate_condition(cond, "legacy.condition")?;
         validate_operand_output(&cond.indicator, cond.output.as_deref(), indicators)?;
@@ -764,7 +772,7 @@ fn map_operator(op: &str) -> Result<&'static str, String> {
         "greater_equal" => ">=", "less_equal" => "<=",
         "cross_above" => "crosses_above", "cross_below" => "crosses_below",
         "equal" => "==", "not_equal" => "!=",
-        _ => unreachable!("normalized operator"),
+        other => return Err(format!("EXTENDED_CONDITION_UNSUPPORTED: operator {other} needs the graph engine")),
     })
 }
 

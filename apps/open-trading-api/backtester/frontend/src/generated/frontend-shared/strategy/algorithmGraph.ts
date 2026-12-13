@@ -79,12 +79,16 @@ function buildRiskSummary(risk: RiskManagement): string {
   return enabled.length > 0 ? enabled.join(" · ") : "활성 리스크 규칙 없음";
 }
 
+function groupHasContent(group: BuilderConditionGroup | undefined): boolean {
+  return !!group && (group.conditions.length > 0 || (group.groups ?? []).some(groupHasContent));
+}
+
 function hasLegacyExecutionContent(seed: AlgorithmLegacySeed): boolean {
   return (
     seed.indicators.length > 0 ||
-    seed.entry.conditions.length > 0 ||
-    Boolean(seed.trading && seed.trading.conditions.length > 0) ||
-    seed.exit.conditions.length > 0 ||
+    groupHasContent(seed.entry) ||
+    groupHasContent(seed.trading) ||
+    groupHasContent(seed.exit) ||
     seed.risk.stopLoss.enabled ||
     seed.risk.takeProfit.enabled ||
     seed.risk.trailingStop.enabled ||
@@ -189,6 +193,7 @@ function summarizeOperand(condition: BuilderCondition["left"] | BuilderCondition
   if (condition.type === "fundamental") return `fund.${condition.fundamentalField || "per"}`;
   if (condition.type === "session") return `session.${condition.sessionField || "high"}`;
   if (condition.type === "event") return `event.${condition.eventField || "side"}`;
+  if (condition.type === "calendar") return condition.calendarField || "weekday";
 
   return String(condition.value ?? 0);
 }
@@ -202,9 +207,13 @@ function summarizeCondition(condition: BuilderCondition): { title: string; subti
   }
 
   const left = summarizeOperand(condition.left);
-  const right = summarizeOperand(condition.right);
+  const right = condition.operator === "between" && condition.low && condition.high
+    ? `${summarizeOperand(condition.low)} ~ ${summarizeOperand(condition.high)}`
+    : condition.operator === "rising" || condition.operator === "falling"
+      ? `${condition.lookbackBars ?? ""}봉`
+      : summarizeOperand(condition.right);
   return {
-    title: `${left} ${OPERATOR_LABELS[condition.operator]} ${right}`,
+    title: `${condition.negate ? "NOT " : ""}${left} ${OPERATOR_LABELS[condition.operator]} ${right}`,
     subtitle: "operand condition",
   };
 }
@@ -256,6 +265,7 @@ function buildConditionNode(
           left_type: "indicator",
           left_indicator_alias: condition.candlestickAlias,
           left_output: "value",
+          ...conditionExtraData(condition),
           operator: condition.candlestickSignal === "bullish" ? "greater_than"
             : condition.candlestickSignal === "bearish" ? "less_than" : "not_equal",
           right_type: "value",
@@ -292,8 +302,43 @@ function buildConditionNode(
         right_series_target: condition.right.seriesTarget,
         right_series_timeframe: condition.right.seriesTimeframe,
         right_value: condition.right.value,
+        ...operandCalendarData("left", condition.left),
+        ...operandCalendarData("right", condition.right),
+        ...(condition.operator === "between" ? { ...operandNodeData("low", condition.low), ...operandNodeData("high", condition.high) } : {}),
+        ...conditionExtraData(condition),
       },
   );
+}
+
+function conditionExtraData(condition: BuilderCondition): Record<string, unknown> {
+  return {
+    ...(condition.negate !== undefined ? { negate: condition.negate } : {}),
+    ...(condition.temporal ? { temporal_kind: condition.temporal.kind, temporal_bars: condition.temporal.bars } : {}),
+    ...(condition.lookbackBars !== undefined ? { lookback_bars: condition.lookbackBars } : {}),
+    ...(condition.slopeBars !== undefined ? { slope_bars: condition.slopeBars } : {}),
+  };
+}
+
+function operandCalendarData(prefix: "left" | "right", operand: BuilderCondition["left"]): Record<string, unknown> {
+  return operand.type === "calendar" ? { [`${prefix}_calendar_field`]: operand.calendarField || "weekday" } : {};
+}
+
+// between 양끝(low, high)을 left/right 와 같은 접미사의 노드 데이터로 옮긴다.
+function operandNodeData(prefix: "low" | "high", operand: BuilderCondition["left"] | undefined): Record<string, unknown> {
+  if (!operand) return {};
+  return {
+    [`${prefix}_type`]: operand.type,
+    [`${prefix}_indicator_alias`]: operand.indicatorAlias,
+    [`${prefix}_output`]: operand.indicatorOutput,
+    [`${prefix}_price_field`]: operand.priceField,
+    [`${prefix}_fundamental_field`]: operand.fundamentalField,
+    [`${prefix}_session_field`]: operand.sessionField,
+    [`${prefix}_event_field`]: operand.eventField,
+    [`${prefix}_series_target`]: operand.seriesTarget,
+    [`${prefix}_series_timeframe`]: operand.seriesTimeframe,
+    [`${prefix}_value`]: operand.value,
+    ...(operand.type === "calendar" ? { [`${prefix}_calendar_field`]: operand.calendarField || "weekday" } : {}),
+  };
 }
 
 function collectReferencedIndicatorAliases(condition: BuilderCondition): string[] {
@@ -305,6 +350,10 @@ function collectReferencedIndicatorAliases(condition: BuilderCondition): string[
 
   if (condition.right.type === "indicator" && condition.right.indicatorAlias) {
     aliases.add(condition.right.indicatorAlias);
+  }
+
+  for (const bound of [condition.low, condition.high]) {
+    if (bound?.type === "indicator" && bound.indicatorAlias) aliases.add(bound.indicatorAlias);
   }
 
   if (condition.isCandlestick && condition.candlestickAlias) {
@@ -328,43 +377,61 @@ function appendConditionStage(
         : "condition_exit_group";
   const actionNodeId =
     stage === "entry" ? "action_buy" : stage === "trading" ? "action_manage" : "action_sell";
+  const ruleLabel = stage === "entry" ? "entry rule" : stage === "trading" ? "trading rule" : "exit rule";
 
-  nodes.push(
-    makeNode(
-      groupNodeId,
-      "condition",
-      stage === "entry" ? "Entry Logic" : stage === "trading" ? "Trading Logic" : "Exit Logic",
-      conditionGroupPosition(stage),
-      `${group.logic} · ${group.conditions.length} conditions`,
-      {
-        mode: "logic_group",
-        logic: group.logic,
-        condition_count: group.conditions.length,
-      },
-    ),
-  );
+  const appendGroup = (current: BuilderConditionGroup, nodeId: string, parentNodeId: string | undefined, position: { x: number; y: number }, title: string) => {
+    const children = current.groups ?? [];
+    nodes.push(
+      makeNode(
+        nodeId,
+        "condition",
+        title,
+        position,
+        `${current.logic} · ${current.conditions.length + children.length} conditions`,
+        {
+          mode: "logic_group",
+          logic: current.logic,
+          condition_count: current.conditions.length + children.length,
+          ...(current.negate !== undefined ? { negate: current.negate } : {}),
+        },
+      ),
+    );
+    if (parentNodeId) {
+      edges.push({ id: `edge_${nodeId}_${parentNodeId}`, source: nodeId, target: parentNodeId, label: ruleLabel, branch: "default" });
+    }
 
-  group.conditions.forEach((condition, index) => {
-    const conditionNode = buildConditionNode(stage, condition, index);
-    nodes.push(conditionNode);
-    edges.push({
-      id: `edge_${conditionNode.id}_${groupNodeId}`,
-      source: conditionNode.id,
-      target: groupNodeId,
-      label: stage === "entry" ? "entry rule" : stage === "trading" ? "trading rule" : "exit rule",
-      branch: "default",
-    });
-
-    collectReferencedIndicatorAliases(condition).forEach((alias) => {
+    current.conditions.forEach((condition, index) => {
+      const conditionNode = buildConditionNode(stage, condition, index);
+      nodes.push(conditionNode);
       edges.push({
-        id: `edge_indicator_${alias}_${conditionNode.id}`,
-        source: `indicator_${alias}`,
-        target: conditionNode.id,
-        label: "signal",
+        id: `edge_${conditionNode.id}_${nodeId}`,
+        source: conditionNode.id,
+        target: nodeId,
+        label: ruleLabel,
         branch: "default",
       });
+
+      collectReferencedIndicatorAliases(condition).forEach((alias) => {
+        edges.push({
+          id: `edge_indicator_${alias}_${conditionNode.id}`,
+          source: `indicator_${alias}`,
+          target: conditionNode.id,
+          label: "signal",
+          branch: "default",
+        });
+      });
     });
-  });
+
+    children.forEach((child, index) => {
+      const childPosition = { x: position.x - 280, y: position.y + (index + 1) * 90 };
+      appendGroup(child, `${nodeId}_${index}`, nodeId, childPosition, `${title} / ${index + 1}`);
+    });
+  };
+
+  appendGroup(
+    group, groupNodeId, undefined, conditionGroupPosition(stage),
+    stage === "entry" ? "Entry Logic" : stage === "trading" ? "Trading Logic" : "Exit Logic",
+  );
 
   edges.push({
     id: `edge_${groupNodeId}_${actionNodeId}`,
@@ -385,7 +452,7 @@ function mergeMissingLegacyStages(
   const existingEdgeIds = new Set(nextEdges.map((edge) => edge.id));
 
   const appendStageIfMissing = (stage: StrategyStage, group: BuilderConditionGroup | undefined) => {
-    if (!group || group.conditions.length === 0 || hasStageConditionNodes(graph, stage)) {
+    if (!group || !groupHasContent(group) || hasStageConditionNodes(graph, stage)) {
       return;
     }
 
@@ -492,7 +559,7 @@ export function deriveAlgorithmGraphFromLegacy(seed: AlgorithmLegacySeed): Build
   });
 
   appendConditionStage("entry", seed.entry, nodes, edges);
-  if (seed.trading && seed.trading.conditions.length > 0) {
+  if (seed.trading && groupHasContent(seed.trading)) {
     appendConditionStage("trading", seed.trading, nodes, edges);
   }
   appendConditionStage("exit", seed.exit, nodes, edges);
@@ -543,13 +610,13 @@ export function deriveAlgorithmGraphFromLegacy(seed: AlgorithmLegacySeed): Build
 
   edges.push(
     { id: "edge_buy_state", source: "action_buy", target: "state_position", label: "entered", branch: "default" },
-    ...(seed.trading && seed.trading.conditions.length > 0
+    ...(seed.trading && groupHasContent(seed.trading)
       ? [
           { id: "edge_state_trading", source: "state_position", target: "condition_trading_group", label: "trading", branch: "loop" as const },
           { id: "edge_trading_state", source: "action_manage", target: "state_position", label: "keep managing", branch: "loop" as const },
         ]
       : [{ id: "edge_state_exit", source: "state_position", target: "condition_exit_group", label: "monitor", branch: "loop" as const }]),
-    ...(seed.trading && seed.trading.conditions.length > 0
+    ...(seed.trading && groupHasContent(seed.trading)
       ? [{ id: "edge_state_exit_after_trading", source: "state_position", target: "condition_exit_group", label: "exit watch", branch: "default" as const }]
       : []),
     { id: "edge_sell_risk", source: "action_sell", target: "risk_rules", label: "post-trade", branch: "default" },

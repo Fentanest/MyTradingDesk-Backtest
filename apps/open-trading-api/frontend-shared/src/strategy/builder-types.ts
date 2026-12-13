@@ -72,7 +72,10 @@ export type ConditionOperandType =
   | "price"
   | "fundamental"
   | "session"
-  | "event";
+  | "event"
+  | "calendar";
+
+export type CalendarField = "weekday";
 
 export type RuntimeEventField = "side" | "fill_qty" | "fill_price" | "order_id";
 
@@ -163,6 +166,7 @@ export interface ConditionOperand {
   fundamentalField?: FundamentalField;
   sessionField?: SessionField;
   eventField?: RuntimeEventField;
+  calendarField?: CalendarField;
   seriesTarget?: string;
   seriesTimeframe?: string;
 }
@@ -183,11 +187,29 @@ export interface BuilderCondition {
   /** Imported YAML metadata; empty means omitted, distinct from explicit context. */
   sourceSeriesTimeframe?: string;
   stageAction?: BuilderStageAction;
+  /** 조건 결과 부정. 시간 양화사(temporal) 결과를 감싼다. */
+  negate?: boolean;
+  /** `between` 의 양끝(포함). 다른 연산자에서는 쓰지 않는다. */
+  low?: ConditionOperand;
+  high?: ConditionOperand;
+  temporal?: BuilderTemporal;
+  /** `rising`/`falling` 의 연속 봉 수(2~2000 또는 `$param`). */
+  lookbackBars?: number | string;
+  /** 좌변을 (x[i]-x[i-n+1])/(n-1) 기울기로 바꾸는 봉 수(2~2000 또는 `$param`). */
+  slopeBars?: number | string;
+}
+
+export interface BuilderTemporal {
+  kind: "within_bars" | "consecutive_bars";
+  bars: number | string;
 }
 
 export interface BuilderConditionGroup {
   logic: "AND" | "OR";
   conditions: BuilderCondition[];
+  negate?: boolean;
+  /** 중첩 그룹(루트=깊이 1, 최대 4). */
+  groups?: BuilderConditionGroup[];
 }
 
 export interface RiskPercentRule {
@@ -459,6 +481,14 @@ export interface YamlCondition {
   compare_operation?: "mul" | "div" | "add" | "sub";
   output?: string;
   compare_output?: string; // 오른쪽 지표의 출력 필드 (예: macd_1의 signal)
+  compare_low?: string | number | boolean;
+  compare_high?: string | number | boolean;
+  compare_low_output?: string;
+  compare_high_output?: string;
+  negate?: boolean;
+  temporal?: { kind: "within_bars" | "consecutive_bars"; bars: number | string };
+  lookback_bars?: number | string;
+  slope_bars?: number | string;
   series_target?: string;
   series_timeframe?: BuilderCandleTimeframe;
   candle_reference?: BuilderCandleReference;
@@ -474,6 +504,8 @@ export interface YamlCondition {
 export interface YamlConditionGroup {
   logic: "AND" | "OR";
   conditions: YamlCondition[];
+  negate?: boolean;
+  groups?: YamlConditionGroup[];
 }
 
 export interface YamlPositionSizing {
@@ -701,6 +733,9 @@ export const OPERATOR_SENTENCE_LABELS: Record<ConditionOperator, string> = {
   equals: "같음 (=)",
   not_equal: "다름 (!=)",
   breaks: "초과 (breaks)",
+  between: "범위 (between, 양끝 포함)",
+  rising: "연속 상승",
+  falling: "연속 하락",
 };
 
 // 교차 연산자 확인 헬퍼

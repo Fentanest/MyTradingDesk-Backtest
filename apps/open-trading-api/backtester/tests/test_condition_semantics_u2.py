@@ -38,7 +38,7 @@ def test_fixture_generated_signals(name):
 
 @pytest.mark.parametrize('extra, code', [
     ({'operator': 'mystery'}, 'OPERATOR_UNSUPPORTED'),
-    ({'operator': 'between'}, 'OPERATOR_BETWEEN_UNRESOLVED'),
+    ({'operator': 'between'}, 'BETWEEN_BOUNDS_MISSING'),
     ({'compare_scalar': 0, 'compare_operation': 'div'}, 'COMPARE_DIV_ZERO'),
     ({'compare_operation': 'pow'}, 'COMPARE_OPERATION_INVALID'),
     ({'value': 100}, 'RHS_AMBIGUOUS'),

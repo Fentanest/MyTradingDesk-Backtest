@@ -65,10 +65,11 @@ pub(super) fn tail_read_offsets(plan: &RuntimeGraphPlan) -> HashMap<String, usiz
                     }
                 } else {
                     let cross = read_string(&node.data, "operator").is_some_and(|op| op.contains("cross"));
+                    let reach = crate::graph_runtime::model::condition_extra_lookback(&node.data);
                     for (indicator, _) in &divergence {
                         if condition_uses_indicator(node, indicator) {
                             let slot = offsets.entry(indicator.id.clone()).or_default();
-                            *slot = (*slot).max(candle_offset + usize::from(cross) + 1);
+                            *slot = (*slot).max(candle_offset + usize::from(cross) + reach + 1);
                         }
                     }
                 }

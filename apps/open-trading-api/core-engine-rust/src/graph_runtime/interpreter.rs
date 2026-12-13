@@ -865,6 +865,23 @@ fn operand_series<'cache>(
                 .unwrap_or(f64::NAN);
             Cow::Owned(vec![value; candles.len()])
         }
+        // Trading-date weekday per bar (Mon=1..Sun=7), same date rule as `session.*`.
+        "calendar" => {
+            use chrono::Datelike;
+            let field = read_string(data, &format!("{prefix}_calendar_field")).unwrap_or_default();
+            if field != "weekday" {
+                return Cow::Owned(vec![f64::NAN; candles.len()]);
+            }
+            Cow::Owned(
+                candles
+                    .iter()
+                    .map(|candle| {
+                        super::expression::session_trading_date(candle.ts, state)
+                            .map_or(f64::NAN, |date| f64::from(date.weekday().number_from_monday()))
+                    })
+                    .collect(),
+            )
+        }
         "event" => {
             let field = read_string(data, &format!("{prefix}_event_field")).unwrap_or_default();
             let value = state
@@ -1113,14 +1130,18 @@ pub(crate) fn entry_observed_input_slots_for_series(
             continue;
         };
         let mut base_indices = vec![cursor];
+        // Cross reads one bar before; temporal/trend/slope read `n - 1` bars before.
+        let mut reach = super::model::condition_extra_lookback(&node.data);
         if read_string(&node.data, "operator")
             .is_some_and(|operator| operator.to_ascii_lowercase().contains("cross"))
         {
-            if let Some(previous) = cursor.checked_sub(1) {
-                base_indices.push(previous);
-            }
+            reach += 1;
         }
-        for side in ["left", "right"] {
+        for back in 1..=reach {
+            let Some(previous) = cursor.checked_sub(back) else { break };
+            base_indices.push(previous);
+        }
+        for side in super::model::CONDITION_OPERANDS {
             match read_string(&node.data, &format!("{side}_type")).as_deref() {
                 Some("price")
                     if condition_side_series_ref_for_receipt(node, side, base_timeframe)
@@ -1291,7 +1312,38 @@ fn evaluate_scoped_condition_node(
     evaluate_condition_node(node, candles, &scoped_cache, state, params, series_context, fundamentals)
 }
 
+/// `negate` wraps the whole result, including `temporal`: `NOT(within_bars(cond, n))`.
+/// A node that is not reached never gets here, so NOT cannot fire an unreached branch.
 fn evaluate_condition_node(
+    node: &RuntimeGraphNode,
+    candles: &[Candle],
+    indicator_cache: &HashMap<String, Vec<f64>>,
+    state: &BTreeMap<String, Value>,
+    params: &BTreeMap<String, Value>,
+    series_context: Option<&RuntimeSeriesContext>,
+    fundamentals: &BTreeMap<String, f64>,
+) -> Result<bool, String> {
+    let result = evaluate_condition_core(
+        node, candles, indicator_cache, state, params, series_context, fundamentals,
+    )?;
+    Ok(result ^ (node.data.get("negate").and_then(Value::as_bool) == Some(true)))
+}
+
+/// Trend slope per bar over `n` bars: `(x[i] - x[i-(n-1)]) / (n-1)`; NaN until `n`
+/// finite values exist (same definition as `trend_slope` in expressions).
+fn slope_series(values: &[f64], n: usize) -> Vec<f64> {
+    (0..values.len())
+        .map(|i| {
+            if i + 1 < n || values[i + 1 - n..=i].iter().any(|v| !v.is_finite()) {
+                f64::NAN
+            } else {
+                (values[i] - values[i + 1 - n]) / (n - 1) as f64
+            }
+        })
+        .collect()
+}
+
+fn evaluate_condition_core(
     node: &RuntimeGraphNode,
     candles: &[Candle],
     indicator_cache: &HashMap<String, Vec<f64>>,
@@ -1349,61 +1401,125 @@ fn evaluate_condition_node(
                 _ => left == right,
             });
     }
-    let left = operand_series(
-        &node.data,
-        "left",
-        candles,
-        indicator_cache,
-        series_context,
-        fundamentals,
-        state,
-    );
-    let right = operand_series(
-        &node.data,
-        "right",
-        candles,
-        indicator_cache,
-        series_context,
-        fundamentals,
-        state,
-    );
-    let Some(index) = condition_cursor_index(&node.data, candles) else {
-        return Ok(false);
+    let series_of = |prefix: &str| {
+        operand_series(
+            &node.data,
+            prefix,
+            candles,
+            indicator_cache,
+            series_context,
+            fundamentals,
+            state,
+        )
     };
-    if left.get(index).copied().unwrap_or(f64::NAN).is_nan()
-        || right.get(index).copied().unwrap_or(f64::NAN).is_nan()
-    {
-        return Ok(false);
-    }
+    let bars_of = |key: &str| {
+        node.data
+            .get(key)
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+    };
+    let left = series_of("left");
+    let left: Cow<[f64]> = match bars_of("slope_bars") {
+        Some(n) if n >= 2 => Cow::Owned(slope_series(&left, n)),
+        _ => left,
+    };
+    let right = series_of("right");
+    let (low, high) = if operator == "between" {
+        (Some(series_of("low")), Some(series_of("high")))
+    } else {
+        (None, None)
+    };
+    let trend_bars = bars_of("lookback_bars").unwrap_or(0);
     let scale = |v| crate::parser::normalization::apply_scalar(v,
         node.data.get("compare_scalar").and_then(Value::as_f64),
         node.data.get("compare_operation").and_then(Value::as_str));
-    let current_left = left[index];
-    let current_right = scale(right[index]);
-    if !current_left.is_finite() || !current_right.is_finite() { return Ok(false); }
-    Ok(match operator {
-        "greater_than" | "breaks" => current_left > current_right,
-        "less_than" => current_left < current_right,
-        "greater_equal" => current_left >= current_right,
-        "less_equal" => current_left <= current_right,
-        "equal" => (current_left - current_right).abs() < 1e-9,
-        "not_equal" => (current_left - current_right).abs() >= 1e-9,
-        "cross_above" => {
-            if index == 0 || !left[index - 1].is_finite() || !scale(right[index - 1]).is_finite() {
-                false
-            } else {
-                left[index - 1] <= scale(right[index - 1]) && current_left > current_right
+    // Predicate of the condition at one bar. Errors propagate (no silent false).
+    let predicate_at = |index: usize| -> Result<bool, String> {
+        let at = |series: &[f64], i: usize| series.get(i).copied().unwrap_or(f64::NAN);
+        match operator {
+            "rising" | "falling" => {
+                if trend_bars < 2 {
+                    return Err(format!("TREND_LOOKBACK_INVALID: {}", node.id));
+                }
+                if index + 1 < trend_bars {
+                    return Ok(false);
+                }
+                let window = &left[index + 1 - trend_bars..=index];
+                if window.iter().any(|v| !v.is_finite()) {
+                    return Ok(false);
+                }
+                Ok(window.windows(2).all(|pair| {
+                    if operator == "rising" { pair[1] > pair[0] } else { pair[1] < pair[0] }
+                }))
+            }
+            "between" => {
+                let (Some(low), Some(high)) = (low.as_deref(), high.as_deref()) else {
+                    return Err(format!("BETWEEN_BOUNDS_MISSING: {}", node.id));
+                };
+                let (lhs, lo, hi) = (at(&left, index), at(low, index), at(high, index));
+                // Both ends inclusive; any non-finite operand fails closed.
+                Ok(lhs.is_finite() && lo.is_finite() && hi.is_finite() && lhs >= lo && lhs <= hi)
+            }
+            _ => {
+                if at(&left, index).is_nan() || at(&right, index).is_nan() {
+                    return Ok(false);
+                }
+                let current_left = left[index];
+                let current_right = scale(right[index]);
+                if !current_left.is_finite() || !current_right.is_finite() { return Ok(false); }
+                Ok(match operator {
+                    "greater_than" | "breaks" => current_left > current_right,
+                    "less_than" => current_left < current_right,
+                    "greater_equal" => current_left >= current_right,
+                    "less_equal" => current_left <= current_right,
+                    "equal" => (current_left - current_right).abs() < 1e-9,
+                    "not_equal" => (current_left - current_right).abs() >= 1e-9,
+                    "cross_above" => {
+                        if index == 0 || !left[index - 1].is_finite() || !scale(right[index - 1]).is_finite() {
+                            false
+                        } else {
+                            left[index - 1] <= scale(right[index - 1]) && current_left > current_right
+                        }
+                    }
+                    "cross_below" => {
+                        if index == 0 || !left[index - 1].is_finite() || !scale(right[index - 1]).is_finite() {
+                            false
+                        } else {
+                            left[index - 1] >= scale(right[index - 1]) && current_left < current_right
+                        }
+                    }
+                    _ => return Err(format!("OPERATOR_UNSUPPORTED: {}={operator}", node.id)),
+                })
             }
         }
-        "cross_below" => {
-            if index == 0 || !left[index - 1].is_finite() || !scale(right[index - 1]).is_finite() {
-                false
-            } else {
-                left[index - 1] >= scale(right[index - 1]) && current_left < current_right
-            }
-        }
-        _ => return Err(format!("OPERATOR_UNSUPPORTED: {}={operator}", node.id)),
-    })
+    };
+    let Some(index) = condition_cursor_index(&node.data, candles) else {
+        return Ok(false);
+    };
+    let Some(kind) = read_string(&node.data, "temporal_kind") else {
+        return predicate_at(index);
+    };
+    let bars = bars_of("temporal_bars").unwrap_or(0);
+    if bars == 0 {
+        return Err(format!("TEMPORAL_INVALID: {}", node.id));
+    }
+    // Not enough history for the whole window: false for both quantifiers.
+    if index + 1 < bars {
+        return Ok(false);
+    }
+    // Every bar is evaluated (no short-circuit) so an error on any bar surfaces.
+    let mut any = false;
+    let mut all = true;
+    for k in 0..bars {
+        let value = predicate_at(index - k)?;
+        any |= value;
+        all &= value;
+    }
+    match kind.as_str() {
+        "within_bars" => Ok(any),
+        "consecutive_bars" => Ok(all),
+        _ => Err(format!("TEMPORAL_INVALID: {}", node.id)),
+    }
 }
 
 fn state_f64(state: &BTreeMap<String, Value>, key: &str) -> Option<f64> {
@@ -1911,12 +2027,17 @@ impl<'a> EvalSession<'a> {
                     let inputs = self.predicate_inputs(node_id)?;
                     let logic =
                         read_string(&node.data, "logic").unwrap_or_else(|| "AND".to_string());
+                    // An empty group is false and stays false when negated, so a group
+                    // that lost all its inputs can never turn into a buy signal.
                     let predicate = if inputs.is_empty() {
                         false
-                    } else if logic.eq_ignore_ascii_case("OR") {
-                        inputs.into_iter().any(|value| value)
                     } else {
-                        inputs.into_iter().all(|value| value)
+                        let value = if logic.eq_ignore_ascii_case("OR") {
+                            inputs.into_iter().any(|value| value)
+                        } else {
+                            inputs.into_iter().all(|value| value)
+                        };
+                        value ^ (node.data.get("negate").and_then(Value::as_bool) == Some(true))
                     };
                     NodeEvaluation {
                         reached,
@@ -2620,6 +2741,10 @@ mod u2_tests;
 #[cfg(test)]
 #[path = "u3_tests.rs"]
 mod u3_tests;
+
+#[cfg(test)]
+#[path = "s1c1_tests.rs"]
+mod s1c1_tests;
 
 #[cfg(test)]
 #[path = "u5_tests.rs"]

@@ -220,18 +220,26 @@ class ParamResolver:
         return errors
 
 
+_STAGE_CONDITION_PATH = re.compile(
+    r'strategy\.(?:entry|trading|exit)(?:\.groups\[\])*\.conditions\[\]\.(?P<key>[a-z_]+(?:\.bars)?)')
+_STAGE_CONDITION_KEYS = frozenset((
+    'indicator', 'compare_to', 'value', 'compare_low', 'compare_high', 'series_target', 'series_timeframe',
+    'candle_reference', 'candle_offset_bars', 'lookback_bars', 'slope_bars', 'temporal.bars'))
+
+
 def _allowed(path):
+    stage_condition = _STAGE_CONDITION_PATH.fullmatch(path)
     return (
+        stage_condition is not None and stage_condition.group('key') in _STAGE_CONDITION_KEYS
+        or
         path == 'strategy.indicators[].id'
         or path.startswith('strategy.indicators[].params.')
         or path.startswith('strategy.state.variables[].initial_value')
-        or any(path == f'strategy.{stage}.conditions[].{key}'
-               for stage in ('entry', 'trading', 'exit')
-               for key in ('indicator', 'compare_to', 'value', 'series_target', 'series_timeframe', 'candle_reference', 'candle_offset_bars'))
         or path.startswith('strategy.graph.nodes[].data.params.')
         or any(path == f'strategy.graph.nodes[].data.{key}' for key in (
             'indicator_id', 'params', 'left_value', 'right_value', 'series_target',
-            'series_timeframe', 'candle_reference', 'candle_offset_bars', 'size_value', 'write_expression'))
+            'series_timeframe', 'candle_reference', 'candle_offset_bars', 'size_value', 'write_expression',
+            'low_value', 'high_value', 'lookback_bars', 'slope_bars', 'temporal_bars'))
     )
 
 
@@ -275,7 +283,8 @@ def _validate_bound(value, path):
     key = path.rsplit('.', 1)[-1]
     numeric = ('.params.' in path and key in _NUMERIC_INDICATOR_PARAMS) or key in ('candle_offset_bars', 'size_value')
     string = ('.params.' in path and key in ('direction', 'source', 'anchor_side', 'other_side_mode')) or key in ('id', 'indicator_id', 'indicator', 'series_target', 'series_timeframe', 'candle_reference')
-    rhs = key in ('value', 'compare_to', 'left_value', 'right_value')
+    rhs = key in ('value', 'compare_to', 'compare_low', 'compare_high', 'left_value', 'right_value', 'low_value', 'high_value')
+    bars_minimum = {'lookback_bars': 2, 'slope_bars': 2, 'bars': 1, 'temporal_bars': 1}.get(key) if '.params.' not in path else None
     numeric_string = False
     if rhs and isinstance(value, str):
         try:
@@ -287,6 +296,8 @@ def _validate_bound(value, path):
             or string and not isinstance(value, str)
             or rhs and (_kind(value) not in ('number', 'string') or numeric_string)):
         raise ValueError(f'PARAM_TYPE_MISMATCH: {path}')
+    if bars_minimum is not None and not (type(value) is int and bars_minimum <= value <= 2000):
+        raise ValueError(f'PARAM_TYPE_MISMATCH: {path}: expected integer {bars_minimum}..2000')
     if key == 'series_timeframe' and not re.fullmatch(r'(?:context|[1-9][0-9]*m|1d|1w|1mo|1y)', value):
         raise ValueError(f'PARAM_TYPE_MISMATCH: {path}: invalid timeframe')
     if key == 'candle_reference' and value not in ('last_closed', 'closed_offset', 'forming'):

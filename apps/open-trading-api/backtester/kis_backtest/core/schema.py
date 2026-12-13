@@ -39,6 +39,8 @@ class OperatorType(str, Enum):
     NOT_EQUAL = "not_equal"
     BREAKS = "breaks"
     BETWEEN = "between"
+    RISING = "rising"
+    FALLING = "falling"
 
 
 # 연산자 정규화 맵
@@ -208,6 +210,12 @@ class ConditionSchema(BaseModel):
     compare_scalar: Optional[float] = Field(default=None, description="오른쪽 지표 스칼라/오프셋")
     compare_operation: Optional[str] = Field(default=None, description="연산 종류 (mul, div, add, sub)")
     value: Optional[float] = Field(default=None, description="비교 상수")
+    compare_low: Optional[Union[str, float]] = Field(default=None, description="between 하한(양끝 포함)")
+    compare_high: Optional[Union[str, float]] = Field(default=None, description="between 상한(양끝 포함)")
+    negate: Optional[bool] = Field(default=None, description="조건 결과 반전")
+    temporal: Optional[Dict[str, Any]] = Field(default=None, description="시간 양화사 {kind, bars}")
+    lookback_bars: Optional[Union[int, str]] = Field(default=None, description="rising/falling 봉 수")
+    slope_bars: Optional[Union[int, str]] = Field(default=None, description="기울기 변환 봉 수")
     candlestick: Optional[str] = Field(default=None, description="캔들스틱 패턴 alias")
     signal: Optional[str] = Field(default=None, description="캔들스틱 신호 (bullish, bearish, detected)")
     # ── 다시계열(multi-series) 피연산자 ──────────────────────────────────

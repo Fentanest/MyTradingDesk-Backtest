@@ -113,6 +113,7 @@ const OPERAND_TYPE_LABELS: Record<ConditionOperandType, string> = {
   indicator: "지표",
   value: "비교값",
   fundamental: "펀더멘털",
+  calendar: "달력(요일)",
   session: "당일(세션)",
   event: "체결 사건",
 };
@@ -176,6 +177,9 @@ const OPERATOR_HELP_TEXT: Record<ConditionOperator, string> = {
   cross_above: "직전 봉에서는 아래였고 이번 기준 봉에서 위로 올라선 경우만 참입니다.",
   cross_below: "직전 봉에서는 위였고 이번 기준 봉에서 아래로 내려간 경우만 참입니다.",
   equals: "두 값이 같을 때 참입니다. 가격/지표 비교에서는 자주 쓰지 않습니다.",
+  between: "왼쪽 값이 하한 이상 상한 이하이면 참입니다. 양끝을 포함합니다.",
+  rising: "지정한 봉 수 동안 매 봉 값이 이전 봉보다 커지면 참입니다.",
+  falling: "지정한 봉 수 동안 매 봉 값이 이전 봉보다 작아지면 참입니다.",
 };
 
 function getIndicatorDisplayName(indicator: BuilderIndicator): string {

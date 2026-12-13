@@ -18,7 +18,10 @@ export type ConditionOperator =
   | "cross_below"
   | "equals"
   | "not_equal"
-  | "breaks";
+  | "breaks"
+  | "between"
+  | "rising"
+  | "falling";
 
 export interface BuilderMetadata {
   id: string;
@@ -44,6 +47,9 @@ export const OPERATOR_LABELS: Record<ConditionOperator, string> = {
   equals: "=",
   not_equal: "≠",
   breaks: "초과 (breaks)",
+  between: "범위 (between)",
+  rising: "연속 상승",
+  falling: "연속 하락",
 };
 
 export const CROSS_OPERATORS: ConditionOperator[] = ["cross_above", "cross_below"];
@@ -58,6 +64,9 @@ export const OPERATOR_OPTIONS: { value: ConditionOperator; label: string }[] = [
   { value: "equals", label: "=" },
   { value: "not_equal", label: "≠" },
   { value: "breaks", label: "초과 (breaks)" },
+  { value: "between", label: "범위 (between)" },
+  { value: "rising", label: "연속 상승" },
+  { value: "falling", label: "연속 하락" },
 ];
 
 export interface ConditionTemplate {

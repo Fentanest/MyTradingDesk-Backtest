@@ -14,6 +14,21 @@ def _walk(value, path):
             yield from _walk(child, f'{path}[{index}]')
 
 
+_EXTENDED_CONDITION_KEYS = ('compare_low', 'compare_high', 'temporal', 'lookback_bars', 'slope_bars')
+
+
+def _extended_condition_paths(stage, section):
+    """Rich-condition syntax only the Rust engine executes: nested groups, negate, between/rising/falling, trend/window keys, weekday."""
+    for path, mapping in _walk(stage, section):
+        found = bool(mapping.get('groups')) or mapping.get('negate') is True
+        found = found or str(mapping.get('operator', '')).strip().lower() in ('between', 'rising', 'falling')
+        found = found or any(mapping.get(key) is not None for key in _EXTENDED_CONDITION_KEYS)
+        found = found or any(isinstance(mapping.get(key), str) and mapping[key].strip().lower() == 'weekday'
+                             for key in ('indicator', 'compare_to'))
+        if found:
+            yield path
+
+
 def _stage_marker(strategy):
     graph = strategy.get('graph')
     if strategy.get('builder_mode') != 'stage_builder' or not isinstance(graph, dict):
@@ -77,6 +92,9 @@ def collect_lean_unsupported_strategy_features(strategy_yaml, param_overrides=No
             for key in ('action', 'sizing_basis', 'sizing_value'):
                 if mapping.get(key) not in (None, ''):
                     unsupported.append(f'LEAN_ACTION_SIZING_UNSUPPORTED: {path}.{key}')
+    for section in ('entry', 'trading', 'exit'):
+        for path in _extended_condition_paths(strategy.get(section), f'strategy.{section}'):
+            unsupported.append(f'LEAN_EXTENDED_CONDITION_UNSUPPORTED: {path}')
     # Bind historical scope/trigger params before deciding, as the runtime does.
     resolved, _ = resolve_document(raw, param_overrides)
     for section in ('entry', 'trading', 'exit', 'graph'):

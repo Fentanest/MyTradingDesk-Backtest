@@ -218,19 +218,24 @@ def timeframe_normalization(value, path):
     return value
 
 
+OPERATOR_ALIASES = {
+    'greater_than': 'greater_than', '>': 'greater_than', 'gt': 'greater_than',
+    'less_than': 'less_than', '<': 'less_than', 'lt': 'less_than',
+    'greater_equal': 'greater_equal', '>=': 'greater_equal', 'gte': 'greater_equal',
+    'less_equal': 'less_equal', '<=': 'less_equal', 'lte': 'less_equal',
+    'equal': 'equal', 'equals': 'equal', '==': 'equal', 'not_equal': 'not_equal', '!=': 'not_equal',
+    'cross_above': 'cross_above', 'crosses_above': 'cross_above', 'crossover': 'cross_above', 'indicator_cross_above': 'cross_above',
+    'cross_below': 'cross_below', 'crosses_below': 'cross_below', 'crossunder': 'cross_below', 'indicator_cross_below': 'cross_below', 'breaks': 'breaks',
+    'between': 'between', 'rising': 'rising', 'falling': 'falling',
+}
+
+
+def _canonical_operator(value):
+    return OPERATOR_ALIASES.get(value.strip().lower()) if isinstance(value, str) else None
+
+
 def operator_normalization(value, path):
-    aliases = {
-        'greater_than': 'greater_than', '>': 'greater_than', 'gt': 'greater_than',
-        'less_than': 'less_than', '<': 'less_than', 'lt': 'less_than',
-        'greater_equal': 'greater_equal', '>=': 'greater_equal', 'gte': 'greater_equal',
-        'less_equal': 'less_equal', '<=': 'less_equal', 'lte': 'less_equal',
-        'equal': 'equal', 'equals': 'equal', '==': 'equal', 'not_equal': 'not_equal', '!=': 'not_equal',
-        'cross_above': 'cross_above', 'crosses_above': 'cross_above', 'crossover': 'cross_above', 'indicator_cross_above': 'cross_above',
-        'cross_below': 'cross_below', 'crosses_below': 'cross_below', 'crossunder': 'cross_below', 'indicator_cross_below': 'cross_below', 'breaks': 'breaks',
-    }
-    if isinstance(value, str) and value.strip().lower() == 'between':
-        raise ValueError(f'OPERATOR_BETWEEN_UNRESOLVED: {path}')
-    normalized = aliases.get(value.strip().lower()) if isinstance(value, str) else None
+    normalized = _canonical_operator(value)
     if normalized is None:
         raise ValueError(f'OPERATOR_UNSUPPORTED: {path}={value!r}')
     return normalized
@@ -251,7 +256,7 @@ def known_keys(value, keys, path):
 
 
 # Same table as schema node_data.x-kind-keys; verified by contract test.
-NODE_DATA_KEYS_BY_KIND = {'trigger': 'mode trigger open close', 'indicator': 'mode alias indicator_id params output benchmark_target series_target series_timeframe candle_reference candle_offset_bars param_group', 'condition': 'mode expression operator compare_scalar compare_operation logic condition_count series_target series_timeframe candle_reference candle_offset_bars left_type left_value left_price_field left_indicator_alias left_output left_fundamental_field left_session_field left_event_field left_series_target left_series_timeframe right_type right_value right_price_field right_indicator_alias right_output right_fundamental_field right_session_field right_event_field right_series_target right_series_timeframe', 'state': 'state_action variable write_expression write_mode state', 'action': 'mode action size_mode size_value sizing_basis sizing_value', 'risk': 'rule anchor max_bars after before', 'flow': 'flow position_states position_state bars'}
+NODE_DATA_KEYS_BY_KIND = {'trigger': 'mode trigger open close', 'indicator': 'mode alias indicator_id params output benchmark_target series_target series_timeframe candle_reference candle_offset_bars param_group', 'condition': 'mode expression operator compare_scalar compare_operation logic condition_count series_target series_timeframe candle_reference candle_offset_bars left_type left_value left_price_field left_indicator_alias left_output left_fundamental_field left_session_field left_event_field left_series_target left_series_timeframe right_type right_value right_price_field right_indicator_alias right_output right_fundamental_field right_session_field right_event_field right_series_target right_series_timeframe left_calendar_field right_calendar_field low_type low_value low_price_field low_indicator_alias low_output low_fundamental_field low_session_field low_event_field low_series_target low_series_timeframe low_calendar_field high_type high_value high_price_field high_indicator_alias high_output high_fundamental_field high_session_field high_event_field high_series_target high_series_timeframe high_calendar_field negate temporal_kind temporal_bars lookback_bars slope_bars', 'state': 'state_action variable write_expression write_mode state', 'action': 'mode action size_mode size_value sizing_basis sizing_value', 'risk': 'rule anchor max_bars after before', 'flow': 'flow position_states position_state bars'}
 
 
 def normalize_document(value):
@@ -276,15 +281,7 @@ def normalize_document(value):
     for stage in ('entry', 'trading', 'exit'):
         group = strategy.get(stage)
         if isinstance(group, dict):
-            group.setdefault('logic', 'OR' if stage == 'exit' else 'AND')
-            for i, condition in enumerate(group.get('conditions', [])):
-                path = f'strategy.{stage}.conditions[{i}]'
-                indicator_output_normalization(condition, path)
-                validate_comparison(condition, path)
-                if 'operator' in condition:
-                    condition['operator'] = operator_normalization(condition['operator'], path + '.operator')
-                if 'series_timeframe' in condition:
-                    timeframe_normalization(condition['series_timeframe'], path + '.series_timeframe')
+            normalize_stage_group(group, f'strategy.{stage}', 1, 'OR' if stage == 'exit' else 'AND')
     for i, node in enumerate(strategy.get('graph', {}).get('nodes', [])):
         data = node.get('data', {})
         path = f'strategy.graph.nodes[{i}].data'
@@ -298,9 +295,11 @@ def normalize_document(value):
         for key in LEGACY_BUILDER_DECORATION_KEYS.get(kind, "").split():
             data.pop(key, None)
         known_keys(data, NODE_DATA_KEYS_BY_KIND[kind], path)
+        if kind == 'condition':
+            boolean_fields(data, 'negate', path)
         if 'operator' in data:
             data['operator'] = operator_normalization(data['operator'], path + '.operator')
-        for key in ('series_timeframe', 'left_series_timeframe', 'right_series_timeframe'):
+        for key in ('series_timeframe', 'left_series_timeframe', 'right_series_timeframe', 'low_series_timeframe', 'high_series_timeframe'):
             if key in data:
                 timeframe_normalization(data[key], path + '.' + key)
     watch = doc.get('watch_bot') or {}
@@ -311,16 +310,100 @@ def normalize_document(value):
     return doc
 
 
+MAX_CONDITION_GROUP_DEPTH = 4
+_PARAM_REF = re.compile(r'\$(?:params\.)?[A-Za-z_][A-Za-z0-9_]*')
+
+
+def normalize_stage_group(group, path, depth, default_logic=None):
+    """Recursive stage group normalization; root stage group is depth 1."""
+    if depth > MAX_CONDITION_GROUP_DEPTH:
+        raise ValueError(f'CONDITION_GROUP_DEPTH_EXCEEDED: {path}')
+    if default_logic is not None:
+        group.setdefault('logic', default_logic)
+    boolean_fields(group, 'negate', path)
+    for i, condition in enumerate(group.get('conditions') or []):
+        if not isinstance(condition, dict):
+            continue
+        cpath = f'{path}.conditions[{i}]'
+        indicator_output_normalization(condition, cpath)
+        validate_comparison(condition, cpath)
+        if 'operator' in condition:
+            condition['operator'] = operator_normalization(condition['operator'], cpath + '.operator')
+        if 'series_timeframe' in condition:
+            timeframe_normalization(condition['series_timeframe'], cpath + '.series_timeframe')
+    for i, child in enumerate(group.get('groups') or []):
+        if isinstance(child, dict):
+            normalize_stage_group(child, f'{path}.groups[{i}]', depth + 1, 'AND')
+
+
+def _bars_valid(value, minimum):
+    if isinstance(value, str):
+        return _PARAM_REF.fullmatch(value) is not None
+    return _integer(value) and minimum <= value <= 2000
+
+
+def _present(condition, *keys):
+    return any(condition.get(k) is not None for k in keys)
+
+
 def validate_comparison(condition, path):
+    if condition.get('negate') is not None:  # model_dump() 는 없는 값을 None 으로 채운다
+        boolean_fields(condition, 'negate', path)
+    operator = _canonical_operator(condition.get('operator'))
     if condition.get('candlestick') is not None or condition.get('empty_group'):
+        if condition.get('candlestick') is not None:
+            if _present(condition, 'compare_low', 'compare_high', 'compare_low_output', 'compare_high_output'):
+                raise ValueError(f'BETWEEN_BOUNDS_UNEXPECTED: {path}')
+            if _present(condition, 'lookback_bars'):
+                raise ValueError(f'TREND_LOOKBACK_UNEXPECTED: {path}')
+            if _present(condition, 'slope_bars'):
+                raise ValueError(f'SLOPE_BARS_INVALID: {path}')
+            validate_temporal(condition, path)
         return
+    if operator == 'between':
+        if not _present(condition, 'compare_low') or not _present(condition, 'compare_high'):
+            raise ValueError(f'BETWEEN_BOUNDS_MISSING: {path}')
+        if _present(condition, 'compare_to', 'value'):
+            raise ValueError(f'RHS_AMBIGUOUS: {path}')
+        if _present(condition, 'compare_scalar', 'compare_operation'):
+            raise ValueError(f'BETWEEN_SCALAR_UNSUPPORTED: {path}')
+        low, high = condition['compare_low'], condition['compare_high']
+        if _number(low) and _number(high) and low > high:
+            raise ValueError(f'BETWEEN_BOUNDS_INVALID: {path}')
+        if _present(condition, 'lookback_bars'):
+            raise ValueError(f'TREND_LOOKBACK_UNEXPECTED: {path}')
+    elif operator in ('rising', 'falling'):
+        if not _present(condition, 'lookback_bars') or not _bars_valid(condition['lookback_bars'], 2):
+            raise ValueError(f'TREND_LOOKBACK_INVALID: {path}')
+        if _present(condition, 'compare_to', 'value', 'compare_low', 'compare_high', 'compare_low_output', 'compare_high_output', 'compare_scalar', 'compare_operation'):
+            raise ValueError(f'RHS_UNEXPECTED: {path}')
+    else:
+        if _present(condition, 'compare_low', 'compare_high', 'compare_low_output', 'compare_high_output'):
+            raise ValueError(f'BETWEEN_BOUNDS_UNEXPECTED: {path}')
+        if _present(condition, 'lookback_bars'):
+            raise ValueError(f'TREND_LOOKBACK_UNEXPECTED: {path}')
+        validate_rhs(condition, path)
+    if _present(condition, 'slope_bars') and not _bars_valid(condition['slope_bars'], 2):
+        raise ValueError(f'SLOPE_BARS_INVALID: {path}')
+    validate_temporal(condition, path)
+
+
+def validate_temporal(condition, path):
+    temporal = condition.get('temporal')
+    if temporal is None:
+        return
+    if (not isinstance(temporal, dict) or set(temporal) != {'kind', 'bars'}
+            or temporal['kind'] not in ('within_bars', 'consecutive_bars') or not _bars_valid(temporal['bars'], 1)):
+        raise ValueError(f'TEMPORAL_INVALID: {path}')
+
+
+def validate_rhs(condition, path):
     rhs = [k for k in ('compare_to', 'value') if condition.get(k) is not None]
     if len(rhs) == 2:
         raise ValueError(f'RHS_AMBIGUOUS: {path}')
     if not rhs:
         raise ValueError(f'RHS_MISSING: {path}')
     scalar, operation = condition.get('compare_scalar'), condition.get('compare_operation')
-    import math
     if (operation is not None and (scalar is None or operation not in ('mul', 'div', 'add', 'sub'))
             or scalar is not None and (isinstance(scalar, bool) or not isinstance(scalar, (int, float)) or not math.isfinite(scalar))):
         raise ValueError(f'COMPARE_OPERATION_INVALID: {path}')

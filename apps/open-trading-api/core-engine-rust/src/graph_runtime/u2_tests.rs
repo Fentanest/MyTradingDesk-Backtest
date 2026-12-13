@@ -36,7 +36,7 @@ fn condition_startup_errors() {
     let source = include_str!("../../../../../contracts/strategy/fixtures/F02-rhs-operator.kis.yaml");
     for (key, value, code) in [
         ("operator", serde_yaml::Value::from("mystery"), "OPERATOR_UNSUPPORTED"),
-        ("operator", serde_yaml::Value::from("between"), "OPERATOR_BETWEEN_UNRESOLVED"),
+        ("operator", serde_yaml::Value::from("between"), "BETWEEN_BOUNDS_MISSING"),
         ("compare_scalar", serde_yaml::Value::from(0), "COMPARE_DIV_ZERO"),
         ("compare_operation", serde_yaml::Value::from("pow"), "COMPARE_OPERATION_INVALID"),
         ("value", serde_yaml::Value::from(100), "RHS_AMBIGUOUS"),
