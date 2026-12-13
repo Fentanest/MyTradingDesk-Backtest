@@ -53,3 +53,17 @@ def test_s1_features_are_refused_by_lean(risk, path) -> None:
 
 def test_plain_percent_risk_stays_lean_capable() -> None:
     assert lean_protect_ledger_path({"stop_loss": {"enabled": True, "percent": 3}, "reentry_cooldown": {"enabled": False}}) is None
+
+
+def test_json_schema_itself_rejects_r_multiple_without_enabled_stop_loss() -> None:
+    import json
+    from pathlib import Path
+
+    from jsonschema import Draft202012Validator
+
+    schema = json.loads((Path(__file__).resolve().parents[4] / "contracts" / "strategy" / "kis-strategy.schema.json").read_text("utf-8"))
+    validator = Draft202012Validator(schema)
+    take = {"enabled": True, "basis": "r_multiple", "r_multiple": 2}
+    assert not validator.is_valid(doc(risk={"take_profit": take}))
+    assert not validator.is_valid(doc(risk={"stop_loss": {"enabled": False}, "take_profit": take}))
+    assert validator.is_valid(doc(risk={"stop_loss": {"enabled": True, "percent": 3}, "take_profit": take}))

@@ -831,8 +831,7 @@ fn collect_strategy_risk_settings(strategy: &KisStrategy) -> Result<RuntimeRiskS
     // Same rules as parser_normalization::validate_spl_fields, enforced again here
     // so a KisStrategy built without the parser is rejected instead of panicking.
     let invalid = |path: &str| format!("RISK_FIELD_INVALID: risk.{path}");
-    // S1 계약 확장(ATR·R배수·보유 한도·재진입 대기·추가매수 한도)은 S2 실행 구현 전까지
-    // 조용히 무시하지 않고 명시 거부한다.
+    // S1 계약 확장(ATR·R배수·보유 한도·재진입 대기·추가매수 한도)은 S2 실행 구현 전까지 조용히 무시하지 않고 명시 거부한다.
     let s1_unsupported = |path: &str| format!("RISK_S1_EXECUTION_UNSUPPORTED: risk.{path} (S2 실행 구현 전)");
     for (block, config) in [("stop_loss", &risk.stop_loss), ("take_profit", &risk.take_profit), ("trailing_stop", &risk.trailing_stop)] {
         let Some(config) = config else { continue };

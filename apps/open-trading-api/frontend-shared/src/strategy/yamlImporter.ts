@@ -769,14 +769,14 @@ function convertRisk(parsed: KisStrategyFile): RiskManagement {
       ...atrFields(risk?.stop_loss),
     },
     takeProfit: {
-      basis: risk?.take_profit?.basis,
+      basis: extendedBasis(risk?.take_profit?.basis, true),
       enabled: risk?.take_profit?.enabled ?? defaults.takeProfit.enabled,
       percent: risk?.take_profit?.percent ?? defaults.takeProfit.percent,
       ...atrFields(risk?.take_profit),
       ...(risk?.take_profit?.r_multiple != null ? { rMultiple: risk.take_profit.r_multiple } : {}),
     },
     trailingStop: {
-      basis: risk?.trailing_stop?.basis,
+      basis: extendedBasis(risk?.trailing_stop?.basis, false),
       enabled: risk?.trailing_stop?.enabled ?? defaults.trailingStop.enabled,
       percent: risk?.trailing_stop?.percent ?? defaults.trailingStop.percent,
       bullPercent: risk?.trailing_stop?.bull_percent ?? null,
@@ -826,6 +826,13 @@ function convertRisk(parsed: KisStrategyFile): RiskManagement {
       : {}),
     ...(risk?.max_scale_in_count != null ? { maxScaleInCount: risk.max_scale_in_count } : {}),
   };
+}
+
+/** S1 확장 기준(atr·r_multiple)은 공백·대소문자를 정규화한다(검증기와 같은 규칙). 그 밖의 값은 원문 그대로. */
+function extendedBasis<T extends string | undefined>(basis: T, allowRMultiple: boolean): T | "atr" | "r_multiple" {
+  const key = typeof basis === "string" ? basis.trim().toLowerCase() : undefined;
+  if (key === "atr" || (allowRMultiple && key === "r_multiple")) return key;
+  return basis;
 }
 
 /** S1 확장 ATR 필드. 없으면 키를 만들지 않아 기존 상태 모양이 그대로다. */

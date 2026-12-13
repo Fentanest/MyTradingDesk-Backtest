@@ -85,3 +85,14 @@ test("S1 확장의 잘못된 값은 RISK_FIELD_INVALID 경로로 거부한다", 
     assert.throws(() => parseYamlToBuilderState(S1_BASE + risk), new RegExp(`RISK_FIELD_INVALID: ${path.replace(/\./g, "\\.")}`), path);
   }
 });
+
+test("S1 기준값의 공백·대소문자는 가져오기에서 정규화되어 내보내기에서 손실되지 않는다", () => {
+  const risk = `  stop_loss: {enabled: true, percent: 3}
+  take_profit: {enabled: true, basis: " R_MULTIPLE ", r_multiple: 2}
+  trailing_stop: {enabled: true, basis: " ATR ", atr_period: 10, atr_multiplier: 3}
+`;
+  const { state } = parseYamlToBuilderState(S1_BASE + risk);
+  const out = JSON.parse(JSON.stringify(buildYamlStrategy(state).risk)) as Record<string, unknown>;
+  assert.deepEqual(out.take_profit, { enabled: true, basis: "r_multiple", r_multiple: 2 });
+  assert.deepEqual(out.trailing_stop, { enabled: true, basis: "atr", atr_period: 10, atr_multiplier: 3 });
+});

@@ -1050,8 +1050,8 @@ U2 집계: C 48개 복원으로 C/W 동일 바이트 행을 분리하여 471행�
 | `risk.stop_loss.basis` | 기존 4값 + `atr`. 켜짐(`enabled=true`)이고 `atr` 이면 `atr_period`(정수 ≥ 1)·`atr_multiplier`(유한 > 0) 필수, `percent` 생략 허용. 그 외 basis 는 기존대로 `percent`(유한 ≥ 0) 필수 | `RISK_FIELD_INVALID: risk.stop_loss.<field>` |
 | `risk.take_profit.basis` | 기존 4값 + `atr` + `r_multiple`. `atr` 은 손절과 같고, `r_multiple` 은 `r_multiple`(유한 > 0) 필수 + `risk.stop_loss.enabled=true` 필수(손절 거리가 R 기준), `percent` 불필요 | `RISK_FIELD_INVALID: risk.take_profit.<field>` (R 기준 손절 없음 = `.r_multiple`) |
 | `risk.trailing_stop.basis` | 기존 4값 + `atr`. 켜짐 + `atr` 이면 `atr_period`·`atr_multiplier` 필수, `percent` 불필요. `bull_percent`·`activation_profit_pct` 는 기존 그대로 | `RISK_FIELD_INVALID: risk.trailing_stop.<field>` |
-| `risk.time_stop.max_bars` | 정수 ≥ 1. 보유 N봉 뒤 청산 | `RISK_FIELD_INVALID: risk.time_stop.max_bars` |
-| `risk.time_stop.max_days` | 정수 ≥ 1. 보유 N거래일(`session_trading_date` 고유 거래일 수) 뒤 청산 | `RISK_FIELD_INVALID: risk.time_stop.max_days` |
+| `risk.time_stop.max_bars` | 정수 ≥ 1. 보유 N봉 뒤 청산. 값이 있으면 `force_exit_at_hhmm`(`time_stop.enabled`)와 독립으로 활성, 생략 = 미사용 | `RISK_FIELD_INVALID: risk.time_stop.max_bars` |
+| `risk.time_stop.max_days` | 정수 ≥ 1. 보유 N거래일(`session_trading_date` 고유 거래일 수) 뒤 청산. 값이 있으면 `force_exit_at_hhmm`(`time_stop.enabled`)와 독립으로 활성, 생략 = 미사용 | `RISK_FIELD_INVALID: risk.time_stop.max_days` |
 | `risk.reentry_cooldown` | `{enabled(기본 false), bars(정수 ≥ 1, 켜지면 필수), after: any_exit｜loss_exit(생략 = any_exit)}`. 청산 뒤 bars 봉 재진입 금지 | `RISK_FIELD_INVALID: risk.reentry_cooldown.<field>` |
 | `risk.max_scale_in_count` | 정수 ≥ 1, 생략 = 제한 없음 | `RISK_FIELD_INVALID: risk.max_scale_in_count` |
 
