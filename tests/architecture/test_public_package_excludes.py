@@ -14,6 +14,8 @@ MUST_EXCLUDE = (
     "AGENTS.md", "CLAUDE.md", "GEMINI.md", "PROJECT_RULES.md", "CHANGELOG.md",
     ".codex/config.toml", ".agents/skills/mtd-scoped-verification/SKILL.md",
     "docs/agent-dispatch-runbook.md", "docs/deployment-runbook.md", "docs/review-notes.md", "docs/backlog.md",
+    "docs/data-volume-cutover-matrix-20260901.md", "docs/tradingagents/README.md",
+    "docs/tradingagents/ops-ta-f7-live-verdict-20260829.json",
     "apps/open-trading-api/CLAUDE.md", "scripts/agent_ops.py", "tests/agent_ops/test_agent_ops.py",
 )
 MUST_KEEP = (
@@ -24,6 +26,26 @@ MUST_KEEP = (
 LINK_DOCS = ("README.md", "docs/public-deploy.md", "docs/open-trading-api/README.md",
              "docs/open-trading-api/system-status-operator-runbook.md",
              "docs/open-trading-api/runtime-architecture-and-storage.md", "PROJECT_STRUCTURE_AND_SERVICES.md")
+
+
+# scripts/check-public-push.sh 의 home_path_re·home_allow_re 와 같은 판정(컨테이너·CI·자리표시 사용자만 허용).
+HOME_RE = re.compile(
+    r"(^|[^A-Za-z0-9._-])(((\\)?/home(\\)?/|(\\)?/Users(\\)?/|/mnt/[A-Za-z]/[Uu]sers/|-home-)[A-Za-z0-9._-]+"
+    r"|[A-Za-z]:[\\/]+[Uu]sers[\\/]+[A-Za-z0-9._-]+)"
+)
+HOME_ALLOW_RE = re.compile(
+    r"^((\\)?/home(\\)?/(appuser|node|runner|ubuntu|vscode|linuxbrew|user|username|yourname|your_user|example)"
+    r"|(\\)?/Users(\\)?/(Shared|you|user|username|yourname|your_user|example)"
+    r"|/mnt/[A-Za-z]/[Uu]sers/(user|username|yourname|your_user|example)"
+    r"|-home-(appuser|node|runner|ubuntu|vscode|linuxbrew|user|username|yourname|your_user|example)"
+    r"|[A-Za-z]:[\\/]+[Uu]sers[\\/]+(user|username|yourname|your_user|example))$"
+)
+PRIVATE_IP_RE = re.compile(r"10\.20\.10\.\d+")
+SYSTEMD_UNIT_RE = re.compile(r"mytradingdesk-[a-z0-9_-]+@[A-Za-z0-9._-]+\.(?:service|timer)")
+# 이 두 파일은 위 패턴 자체를 정의·시험하므로 패턴 문자열이 들어 있다. 나머지 공개 파일은 예외 없이 검사한다.
+GENERIC_HOST_USERS = frozenset({"root", "appuser", "node", "runner", "ubuntu", "vscode", "linuxbrew", "user", "username",
+                                "yourname", "your_user", "example", "shared", "admin", "guest", "nobody", "default"})
+TRACE_SCAN_SELF = frozenset({"scripts/check-public-push.sh", "tests/architecture/test_public_package_excludes.py"})
 
 
 def _archive() -> tuple[set[str], int]:
@@ -40,7 +62,8 @@ def public() -> set[str]:
 
 def test_internal_paths_absent_and_product_files_kept(public):
     assert not [p for p in MUST_EXCLUDE if p in public]
-    assert not [p for p in public if p.startswith(("docs/jobs/", ".sol-logs/", ".claude/", ".team/", "docs/agent-"))]
+    assert not [p for p in public if p.startswith(("docs/jobs/", ".sol-logs/", ".claude/", ".team/", "docs/agent-",
+                                                   "docs/tradingagents/", "docs/data-volume-cutover-matrix-"))]
     assert [p for p in MUST_KEEP if p not in public] == []
 
 
@@ -71,6 +94,33 @@ def test_readme_has_no_personal_traces_and_public_links_resolve(public):
     assert broken == []
 
 
+def test_public_archive_has_no_personal_traces_across_all_files():
+    data = subprocess.run(["git", "archive", "--format=tar", "HEAD"], cwd=ROOT, check=True, capture_output=True).stdout
+    host_user = Path.home().name
+    host_re = re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(host_user)}(?![A-Za-z0-9._-])") if len(host_user) >= 4 and host_user.lower() not in GENERIC_HOST_USERS else None
+    scanned, hits = 0, []
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        for m in tar.getmembers():
+            if not m.isfile() or m.name in TRACE_SCAN_SELF:
+                continue
+            raw = tar.extractfile(m).read()
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            scanned += 1
+            if PRIVATE_IP_RE.search(text):
+                hits.append(f"{m.name}: 사설 개발망 주소")
+            if SYSTEMD_UNIT_RE.search(text):
+                hits.append(f"{m.name}: systemd 사용자 단위")
+            if any(not HOME_ALLOW_RE.match(g.group(2)) for g in HOME_RE.finditer(text)):
+                hits.append(f"{m.name}: 호스트 홈 경로")
+            if host_re and host_re.search(text):
+                hits.append(f"{m.name}: 호스트 사용자명")
+    assert scanned > 100
+    assert hits == []
+
+
 def test_package_script_builds_mirror_with_git_head_and_exclusions(public):
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "mirror"
@@ -81,6 +131,9 @@ def test_package_script_builds_mirror_with_git_head_and_exclusions(public):
         listed = subprocess.run(["git", "-C", str(out), "ls-files", "-z"], capture_output=True).stdout
         assert {p.decode() for p in listed.split(b"\0") if p} == public
         assert not (out / "CLAUDE.md").exists() and not (out / "docs/deployment-runbook.md").exists()
+        assert not (out / "docs/data-volume-cutover-matrix-20260901.md").exists()
+        assert not (out / "docs/tradingagents").exists()
+        assert not [x for x in listed.split(b"\0") if x.startswith(b"docs/tradingagents")]
         assert (out / "scripts/deploy-compose.sh").exists()
 
 
