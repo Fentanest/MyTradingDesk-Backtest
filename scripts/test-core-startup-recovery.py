@@ -8,6 +8,7 @@ Readiness follows the candle core's series-ledger admission contract; U27
 removed the WTS temporary order policy consumer.
 """
 
+import datetime
 import hashlib
 import json
 import os
@@ -199,6 +200,122 @@ def check_sigterm(server_binary, root, offline_proxy):
             assert not (data / "candle-ingestion/collectors-paused.json").exists()
             preserve_evidence("sigterm-core.log", log_path)
             print(f"actual_server_sigterm=0 elapsed_seconds={time.monotonic() - started:.3f}")
+        finally:
+            cleanup_server(server)
+
+
+def start_ready_server(server_binary, data, offline_proxy, log_path, port):
+    log = log_path.open("a")
+    server = subprocess.Popen(
+        [str(server_binary)], cwd=data, env=server_env(data, port, offline_proxy),
+        stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+    log.close()
+    return server
+
+
+def wait_ready_200(server, port, log_path):
+    deadline = time.monotonic() + STARTUP_DEADLOCK_MS / 1000
+    while time.monotonic() < deadline:
+        assert server.poll() is None, log_path.read_text()
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/health/ready", timeout=.2,
+            ) as response:
+                if response.status == 200:
+                    return
+        except OSError:
+            pass
+        time.sleep(.01)
+    raise AssertionError(log_path.read_text())
+
+
+def check_post_ready_sigterm(server_binary, root, offline_proxy):
+    """BT #111: SIGTERM right after /health/ready must not wait out the calendar
+    replay that integrity_bootstrap holds a named writer for."""
+    data = root / "post-ready-sigterm"
+    fixture = json.loads((
+        ROOT / "apps/open-trading-api/contracts/fixtures/market-calendar/cal0f-kr-exact.json"
+    ).read_text())
+    case = fixture["cases"][2]
+    for rel, raw in case["files"].items():
+        target = data / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(raw)
+    entries = []
+    for index in range(5000):
+        entry = json.loads(json.dumps(case["entry"]))
+        entry["date"] = (datetime.date(2000, 1, 1) + datetime.timedelta(days=index)).strftime("%Y%m%d")
+        entries.append(entry)
+    entries.append(case["entry"])
+    ledger = data / "shared/market-calendar/market-ledger.json"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps({
+        "schema_version": 2, "writer_revision": "n14-holiday-observation-writer-v1",
+        "generated_at": "bt111", "entries": entries,
+    }))
+    before = ledger.read_bytes()
+    for attempt in ("first", "restart"):
+        log_path = data / f"core-{attempt}.log"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        server = start_ready_server(server_binary, data, offline_proxy, log_path, port)
+        try:
+            wait_ready_200(server, port, log_path)
+            started = time.monotonic()
+            server.send_signal(signal.SIGTERM)
+            code = server.wait(timeout=26)
+            elapsed = time.monotonic() - started
+            logs = log_path.read_text()
+            assert code == 0, (attempt, code, logs)
+            assert elapsed < 15, (attempt, elapsed, logs)
+            plain = re.sub(r"\x1b\[[0-9;]*m", "", logs)
+            assert "received SIGTERM" in plain, logs
+            assert "writer drain" in plain, logs
+            assert re.search(r'\bphase="?complete"?\b', plain), logs
+            assert "writer drain deadline exceeded" not in plain, logs
+            assert "N1 market calendar reconcile failed" not in plain, logs
+            assert ledger.read_bytes() == before, "ledger changed by interrupted replay"
+            print(f"post_ready_sigterm {attempt}=0 elapsed_seconds={elapsed:.3f}")
+        finally:
+            cleanup_server(server)
+
+
+def check_early_sigterm(server_binary, root, offline_proxy):
+    """SIGTERM is caught from the start of startup, not only after recovery.
+
+    As container PID 1 the kernel drops SIGTERM until a handler exists, so a
+    stop during WAL recovery used to end in SIGKILL (exit 137).
+    """
+    data = root / "early-sigterm"
+    data.mkdir()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    log_path = data / "core.log"
+    with log_path.open("w") as log:
+        server = subprocess.Popen(
+            [str(server_binary)], cwd=data, env=server_env(data, port, offline_proxy),
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                assert server.poll() is None, log_path.read_text()
+                status = Path(f"/proc/{server.pid}/status").read_text()
+                caught = int(re.search(r"SigCgt:\s*([0-9a-f]+)", status).group(1), 16)
+                if caught & (1 << (signal.SIGTERM - 1)):
+                    break
+                time.sleep(.001)
+            else:
+                raise AssertionError("SIGTERM handler never registered")
+            started = time.monotonic()
+            server.send_signal(signal.SIGTERM)
+            assert server.wait(timeout=26) == 0, log_path.read_text()
+            logs = log_path.read_text()
+            assert "received SIGTERM" in logs, logs
+            print(f"early_sigterm=0 elapsed_seconds={time.monotonic() - started:.3f}")
         finally:
             cleanup_server(server)
 
@@ -597,6 +714,8 @@ def main():
             target = RUST / target
         server_binary = target / "debug/core-engine-rust"
         check_sigterm(server_binary, root, offline_proxy)
+        check_early_sigterm(server_binary, root, offline_proxy)
+        check_post_ready_sigterm(server_binary, root, offline_proxy)
         check_rejected_root(server_binary, root, offline_proxy)
         check_new_namespace(binary, server_binary, root, offline_proxy)
         check_corrupt_wal_startup_fail_closed(binary, server_binary, root, offline_proxy)

@@ -729,6 +729,11 @@ pub(super) fn startup_cleanup(
     let mut probes: Vec<(String, PathBuf, Option<ProbedWal>)> = Vec::new();
     let mut targets = BTreeSet::new();
     for (coordinate, wal) in items {
+        if crate::candle_store::collection_gate::is_shutting_down(root) {
+            // Startup recovery re-checks the gate and stops; unfinished items
+            // simply stay un-cleaned.
+            return outcomes;
+        }
         if *wal != wal_path(root, coordinate) {
             outcomes.insert(coordinate.clone(), CleanupOutcome::Refused {
                 reason: "wal_path_mismatch".into(),
@@ -771,6 +776,11 @@ pub(super) fn startup_cleanup(
     };
     let mut candidates: Vec<Candidate> = Vec::new();
     for (coordinate, wal, probed) in probes {
+        if crate::candle_store::collection_gate::is_shutting_down(root) {
+            // Startup recovery re-checks the gate and stops; unfinished items
+            // simply stay un-cleaned.
+            return outcomes;
+        }
         let Some(probed) = probed else { continue };
         let bytes = probed.bytes;
         let owned_series = if selection == StoreSelection::New {
@@ -836,6 +846,11 @@ pub(super) fn startup_cleanup(
         }
     };
     for candidate in candidates.drain(..) {
+        if crate::candle_store::collection_gate::is_shutting_down(root) {
+            // Startup recovery re-checks the gate and stops; unfinished items
+            // simply stay un-cleaned.
+            return outcomes;
+        }
         if matched.contains(&candidate.coordinate) {
             outcomes.insert(
                 candidate.coordinate,

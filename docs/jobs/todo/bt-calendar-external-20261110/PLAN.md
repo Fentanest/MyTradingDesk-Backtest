@@ -15,8 +15,8 @@
 - 작업 ID: BT-CALENDAR-EXTERNAL-PLAN / 작성: Codx
 - 요청 모드: `plan-and-implement` (`!계획!`, 작업서의 사용자 11/10 결정). **현재 배정은 계획 초안 작성·보존 커밋만**이다.
 - 계획 상태: 초안, Astra 기술 검토·총괄 정본화 전. 제품 구현 허가: 이 세션에는 없음. 정본화 이후 별도 구현 발주로 진행한다.
-- 기준: `5628f568303db29ead0656b8020e92d0960bb219`, 브랜치 `bt-calendar-external-plan`, worktree `/home/better0101/projects/mytradingdesk/mytradingdesk-backtest-wt/bt-calendar-plan`.
-- 승인 입력: `/home/better0101/projects/mytradingdesk/.team/briefs/BT-CALENDAR-EXTERNAL-PLAN-sol.md`. 시작 시 staged/unstaged/일반 untracked 변경 없음. 이 초안만 소유한다. 팀 장부·다른 worktree·생산자에는 쓰지 않는다.
+- 기준: `5628f568303db29ead0656b8020e92d0960bb219`, 브랜치 `bt-calendar-external-plan`, worktree `<workspace>/mytradingdesk-backtest-wt/bt-calendar-plan`.
+- 승인 입력: `<workspace>/.team/briefs/BT-CALENDAR-EXTERNAL-PLAN-sol.md`. 시작 시 staged/unstaged/일반 untracked 변경 없음. 이 초안만 소유한다. 팀 장부·다른 worktree·생산자에는 쓰지 않는다.
 - 사용자 결정: “달력은 그냥 worklazytools 의 market-calendar 를 실시간으로 봐야 한다. 거기서 일정만 받아오면 된다.” 동결 이력은 신규 설치의 발행 전제가 아니다.
 - 확인 시계: 이 문서의 작업명·사용자 결정일은 작업서의 `20261110`을 따른다. 실제 로컬 읽기 시각은 `2026-11-09T07:51:47Z`였다. 두 시각을 동일한 관측 시각으로 주장하지 않는다.
 
@@ -58,7 +58,7 @@
 
 생산자 내부 manifest 읽기·파일 해시 검사는 Python 표준 라이브러리로 수행했고 exit 0이었다.
 
-- 입력: `/home/better0101/projects/worklazytools/market-calendar/data/v1/manifest.json`
+- 입력: `$HOME/projects/worklazytools/market-calendar/data/v1/manifest.json`
 - SHA-256: `47fa0a853e32d1bbb032621c10c52a53bcbea211cd5550f83e8594f89528d43e`
 - schema 1, generation `20261108T210005.100798Z`, `created_at=2026-11-08T21:03:10.907768+00:00`.
 - `judges=["gemini-3.8-flash-high"]`, `prompt_version`·`judgment_input_sha256` 있음. counts는 발행기 내부 집계이며 실제 파일 행 수와 같다고 간주하지 않았다.
@@ -72,7 +72,7 @@
 
 따라서 작업서의 “judges 확인”은 위 내부 manifest 관측으로 충족하고, 런타임에 공개 manifest에 없는 judges를 필수로 요구하는 새 gate는 만들지 않는다. 현재 소비자도 judges를 요구하지 않는다. 공개 형식의 해시·scope·generation·행 재계산을 유지하며, judge 집합을 새로 검증하려면 생산자 공개 계약 변경이 선행되어야 한다. 그 생산 작업은 이번 범위가 아니다. 네트워크 공개 URL의 최신 응답은 이 초안에서 새로 조회하지 않았으므로 위 내부 generation이 지금 원격과 같다는 주장은 하지 않는다.
 
-WTS 참고 경로(루트 `/home/better0101/projects/mytradingdesk/mytradingdesk/`):
+WTS 참고 경로(루트 `<workspace>/mytradingdesk/`):
 
 - `apps/open-trading-api/api-gateway-go/handlers/market_calendar_import.go:21–56`: 백테스트와 같은 BASE URL·공개 JSON 형식·scope 정의.
 - 같은 디렉터리 `market_calendar_import_reader.go:70–105`: 보존 번들·generation·행 proof 독립 replay. `wts_calendar.go:483–495`: `collectionStatus`가 sources의 valid를 verified로 표시하며 최근 시도·성공·오류를 노출.

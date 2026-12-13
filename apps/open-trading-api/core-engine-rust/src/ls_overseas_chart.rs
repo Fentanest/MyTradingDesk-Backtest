@@ -5493,6 +5493,107 @@ mod tests {
         // 저장하지 않은 거래대금은 0 이고, 응답이 store_coverage.note 로 고지한다.
         assert_eq!(back.amount, 0.0);
     }
+
+    /// 가을 DST 종료 일요일(2026-11-01): 01:xx ET 끝 라벨은 재라벨 뒤에도 `closed`,
+    /// 일요일 20:00 EST 개시~월요일 프리마켓 직전은 정확한 EST(UTC-5) epoch 의 `daytime`.
+    #[test]
+    fn fall_dst_sunday_closed_and_monday_daytime_open_relabel_correctly() {
+        use crate::ls_rest::parse_g3203_candles;
+        let utc = |d: u32, h: u32, m: u32| {
+            chrono::NaiveDate::from_ymd_opt(2026, 11, d)
+                .unwrap()
+                .and_hms_opt(h, m, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+        };
+        let build = |labels: &[(&str, &str)], ncnt: u32| {
+            let rows: Vec<Value> = labels
+                .iter()
+                .map(|(d, t)| {
+                    json!({"date": d, "loctime": t, "open": 1.0, "high": 1.0,
+                           "low": 1.0, "close": 1.0, "exevol": 1, "amount": 0})
+                })
+                .collect();
+            let raw = parse_g3203_candles(&json!({ "g3203OutBlock1": rows }));
+            let mut bars = raw.clone();
+            relabel_minute_bars_to_interval_start(&mut bars, ncnt);
+            (raw, bars)
+        };
+
+        // 1) 일요일 01:xx 끝 라벨 → closed, 거래일 2026-11-01(일요일).
+        for ncnt in [1u32, 5, 240] {
+            let (raw, bars) = build(&[("20261101", "015500"), ("20261101", "020000")], ncnt);
+            assert_eq!(bars.len(), 2);
+            for (r, b) in raw.iter().zip(&bars) {
+                assert_eq!(b.session, Some(us_session::CLOSED), "ncnt={ncnt} {}", r.local_time);
+                assert_eq!(b.trading_date, "2026-11-01");
+                assert_eq!(r.ts - b.ts, ncnt as i64 * 60);
+            }
+        }
+        // 02:00 끝 라벨은 EST 로 해석된다(01:59 EST 직후) — EDT 로 1시간 어긋나지 않는다.
+        let (raw, _) = build(&[("20261101", "020000")], 1);
+        assert_eq!(raw[0].ts, utc(1, 7, 0));
+
+        // 2) 월요일 거래일 주간거래 개시·자정 넘김·프리마켓 개시.
+        type Case<'a> = (
+            u32,
+            &'a [(&'a str, &'a str)],
+            &'a [(i64, &'a str, &'a str, &'a str)],
+        );
+        let cases: [Case; 3] = [
+            (
+                1,
+                &[
+                    ("20261101", "200100"),
+                    ("20261101", "235900"),
+                    ("20261102", "000000"),
+                    ("20261102", "035900"),
+                    ("20261102", "040000"),
+                    ("20261102", "040100"),
+                ],
+                &[
+                    (utc(2, 1, 0), "20261101", "200000", "daytime"),
+                    (utc(2, 4, 58), "20261101", "235800", "daytime"),
+                    (utc(2, 4, 59), "20261101", "235900", "daytime"),
+                    (utc(2, 8, 58), "20261102", "035800", "daytime"),
+                    (utc(2, 8, 59), "20261102", "035900", "daytime"),
+                    (utc(2, 9, 0), "20261102", "040000", "premarket"),
+                ],
+            ),
+            (
+                5,
+                &[("20261101", "200500"), ("20261102", "000000"), ("20261102", "040000")],
+                &[
+                    (utc(2, 1, 0), "20261101", "200000", "daytime"),
+                    (utc(2, 4, 55), "20261101", "235500", "daytime"),
+                    (utc(2, 8, 55), "20261102", "035500", "daytime"),
+                ],
+            ),
+            (
+                240,
+                &[("20261102", "000000"), ("20261102", "040000")],
+                &[
+                    (utc(2, 1, 0), "20261101", "200000", "daytime"),
+                    (utc(2, 5, 0), "20261102", "000000", "daytime"),
+                ],
+            ),
+        ];
+        for (ncnt, labels, expect) in cases {
+            let (raw, bars) = build(labels, ncnt);
+            assert_eq!(bars.len(), labels.len(), "ncnt={ncnt}");
+            assert!(bars.windows(2).all(|w| w[0].ts < w[1].ts), "ncnt={ncnt} 오름차순");
+            for (r, b) in raw.iter().zip(&bars) {
+                assert_eq!(r.ts - b.ts, ncnt as i64 * 60, "ts_end - ts == ncnt*60");
+                assert_eq!(b.trading_date, "2026-11-02", "ncnt={ncnt} {}", b.local_time);
+            }
+            for (b, (ts, d, t, sess)) in bars.iter().zip(expect.iter()) {
+                assert_eq!(b.ts, *ts, "ncnt={ncnt} {d} {t} EST epoch");
+                assert_eq!((b.local_date.as_str(), b.local_time.as_str()), (*d, *t));
+                assert_eq!(b.session, Some(*sess), "ncnt={ncnt} {d} {t}");
+            }
+        }
+    }
 }
 
 /// 봉 라벨 규약과 세션 경계 — **실측 고정 픽스처**로만 검증한다(실 API 의존 0).

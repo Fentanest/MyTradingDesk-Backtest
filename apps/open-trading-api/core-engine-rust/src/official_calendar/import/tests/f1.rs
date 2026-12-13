@@ -146,7 +146,7 @@ fn past_held_revocation() {
             .state,
         CalendarState::Unverified
     );
-    replay(&root, &mut l);
+    replay(&root, &mut l).unwrap();
     assert_eq!(
         l.entries
             .iter()
@@ -318,7 +318,7 @@ fn f2_published_unknown_stays_unknown() {
         .unwrap()
         .projection("kr", "krx", "20260108", Utc::now())
         .is_ok());
-    replay(&root, &mut l);
+    replay(&root, &mut l).unwrap();
     assert_eq!(
         l.entries[0].state,
         CalendarState::Unverified,

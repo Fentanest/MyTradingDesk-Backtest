@@ -6,7 +6,7 @@
 
 ## 1. 문서 목적
 
-이 문서는 `/home/better0101/.codex/attachments/6477671b-27b1-4135-9267-850c223e8984/pasted-text.txt`에 담긴 Gemini 대화 내용을 바탕으로,
+이 문서는 `$HOME/.codex/attachments/6477671b-27b1-4135-9267-850c223e8984/pasted-text.txt`에 담긴 Gemini 대화 내용을 바탕으로,
 `open-trading-api`의 전략 엔진, 백테스터, 즉시실행, 워치봇에 공통으로 필요한 기능을 현재 코드 구조 위에서 어떻게 구현할지 정리한 계획 문서다.
 
 핵심 목표는 다음 3가지다.

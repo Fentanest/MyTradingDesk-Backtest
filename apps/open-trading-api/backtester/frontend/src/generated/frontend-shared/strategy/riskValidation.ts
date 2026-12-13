@@ -1,8 +1,20 @@
 import type { RiskManagement } from "./builder-types";
-import { riskFieldError } from "./yamlNormalization";
+import { riskBlockRequiredError, riskFieldError } from "./yamlNormalization";
 
 /** 계약 1.2 RISK_FIELD_INVALID 경로 → 화면 안내. 판정 자체는 riskFieldError(가져오기와 같은 규칙). */
 const FIELD_HINTS: Record<string, string> = {
+  "stop_loss.enabled": "손절의 켜짐 여부(enabled)가 비어 있습니다.",
+  "take_profit.enabled": "익절의 켜짐 여부(enabled)가 비어 있습니다.",
+  "trailing_stop.enabled": "고점 추적 청산의 켜짐 여부(enabled)가 비어 있습니다.",
+  "break_even.enabled": "본전 이동의 켜짐 여부(enabled)가 비어 있습니다.",
+  "stop_loss.percent": "켜진 손절에는 퍼센트 값이 필요합니다.",
+  "take_profit.percent": "켜진 익절에는 퍼센트 값이 필요합니다.",
+  "trailing_stop.percent": "켜진 고점 추적 청산에는 퍼센트 값이 필요합니다.",
+  "break_even.percent": "켜진 본전 이동에는 퍼센트 값이 필요합니다.",
+  "stop_loss.basis": "손절 기준은 진입가 대비(entry_pct)·총자본 대비(equity_pct, 별칭 capital_pct·account_pct)만 쓸 수 있습니다.",
+  "take_profit.basis": "익절 기준 값이 올바르지 않습니다.",
+  "trailing_stop.basis": "고점 추적 청산 기준 값이 올바르지 않습니다.",
+  "break_even.basis": "본전 이동 기준 값이 올바르지 않습니다.",
   "trailing_stop.bull_percent": "고점 추적 청산의 강세장 폭은 0 이상이어야 하고, 「강세장 판정」을 켰을 때만 쓸 수 있습니다.",
   "trailing_stop.activation_profit_pct": "고점 추적 청산의 작동 수익률은 0 이상이어야 합니다.",
   "profit_protect.activation_profit_pct": "수익 보호의 활성 수익률은 0보다 커야 합니다.",
@@ -31,7 +43,7 @@ export function riskManagementErrors(risk: RiskManagement, outputRisk: unknown):
   if (risk.regimeGuard.enabled && "inhibitExitWhenBull" in legacy.regimeGuard) {
     errors.push("옛 「레짐 가드」(강세 청산 억제)는 계약 1.2 에서 삭제되었습니다. 강세장 판정을 다시 설정하세요 (RISK_LEGACY_KEY_REMOVED: risk.regime_guard.inhibit_exit_when_bull)");
   }
-  const error = riskFieldError(outputRisk);
+  const error = riskFieldError(outputRisk) ?? riskBlockRequiredError(outputRisk);
   if (error) {
     const path = error.replace(/^RISK_FIELD_INVALID: risk\./, "");
     errors.push(`${FIELD_HINTS[path] ?? "위험 관리 값을 확인하세요."} (${error})`);

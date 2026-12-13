@@ -632,6 +632,29 @@ pub fn readable(path: &Path) -> bool {
     check_commit_readable(path).is_ok()
 }
 
+/// `readable` for callers that already hold the root's `ExclusiveLease`.
+/// `check_commit_readable` takes a shared read view, which always contends with
+/// the caller's own exclusive admission (`GenerationBusy`); here the lease
+/// itself proves the root is the legacy (non-`New`) store, and every other
+/// owner/period-reset/projection check is kept. Fails closed on any error.
+pub(crate) fn readable_under_exclusive(
+    path: &Path,
+    lease: &crate::series_ledger_store::ExclusiveLease,
+) -> bool {
+    let Some(root) = path
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "candle-store"))
+        .and_then(Path::parent)
+        .and_then(Path::to_str)
+    else {
+        return false;
+    };
+    let Ok(c) = coordinate(root, path) else {
+        return false;
+    };
+    lease.check_root(Path::new(root)).is_ok() && read_owner(root, &c).is_ok()
+}
+
 /// Preserves `StoreError::GenerationBusy` instead of swallowing transient
 /// parser contention into `recovery_conflict: coordinate isolated`.
 fn check_commit_readable(path: &Path) -> Result<()> {
@@ -1835,7 +1858,19 @@ pub fn recover_all(root: &str) -> Result<()> {
     recover(root, RecoveryContext::Runtime)
 }
 
+/// Startup-only stop point at a coordinate/phase boundary: SIGTERM must not wait
+/// out a multi-minute recovery. Runtime recovery never consults the gate.
+fn startup_interrupted(root: &str, context: RecoveryContext) -> Result<()> {
+    if context == RecoveryContext::Startup
+        && crate::candle_store::collection_gate::is_shutting_down(root)
+    {
+        return Err(crate::candle_store::collection_gate::ShuttingDown.into());
+    }
+    Ok(())
+}
+
 fn recover(root: &str, context: RecoveryContext) -> Result<()> {
+    startup_interrupted(root, context)?;
     // A prior U30 receipt may own a coordinate needed by trash settlement.
     // Settle receipts first; both operations still precede all WAL replay.
     let phase = crate::boot_recovery_metrics::startup_phase("period_reset");
@@ -1844,12 +1879,14 @@ fn recover(root: &str, context: RecoveryContext) -> Result<()> {
         p.finish(result.is_ok());
     }
     result?;
+    startup_interrupted(root, context)?;
     let phase = crate::boot_recovery_metrics::startup_phase("trash");
     let result = crate::candle_trash::recover_started(root);
     if let Some(p) = phase {
         p.finish(result.is_ok());
     }
     result?;
+    startup_interrupted(root, context)?;
     let phase = crate::boot_recovery_metrics::startup_phase("wal_recovery");
     let result = recover_wals(root, None, context);
     if let Some(p) = phase {
@@ -1890,6 +1927,7 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
     // is mapped through the durable coordinate descriptor beside each journal.
     let mut items: Vec<(PathBuf, String)> = Vec::new();
     for item in fs::read_dir(&dir)? {
+        startup_interrupted(root, context)?;
         let path = item?.path();
         if path.extension().and_then(|x| x.to_str()) != Some("wal")
             || selected.is_some_and(|paths| !paths.contains(&path))
@@ -1924,6 +1962,7 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
             &cleanup_items,
         );
         drop(view);
+        startup_interrupted(root, context)?;
         for (c, outcome) in outcomes {
             match outcome {
                 empty_wal_cleanup::CleanupOutcome::Cleaned => {
@@ -1937,6 +1976,7 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
         }
     }
     for (path, c) in items {
+        startup_interrupted(root, context)?;
         if cleaned.contains(&c) {
             continue;
         }
@@ -2676,6 +2716,51 @@ mod tests {
         let warm = crate::provider_bad_rows::summary(&root, &filter, now);
         assert!(format!("{:#}", direct.unwrap_err()).contains("recovery_conflict: damaged WAL"));
         assert!(format!("{:#}", warm.unwrap_err()).contains("recovery_conflict: damaged WAL"));
+    }
+
+    #[test]
+    fn readable_under_exclusive_does_not_self_contend_and_keeps_fail_closed_checks() {
+        use crate::series_ledger_store::ExclusivePurpose::ReconcileLegacy;
+        let root_dir = root("readable-exclusive");
+        let other_dir = root("readable-exclusive-other");
+        let root = root_dir.as_str().to_owned();
+        let owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+        merge(
+            &permit,
+            &root,
+            &path,
+            vec![Row::legacy(candle(DAY, 100.))],
+            "D",
+            MergeMode::Upsert,
+        )
+        .unwrap();
+        drop(permit);
+        let c = coordinate(&root, &path).unwrap();
+        // Legacy reconciliation scans files with no WAL receipt; only then does
+        // `readable` reach the shared read view.
+        fs::remove_file(wal_path(&root, &c)).unwrap();
+        let lease = owner.try_exclusive(ReconcileLegacy).unwrap();
+        // The shared-read path contends with the caller's own exclusive lease.
+        assert!(!readable(&path));
+        assert!(readable_under_exclusive(&path, &lease));
+        // Coordinates outside `candle-store` fail closed.
+        assert!(!readable_under_exclusive(
+            &Path::new(&root).join("other/005930.csv"),
+            &lease
+        ));
+        // A lease on a different root cannot vouch for this root.
+        let other_root = other_dir.as_str().to_owned();
+        let other_owner = crate::series_ledger_store::test_owner(&other_root);
+        let other_lease = other_owner.try_exclusive(ReconcileLegacy).unwrap();
+        assert!(!readable_under_exclusive(&path, &other_lease));
+        drop(other_lease);
+        // Pending projection recovery still blocks readability.
+        owner.set_projection_pending(&c, Some("recovery_conflict"));
+        assert!(!readable_under_exclusive(&path, &lease));
+        owner.set_projection_pending(&c, None);
+        assert!(readable_under_exclusive(&path, &lease));
     }
 
     #[test]
@@ -3629,6 +3714,24 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn startup_recovery_stops_cleanly_between_coordinates_on_shutdown() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = Path::new(&root).join("candle-store/krx/D/000113.csv");
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.)]);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows).unwrap();
+        }
+        crate::candle_store::collection_gate::begin_shutdown(&root);
+        let error = crate::candle_wal::recover_startup(&root).unwrap_err();
+        assert!(error.is::<crate::candle_store::collection_gate::ShuttingDown>(), "{error:#}");
+        // An interrupted scan is not a recovery failure: no startup write latch.
+        assert_eq!(owner.audit_recovery_snapshot().unwrap().0, None);
+    }
 
     fn b48_write_us_layout(root: &str) {
         let path = Path::new(root).join("candle-store/us/.layout-marker.json");
@@ -4614,6 +4717,7 @@ fn recover_new_wal(
         }
         let mut items: Vec<(PathBuf, String)> = Vec::new();
         for entry in entries {
+            startup_interrupted(root, context)?;
             let path = entry?.path();
             if path.extension().and_then(|x| x.to_str()) != Some("wal")
                 || selected.is_some_and(|paths| !paths.contains(&path))
@@ -4660,6 +4764,7 @@ fn recover_new_wal(
                 &|c| permit.check_coordinate(Path::new(root), c).map(|_| ()).map_err(Into::into),
                 &cleanup_items,
             );
+            startup_interrupted(root, context)?;
             for (c, outcome) in outcomes {
                 match outcome {
                     empty_wal_cleanup::CleanupOutcome::Cleaned => {
@@ -4672,7 +4777,9 @@ fn recover_new_wal(
                 }
             }
         }
+        startup_interrupted(root, context)?;
         for (path, c) in items {
+            startup_interrupted(root, context)?;
             crate::boot_recovery_metrics::current_coordinate(&c);
             if cleaned.contains(&c) {
                 crate::boot_recovery_metrics::coordinate(true);
@@ -4725,6 +4832,7 @@ fn recover_new_wal(
         if !error
             .downcast_ref::<StoreError>()
             .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy)
+            && !error.is::<crate::candle_store::collection_gate::ShuttingDown>()
         {
             crate::boot_recovery_metrics::scope_failed();
             permit.handle().block_startup_writes(format!("{error:#}"));

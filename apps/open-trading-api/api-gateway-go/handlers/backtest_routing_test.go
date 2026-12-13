@@ -93,3 +93,31 @@ func TestU3StandaloneScopeAutomaticallyRoutesToRust(t *testing.T) {
 		})
 	}
 }
+
+func TestBT108MinuteDivergenceAutomaticallyRoutesToRust(t *testing.T) {
+	source := "strategy:\n  indicators:\n    - id: rsi_divergence\n      alias: div\n  entry:\n    conditions:\n      - indicator: div\n        operator: greater_than\n        value: 0\n"
+	plain := "strategy:\n  indicators:\n    - id: rsi\n      alias: r\n  entry:\n    conditions:\n      - indicator: r\n        operator: greater_than\n        value: 30\n"
+	graph := "strategy:\n  algorithm:\n    graph:\n      nodes:\n        - id: n1\n          kind: indicator\n          data:\n            indicator_id: macd_divergence\n            alias: d\n"
+	// strategy.id / names that merely end in "_divergence" are not indicators
+	named := "strategy:\n  id: ma_divergence\n  indicators:\n    - id: sma\n      alias: m\n  entry:\n    conditions:\n      - indicator: m\n        operator: greater_than\n        value: 1\n"
+	for _, c := range []struct {
+		source, interval, engine string
+		want                     bool
+	}{
+		{named, "5m", "", false},
+		{graph, "5m", "", true},
+		{graph, "1d", "", false},
+		{source, "5m", "", true},
+		{source, "1m", "", true},
+		{source, "1d", "", false},
+		{source, "", "", false},
+		{plain, "5m", "", false},
+		{source, "5m", "lean", false}, // explicit engine choice always wins
+		{source, "5m", "rust", true},
+	} {
+		body, _ := json.Marshal(map[string]any{"yaml_content": c.source, "interval": c.interval, "engine": c.engine})
+		if got := backtestUsesStageRuntime(body, nil); got != c.want {
+			t.Fatalf("interval=%q engine=%q Rust=%v want=%v", c.interval, c.engine, got, c.want)
+		}
+	}
+}

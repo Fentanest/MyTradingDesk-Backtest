@@ -349,10 +349,10 @@ test("손절 기준: equity_pct 는 적히고 왕복한다", () => {
   assert.equal(back.state.risk.stopLoss.basis, "equity_pct");
 });
 
-test("손절 기준: 별칭과 미지정은 Rust 와 같게 떨어진다", () => {
+test("손절 기준: 별칭은 Rust 와 같게 정규화하고 생략만 기본값, 오타는 거절한다", () => {
   assert.equal(normalizeStopLossBasis("capital_pct"), "equity_pct");
   assert.equal(normalizeStopLossBasis("account_pct"), "equity_pct");
-  assert.equal(normalizeStopLossBasis("moon_phase"), "entry_pct");
+  assert.throws(() => normalizeStopLossBasis("moon_phase"), /RISK_FIELD_INVALID: risk\.stop_loss\.basis/);
   assert.equal(normalizeStopLossBasis(undefined), "entry_pct");
 });
 

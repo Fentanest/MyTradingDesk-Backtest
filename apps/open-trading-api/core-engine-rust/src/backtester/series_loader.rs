@@ -402,6 +402,7 @@ pub fn build_graph_series(
             series: HashMap::new(),
             benchmarks: HashMap::new(),
             benchmark_errors: HashMap::new(),
+            market: Some(crate::indicator_context::EvalMarket::new(is_us)),
             ..Default::default()
         };
         // One auxiliary-series read: raw rows -> end bound -> calculation clock.

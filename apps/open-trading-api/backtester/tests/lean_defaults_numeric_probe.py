@@ -22,7 +22,7 @@ from lean_service_service_builder_support import build_test_service
 def test_actual_lean_omitted_and_explicit_default_numeric_values(tmp_path):
     if os.environ.get('RUN_REAL_LEAN_DEFAULTS') != '1':
         pytest.skip('explicit offline LEAN integration opt-in')
-    image = 'quantconnect/lean:latest'
+    image = 'quantconnect/lean@sha256:a6dae7702a0762f3f6d7a9754c4e53e53b92f80a49db50161fed8e5dd94eaae4'  # = executor.DEFAULT_LEAN_IMAGE
     inspected = subprocess.run(['docker', 'image', 'inspect', image, '--format', '{{.Id}}'],
                                capture_output=True, text=True, check=True)
     image_id = inspected.stdout.strip()

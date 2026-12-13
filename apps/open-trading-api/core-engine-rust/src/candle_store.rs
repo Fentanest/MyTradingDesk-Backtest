@@ -441,6 +441,10 @@ pub struct BackfillProgress {
     /// plausibility threshold forever and get re-fetched every single run.
     #[serde(default)]
     pub minute_settled: HashSet<String>,
+    /// BT #68: the run stopped because collectors were paused, not because it
+    /// finished. The scheduler resumes it once collection is allowed again.
+    #[serde(default)]
+    pub paused_resume_pending: bool,
 }
 
 /// Incremental updater checkpoint, deliberately separate from `_progress.json`.
@@ -1543,10 +1547,16 @@ thread_local! {
     static TEST_BACKFILL_PROGRESS_SAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+static TEST_BACKFILL_SAVES_BY_ROOT: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+
 fn save_progress(data_root: &str, progress: &BackfillProgress) {
     crate::backfill_util::save_progress_json(&progress_path(data_root), progress);
     #[cfg(test)]
-    TEST_BACKFILL_PROGRESS_SAVES.with(|count| count.set(count.get() + 1));
+    {
+        TEST_BACKFILL_PROGRESS_SAVES.with(|count| count.set(count.get() + 1));
+        *TEST_BACKFILL_SAVES_BY_ROOT.lock().unwrap().entry(data_root.to_string()).or_default() += 1;
+    }
     *PROGRESS.lock().unwrap() = Some(progress.clone());
 }
 
@@ -1863,6 +1873,7 @@ async fn run_backfill(
         );
     }
     progress.running = true;
+    progress.paused_resume_pending = false;
     progress.periods = periods.clone();
     progress.venues = venues.clone();
     progress.throttle_ms = throttle_ms;
@@ -1874,10 +1885,17 @@ async fn run_backfill(
 
     const NXT_SKIP_FLUSH_BATCH: usize = 256;
     let mut pending_nxt_skips = 0;
+    let mut unsaved_legs = 0usize;
+    let mut last_flush = std::time::Instant::now();
+    let mut paused_break = false;
+    let cap = collection_gate::cap();
+    let throttle = std::time::Duration::from_millis(throttle_ms.max(1));
+    let mut inflight = futures::stream::FuturesUnordered::new();
     'collect: for venue in &venues {
         for symbol in &symbols {
             for period in &periods {
-                if collection_gate::is_shutting_down(&state.data_root) || collection_gate::paused(&state.data_root) { break 'collect; }
+                if collection_gate::is_shutting_down(&state.data_root) { break 'collect; }
+                if collection_gate::paused(&state.data_root) { paused_break = true; break 'collect; }
                 let key = completed_key(venue, &symbol.code, period);
                 if !backfill_key_in_scope(&key, &legs) || progress.completed.contains(&key)
                     || !kr_minute_leg_admitted(&state.data_root, venue, &symbol.code, period)
@@ -1907,13 +1925,18 @@ async fn run_backfill(
                     }
                     continue;
                 }
+                // 유한 병렬: 슬롯·좌표 락은 레그 안(backfill_symbol_period)에서 잡으므로
+                // 정기 갱신(parallel_update)과 같은 수집 한도를 공유한다.
+                while inflight.len() >= cap {
+                    let finished = futures::StreamExt::next(&mut inflight).await.expect("inflight leg");
+                    apply_backfill_leg(&mut progress, finished);
+                    unsaved_legs += 1;
+                    flush_backfill_progress(&state.data_root, &progress, &mut unsaved_legs, &mut last_flush, false).await;
+                }
                 // 국장 정기 갱신이 돌면 레그 경계에서 양보한다(미장 NB1 과 같은 규칙).
                 crate::backfill_util::yield_to_regular_update("kr", &state.data_root, "backfill").await;
-                if collection_gate::is_shutting_down(&state.data_root)
-                    || collection_gate::paused(&state.data_root)
-                {
-                    break 'collect;
-                }
+                if collection_gate::is_shutting_down(&state.data_root) { break 'collect; }
+                if collection_gate::paused(&state.data_root) { paused_break = true; break 'collect; }
                 // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지
                 // 않는다 — 다시 추가하면 같은 키가 이어 받는다.
                 if kr_leg_removed(&state.data_root, &symbol.code).is_some() {
@@ -1921,44 +1944,93 @@ async fn run_backfill(
                 }
                 progress.current = key.clone();
                 progress.updated_at = Utc::now().to_rfc3339();
-                save_progress(&state.data_root, &progress);
-                pending_nxt_skips = 0;
-
-                match backfill_symbol_period(&state, venue, &symbol.code, period).await {
-                    Ok(_) => {
-                        // A minute Ok now certifies the fetch reached the genuine end
-                        // of history (or genuine-empty) — remember it across runs so
-                        // the depth re-queue above stops peeling this key.
-                        if minute_ncnt(period).is_some() {
-                            progress.minute_settled.insert(key.clone());
-                        }
-                        progress.completed.insert(key);
+                let state_ref = &state;
+                let (venue, code, period) = (venue.clone(), symbol.code.clone(), period.clone());
+                inflight.push(async move {
+                    let result = backfill_symbol_period(state_ref, &venue, &code, &period).await;
+                    tokio::select! {
+                        _ = collection_gate::wait_for_shutdown(&state_ref.data_root) => {}
+                        _ = tokio::time::sleep(throttle) => {}
                     }
-                    Err(err) if err.is::<MinuteCollectionUnavailable>() => {}
-                    Err(_) => {
-                        progress.errors += 1;
-                    }
-                }
-                progress.done = scoped_done_count(&progress.completed, &legs);
-                save_progress(&state.data_root, &progress);
-                tokio::select! {
-                    _ = collection_gate::wait_for_shutdown(&state.data_root) => break 'collect,
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(throttle_ms.max(1))) => {}
-                }
+                    (key, period, result)
+                });
             }
         }
     }
+    while let Some(finished) = futures::StreamExt::next(&mut inflight).await {
+        apply_backfill_leg(&mut progress, finished);
+        unsaved_legs += 1;
+        flush_backfill_progress(&state.data_root, &progress, &mut unsaved_legs, &mut last_flush, false).await;
+    }
+    drop(inflight);
 
     if collection_gate::is_shutting_down(&state.data_root) {
-        if pending_nxt_skips > 0 {
+        // 이어 받을 수 있도록 running 은 그대로 두고 지금까지의 완료 키만 남긴다.
+        if unsaved_legs > 0 || pending_nxt_skips > 0 {
             save_progress(&state.data_root, &progress);
         }
         return;
     }
     progress.running = false;
     progress.current = String::new();
-    progress.finished_at = Some(Utc::now().to_rfc3339());
+    if paused_break || collection_gate::paused(&state.data_root) && progress.done < progress.total {
+        // BT #68: 일시정지는 끝이 아니다. finished_at 으로 영구 종결하지 않고
+        // 재개 대기로 남겨 collection_gate 가 풀리면 감시 태스크가 이어 받는다.
+        progress.finished_at = None;
+        progress.paused_resume_pending = true;
+    } else {
+        progress.paused_resume_pending = false;
+        progress.finished_at = Some(Utc::now().to_rfc3339());
+    }
     save_progress(&state.data_root, &progress);
+}
+
+/// BT #68: batched checkpoint write — every `BACKFILL_FLUSH_BATCH` legs or
+/// `BACKFILL_FLUSH_INTERVAL`, off the async worker threads.
+const BACKFILL_FLUSH_BATCH: usize = 32;
+const BACKFILL_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn flush_backfill_progress(
+    data_root: &str,
+    progress: &BackfillProgress,
+    unsaved: &mut usize,
+    last_flush: &mut std::time::Instant,
+    force: bool,
+) {
+    if *unsaved == 0
+        || !(force || *unsaved >= BACKFILL_FLUSH_BATCH || last_flush.elapsed() >= BACKFILL_FLUSH_INTERVAL)
+    {
+        return;
+    }
+    let snapshot = progress.clone();
+    let root = data_root.to_string();
+    if tokio::task::spawn_blocking(move || save_progress(&root, &snapshot)).await.is_err() {
+        tracing::warn!("candle backfill: checkpoint flush task failed");
+    }
+    *unsaved = 0;
+    *last_flush = std::time::Instant::now();
+}
+
+fn apply_backfill_leg(
+    progress: &mut BackfillProgress,
+    (key, period, result): (String, String, Result<usize>),
+) {
+    match result {
+        Ok(_) => {
+            // A minute Ok now certifies the fetch reached the genuine end of
+            // history (or genuine-empty) — remember it across runs so the depth
+            // re-queue stops peeling this key.
+            if minute_ncnt(&period).is_some() {
+                progress.minute_settled.insert(key.clone());
+            }
+            if progress.completed.insert(key) {
+                progress.done += 1;
+            }
+        }
+        Err(err) if err.is::<MinuteCollectionUnavailable>() => {}
+        Err(_) => progress.errors += 1,
+    }
+    progress.updated_at = Utc::now().to_rfc3339();
 }
 
 /// Kick off the slow all-symbols backfill in the background. Returns false if a
@@ -1985,7 +2057,7 @@ pub fn spawn_backfill(
 /// (전 거래소·전 주기, 기동 재개와 같은 기본값). 이미 돌고 있으면 false — 재적재 30초 틱이
 /// 잠금이 빌 때 다시 부른다.
 pub(crate) fn start_reseed_backfill(state: Arc<EngineState>) -> bool {
-    spawn_backfill(state, parse_venues("krx,nxt"), parse_periods_arg(None), 400, false)
+    spawn_backfill(state, parse_venues("krx,nxt"), parse_periods_arg(None), 0, false)
 }
 
 /// True while a BACKFILL run is in flight. The daily updater no longer holds
@@ -2972,6 +3044,15 @@ pub(crate) fn classify_attempt_error(
     error: anyhow::Error,
 ) -> UpdateAttemptError {
     let message: String = format!("{error:#}").chars().take(512).collect();
+    if error.is::<collection_gate::ShuttingDown>() {
+        return UpdateAttemptError {
+            kind: UpdateErrorKind::Transient,
+            error_class: "core_engine_shutting_down".into(),
+            message,
+            retry_after_secs: None,
+            proof_ids: vec![],
+        };
+    }
     if error.is::<MinuteCollectionUnavailable>() {
         return UpdateAttemptError {
             kind: UpdateErrorKind::Transient,
@@ -3851,6 +3932,16 @@ enum TaskDisposition {
     Settled,
     Breaker,
     WindowDeferred,
+    /// BT #68: the coordinate persisted a retry time that still fits the window.
+    /// A parallel worker returns instead of sleeping on its coordinate lock and
+    /// collection slot; `parallel_update::run` re-dispatches it once due.
+    RetryWait,
+}
+
+enum PersistedRetry {
+    Ready,
+    Deferred,
+    Wait,
 }
 
 fn retry_delay(
@@ -3916,20 +4007,20 @@ async fn honor_persisted_retry_wait(
     task: &UpdateTask,
     timing: &UpdateTiming,
     started: std::time::Instant,
-) -> Result<bool> {
+) -> Result<PersistedRetry> {
     let id = coordinate_id(progress, task);
     let Some(state) = progress.coordinates.get(&id) else {
-        return Ok(true);
+        return Ok(PersistedRetry::Ready);
     };
     if !matches!(
         state.execution_state,
         UpdateExecutionState::LsRetryWait | UpdateExecutionState::KisRetryWait
     ) {
-        return Ok(true);
+        return Ok(PersistedRetry::Ready);
     }
     let remaining = persisted_retry_remaining(state.next_retry_at.as_deref(), Utc::now());
     if remaining.is_zero() {
-        return Ok(true);
+        return Ok(PersistedRetry::Ready);
     }
     if timing
         .window
@@ -3952,11 +4043,14 @@ async fn honor_persisted_retry_wait(
         progress.retry_pending = true;
         progress.next_key = task.key.clone();
         save_update_progress(data_root, progress)?;
-        return Ok(false);
+        return Ok(PersistedRetry::Deferred);
+    }
+    if parallel_update::in_worker() {
+        return Ok(PersistedRetry::Wait);
     }
     Ok(tokio::select! {
-        _ = collection_gate::wait_for_shutdown(data_root) => false,
-        _ = tokio::time::sleep(remaining) => true,
+        _ = collection_gate::wait_for_shutdown(data_root) => PersistedRetry::Deferred,
+        _ = tokio::time::sleep(remaining) => PersistedRetry::Ready,
     })
 }
 
@@ -4349,8 +4443,10 @@ async fn run_one_update_task<E: UpdateExecutor>(
         save_update_progress(data_root, progress)?;
     }
 
-    if !honor_persisted_retry_wait(data_root, progress, task, timing, started).await? {
-        return Ok(TaskDisposition::WindowDeferred);
+    match honor_persisted_retry_wait(data_root, progress, task, timing, started).await? {
+        PersistedRetry::Ready => {}
+        PersistedRetry::Deferred => return Ok(TaskDisposition::WindowDeferred),
+        PersistedRetry::Wait => return Ok(TaskDisposition::RetryWait),
     }
 
     let mut attempts = progress.coordinates[&id].kis_attempts;
@@ -4519,6 +4615,17 @@ async fn run_one_update_task<E: UpdateExecutor>(
                 return Ok(TaskDisposition::Settled);
             }
             Err(error) => {
+                if error.error_class == "core_engine_shutting_down" {
+                    // Not a provider failure: no count, quarantine, breaker or
+                    // 1m retirement. The reserved attempt is returned and the
+                    // coordinate resumes from its journal next start.
+                    let state = progress.coordinates.get_mut(&id).expect("coordinate");
+                    state.commit_intent = None;
+                    state.kis_attempts = attempts.saturating_sub(1);
+                    state.execution_state = UpdateExecutionState::KisQueued;
+                    save_update_progress(data_root, progress)?;
+                    return Ok(TaskDisposition::WindowDeferred);
+                }
                 if error.error_class == "minute_collection_not_admitted" {
                     let state = progress.coordinates.get_mut(&id).expect("coordinate");
                     state.commit_intent = None;
@@ -4627,6 +4734,11 @@ async fn run_one_update_task<E: UpdateExecutor>(
                         progress.next_key = task.key.clone();
                         save_update_progress(data_root, progress)?;
                         return Ok(TaskDisposition::WindowDeferred);
+                    }
+                    if parallel_update::in_worker() {
+                        // The persisted KisRetryWait + next_retry_at is the whole
+                        // state; release the coordinate and slot for the wait.
+                        return Ok(TaskDisposition::RetryWait);
                     }
                     tokio::select! {
                         _ = collection_gate::wait_for_shutdown(data_root) => return Ok(TaskDisposition::WindowDeferred),
@@ -4856,6 +4968,87 @@ async fn run_update_with_executor<E: UpdateExecutor>(
     .await
 }
 
+/// BT #68: extend the same-day campaign with the venues it does not cover yet.
+/// Existing coordinates, failures, alerts and plans stay byte-identical; only the
+/// added venues are planned, then the frozen work list and its denominator are
+/// recomputed over the union so producer (`_update.json`) and consumers share one
+/// definition of the day's expected coordinates.
+fn merge_same_day_venues(
+    data_root: &str,
+    progress: &mut UpdateProgress,
+    added_venues: &[String],
+    periods: &[String],
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    let kst = crate::util::kst_offset();
+    let loaded = load_target_symbols(data_root)
+        .context("same-day venue merge: collection targets unavailable")?;
+    let date = NaiveDate::parse_from_str(&progress.target_date, "%Y-%m-%d")?;
+    let mut plan = update_tasks_at(
+        data_root,
+        &loaded.symbols,
+        added_venues,
+        periods,
+        now.with_timezone(&kst).date_naive(),
+    );
+    plan.tasks
+        .retain(|task| kr_minute_leg_admitted(data_root, &task.venue, &task.code, &task.period));
+    progress
+        .roster_proof_ids
+        .extend(std::mem::take(&mut plan.roster_proof_ids));
+    for block in plan.scope_blocks {
+        tracing::error!("candle daily update {} blocked: {}", block.scope, block.reason);
+        apply_scope_block(progress, block, "error", &now.to_rfc3339());
+    }
+    for venue in added_venues {
+        let mut boundary = crate::candle_due::BoundaryPlan::load(
+            data_root, update_session(venue), normalize_venue(venue), date, now,
+        );
+        boundary.decisions.retain(|tf, _| {
+            periods.iter().any(|p| p == tf || (tf == "D" && minute_ncnt(p).is_some()))
+        });
+        progress.daily_targets.insert(normalize_venue(venue).into(), DailyTarget {
+            date: progress.target_date.clone(),
+            today: boundary.decisions.get("D").map(decision_kind).unwrap_or_default().into(),
+            ..Default::default()
+        });
+        progress.boundary_plans.insert(normalize_venue(venue).into(), boundary);
+    }
+    if let Err(error) = period_completion::plan(data_root, &mut plan.tasks, date, now) {
+        for venue in added_venues {
+            for period in periods.iter().filter(|p| matches!(p.as_str(), "W" | "M" | "Y")) {
+                apply_scope_block(
+                    progress,
+                    PlannedScopeBlock {
+                        scope: format!("period:{venue}:{period}"),
+                        reason: format!("period_plan_unavailable:{error}"),
+                        proof_ids: vec![],
+                    },
+                    "error",
+                    &now.to_rfc3339(),
+                );
+            }
+        }
+        plan.tasks.retain(|t| !matches!(t.period.as_str(), "W" | "M" | "Y"));
+    }
+    plan.tasks
+        .retain(|task| !matches!(task.period.as_str(), "W" | "M" | "Y") || task.catch_up.is_some());
+    let mut all: Vec<UpdateTask> = crate::candle_due::thaw_work(data_root, &progress.frozen_work_ref)?;
+    let known: HashSet<String> = all.iter().map(|task| task.key.clone()).collect();
+    all.extend(plan.tasks.into_iter().filter(|task| !known.contains(&task.key)));
+    let coordinates_hash = ordered_coordinates_hash(&mut all)?;
+    let denominator = progress
+        .denominator
+        .as_mut()
+        .context("same-day venue merge without a denominator")?;
+    denominator.roster_hashes = progress.roster_proof_ids.clone();
+    denominator.coordinates_hash = coordinates_hash;
+    denominator.coordinates_count = all.len();
+    progress.frozen_work_ref = crate::candle_due::freeze_work(data_root, &all)?;
+    progress.frozen_tasks = all;
+    Ok(())
+}
+
 /// `admitted` turns true only once collector and ledger admission both passed.
 #[allow(clippy::too_many_arguments)]
 async fn run_update_admitted<E: UpdateExecutor>(
@@ -4902,13 +5095,37 @@ async fn run_update_admitted<E: UpdateExecutor>(
                         parse_hhmm(&venue_update_time(venue)),
                     ))
                 }))
-            && previous.venues == requested_venues);
+            && requested_venues.iter().all(|venue| previous.venues.contains(venue)));
+    // BT #68: a later venue's fire on the SAME trading day (KRX 20:10, then NXT
+    // 20:30) must extend the day's campaign instead of replacing it. Replacing it
+    // discarded the first venue's coordinates, failures and alerts from
+    // `_update.json`, which every consumer reads as the day's single campaign.
+    let added_venues: Vec<String> = requested_venues
+        .iter()
+        .filter(|venue| !previous.venues.contains(venue))
+        .cloned()
+        .collect();
+    let same_day_merge = !resuming
+        && previous.coordinate_checkpoint
+        && previous.target_date == today
+        && !previous.campaign_id.is_empty()
+        && previous.denominator.is_some()
+        && !previous.frozen_work_ref.is_empty()
+        && !previous.venues.is_empty()
+        && !added_venues.is_empty()
+        && requested_periods.iter().all(|period| previous.periods.contains(period));
     let venues = if resuming && !previous.venues.is_empty() {
         previous.venues.clone()
+    } else if same_day_merge {
+        let mut merged = previous.venues.clone();
+        merged.extend(added_venues.iter().cloned());
+        merged.sort();
+        merged.dedup();
+        merged
     } else {
         requested_venues
     };
-    let periods = if resuming && !previous.periods.is_empty() {
+    let periods = if (resuming || same_day_merge) && !previous.periods.is_empty() {
         previous.periods.clone()
     } else {
         requested_periods
@@ -4923,15 +5140,15 @@ async fn run_update_admitted<E: UpdateExecutor>(
     } else {
         today
     };
-    if !resuming {
+    if !resuming && !same_day_merge {
         preserve_retired_kr_minutes(data_root, &previous)?;
     }
-    let mut progress = if resuming {
+    let mut progress = if resuming || same_day_merge {
         previous
     } else {
         UpdateProgress::default()
     };
-    if !resuming {
+    if !resuming && !same_day_merge {
         progress.daily_coverage = previous_daily_coverage;
         progress.period_exhausted = previous_period_exhausted;
         progress.campaign_id = format!("kr-equity-{}-{}", target_date, now.timestamp_millis());
@@ -4952,7 +5169,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
     progress.throttle_ms = throttle_ms;
     progress.updated_at = now.to_rfc3339();
     progress.finished_at = None;
-    if !resuming {
+    if !resuming && !same_day_merge {
         progress.scope_blocks.clear();
         progress.alerts.clear();
         progress.summary_alert = None;
@@ -4968,7 +5185,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
 
     // New campaigns freeze the actual due task set before the first provider call.
     // Legacy interrupted checkpoints acquire their first snapshot here.
-    if !resuming || progress.denominator.is_none() {
+    if (!resuming && !same_day_merge) || progress.denominator.is_none() {
         let loaded = match load_target_symbols(data_root) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -5137,7 +5354,10 @@ async fn run_update_admitted<E: UpdateExecutor>(
             return Ok(progress);
         }
     }
-    if resuming && !progress.frozen_work_ref.is_empty() {
+    if same_day_merge {
+        merge_same_day_venues(data_root, &mut progress, &added_venues, &periods, now)?;
+    }
+    if (resuming || same_day_merge) && !progress.frozen_work_ref.is_empty() {
         progress.frozen_tasks = crate::candle_due::thaw_work(data_root, &progress.frozen_work_ref)?;
     } else {
         progress.frozen_work_ref =
@@ -5151,7 +5371,12 @@ async fn run_update_admitted<E: UpdateExecutor>(
     {
         halt::refresh_selection(data_root, &mut progress, executor).await?;
     }
-    let start_index = if resuming {
+    let start_index = if same_day_merge {
+        // Settled coordinates keep their state; only the contiguous settled prefix
+        // is skipped by the sequential path.
+        parallel_update::migrate(&mut progress, &tasks, 0);
+        progress.done
+    } else if resuming {
         if progress.next_key.is_empty() {
             progress.done.min(tasks.len())
         } else {
@@ -5311,7 +5536,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
                         }
                     }
                 }
-                TaskDisposition::Breaker | TaskDisposition::WindowDeferred => {
+                TaskDisposition::Breaker | TaskDisposition::WindowDeferred | TaskDisposition::RetryWait => {
                     if collection_gate::is_shutting_down(data_root) {
                         break;
                     }
@@ -5641,11 +5866,57 @@ fn configured_venue_update_time(venue: &str) -> String {
     }
 }
 
+/// BT #68: a backfill that stopped on a collector pause keeps `paused_resume_pending`.
+/// Once collection is allowed again this task continues the same venues/periods;
+/// the checkpoint's completed keys make it an exact resume.
+const PAUSED_BACKFILL_POLL_SECS: u64 = 30;
+
+fn resume_paused_backfill_if_due(state: &Arc<EngineState>) -> bool {
+    if collection_gate::paused(&state.data_root)
+        || collection_gate::is_shutting_down(&state.data_root)
+        || is_running()
+    {
+        return false;
+    }
+    let progress = current_progress(&state.data_root);
+    if !progress.paused_resume_pending || progress.running
+        || progress.venues.is_empty() || progress.periods.is_empty()
+    {
+        return false;
+    }
+    spawn_backfill(
+        state.clone(),
+        progress.venues,
+        progress.periods,
+        progress.throttle_ms,
+        false,
+    )
+}
+
+fn spawn_paused_backfill_resumer(state: Arc<EngineState>) {
+    tokio::spawn(async move {
+        let changed = collection_gate::changed(&state.data_root);
+        loop {
+            if collection_gate::is_shutting_down(&state.data_root) {
+                return;
+            }
+            if resume_paused_backfill_if_due(&state) {
+                tracing::info!("candle backfill: collectors resumed; continuing the paused backfill");
+            }
+            tokio::select! {
+                _ = changed.notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(PAUSED_BACKFILL_POLL_SECS)) => {}
+            }
+        }
+    });
+}
+
 /// Daily scheduler: each venue runs its own incremental update once a day at its own
 /// time (KRX 20:10 after its 16:00~20:00 애프터마켓, NXT after its ~20:00 애프터마켓
 /// close), so KRX and NXT bars are filled independently. Spawns one loop per venue in
 /// `CANDLE_UPDATE_VENUES`. Disabled when `CANDLE_UPDATE_ENABLED=false`.
 pub fn spawn_daily_updater(state: Arc<EngineState>) {
+    spawn_paused_backfill_resumer(state.clone());
     let enabled = std::env::var("CANDLE_UPDATE_ENABLED")
         .map(|v| {
             !matches!(
@@ -5816,10 +6087,26 @@ fn spawn_scheduled_update(
                     && progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(&venue))
                     && periods.iter().all(|period| progress.periods.contains(period))
             });
-        if finished {
-            mark_scheduled_done(&state.data_root, &venue, fire_date);
+        if let (true, Some(progress)) = (finished, result.as_ref()) {
+            mark_campaign_venues_done(&state.data_root, &venue, progress, fire_date);
         }
     })
+}
+
+/// BT #68: one finished campaign can cover several venues (same-day merge, or a
+/// resumed merged campaign requested for a subset). Every venue it covers has had
+/// its scheduled fire finished; marking only the requested one would let the other
+/// venue's poll start a second campaign that replaces the merged `_update.json`.
+fn mark_campaign_venues_done(
+    data_root: &str,
+    requested: &str,
+    progress: &UpdateProgress,
+    fire_date: NaiveDate,
+) {
+    mark_scheduled_done(data_root, requested, fire_date);
+    for venue in &progress.venues {
+        mark_scheduled_done(data_root, venue, fire_date);
+    }
 }
 
 #[cfg(test)]
@@ -5866,6 +6153,7 @@ mod update_checkpoint_tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
     mod genbusy;
+    mod bt68_throughput;
     mod cal0c_target;
     mod cal0h_periods;
     mod fire_loss;

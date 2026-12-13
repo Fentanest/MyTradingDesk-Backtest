@@ -211,3 +211,84 @@ def test_backtest_jobs_nginx_is_exact_and_read_only():
     assert "limit_except GET { deny all; }" in block
     assert "proxy_pass $up_api$request_uri;" in block
     assert nginx.index(route) < nginx.index("location /api/ { return 404; }")
+
+
+def _nginx_allows():
+    nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
+    end = nginx.index("location /api/ { return 404; }")
+    blocks = re.findall(r'location (=|~) ("[^"]+"|\S+) \{\n(.*?)\n        \}', nginx[:end], re.S)
+    rules = [(op, pat.strip('"'), body) for op, pat, body in blocks]
+
+    def allowed(path, method):
+        for op, pat, body in rules:
+            if not (path == pat if op == "=" else re.search(pat, path)):
+                continue
+            m = re.search(r"limit_except (\w+) \{ deny all; \}", body)
+            if m is None or m.group(1) == method:
+                return True
+        return False
+    return allowed
+
+
+def test_bt70_ingestion_nginx_allowlist_matches_exact_routes_and_methods():
+    allowed = _nginx_allows()
+    base = "/api/system/ops/candle-ingestion/markets"
+    gets = ["/api/candles/ingestion/timeframe-progress", f"{base}/kr/runs/status", f"{base}/us/runs/status"]
+    posts = [f"{base}/{m}/{a}" for m in ("kr", "us") for a in ("backfill/start", "update")] + [f"{base}/us/deepen"]
+    for p in gets:
+        assert allowed(p, "GET") and not allowed(p, "POST"), p
+    for p in posts:
+        assert allowed(p, "POST") and not allowed(p, "GET"), p
+    for p in (f"{base}/kr/deepen", f"{base}/jp/update", f"{base}/us/backfill/stop", f"{base}/jp/runs/status",
+              "/api/candles/ingestion/timeframe-progress/extra"):
+        assert not allowed(p, "GET") and not allowed(p, "POST"), p
+
+
+def test_bt70_every_frontend_api_path_and_gateway_screen_route_is_in_nginx_allowlist():
+    allowed = _nginx_allows()
+    methods = ("GET", "POST", "PUT", "DELETE")
+    # 동적 조각을 가진 호출은 실제로 만들 수 있는 값으로 펼친다.
+    expand = {
+        "/api/candles/ingestion/": ["requests", "coordinates"],
+        "/api/system/ops/provider-bad-rows/abc": ["approve", "revoke", "refetch"],  # ${action}
+        "/api/system/ops/candle-ingestion/markets/{m}/abc": ["backfill/start", "update"],  # ${path}
+    }
+    paths = set()
+    src = ROOT / "backtester/frontend/src"
+    for f in src.rglob("*.ts*"):
+        if ".test." in f.name or "generated" in f.parts:
+            continue
+        for m in re.finditer(r"[`\"'](/api/[^`\"']*)[`\"']", f.read_text()):
+            raw = m.group(1).split("?")[0]
+            raw = re.sub(r"\$\{market[^}]*\}", "{m}", raw)
+            raw = re.sub(r"\$\{[^}]*\}", "abc", raw)
+            raw = raw.split("${")[0]
+            if raw == "/api/system/ops/candle-ingestion":  # candle-reimport.ts root 상수, 조각은 아래 고정 목록으로 확인
+                continue
+            for tail in expand.get(raw, [""]):
+                raw_ = raw[:-3] if tail and raw.endswith("abc") else raw
+                for market in (("kr", "us") if "{m}" in raw else ("kr",)):
+                    paths.add((raw_ + tail).replace("{m}", market))
+    assert len(paths) >= 25, paths
+    for path in sorted(paths):
+        assert any(allowed(path, mt) for mt in methods), f"frontend path not allowed by nginx: {path}"
+    ops = "/api/system/ops/candle-ingestion"
+    for path in (f"{ops}/collectors/status", f"{ops}/reimport/abc", f"{ops}/period-reset/abc"):
+        assert allowed(path, "GET"), path
+    for path in (f"{ops}/collectors/drain", f"{ops}/reimport/inspect", f"{ops}/period-reset/apply"):
+        assert allowed(path, "POST"), path
+    assert "/api/candles/ingestion/timeframe-progress" in paths
+
+    # Go 에 등록된 화면용 BT 경로
+    go = source("api-gateway-go/handlers/candle_manual_ops.go")
+    routes = re.findall(r'g\.(Get|Post)\("(/candle-ingestion/[^"]+)"', go)
+    assert len(routes) == 4, routes
+    for verb, route in routes:
+        for market in ("kr", "us"):
+            if market != "us" and route.endswith("/deepen"):
+                continue
+            path = "/api/system/ops" + route.replace(":market", market)
+            assert allowed(path, verb.upper()), path
+    ing = source("api-gateway-go/handlers/candle_ingestion.go")
+    for name in re.search(r"range \[\]string\{([^}]*)\}", ing).group(1).replace('"', "").split(","):
+        assert allowed("/api/candles/ingestion/" + name.strip(), "GET"), name

@@ -345,6 +345,19 @@ impl fmt::Display for Condition {
 /// Resolve an Operand against a candle window. Returns the value series aligned
 /// to candles (NaN-padded at the front when the indicator can't be computed yet).
 pub fn resolve_series(op: &Operand, candles: &[Candle]) -> Vec<f64> {
+    resolve_series_with_context(op, candles, None)
+}
+
+/// [`resolve_series`] with the per-series market/timeframe context. Only an
+/// intraday context (`ctx.is_intraday`) changes `obv`, `*_divergence` and
+/// `higher_tf_*` to their finite reference-point definitions; `None` keeps the
+/// daily-and-above definition.
+pub fn resolve_series_with_context(
+    op: &Operand,
+    candles: &[Candle],
+    ctx: Option<&crate::indicator_context::IndicatorEvalContext>,
+) -> Vec<f64> {
+    let minute_from = ctx.filter(|c| c.is_intraday).map(|c| c.eval_from);
     match op {
         Operand::Number(n) => vec![*n; candles.len()],
         Operand::Var(name) => candles
@@ -454,7 +467,10 @@ pub fn resolve_series(op: &Operand, candles: &[Candle]) -> Vec<f64> {
                 "vortex_minus" => indicators::vortex(&high, &low, &close, p(0)).minus,
                 "pivot_high" => indicators::pivot(&high, p(0), p(1), true),
                 "pivot_low" => indicators::pivot(&low, p(0), p(1), false),
-                "obv" => indicators::obv(&close, &volume),
+                "obv" => match ctx.filter(|c| c.is_intraday) {
+                    Some(c) => indicators::obv_session(candles, c.market_tz),
+                    None => indicators::obv(&close, &volume),
+                },
                 "vwma" => indicators::vwma(&close, &volume, p(0)),
                 "eom" => indicators::eom(&high, &low, &volume, p(0), pf(1)),
                 "rvi" => indicators::rvi(&open, &high, &low, &close, p(0)),
@@ -496,42 +512,35 @@ pub fn resolve_series(op: &Operand, candles: &[Candle]) -> Vec<f64> {
                 }
                 "rsi_regime_bull" => indicators::rsi_regime_bull(&close, p(0), p(1).max(1), pf(2)),
                 "rsi_regime_bear" => indicators::rsi_regime_bear(&close, p(0), p(1).max(1), pf(2)),
-                "macd_divergence_bull" => indicators::macd_divergence_bull(
+                "macd_divergence_bull" | "macd_divergence_bear" => indicators::macd_divergence_with(
                     &close,
                     p(0),
                     p(1),
                     p(2),
                     p(3).max(1),
                     p(4).max(2),
+                    name.eq_ignore_ascii_case("macd_divergence_bull"),
+                    minute_from,
                 ),
-                "macd_divergence_bear" => indicators::macd_divergence_bear(
+                "rsi_divergence_bull" | "rsi_divergence_bear" => indicators::rsi_divergence_with(
                     &close,
                     p(0),
-                    p(1),
-                    p(2),
-                    p(3).max(1),
-                    p(4).max(2),
-                ),
-                "rsi_divergence_bull" => {
-                    indicators::rsi_divergence_bull(&close, p(0), p(1).max(1), p(2).max(2))
-                }
-                "rsi_divergence_bear" => {
-                    indicators::rsi_divergence_bear(&close, p(0), p(1).max(1), p(2).max(2))
-                }
-                "stochastic_divergence_bull" => indicators::stochastic_divergence_bull(
-                    candles,
-                    p(0),
                     p(1).max(1),
-                    p(2).max(1),
-                    p(3).max(2),
+                    p(2).max(2),
+                    name.eq_ignore_ascii_case("rsi_divergence_bull"),
+                    minute_from,
                 ),
-                "stochastic_divergence_bear" => indicators::stochastic_divergence_bear(
-                    candles,
-                    p(0),
-                    p(1).max(1),
-                    p(2).max(1),
-                    p(3).max(2),
-                ),
+                "stochastic_divergence_bull" | "stochastic_divergence_bear" => {
+                    indicators::stochastic_divergence_with(
+                        candles,
+                        p(0),
+                        p(1).max(1),
+                        p(2).max(1),
+                        p(3).max(2),
+                        name.eq_ignore_ascii_case("stochastic_divergence_bull"),
+                        minute_from,
+                    )
+                }
                 "adaptive_exit_trail_level" => indicators::adaptive_exit_trail_level(
                     candles,
                     p(0),
@@ -632,21 +641,18 @@ pub fn resolve_series(op: &Operand, candles: &[Candle]) -> Vec<f64> {
                     pf(9),
                     pf(10),
                 ),
-                "higher_tf_ema" => indicators::higher_tf_ema(candles, p(0).max(1), p(1)),
-                "higher_tf_rsi_regime_bull" => indicators::higher_tf_rsi_regime_bull(
-                    candles,
-                    p(0).max(1),
-                    p(1),
-                    p(2).max(1),
-                    pf(3),
-                ),
-                "higher_tf_rsi_regime_bear" => indicators::higher_tf_rsi_regime_bear(
-                    candles,
-                    p(0).max(1),
-                    p(1),
-                    p(2).max(1),
-                    pf(3),
-                ),
+                "higher_tf_ema" => indicators::higher_tf_ema_with(candles, p(0).max(1), p(1), ctx),
+                "higher_tf_rsi_regime_bull" | "higher_tf_rsi_regime_bear" => {
+                    indicators::higher_tf_rsi_regime_with(
+                        candles,
+                        p(0).max(1),
+                        p(1),
+                        p(2).max(1),
+                        pf(3),
+                        name.eq_ignore_ascii_case("higher_tf_rsi_regime_bull"),
+                        ctx,
+                    )
+                }
                 "stoch_k" => indicators::stoch(&high, &low, &close, p(0), p(1).max(3)).0,
                 "stoch_d" => indicators::stoch(&high, &low, &close, p(0), p(1).max(3)).1,
                 "highest" | "max" | "maximum" => indicators::rolling_high(&close, p(0)),

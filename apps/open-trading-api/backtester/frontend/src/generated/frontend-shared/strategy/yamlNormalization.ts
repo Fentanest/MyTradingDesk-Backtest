@@ -108,9 +108,85 @@ export function stateSemanticsError(strategy: unknown): string | null {
   return null;
 }
 
-/** 가져오기의 교차 검사 단계(구조 검사 뒤): RISK_FIELD_INVALID → STATE_SEMANTICS_UNRESOLVED. */
+/**
+ * contracts/strategy/defaults.json 의 별칭 표(WTS·BT 공유 정본)와 같은 값. 계약 시험이 파일과
+ * 100% 일치를 강제한다. 생략 허용 기본값은 STOP_LOSS_BASIS_DEFAULT 하나뿐이다.
+ */
+export const STOP_LOSS_BASIS_DEFAULT = "entry_pct";
+export const STOP_LOSS_BASIS_ALIASES: Record<string, string> = {
+  entry_pct: "entry_pct", equity_pct: "equity_pct", capital_pct: "equity_pct", account_pct: "equity_pct",
+};
+export const POSITION_SIZING_ALIASES: Record<string, string> = {
+  equity_pct: "equity_pct", capital_pct: "equity_pct", cash_pct: "cash_pct", available_cash_pct: "cash_pct",
+  fixed_cash: "fixed_cash", fixed_amount: "fixed_cash", fixed_qty: "fixed_qty", fixed_quantity: "fixed_qty",
+  risk_pct: "risk_pct",
+};
+const canonicalAlias = (table: Record<string, string>, raw: unknown): string | null => {
+  if (typeof raw !== "string") return null;
+  const key = raw.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : null;
+};
+export const canonicalSizingBasis = (raw: unknown) => canonicalAlias(POSITION_SIZING_ALIASES, raw);
+export const canonicalStopLossBasis = (raw: unknown) => canonicalAlias(STOP_LOSS_BASIS_ALIASES, raw);
+
+const positiveFinite = (v: unknown): boolean => finiteNumber(v) && v > 0;
+
+/** #130: position_sizing 은 생략·null 만 미지정. 존재하면 Rust 와 같은 규칙으로 거절한다. */
+export function positionSizingError(strategy: unknown): string | null {
+  const sizing = record(strategy) ? strategy.position_sizing : undefined;
+  if (sizing === undefined || sizing === null) return null;
+  if (!record(sizing)) return "EXECUTION_TYPE_MISMATCH: strategy.position_sizing: expected mapping";
+  const fail = (field: string) => `POSITION_SIZING_INVALID: strategy.position_sizing.${field}`;
+  const present = (v: unknown) => v !== undefined && v !== null;
+  const { fixed_cash: cash, basis, value } = sizing;
+  if (present(cash) && !positiveFinite(cash)) return fail("fixed_cash");
+  if (present(basis) && canonicalSizingBasis(basis) === null) return fail("basis");
+  if (present(value) && !positiveFinite(value)) return fail("value");
+  if (!present(basis) && (present(value) || !present(cash))) return fail("basis");
+  if (!present(value) && present(basis)) return fail("value");
+  return null;
+}
+
+/** #130: 존재하는 risk 블록은 enabled 필수, 켜졌으면 percent 필수, basis 는 별칭 표 안. */
+export function riskBlockRequiredError(risk: unknown): string | null {
+  const r = record(risk) ? risk : {};
+  for (const block of ["stop_loss", "take_profit", "trailing_stop", "break_even"]) {
+    const config = r[block];
+    if (config === undefined || config === null || !record(config)) continue;
+    const fail = (field: string) => `RISK_FIELD_INVALID: risk.${block}.${field}`;
+    if (typeof config.enabled !== "boolean") return fail("enabled");
+    if (config.enabled && (config.percent === undefined || config.percent === null)) return fail("percent");
+    if (config.basis !== undefined && config.basis !== null && canonicalStopLossBasis(config.basis) === null) return fail("basis");
+  }
+  return null;
+}
+
+/** #130: 그래프 risk 노드는 짝이 되는 설정이 있어야 한다. */
+export function graphRiskNodeError(doc: KisStrategyFile): string | null {
+  const nodes: unknown[] = Array.isArray(doc.strategy?.graph?.nodes) ? doc.strategy.graph.nodes : [];
+  const r: ObjectValue = record(doc.risk) ? doc.risk : {};
+  const enabled = (b: unknown) => record(b) && b.enabled === true && b.percent !== undefined && b.percent !== null;
+  const nonEmpty = (v: unknown) => typeof v === "string" && v.trim() !== "";
+  const edges: unknown[] = Array.isArray(doc.strategy?.graph?.edges) ? doc.strategy.graph.edges : [];
+  const sources = new Set(edges.map((e) => (record(e) ? e.source : undefined)));
+  for (const node of nodes) {
+    // 나가는 간선이 없는 risk 노드(빌더의 표시용 risk_rules)는 주문을 일으키거나 막지 못한다.
+    if (!record(node) || node.kind !== "risk" || !sources.has(node.id)) continue;
+    const data: ObjectValue = record(node.data) ? node.data : {};
+    const rule = nonEmpty(data.rule) ? (data.rule as string).trim() : null;
+    let paired = false;
+    if (rule === "stop_loss" || rule === "take_profit" || rule === "trailing_stop" || rule === "break_even") paired = enabled(r[rule]);
+    else if (rule === "time_stop") paired = finiteNumber(data.max_bars) && data.max_bars >= 1;
+    else if (rule === "time_window_guard") paired = nonEmpty(data.after) || nonEmpty(data.before);
+    if (!paired) return `RISK_NODE_CONFIG_MISSING: strategy.graph.nodes.${String(node.id)}: rule=${rule ?? "<missing>"}`;
+  }
+  return null;
+}
+
+/** 가져오기의 교차 검사 단계(구조 검사 뒤): RISK_FIELD_INVALID → STATE_SEMANTICS_UNRESOLVED → sizing·risk 필수·그래프 짝. */
 export function validateDocumentSemantics(doc: KisStrategyFile): void {
-  const error = riskFieldError(doc.risk) ?? stateSemanticsError(doc.strategy);
+  const error = riskFieldError(doc.risk) ?? stateSemanticsError(doc.strategy)
+    ?? positionSizingError(doc.strategy) ?? riskBlockRequiredError(doc.risk) ?? graphRiskNodeError(doc);
   if (error) throw new Error(error);
 }
 

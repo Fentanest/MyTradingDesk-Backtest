@@ -28,7 +28,7 @@ const STOP_LOSS_BASIS_OPTIONS: {
 }[] = [
   {
     value: "entry_pct",
-    label: "진입가 대비",
+    label: "진입가 대비 (기본값)",
     hint: "산 가격보다 설정한 %만큼 떨어지면 청산합니다.",
   },
   {
@@ -283,7 +283,7 @@ export function RiskManager({
         id="position-sizing"
         icon={<Wallet className="h-4 w-4" />}
         title="진입 크기"
-        description="한 번 진입할 때 매수할 금액이나 수량을 정합니다. 끄면 워치봇 실행 수량 설정을 따릅니다."
+        description="한 번 진입할 때 매수할 금액이나 수량을 정합니다. 끄면 미지정 상태가 되어 워치봇 실행 수량 설정(백테스트는 주문 가능 전액)을 따릅니다."
         enabled={sizing.enabled}
         onToggle={() => handleSizingChange({ enabled: !sizing.enabled })}
         color="sky"

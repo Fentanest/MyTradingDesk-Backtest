@@ -142,7 +142,7 @@ def test_risk_pct_uses_the_stop_distance() -> None:
 
 def test_unknown_basis_is_rejected_not_ignored() -> None:
     """조용히 무시하면 '30%만 넣겠다'고 적어놓고 전액이 들어간다."""
-    with pytest.raises(ValueError, match="알 수 없는 진입 크기 기준"):
+    with pytest.raises(ValueError, match="POSITION_SIZING_INVALID: strategy.position_sizing.basis"):
         StrategyFileLoader.load_schema_with_params(_yaml("moon_phase"), {})
 
 

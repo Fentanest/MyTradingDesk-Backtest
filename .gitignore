@@ -94,6 +94,7 @@ tests/e2e/*-debug.png
 docs/refactoring-plan-*.md
 docs/jobs/todo/**
 docs/jobs/done/**
+docs/jobs/archive/**
 docs/archive/jobs-archive-*.tar.gz
 docs/archive/jobs-archive-*.tar.gz.sha256
 

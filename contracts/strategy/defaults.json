@@ -1,0 +1,75 @@
+{
+ "_comment": "WTS·BT 공유 단일 정의. Rust·TS 운영 코드는 같은 값을 상수로 두고 계약 시험이 이 파일과 100% 일치를 강제한다. 생략 허용 기본값은 stop_loss_basis_default 하나뿐이다.",
+ "stop_loss_basis_default": "entry_pct",
+ "stop_loss_basis_aliases": {
+  "entry_pct": "entry_pct",
+  "equity_pct": "equity_pct",
+  "capital_pct": "equity_pct",
+  "account_pct": "equity_pct"
+ },
+ "position_sizing_aliases": {
+  "equity_pct": "equity_pct",
+  "capital_pct": "equity_pct",
+  "cash_pct": "cash_pct",
+  "available_cash_pct": "cash_pct",
+  "fixed_cash": "fixed_cash",
+  "fixed_amount": "fixed_cash",
+  "fixed_qty": "fixed_qty",
+  "fixed_quantity": "fixed_qty",
+  "risk_pct": "risk_pct"
+ },
+ "builder_ui_defaults": {
+  "_comment": "편집기 토글 시작값이다. YAML 읽기·검증의 무음 폴백이 아니다. builder-types.ts 의 DEFAULT_POSITION_SIZING·DEFAULT_RISK_MANAGEMENT 와 계약 시험으로 일치를 강제한다.",
+  "position_sizing": {
+   "enabled": false,
+   "basis": "equity_pct",
+   "value": 10,
+   "fixedCash": null
+  },
+  "risk_management": {
+   "stopLoss": {
+    "enabled": false,
+    "percent": 5,
+    "basis": "entry_pct"
+   },
+   "takeProfit": {
+    "enabled": false,
+    "percent": 10
+   },
+   "trailingStop": {
+    "enabled": false,
+    "percent": 3,
+    "bullPercent": null,
+    "activationProfitPct": null
+   },
+   "breakEven": {
+    "enabled": false,
+    "percent": 1.5
+   },
+   "timeStop": {
+    "enabled": false,
+    "forceExitAtHhmm": "15:10"
+   },
+   "entryWindow": {
+    "enabled": false,
+    "allowEntryAfterHhmm": "09:00",
+    "allowEntryBeforeHhmm": "15:00",
+    "allowOvernight": true
+   },
+   "profitProtect": {
+    "enabled": false,
+    "activationProfitPct": 5,
+    "protectProfitPct": 1
+   },
+   "regimeGuard": {
+    "enabled": false,
+    "bullFloor": 42,
+    "regimeLookback": 10,
+    "rsiPeriod": 14,
+    "trendPeriod": 20,
+    "bullSellFraction": null
+   },
+   "maxDailyBuysPerSymbol": null
+  }
+ }
+}

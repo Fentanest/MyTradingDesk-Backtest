@@ -424,6 +424,13 @@ impl LsAuth {
             .await
     }
 
+    /// Ends coordinator transport retries once `root`'s shutdown gate closes.
+    pub(crate) fn with_shutdown_root(mut self, root: String) -> Self {
+        self.coordinator = self.coordinator.with_shutdown_root(root.clone());
+        self.ingestion = self.ingestion.map(|c| c.with_shutdown_root(root));
+        self
+    }
+
     pub(crate) async fn healthy_collection_keys(&self, tr: &str) -> usize {
         self.coordinator.healthy_collection_keys(tr).await
     }

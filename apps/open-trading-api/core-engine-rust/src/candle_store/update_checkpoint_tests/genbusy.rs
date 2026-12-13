@@ -263,3 +263,155 @@ async fn generation_busy_pending_exhausts_without_cursor_or_budget_change_and_ot
     assert_eq!(gateway.calls.load(Ordering::SeqCst), 2);
     gateway.server.abort();
 }
+
+#[tokio::test]
+async fn kis_pages_daily_stops_before_next_page_on_shutdown() {
+    let (_data, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    write_master(&root, &["005930"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (observed, gate_root) = (calls.clone(), root.clone());
+    // A full 100-row daily page that leaves the range unfinished; SIGTERM lands
+    // while it is in flight.
+    let app = axum::Router::new().route(
+        "/internal/candle-ingestion/domestic-equity/:code",
+        axum::routing::get(move || {
+            let (observed, gate_root) = (observed.clone(), gate_root.clone());
+            async move {
+                observed.fetch_add(1, Ordering::SeqCst);
+                crate::candle_store::collection_gate::begin_shutdown(&gate_root);
+                let mut day = chrono::NaiveDate::from_ymd_opt(2026, 9, 4).unwrap();
+                let mut rows = Vec::new();
+                while rows.len() < 100 {
+                    if chrono::Datelike::weekday(&day).num_days_from_monday() < 5 {
+                        rows.push(serde_json::json!({
+                            "stck_bsop_date": day.format("%Y%m%d").to_string(),
+                            "stck_oprc":"100","stck_hgpr":"101","stck_lwpr":"99",
+                            "stck_clpr":"100","acml_vol":"2"
+                        }));
+                    }
+                    day = day.pred_opt().unwrap();
+                }
+                let raw = serde_json::json!({"rt_cd":"0","output2":rows}).to_string();
+                axum::Json(serde_json::json!({"request":{},
+                    "response_sha256":crate::candle_csv::sha(raw.as_bytes()),"raw_response":raw}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = fixture_engine_with_gateway(&root, None, &url);
+    let task = task("krx:005930:D");
+    let mut progress = pending_progress(&[task.clone()]);
+    let id = coordinate_id(&progress, &task);
+    progress.coordinates.get_mut(&id).unwrap().kis_pages =
+        Some(kis_pages::Journal::new("D", "20250101", "20260904").unwrap());
+    let error = kis_pages::collect(&state, &task, "2026-09-04", fixture_now(), &mut progress, true)
+        .await
+        .err()
+        .expect("shutdown must stop the multi-page range");
+    server.abort();
+    assert!(error.is::<crate::candle_store::collection_gate::ShuttingDown>(), "{error:#}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "page 2 must not be requested");
+    let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
+    assert!(!journal.cursor.finished());
+    // Page 2's durable call reservation is returned, not burned on a send that
+    // shutdown forbids.
+    assert_eq!(journal.calls, 1);
+    assert_eq!(progress.coordinates[&id].kis_physical_calls, 1);
+    // The shutdown error classifies as a deferral, never a provider failure.
+    let class = classify_attempt_error(UpdateProvider::Kis, error);
+    assert_eq!(class.error_class, "core_engine_shutting_down");
+}
+
+#[tokio::test]
+async fn kis_pages_empty_first_page_then_shutdown_sends_no_second_page() {
+    let (_data, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    write_master(&root, &["005930"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (observed, gate_root) = (calls.clone(), root.clone());
+    // An empty first page stores nothing (no writer admission), so only the page
+    // loop's own shutdown checks can stop page 2. SIGTERM lands during page 1.
+    let app = axum::Router::new().route(
+        "/internal/candle-ingestion/domestic-equity/:code",
+        axum::routing::get(move || {
+            let (observed, gate_root) = (observed.clone(), gate_root.clone());
+            async move {
+                observed.fetch_add(1, Ordering::SeqCst);
+                crate::candle_store::collection_gate::begin_shutdown(&gate_root);
+                let rows: Vec<serde_json::Value> = Vec::new();
+                let raw = serde_json::json!({"rt_cd":"0","output2":rows}).to_string();
+                axum::Json(serde_json::json!({"request":{},
+                    "response_sha256":crate::candle_csv::sha(raw.as_bytes()),"raw_response":raw}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = fixture_engine_with_gateway(&root, None, &url);
+    let task = task("krx:005930:D");
+    let mut progress = pending_progress(&[task.clone()]);
+    let id = coordinate_id(&progress, &task);
+    progress.coordinates.get_mut(&id).unwrap().kis_pages =
+        Some(kis_pages::Journal::new("D", "20250101", "20260904").unwrap());
+    let error = kis_pages::collect(&state, &task, "2026-09-04", fixture_now(), &mut progress, true)
+        .await
+        .err()
+        .expect("shutdown must stop before page 2");
+    server.abort();
+    assert!(error.is::<crate::candle_store::collection_gate::ShuttingDown>(), "{error:#}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "page 2 must not be requested");
+    let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
+    assert!(!journal.cursor.finished());
+    // Page 2's durable call reservation is returned, not burned on a send that
+    // shutdown forbids.
+    assert_eq!(journal.calls, 1);
+    assert_eq!(progress.coordinates[&id].kis_physical_calls, 1);
+    // The shutdown error classifies as a deferral, never a provider failure.
+    let class = classify_attempt_error(UpdateProvider::Kis, error);
+    assert_eq!(class.error_class, "core_engine_shutting_down");
+}
+
+#[tokio::test]
+async fn shutdown_error_defers_task_without_failure_or_attempt() {
+    let owned_dir = temp_data_root("shutdown-defer");
+    let root = owned_dir.as_str();
+    let _owner = crate::series_ledger_store::test_owner(root);
+    let task = UpdateTask {
+        key: "krx:006380:D".into(), venue: "krx".into(), code: "006380".into(),
+        period: "D".into(), catch_up: None,
+    };
+    let mut p: UpdateProgress = serde_json::from_value(serde_json::json!({
+        "campaign_id":"shutdown-defer", "target_date":"2026-09-04",
+        "halt": {"source":"kis", "date":"2026-09-04", "complete":true}
+    })).unwrap();
+    p.frozen_work_ref = crate::candle_due::freeze_work(root, &[task.clone()]).unwrap();
+    parallel_update::migrate(&mut p, &[task.clone()], 0);
+    let mut e = FixtureExecutor::default();
+    e.push(
+        &task.key,
+        UpdateProvider::Kis,
+        Err(fixture_error(
+            UpdateErrorKind::Transient,
+            "core_engine_shutting_down",
+            "core_engine_shutting_down",
+        )),
+    );
+    // Shutdown begins after the task was admitted, so the entry guard is not hit.
+    let disposition = run_one_update_task(
+        root, &mut p, &task, &mut e, &fixture_timing(), std::time::Instant::now(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(disposition, TaskDisposition::WindowDeferred));
+    assert_eq!(e.calls, ["krx:006380:D:kis"]);
+    let state = &p.coordinates[&coordinate_id(&p, &task)];
+    assert_eq!(state.kis_attempts, 0, "reserved attempt must be returned");
+    assert!(matches!(state.execution_state, UpdateExecutionState::KisQueued));
+    assert!(p.failures.is_empty());
+}

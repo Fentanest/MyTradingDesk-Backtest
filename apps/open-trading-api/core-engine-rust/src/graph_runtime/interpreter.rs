@@ -31,6 +31,7 @@ use super::{
 };
 
 mod c1_observation;
+mod tail_offsets;
 
 /// Maximum number of `set_state` convergence passes the interpreter runs within a
 /// single `bar_close` cycle before evaluating order actions.
@@ -296,7 +297,7 @@ fn indicator_node_series_until(
     series_context: Option<&RuntimeSeriesContext>,
     through: Option<i64>,
 ) -> Option<(String, Vec<f64>)> {
-    indicator_node_series_with_state(node, plan_params, candles, series_context, through, None)
+    indicator_node_series_with_state(node, plan_params, candles, series_context, through, None, 0)
 }
 
 /// `opening_range_*` is the one indicator whose value depends on the selected
@@ -328,6 +329,24 @@ fn opening_range_session_series(
     }
 }
 
+/// Per-series context: the market comes from the run (`__n2_*` evaluation state
+/// first, else `RuntimeSeriesContext::market`); `is_intraday` comes from the
+/// evaluated series' own timeframe, so a daily `obv@1d` inside a minute strategy
+/// keeps the daily definition. `None` (market unknown) keeps the daily definition.
+fn indicator_eval_context(
+    series_context: Option<&RuntimeSeriesContext>,
+    state: Option<&BTreeMap<String, Value>>,
+    series_timeframe: &str,
+) -> Option<crate::indicator_context::IndicatorEvalContext> {
+    use crate::indicator_context::{IndicatorEvalContext, MarketTimezone};
+    let tz = state
+        .and_then(|s| s.get("__n2_session_timezone"))
+        .and_then(Value::as_str)
+        .and_then(MarketTimezone::from_zone_name)
+        .or_else(|| series_context.and_then(|c| c.market.as_ref()).map(|m| m.tz))?;
+    Some(IndicatorEvalContext::new(tz, series_timeframe))
+}
+
 fn indicator_node_series_with_state(
     node: &RuntimeGraphNode,
     plan_params: &BTreeMap<String, Value>,
@@ -335,6 +354,7 @@ fn indicator_node_series_with_state(
     series_context: Option<&RuntimeSeriesContext>,
     through: Option<i64>,
     state: Option<&BTreeMap<String, Value>>,
+    tail_from: usize,
 ) -> Option<(String, Vec<f64>)> {
     let base_timeframe = series_context
         .map(|context| context.base_timeframe.as_str())
@@ -343,9 +363,17 @@ fn indicator_node_series_with_state(
     let indicator_id = read_string(&node.data, "indicator_id")?;
     let output = read_string(&node.data, "output").unwrap_or_else(|| "value".to_string());
     let series_ref = node_series_ref(node, base_timeframe);
+    let mut eval_ctx = indicator_eval_context(series_context, state, &series_ref.timeframe);
     let Some(source_candles) = requested_source_candles(candles, series_context, &series_ref, base_timeframe) else {
         return Some((alias, vec![f64::NAN; candles.len()]));
     };
+    // The tail start indexes the evaluated base candles; any other source or a
+    // bounded `through` keeps the full range.
+    if let Some(ctx) = eval_ctx.as_mut() {
+        if through.is_none() && std::ptr::eq(source_candles, candles) {
+            ctx.eval_from = tail_from;
+        }
+    }
     let source_candles = match through {
         Some(end) => &source_candles[..source_candles.partition_point(|c| c.ts <= end)],
         None => source_candles,
@@ -392,21 +420,23 @@ fn indicator_node_series_with_state(
         {
             series
         } else {
-            dsl::resolve_series(
+            dsl::resolve_series_with_context(
                 &Operand::Indicator {
                     name: mapped.name,
                     params: mapped.params,
                 },
                 source_candles,
+                eval_ctx.as_ref(),
             )
         }
     } else {
-        dsl::resolve_series(
+        dsl::resolve_series_with_context(
             &Operand::Indicator {
                 name: indicator_id,
                 params: Vec::new(),
             },
             source_candles,
+            eval_ctx.as_ref(),
         )
     };
     let series = if std::ptr::eq(source_candles, candles) {
@@ -444,11 +474,37 @@ fn build_indicator_cache(
     candles: &[Candle],
     series_context: Option<&RuntimeSeriesContext>,
 ) -> HashMap<String, Vec<f64>> {
+    build_indicator_cache_with_state(plan, candles, series_context, None)
+}
+
+/// `state` only carries the `__n2_*` market keys that pick the minute indicator
+/// definitions (the evaluation's own state is not built yet at cache time).
+fn build_indicator_cache_with_state(
+    plan: &RuntimeGraphPlan,
+    candles: &[Candle],
+    series_context: Option<&RuntimeSeriesContext>,
+    state: Option<&BTreeMap<String, Value>>,
+) -> HashMap<String, Vec<f64>> {
+    build_indicator_cache_tail(plan, candles, series_context, state, true)
+}
+
+/// The cache is read at the last candle (the evaluation cursor) and at the look-back
+/// offsets the plan's conditions use, so a minute divergence only needs those bars
+/// (`use_tail`); `false` computes every bar (equivalence checks).
+fn build_indicator_cache_tail(
+    plan: &RuntimeGraphPlan,
+    candles: &[Candle],
+    series_context: Option<&RuntimeSeriesContext>,
+    state: Option<&BTreeMap<String, Value>>,
+    use_tail: bool,
+) -> HashMap<String, Vec<f64>> {
+    let tails = if use_tail { tail_offsets::tail_read_offsets(plan) } else { HashMap::new() };
     let mut cache = HashMap::new();
     for node in plan.nodes.values().filter(|node| node.kind == "indicator") {
-        if let Some((alias, series)) =
-            indicator_node_series(node, &plan.params, candles, series_context)
-        {
+        let tail_from = tails.get(&node.id).map_or(0, |offset| tail_offsets::tail_start(candles.len(), *offset));
+        if let Some((alias, series)) = indicator_node_series_with_state(
+            node, &plan.params, candles, series_context, None, state, tail_from,
+        ) {
             cache.insert(alias, series);
         }
     }
@@ -615,6 +671,8 @@ pub(crate) struct ReplayIndicatorCache {
     cache: HashMap<String, Vec<f64>>,
     /// Node ids of indicator nodes whose alias must be recomputed per prefix.
     prefix_dependent: Vec<String>,
+    /// Look-back offsets of minute divergence nodes (see `tail_offsets`).
+    tails: HashMap<String, usize>,
 }
 
 pub(crate) fn build_replay_indicator_cache(
@@ -683,6 +741,7 @@ pub(crate) fn build_replay_indicator_cache(
     ReplayIndicatorCache {
         cache,
         prefix_dependent,
+        tails: tail_offsets::tail_read_offsets(plan),
     }
 }
 
@@ -701,9 +760,13 @@ impl ReplayIndicatorCache {
             let Some(node) = plan.nodes.get(node_id) else {
                 continue;
             };
-            if let Some((alias, series)) =
-                indicator_node_series(node, &plan.params, prefix, series_context)
-            {
+            let tail_from = self
+                .tails
+                .get(node_id)
+                .map_or(0, |offset| tail_offsets::tail_start(prefix.len(), *offset));
+            if let Some((alias, series)) = indicator_node_series_with_state(
+                node, &plan.params, prefix, series_context, None, None, tail_from,
+            ) {
                 self.cache.insert(alias, series);
             }
         }
@@ -1130,6 +1193,7 @@ fn evaluate_scoped_condition_node(
                             benchmarks: context.benchmarks.clone(),
                             benchmark_errors: context.benchmark_errors.clone(),
                             forming_missing: context.forming_missing.clone(),
+                            market: context.market.clone(),
                             ..Default::default()
                         };
                         let base_ref = RuntimeSeriesRef::new("self", &context.base_timeframe);
@@ -1163,7 +1227,7 @@ fn evaluate_scoped_condition_node(
     let scoped_cache: HashMap<String, Vec<f64>> = plan.nodes.values()
         .filter(|n| n.kind == "indicator")
         .filter(|n| expression || read_string(&n.data, "alias").is_some_and(|a| aliases.contains(&a)))
-        .filter_map(|n| indicator_node_series_with_state(n, params, candles, series_context, Some(end), Some(state)))
+        .filter_map(|n| indicator_node_series_with_state(n, params, candles, series_context, Some(end), Some(state), 0))
         .collect();
     evaluate_condition_node(node, candles, &scoped_cache, state, params, series_context, fundamentals)
 }
@@ -1730,46 +1794,50 @@ impl<'a> EvalSession<'a> {
         }
     }
 
-    fn input_reached(&mut self, node_id: &str) -> bool {
+    fn input_reached(&mut self, node_id: &str) -> Result<bool, String> {
         let Some(edges) = self.plan.incoming.get(node_id).cloned() else {
-            return true;
+            return Ok(true);
         };
-        edges.into_iter().any(|edge| {
-            let source = self.evaluate_node(&edge.source);
-            self.edge_reaches_target(&source, edge.branch.as_deref())
-        })
+        // Evaluate every source (no short-circuit) so an evaluation error on any
+        // incoming edge is surfaced instead of depending on edge order.
+        let mut reached = false;
+        for edge in edges {
+            let source = self.evaluate_node(&edge.source)?;
+            reached |= self.edge_reaches_target(&source, edge.branch.as_deref());
+        }
+        Ok(reached)
     }
 
-    fn predicate_inputs(&mut self, node_id: &str) -> Vec<bool> {
+    fn predicate_inputs(&mut self, node_id: &str) -> Result<Vec<bool>, String> {
         let Some(edges) = self.plan.incoming.get(node_id).cloned() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut results = Vec::new();
         for edge in edges {
             if edge.branch.as_deref() == Some("loop") {
                 continue;
             }
-            let source = self.evaluate_node(&edge.source);
+            let source = self.evaluate_node(&edge.source)?;
             if source.reached {
                 if let Some(value) = source.predicate {
                     results.push(value);
                 }
             }
         }
-        results
+        Ok(results)
     }
 
-    fn evaluate_node(&mut self, node_id: &str) -> NodeEvaluation {
+    fn evaluate_node(&mut self, node_id: &str) -> Result<NodeEvaluation, String> {
         if let Some(cached) = self.memo.get(node_id) {
-            return cached.clone();
+            return Ok(cached.clone());
         }
         let Some(node) = self.plan.nodes.get(node_id) else {
-            return NodeEvaluation::default();
+            return Ok(NodeEvaluation::default());
         };
         let reached = if node.kind == "trigger" {
             self.active_entrypoints.contains(node_id)
         } else {
-            self.input_reached(node_id)
+            self.input_reached(node_id)?
         };
 
         let evaluation = match node.kind.as_str() {
@@ -1781,7 +1849,7 @@ impl<'a> EvalSession<'a> {
                 let mode =
                     read_string(&node.data, "mode").unwrap_or_else(|| "condition".to_string());
                 if mode == "logic_group" {
-                    let inputs = self.predicate_inputs(node_id);
+                    let inputs = self.predicate_inputs(node_id)?;
                     let logic =
                         read_string(&node.data, "logic").unwrap_or_else(|| "AND".to_string());
                     let predicate = if inputs.is_empty() {
@@ -1806,7 +1874,9 @@ impl<'a> EvalSession<'a> {
                             self.series_context,
                             self.fundamentals,
                         )
-                        .unwrap_or(false)
+                        .map_err(|error| {
+                            format!("condition node `{}` evaluation failed: {error}", node.id)
+                        })?
                     } else {
                         false
                     };
@@ -1821,19 +1891,19 @@ impl<'a> EvalSession<'a> {
                 let predicate = match flow.as_str() {
                     "if" => {
                         // OR of incoming predicates (any branch true).
-                        let inputs = self.predicate_inputs(node_id);
+                        let inputs = self.predicate_inputs(node_id)?;
                         Some(inputs.into_iter().any(|value| value))
                     }
                     "gate" => {
                         // AND gate: pass only when every incoming predicate is true.
-                        let inputs = self.predicate_inputs(node_id);
+                        let inputs = self.predicate_inputs(node_id)?;
                         Some(inputs.iter().all(|value| *value))
                     }
                     "parallel" => Some(true), // fan-out: pass through to every branch
                     "merge" => {
                         // Join: pass when any incoming branch is true, or when it is a
                         // purely structural merge with no predicate inputs.
-                        let inputs = self.predicate_inputs(node_id);
+                        let inputs = self.predicate_inputs(node_id)?;
                         Some(inputs.is_empty() || inputs.into_iter().any(|value| value))
                     }
                     "trading_window" => Some(evaluate_trading_window_flow(node, self.state)),
@@ -1861,7 +1931,7 @@ impl<'a> EvalSession<'a> {
             },
         };
         self.memo.insert(node_id.to_string(), evaluation.clone());
-        evaluation
+        Ok(evaluation)
     }
 }
 
@@ -2029,7 +2099,10 @@ pub fn evaluate_graph_plan_with_session_context(
     fundamentals: &BTreeMap<String, f64>,
     session_context: &crate::session_evaluation::SessionEvaluationContext,
 ) -> Result<RuntimeGraphSignal, String> {
-    let indicator_cache = build_indicator_cache(plan, candles, series_context);
+    let mut market_state = BTreeMap::new();
+    session_context.apply_expression_state(&mut market_state);
+    let indicator_cache =
+        build_indicator_cache_with_state(plan, candles, series_context, Some(&market_state));
     let active_entrypoints = legacy_bar_cycle_entrypoints(plan);
     evaluate_graph_plan_with_prepared_cache_internal(
         plan,
@@ -2099,7 +2172,7 @@ fn session_opening_range_cache(
             continue;
         }
         if let Some((alias, series)) =
-            indicator_node_series_with_state(node, &plan.params, candles, series_context, end, Some(state))
+            indicator_node_series_with_state(node, &plan.params, candles, series_context, end, Some(state), 0)
         {
             replaced.get_or_insert_with(|| base.clone()).insert(alias, series);
         }
@@ -2174,7 +2247,7 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
             .filter(|node| node.kind == "indicator")
             .filter_map(|node| {
                 indicator_node_series_with_state(
-                    node, &plan.params, candles, series_context, Some(end), Some(&effective_state),
+                    node, &plan.params, candles, series_context, Some(end), Some(&effective_state), 0,
                 )
             })
             .collect::<HashMap<String, Vec<f64>>>()
@@ -2220,7 +2293,7 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
 
         for action in &actions {
             let kind = read_string(&action.data, "action").unwrap_or_default();
-            if kind != "set_state" || !state_session.evaluate_node(&action.id).reached {
+            if kind != "set_state" || !state_session.evaluate_node(&action.id)?.reached {
                 continue;
             }
             let mut overlay = effective_state.clone();
@@ -2255,7 +2328,7 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
 
     for action in &actions {
         let kind = read_string(&action.data, "action").unwrap_or_default();
-        if kind == "set_state" || !session.evaluate_node(&action.id).reached {
+        if kind == "set_state" || !session.evaluate_node(&action.id)?.reached {
             continue;
         }
         match kind.as_str() {
@@ -2292,7 +2365,7 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
         for edge in plan.incoming.get(&action.id).into_iter().flatten() {
             let Some(node) = plan.nodes.get(&edge.source).filter(|n| n.kind == "risk") else { continue; };
             if edge.branch.as_deref() != Some("true")
-                || session.evaluate_node(&node.id).predicate != Some(true) { continue; }
+                || session.evaluate_node(&node.id)?.predicate != Some(true) { continue; }
             let reason = match read_string(&node.data, "rule").as_deref().unwrap_or("stop_loss") {
                 "stop_loss" => "STOP_LOSS",
                 "break_even" => "BREAK_EVEN",
@@ -2308,19 +2381,19 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
         effective_state.extend(immediate_state_updates.clone());
     }
 
-    if !triggered_buys.is_empty() && !triggered_sells.is_empty() {
+    let full_risk_sells = triggered_sells.iter()
+        .filter(|action| risk_reasons.contains_key(&action.id)).cloned().collect::<Vec<_>>();
+    if !triggered_buys.is_empty() && !triggered_sells.is_empty() && full_risk_sells.is_empty() {
         return Ok(RuntimeGraphSignal {
             action: Action::Hold,
             size: GraphOrderSize::Full,
             position_adjustment: false,
-            reason: "graph runtime conflict: buy and sell matched on the same bar".to_string(),
+            reason: "매수·매도 조건 동시 충족 — 주문 안 함".to_string(),
             immediate_state_updates,
             post_fill_state_updates: BTreeMap::new(),
         });
     }
 
-    let full_risk_sells = triggered_sells.iter()
-        .filter(|action| risk_reasons.contains_key(&action.id)).cloned().collect::<Vec<_>>();
     if let Some(action) = pick_preferred_action(&full_risk_sells, &plan.params)
         .or_else(|| pick_preferred_action(&triggered_sells, &plan.params)) {
         let size = read_order_size(&action.data, &plan.params);

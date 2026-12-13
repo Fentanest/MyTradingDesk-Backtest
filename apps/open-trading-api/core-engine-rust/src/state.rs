@@ -50,20 +50,22 @@ impl EngineState {
         // Bind the existing configured/fallback folder to this startup cwd.
         // absolute preserves parent components; the owner opens each through
         // dirfds without following symlinks rather than canonicalizing them.
-        let configured_root = default_data_root();
-        let data_root = std::path::absolute(&configured_root)
-            .ok()
-            .and_then(|p| p.to_str().map(str::to_owned))
-            .unwrap_or(configured_root);
+        let data_root = resolve_data_root();
         let _capture = crate::boot_recovery_metrics::Capture::start(true);
         let admission = crate::boot_recovery_metrics::Phase::start("owner_admission");
         let mut ledger = crate::series_ledger_store::Startup::acquire(&data_root);
         admission.finish(ledger.owner.is_some());
         if let Some(owner) = &ledger.owner {
             if let Err(error) = crate::candle_wal::recover_startup(&data_root) {
-                tracing::error!("candle WAL startup recovery failed: {error:#}");
-                ledger.error = Some(format!("candle WAL startup recovery failed: {error:#}"));
-                owner.block_startup_writes(ledger.error.clone().unwrap());
+                if error.is::<crate::candle_store::collection_gate::ShuttingDown>() {
+                    // SIGTERM arrived mid-recovery: main exits right after startup
+                    // returns. Not a recovery failure, so writes are not latched.
+                    tracing::info!("candle WAL startup recovery interrupted by shutdown signal");
+                } else {
+                    tracing::error!("candle WAL startup recovery failed: {error:#}");
+                    ledger.error = Some(format!("candle WAL startup recovery failed: {error:#}"));
+                    owner.block_startup_writes(ledger.error.clone().unwrap());
+                }
             }
         }
         crate::boot_recovery_metrics::progress(true, if ledger.error.is_some() { "failed" } else { "complete" });
@@ -75,7 +77,8 @@ impl EngineState {
 
         // Candle collection uses gateway KIS credentials; core has no order key.
 
-        let ls_auth = crate::ls_rest::LsAuth::from_env(http.clone());
+        let ls_auth = crate::ls_rest::LsAuth::from_env(http.clone())
+            .map(|auth| auth.with_shutdown_root(data_root.clone()));
         if ls_auth.is_some() {
             tracing::info!("LS OpenAPI candle source enabled (t8410, adjusted)");
         }
@@ -111,6 +114,17 @@ impl Default for EngineState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Startup root with the same absolutization `new_with_ledger_owner` applies.
+/// `main` resolves it before the engine is built so SIGTERM can be registered
+/// against the root the recovery gate checks.
+pub(crate) fn resolve_data_root() -> String {
+    let configured_root = default_data_root();
+    std::path::absolute(&configured_root)
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .unwrap_or(configured_root)
 }
 
 pub(crate) fn default_data_root() -> String {

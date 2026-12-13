@@ -117,6 +117,7 @@ pub fn run_with_series(
     let mut missing_book_signals: BTreeMap<String, usize> = BTreeMap::new();
     let base_context = RuntimeSeriesContext {
         base_timeframe: crate::graph_runtime::model::normalize_series_timeframe(&req.interval, "1d"),
+        market: Some(crate::indicator_context::EvalMarket::new(req.is_us())),
         ..Default::default()
     };
     let context_for = |symbol: &String| {

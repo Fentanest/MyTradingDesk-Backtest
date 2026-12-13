@@ -7,7 +7,7 @@ import { operandForDisplay, resolveParamRef } from "./resolveParamRef";
  */
 
 import yaml from "js-yaml";
-import { legacy_normalization, legacy_risk_key_rejection, normalizeDocument, operator_normalization, timeframe_normalization, validateDocumentSemantics } from "./yamlNormalization";
+import { STOP_LOSS_BASIS_DEFAULT, canonicalSizingBasis, canonicalStopLossBasis, legacy_normalization, legacy_risk_key_rejection, normalizeDocument, operator_normalization, timeframe_normalization, validateDocumentSemantics } from "./yamlNormalization";
 import {
   DEFAULT_POSITION_SIZING,
   DEFAULT_RISK_MANAGEMENT,
@@ -629,32 +629,24 @@ function indicatorById(parsed: KisStrategyFile, id: string) {
 }
 
 /**
- * 손절 기준 정규화. **Rust `StopLossBasis::parse` 의 별칭 표와 폴백을 그대로**
- * 복제해야 UI 표시와 실제 실행이 갈리지 않는다.
- * 모르는 값은 현행(진입가 대비)으로 떨어뜨린다 — 못 읽었다고 손절을 끄면 더 위험하다.
+ * 손절 기준 정규화. 별칭 표는 contracts/strategy/defaults.json(Rust `StopLossBasis` 와 공유).
+ * 생략·null 만 계약 기본값(진입가 대비)이고, 알 수 없는 값은 거절한다 — 오타를 조용히
+ * 다른 의미로 읽지 않는다(검증이 먼저 막지만 이 변환도 폴백하지 않는다).
  */
 export function normalizeStopLossBasis(value?: string | null): StopLossBasis {
-  const text = (value ?? "").trim().toLowerCase();
-  if (text === "equity_pct" || text === "capital_pct" || text === "account_pct") {
-    return "equity_pct";
-  }
-  return "entry_pct";
+  if (value === undefined || value === null) return STOP_LOSS_BASIS_DEFAULT as StopLossBasis;
+  const canonical = canonicalStopLossBasis(value);
+  if (canonical === null) throw new Error("RISK_FIELD_INVALID: risk.stop_loss.basis");
+  return canonical as StopLossBasis;
 }
 
-/** 진입 크기 기준 정규화. LEAN `PositionSizingSchema.ALIASES` 와 같은 표. */
+/** 진입 크기 기준 정규화. 별칭 표는 contracts/strategy/defaults.json. 알 수 없는 값은 거절한다. */
 function normalizePositionSizingBasis(value?: string | null): PositionSizingBasis {
-  switch ((value ?? "").trim().toLowerCase()) {
-    case "cash_pct":
-    case "available_cash_pct":
-      return "cash_pct";
-    case "fixed_qty":
-    case "fixed_quantity":
-      return "fixed_qty";
-    case "risk_pct":
-      return "risk_pct";
-    default:
-      return "equity_pct";
+  const canonical = canonicalSizingBasis(value);
+  if (canonical === null || canonical === "fixed_cash") {
+    throw new Error("POSITION_SIZING_INVALID: strategy.position_sizing.basis");
   }
+  return canonical as PositionSizingBasis;
 }
 
 /**
@@ -683,7 +675,7 @@ function convertPositionSizing(parsed: KisStrategyFile): PositionSizing {
     };
   }
   if (typeof raw.value !== "number" || raw.value <= 0) {
-    return { ...DEFAULT_POSITION_SIZING };
+    throw new Error("POSITION_SIZING_INVALID: strategy.position_sizing.value");
   }
   return {
     enabled: true,
