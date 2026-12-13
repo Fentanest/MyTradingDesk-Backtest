@@ -320,6 +320,12 @@ pub struct Risk {
     pub profit_protect: Option<ProfitProtect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_daily_buys_per_symbol: Option<u64>,
+    /// S1 계약(실행은 S2): 청산 뒤 재진입 대기.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reentry_cooldown: Option<ReentryCooldown>,
+    /// S1 계약(실행은 S2): 추가매수 횟수 한도.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_scale_in_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regime_guard: Option<RegimeGuard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,6 +372,14 @@ pub struct RiskConfig {
     /// 손절에만 의미가 있고 다른 규칙은 무시한다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<String>,
+    /// S1 계약(실행은 S2): `basis = atr` 의 기간·배수.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atr_period: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atr_multiplier: Option<f64>,
+    /// S1 계약(실행은 S2): `take_profit.basis = r_multiple` 의 배수.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r_multiple: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -415,6 +429,20 @@ pub struct TimeStop {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_exit_at_hhmm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bars: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_days: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct ReentryCooldown {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bars: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -828,7 +856,11 @@ fn validate_graph_contract(s: &KisStrategy, errors: &mut Vec<String>, warnings: 
 /// #130: 그래프 `risk` 노드는 짝이 되는 설정(`risk.<rule>` 활성 또는 노드 자체 값)이 있어야 한다.
 fn validate_graph_risk_node_pairing(s: &KisStrategy, graph: &StrategyGraph, errors: &mut Vec<String>) {
     let enabled = |config: Option<&RiskConfig>| {
-        config.is_some_and(|c| c.enabled && c.percent.is_some())
+        config.is_some_and(|c| {
+            c.enabled
+                && (c.percent.is_some()
+                    || matches!(c.basis.as_deref().map(|b| b.trim().to_ascii_lowercase()).as_deref(), Some("atr" | "r_multiple")))
+        })
     };
     let risk = s.risk.as_ref();
     // 나가는 간선이 없는 risk 노드(빌더의 표시용 `risk_rules`)는 주문을 일으키거나 막지 못한다.
@@ -1441,6 +1473,41 @@ strategy:
             ("  trailing_stop:\n    enabled: true\n", "RISK_FIELD_INVALID: risk.trailing_stop.percent"),
             ("  break_even:\n    enabled: true\n    percent: 1\n    basis: moon\n", "RISK_FIELD_INVALID: risk.break_even.basis"),
             ("  stop_loss:\n    enabled: true\n    percent: -1\n", "RISK_FIELD_INVALID: risk.stop_loss.percent"),
+        ] {
+            let err = parse_err(&risk(body));
+            assert!(err.contains(expect), "{body:?} -> {err}");
+        }
+    }
+
+    /// S1: ATR·R배수·보유 한도·재진입 대기·추가매수 한도 왕복과 거부.
+    #[test]
+    fn s1_risk_extensions_roundtrip_and_reject() {
+        let risk = |body: &str| doc_with("", &format!("risk:\n{body}"), "");
+        let ok = "  stop_loss: {enabled: true, basis: atr, atr_period: 14, atr_multiplier: 2.5}\n  take_profit: {enabled: true, basis: r_multiple, r_multiple: 2}\n  trailing_stop: {enabled: true, basis: atr, atr_period: 10, atr_multiplier: 3}\n  time_stop: {enabled: false, max_bars: 20, max_days: 3}\n  reentry_cooldown: {enabled: true, bars: 4, after: loss_exit}\n  max_scale_in_count: 2\n";
+        let parsed = parse_yaml_str(&risk(ok)).expect("S1 risk parses");
+        let r = parsed.risk.as_ref().expect("risk");
+        assert_eq!(r.stop_loss.as_ref().and_then(|c| c.atr_period), Some(14));
+        assert_eq!(r.take_profit.as_ref().and_then(|c| c.r_multiple), Some(2.0));
+        assert_eq!(r.time_stop.as_ref().and_then(|t| t.max_days), Some(3));
+        assert_eq!(r.reentry_cooldown.as_ref().and_then(|c| c.bars), Some(4));
+        assert_eq!(r.max_scale_in_count, Some(2));
+        let again = parse_yaml_str(&serde_yaml::to_string(&parsed).unwrap()).expect("roundtrip");
+        assert_eq!(again.risk.unwrap().max_scale_in_count, Some(2));
+        for (body, expect) in [
+            ("  stop_loss: {enabled: true, basis: atr, atr_multiplier: 2}\n", "RISK_FIELD_INVALID: risk.stop_loss.atr_period"),
+            ("  stop_loss: {enabled: true, basis: atr, atr_period: 14}\n", "RISK_FIELD_INVALID: risk.stop_loss.atr_multiplier"),
+            ("  stop_loss: {enabled: true, basis: atr, atr_period: 0, atr_multiplier: 2}\n", "RISK_FIELD_INVALID: risk.stop_loss.atr_period"),
+            ("  stop_loss: {enabled: true, basis: atr, atr_period: 14, atr_multiplier: -1}\n", "RISK_FIELD_INVALID: risk.stop_loss.atr_multiplier"),
+            ("  stop_loss: {enabled: false}\n  take_profit: {enabled: true, basis: r_multiple, r_multiple: 2}\n", "RISK_FIELD_INVALID: risk.take_profit.r_multiple"),
+            ("  stop_loss: {enabled: true, percent: 3}\n  take_profit: {enabled: true, basis: r_multiple, r_multiple: 0}\n", "RISK_FIELD_INVALID: risk.take_profit.r_multiple"),
+            ("  stop_loss: {enabled: true, basis: r_multiple, percent: 3}\n", "RISK_FIELD_INVALID: risk.stop_loss.basis"),
+            ("  break_even: {enabled: true, basis: atr, percent: 1}\n", "RISK_FIELD_INVALID: risk.break_even.basis"),
+            ("  time_stop: {enabled: false, max_bars: 0}\n", "RISK_FIELD_INVALID: risk.time_stop.max_bars"),
+            ("  time_stop: {enabled: false, max_days: 0}\n", "RISK_FIELD_INVALID: risk.time_stop.max_days"),
+            ("  reentry_cooldown: {enabled: true}\n", "RISK_FIELD_INVALID: risk.reentry_cooldown.bars"),
+            ("  reentry_cooldown: {enabled: true, bars: 3, after: sometimes}\n", "RISK_FIELD_INVALID: risk.reentry_cooldown.after"),
+            ("  max_scale_in_count: 0\n", "RISK_FIELD_INVALID: risk.max_scale_in_count"),
+            ("  max_scale_in_countt: 1\n", "UNKNOWN_EXECUTION_KEY: risk.max_scale_in_countt"),
         ] {
             let err = parse_err(&risk(body));
             assert!(err.contains(expect), "{body:?} -> {err}");

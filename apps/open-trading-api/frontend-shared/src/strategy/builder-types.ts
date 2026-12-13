@@ -213,15 +213,30 @@ export interface BuilderConditionGroup {
 }
 
 export interface RiskPercentRule {
-  /** Preserved declaration; only stop-loss currently consumes it. */
-  basis?: StopLossBasis;
+  /** Preserved declaration; only stop-loss currently consumes it. S1 확장: `atr`·`r_multiple`(실행은 S2). */
+  basis?: StopLossBasis | "atr" | "r_multiple";
   enabled: boolean;
   percent: number;
+  /** S1 확장(`basis: atr`): ATR 기간·배수. 없으면 키를 만들지 않는다. */
+  atrPeriod?: number | null;
+  atrMultiplier?: number | null;
+  /** S1 확장(익절 `basis: r_multiple`): 손절 거리 배수. */
+  rMultiple?: number | null;
 }
 
 export interface TimeStopRule {
   enabled: boolean;
   forceExitAtHhmm: string;
+  /** S1 확장: 보유 N봉 / N거래일 뒤 청산(실행은 S2). 없으면 키를 만들지 않는다. */
+  maxBars?: number | null;
+  maxDays?: number | null;
+}
+
+/** S1 확장 `risk.reentry_cooldown`: 청산 뒤 bars 봉 재진입 금지(실행은 S2). */
+export interface ReentryCooldownRule {
+  enabled: boolean;
+  bars: number | null;
+  after: "any_exit" | "loss_exit" | null;
 }
 
 export interface EntryWindowRule {
@@ -269,7 +284,7 @@ export type StopLossBasis = "entry_pct" | "equity_pct";
  * 규칙의 basis 는 무시한다). 공유 타입에 넣으면 뜻 없는 값이 YAML 로 샌다.
  */
 export interface StopLossRule extends RiskPercentRule {
-  basis: StopLossBasis;
+  basis: StopLossBasis | "atr";
 }
 
 /** 진입 크기 기준. Rust `PositionSizingRule` · LEAN `PositionSizingSchema` 와 짝. */
@@ -313,6 +328,9 @@ export interface RiskManagement {
   regimeGuard: RegimeGuardRule;
   /** 종목별 하루 매수 횟수(전략 몫 기준). null = 제한 없음. */
   maxDailyBuysPerSymbol: number | null;
+  /** S1 확장(실행은 S2). 없으면 키를 만들지 않아 DEFAULT_RISK_MANAGEMENT 는 그대로다. */
+  reentryCooldown?: ReentryCooldownRule;
+  maxScaleInCount?: number | null;
 }
 
 export type BuilderRuntimeParamType = "int" | "float" | "number" | "string" | "boolean" | "select";
@@ -518,16 +536,21 @@ export interface YamlRisk {
   max_position_size?: number;
   // `basis` 는 기본값(entry_pct)일 때 **적지 않는다** — 기존 전략의
   // 내보내기 결과가 그대로 유지되어야 한다.
-  stop_loss?: { enabled: boolean; percent: number; basis?: StopLossBasis };
-  take_profit?: { enabled: boolean; percent: number };
+  stop_loss?: { enabled: boolean; percent?: number; basis?: StopLossBasis | "atr"; atr_period?: number; atr_multiplier?: number };
+  take_profit?: { enabled: boolean; percent?: number; basis?: StopLossBasis | "atr" | "r_multiple"; atr_period?: number; atr_multiplier?: number; r_multiple?: number };
   trailing_stop?: {
     enabled: boolean;
-    percent: number;
+    percent?: number;
+    basis?: StopLossBasis | "atr";
+    atr_period?: number;
+    atr_multiplier?: number;
     bull_percent?: number;
     activation_profit_pct?: number;
   };
   break_even?: { enabled: boolean; percent: number };
-  time_stop?: { enabled: boolean; force_exit_at_hhmm: string };
+  time_stop?: { enabled: boolean; force_exit_at_hhmm?: string; max_bars?: number; max_days?: number };
+  reentry_cooldown?: { enabled: boolean; bars?: number; after?: "any_exit" | "loss_exit" };
+  max_scale_in_count?: number;
   entry_window?: {
     enabled: boolean;
     allow_entry_after_hhmm: string;

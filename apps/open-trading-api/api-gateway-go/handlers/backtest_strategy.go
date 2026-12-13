@@ -159,11 +159,43 @@ func leanUnsupportedStrategy(s map[string]any, overrides ...map[string]any) bool
 	return false
 }
 
+// leanUnsupportedRisk detects the S1 risk extensions (ATR/R-multiple bases, time_stop max_bars/max_days,
+// reentry_cooldown, max_scale_in_count). Their execution is Rust-only (S2), so routing must not pick LEAN.
+func leanUnsupportedRisk(source string) bool {
+	var doc struct {
+		Risk map[string]any `yaml:"risk"`
+	}
+	if yaml.Unmarshal([]byte(source), &doc) != nil || doc.Risk == nil {
+		return false
+	}
+	asMap := func(v any) map[string]any {
+		m, _ := v.(map[string]any)
+		return m
+	}
+	for _, name := range []string{"stop_loss", "take_profit", "trailing_stop"} {
+		block := asMap(doc.Risk[name])
+		if enabled, _ := block["enabled"].(bool); enabled {
+			basis, _ := block["basis"].(string)
+			if b := strings.ToLower(strings.TrimSpace(basis)); b == "atr" || b == "r_multiple" {
+				return true
+			}
+		}
+	}
+	timeStop := asMap(doc.Risk["time_stop"])
+	if timeStop["max_bars"] != nil || timeStop["max_days"] != nil {
+		return true
+	}
+	if enabled, _ := asMap(doc.Risk["reentry_cooldown"])["enabled"].(bool); enabled {
+		return true
+	}
+	return doc.Risk["max_scale_in_count"] != nil
+}
+
 // Preserve automatic routing preferences separately from LEAN capability: stage
 // and scoped strategies still prefer Rust, even when LEAN accepts them explicitly.
 func hasStageMarkers(source string, overrides ...map[string]any) bool {
 	s := backtestStrategy(source)
-	if leanUnsupportedStrategy(s, overrides...) || s["builder_mode"] == "stage_builder" {
+	if leanUnsupportedStrategy(s, overrides...) || s["builder_mode"] == "stage_builder" || leanUnsupportedRisk(source) {
 		return true
 	}
 	for _, section := range []string{"entry", "trading", "exit", "graph"} {

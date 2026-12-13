@@ -680,8 +680,9 @@ function indicatorById(parsed: KisStrategyFile, id: string) {
  * 생략·null 만 계약 기본값(진입가 대비)이고, 알 수 없는 값은 거절한다 — 오타를 조용히
  * 다른 의미로 읽지 않는다(검증이 먼저 막지만 이 변환도 폴백하지 않는다).
  */
-export function normalizeStopLossBasis(value?: string | null): StopLossBasis {
+export function normalizeStopLossBasis(value?: string | null): StopLossBasis | "atr" {
   if (value === undefined || value === null) return STOP_LOSS_BASIS_DEFAULT as StopLossBasis;
+  if (value.trim().toLowerCase() === "atr") return "atr"; // S1 확장(별칭 표 밖)
   const canonical = canonicalStopLossBasis(value);
   if (canonical === null) throw new Error("RISK_FIELD_INVALID: risk.stop_loss.basis");
   return canonical as StopLossBasis;
@@ -765,11 +766,14 @@ function convertRisk(parsed: KisStrategyFile): RiskManagement {
       enabled: risk?.stop_loss?.enabled ?? defaults.stopLoss.enabled,
       percent: risk?.stop_loss?.percent ?? defaults.stopLoss.percent,
       basis: normalizeStopLossBasis(risk?.stop_loss?.basis),
+      ...atrFields(risk?.stop_loss),
     },
     takeProfit: {
       basis: risk?.take_profit?.basis,
       enabled: risk?.take_profit?.enabled ?? defaults.takeProfit.enabled,
       percent: risk?.take_profit?.percent ?? defaults.takeProfit.percent,
+      ...atrFields(risk?.take_profit),
+      ...(risk?.take_profit?.r_multiple != null ? { rMultiple: risk.take_profit.r_multiple } : {}),
     },
     trailingStop: {
       basis: risk?.trailing_stop?.basis,
@@ -777,6 +781,7 @@ function convertRisk(parsed: KisStrategyFile): RiskManagement {
       percent: risk?.trailing_stop?.percent ?? defaults.trailingStop.percent,
       bullPercent: risk?.trailing_stop?.bull_percent ?? null,
       activationProfitPct: risk?.trailing_stop?.activation_profit_pct ?? null,
+      ...atrFields(risk?.trailing_stop),
     },
     breakEven: {
       basis: risk?.break_even?.basis,
@@ -786,6 +791,8 @@ function convertRisk(parsed: KisStrategyFile): RiskManagement {
     timeStop: {
       enabled: risk?.time_stop?.enabled ?? false,
       forceExitAtHhmm: forceExit,
+      ...(risk?.time_stop?.max_bars != null ? { maxBars: risk.time_stop.max_bars } : {}),
+      ...(risk?.time_stop?.max_days != null ? { maxDays: risk.time_stop.max_days } : {}),
     },
     entryWindow: {
       enabled: risk?.entry_window?.enabled ?? false,
@@ -808,5 +815,23 @@ function convertRisk(parsed: KisStrategyFile): RiskManagement {
       bullSellFraction: risk?.regime_guard?.bull_sell_fraction ?? null,
     },
     maxDailyBuysPerSymbol: risk?.max_daily_buys_per_symbol ?? null,
+    ...(risk?.reentry_cooldown
+      ? {
+          reentryCooldown: {
+            enabled: risk.reentry_cooldown.enabled ?? false,
+            bars: risk.reentry_cooldown.bars ?? null,
+            after: risk.reentry_cooldown.after ?? null,
+          },
+        }
+      : {}),
+    ...(risk?.max_scale_in_count != null ? { maxScaleInCount: risk.max_scale_in_count } : {}),
+  };
+}
+
+/** S1 확장 ATR 필드. 없으면 키를 만들지 않아 기존 상태 모양이 그대로다. */
+function atrFields(raw?: { atr_period?: number; atr_multiplier?: number }): { atrPeriod?: number; atrMultiplier?: number } {
+  return {
+    ...(raw?.atr_period != null ? { atrPeriod: raw.atr_period } : {}),
+    ...(raw?.atr_multiplier != null ? { atrMultiplier: raw.atr_multiplier } : {}),
   };
 }

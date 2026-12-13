@@ -183,17 +183,40 @@
       }
     },
     "risk_percent": {"type": "object", "required": ["enabled"], "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}, "percent": {"type": "number", "minimum": 0}, "basis": {"enum": ["entry_pct", "equity_pct", "capital_pct", "account_pct"], "description": "생략만 entry_pct(defaults.json stop_loss_basis_default). 오타는 RISK_FIELD_INVALID"}}, "if": {"required": ["enabled"], "properties": {"enabled": {"const": true}}}, "then": {"required": ["percent"]}, "description": "블록이 있으면 enabled 필수, 켜지면 percent 필수(RISK_FIELD_INVALID)"},
+    "risk_stop_loss": {
+      "type": "object", "required": ["enabled"], "additionalProperties": false,
+      "properties": {"enabled": {"type": "boolean"}, "percent": {"type": "number", "minimum": 0}, "basis": {"enum": ["entry_pct", "equity_pct", "capital_pct", "account_pct", "atr"], "description": "생략만 entry_pct(defaults.json stop_loss_basis_default). 오타는 RISK_FIELD_INVALID"}, "atr_period": {"type": "integer", "minimum": 1}, "atr_multiplier": {"type": "number", "exclusiveMinimum": 0}},
+      "allOf": [
+        {"if": {"required": ["enabled"], "properties": {"enabled": {"const": true}, "basis": {"enum": ["entry_pct", "equity_pct", "capital_pct", "account_pct"]}}}, "then": {"required": ["percent"]}},
+        {"if": {"required": ["enabled", "basis"], "properties": {"enabled": {"const": true}, "basis": {"const": "atr"}}}, "then": {"required": ["atr_period", "atr_multiplier"]}}
+      ],
+      "description": "블록이 있으면 enabled 필수. 켜지면 basis 생략·%기준은 percent, basis=atr 은 atr_period·atr_multiplier 필수(RISK_FIELD_INVALID). S1 계약 확장, 실행은 S2"
+    },
+    "risk_take_profit": {
+      "type": "object", "required": ["enabled"], "additionalProperties": false,
+      "properties": {"enabled": {"type": "boolean"}, "percent": {"type": "number", "minimum": 0}, "basis": {"enum": ["entry_pct", "equity_pct", "capital_pct", "account_pct", "atr", "r_multiple"], "description": "생략만 entry_pct(defaults.json stop_loss_basis_default). 오타는 RISK_FIELD_INVALID"}, "atr_period": {"type": "integer", "minimum": 1}, "atr_multiplier": {"type": "number", "exclusiveMinimum": 0}, "r_multiple": {"type": "number", "exclusiveMinimum": 0}},
+      "allOf": [
+        {"if": {"required": ["enabled"], "properties": {"enabled": {"const": true}, "basis": {"enum": ["entry_pct", "equity_pct", "capital_pct", "account_pct"]}}}, "then": {"required": ["percent"]}},
+        {"if": {"required": ["enabled", "basis"], "properties": {"enabled": {"const": true}, "basis": {"const": "atr"}}}, "then": {"required": ["atr_period", "atr_multiplier"]}},
+        {"if": {"required": ["enabled", "basis"], "properties": {"enabled": {"const": true}, "basis": {"const": "r_multiple"}}}, "then": {"required": ["r_multiple"]}}
+      ],
+      "description": "블록이 있으면 enabled 필수. basis=atr 은 atr_period·atr_multiplier, basis=r_multiple 은 r_multiple 필수이고 risk.stop_loss.enabled=true 필요(RISK_FIELD_INVALID: risk.take_profit.r_multiple). S1 계약 확장, 실행은 S2"
+    },
+    "reentry_cooldown": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean", "default": false}, "bars": {"type": "integer", "minimum": 1}, "after": {"enum": ["any_exit", "loss_exit"], "description": "생략 = any_exit"}}, "if": {"required": ["enabled"], "properties": {"enabled": {"const": true}}}, "then": {"required": ["bars"]}, "description": "청산 뒤 bars 봉 재진입 금지(S1 계약, 실행은 S2)"},
     "trailing_stop": {
       "type": "object", "additionalProperties": false,
       "properties": {
         "enabled": {"type": "boolean"}, "percent": {"type": "number", "minimum": 0},
-        "basis": {"enum": ["entry_pct", "equity_pct", "capital_pct", "account_pct"], "description": "1.1 호환 보존; 실행 효과 없음"},
+        "basis": {"enum": ["entry_pct", "equity_pct", "capital_pct", "account_pct", "atr"], "description": "1.1 호환 보존(%기준은 실행 효과 없음); atr 은 S1 계약 확장, 실행은 S2"},
+        "atr_period": {"type": "integer", "minimum": 1}, "atr_multiplier": {"type": "number", "exclusiveMinimum": 0},
         "bull_percent": {"type": "number", "minimum": 0, "description": "강세장 봉의 추적 폭(%). regime_guard.enabled=true 일 때만 허용(아니면 RISK_FIELD_INVALID)"},
         "activation_profit_pct": {"type": "number", "minimum": 0, "description": "protect_peak >= 평단×(1+a/100) 를 처음 만족한 봉부터 작동(trail_armed, 해제 없음). 없으면 진입 뒤 첫 완성봉 처리부터"}
       },
       "required": ["enabled"],
-      "if": {"required": ["enabled"], "properties": {"enabled": {"const": true}}},
-      "then": {"required": ["percent"]},
+      "allOf": [
+        {"if": {"required": ["enabled"], "properties": {"enabled": {"const": true}, "basis": {"enum": ["entry_pct", "equity_pct", "capital_pct", "account_pct"]}}}, "then": {"required": ["percent"]}},
+        {"if": {"required": ["enabled", "basis"], "properties": {"enabled": {"const": true}, "basis": {"const": "atr"}}}, "then": {"required": ["atr_period", "atr_multiplier"]}}
+      ],
       "description": "고점 추적 청산(보호 모듈). 추적선 = protect_peak×(1−w/100), w = 강세장 봉이고 bull_percent 가 있으면 bull_percent, 아니면 percent. semantics.md SPL 1.2"
     },
     "profit_protect": {
@@ -225,12 +248,14 @@
       "type": "object", "additionalProperties": false,
       "x-removed-keys": {"risk.adaptive_exit": "RISK_LEGACY_KEY_REMOVED", "risk.regime_guard.inhibit_exit_when_bull": "RISK_LEGACY_KEY_REMOVED", "risk.regime_guard.overheat_rsi": "RISK_LEGACY_KEY_REMOVED"},
       "properties": {
-        "stop_loss": {"$ref": "#/$defs/risk_percent"}, "take_profit": {"$ref": "#/$defs/risk_percent"}, "trailing_stop": {"$ref": "#/$defs/trailing_stop"}, "break_even": {"$ref": "#/$defs/risk_percent", "description": "기존 의미 유지(변환 없음, 보호 모듈 아님)"},
+        "stop_loss": {"$ref": "#/$defs/risk_stop_loss"}, "take_profit": {"$ref": "#/$defs/risk_take_profit"}, "trailing_stop": {"$ref": "#/$defs/trailing_stop"}, "break_even": {"$ref": "#/$defs/risk_percent", "description": "기존 의미 유지(변환 없음, 보호 모듈 아님)"},
         "profit_protect": {"$ref": "#/$defs/profit_protect"},
         "regime_guard": {"$ref": "#/$defs/regime_guard"},
         "max_daily_buys_per_symbol": {"type": "integer", "minimum": 1, "description": "전략 몫(작업·종목)별, 제출 거래일별 체결 1주 이상 매수 주문 수 한도(예약 포함 판정). 생략 = 제한 없음"},
         "max_position_size": {"type": "number", "minimum": 0, "maximum": 1},
-        "time_stop": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean", "default": false}, "force_exit_at_hhmm": {"$ref": "#/$defs/hhmm"}}},
+        "time_stop": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean", "default": false}, "force_exit_at_hhmm": {"$ref": "#/$defs/hhmm"}, "max_bars": {"type": "integer", "minimum": 1, "description": "보유 N봉 뒤 청산(S1 계약, 실행은 S2)"}, "max_days": {"type": "integer", "minimum": 1, "description": "보유 N거래일(session_trading_date 고유 거래일 수) 뒤 청산(S1 계약, 실행은 S2)"}}},
+        "reentry_cooldown": {"$ref": "#/$defs/reentry_cooldown"},
+        "max_scale_in_count": {"type": "integer", "minimum": 1, "description": "한 포지션의 추가매수 횟수 한도(S1 계약, 실행은 S2). 생략 = 제한 없음"},
         "entry_window": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean", "default": false}, "allow_entry_after_hhmm": {"$ref": "#/$defs/hhmm"}, "allow_entry_before_hhmm": {"$ref": "#/$defs/hhmm"}, "allow_overnight": {"type": "boolean"}}}
       },
       "if": {"required": ["trailing_stop"], "properties": {"trailing_stop": {"required": ["bull_percent"]}}},

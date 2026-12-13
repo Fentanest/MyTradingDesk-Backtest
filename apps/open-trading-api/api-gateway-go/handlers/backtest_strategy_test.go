@@ -48,3 +48,21 @@ func TestWeekdayBoundByParamRoutesToRust(t *testing.T) {
 		t.Error("override away from weekday should not route to Rust")
 	}
 }
+
+func TestS1RiskExtensionsRouteToRust(t *testing.T) {
+	base := "strategy:\n  id: t\n  entry:\n    conditions:\n      - {indicator: rsi, operator: lt, value: 30}\nrisk:\n"
+	for name, risk := range map[string]string{
+		"atr_stop": "  stop_loss: {enabled: true, basis: atr, atr_period: 14, atr_multiplier: 2}\n",
+		"r_target": "  take_profit: {enabled: true, basis: r_multiple, r_multiple: 2}\n",
+		"max_bars": "  time_stop: {max_bars: 5}\n",
+		"cooldown": "  reentry_cooldown: {enabled: true, bars: 3}\n",
+		"scale_in": "  max_scale_in_count: 2\n",
+	} {
+		if !hasStageMarkers(base + risk) {
+			t.Errorf("%s not routed to Rust", name)
+		}
+	}
+	if hasStageMarkers(base + "  stop_loss: {enabled: true, percent: 3}\n  reentry_cooldown: {enabled: false}\n") {
+		t.Error("plain percent risk must stay LEAN-capable")
+	}
+}

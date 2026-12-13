@@ -566,13 +566,14 @@ fn normalize_document_impl(doc: &mut Value, strict: bool) -> Result<()> {
         }
     }
     let risk = &doc["risk"];
-    known_keys(risk, "stop_loss take_profit trailing_stop break_even max_position_size time_stop entry_window profit_protect regime_guard max_daily_buys_per_symbol", "risk")?;
+    known_keys(risk, "stop_loss take_profit trailing_stop break_even max_position_size time_stop entry_window profit_protect regime_guard max_daily_buys_per_symbol reentry_cooldown max_scale_in_count", "risk")?;
     for (name, keys) in [
-        ("stop_loss", "enabled percent basis"),
-        ("take_profit", "enabled percent basis"),
-        ("trailing_stop", "enabled percent basis bull_percent activation_profit_pct"),
+        ("stop_loss", "enabled percent basis atr_period atr_multiplier"),
+        ("take_profit", "enabled percent basis atr_period atr_multiplier r_multiple"),
+        ("trailing_stop", "enabled percent basis bull_percent activation_profit_pct atr_period atr_multiplier"),
         ("break_even", "enabled percent basis"),
-        ("time_stop", "enabled force_exit_at_hhmm"),
+        ("time_stop", "enabled force_exit_at_hhmm max_bars max_days"),
+        ("reentry_cooldown", "enabled bars after"),
         (
             "entry_window",
             "enabled allow_entry_after_hhmm allow_entry_before_hhmm allow_overnight",
@@ -713,14 +714,50 @@ fn validate_sizing_and_risk_blocks(doc: &Value) -> Result<()> {
             continue;
         }
         let invalid = |field: &str| format!("RISK_FIELD_INVALID: risk.{block}.{field}");
-        match config["enabled"].as_bool() {
+        let enabled = match config["enabled"].as_bool() {
             None => return Err(invalid("enabled")),
-            Some(true) if config["percent"].is_null() => return Err(invalid("percent")),
+            Some(enabled) => enabled,
+        };
+        // S1: atr·r_multiple 은 별칭 표(defaults.json 계약) 밖의 확장 기준이다.
+        let basis = &config["basis"];
+        let mode = match basis.as_str().map(|b| b.trim().to_ascii_lowercase()).as_deref() {
+            Some("atr") if block != "break_even" => "atr",
+            Some("r_multiple") if block == "take_profit" => "r_multiple",
+            _ => {
+                if !basis.is_null() && !basis.as_str().is_some_and(|b| canonical_stop_loss_basis(b).is_some()) {
+                    return Err(invalid("basis"));
+                }
+                "percent"
+            }
+        };
+        if !config["atr_multiplier"].is_null() && !positive_finite(&config["atr_multiplier"]) {
+            return Err(invalid("atr_multiplier"));
+        }
+        if !config["r_multiple"].is_null() && !positive_finite(&config["r_multiple"]) {
+            return Err(invalid("r_multiple"));
+        }
+        if !enabled { continue; }
+        match mode {
+            "atr" => {
+                if config["atr_period"].is_null() { return Err(invalid("atr_period")); }
+                if config["atr_multiplier"].is_null() { return Err(invalid("atr_multiplier")); }
+            }
+            "r_multiple" => {
+                if config["r_multiple"].is_null() || risk["stop_loss"]["enabled"].as_bool() != Some(true) {
+                    return Err(invalid("r_multiple"));
+                }
+            }
+            _ if config["percent"].is_null() => return Err(invalid("percent")),
             _ => {}
         }
-        let basis = &config["basis"];
-        if !basis.is_null() && !basis.as_str().is_some_and(|b| canonical_stop_loss_basis(b).is_some()) {
-            return Err(invalid("basis"));
+    }
+    let cooldown = &risk["reentry_cooldown"];
+    if !cooldown.is_null() {
+        if cooldown["enabled"].as_bool() == Some(true) && cooldown["bars"].is_null() {
+            return Err("RISK_FIELD_INVALID: risk.reentry_cooldown.bars".into());
+        }
+        if !cooldown["after"].is_null() && !matches!(cooldown["after"].as_str(), Some("any_exit" | "loss_exit")) {
+            return Err("RISK_FIELD_INVALID: risk.reentry_cooldown.after".into());
         }
     }
     Ok(())
@@ -779,6 +816,13 @@ fn validate_spl_fields(doc: &mut Value) -> Result<()> {
         ("regime_guard", "trend_period"),
         ("regime_guard", "bull_sell_fraction"),
         ("", "max_daily_buys_per_symbol"),
+        ("", "max_scale_in_count"),
+        ("time_stop", "max_bars"),
+        ("time_stop", "max_days"),
+        ("reentry_cooldown", "bars"),
+        ("stop_loss", "atr_period"),
+        ("take_profit", "atr_period"),
+        ("trailing_stop", "atr_period"),
     ] {
         if field == "bull_percent_cross" {
             if !risk["trailing_stop"]["bull_percent"].is_null()
@@ -794,7 +838,7 @@ fn validate_spl_fields(doc: &mut Value) -> Result<()> {
             && (block == "profit_protect"
                 || (block == "regime_guard" && field != "bull_sell_fraction"));
         if value.is_none() && !required { continue; }
-        let integer = matches!(field, "regime_lookback" | "rsi_period" | "trend_period" | "max_daily_buys_per_symbol");
+        let integer = matches!(field, "regime_lookback" | "rsi_period" | "trend_period" | "max_daily_buys_per_symbol" | "max_scale_in_count" | "max_bars" | "max_days" | "bars" | "atr_period");
         let number = value.and_then(Value::as_f64);
         let valid = number.is_some_and(|n| n.is_finite() && if integer {
             n >= 1.0 && n.fract() == 0.0

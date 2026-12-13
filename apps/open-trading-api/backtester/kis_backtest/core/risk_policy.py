@@ -83,6 +83,20 @@ def lean_protect_ledger_path(risk):
             return f"risk.{name}"
     if risk.get("max_daily_buys_per_symbol") is not None:
         return "risk.max_daily_buys_per_symbol"
+    # S1 확장(ATR·R배수·보유 한도·재진입 대기·추가매수 한도): 실행은 S2 라서 LEAN 은 거부한다.
+    for name in ("stop_loss", "take_profit", "trailing_stop"):
+        block = risk.get(name) if isinstance(risk.get(name), dict) else {}
+        if block.get("enabled") is True and str(block.get("basis", "")).strip().lower() in ("atr", "r_multiple"):
+            return f"risk.{name}.basis"
+    time_stop = risk.get("time_stop") if isinstance(risk.get("time_stop"), dict) else {}
+    for key in ("max_bars", "max_days"):
+        if time_stop.get(key) is not None:
+            return f"risk.time_stop.{key}"
+    cooldown = risk.get("reentry_cooldown") if isinstance(risk.get("reentry_cooldown"), dict) else {}
+    if cooldown.get("enabled") is True:
+        return "risk.reentry_cooldown"
+    if risk.get("max_scale_in_count") is not None:
+        return "risk.max_scale_in_count"
     return None
 
 
