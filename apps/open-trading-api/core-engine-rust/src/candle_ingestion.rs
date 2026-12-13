@@ -4719,13 +4719,15 @@ fn spawn_worker_for_requests_with_clock(
         }
     };
 
+    // Store before CAS (SeqCst): a worker that releases WORKER_RUNNING and then
+    // swaps WAKE_MISSED cannot both miss this automatic wake.
+    if manual.is_none() {
+        WAKE_MISSED.store(true, Ordering::SeqCst);
+    }
     if WORKER_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        if manual.is_none() {
-            WAKE_MISSED.store(true, Ordering::SeqCst);
-        }
         // Keep a second explicit HTTP operation's scope until the single writer
         // is free. Automatic wakes need no waiting task.
         if manual.is_some() {
@@ -4747,7 +4749,11 @@ fn spawn_worker_for_requests_with_clock(
         // BT #126: the wake claim evaluates the supply veto (canonical store
         // I/O); keep it off the HTTP handler's async thread. Dropping the guard
         // on an early return restores WORKER_RUNNING.
-        WAKE_MISSED.store(false, Ordering::SeqCst);
+        // A manual worker serves only its own request ids; it must not erase an
+        // automatic wake.
+        if manual.is_none() {
+            WAKE_MISSED.store(false, Ordering::SeqCst);
+        }
         let claim_state = state.clone();
         let claim_manual = manual.clone();
         let claimed = tokio::task::spawn_blocking(move || {
@@ -4776,7 +4782,7 @@ fn spawn_worker_for_requests_with_clock(
             drop(collector);
             drop(ledger_permit);
             drop(running_guard);
-            if manual.is_none() && WAKE_MISSED.swap(false, Ordering::SeqCst) {
+            if WAKE_MISSED.swap(false, Ordering::SeqCst) {
                 spawn_worker_for_requests_with_clock(state, clock, None);
             }
             return;
@@ -4922,7 +4928,9 @@ fn spawn_worker_for_requests_with_clock(
                 tracing::error!("candle ingestion pending wake persistence failed: {error:#}");
             }
         }
-        WAKE_MISSED.store(false, Ordering::SeqCst);
+        if manual.is_none() {
+            WAKE_MISSED.store(false, Ordering::SeqCst);
+        }
         let continue_run = !gate::is_shutting_down(&state.data_root)
             && match run_blocking(&state, &manual, |svc, manual| svc.has_dispatchable_requests(manual)).await {
                 Ok(dispatchable) => dispatchable,
@@ -4945,7 +4953,7 @@ fn spawn_worker_for_requests_with_clock(
         drop(running_guard);
         if continue_run {
             spawn_worker_for_requests_with_clock(state, clock, manual);
-        } else if manual.is_none() && WAKE_MISSED.swap(false, Ordering::SeqCst) {
+        } else if WAKE_MISSED.swap(false, Ordering::SeqCst) {
             spawn_worker_for_requests_with_clock(state, clock, None);
         }
     });
@@ -6335,6 +6343,83 @@ mod tests {
             .await
             .unwrap();
         assert!(entered.is_ok(), "first worker never reached the veto");
+        assert!(worker_running());
+        // A new dispatchable request arrives, and its automatic wake loses the CAS.
+        let (fresh_id, _) = state
+            .candle_ingestion
+            .register_required(us_key("AAPL"), "consumer_store_miss", Some(1786053600), Some(1786053660))
+            .unwrap();
+        state
+            .candle_ingestion
+            .start(&ControlScope { request_id: Some(fresh_id.clone()), ..ControlScope::default() })
+            .unwrap();
+        WAKE_MISSED.store(false, Ordering::SeqCst);
+        spawn_worker(state.clone());
+        assert!(WAKE_MISSED.load(Ordering::SeqCst), "the lost CAS must be recorded");
+        {
+            let (flag, cvar) = &*release;
+            *flag.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let fresh = state
+                    .candle_ingestion
+                    .snapshot()
+                    .into_iter()
+                    .find(|r| r.request_id == fresh_id)
+                    .unwrap();
+                if fresh.attempt >= 1 && !worker_running() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a wake lost while the first worker exited must re-spawn and dispatch");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt126_f2_automatic_wake_during_manual_worker_exit_is_not_lost() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
+        let (root, service) = service("bt126-f2-manual-wake");
+        let root_str = root.to_string_lossy().into_owned();
+        crate::collection_targets::test_admit(&root_str, &[], &["NFLX", "AAPL"]);
+        let us_key = |symbol: &str| IngestionKey {
+            asset: "equity_us".into(),
+            market: "nas".into(),
+            symbol: symbol.into(),
+            timeframe: "1m".into(),
+            physical_id: None,
+            identity_map_revision: None,
+        };
+        // A is vetoed (cached unsupplied window); the first worker's claim will exit false.
+        let (vetoed_id, _) = service
+            .register_required(us_key("NFLX"), "consumer_store_miss", Some(1786053600), Some(1786053660))
+            .unwrap();
+        service
+            .start(&ControlScope { request_id: Some(vetoed_id.clone()), ..ControlScope::default() })
+            .unwrap();
+        let _owner = crate::series_ledger_store::test_owner(&root_str);
+        let state = Arc::new(offline_engine(
+            &root,
+            service,
+            crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"),
+        ));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        *SUPPLY_VETO_GATE.lock().unwrap() = Some(SupplyVetoGate {
+            root: root_str.clone(),
+            entered: entered_tx,
+            release: release.clone(),
+        });
+        // A manual worker (scoped to the vetoed request id) is held in its claim.
+        spawn_worker_for_requests(state.clone(), vec![vetoed_id]);
+        // The manual worker is now inside its wake claim (veto evaluation).
+        let entered = tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap();
+        assert!(entered.is_ok(), "manual worker never reached the veto");
         assert!(worker_running());
         // A new dispatchable request arrives, and its automatic wake loses the CAS.
         let (fresh_id, _) = state
