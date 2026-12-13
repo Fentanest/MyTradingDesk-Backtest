@@ -3276,6 +3276,9 @@ fn readiness_reuses_last_confirmed_selection_while_parser_is_occupied() {
         error: None,
     };
     assert_eq!(startup.readiness()["ready"], true);
+    // BT #122 r2: a warm root-cache hit no longer needs the parser (live
+    // readiness); this test guards the cache-MISS fallback to the snapshot.
+    *handle.root_cache.lock().unwrap() = None;
     let _parse = handle.parse.lock().unwrap();
     let ready = startup.readiness();
     assert_eq!(ready["ready"], true);

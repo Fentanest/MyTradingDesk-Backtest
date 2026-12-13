@@ -4735,6 +4735,99 @@ mod tests {
     }
 
     #[test]
+    fn bt122_r2_warm_cache_single_read_succeeds_while_parser_is_held_and_writers_contend() {
+        use crate::historical_reader::{self as history, AssetClass, HistoricalKey};
+        struct NoRequests;
+        impl history::BackfillSink for NoRequests {
+            fn submit(&self, _: history::BackfillRequest) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let key = HistoricalKey { asset: AssetClass::EquityKr, market: "krx".into(), symbol: "005930".into(), timeframe: "D".into(), physical_id: None, identity_map_revision: None };
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        // A second committed coordinate that is NOT read yet = cold (cache miss).
+        let cold_path = Path::new(&root).join("candle-store/krx/D/000660.csv");
+        crate::candle_wal::bt122_fixture::merge_day(&owner, &root, &cold_path, 0).unwrap();
+        let cold_c = coordinate(&root, &cold_path).unwrap();
+        // Warm root + page + coordinate caches for the hot coordinate only.
+        check_readable(&path).unwrap();
+        owner.try_read_view().unwrap().coordinate(&c).unwrap();
+        // (a) parser permanently held.
+        {
+            let _parser = owner.parse.lock().unwrap();
+            check_readable(&path).unwrap();
+            assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 1);
+            assert_eq!(history::read_required(&root, key.clone(), None, None, &NoRequests).unwrap().len(), 1);
+            owner.try_read_view().unwrap().coordinate(&c).unwrap();
+            // Success (not a 70 ms-retry GenerationBusy) proves no parser use.
+            // The cold coordinate's coordinate file misses the cache: still GenerationBusy.
+            let error = owner.try_read_view().unwrap().coordinate(&cold_c).map(|_| ()).unwrap_err();
+            assert!(error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy, "{error:#}");
+            // Tampered (cache-missing) root: fail-closed while the parser is held.
+            let view = owner.try_read_view().unwrap();
+            let file = Path::new(&root)
+                .join(crate::series_ledger_store::paths::NAMESPACE)
+                .join(view.active().unwrap().metadata_root_ref.clone());
+            drop(view);
+            let original = fs::read(&file).unwrap();
+            let mut bad = original.clone();
+            bad[0] ^= 0x01;
+            fs::write(&file, &bad).unwrap();
+            let miss = owner.try_read_view().map(|_| ());
+            fs::write(&file, &original).unwrap();
+            assert!(miss.is_err(), "tampered root read as healthy");
+        }
+        // (b) 14 real writers (7 new coordinates = WF-1 ACTIVE advances, 7
+        // updates of existing coordinates) against warm hot-coordinate reads.
+        let existing: Vec<PathBuf> = (0..7)
+            .map(|i| Path::new(&root).join(format!("candle-store/krx/D/1000{i:02}.csv")))
+            .collect();
+        for p in &existing {
+            crate::candle_wal::bt122_fixture::merge_day(&owner, &root, p, 0).unwrap();
+        }
+        check_readable(&path).unwrap();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(15));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writers: Vec<_> = (0..14)
+            .map(|i| {
+                let (owner, root, start, done) = (owner.clone(), root.clone(), start.clone(), done.clone());
+                let target = if i < 7 {
+                    Path::new(&root).join(format!("candle-store/krx/D/2000{i:02}.csv"))
+                } else {
+                    existing[i - 7].clone()
+                };
+                std::thread::spawn(move || {
+                    start.wait();
+                    let mut n = 1;
+                    // Writers may be refused by writer-vs-writer contention; retry.
+                    while n <= 3 {
+                        if crate::candle_wal::bt122_fixture::merge_day(&owner, &root, &target, n).is_ok() {
+                            n += 1;
+                        } else {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })
+            })
+            .collect();
+        start.wait();
+        let mut reads = 0;
+        while done.load(std::sync::atomic::Ordering::SeqCst) < 14 || reads < 50 {
+            check_readable(&path).unwrap_or_else(|e| panic!("check_readable failed: {e:#}"));
+            assert_eq!(crate::candle_csv::read(&path).unwrap_or_else(|e| panic!("csv read failed: {e:#}")).len(), 1);
+            let got = history::read_required(&root, key.clone(), None, None, &NoRequests)
+                .unwrap_or_else(|e| panic!("read_required failed: {e}"));
+            assert_eq!(got.len(), 1);
+            reads += 1;
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+    }
+
+    #[test]
     fn bt122_runtime_precheck_busy_never_latches_pending_on_healthy_coordinate() {
         let (_fixture, owner, root, path) = bt122_committed_store();
         let c = coordinate(&root, &path).unwrap();
@@ -5910,5 +6003,166 @@ pub(crate) mod bt122_fixture {
         let lock = crate::backfill_util::file_lock(path);
         let _csv = lock.blocking_lock();
         merge_runtime(&permit, root, path, rows.as_slice(), "D", MergeMode::Upsert)
+    }
+}
+
+#[cfg(test)]
+mod bt122_historical_reader_tests {
+    use super::bt122_fixture::merge_day;
+    use crate::historical_reader::{
+        read_required, read_required_verified, AssetClass, BackfillRequest, BackfillSink,
+        HistoricalKey, HistoricalReadError,
+    };
+    use std::path::Path;
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+
+    struct NoSink;
+    impl BackfillSink for NoSink {
+        fn submit(&self, _request: BackfillRequest) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn key(symbol: &str) -> HistoricalKey {
+        HistoricalKey {
+            asset: AssetClass::EquityKr,
+            market: "krx".into(),
+            symbol: symbol.into(),
+            timeframe: "D".into(),
+            physical_id: None,
+            identity_map_revision: None,
+        }
+    }
+
+    fn merge_retrying(
+        owner: &Arc<crate::series_ledger_store::StoreHandle>,
+        root: &str,
+        path: &Path,
+        n: i64,
+    ) {
+        for _ in 0..200 {
+            match merge_day(owner, root, path, n) {
+                Ok(_) => return,
+                Err(error) if super::is_transient_read_contention(&error) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(error) => panic!("writer failed: {error:#}"),
+            }
+        }
+        panic!("writer starved");
+    }
+
+    #[test]
+    fn bt122_concurrent_writers_and_backtest_reads_never_fail_with_recovery_conflict() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let symbols = ["BT1220", "BT1221", "BT1222", "BT1229"];
+        let paths: Vec<_> = symbols.iter().map(|s| key(s).store_path(&root).unwrap()).collect();
+        for path in &paths {
+            merge_retrying(&owner, &root, path, 0);
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        // Writers: distinct coordinates plus two contending on the same one.
+        for (index, path) in [&paths[0], &paths[1], &paths[2], &paths[2]].into_iter().enumerate() {
+            let (owner, root, path) = (owner.clone(), root.clone(), path.clone());
+            writers.push(std::thread::spawn(move || {
+                for n in 1..=12 {
+                    merge_retrying(&owner, &root, &path, n + (index as i64 % 2) * 100);
+                    // Real ingestion never commits one coordinate back-to-back with
+                    // zero gap; a gap lets a reader find a quiet instant.
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+            }));
+        }
+        let mut readers = Vec::new();
+        for (index, symbol) in symbols.iter().cycle().take(4).enumerate() {
+            let (root, symbol, done) = (root.clone(), symbol.to_string(), done.clone());
+            readers.push(std::thread::spawn(move || {
+                let (mut reads, mut transient_busy, mut invalid_store) = (0usize, 0usize, 0usize);
+                while reads < 40 || !done.load(Ordering::Acquire) {
+                    let result = if index % 2 == 0 {
+                        read_required(&root, key(&symbol), None, None, &NoSink)
+                    } else {
+                        read_required_verified(&root, key(&symbol), &NoSink)
+                    };
+                    match result {
+                        Ok(_) => {}
+                        Err(HistoricalReadError::TransientBusy { .. }) => {
+                            transient_busy += 1;
+                        }
+                        Err(error) => {
+                            invalid_store += 1;
+                            eprintln!("read failed: {error}");
+                        }
+                    }
+                    reads += 1;
+                }
+                (reads, transient_busy, invalid_store)
+            }));
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        for reader in readers {
+            let (reads, transient_busy, invalid_store) = reader.join().unwrap();
+            eprintln!("bt122 reads={reads} transient_busy={transient_busy} invalid_store={invalid_store}");
+            assert!(reads >= 40);
+            assert_eq!(invalid_store, 0);
+            assert_eq!(transient_busy, 0);
+        }
+        for symbol in symbols {
+            assert!(!read_required(&root, key(symbol), None, None, &NoSink).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn bt122_historical_reader_separates_persistent_transient_busy_from_invalid_store() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = key("BT1223").store_path(&root).unwrap();
+        merge_retrying(&owner, &root, &path, 0);
+        let cold_path = key("BT1223C").store_path(&root).unwrap();
+        merge_retrying(&owner, &root, &cold_path, 0);
+        // Warm only BT1223 (root + page + coordinate caches); BT1223C stays cold.
+        read_required(&root, key("BT1223"), None, None, &NoSink).unwrap();
+        {
+            let _parser = owner.parse.lock().unwrap();
+            // Warm cache hit: succeeds while the parser is held (BT #122 r2).
+            assert!(!read_required(&root, key("BT1223"), None, None, &NoSink).unwrap().is_empty());
+            // Cache miss: persistent parser occupation is TransientBusy.
+            match read_required(&root, key("BT1223C"), None, None, &NoSink) {
+                Err(error @ HistoricalReadError::TransientBusy { .. }) => {
+                    assert!(!error.to_string().contains("recovery_conflict"), "{error}");
+                    assert!(!error.to_string().contains("invalid candle-store row"), "{error}");
+                }
+                other => panic!("expected TransientBusy, got {other:?}"),
+            }
+        }
+        let c = super::coordinate(&root, &path).unwrap();
+        let wal = super::wal_path(&root, &c);
+        let original = std::fs::read(&wal).unwrap();
+        std::fs::write(&wal, b"").unwrap();
+        match read_required(&root, key("BT1223"), None, None, &NoSink) {
+            Err(HistoricalReadError::InvalidStore { reason, .. }) => {
+                assert!(reason.contains("recovery_conflict"), "{reason}");
+            }
+            other => panic!("expected InvalidStore, got {other:?}"),
+        }
+        std::fs::write(&wal, original).unwrap();
+    }
+
+    #[test]
+    fn bt122_existing_damage_pending_is_invalid_store_not_transient() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = key("BT1224").store_path(&root).unwrap();
+        merge_retrying(&owner, &root, &path, 0);
+        let c = super::coordinate(&root, &path).unwrap();
+        owner.set_projection_pending(&c, Some("evidence_conflict"));
+        match read_required(&root, key("BT1224"), None, None, &NoSink) {
+            Err(HistoricalReadError::InvalidStore { reason, .. }) => {
+                assert!(reason.contains("recovery_conflict"), "{reason}");
+            }
+            other => panic!("expected InvalidStore, got {other:?}"),
+        }
     }
 }

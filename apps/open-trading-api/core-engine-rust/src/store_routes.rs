@@ -272,6 +272,14 @@ fn historical_read_error_response(
         {
             historical_not_collected(reason)
         }
+        crate::historical_reader::HistoricalReadError::TransientBusy { reason, .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "code": "storage_temporarily_busy",
+                "message": reason,
+                "retryable": true,
+            })),
+        ),
         crate::historical_reader::HistoricalReadError::UnsafeComponent(value) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -2045,6 +2053,27 @@ mod tests {
     use super::*;
 
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn bt122_r2_historical_read_error_response_separates_transient_busy_from_invalid_store() {
+        use crate::historical_reader::HistoricalReadError as E;
+        let (status, Json(body)) = historical_read_error_response(E::TransientBusy {
+            path: "x.csv".into(),
+            reason: "parser occupied".into(),
+        });
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], "storage_temporarily_busy");
+        assert_eq!(body["retryable"], true);
+        assert!(body["message"].as_str().unwrap().contains("parser occupied"));
+        let (status, Json(body)) = historical_read_error_response(E::InvalidStore {
+            path: "x.csv".into(),
+            line: 0,
+            reason: "corrupt".into(),
+        });
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["code"], "historical_read_failed");
+        assert!(body.get("retryable").is_none());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn bt124_r1b_legacy_missing_file_read_registers_off_tokio_runtime_thread() {
