@@ -46,6 +46,63 @@ pub(crate) fn error_detail(message: &str) -> Value {
     json!({"code":code,"path":path,"message":message})
 }
 
+fn wts_issue(message: &str) -> Value {
+    let (code, rest) = message.split_once(": ").unwrap_or(("", message));
+    let coded = !code.is_empty() && code.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    if !coded { return json!({"code":"WTS_BLOCKED","path":"strategy","message":message}); }
+    let path = rest.split(": ").next().filter(|p| !p.contains(' ')).unwrap_or("strategy");
+    json!({"code":code,"path":path,"message":message})
+}
+
+/// Pre-check of what the WTS watch bot would refuse for this document, built from the same
+/// pieces it uses (risk policy, `build_plan_from_strategy`, minute reproducibility with
+/// `Unconfirmed` refused). `contracts/strategy/fixtures/wts-compatibility-cases.json` pins it
+/// against the WTS repository's real code.
+pub(crate) fn wts_compatibility(doc: &crate::parser::KisStrategy, context: &Value) -> Value {
+    let declared = doc.watch_bot.as_ref().and_then(|w| w.signal_timeframe.as_deref()).map(str::trim).filter(|t| !t.is_empty());
+    let interval = declared
+        .or_else(|| context["interval"].as_str().map(str::trim).filter(|t| !t.is_empty()))
+        .unwrap_or("1d").to_string();
+    let market = context["market"].as_str().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("kr").to_ascii_lowercase();
+    let mut blockers: Vec<Value> = Vec::new();
+    let mut warnings: Vec<Value> = Vec::new();
+    if declared.is_none() {
+        warnings.push(json!({"code":"WTS_SIGNAL_TIMEFRAME_UNSPECIFIED","path":"watch_bot.signal_timeframe",
+            "message":format!("watch_bot.signal_timeframe이 없어 {interval} 기준으로 판정했습니다. WTS 워치봇에서 신호 주기를 지정하세요.")}));
+    }
+    let policy = crate::graph_runtime::risk_policy::EffectiveRiskPolicy::resolve(doc, &Default::default());
+    for message in &policy.unresolved { blockers.push(wts_issue(&if message.starts_with("RISK_POLICY_UNRESOLVED") { message.clone() } else { format!("RISK_POLICY_UNRESOLVED: {message}") })); }
+    if blockers.is_empty() {
+        if let Err(error) = policy.validate(true) { blockers.push(wts_issue(&error)); }
+    }
+    if blockers.is_empty() {
+        let overrides = BTreeMap::new();
+        let built = crate::graph_runtime::model::build_plan_from_strategy(doc, &overrides).and_then(|plan| match plan {
+            Some(plan) => Ok((None, Some(plan))),
+            None => {
+                crate::strategy::ensure_strategy_runtime_supported(doc)?;
+                Ok((Some(crate::strategy::conditions_from_strategy_with_params(doc, &overrides)?), None))
+            }
+        });
+        match built {
+            Err(error) => blockers.push(wts_issue(&error)),
+            Ok((legacy, plan)) => {
+                let (buy, sell) = legacy.unwrap_or((None, None));
+                if let Err(error) = crate::c1_preparation::preparation::validate_minute_reproducibility_wts(&interval, &market, None, [buy.as_ref(), sell.as_ref()], plan.as_ref()) {
+                    blockers.push(wts_issue(&error));
+                }
+                if let Some(plan) = &plan {
+                    if let Err(error) = crate::graph_runtime::model::validate_daily_moving_average_periods(plan, &interval) {
+                        warnings.push(wts_issue(&error));
+                    }
+                }
+            }
+        }
+    }
+    let status = if !blockers.is_empty() { "incompatible" } else if !warnings.is_empty() { "warning" } else { "compatible" };
+    json!({"status":status,"signal_timeframe":interval,"blockers":blockers,"warnings":warnings})
+}
+
 #[derive(Deserialize)]
 pub(crate) struct CheckRequest {
     yaml: String,
@@ -69,7 +126,7 @@ pub(crate) fn check(body: CheckRequest) -> Value {
         Ok(doc) => doc,
         Err(error) => return json!({"document":{"valid":false,"first_error":error_detail(&error)}}),
     };
-    let mut result = json!({"document":{"valid":true}});
+    let mut result = json!({"document":{"valid":true}, "wts_compatibility": wts_compatibility(&doc, &body.context)});
     if body.validation_mode != "execution" { return result; }
     let required = ["interval","market","symbols","session","venue","start_date","end_date"];
     let us_minutes = body.context["market"].as_str().is_some_and(|market| market.eq_ignore_ascii_case("us"))
@@ -134,6 +191,48 @@ mod tests {
         periods.context["interval"] = json!("1d");
         periods.context["session"] = Value::Null;
         assert_eq!(check(periods)["execution"]["status"], "needs_context");
+    }
+
+    const WTS_CASES: &str = include_str!("../../../../contracts/strategy/fixtures/wts-compatibility-cases.json");
+
+    #[test]
+    fn wts_compatibility_matches_every_shared_fixture_case() {
+        let fixture: Value = serde_json::from_str(WTS_CASES).unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10, "fixture must keep its measured breadth");
+        let mut failures = Vec::new();
+        for case in cases {
+            let id = case["id"].as_str().unwrap();
+            let mut input = request(case["yaml"].as_str().unwrap());
+            input.validation_mode = String::new();
+            input.context = json!({"market": case["market"]});
+            let result = check(input);
+            if case["expected_status"] == "document_invalid" {
+                // Rejected by the strict document check before any WTS verdict exists.
+                if result["document"]["valid"] != false || result["document"]["first_error"]["code"] != case["expected_code"] || result.get("wts_compatibility").is_some() {
+                    failures.push(format!("{id}: want document_invalid/{} got {result}", case["expected_code"]));
+                }
+                continue;
+            }
+            let wts = &result["wts_compatibility"];
+            let status = wts["status"].as_str().unwrap_or("missing");
+            let issues = if status == "incompatible" { &wts["blockers"] } else { &wts["warnings"] };
+            let code = issues.as_array().and_then(|list| list.first()).and_then(|issue| issue["code"].as_str()).unwrap_or("");
+            if status != case["expected_status"] || code != case["expected_code"].as_str().unwrap() || wts["signal_timeframe"] != case["signal_timeframe"] {
+                failures.push(format!("{id}: got {status}/{code}/{} want {}/{}/{} :: {wts} :: {}", wts["signal_timeframe"], case["expected_status"], case["expected_code"], case["signal_timeframe"], result["document"]));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn wts_compatibility_is_omitted_for_invalid_documents_and_unaffected_by_execution_context() {
+        let invalid = check(request("metadata: {name: [wrong]}"));
+        assert!(invalid.get("wts_compatibility").is_none(), "{invalid}");
+        let valid = check(request(SOURCE));
+        assert_eq!(valid["wts_compatibility"]["signal_timeframe"], "1m", "context interval is the fallback");
+        assert_eq!(valid["wts_compatibility"]["warnings"][0]["code"], "WTS_SIGNAL_TIMEFRAME_UNSPECIFIED");
+        assert_eq!(valid["execution"]["status"], "supported");
     }
 
     #[test]

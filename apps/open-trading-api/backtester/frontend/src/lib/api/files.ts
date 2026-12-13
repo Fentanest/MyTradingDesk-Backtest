@@ -51,13 +51,14 @@ export async function checkStrategyFile(
   mode: "document" | "execution",
   target: "rust" | "lean",
   contextJSON: string,
+  signal?: AbortSignal,
 ): Promise<import("@/types/file").StrategyCheckResult> {
   const form = new FormData();
   form.append("file", new Blob([yaml], { type: "application/yaml" }), "strategy.kis.yaml");
   form.append("validation_mode", mode);
   form.append("target", target);
   form.append("context", contextJSON);
-  const response = await apiPostForm<{ data: import("@/types/file").StrategyCheckResult }>("/api/files/validate", form);
+  const response = await apiPostForm<{ data: import("@/types/file").StrategyCheckResult }>("/api/files/validate", form, signal);
   return response.data;
 }
 
@@ -69,17 +70,17 @@ export function createStrategyValidationSession(request = checkStrategyFile) {
   ), byte => byte.toString(16).padStart(2, "0")).join("");
   return {
     invalidate() { sequence += 1; },
-    async check(yaml: string, mode: "document" | "execution", target: "rust" | "lean", context: import("@/types/file").StrategyCheckContext = {}) {
+    async check(yaml: string, mode: "document" | "execution", target: "rust" | "lean", context: import("@/types/file").StrategyCheckContext = {}, signal?: AbortSignal) {
       const current = ++sequence;
       const contextJSON = JSON.stringify(context);
       const [sourceHash, contextHash] = await Promise.all([hash(yaml), hash(contextJSON)]);
       if (current !== sequence) return null;
       try {
-        const result = await request(yaml, mode, target, contextJSON);
+        const result = await request(yaml, mode, target, contextJSON, signal);
         if (current !== sequence || result.source_hash !== sourceHash || result.context_hash !== contextHash) return null;
         return result;
       } catch {
-        if (current !== sequence) return null;
+        if (current !== sequence || signal?.aborted) return null;
         return { source_hash: sourceHash, context_hash: contextHash, document: null,
           execution: { target, status: "unavailable" as const,
             first_error: { code: "CHECK_UNAVAILABLE", path: "", message: "검사에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요." } } };

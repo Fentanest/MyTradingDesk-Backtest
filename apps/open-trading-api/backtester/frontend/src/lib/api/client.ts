@@ -108,11 +108,12 @@ export async function apiDelete<T>(
   return handleResponse<T>(res);
 }
 
-export async function apiPostForm<T>(path: string, formData: FormData): Promise<T> {
+export async function apiPostForm<T>(path: string, formData: FormData, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${inferApiBase(API_BASE, DEFAULT_API_PORT)}${path}`, {
     method: "POST",
     headers: mergeHeaders(false),
     body: formData,
+    signal,
   });
   return handleResponse<T>(res);
 }

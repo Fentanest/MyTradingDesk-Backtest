@@ -1,0 +1,136 @@
+{
+  "version": 1,
+  "description": "BT 편집기 WTS 호환성 사전 검사와 WTS 실제 워치봇 규칙의 공유 벡터. BT·WTS 바이트 동일.",
+  "cases": [
+    {
+      "id": "daily-sma-cross",
+      "description": "일봉 이동평균 교차 — 호환",
+      "market": "kr",
+      "signal_timeframe": "1d",
+      "yaml": "version: \"1.0\"\nmetadata:\n  name: daily_sma_cross\nstrategy:\n  id: daily_sma_cross\n  indicators:\n    - {id: sma, alias: fast, params: {period: 5}}\n    - {id: sma, alias: slow, params: {period: 20}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: fast, operator: cross_above, compare_to: slow}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: fast, operator: cross_below, compare_to: slow}\nwatch_bot:\n  signal_timeframe: 1d\n\n",
+      "expected_status": "compatible",
+      "expected_code": "",
+      "wts_accepts": true
+    },
+    {
+      "id": "daily-rsi",
+      "description": "일봉 RSI — 호환",
+      "market": "kr",
+      "signal_timeframe": "1d",
+      "yaml": "version: \"1.0\"\nmetadata:\n  name: daily_rsi\nstrategy:\n  id: daily_rsi\n  indicators:\n    - {id: rsi, alias: r, params: {period: 14}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: r, operator: less_than, value: 30}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: r, operator: greater_than, value: 70}\nwatch_bot:\n  signal_timeframe: 1d\n\n",
+      "expected_status": "compatible",
+      "expected_code": "",
+      "wts_accepts": true
+    },
+    {
+      "id": "minute-pb134-obv-rsidiv-higher-ema",
+      "description": "3분봉 obv + rsi_divergence + higher_tf_ema(group_bars 5, period 20) — #134 PB 호환",
+      "market": "kr",
+      "signal_timeframe": "3m",
+      "yaml": "version: \"1.0\"\nmetadata:\n  name: minute_pb134\nstrategy:\n  id: minute_pb134\n  indicators:\n    - {id: obv, alias: flow}\n    - {id: rsi_divergence, alias: rsi_div, params: {period: 14, pivot_span: 3, lookback_bars: 20}}\n    - {id: higher_tf_ema, alias: higher_trend, params: {group_bars: 5, period: 20}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: rsi_div, indicator_output: bull, operator: greater_than, value: 0.5}\n      - {indicator: close, operator: greater_than, compare_to: higher_trend}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: rsi_div, indicator_output: bear, operator: greater_than, value: 0.5}\nwatch_bot:\n  signal_timeframe: 3m\n\n",
+      "expected_status": "compatible",
+      "expected_code": "",
+      "wts_accepts": true
+    },
+    {
+      "id": "daily-five-axis",
+      "description": "S1-C1 5축(groups·negate·between·temporal·rising·weekday) — 호환",
+      "market": "kr",
+      "signal_timeframe": "1d",
+      "yaml": "version: \"1.0\"\nmetadata:\n  name: five_axis\nstrategy:\n  id: five_axis\n  indicators:\n    - {id: rsi, alias: r, params: {period: 14}}\n    - {id: sma, alias: ma, params: {period: 20}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: r, operator: between, compare_low: 30, compare_high: 60}\n      - {indicator: ma, operator: rising, lookback_bars: 3}\n      - {indicator: weekday, operator: less_than, value: 5}\n      - {indicator: r, operator: greater_than, value: 20, temporal: {kind: within_bars, bars: 3}}\n    groups:\n      - logic: OR\n        negate: true\n        conditions:\n          - {indicator: r, operator: greater_than, value: 80}\n          - {indicator: close, operator: less_than, compare_to: ma}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: r, operator: greater_than, value: 70}\nwatch_bot:\n  signal_timeframe: 1d\n\n",
+      "expected_status": "compatible",
+      "expected_code": "",
+      "wts_accepts": true
+    },
+    {
+      "id": "daily-profit-protect-trailing-regime",
+      "description": "유효한 profit_protect/trailing_stop/regime_guard — 호환",
+      "market": "kr",
+      "signal_timeframe": "1d",
+      "yaml": "version: \"1.0\"\nmetadata:\n  name: risk_ok\nstrategy:\n  id: risk_ok\n  indicators:\n    - {id: rsi, alias: r, params: {period: 14}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: r, operator: less_than, value: 30}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: r, operator: greater_than, value: 70}\nrisk:\n  stop_loss: {enabled: true, percent: 3.0}\n  profit_protect: {enabled: true, activation_profit_pct: 5.0, protect_profit_pct: 2.0}\n  trailing_stop: {enabled: true, percent: 2.0}\n  regime_guard: {enabled: true, bull_floor: 40, regime_lookback: 8, rsi_period: 14, trend_period: 20, bull_sell_fraction: 0.5}\nwatch_bot:\n  signal_timeframe: 1d\n\n",
+      "expected_status": "compatible",
+      "expected_code": "",
+      "wts_accepts": true
+    },
+    {
+      "id": "warn-signal-timeframe-missing",
+      "description": "watch_bot.signal_timeframe 미지정 — 경고(1d 기준)",
+      "market": "kr",
+      "signal_timeframe": "1d",
+      "yaml": "version: \"1.0\"\nmetadata:\n  name: no_tf\nstrategy:\n  id: no_tf\n  indicators:\n    - {id: rsi, alias: r, params: {period: 14}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: r, operator: less_than, value: 30}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: r, operator: greater_than, value: 70}\n\n",
+      "expected_status": "warning",
+      "expected_code": "WTS_SIGNAL_TIMEFRAME_UNSPECIFIED",
+      "wts_accepts": true
+    },
+    {
+      "id": "warn-daily-ma-over-240",
+      "description": "일봉 이동평균 기간 250 > 240 — WTS 보유 데이터 범위 경고(차단 아님)",
+      "market": "kr",
+      "signal_timeframe": "1d",
+      "yaml": "version: \"1.0\"\nmetadata:\n  name: ma250\nstrategy:\n  id: ma250\n  indicators:\n    - {id: sma, alias: fast, params: {period: 5}}\n    - {id: sma, alias: slow, params: {period: 250}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: fast, operator: cross_above, compare_to: slow}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: fast, operator: cross_below, compare_to: slow}\nwatch_bot:\n  signal_timeframe: 1d\n\n",
+      "expected_status": "warning",
+      "expected_code": "DAILY_MA_PERIOD_EXCEEDED",
+      "wts_accepts": true
+    },
+    {
+      "id": "block-minute-kama-unconfirmed",
+      "description": "분봉 kama — 수렴 범위 미확인(WTS 차단, BT 전체 이력은 실행 가능)",
+      "market": "kr",
+      "signal_timeframe": "1m",
+      "yaml": "version: \"1.0\"\nmetadata:\n  name: kama1m\nstrategy:\n  id: kama1m\n  indicators:\n    - {id: kama, alias: k, params: {period: 10}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: close, operator: greater_than, compare_to: k}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: close, operator: less_than, compare_to: k}\nwatch_bot:\n  signal_timeframe: 1m\n\n",
+      "expected_status": "incompatible",
+      "expected_code": "MINUTE_REPRODUCIBILITY",
+      "wts_accepts": false
+    },
+    {
+      "id": "block-minute-higher-tf-group-too-long",
+      "description": "3분봉 higher_tf_ema group_bars 200(600분) > 최단 거래일 — 차단",
+      "market": "kr",
+      "signal_timeframe": "3m",
+      "yaml": "version: \"1.0\"\nmetadata:\n  name: htf_long\nstrategy:\n  id: htf_long\n  indicators:\n    - {id: obv, alias: flow}\n    - {id: rsi_divergence, alias: rsi_div, params: {period: 14, pivot_span: 3, lookback_bars: 20}}\n    - {id: higher_tf_ema, alias: higher_trend, params: {group_bars: 200, period: 20}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: rsi_div, indicator_output: bull, operator: greater_than, value: 0.5}\n      - {indicator: close, operator: greater_than, compare_to: higher_trend}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: rsi_div, indicator_output: bear, operator: greater_than, value: 0.5}\nwatch_bot:\n  signal_timeframe: 3m\n\n",
+      "expected_status": "incompatible",
+      "expected_code": "MINUTE_REPRODUCIBILITY",
+      "wts_accepts": false
+    },
+    {
+      "id": "block-minute-max-bars",
+      "description": "1분봉 sma 기간 5000 — 예열 봉 수가 MAX_BARS 초과, 차단",
+      "market": "kr",
+      "signal_timeframe": "1m",
+      "yaml": "version: \"1.0\"\nmetadata:\n  name: big1m\nstrategy:\n  id: big1m\n  indicators:\n    - {id: sma, alias: fast, params: {period: 5}}\n    - {id: sma, alias: slow, params: {period: 5000}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: fast, operator: cross_above, compare_to: slow}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: fast, operator: cross_below, compare_to: slow}\nwatch_bot:\n  signal_timeframe: 1m\n\n",
+      "expected_status": "incompatible",
+      "expected_code": "MINUTE_REPRODUCIBILITY",
+      "wts_accepts": false
+    },
+    {
+      "id": "block-unsupported-indicator",
+      "description": "지원하지 않는 지표 ID — 차단",
+      "market": "kr",
+      "signal_timeframe": "1d",
+      "yaml": "version: \"1.0\"\nmetadata:\n  name: unsupported\nstrategy:\n  id: unsupported\n  indicators:\n    - {id: made_up_indicator, alias: r, params: {period: 14}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: r, operator: less_than, value: 30}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: r, operator: greater_than, value: 70}\nwatch_bot:\n  signal_timeframe: 1d\n\n",
+      "expected_status": "incompatible",
+      "expected_code": "INDICATOR_UNSUPPORTED",
+      "wts_accepts": false
+    },
+    {
+      "id": "block-overnight-false-without-time-stop",
+      "description": "allow_overnight: false + 강제 청산 시각 없음 — 차단",
+      "market": "kr",
+      "signal_timeframe": "1m",
+      "yaml": "version: \"1.0\"\nmetadata:\n  name: overnight\nstrategy:\n  id: overnight\n  indicators:\n    - {id: rsi, alias: r, params: {period: 14}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: r, operator: less_than, value: 30}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: r, operator: greater_than, value: 70}\nwatch_bot:\n  signal_timeframe: 1m\n  time_window:\n    allow_overnight: false\n\n",
+      "expected_status": "incompatible",
+      "expected_code": "RISK_POLICY_UNRESOLVED",
+      "wts_accepts": false
+    },
+    {
+      "id": "block-profit-protect-not-below-activation",
+      "description": "profit_protect 보호 수익률 >= 활성 수익률 — 문서 단계에서 거절(wts_compatibility 없음), WTS도 거절",
+      "market": "kr",
+      "signal_timeframe": "1d",
+      "yaml": "version: \"1.0\"\nmetadata:\n  name: pp_bad\nstrategy:\n  id: pp_bad\n  indicators:\n    - {id: rsi, alias: r, params: {period: 14}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: r, operator: less_than, value: 30}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: r, operator: greater_than, value: 70}\nrisk:\n  stop_loss: {enabled: true, percent: 3.0}\n  profit_protect: {enabled: true, activation_profit_pct: 5.0, protect_profit_pct: 5.0}\n  trailing_stop: {enabled: true, percent: 2.0}\n  regime_guard: {enabled: true, bull_floor: 40, regime_lookback: 8, rsi_period: 14, trend_period: 20, bull_sell_fraction: 0.5}\nwatch_bot:\n  signal_timeframe: 1d\n\n",
+      "expected_status": "document_invalid",
+      "expected_code": "RISK_FIELD_INVALID",
+      "wts_accepts": false
+    }
+  ]
+}
