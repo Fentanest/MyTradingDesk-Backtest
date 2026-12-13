@@ -5236,6 +5236,8 @@ pub(crate) fn recover_manual_retry(
 }
 
 fn save_update_state(data_root: &str, st: &UsUpdateState) {
+    #[cfg(test)]
+    DAILY_RETRY_SAVE_THREADS.lock().unwrap().entry(data_root.to_string()).or_default().push(std::thread::current().id());
     crate::candle_trash::checkpoint_scope(|| {
     let mut clean = st.clone();
     if let Err(e) = scrub_retired_update(data_root, &mut clean) { tracing::warn!("US checkpoint unavailable: {e}"); return; }
@@ -6080,6 +6082,10 @@ const DAILY_RETRY_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::fro
 
 #[cfg(test)]
 pub(crate) static DAILY_RETRY_FLUSHES: LazyLock<std::sync::Mutex<HashMap<String, usize>>> =
+    LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) static DAILY_RETRY_SAVE_THREADS: LazyLock<std::sync::Mutex<HashMap<String, Vec<std::thread::ThreadId>>>> =
     LazyLock::new(Default::default);
 
 /// `daily_retries` positions keyed by (symbol, trading_date) so promotion and

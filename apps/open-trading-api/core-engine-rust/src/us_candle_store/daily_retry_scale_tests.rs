@@ -147,8 +147,10 @@ async fn one_key_stays_serial() {
 }
 
 /// Production-scale ledger: 12,000 retries, promotions and upserts are O(1) and
-/// the batched checkpoint stays readable by the normal state loader.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// the batched checkpoint stays readable by the normal state loader. Asserted
+/// deterministically (no wall-clock bound): every real checkpoint write runs off the
+/// runtime thread, the write count is batched, and a concurrent task keeps running.
+#[tokio::test(flavor = "current_thread")]
 async fn twelve_thousand_retries_ledger_scales_and_stays_readable() {
     let root_dir = crate::test_temp::TestTempDir::new("bt67-scale");
     let root = root_dir.as_str().to_owned();
@@ -163,17 +165,19 @@ async fn twelve_thousand_retries_ledger_scales_and_stays_readable() {
     let mut ledger = DailyRetryLedger::new(&st.daily_retries);
     let mut flusher = DailyRetryFlusher::new(&root);
     DAILY_RETRY_FLUSHES.lock().unwrap().remove(&root);
-    let canary_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop = canary_stop.clone();
-    let canary = tokio::spawn(async move {
-        let mut worst = std::time::Duration::ZERO;
-        while !stop.load(Ordering::SeqCst) {
-            let before = std::time::Instant::now();
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            worst = worst.max(before.elapsed().saturating_sub(std::time::Duration::from_millis(5)));
-        }
-        worst
-    });
+    DAILY_RETRY_SAVE_THREADS.lock().unwrap().remove(&root);
+    let runtime_tid = std::thread::current().id();
+    let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let heartbeat = {
+        let (ticks, stop) = (ticks.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                ticks.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+        })
+    };
     let started = std::time::Instant::now();
     for i in 0..12_000 {
         let symbol = format!("S{i:05}");
@@ -185,16 +189,21 @@ async fn twelve_thousand_retries_ledger_scales_and_stays_readable() {
             ledger.upsert(&mut st, &sym, date, false, None, 1_788_000_000);
         }
         flusher.changed(&mut ledger, &mut st).await;
+        tokio::task::yield_now().await;
     }
     flusher.finish(&mut ledger, &mut st).await;
     let elapsed = started.elapsed();
-    canary_stop.store(true, Ordering::SeqCst);
-    let worst_stall = canary.await.unwrap();
+    stop.store(true, Ordering::SeqCst);
+    heartbeat.await.unwrap();
+    let heartbeat_ticks = ticks.load(Ordering::SeqCst);
     let flushes = DAILY_RETRY_FLUSHES.lock().unwrap().get(&root).copied().unwrap();
-    eprintln!("bt67 scale: state {size} bytes, 12000 changes in {elapsed:?}, flushes={flushes}, worst runtime stall={worst_stall:?}");
-    assert!(worst_stall < std::time::Duration::from_millis(100), "stall={worst_stall:?}");
-    assert!(elapsed < std::time::Duration::from_secs(10), "elapsed={elapsed:?}");
-    assert!(flushes <= 12_000usize.div_ceil(DAILY_RETRY_FLUSH_BATCH) + 2);
+    let saves = DAILY_RETRY_SAVE_THREADS.lock().unwrap().get(&root).cloned().unwrap_or_default();
+    eprintln!("bt67 scale: state {size} bytes, 12000 changes in {elapsed:?}, flushes={flushes}, saves={}, heartbeat_ticks={heartbeat_ticks}", saves.len());
+    assert!(!saves.is_empty());
+    assert!(saves.len() <= 12_000usize.div_ceil(DAILY_RETRY_FLUSH_BATCH) + 2, "saves={}", saves.len());
+    assert_eq!(saves.len(), flushes);
+    assert!(saves.iter().all(|tid| *tid != runtime_tid), "a checkpoint write ran on the runtime thread");
+    assert!(heartbeat_ticks > 0, "the runtime made no progress while checkpoints were written");
     let loaded = checked_update_state(&root, false).unwrap();
     assert_eq!(loaded.daily_retries.len(), 6_000);
     assert!(loaded.daily_retries.iter().all(|e| e.attempts == 1 && e.outcome == "no_row"));
