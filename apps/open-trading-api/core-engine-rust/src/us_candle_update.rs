@@ -1742,7 +1742,7 @@ async fn run_inner<E: Executor>(
     st.current.clear();
     // unresolved_count feeds coverage_complete below; compute it without the full
     // checkpoint so the run end writes exactly once.
-    scrub_retired_update(root, st)?;
+    crate::candle_trash::checkpoint_scope(|| scrub_retired_update(root, st))?;
     parallel_update::prune_unvisited_superseded_minute_carry(st);
     parallel_update::sync_isolated_summary(st);
     st.coverage_complete = !legs.is_empty()
@@ -4195,9 +4195,32 @@ mod tests {
             stored_hash: None, allowed: BTreeSet::new(), missing: BTreeSet::from(["2026".into()]),
             campaign_id: "older-campaign".into(), error_class: "old".into(),
         });
+        // (c') not insert-eligible (W, no KIS, MissingRetryable) yet a cached record
+        // from an earlier campaign exists: it must still be read and cleared once healed.
+        let stale = bt120_period_leg("STALE", "W", &[]);
+        let mut item = bt120_settled(&st, &stale, 2);
+        item.state.coverage_state = Coverage::MissingRetryable;
+        st.isolated.insert(key(&stale), item);
+        st.period_exhausted.insert("STALE:W".into(), crate::candle_store::period_completion::PeriodExhaustion {
+            stored_hash: None, allowed: BTreeSet::new(), missing: BTreeSet::from(["2003-W01".into()]),
+            campaign_id: "older-campaign".into(), error_class: "old".into(),
+        });
+        // (e) one LS attempt and a gap-state with bad rows, but nothing is missing so
+        // gap_only is false: the existing record must be kept, not cleared.
+        let kept = bt120_period_leg("KEEP", "W", &[]);
+        let mut item = bt120_settled(&st, &kept, 1);
+        item.state.coverage_state = Coverage::ProviderGapUnhandled;
+        item.state.provider_bad_rows = vec![st.isolated[&key(&gap)].state.provider_bad_rows[0].clone()];
+        st.isolated.insert(key(&kept), item);
+        st.period_exhausted.insert("KEEP:W".into(), crate::candle_store::period_completion::PeriodExhaustion {
+            stored_hash: None, allowed: BTreeSet::new(), missing: BTreeSet::from(["2003-W01".into()]),
+            campaign_id: "older-campaign".into(), error_class: "kept".into(),
+        });
         bt120_reset_reads();
         period_completion::record_exhausted(&root, &mut st);
-        assert_eq!(bt120_reads(), 3, "gap, manual retry and healed read; complete does not");
+        assert_eq!(bt120_reads(), 5, "gap, manual retry, healed, stale and kept read; complete does not");
+        assert!(!st.period_exhausted.contains_key("STALE:W"));
+        assert_eq!(st.period_exhausted["KEEP:W"].error_class, "kept");
         assert_eq!(st.period_exhausted["005930:W"].error_class, "provider_row_excluded");
         assert_eq!(st.period_exhausted["MAN:Y"].error_class, "provider_deterministic");
         assert!(!st.period_exhausted.contains_key("HEAL:Y"));
@@ -4220,7 +4243,8 @@ mod tests {
         result.unwrap();
         assert!(st.finished_at.is_some() && st.coverage_complete, "{st:?}");
         assert_eq!((st.unresolved_count, st.stopped_because.as_str()), (0, "finished"));
-        // Leg-time checkpoints (4 today) plus exactly one at run end; a duplicate end persist makes it 6.
+        // Measured: 4 persists while the single leg runs/settles + 1 run-end persist = 5;
+        // a duplicate run-end persist makes it 6.
         assert_eq!(metrics.checkpoint_writes, 5, "{metrics:?}");
         let stored: UsUpdateState =
             serde_json::from_slice(&std::fs::read(update_state_path(&root)).unwrap()).unwrap();
