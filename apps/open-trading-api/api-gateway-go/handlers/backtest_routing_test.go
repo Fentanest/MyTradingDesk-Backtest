@@ -121,3 +121,44 @@ func TestBT108MinuteDivergenceAutomaticallyRoutesToRust(t *testing.T) {
 		}
 	}
 }
+
+func TestS2DSearchRequestsRouteToRustAndRefuseLean(t *testing.T) {
+	routed := func(extra map[string]any) bool {
+		payload := map[string]any{"symbols": []string{"005930"}, "market": "kr", "interval": "1d", "strategy_id": "x"}
+		for k, v := range extra {
+			payload[k] = v
+		}
+		body, _ := json.Marshal(payload)
+		return backtestUsesStageRuntime(body, nil)
+	}
+	for name, extra := range map[string]map[string]any{
+		"grid":      {"parameter_grid": map[string]any{"fast": []int{3, 5}}},
+		"walk":      {"walk_forward": map[string]any{"mode": "rolling", "folds": 3}},
+		"objective": {"optimization_objective": "sortino"},
+	} {
+		if !routed(extra) {
+			t.Fatalf("%s must route to Rust automatically", name)
+		}
+		lean := map[string]any{"engine": "lean"}
+		for k, v := range extra {
+			lean[k] = v
+		}
+		body, _ := json.Marshal(lean)
+		if backtestSearchRejection(body) == "" {
+			t.Fatalf("%s with engine=lean must be refused", name)
+		}
+	}
+	if routed(map[string]any{"parameter_grid": map[string]any{}, "optimization_objective": nil}) {
+		t.Fatal("empty search fields must not force Rust")
+	}
+	for _, objective := range []string{"alpha", ""} {
+		body, _ := json.Marshal(map[string]any{"optimization_objective": objective})
+		if backtestSearchRejection(body) == "" {
+			t.Fatalf("unknown objective %q must be refused with 400", objective)
+		}
+	}
+	body, _ := json.Marshal(map[string]any{"optimization_objective": "calmar", "engine": "rust"})
+	if backtestSearchRejection(body) != "" {
+		t.Fatal("known objective with engine=rust must pass")
+	}
+}

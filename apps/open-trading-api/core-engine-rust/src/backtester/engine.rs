@@ -414,6 +414,7 @@ pub fn run_with_series(
         open_positions,
         validation,
         grid_search: None,
+        walk_forward: None,
         fee_schedule: req.fee_schedule.clone(),
         membership_mode: req.membership_mode.clone(),
         membership_evidence: req.membership_evidence.clone(),

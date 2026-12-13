@@ -92,6 +92,12 @@ pub(crate) struct BacktestRunRequest {
     /// Deterministic Cartesian parameter grid. Empty keeps a single run.
     #[serde(default)]
     pub(crate) parameter_grid: BTreeMap<String, Vec<Value>>,
+    /// sharpe(기본) | sortino | calmar | total_return | profit_factor. 모르는 값은 거절한다.
+    #[serde(default)]
+    pub(crate) optimization_objective: Option<String>,
+    /// 구간별 재최적화 워크포워드. 생략하면 켜지지 않는다.
+    #[serde(default)]
+    pub(crate) walk_forward: Option<backtester::optimization::WalkForwardRequest>,
     #[serde(default = "default_grid_candidates")]
     pub(crate) max_grid_candidates: usize,
     #[serde(default = "default_grid_parallelism")]
@@ -320,6 +326,7 @@ pub(crate) async fn backtest_run(
         "broker": req.broker, "commission_rate": req.commission_rate,
         "tax_rate": req.tax_rate, "slippage": req.slippage,
         "param_overrides": req.param_overrides, "parameter_grid": req.parameter_grid,
+        "optimization_objective": req.optimization_objective, "walk_forward": req.walk_forward,
         "oos_fraction": req.oos_fraction, "bootstrap_samples": req.bootstrap_samples,
         "validation_seed": req.validation_seed, "max_volume_participation_pct": req.max_volume_participation_pct,
         "membership_mode": req.membership_mode, "portfolio_allocation": req.portfolio_allocation,
@@ -436,6 +443,22 @@ pub(crate) async fn backtest_run(
             return Json(json!({"success": false, "message": OOS_FRACTION_INVALID}));
         }
     }
+    let objective = match backtester::optimization::Objective::parse(req.optimization_objective.as_deref()) {
+        Ok(objective) => objective,
+        Err(error) => return optimization_rejection(error),
+    };
+    let walk_forward = match req.walk_forward.as_ref().map(backtester::optimization::validate_walk_forward).transpose() {
+        Ok(spec) => spec,
+        Err(error) => return optimization_rejection(error),
+    };
+    if let Err(error) = backtester::optimization::validate_risk_overrides(
+        req.param_overrides
+            .iter()
+            .map(|(key, value)| (key, vec![value]))
+            .chain(req.parameter_grid.iter().map(|(key, values)| (key, values.iter().collect()))),
+    ) {
+        return optimization_rejection(error);
+    }
     if req.portfolio_allocation == "equal_rebalance"
         && req.rebalance_every_bars.unwrap_or_default() == 0
     {
@@ -501,15 +524,10 @@ pub(crate) async fn backtest_run(
         }
     };
 
-    if !yaml_content.is_empty() {
-        if !req.parameter_grid.is_empty() {
-            return Json(json!({
-                "success": false,
-                "message": "설정값 탐색에는 저장된 전략이 필요합니다. 저장된 전략을 선택해 주세요."
-            }));
-        }
+    // 인라인 YAML 과 저장 전략은 같은 탐색 경로(그리드·risk.* 오버라이드·워크포워드)를 탄다.
+    let strategy_doc = if !yaml_content.is_empty() {
         let yaml_for_parse = req.yaml_content.clone();
-        let strategy_doc = match tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(move || {
             parser::parse_yaml_str(&yaml_for_parse).map_err(|err| err.to_string())
         })
         .await
@@ -520,68 +538,27 @@ pub(crate) async fn backtest_run(
                 "success": false,
                 "message": format!("전략 파일을 읽는 중 작업이 중단되었습니다. 잠시 후 다시 시도해 주세요. ({error})")
             })),
-        };
-        let (buy, sell, graph_plan) = match prepare_risk_strategy_on(&strategy_doc, &req.param_overrides, &req.interval, &req.risk_policy, &market.to_ascii_lowercase(), req.venue.as_deref()) {
-            Ok(prepared) => prepared,
-            Err(message) => return preflight_rejection(&message),
-        };
-        if let Some(message) = session_context_rejection(graph_plan.as_ref(), req.session.as_deref()) {
-            return Json(json!({"success": false, "message": message}));
         }
-
-        let request = backtester::RunRequest {
-        provider_gap_context: None,
-            bar_settlements: BTreeMap::new(),
-            krx_instruments: krx_instruments.clone(),
-            strategy_id: if req.strategy_id.trim().is_empty() {
-                format!("inline:{}", strategy_doc.metadata.name)
-            } else {
-                req.strategy_id.trim().to_string()
-            },
-            strategy_name: strategy_doc.metadata.name.clone(),
-            symbols: req.symbols.clone(),
-            start_date: req.start_date.clone(),
-            end_date: req.end_date.clone(),
-            interval: req.interval.clone(),
-            market: market.to_ascii_lowercase(),
-            session: req.session.clone(),
-            venue: req.venue.clone(),
-            initial_capital: req.initial_capital,
-            commission_rate: 0.0,
-            tax_rate: 0.0,
-            slippage: costs.slippage,
-            costs: Some(costs.clone()),
-            oos_fraction: req.oos_fraction,
-            bootstrap_samples: req.bootstrap_samples,
-            validation_seed: req.validation_seed,
-            ruin_fraction: req.ruin_fraction,
-            max_volume_participation_pct: req.max_volume_participation_pct,
-            fee_schedule: Some(costs.fee_schedule.clone()),
-            fill_model: req.fill_model.clone(),
-            book_snapshots: req.book_snapshots.clone(),
-            portfolio_allocation: req.portfolio_allocation.clone(),
-            rebalance_every_bars: req.rebalance_every_bars,
-            membership_mode: req.membership_mode.clone(),
-            membership_evidence: membership_evidence.clone(),
-            feature_observations: req.feature_observations.clone(),
-            cancel_token: None,
-        };
-        return enqueue_backtest_job(state, request, buy, sell, graph_plan, input_settings);
-    }
-
-    let state_for_strategy = Arc::clone(&state);
-    let strategy_id_for_read = req.strategy_id.clone();
-    let strategy_doc = match tokio::task::spawn_blocking(move || {
-        load_strategy_doc(&state_for_strategy, &strategy_id_for_read).map_err(|err| err.to_string())
-    })
-    .await
-    {
-        Ok(Ok(doc)) => doc,
-        Ok(Err(message)) => return strategy_read_rejection(&message),
-        Err(error) => return Json(json!({
-            "success": false,
-            "message": format!("전략 파일을 읽는 중 작업이 중단되었습니다. 잠시 후 다시 시도해 주세요. ({error})")
-        })),
+    } else {
+        let state_for_strategy = Arc::clone(&state);
+        let strategy_id_for_read = req.strategy_id.clone();
+        match tokio::task::spawn_blocking(move || {
+            load_strategy_doc(&state_for_strategy, &strategy_id_for_read).map_err(|err| err.to_string())
+        })
+        .await
+        {
+            Ok(Ok(doc)) => doc,
+            Ok(Err(message)) => return strategy_read_rejection(&message),
+            Err(error) => return Json(json!({
+                "success": false,
+                "message": format!("전략 파일을 읽는 중 작업이 중단되었습니다. 잠시 후 다시 시도해 주세요. ({error})")
+            })),
+        }
+    };
+    let strategy_id = if !req.strategy_id.trim().is_empty() {
+        req.strategy_id.trim().to_string()
+    } else {
+        format!("inline:{}", strategy_doc.metadata.name)
     };
     let candidate_params = match expand_parameter_grid(
         &req.param_overrides,
@@ -591,78 +568,29 @@ pub(crate) async fn backtest_run(
         Ok(rows) => rows,
         Err(message) => return preflight_rejection(&message),
     };
-    if candidate_params.len() > 1 {
-        if req.oos_fraction.is_none() {
-            return Json(json!({
-                "success": false,
-                "message": "설정값 탐색에 사용할 검증 구간 비율을 지정해 주세요."
-            }));
-        }
-        let mut prepared = Vec::with_capacity(candidate_params.len());
-        for params in candidate_params {
-            let (buy, sell, graph_plan) = match prepare_risk_strategy_on(&strategy_doc, &params, &req.interval, &req.risk_policy, &market.to_ascii_lowercase(), req.venue.as_deref()) {
-                Ok(prepared) => prepared,
-                Err(message) => return preflight_rejection(&message),
-            };
-            if let Some(message) = session_context_rejection(graph_plan.as_ref(), req.session.as_deref()) {
-                return Json(json!({"success": false, "message": message}));
-            }
-            prepared.push((params, buy, sell, graph_plan));
-        }
-        let request = backtester::RunRequest {
-        provider_gap_context: None,
-            bar_settlements: BTreeMap::new(),
-            krx_instruments: krx_instruments.clone(),
-            strategy_id: req.strategy_id.trim().to_string(),
-            strategy_name: strategy_doc.metadata.name.clone(),
-            symbols: req.symbols.clone(),
-            start_date: req.start_date.clone(),
-            end_date: req.end_date.clone(),
-            interval: req.interval.clone(),
-            market: market.to_ascii_lowercase(),
-            session: req.session.clone(),
-            venue: req.venue.clone(),
-            initial_capital: req.initial_capital,
-            commission_rate: 0.0,
-            tax_rate: 0.0,
-            slippage: costs.slippage,
-            costs: Some(costs.clone()),
-            oos_fraction: req.oos_fraction,
-            bootstrap_samples: req.bootstrap_samples,
-            validation_seed: req.validation_seed,
-            ruin_fraction: req.ruin_fraction,
-            max_volume_participation_pct: req.max_volume_participation_pct,
-            fee_schedule: Some(costs.fee_schedule.clone()),
-            membership_mode: req.membership_mode.clone(),
-            fill_model: req.fill_model.clone(),
-            book_snapshots: req.book_snapshots.clone(),
-            portfolio_allocation: req.portfolio_allocation.clone(),
-            rebalance_every_bars: req.rebalance_every_bars,
-            membership_evidence,
-            feature_observations: req.feature_observations.clone(),
-            cancel_token: None,
-        };
-        return enqueue_backtest_grid_job(
-            state,
-            request,
-            prepared,
-            req.max_grid_parallelism.clamp(1, 4),
-            input_settings,
-        );
+    let search = walk_forward.is_some() || candidate_params.len() > 1;
+    if search && walk_forward.is_none() && req.oos_fraction.is_none() {
+        return Json(json!({
+            "success": false,
+            "message": "설정값 탐색에 사용할 검증 구간 비율을 지정해 주세요."
+        }));
     }
-    let params = candidate_params.into_iter().next().unwrap_or_default();
-    let (buy, sell, graph_plan) = match prepare_risk_strategy_on(&strategy_doc, &params, &req.interval, &req.risk_policy, &market.to_ascii_lowercase(), req.venue.as_deref()) {
-        Ok(prepared) => prepared,
-        Err(message) => return preflight_rejection(&message),
-    };
-    if let Some(message) = session_context_rejection(graph_plan.as_ref(), req.session.as_deref()) {
-        return Json(json!({"success": false, "message": message}));
+    let mut prepared = Vec::with_capacity(candidate_params.len());
+    for params in candidate_params {
+        let (buy, sell, graph_plan) = match prepare_candidate(&strategy_doc, &params, &req.interval, &req.risk_policy, &market.to_ascii_lowercase(), req.venue.as_deref()) {
+            Ok(prepared) => prepared,
+            Err(message) => return preflight_rejection(&message),
+        };
+        if let Some(message) = session_context_rejection(graph_plan.as_ref(), req.session.as_deref()) {
+            return Json(json!({"success": false, "message": message}));
+        }
+        prepared.push((params, buy, sell, graph_plan));
     }
     let request = backtester::RunRequest {
         provider_gap_context: None,
-            bar_settlements: BTreeMap::new(),
-            krx_instruments: krx_instruments.clone(),
-        strategy_id: req.strategy_id.trim().to_string(),
+        bar_settlements: BTreeMap::new(),
+        krx_instruments: krx_instruments.clone(),
+        strategy_id,
         strategy_name: strategy_doc.metadata.name.clone(),
         symbols: req.symbols.clone(),
         start_date: req.start_date.clone(),
@@ -691,7 +619,56 @@ pub(crate) async fn backtest_run(
         feature_observations: req.feature_observations.clone(),
         cancel_token: None,
     };
+    if let Some(spec) = walk_forward {
+        let (Some(start), Some(end)) = (parse_backtest_date(&req.start_date), parse_backtest_date(&req.end_date)) else {
+            return Json(json!({"success": false, "message": "시작일과 종료일을 올바른 날짜로 입력해 주세요."}));
+        };
+        let windows = match backtester::optimization::plan_folds(spec, start, end) {
+            Ok(windows) => windows,
+            Err(error) => return optimization_rejection(error),
+        };
+        return enqueue_walk_forward_job(
+            state,
+            request,
+            prepared,
+            WalkForwardPlan { spec, objective, windows },
+            req.max_grid_parallelism.clamp(1, 4),
+            input_settings,
+        );
+    }
+    if search {
+        return enqueue_backtest_grid_job(
+            state,
+            request,
+            prepared,
+            objective,
+            req.max_grid_parallelism.clamp(1, 4),
+            input_settings,
+        );
+    }
+    let (_, buy, sell, graph_plan) = prepared.into_iter().next().expect("one candidate");
     enqueue_backtest_job(state, request, buy, sell, graph_plan, input_settings)
+}
+
+fn optimization_rejection(error: backtester::optimization::OptimizationError) -> Json<Value> {
+    warn!(code = error.code, message = %error.message, "backtest optimization request rejected");
+    Json(json!({"success": false, "message": error.message, "error_code": error.code}))
+}
+
+/// 후보 하나의 `risk.*` 오버라이드를 위험 관리 정책에 얹고 전략 파라미터와 분리해 준비한다.
+fn prepare_candidate(
+    doc: &parser::KisStrategy,
+    params: &BTreeMap<String, Value>,
+    interval: &str,
+    base: &graph_runtime::risk_policy::JobRiskPolicy,
+    market: &str,
+    venue: Option<&str>,
+) -> Result<PreparedStrategy, String> {
+    let (strategy_params, risk_patch) =
+        backtester::optimization::split_risk_overrides(params).map_err(|e| format!("{}: {}", e.code, e.message))?;
+    let mut policy = base.clone();
+    policy.risk = backtester::optimization::merge_risk_patch(base.risk.as_ref(), &risk_patch);
+    prepare_risk_strategy_on(doc, &strategy_params, interval, &policy, market, venue)
 }
 
 const OOS_FRACTION_INVALID: &str = "검증 구간 비율은 0.05 이상 0.9 이하의 숫자로 입력해 주세요.";
@@ -1099,6 +1076,7 @@ fn enqueue_backtest_grid_job(
     state: Arc<EngineState>,
     request: backtester::RunRequest,
     candidates: Vec<PreparedGridCandidate>,
+    objective: backtester::optimization::Objective,
     max_parallelism: usize,
     input_settings: Value,
 ) -> Json<Value> {
@@ -1167,13 +1145,17 @@ fn enqueue_backtest_grid_job(
             return;
         }
         completed.sort_by_key(|row| row.0);
+        // 선택은 학습 구간(OOS 앞쪽) 곡선·거래만으로 목적함수를 계산한다. OOS 값은 보지 않는다.
         let score = |result: &backtester::BacktestResult| {
-            result
+            let Some(train_end) = result
                 .validation
                 .as_ref()
                 .and_then(|summary| summary.rolling_oos.as_ref())
-                .map(|oos| oos.train_return_pct)
-                .unwrap_or(f64::NEG_INFINITY)
+                .and_then(|oos| backtester::optimization::key_epoch(&oos.train_end))
+            else {
+                return f64::NEG_INFINITY;
+            };
+            backtester::optimization::score_result(objective, result, &request_for_task, Some(train_end))
         };
         let Some(selected_position) = completed
             .iter()
@@ -1219,7 +1201,7 @@ fn enqueue_backtest_grid_job(
             rolling.selection_mode = "grid_train_best_then_untouched_oos".to_string();
         }
         selected.grid_search = Some(backtester::GridSearchSummary {
-            selection_metric: "expanding_train_return_pct",
+            selection_metric: objective.name(),
             selected_candidate,
             selected_params,
             candidate_count,
@@ -1237,6 +1219,76 @@ fn enqueue_backtest_grid_job(
     Json(
         json!({"success": true, "job_id": job_id, "status": "pending", "grid_candidates": candidate_count}),
     )
+}
+
+pub(crate) use backtester::optimization::WalkForwardPlan;
+
+/// 워크포워드 작업: 폴드마다 IS 재최적화 → OOS 평가. 후보 실행은 동시성 상한 안에서 병렬로 한다.
+fn enqueue_walk_forward_job(
+    state: Arc<EngineState>,
+    request: backtester::RunRequest,
+    candidates: Vec<PreparedGridCandidate>,
+    plan: WalkForwardPlan,
+    max_parallelism: usize,
+    input_settings: Value,
+) -> Json<Value> {
+    let job_id = new_backtest_job_id();
+    state.backtest_jobs.submit(&request, &job_id);
+    let mut request = request;
+    request.cancel_token = state.backtest_jobs.cancel_token(&job_id);
+    state.backtest_jobs.mark_running(
+        &job_id,
+        format!(
+            "워크포워드 검증 중 ({}개 폴드, 폴드마다 {}개 조합 재최적화)",
+            plan.windows.len(),
+            candidates.len()
+        ),
+    );
+    let fold_count = plan.windows.len();
+    let state_for_task = Arc::clone(&state);
+    let job_id_for_task = job_id.clone();
+    spawn_backtest_worker(Arc::clone(&state), job_id.clone(), move || {
+        let params: Vec<BTreeMap<String, Value>> = candidates.iter().map(|c| c.0.clone()).collect();
+        let mut result = backtester::optimization::run_walk_forward(
+            &request,
+            &plan,
+            &params,
+            |indices, window_request| {
+                let mut results = Vec::with_capacity(indices.len());
+                for chunk in indices.chunks(max_parallelism.max(1)) {
+                    let batch: Result<Vec<_>, String> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|&index| {
+                                let (_, buy, sell, graph_plan) = &candidates[index];
+                                let (buy, sell, graph_plan) = (buy.clone(), sell.clone(), graph_plan.clone());
+                                let state = &state_for_task;
+                                scope.spawn(move || execute_backtest(state, window_request, buy, sell, graph_plan))
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle
+                                    .join()
+                                    .unwrap_or_else(|_| Err("walk-forward worker panicked".to_string()))
+                            })
+                            .collect()
+                    });
+                    results.extend(batch?);
+                }
+                Ok(results)
+            },
+        )?;
+        result.run_id = job_id_for_task.clone();
+        result.input_settings = Some(input_settings);
+        state_for_task.backtest_jobs.mark_running(
+            &job_id_for_task,
+            "워크포워드 연산 완료. 결과를 저장하고 있습니다.",
+        );
+        Ok(result)
+    });
+    Json(json!({"success": true, "job_id": job_id, "status": "pending", "walk_forward_folds": fold_count}))
 }
 
 /// Keep a reason's own code; add `code` only to an uncoded reason (LEAN `with_code`).
@@ -1969,6 +2021,100 @@ mod response_tests {
         drop(state);
         std::fs::remove_dir_all(root).unwrap();
         response
+    }
+
+    const SMA_YAML: &str = include_str!("../../backtester/templates/sma_crossover.kis.yaml");
+
+    /// 비용 거절을 피해 작업 등록까지 가는 요청. 등록된 작업은 바로 취소한다.
+    async fn accepted_response(overrides: Value) -> Value {
+        let root_dir = crate::test_temp::TestTempDir::new("s2d-accept");
+        let root = root_dir.to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root.to_str().unwrap()).unwrap()),
+            data_root: root.to_str().unwrap().into(),
+            gateway_internal_url: "http://127.0.0.1:9".into(),
+            backtest_jobs: backtester::JobStore::new(),
+        });
+        let mut payload = json!({
+            "symbols": ["AAPL"], "market": "us", "session": "regular", "interval": "1d",
+            "start_date": "2025-01-02", "end_date": "2025-12-31", "initial_capital": 10000.0,
+            "commission_rate": 0.0, "tax_rate": 0.0, "slippage": 0.0, "yaml_content": SMA_YAML
+        });
+        payload.as_object_mut().unwrap().extend(overrides.as_object().unwrap().clone());
+        let response = backtest_run(State(state.clone()), Json(serde_json::from_value(payload).unwrap())).await.0;
+        if let Some(job) = response["job_id"].as_str() {
+            state.backtest_jobs.cancel(job);
+        }
+        response
+    }
+
+    #[tokio::test]
+    async fn s2d_inline_yaml_accepts_parameter_grid_risk_overrides_and_walk_forward() {
+        let grid = accepted_response(json!({
+            "parameter_grid": {"fast_period": [3, 5], "risk.stop_loss_pct": [3.0, 7.0]},
+            "oos_fraction": 0.3, "optimization_objective": "sortino"
+        })).await;
+        assert_eq!(grid["success"], true, "{grid}");
+        assert_eq!(grid["grid_candidates"], 4, "{grid}");
+        let walk = accepted_response(json!({
+            "parameter_grid": {"risk.take_profit_pct": [5.0, 10.0]},
+            "walk_forward": {"mode": "anchored", "folds": 3, "oos_ratio": 0.3}
+        })).await;
+        assert_eq!(walk["success"], true, "{walk}");
+        assert_eq!(walk["walk_forward_folds"], 3, "{walk}");
+    }
+
+    #[tokio::test]
+    async fn s2d_unknown_objective_walk_forward_and_risk_keys_are_refused_explicitly() {
+        for objective in ["alpha", "", "SHARPE2"] {
+            let refused = rejected_response(json!({"optimization_objective": objective})).await;
+            assert_eq!(refused["error_code"], "INVALID_OPTIMIZATION_OBJECTIVE", "{objective}: {refused}");
+            assert_eq!(refused["success"], false);
+        }
+        for walk in [
+            json!({"mode": "expanding", "folds": 3}),
+            json!({"mode": "rolling", "folds": 1}),
+            json!({"mode": "rolling", "folds": 11}),
+            json!({"mode": "rolling", "folds": 3, "oos_ratio": 0.6}),
+            json!({"mode": "rolling", "folds": 3, "oos_ratio": 0.05}),
+        ] {
+            let refused = rejected_response(json!({"walk_forward": walk})).await;
+            assert_eq!(refused["error_code"], "INVALID_WALK_FORWARD", "{walk}: {refused}");
+        }
+        let in_grid = rejected_response(json!({"parameter_grid": {"risk.leverage_pct": [1.0, 2.0]}, "oos_fraction": 0.3})).await;
+        assert_eq!(in_grid["error_code"], "INVALID_RISK_OVERRIDE", "{in_grid}");
+        let in_overrides = rejected_response(json!({"param_overrides": {"risk.nope": 1.0}})).await;
+        assert_eq!(in_overrides["error_code"], "INVALID_RISK_OVERRIDE", "{in_overrides}");
+        let wrong_type = rejected_response(json!({"parameter_grid": {"risk.stop_loss_pct": ["x"]}, "oos_fraction": 0.3})).await;
+        assert_eq!(wrong_type["error_code"], "INVALID_RISK_OVERRIDE", "{wrong_type}");
+    }
+
+    #[test]
+    fn s2d_risk_overrides_reach_the_effective_policy_and_out_of_range_values_are_refused() {
+        let doc = parser::parse_yaml_str(SMA_YAML).unwrap();
+        let base = graph_runtime::risk_policy::JobRiskPolicy::default();
+        let stop_loss_percent = |value: f64| {
+            let params = BTreeMap::from([("risk.stop_loss_pct".to_string(), json!(value))]);
+            prepare_candidate(&doc, &params, "1d", &base, "kr", None)
+        };
+        // 전략 YAML 의 손절 5.0 위에 후보 값이 이긴다. 제한 범위 밖 값은 전략 파서 검증에 막힌다.
+        let (_, _, plan) = stop_loss_percent(3.0).expect("valid override");
+        let snapshot = plan.expect("graph plan").risk.policy.snapshot;
+        assert_eq!(snapshot["stop_loss"]["percent"], json!(3.0), "{snapshot}");
+        let (_, _, plan) = stop_loss_percent(7.0).expect("valid override");
+        assert_eq!(plan.unwrap().risk.policy.snapshot["stop_loss"]["percent"], json!(7.0));
+        assert!(stop_loss_percent(-1.0).is_err());
+        let protect = BTreeMap::from([
+            ("risk.profit_protect.activation_profit_pct".to_string(), json!(4.0)),
+            ("risk.profit_protect.protect_profit_pct".to_string(), json!(2.0)),
+        ]);
+        let (_, _, plan) = prepare_candidate(&doc, &protect, "1d", &base, "kr", None).expect("profit protect");
+        assert_eq!(plan.unwrap().risk.policy.snapshot["profit_protect"]["activation_profit_pct"], json!(4.0));
     }
 
     #[tokio::test]

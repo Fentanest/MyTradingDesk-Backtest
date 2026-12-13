@@ -222,6 +222,8 @@ pub struct BacktestResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grid_search: Option<GridSearchSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub walk_forward: Option<super::optimization::WalkForwardSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fee_schedule: Option<String>,
     pub membership_mode: String,
     pub membership_evidence: Vec<crate::master::PointInTimeMembershipEvidence>,
