@@ -709,6 +709,11 @@ impl CandleIngestionService {
         required_end_ts: Option<i64>,
         newest_calendar_generation: bool,
     ) -> Result<(String, bool)> {
+        #[cfg(test)]
+        REGISTER_REQUIRED_THREADS
+            .lock()
+            .unwrap()
+            .push((key.symbol.clone(), std::thread::current().id()));
         validate_registration_key(&key)?;
         if required_start_ts.is_some_and(|value| value <= 0)
             || required_end_ts.is_some_and(|value| value <= 0)
@@ -2861,6 +2866,45 @@ fn coverage_audit(data_root: &str, request: &IngestionRequest) -> Result<Coverag
 pub(crate) static CANONICAL_READ_THREADS: std::sync::Mutex<Vec<(PathBuf, std::thread::ThreadId)>> =
     std::sync::Mutex::new(Vec::new());
 
+#[cfg(test)]
+pub(crate) static REGISTER_REQUIRED_THREADS: std::sync::Mutex<Vec<(String, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Consumer store-miss submission for `async` callers. `register_required` may
+/// audit canonical files (a same-coordinate commit can make that wait up to 2s),
+/// so it runs on the blocking pool. A failed join is the outer error.
+pub(crate) async fn submit_store_miss_joined(
+    service: Arc<CandleIngestionService>,
+    key: crate::historical_reader::HistoricalKey,
+    required_start_ts: Option<i64>,
+    required_end_ts: Option<i64>,
+) -> std::result::Result<
+    std::result::Result<crate::historical_reader::BackfillRequest, crate::historical_reader::HistoricalReadError>,
+    tokio::task::JoinError,
+> {
+    tokio::task::spawn_blocking(move || {
+        crate::historical_reader::submit_store_miss(key, required_start_ts, required_end_ts, service.as_ref())
+    })
+    .await
+}
+
+/// Same as [`submit_store_miss_joined`] with a failed join reported as a
+/// rejected request, for callers that only map the submit error to a message.
+pub(crate) async fn submit_store_miss_async(
+    service: Arc<CandleIngestionService>,
+    key: crate::historical_reader::HistoricalKey,
+    required_start_ts: Option<i64>,
+    required_end_ts: Option<i64>,
+) -> std::result::Result<crate::historical_reader::BackfillRequest, crate::historical_reader::HistoricalReadError> {
+    submit_store_miss_joined(service, key, required_start_ts, required_end_ts)
+        .await
+        .unwrap_or_else(|error| {
+            Err(crate::historical_reader::HistoricalReadError::RequestRejected(
+                format!("store-miss task failed: {error}"),
+            ))
+        })
+}
+
 fn read_canonical_csv(path: &Path) -> Result<Vec<crate::candle_csv::Row>> {
     #[cfg(test)]
     CANONICAL_READ_THREADS
@@ -3334,11 +3378,7 @@ pub async fn store_miss_handler(
     State(state): State<Arc<EngineState>>,
     Json(body): Json<StoreMissBody>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    let service = state.candle_ingestion.clone();
-    let (key, start, end) = (body.key, body.required_start_ts, body.required_end_ts);
-    tokio::task::spawn_blocking(move || {
-        crate::historical_reader::submit_store_miss(key, start, end, service.as_ref())
-    })
+    submit_store_miss_joined(state.candle_ingestion.clone(), body.key, body.required_start_ts, body.required_end_ts)
     .await
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("store-miss task failed: {error}")}))))?
     .map(|request| {

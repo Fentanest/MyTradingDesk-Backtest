@@ -1648,9 +1648,17 @@ async fn build_chart(
         );
     };
     let intraday = crate::intraday_adapter::begin_us(&state.data_root, edate, days_arg, ncnt, now);
-    let history_snapshot = crate::historical_reader::HistoricalAuthorityProof::capture(&state.data_root)
-        .map(crate::historical_reader::HistoricalReadSnapshot::new)
-        .map_err(|error| format!("historical_authority_unavailable: {error}"))?;
+    let history_snapshot = {
+        let data_root = state.data_root.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::historical_reader::HistoricalAuthorityProof::capture(&data_root)
+                .map(crate::historical_reader::HistoricalReadSnapshot::new)
+        })
+        .await
+        .map_err(|error| format!("historical_authority_unavailable: {error}"))?
+        .map(Arc::new)
+        .map_err(|error| format!("historical_authority_unavailable: {error}"))?
+    };
 
     match ncnt {
         Some(n) => {
@@ -1680,7 +1688,7 @@ async fn build_chart(
                 .as_deref()
                 .map(|date| store_floor_ts(&us_session::shift_yyyymmdd(date, 1), true));
             let stored = if minute_store_leg_usable(&range, &store_to) {
-                load_us_store_proven(
+                load_us_store_proven_async(
                     state,
                     &history_snapshot,
                     symbol,
@@ -1688,6 +1696,7 @@ async fn build_chart(
                     history_floor_ts,
                     history_ceil_ts,
                 )
+                .await
                 .inspect_err(|error| reconcile(&timeframe, None, Some(error.clone())))?
             } else {
                 vec![]
@@ -1709,7 +1718,8 @@ async fn build_chart(
             );
 
             if decision == MinuteLegDecision::StoreMiss {
-                let request = crate::historical_reader::submit_store_miss(
+                let request = crate::candle_ingestion::submit_store_miss_async(
+                    state.candle_ingestion.clone(),
                     crate::historical_reader::HistoricalKey {
                         asset: crate::historical_reader::AssetClass::EquityUs,
                         market: "us".to_string(),
@@ -1720,8 +1730,8 @@ async fn build_chart(
                     },
                     history_floor_ts,
                     history_ceil_ts,
-                    state.candle_ingestion.as_ref(),
                 )
+                .await
                 .map_err(|error| error.to_string())?;
                 let reason = format!(
                     "candle-store range insufficient for {symbol}/{timeframe}; backfill={}",
@@ -1930,7 +1940,7 @@ async fn build_chart(
             let store_bridgeable = need_back.is_some() && back <= daily_live_max_back(period);
             let ceil_ts = store_floor_ts(edate, false);
             let stored = if store_bridgeable {
-                load_us_store_proven(
+                load_us_store_proven_async(
                     state,
                     &history_snapshot,
                     symbol,
@@ -1938,6 +1948,7 @@ async fn build_chart(
                     store_floor,
                     Some(ceil_ts),
                 )
+                .await
                 .inspect_err(|error| reconcile(period, None, Some(error.clone())))?
             } else {
                 vec![]
@@ -1951,7 +1962,8 @@ async fn build_chart(
                 );
 
             if !covered {
-                let request = crate::historical_reader::submit_store_miss(
+                let request = crate::candle_ingestion::submit_store_miss_async(
+                    state.candle_ingestion.clone(),
                     crate::historical_reader::HistoricalKey {
                         asset: crate::historical_reader::AssetClass::EquityUs,
                         market: "us".to_string(),
@@ -1962,8 +1974,8 @@ async fn build_chart(
                     },
                     store_floor,
                     Some(ceil_ts),
-                    state.candle_ingestion.as_ref(),
                 )
+                .await
                 .map_err(|error| error.to_string())?;
                 let reason = format!(
                     "candle-store range insufficient for {symbol}/{period}; backfill={}",
@@ -2166,6 +2178,29 @@ async fn build_chart(
     }
 }
 
+/// BT #124: `read_required` waits on same-coordinate commits (up to 2s) and a
+/// miss registers a request, so async callers read on the blocking pool.
+async fn load_us_store_proven_async(
+    state: &Arc<EngineState>,
+    snapshot: &Arc<crate::historical_reader::HistoricalReadSnapshot>,
+    symbol: &str,
+    timeframe: &str,
+    required_start_ts: Option<i64>,
+    required_end_ts: Option<i64>,
+) -> Result<Vec<crate::candle::Candle>, String> {
+    let (state, snapshot) = (state.clone(), snapshot.clone());
+    let (symbol, timeframe) = (symbol.to_string(), timeframe.to_string());
+    tokio::task::spawn_blocking(move || {
+        load_us_store_proven(&state, &snapshot, &symbol, &timeframe, required_start_ts, required_end_ts)
+    })
+    .await
+    .map_err(|error| format!("historical_data_unavailable: store read task failed: {error}"))?
+}
+
+#[cfg(test)]
+static LOAD_US_STORE_THREADS: std::sync::Mutex<Vec<(String, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
 pub(crate) fn load_us_store_proven(
     state: &EngineState,
     snapshot: &crate::historical_reader::HistoricalReadSnapshot,
@@ -2174,6 +2209,8 @@ pub(crate) fn load_us_store_proven(
     required_start_ts: Option<i64>,
     required_end_ts: Option<i64>,
 ) -> Result<Vec<crate::candle::Candle>, String> {
+    #[cfg(test)]
+    LOAD_US_STORE_THREADS.lock().unwrap().push((symbol.to_string(), std::thread::current().id()));
     let period = crate::us_candle_store::backing_period(&state.data_root, symbol, timeframe)
         .ok_or_else(|| {
             format!("historical_data_unavailable: no US backing period for {symbol}/{timeframe}")
@@ -3202,6 +3239,79 @@ fn market_hours_note(market_open_local: &str, market_close_local: &str) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn bt124_r1_miss_threads(symbol: &'static str, ncnt: Option<u32>, seed: Option<(&str, &str)>) -> (std::thread::ThreadId, Vec<std::thread::ThreadId>, String) {
+        let runtime_tid = std::thread::current().id();
+        let root_dir = crate::test_temp::TestTempDir::new(&format!("bt124-r1-{symbol}"));
+        let root = root_dir.to_path_buf();
+        crate::collection_targets::test_admit(&root, &[], &[symbol]);
+        if let Some((period, row)) = seed {
+            let path = root.join(format!("candle-store/us/{period}/{symbol}.csv"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("{row}\n")).unwrap();
+        }
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(root.to_str().unwrap()).unwrap(),
+            ),
+            data_root: root.to_string_lossy().into_owned(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let result = build_chart(
+            &state, None, symbol, "82", if ncnt.is_some() { "1" } else { "D" }, ncnt,
+            "20260903", None, false, std::time::Duration::from_secs(5), None,
+        ).await;
+        let reason = result.err().unwrap_or_default();
+        let mut threads: Vec<_> = crate::candle_ingestion::REGISTER_REQUIRED_THREADS.lock().unwrap().iter()
+            .filter(|(s, _)| s == symbol).map(|(_, tid)| *tid).collect();
+        let loads: Vec<_> = LOAD_US_STORE_THREADS.lock().unwrap().iter()
+            .filter(|(s, _)| s == symbol).map(|(_, tid)| *tid).collect();
+        // A seeded store must reach the proven loader (and so read_required).
+        assert_eq!(loads.is_empty(), seed.is_none(), "{symbol}: loader calls {loads:?}");
+        threads.extend(loads);
+        (runtime_tid, threads, reason)
+    }
+
+    // R1-b: a partial store makes the *read* (load_us_store_proven -> read_required
+    // -> emit_store_miss -> register_required) run, not only the later submit.
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt124_r1b_us_daily_partial_store_read_registers_off_tokio_runtime_thread() {
+        let (runtime_tid, threads, reason) =
+            bt124_r1_miss_threads("NVDA", None, Some(("D", "1788307200,10,12,9,11,5"))).await;
+        assert!(reason.contains("historical_data_unavailable") || reason.contains("candle-store range insufficient"), "{reason}");
+        assert!(!threads.is_empty());
+        assert!(threads.iter().all(|tid| *tid != runtime_tid));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt124_r1b_us_minute_partial_store_read_registers_off_tokio_runtime_thread() {
+        let (runtime_tid, threads, reason) =
+            bt124_r1_miss_threads("AMD", Some(5), Some(("5m", "1788442200,10,12,9,11,5"))).await;
+        assert!(reason.contains("historical_data_unavailable") || reason.contains("candle-store range insufficient"), "{reason}");
+        assert!(!threads.is_empty());
+        assert!(threads.iter().all(|tid| *tid != runtime_tid));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt124_r1_us_daily_store_miss_registers_off_tokio_runtime_thread() {
+        let (runtime_tid, threads, reason) = bt124_r1_miss_threads("AAPL", None, None).await;
+        assert!(reason.contains("candle-store range insufficient"), "{reason}");
+        assert!(!threads.is_empty());
+        assert!(threads.iter().all(|tid| *tid != runtime_tid));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt124_r1_us_minute_store_miss_registers_off_tokio_runtime_thread() {
+        let (runtime_tid, threads, reason) = bt124_r1_miss_threads("MSFT", Some(5), None).await;
+        assert!(reason.contains("candle-store range insufficient"), "{reason}");
+        assert!(!threads.is_empty());
+        assert!(threads.iter().all(|tid| *tid != runtime_tid));
+    }
 
     fn n7s9_2f_h_tree_bytes(
         root: &std::path::Path,
