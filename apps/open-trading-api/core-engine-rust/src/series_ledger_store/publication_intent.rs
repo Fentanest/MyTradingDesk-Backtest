@@ -2,7 +2,41 @@
 use super::*;
 use crate::series_ledger_store::{owner::Ticket, reader::ReadView};
 use serde::{Deserialize, Serialize};
-use std::{ffi::CString, os::fd::AsRawFd};
+use std::{
+    ffi::CString,
+    os::fd::AsRawFd,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+// WF-1 self-check counters. They are additive observation only: WAL remains the
+// commit authority and no decision reads these values.
+static WF1_COMMITS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static WF1_LAST_METADATA_PAGE_READS: AtomicU64 = AtomicU64::new(0);
+static WF1_MAX_METADATA_PAGE_READS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Wf1MetricsSnapshot {
+    pub commits_total: u64,
+    pub last_initial_metadata_page_reads: u64,
+    pub max_initial_metadata_page_reads: u64,
+}
+
+pub(crate) fn wf1_metrics_snapshot() -> Wf1MetricsSnapshot {
+    Wf1MetricsSnapshot {
+        commits_total: WF1_COMMITS_TOTAL.load(Ordering::Relaxed),
+        last_initial_metadata_page_reads: WF1_LAST_METADATA_PAGE_READS.load(Ordering::Relaxed),
+        max_initial_metadata_page_reads: WF1_MAX_METADATA_PAGE_READS.load(Ordering::Relaxed),
+    }
+}
+
+/// Record one durable publication with the same page-read count logged by
+/// `persist` before the intent is written. A failed intent is not a commit.
+fn record_wf1_commit(metadata_page_reads: usize) {
+    let reads = metadata_page_reads as u64;
+    WF1_COMMITS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    WF1_LAST_METADATA_PAGE_READS.store(reads, Ordering::Relaxed);
+    WF1_MAX_METADATA_PAGE_READS.fetch_max(reads, Ordering::Relaxed);
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,10 +131,11 @@ pub(super) fn persist(
     let Some(metadata) = &prepared.publication else {
         return Ok(());
     };
+    let initial_metadata_page_reads = prepared.commit.metrics.metadata_page_reads;
     tracing::info!(coordinate, tx_id=tx, epoch=%prepared.commit.epoch,
         generation=prepared.commit.metadata_generation,
         projection_digest=%prepared.commit.projection_digest,
-        initial_metadata_page_reads=prepared.commit.metrics.metadata_page_reads,
+        initial_metadata_page_reads=initial_metadata_page_reads,
         "WF-1 initial global validation and candidate prepared");
     let dir = directory(&prepared.commit.epoch, coordinate, tx);
     let blob = |target: &str, bytes: &[u8]| Blob {
@@ -164,7 +199,9 @@ pub(super) fn persist(
         &path,
         &encode(&intent)?,
         handle.caps.max_metadata_root_bytes,
-    )
+    )?;
+    record_wf1_commit(initial_metadata_page_reads);
+    Ok(())
 }
 
 /// The caller holds the canonical CSV lock, as for WAL append and recovery.

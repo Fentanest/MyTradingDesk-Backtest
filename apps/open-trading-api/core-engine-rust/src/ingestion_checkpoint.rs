@@ -254,4 +254,27 @@ mod tests {
         assert!(value.get("campaign_id").is_none());
         assert!(from_slice(br#"{"coordinates":{"k":{"kis_pages":[}}}"#).is_err());
     }
+
+    #[test]
+    fn bt72_view_keeps_every_leg_and_state_field_the_summary_reads() {
+        let value = from_slice(
+            br#"{"coordinates":{},"isolated":{"k":{"leg":{"period":"D","bucket_id":"D:2026-09-04","target_date":"2026-09-04","security_key":"cik-1__sym-X","symbol":{"symbol":"X","name":"unused"},"completion":{"allowed":["unused"]}},"state":{"bucket_id":"D:2026-09-04","symbol":"X","timeframe":"D","execution_state":"settled","was_isolated":true,"kis_pages":[1],"last_error":"private"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            value["isolated"]["k"]["leg"],
+            serde_json::json!({
+                "period":"D","bucket_id":"D:2026-09-04","target_date":"2026-09-04",
+                "security_key":"cik-1__sym-X","symbol":{"symbol":"X"}
+            })
+        );
+        let state = &value["isolated"]["k"]["state"];
+        assert_eq!(state["bucket_id"], "D:2026-09-04");
+        assert_eq!(state["symbol"], "X");
+        assert_eq!(state["timeframe"], "D");
+        assert_eq!(state["execution_state"], "settled");
+        assert_eq!(state["was_isolated"], true);
+        assert!(state.get("kis_pages").is_none());
+        assert!(state.get("last_error").is_none());
+    }
 }
