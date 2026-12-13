@@ -240,6 +240,11 @@ impl EffectiveRiskPolicy {
                 self.unresolved.join("; ")
             ));
         }
+        self.validate_policy_rules(intraday)
+    }
+
+    /// Policy-rule checks that do not depend on `unresolved` (shared by every validation path).
+    pub fn validate_policy_rules(&self, intraday: bool) -> Result<(), String> {
         if !self.allow_overnight && self.force_exit.is_none() {
             return Err(
                 "RISK_POLICY_UNRESOLVED: 오버나이트 금지(allow_overnight=false)를 쓰려면 장 마감 전 강제 청산 시각(force_exit_at_hhmm)을 함께 지정해야 합니다 — force_exit_at_hhmm(예: 국장 15:20, 미장 15:50)을 설정하거나 allow_overnight를 true로 변경하세요"
