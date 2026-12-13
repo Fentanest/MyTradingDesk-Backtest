@@ -4736,6 +4736,23 @@ async fn run_blocking<T: Send + 'static>(
     }
 }
 
+/// BT #127: one delayed re-entry after a contended admission. The automatic
+/// retry's flag is released just before re-entry so a failed re-entry can
+/// schedule again.
+fn spawn_admission_retry(
+    state: Arc<EngineState>, clock: fn() -> chrono::DateTime<Utc>,
+    manual: Option<Arc<BTreeSet<String>>>, retry_guard: Option<AdmissionRetryGuard>,
+) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = crate::candle_store::collection_gate::wait_for_shutdown(&state.data_root) => return,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+        drop(retry_guard);
+        spawn_worker_for_requests_with_clock(state, clock, manual);
+    });
+}
+
 fn spawn_worker_for_requests_with_clock(
     state: Arc<EngineState>, clock: fn() -> chrono::DateTime<Utc>, manual: Option<Arc<BTreeSet<String>>>,
 ) {
@@ -4802,31 +4819,28 @@ fn spawn_worker_for_requests_with_clock(
                 );
                 drop(collector);
                 drop(running_guard);
-                let missed = WAKE_MISSED.swap(false, Ordering::SeqCst);
-                if (has_work || missed || manual.is_some())
-                    && !gate::is_shutting_down(&state.data_root)
-                    && (manual.is_some() || !gate::paused(&state.data_root))
-                {
-                    // Automatic retries share one task; manual retries never
-                    // touch that flag.
-                    let retry_guard = if manual.is_none() {
-                        match AdmissionRetryGuard::claim() {
-                            Some(guard) => Some(guard),
-                            None => return,
+                if gate::is_shutting_down(&state.data_root) {
+                    return;
+                }
+                // A manual worker must not erase an automatic wake: only read the
+                // flag, and give that wake its own retry.
+                let missed = if manual.is_some() {
+                    WAKE_MISSED.load(Ordering::SeqCst)
+                } else {
+                    WAKE_MISSED.swap(false, Ordering::SeqCst)
+                };
+                let paused = gate::paused(&state.data_root);
+                if manual.is_some() {
+                    spawn_admission_retry(state.clone(), clock, manual, None);
+                    if missed && !paused {
+                        if let Some(guard) = AdmissionRetryGuard::claim() {
+                            spawn_admission_retry(state, clock, None, Some(guard));
                         }
-                    } else {
-                        None
-                    };
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            _ = gate::wait_for_shutdown(&state.data_root) => return,
-                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                        }
-                        // Release the flag just before re-entry so a failed
-                        // re-entry can schedule again.
-                        drop(retry_guard);
-                        spawn_worker_for_requests_with_clock(state, clock, manual);
-                    });
+                    }
+                } else if (has_work || missed) && !paused {
+                    if let Some(guard) = AdmissionRetryGuard::claim() {
+                        spawn_admission_retry(state, clock, None, Some(guard));
+                    }
                 }
                 return;
             }
@@ -6634,6 +6648,56 @@ mod tests {
         .expect("a persistently contended automatic wake must be retried, not lost");
         parser.join().unwrap();
         assert!(saw_transient, "transient contention must be exposed while waiting");
+        assert!(bt127_status_admission(&state).await.is_null());
+    }
+
+    #[tokio::test]
+    async fn bt127_manual_transient_admission_keeps_automatic_wake() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
+        let (root, service) = service("bt127-manual-transient");
+        let root_str = root.to_string_lossy().into_owned();
+        crate::collection_targets::test_admit(&root_str, &[], &["AAPL", "MSFT"]);
+        let owner = crate::series_ledger_store::test_owner(&root_str);
+        let state = Arc::new(offline_engine(
+            &root,
+            service,
+            crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"),
+        ));
+        let register = |symbol: &str| {
+            let (id, _) = state
+                .candle_ingestion
+                .register_required(bt127_us_key(symbol), "consumer_store_miss", Some(1786053600), Some(1786053660))
+                .unwrap();
+            state
+                .candle_ingestion
+                .start(&ControlScope { request_id: Some(id.clone()), ..ControlScope::default() })
+                .unwrap();
+            id
+        };
+        let attempted = |id: &str| {
+            state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id == id).unwrap().attempt >= 1
+        };
+        let manual_id = register("AAPL");
+        let parser = bt127_hold_parse(&owner, Duration::from_millis(1500));
+        WAKE_MISSED.store(false, Ordering::SeqCst);
+        spawn_worker_for_requests(state.clone(), vec![manual_id.clone()]);
+        assert!(worker_running(), "manual worker waits in admission");
+        let auto_id = register("MSFT");
+        spawn_worker(state.clone());
+        assert!(WAKE_MISSED.load(Ordering::SeqCst), "the lost CAS must be recorded");
+        // An unpaused manual worker also drains the queue, so the automatic wake's
+        // own deferred retry is observed directly.
+        let mut saw_auto_retry = false;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !(attempted(&manual_id) && attempted(&auto_id)) || worker_running() {
+                saw_auto_retry |= ADMISSION_RETRY_SCHEDULED.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a manual worker's contended admission must not lose the automatic wake");
+        assert!(saw_auto_retry, "the preserved automatic wake must get its own retry");
+        parser.join().unwrap();
         assert!(bt127_status_admission(&state).await.is_null());
     }
 
