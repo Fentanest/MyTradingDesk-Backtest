@@ -1925,10 +1925,12 @@ async fn l9_recheck_tick_absorbs_transient_generation_busy() {
     // Occupy the parser briefly, as a concurrent ingestion commit does.
     let holder = owner.clone();
     let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let thread = std::thread::spawn(move || {
         let _parse = holder.parse.lock().unwrap();
         held_tx.send(()).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        // Hold the parser until the sync admission check has run, however loaded the host is.
+        release_rx.recv().unwrap();
     });
     held_rx.recv().unwrap();
     assert!(
@@ -1936,7 +1938,12 @@ async fn l9_recheck_tick_absorbs_transient_generation_busy() {
         "sync admission must still report GenerationBusy while parser is occupied"
     );
     // Same contention: the production async tick retries instead of failing.
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        release_tx.send(()).unwrap();
+    });
     recheck::tick_once_async(&state, now).await.unwrap();
+    releaser.join().unwrap();
     thread.join().unwrap();
 }
 
