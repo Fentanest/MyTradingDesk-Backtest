@@ -429,11 +429,7 @@ async fn engine_main() -> i32 {
         } else {
             checkpoint.periods.clone()
         };
-        let throttle_ms = if checkpoint.throttle_ms == 0 {
-            400
-        } else {
-            checkpoint.throttle_ms
-        };
+        let throttle_ms = candle_store::resumed_backfill_throttle_ms(checkpoint.throttle_ms);
         // force=false: boot-resume continues from the checkpoint as before.
         if candle_store::spawn_backfill(
             state.clone(),

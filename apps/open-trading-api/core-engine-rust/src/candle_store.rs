@@ -445,6 +445,34 @@ pub struct BackfillProgress {
     /// finished. The scheduler resumes it once collection is allowed again.
     #[serde(default)]
     pub paused_resume_pending: bool,
+    /// BT #121: the newest failed leg ("coordinate: reason"), visible through the
+    /// API and `_progress.json` instead of only a bare `errors` counter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// BT #121: the newest `BACKFILL_RECENT_ERRORS` failed legs, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_errors: Vec<String>,
+}
+
+/// BT #121: one definition of the backfill pacing. KIS spacing is enforced by the
+/// shared `collection_gate` slots and the provider limit, so no extra sleep is
+/// added by default; callers may still ask for a pause up to five seconds.
+pub(crate) const DEFAULT_BACKFILL_THROTTLE_MS: u64 = 0;
+const LEGACY_BACKFILL_THROTTLE_MS: u64 = 400;
+const BACKFILL_RECENT_ERRORS: usize = 32;
+
+pub(crate) fn normalize_backfill_throttle_ms(requested: Option<u64>) -> u64 {
+    requested.unwrap_or(DEFAULT_BACKFILL_THROTTLE_MS).clamp(0, 5000)
+}
+
+/// A checkpoint saved by the old build carries its hard-coded default (400).
+/// Resuming must not drag that floor forward; any other saved value is kept.
+pub(crate) fn resumed_backfill_throttle_ms(saved: u64) -> u64 {
+    if saved == LEGACY_BACKFILL_THROTTLE_MS {
+        DEFAULT_BACKFILL_THROTTLE_MS
+    } else {
+        normalize_backfill_throttle_ms(Some(saved))
+    }
 }
 
 /// Incremental updater checkpoint, deliberately separate from `_progress.json`.
@@ -1340,23 +1368,33 @@ async fn backfill_symbol_period(
             Err(error) => return Err(error.into()),
         }
         let target = progress.target_date.clone();
+        // A walk that stopped only at its per-run page cap resumes at the saved
+        // cursor with a fresh run budget (calls and deadline); anything else
+        // keeps its fail-closed state.
+        let id = coordinate_id(&progress, &task);
+        if let Some(coordinate) = progress.coordinates.get_mut(&id) {
+            if coordinate
+                .kis_pages
+                .as_mut()
+                .is_some_and(|journal| journal.reset_run_budget_for_resume())
+            {
+                coordinate.kis_physical_calls = 0;
+            }
+        }
         let result = KIS_PAGE_CHECKPOINT.scope(
             checkpoint.clone(), kis_pages::collect(state, &task, &target, now, &mut progress, false),
         ).await;
         let result = match result {
-            // The journal recorded `CapReached` before bailing. That is a reason
-            // for ending this walk, not completion: drop the checkpoint so the
-            // next backfill opens a fresh journal at the recent depth instead of
-            // starting at an already-spent 512-page budget and sending nothing.
+            // The journal recorded `CapReached` before bailing. That ends this
+            // run's page budget, not the walk: the checkpoint (cursor and page
+            // proofs) stays so the next backfill resumes at the same depth with
+            // a fresh run budget instead of restarting from the recent end.
             Err(error) if error.to_string().contains("cap_reached") => {
                 tracing::warn!(
                     coordinate = %task.key,
                     reason = "cap_reached",
-                    "KIS minute backfill ended at the page cap; restarting from recent depth next run"
+                    "KIS minute backfill paused at per-run cap; checkpoint cursor preserved for next run"
                 );
-                if checkpoint.exists() {
-                    std::fs::remove_file(&checkpoint)?;
-                }
                 return Err(error);
             }
             other => other?,
@@ -1382,6 +1420,9 @@ async fn backfill_symbol_period(
     };
     match outcome {
         UpdateProviderSuccess::Complete { rows, .. } => Ok(rows),
+        UpdateProviderSuccess::ProviderGap { rows, unhandled, excluded, .. } => anyhow::bail!(
+            "KIS backfill ended with provider gap: rows={rows} unhandled={unhandled} excluded={excluded}"
+        ),
         _ => anyhow::bail!("KIS backfill not complete"),
     }
 }
@@ -1889,7 +1930,7 @@ async fn run_backfill(
     let mut last_flush = std::time::Instant::now();
     let mut paused_break = false;
     let cap = collection_gate::cap();
-    let throttle = std::time::Duration::from_millis(throttle_ms.max(1));
+    let throttle = std::time::Duration::from_millis(throttle_ms);
     let mut inflight = futures::stream::FuturesUnordered::new();
     'collect: for venue in &venues {
         for symbol in &symbols {
@@ -1948,9 +1989,11 @@ async fn run_backfill(
                 let (venue, code, period) = (venue.clone(), symbol.code.clone(), period.clone());
                 inflight.push(async move {
                     let result = backfill_symbol_period(state_ref, &venue, &code, &period).await;
-                    tokio::select! {
-                        _ = collection_gate::wait_for_shutdown(&state_ref.data_root) => {}
-                        _ = tokio::time::sleep(throttle) => {}
+                    if !throttle.is_zero() {
+                        tokio::select! {
+                            _ = collection_gate::wait_for_shutdown(&state_ref.data_root) => {}
+                            _ = tokio::time::sleep(throttle) => {}
+                        }
                     }
                     (key, period, result)
                 });
@@ -2028,7 +2071,18 @@ fn apply_backfill_leg(
             }
         }
         Err(err) if err.is::<MinuteCollectionUnavailable>() => {}
-        Err(_) => progress.errors += 1,
+        // A shutdown stops the walk; the leg stays resumable, it did not fail.
+        Err(err) if err.is::<collection_gate::ShuttingDown>() => {}
+        Err(err) => {
+            progress.errors += 1;
+            let reason = format!("{err:#}");
+            tracing::warn!(coordinate = %key, period = %period, error = %reason, "candle backfill leg failed");
+            let entry = format!("{key}: {reason}");
+            progress.last_error = Some(entry.clone());
+            progress.recent_errors.push(entry);
+            let excess = progress.recent_errors.len().saturating_sub(BACKFILL_RECENT_ERRORS);
+            progress.recent_errors.drain(..excess);
+        }
     }
     progress.updated_at = Utc::now().to_rfc3339();
 }
@@ -5888,7 +5942,7 @@ fn resume_paused_backfill_if_due(state: &Arc<EngineState>) -> bool {
         state.clone(),
         progress.venues,
         progress.periods,
-        progress.throttle_ms,
+        resumed_backfill_throttle_ms(progress.throttle_ms),
         false,
     )
 }
@@ -6152,6 +6206,7 @@ mod update_checkpoint_tests {
         cleanup_update_journals_at_startup(&root);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
+    mod bt121_backfill;
     mod genbusy;
     mod bt68_throughput;
     mod cal0c_target;
@@ -8295,21 +8350,21 @@ mod update_checkpoint_tests {
     }
 
     #[tokio::test]
-    async fn b26_minute_backfill_page_cap_clears_the_spent_checkpoint() {
+    async fn bt121_minute_cap_reached_preserves_cursor_across_runs_instead_of_restarting() {
         use serde_json::json;
         let root_dir = temp_data_root("b26-minute-backfill-cap");
         let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["005930"]);
         crate::collection_targets::test_admit(&root, &["005930"], &[]);
-        let seen = Arc::new(Mutex::new(0usize));
+        let seen = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
         let captured = seen.clone();
         let app = axum::Router::new().route(
             "/internal/candle-ingestion/domestic-equity/005930",
-            axum::routing::get(move || {
+            axum::routing::get(move |axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
                 let captured = captured.clone();
                 async move {
-                    *captured.lock().unwrap() += 1;
+                    captured.lock().unwrap().push(query);
                     (axum::http::StatusCode::BAD_GATEWAY,
                      axum::Json(json!({"error": "fixture failure"})))
                 }
@@ -8324,6 +8379,11 @@ mod update_checkpoint_tests {
         let mut checkpoint = UpdateProgress { target_date: today.clone(), ..Default::default() };
         let mut journal = kis_pages::Journal::new("1m", FLOOR_DATE, &today.replace('-', "")).unwrap();
         journal.calls = kis_pages::COORDINATE_CAP;
+        // A walk that already went ten days deeper than the recent end.
+        for ts in [&mut journal.cursor.window_start, &mut journal.cursor.window_end, &mut journal.cursor.inner_end] {
+            *ts -= 10 * 86_400;
+        }
+        let deep_cursor = journal.cursor.clone();
         checkpoint.coordinates.insert(
             coordinate_id(&checkpoint, &update_task),
             UpdateCoordinateState {
@@ -8342,11 +8402,18 @@ mod update_checkpoint_tests {
 
         let error = backfill_symbol_period(&state, "krx", "005930", "1m").await.unwrap_err();
         assert!(error.to_string().contains("cap_reached"), "{error:#}");
-        assert!(!path.exists(), "a spent 512-page checkpoint must not pin the coordinate");
-        assert_eq!(*seen.lock().unwrap(), 0, "the cap is decided before any send");
+        assert!(path.exists(), "the cap must not discard the walk's cursor");
+        assert!(seen.lock().unwrap().is_empty(), "the cap is decided before any send");
 
         let _ = backfill_symbol_period(&state, "krx", "005930", "1m").await.unwrap_err();
-        assert_eq!(*seen.lock().unwrap(), 1, "the next backfill opens a fresh journal and sends");
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "the next backfill gets a fresh run budget and sends");
+        assert_eq!(requests[0]["to"], deep_cursor.date(deep_cursor.inner_end),
+            "it resumes at the preserved depth, not at the recent end");
+        assert_eq!(requests[0]["from"], deep_cursor.date(deep_cursor.window_start));
+        let kept: UpdateProgress = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let journal = kept.coordinates.values().next().unwrap().kis_pages.as_ref().unwrap();
+        assert_eq!(journal.cursor.inner_end, deep_cursor.inner_end);
         server.abort();
         let _ = server.await;
         std::fs::remove_dir_all(root).unwrap();
