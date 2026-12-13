@@ -131,7 +131,19 @@ func snapshotStrategyLocked(d *Deps, id string, content []byte) error {
 		return err
 	}
 	hash := strategySHA(string(content))
-	name := time.Now().UTC().Format("20060102T150405Z") + "-" + hash[:12] + strategyHistorySuffix
+	// Version ids sort by time; keep them strictly increasing even when several
+	// saves land in the same second so "newest" and pruning stay well defined.
+	stamp := time.Now().UTC().Truncate(time.Second)
+	if existing, err := os.ReadDir(dir); err == nil {
+		for _, e := range existing {
+			if meta, ok := versionMetaFromName(e.Name()); ok {
+				if saved, perr := time.Parse(time.RFC3339, meta.SavedAt); perr == nil && !saved.Before(stamp) {
+					stamp = saved.Add(time.Second)
+				}
+			}
+		}
+	}
+	name := stamp.Format("20060102T150405Z") + "-" + hash[:12] + strategyHistorySuffix
 	path := filepath.Join(dir, name)
 	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
 		return unsafeHistoryPath()
