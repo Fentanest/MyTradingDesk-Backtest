@@ -19,6 +19,14 @@ use std::{
     sync::Mutex,
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Deterministic reuse counters: `ReadView::open` calls and full
+    /// `ReadView::coordinate` JSON decodes on this thread.
+    pub(crate) static TEST_READ_VIEW_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TEST_COORDINATE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreSelection {
     Legacy,
@@ -617,6 +625,8 @@ impl ReadView {
         Ok((bytes, ticket))
     }
     pub(crate) fn open(lease: SharedLease) -> Result<Self> {
+        #[cfg(test)]
+        TEST_READ_VIEW_OPENS.with(|c| c.set(c.get() + 1));
         let (selection, new) = {
             let h = &lease.handle;
             // Disk reads and root digest checks happen before `h.parse`, like
@@ -913,6 +923,8 @@ impl ReadView {
             .sha256_streaming(payload_ref, h.uid, h.caps.max_coordinate_bytes)
     }
     pub fn coordinate(&self, store_ref: &str) -> Result<CoordinateRead> {
+        #[cfg(test)]
+        TEST_COORDINATE_DECODES.with(|c| c.set(c.get() + 1));
         let h = &self.lease.handle;
         let identity = resolve(h, store_ref)?;
         let s = self
