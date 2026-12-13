@@ -40,29 +40,69 @@ pub fn tick_size(price: f64, date: &str, instrument: &KrxInstrument) -> Result<f
 }
 
 pub fn load_instruments(data_root: &str, symbols: &[String], start: &str, end: &str) -> Result<BTreeMap<String, KrxInstrument>> {
-    let (start, _end) = super::costs::normalize_iso_range(start, end).map_err(anyhow::Error::msg)?;
+    let (start, end) = super::costs::normalize_iso_range(start, end).map_err(anyhow::Error::msg)?;
     let start = start.as_str();
-    let path = Path::new(data_root).join("shared/catalog/kr/symbols.json");
-    let rows: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(path)
-        .map_err(|_| anyhow::anyhow!("KRX_TICK_METADATA_UNAVAILABLE: catalog"))?)?;
     if start < "1998-03-02" { bail!("KRX_TICK_DATE_UNSUPPORTED: {start}"); }
+    let catalog_dir = Path::new(data_root).join("shared/catalog/kr");
+    // ① current master. A missing file is not fatal: delisted codes may still be
+    // resolved from ② the observed lifecycle ledger. An unreadable/corrupt file is.
+    let rows: Option<Vec<serde_json::Value>> = match std::fs::read(catalog_dir.join("symbols.json")) {
+        Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => bail!("KRX_TICK_METADATA_UNAVAILABLE: catalog"),
+    };
+    let ledger = lifecycle_ledger(&catalog_dir)?;
     // S7A-F1: use today's master market/product even for pre-reform bars.
     // This approximates transferred listings; no historical lifecycle coverage required.
     symbols.iter().map(|symbol| {
-        let row = rows.iter().find(|r| r["code"].as_str() == Some(symbol))
-            .ok_or_else(|| anyhow::anyhow!("KRX_TICK_METADATA_UNAVAILABLE: {symbol}"))?;
-        // LS t8436 numeric groups map to KRX §32(2) stock-table products.
-        let product = match (row["security_group"].as_str(), row["etf_gubun"].as_str()) {
-            (Some("EW"), _) => "ELW",
-            (_, Some("1")) => "ETF",
-            (_, Some("2")) => "ETN",
-            (Some("01" | "03" | "04" | "06" | "10" | "12" | "14" | "ST" | "MF" | "RT" | "SC" | "IF" | "DR" | "FS" | "SW" | "SR" | "BC"), Some("0")) => "STOCK",
-            _ => bail!("KRX_TICK_METADATA_UNAVAILABLE: {symbol}: product"),
+        let current = rows.as_ref().and_then(|rows| rows.iter().find(|r| r["code"].as_str() == Some(symbol)));
+        let instrument = match current {
+            Some(row) => instrument_from(symbol, row["market"].as_str(), row["security_group"].as_str(), row["etf_gubun"].as_str())?,
+            None => lifecycle_instrument(ledger.as_ref(), symbol, start, &end)?,
         };
-        let instrument = KrxInstrument { market: row["market"].as_str().unwrap_or("").to_uppercase(), product: product.into() };
         tick_size(1.0, "2023-01-25", &instrument)?;
         Ok((symbol.clone(), instrument))
     }).collect()
+}
+
+fn instrument_from(symbol: &str, market: Option<&str>, group: Option<&str>, etf_gubun: Option<&str>) -> Result<KrxInstrument> {
+    // LS t8436 numeric groups map to KRX §32(2) stock-table products.
+    let product = match (group, etf_gubun) {
+        (Some("EW"), _) => "ELW",
+        (_, Some("1")) => "ETF",
+        (_, Some("2")) => "ETN",
+        (Some("01" | "03" | "04" | "06" | "10" | "12" | "14" | "ST" | "MF" | "RT" | "SC" | "IF" | "DR" | "FS" | "SW" | "SR" | "BC"), Some("0")) => "STOCK",
+        _ => bail!("KRX_TICK_METADATA_UNAVAILABLE: {symbol}: product"),
+    };
+    Ok(KrxInstrument { market: market.unwrap_or("").to_uppercase(), product: product.into() })
+}
+
+fn lifecycle_ledger(catalog_dir: &Path) -> Result<Option<crate::master::DomesticLifecycleLedger>> {
+    match std::fs::read(catalog_dir.join("symbol-lifecycle.json")) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// ② Observed lifecycle generations overlapping `start..=end`. Several overlapping
+/// generations must agree on market/product; otherwise the tick table is ambiguous.
+fn lifecycle_instrument(ledger: Option<&crate::master::DomesticLifecycleLedger>, symbol: &str, start: &str, end: &str) -> Result<KrxInstrument> {
+    let unavailable = || anyhow::anyhow!("KRX_TICK_METADATA_UNAVAILABLE: {symbol}");
+    let generations = &ledger.and_then(|l| l.symbols.get(symbol)).ok_or_else(unavailable)?.generations;
+    let mut found: Option<KrxInstrument> = None;
+    for generation in generations {
+        let day = |value: &str| chrono::DateTime::parse_from_rfc3339(value).ok()
+            .map(|t| t.with_timezone(&chrono::Utc).format("%Y-%m-%d").to_string());
+        let Some(first) = day(&generation.first_observed_at) else { continue };
+        let last = generation.inactive_observed_at.as_deref().and_then(day);
+        if first.as_str() > end || last.as_deref().is_some_and(|last| last < start) { continue; }
+        let candidate = instrument_from(symbol, Some(&generation.market), Some(&generation.security_group), Some(&generation.etf_gubun))?;
+        if found.as_ref().is_some_and(|f| f.market != candidate.market || f.product != candidate.product) {
+            bail!("KRX_TICK_METADATA_UNAVAILABLE: {symbol}: ambiguous lifecycle generations");
+        }
+        found = Some(candidate);
+    }
+    found.ok_or_else(unavailable)
 }
 
 #[cfg(test)]
@@ -124,6 +164,43 @@ mod tests {
         }
         assert!(load_instruments(root.to_str().unwrap(), &symbols, "1998-03-01", "2000-01-01")
             .unwrap_err().to_string().contains("KRX_TICK_DATE_UNSUPPORTED"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn delisted_symbol_resolves_from_observed_lifecycle_generation_or_fails_closed() {
+        let root_dir = crate::test_temp::TestTempDir::new("s3a-tick-lifecycle");
+        let root = root_dir.to_path_buf();
+        let catalog = root.join("shared/catalog/kr");
+        std::fs::create_dir_all(&catalog).unwrap();
+        let generation = |group: &str, flag: &str, first: &str, inactive: Option<&str>| serde_json::json!({
+            "generation":1,"name":"x","market":"KOSDAQ","etf_gubun":flag,"security_group":group,"is_spac":false,
+            "first_observed_at":first,"last_observed_at":first,"inactive_observed_at":inactive});
+        let write = |gens: Vec<serde_json::Value>| std::fs::write(catalog.join("symbol-lifecycle.json"),
+            serde_json::to_vec(&serde_json::json!({"schema_version":1,"updated_at":"2026-01-01T00:00:00Z",
+                "symbols":{"D1":{"code":"D1","generations":gens}}})).unwrap()).unwrap();
+        let r = root.to_str().unwrap();
+        let codes = vec!["D1".to_string()];
+        // symbols.json absent, ledger resolves the delisted code.
+        write(vec![generation("ST", "0", "2024-01-01T00:00:00Z", Some("2025-01-01T00:00:00Z"))]);
+        let got = load_instruments(r, &codes, "2024-06-01", "2024-06-30").unwrap();
+        assert_eq!((got["D1"].market.as_str(), got["D1"].product.as_str()), ("KOSDAQ", "STOCK"));
+        // symbols.json present without the code: still ledger.
+        std::fs::write(catalog.join("symbols.json"), b"[]").unwrap();
+        assert!(load_instruments(r, &codes, "2024-06-01", "2024-06-30").is_ok());
+        // Period outside every observed generation: fail closed.
+        assert!(load_instruments(r, &codes, "2020-01-01", "2020-01-31").unwrap_err().to_string().contains("KRX_TICK_METADATA_UNAVAILABLE"));
+        // Unclassified generation: fail closed (no KOSPI/STOCK default).
+        write(vec![generation("", "0", "2024-01-01T00:00:00Z", None)]);
+        assert!(load_instruments(r, &codes, "2024-06-01", "2024-06-30").unwrap_err().to_string().contains("KRX_TICK_METADATA_UNAVAILABLE"));
+        // Overlapping generations that disagree on product: fail closed.
+        write(vec![generation("ST", "0", "2024-01-01T00:00:00Z", Some("2024-07-01T00:00:00Z")),
+            generation("EF", "1", "2024-07-01T00:00:00Z", None)]);
+        assert!(load_instruments(r, &codes, "2024-06-01", "2024-08-01").unwrap_err().to_string().contains("KRX_TICK_METADATA_UNAVAILABLE"));
+        // Both sources absent.
+        std::fs::remove_file(catalog.join("symbol-lifecycle.json")).unwrap();
+        std::fs::remove_file(catalog.join("symbols.json")).unwrap();
+        assert!(load_instruments(r, &codes, "2024-06-01", "2024-06-30").unwrap_err().to_string().contains("KRX_TICK_METADATA_UNAVAILABLE"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

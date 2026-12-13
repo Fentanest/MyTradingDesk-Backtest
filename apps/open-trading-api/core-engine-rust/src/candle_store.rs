@@ -774,7 +774,7 @@ fn store_dir(data_root: &str) -> PathBuf {
     Path::new(data_root).join("candle-store")
 }
 
-fn csv_path(data_root: &str, venue: &str, period: &str, code: &str) -> PathBuf {
+pub(crate) fn csv_path(data_root: &str, venue: &str, period: &str, code: &str) -> PathBuf {
     store_dir(data_root)
         .join(normalize_venue(venue))
         .join(period)

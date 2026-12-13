@@ -43,7 +43,7 @@ def test_gateway_registers_only_fixed_candle_backtest_surface():
     assert re.findall(r'handlers\.(Register\w+)\(', main) == [
         "RegisterHealth", "RegisterMarketCalendarQuery", "RegisterStrategies", "RegisterStrategySignalPreview",
         "RegisterFiles", "RegisterSymbols", "RegisterSymbolMasterCollections", "RegisterBacktest", "RegisterWorkspaceState",
-        "RegisterCandleIngestionPublic", "RegisterCollectionTargets", "RegisterProviderBadRows", "RegisterSystem", "RegisterSystemOps",
+        "RegisterCandleIngestionPublic", "RegisterCollectionTargets", "RegisterScreener", "RegisterProviderBadRows", "RegisterSystem", "RegisterSystemOps",
         "RegisterCandleIngestion",
     ]
     for forbidden in (
