@@ -2541,11 +2541,18 @@ where
     let revision = format!(
         "kr-t8452-minute-v1:{}:{contract}:{}",
         crate::provider_minute_cache::supply_revision(),
-        // BT #126: generation_signal waits on candle_wal (up to 2s); keep it off
-        // the async worker thread.
+        // BT #126: generation_signal does blocking candle_wal readability/file
+        // I/O; keep it off the async worker thread.
         tokio::task::spawn_blocking(recovery_signal)
             .await
-            .unwrap_or_else(|_| "recovery_signal_failed".into())
+            .unwrap_or_else(|error| {
+                #[cfg(test)]
+                if error.is_panic() {
+                    std::panic::resume_unwind(error.into_panic());
+                }
+                let _ = error;
+                "recovery_signal_failed".into()
+            })
     );
     if let Err(cooldown) = TODAY_MINUTE_CACHE.admit(&selector, today_authority::now(), &revision) {
         let mut raw =
@@ -2918,15 +2925,26 @@ mod u11_cache_tests {
         .await;
         assert!(recovered.boundary_proven);
         let _ = crate::candle_store::u11_take_read_cost();
+        let signal_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hit = fetch_today_minute_cached_with_signal(
             "999989",
             "krx",
             clock(),
             true,
-            || panic!("warm hit must skip signal calculation"),
+            {
+                let called = signal_called.clone();
+                move || {
+                    called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    String::new()
+                }
+            },
             |_, _| async { panic!("warm positive cache must not fetch") },
         )
         .await;
+        assert!(
+            !signal_called.load(std::sync::atomic::Ordering::SeqCst),
+            "warm hit must skip signal calculation"
+        );
         assert_eq!(hit.rows, recovered.rows);
         assert_eq!(crate::candle_store::u11_take_read_cost().0, 0);
         println!("full_read_bytes={full_read_bytes} cold_signal_bytes=0 warm_signal_bytes=0 wal_changed_signal_bytes=0 positive_hit_bytes=0 wal_generation={wal_before}->{wal_after}");

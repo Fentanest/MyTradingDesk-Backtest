@@ -335,7 +335,7 @@ pub async fn read(state: &EngineState, symbol: &str, venue: &str, as_of: DateTim
     .await
 }
 
-/// `finish_kr_read` rechecks `candle_wal` readability (up to 2s wait); run it on
+/// `finish_kr_read` rechecks `candle_wal` readability (blocking file I/O); run it on
 /// the blocking pool. A failed worker leaves the payload fail-closed.
 #[allow(clippy::too_many_arguments)]
 async fn finish_kr_read_async(
@@ -382,7 +382,12 @@ async fn finish_kr_read_async(
     .await
     {
         Ok(done) => *payload = done,
-        Err(_) => {
+        Err(error) => {
+            #[cfg(test)]
+            if error.is_panic() {
+                std::panic::resume_unwind(error.into_panic());
+            }
+            let _ = error;
             *payload = backup;
             crate::intraday_adapter::unavailable(payload, "generation_unavailable:worker");
         }
@@ -438,8 +443,8 @@ pub async fn read_sources(
     let date = as_of.with_timezone(&chrono_tz::Asia::Seoul).date_naive();
     let from = crate::candle::kst_naive_to_epoch(date.and_hms_opt(0, 0, 0).unwrap());
     crate::intraday_adapter::kr_phase(data_root, "raw_read");
-    // BT #126: the bounded CSV read waits up to 2s on candle_wal; keep it off the
-    // async worker thread.
+    // BT #126: the bounded CSV read does blocking candle_wal readability/file I/O;
+    // keep it off the async worker thread.
     let raw = {
         let (root, sym, ven) = (data_root.to_owned(), symbol.to_owned(), venue.to_owned());
         tokio::task::spawn_blocking(move || {
