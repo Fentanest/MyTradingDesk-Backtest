@@ -15,6 +15,8 @@ import { RiskManager } from "./editors/RiskManager";
 import { MetadataEditor } from "./editors/MetadataEditor";
 import { EvaluationTriggerSelector } from "./editors/EvaluationTriggerSelector";
 import { StrategyHistoryPanel } from "./StrategyHistoryPanel";
+import { StrategyCompatibilityPanel } from "./StrategyCompatibilityPanel";
+import { createAutoChecker } from "@/lib/strategy-editor/auto-check";
 import { GraphEditor } from "./GraphEditor";
 import { DefinitionEditor } from "./DefinitionEditor";
 import { SignalPreviewPanel } from "@/components/charts/SignalPreviewPanel";
@@ -51,6 +53,20 @@ export function StrategyEditor() {
     if (openGenRef.current > consumedOpenGenRef.current) { consumedOpenGenRef.current = openGenRef.current; return; } // open() just loaded this yaml
     session.current.invalidate(); setCheck(null); setMessage(""); setError("");
   }, [yaml]);
+  // 500ms debounced automatic check of the current YAML (the manual button below stays).
+  const [checking, setChecking] = useState(false);
+  const autoChecked = useRef<string | null>(null);
+  const autoChecker = useMemo(() => createAutoChecker({
+    run: (source, signal) => session.current.check(source, "document", "rust", {}, signal),
+    onResult: (source, result) => { setChecking(false); if (current.current === source) setCheck(result); },
+    onSettled: () => setChecking(false),
+  }), []);
+  useEffect(() => {
+    if (draft !== null || busy) { autoChecker.cancel(); autoChecked.current = null; setChecking(false); return; }
+    if (autoChecked.current === yaml) return;
+    autoChecked.current = yaml; setChecking(true); autoChecker.schedule(yaml);
+  }, [yaml, draft, busy, autoChecker]);
+  useEffect(() => () => autoChecker.cancel(), [autoChecker]);
   const refresh = useCallback(async () => {
     setLoading(true); setListError("");
     const results = await Promise.allSettled([listStrategies(), listTemplates()]);
@@ -140,6 +156,7 @@ export function StrategyEditor() {
       <details><summary>차트 신호 미리보기</summary><SignalPreviewPanel yaml={yaml} disabled={busy || draft !== null || Boolean(formError)} /></details>
       {artifact && !artifact.readonly && artifact.source_sha256 && <details><summary>버전 이력 · 비교 · 복원</summary><StrategyHistoryPanel strategyId={artifact.storage_id} currentYaml={yaml} expectedSha256={artifact.source_sha256} disabled={busy || dirty} onRestored={restored => void open(restored.yaml, restored)} /></details>}
       <details><summary>YAML 보기·붙여넣기·내보내기</summary><p>폼에서 표현하지 못하는 항목은 원문에 보존합니다. YAML을 고친 뒤 적용하세요. 주석·공백은 편집 후 달라질 수 있습니다.</p><label>전략 YAML<textarea disabled={busy} className="se-yaml" spellCheck={false} rows={20} value={draft ?? yaml} onChange={e => setDraft(e.target.value)} /></label><div className="se-row"><button disabled={busy || draft === null} onClick={() => void open(draft!, artifact, false)}>YAML 적용</button><button disabled={draft === null} onClick={() => setDraft(null)}>YAML 수정 취소</button><button onClick={() => void copyOrExport(true)}>YAML 복사</button><button onClick={() => void copyOrExport(false)}>파일 내보내기</button></div></details>
+      <StrategyCompatibilityPanel check={check} checking={checking} />
       <div className="se-stack"><button className="ds-btn ds-btn--secondary" disabled={busy || draft !== null} onClick={() => void validate()}>저장 가능 여부 확인</button><p role="status">{check?.document ? check.document.valid ? "저장할 수 있습니다. 백테스트 설정에서 실행 가능 여부를 확인합니다." : "전략 내용을 확인해 주세요." : check?.execution?.status === "unavailable" ? "저장 가능 여부를 확인하지 못했습니다. 연결을 확인하고 다시 시도해 주세요." : "아직 확인하지 않았습니다."}</p>{(check?.document?.first_error || check?.execution?.first_error) && <details><summary>오류 상세</summary><pre>{JSON.stringify(check.document?.first_error ?? check.execution?.first_error, null, 2)}</pre></details>}</div>
     </div></div>
     <dialog ref={guard} onCancel={() => { pending.current = null; returnFocus.current?.focus(); }}><h2>작성 중인 내용이 있습니다</h2><p>이동하기 전에 저장할 수 있습니다.</p><div className="se-row"><button onClick={() => { closeGuard(); pending.current = null; }}>계속 편집</button><button onClick={() => { closeGuard(); pending.current?.(); pending.current = null; }}>저장하지 않고 이동</button><button onClick={async () => { if (await save()) { closeGuard(); pending.current?.(); pending.current = null; } }}>저장 후 이동</button></div></dialog>

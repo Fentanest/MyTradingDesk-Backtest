@@ -105,9 +105,21 @@ export interface StrategyCheckContext {
   end_date?: string;
   [key: string]: unknown;
 }
+export interface WtsCompatibilityIssue {
+  code: string;
+  path: string;
+  message: string;
+}
+export interface WtsCompatibilityResult {
+  status: "compatible" | "warning" | "incompatible";
+  signal_timeframe: string;
+  blockers: WtsCompatibilityIssue[];
+  warnings: WtsCompatibilityIssue[];
+}
 export interface StrategyCheckResult {
   source_hash: string;
   context_hash: string;
+  wts_compatibility?: WtsCompatibilityResult | null;
   document: { valid: boolean; first_error?: StrategyCheckError } | null;
   execution: {
     target: "rust" | "lean";

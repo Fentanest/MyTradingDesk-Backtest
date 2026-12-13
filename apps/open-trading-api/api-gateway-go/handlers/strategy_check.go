@@ -30,11 +30,25 @@ type strategyExecutionCheck struct {
 	Status     string              `json:"status"`
 	FirstError *strategyCheckError `json:"first_error,omitempty"`
 }
+type strategyWtsIssue struct {
+	Code    string `json:"code"`
+	Path    string `json:"path"`
+	Message string `json:"message"`
+}
+
+// Pre-check of what the WTS watch bot would refuse; computed by the Rust document check.
+type strategyWtsCompatibility struct {
+	Status          string             `json:"status"`
+	SignalTimeframe string             `json:"signal_timeframe"`
+	Blockers        []strategyWtsIssue `json:"blockers"`
+	Warnings        []strategyWtsIssue `json:"warnings"`
+}
 type strategyCheckResult struct {
-	Document    *strategyDocumentCheck  `json:"document,omitempty"`
-	Execution   *strategyExecutionCheck `json:"execution,omitempty"`
-	SourceHash  string                  `json:"source_hash"`
-	ContextHash string                  `json:"context_hash"`
+	Document         *strategyDocumentCheck    `json:"document,omitempty"`
+	Execution        *strategyExecutionCheck   `json:"execution,omitempty"`
+	WtsCompatibility *strategyWtsCompatibility `json:"wts_compatibility,omitempty"`
+	SourceHash       string                    `json:"source_hash"`
+	ContextHash      string                    `json:"context_hash"`
 }
 
 type strategyCheckFailure struct {
@@ -132,11 +146,16 @@ func explicitStrategyCheck(c *fiber.Ctx, d *Deps, source, mode string) error {
 	// checks run only after it accepts these exact bytes.
 	result, err := checkStrategy(d, source, "document", "rust", input)
 	document := result.Document
+	wts := result.WtsCompatibility
 	if err == nil && result.Document.Valid && mode == "execution" {
 		result, err = checkStrategy(d, source, mode, target, input)
 	}
 	if err != nil {
 		result = strategyCheckResult{Document: document, Execution: &strategyExecutionCheck{Target: target, Status: "unavailable", FirstError: unavailableStrategyCheck(err)}}
+	}
+	// The execution call may be served by LEAN, which has no WTS rules: keep the Rust document call's verdict.
+	if wts != nil {
+		result.WtsCompatibility = wts
 	}
 	result.SourceHash = strategySHA(source)
 	result.ContextHash = strategySHA(rawContext)
@@ -145,5 +164,5 @@ func explicitStrategyCheck(c *fiber.Ctx, d *Deps, source, mode string) error {
 		errors = append(errors, result.Document.FirstError.Message)
 	}
 	valid := result.Document != nil && result.Document.Valid
-	return c.JSON(fiber.Map{"success": err == nil && valid, "data": fiber.Map{"valid": valid, "errors": errors, "warnings": []string{}, "document": result.Document, "execution": result.Execution, "source_hash": result.SourceHash, "context_hash": result.ContextHash}})
+	return c.JSON(fiber.Map{"success": err == nil && valid, "data": fiber.Map{"valid": valid, "errors": errors, "warnings": []string{}, "document": result.Document, "execution": result.Execution, "wts_compatibility": result.WtsCompatibility, "source_hash": result.SourceHash, "context_hash": result.ContextHash}})
 }
