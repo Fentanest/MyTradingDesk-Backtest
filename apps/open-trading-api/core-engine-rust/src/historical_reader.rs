@@ -1804,7 +1804,7 @@ mod bt122_tests {
     #[test]
     fn bt122_concurrent_writers_and_backtest_reads_never_fail_with_recovery_conflict() {
         let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
-        let symbols = ["BT1220", "BT1221", "BT1222"];
+        let symbols = ["BT1220", "BT1221", "BT1222", "BT1229"];
         let paths: Vec<_> = symbols.iter().map(|s| key(s).store_path(&root).unwrap()).collect();
         for path in &paths {
             merge_retrying(&owner, &root, path, 0);

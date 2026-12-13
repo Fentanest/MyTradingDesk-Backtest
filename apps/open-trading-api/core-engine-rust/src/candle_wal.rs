@@ -761,16 +761,32 @@ pub(crate) fn check_readable_with_csv_sha(
         if let Some(root) = store.parent().and_then(Path::to_str) {
             let c = coordinate(root, path)?;
             retry_transient_read_contention(|| {
-                if let Some(owner) = read_owner(root, &c)? {
-                    check_transaction_data_with_csv_sha_inner(
-                        root,
-                        &c,
-                        &owner.try_read_view()?,
-                        &mut csv_sha,
-                        false,
-                    )?;
+                let result = (|| -> Result<()> {
+                    if let Some(owner) = read_owner(root, &c)? {
+                        check_transaction_data_with_csv_sha_inner(
+                            root,
+                            &c,
+                            &owner.try_read_view()?,
+                            &mut csv_sha,
+                            false,
+                        )?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = &result {
+                    if error
+                        .chain()
+                        .any(|cause| cause.downcast_ref::<TransientRecoveryPending>().is_some())
+                    {
+                        // An in-process commit on this coordinate is running:
+                        // wait for its completion event; the single bounded
+                        // retry layer then re-verifies against fresh state.
+                        if let Ok(owner) = StoreHandle::for_registered_root(Path::new(root)) {
+                            owner.wait_active_commit_clear(&c, std::time::Duration::from_secs(2));
+                        }
+                    }
                 }
-                Ok(())
+                result
             })?;
         }
     }
@@ -4704,6 +4720,43 @@ mod tests {
             let error = crate::candle_csv::read(&path).unwrap_err();
             assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
         }
+    }
+
+    #[test]
+    fn bt122_active_commit_wait_is_event_based_and_instant_when_inactive() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        // No active commit: immediate true.
+        assert!(owner.wait_active_commit_clear(&c, Duration::from_secs(5)));
+        // Active commit longer than the whole bounded backoff (70 ms): only
+        // the completion event lets the reader succeed.
+        owner.set_projection_pending(&c, Some("projection_incomplete"));
+        let guard = owner.begin_active_commit(&c);
+        let finisher = {
+            let owner = owner.clone();
+            let c = c.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                owner.set_projection_pending(&c, None);
+                drop(guard);
+            })
+        };
+        check_readable(&path).unwrap();
+        finisher.join().unwrap();
+        assert!(!owner.is_commit_active(&c));
+    }
+
+    #[test]
+    fn bt122_inactive_recovery_pending_fails_closed_without_waiting() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        owner.set_projection_pending(&c, Some("projection_incomplete"));
+        assert!(!owner.is_commit_active(&c));
+        let started = Instant::now();
+        let error = check_readable(&path).unwrap_err();
+        assert!(!is_transient_read_contention(&error), "{error:#}");
+        assert!(format!("{error:#}").contains("recovery_pending"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_millis(1500), "inactive pending waited");
     }
 
     #[test]
