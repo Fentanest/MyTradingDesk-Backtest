@@ -4289,8 +4289,10 @@ fn spawn_worker_for_requests_with_clock(
         let wall_cap = Duration::from_secs(
             env_usize("CANDLE_INGESTION_RUN_WALL_SECONDS", 1_800).clamp(60, 7_200) as u64,
         );
+        let mut request_cap_hit = false;
         while !gate::is_shutting_down(&state.data_root) {
             if dispatched >= request_cap || started.elapsed() >= wall_cap {
+                request_cap_hit = dispatched >= request_cap;
                 tracing::info!(
                     "candle ingestion run cap reached: requests={dispatched}/{request_cap}, elapsed={:?}/{wall_cap:?}; durable wake continues queued work",
                     started.elapsed()
@@ -4306,35 +4308,15 @@ fn spawn_worker_for_requests_with_clock(
                 }
             };
             dispatched += 1;
-            let remaining = wall_cap.saturating_sub(started.elapsed());
-            let result = if request.key.asset == "equity_kr" {
-                // One run owns the request/wall budget. Stop admission at the
-                // deadline, then await the admitted writer through its commit.
-                crate::candle_store::collection_gate::with_deadline(
-                    started + wall_cap,
-                    ingest_one_with_clock(&state, &request, clock),
-                )
-                .await
-            } else {
-                match tokio::time::timeout(remaining, ingest_one_with_clock(&state, &request, clock)).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        let _ = state.candle_ingestion.fail(
-                        &request.request_id,
-                        "run_guard",
-                        "wall_clock_cap",
-                        "E-CTL run wall-clock hard cap reached; resume from checkpoint next provider-local run",
-                        true,
-                    );
-                        tracing::warn!(
-                            "candle ingestion wall-clock cap stopped request {} after {:?}",
-                            request.request_id,
-                            started.elapsed()
-                        );
-                        break;
-                    }
-                }
-            };
+            // One run owns the request/wall budget for every asset. The deadline
+            // is observed cooperatively at the request-admission boundary inside
+            // `ingest_one_with_clock`; an admitted fetch/write is never dropped
+            // mid-commit.
+            let result = crate::candle_store::collection_gate::with_deadline(
+                started + wall_cap,
+                ingest_one_with_clock(&state, &request, clock),
+            )
+            .await;
             match result {
                 Ok(outcome) => {
                     let complete = outcome.complete && outcome.terminal_error.is_none();
@@ -4388,6 +4370,21 @@ fn spawn_worker_for_requests_with_clock(
                     }
                 }
                 Err(error) => {
+                    if error.is::<WallClockCap>() {
+                        let _ = state.candle_ingestion.fail(
+                            &request.request_id,
+                            "run_guard",
+                            "wall_clock_cap",
+                            "E-CTL run wall-clock cap reached; resume from checkpoint next provider-local run",
+                            true,
+                        );
+                        tracing::warn!(
+                            "candle ingestion wall-clock cap stopped request {} after {:?}",
+                            request.request_id,
+                            started.elapsed()
+                        );
+                        break;
+                    }
                     if error.is::<MinuteDispatchHeld>() {
                         if let Err(error) = state.candle_ingestion.defer_minute_dispatch(&request) {
                             tracing::error!("candle ingestion minute deferral failed: {error:#}");
@@ -4433,10 +4430,13 @@ fn spawn_worker_for_requests_with_clock(
                     false
                 }
             };
-        if continue_run {
+        // Hitting the per-run request cap only recycles the run (releases the
+        // collector/ledger permits); queued work continues immediately.
+        let pause = run_continuation_pause(request_cap_hit);
+        if continue_run && !pause.is_zero() {
             tokio::select! {
                 _ = gate::wait_for_shutdown(&state.data_root) => return,
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = tokio::time::sleep(pause) => {}
             }
         }
         drop(running_guard);
@@ -4444,6 +4444,26 @@ fn spawn_worker_for_requests_with_clock(
             spawn_worker_for_requests_with_clock(state, clock, manual);
         }
     });
+}
+
+/// The run's wall-clock budget ended before this request was admitted to the
+/// provider; the request resumes from its checkpoint in the next run.
+#[derive(Debug)]
+struct WallClockCap;
+impl std::fmt::Display for WallClockCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("wall_clock_cap")
+    }
+}
+impl std::error::Error for WallClockCap {}
+
+fn run_continuation_pause(request_cap_hit: bool) -> Duration {
+    if request_cap_hit { Duration::ZERO } else { Duration::from_secs(1) }
+}
+
+fn run_deadline_passed() -> bool {
+    let now = Instant::now();
+    crate::candle_store::collection_gate::deadline_or(now + Duration::from_secs(86_400 * 365)) <= now
 }
 
 fn record_ingestion_failure(
@@ -4611,6 +4631,7 @@ where
             .get(&request.request_id).and_then(|job| job.pending.clone());
         let replaying_response = pending.is_some();
         anyhow::ensure!(!gate::is_shutting_down(&state.data_root), gate::ShuttingDown);
+        anyhow::ensure!(!run_deadline_passed(), WallClockCap);
         let ncnt = crate::candle_store::minute_ncnt(&request.key.timeframe);
         let classify_ls = request.key.asset == "equity_us"
             && crate::provider_bad_rows::valid_period(Some("us"), &request.key.timeframe);
@@ -9188,6 +9209,51 @@ mod tests {
         assert_eq!(item.refetch.unwrap().result.unwrap().outcome,if found {crate::provider_bad_rows::RefetchOutcome::ResolvedByProvider} else {crate::provider_bad_rows::RefetchOutcome::RangeNotReached});
         server.abort();let _=std::fs::remove_dir_all(root);
         }
+    }
+
+    #[tokio::test]
+    async fn bt69_wall_cap_stops_non_kr_request_before_fetch_without_dropping_writes() {
+        let (root, service) = service("bt69-wall-cap");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
+        let service = &state.candle_ingestion;
+        let key = IngestionKey {
+            asset: "equity_us".into(), market: "us".into(),
+            symbol: "AAPL".into(), timeframe: "D".into(),
+            physical_id: None,
+            identity_map_revision: None,};
+        let (id, _) = service.register_required(key, "user_registration", None, None).unwrap();
+        service.start(&ControlScope { request_id: Some(id.clone()), ..Default::default() }).unwrap();
+        let dispatched = service.dispatch_next().unwrap().unwrap();
+        let error = crate::candle_store::collection_gate::with_deadline(
+            Instant::now(),
+            ingest_one(&state, &dispatched),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<WallClockCap>(), "{error:#}");
+        // Admission stopped cooperatively: nothing was sent and nothing written.
+        assert!(tokio::time::timeout(Duration::from_millis(20), listener.accept()).await.is_err());
+        assert!(!root.join("candle-store/us/D/AAPL.csv").exists());
+        // The worker maps the stop to the resumable wall_clock_cap checkpoint.
+        service.fail(&dispatched.request_id, "run_guard", "wall_clock_cap", "cap", true).unwrap();
+        let stored = service.snapshot().remove(0);
+        assert_eq!(stored.state, RequestState::Failed);
+        assert!(stored.error.as_ref().unwrap().resumable);
+        assert_eq!(stored.error.as_ref().unwrap().error_class, "wall_clock_cap");
+        assert_eq!(stored.checkpoint.cursor, dispatched.checkpoint.cursor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bt69_request_cap_recycles_run_without_idle_pause() {
+        // 12 queued requests with the default cap of 8: the cap-hit exit must
+        // respawn at once, never idle (the 1 s settle only follows other exits).
+        assert_eq!(run_continuation_pause(true), Duration::ZERO);
+        assert_eq!(run_continuation_pause(false), Duration::from_secs(1));
     }
 
     fn set_fixture_minute_default(root: &str, enabled: bool) {

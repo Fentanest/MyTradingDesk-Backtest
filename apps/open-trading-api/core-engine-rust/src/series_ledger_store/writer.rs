@@ -340,6 +340,45 @@ fn envelope(
     Ok((value, bytes, digest))
 }
 
+/// Create-only write whose directory durability is deferred: the file data is
+/// fsynced (fresh temp file, or the existing file on collision) and renamed,
+/// but no directory is synced. The caller MUST `sync_dirs_of` every path
+/// written here before any dependent publication step.
+pub(super) fn write_immutable_deferred(
+    handle: &StoreHandle,
+    path: &str,
+    bytes: &[u8],
+    cap: usize,
+) -> Result<()> {
+    if bytes.len() > cap {
+        return Err(StoreError::new(
+            ErrorKind::CapacityExceeded,
+            format!("immutable file cap: {path}"),
+        ));
+    }
+    match handle.namespace.atomic_write_deferred_dirs(
+        path,
+        bytes,
+        handle.uid,
+        AtomicMode::CreateOnly,
+        true,
+    ) {
+        Ok(_) => Ok(()),
+        Err(error) if error.io.as_ref().and_then(io::Error::raw_os_error) == Some(libc::EEXIST) => {
+            let existing = handle.namespace.read(path, handle.uid, cap)?;
+            if existing.bytes == bytes {
+                handle.namespace.sync_file(path, handle.uid)
+            } else {
+                Err(StoreError::new(
+                    ErrorKind::IdentityMismatch,
+                    format!("immutable path collision: {path}"),
+                ))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn write_immutable(handle: &StoreHandle, path: &str, bytes: &[u8], cap: usize) -> Result<()> {
     if bytes.len() > cap {
         return Err(StoreError::new(
@@ -846,8 +885,11 @@ struct PreparedProjection {
 impl PreparedProjection {
     fn publish(&self, handle: &StoreHandle) -> Result<HotCommit> {
         handle.check_startup_write()?;
+        // Files are fsynced once each (inside the atomic write); every
+        // directory on their chains is then synced once, before ACTIVE.json.
+        let mut written: Vec<&str> = vec![self.payload_ref.as_str()];
         if self.replace_payload {
-            handle.namespace.atomic_write(
+            handle.namespace.atomic_write_deferred_dirs(
                 &self.payload_ref,
                 &self.payload_bytes,
                 handle.uid,
@@ -855,37 +897,34 @@ impl PreparedProjection {
                 false,
             )?;
         } else {
-            write_immutable(
+            write_immutable_deferred(
                 handle,
                 &self.payload_ref,
                 &self.payload_bytes,
                 handle.caps.max_coordinate_bytes,
             )?;
         }
-        handle
-            .namespace
-            .sync_file_chain(&self.payload_ref, handle.uid)?;
+        if self.publication.is_none() {
+            handle.namespace.sync_dirs_of(&written)?;
+        }
         let mut commit = self.commit.clone();
         commit.metrics.coordinate_payload_writes += 1;
         if let Some(metadata) = &self.publication {
-            write_immutable(
+            write_immutable_deferred(
                 handle,
                 &metadata.page_path,
                 &metadata.page_bytes,
                 handle.caps.max_metadata_page_bytes,
             )?;
-            write_immutable(
+            write_immutable_deferred(
                 handle,
                 &metadata.root_path,
                 &metadata.root_bytes,
                 handle.caps.max_metadata_root_bytes,
             )?;
-            handle
-                .namespace
-                .sync_file_chain(&metadata.page_path, handle.uid)?;
-            handle
-                .namespace
-                .sync_file_chain(&metadata.root_path, handle.uid)?;
+            written.push(metadata.page_path.as_str());
+            written.push(metadata.root_path.as_str());
+            handle.namespace.sync_dirs_of(&written)?;
             if let Err(error) = handle.namespace.atomic_write(
                 "ACTIVE.json",
                 &metadata.active_bytes,
