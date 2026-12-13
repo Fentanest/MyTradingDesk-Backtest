@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -482,6 +483,98 @@ func TestP5IPrivateDomesticIndexUsesOfficialCollectionTuples(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != 400 || calls != 6 {
 		t.Fatalf("status %d, calls %d", res.StatusCode, calls)
+	}
+}
+
+func TestBT116PrivateDomesticIndexMinuteAllSeedTimeframes(t *testing.T) {
+	expiresAt := time.Now().In(time.FixedZone("KST", 9*60*60)).Add(2 * time.Hour).Format("2006-01-02 15:04:05")
+	var mu sync.Mutex
+	var calls int
+	seen := map[string]bool{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth2/tokenP" {
+			_, _ = w.Write([]byte(`{"access_token":"TOK","access_token_token_expired":"` + expiresAt + `"}`))
+			return
+		}
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		q := r.URL.Query()
+		if r.Method != http.MethodGet || r.URL.Path != domesticIndexMinutePath || r.Header.Get("tr_id") != "FHKUP03500200" {
+			t.Errorf("unexpected KIS minute tuple: %s %s %s", r.Method, r.URL.Path, r.Header.Get("tr_id"))
+		}
+		for key, value := range map[string]string{
+			"FID_COND_MRKT_DIV_CODE": "U",
+			"FID_ETC_CLS_CODE":       "1",
+			"FID_PW_DATA_INCU_YN":    "Y",
+		} {
+			if q.Get(key) != value {
+				t.Errorf("%s=%q, want %q", key, q.Get(key), value)
+			}
+		}
+		if len(q) != 5 {
+			t.Errorf("query keys=%v, want the five official minute keys", q)
+		}
+		code, hour := q.Get("FID_INPUT_ISCD"), q.Get("FID_INPUT_HOUR_1")
+		mu.Lock()
+		seen[code+"@"+hour] = true
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"rt_cd":"0","output1":{"bstp_cls_code":"` + code + `"},"output2":[]}`))
+	}))
+	defer server.Close()
+
+	manager := auth.NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: server.URL})
+	app := fiber.New()
+	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: kis.NewClient(manager)})
+	timeframes := map[string]string{
+		"1m": "60", "3m": "180", "5m": "300", "10m": "600", "15m": "900",
+		"30m": "1800", "60m": "3600", "120m": "7200", "240m": "14400",
+	}
+	indexes := map[string]string{"0001": "001", "1001": "301", "2001": "101"}
+	for code := range indexes {
+		for period := range timeframes {
+			response, err := app.Test(httptest.NewRequest(http.MethodGet,
+				"/internal/candle-ingestion/domestic-index/"+code+"?period="+period+"&past=Y", nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload map[string]any
+			decodeErr := json.NewDecoder(response.Body).Decode(&payload)
+			response.Body.Close()
+			if response.StatusCode != http.StatusOK || decodeErr != nil {
+				t.Fatalf("%s/%s status=%d decode=%v", code, period, response.StatusCode, decodeErr)
+			}
+			if fmt.Sprint(payload["raw_response"]) == "" || len(fmt.Sprint(payload["response_sha256"])) != 64 {
+				t.Fatalf("%s/%s missing raw proof: %v", code, period, payload)
+			}
+		}
+	}
+	mu.Lock()
+	observed := len(seen)
+	mu.Unlock()
+	if observed != 27 || calls != 27 {
+		t.Fatalf("combinations observed=%d sends=%d, want 27", observed, calls)
+	}
+	for code := range indexes {
+		for _, seconds := range timeframes {
+			if !seen[code+"@"+seconds] {
+				t.Fatalf("missing official call for %s@%s: %v", code, seconds, seen)
+			}
+		}
+	}
+	for _, query := range []string{"period=0m&past=Y", "period=241m&past=Y", "period=bad&past=Y", "period=1m&past=X"} {
+		response, err := app.Test(httptest.NewRequest(http.MethodGet,
+			"/internal/candle-ingestion/domestic-index/0001?"+query, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s status=%d, want 400", query, response.StatusCode)
+		}
+	}
+	if calls != 27 {
+		t.Fatalf("rejected queries reached upstream: sends=%d", calls)
 	}
 }
 
