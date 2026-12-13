@@ -105,9 +105,14 @@ static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// E-CTL worker singleton. Registration and each automatic schedule may race to
 /// wake it, but only one dispatcher may own FIFO at a time.
 static WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
+/// BT #126: an automatic wake that lost the `WORKER_RUNNING` CAS. The wake claim
+/// and the final eligibility check run off-thread, so a request registered while
+/// the worker is deciding to exit must re-spawn once the worker has released
+/// `WORKER_RUNNING` (all accesses SeqCst).
+static WAKE_MISSED: AtomicBool = AtomicBool::new(false);
 struct WorkerRunningGuard<'a>(&'a AtomicBool);
 impl Drop for WorkerRunningGuard<'_> {
-    fn drop(&mut self) {self.0.store(false,Ordering::Release);}
+    fn drop(&mut self) {self.0.store(false,Ordering::SeqCst);}
 }
 
 const INTEGRITY_RECOLLECTION_MAX_ATTEMPTS: u32 = 3;
@@ -1763,6 +1768,25 @@ impl CandleIngestionService {
     ) -> Option<&'static crate::provider_minute_cache::SupplyWindow> {
         #[cfg(test)]
         {
+            let gate = {
+                let mut slot = SUPPLY_VETO_GATE.lock().unwrap();
+                if slot.as_ref().is_some_and(|gate| gate.root == self.data_root) {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(());
+                let (released, cvar) = &*gate.release;
+                let mut released = released.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+            }
+        }
+        #[cfg(test)]
+        {
             // The targets lock has no try-variant; probe it from another thread.
             let targets_free = {
                 // Detached: if the lock were held it would only finish later.
@@ -2132,6 +2156,15 @@ fn needs_supply_veto(request: &IngestionRequest) -> bool {
         && request.source == "ls:g3204,g3203"
 }
 
+/// BT #126 test gate: the next veto for `root` announces itself and blocks until released.
+#[cfg(test)]
+struct SupplyVetoGate {
+    root: String,
+    entered: std::sync::mpsc::Sender<()>,
+    release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+#[cfg(test)]
+static SUPPLY_VETO_GATE: std::sync::Mutex<Option<SupplyVetoGate>> = std::sync::Mutex::new(None);
 /// BT #126 test probe: `(data_root, thread, no ingestion lock held)` per veto.
 #[cfg(test)]
 static SUPPLY_VETO_PROBES: std::sync::Mutex<Vec<(String, std::thread::ThreadId, bool)>> =
@@ -4687,9 +4720,12 @@ fn spawn_worker_for_requests_with_clock(
     };
 
     if WORKER_RUNNING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
+        if manual.is_none() {
+            WAKE_MISSED.store(true, Ordering::SeqCst);
+        }
         // Keep a second explicit HTTP operation's scope until the single writer
         // is free. Automatic wakes need no waiting task.
         if manual.is_some() {
@@ -4711,18 +4747,19 @@ fn spawn_worker_for_requests_with_clock(
         // BT #126: the wake claim evaluates the supply veto (canonical store
         // I/O); keep it off the HTTP handler's async thread. Dropping the guard
         // on an early return restores WORKER_RUNNING.
+        WAKE_MISSED.store(false, Ordering::SeqCst);
         let claim_state = state.clone();
         let claim_manual = manual.clone();
         let claimed = tokio::task::spawn_blocking(move || {
             claim_state.candle_ingestion.claim_wake_for_requests(claim_manual.as_deref())
         })
         .await;
-        match claimed {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => return,
+        let claim_failed = match claimed {
+            Ok(Ok(true)) => false,
+            Ok(Ok(false)) => true,
             Ok(Err(error)) => {
                 tracing::error!("candle ingestion wake claim failed: {error:#}");
-                return;
+                true
             }
             Err(error) => {
                 #[cfg(test)]
@@ -4730,8 +4767,19 @@ fn spawn_worker_for_requests_with_clock(
                     std::panic::resume_unwind(error.into_panic());
                 }
                 tracing::error!("candle ingestion wake claim task failed: {error}");
-                return;
+                true
             }
+        };
+        if claim_failed {
+            // Release every permit and WORKER_RUNNING before honouring a wake
+            // that arrived while this claim was being decided.
+            drop(collector);
+            drop(ledger_permit);
+            drop(running_guard);
+            if manual.is_none() && WAKE_MISSED.swap(false, Ordering::SeqCst) {
+                spawn_worker_for_requests_with_clock(state, clock, None);
+            }
+            return;
         }
         let _collector = collector;
         let _ledger_permit = ledger_permit;
@@ -4874,6 +4922,7 @@ fn spawn_worker_for_requests_with_clock(
                 tracing::error!("candle ingestion pending wake persistence failed: {error:#}");
             }
         }
+        WAKE_MISSED.store(false, Ordering::SeqCst);
         let continue_run = !gate::is_shutting_down(&state.data_root)
             && match run_blocking(&state, &manual, |svc, manual| svc.has_dispatchable_requests(manual)).await {
                 Ok(dispatchable) => dispatchable,
@@ -4891,9 +4940,13 @@ fn spawn_worker_for_requests_with_clock(
                 _ = tokio::time::sleep(pause) => {}
             }
         }
+        drop(_collector);
+        drop(_ledger_permit);
         drop(running_guard);
         if continue_run {
             spawn_worker_for_requests_with_clock(state, clock, manual);
+        } else if manual.is_none() && WAKE_MISSED.swap(false, Ordering::SeqCst) {
+            spawn_worker_for_requests_with_clock(state, clock, None);
         }
     });
 }
@@ -6240,6 +6293,82 @@ mod tests {
         assert!(!spawned.is_empty());
         assert!(spawned.iter().all(|(tid, free)| *tid != runtime_tid && *free), "{spawned:?}");
         assert!(!worker_running());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt126_f2_concurrent_wake_during_claim_exit_is_not_lost() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
+        let (root, service) = service("bt126-f2-wake");
+        let root_str = root.to_string_lossy().into_owned();
+        crate::collection_targets::test_admit(&root_str, &[], &["NFLX", "AAPL"]);
+        let us_key = |symbol: &str| IngestionKey {
+            asset: "equity_us".into(),
+            market: "nas".into(),
+            symbol: symbol.into(),
+            timeframe: "1m".into(),
+            physical_id: None,
+            identity_map_revision: None,
+        };
+        // A is vetoed (cached unsupplied window); the first worker's claim will exit false.
+        let (vetoed_id, _) = service
+            .register_required(us_key("NFLX"), "consumer_store_miss", Some(1786053600), Some(1786053660))
+            .unwrap();
+        service
+            .start(&ControlScope { request_id: Some(vetoed_id), ..ControlScope::default() })
+            .unwrap();
+        let _owner = crate::series_ledger_store::test_owner(&root_str);
+        let state = Arc::new(offline_engine(
+            &root,
+            service,
+            crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"),
+        ));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        *SUPPLY_VETO_GATE.lock().unwrap() = Some(SupplyVetoGate {
+            root: root_str.clone(),
+            entered: entered_tx,
+            release: release.clone(),
+        });
+        spawn_worker(state.clone());
+        // The first worker is now inside its wake claim (veto evaluation).
+        let entered = tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap();
+        assert!(entered.is_ok(), "first worker never reached the veto");
+        assert!(worker_running());
+        // A new dispatchable request arrives, and its automatic wake loses the CAS.
+        let (fresh_id, _) = state
+            .candle_ingestion
+            .register_required(us_key("AAPL"), "consumer_store_miss", Some(1786053600), Some(1786053660))
+            .unwrap();
+        state
+            .candle_ingestion
+            .start(&ControlScope { request_id: Some(fresh_id.clone()), ..ControlScope::default() })
+            .unwrap();
+        WAKE_MISSED.store(false, Ordering::SeqCst);
+        spawn_worker(state.clone());
+        assert!(WAKE_MISSED.load(Ordering::SeqCst), "the lost CAS must be recorded");
+        {
+            let (flag, cvar) = &*release;
+            *flag.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let fresh = state
+                    .candle_ingestion
+                    .snapshot()
+                    .into_iter()
+                    .find(|r| r.request_id == fresh_id)
+                    .unwrap();
+                if fresh.attempt >= 1 && !worker_running() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a wake lost while the first worker exited must re-spawn and dispatch");
     }
 
     #[tokio::test]

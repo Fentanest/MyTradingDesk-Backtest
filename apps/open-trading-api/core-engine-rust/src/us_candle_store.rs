@@ -1504,15 +1504,48 @@ fn premature_daily_bar_dates(root: &str, sym: &UsSymbol) -> Vec<NaiveDate> {
 /// `target_already_complete` 로 스킵되는 기존 사용자 스토어의 미정산 D 행을
 /// durable retry 원장에 올린다. 각 종목의 최신 미정산 날짜 하나만 적재하고,
 /// 이미 활성 `retry_at` 이 있는 종목은 건드리지 않는다.
+#[cfg(test)]
 fn enqueue_premature_daily_repairs(
     root: &str,
     st: &mut UsUpdateState,
     universe: &[UsSymbol],
     now_ts: i64,
 ) -> usize {
+    let latest: Vec<_> = universe
+        .iter()
+        .map(|sym| premature_daily_bar_dates(root, sym).last().copied())
+        .collect();
+    apply_premature_daily_repairs(root, st, universe, &latest, now_ts)
+}
+
+/// BT #126: the per-symbol CSV scan runs on the blocking pool; `st` is updated here.
+async fn enqueue_premature_daily_repairs_async(
+    root: &str,
+    st: &mut UsUpdateState,
+    universe: &[UsSymbol],
+    now_ts: i64,
+) -> Result<usize> {
+    let (scan_root, scan_universe) = (root.to_owned(), universe.to_vec());
+    let latest = crate::candle_csv::blocking(move || {
+        Ok(scan_universe
+            .iter()
+            .map(|sym| premature_daily_bar_dates(&scan_root, sym).last().copied())
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    Ok(apply_premature_daily_repairs(root, st, universe, &latest, now_ts))
+}
+
+fn apply_premature_daily_repairs(
+    root: &str,
+    st: &mut UsUpdateState,
+    universe: &[UsSymbol],
+    latest: &[Option<NaiveDate>],
+    now_ts: i64,
+) -> usize {
     let mut queued = 0;
-    for sym in universe {
-        let Some(date) = premature_daily_bar_dates(root, sym).last().copied() else {
+    for (sym, date) in universe.iter().zip(latest) {
+        let Some(date) = *date else {
             continue;
         };
         if st
@@ -5812,12 +5845,18 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                 // "완료"로 끝났더라도 정산 경계 뒤에서 한 번 덮어써야 한다.
                 match target_universe(&state.data_root) {
                     Ok(universe) => {
-                        enqueue_premature_daily_repairs(
+                        if let Err(error) = enqueue_premature_daily_repairs_async(
                             &state.data_root,
                             &mut previous,
                             &universe,
                             now,
-                        );
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                "US completed campaign: premature daily rescan failed: {error:#}"
+                            );
+                        }
                     }
                     Err(error) => tracing::warn!(
                         "US completed campaign: premature daily rescan unavailable: {error:#}"
@@ -11543,6 +11582,26 @@ mod tests {
         let before = crate::candle_csv::test_read_threads(&proofs_path).len();
         let _ = committed_target_proofs_keyed_async(&root, "D", "AAPL", None, "2026-08-07").await;
         let during = crate::candle_csv::test_read_threads(&proofs_path)[before..].to_vec();
+        assert!(!during.is_empty());
+        assert!(during.iter().all(|t| *t != runtime_tid), "{during:?}");
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt126_f2_enqueue_premature_daily_repairs_reads_csv_off_runtime() {
+        let runtime_tid = std::thread::current().id();
+        let root_dir = tmp_root("bt126-f2-premature");
+        let root = root_dir.as_str().to_owned();
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
+        let sym = usym("AAPL", true);
+        let bar = [Candle::new(bar_ts(2026, 8, 7), 1.0, 2.0, 0.5, 1.5, 10.0)];
+        merge_write(&root, "D", "AAPL", &bar).await.unwrap();
+        let path = store_file_path(&root, "D", "AAPL");
+        let before = crate::candle_csv::test_read_threads(&path).len();
+        let mut st = UsUpdateState::default();
+        enqueue_premature_daily_repairs_async(&root, &mut st, std::slice::from_ref(&sym), 0)
+            .await
+            .unwrap();
+        let during = crate::candle_csv::test_read_threads(&path)[before..].to_vec();
         assert!(!during.is_empty());
         assert!(during.iter().all(|t| *t != runtime_tid), "{during:?}");
     }
