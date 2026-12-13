@@ -631,6 +631,48 @@ pub(crate) fn estimate_capacity_krw(
     (total_adv * rate).max(0.0)
 }
 
+/// 최적화 목적함수 점수에 쓰는 지표 묶음. 구간(곡선 일부)만으로 계산해 그 구간 밖
+/// 자료가 점수에 섞이지 않는다.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ObjectiveScores {
+    pub sharpe: f64,
+    pub sortino: f64,
+    pub calmar: f64,
+    pub total_return: f64,
+    pub profit_factor: f64,
+    pub max_drawdown: f64,
+    pub annual_return: f64,
+}
+
+/// `values`(자본 곡선 값, 시작 기준점 포함 가능)와 구간의 실현 손익으로 목적함수 지표를 계산한다.
+pub(crate) fn objective_scores(
+    initial: f64,
+    values: &[f64],
+    realized_profits: &[f64],
+    periods_per_year: f64,
+) -> ObjectiveScores {
+    let returns = daily_return_series(values);
+    let final_capital = values.last().copied().unwrap_or(initial);
+    let drawdown = max_drawdown(values);
+    let annual = annualized_return(initial, final_capital, values.len(), periods_per_year);
+    let wins: f64 = realized_profits.iter().copied().filter(|v| *v > 0.0).sum();
+    let losses: f64 = realized_profits.iter().copied().filter(|v| *v < 0.0).map(f64::abs).sum();
+    let profit_factor = if losses <= 0.0 {
+        if wins > 0.0 { f64::INFINITY } else { 0.0 }
+    } else {
+        wins / losses.max(f64::EPSILON)
+    };
+    ObjectiveScores {
+        sharpe: sharpe_ratio(&returns, periods_per_year),
+        sortino: sortino_ratio(&returns, periods_per_year),
+        calmar: if drawdown > f64::EPSILON { annual / drawdown } else { 0.0 },
+        total_return: percent_change(initial, final_capital),
+        profit_factor,
+        max_drawdown: drawdown,
+        annual_return: annual,
+    }
+}
+
 pub(crate) fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }

@@ -67,6 +67,10 @@ class BacktestRunRequest(BaseModel):
     tax_rate: float | None = None
     slippage: float | None = None
     param_overrides: dict[str, Any] = Field(default_factory=dict)
+    # Rust 전용 탐색 입력. LEAN 은 단일 실행만 하므로 값이 있으면 조용히 무시하지 않고 거절한다.
+    parameter_grid: dict[str, Any] | None = None
+    walk_forward: dict[str, Any] | None = None
+    optimization_objective: str | None = None
     # Rust 전용 배분 선택. LEAN 은 equal_static 만 실행하며 다른 값은 조용히 무시하지 않고 거절한다.
     portfolio_allocation: str = "equal_static"
     rebalance_every_bars: int | None = None

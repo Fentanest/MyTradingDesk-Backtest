@@ -20,6 +20,7 @@ pub(crate) mod report;
 pub(crate) mod provider_gaps;
 mod series_loader;
 mod validation;
+pub(crate) mod optimization;
 
 #[cfg(test)]
 pub(crate) use data_loader::load_candle_map;
@@ -1421,6 +1422,8 @@ mod tests {
 mod u8_tests;
 #[cfg(test)]
 mod s2c_tests;
+#[cfg(test)]
+mod s2d_tests;
 
 #[cfg(test)]
 mod spl_tests;

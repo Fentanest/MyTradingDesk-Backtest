@@ -132,12 +132,62 @@ def load_preset_doc(strategy_id: str) -> Dict[str, Any]:
     return parse_yaml_document(path.read_text(encoding="utf-8"))
 
 
+# Rust 엔진(`optimization.rs`)의 화이트리스트와 같다. 미지 키는 조용히 무시하지 않고 거절한다.
+_RISK_PERCENT_BLOCKS = {
+    "risk.stop_loss_pct": "stop_loss",
+    "risk.take_profit_pct": "take_profit",
+    "risk.trailing_stop_pct": "trailing_stop",
+    "risk.break_even_pct": "break_even",
+}
+_RISK_PROFIT_PROTECT = {
+    "risk.profit_protect.activation_profit_pct": "activation_profit_pct",
+    "risk.profit_protect.protect_profit_pct": "protect_profit_pct",
+}
+_RISK_MAX_DAILY_BUYS = "risk.max_daily_buys_per_symbol"
+
+
+def _is_risk_key(key: str) -> bool:
+    return isinstance(key, str) and key.strip().startswith("risk.")
+
+
+def apply_risk_overrides(doc: Dict[str, Any], overrides: Mapping[str, Any]) -> None:
+    """`risk.*` 점 표기 오버라이드를 문서의 `risk` 블록에 반영한다. 미지 키·잘못된 값은 ValueError."""
+    risk = doc.get("risk")
+    if risk is None:
+        risk = {}
+        doc["risk"] = risk
+    risk = _expect_mapping(risk, "risk")
+    for raw_key, value in overrides.items():
+        key = raw_key.strip()
+        if key == _RISK_MAX_DAILY_BUYS:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{key}: 0 이상의 정수를 입력해 주세요.")
+            risk["max_daily_buys_per_symbol"] = value
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value in (float("inf"), float("-inf")):
+            raise ValueError(f"{key}: 숫자를 입력해 주세요.")
+        if key in _RISK_PERCENT_BLOCKS:
+            block = _expect_mapping(risk.setdefault(_RISK_PERCENT_BLOCKS[key], {}), key)
+            block["enabled"] = True
+            block["percent"] = value
+        elif key in _RISK_PROFIT_PROTECT:
+            block = _expect_mapping(risk.setdefault("profit_protect", {}), key)
+            block["enabled"] = True
+            block[_RISK_PROFIT_PROTECT[key]] = value
+        else:
+            raise ValueError(
+                f"지원하지 않는 위험 관리 항목입니다: {key}. 허용: "
+                + ", ".join(sorted([*_RISK_PERCENT_BLOCKS, *_RISK_PROFIT_PROTECT, _RISK_MAX_DAILY_BUYS]))
+            )
+
+
 def render_preset_yaml(
     strategy_id: str,
     param_overrides: Mapping[str, Any] | None = None,
 ) -> str:
     doc = load_preset_doc(strategy_id)
     overrides = dict(param_overrides or {})
+    risk_overrides = {k: overrides.pop(k) for k in list(overrides) if _is_risk_key(k)}
     strategy = _expect_mapping(doc.get("strategy"), "strategy")
     params = _expect_mapping(strategy.get("params", {}), "strategy.params")
 
@@ -148,6 +198,8 @@ def render_preset_yaml(
     for name, override in overrides.items():
         param = _expect_mapping(params[name], f"strategy.params.{name}")
         param["default"] = override
+    if risk_overrides:
+        apply_risk_overrides(doc, risk_overrides)
 
     return yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
 

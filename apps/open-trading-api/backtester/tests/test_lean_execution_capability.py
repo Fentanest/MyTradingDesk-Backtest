@@ -104,3 +104,15 @@ async def test_missing_us_costs_refused_before_job_creation(tmp_path):
     with pytest.raises(LeanBacktestError, match='COST_DEFAULT_UNAVAILABLE'):
         await service.submit(req)
     service.jobs.create.assert_not_awaited()
+
+
+def test_search_inputs_are_refused_by_lean_not_silently_ignored():
+    req = build_us_daily_request()
+    for update in (
+        {'parameter_grid': {'fast_period': [3, 5]}},
+        {'walk_forward': {'mode': 'rolling', 'folds': 3}},
+        {'optimization_objective': 'sortino'},
+    ):
+        with pytest.raises(LeanBacktestError, match='LEAN_MARKET_CONTEXT_UNSUPPORTED'):
+            validate_lean_market_context(req.model_copy(update=update))
+    validate_lean_market_context(req.model_copy(update={'parameter_grid': {}}))

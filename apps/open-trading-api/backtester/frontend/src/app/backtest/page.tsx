@@ -35,6 +35,10 @@ import { formatAvgHolding, formatMarketMoney, formatTradeHolding, resultMarket }
 import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { apiGet } from "@/lib/api/client";
+import { OptimizationControls } from "@/components/backtest/OptimizationControls";
+import { WalkForwardTable } from "@/components/backtest/WalkForwardTable";
+import { buildParameterGrid, buildWalkForward, countCandidates, MAX_GRID_CANDIDATES, yamlParamNames, type WalkForwardDraft } from "@/lib/api/backtest-optimization";
+import type { OptimizationObjective } from "@/types/backtest";
 import { fetchConfirmedEndDateChunked, paginateTrades, resolveGridParamLabel, TRADES_PAGE_SIZE } from "@/lib/api/backtest-workbench-helpers";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
@@ -469,6 +473,8 @@ export default function BacktestPage() {
   const [volumeParticipationPct, setVolumeParticipationPct] = useState(10);
   const [membershipMode, setMembershipMode] = useState<"off" | "warn" | "strict">("warn");
   const [parameterGridText, setParameterGridText] = useState("");
+  const [optimizationObjective, setOptimizationObjective] = useState<OptimizationObjective>("sharpe");
+  const [walkForwardDraft, setWalkForwardDraft] = useState<WalkForwardDraft>({ mode: "off", folds: 3, oosRatioPct: 20 });
   const [portfolioAllocation, setPortfolioAllocation] = useState<"equal_static" | "equal_rebalance">("equal_static");
   const [rebalanceEveryBars, setRebalanceEveryBars] = useState(20);
 
@@ -702,6 +708,10 @@ export default function BacktestPage() {
       setPortfolioAllocation(input.portfolio_allocation ?? "equal_static");
       setRebalanceEveryBars(input.rebalance_every_bars ?? 20);
       setParameterGridText(input.parameter_grid ? JSON.stringify(input.parameter_grid) : "");
+      setOptimizationObjective(input.optimization_objective ?? "sharpe");
+      setWalkForwardDraft(input.walk_forward
+        ? { mode: input.walk_forward.mode, folds: input.walk_forward.folds, oosRatioPct: (input.walk_forward.oos_ratio ?? 0.2) * 100 }
+        : { mode: "off", folds: 3, oosRatioPct: 20 });
     }
     setRestoredWithoutInputs(!input);
     setResultCollapsed(false);
@@ -878,17 +888,21 @@ export default function BacktestPage() {
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           throw new Error("설정값 탐색 범위를 다시 입력해 주세요.");
         }
-        parameterGrid = Object.fromEntries(Object.entries(parsed).map(([key, draft]) => {
-          const values = typeof draft === "string"
-            ? draft.trim().split(/[,，\s]+/).filter(Boolean).map(Number)
-            : draft;
-          if (!key.trim() || !Array.isArray(values) || values.length === 0 ||
-              values.some(value => typeof value === "number" ? !Number.isFinite(value) : typeof value !== "string" && typeof value !== "boolean")) {
-            throw new Error("탐색할 숫자를 쉼표로 구분해 입력해 주세요.");
-          }
-          return [key, values];
-        }));
+        parameterGrid = buildParameterGrid(parsed as Record<string, unknown>);
       }
+      if (countCandidates(parameterGrid) > MAX_GRID_CANDIDATES) {
+        throw new Error(`탐색 조합이 최대 ${MAX_GRID_CANDIDATES}개를 넘습니다. 범위를 줄여 주세요.`);
+      }
+      const walkForward = buildWalkForward(walkForwardDraft);
+      const searchOptions = parameterGrid || walkForward
+        ? {
+            parameter_grid: parameterGrid,
+            walk_forward: walkForward,
+            optimization_objective: optimizationObjective,
+            max_grid_candidates: MAX_GRID_CANDIDATES,
+            max_grid_parallelism: 2,
+          }
+        : {};
 
       const snapshotKey = checkKey, snapshotSettings = settingsKey;
       if (!activeYaml) throw new Error("전략 내용을 불러오는 중입니다. 잠시 후 다시 실행해 주세요.");
@@ -930,6 +944,7 @@ export default function BacktestPage() {
           market,
           resolveBacktestSession(market, venue, usSession),
           {
+            ...searchOptions,
             param_overrides: paramOverrides,
             oos_fraction: oosFractionPct / 100,
             bootstrap_samples: bootstrapSamples,
@@ -968,9 +983,7 @@ export default function BacktestPage() {
           max_volume_participation_pct: volumeParticipationPct,
           broker,
           membership_mode: membershipMode,
-          parameter_grid: parameterGrid,
-          max_grid_candidates: 32,
-          max_grid_parallelism: 2,
+          ...searchOptions,
           portfolio_allocation: portfolioAllocation,
           rebalance_every_bars:
             portfolioAllocation === "equal_rebalance" ? rebalanceEveryBars : undefined,
@@ -1023,6 +1036,8 @@ export default function BacktestPage() {
     volumeParticipationPct,
     membershipMode,
     parameterGridText,
+    optimizationObjective,
+    walkForwardDraft,
     portfolioAllocation,
     rebalanceEveryBars,
     paramOverrides,
@@ -1458,23 +1473,18 @@ export default function BacktestPage() {
                 />
               </div>
               <div className="ds-field" style={{ gridColumn: "1 / -1" }}>
-                <span className="ds-label">설정값 탐색 범위 (저장 전략 전용)</span>
-                {!importedYaml && Object.entries(selectedStrategy?.params ?? {}).map(([name, definition]) => {
-                  const draft = parameterGridDraft[name];
-                  const label = `${definition.label || "설정값"} 탐색 후보`;
-                  return <label className="ds-field" key={name}>
-                    <span className="ds-caption">{label}</span>
-                    <input className="ds-input" aria-label={label} placeholder="예: 10, 20, 30"
-                      value={Array.isArray(draft) ? draft.join(", ") : draft ?? ""}
-                      onChange={event => {
-                        const next = { ...parameterGridDraft };
-                        if (event.target.value.trim()) next[name] = event.target.value;
-                        else delete next[name];
-                        setParameterGridText(Object.keys(next).length ? JSON.stringify(next) : "");
-                      }} />
-                  </label>;
-                })}
-                <p className="ds-hint">{importedYaml ? "전략 파일은 설정값 탐색을 지원하지 않습니다." : selectedStrategy?.params && Object.keys(selectedStrategy.params).length ? "비교할 숫자를 쉼표로 구분하세요. 빈칸은 현재 설정을 사용합니다." : "탐색할 설정이 있는 저장 전략을 선택하세요."}</p>
+                <span className="ds-label">설정값 탐색 · 워크포워드</span>
+                <OptimizationControls
+                  params={importedYaml
+                    ? yamlParamNames(importedYaml).map(name => ({ name, label: name }))
+                    : Object.entries(selectedStrategy?.params ?? {}).map(([name, definition]) => ({ name, label: definition.label || "설정값" }))}
+                  drafts={parameterGridDraft}
+                  onDraftsChange={next => setParameterGridText(Object.keys(next).length ? JSON.stringify(next) : "")}
+                  objective={optimizationObjective}
+                  onObjectiveChange={setOptimizationObjective}
+                  walk={walkForwardDraft}
+                  onWalkChange={setWalkForwardDraft}
+                />
               </div>
               {startDate && endDate && startDate > endDate && <p role="alert">시작일은 종료일보다 늦을 수 없습니다.</p>}
               <div className="ds-field">
@@ -1927,6 +1937,13 @@ export default function BacktestPage() {
                   {result.validation.rolling_oos ? <p className="ds-data-sm">확장형 {result.validation.rolling_oos.fold_count}회 분할 · 최초 훈련 {result.validation.rolling_oos.train_start}~{result.validation.rolling_oos.train_end}: {formatPercent(result.validation.rolling_oos.train_return_pct)} · 검증 구간 누적 성과 {formatPercent(result.validation.rolling_oos.aggregate_oos_return_pct)} · {boundaryTimezoneLabel(result.validation.rolling_oos.boundary_timezone)}<span className="ds-caption" style={{ display: "block" }}>현재 설정을 검증한 결과입니다. 최적 설정 선택은 설정값 탐색을 실행한 경우에만 표시합니다.</span></p> : null}
                   {result.validation.bootstrap ? <p className="ds-data-sm">재현 기준 {result.validation.seed} · {result.validation.bootstrap.samples.toLocaleString()}회 · 손익 하위 5% / 중앙값 / 상위 5% {formatCurrency(result.validation.bootstrap.p05_profit)} / {formatCurrency(result.validation.bootstrap.median_profit)} / {formatCurrency(result.validation.bootstrap.p95_profit)} · 파산확률 {formatPercent(result.validation.bootstrap.ruin_probability_pct)}</p> : null}
                 </div>
+              ) : null}
+
+              {result.walk_forward ? (
+                <WalkForwardTable
+                  summary={result.walk_forward}
+                  paramLabel={name => resolveGridParamLabel(allStrategies, result.strategy_id ?? selectedId, strategyText(result.strategy_name), name)}
+                />
               ) : null}
 
               {result.grid_search ? (

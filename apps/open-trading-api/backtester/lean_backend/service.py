@@ -134,6 +134,12 @@ def candle_store_guidance(exc: CandleStoreError, symbol: str, kind: str) -> str:
 
 def validate_lean_market_context(request: BacktestRunRequest) -> None:
     """Select a verified CSV execution capability; never relabel another axis."""
+    if request.parameter_grid or request.walk_forward is not None or request.optimization_objective is not None:
+        raise LeanBacktestError(
+            "LEAN_MARKET_CONTEXT_UNSUPPORTED: "
+            "request.parameter_grid/walk_forward/optimization_objective; "
+            "실행 방식에서 캔들 재생을 선택해 주세요."
+        )
     if request.portfolio_allocation != "equal_static":
         raise LeanBacktestError(
             "LEAN_MARKET_CONTEXT_UNSUPPORTED: "

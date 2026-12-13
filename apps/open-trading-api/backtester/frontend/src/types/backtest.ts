@@ -31,6 +31,10 @@ export interface BacktestRequest {
   membership_mode?: "off" | "warn" | "strict";
   param_overrides?: Record<string, number | string | boolean>;
   parameter_grid?: Record<string, Array<number | string | boolean>>;
+  /** 목적함수. 생략하면 서버가 sharpe 를 쓴다. */
+  optimization_objective?: OptimizationObjective;
+  /** 구간별 재최적화 워크포워드. 생략하면 켜지지 않는다. */
+  walk_forward?: WalkForwardRequest;
   max_grid_candidates?: number;
   max_grid_parallelism?: number;
   fill_model?: "candle_close" | "order_book";
@@ -44,8 +48,50 @@ export interface BacktestRequest {
   rebalance_every_bars?: number;
 }
 
+export type OptimizationObjective = "sharpe" | "sortino" | "calmar" | "total_return" | "profit_factor";
+
+export interface WalkForwardRequest {
+  mode: "rolling" | "anchored";
+  /** 2~10 */
+  folds: number;
+  /** 0.1~0.5, 생략 시 0.2 */
+  oos_ratio?: number;
+}
+
+export interface WalkForwardFold {
+  fold_index: number;
+  train_start: string;
+  train_end: string;
+  oos_start: string;
+  oos_end: string;
+  candidates_evaluated: number;
+  selected_params: Record<string, unknown>;
+  is_score: number | null;
+  oos_score: number | null;
+  is_return_pct: number;
+  oos_return_pct: number;
+  degradation_ratio: number | null;
+}
+
+export interface WalkForwardSummary {
+  mode: "rolling" | "anchored";
+  folds_requested: number;
+  oos_ratio: number;
+  objective: OptimizationObjective;
+  folds: WalkForwardFold[];
+  oos_return_pct: number;
+  mean_degradation_ratio: number | null;
+  selection_basis: string;
+  degradation_definition: string;
+}
+
 export interface CustomBacktestRequest {
   param_overrides?: Record<string, number | string | boolean>;
+  parameter_grid?: Record<string, Array<number | string | boolean>>;
+  optimization_objective?: OptimizationObjective;
+  walk_forward?: WalkForwardRequest;
+  max_grid_candidates?: number;
+  max_grid_parallelism?: number;
   strategy_id?: never;
   yaml_content: string;
   symbols: string[];
@@ -310,6 +356,7 @@ export interface BacktestResult {
       sampling_unit: string;
     };
   };
+  walk_forward?: WalkForwardSummary;
   grid_search?: {
     selection_metric: string;
     selected_candidate: number;

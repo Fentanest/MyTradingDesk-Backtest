@@ -4,6 +4,7 @@ import fs from "node:fs";
 import ts from "typescript";
 import { isValidInitialCapital } from "./bt99-guards";
 import { resolveBacktestSession, resolveBacktestVenue } from "./backtest-run-check";
+import { buildParameterGrid, buildWalkForward, countCandidates, MAX_GRID_CANDIDATES } from "./backtest-optimization";
 import { strategyCheckErrorSummary } from "../../components/backtest/StrategyCheckDetails";
 
 // Execute the real callback with the existing page-helper test approach.
@@ -29,7 +30,8 @@ for (const scenario of ["network", "unavailable", "invalid-document", "hash-chan
       selectedId: null, importedYaml: "fixture yaml", selectedStocks: ["005930"],
       broker: "kiwoom", startDate: "2026-01-01", endDate: "2026-01-02", market: "kr", venue: "krx",
       interval: "1d", initialCapital: 100000, commissionRate: "0.1", taxRate: "0.1", slippage: "0",
-      parameterGridText: "", checkKey: "{}", settingsKey: "settings", activeYaml: "fixture yaml",
+      parameterGridText: "", optimizationObjective: "sharpe", walkForwardDraft: { mode: "off", folds: 3, oosRatioPct: 20 },
+      buildParameterGrid, buildWalkForward, countCandidates, MAX_GRID_CANDIDATES, checkKey: "{}", settingsKey: "settings", activeYaml: "fixture yaml",
       latestCheckKey, sourceHash: async (v: string): Promise<string> => {
         if (scenario === "hash-change") latestCheckKey.current = "changed";
         return v === "{}" ? "context" : "source";
