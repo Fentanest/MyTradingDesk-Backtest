@@ -2284,3 +2284,27 @@ fn bt118_corrupt_state_between_pages_still_fails_closed() {
     assert!(ingestion::gaps(&f.root, "kr", "krx", "005930", "D", None).is_err());
     assert!(ingestion::buckets_for_items(&f.root, &ids).is_err());
 }
+
+#[test]
+fn bt118_non_conflicting_single_and_duplicate_bad_rows_see_fresh_record() {
+    let f = Fixture::new();
+    // Single non-conflicting bad row: its own label sees the revision it just recorded.
+    let mut single = bt118_proof(vec![bt118_kr_day("20030102", "0")], f.now);
+    let page = ingestion::classify(&f.root, "bt118-single", &BT118_COORDINATE, &mut single, None, |ts| Ok(Some(ts)), f.now, false).unwrap();
+    let id = page.labels[0].bad_item_id.as_ref().unwrap();
+    let doc = load(&f.root).unwrap();
+    assert!(doc.items[id].conflicting_observations.is_empty());
+    assert_eq!(page.labels[0].target_revision, Some(doc.items[id].observation_revision));
+    // Identical bad row twice in one page (same time, same hash, not a conflict):
+    // the second row must see the first row's record and be treated as a replay.
+    let revision_before = doc.revision;
+    let mut twice = bt118_proof(vec![bt118_kr_day("20030103", "0"), bt118_kr_day("20030103", "0")], f.now);
+    let page = ingestion::classify(&f.root, "bt118-duplicate", &BT118_COORDINATE, &mut twice, None, |ts| Ok(Some(ts)), f.now, false).unwrap();
+    let dup = page.labels[0].bad_item_id.as_ref().unwrap();
+    assert_eq!(page.labels[1].bad_item_id.as_ref(), Some(dup));
+    let doc = load(&f.root).unwrap();
+    assert_eq!(doc.items[dup].seen_count, 1);
+    assert!(doc.items[dup].conflicting_observations.is_empty());
+    assert_eq!(page.labels[0].target_revision, Some(doc.items[dup].observation_revision));
+    assert_eq!(doc.revision, revision_before + 1, "exactly one record for the duplicate pair");
+}
