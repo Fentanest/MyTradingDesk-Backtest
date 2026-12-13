@@ -328,6 +328,12 @@ export interface BacktestResult {
     portfolio_allocation: string;
     rebalance_every_bars?: number;
     dynamic_universe?: DynamicUniverseRequest;
+    dynamic_universe_provenance?: {
+      candidate_pool_source: string;
+      membership_basis: string;
+      us_provisional_candidate_count?: number;
+      survivorship_note?: string;
+    };
     membership_mode: string;
   };
   initial_capital: number;

@@ -296,6 +296,14 @@ pub fn run_with_series(
             "forming 자료 없음 {forming_missing}회: 진행 중인 기간봉을 만들 하위 주기 저장 자료가 없어 해당 조건을 값 없이 평가했습니다."
         ));
     }
+    if let Some(note) = req
+        .dynamic_membership
+        .as_ref()
+        .and_then(|handle| handle.provenance.as_ref())
+        .and_then(|prov| prov.survivorship_note.as_ref())
+    {
+        data_warnings.push(note.clone());
+    }
     data_warnings.sort();
     for evidence in &req.membership_evidence {
         if evidence.status == "ledger_unavailable" {
@@ -332,6 +340,14 @@ pub fn run_with_series(
                 ));
             }
         }
+    }
+    if let Some(note) = req
+        .dynamic_membership
+        .as_ref()
+        .and_then(|handle| handle.provenance.as_ref())
+        .and_then(|prov| prov.survivorship_note.as_ref())
+    {
+        data_warnings.push(note.clone());
     }
     data_warnings.sort();
     data_warnings.dedup();
@@ -406,6 +422,10 @@ pub fn run_with_series(
                 req.fill_model.clone()
             },
             dynamic_universe: req.dynamic_universe.clone(),
+            dynamic_universe_provenance: req
+                .dynamic_membership
+                .as_ref()
+                .and_then(|handle| handle.provenance.clone()),
             portfolio_allocation: if req.portfolio_allocation.is_empty() {
                 "equal_static".to_string()
             } else {

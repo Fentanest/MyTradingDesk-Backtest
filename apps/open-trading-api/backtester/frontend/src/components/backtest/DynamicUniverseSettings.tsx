@@ -4,7 +4,7 @@ import {
 } from "@/lib/api/backtest-dynamic-universe";
 import type { DynamicUniverseRankBy } from "@/types/backtest";
 
-const RANK_OPTIONS: DynamicUniverseRankBy[] = ["return_pct", "adv", "rsi", "close"];
+const RANK_OPTIONS: DynamicUniverseRankBy[] = ["return_pct", "adv", "volatility_pct", "rsi", "close"];
 
 /**
  * 동적 유니버스(주기 재스크리닝) 설정. 국장·미장 공용이며, 후보군은 위에서 고른 종목이다.
@@ -53,6 +53,9 @@ export function DynamicUniverseSettings({ draft, onChange, candidateCount }: {
         {text("minReturnPct", "최소 수익률", "%")}
         {text("advDays", "거래대금 평균 기간", "봉")}
         {text("minAdv", "최소 평균 거래대금")}
+        {text("volatilityDays", "변동성 계산 기간", "봉")}
+        {text("minVolatilityPct", "최소 변동성", "%")}
+        {text("maxVolatilityPct", "최대 변동성", "%")}
         {text("rsiDays", "RSI 기간", "봉")}
         {text("minRsi", "최소 RSI")}
         {text("maxRsi", "최대 RSI")}

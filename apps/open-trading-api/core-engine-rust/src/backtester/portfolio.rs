@@ -1403,7 +1403,7 @@ pub(super) fn run_dynamic_ledger<'a>(
     let member = req
         .dynamic_membership
         .as_ref()
-        .map(|handle| handle.0.clone())
+        .map(|handle| handle.check.clone())
         .ok_or_else(|| "PIT_MEMBERSHIP_UNPROVEN: dynamic universe requires a membership proof".to_string())?;
     let scale = ledger_scale(req.is_us());
     let n = req.symbols.len();

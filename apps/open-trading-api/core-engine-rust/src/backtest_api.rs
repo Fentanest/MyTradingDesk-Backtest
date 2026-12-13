@@ -692,22 +692,29 @@ async fn resolve_dynamic_universe(
         return Err("DYNAMIC_UNIVERSE_INTERVAL: 동적 유니버스는 일봉(1d)에서만 지원합니다.".into());
     }
     config.validate(market)?;
+    let start = parse_backtest_date(&req.start_date)
+        .ok_or_else(|| "시작일 형식이 올바르지 않습니다(YYYY-MM-DD).".to_string())?;
+    let end = parse_backtest_date(&req.end_date)
+        .ok_or_else(|| "종료일 형식이 올바르지 않습니다(YYYY-MM-DD).".to_string())?;
+    if start > end {
+        return Err("시작일은 종료일보다 늦을 수 없습니다.".to_string());
+    }
     let root = data_root.to_string();
     tokio::task::spawn_blocking(move || {
         // `symbols` and `candidate_symbols` both name the candidate pool; when both
-        // are present they must agree. Neither = the stored catalog (hard capped).
+        // are present they must agree. Neither = the period-overlapping historical ledger pool (hard capped).
         let listed: Option<Vec<String>> = config.candidate_symbols.as_ref().map(|symbols| symbols.iter().map(|s| s.trim().to_string()).collect());
-        let pool: Vec<String> = match (listed, requested.is_empty()) {
-            (Some(listed), true) => listed,
-            (None, false) => requested,
+        let (pool, user_selected): (Vec<String>, bool) = match (listed, requested.is_empty()) {
+            (Some(listed), true) => (listed, true),
+            (None, false) => (requested, true),
             (Some(listed), false) => {
                 let (a, b): (std::collections::BTreeSet<_>, std::collections::BTreeSet<_>) = (listed.iter().collect(), requested.iter().collect());
                 if a != b {
                     return Err("symbols와 dynamic_universe.candidate_symbols가 서로 다릅니다. 한쪽만 지정해 주세요.".to_string());
                 }
-                listed
+                (listed, true)
             }
-            (None, true) => screener::dynamic_candidate_pool(&root, !us)?,
+            (None, true) => (screener::dynamic_candidate_pool(&root, !us, start, end)?, false),
         };
         if pool.is_empty() {
             return Err("DYNAMIC_UNIVERSE_EMPTY_POOL: 후보 종목이 없습니다. candidate_symbols를 지정해 주세요.".to_string());
@@ -719,8 +726,16 @@ async fn resolve_dynamic_universe(
                 pool.len()
             ));
         }
-        let proof = screener::pit_membership_proof(&root, !us)?;
-        Ok((pool, backtester::dynamic_universe::MembershipHandle(proof)))
+        let (proof, mut provenance) = screener::pit_membership_proof(&root, !us, &pool)?;
+        if user_selected {
+            provenance.candidate_pool_source = "user_selected".into();
+            let user_caveat = "사용자가 직접 지정한 후보군으로만 선별했습니다. 당시 상장돼 있었으나 후보군에 빠진 종목(상장폐지 종목 포함)은 반영되지 않아 생존 편향이 남을 수 있습니다.";
+            provenance.survivorship_note = Some(match provenance.survivorship_note.take() {
+                Some(existing) => format!("{user_caveat} {existing}"),
+                None => user_caveat.to_string(),
+            });
+        }
+        Ok((pool, backtester::dynamic_universe::MembershipHandle::with_provenance(proof, provenance)))
     })
     .await
     .map_err(|e| format!("동적 유니버스 준비 작업이 중단되었습니다: {e}"))?

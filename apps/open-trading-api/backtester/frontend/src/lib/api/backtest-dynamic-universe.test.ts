@@ -32,4 +32,21 @@ test("input problems match the engine limits", () => {
   assert.match(String(dynamicUniverseProblem({ ...ok, schedule: "every_n_bars", everyNBars: "" }, 10)), /봉 간격/);
   assert.match(String(dynamicUniverseProblem({ ...ok, returnDays: "" }, 10)), /계산 기간/);
   assert.match(String(dynamicUniverseProblem({ ...ok, minPrice: "9", maxPrice: "1" }, 10)), /최소값/);
+  assert.match(String(dynamicUniverseProblem({ ...ok, rankBy: "volatility_pct", volatilityDays: "" }, 10)), /변동성|계산 기간/);
+  assert.match(String(dynamicUniverseProblem({ ...ok, rankBy: "volatility_pct", volatilityDays: "1" }, 10)), /2 이상의 정수/);
+  assert.match(String(dynamicUniverseProblem({ ...ok, volatilityDays: "20", minVolatilityPct: "5", maxVolatilityPct: "2" }, 10)), /최소값/);
+});
+
+test("volatility rank and bounds round-trip cleanly for both markets", () => {
+  const draft = { ...DEFAULT_DYNAMIC_UNIVERSE_DRAFT, rankBy: "volatility_pct" as const, rankOrder: "asc" as const, volatilityDays: "20", minVolatilityPct: "0.5", maxVolatilityPct: "4.5" };
+  assert.equal(dynamicUniverseProblem(draft, 10), null);
+  for (const market of ["kr", "us"] as const) {
+    const request = buildDynamicUniverse(draft, market);
+    assert.equal(request.rank_by, "volatility_pct");
+    assert.equal(request.rank_order, "asc");
+    assert.equal(request.filters.volatility_days, 20);
+    assert.equal(request.filters.min_volatility_pct, 0.5);
+    assert.equal(request.filters.max_volatility_pct, 4.5);
+    assert.deepEqual(dynamicUniverseDraftFrom(request), draft);
+  }
 });

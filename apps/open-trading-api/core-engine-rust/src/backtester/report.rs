@@ -75,6 +75,8 @@ pub struct BacktestAssumptions {
     pub rebalance_every_bars: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic_universe: Option<super::dynamic_universe::DynamicUniverseConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_universe_provenance: Option<super::dynamic_universe::DynamicUniverseProvenance>,
     pub membership_mode: String,
 }
 

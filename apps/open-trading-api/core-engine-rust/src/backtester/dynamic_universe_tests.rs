@@ -49,7 +49,7 @@ fn request(cfg: &DynamicUniverseConfig, end_bar: i64) -> RunRequest {
         initial_capital: 100_000.0, portfolio_allocation: "dynamic_universe".into(),
         dynamic_universe: Some(cfg.clone()),
         // DDD is delisted after bar 19 (2024-01-21): no member afterwards.
-        dynamic_membership: Some(MembershipHandle(Arc::new(|code: &str, day: chrono::NaiveDate| {
+        dynamic_membership: Some(MembershipHandle::test_only(Arc::new(|code: &str, day: chrono::NaiveDate| {
             !(code == "DDD" && day > chrono::NaiveDate::from_ymd_opt(2024, 1, 21).unwrap())
         }))),
         ..Default::default()
@@ -188,4 +188,30 @@ fn cancel_token_stops_a_dynamic_run() {
     let buy = crate::dsl::parse_condition("close > 0", crate::dsl::Logic::And).unwrap();
     let err = engine::run(&req, &candles(44), Some(&buy), None, None, None).unwrap_err().to_string();
     assert!(err.contains(super::BACKTEST_CANCELLED), "{err}");
+}
+
+#[test]
+fn provenance_and_survivorship_note_are_recorded_in_assumptions_and_warnings() {
+    use super::dynamic_universe::DynamicUniverseProvenance;
+    let cfg = config("every_n_bars");
+    let mut req = request(&cfg, 20);
+    let note = "사용자가 직접 지정한 후보군으로만 선별했습니다. 생존 편향이 남을 수 있습니다.".to_string();
+    let prov = DynamicUniverseProvenance {
+        candidate_pool_source: "user_selected".into(),
+        membership_basis: "us_identity_map_coords".into(),
+        us_provisional_candidate_count: Some(2),
+        survivorship_note: Some(note.clone()),
+    };
+    req.dynamic_membership = Some(MembershipHandle::with_provenance(
+        Arc::new(|_, _| true),
+        prov.clone(),
+    ));
+    let buy = crate::dsl::parse_condition("close > 0", crate::dsl::Logic::And).unwrap();
+    let result = engine::run(&req, &candles(44), Some(&buy), None, None, None).unwrap();
+    assert_eq!(result.assumptions.dynamic_universe_provenance, Some(prov));
+    assert!(
+        result.data_warnings.iter().any(|w| w == &note),
+        "survivorship_note must appear in data_warnings: {:?}",
+        result.data_warnings
+    );
 }

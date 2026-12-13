@@ -17,6 +17,9 @@ export interface DynamicUniverseDraft {
   minAdv: string;
   returnDays: string;
   minReturnPct: string;
+  volatilityDays: string;
+  minVolatilityPct: string;
+  maxVolatilityPct: string;
   rsiDays: string;
   minRsi: string;
   maxRsi: string;
@@ -24,7 +27,8 @@ export interface DynamicUniverseDraft {
 
 export const DEFAULT_DYNAMIC_UNIVERSE_DRAFT: DynamicUniverseDraft = {
   schedule: "monthly", everyNBars: "20", topN: "10", rankBy: "return_pct", rankOrder: "desc",
-  minPrice: "", maxPrice: "", advDays: "", minAdv: "", returnDays: "20", minReturnPct: "", rsiDays: "", minRsi: "", maxRsi: "",
+  minPrice: "", maxPrice: "", advDays: "", minAdv: "", returnDays: "20", minReturnPct: "",
+  volatilityDays: "", minVolatilityPct: "", maxVolatilityPct: "", rsiDays: "", minRsi: "", maxRsi: "",
 };
 
 export const RANK_BY_LABEL: Record<DynamicUniverseRankBy, string> = {
@@ -40,7 +44,7 @@ const num = (value: string): number | undefined => {
 
 /** 순위 기준이 계산에 쓰는 기간 칸. 비어 있으면 엔진이 거절한다. */
 function rankDays(draft: DynamicUniverseDraft): string | null {
-  return { adv: draft.advDays, return_pct: draft.returnDays, rsi: draft.rsiDays, close: "1", volatility_pct: "" }[draft.rankBy];
+  return { adv: draft.advDays, return_pct: draft.returnDays, volatility_pct: draft.volatilityDays, rsi: draft.rsiDays, close: "1" }[draft.rankBy];
 }
 
 /** 실행 전에 알 수 있는 입력 오류 문구(없으면 null). 엔진도 같은 값을 다시 검사한다. */
@@ -54,8 +58,13 @@ export function dynamicUniverseProblem(draft: DynamicUniverseDraft, candidateCou
   }
   const days = rankDays(draft);
   if (!days || !num(days)) return `${RANK_BY_LABEL[draft.rankBy]} 순위에는 계산 기간(봉 수)이 필요합니다.`;
+  const volDays = num(draft.volatilityDays);
+  const usesVolatility = draft.rankBy === "volatility_pct" || num(draft.minVolatilityPct) !== undefined || num(draft.maxVolatilityPct) !== undefined;
+  if (usesVolatility && (!volDays || !Number.isInteger(volDays) || volDays < 2)) {
+    return "변동성 계산 기간은 2 이상의 정수로 입력해 주세요.";
+  }
   const pair = (low: string, high: string) => num(low) !== undefined && num(high) !== undefined && Number(low) > Number(high);
-  if (pair(draft.minPrice, draft.maxPrice) || pair(draft.minRsi, draft.maxRsi)) return "최소값이 최대값보다 클 수 없습니다.";
+  if (pair(draft.minPrice, draft.maxPrice) || pair(draft.minVolatilityPct, draft.maxVolatilityPct) || pair(draft.minRsi, draft.maxRsi)) return "최소값이 최대값보다 클 수 없습니다.";
   return null;
 }
 
@@ -68,6 +77,7 @@ export function buildDynamicUniverse(draft: DynamicUniverseDraft, market: "kr" |
   put("min_price", draft.minPrice); put("max_price", draft.maxPrice);
   put("adv_days", draft.advDays); put("min_adv", draft.minAdv);
   put("return_days", draft.returnDays); put("min_return_pct", draft.minReturnPct);
+  put("volatility_days", draft.volatilityDays); put("min_volatility_pct", draft.minVolatilityPct); put("max_volatility_pct", draft.maxVolatilityPct);
   put("rsi_days", draft.rsiDays); put("min_rsi", draft.minRsi); put("max_rsi", draft.maxRsi);
   return {
     rebalance_schedule: draft.schedule,
@@ -89,6 +99,8 @@ export function dynamicUniverseDraftFrom(request: DynamicUniverseRequest | undef
     schedule: request.rebalance_schedule, everyNBars: text(request.every_n_bars) || "20", topN: text(request.top_n),
     rankBy: request.rank_by, rankOrder: request.rank_order ?? "desc",
     minPrice: text(f.min_price), maxPrice: text(f.max_price), advDays: text(f.adv_days), minAdv: text(f.min_adv),
-    returnDays: text(f.return_days), minReturnPct: text(f.min_return_pct), rsiDays: text(f.rsi_days), minRsi: text(f.min_rsi), maxRsi: text(f.max_rsi),
+    returnDays: text(f.return_days), minReturnPct: text(f.min_return_pct),
+    volatilityDays: text(f.volatility_days), minVolatilityPct: text(f.min_volatility_pct), maxVolatilityPct: text(f.max_volatility_pct),
+    rsiDays: text(f.rsi_days), minRsi: text(f.min_rsi), maxRsi: text(f.max_rsi),
   };
 }

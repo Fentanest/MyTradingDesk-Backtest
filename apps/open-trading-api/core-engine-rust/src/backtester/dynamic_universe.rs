@@ -52,7 +52,7 @@ pub struct DynamicUniverseConfig {
     #[serde(default)]
     pub every_n_bars: Option<usize>,
     pub top_n: usize,
-    /// Omitted = stored catalog (narrowed to the collection-targets list).
+    /// Omitted = period-overlapping historical ledger pool (capped at MAX_DYNAMIC_CANDIDATES).
     #[serde(default)]
     pub candidate_symbols: Option<Vec<String>>,
     pub market: String,
@@ -135,13 +135,45 @@ impl DynamicUniverseConfig {
     }
 }
 
+/// Provenance and survivorship caveats recorded in `BacktestAssumptions` for a
+/// dynamic-universe run so users can tell whether candidates came from a
+/// historical ledger or a manually selected subset, and whether any US
+/// candidates lacked proven `valid_from`/`valid_to` bounds.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DynamicUniverseProvenance {
+    /// "user_selected" | "kr_official_and_lifecycle_ledger" | "us_identity_map"
+    pub candidate_pool_source: String,
+    /// "kr_official_and_lifecycle_ledger" | "us_identity_map_coords"
+    pub membership_basis: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub us_provisional_candidate_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub survivorship_note: Option<String>,
+}
+
 /// Membership proof carried by the run request (not serialised).
 #[derive(Clone)]
-pub struct MembershipHandle(pub MembershipFn);
+pub struct MembershipHandle {
+    pub check: MembershipFn,
+    pub provenance: Option<DynamicUniverseProvenance>,
+}
+
+impl MembershipHandle {
+    pub fn with_provenance(check: MembershipFn, provenance: DynamicUniverseProvenance) -> Self {
+        Self { check, provenance: Some(provenance) }
+    }
+
+    #[cfg(test)]
+    pub fn test_only(check: MembershipFn) -> Self {
+        Self { check, provenance: None }
+    }
+}
 
 impl fmt::Debug for MembershipHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("MembershipHandle(..)")
+        f.debug_struct("MembershipHandle")
+            .field("provenance", &self.provenance)
+            .finish()
     }
 }
 
