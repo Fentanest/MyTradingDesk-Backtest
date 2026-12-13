@@ -14,7 +14,7 @@ export function strategyCheckErrorSummary(error: StrategyCheckError, document: b
     case "HISTORICAL_EVENT_UNSUPPORTED":
       return "평가 시점 · 실시간 사건을 사용하는 조건입니다. 봉 마감 등 과거 봉으로 확인할 수 있는 시점으로 바꿔 주세요.";
     case "DAILY_MA_PERIOD_EXCEEDED":
-      return "지표의 계산 기간 · 백테스트에서 지원하는 봉 수를 넘었습니다. 계산 기간을 240봉 이하로 줄여 주세요.";
+      return "지표의 계산 기간 · 확보된 일봉 수를 넘었습니다. 기간을 줄이거나 조회 기간을 넓혀 주세요.";
     case "CHECK_UNAVAILABLE":
       return "실행 가능 여부 확인 · 검사에 연결하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요.";
     case "YAML_INVALID":

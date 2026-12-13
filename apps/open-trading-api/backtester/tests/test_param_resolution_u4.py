@@ -66,14 +66,23 @@ def test_param_request_preflight(name, mode):
     with pytest.raises(ValueError, match='PARAM_TYPE_MISMATCH'):
         StrategyFileLoader.load_schema_with_params(resolved_yaml, {**overrides, 'p': '241'})
     if name.startswith('F06'):
-        high = StrategyFileLoader.load_schema_with_params(resolved_yaml, {**overrides, 'p': 241})
-        with pytest.raises(ValueError, match='DAILY_MA_PERIOD_EXCEEDED'):
-            validate_daily_moving_average_periods(high, '1d')
-        for timeframe in ('15m', '1w', '1mo'):
-            validate_daily_moving_average_periods(high, timeframe)
-        aux = StrategyFileLoader.load_schema_with_params(resolved_yaml, {**overrides, 'p': 241, 'tf': '1d'})
-        with pytest.raises(ValueError, match='DAILY_MA_PERIOD_EXCEEDED'):
+        for period in (241, 265):
+            high = StrategyFileLoader.load_schema_with_params(resolved_yaml, {**overrides, 'p': period})
+            for timeframe in ('1d', '15m', '1w', '1mo'):
+                validate_daily_moving_average_periods(high, timeframe)
+            aux = StrategyFileLoader.load_schema_with_params(resolved_yaml, {**overrides, 'p': period, 'tf': '1d'})
             validate_daily_moving_average_periods(aux, '15m')
+        generated_265 = LeanCodeGenerator(
+            StrategyFileLoader.load_schema_with_params(resolved_yaml, {**overrides, 'p': 265}),
+            CodeGenConfig(interval='1d')).generate(['005930'], '2026-01-01', '2026-02-01')
+        assert "self.indicators[symbol]['ma'] = SimpleMovingAverage(265)" in generated_265
+        for bad in (0, -5, 1.5):
+            invalid = StrategyFileLoader.load_schema_with_params(resolved_yaml, {**overrides, 'p': bad})
+            with pytest.raises(ValueError, match='period'):
+                validate_daily_moving_average_periods(invalid, '1d')
+            aux_bad = StrategyFileLoader.load_schema_with_params(resolved_yaml, {**overrides, 'p': bad, 'tf': '1d'})
+            with pytest.raises(ValueError, match='period'):
+                validate_daily_moving_average_periods(aux_bad, '15m')
 
 
 def test_param_nested_state_and_location_contract():

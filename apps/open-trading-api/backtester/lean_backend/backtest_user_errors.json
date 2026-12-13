@@ -38,7 +38,7 @@
     "INDICATOR_UNSUPPORTED": "현재 지원하지 않는 지표입니다. 전략의 지표를 확인해 주세요.",
     "OUTPUT_UNSUPPORTED": "지원하지 않는 지표 출력입니다. 전략의 출력 항목을 확인해 주세요.",
     "INDICATOR_PARAMETER_INVALID": "지표 설정값이 올바르지 않습니다. 지표의 기간과 입력값을 확인해 주세요.",
-    "DAILY_MA_PERIOD_EXCEEDED": "일봉 이동평균 기간은 최대 240봉입니다. 기간을 줄여 주세요.",
+    "DAILY_MA_PERIOD_EXCEEDED": "일봉 이동평균 기간이 확보된 일봉 수를 넘습니다. 기간을 줄이거나 조회 기간을 넓혀 주세요.",
     "CANDLESTICK_UNKNOWN": "알 수 없는 캔들 패턴입니다. 전략의 캔들 패턴을 확인해 주세요.",
     "CANDLESTICK_UNSUPPORTED": "지원하지 않는 캔들 패턴입니다. 전략의 캔들 패턴을 확인해 주세요.",
     "CANDLESTICK_ALIAS_CONFLICT": "캔들 패턴 이름이 중복됩니다. 캔들 패턴과 지표 이름을 확인해 주세요.",

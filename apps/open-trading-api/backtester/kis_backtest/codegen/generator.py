@@ -6,6 +6,7 @@ StrategySchema → Lean Python 코드 변환.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import textwrap
 from dataclasses import dataclass
@@ -348,7 +349,10 @@ def collect_indicator_series(schema) -> dict[str, tuple[str, str]]:
 
 
 def validate_daily_moving_average_periods(schema, base_timeframe):
-    """WTS U26: only moving averages whose effective series is daily."""
+    """Daily moving averages: period must be a positive integer.
+
+    No fixed upper bound: LEAN warm-up is computed from the period, and
+    insufficient history is judged against the bars actually secured."""
     moving_averages = {'sma', 'ema', 'dema', 'tema', 'hma', 'kama', 'alma',
                        'lwma', 'trima', 't3', 'zlema', 'wma', 'frama', 'vidya'}
     series = collect_indicator_series(schema)
@@ -357,8 +361,10 @@ def validate_daily_moving_average_periods(schema, base_timeframe):
         if timeframe == 'context':
             timeframe = base_timeframe
         period = indicator.params.get('period', 20)
-        if indicator.id in moving_averages and timeframe == '1d' and period > 240:
-            raise ValueError(f'DAILY_MA_PERIOD_EXCEEDED: strategy.indicators[{indicator.alias}].params.period: {period} > 240')
+        if indicator.id in moving_averages and timeframe == '1d' and (
+                isinstance(period, bool) or not isinstance(period, (int, float))
+                or not math.isfinite(period) or period < 1 or float(period) != int(period)):
+            raise ValueError(f'INVALID_MA_PERIOD: strategy.indicators[{indicator.alias}].params.period: {period} must be an integer >= 1')
 
 
 class LeanCodeGenerator:

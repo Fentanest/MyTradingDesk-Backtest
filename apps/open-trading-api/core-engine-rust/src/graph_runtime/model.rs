@@ -262,45 +262,77 @@ pub fn node_series_ref(node: &RuntimeGraphNode, base_timeframe: &str) -> Runtime
     }
 }
 
-const DAILY_MOVING_AVERAGE_MAX_PERIOD: f64 = 240.0;
-
-/// Reject before market-data/cache reads, using the interpreter's series and params.
+/// Save/activation checks validate the period, not history availability.
+/// Execution must additionally call `_with_bars` after history admission.
 pub fn validate_daily_moving_average_periods(
     plan: &RuntimeGraphPlan,
     base_timeframe: &str,
 ) -> Result<(), String> {
-    for node in plan.nodes.values().filter(|node| node.kind == "indicator") {
-        let id = read_json_string(node.data.get("indicator_id")).unwrap_or_default();
-        if !matches!(
+    validate_daily_moving_average_periods_impl(plan, base_timeframe, None)
+}
+
+/// Counts must come from the bars actually secured for this run (pre-roll included).
+/// A missing coordinate is unverified; an explicit zero is an empty series.
+pub fn validate_daily_moving_average_periods_with_bars(
+    plan: &RuntimeGraphPlan,
+    base_timeframe: &str,
+    available_bars: &HashMap<RuntimeSeriesRef, usize>,
+) -> Result<(), String> {
+    validate_daily_moving_average_periods_impl(plan, base_timeframe, Some(available_bars))
+}
+
+pub(crate) fn is_daily_moving_average_node(node: &RuntimeGraphNode, base_timeframe: &str) -> bool {
+    let id = read_json_string(node.data.get("indicator_id")).unwrap_or_default();
+    node.kind == "indicator"
+        && node_series_ref(node, base_timeframe).timeframe == "1d"
+        && matches!(
             id.as_str(),
-            "sma"
-                | "ema"
-                | "dema"
-                | "tema"
-                | "hma"
-                | "kama"
-                | "alma"
-                | "lwma"
-                | "trima"
-                | "t3"
-                | "zlema"
-                | "wma"
-                | "frama"
-                | "vidya"
-        ) || node_series_ref(node, base_timeframe).timeframe != "1d"
-        {
-            continue;
-        }
-        let period = node
+            "sma" | "ema" | "dema" | "tema" | "hma" | "kama" | "alma" | "lwma" | "trima"
+                | "t3" | "zlema" | "wma" | "frama" | "vidya"
+        )
+}
+
+fn validate_daily_moving_average_periods_impl(
+    plan: &RuntimeGraphPlan,
+    base_timeframe: &str,
+    available_bars: Option<&HashMap<RuntimeSeriesRef, usize>>,
+) -> Result<(), String> {
+    for node in plan
+        .nodes
+        .values()
+        .filter(|node| is_daily_moving_average_node(node, base_timeframe))
+    {
+        let id = read_json_string(node.data.get("indicator_id")).unwrap_or_default();
+        let params = node
             .data
             .get("params")
             .and_then(Value::as_object)
-            .and_then(|params| params.get("period"))
-            .cloned()
-            .and_then(|value| value_as_f64(Some(&value)));
-        if let Some(period) = period.filter(|period| *period > DAILY_MOVING_AVERAGE_MAX_PERIOD) {
+            .map(|params| {
+                params
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            key.clone(),
+                            super::interpreter::resolve_param_value(value, &plan.params),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
+        // Resolve omitted defaults with the same registry as the calculator.
+        let period = resolve_indicator(&id, "value", &params)
+            .and_then(|resolved| resolved.params.first().copied())
+            .ok_or_else(|| format!("{}: 기간 미확인", node.title))?;
+        if !period.is_finite() || period < 1.0 || period.fract() != 0.0 {
+            return Err(format!("{}: 기간은 1 이상의 정수여야 합니다", node.title));
+        }
+        let Some(available_bars) = available_bars else { continue };
+        let count = available_bars
+            .get(&node_series_ref(node, base_timeframe))
+            .ok_or_else(|| format!("{}: 확보 봉 수 미확인", node.title))?;
+        if period > *count as f64 {
             return Err(format!(
-                "DAILY_MA_PERIOD_EXCEEDED: {}: period {period} > {DAILY_MOVING_AVERAGE_MAX_PERIOD}. 일봉은 최근 400일만 받아 이동평균 기간을 최대 {DAILY_MOVING_AVERAGE_MAX_PERIOD}봉으로 제한합니다. 이 기간은 계산할 수 없습니다.",
+                "DAILY_MA_PERIOD_EXCEEDED: {}: 봉 부족(확보 {count}봉)",
                 node.title
             ));
         }
@@ -2550,6 +2582,38 @@ pub fn build_plan_from_strategy(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daily_ma_period_resolves_params_reference() {
+        use serde_json::json;
+        let plan_with = |p: Value| {
+            let node = RuntimeGraphNode {
+                id: "ma".into(), kind: "indicator".into(), title: "ma".into(),
+                data: Map::from_iter([
+                    ("indicator_id".to_string(), json!("sma")),
+                    ("series_timeframe".to_string(), json!("1d")),
+                    ("params".to_string(), json!({"period": "$params.p"})),
+                ]),
+            };
+            RuntimeGraphPlan {
+                entrypoints: vec![],
+                params: BTreeMap::from([("p".to_string(), p)]),
+                state_defaults: BTreeMap::new(),
+                risk: RuntimeRiskSettings::default(),
+                position_sizing: None,
+                nodes: HashMap::from([("ma".to_string(), node)]),
+                incoming: HashMap::new(),
+                outgoing: HashMap::new(),
+            }
+        };
+        for ok in [241, 265, 300] {
+            assert!(validate_daily_moving_average_periods(&plan_with(json!(ok)), "15m").is_ok(), "p={ok}");
+        }
+        for bad in [json!(0), json!(-5), json!(1.5)] {
+            let err = validate_daily_moving_average_periods(&plan_with(bad.clone()), "15m").unwrap_err();
+            assert!(err.contains("1 이상의 정수"), "p={bad}: {err}");
+        }
+    }
+
     #[test]
     fn f1_validate_watch_bot_nodes_rejects_invalid_expressions() {
         for (kind, field, extra) in [

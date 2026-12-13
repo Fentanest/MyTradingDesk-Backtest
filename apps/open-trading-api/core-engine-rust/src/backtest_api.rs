@@ -1772,14 +1772,41 @@ mod tests {
                 let mut wrong = values.clone(); wrong.insert("p".into(), json!("241"));
                 assert!(super::prepare_strategy(&doc, &wrong, "1d", "kr").unwrap_err().starts_with("PARAM_TYPE_MISMATCH"));
                 if name.starts_with("F06") {
-                    let mut high = values.clone(); high.insert("p".into(), json!(241));
-                    assert!(super::prepare_strategy(&doc, &high, "1d", "kr").unwrap_err().starts_with("DAILY_MA_PERIOD_EXCEEDED"));
-                    for interval in ["15m", "1w", "1mo"] { assert!(super::prepare_strategy(&doc, &high, interval, "kr").is_ok()); }
-                    high.insert("tf".into(), json!("1d"));
-                    assert!(super::prepare_strategy(&doc, &high, "15m", "kr").unwrap_err().starts_with("DAILY_MA_PERIOD_EXCEEDED"));
+                    for p in [241, 265, 300] {
+                        let mut high = values.clone(); high.insert("p".into(), json!(p));
+                        for interval in ["1d", "15m", "1w", "1mo"] { assert!(super::prepare_strategy(&doc, &high, interval, "kr").is_ok(), "p={p} {interval}"); }
+                        high.insert("tf".into(), json!("1d"));
+                        assert!(super::prepare_strategy(&doc, &high, "15m", "kr").is_ok(), "p={p} aux 1d");
+                    }
+                    // `$params.p` must be substituted before the period check (0/-5/1.5 are rejected).
+                    for bad in [json!(0), json!(-5), json!(1.5)] {
+                        let mut v = values.clone(); v.insert("p".into(), bad.clone());
+                        let mut v_aux = v.clone(); v_aux.insert("tf".into(), json!("1d"));
+                        let r = super::prepare_strategy(&doc, &v_aux, "15m", "kr");
+                        assert!(r.is_err(), "p={bad} must be rejected: {r:?}");
+                        let (_, _, plan) = match super::prepare_strategy(&doc, &v, "1d", "kr") { Ok(x) => x, Err(_) => continue };
+                        let plan = plan.unwrap();
+                        assert!(crate::graph_runtime::model::validate_daily_moving_average_periods(&plan, "1d").is_err(), "p={bad}");
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn daily_ma_with_bars_dynamic_limit() {
+        use crate::graph_runtime::model::{validate_daily_moving_average_periods_with_bars, RuntimeSeriesRef};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../contracts/strategy/fixtures/F06-daily-ma-limit.backtest.kis.yaml");
+        let doc = crate::parser::parse_yaml_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let build = |p: i64| {
+            let values = BTreeMap::from([("p".to_string(), serde_json::json!(p))]);
+            super::prepare_strategy(&doc, &values, "1d", "kr").unwrap().2.unwrap()
+        };
+        let key = RuntimeSeriesRef { target: "self".into(), timeframe: "1d".into() };
+        let bars = std::collections::HashMap::from([(key, 265usize)]);
+        assert!(validate_daily_moving_average_periods_with_bars(&build(265), "1d", &bars).is_ok());
+        let err = validate_daily_moving_average_periods_with_bars(&build(266), "1d", &bars).unwrap_err();
+        assert!(err.starts_with("DAILY_MA_PERIOD_EXCEEDED") && err.contains("봉 부족(확보 265봉)"), "{err}");
     }
 
     fn plan_with_triggers(triggers: &[&str]) -> RuntimeGraphPlan {
