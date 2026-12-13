@@ -146,6 +146,15 @@ def create_app(service: LeanBacktestService | None = None) -> FastAPI:
         result = await runtime.get_result(job_id)
         return BacktestResponse(success=True, data=result)
 
+    @app.post("/api/backtest/{job_id}/cancel")
+    async def cancel_job(job_id: str) -> dict[str, object]:
+        outcome = await runtime.cancel(job_id)
+        if outcome == "not_found":
+            raise HTTPException(status_code=404, detail="백테스트 작업을 찾을 수 없습니다. 실행 목록을 새로고침해 주세요.")
+        if outcome == "conflict":
+            raise HTTPException(status_code=409, detail="이미 끝났거나 취소된 백테스트는 취소할 수 없습니다.")
+        return {"success": True, "job_id": job_id, "status": "cancelled"}
+
     @app.delete("/api/backtest/{job_id}", response_model=DeleteJobResponse)
     async def delete_job(job_id: str) -> DeleteJobResponse:
         deleted = await runtime.delete(job_id)

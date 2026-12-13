@@ -8,6 +8,7 @@ import type {
   BacktestRequest,
   CustomBacktestRequest,
   BacktestResponse,
+  BacktestCancelResponse,
   BacktestComparisonResponse,
 } from "@/types";
 
@@ -84,6 +85,14 @@ export async function getBacktestJobResult(
   return apiGet(`/api/backtest/${encodeURIComponent(jobId)}/result`, { signal: opts?.signal });
 }
 
+/**
+ * 실행 중(pending/running)인 백테스트 취소. 완료·실패·기취소 작업은 서버가 409 로 거절하고
+ * 이력은 그대로 남는다(오류는 ApiError 로 전달된다).
+ */
+export async function cancelBacktestJob(jobId: string): Promise<BacktestCancelResponse> {
+  return apiPost(`/api/backtest/${encodeURIComponent(jobId)}/cancel`);
+}
+
 function abortError(): Error {
   return new DOMException("백테스트 대기가 취소되었습니다.", "AbortError");
 }
@@ -122,6 +131,10 @@ export async function waitForBacktestJobResult(
 
     if (status.data.state === "completed") {
       return getBacktestJobResult(jobId, { signal });
+    }
+
+    if (status.data.state === "cancelled") {
+      return { success: false, job_id: jobId, status: "cancelled", message: "백테스트가 취소되었습니다." };
     }
 
     if (status.data.state === "failed") {

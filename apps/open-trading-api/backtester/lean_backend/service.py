@@ -825,6 +825,18 @@ class LeanBacktestService:
         shutil.rmtree(self._job_workspace_root(job_id), ignore_errors=True)
         return True
 
+    async def cancel(self, job_id: str) -> str:
+        """queued/running 만 cancelled 로 전이한다. 반환: cancelled / not_found / conflict(상태 불변)."""
+        outcome = await self.jobs.cancel(job_id)
+        if outcome != "cancelled":
+            return outcome
+        task = self._active_tasks.pop(job_id, None)
+        if task is not None:
+            task.cancel()
+        # LEAN 컨테이너는 태스크 취소 뒤에도 남으므로 직접 중지·제거한다.
+        await asyncio.to_thread(LeanExecutor._remove_container, lean_container_name(job_id))
+        return "cancelled"
+
     async def _run_job(self, job_id: str, request: BacktestRunRequest) -> None:
         try:
             await self._run_job_body(job_id, request)
@@ -1800,7 +1812,8 @@ class LeanBacktestService:
         # Fill-event fees are the actual ledger charges, including sell taxes.
         events_path = lean_run.output_dir / "Algorithm-order-events.json"
         order_events = json.loads(events_path.read_text()) if events_path.is_file() else []
-        trades = self._load_trades(result, order_events, interval=request.interval, market=market)
+        bar_epochs = [shared_metrics._curve_key_epoch(key) for key in equity_curve]
+        trades = self._load_trades(result, order_events, interval=request.interval, market=market, bar_epochs=bar_epochs)
         payload = {
             "engine": "lean",
             "run_id": lean_run.project.run_id,
@@ -1895,7 +1908,14 @@ class LeanBacktestService:
             "benchmark": dict(result_benchmark) if benchmark_curve else None,
             "trades_count": len(trades),
             "trades": trades,
+            **shared_metrics.compute_period_returns(
+                trading_day_curve, request.initial_capital, "us" if market == "us" else "krx"
+            ),
         }
+        payload["metrics"]["trading"].update(shared_metrics.compute_holding_metrics(trades))
+        open_positions = self._load_open_positions(result, workspace, request, market, bar_epochs)
+        if open_positions:
+            payload["open_positions"] = open_positions
         if benchmark_curve is None:
             # 비교 곡선이 없으면(분봉 포함) 알파·베타 등은 계산 불가다. LEAN 의 0 은
             # 「벤치마크 0 고정」 위의 값이라 0.0 으로 꾸미지 않고 null 로 둔다.
@@ -2093,7 +2113,15 @@ class LeanBacktestService:
 
         return curves
 
-    def _load_trades(self, result: dict[str, Any], order_events: list[dict] | None = None, *, interval: str, market: str) -> list[dict[str, Any]]:
+    def _load_trades(
+        self,
+        result: dict[str, Any],
+        order_events: list[dict] | None = None,
+        *,
+        interval: str,
+        market: str,
+        bar_epochs: list[float] | None = None,
+    ) -> list[dict[str, Any]]:
         orders = result.get("orders", {})
         if isinstance(orders, dict):
             records = list(orders.values())
@@ -2118,8 +2146,10 @@ class LeanBacktestService:
             closed = [trade for trade in result.get("totalPerformance", {}).get("closedTrades", [])
                       if order.get("id") in trade.get("orderIds", [])
                       and trade.get("exitTime") == order.get("lastFillTime", order.get("time"))]
+            holding = LeanBacktestService._closed_holding(closed, order, interval, market, bar_epochs) if closed and direction == "Sell" else {}
             trades.append(
                 {
+                    **holding,
                     **({"fee": sum(float(e.get("orderFeeAmount", 0)) for e in fees)} if fees else {}),
                     **({"profit": sum(float(t["profitLoss"]) - float(t.get("totalFees", 0)) for t in closed)} if closed else {}),
                     "symbol": symbol_value.upper(),
@@ -2130,6 +2160,99 @@ class LeanBacktestService:
                 }
             )
         return trades
+
+    @staticmethod
+    def _closed_holding(closed, order, interval: str, market: str, bar_epochs: list[float] | None) -> dict[str, Any]:
+        """청산 거래의 진입 시각·보유 봉/일 수(최초 진입 기준). 진입 시각을 읽을 수 없으면 비운다."""
+        try:
+            entry_epoch = min(_lean_order_epoch(t["entryTime"]) for t in closed)
+            exit_epoch = _lean_order_epoch(order.get("lastFillTime", order.get("time")))
+        except (KeyError, TypeError, ValueError):
+            return {}
+        out: dict[str, Any] = {
+            "entry_time": format_market_time_key(entry_epoch, interval, market),
+            "holding_days": round(max(0.0, exit_epoch - entry_epoch) / 86400.0, 2),
+        }
+        bars = LeanBacktestService._bars_between(
+            bar_epochs, format_market_time_key(entry_epoch, interval, market), format_market_time_key(exit_epoch, interval, market)
+        )
+        if bars is not None:
+            out["holding_bars"] = bars
+        return out
+
+    @staticmethod
+    def _bars_between(bar_epochs: list[float] | None, entry_key: str, exit_key: str) -> int | None:
+        """진입 봉 이후 ~ 청산 봉까지의 곡선 봉 수. 곡선이 없으면 None."""
+        if not bar_epochs:
+            return None
+        entry, exit_ = shared_metrics._curve_key_epoch(entry_key), shared_metrics._curve_key_epoch(exit_key)
+        return sum(1 for epoch in bar_epochs if entry < epoch <= exit_)
+
+    def _load_open_positions(
+        self, result: dict[str, Any], workspace: JobWorkspace, request: BacktestRunRequest,
+        market: str, bar_epochs: list[float] | None,
+    ) -> list[dict[str, Any]]:
+        """백테스트 종료 시점에 남은 보유 포지션. 체결 주문을 시간순으로 되짚고 마지막 종가로 평가한다."""
+        orders = result.get("orders", {})
+        records = list(orders.values()) if isinstance(orders, dict) else list(orders) if isinstance(orders, list) else []
+        filled = []
+        for order in records:
+            if isinstance(order, dict) and order.get("status") == 3:
+                try:
+                    filled.append((_lean_order_epoch(order.get("lastFillTime", order.get("time"))), order))
+                except (TypeError, ValueError):
+                    continue
+        filled.sort(key=lambda item: item[0])
+        held: dict[str, dict[str, float]] = {}
+        for epoch, order in filled:
+            payload = order.get("symbol", {})
+            symbol = str(payload.get("value", "") if isinstance(payload, dict) else payload).upper()
+            quantity = abs(int(float(order.get("quantity", 0) or 0)))
+            price = float(order.get("price", 0) or 0)
+            if not symbol or quantity <= 0:
+                continue
+            slot = held.setdefault(symbol, {"qty": 0.0, "cost": 0.0, "entry": 0.0})
+            if int(order.get("direction", 0)) == 0:
+                if slot["qty"] <= 0:
+                    slot["entry"] = epoch
+                slot["qty"] += quantity
+                slot["cost"] += quantity * price
+            else:
+                average = slot["cost"] / slot["qty"] if slot["qty"] > 0 else 0.0
+                sold = min(quantity, slot["qty"])
+                slot["qty"] -= sold
+                slot["cost"] -= average * sold
+        daily = is_daily_interval(request.interval)
+        reader = read_cached_daily_equity if daily else read_cached_minute_equity
+        base_dir = workspace.data_dir / "equity" / ("krx" if market == "krx" else "usa") / ("daily" if daily else "minute")
+        req_start, req_end = date.fromisoformat(request.start_date), date.fromisoformat(request.end_date)
+        positions: list[dict[str, Any]] = []
+        for symbol, slot in sorted(held.items()):
+            if slot["qty"] <= 0:
+                continue
+            bars = [bar for bar in reader(base_dir / f"{symbol.lower()}.csv") if req_start <= bar.time.date() <= req_end]
+            mark = next((float(bar.close) for bar in reversed(bars) if float(bar.close) > 0), 0.0)
+            if mark <= 0:
+                continue  # 종가를 알 수 없으면 평가액을 꾸며 내지 않는다.
+            quantity = int(slot["qty"])
+            avg_price = slot["cost"] / slot["qty"]
+            last_epoch = max((e for e in (bar_epochs or [])), default=slot["entry"])
+            entry_key = format_market_time_key(slot["entry"], request.interval, market)
+            end_key = format_market_time_key(max(last_epoch, slot["entry"]), request.interval, market)
+            unrealized = (mark - avg_price) * quantity
+            positions.append({
+                "symbol": symbol,
+                "quantity": quantity,
+                "avg_entry_price": round(avg_price, 4),
+                "mark_price": round(mark, 4),
+                "market_value": round(mark * quantity, 2),
+                "unrealized_pnl": round(unrealized, 2),
+                "unrealized_pnl_pct": round((mark / avg_price - 1.0) * 100.0, 2) if avg_price > 0 else 0.0,
+                "entry_time": entry_key,
+                "holding_bars": self._bars_between(bar_epochs, entry_key, end_key) or 0,
+                "holding_days": round(max(0.0, max(last_epoch, slot["entry"]) - slot["entry"]) / 86400.0, 2),
+            })
+        return positions
 
     def _job_workspace_root(self, job_id: str) -> Path:
         return self.workspace_root / "jobs" / job_id

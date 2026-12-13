@@ -29,6 +29,13 @@ pub(crate) struct ReportInput {
 pub(crate) struct ReportMetrics {
     pub basic: ReportBasic,
     pub risk: ReportRisk,
+    #[serde(default)]
+    pub other: ReportOther,
+}
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ReportOther {
+    /// 시장 통화(국장 원·미장 달러) 기준 추정 수용 용량. 저장 결과에 없으면 `None`.
+    pub estimated_capacity: Option<f64>,
 }
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReportBasic {
@@ -50,6 +57,7 @@ impl ReportInput {
             metrics: ReportMetrics {
                 basic: ReportBasic { max_drawdown: result.metrics.basic.max_drawdown },
                 risk: ReportRisk { sharpe_ratio: result.metrics.risk.sharpe_ratio },
+                other: ReportOther { estimated_capacity: Some(result.metrics.other.estimated_capacity) },
             },
             trades_count: result.trades_count, membership_mode: result.membership_mode.clone(),
             data_warnings: result.data_warnings.clone(), preroll_diagnostics: result.preroll_diagnostics.clone(),

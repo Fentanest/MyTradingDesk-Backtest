@@ -298,6 +298,10 @@ fn strategy_read_rejection(reason: &str) -> Json<Value> {
 }
 
 fn fail_job(state: &EngineState, job_id: &str, reason: &str) {
+    // 사용자 취소로 중단된 작업은 `cancelled` 로 이미 확정됐다. 실패로 바꾸지 않는다.
+    if reason.contains(backtester::BACKTEST_CANCELLED) {
+        return;
+    }
     warn!(reason, "backtest job failed");
     let (code, message) = user_error(reason, ErrorPath::Job);
     state.backtest_jobs.fail(job_id, code.as_deref(), &message);
@@ -560,6 +564,7 @@ pub(crate) async fn backtest_run(
             membership_mode: req.membership_mode.clone(),
             membership_evidence: membership_evidence.clone(),
             feature_observations: req.feature_observations.clone(),
+            cancel_token: None,
         };
         return enqueue_backtest_job(state, request, buy, sell, graph_plan, input_settings);
     }
@@ -635,6 +640,7 @@ pub(crate) async fn backtest_run(
             rebalance_every_bars: req.rebalance_every_bars,
             membership_evidence,
             feature_observations: req.feature_observations.clone(),
+            cancel_token: None,
         };
         return enqueue_backtest_grid_job(
             state,
@@ -683,6 +689,7 @@ pub(crate) async fn backtest_run(
         membership_mode: req.membership_mode.clone(),
         membership_evidence,
         feature_observations: req.feature_observations.clone(),
+        cancel_token: None,
     };
     enqueue_backtest_job(state, request, buy, sell, graph_plan, input_settings)
 }
@@ -905,6 +912,30 @@ pub(crate) async fn backtest_delete(
     }
 }
 
+/// `POST /api/backtest/:job_id/cancel` — 진행 중(`pending`/`running`) 작업만 취소한다.
+/// 완료·실패·기취소 작업은 삭제·변경 없이 409, 없는 작업은 404.
+pub(crate) async fn backtest_cancel(
+    State(state): State<Arc<EngineState>>,
+    Path(job_id): Path<String>,
+) -> Response {
+    use axum::response::IntoResponse;
+    let (status, body) = match state.backtest_jobs.cancel(&job_id) {
+        backtester::CancelOutcome::Cancelled => (
+            StatusCode::OK,
+            json!({"success": true, "job_id": job_id, "status": "cancelled"}),
+        ),
+        backtester::CancelOutcome::NotCancellable(state_name) => (
+            StatusCode::CONFLICT,
+            json!({"success": false, "job_id": job_id, "status": state_name, "message": "이미 끝난 백테스트는 취소할 수 없습니다. 실행 목록에서 상태를 확인해 주세요."}),
+        ),
+        backtester::CancelOutcome::NotFound => (
+            StatusCode::NOT_FOUND,
+            json!({"success": false, "message": "백테스트 작업을 찾을 수 없습니다. 실행 목록을 새로고침해 주세요."}),
+        ),
+    };
+    (status, Json(body)).into_response()
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct BacktestCompareRequest {
     left_job_id: String,
@@ -1023,6 +1054,8 @@ fn enqueue_backtest_job(
 ) -> Json<Value> {
     let job_id = new_backtest_job_id();
     state.backtest_jobs.submit(&request, &job_id);
+    let mut request = request;
+    request.cancel_token = state.backtest_jobs.cancel_token(&job_id);
     state.backtest_jobs.mark_running(
         &job_id,
         format!("종목 시세 데이터 준비 중 ({}개)", request.symbols.len()),
@@ -1072,6 +1105,8 @@ fn enqueue_backtest_grid_job(
     let job_id = new_backtest_job_id();
     let candidate_count = candidates.len();
     state.backtest_jobs.submit(&request, &job_id);
+    let mut request = request;
+    request.cancel_token = state.backtest_jobs.cancel_token(&job_id);
     state.backtest_jobs.mark_running(
         &job_id,
         format!(

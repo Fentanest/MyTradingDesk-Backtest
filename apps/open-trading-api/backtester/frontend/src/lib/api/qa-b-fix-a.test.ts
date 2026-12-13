@@ -41,8 +41,8 @@ test("QA-B restoring 404 clears the job, transport loss retains it", async () =>
   for (const status of [404, 503]) {
     let cleared = false;
     const noop = () => {};
-    const resolve = new Function("userMessage", "ApiError", "getBacktestJobStatus", "setIsRunning", "setJobProgress", "setJobStatusMessage", "setError", "clearActiveBacktestJob", "jobAbortRef", "jobSeqRef", js)(userMessage, ApiError,
-      async () => { throw new ApiError(status, "synthetic failure"); }, noop, noop, noop, noop, () => { cleared = true; }, { current: null }, { current: 0 });
+    const resolve = new Function("userMessage", "ApiError", "getBacktestJobStatus", "setIsRunning", "setJobProgress", "setActiveJobId", "setJobStatusMessage", "setError", "clearActiveBacktestJob", "jobAbortRef", "jobSeqRef", js)(userMessage, ApiError,
+      async () => { throw new ApiError(status, "synthetic failure"); }, noop, noop, noop, noop, noop, () => { cleared = true; }, { current: null }, { current: 0 });
     await resolve("bt-missing", { restoring: true });
     assert.equal(cleared, status === 404);
   }
@@ -78,7 +78,7 @@ test("LIVE2 failed execution renders its error beside the desktop run button", a
     getBacktestJobStatus: async () => ({ success: true, data: { state: "failed", error: failedMessage } }),
     setIsRunning: (value: boolean) => { isRunning = value; },
     setError: (value: string) => { error = value; },
-    setJobProgress: noop, setJobStatusMessage: noop, clearActiveBacktestJob: noop,
+    setJobProgress: noop, setActiveJobId: noop, setJobStatusMessage: noop, clearActiveBacktestJob: noop,
     getJobStatusMessage: () => "실패", jobAbortRef: { current: null }, jobSeqRef: { current: 0 },
   };
   await new Function(...Object.keys(bindings), ts.transpile(`return (${source.slice(start, end)});`))(...Object.values(bindings))("bt-fixture");
