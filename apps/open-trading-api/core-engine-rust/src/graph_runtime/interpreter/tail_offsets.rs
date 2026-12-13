@@ -157,6 +157,27 @@ mod tests {
         assert_eq!(tail_start(3, 10), 0);
     }
 
+    fn expression_plan(expression: &str) -> RuntimeGraphPlan {
+        let mut plan = plan(vec![], "greater_than", 0);
+        plan.nodes.insert(
+            "cond".into(),
+            node("cond", "condition", json!({"mode":"expression","expression":expression})),
+        );
+        plan
+    }
+
+    #[test]
+    fn window_quantifiers_reach_back_over_the_whole_window_or_fall_back_to_full() {
+        for f in ["all_true", "any_true"] {
+            // window of 5 bars reads offsets 0..=4, plus one bar of margin
+            let reads = tail_read_offsets(&expression_plan(&format!("{f}(div > 0, 5)")))["ind"];
+            assert!(reads >= 5, "{f}: {reads}");
+            // a dynamic window is unbounded: the tail must cover every bar
+            let dynamic = tail_read_offsets(&expression_plan(&format!("{f}(div > 0, close)")))["ind"];
+            assert_eq!(tail_start(1_000, dynamic), 0, "{f}: dynamic window must compute every bar");
+        }
+    }
+
     #[test]
     fn single_cursor_tail_equals_full_prefix_computation() {
         let candles = minute_candles(1_000);

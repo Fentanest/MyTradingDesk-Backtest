@@ -78,6 +78,9 @@ fn leaf(name: &str, c: &ExpressionContext<'_>, f: &Facts) -> Checked<Value> {
     {
         return Ok(resolve_symbol(name, c));
     }
+    if name == "weekday" {
+        return Ok(c.weekday_value());
+    }
     Err(Unavailable::UnsupportedRequirement)
 }
 fn checked(e: &Expr, c: &ExpressionContext<'_>, f: &Facts) -> Checked<Value> {
@@ -223,6 +226,48 @@ fn checked(e: &Expr, c: &ExpressionContext<'_>, f: &Facts) -> Checked<Value> {
                     &scoped,
                 );
             }
+            if name == "all_true" || name == "any_true" {
+                let [expr, window] = args.as_slice() else {
+                    return Err(Unavailable::Parameter);
+                };
+                let n = quantifier_window(&checked(window, c, f)?, name)
+                    .map_err(|_| Unavailable::Parameter)? as u64;
+                add(n, (f.root_cursor - c.cursor) as u64)?;
+                if (c.cursor as u64) + 1 < n {
+                    return Err(Unavailable::Insufficient);
+                }
+                let (mut all_hit, mut any_hit) = (true, false);
+                for d in 0..n as usize {
+                    let shifted = ExpressionContext {
+                        cursor: c.cursor - d,
+                        ..*c
+                    };
+                    let hit = truthy(&checked(expr, &shifted, f)?);
+                    all_hit &= hit;
+                    any_hit |= hit;
+                }
+                return Ok(Value::Bool(if name == "all_true" { all_hit } else { any_hit }));
+            }
+            if name == "weekday" {
+                return if args.is_empty() {
+                    Ok(c.weekday_value())
+                } else {
+                    Err(Unavailable::Parameter)
+                };
+            }
+            if ["abs", "round", "floor", "ceil", "sqrt"].contains(&name.as_str()) {
+                let args = args
+                    .iter()
+                    .map(|a| checked(a, c, f).map(Expr::Literal))
+                    .collect::<Checked<Vec<_>>>()?;
+                return primitive(
+                    &Expr::Call {
+                        name: name.clone(),
+                        args,
+                    },
+                    c,
+                );
+            }
             if name != "max" && name != "min" {
                 return Err(Unavailable::UnsupportedRequirement);
             }
@@ -272,4 +317,75 @@ pub fn binding(input: &str, ctx: &ExpressionContext<'_>) -> Checked<Value> {
         .and_then(|mut p| p.parse_complete())
         .map_err(|_| Unavailable::UnsupportedRequirement)?;
     Ok(visit(&e, ctx))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(input: &str, unavailable: &[usize], requirement: Option<u64>) -> Checked<Value> {
+        let candles: Vec<Candle> = (0..6)
+            .map(|i| {
+                let c = 10.0 + i as f64;
+                // 2026-12-14 (Mon) 00:00 UTC .. daily-style stamps, KST default zone
+                Candle::new(1_797_206_400 + i * 86_400 / 2, c, c + 1.0, c - 1.0, c, 1.0)
+            })
+            .collect();
+        let state = BTreeMap::new();
+        let params = BTreeMap::new();
+        let mut cache = HashMap::new();
+        cache.insert("sig".to_string(), vec![1.0; 6]);
+        let fundamentals = BTreeMap::new();
+        let ctx = ExpressionContext {
+            candles: &candles,
+            state: &state,
+            params: &params,
+            indicator_series: &cache,
+            fundamentals: &fundamentals,
+            cursor: 5,
+        };
+        let mut facts = Facts::new(5);
+        if let Some(r) = requirement {
+            facts.requirements.insert("sig".into(), r);
+        }
+        facts.unavailable.extend(unavailable.iter().copied());
+        evaluate(input, &ctx, &facts)
+    }
+
+    #[test]
+    fn math_and_weekday_evaluate() {
+        assert_eq!(run("abs(-2) + sqrt(9)", &[], None), Ok(Value::from(5.0)));
+        assert_eq!(run("floor(close / 4) == 3", &[], None), Ok(Value::Bool(true)));
+        assert!(run("sqrt(-1)", &[], None).is_err());
+        assert_eq!(run("weekday() >= 1 && weekday() <= 7", &[], None), Ok(Value::Bool(true)));
+        assert_eq!(run("weekday(1)", &[], None), Err(Unavailable::Parameter));
+    }
+
+    #[test]
+    fn quantifiers_evaluate_whole_window() {
+        assert_eq!(run("all_true(close > 10, 5)", &[], None), Ok(Value::Bool(true)));
+        assert_eq!(run("all_true(close > 11, 5)", &[], None), Ok(Value::Bool(false)));
+        assert_eq!(run("any_true(close > 14, 5)", &[], None), Ok(Value::Bool(true)));
+        assert_eq!(run("any_true(close > 99, 5)", &[], None), Ok(Value::Bool(false)));
+        assert_eq!(run("all_true(close > 0, 7)", &[], None), Err(Unavailable::Insufficient));
+        assert_eq!(run("all_true(close > 0, 0)", &[], None), Err(Unavailable::Parameter));
+        assert_eq!(run("any_true(close > 0, 1.5)", &[], None), Err(Unavailable::Parameter));
+        assert_eq!(run("all_true(close > 0)", &[], None), Err(Unavailable::Parameter));
+    }
+
+    #[test]
+    fn quantifiers_block_unobserved_or_stale_window_bars() {
+        // bar 3 is an explicit gap: window of 3 covers bars 5,4,3 -> blocked, even for any_true
+        assert_eq!(run("all_true(close > 0, 3)", &[3], None), Err(Unavailable::ExplicitGap));
+        assert_eq!(run("any_true(sig > 0, 3)", &[3], Some(1)), Err(Unavailable::ExplicitGap));
+        assert_eq!(run("all_true(sig > 0, 3)", &[3], Some(1)), Err(Unavailable::ExplicitGap));
+        assert_eq!(run("any_true(sig > 0, 3)", &[2], Some(1)), Ok(Value::Bool(true)));
+        // indicator without requirement evidence is never silently accepted
+        assert_eq!(run("all_true(sig > 0, 3)", &[], None), Err(Unavailable::RegistryMissing));
+        // a hit on the newest bar does not hide an unobserved older bar
+        assert_eq!(run("any_true(sig > 0, 4)", &[2], Some(1)), Err(Unavailable::ExplicitGap));
+        // inner requirement longer than the history reachable from the oldest window bar
+        assert_eq!(run("all_true(sig > 0, 5)", &[], Some(3)), Err(Unavailable::Insufficient));
+    }
 }

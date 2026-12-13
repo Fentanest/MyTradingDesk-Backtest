@@ -740,29 +740,67 @@ fn collect_builder_risk_settings(state: &Value) -> Result<RuntimeRiskSettings, S
     }
     let doc = serde_json::json!({"version":"1.2","metadata":{"name":"builder risk"},"strategy":{"id":"builder"},"risk":normalized});
     let doc = crate::parser::parse_yaml_str(&serde_yaml::to_string(&doc).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Ok(collect_strategy_risk_settings(&doc))
+    collect_strategy_risk_settings(&doc)
 }
 
-fn collect_strategy_risk_settings(strategy: &KisStrategy) -> RuntimeRiskSettings {
+/// Single entry for every risk-config rule the parser enforces; usable on a
+/// `KisStrategy` that never went through the parser.
+pub(crate) fn validate_strategy_risk_configs(strategy: &KisStrategy) -> Result<(), String> {
+    collect_strategy_risk_settings(strategy).map(|_| ())
+}
+
+fn collect_strategy_risk_settings(strategy: &KisStrategy) -> Result<RuntimeRiskSettings, String> {
     let Some(risk) = strategy.risk.as_ref() else {
-        return RuntimeRiskSettings::default();
+        return Ok(RuntimeRiskSettings::default());
     };
-    RuntimeRiskSettings {
+    // Same rules as parser_normalization::validate_spl_fields, enforced again here
+    // so a KisStrategy built without the parser is rejected instead of panicking.
+    let invalid = |path: &str| format!("RISK_FIELD_INVALID: risk.{path}");
+    for (block, config) in [
+        ("stop_loss", &risk.stop_loss), ("take_profit", &risk.take_profit),
+        ("trailing_stop", &risk.trailing_stop), ("break_even", &risk.break_even),
+    ] {
+        let Some(config) = config else { continue };
+        if config.percent.is_some_and(|n| !n.is_finite() || n < 0.0)
+            || (config.enabled && config.percent.is_none())
+        {
+            return Err(invalid(&format!("{block}.percent")));
+        }
+        if config.basis.as_deref().is_some_and(|b| crate::parser::normalization::canonical_stop_loss_basis(b).is_none()) {
+            return Err(invalid(&format!("{block}.basis")));
+        }
+    }
+    let protect = match risk.profit_protect.as_ref().filter(|c| c.enabled == Some(true)) {
+        Some(c) => {
+            let activation = c.activation_profit_pct.filter(|n| n.is_finite() && *n > 0.0)
+                .ok_or_else(|| invalid("profit_protect.activation_profit_pct"))?;
+            let floor = c.protect_profit_pct.filter(|n| n.is_finite() && *n >= 0.0 && *n < activation)
+                .ok_or_else(|| invalid("profit_protect.protect_profit_pct"))?;
+            Some(super::protection::ProfitConfig { activation_profit_pct: activation, protect_profit_pct: floor })
+        }
+        None => None,
+    };
+    let regime = match risk.regime_guard.as_ref().filter(|c| c.enabled == Some(true)) {
+        Some(c) => Some(super::protection::RegimeConfig {
+            bull_floor: c.bull_floor.filter(|n| n.is_finite() && (0.0..=100.0).contains(n))
+                .ok_or_else(|| invalid("regime_guard.bull_floor"))?,
+            regime_lookback: c.regime_lookback.filter(|n| *n >= 1)
+                .ok_or_else(|| invalid("regime_guard.regime_lookback"))?,
+            rsi_period: c.rsi_period.filter(|n| *n >= 1)
+                .ok_or_else(|| invalid("regime_guard.rsi_period"))?,
+            trend_period: c.trend_period.filter(|n| *n >= 1)
+                .ok_or_else(|| invalid("regime_guard.trend_period"))?,
+            bull_sell_fraction: c.bull_sell_fraction,
+        }),
+        None => None,
+    };
+    Ok(RuntimeRiskSettings {
         protection: super::protection::ProtectConfig {
             trail: risk.trailing_stop.as_ref().filter(|c| c.enabled).and_then(|c| Some(super::protection::TrailConfig {
                 percent: c.percent?, bull_percent: c.bull_percent, activation_profit_pct: c.activation_profit_pct,
             })),
-            protect: risk.profit_protect.as_ref().filter(|c| c.enabled == Some(true)).map(|c| super::protection::ProfitConfig {
-                activation_profit_pct: c.activation_profit_pct.expect("validated protection activation"),
-                protect_profit_pct: c.protect_profit_pct.expect("validated protection floor"),
-            }),
-            regime: risk.regime_guard.as_ref().filter(|c| c.enabled == Some(true)).map(|c| super::protection::RegimeConfig {
-                bull_floor: c.bull_floor.expect("validated regime floor"),
-                regime_lookback: c.regime_lookback.expect("validated regime lookback"),
-                rsi_period: c.rsi_period.expect("validated RSI period"),
-                trend_period: c.trend_period.expect("validated EMA period"),
-                bull_sell_fraction: c.bull_sell_fraction,
-            }),
+            protect,
+            regime,
         },
         max_daily_buys_per_symbol: risk.max_daily_buys_per_symbol,
         policy: super::risk_policy::EffectiveRiskPolicy::default(),
@@ -791,7 +829,7 @@ fn collect_strategy_risk_settings(strategy: &KisStrategy) -> RuntimeRiskSettings
                 .as_ref()
                 .and_then(|config| config.basis.as_deref()),
         ),
-    }
+    })
 }
 
 fn runtime_node(id: impl Into<String>, kind: &str, title: impl Into<String>) -> RuntimeGraphNode {
@@ -2287,7 +2325,8 @@ pub fn build_plan_from_strategy(
             .map(|state| state.variables.clone())
             .unwrap_or_default(),
     );
-    let risk = collect_strategy_risk_settings(strategy);
+    validate_strategy_risk_configs(strategy)?;
+    let risk = collect_strategy_risk_settings(strategy)?;
     let sizing = validate_position_sizing(strategy)?;
     if strategy.strategy.builder_mode.as_deref() == Some("stage_builder") {
         let mut plan = build_plan_from_legacy_strategy(strategy, &params, &state_defaults, &risk)?;
@@ -2424,6 +2463,70 @@ mod tests {
             .expect_err(field);
             assert!(error.contains("`n1`") && error.contains(field) && error.contains("position 10"), "{error}");
         }
+    }
+
+    fn strategy_with_risk(risk: crate::parser::Risk) -> KisStrategy {
+        let mut doc = crate::parser::parse_yaml_str("version: \"1.2\"\nmetadata:\n  name: t\nstrategy:\n  id: t\n").expect("base strategy");
+        doc.risk = Some(risk);
+        doc
+    }
+
+    #[test]
+    fn direct_risk_settings_reject_missing_or_bad_fields_without_panic() {
+        use crate::parser::{ProfitProtect, RegimeGuard, Risk as RiskConfig};
+        use crate::parser::Risk;
+        let pp = |a: Option<f64>, p: Option<f64>| RiskConfig {
+            profit_protect: Some(ProfitProtect { enabled: Some(true), activation_profit_pct: a, protect_profit_pct: p }),
+            ..Default::default()
+        };
+        let rg = |f: fn(&mut RegimeGuard)| {
+            let mut g = RegimeGuard { enabled: Some(true), regime_lookback: Some(20), rsi_period: Some(14), trend_period: Some(50), bull_floor: Some(60.0), bull_sell_fraction: None };
+            f(&mut g);
+            RiskConfig { regime_guard: Some(g), ..Default::default() }
+        };
+        let cases: Vec<(RiskConfig, &str)> = vec![
+            (pp(None, Some(1.0)), "risk.profit_protect.activation_profit_pct"),
+            (pp(Some(f64::NAN), Some(1.0)), "risk.profit_protect.activation_profit_pct"),
+            (pp(Some(5.0), None), "risk.profit_protect.protect_profit_pct"),
+            (pp(Some(5.0), Some(5.0)), "risk.profit_protect.protect_profit_pct"),
+            (rg(|g| g.bull_floor = None), "risk.regime_guard.bull_floor"),
+            (rg(|g| g.bull_floor = Some(f64::INFINITY)), "risk.regime_guard.bull_floor"),
+            (rg(|g| g.regime_lookback = None), "risk.regime_guard.regime_lookback"),
+            (rg(|g| g.regime_lookback = Some(0)), "risk.regime_guard.regime_lookback"),
+            (rg(|g| g.rsi_period = None), "risk.regime_guard.rsi_period"),
+            (rg(|g| g.trend_period = None), "risk.regime_guard.trend_period"),
+            (rg(|g| g.trend_period = Some(0)), "risk.regime_guard.trend_period"),
+        ];
+        for (risk, path) in cases {
+            let err = collect_strategy_risk_settings(&strategy_with_risk(risk)).expect_err(path);
+            assert_eq!(err, format!("RISK_FIELD_INVALID: {path}"));
+        }
+        let sl = |enabled, percent, basis: Option<&str>| {
+            let mut r = Risk::default();
+            r.stop_loss = Some(crate::parser::RiskConfig { enabled, percent, basis: basis.map(String::from), ..Default::default() });
+            r
+        };
+        for (risk, path) in [
+            (sl(true, None, None), "risk.stop_loss.percent"),
+            (sl(true, Some(f64::NAN), None), "risk.stop_loss.percent"),
+            (sl(false, Some(-1.0), None), "risk.stop_loss.percent"),
+            (sl(true, Some(5.0), Some("moon")), "risk.stop_loss.basis"),
+        ] {
+            let err = validate_strategy_risk_configs(&strategy_with_risk(risk)).expect_err(path);
+            assert_eq!(err, format!("RISK_FIELD_INVALID: {path}"));
+        }
+        assert!(validate_strategy_risk_configs(&strategy_with_risk(sl(true, Some(5.0), Some("entry_pct")))).is_ok());
+        // disabled blocks and fully valid blocks still succeed
+        let off = RiskConfig {
+            profit_protect: Some(ProfitProtect { enabled: Some(false), activation_profit_pct: None, protect_profit_pct: None }),
+            regime_guard: Some(RegimeGuard { enabled: None, ..Default::default() }),
+            ..Default::default()
+        };
+        let settings = collect_strategy_risk_settings(&strategy_with_risk(off)).expect("disabled ok");
+        assert!(settings.protection.protect.is_none() && settings.protection.regime.is_none());
+        let ok = pp(Some(5.0), Some(2.0));
+        assert!(collect_strategy_risk_settings(&strategy_with_risk(ok)).expect("valid").protection.protect.is_some());
+        assert!(collect_strategy_risk_settings(&strategy_with_risk(rg(|_| {}))).expect("valid").protection.regime.is_some());
     }
 
     #[test]

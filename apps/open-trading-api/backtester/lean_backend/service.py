@@ -35,7 +35,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pandas as pd
 import yaml
-from kis_backtest.benchmark import RESULT_BENCHMARKS
+from kis_backtest.benchmark import RESULT_BENCHMARKS, resolve_result_benchmark
 from kis_backtest.codegen.generator import (
     CodeGenConfig,
     LeanCodeGenerator,
@@ -226,7 +226,8 @@ def build_backtest_assumptions(
         "market": "us" if market == "us" else "kr",
         "session": (request.order_window or "regular") if market == "us" else "J",
         **({
-            "input_minute_mode": "chronological_pre_reg_after",
+            "input_minute_mode": ("chronological_with_daytime" if request.order_window == "daytime"
+                                  else "chronological_pre_reg_after"),
             "input_contract_version": 2,
             "order_window": request.order_window,
         } if request.uses_chronological_minutes else {}),
@@ -346,6 +347,38 @@ def normalize_interval(interval: str) -> str:
 
 def is_daily_interval(interval: str) -> bool:
     return normalize_interval(interval) in DAILY_INTERVAL_RULES
+
+
+MINUTE_BENCHMARK_WARNING = "분봉 벤치마크 없음: 분봉 지수 데이터가 없어 알파·베타 및 비교 곡선을 산출하지 않습니다."
+
+
+def _lean_order_epoch(raw: Any) -> float:
+    """LEAN 주문 시각(UTC ISO-8601, 무오프셋이면 UTC)의 epoch 초."""
+    parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).timestamp()
+
+
+def market_zone(market: str) -> ZoneInfo:
+    return ZoneInfo("America/New_York" if market == "us" else "Asia/Seoul")
+
+
+def format_market_time_key(value: datetime | int | float, interval: str, market: str) -> str:
+    """결과 곡선·거래 시각의 **단일 키 정본**(Rust `candle_time_key_for_market` 와 같은 모양).
+
+    일·주·월·연봉은 `YYYY-MM-DD`, 분봉은 시장 시간대 오프셋이 붙은 ISO-8601
+    (`2026-03-04T09:05:00+09:00`, 11월 US 폴백일은 `-04:00`/`-05:00` 으로 갈린다).
+    입력은 epoch 초(분봉=시장 시간대로, 일봉 시계는 UTC 날짜가 정본), 시간대 있는
+    datetime(시장 시간대로 변환), naive datetime(시장 현지 시각 — `fold` 유지)이다.
+    """
+    zone = market_zone(market)
+    daily = is_daily_interval(interval)
+    if isinstance(value, (int, float)):
+        dt = datetime.fromtimestamp(value, UTC if daily else zone)
+    elif value.tzinfo is None:
+        dt = value.replace(tzinfo=zone)
+    else:
+        dt = value.astimezone(zone)
+    return dt.strftime("%Y-%m-%d") if daily else dt.isoformat(timespec="seconds")
 
 
 def validate_lean_strategy(strategy_yaml: str, param_overrides=None) -> None:
@@ -834,15 +867,17 @@ class LeanBacktestService:
         except ValueError as exc:
             raise LeanBacktestError(str(exc)) from exc
         token = current.set(gaps)
-        from .equity_data import execution_as_of
+        from .equity_data import execution_as_of, execution_order_window
         from .preroll import current as preroll
         preroll_token = preroll.set(None)
         as_of_token = execution_as_of.set(datetime.now(UTC))
+        window_token = execution_order_window.set(request.order_window)
         try:
             result = await self._perform_backtest_with_input(job_id, request)
             result['provider_gaps'] = gaps.result()
             return result
         finally:
+            execution_order_window.reset(window_token)
             execution_as_of.reset(as_of_token)
             preroll.reset(preroll_token)
             current.reset(token)
@@ -951,8 +986,11 @@ class LeanBacktestService:
                                   interval, preparation.data_start, end_date,
                                   market, self._load_equity_intraday)
         benchmark_symbol = await self._prepare_result_benchmark_data(
-            job_id, workspace, market, request.interval, start_date, end_date
+            job_id, workspace, market, request.interval, start_date, end_date,
+            self._result_benchmark(market, request.symbols),
         )
+        if not is_daily_interval(request.interval):
+            data_warnings.append(MINUTE_BENCHMARK_WARNING)
         for warning in data_warnings:
             await self.jobs.update(job_id, append_log=warning)
         from .provider_gaps import current
@@ -1550,9 +1588,15 @@ class LeanBacktestService:
     ) -> list[Bar]:
         return await self._load_equity_intraday(symbol, start_date, end_date, interval, "krx")
 
+    def _result_benchmark(self, market: str, symbols: list[str]) -> dict[str, str]:
+        """Rust `ResultBenchmark::for_symbols` 와 같은 단일 규칙(미장 SPX · 전종목 KOSDAQ → KOSDAQ · 그 외 KOSPI)."""
+        markets = load_krx_symbol_markets(self.data_root, symbols) if market == "krx" else None
+        return resolve_result_benchmark(market, symbols, markets)
+
     async def _prepare_result_benchmark_data(
-        self, job_id, workspace, market, interval, start_date, end_date,
+        self, job_id, workspace, market, interval, start_date, end_date, benchmark=None,
     ) -> str | None:
+        benchmark = benchmark or RESULT_BENCHMARKS[market]
         # Daily index data are not an intraday comparison feed. Never let LEAN
         # substitute its default SPY subscription when the index is unavailable.
         if not is_daily_interval(interval):
@@ -1560,7 +1604,7 @@ class LeanBacktestService:
             return None
         from .result_benchmark import load
         try:
-            bars = await load(self.candle_store, self.data_root, market, start_date, end_date)
+            bars = await load(self.candle_store, self.data_root, market, start_date, end_date, benchmark)
             if not bars:
                 raise ValueError("empty benchmark")
         except (CandleStoreError, OSError, ValueError) as exc:
@@ -1576,7 +1620,7 @@ class LeanBacktestService:
                 job_id, append_log="비교 지수의 마지막 날짜가 백테스트 종료일보다 14일 넘게 오래되어 시장 대비 성과를 계산하지 않았습니다.",
             )
             return None
-        symbol = RESULT_BENCHMARKS[market]["id"]
+        symbol = benchmark["id"]
         write_index_csv(bars, workspace.data_dir / "index" / market / "daily" / f"{symbol}.csv")
         return symbol
 
@@ -1646,7 +1690,7 @@ class LeanBacktestService:
                         "symbols": ",".join(request.symbols),
                         "start_date": request.start_date,
                         "end_date": request.end_date,
-                        "initial_capital": str(int(request.initial_capital)),
+                        "initial_capital": str(request.initial_capital),
                         "commission_rates": json.dumps(costs.commission_rates),
                         "sell_tax_schedule": json.dumps(costs.sell_tax_schedule),
                         "us_sell_fees": json.dumps(costs.us_sell_fees),
@@ -1712,7 +1756,7 @@ class LeanBacktestService:
         # (5분봉 실측: 표본 156 · sharpe −45 vs 봉 단위 −12). 일봉은 차트
         # 곡선도 봉 단위라 어느 쪽이든 같다.
         bar_curve = self._load_bar_equity_curve(
-            lean_run, request.interval, signal_start
+            lean_run, request.interval, signal_start, market
         )
         if bar_curve:
             equity_curve = bar_curve
@@ -1724,11 +1768,11 @@ class LeanBacktestService:
             start_date=request.start_date,
             end_date=request.end_date,
             initial_capital=request.initial_capital,
-            reference_labels=list(equity_curve.keys()),
         )
+        result_benchmark = self._result_benchmark(market, request.symbols)
         benchmark_curve = (
             self._load_benchmark_curve(
-                workspace.data_dir / "index" / market / "daily" / f'{RESULT_BENCHMARKS[market]["id"]}.csv',
+                workspace.data_dir / "index" / market / "daily" / f'{result_benchmark["id"]}.csv',
                 request.start_date,
                 request.end_date,
             )
@@ -1756,7 +1800,7 @@ class LeanBacktestService:
         # Fill-event fees are the actual ledger charges, including sell taxes.
         events_path = lean_run.output_dir / "Algorithm-order-events.json"
         order_events = json.loads(events_path.read_text()) if events_path.is_file() else []
-        trades = self._load_trades(result, order_events)
+        trades = self._load_trades(result, order_events, interval=request.interval, market=market)
         payload = {
             "engine": "lean",
             "run_id": lean_run.project.run_id,
@@ -1839,16 +1883,25 @@ class LeanBacktestService:
                 # 60.40%), 연율화 기준도 Rust 와 다르다. 곡선 하나로 양쪽에
                 # 같은 함수를 적용해야 값이 비교 가능해진다.
                 "shared": shared_metrics.compute(
-                    trading_day_curve, request.initial_capital, request.interval
+                    trading_day_curve, request.initial_capital, request.interval,
+                    market="us" if market == "us" else "krx",
+                    venue=request.venue,
+                    order_window=request.order_window,
                 ),
             },
             "equity_curve": equity_curve,
             "symbol_curves": symbol_curves,
             "benchmark_curve": benchmark_curve,
-            "benchmark": dict(RESULT_BENCHMARKS[market]) if benchmark_curve else None,
+            "benchmark": dict(result_benchmark) if benchmark_curve else None,
             "trades_count": len(trades),
             "trades": trades,
         }
+        if benchmark_curve is None:
+            # 비교 곡선이 없으면(분봉 포함) 알파·베타 등은 계산 불가다. LEAN 의 0 은
+            # 「벤치마크 0 고정」 위의 값이라 0.0 으로 꾸미지 않고 null 로 둔다.
+            for group, keys in (("greeks", ("alpha", "beta")),
+                                ("benchmark", ("information_ratio", "tracking_error", "treynor_ratio"))):
+                payload["metrics"][group] = {key: None for key in keys}
         # 공통 정의 지표(shared — 봉 단위 곡선)로 **표면 지표를 덮어쓴다.**
         #
         # LEAN 자체 통계(basic/risk/volatility)는 워밍업 프리롤 포함 기간 +
@@ -1868,15 +1921,21 @@ class LeanBacktestService:
             for key, value in (shared.get("risk") or {}).items():
                 payload["metrics"]["risk"][key] = value
             payload["metrics"]["volatility"].update(shared.get("volatility") or {})
+            # Rust 와 같은 정의의 낙폭 회복(무낙폭 0, 미복구 None, 복구 봉 수)으로 덮는다.
+            payload["metrics"]["other"].update(shared.get("other") or {})
             basic = shared.get("basic") or {}
             if "total_return" in basic:
                 payload["net_profit_percent"] = basic["total_return"]
         return payload
 
     def _load_bar_equity_curve(
-        self, lean_run, interval: str, signal_start: date | None
+        self, lean_run, interval: str, signal_start: date | None, market: str = "krx"
     ) -> dict[str, float] | None:
-        """알고리즘이 `/Results/bar_equity.json` 로 남긴 봉 단위 곡선."""
+        """알고리즘이 `/Results/bar_equity.json` 로 남긴 봉 단위 곡선.
+
+        키는 UTC epoch 초(`self.UtcTime`)라 11월 US 폴백의 01:xx 두 번이 갈린다.
+        옛 `"%Y%m%d %H:%M"` 현지 naive 문자열도 읽는다(폴백 모호 구간은 먼저 온 쪽).
+        """
         try:
             backtests_dir = lean_run.project.project_dir / "backtests"
             path = backtests_dir / "bar_equity.json"
@@ -1890,19 +1949,25 @@ class LeanBacktestService:
         except Exception:
             return None
         daily = is_daily_interval(interval)
+        clock = UTC if daily else market_zone(market)
         curve: dict[str, float] = {}
         for item in points:
             if not isinstance(item, list) or len(item) != 2:
                 continue
             stamp, value = item
             try:
-                dt = datetime.strptime(str(stamp), "%Y%m%d %H:%M")
-            except ValueError:
+                if isinstance(stamp, (int, float)):
+                    # 일봉 시계는 UTC 날짜가 정본(`_load_equity_curve` 와 같다).
+                    day, key_source = datetime.fromtimestamp(stamp, clock), stamp
+                else:
+                    key_source = datetime.strptime(str(stamp), "%Y%m%d %H:%M")
+                    day = key_source
+                key = format_market_time_key(key_source, interval, market)
+            except (ValueError, OSError, OverflowError):
                 continue
-            if signal_start is not None and dt.date() < signal_start:
+            if signal_start is not None and day.date() < signal_start:
                 continue
-            label = dt.strftime("%Y-%m-%d") if daily else dt.strftime("%Y-%m-%d %H:%M")
-            curve[label] = float(value)
+            curve[key] = float(value)
         return curve or None
 
     def _load_equity_curve(
@@ -1926,20 +1991,20 @@ class LeanBacktestService:
         values = equity_series.get("values", [])
         curve: dict[str, float] = {}
         daily = is_daily_interval(interval)
-        market_zone = UTC if daily else ZoneInfo("Asia/Seoul" if market == "krx" else "America/New_York")
+        clock = UTC if daily else market_zone(market)
         for point in values:
             if not isinstance(point, list) or len(point) < 2:
                 continue
             try:
                 # Daily-frame close clocks carry the canonical date in UTC.
                 # Intraday chart keys use the same market clock as primary CSV.
-                dt = datetime.fromtimestamp(point[0], tz=market_zone)
+                dt = datetime.fromtimestamp(point[0], tz=clock)
+                label = format_market_time_key(point[0], interval, market)
             except (TypeError, ValueError, OSError):
                 continue
             value = point[4] if len(point) > 4 else point[1]
             if signal_start is not None and dt.date() < signal_start:
                 continue
-            label = dt.strftime("%Y-%m-%d") if daily else dt.strftime("%Y-%m-%d %H:%M")
             curve[label] = float(value)
         return curve
 
@@ -1981,7 +2046,6 @@ class LeanBacktestService:
         start_date: str,
         end_date: str,
         initial_capital: float,
-        reference_labels: list[str],
     ) -> dict[str, dict[str, float]]:
         daily = is_daily_interval(interval)
         reader = read_cached_daily_equity if daily else read_cached_minute_equity
@@ -2008,19 +2072,19 @@ class LeanBacktestService:
             )
             if base_close <= 0:
                 continue
-            intraday_shift = (
-                timedelta(0)
-                if daily
-                else self._detect_intraday_curve_shift(reference_labels, filtered)
-            )
             curve: dict[str, float] = {}
+            zone = market_zone(market)
+            previous_epoch = None
             for bar in filtered:
-                label_time = bar.time + intraday_shift
-                label = (
-                    label_time.strftime("%Y-%m-%d")
-                    if daily
-                    else label_time.strftime("%Y-%m-%d %H:%M")
-                )
+                # 캐시 CSV 는 시장 현지 naive 시각이라 11월 US 폴백의 01:xx 두 번이
+                # 같은 문자열이다. 시간순 파일에서 현지 시각이 되감기면 두 번째(fold=1).
+                label_time = bar.time
+                if not daily:
+                    epoch = label_time.replace(tzinfo=zone).timestamp()
+                    if previous_epoch is not None and epoch <= previous_epoch:
+                        label_time = label_time.replace(fold=1)
+                    previous_epoch = label_time.replace(tzinfo=zone).timestamp()
+                label = format_market_time_key(label_time, interval, market)
                 curve[label] = round(
                     float(initial_capital) * (float(bar.close) / base_close), 4
                 )
@@ -2029,32 +2093,7 @@ class LeanBacktestService:
 
         return curves
 
-    def _detect_intraday_curve_shift(
-        self,
-        reference_labels: list[str],
-        bars: list[Bar],
-    ) -> timedelta:
-        if not reference_labels or not bars:
-            return timedelta(0)
-        reference_points: list[datetime] = []
-        for label in reference_labels:
-            try:
-                reference_points.append(datetime.strptime(label, "%Y-%m-%d %H:%M"))
-            except ValueError:
-                continue
-        if not reference_points:
-            return timedelta(0)
-        first_bar = bars[0].time
-        same_day_reference = next(
-            (point for point in reference_points if point.date() == first_bar.date()),
-            reference_points[0],
-        )
-        delta = same_day_reference - first_bar
-        if abs(delta.total_seconds()) > 12 * 60 * 60:
-            return timedelta(0)
-        return delta
-
-    def _load_trades(self, result: dict[str, Any], order_events: list[dict] | None = None) -> list[dict[str, Any]]:
+    def _load_trades(self, result: dict[str, Any], order_events: list[dict] | None = None, *, interval: str, market: str) -> list[dict[str, Any]]:
         orders = result.get("orders", {})
         if isinstance(orders, dict):
             records = list(orders.values())
@@ -2087,7 +2126,7 @@ class LeanBacktestService:
                     "direction": direction,
                     "quantity": abs(int(float(order.get("quantity", 0) or 0))),
                     "price": float(order.get("price", 0) or 0),
-                    "time": str(order.get("time", "")),
+                    "time": format_market_time_key(_lean_order_epoch(order.get("time")), interval, market),
                 }
             )
         return trades

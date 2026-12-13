@@ -11,7 +11,7 @@
 
 use std::f64::NAN;
 
-use chrono::{DateTime, Datelike, Timelike};
+use chrono::{DateTime, Datelike, TimeZone, Timelike};
 
 use crate::candle::{Candle, KST_OFFSET_SECONDS};
 
@@ -37,11 +37,27 @@ pub fn sma(values: &[f64], period: usize) -> Vec<f64> {
     if period == 0 || period > n {
         return out;
     }
-    let mut sum: f64 = values[..period].iter().sum();
-    out[period - 1] = sum / period as f64;
-    for i in period..n {
-        sum += values[i] - values[i - period];
-        out[i] = sum / period as f64;
+    // Finite values only enter `sum`; non-finite values are counted so one NaN in the
+    // window yields NaN for that window and the sum recovers once it leaves the window.
+    let mut sum = 0.0;
+    let mut non_finite = 0usize;
+    for (i, &v) in values.iter().enumerate() {
+        if v.is_finite() {
+            sum += v;
+        } else {
+            non_finite += 1;
+        }
+        if i >= period {
+            let old = values[i - period];
+            if old.is_finite() {
+                sum -= old;
+            } else {
+                non_finite -= 1;
+            }
+        }
+        if i + 1 >= period && non_finite == 0 {
+            out[i] = sum / period as f64;
+        }
     }
     out
 }
@@ -757,14 +773,25 @@ pub fn vwma(close: &[f64], volume: &[f64], period: usize) -> Vec<f64> {
     }
     let mut price_volume_sum = 0.0;
     let mut volume_sum = 0.0;
+    let mut non_finite = 0usize;
+    let finite_at = |i: usize| close[i].is_finite() && volume[i].is_finite();
     for i in 0..n {
-        price_volume_sum += close[i] * volume[i];
-        volume_sum += volume[i];
-        if i >= period {
-            price_volume_sum -= close[i - period] * volume[i - period];
-            volume_sum -= volume[i - period];
+        if finite_at(i) {
+            price_volume_sum += close[i] * volume[i];
+            volume_sum += volume[i];
+        } else {
+            non_finite += 1;
         }
-        if i + 1 >= period && volume_sum.abs() > f64::EPSILON {
+        if i >= period {
+            let j = i - period;
+            if finite_at(j) {
+                price_volume_sum -= close[j] * volume[j];
+                volume_sum -= volume[j];
+            } else {
+                non_finite -= 1;
+            }
+        }
+        if i + 1 >= period && non_finite == 0 && volume_sum.abs() > f64::EPSILON {
             out[i] = price_volume_sum / volume_sum;
         }
     }
@@ -994,11 +1021,6 @@ fn candle_session_key(candle: &Candle) -> Option<(i32, u32, u32)> {
     Some((ts.year(), ts.month(), ts.day()))
 }
 
-fn candle_hhmm(candle: &Candle) -> Option<usize> {
-    let ts = DateTime::from_timestamp(candle.ts.checked_add(KST_OFFSET_SECONDS)?, 0)?;
-    Some((ts.hour() as usize) * 100 + ts.minute() as usize)
-}
-
 fn hhmm_in_window(hhmm: usize, allow_after_hhmm: usize, allow_before_hhmm: usize) -> bool {
     match (allow_after_hhmm > 0, allow_before_hhmm > 0) {
         (false, false) => true,
@@ -1014,6 +1036,11 @@ fn hhmm_in_window(hhmm: usize, allow_after_hhmm: usize, allow_before_hhmm: usize
     }
 }
 
+fn candle_hhmm_in_tz(candle: &Candle, tz: chrono_tz::Tz) -> Option<usize> {
+    let local = chrono::Utc.timestamp_opt(candle.ts, 0).single()?.with_timezone(&tz);
+    Some((local.hour() as usize) * 100 + local.minute() as usize)
+}
+
 fn time_window_guard_components(
     candles: &[Candle],
     allow_entry_after_hhmm: usize,
@@ -1021,6 +1048,29 @@ fn time_window_guard_components(
     force_exit_at_hhmm: usize,
     allow_overnight: bool,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    time_window_guard_components_in_tz(
+        candles,
+        allow_entry_after_hhmm,
+        allow_entry_before_hhmm,
+        force_exit_at_hhmm,
+        allow_overnight,
+        None,
+    )
+}
+
+/// Clock time follows the market's IANA zone (DST included); unknown or absent
+/// zone names keep the historical `Asia/Seoul` behaviour.
+pub(crate) fn time_window_guard_components_in_tz(
+    candles: &[Candle],
+    allow_entry_after_hhmm: usize,
+    allow_entry_before_hhmm: usize,
+    force_exit_at_hhmm: usize,
+    allow_overnight: bool,
+    timezone: Option<&str>,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let tz = timezone
+        .and_then(|z| z.trim().parse::<chrono_tz::Tz>().ok())
+        .unwrap_or(chrono_tz::Asia::Seoul);
     let n = candles.len();
     let mut allow_entry_out = vec![NAN; n];
     let mut force_exit_out = vec![NAN; n];
@@ -1031,7 +1081,7 @@ fn time_window_guard_components(
 
     let overnight_value = if allow_overnight { 1.0 } else { 0.0 };
     for (i, candle) in candles.iter().enumerate() {
-        let Some(hhmm) = candle_hhmm(candle) else {
+        let Some(hhmm) = candle_hhmm_in_tz(candle, tz) else {
             continue;
         };
         allow_entry_out[i] =

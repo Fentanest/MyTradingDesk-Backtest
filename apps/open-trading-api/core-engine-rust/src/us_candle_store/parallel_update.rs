@@ -404,8 +404,7 @@ pub(super) async fn run<E: Executor>(
             campaign: st.campaign_id.clone(),
             ..Default::default()
         };
-        st.isolated
-            .retain(|_, item| item.state.was_isolated || !item.state.coverage_state.is_complete());
+        prune_resolved_prior_campaign_isolated(st);
     }
     if let Some(item) = st.inflight.take() {
         st.isolated.insert(incremental::key(&item.leg), item);
@@ -432,11 +431,12 @@ pub(super) async fn run<E: Executor>(
         if let Some(intent) = intent {
             let lock = collection_gate::coordinate(root, &leg);
             let _guard = lock.lock().await;
-            if crate::candle_wal::collection_committed(
-                root,
-                &csv_path(root, &leg.period, &leg.symbol.symbol),
-                &intent,
-            )? {
+            // `None` (unresolved `by-id` life): nothing committed; never read the legacy path.
+            let committed = match leg_collection_csv_path(root, &leg) {
+                Some(path) => crate::candle_wal::collection_committed(root, &path, &intent)?,
+                None => false,
+            };
+            if committed {
                 let mut recovery = executor
                     .fork()
                     .ok_or_else(|| anyhow!("recovery executor unavailable"))?;
@@ -506,6 +506,7 @@ pub(super) async fn run<E: Executor>(
     let mut available = budget.remaining.max(0);
     let changed = collection_gate::changed(root);
     loop {
+        let mut carry_locked = 0usize;
         // Registered before any admission attempt so a slot release is never missed.
         let notified = changed.notified();
         tokio::pin!(notified);
@@ -597,18 +598,34 @@ pub(super) async fn run<E: Executor>(
             }
             let coordinate = collection_gate::coordinate(root, &leg);
             let Ok(guard) = coordinate.try_lock_owned() else {
+                // A held coordinate must not drop or starve a carried leg: requeue it
+                // at the back and let other legs use the free slots. A tick that has
+                // already rotated the whole backlog without progress stops.
+                if is_carry {
+                    carry_pending.push_back((id, leg));
+                    carry_locked += 1;
+                    if next < legs.len() || carry_locked < carry_pending.len() {
+                        prefer_carry = false;
+                        continue;
+                    }
+                }
                 break;
             };
             let waiter =
                 ticket.get_or_insert_with(|| collection_gate::Ticket::new(root, &leg.period));
             let healthy = tokio::select! {
-                _ = shutdown_gate::wait_for_shutdown(root) => break,
+                _ = shutdown_gate::wait_for_shutdown(root) => {
+                    if is_carry { carry_pending.push_front((id, leg)); }
+                    break
+                }
                 healthy = executor.healthy_keys(&leg.period) => healthy,
             };
             if shutdown_gate::is_shutting_down(root) || !policy.permits(std::time::Duration::ZERO) {
+                if is_carry { carry_pending.push_front((id, leg)); }
                 break;
             }
             let Some(slot) = waiter.enter(healthy) else {
+                if is_carry { carry_pending.push_front((id, leg)); }
                 break;
             };
             ticket = None;
@@ -676,6 +693,7 @@ pub(super) async fn run<E: Executor>(
                 )
             });
             update_metrics::inflight(workers.len());
+            carry_locked = 0;
             if !is_carry && schedule_index < minute_stage {
                 daily_inflight += 1;
             }
@@ -764,6 +782,18 @@ pub(super) fn retry_wait_duration(
         .min()
         .unwrap_or(GUARD)
         .clamp(std::time::Duration::from_millis(10), GUARD)
+}
+
+/// Campaign rollover keeps every unfinished item and the current campaign's
+/// resolved `was_isolated` diagnostics; a resolved item from an earlier campaign
+/// is dropped so `_us_update.json` stays bounded across rollovers.
+pub(super) fn prune_resolved_prior_campaign_isolated(st: &mut UsUpdateState) {
+    let campaign = st.campaign_id.clone();
+    st.isolated.retain(|_, item| {
+        !item.state.coverage_state.is_complete()
+            || (item.state.was_isolated && item.state.campaign_id == campaign)
+    });
+    sync_isolated_summary(st);
 }
 
 pub(super) fn retire_journals(root: &str, st: &UsUpdateState, symbol: &str) -> Result<()> {

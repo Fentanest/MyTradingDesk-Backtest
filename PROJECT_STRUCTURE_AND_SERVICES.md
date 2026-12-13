@@ -41,7 +41,7 @@ nxt-archiver → NXT 공개 자료 → archive / roster / 달력 증거
 
 과거 봉의 정본은 candle-store다. 국장 원천은 한투, 미장 원천은 LS이며 결손을 KIS 시세로 자동 보충하지 않으며 데이터 부족·거부 사유를 반환한다. 요청 중 브로커 동기 조회로 채우지 않는다. 수집 대상·휴지통은 자동 수집 선택에 사용하며, 명시 등록·단건 재조회·재확인·기간 초기화는 대상 밖 종목에도 실행한다. 지수·채권·파생·투자자 수급은 수집 대상 메뉴 범위 밖이다.
 
-`api-gateway /health/ready`와 `/api/health`의 하드 의존은 core-engine·lean-backtester·ls-coordinator 3개다. `/api/system/status`는 같은 3서비스와 수집 inventory/summary·자격증명 상태를 읽는 5초 캐시 운영 read model이다. Docker socket이나 삭제된 WTS 서비스로 상태를 판정하지 않는다. NXT archiver freshness는 기대 최신 거래일과 실제 archive 거래일로 판정한다.
+`api-gateway /health/ready`와 `/api/health`의 하드 의존은 core-engine·lean-backtester·ls-coordinator 3개다. `/api/system/status`는 같은 3서비스와 수집 inventory/summary·자격증명 상태를 읽는 5초 캐시 운영 read model이다. 이 경로는 `apps/web-gateway/nginx.conf` 브라우저 API 허용목록에 없어 브라우저(`:8081`)로는 접근할 수 없고, 호스트 loopback `api-gateway`(`127.0.0.1:3097`) 전용이다. Docker socket이나 삭제된 WTS 서비스로 상태를 판정하지 않는다. NXT archiver freshness는 기대 최신 거래일과 실제 archive 거래일로 판정한다.
 
 ## 3. 수집 대상·휴지통
 

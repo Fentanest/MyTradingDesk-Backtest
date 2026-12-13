@@ -329,6 +329,60 @@ fn opening_range_session_series(
     }
 }
 
+/// `time_window_guard_*` reads a wall-clock window, so it must use the market's
+/// IANA zone (DST included), not the fixed KST offset. The zone is the run's
+/// `__n2_session_timezone`, else the series context's market. Date bars and runs
+/// without a known zone return `None` and keep the plain KST computation.
+fn time_window_guard_timezone<'a>(
+    series_context: Option<&RuntimeSeriesContext>,
+    state: &'a BTreeMap<String, Value>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    use crate::indicator_context::MarketTimezone;
+    if state.get("__historical_date_bars").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    if let Some(zone) = state.get("__n2_session_timezone").and_then(Value::as_str) {
+        return Some(std::borrow::Cow::Borrowed(zone));
+    }
+    series_context.and_then(|c| c.market.as_ref()).map(|m| {
+        std::borrow::Cow::Borrowed(match m.tz {
+            MarketTimezone::Us => "America/New_York",
+            MarketTimezone::Kr => "Asia/Seoul",
+        })
+    })
+}
+
+fn time_window_guard_session_series(
+    name: &str,
+    params: &[f64],
+    candles: &[Candle],
+    series_context: Option<&RuntimeSeriesContext>,
+    state: &BTreeMap<String, Value>,
+) -> Option<Vec<f64>> {
+    let zone = time_window_guard_timezone(series_context, state)?;
+    let which = match name.to_lowercase().as_str() {
+        "time_window_guard_allow_entry" => 0,
+        "time_window_guard_force_exit" => 1,
+        "time_window_guard_overnight_allowed" => 2,
+        _ => return None,
+    };
+    let p = |i: usize| params.get(i).copied().unwrap_or(0.0).max(0.0) as usize;
+    let pf = |i: usize| params.get(i).copied().unwrap_or(0.0);
+    let (allow, force, overnight) = indicators::time_window_guard_components_in_tz(
+        candles,
+        p(0),
+        p(1),
+        p(2),
+        pf(3) >= 0.5,
+        Some(zone.as_ref()),
+    );
+    Some(match which {
+        0 => allow,
+        1 => force,
+        _ => overnight,
+    })
+}
+
 /// Per-series context: the market comes from the run (`__n2_*` evaluation state
 /// first, else `RuntimeSeriesContext::market`); `is_intraday` comes from the
 /// evaluated series' own timeframe, so a daily `obv@1d` inside a minute strategy
@@ -417,6 +471,11 @@ fn indicator_node_series_with_state(
             price_series(&mapped.name, source_candles)
         } else if let Some(series) = state
             .and_then(|state| opening_range_session_series(&mapped.name, &mapped.params, source_candles, state))
+            .or_else(|| {
+                state.and_then(|state| {
+                    time_window_guard_session_series(&mapped.name, &mapped.params, source_candles, series_context, state)
+                })
+            })
         {
             series
         } else {
@@ -2180,6 +2239,54 @@ fn session_opening_range_cache(
     replaced
 }
 
+/// `base` with every `time_window_guard_*` alias recomputed in the run's market
+/// zone, or `None` when the zone is unknown/KST (the default cache is already
+/// KST) or the plan has no such node.
+fn session_time_window_guard_cache(
+    plan: &RuntimeGraphPlan,
+    candles: &[Candle],
+    series_context: Option<&RuntimeSeriesContext>,
+    state: &BTreeMap<String, Value>,
+    base: &HashMap<String, Vec<f64>>,
+) -> Option<HashMap<String, Vec<f64>>> {
+    let zone = time_window_guard_timezone(series_context, state)?;
+    if zone.trim().parse::<chrono_tz::Tz>().ok().is_none_or(|tz| tz == chrono_tz::Asia::Seoul) {
+        return None;
+    }
+    let end = (state.get("__historical_replay").and_then(Value::as_bool) == Some(true))
+        .then(|| candles.last().map(|c| c.ts))
+        .flatten();
+    let mut replaced: Option<HashMap<String, Vec<f64>>> = None;
+    for node in plan.nodes.values().filter(|node| node.kind == "indicator") {
+        let Some(indicator_id) = read_string(&node.data, "indicator_id") else {
+            continue;
+        };
+        let output = read_string(&node.data, "output").unwrap_or_else(|| "value".to_string());
+        let named_params = node
+            .data
+            .get("params")
+            .and_then(Value::as_object)
+            .map(|params| {
+                params
+                    .iter()
+                    .map(|(name, value)| (name.clone(), resolve_param_value(value, &plan.params)))
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
+        let is_guard = resolve_indicator(&indicator_id, &output, &named_params)
+            .is_some_and(|resolved| resolved.name.to_lowercase().starts_with("time_window_guard_"));
+        if !is_guard {
+            continue;
+        }
+        if let Some((alias, series)) =
+            indicator_node_series_with_state(node, &plan.params, candles, series_context, end, Some(state), 0)
+        {
+            replaced.get_or_insert_with(|| base.clone()).insert(alias, series);
+        }
+    }
+    replaced
+}
+
 pub(crate) fn evaluate_graph_plan_with_prepared_cache(
     plan: &RuntimeGraphPlan,
     row: &WatchBotStockRuntime,
@@ -2258,7 +2365,15 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
     let session_indicator_cache = if replay_indicator_cache.is_some() {
         None
     } else {
-        session_opening_range_cache(plan, candles, series_context, &effective_state, indicator_cache)
+        let opening = session_opening_range_cache(plan, candles, series_context, &effective_state, indicator_cache);
+        let guarded = session_time_window_guard_cache(
+            plan,
+            candles,
+            series_context,
+            &effective_state,
+            opening.as_ref().unwrap_or(indicator_cache),
+        );
+        guarded.or(opening)
     };
     let indicator_cache = replay_indicator_cache
         .as_ref()
@@ -2366,10 +2481,16 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
             let Some(node) = plan.nodes.get(&edge.source).filter(|n| n.kind == "risk") else { continue; };
             if edge.branch.as_deref() != Some("true")
                 || session.evaluate_node(&node.id)?.predicate != Some(true) { continue; }
+            // Protective exits (loss limit, profit protection, trailing, holding-period cap,
+            // trading-window flatten) win over a simultaneous buy. `take_profit` is
+            // deliberately excluded: it is a strategy profit-taking signal, not a
+            // defensive/forced exit, so a simultaneous buy still holds.
             let reason = match read_string(&node.data, "rule").as_deref().unwrap_or("stop_loss") {
                 "stop_loss" => "STOP_LOSS",
                 "break_even" => "BREAK_EVEN",
+                "trailing_stop" => "TRAILING_STOP",
                 "time_stop" => "TIME_STOP",
+                "time_window_guard" => "TIME_WINDOW_GUARD",
                 _ => continue,
             };
             risk_reasons.entry(action.id.clone()).or_insert(reason);

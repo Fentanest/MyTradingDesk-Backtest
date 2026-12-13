@@ -3,11 +3,24 @@
 - Claude·Gemini: 같은 전략 YAML 이 BT Rust · BT LEAN · WTS 워치봇 · WTS 차트에서 같은 지표값과 매매 신호를 내도록 공식을 통일했다(LEAN ATR=Wilder RMA, 켈트너 중심=EMA, `volatility_ind`=모표준편차 `ddof=0`·% 단위, `sma`/`vwma` NaN 창 이탈 복구, `wma` 명칭을 Wilder 이동평균으로 명확화). **이에 따라 이전 백테스트 결과와 지표값·매매 시점·수익률 수치가 달라질 수 있다.**
 - Claude·Gemini: 실행 의미 불일치도 함께 정리했다(`dsl.rs` 3치 클리니 OR/AND 논리, `closed_offset` `candle_offset_bars >= 1` 정합, `time_window_guard_*` 지표 시장 시간대 `Asia/Seoul`·`America/New_York` DST 반영, `allow_overnight=false` 단독 설정의 `force_exit_at_hhmm` 필수 fail-closed 거절 및 급등주 1분봉 내장 템플릿 2종 보완).
 
+## 미출고 — BT 엔진 정확성 Slice 3 (#91·#84 흡수, 2026-12-13)
+
+- Claude: 곡선 내부 키를 epoch 초(`BTreeMap<i64,f64>`)로 바꿔 11월 US DST 폴백의 같은 벽시계 두 시각이 한 키로 합쳐지지 않게 했다. 결과 곡선·체결 시각은 일 이상 봉 `YYYY-MM-DD`, 분봉은 시장 시간대 오프셋 ISO-8601(`2026-11-01T01:30:00-04:00`, KR `+09:00` — 종전 KR 분봉은 UTC 벽시계 문자열이었다)이다. `OrderedCurve` 는 삽입(epoch) 순서 그대로 직렬화하며, `/api/backtest/:id/result` 는 `serde_json::Value`(사전순 Map)를 거치지 않는 타입 응답으로 바꿔 HTTP 바이트에서도 순서를 지킨다. 분봉 곡선의 합성 시작일 키는 제거했다. LEAN `_bar_equity`는 `UtcTime` 으로 기록하고 `service.py` 4개 경로가 단일 `format_market_time_key` 를 쓴다.
+- Claude: 분봉 연환산은 실제 봉 스트림 거래 분 수(KR J 390 · NX/UN 720 · US 장전~장후 960 · US 주간거래 포함 1440)로 Rust·LEAN이 같다. Sortino 는 MAR=0, 전체 표본 하방편차로 통일했다. `drawdown_recovery` 는 무낙폭 `0`, 미복구 `null`(화면 「미복구」), 복구는 봉 수다.
+- Claude: 벤치마크는 종목 시장의 지수를 고른다(미장 S&P 500, 요청 종목 전부 KOSDAQ이면 `301.csv`, 그 밖의 국장 KOSPI). 분봉에는 일봉 지수를 대신 쓰지 않고 알파·베타·정보비율·추적오차·트레이너를 `null`로 내며 「분봉 벤치마크 없음」 사유를 결과에 남긴다. 화면은 `-` 와 사유를 보인다.
+- Claude: `provider_gaps`(Rust·LEAN)·`forming` 의 진단용 기대 봉 집합을 D528 `daytime` 계약(`us_minute_bar_included`/`us_minute_admitted`)으로 맞췄다. 프런트는 `lib/backtest-time.ts` 로 시각 표시를 모아 브라우저 로컬 시간대 의존을 없앴다. `backtester/README.md` 의 LEAN 라우팅 설명을 `backtest_engine_capabilities.json` 과 맞췄다.
+
 ## 미출고 — BT #108 분봉 obv·다이버전스·상위봉 재현 정의 (2026-12-12)
 
 - Claude: 분봉에서만 `obv`(거래일 첫 봉 0 리셋), `macd/rsi/stochastic_divergence`(매 봉 고정 창 `W` 재시드·직접 합산 %D·피벗 `index <= i - pivot_span`), `higher_tf_*`(거래일 키·첫 세션 폐기·고정 창 `3*period` / `4*period+lookback` 재시드)를 유한 기준점 정의로 바꿨다. 판단은 평가 중인 개별 시리즈의 주기로 하므로 분봉 전략 안의 `obv@1d`는 일봉 정의 그대로다. 5,000봉(BT)과 세션 중간에서 잘린 2,048봉(WTS 창)이 비트 단위로 같음을 KR(330분 단축일 포함)·US(서머타임 주·조기 폐장일)에서 시험한다.
 - Claude: 공용 세션 거래일 키 `session_day_key`/`IndicatorEvalContext`(`indicator_context.rs`)와 분봉 재현 규칙표(`c1_preparation/requirements.rs`: `MAX_BARS=2048`, `MinuteLine` B_min/B_max, 수렴 공식, `W_htf`)를 신설하고 BT 전략 검증(`prepare_strategy`)에서 `MAX_BARS` 초과·`higher_tf` 묶음 > 최단 거래일·Legacy 분봉 obv/다이버전스/상위봉을 한국어 사유로 거절한다. `supercycle_*`·`adaptive_exit_*`·`rsi_regime_*`·`atr_trailing_stop`·`apo`·`keltner_*` 등은 명시 수렴 공식으로 허용하고(15분 프리셋 346건 보호), 공식이 없는 재귀 지표(`sar`·`kama` 등)는 BT가 전체 이력으로 계산하므로 거절하지 않고 `Unconfirmed`로만 표시한다(WTS Phase B 판단). 한국 분봉 거래일 길이는 요청 venue(KRX 330/390, NXT·통합 580/720)로 고른다.
 - Claude: LEAN 생성기가 같은 정의를 `minute_defs.py`로 실어 주 봉 분봉 지표에 쓴다. Rust↔Python은 `contracts/fixtures/minute-reproducibility-v1.json` 해시로 교차 고정한다. 분봉 다이버전스는 LEAN Python에서 지표당 약 80µs/봉(KR 1분 1년 약 8초, US 약 20초)이라 자동 배정은 Rust로 보낸다(명시 `engine=lean`은 그대로 LEAN). 미장 LEAN 분봉은 끝 라벨이라 `SessionOBV`·`MinuteHigherTf`가 주기 폭만큼 앞당겨 거래일을 정한다. Rust 단일 커서 평가는 조건이 읽는 과거 오프셋까지만 divergence를 계산해(`tail_offsets`) 봉마다 접두 전체를 재시드하던 O(N²·W)를 없앴다.
+
+## 미출고 — BT 엔진 정확성 Slice 2 (#89·#90·#106, 2026-12-12)
+
+- Claude: `equal_rebalance` 를 사후 곡선 스케일링 대신 단일 공유 현금 풀의 통합 타임스텝 원장(`PortfolioLedger`)으로 실행한다. `Full` 진입은 총자산÷종목 수로 상한하고, 리밸런싱은 보유·진입 가능 종목만 2패스(매도→매수)로 일반 체결과 같은 헬퍼(호가·참여율·수수료·세금)로 체결하며, 반올림 전 `i128` 원장 항등식을 단위 시험으로 단언한다. `equal_static` 은 종목별 독립 슬리브 그대로다. Slice 1 임시 차단은 해제했고 `rebalance_every_bars == 0` 거절과 LEAN 거절은 유지한다.
+- Claude: Rust↔LEAN 파리티 — 비손절 매도의 시가 갭 체결 제거(`STOP_LOSS` 만 시가)와 `TERMINAL_LIQUIDATION` 사유, `order_book` 최대 체결 가능 수량·peak/trough 초기화·호가 누락 신호 경고, LEAN `IsReady`/`series_ready_check` `continue` 제거와 지표별 보호, 소수점 `SetCash`·다종목 슬리브·손절 시가 갭 `CustomFillModel`.
+- Claude: D528 미장 분봉 `daytime` 주문창은 주간 봉을 지표 입력에 포함(`chronological_with_daytime`, 주말 closed 제외)하고 그 밖의 창은 주간 제외를 유지한다. 공용 형제 계약 `us-minute-daytime-inclusion-contract.json`(L7 WTS와 바이트 동일)을 배치하고 드리프트 검사에 `supersedes` 교차 검증을 추가했다. 기존 v1 계약 파일은 그대로이며 v1 시험은 대체된 `daytime` 창을 건너뛰고 주말 closed 행을 제외한다. 정식 검수·통합 대기.
 
 ## 미출고 — BT-DEGATE W3C 보완 (2026-11-11)
 

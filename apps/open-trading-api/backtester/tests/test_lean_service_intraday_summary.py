@@ -21,4 +21,8 @@ async def test_service_perform_backtest_intraday_returns_summary_payload(
 
     assert result["interval"] == "5m"
     assert result["benchmark_curve"] is None
+    # 분봉에는 비교 지수가 없다: 알파·베타 등은 0.0 으로 꾸미지 않고 null, 사유를 경고로 남긴다.
+    assert result["metrics"]["greeks"] == {"alpha": None, "beta": None}
+    assert result["metrics"]["benchmark"] == {"information_ratio": None, "tracking_error": None, "treynor_ratio": None}
+    assert "분봉 벤치마크 없음: 분봉 지수 데이터가 없어 알파·베타 및 비교 곡선을 산출하지 않습니다." in result["data_warnings"]
     assert result["trades_count"] == 2

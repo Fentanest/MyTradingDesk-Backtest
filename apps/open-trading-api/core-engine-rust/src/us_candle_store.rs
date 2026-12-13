@@ -580,6 +580,82 @@ fn read_store_target(
     }
 }
 
+/// Physical CSV a collector reads/commits for a coordinate. `ByIdV1` never
+/// falls back to the legacy `{SYMBOL}.csv`: an explicit `security_key` selects
+/// its own file, otherwise the life resolved for `start..=end` does, and an
+/// unresolved/ambiguous life yields `None`.
+pub(crate) fn collection_csv_path(
+    root: &str,
+    period: &str,
+    symbol: &str,
+    security_key: Option<&str>,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Option<PathBuf> {
+    use crate::us_ticker_identity::coords;
+    match coords::detect_layout(root) {
+        Ok(coords::UsStoreLayout::ByIdV1 { .. }) => match security_key {
+            Some(raw) => {
+                let key = raw.parse::<crate::us_ticker_identity::UsSecurityKey>().ok()?;
+                coords::by_id_csv_path(root, period, &key).ok()
+            }
+            None => read_store_target(root, period, symbol, start, end).map(|(path, _)| path),
+        },
+        Ok(_) => Some(csv_path(root, period, symbol)),
+        Err(_) => None,
+    }
+}
+
+/// Placeholder lock path for an unresolved `by-id` life: a per-symbol file under
+/// `by-id`, so distinct lives never share a lock with a legacy path.
+fn unresolved_lock_path(root: &str, period: &str, symbol: &str) -> PathBuf {
+    us_store_dir(root)
+        .join("by-id")
+        .join(period)
+        .join(format!("unresolved-{symbol}.csv"))
+}
+
+/// Coordinate-lock path: the physical CSV when resolvable, else the placeholder.
+pub(crate) fn collection_lock_path(
+    root: &str,
+    period: &str,
+    symbol: &str,
+    security_key: Option<&str>,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> PathBuf {
+    collection_csv_path(root, period, symbol, security_key, start, end)
+        .unwrap_or_else(|| unresolved_lock_path(root, period, symbol))
+}
+
+/// Resolved life key and date range of a leg (`completion` range wins).
+fn leg_collection_target(leg: &UpdateLeg) -> (Option<&str>, NaiveDate, NaiveDate) {
+    let (start, end) = match &leg.completion {
+        Some(plan) => (parse_target_date(&plan.start), parse_target_date(&plan.end)),
+        None => {
+            let date = parse_target_date(&leg.target_date);
+            (date, date)
+        }
+    };
+    let today = Utc::now().with_timezone(&chrono_tz::America::New_York).date_naive();
+    let start = start.or(end).unwrap_or(today);
+    let end = end.unwrap_or(start);
+    let key = leg.security_key.as_deref().or(leg.symbol.security_key.as_deref());
+    (key, start, end)
+}
+
+/// Physical CSV of a collection leg; `None` when its `by-id` life is unresolved.
+pub(crate) fn leg_collection_csv_path(root: &str, leg: &UpdateLeg) -> Option<PathBuf> {
+    let (key, start, end) = leg_collection_target(leg);
+    collection_csv_path(root, &leg.period, &leg.symbol.symbol, key, start, end)
+}
+
+fn parse_target_date(target: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(target, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(target, "%Y%m%d"))
+        .ok()
+}
+
 /// [`read_candles`] 의 구간 한정판. **파일을 통째로 메모리에 올리지 않는다.**
 ///
 /// 1m 1년치는 종목당 약 315,000행 / 14MB 다. 상세차트가 요청하는 구간은 길어야
@@ -1114,6 +1190,10 @@ mod collect_perf_tests;
 #[path = "us_candle_store/tests/campaign_identity.rs"]
 mod campaign_identity_tests;
 
+#[cfg(test)]
+#[path = "us_candle_store/tests/bt71_124.rs"]
+mod bt71_124_tests;
+
 /// `1m` base 를 UTC-epoch 격자로 집계했을 때 **LS 네이티브 봉과 같은 격자**가
 /// 되는 주기인가.
 ///
@@ -1446,6 +1526,7 @@ fn enqueue_premature_daily_repairs(
             symbol: sym.symbol.clone(),
             exchcd: sym.exchcd.clone(),
             exchange: sym.exchange.clone(),
+            security_key: sym.security_key.clone(),
             trading_date,
             first_seen_at: retry_rfc3339(now_ts),
             retry_at: retry_rfc3339(retry_at),
@@ -4355,10 +4436,11 @@ async fn update_symbol_period(
             return Ok(UpdatePeriodOutcome {
                 provider_gaps: update_provider_gaps(&state.data_root, &sym.symbol, period, target_trading_date, daily_back_days, completion)?,
                 stored_rows,
-                proof_ids: committed_target_proofs(
+                proof_ids: committed_target_proofs_keyed(
                     &state.data_root,
                     period,
                     &sym.symbol,
+                    sym.security_key.as_deref(),
                     target_trading_date,
                 )?,
                 observed_target_row: false,
@@ -4510,10 +4592,11 @@ async fn update_symbol_period(
         Ok(UpdatePeriodOutcome {
             provider_gaps: update_provider_gaps(&state.data_root, &sym.symbol, period, target_trading_date, daily_back_days, completion)?,
             stored_rows,
-            proof_ids: committed_target_proofs(
+            proof_ids: committed_target_proofs_keyed(
                 &state.data_root,
                 period,
                 &sym.symbol,
+                sym.security_key.as_deref(),
                 target_trading_date,
             )?,
             observed_target_row,
@@ -4531,12 +4614,25 @@ pub(crate) fn committed_target_proofs(
     symbol: &str,
     target: &str,
 ) -> Result<Vec<String>> {
+    committed_target_proofs_keyed(root, period, symbol, None, target)
+}
+
+/// Same as [`committed_target_proofs`] but an explicit `security_key` selects the
+/// `by-id` file directly, so a reused ticker's other life is never read.
+pub(crate) fn committed_target_proofs_keyed(
+    root: &str,
+    period: &str,
+    symbol: &str,
+    security_key: Option<&str>,
+    target: &str,
+) -> Result<Vec<String>> {
     let target_date = NaiveDate::parse_from_str(target, "%Y-%m-%d")
         .or_else(|_| NaiveDate::parse_from_str(target, "%Y%m%d"))?;
     // `LegacyV0`/`Empty` already return `Some(legacy path)`. `None` means the
     // `by-id` life is unresolved (or the layout is corrupt): never fall back
     // to a legacy `{symbol}.csv` for a `ByIdV1` store.
-    let Some((path, _)) = read_store_target(root, period, symbol, target_date, target_date)
+    let Some(path) =
+        collection_csv_path(root, period, symbol, security_key, target_date, target_date)
     else {
         return Ok(Vec::new());
     };
@@ -4907,6 +5003,10 @@ pub struct UsDailyRetry {
     pub outcome: String,
     pub provider_error_class: String,
     pub provider_error_message: String,
+    /// `us_by_id_v1` life of the retried symbol; keeps a reused ticker's retry on
+    /// its own coordinate across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_key: Option<String>,
 }
 
 /// Bounded status summary; the immutable archive retains the previous summary
@@ -5237,12 +5337,16 @@ fn upsert_daily_retry(
             symbol: sym.symbol.clone(),
             exchcd: sym.exchcd.clone(),
             exchange: sym.exchange.clone(),
+            security_key: sym.security_key.clone(),
             trading_date: trading_date.to_string(),
             first_seen_at: retry_rfc3339(now),
             ..Default::default()
         });
         st.daily_retries.last_mut().expect("just pushed")
     };
+    if entry.security_key.is_none() {
+        entry.security_key = sym.security_key.clone();
+    }
     apply_daily_retry_outcome(entry, trading_date, row_seen, error, now);
 }
 
@@ -6039,6 +6143,7 @@ impl DailyRetryLedger {
                     symbol: sym.symbol.clone(),
                     exchcd: sym.exchcd.clone(),
                     exchange: sym.exchange.clone(),
+                    security_key: sym.security_key.clone(),
                     trading_date: trading_date.to_string(),
                     first_seen_at: retry_rfc3339(now),
                     ..Default::default()
@@ -6048,6 +6153,9 @@ impl DailyRetryLedger {
                 position
             }
         };
+        if st.daily_retries[position].security_key.is_none() {
+            st.daily_retries[position].security_key = sym.security_key.clone();
+        }
         apply_daily_retry_outcome(&mut st.daily_retries[position], trading_date, row_seen, error, now);
     }
     /// Drops tombstones, preserving order, and rebuilds the index.
@@ -6207,13 +6315,29 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             workers.push(async move {
                 // Same coordinate lock as the sibling collectors: two trading dates of
                 // one symbol may both be due, and must not run `D` concurrently.
+                let retry_date = parse_target_date(&retry.trading_date)
+                    .unwrap_or_else(|| Utc::now().with_timezone(&chrono_tz::America::New_York).date_naive());
+                // Pre-key disk entries: adopt the life only when it is unambiguous.
+                let security_key = retry.security_key.clone().or_else(|| {
+                    match crate::us_ticker_identity::coords::detect_layout(&state.data_root) {
+                        Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }) => {
+                            crate::us_ticker_identity::coords::resolve_us_coordinate(
+                                &state.data_root, &retry.symbol, None, retry_date, retry_date,
+                            )
+                            .ok()
+                            .map(|resolved| resolved.security_key().as_str().to_owned())
+                        }
+                        _ => None,
+                    }
+                });
                 let _coordinate = crate::backfill_util::file_lock(
-                    &csv_path(&state.data_root, "D", &retry.symbol).with_extension("collection-lock"),
+                    &collection_lock_path(&state.data_root, "D", &retry.symbol, security_key.as_deref(), retry_date, retry_date)
+                        .with_extension("collection-lock"),
                 )
                 .lock_owned()
                 .await;
                 let sym = UsSymbol {
-                    security_key: None,
+                    security_key,
                     symbol: retry.symbol.clone(),
                     exchcd: retry.exchcd.clone(),
                     exchange: retry.exchange.clone(),

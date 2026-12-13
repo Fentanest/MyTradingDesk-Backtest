@@ -398,7 +398,7 @@ async fn cal0i_real_wal_rebase_preserves_history_and_rejects_partial_basis() {
         vec![50.; 5]
     );
     assert!(
-        !complete(&f.root, "S00000", "W", leg.completion.as_ref().unwrap())
+        !complete(&f.root, "S00000", None, "W", leg.completion.as_ref().unwrap())
             .unwrap()
             .is_empty()
     );
@@ -589,8 +589,8 @@ fn degate_period_completion_uses_stored_values_without_proof_or_wal() {
         calendar_start: None, start: "2026-09-28".into(), end: "2026-10-04".into(),
         allowed: BTreeSet::new(), missing: BTreeSet::from(["2026-W40".into()]),
     };
-    assert!(complete(&f.root, "S00000", "W", &plan).unwrap().is_empty());
+    assert!(complete(&f.root, "S00000", None, "W", &plan).unwrap().is_empty());
     assert_eq!(crate::candle_csv::read(&path).unwrap()[0].candle, candle);
     std::fs::write(&path, "invalid,candle\n").unwrap();
-    assert!(complete(&f.root, "S00000", "W", &plan).is_err());
+    assert!(complete(&f.root, "S00000", None, "W", &plan).is_err());
 }

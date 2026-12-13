@@ -200,6 +200,15 @@ impl<'a> ExpressionContext<'a> {
         extreme.map(Value::from).unwrap_or(Value::Null)
     }
 
+    /// ISO weekday (1 = Monday .. 7 = Sunday) of the current bar's trading date.
+    fn weekday_value(&self) -> Value {
+        use chrono::Datelike;
+        self.current_index()
+            .and_then(|index| session_trading_date(self.candles[index].ts, self.state))
+            .map(|date| Value::from(date.weekday().number_from_monday() as f64))
+            .unwrap_or(Value::Null)
+    }
+
     fn resolve_session(&self, field: &str) -> Value {
         let Some(current) = self.current_index() else {
             return Value::Null;
@@ -210,8 +219,11 @@ impl<'a> ExpressionContext<'a> {
     }
 }
 
-fn session_day_key(ts: i64, state: &BTreeMap<String, Value>) -> String {
-    use chrono::{Datelike, TimeZone, Timelike};
+/// Single source of truth for the trading date of a bar: selected-zone local
+/// date, US `daytime` rolling to the next date from 20:00 local, daily bars on
+/// their UTC date. Shared by `session_day_key` and `weekday()`.
+fn session_trading_date(ts: i64, state: &BTreeMap<String, Value>) -> Option<chrono::NaiveDate> {
+    use chrono::{TimeZone, Timelike};
     let zone = state
         .get("__n2_session_timezone")
         .and_then(Value::as_str)
@@ -221,11 +233,9 @@ fn session_day_key(ts: i64, state: &BTreeMap<String, Value>) -> String {
         .get("__n2_market_session")
         .and_then(Value::as_str)
         .unwrap_or("J");
-    let Some(utc) = chrono::Utc.timestamp_opt(ts, 0).single() else {
-        return String::new();
-    };
+    let utc = chrono::Utc.timestamp_opt(ts, 0).single()?;
     if state.get("__historical_date_bars").and_then(Value::as_bool) == Some(true) {
-        return utc.date_naive().to_string();
+        return Some(utc.date_naive());
     }
     let local = utc.with_timezone(&zone);
     let mut date = local.date_naive();
@@ -234,7 +244,14 @@ fn session_day_key(ts: i64, state: &BTreeMap<String, Value>) -> String {
             date = next;
         }
     }
-    format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
+    Some(date)
+}
+
+fn session_day_key(ts: i64, state: &BTreeMap<String, Value>) -> String {
+    use chrono::Datelike;
+    session_trading_date(ts, state)
+        .map(|date| format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day()))
+        .unwrap_or_default()
 }
 
 /// US intraday bars arrive as one chronological pre/regular/after line. `session.*`
@@ -501,7 +518,8 @@ fn is_static_value_expression(expr: &Expr) -> bool {
             is_static_value_expression(left) && is_static_value_expression(right)
         }
         Expr::Call { name, args } => {
-            matches!(name.as_str(), "max" | "min") && args.iter().all(is_static_value_expression)
+            matches!(name.as_str(), "max" | "min" | "abs" | "round" | "floor" | "ceil" | "sqrt")
+                && args.iter().all(is_static_value_expression)
         }
         Expr::Indexed { .. } => false,
     }
@@ -624,6 +642,27 @@ fn collect_observed_dependencies(
         }
         Expr::Call { name, args } => match (name.as_str(), args.as_slice()) {
             ("highest" | "lowest" | "slope" | "rising" | "falling", [value, window]) => {
+                collect_observed_dependencies(
+                    window,
+                    cursor_offset,
+                    params,
+                    indicator_aliases,
+                    max_history,
+                    out,
+                );
+                let count = static_window_size(window, params).unwrap_or(max_history);
+                for shift in 0..count.min(max_history) {
+                    collect_observed_dependencies(
+                        value,
+                        cursor_offset.saturating_add(shift),
+                        params,
+                        indicator_aliases,
+                        max_history,
+                        out,
+                    );
+                }
+            }
+            ("all_true" | "any_true", [value, window]) => {
                 collect_observed_dependencies(
                     window,
                     cursor_offset,
@@ -1027,6 +1066,51 @@ fn window_extreme(
     Ok(Value::from(extreme))
 }
 
+/// Upper bound of the `all_true`/`any_true` window.
+pub(crate) const QUANTIFIER_MAX_WINDOW: f64 = 2000.0;
+
+/// Validated bar count of `all_true(expr, n)` / `any_true(expr, n)`.
+pub(crate) fn quantifier_window(value: &Value, name: &str) -> Result<usize, String> {
+    match number(value) {
+        Some(n) if n.is_finite() && n >= 1.0 && n.fract() == 0.0 && n <= QUANTIFIER_MAX_WINDOW => {
+            Ok(n as usize)
+        }
+        _ => Err(format!(
+            "수식 오류: {name}의 봉 수는 1 이상 {}이하의 정수여야 함",
+            QUANTIFIER_MAX_WINDOW as u32
+        )),
+    }
+}
+
+/// Evaluates `expr` on each of the last `n` bars (current bar first). Every bar
+/// is evaluated (no short-circuit) so an error in any bar is propagated, never
+/// swallowed. When fewer than `n` bars exist the window cannot be satisfied and
+/// the result is false for both quantifiers (matches `c1_checked`, which treats
+/// that case as insufficient history).
+fn quantify_window(
+    ctx: &ExpressionContext<'_>,
+    expr: &Expr,
+    window_expr: &Expr,
+    all: bool,
+) -> Result<Value, String> {
+    let name = if all { "all_true" } else { "any_true" };
+    let n = quantifier_window(&eval_expr(window_expr, ctx)?, name)?;
+    let Some(current) = ctx.current_index() else {
+        return Ok(Value::Bool(false));
+    };
+    if current + 1 < n {
+        return Ok(Value::Bool(false));
+    }
+    let mut all_hit = true;
+    let mut any_hit = false;
+    for k in 0..n {
+        let hit = truthy(&eval_expr(expr, &ctx.with_cursor(current - k))?);
+        all_hit &= hit;
+        any_hit |= hit;
+    }
+    Ok(Value::Bool(if all { all_hit } else { any_hit }))
+}
+
 fn trend_slope(
     ctx: &ExpressionContext<'_>,
     expr: &Expr,
@@ -1229,6 +1313,7 @@ fn resolve_symbol(name: &str, ctx: &ExpressionContext<'_>) -> Value {
         "true" => Value::Bool(true),
         "false" => Value::Bool(false),
         "null" => Value::Null,
+        "weekday" if !ctx.indicator_series.contains_key("weekday") => ctx.weekday_value(),
         _ if is_price_field(name) => ctx
             .price_at(name, 0)
             .map(Value::from)
@@ -1413,6 +1498,41 @@ fn eval_expr(expr: &Expr, ctx: &ExpressionContext<'_>) -> Result<Value, String> 
                             .to_string(),
                     ),
                 },
+                "abs" | "round" | "floor" | "ceil" | "sqrt" => {
+                    let [arg] = args.as_slice() else {
+                        return Err(format!("수식 오류: {name}(값)에는 값 1개가 필요함"));
+                    };
+                    let value = eval_expr(arg, ctx)?;
+                    let Some(x) = number(&value) else {
+                        return Ok(Value::Null);
+                    };
+                    let result = match name.as_str() {
+                        "abs" => x.abs(),
+                        "round" => x.round(),
+                        "floor" => x.floor(),
+                        "ceil" => x.ceil(),
+                        _ => {
+                            if x < 0.0 {
+                                return Err("수식 오류: sqrt는 음수에 쓸 수 없음".to_string());
+                            }
+                            x.sqrt()
+                        }
+                    };
+                    if !result.is_finite() {
+                        return Err(format!("수식 오류: {name} 결과가 유한하지 않음"));
+                    }
+                    Ok(Value::from(result))
+                }
+                "all_true" | "any_true" => match args.as_slice() {
+                    [expr, window] => quantify_window(ctx, expr, window, name == "all_true"),
+                    _ => Err(format!("수식 오류: {name}(식, 봉 수)에는 값 2개가 필요함")),
+                },
+                "weekday" => {
+                    if !args.is_empty() {
+                        return Err("수식 오류: weekday()에는 값이 필요 없음".to_string());
+                    }
+                    Ok(ctx.weekday_value())
+                }
                 "max" => {
                     let evaluated = args
                         .iter()
@@ -1538,6 +1658,146 @@ mod tests {
 
         assert!(eval_to_bool("state.never_set + 1 == 1", &ctx).unwrap());
     }
+
+    fn bars_context(
+        candles: &'static [Candle], state: BTreeMap<String, Value>,
+    ) -> ExpressionContext<'static> {
+        ExpressionContext {
+            candles,
+            state: Box::leak(Box::new(state)),
+            params: Box::leak(Box::new(BTreeMap::new())),
+            indicator_series: Box::leak(Box::new(HashMap::new())),
+            fundamentals: Box::leak(Box::new(BTreeMap::<String, f64>::new())),
+            cursor: candles.len() - 1,
+        }
+    }
+
+    fn four_bars() -> &'static [Candle] {
+        // open/close: (10,12) (12,11) (11,13) (13,16)
+        Box::leak(Box::new(vec![
+            Candle::new(1, 10.0, 12.0, 9.0, 12.0, 1.0),
+            Candle::new(2, 12.0, 12.0, 9.0, 11.0, 1.0),
+            Candle::new(3, 11.0, 14.0, 9.0, 13.0, 1.0),
+            Candle::new(4, 13.0, 17.0, 9.0, 16.0, 1.0),
+        ]))
+    }
+
+    #[test]
+    fn math_functions_evaluate_and_reject_bad_input() {
+        let ctx = sample_context(); // close 12 open 10
+        assert!(eval_to_bool("abs(-3) == 3 && abs(close - 20) == 8", &ctx).unwrap());
+        assert!(eval_to_bool("round(2.5) == 3 && round(-2.4) == -2", &ctx).unwrap());
+        assert!(eval_to_bool("floor(2.9) == 2 && floor(-2.1) == -3", &ctx).unwrap());
+        assert!(eval_to_bool("ceil(2.1) == 3 && ceil(-2.9) == -2", &ctx).unwrap());
+        assert!(eval_to_bool("sqrt(16) == 4 && sqrt(0) == 0", &ctx).unwrap());
+        assert!(eval_to_value("sqrt(-1)", &ctx).unwrap_err().contains("sqrt"));
+        assert!(eval_to_value("sqrt(close - 20)", &ctx).is_err());
+        for bad in ["abs()", "abs(1, 2)", "sqrt(1, 2)", "round()"] {
+            assert!(eval_to_value(bad, &ctx).unwrap_err().contains("값 1개"), "{bad}");
+        }
+        assert!(eval_to_value("abs(null)", &ctx).unwrap().is_null());
+    }
+
+    #[test]
+    fn all_true_any_true_window_semantics() {
+        let ctx = bars_context(four_bars(), BTreeMap::new());
+        assert!(eval_to_bool("all_true(close > 10, 4)", &ctx).unwrap());
+        assert!(!eval_to_bool("all_true(close > open, 3)", &ctx).unwrap()); // bar 2: 11 < 12
+        assert!(eval_to_bool("all_true(close > open, 1)", &ctx).unwrap());
+        assert!(eval_to_bool("any_true(close < open, 4)", &ctx).unwrap());
+        assert!(!eval_to_bool("any_true(close < open, 1)", &ctx).unwrap());
+        assert!(eval_to_bool("any_true(close > 15, 3)", &ctx).unwrap());
+        assert!(!eval_to_bool("any_true(close > 100, 3)", &ctx).unwrap());
+        // fewer bars than n: window cannot be satisfied for either quantifier
+        assert!(!eval_to_bool("all_true(close > 0, 5)", &ctx).unwrap());
+        assert!(!eval_to_bool("any_true(close > 0, 5)", &ctx).unwrap());
+    }
+
+    #[test]
+    fn quantifier_rejects_bad_window_and_propagates_inner_errors() {
+        let ctx = bars_context(four_bars(), BTreeMap::new());
+        for n in ["0", "-1", "1.5", "\"x\"", "null", "2001", "close / 0"] {
+            for f in ["all_true", "any_true"] {
+                let input = format!("{f}(close > 0, {n})");
+                assert!(eval_to_value(&input, &ctx).is_err(), "{input}");
+            }
+        }
+        assert!(eval_to_value("all_true(close > 0)", &ctx).unwrap_err().contains("값 2개"));
+        // an error in any bar is never read as false, even after a decisive bar
+        assert!(eval_to_value("all_true(no_such_fn(1), 3)", &ctx).is_err());
+        assert!(eval_to_value("any_true(no_such_fn(1), 3)", &ctx).is_err());
+        assert!(eval_to_value("any_true(close > 0 || no_such_fn(1), 3)", &ctx).unwrap().as_bool() == Some(true));
+        assert!(eval_to_value("any_true(close > 0 || no_such_fn(1) , 3) && sqrt(-1) > 0", &ctx).is_err());
+    }
+
+    #[test]
+    fn quantifier_dependencies_cover_window_offsets() {
+        let aliases = HashSet::from(["rsi".to_string()]);
+        let params = BTreeMap::new();
+        for f in ["all_true", "any_true"] {
+            let deps =
+                observed_series_dependencies(&format!("{f}(close > rsi, 5)"), &params, &aliases, 100)
+                    .unwrap();
+            assert_eq!(deps.price_offsets.iter().copied().collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);
+            assert_eq!(
+                deps.indicator_offsets["rsi"].iter().copied().collect::<Vec<_>>(),
+                vec![0, 1, 2, 3, 4]
+            );
+        }
+        let nested = observed_series_dependencies("all_true(close[2] > 0, 3)", &params, &aliases, 100).unwrap();
+        assert_eq!(nested.price_offsets.iter().copied().collect::<Vec<_>>(), vec![2, 3, 4]);
+    }
+
+    fn state_of(zone: &str, session: &str, daily: bool) -> BTreeMap<String, Value> {
+        let mut state = BTreeMap::from([
+            ("__n2_session_timezone".to_string(), Value::from(zone)),
+            ("__n2_market_session".to_string(), Value::from(session)),
+        ]);
+        if daily {
+            state.insert("__historical_date_bars".to_string(), Value::Bool(true));
+        }
+        state
+    }
+
+    fn weekday_at(ts: i64, state: BTreeMap<String, Value>) -> f64 {
+        let candles: &'static [Candle] =
+            Box::leak(Box::new(vec![Candle::new(ts, 1.0, 1.0, 1.0, 1.0, 1.0)]));
+        let ctx = bars_context(candles, state);
+        let call = number(&eval_to_value("weekday()", &ctx).unwrap()).unwrap();
+        let alias = number(&eval_to_value("weekday", &ctx).unwrap()).unwrap();
+        assert_eq!(call, alias);
+        call
+    }
+
+    #[test]
+    fn weekday_uses_trading_date_not_utc_or_host_zone() {
+        use chrono::TimeZone;
+        let utc = |y, m, d, h, mi| chrono::Utc.with_ymd_and_hms(y, m, d, h, mi, 0).unwrap().timestamp();
+        // KST: 2026-12-14 (Mon) 00:30 KST == Sun 15:30 UTC
+        assert_eq!(weekday_at(utc(2026, 12, 13, 15, 30), BTreeMap::new()), 1.0);
+        assert_eq!(weekday_at(utc(2026, 12, 13, 15, 30), state_of("Asia/Seoul", "J", false)), 1.0);
+        // ET regular: Fri 2026-12-11 16:00 ET (21:00 UTC) stays Friday
+        assert_eq!(weekday_at(utc(2026, 12, 11, 21, 0), state_of("America/New_York", "regular", false)), 5.0);
+        // ET regular: Mon 2026-12-14 20:30 ET is already Tue UTC but stays Monday
+        assert_eq!(weekday_at(utc(2026, 12, 15, 1, 30), state_of("America/New_York", "regular", false)), 1.0);
+        // ET daytime: Sun 2026-12-13 20:30 ET -> trading date Monday
+        assert_eq!(weekday_at(utc(2026, 12, 14, 1, 30), state_of("America/New_York", "daytime", false)), 1.0);
+        // ET daytime: Sun 19:30 ET is still Sunday
+        assert_eq!(weekday_at(utc(2026, 12, 14, 0, 30), state_of("America/New_York", "daytime", false)), 7.0);
+        // ET daytime: Fri 20:30 ET -> Saturday
+        assert_eq!(weekday_at(utc(2026, 12, 12, 1, 30), state_of("America/New_York", "daytime", false)), 6.0);
+        // DST (EDT, UTC-4): Mon 2026-07-06 20:30 ET daytime -> Tue
+        assert_eq!(weekday_at(utc(2026, 7, 7, 0, 30), state_of("America/New_York", "daytime", false)), 2.0);
+        // DST shift day: Sun 2026-03-08 20:30 EDT (00:30 UTC Mar 9) daytime -> Monday
+        assert_eq!(weekday_at(utc(2026, 3, 9, 0, 30), state_of("America/New_York", "daytime", false)), 1.0);
+        // daily bars keep their stored UTC date regardless of zone
+        assert_eq!(weekday_at(utc(2026, 12, 11, 0, 0), state_of("Asia/Seoul", "J", true)), 5.0);
+        // shared source: day key and weekday agree
+        let state = state_of("America/New_York", "daytime", false);
+        assert_eq!(session_day_key(utc(2026, 12, 14, 1, 30), &state), "2026-12-14");
+        assert!(eval_to_value("weekday(1)", &bars_context(four_bars(), BTreeMap::new())).is_err());
+    }
+
 
     #[test]
     fn evaluates_bar_offset_indexing_for_price_and_indicator() {

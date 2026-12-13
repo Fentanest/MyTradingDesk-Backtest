@@ -97,7 +97,7 @@ def test_u3_f08_generated_trace(monkeypatch):
         schemas.append(schema.model_dump(mode='json'))
         codes.append(gen.generate(['005930'], '2024-05-01', '2024-06-30'))
         trace, previous = [], {}
-        stub = SimpleNamespace(prev_values={'s': previous})
+        stub = SimpleNamespace(prev_values={'s': previous}, indicators={'s': {}})
         for bar, close in enumerate(SPEC['trace']['close']):
             average = sum(SPEC['trace']['close'][bar-19:bar+1])/20 if bar >= 19 else math.nan
             values = {'self':stub, 'symbol':'s', 'math':math, 'price':close, 'average':average,

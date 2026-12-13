@@ -149,6 +149,9 @@ def test_strategy_editor_nginx_routes_preserve_method_and_fallback_boundaries():
         ("/api/strategies/saved-strategy/yaml", "GET PUT"),
         ("/api/strategies/saved-strategy", "GET"),
         ("/api/strategies/categories", "GET"),
+        ("/api/strategies/saved-strategy/versions", "GET"),
+        ("/api/strategies/saved-strategy/versions/20260101T000000Z-0123456789ab", "GET"),
+        ("/api/strategies/saved-strategy/versions/20260101T000000Z-0123456789ab/restore", "POST"),
         ("/api/files/templates", "GET"),
         ("/api/files/templates/example", "GET"),
         ("/api/files/templates/example/download", "GET"),
@@ -161,6 +164,15 @@ def test_strategy_editor_nginx_routes_preserve_method_and_fallback_boundaries():
         assert "proxy_pass $up_api$request_uri;" in blocks[0], path
     assert matching_blocks("/backtest/strategies")
     assert matching_blocks("/backtest/strategies/")
+    # BT #83-B2: DELETE/PUT never reach history; the Go routes must match.
+    for path in ("/api/strategies/a/versions", "/api/strategies/a/versions/v",
+                 "/api/strategies/a/versions/v/restore"):
+        assert "DELETE" not in matching_blocks(path)[0].split("limit_except", 1)[1].split("{", 1)[0]
+    history = source("api-gateway-go/handlers/strategy_history.go")
+    assert 'g.Get("/:id/versions"' in history and 'g.Get("/:id/versions/:version_id"' in history
+    assert 'g.Post("/:id/versions/:version_id/restore"' in history and "g.Delete" not in history
+    assert not matching_blocks("/api/strategies/a/versions/v/restore/x")
+    assert not matching_blocks("/api/strategies/a/versions/v/other/x")
     for path in ("/api/x", "/api/files/check", "/api/strategies/a/execute",
                  "/api/files/templates/a/delete", "/backtest/api/strategies",
                  "/backtest/strategies/private"):

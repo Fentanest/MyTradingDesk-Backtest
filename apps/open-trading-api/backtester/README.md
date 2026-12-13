@@ -1,6 +1,6 @@
 # Backtester
 
-캔들 저장소의 백테스트 UI·LEAN backend와 자체 MCP다. 국장 KRX/J 단순 단일 시계열은 공식 LEAN, NXT/NX·통합/UN·미장·다단계/그래프·비교는 Rust 재생 엔진을 사용한다. NXT·통합·미장의 명시 `engine=lean` 또는 LEAN 직접 요청은 `LEAN_MARKET_CONTEXT_UNSUPPORTED`로 거부한다. 과거 KIS upstream MCP는 제거됐지만 여기의 `kis_mcp/`는 백테스트 도구로 유지한다.
+캔들 저장소의 백테스트 UI·LEAN backend와 자체 MCP다. 실행 엔진은 `lean_backend/backtest_engine_capabilities.json`이 정한다. 국장(KRX/J)과 미장(정규 세션, 분봉은 정규·프리·애프터·주간거래 주문창 포함)의 단순 단일 시계열은 공식 LEAN으로 실행할 수 있고, NXT/NX·통합/UN, 다단계/그래프, `equal_rebalance`, 비교는 Rust 재생 엔진을 사용한다. 이 표에 없는 시장·세션·거래소·주기 조합이나 `equal_rebalance`의 명시 `engine=lean` 또는 LEAN 직접 요청은 `LEAN_MARKET_CONTEXT_UNSUPPORTED`로 거부한다. 과거 KIS upstream MCP는 제거됐지만 여기의 `kis_mcp/`는 백테스트 도구로 유지한다.
 
 ## 진입점
 

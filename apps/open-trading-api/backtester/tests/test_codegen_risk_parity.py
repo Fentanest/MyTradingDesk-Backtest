@@ -157,7 +157,7 @@ def test_break_even_close_peak_is_separate_from_trailing_fill_peak() -> None:
 def test_trailing_protection_executes_ondata_with_auto_sell_false():
     """L1: execute the whole generated OnData so moving protection under auto_sell fails."""
     import math
-    from datetime import datetime
+    from datetime import UTC, datetime
     from types import SimpleNamespace
 
     import yaml
@@ -173,7 +173,7 @@ def test_trailing_protection_executes_ondata_with_auto_sell_false():
     algorithm = next(n for n in ast.parse(gen.generate(["S"], "2026-09-04", "2026-09-04")).body
                      if isinstance(n, ast.ClassDef) and n.name == "Algorithm")
     ondata = next(n for n in algorithm.body if isinstance(n, ast.FunctionDef) and n.name == "OnData")
-    scope = {"math": math}
+    scope = {"math": math, "datetime": datetime}
     exec(compile(ast.Module(body=[ondata], type_ignores=[]), "<generated OnData>", "exec"), scope)
 
     class Portfolio(dict):
@@ -189,8 +189,11 @@ def test_trailing_protection_executes_ondata_with_auto_sell_false():
                            Portfolio=Portfolio(S=SimpleNamespace(Quantity=10)),
                            indicators={"S": {}}, prev_values={"S": {}}, _bar_equity=[],
                            signal_start=datetime(2026, 9, 4), IsWarmingUp=False,
+                           UtcTime=datetime(2026, 9, 4, 0, 2),
                            _priority_exit_reason=lambda *_: None,
                            Liquidate=lambda symbol, tag: exits.append((symbol, tag)))
     bar = SimpleNamespace(Time=datetime(2026, 9, 4, 9, 2), Open=104, High=104, Low=104, Close=104, Volume=1000)
     scope["OnData"](stub, Slice(S=bar))
     assert exits == [("S", "PROTECT_TRAIL")]
+    # 봉 단위 equity 는 모호하지 않은 UTC epoch 로 기록된다(11월 US 폴백 01:xx 두 번 구분용).
+    assert stub._bar_equity == [(int(datetime(2026, 9, 4, 0, 2, tzinfo=UTC).timestamp()), 1000.0)]

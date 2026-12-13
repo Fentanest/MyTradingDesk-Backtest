@@ -32,10 +32,11 @@ pub struct RiskMetrics {
     pub probabilistic_sharpe: f64,
 }
 
+/// 벤치마크 곡선이 없거나 분봉이면 `None`(JSON `null`) — 0.0 으로 꾸미지 않는다.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct GreeksMetrics {
-    pub alpha: f64,
-    pub beta: f64,
+    pub alpha: Option<f64>,
+    pub beta: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -46,9 +47,9 @@ pub struct VolatilityMetrics {
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct BenchmarkMetrics {
-    pub information_ratio: f64,
-    pub tracking_error: f64,
-    pub treynor_ratio: f64,
+    pub information_ratio: Option<f64>,
+    pub tracking_error: Option<f64>,
+    pub treynor_ratio: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,12 +69,13 @@ pub struct OtherMetrics {
     pub total_fees: f64,
     pub portfolio_turnover: f64,
     pub estimated_capacity: f64,
-    pub drawdown_recovery: f64,
+    /// 무낙폭 `0`, 낙폭 후 미복구 `None`(JSON `null`), 복구까지 걸린 봉 수.
+    pub drawdown_recovery: Option<f64>,
 }
 
 pub(crate) fn build_performance_metrics(
     req: &RunRequest,
-    equity_curve: &BTreeMap<String, f64>,
+    equity_curve: &BTreeMap<i64, f64>,
     benchmark_curve: Option<&BTreeMap<String, f64>>,
     realized_profits: &[f64],
     realized_profit_percents: &[f64],
@@ -84,7 +86,7 @@ pub(crate) fn build_performance_metrics(
     let daily_values: Vec<f64> = equity_curve.values().copied().collect();
     let periods_per_year = req
         .candle_interval()
-        .map(|interval| interval.periods_per_year())
+        .map(|interval| interval.periods_per_year(req.stream_minutes_per_day()))
         .unwrap_or(252.0);
     let final_capital = daily_values.last().copied().unwrap_or(req.initial_capital);
     let net_profit_percent = percent_change(req.initial_capital, final_capital);
@@ -161,6 +163,7 @@ pub(crate) fn build_performance_metrics(
         req.initial_capital,
         periods_per_year,
     );
+    let derived = |pick: fn(&BenchmarkDerived) -> f64, digits: fn(f64) -> f64| benchmark_stats.as_ref().map(|d| digits(pick(d)));
 
     PerformanceMetrics {
         basic: BasicMetrics {
@@ -177,8 +180,8 @@ pub(crate) fn build_performance_metrics(
             probabilistic_sharpe: round2(probabilistic_sharpe),
         },
         greeks: GreeksMetrics {
-            alpha: round4(benchmark_stats.alpha),
-            beta: round4(benchmark_stats.beta),
+            alpha: derived(|d| d.alpha, round4),
+            beta: derived(|d| d.beta, round4),
         },
         volatility: VolatilityMetrics {
             // 비율(0.271 = 27.1%)로 통일한다. 종전에는 여기만 ×100 을 해서
@@ -187,9 +190,9 @@ pub(crate) fn build_performance_metrics(
             annual_variance: round4(variance(&daily_returns) * periods_per_year),
         },
         benchmark: BenchmarkMetrics {
-            information_ratio: round4(benchmark_stats.information_ratio),
-            tracking_error: round4(benchmark_stats.tracking_error),
-            treynor_ratio: round4(benchmark_stats.treynor_ratio),
+            information_ratio: derived(|d| d.information_ratio, round4),
+            tracking_error: derived(|d| d.tracking_error, round4),
+            treynor_ratio: derived(|d| d.treynor_ratio, round4),
         },
         trading: TradingMetrics {
             total_orders: total_orders as i64,
@@ -223,21 +226,54 @@ struct BenchmarkDerived {
     treynor_ratio: f64,
 }
 
+/// 곡선·체결 시각 키. 일/주/월/연봉은 `YYYY-MM-DD`, 장중 분봉은 시장 시간대
+/// (KR `Asia/Seoul`, US `America/New_York`)의 오프셋 포함 ISO-8601
+/// (`2026-11-01T01:30:00-04:00`). 11월 DST 폴백의 같은 벽시계 두 시각이 오프셋으로 구분된다.
 pub(crate) fn candle_time_key_for_market(ts: i64, interval: CandleInterval, is_us: bool) -> String {
-    if interval.is_intraday() && is_us {
-        return crate::us_session::local_naive_from_epoch(ts)
-            .format("%Y-%m-%dT%H:%M:%S")
-            .to_string();
+    let Some(utc) = chrono::DateTime::from_timestamp(ts, 0) else {
+        return "1970-01-01".to_string();
+    };
+    if !interval.is_intraday() {
+        return utc.date_naive().format("%Y-%m-%d").to_string();
     }
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|dt| {
-            if interval.is_intraday() {
-                dt.format("%Y-%m-%dT%H:%M:%S").to_string()
-            } else {
-                dt.date_naive().format("%Y-%m-%d").to_string()
-            }
-        })
-        .unwrap_or_else(|| "1970-01-01".to_string())
+    let zone = if is_us { chrono_tz::America::New_York } else { chrono_tz::Asia::Seoul };
+    utc.with_timezone(&zone).format("%Y-%m-%dT%H:%M:%S%:z").to_string()
+}
+
+/// 오프셋 없는 옛 장중 키(`YYYY-MM-DDTHH:MM:SS`, `YYYY-MM-DD HH:MM`) 후보. 하위 호환 조회 전용이며
+/// 11월 폴백처럼 같은 벽시계가 두 시각을 가리키는 모호 구간은 비워 둔다(오프셋 키만 유효).
+/// 옛 KR 키는 UTC 벽시계, 옛 US 키는 ET 벽시계였다.
+pub(crate) fn legacy_naive_time_keys(ts: i64, interval: CandleInterval, is_us: bool) -> Vec<String> {
+    use chrono::TimeZone;
+    if !interval.is_intraday() {
+        return Vec::new();
+    }
+    let Some(utc) = chrono::DateTime::from_timestamp(ts, 0) else {
+        return Vec::new();
+    };
+    let wall = if is_us {
+        let wall = utc.with_timezone(&chrono_tz::America::New_York).naive_local();
+        if chrono_tz::America::New_York.from_local_datetime(&wall).single().is_none() {
+            return Vec::new();
+        }
+        wall
+    } else {
+        utc.naive_utc()
+    };
+    vec![wall.format("%Y-%m-%dT%H:%M:%S").to_string(), wall.format("%Y-%m-%d %H:%M").to_string()]
+}
+
+/// 곡선 내부 키(epoch 초). 일 이상 봉은 UTC 날짜 자정으로 맞춰 날짜 키와 1:1 이다.
+pub(crate) fn curve_epoch_key(ts: i64, interval: CandleInterval) -> i64 {
+    if interval.is_intraday() { ts } else { ts.div_euclid(86_400) * 86_400 }
+}
+
+/// `YYYY-MM-DD`(UTC 자정) 또는 오프셋 포함 ISO-8601 곡선 키를 epoch 초로 읽는다.
+pub(crate) fn parse_curve_key_epoch(key: &str) -> Option<i64> {
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(key, "%Y-%m-%d") {
+        return Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp());
+    }
+    chrono::DateTime::parse_from_rfc3339(key).ok().map(|at| at.timestamp())
 }
 
 pub(crate) fn trade_time_string_for_market(
@@ -300,9 +336,11 @@ fn max_drawdown(values: &[f64]) -> f64 {
     max_dd.abs()
 }
 
-fn drawdown_recovery_periods(values: &[f64]) -> f64 {
+/// 무낙폭(빈·단일 곡선 포함) `Some(0)`, 최대 낙폭 뒤 고점을 되찾으면 `Some(걸린 봉 수)`,
+/// 끝까지 되찾지 못하면 `None`.
+fn drawdown_recovery_periods(values: &[f64]) -> Option<f64> {
     if values.len() < 2 {
-        return 0.0;
+        return Some(0.0);
     }
 
     let mut peak = values[0];
@@ -325,17 +363,18 @@ fn drawdown_recovery_periods(values: &[f64]) -> f64 {
         }
     }
 
-    let Some(start_index) = trough_index else {
-        return 0.0;
+    let start_index = match trough_index {
+        Some(index) => index,
+        None => return Some(0.0),
     };
 
-    for (offset, value) in values.iter().copied().enumerate().skip(start_index) {
-        if value >= recovery_target {
-            return (offset - start_index) as f64;
-        }
-    }
-
-    0.0
+    values
+        .iter()
+        .copied()
+        .enumerate()
+        .skip(start_index)
+        .find(|(_, value)| *value >= recovery_target)
+        .map(|(offset, _)| (offset - start_index) as f64)
 }
 
 fn sharpe_ratio(returns: &[f64], periods_per_year: f64) -> f64 {
@@ -346,17 +385,24 @@ fn sharpe_ratio(returns: &[f64], periods_per_year: f64) -> f64 {
     average(returns) / std * periods_per_year.max(1.0).sqrt()
 }
 
+/// MAR=0, 전체 표본 하방편차 `sqrt(Σ min(0,r)² / N)` — LEAN `shared_metrics.py` 와 같은 식.
 fn sortino_ratio(returns: &[f64], periods_per_year: f64) -> f64 {
-    let downside: Vec<f64> = returns
-        .iter()
-        .copied()
-        .filter(|value| *value < 0.0)
-        .collect();
-    let downside_std = stddev(&downside);
-    if downside_std <= f64::EPSILON {
+    if returns.is_empty() {
         return 0.0;
     }
-    average(returns) / downside_std * periods_per_year.max(1.0).sqrt()
+    let downside_sq_sum: f64 = returns
+        .iter()
+        .map(|&r| {
+            let d = r.min(0.0);
+            d * d
+        })
+        .sum();
+    let downside_dev = (downside_sq_sum / returns.len() as f64).sqrt();
+    if downside_dev > 1e-12 {
+        average(returns) / downside_dev * periods_per_year.max(1.0).sqrt()
+    } else {
+        0.0
+    }
 }
 
 fn percentage(part: usize, total: usize) -> f64 {
@@ -389,22 +435,18 @@ fn stddev(values: &[f64]) -> f64 {
     variance(values).sqrt()
 }
 
+/// 벤치마크 곡선이 없거나 겹치는 구간이 모자라면 `None` — 0 으로 꾸미지 않는다.
 fn benchmark_statistics(
-    equity_curve: &BTreeMap<String, f64>,
+    equity_curve: &BTreeMap<i64, f64>,
     benchmark_curve: Option<&BTreeMap<String, f64>>,
     initial_capital: f64,
     periods_per_year: f64,
-) -> BenchmarkDerived {
-    let Some(benchmark_curve) = benchmark_curve else {
-        return BenchmarkDerived::default();
-    };
-
-    let aligned = aligned_return_series(equity_curve, benchmark_curve, initial_capital);
-    let Some((strategy_returns, benchmark_returns)) = aligned else {
-        return BenchmarkDerived::default();
-    };
+) -> Option<BenchmarkDerived> {
+    let benchmark_curve = benchmark_curve?;
+    let (strategy_returns, benchmark_returns) =
+        aligned_return_series(equity_curve, benchmark_curve, initial_capital)?;
     if strategy_returns.len() < 2 || strategy_returns.len() != benchmark_returns.len() {
-        return BenchmarkDerived::default();
+        return None;
     }
 
     let benchmark_variance = variance(&benchmark_returns);
@@ -432,37 +474,32 @@ fn benchmark_statistics(
     let alpha =
         (average(&strategy_returns) - beta * average(&benchmark_returns)) * periods_per_year;
 
-    BenchmarkDerived {
+    Some(BenchmarkDerived {
         alpha,
         beta,
         information_ratio,
         tracking_error,
         treynor_ratio,
-    }
+    })
 }
 
 fn aligned_return_series(
-    equity_curve: &BTreeMap<String, f64>,
+    equity_curve: &BTreeMap<i64, f64>,
     benchmark_curve: &BTreeMap<String, f64>,
     initial_capital: f64,
 ) -> Option<(Vec<f64>, Vec<f64>)> {
-    let strategy_values: Vec<f64> = equity_curve
+    let benchmark_by_epoch: BTreeMap<i64, f64> = benchmark_curve
         .iter()
-        .filter_map(|(date, value)| {
-            benchmark_curve
-                .get(date)
-                .map(|benchmark_pct| (*value, initial_capital * (1.0 + (benchmark_pct / 100.0))))
-        })
-        .map(|(value, _)| value)
+        .filter_map(|(key, pct)| parse_curve_key_epoch(key).map(|ts| (ts, *pct)))
         .collect();
-    let benchmark_values: Vec<f64> = equity_curve
+    let (strategy_values, benchmark_values): (Vec<f64>, Vec<f64>) = equity_curve
         .iter()
-        .filter_map(|(date, _)| {
-            benchmark_curve
-                .get(date)
-                .map(|benchmark_pct| initial_capital * (1.0 + (benchmark_pct / 100.0)))
+        .filter_map(|(ts, value)| {
+            benchmark_by_epoch
+                .get(ts)
+                .map(|pct| (*value, initial_capital * (1.0 + (pct / 100.0))))
         })
-        .collect();
+        .unzip();
 
     if strategy_values.len() < 2 || strategy_values.len() != benchmark_values.len() {
         return None;
@@ -509,8 +546,8 @@ fn probabilistic_sharpe_uses_per_period_ratio() {
     // Four returns: mean 1%, std 1%, skew 0, kurtosis 1. z = sqrt(3).
     let req = RunRequest { initial_capital: 100.0, interval: "1d".into(), ..Default::default() };
     let curve = BTreeMap::from([
-        ("1".into(),100.0), ("2".into(),100.0), ("3".into(),102.0),
-        ("4".into(),102.0), ("5".into(),104.04),
+        (1_i64,100.0), (2,100.0), (3,102.0),
+        (4,102.0), (5,104.04),
     ]);
     let metrics = build_performance_metrics(&req, &curve, None, &[], &[], 0.0, 0.0, 0);
     assert!((metrics.risk.probabilistic_sharpe - 95.84).abs() < 0.02);
@@ -624,16 +661,77 @@ mod tests {
     #[test]
     fn drawdown_recovery_counts_periods_until_new_high() {
         let values = vec![100.0, 120.0, 90.0, 95.0, 121.0];
-        assert_eq!(drawdown_recovery_periods(&values), 2.0);
+        assert_eq!(drawdown_recovery_periods(&values), Some(2.0));
+    }
+
+    #[test]
+    fn drawdown_recovery_distinguishes_no_drawdown_from_unrecovered() {
+        assert_eq!(drawdown_recovery_periods(&[]), Some(0.0));
+        assert_eq!(drawdown_recovery_periods(&[100.0]), Some(0.0));
+        assert_eq!(drawdown_recovery_periods(&[100.0, 101.0, 105.0]), Some(0.0));
+        // 낙폭 뒤 고점을 끝까지 되찾지 못하면 0 이 아니라 None(미복구).
+        assert_eq!(drawdown_recovery_periods(&[100.0, 120.0, 90.0, 95.0, 110.0]), None);
+    }
+
+    #[test]
+    fn sortino_uses_mar_zero_downside_deviation_over_the_full_sample() {
+        // returns: +10%, -5%, +5%, -10% → downside_sq = 0.0025 + 0.01 over N=4.
+        let returns = [0.10, -0.05, 0.05, -0.10];
+        let downside_dev = ((0.05_f64.powi(2) + 0.10_f64.powi(2)) / 4.0).sqrt();
+        let expected = 0.0 / downside_dev * 252.0_f64.sqrt();
+        assert!((sortino_ratio(&returns, 252.0) - expected).abs() < 1e-12);
+        let returns = [0.02, -0.01, 0.03, -0.02];
+        let downside_dev = ((0.01_f64.powi(2) + 0.02_f64.powi(2)) / 4.0).sqrt();
+        let expected = 0.005 / downside_dev * 252.0_f64.sqrt();
+        assert!((sortino_ratio(&returns, 252.0) - expected).abs() < 1e-12);
+        assert_eq!(sortino_ratio(&[0.01, 0.02], 252.0), 0.0);
+    }
+
+    #[test]
+    fn minute_periods_per_year_follow_the_real_bar_stream() {
+        let minute = CandleInterval::Minute(5);
+        assert_eq!(minute.periods_per_year(390.0), 252.0 * 78.0);
+        assert_eq!(minute.periods_per_year(720.0), 252.0 * 144.0);
+        assert_eq!(minute.periods_per_year(960.0), 252.0 * 192.0);
+        assert_eq!(minute.periods_per_year(1440.0), 252.0 * 288.0);
+        assert_eq!(CandleInterval::Daily.periods_per_year(1440.0), 252.0);
+        let mut req = RunRequest { interval: "5m".into(), ..Default::default() };
+        assert_eq!(req.stream_minutes_per_day(), 390.0);
+        req.venue = Some("nxt".into());
+        assert_eq!(req.stream_minutes_per_day(), 720.0);
+        req.venue = Some("unified".into());
+        assert_eq!(req.stream_minutes_per_day(), 720.0);
+        req.market = "us".into();
+        assert_eq!(req.stream_minutes_per_day(), 960.0);
+        req.session = Some("regular".into());
+        assert_eq!(req.stream_minutes_per_day(), 960.0);
+        req.session = Some("daytime".into());
+        assert_eq!(req.stream_minutes_per_day(), 1440.0);
+    }
+
+    #[test]
+    fn minute_time_keys_carry_the_market_offset_and_separate_the_dst_fall_back() {
+        let m = CandleInterval::Minute(5);
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        assert_eq!(candle_time_key_for_market(at("2026-03-04T00:05:00Z"), m, false), "2026-03-04T09:05:00+09:00");
+        let keys: Vec<String> = ["2026-11-01T05:05:00Z", "2026-11-01T05:30:00Z", "2026-11-01T06:05:00Z", "2026-11-01T06:30:00Z"]
+            .iter().map(|t| candle_time_key_for_market(at(t), m, true)).collect();
+        assert_eq!(keys, ["2026-11-01T01:05:00-04:00", "2026-11-01T01:30:00-04:00", "2026-11-01T01:05:00-05:00", "2026-11-01T01:30:00-05:00"]);
+        assert_eq!(candle_time_key_for_market(at("2026-03-04T15:00:00Z"), CandleInterval::Daily, true), "2026-03-04");
+        for key in &keys {
+            assert!(parse_curve_key_epoch(key).is_some());
+        }
+        assert_eq!(parse_curve_key_epoch("2026-03-04"), Some(at("2026-03-04T00:00:00Z")));
     }
 
     #[test]
     fn benchmark_statistics_match_identical_curves() {
+        let day = |d: &str| parse_curve_key_epoch(d).unwrap();
         let equity_curve = BTreeMap::from([
-            ("2024-01-02".to_string(), 100.0),
-            ("2024-01-03".to_string(), 110.0),
-            ("2024-01-04".to_string(), 121.0),
-            ("2024-01-05".to_string(), 108.9),
+            (day("2024-01-02"), 100.0),
+            (day("2024-01-03"), 110.0),
+            (day("2024-01-04"), 121.0),
+            (day("2024-01-05"), 108.9),
         ]);
         let benchmark_curve = BTreeMap::from([
             ("2024-01-02".to_string(), 0.0),
@@ -642,7 +740,8 @@ mod tests {
             ("2024-01-05".to_string(), 8.9),
         ]);
 
-        let stats = benchmark_statistics(&equity_curve, Some(&benchmark_curve), 100.0, 252.0);
+        assert!(benchmark_statistics(&equity_curve, None, 100.0, 252.0).is_none());
+        let stats = benchmark_statistics(&equity_curve, Some(&benchmark_curve), 100.0, 252.0).unwrap();
         assert!((stats.beta - 1.0).abs() < 1e-9);
         assert!(stats.alpha.abs() < 1e-9);
         assert!(stats.information_ratio.abs() < 1e-9);
@@ -666,13 +765,18 @@ mod tests {
     fn build_metrics_uses_percentage_trade_statistics() {
         let req = sample_request();
         let equity_curve = BTreeMap::from([
-            ("2024-01-02".to_string(), 100.0),
-            ("2024-01-03".to_string(), 110.0),
+            (parse_curve_key_epoch("2024-01-02").unwrap(), 100.0),
+            (parse_curve_key_epoch("2024-01-03").unwrap(), 110.0),
         ]);
 
         let metrics =
             build_performance_metrics(&req, &equity_curve, None, &[10.0], &[10.0], 0.0, 100.0, 2);
 
+        // 벤치마크 곡선이 없으면 알파·베타 등은 0.0 이 아니라 null 이다.
+        assert_eq!(metrics.greeks.alpha, None);
+        assert_eq!(metrics.greeks.beta, None);
+        assert_eq!(metrics.benchmark.tracking_error, None);
+        assert_eq!(metrics.other.drawdown_recovery, Some(0.0));
         assert_eq!(metrics.trading.win_rate, 100.0);
         assert_eq!(metrics.trading.avg_win, 10.0);
         assert_eq!(metrics.trading.avg_loss, 0.0);

@@ -396,9 +396,9 @@ WTS 작업 설정 `max_daily_entry_orders`(W:R/watch_bot/portfolio_risk.rs:360~4
 
 ### 같은 봉 우선순위·강세장 비율 매도
 
-① 기존 우선 청산(WTS 실시간 보호 손절가·보호 익절가, 강제 청산 시각 = `risk.time_stop.force_exit_at_hhmm`(기존 작업 정책 투영) — 사유 `FORCE_SELL`) ② 보호 청산 래치 ③ 전량 위험 청산: `stop_loss`(사유 `STOP_LOSS`)·`break_even`(사유 `BREAK_EVEN`)·`time_stop` = 그래프 risk 규칙 `rule: time_stop` 의 보유 봉 수 `max_bars`(사유 `TIME_STOP`)(전량, 기존 auto_sell 의미) ④ 일반 매도(take_profit·exit 조건·그래프 SELL·trading scale_out). 한 봉에서 앞 순위가 주문을 내면 뒤 순위는 그 봉에서 주문하지 않는다(신호 기록은 남김). 그래프 risk 노드는 SELL 의 **직접 입력 간선**(`branch: true`)이고 그 술어가 참일 때만 ③이며, risk 노드 → 논리 노드 → SELL 처럼 중간 노드를 거친 배선은 ④ 일반 매도다(SPL-S7b 총괄 판정, 동작 변경 없음 — C:R/graph_runtime/interpreter.rs `risk_reasons` 분류). `risk.time_stop` 의 HH:MM 강제 청산은 ①이지 ③이 아니다 — 같은 봉에서 래치와 겹치면 사유는 `FORCE_SELL` 이다(수량은 둘 다 전량)(총괄 판정 2026-10-10, S1 검수 N3). WTS 실시간 보호 손절가·보호 익절가는 하네스 A 대상이 아니고, F15~F17 에는 ① 사례가 없다.
+① 기존 우선 청산(WTS 실시간 보호 손절가·보호 익절가, 강제 청산 시각 = `risk.time_stop.force_exit_at_hhmm`(기존 작업 정책 투영) — 사유 `FORCE_SELL`) ② 보호 청산 래치 ③ 전량 위험 청산: `stop_loss`(사유 `STOP_LOSS`)·`break_even`(사유 `BREAK_EVEN`)·`trailing_stop`(사유 `TRAILING_STOP`)·`time_stop` = 그래프 risk 규칙 `rule: time_stop` 의 보유 봉 수 `max_bars`(사유 `TIME_STOP`)·`time_window_guard`(사유 `TIME_WINDOW_GUARD`)(전량, 기존 auto_sell 의미; 총괄 판정 2026-12-13 #129 N1 B2) ④ 일반 매도(`take_profit`·exit 조건·그래프 SELL·trading scale_out — `take_profit` 은 방어·강제 청산이 아닌 전략 익절 신호이므로 ④ 유지). 한 봉에서 앞 순위가 주문을 내면 뒤 순위는 그 봉에서 주문하지 않는다(신호 기록은 남김). 그래프 risk 노드는 SELL 의 **직접 입력 간선**(`branch: true`)이고 그 술어가 참일 때만 ③이며, risk 노드 → 논리 노드 → SELL 처럼 중간 노드를 거친 배선은 ④ 일반 매도다(SPL-S7b 총괄 판정, 동작 변경 없음 — C:R/graph_runtime/interpreter.rs `risk_reasons` 분류). `risk.time_stop` 의 HH:MM 강제 청산은 ①이지 ③이 아니다 — 같은 봉에서 래치와 겹치면 사유는 `FORCE_SELL` 이다(수량은 둘 다 전량)(총괄 판정 2026-10-10, S1 검수 N3). WTS 실시간 보호 손절가·보호 익절가는 하네스 A 대상이 아니고, F15~F17 에는 ① 사례가 없다.
 
-강세장_t 이고 `bull_sell_fraction` = f 이면 ④ 일반 매도 수량 = **min(원래 일반 매도 수량, max(1, floor(f × 남은)))**. 원래 일반 매도 수량은 그 매도가 강세장이 아닐 때 낼 수량(남은 이하)이다: exit 조건·take_profit = 남은 전량, trading scale_out·그래프 SELL = 자기 수량. 따라서 비율은 매도를 줄이기만 하고 늘리지 않는다(총괄 판정 2026-10-10, SPL-S0 Q2). ①~③(`break_even` 포함 — 총괄 판정 2026-10-10, S1 검수 N4)·보호 청산에는 적용하지 않는다(C9). 기존 B2 스톱을 취소한 매도가 종결되면 증권사 체결 내역·작업 소유 원장·계좌 잔고로 잔량을 확인한다. 남은 보유량이 확인되면 원래 조건가·지정가·거래소를 유지해 그 수량으로 재부착한다. 잔량 미확인이나 재부착 실패는 손절 미부착 상태로 표시하고 신규 진입을 막는다.
+강세장_t 이고 `bull_sell_fraction` = f 이면 ④ 일반 매도 수량 = **min(원래 일반 매도 수량, max(1, floor(f × 남은)))**. 원래 일반 매도 수량은 그 매도가 강세장이 아닐 때 낼 수량(남은 이하)이다: exit 조건·take_profit = 남은 전량, trading scale_out·그래프 SELL = 자기 수량. 따라서 비율은 매도를 줄이기만 하고 늘리지 않는다(총괄 판정 2026-10-10, SPL-S0 Q2). ①~③(`break_even`·`trailing_stop`·`time_window_guard` 포함 — 총괄 판정 2026-10-10 S1 검수 N4, 2026-12-13 #129 N1 B2)·보호 청산에는 적용하지 않는다(C9). 기존 B2 스톱을 취소한 매도가 종결되면 증권사 체결 내역·작업 소유 원장·계좌 잔고로 잔량을 확인한다. 남은 보유량이 확인되면 원래 조건가·지정가·거래소를 유지해 그 수량으로 재부착한다. 잔량 미확인이나 재부착 실패는 손절 미부착 상태로 표시하고 신규 진입을 막는다.
 
 ### 종목별 하루 매수 횟수
 
@@ -475,7 +475,7 @@ core 는 정규화된 `GatewayOrderHistoryOrder{order_no, stock_code, order_qty,
 | `bull` | regime 켜짐: true / false / "not_ready"; 꺼짐: null. `regime_inputs{rsi, rsi_min_lookback, ema}`는 손 계산 중간값(미준비는 null) |
 | `protect.{peak, trail_armed, protect_armed, trail_line, protect_line, L, L_source, latched}` | 봉 처리 직후·주문 전 보호 상태(보호 꺼짐이면 null/false) |
 | `signal` | 전략 원신호: ENTRY·SCALE_IN·EXIT·SCALE_OUT·null(우선순위에 밀려도 기록) |
-| `order` | `{side, qty, reason}` 또는 null. reason: FORCE_SELL·PROTECT_TRAIL·PROTECT_PROFIT·STOP_LOSS·BREAK_EVEN·TIME_STOP(보유 봉 수)·GENERAL_SELL(exit 조건·take_profit·그래프 SELL)·SCALE_OUT·ENTRY·SCALE_IN |
+| `order` | `{side, qty, reason}` 또는 null. reason: FORCE_SELL·PROTECT_TRAIL·PROTECT_PROFIT·STOP_LOSS·BREAK_EVEN·TRAILING_STOP·TIME_STOP(보유 봉 수)·TIME_WINDOW_GUARD·GENERAL_SELL(exit 조건·take_profit·그래프 SELL)·SCALE_OUT·ENTRY·SCALE_IN |
 | `blocked` | DAILY_BUY_LIMIT 또는 null(래치 중 매수 미제출은 `order` = null 로만 남김, F15~F17 에 해당 봉 없음) |
 | `after.{qty, cost, avg, protect_peak}` | 체결 반영 뒤 전략 몫 수량·남은 매입원가 C(장부 정수)·평단·보호 고점(표시 통화) |
 | `daily_buys` | 한도가 있으면 그 봉 제출 거래일의 confirmed 수, 없으면 null |

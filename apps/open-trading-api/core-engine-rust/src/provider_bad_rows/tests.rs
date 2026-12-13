@@ -1707,6 +1707,8 @@ fn l9_realistic_scale_us_summary_reuses_read_view_and_receipt_cache() {
     };
 
     // Cold summary: decodes all 183 multi-hundred-KB series/*.json payloads once.
+    crate::series_ledger_store::reader::TEST_READ_VIEW_OPENS.with(|c| c.set(0));
+    crate::series_ledger_store::reader::TEST_COORDINATE_DECODES.with(|c| c.set(0));
     crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| c.set(0));
     crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| c.set(0));
     let cold_start = std::time::Instant::now();
@@ -1716,8 +1718,14 @@ fn l9_realistic_scale_us_summary_reuses_read_view_and_receipt_cache() {
     assert_eq!(cold["unhandled_gap_count"], COORD_COUNT);
     crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| assert_eq!(c.get(), COORD_COUNT));
     crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| assert_eq!(c.get(), 0));
+    let cold_read_view_opens = crate::series_ledger_store::reader::TEST_READ_VIEW_OPENS.with(|c| c.get());
+    let cold_coordinate_decodes = crate::series_ledger_store::reader::TEST_COORDINATE_DECODES.with(|c| c.get());
+    assert_eq!(cold_read_view_opens, 1, "one ReadView must be shared across all coordinates");
+    assert_eq!(cold_coordinate_decodes, COORD_COUNT);
 
     // Warm summary: 0 full coordinate JSON decodes, 183 streaming SHA-256 receipt hits.
+    crate::series_ledger_store::reader::TEST_READ_VIEW_OPENS.with(|c| c.set(0));
+    crate::series_ledger_store::reader::TEST_COORDINATE_DECODES.with(|c| c.set(0));
     crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| c.set(0));
     crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| c.set(0));
     let warm_start = std::time::Instant::now();
@@ -1726,6 +1734,10 @@ fn l9_realistic_scale_us_summary_reuses_read_view_and_receipt_cache() {
     assert_eq!(warm, cold);
     crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| assert_eq!(c.get(), COORD_COUNT));
     crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| assert_eq!(c.get(), 0));
+    let warm_read_view_opens = crate::series_ledger_store::reader::TEST_READ_VIEW_OPENS.with(|c| c.get());
+    let warm_coordinate_decodes = crate::series_ledger_store::reader::TEST_COORDINATE_DECODES.with(|c| c.get());
+    assert_eq!(warm_read_view_opens, 1, "warm summary must reuse a single ReadView");
+    assert_eq!(warm_coordinate_decodes, 0, "warm summary must not decode full coordinate JSON");
     let total_payload_bytes: u64 = wal_targets
         .iter()
         .map(|store_ref| {
@@ -1740,23 +1752,13 @@ fn l9_realistic_scale_us_summary_reuses_read_view_and_receipt_cache() {
         })
         .sum();
     eprintln!(
-        "l9_realistic_scale_us_summary: coords={COORD_COUNT} dates_per_series={DATES_PER_SERIES} payload_total_bytes={total_payload_bytes} cold_ms={} warm_ms={}",
+        "l9_realistic_scale_us_summary: coords={COORD_COUNT} dates_per_series={DATES_PER_SERIES} payload_total_bytes={total_payload_bytes} cold_ms={} warm_ms={} cold_read_view_opens={} warm_read_view_opens={} cold_coordinate_decodes={} warm_coordinate_decodes={}",
         cold_elapsed.as_millis(),
         warm_elapsed.as_millis(),
-    );
-    assert!(
-        warm_elapsed < std::time::Duration::from_secs(3),
-        "warm summary across {COORD_COUNT} coordinates took too long: {warm_elapsed:?}"
-    );
-    // Unoptimised debug SHA-256 under shared-CPU load makes a tight wall-clock
-    // bound flaky; the receipt-cache effect is the relative speedup.
-    assert!(
-        warm_elapsed * 3 <= cold_elapsed,
-        "warm summary must be >=3x faster than cold: warm={warm_elapsed:?} cold={cold_elapsed:?}"
-    );
-    assert!(
-        warm_elapsed * 3 < cold_elapsed,
-        "warm summary ({warm_elapsed:?}) must be substantially faster than cold ({cold_elapsed:?})"
+        cold_read_view_opens,
+        warm_read_view_opens,
+        cold_coordinate_decodes,
+        warm_coordinate_decodes,
     );
 }
 
@@ -1925,10 +1927,12 @@ async fn l9_recheck_tick_absorbs_transient_generation_busy() {
     // Occupy the parser briefly, as a concurrent ingestion commit does.
     let holder = owner.clone();
     let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let thread = std::thread::spawn(move || {
         let _parse = holder.parse.lock().unwrap();
         held_tx.send(()).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        // Hold the parser until the sync admission check has run, however loaded the host is.
+        release_rx.recv().unwrap();
     });
     held_rx.recv().unwrap();
     assert!(
@@ -1936,7 +1940,12 @@ async fn l9_recheck_tick_absorbs_transient_generation_busy() {
         "sync admission must still report GenerationBusy while parser is occupied"
     );
     // Same contention: the production async tick retries instead of failing.
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        release_tx.send(()).unwrap();
+    });
     recheck::tick_once_async(&state, now).await.unwrap();
+    releaser.join().unwrap();
     thread.join().unwrap();
 }
 
@@ -2187,4 +2196,124 @@ fn l9_corrupt_coordinate_fails_closed_for_warmup_and_joined_requests() {
     }
     let us = Filter { market: Some("us".into()), ..Default::default() };
     assert!(!LAST_CONFIRMED_SUMMARY.lock().unwrap().contains_key(&SummaryCacheKey::new(&root, &us)));
+}
+
+fn bt118_kr_day(date: &str, open: &str) -> Value {
+    json!({"stck_bsop_date":date,"stck_oprc":open,"stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"1"})
+}
+fn bt118_proof(rows: Vec<Value>, at: DateTime<Utc>) -> crate::candle_ingestion::ProviderProof {
+    let raw = json!({"rt_cd":"0","output2":rows}).to_string();
+    crate::candle_ingestion::ProviderProof {
+        provider: "kis".into(), endpoint_tr: "FHKST03010100".into(),
+        response_hash: crate::candle_csv::sha(raw.as_bytes()), raw_response: raw,
+        response_at: time(at), http_status: 200, ..Default::default()
+    }
+}
+const BT118_COORDINATE: ingestion::Coordinate<'static> =
+    ingestion::Coordinate { market: "kr", venue: "krx", session: "J", symbol: "005930", period: "D" };
+
+/// Pads event history (still schema-valid) until state.json is production sized.
+fn bt118_pad_state(root: &str, min_bytes: usize) -> usize {
+    let mut doc = load(root).unwrap();
+    let template = doc.events.last().unwrap().clone();
+    let base = serde_json::to_vec(&doc).unwrap().len();
+    let each = serde_json::to_vec(&template).unwrap().len() + 1;
+    for _ in 0..min_bytes.saturating_sub(base) / each + 1 {
+        let mut e = template.clone();
+        e.sequence = doc.events.len() as u64 + 1;
+        doc.events.push(e);
+    }
+    save(root, &doc).unwrap();
+    std::fs::metadata(path(root)).unwrap().len() as usize
+}
+
+#[test]
+fn bt118_production_scale_500_row_page_against_3_2mb_state_avoids_per_row_reparse() {
+    let f = Fixture::new();
+    let size = bt118_pad_state(&f.root, 3_300_000);
+    assert!(size >= 3_200_000, "state.json is {size} bytes");
+    let start = NaiveDate::from_ymd_opt(2003, 1, 1).unwrap();
+    let rows = (0..500).map(|n| bt118_kr_day(&(start + Duration::days(n)).format("%Y%m%d").to_string(), "100")).collect::<Vec<_>>();
+    for (run, validations) in [(0, 1), (1, 0)] {
+        let mut proof = bt118_proof(rows.clone(), f.now);
+        SNAPSHOT_VALIDATIONS.with(|c| c.set(0));
+        SNAPSHOT_LOAD_CACHED_CALLS.with(|c| c.set(0));
+        let began = std::time::Instant::now();
+        let page = ingestion::classify_with_key(&f.root, &format!("bt118-scale-{run}"), &BT118_COORDINATE, None, &mut proof, None, |ts| Ok(Some(ts)), f.now, false).unwrap();
+        let elapsed = began.elapsed();
+        assert_eq!(page.labels.len(), 500);
+        assert_eq!(page.rows.len(), 500);
+        SNAPSHOT_LOAD_CACHED_CALLS.with(|c| assert_eq!(c.get(), 1, "run {run}"));
+        SNAPSHOT_VALIDATIONS.with(|c| assert_eq!(c.get(), validations, "run {run}"));
+        eprintln!("bt118 run {run} ({}): {} bytes, {:?}", if run == 0 { "cold" } else { "warm" }, size, elapsed);
+        if run == 1 {
+            assert!(elapsed < std::time::Duration::from_secs(5), "warm page took {elapsed:?}");
+        }
+    }
+}
+
+#[test]
+fn bt118_same_page_bad_row_and_target_revision_stay_immediately_visible() {
+    let f = Fixture::new();
+    // Existing bad item D2 recorded by an earlier page.
+    let mut earlier = bt118_proof(vec![bt118_kr_day("20030103", "0")], f.now);
+    let first = ingestion::classify(&f.root, "bt118-earlier", &BT118_COORDINATE, &mut earlier, None, |ts| Ok(Some(ts)), f.now, false).unwrap();
+    let d2 = first.labels[0].bad_item_id.clone().unwrap();
+    let before = load(&f.root).unwrap().items[&d2].clone();
+    // One page: D1 bad + conflicting normal D1 row, then a normal D2 row for the existing bad item.
+    let later = f.now + Duration::hours(1);
+    let mut proof = bt118_proof(vec![bt118_kr_day("20030102", "0"), bt118_kr_day("20030102", "100"), bt118_kr_day("20030103", "100")], later);
+    let page = ingestion::classify(&f.root, "bt118-same-page", &BT118_COORDINATE, &mut proof, None, |ts| Ok(Some(ts)), later, false).unwrap();
+    let doc = load(&f.root).unwrap();
+    // (a) each row sees the revision recorded by the row right before it (None if the snapshot were stale).
+    let d1 = page.labels[0].bad_item_id.as_ref().unwrap();
+    assert_eq!(page.labels[0].target_revision, Some(1));
+    assert_eq!(page.labels[1].target_revision, Some(doc.items[d1].observation_revision));
+    assert!(doc.items[d1].observation_revision > 1);
+    // (b) the second conflicting row was recorded on top of the first row's state.
+    assert_eq!(page.labels[1].bad_item_id.as_ref(), Some(d1));
+    assert_eq!(doc.items[d1].conflicting_observations.len(), 1);
+    // (c) normal row for the existing bad item gets target_revision and refreshes last_checked_at/revision.
+    assert!(page.labels[2].bad_item_id.is_none());
+    assert_eq!(page.labels[2].target_revision, Some(before.observation_revision));
+    assert_eq!(doc.items[&d2].last_checked_at, Some(time(later)));
+    assert!(doc.items[&d2].last_checked_at != before.last_checked_at);
+}
+
+#[test]
+fn bt118_corrupt_state_between_pages_still_fails_closed() {
+    let f = Fixture::new();
+    let mut warm = bt118_proof(vec![bt118_kr_day("20030102", "100")], f.now);
+    ingestion::classify(&f.root, "bt118-warm", &BT118_COORDINATE, &mut warm, None, |ts| Ok(Some(ts)), f.now, false).unwrap();
+    let ids = load(&f.root).unwrap().items.keys().take(1).cloned().collect::<Vec<_>>();
+    ingestion::buckets_for_items(&f.root, &ids).unwrap();
+    std::fs::write(path(&f.root), b"{not json").unwrap();
+    let mut bad = bt118_proof(vec![bt118_kr_day("20030103", "0")], f.now);
+    assert!(ingestion::classify(&f.root, "bt118-corrupt", &BT118_COORDINATE, &mut bad, None, |ts| Ok(Some(ts)), f.now, false).is_err());
+    assert!(ingestion::gaps(&f.root, "kr", "krx", "005930", "D", None).is_err());
+    assert!(ingestion::buckets_for_items(&f.root, &ids).is_err());
+}
+
+#[test]
+fn bt118_non_conflicting_single_and_duplicate_bad_rows_see_fresh_record() {
+    let f = Fixture::new();
+    // Single non-conflicting bad row: its own label sees the revision it just recorded.
+    let mut single = bt118_proof(vec![bt118_kr_day("20030102", "0")], f.now);
+    let page = ingestion::classify(&f.root, "bt118-single", &BT118_COORDINATE, &mut single, None, |ts| Ok(Some(ts)), f.now, false).unwrap();
+    let id = page.labels[0].bad_item_id.as_ref().unwrap();
+    let doc = load(&f.root).unwrap();
+    assert!(doc.items[id].conflicting_observations.is_empty());
+    assert_eq!(page.labels[0].target_revision, Some(doc.items[id].observation_revision));
+    // Identical bad row twice in one page (same time, same hash, not a conflict):
+    // the second row must see the first row's record and be treated as a replay.
+    let revision_before = doc.revision;
+    let mut twice = bt118_proof(vec![bt118_kr_day("20030103", "0"), bt118_kr_day("20030103", "0")], f.now);
+    let page = ingestion::classify(&f.root, "bt118-duplicate", &BT118_COORDINATE, &mut twice, None, |ts| Ok(Some(ts)), f.now, false).unwrap();
+    let dup = page.labels[0].bad_item_id.as_ref().unwrap();
+    assert_eq!(page.labels[1].bad_item_id.as_ref(), Some(dup));
+    let doc = load(&f.root).unwrap();
+    assert_eq!(doc.items[dup].seen_count, 1);
+    assert!(doc.items[dup].conflicting_observations.is_empty());
+    assert_eq!(page.labels[0].target_revision, Some(doc.items[dup].observation_revision));
+    assert_eq!(doc.revision, revision_before + 1, "exactly one record for the duplicate pair");
 }

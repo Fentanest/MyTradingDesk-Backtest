@@ -26,4 +26,4 @@ def load_trades_from_order_list(tmp_path: Path):
         },
         "ignored",
     )
-    return load_trades(tmp_path, result)
+    return load_trades(tmp_path, result, "5m", "krx")

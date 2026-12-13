@@ -76,6 +76,16 @@ def test_shared_lean_capabilities_separate_us_minute_order_windows_from_periods(
 PARITY = json.loads((Path(__file__).parents[2] / 'contracts/us-minute-chronological-parity-v1.json').read_text())
 
 
+def weekend_closed(start_et):
+    """D528 sibling contract: a Saturday/Sunday trading date (Fri 20:00 .. Sun 19:59 ET) is closed.
+
+    The v1 fixture predates it and still lists Sunday 04:00/19:55 rows as included; the sibling
+    contract (``us-minute-daytime-inclusion-contract.json``) declares those closed in both modes."""
+    start = datetime.fromisoformat(start_et)
+    rollover = 1 if start.hour * 60 + start.minute >= 1200 else 0
+    return (start.date() + timedelta(days=rollover)).weekday() >= 5
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', PARITY['equity_cases'], ids=lambda case: case['id'])
 async def test_us_minutes_match_shared_rust_fixture_through_lean_csv(tmp_path, case):
@@ -107,7 +117,9 @@ async def test_us_minutes_match_shared_rust_fixture_through_lean_csv(tmp_path, c
     reader = ns['USEquity']()
     config = type('Config', (), {'Symbol': 'AAPL'})()
     lines = (workspace.data_dir / 'equity/usa/minute/aapl.csv').read_text().splitlines()
-    expected = [row for row in case['rows'] if row['include']]
+    # v1 rows on a weekend trading date are superseded by the D528 sibling contract.
+    superseded = [row for row in case['rows'] if row['include'] and weekend_closed(row['start_et'])]
+    expected = [row for row in case['rows'] if row['include'] and not weekend_closed(row['start_et'])]
     assert len(lines) == len(expected)
     output = bytearray()
     zone = ZoneInfo('America/New_York')
@@ -121,7 +133,12 @@ async def test_us_minutes_match_shared_rust_fixture_through_lean_csv(tmp_path, c
         output.extend(struct.pack('<qq5d', start, visible,
                                   *(row[field] for field in ('Open', 'High', 'Low', 'Close', 'Volume'))))
     digest = hashlib.sha256(output).hexdigest()
-    assert digest == case['expected_sha256']
+    if superseded:  # only the v1 Sunday rows; the digest anchor of those rows moved to the sibling contract
+        assert case['id'] == 'daytime_dst_and_visibility'
+        assert {datetime.fromisoformat(row['start_et']).strftime('%Y-%m-%d %H:%M') for row in superseded} == {
+            '2024-03-10 04:00', '2024-11-03 04:00', '2024-11-03 19:55'}
+    else:
+        assert digest == case['expected_sha256']
     print(f"LEAN {case['id']} {digest}")
 
 
@@ -253,7 +270,7 @@ async def test_primary_period_clock_matches_auxiliary_and_emitted_reader(tmp_pat
         assert cached[0].time == expected and cached[0].close == row.close
         curves = service._load_symbol_curves(workspace=workspace, market=market, symbols=[symbol],
             interval=interval, start_date='2024-01-01', end_date='2025-12-31',
-            initial_capital=100, reference_labels=[])
+            initial_capital=100)
         assert curves == {symbol: {expected.strftime('%Y-%m-%d'): 100}}
         assert emitted['Volume'] == row.volume and emitted['Close'] == row.close
 
@@ -272,7 +289,7 @@ async def test_us_native_interior_bars_and_full_service_consumer(tmp_path,monkey
     assumptions = result['assumptions']
     assert assumptions['interval'] == '5m'
     assert assumptions['session'] == assumptions['order_window'] == 'daytime'
-    assert assumptions['input_minute_mode'] == 'chronological_pre_reg_after'
+    assert assumptions['input_minute_mode'] == 'chronological_with_daytime'
     assert assumptions['input_contract_version'] == 2
     assert result['assumptions']['commission_rates']['AAPL']>0
     code=next(service._job_workspace_root('us-minute-consumer').rglob('main.py')).read_text()

@@ -13,6 +13,7 @@ import {
   ReferenceLine,
   ReferenceDot,
 } from "recharts";
+import { formatTooltipLabel, formatXAxisLabel } from "@/lib/backtest-time";
 import { cn, formatCurrency as compactCurrency, formatPercent } from "@/lib/utils";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -76,6 +77,7 @@ interface EquityChartProps {
   symbolSeries?: SymbolCurveSeries[];
   currency?: "KRW" | "USD";
   benchmarkLabel?: string;
+  market?: string;
 }
 
 /** Format axis values in Korean units (억/만) */
@@ -90,17 +92,6 @@ function formatDrawdownAxis(v: number): string {
   return `${v.toFixed(0)}%`;
 }
 
-function formatXAxisLabel(value: string): string {
-  if (value.includes("T")) {
-    return value.slice(11, 16);
-  }
-  return value.slice(5);
-}
-
-function formatTooltipLabel(value: string): string {
-  return value.includes("T") ? value.replace("T", " ") : value;
-}
-
 /** Custom tooltip for the equity chart */
 function EquityTooltipInner({
   active,
@@ -109,9 +100,11 @@ function EquityTooltipInner({
   symbolSeries,
   currency,
   benchmarkLabel,
+  market,
 }: {
   currency: "KRW" | "USD";
   benchmarkLabel: string;
+  market?: string;
   active?: boolean;
   payload?: readonly any[];
   tradeMarkers: TradeMarker[];
@@ -128,7 +121,7 @@ function EquityTooltipInner({
   return (
     <div className="ds-backtest-chart-tooltip">
       <p className="ds-data-md ds-backtest-tooltip-head">
-        {formatTooltipLabel(data.date)}
+        {formatTooltipLabel(data.date, market)}
       </p>
 
       {/* Strategy */}
@@ -250,7 +243,9 @@ function EquityTooltipInner({
 function DrawdownTooltip({
   active,
   payload,
+  market,
 }: {
+  market?: string;
   active?: boolean;
   payload?: readonly any[];
 }) {
@@ -259,7 +254,7 @@ function DrawdownTooltip({
 
   return (
     <div className="ds-backtest-chart-tooltip">
-      <p className="ds-data-md">{formatTooltipLabel(data.date)}</p>
+      <p className="ds-data-md">{formatTooltipLabel(data.date, market)}</p>
       <p className="ds-data-lg ds-down ds-num">{data.drawdown.toFixed(2)}%</p>
     </div>
   );
@@ -334,6 +329,7 @@ export function EquityChart({
   symbolSeries = [],
   currency = "KRW",
   benchmarkLabel = "비교 지수",
+  market,
 }: EquityChartProps) {
   const [windowRange, setWindowRange] = useState<[number, number] | null>(null);
   const drag = useRef<{ pointerId: number; x: number; start: number; size: number } | null>(null);
@@ -388,11 +384,12 @@ export function EquityChart({
         {...props}
         currency={currency}
         benchmarkLabel={benchmarkLabel}
+        market={market}
         tradeMarkers={tradeMarkers}
         symbolSeries={symbolSeries}
       />
     ),
-    [symbolSeries, tradeMarkers, currency, benchmarkLabel],
+    [symbolSeries, tradeMarkers, currency, benchmarkLabel, market],
   );
 
   return (
@@ -475,7 +472,7 @@ export function EquityChart({
             <XAxis
               dataKey="date"
               tick={{ fontSize: 10 }}
-              tickFormatter={formatXAxisLabel}
+              tickFormatter={(value: string) => formatXAxisLabel(value, market)}
               interval="preserveStartEnd"
               minTickGap={12}
               padding={{ left: 18, right: 24 }}
@@ -613,7 +610,7 @@ export function EquityChart({
                 <XAxis
                   dataKey="date"
                   tick={{ fontSize: 9 }}
-                  tickFormatter={formatXAxisLabel}
+                  tickFormatter={(value: string) => formatXAxisLabel(value, market)}
                   interval="preserveStartEnd"
                   minTickGap={12}
                   padding={{ left: 18, right: 24 }}
@@ -624,7 +621,7 @@ export function EquityChart({
                   domain={drawdownDomain}
                   width={50}
                 />
-                <Tooltip content={DrawdownTooltip} />
+                <Tooltip content={(props: any) => <DrawdownTooltip {...props} market={market} />} />
                 <ReferenceLine y={0} stroke={CHART_COLORS.grid} />
                 <Area
                   type="monotone"

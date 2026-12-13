@@ -14,6 +14,6 @@ def test_load_trades_keeps_only_filled_orders_from_list_payload(tmp_path: Path) 
             "direction": "Buy",
             "quantity": 10,
             "price": 100000.0,
-            "time": "2024-05-01T09:00:00",
+            "time": "2024-05-01T18:00:00+09:00",
         }
     ]

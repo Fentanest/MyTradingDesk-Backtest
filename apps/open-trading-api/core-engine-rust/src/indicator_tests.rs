@@ -556,6 +556,42 @@ mod tests {
         assert!(approx(overnight[2], 0.0, 1e-9));
     }
 
+    fn utc_ts(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
+        NaiveDate::from_ymd_opt(y, mo, d)
+            .and_then(|date| date.and_hms_opt(h, mi, 0))
+            .expect("valid UTC wall clock")
+            .and_utc()
+            .timestamp()
+    }
+
+    #[test]
+    fn time_window_guard_in_tz_follows_market_zone_and_dst() {
+        let bar = |t: i64| Candle::new(t, 10.0, 11.0, 9.0, 10.5, 100.0);
+        // (UTC bars: 09:30 ET, 15:50 ET) in EST (winter) and EDT (summer).
+        for (m, d, open_h, close_h) in [(1, 15, 14, 20), (7, 15, 13, 19)] {
+            let candles = vec![bar(utc_ts(2026, m, d, open_h, 30)), bar(utc_ts(2026, m, d, close_h, 50))];
+            let (allow, force, _) = time_window_guard_components_in_tz(
+                &candles, 930, 1530, 1550, false, Some("America/New_York"),
+            );
+            assert_eq!(allow, vec![1.0, 0.0], "allow_entry month {m}");
+            assert_eq!(force, vec![0.0, 1.0], "force_exit month {m}");
+            // KST reading of the same instants is the opposite/unrelated clock.
+            let kst = time_window_guard_allow_entry(&candles, 930, 1530, 1550, false);
+            assert_ne!(kst, allow, "KST default must differ for month {m}");
+        }
+    }
+
+    #[test]
+    fn time_window_guard_in_tz_none_or_unknown_keeps_kst() {
+        let candles = vec![Candle::new(ts(2026, 1, 2, 9, 30), 10.0, 11.0, 9.0, 10.5, 100.0)];
+        let base = time_window_guard_allow_entry(&candles, 930, 1450, 1500, false);
+        for tz in [None, Some("Asia/Seoul"), Some("not/a_zone")] {
+            let (allow, _, _) = time_window_guard_components_in_tz(&candles, 930, 1450, 1500, false, tz);
+            assert_eq!(allow, base);
+        }
+        assert_eq!(base, vec![1.0]);
+    }
+
     #[test]
     fn rsi_regime_detects_bull_and_bear_contexts() {
         let rising: Vec<f64> = (1..=40).map(|value| value as f64).collect();
@@ -777,6 +813,134 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn golden_ohlcv() -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let close: Vec<f64> = (0..40)
+            .map(|i| 100.0 + i as f64 * 0.75 + ((i % 7) as f64 - 3.0) * 1.4)
+            .collect();
+        let high = close.iter().enumerate().map(|(i, c)| c + 1.5 + (i % 5) as f64 * 0.4).collect();
+        let low = close.iter().enumerate().map(|(i, c)| c - 1.2 - (i % 4) as f64 * 0.3).collect();
+        let volume = (0..40).map(|i| 1000.0 + i as f64 * 50.0).collect();
+        (high, low, close, volume)
+    }
+
+    #[test]
+    fn sma_and_vwma_recover_after_nan_exits_window() {
+        let period = 3;
+        let mut values: Vec<f64> = (0..10).map(|i| 10.0 + i as f64).collect();
+        values[4] = f64::NAN;
+        let out = sma(&values, period);
+        for i in 2..10 {
+            if (4..=6).contains(&i) {
+                assert!(out[i].is_nan(), "sma[{i}] must be NaN while NaN is in window");
+            } else {
+                let expect = values[i - 2..=i].iter().sum::<f64>() / 3.0;
+                assert!(approx(out[i], expect, 1e-12), "sma[{i}]={}", out[i]);
+            }
+        }
+        let volume = vec![10.0; 10];
+        let vw = vwma(&values, &volume, period);
+        for i in 2..10 {
+            if (4..=6).contains(&i) {
+                assert!(vw[i].is_nan(), "vwma[{i}]");
+            } else {
+                let expect = values[i - 2..=i].iter().sum::<f64>() / 3.0;
+                assert!(approx(vw[i], expect, 1e-12), "vwma[{i}]={}", vw[i]);
+            }
+        }
+        // eom emits NaN on zero-volume bars; the SMA afterwards must recover.
+        let (high, low, _, mut vol) = golden_ohlcv();
+        vol[10] = 0.0;
+        let e = eom(&high, &low, &vol, 5, 1e6);
+        assert!(e[10..15].iter().all(|v| v.is_nan()));
+        assert!(e[15].is_finite() && e[39].is_finite());
+    }
+
+    #[test]
+    fn golden_vectors_bt_wts_formula_parity() {
+        let (high, low, close, _volume) = golden_ohlcv();
+        let n = 40;
+        let eps = 1e-9;
+        // Independent reference formulas.
+        let ref_ema = |v: &[f64], p: usize| -> Vec<f64> {
+            let k = 2.0 / (p as f64 + 1.0);
+            let mut o = vec![f64::NAN; v.len()];
+            o[p - 1] = v[..p].iter().sum::<f64>() / p as f64;
+            for i in p..v.len() {
+                o[i] = v[i] * k + o[i - 1] * (1.0 - k);
+            }
+            o
+        };
+        let mut tr = vec![0.0; n];
+        tr[0] = high[0] - low[0];
+        for i in 1..n {
+            tr[i] = (high[i] - low[i])
+                .max((high[i] - close[i - 1]).abs())
+                .max((low[i] - close[i - 1]).abs());
+        }
+        let ref_atr = |p: usize| -> Vec<f64> {
+            let mut o = vec![f64::NAN; n];
+            o[p - 1] = tr[..p].iter().sum::<f64>() / p as f64;
+            for i in p..n {
+                o[i] = (o[i - 1] * (p as f64 - 1.0) + tr[i]) / p as f64;
+            }
+            o
+        };
+        let s10 = sma(&close, 10);
+        let e12 = ema(&close, 12);
+        let e26 = ema(&close, 26);
+        let r12 = ref_ema(&close, 12);
+        let r26 = ref_ema(&close, 26);
+        let line: Vec<f64> = (25..n).map(|i| r12[i] - r26[i]).collect();
+        let rsig = ref_ema(&line, 9);
+        let m = macd(&close, 12, 26, 9);
+        let at = atr(&high, &low, &close, 14);
+        let ra = ref_atr(14);
+        let kc = keltner(&high, &low, &close, 20, 2.0);
+        let r20 = ref_ema(&close, 20);
+        let ra20 = ref_atr(20);
+        let vol = volatility_ind(&close, 10);
+        let rets: Vec<f64> = (1..n).map(|i| (close[i] / close[i - 1] - 1.0) * 100.0).collect();
+        let ref_vol = |i: usize| -> f64 {
+            let w = &rets[i - 10..i]; // returns index j corresponds to bar j+1
+            let mean = w.iter().sum::<f64>() / 10.0;
+            (w.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / 10.0).sqrt()
+        };
+        let ref_sma10 = |i: usize| close[i - 9..=i].iter().sum::<f64>() / 10.0;
+        for &i in &[9usize, 39] {
+            assert!(approx(s10[i], ref_sma10(i), eps));
+        }
+        for &i in &[25usize, 39] {
+            assert!(approx(e12[i], r12[i], eps) && approx(e26[i], r26[i], eps));
+        }
+        for &i in &[33usize, 39] {
+            let (l, sg) = (r12[i] - r26[i], rsig[i - 25]);
+            assert!(approx(m.macd[i], l, eps));
+            assert!(approx(m.signal[i], sg, eps));
+            assert!(approx(m.hist[i], l - sg, eps));
+        }
+        for &i in &[13usize, 39] {
+            assert!(approx(at[i], ra[i], eps));
+        }
+        for &i in &[19usize, 39] {
+            assert!(approx(kc.middle[i], r20[i], eps));
+            assert!(approx(kc.upper[i], r20[i] + 2.0 * ra20[i], eps));
+            assert!(approx(kc.lower[i], r20[i] - 2.0 * ra20[i], eps));
+        }
+        for &i in &[10usize, 39] {
+            assert!(approx(vol[i], ref_vol(i), eps), "vol[{i}]={} ref={}", vol[i], ref_vol(i));
+        }
+        println!(
+            "GOLDEN sma10[9]={:.12} sma10[39]={:.12} ema12[39]={:.12} ema26[39]={:.12} \
+macd[33]={:.12}/{:.12}/{:.12} macd[39]={:.12}/{:.12}/{:.12} atr14[13]={:.12} atr14[39]={:.12} \
+kc20[19]={:.12}/{:.12}/{:.12} kc20[39]={:.12}/{:.12}/{:.12} vol10[10]={:.12} vol10[39]={:.12}",
+            s10[9], s10[39], e12[39], e26[39],
+            m.macd[33], m.signal[33], m.hist[33], m.macd[39], m.signal[39], m.hist[39],
+            at[13], at[39],
+            kc.middle[19], kc.upper[19], kc.lower[19], kc.middle[39], kc.upper[39], kc.lower[39],
+            vol[10], vol[39]
+        );
     }
 }
 

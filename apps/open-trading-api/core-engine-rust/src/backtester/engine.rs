@@ -63,9 +63,6 @@ pub fn run_with_series(
     benchmark_curve: Option<&BTreeMap<String, f64>>,
     series_context_by_symbol: &HashMap<String, RuntimeSeriesContext>,
 ) -> Result<BacktestResult> {
-    if req.portfolio_allocation.trim() == "equal_rebalance" {
-        anyhow::bail!(crate::backtest_api::EQUAL_REBALANCE_BLOCKED);
-    }
     if let Some(reason) = graph_plan.and_then(super::historical_unsupported_reason) {
         anyhow::bail!(reason);
     }
@@ -111,63 +108,103 @@ pub fn run_with_series(
     let symbol_count = req.symbols.len().max(1) as f64;
     let allocation = req.initial_capital / symbol_count;
 
-    let mut symbol_curves = Vec::new();
     let mut total_fees = 0.0;
     let mut total_turnover = 0.0;
     let mut realized_profits = Vec::new();
     let mut realized_profit_percents = Vec::new();
     let mut all_trades = Vec::new();
     let mut per_symbol_adv = Vec::new();
-
+    let mut missing_book_signals: BTreeMap<String, usize> = BTreeMap::new();
+    let base_context = RuntimeSeriesContext {
+        base_timeframe: crate::graph_runtime::model::normalize_series_timeframe(&req.interval, "1d"),
+        market: Some(crate::indicator_context::EvalMarket::new(req.is_us())),
+        ..Default::default()
+    };
+    let context_for = |symbol: &String| {
+        series_context_by_symbol.get(symbol).or_else(|| graph_plan.map(|_| &base_context))
+    };
     for symbol in &req.symbols {
-        let curve = match candles_by_symbol.get(symbol) {
-            Some(candles) if !candles.is_empty() => {
-                per_symbol_adv.push(average_daily_traded_value(candles));
-                let base_context = RuntimeSeriesContext {
-                    base_timeframe: crate::graph_runtime::model::normalize_series_timeframe(&req.interval, "1d"),
-                    market: Some(crate::indicator_context::EvalMarket::new(req.is_us())),
-                    ..Default::default()
-                };
-                let series_context = series_context_by_symbol.get(symbol)
-                    .or_else(|| graph_plan.map(|_| &base_context));
-                let (curve, stats) = run_single_symbol(
-                    symbol,
-                    allocation,
-                    candles,
-                    buy,
-                    sell,
-                    graph_plan,
-                    series_context,
-                    session_definition.as_ref(),
-                    req,
-                    candle_interval,
-                ).map_err(anyhow::Error::msg)?;
-                total_fees += stats.fees;
-                total_turnover += stats.turnover;
-                realized_profits.extend(stats.realized_profits);
-                realized_profit_percents.extend(stats.realized_profit_percents);
-                all_trades.extend(stats.trades);
-                curve
-            }
-            _ => BTreeMap::new(),
-        };
-        symbol_curves.push(curve);
+        if let Some(candles) = candles_by_symbol.get(symbol).filter(|c| !c.is_empty()) {
+            per_symbol_adv.push(average_daily_traded_value(candles));
+        }
     }
 
-    let mut aggregate_curve = if req.portfolio_allocation == "equal_rebalance" {
-        aggregate_rebalanced_curves(
-            &symbol_curves,
-            allocation,
-            &req.start_date,
+    let aggregate_curve = if req.portfolio_allocation == "equal_rebalance" {
+        // 단일 공유 현금 풀의 통합 타임스텝 원장. 종목별 곡선을 사후에 스케일하지 않고
+        // 실제 주문·비용·보유 수량으로 총자산을 계산한다.
+        let contexts: Vec<_> = req.symbols.iter().map(&context_for).collect();
+        let outcome = super::portfolio::run_portfolio_ledger(
+            req,
+            candles_by_symbol,
+            buy,
+            sell,
+            graph_plan,
+            &contexts,
+            session_definition.as_ref(),
+            candle_interval,
             req.rebalance_every_bars.unwrap_or(20).max(1),
         )
+        .map_err(anyhow::Error::msg)?;
+        for (symbol, stats) in req.symbols.iter().zip(outcome.stats) {
+            total_fees += stats.fees;
+            total_turnover += stats.turnover;
+            realized_profits.extend(stats.realized_profits);
+            realized_profit_percents.extend(stats.realized_profit_percents);
+            all_trades.extend(stats.trades);
+            if stats.missing_book_snapshot_signals > 0 {
+                missing_book_signals.insert(symbol.clone(), stats.missing_book_snapshot_signals);
+            }
+        }
+        let mut curve = outcome.curve;
+        // 일 이상 봉은 시작일 기준점을 두되, 분봉 곡선에는 합성 날짜 키를 섞지 않는다.
+        if !candle_interval.is_intraday() || curve.is_empty() {
+            if let Some(start) = start_epoch(&req.start_date) {
+                curve.entry(start).or_insert(req.initial_capital);
+            }
+        }
+        curve
     } else {
-        aggregate_curves(&symbol_curves, allocation, &req.start_date)
+        let mut symbol_curves = Vec::new();
+        for symbol in &req.symbols {
+            let curve = match candles_by_symbol.get(symbol) {
+                Some(candles) if !candles.is_empty() => {
+                    let (curve, stats) = run_single_symbol(
+                        symbol,
+                        allocation,
+                        candles,
+                        buy,
+                        sell,
+                        graph_plan,
+                        context_for(symbol),
+                        session_definition.as_ref(),
+                        req,
+                        candle_interval,
+                    ).map_err(anyhow::Error::msg)?;
+                    total_fees += stats.fees;
+                    total_turnover += stats.turnover;
+                    realized_profits.extend(stats.realized_profits);
+                    realized_profit_percents.extend(stats.realized_profit_percents);
+                    all_trades.extend(stats.trades);
+                    if stats.missing_book_snapshot_signals > 0 {
+                        missing_book_signals.insert(symbol.clone(), stats.missing_book_snapshot_signals);
+                    }
+                    curve
+                }
+                _ => BTreeMap::new(),
+            };
+            symbol_curves.push(curve);
+        }
+        aggregate_curves(&symbol_curves, allocation, start_epoch(&req.start_date), candle_interval.is_intraday())
     };
+    let mut aggregate_curve = aggregate_curve;
 
     if aggregate_curve.is_empty() {
-        aggregate_curve.insert(req.start_date.clone(), req.initial_capital);
+        if let Some(start) = start_epoch(&req.start_date) {
+            aggregate_curve.insert(start, req.initial_capital);
+        }
     }
+    // 분봉에는 일봉 지수를 대신 쓰지 않는다(비교 곡선·알파·베타 없음).
+    let benchmark_curve = benchmark_curve.filter(|_| !candle_interval.is_intraday());
 
     let final_capital = aggregate_curve
         .values()
@@ -248,6 +285,11 @@ pub fn run_with_series(
             ));
         }
     }
+    for (symbol, count) in &missing_book_signals {
+        data_warnings.push(format!(
+            "{symbol}: 호가 데이터가 없는 신호 봉 {count}건은 주문을 미체결 처리했습니다. 호가 데이터를 확인해 주세요."
+        ));
+    }
     if req.fill_model == "order_book" {
         for symbol in &req.symbols {
             if req
@@ -282,6 +324,7 @@ pub fn run_with_series(
         req.validation_seed,
         req.ruin_fraction,
         boundary_timezone,
+        |ts| super::metrics::candle_time_key_for_market(ts, candle_interval, req.is_us()),
     );
 
     let commission_rates = req
@@ -308,7 +351,7 @@ pub fn run_with_series(
             market: req.market_label().to_string(),
             session: req.session_label(),
             minute_input: (req.is_us() && req.candle_interval()?.is_intraday()).then(|| super::report::ChronologicalMinuteInput {
-                input_minute_mode: "chronological_pre_reg_after",
+                input_minute_mode: req.us_minute_input_mode(),
                 input_contract_version: 2,
                 order_window: req.order_window(),
             }),
@@ -345,12 +388,13 @@ pub fn run_with_series(
         net_profit: round2(net_profit),
         net_profit_percent: round2(net_profit_percent),
         metrics: performance_metrics,
-        equity_curve: aggregate_curve
-            .into_iter()
-            .map(|(date, value)| (date, round2(value)))
-            .collect(),
+        equity_curve: super::OrderedCurve::from_epoch_curve(
+            aggregate_curve.into_iter().map(|(ts, value)| (ts, round2(value))).collect(),
+            candle_interval,
+            req.is_us(),
+        ),
         benchmark_curve: benchmark_curve.cloned(),
-        benchmark: benchmark_curve.map(|_| ResultBenchmark::for_market(req.market_label())),
+        benchmark: benchmark_curve.map(|_| ResultBenchmark::for_symbols(req.market_label(), &req.symbols, &req.krx_instruments)),
         trades_count: all_trades.len(),
         trades: all_trades,
         validation,
@@ -364,65 +408,44 @@ pub fn run_with_series(
     })
 }
 
+fn start_epoch(start_date: &str) -> Option<i64> {
+    super::metrics::parse_curve_key_epoch(start_date)
+}
+
+/// 종목별 epoch 곡선을 합친다. 일 이상 봉은 시작일 기준점을 타임라인에 넣고,
+/// 분봉은 합성 날짜 키 없이 실제 봉 시각만 쓴다(전체가 비었을 때만 시작일).
 fn aggregate_curves(
-    symbol_curves: &[BTreeMap<String, f64>],
+    symbol_curves: &[BTreeMap<i64, f64>],
     default_value: f64,
-    start_key: &str,
-) -> BTreeMap<String, f64> {
+    start_key: Option<i64>,
+    intraday: bool,
+) -> BTreeMap<i64, f64> {
     let mut timeline = BTreeSet::new();
-    timeline.insert(start_key.to_string());
+    if let Some(start) = start_key.filter(|_| !intraday) {
+        timeline.insert(start);
+    }
     for curve in symbol_curves {
-        timeline.extend(curve.keys().cloned());
+        timeline.extend(curve.keys().copied());
+    }
+    if timeline.is_empty() {
+        timeline.extend(start_key);
     }
 
-    let mut aggregate_curve = BTreeMap::new();
-    for date in timeline {
-        let total = symbol_curves
-            .iter()
-            .map(|curve| carry_forward_value(curve, date.as_str(), default_value))
-            .sum::<f64>();
-        aggregate_curve.insert(date, total);
-    }
-
-    aggregate_curve
+    timeline
+        .into_iter()
+        .map(|ts| {
+            let total = symbol_curves
+                .iter()
+                .map(|curve| carry_forward_value(curve, ts, default_value))
+                .sum::<f64>();
+            (ts, total)
+        })
+        .collect()
 }
 
-fn aggregate_rebalanced_curves(
-    symbol_curves: &[BTreeMap<String, f64>],
-    initial_sleeve: f64,
-    start_key: &str,
-    every: usize,
-) -> BTreeMap<String, f64> {
-    let mut timeline = BTreeSet::new();
-    timeline.insert(start_key.to_string());
-    for curve in symbol_curves {
-        timeline.extend(curve.keys().cloned());
-    }
-    let mut sleeves = vec![initial_sleeve; symbol_curves.len()];
-    let mut previous_marks = vec![initial_sleeve; symbol_curves.len()];
-    let mut aggregate = BTreeMap::new();
-    for (index, date) in timeline.into_iter().enumerate() {
-        for (symbol_index, curve) in symbol_curves.iter().enumerate() {
-            let mark = carry_forward_value(curve, &date, initial_sleeve);
-            let previous = previous_marks[symbol_index];
-            if previous.is_finite() && previous > 0.0 && mark.is_finite() && mark >= 0.0 {
-                sleeves[symbol_index] *= mark / previous;
-            }
-            previous_marks[symbol_index] = mark;
-        }
-        let total = sleeves.iter().sum::<f64>();
-        aggregate.insert(date, total);
-        if index > 0 && index % every == 0 && !sleeves.is_empty() {
-            let equal = total / sleeves.len() as f64;
-            sleeves.fill(equal);
-        }
-    }
-    aggregate
-}
-
-fn carry_forward_value(curve: &BTreeMap<String, f64>, date: &str, default_value: f64) -> f64 {
+fn carry_forward_value(curve: &BTreeMap<i64, f64>, ts: i64, default_value: f64) -> f64 {
     curve
-        .range(..=date.to_string())
+        .range(..=ts)
         .next_back()
         .map(|(_, value)| *value)
         .unwrap_or(default_value)
@@ -462,24 +485,93 @@ mod tests {
     }
 
     #[test]
-    fn equal_rebalance_is_deterministic_and_preserves_total_capital() {
-        let left = BTreeMap::from([
-            ("d0".to_string(), 100.0),
-            ("d1".to_string(), 200.0),
-            ("d2".to_string(), 100.0),
-        ]);
-        let right = BTreeMap::from([
-            ("d0".to_string(), 100.0),
-            ("d1".to_string(), 100.0),
-            ("d2".to_string(), 200.0),
-        ]);
-        let first = aggregate_rebalanced_curves(&[left.clone(), right.clone()], 100.0, "d0", 1);
-        let second = aggregate_rebalanced_curves(&[left, right], 100.0, "d0", 1);
-        assert_eq!(first, second);
-        assert_eq!(first.get("d0"), Some(&200.0));
-        // d1 total 300, then equal rebalance to 150/150; d2 applies 0.5x/2x.
-        assert_eq!(first.get("d2"), Some(&375.0));
+    fn aggregate_curves_carry_forward_by_epoch_and_add_no_synthetic_start_key_for_minutes() {
+        let a = BTreeMap::from([(100_i64, 10.0), (300, 30.0)]);
+        let b = BTreeMap::from([(200_i64, 7.0)]);
+        // 분봉: 합성 시작 키 없음. 늦게 시작한 종목은 배분 기본값(5)으로 이어 붙는다.
+        let minute = aggregate_curves(&[a.clone(), b.clone()], 5.0, Some(0), true);
+        assert_eq!(minute, BTreeMap::from([(100, 10.0 + 5.0), (200, 10.0 + 7.0), (300, 30.0 + 7.0)]));
+        // 일 이상 봉: 시작일 기준점이 타임라인에 들어간다.
+        let daily = aggregate_curves(&[a, b], 5.0, Some(0), false);
+        assert_eq!(daily.keys().copied().collect::<Vec<_>>(), vec![0, 100, 200, 300]);
+        assert_eq!(daily[&0], 10.0);
+        // 전체가 비었을 때만 시작일이 대신 들어간다.
+        assert_eq!(aggregate_curves(&[BTreeMap::new()], 5.0, Some(0), true), BTreeMap::from([(0, 5.0)]));
+        assert_eq!(carry_forward_value(&BTreeMap::from([(10, 1.0)]), 9, 7.0), 7.0);
     }
+
+    #[test]
+    fn minute_runs_ignore_the_daily_benchmark_and_report_null_benchmark_metrics() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        let candles = HashMap::from([("AAPL".to_string(), vec![
+            Candle::new(at("2026-03-04T14:30:00Z"), 10.0, 10.0, 10.0, 10.0, 100.0),
+            Candle::new(at("2026-03-04T14:35:00Z"), 11.0, 11.0, 11.0, 11.0, 100.0),
+            Candle::new(at("2026-03-04T14:40:00Z"), 12.0, 12.0, 12.0, 12.0, 100.0),
+        ])]);
+        let req = RunRequest {
+            symbols: vec!["AAPL".into()], market: "us".into(), interval: "5m".into(),
+            start_date: "2026-03-04".into(), end_date: "2026-03-04".into(), initial_capital: 1000.0, ..Default::default()
+        };
+        let daily_benchmark = BTreeMap::from([("2026-03-04".to_string(), 0.0), ("2026-03-05".to_string(), 1.0)]);
+        let result = run(&req, &candles, None, None, None, Some(&daily_benchmark)).unwrap();
+        assert!(result.benchmark_curve.is_none() && result.benchmark.is_none());
+        assert_eq!(result.metrics.greeks.alpha, None);
+        assert_eq!(result.metrics.greeks.beta, None);
+        assert_eq!(result.metrics.benchmark.tracking_error, None);
+        // 합성 날짜 키가 아니라 실제 봉 시각(시장 오프셋)만 곡선에 있다.
+        let keys: Vec<&str> = result.equity_curve.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["2026-03-04T09:30:00-05:00", "2026-03-04T09:35:00-05:00", "2026-03-04T09:40:00-05:00"]);
+        let json = serde_json::to_value(&result.metrics).unwrap();
+        assert!(json["greeks"]["alpha"].is_null() && json["other"]["drawdown_recovery"] == 0.0, "{json}");
+    }
+
+    #[test]
+    fn split_and_merge_price_jumps_surface_in_result_data_warnings() {
+        let start = chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        let run_closes = |closes: &[f64]| {
+            let candles = HashMap::from([("AAPL".to_string(), closes.iter().enumerate()
+                .map(|(i, c)| Candle::new(start + i as i64 * 86_400, *c, *c, *c, *c, 100.0)).collect::<Vec<_>>())]);
+            let req = RunRequest {
+                symbols: vec!["AAPL".into()], market: "us".into(), interval: "1d".into(),
+                start_date: "2024-01-02".into(), end_date: "2024-01-31".into(), initial_capital: 1000.0, ..Default::default()
+            };
+            run(&req, &candles, None, None, None, None).unwrap().data_warnings
+        };
+        let split = run_closes(&[100.0, 100.0, 20.0, 20.0]); // 1:5 액면분할
+        assert!(split.iter().any(|w| w.contains("2024-01-04") && w.contains("0.20배") && w.contains("신뢰할 수 없습니다")), "{split:?}");
+        let merge = run_closes(&[20.0, 20.0, 100.0, 100.0]); // 5:1 병합
+        assert!(merge.iter().any(|w| w.contains("2024-01-04") && w.contains("5.00배") && w.contains("신뢰할 수 없습니다")), "{merge:?}");
+        assert!(run_closes(&[100.0, 101.0, 102.0]).iter().all(|w| !w.contains("신뢰할 수 없습니다")));
+    }
+
+    #[test]
+    fn equal_rebalance_runs_on_one_shared_cash_ledger_and_equal_static_keeps_its_sleeves() {
+        let start = chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        let series = |prices: &[f64]| -> Vec<Candle> {
+            prices.iter().enumerate().map(|(i, p)| Candle::new(start + i as i64 * 86_400, *p, *p, *p, *p, 1e6)).collect()
+        };
+        let candles = HashMap::from([
+            ("AAA".to_string(), series(&[100.0, 100.0, 150.0, 150.0])),
+            ("BBB".to_string(), series(&[50.0, 50.0, 50.0, 50.0])),
+        ]);
+        let buy = crate::dsl::parse_condition("close > 0", crate::dsl::Logic::And).unwrap();
+        let mut req = RunRequest {
+            symbols: vec!["AAA".into(), "BBB".into()], market: "us".into(), interval: "1d".into(),
+            start_date: "2024-01-02".into(), end_date: "2024-01-31".into(), initial_capital: 10_000.0,
+            portfolio_allocation: "equal_rebalance".into(), rebalance_every_bars: Some(2), ..Default::default()
+        };
+        let rebalanced = run(&req, &candles, Some(&buy), None, None, None).unwrap();
+        assert!(rebalanced.trades.iter().any(|t| t.reason == "REBALANCE_SELL"));
+        assert!(rebalanced.trades.iter().any(|t| t.reason == "REBALANCE_BUY" && t.quantity == 24));
+        // 42 AAA @150 + 124 BBB @50, no cash left.
+        assert_eq!(rebalanced.final_capital, 12_500.0);
+        req.portfolio_allocation = "equal_static".into();
+        let fixed = run(&req, &candles, Some(&buy), None, None, None).unwrap();
+        assert!(fixed.trades.iter().all(|t| !t.reason.starts_with("REBALANCE")));
+        // 50 AAA @150 + 100 BBB @50: the sleeves never trade with each other.
+        assert_eq!(fixed.final_capital, 12_500.0);
+    }
+
     #[test]
     fn uncover_d1_primary_minute_context_is_explicit_and_missing_peer_is_reported() {
         let start=chrono::DateTime::parse_from_rfc3339("2024-01-02T14:30:00Z").unwrap().timestamp();

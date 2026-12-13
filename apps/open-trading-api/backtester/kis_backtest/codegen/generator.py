@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from kis_backtest.benchmark import RESULT_BENCHMARKS
+from kis_backtest.benchmark import result_benchmark_by_id
 from kis_backtest.codegen.session import FIELDS as SESSION_FIELDS
 from kis_backtest.codegen.session import session_helper, us_bar_start_lines
 from kis_backtest.codegen.validator import IndicatorValidator
@@ -414,6 +414,9 @@ class LeanCodeGenerator:
         validate_daily_moving_average_periods(self.schema, self.config.interval)
         self._benchmark_targets: Dict[tuple[str, str], str] = {}
         self._benchmark_defs: set[str] = set()
+        # 다종목 LEAN 은 종목별 가상 현금 슬리브로 Rust `equal_static` 과 맞춘다.
+        self._multi_symbol = False
+        self._offset_history_alias: Dict[str, str] = {}
 
         # 지표 맵 구축 (alias → IndicatorSchema)
         self._indicator_map = self.schema.collect_all_indicators()
@@ -597,11 +600,28 @@ class LeanCodeGenerator:
                     continue
                 code, var = self._get_indicator_code(alias, output, key)
                 bucket[var] = code
+                if key is None and alias not in PRICE_FIELDS and alias != "price" and not alias.startswith("session."):
+                    self._offset_history_alias[var] = alias
 
         for root in (self.schema.entry, self.schema.exit, getattr(self.schema, "trading", None)):
             if root is not None:
                 walk(root)
         return scopes, depth
+
+    def _readiness_exclusions(self) -> list[str]:
+        """전역 준비 확인에서 빼는 지표 — forming 계열과 macd_divergence 의 내부 선."""
+        return sorted(self._forming_aliases() | {
+            (ind.alias or ind.id) + '__macd_indicator' for ind in self._unique_indicators
+            if ind.id == 'macd_divergence'
+        })
+
+    def _alias_ready_expr(self, alias: str) -> str:
+        """한 지표(와 그 하위 지표)가 준비됐는지 — 준비 전 값으로 직전값·이력을 오염시키지 않는다.
+
+        전역 `indicators_ready` 와 같은 제외 규칙을 쓴다(자기 준비 정의를 가진 지표)."""
+        return (f"all(getattr(ind, 'IsReady', True) for key, ind in self.indicators[symbol].items() "
+                f"if (key == {alias!r} or key.startswith({alias + '_'!r})) and not any("
+                f"key == source or key.startswith(source + '_') for source in {self._readiness_exclusions()!r}))")
 
     def _generate_history_appends(self, series_key: Optional[str], indent: str) -> str:
         """해당 블록에서 남길 이력 append 줄."""
@@ -612,6 +632,10 @@ class LeanCodeGenerator:
         for var, code in sorted(bucket.items()):
             if series_key is None and code.startswith("self.candlesticks["):
                 continue  # primary patterns record before the readiness gate below
+            alias = self._offset_history_alias.get(var) if series_key is None else None
+            if alias is not None:
+                # 아직 준비되지 않은 지표의 0.0/부분값을 이력에 쌓지 않는다.
+                code = f"({code} if {self._alias_ready_expr(alias)} else None)"
             lines.append(f"{indent}self._push_history(symbol, '{var}', {code})")
         return "\n".join(lines)
 
@@ -1067,6 +1091,8 @@ class LeanCodeGenerator:
         if slippage_model:
             code_parts.append(slippage_model)
         
+        if self.schema.risk and self.schema.risk.stop_loss_pct is not None:
+            code_parts.append(self._generate_fill_model())
         code_parts.append(self._generate_algorithm(symbols, start_date, end_date, capital))
         
         code = "\n\n".join(code_parts)
@@ -1405,10 +1431,12 @@ class CustomFeeModel(FeeModel):
     PROFILE = {PROFILES[self.config.market]!r}
     US_SELL_FEES = {self.config.us_sell_fees!r}
 
-    def __init__(self, market, product, commission, tax_periods, symbol=""):
+    def __init__(self, market, product, commission, tax_periods, symbol="", pending_gap_fill_prices=None):
         self.market, self.product = market, product
         self.commission, self.tax_periods = commission, tax_periods
         self.symbol = symbol
+        # 손절 시가 갭 청산은 시가로 체결되므로 수수료·세금도 그 체결가 기준이어야 한다.
+        self.pending_gap_fill_prices = pending_gap_fill_prices
 
     def _sell_taxes(self, trading_date):
         for start, end, securities_tax, rural_tax in self.tax_periods:
@@ -1429,6 +1457,8 @@ class CustomFeeModel(FeeModel):
         is_buy = parameters.Order.Direction == OrderDirection.Buy
         quantity = abs(parameters.Order.Quantity)
         price = float(parameters.Security.Price)
+        if self.pending_gap_fill_prices and getattr(parameters.Order, "Tag", "") == "STOP_LOSS_GAP":
+            price = float(self.pending_gap_fill_prices.get(getattr(parameters.Order, "Symbol", None), price))
         trading_date = parameters.Security.GetLastData().Time.strftime("%Y-%m-%d")
         scale = self.PROFILE["scale"]
         gross_units = round(self._fill_price(price, is_buy, trading_date) * scale) * int(quantity)
@@ -1463,6 +1493,32 @@ class CustomFeeModel(FeeModel):
     def _floor_charge(value, rate):
         return math.floor(Decimal(repr(float(value))) * Decimal(repr(float(max(rate, 0.0)))))'''
     
+    def _generate_fill_model(self) -> str:
+        """손절 시가 갭 체결 모델. Rust 는 STOP_LOSS 청산을 시가 기준가로 체결한다."""
+        return f'''
+class CustomFillModel(ImmediateFillModel):
+    """`STOP_LOSS_GAP` 태그 주문만 봉 시가(KRX 호가단위·슬리피지 반영)로 체결한다."""
+
+    SLIP_RATE = {self.config.slippage}
+
+    PROFILE = {PROFILES[self.config.market]!r}
+
+    def __init__(self, algorithm):
+        super().__init__()
+        self.algorithm = algorithm
+
+    def MarketFill(self, asset, order):
+        fill = super().MarketFill(asset, order)
+        gap = self.algorithm._pending_gap_fill_price.get(order.Symbol)
+        if gap is None or getattr(order, "Tag", "") != "STOP_LOSS_GAP":
+            return fill
+        meta = self.algorithm.krx_instruments.get(order.Symbol.Value, {{}})
+        fill.FillPrice = execution_fill_price(gap, self.SLIP_RATE, int(order.Direction) == 0,
+                                              asset.GetLastData().Time.strftime("%Y-%m-%d"),
+                                              meta.get("market", ""), meta.get("product", ""), self.PROFILE)
+        return fill
+'''
+
     def _generate_slippage_model(self) -> str:
         """슬리피지 모델 생성 - KRX 호가 단위 기반 KRXSlippageModel"""
         return f'''class KRXSlippageModel:
@@ -1491,6 +1547,7 @@ class CustomFeeModel(FeeModel):
         capital: float,
     ) -> str:
         """Algorithm 클래스 생성"""
+        self._multi_symbol = len(symbols) > 1
         data_class = EQUITY_DATA_CLASSES["us" if self.config.market == "us" else "krx"][0]
         resolution = self._lean_resolution()
         symbols_literal = repr(symbols)
@@ -1523,6 +1580,14 @@ class CustomFeeModel(FeeModel):
         risk_init, risk_check, risk_update = self._generate_risk_management()
         policy = self.schema.risk.policy if self.schema.risk else {}
         entry_window_check = ""
+        order_window = self.config.session if (
+            self.config.market == "us" and not self._is_daily_interval()
+            and self.config.session in ("premarket", "regular", "after", "daytime")) else None
+        if order_window:
+            # LEAN `bar.Time` 은 봉 **종료** 시각이다. 시작 시각을 복원해(`us_bar_start_lines`)
+            # 선택한 주문창(자정을 넘는 daytime 포함) 안에서만 진입한다.
+            entry_window_check += "\n".join(us_bar_start_lines(order_window, self.config.interval, 12)) + "\n"
+            entry_window_check += "            entry_signal = entry_signal and inside\n"
         for key, op in (("entry_after", ">="), ("entry_before", "<=")):
             if policy.get(key) is not None:
                 entry_window_check += f"            entry_signal = entry_signal and (self._last_bar_time.hour * 60 + self._last_bar_time.minute {op} {policy[key]})\n"
@@ -1539,6 +1604,11 @@ class CustomFeeModel(FeeModel):
         strategy_name = self.schema.name or self.schema.id
         class_doc = f"{self.schema.name}\n\n{self.schema.description}"
         account_currency = self._internal_account_currency()
+        # 소수점 자본(미장 USD)을 절사하지 않는다. 정수면 기존 표기를 유지한다.
+        capital_literal = int(capital) if float(capital).is_integer() else repr(float(capital))
+        symbol_cash_init = ("        self.symbol_cash = {}" if self._multi_symbol else "")
+        symbol_cash_line = (f"\n            self.symbol_cash[symbol] = {float(capital)!r} / {len(symbols)}"
+                            if self._multi_symbol else "")
         
         # 캔들스틱 딕셔너리 초기화 (캔들스틱이 있는 경우만)
         candlestick_dict_init = ""
@@ -1577,8 +1647,8 @@ class CustomFeeModel(FeeModel):
         # RuntimeBenchmarkData로 따로 구독하며 이 심볼을 재사용하지 않는다.
         benchmark_setup = "\n        self.SetBenchmark(lambda _dt: 0)\n"
         if self._is_daily_interval() and self.config.benchmark_symbol:
-            benchmark = RESULT_BENCHMARKS[self.config.market]
-            if self.config.benchmark_symbol != benchmark["id"]:
+            benchmark = result_benchmark_by_id(self.config.benchmark_symbol)
+            if benchmark is None or (benchmark["market"] == "us") != (self.config.market == "us"):
                 raise ValueError("unsupported result benchmark")
             benchmark_setup = f'''
         # Performance reporting only; strategy beta/alpha uses its own inputs.
@@ -1648,7 +1718,25 @@ class CustomFeeModel(FeeModel):
                 )
                 self._forming_benchmarks.setdefault(target, {})[benchmark_bar.Time] = float(benchmark_bar.Close)
 '''
+        if custom_logic:
+            custom_logic = ("\n            if indicators_ready and series_ready:"
+                            + textwrap.indent(custom_logic, "    "))
         order_event_handler = self._generate_order_event_handler()
+        gap_fill = bool(self.schema.risk and self.schema.risk.stop_loss_pct is not None)
+        if gap_fill:
+            # Rust 는 STOP_LOSS 청산만 시가 갭(시가가 손절선 아래)을 시가 기준으로 체결한다.
+            # 손절선은 Rust 와 같은 `체결 실매입단가 × (1 − 손절%)` 이다.
+            stop_pct = self.schema.risk.stop_loss_pct
+            liquidate_block = (
+                f"if stop_loss_hit and symbol in self.entry_prices and 0 < float(bar.Open) < self.entry_prices[symbol] * (1 - {stop_pct} / 100):\n"
+                "    self._pending_gap_fill_price[symbol] = float(bar.Open)\n"
+                '    self.Liquidate(symbol, tag="STOP_LOSS_GAP")\n'
+                "else:\n"
+                '    self.Liquidate(symbol, tag="graph exit matched: Sell")')
+        else:
+            liquidate_block = 'self.Liquidate(symbol, tag="graph exit matched: Sell")'
+        fill_model_setup = ("\n            self.Securities[symbol].SetFillModel(CustomFillModel(self))"
+                            if gap_fill else "")
         sizing_helper = self._generate_sizing_helper()
         primary_history_append = self._generate_history_appends(None, " " * 12)
 
@@ -1668,10 +1756,7 @@ class CustomFeeModel(FeeModel):
         series_blocks = self._generate_series_blocks()
         series_ready_check = self._generate_series_ready_check()
 
-        readiness_exclusions = sorted(self._forming_aliases() | {
-            (ind.alias or ind.id) + '__macd_indicator' for ind in self._unique_indicators
-            if ind.id == 'macd_divergence'
-        })
+        readiness_exclusions = self._readiness_exclusions()
 
         return f'''
 class Algorithm(QCAlgorithm):
@@ -1684,7 +1769,7 @@ class Algorithm(QCAlgorithm):
         self.signal_start = datetime({signal_start_dt.year}, {signal_start_dt.month}, {signal_start_dt.day})
         self.SetEndDate({end_dt.year}, {end_dt.month}, {end_dt.day})
         self.SetAccountCurrency("{account_currency}")
-        self.SetCash("{account_currency}", {int(capital)}, 1.0)
+        self.SetCash("{account_currency}", {capital_literal}, 1.0)
         # LEAN 은 기본 CashBook 에 USD 를 넣어두고, 계좌 통화가 USD 가 아니면
         # USD→계좌통화 환산 경로를 찾는다. 커스텀 데이터만 쓰는 백테스트에는
         # 환율 피드가 없어 분봉 셋업이 "No conversion path found" 로 죽는다.
@@ -1706,6 +1791,8 @@ class Algorithm(QCAlgorithm):
         self.indicators = {{}}
         self.candlesticks = {{}}
         self.prev_values = {{}}
+        self._pending_gap_fill_price = {{}}
+{symbol_cash_init}
 {session_init}
 {series_dict_init}
 {history_init}
@@ -1714,7 +1801,7 @@ class Algorithm(QCAlgorithm):
 
         for symbol_str in {symbols_literal}:
 {subscription_add}{series_subscribe}
-            self.symbols.append(symbol)
+            self.symbols.append(symbol){symbol_cash_line}
             self.indicators[symbol] = {{}}
 {candlestick_dict_init}
             self.prev_values[symbol] = {{}}
@@ -1746,8 +1833,8 @@ class Algorithm(QCAlgorithm):
         self.sell_tax_schedule = {self._fee_tables()[1]!r}
         for symbol in self.symbols:
             meta = self.krx_instruments.get(symbol.Value, {{}})
-            self.Securities[symbol].SetFeeModel(CustomFeeModel(meta.get("market", ""), meta.get("product", ""), self._commission(symbol), self.sell_tax_schedule.get(symbol.Value, [("0000-01-01", "9999-12-31", {self.config.tax_rate}, 0.0)]), symbol.Value))
-            self.Securities[symbol].SetSlippageModel(KRXSlippageModel(meta.get("market", ""), meta.get("product", "")))
+            self.Securities[symbol].SetFeeModel(CustomFeeModel(meta.get("market", ""), meta.get("product", ""), self._commission(symbol), self.sell_tax_schedule.get(symbol.Value, [("0000-01-01", "9999-12-31", {self.config.tax_rate}, 0.0)]), symbol.Value, self._pending_gap_fill_price))
+            self.Securities[symbol].SetSlippageModel(KRXSlippageModel(meta.get("market", ""), meta.get("product", ""))){fill_model_setup}
 
 {sizing_helper}{order_event_handler}{history_helper}{benchmark_helper}{session_methods}{self._generate_priority_exit_helper()}{self._generate_forming_helpers()}
     def _commission(self, symbol):
@@ -1822,9 +1909,9 @@ class Algorithm(QCAlgorithm):
 
             # Manually driven custom helpers must consume this bar before readiness.
 {custom_indicator_updates}
-            # 지표 준비 확인
-            if not all(getattr(ind, 'IsReady', True) for alias, ind in self.indicators[symbol].items() if not any(alias == source or alias.startswith(source + '_') for source in {readiness_exclusions!r})):
-                continue
+            # 지표 준비 확인 — `continue` 가 아니라 **플래그**다. 건너뛰면 아래의
+            # 직전값·이력 갱신이 함께 사라져, 준비된 첫 봉의 교차 판정이 썩는다.
+            indicators_ready = all(getattr(ind, 'IsReady', True) for alias, ind in self.indicators[symbol].items() if not any(alias == source or alias.startswith(source + '_') for source in {readiness_exclusions!r}))
 {series_ready_check}
 
             # 지표값 가져오기
@@ -1833,7 +1920,8 @@ class Algorithm(QCAlgorithm):
 
             holdings = self.Portfolio[symbol].Quantity
 {custom_logic}
-            if priority_exit_reason is None:
+            stop_loss_hit = False
+            if priority_exit_reason is None and not in_warmup and indicators_ready and series_ready:
 
                 # === 진입 조건 ===
 {textwrap.indent(entry_condition, "    ")}
@@ -1849,7 +1937,7 @@ class Algorithm(QCAlgorithm):
 {textwrap.indent(risk_check, "    ")}
 
                 if exit_signal and holdings > 0 and not in_warmup and {policy.get("auto_sell", True)}:
-                    self.Liquidate(symbol, tag="graph exit matched: Sell")
+{textwrap.indent(liquidate_block, "                    ")}
                     self.Debug(f"{{self.Time}} SELL {{symbol}} | {{self.strategy_name}}")
 
             # === 이전값 업데이트 ===
@@ -1858,8 +1946,11 @@ class Algorithm(QCAlgorithm):
 
         # 봉 단위 equity 기록(워밍업 프리롤 제외). 심볼 루프 **밖** — 봉마다 한 점.
         if self._last_bar_time is not None and self._last_bar_time >= self.signal_start:
+            # bar.Time 은 시장 현지 naive 시각이라 11월 US 서머타임 종료일의
+            # 01:xx 두 번(fold)을 구분하지 못한다. 모호하지 않은 UtcTime 을
+            # epoch 초로 남기면 로더가 시장 시간대 오프셋 키로 복원한다.
             self._bar_equity.append(
-                (self._last_bar_time.strftime("%Y%m%d %H:%M"), float(self.Portfolio.TotalPortfolioValue))
+                (int((self.UtcTime - datetime(1970, 1, 1)).total_seconds()), float(self.Portfolio.TotalPortfolioValue))
             )'''
     
     # ------------------------------------------------------------------
@@ -2527,13 +2618,13 @@ class Algorithm(QCAlgorithm):
                 period = ind.params['period']
                 lines.append(f"            # volatility_ind 변동성 계산")
                 lines.append(f"            if prev_price > 0:")
-                lines.append(f"                daily_ret = (price - prev_price) / prev_price")
+                lines.append(f"                daily_ret = (price / prev_price - 1.0) * 100.0")
                 lines.append(f"                self.indicators[symbol]['{alias}_returns'].append(daily_ret)")
                 lines.append(f"                buf = self.indicators[symbol]['{alias}_returns']")
                 lines.append(f"                if len(buf) > {period}: buf.pop(0)")
-                lines.append(f"                if len(buf) >= 2:")
+                lines.append(f"                if len(buf) >= {period}:")
                 lines.append(f"                    import statistics")
-                lines.append(f"                    self.indicators[symbol]['{alias}'] = statistics.stdev(buf)")
+                lines.append(f"                    self.indicators[symbol]['{alias}'] = statistics.pstdev(buf)")
                 lines.append(f"                else:")
                 lines.append(f"                    self.indicators[symbol]['{alias}'] = 0")
                 lines.append(f"            else:")
@@ -3510,8 +3601,8 @@ class Algorithm(QCAlgorithm):
         # node and may run before the first upper closed bar arrives.
         keys = sorted(self._series_defs.keys() - self._forming_scopes())
         if not keys:
-            return ""
-        return f"\n            if any(k not in self.series_px[symbol] for k in {keys!r}):\n                continue\n"
+            return "            series_ready = True\n"
+        return f"            series_ready = not any(k not in self.series_px[symbol] for k in {keys!r})\n"
 
     def _generate_priority_exit_helper(self) -> str:
         policy = self.schema.risk.policy if self.schema.risk else {}
@@ -3558,7 +3649,10 @@ class Algorithm(QCAlgorithm):
                 continue
             generated_values.add(var_name)
 
-            lines.append(f"            self.prev_values[symbol]['{var_name}'] = {var_name}")
+            # 준비된 지표만 직전값을 남긴다 — 준비 전 초기값(0.0·부분 평균)이 직전값이
+            # 되면 첫 준비 봉에서 가짜 교차가 생긴다.
+            lines.append(f"            if {self._alias_ready_expr(alias)}:")
+            lines.append(f"                self.prev_values[symbol]['{var_name}'] = {var_name}")
 
         return "\n".join(lines)
     
@@ -3880,6 +3974,13 @@ class Algorithm(QCAlgorithm):
                 "risk_pct 진입 크기는 손절(stop_loss)이 있어야 합니다 — "
                 "손절폭이 없으면 '얼마를 잃을지'가 정의되지 않습니다."
             )
+        if self._multi_symbol:
+            # 종목 슬리브 자본 — 첫 종목이 공용 현금을 독식하지 않는다(Rust equal_static).
+            cash_expr = "cash = float(self.symbol_cash[symbol])"
+            equity_line = "equity = cash + float(self.Portfolio[symbol].Quantity) * price"
+        else:
+            cash_expr = "cash = float(self.Portfolio.Cash)"
+            equity_line = "equity = float(self.Portfolio.TotalPortfolioValue)"
         predict_helper = f'''    def _predict_fill(self, price, symbol):
         meta = self.krx_instruments.get(symbol.Value, {{}})
         return execution_fill_price(price, {self.config.slippage}, True,
@@ -3894,11 +3995,11 @@ class Algorithm(QCAlgorithm):
         unit_cost = fill * (1 + self._commission(symbol))
         if unit_cost <= 0:
             return 0
-        cash = float(self.Portfolio.Cash)
+        {cash_expr}
         affordable = int(cash // unit_cost)
         if affordable <= 0:
             return 0
-        equity = float(self.Portfolio.TotalPortfolioValue)
+        {equity_line}
         basis = "{basis}"
         if basis == "full":
             qty = affordable
@@ -3946,23 +4047,38 @@ class Algorithm(QCAlgorithm):
         본전 이동 고점은 별도로 진입 봉 종가에서 시작한다.
         """
         risk = self.schema.risk
-        if risk is None:
-            return ""
-        needs_entry_anchor = (
+        needs_entry_anchor = risk is not None and (
             risk.stop_loss_pct is not None
             or risk.take_profit_pct is not None
             or risk.break_even_pct is not None
             or risk.trailing_stop_pct is not None
         )
-        if not needs_entry_anchor:
+        # 다종목은 체결마다 종목 슬리브 현금을 갱신해야 해서 risk 가 없어도 핸들러가 필요하다.
+        if not needs_entry_anchor and not self._multi_symbol:
             return ""
+        slice_update = ""
+        if self._multi_symbol:
+            slice_update = '''
+        if order_event.Status in (OrderStatus.Filled, OrderStatus.PartiallyFilled) and order_event.Symbol in self.symbol_cash:
+            # 매수(+수량)는 대금+수수료만큼, 매도(−수량)는 대금−수수료만큼 슬리브 현금이 변한다.
+            fee = float(order_event.OrderFee.Value.Amount)
+            self.symbol_cash[order_event.Symbol] -= float(order_event.FillQuantity) * float(order_event.FillPrice) + fee
+'''
+        if not needs_entry_anchor:
+            return f'''
+    def OnOrderEvent(self, order_event):
+        """체결마다 종목 슬리브 현금을 갱신한다."""{slice_update}'''
+        gap_cleanup = (
+            "\n        if order_event.Status == OrderStatus.Filled:\n"
+            "            self._pending_gap_fill_price.pop(order_event.Symbol, None)"
+            if risk.stop_loss_pct is not None else "")
         break_even_cleanup = (
             "\n            self.break_even_high_prices.pop(symbol, None)"
             if risk.break_even_pct is not None else ""
         )
         return f'''
     def OnOrderEvent(self, order_event):
-        """체결이 확정된 뒤 진입 기준가를 실매입단가로 기록한다."""
+        """체결이 확정된 뒤 진입 기준가를 실매입단가로 기록한다."""{slice_update}{gap_cleanup}
         if order_event.Status != OrderStatus.Filled:
             return
         symbol = order_event.Symbol
@@ -3996,6 +4112,9 @@ class Algorithm(QCAlgorithm):
         
         if risk.stop_loss_pct is not None:
             sl_pct = risk.stop_loss_pct
+            # 다종목은 종목 슬리브(현금 + 보유평가) 기준 — Rust `equal_static` 과 같다.
+            equity_expr = ("float(self.symbol_cash[symbol]) + float(self.Portfolio[symbol].Quantity) * price"
+                           if self._multi_symbol else "float(self.Portfolio.TotalPortfolioValue)")
             init_lines.append("        self.entry_prices = {}")
             if getattr(risk, "stop_loss_basis", "entry_pct") == "equity_pct":
                 # 총자본 대비 손절 — 미실현 **손실액**이 자본의 N% 에 닿으면.
@@ -4004,9 +4123,10 @@ class Algorithm(QCAlgorithm):
                 check_lines.append(f'''
             # 손절 체크 (총자본 대비 {sl_pct}%)
             if symbol in self.entry_prices and holdings > 0:
-                equity = float(self.Portfolio.TotalPortfolioValue)
+                equity = {equity_expr}
                 unrealized_loss = (self.entry_prices[symbol] - price) * holdings
                 if equity > 0 and unrealized_loss > 0 and unrealized_loss >= equity * {sl_pct} / 100:
+                    stop_loss_hit = True
                     exit_signal = True''')
             else:
                 check_lines.append(f'''
@@ -4014,6 +4134,7 @@ class Algorithm(QCAlgorithm):
             if symbol in self.entry_prices and holdings > 0:
                 loss_pct = (price - self.entry_prices[symbol]) / self.entry_prices[symbol] * 100
                 if price <= self.entry_prices[symbol] * (1 - {sl_pct} / 100):
+                    stop_loss_hit = True
                     exit_signal = True''')
         
         if risk.take_profit_pct is not None:

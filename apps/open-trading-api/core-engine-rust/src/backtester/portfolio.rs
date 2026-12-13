@@ -198,7 +198,7 @@ fn book_fill(
 
 use super::{
     metrics::{
-        candle_time_key_for_market, percent_change, round2, round4, trade_time_string_for_market,
+        candle_time_key_for_market, curve_epoch_key, legacy_naive_time_keys, percent_change, round2, round4, trade_time_string_for_market,
     },
     report::TradeInfo,
     CandleInterval, RunRequest,
@@ -211,126 +211,510 @@ pub(crate) struct SymbolStats {
     pub realized_profits: Vec<f64>,
     pub realized_profit_percents: Vec<f64>,
     pub trades: Vec<TradeInfo>,
+    /// 호가 체결 모델에서 주문 신호가 났으나 그 봉의 호가 스냅샷이 없어 미체결된 횟수.
+    pub missing_book_snapshot_signals: usize,
     #[cfg(test)]
     pub trace: Vec<serde_json::Value>,
 }
 
-pub(crate) fn run_single_symbol(
-    symbol: &str,
-    initial_cash: f64,
-    candles: &[Candle],
-    buy: Option<&Condition>,
-    sell: Option<&Condition>,
-    graph_plan: Option<&RuntimeGraphPlan>,
-    series_context: Option<&RuntimeSeriesContext>,
-    session_definition: Option<&crate::session_evaluation::SessionDefinition>,
-    req: &RunRequest,
+/// 공유 현금 포트폴리오(`equal_rebalance`)에서 한 종목이 보는 포트폴리오 문맥.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SharedContext {
+    /// 이 종목을 뺀 나머지 종목의 평가액(수량 × 마지막 종가).
+    pub others_value: f64,
+    pub symbol_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StepOutcome {
+    /// 워밍업 구간 봉 — 아무 일도 하지 않았다.
+    Skipped,
+    /// 상장폐지 청산일 이후 — 이 종목은 더 진행하지 않는다.
+    Done,
+    Stepped,
+}
+
+/// 현재 처리 중인 봉의 정보. 같은 봉의 일반 체결 뒤 리밸런싱이 이어질 때
+/// 참여율 상한을 기체결 수량만큼 줄이기 위해(I5) 보관한다.
+#[derive(Debug, Clone)]
+struct BarState {
+    candle: Candle,
+    close: f64,
+    candle_day: String,
+    local_minutes: Option<u32>,
+    filled_qty: i64,
+}
+
+/// 한 종목의 매매 상태. 단일 종목 실행(`run_single_symbol`, 독립 슬리브)과
+/// 공유 현금 원장(`PortfolioLedger`)이 같은 체결 헬퍼를 쓰도록 분리했다.
+pub(super) struct SymbolSim<'a> {
+    symbol: &'a str,
+    candles: &'a [Candle],
+    buy: Option<&'a Condition>,
+    sell: Option<&'a Condition>,
+    graph_plan: Option<&'a RuntimeGraphPlan>,
+    series_context: Option<&'a RuntimeSeriesContext>,
+    session_definition: Option<&'a crate::session_evaluation::SessionDefinition>,
+    req: &'a RunRequest,
     candle_interval: CandleInterval,
-) -> Result<(BTreeMap<String, f64>, SymbolStats), String> {
-    let feature_rows = req
-        .feature_observations
-        .get(symbol)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let mut cash = initial_cash;
-    let mut position_qty = 0_i64;
-    let mut position_cost = 0_i64;
-    let scale = ledger_scale(req.is_us());
-    let mut protect_state = ProtectState::default();
-    let protect_config = graph_plan.map(|p| p.risk.protection.clone()).unwrap_or_default();
-    let regimes = protect_config.regime.as_ref().map(|config| protection::bull_regime(config, &candles.iter().map(|c| c.close).collect::<Vec<_>>()));
-    let daily_limit = graph_plan.and_then(|p| p.risk.max_daily_buys_per_symbol);
-    let mut daily_date = String::new();
-    let mut daily_buys = 0_u64;
-    let mut curve = BTreeMap::new();
-    let mut stats = SymbolStats::default();
-    let mut last_ts = 0_i64;
-    let mut row = WatchBotStockRuntime {
-        code: symbol.to_string(),
-        name: symbol.to_string(),
-        strategy_qty: Some(0),
-        ..WatchBotStockRuntime::default()
+    feature_rows: &'a [super::HistoricalFeatureObservation],
+    scale: i64,
+    pub(super) position_qty: i64,
+    pub(super) position_cost: i64,
+    protect_state: ProtectState,
+    protect_config: protection::ProtectConfig,
+    regimes: Option<Vec<protection::RegimeValue>>,
+    daily_limit: Option<u64>,
+    daily_date: String,
+    daily_buys: u64,
+    pub(super) stats: SymbolStats,
+    row: WatchBotStockRuntime,
+    terminal_day: Option<String>,
+    signal_start_ts: i64,
+    done: bool,
+    bar: Option<BarState>,
+    /// 마지막으로 평가한 종가. 봉이 없는 시각의 평가에 이월한다.
+    pub(super) last_close: f64,
+    /// 체결로 인한 현금 증감(원장 단위, 매수 음수·매도 양수). 공유 현금 원장이 가져간다.
+    cash_delta_units: i128,
+    /// 매도 체결별 `(순매도대금 - 매각분 원가)` 합(원장 단위).
+    pub(super) realized_net_pnl_units: i128,
+}
+
+/// 호가 매수 최대 체결 가능 수량. `book_fill` 총액이 현금을 넘으면 주문을 버리지
+/// 않고, 호가 잔량과 가용 현금 안에서 살 수 있는 가장 큰 정수 수량을 찾는다.
+/// 총비용(체결금액 + 수수료)은 수량에 단조 증가하므로 이분 탐색한다.
+fn max_affordable_book_qty(
+    levels: &[super::HistoricalBookLevel],
+    requested: i64,
+    cash: f64,
+    scale: i64,
+    commission_rate: f64,
+) -> Option<(i64, f64)> {
+    let priced = |qty: i64| -> Option<(i64, f64, f64)> {
+        let (book_qty, vwap) = book_fill(levels, qty, true)?;
+        let fill = ledger_price(vwap, scale) as f64 / scale as f64;
+        let gross_units = ledger_price(fill, scale) * book_qty;
+        let total = (gross_units + ledger_charge(gross_units, commission_rate)) as f64 / scale as f64;
+        Some((book_qty, vwap, total))
     };
-    if let Some(plan) = graph_plan {
-        seed_graph_state_defaults(&mut row, &plan.state_defaults);
+    let (depth_qty, _, _) = priced(requested)?;
+    let (mut low, mut high) = (0_i64, depth_qty);
+    while low < high {
+        let mid = low + (high - low + 1) / 2;
+        match priced(mid) {
+            Some((_, _, total)) if total <= cash => low = mid,
+            _ => high = mid - 1,
+        }
     }
-    // Restrict changed session history semantics to historical replay, preserving WTS.
-    row.graph_state.insert("__historical_replay".into(), true.into());
-    row.graph_state.insert("__historical_date_bars".into(), (!candle_interval.is_intraday()).into());
-    let terminal_day = req
-        .membership_evidence
-        .iter()
-        .find(|evidence| evidence.symbol == symbol)
-        .filter(|evidence| {
-            evidence.terminal_position_policy.as_deref() == Some("liquidate_at_last_observed_close")
-        })
-        .and_then(|evidence| evidence.last_observed_date.as_deref())
-        .map(|day| day.replace('-', ""));
+    if low < 1 {
+        return None;
+    }
+    priced(low).map(|(qty, vwap, _)| (qty, vwap))
+}
 
-    // 워밍업 프리롤 구간의 경계. 데이터 로더가 요청 구간보다 앞선 봉을 함께
-    // 실어 지표가 첫날부터 익어 있게 하는데, **매매는 요청 시작일부터**여야
-    // 한다. 이 선을 안 그으면 사용자가 요청하지 않은 기간에 거래가 잡힌다.
-    let signal_start_ts =
-        crate::backtester::data_loader::request_start_bound_ts(req).unwrap_or(i64::MIN);
+impl<'a> SymbolSim<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        symbol: &'a str,
+        candles: &'a [Candle],
+        buy: Option<&'a Condition>,
+        sell: Option<&'a Condition>,
+        graph_plan: Option<&'a RuntimeGraphPlan>,
+        series_context: Option<&'a RuntimeSeriesContext>,
+        session_definition: Option<&'a crate::session_evaluation::SessionDefinition>,
+        req: &'a RunRequest,
+        candle_interval: CandleInterval,
+    ) -> Self {
+        let feature_rows = req
+            .feature_observations
+            .get(symbol)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let protect_config = graph_plan.map(|p| p.risk.protection.clone()).unwrap_or_default();
+        let regimes = protect_config.regime.as_ref().map(|config| {
+            protection::bull_regime(config, &candles.iter().map(|c| c.close).collect::<Vec<_>>())
+        });
+        let mut row = WatchBotStockRuntime {
+            code: symbol.to_string(),
+            name: symbol.to_string(),
+            strategy_qty: Some(0),
+            ..WatchBotStockRuntime::default()
+        };
+        if let Some(plan) = graph_plan {
+            seed_graph_state_defaults(&mut row, &plan.state_defaults);
+        }
+        // Restrict changed session history semantics to historical replay, preserving WTS.
+        row.graph_state.insert("__historical_replay".into(), true.into());
+        row.graph_state.insert("__historical_date_bars".into(), (!candle_interval.is_intraday()).into());
+        let terminal_day = req
+            .membership_evidence
+            .iter()
+            .find(|evidence| evidence.symbol == symbol)
+            .filter(|evidence| {
+                evidence.terminal_position_policy.as_deref() == Some("liquidate_at_last_observed_close")
+            })
+            .and_then(|evidence| evidence.last_observed_date.as_deref())
+            .map(|day| day.replace('-', ""));
+        // 워밍업 프리롤 구간의 경계. 데이터 로더가 요청 구간보다 앞선 봉을 함께
+        // 실어 지표가 첫날부터 익어 있게 하는데, **매매는 요청 시작일부터**여야
+        // 한다. 이 선을 안 그으면 사용자가 요청하지 않은 기간에 거래가 잡힌다.
+        let signal_start_ts =
+            crate::backtester::data_loader::request_start_bound_ts(req).unwrap_or(i64::MIN);
+        Self {
+            symbol,
+            candles,
+            buy,
+            sell,
+            graph_plan,
+            series_context,
+            session_definition,
+            req,
+            candle_interval,
+            feature_rows,
+            scale: ledger_scale(req.is_us()),
+            position_qty: 0,
+            position_cost: 0,
+            protect_state: ProtectState::default(),
+            protect_config,
+            regimes,
+            daily_limit: graph_plan.and_then(|p| p.risk.max_daily_buys_per_symbol),
+            daily_date: String::new(),
+            daily_buys: 0,
+            stats: SymbolStats::default(),
+            row,
+            terminal_day,
+            signal_start_ts,
+            done: false,
+            bar: None,
+            last_close: 0.0,
+            cash_delta_units: 0,
+            realized_net_pnl_units: 0,
+        }
+    }
 
-    for index in 0..candles.len() {
-        let candle = candles[index];
-        let close = candle.close.max(0.0);
-        last_ts = candle.ts;
-        let candle_day = chrono::DateTime::from_timestamp(candle.ts, 0)
+    /// 미장 분봉의 주문창(`premarket`/`regular`/`after`/`daytime`) 게이트. 지표 입력은 모든
+    /// 세션 봉을 쓰지만 진입 주문은 선택한 창의 봉(시작 시각 기준)에서만 낸다 — LEAN
+    /// 코드젠의 `order_window` 게이트와 같다. 국장·일봉 이상·창 미지정은 항상 열려 있다.
+    fn order_window_open(&self, ts: i64) -> bool {
+        if !self.req.is_us() || !self.candle_interval.is_intraday() {
+            return true;
+        }
+        match self.req.order_window() {
+            Some(window) => crate::us_session::at(ts).code == window,
+            None => true,
+        }
+    }
+
+    pub(super) fn take_cash_delta_units(&mut self) -> i128 {
+        std::mem::take(&mut self.cash_delta_units)
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// 주어진 시각의 봉 위치. 없으면 `None`.
+    pub(super) fn index_at(&self, ts: i64) -> Option<usize> {
+        self.candles.binary_search_by_key(&ts, |c| c.ts).ok()
+    }
+
+    fn candle_day_of(&self, ts: i64) -> Result<String, String> {
+        chrono::DateTime::from_timestamp(ts, 0)
             .map(|utc| {
-                if candle_interval.is_intraday() && req.is_us() {
-                    crate::us_session::local_naive_from_epoch(candle.ts)
-                        .format("%Y%m%d")
-                        .to_string()
-                } else if candle_interval.is_intraday() {
-                    utc.with_timezone(&crate::util::kst_offset())
-                        .format("%Y%m%d")
-                        .to_string()
+                if self.candle_interval.is_intraday() && self.req.is_us() {
+                    crate::us_session::local_naive_from_epoch(ts).format("%Y%m%d").to_string()
+                } else if self.candle_interval.is_intraday() {
+                    utc.with_timezone(&crate::util::kst_offset()).format("%Y%m%d").to_string()
                 } else {
                     utc.format("%Y%m%d").to_string()
                 }
             })
-            .ok_or_else(|| format!("CANDLE_TIMESTAMP_UNSUPPORTED: {symbol} {}", candle.ts))?;
-        let fill_tick = |price| -> Result<f64, String> {
-            if req.is_us() { return Ok(0.0); }
-            let date = format!("{}-{}-{}", &candle_day[..4], &candle_day[4..6], &candle_day[6..]);
-            let instrument = req.krx_instruments.get(symbol)
-                .ok_or_else(|| format!("KRX_TICK_METADATA_UNAVAILABLE: {symbol}"))?;
-            super::krx_tick::tick_size(price, &date, instrument)
-                .map_err(|error| error.to_string())
+            .ok_or_else(|| format!("CANDLE_TIMESTAMP_UNSUPPORTED: {} {ts}", self.symbol))
+    }
+
+    fn fill_tick(&self, candle_day: &str, price: f64) -> Result<f64, String> {
+        if self.req.is_us() {
+            return Ok(0.0);
+        }
+        let date = format!("{}-{}-{}", &candle_day[..4], &candle_day[4..6], &candle_day[6..]);
+        let instrument = self.req.krx_instruments.get(self.symbol)
+            .ok_or_else(|| format!("KRX_TICK_METADATA_UNAVAILABLE: {}", self.symbol))?;
+        super::krx_tick::tick_size(price, &date, instrument).map_err(|error| error.to_string())
+    }
+
+    fn book_at(&self, ts: i64) -> Option<&'a super::HistoricalBookSnapshot> {
+        let rows = self.req.book_snapshots.get(self.symbol)?;
+        let key = candle_time_key_for_market(ts, self.candle_interval, self.req.is_us());
+        rows.get(&key).or_else(|| {
+            legacy_naive_time_keys(ts, self.candle_interval, self.req.is_us())
+                .iter()
+                .find_map(|legacy| rows.get(legacy))
+        })
+    }
+
+    /// 같은 봉에서 이미 체결된 수량을 뺀 참여율 잔여 한도(I5). 상한이 없으면 `None`.
+    fn remaining_participation(&self, bar: &BarState) -> Option<i64> {
+        participation_cap(bar.candle.volume, self.req.max_volume_participation_pct)
+            .map(|cap| (cap - bar.filled_qty).max(0))
+    }
+
+    /// 체결 후 호가 보정(`order_book`)과 참여율을 적용한 매수 수량·체결가를 정한다.
+    /// 일반 신호와 리밸런싱이 같이 쓴다. 체결 불가면 `None`.
+    fn finalize_buy(
+        &mut self,
+        bar: &BarState,
+        mut qty: i64,
+        cash: f64,
+        candle_close_fill: f64,
+    ) -> Result<Option<(i64, f64)>, String> {
+        if let Some(cap) = self.remaining_participation(bar) {
+            qty = qty.min(cap);
+        }
+        if qty <= 0 {
+            return Ok(None);
+        }
+        if self.req.fill_model != "order_book" {
+            return Ok(Some((qty, candle_close_fill)));
+        }
+        let commission = self.req.commission_rate_for(self.symbol)?;
+        let Some(snapshot) = self.book_at(bar.candle.ts) else {
+            self.stats.missing_book_snapshot_signals += 1;
+            return Ok(None);
         };
-        let candle_key = candle_time_key_for_market(candle.ts, candle_interval, req.is_us());
-        let book = req
-            .book_snapshots
-            .get(symbol)
-            .and_then(|rows| rows.get(&candle_key));
-        if terminal_day
+        // The book is executable liquidity: use its depth-weighted price and do
+        // not layer candle slippage on top. Cash shortage shrinks the order to the
+        // largest affordable quantity instead of dropping it to zero.
+        Ok(max_affordable_book_qty(&snapshot.asks, qty, cash, self.scale, commission)
+)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_buy(
+        &mut self,
+        bar: &mut BarState,
+        qty: i64,
+        fill_price: f64,
+        reason: &str,
+        post_fill: &BTreeMap<String, serde_json::Value>,
+        cash: &mut f64,
+        count_daily: bool,
+    ) -> Result<(), String> {
+        let scale = self.scale;
+        let fill = ledger_price(fill_price, scale) as f64 / scale as f64;
+        // 슬리피지는 체결가에 이미 반영됐다 — 여기서 또 빼면 이중 계상이다.
+        let gross_units = ledger_price(fill, scale) * qty;
+        let gross = gross_units as f64 / scale as f64;
+        // 수수료는 **원 미만 절사** — KRX 실무와 같다. 소수를 남기면 f64(Rust)와
+        // decimal(LEAN)의 반올림 잔차가 거래마다 쌓여 `floor(현금 ÷ 주당비용)`
+        // 경계에서 1주가 갈렸다(619거래 중 4건 실측). 절사하면 현금이 정수로 유지된다.
+        let fee_units = ledger_charge(gross_units, self.req.commission_rate_for(self.symbol)?);
+        let fee = fee_units as f64 / scale as f64;
+        let total = (gross_units + fee_units) as f64 / scale as f64;
+        *cash -= total;
+        self.cash_delta_units -= i128::from(gross_units + fee_units);
+        let previous_qty = self.row.strategy_qty.unwrap_or_default();
+        self.position_qty += qty;
+        self.position_cost += gross_units + fee_units;
+        if count_daily {
+            self.daily_buys += 1;
+        }
+        if self.protect_config.enabled() {
+            protection::on_fill(&mut self.protect_state, FillSide::Buy, self.position_qty, fill, previous_qty == 0);
+        }
+        self.row.strategy_qty = Some(self.position_qty as u64);
+        self.row.strategy_cost_amount = Some(self.position_cost as u64);
+        self.row.strategy_avg_entry_price =
+            Some(self.position_cost as f64 / (self.position_qty as f64 * scale as f64));
+        self.row.strategy_peak_price =
+            Some(self.row.strategy_peak_price.map(|value| value.max(bar.close)).unwrap_or(bar.close));
+        self.row.strategy_trough_price =
+            Some(self.row.strategy_trough_price.map(|value| value.min(bar.close)).unwrap_or(bar.close));
+        sync_builtin_state_from_fill(
+            &mut self.row,
+            crate::strategy_runtime_types::Side::Buy,
+            previous_qty,
+            bar.close,
+        );
+        apply_graph_state_updates(&mut self.row, post_fill);
+        self.stats.fees += fee;
+        self.stats.turnover += gross;
+        self.stats.trades.push(TradeInfo {
+            reason: reason.to_string(),
+            symbol: self.symbol.to_string(),
+            direction: "Buy".to_string(),
+            fee: round2(fee),
+            quantity: qty,
+            // 원종가가 아니라 **실제 체결가**를 남긴다 — 종가를 적으면 거래 내역만
+            // 보고는 슬리피지가 반영됐는지 알 수 없다.
+            price: round4(fill),
+            time: trade_time_string_for_market(bar.candle.ts, self.candle_interval, self.req.is_us()),
+            profit: None,
+            profit_percent: None,
+        });
+        bar.filled_qty += qty;
+        Ok(())
+    }
+
+    /// 매도 체결가 기준(`reference`)과 호가·참여율을 적용한 수량·체결가. 체결 불가면 `None`.
+    fn finalize_sell(
+        &mut self,
+        bar: &BarState,
+        mut qty: i64,
+        reference: f64,
+    ) -> Result<Option<(i64, f64)>, String> {
+        if let Some(cap) = self.remaining_participation(bar) {
+            qty = qty.min(cap);
+        }
+        if qty <= 0 {
+            return Ok(None);
+        }
+        let price = if self.req.fill_model == "order_book" {
+            let Some(snapshot) = self.book_at(bar.candle.ts) else {
+                self.stats.missing_book_snapshot_signals += 1;
+                return Ok(None);
+            };
+            match book_fill(&snapshot.bids, qty, false) {
+                Some((book_qty, price)) => {
+                    qty = qty.min(book_qty);
+                    price
+                }
+                None => return Ok(None),
+            }
+        } else {
+            let tick = self.fill_tick(&bar.candle_day, reference)?;
+            market_fill_price(reference, self.req.slippage, false, self.req.is_us(), tick)
+        };
+        Ok((qty > 0).then_some((qty, price)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_sell(
+        &mut self,
+        bar: &mut BarState,
+        qty: i64,
+        fill_price: f64,
+        reason: &str,
+        post_fill: &mut BTreeMap<String, serde_json::Value>,
+        cash: &mut f64,
+    ) -> Result<(), String> {
+        let scale = self.scale;
+        let candle_day = bar.candle_day.clone();
+        let fill = ledger_price(fill_price, scale) as f64 / scale as f64;
+        let gross_units = ledger_price(fill, scale) * qty;
+        let gross = gross_units as f64 / scale as f64;
+        // 수수료·거래세 **각각** 원 미만 절사(KRX 실무). 매도세는 종목의 체결일
+        // 기간표(ETF·ETN 0), 미장은 거래세 대신 SEC·TAF(센트 올림).
+        let fee_units = ledger_charge(gross_units, self.req.commission_rate_for(self.symbol)?);
+        let trading_date = format!("{}-{}-{}", &candle_day[..4], &candle_day[4..6], &candle_day[6..]);
+        let tax_units = self.req.sell_charge_units(self.symbol, &trading_date, gross_units, qty, scale)?;
+        let fee = fee_units as f64 / scale as f64;
+        let tax = tax_units as f64 / scale as f64;
+        let net_units = gross_units - fee_units - tax_units;
+        let net = net_units as f64 / scale as f64;
+        *cash += net;
+        self.cash_delta_units += i128::from(net_units);
+        // Cost basis of the portion being sold, proportional to holding.
+        let cost_units_sold = sold_cost(self.position_cost, qty, self.position_qty);
+        self.realized_net_pnl_units += i128::from(net_units - cost_units_sold);
+        let cost_basis_sold = cost_units_sold as f64 / scale as f64;
+        let profit = (net_units - cost_units_sold) as f64 / scale as f64;
+        let profit_percent = percent_change(cost_basis_sold, net);
+        let previous_qty = self.row.strategy_qty.unwrap_or_default();
+        self.stats.fees += fee + tax;
+        self.stats.turnover += gross;
+        self.stats.realized_profits.push(profit);
+        self.stats.realized_profit_percents.push(profit_percent);
+        self.stats.trades.push(TradeInfo {
+            reason: reason.to_string(),
+            symbol: self.symbol.to_string(),
+            direction: "Sell".to_string(),
+            fee: round2(fee + tax),
+            quantity: qty,
+            price: round4(fill),
+            time: trade_time_string_for_market(bar.candle.ts, self.candle_interval, self.req.is_us()),
+            profit: Some(round2(profit)),
+            profit_percent: Some(round2(profit_percent)),
+        });
+        if qty < self.position_qty && post_fill.get("entry_time").is_some_and(serde_json::Value::is_null) {
+            post_fill.remove("entry_time");
+        }
+        self.position_qty -= qty;
+        self.position_cost -= cost_units_sold;
+        if self.protect_config.enabled() {
+            protection::on_fill(&mut self.protect_state, FillSide::Sell, self.position_qty, fill, false);
+        }
+        protection::settle_latch(&mut self.protect_state, self.position_qty, 0);
+        if self.position_qty == 0 {
+            self.position_cost = 0;
+            self.row.strategy_qty = Some(0);
+            self.row.strategy_cost_amount = Some(0);
+            self.row.strategy_avg_entry_price = None;
+            self.row.strategy_peak_price = None;
+            self.row.strategy_trough_price = None;
+        } else {
+            self.row.strategy_qty = Some(self.position_qty as u64);
+            self.row.strategy_cost_amount = Some(self.position_cost as u64);
+            self.row.strategy_avg_entry_price =
+                Some(self.position_cost as f64 / (self.position_qty as f64 * scale as f64));
+        }
+        sync_builtin_state_from_fill(
+            &mut self.row,
+            crate::strategy_runtime_types::Side::Sell,
+            previous_qty,
+            bar.close,
+        );
+        apply_graph_state_updates(&mut self.row, post_fill);
+        bar.filled_qty += qty;
+        Ok(())
+    }
+
+    /// 한 봉을 처리한다. `shared` 가 있으면 공유 현금 포트폴리오 문맥(총자산 기준
+    /// 사이징, `Full` 진입의 종목당 상한)을 쓰고, 없으면 독립 슬리브 문맥이다.
+    pub(super) fn step(
+        &mut self,
+        index: usize,
+        cash: &mut f64,
+        shared: Option<SharedContext>,
+    ) -> Result<StepOutcome, String> {
+        let candles = self.candles;
+        let symbol = self.symbol;
+        let req = self.req;
+        let candle_interval = self.candle_interval;
+        let scale = self.scale;
+        let candle = candles[index];
+        let close = candle.close.max(0.0);
+        let candle_day = self.candle_day_of(candle.ts)?;
+        self.bar = None;
+        let book = self.book_at(candle.ts);
+        if self
+            .terminal_day
             .as_deref()
             .is_some_and(|terminal| candle_day.as_str() > terminal)
         {
-            break;
+            self.done = true;
+            return Ok(StepOutcome::Done);
         }
 
         // 워밍업 구간: 지표는 캔들 배열 전체로 계산되므로 여기서 할 일이 없다.
         // 시그널 평가와 주문, equity 곡선 기록만 건너뛴다.
-        if candle.ts < signal_start_ts {
-            continue;
+        if candle.ts < self.signal_start_ts {
+            return Ok(StepOutcome::Skipped);
         }
-
-        let strategy_sizing = graph_plan.and_then(|plan| plan.position_sizing);
-        let strategy_stop_loss_pct = graph_plan.and_then(|plan| plan.risk.stop_loss_pct);
+        self.last_close = close;
+        let others_value = shared.map_or(0.0, |ctx| ctx.others_value);
+        let strategy_sizing = self.graph_plan.and_then(|plan| plan.position_sizing);
+        let strategy_stop_loss_pct = self.graph_plan.and_then(|plan| plan.risk.stop_loss_pct);
         // 신호가 난 봉의 종가에 체결한다 — LEAN 과 같은 타이밍이다.
         //
-        // 한때 "확정 종가를 보고 그 종가에 사는 건 look-ahead" 라고
-        // 보고 한 봉 뒤로 미뤄봤으나, **측정 결과 교차 일치가 4/10 →
-        // 2/10 으로 악화**됐다. LEAN 은 커스텀 데이터 + AlwaysOpen
-        // 거래시간에서 봉 종료 시점에 `OnData` 를 받고 그 가격으로
-        // 체결하므로, 이연하면 오히려 두 엔진이 갈린다.
+        // 한때 "확정 종가를 보고 그 종가에 사는 건 look-ahead" 라고 보고 한 봉 뒤로
+        // 미뤄봤으나, **측정 결과 교차 일치가 4/10 → 2/10 으로 악화**됐다. LEAN 은
+        // 커스텀 데이터 + AlwaysOpen 거래시간에서 봉 종료 시점에 `OnData` 를 받고 그
+        // 가격으로 체결하므로, 이연하면 오히려 두 엔진이 갈린다.
         //
-        // 국장 종가 단일가(15:20~15:30)를 쓰면 종가 체결은 실제로
-        // 가능하다. 다만 확정 전에 주문해야 하므로 낙관 편향은 남는다
-        // — 그건 두 엔진 공통이라 비교에는 영향이 없다.
+        // 국장 종가 단일가(15:20~15:30)를 쓰면 종가 체결은 실제로 가능하다. 다만
+        // 확정 전에 주문해야 하므로 낙관 편향은 남는다 — 그건 두 엔진 공통이라
+        // 비교에는 영향이 없다.
         let history = &candles[..=index];
         // ROAD-DATA-3/LOOP-4: the availability timestamp is the only admission
         // clock. Later revisions and future news/fundamentals remain invisible.
@@ -340,56 +724,63 @@ pub(crate) fn run_single_symbol(
             .copied()
             .map(Ok)
             .unwrap_or_else(|| super::data_loader::bar_available_at(req, candle.ts))?;
-        let fundamentals = crate::backtester::point_in_time_features(feature_rows, settled_at);
-        if position_qty > 0 {
-            row.strategy_peak_price = Some(
-                row.strategy_peak_price
-                    .map(|value| value.max(close))
-                    .unwrap_or(close),
+        let fundamentals = crate::backtester::point_in_time_features(self.feature_rows, settled_at);
+        if self.position_qty > 0 {
+            self.row.strategy_peak_price = Some(
+                self.row.strategy_peak_price.map(|value| value.max(close)).unwrap_or(close),
             );
-            row.strategy_trough_price = Some(
-                row.strategy_trough_price
-                    .map(|value| value.min(close))
-                    .unwrap_or(close),
+            self.row.strategy_trough_price = Some(
+                self.row.strategy_trough_price.map(|value| value.min(close)).unwrap_or(close),
             );
-            sync_builtin_state_from_price(&mut row, Some(close));
-            // `equity_pct` 손절의 분모. 매 봉 갱신해야 계좌가 커지면
-            // 허용 손실액도 같이 커진다.
+            sync_builtin_state_from_price(&mut self.row, Some(close));
+            // `equity_pct` 손절의 분모. 매 봉 갱신해야 계좌가 커지면 허용 손실액도
+            // 같이 커진다. 공유 원장에서는 포트폴리오 전체 평가액이다.
             crate::graph_runtime::state::sync_account_equity(
-                &mut row,
-                Some(cash + position_qty as f64 * close),
+                &mut self.row,
+                Some(*cash + self.position_qty as f64 * close + others_value),
             );
         } else {
-            sync_builtin_state_from_price(&mut row, None);
+            sync_builtin_state_from_price(&mut self.row, None);
         }
         let submission_date = super::data_loader::bar_trading_date(req, candle.ts)?;
-        if submission_date != daily_date { daily_date = submission_date; daily_buys = 0; }
-        let regime = regimes.as_ref().map(|r| r[index]);
+        if submission_date != self.daily_date {
+            self.daily_date = submission_date;
+            self.daily_buys = 0;
+        }
+        let regime = self.regimes.as_ref().map(|r| r[index]);
         let bull = regime.and_then(|r| r.bull);
-        let protect_outcome = protection::on_bar(&protect_config, &mut protect_state,
-            LedgerView { qty: position_qty, cost: position_cost, scale },
-            BarInput { ts: candle.ts, settled_at, close, bull });
+        let protect_outcome = protection::on_bar(
+            &self.protect_config,
+            &mut self.protect_state,
+            LedgerView { qty: self.position_qty, cost: self.position_cost, scale },
+            BarInput { ts: candle.ts, settled_at, close, bull },
+        );
         #[cfg(not(test))]
         let _ = &protect_outcome;
         #[cfg(test)]
-        let raw_signal = raw_strategy_signal(graph_plan, &row, history, series_context, &fundamentals);
+        let raw_signal = raw_strategy_signal(self.graph_plan, &self.row, history, self.series_context, &fundamentals);
         #[cfg(test)]
-        let trades_before = stats.trades.len();
+        let trades_before = self.stats.trades.len();
         let mut blocked = None::<&str>;
         let mut graph_post_fill_state_updates = BTreeMap::new();
         let mut graph_size = GraphOrderSize::Full;
         let mut graph_position_adjustment = false;
         // U8: domestic stored minutes use interval-end labels; US minutes use
         // interval-start labels. Both clocks use the bar end, without calendar proof.
-        let local_minutes = session_definition
+        let local_minutes = self
+            .session_definition
             .and_then(|definition| definition.local_minutes(settled_at).ok());
+        let graph_plan = self.graph_plan;
         let priority_exit = graph_plan.and_then(|plan|
-            plan.risk.policy.priority_exit(position_qty, close, local_minutes));
-        let protection_exit = protect_state.latch_reason.filter(|_| protect_state.latched && position_qty > 0).map(|r| r.as_str());
+            plan.risk.policy.priority_exit(self.position_qty, close, local_minutes));
+        let protection_exit = self.protect_state.latch_reason
+            .filter(|_| self.protect_state.latched && self.position_qty > 0)
+            .map(|r| r.as_str());
         let forced_reason = priority_exit.or(protection_exit);
         let mut signal = if let Some(reason) = forced_reason {
             strategy::SignalResult { code:symbol.into(), name:symbol.into(), action:Action::Sell, strength:-1.0, reason:reason.into() }
         } else if let Some(plan) = graph_plan {
+            let session_definition = self.session_definition;
             let context = session_definition.and_then(|definition| {
                 // Intraday: the real bar settlement is the evaluation clock, so
                 // a boundary fires only on the bar that actually reaches it.
@@ -431,20 +822,20 @@ pub(crate) fn run_single_symbol(
             let graph_signal = if let Some(context) = context.as_ref() {
                 evaluate_graph_plan_with_session_context(
                     plan,
-                    &row,
+                    &self.row,
                     history,
-                    series_context,
+                    self.series_context,
                     &fundamentals,
                     context,
                 )
             } else {
                 // Private unit callers predating N2 have no wire request to
                 // validate. The HTTP product path rejects an absent session.
-                evaluate_graph_plan_with_context(plan, &row, history, series_context, &fundamentals)
+                evaluate_graph_plan_with_context(plan, &self.row, history, self.series_context, &fundamentals)
             }
             .map_err(|err| format!("GRAPH_RUNTIME_ERROR: {symbol} {candle_day}: {err}"))?;
             if !graph_signal.immediate_state_updates.is_empty() {
-                apply_graph_state_updates(&mut row, &graph_signal.immediate_state_updates);
+                apply_graph_state_updates(&mut self.row, &graph_signal.immediate_state_updates);
             }
             graph_post_fill_state_updates = graph_signal.post_fill_state_updates;
             graph_size = graph_signal.size;
@@ -462,9 +853,9 @@ pub(crate) fn run_single_symbol(
                 reason: graph_signal.reason,
             }
         } else {
-            strategy::evaluate(symbol, history, buy, sell)
+            strategy::evaluate(symbol, history, self.buy, self.sell)
         };
-        let full_risk_exit = matches!(signal.reason.as_str(), "STOP_LOSS" | "BREAK_EVEN" | "TIME_STOP");
+        let full_risk_exit = matches!(signal.reason.as_str(), "STOP_LOSS" | "BREAK_EVEN" | "TRAILING_STOP" | "TIME_STOP" | "TIME_WINDOW_GUARD");
         if full_risk_exit { graph_size = GraphOrderSize::Full; }
         // Ordinary graph exits honor the WTS job auto_sell gate. The official
         // terminal-position policy below remains an independent forced event.
@@ -477,293 +868,130 @@ pub(crate) fn run_single_symbol(
         }) {
             signal.action = Action::Hold;
         }
+        if matches!(signal.action, Action::Buy) && !self.order_window_open(candle.ts) {
+            signal.action = Action::Hold;
+        }
         // ROAD-BT-5: an official terminal observation plus absence from the
         // current LS master is an explicit portfolio event.  Never carry the
         // stale last price beyond that day; liquidate an existing position and
         // refuse a fresh same-day entry.  Ordinary backtests still preserve the
         // legacy "open position stays valued" contract at the requested end.
-        if terminal_day.as_deref() == Some(candle_day.as_str()) {
-            signal.action = if position_qty > 0 {
+        let terminal_liquidation = self.terminal_day.as_deref() == Some(candle_day.as_str());
+        if terminal_liquidation {
+            signal.action = if self.position_qty > 0 {
                 Action::Sell
             } else {
                 Action::Hold
             };
+            // 같은 봉의 STOP_LOSS 와 섞이지 않도록 사유를 명시한다. 시가 갭 체결은
+            // STOP_LOSS 사유에만 허용되므로, 상장폐지 청산은 종가 기준이다.
+            if matches!(signal.action, Action::Sell) {
+                signal.reason = "TERMINAL_LIQUIDATION".into();
+            }
             graph_size = GraphOrderSize::Full;
             graph_position_adjustment = false;
         }
 
         if matches!(signal.action, Action::Buy) {
-            if protect_state.latched { signal.action = Action::Hold; }
-            else if daily_limit.is_some_and(|limit| daily_buys >= limit) {
+            if self.protect_state.latched { signal.action = Action::Hold; }
+            else if self.daily_limit.is_some_and(|limit| self.daily_buys >= limit) {
                 signal.action = Action::Hold;
                 blocked = Some("DAILY_BUY_LIMIT");
             }
         }
+        let mut bar = BarState { candle, close, candle_day: candle_day.clone(), local_minutes, filled_qty: 0 };
         match signal.action {
             // A `Full` buy only opens a flat position (legacy semantics). A
             // fractional/absolute buy is a `scale_in` and may add to an open one.
-            Action::Buy if close > 0.0 && (position_qty == 0 || graph_position_adjustment) => {
-                // 체결가는 호가 단위에 맞아떨어져야 한다. 수량 계산도
-                // 원종가가 아니라 실제 체결가 기준이어야 자금이 맞는다.
-                let reference_price = if req.fill_model == "order_book" {
+            Action::Buy if close > 0.0 && (self.position_qty == 0 || graph_position_adjustment)
+                && !(req.fill_model == "order_book" && book.is_none()) => {
+                // 체결가는 호가 단위에 맞아떨어져야 한다. 수량 계산도 원종가가 아니라
+                // 실제 체결가 기준이어야 자금이 맞는다.
+                let order_book = req.fill_model == "order_book";
+                let reference_price = if order_book {
                     book.and_then(|snapshot| {
                         book_fill(&snapshot.asks, 1, true).map(|(_, price)| price)
                     })
                     .unwrap_or(0.0)
                 } else {
-                    market_fill_price(close, req.slippage, true, req.is_us(), fill_tick(close)?)
+                    market_fill_price(close, req.slippage, true, req.is_us(), self.fill_tick(&candle_day, close)?)
                 };
                 let fill = ledger_price(reference_price, scale) as f64 / scale as f64;
                 let unit_cost = fill * (1.0 + req.commission_rate_for(symbol)?);
                 let affordable = if unit_cost > 0.0 {
-                    (cash / unit_cost).floor() as i64
+                    (*cash / unit_cost).floor() as i64
                 } else {
                     0
                 };
-                let base = episode_base_qty(&row, affordable);
-                // 단계별 사이징(scale_in/scale_out)이 있으면 그쪽이 더
-                // 구체적이라 우선한다. 없을 때만 전략 기본값을 쓴다.
+                let base = episode_base_qty(&self.row, affordable);
+                let equity = *cash + self.position_qty as f64 * close + others_value;
+                // 단계별 사이징(scale_in/scale_out)이 있으면 그쪽이 더 구체적이라
+                // 우선한다. 없을 때만 전략 기본값을 쓴다.
                 let mut qty = if graph_size == GraphOrderSize::Full {
                     match strategy_sizing {
-                        Some(rule) => {
-                            let equity = cash + position_qty as f64 * close;
-                            resolve_strategy_sizing(
-                                rule,
-                                equity,
-                                cash,
-                                unit_cost,
-                                affordable,
-                                strategy_stop_loss_pct,
-                            )
+                        Some(rule) => resolve_strategy_sizing(
+                            rule,
+                            equity,
+                            *cash,
+                            unit_cost,
+                            affordable,
+                            strategy_stop_loss_pct,
+                        ),
+                        None => {
+                            let mut shares = resolve_buy_shares(graph_size, affordable, base, self.position_qty);
+                            // 공유 현금에서 첫 종목이 현금 전부를 독식하지 않도록 종목당
+                            // 목표 평가액(총자산 ÷ 종목 수)까지만 신규 진입한다.
+                            if let Some(ctx) = shared.filter(|_| unit_cost > 0.0) {
+                                let sleeve = equity / ctx.symbol_count.max(1) as f64;
+                                let room = (sleeve - self.position_qty as f64 * close).max(0.0);
+                                shares = shares.min((room / unit_cost).floor() as i64);
+                            }
+                            shares
                         }
-                        None => resolve_buy_shares(graph_size, affordable, base, position_qty),
                     }
                 } else {
-                    resolve_buy_shares(graph_size, affordable, base, position_qty)
+                    resolve_buy_shares(graph_size, affordable, base, self.position_qty)
                 };
                 if let Some(cap) = graph_plan.and_then(|p| p.risk.policy.max_position_size) {
-                    let equity = cash + position_qty as f64 * close;
-                    let remaining = (equity * cap - position_qty as f64 * close).max(0.0);
+                    let remaining = (equity * cap - self.position_qty as f64 * close).max(0.0);
                     qty = qty.min((remaining / unit_cost).floor().max(0.0) as i64);
                 }
-                if let Some(cap) =
-                    participation_cap(candle.volume, req.max_volume_participation_pct)
-                {
-                    qty = qty.min(cap);
-                }
-                if req.fill_model == "order_book" {
-                    match book.and_then(|snapshot| book_fill(&snapshot.asks, qty, true)) {
-                        Some((book_qty, book_vwap)) => {
-                            qty = qty.min(book_qty);
-                            // Use the actual depth-weighted price. The book is
-                            // already executable liquidity; candle slippage is
-                            // not layered on top a second time.
-                            if qty > 0 {
-                                let fill = ledger_price(book_vwap, scale) as f64 / scale as f64;
-                                let gross_units = ledger_price(fill, scale) * qty;
-                    let gross = gross_units as f64 / scale as f64;
-                                let fee_units = ledger_charge(gross_units, req.commission_rate_for(symbol)?);
-                                let fee = fee_units as f64 / scale as f64;
-                                let total = (gross_units + fee_units) as f64 / scale as f64;
-                                if total <= cash {
-                                    cash -= total;
-                                    let previous_qty = row.strategy_qty.unwrap_or_default();
-                                    position_qty += qty;
-                                    position_cost += gross_units + fee_units;
-                                    daily_buys += 1;
-                                    if protect_config.enabled() { protection::on_fill(&mut protect_state, FillSide::Buy, position_qty, fill, previous_qty == 0); }
-                                    row.strategy_qty = Some(position_qty as u64);
-                                    row.strategy_cost_amount =
-                                        Some(position_cost as u64);
-                                    row.strategy_avg_entry_price =
-                                        Some(position_cost as f64 / (position_qty as f64 * scale as f64));
-                                    sync_builtin_state_from_fill(
-                                        &mut row,
-                                        crate::strategy_runtime_types::Side::Buy,
-                                        previous_qty,
-                                        close,
-                                    );
-                                    apply_graph_state_updates(
-                                        &mut row,
-                                        &graph_post_fill_state_updates,
-                                    );
-                                    stats.fees += fee;
-                                    stats.turnover += gross;
-                                    stats.trades.push(TradeInfo {
-                        reason: signal.reason.clone(),
-                                        symbol: symbol.to_string(),
-                                        direction: "Buy".to_string(),
-                                        fee: round2(fee),
-                                        quantity: qty,
-                                        price: round4(fill),
-                                        time: trade_time_string_for_market(
-                                            candle.ts,
-                                            candle_interval,
-                                            req.is_us(),
-                                        ),
-                                        profit: None,
-                                        profit_percent: None,
-                                    });
-                                }
-                            }
-                        }
-                        None => qty = 0,
+                if qty > 0 {
+                    if let Some((qty, price)) = self.finalize_buy(&bar, qty, *cash, reference_price)? {
+                        let reason = signal.reason.clone();
+                        self.apply_buy(&mut bar, qty, price, &reason, &graph_post_fill_state_updates, cash, true)?;
                     }
-                }
-                if qty > 0 && req.fill_model != "order_book" {
-                    // 슬리피지는 체결가에 이미 반영됐다 — 여기서 또 빼면 이중 계상이다.
-                    let gross_units = ledger_price(fill, scale) * qty;
-                    let gross = gross_units as f64 / scale as f64;
-                    // 수수료는 **원 미만 절사** — KRX 실무와 같다. 소수를
-                    // 남기면 f64(Rust)와 decimal(LEAN)의 반올림 잔차가
-                    // 거래마다 쌓여, 수백 거래 뒤 `floor(현금 ÷ 주당비용)`
-                    // 경계에서 1주가 갈렸다(619거래 중 4건 실측). 절사하면
-                    // 현금이 정수로 유지되어 잔차가 원천적으로 없다.
-                    let fee_units = ledger_charge(gross_units, req.commission_rate_for(symbol)?);
-                    let fee = fee_units as f64 / scale as f64;
-                    let total = (gross_units + fee_units) as f64 / scale as f64;
-                    cash -= total;
-                    let previous_qty = row.strategy_qty.unwrap_or_default();
-                    position_qty += qty;
-                    position_cost += gross_units + fee_units;
-                                    daily_buys += 1;
-                                    if protect_config.enabled() { protection::on_fill(&mut protect_state, FillSide::Buy, position_qty, fill, previous_qty == 0); }
-                    row.strategy_qty = Some(position_qty as u64);
-                    row.strategy_cost_amount = Some(position_cost as u64);
-                    row.strategy_avg_entry_price = Some(position_cost as f64 / (position_qty as f64 * scale as f64));
-                    row.strategy_peak_price = Some(
-                        row.strategy_peak_price
-                            .map(|value| value.max(close))
-                            .unwrap_or(close),
-                    );
-                    row.strategy_trough_price = Some(
-                        row.strategy_trough_price
-                            .map(|value| value.min(close))
-                            .unwrap_or(close),
-                    );
-                    sync_builtin_state_from_fill(
-                        &mut row,
-                        crate::strategy_runtime_types::Side::Buy,
-                        previous_qty,
-                        close,
-                    );
-                    apply_graph_state_updates(&mut row, &graph_post_fill_state_updates);
-                    stats.fees += fee;
-                    stats.turnover += gross;
-                    stats.trades.push(TradeInfo {
-                        reason: signal.reason.clone(),
-                        symbol: symbol.to_string(),
-                        direction: "Buy".to_string(),
-                                        fee: round2(fee),
-                        quantity: qty,
-                        // 원종가가 아니라 **실제 체결가**를 남긴다 — 종가를 적으면
-                        // 거래 내역만 보고는 슬리피지가 반영됐는지 알 수 없다.
-                        price: round4(fill),
-                        time: trade_time_string_for_market(candle.ts, candle_interval, req.is_us()),
-                        profit: None,
-                        profit_percent: None,
-                    });
                 }
             }
-            Action::Sell if position_qty > 0 && close > 0.0 => {
-                let base = episode_base_qty(&row, position_qty);
-                let mut qty = resolve_sell_shares(graph_size, position_qty, base);
-                if forced_reason.is_none() && !full_risk_exit { qty = protection::bull_sell_qty(&protect_config, bull, position_qty, qty); }
-                if let Some(cap) =
-                    participation_cap(candle.volume, req.max_volume_participation_pct)
-                {
-                    qty = qty.min(cap);
+            // 호가 체결인데 그 봉의 호가 스냅샷이 없으면 미체결로 두고 건수를 센다.
+            Action::Buy if close > 0.0 && (self.position_qty == 0 || graph_position_adjustment) => {
+                self.stats.missing_book_snapshot_signals += 1;
+            }
+            Action::Sell if self.position_qty > 0 && close > 0.0 => {
+                let base = episode_base_qty(&self.row, self.position_qty);
+                let mut qty = resolve_sell_shares(graph_size, self.position_qty, base);
+                if forced_reason.is_none() && !full_risk_exit && !terminal_liquidation {
+                    qty = protection::bull_sell_qty(&self.protect_config, bull, self.position_qty, qty);
                 }
-                let mut book_vwap = None;
-                if req.fill_model == "order_book" {
-                    match book.and_then(|snapshot| book_fill(&snapshot.bids, qty, false)) {
-                        Some((book_qty, price)) => {
-                            qty = qty.min(book_qty);
-                            book_vwap = Some(price);
-                        }
-                        None => qty = 0,
-                    }
-                }
-                if qty > 0 {
-                    // Priority exits use the current completed-bar close; an
-                    // ordinary stop's earlier opening gap cannot price them.
-                    let stop_reference = graph_plan
-                        .filter(|_| priority_exit.is_none())
-                        .and_then(|plan| plan.risk.stop_loss_pct)
-                        .filter(|pct| pct.is_finite() && *pct > 0.0)
-                        .and_then(|pct| {
-                            row.strategy_avg_entry_price
-                                .map(|entry| entry * (1.0 - pct / 100.0))
-                        })
-                        .filter(|stop| {
-                            candle.open.is_finite() && candle.open > 0.0 && candle.open < *stop
-                        })
-                        .map(|_| candle.open)
-                        .unwrap_or(close);
-                    let sell_tick = fill_tick(stop_reference)?;
-                    let fill = book_vwap.unwrap_or_else(|| {
-                        market_fill_price(stop_reference, req.slippage, false, req.is_us(), sell_tick)
-                    });
-                    let fill = ledger_price(fill, scale) as f64 / scale as f64;
-                    let gross_units = ledger_price(fill, scale) * qty;
-                    let gross = gross_units as f64 / scale as f64;
-                    // 수수료·거래세 **각각** 원 미만 절사(KRX 실무). 매도세는 종목의
-                    // 체결일 기간표(ETF·ETN 0), 미장은 거래세 대신 SEC·TAF(센트 올림).
-                    let fee_units = ledger_charge(gross_units, req.commission_rate_for(symbol)?);
-                    let trading_date = format!("{}-{}-{}", &candle_day[..4], &candle_day[4..6], &candle_day[6..]);
-                    let tax_units = req.sell_charge_units(symbol, &trading_date, gross_units, qty, scale)?;
-                    let fee = fee_units as f64 / scale as f64;
-                    let tax = tax_units as f64 / scale as f64;
-                    let net_units = gross_units - fee_units - tax_units;
-                    let net = net_units as f64 / scale as f64;
-                    cash += net;
-                    // Cost basis of the portion being sold, proportional to holding.
-                    let cost_units_sold = sold_cost(position_cost, qty, position_qty);
-                    let cost_basis_sold = cost_units_sold as f64 / scale as f64;
-                    let profit = (net_units - cost_units_sold) as f64 / scale as f64;
-                    let profit_percent = percent_change(cost_basis_sold, net);
-                    let previous_qty = row.strategy_qty.unwrap_or_default();
-                    stats.fees += fee + tax;
-                    stats.turnover += gross;
-                    stats.realized_profits.push(profit);
-                    stats.realized_profit_percents.push(profit_percent);
-                    stats.trades.push(TradeInfo {
-                        reason: signal.reason.clone(),
-                        symbol: symbol.to_string(),
-                        direction: "Sell".to_string(),
-                        fee: round2(fee + tax),
-                        quantity: qty,
-                        price: round4(fill),
-                        time: trade_time_string_for_market(candle.ts, candle_interval, req.is_us()),
-                        profit: Some(round2(profit)),
-                        profit_percent: Some(round2(profit_percent)),
-                    });
-                    if qty < position_qty && graph_post_fill_state_updates.get("entry_time").is_some_and(serde_json::Value::is_null) {
-                        graph_post_fill_state_updates.remove("entry_time");
-                    }
-                    position_qty -= qty;
-                    position_cost -= cost_units_sold;
-                    if protect_config.enabled() { protection::on_fill(&mut protect_state, FillSide::Sell, position_qty, fill, false); }
-                    protection::settle_latch(&mut protect_state, position_qty, 0);
-                    if position_qty == 0 {
-                        position_cost = 0;
-                        row.strategy_qty = Some(0);
-                        row.strategy_cost_amount = Some(0);
-                        row.strategy_avg_entry_price = None;
-                        row.strategy_peak_price = None;
-                        row.strategy_trough_price = None;
-                    } else {
-                        row.strategy_qty = Some(position_qty as u64);
-                        row.strategy_cost_amount = Some(position_cost as u64);
-                        row.strategy_avg_entry_price = Some(position_cost as f64 / (position_qty as f64 * scale as f64));
-                    }
-                    sync_builtin_state_from_fill(
-                        &mut row,
-                        crate::strategy_runtime_types::Side::Sell,
-                        previous_qty,
-                        close,
-                    );
-                    apply_graph_state_updates(&mut row, &graph_post_fill_state_updates);
+                // Priority exits use the current completed-bar close; an ordinary
+                // stop's earlier opening gap cannot price them. Only a STOP_LOSS
+                // exit may fill at the bar's open when it gapped through the stop.
+                let stop_reference = graph_plan
+                    .filter(|_| priority_exit.is_none() && signal.reason == "STOP_LOSS")
+                    .and_then(|plan| plan.risk.stop_loss_pct)
+                    .filter(|pct| pct.is_finite() && *pct > 0.0)
+                    .and_then(|pct| {
+                        self.row.strategy_avg_entry_price
+                            .map(|entry| entry * (1.0 - pct / 100.0))
+                    })
+                    .filter(|stop| {
+                        candle.open.is_finite() && candle.open > 0.0 && candle.open < *stop
+                    })
+                    .map(|_| candle.open)
+                    .unwrap_or(close);
+                if let Some((qty, price)) = self.finalize_sell(&bar, qty, stop_reference)? {
+                    let reason = signal.reason.clone();
+                    self.apply_sell(&mut bar, qty, price, &reason, &mut graph_post_fill_state_updates, cash)?;
                 }
             }
             _ => {}
@@ -771,32 +999,158 @@ pub(crate) fn run_single_symbol(
         #[cfg(test)]
         {
             use serde_json::json;
-            let order = stats.trades.get(trades_before).map(|trade| {
+            let order = self.stats.trades.get(trades_before).map(|trade| {
                 let reason = if forced_reason.is_some() || full_risk_exit { trade.reason.as_str() }
                     else if trade.direction == "Buy" { if graph_position_adjustment { "SCALE_IN" } else { "ENTRY" } }
                     else if graph_position_adjustment { "SCALE_OUT" } else { "GENERAL_SELL" };
                 json!({"side": if trade.direction == "Buy" {"BUY"} else {"SELL"}, "qty":trade.quantity, "reason":reason})
             });
             let mut trace = json!({"bar":index,"ts":candle.ts,"close":close,
-                "bull": if protect_config.regime.is_none() { serde_json::Value::Null } else { bull.map_or(json!("not_ready"), |b| json!(b)) },
+                "bull": if self.protect_config.regime.is_none() { serde_json::Value::Null } else { bull.map_or(json!("not_ready"), |b| json!(b)) },
                 "protect":{"peak":protect_outcome.peak,"trail_armed":protect_outcome.trail_armed,"protect_armed":protect_outcome.protect_armed,
                     "trail_line":protect_outcome.trail_line,"protect_line":protect_outcome.protect_line,"L":protect_outcome.exit_level,
                     "L_source":protect_outcome.exit_level_source,"latched":protect_outcome.latched},
                 "signal":raw_signal,"order":order,"blocked":blocked,
-                "after":{"qty":position_qty,"cost":position_cost,"avg":LedgerView{qty:position_qty,cost:position_cost,scale}.average(),"protect_peak":protect_state.peak},
-                "daily_buys": daily_limit.map(|_| daily_buys)});
+                "after":{"qty":self.position_qty,"cost":self.position_cost,"avg":LedgerView{qty:self.position_qty,cost:self.position_cost,scale}.average(),"protect_peak":self.protect_state.peak},
+                "daily_buys": self.daily_limit.map(|_| self.daily_buys)});
             if let Some(regime) = regime {
                 trace["regime_inputs"] = json!({"rsi":regime.rsi,"rsi_min_lookback":regime.rsi_min_lookback,"ema":regime.ema});
             }
-            stats.trace.push(trace);
+            self.stats.trace.push(trace);
         }
         #[cfg(not(test))]
         let _ = blocked;
-        let equity = cash + position_qty as f64 * close;
-        curve.insert(
-            candle_time_key_for_market(candle.ts, candle_interval, req.is_us()),
-            equity,
-        );
+        self.bar = Some(bar);
+        Ok(StepOutcome::Stepped)
+    }
+
+    /// 리밸런싱 대상 판정: 이 시각에 봉을 처리했고 아직 진행 중인 종목.
+    fn rebalance_bar(&self, ts: i64) -> Option<&BarState> {
+        if self.done {
+            return None;
+        }
+        self.bar.as_ref().filter(|bar| bar.candle.ts == ts && bar.close > 0.0)
+    }
+
+    pub(super) fn mark_units(&self) -> i64 {
+        ledger_price(self.last_close, self.scale)
+    }
+
+    /// 보유 중이고 이 시각 봉이 있을 때, 평가액이 목표를 1주 이상 넘는 만큼 매도한다.
+    pub(super) fn rebalance_sell(&mut self, ts: i64, target_units: i128, cash: &mut f64) -> Result<(), String> {
+        let Some(mut bar) = self.rebalance_bar(ts).cloned() else { return Ok(()) };
+        if self.position_qty <= 0 {
+            return Ok(());
+        }
+        let mark = i128::from(ledger_price(bar.close, self.scale));
+        if mark <= 0 {
+            return Ok(());
+        }
+        let excess = i128::from(self.position_qty) * mark - target_units;
+        let qty = ((excess / mark) as i64).min(self.position_qty);
+        if qty < 1 {
+            return Ok(());
+        }
+        if let Some((qty, price)) = self.finalize_sell(&bar, qty, bar.close)? {
+            let mut none = BTreeMap::new();
+            self.apply_sell(&mut bar, qty, price, "REBALANCE_SELL", &mut none, cash)?;
+        }
+        self.bar = Some(bar);
+        Ok(())
+    }
+
+    /// 보유 중이고 금지 조건(보호 래치·상장폐지·진입창 밖·`max_position_size`)에
+    /// 걸리지 않을 때, 평가액이 목표에 1주 이상 모자란 만큼 추가 매수한다.
+    pub(super) fn rebalance_buy(
+        &mut self,
+        ts: i64,
+        target_units: i128,
+        cash: &mut f64,
+        total_equity: f64,
+    ) -> Result<(), String> {
+        let Some(mut bar) = self.rebalance_bar(ts).cloned() else { return Ok(()) };
+        if self.position_qty <= 0 || self.protect_state.latched || !self.order_window_open(ts) {
+            return Ok(());
+        }
+        if self.terminal_day.as_deref().is_some_and(|terminal| bar.candle_day.as_str() >= terminal) {
+            return Ok(());
+        }
+        if self.daily_limit.is_some_and(|limit| self.daily_buys >= limit) {
+            return Ok(());
+        }
+        if let Some(plan) = self.graph_plan {
+            if (plan.risk.policy.entry_after.is_some() || plan.risk.policy.entry_before.is_some())
+                && bar.local_minutes.is_none_or(|minutes| !plan.risk.policy.entry_open(minutes))
+            {
+                return Ok(());
+            }
+        }
+        let scale = self.scale;
+        let mark = i128::from(ledger_price(bar.close, scale));
+        if mark <= 0 {
+            return Ok(());
+        }
+        let reference_price = if self.req.fill_model == "order_book" {
+            match self.book_at(ts).and_then(|snapshot| book_fill(&snapshot.asks, 1, true).map(|(_, price)| price)) {
+                Some(price) => price,
+                None => {
+                    self.stats.missing_book_snapshot_signals += 1;
+                    return Ok(());
+                }
+            }
+        } else {
+            let tick = self.fill_tick(&bar.candle_day, bar.close)?;
+            market_fill_price(bar.close, self.req.slippage, true, self.req.is_us(), tick)
+        };
+        let fill = ledger_price(reference_price, scale) as f64 / scale as f64;
+        let unit_cost = fill * (1.0 + self.req.commission_rate_for(self.symbol)?);
+        if unit_cost <= 0.0 {
+            return Ok(());
+        }
+        let deficit = target_units - i128::from(self.position_qty) * mark;
+        let mut qty = ((deficit / mark) as i64).min((*cash / unit_cost).floor() as i64);
+        if let Some(cap) = self.graph_plan.and_then(|p| p.risk.policy.max_position_size) {
+            let remaining = (total_equity * cap - self.position_qty as f64 * bar.close).max(0.0);
+            qty = qty.min((remaining / unit_cost).floor().max(0.0) as i64);
+        }
+        if qty < 1 {
+            return Ok(());
+        }
+        if let Some((qty, price)) = self.finalize_buy(&bar, qty, *cash, reference_price)? {
+            let none = BTreeMap::new();
+            self.apply_buy(&mut bar, qty, price, "REBALANCE_BUY", &none, cash, false)?;
+        }
+        self.bar = Some(bar);
+        Ok(())
+    }
+}
+
+pub(crate) fn run_single_symbol(
+    symbol: &str,
+    initial_cash: f64,
+    candles: &[Candle],
+    buy: Option<&Condition>,
+    sell: Option<&Condition>,
+    graph_plan: Option<&RuntimeGraphPlan>,
+    series_context: Option<&RuntimeSeriesContext>,
+    session_definition: Option<&crate::session_evaluation::SessionDefinition>,
+    req: &RunRequest,
+    candle_interval: CandleInterval,
+) -> Result<(BTreeMap<i64, f64>, SymbolStats), String> {
+    let mut sim = SymbolSim::new(
+        symbol, candles, buy, sell, graph_plan, series_context, session_definition, req, candle_interval,
+    );
+    let mut cash = initial_cash;
+    let mut curve = BTreeMap::new();
+    for index in 0..candles.len() {
+        match sim.step(index, &mut cash, None)? {
+            StepOutcome::Done => break,
+            StepOutcome::Skipped => continue,
+            StepOutcome::Stepped => {}
+        }
+        let candle = candles[index];
+        let equity = cash + sim.position_qty as f64 * candle.close.max(0.0);
+        curve.insert(curve_epoch_key(candle.ts, candle_interval), equity);
     }
 
     // 기간 종료 시 잔여 포지션은 **청산하지 않는다.**
@@ -807,11 +1161,120 @@ pub(crate) fn run_single_symbol(
     // 한 건 더 잡혀 두 엔진 비교가 막혔다.
     //
     // 위 루프가 봉마다 `cash + 잔여수량 × 종가` 를 곡선에 넣으므로 미청산
-    // 포지션의 평가금액은 이미 `final_capital` 에 들어 있다. 여기서 곡선
-    // 마지막 값을 `cash` 로 덮어쓰던 것도 함께 없앤다.
-    let _ = last_ts;
+    // 포지션의 평가금액은 이미 `final_capital` 에 들어 있다.
+    Ok((curve, sim.stats))
+}
 
-    Ok((curve, stats))
+/// 반올림 전 정수 원장 회계 점검용 스냅샷(`B5-4`).
+#[derive(Debug, Clone, Default)]
+pub(super) struct LedgerAudit {
+    pub initial_cash_units: i128,
+    pub final_cash_units: i128,
+    pub realized_net_pnl_units: i128,
+    /// 종목별 `(수량, 평가 단가 단위, 잔여 원가 단위)`.
+    pub holdings: Vec<(i64, i64, i64)>,
+}
+
+impl LedgerAudit {
+    /// `final_cash + Σ qty·mark - (initial + Σ realized + Σ (qty·mark - cost))`. 항상 0 이어야 한다.
+    pub(super) fn residual(&self) -> i128 {
+        let marked: i128 = self.holdings.iter().map(|(qty, mark, _)| i128::from(*qty) * i128::from(*mark)).sum();
+        let unrealized: i128 = self
+            .holdings
+            .iter()
+            .map(|(qty, mark, cost)| i128::from(*qty) * i128::from(*mark) - i128::from(*cost))
+            .sum();
+        (self.final_cash_units + marked)
+            - (self.initial_cash_units + self.realized_net_pnl_units + unrealized)
+    }
+}
+
+pub(super) struct LedgerOutcome {
+    pub curve: BTreeMap<i64, f64>,
+    /// `req.symbols` 순서의 종목별 통계.
+    pub stats: Vec<SymbolStats>,
+    pub audit: LedgerAudit,
+}
+
+/// 모든 종목이 단일 현금 풀을 공유하는 통합 타임스텝 원장(`equal_rebalance`).
+/// 요청 구간 안 모든 종목 봉 시각의 합집합을 오름차순으로 돌고, 한 시각 안에서는
+/// `req.symbols` 순서로 종목을 평가한 뒤 리밸런싱 시점이면 2패스(매도 → 매수)를 한다.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_portfolio_ledger<'a>(
+    req: &'a RunRequest,
+    candles_by_symbol: &'a std::collections::HashMap<String, Vec<Candle>>,
+    buy: Option<&'a Condition>,
+    sell: Option<&'a Condition>,
+    graph_plan: Option<&'a RuntimeGraphPlan>,
+    contexts: &[Option<&'a RuntimeSeriesContext>],
+    session_definition: Option<&'a crate::session_evaluation::SessionDefinition>,
+    candle_interval: CandleInterval,
+    every: usize,
+) -> Result<LedgerOutcome, String> {
+    let scale = ledger_scale(req.is_us());
+    let n = req.symbols.len();
+    let mut sims: Vec<SymbolSim<'a>> = req
+        .symbols
+        .iter()
+        .enumerate()
+        .map(|(i, symbol)| {
+            let candles = candles_by_symbol.get(symbol).map(Vec::as_slice).unwrap_or_default();
+            SymbolSim::new(symbol, candles, buy, sell, graph_plan, contexts[i], session_definition, req, candle_interval)
+        })
+        .collect();
+    let signal_start_ts = crate::backtester::data_loader::request_start_bound_ts(req).unwrap_or(i64::MIN);
+    let timeline: std::collections::BTreeSet<i64> = sims
+        .iter()
+        .flat_map(|sim| sim.candles.iter().map(|c| c.ts))
+        .filter(|ts| *ts >= signal_start_ts)
+        .collect();
+    let initial_cash_units = (req.initial_capital * scale as f64).round() as i128;
+    let mut cash_units = initial_cash_units;
+    let to_cash = |units: i128| units as f64 / scale as f64;
+    let mut curve = BTreeMap::new();
+    for (step_index, ts) in timeline.into_iter().enumerate() {
+        for i in 0..n {
+            let Some(index) = sims[i].index_at(ts) else { continue };
+            if sims[i].is_done() {
+                continue;
+            }
+            let others_value: f64 = sims
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, sim)| sim.position_qty as f64 * sim.last_close)
+                .sum();
+            let mut cash = to_cash(cash_units);
+            sims[i].step(index, &mut cash, Some(SharedContext { others_value, symbol_count: n }))?;
+            cash_units += sims[i].take_cash_delta_units();
+        }
+        if step_index > 0 && step_index % every.max(1) == 0 && n > 0 {
+            let total_units = cash_units
+                + sims.iter().map(|sim| i128::from(sim.position_qty) * i128::from(sim.mark_units())).sum::<i128>();
+            let target_units = total_units / n as i128;
+            for i in 0..n {
+                let mut cash = to_cash(cash_units);
+                sims[i].rebalance_sell(ts, target_units, &mut cash)?;
+                cash_units += sims[i].take_cash_delta_units();
+            }
+            for i in 0..n {
+                let mut cash = to_cash(cash_units);
+                let total_equity = cash + sims.iter().map(|sim| sim.position_qty as f64 * sim.last_close).sum::<f64>();
+                sims[i].rebalance_buy(ts, target_units, &mut cash, total_equity)?;
+                cash_units += sims[i].take_cash_delta_units();
+            }
+        }
+        let equity = to_cash(cash_units)
+            + sims.iter().map(|sim| sim.position_qty as f64 * sim.last_close).sum::<f64>();
+        curve.insert(curve_epoch_key(ts, candle_interval), equity);
+    }
+    let audit = LedgerAudit {
+        initial_cash_units,
+        final_cash_units: cash_units,
+        realized_net_pnl_units: sims.iter().map(|sim| sim.realized_net_pnl_units).sum(),
+        holdings: sims.iter().map(|sim| (sim.position_qty, sim.mark_units(), sim.position_cost)).collect(),
+    };
+    Ok(LedgerOutcome { curve, stats: sims.into_iter().map(|sim| sim.stats).collect(), audit })
 }
 
 #[cfg(test)]
@@ -1131,5 +1594,316 @@ strategy:
             &request, CandleInterval::Daily,
         ).unwrap_err();
         assert!(error.starts_with("CANDLE_TIMESTAMP_UNSUPPORTED"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod s2_ledger_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn day(n: i64) -> i64 {
+        chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
+            + n * 86_400
+    }
+
+    fn us_request(symbols: &[&str], capital: f64) -> RunRequest {
+        RunRequest {
+            market: "us".into(),
+            interval: "1d".into(),
+            symbols: symbols.iter().map(|s| s.to_string()).collect(),
+            start_date: "2024-01-02".into(),
+            end_date: "2024-01-31".into(),
+            initial_capital: capital,
+            ..Default::default()
+        }
+    }
+
+    fn bars(prices: &[f64], volume: f64) -> Vec<Candle> {
+        prices.iter().enumerate().map(|(i, p)| Candle::new(day(i as i64), *p, *p, *p, *p, volume)).collect()
+    }
+
+    fn condition(text: &str) -> Condition {
+        crate::dsl::parse_condition(text, crate::dsl::Logic::And).unwrap()
+    }
+
+    /// 항상 사려는 종목(A, 상시 신호)과 신호 조건 밖 종목(B)을 섞은 공유 현금 원장.
+    fn run_ledger(
+        req: &RunRequest,
+        data: Vec<(&str, Vec<Candle>)>,
+        buy: &Condition,
+        every: usize,
+    ) -> LedgerOutcome {
+        let map: HashMap<String, Vec<Candle>> = data.into_iter().map(|(s, c)| (s.to_string(), c)).collect();
+        let contexts = vec![None; req.symbols.len()];
+        run_portfolio_ledger(req, &map, Some(buy), None, None, &contexts, None, CandleInterval::Daily, every).unwrap()
+    }
+
+    #[test]
+    fn b5_full_entry_cannot_swallow_the_shared_cash_and_ledger_identity_is_exact() {
+        let req = us_request(&["AAA", "BBB"], 10_000.0);
+        let buy = condition("close > 0");
+        let out = run_ledger(
+            &req,
+            vec![
+                ("AAA", bars(&[100.0, 100.0, 150.0, 150.0], 1e6)),
+                ("BBB", bars(&[50.0, 50.0, 50.0, 50.0], 1e6)),
+            ],
+            &buy,
+            2,
+        );
+        let trades = |symbol: &str, direction: &str| -> Vec<(i64, String)> {
+            out.stats[if symbol == "AAA" { 0 } else { 1 }]
+                .trades.iter().filter(|t| t.direction == direction).map(|t| (t.quantity, t.reason.clone())).collect()
+        };
+        // Rule 1: each symbol enters with its own half of the equity, not all of it.
+        assert_eq!(trades("AAA", "Buy")[0].0, 50);
+        assert_eq!(trades("BBB", "Buy")[0].0, 100);
+        // Rule 2: day 2 rebalance sells A's excess and tops B up from the shared pool.
+        // total = 50*150 + 100*50 = 12_500 -> target 6_250: A sells 8 (1_200 cash),
+        // B can afford only 24 of the 25 missing shares.
+        assert_eq!(trades("AAA", "Sell"), vec![(8, "REBALANCE_SELL".to_string())]);
+        assert!(trades("BBB", "Buy").contains(&(24, "REBALANCE_BUY".to_string())));
+        // Rule 4: exact integer identity.
+        assert_eq!(out.audit.residual(), 0, "{:?}", out.audit);
+        assert_eq!(out.audit.holdings[0].0, 42);
+        assert_eq!(out.audit.holdings[1].0, 124);
+    }
+
+    #[test]
+    fn b5_rebalance_never_forces_an_unheld_symbol_and_charges_enter_the_identity() {
+        let mut req = us_request(&["AAA", "BBB"], 10_000.0);
+        req.commission_rate = 0.001;
+        req.tax_rate = 0.002;
+        // BBB never satisfies `close < 120`, so it is never held.
+        let buy = condition("close < 120");
+        let out = run_ledger(
+            &req,
+            vec![
+                ("AAA", bars(&[100.0, 100.0, 100.0, 110.0, 110.0], 1e6)),
+                ("BBB", bars(&[130.0, 130.0, 130.0, 130.0, 130.0], 1e6)),
+            ],
+            &buy,
+            1,
+        );
+        assert!(out.stats[1].trades.is_empty(), "unheld symbol must not be bought: {:?}", out.stats[1].trades);
+        assert_eq!(out.audit.holdings[1].0, 0);
+        // Half of the equity at most is invested in AAA (rule 1).
+        assert!(out.stats[0].trades[0].quantity <= 50);
+        // Sells pay fee + tax; the identity still closes to zero units.
+        assert!(out.stats[0].trades.iter().any(|t| t.direction == "Sell" && t.fee > 0.0));
+        assert_eq!(out.audit.residual(), 0, "{:?}", out.audit);
+    }
+
+    #[test]
+    fn b5_same_bar_fill_consumes_the_participation_cap_before_a_rebalance_buy() {
+        let mut req = us_request(&["AAA"], 10_000.0);
+        req.max_volume_participation_pct = Some(50.0);
+        let candles = bars(&[100.0], 100.0);
+        let buy = condition("close > 0");
+        let mut sim = SymbolSim::new("AAA", &candles, Some(&buy), None, None, None, None, &req, CandleInterval::Daily);
+        let mut cash = 10_000.0;
+        sim.step(0, &mut cash, Some(SharedContext { others_value: 0.0, symbol_count: 1 })).unwrap();
+        assert_eq!(sim.position_qty, 50, "participation cap is 50% of 100 shares");
+        // Remaining liquidity on that bar is 0, so a rebalance buy must not add more.
+        sim.rebalance_buy(candles[0].ts, 10_000_i128 * 1, &mut cash, 10_000.0).unwrap();
+        assert_eq!(sim.position_qty, 50);
+    }
+
+    #[test]
+    fn b6_order_book_buy_shrinks_to_the_largest_affordable_quantity_and_seeds_peak_trough() {
+        let mut req = us_request(&["AAA"], 1_000.0);
+        req.fill_model = "order_book".into();
+        let candles = bars(&[100.0], 1e6);
+        let key = candle_time_key_for_market(candles[0].ts, CandleInterval::Daily, true);
+        req.book_snapshots.insert(
+            "AAA".into(),
+            BTreeMap::from([(key, super::super::HistoricalBookSnapshot {
+                asks: vec![
+                    super::super::HistoricalBookLevel { price: 100.0, quantity: 3 },
+                    super::super::HistoricalBookLevel { price: 150.0, quantity: 10 },
+                ],
+                ..Default::default()
+            })]),
+        );
+        let buy = condition("close > 0");
+        let mut sim = SymbolSim::new("AAA", &candles, Some(&buy), None, None, None, None, &req, CandleInterval::Daily);
+        let mut cash = 1_000.0;
+        sim.step(0, &mut cash, None).unwrap();
+        // 3@100 + 4@150 = 900 fits; 8 shares would cost 1_050.
+        assert_eq!(sim.position_qty, 7);
+        assert!(cash >= 0.0 && cash < 150.0, "{cash}");
+        assert_eq!(sim.row.strategy_peak_price, Some(100.0));
+        assert_eq!(sim.row.strategy_trough_price, Some(100.0));
+        assert_eq!(sim.stats.missing_book_snapshot_signals, 0);
+    }
+
+    #[test]
+    fn b6_signal_bar_without_book_snapshot_is_counted() {
+        let mut req = us_request(&["AAA"], 1_000.0);
+        req.fill_model = "order_book".into();
+        // A snapshot exists, but only for another bar's key.
+        req.book_snapshots.insert("AAA".into(), BTreeMap::from([("other".to_string(), Default::default())]));
+        let candles = bars(&[100.0], 1e6);
+        let buy = condition("close > 0");
+        let mut sim = SymbolSim::new("AAA", &candles, Some(&buy), None, None, None, None, &req, CandleInterval::Daily);
+        let mut cash = 1_000.0;
+        sim.step(0, &mut cash, None).unwrap();
+        assert_eq!(sim.position_qty, 0);
+        assert_eq!(sim.stats.missing_book_snapshot_signals, 1);
+    }
+
+    fn stop_plan(exit: &str) -> RuntimeGraphPlan {
+        let yaml = format!(
+            "version: '1.2'\nmetadata: {{name: gap}}\nstrategy:\n  id: gap\n  entry:\n    conditions:\n      - {{indicator: volume, operator: less_than, value: 1500}}\n  exit:\n    conditions:\n      - {{indicator: volume, operator: greater_than, value: {exit}}}\nrisk: {{stop_loss: {{enabled: true, percent: 5}}}}\n"
+        );
+        let doc = crate::parser::parse_yaml_str(&yaml).unwrap();
+        let (_, _, plan) = crate::backtest_api::prepare_risk_strategy(&doc, &BTreeMap::new(), "1d", &Default::default(), "us").unwrap();
+        plan.unwrap()
+    }
+
+    fn gap_bars(close1: f64, volume1: f64) -> Vec<Candle> {
+        vec![
+            Candle::new(day(0), 100.0, 100.0, 100.0, 100.0, 1000.0),
+            Candle::new(day(1), 80.0, close1.max(80.0), 80.0_f64.min(close1), close1, volume1),
+        ]
+    }
+
+    fn sell_trade(candles: &[Candle], plan: &RuntimeGraphPlan, req: &RunRequest) -> TradeInfo {
+        let (_, stats) = run_single_symbol("AAA", 10_000.0, candles, None, None, Some(plan), None, None, req, CandleInterval::Daily).unwrap();
+        stats.trades.iter().find(|t| t.direction == "Sell").cloned().expect("a sell happened")
+    }
+
+    #[test]
+    fn b6_open_gap_fill_is_reserved_for_stop_loss_exits() {
+        let req = us_request(&["AAA"], 10_000.0);
+        let plan = stop_plan("1500");
+        // Stop 95 gapped through: open 80, close 90 -> STOP_LOSS fills at the open.
+        let stop = sell_trade(&gap_bars(90.0, 1000.0), &plan, &req);
+        assert_eq!(stop.reason, "STOP_LOSS");
+        assert_eq!(stop.price, 80.0);
+        // Same opening gap but the bar recovers and exits through the ordinary rule: close fill.
+        let ordinary = sell_trade(&gap_bars(100.0, 2000.0), &plan, &req);
+        assert_ne!(ordinary.reason, "STOP_LOSS");
+        assert_eq!(ordinary.price, 100.0);
+    }
+
+    #[test]
+    fn b6_terminal_liquidation_has_its_own_reason_and_fills_at_the_close() {
+        let mut req = us_request(&["AAA"], 10_000.0);
+        req.membership_evidence = vec![crate::master::PointInTimeMembershipEvidence {
+            symbol: "AAA".into(), status: "verified".into(), reason: String::new(), generation: None,
+            requested_start: "2024-01-02".into(), requested_end: "2024-01-31".into(), source: None,
+            first_observed_date: None, last_observed_date: Some("2024-01-03".into()),
+            terminal_position_policy: Some("liquidate_at_last_observed_close".into()),
+        }];
+        let plan = stop_plan("99999");
+        let terminal = sell_trade(&gap_bars(100.0, 1000.0), &plan, &req);
+        assert_eq!(terminal.reason, "TERMINAL_LIQUIDATION");
+        assert_eq!(terminal.price, 100.0);
+    }
+
+    fn et(hour: u32, minute: u32) -> i64 {
+        use chrono::TimeZone;
+        chrono_tz::America::New_York.with_ymd_and_hms(2024, 1, 8, hour, minute, 0).single().unwrap().timestamp()
+    }
+
+    fn four_session_bars() -> Vec<Candle> {
+        // premarket, regular, after and (Monday evening) daytime bar starts.
+        [et(4, 0), et(10, 0), et(16, 30), et(20, 0)]
+            .into_iter().map(|ts| Candle::new(ts, 100.0, 100.0, 100.0, 100.0, 1e6)).collect()
+    }
+
+    fn us_minute_request(window: Option<&str>) -> RunRequest {
+        RunRequest {
+            market: "us".into(), interval: "5m".into(), session: window.map(str::to_string),
+            symbols: vec!["AAA".into()], start_date: "2024-01-08".into(), end_date: "2024-01-09".into(),
+            initial_capital: 10_000.0, ..Default::default()
+        }
+    }
+
+    #[test]
+    fn book_snapshots_resolve_by_offset_key_with_a_naive_fallback_outside_the_dst_fold() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        let snapshot = |price: f64| super::super::HistoricalBookSnapshot {
+            asks: vec![super::super::HistoricalBookLevel { price, quantity: 1 }], ..Default::default()
+        };
+        // 11월 폴백 날(ET 01:30 이 두 번) + 평범한 날 + KR(옛 키는 UTC 벽시계).
+        let fold_edt = at("2026-11-01T05:30:00Z");
+        let fold_est = at("2026-11-01T06:30:00Z");
+        let plain = at("2026-03-04T15:00:00Z"); // 10:00 EST
+        let candles = vec![
+            Candle::new(fold_edt, 1.0, 1.0, 1.0, 1.0, 1e6),
+            Candle::new(fold_est, 1.0, 1.0, 1.0, 1.0, 1e6),
+            Candle::new(plain, 1.0, 1.0, 1.0, 1.0, 1e6),
+        ];
+        let mut req = us_minute_request(None);
+        req.book_snapshots.insert("AAA".into(), BTreeMap::from([
+            ("2026-11-01T01:30:00-04:00".to_string(), snapshot(10.0)),
+            ("2026-11-01T01:30:00-05:00".to_string(), snapshot(20.0)),
+            ("2026-03-04T10:00:00".to_string(), snapshot(30.0)), // 오프셋 없는 옛 키
+        ]));
+        let interval = CandleInterval::Minute(5);
+        let sim = SymbolSim::new("AAA", &candles, None, None, None, None, None, &req, interval);
+        let ask = |ts: i64| sim.book_at(ts).map(|b| b.asks[0].price);
+        assert_eq!(ask(fold_edt), Some(10.0));
+        assert_eq!(ask(fold_est), Some(20.0), "폴백 두 시각은 오프셋으로 구분된다");
+        assert_eq!(ask(plain), Some(30.0), "모호하지 않은 구간은 옛 naive 키로도 찾는다");
+        // 모호 구간의 naive 키는 어느 쪽에도 붙지 않는다.
+        req.book_snapshots.insert("AAA".into(), BTreeMap::from([("2026-11-01T01:30:00".to_string(), snapshot(99.0))]));
+        let sim = SymbolSim::new("AAA", &candles, None, None, None, None, None, &req, interval);
+        assert!(sim.book_at(fold_edt).is_none() && sim.book_at(fold_est).is_none());
+        // KR 옛 키는 UTC 벽시계, 새 키는 +09:00.
+        let mut kr = RunRequest { interval: "5m".into(), symbols: vec!["AAA".into()], ..Default::default() };
+        let kr_ts = at("2026-03-04T00:05:00Z");
+        kr.book_snapshots.insert("AAA".into(), BTreeMap::from([("2026-03-04T09:05:00+09:00".to_string(), snapshot(1.0))]));
+        let kr_candles = vec![Candle::new(kr_ts, 1.0, 1.0, 1.0, 1.0, 1e6)];
+        let sim = SymbolSim::new("AAA", &kr_candles, None, None, None, None, None, &kr, interval);
+        assert_eq!(sim.book_at(kr_ts).map(|b| b.asks[0].price), Some(1.0));
+        kr.book_snapshots.insert("AAA".into(), BTreeMap::from([("2026-03-04T00:05:00".to_string(), snapshot(2.0))]));
+        let sim = SymbolSim::new("AAA", &kr_candles, None, None, None, None, None, &kr, interval);
+        assert_eq!(sim.book_at(kr_ts).map(|b| b.asks[0].price), Some(2.0));
+    }
+
+    #[test]
+    fn bt106_entries_are_gated_to_the_selected_us_order_window_while_all_sessions_feed_the_run() {
+        let candles = four_session_bars();
+        let buy = condition("close > 0");
+        for (window, entry_bar) in [("premarket", 0), ("regular", 1), ("after", 2), ("daytime", 3)] {
+            let req = us_minute_request(Some(window));
+            let interval = req.candle_interval().unwrap();
+            let (curve, stats) = run_single_symbol("AAA", 10_000.0, &candles, Some(&buy), None, None, None, None, &req, interval).unwrap();
+            assert_eq!(curve.len(), 4, "{window}: every session bar is still processed");
+            let ordered: Vec<usize> = stats.trace.iter()
+                .filter(|row| !row["order"].is_null()).map(|row| row["bar"].as_u64().unwrap() as usize).collect();
+            assert_eq!(ordered, vec![entry_bar], "{window}");
+        }
+        // No window selected: the first bar is the entry, as before.
+        let req = us_minute_request(None);
+        let interval = req.candle_interval().unwrap();
+        let (_, stats) = run_single_symbol("AAA", 10_000.0, &candles, Some(&buy), None, None, None, None, &req, interval).unwrap();
+        assert_eq!(stats.trace.iter().position(|row| !row["order"].is_null()), Some(0));
+    }
+
+    #[test]
+    fn bt106_rebalance_buy_is_blocked_outside_the_selected_order_window() {
+        let candles = four_session_bars();
+        let buy = condition("close > 0");
+        let added = |window: Option<&str>| -> i64 {
+            let req = us_minute_request(window);
+            let interval = req.candle_interval().unwrap();
+            let mut sim = SymbolSim::new("AAA", &candles[1..3], Some(&buy), None, None, None, None, &req, interval);
+            let mut cash = 10_000.0;
+            let shared = Some(SharedContext { others_value: 0.0, symbol_count: 2 });
+            // Window-open bar: half the equity goes in; then the after-hours bar passes.
+            sim.step(0, &mut cash, shared).unwrap();
+            let held = sim.position_qty;
+            sim.step(1, &mut cash, shared).unwrap();
+            let target_units = 10_000_i128 * 10_000;
+            sim.rebalance_buy(candles[2].ts, target_units, &mut cash, 10_000.0).unwrap();
+            sim.position_qty - held
+        };
+        assert_eq!(added(Some("regular")), 0, "after-hours bar is outside the regular window");
+        assert!(added(None) > 0, "control: without a window the rebalance tops up");
     }
 }
