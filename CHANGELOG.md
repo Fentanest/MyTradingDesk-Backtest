@@ -1,3 +1,8 @@
+## 미출고 — BT #76 지표 공식·실행 의미 통일 (2026-12-13)
+
+- Claude·Gemini: 같은 전략 YAML 이 BT Rust · BT LEAN · WTS 워치봇 · WTS 차트에서 같은 지표값과 매매 신호를 내도록 공식을 통일했다(LEAN ATR=Wilder RMA, 켈트너 중심=EMA, `volatility_ind`=모표준편차 `ddof=0`·% 단위, `sma`/`vwma` NaN 창 이탈 복구, `wma` 명칭을 Wilder 이동평균으로 명확화). **이에 따라 이전 백테스트 결과와 지표값·매매 시점·수익률 수치가 달라질 수 있다.**
+- Claude·Gemini: 실행 의미 불일치도 함께 정리했다(`dsl.rs` 3치 클리니 OR/AND 논리, `closed_offset` `candle_offset_bars >= 1` 정합, `time_window_guard_*` 지표 시장 시간대 `Asia/Seoul`·`America/New_York` DST 반영, `allow_overnight=false` 단독 설정의 `force_exit_at_hhmm` 필수 fail-closed 거절 및 급등주 1분봉 내장 템플릿 2종 보완).
+
 ## 미출고 — BT #108 분봉 obv·다이버전스·상위봉 재현 정의 (2026-12-12)
 
 - Claude: 분봉에서만 `obv`(거래일 첫 봉 0 리셋), `macd/rsi/stochastic_divergence`(매 봉 고정 창 `W` 재시드·직접 합산 %D·피벗 `index <= i - pivot_span`), `higher_tf_*`(거래일 키·첫 세션 폐기·고정 창 `3*period` / `4*period+lookback` 재시드)를 유한 기준점 정의로 바꿨다. 판단은 평가 중인 개별 시리즈의 주기로 하므로 분봉 전략 안의 `obv@1d`는 일봉 정의 그대로다. 5,000봉(BT)과 세션 중간에서 잘린 2,048봉(WTS 창)이 비트 단위로 같음을 KR(330분 단축일 포함)·US(서머타임 주·조기 폐장일)에서 시험한다.
