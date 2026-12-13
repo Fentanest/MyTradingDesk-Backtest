@@ -746,16 +746,25 @@ pub fn eval_condition(cond: &Condition, candles: &[Candle]) -> Option<bool> {
     if cond.exprs.is_empty() {
         return Some(false);
     }
-    let mut acc: Option<bool> = None;
+    // Three-valued (Kleene) logic: an unknown operand (`None`) must not hide a
+    // decisive one (`true` for OR, `false` for AND).
+    let (decisive, neutral) = match cond.logic {
+        Logic::Or => (true, false),
+        Logic::And => (false, true),
+    };
+    let mut unknown = false;
     for e in &cond.exprs {
-        let v = eval_expr(e, candles)?;
-        acc = Some(match (acc, &cond.logic) {
-            (None, _) => v,
-            (Some(p), Logic::And) => p && v,
-            (Some(p), Logic::Or) => p || v,
-        });
+        match eval_expr(e, candles) {
+            Some(v) if v == decisive => return Some(decisive),
+            Some(_) => {}
+            None => unknown = true,
+        }
     }
-    acc
+    if unknown {
+        None
+    } else {
+        Some(neutral)
+    }
 }
 
 #[cfg(test)]
@@ -810,6 +819,32 @@ mod tests {
         assert_eq!(eval_condition(&cond, &candles[..5]), Some(true));
         // At bar 5 both current and previous MA2 are above MA3: no new cross.
         assert_eq!(eval_condition(&cond, &candles), Some(false));
+    }
+
+    fn kleene(logic: Logic, a: &str, b: &str) -> Option<bool> {
+        // `ma(50)` has no value on a 3-bar series, so the operand is unknown.
+        let cond = Condition {
+            logic,
+            exprs: vec![
+                parse_condition(a, Logic::And).unwrap().exprs.remove(0),
+                parse_condition(b, Logic::And).unwrap().exprs.remove(0),
+            ],
+        };
+        let candles: Vec<Candle> = vec![c(10.0), c(10.0), c(10.0)];
+        eval_condition(&cond, &candles)
+    }
+
+    #[test]
+    fn kleene_or_and_three_valued() {
+        let (t, f, n) = ("close > 5", "close < 5", "ma(50) > 1");
+        assert_eq!(kleene(Logic::Or, t, n), Some(true));
+        assert_eq!(kleene(Logic::Or, n, t), Some(true));
+        assert_eq!(kleene(Logic::Or, f, n), None);
+        assert_eq!(kleene(Logic::Or, f, f), Some(false));
+        assert_eq!(kleene(Logic::And, f, n), Some(false));
+        assert_eq!(kleene(Logic::And, n, f), Some(false));
+        assert_eq!(kleene(Logic::And, t, n), None);
+        assert_eq!(kleene(Logic::And, t, t), Some(true));
     }
 
     #[test]

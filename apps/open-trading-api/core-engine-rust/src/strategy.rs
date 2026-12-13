@@ -189,7 +189,7 @@ pub fn conditions_from_builder_state_staged(state: &Value) -> Result<StageCondit
                 expr.compare_scalar = raw.get("compareScalar").and_then(Value::as_f64);
                 expr.compare_operation = raw.get("compareOperation").and_then(Value::as_str).map(str::to_string);
                 if raw["candleScope"]["reference"].as_str() == Some("closed_offset") {
-                    expr.candle_offset_bars = raw["candleScope"]["offsetBars"].as_u64().unwrap_or(1) as usize;
+                    expr.candle_offset_bars = raw["candleScope"]["offsetBars"].as_u64().unwrap_or(1).max(1) as usize;
                 }
             }
         }
@@ -348,7 +348,7 @@ pub fn conditions_from_strategy_staged_with_params(s: &KisStrategy, overrides: &
                 // Candlestick lowering already shifts the native source series.
                 // Only other conditions still need the expression cursor offset.
                 if raw.candlestick.is_none() && raw.candle_reference.as_deref() == Some("closed_offset") {
-                    expr.candle_offset_bars = raw.candle_offset_bars.as_ref().and_then(YamlValue::as_u64).unwrap_or(1) as usize;
+                    expr.candle_offset_bars = raw.candle_offset_bars.as_ref().and_then(YamlValue::as_u64).unwrap_or(1).max(1) as usize;
                 }
             }
         }
@@ -1007,6 +1007,55 @@ mod tests {
         assert!(message.contains("algorithm graph runtime not fully supported yet"));
         assert!(message.contains("expression condition"));
         assert!(message.contains("state node"));
+    }
+
+    #[test]
+    fn closed_offset_clamps_zero_to_one_builder_state() {
+        let mk = |n: u64| {
+            serde_json::json!({
+                "indicators": [{"alias": "fast", "indicatorId": "sma", "params": {"period": 5}}],
+                "entry": {"logic": "AND", "conditions": [{
+                    "left": {"type": "indicator", "indicatorAlias": "fast", "indicatorOutput": "value"},
+                    "operator": "greater_than",
+                    "right": {"type": "value", "value": 1},
+                    "candleScope": {"reference": "closed_offset", "offsetBars": n}
+                }]}
+            })
+        };
+        for (input, want) in [(0u64, 1usize), (1, 1), (2, 2)] {
+            let (entry, _, _) = conditions_from_builder_state_staged(&mk(input)).unwrap();
+            assert_eq!(entry.unwrap().exprs[0].candle_offset_bars, want, "offsetBars={input}");
+        }
+    }
+
+    #[test]
+    fn closed_offset_clamps_zero_to_one_strategy_yaml() {
+        let yaml = |n: u64| format!(
+            r#"
+metadata:
+  name: "Offset"
+strategy:
+  id: offset
+  indicators:
+    - id: sma
+      alias: fast
+      params:
+        period: 5
+  entry:
+    logic: AND
+    conditions:
+      - indicator: fast
+        operator: greater_than
+        value: 1
+        candle_reference: closed_offset
+        candle_offset_bars: {n}
+"#
+        );
+        for (input, want) in [(0u64, 1usize), (1, 1), (2, 2)] {
+            let strategy = crate::parser::parse_yaml_str(&yaml(input)).unwrap();
+            let (entry, _, _) = conditions_from_strategy_staged_with_params(&strategy, &BTreeMap::new()).unwrap();
+            assert_eq!(entry.unwrap().exprs[0].candle_offset_bars, want, "candle_offset_bars={input}");
+        }
     }
 
     #[test]

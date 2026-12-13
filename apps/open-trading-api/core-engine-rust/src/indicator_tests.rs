@@ -556,6 +556,42 @@ mod tests {
         assert!(approx(overnight[2], 0.0, 1e-9));
     }
 
+    fn utc_ts(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
+        NaiveDate::from_ymd_opt(y, mo, d)
+            .and_then(|date| date.and_hms_opt(h, mi, 0))
+            .expect("valid UTC wall clock")
+            .and_utc()
+            .timestamp()
+    }
+
+    #[test]
+    fn time_window_guard_in_tz_follows_market_zone_and_dst() {
+        let bar = |t: i64| Candle::new(t, 10.0, 11.0, 9.0, 10.5, 100.0);
+        // (UTC bars: 09:30 ET, 15:50 ET) in EST (winter) and EDT (summer).
+        for (m, d, open_h, close_h) in [(1, 15, 14, 20), (7, 15, 13, 19)] {
+            let candles = vec![bar(utc_ts(2026, m, d, open_h, 30)), bar(utc_ts(2026, m, d, close_h, 50))];
+            let (allow, force, _) = time_window_guard_components_in_tz(
+                &candles, 930, 1530, 1550, false, Some("America/New_York"),
+            );
+            assert_eq!(allow, vec![1.0, 0.0], "allow_entry month {m}");
+            assert_eq!(force, vec![0.0, 1.0], "force_exit month {m}");
+            // KST reading of the same instants is the opposite/unrelated clock.
+            let kst = time_window_guard_allow_entry(&candles, 930, 1530, 1550, false);
+            assert_ne!(kst, allow, "KST default must differ for month {m}");
+        }
+    }
+
+    #[test]
+    fn time_window_guard_in_tz_none_or_unknown_keeps_kst() {
+        let candles = vec![Candle::new(ts(2026, 1, 2, 9, 30), 10.0, 11.0, 9.0, 10.5, 100.0)];
+        let base = time_window_guard_allow_entry(&candles, 930, 1450, 1500, false);
+        for tz in [None, Some("Asia/Seoul"), Some("not/a_zone")] {
+            let (allow, _, _) = time_window_guard_components_in_tz(&candles, 930, 1450, 1500, false, tz);
+            assert_eq!(allow, base);
+        }
+        assert_eq!(base, vec![1.0]);
+    }
+
     #[test]
     fn rsi_regime_detects_bull_and_bear_contexts() {
         let rising: Vec<f64> = (1..=40).map(|value| value as f64).collect();
