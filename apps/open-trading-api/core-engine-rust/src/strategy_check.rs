@@ -92,6 +92,13 @@ pub(crate) fn check(body: CheckRequest) -> Value {
     result
 }
 
+#[cfg(test)]
+impl CheckRequest {
+    pub(crate) fn for_test(yaml: &str) -> Self {
+        CheckRequest { yaml: yaml.into(), validation_mode: "execution".into(), context: json!({"market":"kr","interval":"1m","symbols":["005930"],"session":"J","venue":"krx","start_date":"2026-01-01","end_date":"2026-02-01"}) }
+    }
+}
+
 pub(crate) async fn handler(Json(body): Json<CheckRequest>) -> Json<Value> { Json(check(body)) }
 
 #[cfg(test)]
