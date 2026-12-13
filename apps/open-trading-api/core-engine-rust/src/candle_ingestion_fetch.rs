@@ -867,7 +867,9 @@ pub(super) fn complete_at_incremental_store_boundary(
     };
     let matches_boundary = |timestamp: i64| {
         if request.key.timeframe.ends_with('m') {
-            timestamp == store_to
+            // Pages descend newest -> oldest. Reaching the canonical tail or
+            // any older bar proves the missing tail has joined the store.
+            timestamp <= store_to
         } else if request.key.asset == "index_kr"
             && matches!(request.key.timeframe.as_str(), "W" | "M" | "Y")
         {
@@ -886,12 +888,19 @@ pub(super) fn complete_at_incremental_store_boundary(
             resume_cursor,
             cause,
         } => {
-            let Some(matching_page_timestamp) = rows
-                .rows
-                .iter()
-                .find(|row| matches_boundary(row.ts))
-                .map(|row| row.ts)
-            else {
+            let matching_page_timestamp = if request.key.timeframe.ends_with('m') {
+                rows.rows
+                    .iter()
+                    .map(|row| row.ts)
+                    .filter(|timestamp| matches_boundary(*timestamp))
+                    .max()
+            } else {
+                rows.rows
+                    .iter()
+                    .find(|row| matches_boundary(row.ts))
+                    .map(|row| row.ts)
+            };
+            let Some(matching_page_timestamp) = matching_page_timestamp else {
                 return FetchOutcome::Partial {
                     rows,
                     resume_cursor,
@@ -941,6 +950,68 @@ pub(crate) fn index_next_bucket(period: &str, start: NaiveDate) -> NaiveDate {
         "Y" => start.checked_add_months(chrono::Months::new(12)).unwrap(),
         _ => start.succ_opt().unwrap(),
     }
+}
+
+/// A minute bar is complete only once its interval end has been reached.
+/// `bar_start + minutes == now` is complete; a bar still forming is excluded.
+pub(crate) fn is_intraday_bar_completed(bar_start_ts: i64, minutes: i64, now_ts: i64) -> bool {
+    minutes > 0 && bar_start_ts.saturating_add(minutes.saturating_mul(60)) <= now_ts
+}
+
+/// Parse KIS `FHKUP03500200` index minute rows into KST interval-start epochs,
+/// dropping the still-forming bar and returning rows in ascending time order.
+pub(crate) fn parse_domestic_index_minute_rows(
+    raw_rows: &[Value],
+    minutes: i64,
+    now_ts: i64,
+) -> Result<(Vec<Candle>, Vec<Value>)> {
+    let mut rows = Vec::new();
+    let mut accepted_raw = Vec::new();
+    for raw_row in raw_rows {
+        let local = NaiveDateTime::parse_from_str(
+            &format!(
+                "{}{}",
+                text(raw_row, "stck_bsop_date"),
+                text(raw_row, "stck_cntg_hour")
+            ),
+            "%Y%m%d%H%M%S",
+        )?;
+        let ts = Seoul
+            .from_local_datetime(&local)
+            .single()
+            .context("invalid KIS index time")?
+            .timestamp();
+        if !is_intraday_bar_completed(ts, minutes, now_ts) {
+            continue;
+        }
+        let number = |field| -> Result<f64> {
+            let value = text(raw_row, field).replace(',', "").parse::<f64>()?;
+            anyhow::ensure!(value.is_finite(), "nonfinite KIS index value");
+            Ok(value)
+        };
+        rows.push(Candle::new(
+            ts,
+            number("bstp_nmix_oprc")?,
+            number("bstp_nmix_hgpr")?,
+            number("bstp_nmix_lwpr")?,
+            number("bstp_nmix_prpr")?,
+            number("cntg_vol")?,
+        ));
+        accepted_raw.push(raw_row.clone());
+    }
+    let mut paired: Vec<_> = rows.into_iter().zip(accepted_raw).collect();
+    paired.sort_by_key(|(row, _)| row.ts);
+    Ok(paired.into_iter().unzip())
+}
+
+/// Drop forming overseas-index minute bars from an already parsed `t3518`
+/// page. The shared completion predicate keeps both index markets identical.
+pub(crate) fn filter_completed_overseas_index_intraday_rows(
+    rows: &mut Vec<Candle>,
+    minutes: i64,
+    now_ts: i64,
+) {
+    rows.retain(|candle| is_intraday_bar_completed(candle.ts, minutes, now_ts));
 }
 
 async fn fetch_domestic_index(
@@ -1127,38 +1198,19 @@ async fn fetch_domestic_index(
                 },
             "KIS index page exceeds official limit"
         );
+        if let Some(n) = minutes {
+            return parse_domestic_index_minute_rows(raw_rows, n, Utc::now().timestamp());
+        }
         let mut rows = Vec::new();
         let mut accepted_raw = Vec::new();
-        let now = Utc::now();
         for raw_row in raw_rows {
             let date = NaiveDate::parse_from_str(text(raw_row, "stck_bsop_date"), "%Y%m%d")?;
-            let ts = if let Some(n) = minutes {
-                let local = NaiveDateTime::parse_from_str(
-                    &format!(
-                        "{}{}",
-                        text(raw_row, "stck_bsop_date"),
-                        text(raw_row, "stck_cntg_hour")
-                    ),
-                    "%Y%m%d%H%M%S",
-                )?;
-                let ts = Seoul
-                    .from_local_datetime(&local)
-                    .single()
-                    .context("invalid KIS index time")?
-                    .timestamp();
-                // Conservative until P8 verifies the provider's minute label.
-                if ts + n * 60 > now.timestamp() {
-                    continue;
-                }
-                ts
-            } else {
-                // Every accepted label belongs to a fully requested bucket.
-                anyhow::ensure!(
-                    date <= page_end && date >= page_start,
-                    "KIS index date outside requested window"
-                );
-                date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
-            };
+            // Every accepted label belongs to a fully requested bucket.
+            anyhow::ensure!(
+                date <= page_end && date >= page_start,
+                "KIS index date outside requested window"
+            );
+            let ts = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
             let number = |field| -> Result<f64> {
                 let n = text(raw_row, field).replace(',', "").parse::<f64>()?;
                 anyhow::ensure!(n.is_finite(), "nonfinite KIS index value");
@@ -1170,11 +1222,7 @@ async fn fetch_domestic_index(
                 number("bstp_nmix_hgpr")?,
                 number("bstp_nmix_lwpr")?,
                 number("bstp_nmix_prpr")?,
-                number(if minutes.is_some() {
-                    "cntg_vol"
-                } else {
-                    "acml_vol"
-                })?,
+                number("acml_vol")?,
             ));
             accepted_raw.push(raw_row.clone());
         }
@@ -1310,6 +1358,13 @@ async fn fetch_overseas_index(
         &page.payload,
         &mut rows,
     )?;
+    if jgbn == "3" {
+        filter_completed_overseas_index_intraday_rows(
+            &mut rows,
+            i64::from(nmin),
+            Utc::now().timestamp(),
+        );
+    }
     let block = page.payload.get("t3518OutBlock").unwrap_or(&Value::Null);
     let next = format!("{}:{}", text(block, "cts_date"), text(block, "cts_time"))
         .trim_matches(':')
@@ -1333,7 +1388,7 @@ async fn fetch_overseas_index(
         complete_at_incremental_store_boundary(
             request,
             outcome,
-            if old_cursor.is_empty() {
+            if old_cursor.is_empty() || request.key.timeframe.ends_with('m') {
                 crate::candle_ingestion::incremental_index_store_boundary(&state.data_root, request)
             } else {
                 None
@@ -2611,5 +2666,159 @@ mod tests {
         .unwrap()
         .is_empty());
         assert!(!crate::candle_integrity::violations(&changed_rows).is_empty());
+    }
+
+    #[test]
+    fn bt116_t3518_and_kis_index_minute_labels_and_forming_bar_exclusion() {
+        let payload = json!({"t3518OutBlock1": [
+            {"date":"20260115","time":"09300000","open":"100.0000","high":"101.5000",
+             "low":"99.0000","price":"101.5000","volume":"7"},
+            {"date":"20260615","time":"09300000","open":"200.0000","high":"201.0000",
+             "low":"199.0000","price":"200.5000","volume":"9"}
+        ]});
+        for timeframe in ["1m", "5m", "15m", "60m"] {
+            let rows = crate::ls_rest::parse_t3518_candles(&payload, timeframe);
+            assert_eq!(rows.len(), 2, "{timeframe}");
+            // EST and EDT preserve the exact UTC instant through the shared converter.
+            assert_eq!(
+                rows[0].ts,
+                crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260115", "093000"),
+                "{timeframe}"
+            );
+            assert_eq!(
+                rows[1].ts,
+                crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260615", "093000"),
+                "{timeframe}"
+            );
+            assert_eq!(
+                chrono::DateTime::from_timestamp(rows[0].ts, 0)
+                    .unwrap()
+                    .format("%H:%M")
+                    .to_string(),
+                "14:30",
+                "{timeframe} EST"
+            );
+            assert_eq!(
+                chrono::DateTime::from_timestamp(rows[1].ts, 0)
+                    .unwrap()
+                    .format("%H:%M")
+                    .to_string(),
+                "13:30",
+                "{timeframe} EDT"
+            );
+            // Prices are two-decimal index units on the wire; volume is unscaled.
+            assert_eq!((rows[0].open, rows[0].close, rows[0].volume), (10_000.0, 10_150.0, 7.0));
+            assert_eq!((rows[1].open, rows[1].close, rows[1].volume), (20_000.0, 20_050.0, 9.0));
+        }
+        let start = crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260115", "093000");
+        assert!(is_intraday_bar_completed(start, 1, start + 60));
+        // A bar whose end is still in the future must not be stored.
+        assert!(!is_intraday_bar_completed(start, 1, start + 59));
+        let mut page = crate::ls_rest::parse_t3518_candles(&payload, "1m");
+        filter_completed_overseas_index_intraday_rows(&mut page, 1, start + 60);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].ts, start);
+
+        let kst = |hour: u32, minute: u32| {
+            chrono::DateTime::parse_from_rfc3339(&format!(
+                "2026-09-02T{hour:02}:{minute:02}:00+09:00"
+            ))
+            .unwrap()
+            .timestamp()
+        };
+        let first_start = kst(9, 30);
+        let second_start = kst(9, 31);
+        let raw = vec![
+            json!({"stck_bsop_date":"20260902","stck_cntg_hour":"093100",
+                "bstp_nmix_oprc":"301.1","bstp_nmix_hgpr":"302.2",
+                "bstp_nmix_lwpr":"300.3","bstp_nmix_prpr":"301.5","cntg_vol":"22"}),
+            json!({"stck_bsop_date":"20260902","stck_cntg_hour":"093000",
+                "bstp_nmix_oprc":"300.1","bstp_nmix_hgpr":"301.2",
+                "bstp_nmix_lwpr":"299.3","bstp_nmix_prpr":"300.5","cntg_vol":"11"}),
+        ];
+        // At 09:31 KST the 09:31 bar (end 09:32) is still forming and excluded.
+        let (rows, accepted_raw) =
+            parse_domestic_index_minute_rows(&raw, 1, second_start).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ts, first_start);
+        assert_eq!(rows[0].volume, 11.0);
+        assert_eq!(accepted_raw.len(), 1);
+        assert_eq!(text(&accepted_raw[0], "stck_cntg_hour"), "093000");
+        // Once 09:32 is reached both complete; raw order is reversed, parsed order ascends.
+        let (rows, accepted_raw) =
+            parse_domestic_index_minute_rows(&raw, 1, second_start + 60).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(accepted_raw.len(), 2);
+        assert_eq!(rows[0].ts, first_start);
+        assert_eq!(rows[1].ts, second_start);
+        assert_eq!(rows[1].volume, 22.0);
+        assert!(rows[0].ts < rows[1].ts);
+        // Equality at the boundary is a complete bar.
+        assert!(is_intraday_bar_completed(second_start, 1, second_start + 60));
+        assert!(!is_intraday_bar_completed(second_start, 1, second_start + 59));
+    }
+
+    #[test]
+    fn bt116_overseas_index_minute_incremental_completes_at_store_boundary_across_pages() {
+        let mut request = incremental_index_request();
+        request.key.timeframe = "5m".into();
+        request.request_source = "seed_manifest".into();
+        let store_to = 1_700_000_000i64;
+        let partial = |timestamps: &[i64]| FetchOutcome::Partial {
+            rows: fetched_seed(timestamps),
+            resume_cursor: "older-page".into(),
+            cause: "provider_continuation".into(),
+            proof: ProviderProof {
+                partial_resume_cursor: "older-page".into(),
+                ..ProviderProof::default()
+            },
+        };
+        // Exact tail hit ends the descending walk.
+        match complete_at_incremental_store_boundary(
+            &request,
+            partial(&[store_to + 300, store_to, store_to - 300]),
+            Some(store_to),
+        ) {
+            FetchOutcome::Complete {
+                proof,
+                end_proof:
+                    EndProof::StoreBoundaryReached {
+                        store_to_timestamp,
+                        matching_page_timestamp,
+                    },
+                ..
+            } => {
+                assert_eq!(store_to_timestamp, store_to);
+                assert_eq!(matching_page_timestamp, store_to);
+                assert!(proof.partial_resume_cursor.is_empty());
+            }
+            other => panic!("exact minute store boundary must complete: {other:?}"),
+        }
+        // A page that only holds older bars still proves the tail is joined and
+        // records the closest boundary bar.
+        match complete_at_incremental_store_boundary(
+            &request,
+            partial(&[store_to - 300, store_to - 600]),
+            Some(store_to),
+        ) {
+            FetchOutcome::Complete {
+                end_proof:
+                    EndProof::StoreBoundaryReached {
+                        matching_page_timestamp,
+                        ..
+                    },
+                ..
+            } => assert_eq!(matching_page_timestamp, store_to - 300),
+            other => panic!("older minute page must complete: {other:?}"),
+        }
+        // Only newer bars cannot complete the walk yet.
+        assert!(matches!(
+            complete_at_incremental_store_boundary(
+                &request,
+                partial(&[store_to + 300, store_to + 600]),
+                Some(store_to),
+            ),
+            FetchOutcome::Partial { .. }
+        ));
     }
 }
