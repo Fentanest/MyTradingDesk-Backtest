@@ -17,8 +17,12 @@ export function strategyCheckErrorSummary(error: StrategyCheckError, document: b
       return "펀더멘털 조건 · 과거 시점(PIT) 재무 원천이 없어 백테스트로 실행할 수 없습니다. 이 조건은 워치봇 실전 평가에서만 동작합니다. 재무 조건을 빼 주세요.";
     case "INVESTOR_FLOW_MARKET_UNSUPPORTED":
       return "투자자 수급 지표 · 외국인·기관·개인 순매수는 국내(KR) 시장 전용입니다. 미국 시장에서는 이 지표를 빼 주세요.";
-    case "INVESTOR_FLOW_UNAVAILABLE":
-      return "투자자 수급 지표 · 선택한 종목의 한투 일별 투자자 수급 자료가 없습니다. 수급 자료를 먼저 수집해 주세요.";
+    case "INVESTOR_FLOW_UNAVAILABLE": {
+      const detail = error.message.replace(/^INVESTOR_FLOW_UNAVAILABLE:\s*/, "");
+      return detail.includes("요청 기간") && detail.includes("확보 기간")
+        ? `투자자 수급 지표 · ${detail}`
+        : "투자자 수급 지표 · 선택한 종목의 한투 일별 투자자 수급 자료가 없습니다. 수급 자료를 먼저 수집해 주세요.";
+    }
     case "LEAN_INVESTOR_FLOW_UNSUPPORTED":
       return "투자자 수급 지표 · 이 실행 방식에서는 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.";
     case "DAILY_MA_PERIOD_EXCEEDED":

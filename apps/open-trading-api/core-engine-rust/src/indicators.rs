@@ -502,13 +502,25 @@ pub fn investor_flow_indicator_series(
     let Some(kst) = chrono::FixedOffset::east_opt(KST_OFFSET_SECONDS as i32) else {
         return vec![NAN; candles.len()];
     };
+    // Daily/period bars are labeled by UTC date: the daily store's 00:00 UTC and
+    // the 16:00 UTC visibility shift used under an intraday base both fall on the
+    // bar's own date D. Reading the KST date turned the shifted bar into D+1 and
+    // leaked the next day's flow. Intraday bars keep the KST clock plus the 15:40
+    // KIS publish cutoff.
+    let daily_day = |ts: i64| {
+        chrono::DateTime::from_timestamp(ts, 0).map(|at| at.format("%Y%m%d").to_string())
+    };
     candles
         .iter()
         .map(|c| {
-            let Some(local) = kst.timestamp_opt(c.ts, 0).single() else { return NAN };
-            let day = local.format("%Y%m%d").to_string();
-            let hhmm = local.hour() * 100 + local.minute();
-            let before_publish = intraday && hhmm < 1540;
+            let (day, before_publish) = if intraday {
+                let Some(local) = kst.timestamp_opt(c.ts, 0).single() else { return NAN };
+                let hhmm = local.hour() * 100 + local.minute();
+                (local.format("%Y%m%d").to_string(), hhmm < 1540)
+            } else {
+                let Some(day) = daily_day(c.ts) else { return NAN };
+                (day, false)
+            };
             let visible = flow_rows.partition_point(|r| {
                 if before_publish { r.date.as_str() < day.as_str() } else { r.date.as_str() <= day.as_str() }
             });

@@ -289,6 +289,70 @@ pub fn read_kis_flow_rows(
         .collect())
 }
 
+/// Coverage of a requested backtest window against the KIS-only investor-flow
+/// store. A missing store or a window with zero overlapping days is a user-facing
+/// refusal; a partial window keeps the rows and reports the uncovered range.
+pub struct KisFlowCoverage {
+    pub rows: Vec<crate::graph_runtime::model::RuntimeInvestorFlowRow>,
+    pub warning: Option<String>,
+}
+
+fn coverage_day(value: &str) -> Option<(String, String)> {
+    let text = value.trim();
+    let date = NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(text, "%Y%m%d"))
+        .ok()?;
+    Some((yyyymmdd(date), date.format("%Y-%m-%d").to_string()))
+}
+
+fn display_day(ymd: &str) -> String {
+    NaiveDate::parse_from_str(ymd, "%Y%m%d")
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|_| ymd.to_string())
+}
+
+/// Single shared preflight/execution check for KIS investor-flow coverage.
+pub fn validate_kis_flow_coverage(
+    root: &str,
+    venue: &str,
+    symbol: &str,
+    start_date: &str,
+    end_date: &str,
+) -> Result<KisFlowCoverage, String> {
+    let Some((req_start_ymd, req_start)) = coverage_day(start_date) else {
+        return Err(format!("INVESTOR_FLOW_UNAVAILABLE: {symbol}: 요청 시작일({start_date})을 해석할 수 없습니다. 조회 기간을 확인해 주세요."));
+    };
+    let Some((req_end_ymd, req_end)) = coverage_day(end_date) else {
+        return Err(format!("INVESTOR_FLOW_UNAVAILABLE: {symbol}: 요청 종료일({end_date})을 해석할 수 없습니다. 조회 기간을 확인해 주세요."));
+    };
+    let rows = read_kis_flow_rows(root, venue, symbol)?;
+    if rows.is_empty() {
+        return Err(format!(
+            "INVESTOR_FLOW_UNAVAILABLE: {symbol}: 요청 기간 {req_start}~{req_end}에 해당하는 한투 일별 투자자 수급 자료가 없습니다(확보 기간: 없음). 수급 자료를 먼저 수집해 주세요."
+        ));
+    }
+    let overlaps = rows.iter().any(|row| {
+        row.date.as_str() >= req_start_ymd.as_str() && row.date.as_str() <= req_end_ymd.as_str()
+    });
+    let avail_first_ymd = rows.first().map(|row| row.date.as_str()).unwrap_or_default();
+    let avail_last_ymd = rows.last().map(|row| row.date.as_str()).unwrap_or_default();
+    let avail_first = display_day(avail_first_ymd);
+    let avail_last = display_day(avail_last_ymd);
+    if !overlaps {
+        return Err(format!(
+            "INVESTOR_FLOW_UNAVAILABLE: {symbol}: 요청 기간 {req_start}~{req_end}에 해당하는 한투 일별 투자자 수급 자료가 없습니다(확보 기간: {avail_first}~{avail_last}). 조회 기간을 확보 기간 안으로 조정해 주세요."
+        ));
+    }
+    let warning = if avail_first_ymd > req_start_ymd.as_str() || avail_last_ymd < req_end_ymd.as_str() {
+        Some(format!(
+            "{symbol}: 한투 일별 투자자 수급 확보 기간({avail_first}~{avail_last})이 요청 기간({req_start}~{req_end})의 일부만 포함합니다. 미확보 일자는 계산에서 제외됩니다."
+        ))
+    } else {
+        None
+    };
+    Ok(KisFlowCoverage { rows, warning })
+}
+
 /// Consumers receive independent provider series, including raw KIS field names.
 pub fn read_series(
     root: &str,

@@ -27,5 +27,13 @@ test("preflight codes for fundamentals and investor flow are shown as plain Kore
   assert.match(summary("HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE"), /워치봇 실전 평가에서만 동작/);
   assert.match(summary("INVESTOR_FLOW_MARKET_UNSUPPORTED"), /국내\(KR\) 시장 전용/);
   assert.match(summary("INVESTOR_FLOW_UNAVAILABLE"), /수급 자료를 먼저 수집/);
+  const coverage = strategyCheckErrorSummary({
+    code: "INVESTOR_FLOW_UNAVAILABLE",
+    path: "strategy.entry",
+    message:
+      "INVESTOR_FLOW_UNAVAILABLE: 005930: 요청 기간 2026-06-01~2026-10-30에 해당하는 한투 일별 투자자 수급 자료가 없습니다(확보 기간: 2026-12-11~2026-12-12). 조회 기간을 확보 기간 안으로 조정해 주세요.",
+  }, false);
+  assert.match(coverage, /요청 기간 2026-06-01~2026-10-30/);
+  assert.match(coverage, /확보 기간: 2026-12-11~2026-12-12/);
   assert.match(summary("LEAN_INVESTOR_FLOW_UNSUPPORTED"), /캔들 재생/);
 });
