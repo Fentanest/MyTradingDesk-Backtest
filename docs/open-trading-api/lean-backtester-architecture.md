@@ -162,7 +162,7 @@ daemon 쪽 컨테이너가 자동으로 끝난다고 가정하지 않고 정확�
 
 ## 수집·삭제와 실행 입력
 
-수집 대상 화면은 `/backtest/collection-targets`입니다. 대상 밖 종목은 새 수집을 막지만 저장본은 유지합니다. 휴지통 종목은 Rust·LEAN 판독에서 즉시 숨기고 만료 뒤 retirement로 영구 삭제합니다. 실행 입력 부족·휴지통·미수집을 공급자 대체나 빈 성공으로 바꾸지 않습니다. 자세한 모드 전환 재적재·자동 복원은 [저장 계약](runtime-architecture-and-storage.md)을 따릅니다.
+수집 대상 화면은 `/backtest/collection-targets`입니다. 대상 밖 종목은 새 수집을 막지만 저장본은 유지합니다. 명시 삭제는 요청 즉시 retirement로 영구 삭제 정산하며, 새 정상 저장 행은 과거 삭제 이력 때문에 숨기지 않습니다. 실행 입력 부족·삭제됨·미수집을 공급자 대체나 빈 성공으로 바꾸지 않습니다. 자세한 모드 전환 재적재·자동 복원은 [저장 계약](runtime-architecture-and-storage.md)을 따릅니다.
 
 ## 진입 크기 (position_sizing)
 

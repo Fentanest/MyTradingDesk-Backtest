@@ -25,11 +25,14 @@
 | `data/backtester` | Lean backtester | `/app/data` | rw |
 | `data/candle-store/equity` | Core writer, API/Lean/NXT reader | `/app/data/candle-store` | writer rw, reader ro |
 | `data/candle-store/index` | Core writer, Lean reader | `/app/data/candle-store/index` | writer rw, reader ro |
+| `data/candle-store/derivatives`, `data/candle-store/bonds` | Core writer | `/app/data/candle-store/derivatives`, `/app/data/candle-store/bonds` | rw |
 | `data/candle-store/investor-flow` | Core writer, API reader | `/app/data/investor-flow-store` | writer rw, reader ro |
 | `data/shared` | API/Core/Lean | `/app/data/shared` | 역할별 rw/ro |
 | `data/operations` | LS coordinator | `/app/data` 또는 `/app/data/operations` | coordinator rw, core ro |
 | `data/diagnostics` | API/host diagnostics | exact child | 역할별 rw |
 | `data/nxt-archiver` | NXT archiver | `/app/data` | rw |
+| `data/kis-reimport` | Core Engine | `/app/data-kis-reimport` | rw |
+| `data/diagnostics/sec-egress` | Core Engine | `/app/data/sec-egress-diagnostics` | rw |
 
 LEAN의 `/var/run/docker.sock`과 `/run/secrets/*`는 데이터 루트가 아니다. Redis 서비스·클라이언트·데이터 mount는 없다.
 
@@ -47,6 +50,9 @@ INVESTOR_FLOW_DATA_DIR=./data/candle-store/investor-flow
 SHARED_DATA_DIR=./data/shared
 OPERATIONS_DATA_DIR=./data/operations
 DIAGNOSTICS_DATA_DIR=./data/diagnostics
+NXT_ARCHIVER_DATA_DIR=./data/nxt-archiver
+KIS_REIMPORT_DATA_DIR=./data/kis-reimport
+SEC_EGRESS_DIAGNOSTICS_HOST_DIR=./data/diagnostics/sec-egress
 ```
 
 backtester 자체 MCP의 `KIS_MCP_DATA_DIR`는 단독 실행용 예시 키다. `KIS_TOKEN_DIR`는 독립 kis_auth helper 전용이며 루트 Compose 키 목록에 넣지 않는다. 이 helper를 운영 수집 경계로 쓰지 않는다.
@@ -116,7 +122,7 @@ Gateway KIS runtime token은 0700 디렉터리 안의 0600 원자 파일이다. 
 - 국장 equity는 한투 원천이며 KRX 일봉 가격은 정규장 15:30, 거래량은 시간외·애프터 포함 하루 전체다. 확정·정기 갱신은 20:10 이후, NXT는 20:30 기본값을 따른다. W/M/Y도 받은 정상 공급자 행을 저장하며 달력 마감·finality 증명을 저장 허가로 쓰지 않는다. KRX 지수는 별도 정산 시계다.
 - 미장 확정 D/W/M/Y는 정규 기준 공급자 봉, 분봉은 저장된 실제 관측 범위를 따른다. 미장 정기 갱신은 기본 ET 16:00(KST 05:00 EDT / 06:00 EST)에 시작한다. KST 04:00~09:00 제한은 없다. 백필·딥닝은 정기 갱신이 시작되면 레그 경계에서 양보하고 그 뒤 재개한다.
 - 대화형 차트·미장 지수, 정기 갱신, 시드·딥닝 순으로 LS 직렬 게이트를 나눈다. 국장 캔들은 한투이므로 LS 예산을 쓰지 않는다. 코어가 미장 전체 캠페인을 자가 시작·재개하며 호스트 keepalive/status 스크립트는 폐기됐다.
-- LEAN은 공유 캔들·catalog·index·휴지통을 RO로 읽고 생성물은 backtester root에 쓴다. Rust 백테스터도 같은 정본과 휴지통 가시성 판정을 따른다. 실행 중 브로커 동기 조회로 결손을 보충하지 않는다.
+- LEAN은 공유 캔들·catalog·index·휴지통을 RO로 읽고 생성물은 backtester root에 쓴다. Rust 백테스터도 같은 정본을 읽으며, 새 정상 저장 행은 과거 삭제 이력 때문에 숨기지 않는다(삭제는 즉시 영구 삭제 정산). 실행 중 브로커 동기 조회로 결손을 보충하지 않는다.
 - LS coordinator는 operations/repair-ledger의 live writer이며 조회 허용 TR만 실행한다. 주문 dedupe 원장·Redis bus·LS 실시간 feed는 현행 경로가 아니다.
 - LS egress refresh는 현 boot·exact policy와 180초 신선도를 검증한다. 실패 원 상태의 타임스탬프를 갱신해 정상으로 위장하지 않는다. 현재 상태 파일명은 Compose와 위 표를 따른다.
 - NXT archiver는 공개 원본·달력 증거와 로스터만 쓴다. equity 전체 RO 위의 nxt 루트 RW overlay는 `_roster.json` 교체용이며 1m/D/W/M/Y CSV 버킷은 RO다.
