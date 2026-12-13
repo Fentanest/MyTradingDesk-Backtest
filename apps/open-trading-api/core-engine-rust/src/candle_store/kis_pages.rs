@@ -256,6 +256,11 @@ pub struct Journal {
     deadline_started: bool,
     pub pages: Vec<PageProof>,
     pub pending: Option<Pending>,
+    /// Pages whose raw response is already durable and whose cursor advance is
+    /// recorded, but whose rows are not merged yet (batched backfill commit).
+    /// A restart merges them from the raw files without any provider call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged: Vec<Pending>,
 }
 impl Journal {
     pub(super) fn new(period: &str, start: &str, end: &str) -> Result<Self> {
@@ -268,7 +273,32 @@ impl Journal {
             deadline_started: true,
             pages: vec![],
             pending: None,
+            staged: vec![],
         })
+    }
+
+    /// Re-open a walk that ended only because this run spent its page budget.
+    /// The cursor and page proofs stay; only the per-run counters restart.
+    /// `cap()` records `RangeUnverified` instead of `CapReached` once any short
+    /// page was seen (every 1m walk past its first day), and it is the only
+    /// writer of `RangeUnverified`; both therefore mean "stopped at the cap".
+    /// Returns whether the budget was reset. Any other state (no progress, an
+    /// unreplayed page, a finished walk) keeps its fail-closed contract.
+    pub(super) fn reset_run_budget_for_resume(&mut self) -> bool {
+        if !matches!(
+            self.cursor.termination,
+            Some(Termination::CapReached | Termination::RangeUnverified)
+        )
+            || self.pending.is_some()
+            || !self.staged.is_empty()
+        {
+            return false;
+        }
+        self.calls = 0;
+        self.deadline_utc = Utc::now().timestamp() + 300;
+        self.deadline_started = true;
+        self.cursor.termination = None;
+        true
     }
 
     fn start_run(&mut self) {
@@ -752,8 +782,204 @@ pub(super) async fn collect(
     result
 }
 
+/// Pages merged per commit by the backfill (BT #121). Each KIS page used to
+/// rewrite the whole series (CSV, WAL, ledger generation); sixteen pages share one
+/// merge while every page keeps its own durable raw file and proof.
+const KIS_MERGE_BATCH_PAGES: usize = 16;
+
+/// A fetched page after hash check and classification. `proof` carries the raw
+/// response for the provenance capture.
+struct LoadedPage {
+    rows: Vec<Candle>,
+    labels: Vec<crate::provider_bad_rows::ingestion::Label>,
+    proof: ProviderProof,
+}
+
+/// Verify one durable page against its raw file and classify it. The first
+/// processing of a fetched page and the crash replay of a staged page both run
+/// this exact code. It may add the `label_unverified` mark to `pending`.
+fn load_pending_page(
+    state: &EngineState,
+    task: &UpdateTask,
+    target: &str,
+    require_target: bool,
+    pending: &mut Pending,
+) -> Result<LoadedPage> {
+    let raw = std::fs::read_to_string(
+        Path::new(&state.data_root).join(&pending.provider.raw_response_ref),
+    )?;
+    anyhow::ensure!(
+        crate::candle_csv::sha(raw.as_bytes()) == pending.page.response_hash,
+        "KIS pending raw hash mismatch"
+    );
+    // The journal keeps only the raw ref; classify's proof persistence verifies the bytes.
+    pending.provider.raw_response = raw.clone();
+    let classified = classify_stock_page(&state.data_root, "kis-page", task,
+        &pending.page.cursor_before, &mut pending.provider, true)?;
+    anyhow::ensure!(!classified.unknown_date, "provider_row_date_unknown: pending range unverified");
+    let bad_target = parse_target_date(target).is_some_and(|d| classified.labels.iter().any(|l|
+        l.bad_item_id.is_some() && DateTime::from_timestamp(l.raw_timestamp,0).is_some_and(|t|t.date_naive()==d)));
+    let rows = classified.rows;
+    // HALT-1: absence in the target request must reach check_empty before
+    // historical/legacy rows can fail the ordinary basis guard. Keep the
+    // durable pending response and its cursors for replay without a send.
+    let cursor = &pending.page.cursor_before;
+    if require_target
+        && task.period == "D"
+        && parse_target_date(target).is_some_and(|date| {
+            let ts = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+            ts >= cursor.window_start && ts <= cursor.inner_end
+        })
+        && halt::missing_target(&rows, target)
+        && !bad_target
+    {
+        anyhow::bail!("ls_no_data_without_proof: KIS primary target absent before merge");
+    }
+    if task.period == "1m" {
+        let held = classified.held_labels;
+        if !held.is_empty() {
+            pending.page.cursor_after.label_unverified = true;
+            if !pending.page.reason.contains("label_unverified") {
+                pending.page.reason.push_str(&format!("; label_unverified: 라벨 미확인 보류 {} date={} raw_ts={held:?}", task.key, cursor.date(cursor.window_start)));
+            }
+        }
+    }
+    let mut proof = pending.provider.clone();
+    proof.raw_response = raw;
+    Ok(LoadedPage { rows, labels: classified.labels, proof })
+}
+
+/// One merge for `rows`, with every page's proof captured under one scope.
+/// Retries only this immutable data's storage on typed generation contention,
+/// never fetch or cursor/budget accounting; the writer keeps its WAL recovery.
+async fn commit_rows(
+    state: &EngineState,
+    task: &UpdateTask,
+    rows: &[Candle],
+    proofs: &[ProviderProof],
+    intent: &str,
+) -> Result<usize> {
+    for delay in GENERATION_BUSY_RETRY_MS.iter().copied().map(Some).chain(std::iter::once(None)) {
+        let result = crate::candle_provenance::scope(async {
+            for proof in proofs {
+                crate::candle_provenance::capture(proof.clone());
+            }
+            crate::candle_wal::collection_scope(
+                intent.to_string(),
+                merge_write_kis(&state.data_root, &task.venue, &task.period, &task.code, rows),
+            )
+            .await
+        })
+        .await;
+        match result {
+            Err(error) if delay.is_some()
+                && error.downcast_ref::<crate::series_ledger_store::StoreError>()
+                    .is_some_and(|e| e.kind == crate::series_ledger_store::ErrorKind::GenerationBusy) => {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    delay.unwrap_or_default(),
+                )).await;
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the final retry iteration always returns")
+}
+
+/// Merge every staged page of the journal and only then record the pages as
+/// stored. `loaded` is the in-memory classification aligned with `staged`; any
+/// mismatch (restart) rebuilds it from the durable raw files.
+async fn flush_staged(
+    state: &EngineState,
+    task: &UpdateTask,
+    target: &str,
+    progress: &mut UpdateProgress,
+    id: &str,
+    loaded: &mut Vec<Option<LoadedPage>>,
+) -> Result<usize> {
+    let staged = progress.coordinates[id].kis_pages.as_ref().unwrap().staged.clone();
+    if staged.is_empty() {
+        loaded.clear();
+        return Ok(0);
+    }
+    if loaded.len() != staged.len() || loaded.iter().any(Option::is_none) {
+        loaded.clear();
+        for pending in &staged {
+            let mut pending = pending.clone();
+            loaded.push(Some(load_pending_page(state, task, target, false, &mut pending)?));
+        }
+    }
+    let pages: Vec<(&Pending, &LoadedPage)> = staged
+        .iter()
+        .zip(loaded.iter().map(|p| p.as_ref().unwrap()))
+        .filter(|(_, page)| !page.rows.is_empty())
+        .collect();
+    let mut stored = 0;
+    if !pages.is_empty() {
+        let mut merged: Vec<Candle> = pages.iter().flat_map(|(_, page)| page.rows.iter().copied()).collect();
+        merged.sort_by_key(|row| row.ts);
+        // Pages may repeat an inclusive boundary timestamp. Identical repeats
+        // collapse; a repeat with different values keeps the page-by-page merge
+        // so the writer's own conflict rules decide, exactly as before batching.
+        let conflict = merged.windows(2).any(|w| w[0].ts == w[1].ts && w[0] != w[1]);
+        if conflict {
+            for (pending, page) in &pages {
+                let intent = format!("kh1:{}", pending.page.provider_document_id);
+                stored += commit_rows(state, task, &page.rows, std::slice::from_ref(&page.proof), &intent).await?;
+            }
+        } else {
+            merged.dedup_by_key(|row| row.ts);
+            let proofs: Vec<ProviderProof> = pages.iter().map(|(_, page)| page.proof.clone()).collect();
+            let intent = if pages.len() == 1 {
+                format!("kh1:{}", pages[0].0.page.provider_document_id)
+            } else {
+                let joined = pages
+                    .iter()
+                    .map(|(pending, _)| pending.page.provider_document_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("kh1:batch:{}", crate::candle_csv::sha(joined.as_bytes()))
+            };
+            stored += commit_rows(state, task, &merged, &proofs, &intent).await?;
+        }
+        for (_, page) in &pages {
+            crate::provider_bad_rows::settlement::normal_stored(&state.data_root, &page.labels, "kis-page", &task.period, Utc::now())?;
+        }
+    }
+    let journal = progress.coordinates.get_mut(id).unwrap().kis_pages.as_mut().unwrap();
+    journal.pages.extend(staged.into_iter().map(|pending| pending.page));
+    journal.staged.clear();
+    loaded.clear();
+    save_update_progress(&state.data_root, progress)?;
+    Ok(stored)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn collect_pages(
+    state: &EngineState,
+    task: &UpdateTask,
+    target: &str,
+    plan: Option<&PeriodCompletion>,
+    progress: &mut UpdateProgress,
+    admission: Option<&crate::weekend_period_queue::PeriodAdmission>,
+    require_target: bool,
+    now: DateTime<Utc>,
+) -> Result<UpdateProviderSuccess> {
+    let result = collect_pages_inner(state, task, target, plan, progress, admission, require_target, now).await;
+    if result.is_err() {
+        // Leaving early (cap, shutdown, paused leg, provider error) must not
+        // strand fetched rows. A failed flush stays durable in `staged` and is
+        // replayed by the next run; the original error is the one reported.
+        let id = coordinate_id(progress, task);
+        let mut loaded = Vec::new();
+        if let Err(error) = flush_staged(state, task, target, progress, &id, &mut loaded).await {
+            tracing::warn!(coordinate = %task.key, error = %format!("{error:#}"), "KIS staged pages remain for replay");
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_pages_inner(
     state: &EngineState,
     task: &UpdateTask,
     target: &str,
@@ -764,13 +990,28 @@ async fn collect_pages(
     _now: DateTime<Utc>,
 ) -> Result<UpdateProviderSuccess> {
     let id = coordinate_id(progress, task);
+    // Only the backfill batches. Regular updates (`require_target`) keep one
+    // page per commit; W/M/Y keep it too because their bucket rules compare
+    // rows across the page order.
+    let batched = !require_target && matches!(task.period.as_str(), "1m" | "D");
+    let mut loaded: Vec<Option<LoadedPage>> = Vec::new();
     let send_admitted = || {
         task.period != "1m" || (kr_minute_leg_admitted(&state.data_root, &task.venue, &task.code, &task.period)
             && !collection_gate::paused(&state.data_root)
             && !collection_gate::is_shutting_down(&state.data_root))
     };
     let mut stored = 0;
+    // Pages staged by an interrupted run are merged before anything new is sent.
+    stored += flush_staged(state, task, target, progress, &id, &mut loaded).await?;
     loop {
+        let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
+        if !journal.staged.is_empty()
+            && (journal.staged.len() >= KIS_MERGE_BATCH_PAGES
+                || journal.cursor.finished()
+                || journal.cursor.termination == Some(Termination::NoProgress))
+        {
+            stored += flush_staged(state, task, target, progress, &id, &mut loaded).await?;
+        }
         let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
         journal.cursor.check_period_bounds(&task.period)?;
         if let Some(pending) = &journal.pending {
@@ -857,85 +1098,29 @@ async fn collect_pages(
             .pending
             .clone()
             .unwrap();
-        let raw = std::fs::read_to_string(
-            Path::new(&state.data_root).join(&pending.provider.raw_response_ref),
-        )?;
-        anyhow::ensure!(
-            crate::candle_csv::sha(raw.as_bytes()) == pending.page.response_hash,
-            "KIS pending raw hash mismatch"
-        );
-        // The journal keeps only the raw ref; classify's proof persistence verifies the bytes.
-        pending.provider.raw_response = raw.clone();
-        let classified = classify_stock_page(&state.data_root, "kis-page", task,
-            &pending.page.cursor_before, &mut pending.provider, true)?;
-        anyhow::ensure!(!classified.unknown_date, "provider_row_date_unknown: pending range unverified");
-        let bad_target = parse_target_date(target).is_some_and(|d| classified.labels.iter().any(|l|
-            l.bad_item_id.is_some() && DateTime::from_timestamp(l.raw_timestamp,0).is_some_and(|t|t.date_naive()==d)));
-        let rows = classified.rows;
-        // HALT-1: absence in the target request must reach check_empty before
-        // historical/legacy rows can fail the ordinary basis guard. Keep the
-        // durable pending response and its cursors for replay without a send.
-        let cursor = &pending.page.cursor_before;
-        if require_target
-            && task.period == "D"
-            && parse_target_date(target).is_some_and(|date| {
-                let ts = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-                ts >= cursor.window_start && ts <= cursor.inner_end
-            })
-            && halt::missing_target(&rows, target)
-            && !bad_target
-        {
-            anyhow::bail!("ls_no_data_without_proof: KIS primary target absent before merge");
-        }
-        if task.period == "1m" {
-            let held = classified.held_labels;
-            if !held.is_empty() {
-                pending.page.cursor_after.label_unverified = true;
-                if !pending.page.reason.contains("label_unverified") {
-                    pending.page.reason.push_str(&format!("; label_unverified: 라벨 미확인 보류 {} date={} raw_ts={held:?}", task.key, cursor.date(cursor.window_start)));
-                }
+        let page = load_pending_page(state, task, target, require_target, &mut pending)?;
+        if batched {
+            // The raw response is already durable and the cursor advance is
+            // recorded here, so a crash replays this page from disk without a
+            // provider call; its rows join the next bounded merge.
+            let journal = progress.coordinates.get_mut(&id).unwrap().kis_pages.as_mut().unwrap();
+            journal.cursor = pending.page.cursor_after.clone();
+            journal.staged.push(pending);
+            journal.pending = None;
+            if loaded.len() + 1 != journal.staged.len() {
+                loaded.clear();
+                loaded.resize_with(journal.staged.len() - 1, || None);
             }
+            loaded.push(Some(page));
+            save_update_progress(&state.data_root, progress)?;
+            continue;
         }
-        if !rows.is_empty() {
-            let mut proof = pending.provider.clone();
-            proof.raw_response = raw;
+        if !page.rows.is_empty() {
             // Each page has its own provenance capture and commit identity. A
             // merge-before-checkpoint crash replays this same immutable page.
             let intent = format!("kh1:{}", pending.page.provider_document_id);
-            // Retry only this immutable response's storage, never fetch or
-            // cursor/budget accounting. Each attempt has a fresh capture scope
-            // with identical proof/intent; the writer retains its WAL recovery.
-            for delay in GENERATION_BUSY_RETRY_MS.iter().copied().map(Some).chain(std::iter::once(None)) {
-                let result = crate::candle_provenance::scope(async {
-                    crate::candle_provenance::capture(proof.clone());
-                    crate::candle_wal::collection_scope(
-                        intent.clone(),
-                        merge_write_kis(
-                            &state.data_root,
-                            &task.venue,
-                            &task.period,
-                            &task.code,
-                            &rows,
-                        ),
-                    )
-                    .await
-                })
-                .await;
-                match result {
-                    Err(error) if delay.is_some()
-                        && error.downcast_ref::<crate::series_ledger_store::StoreError>()
-                            .is_some_and(|e| e.kind == crate::series_ledger_store::ErrorKind::GenerationBusy) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            delay.unwrap_or_default(),
-                        )).await;
-                    }
-                    result => {
-                        stored += result?;
-                        break;
-                    }
-                }
-            }
-            crate::provider_bad_rows::settlement::normal_stored(&state.data_root,&classified.labels,"kis-page",&task.period,Utc::now())?;
+            stored += commit_rows(state, task, &page.rows, std::slice::from_ref(&page.proof), &intent).await?;
+            crate::provider_bad_rows::settlement::normal_stored(&state.data_root,&page.labels,"kis-page",&task.period,Utc::now())?;
         }
         let journal = progress
             .coordinates
