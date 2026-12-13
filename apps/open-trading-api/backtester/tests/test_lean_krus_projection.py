@@ -270,7 +270,7 @@ async def test_primary_period_clock_matches_auxiliary_and_emitted_reader(tmp_pat
         assert cached[0].time == expected and cached[0].close == row.close
         curves = service._load_symbol_curves(workspace=workspace, market=market, symbols=[symbol],
             interval=interval, start_date='2024-01-01', end_date='2025-12-31',
-            initial_capital=100, reference_labels=[])
+            initial_capital=100)
         assert curves == {symbol: {expected.strftime('%Y-%m-%d'): 100}}
         assert emitted['Volume'] == row.volume and emitted['Close'] == row.close
 

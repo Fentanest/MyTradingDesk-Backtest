@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from kis_backtest.benchmark import RESULT_BENCHMARKS
+from kis_backtest.benchmark import result_benchmark_by_id
 from kis_backtest.codegen.session import FIELDS as SESSION_FIELDS
 from kis_backtest.codegen.session import session_helper, us_bar_start_lines
 from kis_backtest.codegen.validator import IndicatorValidator
@@ -1647,8 +1647,8 @@ class CustomFillModel(ImmediateFillModel):
         # RuntimeBenchmarkData로 따로 구독하며 이 심볼을 재사용하지 않는다.
         benchmark_setup = "\n        self.SetBenchmark(lambda _dt: 0)\n"
         if self._is_daily_interval() and self.config.benchmark_symbol:
-            benchmark = RESULT_BENCHMARKS[self.config.market]
-            if self.config.benchmark_symbol != benchmark["id"]:
+            benchmark = result_benchmark_by_id(self.config.benchmark_symbol)
+            if benchmark is None or (benchmark["market"] == "us") != (self.config.market == "us"):
                 raise ValueError("unsupported result benchmark")
             benchmark_setup = f'''
         # Performance reporting only; strategy beta/alpha uses its own inputs.
@@ -1946,8 +1946,11 @@ class Algorithm(QCAlgorithm):
 
         # 봉 단위 equity 기록(워밍업 프리롤 제외). 심볼 루프 **밖** — 봉마다 한 점.
         if self._last_bar_time is not None and self._last_bar_time >= self.signal_start:
+            # bar.Time 은 시장 현지 naive 시각이라 11월 US 서머타임 종료일의
+            # 01:xx 두 번(fold)을 구분하지 못한다. 모호하지 않은 UtcTime 을
+            # epoch 초로 남기면 로더가 시장 시간대 오프셋 키로 복원한다.
             self._bar_equity.append(
-                (self._last_bar_time.strftime("%Y%m%d %H:%M"), float(self.Portfolio.TotalPortfolioValue))
+                (int((self.UtcTime - datetime(1970, 1, 1)).total_seconds()), float(self.Portfolio.TotalPortfolioValue))
             )'''
     
     # ------------------------------------------------------------------

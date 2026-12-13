@@ -281,8 +281,13 @@ def _get_extended_metrics(result: "BacktestResult") -> Dict[str, Any]:
     ext["total_fees"] = f"₩{total_fees:,.0f}" if total_fees != 0 else "-"
 
     # Drawdown recovery
-    dr = _parse("Drawdown Recovery")
-    ext["drawdown_recovery"] = f"{int(dr)}일" if dr else "-"
+    # 무낙폭 0, 복구 N봉, 미복구 None(키는 있고 값이 None) — 자료 없음("-")과 구분한다.
+    if "Drawdown Recovery" not in stats:
+        ext["drawdown_recovery"] = "-"
+    elif stats["Drawdown Recovery"] is None:
+        ext["drawdown_recovery"] = "미복구"
+    else:
+        ext["drawdown_recovery"] = f"{int(_parse('Drawdown Recovery'))}일"
 
     # Turnover
     tu = _parse("Portfolio Turnover")

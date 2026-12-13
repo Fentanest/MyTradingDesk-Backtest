@@ -865,20 +865,32 @@ pub(crate) async fn backtest_status(
     }
 }
 
+/// 성공 응답. `serde_json::Value`/`json!` 를 거치면 `serde_json::Map`(BTreeMap)이
+/// `OrderedCurve` 의 epoch 오름차순 키를 사전순으로 뒤집으므로(11월 DST 폴백에서
+/// `01:05-04:00 < 01:05-05:00 < 01:30-04:00` 로 섞인다) 타입 그대로 직렬화한다.
+#[derive(serde::Serialize)]
+struct BacktestResultResponse {
+    success: bool,
+    job_id: String,
+    data: backtester::BacktestResult,
+}
+
 pub(crate) async fn backtest_result(
     State(state): State<Arc<EngineState>>,
     Path(job_id): Path<String>,
-) -> Json<Value> {
+) -> Response {
+    use axum::response::IntoResponse;
     match state.backtest_jobs.result(&job_id) {
-        Some(result) => Json(json!({"success": true, "job_id": job_id, "data": result})),
-        None => match state.backtest_jobs.status(&job_id) {
-            Some(status) => Json(json!({
+        Some(data) => Json(BacktestResultResponse { success: true, job_id, data }).into_response(),
+        None => Json(match state.backtest_jobs.status(&job_id) {
+            Some(status) => json!({
                 "success": false,
                 "message": "백테스트 결과가 아직 준비되지 않았습니다. 작업 상태를 확인해 주세요.",
                 "status": status,
-            })),
-            None => Json(json!({"success": false, "message": "백테스트 작업을 찾을 수 없습니다. 실행 목록을 새로고침해 주세요."})),
-        },
+            }),
+            None => json!({"success": false, "message": "백테스트 작업을 찾을 수 없습니다. 실행 목록을 새로고침해 주세요."}),
+        })
+        .into_response(),
     }
 }
 
@@ -1260,15 +1272,27 @@ fn execute_backtest(
     // The comparison curve is optional: a missing/unreadable benchmark only drops
     // the curve and adds a notice; it never rejects the backtest itself.
     let mut benchmark_notice: Option<String> = None;
+    let result_benchmark = backtester::ResultBenchmark::for_symbols(
+        request.market_label(),
+        &request.symbols,
+        &request.krx_instruments,
+    );
+    let intraday_run = request.candle_interval().is_ok_and(|interval| interval.is_intraday());
+    if intraday_run {
+        // 분봉에는 일봉 지수를 대신 쓰지 않는다. 사유를 결과에 밝힌다.
+        benchmark_notice = Some(
+            "분봉 벤치마크 없음: 분봉 지수 데이터가 없어 알파·베타 및 비교 곡선을 산출하지 않습니다.".into(),
+        );
+    }
     let benchmark_curve = request
         .candle_interval()
         .ok()
         .filter(|interval| interval.supports_benchmark())
         .map(|_| {
-            backtester::load_benchmark_curve(
+            backtester::load_benchmark_curve_for(
                 &state.historical_candles,
                 &state.data_root,
-                request.market_label(),
+                &result_benchmark,
                 &request.start_date,
                 &request.end_date,
             )
@@ -1280,7 +1304,7 @@ fn execute_backtest(
             None
         })
         .flatten();
-    if benchmark_curve.is_none() && benchmark_notice.is_none()
+    if benchmark_curve.is_none() && benchmark_notice.is_none() && !intraday_run
         && request.candle_interval().is_ok_and(|interval| interval.supports_benchmark())
     {
         benchmark_notice = Some("비교 지수 자료가 없어 비교 곡선 없이 실행했습니다.".into());
@@ -1923,6 +1947,44 @@ mod response_tests {
             assert_eq!(response["success"], false);
             assert!(response.get("error_code").is_none(), "{response}");
         }
+    }
+
+    #[tokio::test]
+    async fn result_http_bytes_keep_us_dst_fall_back_curve_in_epoch_order() {
+        let root_dir = crate::test_temp::TestTempDir::new("bt91-dst-wire");
+        let root = root_dir.to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root.to_str().unwrap()).unwrap()),
+            data_root: root.to_str().unwrap().into(),
+            gateway_internal_url: "http://127.0.0.1:9".into(),
+            backtest_jobs: backtester::JobStore::new(),
+        });
+        // 2026-11-01 US fall-back: 01:05/01:30 EDT, then 01:05/01:30 EST.
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        let candles = std::collections::HashMap::from([("AAPL".to_string(), [
+            "2026-11-01T05:05:00Z", "2026-11-01T05:30:00Z", "2026-11-01T06:05:00Z", "2026-11-01T06:30:00Z",
+        ].iter().enumerate().map(|(i, t)| crate::candle::Candle::new(at(t), 100.0 + i as f64, 100.0 + i as f64, 100.0 + i as f64, 100.0 + i as f64, 1_000.0)).collect::<Vec<_>>())]);
+        let req = backtester::RunRequest {
+            market: "us".into(), symbols: vec!["AAPL".into()], interval: "5m".into(),
+            start_date: "2026-11-01".into(), end_date: "2026-11-01".into(), initial_capital: 10_000.0,
+            ..Default::default()
+        };
+        let result = backtester::run(&req, &candles, None, None, None, None).unwrap();
+        let keys: Vec<&str> = result.equity_curve.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["2026-11-01T01:05:00-04:00", "2026-11-01T01:30:00-04:00", "2026-11-01T01:05:00-05:00", "2026-11-01T01:30:00-05:00"]);
+        state.backtest_jobs.save_result("job-dst", &result);
+        let response = backtest_result(State(state.clone()), Path("job-dst".to_string())).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        let positions: Vec<usize> = keys.iter().map(|k| text.find(&format!("\"{k}\":")).expect(k)).collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "wire order must be epoch order: {positions:?}");
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

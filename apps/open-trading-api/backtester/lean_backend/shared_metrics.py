@@ -10,16 +10,51 @@ LEAN 은 자체 통계를, Rust 는 `backtester/metrics.rs` 를 각각 쓰는데
 
   * 수익률 계열: 곡선의 인접 두 점 비율 − 1
   * 연율화: `(final/initial)^(1/years) − 1`, `years = 표본수 / periods_per_year`
-  * 샤프/소르티노: 평균 ÷ 표준편차 × √periods_per_year (소르티노는 하방편차)
+  * 샤프: 평균 ÷ 표준편차 × √periods_per_year
+  * 소르티노: MAR=0, 전체 표본 하방편차 √(Σmin(0,r)²/N) (Rust `sortino_ratio` 와 같다)
   * MDD: 고점 대비 최대 낙폭(%)
+  * 낙폭 회복: 무낙폭 0, 최대 낙폭 저점에서 고점 복귀까지 봉 수, 미복구 None
 
-`periods_per_year` 는 봉 주기가 정한다 — 일봉 252, 분봉은 하루 390분(09:00~15:30)
-기준으로 Rust `CandleInterval::periods_per_year` 와 같은 상수를 쓴다.
+`periods_per_year` 는 봉 주기와 **실제 equity 곡선에 적재되는 하루 봉 스트림 분 수**
+(`stream_minutes_per_day`)가 정한다 — 일봉 252, 분봉은 `252 × (스트림분/봉분)`.
+스트림 분 수는 Rust 와 같다: 국장 J 390 · NX/UN 720, 미장 시간순 입력
+pre/regular/after 960 · 주간거래 포함 1440.
 """
 from __future__ import annotations
 
 import math
+from datetime import UTC, datetime
 from typing import Any
+
+KR_STREAM_MINUTES = {"krx": 390.0, "nxt": 720.0, "unified": 720.0}
+US_STREAM_MINUTES = 960.0
+US_DAYTIME_STREAM_MINUTES = 1440.0
+
+
+def stream_minutes_per_day(market: str = "krx", venue: str | None = None, order_window: str | None = None) -> float:
+    """equity 곡선에 하루에 적재되는 분봉 스트림의 거래 분 수(Rust 와 같은 규칙)."""
+    if market == "us":
+        return US_DAYTIME_STREAM_MINUTES if order_window == "daytime" else US_STREAM_MINUTES
+    return KR_STREAM_MINUTES.get((venue or "krx").strip().lower(), 390.0)
+
+
+def _curve_key_epoch(key: str) -> float:
+    """곡선 키의 epoch 초. 오프셋 포함 ISO-8601 은 정확히, 날짜·무오프셋 키는 UTC 로 본다.
+
+    사전순 정렬은 11월 US 서머타임 종료일의 `01:30-04:00`/`01:30-05:00` 을 뒤집는다.
+    """
+    try:
+        parsed = datetime.fromisoformat(key)
+    except (TypeError, ValueError):
+        return math.inf
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.timestamp()
+
+
+def sorted_curve_items(equity_curve: dict[str, float]) -> list[tuple[str, float]]:
+    """epoch 오름차순(같으면 키 순). 해석 불가 키는 뒤로 보낸다."""
+    return sorted(equity_curve.items(), key=lambda item: (_curve_key_epoch(item[0]), item[0]))
 
 
 def _mean(values: list[float]) -> float:
@@ -35,7 +70,7 @@ def _stddev(values: list[float]) -> float:
     return math.sqrt(variance)
 
 
-def periods_per_year(interval: str) -> float:
+def periods_per_year(interval: str, stream_minutes: float = 390.0) -> float:
     """봉 주기별 연간 표본 수. 일봉 252 거래일이 기준이다."""
     normalized = (interval or "1d").strip().lower()
     daily_map = {"1d": 252.0, "1w": 52.0, "1mo": 12.0, "1y": 1.0}
@@ -46,9 +81,9 @@ def periods_per_year(interval: str) -> float:
             minutes = int(normalized[:-1])
         except ValueError:
             return 252.0
-        # 국장 정규장 09:00~15:30 = 390분. Rust `CandleInterval::periods_per_year`
-        # 와 **같은 상수**여야 두 엔진의 연율화가 맞는다.
-        bars_per_day = max(1.0, 390.0 / max(1, minutes))
+        # 하루 스트림 분 수(기본 국장 J 390분)는 Rust 와 **같은 규칙**이어야
+        # 두 엔진의 연율화가 맞는다.
+        bars_per_day = max(1.0, stream_minutes / max(1, minutes))
         return 252.0 * bars_per_day
     return 252.0
 
@@ -73,26 +108,59 @@ def _max_drawdown(values: list[float]) -> float:
     return abs(worst)
 
 
+def _sortino(rets: list[float], ppy: float) -> float:
+    """MAR=0, 전체 표본 하방편차 — Rust `sortino_ratio` 와 같은 식."""
+    if not rets:
+        return 0.0
+    downside_dev = math.sqrt(sum(min(r, 0.0) ** 2 for r in rets) / len(rets))
+    return _mean(rets) / downside_dev * math.sqrt(max(1.0, ppy)) if downside_dev > 1e-12 else 0.0
+
+
+def drawdown_recovery(values: list[float]) -> float | None:
+    """최대 낙폭 저점에서 직전 고점 복귀까지의 봉 수. 무낙폭 0.0, 미복구 None."""
+    if len(values) < 2:
+        return 0.0
+    peak = values[0]
+    target = 0.0
+    trough = None
+    worst = 0.0
+    for index, value in enumerate(values):
+        peak = max(peak, value)
+        if peak <= 1e-12:
+            continue
+        drawdown = (value - peak) / peak
+        if drawdown < worst:
+            worst, target, trough = drawdown, peak, index
+    if trough is None:
+        return 0.0
+    for offset in range(trough, len(values)):
+        if values[offset] >= target:
+            return float(offset - trough)
+    return None
+
+
 def compute(
     equity_curve: dict[str, float],
     initial_capital: float,
     interval: str,
+    *,
+    market: str = "krx",
+    venue: str | None = None,
+    order_window: str | None = None,
 ) -> dict[str, Any]:
     """equity 곡선 하나로 지표를 산출한다.
 
     입력이 곡선뿐이라 **두 엔진에 같은 함수를 적용할 수 있다** — 각자 계산한
     값을 비교하면 정의 차이인지 실제 성과 차이인지 구분할 수 없다.
     """
-    values = [float(v) for _, v in sorted(equity_curve.items())]
+    values = [float(v) for _, v in sorted_curve_items(equity_curve)]
     if not values:
         return {}
 
     final_capital = values[-1]
-    ppy = periods_per_year(interval)
+    ppy = periods_per_year(interval, stream_minutes_per_day(market, venue, order_window))
     rets = _returns(values)
     std = _stddev(rets)
-    downside = [r for r in rets if r < 0]
-    downside_std = _stddev(downside)
     mdd = _max_drawdown(values)
 
     if len(values) > 1 and initial_capital > 0 and final_capital > 0:
@@ -102,7 +170,7 @@ def compute(
         annual_return = (final_capital / initial_capital - 1.0) * 100.0 if initial_capital else 0.0
 
     sharpe = (_mean(rets) / std * math.sqrt(max(1.0, ppy))) if std > 1e-12 else 0.0
-    sortino = (_mean(rets) / downside_std * math.sqrt(max(1.0, ppy))) if downside_std > 1e-12 else 0.0
+    sortino = _sortino(rets, ppy)
 
     return {
         "basic": {
@@ -121,5 +189,6 @@ def compute(
             "annual_std_dev": round(std * math.sqrt(max(1.0, ppy)), 4),
             "annual_variance": round(std * std * ppy, 4),
         },
+        "other": {"drawdown_recovery": drawdown_recovery(values)},
         "samples": len(values),
     }

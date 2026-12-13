@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic_core import to_json
 
-from .equity_data import us_backtest_minute_start
+from .equity_data import execution_order_window, us_minute_admitted
 from .schemas import INTERVAL_ALIASES, VALID_INTERVALS
 
 current = ContextVar('provider_gap_input', default=None)
@@ -183,7 +183,7 @@ class GapInput:
             if o['timestamp'] is None:
                 raise ValueError('provider_gap_state_unavailable: unknown label')
             wall = datetime.fromtimestamp(o['timestamp'], zone if minute else UTC)
-            if chronological_us and not us_backtest_minute_start(wall):
+            if chronological_us and not us_minute_admitted(o['timestamp'], int(period[:-1]), execution_order_window.get() == 'daytime'):
                 continue
             day = wall.date()
             visible_day = day
@@ -267,11 +267,11 @@ class GapInput:
                         for window in windows:
                             if window['emission'] == 'None':
                                 continue
-                            if market == 'us' and window['code'] not in {'premarket', 'regular', 'after'}:
+                            if market == 'us' and not (window['code'] in {'premarket', 'regular', 'after'} or execution_order_window.get() == 'daytime' and window['code'].startswith('daytime')):
                                 continue
                             a, b = (int((midnight + timedelta(seconds=window[k])).timestamp()) for k in ('start', 'end'))
                             expected.update(str(t) for t in range(a//step*step, (b-1)//step*step+1, step) if market != 'us' or (
-                                us_backtest_minute_start(datetime.fromtimestamp(t, zone))
+                                us_minute_admitted(t, int(period[:-1]), execution_order_window.get() == 'daytime')
                                 and datetime.fromtimestamp(t + step, zone).date() <= self.end))
                         if not expected or not expected <= gaps:
                             return False

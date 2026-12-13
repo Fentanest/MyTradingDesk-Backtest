@@ -72,6 +72,12 @@ import { FileDropZone } from "@/components/file";
 import { RecentBacktests } from "@/components/backtest/RecentBacktests";
 import { StockInput } from "@/components/symbols";
 import { CHART_COLORS, EquityChart } from "@/components/backtest";
+import {
+  compareBacktestChartKeys,
+  formatTradeTimestamp,
+  isDailyBacktestInterval,
+  normalizeTradeMarkerDate,
+} from "@/lib/backtest-time";
 import { SignalPreviewPanel } from "@/components/charts/SignalPreviewPanel";
 import type {
   ChartDataPoint,
@@ -163,156 +169,15 @@ function getJobStatusMessage(status: BacktestJobStatus): string {
   return "백테스트를 준비하는 중...";
 }
 
-function formatTradeTimestamp(value: string, interval: string): string {
-  if (isDailyBacktestInterval(interval)) return value.slice(0, 10);
-  if (!value) return "-";
-  if (value.includes("T")) {
-    return value.replace("T", " ");
-  }
-  return value;
-}
-
-function isDailyBacktestInterval(interval: string | undefined): boolean {
-  if (!interval) return true;
-  const normalized = interval.trim().toLowerCase();
-  return (
-    normalized === "1d" ||
-    normalized === "d" ||
-    normalized === "day" ||
-    normalized === "daily" ||
-    normalized === "1w" ||
-    normalized === "w" ||
-    normalized === "week" ||
-    normalized === "weekly" ||
-    normalized === "1mo" ||
-    normalized === "month" ||
-    normalized === "monthly" ||
-    normalized === "1y" ||
-    normalized === "year" ||
-    normalized === "yearly"
-  );
-}
-
-function formatBacktestChartKey(date: Date, daily: boolean): string {
-  const year = date.getFullYear();
-  const month = `${date.getMonth() + 1}`.padStart(2, "0");
-  const day = `${date.getDate()}`.padStart(2, "0");
-  if (daily) {
-    return `${year}-${month}-${day}`;
-  }
-  const hours = `${date.getHours()}`.padStart(2, "0");
-  const minutes = `${date.getMinutes()}`.padStart(2, "0");
-  return `${year}-${month}-${day} ${hours}:${minutes}`;
-}
-
-function parseBacktestDateKey(value: string): Date | null {
-  if (!value) return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  const normalized = trimmed.includes("T")
-    ? trimmed
-    : trimmed.length === 10
-      ? `${trimmed}T00:00:00`
-      : `${trimmed.replace(" ", "T")}:00`;
-  const parsed = new Date(normalized);
-  if (Number.isNaN(parsed.getTime())) {
-    return null;
-  }
-  return parsed;
-}
-
-function normalizeTradeMarkerDate(
-  tradeTime: string,
-  interval: string | undefined,
-  chartData: ChartDataPoint[],
-): string {
-  if (!tradeTime) return "";
-
-  const daily = isDailyBacktestInterval(interval);
-  const parsedTradeTime = parseBacktestDateKey(tradeTime);
-  const normalizedTradeKey = parsedTradeTime
-    ? formatBacktestChartKey(parsedTradeTime, daily)
-    : daily
-      ? tradeTime.slice(0, 10)
-      : tradeTime.replace("T", " ").slice(0, 16);
-
-  if (chartData.length === 0) {
-    return normalizedTradeKey;
-  }
-
-  const exactMatch = chartData.find(
-    (point) => point.date === normalizedTradeKey,
-  );
-  if (exactMatch) {
-    return exactMatch.date;
-  }
-
-  const tradeDayKey = parsedTradeTime
-    ? formatBacktestChartKey(parsedTradeTime, true)
-    : tradeTime.slice(0, 10);
-
-  if (daily) {
-    const sameDay = chartData.find((point) => point.date === tradeDayKey);
-    return sameDay?.date ?? normalizedTradeKey;
-  }
-
-  const datedPoints = chartData
-    .map((point) => ({
-      key: point.date,
-      parsed: parseBacktestDateKey(point.date),
-    }))
-    .filter(
-      (point): point is { key: string; parsed: Date } => point.parsed !== null,
-    );
-
-  if (parsedTradeTime && datedPoints.length > 0) {
-    const sameDayPoints = datedPoints.filter((point) =>
-      point.key.startsWith(tradeDayKey),
-    );
-    const candidatePoints =
-      sameDayPoints.length > 0 ? sameDayPoints : datedPoints;
-    const closest = candidatePoints.reduce(
-      (best, current) => {
-        const currentDistance = Math.abs(
-          current.parsed.getTime() - parsedTradeTime.getTime(),
-        );
-        if (!best) {
-          return { point: current, distance: currentDistance };
-        }
-        return currentDistance < best.distance
-          ? { point: current, distance: currentDistance }
-          : best;
-      },
-      null as { point: { key: string; parsed: Date }; distance: number } | null,
-    );
-    if (closest) {
-      return closest.point.key;
-    }
-  }
-
-  const sameDayFallback = chartData.find((point) =>
-    point.date.startsWith(tradeDayKey),
-  );
-  return sameDayFallback?.date ?? normalizedTradeKey;
-}
-
 function buildSymbolCurveDataKey(symbol: string): string {
   return `symbol_curve_${symbol.replace(/[^A-Za-z0-9]+/g, "_")}`;
-}
-
-function compareBacktestChartKeys(a: string, b: string): number {
-  const parsedA = parseBacktestDateKey(a);
-  const parsedB = parseBacktestDateKey(b);
-  if (parsedA && parsedB) {
-    return parsedA.getTime() - parsedB.getTime();
-  }
-  return a.localeCompare(b);
 }
 
 function buildBacktestChartData(
   result: BacktestResult,
   initialCapital: number,
 ): ChartDataPoint[] {
+  const market = result.assumptions?.market;
   const equityCurve = result.equity_curve || {};
   const benchmarkEntries = benchmarkSeriesForResult(result)?.curve ?? {};
   const symbolCurves = result.symbol_curves || {};
@@ -329,7 +194,7 @@ function buildBacktestChartData(
   const lastSymbolValues: Record<string, number | null> = {};
 
   return Array.from(dateKeys)
-    .sort(compareBacktestChartKeys)
+    .sort((a, b) => compareBacktestChartKeys(a, b, market))
     .map((date) => {
       const equityValue = equityCurve[date];
       if (typeof equityValue === "number") {
@@ -1136,6 +1001,10 @@ export default function BacktestPage() {
     ? `${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`
     : `${compactCurrency(value)}원`;
   const hasBenchmark = resultBenchmark !== null;
+  // 분봉 결과에는 일봉 지수를 대신 쓰지 않는다. 값은 "-", 사유는 화면에 밝힌다.
+  const intradayNoBenchmark = Boolean(result) && !isDailyBacktestInterval(result?.interval);
+  const benchmarkMetric = (value: number | null | undefined, digits: number) =>
+    hasBenchmark && typeof value === "number" ? fixed(value, digits) : "-";
 
   // Y축 범위 계산 (15% 패딩)
   const yAxisDomain = useMemo((): [number, number] => {
@@ -1189,7 +1058,7 @@ export default function BacktestPage() {
     if (!result?.trades || result.trades.length === 0) return [];
 
     return result.trades.map((trade) => ({
-      date: normalizeTradeMarkerDate(trade.time, result.interval, chartData),
+      date: normalizeTradeMarkerDate(trade.time, result.interval, chartData, result.assumptions?.market),
       type: trade.direction.toLowerCase() as "buy" | "sell",
       price: trade.price,
     }));
@@ -2037,6 +1906,7 @@ export default function BacktestPage() {
                   benchmarkLabel={resultBenchmark?.label}
                   yAxisDomain={yAxisDomain}
                   symbolSeries={symbolSeries}
+                  market={result.assumptions?.market}
                 />
               )}
 
@@ -2067,16 +1937,16 @@ export default function BacktestPage() {
                 />
                 <MetricsGroup
                   title="시장 민감도"
-                  badge={usesRequestWindow ? "요청 구간 기준" : "수익률 집계 기간 기준"}
+                  badge={intradayNoBenchmark ? "분봉 벤치마크 없음" : usesRequestWindow ? "요청 구간 기준" : "수익률 집계 기간 기준"}
                   icon={Activity}
                   metrics={[
                     {
                       label: "알파",
-                      value: !hasBenchmark ? "미제공" : fixed(result.metrics.greeks.alpha, 4),
+                      value: benchmarkMetric(result.metrics.greeks.alpha, 4),
                     },
                     {
                       label: "베타",
-                      value: !hasBenchmark ? "미제공" : fixed(result.metrics.greeks.beta, 4),
+                      value: benchmarkMetric(result.metrics.greeks.beta, 4),
                     },
                   ]}
                 />
@@ -2101,23 +1971,22 @@ export default function BacktestPage() {
                 <MetricsGroup
                   title="시장 대비 성과"
                   icon={Target}
-                  badge={resultBenchmark ? `${resultBenchmark.label} 기준` : "비교 지수 미제공"}
+                  badge={resultBenchmark ? `${resultBenchmark.label} 기준` : intradayNoBenchmark ? "분봉 벤치마크 없음" : "비교 지수 미제공"}
                   metrics={[
                     {
                       label: "정보 비율",
-                      value:
-                        hasBenchmark ? fixed(result.metrics.benchmark.information_ratio, 2) : "미제공",
+                      value: benchmarkMetric(result.metrics.benchmark.information_ratio, 2),
                     },
                     {
                       label: "추적 오차",
-                      value: hasBenchmark ? formatPercent(trackingErrorPercent(result.metrics.benchmark.tracking_error, result.run_id, result.engine)) : "미제공",
+                      value: hasBenchmark && typeof result.metrics.benchmark.tracking_error === "number" ? formatPercent(trackingErrorPercent(result.metrics.benchmark.tracking_error, result.run_id, result.engine)) : "-",
                     },
                     {
                       label: "트레이너 비율",
                       value:
                         hasBenchmark && result.metrics.benchmark.treynor_ratio !== 0
-                          ? fixed(result.metrics.benchmark.treynor_ratio, 4)
-                          : "미제공",
+                          ? benchmarkMetric(result.metrics.benchmark.treynor_ratio, 4)
+                          : "-",
                     },
                   ]}
                 />
@@ -2186,13 +2055,17 @@ export default function BacktestPage() {
                     {
                       label: "낙폭 회복",
                       value:
-                        result.metrics.other.drawdown_recovery > 0
-                          ? `${fixed(result.metrics.other.drawdown_recovery, 0)}${
-                              isDailyBacktestInterval(result.interval)
-                                ? "일"
-                                : "봉"
-                            }`
-                          : "-",
+                        result.metrics.other.drawdown_recovery === null
+                          ? "미복구"
+                          : typeof result.metrics.other.drawdown_recovery !== "number"
+                            ? "-"
+                          : result.metrics.other.drawdown_recovery > 0
+                            ? `${fixed(result.metrics.other.drawdown_recovery, 0)}${
+                                isDailyBacktestInterval(result.interval)
+                                  ? "일"
+                                  : "봉"
+                              }`
+                            : `0${isDailyBacktestInterval(result.interval) ? "일" : "봉"}`,
                     },
                   ]}
                 />
@@ -2277,7 +2150,7 @@ export default function BacktestPage() {
                         {tradesView.items.map((trade, i) => (
                           <tr key={tradesView.startIndex + i}>
                             <td className="ds-data-md">
-                              {formatTradeTimestamp(trade.time, result.interval)}
+                              {formatTradeTimestamp(trade.time, result.interval, result.assumptions?.market)}
                             </td>
                             <td>{symbolName(result.assumptions?.market ?? "kr", trade.symbol) || trade.symbol}<span className="ds-caption"> ({trade.symbol})</span></td>
                             <td>

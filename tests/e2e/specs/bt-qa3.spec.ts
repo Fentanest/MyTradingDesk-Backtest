@@ -13,8 +13,8 @@ const result = {
   initial_capital: 100000000, final_capital: 102900000, net_profit: 2900000, net_profit_percent: 2.9,
   metrics: {
     basic: { total_return: 2.9, annual_return: 12, max_drawdown: 1, start_equity: 100000000, end_equity: 102900000 },
-    risk: { sharpe_ratio: 1, sortino_ratio: 1, calmar_ratio: 1, probabilistic_sharpe: 50 }, greeks: { alpha: 0, beta: 1 },
-    volatility: { annual_std_dev: 0.1, annual_variance: 0.01 }, benchmark: { information_ratio: 0, tracking_error: 0, treynor_ratio: 0 },
+    risk: { sharpe_ratio: 1, sortino_ratio: 1, calmar_ratio: 1, probabilistic_sharpe: 50 }, greeks: { alpha: null, beta: null },
+    volatility: { annual_std_dev: 0.1, annual_variance: 0.01 }, benchmark: { information_ratio: null, tracking_error: null, treynor_ratio: null },
     trading: { total_orders: 0, win_rate: 0, loss_rate: 0, avg_win: 0, avg_loss: 0, profit_loss_ratio: 0, profit_factor: 0, expectancy: 0 },
     other: { total_fees: 0, portfolio_turnover: 0, estimated_capacity: 0, drawdown_recovery: 0 },
   },

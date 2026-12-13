@@ -153,8 +153,9 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
                             market, source, timeframe, start_date=start, end_date=end,
                         ) if dated else await store.native_minute_labels(market, source, timeframe))
                         if spec.filter_native_starts:
-                            from .equity_data import us_backtest_minute_start
-                            native_labels = [at for at in native_labels if us_backtest_minute_start(datetime.fromtimestamp(at, clock))]
+                            from .equity_data import execution_order_window, us_minute_admitted
+                            daytime = execution_order_window.get() == 'daytime'
+                            native_labels = [at for at in native_labels if us_minute_admitted(at, int(timeframe[:-1]), daytime)]
                     except (RuntimeError, ValueError) as error:
                         if not missing_series_input(error):
                             raise

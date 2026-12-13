@@ -120,7 +120,8 @@ fn u8_f12_risk_replay_and_refusals() {
                     0
                 )
                 .unwrap()
-                .format("%Y-%m-%dT%H:%M:%S")
+                .with_timezone(&chrono_tz::Asia::Seoul)
+                .format("%Y-%m-%dT%H:%M:%S%:z")
                 .to_string()
             );
         }

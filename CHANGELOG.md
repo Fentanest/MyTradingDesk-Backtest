@@ -1,3 +1,10 @@
+## 미출고 — BT 엔진 정확성 Slice 3 (#91·#84 흡수, 2026-12-13)
+
+- Claude: 곡선 내부 키를 epoch 초(`BTreeMap<i64,f64>`)로 바꿔 11월 US DST 폴백의 같은 벽시계 두 시각이 한 키로 합쳐지지 않게 했다. 결과 곡선·체결 시각은 일 이상 봉 `YYYY-MM-DD`, 분봉은 시장 시간대 오프셋 ISO-8601(`2026-11-01T01:30:00-04:00`, KR `+09:00` — 종전 KR 분봉은 UTC 벽시계 문자열이었다)이다. `OrderedCurve` 는 삽입(epoch) 순서 그대로 직렬화하며, `/api/backtest/:id/result` 는 `serde_json::Value`(사전순 Map)를 거치지 않는 타입 응답으로 바꿔 HTTP 바이트에서도 순서를 지킨다. 분봉 곡선의 합성 시작일 키는 제거했다. LEAN `_bar_equity`는 `UtcTime` 으로 기록하고 `service.py` 4개 경로가 단일 `format_market_time_key` 를 쓴다.
+- Claude: 분봉 연환산은 실제 봉 스트림 거래 분 수(KR J 390 · NX/UN 720 · US 장전~장후 960 · US 주간거래 포함 1440)로 Rust·LEAN이 같다. Sortino 는 MAR=0, 전체 표본 하방편차로 통일했다. `drawdown_recovery` 는 무낙폭 `0`, 미복구 `null`(화면 「미복구」), 복구는 봉 수다.
+- Claude: 벤치마크는 종목 시장의 지수를 고른다(미장 S&P 500, 요청 종목 전부 KOSDAQ이면 `301.csv`, 그 밖의 국장 KOSPI). 분봉에는 일봉 지수를 대신 쓰지 않고 알파·베타·정보비율·추적오차·트레이너를 `null`로 내며 「분봉 벤치마크 없음」 사유를 결과에 남긴다. 화면은 `-` 와 사유를 보인다.
+- Claude: `provider_gaps`(Rust·LEAN)·`forming` 의 진단용 기대 봉 집합을 D528 `daytime` 계약(`us_minute_bar_included`/`us_minute_admitted`)으로 맞췄다. 프런트는 `lib/backtest-time.ts` 로 시각 표시를 모아 브라우저 로컬 시간대 의존을 없앴다. `backtester/README.md` 의 LEAN 라우팅 설명을 `backtest_engine_capabilities.json` 과 맞췄다.
+
 ## 미출고 — BT #108 분봉 obv·다이버전스·상위봉 재현 정의 (2026-12-12)
 
 - Claude: 분봉에서만 `obv`(거래일 첫 봉 0 리셋), `macd/rsi/stochastic_divergence`(매 봉 고정 창 `W` 재시드·직접 합산 %D·피벗 `index <= i - pivot_span`), `higher_tf_*`(거래일 키·첫 세션 폐기·고정 창 `3*period` / `4*period+lookback` 재시드)를 유한 기준점 정의로 바꿨다. 판단은 평가 중인 개별 시리즈의 주기로 하므로 분봉 전략 안의 `obv@1d`는 일봉 정의 그대로다. 5,000봉(BT)과 세션 중간에서 잘린 2,048봉(WTS 창)이 비트 단위로 같음을 KR(330분 단축일 포함)·US(서머타임 주·조기 폐장일)에서 시험한다.

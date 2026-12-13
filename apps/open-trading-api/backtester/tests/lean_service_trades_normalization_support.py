@@ -18,4 +18,4 @@ def load_normalized_trades(tmp_path: Path):
             }
         }
     }
-    return load_trades(tmp_path, result)
+    return load_trades(tmp_path, result, "5m", "us")

@@ -29,12 +29,73 @@ pub use engine::{run, run_with_series};
 pub(crate) use historical::{unsupported_reason as historical_unsupported_reason, validate_document as validate_historical_document};
 pub use job_manager::JobStore;
 pub use report::{
-    compare, deterministic_factsheet_pdf, load_benchmark_curve, BacktestResult,
+    ResultBenchmark, compare, deterministic_factsheet_pdf, load_benchmark_curve_for, BacktestResult,
     GridCandidateSummary, GridSearchSummary,
 };
 pub use series_loader::{build_graph_series, domestic_auxiliary_timestamps};
 #[cfg(test)]
 pub use series_loader::required_benchmark_through_ts;
+#[cfg(test)]
+pub use report::load_benchmark_curve;
+
+/// 곡선 키 삽입 순서(epoch 오름차순)를 그대로 JSON object 로 내보내는 곡선.
+/// `serde_json::Map`(BTreeMap)이나 `Value` 를 거치면 키가 사전순으로 뒤집히므로
+/// 이 타입은 항상 직접 직렬화해야 한다. 장중 키는 시장 오프셋이 붙은 ISO-8601.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OrderedCurve(pub Vec<(String, f64)>);
+
+#[allow(dead_code)] // 곡선 소비자 호환 메서드 전부 제공(기존 BTreeMap 시험·후속 소비자)
+impl OrderedCurve {
+    /// epoch 곡선을 시장 시각 키로 바꾼다. 입력은 epoch 오름차순이다.
+    pub fn from_epoch_curve(curve: BTreeMap<i64, f64>, interval: CandleInterval, is_us: bool) -> Self {
+        Self(
+            curve
+                .into_iter()
+                .map(|(ts, value)| (metrics::candle_time_key_for_market(ts, interval, is_us), value))
+                .collect(),
+        )
+    }
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub fn len(&self) -> usize { self.0.len() }
+    pub fn contains_key(&self, key: &str) -> bool { self.0.iter().any(|(k, _)| k == key) }
+    pub fn get(&self, key: &str) -> Option<&f64> { self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v) }
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &f64)> { self.0.iter().map(|(k, v)| (k, v)) }
+    pub fn keys(&self) -> impl Iterator<Item = &String> { self.0.iter().map(|(k, _)| k) }
+    pub fn values(&self) -> impl Iterator<Item = &f64> { self.0.iter().map(|(_, v)| v) }
+    pub fn first(&self) -> Option<(&String, &f64)> { self.0.first().map(|(k, v)| (k, v)) }
+    pub fn last(&self) -> Option<(&String, &f64)> { self.0.last().map(|(k, v)| (k, v)) }
+}
+
+impl Serialize for OrderedCurve {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in &self.0 {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for OrderedCurve {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = OrderedCurve;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object of curve key to equity")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<OrderedCurve, A::Error> {
+                let mut out = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((key, value)) = map.next_entry::<String, f64>()? {
+                    out.push((key, value));
+                }
+                Ok(OrderedCurve(out))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
 
 /// Calculation availability of a provider date label, independent of calendar proof.
 /// W/M/Y become visible at the last date's daily clock, including weekends.
@@ -244,13 +305,15 @@ impl CandleInterval {
         }
     }
 
-    pub fn periods_per_year(self) -> f64 {
+    /// 연환산 기간 수. 분봉은 실제 곡선에 적재되는 일일 봉 스트림의 거래 분 수
+    /// (`RunRequest::stream_minutes_per_day`)를 봉 길이로 나눠 252 거래일에 곱한다.
+    pub fn periods_per_year(self, stream_minutes_per_day: f64) -> f64 {
         match self {
             Self::Daily => 252.0,
             Self::Weekly => 52.0,
             Self::Monthly => 12.0,
             Self::Yearly => 1.0,
-            Self::Minute(minutes) => 252.0 * (390.0 / minutes as f64),
+            Self::Minute(minutes) => 252.0 * (stream_minutes_per_day / minutes as f64),
         }
     }
 
@@ -323,6 +386,22 @@ impl RunRequest {
             "chronological_with_daytime"
         } else {
             "chronological_pre_reg_after"
+        }
+    }
+
+    /// 하루에 곡선으로 흘러드는 분봉 스트림의 거래 분 수(연환산 기준).
+    /// KR `J` 390, KR `NX`/`UN` 720, US 장전·정규·장후 960, US 주간거래 포함 1440.
+    pub fn stream_minutes_per_day(&self) -> f64 {
+        if self.is_us() {
+            if self.us_minute_input_mode() == "chronological_with_daytime" {
+                1440.0
+            } else {
+                960.0
+            }
+        } else if self.venue_label() == "krx" {
+            390.0
+        } else {
+            720.0
         }
     }
 

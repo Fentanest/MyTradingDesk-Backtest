@@ -19,7 +19,7 @@ def test_trade_cost_and_closed_net_profit_use_filled_ledger():
                   "exitTime": "2026-10-30T00:00:00Z", "profitLoss": -100, "totalFees": 3}]}}
     events = [{"orderId": 1, "status": "submitted"},
               {"orderId": 1, "status": "filled", "orderFeeAmount": 2}]
-    trade = LeanBacktestService._load_trades(None, result, events)[0]
+    trade = LeanBacktestService._load_trades(None, result, events, interval="1d", market="krx")[0]
     assert (trade["fee"], trade["profit"]) == (2, -103)
 
 

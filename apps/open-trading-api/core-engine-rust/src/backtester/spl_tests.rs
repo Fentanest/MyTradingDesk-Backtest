@@ -645,7 +645,7 @@ fn spl_s7b_f04_reference_replay() {
     let buy = &result.trades[0];
     assert_eq!(buy.direction, "Buy");
     let at = chrono::DateTime::from_timestamp(start + first as i64 * 60, 0).unwrap();
-    assert_eq!(buy.time, at.format("%Y-%m-%dT%H:%M:%S").to_string());
+    assert_eq!(buy.time, at.with_timezone(&chrono_tz::Asia::Seoul).format("%Y-%m-%dT%H:%M:%S%:z").to_string());
     println!("F04_REPLAY first_buy_bar={first} trades={}", result.trades.len());
 }
 
@@ -978,9 +978,9 @@ risk:
     let result = super::run(&req, &candles, None, None, plan.as_ref(), None).unwrap();
     assert_eq!(result.trades.len(), 2);
     assert_eq!(result.trades[0].direction, "Buy");
-    assert_eq!(result.trades[0].time, "2026-09-04T06:20:00");
+    assert_eq!(result.trades[0].time, "2026-09-04T15:20:00+09:00");
     assert_eq!(result.trades[1].reason, "FORCE_SELL");
-    assert_eq!(result.trades[1].time, "2026-09-04T06:30:00");
+    assert_eq!(result.trades[1].time, "2026-09-04T15:30:00+09:00");
 }
 
 #[test]
