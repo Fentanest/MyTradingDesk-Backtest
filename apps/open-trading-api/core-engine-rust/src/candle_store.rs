@@ -1248,7 +1248,7 @@ async fn merge_write_from_source(
         new,
         period,
         || (),
-        || Ok(()),
+        || async { Ok(()) },
         |permit, rows| {
             crate::candle_wal::merge_runtime(permit, data_root, &path, rows, period, mode)
         },
@@ -3371,34 +3371,37 @@ impl UpdateExecutor for ProductionUpdateExecutor<'_> {
     > {
         Box::pin(async move {
             match provider {
-                UpdateProvider::Ls => update_symbol_period_ls(
-                    self.state,
-                    task,
-                    target_date,
-                    self.allow_rebase,
-                    self.max_physical_attempts,
-                )
-                .await
-                .and_then(|rows| {
+                UpdateProvider::Ls => async {
+                    let rows = update_symbol_period_ls(
+                        self.state,
+                        task,
+                        target_date,
+                        self.allow_rebase,
+                        self.max_physical_attempts,
+                    )
+                    .await?;
+                    let stored = crate::candle_csv::read_async(csv_path(
+                        &self.state.data_root,
+                        &task.venue,
+                        &task.period,
+                        &task.code,
+                    ))
+                    .await?;
                     Ok(UpdateProviderSuccess::Complete {
                         rows,
-                        proof_ids: crate::candle_csv::read(&csv_path(
-                            &self.state.data_root,
-                            &task.venue,
-                            &task.period,
-                            &task.code,
-                        ))?
-                        .iter()
-                        .filter(|r| {
-                            !r.proof_id.is_empty()
-                                && parallel_update::row_in_target(r, task, target_date)
-                        })
-                        .map(|r| r.proof_id.clone())
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .into_iter()
-                        .collect(),
+                        proof_ids: stored
+                            .iter()
+                            .filter(|r| {
+                                !r.proof_id.is_empty()
+                                    && parallel_update::row_in_target(r, task, target_date)
+                            })
+                            .map(|r| r.proof_id.clone())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .into_iter()
+                            .collect(),
                     })
-                }),
+                }
+                .await,
                 UpdateProvider::Kis => {
                     update_symbol_period_kis(
                         self.state,
@@ -4345,7 +4348,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
     if collection_gate::is_shutting_down(data_root) {
         return Ok(TaskDisposition::WindowDeferred);
     }
-    if parallel_update::recover_committed(data_root, progress, task)? {
+    if parallel_update::recover_committed_async(data_root, progress, task).await? {
         return Ok(TaskDisposition::Settled);
     }
     // PLAN-v0.3 §3.3 레그 직전 판정: 수집 대상에서 빠졌거나 휴지통이면 공급자를 부르지
@@ -6214,6 +6217,76 @@ mod update_checkpoint_tests {
     mod fire_loss;
     mod halt1;
     mod kh1;
+    mod bt126_f2 {
+        use super::super::kis_pages;
+        use super::*;
+        #[tokio::test(flavor = "current_thread")]
+        async fn bt126_f2_kr_background_collector_reads_csv_off_tokio_runtime_thread() {
+            let runtime_tid = std::thread::current().id();
+            let root_dir = temp_data_root("bt126-f2-kr");
+            let root = root_dir.as_str().to_owned();
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            crate::collection_targets::test_admit(&root, &["005930"], &[]);
+            let app = axum::Router::new().route(
+                "/internal/candle-ingestion/domestic-equity/:code",
+                axum::routing::get(
+                    |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| async move {
+                        let end = q["time"].clone();
+                        let rows: Vec<Value> = (0..380)
+                            .map(|i| 540 + i)
+                            .chain(std::iter::once(930))
+                            .rev()
+                            .map(|m| format!("{:02}{:02}00", m / 60, m % 60))
+                            .filter(|t| *t <= end)
+                            .take(120)
+                            .map(|t| serde_json::json!({"stck_bsop_date":"20260930","stck_cntg_hour":t,
+                                "stck_oprc":"100","stck_hgpr":"101","stck_lwpr":"99","stck_prpr":"100","cntg_vol":"2"}))
+                            .collect();
+                        let raw = serde_json::json!({"rt_cd":"0","output2":rows}).to_string();
+                        axum::Json(serde_json::json!({"request":q,
+                            "response_sha256":crate::candle_csv::sha(raw.as_bytes()),"raw_response":raw}))
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let state = fixture_engine_with_gateway(&root, None, &url);
+            let task = task("krx:005930:1m");
+            let mut p = UpdateProgress {
+                campaign_id: "bt126-f2".into(),
+                target_date: "2026-09-30".into(),
+                ..Default::default()
+            };
+            let id = coordinate_id(&p, &task);
+            p.coordinates.insert(
+                id.clone(),
+                UpdateCoordinateState {
+                    kis_pages: Some(kis_pages::Journal::new("1m", "20260930", "20260930").unwrap()),
+                    ..Default::default()
+                },
+            );
+            let _ = kis_pages::collect(&state, &task, "2026-09-30", Utc::now(), &mut p, true).await;
+            let csv = csv_path(&root, "krx", "1m", "005930");
+            let seen = crate::candle_csv::test_async_read_threads(&csv);
+            assert!(!seen.is_empty());
+            assert!(seen.iter().all(|t| *t != runtime_tid), "collect: {seen:?}");
+            // Committed-intent recovery reads through the same blocking helper.
+            let loaded = parallel_update::load(&root).unwrap();
+            let journal = loaded.coordinates[&id].kis_pages.as_ref().unwrap();
+            let intent = format!("kh1:{}", journal.pages.last().unwrap().provider_document_id);
+            let mut resumed = loaded.clone();
+            let before = crate::candle_csv::test_async_read_threads(&csv).len();
+            let coordinate = resumed.coordinates.get_mut(&id).unwrap();
+            coordinate.execution_state = UpdateExecutionState::KisInflight;
+            coordinate.commit_intent = Some(intent);
+            let _ = parallel_update::recover_committed_async(&root, &mut resumed, &task).await;
+            let after = crate::candle_csv::test_async_read_threads(&csv);
+            assert!(after.len() > before, "recover must read via read_async");
+            assert!(after.iter().all(|t| *t != runtime_tid), "recover: {after:?}");
+            server.abort();
+        }
+    }
     mod mk2;
     #[tokio::test]
     async fn cal0_reconcile_kr2_requests_and_merges_every_expected_daily_row() {

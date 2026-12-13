@@ -41,24 +41,28 @@ pub(crate) fn attribute_normalized_rows(
 ///
 /// * `lock_wait` - called before each lock wait; its return value is dropped as
 ///   soon as the lock is held (metrics timer hook).
-/// * `pre_check` - adapter check run under the lock before each merge attempt;
-///   an error aborts before any WAL mutation.
+/// * `pre_check` - adapter check run under the lock before each merge attempt
+///   (async so its CSV reads run off the runtime thread); an error aborts
+///   before any WAL mutation.
 /// * `merge` - the adapter's WAL merge call (kept in the admitted owner file so the
 ///   M2 raw-access scanner keeps its exact owners).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn merge_runtime_with_precommit_retry<G>(
+pub(crate) async fn merge_runtime_with_precommit_retry<G, Fut>(
     data_root: &str,
     path: &Path,
     mut permit: crate::series_ledger_store::RuntimeWritePermit,
     new: &[Candle],
     period: &str,
     lock_wait: impl Fn() -> G,
-    mut pre_check: impl FnMut() -> Result<()>,
+    mut pre_check: impl FnMut() -> Fut,
     mut merge: impl FnMut(
         &crate::series_ledger_store::RuntimeWritePermit,
         Vec<crate::candle_csv::Row>,
     ) -> Result<usize>,
-) -> Result<usize> {
+) -> Result<usize>
+where
+    Fut: std::future::Future<Output = Result<()>>,
+{
     let lock = crate::backfill_util::file_lock(path);
     let mut attributed_rows: Option<Vec<crate::candle_csv::Row>> = None;
     let mut retry_idx = 0usize;
@@ -66,7 +70,7 @@ pub(crate) async fn merge_runtime_with_precommit_retry<G>(
         let wait = lock_wait();
         let guard = lock.lock().await;
         drop(wait);
-        pre_check()?;
+        pre_check().await?;
         let rows = match &attributed_rows {
             Some(rows) => rows.clone(),
             None => {
@@ -191,7 +195,7 @@ mod tests {
             &[candle(DAY, 1.0)],
             "D",
             || (),
-            || anyhow::bail!("adapter reject"),
+            || async { anyhow::bail!("adapter reject") },
             must_not_merge,
         )
         .await
@@ -215,7 +219,7 @@ mod tests {
             &[candle(DAY, 1.0)],
             "D",
             || (),
-            || Ok(()),
+            || async { Ok(()) },
             |_, rows| {
                 calls += 1;
                 assert_eq!(rows.len(), 1);

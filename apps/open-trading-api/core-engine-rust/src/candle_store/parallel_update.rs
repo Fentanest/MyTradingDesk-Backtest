@@ -413,36 +413,72 @@ pub(super) fn save_worker(root: &str, local: &UpdateProgress) -> Option<Result<(
         })
         .ok()
 }
+/// Sync form kept for tests; production callers use `recover_committed_async`.
+#[cfg(test)]
 pub(super) fn recover_committed(
     root: &str,
     progress: &mut UpdateProgress,
     task: &UpdateTask,
 ) -> Result<bool> {
+    let Some(path) = recover_committed_path(root, progress, task)? else {
+        return Ok(false);
+    };
+    let rows = crate::candle_csv::read(&path)?;
+    recover_committed_apply(root, progress, task, rows)
+}
+/// BT #126: the committed CSV read runs on the blocking pool.
+pub(super) async fn recover_committed_async(
+    root: &str,
+    progress: &mut UpdateProgress,
+    task: &UpdateTask,
+) -> Result<bool> {
+    let Some(path) = recover_committed_path(root, progress, task)? else {
+        return Ok(false);
+    };
+    let rows = crate::candle_csv::read_async(path).await?;
+    recover_committed_apply(root, progress, task, rows)
+}
+fn recover_committed_path(
+    root: &str,
+    progress: &UpdateProgress,
+    task: &UpdateTask,
+) -> Result<Option<std::path::PathBuf>> {
     let id = coordinate_id(progress, task);
     let Some(state) = progress.coordinates.get(&id) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !matches!(
         state.execution_state,
         UpdateExecutionState::LsInflight | UpdateExecutionState::KisInflight
     ) {
-        return Ok(false);
+        return Ok(None);
     }
     if state
         .kis_pages
         .as_ref()
         .is_some_and(|p| !p.cursor.finished() || p.cursor.label_unverified)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(intent) = &state.commit_intent else {
-        return Ok(false);
+        return Ok(None);
     };
     let path = csv_path(root, &task.venue, &task.period, &task.code);
     if !crate::candle_wal::collection_committed(root, &path, intent)? {
-        return Ok(false);
+        return Ok(None);
     }
-    let rows = crate::candle_csv::read(&path)?;
+    Ok(Some(path))
+}
+fn recover_committed_apply(
+    root: &str,
+    progress: &mut UpdateProgress,
+    task: &UpdateTask,
+    rows: Vec<crate::candle_csv::Row>,
+) -> Result<bool> {
+    let id = coordinate_id(progress, task);
+    let Some(state) = progress.coordinates.get(&id) else {
+        return Ok(false);
+    };
     let covered = if is_daily_family(&task.period) || task.catch_up.is_some() {
         stored_target_row(root, task, task_target_date(progress, task))
     } else {
@@ -502,7 +538,7 @@ pub(super) async fn run<E: UpdateExecutor>(
             let lock =
                 collection_gate::coordinate_lock(root, &task.venue, &task.period, &task.code);
             let _guard = lock.lock().await;
-            recovered |= recover_committed(root, progress, task)?;
+            recovered |= recover_committed_async(root, progress, task).await?;
         }
     }
     if recovered {
