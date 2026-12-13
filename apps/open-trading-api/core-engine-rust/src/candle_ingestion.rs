@@ -830,7 +830,7 @@ impl CandleIngestionService {
                 // 파일은 버리지 않아 ranged writer가 멱등 병합하고, failed는 이 경로가
                 // 건드리지 않는다(오직 checkpoint restart).
                 if existing.state == RequestState::Completed
-                    && !coverage_audit(&self.data_root, existing).target_satisfied
+                    && !coverage_audit(&self.data_root, existing)?.target_satisfied
                 {
                     existing.state = RequestState::New;
                     existing.progress_percent = 0;
@@ -2249,7 +2249,7 @@ pub async fn stage_page_and_commit(
     let coordinate = crate::candle_wal::coordinate(data_root, &path)?;
     if equity_period {
         permit.check_coordinate(Path::new(data_root), &coordinate)?;
-        anyhow::ensure!(crate::candle_wal::readable(&path), "recovery_conflict: coordinate isolated");
+        anyhow::ensure!(canonical_readable_async(path.clone()).await?, "recovery_conflict: coordinate isolated");
     }
     let mut rows = crate::candle_csv::read(&staging)?
         .into_iter()
@@ -2299,7 +2299,7 @@ pub async fn stage_page_and_commit(
     if !complete {
         // The provider cursor can resume durable staging, but published-row
         // progress cannot precede the canonical rename in the final page WAL.
-        return Ok(crate::candle_csv::read(&path)?.len());
+        return Ok(read_canonical_csv_async(path.clone()).await?.len());
     }
     // U30: select the latest supplied label across ALL pages before the WAL
     // compares incoming observations with protected canonical buckets. Keep the
@@ -2331,7 +2331,7 @@ pub async fn stage_page_and_commit(
         selected
     } else { staged };
     if equity_period && staged.is_empty() {
-        return Ok(crate::candle_csv::read(&path)?.len());
+        return Ok(read_canonical_csv_async(path.clone()).await?.len());
     }
     let lock = crate::backfill_util::file_lock(&path);
     let _canonical_guard = lock.lock().await;
@@ -2380,15 +2380,52 @@ pub async fn status_handler(State(state): State<Arc<EngineState>>) -> Json<Value
             Ok(true)=>visible.push(request), Ok(false)=>{}, Err(_)=>return Json(json!({"status":"unavailable","reason":"collection visibility unavailable","total":null}))
         }
     }
-    let mut requests=visible;
+    let requests=visible;
     let mut coverage_by_request = BTreeMap::new();
     let mut coverage_rows_by_request = BTreeMap::new();
-    for request in &mut requests {
-        let audit = coverage_audit(&state.data_root, request);
-        request.checkpoint.rows_written = audit.rows;
-        request.checkpoint.last_timestamp = audit.last_timestamp;
-        coverage_rows_by_request.insert(request.request_id.clone(), audit.rows);
-        coverage_by_request.insert(request.request_id.clone(), json!(audit));
+    let mut coverage_audit_errors: BTreeMap<String, String> = BTreeMap::new();
+    // BT #124: canonical reads may wait on a same-coordinate commit (up to 2s);
+    // keep them off the Tokio worker thread.
+    let audit_root = state.data_root.clone();
+    let audited = tokio::task::spawn_blocking(move || {
+        let audits = requests
+            .iter()
+            .map(|request| coverage_audit(&audit_root, request))
+            .collect::<Vec<_>>();
+        (requests, audits)
+    })
+    .await;
+    let (mut requests, audits) = match audited {
+        Ok(pair) => pair,
+        Err(error) => return Json(json!({"error":error.to_string()})),
+    };
+    for (request, audit) in requests.iter_mut().zip(audits) {
+        match audit {
+            Ok(audit) => {
+                request.checkpoint.rows_written = audit.rows;
+                request.checkpoint.last_timestamp = audit.last_timestamp;
+                coverage_rows_by_request.insert(request.request_id.clone(), audit.rows);
+                coverage_by_request.insert(request.request_id.clone(), json!(audit));
+            }
+            Err(error) => {
+                // Corrupt/unreadable canonical store: never report it as an empty
+                // 0-row store and keep the previously recorded checkpoint.
+                let message = error.to_string();
+                coverage_by_request.insert(request.request_id.clone(), json!({
+                    "status": "unavailable",
+                    "audit_error": message,
+                    "rows": null,
+                    "first_timestamp": null,
+                    "last_timestamp": null,
+                    "required_start_ts": request.required_start_ts,
+                    "required_end_ts": request.required_end_ts,
+                    "span_satisfied": null,
+                    "provenance_complete": null,
+                    "target_satisfied": null,
+                }));
+                coverage_audit_errors.insert(request.request_id.clone(), message);
+            }
+        }
     }
     let asset_classes = [
         "equity_kr",
@@ -2449,6 +2486,10 @@ pub async fn status_handler(State(state): State<Arc<EngineState>>) -> Json<Value
                 // per-request progress numbers; it is terminal / total.
                 "progress_percent": processing_rate,
                 "listing_coverage": listing,
+                "audit_error_count": selected
+                    .iter()
+                    .filter(|request| coverage_audit_errors.contains_key(&request.request_id))
+                    .count(),
             }),
         );
     }
@@ -2559,6 +2600,7 @@ pub async fn status_handler(State(state): State<Arc<EngineState>>) -> Json<Value
         },
         "registered_sources": sources,
         "coverage": coverage_by_request,
+        "coverage_audit_errors": coverage_audit_errors,
         "requests": requests,
     }))
 }
@@ -2726,7 +2768,7 @@ struct CoverageAudit {
     missing_ranges: Vec<CoverageGap>,
 }
 
-fn coverage_audit(data_root: &str, request: &IngestionRequest) -> CoverageAudit {
+fn coverage_audit(data_root: &str, request: &IngestionRequest) -> Result<CoverageAudit> {
     let resolved = if request.checkpoint.resolved_symbol.is_empty() {
         &request.key.symbol
     } else {
@@ -2740,15 +2782,20 @@ fn coverage_audit(data_root: &str, request: &IngestionRequest) -> CoverageAudit 
             .join(format!("{}.csv", request.key.symbol)),
         "equity_us" => match equity_us_store_path(data_root, &request.key, resolved) {
             Ok(path) => path,
-            Err(_) => return CoverageAudit::default(),
+            // Unresolved key (e.g. by_id_v1 without physical_id): read-only audit
+            // of a store that cannot exist yet, not a corruption signal.
+            Err(_) => return Ok(CoverageAudit::default()),
         },
         _ => match store_path(data_root, &request.key, resolved) {
             Ok(path) => path,
-            Err(_) => return CoverageAudit::default(),
+            // Unresolved future symbol: same as above, nothing to audit.
+            Err(_) => return Ok(CoverageAudit::default()),
         },
     };
-    let stored = crate::candle_csv::read(&path).unwrap_or_default();
-    let coordinate = crate::candle_wal::coordinate(data_root, &path).unwrap_or_default();
+    // candle_csv::read maps a missing file to Ok(empty); any Err is real
+    // corruption/conflict/I-O and must not be mistaken for an empty store.
+    let stored = read_canonical_csv(&path)?;
+    let coordinate = crate::candle_wal::coordinate(data_root, &path)?;
     let provenance_complete = !stored.is_empty()
         && stored
             .iter()
@@ -2792,7 +2839,7 @@ fn coverage_audit(data_root: &str, request: &IngestionRequest) -> CoverageAudit 
         }
     }
     let internal_gaps = internal_coverage_gaps(&rows, &request.key.timeframe);
-    CoverageAudit {
+    Ok(CoverageAudit {
         rows: rows.len() as u64,
         first_timestamp: first,
         last_timestamp: last,
@@ -2807,12 +2854,64 @@ fn coverage_audit(data_root: &str, request: &IngestionRequest) -> CoverageAudit 
         // drive terminal completion without an exchange calendar/trade ledger.
         target_satisfied: span_satisfied && provenance_complete && !label_unverified,
         missing_ranges,
-    }
+    })
+}
+
+#[cfg(test)]
+pub(crate) static CANONICAL_READ_THREADS: std::sync::Mutex<Vec<(PathBuf, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn read_canonical_csv(path: &Path) -> Result<Vec<crate::candle_csv::Row>> {
+    #[cfg(test)]
+    CANONICAL_READ_THREADS
+        .lock()
+        .unwrap()
+        .push((path.to_path_buf(), std::thread::current().id()));
+    crate::candle_csv::read(path)
+}
+
+async fn read_canonical_csv_async(path: PathBuf) -> Result<Vec<crate::candle_csv::Row>> {
+    tokio::task::spawn_blocking(move || read_canonical_csv(&path)).await?
+}
+
+fn canonical_readable(path: &Path) -> bool {
+    #[cfg(test)]
+    CANONICAL_READ_THREADS
+        .lock()
+        .unwrap()
+        .push((path.to_path_buf(), std::thread::current().id()));
+    crate::candle_wal::readable(path)
+}
+
+async fn canonical_readable_async(path: PathBuf) -> Result<bool> {
+    Ok(tokio::task::spawn_blocking(move || canonical_readable(&path)).await?)
+}
+
+async fn coverage_audit_async(data_root: &str, request: &IngestionRequest) -> Result<CoverageAudit> {
+    let (data_root, request) = (data_root.to_string(), request.clone());
+    tokio::task::spawn_blocking(move || coverage_audit(&data_root, &request)).await?
+}
+
+pub(crate) async fn incremental_index_store_boundary_async(
+    data_root: &str,
+    request: &IngestionRequest,
+) -> Result<Option<i64>> {
+    let (data_root, request) = (data_root.to_string(), request.clone());
+    tokio::task::spawn_blocking(move || incremental_index_store_boundary(&data_root, &request)).await?
+}
+
+async fn committed_represented_row_exists_async(
+    data_root: &str,
+    request: &IngestionRequest,
+    resolved_symbol: &str,
+) -> Result<bool> {
+    let (data_root, request, symbol) = (data_root.to_string(), request.clone(), resolved_symbol.to_string());
+    tokio::task::spawn_blocking(move || committed_represented_row_exists(&data_root, &request, &symbol)).await?
 }
 
 #[cfg(test)]
 pub(crate) fn test_target_satisfied(root: &str, request: &IngestionRequest) -> bool {
-    coverage_audit(root, request).target_satisfied
+    coverage_audit(root, request).expect("coverage_audit").target_satisfied
 }
 
 /// Existing tail boundary for a consumer-driven incremental index refresh.
@@ -2821,7 +2920,7 @@ pub(crate) fn test_target_satisfied(root: &str, request: &IngestionRequest) -> b
 pub(crate) fn incremental_index_store_boundary(
     data_root: &str,
     request: &IngestionRequest,
-) -> Option<i64> {
+) -> Result<Option<i64>> {
     // BT #116: seed-manifest index minute series advance every trading day.
     // The canonical CSV tail is the only valid stopping point, so a non-empty
     // store supplies it; an empty store still walks the full seed depth.
@@ -2829,28 +2928,29 @@ pub(crate) fn incremental_index_store_boundary(
         && matches!(request.key.asset.as_str(), "index_kr" | "index_us")
         && request.key.timeframe.ends_with('m')
     {
-        return coverage_audit(data_root, request).last_timestamp;
+        return Ok(coverage_audit(data_root, request)?.last_timestamp);
     }
     if request.request_source != "consumer_store_miss"
         || !matches!(request.key.asset.as_str(), "index_kr" | "index_us")
     {
-        return None;
+        return Ok(None);
     }
-    let audit = coverage_audit(data_root, request);
-    let first = audit.first_timestamp?;
-    let last = audit.last_timestamp?;
+    let audit = coverage_audit(data_root, request)?;
+    let (Some(first), Some(last)) = (audit.first_timestamp, audit.last_timestamp) else {
+        return Ok(None);
+    };
     if request
         .required_start_ts
         .is_some_and(|required| first > required)
     {
-        return None;
+        return Ok(None);
     }
     let finalization =
         index_period_finalization_provider_cursor(&request.checkpoint.cursor).is_some();
     let missing_tail = request
         .required_end_ts
         .is_some_and(|required| last < required);
-    (finalization || missing_tail).then_some(last)
+    Ok((finalization || missing_tail).then_some(last))
 }
 
 fn internal_coverage_gaps(rows: &[Candle], timeframe: &str) -> Vec<CoverageGap> {
@@ -3038,10 +3138,20 @@ pub async fn registration_handler(
 
         physical_id: None,
         identity_map_revision: None,};
-    body.validate_required_range(&key)
-        .and_then(|end| state
-        .candle_ingestion
-        .register_required(key, "user_registration", body.required_start_ts, end))
+    // BT #124: register_required may audit canonical files (a same-coordinate
+    // commit can make that wait up to 2s); keep it off the Tokio worker thread.
+    let registered = match body.validate_required_range(&key) {
+        Ok(end) => {
+            let service = state.candle_ingestion.clone();
+            let start = body.required_start_ts;
+            tokio::task::spawn_blocking(move || service.register_required(key, "user_registration", start, end))
+                .await
+                .map_err(|error| anyhow!("registration task failed: {error}"))
+                .and_then(|result| result)
+        }
+        Err(error) => Err(error),
+    };
+    registered
         .and_then(|(request_id, duplicate)| {
             if !duplicate {
                 state.candle_ingestion.start(&ControlScope {
@@ -3150,15 +3260,17 @@ pub async fn integrity_recollection_handler(
             Json(json!({"error": "integrity recollection start exceeds end"})),
         ));
     }
-    let (request_id, duplicate) = state
-        .candle_ingestion
-        .register_required(
-            key.clone(),
-            "integrity_recollection",
-            Some(start),
-            Some(end),
-        )
-        .map_err(registration_error)?;
+    let (request_id, duplicate) = {
+        let service = state.candle_ingestion.clone();
+        let key = key.clone();
+        tokio::task::spawn_blocking(move || {
+            service.register_required(key, "integrity_recollection", Some(start), Some(end))
+        })
+        .await
+        .map_err(|error| anyhow!("registration task failed: {error}"))
+        .and_then(|result| result)
+        .map_err(registration_error)?
+    };
     let receipt_path = Path::new(&state.data_root)
         .join("diagnostics/candle-store/n1-recollection-imports")
         .join(format!("{request_id}.json"));
@@ -3222,12 +3334,13 @@ pub async fn store_miss_handler(
     State(state): State<Arc<EngineState>>,
     Json(body): Json<StoreMissBody>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    crate::historical_reader::submit_store_miss(
-        body.key,
-        body.required_start_ts,
-        body.required_end_ts,
-        state.candle_ingestion.as_ref(),
-    )
+    let service = state.candle_ingestion.clone();
+    let (key, start, end) = (body.key, body.required_start_ts, body.required_end_ts);
+    tokio::task::spawn_blocking(move || {
+        crate::historical_reader::submit_store_miss(key, start, end, service.as_ref())
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("store-miss task failed: {error}")}))))?
     .map(|request| {
         // Registration is idempotent: a retained failed request is not a new
         // runnable job. Report the current provider's exact request, without
@@ -4765,7 +4878,7 @@ where
     crate::candle_provenance::scope(async {
         // A pre-existing file is only a short-circuit when it covers the requested
         // boundaries. "has one row" was the false completion that stranded W3.
-        let before = coverage_audit(&state.data_root, request);
+        let before = coverage_audit_async(&state.data_root, request).await?;
         let finalization_provider_cursor =
             index_period_finalization_provider_cursor(&request.checkpoint.cursor);
         let force_period_finalization = finalization_provider_cursor.is_some();
@@ -4862,7 +4975,7 @@ where
             crate::candle_ingestion_fetch::complete_at_incremental_store_boundary(
                 request,
                 fetched_outcome,
-                incremental_index_store_boundary(&state.data_root, request),
+                incremental_index_store_boundary_async(&state.data_root, request).await?,
             )
         } else {
             fetched_outcome
@@ -4912,7 +5025,7 @@ where
                     let mut represented_row_absent = false;
                     if force_period_finalization && request.key.asset == "index_kr" && request.key.timeframe == "D" {
                         ensure_current_finalization_date(request, clock())?;
-                        if !committed_represented_row_exists(&state.data_root, request, &resolved_symbol)? {
+                        if !committed_represented_row_exists_async(&state.data_root, request, &resolved_symbol).await? {
                             represented_row_absent = true;
                             tracing::info!("represented row absent, finalization skipped: request_id={}, symbol={}", request.request_id, request.key.symbol);
                         }
@@ -4999,11 +5112,11 @@ where
         } else {fetched.rows};
         let count = crate::provider_bad_rows::ingestion::replay_scope(replaying_response,async {Ok::<usize,anyhow::Error>(if rows.is_empty() && !period_staging && matches!(request.key.asset.as_str(),"equity_kr"|"equity_us") {
             let venue=if request.key.asset=="equity_us" {"us"} else {match request.key.market.as_str() {"krx"|"J"=>"krx","nxt"|"NX"=>"nxt",_=>"unified"}};
-            crate::candle_csv::read(&if request.key.asset == "equity_us" {
+            read_canonical_csv_async(if request.key.asset == "equity_us" {
                 equity_us_store_path(&state.data_root, &request.key, &request.key.symbol)?
             } else {
                 Path::new(&state.data_root).join("candle-store").join(venue).join(&request.key.timeframe).join(format!("{}.csv",request.key.symbol))
-            })?.len()
+            }).await?.len()
         } else {match request.key.asset.as_str() {
             "equity_kr" if period_staging => {
                 stage_page_and_commit(&state.data_root, &request.request_id, &request.key,
@@ -5055,7 +5168,7 @@ where
             && request.key.timeframe == "D"
         {
             ensure_current_finalization_date(request, clock())?;
-            if !committed_represented_row_exists(&state.data_root, request, &resolved_symbol)? {
+            if !committed_represented_row_exists_async(&state.data_root, request, &resolved_symbol).await? {
                 represented_row_absent = true;
                 tracing::info!("represented row absent, finalization skipped: request_id={}, symbol={}", request.request_id, request.key.symbol);
             }
@@ -5090,7 +5203,7 @@ where
                 resolved_symbol,
                 rows_written: count as u64,
                 last_timestamp: if period_staging {
-                    coverage_audit(&state.data_root, request).last_timestamp
+                    coverage_audit_async(&state.data_root, request).await?.last_timestamp
                 } else { rows.last().map(|row| row.ts) },
                 oldest_provider_date: [
                     request.checkpoint.oldest_provider_date.as_str(),
@@ -5115,7 +5228,7 @@ where
                 // accumulation stopped forever. An explicit bounded demand keeps
                 // the terminal unattainable verdict below.
                 && request.request_source != "seed_manifest"
-                && (request.required_start_ts.is_none() || !coverage_audit(&state.data_root, request).target_satisfied) {
+                && (request.required_start_ts.is_none() || !coverage_audit_async(&state.data_root, request).await?.target_satisfied) {
                 Some("coverage_unattainable: KIS index minute window exhausted (past=Y, max 102, no continuation); P8 실측 이월".into())
             } else { None },
         })
@@ -6238,7 +6351,7 @@ mod tests {
         assert!(!classified.resumable);
         assert!(classified.message.starts_with("label_unverified:"));
         assert!(!classified.message.contains("coverage_unattainable"));
-        assert!(!coverage_audit(&state.data_root, &request).target_satisfied);
+        assert!(!coverage_audit(&state.data_root, &request).unwrap().target_satisfied);
         let path = root.join("candle-store/krx/1m/005930.csv");
         let stored = crate::candle_csv::read(&path).unwrap();
         assert_eq!(stored.iter().map(|r|r.candle.ts).collect::<Vec<_>>(), vec![start,end]);
@@ -10439,7 +10552,7 @@ mod tests {
         };
         // An empty store must not report a boundary: the first run walks depth.
         assert_eq!(
-            incremental_index_store_boundary(root.to_str().unwrap(), &request),
+            incremental_index_store_boundary(root.to_str().unwrap(), &request).unwrap(),
             None
         );
         let path = store_path(root.to_str().unwrap(), &request.key, "001").unwrap();
@@ -10447,7 +10560,7 @@ mod tests {
         let last = 1_757_000_000;
         std::fs::write(&path, format!("{last},100,101,99,100,1\n")).unwrap();
         assert_eq!(
-            incremental_index_store_boundary(root.to_str().unwrap(), &request),
+            incremental_index_store_boundary(root.to_str().unwrap(), &request).unwrap(),
             Some(last)
         );
         drop(service);
@@ -10880,6 +10993,179 @@ mod tests {
         server.abort();
     }
 
+
+    fn bt124_index_key() -> IngestionKey {
+        IngestionKey {
+            asset: "index_kr".into(), market: "krx".into(), symbol: "001".into(),
+            timeframe: "D".into(), physical_id: None, identity_map_revision: None,
+        }
+    }
+
+    fn bt124_threads_for(path: &Path) -> Vec<std::thread::ThreadId> {
+        CANONICAL_READ_THREADS.lock().unwrap().iter()
+            .filter(|(p, _)| p == path).map(|(_, tid)| *tid).collect()
+    }
+
+    async fn bt124_completed_index_request(
+        service: &CandleIngestionService,
+        key: IngestionKey,
+        end: i64,
+        source: &str,
+    ) -> String {
+        let (id, _) = service.register_required(key, source, None, Some(end)).unwrap();
+        let scope = ControlScope { request_id: Some(id.clone()), ..ControlScope::default() };
+        service.start(&scope).unwrap();
+        service.dispatch_next().unwrap().unwrap();
+        service.checkpoint(&id, Checkpoint {
+            cursor: "bt124-cursor".into(), rows_written: 7, ..Checkpoint::default()
+        }, 100, true).unwrap();
+        id
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt124_async_canonical_reads_run_off_tokio_runtime_thread() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
+        let runtime_tid = std::thread::current().id();
+        let (root, service) = service("bt124-threads");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let root_str = root.to_str().unwrap().to_string();
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
+        crate::provider_bad_rows::tests::initialize(&root_str);
+
+        // stage_page_and_commit: incomplete page (:2302 path) then terminal page (:2252 readable).
+        let key = IngestionKey { asset: "equity_kr".into(), market: "krx".into(), symbol: "005930".into(),
+            timeframe: "W".into(), physical_id: None, identity_map_revision: None };
+        let candle = Candle::new(integrity_date_timestamp("20030102").unwrap(), 140., 150., 130., 145., 10.);
+        let raw = json!({"rt_cd":"0","output2":[{
+            "stck_bsop_date":"20030102","stck_oprc":"140","stck_hgpr":"150","stck_lwpr":"130","stck_clpr":"145","acml_vol":"10"}]}).to_string();
+        for complete in [false, true] {
+            crate::candle_provenance::scope(async {
+                crate::candle_provenance::capture(ProviderProof {
+                    provider: "kis".into(), endpoint_tr: "FHKST03010100".into(),
+                    response_hash: crate::candle_csv::sha(raw.as_bytes()), raw_response: raw.clone(),
+                    response_at: Utc::now().to_rfc3339(), http_status: 200, ..Default::default() });
+                stage_page_and_commit(&root_str, "bt124-stage", &key, "005930", "kis:FHKST03010100",
+                    if complete { &[] } else { std::slice::from_ref(&candle) }, complete).await.unwrap();
+            }).await;
+        }
+        let canonical = std::fs::canonicalize(&root).unwrap().join("candle-store/krx/W/005930.csv");
+        let stage_threads = bt124_threads_for(&canonical);
+        assert!(stage_threads.len() >= 2, "{stage_threads:?}");
+        assert!(stage_threads.iter().all(|tid| *tid != runtime_tid));
+
+        // status_handler + incremental boundary on an index request.
+        let (index_id, _) = service
+            .register_required(bt124_index_key(), "consumer_store_miss", None, Some(1_757_000_000)).unwrap();
+        let index_request = service.snapshot().into_iter().find(|r| r.request_id == index_id).unwrap();
+        let index_path = store_path(&root_str, &index_request.key, "001").unwrap();
+        // Completed request whose range the store_miss handler will widen, so
+        // register_required_inner really runs coverage_audit.
+        let mut widened_key = bt124_index_key();
+        widened_key.symbol = "002".into();
+        let widened_end = 1_757_000_000;
+        let widened_id = bt124_completed_index_request(&service, widened_key.clone(), widened_end, "consumer_store_miss").await;
+        let widened_path = store_path(&root_str, &widened_key, "002").unwrap();
+        let state = Arc::new(offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1")));
+        let Json(_) = status_handler(State(state.clone())).await;
+        let after_status = bt124_threads_for(&index_path);
+        assert!(!after_status.is_empty());
+        assert_eq!(incremental_index_store_boundary_async(&root_str, &index_request).await.unwrap(), None);
+        let after_boundary = bt124_threads_for(&index_path);
+        assert!(after_boundary.len() > after_status.len());
+        assert!(after_boundary.iter().all(|tid| *tid != runtime_tid));
+
+        // store_miss_handler -> register_required_inner -> coverage_audit.
+        let before_miss = bt124_threads_for(&widened_path).len();
+        let miss: StoreMissBody = serde_json::from_value(json!({
+            "key": {"asset": "index_kr", "market": "krx", "symbol": "002", "timeframe": "D"},
+            "required_end_ts": widened_end + 7 * 86_400,
+        })).unwrap();
+        let (status, _) = store_miss_handler(State(state.clone()), Json(miss)).await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let miss_threads = bt124_threads_for(&widened_path);
+        assert!(miss_threads.len() > before_miss, "coverage_audit did not run: {widened_id}");
+        assert!(miss_threads.iter().all(|tid| *tid != runtime_tid));
+    }
+
+    #[tokio::test]
+    async fn bt124_coverage_audit_propagates_corruption_instead_of_empty_store() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
+        let (root, service) = service("bt124-corrupt");
+        let root_str = root.to_str().unwrap().to_string();
+        let old_end = 1_757_000_000;
+        let id = bt124_completed_index_request(&service, bt124_index_key(), old_end, "consumer_store_miss").await;
+        let request = service.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
+
+        // a. Missing file is an empty store, not an error.
+        let audit = coverage_audit(&root_str, &request).unwrap();
+        assert_eq!((audit.rows, audit.target_satisfied), (0, false));
+
+        // Corrupt the canonical file.
+        let path = store_path(&root_str, &request.key, "001").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not-a-valid-row\n").unwrap();
+        assert!(crate::candle_csv::read(&path).is_err());
+
+        // b/d. audit and incremental boundary surface the error.
+        assert!(coverage_audit(&root_str, &request).is_err());
+        assert!(incremental_index_store_boundary(&root_str, &request).is_err());
+        let mut consumer = request.clone();
+        consumer.request_source = "consumer_store_miss".into();
+        assert!(incremental_index_store_boundary(&root_str, &consumer).is_err());
+
+        // c. register_required keeps Completed and the cursor.
+        assert!(service.register_required(bt124_index_key(), "consumer_store_miss", None, Some(old_end + 7 * 86_400)).is_err());
+        let kept = service.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
+        assert_eq!(kept.state, RequestState::Completed);
+        assert_eq!(kept.checkpoint.cursor, "bt124-cursor");
+
+        // e. status_handler reports unavailable and keeps the checkpoint.
+        let state = Arc::new(offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1")));
+        let Json(status) = status_handler(State(state.clone())).await;
+        let entry = &status["coverage"][&id];
+        assert_eq!(entry["status"], "unavailable");
+        assert!(!entry["audit_error"].as_str().unwrap().is_empty());
+        assert!(entry["rows"].is_null());
+        assert!(status["coverage_audit_errors"][&id].is_string());
+        assert_eq!(status["asset_classes"]["index_kr"]["audit_error_count"], 1);
+        let reported = status["requests"].as_array().unwrap().iter().find(|r| r["request_id"] == id.as_str()).unwrap();
+        assert_eq!(reported["checkpoint"]["rows_written"], 7);
+    }
+
+    #[tokio::test]
+    async fn bt124_ingest_one_does_not_call_provider_when_coverage_audit_fails() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let counter = hits.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                if listener.accept().await.is_ok() {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let (root, service) = service("bt124-ingest-one");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let root_str = root.to_str().unwrap().to_string();
+        let (id, _) = service.register_required(bt124_index_key(), "consumer_store_miss", None, Some(1_757_000_000)).unwrap();
+        let request = service.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
+        let path = store_path(&root_str, &request.key, "001").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not-a-valid-row\n").unwrap();
+        let mut engine = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
+        engine.gateway_internal_url = url;
+        let state = Arc::new(engine);
+        let error = ingest_one(&state, &request).await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(!message.contains("OwnerMismatch"), "{message}");
+        let expected = crate::candle_csv::read(&path).unwrap_err().to_string();
+        assert!(message.contains(&expected), "{message} vs {expected}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "provider must not be called");
+        server.abort();
+    }
 }
 
 // C2-F1 exercises the actual registration gate against native official inputs.
