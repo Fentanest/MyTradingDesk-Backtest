@@ -202,17 +202,21 @@ export interface KisStrategyFile {
   };
   risk?: {
     max_position_size?: number;
-    stop_loss?: { enabled: boolean; percent: number; basis?: string };
-    take_profit?: { enabled: boolean; percent: number; basis?: "entry_pct" | "equity_pct" };
+    stop_loss?: { enabled: boolean; percent?: number; basis?: string; atr_period?: number; atr_multiplier?: number };
+    take_profit?: { enabled: boolean; percent?: number; basis?: "entry_pct" | "equity_pct" | "atr" | "r_multiple"; atr_period?: number; atr_multiplier?: number; r_multiple?: number };
     trailing_stop?: {
       enabled: boolean;
-      percent: number;
-      basis?: "entry_pct" | "equity_pct";
+      percent?: number;
+      basis?: "entry_pct" | "equity_pct" | "atr";
+      atr_period?: number;
+      atr_multiplier?: number;
       bull_percent?: number;
       activation_profit_pct?: number;
     };
     break_even?: { enabled: boolean; percent: number; basis?: "entry_pct" | "equity_pct" };
-    time_stop?: { enabled: boolean; force_exit_at_hhmm: string };
+    time_stop?: { enabled: boolean; force_exit_at_hhmm?: string; max_bars?: number; max_days?: number };
+    reentry_cooldown?: { enabled: boolean; bars?: number; after?: "any_exit" | "loss_exit" };
+    max_scale_in_count?: number;
     entry_window?: {
       enabled: boolean;
       allow_entry_after_hhmm: string;

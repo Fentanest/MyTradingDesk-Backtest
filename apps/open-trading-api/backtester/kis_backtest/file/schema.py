@@ -155,6 +155,9 @@ class RiskConfig(ExecutionModel):
     profit_protect: dict[str, Any] | None = None
     regime_guard: dict[str, Any] | None = None
     max_daily_buys_per_symbol: Any | None = None
+    # S1 계약(실행은 S2): 재진입 대기·추가매수 횟수 한도. 값 검사는 validate_risk_fields.
+    reentry_cooldown: dict[str, Any] | None = None
+    max_scale_in_count: Any | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -163,10 +166,12 @@ class RiskConfig(ExecutionModel):
             # 1.2 에서 삭제된 키는 구조 검사 전에 경로 오류(자동 변환 없음).
             legacy_risk_key_rejection(value)
             fields = {
-                'stop_loss': 'enabled percent basis', 'take_profit': 'enabled percent basis',
-                'trailing_stop': 'enabled percent basis bull_percent activation_profit_pct',
+                'stop_loss': 'enabled percent basis atr_period atr_multiplier',
+                'take_profit': 'enabled percent basis atr_period atr_multiplier r_multiple',
+                'trailing_stop': 'enabled percent basis bull_percent activation_profit_pct atr_period atr_multiplier',
                 'break_even': 'enabled percent basis',
-                'time_stop': 'enabled force_exit_at_hhmm',
+                'time_stop': 'enabled force_exit_at_hhmm max_bars max_days',
+                'reentry_cooldown': 'enabled bars after',
                 'entry_window': 'enabled allow_entry_after_hhmm allow_entry_before_hhmm allow_overnight',
                 'profit_protect': 'enabled activation_profit_pct protect_profit_pct',
                 'regime_guard': 'enabled bull_floor regime_lookback rsi_period trend_period bull_sell_fraction',

@@ -92,6 +92,17 @@ def validate_risk_fields(risk):
     buys = risk.get('max_daily_buys_per_symbol')
     if buys is not None and not (_integer(buys) and buys >= 1):
         fail('max_daily_buys_per_symbol')
+    # S1 확장: 정수 ≥ 1 필드.
+    for path, value in (('max_scale_in_count', risk.get('max_scale_in_count')),
+                        ('time_stop.max_bars', (risk.get('time_stop') or {}).get('max_bars') if isinstance(risk.get('time_stop'), dict) else None),
+                        ('time_stop.max_days', (risk.get('time_stop') or {}).get('max_days') if isinstance(risk.get('time_stop'), dict) else None),
+                        ('reentry_cooldown.bars', (risk.get('reentry_cooldown') or {}).get('bars') if isinstance(risk.get('reentry_cooldown'), dict) else None)):
+        if value is not None and not (_integer(value) and value >= 1):
+            fail(path)
+    for block in ('stop_loss', 'take_profit', 'trailing_stop'):
+        config = risk.get(block) if isinstance(risk.get(block), dict) else {}
+        if config.get('atr_period') is not None and not (_integer(config['atr_period']) and config['atr_period'] >= 1):
+            fail(f'{block}.atr_period')
 
 
 # 단일 정의: contracts/strategy/defaults.json. 운영 이미지는 저장소 루트 계약 폴더를 담지 않아
@@ -119,6 +130,16 @@ def canonical_stop_loss_basis(raw):
 
 def _positive_finite(value):
     return _number(value) and value > 0
+
+
+def _extended_basis(block, basis):
+    """S1 확장 기준(atr·r_multiple). 별칭 표(defaults.json) 밖이라 따로 본다."""
+    key = basis.strip().lower() if isinstance(basis, str) else None
+    if key == 'atr' and block != 'break_even':
+        return 'atr'
+    if key == 'r_multiple' and block == 'take_profit':
+        return 'r_multiple'
+    return None
 
 
 def validate_sizing_and_risk_blocks(doc):
@@ -152,11 +173,32 @@ def validate_sizing_and_risk_blocks(doc):
         if config.get('enabled') is None:
             raise ValueError(f'RISK_FIELD_INVALID: risk.{block}.enabled')
         # 존재하지만 bool 이 아닌 값은 이후 구조 검사(EXECUTION_TYPE_MISMATCH, F18 순서)가 거절한다.
-        if config['enabled'] is True and config.get('percent') is None:
-            raise ValueError(f'RISK_FIELD_INVALID: risk.{block}.percent')
         basis = config.get('basis')
-        if basis is not None and canonical_stop_loss_basis(basis) is None:
-            raise ValueError(f'RISK_FIELD_INVALID: risk.{block}.basis')
+        mode = _extended_basis(block, basis)
+        if mode is None:
+            if basis is not None and canonical_stop_loss_basis(basis) is None:
+                raise ValueError(f'RISK_FIELD_INVALID: risk.{block}.basis')
+            mode = 'percent'
+        for key in ('atr_multiplier', 'r_multiple'):
+            if config.get(key) is not None and not _positive_finite(config[key]):
+                raise ValueError(f'RISK_FIELD_INVALID: risk.{block}.{key}')
+        if config['enabled'] is True:
+            if mode == 'atr':
+                for key in ('atr_period', 'atr_multiplier'):
+                    if config.get(key) is None:
+                        raise ValueError(f'RISK_FIELD_INVALID: risk.{block}.{key}')
+            elif mode == 'r_multiple':
+                stop = risk.get('stop_loss')
+                if config.get('r_multiple') is None or not (isinstance(stop, dict) and stop.get('enabled') is True):
+                    raise ValueError(f'RISK_FIELD_INVALID: risk.{block}.r_multiple')
+            elif config.get('percent') is None:
+                raise ValueError(f'RISK_FIELD_INVALID: risk.{block}.percent')
+    cooldown = risk.get('reentry_cooldown')
+    if isinstance(cooldown, dict):
+        if cooldown.get('enabled') is True and cooldown.get('bars') is None:
+            raise ValueError('RISK_FIELD_INVALID: risk.reentry_cooldown.bars')
+        if cooldown.get('after') is not None and cooldown['after'] not in ('any_exit', 'loss_exit'):
+            raise ValueError('RISK_FIELD_INVALID: risk.reentry_cooldown.after')
 
 
 def validate_graph_risk_nodes(doc):
@@ -167,7 +209,8 @@ def validate_graph_risk_nodes(doc):
     sources = {e.get('source') for e in (graph.get('edges') or []) if isinstance(e, dict)}
 
     def enabled(block):
-        return isinstance(block, dict) and block.get('enabled') is True and block.get('percent') is not None
+        return isinstance(block, dict) and block.get('enabled') is True and (
+            block.get('percent') is not None or str(block.get('basis', '')).strip().lower() in ('atr', 'r_multiple'))
 
     def non_empty(value):
         return isinstance(value, str) and value.strip() != ''

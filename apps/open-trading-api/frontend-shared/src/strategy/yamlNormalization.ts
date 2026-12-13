@@ -83,6 +83,22 @@ export function riskFieldError(risk: unknown): string | null {
   if (present(fraction) && !(finiteNumber(fraction) && fraction > 0 && fraction <= 1)) return fail("regime_guard.bull_sell_fraction");
   const buys = r.max_daily_buys_per_symbol;
   if (present(buys) && !(integer(buys) && (buys as number) >= 1)) return fail("max_daily_buys_per_symbol");
+  // S1 확장: 정수 ≥ 1 / 유한 > 0 필드(enabled 와 무관하게 값이 있으면 범위를 본다).
+  const timeStop = record(r.time_stop) ? r.time_stop : {};
+  const cooldown = record(r.reentry_cooldown) ? r.reentry_cooldown : {};
+  for (const [path, v] of [
+    ["max_scale_in_count", r.max_scale_in_count], ["time_stop.max_bars", timeStop.max_bars],
+    ["time_stop.max_days", timeStop.max_days], ["reentry_cooldown.bars", cooldown.bars],
+  ] as Array<[string, unknown]>) {
+    if (present(v) && !(integer(v) && (v as number) >= 1)) return fail(path);
+  }
+  for (const block of ["stop_loss", "take_profit", "trailing_stop"]) {
+    const config = record(r[block]) ? r[block] : {};
+    if (present(config.atr_period) && !(integer(config.atr_period) && (config.atr_period as number) >= 1)) return fail(`${block}.atr_period`);
+    for (const key of ["atr_multiplier", "r_multiple"]) {
+      if (present(config[key]) && !(finiteNumber(config[key]) && (config[key] as number) > 0)) return fail(`${block}.${key}`);
+    }
+  }
   return null;
 }
 
@@ -147,16 +163,38 @@ export function positionSizingError(strategy: unknown): string | null {
   return null;
 }
 
-/** #130: 존재하는 risk 블록은 enabled 필수, 켜졌으면 percent 필수, basis 는 별칭 표 안. */
+/** S1 확장 기준(atr·r_multiple). 별칭 표(defaults.json) 밖이라 따로 본다. break_even 은 허용하지 않는다. */
+function extendedBasis(block: string, basis: unknown): "atr" | "r_multiple" | null {
+  const key = typeof basis === "string" ? basis.trim().toLowerCase() : null;
+  if (key === "atr" && block !== "break_even") return "atr";
+  if (key === "r_multiple" && block === "take_profit") return "r_multiple";
+  return null;
+}
+
+/** #130: 존재하는 risk 블록은 enabled 필수, 켜졌으면 percent(atr 은 atr_period·atr_multiplier, r_multiple 은 r_multiple+켜진 손절) 필수, basis 는 별칭 표 또는 S1 확장. */
 export function riskBlockRequiredError(risk: unknown): string | null {
   const r = record(risk) ? risk : {};
+  const absent = (v: unknown) => v === undefined || v === null;
   for (const block of ["stop_loss", "take_profit", "trailing_stop", "break_even"]) {
     const config = r[block];
     if (config === undefined || config === null || !record(config)) continue;
     const fail = (field: string) => `RISK_FIELD_INVALID: risk.${block}.${field}`;
     if (typeof config.enabled !== "boolean") return fail("enabled");
-    if (config.enabled && (config.percent === undefined || config.percent === null)) return fail("percent");
-    if (config.basis !== undefined && config.basis !== null && canonicalStopLossBasis(config.basis) === null) return fail("basis");
+    const mode = extendedBasis(block, config.basis);
+    if (mode === null && !absent(config.basis) && canonicalStopLossBasis(config.basis) === null) return fail("basis");
+    if (!config.enabled) continue;
+    if (mode === "atr") {
+      if (absent(config.atr_period)) return fail("atr_period");
+      if (absent(config.atr_multiplier)) return fail("atr_multiplier");
+    } else if (mode === "r_multiple") {
+      const stop = record(r.stop_loss) ? r.stop_loss : {};
+      if (absent(config.r_multiple) || stop.enabled !== true) return fail("r_multiple");
+    } else if (absent(config.percent)) return fail("percent");
+  }
+  const cooldown = record(r.reentry_cooldown) ? r.reentry_cooldown : null;
+  if (cooldown) {
+    if (cooldown.enabled === true && absent(cooldown.bars)) return "RISK_FIELD_INVALID: risk.reentry_cooldown.bars";
+    if (!absent(cooldown.after) && cooldown.after !== "any_exit" && cooldown.after !== "loss_exit") return "RISK_FIELD_INVALID: risk.reentry_cooldown.after";
   }
   return null;
 }
@@ -165,7 +203,9 @@ export function riskBlockRequiredError(risk: unknown): string | null {
 export function graphRiskNodeError(doc: KisStrategyFile): string | null {
   const nodes: unknown[] = Array.isArray(doc.strategy?.graph?.nodes) ? doc.strategy.graph.nodes : [];
   const r: ObjectValue = record(doc.risk) ? doc.risk : {};
-  const enabled = (b: unknown) => record(b) && b.enabled === true && b.percent !== undefined && b.percent !== null;
+  const enabled = (b: unknown) =>
+    record(b) && b.enabled === true &&
+    ((b.percent !== undefined && b.percent !== null) || (typeof b.basis === "string" && ["atr", "r_multiple"].includes(b.basis.trim().toLowerCase())));
   const nonEmpty = (v: unknown) => typeof v === "string" && v.trim() !== "";
   const edges: unknown[] = Array.isArray(doc.strategy?.graph?.edges) ? doc.strategy.graph.edges : [];
   const sources = new Set(edges.map((e) => (record(e) ? e.source : undefined)));
@@ -393,11 +433,11 @@ export function normalizeDocument(doc: KisStrategyFile): KisStrategyFile {
     booleanFields(data, "negate", `${path}.data`);
     for (const key of ["series_timeframe", "left_series_timeframe", "right_series_timeframe", "low_series_timeframe", "high_series_timeframe"]) if (data[key] !== undefined) timeframe_normalization(data[key], `${path}.data.${key}`);
   });
-  knownKeys(doc.risk, "stop_loss take_profit trailing_stop break_even max_position_size time_stop entry_window profit_protect regime_guard max_daily_buys_per_symbol", "risk");
+  knownKeys(doc.risk, "stop_loss take_profit trailing_stop break_even max_position_size time_stop entry_window profit_protect regime_guard max_daily_buys_per_symbol reentry_cooldown max_scale_in_count", "risk");
   for (const [name, keys] of Object.entries({
-    stop_loss: "enabled percent basis", take_profit: "enabled percent basis",
-    trailing_stop: "enabled percent basis bull_percent activation_profit_pct", break_even: "enabled percent basis",
-    time_stop: "enabled force_exit_at_hhmm", entry_window: "enabled allow_entry_after_hhmm allow_entry_before_hhmm allow_overnight",
+    stop_loss: "enabled percent basis atr_period atr_multiplier", take_profit: "enabled percent basis atr_period atr_multiplier r_multiple",
+    trailing_stop: "enabled percent basis bull_percent activation_profit_pct atr_period atr_multiplier", break_even: "enabled percent basis",
+    time_stop: "enabled force_exit_at_hhmm max_bars max_days", reentry_cooldown: "enabled bars after", entry_window: "enabled allow_entry_after_hhmm allow_entry_before_hhmm allow_overnight",
     profit_protect: "enabled activation_profit_pct protect_profit_pct",
     regime_guard: "enabled bull_floor regime_lookback rsi_period trend_period bull_sell_fraction",
   })) {

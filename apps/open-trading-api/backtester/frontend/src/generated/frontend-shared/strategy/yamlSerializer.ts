@@ -300,23 +300,31 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
     risk: {
       max_position_size: state.maxPositionSize,
       stop_loss: state.risk.stopLoss.enabled
-        ? {
-            enabled: true,
-            percent: state.risk.stopLoss.percent,
-            // 기본값(entry_pct)이면 키를 적지 않는다 — 기존 전략의 내보내기
-            // 결과가 바이트 그대로 유지되어야 한다.
-            ...(state.risk.stopLoss.basis === "equity_pct"
-              ? { basis: "equity_pct" as const }
-              : {}),
-          }
+        ? state.risk.stopLoss.basis === "atr"
+          ? { enabled: true, basis: "atr" as const, atr_period: state.risk.stopLoss.atrPeriod ?? undefined, atr_multiplier: state.risk.stopLoss.atrMultiplier ?? undefined }
+          : {
+              enabled: true,
+              percent: state.risk.stopLoss.percent,
+              // 기본값(entry_pct)이면 키를 적지 않는다 — 기존 전략의 내보내기
+              // 결과가 바이트 그대로 유지되어야 한다.
+              ...(state.risk.stopLoss.basis === "equity_pct"
+                ? { basis: "equity_pct" as const }
+                : {}),
+            }
         : undefined,
       take_profit: state.risk.takeProfit.enabled
-        ? { enabled: true, percent: state.risk.takeProfit.percent }
+        ? state.risk.takeProfit.basis === "atr"
+          ? { enabled: true, basis: "atr" as const, atr_period: state.risk.takeProfit.atrPeriod ?? undefined, atr_multiplier: state.risk.takeProfit.atrMultiplier ?? undefined }
+          : state.risk.takeProfit.basis === "r_multiple"
+            ? { enabled: true, basis: "r_multiple" as const, r_multiple: state.risk.takeProfit.rMultiple ?? undefined }
+            : { enabled: true, percent: state.risk.takeProfit.percent }
         : undefined,
       trailing_stop: state.risk.trailingStop.enabled
         ? {
             enabled: true,
-            percent: state.risk.trailingStop.percent,
+            ...(state.risk.trailingStop.basis === "atr"
+              ? { basis: "atr" as const, atr_period: state.risk.trailingStop.atrPeriod ?? undefined, atr_multiplier: state.risk.trailingStop.atrMultiplier ?? undefined }
+              : { percent: state.risk.trailingStop.percent }),
             bull_percent: state.risk.trailingStop.bullPercent ?? undefined,
             activation_profit_pct: state.risk.trailingStop.activationProfitPct ?? undefined,
           }
@@ -328,8 +336,16 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
         ? {
             enabled: true,
             force_exit_at_hhmm: state.risk.timeStop.forceExitAtHhmm,
+            max_bars: state.risk.timeStop.maxBars ?? undefined,
+            max_days: state.risk.timeStop.maxDays ?? undefined,
           }
-        : undefined,
+        : state.risk.timeStop.maxBars != null || state.risk.timeStop.maxDays != null
+          ? {
+              enabled: false,
+              max_bars: state.risk.timeStop.maxBars ?? undefined,
+              max_days: state.risk.timeStop.maxDays ?? undefined,
+            }
+          : undefined,
       entry_window: state.risk.entryWindow.enabled
         ? {
             enabled: true,
@@ -356,6 +372,14 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
           }
         : undefined,
       max_daily_buys_per_symbol: state.risk.maxDailyBuysPerSymbol ?? undefined,
+      reentry_cooldown: state.risk.reentryCooldown
+        ? {
+            enabled: state.risk.reentryCooldown.enabled,
+            bars: state.risk.reentryCooldown.bars ?? undefined,
+            after: state.risk.reentryCooldown.after ?? undefined,
+          }
+        : undefined,
+      max_scale_in_count: state.risk.maxScaleInCount ?? undefined,
     },
     ui: {
       ...state.uiExtras,

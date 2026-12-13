@@ -78,6 +78,8 @@ function buildRiskSummary(risk: RiskManagement): string {
   if (risk.profitProtect.enabled) enabled.push(`수익 보호 ${risk.profitProtect.activationProfitPct}%→${risk.profitProtect.protectProfitPct}%`);
   if (risk.regimeGuard.enabled) enabled.push("강세장 판정");
   if (risk.maxDailyBuysPerSymbol !== null) enabled.push(`종목별 하루 매수 ${risk.maxDailyBuysPerSymbol}회`);
+  if (risk.reentryCooldown?.enabled) enabled.push(`재진입 대기 ${risk.reentryCooldown.bars}봉`);
+  if (risk.maxScaleInCount != null) enabled.push(`추가매수 ${risk.maxScaleInCount}회 한도`);
   return enabled.length > 0 ? enabled.join(" · ") : "활성 리스크 규칙 없음";
 }
 
@@ -99,7 +101,9 @@ function hasLegacyExecutionContent(seed: AlgorithmLegacySeed): boolean {
     seed.risk.entryWindow.enabled ||
     seed.risk.profitProtect.enabled ||
     seed.risk.regimeGuard.enabled ||
-    seed.risk.maxDailyBuysPerSymbol !== null
+    seed.risk.maxDailyBuysPerSymbol !== null ||
+    seed.risk.reentryCooldown?.enabled === true ||
+    seed.risk.maxScaleInCount != null
   );
 }
 

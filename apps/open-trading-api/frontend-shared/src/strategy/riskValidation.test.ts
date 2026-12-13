@@ -41,3 +41,58 @@ risk:
   assert.deepEqual(riskManagementErrors(state.risk, buildYamlStrategy(state).risk), []);
   parseYamlToBuilderState(buildYamlString(state));
 });
+
+const S1_BASE = `version: "1.2"
+metadata: {name: S1}
+strategy:
+  id: s1
+  indicators: [{id: sma, alias: sma_1, params: {period: 5}}]
+  entry: {logic: AND, conditions: [{indicator: close, operator: greater_than, compare_to: sma_1}]}
+  exit: {logic: OR, conditions: [{indicator: close, operator: less_than, compare_to: sma_1}]}
+risk:
+`;
+
+test("S1 위험·청산 확장은 가져오기·내보내기에서 손실 없이 왕복한다", () => {
+  const risk = `  stop_loss: {enabled: true, basis: atr, atr_period: 14, atr_multiplier: 2}
+  take_profit: {enabled: true, basis: r_multiple, r_multiple: 2.5}
+  trailing_stop: {enabled: true, basis: atr, atr_period: 10, atr_multiplier: 3}
+  time_stop: {enabled: false, max_bars: 20, max_days: 3}
+  reentry_cooldown: {enabled: true, bars: 4, after: loss_exit}
+  max_scale_in_count: 2
+`;
+  const { state } = parseYamlToBuilderState(S1_BASE + risk);
+  const out = buildYamlStrategy(state).risk as Record<string, unknown>;
+  assert.deepEqual(out.stop_loss, { enabled: true, basis: "atr", atr_period: 14, atr_multiplier: 2 });
+  assert.deepEqual(out.take_profit, { enabled: true, basis: "r_multiple", r_multiple: 2.5 });
+  assert.deepEqual(out.time_stop, { enabled: false, max_bars: 20, max_days: 3 });
+  assert.deepEqual(out.reentry_cooldown, { enabled: true, bars: 4, after: "loss_exit" });
+  assert.equal(out.max_scale_in_count, 2);
+  assert.deepEqual(riskManagementErrors(state.risk, out), []);
+  parseYamlToBuilderState(buildYamlString(state));
+});
+
+test("S1 확장의 잘못된 값은 RISK_FIELD_INVALID 경로로 거부한다", () => {
+  const cases: Array<[string, string]> = [
+    ["  stop_loss: {enabled: true, basis: atr, atr_multiplier: 2}\n", "risk.stop_loss.atr_period"],
+    ["  stop_loss: {enabled: true, basis: atr, atr_period: 14, atr_multiplier: 0}\n", "risk.stop_loss.atr_multiplier"],
+    ["  stop_loss: {enabled: false}\n  take_profit: {enabled: true, basis: r_multiple, r_multiple: 2}\n", "risk.take_profit.r_multiple"],
+    ["  time_stop: {enabled: false, max_bars: 0}\n", "risk.time_stop.max_bars"],
+    ["  reentry_cooldown: {enabled: true, bars: 3, after: sometimes}\n", "risk.reentry_cooldown.after"],
+    ["  max_scale_in_count: 0\n", "risk.max_scale_in_count"],
+    ["  break_even: {enabled: true, basis: atr, percent: 1}\n", "risk.break_even.basis"],
+  ];
+  for (const [risk, path] of cases) {
+    assert.throws(() => parseYamlToBuilderState(S1_BASE + risk), new RegExp(`RISK_FIELD_INVALID: ${path.replace(/\./g, "\\.")}`), path);
+  }
+});
+
+test("S1 기준값의 공백·대소문자는 가져오기에서 정규화되어 내보내기에서 손실되지 않는다", () => {
+  const risk = `  stop_loss: {enabled: true, percent: 3}
+  take_profit: {enabled: true, basis: " R_MULTIPLE ", r_multiple: 2}
+  trailing_stop: {enabled: true, basis: " ATR ", atr_period: 10, atr_multiplier: 3}
+`;
+  const { state } = parseYamlToBuilderState(S1_BASE + risk);
+  const out = JSON.parse(JSON.stringify(buildYamlStrategy(state).risk)) as Record<string, unknown>;
+  assert.deepEqual(out.take_profit, { enabled: true, basis: "r_multiple", r_multiple: 2 });
+  assert.deepEqual(out.trailing_stop, { enabled: true, basis: "atr", atr_period: 10, atr_multiplier: 3 });
+});

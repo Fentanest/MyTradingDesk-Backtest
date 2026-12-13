@@ -1040,3 +1040,21 @@ U2 집계: C 48개 복원으로 C/W 동일 바이트 행을 분리하여 471행�
 ### 파라미터
 
 `strategy.{entry,trading,exit}`의 임의 깊이 `groups[].conditions[]`에서 `compare_low`·`compare_high`·`lookback_bars`·`slope_bars`·`temporal.bars`에 `$param`을 쓸 수 있다. 바인딩 뒤 `lookback_bars`·`slope_bars`는 정수 2..2000, `temporal.bars`는 정수 1..2000이 아니면 `PARAM_TYPE_MISMATCH`.
+
+## 위험·청산 확장 S1 — ATR·R배수·보유 한도·재진입 대기·추가매수 한도 (BT #80 ↔ WTS #139, 2026-12-14)
+
+모두 선택적 옵트인이며 기존 YAML 은 그대로 유효하다. S1 은 **스키마·파서·가져오기/내보내기만** 고정하고 실행 의미는 S2 에서 구현한다. S2 전까지 이 필드를 켠 전략은 조용히 무시되지 않고 거부된다(LEAN 명시 선택 → `LEAN_PROTECT_LEDGER_UNSUPPORTED`, 게이트웨이 자동 라우팅은 Rust, WTS 위험 정책은 unresolved 로 주문 차단).
+
+| 필드 | 규칙 | 오류 |
+|---|---|---|
+| `risk.stop_loss.basis` | 기존 4값 + `atr`. 켜짐(`enabled=true`)이고 `atr` 이면 `atr_period`(정수 ≥ 1)·`atr_multiplier`(유한 > 0) 필수, `percent` 생략 허용. 그 외 basis 는 기존대로 `percent`(유한 ≥ 0) 필수 | `RISK_FIELD_INVALID: risk.stop_loss.<field>` |
+| `risk.take_profit.basis` | 기존 4값 + `atr` + `r_multiple`. `atr` 은 손절과 같고, `r_multiple` 은 `r_multiple`(유한 > 0) 필수 + `risk.stop_loss.enabled=true` 필수(손절 거리가 R 기준), `percent` 불필요 | `RISK_FIELD_INVALID: risk.take_profit.<field>` (R 기준 손절 없음 = `.r_multiple`) |
+| `risk.trailing_stop.basis` | 기존 4값 + `atr`. 켜짐 + `atr` 이면 `atr_period`·`atr_multiplier` 필수, `percent` 불필요. `bull_percent`·`activation_profit_pct` 는 기존 그대로 | `RISK_FIELD_INVALID: risk.trailing_stop.<field>` |
+| `risk.time_stop.max_bars` | 정수 ≥ 1. 보유 N봉 뒤 청산. 값이 있으면 `force_exit_at_hhmm`(`time_stop.enabled`)와 독립으로 활성, 생략 = 미사용 | `RISK_FIELD_INVALID: risk.time_stop.max_bars` |
+| `risk.time_stop.max_days` | 정수 ≥ 1. 보유 N거래일(`session_trading_date` 고유 거래일 수) 뒤 청산. 값이 있으면 `force_exit_at_hhmm`(`time_stop.enabled`)와 독립으로 활성, 생략 = 미사용 | `RISK_FIELD_INVALID: risk.time_stop.max_days` |
+| `risk.reentry_cooldown` | `{enabled(기본 false), bars(정수 ≥ 1, 켜지면 필수), after: any_exit｜loss_exit(생략 = any_exit)}`. 청산 뒤 bars 봉 재진입 금지 | `RISK_FIELD_INVALID: risk.reentry_cooldown.<field>` |
+| `risk.max_scale_in_count` | 정수 ≥ 1, 생략 = 제한 없음 | `RISK_FIELD_INVALID: risk.max_scale_in_count` |
+
+- `enabled` 와 무관하게 `atr_period`·`atr_multiplier`·`r_multiple`·`percent` 가 있으면 범위를 검사한다.
+- `risk.break_even` 은 변경 없음(`atr`·`r_multiple` 미허용, 오타는 `RISK_FIELD_INVALID`).
+- `allow_overnight=false` 단독 거절은 그대로다.
