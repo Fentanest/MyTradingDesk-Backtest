@@ -78,6 +78,7 @@ static LAST_CONFIRMED_SUMMARY: LazyLock<Mutex<HashMap<SummaryCacheKey, Value>>> 
 #[cfg(test)]
 thread_local! {
     static SNAPSHOT_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SNAPSHOT_LOAD_CACHED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANONICAL_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANONICAL_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -613,7 +614,9 @@ fn decode_snapshot(body: &[u8], migration: Option<&[u8]>) -> Result<Snapshot> {
     Ok(doc)
 }
 
-fn load_cached(root: &str) -> Result<Arc<Snapshot>> {
+pub(super) fn load_cached(root: &str) -> Result<Arc<Snapshot>> {
+    #[cfg(test)]
+    SNAPSHOT_LOAD_CACHED_CALLS.with(|count| count.set(count.get() + 1));
     let body = std::fs::read(path(root)).context("badrow_state_unavailable")?;
     let migration = read_optional(&marker(root))?;
     let key = (

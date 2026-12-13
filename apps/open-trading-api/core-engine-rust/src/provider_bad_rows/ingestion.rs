@@ -75,14 +75,60 @@ fn received_at(root: &str, o: &Observation) -> Result<Option<DateTime<Utc>>> {
     Err(anyhow!("observation proof unavailable"))
 }
 
+/// Page-scoped handle over the content-addressed validated snapshot cache.
+/// Every state.json mutation inside a page must be followed by `invalidate`
+/// so later rows re-read (and re-verify via the content hash) the new bytes.
+enum PageSnapshot {
+    Unloaded,
+    Loaded(Arc<Snapshot>),
+    OptionalUnavailable,
+}
+
+impl PageSnapshot {
+    fn optional(&mut self, root: &str) -> Option<&Arc<Snapshot>> {
+        if matches!(self, Self::Unloaded) {
+            *self = match load_cached(root) {
+                Ok(doc) => Self::Loaded(doc),
+                Err(_) => Self::OptionalUnavailable,
+            };
+        }
+        match self {
+            Self::Loaded(doc) => Some(doc),
+            _ => None,
+        }
+    }
+    fn required(&mut self, root: &str) -> Result<&Arc<Snapshot>> {
+        if !matches!(self, Self::Loaded(_)) {
+            *self = Self::Loaded(load_cached(root)?);
+        }
+        match self {
+            Self::Loaded(doc) => Ok(doc),
+            _ => unreachable!(),
+        }
+    }
+    fn invalidate(&mut self) {
+        *self = Self::Unloaded;
+    }
+}
+
 fn replayed_or_older(
     root: &str,
     o: &Observation,
     now: DateTime<Utc>,
     replay_page: bool,
 ) -> Result<bool> {
+    let doc = load_cached(root)?;
+    replayed_or_older_in(&doc, root, o, now, replay_page)
+}
+
+fn replayed_or_older_in(
+    doc: &Snapshot,
+    root: &str,
+    o: &Observation,
+    now: DateTime<Utc>,
+    replay_page: bool,
+) -> Result<bool> {
     let id = identity(o)?;
-    let doc = load(root)?;
     let previous = doc.items.get(&id);
     let mut replay = previous.is_some_and(|item| {
         std::iter::once(&item.observation)
@@ -296,6 +342,7 @@ pub(crate) fn classify_with_key(
         }
     }
     let mut page = Page::default();
+    let mut page_snap = PageSnapshot::Unloaded;
     for (index, row, date, raw_ts, timestamp, values, candle, kind, hash, hash_version) in parsed {
         if let Some(ts) = raw_ts {
             page.raw_labels.push(ts);
@@ -394,13 +441,18 @@ pub(crate) fn classify_with_key(
             );
             ensure!(observed_at.is_some(), "provider observation time missing");
             let id = identity(&o)?;
-            let replay = replayed_or_older(root, &o, now, replay_page)?;
+            let replay =
+                replayed_or_older_in(page_snap.required(root)?, root, &o, now, replay_page)?;
             Some(if replay {
                 id
             } else if conflict {
-                record_conflict(root, o.clone(), now)?.id
+                let item = record_conflict(root, o.clone(), now);
+                page_snap.invalidate();
+                item?.id
             } else {
-                record(root, o.clone(), now)?.id
+                let item = record(root, o.clone(), now);
+                page_snap.invalidate();
+                item?.id
             })
         } else {
             if let Some(candle) = candle {
@@ -410,7 +462,7 @@ pub(crate) fn classify_with_key(
         };
         if let (Some(raw_timestamp), Some(timestamp)) = (raw_ts, timestamp) {
             let id = identity(&o)?;
-            let target_revision = load(root).ok().and_then(|s| {
+            let target_revision = page_snap.optional(root).and_then(|s| {
                 s.items.get(&id).map(|i| {
                     i.refetch
                         .as_ref()
@@ -460,7 +512,9 @@ pub(crate) fn classify_with_key(
                         item.last_checked_at = Some(time(now));
                         item.next_check_at = Some(time(now + Duration::days(7)));
                         doc.revision += 1;
-                        save(root, &doc)?;
+                        let saved = save(root, &doc);
+                        page_snap.invalidate();
+                        saved?;
                     }
                 }
             }
@@ -683,7 +737,7 @@ pub(crate) fn buckets_for_items(root: &str, ids: &[String]) -> Result<BTreeSet<S
     if ids.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let doc = load(root)?;
+    let doc = load_cached(root)?;
     ids.iter()
         .filter_map(|id| doc.items.get(id))
         .filter(|i| i.status != Status::ResolvedByProvider)
@@ -698,7 +752,7 @@ pub(crate) fn gaps(
     period: &str,
     bounds: Option<(i64, i64)>,
 ) -> Result<Gaps> {
-    let doc = load(root)?;
+    let doc = load_cached(root)?;
     let mut buckets = BTreeMap::<String, bool>::new();
     let mut out = Gaps::default();
     for item in doc

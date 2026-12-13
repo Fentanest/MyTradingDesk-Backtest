@@ -2188,3 +2188,99 @@ fn l9_corrupt_coordinate_fails_closed_for_warmup_and_joined_requests() {
     let us = Filter { market: Some("us".into()), ..Default::default() };
     assert!(!LAST_CONFIRMED_SUMMARY.lock().unwrap().contains_key(&SummaryCacheKey::new(&root, &us)));
 }
+
+fn bt118_kr_day(date: &str, open: &str) -> Value {
+    json!({"stck_bsop_date":date,"stck_oprc":open,"stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"1"})
+}
+fn bt118_proof(rows: Vec<Value>, at: DateTime<Utc>) -> crate::candle_ingestion::ProviderProof {
+    let raw = json!({"rt_cd":"0","output2":rows}).to_string();
+    crate::candle_ingestion::ProviderProof {
+        provider: "kis".into(), endpoint_tr: "FHKST03010100".into(),
+        response_hash: crate::candle_csv::sha(raw.as_bytes()), raw_response: raw,
+        response_at: time(at), http_status: 200, ..Default::default()
+    }
+}
+const BT118_COORDINATE: ingestion::Coordinate<'static> =
+    ingestion::Coordinate { market: "kr", venue: "krx", session: "J", symbol: "005930", period: "D" };
+
+/// Pads event history (still schema-valid) until state.json is production sized.
+fn bt118_pad_state(root: &str, min_bytes: usize) -> usize {
+    let mut doc = load(root).unwrap();
+    let template = doc.events.last().unwrap().clone();
+    let base = serde_json::to_vec(&doc).unwrap().len();
+    let each = serde_json::to_vec(&template).unwrap().len() + 1;
+    for _ in 0..min_bytes.saturating_sub(base) / each + 1 {
+        let mut e = template.clone();
+        e.sequence = doc.events.len() as u64 + 1;
+        doc.events.push(e);
+    }
+    save(root, &doc).unwrap();
+    std::fs::metadata(path(root)).unwrap().len() as usize
+}
+
+#[test]
+fn bt118_production_scale_500_row_page_against_3_2mb_state_avoids_per_row_reparse() {
+    let f = Fixture::new();
+    let size = bt118_pad_state(&f.root, 3_300_000);
+    assert!(size >= 3_200_000, "state.json is {size} bytes");
+    let start = NaiveDate::from_ymd_opt(2003, 1, 1).unwrap();
+    let rows = (0..500).map(|n| bt118_kr_day(&(start + Duration::days(n)).format("%Y%m%d").to_string(), "100")).collect::<Vec<_>>();
+    for (run, validations) in [(0, 1), (1, 0)] {
+        let mut proof = bt118_proof(rows.clone(), f.now);
+        SNAPSHOT_VALIDATIONS.with(|c| c.set(0));
+        SNAPSHOT_LOAD_CACHED_CALLS.with(|c| c.set(0));
+        let began = std::time::Instant::now();
+        let page = ingestion::classify_with_key(&f.root, &format!("bt118-scale-{run}"), &BT118_COORDINATE, None, &mut proof, None, |ts| Ok(Some(ts)), f.now, false).unwrap();
+        let elapsed = began.elapsed();
+        assert_eq!(page.labels.len(), 500);
+        assert_eq!(page.rows.len(), 500);
+        SNAPSHOT_LOAD_CACHED_CALLS.with(|c| assert_eq!(c.get(), 1, "run {run}"));
+        SNAPSHOT_VALIDATIONS.with(|c| assert_eq!(c.get(), validations, "run {run}"));
+        eprintln!("bt118 run {run} ({}): {} bytes, {:?}", if run == 0 { "cold" } else { "warm" }, size, elapsed);
+        if run == 1 {
+            assert!(elapsed < std::time::Duration::from_secs(5), "warm page took {elapsed:?}");
+        }
+    }
+}
+
+#[test]
+fn bt118_same_page_bad_row_and_target_revision_stay_immediately_visible() {
+    let f = Fixture::new();
+    // Existing bad item D2 recorded by an earlier page.
+    let mut earlier = bt118_proof(vec![bt118_kr_day("20030103", "0")], f.now);
+    let first = ingestion::classify(&f.root, "bt118-earlier", &BT118_COORDINATE, &mut earlier, None, |ts| Ok(Some(ts)), f.now, false).unwrap();
+    let d2 = first.labels[0].bad_item_id.clone().unwrap();
+    let before = load(&f.root).unwrap().items[&d2].clone();
+    // One page: D1 bad + conflicting normal D1 row, then a normal D2 row for the existing bad item.
+    let later = f.now + Duration::hours(1);
+    let mut proof = bt118_proof(vec![bt118_kr_day("20030102", "0"), bt118_kr_day("20030102", "100"), bt118_kr_day("20030103", "100")], later);
+    let page = ingestion::classify(&f.root, "bt118-same-page", &BT118_COORDINATE, &mut proof, None, |ts| Ok(Some(ts)), later, false).unwrap();
+    let doc = load(&f.root).unwrap();
+    // (a) each row sees the revision recorded by the row right before it (None if the snapshot were stale).
+    let d1 = page.labels[0].bad_item_id.as_ref().unwrap();
+    assert_eq!(page.labels[0].target_revision, Some(1));
+    assert_eq!(page.labels[1].target_revision, Some(doc.items[d1].observation_revision));
+    assert!(doc.items[d1].observation_revision > 1);
+    // (b) the second conflicting row was recorded on top of the first row's state.
+    assert_eq!(page.labels[1].bad_item_id.as_ref(), Some(d1));
+    assert_eq!(doc.items[d1].conflicting_observations.len(), 1);
+    // (c) normal row for the existing bad item gets target_revision and refreshes last_checked_at/revision.
+    assert!(page.labels[2].bad_item_id.is_none());
+    assert_eq!(page.labels[2].target_revision, Some(before.observation_revision));
+    assert_eq!(doc.items[&d2].last_checked_at, Some(time(later)));
+    assert!(doc.items[&d2].last_checked_at != before.last_checked_at);
+}
+
+#[test]
+fn bt118_corrupt_state_between_pages_still_fails_closed() {
+    let f = Fixture::new();
+    let mut warm = bt118_proof(vec![bt118_kr_day("20030102", "100")], f.now);
+    ingestion::classify(&f.root, "bt118-warm", &BT118_COORDINATE, &mut warm, None, |ts| Ok(Some(ts)), f.now, false).unwrap();
+    let ids = load(&f.root).unwrap().items.keys().take(1).cloned().collect::<Vec<_>>();
+    ingestion::buckets_for_items(&f.root, &ids).unwrap();
+    std::fs::write(path(&f.root), b"{not json").unwrap();
+    let mut bad = bt118_proof(vec![bt118_kr_day("20030103", "0")], f.now);
+    assert!(ingestion::classify(&f.root, "bt118-corrupt", &BT118_COORDINATE, &mut bad, None, |ts| Ok(Some(ts)), f.now, false).is_err());
+    assert!(ingestion::gaps(&f.root, "kr", "krx", "005930", "D", None).is_err());
+    assert!(ingestion::buckets_for_items(&f.root, &ids).is_err());
+}
