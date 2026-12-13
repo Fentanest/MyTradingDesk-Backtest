@@ -1016,6 +1016,13 @@ class LeanBacktestService:
             await current.get().require_signal(self.candle_store)
         except ValueError as exc:
             raise LeanBacktestError(str(exc)) from exc
+        from kis_backtest.codegen.generator import validate_daily_moving_average_periods
+        for symbol in request.symbols:
+            try:
+                validate_daily_moving_average_periods(
+                    schema, interval, available_bars=preparation.available_bars_for_symbol(symbol))
+            except ValueError as exc:
+                raise LeanBacktestError(str(exc)) from exc
         await self.jobs.update(job_id, progress=55, append_log="시세 데이터를 준비했습니다.")
         timings["data_prep"] = time.perf_counter() - _stage
         _stage = time.perf_counter()

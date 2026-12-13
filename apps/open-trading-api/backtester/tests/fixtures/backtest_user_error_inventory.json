@@ -263,9 +263,9 @@
    "id": "R022",
    "form": "code",
    "path": "job",
-   "reason": "DAILY_MA_PERIOD_EXCEEDED: strategy.indicators[x].params.period: x > 240",
+   "reason": "DAILY_MA_PERIOD_EXCEEDED: x: 봉 부족(확보 x봉)",
    "error_code": "DAILY_MA_PERIOD_EXCEEDED",
-   "message": "백테스트 실행 중 실패했습니다. 일봉 이동평균 기간은 최대 240봉입니다. 기간을 줄여 주세요.",
+   "message": "백테스트 실행 중 실패했습니다. 일봉 이동평균 기간이 확보된 일봉 수를 넘습니다. 기간을 줄이거나 조회 기간을 넓혀 주세요.",
    "sites": [
     "lean:backtester/kis_backtest/codegen/generator.py:282:validate_daily_moving_average_periods",
     "rust:core-engine-rust/src/graph_runtime/model.rs:279:validate_daily_moving_average_periods"
@@ -275,9 +275,9 @@
    "id": "R023",
    "form": "code",
    "path": "preflight",
-   "reason": "DAILY_MA_PERIOD_EXCEEDED: strategy.indicators[x].params.period: x > 240",
+   "reason": "DAILY_MA_PERIOD_EXCEEDED: x: 봉 부족(확보 x봉)",
    "error_code": "DAILY_MA_PERIOD_EXCEEDED",
-   "message": "일봉 이동평균 기간은 최대 240봉입니다. 기간을 줄여 주세요.",
+   "message": "일봉 이동평균 기간이 확보된 일봉 수를 넘습니다. 기간을 줄이거나 조회 기간을 넓혀 주세요.",
    "sites": [
     "lean:backtester/kis_backtest/codegen/generator.py:282:validate_daily_moving_average_periods",
     "rust:core-engine-rust/src/graph_runtime/model.rs:279:validate_daily_moving_average_periods"

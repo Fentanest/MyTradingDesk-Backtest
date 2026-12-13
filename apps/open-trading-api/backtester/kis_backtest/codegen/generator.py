@@ -6,6 +6,7 @@ StrategySchema → Lean Python 코드 변환.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import textwrap
 from dataclasses import dataclass
@@ -349,18 +350,37 @@ def collect_indicator_series(schema) -> dict[str, tuple[str, str]]:
     return mapping
 
 
-def validate_daily_moving_average_periods(schema, base_timeframe):
-    """WTS U26: only moving averages whose effective series is daily."""
+# indicator_map.rs 의 기간 기본값과 같다(기간을 생략한 지표도 같은 값으로 판정한다).
+_DAILY_MA_DEFAULT_PERIOD = {'kama': 10, 't3': 10, 'alma': 9, 'wma': 14, 'vidya': 14, 'frama': 16}
+
+
+def validate_daily_moving_average_periods(schema, base_timeframe, available_bars=None):
+    """Daily moving averages: period must be a positive integer.
+
+    No fixed upper bound: LEAN warm-up is computed from the period.
+    `available_bars` ((target, timeframe) -> 실제 확보한 확정 봉 수)가 주어지면
+    기간이 확보 봉 수를 넘는 지표를 거절한다. 달력 기대값은 쓰지 않는다."""
     moving_averages = {'sma', 'ema', 'dema', 'tema', 'hma', 'kama', 'alma',
                        'lwma', 'trima', 't3', 'zlema', 'wma', 'frama', 'vidya'}
     series = collect_indicator_series(schema)
     for indicator in schema.indicators:
-        timeframe = series.get(indicator.alias, ('self', 'context'))[1]
+        target, timeframe = series.get(indicator.alias, ('self', 'context'))
         if timeframe == 'context':
             timeframe = base_timeframe
-        period = indicator.params.get('period', 20)
-        if indicator.id in moving_averages and timeframe == '1d' and period > 240:
-            raise ValueError(f'DAILY_MA_PERIOD_EXCEEDED: strategy.indicators[{indicator.alias}].params.period: {period} > 240')
+        period = indicator.params.get('period', _DAILY_MA_DEFAULT_PERIOD.get(indicator.id, 20))
+        if indicator.id not in moving_averages or timeframe != '1d':
+            continue
+        if (isinstance(period, bool) or not isinstance(period, (int, float))
+                or not math.isfinite(period) or period < 1 or float(period) != int(period)):
+            raise ValueError(f'INVALID_MA_PERIOD: strategy.indicators[{indicator.alias}].params.period: {period} must be an integer >= 1')
+        if available_bars is None:
+            continue
+        label = indicator.name or indicator.alias or indicator.id
+        count = available_bars.get(((target or 'self').lower(), '1d'))
+        if count is None:
+            raise ValueError(f'{label}: 확보 봉 수 미확인')
+        if period > count:
+            raise ValueError(f'DAILY_MA_PERIOD_EXCEEDED: {label}: 봉 부족(확보 {count}봉)')
 
 
 class LeanCodeGenerator:

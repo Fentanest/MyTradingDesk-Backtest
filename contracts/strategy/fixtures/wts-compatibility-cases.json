@@ -63,13 +63,13 @@
       "wts_accepts": true
     },
     {
-      "id": "warn-daily-ma-over-240",
-      "description": "일봉 이동평균 기간 250 > 240 — WTS 보유 데이터 범위 경고(차단 아님)",
+      "id": "compat-daily-ma-over-240",
+      "description": "일봉 이동평균 기간 250 — Q3 동적 상한 통일로 BT·WTS 모두 허용(실행 시 확보 봉 수로 판정)",
       "market": "kr",
       "signal_timeframe": "1d",
       "yaml": "version: \"1.0\"\nmetadata:\n  name: ma250\nstrategy:\n  id: ma250\n  indicators:\n    - {id: sma, alias: fast, params: {period: 5}}\n    - {id: sma, alias: slow, params: {period: 250}}\n  entry:\n    logic: AND\n    conditions:\n      - {indicator: fast, operator: cross_above, compare_to: slow}\n  exit:\n    logic: OR\n    conditions:\n      - {indicator: fast, operator: cross_below, compare_to: slow}\nwatch_bot:\n  signal_timeframe: 1d\n\n",
-      "expected_status": "warning",
-      "expected_code": "DAILY_MA_PERIOD_EXCEEDED",
+      "expected_status": "compatible",
+      "expected_code": "",
       "wts_accepts": true
     },
     {
