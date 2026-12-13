@@ -400,7 +400,7 @@ pub(crate) async fn candle_backfill_start(
 ) -> Json<Value> {
     // Daily D/W/M/Y + minute "Nm" (default includes configured minute periods).
     let periods = candle_store::parse_periods_arg(query.periods.as_deref());
-    let throttle = query.throttle_ms.unwrap_or(400).clamp(50, 5000);
+    let throttle = candle_store::normalize_backfill_throttle_ms(query.throttle_ms);
     let venues = resolve_venues(query.venue.as_deref(), "krx,nxt");
     let force = query.force.unwrap_or(false);
     if periods.is_empty() {

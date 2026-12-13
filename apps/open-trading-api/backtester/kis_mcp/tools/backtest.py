@@ -677,20 +677,44 @@ def retry_backtest(job_id: str) -> dict:
         return error_response(str(exc))
 
 
+_SUPPORTED_METRICS = (
+    "sharpe_ratio",
+    "sortino_ratio",
+    "calmar_ratio",
+    "total_return",
+    "annual_return",
+    "max_drawdown",
+    "win_rate",
+    "profit_loss_ratio",
+    "profit_factor",
+)
+
+
+def _validate_metric(metric: str) -> None:
+    if metric not in _SUPPORTED_METRICS:
+        raise ValueError(
+            f"unsupported metric: {metric}. supported: {', '.join(_SUPPORTED_METRICS)}"
+        )
+
+
 def _extract_metric(result_data: Optional[Dict[str, Any]], metric: str) -> float:
+    # 모르는 지표는 0.0 으로 덮지 않는다(최적화가 아무 조합이나 "최고"로 고르게 된다).
+    _validate_metric(metric)
     if not result_data:
         return 0.0
     m = result_data.get("metrics", {})
     lookup: Dict[str, float] = {
         "sharpe_ratio": m.get("risk", {}).get("sharpe_ratio", 0.0),
         "sortino_ratio": m.get("risk", {}).get("sortino_ratio", 0.0),
+        "calmar_ratio": m.get("risk", {}).get("calmar_ratio", 0.0),
         "total_return": m.get("basic", {}).get("total_return", 0.0),
         "annual_return": m.get("basic", {}).get("annual_return", 0.0),
         "max_drawdown": m.get("basic", {}).get("max_drawdown", 0.0),
         "win_rate": m.get("trading", {}).get("win_rate", 0.0),
         "profit_loss_ratio": m.get("trading", {}).get("profit_loss_ratio", 0.0),
+        "profit_factor": m.get("trading", {}).get("profit_factor", 0.0),
     }
-    return float(lookup.get(metric, 0.0))
+    return float(lookup[metric])
 
 
 def _build_comparison(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1057,6 +1081,11 @@ def run_optimize(
         render_preset_yaml(strategy_id)
     except Exception as exc:
         return error_response(f"전략 검증 실패: {exc}")
+
+    try:
+        _validate_metric(target)
+    except ValueError as exc:
+        return error_response(str(exc))
 
     try:
         param_combinations = build_parameter_combinations(

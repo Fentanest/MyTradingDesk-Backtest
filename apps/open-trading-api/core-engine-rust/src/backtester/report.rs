@@ -103,6 +103,45 @@ pub struct TradeInfo {
     pub profit: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profit_percent: Option<f64>,
+    /// 청산 거래에만: 그 보유분의 최초 진입 시각(`time` 과 같은 형식)·보유 봉 수·보유 일수.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holding_bars: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holding_days: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct MonthlyReturnRow {
+    pub year: i32,
+    pub month: u32,
+    pub return_pct: f64,
+    pub start_equity: f64,
+    pub end_equity: f64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct YearlyReturnRow {
+    pub year: i32,
+    pub return_pct: f64,
+    pub start_equity: f64,
+    pub end_equity: f64,
+}
+
+/// 백테스트 종료 시점에 청산되지 않고 남은 보유 포지션.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct OpenPositionSummary {
+    pub symbol: String,
+    pub quantity: i64,
+    pub avg_entry_price: f64,
+    pub mark_price: f64,
+    pub market_value: f64,
+    pub unrealized_pnl: f64,
+    pub unrealized_pnl_pct: f64,
+    pub entry_time: Option<String>,
+    pub holding_bars: u64,
+    pub holding_days: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -172,10 +211,18 @@ pub struct BacktestResult {
     pub benchmark: Option<ResultBenchmark>,
     pub trades_count: usize,
     pub trades: Vec<TradeInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub monthly_returns: Vec<MonthlyReturnRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub yearly_returns: Vec<YearlyReturnRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_positions: Vec<OpenPositionSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validation: Option<ValidationSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grid_search: Option<GridSearchSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walk_forward: Option<super::optimization::WalkForwardSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fee_schedule: Option<String>,
     pub membership_mode: String,
@@ -259,6 +306,23 @@ fn fill_model_label(fill_model: &str) -> &str {
     }
 }
 
+/// 시장 통화에 맞춘 금액 표기: 국장 `1,234원`, 미장 `$1,234.56`.
+pub(crate) fn capacity_label(value: f64, is_us: bool) -> String {
+    let (whole, cents) = {
+        let total = (value * 100.0).round() as i128;
+        (total / 100, (total % 100) as u32)
+    };
+    let digits = whole.to_string();
+    let mut grouped = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    if is_us { format!("${grouped}.{cents:02}") } else { format!("{grouped}원") }
+}
+
 fn membership_mode_label(mode: &str) -> &str {
     match mode {
         "warn" => "증거 부족 경고",
@@ -273,6 +337,11 @@ fn membership_mode_label(mode: &str) -> &str {
 /// timestamp, random ID, or host font is used.
 pub fn deterministic_factsheet_pdf(result: &BacktestResult) -> Vec<u8> {
     pdf::render(&factsheet_lines(result))
+}
+
+#[cfg(test)]
+pub(crate) fn factsheet_lines_for_test(result: &BacktestResult) -> Vec<String> {
+    factsheet_lines(result)
 }
 
 fn factsheet_lines(result: &BacktestResult) -> Vec<String> {
@@ -342,6 +411,8 @@ fn common_factsheet_lines(result: &input::ReportInput) -> Vec<String> {
         ),
         format!("샤프 비율: {:.2}", result.metrics.risk.sharpe_ratio),
         format!("체결 거래: {}", result.trades_count),
+    ]);
+    lines.extend([
         format!(
             "체결 방식: {}",
             fill_model_label(result.assumption_text("fill_model"))
@@ -351,6 +422,12 @@ fn common_factsheet_lines(result: &input::ReportInput) -> Vec<String> {
             membership_mode_label(result.membership_mode())
         ),
     ]);
+    if let Some(capacity) = result.metrics.other.estimated_capacity.filter(|v| v.is_finite() && *v > 0.0) {
+        lines.push(format!(
+            "추정 수용 용량: {}",
+            capacity_label(capacity, result.assumptions["market"] == "us")
+        ));
+    }
     lines.extend(result.preroll_diagnostics.iter().filter(|item| item.shortfall_bars > 0)
         .map(|item| item.message.clone()));
     lines.extend(super::provider_gaps::lines(result.provider_gaps.as_ref()));

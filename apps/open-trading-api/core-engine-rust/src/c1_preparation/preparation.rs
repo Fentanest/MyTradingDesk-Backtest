@@ -76,6 +76,30 @@ pub(crate) fn validate_minute_reproducibility(
     conditions: [Option<&Condition>; 2],
     graph: Option<&RuntimeGraphPlan>,
 ) -> Result<(), String> {
+    validate_minute_reproducibility_for(false, interval, market, venue, conditions, graph)
+}
+
+/// Same rule table as the WTS watch bot: a recursive indicator without a convergence
+/// formula (`MinuteRule::Unconfirmed`) is refused too, because a bounded live window
+/// cannot reproduce it. Used only by the editor's WTS compatibility pre-check.
+pub(crate) fn validate_minute_reproducibility_wts(
+    interval: &str,
+    market: &str,
+    venue: Option<&str>,
+    conditions: [Option<&Condition>; 2],
+    graph: Option<&RuntimeGraphPlan>,
+) -> Result<(), String> {
+    validate_minute_reproducibility_for(true, interval, market, venue, conditions, graph)
+}
+
+fn validate_minute_reproducibility_for(
+    refuse_unconfirmed: bool,
+    interval: &str,
+    market: &str,
+    venue: Option<&str>,
+    conditions: [Option<&Condition>; 2],
+    graph: Option<&RuntimeGraphPlan>,
+) -> Result<(), String> {
     let line = if market.eq_ignore_ascii_case("us") {
         requirements::MinuteLine::Us
     } else {
@@ -94,6 +118,9 @@ pub(crate) fn validate_minute_reproducibility(
             Err(requirements::MinuteRule::Reject(reason)) => {
                 Err(format!("MINUTE_REPRODUCIBILITY: {reason}"))
             }
+            Err(requirements::MinuteRule::Unconfirmed) if refuse_unconfirmed => Err(format!(
+                "MINUTE_REPRODUCIBILITY: 분봉 {lower}는 과거 봉 한도로 같은 값을 재현할 수 없어(수렴 범위 미확인) 사용할 수 없습니다."
+            )),
             Ok(_) | Err(requirements::MinuteRule::Unconfirmed) => Ok(()),
         }
     };

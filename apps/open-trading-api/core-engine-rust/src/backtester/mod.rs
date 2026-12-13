@@ -20,6 +20,7 @@ pub(crate) mod report;
 pub(crate) mod provider_gaps;
 mod series_loader;
 mod validation;
+pub(crate) mod optimization;
 
 #[cfg(test)]
 pub(crate) use data_loader::load_candle_map;
@@ -27,7 +28,10 @@ pub(crate) use data_loader::load_candle_map_with_cache;
 pub(crate) use data_loader::prepare_bar_settlements;
 pub use engine::{run, run_with_series};
 pub(crate) use historical::{unsupported_reason as historical_unsupported_reason, validate_document as validate_historical_document};
-pub use job_manager::JobStore;
+pub use job_manager::{CancelOutcome, JobStore};
+
+/// 실행 취소로 봉 루프가 중단됐음을 알리는 오류 문자열.
+pub(crate) const BACKTEST_CANCELLED: &str = "BACKTEST_CANCELLED";
 pub use report::{
     ResultBenchmark, compare, deterministic_factsheet_pdf, load_benchmark_curve_for, BacktestResult,
     GridCandidateSummary, GridSearchSummary,
@@ -206,6 +210,8 @@ pub struct RunRequest {
     /// admission clock. This prevents revised fundamentals/news from leaking
     /// backwards into older bars.
     pub feature_observations: BTreeMap<String, Vec<HistoricalFeatureObservation>>,
+    /// 작업 저장소가 소유하는 실행 취소 플래그. 봉 루프가 매 봉마다 읽는다.
+    pub cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1414,6 +1420,10 @@ mod tests {
 
 #[cfg(test)]
 mod u8_tests;
+#[cfg(test)]
+mod s2c_tests;
+#[cfg(test)]
+mod s2d_tests;
 
 #[cfg(test)]
 mod spl_tests;

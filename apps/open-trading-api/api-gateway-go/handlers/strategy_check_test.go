@@ -20,7 +20,7 @@ func TestExplicitStrategyCheckUsesDocumentThenTarget(t *testing.T) {
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
 		if body["validation_mode"] == "document" {
-			w.Write([]byte(`{"document":{"valid":true}}`))
+			w.Write([]byte(`{"document":{"valid":true},"wts_compatibility":{"status":"incompatible","signal_timeframe":"1m","blockers":[{"code":"MINUTE_REPRODUCIBILITY","path":"strategy","message":"kama"}],"warnings":[]}}`))
 			return
 		}
 		context := body["context"].(map[string]any)
@@ -61,6 +61,10 @@ func TestExplicitStrategyCheckUsesDocumentThenTarget(t *testing.T) {
 	if !result.Data.Document.Valid || result.Data.Execution.Status != "unsupported" {
 		t.Fatalf("%+v", result.Data)
 	}
+	wts := result.Data.WtsCompatibility
+	if wts == nil || wts.Status != "incompatible" || wts.SignalTimeframe != "1m" || len(wts.Blockers) != 1 || wts.Blockers[0].Code != "MINUTE_REPRODUCIBILITY" {
+		t.Fatalf("WTS verdict from the document call must survive the target call: %+v", wts)
+	}
 }
 func TestExplicitStrategyCheckFailureIsUnavailable(t *testing.T) {
 	app := fiber.New()
@@ -76,7 +80,7 @@ func TestExplicitStrategyCheckFailureIsUnavailable(t *testing.T) {
 		Data    strategyCheckResult `json:"data"`
 	}
 	json.NewDecoder(resp.Body).Decode(&result)
-	if result.Success || result.Data.Document != nil || result.Data.Execution.Status != "unavailable" {
+	if result.Success || result.Data.Document != nil || result.Data.WtsCompatibility != nil || result.Data.Execution.Status != "unavailable" {
 		t.Fatalf("false acceptance: %+v", result)
 	}
 }

@@ -76,6 +76,12 @@ pub(super) fn plan(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RECORD_EXHAUSTED_ROWS_READS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn record_exhausted(root: &str, st: &mut UsUpdateState) {
     for item in st.isolated.values() {
         let Some(plan) = &item.leg.completion else {
@@ -88,13 +94,8 @@ pub(super) fn record_exhausted(root: &str, st: &mut UsUpdateState) {
         }
         // CALREPLAY Busy settles only this execution slice, not provider recovery.
         // Its persisted backoff must survive even after multiple LS/KIS attempts.
-        let stored = rows(root, &item.leg);
-        let missing: BTreeSet<_> = plan.missing.difference(&membership(&stored, &item.leg.period)).cloned().collect();
-        let known=crate::provider_bad_rows::ingestion::buckets_for_items(root,&item.state.provider_bad_rows).unwrap_or_default();
-        let gap_only=gap_only_buckets(item.state.coverage_state,&missing,&known);
         if item.state.last_error_class == "generation_busy"
             || item.state.execution_state != crate::candle_store::UpdateExecutionState::Settled
-            || (item.state.ls_attempts < 2 && !gap_only)
         {
             continue;
         }
@@ -102,20 +103,59 @@ pub(super) fn record_exhausted(root: &str, st: &mut UsUpdateState) {
             .period_exhausted
             .get(&key)
             .is_some_and(|old| old.campaign_id == item.state.campaign_id)
-            && !item.state.coverage_state.is_complete()
             && item.state.manual_retry_id.is_none()
         {
             continue;
         }
-        if item.state.coverage_state.is_complete() || missing.is_empty() {
+        // In-memory filters first: disk reads below are O(rows) per item.
+        let could_be_gap_only = matches!(
+            item.state.coverage_state,
+            crate::candle_store::UpdateCoverageState::ProviderGapUnhandled
+                | crate::candle_store::UpdateCoverageState::ProviderGapExcluded
+        ) && !item.state.provider_bad_rows.is_empty();
+        if item.state.ls_attempts < 2 && !could_be_gap_only {
+            continue;
+        }
+        let eligible_for_insert = could_be_gap_only
+            || (item.state.ls_attempts >= 2
+                && (item.state.coverage_state
+                    == crate::candle_store::UpdateCoverageState::FallbackUnsupported
+                    || item.state.kis_attempts >= 1
+                    || item.leg.period == "Y"
+                    || item.state.last_error_class == "recovery_conflict"));
+        if !eligible_for_insert && !st.period_exhausted.contains_key(&key) {
+            continue;
+        }
+        #[cfg(test)]
+        RECORD_EXHAUSTED_ROWS_READS.with(|c| c.set(c.get() + 1));
+        let stored = rows(root, &item.leg);
+        let missing: BTreeSet<_> = plan
+            .missing
+            .difference(&membership(&stored, &item.leg.period))
+            .cloned()
+            .collect();
+        let gap_only = if could_be_gap_only {
+            let known = crate::provider_bad_rows::ingestion::buckets_for_items(
+                root,
+                &item.state.provider_bad_rows,
+            )
+            .unwrap_or_default();
+            gap_only_buckets(item.state.coverage_state, &missing, &known)
+        } else {
+            false
+        };
+        if item.state.ls_attempts < 2 && !gap_only {
+            continue;
+        }
+        if missing.is_empty() {
             st.period_exhausted.remove(&key);
-        } else if item.state.execution_state == crate::candle_store::UpdateExecutionState::Settled
-            && (gap_only || (item.state.ls_attempts >= 2
-            && (item.state.coverage_state
-                == crate::candle_store::UpdateCoverageState::FallbackUnsupported
-                || item.state.kis_attempts >= 1
-                || item.leg.period == "Y"
-                || item.state.last_error_class == "recovery_conflict")))
+        } else if gap_only
+            || (item.state.ls_attempts >= 2
+                && (item.state.coverage_state
+                    == crate::candle_store::UpdateCoverageState::FallbackUnsupported
+                    || item.state.kis_attempts >= 1
+                    || item.leg.period == "Y"
+                    || item.state.last_error_class == "recovery_conflict"))
         {
             st.period_exhausted.insert(
                 key,
@@ -124,7 +164,18 @@ pub(super) fn record_exhausted(root: &str, st: &mut UsUpdateState) {
                     plan.allowed.clone(),
                     missing,
                     item.state.campaign_id.clone(),
-                    if gap_only {if item.state.coverage_state==crate::candle_store::UpdateCoverageState::ProviderGapExcluded {"provider_row_excluded"} else {"provider_row_pending"}.into()} else {item.state.last_error_class.clone()},
+                    if gap_only {
+                        if item.state.coverage_state
+                            == crate::candle_store::UpdateCoverageState::ProviderGapExcluded
+                        {
+                            "provider_row_excluded"
+                        } else {
+                            "provider_row_pending"
+                        }
+                        .into()
+                    } else {
+                        item.state.last_error_class.clone()
+                    },
                 ),
             );
         }

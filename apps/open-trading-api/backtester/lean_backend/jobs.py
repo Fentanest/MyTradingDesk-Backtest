@@ -207,8 +207,8 @@ class JobStore:
     ) -> JobRecord | None:
         async with self._lock:
             job = self._items.get(job_id)
-            if job is None:
-                return None
+            if job is None or job.state == "cancelled":
+                return job
             if state is not None:
                 job.state = state
             if progress is not None:
@@ -224,6 +224,21 @@ class JobStore:
             job.updated_at = utc_now_iso()
             self._persist(job)
             return job
+
+    async def cancel(self, job_id: str) -> str:
+        """대기·실행 중 작업만 원자적으로 cancelled 로 바꾼다. 그 밖의 상태는 건드리지 않는다."""
+        async with self._lock:
+            job = self._items.get(job_id)
+            if job is None:
+                return "not_found"
+            if job.state not in {"queued", "pending", "running"}:
+                return "conflict"
+            job.state = "cancelled"
+            job.progress = 100
+            job.logs.append("사용자가 백테스트를 취소했습니다.")
+            job.updated_at = utc_now_iso()
+            self._persist(job)
+            return "cancelled"
 
     async def delete(self, job_id: str) -> JobRecord | None:
         async with self._lock:

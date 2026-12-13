@@ -23,8 +23,9 @@ pre/regular/after 960 · 주간거래 포함 1440.
 from __future__ import annotations
 
 import math
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 KR_STREAM_MINUTES = {"krx": 390.0, "nxt": 720.0, "unified": 720.0}
 US_STREAM_MINUTES = 960.0
@@ -191,4 +192,70 @@ def compute(
         },
         "other": {"drawdown_recovery": drawdown_recovery(values)},
         "samples": len(values),
+    }
+
+
+def _bucket_year_month(key: str, market: str) -> tuple[int, int] | None:
+    """곡선 키의 시장 시간대 (연, 월). 일봉 `YYYY-MM-DD` 는 그 날짜 그대로(UTC 날짜 정본)."""
+    try:
+        if len(key) == 10:
+            day = date.fromisoformat(key)
+            return day.year, day.month
+        parsed = datetime.fromisoformat(key)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(ZoneInfo("America/New_York" if market == "us" else "Asia/Seoul"))
+    return parsed.year, parsed.month
+
+
+def _period_return_pct(prev_end: float, end: float) -> float:
+    if not math.isfinite(prev_end) or not math.isfinite(end) or prev_end <= 0:
+        return 0.0
+    return round((end / prev_end - 1.0) * 100.0, 2)
+
+
+def compute_period_returns(
+    equity_curve: dict[str, float], initial_capital: float, market: str = "krx"
+) -> dict[str, list[dict[str, Any]]]:
+    """월별·연별 수익률. 기간 말 자본 / 직전 기간 말 자본(첫 기간은 초기자본) − 1 (Rust 와 같은 정의)."""
+    month_end: dict[tuple[int, int], float] = {}
+    for key, value in sorted_curve_items(equity_curve):
+        bucket = _bucket_year_month(key, market)
+        if bucket is None or not math.isfinite(float(value)):
+            continue
+        month_end[bucket] = float(value)  # epoch 순 순회라 마지막 값이 기간 말
+    monthly: list[dict[str, Any]] = []
+    yearly: list[dict[str, Any]] = []
+    prev = float(initial_capital)
+    year_prev = float(initial_capital)
+    year_end: dict[int, float] = {}
+    for (year, month), end in sorted(month_end.items()):
+        monthly.append({
+            "year": year, "month": month, "return_pct": _period_return_pct(prev, end),
+            "start_equity": round(prev, 2), "end_equity": round(end, 2),
+        })
+        prev = end
+        year_end[year] = end
+    for year, end in sorted(year_end.items()):
+        yearly.append({
+            "year": year, "return_pct": _period_return_pct(year_prev, end),
+            "start_equity": round(year_prev, 2), "end_equity": round(end, 2),
+        })
+        year_prev = end
+    return {"monthly_returns": monthly, "yearly_returns": yearly}
+
+
+def compute_holding_metrics(trades: list[dict[str, Any]]) -> dict[str, float | None]:
+    """청산 거래의 평균 보유 봉 수·일수. 해당 값이 있는 거래가 없으면 null (0.0 으로 꾸미지 않는다)."""
+    def _average(field: str) -> float | None:
+        values = [
+            float(trade[field]) for trade in trades
+            if isinstance(trade, dict) and trade.get(field) is not None and math.isfinite(float(trade[field]))
+        ]
+        return round(sum(values) / len(values), 2) if values else None
+
+    return {
+        "avg_holding_bars": _average("holding_bars"),
+        "avg_holding_days": _average("holding_days"),
     }

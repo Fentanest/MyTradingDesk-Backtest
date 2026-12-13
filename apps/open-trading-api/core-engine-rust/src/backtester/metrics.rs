@@ -62,6 +62,9 @@ pub struct TradingMetrics {
     pub profit_loss_ratio: f64,
     pub profit_factor: f64,
     pub expectancy: f64,
+    /// 청산 거래의 평균 보유 봉 수·일수. 청산 거래가 없으면 `None`(JSON `null`).
+    pub avg_holding_bars: Option<f64>,
+    pub avg_holding_days: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -203,6 +206,8 @@ pub(crate) fn build_performance_metrics(
             profit_loss_ratio: round4(profit_loss_ratio),
             profit_factor: round4(profit_factor),
             expectancy: round2(expectancy),
+            avg_holding_bars: None,
+            avg_holding_days: None,
         },
         other: OtherMetrics {
             total_fees: round2(total_fees),
@@ -626,6 +631,48 @@ pub(crate) fn estimate_capacity_krw(
     (total_adv * rate).max(0.0)
 }
 
+/// 최적화 목적함수 점수에 쓰는 지표 묶음. 구간(곡선 일부)만으로 계산해 그 구간 밖
+/// 자료가 점수에 섞이지 않는다.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ObjectiveScores {
+    pub sharpe: f64,
+    pub sortino: f64,
+    pub calmar: f64,
+    pub total_return: f64,
+    pub profit_factor: f64,
+    pub max_drawdown: f64,
+    pub annual_return: f64,
+}
+
+/// `values`(자본 곡선 값, 시작 기준점 포함 가능)와 구간의 실현 손익으로 목적함수 지표를 계산한다.
+pub(crate) fn objective_scores(
+    initial: f64,
+    values: &[f64],
+    realized_profits: &[f64],
+    periods_per_year: f64,
+) -> ObjectiveScores {
+    let returns = daily_return_series(values);
+    let final_capital = values.last().copied().unwrap_or(initial);
+    let drawdown = max_drawdown(values);
+    let annual = annualized_return(initial, final_capital, values.len(), periods_per_year);
+    let wins: f64 = realized_profits.iter().copied().filter(|v| *v > 0.0).sum();
+    let losses: f64 = realized_profits.iter().copied().filter(|v| *v < 0.0).map(f64::abs).sum();
+    let profit_factor = if losses <= 0.0 {
+        if wins > 0.0 { f64::INFINITY } else { 0.0 }
+    } else {
+        wins / losses.max(f64::EPSILON)
+    };
+    ObjectiveScores {
+        sharpe: sharpe_ratio(&returns, periods_per_year),
+        sortino: sortino_ratio(&returns, periods_per_year),
+        calmar: if drawdown > f64::EPSILON { annual / drawdown } else { 0.0 },
+        total_return: percent_change(initial, final_capital),
+        profit_factor,
+        max_drawdown: drawdown,
+        annual_return: annual,
+    }
+}
+
 pub(crate) fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
@@ -783,4 +830,78 @@ mod tests {
         assert_eq!(metrics.trading.expectancy, 10.0);
         assert_eq!(metrics.other.portfolio_turnover, 100.0);
     }
+}
+
+/// 청산 거래의 평균 보유 봉 수·일수(소수 2자리). 보유 기록이 있는 청산 거래가 없으면 `(None, None)`.
+pub(crate) fn average_holding(trades: &[super::report::TradeInfo]) -> (Option<f64>, Option<f64>) {
+    let bars: Vec<f64> = trades.iter().filter_map(|t| t.holding_bars).map(|b| b as f64).collect();
+    let days: Vec<f64> = trades.iter().filter_map(|t| t.holding_days).collect();
+    let mean = |values: &[f64]| (!values.is_empty()).then(|| round2(values.iter().sum::<f64>() / values.len() as f64));
+    (mean(&bars), mean(&days))
+}
+
+/// equity 곡선을 시장 시간대 연·월로 나눠 기간별 수익률을 구한다. 첫 기간의 기준은
+/// `initial_capital`, 이후는 직전 기간 말 자본이다. 기준이 0 이하이면 0.0.
+pub(crate) fn period_returns(
+    equity_curve: &BTreeMap<i64, f64>,
+    initial_capital: f64,
+    interval: CandleInterval,
+    is_us: bool,
+) -> (Vec<super::report::MonthlyReturnRow>, Vec<super::report::YearlyReturnRow>) {
+    use chrono::Datelike;
+    let local_date = |ts: i64| -> Option<chrono::NaiveDate> {
+        let utc = chrono::DateTime::from_timestamp(ts, 0)?;
+        Some(if !interval.is_intraday() {
+            utc.date_naive()
+        } else if is_us {
+            utc.with_timezone(&chrono_tz::America::New_York).date_naive()
+        } else {
+            utc.with_timezone(&chrono_tz::Asia::Seoul).date_naive()
+        })
+    };
+    let mut month_end: Vec<((i32, u32), f64)> = Vec::new();
+    for (ts, value) in equity_curve {
+        let Some(date) = local_date(*ts) else { continue };
+        if !value.is_finite() {
+            continue;
+        }
+        let key = (date.year(), date.month());
+        match month_end.last_mut() {
+            Some((last, end)) if *last == key => *end = *value,
+            _ => month_end.push((key, *value)),
+        }
+    }
+    let change = |start: f64, end: f64| {
+        if start.is_finite() && start > 0.0 && end.is_finite() { round2((end / start - 1.0) * 100.0) } else { 0.0 }
+    };
+    let mut monthly = Vec::new();
+    let mut prev = initial_capital;
+    for ((year, month), end) in &month_end {
+        monthly.push(super::report::MonthlyReturnRow {
+            year: *year,
+            month: *month,
+            return_pct: change(prev, *end),
+            start_equity: round2(prev),
+            end_equity: round2(*end),
+        });
+        prev = *end;
+    }
+    let mut yearly: Vec<super::report::YearlyReturnRow> = Vec::new();
+    let mut prev = initial_capital;
+    for ((year, _), end) in &month_end {
+        match yearly.last_mut() {
+            Some(row) if row.year == *year => {
+                row.end_equity = round2(*end);
+                row.return_pct = change(row.start_equity, *end);
+            }
+            _ => yearly.push(super::report::YearlyReturnRow {
+                year: *year,
+                return_pct: change(prev, *end),
+                start_equity: round2(prev),
+                end_equity: round2(*end),
+            }),
+        }
+        prev = *end;
+    }
+    (monthly, yearly)
 }

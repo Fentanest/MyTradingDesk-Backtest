@@ -149,7 +149,7 @@ mod weekend_period_queue;
 #[cfg(test)]
 use backtest_api::BacktestRunRequest;
 use backtest_api::{
-    backtest_compare, backtest_delete, backtest_factsheet, backtest_jobs, backtest_result,
+    backtest_cancel, backtest_compare, backtest_delete, backtest_factsheet, backtest_jobs, backtest_result,
     backtest_run, backtest_status,
 };
 use ls_overseas_chart::ls_overseas_candles;
@@ -429,11 +429,7 @@ async fn engine_main() -> i32 {
         } else {
             checkpoint.periods.clone()
         };
-        let throttle_ms = if checkpoint.throttle_ms == 0 {
-            400
-        } else {
-            checkpoint.throttle_ms
-        };
+        let throttle_ms = candle_store::resumed_backfill_throttle_ms(checkpoint.throttle_ms);
         // force=false: boot-resume continues from the checkpoint as before.
         if candle_store::spawn_backfill(
             state.clone(),
@@ -543,6 +539,7 @@ async fn engine_main() -> i32 {
             "/api/backtest/:job_id/factsheet.pdf",
             get(backtest_factsheet),
         )
+        .route("/api/backtest/:job_id/cancel", post(backtest_cancel))
         .route("/api/backtest/:job_id", delete(backtest_delete))
         .route("/api/symbols/collect", post(symbols_collect))
         .route("/api/candles/backfill/start", post(candle_backfill_start))
@@ -1124,10 +1121,27 @@ async fn parse_strategy(body: String) -> Json<Value> {
 
 async fn validate_strategy(body: String) -> Json<Value> {
     let yaml = extract_yaml(&body);
-    match parser::parse_yaml_str(&yaml) {
-        Ok(s) => Json(json!({"status": "success", "report": parser::validate(&s)})),
-        Err(e) => Json(json!({"status": "error", "message": e.to_string()})),
+    match validate_strategy_yaml(&yaml) {
+        Ok(report) => Json(json!({"status": "success", "report": report})),
+        Err(e) => Json(json!({"status": "error", "message": e})),
     }
+}
+
+/// Document validation plus the shared risk-policy rules (same source as /api/strategy/check and /api/backtest/run).
+fn validate_strategy_yaml(yaml: &str) -> Result<parser::ValidationReport, String> {
+    let doc = parser::parse_yaml_str(yaml).map_err(|e| e.to_string())?;
+    let mut report = parser::validate(&doc);
+    let effective = graph_runtime::risk_policy::EffectiveRiskPolicy::resolve(
+        &doc,
+        &graph_runtime::risk_policy::JobRiskPolicy::default(),
+    );
+    if let Err(err) = effective.validate_policy_rules(true) {
+        if !report.errors.contains(&err) {
+            report.errors.push(err);
+        }
+        report.valid = report.errors.is_empty();
+    }
+    Ok(report)
 }
 
 fn strategy_preview_raw_cache_key(session: &str, code: &str, timeframe: &str) -> String {
@@ -1532,5 +1546,59 @@ strategy:
         ids.dedup();
         assert_eq!(ids.len(), total);
         assert!(ids.iter().all(|id| id.starts_with("bt-")));
+    }
+
+    const OVERNIGHT_BASE: &str = "metadata: {name: Example}\nstrategy: {id: example, entry: {logic: AND, conditions: [{indicator: close, operator: greater_than, value: 0}]}}";
+
+    fn overnight_yaml(entry_window: bool, with_force_exit: bool) -> String {
+        match (entry_window, with_force_exit) {
+            (false, false) => format!("{OVERNIGHT_BASE}\nwatch_bot: {{time_window: {{allow_overnight: false}}}}"),
+            (false, true) => format!("{OVERNIGHT_BASE}\nwatch_bot: {{time_window: {{allow_overnight: false, force_exit_at_hhmm: \"15:20\"}}}}"),
+            (true, false) => format!("{OVERNIGHT_BASE}\nrisk: {{entry_window: {{enabled: true, allow_overnight: false}}}}"),
+            (true, true) => format!("{OVERNIGHT_BASE}\nrisk: {{entry_window: {{enabled: true, allow_overnight: false}}, time_stop: {{enabled: true, force_exit_at_hhmm: \"15:20\"}}}}"),
+        }
+    }
+
+    /// (validate, check, backtest-prepare) outcome: None = accepted, Some(msg) = rejected.
+    fn overnight_three_paths(yaml: &str) -> [Option<String>; 3] {
+        let validate = validate_strategy_yaml(yaml).map(|r| (!r.valid).then(|| r.errors.join("; "))).unwrap_or_else(Some);
+        let req = strategy_check::CheckRequest::for_test(yaml);
+        let checked = strategy_check::check(req);
+        let check = if checked["execution"]["status"] == "unsupported" {
+            let e = &checked["execution"]["first_error"];
+            Some(format!("{} {}", e["code"].as_str().unwrap_or(""), e["message"].as_str().unwrap_or("")))
+        } else { None };
+        let prepared = strategy_check::document(yaml).and_then(|doc| {
+            backtest_api::prepare_risk_strategy(&doc, &Default::default(), "1m", &graph_runtime::risk_policy::JobRiskPolicy::default(), "kr").map(|_| ())
+        }).err();
+        [validate, check, prepared]
+    }
+
+    #[test]
+    fn overnight_ban_without_force_exit_rejected_on_all_three_paths() {
+        for entry_window in [false, true] {
+            for msg in overnight_three_paths(&overnight_yaml(entry_window, false)) {
+                let msg = msg.unwrap_or_else(|| panic!("accepted (entry_window={entry_window})"));
+                assert!(msg.contains("RISK_POLICY_UNRESOLVED"), "{msg}");
+                assert!(msg.contains("force_exit_at_hhmm"), "{msg}");
+            }
+            for msg in overnight_three_paths(&overnight_yaml(entry_window, true)) {
+                assert!(msg.is_none(), "rejected with force exit (entry_window={entry_window}): {msg:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn official_templates_pass_validate_strategy_yaml() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../backtester/templates");
+        let mut n = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.to_string_lossy().ends_with(".kis.yaml") { continue; }
+            let report = validate_strategy_yaml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert!(report.valid, "{}: {:?}", path.display(), report.errors);
+            n += 1;
+        }
+        assert_eq!(n, 14);
     }
 }

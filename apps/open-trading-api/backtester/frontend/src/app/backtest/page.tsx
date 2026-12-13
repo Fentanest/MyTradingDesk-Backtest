@@ -31,9 +31,14 @@ import { candlePeriodLabel } from "@/lib/api/ingestion-observability";
 import { buildGapPreviewParams, resolveBacktestSession, resolveBacktestVenue } from "@/lib/api/backtest-run-check";
 import Link from "next/link";
 import { providerGapMessages } from "@/types/backtest";
+import { formatAvgHolding, formatMarketMoney, formatTradeHolding, resultMarket } from "@/lib/api/backtest-report";
 import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { apiGet } from "@/lib/api/client";
+import { OptimizationControls } from "@/components/backtest/OptimizationControls";
+import { WalkForwardTable } from "@/components/backtest/WalkForwardTable";
+import { buildParameterGrid, buildWalkForward, countCandidates, MAX_GRID_CANDIDATES, yamlParamNames, type WalkForwardDraft } from "@/lib/api/backtest-optimization";
+import type { OptimizationObjective } from "@/types/backtest";
 import { fetchConfirmedEndDateChunked, paginateTrades, resolveGridParamLabel, TRADES_PAGE_SIZE } from "@/lib/api/backtest-workbench-helpers";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
@@ -63,6 +68,7 @@ import {
   runBacktest,
   runCustomBacktest,
   waitForBacktestJobResult,
+  cancelBacktestJob,
 } from "@/lib/api";
 import { ApiError } from "@/lib/api/client";
 import { userMessage } from "@/lib/api/user-message";
@@ -71,7 +77,7 @@ import { formatKstYmd } from "@/lib/markets/shared/desk-format";
 import { FileDropZone } from "@/components/file";
 import { RecentBacktests } from "@/components/backtest/RecentBacktests";
 import { StockInput } from "@/components/symbols";
-import { CHART_COLORS, EquityChart } from "@/components/backtest";
+import { CHART_COLORS, EquityChart, MonthlyReturnsHeatmap, OpenPositionsTable } from "@/components/backtest";
 import {
   compareBacktestChartKeys,
   formatTradeTimestamp,
@@ -162,10 +168,11 @@ function clearActiveBacktestJob() {
 function getJobStatusMessage(status: BacktestJobStatus): string {
   const lastLog = status.logs?.[status.logs.length - 1];
   if (lastLog && /[가-힣]/.test(lastLog)) return lastLog;
-  if (status.state === "queued") return "백테스트 작업을 대기열에 넣는 중...";
+  if (status.state === "queued" || status.state === "pending") return "백테스트 작업을 대기열에 넣는 중...";
   if (status.state === "running") return "백테스트를 실행하는 중...";
   if (status.state === "completed") return "백테스트가 완료되었습니다.";
   if (status.state === "failed") return "백테스트가 실패했습니다.";
+  if (status.state === "cancelled") return "백테스트가 취소되었습니다.";
   return "백테스트를 준비하는 중...";
 }
 
@@ -466,6 +473,8 @@ export default function BacktestPage() {
   const [volumeParticipationPct, setVolumeParticipationPct] = useState(10);
   const [membershipMode, setMembershipMode] = useState<"off" | "warn" | "strict">("warn");
   const [parameterGridText, setParameterGridText] = useState("");
+  const [optimizationObjective, setOptimizationObjective] = useState<OptimizationObjective>("sharpe");
+  const [walkForwardDraft, setWalkForwardDraft] = useState<WalkForwardDraft>({ mode: "off", folds: 3, oosRatioPct: 20 });
   const [portfolioAllocation, setPortfolioAllocation] = useState<"equal_static" | "equal_rebalance">("equal_static");
   const [rebalanceEveryBars, setRebalanceEveryBars] = useState(20);
 
@@ -699,6 +708,10 @@ export default function BacktestPage() {
       setPortfolioAllocation(input.portfolio_allocation ?? "equal_static");
       setRebalanceEveryBars(input.rebalance_every_bars ?? 20);
       setParameterGridText(input.parameter_grid ? JSON.stringify(input.parameter_grid) : "");
+      setOptimizationObjective(input.optimization_objective ?? "sharpe");
+      setWalkForwardDraft(input.walk_forward
+        ? { mode: input.walk_forward.mode, folds: input.walk_forward.folds, oosRatioPct: (input.walk_forward.oos_ratio ?? 0.2) * 100 }
+        : { mode: "off", folds: 3, oosRatioPct: 20 });
     }
     setRestoredWithoutInputs(!input);
     setResultCollapsed(false);
@@ -707,6 +720,8 @@ export default function BacktestPage() {
   }, []);
 
   const jobAbortRef = useRef<AbortController | null>(null);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const jobSeqRef = useRef(0);
   useEffect(() => () => { jobAbortRef.current?.abort(); }, []);
 
@@ -720,6 +735,7 @@ export default function BacktestPage() {
       const signal = controller.signal;
       const seq = ++jobSeqRef.current;
       const stale = () => signal.aborted || seq !== jobSeqRef.current;
+      setActiveJobId(jobId);
 
       setIsRunning(true);
       setJobProgress(5);
@@ -762,6 +778,11 @@ export default function BacktestPage() {
           throw new Error(initialStatus.error || "백테스트가 실패했습니다.");
         }
 
+        if (initialStatus.state === "cancelled") {
+          shouldClearStoredJob = true;
+          throw new Error("백테스트가 취소되었습니다.");
+        }
+
         const finalResponse = await waitForBacktestJobResult(jobId, {
           signal,
           onStatus: (status) => {
@@ -789,12 +810,35 @@ export default function BacktestPage() {
         if (shouldClearStoredJob) {
           clearActiveBacktestJob();
         }
+        setActiveJobId(null);
         setIsRunning(false);
         setJobProgress(0);
       }
     },
     [restoreResult],
   );
+
+  // 실행 취소: pending/running 작업만 서버가 받아들인다. 완료 이력은 서버가 보존한다.
+  const handleCancel = useCallback(async () => {
+    const jobId = activeJobId;
+    if (!jobId || cancelling) return;
+    setCancelling(true);
+    try {
+      await cancelBacktestJob(jobId);
+      jobAbortRef.current?.abort();
+      jobSeqRef.current += 1;
+      clearActiveBacktestJob();
+      setActiveJobId(null);
+      setIsRunning(false);
+      setJobProgress(0);
+      setError("백테스트가 취소되었습니다.");
+    } catch (e) {
+      // 409: 이미 끝난 작업(완료/실패/취소). 폴링이 최종 상태를 이어서 보여 준다.
+      setError(userMessage(e, "백테스트를 취소하지 못했습니다."));
+    } finally {
+      setCancelling(false);
+    }
+  }, [activeJobId, cancelling]);
 
   useEffect(() => {
     if (isLoading || resumedJobRef.current || handoffRequested.current) return;
@@ -821,6 +865,7 @@ export default function BacktestPage() {
     const invalid = !selectedId && !importedYaml ? "전략을 선택하세요." : !selectedStocks.length ? "종목을 선택하세요." : !broker ? "증권사를 선택하세요." : !isValidInitialCapital(initialCapital) ? "초기 자본은 0보다 큰 숫자여야 합니다." : !startDate || !endDate ? "시작일과 종료일을 선택하세요." : startDate > endDate ? "시작일은 종료일보다 늦을 수 없습니다." : null;
     if (invalid) { setError(invalid); return; }
     jobAbortRef.current?.abort(); jobSeqRef.current += 1;
+    setActiveJobId(null);
 
     setIsRunning(true);
     setJobProgress(5);
@@ -843,17 +888,21 @@ export default function BacktestPage() {
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           throw new Error("설정값 탐색 범위를 다시 입력해 주세요.");
         }
-        parameterGrid = Object.fromEntries(Object.entries(parsed).map(([key, draft]) => {
-          const values = typeof draft === "string"
-            ? draft.trim().split(/[,，\s]+/).filter(Boolean).map(Number)
-            : draft;
-          if (!key.trim() || !Array.isArray(values) || values.length === 0 ||
-              values.some(value => typeof value === "number" ? !Number.isFinite(value) : typeof value !== "string" && typeof value !== "boolean")) {
-            throw new Error("탐색할 숫자를 쉼표로 구분해 입력해 주세요.");
-          }
-          return [key, values];
-        }));
+        parameterGrid = buildParameterGrid(parsed as Record<string, unknown>);
       }
+      if (countCandidates(parameterGrid) > MAX_GRID_CANDIDATES) {
+        throw new Error(`탐색 조합이 최대 ${MAX_GRID_CANDIDATES}개를 넘습니다. 범위를 줄여 주세요.`);
+      }
+      const walkForward = buildWalkForward(walkForwardDraft);
+      const searchOptions = parameterGrid || walkForward
+        ? {
+            parameter_grid: parameterGrid,
+            walk_forward: walkForward,
+            optimization_objective: optimizationObjective,
+            max_grid_candidates: MAX_GRID_CANDIDATES,
+            max_grid_parallelism: 2,
+          }
+        : {};
 
       const snapshotKey = checkKey, snapshotSettings = settingsKey;
       if (!activeYaml) throw new Error("전략 내용을 불러오는 중입니다. 잠시 후 다시 실행해 주세요.");
@@ -895,6 +944,7 @@ export default function BacktestPage() {
           market,
           resolveBacktestSession(market, venue, usSession),
           {
+            ...searchOptions,
             param_overrides: paramOverrides,
             oos_fraction: oosFractionPct / 100,
             bootstrap_samples: bootstrapSamples,
@@ -933,9 +983,7 @@ export default function BacktestPage() {
           max_volume_participation_pct: volumeParticipationPct,
           broker,
           membership_mode: membershipMode,
-          parameter_grid: parameterGrid,
-          max_grid_candidates: 32,
-          max_grid_parallelism: 2,
+          ...searchOptions,
           portfolio_allocation: portfolioAllocation,
           rebalance_every_bars:
             portfolioAllocation === "equal_rebalance" ? rebalanceEveryBars : undefined,
@@ -988,6 +1036,8 @@ export default function BacktestPage() {
     volumeParticipationPct,
     membershipMode,
     parameterGridText,
+    optimizationObjective,
+    walkForwardDraft,
     portfolioAllocation,
     rebalanceEveryBars,
     paramOverrides,
@@ -1228,6 +1278,17 @@ export default function BacktestPage() {
             <p className="ds-caption">
               처음 실행 시 데이터 다운로드로 시간이 걸릴 수 있습니다.
             </p>
+            {activeJobId && (
+              <button
+                type="button"
+                data-testid="backtest-cancel-button"
+                className="ds-btn ds-btn--secondary"
+                disabled={cancelling}
+                onClick={() => { void handleCancel(); }}
+              >
+                {cancelling ? "취소하는 중..." : "실행 취소"}
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -1412,23 +1473,18 @@ export default function BacktestPage() {
                 />
               </div>
               <div className="ds-field" style={{ gridColumn: "1 / -1" }}>
-                <span className="ds-label">설정값 탐색 범위 (저장 전략 전용)</span>
-                {!importedYaml && Object.entries(selectedStrategy?.params ?? {}).map(([name, definition]) => {
-                  const draft = parameterGridDraft[name];
-                  const label = `${definition.label || "설정값"} 탐색 후보`;
-                  return <label className="ds-field" key={name}>
-                    <span className="ds-caption">{label}</span>
-                    <input className="ds-input" aria-label={label} placeholder="예: 10, 20, 30"
-                      value={Array.isArray(draft) ? draft.join(", ") : draft ?? ""}
-                      onChange={event => {
-                        const next = { ...parameterGridDraft };
-                        if (event.target.value.trim()) next[name] = event.target.value;
-                        else delete next[name];
-                        setParameterGridText(Object.keys(next).length ? JSON.stringify(next) : "");
-                      }} />
-                  </label>;
-                })}
-                <p className="ds-hint">{importedYaml ? "전략 파일은 설정값 탐색을 지원하지 않습니다." : selectedStrategy?.params && Object.keys(selectedStrategy.params).length ? "비교할 숫자를 쉼표로 구분하세요. 빈칸은 현재 설정을 사용합니다." : "탐색할 설정이 있는 저장 전략을 선택하세요."}</p>
+                <span className="ds-label">설정값 탐색 · 워크포워드</span>
+                <OptimizationControls
+                  params={importedYaml
+                    ? yamlParamNames(importedYaml).map(name => ({ name, label: name }))
+                    : Object.entries(selectedStrategy?.params ?? {}).map(([name, definition]) => ({ name, label: definition.label || "설정값" }))}
+                  drafts={parameterGridDraft}
+                  onDraftsChange={next => setParameterGridText(Object.keys(next).length ? JSON.stringify(next) : "")}
+                  objective={optimizationObjective}
+                  onObjectiveChange={setOptimizationObjective}
+                  walk={walkForwardDraft}
+                  onWalkChange={setWalkForwardDraft}
+                />
               </div>
               {startDate && endDate && startDate > endDate && <p role="alert">시작일은 종료일보다 늦을 수 없습니다.</p>}
               <div className="ds-field">
@@ -1883,6 +1939,13 @@ export default function BacktestPage() {
                 </div>
               ) : null}
 
+              {result.walk_forward ? (
+                <WalkForwardTable
+                  summary={result.walk_forward}
+                  paramLabel={name => resolveGridParamLabel(allStrategies, result.strategy_id ?? selectedId, strategyText(result.strategy_name), name)}
+                />
+              ) : null}
+
               {result.grid_search ? (
                 <div className="ds-card ds-stack">
                   <strong>최적 설정 탐색 결과</strong>
@@ -2035,6 +2098,13 @@ export default function BacktestPage() {
                       label: "기대값",
                       value: formatPercent(result.metrics.trading.expectancy),
                     },
+                    {
+                      label: "평균 보유기간",
+                      value: formatAvgHolding(
+                        result.metrics.trading.avg_holding_days,
+                        result.metrics.trading.avg_holding_bars,
+                      ),
+                    },
                   ]}
                 />
                 <MetricsGroup
@@ -2044,6 +2114,10 @@ export default function BacktestPage() {
                     {
                       label: "총 수수료·세금",
                       value: totalFeesRecorded(result) ? formatCurrency(result.metrics.other.total_fees) : "당시 비용 미기록",
+                    },
+                    {
+                      label: "추정 수용 규모",
+                      value: formatMarketMoney(result.metrics.other.estimated_capacity, resultMarket(result)),
                     },
                     {
                       label: "회전율",
@@ -2070,6 +2144,13 @@ export default function BacktestPage() {
                   ]}
                 />
               </div>
+
+              <MonthlyReturnsHeatmap monthly={result.monthly_returns} yearly={result.yearly_returns} />
+              <OpenPositionsTable
+                positions={result.open_positions}
+                market={resultMarket(result)}
+                symbolName={code => symbolName(result.assumptions?.market ?? "kr", code)}
+              />
 
             </>
           ) : (
@@ -2140,6 +2221,8 @@ export default function BacktestPage() {
                           <th>{isDailyBacktestInterval(result.interval) ? "날짜" : "시간"}</th>
                           <th>종목</th>
                           <th>방향</th>
+                          <th>진입 시각</th>
+                          <th className="ds-t-right">보유기간</th>
                           <th className="ds-t-right">수량</th>
                           <th className="ds-t-right">체결가</th>
                           <th className="ds-t-right">수수료·세금</th>
@@ -2160,6 +2243,10 @@ export default function BacktestPage() {
                                 {trade.direction === "Buy" ? "매수" : "매도"}
                               </span>
                             </td>
+                            <td className="ds-data-md">
+                              {trade.entry_time ? formatTradeTimestamp(trade.entry_time, result.interval, result.assumptions?.market) : "—"}
+                            </td>
+                            <td className="ds-t-right ds-num">{formatTradeHolding(trade.holding_days, trade.holding_bars)}</td>
                             <td className="ds-t-right ds-num">
                               {trade.quantity.toLocaleString()}주
                             </td>

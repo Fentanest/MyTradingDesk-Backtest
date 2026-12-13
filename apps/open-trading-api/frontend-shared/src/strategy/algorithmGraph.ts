@@ -10,6 +10,8 @@ import {
   type BuilderConditionGroup,
   type BuilderIndicator,
   type BuilderMetadata,
+  type BuilderState,
+  type ConditionOperand,
   type RiskManagement,
 } from "./builder-types";
 import { normalizeGraphEntrypoints } from "./runtimeSupport";
@@ -695,4 +697,298 @@ export function ensureAlgorithmState(
       zoom: shouldHydrateGraph ? fallback.canvas.zoom : (algorithm?.canvas?.zoom ?? fallback.canvas.zoom),
     },
   };
+}
+
+// ============================================================
+// graphToStageBuilder — 표준 스테이지 그래프를 단계 편집(stage_builder)으로 무손실 역변환한다.
+// 방식: 그래프에서 단계 모델을 복원한 뒤 deriveAlgorithmGraphFromLegacy 로 다시 그래프를
+// 만들어 원본과 대조한다. 어긋나는 노드·간선은 조용히 버리지 않고 사유(nodeId/edgeId)로 돌려준다.
+// ============================================================
+
+export type GraphToStageReason = { nodeId?: string; edgeId?: string; message: string };
+export type GraphToStageResult =
+  | {
+      ok: true;
+      indicators: BuilderIndicator[];
+      entry: BuilderConditionGroup;
+      trading?: BuilderConditionGroup;
+      exit: BuilderConditionGroup;
+    }
+  | { ok: false; reasons: GraphToStageReason[] };
+
+type NodeData = Record<string, unknown>;
+
+function stableNorm(value: unknown): string {
+  const walk = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === "object") {
+      return Object.fromEntries(
+        Object.entries(v as Record<string, unknown>)
+          .filter(([, x]) => x !== undefined)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([k, x]) => [k, walk(x)]),
+      );
+    }
+    return v;
+  };
+  return JSON.stringify(walk(value)) ?? "null";
+}
+
+function parseOperandData(data: NodeData, prefix: string): ConditionOperand | undefined {
+  const type = data[`${prefix}_type`];
+  if (typeof type !== "string") return undefined;
+  const operand: Record<string, unknown> = { type };
+  const map: Array<[string, string]> = [
+    ["indicatorAlias", "indicator_alias"],
+    ["indicatorOutput", "output"],
+    ["priceField", "price_field"],
+    ["fundamentalField", "fundamental_field"],
+    ["sessionField", "session_field"],
+    ["eventField", "event_field"],
+    ["calendarField", "calendar_field"],
+    ["seriesTarget", "series_target"],
+    ["seriesTimeframe", "series_timeframe"],
+    ["value", "value"],
+  ];
+  for (const [field, suffix] of map) {
+    const v = data[`${prefix}_${suffix}`];
+    if (v !== undefined && v !== null) operand[field] = v;
+  }
+  return operand as unknown as ConditionOperand;
+}
+
+function parseConditionData(id: string, data: NodeData, candleAliases: Set<string>): BuilderCondition | undefined {
+  const base: Partial<BuilderCondition> = { id };
+  if (data.negate !== undefined) base.negate = data.negate as boolean;
+  if (data.temporal_kind !== undefined) {
+    base.temporal = { kind: data.temporal_kind as "within_bars" | "consecutive_bars", bars: data.temporal_bars as number | string };
+  }
+  if (data.lookback_bars !== undefined) base.lookbackBars = data.lookback_bars as number | string;
+  if (data.slope_bars !== undefined) base.slopeBars = data.slope_bars as number | string;
+
+  const alias = data.left_indicator_alias;
+  if (
+    data.left_type === "indicator" && typeof alias === "string" && candleAliases.has(alias) &&
+    data.left_output === "value" && data.right_type === "value" && data.right_value === 0
+  ) {
+    const signal = data.operator === "greater_than" ? "bullish" : data.operator === "less_than" ? "bearish" : data.operator === "not_equal" ? "detected" : undefined;
+    if (!signal) return undefined;
+    const condition: BuilderCondition = {
+      ...base,
+      id,
+      isCandlestick: true,
+      candlestickAlias: alias,
+      candlestickSignal: signal,
+      left: { type: "indicator", indicatorAlias: alias, indicatorOutput: "value" },
+      operator: data.operator as BuilderCondition["operator"],
+      right: { type: "value", value: 0 },
+    };
+    if (data.series_target !== undefined) {
+      condition.candleScope = {
+        seriesTarget: data.series_target as string,
+        timeframe: data.series_timeframe as never,
+        reference: data.candle_reference as never,
+        ...(data.candle_offset_bars !== undefined ? { offsetBars: data.candle_offset_bars as number | string } : {}),
+      };
+    }
+    return condition;
+  }
+
+  const left = parseOperandData(data, "left");
+  const right = parseOperandData(data, "right");
+  if (!left || !right || typeof data.operator !== "string") return undefined;
+  const condition: BuilderCondition = { ...base, id, left, operator: data.operator as BuilderCondition["operator"], right };
+  if (data.compare_scalar !== undefined) condition.compareScalar = data.compare_scalar as number;
+  if (data.compare_operation !== undefined) condition.compareOperation = data.compare_operation as BuilderCondition["compareOperation"];
+  if (data.operator === "between") {
+    const low = parseOperandData(data, "low");
+    const high = parseOperandData(data, "high");
+    if (low) condition.low = low;
+    if (high) condition.high = high;
+  }
+  return condition;
+}
+
+export function graphToStageBuilder(state: BuilderState): GraphToStageResult {
+  const graph = state.algorithm.graph;
+  const reasons: GraphToStageReason[] = [];
+  const nodeById = new Map(graph.nodes.map((node) => [node.id, node] as const));
+  const reportedNodes = new Set<string>();
+  const reportedEdges = new Set<string>();
+  const nodeReason = (nodeId: string, message: string) => {
+    if (reportedNodes.has(nodeId)) return;
+    reportedNodes.add(nodeId);
+    reasons.push({ nodeId, message });
+  };
+  const edgeReason = (edgeId: string, message: string) => {
+    if (reportedEdges.has(edgeId)) return;
+    reportedEdges.add(edgeId);
+    reasons.push({ edgeId, message });
+  };
+
+  // 평가 시작점은 표준 bar_close 하나뿐이어야 한다.
+  const entrypoints = graph.entrypoints ?? [];
+  if (graph.entryTrigger !== "bar_close" || entrypoints.length !== 1 || entrypoints[0].id !== "trigger_bar_close" || entrypoints[0].trigger !== "bar_close") {
+    const offending = entrypoints.find((ep) => ep.id !== "trigger_bar_close" || ep.trigger !== "bar_close");
+    reasons.push({
+      nodeId: offending?.id,
+      message: "평가 시작점이 봉 마감(bar_close) 하나가 아니라서 단계 편집으로 옮길 수 없습니다(비표준 트리거·다중 시작점).",
+    });
+  }
+
+  // 특수 노드 사유를 먼저 구체적으로 밝힌다.
+  for (const node of graph.nodes) {
+    const data = (node.data ?? {}) as NodeData;
+    if (node.kind === "state" && data.state_action !== undefined) {
+      nodeReason(node.id, "상태 변수 쓰기 노드는 단계 편집으로 표현할 수 없습니다.");
+    } else if (node.kind === "condition" && data.mode === "expression") {
+      nodeReason(node.id, "표현식(expression) 조건 노드는 단계 편집으로 표현할 수 없습니다.");
+    } else if (node.kind === "flow") {
+      nodeReason(node.id, "흐름 제어 노드는 단계 편집으로 표현할 수 없습니다.");
+    }
+  }
+  for (const edge of graph.edges) {
+    if (edge.branch === "loop" && edge.id !== "edge_state_trading" && edge.id !== "edge_trading_state" && edge.id !== "edge_state_exit") {
+      edgeReason(edge.id, "표준 보유 상태 연결이 아닌 반복(loop) 간선은 단계 편집으로 표현할 수 없습니다.");
+    }
+  }
+  // 지표 복원.
+  const originalIndicators = new Map(state.indicators.map((indicator) => [indicator.alias, indicator] as const));
+  const candleAliases = new Set<string>();
+  const indicators: BuilderIndicator[] = [];
+  for (const node of graph.nodes) {
+    if (node.kind !== "indicator") continue;
+    const data = (node.data ?? {}) as NodeData;
+    const alias = data.alias;
+    if (typeof alias !== "string" || typeof data.indicator_id !== "string" || typeof data.output !== "string") {
+      nodeReason(node.id, "지표 노드의 별칭·지표 식별자·출력값이 비어 있어 단계 편집으로 옮길 수 없습니다.");
+      continue;
+    }
+    const rawId = data.indicator_id;
+    const stripped = rawId.startsWith("candle_") && CANDLESTICK_IDS.has(rawId.slice(7)) ? rawId.slice(7) : rawId;
+    if (stripped !== rawId) candleAliases.add(alias);
+    const original = originalIndicators.get(alias);
+    const displayName = node.title && node.title !== alias ? node.title : undefined;
+    const rebuilt: BuilderIndicator = {
+      ...(original ?? { id: alias }),
+      alias,
+      indicatorId: stripped,
+      params: (data.params ?? {}) as BuilderIndicator["params"],
+      output: data.output,
+      displayName,
+    };
+    if (data.benchmark_target !== undefined) rebuilt.benchmarkTarget = data.benchmark_target as BuilderIndicator["benchmarkTarget"];
+    else delete rebuilt.benchmarkTarget;
+    if (rebuilt.displayName === undefined) delete rebuilt.displayName;
+    indicators.push(rebuilt);
+  }
+
+  // 조건·그룹 복원.
+  const originalConditions = new Map<string, BuilderCondition>();
+  const collect = (stage: StrategyStage, group: BuilderConditionGroup | undefined) => {
+    if (!group) return;
+    group.conditions.forEach((condition) => originalConditions.set(`${stage}_condition_${condition.id}`, condition));
+    (group.groups ?? []).forEach((child) => collect(stage, child));
+  };
+  collect("entry", state.entry);
+  collect("trading", state.trading);
+  collect("exit", state.exit);
+
+  const incoming = new Map<string, BuilderAlgorithmGraph["edges"]>();
+  for (const edge of graph.edges) {
+    const list = incoming.get(edge.target) ?? [];
+    list.push(edge);
+    incoming.set(edge.target, list);
+  }
+
+  const visited = new Set<string>();
+  const buildGroup = (stage: StrategyStage, nodeId: string, depth: number): BuilderConditionGroup | undefined => {
+    const node = nodeById.get(nodeId);
+    if (!node || node.kind !== "condition" || (node.data ?? {}).mode !== "logic_group" || visited.has(nodeId) || depth > 4) return undefined;
+    visited.add(nodeId);
+    const data = (node.data ?? {}) as NodeData;
+    const group: BuilderConditionGroup = { logic: data.logic === "OR" ? "OR" : "AND", conditions: [] };
+    if (data.negate !== undefined) group.negate = data.negate as boolean;
+    const children: BuilderConditionGroup[] = [];
+    for (const edge of incoming.get(nodeId) ?? []) {
+      const source = nodeById.get(edge.source);
+      if (!source || source.kind !== "condition") continue;
+      const sourceData = (source.data ?? {}) as NodeData;
+      if (sourceData.mode === "logic_group") {
+        const child = buildGroup(stage, source.id, depth + 1);
+        if (child) children.push(child);
+      } else if (sourceData.mode === "condition" && source.id.startsWith(`${stage}_condition_`) && !visited.has(source.id)) {
+        visited.add(source.id);
+        const original = originalConditions.get(source.id);
+        const conditionId = source.id.slice(`${stage}_condition_`.length);
+        const originalMatches = original !== undefined &&
+          stableNorm(buildConditionNode(stage, original, 0).data) === stableNorm(sourceData);
+        const condition = originalMatches ? original : parseConditionData(conditionId, sourceData, candleAliases);
+        if (condition) group.conditions.push(condition);
+        else nodeReason(source.id, "조건 노드의 피연산자·연산자 값이 불완전해 단계 편집으로 옮길 수 없습니다.");
+      }
+    }
+    if (children.length > 0) group.groups = children;
+    return group;
+  };
+
+  const stageGroups: Array<[StrategyStage, string]> = [["entry", "condition_entry_group"], ["trading", "condition_trading_group"], ["exit", "condition_exit_group"]];
+  const built: Partial<Record<StrategyStage, BuilderConditionGroup>> = {};
+  for (const [stage, nodeId] of stageGroups) {
+    const group = buildGroup(stage, nodeId, 1);
+    if (group) built[stage] = group;
+    else if (stage !== "trading") reasons.push({ nodeId, message: `${stage === "entry" ? "진입" : "청산"} 조건 결합 노드가 없거나 표준 형식이 아닙니다.` });
+  }
+
+  if (!built.entry || !built.exit) return { ok: false, reasons };
+  const trading = built.trading && groupHasContent(built.trading) ? built.trading : undefined;
+  const seed: AlgorithmLegacySeed = { metadata: state.metadata, indicators, entry: built.entry, trading, exit: built.exit, risk: state.risk };
+
+  // 복원한 단계 모델에서 표준 그래프를 다시 만들어 원본과 대조한다.
+  const expected = deriveAlgorithmGraphFromLegacy(seed);
+  const expectedNodes = new Map(expected.nodes.map((node) => [node.id, node] as const));
+  for (const node of graph.nodes) {
+    const want = expectedNodes.get(node.id);
+    if (!want) {
+      const hint = node.kind === "trigger" ? "비표준 트리거 노드" : "표준 단계 그래프에 없는 노드(연결되지 않았거나 사용자 정의 노드)";
+      nodeReason(node.id, `${hint}는 단계 편집으로 옮기면 사라지므로 전환할 수 없습니다.`);
+      continue;
+    }
+    if (want.kind !== node.kind) {
+      nodeReason(node.id, `노드 종류(${node.kind})가 표준(${want.kind})과 달라 전환할 수 없습니다.`);
+    } else if (stableNorm(want.data ?? {}) !== stableNorm(node.data ?? {})) {
+      const keys = new Set([...Object.keys(want.data ?? {}), ...Object.keys(node.data ?? {})]);
+      const differing = [...keys].filter((key) =>
+        stableNorm((want.data ?? {})[key]) !== stableNorm((node.data ?? {})[key]));
+      nodeReason(node.id, `노드 상세가 단계 편집으로 표현되는 표준 값과 달라 전환할 수 없습니다(${differing.join(", ")}).`);
+    }
+  }
+  const givenIds = new Set(graph.nodes.map((node) => node.id));
+  for (const node of expected.nodes) {
+    if (!givenIds.has(node.id)) nodeReason(node.id, "단계 편집에 필요한 표준 노드가 그래프에서 빠져 있어 전환할 수 없습니다.");
+  }
+
+  const edgeKey = (edge: { source: string; target: string; branch?: string }) => `${edge.source}>${edge.target}>${edge.branch ?? "default"}`;
+  const remaining = new Map<string, number>();
+  for (const edge of expected.edges) remaining.set(edgeKey(edge), (remaining.get(edgeKey(edge)) ?? 0) + 1);
+  for (const edge of graph.edges) {
+    const key = edgeKey(edge);
+    const count = remaining.get(key) ?? 0;
+    if (count > 0) {
+      remaining.set(key, count - 1);
+    } else {
+      edgeReason(edge.id, `표준 연결에 없는 간선(${edge.source} → ${edge.target}, ${edge.branch ?? "default"})은 단계 편집으로 옮기면 사라지므로 전환할 수 없습니다.`);
+    }
+  }
+  for (const edge of expected.edges) {
+    const key = edgeKey(edge);
+    const count = remaining.get(key) ?? 0;
+    if (count > 0) {
+      remaining.set(key, count - 1);
+      reasons.push({ edgeId: edge.id, message: `표준 연결(${edge.source} → ${edge.target})이 그래프에서 끊겨 있어 전환할 수 없습니다.` });
+    }
+  }
+
+  if (reasons.length > 0) return { ok: false, reasons };
+  return { ok: true, indicators, entry: built.entry, ...(trading ? { trading } : {}), exit: built.exit };
 }

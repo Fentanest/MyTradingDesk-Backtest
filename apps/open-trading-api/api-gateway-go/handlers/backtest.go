@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,9 @@ import (
 func RegisterBacktest(g fiber.Router, d *Deps) {
 	g.Post("/check", backtestCheckHandler(d))
 	g.Post("/run", func(c *fiber.Ctx) error {
+		if message := backtestSearchRejection(c.Body()); message != "" {
+			return errJSON(c, fiber.StatusBadRequest, message)
+		}
 		if backtestUsesStageRuntime(c.Body(), d) {
 			return proxyToRust(c, d, fiber.MethodPost, "/api/backtest/run")
 		}
@@ -51,10 +55,21 @@ func RegisterBacktest(g fiber.Router, d *Deps) {
 	g.Get("/:job/factsheet.pdf", func(c *fiber.Ctx) error {
 		return proxyToRust(c, d, fiber.MethodGet, "/api/backtest/"+c.Params("job")+"/factsheet.pdf")
 	})
+	g.Post("/:job/cancel", func(c *fiber.Ctx) error {
+		job := c.Params("job")
+		if !backtestJobIDPattern.MatchString(job) {
+			return errJSON(c, fiber.StatusBadRequest, "invalid backtest job id")
+		}
+		return routeBacktestJob(c, d, fiber.MethodPost, job, "/cancel")
+	})
 	g.Delete("/:job", func(c *fiber.Ctx) error {
 		return routeBacktestJob(c, d, fiber.MethodDelete, c.Params("job"), "")
 	})
 }
+
+// backtestJobIDPattern accepts only the ids the engines emit ("bt-<nanos>",
+// "lean-<ts>-<hex>") so a cancel path can never carry separators or dot segments.
+var backtestJobIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 // routeBacktestJob forwards a per-job request to the engine that owns the job,
 // distinguished by the job-id prefix ("bt-" = Rust, otherwise LEAN).
@@ -102,6 +117,10 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 	if strings.TrimSpace(req.PortfolioAllocation) == "equal_rebalance" {
 		return true
 	}
+	// 설정값 탐색·워크포워드·목적함수는 Rust 엔진만 실행한다(LEAN 은 단일 실행).
+	if search, _ := backtestSearchFields(body); search {
+		return true
+	}
 	if !leanCSVCapability(req.Market, req.Session, req.Venue, req.Interval) {
 		return true
 	}
@@ -116,6 +135,48 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 		}
 	}
 	return false
+}
+
+// backtestObjectives 는 Rust 엔진의 optimization_objective 허용 값과 같아야 한다.
+var backtestObjectives = map[string]bool{
+	"sharpe": true, "sortino": true, "calmar": true, "total_return": true, "profit_factor": true,
+}
+
+// backtestSearchFields 는 요청이 설정값 탐색(parameter_grid)·워크포워드·목적함수를 쓰는지와,
+// 목적함수 값이 알 수 없는 값인지 알려 준다.
+func backtestSearchFields(body []byte) (requested bool, unknownObjective string) {
+	var req struct {
+		ParameterGrid         map[string]any  `json:"parameter_grid"`
+		WalkForward           json.RawMessage `json:"walk_forward"`
+		OptimizationObjective json.RawMessage `json:"optimization_objective"`
+	}
+	_ = json.Unmarshal(body, &req)
+	walk := strings.TrimSpace(string(req.WalkForward))
+	objective := strings.TrimSpace(string(req.OptimizationObjective))
+	hasObjective := objective != "" && objective != "null"
+	if hasObjective {
+		var name string
+		if json.Unmarshal(req.OptimizationObjective, &name) != nil || !backtestObjectives[strings.ToLower(strings.TrimSpace(name))] {
+			unknownObjective = objective
+		}
+	}
+	return len(req.ParameterGrid) > 0 || (walk != "" && walk != "null") || hasObjective, unknownObjective
+}
+
+// backtestSearchRejection 은 게이트웨이에서 바로 400 으로 돌려보낼 탐색 요청 오류를 만든다.
+func backtestSearchRejection(body []byte) string {
+	var req struct {
+		Engine string `json:"engine"`
+	}
+	_ = json.Unmarshal(body, &req)
+	requested, unknown := backtestSearchFields(body)
+	if unknown != "" {
+		return "최적화 목적함수는 sharpe, sortino, calmar, total_return, profit_factor 중에서 선택해 주세요."
+	}
+	if requested && strings.EqualFold(strings.TrimSpace(req.Engine), "lean") {
+		return "설정값 탐색, 워크포워드, 최적화 목적함수는 LEAN 에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요."
+	}
+	return ""
 }
 
 var (

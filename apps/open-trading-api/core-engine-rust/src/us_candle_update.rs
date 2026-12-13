@@ -1740,7 +1740,11 @@ async fn run_inner<E: Executor>(
         st.minute_cursor = minute_order_key(leg);
     }
     st.current.clear();
-    persist(root, st, budget)?;
+    // unresolved_count feeds coverage_complete below; compute it without the full
+    // checkpoint so the run end writes exactly once.
+    crate::candle_trash::checkpoint_scope(|| scrub_retired_update(root, st))?;
+    parallel_update::prune_unvisited_superseded_minute_carry(st);
+    parallel_update::sync_isolated_summary(st);
     st.coverage_complete = !legs.is_empty()
         && st.execution_settled
         && st.done == legs.len()
@@ -1874,6 +1878,7 @@ async fn seed_legacy_kis_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::sync::atomic::Ordering;
     fn root(label: &str) -> crate::test_temp::TestTempDir {
         let dir = crate::test_temp::TestTempDir::new(&format!("n7b-{label}"));
@@ -4050,6 +4055,201 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn bt120_period_leg(symbol: &str, period: &str, missing: &[&str]) -> UpdateLeg {
+        let mut value = leg(0);
+        value.symbol.symbol = symbol.into();
+        value.period = period.into();
+        let labels: BTreeSet<String> = missing.iter().map(|m| m.to_string()).collect();
+        value.completion = Some(crate::candle_store::period_completion::PeriodCompletion {
+            calendar_start: None,
+            start: "2003-12-30".into(),
+            end: "2026-09-04".into(),
+            allowed: labels.clone(),
+            missing: labels,
+        });
+        value
+    }
+    fn bt120_settled(st: &UsUpdateState, leg: &UpdateLeg, ls_attempts: u32) -> incremental::Isolation {
+        let mut item = fresh(st, leg);
+        item.state.execution_state = Execution::Settled;
+        item.state.coverage_state = Coverage::MissingTerminal;
+        item.state.ls_attempts = ls_attempts;
+        item
+    }
+    fn bt120_reads() -> usize {
+        period_completion::RECORD_EXHAUSTED_ROWS_READS.with(|c| c.get())
+    }
+    fn bt120_reset_reads() {
+        period_completion::RECORD_EXHAUSTED_ROWS_READS.with(|c| c.set(0));
+    }
+
+    #[test]
+    fn bt120_record_exhausted_skips_ineligible_and_cached_isolated_without_disk_reads() {
+        let root_dir = root("bt120-skip");
+        let root = root_dir.as_str().to_owned();
+        let mut st = state();
+        let mut new_keys = Vec::new();
+        for i in 0..1000usize {
+            let l = bt120_period_leg(&format!("B{i:03}"), "Y", &["2026"]);
+            let mut item = bt120_settled(&st, &l, 2);
+            match i / 250 {
+                0 => item.state.last_error_class = "generation_busy".into(),
+                1 => item.state.execution_state = Execution::LsInflight,
+                2 => {
+                    item.state.ls_attempts = 1;
+                    item.state.coverage_state = Coverage::MissingRetryable;
+                }
+                _ if i < 750 + 248 => {
+                    st.period_exhausted.insert(
+                        format!("B{i:03}:Y"),
+                        crate::candle_store::period_completion::PeriodExhaustion {
+                            stored_hash: None,
+                            allowed: BTreeSet::from(["2026".into()]),
+                            missing: BTreeSet::from(["2026".into()]),
+                            campaign_id: st.campaign_id.clone(),
+                            error_class: "cached".into(),
+                        },
+                    );
+                }
+                _ => new_keys.push(format!("B{i:03}:Y")),
+            }
+            st.isolated.insert(key(&l), item);
+        }
+        assert_eq!(new_keys.len(), 2);
+        bt120_reset_reads();
+        period_completion::record_exhausted(&root, &mut st);
+        assert_eq!(bt120_reads(), 2, "only the two new candidates may touch the disk");
+        assert_eq!(st.period_exhausted.len(), 248 + 2);
+        for k in &new_keys {
+            assert!(st.period_exhausted.contains_key(k), "{k}");
+        }
+        assert!(st.period_exhausted.values().filter(|e| e.error_class == "cached").count() == 248);
+        bt120_reset_reads();
+        period_completion::record_exhausted(&root, &mut st);
+        assert_eq!(bt120_reads(), 0, "second pass over the same state is memory-only");
+    }
+
+    #[test]
+    fn bt120_record_exhausted_preserves_gap_only_manual_retry_and_stale_removal_semantics() {
+        let root_dir = root("bt120-semantics");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::provider_bad_rows::tests::initialize(&root);
+        let raw = serde_json::json!({"rt_cd":"0","output2":[{"stck_bsop_date":"20030102","stck_oprc":"100","stck_hgpr":"1","stck_lwpr":"90","stck_clpr":"105","acml_vol":"1"}]}).to_string();
+        let mut proof = crate::candle_ingestion::ProviderProof {
+            provider: "kis".into(),
+            endpoint_tr: "FHKST03010100".into(),
+            response_hash: crate::candle_csv::sha(raw.as_bytes()),
+            raw_response: raw,
+            response_at: Utc::now().to_rfc3339(),
+            http_status: 200,
+            ..Default::default()
+        };
+        let page = crate::provider_bad_rows::ingestion::classify(
+            &root,
+            "bt120-gap",
+            &crate::provider_bad_rows::ingestion::Coordinate {
+                market: "kr", venue: "krx", session: "J", symbol: "005930", period: "W",
+            },
+            &mut proof,
+            None,
+            |ts| Ok(Some(ts)),
+            Utc::now(),
+            false,
+        )
+        .unwrap();
+        let bad_id = page.labels[0].bad_item_id.clone().unwrap();
+        let mut st = state();
+        // (a) one LS attempt, but every missing bucket is a known provider gap.
+        let gap = bt120_period_leg("005930", "W", &["2003-W01"]);
+        let mut item = bt120_settled(&st, &gap, 1);
+        item.state.coverage_state = Coverage::ProviderGapExcluded;
+        item.state.provider_bad_rows = vec![bad_id];
+        st.isolated.insert(key(&gap), item);
+        // (b) cached for this campaign, but a manual retry forces re-evaluation.
+        let manual = bt120_period_leg("MAN", "Y", &["2026"]);
+        let mut item = bt120_settled(&st, &manual, 2);
+        item.state.last_error_class = "provider_deterministic".into();
+        item.state.manual_retry_id = Some("manual-1".into());
+        st.isolated.insert(key(&manual), item);
+        st.period_exhausted.insert("MAN:Y".into(), crate::candle_store::period_completion::PeriodExhaustion {
+            stored_hash: None, allowed: BTreeSet::from(["2026".into()]),
+            missing: BTreeSet::from(["2026".into()]), campaign_id: st.campaign_id.clone(), error_class: "stale".into(),
+        });
+        // (c) an earlier campaign's record whose missing set is now empty is removed.
+        let healed = bt120_period_leg("HEAL", "Y", &[]);
+        let item = bt120_settled(&st, &healed, 2);
+        st.isolated.insert(key(&healed), item);
+        st.period_exhausted.insert("HEAL:Y".into(), crate::candle_store::period_completion::PeriodExhaustion {
+            stored_hash: None, allowed: BTreeSet::new(), missing: BTreeSet::from(["2026".into()]),
+            campaign_id: "older-campaign".into(), error_class: "old".into(),
+        });
+        // (d) a complete coordinate drops its record without any disk read.
+        let done = bt120_period_leg("DONE", "Y", &["2026"]);
+        let mut item = bt120_settled(&st, &done, 2);
+        item.state.coverage_state = Coverage::CompleteLs;
+        st.isolated.insert(key(&done), item);
+        st.period_exhausted.insert("DONE:Y".into(), crate::candle_store::period_completion::PeriodExhaustion {
+            stored_hash: None, allowed: BTreeSet::new(), missing: BTreeSet::from(["2026".into()]),
+            campaign_id: "older-campaign".into(), error_class: "old".into(),
+        });
+        // (c') not insert-eligible (W, no KIS, MissingRetryable) yet a cached record
+        // from an earlier campaign exists: it must still be read and cleared once healed.
+        let stale = bt120_period_leg("STALE", "W", &[]);
+        let mut item = bt120_settled(&st, &stale, 2);
+        item.state.coverage_state = Coverage::MissingRetryable;
+        st.isolated.insert(key(&stale), item);
+        st.period_exhausted.insert("STALE:W".into(), crate::candle_store::period_completion::PeriodExhaustion {
+            stored_hash: None, allowed: BTreeSet::new(), missing: BTreeSet::from(["2003-W01".into()]),
+            campaign_id: "older-campaign".into(), error_class: "old".into(),
+        });
+        // (e) one LS attempt and a gap-state with bad rows, but nothing is missing so
+        // gap_only is false: the existing record must be kept, not cleared.
+        let kept = bt120_period_leg("KEEP", "W", &[]);
+        let mut item = bt120_settled(&st, &kept, 1);
+        item.state.coverage_state = Coverage::ProviderGapUnhandled;
+        item.state.provider_bad_rows = vec![st.isolated[&key(&gap)].state.provider_bad_rows[0].clone()];
+        st.isolated.insert(key(&kept), item);
+        st.period_exhausted.insert("KEEP:W".into(), crate::candle_store::period_completion::PeriodExhaustion {
+            stored_hash: None, allowed: BTreeSet::new(), missing: BTreeSet::from(["2003-W01".into()]),
+            campaign_id: "older-campaign".into(), error_class: "kept".into(),
+        });
+        bt120_reset_reads();
+        period_completion::record_exhausted(&root, &mut st);
+        assert_eq!(bt120_reads(), 5, "gap, manual retry, healed, stale and kept read; complete does not");
+        assert!(!st.period_exhausted.contains_key("STALE:W"));
+        assert_eq!(st.period_exhausted["KEEP:W"].error_class, "kept");
+        assert_eq!(st.period_exhausted["005930:W"].error_class, "provider_row_excluded");
+        assert_eq!(st.period_exhausted["MAN:Y"].error_class, "provider_deterministic");
+        assert!(!st.period_exhausted.contains_key("HEAL:Y"));
+        assert!(!st.period_exhausted.contains_key("DONE:Y"));
+    }
+
+    #[tokio::test]
+    async fn bt120_run_completion_persists_once_with_final_coverage_and_unresolved_count() {
+        let root_dir = root("bt120-once");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00"]);
+        let legs = vec![leg(0)];
+        let mut st = state();
+        let mut fixture = Fixture::default();
+        let (result, metrics) = update_metrics::scope(run_inner(
+            &root, &mut st, &legs, &mut fixture, &mut RunBudget::new(20), &policy(),
+        ))
+        .await;
+        result.unwrap();
+        assert!(st.finished_at.is_some() && st.coverage_complete, "{st:?}");
+        assert_eq!((st.unresolved_count, st.stopped_because.as_str()), (0, "finished"));
+        // Measured: 4 persists while the single leg runs/settles + 1 run-end persist = 5;
+        // a duplicate run-end persist makes it 6.
+        assert_eq!(metrics.checkpoint_writes, 5, "{metrics:?}");
+        let stored: UsUpdateState =
+            serde_json::from_slice(&std::fs::read(update_state_path(&root)).unwrap()).unwrap();
+        assert!(stored.finished_at.is_some() && stored.coverage_complete);
+        assert_eq!(stored.unresolved_count, 0);
     }
 }
 

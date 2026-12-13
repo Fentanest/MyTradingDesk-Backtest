@@ -110,6 +110,8 @@ CUSTOM_INDICATOR_IDS = {
     "volatility_ind",
     "change",
     "volume_sma",
+    "volume_ema",
+    "turnover",
     "volume_ratio",
     "volume_spike",
     "ema_distance_pct",
@@ -1980,7 +1982,8 @@ class Algorithm(QCAlgorithm):
 
     def _minute_defs_source(self) -> str:
         """``minute_defs.py`` 를 생성 코드에 그대로 싣는다(LEAN 안에서 import 불가)."""
-        if not any(self._minute_primary(ind) for ind in self._unique_indicators):
+        if not any(self._minute_primary(ind) or ind.id == "session_vwap"
+                   for ind in self._unique_indicators):
             return ""
         from pathlib import Path
         source = (Path(__file__).with_name("minute_defs.py")).read_text(encoding="utf-8")
@@ -2131,6 +2134,15 @@ class Algorithm(QCAlgorithm):
                 max_warmup = max(max_warmup, minute_warmup)
                 continue
 
+            if indicator.id == "session_vwap":
+                shift = 0 if self._is_daily_interval() else self._minute_shift()
+                lines.append(
+                    f"            self.indicators[symbol]['{alias}'] = "
+                    f"SessionVWAP({self._minute_us()}, {shift})"
+                )
+                max_warmup = max(max_warmup, 2)
+                continue
+
             # 커스텀 지표 처리
             if indicator.id == "consecutive":
                 alias = indicator.alias or indicator.id
@@ -2218,6 +2230,14 @@ class Algorithm(QCAlgorithm):
             if indicator.id == "volume_sma":
                 alias = indicator.alias or indicator.id
                 period = indicator.params['period']
+                lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
+                lines.append(f"            self.indicators[symbol]['{alias}__volumes'] = []")
+                max_warmup = max(max_warmup, period + 2)
+                continue
+
+            if indicator.id in {"volume_ema", "turnover"}:
+                alias = indicator.alias or indicator.id
+                period = max(int(indicator.params['period']), 1)
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__volumes'] = []")
                 max_warmup = max(max_warmup, period + 2)
@@ -2648,6 +2668,36 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"            if len(volumes_buf) > {period}: volumes_buf.pop(0)")
                 lines.append(f"            if len(volumes_buf) >= {period}:")
                 lines.append(f"                self.indicators[symbol]['{alias}'] = sum(volumes_buf) / len(volumes_buf)")
+                lines.append(f"            else:")
+                lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
+
+            elif ind.id == "volume_ema":
+                period = max(int(ind.params['period']), 1)
+                lines.append(f"            # volume_ema 거래량 지수이동평균 (SMA 시드)")
+                lines.append(f"            volume_now = float(bar.Volume)")
+                lines.append(f"            ema_prev = self.indicators[symbol]['{alias}']")
+                lines.append(f"            if ema_prev == ema_prev:")
+                lines.append(f"                self.indicators[symbol]['{alias}'] = volume_now * (2.0 / ({period} + 1.0)) + ema_prev * (1.0 - (2.0 / ({period} + 1.0)))")
+                lines.append(f"            else:")
+                lines.append(f"                volumes_buf = self.indicators[symbol]['{alias}__volumes']")
+                lines.append(f"                volumes_buf.append(volume_now)")
+                lines.append(f"                if len(volumes_buf) >= {period}:")
+                lines.append(f"                    seed_sum = 0.0")
+                lines.append(f"                    for sample in volumes_buf:")
+                lines.append(f"                        seed_sum += sample")
+                lines.append(f"                    self.indicators[symbol]['{alias}'] = seed_sum / {period}")
+
+            elif ind.id == "turnover":
+                period = max(int(ind.params['period']), 1)
+                lines.append(f"            # turnover 종가×거래량 (period>1이면 N봉 SMA)")
+                lines.append(f"            turnover_buf = self.indicators[symbol]['{alias}__volumes']")
+                lines.append(f"            turnover_buf.append(float(bar.Close) * float(bar.Volume))")
+                lines.append(f"            if len(turnover_buf) > {period}: turnover_buf.pop(0)")
+                lines.append(f"            if len(turnover_buf) >= {period}:")
+                lines.append(f"                turnover_sum = 0.0")
+                lines.append(f"                for sample in turnover_buf:")
+                lines.append(f"                    turnover_sum += sample")
+                lines.append(f"                self.indicators[symbol]['{alias}'] = turnover_sum / {period}")
                 lines.append(f"            else:")
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
 
@@ -3324,6 +3374,21 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"            {var_name} = self.indicators[symbol]['{alias}'].Current.Value")
                 continue
 
+            if indicator_id == "supertrend" and output == "direction":
+                # +1.0 above / -1.0 below the SuperTrend line; previous direction on a tie.
+                close_code = self._get_indicator_code("close", "value", series_key)[0]
+                st_ref = f"self.indicators[symbol]['{alias}']"
+                dir_ref = f"self.indicators[symbol]['{alias}__dir']"
+                lines.append(f"            if {st_ref}.IsReady:")
+                lines.append(f"                st_val = {st_ref}.Current.Value")
+                lines.append(f"                st_close = {close_code}")
+                lines.append(f"                st_prev = {dir_ref} if '{alias}__dir' in self.indicators[symbol] else 1.0")
+                lines.append(f"                {dir_ref} = 1.0 if st_close > st_val else (-1.0 if st_close < st_val else st_prev)")
+                lines.append(f"                {var_name} = {dir_ref}")
+                lines.append(f"            else:")
+                lines.append(f"                {var_name} = float('nan')")
+                continue
+
             # 출력값 템플릿
             if indicator_info.outputs and output in indicator_info.outputs:
                 value_template = indicator_info.outputs[output]
@@ -3353,6 +3418,8 @@ class Algorithm(QCAlgorithm):
         indicator_info = get_indicator_info(indicator_id)
         if indicator_info is None:
             return f"self.indicators[symbol]['{alias}'].Current.Value"
+        if indicator_id == "supertrend" and output == "direction":
+            return f"self.indicators[symbol].get('{alias}__dir', float('nan'))"
         if indicator_info.outputs and output in indicator_info.outputs:
             value_template = indicator_info.outputs[output]
         elif indicator_info.value_template:

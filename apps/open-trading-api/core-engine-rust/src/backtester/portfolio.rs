@@ -200,7 +200,7 @@ use super::{
     metrics::{
         candle_time_key_for_market, curve_epoch_key, legacy_naive_time_keys, percent_change, round2, round4, trade_time_string_for_market,
     },
-    report::TradeInfo,
+    report::{OpenPositionSummary, TradeInfo},
     CandleInterval, RunRequest,
 };
 
@@ -213,6 +213,8 @@ pub(crate) struct SymbolStats {
     pub trades: Vec<TradeInfo>,
     /// 호가 체결 모델에서 주문 신호가 났으나 그 봉의 호가 스냅샷이 없어 미체결된 횟수.
     pub missing_book_snapshot_signals: usize,
+    /// 종료 시점 잔여 보유 포지션(없으면 `None`).
+    pub open_position: Option<OpenPositionSummary>,
     #[cfg(test)]
     pub trace: Vec<serde_json::Value>,
 }
@@ -279,6 +281,12 @@ pub(super) struct SymbolSim<'a> {
     cash_delta_units: i128,
     /// 매도 체결별 `(순매도대금 - 매각분 원가)` 합(원장 단위).
     pub(super) realized_net_pnl_units: i128,
+    /// 현재 보유분의 최초 진입 봉 시각·인덱스(분할 추가 매수는 유지, 전량 청산 뒤 재진입 때 갱신).
+    entry_ts: Option<i64>,
+    entry_index: usize,
+    /// 마지막으로 평가한 봉의 인덱스·시각.
+    cur_index: usize,
+    last_ts: i64,
 }
 
 /// 호가 매수 최대 체결 가능 수량. `book_fill` 총액이 현금을 넘으면 주문을 버리지
@@ -390,7 +398,46 @@ impl<'a> SymbolSim<'a> {
             last_close: 0.0,
             cash_delta_units: 0,
             realized_net_pnl_units: 0,
+            entry_ts: None,
+            entry_index: 0,
+            cur_index: 0,
+            last_ts: 0,
         }
+    }
+
+    /// 백테스트 종료 시점에 남은 보유 포지션 요약. 회계(평가·청산)는 바꾸지 않고 그대로 읽는다.
+    pub(super) fn open_position_summary(&self) -> Option<OpenPositionSummary> {
+        if self.position_qty <= 0 || self.last_ts == 0 {
+            return None;
+        }
+        let scale = self.scale as f64;
+        let qty = self.position_qty as f64;
+        let cost = self.position_cost as f64 / scale;
+        let market_value = qty * self.last_close;
+        let unrealized = market_value - cost;
+        let (entry_time, holding_bars, holding_days) = self.holding_at(self.last_ts, self.cur_index);
+        Some(OpenPositionSummary {
+            symbol: self.symbol.to_string(),
+            quantity: self.position_qty,
+            avg_entry_price: round4(cost / qty),
+            mark_price: round4(self.last_close),
+            market_value: round2(market_value),
+            unrealized_pnl: round2(unrealized),
+            unrealized_pnl_pct: round2(percent_change(cost, market_value)),
+            entry_time,
+            holding_bars: holding_bars.unwrap_or(0),
+            holding_days: holding_days.unwrap_or(0.0),
+        })
+    }
+
+    /// 진입 시각 문자열·보유 봉 수·보유 일수. 진입 기록이 없으면 모두 `None`.
+    fn holding_at(&self, exit_ts: i64, exit_index: usize) -> (Option<String>, Option<u64>, Option<f64>) {
+        let Some(entry_ts) = self.entry_ts else { return (None, None, None) };
+        (
+            Some(trade_time_string_for_market(entry_ts, self.candle_interval, self.req.is_us())),
+            Some(exit_index.saturating_sub(self.entry_index) as u64),
+            Some(round2((exit_ts - entry_ts).max(0) as f64 / 86_400.0)),
+        )
     }
 
     /// 미장 분봉의 주문창(`premarket`/`regular`/`after`/`daytime`) 게이트. 지표 입력은 모든
@@ -514,6 +561,10 @@ impl<'a> SymbolSim<'a> {
         *cash -= total;
         self.cash_delta_units -= i128::from(gross_units + fee_units);
         let previous_qty = self.row.strategy_qty.unwrap_or_default();
+        if self.position_qty == 0 {
+            self.entry_ts = Some(bar.candle.ts);
+            self.entry_index = self.cur_index;
+        }
         self.position_qty += qty;
         self.position_cost += gross_units + fee_units;
         if count_daily {
@@ -551,6 +602,9 @@ impl<'a> SymbolSim<'a> {
             time: trade_time_string_for_market(bar.candle.ts, self.candle_interval, self.req.is_us()),
             profit: None,
             profit_percent: None,
+            entry_time: None,
+            holding_bars: None,
+            holding_days: None,
         });
         bar.filled_qty += qty;
         Ok(())
@@ -625,6 +679,7 @@ impl<'a> SymbolSim<'a> {
         self.stats.turnover += gross;
         self.stats.realized_profits.push(profit);
         self.stats.realized_profit_percents.push(profit_percent);
+        let (entry_time, holding_bars, holding_days) = self.holding_at(bar.candle.ts, self.cur_index);
         self.stats.trades.push(TradeInfo {
             reason: reason.to_string(),
             symbol: self.symbol.to_string(),
@@ -635,6 +690,9 @@ impl<'a> SymbolSim<'a> {
             time: trade_time_string_for_market(bar.candle.ts, self.candle_interval, self.req.is_us()),
             profit: Some(round2(profit)),
             profit_percent: Some(round2(profit_percent)),
+            entry_time,
+            holding_bars,
+            holding_days,
         });
         if qty < self.position_qty && post_fill.get("entry_time").is_some_and(serde_json::Value::is_null) {
             post_fill.remove("entry_time");
@@ -646,6 +704,7 @@ impl<'a> SymbolSim<'a> {
         }
         protection::settle_latch(&mut self.protect_state, self.position_qty, 0);
         if self.position_qty == 0 {
+            self.entry_ts = None;
             self.position_cost = 0;
             self.row.strategy_qty = Some(0);
             self.row.strategy_cost_amount = Some(0);
@@ -682,6 +741,9 @@ impl<'a> SymbolSim<'a> {
         let req = self.req;
         let candle_interval = self.candle_interval;
         let scale = self.scale;
+        if req.cancel_token.as_ref().is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(super::BACKTEST_CANCELLED.to_string());
+        }
         let candle = candles[index];
         let close = candle.close.max(0.0);
         let candle_day = self.candle_day_of(candle.ts)?;
@@ -702,6 +764,8 @@ impl<'a> SymbolSim<'a> {
             return Ok(StepOutcome::Skipped);
         }
         self.last_close = close;
+        self.cur_index = index;
+        self.last_ts = candle.ts;
         let others_value = shared.map_or(0.0, |ctx| ctx.others_value);
         let strategy_sizing = self.graph_plan.and_then(|plan| plan.position_sizing);
         let strategy_stop_loss_pct = self.graph_plan.and_then(|plan| plan.risk.stop_loss_pct);
@@ -1162,6 +1226,7 @@ pub(crate) fn run_single_symbol(
     //
     // 위 루프가 봉마다 `cash + 잔여수량 × 종가` 를 곡선에 넣으므로 미청산
     // 포지션의 평가금액은 이미 `final_capital` 에 들어 있다.
+    sim.stats.open_position = sim.open_position_summary();
     Ok((curve, sim.stats))
 }
 
@@ -1274,7 +1339,14 @@ pub(super) fn run_portfolio_ledger<'a>(
         realized_net_pnl_units: sims.iter().map(|sim| sim.realized_net_pnl_units).sum(),
         holdings: sims.iter().map(|sim| (sim.position_qty, sim.mark_units(), sim.position_cost)).collect(),
     };
-    Ok(LedgerOutcome { curve, stats: sims.into_iter().map(|sim| sim.stats).collect(), audit })
+    let stats = sims
+        .into_iter()
+        .map(|mut sim| {
+            sim.stats.open_position = sim.open_position_summary();
+            sim.stats
+        })
+        .collect();
+    Ok(LedgerOutcome { curve, stats, audit })
 }
 
 #[cfg(test)]

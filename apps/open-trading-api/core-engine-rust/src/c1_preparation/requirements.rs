@@ -145,7 +145,7 @@ fn u36_parameter_rule(id: &str) -> Option<&'static str> {
         "adxr" | "adx" | "adx_plus_di" | "adx_minus_di" | "cho" | "cmf" | "force"
         | "kvo" | "kvo_signal" | "mfi" | "natr" =>
             "periods must be positive integers; multiplier must be finite",
-        "supertrend" => "period must be a positive integer; multiplier is required and must be finite",
+        "supertrend" | "supertrend_direction" => "period must be a positive integer; multiplier is required and must be finite",
         "ppo" | "ppo_signal" | "ppo_hist" | "schaff" => "positive integer periods; fast < slow",
         "regression" | "regression_slope" | "regression_intercept" => "period must be an integer >= 2 (defined regression slope)",
         "kst" | "kst_signal" | "stochrsi" | "stochrsi_k" | "stochrsi_d"
@@ -227,7 +227,8 @@ pub fn native(name: &str, params: &[f64], offset: u64) -> Checked<Requirement> {
         "ema"
             // MFI also preserves the first flow comparison against previous typical price.
             | "ad" | "adl" | "adxr" | "adx_plus_di" | "adx_minus_di" | "cho" | "force"
-            | "kvo" | "kvo_signal" | "mfi" | "natr" | "supertrend"
+            | "kvo" | "kvo_signal" | "mfi" | "natr" | "supertrend" | "supertrend_direction"
+            | "volume_ema" | "session_vwap"
             // KST signal includes pre-ready KST history beyond its parent readiness window.
             | "kst_signal"
             | "ppo" | "ppo_signal" | "ppo_hist" | "schaff"
@@ -272,7 +273,7 @@ pub fn native(name: &str, params: &[f64], offset: u64) -> Checked<Requirement> {
         "cmf" | "mfi" => p(0)?,
         "force" | "natr" => add(p(0)?, 1)?,
         "kvo" | "kvo_signal" => add(p(0)?.max(p(1)?).max(p(2)?), 2)?,
-        "supertrend" => {
+        "supertrend" | "supertrend_direction" => {
             // LEAN 17744 requires multiplier; an explicit zero remains valid.
             params.get(1).ok_or(Unavailable::Parameter)?;
             p(0)?
@@ -342,7 +343,8 @@ pub fn native(name: &str, params: &[f64], offset: u64) -> Checked<Requirement> {
         }
         "ma" | "sma" | "ema" | "volume_sma" | "std" | "variance" | "midpoint" | "midprice"
         | "cci" | "williams_r" | "disparity" | "ema_distance_pct" | "vwap" | "vwma"
-        | "bb_upper" | "bb_middle" | "bb_lower" | "donchian_upper" | "donchian_lower"
+        | "bb_upper" | "bb_middle" | "bb_lower" | "bb_percent_b" | "bb_bandwidth"
+        | "volume_ema" | "turnover" | "donchian_upper" | "donchian_lower"
         | "keltner_upper" | "keltner_middle" | "keltner_lower" | "accbands_upper"
         | "accbands_middle" | "accbands_lower" | "highest" | "lowest" | "max" | "min"
         | "maximum" | "minimum" | "atr" => p(0)?,
@@ -357,12 +359,16 @@ pub fn native(name: &str, params: &[f64], offset: u64) -> Checked<Requirement> {
             p(0)?.max(p(1)?)
         }
         "macd_signal" | "macd_hist" => add(p(0)?.max(p(1)?), p(2)? - 1)?,
-        "stoch_k" => p(0)?,
-        "stoch_d" => add(p(0)?, if params.len() > 1 { p(1)?.max(3) } else { 3 } - 1)?,
+        "stoch_k" | "stoch_d" => {
+            let d = if params.len() > 1 { p(1)? } else { 3 };
+            let smooth_k = if params.len() > 2 { p(2)? } else { 1 };
+            let slow_k = add(p(0)?, smooth_k - 1)?;
+            if name == "stoch_k" { slow_k } else { add(slow_k, d - 1)? }
+        }
         "aroon_up" | "aroon_down" => add(p(0)?, 1)?,
         "aroon" => add(p(0)?.max(p(1)?), 1)?,
         "pivot_high" | "pivot_low" => add(add(p(0)?, p(1)?)?, 1)?,
-        "obv" | "ibs" => 1,
+        "obv" | "ibs" | "session_vwap" => 1,
         "sar" | "consecutive_up" | "consecutive_down" => 2,
         "volume_ratio" => add(p(0)?, p(1)?)?,
         "ichimoku_tenkan" => {
@@ -597,8 +603,8 @@ pub fn minute_reproducibility_bars(
     let base = native(name, params, 0)
         .map_err(|e| MinuteRule::Reject(format!("{name}: 요구 봉을 계산할 수 없습니다({e:?}).")))?;
     let bars = match name {
-        "obv" => b_max,
-        "ema" => ema_convergence(p(0)?),
+        "obv" | "session_vwap" => b_max,
+        "ema" | "volume_ema" => ema_convergence(p(0)?),
         "rsi" => wilder_convergence(p(0)?),
         "atr" => wilder_convergence(p(0)?),
         // Two Wilder stages (ADX14 = 404).
