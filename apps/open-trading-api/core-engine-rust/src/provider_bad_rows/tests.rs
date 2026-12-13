@@ -1707,6 +1707,8 @@ fn l9_realistic_scale_us_summary_reuses_read_view_and_receipt_cache() {
     };
 
     // Cold summary: decodes all 183 multi-hundred-KB series/*.json payloads once.
+    crate::series_ledger_store::reader::TEST_READ_VIEW_OPENS.with(|c| c.set(0));
+    crate::series_ledger_store::reader::TEST_COORDINATE_DECODES.with(|c| c.set(0));
     crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| c.set(0));
     crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| c.set(0));
     let cold_start = std::time::Instant::now();
@@ -1716,8 +1718,14 @@ fn l9_realistic_scale_us_summary_reuses_read_view_and_receipt_cache() {
     assert_eq!(cold["unhandled_gap_count"], COORD_COUNT);
     crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| assert_eq!(c.get(), COORD_COUNT));
     crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| assert_eq!(c.get(), 0));
+    let cold_read_view_opens = crate::series_ledger_store::reader::TEST_READ_VIEW_OPENS.with(|c| c.get());
+    let cold_coordinate_decodes = crate::series_ledger_store::reader::TEST_COORDINATE_DECODES.with(|c| c.get());
+    assert_eq!(cold_read_view_opens, 1, "one ReadView must be shared across all coordinates");
+    assert_eq!(cold_coordinate_decodes, COORD_COUNT);
 
     // Warm summary: 0 full coordinate JSON decodes, 183 streaming SHA-256 receipt hits.
+    crate::series_ledger_store::reader::TEST_READ_VIEW_OPENS.with(|c| c.set(0));
+    crate::series_ledger_store::reader::TEST_COORDINATE_DECODES.with(|c| c.set(0));
     crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| c.set(0));
     crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| c.set(0));
     let warm_start = std::time::Instant::now();
@@ -1726,6 +1734,10 @@ fn l9_realistic_scale_us_summary_reuses_read_view_and_receipt_cache() {
     assert_eq!(warm, cold);
     crate::candle_wal::VERIFIED_RECEIPT_HITS.with(|c| assert_eq!(c.get(), COORD_COUNT));
     crate::candle_wal::VERIFIED_RECEIPT_MISSES.with(|c| assert_eq!(c.get(), 0));
+    let warm_read_view_opens = crate::series_ledger_store::reader::TEST_READ_VIEW_OPENS.with(|c| c.get());
+    let warm_coordinate_decodes = crate::series_ledger_store::reader::TEST_COORDINATE_DECODES.with(|c| c.get());
+    assert_eq!(warm_read_view_opens, 1, "warm summary must reuse a single ReadView");
+    assert_eq!(warm_coordinate_decodes, 0, "warm summary must not decode full coordinate JSON");
     let total_payload_bytes: u64 = wal_targets
         .iter()
         .map(|store_ref| {
@@ -1740,23 +1752,13 @@ fn l9_realistic_scale_us_summary_reuses_read_view_and_receipt_cache() {
         })
         .sum();
     eprintln!(
-        "l9_realistic_scale_us_summary: coords={COORD_COUNT} dates_per_series={DATES_PER_SERIES} payload_total_bytes={total_payload_bytes} cold_ms={} warm_ms={}",
+        "l9_realistic_scale_us_summary: coords={COORD_COUNT} dates_per_series={DATES_PER_SERIES} payload_total_bytes={total_payload_bytes} cold_ms={} warm_ms={} cold_read_view_opens={} warm_read_view_opens={} cold_coordinate_decodes={} warm_coordinate_decodes={}",
         cold_elapsed.as_millis(),
         warm_elapsed.as_millis(),
-    );
-    assert!(
-        warm_elapsed < std::time::Duration::from_secs(3),
-        "warm summary across {COORD_COUNT} coordinates took too long: {warm_elapsed:?}"
-    );
-    // Unoptimised debug SHA-256 under shared-CPU load makes a tight wall-clock
-    // bound flaky; the receipt-cache effect is the relative speedup.
-    assert!(
-        warm_elapsed * 3 <= cold_elapsed,
-        "warm summary must be >=3x faster than cold: warm={warm_elapsed:?} cold={cold_elapsed:?}"
-    );
-    assert!(
-        warm_elapsed * 3 < cold_elapsed,
-        "warm summary ({warm_elapsed:?}) must be substantially faster than cold ({cold_elapsed:?})"
+        cold_read_view_opens,
+        warm_read_view_opens,
+        cold_coordinate_decodes,
+        warm_coordinate_decodes,
     );
 }
 
