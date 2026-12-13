@@ -62,6 +62,7 @@ mod calperf_benchmark;
 mod candle;
 mod candlestick;
 mod collection_targets;
+mod screener;
 mod provider_bad_rows;
 mod candle_trash;
 mod candle_cache_budget;
@@ -106,6 +107,7 @@ mod nasdaq_master;
 mod observability;
 mod parser;
 mod strategy_check;
+mod strategy_preview;
 mod param_resolution;
 mod persistence_coverage;
 mod provider_finality;
@@ -526,8 +528,10 @@ async fn engine_main() -> i32 {
         .route("/api/strategy/parse", post(parse_strategy))
         .route("/api/strategy/validate", post(validate_strategy))
         .route("/api/strategy/check", post(strategy_check::handler))
+        .route("/api/strategy/signal-preview", post(strategy_preview::handler))
         .route("/api/strategy/build", post(build_strategy))
         .route("/api/strategy/preview", post(preview_strategy))
+        .route("/api/screener/run", post(screener::run))
         .route("/api/backtest/run", post(backtest_run))
         .route("/api/backtest/jobs", get(backtest_jobs))
         .route("/api/backtest/compare", post(backtest_compare))

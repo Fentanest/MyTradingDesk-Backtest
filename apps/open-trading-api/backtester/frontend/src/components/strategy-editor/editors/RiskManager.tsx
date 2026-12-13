@@ -10,6 +10,18 @@ import type {
   RiskManagement,
   StopLossBasis,
 } from "@/generated/frontend-shared/strategy/builder-types";
+import type { KisStrategyFile } from "@/generated/frontend-shared/strategy/file-types";
+
+type WatchBotConfig = NonNullable<KisStrategyFile["watch_bot"]>;
+
+/** 워치봇 신호 봉 선택지. 목록에 없는 기존 값은 그대로 보존해 보인다. */
+const WATCH_BOT_TIMEFRAMES = ["1m", "3m", "5m", "10m", "15m", "30m", "60m", "1d"] as const;
+
+const EXECUTION_COST_FIELDS: { key: "commission_rate_pct" | "tax_rate_pct" | "slippage_rate_pct"; label: string }[] = [
+  { key: "commission_rate_pct", label: "수수료율 (%)" },
+  { key: "tax_rate_pct", label: "세금율 (%)" },
+  { key: "slippage_rate_pct", label: "슬리피지율 (%)" },
+];
 
 interface RiskManagerProps {
   risk: RiskManagement;
@@ -18,6 +30,12 @@ interface RiskManagerProps {
   onChange: (updates: Partial<RiskManagement>) => void;
   positionSizing?: PositionSizing;
   onPositionSizingChange?: (updates: Partial<PositionSizing>) => void;
+  /** YAML risk.max_position_size (0~1 비율). */
+  maxPositionSize?: number;
+  onMaxPositionSizeChange?: (value: number | undefined) => void;
+  /** YAML watch_bot (signal_timeframe · execution_costs). time_window 는 진입 시간대·시간 청산 칸이 맡는다. */
+  watchBot?: KisStrategyFile["watch_bot"];
+  onWatchBotChange?: (value: KisStrategyFile["watch_bot"]) => void;
 }
 
 /** 손절 기준 — 같은 5%라도 재는 대상이 완전히 다르다. */
@@ -82,8 +100,24 @@ export function RiskManager({
   onChange,
   positionSizing,
   onPositionSizingChange,
+  maxPositionSize,
+  onMaxPositionSizeChange,
+  watchBot,
+  onWatchBotChange,
 }: RiskManagerProps) {
   const sizing = positionSizing ?? DEFAULT_POSITION_SIZING;
+  const updateWatchBot = (updates: Partial<WatchBotConfig>) => {
+    if (!onWatchBotChange) return;
+    const next: WatchBotConfig = { ...watchBot, ...updates };
+    for (const key of Object.keys(next) as (keyof WatchBotConfig)[]) if (next[key] === undefined) delete next[key];
+    onWatchBotChange(Object.keys(next).length > 0 ? next : undefined);
+  };
+  const updateExecutionCost = (key: (typeof EXECUTION_COST_FIELDS)[number]["key"], value: number | null) => {
+    const costs = { ...watchBot?.execution_costs };
+    if (value === null) delete costs[key]; else costs[key] = value;
+    updateWatchBot({ execution_costs: Object.keys(costs).length > 0 ? costs : undefined });
+  };
+  const signalTimeframe = watchBot?.signal_timeframe;
 
   const handleStopLossBasisChange = useCallback(
     (basis: StopLossBasis) => {
@@ -628,6 +662,68 @@ export function RiskManager({
           onChange={(value) => onChange({ maxDailyBuysPerSymbol: value })}
         />
       </RuleCard>
+
+      {onMaxPositionSizeChange ? (
+        <RuleCard
+          id="max-position-size"
+          icon={<Wallet className="w-4 h-4" />}
+          title="종목별 최대 포지션 비중"
+          description="한 종목의 보유 금액이 계좌 기준 이 비율을 넘지 않게 매수를 제한합니다. 0 이상 1 이하 비율(0.2 = 20%)로 적습니다."
+          enabled={maxPositionSize !== undefined}
+          onToggle={() => onMaxPositionSizeChange(maxPositionSize === undefined ? 0.2 : undefined)}
+          color="slate"
+        >
+          <NumericField
+            label="최대 포지션 비중 (0~1)"
+            value={maxPositionSize ?? 0.2}
+            min={0}
+            max={1}
+            step={0.05}
+            onChange={(value) => onMaxPositionSizeChange(value)}
+          />
+        </RuleCard>
+      ) : null}
+
+      {onWatchBotChange ? (
+        <RuleCard
+          id="watch-bot-execution"
+          icon={<Clock3 className="w-4 h-4" />}
+          title="워치봇 실행 설정"
+          description="신호 봉과 백테스트·워치봇이 같은 뜻으로 읽는 거래 비용을 정합니다. 비우면 YAML 에 적지 않습니다."
+          enabled={watchBot?.signal_timeframe !== undefined || watchBot?.execution_costs !== undefined}
+          onToggle={() => (watchBot?.signal_timeframe !== undefined || watchBot?.execution_costs !== undefined
+            ? updateWatchBot({ signal_timeframe: undefined, execution_costs: undefined })
+            : updateWatchBot({ signal_timeframe: "1d" }))}
+          color="slate"
+        >
+          <div className="grid gap-3 sm:grid-cols-2">
+            <LabeledField label="신호 봉">
+              <select
+                value={signalTimeframe ?? ""}
+                onChange={(e) => updateWatchBot({ signal_timeframe: e.target.value || undefined })}
+                className="w-full rounded border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus-ring"
+                aria-label="워치봇 신호 봉"
+              >
+                <option value="">지정 안 함</option>
+                {signalTimeframe && !(WATCH_BOT_TIMEFRAMES as readonly string[]).includes(signalTimeframe)
+                  ? <option value={signalTimeframe}>{signalTimeframe}</option> : null}
+                {WATCH_BOT_TIMEFRAMES.map((value) => <option key={value} value={value}>{value}</option>)}
+              </select>
+            </LabeledField>
+            {EXECUTION_COST_FIELDS.map(({ key, label }) => (
+              <OptionalNumericField
+                key={key}
+                label={label}
+                value={watchBot?.execution_costs?.[key] ?? null}
+                min={0}
+                max={100}
+                step={0.01}
+                onChange={(value) => updateExecutionCost(key, value)}
+              />
+            ))}
+          </div>
+        </RuleCard>
+      ) : null}
 
       {riskErrors.length > 0 ? (
         <div role="alert" className="rounded border border-[color-mix(in_srgb,var(--ds-warning)_45%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-warning)_10%,var(--ds-surface))] px-3 py-2 text-xs text-[var(--ds-ink-secondary)]">

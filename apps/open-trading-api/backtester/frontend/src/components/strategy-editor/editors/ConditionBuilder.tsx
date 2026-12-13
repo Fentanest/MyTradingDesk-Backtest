@@ -531,6 +531,7 @@ export function ConditionBuilder({
                 onOperatorChange={(op) => handleOperatorChange(cond.id, op)}
                 onRightChange={(op) => handleRightChange(cond.id, op)}
                 onUpdateCandleScope={(candleScope) => onUpdateCondition(cond.id, { candleScope })}
+                onUpdateCompare={(compare) => onUpdateCondition(cond.id, compare)}
                 onUpdateStageAction={(stageAction) => onUpdateCondition(cond.id, { stageAction })}
                 stage={stage}
                 onRemove={() => onRemoveCondition(cond.id)}
@@ -710,6 +711,7 @@ interface ConditionCardProps {
   onOperatorChange: (operator: ConditionOperator) => void;
   onRightChange: (operand: ConditionOperand) => void;
   onUpdateCandleScope: (scope: BuilderCandleScope) => void;
+  onUpdateCompare: (compare: Pick<BuilderCondition, "compareOperation" | "compareScalar">) => void;
   onUpdateStageAction: (action: BuilderStageAction) => void;
   stage: "entry" | "trading" | "exit";
   onRemove: () => void;
@@ -734,6 +736,7 @@ function ConditionCard({
   onOperatorChange,
   onRightChange,
   onUpdateCandleScope,
+  onUpdateCompare,
   onUpdateStageAction,
   stage,
   onRemove,
@@ -877,6 +880,12 @@ function ConditionCard({
         />
       </div>
 
+      <CompareOperationEditor
+        operation={condition.compareOperation}
+        scalar={condition.compareScalar}
+        onChange={onUpdateCompare}
+      />
+
       <ConditionScopeEditor
         scope={condition.candleScope}
         onChange={onUpdateCandleScope}
@@ -890,6 +899,66 @@ function ConditionCard({
           onChange={onUpdateStageAction}
         />
       ) : null}
+    </div>
+  );
+}
+
+export const COMPARE_OPERATION_OPTIONS: { value: "mul" | "div" | "add" | "sub"; label: string; defaultScalar: number }[] = [
+  { value: "mul", label: "× 곱하기", defaultScalar: 1 },
+  { value: "div", label: "÷ 나누기", defaultScalar: 1 },
+  { value: "add", label: "+ 더하기", defaultScalar: 0 },
+  { value: "sub", label: "- 빼기", defaultScalar: 0 },
+];
+
+/** 오른쪽 값에 숫자 하나를 곱·나눔·더함·뺀 값과 비교한다(compare_operation/compare_scalar). */
+export function compareOperationProblem(operation?: string, scalar?: number): string | null {
+  if (!operation) return scalar === undefined ? null : "보정 방식을 고르거나 숫자를 지우세요.";
+  if (scalar === undefined || !Number.isFinite(scalar)) return "보정 숫자를 입력하세요.";
+  if (operation === "div" && scalar === 0) return "0으로 나눌 수 없습니다.";
+  return null;
+}
+
+function CompareOperationEditor({
+  operation,
+  scalar,
+  onChange,
+}: {
+  operation?: "mul" | "div" | "add" | "sub";
+  scalar?: number;
+  onChange: (compare: Pick<BuilderCondition, "compareOperation" | "compareScalar">) => void;
+}) {
+  const problem = compareOperationProblem(operation, scalar);
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] font-medium text-slate-500">
+      <span>오른쪽 값 보정</span>
+      <select
+        value={operation ?? ""}
+        onChange={(e) => {
+          const next = COMPARE_OPERATION_OPTIONS.find((option) => option.value === e.target.value);
+          onChange(next
+            ? { compareOperation: next.value, compareScalar: scalar ?? next.defaultScalar }
+            : { compareOperation: undefined, compareScalar: undefined });
+        }}
+        className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 focus-ring"
+        aria-label="오른쪽 값 보정 방식"
+      >
+        <option value="">없음</option>
+        {COMPARE_OPERATION_OPTIONS.map((option) => (
+          <option key={option.value} value={option.value}>{option.label}</option>
+        ))}
+      </select>
+      {operation ? (
+        <input
+          type="number"
+          step="any"
+          value={scalar === undefined || !Number.isFinite(scalar) ? "" : scalar}
+          onChange={(e) => onChange({ compareOperation: operation, compareScalar: e.target.value === "" ? undefined : Number(e.target.value) })}
+          className="w-24 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 focus-ring"
+          aria-label="오른쪽 값 보정 숫자"
+          aria-invalid={problem ? true : undefined}
+        />
+      ) : null}
+      {problem ? <span role="alert" className="text-[var(--ds-danger)]">{problem}</span> : null}
     </div>
   );
 }

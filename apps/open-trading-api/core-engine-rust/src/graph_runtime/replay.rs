@@ -66,12 +66,33 @@ fn apply_execute_fill(
     }
 }
 
+/// One non-HOLD signal produced during a replay, with whether the replay's
+/// single-share fill model actually opened/closed a position on it.
+#[derive(Debug, Clone)]
+pub struct TracedSignal {
+    pub index: usize,
+    pub signal: RuntimeGraphSignal,
+    pub filled: bool,
+}
+
 pub fn replay_execute_preview_with_context(
     plan: &RuntimeGraphPlan,
     symbol: &str,
     candles: &[Candle],
     series_context: Option<&RuntimeSeriesContext>,
 ) -> Result<ExecutePreviewOutcome, String> {
+    replay_with_trace(plan, symbol, candles, series_context).map(|(outcome, _)| outcome)
+}
+
+/// Same replay as `replay_execute_preview_with_context`, additionally returning
+/// every non-HOLD signal in bar order (chart signal preview).
+pub fn replay_with_trace(
+    plan: &RuntimeGraphPlan,
+    symbol: &str,
+    candles: &[Candle],
+    series_context: Option<&RuntimeSeriesContext>,
+) -> Result<(ExecutePreviewOutcome, Vec<TracedSignal>), String> {
+    let mut trace = Vec::new();
     let mut row = WatchBotStockRuntime {
         code: symbol.to_string(),
         name: symbol.to_string(),
@@ -126,8 +147,12 @@ pub fn replay_execute_preview_with_context(
         if !signal.immediate_state_updates.is_empty() {
             apply_graph_state_updates(&mut row, &signal.immediate_state_updates);
         }
-        if apply_execute_fill(&mut row, &signal, close) {
+        let filled = apply_execute_fill(&mut row, &signal, close);
+        if filled {
             simulated_orders += 1;
+        }
+        if !matches!(signal.action, Action::Hold) {
+            trace.push(TracedSignal { index, signal: signal.clone(), filled });
         }
         last_signal = signal;
     }
@@ -137,14 +162,17 @@ pub fn replay_execute_preview_with_context(
         .get(STATE_POSITION_STATE)
         .and_then(|value| value.as_str())
         .map(ToOwned::to_owned);
-    Ok(ExecutePreviewOutcome {
-        action: last_signal.action,
-        reason: last_signal.reason,
-        replayed_bars: candles.len(),
-        simulated_orders,
-        position_open: row.strategy_qty.unwrap_or_default() > 0,
-        position_state,
-    })
+    Ok((
+        ExecutePreviewOutcome {
+            action: last_signal.action,
+            reason: last_signal.reason,
+            replayed_bars: candles.len(),
+            simulated_orders,
+            position_open: row.strategy_qty.unwrap_or_default() > 0,
+            position_state,
+        },
+        trace,
+    ))
 }
 
 #[cfg(test)]

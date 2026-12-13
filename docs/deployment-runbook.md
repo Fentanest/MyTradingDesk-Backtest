@@ -74,9 +74,9 @@ Manifest는 JSON 최상위에 `schema_version: 1`과 `services` 객체를 둔다
 
 ## Candle 공식 전환 출고 이월 (2026-10-15 Codx)
 
-Candle의 최종 source 검사와 runtime 인수를 구분한다. [0bc266e8 source 검수](jobs/todo/split-review-candle/candle-full-repair-review-20261015/report.md)는 전체 full/image/runtime 통과 자체가 아니며, 최종 gate 결과는 `.sol-logs/P8-CANDLE-FINAL-GATE/report.md`를 확인한다. 이전 `1abc0885` image7 build-only 증거를 새 후보 이미지로 승격하지 않는다. 최종 source image7 build·main 반영·기동은 Root 최종 gate 후 별도 실행 지시에서 고정한다.
+Candle의 최종 source 검사와 runtime 인수를 구분한다. `0bc266e8` source 검수 보고서(BT #66 에서 팀 보관함으로 이관된 과거 기록이며 이 저장소에는 없다)는 전체 full/image/runtime 통과 자체가 아니며, 최종 gate 결과는 `.sol-logs/P8-CANDLE-FINAL-GATE/report.md`를 확인한다. 이전 `1abc0885` image7 build-only 증거를 새 후보 이미지로 승격하지 않는다. 최종 source image7 build·main 반영·기동은 Root 최종 gate 후 별도 실행 지시에서 고정한다.
 
-[검증된 snapshot](jobs/todo/split-review-candle/u10-exec/snapshot-final-20261015/report.md)의 원본/사본 manifest SHA `6a2ee0a9bf5935980320393481e1127e01bce634263ec2aca638dced783dfc9b`, `106357053363`파일바이트/`1312139`항목과 secret/token/env 제외를 인계한다. stopped/paused 8서비스는 계획된 상태이며 테스트 준비가 이를 복구할 사유가 아니다. 운영은 실제 `./`의 기존 Compose/env/data bind·프로젝트 `mtd-backtest`를 사용한다. Candle gateway/core는3097/3098이고 아래2997/2998 기록은 WTS다. 검증 worktree `./data`와 검사용 env로 운영을 띄우지 않는다.
+검증된 snapshot 보고서(`split-review-candle/u10-exec/snapshot-final-20261015/report.md`, BT #66 에서 팀 보관함으로 이관된 과거 기록)의 원본/사본 manifest SHA `6a2ee0a9bf5935980320393481e1127e01bce634263ec2aca638dced783dfc9b`, `106357053363`파일바이트/`1312139`항목과 secret/token/env 제외를 인계한다. 당시(2026-10-15 스냅샷 시점) stopped/paused 8서비스는 계획된 상태였고(현행 BT Compose는 7서비스이며 이 기록은 이월 당시 구성이다) 테스트 준비가 이를 복구할 사유가 아니다. 운영은 실제 `./`의 기존 Compose/env/data bind·프로젝트 `mtd-backtest`를 사용한다. Candle gateway/core는3097/3098이고 아래2997/2998 기록은 WTS다. 검증 worktree `./data`와 검사용 env로 운영을 띄우지 않는다.
 
 운영 담당은 snapshot 직전 system scope host unit 원상태를 사용한다. snapshot 완료 뒤 backtest egress timer/필요 refresh를 복구하여 새 coordinator firewall-ready를 먼저 충족하고, 나머지 기동·동일 revision producer/양 reader·세 계약 SHA·raw/source 배선·손실 가드·readiness/GET 인수를 완료한다. candle-quality는 인수 후 원상태로 복구하고 WTS units는 변경하지 않는다. official 모드/schema4 binding에는 legacy C 전진 의미를 붙이지 않으며 기존 schema3/C20260905·원장·CSV·raw/proof는 검증된 snapshot으로 보존한다. 고정입력·trial은 후속 실행 지시 범위이며 본실행11D/23WMY는 별도다. 신규 기동/복구 리허설을 실행했다고 표기하지 않는다.
 
@@ -134,7 +134,7 @@ nxt-archiver는 P3에서 C1 scheduler를 호출하지 않으므로 core revision
 - 폐기된 `US_CANDLE_BACKFILL_ALL`·`US_CANDLE_UPDATE_COLD_ROTATION_DAYS`·종목 상한/관심종목 env와 호스트 `us-backfill-keepalive` cron 잔류를 출고 담당이 정리한다. 이 문서 작업은 운영 설정을 바꾸지 않는다. 키 정본은 현행 환경 계약 검사기로 확인한다.
 - U10 정비 시작 전 **paused=true, drained=true, writers=0, inflight=0, us_campaigns=0, maintenance=false**를 모두 확인한다. 현재 레그의 네트워크/정산 종료까지 기다릴 수 있다. 정지 파일은 재기동 뒤에도 유지되어 자동 수집을 막는다. 명시 단건 수집·삭제·이미 시작된 은퇴 복구에는 적용하지 않는다. writer·inflight 정비 충돌 검사는 유지한다.
 - 기동 로그에서 **기존 period_reset 영수증 복구 → 휴지통 deleting 정산 → WAL 재생**과 startup write admission 성공을 확인한다. 정지 파일 아래에서도 일반 reset 복구는 수행돼야 한다. 실패 원문·미정산 영수증을 보존하고 정지 해제 뒤 복구·쓰기 차단 해제를 확인하기 전 정상 수집으로 판정하지 않는다.
-- C4-F1 복제본 기동은 기준선 **47.7분**, deleting 정산 포함 **45.3분**이었다(WAL 29,769개·약 108GB 읽기). 현재 healthcheck 유예 300초를 넘을 수 있다. unhealthy만으로 재시작을 반복하지 말고 실제 프로세스·최신 복구 시각·진행·readiness를 확인한다. 운영 시간 보장이나 이번 실행 실측이 아니다.
+- C4-F1 복제본 기동은 기준선 **47.7분**, deleting 정산 포함 **45.3분**이었다(WAL 29,769개·약 108GB 읽기). 현재 Compose의 `core-engine` healthcheck `start_period: 3000s`(50분)는 이 두 기준선(47.7분·45.3분)보다 2.3분·4.7분 여유뿐이라 경계에 가깝고, 이보다 오래 걸리면 유예를 넘을 수 있다. unhealthy만으로 재시작을 반복하지 말고 실제 프로세스·최신 복구 시각·진행·readiness를 확인한다. 운영 시간 보장이나 이번 실행 실측이 아니다.
 - 출고·달력 재결속과 readiness 확인 뒤 resume 응답 및 **실제 다음 레그 진행**을 확인한다. 복제본 ② 목록 전환 뒤 실제 미장 재개는 LS 부재로 미확인이다. 복제본 ① 이행·③ 휴지통/복원/삭제·④ WAL 되살아남 방지·⑤ 결손 거부의 기존 증거와 구분한다.
 - BT-DEGATE의 첫 새 쓰기 이후 복귀는 아래 「BT-DEGATE 데이터 스냅샷·복귀」를 우선한다.
 - C3-F1 이전 바이너리는 완료 journal의 `RemoveKeys`를 읽지 못하므로 모드 전환 재적재 뒤 임의 구버전 rollback을 하지 않는다. 데이터·원장 호환과 복구 후보를 먼저 확정한다.

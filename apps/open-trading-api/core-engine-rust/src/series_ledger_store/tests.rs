@@ -3400,9 +3400,53 @@ fn readiness_preserves_the_acquire_error_when_owner_is_absent() {
     assert_eq!(status["failure_scope"], "global_trust");
 }
 
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+const BT114_MAX_BUSY_RETRIES_PER_OP: usize = 64;
+const BT114_MAX_TOTAL_BUSY_RETRIES: usize = 600;
+
+/// Retries only `ErrorKind::GenerationBusy` (documented contract when concurrent
+/// atomic replacements collide `READ_REPLACE_RETRIES` times in a row under load)
+/// within strict upper bounds, yielding for the first 4 retries and sleeping
+/// 100µs thereafter to break CFS livelock. Any other error fails immediately.
+fn retry_generation_busy<T>(
+    total_busy: &mut usize,
+    mut op: impl FnMut() -> Result<T>,
+) -> T {
+    let mut op_busy = 0usize;
+    loop {
+        match op() {
+            Ok(value) => return value,
+            Err(err) if err.kind == ErrorKind::GenerationBusy => {
+                op_busy += 1;
+                *total_busy += 1;
+                assert!(
+                    op_busy <= BT114_MAX_BUSY_RETRIES_PER_OP,
+                    "exceeded per-op GenerationBusy retry cap ({op_busy}): {err:?}"
+                );
+                assert!(
+                    *total_busy <= BT114_MAX_TOTAL_BUSY_RETRIES,
+                    "exceeded total GenerationBusy retry cap ({total_busy}): {err:?}"
+                );
+                if op_busy <= 4 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+            }
+            Err(err) => panic!("unexpected error during concurrent atomic replace: {err:?}"),
+        }
+    }
+}
+
 #[test]
 fn dir_read_and_sha256_survive_concurrent_atomic_replace_while_rejecting_hardlinks() {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     let t = Temp::new();
     let dir = paths::Dir::open_root(t.path()).unwrap();
     let uid = unsafe { libc::geteuid() };
@@ -3410,8 +3454,13 @@ fn dir_read_and_sha256_survive_concurrent_atomic_replace_while_rejecting_hardlin
     dir.atomic_write("ACTIVE.json", &gens[0], uid, paths::AtomicMode::Replace, false)
         .unwrap();
     let stop = AtomicBool::new(false);
+    let writes = AtomicUsize::new(0);
+    let mut total_busy = 0usize;
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        // Declared inside the scope so unwinding on any panic drops `stop_guard`
+        // and signals the writer thread BEFORE `thread::scope` joins it.
+        let stop_guard = StopOnDrop(&stop);
+        let writer = scope.spawn(|| {
             let mut i = 0usize;
             while !stop.load(Ordering::Acquire) {
                 i += 1;
@@ -3423,16 +3472,22 @@ fn dir_read_and_sha256_survive_concurrent_atomic_replace_while_rejecting_hardlin
                     false,
                 )
                 .unwrap();
+                writes.fetch_add(1, Ordering::Release);
+                std::thread::yield_now();
             }
         });
         for _ in 0..600 {
-            let r = dir.read("ACTIVE.json", uid, 4096).unwrap();
+            let r = retry_generation_busy(&mut total_busy, || dir.read("ACTIVE.json", uid, 4096));
             assert!(gens.contains(&r.bytes));
-            let h = dir.sha256_streaming("ACTIVE.json", uid, 4096).unwrap();
+            let h = retry_generation_busy(&mut total_busy, || {
+                dir.sha256_streaming("ACTIVE.json", uid, 4096)
+            });
             assert!(gens.iter().any(|g| format::sha(g) == h));
         }
-        stop.store(true, Ordering::Release);
+        drop(stop_guard);
+        writer.join().unwrap();
     });
+    assert!(writes.load(Ordering::Acquire) > 0, "writer performed zero replacements");
     // fail-closed contracts stay immediate
     fs::hard_link(t.path().join("ACTIVE.json"), t.path().join("linked.json")).unwrap();
     for path in ["ACTIVE.json", "linked.json"] {
@@ -3452,6 +3507,63 @@ fn dir_read_and_sha256_survive_concurrent_atomic_replace_while_rejecting_hardlin
         dir.read("missing.json", uid, 4096).unwrap_err().kind,
         ErrorKind::StorageUnavailable
     );
+}
+
+#[test]
+fn bt114_scoped_replace_reader_panic_stops_writer_without_hanging() {
+    use std::sync::atomic::AtomicBool;
+    let t = Temp::new();
+    let dir = paths::Dir::open_root(t.path()).unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let payload = b"generation-0";
+    dir.atomic_write("ACTIVE.json", payload, uid, paths::AtomicMode::Replace, false)
+        .unwrap();
+    let stop = AtomicBool::new(false);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::thread::scope(|scope| {
+            let _stop_guard = StopOnDrop(&stop);
+            scope.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    dir.atomic_write("ACTIVE.json", payload, uid, paths::AtomicMode::Replace, false)
+                        .unwrap();
+                }
+            });
+            panic!("simulated reader failure");
+        });
+    }));
+    assert!(outcome.is_err(), "reader panic must propagate");
+    assert!(stop.load(Ordering::Acquire), "StopOnDrop must signal writer on panic");
+
+    // retry_generation_busy: retries transient GenerationBusy, never masks non-busy errors,
+    // and fails closed once the cap is exceeded.
+    let mut total_busy = 0usize;
+    let mut attempts = 0usize;
+    let ok = retry_generation_busy(&mut total_busy, || {
+        attempts += 1;
+        if attempts <= 3 {
+            Err(StoreError::new(ErrorKind::GenerationBusy, "file replaced during read"))
+        } else {
+            Ok(42usize)
+        }
+    });
+    assert_eq!(ok, 42);
+    assert_eq!(total_busy, 3);
+
+    let non_busy = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut total = 0usize;
+        let _ = retry_generation_busy::<()>(&mut total, || {
+            Err(StoreError::new(ErrorKind::OwnerMismatch, "hardlink rejected"))
+        });
+    }));
+    assert!(non_busy.is_err(), "non-GenerationBusy error must fail immediately");
+
+    let cap_hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut total = 0usize;
+        let _ = retry_generation_busy::<()>(&mut total, || {
+            Err(StoreError::new(ErrorKind::GenerationBusy, "always busy"))
+        });
+    }));
+    assert!(cap_hit.is_err(), "unbounded GenerationBusy must trip retry cap");
 }
 
 #[test]

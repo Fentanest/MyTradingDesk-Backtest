@@ -7,6 +7,7 @@ import {
   getSymbolByCode,
   getMasterStatus,
 } from "@/lib/api/symbols";
+import { UniverseScreenerPanel } from "./UniverseScreenerPanel";
 import { mapWithConcurrency } from "@/lib/api/symbol-names-cache";
 import {
   listBacktesterWorkspaceStocks,
@@ -476,6 +477,8 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
           })}
         </div>
       )}
+
+      <UniverseScreenerPanel market={market} stocks={stocks} onApply={onChange} />
 
       {/* Quick Select (마스터파일 기반) */}
       {popularStocks.length > 0 && (
