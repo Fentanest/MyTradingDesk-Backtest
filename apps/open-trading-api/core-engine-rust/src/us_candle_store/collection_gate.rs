@@ -136,7 +136,7 @@ pub(super) async fn enter(state: &EngineState, period: &str) -> Result<Option<Sl
     }
 }
 pub(super) fn coordinate(root: &str, leg: &UpdateLeg) -> Arc<tokio::sync::Mutex<()>> {
-    crate::backfill_util::file_lock(
-        &csv_path(root, &leg.period, &leg.symbol.symbol).with_extension("collection-lock"),
-    )
+    let path = leg_collection_csv_path(root, leg)
+        .unwrap_or_else(|| unresolved_lock_path(root, &leg.period, &leg.symbol.symbol));
+    crate::backfill_util::file_lock(&path.with_extension("collection-lock"))
 }
