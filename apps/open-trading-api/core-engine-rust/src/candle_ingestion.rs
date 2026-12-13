@@ -110,6 +110,20 @@ static WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
 /// the worker is deciding to exit must re-spawn once the worker has released
 /// `WORKER_RUNNING` (all accesses SeqCst).
 static WAKE_MISSED: AtomicBool = AtomicBool::new(false);
+/// BT #127: at most one delayed automatic admission retry is pending.
+static ADMISSION_RETRY_SCHEDULED: AtomicBool = AtomicBool::new(false);
+struct AdmissionRetryGuard;
+impl AdmissionRetryGuard {
+    fn claim() -> Option<Self> {
+        ADMISSION_RETRY_SCHEDULED
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+impl Drop for AdmissionRetryGuard {
+    fn drop(&mut self) {ADMISSION_RETRY_SCHEDULED.store(false, Ordering::SeqCst);}
+}
 struct WorkerRunningGuard<'a>(&'a AtomicBool);
 impl Drop for WorkerRunningGuard<'_> {
     fn drop(&mut self) {self.0.store(false,Ordering::SeqCst);}
@@ -497,6 +511,17 @@ pub struct CandleIngestionService {
     pub(crate) observations: Arc<crate::ingestion_observability::ProjectionCache>,
     pub(crate) expected_coordinates: Arc<crate::ingestion_coordinates::ExpectedCoordinateCache>,
     pub(crate) coordinate_retries: Arc<crate::coordinate_retry::RetryService>,
+    /// BT #127: the last refused canonical-store admission of the worker, shown
+    /// by the status API until an admission succeeds.
+    storage_admission_error: Mutex<Option<StorageAdmissionError>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageAdmissionError {
+    pub kind: String,
+    pub transient: bool,
+    pub message: String,
+    pub recorded_at: String,
 }
 
 fn default_request_source() -> String {
@@ -504,6 +529,20 @@ fn default_request_source() -> String {
 }
 
 impl CandleIngestionService {
+    fn record_storage_admission_error(&self, error: &crate::series_ledger_store::StoreError) {
+        *self.storage_admission_error.lock().unwrap() = Some(StorageAdmissionError {
+            kind: format!("{:?}", error.kind),
+            transient: error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy,
+            message: error.to_string(),
+            recorded_at: Utc::now().to_rfc3339(),
+        });
+    }
+    fn clear_storage_admission_error(&self) {
+        *self.storage_admission_error.lock().unwrap() = None;
+    }
+    pub(crate) fn storage_admission_error(&self) -> Option<StorageAdmissionError> {
+        self.storage_admission_error.lock().unwrap().clone()
+    }
     pub(crate) fn badrow_jobs(&self)->BTreeMap<String,crate::provider_bad_rows::recheck::Job> {
         self.ledger.lock().unwrap().badrow_jobs.clone()
     }
@@ -626,6 +665,7 @@ impl CandleIngestionService {
                 crate::ingestion_coordinates::ExpectedCoordinateCache::default(),
             ),
             coordinate_retries: Arc::new(crate::coordinate_retry::RetryService::open(data_root)?),
+            storage_admission_error: Mutex::new(None),
         };
         if recovered {
             persist_locked(&service.path, &service.ledger.lock().unwrap())?;
@@ -2728,6 +2768,7 @@ pub async fn status_handler(State(state): State<Arc<EngineState>>) -> Json<Value
         "coverage": coverage_by_request,
         "coverage_audit_errors": coverage_audit_errors,
         "requests": requests,
+        "storage_admission_error": state.candle_ingestion.storage_admission_error(),
     }))
 }
 
@@ -4695,6 +4736,23 @@ async fn run_blocking<T: Send + 'static>(
     }
 }
 
+/// BT #127: one delayed re-entry after a contended admission. The automatic
+/// retry's flag is released just before re-entry so a failed re-entry can
+/// schedule again.
+fn spawn_admission_retry(
+    state: Arc<EngineState>, clock: fn() -> chrono::DateTime<Utc>,
+    manual: Option<Arc<BTreeSet<String>>>, retry_guard: Option<AdmissionRetryGuard>,
+) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = crate::candle_store::collection_gate::wait_for_shutdown(&state.data_root) => return,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+        drop(retry_guard);
+        spawn_worker_for_requests_with_clock(state, clock, manual);
+    });
+}
+
 fn spawn_worker_for_requests_with_clock(
     state: Arc<EngineState>, clock: fn() -> chrono::DateTime<Utc>, manual: Option<Arc<BTreeSet<String>>>,
 ) {
@@ -4711,14 +4769,6 @@ fn spawn_worker_for_requests_with_clock(
         crate::candle_store::collection_gate::collector(&state.data_root)
     };
     let Ok(collector) = collector else { return; };
-    let ledger_permit = match crate::series_ledger_store::runtime_write(&state.data_root) {
-        Ok(permit) => permit,
-        Err(error) => {
-            tracing::warn!("ingestion storage admission pending: {error}");
-            return;
-        }
-    };
-
     // Store before CAS (SeqCst): a worker that releases WORKER_RUNNING and then
     // swaps WAKE_MISSED cannot both miss this automatic wake.
     if manual.is_none() {
@@ -4746,6 +4796,55 @@ fn spawn_worker_for_requests_with_clock(
     let running_guard=WorkerRunningGuard(&WORKER_RUNNING);
     tokio::spawn(async move {
         let running_guard=running_guard;
+        // BT #127: admission runs here (not on the HTTP handler thread) with the
+        // collector and WORKER_RUNNING held, absorbing generation contention.
+        let ledger_permit = match crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await {
+            Ok(permit) => {
+                state.candle_ingestion.clear_storage_admission_error();
+                permit
+            }
+            Err(error) => {
+                state.candle_ingestion.record_storage_admission_error(&error);
+                let transient = error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy;
+                if !transient {
+                    tracing::error!("ingestion storage admission refused: {error}");
+                    drop(collector);
+                    drop(running_guard);
+                    return;
+                }
+                tracing::warn!("ingestion storage admission contended; retrying: {error}");
+                let has_work = matches!(
+                    run_blocking(&state, &manual, |svc, m| svc.has_dispatchable_requests(m)).await,
+                    Ok(true)
+                );
+                drop(collector);
+                drop(running_guard);
+                if gate::is_shutting_down(&state.data_root) {
+                    return;
+                }
+                // A manual worker must not erase an automatic wake: only read the
+                // flag, and give that wake its own retry.
+                let missed = if manual.is_some() {
+                    WAKE_MISSED.load(Ordering::SeqCst)
+                } else {
+                    WAKE_MISSED.swap(false, Ordering::SeqCst)
+                };
+                let paused = gate::paused(&state.data_root);
+                if manual.is_some() {
+                    spawn_admission_retry(state.clone(), clock, manual, None);
+                    if missed && !paused {
+                        if let Some(guard) = AdmissionRetryGuard::claim() {
+                            spawn_admission_retry(state, clock, None, Some(guard));
+                        }
+                    }
+                } else if (has_work || missed) && !paused {
+                    if let Some(guard) = AdmissionRetryGuard::claim() {
+                        spawn_admission_retry(state, clock, None, Some(guard));
+                    }
+                }
+                return;
+            }
+        };
         // BT #126: the wake claim evaluates the supply veto (canonical store
         // I/O); keep it off the HTTP handler's async thread. Dropping the guard
         // on an early return restores WORKER_RUNNING.
@@ -6454,6 +6553,191 @@ mod tests {
         })
         .await
         .expect("a wake lost while the first worker exited must re-spawn and dispatch");
+    }
+
+    fn bt127_us_key(symbol: &str) -> IngestionKey {
+        IngestionKey {
+            asset: "equity_us".into(),
+            market: "nas".into(),
+            symbol: symbol.into(),
+            timeframe: "1m".into(),
+            physical_id: None,
+            identity_map_revision: None,
+        }
+    }
+
+    async fn bt127_status_admission(state: &Arc<EngineState>) -> Value {
+        let Json(status) = status_handler(State(state.clone())).await;
+        status["storage_admission_error"].clone()
+    }
+
+    /// Holds the real store parser lock (a genuine `GenerationBusy` source).
+    fn bt127_hold_parse(
+        owner: &Arc<crate::series_ledger_store::StoreHandle>,
+        hold: Duration,
+    ) -> std::thread::JoinHandle<()> {
+        let owner = owner.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _parser = owner.parse.lock().unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(hold);
+        });
+        held_rx.recv().unwrap();
+        handle
+    }
+
+    #[tokio::test]
+    async fn bt127_transient_generation_busy_preserves_automatic_wake_and_clears_status() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
+        let (root, service) = service("bt127-transient");
+        let root_str = root.to_string_lossy().into_owned();
+        crate::collection_targets::test_admit(&root_str, &[], &["AAPL", "MSFT"]);
+        let owner = crate::series_ledger_store::test_owner(&root_str);
+        let state = Arc::new(offline_engine(
+            &root,
+            service,
+            crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"),
+        ));
+        let register = |symbol: &str| {
+            let (id, _) = state
+                .candle_ingestion
+                .register_required(bt127_us_key(symbol), "consumer_store_miss", Some(1786053600), Some(1786053660))
+                .unwrap();
+            state
+                .candle_ingestion
+                .start(&ControlScope { request_id: Some(id.clone()), ..ControlScope::default() })
+                .unwrap();
+            id
+        };
+        let attempted = |id: &str| {
+            state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id == id).unwrap().attempt >= 1
+        };
+
+        // (1) Contention shorter than the shared backoff is absorbed in place.
+        let first = register("AAPL");
+        let parser = bt127_hold_parse(&owner, Duration::from_millis(100));
+        spawn_worker(state.clone());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !attempted(&first) || worker_running() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("short contention must not lose the automatic wake");
+        parser.join().unwrap();
+        assert!(bt127_status_admission(&state).await.is_null());
+
+        // (2) Contention outlasting the backoff is visible as transient and the
+        // deferred retry still dispatches the request once the parser frees.
+        let second = register("MSFT");
+        let parser = bt127_hold_parse(&owner, Duration::from_millis(1500));
+        spawn_worker(state.clone());
+        let mut saw_transient = false;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !attempted(&second) || worker_running() {
+                let status = bt127_status_admission(&state).await;
+                if status["transient"] == json!(true) {
+                    assert_eq!(status["kind"], json!("GenerationBusy"));
+                    saw_transient = true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a persistently contended automatic wake must be retried, not lost");
+        parser.join().unwrap();
+        assert!(saw_transient, "transient contention must be exposed while waiting");
+        assert!(bt127_status_admission(&state).await.is_null());
+    }
+
+    #[tokio::test]
+    async fn bt127_manual_transient_admission_keeps_automatic_wake() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
+        let (root, service) = service("bt127-manual-transient");
+        let root_str = root.to_string_lossy().into_owned();
+        crate::collection_targets::test_admit(&root_str, &[], &["AAPL", "MSFT"]);
+        let owner = crate::series_ledger_store::test_owner(&root_str);
+        let state = Arc::new(offline_engine(
+            &root,
+            service,
+            crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"),
+        ));
+        let register = |symbol: &str| {
+            let (id, _) = state
+                .candle_ingestion
+                .register_required(bt127_us_key(symbol), "consumer_store_miss", Some(1786053600), Some(1786053660))
+                .unwrap();
+            state
+                .candle_ingestion
+                .start(&ControlScope { request_id: Some(id.clone()), ..ControlScope::default() })
+                .unwrap();
+            id
+        };
+        let attempted = |id: &str| {
+            state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id == id).unwrap().attempt >= 1
+        };
+        let manual_id = register("AAPL");
+        let parser = bt127_hold_parse(&owner, Duration::from_millis(1500));
+        WAKE_MISSED.store(false, Ordering::SeqCst);
+        spawn_worker_for_requests(state.clone(), vec![manual_id.clone()]);
+        assert!(worker_running(), "manual worker waits in admission");
+        let auto_id = register("MSFT");
+        spawn_worker(state.clone());
+        assert!(WAKE_MISSED.load(Ordering::SeqCst), "the lost CAS must be recorded");
+        // An unpaused manual worker also drains the queue, so the automatic wake's
+        // own deferred retry is observed directly.
+        let mut saw_auto_retry = false;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !(attempted(&manual_id) && attempted(&auto_id)) || worker_running() {
+                saw_auto_retry |= ADMISSION_RETRY_SCHEDULED.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a manual worker's contended admission must not lose the automatic wake");
+        assert!(saw_auto_retry, "the preserved automatic wake must get its own retry");
+        parser.join().unwrap();
+        assert!(bt127_status_admission(&state).await.is_null());
+    }
+
+    #[tokio::test]
+    async fn bt127_permanent_admission_error_surfaces_in_status_without_spinning() {
+        let _worker_test = WORKER_TEST_LOCK.lock().await;
+        let (root, service) = service("bt127-permanent");
+        let root_str = root.to_string_lossy().into_owned();
+        let state = Arc::new(offline_engine(
+            &root,
+            service,
+            crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"),
+        ));
+        // No owner is registered for this root: a non-GenerationBusy refusal.
+        spawn_worker(state.clone());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while worker_running() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a permanent refusal must end the worker");
+        let status = bt127_status_admission(&state).await;
+        assert!(status.is_object(), "permanent refusal must be exposed: {status}");
+        assert_eq!(status["transient"], json!(false));
+        assert!(!status["kind"].as_str().unwrap().is_empty());
+        assert!(!status["message"].as_str().unwrap().is_empty());
+        // No spin: nothing re-spawned the worker.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!worker_running());
+
+        let _owner = crate::series_ledger_store::test_owner(&root_str);
+        spawn_worker(state.clone());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !bt127_status_admission(&state).await.is_null() || worker_running() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a successful admission must clear the error");
     }
 
     #[tokio::test]
