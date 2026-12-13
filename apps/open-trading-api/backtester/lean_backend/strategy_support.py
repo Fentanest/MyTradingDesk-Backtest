@@ -106,4 +106,15 @@ def collect_lean_unsupported_strategy_features(strategy_yaml, param_overrides=No
                         or (key == 'type' and value == 'event')
                         or (key in ('indicator', 'compare_to') and value.startswith('event.'))):
                     unsupported.append(f'HISTORICAL_EVENT_UNSUPPORTED: {path}.{key}')
+    # KIS 투자자 수급 지표는 Rust 캔들 재생 전용이다(LEAN 에는 수급 원천이 없다).
+    flow_ids = {'foreign_net_buy', 'inst_net_buy', 'retail_net_buy'}
+    declared = resolved['strategy'].get('indicators')
+    for item in declared if isinstance(declared, list) else []:
+        if isinstance(item, dict) and item.get('id') in flow_ids:
+            unsupported.append(f"LEAN_INVESTOR_FLOW_UNSUPPORTED: strategy.indicators.{item.get('alias') or item['id']}")
+    for section in ('entry', 'trading', 'exit', 'graph'):
+        for path, mapping in _walk(resolved['strategy'].get(section), f'strategy.{section}'):
+            for key in ('indicator_id', 'indicator', 'compare_to'):
+                if mapping.get(key) in flow_ids:
+                    unsupported.append(f'LEAN_INVESTOR_FLOW_UNSUPPORTED: {path}.{key}')
     return unsupported

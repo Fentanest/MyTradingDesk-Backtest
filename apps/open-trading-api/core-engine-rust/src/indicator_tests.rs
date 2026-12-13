@@ -1134,6 +1134,58 @@ kc20[19]={:.12}/{:.12}/{:.12} kc20[39]={:.12}/{:.12}/{:.12} vol10[10]={:.12} vol
         assert!(crate::indicator_map::resolve_indicator("supertrend_direction", "value", &BTreeMap::new()).is_some());
     }
 
+    pub(crate) fn investor_flow_golden_rows() -> Vec<crate::graph_runtime::model::RuntimeInvestorFlowRow> {
+        let dates = ["20260601","20260602","20260603","20260604","20260605","20260608","20260609","20260610","20260611","20260612"];
+        let f = [100.0,-50.0,200.0,300.0,400.0,-10.0,50.0,60.0,70.0,80.0];
+        let fq = [1000.0,-500.0,2000.0,3000.0,4000.0,-100.0,500.0,600.0,700.0,800.0];
+        let i = [-20.0,40.0,50.0,-30.0,10.0,20.0,30.0,-5.0,15.0,25.0];
+        let r = [-80.0,10.0,-250.0,-270.0,-410.0,-10.0,-80.0,-55.0,-85.0,-105.0];
+        (0..10).map(|k| crate::graph_runtime::model::RuntimeInvestorFlowRow {
+            date: dates[k].to_string(), foreign_amount: f[k], foreign_qty: fq[k],
+            inst_amount: i[k], inst_qty: i[k] * 10.0, retail_amount: r[k], retail_qty: r[k] * 10.0,
+        }).collect()
+    }
+
+    #[test]
+    fn investor_flow_indicators_match_golden_and_never_see_the_future() {
+        let rows = investor_flow_golden_rows();
+        let kst = |d: &str, hhmm: &str| crate::candle::kst_naive_to_epoch(
+            chrono::NaiveDateTime::parse_from_str(&format!("{d}{hhmm}"), "%Y%m%d%H%M").unwrap());
+        let daily: Vec<Candle> = rows.iter().map(|r| Candle::new(kst(&r.date, "0000"), 1.0, 1.0, 1.0, 1.0, 1.0)).collect();
+        let v1 = investor_flow_indicator_series(&daily, false, &rows, "foreign_net_buy", 1);
+        assert_eq!(v1[9], 80.0);
+        let v3 = investor_flow_indicator_series(&daily, false, &rows, "foreign_net_buy", 3);
+        assert!(v3[1].is_nan());
+        assert_eq!(v3[9], 210.0);
+        assert_eq!(investor_flow_indicator_series(&daily, false, &rows, "foreign_net_buy_qty", 3)[9], 2100.0);
+        let cd = investor_flow_indicator_series(&daily, false, &rows, "foreign_net_buy_consecutive", 1);
+        assert_eq!((cd[4], cd[5], cd[9]), (3.0, 0.0, 4.0));
+        assert_eq!(investor_flow_indicator_series(&daily, false, &rows, "inst_net_buy", 1)[9], 25.0);
+        assert_eq!(investor_flow_indicator_series(&daily, false, &rows, "retail_net_buy", 1)[9], -105.0);
+        // Intraday: before 15:40 KST only the previous published day is visible.
+        let intra = [Candle::new(kst("20260612", "1000"), 1.0, 1.0, 1.0, 1.0, 1.0),
+            Candle::new(kst("20260612", "1539"), 1.0, 1.0, 1.0, 1.0, 1.0),
+            Candle::new(kst("20260612", "1540"), 1.0, 1.0, 1.0, 1.0, 1.0),
+            Candle::new(kst("20260612", "1545"), 1.0, 1.0, 1.0, 1.0, 1.0)];
+        let v = investor_flow_indicator_series(&intra, true, &rows, "foreign_net_buy", 1);
+        assert_eq!(v, vec![70.0, 70.0, 80.0, 80.0]);
+        let c = investor_flow_indicator_series(&intra, true, &rows, "foreign_net_buy_consecutive", 1);
+        assert_eq!(c, vec![3.0, 3.0, 4.0, 4.0]);
+        // No visible row (before the first date) and a NaN field stay NaN.
+        let early = [Candle::new(kst("20260601", "1000"), 1.0, 1.0, 1.0, 1.0, 1.0)];
+        assert!(investor_flow_indicator_series(&early, true, &rows, "foreign_net_buy", 1)[0].is_nan());
+        let mut nan_rows = rows.clone();
+        nan_rows[9].foreign_amount = f64::NAN;
+        assert!(investor_flow_indicator_series(&daily, false, &nan_rows, "foreign_net_buy_consecutive", 1)[9].is_nan());
+        // Map + warmup wiring.
+        let map: std::collections::BTreeMap<String, serde_json::Value> = [("period".to_string(), serde_json::json!(3))].into();
+        let q = crate::indicator_map::resolve_indicator("foreign_net_buy", "qty", &map).unwrap();
+        assert_eq!((q.name.as_str(), q.params.clone()), ("foreign_net_buy_qty", vec![3.0]));
+        let c = crate::indicator_map::resolve_indicator("retail_net_buy", "consecutive_days", &map).unwrap();
+        assert_eq!(c.name, "retail_net_buy_consecutive");
+        assert_eq!(crate::c1_preparation::requirements::native("inst_net_buy", &[3.0], 0).unwrap().bars, 3);
+    }
+
     #[test]
     fn slice_a_requirement_warmups() {
         use crate::c1_preparation::requirements::native;

@@ -92,6 +92,9 @@ pub(crate) fn wts_compatibility(doc: &crate::parser::KisStrategy, context: &Valu
                     blockers.push(wts_issue(&error));
                 }
                 if let Some(plan) = &plan {
+                    if market == "us" && crate::graph_runtime::model::plan_uses_investor_flow(plan) {
+                        blockers.push(wts_issue(crate::graph_runtime::model::INVESTOR_FLOW_MARKET_UNSUPPORTED));
+                    }
                     if let Err(error) = crate::graph_runtime::model::validate_daily_moving_average_periods(plan, &interval) {
                         warnings.push(wts_issue(&error));
                     }
@@ -251,5 +254,36 @@ mod tests {
         assert_eq!(result["execution"]["status"], "supported", "{result}");
         let mut missing = request(&source); missing.context = json!({});
         assert_eq!(check(missing)["execution"]["status"], "needs_context");
+    }
+}
+
+#[cfg(test)]
+mod investor_flow_and_fundamental_tests {
+    use super::*;
+    const FLOW: &str = "version: '1.1'\nmetadata: {name: flow}\nstrategy: {id: flow, builder_mode: stage_builder, indicators: [{id: foreign_net_buy, alias: flow, params: {period: 1}}], entry: {logic: AND, conditions: [{indicator: flow, operator: greater_than, value: 0}]}, exit: {logic: OR, conditions: [{indicator: close, operator: less_than, value: 0}]}}";
+    const FUND: &str = "version: '1.1'\nmetadata: {name: fund}\nstrategy: {id: fund, entry: {logic: AND, conditions: [{indicator: fund.per, operator: less_than, value: 15}]}, exit: {logic: OR, conditions: [{indicator: close, operator: less_than, value: 0}]}}";
+    fn request(source: &str, market: &str, interval: &str) -> CheckRequest {
+        let venue = if market == "us" { "us" } else { "krx" };
+        CheckRequest { yaml: source.into(), validation_mode: "execution".into(), context: json!({"market": market, "interval": interval, "symbols": ["005930"], "session": "J", "venue": venue, "start_date": "2026-01-01", "end_date": "2026-02-01"}) }
+    }
+    #[test]
+    fn us_investor_flow_is_blocked_in_wts_compatibility_and_execution() {
+        let us = check(request(FLOW, "us", "1d"));
+        assert_eq!(us["wts_compatibility"]["status"], "incompatible", "{us}");
+        assert_eq!(us["wts_compatibility"]["blockers"][0]["code"], "INVESTOR_FLOW_MARKET_UNSUPPORTED", "{us}");
+        assert_eq!(us["execution"]["status"], "unsupported", "{us}");
+        assert_eq!(us["execution"]["first_error"]["code"], "INVESTOR_FLOW_MARKET_UNSUPPORTED", "{us}");
+        let kr = check(request(FLOW, "kr", "1d"));
+        assert_eq!(kr["wts_compatibility"]["status"], "warning", "{kr}"); // only the unspecified-timeframe warning
+        assert_eq!(kr["execution"]["status"], "supported", "{kr}");
+    }
+    #[test]
+    fn fundamental_is_wts_compatible_but_historical_execution_is_refused() {
+        let result = check(request(FUND, "kr", "1d"));
+        assert_eq!(result["document"]["valid"], true, "{result}");
+        assert_ne!(result["wts_compatibility"]["status"], "incompatible", "{result}");
+        assert!(result["wts_compatibility"]["blockers"].as_array().unwrap().is_empty(), "{result}");
+        assert_eq!(result["execution"]["status"], "unsupported", "{result}");
+        assert_eq!(result["execution"]["first_error"]["code"], "HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE", "{result}");
     }
 }

@@ -253,6 +253,42 @@ async fn append_kis(
     Ok(count)
 }
 
+/// KIS `FHPTJ04160001` daily rows for the BT indicators (date ascending). Reads
+/// ONLY the KIS JSON series; the legacy LS CSV is never read or mixed (U18). A
+/// missing file or empty series is `Ok(vec![])` so the caller can fail closed.
+pub fn read_kis_flow_rows(
+    data_root: &str,
+    venue: &str,
+    code: &str,
+) -> Result<Vec<crate::graph_runtime::model::RuntimeInvestorFlowRow>, String> {
+    let Some(series) = read_kis(data_root, venue, code).map_err(|e| e.to_string())? else {
+        return Ok(vec![]);
+    };
+    let num = |row: &serde_json::Value, key: &str| -> f64 {
+        match &row[key] {
+            serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
+            serde_json::Value::Number(number) => number.as_f64(),
+            _ => None,
+        }
+        .filter(|v| v.is_finite())
+        .unwrap_or(f64::NAN)
+    };
+    // BTreeMap iteration is date-ascending.
+    Ok(series
+        .rows
+        .iter()
+        .map(|(date, row)| crate::graph_runtime::model::RuntimeInvestorFlowRow {
+            date: date.clone(),
+            foreign_amount: num(row, "frgn_ntby_tr_pbmn"),
+            foreign_qty: num(row, "frgn_ntby_qty"),
+            inst_amount: num(row, "orgn_ntby_tr_pbmn"),
+            inst_qty: num(row, "orgn_ntby_qty"),
+            retail_amount: num(row, "prsn_ntby_tr_pbmn"),
+            retail_qty: num(row, "prsn_ntby_qty"),
+        })
+        .collect())
+}
+
 /// Consumers receive independent provider series, including raw KIS field names.
 pub fn read_series(
     root: &str,

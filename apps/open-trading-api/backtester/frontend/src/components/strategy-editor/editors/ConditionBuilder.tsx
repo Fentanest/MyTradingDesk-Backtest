@@ -9,6 +9,7 @@
 import { useState, useCallback, useMemo } from "react";
 import { ArrowDown, ArrowUp, Plus, Trash2, AlertCircle, GripVertical, Sparkles } from "@/generated/frontend-shared/ui/icons";
 import { cn } from "@/lib/utils";
+import { FUNDAMENTAL_PIT_BADGE, FUNDAMENTAL_PIT_NOTICE, groupUsesFundamental } from "@/lib/strategy-editor/fundamental-pit";
 import type {
   BuilderRuntimeParam,
   BuilderIndicator,
@@ -132,7 +133,7 @@ const OPERAND_TYPE_LABELS: Record<ConditionOperandType, string> = {
   price: "가격",
   indicator: "지표",
   value: "비교값",
-  fundamental: "펀더멘털",
+  fundamental: "펀더멘털 (워치봇 실전 전용)",
   calendar: "달력",
   session: "당일(세션)",
   event: "체결 사건",
@@ -665,6 +666,11 @@ export function ConditionBuilder({
       )}
 
       {/* Conditions List - Card based (루트 + 중첩 그룹) */}
+      {groupUsesFundamental(conditionGroup) && (
+        <p data-testid="fundamental-pit-banner" role="status" className="text-xs rounded-md border border-amber-300 bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-200 px-3 py-2 mb-3">
+          <span className="font-semibold">{FUNDAMENTAL_PIT_BADGE}</span> — {FUNDAMENTAL_PIT_NOTICE}
+        </p>
+      )}
       {renderGroup(conditionGroup, [])}
 
       {/* Add Condition Section */}
@@ -1615,6 +1621,7 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
 
   if (operand.type === "fundamental") {
     return (
+      <div className="space-y-1.5">
       <select
         value={operand.fundamentalField || "per"}
         onChange={(e) =>
@@ -1631,6 +1638,11 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
           <option key={f.value} value={f.value}>{f.label}</option>
         ))}
       </select>
+      <div data-testid="fundamental-pit-notice" role="note" className="text-xs rounded-md border border-amber-300 bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-200 px-2 py-1.5">
+        <span className="font-semibold">{FUNDAMENTAL_PIT_BADGE}</span>
+        <p className="mt-0.5">{FUNDAMENTAL_PIT_NOTICE}</p>
+      </div>
+      </div>
     );
   }
 

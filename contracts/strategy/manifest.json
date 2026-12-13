@@ -22,7 +22,7 @@
     "fixtures/wts-compatibility-cases.json": "33e5c23c85198ca1b7a4372e3c0ea29af93598898d959538f544e0eacece5d0b",
     "fixtures/F20-risk-exit-priority.json": "8064b743974b29ad82dce12c68d47569ac97603ee0c3255a7937fcb593695605",
     "fixtures/F19-duplicate-fingerprint.json": "7261625af4bac271059fc246f9e83fb2a3f4f7a32048c6d7a6bb1f43fb6266af",
-    "fixtures/U7-legacy-builder-decoration.json": "b9e611b5dff77f9309b6c8fb4b08b4961b542dd51146d5db064ed2b2239bc0b1",
+    "fixtures/U7-legacy-builder-decoration.json": "5a2aac8b77f54c63ffcb9358841bd96bfdbc8df22f7718b3abc88487482a5dff",
     "fixtures/U7-legacy-candlestick-decoration.json": "ae14ea9bd0fa79a0ce97ceea7709dcf85be5e6b2accd9d9ca973391e4eb9f303",
     "fixtures/F10-state-graph.json": "986150b91ee41a487100fbd1b8be00a0ac74b5a84a60049bee5132636bd3742c",
     "fixtures/F14-index-year.json": "64e28c89b8740fec9522cf69a18a4b367f8fb4a6aaecc9666397948be9775ca8",
@@ -32,7 +32,7 @@
     "fixtures/U3-acceptance.json": "d1e5f7bec01410f12858543212860e5575f41595b93c1faee2303504da9d6e61",
     "fixtures/F08-builder-stage.kis.yaml": "1b776ab3231f9eb52612ae408450186e5833aa33c682706d82c99f6d0d2648a2",
     "fixtures/F06-daily-ma-limit.backtest.kis.yaml": "dc4c0bf7a591d3aac47c42128da9ccb9cf1f34cd65b5f7a2c9a2161e99b9ceab",
-    "fixtures/F03-param-resolution.kis.yaml": "d1ffb47f4cf69b709236d56296d1abb856c912fe629747d5dd2db63fd9f948c3",
+    "fixtures/F03-param-resolution.kis.yaml": "6696f2e6808da967403ab2b6289b6db128d060133b485d7bf454a4f2fbd4e4ef",
     "kis-strategy.schema.json": "8c0064d83c76268d3c363c99a96d76d6d321307b9966c9f405975c40d08bcd66",
     "semantics.md": "b6397c02dd1072aba5e7808d4923914116eef7289e0cd9838c73601ac28646c7",
     "fixtures/F01-basic-roundtrip.kis.yaml": "5b9cd91f0dd76c964056794251f461e03ca4a3abb67f0ab7925b6c777cbdb075",
@@ -383,8 +383,8 @@
     "operators": "C@1c86a588:apps/open-trading-api/backtester/kis_backtest/core/schema.py:29,42; C/W:graph_runtime/interpreter.rs:1067; C:yamlSerializer.ts:105"
   },
   "catalog_counts": {
-    "indicator_registry": 106,
-    "ui_indicators": 109,
+    "indicator_registry": 109,
+    "ui_indicators": 112,
     "candlestick_registry": 66,
     "ui_patterns": 66
   },
@@ -494,7 +494,10 @@
     {"id": "returns", "lean_class": "", "params": ["period"], "outputs": ["value"]},
     {"id": "session_vwap", "lean_class": "SessionVWAP", "params": [], "outputs": ["value"]},
     {"id": "volume_ema", "lean_class": "", "params": ["period"], "outputs": ["value"]},
-    {"id": "turnover", "lean_class": "", "params": ["period"], "outputs": ["value"]}
+    {"id": "turnover", "lean_class": "", "params": ["period"], "outputs": ["value"]},
+    {"id": "foreign_net_buy", "lean_class": "", "params": ["period"], "outputs": ["value", "qty", "consecutive_days"]},
+    {"id": "inst_net_buy", "lean_class": "", "params": ["period"], "outputs": ["value", "qty", "consecutive_days"]},
+    {"id": "retail_net_buy", "lean_class": "", "params": ["period"], "outputs": ["value", "qty", "consecutive_days"]}
   ],
   "ui_indicator_outputs": [
     {"id": "sma", "outputs": ["value"]},
@@ -605,7 +608,10 @@
     {"id": "returns", "outputs": ["value"]},
     {"id": "session_vwap", "outputs": ["value"]},
     {"id": "volume_ema", "outputs": ["value"]},
-    {"id": "turnover", "outputs": ["value"]}
+    {"id": "turnover", "outputs": ["value"]},
+    {"id": "foreign_net_buy", "outputs": ["value", "qty", "consecutive_days"]},
+    {"id": "inst_net_buy", "outputs": ["value", "qty", "consecutive_days"]},
+    {"id": "retail_net_buy", "outputs": ["value", "qty", "consecutive_days"]}
   ],
   "candlestick_catalog": [
     {

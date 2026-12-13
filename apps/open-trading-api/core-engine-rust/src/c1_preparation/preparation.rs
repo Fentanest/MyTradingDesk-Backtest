@@ -295,7 +295,8 @@ pub(crate) fn strategy_requirements<'a>(
         let offset = offsets.get(node.id.as_str()).copied().unwrap_or(0);
         let bars = requirements::builder(id, output, &params, 0)
             .map_err(|err| format!("preroll requirement for {id}.{output}: {err:?}"))?
-            .bars as usize;
+            .bars as usize
+            + source_chain_extra_bars(&node.data, &plan.params, 0)?;
         out.include(
             node_series_ref(node, &timeframe),
             bars + offset,
@@ -312,6 +313,35 @@ pub(crate) fn strategy_requirements<'a>(
         );
     }
     Ok(out)
+}
+
+/// A child fed by `source = parent` first gets a value once the parent has produced
+/// its first finite value, so it needs `required(parent) + required(child) - 1`
+/// bars; this returns `required(parent) - 1` per chain level (recursive).
+fn source_chain_extra_bars(
+    data: &serde_json::Map<String, Value>,
+    plan_params: &BTreeMap<String, Value>,
+    depth: usize,
+) -> Result<usize, String> {
+    let Some(parent) = data.get("source_node").and_then(Value::as_object) else {
+        return Ok(0);
+    };
+    if depth >= 32 {
+        return Err("INDICATOR_SOURCE_CYCLE: 지표 입력 원천(source) 체인이 너무 깁니다".to_string());
+    }
+    let id = parent.get("indicator_id").and_then(Value::as_str).unwrap_or_default();
+    let output = parent.get("output").and_then(Value::as_str).unwrap_or("value");
+    let params = parent
+        .get("params")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| (key.clone(), crate::graph_runtime::interpreter::resolve_param_value(value, plan_params)))
+        .collect::<BTreeMap<_, _>>();
+    let own = requirements::builder(id, output, &params, 0)
+        .map_err(|err| format!("preroll requirement for {id}.{output}: {err:?}"))?
+        .bars as usize;
+    Ok(own.saturating_sub(1) + source_chain_extra_bars(parent, plan_params, depth + 1)?)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

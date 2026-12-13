@@ -4528,6 +4528,54 @@
     "rust:core-engine-rust/src/backtester/engine.rs:run_with_series"
    ],
    "manual": true
+  },
+  {
+   "id": "BT-77C-INVESTOR_FLOW_MARKET_UNSUPPORTED-preflight",
+   "form": "code",
+   "path": "preflight",
+   "reason": "INVESTOR_FLOW_MARKET_UNSUPPORTED: 투자자 수급 지표는 국내(KR) 시장 전용입니다.",
+   "error_code": "INVESTOR_FLOW_MARKET_UNSUPPORTED",
+   "message": "투자자 수급 지표(외국인·기관·개인 순매수)는 국내 시장 전용입니다. 미국 시장에서는 이 지표를 빼 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:historical_replay_unsupported_reason"
+   ],
+   "manual": true
+  },
+  {
+   "id": "BT-77C-INVESTOR_FLOW_UNAVAILABLE-job",
+   "form": "code",
+   "path": "job",
+   "reason": "INVESTOR_FLOW_UNAVAILABLE: 005930의 KIS 일별 투자자 수급(FHPTJ04160001) 데이터가 없습니다.",
+   "error_code": "INVESTOR_FLOW_UNAVAILABLE",
+   "message": "백테스트 실행 중 실패했습니다. 선택한 종목의 한투 일별 투자자 수급 자료가 없습니다. 수급 자료를 먼저 수집해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/series_loader.rs:build_graph_series"
+   ],
+   "manual": true
+  },
+  {
+   "id": "BT-77C-INVESTOR_FLOW_STALE-job",
+   "form": "code",
+   "path": "job",
+   "reason": "INVESTOR_FLOW_STALE: 005930",
+   "error_code": "INVESTOR_FLOW_STALE",
+   "message": "백테스트 실행 중 실패했습니다. 투자자 수급 자료가 백테스트 기간까지 갱신되지 않았습니다. 수급 자료를 다시 수집해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/series_loader.rs:build_graph_series"
+   ],
+   "manual": true
+  },
+  {
+   "id": "BT-77C-LEAN_INVESTOR_FLOW_UNSUPPORTED-preflight",
+   "form": "code",
+   "path": "preflight",
+   "reason": "LEAN_INVESTOR_FLOW_UNSUPPORTED: strategy.indicators.flow",
+   "error_code": "LEAN_INVESTOR_FLOW_UNSUPPORTED",
+   "message": "투자자 수급 지표는 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/strategy_support.py:collect_lean_unsupported_strategy_features"
+   ],
+   "manual": true
   }
  ]
 }

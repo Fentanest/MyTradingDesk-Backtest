@@ -58,12 +58,255 @@ fn value_as_f64(value: &Value) -> Option<f64> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParamKind {
+    Number,
+    Text,
+}
+
+thread_local! {
+    /// While `validate_indicator_params` probes `resolve_indicator`, every key the
+    /// resolver actually reads is recorded here, so the allowed-key table is the
+    /// resolver itself and cannot drift from it.
+    static PARAM_READS: std::cell::RefCell<Option<Vec<(String, ParamKind)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn record_read(name: &str, kind: ParamKind) {
+    PARAM_READS.with(|cell| {
+        if let Some(reads) = cell.borrow_mut().as_mut() {
+            reads.push((name.to_string(), kind));
+        }
+    });
+}
+
 fn param(params: &BTreeMap<String, Value>, name: &str, default: f64) -> f64 {
+    record_read(name, ParamKind::Number);
     params.get(name).and_then(value_as_f64).unwrap_or(default)
 }
 
 fn string_param<'a>(params: &'a BTreeMap<String, Value>, name: &str, default: &'a str) -> &'a str {
+    record_read(name, ParamKind::Text);
     params.get(name).and_then(Value::as_str).unwrap_or(default)
+}
+
+/// Single-series indicators that accept `source` (price field or another
+/// indicator's alias). Aliases routed through `resolve_indicator` (`ma`) are
+/// covered by canonicalising first.
+pub const SOURCE_CAPABLE_INDICATORS: &[&str] = &[
+    "sma", "ma", "ema", "dema", "tema", "hma", "kama", "alma", "lwma", "trima", "t3", "zlema",
+    "wma", "vidya", "rsi", "roc", "momentum", "std", "variance", "bollinger",
+];
+
+pub const BUILTIN_SOURCES: &[&str] =
+    &["close", "open", "high", "low", "volume", "hl2", "hlc3", "ohlc4"];
+
+fn supports_source(indicator_id: &str) -> bool {
+    SOURCE_CAPABLE_INDICATORS.contains(&indicator_id)
+        || matches!(indicator_id, "bb_upper" | "bb_middle" | "bb_lower" | "bb_percent_b" | "bb_bandwidth")
+}
+
+/// One indicator's input-source dependency for `validate_source_graph`.
+pub struct SourceDecl<'a> {
+    pub alias: &'a str,
+    pub source: Option<&'a str>,
+    pub indicator_id: &'a str,
+    /// Series coordinate (`target@timeframe`).
+    pub series: String,
+    /// True only when the node itself declares a series target/timeframe. A parent
+    /// used only as a `source` has none and inherits its child's series.
+    pub series_explicit: bool,
+    pub path: String,
+}
+
+pub fn is_builtin_source(source: &str) -> bool {
+    BUILTIN_SOURCES.contains(&source.trim().to_ascii_lowercase().as_str())
+}
+
+/// Rejects `source` aliases that name no indicator, cross series coordinates, or
+/// form a cycle (`A -> A`, `A -> B -> A`).
+pub fn validate_source_graph(decls: &[SourceDecl]) -> Result<(), String> {
+    let find = |alias: &str| decls.iter().find(|decl| decl.alias == alias);
+    for decl in decls {
+        let Some(source) = decl.source.map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        if is_builtin_source(source) {
+            continue;
+        }
+        let Some(parent) = find(source) else {
+            return Err(format!(
+                "INDICATOR_SOURCE_INVALID: {}.source: 지표 '{}'의 입력 원천 '{source}'을(를) 찾을 수 없습니다",
+                decl.path, decl.alias
+            ));
+        };
+        if matches!(parent.indicator_id, "beta" | "alpha") {
+            return Err(format!(
+                "INDICATOR_SOURCE_INVALID: {}.source: 지표 '{}'의 입력 원천 '{source}'은(는) 벤치마크 지표({})라 사용할 수 없습니다",
+                decl.path, decl.alias, parent.indicator_id
+            ));
+        }
+        if parent.series_explicit && parent.series != decl.series {
+            return Err(format!(
+                "INDICATOR_SOURCE_INVALID: {}.source: 지표 '{}'의 입력 원천 '{source}'은(는) 다른 종목·시간봉 계열({} ≠ {})이라 사용할 수 없습니다",
+                decl.path, decl.alias, parent.series, decl.series
+            ));
+        }
+    }
+    for decl in decls {
+        let mut chain = vec![decl.alias];
+        let mut current = decl;
+        while let Some(source) = current.source.map(str::trim).filter(|s| !s.is_empty() && !is_builtin_source(s)) {
+            let Some(next) = find(source) else { break };
+            if chain.contains(&next.alias) {
+                chain.push(next.alias);
+                return Err(format!(
+                    "INDICATOR_SOURCE_CYCLE: 지표 입력 원천(source) 순환 참조가 감지되었습니다: {}",
+                    chain.join(" -> ")
+                ));
+            }
+            chain.push(next.alias);
+            current = next;
+        }
+    }
+    Ok(())
+}
+
+/// Output names `resolve_indicator` accepts for `indicator_id` besides `value`.
+fn extra_outputs(indicator_id: &str) -> &'static [&'static str] {
+    match indicator_id {
+        "price_source" => &["close", "price", "open", "high", "low", "volume", "change"],
+        "macd" | "ppo" => &["signal", "histogram"],
+        "kst" | "tsi" | "kvo" => &["signal"],
+        "adx" => &["plus_di", "minus_di"],
+        "stochrsi" => &["k", "d"],
+        "bollinger" => &["upper", "middle", "lower", "percent_b", "bandwidth"],
+        "keltner" | "accbands" => &["upper", "middle", "lower"],
+        "supertrend" => &["direction"],
+        "foreign_net_buy" | "inst_net_buy" | "retail_net_buy" => &["qty", "consecutive_days"],
+        "stochastic" | "stoch" => &["k", "d"],
+        "aroon" => &["aroon_up", "up", "aroon_down", "down"],
+        "donchian" => &["upper", "lower"],
+        "vortex" => &["plus_vi", "minus_vi"],
+        "pivot" => &["high", "low"],
+        "ichimoku" => &["tenkan", "kijun", "senkou_a", "senkou_b", "chikou"],
+        "regression" => &["slope", "intercept"],
+        "ma_gap_pct" => &["gap_pct", "change_pct"],
+        "opening_range" => &["high", "low", "mid", "range_pct"],
+        "time_window_guard" => &["allow_entry", "force_exit", "overnight_allowed"],
+        "rsi_regime" | "macd_divergence" | "rsi_divergence" | "stochastic_divergence"
+        | "higher_tf_rsi_regime" => &["bull", "bear"],
+        "adaptive_exit" => &["trail_level", "inhibit_exit", "allow_exit", "overheat_exit", "bull_mode", "trail_pct"],
+        "supercycle_regime" => &["active", "score"],
+        "recent_extrema_band" => &["high_ref", "low_ref", "high_trigger", "low_trigger"],
+        _ => &[],
+    }
+}
+
+/// Fail-closed check of builder-authored indicator parameters against exactly
+/// the keys/types `resolve_indicator` reads. Unknown keys (typos) and values that
+/// cannot be read as the declared type are rejected instead of silently falling
+/// back to defaults. `allow_param_refs` lets `$name` strings pass the type check
+/// (keys are still checked) for pre-substitution validation.
+pub fn validate_indicator_params(
+    indicator_id: &str,
+    output: &str,
+    params: &BTreeMap<String, Value>,
+    path: &str,
+    allow_param_refs: bool,
+) -> Result<(), String> {
+    if params.is_empty() {
+        return Ok(());
+    }
+    // Probe every output and the string-selected branches so keys read only by
+    // some branch (rsi_regime bear_ceiling, other_side_percent, ...) are allowed.
+    let mut outputs: Vec<&str> = vec![output, "value"];
+    outputs.extend_from_slice(extra_outputs(indicator_id));
+    let overrides: &[(&str, &str)] = &[
+        ("", ""),
+        ("other_side_mode", "absolute"),
+        ("anchor_side", "low"),
+        ("source", "high"),
+        ("source", "low"),
+        ("direction", "down"),
+    ];
+    let mut reads: Vec<(String, ParamKind)> = Vec::new();
+    PARAM_READS.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+    let mut known = false;
+    for out in &outputs {
+        for (key, value) in overrides {
+            let mut probe = BTreeMap::new();
+            if !key.is_empty() {
+                probe.insert((*key).to_string(), Value::String((*value).to_string()));
+            }
+            if resolve_indicator(indicator_id, out, &probe).is_some() {
+                known = true;
+            }
+        }
+    }
+    PARAM_READS.with(|cell| {
+        if let Some(found) = cell.borrow_mut().take() {
+            reads = found;
+        }
+    });
+    if !known {
+        return Ok(());
+    }
+    if supports_source(indicator_id) {
+        reads.push(("source".to_string(), ParamKind::Text));
+    }
+    let mut allowed: Vec<String> = reads.iter().map(|(name, _)| name.clone()).collect();
+    allowed.sort();
+    allowed.dedup();
+    for (key, value) in params {
+        let Some((_, kind)) = reads.iter().find(|(name, _)| name == key) else {
+            return Err(format!(
+                "UNKNOWN_EXECUTION_KEY: {path}.{key}: 지표 '{indicator_id}'에 정의되지 않은 파라미터 '{key}'입니다 (허용: {})",
+                if allowed.is_empty() { "없음".to_string() } else { allowed.join(", ") }
+            ));
+        };
+        let is_ref = allow_param_refs && value.as_str().is_some_and(|text| text.trim_start().starts_with('$'));
+        if is_ref {
+            continue;
+        }
+        let invalid = |need: &str| {
+            Err(format!(
+                "INDICATOR_PARAMETER_INVALID: {path}.{key}: 지표 '{indicator_id}' 파라미터 '{key}' 값이 올바르지 않습니다 ({need})"
+            ))
+        };
+        match kind {
+            ParamKind::Number => {
+                let ok = match value {
+                    Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
+                    Value::String(text) => text.trim().parse::<f64>().is_ok_and(f64::is_finite),
+                    Value::Bool(_) => key == "allow_overnight",
+                    _ => false,
+                };
+                if !ok {
+                    return invalid("숫자가 필요합니다");
+                }
+            }
+            ParamKind::Text => {
+                let Some(text) = value.as_str() else {
+                    return invalid("문자열이 필요합니다");
+                };
+                let lowered = text.to_ascii_lowercase();
+                let allowed_values: Option<&[&str]> = match key.as_str() {
+                    "direction" => Some(&["up", "down"]),
+                    "anchor_side" => Some(&["high", "low"]),
+                    "other_side_mode" => Some(&["ratio", "absolute"]),
+                    _ => None,
+                };
+                if let Some(values) = allowed_values {
+                    if !values.contains(&lowered.as_str()) {
+                        return invalid(&format!("허용 값: {}", values.join("|")));
+                    }
+                }
+                if key == "source" && text.trim().is_empty() {
+                    return invalid("입력 원천이 비어 있습니다");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve one builder-authored indicator to the exact operand understood by
@@ -82,6 +325,12 @@ pub fn resolve_indicator(
     // Runtime-native aliases remain valid authoring inputs. Route them back
     // through the same builder mapping instead of maintaining a second table.
     let alias = match indicator_id {
+        "foreign_net_buy_qty" => Some(("foreign_net_buy", "qty")),
+        "foreign_net_buy_consecutive" => Some(("foreign_net_buy", "consecutive_days")),
+        "inst_net_buy_qty" => Some(("inst_net_buy", "qty")),
+        "inst_net_buy_consecutive" => Some(("inst_net_buy", "consecutive_days")),
+        "retail_net_buy_qty" => Some(("retail_net_buy", "qty")),
+        "retail_net_buy_consecutive" => Some(("retail_net_buy", "consecutive_days")),
         "kvo_signal" => Some(("kvo", "signal")),
         "adx_plus_di" => Some(("adx", "plus_di")),
         "adx_minus_di" => Some(("adx", "minus_di")),
@@ -140,31 +389,7 @@ pub fn resolve_indicator(
         return resolve_indicator(builder_id, if output == "value" { builder_output } else { output }, params);
     }
 
-    if output != "value" && !match indicator_id {
-        "price_source" => matches!(output, "close" | "price" | "open" | "high" | "low" | "volume" | "change"),
-        "macd" | "ppo" => matches!(output, "signal" | "histogram"),
-        "kst" | "tsi" | "kvo" => output == "signal",
-        "adx" => matches!(output, "plus_di" | "minus_di"),
-        "stochrsi" => matches!(output, "k" | "d"),
-        "bollinger" => matches!(output, "upper" | "middle" | "lower" | "percent_b" | "bandwidth"),
-        "keltner" | "accbands" => matches!(output, "upper" | "middle" | "lower"),
-        "supertrend" => output == "direction",
-        "stochastic" | "stoch" => matches!(output, "k" | "d"),
-        "aroon" => matches!(output, "aroon_up" | "up" | "aroon_down" | "down"),
-        "donchian" => matches!(output, "upper" | "lower"),
-        "vortex" => matches!(output, "plus_vi" | "minus_vi"),
-        "pivot" => matches!(output, "high" | "low"),
-        "ichimoku" => matches!(output, "tenkan" | "kijun" | "senkou_a" | "senkou_b" | "chikou"),
-        "regression" => matches!(output, "slope" | "intercept"),
-        "ma_gap_pct" => matches!(output, "gap_pct" | "change_pct"),
-        "opening_range" => matches!(output, "high" | "low" | "mid" | "range_pct"),
-        "time_window_guard" => matches!(output, "allow_entry" | "force_exit" | "overnight_allowed"),
-        "rsi_regime" | "macd_divergence" | "rsi_divergence" | "stochastic_divergence" | "higher_tf_rsi_regime" => matches!(output, "bull" | "bear"),
-        "adaptive_exit" => matches!(output, "trail_level" | "inhibit_exit" | "allow_exit" | "overheat_exit" | "bull_mode" | "trail_pct"),
-        "supercycle_regime" => matches!(output, "active" | "score"),
-        "recent_extrema_band" => matches!(output, "high_ref" | "low_ref" | "high_trigger" | "low_trigger"),
-        _ => false,
-    } { return None; }
+    if output != "value" && !extra_outputs(indicator_id).contains(&output) { return None; }
     let resolved = match indicator_id {
         // G2-1: moving averages and baseline oscillators.
         "sma" => ResolvedIndicator::new("ma", vec![param(params, "period", 20.0)]),
@@ -272,6 +497,14 @@ pub fn resolve_indicator(
         "volume_sma" => ResolvedIndicator::new("volume_sma", vec![param(params, "period", 20.0)]),
         "volume_ema" => ResolvedIndicator::new("volume_ema", vec![param(params, "period", 20.0)]),
         "turnover" => ResolvedIndicator::new("turnover", vec![param(params, "period", 1.0)]),
+        "foreign_net_buy" | "inst_net_buy" | "retail_net_buy" => {
+            let name = match output {
+                "qty" => format!("{indicator_id}_qty"),
+                "consecutive_days" => format!("{indicator_id}_consecutive"),
+                _ => indicator_id.to_string(),
+            };
+            ResolvedIndicator::new(&name, vec![param(params, "period", 1.0)])
+        }
         "session_vwap" => ResolvedIndicator::new("session_vwap", vec![]),
         "volume_ratio" => ResolvedIndicator::new(
             "volume_ratio",

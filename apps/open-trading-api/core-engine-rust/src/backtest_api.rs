@@ -183,6 +183,9 @@ pub(crate) fn historical_replay_unsupported_reason(
     market: &str,
 ) -> Option<String> {
     if let Some(plan) = plan {
+        if market.eq_ignore_ascii_case("us") && graph_runtime::model::plan_uses_investor_flow(plan) {
+            return Some(graph_runtime::model::INVESTOR_FLOW_MARKET_UNSUPPORTED.to_string());
+        }
         if let Err(error) = backtester::validate_series_targets(plan, base_timeframe, market) {
             return Some(error);
         }
@@ -1976,7 +1979,7 @@ mod tests {
                 assert_eq!(indicator.data["params"]["period"], values["p"]);
                 if name.starts_with("F03") {
                     assert_eq!(indicator.data["indicator_id"], json!("ema"));
-                    assert_eq!(indicator.data["params"]["nested"], json!([42, {"enabled": false}]));
+                    assert_eq!(plan.state_defaults["nested_check"], json!([42, {"enabled": false}]));
                     assert_eq!(indicator.data["series_timeframe"], json!("15m"));
                     let (resolved, _) = crate::param_resolution::resolve(&doc, &values).unwrap();
                     assert_eq!(resolved.strategy.entry.unwrap().conditions[0].value.as_ref().unwrap().as_i64(), Some(42));
@@ -2556,3 +2559,6 @@ mod response_tests {
 #[cfg(test)]
 #[path = "backtest_api/series_target_tests.rs"]
 mod series_target_tests;
+#[cfg(test)]
+#[path = "backtest_api/investor_flow_tests.rs"]
+mod investor_flow_tests;

@@ -483,12 +483,23 @@ export function IndicatorSelector({
                                       }
                                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                                     >
-                                      <RefNoteOption location={`strategy.indicators[].params.${param.name}`} value={ind.params[param.name] ?? param.default} known={param.options.map((opt) => String(opt.value))} runtimeParams={runtimeParams} />
+                                      <RefNoteOption location={`strategy.indicators[].params.${param.name}`} value={ind.params[param.name] ?? param.default} known={[...param.options.map((opt) => String(opt.value)), ...(param.name === "source" ? selectedIndicators.filter((other) => other.id !== ind.id && other.alias).map((other) => String(other.alias)) : [])]} runtimeParams={runtimeParams} />
                                       {param.options.map((opt) => (
                                         <option key={opt.value} value={opt.value}>
                                           {opt.label}
                                         </option>
                                       ))}
+                                      {param.name === "source" && (
+                                        <optgroup label="다른 지표 (지표 위 지표)">
+                                          {selectedIndicators
+                                            .filter((other) => other.id !== ind.id && other.alias)
+                                            .map((other) => (
+                                              <option key={other.alias} value={other.alias}>
+                                                {other.alias} ({other.indicatorId})
+                                              </option>
+                                            ))}
+                                        </optgroup>
+                                      )}
                                     </select>
                                   ) : param.name === "direction" ? (
                                     <select

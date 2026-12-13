@@ -486,6 +486,32 @@ class IndicatorValidator:
         },
     }
     
+    # `source`(입력 원천)를 받는 단일 계열 지표. Rust `indicator_map::SOURCE_CAPABLE_INDICATORS` 와 같다.
+    SOURCE_CAPABLE_INDICATORS = (
+        "sma", "ma", "ema", "dema", "tema", "hma", "kama", "alma", "lwma", "trima",
+        "t3", "zlema", "wma", "vidya", "rsi", "roc", "momentum", "std", "variance", "bollinger",
+    )
+    BUILTIN_SOURCES = ("close", "open", "high", "low", "volume", "hl2", "hlc3", "ohlc4")
+
+    @classmethod
+    def allowed_param_keys(cls, indicator_id: str) -> set:
+        """등록부·특수 규칙·초기화 템플릿이 실제로 읽는 파라미터 키 전체."""
+        import re
+
+        keys: set = set()
+        info = INDICATOR_REGISTRY.get(indicator_id)
+        if info is not None:
+            keys.update(info.params)
+            for template in (info.init_template, info.value_template or "", *info.outputs.values()):
+                keys.update(re.findall(r"\{(\w+)\}", template))
+            keys.discard("name")
+        special = cls.LEAN_SPECIAL_RULES.get(indicator_id, {})
+        keys.update(special.get("params", []))
+        keys.update(re.findall(r"\{(\w+)\}", special.get("init_template", "")))
+        if indicator_id in cls.SOURCE_CAPABLE_INDICATORS:
+            keys.add("source")
+        return keys
+
     @classmethod
     def resolve_params(cls, indicator_id: str, params: dict[str, Any]) -> dict[str, Any]:
         """Reuse existing custom-generator defaults verified against Rust.
@@ -695,6 +721,30 @@ class IndicatorValidator:
         
         params = cls.resolve_params(indicator_id, params)
 
+        # 1b. 정의되지 않은 키(오타)는 기본값으로 조용히 대체하지 않고 거절한다.
+        allowed_keys = cls.allowed_param_keys(indicator_id)
+        for key in params:
+            if key not in allowed_keys:
+                errors.append(ValidationError(
+                    indicator_id=indicator_id,
+                    param_name=key,
+                    message=(
+                        f"UNKNOWN_EXECUTION_KEY: 지표 '{indicator_id}'에 정의되지 않은 파라미터 "
+                        f"'{key}'입니다 (허용: {', '.join(sorted(allowed_keys)) or '없음'})"
+                    ),
+                ))
+        if errors:
+            return ValidationResult(is_valid=False, errors=errors, warnings=warnings)
+        if 'source' in params and (not isinstance(params['source'], str) or not params['source'].strip()):
+            errors.append(ValidationError(
+                indicator_id=indicator_id,
+                param_name='source',
+                message=(
+                    f"INDICATOR_PARAMETER_INVALID: 지표 '{indicator_id}' 파라미터 'source' 값이 올바르지 않습니다 "
+                    "(비어 있지 않은 문자열이 필요합니다)"
+                ),
+            ))
+
         # 2. Defaults absent from the verified generator still require a value.
         required_params = indicator_info.params
         for param_name in required_params:
@@ -712,11 +762,22 @@ class IndicatorValidator:
                 
                 # 타입 검증
                 expected_type = rule["type"]
-                if not isinstance(param_value, (expected_type, int if expected_type == float else type(None))):
+                numeric_rule = expected_type in (int, float)
+                is_bool_ok = param_name == "allow_overnight"
+                if (
+                    param_value is None
+                    or (numeric_rule and isinstance(param_value, bool) and not is_bool_ok)
+                    or (numeric_rule and isinstance(param_value, float) and param_value != param_value)
+                    or not isinstance(param_value, (expected_type, int if expected_type == float else type(None)))
+                ):
                     errors.append(ValidationError(
                         indicator_id=indicator_id,
                         param_name=param_name,
-                        message=f"타입 오류: {expected_type.__name__} 예상, {type(param_value).__name__} 받음",
+                        message=(
+                            f"INDICATOR_PARAMETER_INVALID: 지표 '{indicator_id}' 파라미터 '{param_name}' 값이 올바르지 않습니다 "
+                            f"({'숫자' if numeric_rule else '문자열'}가 필요합니다: {expected_type.__name__} 예상, "
+                            f"{type(param_value).__name__} 받음)"
+                        ),
                         expected=expected_type.__name__,
                         actual=type(param_value).__name__,
                     ))

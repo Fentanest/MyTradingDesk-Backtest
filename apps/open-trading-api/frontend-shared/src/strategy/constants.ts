@@ -41,6 +41,23 @@ export const DAILY_MOVING_AVERAGE_LIMIT_REASON = "실행 시 확보 봉 수로 �
 // Indicator Definitions (80 indicators)
 // ============================================================
 
+const INDICATOR_SOURCE_PARAM = {
+  name: "source",
+  type: "string" as const,
+  default: "close",
+  description: "입력 원천: 가격 필드(close/open/high/low/volume/hl2/hlc3/ohlc4) 또는 다른 지표 별칭",
+  options: [
+    { value: "close", label: "종가 (close)" },
+    { value: "open", label: "시가 (open)" },
+    { value: "high", label: "고가 (high)" },
+    { value: "low", label: "저가 (low)" },
+    { value: "volume", label: "거래량 (volume)" },
+    { value: "hl2", label: "중간가 (H+L)/2" },
+    { value: "hlc3", label: "대표가 (H+L+C)/3" },
+    { value: "ohlc4", label: "평균가 (O+H+L+C)/4" },
+  ],
+};
+
 const INDICATOR_CATALOG: IndicatorDefinition[] = [
   // ============================================================
   // Moving Averages (14)
@@ -51,7 +68,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "단순 이동평균",
     category: "moving_average",
     description: "주어진 기간의 단순 평균",
-    params: [{ name: "period", type: "number", default: 20, min: 1, max: 500 }],
+    params: [
+      { name: "period", type: "number", default: 20, min: 1, max: 500 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -61,7 +81,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "지수 이동평균",
     category: "moving_average",
     description: "최근 데이터에 더 큰 가중치를 부여하는 이동평균",
-    params: [{ name: "period", type: "number", default: 20, min: 1, max: 500 }],
+    params: [
+      { name: "period", type: "number", default: 20, min: 1, max: 500 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -71,7 +94,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "이중 지수 이동평균",
     category: "moving_average",
     description: "EMA의 지연을 줄인 이동평균",
-    params: [{ name: "period", type: "number", default: 20, min: 1, max: 500 }],
+    params: [
+      { name: "period", type: "number", default: 20, min: 1, max: 500 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -81,7 +107,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "삼중 지수 이동평균",
     category: "moving_average",
     description: "DEMA보다 더 지연을 줄인 이동평균",
-    params: [{ name: "period", type: "number", default: 20, min: 1, max: 500 }],
+    params: [
+      { name: "period", type: "number", default: 20, min: 1, max: 500 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -91,7 +120,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "헐 이동평균",
     category: "moving_average",
     description: "노이즈를 줄이면서 빠른 반응을 보이는 이동평균",
-    params: [{ name: "period", type: "number", default: 20, min: 1, max: 500 }],
+    params: [
+      { name: "period", type: "number", default: 20, min: 1, max: 500 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -101,7 +133,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "카우프만 적응형",
     category: "moving_average",
     description: "시장 변동성에 따라 민감도가 조절되는 이동평균",
-    params: [{ name: "period", type: "number", default: 10, min: 1, max: 500 }],
+    params: [
+      { name: "period", type: "number", default: 10, min: 1, max: 500 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -115,6 +150,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
       { name: "period", type: "number", default: 9, min: 1, max: 500 },
       { name: "sigma", type: "number", default: 6, min: 0.1, max: 20 },
       { name: "offset", type: "number", default: 0.85, min: 0, max: 1, step: 0.05 },
+      INDICATOR_SOURCE_PARAM,
     ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
@@ -125,7 +161,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "선형 가중 이동평균",
     category: "moving_average",
     description: "최근 데이터에 선형적으로 큰 가중치를 부여",
-    params: [{ name: "period", type: "number", default: 20, min: 1, max: 500 }],
+    params: [
+      { name: "period", type: "number", default: 20, min: 1, max: 500 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -135,7 +174,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "삼각 이동평균",
     category: "moving_average",
     description: "중간 데이터에 더 큰 가중치를 부여하는 이동평균",
-    params: [{ name: "period", type: "number", default: 20, min: 1, max: 500 }],
+    params: [
+      { name: "period", type: "number", default: 20, min: 1, max: 500 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -148,6 +190,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     params: [
       { name: "period", type: "number", default: 10, min: 1, max: 500 },
       { name: "volume_factor", type: "number", default: 0.7, min: 0, max: 1, step: 0.1 },
+      INDICATOR_SOURCE_PARAM,
     ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
@@ -158,7 +201,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "제로 래그 EMA",
     category: "moving_average",
     description: "지연을 최소화한 지수 이동평균",
-    params: [{ name: "period", type: "number", default: 20, min: 1, max: 500 }],
+    params: [
+      { name: "period", type: "number", default: 20, min: 1, max: 500 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -168,7 +214,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "와일더 이동평균 (RMA)",
     category: "moving_average",
     description: "RSI·ATR에서 사용되는 와일더 평활 이동평균 (선형 가중 이동평균은 lwma)",
-    params: [{ name: "period", type: "number", default: 14, min: 1, max: 500 }],
+    params: [
+      { name: "period", type: "number", default: 14, min: 1, max: 500 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -188,7 +237,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "VIDYA",
     category: "moving_average",
     description: "변동 지수 동적 평균",
-    params: [{ name: "period", type: "number", default: 14, min: 1, max: 500 }],
+    params: [
+      { name: "period", type: "number", default: 14, min: 1, max: 500 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -219,7 +271,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "RSI",
     category: "oscillator",
     description: "상대강도지수 (0-100)",
-    params: [{ name: "period", type: "number", default: 14, min: 1, max: 100 }],
+    params: [
+      { name: "period", type: "number", default: 14, min: 1, max: 100 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -302,7 +357,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "모멘텀",
     category: "oscillator",
     description: "가격 변화율 (백분율)",
-    params: [{ name: "period", type: "number", default: 10, min: 1, max: 100 }],
+    params: [
+      { name: "period", type: "number", default: 10, min: 1, max: 100 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -312,7 +370,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "변화율",
     category: "oscillator",
     description: "가격 변화율",
-    params: [{ name: "period", type: "number", default: 10, min: 1, max: 100 }],
+    params: [
+      { name: "period", type: "number", default: 10, min: 1, max: 100 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -762,6 +823,48 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     defaultOutput: "value",
   },
   {
+    id: "foreign_net_buy",
+    name: "Foreign Net Buy",
+    nameKo: "외국인 순매수 (국장)",
+    category: "volume",
+    description: "국내(KR) KIS 일별 외국인 순매수 금액(백만원)·수량(주)·연속 순매수 일수 (미국 미지원)",
+    params: [{ name: "period", type: "number", default: 1, min: 1, max: 60 }],
+    outputs: [
+      { id: "value", name: "순매수 금액(백만원)" },
+      { id: "qty", name: "순매수 수량(주)" },
+      { id: "consecutive_days", name: "연속 순매수 일수" },
+    ],
+    defaultOutput: "value",
+  },
+  {
+    id: "inst_net_buy",
+    name: "Institution Net Buy",
+    nameKo: "기관 순매수 (국장)",
+    category: "volume",
+    description: "국내(KR) KIS 일별 기관 순매수 금액(백만원)·수량(주)·연속 순매수 일수 (미국 미지원)",
+    params: [{ name: "period", type: "number", default: 1, min: 1, max: 60 }],
+    outputs: [
+      { id: "value", name: "순매수 금액(백만원)" },
+      { id: "qty", name: "순매수 수량(주)" },
+      { id: "consecutive_days", name: "연속 순매수 일수" },
+    ],
+    defaultOutput: "value",
+  },
+  {
+    id: "retail_net_buy",
+    name: "Retail Net Buy",
+    nameKo: "개인 순매수 (국장)",
+    category: "volume",
+    description: "국내(KR) KIS 일별 개인 순매수 금액(백만원)·수량(주)·연속 순매수 일수 (미국 미지원)",
+    params: [{ name: "period", type: "number", default: 1, min: 1, max: 60 }],
+    outputs: [
+      { id: "value", name: "순매수 금액(백만원)" },
+      { id: "qty", name: "순매수 수량(주)" },
+      { id: "consecutive_days", name: "연속 순매수 일수" },
+    ],
+    defaultOutput: "value",
+  },
+  {
     id: "volume_ratio",
     name: "Volume Ratio",
     nameKo: "거래량 비율",
@@ -1081,6 +1184,7 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     params: [
       { name: "period", type: "number", default: 20, min: 1, max: 100 },
       { name: "std", type: "number", default: 2, min: 0.5, max: 5, step: 0.5 },
+      INDICATOR_SOURCE_PARAM,
     ],
     outputs: [
       { id: "upper", name: "상단" },
@@ -1127,7 +1231,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "표준편차",
     category: "volatility",
     description: "표준편차",
-    params: [{ name: "period", type: "number", default: 20, min: 1, max: 100 }],
+    params: [
+      { name: "period", type: "number", default: 20, min: 1, max: 100 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },
@@ -1137,7 +1244,10 @@ const INDICATOR_CATALOG: IndicatorDefinition[] = [
     nameKo: "분산",
     category: "volatility",
     description: "분산",
-    params: [{ name: "period", type: "number", default: 20, min: 1, max: 100 }],
+    params: [
+      { name: "period", type: "number", default: 20, min: 1, max: 100 },
+      INDICATOR_SOURCE_PARAM,
+    ],
     outputs: [{ id: "value", name: "값" }],
     defaultOutput: "value",
   },

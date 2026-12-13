@@ -385,21 +385,12 @@ pub fn resolve_series_with_context(
             let volume: Vec<f64> = candles.iter().map(|c| c.volume).collect();
             let p = |i: usize| params.get(i).copied().unwrap_or(0.0) as usize;
             let pf = |i: usize| params.get(i).copied().unwrap_or(0.0);
-            match name.to_lowercase().as_str() {
-                "ma" | "sma" => indicators::sma(&close, p(0)),
-                "ema" => indicators::ema(&close, p(0)),
-                "alma" => indicators::alma(&close, p(0), params.get(1).copied().unwrap_or(6.0), params.get(2).copied().unwrap_or(0.85)),
-                "dema" => indicators::dema(&close, p(0)),
-                "tema" => indicators::tema(&close, p(0)),
-                "t3" => indicators::t3(&close, p(0), params.get(1).copied().unwrap_or(0.7)),
-                "hma" => indicators::hma(&close, p(0)),
-                "lwma" => indicators::lwma(&close, p(0)),
-                "trima" => indicators::trima(&close, p(0)),
-                "wma" => indicators::wma(&close, p(0)),
-                "kama" => indicators::kama(&close, p(0)),
-                "vidya" => indicators::vidya(&close, p(0)),
+            let lowered = name.to_lowercase();
+            if let Some(series) = indicators::single_series_indicator(lowered.as_str(), params, &close) {
+                return series;
+            }
+            match lowered.as_str() {
                 "frama" => indicators::frama(candles, p(0)),
-                "zlema" => indicators::zlema(&close, p(0)),
                 "ao" => indicators::ao(candles, p(0), p(1)),
                 "bop" => indicators::bop(candles),
                 "cmo" => indicators::cmo(&close, p(0)),
@@ -417,17 +408,9 @@ pub fn resolve_series_with_context(
                 selected @ ("tsi" | "tsi_signal") => indicators::tsi(&close, p(0), p(1), p(2), selected == "tsi_signal"),
                 "ultosc" => indicators::ultosc(candles, [p(0), p(1), p(2)]),
                 selected @ ("regression" | "regression_slope" | "regression_intercept") => indicators::regression(&close, p(0), selected),
-                "rsi" => indicators::rsi(&close, p(0)),
-                "roc" | "returns" => indicators::roc(&close, p(0)),
-                "momentum" => indicators::momentum(&close, p(0)),
                 "macd" => indicators::macd(&close, p(0), p(1), p(2)).macd,
                 "macd_signal" => indicators::macd(&close, p(0), p(1), p(2)).signal,
                 "macd_hist" => indicators::macd(&close, p(0), p(1), p(2)).hist,
-                "bb_upper" => indicators::bbands(&close, p(0), pf(1)).upper,
-                "bb_middle" => indicators::bbands(&close, p(0), pf(1)).middle,
-                "bb_lower" => indicators::bbands(&close, p(0), pf(1)).lower,
-                "bb_percent_b" => indicators::bb_percent_b(&close, p(0), pf(1)),
-                "bb_bandwidth" => indicators::bb_bandwidth(&close, p(0), pf(1)),
                 "atr" => indicators::atr(&high, &low, &close, p(0)),
                 "atr_trailing_stop" => {
                     indicators::atr_trailing_stop(candles, p(0), p(1).max(1), pf(2), p(3).max(1))
@@ -448,8 +431,6 @@ pub fn resolve_series_with_context(
                 "ibs" => indicators::ibs(&high, &low, &close),
                 "vwap" => indicators::vwap(candles, p(0)),
                 "session_vwap" => indicators::session_vwap_with_context(candles, ctx),
-                "std" => indicators::stddev(&close, p(0)),
-                "variance" => indicators::variance(&close, p(0)),
                 "disparity" => indicators::disparity(&close, p(0)),
                 "apo" => indicators::apo(&close, p(0), p(1)),
                 "midpoint" => indicators::midpoint(&close, p(0)),

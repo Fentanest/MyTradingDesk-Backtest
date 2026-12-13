@@ -4352,6 +4352,7 @@ pub(crate) fn graph_plan_requires_external_series(
         .into_iter()
         .any(|series_ref| !(series_ref.target == "self" && series_ref.timeframe == normalized_base))
         || !collect_runtime_benchmark_requests(plan, &normalized_base).is_empty()
+        || graph_runtime::model::plan_uses_investor_flow(plan)
 }
 
 #[cfg(test)]

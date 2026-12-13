@@ -13,12 +13,15 @@ strategy:
     enabled: {type: boolean, default: true}
     tf: {type: string, default: context}
     offset: {type: number, default: 0}
+  state:
+    variables:
+      - name: nested_check
+        initial_value: [$params.threshold, {enabled: $enabled}]
   indicators:
     - id: $kind
       alias: ma
       params:
         period: $p
-        nested: [$params.threshold, {enabled: $enabled}]
   entry:
     logic: AND
     conditions:
