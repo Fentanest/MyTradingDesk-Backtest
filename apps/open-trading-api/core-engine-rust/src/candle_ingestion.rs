@@ -3138,10 +3138,20 @@ pub async fn registration_handler(
 
         physical_id: None,
         identity_map_revision: None,};
-    body.validate_required_range(&key)
-        .and_then(|end| state
-        .candle_ingestion
-        .register_required(key, "user_registration", body.required_start_ts, end))
+    // BT #124: register_required may audit canonical files (a same-coordinate
+    // commit can make that wait up to 2s); keep it off the Tokio worker thread.
+    let registered = match body.validate_required_range(&key) {
+        Ok(end) => {
+            let service = state.candle_ingestion.clone();
+            let start = body.required_start_ts;
+            tokio::task::spawn_blocking(move || service.register_required(key, "user_registration", start, end))
+                .await
+                .map_err(|error| anyhow!("registration task failed: {error}"))
+                .and_then(|result| result)
+        }
+        Err(error) => Err(error),
+    };
+    registered
         .and_then(|(request_id, duplicate)| {
             if !duplicate {
                 state.candle_ingestion.start(&ControlScope {
@@ -3250,15 +3260,17 @@ pub async fn integrity_recollection_handler(
             Json(json!({"error": "integrity recollection start exceeds end"})),
         ));
     }
-    let (request_id, duplicate) = state
-        .candle_ingestion
-        .register_required(
-            key.clone(),
-            "integrity_recollection",
-            Some(start),
-            Some(end),
-        )
-        .map_err(registration_error)?;
+    let (request_id, duplicate) = {
+        let service = state.candle_ingestion.clone();
+        let key = key.clone();
+        tokio::task::spawn_blocking(move || {
+            service.register_required(key, "integrity_recollection", Some(start), Some(end))
+        })
+        .await
+        .map_err(|error| anyhow!("registration task failed: {error}"))
+        .and_then(|result| result)
+        .map_err(registration_error)?
+    };
     let receipt_path = Path::new(&state.data_root)
         .join("diagnostics/candle-store/n1-recollection-imports")
         .join(format!("{request_id}.json"));
@@ -3322,12 +3334,13 @@ pub async fn store_miss_handler(
     State(state): State<Arc<EngineState>>,
     Json(body): Json<StoreMissBody>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    crate::historical_reader::submit_store_miss(
-        body.key,
-        body.required_start_ts,
-        body.required_end_ts,
-        state.candle_ingestion.as_ref(),
-    )
+    let service = state.candle_ingestion.clone();
+    let (key, start, end) = (body.key, body.required_start_ts, body.required_end_ts);
+    tokio::task::spawn_blocking(move || {
+        crate::historical_reader::submit_store_miss(key, start, end, service.as_ref())
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("store-miss task failed: {error}")}))))?
     .map(|request| {
         // Registration is idempotent: a retained failed request is not a new
         // runnable job. Report the current provider's exact request, without
@@ -10995,10 +11008,11 @@ mod tests {
 
     async fn bt124_completed_index_request(
         service: &CandleIngestionService,
+        key: IngestionKey,
         end: i64,
         source: &str,
     ) -> String {
-        let (id, _) = service.register_required(bt124_index_key(), source, None, Some(end)).unwrap();
+        let (id, _) = service.register_required(key, source, None, Some(end)).unwrap();
         let scope = ControlScope { request_id: Some(id.clone()), ..ControlScope::default() };
         service.start(&scope).unwrap();
         service.dispatch_next().unwrap().unwrap();
@@ -11044,6 +11058,13 @@ mod tests {
             .register_required(bt124_index_key(), "consumer_store_miss", None, Some(1_757_000_000)).unwrap();
         let index_request = service.snapshot().into_iter().find(|r| r.request_id == index_id).unwrap();
         let index_path = store_path(&root_str, &index_request.key, "001").unwrap();
+        // Completed request whose range the store_miss handler will widen, so
+        // register_required_inner really runs coverage_audit.
+        let mut widened_key = bt124_index_key();
+        widened_key.symbol = "002".into();
+        let widened_end = 1_757_000_000;
+        let widened_id = bt124_completed_index_request(&service, widened_key.clone(), widened_end, "consumer_store_miss").await;
+        let widened_path = store_path(&root_str, &widened_key, "002").unwrap();
         let state = Arc::new(offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1")));
         let Json(_) = status_handler(State(state.clone())).await;
         let after_status = bt124_threads_for(&index_path);
@@ -11052,6 +11073,18 @@ mod tests {
         let after_boundary = bt124_threads_for(&index_path);
         assert!(after_boundary.len() > after_status.len());
         assert!(after_boundary.iter().all(|tid| *tid != runtime_tid));
+
+        // store_miss_handler -> register_required_inner -> coverage_audit.
+        let before_miss = bt124_threads_for(&widened_path).len();
+        let miss: StoreMissBody = serde_json::from_value(json!({
+            "key": {"asset": "index_kr", "market": "krx", "symbol": "002", "timeframe": "D"},
+            "required_end_ts": widened_end + 7 * 86_400,
+        })).unwrap();
+        let (status, _) = store_miss_handler(State(state.clone()), Json(miss)).await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let miss_threads = bt124_threads_for(&widened_path);
+        assert!(miss_threads.len() > before_miss, "coverage_audit did not run: {widened_id}");
+        assert!(miss_threads.iter().all(|tid| *tid != runtime_tid));
     }
 
     #[tokio::test]
@@ -11060,7 +11093,7 @@ mod tests {
         let (root, service) = service("bt124-corrupt");
         let root_str = root.to_str().unwrap().to_string();
         let old_end = 1_757_000_000;
-        let id = bt124_completed_index_request(&service, old_end, "consumer_store_miss").await;
+        let id = bt124_completed_index_request(&service, bt124_index_key(), old_end, "consumer_store_miss").await;
         let request = service.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
 
         // a. Missing file is an empty store, not an error.
