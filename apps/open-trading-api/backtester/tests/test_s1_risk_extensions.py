@@ -7,7 +7,15 @@ from kis_backtest.core.risk_policy import lean_protect_ledger_path
 from kis_backtest.file import normalization as n
 from kis_backtest.file.schema import KisStrategyFile
 
-from tests.test_defaults_contract_l2 import doc
+ENTRY = {"logic": "AND", "conditions": [{"indicator": "close", "operator": "greater_than", "value": 1}]}
+
+
+def doc(risk=None) -> dict:
+    out = {"version": "1.2", "metadata": {"name": "t"}, "strategy": {"id": "t", "entry": ENTRY}}
+    if risk is not None:
+        out["risk"] = risk
+    return out
+
 
 ATR_STOP = {"enabled": True, "basis": "atr", "atr_period": 14, "atr_multiplier": 2}
 
