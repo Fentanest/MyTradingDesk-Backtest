@@ -47,6 +47,7 @@ func registerGatewayRoutes(app *fiber.App, deps *handlers.Deps, kisClient *kis.C
 	api := app.Group("/api")
 	handlers.RegisterMarketCalendarQuery(api, deps)
 	handlers.RegisterStrategies(api.Group("/strategies"), deps)
+	handlers.RegisterStrategySignalPreview(api, deps)
 	handlers.RegisterFiles(api.Group("/files"), deps)
 	handlers.RegisterSymbols(api.Group("/symbols"), deps)
 	handlers.RegisterSymbolMasterCollections(api, deps)

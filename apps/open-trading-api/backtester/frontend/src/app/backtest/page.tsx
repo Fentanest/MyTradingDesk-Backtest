@@ -72,6 +72,7 @@ import { FileDropZone } from "@/components/file";
 import { RecentBacktests } from "@/components/backtest/RecentBacktests";
 import { StockInput } from "@/components/symbols";
 import { CHART_COLORS, EquityChart } from "@/components/backtest";
+import { SignalPreviewPanel } from "@/components/charts/SignalPreviewPanel";
 import type {
   ChartDataPoint,
   SymbolCurveSeries,
@@ -2222,6 +2223,11 @@ export default function BacktestPage() {
             </div>
           )}
 
+          {result && activeYaml && !resultCollapsed && (
+            <div className="ds-card" data-testid="backtest-signal-preview">
+              <SignalPreviewPanel yaml={activeYaml} symbols={selectedStocks} initial={{ market, symbol: selectedStocks[0], timeframe: interval, startDate, endDate }} />
+            </div>
+          )}
           {/* 항상 존재하는 W5 거래 anchor: 결과 전에는 준비 상태, 거래 0건은
               명시적 empty state, 거래가 있으면 기존 접이식 표를 유지한다. */}
           <div

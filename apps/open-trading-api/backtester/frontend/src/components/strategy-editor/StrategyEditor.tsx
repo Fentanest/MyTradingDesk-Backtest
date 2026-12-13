@@ -16,6 +16,7 @@ import { MetadataEditor } from "./editors/MetadataEditor";
 import { EvaluationTriggerSelector } from "./editors/EvaluationTriggerSelector";
 import { GraphEditor } from "./GraphEditor";
 import { DefinitionEditor } from "./DefinitionEditor";
+import { SignalPreviewPanel } from "@/components/charts/SignalPreviewPanel";
 
 const tabs = [["timing","평가 시점"],["indicators","지표"],["entry","진입 조건"],["trading","보유 중 조건"],["exit","청산 조건"],["risk","위험 관리"],["metadata","전략 정보"],["graph","노드·연결"],["params","매개변수·상태"]] as const;
 type Tab = typeof tabs[number][0];
@@ -135,6 +136,7 @@ export function StrategyEditor() {
       {tab === "risk" && <RiskManager risk={state.risk} riskErrors={builder.riskErrors} onChange={builder.setRisk} positionSizing={state.positionSizing} onPositionSizingChange={builder.setPositionSizing} maxPositionSize={state.maxPositionSize} onMaxPositionSizeChange={builder.setMaxPositionSize} watchBot={state.watchBot} onWatchBotChange={builder.setWatchBot} />}
       {tab === "graph" && <GraphEditor state={state} onChange={builder.loadState} onDraftError={setFormError} />}{tab === "params" && <DefinitionEditor state={state} onChange={builder.loadState} onDraftError={setFormError} />}
       </fieldset>
+      <details><summary>차트 신호 미리보기</summary><SignalPreviewPanel yaml={yaml} disabled={busy || draft !== null || Boolean(formError)} /></details>
       <details><summary>YAML 보기·붙여넣기·내보내기</summary><p>폼에서 표현하지 못하는 항목은 원문에 보존합니다. YAML을 고친 뒤 적용하세요. 주석·공백은 편집 후 달라질 수 있습니다.</p><label>전략 YAML<textarea disabled={busy} className="se-yaml" spellCheck={false} rows={20} value={draft ?? yaml} onChange={e => setDraft(e.target.value)} /></label><div className="se-row"><button disabled={busy || draft === null} onClick={() => void open(draft!, artifact, false)}>YAML 적용</button><button disabled={draft === null} onClick={() => setDraft(null)}>YAML 수정 취소</button><button onClick={() => void copyOrExport(true)}>YAML 복사</button><button onClick={() => void copyOrExport(false)}>파일 내보내기</button></div></details>
       <div className="se-stack"><button className="ds-btn ds-btn--secondary" disabled={busy || draft !== null} onClick={() => void validate()}>저장 가능 여부 확인</button><p role="status">{check?.document ? check.document.valid ? "저장할 수 있습니다. 백테스트 설정에서 실행 가능 여부를 확인합니다." : "전략 내용을 확인해 주세요." : check?.execution?.status === "unavailable" ? "저장 가능 여부를 확인하지 못했습니다. 연결을 확인하고 다시 시도해 주세요." : "아직 확인하지 않았습니다."}</p>{(check?.document?.first_error || check?.execution?.first_error) && <details><summary>오류 상세</summary><pre>{JSON.stringify(check.document?.first_error ?? check.execution?.first_error, null, 2)}</pre></details>}</div>
     </div></div>
