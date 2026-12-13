@@ -4663,17 +4663,18 @@ mod tests {
         let (_fixture, owner, _root, path) = bt122_committed_store();
         check_readable(&path).unwrap();
         for single in [true, false] {
-            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let locked = std::sync::Arc::new(std::sync::Barrier::new(2));
             let holder = {
                 let owner = owner.clone();
+                let locked = locked.clone();
                 std::thread::spawn(move || {
                     let parser = owner.parse.lock().unwrap();
-                    locked_tx.send(()).unwrap();
+                    locked.wait();
                     std::thread::sleep(Duration::from_millis(10));
                     drop(parser);
                 })
             };
-            locked_rx.recv().unwrap();
+            locked.wait();
             if single {
                 check_readable(&path).unwrap();
             } else {
