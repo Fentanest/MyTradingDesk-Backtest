@@ -29,17 +29,17 @@
     },
     {
       "asset": "index_us", "market": "us", "symbol": "SPI@SPX", "label": "S&P 500",
-      "source": "ls:t3518", "timeframes": ["D", "W", "M", "15m"],
+      "source": "ls:t3518", "timeframes": ["D", "W", "M", "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"],
       "seed_depth_days": 3650, "cadence": "daily_at_16_00_et"
     },
     {
       "asset": "index_us", "market": "us", "symbol": "NAS@IXIC", "label": "NASDAQ Composite",
-      "source": "ls:t3518", "timeframes": ["D", "W", "M", "15m"],
+      "source": "ls:t3518", "timeframes": ["D", "W", "M", "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"],
       "seed_depth_days": 3650, "cadence": "daily_at_16_00_et"
     },
     {
       "asset": "index_us", "market": "us", "symbol": "DJI@DJI", "label": "Dow Jones Industrial Average",
-      "source": "ls:t3518", "timeframes": ["D", "W", "M", "15m"],
+      "source": "ls:t3518", "timeframes": ["D", "W", "M", "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"],
       "seed_depth_days": 3650, "cadence": "daily_at_16_00_et"
     },
     {

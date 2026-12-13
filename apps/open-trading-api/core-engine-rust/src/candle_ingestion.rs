@@ -1371,6 +1371,85 @@ impl CandleIngestionService {
         persist_locked(&self.path, &ledger)
     }
 
+    /// BT #116: advance one durable slot per due window for every shared
+    /// `index_kr`/`index_us` minute seed. A pause must leave both request state
+    /// and markers untouched so collection resumes normally after the latch is
+    /// cleared (D511).
+    pub(crate) fn promote_index_minute_schedules(
+        &self,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<usize> {
+        if crate::candle_store::collection_gate::paused(&self.data_root) {
+            return Ok(0);
+        }
+        let mut ledger = self.ledger.lock().unwrap();
+        let mut due = Vec::new();
+        for request in ledger.requests.iter() {
+            if request.request_source != "seed_manifest"
+                || !matches!(request.key.asset.as_str(), "index_kr" | "index_us")
+                || !is_index_minute_timeframe(&request.key.timeframe)
+            {
+                continue;
+            }
+            let promote = match request.state {
+                RequestState::New | RequestState::Completed => true,
+                RequestState::Failed => request
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| error.resumable),
+                RequestState::Queued
+                | RequestState::Running
+                | RequestState::Pausing
+                | RequestState::Paused => false,
+            };
+            if !promote {
+                continue;
+            }
+            let Some(slot) =
+                due_index_minute_slot(&request.key.asset, &request.key.timeframe, now)
+            else {
+                continue;
+            };
+            let marker_key = index_minute_marker_key(&request.key);
+            if ledger.promotion_markers.get(&marker_key) == Some(&slot) {
+                continue;
+            }
+            due.push((request.request_id.clone(), marker_key, slot));
+        }
+        if due.is_empty() {
+            return Ok(0);
+        }
+        let stamp = now.to_rfc3339();
+        let mut promoted = 0;
+        for (request_id, marker_key, slot) in due {
+            let Some(request) = ledger
+                .requests
+                .iter_mut()
+                .find(|request| request.request_id == request_id)
+            else {
+                continue;
+            };
+            if matches!(request.key.asset.as_str(), "index_kr")
+                || request.state == RequestState::New
+                || request.state == RequestState::Completed
+            {
+                request.checkpoint.cursor.clear();
+            }
+            request.state = RequestState::Queued;
+            request.error = None;
+            request.progress_percent = 0;
+            request.updated_at = stamp.clone();
+            ledger.promotion_markers.insert(marker_key, slot);
+            promoted += 1;
+        }
+        if promoted == 0 {
+            return Ok(0);
+        }
+        ledger.wake_pending = true;
+        persist_locked(&self.path, &ledger)?;
+        Ok(promoted)
+    }
+
     fn transition(
         &self,
         scope: &ControlScope,
@@ -2743,6 +2822,15 @@ pub(crate) fn incremental_index_store_boundary(
     data_root: &str,
     request: &IngestionRequest,
 ) -> Option<i64> {
+    // BT #116: seed-manifest index minute series advance every trading day.
+    // The canonical CSV tail is the only valid stopping point, so a non-empty
+    // store supplies it; an empty store still walks the full seed depth.
+    if request.request_source == "seed_manifest"
+        && matches!(request.key.asset.as_str(), "index_kr" | "index_us")
+        && request.key.timeframe.ends_with('m')
+    {
+        return coverage_audit(data_root, request).last_timestamp;
+    }
     if request.request_source != "consumer_store_miss"
         || !matches!(request.key.asset.as_str(), "index_kr" | "index_us")
     {
@@ -3808,10 +3896,91 @@ fn spawn_integrity_recollection_scheduler(state: Arc<EngineState>) {
 }
 
 #[derive(Clone, Copy)]
-enum PromotionClock {
+pub(crate) enum PromotionClock {
     Seoul,
     NewYork,
     Chicago,
+}
+
+/// The shared minute set for both domestic and overseas index seeds. The
+/// manifest and the scheduler must agree; a single market-specific table was
+/// rejected because it left `index_us` minute requests permanently `new`.
+pub(crate) const INDEX_MINUTE_TIMEFRAMES: [&str; 9] =
+    ["1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"];
+
+fn is_index_minute_timeframe(timeframe: &str) -> bool {
+    INDEX_MINUTE_TIMEFRAMES.contains(&timeframe)
+}
+
+fn index_minute_marker_key(key: &IngestionKey) -> String {
+    format!(
+        "index_minute:{}:{}:{}",
+        key.asset, key.timeframe, key.symbol
+    )
+}
+
+/// Shared provider-window policy for domestic and overseas index minute bars.
+/// `index_kr` uses the KIS `FHKUP03500200` 102-bar window: the 09:00-15:30
+/// session is covered by 90-minute steps so consecutive polls overlap, and the
+/// final 16:20 KST slot confirms the close. `index_us` reuses the existing
+/// `16:25` New York daily promotion because `t3518` returns up to 500
+/// continuous bars per call.
+pub(crate) fn index_minute_schedule_slots(
+    asset: &str,
+    timeframe: &str,
+) -> Option<(PromotionClock, &'static [(u32, u32)])> {
+    if !is_index_minute_timeframe(timeframe) {
+        return None;
+    }
+    match asset {
+        "index_kr" => {
+            let slots: &'static [(u32, u32)] = match timeframe {
+                "1m" => &[(10, 30), (12, 0), (13, 30), (15, 0), (16, 20)],
+                "3m" => &[(13, 30), (16, 20)],
+                _ => &[(16, 20)],
+            };
+            Some((PromotionClock::Seoul, slots))
+        }
+        "index_us" => Some((PromotionClock::NewYork, &[(16, 25)])),
+        _ => None,
+    }
+}
+
+/// Latest due local slot stamp (`YYYYMMDD@HHMM`) for an index minute series.
+/// Weekends have no session, and a time before the first slot has no demand.
+pub(crate) fn due_index_minute_slot(
+    asset: &str,
+    timeframe: &str,
+    now: chrono::DateTime<Utc>,
+) -> Option<String> {
+    let (clock, slots) = index_minute_schedule_slots(asset, timeframe)?;
+    let (date, hour, minute) = match clock {
+        PromotionClock::Seoul => {
+            let local = now.with_timezone(&Seoul);
+            (local.date_naive(), local.hour(), local.minute())
+        }
+        PromotionClock::NewYork => {
+            let local = now.with_timezone(&New_York);
+            (local.date_naive(), local.hour(), local.minute())
+        }
+        PromotionClock::Chicago => {
+            let local = now.with_timezone(&Chicago);
+            (local.date_naive(), local.hour(), local.minute())
+        }
+    };
+    if matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
+        return None;
+    }
+    let current = hour * 60 + minute;
+    let (slot_hour, slot_minute) = slots
+        .iter()
+        .copied()
+        .filter(|(h, m)| h * 60 + m <= current)
+        .max_by_key(|(h, m)| h * 60 + m)?;
+    Some(format!(
+        "{}@{slot_hour:02}{slot_minute:02}",
+        date.format("%Y%m%d")
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -4013,6 +4182,14 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
         while !gate::is_shutting_down(&state.data_root) {
             let now = Utc::now();
             schedule_calendar_evidence_index_series(&state, now);
+            match state.candle_ingestion.promote_index_minute_schedules(now) {
+                Ok(promoted) if promoted > 0 => {
+                    tracing::info!("index minute promotion queued: requests={promoted}");
+                    spawn_worker(state.clone());
+                }
+                Ok(_) => {}
+                Err(error) => tracing::error!("index minute promotion failed: {error:#}"),
+            }
             // Date advance is independent from the 16:20 close finalization.
             // Use the requested Seoul date without requiring calendar authority;
             // a chart query is not required to express the demand.
@@ -5473,6 +5650,27 @@ mod tests {
         let root = crate::test_temp::TestTempDir::new(&format!("candle-ingestion-{name}"));
         let service = CandleIngestionService::open(&root.to_string_lossy()).unwrap();
         (root, service)
+    }
+
+    fn bt116_state_of(
+        service: &CandleIngestionService,
+        asset: &str,
+        timeframe: &str,
+        symbol: &str,
+    ) -> (RequestState, String) {
+        service
+            .ledger
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .find(|request| {
+                request.key.asset == asset
+                    && request.key.timeframe == timeframe
+                    && request.key.symbol == symbol
+            })
+            .map(|request| (request.state, request.checkpoint.cursor.clone()))
+            .unwrap()
     }
 
     #[test]
@@ -10030,6 +10228,214 @@ mod tests {
         assert_eq!(merge_write(root.to_str().unwrap(),&key,"SPI@SPX","ls:t3518",&[row]).await.unwrap(),1);
         assert_eq!(crate::candle_csv::read(&store_path(root.to_str().unwrap(),&key,"SPI@SPX").unwrap()).unwrap()[0].candle,row);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bt116_index_minute_schedule_windows_cover_kis_102_bar_limit_and_skip_weekends() {
+        let at = |hour, minute| Utc.with_ymd_and_hms(2026, 9, 2, hour, minute, 0).unwrap();
+        // 10:30 KST == 01:30 UTC. The first 1m window is due; 3m starts 13:30.
+        assert_eq!(
+            due_index_minute_slot("index_kr", "1m", at(1, 30)).as_deref(),
+            Some("20260902@1030")
+        );
+        assert_eq!(due_index_minute_slot("index_kr", "1m", at(1, 29)), None);
+        assert_eq!(due_index_minute_slot("index_kr", "3m", at(1, 30)), None);
+        assert_eq!(
+            due_index_minute_slot("index_kr", "3m", at(4, 30)).as_deref(),
+            Some("20260902@1330")
+        );
+        // The 102-bar KIS window is 90 minutes apart, never overlapping the next
+        // poll's start by more than the remaining window.
+        let (_, kr_slots) = index_minute_schedule_slots("index_kr", "1m").unwrap();
+        assert_eq!(kr_slots.len(), 5);
+        assert!(kr_slots.windows(2).all(|pair| {
+            let left = pair[0].0 * 60 + pair[0].1;
+            let right = pair[1].0 * 60 + pair[1].1;
+            (right - left) > 0 && (right - left) < 102
+        }));
+        // Longer domestic minutes confirm at 16:20 KST.
+        for timeframe in ["5m", "10m", "15m", "30m", "60m", "120m", "240m"] {
+            let (_, slots) = index_minute_schedule_slots("index_kr", timeframe).unwrap();
+            assert_eq!(slots, [(16, 20)].as_slice(), "{timeframe}");
+            assert_eq!(
+                due_index_minute_slot("index_kr", timeframe, at(7, 20)).as_deref(),
+                Some("20260902@1620"),
+                "{timeframe}"
+            );
+            assert_eq!(due_index_minute_slot("index_kr", timeframe, at(7, 19)), None, "{timeframe}");
+        }
+        // 16:25 New York (20:25 UTC in EDT) matches the existing index_us daily slot.
+        let et_close = Utc.with_ymd_and_hms(2026, 9, 2, 20, 25, 0).unwrap();
+        for timeframe in INDEX_MINUTE_TIMEFRAMES {
+            assert_eq!(
+                due_index_minute_slot("index_us", timeframe, et_close).as_deref(),
+                Some("20260902@1625"),
+                "{timeframe}"
+            );
+        }
+        assert_eq!(
+            due_index_minute_slot("index_us", "1m", Utc.with_ymd_and_hms(2026, 9, 2, 20, 24, 0).unwrap()),
+            None
+        );
+        // Saturday 2026-09-05 16:30 KST and Sunday have no demand.
+        assert_eq!(
+            due_index_minute_slot("index_kr", "1m", Utc.with_ymd_and_hms(2026, 9, 5, 7, 30, 0).unwrap()),
+            None
+        );
+        assert_eq!(
+            due_index_minute_slot("index_us", "1m", Utc.with_ymd_and_hms(2026, 9, 6, 20, 25, 0).unwrap()),
+            None
+        );
+        // The same instant parsed through four offsets yields the same slot.
+        let instants = [
+            "2026-09-02T01:30:00+00:00",
+            "2026-09-02T10:30:00+09:00",
+            "2026-09-01T21:30:00-04:00",
+            "2026-09-01T20:30:00-05:00",
+        ];
+        let slots: Vec<_> = instants
+            .iter()
+            .map(|instant| {
+                due_index_minute_slot(
+                    "index_kr",
+                    "1m",
+                    chrono::DateTime::parse_from_rfc3339(instant)
+                        .unwrap()
+                        .with_timezone(&Utc),
+                )
+            })
+            .collect();
+        assert_eq!(slots, vec![Some("20260902@1030".to_string()); 4]);
+        // Other assets/timeframes are outside this policy.
+        assert!(index_minute_schedule_slots("index_kr", "D").is_none());
+        assert!(index_minute_schedule_slots("equity_kr", "1m").is_none());
+    }
+
+    #[test]
+    fn bt116_promote_index_minute_schedules_advances_slots_idempotently_and_respects_pause() {
+        let (root, service_kr) = service("bt116-promote");
+        assert!(service_kr.register_seed_manifest().unwrap() > 0);
+        let pause_path = root.join("candle-ingestion/collectors-paused.json");
+        std::fs::create_dir_all(pause_path.parent().unwrap()).unwrap();
+        std::fs::write(&pause_path, "{}").unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 9, 2, 1, 30, 0).unwrap();
+        assert_eq!(service_kr.promote_index_minute_schedules(now).unwrap(), 0);
+        assert_eq!(
+            bt116_state_of(&service_kr, "index_kr", "1m", "001"),
+            (RequestState::New, String::new())
+        );
+        assert!(service_kr
+            .promotion_markers()
+            .get("index_minute:index_kr:1m:001")
+            .is_none());
+        std::fs::remove_file(&pause_path).unwrap();
+        // 3 domestic 1m requests + all 27 overseas minute requests are due.
+        assert_eq!(service_kr.promote_index_minute_schedules(now).unwrap(), 30);
+        assert_eq!(
+            bt116_state_of(&service_kr, "index_kr", "1m", "001").0,
+            RequestState::Queued
+        );
+        assert_eq!(
+            service_kr.promotion_markers().get("index_minute:index_kr:1m:001"),
+            Some(&"20260902@1030".to_string())
+        );
+        // Replaying the same slot must not re-queue or advance the marker.
+        assert_eq!(service_kr.promote_index_minute_schedules(now).unwrap(), 0);
+        {
+            let mut ledger = service_kr.ledger.lock().unwrap();
+            let request = ledger
+                .requests
+                .iter_mut()
+                .find(|request| {
+                    request.key.asset == "index_kr"
+                        && request.key.timeframe == "1m"
+                        && request.key.symbol == "001"
+                })
+                .unwrap();
+            request.state = RequestState::Completed;
+            request.checkpoint.cursor = "stale-kis-index:20260901".into();
+        }
+        // 12:00 KST advances only the completed request; the other two are
+        // still queued from 10:30 and must keep their in-flight state.
+        assert_eq!(
+            service_kr
+                .promote_index_minute_schedules(Utc.with_ymd_and_hms(2026, 9, 2, 3, 0, 0).unwrap())
+                .unwrap(),
+            1
+        );
+        let (state, cursor) = bt116_state_of(&service_kr, "index_kr", "1m", "001");
+        assert_eq!(state, RequestState::Queued);
+        assert!(cursor.is_empty());
+        assert_eq!(
+            service_kr.promotion_markers().get("index_minute:index_kr:1m:001"),
+            Some(&"20260902@1200".to_string())
+        );
+        // 16:25 ET promotes every overseas minute seed for the new ET date.
+        let (root_us, service_us) = service("bt116-promote-us");
+        assert!(service_us.register_seed_manifest().unwrap() > 0);
+        assert_eq!(
+            service_us
+                .promote_index_minute_schedules(Utc.with_ymd_and_hms(2026, 9, 2, 20, 25, 0).unwrap())
+                .unwrap(),
+            27
+        );
+        assert_eq!(
+            service_us
+                .ledger
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .find(|request| request.key.asset == "index_us" && request.key.timeframe == "1m")
+                .unwrap()
+                .state,
+            RequestState::Queued
+        );
+        drop(root_us);
+    }
+
+    #[test]
+    fn bt116_incremental_index_store_boundary_supports_seed_manifest_minute_series() {
+        let (root, service) = service("bt116-minute-boundary");
+        let request = IngestionRequest {
+            request_id: "bt116-boundary".into(),
+            key: IngestionKey {
+                asset: "index_kr".into(),
+                market: "krx".into(),
+                symbol: "001".into(),
+                timeframe: "5m".into(),
+                physical_id: None,
+                identity_map_revision: None,
+            },
+            source: "kis:FHKUP03500100,FHKUP03500200".into(),
+            request_source: "seed_manifest".into(),
+            seed_depth_days: 3650,
+            required_start_ts: None,
+            required_end_ts: None,
+            resolver: None,
+            state: RequestState::New,
+            attempt: 0,
+            progress_percent: 0,
+            checkpoint: Checkpoint::default(),
+            error: None,
+            restarted_from: None,
+            created_at: "2026-09-02T00:00:00Z".into(),
+            updated_at: "2026-09-02T00:00:00Z".into(),
+        };
+        // An empty store must not report a boundary: the first run walks depth.
+        assert_eq!(
+            incremental_index_store_boundary(root.to_str().unwrap(), &request),
+            None
+        );
+        let path = store_path(root.to_str().unwrap(), &request.key, "001").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let last = 1_757_000_000;
+        std::fs::write(&path, format!("{last},100,101,99,100,1\n")).unwrap();
+        assert_eq!(
+            incremental_index_store_boundary(root.to_str().unwrap(), &request),
+            Some(last)
+        );
+        drop(service);
     }
 
 }

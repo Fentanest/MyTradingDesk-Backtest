@@ -1143,6 +1143,46 @@ mod tests {
     }
 
     #[test]
+    fn bt116_seed_manifest_unifies_kr_and_us_index_minute_timeframes() {
+        let manifest = seed_manifest().unwrap();
+        let expected_minutes = ["1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"];
+        let index_seeds: Vec<&SeedEntry> = manifest
+            .seeds
+            .iter()
+            .filter(|seed| matches!(seed.asset, AssetClass::IndexKr | AssetClass::IndexUs))
+            .collect();
+        assert_eq!(index_seeds.len(), 6);
+        for seed in &index_seeds {
+            let minutes: Vec<&str> = seed
+                .timeframes
+                .iter()
+                .map(String::as_str)
+                .filter(|timeframe| timeframe.ends_with('m'))
+                .collect();
+            assert_eq!(minutes, expected_minutes, "{}:{}", seed.asset.as_str(), seed.symbol);
+        }
+        for symbol in ["001", "301", "101"] {
+            let seed = index_seeds
+                .iter()
+                .find(|seed| seed.asset == AssetClass::IndexKr && seed.symbol == symbol)
+                .expect("index_kr seed");
+            // Domestic minute indices are KIS-only; the retired LS history
+            // transport can never be selected for this source.
+            assert!(seed.source.starts_with("kis:"));
+            assert!(!seed.source.contains("ls:"));
+            assert!(seed.source.contains("FHKUP03500200"));
+        }
+        for symbol in ["SPI@SPX", "NAS@IXIC", "DJI@DJI"] {
+            let seed = index_seeds
+                .iter()
+                .find(|seed| seed.asset == AssetClass::IndexUs && seed.symbol == symbol)
+                .expect("index_us seed");
+            assert!(seed.source.starts_with("ls:"));
+            assert_eq!(seed.cadence, "daily_at_16_00_et");
+        }
+    }
+
+    #[test]
     fn missing_store_emits_typed_request_instead_of_fallback() {
         let root_dir = crate::test_temp::TestTempDir::new("historical-reader");
         let root = root_dir.to_path_buf();
