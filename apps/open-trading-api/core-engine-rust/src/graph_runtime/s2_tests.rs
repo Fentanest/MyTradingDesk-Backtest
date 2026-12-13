@@ -199,3 +199,48 @@ fn entry_stamps_and_full_exit_clears_follow_the_configured_rules() {
     assert_eq!(sig.post_fill_state_updates.get("last_exit_time"), Some(&Value::from(T0 + 180)));
     assert_eq!(sig.post_fill_state_updates.get("last_loss_exit_time"), Some(&Value::from(T0 + 180)));
 }
+
+#[test]
+fn explicit_graph_atr_trailing_stop_node_fires_and_is_warmup_safe() {
+    let p = plan("  trailing_stop: {enabled: true, basis: atr, atr_period: 3, atr_multiplier: 2}\n", false);
+    let node = RuntimeGraphNode {
+        id: "r".into(), kind: "risk".into(), title: "t".into(),
+        data: serde_json::Map::from_iter([("rule".to_string(), Value::from("trailing_stop"))]),
+    };
+    let eval = |state: &[(&str, Value)], candles: &[Candle]| {
+        evaluate_risk_node(&node, candles, &row(state).graph_state, &p.risk)
+    };
+    let mut state = held(T0);
+    state.push(("highest_since_entry", Value::from(110.0)));
+    // Wilder ATR(3) after the 107 bar ~3.67 -> line ~102.7 (107 holds); after the 100 bar ~4.78 -> ~100.4.
+    let mut bars = flat_bars(6, 60, 100.0);
+    bars.push(Candle::new(T0 + 6 * 60, 107.0, 107.0, 107.0, 107.0, 1.0));
+    assert!(!eval(&state, &bars));
+    bars.push(Candle::new(T0 + 7 * 60, 100.0, 100.0, 100.0, 100.0, 1.0));
+    assert!(eval(&state, &bars));
+    // Warm-up (fewer bars than the period): never fires.
+    assert!(!eval(&state, &[Candle::new(T0, 50.0, 50.0, 50.0, 50.0, 1.0)]));
+}
+
+#[test]
+fn directly_built_risk_settings_reject_invalid_s2_values() {
+    let build = |risk_yaml: &str, tamper: &str| -> Result<(), String> {
+        let doc = format!("version: \"1.2\"\nmetadata: {{name: t}}\nstrategy:\n  id: t\nrisk:\n{risk_yaml}");
+        let mut strategy = crate::parser::parse_yaml_str(&doc).map_err(|e| e.to_string())?;
+        // Bypass the parser: tamper the structs directly.
+        let risk = strategy.risk.get_or_insert_with(Default::default);
+        match tamper {
+            "no_stop" => risk.stop_loss = None,
+            "zero_bars" => risk.time_stop = Some(crate::parser::TimeStop { max_bars: Some(0), ..Default::default() }),
+            "zero_days" => risk.time_stop = Some(crate::parser::TimeStop { max_days: Some(0), ..Default::default() }),
+            _ => risk.max_scale_in_count = Some(0),
+        }
+        crate::graph_runtime::model::collect_strategy_risk_settings(&strategy).map(|_| ())
+    };
+    let tp = "  stop_loss: {enabled: true, percent: 3}\n  take_profit: {enabled: true, basis: r_multiple, r_multiple: 2}\n";
+    assert!(build(tp, "no_stop").unwrap_err().contains("risk.take_profit.r_multiple"));
+    let base = "  stop_loss: {enabled: true, percent: 3}\n";
+    assert!(build(base, "zero_bars").unwrap_err().contains("risk.time_stop.max_bars"));
+    assert!(build(base, "zero_days").unwrap_err().contains("risk.time_stop.max_days"));
+    assert!(build(base, "zero_scale").unwrap_err().contains("risk.max_scale_in_count"));
+}

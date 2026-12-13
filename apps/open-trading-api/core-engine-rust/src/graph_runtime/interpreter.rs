@@ -2109,6 +2109,13 @@ fn evaluate_risk_node(
             let Some(highest_since_entry) = state_f64(state, "highest_since_entry") else {
                 return false;
             };
+            if let Some(rule) = risk.trailing_stop_atr {
+                // Warm-up / NaN / non-positive ATR never fires.
+                let Some(atr) = latest_atr(candles, rule.period) else {
+                    return false;
+                };
+                return close <= highest_since_entry - atr * rule.multiplier;
+            }
             let Some(percent) = risk
                 .trailing_stop_pct
                 .filter(|value| value.is_finite() && *value >= 0.0)
