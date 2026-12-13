@@ -1275,7 +1275,8 @@ async fn candles_read_legacy(
         && candle_store::minute_ncnt(&period).is_none()
         && (candles.is_empty() || coverage_short)
     {
-        match crate::historical_reader::submit_store_miss(
+        match crate::candle_ingestion::submit_store_miss_async(
+            state.candle_ingestion.clone(),
             crate::historical_reader::HistoricalKey {
                 asset: crate::historical_reader::AssetClass::EquityKr,
                 market: venue.to_string(),
@@ -1286,8 +1287,9 @@ async fn candles_read_legacy(
             },
             required_start_ts,
             required_end_ts,
-            state.candle_ingestion.as_ref(),
-        ) {
+        )
+        .await
+        {
             Ok(request) => store_miss_request = Some(request),
             Err(error) => {
                 let message = error.to_string();
@@ -2030,6 +2032,29 @@ mod tests {
     use super::*;
 
     use std::time::{Duration, Instant};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt124_r1_legacy_store_miss_registers_off_tokio_runtime_thread() {
+        let runtime_tid = std::thread::current().id();
+        let root_dir = crate::test_temp::TestTempDir::new("bt124-r1-store-routes");
+        let root = root_dir.to_path_buf();
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
+        let path = root.join("candle-store/krx/D/005930.csv");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "1740960000,10,12,9,11,0\n").unwrap();
+        let state = n7s9_2f_engine(&root, None);
+        // The stored day does not reach `to`: coverage is short, so the handler
+        // itself submits the store-miss request.
+        let query = CandlesReadQuery { _window: None, period: Some("D".into()),
+            venue: Some("krx".into()), from: None, to: Some("20260903".into()),
+            limit: Some(10), include_today: Some("0".into()) };
+        let value = candles_read_legacy(State(state), Path("005930".into()), Query(query)).await.unwrap().0;
+        assert_eq!(value["backfill_request"]["source"], "consumer_store_miss", "{value}");
+        let threads: Vec<_> = crate::candle_ingestion::REGISTER_REQUIRED_THREADS.lock().unwrap().iter()
+            .filter(|(symbol, _)| symbol == "005930").map(|(_, tid)| *tid).collect();
+        assert!(!threads.is_empty());
+        assert!(threads.iter().all(|tid| *tid != runtime_tid));
+    }
 
     #[tokio::test]
     async fn degate_i_stored_values_without_calendar_match_calendar_control() {

@@ -1709,7 +1709,8 @@ async fn build_chart(
             );
 
             if decision == MinuteLegDecision::StoreMiss {
-                let request = crate::historical_reader::submit_store_miss(
+                let request = crate::candle_ingestion::submit_store_miss_async(
+                    state.candle_ingestion.clone(),
                     crate::historical_reader::HistoricalKey {
                         asset: crate::historical_reader::AssetClass::EquityUs,
                         market: "us".to_string(),
@@ -1720,8 +1721,8 @@ async fn build_chart(
                     },
                     history_floor_ts,
                     history_ceil_ts,
-                    state.candle_ingestion.as_ref(),
                 )
+                .await
                 .map_err(|error| error.to_string())?;
                 let reason = format!(
                     "candle-store range insufficient for {symbol}/{timeframe}; backfill={}",
@@ -1951,7 +1952,8 @@ async fn build_chart(
                 );
 
             if !covered {
-                let request = crate::historical_reader::submit_store_miss(
+                let request = crate::candle_ingestion::submit_store_miss_async(
+                    state.candle_ingestion.clone(),
                     crate::historical_reader::HistoricalKey {
                         asset: crate::historical_reader::AssetClass::EquityUs,
                         market: "us".to_string(),
@@ -1962,8 +1964,8 @@ async fn build_chart(
                     },
                     store_floor,
                     Some(ceil_ts),
-                    state.candle_ingestion.as_ref(),
                 )
+                .await
                 .map_err(|error| error.to_string())?;
                 let reason = format!(
                     "candle-store range insufficient for {symbol}/{period}; backfill={}",
@@ -3202,6 +3204,49 @@ fn market_hours_note(market_open_local: &str, market_close_local: &str) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn bt124_r1_miss_threads(symbol: &'static str, ncnt: Option<u32>) -> (std::thread::ThreadId, Vec<std::thread::ThreadId>, String) {
+        let runtime_tid = std::thread::current().id();
+        let root_dir = crate::test_temp::TestTempDir::new(&format!("bt124-r1-{symbol}"));
+        let root = root_dir.to_path_buf();
+        crate::collection_targets::test_admit(&root, &[], &[symbol]);
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(root.to_str().unwrap()).unwrap(),
+            ),
+            data_root: root.to_string_lossy().into_owned(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let result = build_chart(
+            &state, None, symbol, "82", if ncnt.is_some() { "1" } else { "D" }, ncnt,
+            "20260903", None, false, std::time::Duration::from_secs(5), None,
+        ).await;
+        let reason = result.err().unwrap_or_default();
+        let threads = crate::candle_ingestion::REGISTER_REQUIRED_THREADS.lock().unwrap().iter()
+            .filter(|(s, _)| s == symbol).map(|(_, tid)| *tid).collect();
+        (runtime_tid, threads, reason)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt124_r1_us_daily_store_miss_registers_off_tokio_runtime_thread() {
+        let (runtime_tid, threads, reason) = bt124_r1_miss_threads("AAPL", None).await;
+        assert!(reason.contains("candle-store range insufficient"), "{reason}");
+        assert!(!threads.is_empty());
+        assert!(threads.iter().all(|tid| *tid != runtime_tid));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt124_r1_us_minute_store_miss_registers_off_tokio_runtime_thread() {
+        let (runtime_tid, threads, reason) = bt124_r1_miss_threads("MSFT", Some(5)).await;
+        assert!(reason.contains("candle-store range insufficient"), "{reason}");
+        assert!(!threads.is_empty());
+        assert!(threads.iter().all(|tid| *tid != runtime_tid));
+    }
 
     fn n7s9_2f_h_tree_bytes(
         root: &std::path::Path,
