@@ -4297,6 +4297,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bt120_record_exhausted_disk_read_heals_and_keeps_one_attempt_gap_record() {
+        let root_dir = root("bt120-disk-read");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let healed = bt120_period_leg("HEALED", "W", &["2003-W01"]);
+        let keep2 = bt120_period_leg("KEEPTWO", "W", &["2003-W01"]);
+        for l in [&healed, &keep2] {
+            let l = l.clone();
+            let root = root.clone();
+            crate::candle_provenance::scope(async move {
+                let raw = serde_json::json!({"rsp_cd":"00000","g3204OutBlock1":[{
+                    "date":"20030102","open":"100","high":"110","low":"90","close":"105","volume":"1"
+                }]}).to_string();
+                crate::candle_provenance::capture(crate::candle_ingestion::ProviderProof {
+                    provider:"ls".into(), endpoint_tr:"g3204".into(),
+                    response_hash:crate::candle_csv::sha(raw.as_bytes()), raw_response:raw,
+                    response_at:Utc::now().to_rfc3339(), http_status:200, ..Default::default()
+                });
+                let ts = NaiveDate::from_ymd_opt(2003, 1, 2).unwrap().and_hms_opt(0,0,0).unwrap().and_utc().timestamp();
+                merge_write(&root, "W", &l.symbol.symbol, &[Candle::new(ts,100.,110.,90.,105.,1.)]).await.unwrap();
+            }).await;
+        }
+        let mut st = state();
+        let old = |class: &str| crate::candle_store::period_completion::PeriodExhaustion {
+            stored_hash: None, allowed: BTreeSet::new(), missing: BTreeSet::from(["2003-W01".into()]),
+            campaign_id: "older-campaign".into(), error_class: class.into(),
+        };
+        // HEALED: two attempts, the stored bar now covers the missing bucket -> record removed.
+        let mut item = bt120_settled(&st, &healed, 2);
+        item.state.coverage_state = Coverage::MissingRetryable;
+        st.isolated.insert(key(&healed), item);
+        st.period_exhausted.insert("HEALED:W".into(), old("old"));
+        // KEEP2: one attempt and a gap state, bucket covered on disk -> gap_only is false,
+        // so the record must be kept rather than removed as healed.
+        let mut item = bt120_settled(&st, &keep2, 1);
+        item.state.coverage_state = Coverage::ProviderGapUnhandled;
+        item.state.provider_bad_rows = vec!["bad-1".into()];
+        st.isolated.insert(key(&keep2), item);
+        st.period_exhausted.insert("KEEPTWO:W".into(), old("kept"));
+        bt120_reset_reads();
+        period_completion::record_exhausted(&root, &mut st);
+        assert_eq!(bt120_reads(), 2, "one disk read per non-empty plan");
+        assert!(!st.period_exhausted.contains_key("HEALED:W"));
+        assert_eq!(st.period_exhausted["KEEPTWO:W"].error_class, "kept");
+    }
+
+    #[tokio::test]
     async fn bt120_run_completion_persists_once_with_final_coverage_and_unresolved_count() {
         let root_dir = root("bt120-once");
         let root = root_dir.as_str().to_owned();
