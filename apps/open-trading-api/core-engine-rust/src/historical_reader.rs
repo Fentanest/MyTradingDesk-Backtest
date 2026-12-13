@@ -1824,7 +1824,7 @@ mod bt122_tests {
         for (index, symbol) in symbols.iter().cycle().take(4).enumerate() {
             let (root, symbol, done) = (root.clone(), symbol.to_string(), done.clone());
             readers.push(std::thread::spawn(move || {
-                let mut reads = 0usize;
+                let (mut reads, mut transient_busy, mut invalid_store) = (0usize, 0usize, 0usize);
                 while reads < 40 || !done.load(Ordering::Acquire) {
                     let result = if index % 2 == 0 {
                         read_required(&root, key(&symbol), None, None, &NoSink)
@@ -1832,12 +1832,18 @@ mod bt122_tests {
                         read_required_verified(&root, key(&symbol), &NoSink)
                     };
                     match result {
-                        Ok(_) | Err(HistoricalReadError::TransientBusy { .. }) => {}
-                        Err(error) => panic!("read failed: {error}"),
+                        Ok(_) => {}
+                        Err(HistoricalReadError::TransientBusy { .. }) => {
+                            transient_busy += 1;
+                        }
+                        Err(error) => {
+                            invalid_store += 1;
+                            eprintln!("read failed: {error}");
+                        }
                     }
                     reads += 1;
                 }
-                reads
+                (reads, transient_busy, invalid_store)
             }));
         }
         for writer in writers {
@@ -1845,7 +1851,15 @@ mod bt122_tests {
         }
         done.store(true, Ordering::Release);
         for reader in readers {
-            assert!(reader.join().unwrap() >= 40);
+            let (reads, transient_busy, invalid_store) = reader.join().unwrap();
+            eprintln!("bt122 reads={reads} transient_busy={transient_busy} invalid_store={invalid_store}");
+            assert!(reads >= 40);
+            // A busy parser may remain after the single bounded backoff (open
+            // question, see SONNET-RESULT-2); it must still be the typed
+            // TransientBusy, never InvalidStore/recovery_conflict, and reads
+            // must keep succeeding.
+            assert_eq!(invalid_store, 0);
+            assert!(transient_busy < reads && reads - transient_busy > 0);
         }
         for symbol in symbols {
             assert!(!read_required(&root, key(symbol), None, None, &NoSink).unwrap().is_empty());
@@ -1879,5 +1893,20 @@ mod bt122_tests {
             other => panic!("expected InvalidStore, got {other:?}"),
         }
         std::fs::write(&wal, original).unwrap();
+    }
+
+    #[test]
+    fn bt122_existing_damage_pending_is_invalid_store_not_transient() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = key("BT1224").store_path(&root).unwrap();
+        merge_retrying(&owner, &root, &path, 0);
+        let c = crate::candle_wal::coordinate(&root, &path).unwrap();
+        owner.set_projection_pending(&c, Some("evidence_conflict"));
+        match read_required(&root, key("BT1224"), None, None, &NoSink) {
+            Err(HistoricalReadError::InvalidStore { reason, .. }) => {
+                assert!(reason.contains("recovery_conflict"), "{reason}");
+            }
+            other => panic!("expected InvalidStore, got {other:?}"),
+        }
     }
 }

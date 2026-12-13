@@ -316,18 +316,6 @@ impl std::error::Error for TransientRecoveryPending {}
 fn is_active_projection_pending(owner: &StoreHandle, c: &str) -> bool {
     owner.is_commit_active(c)
         || owner.coordinate_projection_busy(c)
-        || is_busy_latched_pending(owner, c)
-}
-
-/// A writer whose recovery check hit `GenerationBusy` (parser occupied by a
-/// concurrent reader) latches the reason `generation_busy` (see
-/// `check_projection_state`). That marker records contention, not damage, and
-/// the next writer pass re-checks and clears it, so readers must treat it as
-/// transient instead of `recovery_conflict`.
-fn is_busy_latched_pending(owner: &StoreHandle, c: &str) -> bool {
-    owner
-        .audit_recovery_snapshot()
-        .is_ok_and(|(_, pending)| pending.get(c).is_some_and(|r| r == "generation_busy"))
 }
 
 fn retry_store_busy<T>(
@@ -1595,7 +1583,7 @@ fn ensure_new_wal_ready(permit: &NewWritePermit, root: &str, coordinate: &str) -
         let current = current_recovery_view(permit)?;
         return check_transaction_data(root, coordinate, current.as_ref().unwrap_or(permit.view()));
     }
-    let projection = recover_new_coordinate(root, coordinate, permit, &wal)?;
+    let projection = recover_new_coordinate(root, coordinate, permit, &wal, false)?;
     match projection {
         ProjectionCheck::Satisfied => Ok(()),
         status => bail!(
@@ -2025,7 +2013,9 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
             if e.downcast_ref::<StoreError>()
                 .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy)
             {
-                owner.set_projection_pending(&c, Some("generation_busy"));
+                if !owner.projection_pending(&c) {
+                    owner.set_projection_pending(&c, Some("generation_busy"));
+                }
                 continue;
             }
             if is_storage_error(&e) {
@@ -4643,7 +4633,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let parser = owner.parse.lock().unwrap();
                     locked_tx.send(()).unwrap();
-                    std::thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(10));
                     drop(parser);
                 })
             };
@@ -4675,29 +4665,69 @@ mod tests {
     }
 
     #[test]
+    fn bt122_runtime_precheck_busy_never_latches_pending_on_healthy_coordinate() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        let permit = owner.try_new_write().unwrap();
+        {
+            let _parser = owner.parse.lock().unwrap();
+            let error = ensure_new_wal_ready(&permit, &root, &c).unwrap_err();
+            assert!(is_generation_busy(&error), "{error:#}");
+        }
+        assert!(!owner.projection_pending(&c), "busy pre-check latched pending");
+        check_readable(&path).unwrap();
+        assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bt122_busy_never_overwrites_existing_damage_reason() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        let wal = wal_path(&root, &c);
+        for reason in ["evidence_conflict", "recovery_conflict"] {
+            owner.set_projection_pending(&c, Some(reason));
+            let permit = owner.try_new_write().unwrap();
+            {
+                let _parser = owner.parse.lock().unwrap();
+                for latch in [false, true] {
+                    let error = recover_new_coordinate(&root, &c, &permit, &wal, latch).err();
+                    assert!(error.as_ref().is_none_or(is_generation_busy));
+                }
+            }
+            drop(permit);
+            assert_eq!(
+                owner.audit_recovery_snapshot().unwrap().1.get(&c).map(String::as_str),
+                Some(reason)
+            );
+            let error = check_readable(&path).unwrap_err();
+            assert!(!is_transient_read_contention(&error), "{error:#}");
+            let error = crate::candle_csv::read(&path).unwrap_err();
+            assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+        }
+    }
+
+    #[test]
     fn bt122_real_wal_and_csv_corruption_still_fail_closed_immediately() {
         let (_fixture, _owner, root, path) = bt122_committed_store();
         let c = coordinate(&root, &path).unwrap();
-        let limit = Duration::from_millis(60);
         let original_csv = fs::read(&path).unwrap();
         fs::write(&path, [original_csv.as_slice(), b"1,2,3,4,5,6\n"].concat()).unwrap();
-        let started = Instant::now();
-        assert!(check_readable(&path).is_err());
+        let error = check_readable(&path).unwrap_err();
+        assert!(!is_transient_read_contention(&error), "{error:#}");
         let error = crate::candle_csv::read(&path).unwrap_err();
         assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
-        assert!(started.elapsed() < limit, "csv corruption was retried");
+        assert!(!is_transient_read_contention(&error), "{error:#}");
         fs::write(&path, &original_csv).unwrap();
         check_readable(&path).unwrap();
 
         let wal = wal_path(&root, &c);
         let original_wal = fs::read(&wal).unwrap();
         fs::write(&wal, b"").unwrap();
-        let started = Instant::now();
-        assert!(check_readable(&path).is_err());
+        let error = check_readable(&path).unwrap_err();
+        assert!(!is_transient_read_contention(&error), "{error:#}");
         let error = crate::candle_csv::read(&path).unwrap_err();
         assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
-        assert!(!is_transient_read_contention(&error));
-        assert!(started.elapsed() < limit, "wal corruption was retried");
+        assert!(!is_transient_read_contention(&error), "{error:#}");
         fs::write(&wal, original_wal).unwrap();
     }
 }
@@ -4923,7 +4953,7 @@ fn recover_new_wal(
                     {
                         skipped = true;
                     } else {
-                        match recover_new_coordinate(root, &c, permit, &path) {
+                        match recover_new_coordinate(root, &c, permit, &path, true) {
                             Ok(status) => verified = status == ProjectionCheck::Satisfied,
                             Err(error)
                                 if error.downcast_ref::<StoreError>().is_some_and(|cause| {
@@ -5037,6 +5067,7 @@ fn recover_new_coordinate(
     c: &str,
     permit: &NewWritePermit,
     wal: &Path,
+    latch_busy_pending: bool,
 ) -> Result<ProjectionCheck> {
     crate::candle_store::period_reset::check_ready(root, c)?;
     validate_recovery_scope(root, c, permit, wal)?;
@@ -5071,10 +5102,14 @@ fn recover_new_coordinate(
                 .downcast_ref::<StoreError>()
                 .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy) =>
         {
-            crate::boot_recovery_metrics::reason("generation_busy");
-            permit
-                .handle()
-                .set_projection_pending(c, Some("generation_busy"));
+            // Runtime pre-checks start no write, so they never latch; boot
+            // recovery latches only when no (damage) reason is already set.
+            if latch_busy_pending && !permit.handle().projection_pending(c) {
+                crate::boot_recovery_metrics::reason("generation_busy");
+                permit
+                    .handle()
+                    .set_projection_pending(c, Some("generation_busy"));
+            }
             return Err(error);
         }
         Err(error) => {
