@@ -115,6 +115,9 @@ export interface PerformanceMetrics {
     profit_loss_ratio: number;
     profit_factor: number;
     expectancy: number;
+    /** 청산 거래가 없으면 null(0으로 꾸미지 않는다). 이전 결과에는 없다. */
+    avg_holding_bars?: number | null;
+    avg_holding_days?: number | null;
   };
   other: {
     total_fees: number;
@@ -134,6 +137,38 @@ export interface TradeInfo {
   fee?: number;
   profit?: number;
   profit_percent?: number;
+  /** 청산 거래에만 있는 진입 시각·보유기간. 이전 결과에는 없다. */
+  entry_time?: string | null;
+  holding_bars?: number | null;
+  holding_days?: number | null;
+}
+
+export interface MonthlyReturnRow {
+  year: number;
+  month: number;
+  return_pct: number;
+  start_equity: number;
+  end_equity: number;
+}
+
+export interface YearlyReturnRow {
+  year: number;
+  return_pct: number;
+  start_equity: number;
+  end_equity: number;
+}
+
+export interface OpenPositionSummary {
+  symbol: string;
+  quantity: number;
+  avg_entry_price: number;
+  mark_price: number;
+  market_value: number;
+  unrealized_pnl: number;
+  unrealized_pnl_pct: number;
+  entry_time: string | null;
+  holding_bars: number;
+  holding_days: number;
 }
 
 export interface ProviderGaps {
@@ -220,6 +255,9 @@ export interface BacktestResult {
   symbol_curves?: Record<string, Record<string, number>>;
   trades_count: number;
   trades?: TradeInfo[];  // 거래 내역
+  monthly_returns?: MonthlyReturnRow[];
+  yearly_returns?: YearlyReturnRow[];
+  open_positions?: OpenPositionSummary[];
   fee_schedule?: string;
   membership_mode: string;
   membership_evidence: Array<{
@@ -298,6 +336,12 @@ export interface BacktestResponse {
   status?: string;
   data?: BacktestResult;
   message?: string;
+}
+
+export interface BacktestCancelResponse {
+  success: boolean;
+  job_id: string;
+  status: "cancelled";
 }
 
 export interface BacktestComparison {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -51,10 +52,21 @@ func RegisterBacktest(g fiber.Router, d *Deps) {
 	g.Get("/:job/factsheet.pdf", func(c *fiber.Ctx) error {
 		return proxyToRust(c, d, fiber.MethodGet, "/api/backtest/"+c.Params("job")+"/factsheet.pdf")
 	})
+	g.Post("/:job/cancel", func(c *fiber.Ctx) error {
+		job := c.Params("job")
+		if !backtestJobIDPattern.MatchString(job) {
+			return errJSON(c, fiber.StatusBadRequest, "invalid backtest job id")
+		}
+		return routeBacktestJob(c, d, fiber.MethodPost, job, "/cancel")
+	})
 	g.Delete("/:job", func(c *fiber.Ctx) error {
 		return routeBacktestJob(c, d, fiber.MethodDelete, c.Params("job"), "")
 	})
 }
+
+// backtestJobIDPattern accepts only the ids the engines emit ("bt-<nanos>",
+// "lean-<ts>-<hex>") so a cancel path can never carry separators or dot segments.
+var backtestJobIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 // routeBacktestJob forwards a per-job request to the engine that owns the job,
 // distinguished by the job-id prefix ("bt-" = Rust, otherwise LEAN).

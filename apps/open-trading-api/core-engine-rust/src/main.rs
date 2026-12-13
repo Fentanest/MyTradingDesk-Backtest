@@ -149,7 +149,7 @@ mod weekend_period_queue;
 #[cfg(test)]
 use backtest_api::BacktestRunRequest;
 use backtest_api::{
-    backtest_compare, backtest_delete, backtest_factsheet, backtest_jobs, backtest_result,
+    backtest_cancel, backtest_compare, backtest_delete, backtest_factsheet, backtest_jobs, backtest_result,
     backtest_run, backtest_status,
 };
 use ls_overseas_chart::ls_overseas_candles;
@@ -543,6 +543,7 @@ async fn engine_main() -> i32 {
             "/api/backtest/:job_id/factsheet.pdf",
             get(backtest_factsheet),
         )
+        .route("/api/backtest/:job_id/cancel", post(backtest_cancel))
         .route("/api/backtest/:job_id", delete(backtest_delete))
         .route("/api/symbols/collect", post(symbols_collect))
         .route("/api/candles/backfill/start", post(candle_backfill_start))

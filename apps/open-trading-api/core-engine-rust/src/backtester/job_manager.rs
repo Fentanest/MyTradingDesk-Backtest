@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -44,6 +45,16 @@ struct StoredJob {
     result: Option<BacktestResult>,
     /// 완료·실패 시각. TTL 자동 회수와 상한 회수의 순서 기준이다.
     finished_at: Option<Instant>,
+    /// 실행 취소 요청 플래그. 봉 루프가 매 봉마다 읽는다.
+    cancel_token: Arc<AtomicBool>,
+}
+
+/// `JobStore::cancel` 결과. 완료·실패·기취소 작업은 상태를 바꾸지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Cancelled,
+    NotCancellable(String),
+    NotFound,
 }
 
 struct JobStoreInner {
@@ -143,16 +154,52 @@ impl JobStore {
                 status: status.clone(),
                 result: None,
                 finished_at: None,
+                cancel_token: Arc::new(AtomicBool::new(false)),
             },
         );
         Self::evict(&mut guard);
         status
     }
 
-    /// DELETE 등으로 삭제된 작업의 실행 태스크를 중단할 핸들을 등록한다.
+    /// 작업의 취소 플래그. 작업이 없으면 `None`.
+    pub fn cancel_token(&self, job_id: &str) -> Option<Arc<AtomicBool>> {
+        self.read().jobs.get(job_id).map(|job| Arc::clone(&job.cancel_token))
+    }
+
+    /// `pending`/`running` 작업만 `cancelled` 로 전이하고 실행 태스크를 중단한다.
+    /// 이미 끝난 작업은 삭제·덮어쓰기 없이 `NotCancellable` 을 돌려준다.
+    pub fn cancel(&self, job_id: &str) -> CancelOutcome {
+        let mut guard = self.write();
+        let Some(job) = guard.jobs.get_mut(job_id) else {
+            return CancelOutcome::NotFound;
+        };
+        if !matches!(job.status.state.as_str(), "pending" | "running") {
+            return CancelOutcome::NotCancellable(job.status.state.clone());
+        }
+        job.status.state = "cancelled".to_string();
+        job.status.progress = 100;
+        job.status.updated_at = chrono::Utc::now().to_rfc3339();
+        job.status.result_available = false;
+        job.status.logs.push("사용자가 백테스트를 취소했습니다.".to_string());
+        job.finished_at = Some(Instant::now());
+        job.cancel_token.store(true, Ordering::Relaxed);
+        let handle = guard.cancels.remove(job_id);
+        Self::evict(&mut guard);
+        drop(guard);
+        if let Some(handle) = handle {
+            handle.abort();
+        }
+        CancelOutcome::Cancelled
+    }
+
+    /// DELETE·취소된 작업의 실행 태스크를 중단할 핸들을 등록한다. 이미 없거나 취소됐으면 즉시 중단.
     pub fn register_cancel(&self, job_id: &str, handle: tokio::task::AbortHandle) {
         let mut guard = self.write();
-        if guard.jobs.contains_key(job_id) {
+        if guard
+            .jobs
+            .get(job_id)
+            .is_some_and(|job| job.status.state != "cancelled")
+        {
             guard.cancels.insert(job_id.to_string(), handle);
         } else {
             drop(guard);
@@ -162,6 +209,9 @@ impl JobStore {
 
     pub fn mark_running(&self, job_id: &str, log: impl Into<String>) {
         if let Some(job) = self.write().jobs.get_mut(job_id) {
+            if job.status.state == "cancelled" {
+                return;
+            }
             job.status.state = "running".to_string();
             job.status.progress = 40;
             job.status.updated_at = chrono::Utc::now().to_rfc3339();
@@ -229,6 +279,7 @@ impl JobStore {
                 },
                 result: Some(result.clone()),
                 finished_at: Some(Instant::now()),
+                cancel_token: Arc::new(AtomicBool::new(false)),
             },
         );
         Self::evict(&mut guard);
@@ -240,6 +291,9 @@ impl JobStore {
         let Some(job) = guard.jobs.get_mut(job_id) else {
             return false;
         };
+        if job.status.state == "cancelled" {
+            return false;
+        }
         Self::apply_result(job, result);
         guard.cancels.remove(job_id);
         Self::evict(&mut guard);
@@ -249,6 +303,10 @@ impl JobStore {
     pub fn fail(&self, job_id: &str, error_code: Option<&str>, message: &str) {
         let mut guard = self.write();
         if let Some(job) = guard.jobs.get_mut(job_id) {
+            // 취소된 작업을 취소 중단 오류로 덮어쓰지 않는다.
+            if job.status.state == "cancelled" {
+                return;
+            }
             job.status.state = "failed".to_string();
             job.status.progress = 100;
             job.status.updated_at = chrono::Utc::now().to_rfc3339();
@@ -376,6 +434,31 @@ mod tests {
         // Direct save_result remains the documented unit-test-compatible insert.
         store.save_result("direct", &result);
         assert_eq!(store.status("direct").unwrap().state, "completed");
+    }
+
+    #[test]
+    fn s2c_cancel_only_active_jobs_and_keeps_finished_ones() {
+        let store = JobStore::with_limits(16, Duration::from_secs(3_600));
+        let req = request();
+        assert_eq!(store.cancel("missing"), CancelOutcome::NotFound);
+        store.submit(&req, "run");
+        store.mark_running("run", "started");
+        let token = store.cancel_token("run").unwrap();
+        assert_eq!(store.cancel("run"), CancelOutcome::Cancelled);
+        assert!(token.load(Ordering::Relaxed));
+        let status = store.status("run").unwrap();
+        assert_eq!(status.state, "cancelled");
+        assert!(!status.result_available);
+        assert!(status.logs.last().unwrap().contains("취소"));
+        // 취소 후의 늦은 진행/실패·결과는 상태를 덮지 않는다.
+        store.mark_running("run", "late progress");
+        store.fail("run", None, "BACKTEST_CANCELLED");
+        assert_eq!(store.status("run").unwrap().state, "cancelled");
+        assert_eq!(store.cancel("run"), CancelOutcome::NotCancellable("cancelled".into()));
+        store.submit(&req, "bad");
+        store.fail("bad", None, "boom");
+        assert_eq!(store.cancel("bad"), CancelOutcome::NotCancellable("failed".into()));
+        assert_eq!(store.status("bad").unwrap().state, "failed");
     }
 
     #[test]

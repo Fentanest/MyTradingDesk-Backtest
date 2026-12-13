@@ -31,6 +31,7 @@ import { candlePeriodLabel } from "@/lib/api/ingestion-observability";
 import { buildGapPreviewParams, resolveBacktestSession, resolveBacktestVenue } from "@/lib/api/backtest-run-check";
 import Link from "next/link";
 import { providerGapMessages } from "@/types/backtest";
+import { formatAvgHolding, formatMarketMoney, formatTradeHolding, resultMarket } from "@/lib/api/backtest-report";
 import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { apiGet } from "@/lib/api/client";
@@ -63,6 +64,7 @@ import {
   runBacktest,
   runCustomBacktest,
   waitForBacktestJobResult,
+  cancelBacktestJob,
 } from "@/lib/api";
 import { ApiError } from "@/lib/api/client";
 import { userMessage } from "@/lib/api/user-message";
@@ -71,7 +73,7 @@ import { formatKstYmd } from "@/lib/markets/shared/desk-format";
 import { FileDropZone } from "@/components/file";
 import { RecentBacktests } from "@/components/backtest/RecentBacktests";
 import { StockInput } from "@/components/symbols";
-import { CHART_COLORS, EquityChart } from "@/components/backtest";
+import { CHART_COLORS, EquityChart, MonthlyReturnsHeatmap, OpenPositionsTable } from "@/components/backtest";
 import {
   compareBacktestChartKeys,
   formatTradeTimestamp,
@@ -162,10 +164,11 @@ function clearActiveBacktestJob() {
 function getJobStatusMessage(status: BacktestJobStatus): string {
   const lastLog = status.logs?.[status.logs.length - 1];
   if (lastLog && /[가-힣]/.test(lastLog)) return lastLog;
-  if (status.state === "queued") return "백테스트 작업을 대기열에 넣는 중...";
+  if (status.state === "queued" || status.state === "pending") return "백테스트 작업을 대기열에 넣는 중...";
   if (status.state === "running") return "백테스트를 실행하는 중...";
   if (status.state === "completed") return "백테스트가 완료되었습니다.";
   if (status.state === "failed") return "백테스트가 실패했습니다.";
+  if (status.state === "cancelled") return "백테스트가 취소되었습니다.";
   return "백테스트를 준비하는 중...";
 }
 
@@ -707,6 +710,8 @@ export default function BacktestPage() {
   }, []);
 
   const jobAbortRef = useRef<AbortController | null>(null);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const jobSeqRef = useRef(0);
   useEffect(() => () => { jobAbortRef.current?.abort(); }, []);
 
@@ -720,6 +725,7 @@ export default function BacktestPage() {
       const signal = controller.signal;
       const seq = ++jobSeqRef.current;
       const stale = () => signal.aborted || seq !== jobSeqRef.current;
+      setActiveJobId(jobId);
 
       setIsRunning(true);
       setJobProgress(5);
@@ -762,6 +768,11 @@ export default function BacktestPage() {
           throw new Error(initialStatus.error || "백테스트가 실패했습니다.");
         }
 
+        if (initialStatus.state === "cancelled") {
+          shouldClearStoredJob = true;
+          throw new Error("백테스트가 취소되었습니다.");
+        }
+
         const finalResponse = await waitForBacktestJobResult(jobId, {
           signal,
           onStatus: (status) => {
@@ -789,12 +800,35 @@ export default function BacktestPage() {
         if (shouldClearStoredJob) {
           clearActiveBacktestJob();
         }
+        setActiveJobId(null);
         setIsRunning(false);
         setJobProgress(0);
       }
     },
     [restoreResult],
   );
+
+  // 실행 취소: pending/running 작업만 서버가 받아들인다. 완료 이력은 서버가 보존한다.
+  const handleCancel = useCallback(async () => {
+    const jobId = activeJobId;
+    if (!jobId || cancelling) return;
+    setCancelling(true);
+    try {
+      await cancelBacktestJob(jobId);
+      jobAbortRef.current?.abort();
+      jobSeqRef.current += 1;
+      clearActiveBacktestJob();
+      setActiveJobId(null);
+      setIsRunning(false);
+      setJobProgress(0);
+      setError("백테스트가 취소되었습니다.");
+    } catch (e) {
+      // 409: 이미 끝난 작업(완료/실패/취소). 폴링이 최종 상태를 이어서 보여 준다.
+      setError(userMessage(e, "백테스트를 취소하지 못했습니다."));
+    } finally {
+      setCancelling(false);
+    }
+  }, [activeJobId, cancelling]);
 
   useEffect(() => {
     if (isLoading || resumedJobRef.current || handoffRequested.current) return;
@@ -821,6 +855,7 @@ export default function BacktestPage() {
     const invalid = !selectedId && !importedYaml ? "전략을 선택하세요." : !selectedStocks.length ? "종목을 선택하세요." : !broker ? "증권사를 선택하세요." : !isValidInitialCapital(initialCapital) ? "초기 자본은 0보다 큰 숫자여야 합니다." : !startDate || !endDate ? "시작일과 종료일을 선택하세요." : startDate > endDate ? "시작일은 종료일보다 늦을 수 없습니다." : null;
     if (invalid) { setError(invalid); return; }
     jobAbortRef.current?.abort(); jobSeqRef.current += 1;
+    setActiveJobId(null);
 
     setIsRunning(true);
     setJobProgress(5);
@@ -1228,6 +1263,17 @@ export default function BacktestPage() {
             <p className="ds-caption">
               처음 실행 시 데이터 다운로드로 시간이 걸릴 수 있습니다.
             </p>
+            {activeJobId && (
+              <button
+                type="button"
+                data-testid="backtest-cancel-button"
+                className="ds-btn ds-btn--secondary"
+                disabled={cancelling}
+                onClick={() => { void handleCancel(); }}
+              >
+                {cancelling ? "취소하는 중..." : "실행 취소"}
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -2035,6 +2081,13 @@ export default function BacktestPage() {
                       label: "기대값",
                       value: formatPercent(result.metrics.trading.expectancy),
                     },
+                    {
+                      label: "평균 보유기간",
+                      value: formatAvgHolding(
+                        result.metrics.trading.avg_holding_days,
+                        result.metrics.trading.avg_holding_bars,
+                      ),
+                    },
                   ]}
                 />
                 <MetricsGroup
@@ -2044,6 +2097,10 @@ export default function BacktestPage() {
                     {
                       label: "총 수수료·세금",
                       value: totalFeesRecorded(result) ? formatCurrency(result.metrics.other.total_fees) : "당시 비용 미기록",
+                    },
+                    {
+                      label: "추정 수용 규모",
+                      value: formatMarketMoney(result.metrics.other.estimated_capacity, resultMarket(result)),
                     },
                     {
                       label: "회전율",
@@ -2070,6 +2127,13 @@ export default function BacktestPage() {
                   ]}
                 />
               </div>
+
+              <MonthlyReturnsHeatmap monthly={result.monthly_returns} yearly={result.yearly_returns} />
+              <OpenPositionsTable
+                positions={result.open_positions}
+                market={resultMarket(result)}
+                symbolName={code => symbolName(result.assumptions?.market ?? "kr", code)}
+              />
 
             </>
           ) : (
@@ -2140,6 +2204,8 @@ export default function BacktestPage() {
                           <th>{isDailyBacktestInterval(result.interval) ? "날짜" : "시간"}</th>
                           <th>종목</th>
                           <th>방향</th>
+                          <th>진입 시각</th>
+                          <th className="ds-t-right">보유기간</th>
                           <th className="ds-t-right">수량</th>
                           <th className="ds-t-right">체결가</th>
                           <th className="ds-t-right">수수료·세금</th>
@@ -2160,6 +2226,10 @@ export default function BacktestPage() {
                                 {trade.direction === "Buy" ? "매수" : "매도"}
                               </span>
                             </td>
+                            <td className="ds-data-md">
+                              {trade.entry_time ? formatTradeTimestamp(trade.entry_time, result.interval, result.assumptions?.market) : "—"}
+                            </td>
+                            <td className="ds-t-right ds-num">{formatTradeHolding(trade.holding_days, trade.holding_bars)}</td>
                             <td className="ds-t-right ds-num">
                               {trade.quantity.toLocaleString()}주
                             </td>

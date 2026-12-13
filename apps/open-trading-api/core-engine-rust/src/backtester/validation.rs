@@ -276,6 +276,9 @@ mod tests {
             time: "2026-01-01".to_string(),
             profit: Some(profit),
             profit_percent: None,
+            entry_time: None,
+            holding_bars: None,
+            holding_days: None,
         }
     }
 

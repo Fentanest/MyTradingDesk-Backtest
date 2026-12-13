@@ -113,6 +113,7 @@ pub fn run_with_series(
     let mut realized_profits = Vec::new();
     let mut realized_profit_percents = Vec::new();
     let mut all_trades = Vec::new();
+    let mut open_positions = Vec::new();
     let mut per_symbol_adv = Vec::new();
     let mut missing_book_signals: BTreeMap<String, usize> = BTreeMap::new();
     let base_context = RuntimeSeriesContext {
@@ -151,6 +152,7 @@ pub fn run_with_series(
             realized_profits.extend(stats.realized_profits);
             realized_profit_percents.extend(stats.realized_profit_percents);
             all_trades.extend(stats.trades);
+            open_positions.extend(stats.open_position);
             if stats.missing_book_snapshot_signals > 0 {
                 missing_book_signals.insert(symbol.clone(), stats.missing_book_snapshot_signals);
             }
@@ -185,6 +187,7 @@ pub fn run_with_series(
                     realized_profits.extend(stats.realized_profits);
                     realized_profit_percents.extend(stats.realized_profit_percents);
                     all_trades.extend(stats.trades);
+                    open_positions.extend(stats.open_position);
                     if stats.missing_book_snapshot_signals > 0 {
                         missing_book_signals.insert(symbol.clone(), stats.missing_book_snapshot_signals);
                     }
@@ -228,6 +231,15 @@ pub fn run_with_series(
     // can absorb before order size dominates the symbols' daily liquidity.
     performance_metrics.other.estimated_capacity =
         round2(estimate_capacity_krw(&per_symbol_adv, 0.10));
+    let (avg_holding_bars, avg_holding_days) = super::metrics::average_holding(&all_trades);
+    performance_metrics.trading.avg_holding_bars = avg_holding_bars;
+    performance_metrics.trading.avg_holding_days = avg_holding_days;
+    let (monthly_returns, yearly_returns) = super::metrics::period_returns(
+        &aggregate_curve,
+        req.initial_capital,
+        candle_interval,
+        req.is_us(),
+    );
 
     // 감자·재상장 점프 경고 — 요청 구간(신호 구간) 안의 점프만 본다.
     // 워밍업 프리롤의 점프는 지표만 물들이고 손익에는 직접 안 닿는다.
@@ -397,6 +409,9 @@ pub fn run_with_series(
         benchmark: benchmark_curve.map(|_| ResultBenchmark::for_symbols(req.market_label(), &req.symbols, &req.krx_instruments)),
         trades_count: all_trades.len(),
         trades: all_trades,
+        monthly_returns,
+        yearly_returns,
+        open_positions,
         validation,
         grid_search: None,
         fee_schedule: req.fee_schedule.clone(),

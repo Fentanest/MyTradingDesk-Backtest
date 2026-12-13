@@ -38,7 +38,7 @@ for (const scenario of ["network", "unavailable", "invalid-document", "hash-chan
       validationSeed: 1, volumeParticipationPct: 10, membershipMode: "warn", portfolioAllocation: "equal",
       rebalanceEveryBars: 1, usSession: "regular",
       resolveBacktestVenue, resolveBacktestSession, strategyCheckErrorSummary,
-      setIsRunning: noop, setJobProgress: noop, setJobStatusMessage: noop, setError: (e: unknown) => errors.push(e),
+      setIsRunning: noop, setJobProgress: noop, setActiveJobId: noop, setJobStatusMessage: noop, setError: (e: unknown) => errors.push(e),
       setResult: noop, setComparison: noop, setComparisonError: noop, setSupport: noop, clearActiveBacktestJob: noop,
       checkBacktest: async () => {
         if (scenario === "network") throw new Error("사전 확인 서버에 연결하지 못했습니다.");

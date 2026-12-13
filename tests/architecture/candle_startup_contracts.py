@@ -242,6 +242,23 @@ def test_backtest_jobs_nginx_is_exact_and_read_only():
     assert nginx.index(route) < nginx.index("location /api/ { return 404; }")
 
 
+def test_backtest_cancel_nginx_is_post_only_and_job_delete_stays_closed():
+    nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
+    route = "location ~ ^/api/backtest/[^/]+/cancel$ {"
+    assert nginx.count(route) == 1
+    block = nginx.split(route, 1)[1].split("\n        }", 1)[0]
+    assert "limit_except POST { deny all; }" in block
+    assert nginx.index(route) < nginx.index("location /api/ { return 404; }")
+    allowed = _nginx_allows()
+    assert allowed("/api/backtest/bt-1/cancel", "POST")
+    for method in ("GET", "DELETE", "PUT"):
+        assert not allowed("/api/backtest/bt-1/cancel", method), method
+    for method in ("DELETE", "PUT", "POST"):
+        assert not allowed("/api/backtest/bt-1", method), method
+    assert not allowed("/api/backtest/bt-1/cancel/extra", "POST")
+    assert 'g.Post("/:job/cancel"' in source("api-gateway-go/handlers/backtest.go")
+
+
 def _nginx_allows():
     nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
     end = nginx.index("location /api/ { return 404; }")
