@@ -1,4 +1,3 @@
-import { OPERATOR_LABELS as SHARED_OPERATOR_LABELS } from "./builder-shared";
 import type { KisStrategyFile, ParamValue } from "./file-types";
 export * from "./builder-shared";
 import type { IndicatorOutput, ConditionOperator as SharedConditionOperator, BuilderMetadata, YamlCandlestick, ConditionTemplate } from "./builder-shared";
@@ -11,8 +10,7 @@ import type { IndicatorOutput, ConditionOperator as SharedConditionOperator, Bui
 // Indicator Types
 // ============================================================
 
-export type ConditionOperator = SharedConditionOperator | "not_equal" | "breaks";
-export const OPERATOR_LABELS: Record<ConditionOperator, string> = { ...SHARED_OPERATOR_LABELS, not_equal: "≠", breaks: "초과 (breaks)" };
+export type ConditionOperator = SharedConditionOperator;
 
 export type IndicatorCategory =
   | "moving_average"
@@ -646,6 +644,8 @@ export type BuilderAction =
   | { type: "SET_EXIT_LOGIC"; payload: "AND" | "OR" }
   | { type: "SET_RISK"; payload: Partial<RiskManagement> }
   | { type: "SET_POSITION_SIZING"; payload: Partial<PositionSizing> }
+  | { type: "SET_MAX_POSITION_SIZE"; payload: number | undefined }
+  | { type: "SET_WATCH_BOT"; payload: KisStrategyFile["watch_bot"] }
   | { type: "SET_GRAPH_TRIGGERS"; payload: BuilderGraphTrigger[] }
   | { type: "AUTO_GENERATE_CONDITIONS"; payload: { entry: BuilderCondition[]; exit: BuilderCondition[] } }
   | { type: "LOAD_STATE"; payload: BuilderState }

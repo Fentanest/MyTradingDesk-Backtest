@@ -3,6 +3,7 @@
  */
 
 import { useReducer, useCallback, useMemo } from "react";
+import type { KisStrategyFile } from "@/generated/frontend-shared/strategy/file-types";
 import {
   DEFAULT_RISK_MANAGEMENT,
   DEFAULT_POSITION_SIZING,
@@ -828,6 +829,15 @@ export function builderReducer(state: BuilderState, action: BuilderAction): Buil
           graph: updateGraphTriggers(state.algorithm.graph, action.payload),
         },
       };
+    case "SET_MAX_POSITION_SIZE":
+      return { ...state, maxPositionSize: action.payload };
+
+    case "SET_WATCH_BOT": {
+      const { signalTimeframe: _previous, ...rest } = state;
+      const signalTimeframe = action.payload?.signal_timeframe;
+      return { ...rest, watchBot: action.payload, ...(signalTimeframe ? { signalTimeframe } : {}) };
+    }
+
     case "SET_RISK":
       return {
         ...state,
@@ -1039,6 +1049,14 @@ export function useStrategyBuilder(initialState?: BuilderState, onRiskNotice?: (
     dispatch({ type: "SET_POSITION_SIZING", payload: updates });
   }, []);
 
+  const setMaxPositionSize = useCallback((value: number | undefined) => {
+    dispatch({ type: "SET_MAX_POSITION_SIZE", payload: value });
+  }, []);
+
+  const setWatchBot = useCallback((value: KisStrategyFile["watch_bot"]) => {
+    dispatch({ type: "SET_WATCH_BOT", payload: value });
+  }, []);
+
   const setGraphTriggers = useCallback((triggers: BuilderGraphTrigger[]) => {
     dispatch({ type: "SET_GRAPH_TRIGGERS", payload: triggers });
   }, []);
@@ -1170,6 +1188,8 @@ export function useStrategyBuilder(initialState?: BuilderState, onRiskNotice?: (
     // Risk
     setRisk,
     setPositionSizing,
+    setMaxPositionSize,
+    setWatchBot,
     setGraphTriggers,
     // State
     loadState,

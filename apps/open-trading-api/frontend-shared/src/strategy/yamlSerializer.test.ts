@@ -374,3 +374,52 @@ test("본전이동: 꺼져 있으면 YAML 에 키가 없다", () => {
   state.risk.breakEven = { enabled: false, percent: 1.5 };
   assert.equal(buildYamlStrategy(state).risk?.break_even, undefined);
 });
+
+test("연산자 not_equal·breaks 가 YAML 을 왕복한다", () => {
+  for (const operator of ["not_equal", "breaks"] as const) {
+    const state = makeState();
+    state.entry.conditions[0] = { ...state.entry.conditions[0]!, operator };
+    const yamlObject = buildYamlStrategy(state);
+    assert.equal(yamlObject.strategy.entry.conditions[0]?.operator, operator);
+    const back = parseYamlToBuilderState(buildYamlString(state));
+    assert.equal(back.state.entry.conditions[0]?.operator, operator);
+  }
+});
+
+test("오른쪽 값 보정(× ÷ + -)이 YAML 을 왕복하고, 없음이면 키가 없다", () => {
+  for (const [compareOperation, compareScalar] of [["mul", 1.5], ["div", 2], ["add", 3], ["sub", 0.5]] as const) {
+    const state = makeState();
+    state.entry.conditions[0] = { ...state.entry.conditions[0]!, compareOperation, compareScalar };
+    const back = parseYamlToBuilderState(buildYamlString(state));
+    assert.equal(back.state.entry.conditions[0]?.compareOperation, compareOperation);
+    assert.equal(back.state.entry.conditions[0]?.compareScalar, compareScalar);
+  }
+  const plain = buildYamlStrategy(makeState()).strategy.entry.conditions[0] as Record<string, unknown>;
+  assert.equal(plain.compare_operation, undefined);
+  assert.equal(plain.compare_scalar, undefined);
+});
+
+test("0으로 나누는 보정은 가져오기에서 거부된다", () => {
+  const state = makeState();
+  state.entry.conditions[0] = { ...state.entry.conditions[0]!, compareOperation: "div", compareScalar: 0 };
+  assert.throws(() => parseYamlToBuilderState(buildYamlString(state)), /COMPARE_DIV_ZERO/);
+});
+
+test("risk.max_position_size 와 watch_bot 실행 설정이 YAML 을 왕복한다", () => {
+  const state = makeState();
+  state.maxPositionSize = 0.35;
+  state.signalTimeframe = "5m";
+  state.watchBot = {
+    signal_timeframe: "5m",
+    execution_costs: { commission_rate_pct: 0.015, tax_rate_pct: 0.18, slippage_rate_pct: 0.05 },
+  };
+  const yamlObject = buildYamlStrategy(state);
+  assert.equal(yamlObject.risk.max_position_size, 0.35);
+  const back = parseYamlToBuilderState(buildYamlString(state));
+  assert.equal(back.state.maxPositionSize, 0.35);
+  assert.equal(back.state.signalTimeframe, "5m");
+  assert.deepEqual(back.state.watchBot?.execution_costs, { commission_rate_pct: 0.015, tax_rate_pct: 0.18, slippage_rate_pct: 0.05 });
+
+  const off = parseYamlToBuilderState(buildYamlString(makeState()));
+  assert.equal(off.state.maxPositionSize, undefined);
+});
