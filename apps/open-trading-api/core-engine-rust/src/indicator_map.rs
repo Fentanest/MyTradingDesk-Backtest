@@ -101,6 +101,9 @@ pub fn resolve_indicator(
         "bb_lower" => Some(("bollinger", "lower")),
         "stoch_k" => Some(("stochastic", "value")),
         "stoch_d" => Some(("stochastic", "d")),
+        "bb_percent_b" => Some(("bollinger", "percent_b")),
+        "bb_bandwidth" => Some(("bollinger", "bandwidth")),
+        "supertrend_direction" => Some(("supertrend", "direction")),
         "ma_gap_change_pct" => Some(("ma_gap_pct", "change_pct")),
         "max" => Some(("maximum", "value")),
         "min" => Some(("minimum", "value")),
@@ -143,7 +146,9 @@ pub fn resolve_indicator(
         "kst" | "tsi" | "kvo" => output == "signal",
         "adx" => matches!(output, "plus_di" | "minus_di"),
         "stochrsi" => matches!(output, "k" | "d"),
-        "bollinger" | "keltner" | "accbands" => matches!(output, "upper" | "middle" | "lower"),
+        "bollinger" => matches!(output, "upper" | "middle" | "lower" | "percent_b" | "bandwidth"),
+        "keltner" | "accbands" => matches!(output, "upper" | "middle" | "lower"),
+        "supertrend" => output == "direction",
         "stochastic" | "stoch" => matches!(output, "k" | "d"),
         "aroon" => matches!(output, "aroon_up" | "up" | "aroon_down" | "down"),
         "donchian" => matches!(output, "upper" | "lower"),
@@ -221,7 +226,7 @@ pub fn resolve_indicator(
         "cho" => ResolvedIndicator::new("cho", vec![param(params, "fast", 3.0), param(params, "slow", 10.0)]),
         "kvo" => ResolvedIndicator::new(if output == "signal" { "kvo_signal" } else { "kvo" },
             vec![param(params, "fast", 34.0), param(params, "slow", 55.0), param(params, "signal", 13.0)]),
-        "supertrend" => ResolvedIndicator::new("supertrend", vec![param(params, "period", 10.0), param(params, "multiplier", 3.0)]),
+        "supertrend" => ResolvedIndicator::new(if output == "direction" { "supertrend_direction" } else { "supertrend" }, vec![param(params, "period", 10.0), param(params, "multiplier", 3.0)]),
         "atr" => ResolvedIndicator::new("atr", vec![param(params, "period", 14.0)]),
         "macd" => {
             let name = match output {
@@ -242,6 +247,8 @@ pub fn resolve_indicator(
             let name = match output {
                 "upper" => "bb_upper",
                 "lower" => "bb_lower",
+                "percent_b" => "bb_percent_b",
+                "bandwidth" => "bb_bandwidth",
                 _ => "bb_middle",
             };
             ResolvedIndicator::new(
@@ -251,11 +258,21 @@ pub fn resolve_indicator(
         }
         "stochastic" | "stoch" => {
             let name = if output == "d" { "stoch_d" } else { "stoch_k" };
-            ResolvedIndicator::new(name, vec![param(params, "k_period", 14.0)])
+            ResolvedIndicator::new(
+                name,
+                vec![
+                    param(params, "k_period", 14.0),
+                    param(params, "d_period", 3.0),
+                    param(params, "smooth_k", 1.0),
+                ],
+            )
         }
         // G2-2: volume and volatility indicators. Parameter order here follows
         // the concrete function signatures in indicators.rs, never map order.
         "volume_sma" => ResolvedIndicator::new("volume_sma", vec![param(params, "period", 20.0)]),
+        "volume_ema" => ResolvedIndicator::new("volume_ema", vec![param(params, "period", 20.0)]),
+        "turnover" => ResolvedIndicator::new("turnover", vec![param(params, "period", 1.0)]),
+        "session_vwap" => ResolvedIndicator::new("session_vwap", vec![]),
         "volume_ratio" => ResolvedIndicator::new(
             "volume_ratio",
             vec![
@@ -771,8 +788,8 @@ mod tests {
             ("bollinger", "upper", "bb_upper", &[20.0, 2.0]),
             ("bollinger", "lower", "bb_lower", &[20.0, 2.0]),
             ("bollinger", "value", "bb_middle", &[20.0, 2.0]),
-            ("stochastic", "value", "stoch_k", &[14.0]),
-            ("stochastic", "d", "stoch_d", &[14.0]),
+            ("stochastic", "value", "stoch_k", &[14.0, 3.0, 1.0]),
+            ("stochastic", "d", "stoch_d", &[14.0, 3.0, 1.0]),
         ];
 
         for (id, output, expected_name, expected_params) in cases {

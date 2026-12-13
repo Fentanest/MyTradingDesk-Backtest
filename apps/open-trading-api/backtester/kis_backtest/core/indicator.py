@@ -335,14 +335,14 @@ INDICATOR_REGISTRY: Dict[str, IndicatorInfo] = {
         id="stochastic",
         name="Stochastic Oscillator",
         lean_class="Stochastic",
-        params=["k_period", "d_period"],
+        params=["k_period", "d_period", "smooth_k"],
         value_template=None,
         outputs={
             "k": "{name}.StochK.Current.Value",
             "d": "{name}.StochD.Current.Value",
         },
-        init_template="{name} = Stochastic({k_period}, 1, {d_period})",
-        description="스토캐스틱",
+        init_template="{name} = Stochastic({k_period}, {smooth_k}, {d_period})",
+        description="스토캐스틱 오실레이터 (Fast/Slow %K, %D — smooth_k=1 Fast, 3 Slow)",
         requires_tradebar=True,
     ),
     "stochrsi": IndicatorInfo(
@@ -650,6 +650,11 @@ INDICATOR_REGISTRY: Dict[str, IndicatorInfo] = {
         lean_class="SuperTrend",
         params=["period", "multiplier"],
         value_template="{name}.Current.Value",
+        outputs={
+            "value": "{name}.Current.Value",
+            # Stateful (previous direction on ties): emitted by the code generator.
+            "direction": "{name}.Current.Value",
+        },
         init_template="{name} = SuperTrend({period}, {multiplier})",
         description="슈퍼트렌드",
         requires_tradebar=True,
@@ -757,6 +762,16 @@ INDICATOR_REGISTRY: Dict[str, IndicatorInfo] = {
         description="거래량 가중 평균가",
         requires_tradebar=True,
     ),
+    "session_vwap": IndicatorInfo(
+        id="session_vwap",
+        name="Session VWAP",
+        lean_class="SessionVWAP",
+        params=[],
+        value_template="{name}.Current.Value",
+        init_template="{name} = SessionVWAP()",
+        description="시장 거래일 시작 기준 누적 VWAP (KR KST / US ET 세션 리셋)",
+        requires_tradebar=True,
+    ),
     "vwma": IndicatorInfo(
         id="vwma",
         name="Volume Weighted Moving Average",
@@ -811,9 +826,19 @@ INDICATOR_REGISTRY: Dict[str, IndicatorInfo] = {
             "upper": "{name}.UpperBand.Current.Value",
             "middle": "{name}.MiddleBand.Current.Value",
             "lower": "{name}.LowerBand.Current.Value",
+            "percent_b": (
+                "(float('nan') if not (({name}.UpperBand.Current.Value - {name}.LowerBand.Current.Value) > 2.220446049250313e-16) "
+                "else ({name}.Price.Current.Value - {name}.LowerBand.Current.Value) "
+                "/ ({name}.UpperBand.Current.Value - {name}.LowerBand.Current.Value))"
+            ),
+            "bandwidth": (
+                "(float('nan') if not (abs({name}.MiddleBand.Current.Value) > 2.220446049250313e-16) "
+                "else ({name}.UpperBand.Current.Value - {name}.LowerBand.Current.Value) "
+                "/ {name}.MiddleBand.Current.Value * 100.0)"
+            ),
         },
         init_template="{name} = BollingerBands({period}, {std}, MovingAverageType.Simple)",
-        description="볼린저 밴드",
+        description="볼린저 밴드 (상단, 중단, 하단, %B, 밴드폭)",
     ),
     "keltner": IndicatorInfo(
         id="keltner",
@@ -935,6 +960,26 @@ INDICATOR_REGISTRY: Dict[str, IndicatorInfo] = {
         value_template="{name}",
         init_template="{name} = float('nan')",
         description="최근 N봉 거래량의 단순 평균",
+        requires_tradebar=True,
+    ),
+    "volume_ema": IndicatorInfo(
+        id="volume_ema",
+        name="Volume EMA",
+        lean_class="",
+        params=["period"],
+        value_template="{name}",
+        init_template="{name} = float('nan')",
+        description="최근 N봉 거래량의 지수이동평균",
+        requires_tradebar=True,
+    ),
+    "turnover": IndicatorInfo(
+        id="turnover",
+        name="Turnover",
+        lean_class="",
+        params=["period"],
+        value_template="{name}",
+        init_template="{name} = float('nan')",
+        description="종가×거래량 (period>1이면 N봉 평균 거래대금)",
         requires_tradebar=True,
     ),
     "volume_ratio": IndicatorInfo(
@@ -1444,7 +1489,9 @@ class BollingerBands:
     @property
     def _base_alias(self) -> str:
         """공통 alias (멀티 아웃풋 지표는 같은 alias 사용)"""
-        return f"bb_{self.period}"
+        if float(self.std) == 2.0:
+            return f"bb_{self.period}"
+        return f"bb_{self.period}_{str(self.std).replace('.', '_')}"
     
     @property
     def upper(self) -> Indicator:
@@ -1474,4 +1521,24 @@ class BollingerBands:
             {"period": self.period, "std": self.std},
             alias=self._base_alias,
             output="lower"
+        )
+
+    @property
+    def percent_b(self) -> Indicator:
+        """%B = (종가 - 하단) / (상단 - 하단)"""
+        return Indicator(
+            "bollinger",
+            {"period": self.period, "std": self.std},
+            alias=self._base_alias,
+            output="percent_b"
+        )
+
+    @property
+    def bandwidth(self) -> Indicator:
+        """밴드폭 (%) = (상단 - 하단) / 중단 * 100"""
+        return Indicator(
+            "bollinger",
+            {"period": self.period, "std": self.std},
+            alias=self._base_alias,
+            output="bandwidth"
         )

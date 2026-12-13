@@ -426,6 +426,8 @@ pub fn resolve_series_with_context(
                 "bb_upper" => indicators::bbands(&close, p(0), pf(1)).upper,
                 "bb_middle" => indicators::bbands(&close, p(0), pf(1)).middle,
                 "bb_lower" => indicators::bbands(&close, p(0), pf(1)).lower,
+                "bb_percent_b" => indicators::bb_percent_b(&close, p(0), pf(1)),
+                "bb_bandwidth" => indicators::bb_bandwidth(&close, p(0), pf(1)),
                 "atr" => indicators::atr(&high, &low, &close, p(0)),
                 "atr_trailing_stop" => {
                     indicators::atr_trailing_stop(candles, p(0), p(1).max(1), pf(2), p(3).max(1))
@@ -439,11 +441,13 @@ pub fn resolve_series_with_context(
                 "mfi" => indicators::mfi(candles, p(0)),
                 "natr" => indicators::natr(candles, p(0)),
                 "supertrend" => indicators::supertrend(candles, p(0), pf(1)),
+                "supertrend_direction" => indicators::supertrend_direction(candles, p(0), pf(1)),
                 selected @ ("adx_plus_di" | "adx_minus_di") => indicators::adx_output(&high, &low, &close, p(0), selected),
                 "adx" => indicators::adx(&high, &low, &close, p(0)),
                 "sar" => indicators::sar(candles, pf(0), pf(1), pf(2)),
                 "ibs" => indicators::ibs(&high, &low, &close),
                 "vwap" => indicators::vwap(candles, p(0)),
+                "session_vwap" => indicators::session_vwap_with_context(candles, ctx),
                 "std" => indicators::stddev(&close, p(0)),
                 "variance" => indicators::variance(&close, p(0)),
                 "disparity" => indicators::disparity(&close, p(0)),
@@ -494,6 +498,8 @@ pub fn resolve_series_with_context(
                 "consecutive_up" => indicators::consecutive(&close, true),
                 "consecutive_down" => indicators::consecutive(&close, false),
                 "volume_sma" => indicators::volume_sma(&volume, p(0)),
+                "volume_ema" => indicators::volume_ema(&volume, p(0)),
+                "turnover" => indicators::turnover(candles, p(0)),
                 "volume_ratio" => indicators::volume_ratio(&volume, p(0), p(1).max(1)),
                 "volume_spike" => indicators::volume_spike(&volume, p(0), pf(1)),
                 "ema_distance_pct" => indicators::ema_distance_pct(&close, p(0)),
@@ -653,8 +659,12 @@ pub fn resolve_series_with_context(
                         ctx,
                     )
                 }
-                "stoch_k" => indicators::stoch(&high, &low, &close, p(0), p(1).max(3)).0,
-                "stoch_d" => indicators::stoch(&high, &low, &close, p(0), p(1).max(3)).1,
+                selected @ ("stoch_k" | "stoch_d") => {
+                    let d_period = if params.len() >= 2 { p(1).max(1) } else { 3 };
+                    let smooth_k = if params.len() >= 3 { p(2).max(1) } else { 1 };
+                    let (k, d) = indicators::stoch_slow(&high, &low, &close, p(0), d_period, smooth_k);
+                    if selected == "stoch_k" { k } else { d }
+                }
                 "highest" | "max" | "maximum" => indicators::rolling_high(&close, p(0)),
                 "lowest" | "min" | "minimum" => indicators::rolling_low(&close, p(0)),
                 // offset 0 keeps the current bar in the window (e.g. the `maximum`

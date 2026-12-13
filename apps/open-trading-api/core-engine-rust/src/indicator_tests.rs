@@ -942,6 +942,234 @@ kc20[19]={:.12}/{:.12}/{:.12} kc20[39]={:.12}/{:.12}/{:.12} vol10[10]={:.12} vol
             vol[10], vol[39]
         );
     }
+
+    // ---- L2 #77 Slice A: session_vwap / slow stochastic / %B·bandwidth / supertrend direction / volume_ema·turnover ----
+
+    /// 40 deterministic bars: 20 five-minute KR bars on 2026-12-07 then 20 on 2026-12-08.
+    fn slice_a_candles() -> Vec<Candle> {
+        let (high, low, close, volume) = golden_ohlcv();
+        (0..40)
+            .map(|i| {
+                let (day, slot) = if i < 20 { (7, i) } else { (8, i - 20) };
+                let at = ts(2026, 12, day, 9, 0) + slot as i64 * 300;
+                Candle::new(at, close[i], high[i], low[i], close[i], volume[i])
+            })
+            .collect()
+    }
+
+    fn kr_ctx() -> crate::indicator_context::IndicatorEvalContext {
+        crate::indicator_context::IndicatorEvalContext::new(
+            crate::indicator_context::MarketTimezone::Kr,
+            "5m",
+        )
+    }
+
+    #[test]
+    fn session_vwap_resets_each_kr_session_and_matches_golden() {
+        let candles = slice_a_candles();
+        let ctx = kr_ctx();
+        let out = session_vwap_with_context(&candles, Some(&ctx));
+        assert!(approx(out[0], 95.9, 1e-9));
+        assert!(approx(out[19], 108.10638418079097, 1e-9));
+        // Day 2 restarts: first bar equals its own typical price.
+        let typical = (candles[20].high + candles[20].low + candles[20].close) / 3.0;
+        assert!(approx(out[20], typical, 1e-9));
+        assert!(approx(out[20], 119.3, 1e-9));
+        assert!(approx(out[39], 122.70831649831649, 1e-9));
+        // Default timezone (no ctx) is KR.
+        assert_eq!(session_vwap_with_context(&candles, None), out);
+    }
+
+    #[test]
+    fn session_vwap_us_rolls_at_20_00_et_and_zero_volume_is_nan() {
+        let et = |y, m, d, h, mi| {
+            crate::us_session::local_naive_to_epoch(
+                NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, mi, 0).unwrap(),
+            )
+        };
+        let ctx = crate::indicator_context::IndicatorEvalContext::new(
+            crate::indicator_context::MarketTimezone::Us,
+            "5m",
+        );
+        // EST (Dec) and EDT (Jul): 19:55 ET belongs to the old day, 20:00 ET starts the next.
+        for (y, m, d0, d1) in [(2026, 12, 7, 8), (2026, 7, 6, 7)] {
+            let candles = vec![
+                Candle::new(et(y, m, d0, 19, 50), 10.0, 12.0, 8.0, 10.0, 100.0),
+                Candle::new(et(y, m, d0, 19, 55), 10.0, 14.0, 10.0, 12.0, 100.0),
+                Candle::new(et(y, m, d0, 20, 0), 20.0, 21.0, 19.0, 20.0, 50.0),
+                Candle::new(et(y, m, d1, 9, 30), 30.0, 31.0, 29.0, 30.0, 0.0),
+            ];
+            let out = session_vwap_with_context(&candles, Some(&ctx));
+            assert!(approx(out[0], 10.0, 1e-9));
+            assert!(approx(out[1], 11.0, 1e-9)); // (10 + 12) / 2
+            assert!(approx(out[2], 20.0, 1e-9)); // reset at 20:00 ET
+            // Same US session as the 20:00 bar, zero extra volume keeps the average.
+            assert!(approx(out[3], 20.0, 1e-9));
+            // A session that has only zero volume so far is NaN.
+            let zero = vec![Candle::new(et(y, m, d0, 9, 30), 5.0, 6.0, 4.0, 5.0, 0.0)];
+            assert!(session_vwap_with_context(&zero, Some(&ctx))[0].is_nan());
+        }
+    }
+
+    #[test]
+    fn stoch_slow_is_backward_compatible_and_supports_free_d_period() {
+        let (high, low, close, _) = golden_ohlcv();
+        let (k_fast, d_fast) = stoch(&high, &low, &close, 14, 3);
+        let (k1, d1) = stoch_slow(&high, &low, &close, 14, 3, 1);
+        for i in 0..40 {
+            assert_eq!(k_fast[i].to_bits(), k1[i].to_bits());
+            assert_eq!(d_fast[i].to_bits(), d1[i].to_bits());
+        }
+        assert!(approx(d_fast[39], 73.47337006427921, 1e-9));
+        // Slow %K = SMA3(fast %K), %D = SMA5(slow %K).
+        let (sk, sd) = stoch_slow(&high, &low, &close, 14, 5, 3);
+        assert!(sk[14].is_nan());
+        assert!(approx(sk[15], 63.943609925692556, 1e-9));
+        assert!(approx(sk[39], 73.47337006427921, 1e-9));
+        assert!(approx(sd[19], 69.26658507422927, 1e-9));
+        assert!(approx(sd[39], 66.00411568963946, 1e-9));
+        // d_period=2 must not be clamped up to 3.
+        let (_, d2) = stoch_slow(&high, &low, &close, 14, 2, 1);
+        assert!(approx(d2[14], 68.25873913922003, 1e-9));
+        assert!(approx(d2[39], 78.96005509641878, 1e-9));
+    }
+
+    #[test]
+    fn bb_percent_b_and_bandwidth_match_golden_and_flat_is_nan() {
+        let (_, _, close, _) = golden_ohlcv();
+        let pb = bb_percent_b(&close, 20, 2.0);
+        let bw = bb_bandwidth(&close, 20, 2.0);
+        assert!(pb[18].is_nan() && bw[18].is_nan());
+        assert!(approx(pb[19], 0.9512946151357584, 1e-9));
+        assert!(approx(pb[39], 0.9206229402517048, 1e-9));
+        assert!(approx(bw[19], 21.00511004851933, 1e-9));
+        assert!(approx(bw[39], 16.88764852597174, 1e-9));
+        let b = bbands(&close, 20, 2.0);
+        assert!(approx(pb[39], (close[39] - b.lower[39]) / (b.upper[39] - b.lower[39]), 1e-12));
+        let flat = vec![10.0; 25];
+        assert!(bb_percent_b(&flat, 20, 2.0)[24].is_nan());
+        assert!(approx(bb_bandwidth(&flat, 20, 2.0)[24], 0.0, 1e-12));
+        let zero_mid = vec![0.0; 25];
+        assert!(bb_bandwidth(&zero_mid, 20, 2.0)[24].is_nan());
+    }
+
+    #[test]
+    fn supertrend_direction_tracks_trend_and_keeps_value_bit_identical() {
+        let candles = slice_a_candles();
+        let value = supertrend(&candles, 10, 3.0);
+        let dir = supertrend_direction(&candles, 10, 3.0);
+        let (v2, d2) = supertrend_components(&candles, 10, 3.0);
+        for i in 0..40 {
+            assert_eq!(value[i].to_bits(), v2[i].to_bits());
+            assert_eq!(dir[i].to_bits(), d2[i].to_bits());
+        }
+        assert!(dir[..9].iter().all(|d| d.is_nan()));
+        // Golden: downtrend until bar 25, flips to uptrend at bar 26.
+        assert_eq!((dir[9], dir[25], dir[26], dir[39]), (-1.0, -1.0, 1.0, 1.0));
+        assert!(approx(value[9], 120.805, 1e-9));
+        assert!(approx(value[26], 107.69717907921529, 1e-9));
+        assert!(approx(value[39], 115.60635505219973, 1e-9));
+        assert!(dir[9..].iter().all(|d| *d == 1.0 || *d == -1.0));
+        // Uptrend line sits at/below the close, downtrend line at/above it.
+        for i in 9..40 {
+            if dir[i] > 0.0 {
+                assert!(value[i] <= candles[i].close + 1e-9);
+            } else {
+                assert!(value[i] >= candles[i].close - 1e-9);
+            }
+        }
+        // Rising then falling series flips +1 -> -1.
+        let mut bars = Vec::new();
+        for i in 0..30 {
+            let c = if i < 15 { 100.0 + i as f64 * 2.0 } else { 128.0 - (i - 14) as f64 * 4.0 };
+            bars.push(Candle::new(i as i64, c, c + 1.0, c - 1.0, c, 1.0));
+        }
+        let d = supertrend_direction(&bars, 5, 1.0);
+        assert_eq!(d[14], 1.0);
+        assert_eq!(d[29], -1.0);
+    }
+
+    #[test]
+    fn slice_a_indicators_resolve_end_to_end_through_map_and_dsl() {
+        use crate::dsl::{resolve_series_with_context, Operand};
+        use serde_json::Value;
+        use std::collections::BTreeMap;
+        let candles = slice_a_candles();
+        let ctx = kr_ctx();
+        let run = |id: &str, output: &str, params: &[(&str, f64)]| -> Vec<f64> {
+            let map: BTreeMap<String, Value> =
+                params.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect();
+            let resolved = crate::indicator_map::resolve_indicator(id, output, &map)
+                .unwrap_or_else(|| panic!("{id}/{output} must resolve"));
+            let op = Operand::Indicator { name: resolved.name, params: resolved.params };
+            resolve_series_with_context(&op, &candles, Some(&ctx))
+        };
+        // Free %D period (previously clamped to >= 3) and Slow %K through the DSL.
+        let d2 = run("stochastic", "d", &[("k_period", 14.0), ("d_period", 2.0)]);
+        assert!(approx(d2[14], 68.25873913922003, 1e-9));
+        assert!(approx(d2[39], 78.96005509641878, 1e-9));
+        let sk = run("stochastic", "k", &[("k_period", 14.0), ("d_period", 5.0), ("smooth_k", 3.0)]);
+        assert!(approx(sk[15], 63.943609925692556, 1e-9));
+        let sd = run("stochastic", "d", &[("k_period", 14.0), ("d_period", 5.0), ("smooth_k", 3.0)]);
+        assert!(approx(sd[39], 66.00411568963946, 1e-9));
+        // Default stochastic is unchanged Fast 14/3.
+        let d_default = run("stochastic", "d", &[]);
+        assert!(approx(d_default[39], 73.47337006427921, 1e-9));
+
+        let sv = run("session_vwap", "value", &[]);
+        assert!(approx(sv[20], 119.3, 1e-9));
+        assert!(approx(sv[39], 122.70831649831649, 1e-9));
+        let pb = run("bollinger", "percent_b", &[]);
+        assert!(approx(pb[39], 0.9206229402517048, 1e-9));
+        let bw = run("bollinger", "bandwidth", &[]);
+        assert!(approx(bw[39], 16.88764852597174, 1e-9));
+        let dir = run("supertrend", "direction", &[]);
+        assert_eq!((dir[25], dir[26]), (-1.0, 1.0));
+        let ve = run("volume_ema", "value", &[("period", 10.0)]);
+        assert!(approx(ve[39], 2725.0, 1e-9));
+        let t5 = run("turnover", "value", &[("period", 5.0)]);
+        assert!(approx(t5[39], 360312.5, 1e-9));
+        // Native aliases route back through the same map.
+        assert!(crate::indicator_map::resolve_indicator("bb_percent_b", "value", &BTreeMap::new()).is_some());
+        assert!(crate::indicator_map::resolve_indicator("supertrend_direction", "value", &BTreeMap::new()).is_some());
+    }
+
+    #[test]
+    fn slice_a_requirement_warmups() {
+        use crate::c1_preparation::requirements::native;
+        let bars = |name: &str, params: &[f64]| native(name, params, 0).unwrap().bars;
+        assert_eq!(bars("stoch_k", &[14.0]), 14);
+        assert_eq!(bars("stoch_d", &[14.0]), 16); // k + (default d=3) - 1, unchanged
+        assert_eq!(bars("stoch_d", &[14.0, 2.0, 1.0]), 15); // d_period=2 is no longer raised to 3
+        assert_eq!(bars("stoch_d", &[14.0, 5.0, 3.0]), 14 + 2 + 4);
+        assert_eq!(bars("stoch_k", &[14.0, 5.0, 3.0]), 16);
+        assert_eq!(bars("session_vwap", &[]), 1);
+        assert_eq!(bars("bb_percent_b", &[20.0, 2.0]), 20);
+        assert_eq!(bars("volume_ema", &[10.0]), 10);
+        assert_eq!(bars("turnover", &[5.0]), 5);
+        assert_eq!(bars("supertrend_direction", &[10.0, 3.0]), 10);
+        assert!(native("stoch_d", &[14.0, 0.0, 1.0], 0).is_err());
+        assert!(native("stoch_k", &[14.0, 3.0, 0.0], 0).is_err());
+    }
+
+    #[test]
+    fn volume_ema_and_turnover_match_golden() {
+        let candles = slice_a_candles();
+        let volume: Vec<f64> = candles.iter().map(|c| c.volume).collect();
+        let ve = volume_ema(&volume, 10);
+        assert!(ve[8].is_nan());
+        assert!(approx(ve[9], 1225.0, 1e-9));
+        assert!(approx(ve[39], 2725.0, 1e-9));
+        let t1 = turnover(&candles, 1);
+        let t5 = turnover(&candles, 5);
+        assert!(approx(t1[0], 95800.0, 1e-9));
+        assert!(approx(t1[39], 385417.5, 1e-9));
+        assert!(t5[3].is_nan());
+        assert!(approx(t5[4], 110325.0, 1e-9));
+        assert!(approx(t5[39], 360312.5, 1e-9));
+        assert!(turnover(&candles, 0).iter().all(|v| v.is_nan()));
+    }
+
 }
 
 #[cfg(test)]
@@ -992,6 +1220,7 @@ mod sar_tests {
         assert!(values[4].is_finite());
         assert!(values[4] < candles[4].close);
     }
+
 }
 
 #[cfg(test)]
