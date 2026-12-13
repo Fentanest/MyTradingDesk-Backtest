@@ -55,6 +55,8 @@ pub struct GraphSeriesData {
     /// Per-symbol external series context for the graph runtime.
     pub context_by_symbol: HashMap<String, RuntimeSeriesContext>,
     pub preroll_diagnostics: Vec<PrerollDiagnostic>,
+    /// Data-availability notices surfaced with the result (e.g. partial KIS flow coverage).
+    pub data_warnings: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -374,6 +376,7 @@ pub fn build_graph_series(
 
     let requirements = preparation::strategy_requirements(&base_tf, [], Some(plan))?;
     let mut preroll_diagnostics = Vec::new();
+    let mut data_warnings = Vec::new();
     let mut signal_count = 0;
     for symbol in &req.symbols {
         let is_us = req.is_us();
@@ -406,11 +409,13 @@ pub fn build_graph_series(
             ..Default::default()
         };
         if crate::graph_runtime::model::plan_uses_investor_flow(plan) {
-            let rows = crate::investor_flow_store::read_kis_flow_rows(data_root, &venue, symbol)?;
-            if rows.is_empty() {
-                return Err(format!("INVESTOR_FLOW_UNAVAILABLE: {symbol}의 KIS 일별 투자자 수급(FHPTJ04160001) 데이터가 없습니다. 먼저 수급 데이터를 수집해 주세요."));
+            let coverage = crate::investor_flow_store::validate_kis_flow_coverage(
+                data_root, &venue, symbol, &req.start_date, &req.end_date,
+            )?;
+            if let Some(warning) = coverage.warning {
+                data_warnings.push(warning);
             }
-            context.investor_flow = Some(rows);
+            context.investor_flow = Some(coverage.rows);
         }
         // One auxiliary-series read: raw rows -> end bound -> calculation clock.
         let load_rows = |series_ref: &RuntimeSeriesRef, lower: bool, optional: bool| -> Result<Vec<Candle>, String> {
@@ -610,6 +615,7 @@ pub fn build_graph_series(
         base_by_symbol,
         context_by_symbol,
         preroll_diagnostics,
+        data_warnings,
     })
 }
 

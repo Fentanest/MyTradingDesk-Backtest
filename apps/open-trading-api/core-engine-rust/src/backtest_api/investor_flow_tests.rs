@@ -72,6 +72,35 @@ fn kr_flow_without_kis_json_never_falls_back_to_the_ls_csv() {
 }
 
 #[test]
+fn kr_flow_window_without_overlap_is_refused_in_execution() {
+    let f = Fixture::new();
+    let req = request("kr", "005930", "1d");
+    f.bars("krx", "D", "005930", &[bar(day("2026-07-01"), 50.), bar(day("2026-07-02"), 50.)]);
+    f.write("investor-flow-store/kis/krx/005930.json", &kis_json(&[("20261211", "100")]));
+    let plan = prepare_strategy(&flow_document(), &BTreeMap::new(), "1d", "kr").unwrap().2.unwrap();
+    let error = execute_backtest(&f.state(), &req, None, None, Some(plan)).unwrap_err();
+    assert!(error.starts_with("INVESTOR_FLOW_UNAVAILABLE:"), "{error}");
+    assert!(error.contains("요청 기간 2026-07-01~2026-07-02"), "{error}");
+    assert!(error.contains("확보 기간: 2026-12-11~2026-12-11"), "{error}");
+}
+
+#[test]
+fn kr_flow_partial_window_runs_and_reports_the_uncovered_range() {
+    let f = Fixture::new();
+    let req = request("kr", "005930", "1d");
+    f.bars("krx", "D", "005930", &[bar(day("2026-07-01"), 50.), bar(day("2026-07-02"), 50.)]);
+    f.write("investor-flow-store/kis/krx/005930.json", &kis_json(&[("20260701", "100")]));
+    let plan = prepare_strategy(&flow_document(), &BTreeMap::new(), "1d", "kr").unwrap().2.unwrap();
+    let result = execute_backtest(&f.state(), &req, None, None, Some(plan)).unwrap();
+    assert!(
+        result.data_warnings.iter().any(|warning| warning.contains("일부만 포함")
+            && warning.contains("확보 기간(2026-07-01~2026-07-01)")),
+        "{:?}",
+        result.data_warnings
+    );
+}
+
+#[test]
 fn kr_flow_with_kis_json_runs_and_buys_on_positive_net_buy() {
     let f = Fixture::new();
     let req = request("kr", "005930", "1d");

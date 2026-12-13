@@ -76,6 +76,9 @@ def user_error(reason: str, path: str) -> tuple[str | None, str]:
     """Return (error_code, message) for ``path`` = preflight | strategy_read | job."""
     code, detail = reason_code(reason)
     if code in REASON_MESSAGES:
+        if code == "INVESTOR_FLOW_UNAVAILABLE" and _is_user_sentence(detail):
+            # Period coverage guidance (requested vs stored) is already user-facing.
+            return code, USER_ERRORS["job_prefix"] + detail if path == "job" else detail
         message = REASON_MESSAGES[code]
         if code in ("KRX_FINALITY_PENDING", "KRX_REIMPORT_REQUIRED", "KRX_PROOF_UNAVAILABLE"):
             match = re.fullmatch(r"([A-Za-z0-9]{6}): ([0-9]{4}-[0-9]{2}-[0-9]{2})", detail)

@@ -29,6 +29,7 @@ type strategyExecutionCheck struct {
 	Target     string              `json:"target"`
 	Status     string              `json:"status"`
 	FirstError *strategyCheckError `json:"first_error,omitempty"`
+	Warnings   []string            `json:"warnings,omitempty"`
 }
 type strategyWtsIssue struct {
 	Code    string `json:"code"`

@@ -118,6 +118,10 @@ pub(crate) struct CheckRequest {
 struct ExecutionContext {
     interval: String,
     market: String,
+    symbols: Vec<String>,
+    venue: String,
+    start_date: String,
+    end_date: String,
     #[serde(default, alias="param_overrides")]
     params: BTreeMap<String, Value>,
     #[serde(flatten)]
@@ -125,6 +129,12 @@ struct ExecutionContext {
 }
 
 pub(crate) fn check(body: CheckRequest) -> Value {
+    check_with_data_root(body, None)
+}
+
+/// Same check as [`check`]; when `data_root` is available it also verifies KIS
+/// investor-flow coverage for the requested window before claiming support.
+pub(crate) fn check_with_data_root(body: CheckRequest, data_root: Option<&str>) -> Value {
     let doc = match document(&body.yaml) {
         Ok(doc) => doc,
         Err(error) => return json!({"document":{"valid":false,"first_error":error_detail(&error)}}),
@@ -144,12 +154,45 @@ pub(crate) fn check(body: CheckRequest) -> Value {
     if missing { result["execution"] = json!({"target":"rust","status":"needs_context"}); return result; }
     let prepared = serde_json::from_value::<ExecutionContext>(body.context)
         .map_err(|e| format!("EXECUTION_CONTEXT_INVALID: context: {e}"))
-        .and_then(|ctx| crate::backtest_api::prepare_risk_strategy(&doc,&ctx.params,&ctx.interval,&ctx.job,&ctx.market).map(|_| ()));
+        .and_then(|ctx| {
+            crate::backtest_api::prepare_risk_strategy(&doc,&ctx.params,&ctx.interval,&ctx.job,&ctx.market)
+                .map(|prepared| (ctx, prepared))
+        });
     result["execution"] = match prepared {
-        Ok(()) => json!({"target":"rust","status":"supported"}),
         Err(error) => json!({"target":"rust","status":"unsupported","first_error":error_detail(&error)}),
+        Ok((ctx, prepared)) => match flow_coverage_warnings(data_root, &ctx, prepared.2.as_ref()) {
+            Err(message) => json!({"target":"rust","status":"unsupported","first_error":error_detail(&message)}),
+            Ok(warnings) => {
+                let mut execution = json!({"target":"rust","status":"supported"});
+                if !warnings.is_empty() { execution["warnings"] = json!(warnings); }
+                execution
+            }
+        },
     };
     result
+}
+
+/// KR investor-flow strategies need the KIS store to cover at least part of the
+/// requested window; partial coverage is reported as a warning, not a refusal.
+fn flow_coverage_warnings(
+    data_root: Option<&str>,
+    ctx: &ExecutionContext,
+    plan: Option<&crate::graph_runtime::model::RuntimeGraphPlan>,
+) -> Result<Vec<String>, String> {
+    let Some(root) = data_root else { return Ok(Vec::new()) };
+    if ctx.market.eq_ignore_ascii_case("us")
+        || !plan.is_some_and(crate::graph_runtime::model::plan_uses_investor_flow)
+    {
+        return Ok(Vec::new());
+    }
+    let mut warnings = Vec::new();
+    for symbol in &ctx.symbols {
+        let coverage = crate::investor_flow_store::validate_kis_flow_coverage(
+            root, &ctx.venue, symbol, &ctx.start_date, &ctx.end_date,
+        )?;
+        if let Some(warning) = coverage.warning { warnings.push(warning); }
+    }
+    Ok(warnings)
 }
 
 #[cfg(test)]
@@ -159,7 +202,12 @@ impl CheckRequest {
     }
 }
 
-pub(crate) async fn handler(Json(body): Json<CheckRequest>) -> Json<Value> { Json(check(body)) }
+pub(crate) async fn handler(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::EngineState>>,
+    Json(body): Json<CheckRequest>,
+) -> Json<Value> {
+    Json(check_with_data_root(body, Some(&state.data_root)))
+}
 
 #[cfg(test)]
 mod tests {
@@ -266,6 +314,46 @@ mod investor_flow_and_fundamental_tests {
         let venue = if market == "us" { "us" } else { "krx" };
         CheckRequest { yaml: source.into(), validation_mode: "execution".into(), context: json!({"market": market, "interval": interval, "symbols": ["005930"], "session": "J", "venue": venue, "start_date": "2026-01-01", "end_date": "2026-02-01"}) }
     }
+    #[test]
+    fn kr_flow_preflight_refuses_a_window_with_zero_covered_days() {
+        let dir = crate::test_temp::TestTempDir::new("sc-flow-coverage");
+        let root = dir.to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        let store = root.join("investor-flow-store/kis/krx");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("005930.json"), json!({"source":"kis","tr":"FHPTJ04160001",
+            "cutover_date":"20260601","amount_unit":"million_KRW_documented_unverified",
+            "quantity_unit":"shares","equivalence_verified":false,
+            "rows":{"20261211":{"stck_bsop_date":"20261211","frgn_ntby_tr_pbmn":"100"},
+                    "20261212":{"stck_bsop_date":"20261212","frgn_ntby_tr_pbmn":"120"}}})
+            .to_string()).unwrap();
+        let checked = check_with_data_root(request(FLOW, "kr", "1d"), Some(root.to_str().unwrap()));
+        assert_eq!(checked["execution"]["status"], "unsupported", "{checked}");
+        assert_eq!(checked["execution"]["first_error"]["code"], "INVESTOR_FLOW_UNAVAILABLE", "{checked}");
+        let message = checked["execution"]["first_error"]["message"].as_str().unwrap();
+        assert!(message.contains("요청 기간 2026-01-01~2026-02-01"), "{message}");
+        assert!(message.contains("확보 기간: 2026-12-11~2026-12-12"), "{message}");
+    }
+
+    #[test]
+    fn kr_flow_preflight_warns_when_the_window_is_partially_covered() {
+        let dir = crate::test_temp::TestTempDir::new("sc-flow-partial");
+        let root = dir.to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        let store = root.join("investor-flow-store/kis/krx");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("005930.json"), json!({"source":"kis","tr":"FHPTJ04160001",
+            "cutover_date":"20260601","amount_unit":"million_KRW_documented_unverified",
+            "quantity_unit":"shares","equivalence_verified":false,
+            "rows":{"20260102":{"stck_bsop_date":"20260102","frgn_ntby_tr_pbmn":"100"}}})
+            .to_string()).unwrap();
+        let checked = check_with_data_root(request(FLOW, "kr", "1d"), Some(root.to_str().unwrap()));
+        assert_eq!(checked["execution"]["status"], "supported", "{checked}");
+        let warnings = checked["execution"]["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{checked}");
+        assert!(warnings[0].as_str().unwrap().contains("일부만 포함"), "{checked}");
+    }
+
     #[test]
     fn us_investor_flow_is_blocked_in_wts_compatibility_and_execution() {
         let us = check(request(FLOW, "us", "1d"));

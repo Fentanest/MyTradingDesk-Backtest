@@ -1151,7 +1151,10 @@ kc20[19]={:.12}/{:.12}/{:.12} kc20[39]={:.12}/{:.12}/{:.12} vol10[10]={:.12} vol
         let rows = investor_flow_golden_rows();
         let kst = |d: &str, hhmm: &str| crate::candle::kst_naive_to_epoch(
             chrono::NaiveDateTime::parse_from_str(&format!("{d}{hhmm}"), "%Y%m%d%H%M").unwrap());
-        let daily: Vec<Candle> = rows.iter().map(|r| Candle::new(kst(&r.date, "0000"), 1.0, 1.0, 1.0, 1.0, 1.0)).collect();
+        // Production daily/period labels are 00:00 UTC of the bar's date.
+        let utc = |d: &str| chrono::NaiveDate::parse_from_str(d, "%Y%m%d").unwrap()
+            .and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        let daily: Vec<Candle> = rows.iter().map(|r| Candle::new(utc(&r.date), 1.0, 1.0, 1.0, 1.0, 1.0)).collect();
         let v1 = investor_flow_indicator_series(&daily, false, &rows, "foreign_net_buy", 1);
         assert_eq!(v1[9], 80.0);
         let v3 = investor_flow_indicator_series(&daily, false, &rows, "foreign_net_buy", 3);
@@ -1184,6 +1187,30 @@ kc20[19]={:.12}/{:.12}/{:.12} kc20[39]={:.12}/{:.12}/{:.12} vol10[10]={:.12} vol
         let c = crate::indicator_map::resolve_indicator("retail_net_buy", "consecutive_days", &map).unwrap();
         assert_eq!(c.name, "retail_net_buy_consecutive");
         assert_eq!(crate::c1_preparation::requirements::native("inst_net_buy", &[3.0], 0).unwrap().bars, 3);
+    }
+
+    #[test]
+    fn investor_flow_daily_bars_use_utc_date_and_never_see_the_next_day() {
+        let row = |date: &str, amount: f64| crate::graph_runtime::model::RuntimeInvestorFlowRow {
+            date: date.to_string(), foreign_amount: amount, foreign_qty: amount,
+            inst_amount: 0.0, inst_qty: 0.0, retail_amount: 0.0, retail_qty: 0.0,
+        };
+        // A daily base read under an intraday clock is shifted to 16:00 UTC
+        // (= next day 01:00 KST). It must still be labeled with its own date.
+        let shifted = |d: &str| chrono::NaiveDate::parse_from_str(d, "%Y%m%d").unwrap()
+            .and_hms_opt(16, 0, 0).unwrap().and_utc().timestamp();
+        let bar_1210 = Candle::new(shifted("20261210"), 1.0, 1.0, 1.0, 1.0, 1.0);
+        // Only the next day's flow exists: 2026-12-10 must not see 2026-12-11.
+        let future_only = vec![row("20261211", 999.0)];
+        assert!(investor_flow_indicator_series(&[bar_1210], false, &future_only, "foreign_net_buy", 1)[0].is_nan());
+        // With both days, 2026-12-10 reads 100.0 and 2026-12-11 reads 999.0.
+        let both = vec![row("20261210", 100.0), row("20261211", 999.0)];
+        let bars = [bar_1210, Candle::new(shifted("20261211"), 1.0, 1.0, 1.0, 1.0, 1.0)];
+        assert_eq!(investor_flow_indicator_series(&bars, false, &both, "foreign_net_buy", 1), vec![100.0, 999.0]);
+        // The unshifted 00:00 UTC daily label is the same date too.
+        let original = Candle::new(chrono::NaiveDate::from_ymd_opt(2026, 12, 10).unwrap()
+            .and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(), 1.0, 1.0, 1.0, 1.0, 1.0);
+        assert_eq!(investor_flow_indicator_series(&[original], false, &both, "foreign_net_buy", 1), vec![100.0]);
     }
 
     #[test]

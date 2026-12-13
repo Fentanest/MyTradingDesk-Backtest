@@ -275,21 +275,31 @@ pub(crate) fn user_error(reason: &str, path: ErrorPath) -> (Option<String>, Stri
         ErrorPath::StrategyRead => "strategy_read",
         ErrorPath::Job => "job",
     }];
-    let message = match code.and_then(|code| table.codes.get(code)) {
-        Some(template) => {
-            let message = if matches!(code, Some("KRX_FINALITY_PENDING" | "KRX_REIMPORT_REQUIRED" | "KRX_PROOF_UNAVAILABLE")) {
-                let Some((symbol, day)) = detail.split_once(": ").filter(|(symbol, day)|
-                    symbol.len() == 6 && symbol.bytes().all(|c| c.is_ascii_alphanumeric())
-                    && day.len() == 10 && chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
-                        .is_ok_and(|date| date.to_string() == *day)) else {
-                    return (code.map(str::to_string), generic.clone());
-                };
-                template.replace("{symbol}", symbol).replace("{date}", day)
-            } else { template.clone() };
-            if matches!(path, ErrorPath::Job) { format!("{}{message}", table.job_prefix) } else { message }
-        },
-        None if is_user_sentence(detail) => detail.to_string(),
-        None => generic.clone(),
+    let message = if code == Some("INVESTOR_FLOW_UNAVAILABLE") && is_user_sentence(detail) {
+        // Period coverage guidance (requested vs stored) is already user-facing;
+        // keep it instead of replacing it with the fixed table sentence.
+        if matches!(path, ErrorPath::Job) {
+            format!("{}{detail}", table.job_prefix)
+        } else {
+            detail.to_string()
+        }
+    } else {
+        match code.and_then(|code| table.codes.get(code)) {
+            Some(template) => {
+                let message = if matches!(code, Some("KRX_FINALITY_PENDING" | "KRX_REIMPORT_REQUIRED" | "KRX_PROOF_UNAVAILABLE")) {
+                    let Some((symbol, day)) = detail.split_once(": ").filter(|(symbol, day)|
+                        symbol.len() == 6 && symbol.bytes().all(|c| c.is_ascii_alphanumeric())
+                        && day.len() == 10 && chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+                            .is_ok_and(|date| date.to_string() == *day)) else {
+                        return (code.map(str::to_string), generic.clone());
+                    };
+                    template.replace("{symbol}", symbol).replace("{date}", day)
+                } else { template.clone() };
+                if matches!(path, ErrorPath::Job) { format!("{}{message}", table.job_prefix) } else { message }
+            },
+            None if is_user_sentence(detail) => detail.to_string(),
+            None => generic.clone(),
+        }
     };
     (code.map(str::to_string), message)
 }
@@ -1623,6 +1633,7 @@ fn execute_backtest(
         )
         .map(|mut result| {
             result.preroll_diagnostics = data.preroll_diagnostics;
+            result.data_warnings.extend(data.data_warnings);
             result
         })
         .map_err(|err| err.to_string()));
