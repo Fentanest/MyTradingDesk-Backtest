@@ -778,6 +778,134 @@ mod tests {
             }
         }
     }
+
+    fn golden_ohlcv() -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let close: Vec<f64> = (0..40)
+            .map(|i| 100.0 + i as f64 * 0.75 + ((i % 7) as f64 - 3.0) * 1.4)
+            .collect();
+        let high = close.iter().enumerate().map(|(i, c)| c + 1.5 + (i % 5) as f64 * 0.4).collect();
+        let low = close.iter().enumerate().map(|(i, c)| c - 1.2 - (i % 4) as f64 * 0.3).collect();
+        let volume = (0..40).map(|i| 1000.0 + i as f64 * 50.0).collect();
+        (high, low, close, volume)
+    }
+
+    #[test]
+    fn sma_and_vwma_recover_after_nan_exits_window() {
+        let period = 3;
+        let mut values: Vec<f64> = (0..10).map(|i| 10.0 + i as f64).collect();
+        values[4] = f64::NAN;
+        let out = sma(&values, period);
+        for i in 2..10 {
+            if (4..=6).contains(&i) {
+                assert!(out[i].is_nan(), "sma[{i}] must be NaN while NaN is in window");
+            } else {
+                let expect = values[i - 2..=i].iter().sum::<f64>() / 3.0;
+                assert!(approx(out[i], expect, 1e-12), "sma[{i}]={}", out[i]);
+            }
+        }
+        let volume = vec![10.0; 10];
+        let vw = vwma(&values, &volume, period);
+        for i in 2..10 {
+            if (4..=6).contains(&i) {
+                assert!(vw[i].is_nan(), "vwma[{i}]");
+            } else {
+                let expect = values[i - 2..=i].iter().sum::<f64>() / 3.0;
+                assert!(approx(vw[i], expect, 1e-12), "vwma[{i}]={}", vw[i]);
+            }
+        }
+        // eom emits NaN on zero-volume bars; the SMA afterwards must recover.
+        let (high, low, _, mut vol) = golden_ohlcv();
+        vol[10] = 0.0;
+        let e = eom(&high, &low, &vol, 5, 1e6);
+        assert!(e[10..15].iter().all(|v| v.is_nan()));
+        assert!(e[15].is_finite() && e[39].is_finite());
+    }
+
+    #[test]
+    fn golden_vectors_bt_wts_formula_parity() {
+        let (high, low, close, _volume) = golden_ohlcv();
+        let n = 40;
+        let eps = 1e-9;
+        // Independent reference formulas.
+        let ref_ema = |v: &[f64], p: usize| -> Vec<f64> {
+            let k = 2.0 / (p as f64 + 1.0);
+            let mut o = vec![f64::NAN; v.len()];
+            o[p - 1] = v[..p].iter().sum::<f64>() / p as f64;
+            for i in p..v.len() {
+                o[i] = v[i] * k + o[i - 1] * (1.0 - k);
+            }
+            o
+        };
+        let mut tr = vec![0.0; n];
+        tr[0] = high[0] - low[0];
+        for i in 1..n {
+            tr[i] = (high[i] - low[i])
+                .max((high[i] - close[i - 1]).abs())
+                .max((low[i] - close[i - 1]).abs());
+        }
+        let ref_atr = |p: usize| -> Vec<f64> {
+            let mut o = vec![f64::NAN; n];
+            o[p - 1] = tr[..p].iter().sum::<f64>() / p as f64;
+            for i in p..n {
+                o[i] = (o[i - 1] * (p as f64 - 1.0) + tr[i]) / p as f64;
+            }
+            o
+        };
+        let s10 = sma(&close, 10);
+        let e12 = ema(&close, 12);
+        let e26 = ema(&close, 26);
+        let r12 = ref_ema(&close, 12);
+        let r26 = ref_ema(&close, 26);
+        let line: Vec<f64> = (25..n).map(|i| r12[i] - r26[i]).collect();
+        let rsig = ref_ema(&line, 9);
+        let m = macd(&close, 12, 26, 9);
+        let at = atr(&high, &low, &close, 14);
+        let ra = ref_atr(14);
+        let kc = keltner(&high, &low, &close, 20, 2.0);
+        let r20 = ref_ema(&close, 20);
+        let ra20 = ref_atr(20);
+        let vol = volatility_ind(&close, 10);
+        let rets: Vec<f64> = (1..n).map(|i| (close[i] / close[i - 1] - 1.0) * 100.0).collect();
+        let ref_vol = |i: usize| -> f64 {
+            let w = &rets[i - 10..i]; // returns index j corresponds to bar j+1
+            let mean = w.iter().sum::<f64>() / 10.0;
+            (w.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / 10.0).sqrt()
+        };
+        let ref_sma10 = |i: usize| close[i - 9..=i].iter().sum::<f64>() / 10.0;
+        for &i in &[9usize, 39] {
+            assert!(approx(s10[i], ref_sma10(i), eps));
+        }
+        for &i in &[25usize, 39] {
+            assert!(approx(e12[i], r12[i], eps) && approx(e26[i], r26[i], eps));
+        }
+        for &i in &[33usize, 39] {
+            let (l, sg) = (r12[i] - r26[i], rsig[i - 25]);
+            assert!(approx(m.macd[i], l, eps));
+            assert!(approx(m.signal[i], sg, eps));
+            assert!(approx(m.hist[i], l - sg, eps));
+        }
+        for &i in &[13usize, 39] {
+            assert!(approx(at[i], ra[i], eps));
+        }
+        for &i in &[19usize, 39] {
+            assert!(approx(kc.middle[i], r20[i], eps));
+            assert!(approx(kc.upper[i], r20[i] + 2.0 * ra20[i], eps));
+            assert!(approx(kc.lower[i], r20[i] - 2.0 * ra20[i], eps));
+        }
+        for &i in &[10usize, 39] {
+            assert!(approx(vol[i], ref_vol(i), eps), "vol[{i}]={} ref={}", vol[i], ref_vol(i));
+        }
+        println!(
+            "GOLDEN sma10[9]={:.12} sma10[39]={:.12} ema12[39]={:.12} ema26[39]={:.12} \
+macd[33]={:.12}/{:.12}/{:.12} macd[39]={:.12}/{:.12}/{:.12} atr14[13]={:.12} atr14[39]={:.12} \
+kc20[19]={:.12}/{:.12}/{:.12} kc20[39]={:.12}/{:.12}/{:.12} vol10[10]={:.12} vol10[39]={:.12}",
+            s10[9], s10[39], e12[39], e26[39],
+            m.macd[33], m.signal[33], m.hist[33], m.macd[39], m.signal[39], m.hist[39],
+            at[13], at[39],
+            kc.middle[19], kc.upper[19], kc.lower[19], kc.middle[39], kc.upper[39], kc.lower[39],
+            vol[10], vol[39]
+        );
+    }
 }
 
 #[cfg(test)]

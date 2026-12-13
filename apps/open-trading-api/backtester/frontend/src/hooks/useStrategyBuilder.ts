@@ -370,7 +370,7 @@ function generateAutoConditions(
       switch (id) {
         case "natr": entryVal = 2.0; exitVal = 1.0; break;
         case "beta": entryVal = 1.0; exitVal = 0.8; break;
-        case "volatility_ind": entryVal = 0.02; exitVal = 0.01; break;
+        case "volatility_ind": entryVal = 2; exitVal = 1; break;
         case "std": entryVal = 1.0; exitVal = 0.5; break;
         case "variance": entryVal = 1.0; exitVal = 0.5; break;
       }
