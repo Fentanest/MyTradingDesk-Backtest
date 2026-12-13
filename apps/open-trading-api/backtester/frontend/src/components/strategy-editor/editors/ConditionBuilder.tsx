@@ -37,6 +37,24 @@ import {
   CANDLESTICK_SIGNAL_OPTIONS,
 } from "@/generated/frontend-shared/strategy/builder-types";
 import { CANDLESTICK_PATTERNS } from "@/generated/frontend-shared/strategy/constants";
+import {
+  MAX_GROUP_DEPTH,
+  WEEKDAY_LABELS,
+  addChildGroup,
+  addConditionAt,
+  barsProblem,
+  canAddChildGroup,
+  canUseStageAction,
+  countConditionsDeep,
+  isWeekdayNumber,
+  parseBarsInput,
+  removeChildGroup,
+  removeConditionAt,
+  reorderConditionsAt,
+  setGroupLogic,
+  setGroupNegate,
+  updateConditionAt,
+} from "@/lib/strategy-editor/conditionGroupHelpers";
 import { numericInputDisplay, operandForDisplay, refDisplay, refOptionLabel, resolveParamRef } from "../builder-workspace-model";
 import type { ParamValue } from "@/generated/frontend-shared/strategy/file-types";
 import {
@@ -62,6 +80,8 @@ interface ConditionBuilderProps {
   onRemoveCondition: (id: string) => void;
   onReorderConditions: (conditions: BuilderCondition[]) => void;
   onSetLogic: (logic: "AND" | "OR") => void;
+  /** 중첩 그룹·그룹 부정까지 포함해 그룹 전체를 바꾼다. 주어지면 모든 편집이 이 경로를 쓴다. */
+  onChangeGroup?: (group: BuilderConditionGroup) => void;
   eventFieldsEnabled?: boolean;
   /** `$buy_level` 같은 값 참조를 그 전략 매개변수 기본값으로 보이기 위한 목록(표시 전용). */
   runtimeParams?: BuilderRuntimeParam[];
@@ -113,13 +133,13 @@ const OPERAND_TYPE_LABELS: Record<ConditionOperandType, string> = {
   indicator: "지표",
   value: "비교값",
   fundamental: "펀더멘털",
-  calendar: "달력(요일)",
+  calendar: "달력",
   session: "당일(세션)",
   event: "체결 사건",
 };
 
-const LEFT_OPERAND_TYPES: ConditionOperandType[] = ["price", "indicator", "fundamental", "session"];
-const RIGHT_OPERAND_TYPES: ConditionOperandType[] = ["indicator", "price", "value", "fundamental", "session"];
+const LEFT_OPERAND_TYPES: ConditionOperandType[] = ["price", "indicator", "fundamental", "session", "calendar"];
+const RIGHT_OPERAND_TYPES: ConditionOperandType[] = ["indicator", "price", "value", "fundamental", "session", "calendar"];
 
 const EVENT_FIELD_OPTIONS: Array<{
   value: RuntimeEventField;
@@ -228,6 +248,9 @@ function createDefaultOperand(
   if (type === "event") {
     return { type: "event", eventField: "side" };
   }
+  if (type === "calendar") {
+    return { type: "calendar", calendarField: "weekday" };
+  }
 
   const preferred = indicators.find((indicator) => indicator.alias !== avoidAlias) || indicators[0];
   if (!preferred) {
@@ -253,13 +276,13 @@ export function ConditionBuilder({
   onRemoveCondition,
   onReorderConditions,
   onSetLogic,
+  onChangeGroup,
   eventFieldsEnabled = false,
   runtimeParams = [],
 }: ConditionBuilderProps) {
   const [showTemplates, setShowTemplates] = useState(false);
   const [showCandlestickTemplates, setShowCandlestickTemplates] = useState(false);
-  const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
-  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const [drag, setDrag] = useState<{ key: string; from: number; over: number | null } | null>(null);
 
   const templatesByCategory = useMemo(() => {
     const grouped: Record<string, ConditionTemplate[]> = {};
@@ -362,69 +385,49 @@ export function ConditionBuilder({
     setShowCandlestickTemplates(false);
   }, [indicators, createIndicator, onAddIndicator, onAddCondition]);
 
-  const handleAddEmptyCondition = useCallback(() => {
+  const makeEmptyCondition = useCallback((): BuilderCondition => {
     const firstIndicator = indicators[0];
-
-    const newCondition: BuilderCondition = {
-      id: `cond_${Date.now()}`,
+    return {
+      id: `cond_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       left: createDefaultOperand("price", indicators),
       operator: "greater_than",
       right: firstIndicator ? createDefaultOperand("indicator", indicators) : createDefaultOperand("value", indicators),
     };
-    onAddCondition(newCondition);
-  }, [indicators, onAddCondition]);
+  }, [indicators]);
 
-  const handleDragStart = useCallback((index: number) => {
-    setDraggedIndex(index);
-  }, []);
+  // 루트는 기존 액션(하위 호환), 중첩 그룹은 그룹 전체 갱신(onChangeGroup)으로 편집한다.
+  const canNest = Boolean(onChangeGroup);
+  const ops = {
+    add: (path: number[], condition: BuilderCondition) =>
+      path.length === 0 ? onAddCondition(condition) : onChangeGroup?.(addConditionAt(conditionGroup, path, condition)),
+    update: (path: number[], id: string, updates: Partial<BuilderCondition>) =>
+      path.length === 0 ? onUpdateCondition(id, updates) : onChangeGroup?.(updateConditionAt(conditionGroup, path, id, updates)),
+    remove: (path: number[], id: string) =>
+      path.length === 0 ? onRemoveCondition(id) : onChangeGroup?.(removeConditionAt(conditionGroup, path, id)),
+    reorder: (path: number[], conditions: BuilderCondition[]) =>
+      path.length === 0 ? onReorderConditions(conditions) : onChangeGroup?.(reorderConditionsAt(conditionGroup, path, conditions)),
+    setLogic: (path: number[], logic: "AND" | "OR") =>
+      path.length === 0 ? onSetLogic(logic) : onChangeGroup?.(setGroupLogic(conditionGroup, path, logic)),
+  };
 
-  const handleDragOver = useCallback((e: React.DragEvent, index: number) => {
-    e.preventDefault();
-    if (draggedIndex !== null && draggedIndex !== index) {
-      setDragOverIndex(index);
+  const handleDragEnd = (path: number[], conditions: BuilderCondition[]) => {
+    if (drag && drag.key === path.join(".") && drag.over !== null && drag.from !== drag.over) {
+      const next = [...conditions];
+      const [removed] = next.splice(drag.from, 1);
+      next.splice(drag.over, 0, removed);
+      ops.reorder(path, next);
     }
-  }, [draggedIndex]);
+    setDrag(null);
+  };
 
-  const handleDragEnd = useCallback(() => {
-    if (draggedIndex !== null && dragOverIndex !== null && draggedIndex !== dragOverIndex) {
-      const newConditions = [...conditionGroup.conditions];
-      const [removed] = newConditions.splice(draggedIndex, 1);
-      newConditions.splice(dragOverIndex, 0, removed);
-      onReorderConditions(newConditions);
-    }
-    setDraggedIndex(null);
-    setDragOverIndex(null);
-  }, [draggedIndex, dragOverIndex, conditionGroup.conditions, onReorderConditions]);
-
-  const handleMoveCondition = useCallback((index: number, offset: -1 | 1) => {
+  const handleMoveCondition = (path: number[], conditions: BuilderCondition[], index: number, offset: -1 | 1) => {
     const target = index + offset;
-    if (target < 0 || target >= conditionGroup.conditions.length) return;
-    const newConditions = [...conditionGroup.conditions];
-    const [moved] = newConditions.splice(index, 1);
-    newConditions.splice(target, 0, moved);
-    onReorderConditions(newConditions);
-  }, [conditionGroup.conditions, onReorderConditions]);
-
-  const handleLeftChange = useCallback(
-    (conditionId: string, operand: ConditionOperand) => {
-      onUpdateCondition(conditionId, { left: operand });
-    },
-    [onUpdateCondition]
-  );
-
-  const handleOperatorChange = useCallback(
-    (conditionId: string, operator: ConditionOperator) => {
-      onUpdateCondition(conditionId, { operator });
-    },
-    [onUpdateCondition]
-  );
-
-  const handleRightChange = useCallback(
-    (conditionId: string, operand: ConditionOperand) => {
-      onUpdateCondition(conditionId, { right: operand });
-    },
-    [onUpdateCondition]
-  );
+    if (target < 0 || target >= conditions.length) return;
+    const next = [...conditions];
+    const [moved] = next.splice(index, 1);
+    next.splice(target, 0, moved);
+    ops.reorder(path, next);
+  };
 
   const hasNoIndicators = indicators.length === 0;
   const tradingActionTypes = useMemo(() => {
@@ -436,27 +439,200 @@ export function ConditionBuilder({
   }, [conditionGroup.conditions]);
   const hasMixedTradingActions = stage === "trading" && tradingActionTypes.size > 1;
 
+  const renderGroup = (group: BuilderConditionGroup, path: number[]): React.ReactNode => {
+    const key = path.join(".");
+    const depth = path.length + 1;
+    const nested = path.length > 0;
+    const children = group.groups ?? [];
+    const connector = (
+      <div className="flex items-center gap-3 py-2" aria-hidden="true">
+        <div className="flex-1 border-t border-slate-200" />
+        <span className="px-3 py-1 text-xs font-semibold text-slate-400 bg-slate-100 rounded-full">
+          {group.logic}
+        </span>
+        <div className="flex-1 border-t border-slate-200" />
+      </div>
+    );
+    const body = (
+      <>
+        <div className="space-y-3">
+          {group.conditions.map((cond, index) => (
+            <div key={cond.id}>
+              {index > 0 && connector}
+              {cond.isCandlestick ? (
+                <CandlestickConditionCard
+                  condition={cond}
+                  indicators={indicators}
+                  index={index}
+                  isDragging={drag?.key === key && drag.from === index}
+                  isDragOver={drag?.key === key && drag.over === index}
+                  onUpdate={(updates) => ops.update(path, cond.id, updates)}
+                  onRemove={() => ops.remove(path, cond.id)}
+                  onDragStart={() => setDrag({ key, from: index, over: null })}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (drag && drag.key === key && drag.from !== index && drag.over !== index) setDrag({ ...drag, over: index });
+                  }}
+                  onDragEnd={() => handleDragEnd(path, group.conditions)}
+                  onMoveUp={() => handleMoveCondition(path, group.conditions, index, -1)}
+                  onMoveDown={() => handleMoveCondition(path, group.conditions, index, 1)}
+                  canMoveUp={index > 0}
+                  canMoveDown={index < group.conditions.length - 1}
+                  runtimeParams={runtimeParams}
+                />
+              ) : (
+                <ConditionCard
+                  condition={cond}
+                  indicators={indicators}
+                  index={index}
+                  isDragging={drag?.key === key && drag.from === index}
+                  isDragOver={drag?.key === key && drag.over === index}
+                  onUpdate={(updates) => ops.update(path, cond.id, updates)}
+                  showStageAction={stage === "trading" && canUseStageAction(stage, path)}
+                  nestedTradingNote={stage === "trading" && !canUseStageAction(stage, path)}
+                  onRemove={() => ops.remove(path, cond.id)}
+                  onDragStart={() => setDrag({ key, from: index, over: null })}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (drag && drag.key === key && drag.from !== index && drag.over !== index) setDrag({ ...drag, over: index });
+                  }}
+                  onDragEnd={() => handleDragEnd(path, group.conditions)}
+                  onMoveUp={() => handleMoveCondition(path, group.conditions, index, -1)}
+                  onMoveDown={() => handleMoveCondition(path, group.conditions, index, 1)}
+                  canMoveUp={index > 0}
+                  canMoveDown={index < group.conditions.length - 1}
+                  eventFieldsEnabled={eventFieldsEnabled}
+                  runtimeParams={runtimeParams}
+                />
+              )}
+            </div>
+          ))}
+
+          {group.conditions.length === 0 && children.length === 0 && !nested && (
+            <div className="text-center py-8 text-slate-400 border-2 border-dashed border-slate-200 rounded-lg">
+              <p className="text-sm">조건이 없습니다</p>
+              <p className="text-xs mt-1">아래에서 템플릿을 선택하거나 직접 추가하세요</p>
+            </div>
+          )}
+          {group.conditions.length === 0 && children.length === 0 && nested && (
+            <p className="text-xs text-[var(--ds-danger)]" role="alert">이 하위 그룹에 조건이 없습니다. 조건을 추가하거나 그룹을 삭제하세요.</p>
+          )}
+        </div>
+
+        {children.map((child, i) => (
+          <div key={`${key}.${i}`} className="mt-3">
+            {(group.conditions.length > 0 || i > 0) && connector}
+            {renderGroup(child, [...path, i])}
+          </div>
+        ))}
+
+        {canNest && (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {nested && (
+              <button
+                type="button"
+                className="ds-btn ds-btn--secondary"
+                onClick={() => ops.add(path, makeEmptyCondition())}
+                aria-label={`하위 그룹 ${path.map((n) => n + 1).join("-")}에 조건 추가`}
+              >
+                <Plus className="w-3.5 h-3.5" /> 조건 추가
+              </button>
+            )}
+            <button
+              type="button"
+              className="ds-btn ds-btn--secondary"
+              disabled={!canAddChildGroup(path)}
+              onClick={() => onChangeGroup?.(addChildGroup(conditionGroup, path))}
+              aria-label={nested ? `하위 그룹 ${path.map((n) => n + 1).join("-")}에 하위 그룹 추가` : "하위 그룹 추가"}
+            >
+              <Plus className="w-3.5 h-3.5" /> 하위 그룹 추가
+            </button>
+            {!canAddChildGroup(path) && (
+              <span className="text-[11px] text-slate-500" role="note">최대 {MAX_GROUP_DEPTH}단계까지 중첩할 수 있습니다</span>
+            )}
+          </div>
+        )}
+      </>
+    );
+    if (!nested) return body;
+    return (
+      <section
+        className="rounded-xl border border-slate-300 border-l-4 bg-[var(--ds-surface-sunken)] p-3"
+        style={{ marginLeft: Math.min(path.length, 3) * 4 }}
+        aria-label={`하위 그룹 ${path.map((n) => n + 1).join("-")} (깊이 ${depth})`}
+      >
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+            깊이 {depth}/{MAX_GROUP_DEPTH}{group.negate ? " · NOT" : ""}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              aria-pressed={Boolean(group.negate)}
+              className={cn("ds-btn ds-btn--secondary", group.negate && "ds-btn--primary")}
+              onClick={() => onChangeGroup?.(setGroupNegate(conditionGroup, path, !group.negate))}
+              aria-label={`하위 그룹 ${path.map((n) => n + 1).join("-")} 부정(NOT)`}
+            >
+              NOT
+            </button>
+            <select
+              value={group.logic}
+              onChange={(e) => ops.setLogic(path, e.target.value as "AND" | "OR")}
+              className="px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg bg-white text-slate-700 focus-ring"
+              aria-label={`하위 그룹 ${path.map((n) => n + 1).join("-")} 논리 연산자`}
+            >
+              <option value="AND">AND (모두 충족)</option>
+              <option value="OR">OR (하나 충족)</option>
+            </select>
+            <button
+              type="button"
+              className="p-1.5 text-slate-400 hover:text-red-500 rounded-lg focus-ring"
+              onClick={() => onChangeGroup?.(removeChildGroup(conditionGroup, path))}
+              aria-label={`하위 그룹 ${path.map((n) => n + 1).join("-")} 삭제`}
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+        {body}
+      </section>
+    );
+  };
+
   return (
     <div className="ds-builder-editor space-y-4">
       {/* Header */}
       <div className="flex items-center justify-between">
         <h4 className="text-subheading text-slate-800 flex items-center gap-2">
           {title}
-          {conditionGroup.conditions.length > 0 && (
+          {countConditionsDeep(conditionGroup) > 0 && (
             <span className="px-1.5 py-0.5 text-xs bg-primary/10 text-[color-mix(in_srgb,var(--ds-primary)_70%,var(--ds-ink))] rounded">
-              {conditionGroup.conditions.length}
+              {countConditionsDeep(conditionGroup)}
             </span>
           )}
         </h4>
-        <select
-          value={conditionGroup.logic}
-          onChange={(e) => onSetLogic(e.target.value as "AND" | "OR")}
-          className="px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg bg-white text-slate-700 focus-ring"
-          aria-label="조건 논리 연산자"
-        >
-          <option value="AND">AND (모두 충족)</option>
-          <option value="OR">OR (하나 충족)</option>
-        </select>
+        <div className="flex items-center gap-2">
+          {canNest && (
+            <button
+              type="button"
+              onClick={() => onChangeGroup?.(setGroupNegate(conditionGroup, [], !conditionGroup.negate))}
+              aria-pressed={Boolean(conditionGroup.negate)}
+              className={cn("ds-btn ds-btn--secondary", conditionGroup.negate && "ds-btn--primary")}
+              aria-label="전체 조건 묶음 부정(NOT)"
+            >
+              NOT
+            </button>
+          )}
+          <select
+            value={conditionGroup.logic}
+            onChange={(e) => onSetLogic(e.target.value as "AND" | "OR")}
+            className="px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg bg-white text-slate-700 focus-ring"
+            aria-label="조건 논리 연산자"
+          >
+            <option value="AND">AND (모두 충족)</option>
+            <option value="OR">OR (하나 충족)</option>
+          </select>
+        </div>
       </div>
 
       {/* No Indicators Warning */}
@@ -488,79 +664,8 @@ export function ConditionBuilder({
         </div>
       )}
 
-      {/* Conditions List - Card based */}
-      <div className="space-y-3">
-        {conditionGroup.conditions.map((cond, index) => (
-          <div key={cond.id}>
-            {/* Logic connector between cards */}
-            {index > 0 && (
-              <div className="flex items-center gap-3 py-2" aria-hidden="true">
-                <div className="flex-1 border-t border-slate-200" />
-                <span className="px-3 py-1 text-xs font-semibold text-slate-400 bg-slate-100 rounded-full">
-                  {conditionGroup.logic}
-                </span>
-                <div className="flex-1 border-t border-slate-200" />
-              </div>
-            )}
-
-            {/* Condition Card */}
-            {cond.isCandlestick ? (
-              <CandlestickConditionCard
-                condition={cond}
-                indicators={indicators}
-                index={index}
-                isDragging={draggedIndex === index}
-                isDragOver={dragOverIndex === index}
-                onUpdateSignal={(signal) => onUpdateCondition(cond.id, { candlestickSignal: signal })}
-                onUpdateAlias={(alias) => onUpdateCondition(cond.id, { candlestickAlias: alias })}
-                onUpdateCandleScope={(candleScope) => onUpdateCondition(cond.id, { candleScope })}
-                onRemove={() => onRemoveCondition(cond.id)}
-                onDragStart={() => handleDragStart(index)}
-                onDragOver={(e) => handleDragOver(e, index)}
-                onDragEnd={handleDragEnd}
-                onMoveUp={() => handleMoveCondition(index, -1)}
-                onMoveDown={() => handleMoveCondition(index, 1)}
-                canMoveUp={index > 0}
-                canMoveDown={index < conditionGroup.conditions.length - 1}
-                runtimeParams={runtimeParams}
-              />
-            ) : (
-              <ConditionCard
-                condition={cond}
-                indicators={indicators}
-                index={index}
-                isDragging={draggedIndex === index}
-                isDragOver={dragOverIndex === index}
-                onLeftChange={(op) => handleLeftChange(cond.id, op)}
-                onOperatorChange={(op) => handleOperatorChange(cond.id, op)}
-                onRightChange={(op) => handleRightChange(cond.id, op)}
-                onUpdateCandleScope={(candleScope) => onUpdateCondition(cond.id, { candleScope })}
-                onUpdateCompare={(compare) => onUpdateCondition(cond.id, compare)}
-                onUpdateStageAction={(stageAction) => onUpdateCondition(cond.id, { stageAction })}
-                stage={stage}
-                onRemove={() => onRemoveCondition(cond.id)}
-                onDragStart={() => handleDragStart(index)}
-                onDragOver={(e) => handleDragOver(e, index)}
-                onDragEnd={handleDragEnd}
-                onMoveUp={() => handleMoveCondition(index, -1)}
-                onMoveDown={() => handleMoveCondition(index, 1)}
-                canMoveUp={index > 0}
-                canMoveDown={index < conditionGroup.conditions.length - 1}
-                eventFieldsEnabled={eventFieldsEnabled}
-                runtimeParams={runtimeParams}
-              />
-            )}
-          </div>
-        ))}
-
-        {/* Empty State */}
-        {conditionGroup.conditions.length === 0 && (
-          <div className="text-center py-8 text-slate-400 border-2 border-dashed border-slate-200 rounded-lg">
-            <p className="text-sm">조건이 없습니다</p>
-            <p className="text-xs mt-1">아래에서 템플릿을 선택하거나 직접 추가하세요</p>
-          </div>
-        )}
-      </div>
+      {/* Conditions List - Card based (루트 + 중첩 그룹) */}
+      {renderGroup(conditionGroup, [])}
 
       {/* Add Condition Section */}
       <div className="space-y-2">
@@ -581,7 +686,7 @@ export function ConditionBuilder({
             <span>빠른 추가</span>
           </button>
           <button
-            onClick={handleAddEmptyCondition}
+            onClick={() => ops.add([], makeEmptyCondition())}
             className={cn(
               "flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium border rounded-lg transition-all focus-ring",
               "border-slate-200 text-slate-500 hover:border-blue-400 hover:text-blue-500"
@@ -711,13 +816,11 @@ interface ConditionCardProps {
   index: number;
   isDragging: boolean;
   isDragOver: boolean;
-  onLeftChange: (operand: ConditionOperand) => void;
-  onOperatorChange: (operator: ConditionOperator) => void;
-  onRightChange: (operand: ConditionOperand) => void;
-  onUpdateCandleScope: (scope: BuilderCandleScope) => void;
-  onUpdateCompare: (compare: Pick<BuilderCondition, "compareOperation" | "compareScalar">) => void;
-  onUpdateStageAction: (action: BuilderStageAction) => void;
-  stage: "entry" | "trading" | "exit";
+  /** 한 번의 사용자 동작은 한 번의 갱신으로 보낸다(그룹 전체 갱신 경로의 낡은 값 덮어쓰기를 막는다). */
+  onUpdate: (updates: Partial<BuilderCondition>) => void;
+  /** 보유 중 동작(추가매수·분할매도) 선택은 trading 최상위 조건에서만 보인다. */
+  showStageAction: boolean;
+  nestedTradingNote: boolean;
   onRemove: () => void;
   onDragStart: () => void;
   onDragOver: (e: React.DragEvent) => void;
@@ -730,19 +833,86 @@ interface ConditionCardProps {
   runtimeParams: BuilderRuntimeParam[];
 }
 
+function NegateToggle({ negate, label, onChange }: { negate?: boolean; label: string; onChange: (negate: boolean) => void }) {
+  return (
+    <button
+      type="button"
+      aria-pressed={Boolean(negate)}
+      onClick={() => onChange(!negate)}
+      className={cn("ds-btn ds-btn--secondary", negate && "ds-btn--primary")}
+      aria-label={label}
+      title="이 조건의 결과를 뒤집습니다(NOT)"
+    >
+      NOT
+    </button>
+  );
+}
+
+/** 봉 수 입력: 정수 또는 `$매개변수`. 비우면 undefined. */
+function BarsInput({ value, min, label, onChange, placeholder }: {
+  value: number | string | undefined;
+  min: number;
+  label: string;
+  onChange: (value: number | string | undefined) => void;
+  placeholder?: string;
+}) {
+  const problem = barsProblem(value, min);
+  return (
+    <span className="inline-flex flex-col">
+      <input
+        type="text"
+        inputMode="numeric"
+        value={value === undefined ? "" : String(value)}
+        placeholder={placeholder}
+        onChange={(e) => onChange(parseBarsInput(e.target.value))}
+        className="w-24 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 focus-ring"
+        aria-label={label}
+        aria-invalid={problem ? true : undefined}
+      />
+      {problem ? <span role="alert" className="text-[11px] text-[var(--ds-danger)]">{problem}</span> : null}
+    </span>
+  );
+}
+
+function TemporalEditor({ condition, onUpdate }: { condition: BuilderCondition; onUpdate: (updates: Partial<BuilderCondition>) => void }) {
+  const temporal = condition.temporal;
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] font-medium text-slate-500">
+      <span>시간 조건</span>
+      <select
+        value={temporal?.kind ?? ""}
+        onChange={(e) => {
+          const kind = e.target.value as "within_bars" | "consecutive_bars" | "";
+          onUpdate({ temporal: kind ? { kind, bars: temporal?.bars ?? 3 } : undefined });
+        }}
+        className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 focus-ring"
+        aria-label="시간 조건 종류"
+      >
+        <option value="">없음</option>
+        <option value="within_bars">최근 N봉 이내 1회 이상</option>
+        <option value="consecutive_bars">N봉 연속 충족</option>
+      </select>
+      {temporal ? (
+        <BarsInput
+          value={temporal.bars}
+          min={1}
+          label="시간 조건 봉 수"
+          onChange={(bars) => onUpdate({ temporal: { kind: temporal.kind, bars: bars ?? 1 } })}
+        />
+      ) : null}
+    </div>
+  );
+}
+
 function ConditionCard({
   condition,
   indicators,
   index,
   isDragging,
   isDragOver,
-  onLeftChange,
-  onOperatorChange,
-  onRightChange,
-  onUpdateCandleScope,
-  onUpdateCompare,
-  onUpdateStageAction,
-  stage,
+  onUpdate,
+  showStageAction,
+  nestedTradingNote,
   onRemove,
   onDragStart,
   onDragOver,
@@ -763,21 +933,25 @@ function ConditionCard({
     (displayLeft.eventField === "side" || displayLeft.eventField === "order_id")
       ? displayLeft.eventField
       : undefined;
+  const isBetween = condition.operator === "between";
+  const isTrend = condition.operator === "rising" || condition.operator === "falling";
+  const weekdayMode = condition.left.type === "calendar";
   const updateLeft = (operand: ConditionOperand) => {
-    onLeftChange(operand);
     if (operand.type === "event" && operand.eventField === "side") {
-      onOperatorChange("equals");
-      onRightChange({ type: "value", value: "SELL" });
+      onUpdate({ left: operand, operator: "equals", right: { type: "value", value: "SELL" } });
     } else if (operand.type === "event" && operand.eventField === "order_id") {
-      onOperatorChange("equals");
-      onRightChange({ type: "value", value: "" });
+      onUpdate({ left: operand, operator: "equals", right: { type: "value", value: "" } });
     } else if (
       operand.type === "event" &&
       (operand.eventField === "fill_qty" || operand.eventField === "fill_price") &&
       condition.right.type === "value" &&
       typeof condition.right.value === "string"
     ) {
-      onRightChange({ type: "value", value: 0 });
+      onUpdate({ left: operand, right: { type: "value", value: 0 } });
+    } else if (operand.type === "calendar" && !(condition.right.type === "value" && typeof condition.right.value === "number")) {
+      onUpdate({ left: operand, right: { type: "value", value: 1 } });
+    } else {
+      onUpdate({ left: operand });
     }
   };
   return (
@@ -807,6 +981,7 @@ function ConditionCard({
           <span className="text-xs font-medium text-slate-400">조건 {index + 1}</span>
         </div>
         <div className="flex items-center gap-1">
+          <NegateToggle negate={condition.negate} label={`조건 ${index + 1} 부정(NOT)`} onChange={(negate) => onUpdate({ negate: negate ? true : undefined })} />
           <div className="ds-builder-mobile-order" aria-label={`조건 ${index + 1} 순서 변경`}>
             <button type="button" onClick={onMoveUp} disabled={!canMoveUp} className="focus-ring" aria-label={`조건 ${index + 1} 위로 이동`}>
               <ArrowUp className="w-4 h-4" />
@@ -827,7 +1002,8 @@ function ConditionCard({
       </div>
 
       {/* 자기 자신과 비교 경고 */}
-      {condition.left.type === "indicator" &&
+      {!isBetween && !isTrend &&
+        condition.left.type === "indicator" &&
         condition.right.type === "indicator" &&
         condition.left.indicatorAlias &&
         condition.left.indicatorAlias === condition.right.indicatorAlias && (
@@ -855,7 +1031,7 @@ function ConditionCard({
         <div className="flex flex-col items-center gap-1 pt-5">
           <select
             value={condition.operator}
-            onChange={(e) => onOperatorChange(e.target.value as ConditionOperator)}
+            onChange={(e) => onUpdate({ operator: e.target.value as ConditionOperator })}
             className="px-3 py-2 text-sm font-semibold bg-blue-50 dark:bg-blue-900/20 text-blue-700 dark:text-blue-400 border border-blue-200 dark:border-blue-800 rounded-lg cursor-pointer focus-ring"
             aria-label="비교 연산자"
           >
@@ -870,38 +1046,100 @@ function ConditionCard({
           </p>
         </div>
 
-        {/* Right Operand */}
-        <OperandEditor
-          operand={condition.right}
-          indicators={indicators}
-          allowedTypes={RIGHT_OPERAND_TYPES}
-          location={`strategy.entry.conditions[].${condition.rhsKey ?? "compare_to"}`}
-          avoidAlias={condition.left.type === "indicator" ? condition.left.indicatorAlias : undefined}
-          onChange={onRightChange}
-          label="오른쪽"
-          runtimeParams={runtimeParams}
-          textEventField={textEventField}
-        />
+        {/* Right side: 구간(between) / 연속 봉 수(rising·falling) / 일반 우변 */}
+        {isBetween ? (
+          <div className="space-y-2">
+            <OperandEditor
+              operand={condition.low ?? { type: "value", value: 0 }}
+              indicators={indicators}
+              allowedTypes={RIGHT_OPERAND_TYPES}
+              location="strategy.entry.conditions[].compare_low"
+              onChange={(low) => onUpdate({ low })}
+              label="하한"
+              runtimeParams={runtimeParams}
+              weekdayMode={weekdayMode}
+            />
+            <OperandEditor
+              operand={condition.high ?? { type: "value", value: 100 }}
+              indicators={indicators}
+              allowedTypes={RIGHT_OPERAND_TYPES}
+              location="strategy.entry.conditions[].compare_high"
+              onChange={(high) => onUpdate({ high })}
+              label="상한"
+              runtimeParams={runtimeParams}
+              weekdayMode={weekdayMode}
+            />
+          </div>
+        ) : isTrend ? (
+          <label className="flex flex-col gap-1 text-[11px] font-semibold text-slate-500">
+            연속 봉 수
+            <BarsInput
+              value={condition.lookbackBars}
+              min={2}
+              label="연속 봉 수"
+              placeholder="3"
+              onChange={(lookbackBars) => onUpdate({ lookbackBars })}
+            />
+          </label>
+        ) : (
+          <OperandEditor
+            operand={condition.right}
+            indicators={indicators}
+            allowedTypes={RIGHT_OPERAND_TYPES}
+            location={`strategy.entry.conditions[].${condition.rhsKey ?? "compare_to"}`}
+            avoidAlias={condition.left.type === "indicator" ? condition.left.indicatorAlias : undefined}
+            onChange={(right) => onUpdate({ right })}
+            label="오른쪽"
+            runtimeParams={runtimeParams}
+            textEventField={textEventField}
+            weekdayMode={weekdayMode}
+          />
+        )}
       </div>
 
-      <CompareOperationEditor
-        operation={condition.compareOperation}
-        scalar={condition.compareScalar}
-        onChange={onUpdateCompare}
-      />
+      {!isBetween && !isTrend ? (
+        <CompareOperationEditor
+          operation={condition.compareOperation}
+          scalar={condition.compareScalar}
+          onChange={onUpdate}
+        />
+      ) : null}
+
+      {!isTrend ? (
+        <details open={condition.slopeBars !== undefined} className="mt-3 text-[11px] font-medium text-slate-500">
+          <summary className="cursor-pointer">고급 옵션</summary>
+          <label className="mt-2 flex flex-wrap items-center gap-2">
+            기울기 기간(봉)
+            <BarsInput
+              value={condition.slopeBars}
+              min={2}
+              label="기울기 기간(봉)"
+              placeholder="사용 안 함"
+              onChange={(slopeBars) => onUpdate({ slopeBars })}
+            />
+            <span>비우면 왼쪽 값 그대로 비교하고, 입력하면 그 기간의 기울기로 비교합니다.</span>
+          </label>
+        </details>
+      ) : null}
+
+      <TemporalEditor condition={condition} onUpdate={onUpdate} />
 
       <ConditionScopeEditor
         scope={condition.candleScope}
-        onChange={onUpdateCandleScope}
+        onChange={(candleScope) => onUpdate({ candleScope })}
         runtimeParams={runtimeParams}
       />
 
-      {stage === "trading" ? (
+      {showStageAction ? (
         <TradingStageActionEditor
           action={condition.stageAction}
           runtimeParams={runtimeParams}
-          onChange={onUpdateStageAction}
+          onChange={(stageAction) => onUpdate({ stageAction })}
         />
+      ) : nestedTradingNote ? (
+        <p className="mt-3 text-[11px] text-slate-500" role="note">
+          보유 중 동작(추가매수·분할매도)은 최상위 조건에서만 설정할 수 있습니다
+        </p>
       ) : null}
     </div>
   );
@@ -1211,6 +1449,8 @@ interface OperandEditorProps {
   location: string;
   textEventField?: "side" | "order_id";
   runtimeParams?: BuilderRuntimeParam[];
+  /** 반대편이 달력(요일)이면 숫자 대신 요일 이름으로 고르게 한다. */
+  weekdayMode?: boolean;
 }
 
 function OperandEditor({
@@ -1223,6 +1463,7 @@ function OperandEditor({
   textEventField,
   location,
   runtimeParams = [],
+  weekdayMode = false,
 }: OperandEditorProps) {
   const canSelectIndicator = indicators.length > 0;
   const shown = operandForDisplay(operand, indicators, runtimeParams, location, textEventField);
@@ -1263,7 +1504,18 @@ function OperandEditor({
       </div>
 
       {displayOperand.type === "value" ? (
-        textEventField === "side" ? (
+        weekdayMode && isWeekdayNumber(displayOperand.value) ? (
+          <select
+            value={displayOperand.value}
+            onChange={(event) => onChange({ type: "value", value: Number(event.target.value) })}
+            className="w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm font-medium text-emerald-700 focus-ring"
+            aria-label={`${label} 요일`}
+          >
+            {Object.entries(WEEKDAY_LABELS).map(([n, name]) => (
+              <option key={n} value={n}>{n} · {name}요일</option>
+            ))}
+          </select>
+        ) : textEventField === "side" ? (
           <select
             value={String(displayOperand.value)}
             onChange={(event) => onChange({ type: "value", value: event.target.value })}
@@ -1403,6 +1655,19 @@ function OperandSelect({ operand, indicators, onChange, label, location, runtime
     );
   }
 
+  if (operand.type === "calendar") {
+    return (
+      <select
+        value={operand.calendarField || "weekday"}
+        onChange={() => onChange({ type: "calendar", calendarField: "weekday" })}
+        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus-ring"
+        aria-label={`${label} 달력 항목`}
+      >
+        <option value="weekday">거래일 요일 (1=월 … 7=일)</option>
+      </select>
+    );
+  }
+
   if (operand.type === "event") {
     const selected = EVENT_FIELD_OPTIONS.find((field) => field.value === operand.eventField);
     return (
@@ -1500,9 +1765,7 @@ interface CandlestickConditionCardProps {
   index: number;
   isDragging: boolean;
   isDragOver: boolean;
-  onUpdateSignal: (signal: CandlestickSignal) => void;
-  onUpdateAlias: (alias: string) => void;
-  onUpdateCandleScope: (scope: BuilderCandleScope) => void;
+  onUpdate: (updates: Partial<BuilderCondition>) => void;
   onRemove: () => void;
   onDragStart: () => void;
   onDragOver: (e: React.DragEvent) => void;
@@ -1521,9 +1784,7 @@ function CandlestickConditionCard({
   index,
   isDragging,
   isDragOver,
-  onUpdateSignal,
-  onUpdateAlias,
-  onUpdateCandleScope,
+  onUpdate,
   onRemove,
   onDragStart,
   onDragOver,
@@ -1570,6 +1831,7 @@ function CandlestickConditionCard({
           <span className="text-xs font-medium text-slate-400">캔들스틱 조건</span>
         </div>
         <div className="flex items-center gap-1">
+          <NegateToggle negate={condition.negate} label={`캔들스틱 조건 ${index + 1} 부정(NOT)`} onChange={(negate) => onUpdate({ negate: negate ? true : undefined })} />
           <div className="ds-builder-mobile-order" aria-label={`캔들스틱 조건 ${index + 1} 순서 변경`}>
             <button type="button" onClick={onMoveUp} disabled={!canMoveUp} className="focus-ring" aria-label={`캔들스틱 조건 ${index + 1} 위로 이동`}>
               <ArrowUp className="w-4 h-4" />
@@ -1594,7 +1856,7 @@ function CandlestickConditionCard({
         {/* Pattern select */}
         <select
           value={condition.candlestickAlias || ""}
-          onChange={(e) => onUpdateAlias(e.target.value)}
+          onChange={(e) => onUpdate({ candlestickAlias: e.target.value })}
           className="w-full px-3 py-2 text-sm border border-rose-200 dark:border-rose-800 rounded-lg bg-white focus-ring"
           aria-label="캔들스틱 패턴"
         >
@@ -1618,7 +1880,7 @@ function CandlestickConditionCard({
         {/* Signal select */}
         <select
           value={condition.candlestickSignal || "detected"}
-          onChange={(e) => onUpdateSignal(e.target.value as CandlestickSignal)}
+          onChange={(e) => onUpdate({ candlestickSignal: e.target.value as CandlestickSignal })}
           className={cn(
             "w-full px-3 py-2 text-sm font-medium border rounded-lg cursor-pointer focus-ring",
             condition.candlestickSignal === "bullish" && "bg-green-50 text-green-700 border-green-200 dark:bg-green-900/20 dark:text-green-400 dark:border-green-800",
@@ -1640,9 +1902,11 @@ function CandlestickConditionCard({
         <p className="mt-2 text-xs text-slate-400">{patternDef.description}</p>
       )}
 
+      <TemporalEditor condition={condition} onUpdate={onUpdate} />
+
       <ConditionScopeEditor
         scope={condition.candleScope}
-        onChange={onUpdateCandleScope}
+        onChange={(candleScope) => onUpdate({ candleScope })}
         runtimeParams={runtimeParams}
       />
     </div>
