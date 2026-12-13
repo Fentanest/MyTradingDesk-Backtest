@@ -24,7 +24,7 @@ def _extended_condition_paths(stage, section):
         found = found or str(mapping.get('operator', '')).strip().lower() in ('between', 'rising', 'falling')
         found = found or any(mapping.get(key) is not None for key in _EXTENDED_CONDITION_KEYS)
         found = found or any(isinstance(mapping.get(key), str) and mapping[key].strip().lower() == 'weekday'
-                             for key in ('indicator', 'compare_to'))
+                             for key in ('indicator', 'compare_to', 'value', 'compare_low', 'compare_high'))
         if found:
             yield path
 
@@ -92,11 +92,12 @@ def collect_lean_unsupported_strategy_features(strategy_yaml, param_overrides=No
             for key in ('action', 'sizing_basis', 'sizing_value'):
                 if mapping.get(key) not in (None, ''):
                     unsupported.append(f'LEAN_ACTION_SIZING_UNSUPPORTED: {path}.{key}')
-    for section in ('entry', 'trading', 'exit'):
-        for path in _extended_condition_paths(strategy.get(section), f'strategy.{section}'):
-            unsupported.append(f'LEAN_EXTENDED_CONDITION_UNSUPPORTED: {path}')
     # Bind historical scope/trigger params before deciding, as the runtime does.
     resolved, _ = resolve_document(raw, param_overrides)
+    # Checked on the bound document so a `$param` resolving to `weekday` is refused too.
+    for section in ('entry', 'trading', 'exit'):
+        for path in _extended_condition_paths(resolved['strategy'].get(section), f'strategy.{section}'):
+            unsupported.append(f'LEAN_EXTENDED_CONDITION_UNSUPPORTED: {path}')
     for section in ('entry', 'trading', 'exit', 'graph'):
         for path, mapping in _walk(resolved['strategy'].get(section), f'strategy.{section}'):
             for key in ('entry_trigger', 'trigger', 'indicator', 'compare_to', 'type'):

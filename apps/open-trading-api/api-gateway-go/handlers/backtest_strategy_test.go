@@ -18,6 +18,8 @@ func TestFiveAxisSyntaxRoutesToRust(t *testing.T) {
 		"slope":    "{indicator: rsi, operator: gt, value: 1, slope_bars: 3}",
 		"weekday":  "{indicator: weekday, operator: eq, value: 1}",
 		"wdvalue":  "{indicator: close, operator: eq, value: weekday}",
+		"casing":   "{indicator: rsi, operator: ' Between ', value: 30}",
+		"wdcase":   "{indicator: ' WeekDay ', operator: eq, value: 1}",
 	}
 	for name, cond := range cases {
 		for _, section := range []string{"entry", "exit"} {
@@ -34,5 +36,15 @@ func TestFiveAxisSyntaxRoutesToRust(t *testing.T) {
 	meta := "metadata:\n  name: 'negate between weekday groups'\n  note: weekday\nstrategy:\n  id: weekday\n  name: between\n  entry:\n    conditions:\n      - {indicator: rsi, operator: lt, value: 30}\n"
 	if leanUnsupportedStrategy(backtestStrategy(meta)) {
 		t.Error("non-execution text routed to Rust")
+	}
+}
+
+func TestWeekdayBoundByParamRoutesToRust(t *testing.T) {
+	src := "strategy:\n  id: t\n  params:\n    day: {type: string, default: weekday}\n  entry:\n    conditions:\n      - {indicator: $day, operator: eq, value: 1}\n"
+	if !leanUnsupportedStrategy(backtestStrategy(src)) {
+		t.Error("$param bound weekday not routed to Rust")
+	}
+	if leanUnsupportedStrategy(backtestStrategy(src), map[string]any{"day": "close"}) {
+		t.Error("override away from weekday should not route to Rust")
 	}
 }

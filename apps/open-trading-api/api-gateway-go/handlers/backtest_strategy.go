@@ -88,7 +88,9 @@ func leanUnsupportedAxisSyntax(m map[string]any, bound func(any) any) bool {
 	if m["negate"] == true {
 		return true
 	}
-	if op, _ := bound(m["operator"]).(string); op == "between" || op == "rising" || op == "falling" {
+	op, _ := bound(m["operator"]).(string)
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case "between", "rising", "falling":
 		return true
 	}
 	for _, key := range []string{"compare_low", "compare_high", "compare_low_output", "compare_high_output", "temporal", "lookback_bars", "slope_bars"} {
@@ -97,7 +99,7 @@ func leanUnsupportedAxisSyntax(m map[string]any, bound func(any) any) bool {
 		}
 	}
 	for _, key := range []string{"indicator", "compare_to", "value", "compare_low", "compare_high"} {
-		if v, _ := bound(m[key]).(string); v == "weekday" {
+		if v, _ := bound(m[key]).(string); strings.ToLower(strings.TrimSpace(v)) == "weekday" {
 			return true
 		}
 	}

@@ -399,7 +399,10 @@ def _convert_yaml_condition(
     if getattr(cond, "negate", None) is True or any(
         getattr(cond, name, None) is not None
         for name in ("temporal", "compare_low", "compare_high", "lookback_bars", "slope_bars")
-    ) or getattr(cond, "indicator", None) == "weekday":
+    ) or any(
+        isinstance(getattr(cond, name, None), str) and getattr(cond, name).strip().lower() == "weekday"
+        for name in ("indicator", "compare_to", "value")
+    ):
         raise ValueError("LEAN_EXTENDED_CONDITION_UNSUPPORTED: extended condition syntax")
     params = params or {}
 

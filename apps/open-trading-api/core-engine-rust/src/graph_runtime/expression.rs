@@ -1589,6 +1589,12 @@ pub fn eval_to_value(input: &str, ctx: &ExpressionContext<'_>) -> Result<Value, 
     eval_expr(&expr, ctx)
 }
 
+/// Kleene view of an expression: a `null` result is unknown (`None`), anything else is truthy/falsy.
+pub fn eval_to_tri(input: &str, ctx: &ExpressionContext<'_>) -> Result<Option<bool>, String> {
+    let value = eval_to_value(input, ctx)?;
+    Ok(if value.is_null() { None } else { Some(truthy(&value)) })
+}
+
 pub fn eval_to_bool(input: &str, ctx: &ExpressionContext<'_>) -> Result<bool, String> {
     Ok(truthy(&eval_to_value(input, ctx)?))
 }

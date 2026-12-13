@@ -23,7 +23,7 @@ use crate::{
 };
 
 use super::{
-    expression::{eval_to_bool, eval_to_value, ExpressionContext},
+    expression::{eval_to_tri, eval_to_value, ExpressionContext},
     model::{
         node_series_ref, RuntimeGraphNode, RuntimeGraphPlan, RuntimeRiskSettings,
         RuntimeSeriesContext, RuntimeSeriesRef, StopLossBasis,
@@ -51,7 +51,11 @@ pub(crate) const MAX_GRAPH_STATE_PASSES: usize = 8;
 #[derive(Debug, Clone, Default)]
 struct NodeEvaluation {
     reached: bool,
+    /// Boolean view for edges: `tri_state == Some(true)`.
     predicate: Option<bool>,
+    /// Kleene three-valued result of condition/group nodes: `None` = unknown (NaN, missing
+    /// history, empty group). `negate` never turns unknown into true.
+    tri_state: Option<Option<bool>>,
 }
 
 /// How much of a position a buy/sell signal should move. `Full` is the v1
@@ -1221,11 +1225,24 @@ fn evaluate_scoped_condition_node(
     series_context: Option<&RuntimeSeriesContext>,
     fundamentals: &BTreeMap<String, f64>,
 ) -> Result<bool, String> {
+    evaluate_scoped_condition_tri(node, plan, candles, indicator_cache, state, series_context, fundamentals)
+        .map(|value| value == Some(true))
+}
+
+fn evaluate_scoped_condition_tri(
+    node: &RuntimeGraphNode,
+    plan: &RuntimeGraphPlan,
+    candles: &[Candle],
+    indicator_cache: &HashMap<String, Vec<f64>>,
+    state: &BTreeMap<String, Value>,
+    series_context: Option<&RuntimeSeriesContext>,
+    fundamentals: &BTreeMap<String, f64>,
+) -> Result<Option<bool>, String> {
     let params = &plan.params;
     let historical = state.get("__historical_replay").and_then(Value::as_bool) == Some(true);
     let base_timeframe = series_context.map(|c| c.base_timeframe.as_str()).unwrap_or("1d");
     if !historical && auxiliary_closed_offset_ref(node, base_timeframe).is_none() {
-        return evaluate_condition_node(
+        return evaluate_condition_tri(
             node, candles, indicator_cache, state, params, series_context, fundamentals,
         );
     }
@@ -1237,7 +1254,7 @@ fn evaluate_scoped_condition_node(
     });
     // A live auxiliary offset cannot fall back to unrelated base candles.
     if !historical && source.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     let candles = source.map(|source| {
         &source[..source.partition_point(|c| c.ts <= end)]
@@ -1255,7 +1272,7 @@ fn evaluate_scoped_condition_node(
                 Some(bars) => {
                     let Some(bar) = bars.binary_search_by_key(&end, |c| c.ts).ok().map(|i| bars[i]) else {
                         context.forming_missing.lock().unwrap().insert((node.id.clone(), end));
-                        return Ok(false);
+                        return Ok(None);
                     };
                     let mut closed = candles.to_vec();
                     if closed.last().is_some_and(|c| c.ts == end) {
@@ -1287,14 +1304,14 @@ fn evaluate_scoped_condition_node(
                             .is_some_and(|rows| rows.first().is_some_and(|c| c.ts <= end)))
                     {
                         context.forming_missing.lock().unwrap().insert((node.id.clone(), end));
-                        return Ok(false);
+                        return Ok(None);
                     }
                     (forming_store.as_slice(), Some(&forming_context))
                 }
                 None if series_ref == RuntimeSeriesRef::new("self", &context.base_timeframe) => (candles, series_context),
                 None => {
                     context.forming_missing.lock().unwrap().insert((node.id.clone(), end));
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
@@ -1309,11 +1326,9 @@ fn evaluate_scoped_condition_node(
         .filter(|n| expression || read_string(&n.data, "alias").is_some_and(|a| aliases.contains(&a)))
         .filter_map(|n| indicator_node_series_with_state(n, params, candles, series_context, Some(end), Some(state), 0))
         .collect();
-    evaluate_condition_node(node, candles, &scoped_cache, state, params, series_context, fundamentals)
+    evaluate_condition_tri(node, candles, &scoped_cache, state, params, series_context, fundamentals)
 }
 
-/// `negate` wraps the whole result, including `temporal`: `NOT(within_bars(cond, n))`.
-/// A node that is not reached never gets here, so NOT cannot fire an unreached branch.
 fn evaluate_condition_node(
     node: &RuntimeGraphNode,
     candles: &[Candle],
@@ -1323,10 +1338,27 @@ fn evaluate_condition_node(
     series_context: Option<&RuntimeSeriesContext>,
     fundamentals: &BTreeMap<String, f64>,
 ) -> Result<bool, String> {
+    evaluate_condition_tri(node, candles, indicator_cache, state, params, series_context, fundamentals)
+        .map(|value| value == Some(true))
+}
+
+/// Kleene result: `Some(bool)` or `None` (unknown: NaN, missing history, missing data).
+/// `negate` wraps the whole result including `temporal`, but unknown stays unknown, so
+/// `NOT(unknown)` can never open a position.
+fn evaluate_condition_tri(
+    node: &RuntimeGraphNode,
+    candles: &[Candle],
+    indicator_cache: &HashMap<String, Vec<f64>>,
+    state: &BTreeMap<String, Value>,
+    params: &BTreeMap<String, Value>,
+    series_context: Option<&RuntimeSeriesContext>,
+    fundamentals: &BTreeMap<String, f64>,
+) -> Result<Option<bool>, String> {
     let result = evaluate_condition_core(
         node, candles, indicator_cache, state, params, series_context, fundamentals,
     )?;
-    Ok(result ^ (node.data.get("negate").and_then(Value::as_bool) == Some(true)))
+    let negate = node.data.get("negate").and_then(Value::as_bool) == Some(true);
+    Ok(result.map(|value| value ^ negate))
 }
 
 /// Trend slope per bar over `n` bars: `(x[i] - x[i-(n-1)]) / (n-1)`; NaN until `n`
@@ -1351,12 +1383,12 @@ fn evaluate_condition_core(
     params: &BTreeMap<String, Value>,
     series_context: Option<&RuntimeSeriesContext>,
     fundamentals: &BTreeMap<String, f64>,
-) -> Result<bool, String> {
+) -> Result<Option<bool>, String> {
     let mode = read_string(&node.data, "mode").unwrap_or_else(|| "condition".to_string());
     if mode == "expression" {
         let expression = read_string(&node.data, "expression")
             .ok_or_else(|| format!("expression node {} is missing expression", node.id))?;
-        return eval_to_bool(
+        return eval_to_tri(
             &expression,
             &ExpressionContext {
                 candles,
@@ -1372,7 +1404,7 @@ fn evaluate_condition_core(
         &serde_yaml::Value::from(read_string(&node.data, "operator").unwrap_or_default()), &node.id)?;
     let operator = normalized_operator.as_str().unwrap();
     if candles.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let scalar_operand = |prefix: &str| -> Option<&Value> {
         match read_string(&node.data, &format!("{prefix}_type"))?.as_str() {
@@ -1390,16 +1422,16 @@ fn evaluate_condition_core(
         || scalar_right.is_some_and(|value| value_as_f64(value).is_none());
     if has_text_scalar {
         let Some(left) = scalar_left else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(right) = scalar_right else {
-            return Ok(false);
+            return Ok(None);
         };
-        return Ok(operator == "equal"
+        return Ok(Some(operator == "equal"
             && match (left.as_str(), right.as_str()) {
                 (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
                 _ => left == right,
-            });
+            }));
     }
     let series_of = |prefix: &str| {
         operand_series(
@@ -1434,7 +1466,7 @@ fn evaluate_condition_core(
         node.data.get("compare_scalar").and_then(Value::as_f64),
         node.data.get("compare_operation").and_then(Value::as_str));
     // Predicate of the condition at one bar. Errors propagate (no silent false).
-    let predicate_at = |index: usize| -> Result<bool, String> {
+    let predicate_at = |index: usize| -> Result<Option<bool>, String> {
         let at = |series: &[f64], i: usize| series.get(i).copied().unwrap_or(f64::NAN);
         match operator {
             "rising" | "falling" => {
@@ -1442,32 +1474,35 @@ fn evaluate_condition_core(
                     return Err(format!("TREND_LOOKBACK_INVALID: {}", node.id));
                 }
                 if index + 1 < trend_bars {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let window = &left[index + 1 - trend_bars..=index];
                 if window.iter().any(|v| !v.is_finite()) {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                Ok(window.windows(2).all(|pair| {
+                Ok(Some(window.windows(2).all(|pair| {
                     if operator == "rising" { pair[1] > pair[0] } else { pair[1] < pair[0] }
-                }))
+                })))
             }
             "between" => {
                 let (Some(low), Some(high)) = (low.as_deref(), high.as_deref()) else {
                     return Err(format!("BETWEEN_BOUNDS_MISSING: {}", node.id));
                 };
                 let (lhs, lo, hi) = (at(&left, index), at(low, index), at(high, index));
-                // Both ends inclusive; any non-finite operand fails closed.
-                Ok(lhs.is_finite() && lo.is_finite() && hi.is_finite() && lhs >= lo && lhs <= hi)
+                // Both ends inclusive; any non-finite operand is unknown.
+                if !(lhs.is_finite() && lo.is_finite() && hi.is_finite()) {
+                    return Ok(None);
+                }
+                Ok(Some(lhs >= lo && lhs <= hi))
             }
             _ => {
                 if at(&left, index).is_nan() || at(&right, index).is_nan() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let current_left = left[index];
                 let current_right = scale(right[index]);
-                if !current_left.is_finite() || !current_right.is_finite() { return Ok(false); }
-                Ok(match operator {
+                if !current_left.is_finite() || !current_right.is_finite() { return Ok(None); }
+                Ok(Some(match operator {
                     "greater_than" | "breaks" => current_left > current_right,
                     "less_than" => current_left < current_right,
                     "greater_equal" => current_left >= current_right,
@@ -1476,25 +1511,25 @@ fn evaluate_condition_core(
                     "not_equal" => (current_left - current_right).abs() >= 1e-9,
                     "cross_above" => {
                         if index == 0 || !left[index - 1].is_finite() || !scale(right[index - 1]).is_finite() {
-                            false
+                            return Ok(None);
                         } else {
                             left[index - 1] <= scale(right[index - 1]) && current_left > current_right
                         }
                     }
                     "cross_below" => {
                         if index == 0 || !left[index - 1].is_finite() || !scale(right[index - 1]).is_finite() {
-                            false
+                            return Ok(None);
                         } else {
                             left[index - 1] >= scale(right[index - 1]) && current_left < current_right
                         }
                     }
                     _ => return Err(format!("OPERATOR_UNSUPPORTED: {}={operator}", node.id)),
-                })
+                }))
             }
         }
     };
     let Some(index) = condition_cursor_index(&node.data, candles) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(kind) = read_string(&node.data, "temporal_kind") else {
         return predicate_at(index);
@@ -1503,23 +1538,49 @@ fn evaluate_condition_core(
     if bars == 0 {
         return Err(format!("TEMPORAL_INVALID: {}", node.id));
     }
-    // Not enough history for the whole window: false for both quantifiers.
+    // Not enough history for the whole window: unknown for both quantifiers.
     if index + 1 < bars {
-        return Ok(false);
+        return Ok(None);
     }
     // Every bar is evaluated (no short-circuit) so an error on any bar surfaces.
-    let mut any = false;
-    let mut all = true;
-    for k in 0..bars {
-        let value = predicate_at(index - k)?;
-        any |= value;
-        all &= value;
-    }
+    let values = (0..bars)
+        .map(|k| predicate_at(index - k))
+        .collect::<Result<Vec<_>, _>>()?;
     match kind.as_str() {
-        "within_bars" => Ok(any),
-        "consecutive_bars" => Ok(all),
+        "within_bars" => Ok(kleene_or(values)),
+        "consecutive_bars" => Ok(kleene_and(values)),
         _ => Err(format!("TEMPORAL_INVALID: {}", node.id)),
     }
+}
+
+/// Kleene OR: any true -> true; else any unknown -> unknown; else false. Empty -> unknown.
+fn kleene_or(values: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut unknown = false;
+    let mut seen = false;
+    for value in values {
+        seen = true;
+        match value {
+            Some(true) => return Some(true),
+            None => unknown = true,
+            Some(false) => {}
+        }
+    }
+    if !seen || unknown { None } else { Some(false) }
+}
+
+/// Kleene AND: any false -> false; else any unknown -> unknown; else true. Empty -> unknown.
+fn kleene_and(values: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut unknown = false;
+    let mut seen = false;
+    for value in values {
+        seen = true;
+        match value {
+            Some(false) => return Some(false),
+            None => unknown = true,
+            Some(true) => {}
+        }
+    }
+    if !seen || unknown { None } else { Some(true) }
 }
 
 fn state_f64(state: &BTreeMap<String, Value>, key: &str) -> Option<f64> {
@@ -2002,6 +2063,29 @@ impl<'a> EvalSession<'a> {
         Ok(results)
     }
 
+    /// Kleene inputs of a logic group: every reached source contributes its three-valued
+    /// result (`None` = unknown). Sources without one (flow/risk nodes) contribute their boolean.
+    fn tri_inputs(&mut self, node_id: &str) -> Result<Vec<Option<bool>>, String> {
+        let Some(edges) = self.plan.incoming.get(node_id).cloned() else {
+            return Ok(Vec::new());
+        };
+        let mut results = Vec::new();
+        for edge in edges {
+            if edge.branch.as_deref() == Some("loop") {
+                continue;
+            }
+            let source = self.evaluate_node(&edge.source)?;
+            if source.reached {
+                if let Some(tri) = source.tri_state {
+                    results.push(tri);
+                } else if let Some(value) = source.predicate {
+                    results.push(Some(value));
+                }
+            }
+        }
+        Ok(results)
+    }
+
     fn evaluate_node(&mut self, node_id: &str) -> Result<NodeEvaluation, String> {
         if let Some(cached) = self.memo.get(node_id) {
             return Ok(cached.clone());
@@ -2019,33 +2103,31 @@ impl<'a> EvalSession<'a> {
             "trigger" => NodeEvaluation {
                 reached,
                 predicate: None,
+                tri_state: None,
             },
             "condition" => {
                 let mode =
                     read_string(&node.data, "mode").unwrap_or_else(|| "condition".to_string());
                 if mode == "logic_group" {
-                    let inputs = self.predicate_inputs(node_id)?;
+                    let inputs = self.tri_inputs(node_id)?;
                     let logic =
                         read_string(&node.data, "logic").unwrap_or_else(|| "AND".to_string());
-                    // An empty group is false and stays false when negated, so a group
-                    // that lost all its inputs can never turn into a buy signal.
-                    let predicate = if inputs.is_empty() {
-                        false
+                    // An empty group is unknown, so NOT(empty group) stays unknown (never true).
+                    let base = if logic.eq_ignore_ascii_case("OR") {
+                        kleene_or(inputs)
                     } else {
-                        let value = if logic.eq_ignore_ascii_case("OR") {
-                            inputs.into_iter().any(|value| value)
-                        } else {
-                            inputs.into_iter().all(|value| value)
-                        };
-                        value ^ (node.data.get("negate").and_then(Value::as_bool) == Some(true))
+                        kleene_and(inputs)
                     };
+                    let negate = node.data.get("negate").and_then(Value::as_bool) == Some(true);
+                    let tri = base.map(|value| value ^ negate);
                     NodeEvaluation {
                         reached,
-                        predicate: Some(predicate),
+                        predicate: Some(tri == Some(true)),
+                        tri_state: Some(tri),
                     }
                 } else {
-                    let predicate = if reached {
-                        evaluate_scoped_condition_node(
+                    let tri = if reached {
+                        evaluate_scoped_condition_tri(
                             node,
                             self.plan,
                             self.candles,
@@ -2058,11 +2140,12 @@ impl<'a> EvalSession<'a> {
                             format!("condition node `{}` evaluation failed: {error}", node.id)
                         })?
                     } else {
-                        false
+                        Some(false)
                     };
                     NodeEvaluation {
                         reached,
-                        predicate: Some(predicate),
+                        predicate: Some(tri == Some(true)),
+                        tri_state: Some(tri),
                     }
                 }
             }
@@ -2090,7 +2173,7 @@ impl<'a> EvalSession<'a> {
                     "cooldown" => Some(evaluate_cooldown_flow(node, self.candles, self.state)),
                     _ => None,
                 };
-                NodeEvaluation { reached, predicate }
+                NodeEvaluation { reached, predicate, tri_state: None }
             }
             "risk" => {
                 let predicate = if reached {
@@ -2103,11 +2186,12 @@ impl<'a> EvalSession<'a> {
                 } else {
                     Some(false)
                 };
-                NodeEvaluation { reached, predicate }
+                NodeEvaluation { reached, predicate, tri_state: None }
             }
             _ => NodeEvaluation {
                 reached,
                 predicate: None,
+                tri_state: None,
             },
         };
         self.memo.insert(node_id.to_string(), evaluation.clone());

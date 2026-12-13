@@ -278,3 +278,24 @@ fn candlestick_conditions_keep_negate_temporal_and_nesting() {
     let negated = plan_of(&body.replace("signal: detected,", "signal: detected, negate: true,"));
     assert_eq!(negated.nodes.get("legacy_entry_g1_condition_1").unwrap().data["negate"], json!(true));
 }
+
+const SMA3: &str = "  indicators:\n    - {id: sma, alias: s, params: {period: 3}}\n";
+
+#[test]
+fn not_never_turns_unknown_into_a_buy() {
+    // NOT(sma3 > 70): NaN while warming up -> no buy; 50 -> buy; 80 -> no buy.
+    let body = format!("{SMA3}  entry:\n    conditions:\n      - {{indicator: s, operator: greater_than, value: 70, negate: true}}\n");
+    assert_eq!(entry_buys(&body, &[50.0, 50.0, 50.0, 50.0, 90.0, 90.0, 90.0]), [false, false, true, true, true, false, false]);
+    // NOT(within_bars(close > 100, 3)): not enough history -> no buy; then all <= 100 -> buy.
+    let body = "  entry:\n    conditions:\n      - {indicator: close, operator: greater_than, value: 100, temporal: {kind: within_bars, bars: 3}, negate: true}\n";
+    assert_eq!(entry_buys(body, &[50.0; 4]), [false, false, true, true]);
+    // NOT(OR(unknown, false)) is unknown; once known it is NOT(false) = true.
+    let body = format!("{SMA3}  entry:\n    groups:\n      - negate: true\n        logic: OR\n        conditions:\n          - {{indicator: s, operator: greater_than, value: 70}}\n          - {{indicator: close, operator: greater_than, value: 1000}}\n");
+    assert_eq!(entry_buys(&body, &[50.0; 4]), [false, false, true, true]);
+    // NOT(AND(unknown, true)) is unknown; NOT(AND(false, true)) = true.
+    let body = format!("{SMA3}  entry:\n    groups:\n      - negate: true\n        logic: AND\n        conditions:\n          - {{indicator: s, operator: greater_than, value: 70}}\n          - {{indicator: close, operator: greater_than, value: 0}}\n");
+    assert_eq!(entry_buys(&body, &[50.0; 4]), [false, false, true, true]);
+    // NOT(empty group) never fires (see also `empty_group_never_fires_even_when_negated`).
+    let body = "  entry:\n    logic: OR\n    conditions:\n      - {indicator: close, operator: greater_than, value: 1000}\n    groups:\n      - negate: true\n";
+    assert_eq!(entry_buys(body, &[1.0, 2.0]), [false, false]);
+}

@@ -1009,7 +1009,7 @@ U2 집계: C 48개 복원으로 C/W 동일 바이트 행을 분리하여 471행�
 - 그룹 `groups[]`는 스테이지 그룹(`strategy.entry|trading|exit`)을 깊이 1로 하여 최대 깊이 4까지 중첩한다. 깊이 5 이상은 `CONDITION_GROUP_DEPTH_EXCEEDED: <초과한 그룹 경로>`로 거절한다.
 - 그룹과 조건에 `negate: true`를 둘 수 있다. 값은 진짜 boolean이어야 하며 아니면 `EXECUTION_TYPE_MISMATCH: <경로>.negate: expected boolean`이다.
 - 평가: 그룹은 자식 조건·자식 그룹 결과를 `logic`(AND/OR)으로 합친 뒤 `negate`면 반전한다. 중첩 그룹의 `logic` 생략 기본값은 스테이지 기본값과 같다(entry/trading=AND, exit=OR).
-- **주문 안전 불변식**: 하위 `conditions`와 하위 `groups`가 모두 비어 입력이 없는 그룹은 `negate: true`여도 항상 `false`다(빈 그룹의 부정으로 매 봉 매수되는 사고 금지).
+- **3치 논리(Kleene) — 주문 안전 불변식**: 조건·그룹의 값은 `참`/`거짓`/`미정` 셋이다. NaN·비유한 피연산자, `cross_*`의 직전 봉 부재, `rising`/`falling`/`slope_bars`/`temporal`의 이력 부족, 보조 시계열·forming 봉 결측, 표현식 `null`은 **미정**이다. 그룹은 `AND`(하나라도 거짓=거짓, 아니면 미정이 있으면 미정)·`OR`(하나라도 참=참, 아니면 미정이 있으면 미정)로 합친다. `negate`는 참↔거짓만 뒤집고 **미정은 미정으로 둔다**(`NOT(미정)`≠참). 액션·간선 경계에서 미정은 `false`로 읽는다. 따라서 하위 `conditions`·`groups`가 모두 비어 입력이 없는 그룹도 미정이며 `negate: true`여도 항상 `false`다(예열 중 `NOT(RSI>70)`이나 빈 그룹의 부정으로 매수되는 사고 금지).
 - `trading` 스테이지 중첩 그룹 안의 `action`(scale_in/scale_out)은 조용히 버리지 않고 `TRADING_NESTED_ACTION_UNSUPPORTED`로 거절한다.
 
 ### 축2 구간 비교 `between`
@@ -1019,8 +1019,8 @@ U2 집계: C 48개 복원으로 C/W 동일 바이트 행을 분리하여 471행�
 
 ### 축3 시간 양화사 `temporal`
 
-- `temporal: {kind: within_bars | consecutive_bars, bars: 정수 1..2000 또는 $param}`. 기준 봉에서 `bars`개(기준 봉 포함)를 모두 평가한다(단락 평가 없음, 오류 전파). `within_bars`는 하나라도 참, `consecutive_bars`는 전부 참이면 참. 이력이 `bars`봉 미만이면 두 종류 모두 거짓. 형식 위반은 `TEMPORAL_INVALID`.
-- `negate`는 `temporal` 결과를 감싼다: `NOT(within_bars(cond, n))`. 캔들스틱 조건에도 `negate`·`temporal`을 쓸 수 있다.
+- `temporal: {kind: within_bars | consecutive_bars, bars: 정수 1..2000 또는 $param}`. 기준 봉에서 `bars`개(기준 봉 포함)를 모두 평가한다(단락 평가 없음, 오류 전파). `within_bars`는 하나라도 참, `consecutive_bars`는 전부 참이면 참. 이력이 `bars`봉 미만이면 두 종류 모두 **미정**(→ 경계에서 거짓). 창 안의 값은 3치 논리로 합친다: `within_bars`=Kleene OR, `consecutive_bars`=Kleene AND. 형식 위반은 `TEMPORAL_INVALID`.
+- `negate`는 `temporal` 결과를 감싼다: `NOT(within_bars(cond, n))`(미정은 반전하지 않는다). 캔들스틱 조건에도 `negate`·`temporal`을 쓸 수 있다.
 
 ### 축4 추세 `rising`/`falling`과 기울기 `slope_bars`
 

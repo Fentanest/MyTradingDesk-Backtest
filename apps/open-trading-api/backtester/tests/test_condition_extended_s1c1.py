@@ -124,3 +124,11 @@ def test_lean_ignores_metadata_text_and_plain_conditions():
     document = copy.deepcopy(BASE)
     document['metadata']['note'] = 'uses between and weekday, negate: true'
     assert collect_lean_unsupported_strategy_features(yaml.safe_dump(document)) == []
+
+
+def test_lean_refuses_weekday_as_value_or_bound_param():
+    literal = doc_with({'indicator': 'rsi_1', 'operator': 'equal', 'value': 'weekday'})
+    assert collect_lean_unsupported_strategy_features(yaml.safe_dump(literal)) == ['LEAN_EXTENDED_CONDITION_UNSUPPORTED: strategy.entry.conditions[0]']
+    bound = doc_with({'indicator': '$day', 'operator': 'equal', 'value': 5})
+    bound['strategy']['params'] = {'day': {'type': 'string', 'default': 'weekday'}}
+    assert collect_lean_unsupported_strategy_features(yaml.safe_dump(bound)) == ['LEAN_EXTENDED_CONDITION_UNSUPPORTED: strategy.entry.conditions[0]']

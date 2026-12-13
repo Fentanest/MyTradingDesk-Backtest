@@ -1423,6 +1423,9 @@ fn append_logic_group(
     }
 
     for (index, child) in logic_node.groups.iter().enumerate() {
+        // An empty child (no conditions, no groups) has no inputs of its own; gate it so it
+        // is not an entry-less node that counts as reached when the gate is false.
+        let empty_child = child.conditions.is_empty() && child.groups.is_empty();
         let child_id = append_logic_group(
             stage,
             &format!("{id_prefix}_g{}", index + 1),
@@ -1434,6 +1437,11 @@ fn append_logic_group(
             nodes,
             edges,
         )?;
+        if empty_child {
+            if let Some(source) = gate_source {
+                edges.push(runtime_edge(source, &child_id, Some("true")));
+            }
+        }
         edges.push(runtime_edge(&child_id, &group_id, None));
     }
     Ok(group_id)
