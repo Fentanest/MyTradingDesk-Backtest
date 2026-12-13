@@ -2397,6 +2397,144 @@ use chrono::TimeZone;
         assert!(session_opening_range_cache(&plan, &candles, None, &date_bars, &base).is_none());
         assert!(session_opening_range_cache(&plan, &candles, None, &BTreeMap::new(), &base).is_none());
     }
+
+    fn guard_plan(output: &str, action: &str, extra: Vec<RuntimeGraphNode>, expr: &str) -> RuntimeGraphPlan {
+        let mut nodes = vec![
+            RuntimeGraphNode {
+                id: "trigger".to_string(),
+                kind: "trigger".to_string(),
+                title: "bar_close".to_string(),
+                data: Map::from_iter([("trigger".to_string(), Value::String("bar_close".to_string()))]),
+            },
+            indicator_node(
+                "n_guard",
+                "guard",
+                "time_window_guard",
+                Some(output),
+                &[
+                    ("allow_entry_after_hhmm", json!(930)),
+                    ("allow_entry_before_hhmm", json!(1530)),
+                    ("force_exit_at_hhmm", json!(1550)),
+                    ("allow_overnight", json!(0)),
+                ],
+            ),
+            RuntimeGraphNode {
+                id: "cond".to_string(),
+                kind: "condition".to_string(),
+                title: "cond".to_string(),
+                data: Map::from_iter([
+                    ("mode".to_string(), Value::String("expression".to_string())),
+                    ("expression".to_string(), Value::String(expr.to_string())),
+                ]),
+            },
+            RuntimeGraphNode {
+                id: "act".to_string(),
+                kind: "action".to_string(),
+                title: action.to_string(),
+                data: Map::from_iter([("action".to_string(), Value::String(action.to_string()))]),
+            },
+        ];
+        nodes.extend(extra);
+        let edge = |s: &str, t: &str, b: Option<&str>| RuntimeGraphEdge {
+            source: s.to_string(),
+            target: t.to_string(),
+            branch: b.map(str::to_string),
+        };
+        crate::graph_runtime::model::build_plan(
+            "bar_close".to_string(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Default::default(),
+            nodes,
+            vec![edge("trigger", "cond", None), edge("cond", "act", Some("true"))],
+        )
+        .expect("plan")
+    }
+
+    fn et_row(zone: Option<&str>) -> WatchBotStockRuntime {
+        let mut row = WatchBotStockRuntime::default();
+        row.graph_state = BTreeMap::from([("position_state".to_string(), json!("in_position"))]);
+        if let Some(zone) = zone {
+            row.graph_state.insert("__n2_session_timezone".to_string(), json!(zone));
+            row.graph_state.insert("__n2_market_session".to_string(), json!("regular"));
+        }
+        row
+    }
+
+    fn guard_signals(zone: Option<&str>) -> (Action, Action, Action) {
+        let utc = |h: u32, m: u32| {
+            chrono::NaiveDate::from_ymd_opt(2026, 1, 15).unwrap().and_hms_opt(h, m, 0).unwrap().and_utc().timestamp()
+        };
+        let candle = |t: i64| vec![Candle::new(t, 100.0, 101.0, 99.0, 100.0, 100.0)];
+        let buy = guard_plan("value", "buy", Vec::new(), "guard >= 1");
+        let sell = guard_plan("force_exit", "sell", Vec::new(), "guard >= 1");
+        let row = et_row(zone);
+        // 14:30 UTC = 09:30 EST = 23:30 KST; 20:55 UTC = 15:55 EST = 05:55 KST.
+        let open_buy = evaluate_graph_plan(&buy, &row, &candle(utc(14, 30))).unwrap().action;
+        let late_sell = evaluate_graph_plan(&sell, &row, &candle(utc(20, 55))).unwrap().action;
+        let early_sell = evaluate_graph_plan(&sell, &row, &candle(utc(14, 30))).unwrap().action;
+        (open_buy, late_sell, early_sell)
+    }
+
+    #[test]
+    fn time_window_guard_indicator_uses_us_market_zone_in_graph_evaluation() {
+        let (open_buy, late_sell, early_sell) = guard_signals(Some("America/New_York"));
+        assert!(matches!(open_buy, Action::Buy), "09:30 EST must pass allow_entry(930..1530)");
+        assert!(matches!(late_sell, Action::Sell), "15:55 EST must trip force_exit(1550)");
+        assert!(matches!(early_sell, Action::Hold), "09:30 EST must not force exit");
+        // Without a market zone the same instants are read as KST (23:30 / 05:55).
+        let (open_buy, late_sell, _) = guard_signals(None);
+        assert!(matches!(open_buy, Action::Hold));
+        assert!(matches!(late_sell, Action::Hold));
+    }
+
+    #[test]
+    fn time_window_guard_and_opening_range_both_follow_us_session() {
+        use chrono::TimeZone;
+        let et = |h: u32, m: u32| chrono_tz::America::New_York.with_ymd_and_hms(2024, 7, 1, h, m, 0).unwrap().timestamp();
+        let mut candles: Vec<Candle> = (0..66)
+            .map(|i| Candle::new(et(4, 0) + 300 * i, 1.0, 500.0 + i as f64, 400.0, 1.0, 1.0))
+            .collect();
+        candles.extend((0..6).map(|i| Candle::new(et(9, 30) + 300 * i, 1.0, 100.0 + i as f64, 90.0, 1.0, 1.0)));
+        let plan = crate::graph_runtime::model::build_plan(
+            "bar_close".into(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Default::default(),
+            vec![
+                indicator_node("n1", "orb", "opening_range", Some("high"), &[("opening_bars", json!(3))]),
+                indicator_node(
+                    "n2",
+                    "guard",
+                    "time_window_guard",
+                    Some("allow_entry"),
+                    &[("allow_entry_after_hhmm", json!(930)), ("allow_entry_before_hhmm", json!(1530))],
+                ),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        let base = build_indicator_cache(&plan, &candles, None);
+        // Session-blind (KST) cache: 04:00 ET premarket bars land at 17:00 KST -> 0.
+        assert_eq!(base["guard"][0], 0.0);
+        let state = BTreeMap::from([
+            ("__n2_session_timezone".to_string(), json!("America/New_York")),
+            ("__n2_market_session".to_string(), json!("regular")),
+        ]);
+        let opening = session_opening_range_cache(&plan, &candles, None, &state, &base).unwrap();
+        let guarded = session_time_window_guard_cache(&plan, &candles, None, &state, &opening).unwrap();
+        // Chained: opening range stays session-scoped AND the guard is ET-based.
+        assert_eq!(guarded["orb"][68], 102.0);
+        assert_eq!(guarded["guard"][0], 0.0); // 04:00 ET < 09:30
+        assert_eq!(guarded["guard"][66], 1.0); // 09:30 ET
+        // KST / unknown zone / date bars keep the default cache untouched.
+        let kr = BTreeMap::from([("__n2_session_timezone".to_string(), json!("Asia/Seoul"))]);
+        assert!(session_time_window_guard_cache(&plan, &candles, None, &kr, &base).is_none());
+        assert!(session_time_window_guard_cache(&plan, &candles, None, &BTreeMap::new(), &base).is_none());
+        let mut date_bars = state.clone();
+        date_bars.insert("__historical_date_bars".into(), json!(true));
+        assert!(session_time_window_guard_cache(&plan, &candles, None, &date_bars, &base).is_none());
+    }
 }
 
 #[path = "momentum_tests.rs"]
