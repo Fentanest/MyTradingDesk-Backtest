@@ -720,8 +720,11 @@ fn check_commit_readable_new(permit: &NewWritePermit, root: &str, c: &str) -> Re
     let check = (|| -> Result<()> {
         crate::candle_store::period_reset::check_ready(root, c)?;
         permit.handle().check_startup_write()?;
+        // Sample activity before the pending flag: a commit that finishes in
+        // between must not turn a transient state into recovery damage.
+        let active_before = is_active_projection_pending(permit.handle(), c);
         if permit.handle().projection_pending(c) {
-            if is_active_projection_pending(permit.handle(), c) {
+            if active_before || is_active_projection_pending(permit.handle(), c) {
                 return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                     "recovery_pending: {c}"
                 ))));
@@ -760,33 +763,36 @@ pub(crate) fn check_readable_with_csv_sha(
     {
         if let Some(root) = store.parent().and_then(Path::to_str) {
             let c = coordinate(root, path)?;
+            let mut attempt = || -> Result<()> {
+                if let Some(owner) = read_owner(root, &c)? {
+                    check_transaction_data_with_csv_sha_inner(
+                        root,
+                        &c,
+                        &owner.try_read_view()?,
+                        &mut csv_sha,
+                        false,
+                    )?;
+                }
+                Ok(())
+            };
             retry_transient_read_contention(|| {
-                let result = (|| -> Result<()> {
-                    if let Some(owner) = read_owner(root, &c)? {
-                        check_transaction_data_with_csv_sha_inner(
-                            root,
-                            &c,
-                            &owner.try_read_view()?,
-                            &mut csv_sha,
-                            false,
-                        )?;
-                    }
-                    Ok(())
-                })();
-                if let Err(error) = &result {
-                    if error
+                let result = attempt();
+                let pending = result.as_ref().err().is_some_and(|error| {
+                    error
                         .chain()
                         .any(|cause| cause.downcast_ref::<TransientRecoveryPending>().is_some())
-                    {
-                        // An in-process commit on this coordinate is running:
-                        // wait for its completion event; the single bounded
-                        // retry layer then re-verifies against fresh state.
-                        if let Ok(owner) = StoreHandle::for_registered_root(Path::new(root)) {
-                            owner.wait_active_commit_clear(&c, std::time::Duration::from_secs(2));
-                        }
-                    }
+                });
+                if !pending {
+                    return result;
                 }
-                result
+                // An in-process commit on this coordinate is running: wait for
+                // its completion event and re-verify at once (no sleep, so a
+                // following commit cannot slip into a polling gap). Anything
+                // still transient goes through the single bounded backoff.
+                if let Ok(owner) = StoreHandle::for_registered_root(Path::new(root)) {
+                    owner.wait_active_commit_clear(&c, std::time::Duration::from_secs(2));
+                }
+                attempt()
             })?;
         }
     }
@@ -838,8 +844,11 @@ pub(crate) fn check_readable_with_reusable_view(
         return Ok(());
     };
     owner.check_startup_write()?;
+    // Sample activity before the pending flag: a commit that finishes in
+    // between must not turn a transient state into recovery damage.
+    let active_before = is_active_projection_pending(owner, &c);
     if owner.projection_pending(&c) {
-        if is_active_projection_pending(owner, &c) {
+        if active_before || is_active_projection_pending(owner, &c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: {c}"
             ))));
@@ -880,8 +889,11 @@ fn read_owner(root: &str, c: &str) -> Result<Option<std::sync::Arc<StoreHandle>>
         Err(e) => return Err(e.into()),
     };
     owner.check_startup_write()?;
+    // Sample activity before the pending flag: a commit that finishes in
+    // between must not turn a transient state into recovery damage.
+    let active_before = is_active_projection_pending(&owner, c);
     if owner.projection_pending(c) {
-        if is_active_projection_pending(&owner, c) {
+        if active_before || is_active_projection_pending(&owner, c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: {c}"
             ))));
@@ -910,6 +922,9 @@ fn check_transaction_data_with_csv_sha_inner(
     csv_sha: impl FnOnce(&Path) -> Result<Option<String>>,
     retry_busy: bool,
 ) -> Result<()> {
+    // Sampled before any WAL/receipt read so a commit finishing mid-check is
+    // still recognised as contention rather than damage.
+    let active_before = is_active_projection_pending(view.handle(), c);
     let wal = wal_path(root, c);
     if !wal.try_exists()? {
         // Missing WAL is allowed. A present receipt still cannot contradict
@@ -923,7 +938,7 @@ fn check_transaction_data_with_csv_sha_inner(
                         "recovery_conflict: ledger digest mismatch for {c}"
                     );
                     if csv_sha(&canonical(root, c)?)?.as_deref() != Some(receipt.new_sha.as_str()) {
-                        if is_active_projection_pending(view.handle(), c) {
+                        if active_before || is_active_projection_pending(view.handle(), c) {
                             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                                 "recovery_pending: active projection in progress for {c}"
                             ))));
@@ -938,7 +953,7 @@ fn check_transaction_data_with_csv_sha_inner(
     let state = match startup::transaction(&wal, view)? {
         startup::Decoded::Complete(state) => state,
         startup::Decoded::Missing => {
-            if is_active_projection_pending(view.handle(), c) {
+            if active_before || is_active_projection_pending(view.handle(), c) {
                 return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                     "recovery_pending: incomplete WAL for {c}"
                 ))));
@@ -952,7 +967,7 @@ fn check_transaction_data_with_csv_sha_inner(
     };
     anyhow::ensure!(stored == c, "recovery_conflict: WAL coordinate mismatch for {c}");
     if !(state.replacement_aborted || (state.committed && state.applied && state.last_applied)) {
-        if is_active_projection_pending(view.handle(), c) {
+        if active_before || is_active_projection_pending(view.handle(), c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: unapplied WAL for {c}"
             ))));
@@ -961,7 +976,7 @@ fn check_transaction_data_with_csv_sha_inner(
     }
     let expected = if state.replacement_aborted { old_sha.as_deref() } else { Some(new_sha.as_str()) };
     if csv_sha(&canonical(root, c)?)?.as_deref() != expected {
-        if is_active_projection_pending(view.handle(), c) {
+        if active_before || is_active_projection_pending(view.handle(), c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: active projection in progress for {c}"
             ))));
@@ -978,7 +993,7 @@ fn check_transaction_data_with_csv_sha_inner(
                     && receipt.tx_id == *tx_id
                     && receipt.new_sha == *new_sha;
                 if !satisfied {
-                    if is_active_projection_pending(view.handle(), c) {
+                    if active_before || is_active_projection_pending(view.handle(), c) {
                         return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                             "recovery_pending: active projection in progress for {c}"
                         ))));

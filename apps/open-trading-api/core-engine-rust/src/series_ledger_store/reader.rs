@@ -59,6 +59,109 @@ fn pre_read_active_and_root(
     }
     Ok(Some((active_raw, root_raw)))
 }
+/// Decoded and bound ACTIVE/root pair with the retained-size charges.
+pub(crate) struct DecodedRoot {
+    active: ActiveV2,
+    root: MetadataRootV2,
+    active_bytes: usize,
+    root_bytes: usize,
+}
+pub(crate) struct RootCacheEntry {
+    active_sha256: String,
+    root_sha256: String,
+    decoded: std::sync::Arc<DecodedRoot>,
+}
+/// Content-addressed: the key is the SHA-256 of the exact on-disk bytes (read
+/// before `h.parse`), so any changed or damaged byte misses and is fully
+/// re-decoded and re-validated. `caps` is fixed per handle.
+fn decode_root_pair(
+    h: &StoreHandle,
+    active_raw: &paths::ReadFile,
+    root_raw: &paths::ReadFile,
+) -> Result<std::sync::Arc<DecodedRoot>> {
+    if let Ok(cache) = h.root_cache.lock() {
+        if let Some(entry) = cache.as_ref() {
+            if entry.active_sha256 == active_raw.sha256 && entry.root_sha256 == root_raw.sha256 {
+                return Ok(entry.decoded.clone());
+            }
+        }
+    }
+    let (active, active_bytes) = decode_active(&active_raw.bytes, &h.caps)?;
+    let (root, root_bytes) = decode_root(&root_raw.bytes, &h.caps)?;
+    validate_root(&active, &root)?;
+    let decoded = std::sync::Arc::new(DecodedRoot {
+        active,
+        root,
+        active_bytes,
+        root_bytes,
+    });
+    if let Ok(mut cache) = h.root_cache.lock() {
+        *cache = Some(RootCacheEntry {
+            active_sha256: active_raw.sha256.clone(),
+            root_sha256: root_raw.sha256.clone(),
+            decoded: decoded.clone(),
+        });
+    }
+    Ok(decoded)
+}
+const PAGE_CACHE_ENTRIES: usize = 64;
+pub(crate) struct PageCacheEntry {
+    sha256: String,
+    decoded: std::sync::Arc<(MetadataPageV2, usize)>,
+}
+/// Decode (never validate) a page, reusing a prior decode of the exact same
+/// SHA-256-verified bytes. Identity validation always re-runs on the caller.
+fn decode_page_cached(
+    h: &StoreHandle,
+    raw: &paths::ReadFile,
+) -> Result<std::sync::Arc<(MetadataPageV2, usize)>> {
+    if let Ok(cache) = h.page_cache.lock() {
+        if let Some(entry) = cache.iter().find(|entry| entry.sha256 == raw.sha256) {
+            return Ok(entry.decoded.clone());
+        }
+    }
+    let decoded = std::sync::Arc::new(decode_page(&raw.bytes, &h.caps)?);
+    if let Ok(mut cache) = h.page_cache.lock() {
+        if cache.len() >= PAGE_CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push(PageCacheEntry {
+            sha256: raw.sha256.clone(),
+            decoded: decoded.clone(),
+        });
+    }
+    Ok(decoded)
+}
+pub(crate) struct CoordinateCacheEntry {
+    sha256: String,
+    decoded: std::sync::Arc<(CoordinateEnvelopeV2, usize)>,
+}
+/// Decode (never validate) a coordinate envelope, reusing a prior decode of the
+/// exact same SHA-256-verified bytes. Validation and the transient memory
+/// reservation always re-run on the caller.
+fn decode_coordinate_cached(
+    h: &StoreHandle,
+    raw: &paths::ReadFile,
+) -> Result<std::sync::Arc<(CoordinateEnvelopeV2, usize)>> {
+    if let Ok(cache) = h.coordinate_cache.lock() {
+        if let Some(entry) = cache.iter().find(|entry| entry.sha256 == raw.sha256) {
+            return Ok(entry.decoded.clone());
+        }
+    }
+    let mut caps = h.caps.clone();
+    caps.max_hot_transient_bytes = caps.max_hot_transient_bytes.min(h.transient.remaining());
+    let decoded = std::sync::Arc::new(decode_coordinate(&raw.bytes, &caps)?);
+    if let Ok(mut cache) = h.coordinate_cache.lock() {
+        if cache.len() >= PAGE_CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push(CoordinateCacheEntry {
+            sha256: raw.sha256.clone(),
+            decoded: decoded.clone(),
+        });
+    }
+    Ok(decoded)
+}
 pub(crate) fn select(h: &StoreHandle) -> Result<StoreSelection> {
     let pre = pre_read_active_and_root(h)?;
     let _parse = h
@@ -66,9 +169,7 @@ pub(crate) fn select(h: &StoreHandle) -> Result<StoreSelection> {
         .try_lock()
         .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
     if let Some((active_raw, root_raw)) = pre {
-        let (a, _) = decode_active(&active_raw.bytes, &h.caps)?;
-        let (r, _) = decode_root(&root_raw.bytes, &h.caps)?;
-        validate_root(&a, &r)?;
+        decode_root_pair(h, &active_raw, &root_raw)?;
         return Ok(StoreSelection::New);
     }
     match h.root.regular(paths::LEGACY, h.uid, false) {
@@ -639,17 +740,18 @@ impl ReadView {
             .try_lock()
             .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
             if let Some((active_raw, root_raw)) = pre {
-                let (active, an) = decode_active(&active_raw.bytes, &h.caps)?;
-                let (root, rn) = decode_root(&root_raw.bytes, &h.caps)?;
-                validate_root(&active, &root)?;
-                let memory = h
-                    .metadata
-                    .reserve(an + rn + std::mem::size_of::<NewSnapshot>())?;
+                let decoded = decode_root_pair(h, &active_raw, &root_raw)?;
+                // The parser is only needed to decode; release it before the
+                // per-view copy so concurrent views are not serialized on it.
+                drop(_parse);
+                let memory = h.metadata.reserve(
+                    decoded.active_bytes + decoded.root_bytes + std::mem::size_of::<NewSnapshot>(),
+                )?;
                 (
                     StoreSelection::New,
                     Some(NewSnapshot {
-                        active,
-                        root,
+                        active: decoded.active.clone(),
+                        root: decoded.root.clone(),
                         pages: Mutex::new(BTreeMap::new()),
                         _memory: memory,
                     }),
@@ -727,11 +829,15 @@ impl ReadView {
         if raw.sha256 != reference.sha256 {
             return Err(format::invalid("metadata page digest"));
         }
-        let _parse = h
+        let parse = h
             .parse
             .try_lock()
             .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
-        let (page, n) = decode_page(&raw.bytes, &h.caps)?;
+        let decoded = decode_page_cached(h, &raw)?;
+        // Only the decode needs the parser; identity validation re-runs on
+        // every load, outside the lock.
+        drop(parse);
+        let (page, n) = (decoded.0.clone(), decoded.1);
         validate_page(h, &s.active, reference, &page)?;
         Ok((page, n))
     }
@@ -945,13 +1051,13 @@ impl ReadView {
         let raw = h
             .namespace
             .read(&entry.payload_ref, h.uid, h.caps.max_coordinate_bytes)?;
-        let _parse = h
+        let parse = h
             .parse
             .try_lock()
             .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
-        let mut caps = h.caps.clone();
-        caps.max_hot_transient_bytes = caps.max_hot_transient_bytes.min(h.transient.remaining());
-        let (envelope, n) = decode_coordinate(&raw.bytes, &caps)?;
+        let decoded = decode_coordinate_cached(h, &raw)?;
+        drop(parse);
+        let (envelope, n) = (decoded.0.clone(), decoded.1);
         let receipt = validate_coordinate(&s.active, &identity, &entry, store_ref, &envelope)?;
         Ok(CoordinateRead {
             envelope,

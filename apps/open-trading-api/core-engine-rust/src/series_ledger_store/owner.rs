@@ -136,6 +136,12 @@ pub struct StoreHandle {
     recovery_pending: Mutex<BTreeMap<String, String>>,
     active_commits: Mutex<HashMap<String, usize>>,
     active_commits_changed: std::sync::Condvar,
+    /// Latest SHA-256-verified decoded ACTIVE/root pair (content addressed).
+    pub(crate) root_cache: Mutex<Option<reader::RootCacheEntry>>,
+    /// Recent SHA-256-verified decoded metadata pages (content addressed).
+    pub(crate) page_cache: Mutex<Vec<reader::PageCacheEntry>>,
+    /// Recent SHA-256-verified decoded coordinate envelopes (content addressed).
+    pub(crate) coordinate_cache: Mutex<Vec<reader::CoordinateCacheEntry>>,
     pub(crate) metadata: Arc<Budget>,
     pub(crate) transient: Arc<Budget>,
     pub(crate) parse: Mutex<()>,
@@ -285,6 +291,9 @@ impl StoreHandle {
             recovery_pending: Mutex::new(BTreeMap::new()),
             active_commits: Mutex::new(HashMap::new()),
             active_commits_changed: std::sync::Condvar::new(),
+            root_cache: Mutex::new(None),
+            page_cache: Mutex::new(Vec::new()),
+            coordinate_cache: Mutex::new(Vec::new()),
             metadata,
             transient: Budget::new(caps.max_hot_transient_bytes),
             parse: Mutex::new(()),
