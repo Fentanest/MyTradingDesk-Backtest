@@ -5,8 +5,10 @@ wiring point silently diverges from them. They are static by design: the same
 mutation that reintroduces the defect must turn one of them red.
 """
 
+import os
 from pathlib import Path
 import re
+import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -84,3 +86,24 @@ def test_main_rs_wires_all_background_ingestion_and_sync_modules():
     )
     missing = [entry for entry in required if entry not in main]
     assert missing == [], f"background ingestion entry points not wired: {missing}"
+
+
+def test_scale_gate_reports_missing_test_python_clearly(tmp_path):
+    # A Python that exists and is executable but cannot import pytest stands in
+    # for a worktree without `.venv-tests`. The gate must name that cause and
+    # stop before any Rust build, not fall through to an opaque pytest error.
+    fake_python = tmp_path / "python-without-pytest"
+    fake_python.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_python.chmod(0o755)
+
+    completed = subprocess.run(
+        ["bash", str(ROOT / "scripts/verify-ingestion-scale-guards.sh"), "--quick"],
+        env={**os.environ, "MTD_TEST_PYTHON": str(fake_python)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    output = completed.stdout + completed.stderr
+    assert completed.returncode != 0, output
+    assert "시험용 Python 없음" in output, output
