@@ -762,6 +762,10 @@ pub enum HistoricalReadError {
         line: usize,
         reason: String,
     },
+    TransientBusy {
+        path: PathBuf,
+        reason: String,
+    },
     RequestRejected(String),
 }
 
@@ -778,6 +782,9 @@ impl fmt::Display for HistoricalReadError {
                     "invalid candle-store row {}:{line}: {reason}",
                     path.display()
                 )
+            }
+            Self::TransientBusy { path, reason } => {
+                write!(f, "transient candle-store contention {}: {reason}", path.display())
             }
             Self::RequestRejected(reason) => write!(f, "backfill request rejected: {reason}"),
         }
@@ -836,8 +843,19 @@ fn read_required_inner(
     let path = key.store_path(data_root)?;
     crate::candle_trash::require_visible(data_root, key.asset.as_str(), &key.symbol)
         .map_err(|reason| HistoricalReadError::InvalidStore { path:path.clone(), line:0, reason })?;
-    crate::candle_wal::check_readable(&path).map_err(|error| HistoricalReadError::InvalidStore {
-        path: path.clone(), line: 0, reason: format!("recovery_conflict: {error:#}"),
+    crate::candle_wal::check_readable(&path).map_err(|error| {
+        if crate::candle_wal::is_transient_read_contention(&error) {
+            HistoricalReadError::TransientBusy {
+                path: path.clone(),
+                reason: format!("{error:#}"),
+            }
+        } else {
+            HistoricalReadError::InvalidStore {
+                path: path.clone(),
+                line: 0,
+                reason: format!("recovery_conflict: {error:#}"),
+            }
+        }
     })?;
     let text = match std::fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => {
@@ -1738,5 +1756,128 @@ mod uncover_d2_optional_tests {
         std::fs::remove_file(&path).unwrap();std::fs::create_dir(&path).unwrap();
         assert!(matches!(read_optional(root.to_str().unwrap(),key,false),Err(HistoricalReadError::InvalidStore{..})));
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bt122_tests {
+    use super::*;
+    use crate::candle_wal::bt122_fixture::merge_day;
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+
+    struct NoSink;
+    impl BackfillSink for NoSink {
+        fn submit(&self, _request: BackfillRequest) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn key(symbol: &str) -> HistoricalKey {
+        HistoricalKey {
+            asset: AssetClass::EquityKr,
+            market: "krx".into(),
+            symbol: symbol.into(),
+            timeframe: "D".into(),
+            physical_id: None,
+            identity_map_revision: None,
+        }
+    }
+
+    fn merge_retrying(
+        owner: &Arc<crate::series_ledger_store::StoreHandle>,
+        root: &str,
+        path: &Path,
+        n: i64,
+    ) {
+        for _ in 0..200 {
+            match merge_day(owner, root, path, n) {
+                Ok(_) => return,
+                Err(error) if crate::candle_wal::is_transient_read_contention(&error) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(error) => panic!("writer failed: {error:#}"),
+            }
+        }
+        panic!("writer starved");
+    }
+
+    #[test]
+    fn bt122_concurrent_writers_and_backtest_reads_never_fail_with_recovery_conflict() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let symbols = ["BT1220", "BT1221", "BT1222"];
+        let paths: Vec<_> = symbols.iter().map(|s| key(s).store_path(&root).unwrap()).collect();
+        for path in &paths {
+            merge_retrying(&owner, &root, path, 0);
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        // Writers: distinct coordinates plus two contending on the same one.
+        for (index, path) in [&paths[0], &paths[1], &paths[2], &paths[2]].into_iter().enumerate() {
+            let (owner, root, path) = (owner.clone(), root.clone(), path.clone());
+            writers.push(std::thread::spawn(move || {
+                for n in 1..=12 {
+                    merge_retrying(&owner, &root, &path, n + (index as i64 % 2) * 100);
+                }
+            }));
+        }
+        let mut readers = Vec::new();
+        for (index, symbol) in symbols.iter().cycle().take(4).enumerate() {
+            let (root, symbol, done) = (root.clone(), symbol.to_string(), done.clone());
+            readers.push(std::thread::spawn(move || {
+                let mut reads = 0usize;
+                while reads < 40 || !done.load(Ordering::Acquire) {
+                    let result = if index % 2 == 0 {
+                        read_required(&root, key(&symbol), None, None, &NoSink)
+                    } else {
+                        read_required_verified(&root, key(&symbol), &NoSink)
+                    };
+                    match result {
+                        Ok(_) | Err(HistoricalReadError::TransientBusy { .. }) => {}
+                        Err(error) => panic!("read failed: {error}"),
+                    }
+                    reads += 1;
+                }
+                reads
+            }));
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        for reader in readers {
+            assert!(reader.join().unwrap() >= 40);
+        }
+        for symbol in symbols {
+            assert!(!read_required(&root, key(symbol), None, None, &NoSink).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn bt122_historical_reader_separates_persistent_transient_busy_from_invalid_store() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = key("BT1223").store_path(&root).unwrap();
+        merge_retrying(&owner, &root, &path, 0);
+        read_required(&root, key("BT1223"), None, None, &NoSink).unwrap();
+        {
+            let _parser = owner.parse.lock().unwrap();
+            match read_required(&root, key("BT1223"), None, None, &NoSink) {
+                Err(error @ HistoricalReadError::TransientBusy { .. }) => {
+                    assert!(!error.to_string().contains("recovery_conflict"), "{error}");
+                    assert!(!error.to_string().contains("invalid candle-store row"), "{error}");
+                }
+                other => panic!("expected TransientBusy, got {other:?}"),
+            }
+        }
+        let c = crate::candle_wal::coordinate(&root, &path).unwrap();
+        let wal = crate::candle_wal::wal_path(&root, &c);
+        let original = std::fs::read(&wal).unwrap();
+        std::fs::write(&wal, b"").unwrap();
+        match read_required(&root, key("BT1223"), None, None, &NoSink) {
+            Err(HistoricalReadError::InvalidStore { reason, .. }) => {
+                assert!(reason.contains("recovery_conflict"), "{reason}");
+            }
+            other => panic!("expected InvalidStore, got {other:?}"),
+        }
+        std::fs::write(&wal, original).unwrap();
     }
 }

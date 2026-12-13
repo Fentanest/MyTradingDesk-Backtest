@@ -251,9 +251,34 @@ pub(crate) fn is_pre_commit_generation_busy(error: &anyhow::Error) -> bool {
 }
 
 fn is_generation_busy(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<StoreError>()
-        .is_some_and(|e| e.kind == ErrorKind::GenerationBusy)
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<StoreError>()
+            .is_some_and(|e| e.kind == ErrorKind::GenerationBusy)
+    })
+}
+
+/// Typed transient contention only: a busy parser/generation or an active
+/// in-process projection. Real damage never matches.
+pub(crate) fn is_transient_read_contention(error: &anyhow::Error) -> bool {
+    is_generation_busy(error)
+        || error
+            .chain()
+            .any(|cause| cause.downcast_ref::<TransientRecoveryPending>().is_some())
+}
+
+/// Single-layer bounded retry of transient read contention, sharing the
+/// `READ_VIEW_BUSY_BACKOFF_MS` contract. Any other error returns immediately.
+fn retry_transient_read_contention<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    for delay_ms in READ_VIEW_BUSY_BACKOFF_MS {
+        match f() {
+            Err(error) if is_transient_read_contention(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    f()
 }
 
 fn is_capacity_exceeded(error: &anyhow::Error) -> bool {
@@ -289,7 +314,20 @@ impl std::fmt::Display for TransientRecoveryPending {
 impl std::error::Error for TransientRecoveryPending {}
 
 fn is_active_projection_pending(owner: &StoreHandle, c: &str) -> bool {
-    owner.is_commit_active(c) || owner.coordinate_projection_busy(c)
+    owner.is_commit_active(c)
+        || owner.coordinate_projection_busy(c)
+        || is_busy_latched_pending(owner, c)
+}
+
+/// A writer whose recovery check hit `GenerationBusy` (parser occupied by a
+/// concurrent reader) latches the reason `generation_busy` (see
+/// `check_projection_state`). That marker records contention, not damage, and
+/// the next writer pass re-checks and clears it, so readers must treat it as
+/// transient instead of `recovery_conflict`.
+fn is_busy_latched_pending(owner: &StoreHandle, c: &str) -> bool {
+    owner
+        .audit_recovery_snapshot()
+        .is_ok_and(|(_, pending)| pending.get(c).is_some_and(|r| r == "generation_busy"))
 }
 
 fn retry_store_busy<T>(
@@ -726,7 +764,7 @@ pub(crate) fn check_readable(path: &Path) -> Result<()> {
 /// WAL and ledger evidence are still read and checked against that image.
 pub(crate) fn check_readable_with_csv_sha(
     path: &Path,
-    csv_sha: impl FnOnce(&Path) -> Result<Option<String>>,
+    mut csv_sha: impl FnMut(&Path) -> Result<Option<String>>,
 ) -> Result<()> {
     if let Some(store) = path
         .ancestors()
@@ -734,15 +772,18 @@ pub(crate) fn check_readable_with_csv_sha(
     {
         if let Some(root) = store.parent().and_then(Path::to_str) {
             let c = coordinate(root, path)?;
-            if let Some(owner) = read_owner(root, &c)? {
-                check_transaction_data_with_csv_sha_inner(
-                    root,
-                    &c,
-                    &owner.try_read_view()?,
-                    csv_sha,
-                    false,
-                )?;
-            }
+            retry_transient_read_contention(|| {
+                if let Some(owner) = read_owner(root, &c)? {
+                    check_transaction_data_with_csv_sha_inner(
+                        root,
+                        &c,
+                        &owner.try_read_view()?,
+                        &mut csv_sha,
+                        false,
+                    )?;
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(())
@@ -4576,6 +4617,89 @@ mod tests {
                 .context(PreCommitGenerationBusy("corrupt".into()));
         assert!(!is_pre_commit_generation_busy(&non_busy));
     }
+
+    fn bt122_committed_store() -> (impl Drop, std::sync::Arc<StoreHandle>, String, PathBuf) {
+        let (fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = series(&root);
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows).unwrap();
+        }
+        VERIFIED_COORDINATE_RECEIPTS.lock().unwrap().clear();
+        (fixture, owner, root, path)
+    }
+
+    #[test]
+    fn bt122_check_readable_and_csv_read_absorb_transient_parser_occupied() {
+        let (_fixture, owner, _root, path) = bt122_committed_store();
+        check_readable(&path).unwrap();
+        for single in [true, false] {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let holder = {
+                let owner = owner.clone();
+                std::thread::spawn(move || {
+                    let parser = owner.parse.lock().unwrap();
+                    locked_tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(20));
+                    drop(parser);
+                })
+            };
+            locked_rx.recv().unwrap();
+            if single {
+                check_readable(&path).unwrap();
+            } else {
+                assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 1);
+            }
+            holder.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn bt122_persistent_parser_occupied_is_not_misclassified_as_recovery_conflict() {
+        let (_fixture, owner, _root, path) = bt122_committed_store();
+        let _parser = owner.parse.lock().unwrap();
+        let started = Instant::now();
+        let error = crate::candle_csv::read(&path).unwrap_err();
+        let chain = format!("{error:#}");
+        assert!(
+            !chain.contains("recovery_conflict") && !chain.contains("isolated CSV"),
+            "transient busy was misclassified: {chain}"
+        );
+        assert!(is_generation_busy(&error), "{chain}");
+        assert!(is_transient_read_contention(&error));
+        // One bounded layer only: 10+20+40 ms of backoff, never multiplied.
+        assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn bt122_real_wal_and_csv_corruption_still_fail_closed_immediately() {
+        let (_fixture, _owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        let limit = Duration::from_millis(60);
+        let original_csv = fs::read(&path).unwrap();
+        fs::write(&path, [original_csv.as_slice(), b"1,2,3,4,5,6\n"].concat()).unwrap();
+        let started = Instant::now();
+        assert!(check_readable(&path).is_err());
+        let error = crate::candle_csv::read(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+        assert!(started.elapsed() < limit, "csv corruption was retried");
+        fs::write(&path, &original_csv).unwrap();
+        check_readable(&path).unwrap();
+
+        let wal = wal_path(&root, &c);
+        let original_wal = fs::read(&wal).unwrap();
+        fs::write(&wal, b"").unwrap();
+        let started = Instant::now();
+        assert!(check_readable(&path).is_err());
+        let error = crate::candle_csv::read(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+        assert!(!is_transient_read_contention(&error));
+        assert!(started.elapsed() < limit, "wal corruption was retried");
+        fs::write(&wal, original_wal).unwrap();
+    }
 }
 
 /// Distinguish IO/admission failures from actual framing/CSV/proof conflicts.
@@ -5439,4 +5563,50 @@ pub(crate) fn audit_transaction(file: fs::File, budget: std::sync::Arc<crate::se
 }
 pub(crate) fn audit_settlement(bytes: &[u8], c: &str, tx: &str) -> Result<()> {
     startup::audit_settlement(bytes, c, tx)
+}
+
+/// BT #122 test fixture shared with `historical_reader` tests: one physical-v2
+/// coordinate per call, committed through the runtime merge writer.
+#[cfg(test)]
+pub(crate) mod bt122_fixture {
+    use super::*;
+    use crate::candle::Candle;
+    use crate::candle_ingestion::{EndProof, ProviderProof};
+
+    pub(crate) const DAY: i64 = 1788220800;
+
+    /// Merge one daily bar (`DAY + n * 86400`) into `path` under the CSV lock.
+    pub(crate) fn merge_day(
+        owner: &std::sync::Arc<StoreHandle>,
+        root: &str,
+        path: &Path,
+        n: i64,
+    ) -> Result<usize> {
+        let ts = DAY + n * 86_400;
+        let close = 100.0 + n as f64;
+        let bar = Candle::new(ts, close, close + 1.0, close - 1.0, close, 100.0);
+        let raw = r#"{"rsp_cd":"00000","fixture":"local only"}"#;
+        let rows = crate::candle_provenance::attribute_with(
+            root,
+            &coordinate(root, path)?,
+            &[bar],
+            "D",
+            vec![ProviderProof {
+                provider: "ls".into(),
+                endpoint_tr: "t8451".into(),
+                request_date_start: "20260901".into(),
+                request_date_end: "20260905".into(),
+                request_hash: sha(b"fixture GET query"),
+                raw_response: raw.into(),
+                response_hash: sha(raw.as_bytes()),
+                response_at: "2026-09-06T00:00:00Z".into(),
+                end_proof: Some(EndProof::TrContN),
+                ..Default::default()
+            }],
+        )?;
+        let permit = RuntimeWritePermit::New(owner.try_new_write()?);
+        let lock = crate::backfill_util::file_lock(path);
+        let _csv = lock.blocking_lock();
+        merge_runtime(&permit, root, path, rows.as_slice(), "D", MergeMode::Upsert)
+    }
 }
