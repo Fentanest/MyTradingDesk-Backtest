@@ -1,6 +1,6 @@
 {
   "domain": "intraday-policy.v1",
-  "policy": "ba9b1bfb7eb0ffa565184d162dcb309217996c9c8a9c11400def83ff8446980e",
+  "policy": "871f73fa51b7c7e5584e157a524c45055f0c86c4a5c039c69011064c1f9fc25e",
   "inputs": [
     [
       "contracts/intraday-evidence-v1.schema.json",
@@ -24,7 +24,7 @@
     ],
     [
       "core-engine-rust/src/intraday_adapter.rs",
-      "ca4667e20ee4b59cf964f911093ec97071f98397c57a5a37ce45fd076b0f74b4"
+      "a7e7875ec4696b7654d97c26287e7dda814b88b588edfa2cb12889d0a1a658ef"
     ],
     [
       "contracts/intraday-evidence-bundle.inputs.json",
