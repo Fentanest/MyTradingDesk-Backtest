@@ -130,22 +130,40 @@ pub fn run_with_series(
         }
     }
 
-    let aggregate_curve = if req.portfolio_allocation == "equal_rebalance" {
+    let mut rebalance_events = Vec::new();
+    let aggregate_curve = if req.dynamic_universe.is_some() || req.portfolio_allocation == "equal_rebalance" {
         // 단일 공유 현금 풀의 통합 타임스텝 원장. 종목별 곡선을 사후에 스케일하지 않고
         // 실제 주문·비용·보유 수량으로 총자산을 계산한다.
         let contexts: Vec<_> = req.symbols.iter().map(&context_for).collect();
-        let outcome = super::portfolio::run_portfolio_ledger(
-            req,
-            candles_by_symbol,
-            buy,
-            sell,
-            graph_plan,
-            &contexts,
-            session_definition.as_ref(),
-            candle_interval,
-            req.rebalance_every_bars.unwrap_or(20).max(1),
-        )
-        .map_err(anyhow::Error::msg)?;
+        let outcome = if let Some(config) = &req.dynamic_universe {
+            let (outcome, events) = super::portfolio::run_dynamic_ledger(
+                req,
+                candles_by_symbol,
+                buy,
+                sell,
+                graph_plan,
+                &contexts,
+                session_definition.as_ref(),
+                candle_interval,
+                config,
+            )
+            .map_err(anyhow::Error::msg)?;
+            rebalance_events = events;
+            outcome
+        } else {
+            super::portfolio::run_portfolio_ledger(
+                req,
+                candles_by_symbol,
+                buy,
+                sell,
+                graph_plan,
+                &contexts,
+                session_definition.as_ref(),
+                candle_interval,
+                req.rebalance_every_bars.unwrap_or(20).max(1),
+            )
+            .map_err(anyhow::Error::msg)?
+        };
         for (symbol, stats) in req.symbols.iter().zip(outcome.stats) {
             total_fees += stats.fees;
             total_turnover += stats.turnover;
@@ -387,6 +405,7 @@ pub fn run_with_series(
             } else {
                 req.fill_model.clone()
             },
+            dynamic_universe: req.dynamic_universe.clone(),
             portfolio_allocation: if req.portfolio_allocation.is_empty() {
                 "equal_static".to_string()
             } else {
@@ -412,6 +431,7 @@ pub fn run_with_series(
         monthly_returns,
         yearly_returns,
         open_positions,
+        rebalance_events,
         validation,
         grid_search: None,
         walk_forward: None,

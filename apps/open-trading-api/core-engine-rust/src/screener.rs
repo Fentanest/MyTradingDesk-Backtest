@@ -13,7 +13,7 @@ use crate::{candle::Candle, collection_targets, state::EngineState};
 
 const DEFAULT_LIMIT: usize = 500;
 const MAX_LIMIT: usize = 5000;
-const STALE_DAYS: i64 = 10;
+pub(crate) const STALE_DAYS: i64 = 10;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,22 +64,9 @@ pub async fn run(State(state): State<Arc<EngineState>>, Json(body): Json<Value>)
         .map_err(fail)
 }
 
-struct Candidate { code: String, name: String, exchange: String, exchange_name: String }
-
-pub fn screen(data_root: &str, req: &ScreenRequest) -> Res<Value> {
-    let kr = match req.market.as_str() { "kr" => true, "us" => false, _ => return bad("market must be kr or us") };
-    let pit = match req.mode.as_str() { "pit" => true, "current_snapshot" => false, _ => return bad("mode must be pit or current_snapshot") };
-    let as_of = match (&req.as_of, pit) {
-        (Some(raw), _) => Some(NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-            .map_err(|_| ScreenError(StatusCode::BAD_REQUEST, "as_of must be YYYY-MM-DD".into()))?),
-        (None, true) => return bad("pit mode requires as_of"),
-        (None, false) => None,
-    };
-    if pit && req.industry_code.is_some() {
-        return bad("PIT_UNSUPPORTED_FILTER: industry_code is a current-catalog attribute; use mode=current_snapshot (not usable for backtest PIT)");
-    }
-    if kr && req.industry_code.is_some() { return bad("industry_code is not available for kr"); }
-    if req.preset.as_deref().is_some_and(|p| p != "collection-targets") { return bad("unknown preset"); }
+/// Numeric filter / rank validation shared by the static screener and the
+/// BT #82-B dynamic universe, so both reject exactly the same malformed input.
+pub(crate) fn validate_filters(req: &ScreenRequest) -> Res<()> {
     if let Some(order) = &req.rank_order { if !matches!(order.as_str(), "asc" | "desc") { return bad("rank_order must be asc or desc"); } }
     if let Some(by) = &req.rank_by { if !matches!(by.as_str(), "close" | "adv" | "return_pct" | "volatility_pct" | "rsi") { return bad("unknown rank_by"); } }
     for days in [req.adv_days, req.return_days, req.volatility_days, req.rsi_days, req.above_ma_days, req.below_ma_days].into_iter().flatten() {
@@ -98,6 +85,26 @@ pub fn screen(data_root: &str, req: &ScreenRequest) -> Res<Value> {
     }
     if req.volatility_days == Some(1) { return bad("volatility_days must be at least 2"); }
     if req.min_price.zip(req.max_price).is_some_and(|(l, h)| l > h) { return bad("min_price must not exceed max_price"); }
+    Ok(())
+}
+
+struct Candidate { code: String, name: String, exchange: String, exchange_name: String }
+
+pub fn screen(data_root: &str, req: &ScreenRequest) -> Res<Value> {
+    let kr = match req.market.as_str() { "kr" => true, "us" => false, _ => return bad("market must be kr or us") };
+    let pit = match req.mode.as_str() { "pit" => true, "current_snapshot" => false, _ => return bad("mode must be pit or current_snapshot") };
+    let as_of = match (&req.as_of, pit) {
+        (Some(raw), _) => Some(NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+            .map_err(|_| ScreenError(StatusCode::BAD_REQUEST, "as_of must be YYYY-MM-DD".into()))?),
+        (None, true) => return bad("pit mode requires as_of"),
+        (None, false) => None,
+    };
+    if pit && req.industry_code.is_some() {
+        return bad("PIT_UNSUPPORTED_FILTER: industry_code is a current-catalog attribute; use mode=current_snapshot (not usable for backtest PIT)");
+    }
+    if kr && req.industry_code.is_some() { return bad("industry_code is not available for kr"); }
+    if req.preset.as_deref().is_some_and(|p| p != "collection-targets") { return bad("unknown preset"); }
+    validate_filters(req)?;
     let limit = req.limit.unwrap_or(DEFAULT_LIMIT);
     if limit == 0 || limit > MAX_LIMIT { return bad(format!("limit must be within 1..={MAX_LIMIT}")); }
 
@@ -166,9 +173,9 @@ pub fn screen(data_root: &str, req: &ScreenRequest) -> Res<Value> {
 }
 
 #[derive(Default)]
-struct Metrics { close: f64, adv: Option<f64>, return_pct: Option<f64>, volatility_pct: Option<f64>, rsi: Option<f64> }
+pub(crate) struct Metrics { close: f64, adv: Option<f64>, return_pct: Option<f64>, volatility_pct: Option<f64>, rsi: Option<f64> }
 impl Metrics {
-    fn rank_value(&self, by: &str) -> Option<f64> {
+    pub(crate) fn rank_value(&self, by: &str) -> Option<f64> {
         match by { "close" => Some(self.close), "adv" => self.adv, "return_pct" => self.return_pct, "volatility_pct" => self.volatility_pct, "rsi" => self.rsi, _ => None }
     }
     fn to_json(&self) -> Value {
@@ -182,7 +189,7 @@ impl Metrics {
 }
 
 /// Metrics only from bars already cut at `as_of`. `None` = a requested metric lacks history.
-fn metrics(bars: &[Candle], req: &ScreenRequest) -> Option<Metrics> {
+pub(crate) fn metrics(bars: &[Candle], req: &ScreenRequest) -> Option<Metrics> {
     let close = bars.last()?.close;
     let mut m = Metrics { close, ..Default::default() };
     let n = bars.len();
@@ -220,7 +227,7 @@ fn metrics(bars: &[Candle], req: &ScreenRequest) -> Option<Metrics> {
     Some(m)
 }
 
-fn passes(m: &Metrics, req: &ScreenRequest) -> bool {
+pub(crate) fn passes(m: &Metrics, req: &ScreenRequest) -> bool {
     if m.close.is_nan() { return false; }
     let within = |v: Option<f64>, lo: Option<f64>, hi: Option<f64>| match v {
         Some(v) => lo.is_none_or(|l| v >= l) && hi.is_none_or(|h| v <= h),
@@ -283,6 +290,48 @@ fn us_candidates(data_root: &str, industry: Option<&str>) -> Vec<Candidate> {
         }).collect()
 }
 
+/// BT #82-B: membership proof usable inside a backtest loop. KR uses the
+/// observed lifecycle ledger plus the official `first_day/last_day` ledger; US
+/// accepts only the by-id identity proof. A store without proof is an error
+/// (fail-closed), never an "everything is a member" fallback.
+pub(crate) type MembershipFn = Arc<dyn Fn(&str, NaiveDate) -> bool + Send + Sync>;
+
+pub(crate) fn pit_membership_proof(data_root: &str, kr: bool) -> Result<MembershipFn, String> {
+    if kr {
+        let mut warnings = Vec::new();
+        let (_, ledger) = kr_candidates(data_root, &mut warnings).map_err(|e| e.1)?;
+        let official = official_membership(data_root);
+        if ledger.is_none() && official.is_empty() {
+            return Err("PIT_MEMBERSHIP_UNPROVEN: no KR lifecycle ledger or official membership ledger is available".into());
+        }
+        Ok(Arc::new(move |code, day| kr_member(&ledger, &official, code, day)))
+    } else {
+        if !matches!(crate::us_ticker_identity::coords::detect_layout(data_root),
+            Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. })) {
+            return Err("PIT_MEMBERSHIP_UNPROVEN: US identity-map proof (by-id layout) is unavailable".into());
+        }
+        let root = data_root.to_string();
+        Ok(Arc::new(move |code, day| crate::us_ticker_identity::coords::resolve_us_coordinate(&root, code, None, day, day).is_ok()))
+    }
+}
+
+/// BT #82-B default candidate pool: the stored catalog, narrowed to the
+/// collection-targets list when that is in list mode. Sorted and de-duplicated.
+pub(crate) fn dynamic_candidate_pool(data_root: &str, kr: bool) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
+    let mut candidates = if kr { kr_candidates(data_root, &mut warnings).map_err(|e| e.1)?.0 } else { us_candidates(data_root, None) };
+    let market = if kr { collection_targets::Market::Kr } else { collection_targets::Market::Us };
+    let doc = collection_targets::load(data_root, market).map_err(|e| format!("collection targets unavailable: {e:#}"))?;
+    if doc.mode == collection_targets::Mode::List {
+        let listed: std::collections::BTreeSet<&str> = doc.symbols.iter().map(|s| s.code.as_str()).collect();
+        candidates.retain(|c| listed.contains(c.code.as_str()));
+    }
+    let mut codes: Vec<String> = candidates.into_iter().map(|c| c.code).collect();
+    codes.sort();
+    codes.dedup();
+    Ok(codes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +384,18 @@ mod tests {
         assert_eq!(out["symbols"][0]["code"], "AAA111");
         let ret = out["symbols"][0]["metrics"]["return_pct"].as_f64().unwrap();
         assert!((ret - (119.0 / 114.0 - 1.0) * 100.0).abs() < 1e-9, "{ret}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dynamic_membership_proof_fails_closed_without_a_ledger_or_by_id_layout() {
+        let dir = crate::test_temp::TestTempDir::new("s3c-proof");
+        let root = dir.to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        for kr in [true, false] {
+            let err = pit_membership_proof(root.to_str().unwrap(), kr).err().expect("no proof available");
+            assert!(err.contains("PIT_MEMBERSHIP_UNPROVEN"), "{err}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }

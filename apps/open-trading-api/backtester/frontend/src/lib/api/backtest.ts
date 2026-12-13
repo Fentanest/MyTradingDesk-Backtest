@@ -35,7 +35,7 @@ export async function runCustomBacktest(
   venue?: string,
   market?: BacktestRequest["market"],
   session?: BacktestRequest["session"],
-  research?: Pick<BacktestRequest, "oos_fraction" | "bootstrap_samples" | "validation_seed" | "ruin_fraction" | "max_volume_participation_pct" | "broker" | "membership_mode" | "portfolio_allocation" | "rebalance_every_bars" | "param_overrides" | "parameter_grid" | "optimization_objective" | "walk_forward" | "max_grid_candidates" | "max_grid_parallelism">
+  research?: Pick<BacktestRequest, "oos_fraction" | "bootstrap_samples" | "validation_seed" | "ruin_fraction" | "max_volume_participation_pct" | "broker" | "membership_mode" | "portfolio_allocation" | "rebalance_every_bars" | "dynamic_universe" | "param_overrides" | "parameter_grid" | "optimization_objective" | "walk_forward" | "max_grid_candidates" | "max_grid_parallelism">
 ): Promise<BacktestResponse> {
   const request: CustomBacktestRequest = {
     yaml_content: yamlContent,

@@ -162,3 +162,33 @@ func TestS2DSearchRequestsRouteToRustAndRefuseLean(t *testing.T) {
 		t.Fatal("known objective with engine=rust must pass")
 	}
 }
+
+// BT #82-B: a dynamic universe is Rust-only. Auto routing picks Rust, an explicit
+// LEAN choice is refused with a 400 message, and null/absent does not force Rust.
+func TestDynamicUniverseRoutesToRustAndRefusesLean(t *testing.T) {
+	dyn := `"dynamic_universe":{"rebalance_schedule":"monthly","top_n":5,"market":"kr","rank_by":"adv"}`
+	for _, body := range []string{
+		`{"market":"kr","venue":"krx","session":"J",` + dyn + `}`,
+		`{"market":"us","session":"regular","interval":"1d",` + dyn + `}`,
+		`{"engine":"rust",` + dyn + `}`,
+	} {
+		if !backtestUsesStageRuntime([]byte(body), &Deps{}) {
+			t.Fatalf("dynamic universe must route to Rust: %s", body)
+		}
+		if message := backtestSearchRejection([]byte(body)); message != "" {
+			t.Fatalf("auto/rust dynamic universe must not be refused: %s", message)
+		}
+	}
+	lean := `{"engine":"lean",` + dyn + `}`
+	if backtestSearchRejection([]byte(lean)) == "" {
+		t.Fatal("engine=lean with dynamic_universe must be refused with 400")
+	}
+	for _, body := range []string{`{"market":"kr","venue":"krx","session":"J","dynamic_universe":null}`, `{"market":"kr","venue":"krx","session":"J"}`} {
+		if backtestUsesStageRuntime([]byte(body), &Deps{}) {
+			t.Fatalf("absent/null dynamic_universe must not force Rust: %s", body)
+		}
+	}
+	if backtestSearchRejection([]byte(`{"engine":"lean","dynamic_universe":null}`)) != "" {
+		t.Fatal("null dynamic_universe with engine=lean must pass")
+	}
+}

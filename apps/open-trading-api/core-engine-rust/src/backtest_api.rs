@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
+use crate::screener;
 use crate::state::EngineState;
 use crate::{
     backtester, dsl, graph_plan_requires_external_series, graph_runtime, load_strategy_doc,
@@ -71,6 +72,9 @@ pub(crate) struct BacktestRunRequest {
     pub(crate) portfolio_allocation: String,
     #[serde(default)]
     pub(crate) rebalance_every_bars: Option<usize>,
+    /// BT #82-B: periodically re-screened (point-in-time) universe. Replaces `symbols`.
+    #[serde(default)]
+    pub(crate) dynamic_universe: Option<backtester::dynamic_universe::DynamicUniverseConfig>,
     #[serde(default)]
     pub(crate) feature_observations:
         BTreeMap<String, Vec<backtester::HistoricalFeatureObservation>>,
@@ -315,7 +319,7 @@ fn fail_job(state: &EngineState, job_id: &str, reason: &str) {
 
 pub(crate) async fn backtest_run(
     State(state): State<Arc<EngineState>>,
-    Json(req): Json<BacktestRunRequest>,
+    Json(mut req): Json<BacktestRunRequest>,
 ) -> Json<Value> {
     // Only user-visible simulation inputs; legacy access_token/mode are excluded.
     let input_settings = json!({
@@ -330,7 +334,7 @@ pub(crate) async fn backtest_run(
         "oos_fraction": req.oos_fraction, "bootstrap_samples": req.bootstrap_samples,
         "validation_seed": req.validation_seed, "max_volume_participation_pct": req.max_volume_participation_pct,
         "membership_mode": req.membership_mode, "portfolio_allocation": req.portfolio_allocation,
-        "rebalance_every_bars": req.rebalance_every_bars
+        "rebalance_every_bars": req.rebalance_every_bars, "dynamic_universe": req.dynamic_universe
     });
     let market = if req.market.trim().is_empty() {
         "kr"
@@ -341,8 +345,23 @@ pub(crate) async fn backtest_run(
         return Json(json!({"success": false, "message": "국내 주식 또는 미국 주식을 선택해 주세요."}));
     }
     let us = market.eq_ignore_ascii_case("us");
-    if let Err(message) = validate_backtest_inputs(
+    let mut dynamic_membership = None;
+    if let Some(config) = req.dynamic_universe.clone() {
+        match resolve_dynamic_universe(&state.data_root, &req, config, market, us).await {
+            Ok((pool, handle)) => {
+                req.symbols = pool;
+                dynamic_membership = Some(handle);
+            }
+            Err(message) => {
+                return Json(json!({"success": false, "error_code": "DYNAMIC_UNIVERSE_REJECTED", "message": message}));
+            }
+        }
+    }
+    // A dynamic pool is capped by MAX_DYNAMIC_CANDIDATES (checked in preflight).
+    let symbol_cap = if dynamic_membership.is_some() { backtester::dynamic_universe::MAX_DYNAMIC_CANDIDATES } else { MAX_BACKTEST_SYMBOLS };
+    if let Err(message) = validate_backtest_inputs_capped(
         &req.symbols,
+        symbol_cap,
         req.initial_capital,
         &req.start_date,
         &req.end_date,
@@ -433,7 +452,7 @@ pub(crate) async fn backtest_run(
             "message": "호가 기준 체결에는 시각별 호가 데이터가 필요합니다. 데이터를 추가하거나 체결 방식을 변경해 주세요."
         }));
     }
-    if !matches!(req.portfolio_allocation.as_str(), "equal_static" | "equal_rebalance") {
+    if !matches!(req.portfolio_allocation.as_str(), "equal_static" | "equal_rebalance" | "dynamic_universe") {
         return Json(
             json!({"success": false, "message": "자본 배분 방식을 균등 고정 또는 주기적 균등 리밸런싱으로 선택해 주세요."}),
         );
@@ -458,6 +477,9 @@ pub(crate) async fn backtest_run(
             .chain(req.parameter_grid.iter().map(|(key, values)| (key, values.iter().collect()))),
     ) {
         return optimization_rejection(error);
+    }
+    if req.portfolio_allocation == "dynamic_universe" && req.dynamic_universe.is_none() {
+        return Json(json!({"success": false, "error_code": "DYNAMIC_UNIVERSE_REJECTED", "message": "동적 유니버스 설정(dynamic_universe)이 필요합니다."}));
     }
     if req.portfolio_allocation == "equal_rebalance"
         && req.rebalance_every_bars.unwrap_or_default() == 0
@@ -612,8 +634,10 @@ pub(crate) async fn backtest_run(
         fee_schedule: Some(costs.fee_schedule.clone()),
         fill_model: req.fill_model.clone(),
         book_snapshots: req.book_snapshots.clone(),
-        portfolio_allocation: req.portfolio_allocation.clone(),
+        portfolio_allocation: if req.dynamic_universe.is_some() { "dynamic_universe".into() } else { req.portfolio_allocation.clone() },
         rebalance_every_bars: req.rebalance_every_bars,
+        dynamic_universe: req.dynamic_universe.clone(),
+        dynamic_membership,
         membership_mode: req.membership_mode.clone(),
         membership_evidence,
         feature_observations: req.feature_observations.clone(),
@@ -648,6 +672,58 @@ pub(crate) async fn backtest_run(
     }
     let (_, buy, sell, graph_plan) = prepared.into_iter().next().expect("one candidate");
     enqueue_backtest_job(state, request, buy, sell, graph_plan, input_settings)
+}
+
+/// BT #82-B preflight: validates the config, resolves the candidate pool (hard
+/// capped) and builds the point-in-time membership proof. Every failure is an
+/// explicit rejection; nothing falls back to a non-PIT universe.
+async fn resolve_dynamic_universe(
+    data_root: &str,
+    req: &BacktestRunRequest,
+    config: backtester::dynamic_universe::DynamicUniverseConfig,
+    market: &str,
+    us: bool,
+) -> Result<(Vec<String>, backtester::dynamic_universe::MembershipHandle), String> {
+    if req.portfolio_allocation == "equal_rebalance" {
+        return Err("동적 유니버스는 정적 주기 리밸런싱(equal_rebalance)과 함께 쓸 수 없습니다.".into());
+    }
+    let requested: Vec<String> = req.symbols.iter().map(|s| s.trim().to_string()).collect();
+    if !matches!(backtester::CandleInterval::parse(&req.interval), Ok(backtester::CandleInterval::Daily)) {
+        return Err("DYNAMIC_UNIVERSE_INTERVAL: 동적 유니버스는 일봉(1d)에서만 지원합니다.".into());
+    }
+    config.validate(market)?;
+    let root = data_root.to_string();
+    tokio::task::spawn_blocking(move || {
+        // `symbols` and `candidate_symbols` both name the candidate pool; when both
+        // are present they must agree. Neither = the stored catalog (hard capped).
+        let listed: Option<Vec<String>> = config.candidate_symbols.as_ref().map(|symbols| symbols.iter().map(|s| s.trim().to_string()).collect());
+        let pool: Vec<String> = match (listed, requested.is_empty()) {
+            (Some(listed), true) => listed,
+            (None, false) => requested,
+            (Some(listed), false) => {
+                let (a, b): (std::collections::BTreeSet<_>, std::collections::BTreeSet<_>) = (listed.iter().collect(), requested.iter().collect());
+                if a != b {
+                    return Err("symbols와 dynamic_universe.candidate_symbols가 서로 다릅니다. 한쪽만 지정해 주세요.".to_string());
+                }
+                listed
+            }
+            (None, true) => screener::dynamic_candidate_pool(&root, !us)?,
+        };
+        if pool.is_empty() {
+            return Err("DYNAMIC_UNIVERSE_EMPTY_POOL: 후보 종목이 없습니다. candidate_symbols를 지정해 주세요.".to_string());
+        }
+        if pool.len() > backtester::dynamic_universe::MAX_DYNAMIC_CANDIDATES {
+            return Err(format!(
+                "DYNAMIC_UNIVERSE_CANDIDATE_LIMIT: 후보 종목은 최대 {}개입니다({}개). candidate_symbols로 줄여 주세요.",
+                backtester::dynamic_universe::MAX_DYNAMIC_CANDIDATES,
+                pool.len()
+            ));
+        }
+        let proof = screener::pit_membership_proof(&root, !us)?;
+        Ok((pool, backtester::dynamic_universe::MembershipHandle(proof)))
+    })
+    .await
+    .map_err(|e| format!("동적 유니버스 준비 작업이 중단되었습니다: {e}"))?
 }
 
 fn optimization_rejection(error: backtester::optimization::OptimizationError) -> Json<Value> {
@@ -703,12 +779,23 @@ fn validate_backtest_inputs(
     end_date: &str,
     us: bool,
 ) -> Result<(), String> {
+    validate_backtest_inputs_capped(symbols, MAX_BACKTEST_SYMBOLS, initial_capital, start_date, end_date, us)
+}
+
+fn validate_backtest_inputs_capped(
+    symbols: &[String],
+    max_symbols: usize,
+    initial_capital: f64,
+    start_date: &str,
+    end_date: &str,
+    us: bool,
+) -> Result<(), String> {
     if symbols.is_empty() {
         return Err("백테스트할 종목을 하나 이상 선택해 주세요.".to_string());
     }
-    if symbols.len() > MAX_BACKTEST_SYMBOLS {
+    if symbols.len() > max_symbols {
         return Err(format!(
-            "백테스트 종목은 최대 {MAX_BACKTEST_SYMBOLS}개까지 선택할 수 있습니다."
+            "백테스트 종목은 최대 {max_symbols}개까지 선택할 수 있습니다."
         ));
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -2200,6 +2287,36 @@ mod response_tests {
             let refused = rejected_response(json!({"oos_fraction": fraction, "commission_rate": 0.0})).await;
             assert_eq!(refused, json!({"success": false, "message": OOS_FRACTION_INVALID}), "{fraction}");
         }
+    }
+
+    #[tokio::test]
+    async fn dynamic_universe_preflight_rejects_every_non_pit_or_oversized_request() {
+        let dynamic = |extra: Value| {
+            let mut config = json!({"rebalance_schedule": "monthly", "top_n": 3, "market": "us", "rank_by": "return_pct", "filters": {"return_days": 5}});
+            config.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            config
+        };
+        let pool = |n: usize| json!((0..n).map(|i| format!("S{i}")).collect::<Vec<_>>());
+        let cases = [
+            (json!({"symbols": [], "dynamic_universe": dynamic(json!({"candidate_symbols": pool(201)}))}), "DYNAMIC_UNIVERSE_CANDIDATE_LIMIT"),
+            (json!({"symbols": [], "dynamic_universe": dynamic(json!({"top_n": 51}))}), "DYNAMIC_UNIVERSE_TOP_N_LIMIT"),
+            (json!({"symbols": [], "dynamic_universe": dynamic(json!({"filters": {"return_days": 5, "industry_code": "530"}}))}), "PIT_UNSUPPORTED_FILTER"),
+            (json!({"symbols": [], "interval": "5m", "dynamic_universe": dynamic(json!({"candidate_symbols": ["AAPL"]}))}), "DYNAMIC_UNIVERSE_INTERVAL"),
+            (json!({"symbols": [], "portfolio_allocation": "equal_rebalance", "rebalance_every_bars": 5, "dynamic_universe": dynamic(json!({"candidate_symbols": ["AAPL"]}))}), "equal_rebalance"),
+            (json!({"symbols": ["AAPL"], "dynamic_universe": dynamic(json!({"candidate_symbols": ["MSFT"]}))}), "서로 다릅니다"),
+            // A store without the by-id identity proof cannot prove PIT membership: fail closed.
+            (json!({"symbols": [], "dynamic_universe": dynamic(json!({"candidate_symbols": ["AAPL"]}))}), "PIT_MEMBERSHIP_UNPROVEN"),
+        ];
+        for (overrides, expected) in cases {
+            let mut overrides = overrides;
+            overrides["commission_rate"] = json!(0.0);
+            let response = rejected_response(overrides.clone()).await;
+            assert_eq!(response["success"], json!(false), "{overrides}");
+            assert_eq!(response["error_code"], json!("DYNAMIC_UNIVERSE_REJECTED"), "{overrides}");
+            assert!(response["message"].as_str().unwrap().contains(expected), "{expected}: {response}");
+        }
+        let missing = rejected_response(json!({"portfolio_allocation": "dynamic_universe", "commission_rate": 0.0})).await;
+        assert_eq!(missing["error_code"], json!("DYNAMIC_UNIVERSE_REJECTED"));
     }
 
     #[test]

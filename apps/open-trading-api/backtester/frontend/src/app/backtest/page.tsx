@@ -77,7 +77,8 @@ import { formatKstYmd } from "@/lib/markets/shared/desk-format";
 import { FileDropZone } from "@/components/file";
 import { RecentBacktests } from "@/components/backtest/RecentBacktests";
 import { StockInput } from "@/components/symbols";
-import { CHART_COLORS, EquityChart, MonthlyReturnsHeatmap, OpenPositionsTable } from "@/components/backtest";
+import { CHART_COLORS, DynamicUniverseSettings, EquityChart, MonthlyReturnsHeatmap, OpenPositionsTable, RebalanceHistoryTable } from "@/components/backtest";
+import { DEFAULT_DYNAMIC_UNIVERSE_DRAFT, buildDynamicUniverse, dynamicUniverseDraftFrom, type DynamicUniverseDraft } from "@/lib/api/backtest-dynamic-universe";
 import {
   compareBacktestChartKeys,
   formatTradeTimestamp,
@@ -475,7 +476,8 @@ export default function BacktestPage() {
   const [parameterGridText, setParameterGridText] = useState("");
   const [optimizationObjective, setOptimizationObjective] = useState<OptimizationObjective>("sharpe");
   const [walkForwardDraft, setWalkForwardDraft] = useState<WalkForwardDraft>({ mode: "off", folds: 3, oosRatioPct: 20 });
-  const [portfolioAllocation, setPortfolioAllocation] = useState<"equal_static" | "equal_rebalance">("equal_static");
+  const [portfolioAllocation, setPortfolioAllocation] = useState<"equal_static" | "equal_rebalance" | "dynamic_universe">("equal_static");
+  const [dynamicUniverseDraft, setDynamicUniverseDraft] = useState<DynamicUniverseDraft>(DEFAULT_DYNAMIC_UNIVERSE_DRAFT);
   const [rebalanceEveryBars, setRebalanceEveryBars] = useState(20);
 
   // 파라미터 오버라이드 (전략 파라미터 조정용)
@@ -516,6 +518,7 @@ export default function BacktestPage() {
     venue: resolveBacktestVenue(market, venue),
     session: resolveBacktestSession(market, venue, usSession),
     initial_capital: initialCapital, param_overrides: paramOverrides,
+    ...(portfolioAllocation === "dynamic_universe" ? { dynamic_universe: buildDynamicUniverse(dynamicUniverseDraft, market) } : {}),
   };
   const checkKey = JSON.stringify(checkRequest);
   const settingsKey = JSON.stringify([checkKey, parameterGridText, broker, commissionRate, taxRate, slippage]);
@@ -705,7 +708,8 @@ export default function BacktestPage() {
       setValidationSeed(input.validation_seed ?? 42);
       setVolumeParticipationPct(input.max_volume_participation_pct ?? 10);
       setMembershipMode(input.membership_mode ?? "warn");
-      setPortfolioAllocation(input.portfolio_allocation ?? "equal_static");
+      setPortfolioAllocation(input.dynamic_universe ? "dynamic_universe" : input.portfolio_allocation ?? "equal_static");
+      setDynamicUniverseDraft(dynamicUniverseDraftFrom(input.dynamic_universe));
       setRebalanceEveryBars(input.rebalance_every_bars ?? 20);
       setParameterGridText(input.parameter_grid ? JSON.stringify(input.parameter_grid) : "");
       setOptimizationObjective(input.optimization_objective ?? "sharpe");
@@ -905,6 +909,7 @@ export default function BacktestPage() {
         : {};
 
       const snapshotKey = checkKey, snapshotSettings = settingsKey;
+      const dynamicUniverse = JSON.parse(snapshotKey).dynamic_universe;
       if (!activeYaml) throw new Error("전략 내용을 불러오는 중입니다. 잠시 후 다시 실행해 주세요.");
       const checked = await checkBacktest(JSON.parse(snapshotKey));
       if (checked.context_hash !== await sourceHash(snapshotKey) ||
@@ -956,6 +961,7 @@ export default function BacktestPage() {
             portfolio_allocation: portfolioAllocation,
             rebalance_every_bars:
               portfolioAllocation === "equal_rebalance" ? rebalanceEveryBars : undefined,
+            dynamic_universe: dynamicUniverse,
           },
         );
       }
@@ -987,6 +993,7 @@ export default function BacktestPage() {
           portfolio_allocation: portfolioAllocation,
           rebalance_every_bars:
             portfolioAllocation === "equal_rebalance" ? rebalanceEveryBars : undefined,
+          dynamic_universe: dynamicUniverse,
           param_overrides:
             Object.keys(paramOverrides).length > 0 ? paramOverrides : undefined,
         });
@@ -1668,11 +1675,17 @@ export default function BacktestPage() {
               </div>
               <div className="ds-field ds-backtest-wide-field">
                 <label className="ds-label">다종목 자본배분</label>
-                <select value={portfolioAllocation} onChange={(e) => setPortfolioAllocation(e.target.value as "equal_static" | "equal_rebalance")} className="ds-select">
+                <select value={portfolioAllocation} onChange={(e) => setPortfolioAllocation(e.target.value as "equal_static" | "equal_rebalance" | "dynamic_universe")} className="ds-select">
                   <option value="equal_static">종목별 균등 고정 비중</option>
                   <option value="equal_rebalance">주기적 균등 리밸런싱</option>
+                  <option value="dynamic_universe">동적 유니버스 (주기 재스크리닝)</option>
                 </select>
               </div>
+              {portfolioAllocation === "dynamic_universe" ? (
+                <div className="ds-field ds-backtest-wide-field">
+                  <DynamicUniverseSettings draft={dynamicUniverseDraft} onChange={setDynamicUniverseDraft} candidateCount={selectedStocks.length} />
+                </div>
+              ) : null}
               {portfolioAllocation === "equal_rebalance" ? (
                 <div className="ds-field">
                   <label className="ds-label">리밸런싱 봉 간격</label>
@@ -2146,6 +2159,10 @@ export default function BacktestPage() {
               </div>
 
               <MonthlyReturnsHeatmap monthly={result.monthly_returns} yearly={result.yearly_returns} />
+              <RebalanceHistoryTable
+                events={result.rebalance_events}
+                symbolName={code => symbolName(result.assumptions?.market ?? "kr", code)}
+              />
               <OpenPositionsTable
                 positions={result.open_positions}
                 market={resultMarket(result)}

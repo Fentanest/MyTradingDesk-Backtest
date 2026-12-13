@@ -140,6 +140,12 @@ def validate_lean_market_context(request: BacktestRunRequest) -> None:
             "request.parameter_grid/walk_forward/optimization_objective; "
             "실행 방식에서 캔들 재생을 선택해 주세요."
         )
+    if request.dynamic_universe is not None:
+        raise LeanBacktestError(
+            "LEAN_MARKET_CONTEXT_UNSUPPORTED: "
+            "request.dynamic_universe; "
+            "동적 유니버스는 LEAN 에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요."
+        )
     if request.portfolio_allocation != "equal_static":
         raise LeanBacktestError(
             "LEAN_MARKET_CONTEXT_UNSUPPORTED: "
