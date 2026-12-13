@@ -1559,8 +1559,9 @@ const EXPECTED_ROW_KEYS: [&str; 12] = [
     "snapshot_campaign_id",
 ];
 
-/// Flat identity serializer in exact alphabetical field order matching
-/// `serde_json::Map`, avoiding per-row `BTreeMap`/`Value` tree allocation.
+/// Pre-BT#110 single-string identity form, kept only as the byte reference and
+/// the "before" size model for the nested interned identity.
+#[cfg(test)]
 #[derive(serde::Serialize)]
 struct IdentityBody<'a> {
     asset: &'a str,
@@ -1643,22 +1644,18 @@ fn build_block(
                 "native_owner":&query.owner,"coordinate_revision":null,"not_before":null})
             .to_string(),
         );
+        let null_id = interner.intern_text("null");
+        let identity_keys_some = interner.key_set(&[
+            "asset", "bucket_id", "bucket_kind", "listing_exchange", "market",
+            "market_timezone", "security_key", "symbol", "timeframe", "venue",
+        ]);
+        let identity_keys_none = interner.key_set(&[
+            "asset", "bucket_id", "bucket_kind", "listing_exchange", "market",
+            "market_timezone", "symbol", "timeframe", "venue",
+        ]);
         let mut quoted = String::with_capacity(80);
         for (member, coord_id) in members.drain(..) {
             let row_id = member.row_id_for(&coord_id);
-            let identity_json = serde_json::to_string(&IdentityBody {
-                asset: &member.asset,
-                bucket_id: &member.bucket_id,
-                bucket_kind: &member.bucket_kind,
-                listing_exchange: member.listing_exchange.as_deref(),
-                market: &member.market,
-                market_timezone: &member.timezone,
-                security_key: member.security_key.as_deref(),
-                symbol: &member.symbol,
-                timeframe: &member.timeframe,
-                venue: &member.venue,
-            })
-            .expect("identity json");
             let (reported_part, retry_part, retry_descriptor) = if member.reported.is_none() {
                 let daily = matches!(member.timeframe.as_str(), "D" | "W" | "M" | "Y");
                 (
@@ -1689,7 +1686,42 @@ fn build_block(
             quoted.push_str(&row_id);
             quoted.push('"');
             let row_id_part = interner.intern_text(&quoted);
-            let identity_part = interner.intern_text(&identity_json);
+            let identity_part = {
+                let mut text = |value: &str| {
+                    interner.intern_text(&serde_json::to_string(value).expect("identity text"))
+                };
+                let asset = text(&member.asset);
+                let bucket_id = text(&member.bucket_id);
+                let bucket_kind = text(&member.bucket_kind);
+                let market = text(&member.market);
+                let market_timezone = text(&member.timezone);
+                let symbol = text(&member.symbol);
+                let timeframe = text(&member.timeframe);
+                let venue = text(&member.venue);
+                let listing = match member.listing_exchange.as_deref() {
+                    Some(value) => text(value),
+                    None => null_id,
+                };
+                match member.security_key.as_deref() {
+                    Some(key) => {
+                        let key = text(key);
+                        interner.object_part(
+                            identity_keys_some,
+                            Box::new([
+                                asset, bucket_id, bucket_kind, listing, market,
+                                market_timezone, key, symbol, timeframe, venue,
+                            ]),
+                        )
+                    }
+                    None => interner.object_part(
+                        identity_keys_none,
+                        Box::new([
+                            asset, bucket_id, bucket_kind, listing, market,
+                            market_timezone, symbol, timeframe, venue,
+                        ]),
+                    ),
+                }
+            };
             let json = interner.row_parts(
                 keys_id,
                 Box::new([
@@ -1869,6 +1901,75 @@ pub(crate) fn test_full_market_charge(count: usize) -> TestFullMarket {
     TestFullMarket { _rows: rows, charge, bytes }
 }
 
+/// Live-scale expected snapshot (BT #110): `symbols` x `timeframes` rows shaped
+/// like the `build_block` fast path, with real-length `by-id` security keys.
+/// `nested == false` reproduces the pre-fix one-string-per-row identity.
+#[cfg(test)]
+pub(crate) fn test_live_scale_expected(
+    owner: &str,
+    symbols: usize,
+    timeframes: &[&str],
+    nested: bool,
+) -> TestFullMarket {
+    let mut interner = crate::ingestion_observability::RowInterner::default();
+    let keys_id = interner.key_set(&EXPECTED_ROW_KEYS);
+    let (ref_ledger, ref_evidence) = reference_evidence();
+    let ref_class = coverage_class(&json!({ "evidence": &ref_evidence }));
+    let shared = |i: &mut crate::ingestion_observability::RowInterner, v: String| i.intern_text(&v);
+    let evidence_id = shared(&mut interner, ref_evidence.to_string());
+    let ledger_id = shared(&mut interner, ref_ledger.to_string());
+    let expected_id = shared(&mut interner, "true".into());
+    let reason_id = shared(&mut interner, "\"frozen_manifest\"".into());
+    let owner_id = shared(&mut interner, serde_json::to_string(owner).unwrap());
+    let campaign_id = shared(&mut interner, "\"us-equity-2026-12-11-1\"".into());
+    let binding_id = shared(
+        &mut interner,
+        json!({"state":"none","request_ids":[],"reason":"native_campaign_has_no_ectl_request"}).to_string(),
+    );
+    let reported_id = shared(&mut interner, json!({"origin_campaign_id":null,"execution_state":null,
+        "coverage_state":null,"source":null,"attempts":null,"attempts_scope":null,
+        "next_retry_at":null,"last_error_class":null,"proof_ids":[]}).to_string());
+    let retry_id = shared(&mut interner, json!({"supported":true,"eligible":false,
+        "reason":"native_state_not_reported","native_owner":owner,"coordinate_revision":null,
+        "not_before":null}).to_string());
+    let null_id = interner.intern_text("null");
+    let keys_some = interner.key_set(&["asset","bucket_id","bucket_kind","listing_exchange","market",
+        "market_timezone","security_key","symbol","timeframe","venue"]);
+    let mut rows = Vec::with_capacity(symbols * timeframes.len());
+    for s in 0..symbols {
+        let symbol = format!("Z{s:05}");
+        let security_key = format!("cik-{s:010}__s-S{s:09}__c-C{s:09}");
+        for tf in timeframes {
+            let coord = format!("coord1:{:064x}", s * 31 + tf.len());
+            let row_id = format!("{:064x}", s * 131 + tf.len() * 7 + tf.as_bytes()[0] as usize);
+            let identity_part = if nested {
+                let mut text = |v: &str| interner.intern_text(&serde_json::to_string(v).unwrap());
+                let parts = [text("equity_us"), text("2026-12-11"), text("trading_date_scope"), null_id,
+                    text("us"), text("America/New_York"), text(&security_key), text(&symbol),
+                    text(tf), text("regular")];
+                interner.object_part(keys_some, Box::new(parts))
+            } else {
+                let body = serde_json::to_string(&IdentityBody {
+                    asset: "equity_us", bucket_id: "2026-12-11", bucket_kind: "trading_date_scope",
+                    listing_exchange: None, market: "us", market_timezone: "America/New_York",
+                    security_key: Some(&security_key), symbol: &symbol, timeframe: tf, venue: "regular",
+                }).unwrap();
+                interner.intern_text(&body)
+            };
+            let coord_part = interner.intern_text(&format!("\"{coord}\""));
+            let row_part = interner.intern_text(&format!("\"{row_id}\""));
+            let json = interner.row_parts(keys_id, Box::new([coord_part, evidence_id, expected_id,
+                reason_id, identity_part, ledger_id, owner_id, reported_id, binding_id, retry_id,
+                row_part, campaign_id]));
+            rows.push(MaterializedRow { key: format!("{owner}:{symbol}:{tf}:{row_id}"), class: ref_class, json, retry: None });
+        }
+    }
+    interner.finish();
+    let bytes = rows_charge(&rows, &interner).unwrap();
+    let charge = crate::ingestion_observability::reserve_shared_snapshot(bytes).unwrap();
+    TestFullMarket { _rows: rows, charge, bytes }
+}
+
 fn snapshot_id(
     boot_nonce: &str,
     snapshot_sequence: u64,
@@ -1923,6 +2024,22 @@ impl ExpectedCoordinateCache {
             .cloned()
     }
 
+    /// Pins `block` for reading — acquires the `acquired` timestamp (if not
+    /// already set) under `self.state` lock first so the locking order matches
+    /// `spawn_build` / `release_unpinned` (state → acquired). If the block is
+    /// no longer in `current` or `snapshots` but is still alive and within its
+    /// retention window, it is rescued back into `snapshots` so a concurrent
+    /// cursor read is not evicted mid-flight.
+    fn pin_for_read(&self, block: &Arc<Block>) {
+        let mut state = self.state.lock().unwrap();
+        block.acquired.lock().unwrap().get_or_insert_with(Instant::now);
+        let in_current = state.current.values().any(|b| Arc::ptr_eq(b, block));
+        let in_snapshots = state.snapshots.iter().any(|b| Arc::ptr_eq(b, block));
+        if !in_current && !in_snapshots && block.retained() {
+            state.snapshots.push_back(block.clone());
+        }
+    }
+
     fn spawn_build(
         self: &Arc<Self>,
         permit: tokio::sync::OwnedMutexGuard<()>,
@@ -1947,14 +2064,7 @@ impl ExpectedCoordinateCache {
             let result = crate::ingestion_observability::build_with_release(
                 || build_block(&root, owner.clone(), &query, &boot_nonce, snapshot_sequence),
                 |failure: &Failure| failure.1 == "snapshot_memory_limit",
-                || {
-                    let mut state = this.state.lock().unwrap();
-                    let pinned = state
-                        .current
-                        .get(&scope)
-                        .is_some_and(|old| old.acquired.lock().unwrap().is_some());
-                    !pinned && state.current.remove(&scope).is_some()
-                },
+                || this.release_unpinned(&scope),
             );
             match &result {
                 Ok(block) => {
@@ -1962,7 +2072,9 @@ impl ExpectedCoordinateCache {
                     state.snapshots.retain(|block| block.retained());
                     state.current.retain(|_, block| block.retained());
                     if let Some(old) = state.current.insert(scope, block.clone()) {
-                        if old.retained() {
+                        // Only a snapshot a cursor/retry actually pinned must
+                        // outlive its replacement; an unpinned one is released now.
+                        if old.retained() && old.acquired.lock().unwrap().is_some() {
                             state.snapshots.push_back(old);
                         }
                     }
@@ -1979,6 +2091,37 @@ impl ExpectedCoordinateCache {
             this.notify.notify_waiters();
             result
         })
+    }
+
+    /// Budget-refusal release: frees expired and never-pinned snapshots that
+    /// only this cache holds (`strong_count == 1`; a block an in-flight request
+    /// still holds would free nothing). Returns whether any blocks were actually
+    /// released (counts removals, not the global RETAINED delta, to avoid racing
+    /// with concurrent allocations in other caches).
+    fn release_unpinned(&self, scope: &str) -> bool {
+        let mut released = 0usize;
+        let mut state = self.state.lock().unwrap();
+        // Drop expired entries before counting sole-owned blocks.
+        state.snapshots.retain(|block| block.retained());
+        state.current.retain(|_, block| block.retained());
+        // Release unretained/sole-owned snapshots (no cursor holds them).
+        let snap_before = state.snapshots.len();
+        state.snapshots.retain(|block| {
+            Arc::strong_count(block) > 1 || block.acquired.lock().unwrap().is_some()
+        });
+        released += snap_before - state.snapshots.len();
+        // Release sole-owned, evictable current entries.
+        state.current.retain(|key, block| {
+            let sole = Arc::strong_count(block) == 1 && block.acquired.lock().unwrap().is_none();
+            let evictable = key == scope || block.created.elapsed() >= FRESH;
+            if sole && evictable {
+                released += 1;
+                false
+            } else {
+                true
+            }
+        });
+        released > 0
     }
 
     fn resolve_stale_refresh(
@@ -2168,10 +2311,7 @@ impl ExpectedCoordinateCache {
                 return Err(Failure("invalid", "invalid_query"));
             }
         }
-        {
-            let mut acquired = block.acquired.lock().unwrap();
-            acquired.get_or_insert_with(Instant::now);
-        }
+        self.pin_for_read(&block);
         if last
             .as_ref()
             .is_some_and(|last| !block.rows.iter().any(|row| &row.key == last))
@@ -4259,6 +4399,184 @@ mod tests {
             ExpectedCoordinateCache::resolve_stale_refresh(slow, retained.clone()).unwrap();
         assert_eq!(served.id, retained.id);
     }
+
+    fn bt110_block(scope: &str, age: Duration, bytes: usize, pinned: bool) -> Arc<Block> {
+        Arc::new(Block {
+            id: format!("{scope}-{bytes}"),
+            scope: scope.into(),
+            owner: "kr_incremental".into(),
+            campaign: "c".into(),
+            manifest: "a".repeat(64),
+            target: "2026-12-10".into(),
+            started_at: "2026-12-10T00:00:00Z".into(),
+            observed_at: "2026-12-10T00:00:00Z".into(),
+            created: Instant::now() - age,
+            acquired: Mutex::new(pinned.then(Instant::now)),
+            rows: Vec::new().into_boxed_slice(),
+            table: crate::ingestion_observability::RowInterner::default(),
+            blocked: None,
+            _charge: crate::ingestion_observability::reserve_shared_snapshot(bytes).unwrap(),
+        })
+    }
+
+    #[tokio::test]
+    async fn bt110_unpinned_superseded_block_not_leaked_and_strong_count_preserves_current() {
+        // (a) A refreshed scope's never-pinned superseded block is released at once.
+        let (root, owner) = live2_projection_fixture();
+        let root_str = root.to_string_lossy().into_owned();
+        let cache = Arc::new(ExpectedCoordinateCache::default());
+        cache.warmup_defaults(root_str.clone(), owner.clone()).await;
+        let query = Query::parse(Some("owner=kr_incremental&limit=20")).unwrap();
+        let scope = query.scope();
+        let warmed = cache.find(&scope, None, true).expect("warmed");
+        let aged = bt110_block(&scope, FRESH + Duration::from_secs(1), 256, false);
+        cache.state.lock().unwrap().current.insert(scope.clone(), aged.clone());
+        drop(warmed);
+        let before = Arc::downgrade(&aged);
+        drop(aged);
+        let fresh = cache.ensure(root_str, owner, query).await.unwrap();
+        assert!(fresh.created.elapsed() < FRESH);
+        assert!(cache.state.lock().unwrap().snapshots.is_empty(), "unpinned old block leaked into snapshots");
+        assert!(before.upgrade().is_none(), "unpinned superseded block still held");
+
+        // (b) Budget release never removes a block another holder still references
+        // (it would free nothing and destroy the valid current entry).
+        let cache = ExpectedCoordinateCache::default();
+        let held = bt110_block("mine", Duration::from_secs(6), 4096, false);
+        cache.state.lock().unwrap().current.insert("mine".into(), held.clone());
+        assert!(!cache.release_unpinned("mine"), "freed nothing, must report false");
+        assert!(cache.state.lock().unwrap().current.contains_key("mine"), "current destroyed");
+        // Other scopes: stale+unpinned+sole goes; fresh, pinned or still-referenced stay.
+        let stale_other = bt110_block("stale", Duration::from_secs(6), 4096, false);
+        let fresh_other = bt110_block("fresh", Duration::ZERO, 4096, false);
+        let pinned_other = bt110_block("pinned", Duration::from_secs(6), 4096, true);
+        {
+            let mut state = cache.state.lock().unwrap();
+            state.current.insert("stale".into(), stale_other);
+            state.current.insert("fresh".into(), fresh_other);
+            state.current.insert("pinned".into(), pinned_other);
+        }
+        assert!(cache.release_unpinned("mine"));
+        let state = cache.state.lock().unwrap();
+        assert!(!state.current.contains_key("stale"));
+        assert!(state.current.contains_key("fresh") && state.current.contains_key("pinned"));
+        assert!(state.current.contains_key("mine"));
+        drop(state);
+        drop(held);
+        assert!(cache.release_unpinned("mine"), "sole-owned own scope is released");
+        assert!(!cache.state.lock().unwrap().current.contains_key("mine"));
+    }
+
+    // T-1c: pin_for_read이 current에서 교체된 직후의 블록을 snapshots로 복구해
+    //        find(id=old_id)가 snapshot_expired 없이 성공함을 검증한다.
+    #[tokio::test]
+    async fn bt110_pin_for_read_rescues_replaced_block_from_eviction() {
+        let (root, owner) = live2_projection_fixture();
+        let root_str = root.to_string_lossy().into_owned();
+        let cache = Arc::new(ExpectedCoordinateCache::default());
+        cache.warmup_defaults(root_str.clone(), owner.clone()).await;
+        let query = Query::parse(Some("owner=kr_incremental&limit=20")).unwrap();
+        let scope = query.scope();
+        let old = cache.find(&scope, None, true).expect("warmed block");
+        let old_id = old.id.clone();
+        // Simulate a concurrent replacement: remove old from current while still holding Arc.
+        {
+            let mut state = cache.state.lock().unwrap();
+            state.current.remove(&scope);
+        }
+        // pin_for_read must rescue old into snapshots (it's retained, alive, not in current/snap).
+        cache.pin_for_read(&old);
+        assert!(
+            cache.find(&scope, Some(&old_id), false).is_some(),
+            "pinned block must remain findable after current eviction"
+        );
+        // A block already in current is not double-pushed into snapshots.
+        let (root2, owner2) = live2_projection_fixture();
+        let root_str2 = root2.to_string_lossy().into_owned();
+        let cache2 = Arc::new(ExpectedCoordinateCache::default());
+        cache2.warmup_defaults(root_str2.clone(), owner2.clone()).await;
+        let q2 = Query::parse(Some("owner=kr_incremental&limit=20")).unwrap();
+        let sc2 = q2.scope();
+        let current_block = cache2.find(&sc2, None, true).expect("warmed");
+        let snap_before = cache2.state.lock().unwrap().snapshots.len();
+        cache2.pin_for_read(&current_block);
+        let snap_after = cache2.state.lock().unwrap().snapshots.len();
+        assert_eq!(snap_before, snap_after, "block still in current must not be pushed to snapshots");
+    }
+
+    // T-2: 실제 build_block !deep fast path에서 생성된 Block의 table에 nested objs가
+    //       행 수만큼 적재됨을 검증한다 — Fix D를 단일 문자열로 되돌리면 이 시험이 실패한다.
+    //       fast path 조건: members.len() > DEEP_BUCKET_CAP(256).
+    #[test]
+    fn bt110_build_block_nested_identity_objs_count_matches_row_count() {
+        let root = crate::test_temp::TestTempDir::new("bt110-fast-path");
+        let owner = crate::series_ledger_store::test_owner(&root);
+        // 257 members → members.len() > DEEP_BUCKET_CAP=256 → !deep → fast path with object_part
+        let members: Vec<_> = (0u32..257)
+            .map(|i| json!({"venue":"krx","code":format!("{i:06}"),"period":"D","key":format!("krx:{i:06}:D")}))
+            .collect();
+        let manifest = serde_json::to_string(&members).unwrap();
+        let hash = sha(manifest.as_bytes());
+        let dir = root.join("candle-store/update-campaigns");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{hash}.json")), &manifest).unwrap();
+        std::fs::write(
+            root.join("candle-store/_update.json"),
+            json!({
+                "campaign_id":"bt110-fast","target_date":"2026-10-23","frozen_work_ref":hash,
+                "denominator":{"coordinates_count":257,"coordinates_hash":hash},"coordinates":{}
+            }).to_string(),
+        ).unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let query = Query::parse(Some("owner=kr_incremental")).unwrap();
+        let block = build_block(&root_str, owner, &query, "test-nonce", 0).unwrap();
+        let row_count = block.rows.len();
+        assert_eq!(row_count, 257, "fixture must produce 257 rows via fast path");
+        let obj_count = block.table.nested_object_count();
+        assert_eq!(
+            obj_count, row_count,
+            "fast path must intern exactly one nested identity object per row via object_part"
+        );
+    }
+
+    #[test]
+    fn bt110_nested_identity_matches_value_path_with_and_without_security_key() {
+        let mut interner = crate::ingestion_observability::RowInterner::default();
+        let some = interner.key_set(&["asset","bucket_id","bucket_kind","listing_exchange","market",
+            "market_timezone","security_key","symbol","timeframe","venue"]);
+        let none = interner.key_set(&["asset","bucket_id","bucket_kind","listing_exchange","market",
+            "market_timezone","symbol","timeframe","venue"]);
+        let outer = interner.key_set(&["identity","n"]);
+        let mut cases = Vec::new();
+        for (sk, le) in [(Some("cik-0001551950__s-S000097584__c-C000267034"), Some("NAS")), (None, None), (Some("q\"u\\o\u{00e9}"), None)] {
+            let body = IdentityBody { asset: "equity_us", bucket_id: "2026-12-11", bucket_kind: "k",
+                listing_exchange: le, market: "us", market_timezone: "America/New_York",
+                security_key: sk, symbol: "A\"B", timeframe: "1m", venue: "regular" };
+            let expected_identity = serde_json::to_string(&body).unwrap();
+            let mut t = |v: &str| interner.intern_text(&serde_json::to_string(v).unwrap());
+            let listing = match le { Some(v) => t(v), None => 0 };
+            let mut parts = vec![t("equity_us"), t("2026-12-11"), t("k"), listing, t("us"), t("America/New_York")];
+            let keys = if let Some(k) = sk { parts.push(t(k)); some } else { none };
+            parts.extend([t("A\"B"), t("1m"), t("regular")]);
+            let null = interner.intern_text("null");
+            if le.is_none() { parts[3] = null; }
+            let ident = interner.object_part(keys, parts.into_boxed_slice());
+            let n = interner.intern_text("1");
+            cases.push((interner.row_parts(outer, Box::new([ident, n])), expected_identity));
+        }
+        interner.finish();
+        for (row, identity) in &cases {
+            let expected = format!("{{\"identity\":{identity},\"n\":1}}");
+            let value: Value = serde_json::from_str(&expected).unwrap();
+            assert_eq!(row.render(&interner), value.to_string());
+            let mut hasher = Sha256::new();
+            row.hash_into(&interner, &mut hasher);
+            let mut reference = Sha256::new();
+            reference.update(value.to_string().as_bytes());
+            assert_eq!(hasher.finalize(), reference.finalize());
+        }
+    }
+
 }
 
 #[cfg(test)]
