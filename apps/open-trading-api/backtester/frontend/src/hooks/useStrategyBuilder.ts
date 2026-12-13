@@ -13,6 +13,7 @@ import type {
   BuilderAction,
   BuilderIndicator,
   BuilderCondition,
+  BuilderConditionGroup,
   BuilderGraphTrigger,
   BuilderMetadata,
   PositionSizing,
@@ -25,6 +26,7 @@ import { setGraphTriggers as updateGraphTriggers } from "@/generated/frontend-sh
 import { buildYamlStrategy, serializeYamlStrategy } from "@/generated/frontend-shared/strategy/yamlSerializer";
 import { movingAverageValidationErrors } from "@/generated/frontend-shared/strategy/movingAverageValidation";
 import { riskManagementErrors } from "@/generated/frontend-shared/strategy/riskValidation";
+import { applyConditionUpdate, filterConditionsDeep, hasAnyCondition, stripNestedStageActions } from "@/lib/strategy-editor/conditionGroupHelpers";
 
 // 캔들스틱 패턴 ID Set (빠른 lookup)
 const CANDLESTICK_IDS = new Set(CANDLESTICK_PATTERNS.map(p => p.id));
@@ -557,7 +559,13 @@ export const INITIAL_STATE: BuilderState = {
 // Reducer
 // ============================================================
 
-export function builderReducer(state: BuilderState, action: BuilderAction): BuilderState {
+/** 조건 그룹 전체(중첩 groups[]·negate 포함)를 한 번에 바꾸는 편집기 전용 액션. */
+export type BuilderGroupAction =
+  | { type: "SET_ENTRY_GROUP"; payload: BuilderConditionGroup }
+  | { type: "SET_TRADING_GROUP"; payload: BuilderConditionGroup }
+  | { type: "SET_EXIT_GROUP"; payload: BuilderConditionGroup };
+
+export function builderReducer(state: BuilderState, action: BuilderAction | BuilderGroupAction): BuilderState {
   switch (action.type) {
     case "SET_METADATA":
       return {
@@ -573,8 +581,9 @@ export function builderReducer(state: BuilderState, action: BuilderAction): Buil
 
     case "ADD_INDICATOR_WITH_AUTO": {
       const newIndicators = [...state.indicators, action.payload];
-      const allAuto = (state.entry.conditions.length === 0 && state.exit.conditions.length === 0) ||
-        (state.entry.conditions.every(c => c.id.startsWith("auto_")) &&
+      const allAuto = (!hasAnyCondition(state.entry) && !hasAnyCondition(state.exit)) ||
+        (!state.entry.groups?.length && !state.exit.groups?.length &&
+         state.entry.conditions.every(c => c.id.startsWith("auto_")) &&
          state.exit.conditions.every(c => c.id.startsWith("auto_")));
 
       if (allAuto) {
@@ -632,11 +641,17 @@ export function builderReducer(state: BuilderState, action: BuilderAction): Buil
 
     case "REMOVE_INDICATOR": {
       const removedAlias = state.indicators.find((i) => i.id === action.payload)?.alias;
+      const usesOtherAlias = (c: BuilderCondition) =>
+        c.left.indicatorAlias !== removedAlias &&
+        c.right.indicatorAlias !== removedAlias &&
+        c.low?.indicatorAlias !== removedAlias &&
+        c.high?.indicatorAlias !== removedAlias &&
+        c.candlestickAlias !== removedAlias;
       const remainingIndicators = state.indicators.filter((ind) => ind.id !== action.payload);
 
       // 조건이 모두 auto-generated이면 재생성, 아니면 해당 지표 참조 조건만 제거
-      const entryAllAutoR = state.entry.conditions.every(c => c.id.startsWith("auto_"));
-      const exitAllAutoR = state.exit.conditions.every(c => c.id.startsWith("auto_"));
+      const entryAllAutoR = !state.entry.groups?.length && state.entry.conditions.every(c => c.id.startsWith("auto_"));
+      const exitAllAutoR = !state.exit.groups?.length && state.exit.conditions.every(c => c.id.startsWith("auto_"));
 
       if (entryAllAutoR && exitAllAutoR) {
         const auto = generateAutoConditions(remainingIndicators);
@@ -651,35 +666,20 @@ export function builderReducer(state: BuilderState, action: BuilderAction): Buil
       return {
         ...state,
         indicators: remainingIndicators,
-        entry: {
-          ...state.entry,
-          conditions: state.entry.conditions.filter(
-            (c) =>
-              c.left.indicatorAlias !== removedAlias &&
-              c.right.indicatorAlias !== removedAlias &&
-              c.candlestickAlias !== removedAlias
-          ),
-        },
-        trading: {
-          ...normalizeTradingGroup(state.trading),
-          conditions: normalizeTradingGroup(state.trading).conditions.filter(
-            (c) =>
-              c.left.indicatorAlias !== removedAlias &&
-              c.right.indicatorAlias !== removedAlias &&
-              c.candlestickAlias !== removedAlias
-          ),
-        },
-        exit: {
-          ...state.exit,
-          conditions: state.exit.conditions.filter(
-            (c) =>
-              c.left.indicatorAlias !== removedAlias &&
-              c.right.indicatorAlias !== removedAlias &&
-              c.candlestickAlias !== removedAlias
-          ),
-        },
+        entry: filterConditionsDeep(state.entry, usesOtherAlias),
+        trading: filterConditionsDeep(normalizeTradingGroup(state.trading), usesOtherAlias),
+        exit: filterConditionsDeep(state.exit, usesOtherAlias),
       };
     }
+
+    case "SET_ENTRY_GROUP":
+      return { ...state, entry: action.payload };
+
+    case "SET_TRADING_GROUP":
+      return { ...state, trading: stripNestedStageActions(action.payload) };
+
+    case "SET_EXIT_GROUP":
+      return { ...state, exit: action.payload };
 
     case "ADD_ENTRY_CONDITION":
       return {
@@ -696,7 +696,7 @@ export function builderReducer(state: BuilderState, action: BuilderAction): Buil
         entry: {
           ...state.entry,
           conditions: state.entry.conditions.map((c) =>
-            c.id === action.payload.id ? { ...c, ...action.payload.updates } : c
+            c.id === action.payload.id ? applyConditionUpdate(c, action.payload.updates) : c
           ),
         },
       };
@@ -740,7 +740,7 @@ export function builderReducer(state: BuilderState, action: BuilderAction): Buil
         trading: {
           ...normalizeTradingGroup(state.trading),
           conditions: normalizeTradingGroup(state.trading).conditions.map((c) =>
-            c.id === action.payload.id ? { ...c, ...action.payload.updates } : c
+            c.id === action.payload.id ? applyConditionUpdate(c, action.payload.updates) : c
           ),
         },
       };
@@ -784,7 +784,7 @@ export function builderReducer(state: BuilderState, action: BuilderAction): Buil
         exit: {
           ...state.exit,
           conditions: state.exit.conditions.map((c) =>
-            c.id === action.payload.id ? { ...c, ...action.payload.updates } : c
+            c.id === action.payload.id ? applyConditionUpdate(c, action.payload.updates) : c
           ),
         },
       };
@@ -975,6 +975,18 @@ export function useStrategyBuilder(initialState?: BuilderState, onRiskNotice?: (
     dispatch({ type: "REMOVE_ENTRY_CONDITION", payload: id });
   }, []);
 
+  const setEntryGroup = useCallback((group: BuilderConditionGroup) => {
+    dispatch({ type: "SET_ENTRY_GROUP", payload: group });
+  }, []);
+
+  const setTradingGroup = useCallback((group: BuilderConditionGroup) => {
+    dispatch({ type: "SET_TRADING_GROUP", payload: group });
+  }, []);
+
+  const setExitGroup = useCallback((group: BuilderConditionGroup) => {
+    dispatch({ type: "SET_EXIT_GROUP", payload: group });
+  }, []);
+
   const setEntryLogic = useCallback((logic: "AND" | "OR") => {
     dispatch({ type: "SET_ENTRY_LOGIC", payload: logic });
   }, []);
@@ -1096,10 +1108,10 @@ export function useStrategyBuilder(initialState?: BuilderState, onRiskNotice?: (
       errors.push("전략 이름을 입력하세요");
     }
     // BD-15: 지표 없이 가격·숫자만 비교하는 전략도 실행 엔진이 받는다(Rust validate 는 지표를 요구하지 않음).
-    if (state.entry.conditions.length === 0) {
+    if (!hasAnyCondition(state.entry)) {
       errors.push("진입 조건을 추가하세요");
     }
-    if (state.exit.conditions.length === 0) {
+    if (!hasAnyCondition(state.exit)) {
       errors.push("청산 조건을 추가하세요");
     }
     errors.push(...riskErrors);
@@ -1173,6 +1185,9 @@ export function useStrategyBuilder(initialState?: BuilderState, onRiskNotice?: (
     removeEntryCondition,
     reorderEntryConditions,
     setEntryLogic,
+    setEntryGroup,
+    setTradingGroup,
+    setExitGroup,
     // Trading Stage Conditions
     addTradingCondition,
     updateTradingCondition,
