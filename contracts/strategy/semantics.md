@@ -475,7 +475,7 @@ core 는 정규화된 `GatewayOrderHistoryOrder{order_no, stock_code, order_qty,
 | `bull` | regime 켜짐: true / false / "not_ready"; 꺼짐: null. `regime_inputs{rsi, rsi_min_lookback, ema}`는 손 계산 중간값(미준비는 null) |
 | `protect.{peak, trail_armed, protect_armed, trail_line, protect_line, L, L_source, latched}` | 봉 처리 직후·주문 전 보호 상태(보호 꺼짐이면 null/false) |
 | `signal` | 전략 원신호: ENTRY·SCALE_IN·EXIT·SCALE_OUT·null(우선순위에 밀려도 기록) |
-| `order` | `{side, qty, reason}` 또는 null. reason: FORCE_SELL·PROTECT_TRAIL·PROTECT_PROFIT·STOP_LOSS·BREAK_EVEN·TIME_STOP(보유 봉 수)·GENERAL_SELL(exit 조건·take_profit·그래프 SELL)·SCALE_OUT·ENTRY·SCALE_IN |
+| `order` | `{side, qty, reason}` 또는 null. reason: FORCE_SELL·PROTECT_TRAIL·PROTECT_PROFIT·STOP_LOSS·BREAK_EVEN·TRAILING_STOP·TIME_STOP(보유 봉 수)·TIME_WINDOW_GUARD·GENERAL_SELL(exit 조건·take_profit·그래프 SELL)·SCALE_OUT·ENTRY·SCALE_IN |
 | `blocked` | DAILY_BUY_LIMIT 또는 null(래치 중 매수 미제출은 `order` = null 로만 남김, F15~F17 에 해당 봉 없음) |
 | `after.{qty, cost, avg, protect_peak}` | 체결 반영 뒤 전략 몫 수량·남은 매입원가 C(장부 정수)·평단·보호 고점(표시 통화) |
 | `daily_buys` | 한도가 있으면 그 봉 제출 거래일의 confirmed 수, 없으면 null |
