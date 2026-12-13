@@ -697,15 +697,26 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             };
             if let Some(path) = committed_path {
                 let proofs = if let Some(plan) = &leg.completion {
-                    period_completion::complete(root, &leg.symbol.symbol, key, &leg.period, plan)?
+                    let (root, symbol, key, period, plan) = (
+                        root.to_owned(),
+                        leg.symbol.symbol.clone(),
+                        key.map(str::to_owned),
+                        leg.period.clone(),
+                        plan.clone(),
+                    );
+                    crate::candle_csv::blocking(move || {
+                        period_completion::complete(&root, &symbol, key.as_deref(), &period, &plan)
+                    })
+                    .await?
                 } else {
-                    committed_target_proofs_keyed(
+                    committed_target_proofs_keyed_async(
                         root,
                         &leg.period,
                         &leg.symbol.symbol,
                         key,
                         &leg.target_date,
-                    )?
+                    )
+                    .await?
                 };
                 let kis = item.state.execution_state == Execution::KisInflight;
                 item.state.coverage_state = if kis {
@@ -725,7 +736,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                 }
                 if !kis
                     && leg.period == "D"
-                    && crate::candle_csv::read(&path)?.iter().any(|r| {
+                    && crate::candle_csv::read_async(path.clone()).await?.iter().any(|r| {
                         r.candle.volume == 0.0
                             && chrono::DateTime::from_timestamp(r.candle.ts, 0)
                                 .is_some_and(|at| at.date_naive().to_string() == leg.target_date)
@@ -2865,6 +2876,84 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no broker call");
         assert_eq!(st.done, 1);
         assert_eq!(st.isolated[&key(&leg)].state.coverage_state, Coverage::CompleteLs);
+        assert!(!legacy.exists(), "legacy ticker file must stay absent");
+    }
+
+    /// BT #126: the same crash-recovery settle reads the committed CSV off the runtime thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt126_f2_us_update_reads_csv_off_tokio_runtime_thread() {
+        use crate::candle_ingestion::{EndProof, ProviderProof};
+        let runtime_tid = std::thread::current().id();
+        let root_dir = crate::test_temp::TestTempDir::new("bt126-f2-us-update");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::us_ticker_identity::coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+        crate::collection_targets::test_admit(&root, &[], &["C00"]);
+        let record = crate::us_ticker_identity::coords::register_or_observe_symbol(
+            &root, "C00", "NAS", None, None, None, Utc::now(),
+        )
+        .unwrap();
+        let key_text = record.security_key().as_str().to_owned();
+        let mut leg = leg(0);
+        leg.security_key = Some(key_text.clone());
+        leg.symbol.security_key = Some(key_text.clone());
+        let by_id = crate::us_ticker_identity::coords::by_id_csv_path(&root, "D", record.security_key()).unwrap();
+        let legacy = csv_path(&root, "D", "C00");
+        let intent = "bt126-intent";
+        let raw = r#"{"rsp_cd":"00000","g3204OutBlock1":[]}"#;
+        let day = NaiveDate::parse_from_str(&leg.target_date, "%Y-%m-%d").unwrap();
+        let bar = Candle::new(day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(), 10.0, 11.0, 9.0, 10.5, 100.0);
+        let proof = ProviderProof {
+            provider: "ls".into(),
+            endpoint_tr: "g3204".into(),
+            request_date_start: "20260904".into(),
+            request_date_end: "20260904".into(),
+            request_hash: crate::candle_csv::sha(b"fixture GET query"),
+            raw_response: raw.into(),
+            response_hash: crate::candle_csv::sha(raw.as_bytes()),
+            response_at: "2026-09-10T00:00:00Z".into(),
+            end_proof: Some(EndProof::TrContN),
+            http_status: 200,
+            provider_code: "00000".into(),
+            ..Default::default()
+        };
+        // Production writer path: `writer_coordinate` -> `candle_wal::merge_runtime`.
+        crate::candle_wal::collection_scope(
+            intent.into(),
+            crate::candle_provenance::scope(async {
+                crate::candle_provenance::capture(proof);
+                merge_write_for_symbol(&root, "D", &leg.symbol, &[bar]).await
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(by_id.exists() && !legacy.exists());
+        assert!(crate::candle_wal::collection_committed(&root, &by_id, intent).unwrap());
+
+        let mut st = state();
+        let mut item = fresh(&st, &leg);
+        item.state.was_isolated = true;
+        item.state.execution_state = Execution::LsInflight;
+        item.state.commit_intent = Some(intent.into());
+        st.isolated.insert(key(&leg), item);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut executor = NoBrokerExecutor { calls: calls.clone() };
+        let legs = [leg.clone()];
+        let mut budget = RunBudget::new(0);
+        let run_policy = policy();
+        tokio::time::timeout(
+            StdDuration::from_secs(5),
+            run(&root, &mut st, &legs, &mut executor, &mut budget, &run_policy),
+        )
+        .await
+        .expect("committed ByIdV1 WAL must recover immediately even with 0 healthy keys")
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no broker call");
+        assert_eq!(st.done, 1);
+        assert_eq!(st.isolated[&key(&leg)].state.coverage_state, Coverage::CompleteLs);
+        let seen = crate::candle_csv::test_async_read_threads(&by_id);
+        assert!(!seen.is_empty(), "NoTradeProved check must read via read_async");
+        assert!(seen.iter().all(|t| *t != runtime_tid), "{seen:?}");
         assert!(!legacy.exists(), "legacy ticker file must stay absent");
     }
 

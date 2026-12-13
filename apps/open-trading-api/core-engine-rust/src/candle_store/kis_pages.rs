@@ -1139,12 +1139,13 @@ async fn collect_pages_inner(
         "label_unverified: 라벨 미확인 보류 {}; page proofs retain dates/raw timestamps; P8 required", task.key
     );
     // API range traversal does not assert that a target traded or is stored.
-    let persisted_rows = crate::candle_csv::read(&csv_path(
+    let persisted_rows = crate::candle_csv::read_async(csv_path(
         &state.data_root,
         &task.venue,
         &task.period,
         &task.code,
-    ))?;
+    ))
+    .await?;
     let candles: Vec<_> = persisted_rows.iter().map(|r| r.candle).collect();
     let coordinate = crate::candle_wal::coordinate(&state.data_root, &csv_path(&state.data_root, &task.venue, &task.period, &task.code))?;
     let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();

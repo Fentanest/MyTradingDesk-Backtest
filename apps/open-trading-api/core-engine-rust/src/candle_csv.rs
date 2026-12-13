@@ -96,7 +96,73 @@ pub fn is_hash(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+/// BT #126 test probe: which thread ran each `read`.
+#[cfg(test)]
+pub(crate) static CSV_READ_THREADS: std::sync::LazyLock<
+    std::sync::Mutex<Vec<(std::path::PathBuf, std::thread::ThreadId)>>,
+> = std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+pub(crate) fn test_read_threads(path: &std::path::Path) -> Vec<std::thread::ThreadId> {
+    CSV_READ_THREADS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == path)
+        .map(|(_, t)| *t)
+        .collect()
+}
+/// Runs blocking candle-store work (CSV/WAL reads) off the runtime thread.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| {
+            #[cfg(test)]
+            if error.is_panic() {
+                std::panic::resume_unwind(error.into_panic());
+            }
+            Err(anyhow::anyhow!("candle store blocking task failed: {error}"))
+        })
+}
+/// BT #126 test probe: threads that ran a `read_async` body (per path).
+#[cfg(test)]
+pub(crate) static CSV_ASYNC_READ_THREADS: std::sync::LazyLock<
+    std::sync::Mutex<Vec<(std::path::PathBuf, std::thread::ThreadId)>>,
+> = std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+pub(crate) fn test_async_read_threads(path: &std::path::Path) -> Vec<std::thread::ThreadId> {
+    CSV_ASYNC_READ_THREADS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == path)
+        .map(|(_, t)| *t)
+        .collect()
+}
+/// `read` waits on candle_wal readability and does blocking file I/O; async
+/// callers use this so the runtime worker thread is never held.
+pub(crate) async fn read_async(path: std::path::PathBuf) -> Result<Vec<Row>> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        CSV_ASYNC_READ_THREADS
+            .lock()
+            .unwrap()
+            .push((path.clone(), std::thread::current().id()));
+        read(&path)
+    })
+        .await
+        .unwrap_or_else(|error| {
+            #[cfg(test)]
+            if error.is_panic() {
+                std::panic::resume_unwind(error.into_panic());
+            }
+            Err(anyhow::anyhow!("candle CSV read task failed: {error}"))
+        })
+}
 pub fn read(path: &std::path::Path) -> Result<Vec<Row>> {
+    #[cfg(test)]
+    CSV_READ_THREADS.lock().unwrap().push((path.to_path_buf(), std::thread::current().id()));
     if let Err(e) = crate::candle_wal::check_readable(path) {
         if crate::candle_wal::is_transient_read_contention(&e) {
             return Err(e);

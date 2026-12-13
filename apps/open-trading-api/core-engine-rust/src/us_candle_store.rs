@@ -1066,7 +1066,7 @@ async fn merge_write_impl<'a>(
         new,
     )?;
     if new.is_empty() && badrows.labels.iter().any(|l|l.bad_item_id.is_some()) {
-        return Ok(crate::candle_csv::read(&path)?.len());
+        return Ok(crate::candle_csv::read_async(path.clone()).await?.len());
     }
     let mode = if missing_only {
         crate::candle_wal::MergeMode::MissingOnly
@@ -1081,21 +1081,25 @@ async fn merge_write_impl<'a>(
         period,
         || update_metrics::timer(update_metrics::Phase::StorageLock),
         || {
-            if missing_only && matches!(period, "W" | "M" | "Y") {
-                let old: Vec<_> = crate::candle_csv::read(&path)?
-                    .iter()
-                    .map(|r| r.candle)
-                    .collect();
-                let stored = period_completion::membership(&old, period);
-                let incoming = period_completion::membership(new, period);
-                anyhow::ensure!(
-                    old.is_empty()
-                        || (!stored.is_disjoint(&incoming)
-                            && !period_completion::mismatch(&old, new, period)),
-                    "recovery_conflict: KIS price basis overlap missing or changed"
-                );
+            let path = path.clone();
+            async move {
+                if missing_only && matches!(period, "W" | "M" | "Y") {
+                    let old: Vec<_> = crate::candle_csv::read_async(path)
+                        .await?
+                        .iter()
+                        .map(|r| r.candle)
+                        .collect();
+                    let stored = period_completion::membership(&old, period);
+                    let incoming = period_completion::membership(new, period);
+                    anyhow::ensure!(
+                        old.is_empty()
+                            || (!stored.is_disjoint(&incoming)
+                                && !period_completion::mismatch(&old, new, period)),
+                        "recovery_conflict: KIS price basis overlap missing or changed"
+                    );
+                }
+                Ok(())
             }
-            Ok(())
         },
         |permit, rows| {
             crate::candle_wal::merge_runtime(
@@ -1131,7 +1135,7 @@ async fn write_period(
     let bars=normal.as_slice();
     let lock = crate::backfill_util::file_lock(&path);
     let _lock = lock.lock().await;
-    let old = crate::candle_csv::read(&path)?;
+    let old = crate::candle_csv::read_async(path.clone()).await?;
     let existing: Vec<_> = old.iter().map(|r| r.candle).collect();
     let bad_buckets=badrows.labels.iter().filter(|l|l.bad_item_id.is_some())
         .filter_map(|l|crate::provider_bad_rows::bucket(&l.source).transpose()).collect::<Result<std::collections::BTreeSet<_>>>()?;
@@ -1409,6 +1413,11 @@ fn filter_update_store_bars(
 ///
 /// 새 저장 경계를 적용하기 전에 이미 스토어에 남은 부분 거래량 행을 찾는다.
 /// `proof_id` 없는 레거시·비-`ls` 행은 오탐하지 않는다.
+async fn premature_daily_bar_dates_async(root: &str, sym: &UsSymbol) -> Result<Vec<NaiveDate>> {
+    let (root, sym) = (root.to_owned(), sym.clone());
+    crate::candle_csv::blocking(move || Ok(premature_daily_bar_dates(&root, &sym))).await
+}
+
 fn premature_daily_bar_dates(root: &str, sym: &UsSymbol) -> Vec<NaiveDate> {
     let today = Utc::now()
         .with_timezone(&chrono_tz::America::New_York)
@@ -1495,15 +1504,48 @@ fn premature_daily_bar_dates(root: &str, sym: &UsSymbol) -> Vec<NaiveDate> {
 /// `target_already_complete` 로 스킵되는 기존 사용자 스토어의 미정산 D 행을
 /// durable retry 원장에 올린다. 각 종목의 최신 미정산 날짜 하나만 적재하고,
 /// 이미 활성 `retry_at` 이 있는 종목은 건드리지 않는다.
+#[cfg(test)]
 fn enqueue_premature_daily_repairs(
     root: &str,
     st: &mut UsUpdateState,
     universe: &[UsSymbol],
     now_ts: i64,
 ) -> usize {
+    let latest: Vec<_> = universe
+        .iter()
+        .map(|sym| premature_daily_bar_dates(root, sym).last().copied())
+        .collect();
+    apply_premature_daily_repairs(root, st, universe, &latest, now_ts)
+}
+
+/// BT #126: the per-symbol CSV scan runs on the blocking pool; `st` is updated here.
+async fn enqueue_premature_daily_repairs_async(
+    root: &str,
+    st: &mut UsUpdateState,
+    universe: &[UsSymbol],
+    now_ts: i64,
+) -> Result<usize> {
+    let (scan_root, scan_universe) = (root.to_owned(), universe.to_vec());
+    let latest = crate::candle_csv::blocking(move || {
+        Ok(scan_universe
+            .iter()
+            .map(|sym| premature_daily_bar_dates(&scan_root, sym).last().copied())
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    Ok(apply_premature_daily_repairs(root, st, universe, &latest, now_ts))
+}
+
+fn apply_premature_daily_repairs(
+    root: &str,
+    st: &mut UsUpdateState,
+    universe: &[UsSymbol],
+    latest: &[Option<NaiveDate>],
+    now_ts: i64,
+) -> usize {
     let mut queued = 0;
-    for sym in universe {
-        let Some(date) = premature_daily_bar_dates(root, sym).last().copied() else {
+    for (sym, date) in universe.iter().zip(latest) {
+        let Some(date) = *date else {
             continue;
         };
         if st
@@ -4436,13 +4478,14 @@ async fn update_symbol_period(
             return Ok(UpdatePeriodOutcome {
                 provider_gaps: update_provider_gaps(&state.data_root, &sym.symbol, period, target_trading_date, daily_back_days, completion)?,
                 stored_rows,
-                proof_ids: committed_target_proofs_keyed(
+                proof_ids: committed_target_proofs_keyed_async(
                     &state.data_root,
                     period,
                     &sym.symbol,
                     sym.security_key.as_deref(),
                     target_trading_date,
-                )?,
+                )
+                .await?,
                 observed_target_row: false,
                 verified_target_zero_volume: false,
             });
@@ -4466,7 +4509,8 @@ async fn update_symbol_period(
         // 이미 저장된 미정산 D 행이 있으면 그 가장 이른 날짜까지 창을 넓혀
         // 정산된 거래량 + 새 proof 로 한 번 덮어쓴다. 정상 스토어에서는 0건이다.
         let premature_earliest = if period == "D" {
-            premature_daily_bar_dates(&state.data_root, sym)
+            premature_daily_bar_dates_async(&state.data_root, sym)
+                .await?
                 .into_iter()
                 .filter(|date| date.format("%Y-%m-%d").to_string().as_str() <= target_trading_date)
                 .min()
@@ -4592,13 +4636,14 @@ async fn update_symbol_period(
         Ok(UpdatePeriodOutcome {
             provider_gaps: update_provider_gaps(&state.data_root, &sym.symbol, period, target_trading_date, daily_back_days, completion)?,
             stored_rows,
-            proof_ids: committed_target_proofs_keyed(
+            proof_ids: committed_target_proofs_keyed_async(
                 &state.data_root,
                 period,
                 &sym.symbol,
                 sym.security_key.as_deref(),
                 target_trading_date,
-            )?,
+            )
+            .await?,
             observed_target_row,
             verified_target_zero_volume,
         })
@@ -4619,6 +4664,23 @@ pub(crate) fn committed_target_proofs(
 
 /// Same as [`committed_target_proofs`] but an explicit `security_key` selects the
 /// `by-id` file directly, so a reused ticker's other life is never read.
+/// Async callers: the committed-proof read does candle_wal/CSV I/O.
+pub(crate) async fn committed_target_proofs_keyed_async(
+    root: &str,
+    period: &str,
+    symbol: &str,
+    security_key: Option<&str>,
+    target: &str,
+) -> Result<Vec<String>> {
+    let (root, period, symbol, target) =
+        (root.to_owned(), period.to_owned(), symbol.to_owned(), target.to_owned());
+    let security_key = security_key.map(str::to_owned);
+    crate::candle_csv::blocking(move || {
+        committed_target_proofs_keyed(&root, &period, &symbol, security_key.as_deref(), &target)
+    })
+    .await
+}
+
 pub(crate) fn committed_target_proofs_keyed(
     root: &str,
     period: &str,
@@ -5783,12 +5845,18 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                 // "완료"로 끝났더라도 정산 경계 뒤에서 한 번 덮어써야 한다.
                 match target_universe(&state.data_root) {
                     Ok(universe) => {
-                        enqueue_premature_daily_repairs(
+                        if let Err(error) = enqueue_premature_daily_repairs_async(
                             &state.data_root,
                             &mut previous,
                             &universe,
                             now,
-                        );
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                "US completed campaign: premature daily rescan failed: {error:#}"
+                            );
+                        }
                     }
                     Err(error) => tracing::warn!(
                         "US completed campaign: premature daily rescan unavailable: {error:#}"
@@ -11493,6 +11561,49 @@ mod tests {
         // 고지 문장도 주기별로 갈린다(되돌림 보정 금지를 말해야 한다).
         assert!(bar_labeling_note_for("W").contains("되돌리면 안 된다"));
         assert_eq!(bar_labeling_note_for("1m"), us_session::BAR_LABELING_NOTE);
+    }
+    /// BT #126: the writer's CSV reads run on the blocking pool.
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt126_f2_merge_write_and_write_period_read_csv_off_tokio_runtime_thread() {
+        let runtime_tid = std::thread::current().id();
+        let root_dir = tmp_root("bt126-f2-write");
+        let root = root_dir.as_str().to_owned();
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
+        let bar = [Candle::new(bar_ts(2026, 8, 7), 1.0, 2.0, 0.5, 1.5, 10.0)];
+        merge_write(&root, "D", "AAPL", &bar).await.unwrap();
+        write_period(&root, "AAPL", "W", &bar, false).await.unwrap();
+        write_period(&root, "AAPL", "W", &bar, false).await.unwrap();
+        let path = store_file_path(&root, "W", "AAPL");
+        let seen = crate::candle_csv::test_async_read_threads(&path);
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|t| *t != runtime_tid), "{seen:?}");
+        let proofs_path = store_file_path(&root, "D", "AAPL");
+        let before = crate::candle_csv::test_read_threads(&proofs_path).len();
+        let _ = committed_target_proofs_keyed_async(&root, "D", "AAPL", None, "2026-08-07").await;
+        let during = crate::candle_csv::test_read_threads(&proofs_path)[before..].to_vec();
+        assert!(!during.is_empty());
+        assert!(during.iter().all(|t| *t != runtime_tid), "{during:?}");
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt126_f2_enqueue_premature_daily_repairs_reads_csv_off_runtime() {
+        let runtime_tid = std::thread::current().id();
+        let root_dir = tmp_root("bt126-f2-premature");
+        let root = root_dir.as_str().to_owned();
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
+        let sym = usym("AAPL", true);
+        let bar = [Candle::new(bar_ts(2026, 8, 7), 1.0, 2.0, 0.5, 1.5, 10.0)];
+        merge_write(&root, "D", "AAPL", &bar).await.unwrap();
+        let path = store_file_path(&root, "D", "AAPL");
+        let before = crate::candle_csv::test_read_threads(&path).len();
+        let mut st = UsUpdateState::default();
+        enqueue_premature_daily_repairs_async(&root, &mut st, std::slice::from_ref(&sym), 0)
+            .await
+            .unwrap();
+        let during = crate::candle_csv::test_read_threads(&path)[before..].to_vec();
+        assert!(!during.is_empty());
+        assert!(during.iter().all(|t| *t != runtime_tid), "{during:?}");
     }
     /// D509/D511: a fully empty store starts `by-id` on the first US write.
     /// Reads stay read-only (no marker/map), the first write lands only under

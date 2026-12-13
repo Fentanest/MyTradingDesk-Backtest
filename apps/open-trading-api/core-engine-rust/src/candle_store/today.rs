@@ -6,6 +6,21 @@ use super::*;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 
+/// BT #126 test-only probes: which thread ran each candle_wal-waiting reader,
+/// keyed by `(data_root, code)` so parallel tests stay isolated.
+#[cfg(test)]
+pub(crate) type ThreadLog = std::sync::LazyLock<std::sync::Mutex<Vec<(String, String, std::thread::ThreadId)>>>;
+#[cfg(test)]
+pub(crate) static TODAY_READ_THREADS: ThreadLog = std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+pub(crate) static TODAY_GENERATION_IS_CURRENT_THREADS: ThreadLog = std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+pub(crate) static TODAY_GENERATION_SIGNAL_THREADS: ThreadLog = std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+fn probe(log: &ThreadLog, data_root: &str, code: &str) {
+    log.lock().unwrap().push((data_root.into(), code.into(), std::thread::current().id()));
+}
+
 pub const MAX_ROWS: usize = 1500;
 pub const MAX_BYTES: usize = 512 * 1024;
 #[derive(Clone, Debug)]
@@ -40,6 +55,8 @@ fn identity(m: &std::fs::Metadata, wal: u64) -> String {
 /// The same generation used by the bounded reader, without opening the CSV.
 /// A conflict or absent file must also change the admission revision.
 pub fn generation_signal(data_root: &str, venue: &str, code: &str) -> String {
+    #[cfg(test)]
+    probe(&TODAY_GENERATION_SIGNAL_THREADS, data_root, code);
     let path = csv_path(data_root, venue, "1m", code);
     if !crate::candle_wal::readable(&path) {
         return "wal_conflict".into();
@@ -56,6 +73,8 @@ pub fn generation_signal(data_root: &str, venue: &str, code: &str) -> String {
 /// Metadata-only recheck after an awaited provider leg. No second CSV scan or
 /// broker call is allowed; a replaced/committed source invalidates evidence.
 pub fn generation_is_current(data_root: &str, venue: &str, code: &str, raw: &RawDay) -> bool {
+    #[cfg(test)]
+    probe(&TODAY_GENERATION_IS_CURRENT_THREADS, data_root, code);
     let path = csv_path(data_root, venue, "1m", code);
     if !crate::candle_wal::readable(&path) {
         return false;
@@ -81,6 +100,8 @@ pub fn read(
     from_ts: i64,
     to_ts_exclusive: i64,
 ) -> RawDay {
+    #[cfg(test)]
+    probe(&TODAY_READ_THREADS, data_root, code);
     let mut out = RawDay {
         rows: vec![],
         generation_id: None,

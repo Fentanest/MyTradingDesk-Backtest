@@ -335,6 +335,65 @@ pub async fn read(state: &EngineState, symbol: &str, venue: &str, as_of: DateTim
     .await
 }
 
+/// `finish_kr_read` rechecks `candle_wal` readability (blocking file I/O); run it on
+/// the blocking pool. A failed worker leaves the payload fail-closed.
+#[allow(clippy::too_many_arguments)]
+async fn finish_kr_read_async(
+    payload: &mut Value,
+    data_root: &str,
+    symbol: &str,
+    venue: &str,
+    as_of: DateTime<Utc>,
+    grid: &LiveSlots,
+    source_grid: &LiveSlots,
+    snapshot: std::sync::Arc<crate::data_integrity_ledger::live_snapshot::LiveSnapshot>,
+    raw: &candle_store::today::RawDay,
+) {
+    let mut moved = std::mem::take(payload);
+    let backup = moved.clone();
+    let (root, sym, ven) = (data_root.to_owned(), symbol.to_owned(), venue.to_owned());
+    let (grid, source_grid, raw) = (grid.clone(), source_grid.clone(), raw.clone());
+    #[cfg(test)]
+    let (test_clock, test_hook) = (
+        crate::series_fetch::today_authority::current_test_clock(),
+        crate::intraday_adapter::current_kr_hook(),
+    );
+    match tokio::task::spawn_blocking(move || {
+        // Test fixtures are thread-local; carry them onto the worker (dropped with it).
+        #[cfg(test)]
+        let _clock_guard = test_clock.map(crate::series_fetch::today_authority::TestClock::attach);
+        #[cfg(test)]
+        let _hook_guard = test_hook.map(crate::intraday_adapter::attach_kr_hook);
+        crate::intraday_adapter::finish_kr_read(
+            &mut moved,
+            crate::intraday_adapter::KrRead {
+                data_root: &root,
+                symbol: &sym,
+                venue: &ven,
+                as_of,
+                grid: &grid,
+                source_grid: &source_grid,
+                snapshot,
+                raw: Some(&raw),
+            },
+        );
+        moved
+    })
+    .await
+    {
+        Ok(done) => *payload = done,
+        Err(error) => {
+            #[cfg(test)]
+            if error.is_panic() {
+                std::panic::resume_unwind(error.into_panic());
+            }
+            let _ = error;
+            *payload = backup;
+            crate::intraday_adapter::unavailable(payload, "generation_unavailable:worker");
+        }
+    }
+}
+
 pub async fn read_sources(
     data_root: &str,
     client: Option<&crate::ls_rest::LsAuth>,
@@ -384,7 +443,22 @@ pub async fn read_sources(
     let date = as_of.with_timezone(&chrono_tz::Asia::Seoul).date_naive();
     let from = crate::candle::kst_naive_to_epoch(date.and_hms_opt(0, 0, 0).unwrap());
     crate::intraday_adapter::kr_phase(data_root, "raw_read");
-    let raw = candle_store::today::read(data_root, venue, symbol, from, from + 86400);
+    // BT #126: the bounded CSV read does blocking candle_wal readability/file I/O;
+    // keep it off the async worker thread.
+    let raw = {
+        let (root, sym, ven) = (data_root.to_owned(), symbol.to_owned(), venue.to_owned());
+        tokio::task::spawn_blocking(move || {
+            candle_store::today::read(&root, &ven, &sym, from, from + 86400)
+        })
+        .await
+        .unwrap_or_else(|_| candle_store::today::RawDay {
+            rows: vec![],
+            generation_id: None,
+            termination: "read_failed".into(),
+            bytes_read: 0,
+            rows_parsed: 0,
+        })
+    };
     let source = format!(
         "ls_t8452_exchgubun_{}",
         candle_store::ls_exchgubun_for_venue(venue)
@@ -434,30 +508,30 @@ pub async fn read_sources(
         base["source_diagnostics"] = json!({"store_termination":raw.termination,"csv_bytes_read":raw.bytes_read,
             "csv_rows_parsed":raw.rows_parsed,"provider_termination":"skipped_by_guard","provider_pages":0});
         if let Some(snapshot) = snapshot {
-        crate::intraday_adapter::finish_kr_read(
-            &mut base,
-            crate::intraday_adapter::KrRead {
+            finish_kr_read_async(
+                &mut base,
                 data_root,
                 symbol,
                 venue,
                 as_of,
-                grid: &grid,
-                source_grid: &source_grid,
+                &grid,
+                &source_grid,
                 snapshot,
-                raw: Some(&raw),
-            },
-        );
+                &raw,
+            )
+            .await;
         } else { crate::intraday_adapter::unavailable(&mut base,"generation_unavailable:calendar"); }
         return base;
     }
     crate::intraday_adapter::kr_phase(data_root, "provider_fetch");
+    let signal_args = (data_root.to_owned(), symbol.to_owned(), venue.to_owned());
     let provider = series_fetch::fetch_ls_today_minute_from_client_at_with_signal(
         client,
         symbol,
         venue,
         as_of,
         true,
-        || series_fetch::kr_minute_recovery_signal(data_root, symbol, venue),
+        move || series_fetch::kr_minute_recovery_signal(&signal_args.0, &signal_args.1, &signal_args.2),
     )
     .await;
     for c in &provider.rows {
@@ -508,19 +582,18 @@ pub async fn read_sources(
         result["retry_at"] = json!(DateTime::<Utc>::from(retry).to_rfc3339());
     }
     if let Some(snapshot) = snapshot {
-    crate::intraday_adapter::finish_kr_read(
-        &mut result,
-        crate::intraday_adapter::KrRead {
+        finish_kr_read_async(
+            &mut result,
             data_root,
             symbol,
             venue,
             as_of,
-            grid: &grid,
-            source_grid: &source_grid,
+            &grid,
+            &source_grid,
             snapshot,
-            raw: Some(&raw),
-        },
-    );
+            &raw,
+        )
+        .await;
     } else { crate::intraday_adapter::unavailable(&mut result,"generation_unavailable:calendar"); }
     if let Some(authority) = provider.authority {
         authority.finish(&mut result);
@@ -535,4 +608,93 @@ pub async fn read_sources(
         result["coverage_status"] = json!("partial");
     }
     result
+}
+
+#[cfg(test)]
+mod bt126_tests {
+    use super::*;
+    use crate::candle_store::today::{
+        TODAY_GENERATION_IS_CURRENT_THREADS, TODAY_GENERATION_SIGNAL_THREADS, TODAY_READ_THREADS,
+    };
+
+    fn threads(
+        log: &crate::candle_store::today::ThreadLog,
+        root: &str,
+    ) -> Vec<std::thread::ThreadId> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, c, _)| r == root && c == "005930")
+            .map(|(_, _, t)| *t)
+            .collect()
+    }
+
+    fn seed(root: &std::path::Path, through: DateTime<Utc>) {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 4).unwrap();
+        let ledger = crate::data_integrity_ledger::MarketCalendarLedger {
+            schema_version: 2,
+            writer_revision: crate::data_integrity_ledger::HOLIDAY_WRITER_REVISION.into(),
+            generated_at: "bt126-synthetic".into(),
+            entries: vec![crate::candle_expectations::tests::ordinary("kr", "krx", day)],
+        };
+        let calendar = root.join("shared/market-calendar/market-ledger.json");
+        std::fs::create_dir_all(calendar.parent().unwrap()).unwrap();
+        std::fs::write(calendar, serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let (_, source) = session_slots("krx", day).unwrap();
+        let mut csv = String::new();
+        for slot in source.slots.iter().filter(|s| s.ts_end <= through.timestamp()) {
+            let mut row = crate::candle_csv::Row {
+                candle: Candle::new(slot.ts_end, 100., 103., 99., 102., 10.),
+                source: "kis".into(),
+                price_basis: "raw".into(),
+                proof_id: "a".repeat(64),
+                row_hash: String::new(),
+            };
+            row.seal();
+            csv.push_str(&row.encode());
+        }
+        let path = root.join("candle-store/krx/1m/005930.csv");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, csv).unwrap();
+    }
+
+    fn at(time: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(&format!("2026-09-04T{time}+09:00"))
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt126_today_read_finish_and_recovery_signal_run_off_tokio_runtime_thread() {
+        let runtime_tid = std::thread::current().id();
+        // a. complete stored day: provider guard skips, read + finish_kr_read only.
+        let day_root = crate::test_temp::TestTempDir::new("bt126-today-final");
+        seed(&day_root, at("15:30:00"));
+        let root = day_root.to_str().unwrap();
+        let done = read_sources(root, None, "005930", "krx", at("16:00:00")).await;
+        assert_eq!(
+            done["source_diagnostics"]["provider_termination"], "skipped_by_guard",
+            "{done}"
+        );
+        for log in [&TODAY_READ_THREADS, &TODAY_GENERATION_IS_CURRENT_THREADS] {
+            let seen = threads(log, root);
+            assert!(!seen.is_empty());
+            assert!(seen.iter().all(|t| *t != runtime_tid));
+        }
+        // b. open session: provider leg runs, so the recovery signal runs too.
+        let open_root = crate::test_temp::TestTempDir::new("bt126-today-open");
+        seed(&open_root, at("09:03:00"));
+        let root = open_root.to_str().unwrap();
+        let auth = crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1");
+        let _ = read_sources(root, Some(&auth), "005930", "krx", at("09:04:00")).await;
+        for log in [
+            &TODAY_READ_THREADS,
+            &TODAY_GENERATION_IS_CURRENT_THREADS,
+            &TODAY_GENERATION_SIGNAL_THREADS,
+        ] {
+            let seen = threads(log, root);
+            assert!(!seen.is_empty());
+            assert!(seen.iter().all(|t| *t != runtime_tid));
+        }
+    }
 }

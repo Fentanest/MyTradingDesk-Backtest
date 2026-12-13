@@ -96,6 +96,11 @@ pub(crate) fn utc_now() -> DateTime<Utc> {
 }
 #[cfg(test)]
 thread_local! {static TEST_CLOCK: std::cell::RefCell<Option<std::sync::Arc<std::sync::Mutex<SystemTime>>>>=const {std::cell::RefCell::new(None)};}
+/// BT #126: handle for carrying this thread's test clock onto a blocking worker.
+#[cfg(test)]
+pub(crate) fn current_test_clock() -> Option<std::sync::Arc<std::sync::Mutex<SystemTime>>> {
+    TEST_CLOCK.with(|c| c.borrow().clone())
+}
 #[cfg(test)]
 pub(crate) struct TestClock(std::sync::Arc<std::sync::Mutex<SystemTime>>);
 #[cfg(test)]

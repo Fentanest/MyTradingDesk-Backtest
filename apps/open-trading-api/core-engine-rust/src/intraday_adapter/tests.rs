@@ -304,7 +304,10 @@ fn n160a_production_fetch_facts_and_policy_absence() {
 
 #[tokio::test]
 async fn n160a_production_actual_read_sources_retry_bounds() {
-    use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    };
     for scenario in [
         "control",
         "stable_before",
@@ -363,10 +366,10 @@ async fn n160a_production_actual_read_sources_retry_bounds() {
             "{baseline}"
         );
         let acquired_source = baseline["source_generation"].clone();
-        let counts = Rc::new(RefCell::new(BTreeMap::<String, usize>::new()));
+        let counts = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
         let capture = counts.clone();
         let guard = kr_test_hook(Box::new(move |_, phase| {
-            let mut counts = capture.borrow_mut();
+            let mut counts = capture.lock().unwrap();
             let count = counts.entry(phase.to_owned()).or_default();
             *count += 1;
             let replace = (phase == "before_evidence"
@@ -412,7 +415,7 @@ async fn n160a_production_actual_read_sources_retry_bounds() {
                 .remove("intraday_evidence_result");
         }
         assert_eq!(result, baseline, "base changed in {scenario}");
-        let counts = counts.borrow();
+        let counts = counts.lock().unwrap();
         assert_eq!(counts.get("raw_read"), Some(&1), "{scenario}");
         assert_eq!(counts.get("provider_fetch"), Some(&1), "{scenario}");
         assert_eq!(

@@ -2378,7 +2378,10 @@ pub(crate) async fn fetch_ls_today_minute_candles_at(
         venue,
         as_of,
         allowed,
-        || kr_minute_recovery_signal(&state.data_root, code, venue),
+        {
+            let (root, code, venue) = (state.data_root.clone(), code.to_owned(), venue.to_owned());
+            move || kr_minute_recovery_signal(&root, &code, &venue)
+        },
     )
     .await
 }
@@ -2401,7 +2404,7 @@ pub(crate) async fn fetch_ls_today_minute_from_client_at_with_signal(
     venue: &str,
     as_of: chrono::DateTime<chrono::Utc>,
     allowed: bool,
-    recovery_signal: impl FnOnce() -> String,
+    recovery_signal: impl FnOnce() -> String + Send + 'static,
 ) -> TodayMinuteRaw {
     if !allowed {
         return TodayMinuteRaw {
@@ -2485,7 +2488,7 @@ async fn fetch_today_minute_cached_with_signal<F, Fut>(
     venue: &str,
     as_of: chrono::DateTime<chrono::Utc>,
     allowed: bool,
-    recovery_signal: impl FnOnce() -> String,
+    recovery_signal: impl FnOnce() -> String + Send + 'static,
     fetch: F,
 ) -> TodayMinuteRaw
 where
@@ -2538,7 +2541,18 @@ where
     let revision = format!(
         "kr-t8452-minute-v1:{}:{contract}:{}",
         crate::provider_minute_cache::supply_revision(),
-        recovery_signal()
+        // BT #126: generation_signal does blocking candle_wal readability/file
+        // I/O; keep it off the async worker thread.
+        tokio::task::spawn_blocking(recovery_signal)
+            .await
+            .unwrap_or_else(|error| {
+                #[cfg(test)]
+                if error.is_panic() {
+                    std::panic::resume_unwind(error.into_panic());
+                }
+                let _ = error;
+                "recovery_signal_failed".into()
+            })
     );
     if let Err(cooldown) = TODAY_MINUTE_CACHE.admit(&selector, today_authority::now(), &revision) {
         let mut raw =
@@ -2827,7 +2841,7 @@ mod u11_cache_tests {
             "krx",
             clock(),
             true,
-            || first.clone(),
+            { let s = first.clone(); move || s },
             |_, _| async { anyhow::bail!("synthetic provider failure") },
         )
         .await;
@@ -2837,7 +2851,7 @@ mod u11_cache_tests {
             "krx",
             clock(),
             true,
-            || first.clone(),
+            { let s = first.clone(); move || s },
             |_, _| async { panic!("unchanged signal must keep the negative admission") },
         )
         .await;
@@ -2870,7 +2884,10 @@ mod u11_cache_tests {
             "krx",
             clock(),
             true,
-            || kr_minute_recovery_signal(root, "999989", "krx"),
+            {
+                let root = root.to_owned();
+                move || kr_minute_recovery_signal(&root, "999989", "krx")
+            },
             |_, _| async { panic!("sibling commit must retain transient cooldown") },
         )
         .await;
@@ -2902,21 +2919,32 @@ mod u11_cache_tests {
             "krx",
             clock(),
             true,
-            || changed.clone(),
+            { let s = changed.clone(); move || s },
             |since, _| async move { Ok(walk(since)) },
         )
         .await;
         assert!(recovered.boundary_proven);
         let _ = crate::candle_store::u11_take_read_cost();
+        let signal_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hit = fetch_today_minute_cached_with_signal(
             "999989",
             "krx",
             clock(),
             true,
-            || panic!("warm hit must skip signal calculation"),
+            {
+                let called = signal_called.clone();
+                move || {
+                    called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    String::new()
+                }
+            },
             |_, _| async { panic!("warm positive cache must not fetch") },
         )
         .await;
+        assert!(
+            !signal_called.load(std::sync::atomic::Ordering::SeqCst),
+            "warm hit must skip signal calculation"
+        );
         assert_eq!(hit.rows, recovered.rows);
         assert_eq!(crate::candle_store::u11_take_read_cost().0, 0);
         println!("full_read_bytes={full_read_bytes} cold_signal_bytes=0 warm_signal_bytes=0 wal_changed_signal_bytes=0 positive_hit_bytes=0 wal_generation={wal_before}->{wal_after}");
@@ -3110,7 +3138,10 @@ mod u11_cache_tests {
             "krx",
             at,
             true,
-            || kr_minute_recovery_signal(root_str, "999987", "krx"),
+            {
+                let root = root_str.to_owned();
+                move || kr_minute_recovery_signal(&root, "999987", "krx")
+            },
             |since, _| async move {
                 assert_eq!(since, wide);
                 let mut p = walk(since);
@@ -3150,7 +3181,10 @@ mod u11_cache_tests {
             "krx",
             tail_at,
             true,
-            || kr_minute_recovery_signal(root_str, "999987", "krx"),
+            {
+                let root = root_str.to_owned();
+                move || kr_minute_recovery_signal(&root, "999987", "krx")
+            },
             |since, _| async move {
                 assert_eq!(since, tail_at.timestamp() - 120);
                 Ok(walk(since))
@@ -3182,7 +3216,10 @@ mod u11_cache_tests {
             "krx",
             at + chrono::Duration::seconds(40),
             true,
-            || kr_minute_recovery_signal(root_str, "999987", "krx"),
+            {
+                let root = root_str.to_owned();
+                move || kr_minute_recovery_signal(&root, "999987", "krx")
+            },
             |since, _| async move {
                 assert_eq!(since, wide);
                 Ok(walk(since))
@@ -6541,4 +6578,41 @@ pub(crate) fn audit_release_test_cycle_read(path: std::path::PathBuf, candles: V
     let n = candles.len();
     cache.insert("R-1".into(), CachedRuntimeSeries { candles, source: Some(path) });
     assert_eq!(cycle_cache_hit(&cache, "R-1", |_| true).unwrap().unwrap().len(), n);
+}
+
+#[cfg(test)]
+mod bt126_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bt126_fetch_ls_today_minute_recovery_signal_runs_off_tokio_runtime_thread() {
+        let runtime_tid = std::thread::current().id();
+        let root = crate::test_temp::TestTempDir::new("bt126-series");
+        let root_str = root.to_str().unwrap();
+        let state = EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1")),
+            candle_ingestion: std::sync::Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(root_str).unwrap(),
+            ),
+            data_root: root_str.into(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        };
+        let at = chrono::DateTime::parse_from_rfc3339("2026-09-04T09:04:00+09:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let _ = fetch_ls_today_minute_candles_at(&state, "005930", "krx", at, true).await;
+        let seen: Vec<_> = crate::candle_store::today::TODAY_GENERATION_SIGNAL_THREADS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, c, _)| r == root_str && c == "005930")
+            .map(|(_, _, t)| *t)
+            .collect();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|t| *t != runtime_tid));
+    }
 }
