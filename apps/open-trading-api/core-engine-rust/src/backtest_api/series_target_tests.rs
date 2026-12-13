@@ -238,9 +238,9 @@ async fn degate_e20_unverified_or_unreadable_membership_runs_selected_symbol_wit
         let f = Fixture::new();
         f.bars("krx", "D", "005930", &[bar(day("2026-07-01"), 200.), bar(day("2026-07-02"), 201.)]);
         if case == "unreadable" {
-            f.write("symbol-lifecycle.json", "{broken");
+            f.write("shared/catalog/kr/symbol-lifecycle.json", "{broken");
         } else {
-            f.write("symbol-lifecycle.json", &json!({
+            f.write("shared/catalog/kr/symbol-lifecycle.json", &json!({
                 "schema_version":1, "updated_at":"2026-07-02T00:00:00Z", "symbols": {
                     "005930":{"code":"005930","generations":[{
                         "generation":1,"name":"fixture","market":"KOSPI","etf_gubun":"0",

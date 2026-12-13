@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use flate2::read::DeflateDecoder;
@@ -118,12 +118,30 @@ fn same_identity(left: &DomesticLifecycleGeneration, right: &DomesticMasterSymbo
         && left.is_spac == right.is_spac
 }
 
+const DOMESTIC_CATALOG_DIR: &str = "shared/catalog/kr";
+const LIFECYCLE_LEDGER_FILE: &str = "symbol-lifecycle.json";
+
+/// Canonical KR `symbols.json` location under a data root.
+pub(crate) fn domestic_symbols_path(data_root: &str) -> PathBuf {
+    Path::new(data_root).join(DOMESTIC_CATALOG_DIR).join("symbols.json")
+}
+
+/// The lifecycle ledger always sits beside its `symbols.json`.
+fn lifecycle_ledger_beside(symbols_path: &Path) -> PathBuf {
+    symbols_path.with_file_name(LIFECYCLE_LEDGER_FILE)
+}
+
+/// Single canonical KR lifecycle ledger path; both the writer and the reader use it.
+pub(crate) fn domestic_lifecycle_ledger_path(data_root: &str) -> PathBuf {
+    lifecycle_ledger_beside(&domestic_symbols_path(data_root))
+}
+
 fn update_lifecycle_ledger(
     path: &Path,
     symbols: &[DomesticMasterSymbol],
     observed_at: &str,
 ) -> Result<()> {
-    let lifecycle_path = path.with_file_name("symbol-lifecycle.json");
+    let lifecycle_path = lifecycle_ledger_beside(path);
     let mut ledger = match std::fs::read_to_string(&lifecycle_path) {
         Ok(text) => serde_json::from_str::<DomesticLifecycleLedger>(&text)
             .with_context(|| format!("parse {}", lifecycle_path.display()))?,
@@ -276,7 +294,7 @@ pub fn point_in_time_membership_evidence(
         .and_hms_opt(23, 59, 59)
         .context("invalid membership end time")?
         .and_utc();
-    let path = Path::new(data_root).join("symbol-lifecycle.json");
+    let path = domestic_lifecycle_ledger_path(data_root);
     let ledger = match std::fs::read_to_string(&path) {
         Ok(text) => Some(
             serde_json::from_str::<DomesticLifecycleLedger>(&text)
@@ -303,7 +321,7 @@ pub fn point_in_time_membership_evidence(
             anyhow::bail!("unsupported or empty KRX official membership evidence");
         }
     }
-    let catalog_path=Path::new(data_root).join("shared/catalog/kr/symbols.json");
+    let catalog_path=domestic_symbols_path(data_root);
     let current_master_codes=match std::fs::read_to_string(&catalog_path) {
         Ok(text)=>serde_json::from_str::<Vec<DomesticMasterSymbol>>(&text)
             .with_context(||format!("parse {}",catalog_path.display()))?,
@@ -1192,13 +1210,77 @@ mod tests {
     }
 
     #[test]
+    fn written_lifecycle_ledger_is_read_back_by_membership_evidence() {
+        let fixture_dir = crate::test_temp::TestTempDir::new("symbol_lifecycle_roundtrip");
+        let dir = fixture_dir.to_path_buf();
+        let root = dir.to_str().unwrap();
+        let symbols_path = domestic_symbols_path(root);
+        std::fs::create_dir_all(symbols_path.parent().unwrap()).unwrap();
+        update_lifecycle_ledger(
+            &symbols_path,
+            &[lifecycle_row("000001", "첫회사", "KOSPI")],
+            "2026-01-01T00:00:00+00:00",
+        )
+        .unwrap();
+        assert!(domestic_lifecycle_ledger_path(root).is_file());
+        let evidence = point_in_time_membership_evidence(
+            root,
+            &["000001".to_string()],
+            "2026-01-02",
+            "2026-01-31",
+            "strict",
+        )
+        .unwrap();
+        assert_ne!(evidence[0].status, "ledger_unavailable", "{:?}", evidence[0]);
+        assert_eq!(evidence[0].status, "verified");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn official_ledger_coexists_with_lifecycle_ledger_at_canonical_path() {
+        let fixture_dir = crate::test_temp::TestTempDir::new("symbol_lifecycle_official");
+        let dir = fixture_dir.to_path_buf();
+        let root = dir.to_str().unwrap();
+        let symbols_path = domestic_symbols_path(root);
+        std::fs::create_dir_all(symbols_path.parent().unwrap()).unwrap();
+        // Only lifecycle-backed cases depend on the ledger path.
+        update_lifecycle_ledger(
+            &symbols_path,
+            &[lifecycle_row("000001", "첫회사", "KOSPI"), lifecycle_row("000020", "일반주", "KOSPI")],
+            "2026-01-01T00:00:00+00:00",
+        )
+        .unwrap();
+        let official_dir = Path::new(root).join("operations/repair-ledger");
+        std::fs::create_dir_all(&official_dir).unwrap();
+        std::fs::write(
+            official_dir.join("krx-official-membership.json"),
+            r#"{"schema_version":1,"source":"fixture-krx","global_last_day":"20260130",
+            "trading_days":["20260102","20260130"],
+            "symbols":{"000020":{"first_day":"20260102","last_day":"20260130"}}}"#,
+        )
+        .unwrap();
+        let check = |symbol: &str, start: &str, end: &str| {
+            point_in_time_membership_evidence(root, &[symbol.to_string()], start, end, "strict")
+                .unwrap()
+                .remove(0)
+        };
+        let inside = check("000020", "2026-01-02", "2026-01-30");
+        assert_eq!(inside.status, "verified_official", "{inside:?}");
+        let not_in_official = check("000001", "2026-01-02", "2026-01-30");
+        assert_eq!(not_in_official.status, "verified", "{not_in_official:?}");
+        let after_global_last_day = check("000020", "2026-02-02", "2026-02-27");
+        assert_eq!(after_global_last_day.status, "verified", "{after_global_last_day:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn point_in_time_membership_is_advisory_without_proof() {
         let fixture_dir = crate::test_temp::TestTempDir::new("symbol_lifecycle_pit");
         let dir = fixture_dir.to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         update_lifecycle_ledger(
-            &dir.join("symbols.json"),
+            &{let p=domestic_symbols_path(dir.to_str().unwrap());std::fs::create_dir_all(p.parent().unwrap()).unwrap();p},
             &[lifecycle_row("000001", "첫회사", "KOSPI")],
             "2026-01-01T00:00:00+00:00",
         )
@@ -1413,7 +1495,8 @@ mod us_membership_tests {
     fn us_never_opens_kr_ledgers_and_corrupt_us_map_is_an_error() {
         let (_root, dr) = seeded_root(vec![proven("ZZOK", None, None)]);
         let kr = Path::new(&dr);
-        std::fs::write(kr.join("symbol-lifecycle.json"), "{broken").unwrap();
+        std::fs::create_dir_all(kr.join("shared/catalog/kr")).unwrap();
+        std::fs::write(domestic_lifecycle_ledger_path(&dr), "{broken").unwrap();
         std::fs::create_dir_all(kr.join("operations/repair-ledger")).unwrap();
         std::fs::write(kr.join("operations/repair-ledger/krx-official-membership.json"), "{broken").unwrap();
         std::fs::create_dir_all(kr.join("shared/catalog/kr")).unwrap();
