@@ -186,6 +186,11 @@ func saveStrategy(d *Deps, id, source string, expected *string) (savedStrategy, 
 		if expected == nil || strategySHA(string(previous)) != *expected {
 			return savedStrategy{}, storeError(409, "STRATEGY_CONFLICT", "다른 곳에서 바뀐 전략입니다. 다시 불러오거나 새 이름으로 저장해 주세요.")
 		}
+		if string(previous) != source {
+			if err = snapshotStrategyLocked(d, id, previous); err != nil {
+				return savedStrategy{}, err
+			}
+		}
 	} else if expected != nil {
 		return savedStrategy{}, storeError(409, "STRATEGY_CONFLICT", "저장된 전략을 찾을 수 없습니다. 다시 불러오거나 새 이름으로 저장해 주세요.")
 	}

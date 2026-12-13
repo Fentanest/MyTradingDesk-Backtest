@@ -145,6 +145,7 @@ func RegisterStrategies(g fiber.Router, d *Deps) {
 	})
 
 	g.Put("/:id/yaml", putStrategyYAML(d))
+	registerStrategyHistory(g, d)
 
 	g.Get("/:id/yaml", func(c *fiber.Ctx) error {
 		id := c.Params("id")
