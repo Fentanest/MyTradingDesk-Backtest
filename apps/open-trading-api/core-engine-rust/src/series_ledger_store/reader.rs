@@ -104,10 +104,60 @@ fn decode_root_pair(
     }
     Ok(decoded)
 }
+/// Content-addressed decode cache with a strict entry-count AND byte-sum bound
+/// (LRU eviction). Entries are only decoded bytes of SHA-256-verified files;
+/// validation and budget reservations always re-run on the caller.
+pub(crate) struct DecodeCache<T> {
+    entries: Vec<(String, std::sync::Arc<T>, usize)>,
+    total_bytes: usize,
+}
+impl<T> DecodeCache<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+    fn get(&mut self, key: &str) -> Option<std::sync::Arc<T>> {
+        let index = self.entries.iter().position(|e| e.0 == key)?;
+        let entry = self.entries.remove(index);
+        let value = entry.1.clone();
+        self.entries.push(entry);
+        Some(value)
+    }
+    fn insert(
+        &mut self,
+        key: &str,
+        value: std::sync::Arc<T>,
+        bytes: usize,
+        max_entries: usize,
+        byte_cap: usize,
+    ) {
+        if bytes > byte_cap {
+            return;
+        }
+        if let Some(index) = self.entries.iter().position(|e| e.0 == key) {
+            self.total_bytes -= self.entries.remove(index).2;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= max_entries || self.total_bytes + bytes > byte_cap)
+        {
+            self.total_bytes -= self.entries.remove(0).2;
+        }
+        self.total_bytes += bytes;
+        self.entries.push((key.to_owned(), value, bytes));
+    }
+}
+pub(crate) type PageCache = DecodeCache<(MetadataPageV2, usize)>;
+pub(crate) type CoordinateCache = DecodeCache<(CoordinateEnvelopeV2, usize)>;
 const PAGE_CACHE_ENTRIES: usize = 64;
-pub(crate) struct PageCacheEntry {
-    sha256: String,
-    decoded: std::sync::Arc<(MetadataPageV2, usize)>,
+const COORDINATE_CACHE_ENTRIES: usize = 16;
+const COORDINATE_CACHE_BYTES_MAX: usize = 4 * 1024 * 1024;
+fn page_cache_byte_cap(h: &StoreHandle) -> usize {
+    (h.caps.max_metadata_lock_pin_cache_bytes / 4).max(1)
+}
+fn coordinate_cache_byte_cap(h: &StoreHandle) -> usize {
+    (h.caps.max_hot_transient_bytes / 4).min(COORDINATE_CACHE_BYTES_MAX)
 }
 /// Decode (never validate) a page, reusing a prior decode of the exact same
 /// SHA-256-verified bytes. Identity validation always re-runs on the caller.
@@ -115,50 +165,38 @@ fn decode_page_cached(
     h: &StoreHandle,
     raw: &paths::ReadFile,
 ) -> Result<std::sync::Arc<(MetadataPageV2, usize)>> {
-    if let Ok(cache) = h.page_cache.lock() {
-        if let Some(entry) = cache.iter().find(|entry| entry.sha256 == raw.sha256) {
-            return Ok(entry.decoded.clone());
+    if let Ok(mut cache) = h.page_cache.lock() {
+        if let Some(hit) = cache.get(&raw.sha256) {
+            return Ok(hit);
         }
     }
     let decoded = std::sync::Arc::new(decode_page(&raw.bytes, &h.caps)?);
     if let Ok(mut cache) = h.page_cache.lock() {
-        if cache.len() >= PAGE_CACHE_ENTRIES {
-            cache.remove(0);
-        }
-        cache.push(PageCacheEntry {
-            sha256: raw.sha256.clone(),
-            decoded: decoded.clone(),
-        });
+        cache.insert(&raw.sha256, decoded.clone(), decoded.1, PAGE_CACHE_ENTRIES, page_cache_byte_cap(h));
     }
     Ok(decoded)
 }
-pub(crate) struct CoordinateCacheEntry {
-    sha256: String,
-    decoded: std::sync::Arc<(CoordinateEnvelopeV2, usize)>,
-}
-/// Decode (never validate) a coordinate envelope, reusing a prior decode of the
-/// exact same SHA-256-verified bytes. Validation and the transient memory
-/// reservation always re-run on the caller.
+/// Decode (never validate) a coordinate envelope; same contract as pages.
 fn decode_coordinate_cached(
     h: &StoreHandle,
     raw: &paths::ReadFile,
 ) -> Result<std::sync::Arc<(CoordinateEnvelopeV2, usize)>> {
-    if let Ok(cache) = h.coordinate_cache.lock() {
-        if let Some(entry) = cache.iter().find(|entry| entry.sha256 == raw.sha256) {
-            return Ok(entry.decoded.clone());
+    if let Ok(mut cache) = h.coordinate_cache.lock() {
+        if let Some(hit) = cache.get(&raw.sha256) {
+            return Ok(hit);
         }
     }
     let mut caps = h.caps.clone();
     caps.max_hot_transient_bytes = caps.max_hot_transient_bytes.min(h.transient.remaining());
     let decoded = std::sync::Arc::new(decode_coordinate(&raw.bytes, &caps)?);
     if let Ok(mut cache) = h.coordinate_cache.lock() {
-        if cache.len() >= PAGE_CACHE_ENTRIES {
-            cache.remove(0);
-        }
-        cache.push(CoordinateCacheEntry {
-            sha256: raw.sha256.clone(),
-            decoded: decoded.clone(),
-        });
+        cache.insert(
+            &raw.sha256,
+            decoded.clone(),
+            decoded.1,
+            COORDINATE_CACHE_ENTRIES,
+            coordinate_cache_byte_cap(h),
+        );
     }
     Ok(decoded)
 }
@@ -1161,4 +1199,37 @@ fn listing_bytes(e: &ListingEntry) -> usize {
         + e.symbol.len()
         + e.timeframe.len()
         + eligibility_bytes(&e.eligibility)
+}
+
+#[cfg(test)]
+mod bt122_cache_tests {
+    use super::DecodeCache;
+    use std::sync::Arc;
+
+    #[test]
+    fn bt122_decode_cache_enforces_byte_sum_and_entry_bounds_with_lru() {
+        let mut cache = DecodeCache::<u8>::new();
+        // 10-byte cap: three 4-byte entries cannot coexist.
+        cache.insert("a", Arc::new(1), 4, 64, 10);
+        cache.insert("b", Arc::new(2), 4, 64, 10);
+        assert!(cache.get("a").is_some()); // a is now most recent
+        cache.insert("c", Arc::new(3), 4, 64, 10);
+        assert!(cache.total_bytes <= 10);
+        assert!(cache.get("b").is_none(), "oldest (b) evicted first");
+        assert!(cache.get("a").is_some() && cache.get("c").is_some());
+        // An entry larger than the cap is never cached and evicts nothing.
+        cache.insert("huge", Arc::new(9), 11, 64, 10);
+        assert!(cache.get("huge").is_none());
+        assert_eq!(cache.entries.len(), 2);
+        // Entry-count bound.
+        let mut small = DecodeCache::<u8>::new();
+        for i in 0..5u8 {
+            small.insert(&i.to_string(), Arc::new(i), 1, 3, 100);
+        }
+        assert_eq!(small.entries.len(), 3);
+        assert_eq!(small.total_bytes, 3);
+        // Re-insert of the same key does not double count.
+        small.insert("4", Arc::new(4), 1, 3, 100);
+        assert_eq!(small.total_bytes, 3);
+    }
 }

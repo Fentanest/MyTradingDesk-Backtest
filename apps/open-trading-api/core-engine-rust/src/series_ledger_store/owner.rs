@@ -139,9 +139,9 @@ pub struct StoreHandle {
     /// Latest SHA-256-verified decoded ACTIVE/root pair (content addressed).
     pub(crate) root_cache: Mutex<Option<reader::RootCacheEntry>>,
     /// Recent SHA-256-verified decoded metadata pages (content addressed).
-    pub(crate) page_cache: Mutex<Vec<reader::PageCacheEntry>>,
+    pub(crate) page_cache: Mutex<reader::PageCache>,
     /// Recent SHA-256-verified decoded coordinate envelopes (content addressed).
-    pub(crate) coordinate_cache: Mutex<Vec<reader::CoordinateCacheEntry>>,
+    pub(crate) coordinate_cache: Mutex<reader::CoordinateCache>,
     pub(crate) metadata: Arc<Budget>,
     pub(crate) transient: Arc<Budget>,
     pub(crate) parse: Mutex<()>,
@@ -292,8 +292,8 @@ impl StoreHandle {
             active_commits: Mutex::new(HashMap::new()),
             active_commits_changed: std::sync::Condvar::new(),
             root_cache: Mutex::new(None),
-            page_cache: Mutex::new(Vec::new()),
-            coordinate_cache: Mutex::new(Vec::new()),
+            page_cache: Mutex::new(reader::DecodeCache::new()),
+            coordinate_cache: Mutex::new(reader::DecodeCache::new()),
             metadata,
             transient: Budget::new(caps.max_hot_transient_bytes),
             parse: Mutex::new(()),

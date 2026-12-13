@@ -763,6 +763,7 @@ pub(crate) fn check_readable_with_csv_sha(
     {
         if let Some(root) = store.parent().and_then(Path::to_str) {
             let c = coordinate(root, path)?;
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             let mut attempt = || -> Result<()> {
                 if let Some(owner) = read_owner(root, &c)? {
                     check_transaction_data_with_csv_sha_inner(
@@ -790,7 +791,10 @@ pub(crate) fn check_readable_with_csv_sha(
                 // following commit cannot slip into a polling gap). Anything
                 // still transient goes through the single bounded backoff.
                 if let Ok(owner) = StoreHandle::for_registered_root(Path::new(root)) {
-                    owner.wait_active_commit_clear(&c, std::time::Duration::from_secs(2));
+                    owner.wait_active_commit_clear(
+                        &c,
+                        wait_deadline.saturating_duration_since(std::time::Instant::now()),
+                    );
                 }
                 attempt()
             })?;
@@ -2044,7 +2048,8 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
             if e.downcast_ref::<StoreError>()
                 .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy)
             {
-                if !owner.projection_pending(&c) {
+                // Runtime scans (kis_reimport, by_id_migration, ...) never latch.
+                if context == RecoveryContext::Startup && !owner.projection_pending(&c) {
                     owner.set_projection_pending(&c, Some("generation_busy"));
                 }
                 continue;
@@ -4774,6 +4779,118 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(1500), "inactive pending waited");
     }
 
+    fn bt122_pending_reason(owner: &StoreHandle, c: &str) -> Option<String> {
+        owner.audit_recovery_snapshot().unwrap().1.get(c).cloned()
+    }
+
+    #[test]
+    fn bt122_latch_branch_only_for_startup_and_never_over_damage() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        let wal = wal_path(&root, &c);
+        // (a) runtime pre-check (latch=false): busy surfaces, nothing latched.
+        BT122_BUSY_ONCE.with(|slot| slot.set(true));
+        {
+            let permit = owner.try_new_write().unwrap();
+            let error = ensure_new_wal_ready(&permit, &root, &c).unwrap_err();
+            assert!(is_generation_busy(&error), "{error:#}");
+        }
+        assert!(!BT122_BUSY_ONCE.with(|slot| slot.get()), "latch branch not reached");
+        assert_eq!(bt122_pending_reason(&owner, &c), None);
+        // (b) runtime recovery scan: never latches.
+        BT122_BUSY_ONCE.with(|slot| slot.set(true));
+        {
+            let permit = owner.try_new_write().unwrap();
+            let _ = recover_new_wal(&root, &permit, None, RecoveryContext::Runtime);
+        }
+        assert!(!BT122_BUSY_ONCE.with(|slot| slot.get()), "runtime scan did not reach the branch");
+        assert_eq!(bt122_pending_reason(&owner, &c), None);
+        // (c) startup (latch=true): latches a healthy coordinate ...
+        BT122_BUSY_ONCE.with(|slot| slot.set(true));
+        {
+            let permit = owner.try_new_write().unwrap();
+            let error = recover_new_coordinate(&root, &c, &permit, &wal, true).unwrap_err();
+            assert!(is_generation_busy(&error), "{error:#}");
+        }
+        assert_eq!(bt122_pending_reason(&owner, &c).as_deref(), Some("generation_busy"));
+        // ... but never overwrites an existing damage reason.
+        for reason in ["evidence_conflict", "recovery_conflict"] {
+            owner.set_projection_pending(&c, Some(reason));
+            BT122_BUSY_ONCE.with(|slot| slot.set(true));
+            {
+                let permit = owner.try_new_write().unwrap();
+                let error = recover_new_coordinate(&root, &c, &permit, &wal, true).unwrap_err();
+                assert!(is_generation_busy(&error), "{error:#}");
+            }
+            assert_eq!(bt122_pending_reason(&owner, &c).as_deref(), Some(reason));
+        }
+        owner.set_projection_pending(&c, None);
+    }
+
+    #[test]
+    fn bt122_warm_decode_caches_still_fail_closed_on_one_byte_tamper() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        check_readable(&path).unwrap(); // warm root + page + coordinate caches
+        owner.try_read_view().unwrap().coordinate(&c).unwrap();
+        let view = owner.try_read_view().unwrap();
+        let ns = Path::new(&root).join(crate::series_ledger_store::paths::NAMESPACE);
+        let entry = view.metadata_entry(&c).unwrap().unwrap();
+        let referenced = [
+            ("root", vec![view.active().unwrap().metadata_root_ref.clone()]),
+            (
+                "page",
+                view.root()
+                    .unwrap()
+                    .pages
+                    .iter()
+                    .filter(|p| p.bucket == crate::candle_csv::sha(c.as_bytes())[..2])
+                    .map(|p| p.path.clone())
+                    .collect(),
+            ),
+            ("coordinate", vec![entry.payload_ref.clone()]),
+        ];
+        drop(view);
+        for (kind, refs) in referenced {
+            assert!(!refs.is_empty(), "no {kind} files");
+            for file in refs.iter().map(|r| ns.join(r)) {
+                let original = fs::read(&file).unwrap();
+                let mut bad = original.clone();
+                bad[0] ^= 0x01;
+                fs::write(&file, &bad).unwrap();
+                let result = (|| -> Result<()> {
+                    check_readable(&path)?;
+                    owner.try_read_view()?.coordinate(&c)?;
+                    Ok(())
+                })();
+                fs::write(&file, &original).unwrap();
+                let error = result.expect_err(&format!("tampered {kind} file read as healthy"));
+                assert!(!is_transient_read_contention(&error), "{kind}: {error:#}");
+            }
+        }
+        check_readable(&path).unwrap();
+    }
+
+    #[test]
+    fn bt122_warm_cache_hits_still_charge_the_budgets() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        check_readable(&path).unwrap();
+        let view = owner.try_read_view().unwrap();
+        view.coordinate(&c).unwrap(); // warm page + coordinate caches
+        {
+            let _all = owner.metadata.reserve(owner.metadata.remaining()).unwrap();
+            let error = owner.try_read_view().err().unwrap();
+            assert_eq!(error.kind, ErrorKind::CapacityExceeded);
+        }
+        {
+            let _all = owner.transient.reserve(owner.transient.remaining()).unwrap();
+            let error = view.coordinate(&c).err().unwrap();
+            assert_eq!(error.kind, ErrorKind::CapacityExceeded);
+        }
+        owner.try_read_view().unwrap().coordinate(&c).unwrap();
+    }
+
     #[test]
     fn bt122_real_wal_and_csv_corruption_still_fail_closed_immediately() {
         let (_fixture, _owner, root, path) = bt122_committed_store();
@@ -5021,7 +5138,13 @@ fn recover_new_wal(
                     {
                         skipped = true;
                     } else {
-                        match recover_new_coordinate(root, &c, permit, &path, true) {
+                        match recover_new_coordinate(
+                            root,
+                            &c,
+                            permit,
+                            &path,
+                            context == RecoveryContext::Startup,
+                        ) {
                             Ok(status) => verified = status == ProjectionCheck::Satisfied,
                             Err(error)
                                 if error.downcast_ref::<StoreError>().is_some_and(|cause| {
@@ -5130,6 +5253,13 @@ fn validate_recovery_scope(root: &str, c: &str, permit: &NewWritePermit, wal: &P
     result
 }
 
+#[cfg(test)]
+thread_local! {
+    /// One-shot `GenerationBusy` injected after scope validation, i.e. exactly
+    /// inside the latch branch of `recover_new_coordinate`.
+    static BT122_BUSY_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn recover_new_coordinate(
     root: &str,
     c: &str,
@@ -5140,6 +5270,10 @@ fn recover_new_coordinate(
     crate::candle_store::period_reset::check_ready(root, c)?;
     validate_recovery_scope(root, c, permit, wal)?;
     let result = current_recovery_view(permit).and_then(|current| {
+        #[cfg(test)]
+        if BT122_BUSY_ONCE.with(|slot| slot.replace(false)) {
+            return Err(StoreError::new(ErrorKind::GenerationBusy, "parser occupied").into());
+        }
         let fresh = current.as_ref().unwrap_or(permit.view());
         new_projection_from_wal(root, c, fresh, wal, Some(permit))
     });
