@@ -251,9 +251,34 @@ pub(crate) fn is_pre_commit_generation_busy(error: &anyhow::Error) -> bool {
 }
 
 fn is_generation_busy(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<StoreError>()
-        .is_some_and(|e| e.kind == ErrorKind::GenerationBusy)
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<StoreError>()
+            .is_some_and(|e| e.kind == ErrorKind::GenerationBusy)
+    })
+}
+
+/// Typed transient contention only: a busy parser/generation or an active
+/// in-process projection. Real damage never matches.
+pub(crate) fn is_transient_read_contention(error: &anyhow::Error) -> bool {
+    is_generation_busy(error)
+        || error
+            .chain()
+            .any(|cause| cause.downcast_ref::<TransientRecoveryPending>().is_some())
+}
+
+/// Single-layer bounded retry of transient read contention, sharing the
+/// `READ_VIEW_BUSY_BACKOFF_MS` contract. Any other error returns immediately.
+fn retry_transient_read_contention<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    for delay_ms in READ_VIEW_BUSY_BACKOFF_MS {
+        match f() {
+            Err(error) if is_transient_read_contention(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    f()
 }
 
 fn is_capacity_exceeded(error: &anyhow::Error) -> bool {
@@ -288,8 +313,30 @@ impl std::fmt::Display for TransientRecoveryPending {
 
 impl std::error::Error for TransientRecoveryPending {}
 
+/// Sampled before a read begins; `torn` then proves whether a commit on exactly
+/// this coordinate was active, started, or finished during the read.
+struct ReadStamp {
+    active: bool,
+    seq: u64,
+}
+impl ReadStamp {
+    fn sample(owner: &StoreHandle, c: &str) -> Self {
+        let seq = owner.coordinate_commit_seq(c);
+        Self {
+            active: is_active_projection_pending(owner, c),
+            seq,
+        }
+    }
+    fn torn(&self, owner: &StoreHandle, c: &str) -> bool {
+        self.active
+            || is_active_projection_pending(owner, c)
+            || owner.coordinate_commit_seq(c) != self.seq
+    }
+}
+
 fn is_active_projection_pending(owner: &StoreHandle, c: &str) -> bool {
-    owner.is_commit_active(c) || owner.coordinate_projection_busy(c)
+    owner.is_commit_active(c)
+        || owner.coordinate_projection_busy(c)
 }
 
 fn retry_store_busy<T>(
@@ -694,8 +741,11 @@ fn check_commit_readable_new(permit: &NewWritePermit, root: &str, c: &str) -> Re
     let check = (|| -> Result<()> {
         crate::candle_store::period_reset::check_ready(root, c)?;
         permit.handle().check_startup_write()?;
+        // Sample activity before the pending flag: a commit that finishes in
+        // between must not turn a transient state into recovery damage.
+        let stamp = ReadStamp::sample(permit.handle(), c);
         if permit.handle().projection_pending(c) {
-            if is_active_projection_pending(permit.handle(), c) {
+            if stamp.torn(permit.handle(), c) {
                 return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                     "recovery_pending: {c}"
                 ))));
@@ -726,7 +776,7 @@ pub(crate) fn check_readable(path: &Path) -> Result<()> {
 /// WAL and ledger evidence are still read and checked against that image.
 pub(crate) fn check_readable_with_csv_sha(
     path: &Path,
-    csv_sha: impl FnOnce(&Path) -> Result<Option<String>>,
+    mut csv_sha: impl FnMut(&Path) -> Result<Option<String>>,
 ) -> Result<()> {
     if let Some(store) = path
         .ancestors()
@@ -734,15 +784,41 @@ pub(crate) fn check_readable_with_csv_sha(
     {
         if let Some(root) = store.parent().and_then(Path::to_str) {
             let c = coordinate(root, path)?;
-            if let Some(owner) = read_owner(root, &c)? {
-                check_transaction_data_with_csv_sha_inner(
-                    root,
-                    &c,
-                    &owner.try_read_view()?,
-                    csv_sha,
-                    false,
-                )?;
-            }
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut attempt = || -> Result<()> {
+                if let Some(owner) = read_owner(root, &c)? {
+                    check_transaction_data_with_csv_sha_inner(
+                        root,
+                        &c,
+                        &owner.try_read_view()?,
+                        &mut csv_sha,
+                        false,
+                    )?;
+                }
+                Ok(())
+            };
+            retry_transient_read_contention(|| {
+                let result = attempt();
+                let pending = result.as_ref().err().is_some_and(|error| {
+                    error
+                        .chain()
+                        .any(|cause| cause.downcast_ref::<TransientRecoveryPending>().is_some())
+                });
+                if !pending {
+                    return result;
+                }
+                // An in-process commit on this coordinate is running: wait for
+                // its completion event and re-verify at once (no sleep, so a
+                // following commit cannot slip into a polling gap). Anything
+                // still transient goes through the single bounded backoff.
+                if let Ok(owner) = StoreHandle::for_registered_root(Path::new(root)) {
+                    owner.wait_active_commit_clear(
+                        &c,
+                        wait_deadline.saturating_duration_since(std::time::Instant::now()),
+                    );
+                }
+                attempt()
+            })?;
         }
     }
     Ok(())
@@ -793,8 +869,11 @@ pub(crate) fn check_readable_with_reusable_view(
         return Ok(());
     };
     owner.check_startup_write()?;
+    // Sample activity before the pending flag: a commit that finishes in
+    // between must not turn a transient state into recovery damage.
+    let stamp = ReadStamp::sample(owner, &c);
     if owner.projection_pending(&c) {
-        if is_active_projection_pending(owner, &c) {
+        if stamp.torn(owner, &c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: {c}"
             ))));
@@ -835,8 +914,11 @@ fn read_owner(root: &str, c: &str) -> Result<Option<std::sync::Arc<StoreHandle>>
         Err(e) => return Err(e.into()),
     };
     owner.check_startup_write()?;
+    // Sample activity before the pending flag: a commit that finishes in
+    // between must not turn a transient state into recovery damage.
+    let stamp = ReadStamp::sample(&owner, c);
     if owner.projection_pending(c) {
-        if is_active_projection_pending(&owner, c) {
+        if stamp.torn(&owner, c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: {c}"
             ))));
@@ -865,6 +947,9 @@ fn check_transaction_data_with_csv_sha_inner(
     csv_sha: impl FnOnce(&Path) -> Result<Option<String>>,
     retry_busy: bool,
 ) -> Result<()> {
+    // Sampled before any WAL/receipt read so a commit finishing mid-check is
+    // still recognised as contention rather than damage.
+    let stamp = ReadStamp::sample(view.handle(), c);
     let wal = wal_path(root, c);
     if !wal.try_exists()? {
         // Missing WAL is allowed. A present receipt still cannot contradict
@@ -872,13 +957,18 @@ fn check_transaction_data_with_csv_sha_inner(
         if view.selection() == StoreSelection::New {
             if let Some(verified) = verified_coordinate_receipt(view, c, retry_busy)? {
                 if let Some(receipt) = &verified.receipt {
-                    anyhow::ensure!(
-                        verified.receipt_binding
-                            == crate::series_ledger_store::reader::ReceiptBinding::Bound,
-                        "recovery_conflict: ledger digest mismatch for {c}"
-                    );
+                    if verified.receipt_binding
+                        != crate::series_ledger_store::reader::ReceiptBinding::Bound
+                    {
+                        if stamp.torn(view.handle(), c) {
+                            return Err(anyhow::Error::new(TransientRecoveryPending(format!(
+                                "recovery_pending: commit during read for {c}"
+                            ))));
+                        }
+                        bail!("recovery_conflict: ledger digest mismatch for {c}");
+                    }
                     if csv_sha(&canonical(root, c)?)?.as_deref() != Some(receipt.new_sha.as_str()) {
-                        if is_active_projection_pending(view.handle(), c) {
+                        if stamp.torn(view.handle(), c) {
                             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                                 "recovery_pending: active projection in progress for {c}"
                             ))));
@@ -893,21 +983,28 @@ fn check_transaction_data_with_csv_sha_inner(
     let state = match startup::transaction(&wal, view)? {
         startup::Decoded::Complete(state) => state,
         startup::Decoded::Missing => {
-            if is_active_projection_pending(view.handle(), c) {
+            if stamp.torn(view.handle(), c) {
                 return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                     "recovery_pending: incomplete WAL for {c}"
                 ))));
             }
             bail!("recovery_pending: incomplete WAL for {c}");
         }
-        startup::Decoded::Conflict => bail!("recovery_conflict: damaged WAL for {c}"),
+        startup::Decoded::Conflict => {
+            if stamp.torn(view.handle(), c) {
+                return Err(anyhow::Error::new(TransientRecoveryPending(format!(
+                    "recovery_pending: commit during read for {c}"
+                ))));
+            }
+            bail!("recovery_conflict: damaged WAL for {c}");
+        }
     };
     let Some(Record::Prepare { coordinate: stored, tx_id, new_sha, old_sha, .. }) = &state.prepare else {
         return Ok(());
     };
     anyhow::ensure!(stored == c, "recovery_conflict: WAL coordinate mismatch for {c}");
     if !(state.replacement_aborted || (state.committed && state.applied && state.last_applied)) {
-        if is_active_projection_pending(view.handle(), c) {
+        if stamp.torn(view.handle(), c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: unapplied WAL for {c}"
             ))));
@@ -916,7 +1013,7 @@ fn check_transaction_data_with_csv_sha_inner(
     }
     let expected = if state.replacement_aborted { old_sha.as_deref() } else { Some(new_sha.as_str()) };
     if csv_sha(&canonical(root, c)?)?.as_deref() != expected {
-        if is_active_projection_pending(view.handle(), c) {
+        if stamp.torn(view.handle(), c) {
             return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                 "recovery_pending: active projection in progress for {c}"
             ))));
@@ -933,7 +1030,7 @@ fn check_transaction_data_with_csv_sha_inner(
                     && receipt.tx_id == *tx_id
                     && receipt.new_sha == *new_sha;
                 if !satisfied {
-                    if is_active_projection_pending(view.handle(), c) {
+                    if stamp.torn(view.handle(), c) {
                         return Err(anyhow::Error::new(TransientRecoveryPending(format!(
                             "recovery_pending: active projection in progress for {c}"
                         ))));
@@ -1554,7 +1651,7 @@ fn ensure_new_wal_ready(permit: &NewWritePermit, root: &str, coordinate: &str) -
         let current = current_recovery_view(permit)?;
         return check_transaction_data(root, coordinate, current.as_ref().unwrap_or(permit.view()));
     }
-    let projection = recover_new_coordinate(root, coordinate, permit, &wal)?;
+    let projection = recover_new_coordinate(root, coordinate, permit, &wal, false)?;
     match projection {
         ProjectionCheck::Satisfied => Ok(()),
         status => bail!(
@@ -1984,7 +2081,10 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
             if e.downcast_ref::<StoreError>()
                 .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy)
             {
-                owner.set_projection_pending(&c, Some("generation_busy"));
+                // Runtime scans (kis_reimport, by_id_migration, ...) never latch.
+                if context == RecoveryContext::Startup && !owner.projection_pending(&c) {
+                    owner.set_projection_pending(&c, Some("generation_busy"));
+                }
                 continue;
             }
             if is_storage_error(&e) {
@@ -4576,6 +4676,310 @@ mod tests {
                 .context(PreCommitGenerationBusy("corrupt".into()));
         assert!(!is_pre_commit_generation_busy(&non_busy));
     }
+
+    fn bt122_committed_store() -> (impl Drop, std::sync::Arc<StoreHandle>, String, PathBuf) {
+        let (fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = series(&root);
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows).unwrap();
+        }
+        VERIFIED_COORDINATE_RECEIPTS.lock().unwrap().clear();
+        (fixture, owner, root, path)
+    }
+
+    #[test]
+    fn bt122_check_readable_and_csv_read_absorb_transient_parser_occupied() {
+        let (_fixture, owner, _root, path) = bt122_committed_store();
+        check_readable(&path).unwrap();
+        for single in [true, false] {
+            let locked = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let holder = {
+                let owner = owner.clone();
+                let locked = locked.clone();
+                std::thread::spawn(move || {
+                    let parser = owner.parse.lock().unwrap();
+                    locked.wait();
+                    std::thread::sleep(Duration::from_millis(10));
+                    drop(parser);
+                })
+            };
+            locked.wait();
+            if single {
+                check_readable(&path).unwrap();
+            } else {
+                assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 1);
+            }
+            holder.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn bt122_persistent_parser_occupied_is_not_misclassified_as_recovery_conflict() {
+        let (_fixture, owner, _root, path) = bt122_committed_store();
+        let _parser = owner.parse.lock().unwrap();
+        let started = Instant::now();
+        let error = crate::candle_csv::read(&path).unwrap_err();
+        let chain = format!("{error:#}");
+        assert!(
+            !chain.contains("recovery_conflict") && !chain.contains("isolated CSV"),
+            "transient busy was misclassified: {chain}"
+        );
+        assert!(is_generation_busy(&error), "{chain}");
+        assert!(is_transient_read_contention(&error));
+        // One bounded layer only: 10+20+40 ms of backoff, never multiplied.
+        assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn bt122_runtime_precheck_busy_never_latches_pending_on_healthy_coordinate() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        let permit = owner.try_new_write().unwrap();
+        {
+            let _parser = owner.parse.lock().unwrap();
+            let error = ensure_new_wal_ready(&permit, &root, &c).unwrap_err();
+            assert!(is_generation_busy(&error), "{error:#}");
+        }
+        assert!(!owner.projection_pending(&c), "busy pre-check latched pending");
+        check_readable(&path).unwrap();
+        assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bt122_busy_never_overwrites_existing_damage_reason() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        let wal = wal_path(&root, &c);
+        for reason in ["evidence_conflict", "recovery_conflict"] {
+            owner.set_projection_pending(&c, Some(reason));
+            let permit = owner.try_new_write().unwrap();
+            {
+                let _parser = owner.parse.lock().unwrap();
+                for latch in [false, true] {
+                    let error = recover_new_coordinate(&root, &c, &permit, &wal, latch).err();
+                    assert!(error.as_ref().is_none_or(is_generation_busy));
+                }
+            }
+            drop(permit);
+            assert_eq!(
+                owner.audit_recovery_snapshot().unwrap().1.get(&c).map(String::as_str),
+                Some(reason)
+            );
+            let error = check_readable(&path).unwrap_err();
+            assert!(!is_transient_read_contention(&error), "{error:#}");
+            let error = crate::candle_csv::read(&path).unwrap_err();
+            assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn bt122_active_commit_wait_is_event_based_and_instant_when_inactive() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        // No active commit: immediate true.
+        assert!(owner.wait_active_commit_clear(&c, Duration::from_secs(5)));
+        // Active commit longer than the whole bounded backoff (70 ms): only
+        // the completion event lets the reader succeed.
+        owner.set_projection_pending(&c, Some("projection_incomplete"));
+        let guard = owner.begin_active_commit(&c);
+        let finisher = {
+            let owner = owner.clone();
+            let c = c.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                owner.set_projection_pending(&c, None);
+                drop(guard);
+            })
+        };
+        check_readable(&path).unwrap();
+        finisher.join().unwrap();
+        assert!(!owner.is_commit_active(&c));
+    }
+
+    #[test]
+    fn bt122_inactive_recovery_pending_fails_closed_without_waiting() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        owner.set_projection_pending(&c, Some("projection_incomplete"));
+        assert!(!owner.is_commit_active(&c));
+        let started = Instant::now();
+        let error = check_readable(&path).unwrap_err();
+        assert!(!is_transient_read_contention(&error), "{error:#}");
+        assert!(format!("{error:#}").contains("recovery_pending"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_millis(1500), "inactive pending waited");
+    }
+
+    fn bt122_pending_reason(owner: &StoreHandle, c: &str) -> Option<String> {
+        owner.audit_recovery_snapshot().unwrap().1.get(c).cloned()
+    }
+
+    #[test]
+    fn bt122_latch_branch_only_for_startup_and_never_over_damage() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        let wal = wal_path(&root, &c);
+        // (a) runtime pre-check (latch=false): busy surfaces, nothing latched.
+        BT122_BUSY_ONCE.with(|slot| slot.set(true));
+        {
+            let permit = owner.try_new_write().unwrap();
+            let error = ensure_new_wal_ready(&permit, &root, &c).unwrap_err();
+            assert!(is_generation_busy(&error), "{error:#}");
+        }
+        assert!(!BT122_BUSY_ONCE.with(|slot| slot.get()), "latch branch not reached");
+        assert_eq!(bt122_pending_reason(&owner, &c), None);
+        // (b) runtime recovery scan: never latches.
+        BT122_BUSY_ONCE.with(|slot| slot.set(true));
+        {
+            let permit = owner.try_new_write().unwrap();
+            let _ = recover_new_wal(&root, &permit, None, RecoveryContext::Runtime);
+        }
+        assert!(!BT122_BUSY_ONCE.with(|slot| slot.get()), "runtime scan did not reach the branch");
+        assert_eq!(bt122_pending_reason(&owner, &c), None);
+        // (c) startup (latch=true): latches a healthy coordinate ...
+        BT122_BUSY_ONCE.with(|slot| slot.set(true));
+        {
+            let permit = owner.try_new_write().unwrap();
+            let error = recover_new_coordinate(&root, &c, &permit, &wal, true).unwrap_err();
+            assert!(is_generation_busy(&error), "{error:#}");
+        }
+        assert_eq!(bt122_pending_reason(&owner, &c).as_deref(), Some("generation_busy"));
+        // ... but never overwrites an existing damage reason.
+        for reason in ["evidence_conflict", "recovery_conflict"] {
+            owner.set_projection_pending(&c, Some(reason));
+            BT122_BUSY_ONCE.with(|slot| slot.set(true));
+            {
+                let permit = owner.try_new_write().unwrap();
+                let error = recover_new_coordinate(&root, &c, &permit, &wal, true).unwrap_err();
+                assert!(is_generation_busy(&error), "{error:#}");
+            }
+            assert_eq!(bt122_pending_reason(&owner, &c).as_deref(), Some(reason));
+        }
+        owner.set_projection_pending(&c, None);
+    }
+
+    #[test]
+    fn bt122_warm_decode_caches_still_fail_closed_on_one_byte_tamper() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        check_readable(&path).unwrap(); // warm root + page + coordinate caches
+        owner.try_read_view().unwrap().coordinate(&c).unwrap();
+        let view = owner.try_read_view().unwrap();
+        let ns = Path::new(&root).join(crate::series_ledger_store::paths::NAMESPACE);
+        let entry = view.metadata_entry(&c).unwrap().unwrap();
+        let referenced = [
+            ("root", vec![view.active().unwrap().metadata_root_ref.clone()]),
+            (
+                "page",
+                view.root()
+                    .unwrap()
+                    .pages
+                    .iter()
+                    .filter(|p| p.bucket == crate::candle_csv::sha(c.as_bytes())[..2])
+                    .map(|p| p.path.clone())
+                    .collect(),
+            ),
+            ("coordinate", vec![entry.payload_ref.clone()]),
+        ];
+        drop(view);
+        for (kind, refs) in referenced {
+            assert!(!refs.is_empty(), "no {kind} files");
+            for file in refs.iter().map(|r| ns.join(r)) {
+                let original = fs::read(&file).unwrap();
+                let mut bad = original.clone();
+                bad[0] ^= 0x01;
+                fs::write(&file, &bad).unwrap();
+                let result = (|| -> Result<()> {
+                    check_readable(&path)?;
+                    owner.try_read_view()?.coordinate(&c)?;
+                    Ok(())
+                })();
+                fs::write(&file, &original).unwrap();
+                let error = result.expect_err(&format!("tampered {kind} file read as healthy"));
+                assert!(!is_transient_read_contention(&error), "{kind}: {error:#}");
+            }
+        }
+        check_readable(&path).unwrap();
+    }
+
+    #[test]
+    fn bt122_warm_cache_hits_still_charge_the_budgets() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        check_readable(&path).unwrap();
+        let view = owner.try_read_view().unwrap();
+        view.coordinate(&c).unwrap(); // warm page + coordinate caches
+        {
+            let _all = owner.metadata.reserve(owner.metadata.remaining()).unwrap();
+            let error = owner.try_read_view().err().unwrap();
+            assert_eq!(error.kind, ErrorKind::CapacityExceeded);
+        }
+        {
+            let _all = owner.transient.reserve(owner.transient.remaining()).unwrap();
+            let error = view.coordinate(&c).err().unwrap();
+            assert_eq!(error.kind, ErrorKind::CapacityExceeded);
+        }
+        owner.try_read_view().unwrap().coordinate(&c).unwrap();
+    }
+
+    #[test]
+    fn bt122_torn_read_across_completed_commit_retries_instead_of_recovery_conflict() {
+        let (_fixture, owner, root, path) = bt122_committed_store();
+        let mut committed = false;
+        // The WAL (generation N-1) is read first; inside the CSV-hash callback a
+        // whole commit on the same coordinate begins and finishes, so the CSV
+        // is generation N when it is hashed.
+        check_readable_with_csv_sha(&path, |p| {
+            if !committed {
+                committed = true;
+                crate::candle_wal::bt122_fixture::merge_day(&owner, &root, p, 1).unwrap();
+            }
+            file_sha(p)
+        })
+        .expect("torn read across a completed commit must retry, not fail");
+        assert!(committed);
+        // Real corruption: no commit, sequence unchanged -> immediate conflict.
+        let c = coordinate(&root, &path).unwrap();
+        let seq = owner.coordinate_commit_seq(&c);
+        let mut calls = 0;
+        let error = check_readable_with_csv_sha(&path, |_| {
+            calls += 1;
+            Ok(Some("0".repeat(64)))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1, "real damage must not be retried");
+        assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+        assert!(!is_transient_read_contention(&error));
+        assert_eq!(owner.coordinate_commit_seq(&c), seq);
+    }
+
+    #[test]
+    fn bt122_real_wal_and_csv_corruption_still_fail_closed_immediately() {
+        let (_fixture, _owner, root, path) = bt122_committed_store();
+        let c = coordinate(&root, &path).unwrap();
+        let original_csv = fs::read(&path).unwrap();
+        fs::write(&path, [original_csv.as_slice(), b"1,2,3,4,5,6\n"].concat()).unwrap();
+        let error = check_readable(&path).unwrap_err();
+        assert!(!is_transient_read_contention(&error), "{error:#}");
+        let error = crate::candle_csv::read(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+        assert!(!is_transient_read_contention(&error), "{error:#}");
+        fs::write(&path, &original_csv).unwrap();
+        check_readable(&path).unwrap();
+
+        let wal = wal_path(&root, &c);
+        let original_wal = fs::read(&wal).unwrap();
+        fs::write(&wal, b"").unwrap();
+        let error = check_readable(&path).unwrap_err();
+        assert!(!is_transient_read_contention(&error), "{error:#}");
+        let error = crate::candle_csv::read(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+        assert!(!is_transient_read_contention(&error), "{error:#}");
+        fs::write(&wal, original_wal).unwrap();
+    }
 }
 
 /// Distinguish IO/admission failures from actual framing/CSV/proof conflicts.
@@ -4799,7 +5203,13 @@ fn recover_new_wal(
                     {
                         skipped = true;
                     } else {
-                        match recover_new_coordinate(root, &c, permit, &path) {
+                        match recover_new_coordinate(
+                            root,
+                            &c,
+                            permit,
+                            &path,
+                            context == RecoveryContext::Startup,
+                        ) {
                             Ok(status) => verified = status == ProjectionCheck::Satisfied,
                             Err(error)
                                 if error.downcast_ref::<StoreError>().is_some_and(|cause| {
@@ -4908,15 +5318,27 @@ fn validate_recovery_scope(root: &str, c: &str, permit: &NewWritePermit, wal: &P
     result
 }
 
+#[cfg(test)]
+thread_local! {
+    /// One-shot `GenerationBusy` injected after scope validation, i.e. exactly
+    /// inside the latch branch of `recover_new_coordinate`.
+    static BT122_BUSY_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn recover_new_coordinate(
     root: &str,
     c: &str,
     permit: &NewWritePermit,
     wal: &Path,
+    latch_busy_pending: bool,
 ) -> Result<ProjectionCheck> {
     crate::candle_store::period_reset::check_ready(root, c)?;
     validate_recovery_scope(root, c, permit, wal)?;
     let result = current_recovery_view(permit).and_then(|current| {
+        #[cfg(test)]
+        if BT122_BUSY_ONCE.with(|slot| slot.replace(false)) {
+            return Err(StoreError::new(ErrorKind::GenerationBusy, "parser occupied").into());
+        }
         let fresh = current.as_ref().unwrap_or(permit.view());
         new_projection_from_wal(root, c, fresh, wal, Some(permit))
     });
@@ -4947,10 +5369,14 @@ fn recover_new_coordinate(
                 .downcast_ref::<StoreError>()
                 .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy) =>
         {
-            crate::boot_recovery_metrics::reason("generation_busy");
-            permit
-                .handle()
-                .set_projection_pending(c, Some("generation_busy"));
+            // Runtime pre-checks start no write, so they never latch; boot
+            // recovery latches only when no (damage) reason is already set.
+            if latch_busy_pending && !permit.handle().projection_pending(c) {
+                crate::boot_recovery_metrics::reason("generation_busy");
+                permit
+                    .handle()
+                    .set_projection_pending(c, Some("generation_busy"));
+            }
             return Err(error);
         }
         Err(error) => {
@@ -5439,4 +5865,50 @@ pub(crate) fn audit_transaction(file: fs::File, budget: std::sync::Arc<crate::se
 }
 pub(crate) fn audit_settlement(bytes: &[u8], c: &str, tx: &str) -> Result<()> {
     startup::audit_settlement(bytes, c, tx)
+}
+
+/// BT #122 test fixture shared with `historical_reader` tests: one physical-v2
+/// coordinate per call, committed through the runtime merge writer.
+#[cfg(test)]
+pub(crate) mod bt122_fixture {
+    use super::*;
+    use crate::candle::Candle;
+    use crate::candle_ingestion::{EndProof, ProviderProof};
+
+    pub(crate) const DAY: i64 = 1788220800;
+
+    /// Merge one daily bar (`DAY + n * 86400`) into `path` under the CSV lock.
+    pub(crate) fn merge_day(
+        owner: &std::sync::Arc<StoreHandle>,
+        root: &str,
+        path: &Path,
+        n: i64,
+    ) -> Result<usize> {
+        let ts = DAY + n * 86_400;
+        let close = 100.0 + n as f64;
+        let bar = Candle::new(ts, close, close + 1.0, close - 1.0, close, 100.0);
+        let raw = r#"{"rsp_cd":"00000","fixture":"local only"}"#;
+        let rows = crate::candle_provenance::attribute_with(
+            root,
+            &coordinate(root, path)?,
+            &[bar],
+            "D",
+            vec![ProviderProof {
+                provider: "ls".into(),
+                endpoint_tr: "t8451".into(),
+                request_date_start: "20260901".into(),
+                request_date_end: "20260905".into(),
+                request_hash: sha(b"fixture GET query"),
+                raw_response: raw.into(),
+                response_hash: sha(raw.as_bytes()),
+                response_at: "2026-09-06T00:00:00Z".into(),
+                end_proof: Some(EndProof::TrContN),
+                ..Default::default()
+            }],
+        )?;
+        let permit = RuntimeWritePermit::New(owner.try_new_write()?);
+        let lock = crate::backfill_util::file_lock(path);
+        let _csv = lock.blocking_lock();
+        merge_runtime(&permit, root, path, rows.as_slice(), "D", MergeMode::Upsert)
+    }
 }

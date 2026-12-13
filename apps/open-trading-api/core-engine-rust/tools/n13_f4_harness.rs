@@ -55,6 +55,10 @@ mod candle_wal {
         Ok(())
     }
 
+    pub(crate) fn is_transient_read_contention(_error: &anyhow::Error) -> bool {
+        false
+    }
+
     pub(crate) fn check_readable(path: &std::path::Path) -> anyhow::Result<()> {
         let store = path.ancestors().find(|p| p.file_name().is_some_and(|n| n == "candle-store"))
             .ok_or_else(|| anyhow::anyhow!("fixture candle-store path missing"))?;
