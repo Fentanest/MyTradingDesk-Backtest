@@ -3,7 +3,7 @@ import test from "node:test";
 
 import yaml from "js-yaml";
 
-import { deriveAlgorithmGraphFromLegacy } from "./algorithmGraph";
+import { createInitialAlgorithmState, deriveAlgorithmGraphFromLegacy, graphToStageBuilder } from "./algorithmGraph";
 import { NODE_DATA_KEYS_BY_KIND } from "./yamlNormalization";
 import { parseYamlToBuilderState } from "./yamlImporter";
 import { buildYamlString } from "./yamlSerializer";
@@ -94,4 +94,78 @@ ${condition("{ indicator: weekday, operator: between, compare_low: 1, compare_hi
   assert.equal(node.data?.temporal_kind, "consecutive_bars");
   const allowed = new Set(NODE_DATA_KEYS_BY_KIND.condition.split(" "));
   for (const key of Object.keys(JSON.parse(JSON.stringify(node.data)))) assert.ok(allowed.has(key), key);
+});
+
+// ---- S1-D: graphToStageBuilder 무손실 역변환 ----
+const roundTrip = (entry: string, exit?: string) => {
+  const state = parseYamlToBuilderState(doc(entry, exit)).state;
+  const algorithm = { ...state.algorithm, graph: createInitialAlgorithmState(state).graph };
+  // 원본 단계 모델을 비워 그래프만으로 복원되는지 본다(원본 재사용 경로 배제).
+  const blank = { logic: "AND" as const, conditions: [] };
+  const result = graphToStageBuilder({ ...state, indicators: [], entry: blank, trading: undefined, exit: blank, algorithm });
+  return { state, algorithm, result };
+};
+
+test("graphToStageBuilder: 5축 전략이 stage_builder → 그래프 → 역변환 → YAML 로 100% 무손실이다", () => {
+  const entry = wrap(`    negate: true
+    conditions:
+${condition("{ indicator: rsi_1, operator: between, compare_low: 30, compare_high: 70, negate: true, temporal: { kind: within_bars, bars: $n } }")}
+${condition("{ indicator: rsi_1, operator: rising, lookback_bars: 3 }")}
+${condition("{ indicator: rsi_1, operator: greater_than, compare_to: 10, slope_bars: 4 }")}
+${condition("{ indicator: weekday, operator: not_equal, compare_to: 5 }")}
+    groups:
+      - logic: OR
+        negate: true
+        conditions:
+${condition("{ indicator: close, operator: between, compare_low: rsi_1, compare_high: 100000 }").replace(/^/gm, "    ")}`);
+  const { state, algorithm, result } = roundTrip(entry);
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  const back = { ...state, indicators: result.indicators, entry: result.entry, trading: result.trading, exit: result.exit, algorithm: { ...algorithm, builderMode: "stage_builder" as const } };
+  assert.equal(buildYamlString(back), buildYamlString(state));
+});
+
+test("graphToStageBuilder: 원본 단계 모델이 있으면 그대로 복귀하고 기본 전략도 무손실이다", () => {
+  const entry = wrap(`    conditions:\n${condition("{ indicator: rsi_1, operator: greater_than, compare_to: 30 }")}`);
+  const state = parseYamlToBuilderState(doc(entry)).state;
+  const algorithm = createInitialAlgorithmState(state);
+  const result = graphToStageBuilder({ ...state, algorithm });
+  assert.equal(result.ok, true);
+  if (result.ok) assert.deepEqual(result.entry, state.entry);
+});
+
+test("graphToStageBuilder: 표현식·state 쓰기·loop·비표준 트리거·고아 노드는 구체 사유로 거절한다", () => {
+  const entry = wrap(`    conditions:\n${condition("{ indicator: rsi_1, operator: greater_than, compare_to: 30 }")}`);
+  const state = parseYamlToBuilderState(doc(entry)).state;
+  const algorithm = createInitialAlgorithmState(state);
+  const g = algorithm.graph;
+  const run = (graph: typeof g) => graphToStageBuilder({ ...state, algorithm: { ...algorithm, graph } });
+  const failed = (graph: typeof g) => {
+    const r = run(graph);
+    assert.equal(r.ok, false);
+    return r.ok ? [] : r.reasons;
+  };
+  assert.equal(run(g).ok, true);
+
+  const pos = { x: 0, y: 0 };
+  let reasons = failed({ ...g, nodes: [...g.nodes, { id: "expr1", kind: "condition", title: "e", position: pos, data: { mode: "expression", expression: "close > open" } }] });
+  assert.ok(reasons.some((r) => r.nodeId === "expr1" && /표현식/.test(r.message)));
+
+  reasons = failed({ ...g, nodes: [...g.nodes, { id: "w1", kind: "state", title: "w", position: pos, data: { state_action: "write", variable: "x" } }] });
+  assert.ok(reasons.some((r) => r.nodeId === "w1" && /상태 변수 쓰기/.test(r.message)));
+
+  reasons = failed({ ...g, edges: [...g.edges, { id: "loop1", source: "action_sell", target: "action_buy", branch: "loop" }] });
+  assert.ok(reasons.some((r) => r.edgeId === "loop1" && /loop/.test(r.message)));
+
+  reasons = failed({
+    ...g,
+    entrypoints: [...g.entrypoints, { id: "trigger_bar_close", trigger: "quote_tick" }],
+  });
+  assert.ok(reasons.some((r) => /비표준 트리거/.test(r.message)));
+
+  reasons = failed({ ...g, nodes: [...g.nodes, { id: "orphan", kind: "action", title: "o", position: pos, data: { action: "buy" } }] });
+  assert.ok(reasons.some((r) => r.nodeId === "orphan"));
+
+  reasons = failed({ ...g, edges: g.edges.filter((e) => e.id !== "edge_buy_state") });
+  assert.ok(reasons.some((r) => r.edgeId === "edge_buy_state"));
 });
