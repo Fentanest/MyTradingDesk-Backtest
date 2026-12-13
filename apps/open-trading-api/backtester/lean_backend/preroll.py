@@ -59,10 +59,24 @@ class Preparation:
         self.data_start = start
         self.session = session
         self.diagnostics = []
+        # (SYMBOL, target, timeframe) -> 실제 확정 선택 행 수(프리롤 포함, 달력 기대값 아님)
+        self.available_bars: dict[tuple[str, str, str], int] = {}
 
     @staticmethod
     def _by_coordinate(items):
         return {(item["target"], item["timeframe"]): item["required_bars"] for item in items}
+
+    def record_available(self, symbol, target, timeframe, count):
+        self.available_bars[(symbol.upper(), target.lower(), timeframe)] = count
+
+    def available_bars_for_symbol(self, symbol):
+        """종목 하나가 보는 (target, timeframe) -> 확보 봉 수."""
+        found = {}
+        for (coord_symbol, target, timeframe), count in self.available_bars.items():
+            if (target == "self" and coord_symbol == symbol.upper()) or (
+                    target != "self" and coord_symbol == target.upper()):
+                found[(target, timeframe)] = count
+        return found
 
     def select(self, bars, market, symbol, timeframe, target, *, minute_end_label=False,
                benchmark_targets=()):
@@ -82,6 +96,7 @@ class Preparation:
         self.diagnostics.append(diag)
         selected = result["range"]
         available = result["available"]
+        self.record_available(symbol, target, timeframe, len(available))
         if available:
             self.data_start = min(self.data_start, datetime.fromtimestamp(available[0], self.clock).date())
         return list(zip(bars[selected["start"]:selected["end"]], available, strict=True))

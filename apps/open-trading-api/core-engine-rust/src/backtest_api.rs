@@ -1489,6 +1489,21 @@ fn execute_backtest(
                 );
             }
         }
+        // 형성 중 봉은 제외하고 실제 확보한 확정 행만 센다. base 는 `prepared_equity` 가 이미
+        // 확정 봉만 고른 결과이고, 보조 계열은 가시 시각(ts)이 지금 이전인 행만 센다.
+        let now_ts = chrono::Utc::now().timestamp();
+        for symbol in &request.symbols {
+            let mut available = std::collections::HashMap::new();
+            if let Some(base) = data.base_by_symbol.get(symbol) {
+                available.insert(graph_runtime::model::RuntimeSeriesRef::new("self", &base_tf), base.len());
+            }
+            if let Some(ctx) = data.context_by_symbol.get(symbol) {
+                for (series_ref, candles) in &ctx.series {
+                    available.insert(series_ref.clone(), candles.iter().filter(|c| c.ts <= now_ts).count());
+                }
+            }
+            graph_runtime::model::validate_daily_moving_average_periods_with_bars(plan, &base_tf, &available)?;
+        }
         let execution_request = backtester::prepare_bar_settlements(
             &state.data_root, request, &data.base_by_symbol, graph_plan.as_ref(),
         )?;
@@ -1525,6 +1540,17 @@ fn execute_backtest(
         load_summary.cache_misses
     );
 
+    // `load_candle_map_with_cache` 는 `preparation::select` 로 이미 확정 봉만 골랐다(형성 중 봉 제외).
+    if let Some(plan) = graph_plan.as_ref() {
+        let base_tf = graph_runtime::model::normalize_series_timeframe(&request.interval, "1d");
+        for symbol in &request.symbols {
+            let mut available = std::collections::HashMap::new();
+            if let Some(candles) = load_summary.candles_by_symbol.get(symbol) {
+                available.insert(graph_runtime::model::RuntimeSeriesRef::new("self", &base_tf), candles.len());
+            }
+            graph_runtime::model::validate_daily_moving_average_periods_with_bars(plan, &base_tf, &available)?;
+        }
+    }
     let execution_request = backtester::prepare_bar_settlements(
         &state.data_root, request, &load_summary.candles_by_symbol, graph_plan.as_ref(),
     )?;

@@ -327,3 +327,50 @@ async fn degate_e20_unverified_or_unreadable_membership_runs_selected_symbol_wit
         else { execution = Some(values); }
     }
 }
+
+fn f06_plan(p: i64, base: &str, market: &str) -> graph_runtime::model::RuntimeGraphPlan {
+    f06_plan_tf(p, base, market, None)
+}
+fn f06_plan_tf(p: i64, base: &str, market: &str, tf: Option<&str>) -> graph_runtime::model::RuntimeGraphPlan {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../contracts/strategy/fixtures/F06-daily-ma-limit.backtest.kis.yaml");
+    let doc = parser::parse_yaml_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut values = BTreeMap::from([("p".to_string(), json!(p))]);
+    if let Some(tf) = tf { values.insert("tf".to_string(), json!(tf)); }
+    prepare_strategy(&doc, &values, base, market).unwrap().2.unwrap()
+}
+
+/// 실제 실행 진입점(`execute_backtest`)이 확보한 확정 봉 수로 일봉 MA 기간을 판정한다.
+#[test]
+fn daily_ma_period_is_checked_against_available_bars_in_the_real_run_path() {
+    let f = Fixture::new();
+    let dates = ["2026-06-16","2026-06-17","2026-06-18","2026-06-19","2026-06-22","2026-06-23",
+        "2026-06-24","2026-06-25","2026-06-26","2026-06-29","2026-06-30","2026-07-01"];
+    let bars: Vec<Candle> = dates.iter().map(|d| bar(day(d), 100.)).collect();
+    f.bars("krx", "D", "005930", &bars);
+    let mut req = request("kr", "005930", "1d");
+    req.start_date = "2026-06-16".into();
+    req.end_date = "2026-07-01".into();
+    let state = f.state();
+    // 단일 계열: 확보 12봉
+    let ok = execute_backtest(&state, &req, None, None, Some(f06_plan(12, "1d", "kr")));
+    assert!(ok.is_ok(), "{ok:?}");
+    let err = execute_backtest(&state, &req, None, None, Some(f06_plan(13, "1d", "kr"))).unwrap_err();
+    assert!(err.starts_with("DAILY_MA_PERIOD_EXCEEDED") && err.contains("봉 부족(확보 12봉)"), "{err}");
+}
+
+/// 15분 기준 + 일봉 보조 MA: 보조 일봉 확정 행 수로 판정한다. 일봉 저장이 없으면 확보 봉 수를 모른다.
+#[test]
+fn daily_ma_period_is_checked_against_auxiliary_daily_bars_in_multi_series_run() {
+    let f = Fixture::new();
+    let dates = ["2026-06-16","2026-06-17","2026-06-18","2026-06-19","2026-06-22","2026-06-23",
+        "2026-06-24","2026-06-25","2026-06-26","2026-06-29","2026-06-30","2026-07-01"];
+    f.bars("krx", "D", "005930", &dates.iter().map(|d| bar(day(d), 100.)).collect::<Vec<_>>());
+    f.bars("krx", "1m", "005930", &[bar(day("2026-07-02") + 6 * 3600, 100.)]);
+    let req = request("kr", "005930", "15m");
+    let state = f.state();
+    let ok = execute_backtest(&state, &req, None, None, Some(f06_plan_tf(12, "15m", "kr", Some("1d"))));
+    if let Err(e) = &ok { assert!(!e.starts_with("DAILY_MA_PERIOD_EXCEEDED"), "{e}"); }
+    let err = execute_backtest(&state, &req, None, None, Some(f06_plan_tf(13, "15m", "kr", Some("1d")))).unwrap_err();
+    assert!(err.starts_with("DAILY_MA_PERIOD_EXCEEDED") && err.contains("봉 부족(확보 12봉)"), "{err}");
+}
