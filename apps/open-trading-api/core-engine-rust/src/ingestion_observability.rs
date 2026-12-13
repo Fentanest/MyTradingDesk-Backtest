@@ -1931,6 +1931,80 @@ impl ProjectionCache {
     }
 }
 
+/// Additive self-check thresholds. These never gate a product decision.
+const CHECKPOINT_WARN_BYTES: u64 = 50 * 1024 * 1024;
+const ISOLATED_WARN_COUNT: u64 = 1_000;
+const WF1_PAGE_READS_WARN: u64 = 3;
+const SELF_CHECK_CHECKPOINTS: [&str; 3] =
+    ["_us_update.json", "_update.json", "_us_period_update.json"];
+
+/// Metadata-only sizes. Reading a whole checkpoint here would add the very IO
+/// pressure this check exists to expose, so only `stat` lengths are used.
+fn checkpoint_bytes(data_root: &str) -> BTreeMap<String, u64> {
+    let store = Path::new(data_root).join("candle-store");
+    SELF_CHECK_CHECKPOINTS
+        .into_iter()
+        .map(|name| {
+            let bytes = std::fs::metadata(store.join(name))
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            (name.to_owned(), bytes)
+        })
+        .collect()
+}
+
+/// Reuse the isolated totals already projected into the owner summaries; no
+/// extra disk read and no second interpretation of the checkpoint.
+fn isolated_counts(summary: &Value) -> BTreeMap<String, u64> {
+    ["us_incremental", "us_period_incremental"]
+        .into_iter()
+        .map(|owner| {
+            let item = &summary["ingestion_observability"][owner];
+            let count = item["isolated_total_count"]
+                .as_u64()
+                .or_else(|| item["unresolved_count"].as_u64())
+                .unwrap_or(0);
+            (owner.to_owned(), count)
+        })
+        .collect()
+}
+
+fn self_check_warnings(
+    checkpoints: &BTreeMap<String, u64>,
+    isolated: &BTreeMap<String, u64>,
+    wf1: crate::series_ledger_store::writer::Wf1MetricsSnapshot,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (name, bytes) in checkpoints {
+        if *bytes > CHECKPOINT_WARN_BYTES {
+            warnings.push(format!("checkpoint_size_exceeded:{name}"));
+        }
+    }
+    for (owner, count) in isolated {
+        if *count > ISOLATED_WARN_COUNT {
+            warnings.push(format!("isolated_count_exceeded:{owner}"));
+        }
+    }
+    if wf1.last_initial_metadata_page_reads > WF1_PAGE_READS_WARN {
+        warnings.push("wf1_metadata_page_reads_exceeded".into());
+    }
+    warnings
+}
+
+pub(crate) fn self_check(data_root: &str, summary: &Value) -> Value {
+    let checkpoints = checkpoint_bytes(data_root);
+    let isolated = isolated_counts(summary);
+    let wf1 = crate::series_ledger_store::writer::wf1_metrics_snapshot();
+    json!({
+        "checkpoint_bytes": checkpoints,
+        "isolated_counts": isolated,
+        "wf1_commits_total": wf1.commits_total,
+        "last_initial_metadata_page_reads": wf1.last_initial_metadata_page_reads,
+        "max_initial_metadata_page_reads": wf1.max_initial_metadata_page_reads,
+        "warnings": self_check_warnings(&checkpoints, &isolated, wf1),
+    })
+}
+
 pub async fn summary_handler(
     State(engine): State<Arc<EngineState>>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -1979,6 +2053,9 @@ pub async fn summary_handler(
         summary["ingestion_observability"][minute_owner]["minute_backlog"] =
             work.summary(Utc::now(), keys, overhead, threshold);
     }
+    // Additive: schema_version and every ingestion_observability[owner] field
+    // stay byte-for-byte compatible for existing Go/frontend consumers.
+    summary["self_check"] = self_check(&engine.data_root, &summary);
     Ok(Json(summary))
 }
 
@@ -4064,6 +4141,89 @@ mod n7s9 {
         assert!(
             cache.state.lock().unwrap().snapshots.is_empty(),
             "refresh leaked unpinned superseded blocks to snapshots"
+        );
+    }
+
+    #[test]
+    fn bt72_self_check_warns_only_above_thresholds() {
+        let normal_checkpoints = BTreeMap::from([("_us_update.json".to_owned(), 1_024)]);
+        let normal_isolated = BTreeMap::from([("us_incremental".to_owned(), 0)]);
+        let normal = crate::series_ledger_store::writer::Wf1MetricsSnapshot {
+            commits_total: 1,
+            last_initial_metadata_page_reads: WF1_PAGE_READS_WARN,
+            max_initial_metadata_page_reads: WF1_PAGE_READS_WARN,
+        };
+        assert_eq!(
+            self_check_warnings(&normal_checkpoints, &normal_isolated, normal),
+            Vec::<String>::new()
+        );
+
+        let oversized_checkpoints =
+            BTreeMap::from([("_us_update.json".to_owned(), CHECKPOINT_WARN_BYTES + 1)]);
+        let oversized_isolated =
+            BTreeMap::from([("us_incremental".to_owned(), ISOLATED_WARN_COUNT + 1)]);
+        let exceeded = crate::series_ledger_store::writer::Wf1MetricsSnapshot {
+            commits_total: 1,
+            last_initial_metadata_page_reads: WF1_PAGE_READS_WARN + 1,
+            max_initial_metadata_page_reads: WF1_PAGE_READS_WARN + 1,
+        };
+        assert_eq!(
+            self_check_warnings(&oversized_checkpoints, &oversized_isolated, exceeded),
+            vec![
+                "checkpoint_size_exceeded:_us_update.json".to_owned(),
+                "isolated_count_exceeded:us_incremental".to_owned(),
+                "wf1_metadata_page_reads_exceeded".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn bt72_self_check_reads_checkpoint_lengths_and_isolated_totals() {
+        let root = Root::new();
+        std::fs::write(root.0.join("candle-store/_us_update.json"), b"1234567").unwrap();
+        std::fs::write(root.0.join("candle-store/_update.json"), b"12345").unwrap();
+        let bytes = checkpoint_bytes(root.str());
+        assert_eq!(bytes["_us_update.json"], 7);
+        assert_eq!(bytes["_update.json"], 5);
+        assert_eq!(bytes["_us_period_update.json"], 0);
+        let summary = json!({"ingestion_observability":{
+            "us_incremental":{"isolated_total_count":12,"unresolved_count":12},
+            "us_period_incremental":{"unresolved_count":3}
+        }});
+        let isolated = isolated_counts(&summary);
+        assert_eq!(isolated["us_incremental"], 12);
+        assert_eq!(isolated["us_period_incremental"], 3);
+    }
+
+    #[tokio::test]
+    async fn bt72_summary_adds_self_check_without_changing_schema_or_owners() {
+        let root = Root::new();
+        let state = engine(&root);
+        let cache = state.candle_ingestion.observations.clone();
+        cache.warmup(state.clone()).await;
+        let summary = summary_handler(State(state)).await.unwrap().0;
+        assert_eq!(summary["schema_version"], 3);
+        assert!(summary["ingestion_observability"].is_object());
+        assert_eq!(
+            summary["self_check"]["checkpoint_bytes"]["_us_update.json"],
+            0
+        );
+        // The process-wide WF-1 counter is shared with other tests, so this
+        // check is limited to the fields this fixture owns. Threshold behavior
+        // is proved deterministically by bt72_self_check_warns_only_above_thresholds.
+        let warnings = summary["self_check"]["warnings"]
+            .as_array()
+            .expect("self_check.warnings must be an array");
+        assert!(
+            warnings.iter().all(|warning| {
+                warning
+                    .as_str()
+                    .is_some_and(|text| {
+                        !text.starts_with("checkpoint_size_exceeded:")
+                            && !text.starts_with("isolated_count_exceeded:")
+                    })
+            }),
+            "{warnings:?}"
         );
     }
 }

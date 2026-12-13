@@ -124,6 +124,8 @@ mod test_temp;
 #[cfg(test)]
 mod fresh_install_startup_tests;
 #[cfg(test)]
+mod ingestion_regression_guards_tests;
+#[cfg(test)]
 mod test_update_gate;
 mod strategy;
 mod strategy_runtime_types;

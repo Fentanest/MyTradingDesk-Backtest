@@ -16,6 +16,7 @@ use super::{
 #[path = "publication_intent.rs"]
 mod intent;
 pub(crate) use intent::{cleanup_settled_publication, redo_new_coordinate};
+pub(crate) use intent::{wf1_metrics_snapshot, Wf1MetricsSnapshot};
 
 use crate::{
     candle_csv::Row,
