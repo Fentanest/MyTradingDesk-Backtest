@@ -263,6 +263,18 @@ fn code_for_minute(minute_of_day: i32) -> &'static str {
     CLOSED
 }
 
+/// # 가을 서머타임 종료 일요일(01:xx ET 모호 시각)
+///
+/// 미 법정 규칙(Energy Policy Act of 2005, 15 U.S.C. § 260a)상 가을 종료는 11월 첫
+/// 일요일 `02:00 EDT → 01:00 EST` 이고 봄 시작은 3월 둘째 일요일 `02:00 EST → 03:00
+/// EDT` 다. 즉 두 번 오는 `01:00~01:59 ET` 와 없는 `02:00~02:59 ET` 는 **항상 일요일
+/// 새벽**이다. 야간 ATS(Blue Ocean·MOON·Bruce)와 LS 주간거래의 시간표는 일요일 20:00
+/// ET ~ 금요일 04:00 ET(일~목 `20:00~04:00 ET` 야간 세션) 이므로 금요일 20:00 ET 마감부터
+/// 일요일 20:00 ET 개시 전까지는 주말 휴장이다. 따라서 가을 일요일 `01:xx` 는 EDT 첫
+/// 통과든 EST 두 번째 통과든 개장 세션이 **0회**이며, 아래 거래일 기준 주말 판정으로
+/// 둘 다 `closed`(거래일 = 그 일요일)가 된다. 모든 개장 세션 시각이 모호 구간과 겹치지
+/// 않으므로 [`local_naive_to_epoch`] 는 개장 봉에 대해 무손실 1:1 왕복이다
+/// (`every_open_session_minute_across_dst_weeks_round_trips_bijectively`).
 fn from_parts(date: NaiveDate, minute_of_day: i32, et_time: String) -> UsSessionState {
     // 야간 주간거래는 익일 거래일에 속한다.
     let trading_day = if minute_of_day >= DAYTIME_START_MIN {
@@ -406,6 +418,9 @@ pub fn local_naive_from_epoch(utc_ts: i64) -> NaiveDateTime {
 ///
 /// 전환 가장자리:
 /// - **가을 중복**(11월 첫 일요일 01:00~01:59 는 두 번 온다): 먼저 오는 EDT 를 택한다.
+///   이 구간은 항상 일요일 새벽이라 금 20:00 ET 마감~일 20:00 ET 개시 사이 주말 휴장
+///   (LS 주간거래·야간 ATS 모두 0회 개장, 15 U.S.C. § 260a)에 있으므로 어느 쪽을 택해도
+///   개장 봉의 왕복에는 영향이 없다 — 개장 세션 시각은 모호 구간과 겹치지 않는다.
 /// - **봄 갭**(3월 둘째 일요일 02:00~02:59 는 존재하지 않는다): EDT 로 정규화한다.
 ///   LS 가 없는 시각의 봉을 줄 리는 없지만, 조용히 0 을 반환하지 않게 정의해 둔다.
 pub fn local_naive_to_epoch(naive: NaiveDateTime) -> i64 {
@@ -1259,6 +1274,111 @@ mod tests {
         assert_eq!(shift_yyyymmdd("20260101", -1), "20251231");
         assert_eq!(shift_yyyymmdd("20260807", 0), "20260807");
         assert_eq!(shift_yyyymmdd("bad", -1), "bad");
+    }
+
+    /// 11월 첫째 일요일(가을 DST 종료일).
+    fn first_sunday_of_november(year: i32) -> NaiveDate {
+        let mut d = NaiveDate::from_ymd_opt(year, 11, 1).unwrap();
+        while d.weekday() != Weekday::Sun {
+            d += Duration::days(1);
+        }
+        d
+    }
+
+    /// 3월 둘째 일요일(봄 DST 시작일).
+    fn second_sunday_of_march(year: i32) -> NaiveDate {
+        let mut d = NaiveDate::from_ymd_opt(year, 3, 1).unwrap();
+        while d.weekday() != Weekday::Sun {
+            d += Duration::days(1);
+        }
+        d + Duration::days(7)
+    }
+
+    /// 벽시계 + 고정 UTC 오프셋(초, 서쪽이면 양수 4h/5h) → epoch. 모호 시각의
+    /// 어느 통과인지 호출자가 직접 지정한다.
+    fn wall_epoch(date: NaiveDate, h: u32, m: u32, offset_secs: i64) -> i64 {
+        date.and_hms_opt(h, m, 0).unwrap().and_utc().timestamp() + offset_secs
+    }
+
+    /// 가을 DST 종료 일요일 01:xx ET 는 EDT 첫 통과·EST 두 번째 통과 모두, 그리고 일요일
+    /// 20:00 ET 개시 전까지 전부 `closed` 다(15 U.S.C. § 260a + 주간거래 시간표).
+    #[test]
+    fn fall_dst_sunday_ambiguous_hour_is_always_closed_in_both_passes() {
+        let (edt, est) = (4 * 3600, 5 * 3600);
+        for year in 2024..=2027 {
+            let sun = first_sunday_of_november(year);
+            let fri = sun - Duration::days(2);
+            let mon = sun + Duration::days(1);
+            let ymd = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
+
+            let s = at(wall_epoch(fri, 19, 59, edt));
+            assert_eq!((s.code, s.open, s.trading_date), (AFTER, true, ymd(fri)));
+            let s = at(wall_epoch(fri, 20, 0, edt));
+            assert_eq!(
+                (s.code, s.open, s.trading_date),
+                (CLOSED, false, ymd(sun - Duration::days(1)))
+            );
+
+            // (시, 분, 오프셋): 00:00..01:59 EDT 첫 통과, 01:00..19:59 EST.
+            let mut walls = Vec::new();
+            for min in 0..120u32 {
+                walls.push((min / 60, min % 60, edt));
+            }
+            for min in 60..(20 * 60u32) {
+                walls.push((min / 60, min % 60, est));
+            }
+            for (h, m, off) in walls {
+                let ts = wall_epoch(sun, h, m, off);
+                let want = (CLOSED, false, ymd(sun));
+                let a = at(ts);
+                assert_eq!(
+                    (a.code, a.open, a.trading_date.clone()),
+                    want,
+                    "at {year} {h:02}:{m:02} off={off}"
+                );
+                let l = from_local(&sun.format("%Y%m%d").to_string(), &format!("{h:02}{m:02}00"))
+                    .unwrap();
+                assert_eq!(
+                    (l.code, l.open, l.trading_date),
+                    want,
+                    "from_local {year} {h:02}:{m:02}"
+                );
+            }
+
+            let s = at(wall_epoch(sun, 20, 0, est));
+            assert_eq!((s.code, s.open, s.trading_date), (DAYTIME, true, ymd(mon)));
+            for (h, m, code) in [(0, 0, DAYTIME), (3, 59, DAYTIME), (4, 0, PREMARKET)] {
+                let s = at(wall_epoch(mon, h, m, est));
+                assert_eq!((s.code, s.trading_date), (code, ymd(mon)), "{year} mon {h}:{m}");
+            }
+        }
+    }
+
+    /// 봄·가을 전환 주간의 모든 개장 분은 현지 벽시계로 갔다 와도 같은 epoch·같은 판정이다.
+    #[test]
+    fn every_open_session_minute_across_dst_weeks_round_trips_bijectively() {
+        let (edt, est) = (4 * 3600, 5 * 3600);
+        for year in 2024..=2027 {
+            let spring = second_sunday_of_march(year);
+            let fall = first_sunday_of_november(year);
+            for (sun, from_off, to_off) in [(spring, est, edt), (fall, edt, est)] {
+                let start = wall_epoch(sun - Duration::days(2), 0, 0, from_off);
+                let end = wall_epoch(sun + Duration::days(2), 4, 0, to_off);
+                let mut open_minutes = 0;
+                let mut ts = start;
+                while ts <= end {
+                    let state = at(ts);
+                    if state.open {
+                        open_minutes += 1;
+                        let (d, t) = local_yyyymmdd_hhmmss_from_epoch(ts);
+                        assert_eq!(local_yyyymmdd_hhmmss_to_epoch(&d, &t), ts, "{d} {t}");
+                        assert_eq!(from_local(&d, &t), Some(state), "{d} {t}");
+                    }
+                    ts += 60;
+                }
+                assert!(open_minutes > 0, "{year} {sun}");
+            }
+        }
     }
 
 #[test]
