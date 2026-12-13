@@ -16,6 +16,7 @@ mod job_manager;
 pub(crate) mod krx_tick;
 mod metrics;
 mod portfolio;
+pub mod dynamic_universe;
 pub(crate) mod report;
 pub(crate) mod provider_gaps;
 mod series_loader;
@@ -201,6 +202,10 @@ pub struct RunRequest {
     /// equal_static (independent capital sleeves) | equal_rebalance.
     pub portfolio_allocation: String,
     pub rebalance_every_bars: Option<usize>,
+    /// BT #82-B: when set, `symbols` is the candidate pool and the held universe
+    /// is re-screened point-in-time on the configured schedule.
+    pub dynamic_universe: Option<dynamic_universe::DynamicUniverseConfig>,
+    pub dynamic_membership: Option<dynamic_universe::MembershipHandle>,
     /// off | warn | strict. Evidence is resolved once before the async job is
     /// queued so the result preserves the exact lifecycle decision it ran with.
     pub membership_mode: String,
@@ -1427,3 +1432,5 @@ mod s2d_tests;
 
 #[cfg(test)]
 mod spl_tests;
+#[cfg(test)]
+mod dynamic_universe_tests;

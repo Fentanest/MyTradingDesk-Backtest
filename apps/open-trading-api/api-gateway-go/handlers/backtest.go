@@ -114,7 +114,7 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 	case "rust":
 		return true
 	}
-	if strings.TrimSpace(req.PortfolioAllocation) == "equal_rebalance" {
+	if strings.TrimSpace(req.PortfolioAllocation) == "equal_rebalance" || backtestDynamicUniverseRequested(body) {
 		return true
 	}
 	// 설정값 탐색·워크포워드·목적함수는 Rust 엔진만 실행한다(LEAN 은 단일 실행).
@@ -163,6 +163,17 @@ func backtestSearchFields(body []byte) (requested bool, unknownObjective string)
 	return len(req.ParameterGrid) > 0 || (walk != "" && walk != "null") || hasObjective, unknownObjective
 }
 
+// backtestDynamicUniverseRequested 는 요청이 동적 유니버스(BT #82-B)를 쓰는지 알려 준다.
+// 주기 재스크리닝 원장은 Rust 엔진만 실행한다.
+func backtestDynamicUniverseRequested(body []byte) bool {
+	var req struct {
+		DynamicUniverse json.RawMessage `json:"dynamic_universe"`
+	}
+	_ = json.Unmarshal(body, &req)
+	raw := strings.TrimSpace(string(req.DynamicUniverse))
+	return raw != "" && raw != "null"
+}
+
 // backtestSearchRejection 은 게이트웨이에서 바로 400 으로 돌려보낼 탐색 요청 오류를 만든다.
 func backtestSearchRejection(body []byte) string {
 	var req struct {
@@ -170,6 +181,9 @@ func backtestSearchRejection(body []byte) string {
 	}
 	_ = json.Unmarshal(body, &req)
 	requested, unknown := backtestSearchFields(body)
+	if backtestDynamicUniverseRequested(body) && strings.EqualFold(strings.TrimSpace(req.Engine), "lean") {
+		return "동적 유니버스(주기 재스크리닝)는 LEAN 에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요."
+	}
 	if unknown != "" {
 		return "최적화 목적함수는 sharpe, sortino, calmar, total_return, profit_factor 중에서 선택해 주세요."
 	}

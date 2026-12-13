@@ -270,6 +270,9 @@ pub(super) struct SymbolSim<'a> {
     daily_date: String,
     daily_buys: u64,
     pub(super) stats: SymbolStats,
+    /// BT #82-B: false = this symbol is outside the current dynamic universe, so
+    /// no new buys (strategy or rebalance) are allowed. Always true otherwise.
+    entry_allowed: bool,
     row: WatchBotStockRuntime,
     terminal_day: Option<String>,
     signal_start_ts: i64,
@@ -390,6 +393,7 @@ impl<'a> SymbolSim<'a> {
             daily_date: String::new(),
             daily_buys: 0,
             stats: SymbolStats::default(),
+            entry_allowed: true,
             row,
             terminal_day,
             signal_start_ts,
@@ -935,6 +939,9 @@ impl<'a> SymbolSim<'a> {
         if matches!(signal.action, Action::Buy) && !self.order_window_open(candle.ts) {
             signal.action = Action::Hold;
         }
+        if matches!(signal.action, Action::Buy) && !self.entry_allowed {
+            signal.action = Action::Hold;
+        }
         // ROAD-BT-5: an official terminal observation plus absence from the
         // current LS master is an explicit portfolio event.  Never carry the
         // stale last price beyond that day; liquidate an existing position and
@@ -1123,6 +1130,30 @@ impl<'a> SymbolSim<'a> {
         Ok(())
     }
 
+    pub(super) fn set_entry_allowed(&mut self, allowed: bool) {
+        self.entry_allowed = allowed;
+    }
+
+    pub(super) fn entry_allowed(&self) -> bool {
+        self.entry_allowed
+    }
+
+    /// BT #82-B: sells the whole position of a symbol that left the dynamic
+    /// universe. A fill limited by the participation cap leaves a residual that
+    /// the next rebalance retries.
+    pub(super) fn universe_exit_sell(&mut self, ts: i64, cash: &mut f64) -> Result<(), String> {
+        let Some(mut bar) = self.rebalance_bar(ts).cloned() else { return Ok(()) };
+        if self.position_qty <= 0 {
+            return Ok(());
+        }
+        if let Some((qty, price)) = self.finalize_sell(&bar, self.position_qty, bar.close)? {
+            let mut none = BTreeMap::new();
+            self.apply_sell(&mut bar, qty, price, "UNIVERSE_EXIT", &mut none, cash)?;
+        }
+        self.bar = Some(bar);
+        Ok(())
+    }
+
     /// 보유 중이고 금지 조건(보호 래치·상장폐지·진입창 밖·`max_position_size`)에
     /// 걸리지 않을 때, 평가액이 목표에 1주 이상 모자란 만큼 추가 매수한다.
     pub(super) fn rebalance_buy(
@@ -1133,7 +1164,7 @@ impl<'a> SymbolSim<'a> {
         total_equity: f64,
     ) -> Result<(), String> {
         let Some(mut bar) = self.rebalance_bar(ts).cloned() else { return Ok(()) };
-        if self.position_qty <= 0 || self.protect_state.latched || !self.order_window_open(ts) {
+        if self.position_qty <= 0 || self.protect_state.latched || !self.entry_allowed || !self.order_window_open(ts) {
             return Ok(());
         }
         if self.terminal_day.as_deref().is_some_and(|terminal| bar.candle_day.as_str() >= terminal) {
@@ -1347,6 +1378,149 @@ pub(super) fn run_portfolio_ledger<'a>(
         })
         .collect();
     Ok(LedgerOutcome { curve, stats, audit })
+}
+
+/// BT #82-B dynamic-universe ledger. A separate path from `run_portfolio_ledger`
+/// (the static `equal_rebalance` contract stays untouched) on the same `i128`
+/// shared-cash accounting. On each rebalance bar the universe is re-screened
+/// point-in-time (candles `<= ts`, membership proven for that date), entries are
+/// allowed only for the selected symbols, removed symbols are sold in full, and
+/// held selected symbols are rebalanced to equal weight. Unheld selected symbols
+/// are never force-bought; the strategy decides entries.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_dynamic_ledger<'a>(
+    req: &'a RunRequest,
+    candles_by_symbol: &'a std::collections::HashMap<String, Vec<Candle>>,
+    buy: Option<&'a Condition>,
+    sell: Option<&'a Condition>,
+    graph_plan: Option<&'a RuntimeGraphPlan>,
+    contexts: &[Option<&'a RuntimeSeriesContext>],
+    session_definition: Option<&'a crate::session_evaluation::SessionDefinition>,
+    candle_interval: CandleInterval,
+    config: &super::dynamic_universe::DynamicUniverseConfig,
+) -> Result<(LedgerOutcome, Vec<super::dynamic_universe::RebalanceEvent>), String> {
+    use super::dynamic_universe::{is_rebalance_bar, select_universe, RebalanceEvent};
+    let member = req
+        .dynamic_membership
+        .as_ref()
+        .map(|handle| handle.check.clone())
+        .ok_or_else(|| "PIT_MEMBERSHIP_UNPROVEN: dynamic universe requires a membership proof".to_string())?;
+    let scale = ledger_scale(req.is_us());
+    let n = req.symbols.len();
+    let mut sims: Vec<SymbolSim<'a>> = req
+        .symbols
+        .iter()
+        .enumerate()
+        .map(|(i, symbol)| {
+            let candles = candles_by_symbol.get(symbol).map(Vec::as_slice).unwrap_or_default();
+            SymbolSim::new(symbol, candles, buy, sell, graph_plan, contexts[i], session_definition, req, candle_interval)
+        })
+        .collect();
+    // Nothing may be bought before the first screen decides the universe.
+    for sim in sims.iter_mut() {
+        sim.set_entry_allowed(false);
+    }
+    let pool: Vec<(&str, &[Candle])> = req
+        .symbols
+        .iter()
+        .map(|symbol| (symbol.as_str(), candles_by_symbol.get(symbol).map(Vec::as_slice).unwrap_or_default()))
+        .collect();
+    let screen = config.screen_request();
+    let signal_start_ts = crate::backtester::data_loader::request_start_bound_ts(req).unwrap_or(i64::MIN);
+    let timeline: std::collections::BTreeSet<i64> = sims
+        .iter()
+        .flat_map(|sim| sim.candles.iter().map(|c| c.ts))
+        .filter(|ts| *ts >= signal_start_ts)
+        .collect();
+    let initial_cash_units = (req.initial_capital * scale as f64).round() as i128;
+    let mut cash_units = initial_cash_units;
+    let to_cash = |units: i128| units as f64 / scale as f64;
+    let mut curve = BTreeMap::new();
+    let mut events: Vec<RebalanceEvent> = Vec::new();
+    let mut selected: Vec<String> = Vec::new();
+    let mut prev_ts: Option<i64> = None;
+    for (step_index, ts) in timeline.into_iter().enumerate() {
+        let rebalance_now = is_rebalance_bar(config, step_index, ts, prev_ts);
+        prev_ts = Some(ts);
+        if rebalance_now {
+            if req.cancel_token.as_ref().is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(super::BACKTEST_CANCELLED.to_string());
+            }
+            let (next, matched) = select_universe(config, &screen, &pool, &member, ts);
+            let sorted = |mut v: Vec<String>| { v.sort(); v };
+            let added = sorted(next.iter().filter(|s| !selected.contains(s)).cloned().collect());
+            let removed = sorted(selected.iter().filter(|s| !next.contains(s)).cloned().collect());
+            let kept = sorted(next.iter().filter(|s| selected.contains(s)).cloned().collect());
+            for (sim, symbol) in sims.iter_mut().zip(&req.symbols) {
+                sim.set_entry_allowed(next.contains(symbol));
+            }
+            let date = chrono::DateTime::from_timestamp(ts, 0).map(|t| t.date_naive().to_string()).unwrap_or_default();
+            events.push(RebalanceEvent { date, ts, selected: next.clone(), added, removed, kept, matched });
+            selected = next;
+        }
+        let symbol_count = selected.len().max(1);
+        for i in 0..n {
+            let Some(index) = sims[i].index_at(ts) else { continue };
+            if sims[i].is_done() {
+                continue;
+            }
+            let others_value: f64 = sims
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, sim)| sim.position_qty as f64 * sim.last_close)
+                .sum();
+            let mut cash = to_cash(cash_units);
+            sims[i].step(index, &mut cash, Some(SharedContext { others_value, symbol_count }))?;
+            cash_units += sims[i].take_cash_delta_units();
+        }
+        if rebalance_now {
+            for i in 0..n {
+                if !sims[i].entry_allowed() {
+                    let mut cash = to_cash(cash_units);
+                    sims[i].universe_exit_sell(ts, &mut cash)?;
+                    cash_units += sims[i].take_cash_delta_units();
+                }
+            }
+            if !selected.is_empty() {
+                let total_units = cash_units
+                    + sims.iter().map(|sim| i128::from(sim.position_qty) * i128::from(sim.mark_units())).sum::<i128>();
+                let target_units = total_units / selected.len() as i128;
+                for i in 0..n {
+                    if sims[i].entry_allowed() {
+                        let mut cash = to_cash(cash_units);
+                        sims[i].rebalance_sell(ts, target_units, &mut cash)?;
+                        cash_units += sims[i].take_cash_delta_units();
+                    }
+                }
+                for i in 0..n {
+                    if sims[i].entry_allowed() {
+                        let mut cash = to_cash(cash_units);
+                        let total_equity = cash + sims.iter().map(|sim| sim.position_qty as f64 * sim.last_close).sum::<f64>();
+                        sims[i].rebalance_buy(ts, target_units, &mut cash, total_equity)?;
+                        cash_units += sims[i].take_cash_delta_units();
+                    }
+                }
+            }
+        }
+        let equity = to_cash(cash_units)
+            + sims.iter().map(|sim| sim.position_qty as f64 * sim.last_close).sum::<f64>();
+        curve.insert(curve_epoch_key(ts, candle_interval), equity);
+    }
+    let audit = LedgerAudit {
+        initial_cash_units,
+        final_cash_units: cash_units,
+        realized_net_pnl_units: sims.iter().map(|sim| sim.realized_net_pnl_units).sum(),
+        holdings: sims.iter().map(|sim| (sim.position_qty, sim.mark_units(), sim.position_cost)).collect(),
+    };
+    let stats = sims
+        .into_iter()
+        .map(|mut sim| {
+            sim.stats.open_position = sim.open_position_summary();
+            sim.stats
+        })
+        .collect();
+    Ok((LedgerOutcome { curve, stats, audit }, events))
 }
 
 #[cfg(test)]

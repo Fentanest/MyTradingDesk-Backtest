@@ -73,6 +73,10 @@ pub struct BacktestAssumptions {
     pub fill_model: String,
     pub portfolio_allocation: String,
     pub rebalance_every_bars: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_universe: Option<super::dynamic_universe::DynamicUniverseConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_universe_provenance: Option<super::dynamic_universe::DynamicUniverseProvenance>,
     pub membership_mode: String,
 }
 
@@ -217,6 +221,9 @@ pub struct BacktestResult {
     pub yearly_returns: Vec<YearlyReturnRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_positions: Vec<OpenPositionSummary>,
+    /// BT #82-B: per-rebalance added/removed/kept history (dynamic universe only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebalance_events: Vec<super::dynamic_universe::RebalanceEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validation: Option<ValidationSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]

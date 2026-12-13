@@ -70,6 +70,15 @@ def test_equal_rebalance_is_refused_not_silently_ignored():
             validate_lean_market_context(req.model_copy(update={'portfolio_allocation': allocation, 'rebalance_every_bars': 5}))
 
 
+def test_dynamic_universe_is_refused_not_silently_ignored():
+    req = build_us_daily_request()
+    assert req.dynamic_universe is None
+    validate_lean_market_context(req)
+    dynamic = {'rebalance_schedule': 'monthly', 'top_n': 5, 'market': 'us', 'rank_by': 'adv'}
+    with pytest.raises(LeanBacktestError, match='LEAN_MARKET_CONTEXT_UNSUPPORTED.*dynamic_universe'):
+        validate_lean_market_context(req.model_copy(update={'dynamic_universe': dynamic}))
+
+
 @pytest.mark.parametrize('session', [None, 'daytime'])
 def test_lean_preflight_accepts_us_direct_minutes_with_existing_order_window(session):
     from lean_backend.strategy_check import check_strategy

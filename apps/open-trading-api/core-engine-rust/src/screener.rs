@@ -13,7 +13,7 @@ use crate::{candle::Candle, collection_targets, state::EngineState};
 
 const DEFAULT_LIMIT: usize = 500;
 const MAX_LIMIT: usize = 5000;
-const STALE_DAYS: i64 = 10;
+pub(crate) const STALE_DAYS: i64 = 10;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,22 +64,9 @@ pub async fn run(State(state): State<Arc<EngineState>>, Json(body): Json<Value>)
         .map_err(fail)
 }
 
-struct Candidate { code: String, name: String, exchange: String, exchange_name: String }
-
-pub fn screen(data_root: &str, req: &ScreenRequest) -> Res<Value> {
-    let kr = match req.market.as_str() { "kr" => true, "us" => false, _ => return bad("market must be kr or us") };
-    let pit = match req.mode.as_str() { "pit" => true, "current_snapshot" => false, _ => return bad("mode must be pit or current_snapshot") };
-    let as_of = match (&req.as_of, pit) {
-        (Some(raw), _) => Some(NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-            .map_err(|_| ScreenError(StatusCode::BAD_REQUEST, "as_of must be YYYY-MM-DD".into()))?),
-        (None, true) => return bad("pit mode requires as_of"),
-        (None, false) => None,
-    };
-    if pit && req.industry_code.is_some() {
-        return bad("PIT_UNSUPPORTED_FILTER: industry_code is a current-catalog attribute; use mode=current_snapshot (not usable for backtest PIT)");
-    }
-    if kr && req.industry_code.is_some() { return bad("industry_code is not available for kr"); }
-    if req.preset.as_deref().is_some_and(|p| p != "collection-targets") { return bad("unknown preset"); }
+/// Numeric filter / rank validation shared by the static screener and the
+/// BT #82-B dynamic universe, so both reject exactly the same malformed input.
+pub(crate) fn validate_filters(req: &ScreenRequest) -> Res<()> {
     if let Some(order) = &req.rank_order { if !matches!(order.as_str(), "asc" | "desc") { return bad("rank_order must be asc or desc"); } }
     if let Some(by) = &req.rank_by { if !matches!(by.as_str(), "close" | "adv" | "return_pct" | "volatility_pct" | "rsi") { return bad("unknown rank_by"); } }
     for days in [req.adv_days, req.return_days, req.volatility_days, req.rsi_days, req.above_ma_days, req.below_ma_days].into_iter().flatten() {
@@ -98,6 +85,26 @@ pub fn screen(data_root: &str, req: &ScreenRequest) -> Res<Value> {
     }
     if req.volatility_days == Some(1) { return bad("volatility_days must be at least 2"); }
     if req.min_price.zip(req.max_price).is_some_and(|(l, h)| l > h) { return bad("min_price must not exceed max_price"); }
+    Ok(())
+}
+
+struct Candidate { code: String, name: String, exchange: String, exchange_name: String }
+
+pub fn screen(data_root: &str, req: &ScreenRequest) -> Res<Value> {
+    let kr = match req.market.as_str() { "kr" => true, "us" => false, _ => return bad("market must be kr or us") };
+    let pit = match req.mode.as_str() { "pit" => true, "current_snapshot" => false, _ => return bad("mode must be pit or current_snapshot") };
+    let as_of = match (&req.as_of, pit) {
+        (Some(raw), _) => Some(NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+            .map_err(|_| ScreenError(StatusCode::BAD_REQUEST, "as_of must be YYYY-MM-DD".into()))?),
+        (None, true) => return bad("pit mode requires as_of"),
+        (None, false) => None,
+    };
+    if pit && req.industry_code.is_some() {
+        return bad("PIT_UNSUPPORTED_FILTER: industry_code is a current-catalog attribute; use mode=current_snapshot (not usable for backtest PIT)");
+    }
+    if kr && req.industry_code.is_some() { return bad("industry_code is not available for kr"); }
+    if req.preset.as_deref().is_some_and(|p| p != "collection-targets") { return bad("unknown preset"); }
+    validate_filters(req)?;
     let limit = req.limit.unwrap_or(DEFAULT_LIMIT);
     if limit == 0 || limit > MAX_LIMIT { return bad(format!("limit must be within 1..={MAX_LIMIT}")); }
 
@@ -166,9 +173,9 @@ pub fn screen(data_root: &str, req: &ScreenRequest) -> Res<Value> {
 }
 
 #[derive(Default)]
-struct Metrics { close: f64, adv: Option<f64>, return_pct: Option<f64>, volatility_pct: Option<f64>, rsi: Option<f64> }
+pub(crate) struct Metrics { close: f64, adv: Option<f64>, return_pct: Option<f64>, volatility_pct: Option<f64>, rsi: Option<f64> }
 impl Metrics {
-    fn rank_value(&self, by: &str) -> Option<f64> {
+    pub(crate) fn rank_value(&self, by: &str) -> Option<f64> {
         match by { "close" => Some(self.close), "adv" => self.adv, "return_pct" => self.return_pct, "volatility_pct" => self.volatility_pct, "rsi" => self.rsi, _ => None }
     }
     fn to_json(&self) -> Value {
@@ -182,7 +189,7 @@ impl Metrics {
 }
 
 /// Metrics only from bars already cut at `as_of`. `None` = a requested metric lacks history.
-fn metrics(bars: &[Candle], req: &ScreenRequest) -> Option<Metrics> {
+pub(crate) fn metrics(bars: &[Candle], req: &ScreenRequest) -> Option<Metrics> {
     let close = bars.last()?.close;
     let mut m = Metrics { close, ..Default::default() };
     let n = bars.len();
@@ -220,7 +227,7 @@ fn metrics(bars: &[Candle], req: &ScreenRequest) -> Option<Metrics> {
     Some(m)
 }
 
-fn passes(m: &Metrics, req: &ScreenRequest) -> bool {
+pub(crate) fn passes(m: &Metrics, req: &ScreenRequest) -> bool {
     if m.close.is_nan() { return false; }
     let within = |v: Option<f64>, lo: Option<f64>, hi: Option<f64>| match v {
         Some(v) => lo.is_none_or(|l| v >= l) && hi.is_none_or(|h| v <= h),
@@ -231,6 +238,13 @@ fn passes(m: &Metrics, req: &ScreenRequest) -> bool {
         && within(m.return_pct, req.min_return_pct, req.max_return_pct)
         && within(m.volatility_pct, req.min_volatility_pct, req.max_volatility_pct)
         && within(m.rsi, req.min_rsi, req.max_rsi)
+}
+
+fn parse_ledger_date(raw: &str) -> Option<NaiveDate> {
+    let trimmed = raw.trim();
+    NaiveDate::parse_from_str(trimmed, "%Y%m%d")
+        .or_else(|_| NaiveDate::parse_from_str(trimmed, "%Y-%m-%d"))
+        .ok()
 }
 
 fn kr_candidates(data_root: &str, warnings: &mut Vec<String>) -> Res<(Vec<Candidate>, Option<crate::master::DomesticLifecycleLedger>)> {
@@ -254,22 +268,32 @@ fn kr_candidates(data_root: &str, warnings: &mut Vec<String>) -> Res<(Vec<Candid
             by_code.insert(code.clone(), Candidate { code: code.clone(), name: g.name.clone(), exchange: g.market.to_uppercase(), exchange_name: g.market.to_uppercase() });
         }
     }
+    for code in official_membership(data_root).keys() {
+        by_code.entry(code.clone()).or_insert_with(|| Candidate {
+            code: code.clone(),
+            name: String::new(),
+            exchange: String::new(),
+            exchange_name: String::new(),
+        });
+    }
     Ok((by_code.into_values().collect(), ledger))
 }
 
-fn kr_member(ledger: &Option<crate::master::DomesticLifecycleLedger>, official: &BTreeMap<String, (String, String)>, code: &str, day: NaiveDate) -> bool {
+fn kr_member(ledger: &Option<crate::master::DomesticLifecycleLedger>, official: &BTreeMap<String, (NaiveDate, NaiveDate)>, code: &str, day: NaiveDate) -> bool {
     let at = format!("{day}T23:59:59+00:00");
     if ledger.as_ref().is_some_and(|l| crate::master::lifecycle_generation_at(l, code, &at).is_some()) { return true; }
-    let key = day.to_string();
-    official.get(code).is_some_and(|(first, last)| *first <= key && key <= *last)
+    official.get(code).is_some_and(|(first, last)| *first <= day && day <= *last)
 }
 
 /// Official KRX membership ledger `{symbols:{code:{first_day,last_day}}}` (read-only, optional).
-fn official_membership(data_root: &str) -> BTreeMap<String, (String, String)> {
+/// Accepts both `YYYYMMDD` (real operational ledger format) and `YYYY-MM-DD`.
+fn official_membership(data_root: &str) -> BTreeMap<String, (NaiveDate, NaiveDate)> {
     let path = Path::new(data_root).join("operations/repair-ledger/krx-official-membership.json");
     let Some(doc) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return BTreeMap::new() };
     doc["symbols"].as_object().into_iter().flatten().filter_map(|(code, v)| {
-        Some((code.clone(), (v["first_day"].as_str()?.to_string(), v["last_day"].as_str()?.to_string())))
+        let first = parse_ledger_date(v["first_day"].as_str()?)?;
+        let last = parse_ledger_date(v["last_day"].as_str()?)?;
+        Some((code.clone(), (first, last)))
     }).collect()
 }
 
@@ -281,6 +305,162 @@ fn us_candidates(data_root: &str, industry: Option<&str>) -> Vec<Candidate> {
             let exchange_name = match s.exchange.as_str() { "NAS" => "NASDAQ", "NYS" => "NYSE", "AMS" => "AMEX", other => other }.to_string();
             Candidate { code: s.symbol, name, exchange: s.exchange, exchange_name }
         }).collect()
+}
+
+/// BT #82-B: membership proof usable inside a backtest loop. KR uses the
+/// observed lifecycle ledger plus the official `first_day/last_day` ledger; US
+/// loads the validated `identity-map.json` once (requiring the `by-id` layout)
+/// and resolves ticker attribution and registered `valid_from`/`valid_to` bounds
+/// via `resolve_in_map`. A store without proof is an error (fail-closed), never
+/// an "everything is a member" fallback.
+pub(crate) type MembershipFn = Arc<dyn Fn(&str, NaiveDate) -> bool + Send + Sync>;
+
+pub(crate) fn pit_membership_proof(
+    data_root: &str,
+    kr: bool,
+    pool: &[String],
+) -> Result<(MembershipFn, crate::backtester::dynamic_universe::DynamicUniverseProvenance), String> {
+    use crate::backtester::dynamic_universe::DynamicUniverseProvenance;
+    if kr {
+        let mut warnings = Vec::new();
+        let (_, ledger) = kr_candidates(data_root, &mut warnings).map_err(|e| e.1)?;
+        let official = official_membership(data_root);
+        if ledger.is_none() && official.is_empty() {
+            return Err("PIT_MEMBERSHIP_UNPROVEN: no KR lifecycle ledger or official membership ledger is available".into());
+        }
+        let provenance = DynamicUniverseProvenance {
+            candidate_pool_source: "kr_official_and_lifecycle_ledger".into(),
+            membership_basis: "kr_official_and_lifecycle_ledger".into(),
+            us_provisional_candidate_count: None,
+            survivorship_note: None,
+        };
+        Ok((Arc::new(move |code, day| kr_member(&ledger, &official, code, day)), provenance))
+    } else {
+        if !matches!(crate::us_ticker_identity::coords::detect_layout(data_root),
+            Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. })) {
+            return Err("PIT_MEMBERSHIP_UNPROVEN: US identity-map proof (by-id layout) is unavailable".into());
+        }
+        let map = Arc::new(
+            crate::us_ticker_identity::IdentityMapStore::new(&crate::us_ticker_identity::coords::identity_dir(data_root))
+                .load()
+                .map_err(|e| format!("PIT_MEMBERSHIP_UNPROVEN: US identity map unreadable: {e}"))?,
+        );
+        let us_provisional_count = count_us_provisional_candidates(&map, pool);
+        let survivorship_note = (us_provisional_count > 0).then(|| format!(
+            "미장 후보군 중 {us_provisional_count}종목은 US identity-map에서 상장·폐지 경계(valid_from/valid_to)가 미확정(provisional_unverified) 상태입니다. identity-map은 티커 식별자 귀속과 등록된 재사용·폐지 경계를 검증하지만, 미확정 종목의 과거 상장 여부는 저장된 일봉 존재에 의존하므로 생존 편향이 남을 수 있습니다."
+        ));
+        let provenance = DynamicUniverseProvenance {
+            candidate_pool_source: "us_identity_map".into(),
+            membership_basis: "us_identity_map_coords".into(),
+            us_provisional_candidate_count: Some(us_provisional_count),
+            survivorship_note,
+        };
+        Ok((
+            Arc::new(move |code, day| {
+                crate::us_ticker_identity::coords::resolve_in_map(&map, code, None, day, day).is_ok()
+            }),
+            provenance,
+        ))
+    }
+}
+
+fn count_us_provisional_candidates(
+    map: &crate::us_ticker_identity::identity_map::IdentityMap,
+    pool: &[String],
+) -> usize {
+    use crate::us_ticker_identity::identity_map::AttributionGrade;
+    let mut provisional_symbols: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for r in map.records() {
+        if r.grade != AttributionGrade::FinalProven
+            || (r.valid_from.is_none() && r.valid_to.is_none())
+        {
+            provisional_symbols.insert(r.symbol.as_str());
+            for alias in r.aliases() {
+                provisional_symbols.insert(alias.symbol.as_str());
+            }
+        }
+    }
+    pool.iter()
+        .filter(|raw| {
+            crate::us_candle_store::normalize_symbol(raw)
+                .is_some_and(|sym| provisional_symbols.contains(sym.as_str()))
+        })
+        .count()
+}
+
+/// BT #82-B period-overlapping historical candidate pool (no survivorship narrowing
+/// by the current `symbols.json` snapshot or current `collection-targets` list).
+/// KR reads `krx-official-membership.json` + `symbol-lifecycle.json` for symbols
+/// active on any day in `[start_date, end_date]`; US reads `identity-map.json`
+/// records whose `[valid_from, valid_to]` overlaps `[start_date, end_date]` with
+/// `conflict_state == None`. Sorted and de-duplicated.
+pub(crate) fn dynamic_candidate_pool(
+    data_root: &str,
+    kr: bool,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+) -> Result<Vec<String>, String> {
+    let mut codes = std::collections::BTreeSet::new();
+    if kr {
+        let official = official_membership(data_root);
+        let dir = Path::new(data_root).join("shared/catalog/kr");
+        let ledger = std::fs::read(dir.join("symbol-lifecycle.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<crate::master::DomesticLifecycleLedger>(&b).ok());
+        if ledger.is_none() && official.is_empty() {
+            return Err("PIT_MEMBERSHIP_UNPROVEN: no KR lifecycle ledger or official membership ledger is available".into());
+        }
+        for (code, (first, last)) in &official {
+            if *first <= end_date && start_date <= *last {
+                codes.insert(code.clone());
+            }
+        }
+        if let Some(ledger) = &ledger {
+            for (code, entry) in &ledger.symbols {
+                let overlaps = entry.generations.iter().any(|g| {
+                    let Some(first) = chrono::DateTime::parse_from_rfc3339(&g.first_observed_at)
+                        .ok()
+                        .map(|dt| dt.date_naive())
+                    else {
+                        return false;
+                    };
+                    let inactive = g
+                        .inactive_observed_at
+                        .as_deref()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.date_naive());
+                    first <= end_date && inactive.is_none_or(|end| start_date < end)
+                });
+                if overlaps {
+                    codes.insert(code.clone());
+                }
+            }
+        }
+    } else {
+        use crate::us_ticker_identity::identity_map::ConflictState;
+        if !matches!(
+            crate::us_ticker_identity::coords::detect_layout(data_root),
+            Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. })
+        ) {
+            return Err("PIT_MEMBERSHIP_UNPROVEN: US identity-map proof (by-id layout) is unavailable".into());
+        }
+        let map = crate::us_ticker_identity::IdentityMapStore::new(
+            &crate::us_ticker_identity::coords::identity_dir(data_root),
+        )
+        .load()
+        .map_err(|e| format!("PIT_MEMBERSHIP_UNPROVEN: US identity map unreadable: {e}"))?;
+        for record in map.records() {
+            if record.conflict_state != ConflictState::None {
+                continue;
+            }
+            let from = record.valid_from.unwrap_or(NaiveDate::MIN);
+            let to = record.valid_to.unwrap_or(NaiveDate::MAX);
+            if from <= end_date && start_date <= to {
+                codes.insert(record.symbol.clone());
+            }
+        }
+    }
+    Ok(codes.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -336,5 +516,179 @@ mod tests {
         let ret = out["symbols"][0]["metrics"]["return_pct"].as_f64().unwrap();
         assert!((ret - (119.0 / 114.0 - 1.0) * 100.0).abs() < 1e-9, "{ret}");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dynamic_membership_proof_fails_closed_without_a_ledger_or_by_id_layout() {
+        let dir = crate::test_temp::TestTempDir::new("s3c-proof");
+        let root = dir.to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        for kr in [true, false] {
+            let err = pit_membership_proof(root.to_str().unwrap(), kr, &[]).err().expect("no proof available");
+            assert!(err.contains("PIT_MEMBERSHIP_UNPROVEN"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn kr_official_yyyymmdd_excludes_pre_listing_and_post_delisting_and_includes_delisted_in_pool() {
+        let dir = crate::test_temp::TestTempDir::new("s3c-kr-official");
+        let root = dir.to_path_buf();
+        let catalog = root.join("shared/catalog/kr");
+        let repair = root.join("operations/repair-ledger");
+        let targets = root.join("shared/collection-targets");
+        std::fs::create_dir_all(&catalog).unwrap();
+        std::fs::create_dir_all(&repair).unwrap();
+        std::fs::create_dir_all(&targets).unwrap();
+        // Current catalog & list-mode collection targets ONLY list the surviving stock 005930.
+        std::fs::write(catalog.join("symbols.json"), serde_json::to_vec(&json!([
+            {"code":"005930","name":"Samsung","market":"KOSPI","security_group":"ST","etf_gubun":"0"}
+        ])).unwrap()).unwrap();
+        std::fs::write(targets.join("kr.json"), serde_json::to_vec(&json!({
+            "version":1,"mode":"list","symbols":[{"code":"005930","name":"Samsung"}]
+        })).unwrap()).unwrap();
+        // Real operational krx-official-membership.json uses YYYYMMDD (no hyphens).
+        std::fs::write(repair.join("krx-official-membership.json"), serde_json::to_vec(&json!({
+            "symbols": {
+                "000030": {"first_day": "20141119", "last_day": "20190212"},
+                "005930": {"first_day": "20100104", "last_day": "20260828"},
+                "0001A0": {"first_day": "20260130", "last_day": "20260828"}
+            }
+        })).unwrap()).unwrap();
+
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        // Pool over 2018-01-01..2019-12-31 must include delisted 000030 even though absent from symbols.json & list-mode targets,
+        // and must exclude future IPO 0001A0.
+        let pool = dynamic_candidate_pool(root.to_str().unwrap(), true, d("2018-01-01"), d("2019-12-31")).unwrap();
+        assert_eq!(pool, vec!["000030".to_string(), "005930".to_string()]);
+
+        let (member, prov) = pit_membership_proof(root.to_str().unwrap(), true, &pool).unwrap();
+        assert_eq!(prov.membership_basis, "kr_official_and_lifecycle_ledger");
+        assert!(prov.survivorship_note.is_none());
+        // Listing-year and delisting-year boundaries (catches YYYYMMDD vs YYYY-MM-DD ASCII bug).
+        assert!(!member("000030", d("2014-11-18")), "pre-listing must be false");
+        assert!(member("000030", d("2014-11-19")), "listing day must be true");
+        assert!(member("000030", d("2014-12-01")), "same listing year must be true");
+        assert!(member("000030", d("2019-02-12")), "last trading day must be true");
+        assert!(!member("000030", d("2019-02-13")), "day after delisting must be false");
+        assert!(!member("000030", d("2019-06-01")), "later in delisting year must be false");
+        assert!(!member("0001A0", d("2026-01-29")), "pre-IPO must be false");
+        assert!(member("0001A0", d("2026-01-30")), "IPO day must be true");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn us_dynamic_pool_and_proof_use_identity_map_bounds_and_flag_provisional() {
+        use crate::us_ticker_identity::coords::{identity_dir, publish_layout_marker};
+        use crate::us_ticker_identity::identity_map::{AttributionGrade, IdentityMapStore, IdentityRecord, ValidityBasis};
+
+        let dir = crate::test_temp::TestTempDir::new("s3c-us-idmap");
+        let root = dir.to_path_buf();
+        let root_str = root.to_str().unwrap();
+        publish_layout_marker(root_str, "generation-1").unwrap();
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+
+        let store = IdentityMapStore::new(&identity_dir(root_str));
+        store.initialize_from_registry().unwrap();
+
+        let mut delisted = IdentityRecord::new("OLDX", "NYS", None, None, None, 1).unwrap();
+        delisted.grade = AttributionGrade::FinalProven;
+        delisted.validity_basis = ValidityBasis::RegistryOverride;
+        delisted.valid_from = Some(d("2018-01-01"));
+        delisted.valid_to = Some(d("2020-06-30"));
+        delisted.evidence_urls = vec!["https://example.com/oldx".into()];
+
+        let mut recent = IdentityRecord::new("NEWX", "NAS", None, None, None, 1).unwrap();
+        recent.grade = AttributionGrade::FinalProven;
+        recent.validity_basis = ValidityBasis::RegistryOverride;
+        recent.valid_from = Some(d("2021-01-04"));
+        recent.evidence_urls = vec!["https://example.com/newx".into()];
+
+        let provisional = IdentityRecord::new("PROV", "NAS", None, None, None, 1).unwrap();
+
+        for rec in [delisted, recent, provisional] {
+            store.register(rec).unwrap();
+        }
+
+        // Pool over 2019-01-01..2020-12-31 includes delisted OLDX + PROV, excludes future IPO NEWX.
+        let pool = dynamic_candidate_pool(root_str, false, d("2019-01-01"), d("2020-12-31")).unwrap();
+        assert!(pool.contains(&"OLDX".to_string()), "delisted OLDX overlapping window must be in pool");
+        assert!(pool.contains(&"PROV".to_string()), "provisional PROV must be in pool");
+        assert!(!pool.contains(&"NEWX".to_string()), "future IPO NEWX must be excluded from pool");
+
+        let checked_pool = vec!["OLDX".to_string(), "PROV".to_string()];
+        let (member, prov) = pit_membership_proof(root_str, false, &checked_pool).unwrap();
+        assert_eq!(prov.membership_basis, "us_identity_map_coords");
+        assert_eq!(prov.us_provisional_candidate_count, Some(1));
+        assert!(prov.survivorship_note.as_deref().is_some_and(|n| n.contains("provisional_unverified")));
+
+        assert!(!member("OLDX", d("2017-12-31")));
+        assert!(member("OLDX", d("2020-06-30")));
+        assert!(!member("OLDX", d("2020-07-01")));
+        assert!(!member("NEWX", d("2021-01-03")));
+        assert!(member("NEWX", d("2021-01-04")));
+        assert!(member("PROV", d("2019-06-01")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[ignore = "strictly read-only check against operational data root via MTD_READONLY_REAL_DATA_ROOT"]
+    fn readonly_operational_data_membership_check() {
+        let root = std::env::var("MTD_READONLY_REAL_DATA_ROOT")
+            .expect("set MTD_READONLY_REAL_DATA_ROOT to read-only operational data dir");
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+
+        // 1. KR operational ledgers (krx-official-membership.json YYYYMMDD + symbol-lifecycle.json)
+        let kr_pool = dynamic_candidate_pool(&root, true, d("2018-01-01"), d("2019-12-31")).unwrap();
+        assert!(kr_pool.contains(&"000030".to_string()), "delisted KR 000030 must be in 2018-2019 pool");
+        assert!(kr_pool.contains(&"005930".to_string()), "005930 must be in 2018-2019 pool");
+        assert!(!kr_pool.contains(&"0001A0".to_string()), "2026 IPO 0001A0 must not be in 2018-2019 pool");
+        let (kr_check, kr_prov) = pit_membership_proof(&root, true, &kr_pool).unwrap();
+        assert!(!kr_check("000030", d("2014-11-18")));
+        assert!(kr_check("000030", d("2014-11-19")));
+        assert!(kr_check("000030", d("2014-12-01")));
+        assert!(kr_check("000030", d("2019-02-12")));
+        assert!(!kr_check("000030", d("2019-02-13")));
+        assert!(!kr_check("000030", d("2019-06-01")));
+        assert!(!kr_check("0001A0", d("2026-01-29")));
+        assert!(kr_check("0001A0", d("2026-01-30")));
+        assert!(kr_check("005930", d("2020-06-01")));
+        println!(
+            "READONLY_KR_OK pool_2018_2019={} basis={} note={:?}",
+            kr_pool.len(),
+            kr_prov.membership_basis,
+            kr_prov.survivorship_note
+        );
+
+        // 2. US operational identity-map.json + host layout marker (candle-store/equity/us/.layout-marker.json)
+        let marker_raw = std::fs::read_to_string(
+            Path::new(&root).join("candle-store/equity/us/.layout-marker.json"),
+        ).unwrap();
+        let marker_val: Value = serde_json::from_str(&marker_raw).unwrap();
+        assert_eq!(marker_val["layout_marker"], "us_by_id_v1");
+
+        let us_map = crate::us_ticker_identity::IdentityMapStore::new(
+            &crate::us_ticker_identity::coords::identity_dir(&root),
+        ).load().unwrap();
+        assert!(crate::us_ticker_identity::coords::resolve_in_map(&us_map, "ACI", None, d("2020-06-25"), d("2020-06-25")).is_err());
+        assert!(crate::us_ticker_identity::coords::resolve_in_map(&us_map, "ACI", None, d("2020-06-26"), d("2020-06-26")).is_ok());
+        assert!(crate::us_ticker_identity::coords::resolve_in_map(&us_map, "DV", None, d("2021-04-20"), d("2021-04-20")).is_err());
+        assert!(crate::us_ticker_identity::coords::resolve_in_map(&us_map, "DV", None, d("2021-04-21"), d("2021-04-21")).is_ok());
+        assert!(crate::us_ticker_identity::coords::resolve_in_map(&us_map, "AAPL", None, d("1970-01-01"), d("1970-01-01")).is_ok());
+        let prov_count = count_us_provisional_candidates(&us_map, &["ACI".into(), "DV".into(), "AAPL".into()]);
+        assert_eq!(prov_count, 1, "ACI/DV are final_proven with valid_from, AAPL is provisional_unverified");
+        let conflict_syms: Vec<&str> = us_map.records().iter()
+            .filter(|r| r.conflict_state != crate::us_ticker_identity::identity_map::ConflictState::None)
+            .map(|r| r.symbol.as_str())
+            .collect();
+        assert!(!conflict_syms.is_empty());
+        assert!(crate::us_ticker_identity::coords::resolve_in_map(&us_map, conflict_syms[0], None, d("2024-01-02"), d("2024-01-02")).is_err());
+        println!(
+            "READONLY_US_OK total_records={} conflict_records={} sample_prov_count={} marker_gen={}",
+            us_map.records().len(),
+            conflict_syms.len(),
+            prov_count,
+            marker_val["active_generation"]
+        );
     }
 }

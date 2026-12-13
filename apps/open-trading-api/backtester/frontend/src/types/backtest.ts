@@ -44,8 +44,54 @@ export interface BacktestRequest {
     source: string;
     observed_at: string;
   }>>;
-  portfolio_allocation?: "equal_static" | "equal_rebalance";
+  portfolio_allocation?: "equal_static" | "equal_rebalance" | "dynamic_universe";
   rebalance_every_bars?: number;
+  dynamic_universe?: DynamicUniverseRequest;
+}
+
+/** BT #82-B 동적 유니버스: 주기마다 점 시점(PIT) 재스크리닝으로 편입·편출한다. 국장·미장 공용. */
+export type DynamicUniverseRankBy = "close" | "adv" | "return_pct" | "volatility_pct" | "rsi";
+
+export interface DynamicUniverseFilters {
+  min_price?: number;
+  max_price?: number;
+  adv_days?: number;
+  min_adv?: number;
+  max_adv?: number;
+  return_days?: number;
+  min_return_pct?: number;
+  max_return_pct?: number;
+  volatility_days?: number;
+  min_volatility_pct?: number;
+  max_volatility_pct?: number;
+  rsi_days?: number;
+  min_rsi?: number;
+  max_rsi?: number;
+  above_ma_days?: number;
+  below_ma_days?: number;
+}
+
+export interface DynamicUniverseRequest {
+  rebalance_schedule: "monthly" | "weekly" | "every_n_bars";
+  every_n_bars?: number;
+  top_n: number;
+  /** 생략하면 요청의 symbols 가 후보군이다. 최대 200종목. */
+  candidate_symbols?: string[];
+  market: "kr" | "us";
+  filters: DynamicUniverseFilters;
+  rank_by: DynamicUniverseRankBy;
+  rank_order?: "desc" | "asc";
+}
+
+export interface RebalanceEvent {
+  date: string;
+  ts: number;
+  selected: string[];
+  added: string[];
+  removed: string[];
+  kept: string[];
+  /** top_n 으로 자르기 전에 모든 조건을 통과한 후보 수. */
+  matched: number;
 }
 
 export type OptimizationObjective = "sharpe" | "sortino" | "calmar" | "total_return" | "profit_factor";
@@ -117,8 +163,9 @@ export interface CustomBacktestRequest {
   broker?: string;
   membership_mode?: "off" | "warn" | "strict";
   fill_model?: "candle_close" | "order_book";
-  portfolio_allocation?: "equal_static" | "equal_rebalance";
+  portfolio_allocation?: "equal_static" | "equal_rebalance" | "dynamic_universe";
   rebalance_every_bars?: number;
+  dynamic_universe?: DynamicUniverseRequest;
 }
 
 /**
@@ -280,6 +327,13 @@ export interface BacktestResult {
     fill_model: string;
     portfolio_allocation: string;
     rebalance_every_bars?: number;
+    dynamic_universe?: DynamicUniverseRequest;
+    dynamic_universe_provenance?: {
+      candidate_pool_source: string;
+      membership_basis: string;
+      us_provisional_candidate_count?: number;
+      survivorship_note?: string;
+    };
     membership_mode: string;
   };
   initial_capital: number;
@@ -304,6 +358,8 @@ export interface BacktestResult {
   monthly_returns?: MonthlyReturnRow[];
   yearly_returns?: YearlyReturnRow[];
   open_positions?: OpenPositionSummary[];
+  /** 동적 유니버스 실행에서만: 리밸런싱 시점별 편입·편출·유지 이력. */
+  rebalance_events?: RebalanceEvent[];
   fee_schedule?: string;
   membership_mode: string;
   membership_evidence: Array<{
