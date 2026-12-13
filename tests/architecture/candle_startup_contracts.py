@@ -41,7 +41,7 @@ def test_core_candle_startup_has_zero_wts_entries():
 def test_gateway_registers_only_fixed_candle_backtest_surface():
     main = source("api-gateway-go/main.go").split("func registerGatewayRoutes(", 1)[1].split("\nfunc gatewayCORS", 1)[0]
     assert re.findall(r'handlers\.(Register\w+)\(', main) == [
-        "RegisterHealth", "RegisterMarketCalendarQuery", "RegisterStrategies",
+        "RegisterHealth", "RegisterMarketCalendarQuery", "RegisterStrategies", "RegisterStrategySignalPreview",
         "RegisterFiles", "RegisterSymbols", "RegisterSymbolMasterCollections", "RegisterBacktest", "RegisterWorkspaceState",
         "RegisterCandleIngestionPublic", "RegisterCollectionTargets", "RegisterProviderBadRows", "RegisterSystem", "RegisterSystemOps",
         "RegisterCandleIngestion",
@@ -116,6 +116,23 @@ def test_symbol_master_nginx_allows_only_exact_collection_posts():
     assert pattern.fullmatch("/api/us-symbols/collect")
     assert not pattern.fullmatch("/api/symbols/other")
     assert "location /api/ { return 404; }" in nginx
+
+
+def test_signal_preview_nginx_and_gateway_route_are_exact_post_only():
+    nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
+    route = "location = /api/strategy/signal-preview {"
+    assert nginx.count(route) == 1
+    block = nginx.split(route, 1)[1].split("\n        }", 1)[0]
+    assert "limit_except POST { deny all; }" in block
+    assert "proxy_pass $up_api$request_uri;" in block
+    assert "DELETE" not in block
+    assert nginx.index(route) < nginx.index("location /api/ { return 404; }")
+    # allowlist and Go route must match exactly.
+    main = source("api-gateway-go/main.go")
+    handlers = source("api-gateway-go/handlers/strategies.go")
+    assert "handlers.RegisterStrategySignalPreview(api, deps)" in main
+    assert 'api.Post("/strategy/signal-preview"' in handlers
+    assert "/api/strategy/signal-preview" in source("core-engine-rust/src/main.rs")
 
 
 def test_strategy_editor_nginx_routes_preserve_method_and_fallback_boundaries():

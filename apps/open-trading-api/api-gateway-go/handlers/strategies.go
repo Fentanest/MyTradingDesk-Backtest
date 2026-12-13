@@ -23,6 +23,17 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// signalPreviewTimeout bounds one chart signal preview replay on the Rust engine.
+const signalPreviewTimeout = 60 * time.Second
+
+// RegisterStrategySignalPreview wires POST /api/strategy/signal-preview (BT #83-A):
+// chart indicator and entry/exit signal preview computed by the Rust graph runtime.
+func RegisterStrategySignalPreview(api fiber.Router, d *Deps) {
+	api.Post("/strategy/signal-preview", func(c *fiber.Ctx) error {
+		return forwardWithTimeout(c, d.RustEngine, fiber.MethodPost, "/api/strategy/signal-preview", "", signalPreviewTimeout)
+	})
+}
+
 // RegisterStrategies wires /api/strategies/* endpoints.
 // Strategy definitions live as .kis.yaml files under DataRoot/shared/strategies.
 func RegisterStrategies(g fiber.Router, d *Deps) {
