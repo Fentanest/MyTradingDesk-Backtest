@@ -454,10 +454,12 @@ class LeanCodeGenerator:
         # sanitization collision 감지: 서로 다른 alias가 같은 Python 식별자로 충돌할 경우 suffix 부여
         self._sanitized_alias_map: Dict[str, str] = self._build_sanitized_alias_map()
 
+        self._unique_indicators = self._order_indicators_by_source(self._unique_indicators)
         self._validate_indicators()
 
         # 다시계열 배선 — 어떤 지표/가격을 어느 계열 봉으로 갱신할지.
         self._series_defs, self._alias_series = self._resolve_series()
+        self._validate_source_series()
 
         # offset 조건(N봉 전 참조)이 쓰는 값과 되짚기 깊이.
         self._offset_history, self._offset_depth = self._collect_offset_history()
@@ -920,6 +922,102 @@ class LeanCodeGenerator:
                 f"지표 alias를 변경했다면 조건에서 참조하는 alias도 함께 수정해야 합니다."
             )
 
+    # ------------------------------------------------------------------
+    # 지표 위 지표 (`source` 체이닝)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _indicator_source(indicator) -> Optional[str]:
+        """close 가 아닌 `source` 값(내장 가격 필드 또는 다른 지표 alias). 없으면 None."""
+        if indicator.id not in IndicatorValidator.SOURCE_CAPABLE_INDICATORS:
+            return None
+        raw = (indicator.params or {}).get("source")
+        if not isinstance(raw, str) or not raw.strip() or raw.strip().lower() == "close":
+            return None
+        return raw.strip()
+
+    @classmethod
+    def _is_builtin_source(cls, source: str) -> bool:
+        return source.lower() in IndicatorValidator.BUILTIN_SOURCES
+
+    def _order_indicators_by_source(self, indicators):
+        """`source` 의존성 기준 위상 정렬(안정). 순환·알 수 없는 원천은 거절한다."""
+        by_alias = {(ind.alias or ind.id): ind for ind in indicators}
+        for ind in indicators:
+            source = self._indicator_source(ind)
+            if source and not self._is_builtin_source(source) and source not in by_alias:
+                raise ValueError(
+                    f"INDICATOR_SOURCE_INVALID: indicators.{ind.alias or ind.id}.source: "
+                    f"지표 '{ind.alias or ind.id}'의 입력 원천 '{source}'을(를) 찾을 수 없습니다"
+                )
+        ordered: list = []
+        state: Dict[str, int] = {}
+
+        def visit(alias: str, chain: list) -> None:
+            if state.get(alias) == 2:
+                return
+            if state.get(alias) == 1:
+                raise ValueError(
+                    "INDICATOR_SOURCE_CYCLE: 지표 입력 원천(source) 순환 참조가 감지되었습니다: "
+                    + " -> ".join(chain + [alias])
+                )
+            state[alias] = 1
+            ind = by_alias[alias]
+            source = self._indicator_source(ind)
+            if source and not self._is_builtin_source(source):
+                visit(source, chain + [alias])
+            state[alias] = 2
+            ordered.append(ind)
+
+        for ind in indicators:
+            visit(ind.alias or ind.id, [])
+        return ordered
+
+    def _validate_source_series(self) -> None:
+        """부모·자식 지표가 서로 다른 계열(종목·시간봉)이면 조용히 틀리게 계산하지 않고 거절한다."""
+        for ind in self._unique_indicators:
+            source = self._indicator_source(ind)
+            if source and not self._is_builtin_source(source):
+                alias = ind.alias or ind.id
+                if self._alias_series.get(alias) != self._alias_series.get(source):
+                    raise ValueError(
+                        f"INDICATOR_SOURCE_INVALID: indicators.{alias}.source: 지표 '{alias}'의 입력 원천 "
+                        f"'{source}'은(는) 다른 종목·시간봉 계열이라 사용할 수 없습니다"
+                    )
+
+    def _generate_source_update_lines(
+        self, series_key: Optional[str], bar_var: str, indent: str
+    ) -> List[str]:
+        """`source` 를 쓰는 지표의 갱신 코드(부모 갱신 직후, 위상 순서)."""
+        lines: List[str] = []
+        for ind in self._unique_indicators:
+            source = self._indicator_source(ind)
+            alias = ind.alias or ind.id
+            if not source or self._alias_series.get(alias) != series_key:
+                continue
+            target = f"self.indicators[symbol]['{alias}']"
+            if self._is_builtin_source(source):
+                field = source.lower()
+                o, h, l, c, v = (f"float({bar_var}.{name})" for name in ("Open", "High", "Low", "Close", "Volume"))
+                expr = {
+                    "open": o, "high": h, "low": l, "close": c, "volume": v,
+                    "hl2": f"({h} + {l}) / 2.0",
+                    "hlc3": f"({h} + {l} + {c}) / 3.0",
+                    "ohlc4": f"({o} + {h} + {l} + {c}) / 4.0",
+                }[field]
+                lines.append(f"{indent}if '{alias}' in self.indicators[symbol]:")
+                lines.append(f"{indent}    {target}.Update({bar_var}.Time, Decimal(str({expr})))")
+                continue
+            parent = self._indicator_map[source]
+            parent_output = getattr(parent, "output", None) or "value"
+            ready = f"getattr(self.indicators[symbol].get('{source}'), 'IsReady', True)"
+            value = self._indicator_value_expr(source, parent_output)
+            lines.append(f"{indent}if '{alias}' in self.indicators[symbol] and '{source}' in self.indicators[symbol] and {ready}:")
+            lines.append(f"{indent}    _src_val = float({value})")
+            lines.append(f"{indent}    if math.isfinite(_src_val):")
+            lines.append(f"{indent}        {target}.Update({bar_var}.Time, Decimal(str(_src_val)))")
+        return lines
+
     def _get_tradebar_indicator_aliases(
         self, series_key: Optional[str] = None
     ) -> tuple[List[str], List[str]]:
@@ -946,6 +1044,8 @@ class LeanCodeGenerator:
             alias = ind.alias or ind.id
             if self._alias_series.get(alias) != series_key:
                 continue
+            if self._indicator_source(ind):
+                continue  # `source` 지표는 부모 갱신 직후 별도 코드로 갱신한다.
             info = get_indicator_info(ind.id)
             if info and info.requires_tradebar:
                 tradebar_required.append(alias)
@@ -1014,6 +1114,7 @@ class LeanCodeGenerator:
         tradebar_var: str = "trade_bar",
         indent: str = "            ",
         force_tradebar: Optional[bool] = None,
+        series_key: Optional[str] = None,
     ) -> str:
         """지표 업데이트 코드 생성
 
@@ -1064,6 +1165,12 @@ class LeanCodeGenerator:
 {indent}for alias in {tradebar_aliases_str}:
 {indent}    if alias in self.indicators[symbol]:
 {indent}        self.indicators[symbol][alias].Update({tradebar_var})''')
+
+        # `source`(내장 가격 필드·다른 지표 값)를 입력으로 쓰는 지표: 부모 갱신 뒤, 위상 순서
+        source_lines = self._generate_source_update_lines(series_key, bar_var, indent)
+        if source_lines:
+            lines.append(f"\n{indent}# source 입력 지표 업데이트 (지표 위 지표)")
+            lines.extend(source_lines)
 
         return "\n".join(lines)
     
@@ -2134,6 +2241,7 @@ class Algorithm(QCAlgorithm):
         # minimum history floor. This number is not a substitute readiness gate.
         max_warmup = 0
         initialized_aliases = set()
+        alias_warmup: Dict[str, int] = {}
 
         for indicator in self._unique_indicators:
             # alias 기준으로 중복 제거 (같은 alias면 이미 초기화됨)
@@ -2517,6 +2625,23 @@ class Algorithm(QCAlgorithm):
                 f"            self.indicators[symbol]['{alias}'] = {init_code.split(' = ', 1)[1]}"
             )
             max_warmup = max(max_warmup, warmup)
+            alias_warmup[alias] = warmup
+
+        # `source` 체인은 부모가 첫 값을 낼 때부터 자식이 시작하므로
+        # required(parent) + required(child) - 1 을 체인 전체로 합산한다.
+        for indicator in self._unique_indicators:
+            total = alias_warmup.get(indicator.alias or indicator.id)
+            source = self._indicator_source(indicator)
+            seen: set = set()
+            while total is not None and source and not self._is_builtin_source(source) and source not in seen:
+                seen.add(source)
+                parent_warmup = alias_warmup.get(source)
+                if parent_warmup is None:
+                    break
+                total += parent_warmup - 1
+                source = self._indicator_source(self._indicator_map[source])
+            if total is not None:
+                max_warmup = max(max_warmup, total)
 
         return "\n".join(lines), max_warmup
 
@@ -3502,6 +3627,7 @@ class Algorithm(QCAlgorithm):
                 tradebar_var="strade_bar",
                 indent=" " * 16,
                 force_tradebar=any(self._alias_series.get(alias) == key for alias in self._candlestick_map),
+                series_key=key,
             )
             pattern_update = "\n".join(
                 f"                self.candlesticks[symbol]['{alias}'].Update(strade_bar)"
@@ -3651,7 +3777,7 @@ class Algorithm(QCAlgorithm):
             init = re.sub(r'self.SMA\(symbol, ([^)]+)\)', r'SimpleMovingAverage(\1)', init)
             init = re.sub(r'self.RSI\(symbol, ([^)]+)\)', r'RelativeStrengthIndex(\1, MovingAverageType.Wilders)', init)
             tb, dec = scoped._get_tradebar_indicator_aliases(key)
-            update = scoped._generate_indicator_update_code(tb, dec, force_tradebar=bool(scoped.schema.candlesticks))
+            update = scoped._generate_indicator_update_code(tb, dec, force_tradebar=bool(scoped.schema.candlesticks), series_key=key)
             patterns = '\n'.join(f"            self.candlesticks[symbol]['{c.alias or c.id}'].Update(trade_bar)" for c in scoped.schema.candlesticks)
             values = scoped._generate_indicator_values(key)
             entries = [f"{scoped._get_indicator_code(a, o, key)[1]!r}: {scoped._get_indicator_code(a, o, key)[0]}" for a, o in outputs]

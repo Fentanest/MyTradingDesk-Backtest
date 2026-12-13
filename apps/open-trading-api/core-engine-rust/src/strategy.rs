@@ -360,10 +360,23 @@ pub(crate) fn validate_indicator_parameters(s: &KisStrategy) -> Result<(), Strin
     for (i, indicator) in s.strategy.indicators.iter().flatten().enumerate() {
         let params = indicator.params.iter()
             .map(|(key, value)| (key.clone(), yaml_scalar_to_json(value))).collect();
+        let output = indicator.output.as_deref().unwrap_or("value");
+        crate::indicator_map::validate_indicator_params(
+            &indicator.id, output, &params, &format!("strategy.indicators[{i}].params"), false)?;
         crate::c1_preparation::requirements::validate_u36_builder(
-            &indicator.id, indicator.output.as_deref().unwrap_or("value"), &params,
+            &indicator.id, output, &params,
             &format!("strategy.indicators[{i}].params"))?;
     }
+    let decls = s.strategy.indicators.iter().flatten().enumerate().map(|(i, indicator)| {
+        let alias = if indicator.alias.trim().is_empty() { indicator.id.trim() } else { indicator.alias.trim() };
+        crate::indicator_map::SourceDecl {
+            alias,
+            source: indicator.params.get("source").and_then(YamlValue::as_str),
+            series: String::new(), // coordinates come from condition metadata; checked on graph nodes
+            path: format!("strategy.indicators[{i}].params"),
+        }
+    }).collect::<Vec<_>>();
+    crate::indicator_map::validate_source_graph(&decls)?;
     Ok(())
 }
 

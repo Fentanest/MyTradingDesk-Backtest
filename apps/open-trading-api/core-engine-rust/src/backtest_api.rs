@@ -1874,7 +1874,7 @@ mod tests {
                 assert_eq!(indicator.data["params"]["period"], values["p"]);
                 if name.starts_with("F03") {
                     assert_eq!(indicator.data["indicator_id"], json!("ema"));
-                    assert_eq!(indicator.data["params"]["nested"], json!([42, {"enabled": false}]));
+                    assert_eq!(plan.state_defaults["nested_check"], json!([42, {"enabled": false}]));
                     assert_eq!(indicator.data["series_timeframe"], json!("15m"));
                     let (resolved, _) = crate::param_resolution::resolve(&doc, &values).unwrap();
                     assert_eq!(resolved.strategy.entry.unwrap().conditions[0].value.as_ref().unwrap().as_i64(), Some(42));

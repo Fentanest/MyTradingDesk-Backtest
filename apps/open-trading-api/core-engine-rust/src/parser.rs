@@ -565,12 +565,23 @@ pub fn validate(s: &KisStrategy) -> ValidationReport {
         );
     }
 
-    for ind in s.strategy.indicators.iter().flatten() {
+    for (index, ind) in s.strategy.indicators.iter().flatten().enumerate() {
         if ind.id.trim().is_empty() {
             errors.push("indicator.id is required".to_string());
             continue;
         }
         let indicator_id = static_indicator_id(s, &ind.id);
+        if !indicator_id.starts_with('$') {
+            if let Err(error) = crate::indicator_map::validate_indicator_params(
+                &indicator_id,
+                ind.output.as_deref().unwrap_or("value"),
+                &static_indicator_params(ind),
+                &format!("strategy.indicators[{index}].params"),
+                true,
+            ) {
+                errors.push(error);
+            }
+        }
         if resolve_indicator(&indicator_id, "value", &static_indicator_params(ind)).is_none() {
             let alias = if ind.alias.trim().is_empty() {
                 ind.id.trim()
@@ -581,6 +592,26 @@ pub fn validate(s: &KisStrategy) -> ValidationReport {
                 "지표 `{alias}`(`{indicator_id}`)는 현재 실행 엔진이 계산할 수 없습니다. \
                  그대로 두면 지표 계열이 통째로 비어(NaN) 조건이 항상 거짓이 됩니다."
             ));
+        }
+    }
+
+    {
+        let decls = s
+            .strategy
+            .indicators
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, ind)| !ind.id.trim().is_empty())
+            .map(|(index, ind)| crate::indicator_map::SourceDecl {
+                alias: if ind.alias.trim().is_empty() { ind.id.trim() } else { ind.alias.trim() },
+                source: ind.params.get("source").and_then(YamlValue::as_str).filter(|v| !v.trim().starts_with('$')),
+                series: String::new(),
+                path: format!("strategy.indicators[{index}].params"),
+            })
+            .collect::<Vec<_>>();
+        if let Err(error) = crate::indicator_map::validate_source_graph(&decls) {
+            errors.push(error);
         }
     }
 

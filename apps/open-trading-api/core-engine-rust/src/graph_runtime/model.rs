@@ -1890,6 +1890,7 @@ pub(crate) fn build_plan_with_entrypoints(
             .push(edge.clone());
         outgoing.entry(edge.source.clone()).or_default().push(edge);
     }
+    link_indicator_sources(&mut node_map, &params);
 
     let entry_trigger = if entry_trigger.trim().is_empty() {
         "bar_close".to_string()
@@ -1984,6 +1985,90 @@ fn validate_risk_node_pairing(node: &RuntimeGraphNode, risk: &RuntimeRiskSetting
     if configured { Ok(()) } else { Err(missing(&format!("rule={rule}"))) }
 }
 
+fn node_source_param(node: &RuntimeGraphNode, effective_params: &BTreeMap<String, Value>) -> Option<String> {
+    node.data
+        .get("params")
+        .and_then(Value::as_object)
+        .and_then(|params| params.get("source"))
+        .map(|value| super::interpreter::resolve_param_value(value, effective_params))
+        .and_then(|value| value.as_str().map(|text| text.trim().to_string()))
+        .filter(|text| !text.is_empty())
+}
+
+/// Unknown / cross-series / cyclic indicator `source` aliases fail the plan.
+fn validate_indicator_node_sources(
+    effective_params: &BTreeMap<String, Value>,
+    nodes: &[RuntimeGraphNode],
+) -> Result<(), String> {
+    let indicators = nodes.iter().filter(|node| node.kind == "indicator").collect::<Vec<_>>();
+    let aliases = indicators
+        .iter()
+        .map(|node| read_json_string(node.data.get("alias")).unwrap_or_else(|| node.id.clone()))
+        .collect::<Vec<_>>();
+    let sources = indicators
+        .iter()
+        .map(|node| node_source_param(node, effective_params))
+        .collect::<Vec<_>>();
+    let decls = indicators
+        .iter()
+        .enumerate()
+        .map(|(i, node)| {
+            let series = node_series_ref(node, "");
+            crate::indicator_map::SourceDecl {
+                alias: aliases[i].as_str(),
+                source: sources[i].as_deref(),
+                series: format!("{}@{}", series.target, series.timeframe),
+                path: format!("graph.nodes.{}.data.params", node.id),
+            }
+        })
+        .collect::<Vec<_>>();
+    crate::indicator_map::validate_source_graph(&decls)
+}
+
+/// Embeds each source parent (recursively) into the child's `source_node` so the
+/// interpreter can evaluate chains from the child alone, in dependency order,
+/// without a shared mutable cache (replay prefix paths included). Chains were
+/// validated acyclic by `validate_indicator_node_sources`.
+fn link_indicator_sources(node_map: &mut HashMap<String, RuntimeGraphNode>, params: &BTreeMap<String, Value>) {
+    fn embed(
+        alias: &str,
+        by_alias: &HashMap<String, Map<String, Value>>,
+        params: &BTreeMap<String, Value>,
+        depth: usize,
+    ) -> Option<Map<String, Value>> {
+        if depth > 32 {
+            return None;
+        }
+        let mut data = by_alias.get(alias)?.clone();
+        let parent = data
+            .get("params")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("source"))
+            .map(|value| super::interpreter::resolve_param_value(value, params))
+            .and_then(|value| value.as_str().map(|text| text.trim().to_string()))
+            .filter(|text| !text.is_empty() && !crate::indicator_map::is_builtin_source(text));
+        if let Some(parent) = parent {
+            if let Some(parent_data) = embed(&parent, by_alias, params, depth + 1) {
+                data.insert("source_node".to_string(), Value::Object(parent_data));
+            }
+        }
+        Some(data)
+    }
+    let by_alias = node_map
+        .values()
+        .filter(|node| node.kind == "indicator")
+        .filter_map(|node| Some((read_json_string(node.data.get("alias"))?, node.data.clone())))
+        .collect::<HashMap<_, _>>();
+    for node in node_map.values_mut().filter(|node| node.kind == "indicator") {
+        let Some(alias) = read_json_string(node.data.get("alias")) else { continue };
+        if let Some(mut linked) = embed(&alias, &by_alias, params, 0) {
+            if let Some(parent) = linked.remove("source_node") {
+                node.data.insert("source_node".to_string(), parent);
+            }
+        }
+    }
+}
+
 fn validate_watch_bot_nodes(
     effective_params: &BTreeMap<String, Value>,
     entry_trigger: &str,
@@ -1993,6 +2078,7 @@ fn validate_watch_bot_nodes(
     risk: &RuntimeRiskSettings,
 ) -> Result<(), String> {
     validate_graph_trigger(entry_trigger)?;
+    validate_indicator_node_sources(effective_params, nodes)?;
     let edge_sources = edges.iter().map(|edge| edge.source.as_str()).collect::<HashSet<_>>();
     let trigger_nodes = nodes
         .iter()
@@ -2070,6 +2156,8 @@ fn validate_watch_bot_nodes(
                             .collect::<BTreeMap<_, _>>()
                     })
                     .unwrap_or_default();
+                crate::indicator_map::validate_indicator_params(
+                    &indicator_id, &output, &params, &format!("graph.nodes.{}.data.params", node.id), false)?;
                 crate::c1_preparation::requirements::validate_u36_builder(
                     &indicator_id, &output, &params, &format!("graph.nodes.{}.data.params", node.id))?;
                 if resolve_indicator(&indicator_id, &output, &params).is_none() {

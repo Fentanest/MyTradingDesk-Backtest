@@ -52,7 +52,7 @@ def test_param_request_preflight(name, mode):
         offset_plan = strategy_requirements(closed_offset, request.param_overrides, frame, 'kr')
         assert offset_plan['series'] == [{'target': 'self', 'timeframe': frame, 'required_bars': overrides['p'] + 1}]
         assert schema.indicators[0].id == 'ema'  # outside options: existing Rust behavior
-        assert schema.indicators[0].params['nested'] == [42, {'enabled': False}]
+        assert resolve_document(document, overrides)[0]['strategy']['state']['variables'][0]['initial_value'] == [42, {'enabled': False}]
         assert schema.entry.value == 42
         assert schema.entry.series_timeframe == '15m'
         assert schema.entry.candle_offset_bars == 1

@@ -2797,3 +2797,53 @@ pub fn high_breakout_level(
         })
         .collect()
 }
+
+/// The single-series indicators (input is one `&[f64]`, not OHLC candles).
+/// `None` for any other runtime indicator name. Shared by the candle-close path
+/// in `dsl::resolve_series_with_context` and the `source` chaining path.
+pub fn single_series_indicator(name: &str, params: &[f64], values: &[f64]) -> Option<Vec<f64>> {
+    let p = |i: usize| params.get(i).copied().unwrap_or(0.0) as usize;
+    let pf = |i: usize| params.get(i).copied().unwrap_or(0.0);
+    Some(match name {
+        "ma" | "sma" => sma(values, p(0)),
+        "ema" => ema(values, p(0)),
+        "alma" => alma(values, p(0), params.get(1).copied().unwrap_or(6.0), params.get(2).copied().unwrap_or(0.85)),
+        "dema" => dema(values, p(0)),
+        "tema" => tema(values, p(0)),
+        "t3" => t3(values, p(0), params.get(1).copied().unwrap_or(0.7)),
+        "hma" => hma(values, p(0)),
+        "lwma" => lwma(values, p(0)),
+        "trima" => trima(values, p(0)),
+        "wma" => wma(values, p(0)),
+        "kama" => kama(values, p(0)),
+        "vidya" => vidya(values, p(0)),
+        "zlema" => zlema(values, p(0)),
+        "rsi" => rsi(values, p(0)),
+        "roc" | "returns" => roc(values, p(0)),
+        "momentum" => momentum(values, p(0)),
+        "bb_upper" => bbands(values, p(0), pf(1)).upper,
+        "bb_middle" => bbands(values, p(0), pf(1)).middle,
+        "bb_lower" => bbands(values, p(0), pf(1)).lower,
+        "bb_percent_b" => bb_percent_b(values, p(0), pf(1)),
+        "bb_bandwidth" => bb_bandwidth(values, p(0), pf(1)),
+        "std" => stddev(values, p(0)),
+        "variance" => variance(values, p(0)),
+        _ => return None,
+    })
+}
+
+/// Runs a single-series indicator over a parent series that has leading NaN
+/// warm-up (an indicator-of-indicator input). The calculation starts at the first
+/// finite parent value, so e.g. `EMA(RSI(14), 9)` seeds on the 9th finite RSI,
+/// exactly like feeding LEAN's child indicator only once the parent is ready.
+/// `start == 0` is identical to `single_series_indicator`.
+pub fn compute_on_finite_tail(name: &str, params: &[f64], values: &[f64]) -> Option<Vec<f64>> {
+    let start = values.iter().position(|value| value.is_finite()).unwrap_or(values.len());
+    if start == 0 {
+        return single_series_indicator(name, params, values);
+    }
+    let tail = single_series_indicator(name, params, &values[start..])?;
+    let mut out = vec![f64::NAN; values.len()];
+    out[start..].copy_from_slice(&tail);
+    Some(out)
+}
