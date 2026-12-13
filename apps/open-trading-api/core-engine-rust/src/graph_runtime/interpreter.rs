@@ -1794,46 +1794,50 @@ impl<'a> EvalSession<'a> {
         }
     }
 
-    fn input_reached(&mut self, node_id: &str) -> bool {
+    fn input_reached(&mut self, node_id: &str) -> Result<bool, String> {
         let Some(edges) = self.plan.incoming.get(node_id).cloned() else {
-            return true;
+            return Ok(true);
         };
-        edges.into_iter().any(|edge| {
-            let source = self.evaluate_node(&edge.source);
-            self.edge_reaches_target(&source, edge.branch.as_deref())
-        })
+        // Evaluate every source (no short-circuit) so an evaluation error on any
+        // incoming edge is surfaced instead of depending on edge order.
+        let mut reached = false;
+        for edge in edges {
+            let source = self.evaluate_node(&edge.source)?;
+            reached |= self.edge_reaches_target(&source, edge.branch.as_deref());
+        }
+        Ok(reached)
     }
 
-    fn predicate_inputs(&mut self, node_id: &str) -> Vec<bool> {
+    fn predicate_inputs(&mut self, node_id: &str) -> Result<Vec<bool>, String> {
         let Some(edges) = self.plan.incoming.get(node_id).cloned() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut results = Vec::new();
         for edge in edges {
             if edge.branch.as_deref() == Some("loop") {
                 continue;
             }
-            let source = self.evaluate_node(&edge.source);
+            let source = self.evaluate_node(&edge.source)?;
             if source.reached {
                 if let Some(value) = source.predicate {
                     results.push(value);
                 }
             }
         }
-        results
+        Ok(results)
     }
 
-    fn evaluate_node(&mut self, node_id: &str) -> NodeEvaluation {
+    fn evaluate_node(&mut self, node_id: &str) -> Result<NodeEvaluation, String> {
         if let Some(cached) = self.memo.get(node_id) {
-            return cached.clone();
+            return Ok(cached.clone());
         }
         let Some(node) = self.plan.nodes.get(node_id) else {
-            return NodeEvaluation::default();
+            return Ok(NodeEvaluation::default());
         };
         let reached = if node.kind == "trigger" {
             self.active_entrypoints.contains(node_id)
         } else {
-            self.input_reached(node_id)
+            self.input_reached(node_id)?
         };
 
         let evaluation = match node.kind.as_str() {
@@ -1845,7 +1849,7 @@ impl<'a> EvalSession<'a> {
                 let mode =
                     read_string(&node.data, "mode").unwrap_or_else(|| "condition".to_string());
                 if mode == "logic_group" {
-                    let inputs = self.predicate_inputs(node_id);
+                    let inputs = self.predicate_inputs(node_id)?;
                     let logic =
                         read_string(&node.data, "logic").unwrap_or_else(|| "AND".to_string());
                     let predicate = if inputs.is_empty() {
@@ -1870,7 +1874,9 @@ impl<'a> EvalSession<'a> {
                             self.series_context,
                             self.fundamentals,
                         )
-                        .unwrap_or(false)
+                        .map_err(|error| {
+                            format!("condition node `{}` evaluation failed: {error}", node.id)
+                        })?
                     } else {
                         false
                     };
@@ -1885,19 +1891,19 @@ impl<'a> EvalSession<'a> {
                 let predicate = match flow.as_str() {
                     "if" => {
                         // OR of incoming predicates (any branch true).
-                        let inputs = self.predicate_inputs(node_id);
+                        let inputs = self.predicate_inputs(node_id)?;
                         Some(inputs.into_iter().any(|value| value))
                     }
                     "gate" => {
                         // AND gate: pass only when every incoming predicate is true.
-                        let inputs = self.predicate_inputs(node_id);
+                        let inputs = self.predicate_inputs(node_id)?;
                         Some(inputs.iter().all(|value| *value))
                     }
                     "parallel" => Some(true), // fan-out: pass through to every branch
                     "merge" => {
                         // Join: pass when any incoming branch is true, or when it is a
                         // purely structural merge with no predicate inputs.
-                        let inputs = self.predicate_inputs(node_id);
+                        let inputs = self.predicate_inputs(node_id)?;
                         Some(inputs.is_empty() || inputs.into_iter().any(|value| value))
                     }
                     "trading_window" => Some(evaluate_trading_window_flow(node, self.state)),
@@ -1925,7 +1931,7 @@ impl<'a> EvalSession<'a> {
             },
         };
         self.memo.insert(node_id.to_string(), evaluation.clone());
-        evaluation
+        Ok(evaluation)
     }
 }
 
@@ -2287,7 +2293,7 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
 
         for action in &actions {
             let kind = read_string(&action.data, "action").unwrap_or_default();
-            if kind != "set_state" || !state_session.evaluate_node(&action.id).reached {
+            if kind != "set_state" || !state_session.evaluate_node(&action.id)?.reached {
                 continue;
             }
             let mut overlay = effective_state.clone();
@@ -2322,7 +2328,7 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
 
     for action in &actions {
         let kind = read_string(&action.data, "action").unwrap_or_default();
-        if kind == "set_state" || !session.evaluate_node(&action.id).reached {
+        if kind == "set_state" || !session.evaluate_node(&action.id)?.reached {
             continue;
         }
         match kind.as_str() {
@@ -2359,7 +2365,7 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
         for edge in plan.incoming.get(&action.id).into_iter().flatten() {
             let Some(node) = plan.nodes.get(&edge.source).filter(|n| n.kind == "risk") else { continue; };
             if edge.branch.as_deref() != Some("true")
-                || session.evaluate_node(&node.id).predicate != Some(true) { continue; }
+                || session.evaluate_node(&node.id)?.predicate != Some(true) { continue; }
             let reason = match read_string(&node.data, "rule").as_deref().unwrap_or("stop_loss") {
                 "stop_loss" => "STOP_LOSS",
                 "break_even" => "BREAK_EVEN",
