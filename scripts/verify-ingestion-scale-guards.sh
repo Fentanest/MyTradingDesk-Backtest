@@ -42,6 +42,14 @@ for arg in "$@"; do
 	esac
 done
 
+# 아키텍처 시험은 pytest 로 돈다. 시험용 Python 이 없으면 Rust 빌드·시험을
+# 돌리기 전에 원인을 바로 보여 주고 실패한다(조용히 0건·통과로 뭉개지 않는다).
+if ! "$PYTHON" -c "import pytest" >/dev/null 2>&1; then
+	echo "❌ 시험용 Python 없음 — $PYTHON 에서 pytest 를 실행할 수 없다." >&2
+	echo "   해결: MTD_TEST_PYTHON=$ROOT/.venv-tests/bin/python 지정 또는 $ROOT/.venv-tests 준비" >&2
+	exit 1
+fi
+
 failures=0
 declare -a results=()
 
