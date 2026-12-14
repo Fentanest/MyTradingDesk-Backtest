@@ -1010,26 +1010,29 @@ pub(crate) fn parse_domestic_index_minute_rows(
     Ok(paired.into_iter().unzip())
 }
 
+/// LS overseas-index regular session in America/New_York local time.
+/// LS minute labels are ET end times, so 09:30:00 through 16:00:00 is the
+/// regular session and 16:01 onward is after-hours.
+pub(crate) fn is_overseas_index_regular_session_ts(ts: i64) -> bool {
+    let Some(utc) = chrono::DateTime::from_timestamp(ts, 0) else {
+        return false;
+    };
+    let et = utc.with_timezone(&New_York);
+    let et_secs = i64::from(et.hour()) * 3600 + i64::from(et.minute()) * 60 + i64::from(et.second());
+    (9 * 3600 + 30 * 60..=16 * 3600).contains(&et_secs)
+}
+
 /// Drop forming and out-of-regular-session overseas-index minute bars from an
-/// already parsed `t3518` page. LS labels are ET end times, so the regular
-/// session is 09:30:00 through 16:00:00 ET; 16:01 onward is after-hours.
+/// already parsed `t3518` page. The shared completion and session predicates
+/// keep both index markets and the offline cleanup command identical.
 pub(crate) fn filter_completed_overseas_index_intraday_rows(
     rows: &mut Vec<Candle>,
     minutes: i64,
     now_ts: i64,
 ) {
     rows.retain(|candle| {
-        if !is_intraday_bar_completed(candle.ts, minutes, now_ts) {
-            return false;
-        }
-        let Some(utc) = chrono::DateTime::from_timestamp(candle.ts, 0) else {
-            return false;
-        };
-        let et = utc.with_timezone(&New_York);
-        let et_secs = i64::from(et.hour()) * 3600
-            + i64::from(et.minute()) * 60
-            + i64::from(et.second());
-        (9 * 3600 + 30 * 60..=16 * 3600).contains(&et_secs)
+        is_intraday_bar_completed(candle.ts, minutes, now_ts)
+            && is_overseas_index_regular_session_ts(candle.ts)
     });
 }
 
