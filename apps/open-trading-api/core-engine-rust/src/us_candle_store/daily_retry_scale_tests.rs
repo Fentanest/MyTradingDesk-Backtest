@@ -21,9 +21,105 @@ fn state_for(root: &str, url: &str) -> Arc<EngineState> {
     })
 }
 
-async fn serve(healthy: u64, delay_ms: u64, date: String, inflight: Arc<Stats>)
-    -> (String, tokio::task::JoinHandle<()>)
-{
+/// Deterministic overlap barrier for `same_symbol_two_trading_dates_never_overlap`.
+/// The first XSAME request completes normally; the second trading date of XSAME
+/// (which can only be dispatched after the first releases the coordinate lock)
+/// and YOTHER must both be in the `/v2/execute` handler before either finishes.
+struct OverlapBarrier {
+    xsames: AtomicUsize,
+    yothers: AtomicUsize,
+    changed: tokio::sync::watch::Sender<(usize, usize)>,
+    timed_out: std::sync::atomic::AtomicBool,
+    xsame_lock: std::sync::OnceLock<std::path::PathBuf>,
+    unlocked_xsame: std::sync::atomic::AtomicBool,
+}
+
+impl OverlapBarrier {
+    fn new() -> Arc<Self> {
+        let (changed, _) = tokio::sync::watch::channel((0usize, 0usize));
+        Arc::new(Self {
+            xsames: AtomicUsize::new(0),
+            yothers: AtomicUsize::new(0),
+            changed,
+            timed_out: std::sync::atomic::AtomicBool::new(false),
+            xsame_lock: std::sync::OnceLock::new(),
+            unlocked_xsame: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn bind_root(&self, root: &str) {
+        let date = chrono::NaiveDate::from_ymd_opt(2099, 1, 2).unwrap();
+        let path = collection_lock_path(root, "D", "XSAME", None, date, date)
+            .with_extension("collection-lock");
+        let _ = self.xsame_lock.set(path);
+    }
+
+    fn observe_xsame_lock(&self) {
+        if let Some(path) = self.xsame_lock.get() {
+            // The worker holds the coordinate lock for the whole request; the same
+            // in-process lock cannot be acquired again while XSAME is in flight.
+            if crate::backfill_util::file_lock(path).try_lock().is_ok() {
+                self.unlocked_xsame.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> (usize, usize) {
+        (
+            self.xsames.load(Ordering::SeqCst),
+            self.yothers.load(Ordering::SeqCst),
+        )
+    }
+
+    fn publish(&self) {
+        let _ = self.changed.send(self.snapshot());
+    }
+
+    async fn wait_for(&self, symbol: &str) {
+        if symbol == "XSAME" {
+            let arrival = self.xsames.fetch_add(1, Ordering::SeqCst) + 1;
+            self.publish();
+            if arrival < 2 {
+                return;
+            }
+            self.await_condition("YOTHER entry after the second XSAME request", |x, y| x >= 2 && y >= 1)
+                .await;
+        } else if symbol == "YOTHER" {
+            self.yothers.fetch_add(1, Ordering::SeqCst);
+            self.publish();
+            self.await_condition("second XSAME request while YOTHER is in flight", |x, y| x >= 2 && y >= 1)
+                .await;
+        }
+    }
+
+    async fn await_condition(&self, label: &str, ready: impl Fn(usize, usize) -> bool) {
+        let mut rx = self.changed.subscribe();
+        let waited = async {
+            loop {
+                let (x, y) = *rx.borrow();
+                if ready(x, y) {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(10), waited).await.is_err() {
+            self.timed_out.store(true, Ordering::SeqCst);
+            let (x, y) = self.snapshot();
+            panic!("overlap barrier timed out after 10s waiting for {label} (xsame={x}, yother={y})");
+        }
+    }
+}
+
+async fn serve(
+    healthy: u64,
+    delay_ms: u64,
+    date: String,
+    inflight: Arc<Stats>,
+    barrier: Option<Arc<OverlapBarrier>>,
+) -> (String, tokio::task::JoinHandle<()>) {
     let tr = collection_tr("D");
     let (out_block, out_rows, in_block) = (format!("{tr}OutBlock"), format!("{tr}OutBlock1"), format!("{tr}InBlock"));
     let app = axum::Router::new()
@@ -35,6 +131,7 @@ async fn serve(healthy: u64, delay_ms: u64, date: String, inflight: Arc<Stats>)
             let symbol = request["body"][in_block.as_str()]["symbol"].as_str().unwrap_or("").to_owned();
             let inflight = inflight.clone();
             let date = date.clone();
+            let barrier = barrier.clone();
             async move {
                 inflight.2.fetch_add(1, Ordering::SeqCst);
                 {
@@ -45,7 +142,15 @@ async fn serve(healthy: u64, delay_ms: u64, date: String, inflight: Arc<Stats>)
                 }
                 let now = inflight.0.fetch_add(1, Ordering::SeqCst) + 1;
                 inflight.1.fetch_max(now, Ordering::SeqCst);
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                if let Some(barrier) = &barrier {
+                    if symbol == "XSAME" {
+                        barrier.observe_xsame_lock();
+                    }
+                    barrier.wait_for(&symbol).await;
+                }
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
                 inflight.0.fetch_sub(1, Ordering::SeqCst);
                 inflight.3.lock().unwrap().get_mut(&symbol).unwrap().0 -= 1;
                 axum::Json(serde_json::json!({"status":200,"headers":{"tr_cont":"N"},
@@ -79,13 +184,23 @@ struct Case {
 async fn run_case(tag: &str, healthy: u64, count: usize, delay_ms: u64) -> Case {
     let symbols: Vec<String> = (0..count).map(|i| format!("T{i:03}")).collect();
     let entries = symbols.iter().map(|s| (s.clone(), "2099-01-02".to_string())).collect();
-    run_entries(tag, healthy, entries, delay_ms, 0).await
+    run_entries(tag, healthy, entries, delay_ms, 0, None).await
 }
 
-async fn run_entries(tag: &str, healthy: u64, entries: Vec<(String, String)>, delay_ms: u64, max_calls: u32) -> Case {
+async fn run_entries(
+    tag: &str,
+    healthy: u64,
+    entries: Vec<(String, String)>,
+    delay_ms: u64,
+    max_calls: u32,
+    barrier: Option<Arc<OverlapBarrier>>,
+) -> Case {
     let _gate = crate::test_update_gate::us().await;
     let root_dir = crate::test_temp::TestTempDir::new(tag);
     let root = root_dir.as_str().to_owned();
+    if let Some(barrier) = &barrier {
+        barrier.bind_root(&root);
+    }
     let _owner = crate::series_ledger_store::test_owner(&root);
     let mut symbols: Vec<&str> = entries.iter().map(|(s, _)| s.as_str()).collect();
     symbols.dedup();
@@ -94,7 +209,7 @@ async fn run_entries(tag: &str, healthy: u64, entries: Vec<(String, String)>, de
     // and the run measures dispatch, not canonical promotion.
     let settled = daily_storage_settled_date(Utc::now().timestamp());
     let inflight = new_stats();
-    let (url, server) = serve(healthy, delay_ms, settled.replace('-', ""), inflight.clone()).await;
+    let (url, server) = serve(healthy, delay_ms, settled.replace('-', ""), inflight.clone(), barrier).await;
     let state = state_for(&root, &url);
     save_update_state(&root, &UsUpdateState {
         daily_retries: entries.iter().map(|(s, d)| retry_entry(s, d)).collect(),
@@ -219,7 +334,7 @@ async fn released_slot_wakes_waiter_immediately_and_four_way_contention_complete
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     let inflight = new_stats();
-    let (url, server) = serve(1, 0, "20260904".into(), inflight).await;
+    let (url, server) = serve(1, 0, "20260904".into(), inflight, None).await;
     let state = state_for(&root, &url);
     let held = collection_gate::Ticket::new(&root, "D").enter(1).expect("first slot");
     let waiter = {
@@ -275,7 +390,11 @@ fn retry_wait_ignores_due_entries_and_returns_remaining_future_time() {
 }
 
 /// Two trading dates of one symbol are due together; the coordinate lock keeps that
-/// symbol to one request at a time even with two healthy keys.
+/// symbol to one request at a time even with two healthy keys. Overlap of the other
+/// symbol is synchronized with a barrier instead of a wall-clock sleep: the first
+/// XSAME request holds the coordinate lock, the second XSAME request is queued behind
+/// it, and after the first completes the second XSAME request and YOTHER must both be
+/// inside `/v2/execute` at the same time before either is allowed to return.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_symbol_two_trading_dates_never_overlap() {
     let entries = vec![
@@ -283,8 +402,29 @@ async fn same_symbol_two_trading_dates_never_overlap() {
         ("XSAME".to_string(), "2099-01-03".to_string()),
         ("YOTHER".to_string(), "2099-01-02".to_string()),
     ];
-    let case = run_entries("bt67-same-symbol", 2, entries, 80, 0).await;
+    let barrier = OverlapBarrier::new();
+    let case = run_entries(
+        "bt67-same-symbol",
+        2,
+        entries,
+        0,
+        0,
+        Some(barrier.clone()),
+    )
+    .await;
+    assert!(
+        !barrier.timed_out.load(Ordering::SeqCst),
+        "overlap barrier timed out (xsame={}, yother={})",
+        barrier.xsames.load(Ordering::SeqCst),
+        barrier.yothers.load(Ordering::SeqCst)
+    );
+    assert!(
+        !barrier.unlocked_xsame.load(Ordering::SeqCst),
+        "XSAME reached /v2/execute without holding the coordinate lock"
+    );
     assert!(case.calls >= 3);
+    assert_eq!(barrier.xsames.load(Ordering::SeqCst), 2);
+    assert_eq!(barrier.yothers.load(Ordering::SeqCst), 1);
     assert_eq!(case.max_per_symbol, 1);
     assert_eq!(case.max_inflight, 2, "different symbols still overlap");
 }
@@ -293,6 +433,6 @@ async fn same_symbol_two_trading_dates_never_overlap() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn finite_call_budget_is_not_exceeded_with_two_keys() {
     let entries = (0..12).map(|i| (format!("B{i:02}"), "2099-01-02".to_string())).collect();
-    let case = run_entries("bt67-budget", 2, entries, 20, 5).await;
+    let case = run_entries("bt67-budget", 2, entries, 20, 5, None).await;
     assert!(case.calls >= 1 && case.calls <= 5, "calls={}", case.calls);
 }
