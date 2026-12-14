@@ -151,24 +151,10 @@
       ]
     },
     "SPL": {
-      "owner": [
-        "SPL-S0",
-        "SPL-S1",
-        "SPL-S2",
-        "SPL-S3",
-        "SPL-S4a",
-        "SPL-S4b",
-        "SPL-S6"
-      ],
+      "owner": ["SPL-S0", "SPL-S1", "SPL-S2", "SPL-S3", "SPL-S4a", "SPL-S4b", "SPL-S6"],
       "contract": "1.2 보호 청산(trailing_stop 확장·profit_protect·L 래칫·래치)·regime_guard 재정의·종목별 하루 매수(예약·확정·반환)·상태 scope/write_mode 제한·전략 지문 중복 차단; 평단 수수료 포함·절사, RSI/EMA 예열, 지문 경로표, 증권사 반환 증거표는 semantics.md SPL 1.2 고정; 보호 커서는 실제 수신 봉의 라벨·종료 시각, 수신0거래량 봉 포함·재시작 중복0(평가 봉·완성 판정·보호 커서 절)",
       "plan": "docs/jobs/todo/strategy-protect-ledger-plan-20261010.md v4",
-      "fixtures": [
-        "F15",
-        "F16",
-        "F17",
-        "F18",
-        "F19"
-      ]
+      "fixtures": ["F15", "F16", "F17", "F18", "F19"]
     }
   },
   "comparison_tolerances": {
@@ -199,29 +185,8 @@
       "output_selector_policy": "left/right_indicator_output were not consumed by the pre-split graph runtime; remove, never rename to left/right_output",
       "unknown_keys": "UNKNOWN_EXECUTION_KEY; only listed kind/key pairs removed"
     },
-    "legacy_normalization": {
-      "source_versions": [
-        "1.0",
-        "1.1",
-        "absent"
-      ],
-      "target_version": "1.2",
-      "unknown_version_error": "SCHEMA_VERSION_UNSUPPORTED",
-      "rule_1_1": "1.1 문서는 version 만 1.2 로 읽고 나머지는 1.2 규칙으로 검사한다. 옛 risk 키는 legacy_risk_key_rejection; 자동 변환 없음. 저장은 1.2"
-    },
-    "legacy_risk_key_rejection": {
-      "paths": [
-        "risk.adaptive_exit",
-        "risk.regime_guard.inhibit_exit_when_bull",
-        "risk.regime_guard.overheat_rsi"
-      ],
-      "error": "RISK_LEGACY_KEY_REMOVED",
-      "first_error": "paths 순서의 첫 존재 경로",
-      "enabled_false": "enabled 값과 무관하게 키가 있으면 오류",
-      "auto_conversion": "금지(trailing_stop·profit_protect·regime_guard 1.2 필드로 옮기지 않음)",
-      "order": "legacy_normalization 뒤, 구조·타입·교차 검사 전",
-      "scope": "최상위 risk 만. graph risk 노드 data 의 장식 키 제거(legacy_builder_decoration_normalization)와 별개"
-    },
+    "legacy_normalization": {"source_versions": ["1.0", "1.1", "absent"], "target_version": "1.2", "unknown_version_error": "SCHEMA_VERSION_UNSUPPORTED", "rule_1_1": "1.1 문서는 version 만 1.2 로 읽고 나머지는 1.2 규칙으로 검사한다. 옛 risk 키는 legacy_risk_key_rejection; 자동 변환 없음. 저장은 1.2"},
+    "legacy_risk_key_rejection": {"paths": ["risk.adaptive_exit", "risk.regime_guard.inhibit_exit_when_bull", "risk.regime_guard.overheat_rsi"], "error": "RISK_LEGACY_KEY_REMOVED", "first_error": "paths 순서의 첫 존재 경로", "enabled_false": "enabled 값과 무관하게 키가 있으면 오류", "auto_conversion": "금지(trailing_stop·profit_protect·regime_guard 1.2 필드로 옮기지 않음)", "order": "legacy_normalization 뒤, 구조·타입·교차 검사 전", "scope": "최상위 risk 만. graph risk 노드 data 의 장식 키 제거(legacy_builder_decoration_normalization)와 별개"},
     "indicator_output_normalization": {
       "locations": "strategy.{entry,trading,exit}.conditions[]",
       "source_key": "indicator_output",
@@ -297,130 +262,12 @@
     }
   },
   "fixtures": [
-    {
-      "id": "F01",
-      "name": "기본 왕복",
-      "purpose": "작은 SMA 교차 YAML + metadata 날짜/name/tags + strategy.version/param_groups/watch_bot/ui를 한 문서에 동반",
-      "compare": "의미 tree, param 정의, edit 정보, graph 진입점; no-op raw export도 보존",
-      "owners": [
-        "U1",
-        "U11"
-      ],
-      "status": "document_verified_execution_pending",
-      "path": "fixtures/F01-basic-roundtrip.kis.yaml",
-      "artifact_state": "authored_document_roundtrip_verified",
-      "case_ids": [
-        "F01-basic-roundtrip"
-      ],
-      "expected_selected_count": null,
-      "document_verification": {
-        "unit": "SPLIT-P6-U1",
-        "routes": [
-          "Rust",
-          "Python",
-          "builder"
-        ],
-        "comparison": "normalized semantic tree; same-route and six directional cross-loads",
-        "execution": "U2/U3/U11 pending; no signal/warmup verification in U1"
-      }
-    },
-    {
-      "id": "F02",
-      "name": "RHS·operator",
-      "purpose": "scalar 일반/교차; equal/equals/==, not_equal, breaks, unknown·between; 두 RHS 동시 입력",
-      "compare": "정규화/오류 위치, scalar 직전·현재 적용, signal bool; 서로 다른 코드 분기만 사례로 분리",
-      "owners": [
-        "U2",
-        "U11"
-      ],
-      "status": "implemented_pending_review",
-      "path": "fixtures/F02-rhs-operator.kis.yaml",
-      "artifact_state": "authored_signal_fixture",
-      "case_ids": [
-        "F02-signals"
-      ],
-      "expected_selected_count": null
-    },
-    {
-      "id": "F03",
-      "name": "param",
-      "purpose": "$p/$params.p, default→override, 지표 id 선택, 누락·잘못된 타입; raw YAML와 saved ID 같은 요청",
-      "compare": "resolved typed plan·오류·effective params 동일; 중첩 지원 필드 하나, 비치환 metadata 문자열 하나",
-      "owners": [
-        "U4",
-        "U11"
-      ],
-      "status": "implemented_pending_review",
-      "path": "fixtures/F03-param-resolution.kis.yaml",
-      "artifact_state": "authored_parameter_preflight_fixture",
-      "case_ids": [
-        "F03-param-resolution"
-      ],
-      "expected_selected_count": null
-    },
-    {
-      "id": "F04",
-      "name": "지표 참조",
-      "purpose": "alias 누락/명시, 같은 종류 두 alias, MACD signal/histogram과 조건 output",
-      "compare": "참조 대상·실제 지표 배열·output·warmup ready 시점",
-      "owners": [
-        "U1",
-        "U2",
-        "U11"
-      ],
-      "status": "document_verified_execution_pending",
-      "path": "fixtures/F04-indicator-references.kis.yaml",
-      "artifact_state": "authored_document_roundtrip_verified",
-      "case_ids": [
-        "F04-indicator-references"
-      ],
-      "expected_selected_count": null,
-      "document_verification": {
-        "unit": "SPLIT-P6-U1",
-        "routes": [
-          "Rust",
-          "Python",
-          "builder"
-        ],
-        "comparison": "normalized semantic tree; same-route and six directional cross-loads",
-        "execution": "U2/U3/U11 pending; no signal/warmup verification in U1"
-      },
-      "contract_1_2_note": "1.2 per_symbol 로 갱신됨(S0-F2): strategy.state.scope 55행 strategy → per_symbol(1.2 에서 strategy 는 STATE_SEMANTICS_UNRESOLVED), 지표 참조 목적과 무관한 옛 risk 키 adaptive_exit·옛 regime_guard 줄 삭제(RISK_LEGACY_KEY_REMOVED 대상). 그 밖 바이트 불변, 정규화 전 원문(version 1.0·별칭 연산자)은 의도된 입력"
-    },
-    {
-      "id": "F05",
-      "name": "첫 교차·예열",
-      "purpose": "한 유효 봉만 있음, 다음 봉에서 진짜 교차, NaN/미준비",
-      "compare": "최초 false, 다음 의도한 이벤트만 발생; 신호·거래 시점 정확히 동일",
-      "owners": [
-        "U2",
-        "U11"
-      ],
-      "status": "implemented_pending_review",
-      "path": "fixtures/F05-first-cross.kis.yaml",
-      "artifact_state": "authored_signal_fixture",
-      "case_ids": [
-        "F05-signals"
-      ],
-      "expected_selected_count": null
-    },
-    {
-      "id": "F06",
-      "name": "240",
-      "purpose": "일봉 이동평균 고정 상한 없음: 241·265 허용(1d, 15m base+aux 1d), 0·음수·소수 기간 거부; override로 경계 확인",
-      "compare": "UI 저장 원값·두 API 모드·LEAN·W 모두 유효 timeframe/period 같은 판정; 확보 봉 수 기준 부족 판정",
-      "owners": [
-        "U4",
-        "U11"
-      ],
-      "status": "implemented_pending_review",
-      "path": "fixtures/F06-daily-ma-limit.backtest.kis.yaml",
-      "artifact_state": "authored_parameter_preflight_fixture",
-      "case_ids": [
-        "F06-daily-ma-limit"
-      ],
-      "expected_selected_count": null
-    },
+    {"id": "F01", "name": "기본 왕복", "purpose": "작은 SMA 교차 YAML + metadata 날짜/name/tags + strategy.version/param_groups/watch_bot/ui를 한 문서에 동반", "compare": "의미 tree, param 정의, edit 정보, graph 진입점; no-op raw export도 보존", "owners": ["U1", "U11"], "status": "document_verified_execution_pending", "path": "fixtures/F01-basic-roundtrip.kis.yaml", "artifact_state": "authored_document_roundtrip_verified", "case_ids": ["F01-basic-roundtrip"], "expected_selected_count": null, "document_verification": {"unit": "SPLIT-P6-U1", "routes": ["Rust", "Python", "builder"], "comparison": "normalized semantic tree; same-route and six directional cross-loads", "execution": "U2/U3/U11 pending; no signal/warmup verification in U1"}},
+    {"id": "F02", "name": "RHS·operator", "purpose": "scalar 일반/교차; equal/equals/==, not_equal, breaks, unknown·between; 두 RHS 동시 입력", "compare": "정규화/오류 위치, scalar 직전·현재 적용, signal bool; 서로 다른 코드 분기만 사례로 분리", "owners": ["U2", "U11"], "status": "implemented_pending_review", "path": "fixtures/F02-rhs-operator.kis.yaml", "artifact_state": "authored_signal_fixture", "case_ids": ["F02-signals"], "expected_selected_count": null},
+    {"id": "F03", "name": "param", "purpose": "$p/$params.p, default→override, 지표 id 선택, 누락·잘못된 타입; raw YAML와 saved ID 같은 요청", "compare": "resolved typed plan·오류·effective params 동일; 중첩 지원 필드 하나, 비치환 metadata 문자열 하나", "owners": ["U4", "U11"], "status": "implemented_pending_review", "path": "fixtures/F03-param-resolution.kis.yaml", "artifact_state": "authored_parameter_preflight_fixture", "case_ids": ["F03-param-resolution"], "expected_selected_count": null},
+    {"id": "F04", "name": "지표 참조", "purpose": "alias 누락/명시, 같은 종류 두 alias, MACD signal/histogram과 조건 output", "compare": "참조 대상·실제 지표 배열·output·warmup ready 시점", "owners": ["U1", "U2", "U11"], "status": "document_verified_execution_pending", "path": "fixtures/F04-indicator-references.kis.yaml", "artifact_state": "authored_document_roundtrip_verified", "case_ids": ["F04-indicator-references"], "expected_selected_count": null, "document_verification": {"unit": "SPLIT-P6-U1", "routes": ["Rust", "Python", "builder"], "comparison": "normalized semantic tree; same-route and six directional cross-loads", "execution": "U2/U3/U11 pending; no signal/warmup verification in U1"}, "contract_1_2_note": "1.2 per_symbol 로 갱신됨(S0-F2): strategy.state.scope 55행 strategy → per_symbol(1.2 에서 strategy 는 STATE_SEMANTICS_UNRESOLVED), 지표 참조 목적과 무관한 옛 risk 키 adaptive_exit·옛 regime_guard 줄 삭제(RISK_LEGACY_KEY_REMOVED 대상). 그 밖 바이트 불변, 정규화 전 원문(version 1.0·별칭 연산자)은 의도된 입력"},
+    {"id": "F05", "name": "첫 교차·예열", "purpose": "한 유효 봉만 있음, 다음 봉에서 진짜 교차, NaN/미준비", "compare": "최초 false, 다음 의도한 이벤트만 발생; 신호·거래 시점 정확히 동일", "owners": ["U2", "U11"], "status": "implemented_pending_review", "path": "fixtures/F05-first-cross.kis.yaml", "artifact_state": "authored_signal_fixture", "case_ids": ["F05-signals"], "expected_selected_count": null},
+    {"id": "F06", "name": "240", "purpose": "일봉 이동평균 고정 상한 없음: 241·265 허용(1d, 15m base+aux 1d), 0·음수·소수 기간 거부; override로 경계 확인", "compare": "UI 저장 원값·두 API 모드·LEAN·W 모두 유효 timeframe/period 같은 판정; 확보 봉 수 기준 부족 판정", "owners": ["U4", "U11"], "status": "implemented_pending_review", "path": "fixtures/F06-daily-ma-limit.backtest.kis.yaml", "artifact_state": "authored_parameter_preflight_fixture", "case_ids": ["F06-daily-ma-limit"], "expected_selected_count": null},
     {
       "id": "F07",
       "name": "캔들스틱",
@@ -516,338 +363,18 @@
       ],
       "comparison_scope": "66종 신호·첫 준비 봉 및 동일 YAML Rust/LEAN 생성식 bool; U10E 생성 코드 오프라인 trace(네이티브 클래스 double). 실제 LEAN 엔진 실행 아님; 정식 검수 별도"
     },
-    {
-      "id": "F08",
-      "name": "단순 stage 왕복",
-      "purpose": "entry/exit only legacy → builder import/export → trigger graph가 붙은 문서",
-      "compare": "원래/저장 후 양쪽 로드·실행 가능성, 신호·risk·진입점 동일",
-      "owners": [
-        "U1",
-        "U3",
-        "U11"
-      ],
-      "status": "stage_marker_verified_full_engine_pending",
-      "path": "fixtures/F08-legacy-stage.kis.yaml",
-      "artifact_state": "document_and_stage_marker_trace_verified",
-      "case_ids": [
-        "F08-legacy-stage"
-      ],
-      "expected_selected_count": null,
-      "document_verification": {
-        "unit": "SPLIT-P6-U1",
-        "routes": [
-          "Rust",
-          "Python",
-          "builder"
-        ],
-        "comparison": "normalized semantic tree; same-route and six directional cross-loads",
-        "execution": "U3 generated LEAN code and Rust interpreter trace verified; full LEAN/Rust fills and U11 pending"
-      },
-      "execution_verification": {
-        "unit": "SPLIT-P6-U3",
-        "builder_fixture": "fixtures/F08-builder-stage.kis.yaml",
-        "cases": "fixtures/U3-acceptance.json",
-        "trace_bars": 24,
-        "comparison": "before/after exact entry/exit signal trace; LEAN runtime schema and generated algorithm identical with generation clock fixed; Rust risk and bar_close entrypoint identical",
-        "limits": "No Docker/LEAN engine execution; full trade/fill/quantity equivalence remains U11; U3 tests do not certify other feature units"
-      }
-    },
-    {
-      "id": "F09",
-      "name": "다단계",
-      "purpose": "진입→scale_in→scale_out→전량 청산, fixed quantity/비율 직접 분기",
-      "compare": "Rust action 순서·수량·현금 부족·상태 변화; LEAN은 U32 명시 거부",
-      "owners": [
-        "U6",
-        "U8",
-        "U11"
-      ],
-      "status": "planned",
-      "path": null,
-      "artifact_state": "not_authored",
-      "case_ids": [],
-      "expected_selected_count": null
-    },
-    {
-      "id": "F10",
-      "name": "상태·그래프",
-      "purpose": "초기 state→set_state→조건 분기, bar_close entrypoint",
-      "compare": "state scope·초기값·업데이트/액션 순서·재시작 초기화; LEAN U32 거부, live-only 두 백테스트 U33 거부",
-      "owners": [
-        "U7",
-        "U11"
-      ],
-      "status": "implemented_pending_review",
-      "path": "fixtures/F10-state-graph.json",
-      "artifact_state": "authored",
-      "case_ids": [
-        "u7_f10_wts_and_replay_state_trace"
-      ],
-      "expected_selected_count": 1
-    },
-    {
-      "id": "F11",
-      "name": "세션/fund",
-      "purpose": "선택 세션에서 두 거래일 누적 OHLCV/value/change_pct; KRX/NXT 선택 차이 및 ET 경계 하나; 시점별 fund 변경 하나",
-      "compare": "다른 세션 혼입·미래값 사용 없음, 값·가시 시각·미확인 상태 일치; U33 snapshot 없으면 명시 거부",
-      "owners": [
-        "U5",
-        "U11"
-      ],
-      "status": "implemented_pending_review",
-      "path": "fixtures/F11-session-fund.json",
-      "artifact_state": "authored_completed_bar_trace_and_preflight_fixture",
-      "case_ids": [
-        "F11-J",
-        "F11-NX",
-        "F11-daytime",
-        "F11-fund-unavailable",
-        "F11-U33-Rust-preflight"
-      ],
-      "expected_selected_count": null,
-      "execution_verification": {
-        "unit": "SPLIT-P6-U5",
-        "reviewer": "Sol (explicit user instruction)",
-        "comparison": "12 selected-session bars: every cumulative OHLCV/value/turnover/change_pct and exact entry/exit signals; Rust replay wired; PIT unverified sources rejected before jobs",
-        "limits": "No Docker/LEAN engine execution. LEAN generator uses supplied selected stream; service data preparation remains KRX/US regular and refuses unmatched session.* inputs. Full fills/quantity parity remains U11."
-      }
-    },
-    {
-      "id": "F12",
-      "name": "리스크/사이징",
-      "purpose": "기존 4 risk + 확장 4 각 직접 분기, fixed_cash 우선·max_position cap",
-      "compare": "같은 봉 겹친 청산 우선순위·진입창·강제청산·수량·job override; U34 Rust 동일 policy, LEAN 미동등 규칙 거부",
-      "owners": [
-        "U6",
-        "U8",
-        "U11"
-      ],
-      "status": "implemented_candidate",
-      "path": "fixtures/F12-risk-policy.backtest.json",
-      "artifact_state": "authored_with_explicit_unresolved_exits",
-      "case_ids": [
-        "stop_loss",
-        "take_profit",
-        "trailing_stop",
-        "break_even",
-        "risk_percent",
-        "fixed_cash_cap",
-        "overlap",
-        "request_false_zero",
-        "entry_window",
-        "time_stop",
-        "adaptive_exit",
-        "regime_guard"
-      ],
-      "expected_selected_count": 12,
-      "contract_1_2_note": "S0-F3: adaptive_exit·regime_guard 사례 error 를 1.2 결과로 갱신(RISK_LEGACY_KEY_REMOVED: risk.adaptive_exit / risk.regime_guard.inhibit_exit_when_bull, 문서 읽기 단계 거부). 소비 시험(u8_tests.rs·test_risk_policy_u8.py)은 S1/S2 가 맞춤. trailing_stop 의 보호 모듈 사유(PROTECT_TRAIL)는 S1 몫, 그 밖 바이트 불변"
-    },
-    {
-      "id": "F13",
-      "name": "다시계열/봉 기준",
-      "purpose": "self 15m+국내지수 1d, 해외지수 aux, last_closed/closed_offset, auxiliary forming",
-      "compare": "실제 봉 timestamp·offset·출력; U33 과거 forming 하위 행 집계/노드 값 없음+안내",
-      "owners": [
-        "U9",
-        "U10",
-        "U11"
-      ],
-      "status": "implemented_pending_review",
-      "path": "fixtures/F13-series.json",
-      "artifact_state": "authored_cross_engine_fixture",
-      "case_ids": [
-        "domestic_daily",
-        "overseas_month"
-      ],
-      "expected_selected_count": 2
-    },
-    {
-      "id": "F14",
-      "name": "Y/benchmark",
-      "purpose": "12 확정 월 정상·11월분/중복월·열린 연도; beta/alpha auto+명시 타깃, ndx",
-      "compare": "집계 OHLCV·연도/가시성·동일 오류, 일반 auxiliary와 benchmark 두 경로 모두; U35 저장 안 함",
-      "owners": [
-        "U9",
-        "U11"
-      ],
-      "status": "implemented_pending_review",
-      "path": "fixtures/F14-index-year.json",
-      "artifact_state": "authored_cross_engine_fixture",
-      "case_ids": [
-        "closed_years_benchmark",
-        "eleven_months",
-        "duplicate_month",
-        "forming_year",
-        "unverified_source",
-        "ndx"
-      ],
-      "expected_selected_count": 6
-    },
-    {
-      "id": "F15",
-      "name": "보호 청산",
-      "purpose": "추적 단독·보호 단독·둘 다·래칫·강세장 폭 확대·부분 매도 뒤 유지·추가 매수 뒤 보호선 고정·우선순위 겹침·예열 중·청산선 동률 출처 유지·EMA 경계 예열·추가 매수 뒤 활성 재성립 보호선 고정",
-      "compare": "하네스 A 봉마다 추적값(신호·청산 사유·주문 수량·전략 몫 수량·매입원가·평단·보호 고점·trail/protect 활성·보호선·L·출처·래치); WTS 실제 판단 경로와 캔들 Rust 재생 각각 기대 파일과 §7.4 비교; LEAN 은 lean 칸(신규 의미 = LEAN_PROTECT_LEDGER_UNSUPPORTED, 기존 의미 = S6 실제 실행 대조)",
-      "owners": [
-        "SPL-S0",
-        "SPL-S1",
-        "SPL-S4a",
-        "SPL-S6"
-      ],
-      "status": "authored_expected_trace_execution_pending",
-      "path": "fixtures/F15-protect-exit.json",
-      "paths": [
-        "fixtures/F15-protect-exit.json",
-        "fixtures/F15-protect-exit.expected.json"
-      ],
-      "artifact_state": "authored_hand_calculated_trace",
-      "case_ids": [
-        "F15-trail-only",
-        "F15-protect-only",
-        "F15-both",
-        "F15-warmup-ratchet",
-        "F15-bull-widen",
-        "F15-partial-sell-keep",
-        "F15-add-buy-line-fixed",
-        "F15-priority-overlap",
-        "F15-level-tie-keeps-source",
-        "F15-warmup-ema-bound",
-        "F15-add-buy-reactivates-line-fixed"
-      ],
-      "expected_selected_count": 11,
-      "harness": "A"
-    },
-    {
-      "id": "F16",
-      "name": "종목별 하루 매수",
-      "purpose": "종목별 독립·한도·거래일 경계·추가 매수",
-      "compare": "하네스 A 추적값 + blocked(DAILY_BUY_LIMIT)·daily_buys(제출 거래일 confirmed); LEAN 은 LEAN_PROTECT_LEDGER_UNSUPPORTED",
-      "owners": [
-        "SPL-S0",
-        "SPL-S1",
-        "SPL-S4a",
-        "SPL-S6"
-      ],
-      "status": "authored_expected_trace_execution_pending",
-      "path": "fixtures/F16-daily-buys.json",
-      "paths": [
-        "fixtures/F16-daily-buys.json",
-        "fixtures/F16-daily-buys.expected.json"
-      ],
-      "artifact_state": "authored_hand_calculated_trace",
-      "case_ids": [
-        "F16-per-symbol-limit",
-        "F16-trading-day-boundary",
-        "F16-scale-in-counts"
-      ],
-      "expected_selected_count": 3,
-      "harness": "A"
-    },
-    {
-      "id": "F17",
-      "name": "강세장 일부 매도",
-      "purpose": "강세장 일반 매도 비율(내림·최소 1주·원래 매도 수량 상한 min(원래, max(1, floor(f×남은)))), 강세장 아님 전량, stop_loss·보호 청산 비율 미적용",
-      "compare": "하네스 A 추적값 + bull·regime_inputs(RSI·최저·EMA); LEAN 은 LEAN_PROTECT_LEDGER_UNSUPPORTED",
-      "owners": [
-        "SPL-S0",
-        "SPL-S1",
-        "SPL-S4a",
-        "SPL-S6"
-      ],
-      "status": "authored_expected_trace_execution_pending",
-      "path": "fixtures/F17-bull-partial-sell.json",
-      "paths": [
-        "fixtures/F17-bull-partial-sell.json",
-        "fixtures/F17-bull-partial-sell.expected.json"
-      ],
-      "artifact_state": "authored_hand_calculated_trace",
-      "case_ids": [
-        "F17-fraction-floor-min",
-        "F17-non-bull-exit-full",
-        "F17-stop-loss-in-bull-full",
-        "F17-own-qty-below-fraction",
-        "F17-protect-latch-in-bull-full"
-      ],
-      "expected_selected_count": 5,
-      "harness": "A"
-    },
-    {
-      "id": "F18",
-      "name": "범위·쓰기 방식·옛 키 거부",
-      "purpose": "scope strategy(전략·변수), write_mode 미정의 거부·overwrite 수용, 옛 risk 키 2, 교차 검사 2; SPL-S7b 같은 문서 첫 오류(코드·경로) 세 경로 일치 23(S6 E01~E18 + 기존 수 필드·매핑 블록·순서 5)",
-      "compare": "경로별(builder_import·wts_save_activation·rust_replay·lean) 오류 코드·경로 정확히 동일(뒤의 「: 상세」 문구는 비교 안 함); 거부 문서는 봉 루프 진입 없음",
-      "owners": [
-        "SPL-S0",
-        "SPL-S1",
-        "SPL-S2",
-        "SPL-S3",
-        "SPL-S6",
-        "SPL-S7b"
-      ],
-      "status": "authored_expected_errors_execution_pending",
-      "path": "fixtures/F18-scope-write-reject.json",
-      "paths": [
-        "fixtures/F18-scope-write-reject.json",
-        "fixtures/F18-scope-write-reject.expected.json"
-      ],
-      "artifact_state": "authored_expected_errors",
-      "case_ids": [
-        "F18-state-scope-strategy",
-        "F18-variable-scope-strategy",
-        "F18-write-mode-unknown",
-        "F18-write-mode-overwrite",
-        "F18-legacy-adaptive-exit",
-        "F18-legacy-regime-fields",
-        "F18-bull-percent-without-regime",
-        "F18-protect-not-below-activation",
-        "F18-E01-trail-percent-string",
-        "F18-E02-trail-percent-negative",
-        "F18-E03-trail-enabled-string",
-        "F18-E04-profit-protect-non-mapping",
-        "F18-E05-trailing-stop-non-mapping",
-        "F18-E06-stop-loss-non-mapping",
-        "F18-E07-legacy-then-field-then-scope",
-        "F18-E08-field-before-scope",
-        "F18-E09-regime-missing-first-field",
-        "F18-E10-regime-disabled-out-of-range",
-        "F18-E11-bull-percent-bool",
-        "F18-E12-daily-buys-bool",
-        "F18-E13-daily-buys-float-integer",
-        "F18-E14-protect-null-activation",
-        "F18-E15-protect-enabled-string",
-        "F18-E16-trailing-unknown-key",
-        "F18-E17-structure-before-field",
-        "F18-E18-activation-negative",
-        "F18-E19-stop-loss-percent-string",
-        "F18-E20-break-even-percent-bool",
-        "F18-E21-max-position-size-range",
-        "F18-E22-existing-before-new-field",
-        "F18-E23-mapping-before-field"
-      ],
-      "expected_selected_count": 31,
-      "harness": "A(시작 전 거부)"
-    },
-    {
-      "id": "F19",
-      "name": "같은 전략 지문 중복",
-      "purpose": "제외 경로만 다른 복제 = 같은 지문, param 유효값·실행 ID·신호 주기·세션 차이 = 다른 지문; 저장/시작 거부·허용, 재시작 buy_halt",
-      "compare": "하네스 B(WTS 전용): 지문 동치 관계 6, 저장/시작 5, 재시작 재검증 1 — 상태 전이·거부 코드. 공통 추적·LEAN 대상 아님",
-      "owners": [
-        "SPL-S0",
-        "SPL-S4b",
-        "SPL-S6"
-      ],
-      "status": "authored_expected_relations_execution_pending",
-      "path": "fixtures/F19-duplicate-fingerprint.json",
-      "artifact_state": "authored_expected_relations",
-      "case_ids": [
-        "F19-fingerprint-relations",
-        "F19-save-or-start",
-        "F19-restart-revalidation"
-      ],
-      "expected_selected_count": 3,
-      "harness": "B"
-    }
+    {"id": "F08", "name": "단순 stage 왕복", "purpose": "entry/exit only legacy → builder import/export → trigger graph가 붙은 문서", "compare": "원래/저장 후 양쪽 로드·실행 가능성, 신호·risk·진입점 동일", "owners": ["U1", "U3", "U11"], "status": "stage_marker_verified_full_engine_pending", "path": "fixtures/F08-legacy-stage.kis.yaml", "artifact_state": "document_and_stage_marker_trace_verified", "case_ids": ["F08-legacy-stage"], "expected_selected_count": null, "document_verification": {"unit": "SPLIT-P6-U1", "routes": ["Rust", "Python", "builder"], "comparison": "normalized semantic tree; same-route and six directional cross-loads", "execution": "U3 generated LEAN code and Rust interpreter trace verified; full LEAN/Rust fills and U11 pending"}, "execution_verification": {"unit": "SPLIT-P6-U3", "builder_fixture": "fixtures/F08-builder-stage.kis.yaml", "cases": "fixtures/U3-acceptance.json", "trace_bars": 24, "comparison": "before/after exact entry/exit signal trace; LEAN runtime schema and generated algorithm identical with generation clock fixed; Rust risk and bar_close entrypoint identical", "limits": "No Docker/LEAN engine execution; full trade/fill/quantity equivalence remains U11; U3 tests do not certify other feature units"}},
+    {"id": "F09", "name": "다단계", "purpose": "진입→scale_in→scale_out→전량 청산, fixed quantity/비율 직접 분기", "compare": "Rust action 순서·수량·현금 부족·상태 변화; LEAN은 U32 명시 거부", "owners": ["U6", "U8", "U11"], "status": "planned", "path": null, "artifact_state": "not_authored", "case_ids": [], "expected_selected_count": null},
+    {"id": "F10", "name": "상태·그래프", "purpose": "초기 state→set_state→조건 분기, bar_close entrypoint", "compare": "state scope·초기값·업데이트/액션 순서·재시작 초기화; LEAN U32 거부, live-only 두 백테스트 U33 거부", "owners": ["U7", "U11"], "status": "implemented_pending_review", "path": "fixtures/F10-state-graph.json", "artifact_state": "authored", "case_ids": ["u7_f10_wts_and_replay_state_trace"], "expected_selected_count": 1},
+    {"id": "F11", "name": "세션/fund", "purpose": "선택 세션에서 두 거래일 누적 OHLCV/value/change_pct; KRX/NXT 선택 차이 및 ET 경계 하나; 시점별 fund 변경 하나", "compare": "다른 세션 혼입·미래값 사용 없음, 값·가시 시각·미확인 상태 일치; U33 snapshot 없으면 명시 거부", "owners": ["U5", "U11"], "status": "implemented_pending_review", "path": "fixtures/F11-session-fund.json", "artifact_state": "authored_completed_bar_trace_and_preflight_fixture", "case_ids": ["F11-J", "F11-NX", "F11-daytime", "F11-fund-unavailable", "F11-U33-Rust-preflight"], "expected_selected_count": null, "execution_verification": {"unit": "SPLIT-P6-U5", "reviewer": "Sol (explicit user instruction)", "comparison": "12 selected-session bars: every cumulative OHLCV/value/turnover/change_pct and exact entry/exit signals; Rust replay wired; PIT unverified sources rejected before jobs", "limits": "No Docker/LEAN engine execution. LEAN generator uses supplied selected stream; service data preparation remains KRX/US regular and refuses unmatched session.* inputs. Full fills/quantity parity remains U11."}},
+    {"id": "F12", "name": "리스크/사이징", "purpose": "기존 4 risk + 확장 4 각 직접 분기, fixed_cash 우선·max_position cap", "compare": "같은 봉 겹친 청산 우선순위·진입창·강제청산·수량·job override; U34 Rust 동일 policy, LEAN 미동등 규칙 거부", "owners": ["U6", "U8", "U11"], "status": "implemented_candidate", "path": "fixtures/F12-risk-policy.backtest.json", "artifact_state": "authored_with_explicit_unresolved_exits", "case_ids": ["stop_loss", "take_profit", "trailing_stop", "break_even", "risk_percent", "fixed_cash_cap", "overlap", "request_false_zero", "entry_window", "time_stop", "adaptive_exit", "regime_guard"], "expected_selected_count": 12, "contract_1_2_note": "S0-F3: adaptive_exit·regime_guard 사례 error 를 1.2 결과로 갱신(RISK_LEGACY_KEY_REMOVED: risk.adaptive_exit / risk.regime_guard.inhibit_exit_when_bull, 문서 읽기 단계 거부). 소비 시험(u8_tests.rs·test_risk_policy_u8.py)은 S1/S2 가 맞춤. trailing_stop 의 보호 모듈 사유(PROTECT_TRAIL)는 S1 몫, 그 밖 바이트 불변"},
+    {"id": "F13", "name": "다시계열/봉 기준", "purpose": "self 15m+국내지수 1d, 해외지수 aux, last_closed/closed_offset, auxiliary forming", "compare": "실제 봉 timestamp·offset·출력; U33 과거 forming 하위 행 집계/노드 값 없음+안내", "owners": ["U9", "U10", "U11"], "status": "implemented_pending_review", "path": "fixtures/F13-series.json", "artifact_state": "authored_cross_engine_fixture", "case_ids": ["domestic_daily", "overseas_month"], "expected_selected_count": 2},
+    {"id": "F14", "name": "Y/benchmark", "purpose": "12 확정 월 정상·11월분/중복월·열린 연도; beta/alpha auto+명시 타깃, ndx", "compare": "집계 OHLCV·연도/가시성·동일 오류, 일반 auxiliary와 benchmark 두 경로 모두; U35 저장 안 함", "owners": ["U9", "U11"], "status": "implemented_pending_review", "path": "fixtures/F14-index-year.json", "artifact_state": "authored_cross_engine_fixture", "case_ids": ["closed_years_benchmark", "eleven_months", "duplicate_month", "forming_year", "unverified_source", "ndx"], "expected_selected_count": 6},
+    {"id": "F15", "name": "보호 청산", "purpose": "추적 단독·보호 단독·둘 다·래칫·강세장 폭 확대·부분 매도 뒤 유지·추가 매수 뒤 보호선 고정·우선순위 겹침·예열 중·청산선 동률 출처 유지·EMA 경계 예열·추가 매수 뒤 활성 재성립 보호선 고정", "compare": "하네스 A 봉마다 추적값(신호·청산 사유·주문 수량·전략 몫 수량·매입원가·평단·보호 고점·trail/protect 활성·보호선·L·출처·래치); WTS 실제 판단 경로와 캔들 Rust 재생 각각 기대 파일과 §7.4 비교; LEAN 은 lean 칸(신규 의미 = LEAN_PROTECT_LEDGER_UNSUPPORTED, 기존 의미 = S6 실제 실행 대조)", "owners": ["SPL-S0", "SPL-S1", "SPL-S4a", "SPL-S6"], "status": "authored_expected_trace_execution_pending", "path": "fixtures/F15-protect-exit.json", "paths": ["fixtures/F15-protect-exit.json", "fixtures/F15-protect-exit.expected.json"], "artifact_state": "authored_hand_calculated_trace", "case_ids": ["F15-trail-only", "F15-protect-only", "F15-both", "F15-warmup-ratchet", "F15-bull-widen", "F15-partial-sell-keep", "F15-add-buy-line-fixed", "F15-priority-overlap", "F15-level-tie-keeps-source", "F15-warmup-ema-bound", "F15-add-buy-reactivates-line-fixed"], "expected_selected_count": 11, "harness": "A"},
+    {"id": "F16", "name": "종목별 하루 매수", "purpose": "종목별 독립·한도·거래일 경계·추가 매수", "compare": "하네스 A 추적값 + blocked(DAILY_BUY_LIMIT)·daily_buys(제출 거래일 confirmed); LEAN 은 LEAN_PROTECT_LEDGER_UNSUPPORTED", "owners": ["SPL-S0", "SPL-S1", "SPL-S4a", "SPL-S6"], "status": "authored_expected_trace_execution_pending", "path": "fixtures/F16-daily-buys.json", "paths": ["fixtures/F16-daily-buys.json", "fixtures/F16-daily-buys.expected.json"], "artifact_state": "authored_hand_calculated_trace", "case_ids": ["F16-per-symbol-limit", "F16-trading-day-boundary", "F16-scale-in-counts"], "expected_selected_count": 3, "harness": "A"},
+    {"id": "F17", "name": "강세장 일부 매도", "purpose": "강세장 일반 매도 비율(내림·최소 1주·원래 매도 수량 상한 min(원래, max(1, floor(f×남은)))), 강세장 아님 전량, stop_loss·보호 청산 비율 미적용", "compare": "하네스 A 추적값 + bull·regime_inputs(RSI·최저·EMA); LEAN 은 LEAN_PROTECT_LEDGER_UNSUPPORTED", "owners": ["SPL-S0", "SPL-S1", "SPL-S4a", "SPL-S6"], "status": "authored_expected_trace_execution_pending", "path": "fixtures/F17-bull-partial-sell.json", "paths": ["fixtures/F17-bull-partial-sell.json", "fixtures/F17-bull-partial-sell.expected.json"], "artifact_state": "authored_hand_calculated_trace", "case_ids": ["F17-fraction-floor-min", "F17-non-bull-exit-full", "F17-stop-loss-in-bull-full", "F17-own-qty-below-fraction", "F17-protect-latch-in-bull-full"], "expected_selected_count": 5, "harness": "A"},
+    {"id": "F18", "name": "범위·쓰기 방식·옛 키 거부", "purpose": "scope strategy(전략·변수), write_mode 미정의 거부·overwrite 수용, 옛 risk 키 2, 교차 검사 2; SPL-S7b 같은 문서 첫 오류(코드·경로) 세 경로 일치 23(S6 E01~E18 + 기존 수 필드·매핑 블록·순서 5)", "compare": "경로별(builder_import·wts_save_activation·rust_replay·lean) 오류 코드·경로 정확히 동일(뒤의 「: 상세」 문구는 비교 안 함); 거부 문서는 봉 루프 진입 없음", "owners": ["SPL-S0", "SPL-S1", "SPL-S2", "SPL-S3", "SPL-S6", "SPL-S7b"], "status": "authored_expected_errors_execution_pending", "path": "fixtures/F18-scope-write-reject.json", "paths": ["fixtures/F18-scope-write-reject.json", "fixtures/F18-scope-write-reject.expected.json"], "artifact_state": "authored_expected_errors", "case_ids": ["F18-state-scope-strategy", "F18-variable-scope-strategy", "F18-write-mode-unknown", "F18-write-mode-overwrite", "F18-legacy-adaptive-exit", "F18-legacy-regime-fields", "F18-bull-percent-without-regime", "F18-protect-not-below-activation", "F18-E01-trail-percent-string", "F18-E02-trail-percent-negative", "F18-E03-trail-enabled-string", "F18-E04-profit-protect-non-mapping", "F18-E05-trailing-stop-non-mapping", "F18-E06-stop-loss-non-mapping", "F18-E07-legacy-then-field-then-scope", "F18-E08-field-before-scope", "F18-E09-regime-missing-first-field", "F18-E10-regime-disabled-out-of-range", "F18-E11-bull-percent-bool", "F18-E12-daily-buys-bool", "F18-E13-daily-buys-float-integer", "F18-E14-protect-null-activation", "F18-E15-protect-enabled-string", "F18-E16-trailing-unknown-key", "F18-E17-structure-before-field", "F18-E18-activation-negative", "F18-E19-stop-loss-percent-string", "F18-E20-break-even-percent-bool", "F18-E21-max-position-size-range", "F18-E22-existing-before-new-field", "F18-E23-mapping-before-field"], "expected_selected_count": 31, "harness": "A(시작 전 거부)"},
+    {"id": "F19", "name": "같은 전략 지문 중복", "purpose": "제외 경로만 다른 복제 = 같은 지문, param 유효값·실행 ID·신호 주기·세션 차이 = 다른 지문; 저장/시작 거부·허용, 재시작 buy_halt", "compare": "하네스 B(WTS 전용): 지문 동치 관계 6, 저장/시작 5, 재시작 재검증 1 — 상태 전이·거부 코드. 공통 추적·LEAN 대상 아님", "owners": ["SPL-S0", "SPL-S4b", "SPL-S6"], "status": "authored_expected_relations_execution_pending", "path": "fixtures/F19-duplicate-fingerprint.json", "artifact_state": "authored_expected_relations", "case_ids": ["F19-fingerprint-relations", "F19-save-or-start", "F19-restart-revalidation"], "expected_selected_count": 3, "harness": "B"}
   ],
   "catalog_status": "캔들스틱 66종 지원(U10A~E): 원본 57·별칭 6·프로젝트 규칙 3, LEAN 17744(a2537513)+U38 고정. 정식 검수 및 실제 엔진 교차 검증 상태는 작업별 기록 참조",
   "catalog_sources": {
@@ -863,1999 +390,229 @@
     "ui_patterns": 66
   },
   "indicator_catalog": [
-    {
-      "id": "sma",
-      "lean_class": "SimpleMovingAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ema",
-      "lean_class": "ExponentialMovingAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "dema",
-      "lean_class": "DoubleExponentialMovingAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "tema",
-      "lean_class": "TripleExponentialMovingAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "hma",
-      "lean_class": "HullMovingAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "kama",
-      "lean_class": "KaufmanAdaptiveMovingAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "alma",
-      "lean_class": "ArnaudLegouxMovingAverage",
-      "params": [
-        "period",
-        "sigma",
-        "offset"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "lwma",
-      "lean_class": "LinearWeightedMovingAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "trima",
-      "lean_class": "TriangularMovingAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "t3",
-      "lean_class": "T3MovingAverage",
-      "params": [
-        "period",
-        "volume_factor"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "zlema",
-      "lean_class": "ZeroLagExponentialMovingAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "wma",
-      "lean_class": "WilderMovingAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "frama",
-      "lean_class": "FractalAdaptiveMovingAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "vidya",
-      "lean_class": "VariableIndexDynamicAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "rsi",
-      "lean_class": "RelativeStrengthIndex",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "stochastic",
-      "lean_class": "Stochastic",
-      "params": [
-        "k_period",
-        "d_period",
-        "smooth_k"
-      ],
-      "outputs": [
-        "value",
-        "k",
-        "d"
-      ]
-    },
-    {
-      "id": "stochrsi",
-      "lean_class": "StochasticRelativeStrengthIndex",
-      "params": [
-        "rsi_period",
-        "stoch_period",
-        "k_period",
-        "d_period"
-      ],
-      "outputs": [
-        "value",
-        "k",
-        "d"
-      ]
-    },
-    {
-      "id": "macd",
-      "lean_class": "MovingAverageConvergenceDivergence",
-      "params": [
-        "fast",
-        "slow",
-        "signal"
-      ],
-      "outputs": [
-        "value",
-        "value",
-        "signal",
-        "histogram"
-      ]
-    },
-    {
-      "id": "cci",
-      "lean_class": "CommodityChannelIndex",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "williams_r",
-      "lean_class": "WilliamsPercentR",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "momentum",
-      "lean_class": "MomentumPercent",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "roc",
-      "lean_class": "RateOfChangePercent",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "apo",
-      "lean_class": "AbsolutePriceOscillator",
-      "params": [
-        "fast",
-        "slow"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ppo",
-      "lean_class": "PercentagePriceOscillator",
-      "params": [
-        "fast",
-        "slow"
-      ],
-      "outputs": [
-        "value",
-        "value",
-        "signal",
-        "histogram"
-      ]
-    },
-    {
-      "id": "aroon",
-      "lean_class": "AroonOscillator",
-      "params": [
-        "up_period",
-        "down_period"
-      ],
-      "outputs": [
-        "value",
-        "value",
-        "aroon_up",
-        "aroon_down"
-      ]
-    },
-    {
-      "id": "cmo",
-      "lean_class": "ChandeMomentumOscillator",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ao",
-      "lean_class": "AwesomeOscillator",
-      "params": [
-        "fast",
-        "slow"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "cho",
-      "lean_class": "ChaikinOscillator",
-      "params": [
-        "fast",
-        "slow"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ultosc",
-      "lean_class": "UltimateOscillator",
-      "params": [
-        "period1",
-        "period2",
-        "period3"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "trix",
-      "lean_class": "Trix",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "tsi",
-      "lean_class": "TrueStrengthIndex",
-      "params": [
-        "long_period",
-        "short_period",
-        "signal_period"
-      ],
-      "outputs": [
-        "value",
-        "value",
-        "signal"
-      ]
-    },
-    {
-      "id": "rvi",
-      "lean_class": "RelativeVigorIndex",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "dpo",
-      "lean_class": "DetrendedPriceOscillator",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "kvo",
-      "lean_class": "KlingerVolumeOscillator",
-      "params": [
-        "fast",
-        "slow",
-        "signal"
-      ],
-      "outputs": [
-        "value",
-        "value",
-        "signal"
-      ]
-    },
-    {
-      "id": "adx",
-      "lean_class": "AverageDirectionalIndex",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value",
-        "value",
-        "plus_di",
-        "minus_di"
-      ]
-    },
-    {
-      "id": "adxr",
-      "lean_class": "AverageDirectionalMovementIndexRating",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ichimoku",
-      "lean_class": "IchimokuKinkoHyo",
-      "params": [
-        "tenkan",
-        "kijun",
-        "senkou_b"
-      ],
-      "outputs": [
-        "value",
-        "tenkan",
-        "kijun",
-        "senkou_a",
-        "senkou_b",
-        "chikou"
-      ]
-    },
-    {
-      "id": "sar",
-      "lean_class": "ParabolicStopAndReverse",
-      "params": [
-        "af_start",
-        "af_step",
-        "af_max"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "vortex",
-      "lean_class": "Vortex",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value",
-        "plus_vi",
-        "minus_vi"
-      ]
-    },
-    {
-      "id": "chop",
-      "lean_class": "ChoppinessIndex",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "kst",
-      "lean_class": "KnowSureThing",
-      "params": [
-        "roc1",
-        "roc2",
-        "roc3",
-        "roc4"
-      ],
-      "outputs": [
-        "value",
-        "value",
-        "signal"
-      ]
-    },
-    {
-      "id": "coppock",
-      "lean_class": "CoppockCurve",
-      "params": [
-        "short_roc",
-        "long_roc",
-        "wma"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "supertrend",
-      "lean_class": "SuperTrend",
-      "params": [
-        "period",
-        "multiplier"
-      ],
-      "outputs": [
-        "value",
-        "direction"
-      ]
-    },
-    {
-      "id": "mass_index",
-      "lean_class": "MassIndex",
-      "params": [
-        "ema_period",
-        "sum_period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "schaff",
-      "lean_class": "SchaffTrendCycle",
-      "params": [
-        "cycle",
-        "fast",
-        "slow"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "fisher",
-      "lean_class": "FisherTransform",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "obv",
-      "lean_class": "OnBalanceVolume",
-      "params": [],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ad",
-      "lean_class": "AccumulationDistribution",
-      "params": [],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "adl",
-      "lean_class": "AccumulationDistribution",
-      "params": [],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "cmf",
-      "lean_class": "ChaikinMoneyFlow",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "mfi",
-      "lean_class": "MoneyFlowIndex",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "force",
-      "lean_class": "ForceIndex",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "vwap",
-      "lean_class": "VolumeWeightedAveragePriceIndicator",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "vwma",
-      "lean_class": "VolumeWeightedMovingAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "eom",
-      "lean_class": "EaseOfMovementValue",
-      "params": [
-        "period",
-        "scale"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "atr",
-      "lean_class": "AverageTrueRange",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "natr",
-      "lean_class": "NormalizedAverageTrueRange",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "bollinger",
-      "lean_class": "BollingerBands",
-      "params": [
-        "period",
-        "std"
-      ],
-      "outputs": [
-        "value",
-        "upper",
-        "middle",
-        "lower",
-        "percent_b",
-        "bandwidth"
-      ]
-    },
-    {
-      "id": "keltner",
-      "lean_class": "KeltnerChannels",
-      "params": [
-        "period",
-        "multiplier"
-      ],
-      "outputs": [
-        "value",
-        "upper",
-        "middle",
-        "lower"
-      ]
-    },
-    {
-      "id": "donchian",
-      "lean_class": "DonchianChannel",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value",
-        "upper",
-        "lower"
-      ]
-    },
-    {
-      "id": "std",
-      "lean_class": "StandardDeviation",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "variance",
-      "lean_class": "Variance",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "accbands",
-      "lean_class": "AccelerationBands",
-      "params": [
-        "period",
-        "width"
-      ],
-      "outputs": [
-        "value",
-        "upper",
-        "middle",
-        "lower"
-      ]
-    },
-    {
-      "id": "beta",
-      "lean_class": "Beta",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "alpha",
-      "lean_class": "Alpha",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "maximum",
-      "lean_class": "Maximum",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "minimum",
-      "lean_class": "Minimum",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "highest_high",
-      "lean_class": "",
-      "params": [
-        "lookback_bars",
-        "offset_bars"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "volume_sma",
-      "lean_class": "",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "volume_ratio",
-      "lean_class": "",
-      "params": [
-        "period",
-        "offset_bars"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "volume_spike",
-      "lean_class": "",
-      "params": [
-        "period",
-        "threshold_ratio"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ema_distance_pct",
-      "lean_class": "",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "range_compression",
-      "lean_class": "",
-      "params": [
-        "window_bars",
-        "baseline_window_bars",
-        "offset_bars"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "lower_high_count",
-      "lean_class": "",
-      "params": [
-        "lookback_bars",
-        "offset_bars"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "higher_low_count",
-      "lean_class": "",
-      "params": [
-        "lookback_bars",
-        "offset_bars"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "opening_range",
-      "lean_class": "",
-      "params": [
-        "opening_bars"
-      ],
-      "outputs": [
-        "value",
-        "high",
-        "low",
-        "mid",
-        "range_pct"
-      ]
-    },
-    {
-      "id": "time_window_guard",
-      "lean_class": "",
-      "params": [
-        "allow_entry_after_hhmm",
-        "allow_entry_before_hhmm",
-        "force_exit_at_hhmm",
-        "allow_overnight"
-      ],
-      "outputs": [
-        "value",
-        "allow_entry",
-        "force_exit",
-        "overnight_allowed"
-      ]
-    },
-    {
-      "id": "rsi_regime",
-      "lean_class": "",
-      "params": [
-        "period",
-        "lookback_bars",
-        "bull_floor",
-        "bear_ceiling"
-      ],
-      "outputs": [
-        "value",
-        "bull",
-        "bear"
-      ]
-    },
-    {
-      "id": "macd_divergence",
-      "lean_class": "",
-      "params": [
-        "fast",
-        "slow",
-        "signal",
-        "pivot_span",
-        "lookback_bars"
-      ],
-      "outputs": [
-        "value",
-        "bull",
-        "bear"
-      ]
-    },
-    {
-      "id": "rsi_divergence",
-      "lean_class": "",
-      "params": [
-        "period",
-        "pivot_span",
-        "lookback_bars"
-      ],
-      "outputs": [
-        "value",
-        "bull",
-        "bear"
-      ]
-    },
-    {
-      "id": "stochastic_divergence",
-      "lean_class": "",
-      "params": [
-        "k_period",
-        "d_period",
-        "pivot_span",
-        "lookback_bars"
-      ],
-      "outputs": [
-        "value",
-        "bull",
-        "bear"
-      ]
-    },
-    {
-      "id": "adaptive_exit",
-      "lean_class": "",
-      "params": [
-        "lookback_bars",
-        "offset_bars",
-        "trend_period",
-        "rsi_period",
-        "regime_lookback",
-        "bull_floor",
-        "base_trail_pct",
-        "bull_trail_pct",
-        "overheat_rsi"
-      ],
-      "outputs": [
-        "value",
-        "trail_level",
-        "inhibit_exit",
-        "allow_exit",
-        "overheat_exit",
-        "bull_mode",
-        "trail_pct"
-      ]
-    },
-    {
-      "id": "atr_trailing_stop",
-      "lean_class": "",
-      "params": [
-        "atr_period",
-        "lookback_bars",
-        "multiplier",
-        "offset_bars"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "supercycle_regime",
-      "lean_class": "",
-      "params": [
-        "trend_period",
-        "slope_lookback",
-        "rsi_period",
-        "regime_lookback",
-        "bull_floor",
-        "atr_period",
-        "atr_long_period",
-        "min_atr_ratio",
-        "volume_period",
-        "min_volume_ratio",
-        "min_score"
-      ],
-      "outputs": [
-        "value",
-        "active",
-        "score"
-      ]
-    },
-    {
-      "id": "higher_tf_ema",
-      "lean_class": "",
-      "params": [
-        "group_bars",
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "higher_tf_rsi_regime",
-      "lean_class": "",
-      "params": [
-        "group_bars",
-        "period",
-        "lookback_bars",
-        "bull_floor",
-        "bear_ceiling"
-      ],
-      "outputs": [
-        "value",
-        "bull",
-        "bear"
-      ]
-    },
-    {
-      "id": "lowest_low",
-      "lean_class": "",
-      "params": [
-        "lookback_bars",
-        "offset_bars"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "high_pullback_level",
-      "lean_class": "",
-      "params": [
-        "lookback_bars",
-        "offset_bars",
-        "pullback_pct"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "low_rebound_level",
-      "lean_class": "",
-      "params": [
-        "lookback_bars",
-        "offset_bars",
-        "rebound_pct"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "recent_extrema_band",
-      "lean_class": "",
-      "params": [
-        "lookback_bars",
-        "offset_bars",
-        "anchor_side",
-        "anchor_percent",
-        "other_side_mode",
-        "other_side_percent",
-        "other_side_ratio"
-      ],
-      "outputs": [
-        "value",
-        "high_ref",
-        "low_ref",
-        "high_trigger",
-        "low_trigger"
-      ]
-    },
-    {
-      "id": "midpoint",
-      "lean_class": "MidPoint",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "midprice",
-      "lean_class": "MidPrice",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "logr",
-      "lean_class": "LogReturn",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ibs",
-      "lean_class": "InternalBarStrength",
-      "params": [],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "bop",
-      "lean_class": "BalanceOfPower",
-      "params": [],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "regression",
-      "lean_class": "LeastSquaresMovingAverage",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value",
-        "value",
-        "slope",
-        "intercept"
-      ]
-    },
-    {
-      "id": "pivot",
-      "lean_class": "PivotPointsHighLow",
-      "params": [
-        "left_bars",
-        "right_bars"
-      ],
-      "outputs": [
-        "value",
-        "high",
-        "low"
-      ]
-    },
-    {
-      "id": "augen",
-      "lean_class": "AugenPriceSpike",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "consecutive",
-      "lean_class": "ConsecutiveDays",
-      "params": [
-        "direction"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "disparity",
-      "lean_class": "",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "volatility_ind",
-      "lean_class": "",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "change",
-      "lean_class": "",
-      "params": [],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "returns",
-      "lean_class": "",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "session_vwap",
-      "lean_class": "SessionVWAP",
-      "params": [],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "volume_ema",
-      "lean_class": "",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "turnover",
-      "lean_class": "",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "foreign_net_buy",
-      "lean_class": "",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value",
-        "qty",
-        "consecutive_days"
-      ]
-    },
-    {
-      "id": "inst_net_buy",
-      "lean_class": "",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value",
-        "qty",
-        "consecutive_days"
-      ]
-    },
-    {
-      "id": "retail_net_buy",
-      "lean_class": "",
-      "params": [
-        "period"
-      ],
-      "outputs": [
-        "value",
-        "qty",
-        "consecutive_days"
-      ]
-    }
+    {"id": "sma", "lean_class": "SimpleMovingAverage", "params": ["period"], "outputs": ["value"]},
+    {"id": "ema", "lean_class": "ExponentialMovingAverage", "params": ["period"], "outputs": ["value"]},
+    {"id": "dema", "lean_class": "DoubleExponentialMovingAverage", "params": ["period"], "outputs": ["value"]},
+    {"id": "tema", "lean_class": "TripleExponentialMovingAverage", "params": ["period"], "outputs": ["value"]},
+    {"id": "hma", "lean_class": "HullMovingAverage", "params": ["period"], "outputs": ["value"]},
+    {"id": "kama", "lean_class": "KaufmanAdaptiveMovingAverage", "params": ["period"], "outputs": ["value"]},
+    {"id": "alma", "lean_class": "ArnaudLegouxMovingAverage", "params": ["period", "sigma", "offset"], "outputs": ["value"]},
+    {"id": "lwma", "lean_class": "LinearWeightedMovingAverage", "params": ["period"], "outputs": ["value"]},
+    {"id": "trima", "lean_class": "TriangularMovingAverage", "params": ["period"], "outputs": ["value"]},
+    {"id": "t3", "lean_class": "T3MovingAverage", "params": ["period", "volume_factor"], "outputs": ["value"]},
+    {"id": "zlema", "lean_class": "ZeroLagExponentialMovingAverage", "params": ["period"], "outputs": ["value"]},
+    {"id": "wma", "lean_class": "WilderMovingAverage", "params": ["period"], "outputs": ["value"]},
+    {"id": "frama", "lean_class": "FractalAdaptiveMovingAverage", "params": ["period"], "outputs": ["value"]},
+    {"id": "vidya", "lean_class": "VariableIndexDynamicAverage", "params": ["period"], "outputs": ["value"]},
+    {"id": "rsi", "lean_class": "RelativeStrengthIndex", "params": ["period"], "outputs": ["value"]},
+    {"id": "stochastic", "lean_class": "Stochastic", "params": ["k_period", "d_period", "smooth_k"], "outputs": ["value", "k", "d"]},
+    {"id": "stochrsi", "lean_class": "StochasticRelativeStrengthIndex", "params": ["rsi_period", "stoch_period", "k_period", "d_period"], "outputs": ["value", "k", "d"]},
+    {"id": "macd", "lean_class": "MovingAverageConvergenceDivergence", "params": ["fast", "slow", "signal"], "outputs": ["value", "value", "signal", "histogram"]},
+    {"id": "cci", "lean_class": "CommodityChannelIndex", "params": ["period"], "outputs": ["value"]},
+    {"id": "williams_r", "lean_class": "WilliamsPercentR", "params": ["period"], "outputs": ["value"]},
+    {"id": "momentum", "lean_class": "MomentumPercent", "params": ["period"], "outputs": ["value"]},
+    {"id": "roc", "lean_class": "RateOfChangePercent", "params": ["period"], "outputs": ["value"]},
+    {"id": "apo", "lean_class": "AbsolutePriceOscillator", "params": ["fast", "slow"], "outputs": ["value"]},
+    {"id": "ppo", "lean_class": "PercentagePriceOscillator", "params": ["fast", "slow"], "outputs": ["value", "value", "signal", "histogram"]},
+    {"id": "aroon", "lean_class": "AroonOscillator", "params": ["up_period", "down_period"], "outputs": ["value", "value", "aroon_up", "aroon_down"]},
+    {"id": "cmo", "lean_class": "ChandeMomentumOscillator", "params": ["period"], "outputs": ["value"]},
+    {"id": "ao", "lean_class": "AwesomeOscillator", "params": ["fast", "slow"], "outputs": ["value"]},
+    {"id": "cho", "lean_class": "ChaikinOscillator", "params": ["fast", "slow"], "outputs": ["value"]},
+    {"id": "ultosc", "lean_class": "UltimateOscillator", "params": ["period1", "period2", "period3"], "outputs": ["value"]},
+    {"id": "trix", "lean_class": "Trix", "params": ["period"], "outputs": ["value"]},
+    {"id": "tsi", "lean_class": "TrueStrengthIndex", "params": ["long_period", "short_period", "signal_period"], "outputs": ["value", "value", "signal"]},
+    {"id": "rvi", "lean_class": "RelativeVigorIndex", "params": ["period"], "outputs": ["value"]},
+    {"id": "dpo", "lean_class": "DetrendedPriceOscillator", "params": ["period"], "outputs": ["value"]},
+    {"id": "kvo", "lean_class": "KlingerVolumeOscillator", "params": ["fast", "slow", "signal"], "outputs": ["value", "value", "signal"]},
+    {"id": "adx", "lean_class": "AverageDirectionalIndex", "params": ["period"], "outputs": ["value", "value", "plus_di", "minus_di"]},
+    {"id": "adxr", "lean_class": "AverageDirectionalMovementIndexRating", "params": ["period"], "outputs": ["value"]},
+    {"id": "ichimoku", "lean_class": "IchimokuKinkoHyo", "params": ["tenkan", "kijun", "senkou_b"], "outputs": ["value", "tenkan", "kijun", "senkou_a", "senkou_b", "chikou"]},
+    {"id": "sar", "lean_class": "ParabolicStopAndReverse", "params": ["af_start", "af_step", "af_max"], "outputs": ["value"]},
+    {"id": "vortex", "lean_class": "Vortex", "params": ["period"], "outputs": ["value", "plus_vi", "minus_vi"]},
+    {"id": "chop", "lean_class": "ChoppinessIndex", "params": ["period"], "outputs": ["value"]},
+    {"id": "kst", "lean_class": "KnowSureThing", "params": ["roc1", "roc2", "roc3", "roc4"], "outputs": ["value", "value", "signal"]},
+    {"id": "coppock", "lean_class": "CoppockCurve", "params": ["short_roc", "long_roc", "wma"], "outputs": ["value"]},
+    {"id": "supertrend", "lean_class": "SuperTrend", "params": ["period", "multiplier"], "outputs": ["value", "direction"]},
+    {"id": "mass_index", "lean_class": "MassIndex", "params": ["ema_period", "sum_period"], "outputs": ["value"]},
+    {"id": "schaff", "lean_class": "SchaffTrendCycle", "params": ["cycle", "fast", "slow"], "outputs": ["value"]},
+    {"id": "fisher", "lean_class": "FisherTransform", "params": ["period"], "outputs": ["value"]},
+    {"id": "obv", "lean_class": "OnBalanceVolume", "params": [], "outputs": ["value"]},
+    {"id": "ad", "lean_class": "AccumulationDistribution", "params": [], "outputs": ["value"]},
+    {"id": "adl", "lean_class": "AccumulationDistribution", "params": [], "outputs": ["value"]},
+    {"id": "cmf", "lean_class": "ChaikinMoneyFlow", "params": ["period"], "outputs": ["value"]},
+    {"id": "mfi", "lean_class": "MoneyFlowIndex", "params": ["period"], "outputs": ["value"]},
+    {"id": "force", "lean_class": "ForceIndex", "params": ["period"], "outputs": ["value"]},
+    {"id": "vwap", "lean_class": "VolumeWeightedAveragePriceIndicator", "params": ["period"], "outputs": ["value"]},
+    {"id": "vwma", "lean_class": "VolumeWeightedMovingAverage", "params": ["period"], "outputs": ["value"]},
+    {"id": "eom", "lean_class": "EaseOfMovementValue", "params": ["period", "scale"], "outputs": ["value"]},
+    {"id": "atr", "lean_class": "AverageTrueRange", "params": ["period"], "outputs": ["value"]},
+    {"id": "natr", "lean_class": "NormalizedAverageTrueRange", "params": ["period"], "outputs": ["value"]},
+    {"id": "bollinger", "lean_class": "BollingerBands", "params": ["period", "std"], "outputs": ["value", "upper", "middle", "lower", "percent_b", "bandwidth"]},
+    {"id": "keltner", "lean_class": "KeltnerChannels", "params": ["period", "multiplier"], "outputs": ["value", "upper", "middle", "lower"]},
+    {"id": "donchian", "lean_class": "DonchianChannel", "params": ["period"], "outputs": ["value", "upper", "lower"]},
+    {"id": "std", "lean_class": "StandardDeviation", "params": ["period"], "outputs": ["value"]},
+    {"id": "variance", "lean_class": "Variance", "params": ["period"], "outputs": ["value"]},
+    {"id": "accbands", "lean_class": "AccelerationBands", "params": ["period", "width"], "outputs": ["value", "upper", "middle", "lower"]},
+    {"id": "beta", "lean_class": "Beta", "params": ["period"], "outputs": ["value"]},
+    {"id": "alpha", "lean_class": "Alpha", "params": ["period"], "outputs": ["value"]},
+    {"id": "maximum", "lean_class": "Maximum", "params": ["period"], "outputs": ["value"]},
+    {"id": "minimum", "lean_class": "Minimum", "params": ["period"], "outputs": ["value"]},
+    {"id": "highest_high", "lean_class": "", "params": ["lookback_bars", "offset_bars"], "outputs": ["value"]},
+    {"id": "volume_sma", "lean_class": "", "params": ["period"], "outputs": ["value"]},
+    {"id": "volume_ratio", "lean_class": "", "params": ["period", "offset_bars"], "outputs": ["value"]},
+    {"id": "volume_spike", "lean_class": "", "params": ["period", "threshold_ratio"], "outputs": ["value"]},
+    {"id": "ema_distance_pct", "lean_class": "", "params": ["period"], "outputs": ["value"]},
+    {"id": "range_compression", "lean_class": "", "params": ["window_bars", "baseline_window_bars", "offset_bars"], "outputs": ["value"]},
+    {"id": "lower_high_count", "lean_class": "", "params": ["lookback_bars", "offset_bars"], "outputs": ["value"]},
+    {"id": "higher_low_count", "lean_class": "", "params": ["lookback_bars", "offset_bars"], "outputs": ["value"]},
+    {"id": "opening_range", "lean_class": "", "params": ["opening_bars"], "outputs": ["value", "high", "low", "mid", "range_pct"]},
+    {"id": "time_window_guard", "lean_class": "", "params": ["allow_entry_after_hhmm", "allow_entry_before_hhmm", "force_exit_at_hhmm", "allow_overnight"], "outputs": ["value", "allow_entry", "force_exit", "overnight_allowed"]},
+    {"id": "rsi_regime", "lean_class": "", "params": ["period", "lookback_bars", "bull_floor", "bear_ceiling"], "outputs": ["value", "bull", "bear"]},
+    {"id": "macd_divergence", "lean_class": "", "params": ["fast", "slow", "signal", "pivot_span", "lookback_bars"], "outputs": ["value", "bull", "bear"]},
+    {"id": "rsi_divergence", "lean_class": "", "params": ["period", "pivot_span", "lookback_bars"], "outputs": ["value", "bull", "bear"]},
+    {"id": "stochastic_divergence", "lean_class": "", "params": ["k_period", "d_period", "pivot_span", "lookback_bars"], "outputs": ["value", "bull", "bear"]},
+    {"id": "adaptive_exit", "lean_class": "", "params": ["lookback_bars", "offset_bars", "trend_period", "rsi_period", "regime_lookback", "bull_floor", "base_trail_pct", "bull_trail_pct", "overheat_rsi"], "outputs": ["value", "trail_level", "inhibit_exit", "allow_exit", "overheat_exit", "bull_mode", "trail_pct"]},
+    {"id": "atr_trailing_stop", "lean_class": "", "params": ["atr_period", "lookback_bars", "multiplier", "offset_bars"], "outputs": ["value"]},
+    {"id": "supercycle_regime", "lean_class": "", "params": ["trend_period", "slope_lookback", "rsi_period", "regime_lookback", "bull_floor", "atr_period", "atr_long_period", "min_atr_ratio", "volume_period", "min_volume_ratio", "min_score"], "outputs": ["value", "active", "score"]},
+    {"id": "higher_tf_ema", "lean_class": "", "params": ["group_bars", "period"], "outputs": ["value"]},
+    {"id": "higher_tf_rsi_regime", "lean_class": "", "params": ["group_bars", "period", "lookback_bars", "bull_floor", "bear_ceiling"], "outputs": ["value", "bull", "bear"]},
+    {"id": "lowest_low", "lean_class": "", "params": ["lookback_bars", "offset_bars"], "outputs": ["value"]},
+    {"id": "high_pullback_level", "lean_class": "", "params": ["lookback_bars", "offset_bars", "pullback_pct"], "outputs": ["value"]},
+    {"id": "low_rebound_level", "lean_class": "", "params": ["lookback_bars", "offset_bars", "rebound_pct"], "outputs": ["value"]},
+    {"id": "recent_extrema_band", "lean_class": "", "params": ["lookback_bars", "offset_bars", "anchor_side", "anchor_percent", "other_side_mode", "other_side_percent", "other_side_ratio"], "outputs": ["value", "high_ref", "low_ref", "high_trigger", "low_trigger"]},
+    {"id": "midpoint", "lean_class": "MidPoint", "params": ["period"], "outputs": ["value"]},
+    {"id": "midprice", "lean_class": "MidPrice", "params": ["period"], "outputs": ["value"]},
+    {"id": "logr", "lean_class": "LogReturn", "params": ["period"], "outputs": ["value"]},
+    {"id": "ibs", "lean_class": "InternalBarStrength", "params": [], "outputs": ["value"]},
+    {"id": "bop", "lean_class": "BalanceOfPower", "params": [], "outputs": ["value"]},
+    {"id": "regression", "lean_class": "LeastSquaresMovingAverage", "params": ["period"], "outputs": ["value", "value", "slope", "intercept"]},
+    {"id": "pivot", "lean_class": "PivotPointsHighLow", "params": ["left_bars", "right_bars"], "outputs": ["value", "high", "low"]},
+    {"id": "augen", "lean_class": "AugenPriceSpike", "params": ["period"], "outputs": ["value"]},
+    {"id": "consecutive", "lean_class": "ConsecutiveDays", "params": ["direction"], "outputs": ["value"]},
+    {"id": "disparity", "lean_class": "", "params": ["period"], "outputs": ["value"]},
+    {"id": "volatility_ind", "lean_class": "", "params": ["period"], "outputs": ["value"]},
+    {"id": "change", "lean_class": "", "params": [], "outputs": ["value"]},
+    {"id": "returns", "lean_class": "", "params": ["period"], "outputs": ["value"]},
+    {"id": "session_vwap", "lean_class": "SessionVWAP", "params": [], "outputs": ["value"]},
+    {"id": "volume_ema", "lean_class": "", "params": ["period"], "outputs": ["value"]},
+    {"id": "turnover", "lean_class": "", "params": ["period"], "outputs": ["value"]},
+    {"id": "foreign_net_buy", "lean_class": "", "params": ["period"], "outputs": ["value", "qty", "consecutive_days"]},
+    {"id": "inst_net_buy", "lean_class": "", "params": ["period"], "outputs": ["value", "qty", "consecutive_days"]},
+    {"id": "retail_net_buy", "lean_class": "", "params": ["period"], "outputs": ["value", "qty", "consecutive_days"]}
   ],
   "ui_indicator_outputs": [
-    {
-      "id": "sma",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ema",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "dema",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "tema",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "hma",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "kama",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "alma",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "lwma",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "trima",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "t3",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "zlema",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "wma",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "frama",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "vidya",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "price_source",
-      "outputs": [
-        "close",
-        "open",
-        "high",
-        "low",
-        "volume",
-        "change"
-      ]
-    },
-    {
-      "id": "rsi",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "stochastic",
-      "outputs": [
-        "k",
-        "d"
-      ]
-    },
-    {
-      "id": "stochrsi",
-      "outputs": [
-        "k",
-        "d"
-      ]
-    },
-    {
-      "id": "macd",
-      "outputs": [
-        "value",
-        "signal",
-        "histogram"
-      ]
-    },
-    {
-      "id": "cci",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "williams_r",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "momentum",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "roc",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "apo",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ppo",
-      "outputs": [
-        "value",
-        "signal",
-        "histogram"
-      ]
-    },
-    {
-      "id": "aroon",
-      "outputs": [
-        "value",
-        "aroon_up",
-        "aroon_down"
-      ]
-    },
-    {
-      "id": "cmo",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ao",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "cho",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ultosc",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "trix",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "tsi",
-      "outputs": [
-        "value",
-        "signal"
-      ]
-    },
-    {
-      "id": "rvi",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "dpo",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "kvo",
-      "outputs": [
-        "value",
-        "signal"
-      ]
-    },
-    {
-      "id": "adx",
-      "outputs": [
-        "value",
-        "plus_di",
-        "minus_di"
-      ]
-    },
-    {
-      "id": "adxr",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ichimoku",
-      "outputs": [
-        "tenkan",
-        "kijun",
-        "senkou_a",
-        "senkou_b",
-        "chikou"
-      ]
-    },
-    {
-      "id": "sar",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "vortex",
-      "outputs": [
-        "plus_vi",
-        "minus_vi"
-      ]
-    },
-    {
-      "id": "chop",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "kst",
-      "outputs": [
-        "value",
-        "signal"
-      ]
-    },
-    {
-      "id": "coppock",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "supertrend",
-      "outputs": [
-        "value",
-        "direction"
-      ]
-    },
-    {
-      "id": "mass_index",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "schaff",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "fisher",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "obv",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ad",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "adl",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "cmf",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "mfi",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "force",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "vwap",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "volume_sma",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "volume_ratio",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "volume_spike",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ema_distance_pct",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ma_gap_pct",
-      "outputs": [
-        "gap_pct",
-        "change_pct"
-      ]
-    },
-    {
-      "id": "range_compression",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "lower_high_count",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "higher_low_count",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "rsi_regime",
-      "outputs": [
-        "bull",
-        "bear"
-      ]
-    },
-    {
-      "id": "macd_divergence",
-      "outputs": [
-        "bull",
-        "bear"
-      ]
-    },
-    {
-      "id": "rsi_divergence",
-      "outputs": [
-        "bull",
-        "bear"
-      ]
-    },
-    {
-      "id": "stochastic_divergence",
-      "outputs": [
-        "bull",
-        "bear"
-      ]
-    },
-    {
-      "id": "adaptive_exit",
-      "outputs": [
-        "trail_level",
-        "inhibit_exit",
-        "allow_exit",
-        "overheat_exit",
-        "bull_mode",
-        "trail_pct"
-      ]
-    },
-    {
-      "id": "supercycle_regime",
-      "outputs": [
-        "active",
-        "score"
-      ]
-    },
-    {
-      "id": "higher_tf_ema",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "higher_tf_rsi_regime",
-      "outputs": [
-        "bull",
-        "bear"
-      ]
-    },
-    {
-      "id": "vwma",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "eom",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "atr",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "atr_trailing_stop",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "natr",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "bollinger",
-      "outputs": [
-        "upper",
-        "middle",
-        "lower",
-        "percent_b",
-        "bandwidth"
-      ]
-    },
-    {
-      "id": "keltner",
-      "outputs": [
-        "upper",
-        "middle",
-        "lower"
-      ]
-    },
-    {
-      "id": "donchian",
-      "outputs": [
-        "upper",
-        "lower"
-      ]
-    },
-    {
-      "id": "std",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "variance",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "accbands",
-      "outputs": [
-        "upper",
-        "middle",
-        "lower"
-      ]
-    },
-    {
-      "id": "beta",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "alpha",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "maximum",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "minimum",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "highest_high",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "lowest_low",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "high_pullback_level",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "low_rebound_level",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "high_breakout_level",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "recent_extrema_band",
-      "outputs": [
-        "high_ref",
-        "low_ref",
-        "high_trigger",
-        "low_trigger"
-      ]
-    },
-    {
-      "id": "opening_range",
-      "outputs": [
-        "high",
-        "low",
-        "mid",
-        "range_pct"
-      ]
-    },
-    {
-      "id": "time_window_guard",
-      "outputs": [
-        "allow_entry",
-        "force_exit",
-        "overnight_allowed"
-      ]
-    },
-    {
-      "id": "midpoint",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "midprice",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "logr",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "ibs",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "bop",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "regression",
-      "outputs": [
-        "value",
-        "slope",
-        "intercept"
-      ]
-    },
-    {
-      "id": "pivot",
-      "outputs": [
-        "high",
-        "low"
-      ]
-    },
-    {
-      "id": "augen",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "consecutive",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "disparity",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "volatility_ind",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "change",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "returns",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "session_vwap",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "volume_ema",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "turnover",
-      "outputs": [
-        "value"
-      ]
-    },
-    {
-      "id": "foreign_net_buy",
-      "outputs": [
-        "value",
-        "qty",
-        "consecutive_days"
-      ]
-    },
-    {
-      "id": "inst_net_buy",
-      "outputs": [
-        "value",
-        "qty",
-        "consecutive_days"
-      ]
-    },
-    {
-      "id": "retail_net_buy",
-      "outputs": [
-        "value",
-        "qty",
-        "consecutive_days"
-      ]
-    }
+    {"id": "sma", "outputs": ["value"]},
+    {"id": "ema", "outputs": ["value"]},
+    {"id": "dema", "outputs": ["value"]},
+    {"id": "tema", "outputs": ["value"]},
+    {"id": "hma", "outputs": ["value"]},
+    {"id": "kama", "outputs": ["value"]},
+    {"id": "alma", "outputs": ["value"]},
+    {"id": "lwma", "outputs": ["value"]},
+    {"id": "trima", "outputs": ["value"]},
+    {"id": "t3", "outputs": ["value"]},
+    {"id": "zlema", "outputs": ["value"]},
+    {"id": "wma", "outputs": ["value"]},
+    {"id": "frama", "outputs": ["value"]},
+    {"id": "vidya", "outputs": ["value"]},
+    {"id": "price_source", "outputs": ["close", "open", "high", "low", "volume", "change"]},
+    {"id": "rsi", "outputs": ["value"]},
+    {"id": "stochastic", "outputs": ["k", "d"]},
+    {"id": "stochrsi", "outputs": ["k", "d"]},
+    {"id": "macd", "outputs": ["value", "signal", "histogram"]},
+    {"id": "cci", "outputs": ["value"]},
+    {"id": "williams_r", "outputs": ["value"]},
+    {"id": "momentum", "outputs": ["value"]},
+    {"id": "roc", "outputs": ["value"]},
+    {"id": "apo", "outputs": ["value"]},
+    {"id": "ppo", "outputs": ["value", "signal", "histogram"]},
+    {"id": "aroon", "outputs": ["value", "aroon_up", "aroon_down"]},
+    {"id": "cmo", "outputs": ["value"]},
+    {"id": "ao", "outputs": ["value"]},
+    {"id": "cho", "outputs": ["value"]},
+    {"id": "ultosc", "outputs": ["value"]},
+    {"id": "trix", "outputs": ["value"]},
+    {"id": "tsi", "outputs": ["value", "signal"]},
+    {"id": "rvi", "outputs": ["value"]},
+    {"id": "dpo", "outputs": ["value"]},
+    {"id": "kvo", "outputs": ["value", "signal"]},
+    {"id": "adx", "outputs": ["value", "plus_di", "minus_di"]},
+    {"id": "adxr", "outputs": ["value"]},
+    {"id": "ichimoku", "outputs": ["tenkan", "kijun", "senkou_a", "senkou_b", "chikou"]},
+    {"id": "sar", "outputs": ["value"]},
+    {"id": "vortex", "outputs": ["plus_vi", "minus_vi"]},
+    {"id": "chop", "outputs": ["value"]},
+    {"id": "kst", "outputs": ["value", "signal"]},
+    {"id": "coppock", "outputs": ["value"]},
+    {"id": "supertrend", "outputs": ["value", "direction"]},
+    {"id": "mass_index", "outputs": ["value"]},
+    {"id": "schaff", "outputs": ["value"]},
+    {"id": "fisher", "outputs": ["value"]},
+    {"id": "obv", "outputs": ["value"]},
+    {"id": "ad", "outputs": ["value"]},
+    {"id": "adl", "outputs": ["value"]},
+    {"id": "cmf", "outputs": ["value"]},
+    {"id": "mfi", "outputs": ["value"]},
+    {"id": "force", "outputs": ["value"]},
+    {"id": "vwap", "outputs": ["value"]},
+    {"id": "volume_sma", "outputs": ["value"]},
+    {"id": "volume_ratio", "outputs": ["value"]},
+    {"id": "volume_spike", "outputs": ["value"]},
+    {"id": "ema_distance_pct", "outputs": ["value"]},
+    {"id": "ma_gap_pct", "outputs": ["gap_pct", "change_pct"]},
+    {"id": "range_compression", "outputs": ["value"]},
+    {"id": "lower_high_count", "outputs": ["value"]},
+    {"id": "higher_low_count", "outputs": ["value"]},
+    {"id": "rsi_regime", "outputs": ["bull", "bear"]},
+    {"id": "macd_divergence", "outputs": ["bull", "bear"]},
+    {"id": "rsi_divergence", "outputs": ["bull", "bear"]},
+    {"id": "stochastic_divergence", "outputs": ["bull", "bear"]},
+    {"id": "adaptive_exit", "outputs": ["trail_level", "inhibit_exit", "allow_exit", "overheat_exit", "bull_mode", "trail_pct"]},
+    {"id": "supercycle_regime", "outputs": ["active", "score"]},
+    {"id": "higher_tf_ema", "outputs": ["value"]},
+    {"id": "higher_tf_rsi_regime", "outputs": ["bull", "bear"]},
+    {"id": "vwma", "outputs": ["value"]},
+    {"id": "eom", "outputs": ["value"]},
+    {"id": "atr", "outputs": ["value"]},
+    {"id": "atr_trailing_stop", "outputs": ["value"]},
+    {"id": "natr", "outputs": ["value"]},
+    {"id": "bollinger", "outputs": ["upper", "middle", "lower", "percent_b", "bandwidth"]},
+    {"id": "keltner", "outputs": ["upper", "middle", "lower"]},
+    {"id": "donchian", "outputs": ["upper", "lower"]},
+    {"id": "std", "outputs": ["value"]},
+    {"id": "variance", "outputs": ["value"]},
+    {"id": "accbands", "outputs": ["upper", "middle", "lower"]},
+    {"id": "beta", "outputs": ["value"]},
+    {"id": "alpha", "outputs": ["value"]},
+    {"id": "maximum", "outputs": ["value"]},
+    {"id": "minimum", "outputs": ["value"]},
+    {"id": "highest_high", "outputs": ["value"]},
+    {"id": "lowest_low", "outputs": ["value"]},
+    {"id": "high_pullback_level", "outputs": ["value"]},
+    {"id": "low_rebound_level", "outputs": ["value"]},
+    {"id": "high_breakout_level", "outputs": ["value"]},
+    {"id": "recent_extrema_band", "outputs": ["high_ref", "low_ref", "high_trigger", "low_trigger"]},
+    {"id": "opening_range", "outputs": ["high", "low", "mid", "range_pct"]},
+    {"id": "time_window_guard", "outputs": ["allow_entry", "force_exit", "overnight_allowed"]},
+    {"id": "midpoint", "outputs": ["value"]},
+    {"id": "midprice", "outputs": ["value"]},
+    {"id": "logr", "outputs": ["value"]},
+    {"id": "ibs", "outputs": ["value"]},
+    {"id": "bop", "outputs": ["value"]},
+    {"id": "regression", "outputs": ["value", "slope", "intercept"]},
+    {"id": "pivot", "outputs": ["high", "low"]},
+    {"id": "augen", "outputs": ["value"]},
+    {"id": "consecutive", "outputs": ["value"]},
+    {"id": "disparity", "outputs": ["value"]},
+    {"id": "volatility_ind", "outputs": ["value"]},
+    {"id": "change", "outputs": ["value"]},
+    {"id": "returns", "outputs": ["value"]},
+    {"id": "session_vwap", "outputs": ["value"]},
+    {"id": "volume_ema", "outputs": ["value"]},
+    {"id": "turnover", "outputs": ["value"]},
+    {"id": "foreign_net_buy", "outputs": ["value", "qty", "consecutive_days"]},
+    {"id": "inst_net_buy", "outputs": ["value", "qty", "consecutive_days"]},
+    {"id": "retail_net_buy", "outputs": ["value", "qty", "consecutive_days"]}
   ],
   "candlestick_catalog": [
     {
@@ -3679,24 +1436,17 @@
     ],
     "unrestored_W_operator_rows": 48
   },
-  "spl_reason_codes": {
-    "RISK_LEGACY_KEY_REMOVED": "1.2 삭제 risk 키(adaptive_exit, regime_guard.inhibit_exit_when_bull/overheat_rsi)",
-    "RISK_FIELD_INVALID": "1.2 보호 필드 값·교차 오류",
-    "LEAN_PROTECT_LEDGER_UNSUPPORTED": "1.2 신규 의미의 LEAN 실행(가장 먼저 판정)",
-    "STATE_SEMANTICS_UNRESOLVED": "1.2: scope strategy·미정의 write_mode 를 모든 경로에서 거부",
-    "STRATEGY_DUPLICATE_ACTIVE": "같은 계좌 범위 활성 작업과 지문 같고 종목 겹침(저장·시작)",
-    "DUPLICATE_STRATEGY_FINGERPRINT": "재시작 재검증 buy_halt·작업 종료 사유",
-    "DAILY_BUY_LIMIT": "하루 매수 한도로 주문 안 함(추적 blocked)"
-  },
-  "signature": "Codx; SPL-S0 Claude",
+  "spl_reason_codes": {"RISK_LEGACY_KEY_REMOVED": "1.2 삭제 risk 키(adaptive_exit, regime_guard.inhibit_exit_when_bull/overheat_rsi)", "RISK_FIELD_INVALID": "1.2 보호 필드 값·교차 오류", "LEAN_PROTECT_LEDGER_UNSUPPORTED": "1.2 신규 의미의 LEAN 실행(가장 먼저 판정)", "STATE_SEMANTICS_UNRESOLVED": "1.2: scope strategy·미정의 write_mode 를 모든 경로에서 거부", "STRATEGY_DUPLICATE_ACTIVE": "같은 계좌 범위 활성 작업과 지문 같고 종목 겹침(저장·시작)", "DUPLICATE_STRATEGY_FINGERPRINT": "재시작 재검증 buy_halt·작업 종료 사유", "DAILY_BUY_LIMIT": "하루 매수 한도로 주문 안 함(추적 blocked)"},
+  "signature": "Codx; SPL-S0 Claude"
+,
   "execution_target_fixtures": {
-    "backtest": {
-      "F06": "fixtures/F06-daily-ma-limit.backtest.kis.yaml",
-      "F12": "fixtures/F12-risk-policy.backtest.json"
-    },
-    "wts": {
-      "F06": "fixtures/F06-daily-ma-limit.wts.kis.yaml",
-      "F12": "fixtures/F12-risk-policy.wts.json"
-    }
+  "backtest": {
+    "F06": "fixtures/F06-daily-ma-limit.backtest.kis.yaml",
+    "F12": "fixtures/F12-risk-policy.backtest.json"
+  },
+  "wts": {
+    "F06": "fixtures/F06-daily-ma-limit.wts.kis.yaml",
+    "F12": "fixtures/F12-risk-policy.wts.json"
   }
+}
 }
