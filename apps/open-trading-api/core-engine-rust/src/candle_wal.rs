@@ -3544,31 +3544,44 @@ mod tests {
             merge(&crate::series_ledger_store::legacy_write(&root).unwrap(), &root, &path, rows, "D", MergeMode::Upsert)
         }).await.unwrap();
         // A root-cache miss is the only path that try-locks `h.parse`.
-        let hold_parser = |release: std::sync::mpsc::Receiver<()>, timeout_ms: u64| {
+        // The holder thread signals "parser held" through a Barrier and then
+        // waits on a Condvar flag (or its own timeout) before releasing.
+        type Release = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+        let hold_parser = |timeout_ms: u64| -> (Release, std::thread::JoinHandle<()>) {
             let owner = owner.clone();
-            let (held_tx, held_rx) = std::sync::mpsc::channel();
-            let thread = std::thread::spawn(move || {
-                let _parse = owner.parse.lock().unwrap();
-                held_tx.send(()).unwrap();
-                let _ = release.recv_timeout(std::time::Duration::from_millis(timeout_ms));
+            let release: Release = Default::default();
+            let held = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let thread = std::thread::spawn({
+                let (release, held) = (release.clone(), held.clone());
+                move || {
+                    let _parse = owner.parse.lock().unwrap();
+                    held.wait();
+                    let (flag, cvar) = &*release;
+                    let _ = cvar
+                        .wait_timeout_while(
+                            flag.lock().unwrap(),
+                            std::time::Duration::from_millis(timeout_ms),
+                            |released| !*released,
+                        )
+                        .unwrap();
+                }
             });
-            held_rx.recv().unwrap();
-            thread
+            held.wait();
+            (release, thread)
         };
         // (a) transient occupancy shorter than the backoff is absorbed.
         *owner.root_cache.lock().unwrap() = None;
-        let (_keep, release) = std::sync::mpsc::channel::<()>();
-        let thread = hold_parser(release, 15);
+        let (_release, thread) = hold_parser(15);
         assert!(collection_committed(&root, &path, "bt135").unwrap());
         thread.join().unwrap();
         // (b) occupancy beyond the whole backoff still fails closed, finitely.
         *owner.root_cache.lock().unwrap() = None;
-        let (release_tx, release) = std::sync::mpsc::channel::<()>();
-        let thread = hold_parser(release, 10_000);
+        let (release, thread) = hold_parser(10_000);
         let started = std::time::Instant::now();
         let error = collection_committed(&root, &path, "bt135").unwrap_err();
         let waited = started.elapsed();
-        release_tx.send(()).unwrap();
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
         thread.join().unwrap();
         assert_eq!(error.to_string(), "GenerationBusy: parser occupied", "{error:#}");
         assert!(is_generation_busy(&error) && !format!("{error:#}").contains("recovery_conflict"), "{error:#}");
