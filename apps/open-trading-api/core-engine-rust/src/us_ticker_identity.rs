@@ -17,6 +17,7 @@ pub(crate) mod by_id_migration;
 #[allow(dead_code)]
 pub(crate) mod identity_map;
 pub(crate) mod migration;
+pub(crate) mod sec_filings;
 pub(crate) mod sec_sync;
 #[allow(dead_code)]
 pub(crate) mod security_key;
@@ -380,13 +381,53 @@ pub(crate) fn reconcile_sec_snapshot(
         return Ok(SecReconcileSummary::default());
     }
     let observations = sec_sync::sec_observations(data_root, snapshot)?;
-    let outcome = IdentityMapStore::new(&coords::identity_dir(data_root))
-        .reconcile_sec(&observations, observed_at)?;
+    let store = IdentityMapStore::new(&coords::identity_dir(data_root));
+    let retirable = find_retirable_unexchanged_fund_conflicts(data_root, &store)?;
+    let outcome = store.reconcile_sec_with_retirements(&observations, observed_at, &retirable)?;
     let mut summary = outcome.summary;
     for key in &outcome.conflicted_keys {
         summary.demoted_dates += coords::demote_conflicted_key(data_root, key)?;
     }
     Ok(summary)
+}
+
+/// Identify existing `OverlappingAliasConflict` provisional fund records that
+/// hold zero candle files on disk across all timeframes, so `reconcile_sec`
+/// may safely retire them if an exchange-listed operating company uniquely owns
+/// `(symbol, exchange)` in `company_tickers_exchange.json`.
+fn find_retirable_unexchanged_fund_conflicts(
+    data_root: &str,
+    store: &IdentityMapStore,
+) -> Result<std::collections::HashSet<UsSecurityKey>> {
+    let map = store.load()?;
+    let mut retirable = std::collections::HashSet::new();
+    for record in map.records() {
+        if record.conflict_state != identity_map::ConflictState::OverlappingAliasConflict
+            || record.series_id.is_none()
+            || record.grade != identity_map::AttributionGrade::ProvisionalUnverified
+            || record.valid_from.is_some()
+            || record.valid_to.is_some()
+            || !record.evidence_urls.is_empty()
+            || !record.aliases().is_empty()
+        {
+            continue;
+        }
+        if !key_has_any_by_id_candles(data_root, record.security_key()) {
+            retirable.insert(record.security_key().clone());
+        }
+    }
+    Ok(retirable)
+}
+
+fn key_has_any_by_id_candles(data_root: &str, key: &UsSecurityKey) -> bool {
+    for period in ["D", "W", "M", "Y", "1m"] {
+        if let Ok(path) = coords::by_id_csv_path(data_root, period, key) {
+            if path.exists() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

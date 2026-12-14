@@ -2,16 +2,23 @@
 //! One replacement publishes both validated listings as a single snapshot.
 
 use super::coords::{self, UsStoreLayout};
-use super::identity_map::{SecObservation, SecReconcileSummary};
+use super::identity_map::{
+    ConflictState, FilingForm, IdentityMapStore, SecFilingApplySummary,
+    SecFilingLifecycleEvidence, SecObservation, SecReconcileSummary,
+};
+use super::sec_filings::{
+    self, FirstTradingDateSkip, Form25EvaluationReject, SubmissionFilingCandidate,
+};
 use super::storage;
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
 use reqwest::{header, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    env, fs, io,
+    env, fs,
+    io::{self, Write as _},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -23,7 +30,17 @@ const SNAPSHOT_NAME: &str = "sec-ticker-snapshot.json";
 const EXCHANGE_NAME: &str = "company_tickers_exchange.json";
 const FUNDS_NAME: &str = "company_tickers_mf.json";
 const SEC_FILES: &str = "https://www.sec.gov/files/";
+const SEC_BULK_SUBMISSIONS: &str =
+    "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip";
+const SEC_SUBMISSIONS_BASE: &str = "https://data.sec.gov/submissions/";
+const SEC_ARCHIVES_DATA_BASE: &str = "https://www.sec.gov/Archives/edgar/data/";
+const SUBMISSIONS_STATE_NAME: &str = "sec-submissions-state.json";
+const SUBMISSIONS_DIAGNOSTICS_NAME: &str = "sec-submissions-diagnostics.json";
+const BULK_REFRESH_INTERVAL_SECS: f64 = 30.0 * 86_400.0;
+const DEFAULT_SUBMISSIONS_INCREMENTAL_CIK_BUDGET: usize = 15;
+const DEFAULT_SUBMISSIONS_DOC_BUDGET: usize = 25;
 const REQUEST_TIMEOUT: f64 = 25.0;
+const BULK_DOWNLOAD_TIMEOUT: f64 = 300.0;
 /// WTS refreshes the SEC ticker map once a day (`us_sec.py:876-883, 1306`).
 pub(crate) const SEC_SYNC_INTERVAL_SECS: f64 = 86_400.0;
 const ERROR_RETRY_SECS: f64 = 3_600.0;
@@ -442,6 +459,7 @@ pub(crate) fn sec_observations(
     let fund_keys: BTreeSet<(String, String)> = funds.keys().cloned().collect();
     let mut observations = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut exchange_claimed_symbols: HashSet<String> = HashSet::new();
     let (fields, rows) = listing(&snapshot.exchange, &["cik", "ticker", "exchange"])?;
     let (cik_column, ticker_column, exchange_column) = (
         column(fields, "cik"),
@@ -461,6 +479,7 @@ pub(crate) fn sec_observations(
         let fund_key = (cik.clone(), symbol.clone());
         if let Some(series) = funds.remove(&fund_key) {
             if let Some(exchange) = exchange_for(&symbol, row[exchange_column].as_str()) {
+                exchange_claimed_symbols.insert(symbol.clone());
                 push_fund_observations(&mut observations, &symbol, &exchange, &cik, series);
             }
             continue;
@@ -473,6 +492,7 @@ pub(crate) fn sec_observations(
         let Some(exchange) = exchange_for(&symbol, row[exchange_column].as_str()) else {
             continue;
         };
+        exchange_claimed_symbols.insert(symbol.clone());
         if seen.insert((symbol.clone(), exchange.clone(), cik.clone())) {
             observations.push(SecObservation {
                 symbol,
@@ -484,8 +504,13 @@ pub(crate) fn sec_observations(
         }
     }
     // Funds without an exchange row still need a manifest exchange; never
-    // guess one.
+    // guess one, and never borrow the exchange of an operating company already
+    // claiming the same symbol in `company_tickers_exchange.json` (e.g. stale
+    // pre-ticker-change or unlaunched fund rows like `IA` / `SPCX`).
     for ((cik, symbol), series) in funds {
+        if exchange_claimed_symbols.contains(&symbol) {
+            continue;
+        }
         let Some(exchange) = universe.get(&symbol).cloned() else {
             continue;
         };
@@ -690,6 +715,28 @@ pub(crate) fn spawn_sec_sync(state: std::sync::Arc<crate::state::EngineState>) {
                             exchange_reasons = ?report.exchange_quarantine.reasons,
                             "US identity SEC listings quarantined invalid rows"
                         );
+                    }
+                    if report.outcome != SecSyncOutcome::DisabledNoUserAgent
+                        && report.reconcile.is_some()
+                    {
+                        match sync_submissions_and_apply(Path::new(&state.data_root)).await {
+                            Ok(sub_report) => tracing::info!(
+                                bulk_imported = sub_report.bulk_imported,
+                                incremental_ciks = sub_report.incremental_ciks_fetched,
+                                docs_inspected = sub_report.documents_inspected,
+                                form25_verified = sub_report.form25_verified,
+                                valid_from_verified = sub_report.valid_from_explicit_verified,
+                                cert_pdf_skipped = sub_report.cert_pdf_skipped,
+                                promoted = sub_report.apply.promoted,
+                                conflicts_resolved = sub_report.apply.conflicts_resolved,
+                                "US identity SEC submissions sync"
+                            ),
+                            Err(error) => {
+                                tracing::warn!(
+                                    "US identity SEC submissions sync deferred: {error:#}"
+                                );
+                            }
+                        }
                     }
                     SEC_SYNC_INTERVAL_SECS
                 }
@@ -1014,17 +1061,27 @@ impl RateGate {
     }
 
     async fn get(&self, client: &Client, url: Url) -> Result<Value> {
+        let endpoint_class = if url.path().ends_with(EXCHANGE_NAME) {
+            "ticker_map"
+        } else {
+            "other"
+        };
+        let bytes = self.get_bytes(client, url, endpoint_class).await?;
+        serde_json::from_slice(&bytes).context("invalid SEC listing JSON")
+    }
+
+    async fn get_bytes(
+        &self,
+        client: &Client,
+        url: Url,
+        endpoint_class: &str,
+    ) -> Result<Vec<u8>> {
         // Re-read the WTS recovery gate under the caller-held rate lock before
         // reserving, so a 403/429 seen by either client stops queued senders.
         self.ensure_recovery_clear()?;
         self.reserve().await?;
         let started_at = Utc::now();
         let host = url.host_str().unwrap_or("unknown").to_lowercase();
-        let endpoint_class = if url.path().ends_with(EXCHANGE_NAME) {
-            "ticker_map"
-        } else {
-            "other"
-        };
         let response = async {
             let response = client.get(url).send().await?;
             let status = response.status();
@@ -1048,9 +1105,9 @@ impl RateGate {
                 }
                 ensure!(
                     status.is_success() && status != StatusCode::PARTIAL_CONTENT,
-                    "SEC listing HTTP {status}"
+                    "SEC HTTP {status}"
                 );
-                serde_json::from_slice(&bytes).context("invalid SEC listing JSON")
+                Ok(bytes.to_vec())
             }
             Err(error) => {
                 let result = if error.is_timeout() {
@@ -1061,10 +1118,509 @@ impl RateGate {
                     "transport_error:ConnectionError"
                 };
                 self.complete(result, None, None)?;
-                bail!("SEC listing {result}");
+                bail!("SEC {result}");
             }
         }
     }
+
+    async fn download_to_file(
+        &self,
+        client: &Client,
+        url: Url,
+        endpoint_class: &str,
+        dest: &Path,
+    ) -> Result<u64> {
+        self.ensure_recovery_clear()?;
+        self.reserve().await?;
+        let started_at = Utc::now();
+        let host = url.host_str().unwrap_or("unknown").to_lowercase();
+        let response = client.get(url).send().await;
+        match response {
+            Ok(mut resp) => {
+                let status = resp.status();
+                let retry_after = resp.headers().get(header::RETRY_AFTER).cloned();
+                if !status.is_success() || status == StatusCode::PARTIAL_CONTENT {
+                    self.complete(
+                        "http_error",
+                        Some(status),
+                        retry_after.as_ref().and_then(|v| v.to_str().ok()),
+                    )?;
+                    if matches!(status, StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS) {
+                        self.record_recovery_required(status, started_at, &host, endpoint_class)?;
+                    }
+                    bail!("SEC bulk download HTTP {status}");
+                }
+                let mut file = fs::File::create(dest)?;
+                let mut written = 0u64;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            file.write_all(&chunk)?;
+                            written += chunk.len() as u64;
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            let result = if error.is_timeout() {
+                                "transport_error:Timeout"
+                            } else {
+                                "transport_error:ChunkedEncodingError"
+                            };
+                            self.complete(result, Some(status), None)?;
+                            bail!("SEC bulk download {result}");
+                        }
+                    }
+                }
+                file.sync_all()?;
+                self.complete(
+                    "http_ok",
+                    Some(status),
+                    retry_after.as_ref().and_then(|v| v.to_str().ok()),
+                )?;
+                Ok(written)
+            }
+            Err(error) => {
+                let result = if error.is_timeout() {
+                    "transport_error:Timeout"
+                } else {
+                    "transport_error:ConnectionError"
+                };
+                self.complete(result, None, None)?;
+                bail!("SEC bulk download {result}");
+            }
+        }
+    }
+}
+
+/// RAII cleanup guard ensuring temporary bulk archive files are removed on
+/// every exit path (normal return or error).
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct SecSubmissionsState {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub bulk_imported_at_utc: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub inspected_accessions: BTreeSet<String>,
+    #[serde(default)]
+    pub cik_synced_at: BTreeMap<String, DateTime<Utc>>,
+    #[serde(default)]
+    pub pending_candidates: Vec<SubmissionFilingCandidate>,
+    #[serde(default)]
+    pub latest_listing_filing_date: BTreeMap<String, NaiveDate>,
+}
+
+impl SecSubmissionsState {
+    fn load_or_default(directory: &Path) -> Self {
+        let path = directory.join(SUBMISSIONS_STATE_NAME);
+        fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(|| Self {
+                schema_version: 1,
+                ..Self::default()
+            })
+    }
+
+    fn save(&self, directory: &Path, gid: Option<libc::gid_t>) -> Result<()> {
+        let path = directory.join(SUBMISSIONS_STATE_NAME);
+        crate::backfill_util::create_parent(&path)?;
+        storage::publish(&path, &serde_json::to_vec(self)?, gid)
+    }
+
+    fn merge_summary(&mut self, summary: sec_filings::CikSubmissionsSummary) {
+        if let Some(latest) = summary.latest_listing_filing_date {
+            self.latest_listing_filing_date
+                .entry(summary.cik.clone())
+                .and_modify(|prev| {
+                    if latest > *prev {
+                        *prev = latest;
+                    }
+                })
+                .or_insert(latest);
+        }
+        let mut known: HashSet<String> = self
+            .pending_candidates
+            .iter()
+            .map(|c| c.accession_number.clone())
+            .collect();
+        for cand in summary.candidates {
+            if self.inspected_accessions.contains(&cand.accession_number) {
+                continue;
+            }
+            if known.insert(cand.accession_number.clone()) {
+                self.pending_candidates.push(cand);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SecSubmissionsSyncOptions {
+    pub enable_bulk: bool,
+    pub incremental_cik_budget: usize,
+    pub doc_budget: usize,
+}
+
+impl Default for SecSubmissionsSyncOptions {
+    fn default() -> Self {
+        Self {
+            enable_bulk: true,
+            incremental_cik_budget: DEFAULT_SUBMISSIONS_INCREMENTAL_CIK_BUDGET,
+            doc_budget: DEFAULT_SUBMISSIONS_DOC_BUDGET,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SecSubmissionsSyncReport {
+    pub disabled_no_user_agent: bool,
+    pub bulk_imported: bool,
+    pub bulk_ciks_indexed: usize,
+    pub incremental_ciks_fetched: usize,
+    pub documents_inspected: usize,
+    pub form25_verified: usize,
+    pub form25_rejected_non_equity: usize,
+    pub form25_rejected_other: usize,
+    pub cert_pdf_skipped: usize,
+    pub valid_from_explicit_verified: usize,
+    pub valid_from_kept_provisional: usize,
+    pub apply: SecFilingApplySummary,
+}
+
+/// Production SEC EDGAR submissions sync (bulk `submissions.zip` bootstrap +
+/// bounded daily incremental `CIK{010}.json` + Form `25`/`25-NSE` & explicit
+/// `CERT`/`8-A12B` inspection → `IdentityMapStore::apply_sec_filings`).
+pub(crate) async fn sync_submissions_and_apply(
+    data_root: &Path,
+) -> Result<SecSubmissionsSyncReport> {
+    sync_submissions_and_apply_from(
+        data_root,
+        &Url::parse(SEC_BULK_SUBMISSIONS)?,
+        &Url::parse(SEC_SUBMISSIONS_BASE)?,
+        &Url::parse(SEC_ARCHIVES_DATA_BASE)?,
+        SecSubmissionsSyncOptions::default(),
+    )
+    .await
+}
+
+/// Loopback-injectable variant of [`sync_submissions_and_apply`].
+pub(crate) async fn sync_submissions_and_apply_from(
+    data_root: &Path,
+    bulk_url: &Url,
+    submissions_base: &Url,
+    archives_base: &Url,
+    options: SecSubmissionsSyncOptions,
+) -> Result<SecSubmissionsSyncReport> {
+    let Some(user_agent) = configured_user_agent()? else {
+        return Ok(SecSubmissionsSyncReport {
+            disabled_no_user_agent: true,
+            ..SecSubmissionsSyncReport::default()
+        });
+    };
+    let root = data_root
+        .to_str()
+        .context("SEC submissions sync data root must be UTF-8")?;
+    if !matches!(coords::detect_layout(root)?, UsStoreLayout::ByIdV1 { .. }) {
+        return Ok(SecSubmissionsSyncReport::default());
+    }
+
+    let directory = coords::identity_dir(root);
+    let store = IdentityMapStore::new(&directory);
+    let map = store.load()?;
+    let active_exchanges_by_cik = active_exchange_map_from_snapshot(&directory);
+
+    let mut target_ciks: HashSet<String> = HashSet::new();
+    let mut records_by_cik: HashMap<
+        String,
+        Vec<(
+            String,
+            String,
+            Option<String>,
+            ConflictState,
+            super::identity_map::AttributionGrade,
+        )>,
+    > = HashMap::new();
+    for rec in map.records() {
+        if let Some(cik) = rec.cik.as_ref() {
+            target_ciks.insert(cik.clone());
+            records_by_cik.entry(cik.clone()).or_default().push((
+                rec.symbol.clone(),
+                rec.exchange.clone(),
+                rec.series_id.clone(),
+                rec.conflict_state,
+                rec.grade,
+            ));
+        }
+    }
+    if target_ciks.is_empty() {
+        return Ok(SecSubmissionsSyncReport::default());
+    }
+
+    let client = Client::builder()
+        .user_agent(user_agent.clone())
+        .timeout(Duration::from_secs_f64(REQUEST_TIMEOUT))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()?;
+    let bulk_client = Client::builder()
+        .user_agent(user_agent)
+        .timeout(Duration::from_secs_f64(BULK_DOWNLOAD_TIMEOUT))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()?;
+
+    let gate = RateGate::configured(data_root)?;
+    let lock_path = gate.state_path.with_file_name(LOCK_NAME);
+    let mut state = SecSubmissionsState::load_or_default(&directory);
+    state.schema_version = 1;
+    let mut report = SecSubmissionsSyncReport::default();
+    let now = Utc::now();
+
+    // Phase A: one-time (or 30d refresh) bulk submissions.zip bootstrap.
+    let bulk_stale = state.bulk_imported_at_utc.is_none_or(|ts| {
+        (now - ts).num_seconds() as f64 >= BULK_REFRESH_INTERVAL_SECS
+    });
+    if options.enable_bulk && bulk_stale {
+        let tmp_zip = directory.join(format!(
+            ".sec-submissions-bulk-{}.zip.tmp",
+            std::process::id()
+        ));
+        crate::backfill_util::create_parent(&tmp_zip)?;
+        let _guard = TempFileGuard(tmp_zip.clone());
+        let lock_for_bulk = lock_path.clone();
+        let gid = gate.gid;
+        let _flock =
+            tokio::task::spawn_blocking(move || storage::lock_exclusive(&lock_for_bulk, gid))
+                .await??;
+        gate.download_to_file(&bulk_client, bulk_url.clone(), "submissions_bulk", &tmp_zip)
+            .await?;
+        drop(_flock);
+
+        let scan_path = tmp_zip.clone();
+        let scan_ciks = target_ciks.clone();
+        let summaries =
+            tokio::task::spawn_blocking(move || sec_filings::scan_submissions_zip(&scan_path, &scan_ciks))
+                .await
+                .context("SEC bulk ZIP scanner panicked")??;
+        report.bulk_imported = true;
+        report.bulk_ciks_indexed = summaries.len();
+        for (_, summary) in summaries {
+            state.merge_summary(summary);
+        }
+        state.bulk_imported_at_utc = Some(now);
+    }
+
+    // Phase B: bounded daily incremental CIK{010}.json refresh
+    // (priority: conflicted first, then provisional_unverified, then stalest).
+    let mut ciks_to_refresh: Vec<(bool, bool, Option<DateTime<Utc>>, String)> = target_ciks
+        .iter()
+        .map(|cik| {
+            let conflicted = records_by_cik
+                .get(cik)
+                .is_some_and(|rows| rows.iter().any(|r| r.3 != ConflictState::None));
+            let provisional = records_by_cik.get(cik).is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r.4 != super::identity_map::AttributionGrade::FinalProven)
+            });
+            (
+                conflicted,
+                provisional,
+                state.cik_synced_at.get(cik).copied(),
+                cik.clone(),
+            )
+        })
+        .collect();
+    ciks_to_refresh.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    for (_, _, synced_at, cik) in ciks_to_refresh.into_iter().take(options.incremental_cik_budget) {
+        if synced_at.is_some_and(|ts| (now - ts).num_seconds() as f64 <= SEC_SYNC_INTERVAL_SECS) {
+            continue;
+        }
+        let url = submissions_base.join(&format!("CIK{cik}.json"))?;
+        let lp = lock_path.clone();
+        let gid = gate.gid;
+        let _flock = tokio::task::spawn_blocking(move || storage::lock_exclusive(&lp, gid)).await??;
+        let bytes = gate.get_bytes(&client, url, "submissions").await?;
+        drop(_flock);
+        let payload: Value =
+            serde_json::from_slice(&bytes).context("invalid SEC CIK submissions JSON")?;
+        let summary = sec_filings::extract_submission_candidates(&cik, &payload)?;
+        state.merge_summary(summary);
+        state.cik_synced_at.insert(cik, now);
+        report.incremental_ciks_fetched += 1;
+    }
+
+    // Phase C: inspect pending Form 25/25-NSE & non-PDF CERT/8-A12B documents
+    // (prioritize Form 25/25-NSE first; skip PDF CERTs with 0 HTTP requests).
+    state.pending_candidates.sort_by(|a, b| {
+        let a_prio = matches!(a.form.as_str(), "25-NSE" | "25");
+        let b_prio = matches!(b.form.as_str(), "25-NSE" | "25");
+        b_prio
+            .cmp(&a_prio)
+            .then_with(|| b.filing_date.cmp(&a.filing_date))
+            .then_with(|| a.accession_number.cmp(&b.accession_number))
+    });
+
+    let mut evidences: Vec<SecFilingLifecycleEvidence> = Vec::new();
+    let mut remaining_candidates: Vec<SubmissionFilingCandidate> = Vec::new();
+    let mut docs_fetched = 0usize;
+
+    let pending = std::mem::take(&mut state.pending_candidates);
+    for cand in pending {
+        if state.inspected_accessions.contains(&cand.accession_number) {
+            continue;
+        }
+        if matches!(cand.form.as_str(), "CERT" | "8-A12B")
+            && sec_filings::is_pdf_document(&cand.primary_document, &[])
+        {
+            state.inspected_accessions.insert(cand.accession_number.clone());
+            report.cert_pdf_skipped += 1;
+            report.valid_from_kept_provisional += 1;
+            continue;
+        }
+        if docs_fetched >= options.doc_budget {
+            remaining_candidates.push(cand);
+            continue;
+        }
+        let Some(cik_num) = cand.cik.parse::<u64>().ok() else {
+            state.inspected_accessions.insert(cand.accession_number.clone());
+            continue;
+        };
+        let acc_nodash = cand.accession_number.replace('-', "");
+        let rel_path = format!("{cik_num}/{acc_nodash}/{}", cand.primary_document);
+        let fetch_url = archives_base.join(&rel_path)?;
+        let public_evidence_url = format!("{SEC_ARCHIVES_DATA_BASE}{rel_path}");
+
+        let lp = lock_path.clone();
+        let gid = gate.gid;
+        let _flock = tokio::task::spawn_blocking(move || storage::lock_exclusive(&lp, gid)).await??;
+        let doc_bytes = gate.get_bytes(&client, fetch_url, "archives").await?;
+        drop(_flock);
+        docs_fetched += 1;
+        report.documents_inspected += 1;
+        state.inspected_accessions.insert(cand.accession_number.clone());
+
+        let Some(recs) = records_by_cik.get(&cand.cik) else {
+            continue;
+        };
+        let latest_listing = state.latest_listing_filing_date.get(&cand.cik).copied();
+        let active_exchanges = active_exchanges_by_cik
+            .get(&cand.cik)
+            .cloned()
+            .unwrap_or_default();
+
+        if matches!(cand.form.as_str(), "25-NSE" | "25") {
+            let xml = String::from_utf8_lossy(&doc_bytes);
+            for (symbol, _exch, series_id, _conflict, _grade) in recs {
+                match sec_filings::evaluate_form25_delisting(
+                    &cand,
+                    &xml,
+                    symbol,
+                    series_id.as_deref(),
+                    latest_listing,
+                    &active_exchanges,
+                    public_evidence_url.clone(),
+                ) {
+                    Ok(ev) => {
+                        report.form25_verified += 1;
+                        evidences.push(ev);
+                    }
+                    Err(Form25EvaluationReject::NonEquityClass) => {
+                        report.form25_rejected_non_equity += 1;
+                    }
+                    Err(_) => {
+                        report.form25_rejected_other += 1;
+                    }
+                }
+            }
+        } else if matches!(cand.form.as_str(), "CERT" | "8-A12B") {
+            let form_enum = if cand.form == "CERT" {
+                FilingForm::Cert
+            } else {
+                FilingForm::EightA12B
+            };
+            for (symbol, exch, series_id, _conflict, _grade) in recs {
+                match sec_filings::extract_explicit_first_trading_date(
+                    &cand.primary_document,
+                    &doc_bytes,
+                    cand.filing_date,
+                    Some(symbol),
+                ) {
+                    Ok(valid_from) => {
+                        report.valid_from_explicit_verified += 1;
+                        evidences.push(SecFilingLifecycleEvidence {
+                            cik: cand.cik.clone(),
+                            symbol: Some(symbol.clone()),
+                            series_id: series_id.clone(),
+                            exchange: Some(exch.clone()),
+                            valid_from: Some(valid_from),
+                            valid_to: None,
+                            form: form_enum.clone(),
+                            evidence_url: public_evidence_url.clone(),
+                        });
+                    }
+                    Err(FirstTradingDateSkip::PdfNotParsed) => {
+                        report.cert_pdf_skipped += 1;
+                        report.valid_from_kept_provisional += 1;
+                    }
+                    Err(_) => {
+                        report.valid_from_kept_provisional += 1;
+                    }
+                }
+            }
+        }
+    }
+    state.pending_candidates = remaining_candidates;
+
+    if !evidences.is_empty() {
+        let dir_for_apply = directory.clone();
+        report.apply = tokio::task::spawn_blocking(move || {
+            IdentityMapStore::new(&dir_for_apply).apply_sec_filings(&evidences)
+        })
+        .await
+        .context("SEC filings identity-map apply worker panicked")??;
+    }
+
+    state.save(&directory, gate.gid)?;
+    let diag_path = directory.join(SUBMISSIONS_DIAGNOSTICS_NAME);
+    let diag = json!({
+        "schema_version": 1,
+        "recorded_at_utc": Utc::now().to_rfc3339(),
+        "report": &report,
+    });
+    storage::publish(&diag_path, &serde_json::to_vec(&diag)?, gate.gid)?;
+    Ok(report)
+}
+
+fn active_exchange_map_from_snapshot(directory: &Path) -> HashMap<String, BTreeSet<String>> {
+    let Ok(snapshot) = SecTickerSnapshot::load(directory) else {
+        return HashMap::new();
+    };
+    let Ok((fields, rows)) = listing(&snapshot.exchange, &["cik", "ticker", "exchange"]) else {
+        return HashMap::new();
+    };
+    let (cik_col, exch_col) = (column(fields, "cik"), column(fields, "exchange"));
+    let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for row in rows.iter().filter_map(Value::as_array) {
+        let Some(cik) = numeric_cik(&row[cik_col]) else {
+            continue;
+        };
+        if let Some(exch) = mapped_exchange(row[exch_col].as_str()) {
+            out.entry(cik).or_default().insert(exch.to_owned());
+        }
+    }
+    out
 }
 
 fn recovery_required(state: &Map<String, Value>) -> bool {

@@ -58,8 +58,12 @@ pub(crate) enum FilingForm {
     EightK,
     #[serde(rename = "25")]
     TwentyFive,
+    #[serde(rename = "25-NSE")]
+    TwentyFiveNse,
     #[serde(rename = "CERT")]
     Cert,
+    #[serde(rename = "8-A12B")]
+    EightA12B,
     #[serde(rename = "S-4")]
     SFour,
 }
@@ -260,7 +264,31 @@ pub(crate) struct SecReconcileSummary {
     pub updated: usize,
     pub conflicted: usize,
     pub skipped_conflicted: usize,
+    pub retired_unexchanged_fund_conflicts: usize,
+    pub conflicts_resolved: usize,
     pub demoted_dates: usize,
+    pub revision: u64,
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SecFilingLifecycleEvidence {
+    pub cik: String,
+    pub symbol: Option<String>,
+    pub series_id: Option<String>,
+    pub exchange: Option<String>,
+    pub valid_from: Option<NaiveDate>,
+    pub valid_to: Option<NaiveDate>,
+    pub form: FilingForm,
+    pub evidence_url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SecFilingApplySummary {
+    pub promoted: usize,
+    pub updated: usize,
+    pub conflicts_resolved: usize,
+    pub rejected: usize,
     pub revision: u64,
     pub changed: bool,
 }
@@ -626,7 +654,7 @@ impl IdentityMapStore {
             .context("us_identity_map_unavailable")
     }
 
-    fn publish(&self, map: &IdentityMap) -> Result<()> {
+    pub(crate) fn publish(&self, map: &IdentityMap) -> Result<()> {
         map.validate()?;
         storage::publish(&self.path, &serde_json::to_vec(map)?, None)
     }
@@ -662,6 +690,19 @@ impl IdentityMapStore {
         observations: &[SecObservation],
         observed_at: DateTime<Utc>,
     ) -> Result<SecReconcileOutcome> {
+        self.reconcile_sec_with_retirements(observations, observed_at, &HashSet::new())
+    }
+
+    /// Reconcile SEC observations while safely retiring provisional un-exchanged
+    /// fund rows whose security key is verified to hold zero stored candles on
+    /// disk and whose `(symbol, exchange)` is actively claimed by a single
+    /// exchange-listed operating company.
+    pub(crate) fn reconcile_sec_with_retirements(
+        &self,
+        observations: &[SecObservation],
+        observed_at: DateTime<Utc>,
+        retirable_unexchanged_funds: &HashSet<UsSecurityKey>,
+    ) -> Result<SecReconcileOutcome> {
         let _lock = self.lock()?;
         let mut map = self.load()?;
         let observed_date = observed_at
@@ -672,6 +713,17 @@ impl IdentityMapStore {
             ..SecReconcileSummary::default()
         };
         let mut conflicted_keys = Vec::new();
+        if !retirable_unexchanged_funds.is_empty() {
+            let retired = retire_misattributed_unexchanged_funds(
+                &mut map,
+                observations,
+                retirable_unexchanged_funds,
+            );
+            summary.retired_unexchanged_fund_conflicts = retired;
+            if retired > 0 {
+                summary.conflicts_resolved += clear_non_overlapping_conflicts(&mut map);
+            }
+        }
         // Local indexes keep a 7k+ record map from being rescanned per
         // observation and make generation-independent key collisions cheap.
         let mut by_symbol: HashMap<String, Vec<usize>> = HashMap::new();
@@ -875,8 +927,12 @@ impl IdentityMapStore {
         conflicted_keys.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         conflicted_keys.dedup();
         summary.conflicted = conflicted_keys.len();
-        summary.changed =
-            summary.added + summary.updated > 0 || !conflicted_keys.is_empty();
+        summary.changed = summary.added
+            + summary.updated
+            + summary.retired_unexchanged_fund_conflicts
+            + summary.conflicts_resolved
+            > 0
+            || !conflicted_keys.is_empty();
         if summary.changed {
             map.revision = map
                 .revision
@@ -890,6 +946,245 @@ impl IdentityMapStore {
             conflicted_keys,
         })
     }
+
+    /// Apply verified SEC filing lifecycle boundaries (`Form 25`/`25-NSE`
+    /// `valid_to` and explicitly stated `CERT`/`8-A12B` `valid_from`) onto
+    /// matching records, promoting proven records to `SecFilingProven` /
+    /// `FinalProven` and clearing `OverlappingAliasConflict` whenever intervals
+    /// become strictly disjoint.
+    pub(crate) fn apply_sec_filings(
+        &self,
+        evidences: &[SecFilingLifecycleEvidence],
+    ) -> Result<SecFilingApplySummary> {
+        let _lock = self.lock()?;
+        let mut map = self.load()?;
+        let mut summary = SecFilingApplySummary {
+            revision: map.revision(),
+            ..SecFilingApplySummary::default()
+        };
+
+        for ev in evidences {
+            if !valid_evidence_url(&ev.evidence_url)
+                || (ev.valid_from.is_none() && ev.valid_to.is_none())
+                || !ordered(ev.valid_from, ev.valid_to)
+                || !digits(&ev.cik, 10)
+                || ev.cik == "0000000000"
+            {
+                summary.rejected += 1;
+                continue;
+            }
+            if let Some(ex) = ev.exchange.as_deref() {
+                if !valid_exchange(ex) {
+                    summary.rejected += 1;
+                    continue;
+                }
+            }
+
+            let matching_indices: Vec<usize> = map
+                .records
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| {
+                    if record.cik.as_deref() != Some(ev.cik.as_str()) {
+                        return false;
+                    }
+                    if let Some(ex) = ev.exchange.as_deref() {
+                        if record.exchange != ex {
+                            return false;
+                        }
+                    }
+                    if record.series_id.is_some() {
+                        // Never broadcast a CIK-level filing across sibling ETFs
+                        // in a multi-series trust without explicit series/symbol match.
+                        let series_match = ev.series_id.as_deref().is_some_and(|s| {
+                            record.series_id.as_deref() == Some(s)
+                        });
+                        let symbol_match = ev.symbol.as_deref().is_some_and(|s| {
+                            record.symbol == s
+                        });
+                        if !series_match && !symbol_match {
+                            return false;
+                        }
+                    } else if let Some(sym) = ev.symbol.as_deref() {
+                        if record.symbol != sym {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+
+            if matching_indices.is_empty() {
+                continue;
+            }
+
+            for idx in matching_indices {
+                let record = &mut map.records[idx];
+                let mut candidate = record.clone();
+
+                // Never overwrite manually audited RegistryOverride `valid_from`.
+                if let Some(vf) = ev.valid_from {
+                    if candidate.validity_basis != ValidityBasis::RegistryOverride
+                        && candidate.valid_from.is_none()
+                    {
+                        candidate.valid_from = Some(vf);
+                    }
+                }
+                if let Some(vt) = ev.valid_to {
+                    if candidate.valid_to.is_none() {
+                        candidate.valid_to = Some(vt);
+                    }
+                }
+                if !ordered(candidate.valid_from, candidate.valid_to) {
+                    summary.rejected += 1;
+                    continue;
+                }
+                if candidate.valid_from.is_none() && candidate.valid_to.is_none() {
+                    continue;
+                }
+
+                if !candidate.evidence_urls.iter().any(|u| u == &ev.evidence_url) {
+                    candidate.evidence_urls.push(ev.evidence_url.clone());
+                }
+
+                let was_final = record.grade == AttributionGrade::FinalProven;
+                if candidate.validity_basis != ValidityBasis::RegistryOverride {
+                    candidate.validity_basis = ValidityBasis::SecFilingProven;
+                    candidate.grade = candidate.validity_basis.grade();
+                }
+
+                let changed = candidate.valid_from != record.valid_from
+                    || candidate.valid_to != record.valid_to
+                    || candidate.validity_basis != record.validity_basis
+                    || candidate.grade != record.grade
+                    || candidate.evidence_urls != record.evidence_urls;
+                if !changed {
+                    continue;
+                }
+                if candidate.validate().is_err() {
+                    summary.rejected += 1;
+                    continue;
+                }
+                *record = candidate;
+                if !was_final && record.grade == AttributionGrade::FinalProven {
+                    summary.promoted += 1;
+                } else {
+                    summary.updated += 1;
+                }
+            }
+        }
+
+        summary.conflicts_resolved = clear_non_overlapping_conflicts(&mut map);
+        summary.changed =
+            summary.promoted + summary.updated + summary.conflicts_resolved > 0;
+        if summary.changed {
+            map.validate()?;
+            map.revision = map
+                .revision
+                .checked_add(1)
+                .context("identity map revision overflow")?;
+            self.publish(&map)?;
+        }
+        summary.revision = map.revision();
+        Ok(summary)
+    }
+}
+
+fn retire_misattributed_unexchanged_funds(
+    map: &mut IdentityMap,
+    observations: &[SecObservation],
+    retirable_unexchanged_funds: &HashSet<UsSecurityKey>,
+) -> usize {
+    let mut to_remove = HashSet::new();
+    for (idx, record) in map.records.iter().enumerate() {
+        if !retirable_unexchanged_funds.contains(record.security_key()) {
+            continue;
+        }
+        if record.conflict_state != ConflictState::OverlappingAliasConflict
+            || record.series_id.is_none()
+            || record.grade != AttributionGrade::ProvisionalUnverified
+            || record.valid_from.is_some()
+            || record.valid_to.is_some()
+            || !record.evidence_urls.is_empty()
+            || !record.aliases.is_empty()
+        {
+            continue;
+        }
+        let equity_obs_count = observations
+            .iter()
+            .filter(|obs| {
+                obs.symbol == record.symbol
+                    && obs.exchange == record.exchange
+                    && obs.series_id.is_none()
+                    && Some(obs.cik.as_str()) != record.cik.as_deref()
+            })
+            .count();
+        let fund_still_observed = observations.iter().any(|obs| {
+            obs.symbol == record.symbol
+                && obs.exchange == record.exchange
+                && Some(obs.cik.as_str()) == record.cik.as_deref()
+                && obs.series_id == record.series_id
+        });
+        if equity_obs_count == 1 && !fund_still_observed {
+            to_remove.insert(idx);
+        }
+    }
+    if to_remove.is_empty() {
+        return 0;
+    }
+    let mut idx = 0usize;
+    map.records.retain(|_| {
+        let keep = !to_remove.contains(&idx);
+        idx += 1;
+        keep
+    });
+    to_remove.len()
+}
+
+/// Clear `OverlappingAliasConflict` on any record whose primary + alias claims
+/// no longer overlap any other record claiming the same `symbol` (across any
+/// exchange, matching `reconcile_sec`'s symbol-level ambiguity check).
+fn clear_non_overlapping_conflicts(map: &mut IdentityMap) -> usize {
+    let mut claims_by_symbol: HashMap<String, Vec<(Option<NaiveDate>, Option<NaiveDate>, usize)>> =
+        HashMap::new();
+    for (idx, record) in map.records.iter().enumerate() {
+        claims_by_symbol
+            .entry(record.symbol.clone())
+            .or_default()
+            .push((record.valid_from, record.valid_to, idx));
+        for alias in record.aliases() {
+            claims_by_symbol
+                .entry(alias.symbol.clone())
+                .or_default()
+                .push((alias.valid_from, alias.valid_to, idx));
+        }
+    }
+
+    let mut overlapping_indices = HashSet::new();
+    for list in claims_by_symbol.values() {
+        for i in 0..list.len() {
+            for j in (i + 1)..list.len() {
+                let (from_a, to_a, idx_a) = list[i];
+                let (from_b, to_b, idx_b) = list[j];
+                if idx_a != idx_b && ordered(from_a, to_b) && ordered(from_b, to_a) {
+                    overlapping_indices.insert(idx_a);
+                    overlapping_indices.insert(idx_b);
+                }
+            }
+        }
+    }
+
+    let mut resolved = 0usize;
+    for (idx, record) in map.records.iter_mut().enumerate() {
+        if record.conflict_state == ConflictState::OverlappingAliasConflict
+            && !overlapping_indices.contains(&idx)
+        {
+            record.conflict_state = ConflictState::None;
+            resolved += 1;
+        }
+    }
+    resolved
 }
 
 #[cfg(test)]
