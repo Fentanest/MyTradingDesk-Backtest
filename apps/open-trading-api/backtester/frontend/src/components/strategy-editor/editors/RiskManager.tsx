@@ -33,6 +33,13 @@ import {
   type TakeProfitBasisChoice,
   type TrailingBasisChoice,
 } from "@/lib/strategy-editor/risk-rule-edit";
+import {
+  PORTFOLIO_RISK_FIELDS,
+  atrRiskSizingErrors,
+  portfolioRiskValue,
+  sizingBasisChange,
+  toggleVolatilityTarget,
+} from "@/lib/strategy-editor/portfolio-risk-edit";
 import type { KisStrategyFile } from "@/generated/frontend-shared/strategy/file-types";
 
 type WatchBotConfig = NonNullable<KisStrategyFile["watch_bot"]>;
@@ -149,6 +156,13 @@ const SIZING_BASIS_OPTIONS: {
     value: "risk_pct",
     label: "손절폭 기준 (감수 리스크)",
     hint: "한 번에 계좌의 설정한 %만 잃도록 손절폭에서 수량을 역산합니다. 손절이 켜져 있어야 합니다.",
+    suffix: "%",
+    max: 100,
+  },
+  {
+    value: "atr_risk",
+    label: "ATR 위험 비율",
+    hint: "한 트레이드에서 계좌의 설정한 %만 잃도록 ATR × 배수를 손절 거리로 보고 수량을 역산합니다. 값은 트레이드당 위험 %(0 초과 100 이하)입니다.",
     suffix: "%",
     max: 100,
   },
@@ -414,7 +428,7 @@ export function RiskManager({
               <button
                 key={option.value}
                 type="button"
-                onClick={() => handleSizingChange({ basis: option.value })}
+                onClick={() => handleSizingChange(sizingBasisChange(sizing, option.value))}
                 aria-pressed={sizing.basis === option.value}
                 disabled={hasFixedCash}
                 className={cn(
@@ -433,26 +447,59 @@ export function RiskManager({
 
         <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <NumericField
-            label={`값 (${activeSizingOption?.suffix ?? "%"})`}
+            label={sizing.basis === "atr_risk" ? "트레이드당 위험 (%)" : `값 (${activeSizingOption?.suffix ?? "%"})`}
             value={sizing.value}
             min={0}
             max={activeSizingOption?.max ?? 100}
-            step={activeSizingOption?.value === "fixed_qty" ? 1 : 0.5}
+            step={activeSizingOption?.value === "fixed_qty" ? 1 : sizing.basis === "atr_risk" ? 0.1 : 0.5}
             suffix={activeSizingOption?.suffix}
             onChange={(value) => handleSizingChange({ value })}
           />
-          <NumericField
-            label="또는 금액으로 (원)"
-            value={sizing.fixedCash ?? 0}
-            min={0}
-            max={1_000_000_000}
-            step={100_000}
-            suffix="원"
-            onChange={(value) =>
-              handleSizingChange({ fixedCash: value > 0 ? value : null })
-            }
-          />
+          {sizing.basis !== "atr_risk" ? (
+            <NumericField
+              label="또는 금액으로 (원)"
+              value={sizing.fixedCash ?? 0}
+              min={0}
+              max={1_000_000_000}
+              step={100_000}
+              suffix="원"
+              onChange={(value) =>
+                handleSizingChange({ fixedCash: value > 0 ? value : null })
+              }
+            />
+          ) : null}
         </div>
+
+        {sizing.basis === "atr_risk" && !hasFixedCash ? (
+          <div className="mt-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <NumericField
+                label="ATR 기간 (기본 14)"
+                value={sizing.atrPeriod ?? 14}
+                min={1}
+                max={500}
+                step={1}
+                suffix="봉"
+                onChange={(value) => handleSizingChange({ atrPeriod: Math.trunc(value) })}
+              />
+              <NumericField
+                label="ATR 배수 (기본 2.0)"
+                value={sizing.atrMultiplier ?? 2}
+                min={0.1}
+                max={100}
+                step={0.1}
+                suffix="배"
+                onChange={(value) => handleSizingChange({ atrMultiplier: value })}
+              />
+            </div>
+            <p className="mt-2 text-xs text-slate-500">
+              ATR 이 아직 계산되지 않았거나 0 이하면 수량을 정하지 않고 진입을 건너뜁니다. 금액(고정 금액)과는 함께 쓸 수 없습니다.
+            </p>
+            {atrRiskSizingErrors(sizing).map((message) => (
+              <p key={message} role="alert" className="mt-1 text-xs text-[var(--ds-ink-secondary)]">⚠ {message}</p>
+            ))}
+          </div>
+        ) : null}
 
         {hasFixedCash ? (
           <p className="mt-2 text-xs text-[var(--ds-ink-secondary)]">
@@ -986,6 +1033,79 @@ export function RiskManager({
           ))}
         </div>
       ) : null}
+
+      <section
+        id="portfolio-risk-limits"
+        aria-labelledby="portfolio-risk-limits-title"
+        className="rounded-lg border border-slate-200 bg-slate-50 p-3"
+      >
+        <div className="mb-2 flex items-center gap-2">
+          <span className="text-slate-500" aria-hidden="true"><ShieldCheck className="h-4 w-4" /></span>
+          <h3 id="portfolio-risk-limits-title" className="text-sm font-medium text-slate-900">포트폴리오 위험 한도</h3>
+        </div>
+        <p className="mb-3 text-xs text-slate-500">
+          여러 종목을 한 현금 풀로 운용할 때(공유 현금) 적용하는 한도입니다. 칸을 비우면 꺼짐이며, 기본은 모두 꺼져 있습니다.
+          한도가 발동해도 <strong>신규 진입만 막고</strong> 보유 종목의 손절·익절·매도 신호 청산은 계속 허용합니다.
+        </p>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {PORTFOLIO_RISK_FIELDS.map((field) => (
+            <OptionalNumericField
+              key={field.key}
+              label={field.label}
+              hint={field.hint}
+              value={risk[field.key]}
+              min={field.min}
+              max={field.max}
+              step={field.step}
+              suffix={field.suffix}
+              onChange={(value) => onChange({ [field.key]: portfolioRiskValue(field.integer, value) })}
+            />
+          ))}
+        </div>
+      </section>
+
+      <RuleCard
+        id="volatility-target"
+        icon={<Activity className="h-4 w-4" />}
+        title="변동성 목표 스케일링"
+        description="최근 실현 변동성이 목표보다 높으면 진입 수량을 줄이고, 낮아도 최대 배율을 넘겨 키우지 않습니다. 사이징 방식과 함께 쓰는 보정입니다."
+        enabled={risk.volatilityTarget.enabled}
+        onToggle={() => onChange({ volatilityTarget: toggleVolatilityTarget(risk.volatilityTarget) })}
+        color="violet"
+      >
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <NumericField
+            label="목표 연 변동성 (%)"
+            value={risk.volatilityTarget.targetAnnualPct}
+            min={0.1}
+            max={500}
+            step={0.5}
+            suffix="%"
+            onChange={(value) => onChange({ volatilityTarget: { ...risk.volatilityTarget, targetAnnualPct: value } })}
+          />
+          <NumericField
+            label="측정 봉 수 (기본 20)"
+            value={risk.volatilityTarget.lookbackBars}
+            min={3}
+            max={1000}
+            step={1}
+            suffix="봉"
+            onChange={(value) => onChange({ volatilityTarget: { ...risk.volatilityTarget, lookbackBars: Math.trunc(value) } })}
+          />
+          <NumericField
+            label="최대 배율 (기본 1.0)"
+            value={risk.volatilityTarget.maxScale}
+            min={0.1}
+            max={10}
+            step={0.1}
+            suffix="배"
+            onChange={(value) => onChange({ volatilityTarget: { ...risk.volatilityTarget, maxScale: value } })}
+          />
+        </div>
+        <p className="mt-2 text-xs text-slate-500">
+          목표 연 변동성은 0보다 커야 하고 측정 봉 수는 3 이상의 정수, 최대 배율은 0보다 커야 합니다. 데이터가 부족하거나 변동성이 0이면 진입 수량을 정하지 않고 건너뜁니다.
+        </p>
+      </RuleCard>
 
       {riskErrors.length > 0 ? (
         <div role="alert" className="rounded border border-[color-mix(in_srgb,var(--ds-warning)_45%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-warning)_10%,var(--ds-surface))] px-3 py-2 text-xs text-[var(--ds-ink-secondary)]">
