@@ -987,6 +987,20 @@ impl ReadView {
                 .cloned())
         })
     }
+    /// Same lookup as `metadata_entry` but the page is charged only while the
+    /// entry is read and is not pinned in this view (long scans stay in budget).
+    pub(crate) fn metadata_entry_scan(&self, store_ref: &str) -> Result<Option<MetadataEntryV2>> {
+        let hash = format::sha(store_ref.as_bytes());
+        let index = usize::from_str_radix(&hash[..2], 16)
+            .map_err(|_| format::invalid("coordinate bucket"))?;
+        self.with_page_scan(index, |page| {
+            Ok(page
+                .entries
+                .iter()
+                .find(|entry| entry.store_ref == store_ref)
+                .cloned())
+        })
+    }
     pub fn listing(&self, market: &str) -> Result<Listing> {
         let h = &self.lease.handle;
         let mut memory = h.metadata.reserve(0)?;

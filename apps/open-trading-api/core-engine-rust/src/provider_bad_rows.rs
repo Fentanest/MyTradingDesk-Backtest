@@ -81,11 +81,16 @@ thread_local! {
     static SNAPSHOT_LOAD_CACHED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANONICAL_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANONICAL_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Shifts only the racy-clean / 300 s clock sampled by `summary_for_http`.
-    static TEST_STAMP_NOW_OFFSET_SECS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
-    static SUMMARY_DIRTY_VERIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SUMMARY_REUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+/// Per canonical root (so parallel tests and `spawn_blocking` workers agree):
+/// shifts only the racy-clean clock sampled by the summary.
+#[cfg(test)]
+static TEST_STAMP_NOW_OFFSETS: LazyLock<Mutex<HashMap<String, i64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Per canonical root: (dirty verified, reused) of the last summary run.
+#[cfg(test)]
+static SUMMARY_COUNTS: LazyLock<Mutex<HashMap<String, (usize, usize)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 pub(crate) const BATCH_LIMIT: usize = 20;
 pub(crate) const REFETCH_CONCURRENCY: usize = 1;
 pub(crate) const REFETCH_COOLDOWN_SECONDS: i64 = 60;
@@ -1615,7 +1620,8 @@ pub(crate) fn list(root: &str, f: &Filter) -> Result<Value> {
         json!({"schema_version":2,"revision":doc.revision,"approval_revision":doc.approval_revision,"total":items.len(),"page":page,"page_size":size,"items":view}),
     )
 }
-type SummaryFlightKey = (SummaryCacheKey, u64, u64);
+/// Last field: true = full verification (`summary`), false = incremental (HTTP).
+type SummaryFlightKey = (SummaryCacheKey, u64, u64, bool);
 type SummaryFlightOutcome = std::result::Result<Value, Arc<anyhow::Error>>;
 #[derive(Default)]
 struct SummaryFlight {
@@ -1720,12 +1726,26 @@ fn singleflight_summary(
     result
 }
 
+/// Full verification of every coordinate (never reads the incremental table);
+/// on success it records the verified witnesses so the next HTTP request hits.
 pub(crate) fn summary(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
+    summary_run(root, f, now, true)
+}
+
+pub(crate) fn summary_for_http(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
+    summary_run(root, f, now, false)
+}
+
+fn summary_run(root: &str, f: &Filter, now: DateTime<Utc>, full: bool) -> Result<Value> {
     validate_filter(f)?;
-    let doc = load_cached(root)?;
+    let verified_at = stamp_now_unix_secs(root);
+    let snapshot = load_cached_incremental(root, verified_at, now, full)?;
+    let doc = snapshot.0.clone();
     let cache_key = SummaryCacheKey::new(root, f);
-    let flight_key = (cache_key.clone(), doc.revision, doc.approval_revision);
-    let outcome = singleflight_summary(flight_key, || compute_summary(root, &doc, f, now));
+    let flight_key = (cache_key.clone(), doc.revision, doc.approval_revision, full);
+    let outcome = singleflight_summary(flight_key, || {
+        compute_summary_incremental(root, &doc, f, now, verified_at, &snapshot, full)
+    });
     finish_summary(cache_key, outcome)
 }
 
@@ -1790,11 +1810,10 @@ pub(crate) fn spawn_startup_warmup(root: String) {
 /// Distinct `(path, period)` coordinates of the filtered items with a known
 /// bucket, ordered by metadata bucket then path so one scan walks the 256
 /// metadata pages sequentially instead of jumping by random item id.
-struct CoordWork<'a> {
+struct CoordWork {
     path: PathBuf,
     period: String,
     bucket_hex: String,
-    obs: &'a Observation,
     wanted: BTreeSet<String>,
 }
 
@@ -1804,8 +1823,8 @@ fn metadata_bucket_hex(root: &str, path: &Path) -> String {
         .unwrap_or_else(|_| "00".to_owned())
 }
 
-fn collect_coords<'a>(root: &str, doc: &'a Snapshot, f: &Filter) -> Result<Vec<CoordWork<'a>>> {
-    let mut map: HashMap<(PathBuf, String), CoordWork<'a>> = HashMap::new();
+fn collect_coords(root: &str, doc: &Snapshot, f: &Filter) -> Result<Vec<CoordWork>> {
+    let mut map: HashMap<(PathBuf, String), CoordWork> = HashMap::new();
     for i in doc.items.values().filter(|i| matches(i, f)) {
         let Some(wanted) = bucket(&i.observation)? else {
             continue;
@@ -1817,7 +1836,6 @@ fn collect_coords<'a>(root: &str, doc: &'a Snapshot, f: &Filter) -> Result<Vec<C
                 bucket_hex: metadata_bucket_hex(root, &path),
                 path,
                 period: i.observation.period.clone(),
-                obs: &i.observation,
                 wanted: BTreeSet::new(),
             })
             .wanted
@@ -1826,14 +1844,6 @@ fn collect_coords<'a>(root: &str, doc: &'a Snapshot, f: &Filter) -> Result<Vec<C
     let mut work: Vec<_> = map.into_values().collect();
     work.sort_by(|a, b| (&a.bucket_hex, &a.path).cmp(&(&b.bucket_hex, &b.path)));
     Ok(work)
-}
-
-fn compute_summary(root: &str, doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
-    let mut lookup = CanonicalLookup::default();
-    for work in collect_coords(root, doc, f)? {
-        lookup.present(root, work.obs)?;
-    }
-    aggregate_summary(doc, f, now, &time(now), |o| lookup.present(root, o), root)
 }
 
 fn aggregate_summary(
@@ -2037,13 +2047,18 @@ const VERIFIED_SUMMARY_COORDS_CAPACITY: usize = 16_384;
 const PARALLEL_VERIFY_THRESHOLD: usize = 128;
 static PARALLEL_SUMMARY_SCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn stamp_now_unix_secs() -> i64 {
+fn stamp_now_unix_secs(_root: &str) -> i64 {
     let real = SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     #[cfg(test)]
-    let real = real + TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.get());
+    let real = real
+        + TEST_STAMP_NOW_OFFSETS
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&canonical_root_string(_root)).copied())
+            .unwrap_or(0);
     real
 }
 
@@ -2100,11 +2115,14 @@ fn canonical_root_string(root: &str) -> String {
 
 /// `state.json` / `migration.json` are re-read and re-hashed only when their
 /// stamps changed, were racy-clean, or the 300 s full verification came due.
+/// `force` (full `summary`) never reuses a witness but still records one.
+type SnapshotVerified = (Arc<Snapshot>, i64, String);
 fn load_cached_incremental(
     root: &str,
     verified_at: i64,
     now: DateTime<Utc>,
-) -> Result<(Arc<Snapshot>, String)> {
+    force: bool,
+) -> Result<SnapshotVerified> {
     let key = canonical_root_string(root);
     let state = FileStamp::read(&path(root)).context("badrow_state_unavailable")?;
     let migration = FileStamp::read(&marker(root))?;
@@ -2113,12 +2131,13 @@ fn load_cached_incremental(
         .map_err(|_| anyhow!("badrow_lock_unavailable"))?
         .get(&key)
     {
-        if w.trusted
+        if !force
+            && w.trusted
             && w.state == state
             && w.migration == migration
             && !full_verify_expired(w.full_verified_at_unix_secs, now)
         {
-            return Ok((w.doc.clone(), w.full_verified_at.clone()));
+            return Ok((w.doc.clone(), w.full_verified_at_unix_secs, w.full_verified_at.clone()));
         }
     }
     let doc = match load_cached(root) {
@@ -2149,7 +2168,7 @@ fn load_cached_incremental(
                 },
             );
     }
-    Ok((doc, full_verified_at))
+    Ok((doc, now.timestamp(), full_verified_at))
 }
 
 /// Everything sampled before a coordinate is (re)verified. A change in any of
@@ -2169,7 +2188,7 @@ struct PreState {
 
 struct DirtyJob<'a> {
     key: SummaryCoordKey,
-    work: &'a CoordWork<'a>,
+    work: &'a CoordWork,
     wal: PathBuf,
     pre: PreState,
     carry: Option<SummaryCoordEntry>,
@@ -2202,7 +2221,7 @@ fn entry_witness(
     view: &crate::series_ledger_store::ReadView,
     c: &str,
 ) -> Result<(Option<String>, Option<String>)> {
-    let Some(entry) = view.metadata_entry(c)? else {
+    let Some(entry) = view.metadata_entry_scan(c)? else {
         return Ok((None, None));
     };
     let digest = crate::series_ledger_store::format::sha(&crate::series_ledger_store::format::encode(
@@ -2303,25 +2322,14 @@ impl Drop for ParallelScanGuard {
     }
 }
 
-pub(crate) fn summary_for_http(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
-    validate_filter(f)?;
-    let verified_at = stamp_now_unix_secs();
-    let (doc, snapshot_full_verified_at) = load_cached_incremental(root, verified_at, now)?;
-    let cache_key = SummaryCacheKey::new(root, f);
-    let flight_key = (cache_key.clone(), doc.revision, doc.approval_revision);
-    let outcome = singleflight_summary(flight_key, || {
-        compute_summary_incremental(root, &doc, f, now, verified_at, &snapshot_full_verified_at)
-    });
-    finish_summary(cache_key, outcome)
-}
-
 fn compute_summary_incremental(
     root: &str,
     doc: &Snapshot,
     f: &Filter,
     now: DateTime<Utc>,
     verified_at: i64,
-    snapshot_full_verified_at: &str,
+    snapshot: &SnapshotVerified,
+    full_mode: bool,
 ) -> Result<Value> {
     use crate::series_ledger_store::{ErrorKind as StoreErrorKind, StoreHandle, StoreSelection};
     let work = collect_coords(root, doc, f)?;
@@ -2394,11 +2402,11 @@ fn compute_summary_incremental(
             Some(v) => ledger_epoch_and_page(v, &c),
             None => (String::new(), None),
         };
-        let cached = VERIFIED_SUMMARY_COORDS
+        let cached = if full_mode { None } else { VERIFIED_SUMMARY_COORDS
             .lock()
             .map_err(|_| anyhow!("badrow_lock_unavailable"))?
             .get(&key)
-            .cloned();
+            .cloned() };
         let mut carry = None;
         if let Some(e) = cached {
             let witness_ok = e.trusted
@@ -2468,13 +2476,15 @@ fn compute_summary_incremental(
     }
     #[cfg(test)]
     {
-        SUMMARY_DIRTY_VERIFIED.with(|c| c.set(dirty.len()));
-        SUMMARY_REUSED.with(|c| c.set(presence.len()));
+        if let Ok(mut m) = SUMMARY_COUNTS.lock() {
+            m.insert(canonical_root.clone(), (dirty.len(), presence.len()));
+        }
     }
 
     let full = (ctx.now.timestamp(), ctx.now_str.clone());
     let threads = parallel_verify_threads();
-    let parallel = dirty.len() >= PARALLEL_VERIFY_THRESHOLD
+    let parallel = !full_mode
+        && dirty.len() >= PARALLEL_VERIFY_THRESHOLD
         && threads > 1
         && PARALLEL_SUMMARY_SCAN
             .compare_exchange(
@@ -2529,11 +2539,14 @@ fn compute_summary_incremental(
         );
     }
 
+    // The snapshot (state.json / migration.json) is always a candidate.
     let oldest = presence
         .values()
-        .min_by_key(|(_, secs, _)| *secs)
-        .map(|(_, _, s)| s.clone())
-        .unwrap_or_else(|| snapshot_full_verified_at.to_owned());
+        .map(|(_, secs, s)| (*secs, s))
+        .chain(std::iter::once((snapshot.1, &snapshot.2)))
+        .min_by_key(|(secs, _)| *secs)
+        .map(|(_, s)| s.clone())
+        .unwrap_or_default();
     aggregate_summary(
         doc,
         f,

@@ -2345,8 +2345,8 @@ fn bt129_commit(env_owner: &std::sync::Arc<crate::series_ledger_store::StoreHand
     crate::candle_wal::commit_new(&permit, root, &path, &rows).unwrap();
 }
 fn bt129_env(n: usize, offset: i64) -> Bt129Env {
-    TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(offset));
     let (fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    TEST_STAMP_NOW_OFFSETS.lock().unwrap().insert(canonical_root_string(&root), offset);
     initialize(&root);
     let now = bt129_now();
     let mut obs = Vec::new();
@@ -2365,8 +2365,8 @@ fn bt129_env(n: usize, offset: i64) -> Bt129Env {
         filter: Filter { market: Some("us".into()), ..Default::default() },
     }
 }
-fn bt129_counts() -> (usize, usize) {
-    (SUMMARY_DIRTY_VERIFIED.with(|c| c.get()), SUMMARY_REUSED.with(|c| c.get()))
+fn bt129_counts(env: &Bt129Env) -> (usize, usize) {
+    SUMMARY_COUNTS.lock().unwrap()[&canonical_root_string(&env.root)]
 }
 fn bt129_key(env: &Bt129Env, i: usize) -> SummaryCoordKey {
     let path = canonical_path(&env.root, &env.obs[i]).unwrap();
@@ -2389,13 +2389,13 @@ fn bt129_incremental_summary_reuses_unchanged_coords_and_reverifies_only_dirty_c
     let env = bt129_env(N, 5);
     let first = summary_for_http(&env.root, &env.filter, env.now).unwrap();
     assert_eq!(first["unhandled_gap_count"], N);
-    assert_eq!(bt129_counts(), (N, 0));
+    assert_eq!(bt129_counts(&env), (N, 0));
     assert_eq!(first["full_verify_interval_seconds"], SUMMARY_FULL_VERIFY_INTERVAL_SECS);
 
     // (a) unchanged: nothing is re-read or re-hashed.
     CANONICAL_HASHES.with(|c| c.set(0));
     let again = summary_for_http(&env.root, &env.filter, env.now).unwrap();
-    assert_eq!(bt129_counts(), (0, N));
+    assert_eq!(bt129_counts(&env), (0, N));
     assert_eq!(CANONICAL_HASHES.with(|c| c.get()), 0);
     assert_eq!(again, first);
 
@@ -2403,7 +2403,7 @@ fn bt129_incremental_summary_reuses_unchanged_coords_and_reverifies_only_dirty_c
     bt129_commit(&env.owner, &env.root, &env.obs[7], &[(1, 100.0), (2, 101.0)]);
     std::thread::sleep(std::time::Duration::from_millis(20));
     let filled = summary_for_http(&env.root, &env.filter, env.now).unwrap();
-    assert_eq!(bt129_counts(), (1, N - 1));
+    assert_eq!(bt129_counts(&env), (1, N - 1));
     assert_eq!(filled["unhandled_gap_count"], N - 1);
 
     // (c) an unrelated new coordinate advances the ledger generation: the
@@ -2411,7 +2411,7 @@ fn bt129_incremental_summary_reuses_unchanged_coords_and_reverifies_only_dirty_c
     let extra = l9_us_bad_observation(&env.root, "BTEXTRA", "2026-09-02");
     bt129_commit(&env.owner, &env.root, &extra, &[(1, 100.0)]);
     let after_wf1 = summary_for_http(&env.root, &env.filter, env.now).unwrap();
-    assert_eq!(bt129_counts(), (0, N));
+    assert_eq!(bt129_counts(&env), (0, N));
     assert_eq!(after_wf1["unhandled_gap_count"], N - 1);
 
     // (d) time alone moves the age counters (and the 300 s full verification).
@@ -2420,7 +2420,6 @@ fn bt129_incremental_summary_reuses_unchanged_coords_and_reverifies_only_dirty_c
     let aged = summary_for_http(&env.root, &env.filter, later).unwrap();
     assert_eq!(aged["old_unhandled_count"], N);
     assert_eq!(aged["last_full_verified_at"], time(later));
-    TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(0));
 }
 
 #[test]
@@ -2431,7 +2430,7 @@ fn bt129_incremental_summary_fails_closed_on_tamper_racy_and_aged_and_inactive_p
         for kind in [Kind::Csv, Kind::Wal, Kind::Payload, Kind::State, Kind::Migration] {
             let env = bt129_env(2, offset);
             summary_for_http(&env.root, &env.filter, env.now).unwrap();
-            assert_eq!(bt129_counts().0, 2);
+            assert_eq!(bt129_counts(&env).0, 2);
             if settle {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -2471,7 +2470,6 @@ fn bt129_incremental_summary_fails_closed_on_tamper_racy_and_aged_and_inactive_p
             if matches!(kind, Kind::Csv | Kind::Wal | Kind::Payload) {
                 assert!(!VERIFIED_SUMMARY_COORDS.lock().unwrap().contains_key(&bt129_key(&env, 1)), "evicted {kind:?}");
             }
-            TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(0));
         }
     }
     // (c) an inactive pending coordinate fails closed even when nothing changed.
@@ -2484,7 +2482,6 @@ fn bt129_incremental_summary_fails_closed_on_tamper_racy_and_aged_and_inactive_p
     assert!(format!("{error:#}").contains("recovery_pending"), "{error:#}");
     env.owner.set_projection_pending(&c, None);
     summary_for_http(&env.root, &env.filter, env.now).unwrap();
-    TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2514,6 +2511,7 @@ async fn bt129_http_summary_handler_uses_incremental_path_and_returns_200_fast()
     let (status, body) = call(state.clone()).await;
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(body.0["unhandled_gap_count"], 3);
+    assert_eq!(bt129_counts(&env), (0, 3), "second HTTP call must reuse every coordinate");
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
     let table = VERIFIED_SUMMARY_COORDS.lock().unwrap();
     assert!(env.obs.iter().enumerate().all(|(i, _)| table.contains_key(&bt129_key(&env, i))));
@@ -2528,13 +2526,12 @@ fn bt129_same_stamp_tamper_fails_closed_immediately_on_real_read_and_on_full_ver
     let first = summary_for_http(&env.root, &env.filter, t0).unwrap();
     assert_eq!(first["last_full_verified_at"], time(t0));
     let mid = summary_for_http(&env.root, &env.filter, t0 + Duration::seconds(100)).unwrap();
-    assert_eq!(bt129_counts(), (0, 2));
+    assert_eq!(bt129_counts(&env), (0, 2));
     assert_eq!(mid["last_full_verified_at"], time(t0));
     let due = t0 + Duration::seconds(SUMMARY_FULL_VERIFY_INTERVAL_SECS);
     let renewed = summary_for_http(&env.root, &env.filter, due).unwrap();
-    assert_eq!(bt129_counts(), (2, 0));
+    assert_eq!(bt129_counts(&env), (2, 0));
     assert_eq!(renewed["last_full_verified_at"], time(due));
-    TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(0));
 
     for payload_variant in [false, true] {
         let env = bt129_env(2, 5);
@@ -2583,7 +2580,6 @@ fn bt129_same_stamp_tamper_fails_closed_immediately_on_real_read_and_on_full_ver
         let error = summary_for_http(&env.root, &env.filter, env.now + Duration::seconds(SUMMARY_FULL_VERIFY_INTERVAL_SECS + 1)).unwrap_err();
         assert!(!format!("{error:#}").is_empty());
         assert!(!VERIFIED_SUMMARY_COORDS.lock().unwrap().contains_key(&key));
-        TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(0));
     }
 
     // Racy-clean window: a rewrite inside the first second is caught at once.
@@ -2596,5 +2592,38 @@ fn bt129_same_stamp_tamper_fails_closed_immediately_on_real_read_and_on_full_ver
     VERIFIED_SUMMARY_COORDS.lock().unwrap().get_mut(&key).unwrap().csv_stamp = FileStamp::read(&csv).unwrap();
     let error = summary_for_http(&env.root, &env.filter, env.now).unwrap_err();
     assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
-    TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(0));
+}
+
+#[test]
+fn bt129_warmup_populates_incremental_cache_for_first_http_request() {
+    let env = bt129_env(3, 5);
+    assert_eq!(warmup_summaries(&env.root, env.now), 3);
+    CANONICAL_HASHES.with(|c| c.set(0));
+    let first = summary_for_http(&env.root, &env.filter, env.now).unwrap();
+    assert_eq!(bt129_counts(&env), (0, 3));
+    assert_eq!(CANONICAL_HASHES.with(|c| c.get()), 0);
+    assert_eq!(first["unhandled_gap_count"], 3);
+}
+
+#[test]
+fn bt129_last_full_verified_at_includes_snapshot_time() {
+    let env = bt129_env(1, 5);
+    let t0 = env.now;
+    let first = summary_for_http(&env.root, &env.filter, t0).unwrap();
+    assert_eq!(first["last_full_verified_at"], time(t0));
+    // The only coordinate is re-verified at t0+200 (a real commit); state.json is not.
+    bt129_commit(&env.owner, &env.root, &env.obs[0], &[(1, 100.0), (2, 101.0)]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let t1 = t0 + Duration::seconds(200);
+    let mid = summary_for_http(&env.root, &env.filter, t1).unwrap();
+    assert_eq!(bt129_counts(&env), (1, 0));
+    assert_eq!(mid["last_full_verified_at"], time(t0), "snapshot was last fully verified at t0");
+    let t2 = t0 + Duration::seconds(SUMMARY_FULL_VERIFY_INTERVAL_SECS);
+    // Snapshot renewed at t0+300, but the coordinate is still from t1.
+    let snapshot_renewed = summary_for_http(&env.root, &env.filter, t2).unwrap();
+    assert_eq!(snapshot_renewed["last_full_verified_at"], time(t1));
+    let t3 = t1 + Duration::seconds(SUMMARY_FULL_VERIFY_INTERVAL_SECS);
+    // The coordinate is renewed at t3; the oldest is now the snapshot's t2.
+    let renewed = summary_for_http(&env.root, &env.filter, t3).unwrap();
+    assert_eq!(renewed["last_full_verified_at"], time(t2));
 }
