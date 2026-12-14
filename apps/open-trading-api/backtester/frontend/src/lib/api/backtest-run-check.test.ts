@@ -39,7 +39,7 @@ for (const scenario of ["network", "unavailable", "invalid-document", "hash-chan
       },
       costRateInput: () => 0.1, paramOverrides: {}, oosFractionPct: 20, bootstrapSamples: 10,
       validationSeed: 1, volumeParticipationPct: 10, membershipMode: "warn", fillModel: "candle_close", fillModelForRequest, portfolioAllocation: "equal",
-      rebalanceEveryBars: 1, usSession: "regular",
+      rebalanceEveryBars: 1, usSession: "regular", benchmarkOption: {},
       resolveBacktestVenue, resolveBacktestSession, strategyCheckErrorSummary,
       setIsRunning: noop, setJobProgress: noop, setActiveJobId: noop, setJobStatusMessage: noop, setError: (e: unknown) => errors.push(e),
       setResult: noop, setComparison: noop, setComparisonError: noop, setSupport: noop, clearActiveBacktestJob: noop,

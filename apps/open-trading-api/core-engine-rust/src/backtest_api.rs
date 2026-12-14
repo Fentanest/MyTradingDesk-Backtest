@@ -86,6 +86,9 @@ pub(crate) struct BacktestRunRequest {
     /// whether the graph happens to request a benchmark.
     #[serde(default)]
     pub(crate) market: String,
+    /// 비교 지수. 생략·`auto` = 시장별 기본. kospi/kospi200/kosdaq(국장), spx/comp(미장).
+    #[serde(default)]
+    pub(crate) benchmark_target: Option<String>,
     #[serde(default)]
     pub(crate) session: Option<String>,
     /// Trading venue for historical bars: krx(default) | nxt | unified.
@@ -312,6 +315,9 @@ fn rejection(reason: &str, path: ErrorPath) -> Json<Value> {
     Json(payload)
 }
 
+const INTRADAY_BENCHMARK_NOTICE: &str =
+    "분봉 벤치마크 없음: 요청 구간의 분봉 지수 데이터가 없어 알파·베타 및 비교 곡선을 산출하지 않습니다.";
+
 fn preflight_rejection(reason: &str) -> Json<Value> {
     rejection(reason, ErrorPath::Preflight)
 }
@@ -340,6 +346,7 @@ pub(crate) async fn backtest_run(
         "symbols": req.symbols, "start_date": req.start_date, "end_date": req.end_date,
         "interval": req.interval, "initial_capital": req.initial_capital,
         "market": req.market, "session": req.session, "venue": req.venue,
+        "benchmark_target": req.benchmark_target,
         "broker": req.broker, "commission_rate": req.commission_rate,
         "tax_rate": req.tax_rate, "slippage": req.slippage,
         "param_overrides": req.param_overrides, "parameter_grid": req.parameter_grid,
@@ -358,6 +365,17 @@ pub(crate) async fn backtest_run(
         return Json(json!({"success": false, "message": "국내 주식 또는 미국 주식을 선택해 주세요."}));
     }
     let us = market.eq_ignore_ascii_case("us");
+    // 다른 시장·모르는 비교 지수는 조용히 기본값으로 바꾸지 않고 거절한다.
+    if let Err(message) = backtester::ResultBenchmark::resolve(
+        if us { "us" } else { "kr" },
+        &[],
+        &BTreeMap::new(),
+        backtester::CandleInterval::Daily,
+        req.benchmark_target.as_deref(),
+    ) {
+        let text = message.trim_start_matches("BENCHMARK_TARGET_INVALID: ").to_string();
+        return Json(json!({"success": false, "error_code": "BENCHMARK_TARGET_INVALID", "message": format!("비교 지수를 확인해 주세요. {text}")}));
+    }
     let mut dynamic_membership = None;
     if let Some(config) = req.dynamic_universe.clone() {
         match resolve_dynamic_universe(&state.data_root, &req, config, market, us).await {
@@ -641,6 +659,7 @@ pub(crate) async fn backtest_run(
         end_date: req.end_date.clone(),
         interval: req.interval.clone(),
         market: market.to_ascii_lowercase(),
+        benchmark_target: backtester::ResultBenchmark::normalize_target(req.benchmark_target.as_deref()),
         session: req.session.clone(),
         venue: req.venue.clone(),
         initial_capital: req.initial_capital,
@@ -1486,46 +1505,53 @@ fn execute_backtest(
     // The comparison curve is optional: a missing/unreadable benchmark only drops
     // the curve and adds a notice; it never rejects the backtest itself.
     let mut benchmark_notice: Option<String> = None;
-    let result_benchmark = backtester::ResultBenchmark::for_symbols(
-        request.market_label(),
-        &request.symbols,
-        &request.krx_instruments,
-    );
-    let intraday_run = request.candle_interval().is_ok_and(|interval| interval.is_intraday());
-    if intraday_run {
-        // 분봉에는 일봉 지수를 대신 쓰지 않는다. 사유를 결과에 밝힌다.
-        benchmark_notice = Some(
-            "분봉 벤치마크 없음: 분봉 지수 데이터가 없어 알파·베타 및 비교 곡선을 산출하지 않습니다.".into(),
-        );
-    }
-    let benchmark_curve = request
-        .candle_interval()
+    let candle_interval = request.candle_interval().ok();
+    let intraday_run = candle_interval.is_some_and(|interval| interval.is_intraday());
+    let result_benchmark = match candle_interval {
+        Some(interval) if interval.supports_benchmark() => backtester::ResultBenchmark::resolve(
+            request.market_label(),
+            &request.symbols,
+            &request.krx_instruments,
+            interval,
+            request.benchmark_target.as_deref(),
+        )
+        .map_err(|error| warn!("benchmark target rejected late: {error}"))
         .ok()
-        .filter(|interval| interval.supports_benchmark())
-        .map(|_| {
-            backtester::load_benchmark_curve_for(
-                &state.historical_candles,
-                &state.data_root,
-                &result_benchmark,
-                &request.start_date,
-                &request.end_date,
-            )
-        })
-        .transpose()
+        .flatten(),
+        _ => None,
+    };
+    let benchmark_curve = match (candle_interval, result_benchmark.as_ref()) {
+        (Some(interval), Some(benchmark)) => backtester::load_benchmark_curve_for_interval(
+            &state.historical_candles,
+            &state.data_root,
+            benchmark,
+            interval,
+            &request.start_date,
+            &request.end_date,
+        )
         .unwrap_or_else(|error| {
             warn!("benchmark curve unavailable: {error}");
             benchmark_notice = Some("비교 지수 자료를 읽지 못해 비교 곡선 없이 실행했습니다.".into());
             None
-        })
-        .flatten();
-    if benchmark_curve.is_none() && benchmark_notice.is_none() && !intraday_run
-        && request.candle_interval().is_ok_and(|interval| interval.supports_benchmark())
-    {
-        benchmark_notice = Some("비교 지수 자료가 없어 비교 곡선 없이 실행했습니다.".into());
+        }),
+        _ => None,
+    };
+    if benchmark_curve.is_none() && benchmark_notice.is_none() {
+        if intraday_run {
+            // 분봉 비교 지수가 없는 경우(미장 S&P 500 분봉 미제공·미수집 구간 포함)를 밝힌다.
+            benchmark_notice = Some(INTRADAY_BENCHMARK_NOTICE.into());
+        } else if candle_interval.is_some_and(|interval| interval.supports_benchmark()) {
+            benchmark_notice = Some("비교 지수 자료가 없어 비교 곡선 없이 실행했습니다.".into());
+        }
     }
     let with_notice = |result: Result<backtester::BacktestResult, String>| {
         result.map(|mut result| {
-            result.data_warnings.extend(benchmark_notice.clone());
+            let mut notice = benchmark_notice.clone();
+            // 곡선을 읽었어도 equity_curve 와 겹치는 분봉이 2개 미만이면 엔진이 곡선을 비운다.
+            if notice.is_none() && intraday_run && result.benchmark_curve.is_none() {
+                notice = Some(INTRADAY_BENCHMARK_NOTICE.into());
+            }
+            result.data_warnings.extend(notice);
             result
         })
     };
@@ -2203,6 +2229,16 @@ mod response_tests {
         drop(state);
         std::fs::remove_dir_all(root).unwrap();
         response
+    }
+
+    #[tokio::test]
+    async fn bt116_other_market_or_unknown_benchmark_target_is_rejected_not_defaulted() {
+        for (market, target) in [("us", "kospi"), ("us", "ndx"), ("kr", "comp"), ("kr", "spx")] {
+            let session = if market == "us" { "regular" } else { "J" };
+            let response = rejected_response(json!({"market": market, "session": session, "benchmark_target": target})).await;
+            assert_eq!(response["success"], false, "{market}/{target}: {response}");
+            assert_eq!(response["error_code"], "BENCHMARK_TARGET_INVALID", "{market}/{target}: {response}");
+        }
     }
 
     const SMA_YAML: &str = include_str!("../../backtester/templates/sma_crossover.kis.yaml");

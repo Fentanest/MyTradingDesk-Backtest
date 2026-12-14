@@ -954,8 +954,8 @@ def test_track_d_entrypoints_and_defaults_stay_inside_exact_mounts():
     assert 'self.root = data_root / "candle-store"' in lean_store
     assert 'path = path / "index"' in lean_store
     assert '.join("candle-store/index")' in benchmark_store
-    assert 'benchmark_store::csv_path(data_root, benchmark.store_market(), "1d", benchmark.id)' in report
-    assert 'benchmark_store::read(cache, data_root, benchmark.store_market(), "1d", benchmark.id)' in report
+    assert 'benchmark_store::csv_path(data_root, benchmark.store_market(), &timeframe, benchmark.id)' in report
+    assert 'benchmark_store::read(cache, data_root, benchmark.store_market(), &timeframe, benchmark.id)' in report
     assert 'join("data/index/' not in report
 
     strategies = (

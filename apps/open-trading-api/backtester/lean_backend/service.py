@@ -1022,10 +1022,8 @@ class LeanBacktestService:
                                   market, self._load_equity_intraday)
         benchmark_symbol = await self._prepare_result_benchmark_data(
             job_id, workspace, market, request.interval, start_date, end_date,
-            self._result_benchmark(market, request.symbols),
+            self._result_benchmark(market, request.symbols, request.interval, request.benchmark_target),
         )
-        if not is_daily_interval(request.interval):
-            data_warnings.append(MINUTE_BENCHMARK_WARNING)
         for warning in data_warnings:
             await self.jobs.update(job_id, append_log=warning)
         from .provider_gaps import current
@@ -1146,6 +1144,8 @@ class LeanBacktestService:
             warning_files = sorted((lean_run.project.project_dir / "backtests").rglob("data_warnings.json"))
             if warning_files:
                 data_warnings.extend(json.loads(warning_files[-1].read_text()))
+            if not is_daily_interval(request.interval) and not result.get("benchmark_curve"):
+                data_warnings.append(MINUTE_BENCHMARK_WARNING)
             if data_warnings:
                 # Rust `BacktestResult.data_warnings` 와 같은 형태 — 두 엔진의
                 # 결과 소비자(3001 UI·게이트웨이)가 같은 필드를 본다.
@@ -1630,10 +1630,15 @@ class LeanBacktestService:
     ) -> list[Bar]:
         return await self._load_equity_intraday(symbol, start_date, end_date, interval, "krx")
 
-    def _result_benchmark(self, market: str, symbols: list[str]) -> dict[str, str]:
-        """Rust `ResultBenchmark::for_symbols` 와 같은 단일 규칙(미장 SPX · 전종목 KOSDAQ → KOSDAQ · 그 외 KOSPI)."""
+    def _result_benchmark(
+        self, market: str, symbols: list[str], interval: str = "1d", benchmark_target: str | None = None,
+    ) -> dict[str, str] | None:
+        """Rust `ResultBenchmark::resolve` 와 같은 단일 규칙(미장 SPX · 전종목 KOSDAQ → KOSDAQ · 그 외 KOSPI).
+
+        `None`: 그 분봉 비교 지수는 제공하지 않는다(미장 S&P 500 분봉).
+        """
         markets = load_krx_symbol_markets(self.data_root, symbols) if market == "krx" else None
-        return resolve_result_benchmark(market, symbols, markets)
+        return resolve_result_benchmark(market, symbols, markets, interval, benchmark_target)
 
     async def _prepare_result_benchmark_data(
         self, job_id, workspace, market, interval, start_date, end_date, benchmark=None,
@@ -1811,16 +1816,26 @@ class LeanBacktestService:
             end_date=request.end_date,
             initial_capital=request.initial_capital,
         )
-        result_benchmark = self._result_benchmark(market, request.symbols)
-        benchmark_curve = (
-            self._load_benchmark_curve(
+        result_benchmark = self._result_benchmark(
+            market, request.symbols, request.interval, request.benchmark_target)
+        if is_daily_interval(request.interval):
+            benchmark_curve = self._load_benchmark_curve(
                 workspace.data_dir / "index" / market / "daily" / f'{result_benchmark["id"]}.csv',
                 request.start_date,
                 request.end_date,
             )
-            if is_daily_interval(request.interval)
-            else None
-        )
+        else:
+            # 분봉: 저장된 정규장 지수 봉만 읽는다(Rust 와 같은 필터·라벨 정렬, 보간 없음).
+            from .result_benchmark import load_intraday
+            try:
+                benchmark_curve = load_intraday(
+                    self.data_root, market, request.interval,
+                    date.fromisoformat(request.start_date), date.fromisoformat(request.end_date),
+                    result_benchmark,
+                )
+            except (OSError, ValueError) as exc:
+                logger.warning("Intraday result benchmark unavailable (%s): %s", market, exc)
+                benchmark_curve = None
         # 지표 표본을 **거래일**로 맞춘다.
         #
         # LEAN equity 곡선은 주말·휴장까지 포함한 달력일이라 같은 백테스트에서
@@ -1943,6 +1958,21 @@ class LeanBacktestService:
             ),
         }
         payload["metrics"]["trading"].update(shared_metrics.compute_holding_metrics(trades))
+        if benchmark_curve and not is_daily_interval(request.interval):
+            # LEAN 은 분봉 비교 지수를 모른다. Rust 와 같은 수식으로 직접 산출하고,
+            # 겹치는 시각이 모자라면 곡선도 함께 비운다(곡선만 붙고 지표가 `-` 인 불일치 방지).
+            derived = shared_metrics.compute_benchmark_metrics(
+                trading_day_curve, benchmark_curve, request.initial_capital, request.interval,
+                market="us" if market == "us" else "krx", venue=request.venue,
+                order_window=request.order_window,
+            )
+            if derived is None:
+                benchmark_curve = None
+                payload["benchmark_curve"] = None
+                payload["benchmark"] = None
+            else:
+                payload["metrics"]["greeks"] = derived["greeks"]
+                payload["metrics"]["benchmark"] = derived["benchmark"]
         open_positions = self._load_open_positions(result, workspace, request, market, bar_epochs)
         if open_positions:
             payload["open_positions"] = open_positions

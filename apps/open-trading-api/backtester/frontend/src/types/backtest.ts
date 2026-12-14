@@ -15,6 +15,8 @@ export interface BacktestRequest {
   end_date: string;
   interval?: string;
   market?: "kr" | "us";
+  /** 비교 지수. 생략 = 시장별 기본(auto). 국장 kospi|kospi200|kosdaq, 미장 spx|comp(분봉은 comp). */
+  benchmark_target?: string;
   /** 미장 분봉 요청에서는 기존 session 필드로 주문·진입 허용 시간대를 전달합니다. */
   session?: "J" | "NX" | "UN" | UsOrderWindow;
   /** 거래소: krx(기본) | nxt | unified — 과거 봉을 어느 시장 기준으로 받을지. */
@@ -319,6 +321,8 @@ export interface BacktestResult {
     end_date: string;
     interval: string;
     market: "kr" | "us";
+    /** 사용자가 명시한 비교 지수. 생략 = 시장별 기본. */
+    benchmark_target?: string;
     session: "J" | "NX" | "UN" | UsOrderWindow;
     input_minute_mode?: "chronological_pre_reg_after" | "chronological_with_daytime";
     input_contract_version?: 2;

@@ -55,6 +55,8 @@ class BacktestRunRequest(BaseModel):
     interval: str = "1d"
     # Execution capabilities validate the selected data axis before job creation.
     market: str = "kr"
+    # 비교 지수: 생략·auto = 시장별 기본. kospi/kospi200/kosdaq(국장), spx/comp(미장).
+    benchmark_target: str | None = None
     # The existing wire field carries the US order window for minute runs.
     session: str | None = None
     venue: str = "krx"
@@ -154,6 +156,9 @@ class BacktestRunRequest(BaseModel):
             raise ValueError("전략을 선택하거나 전략 파일을 올려 주세요.")
         if date.fromisoformat(self.end_date) < date.fromisoformat(self.start_date):
             raise ValueError("종료일은 시작일과 같거나 이후여야 합니다.")
+        # 다른 시장·모르는 비교 지수는 조용히 기본값으로 바꾸지 않고 거절한다.
+        from kis_backtest.benchmark import resolve_result_benchmark
+        resolve_result_benchmark("us" if self.market == "us" else "krx", [], None, "1d", self.benchmark_target)
         return self
 
 

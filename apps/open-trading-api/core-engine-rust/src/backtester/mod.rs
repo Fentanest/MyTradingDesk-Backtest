@@ -38,7 +38,7 @@ pub(crate) const PORTFOLIO_RISK_NEEDS_SHARED_CASH: &str = "여러 종목에 최�
 /// 실행 취소로 봉 루프가 중단됐음을 알리는 오류 문자열.
 pub(crate) const BACKTEST_CANCELLED: &str = "BACKTEST_CANCELLED";
 pub use report::{
-    ResultBenchmark, compare, deterministic_factsheet_pdf, load_benchmark_curve_for, BacktestResult,
+    ResultBenchmark, compare, deterministic_factsheet_pdf, load_benchmark_curve_for_interval, BacktestResult,
     GridCandidateSummary, GridSearchSummary,
 };
 pub use series_loader::{build_graph_series, domestic_auxiliary_timestamps};
@@ -174,6 +174,8 @@ pub struct RunRequest {
     pub interval: String,
     /// kr(default) | us. This axis is independent of benchmark usage.
     pub market: String,
+    /// Comparison index: kospi|kospi200|kosdaq (KR), spx|comp (US). `None` = auto.
+    pub benchmark_target: Option<String>,
     /// KR: J/NX/UN, US: daytime/premarket/regular/after.
     pub session: Option<String>,
     /// Trading venue for historical bars: krx(default) | nxt | unified.
@@ -338,7 +340,7 @@ impl CandleInterval {
     }
 
     pub fn supports_benchmark(self) -> bool {
-        matches!(self, Self::Daily)
+        matches!(self, Self::Daily | Self::Minute(1 | 3 | 5 | 10 | 15 | 30 | 60 | 120 | 240))
     }
 }
 

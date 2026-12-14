@@ -19,10 +19,28 @@ const RESULT_MARKETS = {
   },
 } as const;
 
-const KR_SOURCES = {
-  kospi: "candle-store/index/krx/D/001.csv",
-  kosdaq: "candle-store/index/krx/D/301.csv",
+/** Canonical index ids per market (store code, label), same table as the Rust/LEAN producers. */
+const INDEX_IDS = {
+  kr: {
+    kospi: { code: "001", label: "KOSPI" },
+    kospi200: { code: "101", label: "KOSPI 200" },
+    kosdaq: { code: "301", label: "KOSDAQ" },
+  },
+  us: {
+    spx: { code: "SPI@SPX", label: "S&P 500" },
+    comp: { code: "NAS@IXIC", label: "NASDAQ Composite" },
+  },
 } as const;
+
+const MINUTE_FRAMES = ["1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"];
+
+/** Store timeframe of a result interval: `D`, a minute frame, or null (no benchmark frame). */
+function benchmarkTimeframe(interval: string | undefined): string | null {
+  const value = (interval ?? "1d").trim().toLowerCase();
+  if (value === "" || value === "1d") return "D";
+  if (value === "1h") return "60m";
+  return MINUTE_FRAMES.includes(value) ? value : null;
+}
 
 export function resultMarketDisplay(result: BacktestResult | null) {
   const market = result?.assumptions?.market ?? "kr";
@@ -31,20 +49,22 @@ export function resultMarketDisplay(result: BacktestResult | null) {
 
 /** One decision for chart points, legend, metric labels and Y-axis bounds. */
 export function benchmarkSeriesForResult(result: BacktestResult | null) {
-  const display = resultMarketDisplay(result);
-  const kosdaq = result?.assumptions?.market !== "us" && result?.benchmark?.id === "kosdaq";
-  const source = kosdaq ? RESULT_MARKETS.kr.kosdaq : display.benchmark;
   const curve = result?.benchmark_curve;
-  if (!source || !curve || Object.keys(curve).length === 0) return null;
+  if (!curve || Object.keys(curve).length === 0) return null;
   const market = result?.assumptions?.market ?? "kr";
   const identity = result?.benchmark;
   // KR saved runs predate identity metadata. Preserve those curves; any
   // explicitly identified result must match its market's canonical producer.
-  if (market === "us" || identity) {
-    const expectedSource = market === "kr" ? KR_SOURCES[source.id as "kospi" | "kosdaq"] : source.source;
-    if (!identity || identity.market !== market || identity.id !== source.id ||
-        identity.source !== expectedSource || identity.currency !== RESULT_MARKETS[market].currency ||
-        identity.session !== (market === "us" ? "regular" : "J")) return null;
-  }
-  return { ...source, curve };
+  if (market === "kr" && !identity) return { ...RESULT_MARKETS.kr.benchmark, curve };
+  const timeframe = benchmarkTimeframe(result?.interval);
+  const table: Record<string, { code: string; label: string }> = INDEX_IDS[market];
+  const entry = identity ? table[identity.id] : undefined;
+  if (!identity || !entry || !timeframe) return null;
+  // The default S&P 500 has no minute frames; it is never stood in by NASDAQ Composite.
+  if (market === "us" && identity.id === "spx" && timeframe !== "D") return null;
+  const expectedSource = `candle-store/index/${market === "us" ? "us" : "krx"}/${timeframe}/${entry.code}.csv`;
+  if (identity.market !== market || identity.source !== expectedSource ||
+      identity.currency !== RESULT_MARKETS[market].currency ||
+      identity.session !== (market === "us" ? "regular" : "J")) return null;
+  return { id: identity.id, label: entry.label, source: expectedSource, curve };
 }
