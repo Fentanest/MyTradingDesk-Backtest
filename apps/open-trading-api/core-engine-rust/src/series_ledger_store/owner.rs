@@ -491,7 +491,7 @@ impl StoreHandle {
     fn open_view_for_write(self: &Arc<Self>) -> Result<reader::ReadView> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5);
         loop {
-            match reader::ReadView::open(self.shared()?) {
+            match reader::ReadView::open_for_write(self.shared()?) {
                 Err(error)
                     if error.kind == ErrorKind::GenerationBusy
                         && error.detail == "parser occupied"

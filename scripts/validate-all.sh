@@ -141,14 +141,19 @@ for host_python_test in "${host_python_tests[@]}"; do
 done
 
 WTS_ROOT="${MTD_WTS_ROOT:-}"
+wts_drift_args=()
 if [[ -z "${WTS_ROOT}" ]]; then
   # 연결된 worktree에서도 BT 본저장소 옆의 WTS를 찾는다.
   git_common_dir="$(git -C "${ROOT}" rev-parse --path-format=absolute --git-common-dir)"
   WTS_ROOT="${git_common_dir%/*}/../mytradingdesk"
+  # 자동 탐색한 기본 폴더는 고정 HEAD일 수 있어 origin/main 기준으로 대조한다.
+  if git -C "${WTS_ROOT}" rev-parse --verify origin/main >/dev/null 2>&1; then
+    wts_drift_args=(--ref origin/main)
+  fi
 fi
 if [[ -d "${WTS_ROOT}/apps/open-trading-api/frontend-shared" ]]; then
   run_step "frontend-shared cross-repo drift" \
-    bash "${ROOT}/apps/open-trading-api/scripts/check-frontend-shared-drift.sh" "${WTS_ROOT}"
+    bash "${ROOT}/apps/open-trading-api/scripts/check-frontend-shared-drift.sh" "${WTS_ROOT}" ${wts_drift_args[@]+"${wts_drift_args[@]}"}
 else
   echo "⏭️ frontend-shared cross-repo drift: 형제 WTS 경로 없음 — 건너뜀"
 fi
@@ -170,6 +175,7 @@ else
 fi
 
 shell_tests=(
+  frontend-shared-drift.test.sh
   ls-coordinator-contract-drift.test.sh
   monitor-candle-store-quality.test.sh
   nxt-archive-status.test.sh

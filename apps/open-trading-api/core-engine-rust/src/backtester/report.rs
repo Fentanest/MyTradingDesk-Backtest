@@ -307,6 +307,8 @@ fn session_label(session: &str) -> &str {
 fn fill_model_label(fill_model: &str) -> &str {
     match fill_model {
         "candle_close" => "캔들 종가 체결",
+        "next_bar_open" => "다음 봉 시가 체결",
+        "intraday_hl" => "장중 고저 체결",
         "order_book" => "호가 체결",
         "quantconnect_lean" => "주문 조건에 따른 체결",
         _ => "체결 방식 미확인",
@@ -566,6 +568,8 @@ mod n13_tests {
         }
         for (value, label) in [
             ("candle_close", "캔들 종가 체결"),
+            ("next_bar_open", "다음 봉 시가 체결"),
+            ("intraday_hl", "장중 고저 체결"),
             ("order_book", "호가 체결"),
             ("unknown", "체결 방식 미확인"),
         ] {

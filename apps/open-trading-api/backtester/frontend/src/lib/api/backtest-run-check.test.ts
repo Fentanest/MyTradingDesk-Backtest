@@ -6,6 +6,7 @@ import { isValidInitialCapital } from "./bt99-guards";
 import { resolveBacktestSession, resolveBacktestVenue } from "./backtest-run-check";
 import { buildParameterGrid, buildWalkForward, countCandidates, MAX_GRID_CANDIDATES } from "./backtest-optimization";
 import { strategyCheckErrorSummary } from "../../components/backtest/StrategyCheckDetails";
+import { fillModelForRequest } from "./backtest-fill-model";
 
 // Execute the real callback with the existing page-helper test approach.
 const source = fs.readFileSync(new URL("../../app/backtest/page.tsx", import.meta.url), "utf8");
@@ -37,7 +38,7 @@ for (const scenario of ["network", "unavailable", "invalid-document", "hash-chan
         return v === "{}" ? "context" : "source";
       },
       costRateInput: () => 0.1, paramOverrides: {}, oosFractionPct: 20, bootstrapSamples: 10,
-      validationSeed: 1, volumeParticipationPct: 10, membershipMode: "warn", portfolioAllocation: "equal",
+      validationSeed: 1, volumeParticipationPct: 10, membershipMode: "warn", fillModel: "candle_close", fillModelForRequest, portfolioAllocation: "equal",
       rebalanceEveryBars: 1, usSession: "regular",
       resolveBacktestVenue, resolveBacktestSession, strategyCheckErrorSummary,
       setIsRunning: noop, setJobProgress: noop, setActiveJobId: noop, setJobStatusMessage: noop, setError: (e: unknown) => errors.push(e),

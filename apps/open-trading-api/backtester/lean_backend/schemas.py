@@ -73,6 +73,8 @@ class BacktestRunRequest(BaseModel):
     optimization_objective: str | None = None
     # Rust 전용 배분 선택. LEAN 은 equal_static 만 실행하며 다른 값은 조용히 무시하지 않고 거절한다.
     portfolio_allocation: str = "equal_static"
+    # Rust 전용 체결 모델(BT #80 B1). LEAN 은 candle_close 만 지원하며 다른 값은 명시 거절한다.
+    fill_model: str = ""
     rebalance_every_bars: int | None = None
     # Rust 전용 동적 유니버스(BT #82-B). LEAN 은 받아서 명시 거절한다.
     dynamic_universe: dict[str, Any] | None = None

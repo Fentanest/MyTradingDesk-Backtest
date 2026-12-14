@@ -74,17 +74,41 @@ pub(crate) struct RootCacheEntry {
 /// Content-addressed: the key is the SHA-256 of the exact on-disk bytes (read
 /// before `h.parse`), so any changed or damaged byte misses and is fully
 /// re-decoded and re-validated. `caps` is fixed per handle.
+fn root_cache_hit(
+    h: &StoreHandle,
+    active_raw: &paths::ReadFile,
+    root_raw: &paths::ReadFile,
+) -> Option<std::sync::Arc<DecodedRoot>> {
+    let cache = h.root_cache.lock().ok()?;
+    let entry = cache.as_ref()?;
+    (entry.active_sha256 == active_raw.sha256 && entry.root_sha256 == root_raw.sha256)
+        .then(|| entry.decoded.clone())
+}
+/// A cache hit never touches `h.parse`; only a miss takes the parser.
 fn decode_root_pair(
     h: &StoreHandle,
     active_raw: &paths::ReadFile,
     root_raw: &paths::ReadFile,
 ) -> Result<std::sync::Arc<DecodedRoot>> {
-    if let Ok(cache) = h.root_cache.lock() {
-        if let Some(entry) = cache.as_ref() {
-            if entry.active_sha256 == active_raw.sha256 && entry.root_sha256 == root_raw.sha256 {
-                return Ok(entry.decoded.clone());
-            }
-        }
+    if let Some(hit) = root_cache_hit(h, active_raw, root_raw) {
+        return Ok(hit);
+    }
+    let parse = h
+        .parse
+        .try_lock()
+        .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+    let decoded = decode_root_pair_parse_held(h, active_raw, root_raw)?;
+    drop(parse);
+    Ok(decoded)
+}
+/// Caller already holds `h.parse` (e.g. `select`); never re-enters the lock.
+fn decode_root_pair_parse_held(
+    h: &StoreHandle,
+    active_raw: &paths::ReadFile,
+    root_raw: &paths::ReadFile,
+) -> Result<std::sync::Arc<DecodedRoot>> {
+    if let Some(hit) = root_cache_hit(h, active_raw, root_raw) {
+        return Ok(hit);
     }
     let (active, active_bytes) = decode_active(&active_raw.bytes, &h.caps)?;
     let (root, root_bytes) = decode_root(&root_raw.bytes, &h.caps)?;
@@ -170,7 +194,12 @@ fn decode_page_cached(
             return Ok(hit);
         }
     }
+    let parse = h
+        .parse
+        .try_lock()
+        .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
     let decoded = std::sync::Arc::new(decode_page(&raw.bytes, &h.caps)?);
+    drop(parse);
     if let Ok(mut cache) = h.page_cache.lock() {
         cache.insert(&raw.sha256, decoded.clone(), decoded.1, PAGE_CACHE_ENTRIES, page_cache_byte_cap(h));
     }
@@ -186,9 +215,14 @@ fn decode_coordinate_cached(
             return Ok(hit);
         }
     }
+    let parse = h
+        .parse
+        .try_lock()
+        .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
     let mut caps = h.caps.clone();
     caps.max_hot_transient_bytes = caps.max_hot_transient_bytes.min(h.transient.remaining());
     let decoded = std::sync::Arc::new(decode_coordinate(&raw.bytes, &caps)?);
+    drop(parse);
     if let Ok(mut cache) = h.coordinate_cache.lock() {
         cache.insert(
             &raw.sha256,
@@ -207,7 +241,7 @@ pub(crate) fn select(h: &StoreHandle) -> Result<StoreSelection> {
         .try_lock()
         .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
     if let Some((active_raw, root_raw)) = pre {
-        decode_root_pair(h, &active_raw, &root_raw)?;
+        decode_root_pair_parse_held(h, &active_raw, &root_raw)?;
         return Ok(StoreSelection::New);
     }
     match h.root.regular(paths::LEGACY, h.uid, false) {
@@ -763,7 +797,16 @@ impl ReadView {
         }
         Ok((bytes, ticket))
     }
+    /// Read admission: a root-cache hit never takes `h.parse`.
     pub(crate) fn open(lease: SharedLease) -> Result<Self> {
+        Self::open_inner(lease, false)
+    }
+    /// Write admission: always checks the parser like `select`, so a held
+    /// parser fails fast here instead of spinning later in `select_during_write`.
+    pub(crate) fn open_for_write(lease: SharedLease) -> Result<Self> {
+        Self::open_inner(lease, true)
+    }
+    fn open_inner(lease: SharedLease, require_parse: bool) -> Result<Self> {
         #[cfg(test)]
         TEST_READ_VIEW_OPENS.with(|c| c.set(c.get() + 1));
         let (selection, new) = {
@@ -773,15 +816,19 @@ impl ReadView {
             // concurrent view/admission behind the parser mutex (measured ~6 ms
             // holds that starved writers under continuous summary polling).
             let pre = pre_read_active_and_root(h)?;
-            let _parse = h
-            .parse
-            .try_lock()
-            .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
             if let Some((active_raw, root_raw)) = pre {
-                let decoded = decode_root_pair(h, &active_raw, &root_raw)?;
-                // The parser is only needed to decode; release it before the
-                // per-view copy so concurrent views are not serialized on it.
-                drop(_parse);
+                let decoded = if require_parse {
+                    let parse = h
+                        .parse
+                        .try_lock()
+                        .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+                    let decoded = decode_root_pair_parse_held(h, &active_raw, &root_raw)?;
+                    drop(parse);
+                    decoded
+                } else {
+                    // Cache hits take no parser; a miss takes and releases it inside.
+                    decode_root_pair(h, &active_raw, &root_raw)?
+                };
                 let memory = h.metadata.reserve(
                     decoded.active_bytes + decoded.root_bytes + std::mem::size_of::<NewSnapshot>(),
                 )?;
@@ -795,6 +842,10 @@ impl ReadView {
                     }),
                 )
             } else {
+                let _parse = h
+                    .parse
+                    .try_lock()
+                    .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
                 let selection = match h.root.regular(paths::LEGACY, h.uid, false) {
                     Ok(_) => StoreSelection::Legacy,
                     Err(e) if e.is_not_found() => {
@@ -867,14 +918,8 @@ impl ReadView {
         if raw.sha256 != reference.sha256 {
             return Err(format::invalid("metadata page digest"));
         }
-        let parse = h
-            .parse
-            .try_lock()
-            .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+        // Cache hits take no parser; identity validation re-runs on every load.
         let decoded = decode_page_cached(h, &raw)?;
-        // Only the decode needs the parser; identity validation re-runs on
-        // every load, outside the lock.
-        drop(parse);
         let (page, n) = (decoded.0.clone(), decoded.1);
         validate_page(h, &s.active, reference, &page)?;
         Ok((page, n))
@@ -1084,17 +1129,12 @@ impl ReadView {
                 .cloned()
                 .ok_or_else(|| format::invalid("coordinate absent from metadata"))
         })?;
-        // Disk read + SHA-256 happen before `h.parse`, like `load_page`, so the
-        // parser mutex only covers decode and validation.
+        // Disk read + SHA-256 happen before `h.parse`, like `load_page`; the
+        // parser is taken only for a decode-cache miss (inside the cached decode).
         let raw = h
             .namespace
             .read(&entry.payload_ref, h.uid, h.caps.max_coordinate_bytes)?;
-        let parse = h
-            .parse
-            .try_lock()
-            .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
         let decoded = decode_coordinate_cached(h, &raw)?;
-        drop(parse);
         let (envelope, n) = (decoded.0.clone(), decoded.1);
         let receipt = validate_coordinate(&s.active, &identity, &entry, store_ref, &envelope)?;
         Ok(CoordinateRead {
