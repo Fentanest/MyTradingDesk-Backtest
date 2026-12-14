@@ -1969,6 +1969,18 @@ fn isolated_counts(summary: &Value) -> BTreeMap<String, u64> {
         .collect()
 }
 
+/// Truly unresolved coordinates only (completed retained diagnostics excluded).
+fn isolated_unresolved_counts(summary: &Value) -> BTreeMap<String, u64> {
+    ["us_incremental", "us_period_incremental"]
+        .into_iter()
+        .map(|owner| {
+            let item = &summary["ingestion_observability"][owner];
+            let count = item["unresolved_count"].as_u64().unwrap_or(0);
+            (owner.to_owned(), count)
+        })
+        .collect()
+}
+
 fn self_check_warnings(
     checkpoints: &BTreeMap<String, u64>,
     isolated: &BTreeMap<String, u64>,
@@ -1993,15 +2005,19 @@ fn self_check_warnings(
 
 pub(crate) fn self_check(data_root: &str, summary: &Value) -> Value {
     let checkpoints = checkpoint_bytes(data_root);
-    let isolated = isolated_counts(summary);
+    let retained = isolated_counts(summary);
+    let unresolved = isolated_unresolved_counts(summary);
     let wf1 = crate::series_ledger_store::writer::wf1_metrics_snapshot();
+    let warnings = self_check_warnings(&checkpoints, &unresolved, wf1);
     json!({
         "checkpoint_bytes": checkpoints,
-        "isolated_counts": isolated,
+        "isolated_counts": &retained,
+        "isolated_retained_counts": retained,
+        "isolated_unresolved_counts": unresolved,
         "wf1_commits_total": wf1.commits_total,
         "last_initial_metadata_page_reads": wf1.last_initial_metadata_page_reads,
         "max_initial_metadata_page_reads": wf1.max_initial_metadata_page_reads,
-        "warnings": self_check_warnings(&checkpoints, &isolated, wf1),
+        "warnings": warnings,
     })
 }
 
@@ -4193,6 +4209,42 @@ mod n7s9 {
         let isolated = isolated_counts(&summary);
         assert_eq!(isolated["us_incremental"], 12);
         assert_eq!(isolated["us_period_incremental"], 3);
+    }
+
+    #[test]
+    fn bt138_self_check_splits_retained_and_unresolved_isolated_counts() {
+        let root = Root::new();
+        let summary = json!({"ingestion_observability":{
+            "us_incremental":{"isolated_total_count":0,"unresolved_count":0},
+            "us_period_incremental":{"isolated_total_count":1560,"unresolved_count":434}
+        }});
+        let check = self_check(root.str(), &summary);
+        assert_eq!(check["isolated_retained_counts"]["us_period_incremental"], 1560);
+        assert_eq!(check["isolated_unresolved_counts"]["us_period_incremental"], 434);
+        assert_eq!(check["isolated_counts"], check["isolated_retained_counts"]);
+        let warnings = check["warnings"].as_array().unwrap();
+        assert!(
+            warnings.iter().all(|warning| !warning
+                .as_str()
+                .is_some_and(|text| text.starts_with("isolated_count_exceeded:"))),
+            "{warnings:?}"
+        );
+
+        let summary = json!({"ingestion_observability":{
+            "us_incremental":{"isolated_total_count":0,"unresolved_count":0},
+            "us_period_incremental":{"isolated_total_count":1560,"unresolved_count":1001}
+        }});
+        let check = self_check(root.str(), &summary);
+        assert_eq!(check["isolated_retained_counts"]["us_period_incremental"], 1560);
+        assert_eq!(check["isolated_unresolved_counts"]["us_period_incremental"], 1001);
+        assert_eq!(check["isolated_counts"], check["isolated_retained_counts"]);
+        let warnings = check["warnings"].as_array().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning == "isolated_count_exceeded:us_period_incremental"),
+            "{warnings:?}"
+        );
     }
 
     #[tokio::test]
