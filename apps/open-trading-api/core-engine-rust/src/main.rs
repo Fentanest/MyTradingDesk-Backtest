@@ -53,6 +53,7 @@ mod backtest_api;
 mod backtester;
 mod benchmark_store;
 mod index_year;
+mod index_minute_session;
 mod c1_preparation;
 mod calendar_contract;
 mod official_calendar;

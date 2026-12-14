@@ -5756,9 +5756,15 @@ fn us_index_after_hours_coordinate(timeframe: &str) -> String {
 fn inspect_us_index_after_hours_cleanup(
     root: &Path,
 ) -> Result<Vec<UsIndexAfterHoursCleanupTarget>> {
+    let root_str = root
+        .to_str()
+        .ok_or_else(|| anyhow!("cleanup DATA_ROOT must be UTF-8"))?;
+    let windows = crate::index_minute_session::regular_session_window_map(root_str, "us");
     let mut targets = Vec::with_capacity(US_INDEX_AFTER_HOURS_CLEANUP_TIMEFRAMES.len());
     for timeframe in US_INDEX_AFTER_HOURS_CLEANUP_TIMEFRAMES {
         let coordinate = us_index_after_hours_coordinate(timeframe);
+        let minutes = crate::index_minute_session::timeframe_minutes(timeframe)
+            .ok_or_else(|| anyhow!("unsupported US index cleanup timeframe: {timeframe}"))?;
         let path = root.join(&coordinate);
         if !path.try_exists()? {
             targets.push(UsIndexAfterHoursCleanupTarget::missing(
@@ -5773,7 +5779,12 @@ fn inspect_us_index_after_hours_cleanup(
         let mut kept = Vec::new();
         let mut removed = Vec::new();
         for row in rows {
-            if crate::candle_ingestion_fetch::is_overseas_index_regular_session_ts(row.candle.ts) {
+            if crate::index_minute_session::is_regular_index_minute_bar_with_calendar(
+                "us",
+                minutes,
+                row.candle.ts,
+                &windows,
+            ) {
                 kept.push(row);
             } else {
                 removed.push(row);
@@ -5876,6 +5887,7 @@ pub(crate) fn apply_us_index_after_hours_cleanup(
     let root_str = root
         .to_str()
         .ok_or_else(|| anyhow!("cleanup DATA_ROOT must be UTF-8"))?;
+    let windows = crate::index_minute_session::regular_session_window_map(root_str, "us");
     let mut existing_coords = Vec::new();
     for timeframe in US_INDEX_AFTER_HOURS_CLEANUP_TIMEFRAMES {
         let coordinate = us_index_after_hours_coordinate(timeframe);
@@ -5946,12 +5958,22 @@ pub(crate) fn apply_us_index_after_hours_cleanup(
                 target.kept_rows,
                 stored.len()
             );
+            let post_minutes = crate::index_minute_session::timeframe_minutes(&target.timeframe)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "unsupported US index cleanup timeframe: {}",
+                        target.timeframe
+                    )
+                })?;
             anyhow::ensure!(
-                stored
-                    .iter()
-                    .all(|row| crate::candle_ingestion_fetch::is_overseas_index_regular_session_ts(
-                        row.candle.ts
-                    )),
+                stored.iter().all(|row| {
+                    crate::index_minute_session::is_regular_index_minute_bar_with_calendar(
+                        "us",
+                        post_minutes,
+                        row.candle.ts,
+                        &windows,
+                    )
+                }),
                 "D545 cleanup left after-hours rows: {}",
                 target.coordinate
             );
@@ -12386,6 +12408,7 @@ mod tests {
         assert_eq!(applied["mode"], "apply");
         assert_eq!(applied["total_removed"], 5);
         assert_eq!(applied["files_updated"], 3);
+        let calendar_windows = crate::index_minute_session::regular_session_window_map(&root, "us");
 
         let expected = [
             ("1m", "candle-store/index/us/1m/NAS@IXIC.csv", 4usize, 2usize),
@@ -12423,8 +12446,12 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .filter(|row| {
-                    !crate::candle_ingestion_fetch::is_overseas_index_regular_session_ts(
+                    let minutes = crate::index_minute_session::timeframe_minutes(timeframe).unwrap();
+                    !crate::index_minute_session::is_regular_index_minute_bar_with_calendar(
+                        "us",
+                        minutes,
                         row.candle.ts,
+                        &calendar_windows,
                     )
                 })
                 .map(|row| row.encode())
@@ -12439,8 +12466,14 @@ mod tests {
             assert!(crate::candle_wal::is_committed(&root, coordinate));
             let stored = crate::candle_csv::read(&path).unwrap();
             assert_eq!(stored.len(), kept_rows);
+            let minutes = crate::index_minute_session::timeframe_minutes(timeframe).unwrap();
             assert!(stored.iter().all(|row| {
-                crate::candle_ingestion_fetch::is_overseas_index_regular_session_ts(row.candle.ts)
+                crate::index_minute_session::is_regular_index_minute_bar_with_calendar(
+                    "us",
+                    minutes,
+                    row.candle.ts,
+                    &calendar_windows,
+                )
             }));
         }
         for coordinate in unrelated {
@@ -12477,6 +12510,92 @@ mod tests {
         assert_eq!(again["total_removed"], 0);
         let wal_after = d545_tree_snapshot(&root_path.join("candle-ingestion/wal"));
         assert_eq!(wal_before, wal_after, "idempotent apply must not write WAL");
+    }
+
+    #[test]
+    fn bt116_d545_cleanup_early_close_boundary_overrides_keep_overlapping_bars_and_recover() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let root_path = Path::new(&root);
+        let calendar = root_path.join("shared/market-calendar/market-ledger.json");
+        std::fs::create_dir_all(calendar.parent().unwrap()).unwrap();
+        let ledger = json!({
+            "schema_version": 2,
+            "writer_revision": "n14-holiday-observation-writer-v1",
+            "generated_at": "2026-11-27T00:00:00Z",
+            "entries": [{
+                "basis": "confirmed",
+                "market": "us",
+                "venue": "regular",
+                "date": "20261127",
+                "state": "confirmed_open",
+                "source": "fixture:early-close",
+                "proof": {
+                    "proof_id": "fixture",
+                    "kind": "fixture_early_close",
+                    "provider_record_refs": [],
+                    "raw_response_refs": [],
+                    "request_hashes": [],
+                    "response_hashes": [],
+                    "end_proofs": [],
+                    "source_refs": [],
+                    "source_row_hashes": []
+                },
+                "boundary_overrides": {
+                    "suppressed_windows": [],
+                    "timezone": "America/New_York",
+                    "windows": [{
+                        "window_code": "regular",
+                        "start": "09:30:00",
+                        "end": "13:00:00"
+                    }],
+                    "candle_slot_contract_sha256": "fixture",
+                    "boundary_proof_id": "fixture"
+                }
+            }]
+        });
+        std::fs::write(&calendar, serde_json::to_string(&ledger).unwrap()).unwrap();
+        for (timeframe, labels) in [
+            ("1m", &["093000", "093100", "130000", "130100"][..]),
+            ("5m", &["125500", "130000", "130500"][..]),
+            ("120m", &["140000", "160000"][..]),
+            ("240m", &["160000", "200000"][..]),
+        ] {
+            let coordinate = format!("candle-store/index/us/{timeframe}/NAS@IXIC.csv");
+            let candles = d545_target_candles("20261127", labels);
+            d545_commit_rows(&root, &coordinate, timeframe, &candles, "ls", "t3518");
+        }
+
+        let dry = plan_us_index_after_hours_cleanup(root_path).unwrap();
+        assert_eq!(dry["total_removed"], 5);
+        assert_eq!(dry["files_to_update"], 4);
+        let backup = crate::test_temp::TestTempDir::new("bt116-d545-early-close-backup");
+        let backup_dir = backup.join("apply");
+        let applied = apply_us_index_after_hours_cleanup(root_path, &backup_dir).unwrap();
+        assert_eq!(applied["total_removed"], 5);
+        assert_eq!(applied["files_updated"], 4);
+
+        let stored_ts = |timeframe: &str| {
+            crate::candle_csv::read(
+                &root_path.join(format!("candle-store/index/us/{timeframe}/NAS@IXIC.csv")),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.candle.ts)
+            .collect::<Vec<_>>()
+        };
+        let ts = |label: &str| d545_fixture_ts("20261127", label);
+        assert_eq!(stored_ts("1m"), vec![ts("093100"), ts("130000")]);
+        assert!(!stored_ts("1m").contains(&ts("093000")));
+        assert_eq!(stored_ts("5m"), vec![ts("125500"), ts("130000")]);
+        assert!(!stored_ts("5m").contains(&ts("130500")));
+        assert_eq!(stored_ts("120m"), vec![ts("140000")]);
+        assert!(!stored_ts("120m").contains(&ts("160000")));
+        assert_eq!(stored_ts("240m"), vec![ts("160000")]);
+        assert!(!stored_ts("240m").contains(&ts("200000")));
+
+        drop(owner);
+        let restart = crate::series_ledger_store::test_recover_physical_store(&root);
+        assert_eq!(restart.recovery_status()["pending_count"], 0);
     }
 
     #[test]

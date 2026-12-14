@@ -25,8 +25,10 @@
 //! N14-D routes confirmed equity W/M/Y pages through the shared durable weekend
 //! admission while D/minute pages remain independent and non-blocking.
 
+use std::collections::BTreeMap;
+
 use anyhow::{anyhow, Context, Result};
-use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc, Weekday};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeZone, Utc, Weekday};
 use chrono_tz::{America::Chicago, America::New_York, Asia::Seoul};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1010,18 +1012,6 @@ pub(crate) fn parse_domestic_index_minute_rows(
     Ok(paired.into_iter().unzip())
 }
 
-/// LS overseas-index regular session in America/New_York local time.
-/// LS minute labels are ET end times, so 09:30:00 through 16:00:00 is the
-/// regular session and 16:01 onward is after-hours.
-pub(crate) fn is_overseas_index_regular_session_ts(ts: i64) -> bool {
-    let Some(utc) = chrono::DateTime::from_timestamp(ts, 0) else {
-        return false;
-    };
-    let et = utc.with_timezone(&New_York);
-    let et_secs = i64::from(et.hour()) * 3600 + i64::from(et.minute()) * 60 + i64::from(et.second());
-    (9 * 3600 + 30 * 60..=16 * 3600).contains(&et_secs)
-}
-
 /// Drop forming and out-of-regular-session overseas-index minute bars from an
 /// already parsed `t3518` page. The shared completion and session predicates
 /// keep both index markets and the offline cleanup command identical.
@@ -1029,10 +1019,13 @@ pub(crate) fn filter_completed_overseas_index_intraday_rows(
     rows: &mut Vec<Candle>,
     minutes: i64,
     now_ts: i64,
+    windows: &BTreeMap<NaiveDate, (i64, i64)>,
 ) {
     rows.retain(|candle| {
         is_intraday_bar_completed(candle.ts, minutes, now_ts)
-            && is_overseas_index_regular_session_ts(candle.ts)
+            && crate::index_minute_session::is_regular_index_minute_bar_with_calendar(
+                "us", minutes, candle.ts, windows,
+            )
     });
 }
 
@@ -1381,10 +1374,13 @@ async fn fetch_overseas_index(
         &mut rows,
     )?;
     if jgbn == "3" {
+        let windows =
+            crate::index_minute_session::regular_session_window_map(&state.data_root, "us");
         filter_completed_overseas_index_intraday_rows(
             &mut rows,
             i64::from(nmin),
             Utc::now().timestamp(),
+            &windows,
         );
     }
     let block = page.payload.get("t3518OutBlock").unwrap_or(&Value::Null);
@@ -2693,9 +2689,9 @@ mod tests {
     #[test]
     fn bt116_t3518_and_kis_index_minute_labels_and_forming_bar_exclusion() {
         let payload = json!({"t3518OutBlock1": [
-            {"date":"20260115","time":"09300000","open":"100.0000","high":"101.5000",
+            {"date":"20260115","time":"09310000","open":"100.0000","high":"101.5000",
              "low":"99.0000","price":"101.5000","volume":"7"},
-            {"date":"20260615","time":"09300000","open":"200.0000","high":"201.0000",
+            {"date":"20260615","time":"09310000","open":"200.0000","high":"201.0000",
              "low":"199.0000","price":"200.5000","volume":"9"}
         ]});
         for timeframe in ["1m", "5m", "15m", "60m"] {
@@ -2704,12 +2700,12 @@ mod tests {
             // EST and EDT preserve the exact UTC instant through the shared converter.
             assert_eq!(
                 rows[0].ts,
-                crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260115", "093000"),
+                crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260115", "093100"),
                 "{timeframe}"
             );
             assert_eq!(
                 rows[1].ts,
-                crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260615", "093000"),
+                crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260615", "093100"),
                 "{timeframe}"
             );
             assert_eq!(
@@ -2717,7 +2713,7 @@ mod tests {
                     .unwrap()
                     .format("%H:%M")
                     .to_string(),
-                "14:30",
+                "14:31",
                 "{timeframe} EST"
             );
             assert_eq!(
@@ -2725,19 +2721,20 @@ mod tests {
                     .unwrap()
                     .format("%H:%M")
                     .to_string(),
-                "13:30",
+                "13:31",
                 "{timeframe} EDT"
             );
             // Prices are two-decimal index units on the wire; volume is unscaled.
             assert_eq!((rows[0].open, rows[0].close, rows[0].volume), (10_000.0, 10_150.0, 7.0));
             assert_eq!((rows[1].open, rows[1].close, rows[1].volume), (20_000.0, 20_050.0, 9.0));
         }
-        let start = crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260115", "093000");
+        let start = crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260115", "093100");
         assert!(is_intraday_bar_completed(start, 1, start + 60));
         // A bar whose end is still in the future must not be stored.
         assert!(!is_intraday_bar_completed(start, 1, start + 59));
+        let windows = BTreeMap::new();
         let mut page = crate::ls_rest::parse_t3518_candles(&payload, "1m");
-        filter_completed_overseas_index_intraday_rows(&mut page, 1, start + 60);
+        filter_completed_overseas_index_intraday_rows(&mut page, 1, start + 60, &windows);
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].ts, start);
 
@@ -2952,12 +2949,13 @@ mod tests {
         };
         let now_on = |date: &str| ts_on(date, "235959") + 86_400;
         let labels = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
+        let windows = BTreeMap::new();
         let assert_kept = |date: &str, timeframe: &str, input: &[String], expected: &[&str], minutes: i64| {
             let mut rows: Vec<Candle> = input
                 .iter()
                 .map(|label| Candle::new(ts_on(date, label), 1., 1., 1., 1., 0.))
                 .collect();
-            filter_completed_overseas_index_intraday_rows(&mut rows, minutes, now_on(date));
+            filter_completed_overseas_index_intraday_rows(&mut rows, minutes, now_on(date), &windows);
             let expected: Vec<i64> = expected.iter().map(|label| ts_on(date, label)).collect();
             let got: Vec<i64> = rows.iter().map(|candle| candle.ts).collect();
             assert_eq!(got, expected, "{date} {timeframe}");
