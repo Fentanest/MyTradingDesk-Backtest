@@ -15,6 +15,65 @@ pub(crate) fn initialize(root:&str) {
     migrate(root,&hash,&seed,Utc::now()).unwrap();
 }
 
+#[cfg(test)]
+pub(crate) fn seed_us_period_bad_row(
+    root: &str,
+    symbol: &str,
+    period: &str,
+    security_key: Option<&str>,
+    date_yyyymmdd: &str,
+) {
+    let raw = json!({
+        "rsp_cd": "00000",
+        "g3204OutBlock1": [{
+            "date": date_yyyymmdd,
+            "open": "broken",
+            "high": "110",
+            "low": "90",
+            "close": "105",
+            "volume": "1"
+        }]
+    })
+    .to_string();
+    let response_at = format!(
+        "{}-{}-{}T20:00:00Z",
+        &date_yyyymmdd[0..4],
+        &date_yyyymmdd[4..6],
+        &date_yyyymmdd[6..8]
+    );
+    let mut proof = crate::candle_ingestion::ProviderProof {
+        provider: "ls".into(),
+        endpoint_tr: "g3204".into(),
+        response_hash: crate::candle_csv::sha(raw.as_bytes()),
+        raw_response: raw,
+        response_at,
+        http_status: 200,
+        ..Default::default()
+    };
+    let page = ingestion::classify_with_key(
+        root,
+        "bt138-badrow",
+        &ingestion::Coordinate {
+            market: "us",
+            venue: "us",
+            session: "regular",
+            symbol,
+            period,
+        },
+        security_key,
+        &mut proof,
+        None,
+        |ts| Ok(Some(ts)),
+        Utc::now(),
+        false,
+    )
+    .expect("seed US period bad row");
+    assert!(page
+        .labels
+        .iter()
+        .any(|label| label.bad_item_id.is_some()));
+}
+
 #[test]
 fn unit2_raw_classification_preserves_bad_oldest_target_and_all_bad() {
     for market in ["kr","us"] {

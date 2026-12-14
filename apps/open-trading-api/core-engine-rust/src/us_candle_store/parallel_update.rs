@@ -390,6 +390,73 @@ pub(super) fn snapshot(root: &str, st: &UsUpdateState) -> Result<()> {
     })
 }
 
+/// BT #138: before the old `by-id` path existed, completed period rows were
+/// misread as empty and settled as `provider_empty`/`MissingTerminal`. Recheck
+/// only those coordinates against the canonical stored CSV once at run entry;
+/// a promoted `CompleteLs` coordinate is skipped by the candidate filter on
+/// later runs (and its isolated diagnostics are preserved).
+async fn reconcile_provider_empty_periods(
+    root: &str,
+    st: &mut UsUpdateState,
+    legs: &[UpdateLeg],
+) -> Result<()> {
+    let current_leg_ids: HashSet<String> = legs
+        .iter()
+        .map(|leg| incremental::key(&incremental::normalized_legacy_leg(st, leg)))
+        .collect();
+    let candidates: Vec<(String, UpdateLeg)> = st
+        .isolated
+        .iter()
+        .filter(|(_, item)| {
+            (st.period_only || item.leg.completion.is_some())
+                && item.state.execution_state
+                    == crate::candle_store::UpdateExecutionState::Settled
+                && item.state.coverage_state
+                    == crate::candle_store::UpdateCoverageState::MissingTerminal
+                && item.state.last_error_class == "provider_empty"
+                && item.state.provider_gap_unhandled_count == 0
+                && item.state.provider_gap_excluded_count == 0
+        })
+        .map(|(id, item)| (id.clone(), item.leg.clone()))
+        .collect();
+    let mut promoted = 0usize;
+    for (id, leg) in candidates {
+        let lock = collection_gate::coordinate(root, &leg);
+        let _guard = lock.lock().await;
+        let root_owned = root.to_owned();
+        let leg_owned = leg.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            period_completion::verify_stored_complete(&root_owned, &leg_owned)
+        })
+        .await;
+        let Ok(Ok(proof_ids)) = verified else {
+            continue;
+        };
+        let Some(item) = st.isolated.get_mut(&id) else {
+            continue;
+        };
+        item.state.coverage_state = crate::candle_store::UpdateCoverageState::CompleteLs;
+        item.state.last_error.clear();
+        item.state.last_error_class.clear();
+        item.state.next_retry_at = None;
+        item.state.resolved_at = Some(Utc::now().to_rfc3339());
+        if !proof_ids.is_empty() {
+            item.state.proof_ids = proof_ids;
+        }
+        if current_leg_ids.contains(&id)
+            && st.journal.settled.insert(id.clone(), true) != Some(true)
+        {
+            st.done += 1;
+        }
+        st.failed_legs.retain(|failed| failed != &id);
+        promoted += 1;
+    }
+    if promoted > 0 {
+        sync_isolated_summary(st);
+    }
+    Ok(())
+}
+
 pub(super) async fn run<E: Executor>(
     root: &str,
     st: &mut UsUpdateState,
@@ -449,6 +516,7 @@ pub(super) async fn run<E: Executor>(
             }
         }
     }
+    reconcile_provider_empty_periods(root, st, legs).await?;
     project(st, legs);
     snapshot(root, st)?;
     // The durable replacement contains every unfinished coordinate before old
@@ -819,5 +887,318 @@ mod retain_isolated_tests {
         assert!(should_retain_isolated(true, true));
         assert!(should_retain_isolated(false, false));
         assert!(should_retain_isolated(false, true));
+    }
+}
+
+#[cfg(test)]
+mod bt138_tests {
+    use super::super::*;
+    use crate::us_ticker_identity::coords;
+    use std::pin::Pin;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    const KEYS: [&str; 4] = [
+        "cik-0000000001__sym-AAA__g-001",
+        "cik-0000000002__sym-BBB__g-001",
+        "cik-0000000003__sym-CCC__g-001",
+        "cik-0000000004__sym-DDD__g-001",
+    ];
+    const SYMBOLS: [&str; 4] = ["AAA", "BBB", "CCC", "DDD"];
+    const PROOF: &str = "abababababababababababababababababababababababababababababababab";
+
+    struct NoProviderCalls {
+        calls: Arc<AtomicUsize>,
+    }
+    impl incremental::Executor for NoProviderCalls {
+        fn execute<'a>(
+            &'a mut self,
+            _leg: &'a UpdateLeg,
+            _provider: crate::candle_store::UpdateProvider,
+            _budget: &'a mut RunBudget,
+            _: Option<u8>,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<UpdatePeriodOutcome>> + Send + 'a>>
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { anyhow::bail!("unexpected provider call in BT138 recovery fixture") })
+        }
+    }
+
+    fn period_leg(index: usize) -> UpdateLeg {
+        UpdateLeg {
+            symbol: UsSymbol {
+                symbol: SYMBOLS[index].into(),
+                exchcd: "82".into(),
+                exchange: "NAS".into(),
+                active: true,
+                source: vec!["test".into()],
+                security_key: Some(KEYS[index].into()),
+                extra: BTreeMap::new(),
+            },
+            period: "W".into(),
+            security_key: Some(KEYS[index].into()),
+            tier: UpdateTier::BoundaryCold,
+            daily_back_days: 0,
+            target_date: "2026-03-06".into(),
+            bucket_id: "2026-03-06".into(),
+            completion: Some(crate::candle_store::period_completion::PeriodCompletion {
+                calendar_start: None,
+                start: "2026-02-23".into(),
+                end: "2026-03-06".into(),
+                allowed: Default::default(),
+                missing: Default::default(),
+            }),
+        }
+    }
+
+    fn write_by_id_row(root: &str, key: &str, date: &str) -> std::path::PathBuf {
+        let parsed: crate::us_ticker_identity::UsSecurityKey = key.parse().unwrap();
+        let path = coords::by_id_csv_path(root, "W", &parsed).unwrap();
+        let mut row = crate::candle_csv::Row::legacy(crate::candle::Candle::new(
+            chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp(),
+            1.0,
+            2.0,
+            0.5,
+            1.5,
+            10.0,
+        ));
+        row.proof_id = PROOF.into();
+        row.source = "ls".into();
+        row.price_basis = "raw".into();
+        row.seal();
+        crate::backfill_util::create_parent(&path).unwrap();
+        std::fs::write(&path, row.encode()).unwrap();
+        path
+    }
+
+    fn isolated_item(
+        st: &UsUpdateState,
+        leg: &UpdateLeg,
+        error_class: &str,
+        error: &str,
+    ) -> incremental::Isolation {
+        let mut item = incremental::fresh(st, leg);
+        item.state.execution_state = crate::candle_store::UpdateExecutionState::Settled;
+        item.state.coverage_state = crate::candle_store::UpdateCoverageState::MissingTerminal;
+        item.state.last_error_class = error_class.into();
+        item.state.last_error = error.into();
+        item.state.was_isolated = true;
+        item.state.next_retry_at = Some("2026-03-20T00:00:00Z".into());
+        item.state.ls_attempts = 2;
+        item
+    }
+
+    #[tokio::test]
+    async fn bt138_us_period_reconcile_promotes_verified_by_id_and_keeps_unverified_isolated() {
+        let dir = crate::test_temp::TestTempDir::new("bt138-us-period");
+        let root = dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+        crate::provider_bad_rows::tests::initialize(&root);
+
+        let legs: Vec<UpdateLeg> = (0..4).map(period_leg).collect();
+        let ids: Vec<String> = legs.iter().map(incremental::key).collect();
+        let path_a = write_by_id_row(&root, KEYS[0], "2026-03-02");
+        // ③ has stored rows in the requested range, but its bad-row bucket is not represented.
+        let _path_c = write_by_id_row(&root, KEYS[2], "2026-02-23");
+        crate::provider_bad_rows::tests::seed_us_period_bad_row(
+            &root,
+            SYMBOLS[2],
+            "W",
+            Some(KEYS[2]),
+            "20260304",
+        );
+
+        let mut st = UsUpdateState {
+            campaign_id: "bt138".into(),
+            target_date: "2026-03-06".into(),
+            period_only: true,
+            ..Default::default()
+        };
+        st.isolated.insert(
+            ids[0].clone(),
+            isolated_item(
+                &st,
+                &legs[0],
+                "provider_empty",
+                "ls_no_data_without_proof: no stored period rows in requested range",
+            ),
+        );
+        st.isolated.insert(
+            ids[1].clone(),
+            isolated_item(
+                &st,
+                &legs[1],
+                "provider_empty",
+                "ls_no_data_without_proof: no stored period rows in requested range",
+            ),
+        );
+        st.isolated.insert(
+            ids[2].clone(),
+            isolated_item(
+                &st,
+                &legs[2],
+                "provider_empty",
+                "ls_no_data_without_proof: no stored period rows in requested range",
+            ),
+        );
+        st.isolated.insert(
+            ids[3].clone(),
+            isolated_item(
+                &st,
+                &legs[3],
+                "provider_response_invalid",
+                "provider_response_invalid: missing expected block",
+            ),
+        );
+        st.failed_legs.push(ids[0].clone());
+        super::sync_isolated_summary(&mut st);
+        assert_eq!(st.unresolved_count, 4);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let executor = NoProviderCalls {
+            calls: calls.clone(),
+        };
+        let mut budget = RunBudget::new(0);
+        let policy = incremental::Policy {
+            deadline: None,
+            delays: [std::time::Duration::ZERO; 2],
+        };
+        let runtime_thread = std::thread::current().id();
+        parallel_update::run(&root, &mut st, &[], &[], &executor, &mut budget, &policy)
+            .await
+            .unwrap();
+
+        let promoted = &st.isolated[&ids[0]].state;
+        assert_eq!(
+            promoted.coverage_state,
+            crate::candle_store::UpdateCoverageState::CompleteLs
+        );
+        assert!(promoted.was_isolated, "diagnostic isolation must stay");
+        assert!(promoted.resolved_at.is_some());
+        assert!(promoted.last_error.is_empty());
+        assert!(promoted.last_error_class.is_empty());
+        assert!(promoted.next_retry_at.is_none());
+        assert_eq!(promoted.proof_ids, vec![PROOF.to_string()]);
+        assert_eq!(st.unresolved_count, 3);
+        // These are prior-campaign carried coordinates (not in `legs`): promotion
+        // must not pollute the new campaign journal or done count.
+        assert_eq!(st.done, 0);
+        assert!(!st.journal.settled.contains_key(&ids[0]));
+        assert!(st.journal.settled.is_empty());
+        assert!(!st.failed_legs.contains(&ids[0]));
+        for (index, error_class) in [
+            (1usize, "provider_empty"),
+            (2usize, "provider_empty"),
+            (3usize, "provider_response_invalid"),
+        ] {
+            let kept = &st.isolated[&ids[index]].state;
+            assert_eq!(
+                kept.coverage_state,
+                crate::candle_store::UpdateCoverageState::MissingTerminal,
+                "{index}"
+            );
+            assert_eq!(kept.last_error_class, error_class, "{index}");
+            assert!(kept.resolved_at.is_none(), "{index}");
+            assert!(kept.proof_ids.is_empty(), "{index}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let reads = crate::candle_csv::test_read_threads(&path_a);
+        assert_eq!(reads.len(), 1);
+        assert_ne!(reads[0], runtime_thread, "CSV read must leave the runtime thread");
+
+        let resolved_at = st.isolated[&ids[0]].state.resolved_at.clone();
+        let mut reloaded = parallel_update::load(&root, true).unwrap();
+        parallel_update::run(&root, &mut reloaded, &[], &[], &executor, &mut budget, &policy)
+            .await
+            .unwrap();
+        let still = &reloaded.isolated[&ids[0]].state;
+        assert_eq!(
+            still.coverage_state,
+            crate::candle_store::UpdateCoverageState::CompleteLs
+        );
+        assert_eq!(still.resolved_at, resolved_at);
+        assert_eq!(still.proof_ids, vec![PROOF.to_string()]);
+        assert_eq!(reloaded.unresolved_count, 3);
+        assert_eq!(reloaded.done, 0);
+        assert!(!reloaded.journal.settled.contains_key(&ids[0]));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            crate::candle_csv::test_read_threads(&path_a).len(),
+            1,
+            "promoted CompleteLs coordinate must skip stored CSV re-reads"
+        );
+        for index in [1usize, 2, 3] {
+            assert_eq!(
+                reloaded.isolated[&ids[index]].state.coverage_state,
+                crate::candle_store::UpdateCoverageState::MissingTerminal,
+                "{index}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bt138_reconcile_current_campaign_member_updates_journal_and_done() {
+        let dir = crate::test_temp::TestTempDir::new("bt138-current");
+        let root = dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+        let leg = period_leg(0);
+        let id = incremental::key(&leg);
+        let _path = write_by_id_row(&root, KEYS[0], "2026-03-02");
+        let mut st = UsUpdateState {
+            campaign_id: "bt138".into(),
+            target_date: "2026-03-06".into(),
+            period_only: true,
+            ..Default::default()
+        };
+        st.journal.campaign = st.campaign_id.clone();
+        st.journal.settled.insert(id.clone(), false);
+        st.isolated.insert(
+            id.clone(),
+            isolated_item(
+                &st,
+                &leg,
+                "provider_empty",
+                "ls_no_data_without_proof: no stored period rows in requested range",
+            ),
+        );
+        super::sync_isolated_summary(&mut st);
+        assert_eq!(st.unresolved_count, 1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let executor = NoProviderCalls {
+            calls: calls.clone(),
+        };
+        let mut budget = RunBudget::new(0);
+        let policy = incremental::Policy {
+            deadline: None,
+            delays: [std::time::Duration::ZERO; 2],
+        };
+        parallel_update::run(
+            &root,
+            &mut st,
+            std::slice::from_ref(&leg),
+            &[],
+            &executor,
+            &mut budget,
+            &policy,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            st.isolated[&id].state.coverage_state,
+            crate::candle_store::UpdateCoverageState::CompleteLs
+        );
+        assert_eq!(st.journal.settled.get(&id), Some(&true));
+        assert_eq!(st.done, 1);
+        assert_eq!(st.unresolved_count, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

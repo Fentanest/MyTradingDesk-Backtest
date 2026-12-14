@@ -220,6 +220,73 @@ pub(super) fn complete(
     Ok(proofs.into_iter().collect())
 }
 
+/// Revalidate a stored W/M/Y completion from the canonical `by-id` CSV without
+/// contacting a provider. Any unresolved bad-row gap keeps the coordinate
+/// isolated; rows must cover the requested range and every planned missing bucket.
+pub(super) fn verify_stored_complete(root: &str, leg: &UpdateLeg) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        matches!(leg.period.as_str(), "W" | "M" | "Y"),
+        "us_period_reconcile_not_period: {}",
+        leg.period
+    );
+    let plan = leg
+        .completion
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("us_period_reconcile_no_completion"))?;
+    let range = |d: &str| NaiveDate::parse_from_str(d, "%Y-%m-%d");
+    let path = collection_csv_path(
+        root,
+        &leg.period,
+        &leg.symbol.symbol,
+        leg.security_key.as_deref(),
+        range(&plan.start)?,
+        range(&plan.end)?,
+    )
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "us_by_id_coordinate_unresolved: {}/{}",
+            leg.symbol.symbol,
+            leg.period
+        )
+    })?;
+    if crate::provider_bad_rows::path(root).try_exists()? {
+        let gaps =
+            provider_gaps_in_range(root, &leg.symbol.symbol, &leg.period, &plan.start, &plan.end)?;
+        anyhow::ensure!(
+            gaps.unhandled + gaps.excluded == 0,
+            "provider_bad_rows_pending: {}/{} unhandled={} excluded={}",
+            leg.symbol.symbol,
+            leg.period,
+            gaps.unhandled,
+            gaps.excluded
+        );
+    }
+    let stored = crate::candle_csv::read(&path)?;
+    let in_range =
+        |row: &crate::candle_csv::Row| candle_date_in_range(&row.candle, &plan.start, &plan.end);
+    anyhow::ensure!(
+        stored.iter().any(in_range),
+        "ls_no_data_without_proof: no stored period rows in requested range"
+    );
+    if !plan.missing.is_empty() {
+        let candles: Vec<Candle> = stored.iter().map(|row| row.candle.clone()).collect();
+        let stored_buckets = membership(&candles, &leg.period);
+        anyhow::ensure!(
+            plan.missing.is_subset(&stored_buckets),
+            "period_completion_missing_buckets: {}/{}",
+            leg.symbol.symbol,
+            leg.period
+        );
+    }
+    let proofs: BTreeSet<_> = stored
+        .iter()
+        .filter(|row| in_range(row))
+        .filter(|row| !row.proof_id.is_empty())
+        .map(|row| row.proof_id.clone())
+        .collect();
+    Ok(proofs.into_iter().collect())
+}
+
 // Compare by logical bucket, allowing providers' date labels to differ. US prices
 // are fractional: the domestic 0.5 KRW tolerance would miss small stock splits.
 pub(super) fn mismatch(existing: &[Candle], incoming: &[Candle], period: &str) -> bool {
