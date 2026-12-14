@@ -2498,18 +2498,23 @@ fn merged_rows_inner(
             // Abort before committing any newer rows staged in this merge.
             if let Some(prev) = map.get(&row.candle.ts) {
                 if (prev.candle.close - row.candle.close).abs() > 0.5 {
-                    let venue = c.split('/').nth(1).context("missing KIS venue")?;
+                    let is_krx_index = c.starts_with("candle-store/index/krx/");
+                    let venue = if is_krx_index {
+                        "krx"
+                    } else {
+                        c.split('/').nth(1).context("missing KIS venue")?
+                    };
                     let guarded_kis_overlap = prev.source == "kis"
-                        && (c.starts_with("candle-store/index/krx/")
-                            || matches!(period, "D" | "W" | "M" | "Y"))
-                        && (c.starts_with("candle-store/index/krx/")
-                            || match (
-                                kis_row_finality(root, venue, period, prev)?,
-                                kis_row_finality(root, venue, period, &row)?,
-                            ) {
-                                (Some(old_final), Some(new_final)) => old_final && new_final,
-                                _ => true,
-                            });
+                        && (is_krx_index || matches!(period, "D" | "W" | "M" | "Y"))
+                        && match (
+                            kis_row_finality(root, venue, period, prev)?,
+                            kis_row_finality(root, venue, period, &row)?,
+                        ) {
+                            (Some(old_final), Some(new_final)) => {
+                                old_final && (is_krx_index || new_final)
+                            }
+                            _ => true,
+                        };
                     if prev.source != "kis" || guarded_kis_overlap {
                         bail!("basis_mismatch: scale mismatch — 한투 재적재(U10) 필요");
                     }
@@ -3114,6 +3119,199 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].candle.close, 110.);
         assert_eq!(rows[0].source, "kis");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bt132_krx_index_forming_kis_daily_row_updates_to_confirmed_close() {
+        const DAY: i64 = 1796774400; // 2026-12-09T00:00:00Z.
+        let root_dir = root("bt132-index-finality");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = Path::new(&root).join("candle-store/index/krx/D/001.csv");
+        let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+        let forming = proof_rows_at(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY, 5256.85)],
+            "2026-12-09T05:19:47Z", // 14:19:47 KST, before settlement.
+        );
+        assert_eq!(
+            kis_row_finality(&root, "krx", "D", &forming[0]).unwrap(),
+            Some(false)
+        );
+        merge(
+            &permit,
+            &root,
+            &path,
+            forming,
+            "D",
+            MergeMode::KisAfterLegacy,
+        )
+        .unwrap();
+        let confirmed = proof_rows_at(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY, 5260.88)],
+            "2026-12-10T11:10:00Z", // 2026-12-10 20:10 KST, after settlement.
+        );
+        assert_eq!(
+            kis_row_finality(&root, "krx", "D", &confirmed[0]).unwrap(),
+            Some(true)
+        );
+        merge(
+            &permit,
+            &root,
+            &path,
+            confirmed,
+            "D",
+            MergeMode::KisAfterLegacy,
+        )
+        .unwrap();
+        let rows = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].candle.close, 5260.88);
+        assert_eq!(rows[0].source, "kis");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bt132_krx_index_confirmed_or_unknown_kis_daily_row_still_rejects_basis_mismatch() {
+        const DAY: i64 = 1796774400; // 2026-12-09T00:00:00Z.
+        let root_dir = root("bt132-index-reject");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = Path::new(&root).join("candle-store/index/krx/D/001.csv");
+        let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+        let confirmed = proof_rows_at(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY, 5260.88)],
+            "2026-12-10T11:10:00Z",
+        );
+        assert_eq!(
+            kis_row_finality(&root, "krx", "D", &confirmed[0]).unwrap(),
+            Some(true)
+        );
+        merge(
+            &permit,
+            &root,
+            &path,
+            confirmed,
+            "D",
+            MergeMode::KisAfterLegacy,
+        )
+        .unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let confirmed_conflict = proof_rows_at(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY, 5265.0)],
+            "2026-12-10T11:10:00Z",
+        );
+        let err = merge(
+            &permit,
+            &root,
+            &path,
+            confirmed_conflict,
+            "D",
+            MergeMode::KisAfterLegacy,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("basis_mismatch"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let forming_conflict = proof_rows_at(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY, 5256.85)],
+            "2026-12-09T05:19:47Z",
+        );
+        assert_eq!(
+            kis_row_finality(&root, "krx", "D", &forming_conflict[0]).unwrap(),
+            Some(false)
+        );
+        let err = merge(
+            &permit,
+            &root,
+            &path,
+            forming_conflict,
+            "D",
+            MergeMode::KisAfterLegacy,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("basis_mismatch"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let unknown_incoming = proof_rows_at(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY, 5270.0)],
+            "",
+        );
+        assert_eq!(
+            kis_row_finality(&root, "krx", "D", &unknown_incoming[0]).unwrap(),
+            None
+        );
+        let err = merge(
+            &permit,
+            &root,
+            &path,
+            unknown_incoming,
+            "D",
+            MergeMode::KisAfterLegacy,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("basis_mismatch"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let unknown_path = Path::new(&root).join("candle-store/index/krx/D/002.csv");
+        let unknown_old = proof_rows_at(
+            &root,
+            &unknown_path,
+            "kis",
+            &[candle(DAY, 5200.0)],
+            "",
+        );
+        assert_eq!(
+            kis_row_finality(&root, "krx", "D", &unknown_old[0]).unwrap(),
+            None
+        );
+        merge(
+            &permit,
+            &root,
+            &unknown_path,
+            unknown_old,
+            "D",
+            MergeMode::KisAfterLegacy,
+        )
+        .unwrap();
+        let unknown_before = fs::read(&unknown_path).unwrap();
+        let incoming = proof_rows_at(
+            &root,
+            &unknown_path,
+            "kis",
+            &[candle(DAY, 5210.0)],
+            "2026-12-10T11:10:00Z",
+        );
+        let err = merge(
+            &permit,
+            &root,
+            &unknown_path,
+            incoming,
+            "D",
+            MergeMode::KisAfterLegacy,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("basis_mismatch"));
+        assert_eq!(fs::read(&unknown_path).unwrap(), unknown_before);
         fs::remove_dir_all(root).unwrap();
     }
 
