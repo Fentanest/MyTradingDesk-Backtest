@@ -441,7 +441,7 @@ impl Dir {
         }
         .take((cap as u64).saturating_add(1));
         let mut hasher = Sha256::new();
-        let mut buf = [0u8; 8192];
+        let mut buf = vec![0u8; 65536];
         let mut total = 0usize;
         loop {
             let n = reader

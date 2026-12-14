@@ -2317,3 +2317,284 @@ fn bt118_non_conflicting_single_and_duplicate_bad_rows_see_fresh_record() {
     assert_eq!(page.labels[0].target_revision, Some(doc.items[dup].observation_revision));
     assert_eq!(doc.revision, revision_before + 1, "exactly one record for the duplicate pair");
 }
+
+// ---- BT #129: incremental summary (summary_for_http only) -----------------
+struct Bt129Env {
+    _fixture: Box<dyn std::any::Any>,
+    owner: std::sync::Arc<crate::series_ledger_store::StoreHandle>,
+    root: String,
+    now: DateTime<Utc>,
+    obs: Vec<Observation>,
+    filter: Filter,
+}
+fn bt129_now() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-10-25T00:00:00Z").unwrap().with_timezone(&Utc)
+}
+fn bt129_commit(env_owner: &std::sync::Arc<crate::series_ledger_store::StoreHandle>, root: &str, obs: &Observation, days: &[(u32, f64)]) {
+    let path = canonical_path(root, obs).unwrap();
+    let rows: Vec<_> = days
+        .iter()
+        .map(|(d, price)| {
+            let ts = NaiveDate::from_ymd_opt(2026, 9, *d).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+            crate::candle_csv::Row::legacy(crate::candle::Candle::new(ts, *price, price + 1.0, price - 1.0, *price, 10.0))
+        })
+        .collect();
+    let permit = env_owner.try_new_write().unwrap();
+    let lock = crate::backfill_util::file_lock(&path);
+    let _csv = lock.try_lock().unwrap();
+    crate::candle_wal::commit_new(&permit, root, &path, &rows).unwrap();
+}
+fn bt129_env(n: usize, offset: i64) -> Bt129Env {
+    TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(offset));
+    let (fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    initialize(&root);
+    let now = bt129_now();
+    let mut obs = Vec::new();
+    for i in 0..n {
+        let o = l9_us_bad_observation(&root, &format!("BT{i:03}"), "2026-09-02");
+        record(&root, o.clone(), now).unwrap();
+        bt129_commit(&owner, &root, &o, &[(1, 100.0)]);
+        obs.push(o);
+    }
+    Bt129Env {
+        _fixture: Box::new(fixture),
+        owner,
+        root,
+        now,
+        obs,
+        filter: Filter { market: Some("us".into()), ..Default::default() },
+    }
+}
+fn bt129_counts() -> (usize, usize) {
+    (SUMMARY_DIRTY_VERIFIED.with(|c| c.get()), SUMMARY_REUSED.with(|c| c.get()))
+}
+fn bt129_key(env: &Bt129Env, i: usize) -> SummaryCoordKey {
+    let path = canonical_path(&env.root, &env.obs[i]).unwrap();
+    (
+        canonical_root_string(&env.root),
+        crate::candle_wal::coordinate(&env.root, &path).unwrap(),
+        "D".into(),
+    )
+}
+fn bt129_damage_csv(env: &Bt129Env, i: usize) {
+    let path = canonical_path(&env.root, &env.obs[i]).unwrap();
+    let ts = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+    let damaged = crate::candle_csv::Row::legacy(crate::candle::Candle::new(ts, 150.0, 151.0, 149.0, 150.0, 10.0)).encode();
+    crate::backfill_util::write_atomic(&path, &damaged).unwrap();
+}
+
+#[test]
+fn bt129_incremental_summary_reuses_unchanged_coords_and_reverifies_only_dirty_coord() {
+    const N: usize = 260;
+    let env = bt129_env(N, 5);
+    let first = summary_for_http(&env.root, &env.filter, env.now).unwrap();
+    assert_eq!(first["unhandled_gap_count"], N);
+    assert_eq!(bt129_counts(), (N, 0));
+    assert_eq!(first["full_verify_interval_seconds"], SUMMARY_FULL_VERIFY_INTERVAL_SECS);
+
+    // (a) unchanged: nothing is re-read or re-hashed.
+    CANONICAL_HASHES.with(|c| c.set(0));
+    let again = summary_for_http(&env.root, &env.filter, env.now).unwrap();
+    assert_eq!(bt129_counts(), (0, N));
+    assert_eq!(CANONICAL_HASHES.with(|c| c.get()), 0);
+    assert_eq!(again, first);
+
+    // (b) a real commit fills one gap: only that coordinate is re-verified.
+    bt129_commit(&env.owner, &env.root, &env.obs[7], &[(1, 100.0), (2, 101.0)]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let filled = summary_for_http(&env.root, &env.filter, env.now).unwrap();
+    assert_eq!(bt129_counts(), (1, N - 1));
+    assert_eq!(filled["unhandled_gap_count"], N - 1);
+
+    // (c) an unrelated new coordinate advances the ledger generation: the
+    // other coordinates are not re-hashed.
+    let extra = l9_us_bad_observation(&env.root, "BTEXTRA", "2026-09-02");
+    bt129_commit(&env.owner, &env.root, &extra, &[(1, 100.0)]);
+    let after_wf1 = summary_for_http(&env.root, &env.filter, env.now).unwrap();
+    assert_eq!(bt129_counts(), (0, N));
+    assert_eq!(after_wf1["unhandled_gap_count"], N - 1);
+
+    // (d) time alone moves the age counters (and the 300 s full verification).
+    assert_eq!(after_wf1["old_unhandled_count"], 0);
+    let later = env.now + Duration::days(7);
+    let aged = summary_for_http(&env.root, &env.filter, later).unwrap();
+    assert_eq!(aged["old_unhandled_count"], N);
+    assert_eq!(aged["last_full_verified_at"], time(later));
+    TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(0));
+}
+
+#[test]
+fn bt129_incremental_summary_fails_closed_on_tamper_racy_and_aged_and_inactive_pending() {
+    #[derive(Clone, Copy, Debug)]
+    enum Kind { Csv, Wal, Payload, State, Migration }
+    for (offset, settle) in [(0i64, false), (5, true)] {
+        for kind in [Kind::Csv, Kind::Wal, Kind::Payload, Kind::State, Kind::Migration] {
+            let env = bt129_env(2, offset);
+            summary_for_http(&env.root, &env.filter, env.now).unwrap();
+            assert_eq!(bt129_counts().0, 2);
+            if settle {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let csv = canonical_path(&env.root, &env.obs[1]).unwrap();
+            let c = crate::candle_wal::coordinate(&env.root, &csv).unwrap();
+            match kind {
+                Kind::Csv => bt129_damage_csv(&env, 1),
+                Kind::Wal => {
+                    let wal = crate::candle_wal::wal_path(&env.root, &c);
+                    let mut bytes = std::fs::read(&wal).unwrap();
+                    let last = bytes.len() - 1;
+                    bytes[last] ^= 0xff;
+                    std::fs::write(&wal, bytes).unwrap();
+                }
+                Kind::Payload => {
+                    let key = bt129_key(&env, 1);
+                    let rel = VERIFIED_SUMMARY_COORDS.lock().unwrap()[&key].payload_ref.clone().unwrap();
+                    let p = payload_path(&env.root, &rel);
+                    let mut bytes = std::fs::read(&p).unwrap();
+                    let mid = bytes.len() / 2;
+                    bytes[mid] = if bytes[mid] == b'x' { b'y' } else { b'x' };
+                    std::fs::write(&p, bytes).unwrap();
+                }
+                Kind::State => std::fs::write(path(&env.root), b"{broken").unwrap(),
+                Kind::Migration => std::fs::write(marker(&env.root), br#"{"version":1,"seed_sha256":"x","count":0}"#).unwrap(),
+            }
+            let error = summary_for_http(&env.root, &env.filter, env.now).unwrap_err();
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("recovery_conflict")
+                    || text.contains("badrow_")
+                    || text.contains("canonical_integrity_unavailable")
+                    || text.contains("InvalidStore")
+                    || text.contains("digest"),
+                "offset={offset} kind={kind:?}: {text}"
+            );
+            if matches!(kind, Kind::Csv | Kind::Wal | Kind::Payload) {
+                assert!(!VERIFIED_SUMMARY_COORDS.lock().unwrap().contains_key(&bt129_key(&env, 1)), "evicted {kind:?}");
+            }
+            TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(0));
+        }
+    }
+    // (c) an inactive pending coordinate fails closed even when nothing changed.
+    let env = bt129_env(2, 5);
+    summary_for_http(&env.root, &env.filter, env.now).unwrap();
+    let path1 = canonical_path(&env.root, &env.obs[0]).unwrap();
+    let c = crate::candle_wal::coordinate(&env.root, &path1).unwrap();
+    env.owner.set_projection_pending(&c, Some("projection_incomplete"));
+    let error = summary_for_http(&env.root, &env.filter, env.now).unwrap_err();
+    assert!(format!("{error:#}").contains("recovery_pending"), "{error:#}");
+    env.owner.set_projection_pending(&c, None);
+    summary_for_http(&env.root, &env.filter, env.now).unwrap();
+    TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bt129_http_summary_handler_uses_incremental_path_and_returns_200_fast() {
+    let env = bt129_env(3, 5);
+    let state = std::sync::Arc::new(crate::state::EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: None,
+        candle_ingestion: std::sync::Arc::new(crate::candle_ingestion::CandleIngestionService::open(&env.root).unwrap()),
+        data_root: env.root.clone(),
+        gateway_internal_url: String::new(),
+        backtest_jobs: crate::backtester::JobStore::new(),
+    });
+    let call = |state: std::sync::Arc<crate::state::EngineState>| async move {
+        http::summary_handler(
+            axum::extract::State(state),
+            axum::extract::Query(Filter { market: Some("us".into()), ..Default::default() }),
+        )
+        .await
+    };
+    let (status, _) = call(state.clone()).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let started = std::time::Instant::now();
+    // The handler runs on a blocking worker thread, so read the counters there.
+    let (status, body) = call(state.clone()).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body.0["unhandled_gap_count"], 3);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    let table = VERIFIED_SUMMARY_COORDS.lock().unwrap();
+    assert!(env.obs.iter().enumerate().all(|(i, _)| table.contains_key(&bt129_key(&env, i))));
+}
+
+#[test]
+fn bt129_same_stamp_tamper_fails_closed_immediately_on_real_read_and_on_full_verify_cycle_for_summary() {
+    // Honest freshness: unchanged bytes keep the earlier full-verification time
+    // and a due cycle renews it.
+    let env = bt129_env(2, 5);
+    let t0 = env.now;
+    let first = summary_for_http(&env.root, &env.filter, t0).unwrap();
+    assert_eq!(first["last_full_verified_at"], time(t0));
+    let mid = summary_for_http(&env.root, &env.filter, t0 + Duration::seconds(100)).unwrap();
+    assert_eq!(bt129_counts(), (0, 2));
+    assert_eq!(mid["last_full_verified_at"], time(t0));
+    let due = t0 + Duration::seconds(SUMMARY_FULL_VERIFY_INTERVAL_SECS);
+    let renewed = summary_for_http(&env.root, &env.filter, due).unwrap();
+    assert_eq!(bt129_counts(), (2, 0));
+    assert_eq!(renewed["last_full_verified_at"], time(due));
+    TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(0));
+
+    for payload_variant in [false, true] {
+        let env = bt129_env(2, 5);
+        summary_for_http(&env.root, &env.filter, env.now).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let key = bt129_key(&env, 0);
+        let csv = canonical_path(&env.root, &env.obs[0]).unwrap();
+        if payload_variant {
+            let rel = VERIFIED_SUMMARY_COORDS.lock().unwrap()[&key].payload_ref.clone().unwrap();
+            let p = payload_path(&env.root, &rel);
+            let mut bytes = std::fs::read(&p).unwrap();
+            let at = bytes.len() / 2;
+            bytes[at] = if bytes[at] == b'x' { b'y' } else { b'x' };
+            std::fs::write(&p, bytes).unwrap();
+            // Same stamp, different bytes: make the recorded witness match.
+            VERIFIED_SUMMARY_COORDS.lock().unwrap().get_mut(&key).unwrap().payload_stamp = FileStamp::read(&p).unwrap();
+        } else {
+            bt129_damage_csv(&env, 0);
+            VERIFIED_SUMMARY_COORDS.lock().unwrap().get_mut(&key).unwrap().csv_stamp = FileStamp::read(&csv).unwrap();
+        }
+        // (a) real data reads never trust a stamp.
+        let read = crate::candle_csv::read(&csv);
+        let checked = crate::candle_wal::check_readable(&csv);
+        if !payload_variant {
+            assert!(format!("{:#}", read.unwrap_err()).contains("recovery_conflict"));
+            assert!(format!("{:#}", checked.unwrap_err()).contains("recovery_conflict"));
+            let hkey = crate::historical_reader::HistoricalKey {
+                asset: crate::historical_reader::AssetClass::EquityUs,
+                market: "us".into(),
+                symbol: env.obs[0].symbol.clone(),
+                timeframe: "D".into(),
+                physical_id: None,
+                identity_map_revision: None,
+            };
+            struct Quiet;
+            impl crate::historical_reader::BackfillSink for Quiet {
+                fn submit(&self, _: crate::historical_reader::BackfillRequest) -> std::result::Result<(), String> { Ok(()) }
+            }
+            assert!(crate::historical_reader::read_required(&env.root, hkey, None, None, &Quiet).is_err());
+        } else {
+            assert!(read.is_err() || checked.is_err());
+        }
+        // (b) summary: stamp-equal tamper is bounded by the 300 s full verification.
+        let stale = summary_for_http(&env.root, &env.filter, env.now + Duration::seconds(SUMMARY_FULL_VERIFY_INTERVAL_SECS - 1));
+        assert!(stale.is_ok(), "within the cycle the unchanged witness is reused");
+        let error = summary_for_http(&env.root, &env.filter, env.now + Duration::seconds(SUMMARY_FULL_VERIFY_INTERVAL_SECS + 1)).unwrap_err();
+        assert!(!format!("{error:#}").is_empty());
+        assert!(!VERIFIED_SUMMARY_COORDS.lock().unwrap().contains_key(&key));
+        TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(0));
+    }
+
+    // Racy-clean window: a rewrite inside the first second is caught at once.
+    let env = bt129_env(2, 0);
+    summary_for_http(&env.root, &env.filter, env.now).unwrap();
+    bt129_damage_csv(&env, 0);
+    // Model a same-tick rewrite: the recorded stamp equals the damaged file's.
+    let key = bt129_key(&env, 0);
+    let csv = canonical_path(&env.root, &env.obs[0]).unwrap();
+    VERIFIED_SUMMARY_COORDS.lock().unwrap().get_mut(&key).unwrap().csv_stamp = FileStamp::read(&csv).unwrap();
+    let error = summary_for_http(&env.root, &env.filter, env.now).unwrap_err();
+    assert!(format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+    TEST_STAMP_NOW_OFFSET_SECS.with(|c| c.set(0));
+}

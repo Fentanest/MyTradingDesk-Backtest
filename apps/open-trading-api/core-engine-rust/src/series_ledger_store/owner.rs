@@ -650,6 +650,14 @@ impl StoreHandle {
             .and_then(|active| active.get(coordinate).map(|slot| slot.1))
             .unwrap_or(0)
     }
+    /// `(active commit count, commit sequence)` read under one lock.
+    pub(crate) fn active_commit_state(&self, coordinate: &str) -> (usize, u64) {
+        self.active_commits
+            .lock()
+            .ok()
+            .and_then(|active| active.get(coordinate).copied())
+            .unwrap_or((0, 0))
+    }
     pub(crate) fn is_commit_active(&self, coordinate: &str) -> bool {
         self.active_commits
             .lock()
