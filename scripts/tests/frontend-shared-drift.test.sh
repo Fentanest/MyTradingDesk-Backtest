@@ -15,6 +15,7 @@ fail() { echo "$*" >&2; exit 1; }
 make_sibling() {
   local dest="$1"
   mkdir -p "$dest/$fs_rel"
+  mkdir -p "$dest/apps/open-trading-api/backtester/templates"
   cp -R -- "$repo_root/$fs_rel/src" "$dest/$fs_rel/src"
   cp -- "$repo_root/$fs_rel/tsconfig.json" "$dest/$fs_rel/tsconfig.json"
   local f

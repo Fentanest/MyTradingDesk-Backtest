@@ -2,7 +2,7 @@
 # Usage: bash apps/open-trading-api/scripts/check-frontend-shared-drift.sh <sibling-root> [--ref <git-ref>]
 set -eu
 
-if [[ $# -ne 1 && !( $# -eq 3 && "$2" == "--ref" ) ]]; then
+if [[ $# -ne 1 && ! ( $# -eq 3 && "$2" == "--ref" ) ]]; then
   echo "Usage: $0 <sibling-root> [--ref <git-ref>]" >&2
   exit 2
 fi
@@ -14,6 +14,9 @@ sibling_root="$1"
 sibling_ref="${3:-}"
 fs_rel="apps/open-trading-api/frontend-shared"
 
+# WTS 전용 파일 허용목록. BT 에는 없는 WTS 화면·캐시 파일이며, 그 밖의 모든
+# 공유 파일은 양쪽이 바이트 동일해야 한다(구 4파일 하드코딩 목록이
+# yamlSerializer.test.ts 누락을 놓친 원인의 재발 방지).
 wts_only_allowed=(
   cache/session-cache.ts
   nav/GlobalNavRail.tsx
@@ -23,8 +26,12 @@ wts_only_allowed=(
   utils/technical-indicators.ts
 )
 
+# BT 판별은 backtester/frontend(백테스트 프런트) 존재 여부로 한다. WTS 도
+# backtester/templates 를 공유하므로 디렉터리 이름만으로는 구분할 수 없다.
 local_is_bt=0
-[[ -d "$local_root/apps/open-trading-api/backtester" ]] && local_is_bt=1
+if [[ -d "$local_root/apps/open-trading-api/backtester/frontend" ]]; then
+  local_is_bt=1
+fi
 sibling_is_bt=0
 
 if [[ -z "$sibling_ref" ]]; then
@@ -34,7 +41,9 @@ if [[ -z "$sibling_ref" ]]; then
     echo "⏭️ frontend-shared cross-repo drift: 형제 디렉터리 없음($sibling_src) — 건너뜀"
     exit 0
   fi
-  [[ -d "$sibling_root/apps/open-trading-api/backtester" ]] && sibling_is_bt=1
+  if [[ -d "$sibling_root/apps/open-trading-api/backtester/frontend" ]]; then
+    sibling_is_bt=1
+  fi
 else
   if ! git -C "$sibling_root" rev-parse --verify "${sibling_ref}:$fs_rel/src" >/dev/null 2>&1; then
     echo "⏭️ frontend-shared cross-repo drift: 형제 ref 없음(${sibling_root}@${sibling_ref}) — 건너뜀"
