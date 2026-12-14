@@ -873,8 +873,7 @@ async fn commit_rows(
         .await;
         match result {
             Err(error) if delay.is_some()
-                && error.downcast_ref::<crate::series_ledger_store::StoreError>()
-                    .is_some_and(|e| e.kind == crate::series_ledger_store::ErrorKind::GenerationBusy) => {
+                && crate::candle_store::common_engine::is_generation_busy_error(&error) => {
                 tokio::time::sleep(std::time::Duration::from_millis(
                     delay.unwrap_or_default(),
                 )).await;

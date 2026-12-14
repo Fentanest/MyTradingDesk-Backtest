@@ -591,11 +591,15 @@ pub(crate) fn collection_committed(root: &str, path: &Path, intent: &str) -> Res
         return Ok(false);
     }
     let c = coordinate(root, path)?;
-    if !is_committed(root, &c) {
+    let Ok(owner) = StoreHandle::for_registered_root(Path::new(root)) else {
+        return Ok(false);
+    };
+    // A parser-occupied view must surface as GenerationBusy after the bounded
+    // retry; `is_committed` would swallow it into a false "not committed".
+    let view = open_read_view_with_retry(&owner)?;
+    if !committed_in_view(root, &c, &view) {
         return Ok(false);
     }
-    let owner = StoreHandle::for_registered_root(Path::new(root))?;
-    let view = owner.try_read_view()?;
     let mut last = None;
     if view.selection() == StoreSelection::New {
         let mut frames = frames::Frames::open(&wal_path(root, &c), &view)?;
@@ -721,7 +725,7 @@ fn check_commit_readable(path: &Path) -> Result<()> {
                 let owner = read_owner(root, &c)?;
                 if !wal_path(root, &c).try_exists()? {
                     if let Some(owner) = owner {
-                        let view = owner.try_read_view()?;
+                        let view = open_read_view_with_retry(&owner)?;
                         if view.selection() == StoreSelection::New {
                             check_transaction_data(root, &c, &view)?;
                         }
@@ -2126,9 +2130,12 @@ pub fn is_committed(root: &str, c: &str) -> bool {
     let Ok(view) = owner.try_read_view() else {
         return false;
     };
+    committed_in_view(root, c, &view)
+}
+fn committed_in_view(root: &str, c: &str, view: &ReadView) -> bool {
     match view.selection() {
         StoreSelection::New => matches!(
-            new_projection(root, c, &view),
+            new_projection(root, c, view),
             Ok(ProjectionCheck::Satisfied)
         ),
         StoreSelection::Legacy | StoreSelection::NoStore => legacy_is_committed(root, c),
@@ -3722,6 +3729,76 @@ mod tests {
         assert_eq!(fs::read(marker(&path)).unwrap(), b"critical");
         assert_eq!(fs::read(wal_path(&root, &coordinate(&root, &path).unwrap())).unwrap(), journal);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bt135_collection_committed_absorbs_transient_parser_busy_and_fails_closed_when_held() {
+        let root_dir = root("bt135-collect");
+        let root = root_dir.as_str().to_owned();
+        let owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        collection_scope("bt135".into(), async {
+            merge(&crate::series_ledger_store::legacy_write(&root).unwrap(), &root, &path, rows, "D", MergeMode::Upsert)
+        }).await.unwrap();
+        // A root-cache miss is the only path that try-locks `h.parse`.
+        // The holder thread signals "parser held" through a Barrier and then
+        // waits on a Condvar flag (or its own timeout) before releasing.
+        type Release = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+        let hold_parser = |timeout_ms: u64| -> (Release, std::thread::JoinHandle<()>) {
+            let owner = owner.clone();
+            let release: Release = Default::default();
+            let held = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let thread = std::thread::spawn({
+                let (release, held) = (release.clone(), held.clone());
+                move || {
+                    let _parse = owner.parse.lock().unwrap();
+                    held.wait();
+                    let (flag, cvar) = &*release;
+                    let _ = cvar
+                        .wait_timeout_while(
+                            flag.lock().unwrap(),
+                            std::time::Duration::from_millis(timeout_ms),
+                            |released| !*released,
+                        )
+                        .unwrap();
+                }
+            });
+            held.wait();
+            (release, thread)
+        };
+        // (a) transient occupancy shorter than the backoff is absorbed.
+        *owner.root_cache.lock().unwrap() = None;
+        let (_release, thread) = hold_parser(15);
+        assert!(collection_committed(&root, &path, "bt135").unwrap());
+        thread.join().unwrap();
+        // (b) occupancy beyond the whole backoff still fails closed, finitely.
+        *owner.root_cache.lock().unwrap() = None;
+        let (release, thread) = hold_parser(10_000);
+        let started = std::time::Instant::now();
+        let error = collection_committed(&root, &path, "bt135").unwrap_err();
+        let waited = started.elapsed();
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        thread.join().unwrap();
+        assert_eq!(error.to_string(), "GenerationBusy: parser occupied", "{error:#}");
+        assert!(is_generation_busy(&error) && !format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+        assert!(waited >= std::time::Duration::from_millis(70), "{waited:?}");
+        assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bt135_pre_commit_wrapped_generation_busy_is_recognized() {
+        let busy: Result<()> = Err(StoreError::new(ErrorKind::GenerationBusy, "parser occupied").into());
+        let wrapped = tag_pre_commit_busy(busy).unwrap_err();
+        assert!(wrapped.downcast_ref::<PreCommitGenerationBusy>().is_some());
+        assert!(crate::candle_store::common_engine::is_generation_busy_error(&wrapped));
+        let classified = crate::candle_store::classify_attempt_error(crate::candle_store::UpdateProvider::Kis, wrapped);
+        assert_eq!(classified.kind, crate::candle_store::UpdateErrorKind::GenerationBusy);
+        assert_eq!(classified.error_class, "generation_busy");
+        let other: anyhow::Error = StoreError::new(ErrorKind::InvalidFormat, "x").into();
+        assert!(!crate::candle_store::common_engine::is_generation_busy_error(&other));
     }
 
     #[test]
@@ -5586,7 +5663,7 @@ fn current_recovery_view(permit: &NewWritePermit) -> Result<Option<ReadView>> {
     if permit.view().active() == Some(&active) {
         Ok(None)
     } else {
-        Ok(Some(handle.try_read_view()?))
+        Ok(Some(open_read_view_with_retry(handle)?))
     }
 }
 
