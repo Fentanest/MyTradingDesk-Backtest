@@ -1130,6 +1130,14 @@ impl<'a> SymbolSim<'a> {
                 self.fill_pending(&mut bar, order, history_before, cash, others_value, shared)?;
             }
             if req.fill_model == "intraday_hl" {
+                // equity_pct 손절·R배수 익절의 분모는 이 봉 시가 기준 총자산이어야 한다
+                // (진입 봉은 아직 한 번도 동기화되지 않았고, 보유 봉은 전일 종가 값이다).
+                if self.position_qty > 0 {
+                    crate::graph_runtime::state::sync_account_equity(
+                        &mut self.row,
+                        Some(*cash + self.position_qty as f64 * candle.open + others_value),
+                    );
+                }
                 self.intraday_exit(&mut bar, history_before, cash)?;
             }
         }
@@ -1344,9 +1352,18 @@ impl<'a> SymbolSim<'a> {
                             .filter(|a| a.is_finite() && *a > 0.0)?;
                         return Some(entry - atr * rule.multiplier);
                     }
-                    plan.risk.stop_loss_pct
-                        .filter(|pct| pct.is_finite() && *pct > 0.0)
-                        .map(|pct| entry * (1.0 - pct / 100.0))
+                    let pct = plan.risk.stop_loss_pct.filter(|pct| pct.is_finite() && *pct > 0.0)?;
+                    match plan.risk.stop_loss_basis {
+                        crate::graph_runtime::model::StopLossBasis::EntryPct => Some(entry * (1.0 - pct / 100.0)),
+                        // 계좌 손실 한도: 손실액이 총자산의 N% 에 닿는 가격(interpreter 와 같은 식).
+                        crate::graph_runtime::model::StopLossBasis::EquityPct => {
+                            let equity = self.row.graph_state
+                                .get("account_equity").and_then(|v| v.as_f64())
+                                .filter(|v| v.is_finite() && *v > 0.0)?;
+                            (self.position_qty > 0)
+                                .then(|| entry - equity * pct / 100.0 / self.position_qty as f64)
+                        }
+                    }
                 })
                 .filter(|stop| candle.open.is_finite() && candle.open > 0.0 && candle.open < *stop)
                 .map(|_| candle.open)
@@ -2325,8 +2342,12 @@ mod s2_ledger_tests {
     // ---- BT #80 B1: fill_model next_bar_open / intraday_hl (N6) ----
 
     fn b1_plan(risk: &str) -> RuntimeGraphPlan {
+        b1_plan_sized(risk, "")
+    }
+
+    fn b1_plan_sized(risk: &str, sizing: &str) -> RuntimeGraphPlan {
         let yaml = format!(
-            "version: '1.2'\nmetadata: {{name: b1}}\nstrategy:\n  id: b1\n  entry:\n    conditions:\n      - {{indicator: volume, operator: less_than, value: 1500}}\n  exit:\n    conditions:\n      - {{indicator: volume, operator: greater_than, value: 99999}}\nrisk: {risk}\n"
+            "version: '1.2'\nmetadata: {{name: b1}}\nstrategy:\n  id: b1\n{sizing}  entry:\n    conditions:\n      - {{indicator: volume, operator: less_than, value: 1500}}\n  exit:\n    conditions:\n      - {{indicator: volume, operator: greater_than, value: 99999}}\nrisk: {risk}\n"
         );
         let doc = crate::parser::parse_yaml_str(&yaml).unwrap();
         let (_, _, plan) = crate::backtest_api::prepare_risk_strategy(&doc, &BTreeMap::new(), "1d", &Default::default(), "us").unwrap();
@@ -2431,6 +2452,30 @@ mod s2_ledger_tests {
         assert_eq!((stop[1].reason.as_str(), stop[1].price), ("STOP_LOSS", 96.0), "{stop:?}");
         let tp = b1_trades("intraday_hl", &with_last(Candle::new(day(7), 100.0, 109.0, 99.0, 105.0, 2000.0)), &plan);
         assert_eq!((tp[1].reason.as_str(), tp[1].price), ("TAKE_PROFIT", 108.0), "{tp:?}");
+    }
+
+
+    #[test]
+    fn b1_intraday_hl_equity_pct_stop_works_on_the_entry_bar() {
+        // 총자산 10_000 의 1% = 100 손실에서 청산. 진입가 100 · 수량 100 → 주당 1 하락 = 99.
+        let plan = b1_plan("{stop_loss: {enabled: true, basis: equity_pct, percent: 1}}");
+        let trades = b1_trades("intraday_hl", &[ohlc(0, 100.0, 100.0, 100.0, 100.0), ohlc(1, 100.0, 100.0, 98.0, 99.5)], &plan);
+        assert_eq!((trades[1].reason.as_str(), trades[1].price), ("STOP_LOSS", 99.0), "{trades:?}");
+        assert_eq!(trades[0].time, trades[1].time);
+    }
+
+    #[test]
+    fn b1_candle_close_equity_pct_gap_reference_uses_the_loss_budget_not_entry_pct() {
+        // Half-size position (50 shares): 5% of equity = 500 → 10 per share → stop 90 (entry-pct would say 95).
+        let plan = b1_plan_sized("{stop_loss: {enabled: true, basis: equity_pct, percent: 5}}", "  position_sizing:\n    basis: equity_pct\n    value: 50\n");
+        // Open 92 is above the real stop 90 (but below 95), so the exit fills at the close (89), not the open.
+        let trades = b1_trades("candle_close", &[ohlc(0, 100.0, 100.0, 100.0, 100.0), ohlc(1, 92.0, 92.0, 88.0, 89.0)], &plan);
+        assert_eq!(trades[0].quantity, 50);
+        let sell = trades.iter().find(|t| t.direction == "Sell").expect("stop");
+        assert_eq!((sell.reason.as_str(), sell.price), ("STOP_LOSS", 89.0), "{trades:?}");
+        // Open 88 gapped through 90: fills at the open.
+        let gap = b1_trades("candle_close", &[ohlc(0, 100.0, 100.0, 100.0, 100.0), ohlc(1, 88.0, 92.0, 86.0, 89.0)], &plan);
+        assert_eq!(gap.iter().find(|t| t.direction == "Sell").unwrap().price, 88.0);
     }
 
     #[test]

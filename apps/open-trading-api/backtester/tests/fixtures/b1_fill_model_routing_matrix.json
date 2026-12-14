@@ -1,17 +1,445 @@
 {
-  "comment": "BT #80 B1: Go gateway (auto routing) and Python LEAN (explicit rejection) must agree on this matrix. Shared by backtest_routing_test.go and test_b1_lean_routing.py.",
-  "cases": [
-    {"fill_model": null,             "engine": "",     "go_rust": false, "lean_rejects": false},
-    {"fill_model": "",               "engine": "",     "go_rust": false, "lean_rejects": false},
-    {"fill_model": "candle_close",   "engine": "",     "go_rust": false, "lean_rejects": false},
-    {"fill_model": "next_bar_open",  "engine": "",     "go_rust": true,  "lean_rejects": true},
-    {"fill_model": "intraday_hl",    "engine": "",     "go_rust": true,  "lean_rejects": true},
-    {"fill_model": "order_book",     "engine": "",     "go_rust": true,  "lean_rejects": true},
-    {"fill_model": "candle_close",   "engine": "lean", "go_rust": false, "lean_rejects": false},
-    {"fill_model": "next_bar_open",  "engine": "lean", "go_rust": false, "lean_rejects": true},
-    {"fill_model": "intraday_hl",    "engine": "lean", "go_rust": false, "lean_rejects": true},
-    {"fill_model": "order_book",     "engine": "lean", "go_rust": false, "lean_rejects": true},
-    {"fill_model": "candle_close",   "engine": "rust", "go_rust": true,  "lean_rejects": false},
-    {"fill_model": "intraday_hl",    "engine": "rust", "go_rust": true,  "lean_rejects": true}
-  ]
+ "comment": "BT #80 B1: Go gateway (auto routing) and Python LEAN (explicit rejection) must agree on this matrix. Shared by backtest_routing_test.go and test_b1_lean_routing.py. Optional `risk` is the strategy risk block; `risk_rejects` = LEAN refuses it (LEAN_PROTECT_LEDGER_UNSUPPORTED) and Go auto-routes it to Rust.",
+ "cases": [
+  {
+   "fill_model": null,
+   "engine": "",
+   "go_rust": false,
+   "lean_rejects": false,
+   "risk_rejects": false
+  },
+  {
+   "fill_model": "",
+   "engine": "",
+   "go_rust": false,
+   "lean_rejects": false,
+   "risk_rejects": false
+  },
+  {
+   "fill_model": "candle_close",
+   "engine": "",
+   "go_rust": false,
+   "lean_rejects": false,
+   "risk_rejects": false
+  },
+  {
+   "fill_model": "next_bar_open",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk_rejects": false
+  },
+  {
+   "fill_model": "intraday_hl",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk_rejects": false
+  },
+  {
+   "fill_model": "order_book",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk_rejects": false
+  },
+  {
+   "fill_model": "candle_close",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": false,
+   "risk_rejects": false
+  },
+  {
+   "fill_model": "next_bar_open",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": true,
+   "risk_rejects": false
+  },
+  {
+   "fill_model": "intraday_hl",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": true,
+   "risk_rejects": false
+  },
+  {
+   "fill_model": "order_book",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": true,
+   "risk_rejects": false
+  },
+  {
+   "fill_model": "candle_close",
+   "engine": "rust",
+   "go_rust": true,
+   "lean_rejects": false,
+   "risk_rejects": false
+  },
+  {
+   "fill_model": "intraday_hl",
+   "engine": "rust",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk_rejects": false
+  },
+  {
+   "name": "plain % stop loss",
+   "fill_model": "candle_close",
+   "engine": "",
+   "go_rust": false,
+   "lean_rejects": false,
+   "risk": {
+    "stop_loss": {
+     "enabled": true,
+     "percent": 5
+    }
+   },
+   "risk_rejects": false
+  },
+  {
+   "name": "plain % stop loss",
+   "fill_model": "intraday_hl",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "stop_loss": {
+     "enabled": true,
+     "percent": 5
+    }
+   },
+   "risk_rejects": false
+  },
+  {
+   "name": "plain % stop loss",
+   "fill_model": "candle_close",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": false,
+   "risk": {
+    "stop_loss": {
+     "enabled": true,
+     "percent": 5
+    }
+   },
+   "risk_rejects": false
+  },
+  {
+   "name": "plain % stop loss",
+   "fill_model": "candle_close",
+   "engine": "rust",
+   "go_rust": true,
+   "lean_rejects": false,
+   "risk": {
+    "stop_loss": {
+     "enabled": true,
+     "percent": 5
+    }
+   },
+   "risk_rejects": false
+  },
+  {
+   "name": "stop_loss basis=atr",
+   "fill_model": "candle_close",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "stop_loss": {
+     "enabled": true,
+     "basis": "atr",
+     "atr_period": 14,
+     "atr_multiplier": 2
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "stop_loss basis=atr",
+   "fill_model": "intraday_hl",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "stop_loss": {
+     "enabled": true,
+     "basis": "atr",
+     "atr_period": 14,
+     "atr_multiplier": 2
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "stop_loss basis=atr",
+   "fill_model": "candle_close",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": true,
+   "risk": {
+    "stop_loss": {
+     "enabled": true,
+     "basis": "atr",
+     "atr_period": 14,
+     "atr_multiplier": 2
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "stop_loss basis=atr",
+   "fill_model": "candle_close",
+   "engine": "rust",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "stop_loss": {
+     "enabled": true,
+     "basis": "atr",
+     "atr_period": 14,
+     "atr_multiplier": 2
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "take_profit basis=r_multiple",
+   "fill_model": "candle_close",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "stop_loss": {
+     "enabled": true,
+     "percent": 5
+    },
+    "take_profit": {
+     "enabled": true,
+     "basis": "r_multiple",
+     "r_multiple": 2
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "take_profit basis=r_multiple",
+   "fill_model": "intraday_hl",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "stop_loss": {
+     "enabled": true,
+     "percent": 5
+    },
+    "take_profit": {
+     "enabled": true,
+     "basis": "r_multiple",
+     "r_multiple": 2
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "take_profit basis=r_multiple",
+   "fill_model": "candle_close",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": true,
+   "risk": {
+    "stop_loss": {
+     "enabled": true,
+     "percent": 5
+    },
+    "take_profit": {
+     "enabled": true,
+     "basis": "r_multiple",
+     "r_multiple": 2
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "take_profit basis=r_multiple",
+   "fill_model": "candle_close",
+   "engine": "rust",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "stop_loss": {
+     "enabled": true,
+     "percent": 5
+    },
+    "take_profit": {
+     "enabled": true,
+     "basis": "r_multiple",
+     "r_multiple": 2
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "time_stop max_bars",
+   "fill_model": "candle_close",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "time_stop": {
+     "enabled": true,
+     "max_bars": 20
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "time_stop max_bars",
+   "fill_model": "intraday_hl",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "time_stop": {
+     "enabled": true,
+     "max_bars": 20
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "time_stop max_bars",
+   "fill_model": "candle_close",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": true,
+   "risk": {
+    "time_stop": {
+     "enabled": true,
+     "max_bars": 20
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "time_stop max_bars",
+   "fill_model": "candle_close",
+   "engine": "rust",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "time_stop": {
+     "enabled": true,
+     "max_bars": 20
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "reentry_cooldown",
+   "fill_model": "candle_close",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "reentry_cooldown": {
+     "enabled": true,
+     "bars": 4,
+     "after": "loss_exit"
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "reentry_cooldown",
+   "fill_model": "intraday_hl",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "reentry_cooldown": {
+     "enabled": true,
+     "bars": 4,
+     "after": "loss_exit"
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "reentry_cooldown",
+   "fill_model": "candle_close",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": true,
+   "risk": {
+    "reentry_cooldown": {
+     "enabled": true,
+     "bars": 4,
+     "after": "loss_exit"
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "reentry_cooldown",
+   "fill_model": "candle_close",
+   "engine": "rust",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "reentry_cooldown": {
+     "enabled": true,
+     "bars": 4,
+     "after": "loss_exit"
+    }
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "max_scale_in_count",
+   "fill_model": "candle_close",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "max_scale_in_count": 2
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "max_scale_in_count",
+   "fill_model": "intraday_hl",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "max_scale_in_count": 2
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "max_scale_in_count",
+   "fill_model": "candle_close",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": true,
+   "risk": {
+    "max_scale_in_count": 2
+   },
+   "risk_rejects": true
+  },
+  {
+   "name": "max_scale_in_count",
+   "fill_model": "candle_close",
+   "engine": "rust",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "max_scale_in_count": 2
+   },
+   "risk_rejects": true
+  }
+ ]
 }

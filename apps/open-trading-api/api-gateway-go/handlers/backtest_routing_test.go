@@ -202,9 +202,10 @@ func TestB1FillModelRoutingMatrix(t *testing.T) {
 	}
 	var matrix struct {
 		Cases []struct {
-			FillModel *string `json:"fill_model"`
-			Engine    string  `json:"engine"`
-			GoRust    bool    `json:"go_rust"`
+			FillModel *string        `json:"fill_model"`
+			Engine    string         `json:"engine"`
+			GoRust    bool           `json:"go_rust"`
+			Risk      map[string]any `json:"risk"`
 		} `json:"cases"`
 	}
 	if err := json.Unmarshal(raw, &matrix); err != nil || len(matrix.Cases) == 0 {
@@ -215,9 +216,14 @@ func TestB1FillModelRoutingMatrix(t *testing.T) {
 		if c.FillModel != nil {
 			payload["fill_model"] = *c.FillModel
 		}
+		if c.Risk != nil {
+			risk, _ := json.Marshal(c.Risk) // JSON is valid YAML
+			payload["yaml_content"] = "version: '1.2'\nmetadata: {name: t}\nstrategy: {id: t, entry: {logic: AND, conditions: [{indicator: close, operator: greater_than, value: 1}]}}\nrisk: " + string(risk) + "\n"
+			delete(payload, "strategy_id")
+		}
 		body, _ := json.Marshal(payload)
 		if got := backtestUsesStageRuntime(body, nil); got != c.GoRust {
-			t.Fatalf("fill_model=%v engine=%q Rust=%v want=%v", c.FillModel, c.Engine, got, c.GoRust)
+			t.Fatalf("fill_model=%v engine=%q risk=%v Rust=%v want=%v", c.FillModel, c.Engine, c.Risk, got, c.GoRust)
 		}
 	}
 }
