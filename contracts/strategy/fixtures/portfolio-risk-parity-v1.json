@@ -345,9 +345,10 @@
     },
     {
      "equity": 10600000,
-     "peak_equity": 10500000,
-     "drawdown_pct": -0.9523809523809523,
-     "new_buy": "allow"
+     "peak_equity": 10600000,
+     "drawdown_pct": 0.0,
+     "new_buy": "allow",
+     "note": "신고점 갱신 → peak_equity 단조 상향, 낙폭 0%"
     }
    ]
   }
