@@ -192,3 +192,32 @@ func TestDynamicUniverseRoutesToRustAndRefusesLean(t *testing.T) {
 		t.Fatal("null dynamic_universe with engine=lean must pass")
 	}
 }
+
+// BT #80 B1: the matrix is shared with backtester/tests/test_b1_lean_routing.py so the
+// gateway and LEAN cannot drift apart on fill_model handling.
+func TestB1FillModelRoutingMatrix(t *testing.T) {
+	raw, err := os.ReadFile("../../backtester/tests/fixtures/b1_fill_model_routing_matrix.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var matrix struct {
+		Cases []struct {
+			FillModel *string `json:"fill_model"`
+			Engine    string  `json:"engine"`
+			GoRust    bool    `json:"go_rust"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &matrix); err != nil || len(matrix.Cases) == 0 {
+		t.Fatalf("matrix unreadable: %v", err)
+	}
+	for _, c := range matrix.Cases {
+		payload := map[string]any{"symbols": []string{"005930"}, "market": "kr", "interval": "1d", "strategy_id": "x", "engine": c.Engine}
+		if c.FillModel != nil {
+			payload["fill_model"] = *c.FillModel
+		}
+		body, _ := json.Marshal(payload)
+		if got := backtestUsesStageRuntime(body, nil); got != c.GoRust {
+			t.Fatalf("fill_model=%v engine=%q Rust=%v want=%v", c.FillModel, c.Engine, got, c.GoRust)
+		}
+	}
+}

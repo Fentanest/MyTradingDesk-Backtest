@@ -1,0 +1,17 @@
+{
+  "comment": "BT #80 B1: Go gateway (auto routing) and Python LEAN (explicit rejection) must agree on this matrix. Shared by backtest_routing_test.go and test_b1_lean_routing.py.",
+  "cases": [
+    {"fill_model": null,             "engine": "",     "go_rust": false, "lean_rejects": false},
+    {"fill_model": "",               "engine": "",     "go_rust": false, "lean_rejects": false},
+    {"fill_model": "candle_close",   "engine": "",     "go_rust": false, "lean_rejects": false},
+    {"fill_model": "next_bar_open",  "engine": "",     "go_rust": true,  "lean_rejects": true},
+    {"fill_model": "intraday_hl",    "engine": "",     "go_rust": true,  "lean_rejects": true},
+    {"fill_model": "order_book",     "engine": "",     "go_rust": true,  "lean_rejects": true},
+    {"fill_model": "candle_close",   "engine": "lean", "go_rust": false, "lean_rejects": false},
+    {"fill_model": "next_bar_open",  "engine": "lean", "go_rust": false, "lean_rejects": true},
+    {"fill_model": "intraday_hl",    "engine": "lean", "go_rust": false, "lean_rejects": true},
+    {"fill_model": "order_book",     "engine": "lean", "go_rust": false, "lean_rejects": true},
+    {"fill_model": "candle_close",   "engine": "rust", "go_rust": true,  "lean_rejects": false},
+    {"fill_model": "intraday_hl",    "engine": "rust", "go_rust": true,  "lean_rejects": true}
+  ]
+}
