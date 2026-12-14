@@ -395,7 +395,15 @@ pub(super) fn snapshot(root: &str, st: &UsUpdateState) -> Result<()> {
 /// only those coordinates against the canonical stored CSV once at run entry;
 /// a promoted `CompleteLs` coordinate is skipped by the candidate filter on
 /// later runs (and its isolated diagnostics are preserved).
-async fn reconcile_provider_empty_periods(root: &str, st: &mut UsUpdateState) -> Result<()> {
+async fn reconcile_provider_empty_periods(
+    root: &str,
+    st: &mut UsUpdateState,
+    legs: &[UpdateLeg],
+) -> Result<()> {
+    let current_leg_ids: HashSet<String> = legs
+        .iter()
+        .map(|leg| incremental::key(&incremental::normalized_legacy_leg(st, leg)))
+        .collect();
     let candidates: Vec<(String, UpdateLeg)> = st
         .isolated
         .iter()
@@ -435,12 +443,15 @@ async fn reconcile_provider_empty_periods(root: &str, st: &mut UsUpdateState) ->
         if !proof_ids.is_empty() {
             item.state.proof_ids = proof_ids;
         }
-        st.journal.settled.insert(id.clone(), true);
+        if current_leg_ids.contains(&id)
+            && st.journal.settled.insert(id.clone(), true) != Some(true)
+        {
+            st.done += 1;
+        }
         st.failed_legs.retain(|failed| failed != &id);
         promoted += 1;
     }
     if promoted > 0 {
-        st.done = st.journal.settled.values().filter(|settled| **settled).count();
         sync_isolated_summary(st);
     }
     Ok(())
@@ -505,7 +516,7 @@ pub(super) async fn run<E: Executor>(
             }
         }
     }
-    reconcile_provider_empty_periods(root, st).await?;
+    reconcile_provider_empty_periods(root, st, legs).await?;
     project(st, legs);
     snapshot(root, st)?;
     // The durable replacement contains every unfinished coordinate before old
@@ -1099,7 +1110,11 @@ mod bt138_tests {
         assert!(promoted.next_retry_at.is_none());
         assert_eq!(promoted.proof_ids, vec![PROOF.to_string()]);
         assert_eq!(st.unresolved_count, 3);
-        assert_eq!(st.done, 1);
+        // These are prior-campaign carried coordinates (not in `legs`): promotion
+        // must not pollute the new campaign journal or done count.
+        assert_eq!(st.done, 0);
+        assert!(!st.journal.settled.contains_key(&ids[0]));
+        assert!(st.journal.settled.is_empty());
         assert!(!st.failed_legs.contains(&ids[0]));
         for (index, error_class) in [
             (1usize, "provider_empty"),
@@ -1134,6 +1149,8 @@ mod bt138_tests {
         assert_eq!(still.resolved_at, resolved_at);
         assert_eq!(still.proof_ids, vec![PROOF.to_string()]);
         assert_eq!(reloaded.unresolved_count, 3);
+        assert_eq!(reloaded.done, 0);
+        assert!(!reloaded.journal.settled.contains_key(&ids[0]));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             crate::candle_csv::test_read_threads(&path_a).len(),
@@ -1147,5 +1164,63 @@ mod bt138_tests {
                 "{index}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bt138_reconcile_current_campaign_member_updates_journal_and_done() {
+        let dir = crate::test_temp::TestTempDir::new("bt138-current");
+        let root = dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+        let leg = period_leg(0);
+        let id = incremental::key(&leg);
+        let _path = write_by_id_row(&root, KEYS[0], "2026-03-02");
+        let mut st = UsUpdateState {
+            campaign_id: "bt138".into(),
+            target_date: "2026-03-06".into(),
+            period_only: true,
+            ..Default::default()
+        };
+        st.journal.campaign = st.campaign_id.clone();
+        st.journal.settled.insert(id.clone(), false);
+        st.isolated.insert(
+            id.clone(),
+            isolated_item(
+                &st,
+                &leg,
+                "provider_empty",
+                "ls_no_data_without_proof: no stored period rows in requested range",
+            ),
+        );
+        super::sync_isolated_summary(&mut st);
+        assert_eq!(st.unresolved_count, 1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let executor = NoProviderCalls {
+            calls: calls.clone(),
+        };
+        let mut budget = RunBudget::new(0);
+        let policy = incremental::Policy {
+            deadline: None,
+            delays: [std::time::Duration::ZERO; 2],
+        };
+        parallel_update::run(
+            &root,
+            &mut st,
+            std::slice::from_ref(&leg),
+            &[],
+            &executor,
+            &mut budget,
+            &policy,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            st.isolated[&id].state.coverage_state,
+            crate::candle_store::UpdateCoverageState::CompleteLs
+        );
+        assert_eq!(st.journal.settled.get(&id), Some(&true));
+        assert_eq!(st.done, 1);
+        assert_eq!(st.unresolved_count, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }
