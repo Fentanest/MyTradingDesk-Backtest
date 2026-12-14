@@ -387,7 +387,13 @@ async fn engine_main() -> i32 {
     // isolated), so this resumes only a process-interrupted campaign. A data gap
     // never pins the cursor; execution_settled and coverage_complete stay separate.
     let update_checkpoint = candle_store::current_update_progress(&state.data_root);
-    if ledger_writable && update_checkpoint.running {
+    // BT #131: a running checkpoint whose next scheduled fire already passed is a
+    // dead campaign; the scheduler's latest fire takes over instead of resuming it.
+    let kst_now = chrono::Utc::now().with_timezone(&util::kst_offset()).naive_local();
+    let expired = ledger_writable
+        && update_checkpoint.running
+        && candle_store::supersede_expired_checkpoint(&state.data_root, kst_now);
+    if ledger_writable && update_checkpoint.running && !expired {
         let venues = if update_checkpoint.venues.is_empty() {
             candle_store::default_update_venues()
         } else {

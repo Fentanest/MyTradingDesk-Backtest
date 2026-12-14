@@ -593,6 +593,13 @@ pub(super) async fn run<E: UpdateExecutor>(
         } else if collection_gate::paused(root) {
             stop = true;
             progress.stopped_because = "collectors_paused".into();
+        } else if let Some(reason) = super::update_yield_reason(root) {
+            // BT #131: a later fire asked this overdue run to yield. No new
+            // coordinate starts; running workers drain and the checkpoint is saved.
+            stop = true;
+            if progress.stopped_because.is_empty() {
+                progress.stopped_because = reason.into();
+            }
         }
         if timing.window.is_some_and(|w| tokio::time::Instant::from_std(started).elapsed() >= w) {
             stop = true;
@@ -704,6 +711,14 @@ pub(super) async fn run<E: UpdateExecutor>(
             if collection_gate::paused(root) {
                 stop = true;
                 progress.stopped_because = "collectors_paused".into();
+                pending.push_front(task);
+                break;
+            }
+            if let Some(reason) = super::update_yield_reason(root) {
+                stop = true;
+                if progress.stopped_because.is_empty() {
+                    progress.stopped_because = reason.into();
+                }
                 pending.push_front(task);
                 break;
             }

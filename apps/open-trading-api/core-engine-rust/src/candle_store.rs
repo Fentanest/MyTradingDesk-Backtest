@@ -120,6 +120,30 @@ fn mark_scheduled_done(data_root: &str, venue: &str, date: NaiveDate) {
     SCHEDULED_DONE.lock().unwrap().insert(key, date);
 }
 
+/// BT #131: lane name of the shared update-run lease (`backfill_util`).
+const UPDATE_LANE: &str = "kr";
+
+/// A pending takeover/yield request for the running KR update, as `stopped_because`.
+fn update_yield_reason(root: &str) -> Option<&'static str> {
+    crate::backfill_util::is_yield_requested(UPDATE_LANE, root).map(|reason| reason.stopped_because())
+}
+
+/// Boundary decision `NotExpected` for D (a proven closed day) drops that
+/// venue's D and minute coordinates. Any other decision (wait-calendar, forming,
+/// due, absent) keeps them: a missing calendar never blocks collection (DEGATE).
+fn drop_closed_daily_family(progress: &UpdateProgress, tasks: &mut Vec<UpdateTask>) {
+    tasks.retain(|task| {
+        !(is_daily_family(&task.period)
+            && matches!(
+                progress
+                    .boundary_plans
+                    .get(normalize_venue(&task.venue))
+                    .and_then(|plan| plan.decisions.get("D")),
+                Some(crate::candle_due::Decision::NotExpected { .. })
+            ))
+    });
+}
+
 pub(crate) mod collection_gate;
 pub(crate) mod common_engine;
 mod halt;
@@ -3864,6 +3888,10 @@ fn stop_update_preserving_progress(data_root: &str, progress: &mut UpdateProgres
     progress.running = false;
     progress.execution_settled = false;
     progress.coverage_complete = false;
+    if progress.stopped_because.starts_with("superseded") {
+        progress.retry_pending = true;
+        progress.current.clear();
+    }
     progress.updated_at = Utc::now().to_rfc3339();
     progress.finished_at = Some(progress.updated_at.clone());
     recompute_update_totals(progress);
@@ -4250,6 +4278,12 @@ async fn resume_retired_kr_minutes<E: UpdateExecutor>(
         if collection_gate::paused(root) || collection_gate::is_shutting_down(root) {
             break;
         }
+        if let Some(reason) = update_yield_reason(root) {
+            if progress.stopped_because.is_empty() {
+                progress.stopped_because = reason.into();
+            }
+            break;
+        }
         let mut checkpoint: UpdateProgress = serde_json::from_slice(&std::fs::read(&path)?)?;
         let (_, coordinate) = checkpoint.coordinates.first_key_value().context("empty minute carry checkpoint")?;
         let task = UpdateTask {
@@ -4562,6 +4596,12 @@ async fn run_one_update_task<E: UpdateExecutor>(
         if minute_ncnt(&task.period).is_some() && collection_gate::paused(data_root) {
             progress.stopped_because = "collectors_paused".into();
             return Ok(TaskDisposition::WindowDeferred);
+        }
+        if minute_ncnt(&task.period).is_some() {
+            if let Some(reason) = update_yield_reason(data_root) {
+                progress.stopped_because = reason.into();
+                return Ok(TaskDisposition::WindowDeferred);
+            }
         }
         if !kr_minute_leg_admitted(data_root, &task.venue, &task.code, &task.period) {
             retire_kr_minute(progress, &id);
@@ -5021,6 +5061,7 @@ async fn run_update_with_executor<E: UpdateExecutor>(
         timing,
         executor,
         &mut admitted,
+        None,
     )
     .await
 }
@@ -5090,6 +5131,7 @@ fn merge_same_day_venues(
     }
     plan.tasks
         .retain(|task| !matches!(task.period.as_str(), "W" | "M" | "Y") || task.catch_up.is_some());
+    drop_closed_daily_family(progress, &mut plan.tasks);
     let mut all: Vec<UpdateTask> = crate::candle_due::thaw_work(data_root, &progress.frozen_work_ref)?;
     let known: HashSet<String> = all.iter().map(|task| task.key.clone()).collect();
     all.extend(plan.tasks.into_iter().filter(|task| !known.contains(&task.key)));
@@ -5117,6 +5159,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
     timing: UpdateTiming,
     executor: &mut E,
     admitted: &mut bool,
+    scheduled_fire_date: Option<NaiveDate>,
 ) -> Result<UpdateProgress> {
     let _maintenance_writer = collection_gate::collector(data_root)?;
     let _ledger_permit = match runtime_write_after_contention(data_root).await {
@@ -5143,7 +5186,22 @@ async fn run_update_admitted<E: UpdateExecutor>(
     let policy_resume = previous.venues == requested_venues && previous.target_date == today
         && previous.coordinates.values().any(|state| state.minute_policy_execution.is_some()
             && kr_minute_leg_admitted(data_root, &state.venue, &state.symbol, &state.timeframe));
-    let resuming = previous.running || policy_resume
+    // BT #131: a scheduled fire never resumes a crashed campaign of an older
+    // target date; its next fire time passed, so the fire's own campaign takes
+    // over (checkpoint data is preserved below like any non-resuming start).
+    let stale_running = scheduled_fire_date.is_some_and(|fire| {
+        previous.running && parse_target_date(&previous.target_date).is_some_and(|target| target < fire)
+    });
+    let previous_superseded = previous.stopped_because.starts_with("superseded");
+    let superseded_record = crate::backfill_util::TakeoverRecord {
+        superseded_campaign_id: previous.campaign_id.clone(),
+        superseded_target_date: previous.target_date.clone(),
+        by_venue: requested_venues.join(","),
+        fire_date: scheduled_fire_date.map(|d| d.to_string()).unwrap_or_default(),
+        requested_at: now.to_rfc3339(),
+        completed_at: Some(now.to_rfc3339()),
+    };
+    let resuming = !stale_running && previous.running || policy_resume
         || (previous.stopped_because == "collectors_paused"
             && (previous.target_date == today
                 || previous.venues.iter().all(|venue| {
@@ -5212,6 +5270,13 @@ async fn run_update_admitted<E: UpdateExecutor>(
         progress.started_at = now.to_rfc3339();
         progress.errors = 0;
     }
+    if scheduled_fire_date.is_some() && !resuming && !same_day_merge {
+        if stale_running {
+            crate::backfill_util::record_completed_takeover(UPDATE_LANE, data_root, superseded_record);
+        } else if previous_superseded {
+            crate::backfill_util::complete_takeover(UPDATE_LANE, data_root, &now.to_rfc3339());
+        }
+    }
     progress.running = true;
     progress.execution_settled = false;
     progress.coverage_complete = false;
@@ -5240,6 +5305,16 @@ async fn run_update_admitted<E: UpdateExecutor>(
         progress.daily_targets.clear();
     }
 
+    // BT #131: register this run so a later fire can ask it to yield; dropping the
+    // lease (any return path) wakes the scheduler waiting for the update gate.
+    let _lease = crate::backfill_util::UpdateRunLease::acquire(
+        UPDATE_LANE,
+        data_root,
+        &progress.campaign_id,
+        parse_target_date(&progress.target_date),
+        &venues,
+        None,
+    );
     // New campaigns freeze the actual due task set before the first provider call.
     // Legacy interrupted checkpoints acquire their first snapshot here.
     if (!resuming && !same_day_merge) || progress.denominator.is_none() {
@@ -5348,6 +5423,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
         plan.tasks.retain(|task| {
             !matches!(task.period.as_str(), "W" | "M" | "Y") || task.catch_up.is_some()
         });
+        drop_closed_daily_family(&progress, &mut plan.tasks);
         if !plan.tasks.is_empty() {
             match crate::candle_due::listing_validity_hash(data_root, "kr") {
                 Ok(listing_validity_hash) => {
@@ -5491,6 +5567,10 @@ async fn run_update_admitted<E: UpdateExecutor>(
         if !progress.stopped_because.is_empty() {
             progress.running = false;
             progress.retry_pending = true;
+            if progress.stopped_because.starts_with("superseded") {
+                progress.execution_settled = false;
+                progress.coverage_complete = false;
+            }
             progress.current.clear();
             progress.updated_at = Utc::now().to_rfc3339();
             progress.finished_at = Some(progress.updated_at.clone());
@@ -5529,6 +5609,10 @@ async fn run_update_admitted<E: UpdateExecutor>(
             if collection_gate::paused(data_root) {
                 progress.stopped_because = "collectors_paused".into();
                 progress.retry_pending = true;
+                break;
+            }
+            if let Some(reason) = update_yield_reason(data_root) {
+                progress.stopped_because = reason.into();
                 break;
             }
             progress.current = task.key.clone();
@@ -5600,6 +5684,10 @@ async fn run_update_admitted<E: UpdateExecutor>(
                     progress.running = false;
                     progress.execution_settled = false;
                     progress.coverage_complete = false;
+                    if progress.stopped_because.starts_with("superseded") {
+                        progress.retry_pending = true;
+                        progress.current.clear();
+                    }
                     progress.updated_at = Utc::now().to_rfc3339();
                     progress.finished_at = Some(progress.updated_at.clone());
                     recompute_update_totals(&mut progress);
@@ -5622,6 +5710,11 @@ async fn run_update_admitted<E: UpdateExecutor>(
 
     if collection_gate::is_shutting_down(data_root) {
         save_update_progress(data_root, &progress)?;
+        return Ok(progress);
+    }
+
+    if progress.stopped_because.starts_with("superseded") {
+        stop_update_preserving_progress(data_root, &mut progress)?;
         return Ok(progress);
     }
 
@@ -5695,6 +5788,7 @@ async fn run_update(
         requested_periods,
         requested_throttle_ms,
         &mut admitted,
+        None,
     )
     .await;
 }
@@ -5705,6 +5799,7 @@ async fn run_update_tracked(
     requested_periods: Vec<String>,
     requested_throttle_ms: u64,
     admitted: &mut bool,
+    scheduled_fire_date: Option<NaiveDate>,
 ) -> Option<UpdateProgress> {
     // 시드 백필은 이 표시가 있는 동안 레그 경계에서 양보한다(PLAN-v0.3 NB1 규칙의 국장 판).
     let _regular = crate::backfill_util::RegularUpdateMark::new("kr", &state.data_root);
@@ -5724,6 +5819,7 @@ async fn run_update_tracked(
         timing,
         &mut executor,
         admitted,
+        scheduled_fire_date,
     )
     .await
     {
@@ -6028,17 +6124,40 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
                 // spawn_update no longer consults the backfill RUNNING lock, so a
                 // backfill does not block it (per-file locks inside merge_write).
                 let fire_date = boot_fire.take().unwrap_or_else(|| now_kst().date());
-                while scheduled_fire_tick(
-                    &state,
-                    &venue,
-                    &periods,
-                    throttle_ms,
-                    fire_date,
-                    now_kst(),
-                    (hh, mm),
-                ) {
-                    tokio::time::sleep(std::time::Duration::from_secs(SCHEDULED_RETRY_POLL_SECS))
-                        .await;
+                loop {
+                    // Enabled before the tick so a lease released in between is not missed.
+                    let released = crate::backfill_util::gate_released(UPDATE_LANE, &state.data_root);
+                    let released = released.notified();
+                    tokio::pin!(released);
+                    released.as_mut().enable();
+                    let step = scheduled_fire_step(
+                        &state,
+                        &venue,
+                        &periods,
+                        throttle_ms,
+                        fire_date,
+                        now_kst(),
+                        (hh, mm),
+                    );
+                    match step {
+                        FireStep::Stop => break,
+                        FireStep::Poll => {
+                            tokio::time::sleep(std::time::Duration::from_secs(SCHEDULED_RETRY_POLL_SECS)).await;
+                        }
+                        // An overdue run was asked to yield: start as soon as it
+                        // checkpoints and releases, not after the 300 s poll.
+                        FireStep::WaitRelease => {
+                            tokio::select! {
+                                _ = &mut released => {
+                                    for _ in 0..100 {
+                                        if !update_is_running() { break; }
+                                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                    }
+                                }
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(SCHEDULED_RETRY_POLL_SECS)) => {}
+                            }
+                        }
+                    }
                 }
                 // Past the next fire time, that fire takes over right away.
                 wait_for_fire = now_kst() < next_fire_after(fire_date, (hh, mm));
@@ -6068,8 +6187,14 @@ fn scheduled_boot_fire(
     // main.rs owns running-checkpoint recovery via spawn_update, which does not
     // mark scheduled completion. Boot polling here would start a second campaign
     // once that recovery releases UPDATE_RUNNING. Only drained runs belong here.
-    if progress.running || progress.stopped_because != "collectors_paused"
-        || !progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(venue))
+    // BT #131: an expired running checkpoint (zombie) or one a later fire made
+    // yield (`superseded`) leaves its date to the latest fire. Not venue-bound:
+    // every venue's fire missed with it.
+    let superseded = progress.stopped_because.starts_with("superseded")
+        || is_checkpoint_superseded_at(progress, now);
+    if !superseded
+        && (progress.running || progress.stopped_because != "collectors_paused"
+            || !progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(venue)))
     {
         return None;
     }
@@ -6080,6 +6205,39 @@ fn scheduled_boot_fire(
     (target <= latest).then_some(latest)
 }
 
+/// BT #131: a `running` checkpoint whose target date's next scheduled fire has
+/// already passed belongs to a dead process; it must not be resumed.
+pub fn is_checkpoint_superseded_at(progress: &UpdateProgress, now: chrono::NaiveDateTime) -> bool {
+    if !progress.running {
+        return false;
+    }
+    let Some(target) = parse_target_date(&progress.target_date) else { return false };
+    progress
+        .venues
+        .iter()
+        .map(|venue| next_fire_after(target, parse_hhmm(&venue_update_time(venue))))
+        .min()
+        .is_some_and(|next| now >= next)
+}
+
+/// Boot recovery: turn an expired `running` checkpoint into a resumable stopped
+/// one (completed coordinates, failures, coverage stay as saved). Returns true
+/// when it was converted, so the caller must not resume it.
+pub fn supersede_expired_checkpoint(data_root: &str, now: chrono::NaiveDateTime) -> bool {
+    let Ok(mut progress) = parallel_update::load(data_root) else { return false };
+    if !is_checkpoint_superseded_at(&progress, now) {
+        return false;
+    }
+    progress.stopped_because = "superseded:next_scheduled_fire".into();
+    match stop_update_preserving_progress(data_root, &mut progress) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::error!("candle daily update: expired checkpoint could not be superseded: {error:#}");
+            false
+        }
+    }
+}
+
 /// The venue's next scheduled fire after `fire_date`'s fire (KST).
 fn next_fire_after(fire_date: NaiveDate, (hh, mm): (u32, u32)) -> chrono::NaiveDateTime {
     (fire_date + Duration::days(1))
@@ -6087,9 +6245,20 @@ fn next_fire_after(fire_date: NaiveDate, (hh, mm): (u32, u32)) -> chrono::NaiveD
         .expect("valid fire time")
 }
 
+/// What the scheduler loop does after one poll.
+enum FireStep {
+    /// This fire is finished or its next fire time arrived.
+    Stop,
+    /// Poll again after the retry cadence.
+    Poll,
+    /// An overdue run was asked to yield; poll again when the gate is released.
+    WaitRelease,
+}
+
 /// One scheduler poll for the fire of `fire_date` at `fire_hm` KST. Returns false
 /// (stop polling) once that fire's scheduled update finished or the venue's next
 /// fire time arrived; from then on nothing starts for it and the next fire owns it.
+#[cfg(test)]
 fn scheduled_fire_tick(
     state: &Arc<EngineState>,
     venue: &str,
@@ -6099,21 +6268,70 @@ fn scheduled_fire_tick(
     now_kst: chrono::NaiveDateTime,
     fire_hm: (u32, u32),
 ) -> bool {
-    if scheduled_done(&state.data_root, venue, fire_date) {
-        return false;
+    !matches!(
+        scheduled_fire_step(state, venue, periods, throttle_ms, fire_date, now_kst, fire_hm),
+        FireStep::Stop
+    )
+}
+
+fn scheduled_fire_step(
+    state: &Arc<EngineState>,
+    venue: &str,
+    periods: &[String],
+    throttle_ms: u64,
+    fire_date: NaiveDate,
+    now_kst: chrono::NaiveDateTime,
+    fire_hm: (u32, u32),
+) -> FireStep {
+    let root = state.data_root.as_str();
+    let at = Utc::now().to_rfc3339();
+    let wake = collection_gate::changed(root);
+    if scheduled_done(root, venue, fire_date) {
+        return FireStep::Stop;
     }
     if now_kst >= next_fire_after(fire_date, fire_hm) {
         tracing::warn!(
             "candle daily update for {venue} ({fire_date}) did not finish before its next scheduled fire; that fire takes over"
         );
-        return false;
+        // The run still holding the gate is at most this fire's own date: overdue.
+        crate::backfill_util::request_overdue_takeover(
+            UPDATE_LANE, root, fire_date, true, venue, &at, Some(&wake),
+        );
+        return FireStep::Stop;
     }
-    if !collection_gate::paused(&state.data_root)
-        && spawn_scheduled_update(state.clone(), venue.to_string(), periods.to_vec(), throttle_ms, fire_date)
-    {
+    if collection_gate::paused(root) {
+        crate::backfill_util::record_deferred_fire(
+            UPDATE_LANE, root, venue, fire_date, "collectors_paused", &at,
+        );
+        return FireStep::Poll;
+    }
+    // Only a run of an OLDER target date yields; a same-day run keeps the gate.
+    let takeover = crate::backfill_util::request_overdue_takeover(
+        UPDATE_LANE, root, fire_date, false, venue, &at, Some(&wake),
+    );
+    if spawn_scheduled_update(state.clone(), venue.to_string(), periods.to_vec(), throttle_ms, fire_date) {
         tracing::info!("candle daily update for {venue}: scheduled run started");
+        crate::backfill_util::clear_deferred_fire(UPDATE_LANE, root, venue);
+        return FireStep::Poll;
     }
-    true
+    use crate::backfill_util::TakeoverRequest;
+    if matches!(takeover, TakeoverRequest::Requested | TakeoverRequest::AlreadyRequested) {
+        tracing::warn!(
+            "candle daily update for {venue} ({fire_date}): overdue run asked to checkpoint and yield"
+        );
+        crate::backfill_util::record_deferred_fire(
+            UPDATE_LANE, root, venue, fire_date, "preempting_overdue", &at,
+        );
+        FireStep::WaitRelease
+    } else {
+        tracing::warn!(
+            "candle daily update for {venue} ({fire_date}) deferred: the update gate is held; retrying"
+        );
+        crate::backfill_util::record_deferred_fire(
+            UPDATE_LANE, root, venue, fire_date, "gate_busy", &at,
+        );
+        FireStep::Poll
+    }
 }
 
 /// The scheduled run. Re-checks the day's marker while UPDATE_RUNNING is held (a
@@ -6132,8 +6350,10 @@ fn spawn_scheduled_update(
         }
         let mut admitted = false;
         let result =
-            run_update_tracked(&state, vec![venue.clone()], periods.clone(), throttle_ms, &mut admitted)
-                .await;
+            run_update_tracked(
+                &state, vec![venue.clone()], periods.clone(), throttle_ms, &mut admitted, Some(fire_date),
+            )
+            .await;
         // Only a returned, admitted result that is not drained, is this venue's
         // and covers the scheduled periods finishes the fire. An error (None)
         // is retried by the next poll, bounded by the 300 s cadence and the
@@ -6141,6 +6361,7 @@ fn spawn_scheduled_update(
         let finished = admitted
             && result.as_ref().is_some_and(|progress| {
                 progress.stopped_because != "collectors_paused"
+                    && !progress.stopped_because.starts_with("superseded")
                     && progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(&venue))
                     && periods.iter().all(|period| progress.periods.contains(period))
             });
@@ -6212,6 +6433,7 @@ mod update_checkpoint_tests {
     mod bt121_backfill;
     mod genbusy;
     mod bt68_throughput;
+    mod bt131_takeover_boundary;
     mod cal0c_target;
     mod cal0h_periods;
     mod fire_loss;

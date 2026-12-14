@@ -117,6 +117,284 @@ pub(crate) async fn yield_to_regular_update(lane: &str, root: &str, what: &str) 
     tracing::info!("{lane} candle {what}: 정기 갱신이 끝나 이어 간다");
 }
 
+// ---------------------------------------------------------------------------
+// BT #131 / #67: shared update-run lease (KR and US). One place records which
+// update run holds a lane's UPDATE_RUNNING flag, lets a later scheduled fire
+// request that an overdue (older-target) run yield, and exposes what the
+// scheduler deferred, so a fire is never lost silently. State is keyed by
+// (lane, canonical data root): parallel fixtures never see each other.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)] // slice budget is wired by BT #67 (US); KR uses Superseded only
+/// Why an active run is asked to stop starting new work and checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateYieldReason {
+    /// A later scheduled fire found this run's target date overdue.
+    Superseded { by_venue: String, fire_date: chrono::NaiveDate, requested_at: String },
+    /// The run used up its per-slice item/time budget (US daily_retries, #67).
+    SliceBudget { items_done: usize, elapsed_ms: u64 },
+}
+
+impl UpdateYieldReason {
+    /// `stopped_because` text. `superseded*` is recognised by ingestion observability.
+    pub(crate) fn stopped_because(&self) -> &'static str {
+        match self {
+            Self::Superseded { .. } => "superseded:next_scheduled_fire",
+            Self::SliceBudget { .. } => "slice_budget",
+        }
+    }
+}
+
+#[allow(dead_code)] // slice budget is wired by BT #67 (US); KR uses Superseded only
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UpdateSliceBudget {
+    pub max_items: Option<usize>,
+    pub max_duration: Option<std::time::Duration>,
+}
+
+#[allow(dead_code)] // slice budget is wired by BT #67 (US); KR uses Superseded only
+struct ActiveRun {
+    campaign_id: String,
+    target_date: Option<chrono::NaiveDate>,
+    venues: Vec<String>,
+    slice_budget: Option<UpdateSliceBudget>,
+    started: std::time::Instant,
+    yield_reason: Option<UpdateYieldReason>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub(crate) struct DeferredFire {
+    pub venue: String,
+    pub fire_date: String,
+    pub reason: String,
+    pub active_campaign_id: String,
+    pub active_target_date: String,
+    pub at: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub(crate) struct TakeoverRecord {
+    pub superseded_campaign_id: String,
+    pub superseded_target_date: String,
+    pub by_venue: String,
+    pub fire_date: String,
+    pub requested_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Default)]
+struct LaneState {
+    active: Option<ActiveRun>,
+    last_deferred: Option<DeferredFire>,
+    last_takeover: Option<TakeoverRecord>,
+    released: Arc<tokio::sync::Notify>,
+}
+
+static LEASES: OnceLock<Mutex<HashMap<String, LaneState>>> = OnceLock::new();
+
+fn with_lane<R>(lane: &str, root: &str, f: impl FnOnce(&mut LaneState) -> R) -> R {
+    let key = format!(
+        "{lane}|{}",
+        crate::candle_store::collection_gate::canonical_root_path(root).to_string_lossy()
+    );
+    let mut all = LEASES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(all.entry(key).or_default())
+}
+
+/// Notified whenever a run lease of this lane/root ends.
+pub(crate) fn gate_released(lane: &str, root: &str) -> Arc<tokio::sync::Notify> {
+    with_lane(lane, root, |s| s.released.clone())
+}
+
+/// RAII registration of the active run. Dropping it (finish, error, panic)
+/// removes the run and wakes anyone waiting for the lane's gate.
+pub(crate) struct UpdateRunLease {
+    lane: String,
+    root: String,
+}
+
+impl UpdateRunLease {
+    pub(crate) fn acquire(
+        lane: &str,
+        root: &str,
+        campaign_id: &str,
+        target_date: Option<chrono::NaiveDate>,
+        venues: &[String],
+        slice_budget: Option<UpdateSliceBudget>,
+    ) -> Self {
+        with_lane(lane, root, |s| {
+            s.active = Some(ActiveRun {
+                campaign_id: campaign_id.to_string(),
+                target_date,
+                venues: venues.to_vec(),
+                slice_budget,
+                started: std::time::Instant::now(),
+                yield_reason: None,
+            });
+        });
+        Self { lane: lane.to_string(), root: root.to_string() }
+    }
+
+    #[allow(dead_code)] // slice budget is wired by BT #67 (US); KR uses Superseded only
+    /// Checked at the same safe points as the pause gate: a takeover request wins,
+    /// then the slice budget (`items_done` counts items settled in this run).
+    pub(crate) fn should_yield(&self, items_done: usize) -> Option<UpdateYieldReason> {
+        with_lane(&self.lane, &self.root, |s| {
+            let active = s.active.as_ref()?;
+            if let Some(reason) = &active.yield_reason {
+                return Some(reason.clone());
+            }
+            let budget = active.slice_budget?;
+            let elapsed = active.started.elapsed();
+            let over_items = budget.max_items.is_some_and(|max| items_done >= max);
+            let over_time = budget.max_duration.is_some_and(|max| elapsed >= max);
+            if over_items || over_time {
+                Some(UpdateYieldReason::SliceBudget { items_done, elapsed_ms: elapsed.as_millis() as u64 })
+            } else {
+                None
+            }
+        })
+    }
+}
+
+impl Drop for UpdateRunLease {
+    fn drop(&mut self) {
+        let released = with_lane(&self.lane, &self.root, |s| {
+            s.active = None;
+            s.released.clone()
+        });
+        released.notify_waiters();
+    }
+}
+
+/// The takeover/yield request pending for the lane's active run, if any.
+pub(crate) fn is_yield_requested(lane: &str, root: &str) -> Option<UpdateYieldReason> {
+    with_lane(lane, root, |s| s.active.as_ref().and_then(|a| a.yield_reason.clone()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TakeoverRequest {
+    Requested,
+    AlreadyRequested,
+    /// The active run is not older than the fire; it keeps the gate.
+    NotOverdue,
+    /// Nothing registered holds the gate (admission, or a foreign holder).
+    NoActiveRun,
+}
+
+/// Latch a takeover when the active run's target date is older than `fire_date`
+/// (or equal to it when `inclusive`: the fire's own next fire time already passed).
+/// A same-day run is never preempted. `wake` interrupts the run's wait loop.
+pub(crate) fn request_overdue_takeover(
+    lane: &str,
+    root: &str,
+    fire_date: chrono::NaiveDate,
+    inclusive: bool,
+    by_venue: &str,
+    now_rfc3339: &str,
+    wake: Option<&tokio::sync::Notify>,
+) -> TakeoverRequest {
+    let outcome = with_lane(lane, root, |s| {
+        let Some(active) = s.active.as_mut() else { return TakeoverRequest::NoActiveRun };
+        let overdue = match active.target_date {
+            Some(target) => target < fire_date || (inclusive && target == fire_date),
+            None => false,
+        };
+        if !overdue {
+            return TakeoverRequest::NotOverdue;
+        }
+        if active.yield_reason.is_some() {
+            return TakeoverRequest::AlreadyRequested;
+        }
+        active.yield_reason = Some(UpdateYieldReason::Superseded {
+            by_venue: by_venue.to_string(),
+            fire_date,
+            requested_at: now_rfc3339.to_string(),
+        });
+        let record = TakeoverRecord {
+            superseded_campaign_id: active.campaign_id.clone(),
+            superseded_target_date: active.target_date.map(|d| d.to_string()).unwrap_or_default(),
+            by_venue: by_venue.to_string(),
+            fire_date: fire_date.to_string(),
+            requested_at: now_rfc3339.to_string(),
+            completed_at: None,
+        };
+        s.last_takeover = Some(record);
+        TakeoverRequest::Requested
+    });
+    if outcome == TakeoverRequest::Requested {
+        if let Some(wake) = wake {
+            wake.notify_waiters();
+        }
+    }
+    outcome
+}
+
+/// The new campaign that replaced a superseded/expired one has started.
+pub(crate) fn complete_takeover(lane: &str, root: &str, now_rfc3339: &str) {
+    with_lane(lane, root, |s| {
+        if let Some(record) = s.last_takeover.as_mut().filter(|r| r.completed_at.is_none()) {
+            record.completed_at = Some(now_rfc3339.to_string());
+        }
+    });
+}
+
+/// A takeover that needed no request (an expired crash checkpoint was replaced).
+pub(crate) fn record_completed_takeover(lane: &str, root: &str, record: TakeoverRecord) {
+    with_lane(lane, root, |s| s.last_takeover = Some(record));
+}
+
+/// A scheduled fire could not start. Recorded so it is never lost silently.
+pub(crate) fn record_deferred_fire(
+    lane: &str,
+    root: &str,
+    venue: &str,
+    fire_date: chrono::NaiveDate,
+    reason: &str,
+    now_rfc3339: &str,
+) {
+    with_lane(lane, root, |s| {
+        s.last_deferred = Some(DeferredFire {
+            venue: venue.to_string(),
+            fire_date: fire_date.to_string(),
+            reason: reason.to_string(),
+            active_campaign_id: s.active.as_ref().map(|a| a.campaign_id.clone()).unwrap_or_default(),
+            active_target_date: s
+                .active
+                .as_ref()
+                .and_then(|a| a.target_date)
+                .map(|d| d.to_string())
+                .unwrap_or_default(),
+            at: now_rfc3339.to_string(),
+        });
+    });
+}
+
+/// The venue's fire started: its earlier deferral no longer applies.
+pub(crate) fn clear_deferred_fire(lane: &str, root: &str, venue: &str) {
+    with_lane(lane, root, |s| {
+        if s.last_deferred.as_ref().is_some_and(|d| d.venue == venue) {
+            s.last_deferred = None;
+        }
+    });
+}
+
+pub(crate) fn scheduler_status(lane: &str, root: &str) -> serde_json::Value {
+    with_lane(lane, root, |s| {
+        serde_json::json!({
+            "last_deferred": s.last_deferred,
+            "last_takeover": s.last_takeover,
+            "takeover_requested": s.active.as_ref().is_some_and(|a| a.yield_reason.is_some()),
+            "active_campaign_id": s.active.as_ref().map(|a| a.campaign_id.clone()).unwrap_or_default(),
+            "active_target_date": s.active.as_ref().and_then(|a| a.target_date).map(|d| d.to_string()).unwrap_or_default(),
+            "active_venues": s.active.as_ref().map(|a| a.venues.clone()).unwrap_or_default(),
+        })
+    })
+}
+
 static FILE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
 
 /// Return (creating on first use) the async lock guarding one store file path.
@@ -320,6 +598,72 @@ pub fn parse_hhmm_or(s: &str, default: (u32, u32)) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn lease_superseded_only_for_older_target_and_clears_on_drop() {
+        let root = "bt131-unit-superseded";
+        let d = |day| chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        assert_eq!(
+            request_overdue_takeover("kr", root, d(14), false, "krx", "t", None),
+            TakeoverRequest::NoActiveRun
+        );
+        let lease = UpdateRunLease::acquire("kr", root, "c1", Some(d(13)), &["krx".into()], None);
+        assert_eq!(lease.should_yield(0), None);
+        // Same-day fire never preempts; the next-fire-passed form does.
+        assert_eq!(
+            request_overdue_takeover("kr", root, d(13), false, "nxt", "t", None),
+            TakeoverRequest::NotOverdue
+        );
+        assert_eq!(
+            request_overdue_takeover("kr", root, d(14), false, "krx", "t1", None),
+            TakeoverRequest::Requested
+        );
+        assert_eq!(
+            request_overdue_takeover("kr", root, d(14), false, "krx", "t2", None),
+            TakeoverRequest::AlreadyRequested
+        );
+        assert!(matches!(lease.should_yield(0), Some(UpdateYieldReason::Superseded { .. })));
+        assert!(is_yield_requested("us", root).is_none(), "lanes are isolated");
+        let status = scheduler_status("kr", root);
+        assert_eq!(status["takeover_requested"], true);
+        assert_eq!(status["last_takeover"]["superseded_campaign_id"], "c1");
+        drop(lease);
+        assert!(is_yield_requested("kr", root).is_none());
+        assert_eq!(scheduler_status("kr", root)["takeover_requested"], false);
+    }
+
+    #[test]
+    fn lease_slice_budget_yields_on_items_and_on_time() {
+        let root = "bt131-unit-slice";
+        let by_items = UpdateRunLease::acquire(
+            "us", root, "c", None, &[],
+            Some(UpdateSliceBudget { max_items: Some(3), max_duration: None }),
+        );
+        assert_eq!(by_items.should_yield(2), None);
+        assert!(matches!(by_items.should_yield(3), Some(UpdateYieldReason::SliceBudget { items_done: 3, .. })));
+        drop(by_items);
+        let by_time = UpdateRunLease::acquire(
+            "us", root, "c", None, &[],
+            Some(UpdateSliceBudget { max_items: None, max_duration: Some(std::time::Duration::ZERO) }),
+        );
+        assert!(matches!(by_time.should_yield(0), Some(UpdateYieldReason::SliceBudget { .. })));
+        assert_eq!(
+            by_time.should_yield(0).unwrap().stopped_because(),
+            "slice_budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn lease_drop_wakes_gate_waiters() {
+        let root = "bt131-unit-wake";
+        let lease = UpdateRunLease::acquire("kr", root, "c", None, &[], None);
+        let released = gate_released("kr", root);
+        let notified = released.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(lease);
+        tokio::time::timeout(std::time::Duration::from_secs(5), notified).await.expect("woken");
+    }
     use super::*;
     use serde::{Deserialize, Serialize};
 
