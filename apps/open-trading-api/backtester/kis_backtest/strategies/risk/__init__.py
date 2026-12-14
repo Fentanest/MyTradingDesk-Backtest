@@ -1,8 +1,5 @@
-"""리스크 관리 및 포지션 사이징
+"""리스크 관리 패키지.
 
-모든 전략에 공통으로 적용 가능한 리스크 관리 레이어.
+미사용 레거시 `PositionSizer`(가짜 켈리 상수)는 BT #81 R3 에서 제거했다. 실제 변동성 사이징은
+`strategy.position_sizing.basis: atr_risk` 와 `risk.volatility_target` 으로 Rust 재생 엔진이 실행한다.
 """
-
-from .position_sizer import PositionSizer, SizingMethod
-
-__all__ = ["PositionSizer", "SizingMethod"]

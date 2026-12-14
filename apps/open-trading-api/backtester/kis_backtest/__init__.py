@@ -39,7 +39,6 @@ from kis_backtest.strategies import (
     CompositeCondition,
     RiskManagement,
 )
-from kis_backtest.strategies.risk import PositionSizer, SizingMethod
 
 # 코드 생성
 from kis_backtest.codegen import LeanCodeGenerator, IndicatorValidator
@@ -112,8 +111,6 @@ __all__ = [
     "get_strategy",
     "get_all_strategies",
     "register",
-    "PositionSizer",
-    "SizingMethod",
     # Code Generation
     "LeanCodeGenerator",
     "IndicatorValidator",

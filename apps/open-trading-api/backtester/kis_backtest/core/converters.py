@@ -27,6 +27,7 @@ from kis_backtest.core.schema import (
     parse_indicators,
 )
 from kis_backtest.core.param_resolver import ParamResolver
+from kis_backtest.core.risk_policy import portfolio_risk_refusal
 
 if TYPE_CHECKING:
     from kis_backtest.strategies.base import BaseStrategy
@@ -527,7 +528,7 @@ def _convert_position_sizing(sizing, params=None, overrides=None) -> Optional["P
     value = resolved.get("value", value)
     schema = PositionSizingSchema(basis=str(basis), value=float(value))
     if schema.normalized_basis == "atr_risk":
-        raise ValueError("LEAN_PROTECT_LEDGER_UNSUPPORTED: strategy.position_sizing.basis=atr_risk (R3/R5a 실행 전, Rust 재생 엔진 사용)")
+        raise ValueError(portfolio_risk_refusal("strategy.position_sizing.basis=atr_risk"))
     if schema.normalized_basis is None:
         raise ValueError(
             f"알 수 없는 진입 크기 기준입니다: {basis} "

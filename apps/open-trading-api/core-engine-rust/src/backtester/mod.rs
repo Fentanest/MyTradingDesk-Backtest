@@ -16,6 +16,7 @@ mod job_manager;
 pub(crate) mod krx_tick;
 mod metrics;
 mod portfolio;
+mod portfolio_risk;
 pub mod dynamic_universe;
 pub(crate) mod report;
 pub(crate) mod provider_gaps;
@@ -30,6 +31,9 @@ pub(crate) use data_loader::prepare_bar_settlements;
 pub use engine::{run, run_with_series};
 pub(crate) use historical::{unsupported_reason as historical_unsupported_reason, validate_document as validate_historical_document};
 pub use job_manager::{CancelOutcome, JobStore};
+
+/// 여러 종목에 포트폴리오 위험 규칙을 쓰려면 단일 현금 풀이 필요하다는 안내(사용자에게 그대로 보인다).
+pub(crate) const PORTFOLIO_RISK_NEEDS_SHARED_CASH: &str = "여러 종목에 최대 동시 보유 종목 수·일/누적 손실 한도·최소 현금 유보·변동성 목표·ATR 위험 사이징을 쓰려면 자본 배분을 '공유 현금'으로 선택해 주세요. 균등 고정은 종목별로 자본을 나눠 쓰므로 이 한도를 지킬 수 없습니다.";
 
 /// 실행 취소로 봉 루프가 중단됐음을 알리는 오류 문자열.
 pub(crate) const BACKTEST_CANCELLED: &str = "BACKTEST_CANCELLED";
@@ -199,7 +203,8 @@ pub struct RunRequest {
     /// snapshot for every fill; missing depth means no fill, never fallback.
     pub fill_model: String,
     pub book_snapshots: BTreeMap<String, BTreeMap<String, HistoricalBookSnapshot>>,
-    /// equal_static (independent capital sleeves) | equal_rebalance.
+    /// equal_static (independent capital sleeves) | equal_rebalance | shared_cash
+    /// (one shared cash pool, no rebalancing — the only mode that can enforce portfolio risk limits).
     pub portfolio_allocation: String,
     pub rebalance_every_bars: Option<usize>,
     /// BT #82-B: when set, `symbols` is the candidate pool and the held universe

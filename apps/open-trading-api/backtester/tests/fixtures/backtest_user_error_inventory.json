@@ -4600,6 +4600,32 @@
     "lean:backtester/lean_backend/strategy_support.py:collect_lean_unsupported_strategy_features"
    ],
    "manual": true
+  },
+  {
+   "id": "BT-81R3-LEAN_PORTFOLIO_RISK_UNSUPPORTED-preflight",
+   "form": "passthrough:portfolio_risk_refusal",
+   "path": "preflight",
+   "reason": "LEAN_PORTFOLIO_RISK_UNSUPPORTED: risk.max_open_positions; 이 전략은 Rust 재생 엔진으로 실행하세요.",
+   "error_code": "LEAN_PORTFOLIO_RISK_UNSUPPORTED",
+   "message": "포트폴리오 위험 한도(최대 동시 보유 종목 수, 일일·누적 손실 한도, 최소 현금 유보, 변동성 목표), ATR 위험 사이징과 공유 현금 배분은 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/risk_policy.py:portfolio_risk_refusal",
+    "lean:backtester/lean_backend/service.py:validate_lean_market_context"
+   ],
+   "manual": true
+  },
+  {
+   "id": "BT-81R3-LEAN_PORTFOLIO_RISK_UNSUPPORTED-job",
+   "form": "passthrough:portfolio_risk_refusal",
+   "path": "job",
+   "reason": "LEAN_PORTFOLIO_RISK_UNSUPPORTED: risk.max_open_positions; 이 전략은 Rust 재생 엔진으로 실행하세요.",
+   "error_code": "LEAN_PORTFOLIO_RISK_UNSUPPORTED",
+   "message": "백테스트 실행 중 실패했습니다. 포트폴리오 위험 한도(최대 동시 보유 종목 수, 일일·누적 손실 한도, 최소 현금 유보, 변동성 목표), ATR 위험 사이징과 공유 현금 배분은 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/risk_policy.py:portfolio_risk_refusal",
+    "lean:backtester/lean_backend/service.py:validate_lean_market_context"
+   ],
+   "manual": true
   }
  ]
 }

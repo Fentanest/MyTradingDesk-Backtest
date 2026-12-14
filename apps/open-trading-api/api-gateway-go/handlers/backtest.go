@@ -102,7 +102,7 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 		Session        *string        `json:"session"`
 		Venue          string         `json:"venue"`
 		Interval       string         `json:"interval"`
-		// LEAN has no periodic-rebalance ledger; the Rust engine owns this choice.
+		// LEAN has no shared-cash ledger (periodic rebalance or portfolio risk limits); the Rust engine owns this choice.
 		PortfolioAllocation string `json:"portfolio_allocation"`
 		// LEAN fills at candle close only; other fill models are Rust-only (BT #80 B1).
 		FillModel string `json:"fill_model"`
@@ -116,7 +116,11 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 	case "rust":
 		return true
 	}
-	if strings.TrimSpace(req.PortfolioAllocation) == "equal_rebalance" || backtestDynamicUniverseRequested(body) {
+	switch strings.TrimSpace(req.PortfolioAllocation) {
+	case "equal_rebalance", "shared_cash":
+		return true
+	}
+	if backtestDynamicUniverseRequested(body) {
 		return true
 	}
 	if fm := strings.TrimSpace(req.FillModel); fm != "" && fm != "candle_close" {
