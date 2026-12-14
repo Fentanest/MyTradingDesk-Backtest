@@ -1087,7 +1087,7 @@ mod minute_reproducibility {
         };
         RuntimeGraphPlan {
             entrypoints: vec![], params: BTreeMap::new(), state_defaults: BTreeMap::new(),
-            risk: Default::default(), position_sizing: None,
+            risk: Default::default(), position_sizing: None, order: None,
             nodes: HashMap::from([("i".to_string(), node)]),
             incoming: HashMap::new(), outgoing: HashMap::new(),
         }

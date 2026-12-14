@@ -49,6 +49,8 @@ pub struct RuntimeGraphPlan {
     pub risk: RuntimeRiskSettings,
     /// 전략 기본 진입 크기. 없으면 종전대로 "살 수 있는 만큼 전부".
     pub position_sizing: Option<PositionSizingRule>,
+    /// O1: 전략 단위 지정가·스톱 주문 규칙. `None` = market(기존 동작 그대로).
+    pub order: Option<StrategyOrderRule>,
     pub nodes: HashMap<String, RuntimeGraphNode>,
     pub incoming: HashMap<String, Vec<RuntimeGraphEdge>>,
     pub outgoing: HashMap<String, Vec<RuntimeGraphEdge>>,
@@ -2025,6 +2027,7 @@ pub(crate) fn build_plan_with_entrypoints(
         // 전략 기본 진입 크기는 조립 뒤 `build_plan_from_strategy` 가 채운다 —
         // `build_plan` 은 그래프 조각만 알고 전략 문서를 모른다.
         position_sizing: None,
+        order: None,
         nodes: node_map,
         incoming,
         outgoing,
@@ -2501,6 +2504,61 @@ pub fn build_plan_from_builder_state(
     ))
 }
 
+/// O1: 지정가·스톱의 가격 오프셋.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OrderOffset { Pct(f64), Ticks(i64) }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StrategyOrderKind { Limit, Stop }
+
+/// O1: `strategy.order`(limit·stop). market·생략은 규칙이 없다(`None`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StrategyOrderRule {
+    pub kind: StrategyOrderKind,
+    pub offset: OrderOffset,
+    /// `time_in_force: DAY` 면 같은 거래일 안의 다음 봉으로 이월, 아니면(BAR) 다음 1봉만 유효.
+    pub day: bool,
+}
+
+/// O1: 직접 만든 `KisStrategy`도 파서와 같은 규칙으로 검사한다(조용히 market 으로 내리지 않는다).
+pub fn validate_strategy_order(strategy: &KisStrategy) -> Result<Option<StrategyOrderRule>, String> {
+    let Some(order) = strategy.strategy.order.as_ref() else { return Ok(None) };
+    let invalid = |field: &str| format!("ORDER_FIELD_INVALID: strategy.order.{field}");
+    let kind = order.order_type.as_deref().map(|v| v.trim().to_ascii_lowercase()).unwrap_or_else(|| "market".into());
+    let tif = order.time_in_force.as_deref().map(|v| v.trim().to_ascii_uppercase());
+    if let Some(pct) = order.offset_pct {
+        if !pct.is_finite() || !(-20.0..=20.0).contains(&pct) { return Err(invalid("offset_pct")); }
+    }
+    if let Some(ticks) = order.offset_ticks {
+        if !(-500..=500).contains(&ticks) { return Err(invalid("offset_ticks")); }
+    }
+    if tif.as_deref().is_some_and(|v| !matches!(v, "BAR" | "DAY")) { return Err(invalid("time_in_force")); }
+    let kind = match kind.as_str() {
+        "market" => {
+            if order.offset_pct.is_some() { return Err(invalid("offset_pct")); }
+            if order.offset_ticks.is_some() { return Err(invalid("offset_ticks")); }
+            if tif.is_some() { return Err(invalid("time_in_force")); }
+            return Ok(None);
+        }
+        "limit" => StrategyOrderKind::Limit,
+        "stop" => StrategyOrderKind::Stop,
+        _ => return Err(invalid("type")),
+    };
+    if order.offset_pct.is_some() && order.offset_ticks.is_some() { return Err(invalid("offset_ticks")); }
+    let offset = match (order.offset_pct, order.offset_ticks) {
+        (Some(pct), None) => OrderOffset::Pct(pct),
+        (None, Some(ticks)) => OrderOffset::Ticks(ticks),
+        _ => OrderOffset::Pct(0.0),
+    };
+    if kind == StrategyOrderKind::Stop {
+        let missing_or_zero = matches!(offset, OrderOffset::Pct(p) if p == 0.0) || matches!(offset, OrderOffset::Ticks(0));
+        if missing_or_zero {
+            return Err(invalid(if order.offset_ticks.is_some() { "offset_ticks" } else { "offset_pct" }));
+        }
+    }
+    Ok(Some(StrategyOrderRule { kind, offset, day: tif.as_deref() == Some("DAY") }))
+}
+
 /// 전략 문서의 `position_sizing` 을 검증해 진입 크기 규칙으로 바꾼다(#130).
 /// 생략·null 만 `None`(미지정, 주문 가능 전액)이다. 존재하는데 유효하지 않으면
 /// 조용히 `None` 으로 삼키지 않고 오류를 돌려준다.
@@ -2604,6 +2662,7 @@ fn apply_stage_entrypoints(
     let plan_edges = plan.incoming.values().flatten().cloned().collect::<Vec<_>>();
     validate_watch_bot_nodes(&plan.params, &entrypoints[0].trigger, &entrypoints, &nodes, &plan_edges, &plan.risk)?;
     let position_sizing = plan.position_sizing;
+    let order = plan.order;
     let rebuilt = build_plan_with_entrypoints(
         entrypoints[0].trigger.clone(),
         entrypoints,
@@ -2616,6 +2675,7 @@ fn apply_stage_entrypoints(
     .ok_or_else(|| "stage-builder graph has no runtime nodes".to_string())?;
     Ok(RuntimeGraphPlan {
         position_sizing,
+        order,
         ..rebuilt
     })
 }
@@ -2671,6 +2731,7 @@ pub fn build_plan_from_strategy(
     validate_strategy_risk_configs(strategy)?;
     let risk = collect_strategy_risk_settings(strategy)?;
     let sizing = validate_position_sizing(strategy)?;
+    let order = validate_strategy_order(strategy)?;
     if strategy.strategy.builder_mode.as_deref() == Some("stage_builder") {
         let mut plan = build_plan_from_legacy_strategy(strategy, &params, &state_defaults, &risk)?;
         if let Some(graph) = strategy.strategy.graph.as_ref() {
@@ -2680,6 +2741,7 @@ pub fn build_plan_from_strategy(
         }
         return Ok(plan.map(|mut plan| {
             plan.position_sizing = sizing;
+            plan.order = order;
             plan
         }));
     }
@@ -2687,6 +2749,7 @@ pub fn build_plan_from_strategy(
         return match build_plan_from_legacy_strategy(strategy, &params, &state_defaults, &risk) {
             Ok(plan) => Ok(plan.map(|mut plan| {
                 plan.position_sizing = sizing;
+                plan.order = order;
                 plan
             })),
             Err(message) => {
@@ -2780,6 +2843,7 @@ pub fn build_plan_from_strategy(
     )
     .map(|mut plan| {
         plan.position_sizing = sizing;
+        plan.order = order;
         plan
     }))
 }
@@ -2804,6 +2868,7 @@ mod tests {
                 state_defaults: BTreeMap::new(),
                 risk: RuntimeRiskSettings::default(),
                 position_sizing: None,
+                order: None,
                 nodes: HashMap::from([("ma".to_string(), node)]),
                 incoming: HashMap::new(),
                 outgoing: HashMap::new(),
@@ -2940,6 +3005,7 @@ mod tests {
                 state_defaults: BTreeMap::new(),
                 risk: RuntimeRiskSettings::default(),
                 position_sizing: None,
+                order: None,
                 nodes: HashMap::new(),
                 incoming: HashMap::new(),
                 outgoing: HashMap::new(),

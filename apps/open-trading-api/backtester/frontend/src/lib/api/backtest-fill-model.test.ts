@@ -40,3 +40,12 @@ test("Rust routing notice: non-default fill model or new risk rules in YAML", ()
   assert.equal(routesToRust("candle_close", "risk:\n  time_stop:\n    max_bars: 5\n"), true);
   assert.equal(routesToRust("candle_close", "risk:\n  max_scale_in_count: 2\n"), true);
 });
+
+test("Rust routing notice: strategy.order limit/stop only (market or omitted stays on the default path)", () => {
+  const doc = (order: string) => `version: "1.2"\nmetadata: {name: o}\nstrategy:\n  id: o\n${order}  entry: {logic: AND, conditions: []}\n`;
+  assert.equal(routesToRust("candle_close", doc("")), false);
+  assert.equal(routesToRust("candle_close", doc("  order: {type: market}\n")), false);
+  assert.equal(routesToRust("candle_close", doc("  order:\n    type: limit\n    offset_pct: -1\n")), true);
+  assert.equal(routesToRust("candle_close", doc("  order: {type: ' STOP ', offset_ticks: 2}\n")), true);
+  assert.equal(routesToRust("candle_close", "not: [valid"), false);
+});

@@ -163,6 +163,47 @@ export function positionSizingError(strategy: unknown): string | null {
   return null;
 }
 
+/**
+ * O1: `strategy.order` 검사. 생략·null 은 기존 시장가 그대로다. 대소문자·공백은 정규화한 값으로 판정한다.
+ * 오류는 `ORDER_FIELD_INVALID: strategy.order.<필드>`(Rust·Python 과 같은 규칙).
+ */
+export function strategyOrderError(strategy: unknown): string | null {
+  const order = record(strategy) ? strategy.order : undefined;
+  if (order === undefined || order === null) return null;
+  if (!record(order)) return "EXECUTION_TYPE_MISMATCH: strategy.order: expected mapping";
+  const fail = (field: string) => `ORDER_FIELD_INVALID: strategy.order.${field}`;
+  const has = (key: string) => key in order;
+  const text = (key: string, upper: boolean): string | null => {
+    const v = order[key];
+    return typeof v === "string" ? (upper ? v.trim().toUpperCase() : v.trim().toLowerCase()) : null;
+  };
+  const kind = has("type") ? text("type", false) : "market";
+  if (kind !== "market" && kind !== "limit" && kind !== "stop") return fail("type");
+  if (has("time_in_force") && !["BAR", "DAY"].includes(text("time_in_force", true) ?? "")) return fail("time_in_force");
+  const pct = order.offset_pct;
+  const ticks = order.offset_ticks;
+  if (has("offset_pct") && !(finiteNumber(pct) && pct >= -20 && pct <= 20)) return fail("offset_pct");
+  if (has("offset_ticks") && !(finiteNumber(ticks) && Number.isInteger(ticks) && ticks >= -500 && ticks <= 500)) return fail("offset_ticks");
+  if (kind === "market") {
+    for (const key of ["offset_pct", "offset_ticks", "time_in_force"]) if (has(key)) return fail(key);
+    return null;
+  }
+  if (has("offset_pct") && has("offset_ticks")) return fail("offset_ticks");
+  if (kind === "stop" && ((!has("offset_pct") && !has("offset_ticks")) || pct === 0 || ticks === 0)) {
+    return fail(has("offset_ticks") ? "offset_ticks" : "offset_pct");
+  }
+  return null;
+}
+
+/** O1: type·time_in_force 의 대소문자·공백을 정규형(`limit`·`DAY`)으로 맞춘다. 검사는 strategyOrderError. */
+function normalizeStrategyOrder(strategy: ObjectValue): void {
+  const order = strategy.order;
+  if (!record(order)) return;
+  knownKeys(order, "type offset_pct offset_ticks time_in_force", "strategy.order");
+  if (typeof order.type === "string") order.type = order.type.trim().toLowerCase();
+  if (typeof order.time_in_force === "string") order.time_in_force = order.time_in_force.trim().toUpperCase();
+}
+
 /** S1 확장 기준(atr·r_multiple). 별칭 표(defaults.json) 밖이라 따로 본다. break_even 은 허용하지 않는다. */
 function extendedBasis(block: string, basis: unknown): "atr" | "r_multiple" | null {
   const key = typeof basis === "string" ? basis.trim().toLowerCase() : null;
@@ -226,7 +267,7 @@ export function graphRiskNodeError(doc: KisStrategyFile): string | null {
 /** 가져오기의 교차 검사 단계(구조 검사 뒤): RISK_FIELD_INVALID → STATE_SEMANTICS_UNRESOLVED → sizing·risk 필수·그래프 짝. */
 export function validateDocumentSemantics(doc: KisStrategyFile): void {
   const error = riskFieldError(doc.risk) ?? stateSemanticsError(doc.strategy)
-    ?? positionSizingError(doc.strategy) ?? riskBlockRequiredError(doc.risk) ?? graphRiskNodeError(doc);
+    ?? positionSizingError(doc.strategy) ?? strategyOrderError(doc.strategy) ?? riskBlockRequiredError(doc.risk) ?? graphRiskNodeError(doc);
   if (error) throw new Error(error);
 }
 
@@ -376,8 +417,9 @@ export function normalizeDocument(doc: KisStrategyFile): KisStrategyFile {
   legacy_risk_key_rejection(doc.risk);
   knownKeys(doc, "version metadata strategy risk watch_bot ui", "document");
   const strategy = doc.strategy;
-  knownKeys(strategy, "id category version builder_mode position_sizing param_groups params state graph indicators candlesticks entry trading exit", "strategy");
+  knownKeys(strategy, "id category version builder_mode position_sizing order param_groups params state graph indicators candlesticks entry trading exit", "strategy");
   knownKeys(strategy.position_sizing, "basis value fixed_cash", "strategy.position_sizing");
+  normalizeStrategyOrder(strategy as unknown as ObjectValue);
   // legacy scalar param 정의 → {default}. 옛 risk 키 검사 뒤 구조 단계에서 한다(계약 「검사 순서·첫 오류」).
   mappingField(strategy.params, "strategy.params");
   for (const [name, value] of Object.entries(strategy.params || {})) {

@@ -123,6 +123,13 @@ export interface KisStrategyFile {
     // 느슨한 string 이다 — 손으로 쓴 YAML 에 `capital_pct` 같은 별칭이 올 수
     // 있고, 유니온으로 좁히면 유효한 파일을 타입에서 거부하게 된다.
     position_sizing?: { basis?: string; value?: number; fixed_cash?: number };
+    /** O1: 전략 단위 주문 유형. 생략 = market. */
+    order?: {
+      type?: "market" | "limit" | "stop";
+      offset_pct?: number;
+      offset_ticks?: number;
+      time_in_force?: "BAR" | "DAY";
+    };
     param_groups?:
       | Array<{
           id: string;

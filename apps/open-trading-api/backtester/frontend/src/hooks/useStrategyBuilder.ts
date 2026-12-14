@@ -18,6 +18,7 @@ import type {
   BuilderMetadata,
   PositionSizing,
   RiskManagement,
+  StrategyOrderConfig,
   YamlStrategy,
 } from "@/generated/frontend-shared/strategy/builder-types";
 import { getIndicatorById, CANDLESTICK_PATTERNS } from "@/generated/frontend-shared/strategy/constants";
@@ -25,7 +26,7 @@ import { createInitialAlgorithmState, ensureAlgorithmState } from "@/generated/f
 import { setGraphTriggers as updateGraphTriggers } from "@/generated/frontend-shared/strategy/runtimeSupport";
 import { buildYamlStrategy, serializeYamlStrategy } from "@/generated/frontend-shared/strategy/yamlSerializer";
 import { movingAverageValidationErrors } from "@/generated/frontend-shared/strategy/movingAverageValidation";
-import { riskManagementErrors } from "@/generated/frontend-shared/strategy/riskValidation";
+import { riskManagementErrors, strategyOrderErrors } from "@/generated/frontend-shared/strategy/riskValidation";
 import { applyConditionUpdate, filterConditionsDeep, hasAnyCondition, stripNestedStageActions } from "@/lib/strategy-editor/conditionGroupHelpers";
 
 // 캔들스틱 패턴 ID Set (빠른 lookup)
@@ -832,6 +833,12 @@ export function builderReducer(state: BuilderState, action: BuilderAction | Buil
     case "SET_MAX_POSITION_SIZE":
       return { ...state, maxPositionSize: action.payload };
 
+    case "SET_STRATEGY_ORDER": {
+      // 시장가(기본)는 키를 만들지 않는다 — 기존 전략 YAML 은 바이트 그대로다.
+      const { strategyOrder: _previous, ...rest } = state;
+      return action.payload ? { ...rest, strategyOrder: action.payload } : rest;
+    }
+
     case "SET_WATCH_BOT": {
       const { signalTimeframe: _previous, ...rest } = state;
       const signalTimeframe = action.payload?.signal_timeframe;
@@ -1061,6 +1068,10 @@ export function useStrategyBuilder(initialState?: BuilderState, onRiskNotice?: (
     dispatch({ type: "SET_POSITION_SIZING", payload: updates });
   }, []);
 
+  const setStrategyOrder = useCallback((value: StrategyOrderConfig | undefined) => {
+    dispatch({ type: "SET_STRATEGY_ORDER", payload: value });
+  }, []);
+
   const setMaxPositionSize = useCallback((value: number | undefined) => {
     dispatch({ type: "SET_MAX_POSITION_SIZE", payload: value });
   }, []);
@@ -1102,6 +1113,8 @@ export function useStrategyBuilder(initialState?: BuilderState, onRiskNotice?: (
   // 실제 출력될 risk(꺼진 블록의 가져온 값 포함)로 검사 — 저장·내보내기 공통.
   const riskErrors = useMemo(() => riskManagementErrors(state.risk, toYaml.risk), [state.risk, toYaml]);
 
+  const orderErrors = useMemo(() => strategyOrderErrors(state.strategyOrder), [state.strategyOrder]);
+
   const validationErrors = useMemo((): string[] => {
     const errors: string[] = [];
     if (!state.metadata.name.trim()) {
@@ -1114,9 +1127,9 @@ export function useStrategyBuilder(initialState?: BuilderState, onRiskNotice?: (
     if (!hasAnyCondition(state.exit)) {
       errors.push("청산 조건을 추가하세요");
     }
-    errors.push(...riskErrors);
+    errors.push(...riskErrors, ...orderErrors);
     return [...errors, ...movingAverageValidationErrors(state)];
-  }, [riskErrors, state]);
+  }, [orderErrors, riskErrors, state]);
 
   const isValid = validationErrors.length === 0;
 
@@ -1204,6 +1217,7 @@ export function useStrategyBuilder(initialState?: BuilderState, onRiskNotice?: (
     setRisk,
     setPositionSizing,
     setMaxPositionSize,
+    setStrategyOrder,
     setWatchBot,
     setGraphTriggers,
     // State
@@ -1212,6 +1226,7 @@ export function useStrategyBuilder(initialState?: BuilderState, onRiskNotice?: (
     // YAML
     toYaml,
     riskErrors,
+    orderErrors,
     toYamlString,
     executableLegacy: {
       indicators: state.indicators,

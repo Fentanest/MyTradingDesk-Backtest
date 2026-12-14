@@ -1,3 +1,4 @@
+import yaml from "js-yaml";
 import type { BacktestFillModel } from "@/types/backtest";
 
 export interface FillModelOption {
@@ -42,9 +43,20 @@ export function fillModelResultLabel(value: string | null | undefined): string |
   return FILL_MODEL_OPTIONS.find((option) => option.value === value)?.resultLabel ?? null;
 }
 
-/** 종가 체결이 아니거나 활성 YAML 이 S1/S2 신규 리스크 규칙을 쓰면 LEAN 이 아닌 Rust 로 간다. */
+/** 종가 체결이 아니거나 활성 YAML 이 S1/S2 신규 리스크 규칙·O1 지정가/스톱 주문 유형을 쓰면 LEAN 이 아닌 Rust 로 간다. */
 export function routesToRust(fillModel: BacktestFillModel, activeYaml?: string | null): boolean {
-  return fillModel !== "candle_close" || yamlUsesNewRiskRules(activeYaml);
+  return fillModel !== "candle_close" || yamlUsesNewRiskRules(activeYaml) || yamlUsesStrategyOrderType(activeYaml);
+}
+
+function yamlUsesStrategyOrderType(yamlText?: string | null): boolean {
+  if (!yamlText || !/\border\s*:/.test(yamlText)) return false;
+  try {
+    const order = (yaml.load(yamlText) as { strategy?: { order?: { type?: unknown } } } | null)?.strategy?.order;
+    const kind = typeof order?.type === "string" ? order.type.trim().toLowerCase() : "";
+    return kind === "limit" || kind === "stop";
+  } catch {
+    return false; // 문법 오류는 실행 전 검사가 알려 준다. 안내 문구만 건너뛴다.
+  }
 }
 
 const NEW_RISK_PATTERNS = [

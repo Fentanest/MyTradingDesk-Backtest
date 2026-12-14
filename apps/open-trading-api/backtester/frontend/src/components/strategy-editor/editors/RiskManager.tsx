@@ -8,19 +8,28 @@ import type {
   PositionSizing,
   PositionSizingBasis,
   RiskManagement,
+  StrategyOrderConfig,
 } from "@/generated/frontend-shared/strategy/builder-types";
+import { strategyOrderBacktestOnlyNotice } from "@/generated/frontend-shared/strategy/riskValidation";
 import {
   TAKE_PROFIT_NEEDS_STOP_LOSS_MESSAGE,
   setAtrField,
   setStopLossBasis,
+  setStrategyOrderOffset,
+  setStrategyOrderTimeInForce,
+  setStrategyOrderType,
   setTakeProfitBasis,
   setTimeStopLimit,
   setTrailingBasis,
+  strategyOrderOffsetModeOf,
+  strategyOrderTypeOf,
   takeProfitBasisOf,
   takeProfitNeedsStopLoss,
   trailingBasisOf,
   updateReentryCooldown,
   type StopLossBasisChoice,
+  type StrategyOrderOffsetMode,
+  type StrategyOrderTypeChoice,
   type TakeProfitBasisChoice,
   type TrailingBasisChoice,
 } from "@/lib/strategy-editor/risk-rule-edit";
@@ -50,7 +59,28 @@ interface RiskManagerProps {
   /** YAML watch_bot (signal_timeframe · execution_costs). time_window 는 진입 시간대·시간 청산 칸이 맡는다. */
   watchBot?: KisStrategyFile["watch_bot"];
   onWatchBotChange?: (value: KisStrategyFile["watch_bot"]) => void;
+  /** YAML strategy.order (O1). undefined = 시장가(기본, 키 없음). */
+  strategyOrder?: StrategyOrderConfig;
+  onStrategyOrderChange?: (value: StrategyOrderConfig | undefined) => void;
+  /** 주문 유형 입력의 계약 오류(useStrategyBuilder.orderErrors). */
+  orderErrors?: string[];
 }
+
+const ORDER_TYPE_OPTIONS: { value: StrategyOrderTypeChoice; label: string; hint: string }[] = [
+  { value: "market", label: "시장가 (기본)", hint: "주문 유형을 적지 않습니다. 기존 전략과 같은 방식으로 체결합니다." },
+  { value: "limit", label: "지정가", hint: "신호 봉 종가에 오프셋을 더한 가격 이하(매수)·이상(매도)에서만 다음 봉부터 체결합니다." },
+  { value: "stop", label: "스톱", hint: "신호 봉 종가에 오프셋을 더한 가격을 돌파(매수는 위로, 매도는 아래로)하면 체결합니다." },
+];
+
+const ORDER_OFFSET_OPTIONS: { value: StrategyOrderOffsetMode; label: string; hint: string }[] = [
+  { value: "pct", label: "% 오프셋", hint: "신호 봉 종가의 ±% 만큼 떨어진 가격입니다(-20~20)." },
+  { value: "ticks", label: "틱 오프셋", hint: "호가 단위 ±N틱만큼 떨어진 가격입니다(-500~500, 정수)." },
+];
+
+const ORDER_TIF_OPTIONS: { value: "BAR" | "DAY"; label: string; hint: string }[] = [
+  { value: "BAR", label: "다음 1봉 (BAR)", hint: "신호 다음 1봉 안에 체결되지 않으면 취소합니다." },
+  { value: "DAY", label: "당일 (DAY)", hint: "같은 거래일 안의 다음 봉들로 이월하고, 거래일이 바뀌면 취소합니다." },
+];
 
 /** 손절 기준 — 같은 5%라도 재는 대상이 완전히 다르다. */
 const STOP_LOSS_BASIS_OPTIONS: {
@@ -134,7 +164,13 @@ export function RiskManager({
   onMaxPositionSizeChange,
   watchBot,
   onWatchBotChange,
+  strategyOrder,
+  onStrategyOrderChange,
+  orderErrors = [],
 }: RiskManagerProps) {
+  const orderType = strategyOrderTypeOf(strategyOrder);
+  const orderOffsetMode = strategyOrderOffsetModeOf(strategyOrder);
+  const orderNotice = strategyOrderBacktestOnlyNotice(strategyOrder);
   const sizing = positionSizing ?? DEFAULT_POSITION_SIZING;
   const updateWatchBot = (updates: Partial<WatchBotConfig>) => {
     if (!onWatchBotChange) return;
@@ -895,6 +931,60 @@ export function RiskManager({
             ))}
           </div>
         </RuleCard>
+      ) : null}
+
+      {onStrategyOrderChange ? (
+        <RuleCard
+          id="strategy-order"
+          icon={<Repeat className="w-4 h-4" />}
+          title="전략 주문 유형 (선택)"
+          description="진입·청산 신호를 어떤 주문으로 낼지 정합니다. 시장가(기본)는 YAML 에 아무것도 적지 않습니다. 손절·보호 청산은 이 설정과 무관하게 즉시 나갑니다."
+          enabled={orderType !== "market"}
+          onToggle={() => onStrategyOrderChange(setStrategyOrderType(strategyOrder, orderType === "market" ? "limit" : "market"))}
+          color="sky"
+        >
+          <div className="space-y-3">
+            <BasisButtons
+              legend="주문 유형"
+              options={ORDER_TYPE_OPTIONS}
+              value={orderType}
+              onSelect={(value) => onStrategyOrderChange(setStrategyOrderType(strategyOrder, value))}
+            />
+            <BasisButtons
+              legend="오프셋 방식"
+              options={ORDER_OFFSET_OPTIONS}
+              value={orderOffsetMode}
+              onSelect={(mode) => onStrategyOrderChange(setStrategyOrderOffset(strategyOrder, mode, mode === "pct" ? (strategyOrder?.offset_ticks ?? null) : (strategyOrder?.offset_pct ?? null)))}
+            />
+            <OptionalNumericField
+              label={orderOffsetMode === "pct" ? "가격 오프셋 (%)" : "가격 오프셋 (틱)"}
+              hint={orderType === "stop" ? "스톱은 0이 아닌 오프셋이 필요합니다." : "비우면 0(신호 봉 종가)입니다."}
+              value={(orderOffsetMode === "pct" ? strategyOrder?.offset_pct : strategyOrder?.offset_ticks) ?? null}
+              min={orderOffsetMode === "pct" ? -20 : -500}
+              max={orderOffsetMode === "pct" ? 20 : 500}
+              step={orderOffsetMode === "pct" ? 0.1 : 1}
+              suffix={orderOffsetMode === "pct" ? "%" : "틱"}
+              onChange={(value) => onStrategyOrderChange(setStrategyOrderOffset(strategyOrder, orderOffsetMode, value))}
+            />
+            <BasisButtons
+              legend="유효기간"
+              options={ORDER_TIF_OPTIONS}
+              value={strategyOrder?.time_in_force ?? "BAR"}
+              onSelect={(value) => onStrategyOrderChange(setStrategyOrderTimeInForce(strategyOrder, value))}
+            />
+            {orderNotice ? (
+              <p role="note" className="rounded border border-amber-300 bg-amber-50 px-2 py-1 text-xs text-amber-800">{orderNotice}</p>
+            ) : null}
+          </div>
+        </RuleCard>
+      ) : null}
+
+      {orderErrors.length > 0 ? (
+        <div role="alert" className="rounded border border-[color-mix(in_srgb,var(--ds-warning)_45%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-warning)_10%,var(--ds-surface))] px-3 py-2 text-xs text-[var(--ds-ink-secondary)]">
+          {orderErrors.map((message) => (
+            <p key={message}>{message}</p>
+          ))}
+        </div>
       ) : null}
 
       {riskErrors.length > 0 ? (

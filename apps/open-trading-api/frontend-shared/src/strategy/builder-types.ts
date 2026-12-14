@@ -311,6 +311,18 @@ export interface PositionSizing {
   declaredValue?: number;
 }
 
+/**
+ * BT #80 O1: 전략 단위 주문 유형(YAML `strategy.order`). 없으면(undefined) 시장가이고 직렬화에서
+ * 키가 생기지 않아 기존 전략 YAML 은 바이트 그대로다. WTS 워치봇은 `limit`+`DAY`+`offset_pct` 만
+ * 실행하고 `stop`·`BAR`·`offset_ticks` 는 활성화 시점에 거절한다(백테스트 전용).
+ */
+export interface StrategyOrderConfig {
+  type?: "market" | "limit" | "stop";
+  offset_pct?: number;
+  offset_ticks?: number;
+  time_in_force?: "BAR" | "DAY";
+}
+
 export interface RiskManagement {
   stopLoss: StopLossRule;
   takeProfit: RiskPercentRule;
@@ -440,6 +452,8 @@ export interface BuilderState {
   /** Existing YAML watch_bot.signal_timeframe; validation context only. */
   signalTimeframe?: string;
   strategyVersion?: number;
+  /** O1: `strategy.order` 원형. undefined = 시장가(키 미생성). */
+  strategyOrder?: StrategyOrderConfig;
   stateScope?: "per_symbol" | "strategy";
   watchBot?: KisStrategyFile["watch_bot"];
   metadataExtras?: Record<string, unknown>;
@@ -642,6 +656,7 @@ export interface YamlStrategy {
     version?: number;
     builder_mode?: "algorithm_graph" | "stage_builder";
     position_sizing?: YamlPositionSizing;
+    order?: StrategyOrderConfig;
     param_groups?: YamlParamGroup[] | Record<string, YamlParamGroupMapValue>;
     params?: Record<string, YamlRuntimeParam>;
     state?: {
@@ -700,6 +715,7 @@ export type BuilderAction =
   | { type: "SET_RISK"; payload: Partial<RiskManagement> }
   | { type: "SET_POSITION_SIZING"; payload: Partial<PositionSizing> }
   | { type: "SET_MAX_POSITION_SIZE"; payload: number | undefined }
+  | { type: "SET_STRATEGY_ORDER"; payload: StrategyOrderConfig | undefined }
   | { type: "SET_WATCH_BOT"; payload: KisStrategyFile["watch_bot"] }
   | { type: "SET_GRAPH_TRIGGERS"; payload: BuilderGraphTrigger[] }
   | { type: "AUTO_GENERATE_CONDITIONS"; payload: { entry: BuilderCondition[]; exit: BuilderCondition[] } }

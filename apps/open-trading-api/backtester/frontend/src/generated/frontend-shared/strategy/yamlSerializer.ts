@@ -242,6 +242,7 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
       version: state.strategyVersion,
       builder_mode: state.algorithm.builderMode,
       position_sizing: serializePositionSizing(state.positionSizing),
+      order: state.strategyOrder,
       param_groups:
         state.algorithm.paramGroups.length > 0
           ? state.paramGroupsAsMap

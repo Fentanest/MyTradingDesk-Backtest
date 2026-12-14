@@ -303,6 +303,8 @@ class StrategyConfig(ExecutionModel):
         default=None,
         description="진입 크기 규칙(전략 기본값)"
     )
+    # O1: 전략 단위 주문 유형. 원값 보존, 값 검사는 normalize_strategy_order(ORDER_FIELD_INVALID).
+    order: dict[str, Any] | None = None
 
     version: int | None = None
     builder_mode: str | None = None

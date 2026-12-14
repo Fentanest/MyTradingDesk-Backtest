@@ -251,7 +251,7 @@ mod tests {
                 stop_loss_pct: Some(5.0),
                 ..Default::default()
             },
-            position_sizing: None,
+            position_sizing: None, order: None,
             nodes: nodes
                 .into_iter()
                 .map(|node| (node.id.clone(), node))

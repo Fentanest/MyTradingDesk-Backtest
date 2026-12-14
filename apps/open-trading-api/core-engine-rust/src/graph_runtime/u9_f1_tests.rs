@@ -16,6 +16,7 @@ fn plan(nodes: Vec<RuntimeGraphNode>) -> RuntimeGraphPlan {
         state_defaults: BTreeMap::new(),
         risk: Default::default(),
         position_sizing: None,
+        order: None,
         nodes: nodes.into_iter().map(|n| (n.id.clone(), n)).collect(),
         incoming: HashMap::new(),
         outgoing: HashMap::new(),

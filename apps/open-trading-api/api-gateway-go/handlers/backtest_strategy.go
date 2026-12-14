@@ -191,11 +191,20 @@ func leanUnsupportedRisk(source string) bool {
 	return doc.Risk["max_scale_in_count"] != nil
 }
 
+// strategyOrderNeedsRust is true for a limit/stop strategy.order (BT #80 O1). LEAN fills at the signal
+// bar close only, so the order-type simulation is Rust-only; omitted or market keeps the existing routing.
+func strategyOrderNeedsRust(s map[string]any) bool {
+	order, _ := s["order"].(map[string]any)
+	kind, _ := order["type"].(string)
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	return kind != "" && kind != "market"
+}
+
 // Preserve automatic routing preferences separately from LEAN capability: stage
 // and scoped strategies still prefer Rust, even when LEAN accepts them explicitly.
 func hasStageMarkers(source string, overrides ...map[string]any) bool {
 	s := backtestStrategy(source)
-	if leanUnsupportedStrategy(s, overrides...) || s["builder_mode"] == "stage_builder" || leanUnsupportedRisk(source) {
+	if leanUnsupportedStrategy(s, overrides...) || s["builder_mode"] == "stage_builder" || leanUnsupportedRisk(source) || strategyOrderNeedsRust(s) {
 		return true
 	}
 	for _, section := range []string{"entry", "trading", "exit", "graph"} {

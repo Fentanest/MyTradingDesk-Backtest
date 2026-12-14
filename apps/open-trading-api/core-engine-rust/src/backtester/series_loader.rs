@@ -897,7 +897,7 @@ mod tests {
 
     fn empty_plan() -> RuntimeGraphPlan {
         RuntimeGraphPlan {
-            position_sizing: None,
+            position_sizing: None, order: None,
             entrypoints: vec![crate::graph_runtime::model::RuntimeGraphEntrypoint {
                 id: "trigger_bar_close".into(),
                 trigger: "bar_close".into(),

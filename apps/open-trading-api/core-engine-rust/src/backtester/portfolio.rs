@@ -269,6 +269,44 @@ struct OrderIntent {
     /// 우선 청산·보호 청산·상장폐지 청산: 강세장 부분매도 규칙을 적용하지 않는다.
     skip_bull_sell: bool,
     bull: Option<bool>,
+    /// O1: 지정가·스톱이 정한 체결가(시가 대신 쓴다). `None` = 기존 시가 체결.
+    fill_price: Option<f64>,
+    /// O1: 지정가는 호가 가격 그대로 체결한다(슬리피지 없음). 스톱은 트리거 뒤 시장가라 슬리피지를 적용한다.
+    no_slippage: bool,
+}
+
+/// O1: 신호 봉에서 정한 지정가·스톱 대기 주문. 다음 봉부터 그 봉의 고저로 체결을 판정한다.
+#[derive(Debug, Clone)]
+struct PendingStrategyOrder {
+    intent: OrderIntent,
+    kind: crate::graph_runtime::model::StrategyOrderKind,
+    target: f64,
+    /// `time_in_force: DAY` — 같은 거래일 안의 다음 봉으로 이월한다. 아니면 다음 1봉만 유효.
+    day: bool,
+    signal_day: String,
+}
+
+/// O1: 주문 가격 오프셋을 적용하고 호가 단위에 맞춘 목표가·트리거가. 맞추는 방향은 항상
+/// 체결이 더 어려운 쪽이다(지정가 매수·스톱 매도는 내림, 지정가 매도·스톱 매수는 올림).
+fn strategy_order_target(
+    rule: &crate::graph_runtime::model::StrategyOrderRule,
+    signal_close: f64,
+    is_buy: bool,
+    tick_at: &dyn Fn(f64) -> Result<f64, String>,
+) -> Result<Option<f64>, String> {
+    use crate::graph_runtime::model::{OrderOffset, StrategyOrderKind};
+    let raw = match rule.offset {
+        OrderOffset::Pct(pct) => signal_close * (1.0 + pct / 100.0),
+        OrderOffset::Ticks(ticks) => signal_close + ticks as f64 * tick_at(signal_close)?,
+    };
+    if !raw.is_finite() || raw <= 0.0 {
+        return Ok(None);
+    }
+    let tick = tick_at(raw)?;
+    let round_down = matches!((rule.kind, is_buy), (StrategyOrderKind::Limit, true) | (StrategyOrderKind::Stop, false));
+    let steps = raw / tick;
+    let snapped = if round_down { (steps + 1e-9).floor() } else { (steps - 1e-9).ceil() } * tick;
+    Ok((snapped.is_finite() && snapped > 0.0).then_some(snapped))
 }
 
 /// 한 종목의 매매 상태. 단일 종목 실행(`run_single_symbol`, 독립 슬리브)과
@@ -318,6 +356,8 @@ pub(super) struct SymbolSim<'a> {
     last_ts: i64,
     /// 다음 봉 시가에 체결할 대기 주문(`next_bar_open`·`intraday_hl`). 마지막 봉의 주문은 체결되지 않는다.
     pending: Option<OrderIntent>,
+    /// O1: 전략 단위 지정가·스톱 대기 주문(최대 1건). 마지막 봉의 주문은 체결되지 않는다.
+    strategy_order: Option<PendingStrategyOrder>,
 }
 
 /// 호가 매수 최대 체결 가능 수량. `book_fill` 총액이 현금을 넘으면 주문을 버리지
@@ -441,6 +481,7 @@ impl<'a> SymbolSim<'a> {
             cur_index: 0,
             last_ts: 0,
             pending: None,
+            strategy_order: None,
         }
     }
 
@@ -653,8 +694,19 @@ impl<'a> SymbolSim<'a> {
     fn finalize_sell(
         &mut self,
         bar: &BarState,
+        qty: i64,
+        reference: f64,
+    ) -> Result<Option<(i64, f64)>, String> {
+        let slippage = self.req.slippage;
+        self.finalize_sell_with(bar, qty, reference, slippage)
+    }
+
+    fn finalize_sell_with(
+        &mut self,
+        bar: &BarState,
         mut qty: i64,
         reference: f64,
+        slippage: f64,
     ) -> Result<Option<(i64, f64)>, String> {
         if let Some(cap) = self.remaining_participation(bar) {
             qty = qty.min(cap);
@@ -676,7 +728,7 @@ impl<'a> SymbolSim<'a> {
             }
         } else {
             let tick = self.fill_tick(&bar.candle_day, reference)?;
-            market_fill_price(reference, self.req.slippage, false, self.req.is_us(), tick)
+            market_fill_price(reference, slippage, false, self.req.is_us(), tick)
         };
         Ok((qty > 0).then_some((qty, price)))
     }
@@ -809,7 +861,7 @@ impl<'a> SymbolSim<'a> {
                     })
                     .unwrap_or(0.0)
                 } else {
-                    market_fill_price(px, req.slippage, true, req.is_us(), self.fill_tick(&candle_day, px)?)
+                    market_fill_price(px, if intent.no_slippage { 0.0 } else { req.slippage }, true, req.is_us(), self.fill_tick(&candle_day, px)?)
                 };
                 let fill = ledger_price(reference_price, scale) as f64 / scale as f64;
                 let unit_cost = fill * (1.0 + req.commission_rate_for(symbol)?);
@@ -872,7 +924,8 @@ impl<'a> SymbolSim<'a> {
                 if !intent.skip_bull_sell {
                     qty = protection::bull_sell_qty(&self.protect_config, intent.bull, self.position_qty, qty);
                 }
-                if let Some((qty, price)) = self.finalize_sell(bar, qty, sell_ref)? {
+                let sell_slippage = if intent.no_slippage { 0.0 } else { req.slippage };
+                if let Some((qty, price)) = self.finalize_sell_with(bar, qty, sell_ref, sell_slippage)? {
                     let reason = intent.reason.clone();
                     self.apply_sell(bar, qty, price, &reason, &mut intent.post_fill, cash)?;
                 }
@@ -880,6 +933,81 @@ impl<'a> SymbolSim<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// 체결 시점의 매수 허용 조건: 주문 가능 창·진입 허용·보호 래치·상장폐지 당일·일일 한도·진입창.
+    fn buy_allowed_on(&self, bar: &BarState) -> bool {
+        self.entry_allowed
+            && self.order_window_open(bar.candle.ts)
+            && !self.protect_state.latched
+            && self.terminal_day.as_deref() != Some(bar.candle_day.as_str())
+            && !self.daily_limit.is_some_and(|limit| self.daily_buys >= limit)
+            && self.graph_plan.is_none_or(|plan| {
+                let policy = &plan.risk.policy;
+                !(policy.entry_after.is_some() || policy.entry_before.is_some())
+                    || bar.local_minutes.is_some_and(|minutes| policy.entry_open(minutes))
+            })
+    }
+
+    /// 호가 단위. 국장은 가격대별 KRX 단위, 미장은 1달러 이상 0.01·미만 0.0001.
+    fn order_tick(&self, candle_day: &str, price: f64) -> Result<f64, String> {
+        if self.req.is_us() {
+            return Ok(if price >= 1.0 { 0.01 } else { 0.0001 });
+        }
+        self.fill_tick(candle_day, price)
+    }
+
+    /// O1: 이 봉의 고저로 대기 중인 전략 지정가·스톱의 체결을 판정한다. 신규 신호 평가 전에 호출한다.
+    /// 만료(BAR 은 1봉, DAY 는 거래일이 바뀌면)·조건 불충족(보유 상태 변화)은 주문을 폐기하고,
+    /// DAY 주문은 미체결·매수 불허 동안 같은 거래일 안에서 이월한다.
+    #[allow(clippy::too_many_arguments)]
+    fn try_fill_strategy_order(
+        &mut self,
+        bar: &mut BarState,
+        order: PendingStrategyOrder,
+        history_before: &[Candle],
+        cash: &mut f64,
+        others_value: f64,
+        shared: Option<SharedContext>,
+    ) -> Result<(), String> {
+        use crate::graph_runtime::model::StrategyOrderKind;
+        if order.day && bar.candle_day != order.signal_day {
+            return Ok(());
+        }
+        let buy = matches!(order.intent.action, Action::Buy);
+        let still_valid = if buy { self.position_qty == 0 || order.intent.adjustment } else { self.position_qty > 0 };
+        if !still_valid {
+            return Ok(());
+        }
+        let candle = bar.candle;
+        let target = order.target;
+        let touched = candle.open.is_finite()
+            && candle.open > 0.0
+            && candle.high.is_finite()
+            && candle.high > 0.0
+            && candle.low.is_finite()
+            && candle.low > 0.0
+            && match (order.kind, buy) {
+                (StrategyOrderKind::Limit, true) => candle.low <= target,
+                (StrategyOrderKind::Limit, false) => candle.high >= target,
+                (StrategyOrderKind::Stop, true) => candle.high >= target,
+                (StrategyOrderKind::Stop, false) => candle.low <= target,
+            };
+        if !touched || (buy && !self.buy_allowed_on(bar)) {
+            if order.day {
+                self.strategy_order = Some(order);
+            }
+            return Ok(());
+        }
+        // 갭: 지정가는 시가가 유리하면 시가(가격 개선), 스톱은 시가가 이미 넘었으면 시가에 체결한다.
+        let price = match (order.kind, buy) {
+            (StrategyOrderKind::Limit, true) | (StrategyOrderKind::Stop, false) => candle.open.min(target),
+            (StrategyOrderKind::Limit, false) | (StrategyOrderKind::Stop, true) => candle.open.max(target),
+        };
+        let mut intent = order.intent;
+        intent.fill_price = Some(price);
+        intent.no_slippage = order.kind == StrategyOrderKind::Limit;
+        self.fill_pending(bar, intent, history_before, cash, others_value, shared)
     }
 
     /// 이전 봉에서 대기 중이던 주문을 이 봉 시가에 체결한다. 체결 시점의 조건
@@ -894,24 +1022,14 @@ impl<'a> SymbolSim<'a> {
         others_value: f64,
         shared: Option<SharedContext>,
     ) -> Result<(), String> {
-        let open = bar.candle.open;
+        let open = order.fill_price.unwrap_or(bar.candle.open);
         if !open.is_finite() || open <= 0.0 {
             return Ok(());
         }
         let ts = bar.candle.ts;
         match order.action {
             Action::Buy => {
-                let allowed = self.entry_allowed
-                    && self.order_window_open(ts)
-                    && !self.protect_state.latched
-                    && self.terminal_day.as_deref() != Some(bar.candle_day.as_str())
-                    && !self.daily_limit.is_some_and(|limit| self.daily_buys >= limit)
-                    && self.graph_plan.is_none_or(|plan| {
-                        let policy = &plan.risk.policy;
-                        !(policy.entry_after.is_some() || policy.entry_before.is_some())
-                            || bar.local_minutes.is_some_and(|minutes| policy.entry_open(minutes))
-                    });
-                if !allowed {
+                if !self.buy_allowed_on(bar) {
                     return Ok(());
                 }
                 // 진입 시각은 신호 봉이 아니라 실제 체결 봉이다(time_stop 기준).
@@ -1124,12 +1242,20 @@ impl<'a> SymbolSim<'a> {
         // `intraday_hl`), `intraday_hl` 은 방금 시가에 진입한 봉을 포함해 이 봉의 고저로
         // 보호 청산·익절을 즉시 판정한다. 고점 갱신보다 먼저 해야 같은 봉 고가를 쓰지 않는다.
         let deferred = matches!(req.fill_model.as_str(), "next_bar_open" | "intraday_hl");
+        // O1: 전략 지정가·스톱은 신규 신호 평가 전에, 신호 다음 봉부터 이 봉의 고저로 판정한다.
+        let held_before_strategy_order = self.position_qty > 0;
+        if let Some(order) = self.strategy_order.take() {
+            self.try_fill_strategy_order(&mut bar, order, &candles[..index], cash, others_value, shared)?;
+        }
+        // 장중 지정가·스톱으로 방금 진입한 봉에서는 시가(candle.open)가 이미 진입 전 과거이므로
+        // intraday_hl 의 시가 갭·동봉 고저 청산을 적용하지 않는다(시간 역전 체결 방지).
+        let strategy_order_fresh_entry = !held_before_strategy_order && self.position_qty > 0;
         if deferred {
             let history_before = &candles[..index];
             if let Some(order) = self.pending.take() {
                 self.fill_pending(&mut bar, order, history_before, cash, others_value, shared)?;
             }
-            if req.fill_model == "intraday_hl" {
+            if req.fill_model == "intraday_hl" && !strategy_order_fresh_entry {
                 // equity_pct 손절·R배수 익절의 분모는 이 봉 시가 기준 총자산이어야 한다
                 // (진입 봉은 아직 한 번도 동기화되지 않았고, 보유 봉은 전일 종가 값이다).
                 if self.position_qty > 0 {
@@ -1326,8 +1452,43 @@ impl<'a> SymbolSim<'a> {
             full_risk_exit,
             skip_bull_sell: forced_reason.is_some() || full_risk_exit || terminal_liquidation,
             bull,
+            fill_price: None,
+            no_slippage: false,
         };
-        if deferred && !terminal_liquidation {
+        // O1: 보호 청산·상장폐지 청산은 전략 주문 유형에 막히거나 미뤄지지 않고 위의 즉시/지연 경로로
+        // 처리된다. 같은 봉의 보호 청산이나 반대 신호는 미체결 대기 주문을 취소한다.
+        let general_signal = forced_reason.is_none() && !full_risk_exit && !terminal_liquidation;
+        if let Some(pending) = self.strategy_order.as_ref() {
+            let opposite = matches!(
+                (&pending.intent.action, &intent.action),
+                (Action::Buy, Action::Sell) | (Action::Sell, Action::Buy)
+            );
+            if !general_signal || opposite {
+                self.strategy_order = None;
+            }
+        }
+        let strategy_rule = graph_plan.and_then(|plan| plan.order).filter(|_| general_signal);
+        if let Some(rule) = strategy_rule {
+            let is_buy = matches!(intent.action, Action::Buy);
+            let queued = match intent.action {
+                Action::Buy => close > 0.0 && (self.position_qty == 0 || intent.adjustment),
+                Action::Sell => self.position_qty > 0 && close > 0.0,
+                Action::Hold => false,
+            };
+            if queued {
+                let day_for_tick = candle_day.clone();
+                let target = strategy_order_target(&rule, close, is_buy, &|price| self.order_tick(&day_for_tick, price))?;
+                if let Some(target) = target {
+                    self.strategy_order = Some(PendingStrategyOrder {
+                        intent,
+                        kind: rule.kind,
+                        target,
+                        day: rule.day,
+                        signal_day: candle_day.clone(),
+                    });
+                }
+            }
+        } else if deferred && !terminal_liquidation {
             // 다음 봉 시가에 체결한다. 보유·평탄 조건은 체결 시점에 다시 본다.
             let queued = match intent.action {
                 Action::Buy => close > 0.0 && (self.position_qty == 0 || intent.adjustment),
@@ -2363,6 +2524,190 @@ mod s2_ledger_tests {
 
     fn ohlc(n: i64, o: f64, h: f64, l: f64, c: f64) -> Candle {
         Candle::new(day(n), o, h, l, c, 1000.0)
+    }
+
+    // ---- BT #80 O1: 전략 단위 지정가·스톱 주문 ----
+
+    fn o1_plan(order: &str, risk: &str, timeframe: &str) -> RuntimeGraphPlan {
+        let order = if order.is_empty() { String::new() } else { format!("  order: {order}\n") };
+        let yaml = format!(
+            "version: '1.2'\nmetadata: {{name: o1}}\nstrategy:\n  id: o1\n{order}  entry:\n    conditions:\n      - {{indicator: volume, operator: less_than, value: 1500}}\n  exit:\n    conditions:\n      - {{indicator: volume, operator: greater_than, value: 2000}}\nrisk: {risk}\n"
+        );
+        let doc = crate::parser::parse_yaml_str(&yaml).unwrap();
+        let (_, _, plan) = crate::backtest_api::prepare_risk_strategy(&doc, &BTreeMap::new(), timeframe, &Default::default(), "us").unwrap();
+        plan.unwrap()
+    }
+
+    fn o1_trades(candles: &[Candle], plan: &RuntimeGraphPlan, interval: &str, fill_model: &str) -> Vec<TradeInfo> {
+        let mut req = us_request(&["AAA"], 10_000.0);
+        req.fill_model = fill_model.into();
+        if interval != "1d" {
+            req.interval = interval.into();
+            req.end_date = "2024-01-31".into();
+        }
+        let candle_interval = req.candle_interval().unwrap();
+        let (_, stats) = run_single_symbol("AAA", 10_000.0, candles, None, None, Some(plan), None, None, &req, candle_interval).unwrap();
+        stats.trades
+    }
+
+    fn ohlcv(n: i64, o: f64, h: f64, l: f64, c: f64, v: f64) -> Candle {
+        Candle::new(day(n), o, h, l, c, v)
+    }
+
+    #[test]
+    fn o1_limit_buy_fills_at_the_better_of_open_and_limit_and_only_when_touched() {
+        let plan = o1_plan("{type: limit, offset_pct: -2}", "{}", "1d");
+        // signal close 100 -> limit 98. Bar1 touches 98 from above: fills at the limit.
+        let touched = [ohlcv(0, 100.0, 100.0, 100.0, 100.0, 1000.0), ohlcv(1, 99.0, 100.0, 97.0, 99.0, 3000.0)];
+        let trades = o1_trades(&touched, &plan, "1d", "candle_close");
+        assert_eq!((trades.len(), trades[0].price, trades[0].quantity), (1, 98.0, 102));
+        // Gap-down open below the limit: price improvement, fills at the open.
+        let gap = [ohlcv(0, 100.0, 100.0, 100.0, 100.0, 1000.0), ohlcv(1, 96.0, 99.0, 95.0, 97.0, 3000.0)];
+        assert_eq!(o1_trades(&gap, &plan, "1d", "candle_close")[0].price, 96.0);
+        // Never touched: no trade (BAR expires after one bar; the next signal re-prices from its own close).
+        let missed = [ohlcv(0, 100.0, 100.0, 100.0, 100.0, 1000.0), ohlcv(1, 100.0, 101.0, 99.0, 100.0, 3000.0)];
+        assert!(o1_trades(&missed, &plan, "1d", "candle_close").is_empty());
+        // The pending limit is independent of the market fill model.
+        assert_eq!(o1_trades(&touched, &plan, "1d", "next_bar_open")[0].price, 98.0);
+    }
+
+    #[test]
+    fn o1_limit_sell_and_stop_buy_fill_with_gap_rules() {
+        // Limit entry above the close fills at the open (improvement); the exit signal sells at +2%.
+        let plan = o1_plan("{type: limit, offset_pct: 2}", "{}", "1d");
+        let candles = [
+            ohlcv(0, 100.0, 100.0, 100.0, 100.0, 1000.0),
+            ohlcv(1, 101.0, 111.0, 100.0, 110.0, 3000.0),
+            ohlcv(2, 111.0, 113.0, 110.0, 112.0, 3000.0),
+        ];
+        let trades = o1_trades(&candles, &plan, "1d", "candle_close");
+        assert_eq!((trades[0].direction.as_str(), trades[0].price), ("Buy", 101.0));
+        assert_eq!((trades[1].direction.as_str(), trades[1].price), ("Sell", 112.2), "sell limit 110*1.02, open below it");
+        let gap_up = [candles[0], candles[1], ohlcv(2, 115.0, 116.0, 114.0, 115.0, 3000.0)];
+        assert_eq!(o1_trades(&gap_up, &plan, "1d", "candle_close")[1].price, 115.0, "gap above the limit fills at the open");
+        // Buy stop (breakout): triggers at high >= 102 and fills at max(open, trigger).
+        let stop = o1_plan("{type: stop, offset_pct: 2}", "{}", "1d");
+        let breakout = [ohlcv(0, 100.0, 100.0, 100.0, 100.0, 1000.0), ohlcv(1, 100.0, 103.0, 99.0, 102.0, 3000.0)];
+        assert_eq!(o1_trades(&breakout, &stop, "1d", "candle_close")[0].price, 102.0);
+        let gap_stop = [ohlcv(0, 100.0, 100.0, 100.0, 100.0, 1000.0), ohlcv(1, 104.0, 105.0, 103.0, 104.0, 3000.0)];
+        assert_eq!(o1_trades(&gap_stop, &stop, "1d", "candle_close")[0].price, 104.0, "gap above the trigger fills at the open");
+        let quiet = [ohlcv(0, 100.0, 100.0, 100.0, 100.0, 1000.0), ohlcv(1, 100.0, 101.0, 99.0, 100.0, 3000.0)];
+        assert!(o1_trades(&quiet, &stop, "1d", "candle_close").is_empty());
+    }
+
+    #[test]
+    fn o1_bar_tif_expires_after_one_bar_and_day_tif_carries_within_the_trading_day_only() {
+        let at = |day_offset: i64, hour: u32, minute: u32| et(hour, minute) + day_offset * 86_400;
+        let bar = |ts: i64, o: f64, h: f64, l: f64, c: f64, v: f64| Candle::new(ts, o, h, l, c, v);
+        // Signal at 10:00 (close 100, limit 98). Bars at 10:05/10:10 stay above 98, 10:15 touches.
+        // Volume 3000 after the signal bar keeps new entry signals (and thus re-pricing) off.
+        let intraday = [
+            bar(at(0, 10, 0), 100.0, 100.0, 100.0, 100.0, 1000.0),
+            bar(at(0, 10, 5), 100.0, 101.0, 99.0, 100.0, 3000.0),
+            bar(at(0, 10, 10), 100.0, 101.0, 99.0, 100.0, 3000.0),
+            bar(at(0, 10, 15), 99.0, 99.0, 97.0, 98.0, 3000.0),
+        ];
+        let day_plan = o1_plan("{type: limit, offset_pct: -2, time_in_force: DAY}", "{}", "5m");
+        let trades = o1_trades(&intraday, &day_plan, "5m", "candle_close");
+        assert_eq!((trades.len(), trades[0].price), (1, 98.0), "DAY carries to the 3rd bar of the same day");
+        let bar_plan = o1_plan("{type: limit, offset_pct: -2, time_in_force: BAR}", "{}", "5m");
+        assert!(o1_trades(&intraday, &bar_plan, "5m", "candle_close").is_empty(), "BAR is gone after the next bar");
+        // Next trading day: a DAY order from the previous day is expired even though the price touches.
+        let overnight = [
+            bar(at(0, 10, 0), 100.0, 100.0, 100.0, 100.0, 1000.0),
+            bar(at(0, 10, 5), 100.0, 101.0, 99.0, 100.0, 3000.0),
+            bar(at(1, 10, 0), 99.0, 99.0, 97.0, 98.0, 3000.0),
+        ];
+        assert!(o1_trades(&overnight, &day_plan, "5m", "candle_close").is_empty(), "day change expires a DAY order");
+    }
+
+    #[test]
+    fn o1_market_or_omitted_order_runs_the_existing_path_unchanged() {
+        let candles = [ohlcv(0, 100.0, 100.0, 100.0, 100.0, 1000.0), ohlcv(1, 99.0, 100.0, 97.0, 99.0, 3000.0), ohlcv(2, 99.0, 99.0, 98.0, 98.0, 3000.0)];
+        let omitted = o1_plan("", "{}", "1d");
+        let market = o1_plan("{type: market}", "{}", "1d");
+        assert!(market.order.is_none());
+        for model in ["candle_close", "next_bar_open", "intraday_hl"] {
+            let (a, b) = (o1_trades(&candles, &omitted, "1d", model), o1_trades(&candles, &market, "1d", model));
+            let key = |t: &[TradeInfo]| t.iter().map(|x| (x.direction.clone(), x.price, x.quantity, x.reason.clone())).collect::<Vec<_>>();
+            assert_eq!(key(&a), key(&b), "{model}");
+            assert!(!a.is_empty(), "{model}");
+        }
+    }
+
+    #[test]
+    fn o1_offset_ticks_snap_to_the_tick_grid_against_the_order() {
+        use crate::graph_runtime::model::{OrderOffset, StrategyOrderKind, StrategyOrderRule};
+        let rule = |kind, offset| StrategyOrderRule { kind, offset, day: false };
+        // US: 0.01 at or above $1, 0.0001 below.
+        let us = |p: f64| Ok(if p >= 1.0 { 0.01 } else { 0.0001 });
+        let t = strategy_order_target(&rule(StrategyOrderKind::Limit, OrderOffset::Ticks(-3)), 50.0, true, &us).unwrap().unwrap();
+        assert!((t - 49.97).abs() < 1e-9, "{t}");
+        // KRX style band: 100 won ticks from 50,000 to 200,000.
+        let krx = |p: f64| Ok(if p < 2_000.0 { 1.0 } else if p < 5_000.0 { 5.0 } else if p < 20_000.0 { 10.0 } else if p < 50_000.0 { 50.0 } else if p < 200_000.0 { 100.0 } else { 500.0 });
+        let t = strategy_order_target(&rule(StrategyOrderKind::Limit, OrderOffset::Ticks(2)), 70_000.0, false, &krx).unwrap().unwrap();
+        assert_eq!(t, 70_200.0);
+        // Percent offsets snap against the order: limit buy and stop sell down, limit sell and stop buy up.
+        let pct = |kind, buy| strategy_order_target(&rule(kind, OrderOffset::Pct(-0.5)), 70_000.0, buy, &krx).unwrap().unwrap();
+        assert_eq!(pct(StrategyOrderKind::Limit, true), 69_600.0, "69,650 -> down");
+        assert_eq!(pct(StrategyOrderKind::Limit, false), 69_700.0, "69,650 -> up");
+        assert_eq!(pct(StrategyOrderKind::Stop, true), 69_700.0);
+        assert_eq!(pct(StrategyOrderKind::Stop, false), 69_600.0);
+        // The tick offset crosses a band: the tick of the signal close sets the step, the grid of the target snaps it.
+        let across = strategy_order_target(&rule(StrategyOrderKind::Limit, OrderOffset::Ticks(1)), 49_950.0, false, &krx).unwrap().unwrap();
+        assert_eq!(across, 50_000.0);
+    }
+
+    #[test]
+    fn o1_protective_exit_is_not_delayed_by_the_entry_order_type() {
+        let risk = "{stop_loss: {enabled: true, percent: 5}}";
+        let plan = o1_plan("{type: limit, offset_pct: -2}", risk, "1d");
+        // Limit entry at 98 on bar1; bar2 closes at 90 (-8%): the stop-loss sells at that bar's close at once.
+        let candles = [
+            ohlcv(0, 100.0, 100.0, 100.0, 100.0, 1000.0),
+            ohlcv(1, 99.0, 100.0, 97.0, 99.0, 3000.0),
+            ohlcv(2, 95.0, 95.0, 89.0, 90.0, 3000.0),
+        ];
+        let trades = o1_trades(&candles, &plan, "1d", "candle_close");
+        assert_eq!(trades.len(), 2, "{trades:?}");
+        assert_eq!((trades[1].direction.as_str(), trades[1].reason.as_str(), trades[1].price), ("Sell", "STOP_LOSS", 90.0));
+        // An exit signal while an entry order is still pending cancels it.
+        let at = |minute: u32| et(10, minute);
+        let bar = |ts: i64, o: f64, h: f64, l: f64, v: f64| Candle::new(ts, o, h, l, o, v);
+        let day_plan = o1_plan("{type: limit, offset_pct: -2, time_in_force: DAY}", "{}", "5m");
+        let kept = [bar(at(0), 100.0, 100.0, 100.0, 1000.0), bar(at(5), 100.0, 101.0, 99.0, 1700.0), bar(at(10), 99.0, 99.0, 97.0, 1700.0)];
+        assert_eq!(o1_trades(&kept, &day_plan, "5m", "candle_close").len(), 1, "no opposite signal: the DAY limit stays and fills at 10:10");
+        // A pending exit limit (101) does not hold the protective exit back: the stop-loss sells at the close at once.
+        let pending_sell = o1_plan("{type: limit, offset_pct: 1, time_in_force: DAY}", risk, "5m");
+        let held = [bar(at(0), 100.0, 100.0, 100.0, 1000.0), bar(at(5), 100.0, 100.0, 99.5, 3000.0), bar(at(10), 92.0, 93.0, 90.0, 1700.0)];
+        let trades = o1_trades(&held, &pending_sell, "5m", "candle_close");
+        assert_eq!(trades.len(), 2, "{trades:?}");
+        assert_eq!((trades[1].reason.as_str(), trades[1].price), ("STOP_LOSS", 92.0));
+    }
+
+    #[test]
+    fn o1_intraday_hl_does_not_time_travel_exit_at_open_after_midbar_limit_or_stop_entry() {
+        // Breakout stop buy at 102 on open=100, high=103, low=99, close=102 with 1% stop loss (100.98):
+        // candle.open=100 happened BEFORE the breakout buy at 102 and must NOT trigger a STOP_LOSS at 100.
+        let stop_plan = o1_plan("{type: stop, offset_pct: 2}", "{stop_loss: {enabled: true, percent: 1}}", "1d");
+        let stop_candles = [
+            ohlcv(0, 100.0, 100.0, 100.0, 100.0, 1000.0),
+            ohlcv(1, 100.0, 103.0, 99.0, 102.0, 3000.0),
+        ];
+        let stop_trades = o1_trades(&stop_candles, &stop_plan, "1d", "intraday_hl");
+        assert_eq!(stop_trades.len(), 1, "no time-travel stop at past open: {stop_trades:?}");
+        assert_eq!((stop_trades[0].direction.as_str(), stop_trades[0].price), ("Buy", 102.0));
+
+        // Limit buy at 98 on open=100, high=101, low=98, close=98.5 with 1% take profit (98.98):
+        // candle.open=100 happened BEFORE the limit buy at 98 and must NOT trigger a TAKE_PROFIT at 100.
+        let limit_plan = o1_plan("{type: limit, offset_pct: -2}", "{take_profit: {enabled: true, percent: 1}}", "1d");
+        let limit_candles = [
+            ohlcv(0, 100.0, 100.0, 100.0, 100.0, 1000.0),
+            ohlcv(1, 100.0, 101.0, 98.0, 98.5, 3000.0),
+        ];
+        let limit_trades = o1_trades(&limit_candles, &limit_plan, "1d", "intraday_hl");
+        assert_eq!(limit_trades.len(), 1, "no time-travel take-profit at past open: {limit_trades:?}");
+        assert_eq!((limit_trades[0].direction.as_str(), limit_trades[0].price), ("Buy", 98.0));
     }
 
     const B1_RISK: &str = "{stop_loss: {enabled: true, percent: 5}, take_profit: {enabled: true, percent: 10}}";
