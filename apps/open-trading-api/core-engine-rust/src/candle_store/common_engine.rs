@@ -99,9 +99,11 @@ where
 }
 
 pub(crate) fn is_generation_busy_error(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<crate::series_ledger_store::StoreError>()
-        .is_some_and(|e| e.kind == crate::series_ledger_store::ErrorKind::GenerationBusy)
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::series_ledger_store::StoreError>()
+            .is_some_and(|e| e.kind == crate::series_ledger_store::ErrorKind::GenerationBusy)
+    })
 }
 
 /// Assigns a fresh WAL intent transaction id for a new collection attempt so a

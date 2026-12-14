@@ -365,7 +365,7 @@ fn read_snapshot(root: &str, coordinate: &str, permit: &RuntimeWritePermit) -> R
     let owner = crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(root))?;
     // WAL preparation may have published metadata after permit acquisition.
     // Keep a fresh validated snapshot rather than infer absence from its old view.
-    let view = owner.try_read_view()?;
+    let view = crate::candle_wal::open_read_view_with_retry(&owner)?;
     Ok(match view.selection() {
         crate::series_ledger_store::StoreSelection::Legacy => Some(serde_json::to_value(
             view.legacy_full()?.series.into_iter().find(|s| s.store_ref == coordinate),
