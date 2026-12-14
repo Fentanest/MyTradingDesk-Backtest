@@ -512,6 +512,7 @@ pub(crate) async fn candle_update_status(State(state): State<Arc<EngineState>>) 
         "summary_alert": p.summary_alert,
         "universe_proof_id": p.universe_proof_id,
         "roster_proof_ids": p.roster_proof_ids,
+        "scheduler": crate::backfill_util::scheduler_status("kr", &state.data_root),
     }))
 }
 

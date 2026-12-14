@@ -363,6 +363,20 @@ async fn engine_main() -> i32 {
         // UC-3 W/M/Y 교정 intent 가 주말 창 큐에 남아 있으면 구동기를 다시 띄운다.
         us_chart_reconcile::resume_weekend_intents(&state);
     }
+    // Resume an incremental candle update interrupted by deploy/OOM/reboot. Its
+    // `_update.json` cursor advances after each coordinate settles (complete or
+    // isolated), so this resumes only a process-interrupted campaign. A data gap
+    // never pins the cursor; execution_settled and coverage_complete stay separate.
+    let update_checkpoint = candle_store::current_update_progress(&state.data_root);
+    // BT #131: a running checkpoint whose next scheduled fire already passed is a
+    // dead campaign; the scheduler's latest fire takes over instead of resuming it.
+    // This MUST finish before spawn_daily_updater: the scheduler reads the same
+    // `_update.json`, and converting it while a fire starts would overwrite the new
+    // campaign and delete its journals.
+    let kst_now = chrono::Utc::now().with_timezone(&util::kst_offset()).naive_local();
+    let expired = ledger_writable
+        && update_checkpoint.running
+        && candle_store::supersede_expired_checkpoint(&state.data_root, kst_now);
     // Keep the candle store fresh: append new bars once a day (CANDLE_UPDATE_AT).
     if ledger_writable {
         let root = state.data_root.clone();
@@ -382,12 +396,10 @@ async fn engine_main() -> i32 {
     if root_admitted {
         investor_flow_store::spawn_daily_updater(state.clone());
     }
-    // Resume an incremental candle update interrupted by deploy/OOM/reboot. Its
-    // `_update.json` cursor advances after each coordinate settles (complete or
-    // isolated), so this resumes only a process-interrupted campaign. A data gap
-    // never pins the cursor; execution_settled and coverage_complete stay separate.
-    let update_checkpoint = candle_store::current_update_progress(&state.data_root);
-    if ledger_writable && update_checkpoint.running {
+    // Resume an incremental candle update interrupted by deploy/OOM/reboot (the
+    // decision below; `update_checkpoint`/`expired` were settled before the scheduler
+    // started).
+    if ledger_writable && update_checkpoint.running && !expired {
         let venues = if update_checkpoint.venues.is_empty() {
             candle_store::default_update_venues()
         } else {
