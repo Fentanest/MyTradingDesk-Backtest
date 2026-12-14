@@ -6212,8 +6212,13 @@ pub fn is_checkpoint_superseded_at(progress: &UpdateProgress, now: chrono::Naive
         return false;
     }
     let Some(target) = parse_target_date(&progress.target_date) else { return false };
-    progress
-        .venues
+    // Legacy checkpoints without venues resume with the default venues (main.rs).
+    let venues = if progress.venues.is_empty() {
+        default_update_venues()
+    } else {
+        progress.venues.clone()
+    };
+    venues
         .iter()
         .map(|venue| next_fire_after(target, parse_hhmm(&venue_update_time(venue))))
         .min()
@@ -6358,17 +6363,29 @@ fn spawn_scheduled_update(
         // and covers the scheduled periods finishes the fire. An error (None)
         // is retried by the next poll, bounded by the 300 s cadence and the
         // venue's next fire time.
-        let finished = admitted
-            && result.as_ref().is_some_and(|progress| {
-                progress.stopped_because != "collectors_paused"
-                    && !progress.stopped_because.starts_with("superseded")
-                    && progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(&venue))
-                    && periods.iter().all(|period| progress.periods.contains(period))
-            });
+        let finished = scheduled_run_finished(admitted, result.as_ref(), &venue, &periods);
         if let (true, Some(progress)) = (finished, result.as_ref()) {
             mark_campaign_venues_done(&state.data_root, &venue, progress, fire_date);
         }
     })
+}
+
+/// A scheduled run finishes its fire only when admitted, not drained
+/// (`collectors_paused`) or superseded by a later fire, and it covers this venue
+/// and the scheduled periods.
+fn scheduled_run_finished(
+    admitted: bool,
+    result: Option<&UpdateProgress>,
+    venue: &str,
+    periods: &[String],
+) -> bool {
+    admitted
+        && result.is_some_and(|progress| {
+            progress.stopped_because != "collectors_paused"
+                && !progress.stopped_because.starts_with("superseded")
+                && progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(venue))
+                && periods.iter().all(|period| progress.periods.contains(period))
+        })
 }
 
 /// BT #68: one finished campaign can cover several venues (same-day merge, or a

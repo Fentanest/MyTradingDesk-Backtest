@@ -633,6 +633,24 @@ mod tests {
     }
 
     #[test]
+    fn lease_inclusive_takeover_covers_target_equal_to_fire_but_not_later_targets() {
+        let root = "bt131-unit-inclusive";
+        let d = |day| chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        let later = UpdateRunLease::acquire("kr", root, "c2", Some(d(14)), &["krx".into()], None);
+        assert_eq!(
+            request_overdue_takeover("kr", root, d(13), true, "krx", "t", None),
+            TakeoverRequest::NotOverdue
+        );
+        drop(later);
+        let equal = UpdateRunLease::acquire("kr", root, "c1", Some(d(13)), &["krx".into()], None);
+        assert_eq!(
+            request_overdue_takeover("kr", root, d(13), true, "krx", "t", None),
+            TakeoverRequest::Requested
+        );
+        assert!(equal.should_yield(0).is_some());
+    }
+
+    #[test]
     fn lease_slice_budget_yields_on_items_and_on_time() {
         let root = "bt131-unit-slice";
         let by_items = UpdateRunLease::acquire(
