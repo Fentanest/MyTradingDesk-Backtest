@@ -61,6 +61,9 @@ pub struct Strategy {
     /// 진입 크기 규칙(전략 기본값).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_sizing: Option<PositionSizing>,
+    /// O1: 전략 단위 주문 유형(생략 = market, 기존 동작 그대로).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<StrategyOrder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub param_groups: Option<YamlValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +80,19 @@ pub struct Strategy {
     pub trading: Option<LogicNode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<LogicNode>,
+}
+
+/// O1: `strategy.order`. 정규화 뒤 `type` 은 소문자, `time_in_force` 는 대문자다.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
+pub struct StrategyOrder {
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub order_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_ticks: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_in_force: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1540,6 +1556,61 @@ strategy:
         ] {
             let err = parse_err(&risk(body));
             assert!(err.contains(expect), "{body:?} -> {err}");
+        }
+    }
+
+    /// O1: `strategy.order` 정규화·왕복·거절. 생략은 market 과 같고 YAML 에 키가 생기지 않는다.
+    #[test]
+    fn o1_strategy_order_roundtrip_and_reject() {
+        let doc = |order: &str| doc_with(&format!("  order:\n{order}"), "", "");
+        let none = parse_yaml_str(&doc_with("", "", "")).expect("no order");
+        assert!(none.strategy.order.is_none());
+        assert!(!serde_yaml::to_string(&none).unwrap().contains("order:"));
+        let ok = parse_yaml_str(&doc("    type: \" LIMIT \"\n    offset_pct: -0.5\n    time_in_force: \" day \"\n")).expect("limit parses");
+        let o = ok.strategy.order.clone().expect("order");
+        assert_eq!((o.order_type.as_deref(), o.offset_pct, o.time_in_force.as_deref()), (Some("limit"), Some(-0.5), Some("DAY")));
+        let again = parse_yaml_str(&serde_yaml::to_string(&ok).unwrap()).expect("roundtrip");
+        assert_eq!(again.strategy.order, ok.strategy.order);
+        assert!(parse_yaml_str(&doc("    type: limit\n")).is_ok(), "limit without offset = 0 offset");
+        assert!(parse_yaml_str(&doc("    type: market\n")).is_ok());
+        assert!(parse_yaml_str(&doc("    type: stop\n    offset_ticks: 2\n    time_in_force: BAR\n")).is_ok());
+        for (body, expect) in [
+            ("    type: market\n    offset_pct: 1\n", "ORDER_FIELD_INVALID: strategy.order.offset_pct"),
+            ("    type: market\n    time_in_force: DAY\n", "ORDER_FIELD_INVALID: strategy.order.time_in_force"),
+            ("    offset_ticks: 1\n", "ORDER_FIELD_INVALID: strategy.order.offset_ticks"),
+            ("    type: limit\n    offset_pct: 1\n    offset_ticks: 1\n", "ORDER_FIELD_INVALID: strategy.order.offset_ticks"),
+            ("    type: stop\n", "ORDER_FIELD_INVALID: strategy.order.offset_pct"),
+            ("    type: stop\n    offset_pct: 0\n", "ORDER_FIELD_INVALID: strategy.order.offset_pct"),
+            ("    type: limit\n    offset_pct: 20.5\n", "ORDER_FIELD_INVALID: strategy.order.offset_pct"),
+            ("    type: limit\n    offset_ticks: 501\n", "ORDER_FIELD_INVALID: strategy.order.offset_ticks"),
+            ("    type: limit\n    offset_ticks: 1.5\n", "ORDER_FIELD_INVALID: strategy.order.offset_ticks"),
+            ("    type: ioc\n", "ORDER_FIELD_INVALID: strategy.order.type"),
+            ("    type: limit\n    time_in_force: GTC\n", "ORDER_FIELD_INVALID: strategy.order.time_in_force"),
+            ("    type: limit\n    price: 3\n", "UNKNOWN_EXECUTION_KEY: strategy.order.price"),
+        ] {
+            let err = parse_err(&doc(body));
+            assert!(err.contains(expect), "{body:?} -> {err}");
+        }
+    }
+
+    /// O1: JSON 스키마(문서 계약 정본)와 파서 검사가 같은 order 를 받아들이고 거절한다.
+    #[test]
+    fn o1_schema_agrees_with_the_parser_on_normalized_orders() {
+        let schema_accepts = |order: &str| {
+            let value: serde_yaml::Value = serde_yaml::from_str(&doc_with(&format!("  order: {order}\n"), "", "")).unwrap();
+            crate::strategy_check::validate_schema(&value, false).is_ok()
+        };
+        for ok in ["{type: market}", "{type: limit}", "{type: limit, offset_pct: -0.5, time_in_force: DAY}",
+                   "{type: limit, offset_ticks: -2, time_in_force: BAR}", "{type: stop, offset_ticks: 2}", "{type: stop, offset_pct: -20}"] {
+            assert!(schema_accepts(ok), "schema must accept {ok}");
+            assert!(parse_yaml_str(&doc_with(&format!("  order: {ok}\n"), "", "")).is_ok(), "parser must accept {ok}");
+        }
+        for bad in ["{type: market, offset_pct: 1}", "{type: market, time_in_force: DAY}", "{offset_ticks: 1}", "{time_in_force: DAY}",
+                    "{type: limit, offset_pct: 1, offset_ticks: 1}", "{type: stop}", "{type: stop, offset_pct: 0}", "{type: stop, offset_ticks: 0}",
+                    "{type: limit, offset_pct: 20.5}", "{type: limit, offset_ticks: 501}", "{type: limit, offset_ticks: 1.5}",
+                    "{type: ioc}", "{type: limit, time_in_force: GTC}", "{type: limit, price: 3}"] {
+            assert!(!schema_accepts(bad), "schema must reject {bad}");
+            assert!(parse_yaml_str(&doc_with(&format!("  order: {bad}\n"), "", "")).is_err(), "parser must reject {bad}");
         }
     }
 

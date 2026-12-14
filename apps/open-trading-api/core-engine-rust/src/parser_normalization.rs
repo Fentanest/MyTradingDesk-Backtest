@@ -421,12 +421,13 @@ fn normalize_document_impl(doc: &mut Value, strict: bool) -> Result<()> {
         "document",
     )?;
     let strategy = &mut doc["strategy"];
-    known_keys(strategy, "id category version builder_mode position_sizing param_groups params state graph indicators candlesticks entry trading exit", "strategy")?;
+    known_keys(strategy, "id category version builder_mode position_sizing order param_groups params state graph indicators candlesticks entry trading exit", "strategy")?;
     known_keys(
         &strategy["position_sizing"],
         "basis value fixed_cash atr_period atr_multiplier",
         "strategy.position_sizing",
     )?;
+    normalize_strategy_order(strategy)?;
     if let Some(params) = strategy["params"].as_mapping() {
         for (name, def) in params {
             let path = format!("strategy.params.{}", name.as_str().unwrap_or("?"));
@@ -676,6 +677,67 @@ pub(crate) fn canonical_sizing_basis(raw: &str) -> Option<&'static str> {
 }
 pub(crate) fn canonical_stop_loss_basis(raw: &str) -> Option<&'static str> {
     canonical_alias(STOP_LOSS_BASIS_ALIASES, raw)
+}
+
+/// O1: `strategy.order` 정규화(대소문자·공백)와 검사. 생략·null 은 기존 market 동작 그대로다.
+/// 오류는 `ORDER_FIELD_INVALID: strategy.order.<필드>` 로 필드를 가리킨다(Python·TS 와 같은 규칙).
+fn normalize_strategy_order(strategy: &mut Value) -> Result<()> {
+    let Some(order) = strategy.get_mut("order") else { return Ok(()) };
+    if order.is_null() { return Ok(()); }
+    let invalid = |field: &str| format!("ORDER_FIELD_INVALID: strategy.order.{field}");
+    let Some(map) = order.as_mapping_mut() else {
+        return Err("EXECUTION_TYPE_MISMATCH: strategy.order: expected mapping".into());
+    };
+    known_keys_map(map, "type offset_pct offset_ticks time_in_force", "strategy.order")?;
+    for (key, upper) in [("type", false), ("time_in_force", true)] {
+        let Some(slot) = map.get_mut(key) else { continue };
+        let Some(text) = slot.as_str() else { return Err(invalid(key)) };
+        let text = text.trim();
+        *slot = Value::String(if upper { text.to_ascii_uppercase() } else { text.to_ascii_lowercase() });
+    }
+    let kind = map.get("type").and_then(Value::as_str).unwrap_or("market").to_owned();
+    if !matches!(kind.as_str(), "market" | "limit" | "stop") { return Err(invalid("type")); }
+    if let Some(tif) = map.get("time_in_force") {
+        if !matches!(tif.as_str(), Some("BAR" | "DAY")) { return Err(invalid("time_in_force")); }
+    }
+    // 계약: 2 와 2.0 모두 정수(Python·TS 와 같다). 정수값 실수는 정수로 바꿔 둔다.
+    if let Some(slot) = map.get_mut("offset_ticks") {
+        if let Some(n) = slot.as_f64().filter(|n| n.is_finite() && n.fract() == 0.0 && n.abs() <= 500.0) {
+            *slot = Value::Number((n as i64).into());
+        }
+    }
+    let pct = map.get("offset_pct");
+    let ticks = map.get("offset_ticks");
+    if let Some(v) = pct {
+        if v.as_f64().is_none_or(|n| !n.is_finite() || !(-20.0..=20.0).contains(&n)) { return Err(invalid("offset_pct")); }
+    }
+    if let Some(v) = ticks {
+        if v.as_i64().is_none_or(|n| !(-500..=500).contains(&n)) { return Err(invalid("offset_ticks")); }
+    }
+    if kind == "market" {
+        for key in ["offset_pct", "offset_ticks", "time_in_force"] {
+            if map.contains_key(key) { return Err(invalid(key)); }
+        }
+        return Ok(());
+    }
+    if pct.is_some() && ticks.is_some() { return Err(invalid("offset_ticks")); }
+    if kind == "stop" {
+        let zero = pct.and_then(Value::as_f64) == Some(0.0) || ticks.and_then(Value::as_i64) == Some(0);
+        if (pct.is_none() && ticks.is_none()) || zero {
+            return Err(invalid(if ticks.is_some() { "offset_ticks" } else { "offset_pct" }));
+        }
+    }
+    Ok(())
+}
+
+fn known_keys_map(map: &serde_yaml::Mapping, keys: &str, path: &str) -> Result<()> {
+    for key in map.keys() {
+        let key = key.as_str().unwrap_or("<non-string>");
+        if !keys.split_whitespace().any(|known| known == key) {
+            return Err(format!("UNKNOWN_EXECUTION_KEY: {path}.{key}"));
+        }
+    }
+    Ok(())
 }
 
 fn positive_finite(value: &Value) -> bool {

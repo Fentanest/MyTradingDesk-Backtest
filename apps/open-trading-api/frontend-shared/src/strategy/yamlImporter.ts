@@ -161,6 +161,7 @@ export function parseYamlToBuilderState(yamlString: string, runtimeParams: Recor
 
   const state: BuilderState = {
     metadata, indicators, entry, trading, exit, risk, positionSizing, algorithm,
+    ...(parsed.strategy.order ? { strategyOrder: { ...parsed.strategy.order } } : {}),
     ...(parsed.watch_bot?.signal_timeframe ? { signalTimeframe: parsed.watch_bot.signal_timeframe } : {}),
     strategyVersion: parsed.strategy.version,
     stateScope: parsed.strategy.state?.scope,

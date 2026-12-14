@@ -1,5 +1,5 @@
-import type { RiskManagement } from "./builder-types";
-import { riskBlockRequiredError, riskFieldError } from "./yamlNormalization";
+import type { RiskManagement, StrategyOrderConfig } from "./builder-types";
+import { riskBlockRequiredError, riskFieldError, strategyOrderError } from "./yamlNormalization";
 
 /** 계약 1.2 RISK_FIELD_INVALID 경로 → 화면 안내. 판정 자체는 riskFieldError(가져오기와 같은 규칙). */
 const FIELD_HINTS: Record<string, string> = {
@@ -103,4 +103,34 @@ export function pruneLegacyRisk<T>(risk: T): { risk: T; pruned: boolean; enabled
     pruned = true;
   }
   return { risk: (pruned ? next : risk) as T, pruned, enabled };
+}
+
+/** O1: `ORDER_FIELD_INVALID` 경로 → 화면 안내. */
+const ORDER_FIELD_HINTS: Record<string, string> = {
+  type: "주문 유형은 시장가(market)·지정가(limit)·스톱(stop)만 쓸 수 있습니다.",
+  offset_pct: "가격 오프셋(%)은 -20 이상 20 이하의 수여야 하고, 시장가에는 쓸 수 없으며, 스톱은 0이 아니어야 합니다.",
+  offset_ticks: "가격 오프셋(틱)은 -500 이상 500 이하의 정수여야 하고, %와 함께 쓸 수 없으며, 스톱은 0이 아니어야 합니다.",
+  time_in_force: "유효기간은 BAR(다음 1봉)·DAY(당일)만 쓸 수 있고 시장가에는 쓸 수 없습니다.",
+};
+
+/** O1: 전략 주문 유형 입력의 오류 문구(없으면 빈 배열). 가져오기와 같은 계약 검사를 돌린다. */
+export function strategyOrderErrors(order: StrategyOrderConfig | undefined): string[] {
+  const error = strategyOrderError({ order });
+  if (!error) return [];
+  const field = error.replace(/^ORDER_FIELD_INVALID: strategy\.order\./, "");
+  return [`${ORDER_FIELD_HINTS[field] ?? "전략 주문 유형 값을 확인하세요."} (${error})`];
+}
+
+export const STRATEGY_ORDER_BACKTEST_ONLY_NOTICE =
+  "백테스트 전용 옵션입니다. 워치봇 실매매에서는 미지원으로 거절됩니다.";
+
+/**
+ * O1: 워치봇이 실행하지 못하는 주문 설정이면 안내 문구, 아니면 null. WTS 는 지정가+DAY+% 오프셋만
+ * 실행하고 스톱·BAR(생략 포함)·틱 오프셋은 활성화 시점에 거절한다(침묵 시장가 폴백 없음).
+ */
+export function strategyOrderBacktestOnlyNotice(order: StrategyOrderConfig | undefined): string | null {
+  const kind = order?.type?.trim().toLowerCase();
+  if (!order || !kind || kind === "market") return null;
+  const tif = (order.time_in_force ?? "BAR").trim().toUpperCase();
+  return kind === "stop" || tif !== "DAY" || order.offset_ticks !== undefined ? STRATEGY_ORDER_BACKTEST_ONLY_NOTICE : null;
 }

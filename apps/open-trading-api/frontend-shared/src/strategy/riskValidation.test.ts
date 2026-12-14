@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { DEFAULT_RISK_MANAGEMENT, type RiskManagement } from "./builder-types";
-import { riskManagementErrors } from "./riskValidation";
+import { riskManagementErrors, strategyOrderBacktestOnlyNotice, strategyOrderErrors } from "./riskValidation";
 import { parseYamlToBuilderState } from "./yamlImporter";
 import { buildYamlStrategy, buildYamlString } from "./yamlSerializer";
 
@@ -95,6 +95,68 @@ test("S1 기준값의 공백·대소문자는 가져오기에서 정규화되어
   const out = JSON.parse(JSON.stringify(buildYamlStrategy(state).risk)) as Record<string, unknown>;
   assert.deepEqual(out.take_profit, { enabled: true, basis: "r_multiple", r_multiple: 2 });
   assert.deepEqual(out.trailing_stop, { enabled: true, basis: "atr", atr_period: 10, atr_multiplier: 3 });
+});
+
+// ---- BT #80 O1: strategy.order ----
+const orderDoc = (order: string) => `version: "1.2"
+metadata: {name: O1}
+strategy:
+  id: o1
+${order}  entry: {logic: AND, conditions: [{indicator: close, operator: greater_than, value: 1}]}
+  exit: {logic: OR, conditions: []}
+`;
+
+const orderOf = (yamlText: string) => parseYamlToBuilderState(yamlText).state.strategyOrder;
+
+test("order 생략은 상태에도 직렬화에도 키가 없다(기존 전략 YAML 불변)", () => {
+  const { state } = parseYamlToBuilderState(orderDoc(""));
+  assert.equal(state.strategyOrder, undefined);
+  assert.equal("order" in buildYamlStrategy(state).strategy, true, "키는 있어도 값이 undefined 라 직렬화 문자열에는 나오지 않는다");
+  assert.doesNotMatch(buildYamlString(state), /order:/);
+});
+
+test("대소문자·공백은 정규화되고 왕복해도 같다", () => {
+  const order = orderOf(orderDoc('  order: {type: " LIMIT ", offset_pct: -0.5, time_in_force: " day "}\n'));
+  assert.deepEqual(order, { type: "limit", offset_pct: -0.5, time_in_force: "DAY" });
+  const again = parseYamlToBuilderState(buildYamlString(parseYamlToBuilderState(orderDoc('  order: {type: " LIMIT ", offset_pct: -0.5, time_in_force: " day "}\n')).state));
+  assert.deepEqual(again.state.strategyOrder, order);
+  assert.deepEqual(orderOf(orderDoc("  order: {type: stop, offset_ticks: 2}\n")), { type: "stop", offset_ticks: 2 });
+  assert.deepEqual(orderOf(orderDoc("  order: {type: limit}\n")), { type: "limit" });
+});
+
+test("잘못된 order 는 필드 경로와 함께 거절한다", () => {
+  const cases: Array<[string, string]> = [
+    ["{type: market, offset_pct: 1}", "offset_pct"],
+    ["{type: market, time_in_force: DAY}", "time_in_force"],
+    ["{offset_ticks: 1}", "offset_ticks"],
+    ["{type: limit, offset_pct: 1, offset_ticks: 1}", "offset_ticks"],
+    ["{type: stop}", "offset_pct"],
+    ["{type: stop, offset_pct: 0}", "offset_pct"],
+    ["{type: stop, offset_ticks: 0}", "offset_ticks"],
+    ["{type: limit, offset_pct: 20.5}", "offset_pct"],
+    ["{type: limit, offset_ticks: 501}", "offset_ticks"],
+    ["{type: limit, offset_ticks: 1.5}", "offset_ticks"],
+    ["{type: ioc}", "type"],
+    ["{type: limit, time_in_force: GTC}", "time_in_force"],
+  ];
+  for (const [order, field] of cases) {
+    assert.throws(() => parseYamlToBuilderState(orderDoc(`  order: ${order}\n`)), new RegExp(`ORDER_FIELD_INVALID: strategy\\.order\\.${field}$`), order);
+  }
+  assert.throws(() => parseYamlToBuilderState(orderDoc("  order: {type: limit, price: 3}\n")), /UNKNOWN_EXECUTION_KEY: strategy\.order\.price/);
+  assert.throws(() => parseYamlToBuilderState(orderDoc("  order: limit\n")), /EXECUTION_TYPE_MISMATCH: strategy\.order: expected mapping/);
+});
+
+test("편집기 검사와 워치봇 미지원 안내 문구", () => {
+  assert.deepEqual(strategyOrderErrors(undefined), []);
+  assert.deepEqual(strategyOrderErrors({ type: "limit", offset_pct: -1, time_in_force: "DAY" }), []);
+  assert.match(strategyOrderErrors({ type: "stop" })[0], /ORDER_FIELD_INVALID: strategy\.order\.offset_pct/);
+  assert.equal(strategyOrderBacktestOnlyNotice(undefined), null);
+  assert.equal(strategyOrderBacktestOnlyNotice({ type: "market" }), null);
+  assert.equal(strategyOrderBacktestOnlyNotice({ type: "limit", offset_pct: 1, time_in_force: "DAY" }), null);
+  const notice = /백테스트 전용 옵션입니다\. 워치봇 실매매에서는 미지원으로 거절됩니다\./;
+  assert.match(strategyOrderBacktestOnlyNotice({ type: "stop", offset_pct: 1, time_in_force: "DAY" }) ?? "", notice);
+  assert.match(strategyOrderBacktestOnlyNotice({ type: "limit", offset_pct: 1 }) ?? "", notice, "BAR 생략도 BAR");
+  assert.match(strategyOrderBacktestOnlyNotice({ type: "limit", offset_ticks: 2, time_in_force: "DAY" }) ?? "", notice);
 });
 
 const R2_SIZING = "  position_sizing: {basis: atr_risk, value: 1, atr_period: 14, atr_multiplier: 2}\n";

@@ -3,6 +3,7 @@ import type {
   RiskManagement,
   RiskPercentRule,
   StopLossRule,
+  StrategyOrderConfig,
   TimeStopRule,
   TrailingStopRule,
 } from "@/generated/frontend-shared/strategy/builder-types";
@@ -89,6 +90,64 @@ export function updateReentryCooldown(
   // 봉 수가 있으면 켜진 규칙, 없으면 꺼진 규칙(켜짐+bars 없음은 계약 위반).
   next.enabled = next.bars !== null;
   if (next.bars === null && next.after === null) return undefined;
+  return next;
+}
+
+/** O1 주문 유형 선택지. 시장가(기본)는 `strategy.order` 키가 없는 상태다. */
+export type StrategyOrderTypeChoice = "market" | "limit" | "stop";
+export type StrategyOrderOffsetMode = "pct" | "ticks";
+
+/** 스톱을 처음 고를 때 채우는 기준가 대비 오프셋(%). 스톱은 0이 아닌 오프셋이 필수다. */
+export const DEFAULT_STOP_OFFSET_PCT = 1;
+
+export function strategyOrderTypeOf(order: StrategyOrderConfig | undefined): StrategyOrderTypeChoice {
+  return order?.type === "limit" || order?.type === "stop" ? order.type : "market";
+}
+
+export function strategyOrderOffsetModeOf(order: StrategyOrderConfig | undefined): StrategyOrderOffsetMode {
+  return order?.offset_ticks !== undefined ? "ticks" : "pct";
+}
+
+/** 주문 유형 변경. 시장가는 블록 전체를 지운다. 지정가↔스톱은 오프셋·유효기간을 이어 간다. */
+export function setStrategyOrderType(
+  current: StrategyOrderConfig | undefined,
+  type: StrategyOrderTypeChoice,
+): StrategyOrderConfig | undefined {
+  if (type === "market") return undefined;
+  const next: StrategyOrderConfig = { ...current, type };
+  const hasOffset = (next.offset_pct ?? next.offset_ticks ?? 0) !== 0;
+  if (type === "stop" && !hasOffset) {
+    delete next.offset_ticks;
+    next.offset_pct = DEFAULT_STOP_OFFSET_PCT;
+  }
+  return next;
+}
+
+/** 오프셋 방식·값 변경(%와 틱은 함께 쓸 수 없다). 값을 비우면 두 키를 모두 지운다(지정가는 0 오프셋). */
+export function setStrategyOrderOffset(
+  current: StrategyOrderConfig | undefined,
+  mode: StrategyOrderOffsetMode,
+  value: number | null,
+): StrategyOrderConfig | undefined {
+  if (!current || strategyOrderTypeOf(current) === "market") return current;
+  const next: StrategyOrderConfig = { ...current };
+  delete next.offset_pct;
+  delete next.offset_ticks;
+  if (value === null || Number.isNaN(value)) return next;
+  if (mode === "pct") next.offset_pct = value;
+  else next.offset_ticks = Math.trunc(value);
+  return next;
+}
+
+/** 유효기간 변경. BAR(다음 1봉)은 기본값이라 키를 지운다. */
+export function setStrategyOrderTimeInForce(
+  current: StrategyOrderConfig | undefined,
+  tif: "BAR" | "DAY",
+): StrategyOrderConfig | undefined {
+  if (!current || strategyOrderTypeOf(current) === "market") return current;
+  const next: StrategyOrderConfig = { ...current };
+  if (tif === "DAY") next.time_in_force = "DAY";
+  else delete next.time_in_force;
   return next;
 }
 

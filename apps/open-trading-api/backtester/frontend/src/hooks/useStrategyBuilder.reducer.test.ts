@@ -29,3 +29,13 @@ test("SET_WATCH_BOT 은 신호 봉을 검증 문맥(signalTimeframe)과 함께 �
   assert.equal(off.watchBot, undefined);
   assert.equal(off.signalTimeframe, undefined);
 });
+
+test("SET_STRATEGY_ORDER 는 주문을 넣고, 시장가(undefined)는 키 자체를 지운다", async () => {
+  const { buildYamlString } = await import("@/generated/frontend-shared/strategy/yamlSerializer");
+  const on = builderReducer(baseState(), { type: "SET_STRATEGY_ORDER", payload: { type: "limit", offset_pct: -1, time_in_force: "DAY" } });
+  assert.deepEqual(on.strategyOrder, { type: "limit", offset_pct: -1, time_in_force: "DAY" });
+  assert.match(buildYamlString(on), /order:\n\s+type: limit/);
+  const off = builderReducer(on, { type: "SET_STRATEGY_ORDER", payload: undefined });
+  assert.equal("strategyOrder" in off, false);
+  assert.doesNotMatch(buildYamlString(off), /order:/);
+});

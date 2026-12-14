@@ -1,5 +1,5 @@
 {
- "comment": "BT #80 B1: Go gateway (auto routing) and Python LEAN (explicit rejection) must agree on this matrix. Shared by backtest_routing_test.go and test_b1_lean_routing.py. Optional `risk` is the strategy risk block; `risk_rejects` = LEAN refuses it (LEAN_PROTECT_LEDGER_UNSUPPORTED) and Go auto-routes it to Rust.",
+ "comment": "BT #80 B1: Go gateway (auto routing) and Python LEAN (explicit rejection) must agree on this matrix. Shared by backtest_routing_test.go and test_b1_lean_routing.py. Optional `risk` is the strategy risk block; `risk_rejects` = LEAN refuses it (LEAN_PROTECT_LEDGER_UNSUPPORTED) and Go auto-routes it to Rust. Optional `order` (O1) is a strategy.order mapping: Go routes limit/stop to Rust unless engine=lean is explicit, and Python LEAN lists LEAN_ORDER_TYPE_UNSUPPORTED exactly when `order_rejects`.",
  "cases": [
   {
    "fill_model": null,
@@ -440,6 +440,114 @@
     "max_scale_in_count": 2
    },
    "risk_rejects": true
+  },
+  {
+   "name": "order_market",
+   "fill_model": "candle_close",
+   "engine": "",
+   "go_rust": false,
+   "lean_rejects": false,
+   "order": {
+    "type": "market"
+   },
+   "order_rejects": false
+  },
+  {
+   "name": "order_market",
+   "fill_model": "candle_close",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": false,
+   "order": {
+    "type": "market"
+   },
+   "order_rejects": false
+  },
+  {
+   "name": "order_market",
+   "fill_model": "candle_close",
+   "engine": "rust",
+   "go_rust": true,
+   "lean_rejects": false,
+   "order": {
+    "type": "market"
+   },
+   "order_rejects": false
+  },
+  {
+   "name": "order_limit",
+   "fill_model": "candle_close",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "order": {
+    "type": "limit",
+    "offset_pct": -0.5,
+    "time_in_force": "DAY"
+   },
+   "order_rejects": true
+  },
+  {
+   "name": "order_limit",
+   "fill_model": "candle_close",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": true,
+   "order": {
+    "type": "limit",
+    "offset_pct": -0.5,
+    "time_in_force": "DAY"
+   },
+   "order_rejects": true
+  },
+  {
+   "name": "order_limit",
+   "fill_model": "candle_close",
+   "engine": "rust",
+   "go_rust": true,
+   "lean_rejects": true,
+   "order": {
+    "type": "limit",
+    "offset_pct": -0.5,
+    "time_in_force": "DAY"
+   },
+   "order_rejects": true
+  },
+  {
+   "name": "order_stop",
+   "fill_model": "candle_close",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "order": {
+    "type": "stop",
+    "offset_ticks": 2
+   },
+   "order_rejects": true
+  },
+  {
+   "name": "order_stop",
+   "fill_model": "candle_close",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": true,
+   "order": {
+    "type": "stop",
+    "offset_ticks": 2
+   },
+   "order_rejects": true
+  },
+  {
+   "name": "order_stop",
+   "fill_model": "candle_close",
+   "engine": "rust",
+   "go_rust": true,
+   "lean_rejects": true,
+   "order": {
+    "type": "stop",
+    "offset_ticks": 2
+   },
+   "order_rejects": true
   }
  ]
 }

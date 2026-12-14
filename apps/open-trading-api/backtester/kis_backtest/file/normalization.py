@@ -150,6 +150,50 @@ def _positive_finite(value):
     return _number(value) and value > 0
 
 
+def normalize_strategy_order(strategy):
+    """O1: strategy.order 정규화(대소문자·공백)와 검사. 생략·None 은 기존 market 동작 그대로다.
+
+    오류는 `ORDER_FIELD_INVALID: strategy.order.<필드>`(Rust·TS 와 같은 규칙)로 필드를 가리킨다.
+    """
+    order = strategy.get('order') if isinstance(strategy, dict) else None
+    if order is None:
+        return
+
+    def invalid(field):
+        raise ValueError(f'ORDER_FIELD_INVALID: strategy.order.{field}')
+
+    if not isinstance(order, dict):
+        raise ValueError('EXECUTION_TYPE_MISMATCH: strategy.order: expected mapping')
+    known_keys(order, 'type offset_pct offset_ticks time_in_force', 'strategy.order')
+    for key, upper in (('type', False), ('time_in_force', True)):
+        if key in order:
+            if not isinstance(order[key], str):
+                invalid(key)
+            text = order[key].strip()
+            order[key] = text.upper() if upper else text.lower()
+    kind = order.get('type', 'market')
+    if kind not in ('market', 'limit', 'stop'):
+        invalid('type')
+    if 'time_in_force' in order and order['time_in_force'] not in ('BAR', 'DAY'):
+        invalid('time_in_force')
+    pct, ticks = order.get('offset_pct'), order.get('offset_ticks')
+    if 'offset_pct' in order and not (_number(pct) and -20 <= pct <= 20):
+        invalid('offset_pct')
+    if 'offset_ticks' in order and not (_integer(ticks) and -500 <= ticks <= 500):
+        invalid('offset_ticks')
+    if 'offset_ticks' in order:
+        order['offset_ticks'] = ticks = int(ticks)  # 계약: 2 와 2.0 모두 정수
+    if kind == 'market':
+        for key in ('offset_pct', 'offset_ticks', 'time_in_force'):
+            if key in order:
+                invalid(key)
+        return
+    if 'offset_pct' in order and 'offset_ticks' in order:
+        invalid('offset_ticks')
+    if kind == 'stop' and (('offset_pct' not in order and 'offset_ticks' not in order) or pct == 0 or ticks == 0):
+        invalid('offset_ticks' if 'offset_ticks' in order else 'offset_pct')
+
+
 def _extended_basis(block, basis):
     """S1 확장 기준(atr·r_multiple). 별칭 표(defaults.json) 밖이라 따로 본다."""
     key = basis.strip().lower() if isinstance(basis, str) else None
@@ -349,6 +393,7 @@ def normalize_document(value):
     from ..core.param_resolver import validate_reference_locations
     validate_reference_locations(doc)
     strategy = doc.get('strategy', {})
+    normalize_strategy_order(strategy)
     for name, definition in strategy.get('params', {}).items():
         path = f'strategy.params.{name}'
         known_keys(definition, 'default type options min max step title label description runtime_input group', path)

@@ -1093,3 +1093,45 @@ U2 집계: C 48개 복원으로 C/W 동일 바이트 행을 분리하여 471행�
   - 두 엔진 모두 총자산 기준 `reserve = ceil(equity × pct / 100)` 를 선차감해 `spendable = available_cash.saturating_sub(reserve)` 만 사용하고, 주기 종료 시 잔여 현금이 `reserve` 미만으로 내려가지 않음을 보장한다.
   - **BT (`shared_cash`)**: 같은 봉에 여러 종목 매수 신호가 동시에 나오면 `symbols` 결정적 순서대로 `spendable` 에서 수수료 포함 매수액을 순차 선차감한다(미지정 사이징은 `equity / effective_slots` 상한, `fixtures/portfolio-risk-parity-v1.json`의 `min_cash_reserve_pct.multi_symbol_same_cycle`).
   - **WTS 워치봇**: `reserve` 를 한 번 선차감한 `planned_cash_balance` 를 같은 주기의 동시 매수 후보 종목에 균등 분배한다(`planned_cash_balance / remaining_buy_candidates`).
+
+## 전략 주문 유형 O1 — `strategy.order` 지정가·스톱·유효기간 (BT #80 ↔ WTS #139, 2026-12-14)
+
+선택적 옵트인이다. **`strategy.order` 생략 = `type: market` = 기존 동작 그대로**(기존 전략 YAML 왕복·백테스트·워치봇 결과 변화 0건, 직렬화에서 키가 생기지 않는다).
+
+```yaml
+strategy:
+  order:
+    type: market | limit | stop      # 기본 market
+    offset_pct: -0.5                 # 선택, 유한 -20.0..20.0 (offset_ticks 와 동시 금지)
+    offset_ticks: -2                 # 선택, 정수 -500..500 (offset_pct 와 동시 금지)
+    time_in_force: BAR | DAY         # 선택, 기본 BAR (limit·stop 전용)
+```
+
+| 규칙 | 오류 |
+|---|---|
+| 미지 키 | `UNKNOWN_EXECUTION_KEY: strategy.order.<키>` |
+| 매핑이 아님 | `EXECUTION_TYPE_MISMATCH: strategy.order: expected mapping` |
+| `type`(문자열, 공백·대소문자는 `limit`·`stop`·`market` 으로 정규화)이 세 값 밖 | `ORDER_FIELD_INVALID: strategy.order.type` |
+| `time_in_force`(공백·대소문자는 `BAR`·`DAY` 로 정규화)가 두 값 밖 | `ORDER_FIELD_INVALID: strategy.order.time_in_force` |
+| `offset_pct` 가 유한 수가 아니거나 범위 밖 | `ORDER_FIELD_INVALID: strategy.order.offset_pct` |
+| `offset_ticks` 가 정수(2 와 2.0 모두 정수)가 아니거나 범위 밖 | `ORDER_FIELD_INVALID: strategy.order.offset_ticks` |
+| `market`(또는 type 생략)에 `offset_pct`·`offset_ticks`·`time_in_force` 지정(무시 금지) | 지정된 첫 필드(`offset_pct` → `offset_ticks` → `time_in_force`)의 `ORDER_FIELD_INVALID` |
+| `offset_pct` 와 `offset_ticks` 동시 | `ORDER_FIELD_INVALID: strategy.order.offset_ticks` |
+| `stop` 에 오프셋이 없거나 0 | `ORDER_FIELD_INVALID: strategy.order.offset_pct`(틱을 적었으면 `.offset_ticks`) |
+
+`limit` 의 오프셋 생략 = 0(신호 봉 종가 지정가). 검사 위치는 Rust `parser_normalization.rs`·Python `kis_backtest/file/normalization.py`·TS `yamlNormalization.ts` 네 곳(+스키마)이 같은 규칙이다.
+
+### 실행
+
+| 엔진 | `limit`·`stop` | 근거 |
+|---|---|---|
+| BT Rust 재생 | 지원 | 아래 체결 규칙 |
+| BT LEAN | 명시 거부 `LEAN_ORDER_TYPE_UNSUPPORTED: strategy.order.type`; 게이트웨이 자동 라우팅은 Rust(`engine=lean` 을 명시하면 LEAN 이 거부) | LEAN 은 신호 봉 종가 시장가만 한다 |
+| WTS 워치봇 | `limit` + `time_in_force: DAY` + `offset_pct`(틱 없음)만 허용. 오프셋(0~10 %, 생략 = 0)은 WTS 지정가의 시장가 대비 체결 허용 폭(`limit_slippage_cap_pct`)으로 매핑하며, 음수·10 초과는 `offset_pct` 로 거절한다(WTS 에는 시장가보다 유리한 쪽에 걸어 두는 대기 지정가가 없다). 일반 진입·청산 신호에만 적용하고 보호·강제 청산은 작업의 기존 주문 방식 그대로 나간다. 작업이 지정가(`order_price_type: limit`)를 이미 확정했다면 작업 허용 폭과 전략 오프셋이 같아야 하고 다르면 `offset_pct` 로 거절한다. `stop`·`BAR`(생략 포함)·`offset_ticks` 는 활성화·해석 시점에 `RISK_POLICY_UNRESOLVED: strategy.order.<type｜time_in_force｜offset_ticks>` 로 거절(침묵 시장가 폴백 금지). 보호 전용 런타임(보유분 청산)은 전략 주문 유형을 보지 않는다 | 증권사 진입 스톱·봉 단위 자동 취소 TIF·틱 오프셋이 WTS 에 없다 |
+
+BT Rust 체결(시장가·생략은 기존 `fill_model` 경로 그대로):
+- 신호 봉 종가 `C` 에서 목표가·트리거가 = `C×(1+offset_pct/100)` 또는 `C+offset_ticks×tick(C)`. 호가 단위(국장 KRX 가격대별, 미장 1달러 이상 0.01·미만 0.0001)에 **체결이 더 어려운 쪽**으로 맞춘다(지정가 매수·스톱 매도는 내림, 지정가 매도·스톱 매수는 올림). 신호 봉에서는 체결하지 않고 다음 봉부터 판정한다.
+- 지정가 매수 `low ≤ 목표가` → 체결가 `min(open, 목표가)`; 지정가 매도 `high ≥ 목표가` → `max(open, 목표가)`. 스톱 매수 `high ≥ 트리거` → `max(open, 트리거)`; 스톱 매도 `low ≤ 트리거` → `min(open, 트리거)`. 지정가는 슬리피지 없이, 스톱은 트리거 뒤 시장가라 슬리피지를 적용한다.
+- `BAR`: 다음 1봉에 체결되지 않으면 폐기. `DAY`: 같은 거래일 안의 다음 봉들로 이월하고 거래일이 바뀌면 폐기(일봉에서는 `BAR` 와 같다). 체결 시점에 주문 가능 창·진입 허용·보호 래치·상장폐지 당일·일일 매수 한도·진입창·보유 상태를 다시 검증한다.
+- **보호 청산 우선**: 손절·추적 손절·본전·시간 청산·상장폐지 청산·보호 청산은 `strategy.order` 에 막히거나 미뤄지지 않고 기존 경로로 즉시 처리되며, 같은 봉에 발생하면 미체결 대기 주문을 취소한다. 반대 방향 신호도 대기 주문을 취소한다. 같은 방향 신호는 대기 주문을 새 목표가로 교체한다.
+- `fill_model: order_book` 과의 조합은 `ORDER_TYPE_FILL_MODEL_UNSUPPORTED` 로 거부한다.

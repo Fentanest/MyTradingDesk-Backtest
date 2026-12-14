@@ -92,6 +92,11 @@ def collect_lean_unsupported_strategy_features(strategy_yaml, param_overrides=No
             for key in ('action', 'sizing_basis', 'sizing_value'):
                 if mapping.get(key) not in (None, ''):
                     unsupported.append(f'LEAN_ACTION_SIZING_UNSUPPORTED: {path}.{key}')
+    # O1: 전략 지정가·스톱은 Rust 재생 전용이다(LEAN 은 신호 봉 종가 시장가). 생략·market 은 기존 그대로.
+    order = strategy.get('order')
+    order_type = order.get('type') if isinstance(order, dict) else None
+    if isinstance(order_type, str) and order_type.strip().lower() not in ('', 'market'):
+        unsupported.append('LEAN_ORDER_TYPE_UNSUPPORTED: strategy.order.type')
     # Bind historical scope/trigger params before deciding, as the runtime does.
     resolved, _ = resolve_document(raw, param_overrides)
     # Checked on the bound document so a `$param` resolving to `weekday` is refused too.

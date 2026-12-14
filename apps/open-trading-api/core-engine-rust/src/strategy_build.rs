@@ -74,6 +74,7 @@ pub(crate) fn build_custom_strategy_artifact(
         strategy: parser::Strategy {
             // 빌더가 만드는 전략은 아직 진입 크기를 안 싣는다(전략 기본값 없음).
             position_sizing: None,
+            order: None,
             id: strategy_id.clone(),
             category: "custom".to_string(),
             version: None,

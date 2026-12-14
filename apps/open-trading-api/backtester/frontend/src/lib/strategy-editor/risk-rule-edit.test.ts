@@ -69,3 +69,27 @@ test("r_multiple take-profit without stop-loss warns", () => {
   assert.equal(takeProfitNeedsStopLoss(risk), true);
   assert.equal(takeProfitNeedsStopLoss({ ...risk, stopLoss: { ...risk.stopLoss, enabled: true } }), false);
 });
+
+test("O1: 주문 유형 편집 — 시장가는 키를 만들지 않고, 지정가↔스톱·오프셋·유효기간이 계약을 지킨다", async () => {
+  const edit = await import("./risk-rule-edit");
+  assert.equal(edit.setStrategyOrderType(undefined, "market"), undefined);
+  assert.equal(edit.setStrategyOrderType({ type: "limit", offset_pct: -1 }, "market"), undefined);
+  const limit = edit.setStrategyOrderType(undefined, "limit");
+  assert.deepEqual(limit, { type: "limit" });
+  // 스톱은 0이 아닌 오프셋이 필수라 기본 오프셋을 채운다. 이미 있으면 유지한다.
+  assert.deepEqual(edit.setStrategyOrderType(limit, "stop"), { type: "stop", offset_pct: edit.DEFAULT_STOP_OFFSET_PCT });
+  assert.deepEqual(edit.setStrategyOrderType({ type: "limit", offset_ticks: 3 }, "stop"), { type: "stop", offset_ticks: 3 });
+  // %와 틱은 함께 쓰지 않는다.
+  const pct = edit.setStrategyOrderOffset(limit, "pct", -0.5);
+  assert.deepEqual(pct, { type: "limit", offset_pct: -0.5 });
+  assert.deepEqual(edit.setStrategyOrderOffset(pct, "ticks", 2.9), { type: "limit", offset_ticks: 2 });
+  assert.deepEqual(edit.setStrategyOrderOffset(pct, "pct", null), { type: "limit" });
+  assert.equal(edit.setStrategyOrderOffset(undefined, "pct", 1), undefined);
+  // 유효기간: BAR 는 기본값이라 키를 지운다.
+  const day = edit.setStrategyOrderTimeInForce(pct, "DAY");
+  assert.deepEqual(day, { type: "limit", offset_pct: -0.5, time_in_force: "DAY" });
+  assert.deepEqual(edit.setStrategyOrderTimeInForce(day, "BAR"), { type: "limit", offset_pct: -0.5 });
+  assert.equal(edit.setStrategyOrderTimeInForce(undefined, "DAY"), undefined);
+  assert.equal(edit.strategyOrderTypeOf(undefined), "market");
+  assert.equal(edit.strategyOrderOffsetModeOf({ type: "limit", offset_ticks: 1 }), "ticks");
+});

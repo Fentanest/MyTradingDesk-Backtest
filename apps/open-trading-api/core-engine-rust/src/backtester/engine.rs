@@ -70,6 +70,9 @@ pub fn run_with_series(
     let candle_interval = req.candle_interval()?;
     if let Some(plan) = graph_plan {
         plan.risk.policy.validate(candle_interval.is_intraday()).map_err(anyhow::Error::msg)?;
+        if plan.order.is_some() && req.fill_model == "order_book" {
+            anyhow::bail!("ORDER_TYPE_FILL_MODEL_UNSUPPORTED: strategy.order limit/stop cannot be combined with fill_model order_book");
+        }
         if plan.requires_session_context() {
             let session = req.session.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow::anyhow!(crate::backtest_api::SESSION_CONTEXT_REQUIRED))?;
             crate::session_evaluation::SessionContracts::load()?.session(session).map_err(anyhow::Error::msg)?;
