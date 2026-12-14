@@ -326,6 +326,17 @@ pub struct Risk {
     /// S1 계약(실행은 S2): 추가매수 횟수 한도.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_scale_in_count: Option<u64>,
+    /// R2 계약(실행은 R3/R5a): 포트폴리오 위험 한도. 생략 = 비활성.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_open_positions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_loss_limit_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_drawdown_limit_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cash_reserve_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volatility_target: Option<VolatilityTargetConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regime_guard: Option<RegimeGuard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -345,7 +356,7 @@ pub struct Risk {
 /// 전 재산이 들어가 있으면 손절폭이 곧 계좌 낙폭이다.
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct PositionSizing {
-    /// equity_pct | cash_pct | fixed_cash | fixed_qty | risk_pct
+    /// equity_pct | cash_pct | fixed_cash | fixed_qty | risk_pct | atr_risk
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,6 +366,24 @@ pub struct PositionSizing {
     /// 비율 설정을 지우지 않아도 된다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_cash: Option<f64>,
+    /// R2 계약(실행은 R3/R5a): `basis = atr_risk` 의 Wilder ATR 기간·배수.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atr_period: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atr_multiplier: Option<f64>,
+}
+
+/// R2 계약: 목표 연율 변동성으로 수량을 줄이는 직교 모디파이어.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct VolatilityTargetConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_annual_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookback_bars: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_scale: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -1511,6 +1540,45 @@ strategy:
         ] {
             let err = parse_err(&risk(body));
             assert!(err.contains(expect), "{body:?} -> {err}");
+        }
+    }
+
+    /// R2: 포트폴리오 위험 한도·atr_risk 사이징 왕복과 거부.
+    #[test]
+    fn r2_portfolio_risk_roundtrip_and_reject() {
+        let both = |sizing: &str, risk: &str| doc_with(sizing, &format!("risk:\n{risk}"), "");
+        let sizing_ok = "  position_sizing:\n    basis: atr_risk\n    value: 1\n    atr_period: 14\n    atr_multiplier: 2\n";
+        let risk_ok = "  max_open_positions: 3\n  daily_loss_limit_pct: 2\n  max_drawdown_limit_pct: 10\n  min_cash_reserve_pct: 0\n  volatility_target: {enabled: true, target_annual_pct: 15, lookback_bars: 20, max_scale: 1}\n";
+        let parsed = parse_yaml_str(&both(sizing_ok, risk_ok)).expect("R2 parses");
+        let sizing = parsed.strategy.position_sizing.as_ref().expect("sizing");
+        assert_eq!((sizing.atr_period, sizing.atr_multiplier), (Some(14), Some(2.0)));
+        let r = parsed.risk.as_ref().expect("risk");
+        assert_eq!((r.max_open_positions, r.min_cash_reserve_pct), (Some(3), Some(0.0)));
+        assert_eq!(r.volatility_target.as_ref().and_then(|v| v.lookback_bars), Some(20));
+        let again = parse_yaml_str(&serde_yaml::to_string(&parsed).unwrap()).expect("roundtrip");
+        assert_eq!(again.risk.unwrap().max_drawdown_limit_pct, Some(10.0));
+        for (sizing, risk, expect) in [
+            ("", "  max_open_positions: 0\n", "RISK_FIELD_INVALID: risk.max_open_positions"),
+            ("", "  daily_loss_limit_pct: 0\n", "RISK_FIELD_INVALID: risk.daily_loss_limit_pct"),
+            ("", "  max_drawdown_limit_pct: 101\n", "RISK_FIELD_INVALID: risk.max_drawdown_limit_pct"),
+            ("", "  min_cash_reserve_pct: 100\n", "RISK_FIELD_INVALID: risk.min_cash_reserve_pct"),
+            ("", "  min_cash_reserve_pct: .nan\n", "RISK_FIELD_INVALID: risk.min_cash_reserve_pct"),
+            ("", "  volatility_target: {enabled: true, lookback_bars: 20, max_scale: 1}\n", "RISK_FIELD_INVALID: risk.volatility_target.target_annual_pct"),
+            ("", "  volatility_target: {enabled: true, target_annual_pct: 15, max_scale: 1}\n", "RISK_FIELD_INVALID: risk.volatility_target.lookback_bars"),
+            ("", "  volatility_target: {enabled: false, lookback_bars: 2}\n", "RISK_FIELD_INVALID: risk.volatility_target.lookback_bars"),
+            ("", "  volatility_target: {enabled: true, target_annual_pct: 15, lookback_bars: 20, max_scale: 0}\n", "RISK_FIELD_INVALID: risk.volatility_target.max_scale"),
+            ("", "  volatility_target: {target_annual_pct: 15}\n", "RISK_FIELD_INVALID: risk.volatility_target.enabled"),
+            ("", "  volatility_target: {enabled: false, target_pct: 15}\n", "UNKNOWN_EXECUTION_KEY: risk.volatility_target.target_pct"),
+            ("  position_sizing:\n    basis: atr_risk\n    value: 1\n    atr_multiplier: 2\n", "", "POSITION_SIZING_INVALID: strategy.position_sizing.atr_period"),
+            ("  position_sizing:\n    basis: atr_risk\n    value: 1\n    atr_period: 14\n", "", "POSITION_SIZING_INVALID: strategy.position_sizing.atr_multiplier"),
+            ("  position_sizing:\n    basis: atr_risk\n    value: 101\n    atr_period: 14\n    atr_multiplier: 2\n", "", "POSITION_SIZING_INVALID: strategy.position_sizing.value"),
+            ("  position_sizing:\n    basis: atr_risk\n    value: 1\n    atr_period: 14\n    atr_multiplier: 2\n    fixed_cash: 1000\n", "", "POSITION_SIZING_INVALID: strategy.position_sizing.fixed_cash"),
+            ("  position_sizing:\n    basis: equity_pct\n    value: 10\n    atr_period: 14\n", "", "POSITION_SIZING_INVALID: strategy.position_sizing.atr_period"),
+            ("  position_sizing:\n    fixed_cash: 1000\n    atr_multiplier: 2\n", "", "POSITION_SIZING_INVALID: strategy.position_sizing.atr_multiplier"),
+        ] {
+            let risk_block = if risk.is_empty() { "  max_open_positions: 1\n" } else { risk };
+            let err = parse_err(&both(sizing, risk_block));
+            assert!(err.contains(expect), "{sizing:?} {risk:?} -> {err}");
         }
     }
 

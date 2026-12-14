@@ -96,3 +96,60 @@ test("S1 기준값의 공백·대소문자는 가져오기에서 정규화되어
   assert.deepEqual(out.take_profit, { enabled: true, basis: "r_multiple", r_multiple: 2 });
   assert.deepEqual(out.trailing_stop, { enabled: true, basis: "atr", atr_period: 10, atr_multiplier: 3 });
 });
+
+const R2_SIZING = "  position_sizing: {basis: atr_risk, value: 1, atr_period: 14, atr_multiplier: 2}\n";
+const R2_BASE = S1_BASE.replace("  id: s1\n", `  id: s1\n${R2_SIZING}`);
+
+test("R2 포트폴리오 위험·atr_risk 사이징은 가져오기·내보내기에서 손실 없이 왕복한다", () => {
+  const risk = `  max_open_positions: 3
+  daily_loss_limit_pct: 2.5
+  max_drawdown_limit_pct: 10
+  min_cash_reserve_pct: 0
+  volatility_target: {enabled: true, target_annual_pct: 12, lookback_bars: 30, max_scale: 0.5}
+`;
+  const { state } = parseYamlToBuilderState(R2_BASE + risk);
+  assert.equal(state.positionSizing?.basis, "atr_risk");
+  const built = buildYamlStrategy(state);
+  assert.deepEqual(built.strategy.position_sizing, { basis: "atr_risk", value: 1, atr_period: 14, atr_multiplier: 2 });
+  const out = JSON.parse(JSON.stringify(built.risk)) as Record<string, unknown>;
+  assert.equal(out.max_open_positions, 3);
+  assert.equal(out.min_cash_reserve_pct, 0);
+  assert.deepEqual(out.volatility_target, { enabled: true, target_annual_pct: 12, lookback_bars: 30, max_scale: 0.5 });
+  assert.deepEqual(riskManagementErrors(state.risk, built.risk), []);
+  const again = buildYamlStrategy(parseYamlToBuilderState(buildYamlString(state)).state);
+  assert.deepEqual(JSON.parse(JSON.stringify(again)), JSON.parse(JSON.stringify(built)));
+});
+
+test("R2 기본 상태(비활성·null)는 YAML 에 키를 만들지 않는다", () => {
+  const { state } = parseYamlToBuilderState(S1_BASE + "  stop_loss: {enabled: true, percent: 3}\n");
+  const out = JSON.parse(JSON.stringify(buildYamlStrategy(state).risk)) as Record<string, unknown>;
+  for (const key of ["max_open_positions", "daily_loss_limit_pct", "max_drawdown_limit_pct", "min_cash_reserve_pct", "volatility_target"]) {
+    assert.equal(key in out, false, key);
+  }
+  assert.equal(state.risk.volatilityTarget.enabled, false);
+});
+
+test("R2 잘못된 값은 Rust·Python 과 같은 경로로 거부한다", () => {
+  const risks: Array<[string, string]> = [
+    ["  max_open_positions: 0\n", "RISK_FIELD_INVALID: risk\\.max_open_positions"],
+    ["  daily_loss_limit_pct: 0\n", "RISK_FIELD_INVALID: risk\\.daily_loss_limit_pct"],
+    ["  max_drawdown_limit_pct: 101\n", "RISK_FIELD_INVALID: risk\\.max_drawdown_limit_pct"],
+    ["  min_cash_reserve_pct: 100\n", "RISK_FIELD_INVALID: risk\\.min_cash_reserve_pct"],
+    ["  volatility_target: {enabled: true, lookback_bars: 20, max_scale: 1}\n", "RISK_FIELD_INVALID: risk\\.volatility_target\\.target_annual_pct"],
+    ["  volatility_target: {enabled: false, lookback_bars: 2}\n", "RISK_FIELD_INVALID: risk\\.volatility_target\\.lookback_bars"],
+  ];
+  for (const [risk, pattern] of risks) {
+    assert.throws(() => parseYamlToBuilderState(S1_BASE + risk), new RegExp(pattern), risk);
+  }
+  const sizings: Array<[string, string]> = [
+    ["{basis: atr_risk, value: 1, atr_multiplier: 2}", "atr_period"],
+    ["{basis: atr_risk, value: 1, atr_period: 14}", "atr_multiplier"],
+    ["{basis: atr_risk, value: 101, atr_period: 14, atr_multiplier: 2}", "value"],
+    ["{basis: atr_risk, value: 1, atr_period: 14, atr_multiplier: 2, fixed_cash: 1000}", "fixed_cash"],
+    ["{basis: equity_pct, value: 10, atr_period: 14}", "atr_period"],
+  ];
+  for (const [sizing, field] of sizings) {
+    const yamlText = S1_BASE.replace("  id: s1\n", `  id: s1\n  position_sizing: ${sizing}\n`);
+    assert.throws(() => parseYamlToBuilderState(yamlText), new RegExp(`POSITION_SIZING_INVALID: strategy\\.position_sizing\\.${field}`), sizing);
+  }
+});

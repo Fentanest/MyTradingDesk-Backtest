@@ -84,6 +84,24 @@ export function riskFieldError(risk: unknown): string | null {
   const buys = r.max_daily_buys_per_symbol;
   if (present(buys) && !(integer(buys) && (buys as number) >= 1)) return fail("max_daily_buys_per_symbol");
   // S1 확장: 정수 ≥ 1 / 유한 > 0 필드(enabled 와 무관하게 값이 있으면 범위를 본다).
+  // R2 확장: 포트폴리오 위험 한도(값이 있으면 enabled 와 무관하게 범위를 본다).
+  const range = (path: string, v: unknown, ok: (n: number) => boolean) => (present(v) && !(finiteNumber(v) && ok(v)) ? fail(path) : null);
+  const r2 = range("max_open_positions", r.max_open_positions, (n) => Number.isInteger(n) && n >= 1)
+    ?? range("daily_loss_limit_pct", r.daily_loss_limit_pct, (n) => n > 0 && n <= 100)
+    ?? range("max_drawdown_limit_pct", r.max_drawdown_limit_pct, (n) => n > 0 && n <= 100)
+    ?? range("min_cash_reserve_pct", r.min_cash_reserve_pct, (n) => n >= 0 && n < 100);
+  if (r2) return r2;
+  if (present(r.volatility_target)) {
+    if (!record(r.volatility_target) || typeof r.volatility_target.enabled !== "boolean") return fail("volatility_target.enabled");
+    const vt = r.volatility_target;
+    const vtError = range("volatility_target.target_annual_pct", vt.target_annual_pct, (n) => n > 0)
+      ?? range("volatility_target.lookback_bars", vt.lookback_bars, (n) => Number.isInteger(n) && n >= 3)
+      ?? range("volatility_target.max_scale", vt.max_scale, (n) => n > 0);
+    if (vtError) return vtError;
+    if (vt.enabled) {
+      for (const key of ["target_annual_pct", "lookback_bars", "max_scale"]) if (!present(vt[key])) return fail(`volatility_target.${key}`);
+    }
+  }
   const timeStop = record(r.time_stop) ? r.time_stop : {};
   const cooldown = record(r.reentry_cooldown) ? r.reentry_cooldown : {};
   for (const [path, v] of [
@@ -135,7 +153,7 @@ export const STOP_LOSS_BASIS_ALIASES: Record<string, string> = {
 export const POSITION_SIZING_ALIASES: Record<string, string> = {
   equity_pct: "equity_pct", capital_pct: "equity_pct", cash_pct: "cash_pct", available_cash_pct: "cash_pct",
   fixed_cash: "fixed_cash", fixed_amount: "fixed_cash", fixed_qty: "fixed_qty", fixed_quantity: "fixed_qty",
-  risk_pct: "risk_pct",
+  risk_pct: "risk_pct", atr_risk: "atr_risk",
 };
 const canonicalAlias = (table: Record<string, string>, raw: unknown): string | null => {
   if (typeof raw !== "string") return null;
@@ -160,6 +178,17 @@ export function positionSizingError(strategy: unknown): string | null {
   if (present(value) && !positiveFinite(value)) return fail("value");
   if (!present(basis) && (present(value) || !present(cash))) return fail("basis");
   if (!present(value) && present(basis)) return fail("value");
+  // R2: atr_risk 는 value(≤100)·atr_period·atr_multiplier 모두 필수, 두 ATR 필드는 atr_risk 에서만 허용, fixed_cash 와 혼용 금지.
+  const { atr_period: period, atr_multiplier: multiplier } = sizing;
+  if (canonicalSizingBasis(basis) === "atr_risk") {
+    if (present(cash)) return fail("fixed_cash");
+    if ((value as number) > 100) return fail("value");
+    if (!(integer(period) && period >= 1)) return fail("atr_period");
+    if (!positiveFinite(multiplier)) return fail("atr_multiplier");
+  } else {
+    if (present(period)) return fail("atr_period");
+    if (present(multiplier)) return fail("atr_multiplier");
+  }
   return null;
 }
 
@@ -377,7 +406,7 @@ export function normalizeDocument(doc: KisStrategyFile): KisStrategyFile {
   knownKeys(doc, "version metadata strategy risk watch_bot ui", "document");
   const strategy = doc.strategy;
   knownKeys(strategy, "id category version builder_mode position_sizing param_groups params state graph indicators candlesticks entry trading exit", "strategy");
-  knownKeys(strategy.position_sizing, "basis value fixed_cash", "strategy.position_sizing");
+  knownKeys(strategy.position_sizing, "basis value fixed_cash atr_period atr_multiplier", "strategy.position_sizing");
   // legacy scalar param 정의 → {default}. 옛 risk 키 검사 뒤 구조 단계에서 한다(계약 「검사 순서·첫 오류」).
   mappingField(strategy.params, "strategy.params");
   for (const [name, value] of Object.entries(strategy.params || {})) {
@@ -433,7 +462,8 @@ export function normalizeDocument(doc: KisStrategyFile): KisStrategyFile {
     booleanFields(data, "negate", `${path}.data`);
     for (const key of ["series_timeframe", "left_series_timeframe", "right_series_timeframe", "low_series_timeframe", "high_series_timeframe"]) if (data[key] !== undefined) timeframe_normalization(data[key], `${path}.data.${key}`);
   });
-  knownKeys(doc.risk, "stop_loss take_profit trailing_stop break_even max_position_size time_stop entry_window profit_protect regime_guard max_daily_buys_per_symbol reentry_cooldown max_scale_in_count", "risk");
+  knownKeys(doc.risk, "stop_loss take_profit trailing_stop break_even max_position_size time_stop entry_window profit_protect regime_guard max_daily_buys_per_symbol reentry_cooldown max_scale_in_count max_open_positions daily_loss_limit_pct max_drawdown_limit_pct min_cash_reserve_pct volatility_target", "risk");
+  knownKeys(record(doc.risk) ? doc.risk.volatility_target : undefined, "enabled target_annual_pct lookback_bars max_scale", "risk.volatility_target");
   for (const [name, keys] of Object.entries({
     stop_loss: "enabled percent basis atr_period atr_multiplier", take_profit: "enabled percent basis atr_period atr_multiplier r_multiple",
     trailing_stop: "enabled percent basis bull_percent activation_profit_pct atr_period atr_multiplier", break_even: "enabled percent basis",

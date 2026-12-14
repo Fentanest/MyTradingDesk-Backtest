@@ -70,7 +70,7 @@ def validate_lean_document(strategy_yaml, request_fields=None):
         return
     document = apply_request(raw, request_fields or {})
     KisStrategyFile.model_validate(document)
-    path = lean_protect_ledger_path(document.get('risk'))
+    path = lean_protect_ledger_path(document.get('risk'), document.get('strategy'))
     if path:
         raise ValueError(protect_ledger_refusal(path))
 

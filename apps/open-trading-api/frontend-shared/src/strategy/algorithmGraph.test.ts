@@ -70,6 +70,11 @@ test("ensureAlgorithmState regenerates an empty algorithm graph from legacy stra
           bullSellFraction: null,
         },
         maxDailyBuysPerSymbol: null,
+        maxOpenPositions: null,
+        dailyLossLimitPct: null,
+        maxDrawdownLimitPct: null,
+        minCashReservePct: null,
+        volatilityTarget: { enabled: false, targetAnnualPct: 15, lookbackBars: 20, maxScale: 1 },
       },
     },
     {

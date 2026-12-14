@@ -1058,3 +1058,26 @@ U2 집계: C 48개 복원으로 C/W 동일 바이트 행을 분리하여 471행�
 - `enabled` 와 무관하게 `atr_period`·`atr_multiplier`·`r_multiple`·`percent` 가 있으면 범위를 검사한다.
 - `risk.break_even` 은 변경 없음(`atr`·`r_multiple` 미허용, 오타는 `RISK_FIELD_INVALID`).
 - `allow_overnight=false` 단독 거절은 그대로다.
+
+## 포트폴리오 위험 확장 R2 — 동시 보유·일/누적 손실 한도·현금 유보·변동성 목표·ATR 위험 사이징 (BT #81 ↔ WTS #140, 2026-12-14)
+
+모두 선택적 옵트인(D540: 생략·null = 비활성)이며 기존 YAML 은 그대로 유효하다. R2 는 **스키마·파서·가져오기/내보내기와 공용 고정자료(`fixtures/portfolio-risk-parity-v1.json`)만** 고정한다. 실행은 BT R3·WTS R5a 가 구현하며, 그 전까지 이 필드를 켠 전략은 조용히 무시되지 않고 거부된다(Rust `RISK_R2_EXECUTION_UNSUPPORTED`·`POSITION_SIZING_R2_EXECUTION_UNSUPPORTED`, LEAN 명시 선택 → `LEAN_PROTECT_LEDGER_UNSUPPORTED`, 게이트웨이 자동 라우팅은 Rust, WTS 위험 정책은 unresolved 로 주문 차단).
+
+| 필드 | 규칙 | 오류 |
+|---|---|---|
+| `risk.max_open_positions` | 정수 ≥ 1 | `RISK_FIELD_INVALID: risk.max_open_positions` |
+| `risk.daily_loss_limit_pct` | 유한, 0 < x ≤ 100 | `RISK_FIELD_INVALID: risk.daily_loss_limit_pct` |
+| `risk.max_drawdown_limit_pct` | 유한, 0 < x ≤ 100 | `RISK_FIELD_INVALID: risk.max_drawdown_limit_pct` |
+| `risk.min_cash_reserve_pct` | 유한, 0 ≤ x < 100 | `RISK_FIELD_INVALID: risk.min_cash_reserve_pct` |
+| `risk.volatility_target` | `{enabled(필수), target_annual_pct(유한 > 0), lookback_bars(정수 ≥ 3), max_scale(유한 > 0)}`. `enabled=true` 면 세 값 모두 YAML 필수(무음 기본값 없음). 꺼져 있어도 값이 있으면 범위 검사 | `RISK_FIELD_INVALID: risk.volatility_target.<field>` |
+| `strategy.position_sizing.basis=atr_risk` | `value`(0 < x ≤ 100, 총자산 대비 거래당 위험 %)·`atr_period`(정수 ≥ 1)·`atr_multiplier`(유한 > 0) 모두 필수. `atr_period`·`atr_multiplier` 는 `atr_risk` 에서만 허용하고 `fixed_cash` 와 함께 쓸 수 없다 | `POSITION_SIZING_INVALID: strategy.position_sizing.<field>` |
+
+수학 규약(BT·WTS 동일, D539·D540):
+
+- **`atr_risk`**: `qty = floor(equity × value/100 ÷ (ATR × atr_multiplier))`. ATR 은 Wilder(`indicators::atr`: TR0=H−L, 시드=앞 `atr_period`개 TR 평균, 이후 `(prev×(p−1)+TR)/p`, 확정 봉). ATR 미준비·`≤ 0`·비유한이거나 `qty == 0` 이면 신규 진입 차단(고정 수량 폴백 금지).
+- **`volatility_target`**(직교 모디파이어): 기본 사이징 수량에 `qty = floor(base_qty × min(target_annual_pct / realised_annual_pct, max_scale))`. `realised_annual_pct` = 직전 확정 종가 `lookback+1`개 로그수익률의 표본표준편차(`N−1`) × √`bars_per_year` × 100. 종가 부족·분산 0·`bars_per_year` 미정(예: `1y`)·`qty == 0` 이면 신규 진입 차단. 연율화는 L10 #91 스트림 분/일(`KR J 390`·`KR NX/UN 720`·`US 정규 390`·`US 종일 960`·`US 주간거래 포함 1440`)×252 ÷ 봉 분, 일봉 252·주봉 52·월봉 12.
+- **일일 손실·누적 낙폭**: 거래일은 #108 `session_trading_date`(KR 분봉 KST, US 분봉 ET 20:00 롤오버·DST 반영, 일봉은 저장 날짜). `(day_start_equity − equity)/day_start_equity×100 ≥ limit` 이면 신규 매수만 차단(보유 손절·매도 허용, D539), 다음 거래일 첫 평가에서 자동 재시드. MDD 는 매 봉 `(peak − equity)/peak×100 ≥ limit` 이면 차단하고 한도 미만으로 회복하면 재허용.
+- **`min_cash_reserve_pct`**: 총자산 기준 `reserve = ceil(equity × pct/100)`, `spendable = available_cash.saturating_sub(reserve)`, 체결은 수수료 포함 `qty × unit_cost ≤ spendable`. 같은 주기 여러 종목 매수는 `planned_cash_balance` 를 선차감한다.
+- **`max_open_positions`**: 미보유(`holding_qty == 0`) 신규 종목 진입만 센다. 보유 종목 `scale_in` 은 허용하고 같은 봉은 2패스(매도 → 매수)로 청산이 비운 슬롯을 즉시 회수한다.
+
+공용 고정자료 `fixtures/portfolio-risk-parity-v1.json` 은 위 다섯 경계(연율화 표, ATR·변동성 목표와 fail-closed, 일/누적 서킷브레이커와 거래일 경계, 현금 유보, 동시 보유)의 손 계산 기대값이다. BT R3 와 WTS R5a 는 같은 입력에서 같은 판단이 나옴을 이 파일로 검증한다.

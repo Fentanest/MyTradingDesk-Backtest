@@ -1,0 +1,514 @@
+{
+ "_comment": "BT(L10 R3)·WTS(L12 R5a) 공용 정합 고정자료. 같은 YAML·고정 봉·고정 평가액에서 두 엔진이 같은 판단을 내려야 한다. 수치는 손 계산 후 Python(Fraction·float)으로 검산했다. 실수 기대값은 abs_tol 안에서, 정수·문자열은 정확히 비교한다. 실행 구현은 R3/R5a 이며, R2 는 스키마·파서·이 고정자료만 소유한다.",
+ "version": 1,
+ "yaml": "risk:\n  max_open_positions: 2\n  daily_loss_limit_pct: 2\n  max_drawdown_limit_pct: 10\n  min_cash_reserve_pct: 10\n  volatility_target: {enabled: true, target_annual_pct: 15, lookback_bars: 3, max_scale: 1}\nstrategy:\n  id: parity\n  position_sizing: {basis: atr_risk, value: 1, atr_period: 3, atr_multiplier: 2}",
+ "abs_tol": 1e-09,
+ "annualization_bars_per_year": {
+  "rule": "분봉: stream_minutes_per_day/interval_minutes*252, 1d=252, 1w=52, 1mo=12, 그 밖(1y 등)=None 이면 volatility_target 신규 진입 차단(fail-closed)",
+  "cases": [
+   {
+    "market": "KR",
+    "session": "J",
+    "interval": "1m",
+    "stream_minutes_per_day": 390,
+    "bars_per_year": 98280
+   },
+   {
+    "market": "KR",
+    "session": "NX_UN",
+    "interval": "1m",
+    "stream_minutes_per_day": 720,
+    "bars_per_year": 181440
+   },
+   {
+    "market": "US",
+    "session": "regular",
+    "interval": "1m",
+    "stream_minutes_per_day": 390,
+    "bars_per_year": 98280
+   },
+   {
+    "market": "US",
+    "session": "pre_reg_after",
+    "interval": "1m",
+    "stream_minutes_per_day": 960,
+    "bars_per_year": 241920
+   },
+   {
+    "market": "US",
+    "session": "with_daytime",
+    "interval": "1m",
+    "stream_minutes_per_day": 1440,
+    "bars_per_year": 362880
+   },
+   {
+    "market": "KR",
+    "session": "J",
+    "interval": "5m",
+    "stream_minutes_per_day": 390,
+    "bars_per_year": 19656
+   },
+   {
+    "market": "KR",
+    "session": null,
+    "interval": "1d",
+    "stream_minutes_per_day": null,
+    "bars_per_year": 252
+   },
+   {
+    "market": "KR",
+    "session": null,
+    "interval": "1w",
+    "stream_minutes_per_day": null,
+    "bars_per_year": 52
+   },
+   {
+    "market": "KR",
+    "session": null,
+    "interval": "1mo",
+    "stream_minutes_per_day": null,
+    "bars_per_year": 12
+   },
+   {
+    "market": "KR",
+    "session": null,
+    "interval": "1y",
+    "stream_minutes_per_day": null,
+    "bars_per_year": null,
+    "fail_closed": true
+   }
+  ]
+ },
+ "atr_risk_and_volatility_target": {
+  "rule": "qty=floor(equity*(value/100)/(atr*atr_multiplier)) → qty=floor(base_qty*min(target_annual_pct/realised_annual_pct,max_scale)) (이후 max_position_size·min_cash_reserve_pct 상한). Wilder ATR: TR0=H-L, 시드=앞 period 개 TR 평균, 이후 (prev*(p-1)+TR)/p. realised_annual_pct=표본표준편차(N-1)(로그수익률)*sqrt(bars_per_year)*100",
+  "bars_hlc": [
+   [
+    102,
+    98,
+    100
+   ],
+   [
+    104,
+    99,
+    103
+   ],
+   [
+    107,
+    101,
+    104
+   ],
+   [
+    107,
+    102,
+    105
+   ]
+  ],
+  "atr_period": 3,
+  "atr_multiplier": 2,
+  "equity": 10000000,
+  "value_pct": 1,
+  "expected": {
+   "true_ranges": [
+    4,
+    5,
+    6,
+    5
+   ],
+   "atr": 5.0,
+   "risk_budget": 100000.0,
+   "risk_per_share": 10.0,
+   "base_qty": 10000
+  },
+  "volatility_target": {
+   "interval": "1d",
+   "bars_per_year": 252,
+   "lookback_bars": 3,
+   "target_annual_pct": 15,
+   "max_scale": 1,
+   "closes": [
+    100,
+    102,
+    101,
+    103
+   ],
+   "expected": {
+    "log_returns": [
+     0.01980262729617973,
+     -0.009852296443011594,
+     0.019608471388376337
+    ],
+    "sample_variance": 0.0002912315066181217,
+    "realised_annual_pct": 27.0906514627771,
+    "scale": 0.5536965406908059,
+    "final_qty": 5536
+   }
+  },
+  "fail_closed": [
+   {
+    "name": "atr_zero",
+    "bars_hlc": [
+     [
+      100,
+      100,
+      100
+     ],
+     [
+      100,
+      100,
+      100
+     ],
+     [
+      100,
+      100,
+      100
+     ],
+     [
+      100,
+      100,
+      100
+     ]
+    ],
+    "atr_period": 3,
+    "expected": "block_entry"
+   },
+   {
+    "name": "atr_not_ready",
+    "bars_hlc": [
+     [
+      102,
+      98,
+      100
+     ],
+     [
+      104,
+      99,
+      103
+     ]
+    ],
+    "atr_period": 3,
+    "expected": "block_entry"
+   },
+   {
+    "name": "qty_zero_after_floor",
+    "bars_hlc": [
+     [
+      102,
+      98,
+      100
+     ],
+     [
+      104,
+      99,
+      103
+     ],
+     [
+      107,
+      101,
+      104
+     ],
+     [
+      107,
+      102,
+      105
+     ]
+    ],
+    "atr_period": 3,
+    "equity": 100,
+    "expected": "block_entry"
+   },
+   {
+    "name": "closes_below_lookback_plus_one",
+    "closes": [
+     100,
+     102,
+     101
+    ],
+    "lookback_bars": 3,
+    "expected": "block_entry"
+   },
+   {
+    "name": "zero_variance",
+    "closes": [
+     100,
+     100,
+     100,
+     100
+    ],
+    "lookback_bars": 3,
+    "expected": "block_entry"
+   },
+   {
+    "name": "unknown_bars_per_year",
+    "interval": "1y",
+    "expected": "block_entry"
+   }
+  ],
+  "no_fallback": "어느 fail-closed 경우에도 원래 base_qty·고정 수량으로 폴백하지 않는다"
+ },
+ "daily_loss_and_mdd_circuit_breaker": {
+  "rule": "일일 손실=(day_start_equity-equity)/day_start_equity*100 >= limit 이면 신규 매수 차단(D539), 보유 종목 손절·일반 매도·보호 청산은 허용. 첫 평가가 새 session_trading_date 이면 day_start_equity 를 그 시점 평가액으로 다시 시드해 자동 해제. MDD=(peak-equity)/peak*100 >= limit 차단, 낙폭이 한도 미만으로 회복되면 재허용(매 봉 동적 판정). 경계값(정확히 한도)은 차단",
+  "session_trading_date": [
+   {
+    "market": "KR",
+    "granularity": "minute",
+    "local_ts": "2026-12-14T15:30:00+09:00",
+    "trading_date": "2026-12-14"
+   },
+   {
+    "market": "US",
+    "granularity": "minute",
+    "local_ts": "2026-12-14T19:59:00-05:00",
+    "trading_date": "2026-12-14"
+   },
+   {
+    "market": "US",
+    "granularity": "minute",
+    "local_ts": "2026-12-14T20:00:00-05:00",
+    "trading_date": "2026-12-15",
+    "note": "ET 20:00 롤오버(주간거래 시작), UTC 2026-12-15T01:00Z"
+   },
+   {
+    "market": "US",
+    "granularity": "minute",
+    "local_ts": "2026-07-08T20:00:00-04:00",
+    "trading_date": "2026-07-09",
+    "note": "DST(EDT)에서도 ET 벽시계 20:00 롤오버, UTC 2026-07-09T00:00Z"
+   },
+   {
+    "market": "US",
+    "granularity": "minute",
+    "local_ts": "2026-12-15T09:30:00-05:00",
+    "trading_date": "2026-12-15"
+   },
+   {
+    "market": "KR",
+    "granularity": "daily",
+    "stored_date": "2026-12-14",
+    "trading_date": "2026-12-14",
+    "note": "일봉은 저장 날짜 그대로(시간대 재변환 금지)"
+   }
+  ],
+  "daily_loss": {
+   "limit_pct": 2,
+   "day_start_equity": 10000000,
+   "steps": [
+    {
+     "at": "t1",
+     "equity": 9900000,
+     "loss_pct": 1.0,
+     "new_buy": "allow",
+     "sell_and_protective_exit": "allow"
+    },
+    {
+     "at": "t2",
+     "equity": 9799999,
+     "loss_pct": 2.00001,
+     "new_buy": "block",
+     "sell_and_protective_exit": "allow"
+    },
+    {
+     "at": "t3",
+     "equity": 9800000,
+     "loss_pct": 2.0,
+     "new_buy": "block",
+     "sell_and_protective_exit": "allow"
+    }
+   ],
+   "next_trading_day": {
+    "first_equity": 9850000,
+    "reseeded_day_start_equity": 9850000,
+    "loss_pct": 0.0,
+    "new_buy": "allow"
+   }
+  },
+  "mdd": {
+   "limit_pct": 10,
+   "initial_peak_equity": 10500000,
+   "steps": [
+    {
+     "equity": 9500000,
+     "peak_equity": 10500000,
+     "drawdown_pct": 9.523809523809524,
+     "new_buy": "allow"
+    },
+    {
+     "equity": 9450000,
+     "peak_equity": 10500000,
+     "drawdown_pct": 10.0,
+     "new_buy": "block"
+    },
+    {
+     "equity": 9600000,
+     "peak_equity": 10500000,
+     "drawdown_pct": 8.571428571428571,
+     "new_buy": "allow"
+    },
+    {
+     "equity": 10600000,
+     "peak_equity": 10600000,
+     "drawdown_pct": 0.0,
+     "new_buy": "allow",
+     "note": "신고점 갱신 → peak_equity 단조 상향, 낙폭 0%"
+    }
+   ]
+  }
+ },
+ "min_cash_reserve_pct": {
+  "rule": "reserve=ceil(equity*pct/100)(총자산 기준), spendable=available_cash.saturating_sub(reserve), 체결은 qty*unit_cost(수수료 포함)<=spendable. 같은 주기 여러 종목은 planned_cash_balance=spendable 에서 시작해 체결 때마다 선차감",
+  "pct": 10,
+  "reserve_rounding": [
+   {
+    "equity": 10000000,
+    "reserve": 1000000
+   },
+   {
+    "equity": 10000001,
+    "reserve": 1000001,
+    "note": "1,000,000.1 → 올림"
+   }
+  ],
+  "single_symbol": {
+   "equity": 10000000,
+   "available_cash": 3000000,
+   "reserve": 1000000,
+   "spendable_cash": 2000000,
+   "unit_cost_incl_fee": 50010,
+   "max_qty": 39,
+   "note": "unit_cost=50,000*(1+0.0002)=50,010"
+  },
+  "multi_symbol_same_cycle": {
+   "equity": 10000000,
+   "available_cash": 3000000,
+   "spendable_start": 2000000,
+   "order": [
+    {
+     "symbol": "A",
+     "unit_cost_incl_fee": 50010,
+     "wanted_qty": 30,
+     "filled_qty": 30,
+     "planned_cash_balance_after": 499700
+    },
+    {
+     "symbol": "B",
+     "unit_cost_incl_fee": 30006,
+     "wanted_qty": 30,
+     "filled_qty": 16,
+     "planned_cash_balance_after": 19604
+    },
+    {
+     "symbol": "C",
+     "unit_cost_incl_fee": 20004,
+     "wanted_qty": 30,
+     "filled_qty": 0,
+     "planned_cash_balance_after": 19604
+    }
+   ],
+   "final_cash": 1019604,
+   "final_cash_not_below_reserve": true
+  }
+ },
+ "max_open_positions": {
+  "rule": "holding_qty==0 인 신규 종목 진입만 보유 슬롯으로 센다. 보유 종목의 scale_in 은 허용. 같은 봉은 Pass1(매도 전부)→Pass2(매수, 종목 순서 결정적)로 처리해 청산으로 비운 슬롯을 즉시 회수한다. 같은 주기에 새로 연 종목도 슬롯에 합산한다",
+  "limit": 2,
+  "cases": [
+   {
+    "name": "new_symbol_blocked_when_full",
+    "holdings": {
+     "A": 10,
+     "B": 5
+    },
+    "signals": [
+     {
+      "symbol": "C",
+      "side": "buy"
+     }
+    ],
+    "expected": [
+     {
+      "symbol": "C",
+      "decision": "block",
+      "reason": "max_open_positions"
+     }
+    ]
+   },
+   {
+    "name": "scale_in_allowed_when_full",
+    "holdings": {
+     "A": 10,
+     "B": 5
+    },
+    "signals": [
+     {
+      "symbol": "A",
+      "side": "buy"
+     }
+    ],
+    "expected": [
+     {
+      "symbol": "A",
+      "decision": "allow",
+      "kind": "scale_in"
+     }
+    ]
+   },
+   {
+    "name": "two_pass_sell_frees_slot",
+    "holdings": {
+     "A": 10,
+     "B": 5
+    },
+    "signals": [
+     {
+      "symbol": "C",
+      "side": "buy"
+     },
+     {
+      "symbol": "B",
+      "side": "sell_all"
+     }
+    ],
+    "expected": [
+     {
+      "pass": 1,
+      "symbol": "B",
+      "decision": "allow"
+     },
+     {
+      "pass": 2,
+      "symbol": "C",
+      "decision": "allow",
+      "open_positions_after": 2
+     }
+    ]
+   },
+   {
+    "name": "same_cycle_new_entries_counted",
+    "holdings": {
+     "A": 10
+    },
+    "signals": [
+     {
+      "symbol": "D",
+      "side": "buy"
+     },
+     {
+      "symbol": "E",
+      "side": "buy"
+     }
+    ],
+    "expected": [
+     {
+      "symbol": "D",
+      "decision": "allow",
+      "open_positions_after": 2
+     },
+     {
+      "symbol": "E",
+      "decision": "block",
+      "reason": "max_open_positions"
+     }
+    ]
+   }
+  ]
+ }
+}
