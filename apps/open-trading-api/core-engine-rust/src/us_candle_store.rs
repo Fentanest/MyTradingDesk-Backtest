@@ -6346,7 +6346,17 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
     let mut pending = due.into_iter().peekable();
     let mut workers = futures::stream::FuturesUnordered::new();
     let mut stop = false;
+    // Slots are taken here, before the worker is built, and the worker runs
+    // inside `collection_gate::scope`: the worker never re-enters admission, so
+    // the shared capabilities cache is only touched by this loop (BT #137).
+    let changed = collection_gate::changed(&state.data_root);
+    let mut ticket: Option<collection_gate::Ticket> = None;
+    let mut blocked_since: Option<std::time::Instant> = None;
     loop {
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let mut slot_blocked = false;
         // Dispatch up to min(healthy keys, shared cap) concurrent retries; the
         // gate inside update_symbol_period admits each one exactly once.
         while !stop && pending.peek().is_some() {
@@ -6360,7 +6370,13 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             // Admission maps an unavailable capabilities response to zero keys and
             // otherwise waits for the full leg window. Leave due entries untouched
             // when the shared g3204 pool cannot admit a retry.
-            let healthy = ls.healthy_collection_keys(collection_tr("D")).await;
+            let healthy = tokio::select! {
+                _ = shutdown_gate::wait_for_shutdown(&state.data_root) => {
+                    stop = true;
+                    break;
+                }
+                healthy = ls.healthy_collection_keys(collection_tr("D")) => healthy,
+            };
             if healthy == 0 {
                 tracing::warn!(path = "daily_retry", error_class = "coordinator_capacity_unavailable",
                     "us candle collection: provider_breaker");
@@ -6371,6 +6387,13 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             if workers.len() >= concurrency {
                 break;
             }
+            let waiter = ticket.get_or_insert_with(|| collection_gate::Ticket::new(&state.data_root, "D"));
+            let Some(slot) = waiter.enter(healthy) else {
+                slot_blocked = true;
+                break;
+            };
+            ticket = None;
+            blocked_since = None;
             let retry = pending.next().expect("peeked");
             // 레그 직전 판정(§3.3): 수집 대상에서 빠진 종목의 D 재시도는 부르지 않고 지운다.
             if us_leg_removed(&state.data_root, &retry.symbol).is_some() {
@@ -6387,6 +6410,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             available -= i64::from(allowance);
             let state = &state;
             workers.push(async move {
+                let _slot = slot;
                 // Same coordinate lock as the sibling collectors: two trading dates of
                 // one symbol may both be due, and must not run `D` concurrently.
                 let retry_date = parse_target_date(&retry.trading_date)
@@ -6429,7 +6453,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                     settled_target
                 };
                 let mut local_budget = RunBudget::new(allowance);
-                let result = update_symbol_period(
+                let result = collection_gate::scope(update_symbol_period(
                     state,
                     UpdatePeriodRequest {
                         completion: None,
@@ -6443,13 +6467,42 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                         max_physical_attempts: None,
                         weekend_now: None,
                     },
-                )
+                ))
                 .await;
                 let unused = if limited { local_budget.remaining.max(0) } else { 0 };
                 DailyRetryDone { retry, sym, attempt_now, promote, result, unused }
             });
         }
-        let Some(done) = futures::StreamExt::next(&mut workers).await else {
+        if stop {
+            ticket = None;
+        }
+        let done = if slot_blocked && !stop {
+            if workers.is_empty() {
+                // Another US campaign holds the slots: wait within one leg budget.
+                let started = *blocked_since.get_or_insert_with(std::time::Instant::now);
+                if started.elapsed() >= backfill_leg_budget("D").0 {
+                    tracing::warn!(path = "daily_retry", error_class = "coordinator_admission_wait",
+                        "us candle collection: provider_breaker");
+                    stop = true;
+                    continue;
+                }
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = shutdown_gate::wait_for_shutdown(&state.data_root) => stop = true,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+                continue;
+            }
+            tokio::select! {
+                done = futures::StreamExt::next(&mut workers) => done,
+                _ = &mut notified => continue,
+                _ = shutdown_gate::wait_for_shutdown(&state.data_root) => { stop = true; continue }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => continue,
+            }
+        } else {
+            futures::StreamExt::next(&mut workers).await
+        };
+        let Some(done) = done else {
             break;
         };
         available += done.unused;
@@ -12174,5 +12227,121 @@ mod c4_f1_tests {
         assert!(crate::candle_trash::retired_symbols(root,"invalid-start").unwrap().is_empty());
         assert!(crate::candle_trash::retired_symbols(root,"2026-10-01T00:00:00Z").unwrap().contains("D"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bt137_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn state_for(root: &str, url: &str) -> Arc<EngineState> {
+        Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(url)),
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root).unwrap()),
+            data_root: root.to_owned(),
+            gateway_internal_url: url.to_owned(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        })
+    }
+
+    /// `/v2/capabilities` answers after `caps_delay_ms`; `/v2/execute` after `exec_delay_ms`.
+    async fn serve(caps_delay_ms: u64, exec_delay_ms: u64, date: String, caps: Arc<AtomicUsize>, calls: Arc<AtomicUsize>)
+        -> (String, tokio::task::JoinHandle<()>)
+    {
+        let tr = collection_tr("D");
+        let (out_block, out_rows) = (format!("{tr}OutBlock"), format!("{tr}OutBlock1"));
+        let app = axum::Router::new()
+            .route("/v2/capabilities", axum::routing::get(move || {
+                let caps = caps.clone();
+                async move {
+                    caps.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(caps_delay_ms)).await;
+                    axum::Json(serde_json::json!({"key_pool":"v1","trs":{ tr: {"healthy_keys":2,"unique_keys":2}}}))
+                }
+            }))
+            .route("/v2/execute", axum::routing::post(move |_: axum::Json<serde_json::Value>| {
+                let (calls, date) = (calls.clone(), date.clone());
+                let (out_block, out_rows) = (out_block.clone(), out_rows.clone());
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(exec_delay_ms)).await;
+                    axum::Json(serde_json::json!({"status":200,"headers":{"tr_cont":"N"},
+                        "payload":{"rsp_cd":"00000", out_block: {}, out_rows: [
+                            {"date":date,"open":100,"high":110,"low":90,"close":105,"volume":1}]},
+                        "attempts":1,"result":"success","outcome_unknown":false}))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        (url, tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }))
+    }
+
+    fn seed(root: &str, symbols: &[&str]) {
+        crate::collection_targets::test_admit(root, &[], symbols);
+        save_update_state(root, &UsUpdateState {
+            daily_retries: symbols.iter().map(|s| UsDailyRetry {
+                symbol: (*s).into(), exchcd: "82".into(), exchange: "NAS".into(),
+                trading_date: "2099-01-02".into(), retry_at: "2000-01-01T00:00:00Z".into(),
+                ..Default::default()
+            }).collect(),
+            ..Default::default()
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bt137_daily_retry_parallel_health_refresh_does_not_deadlock_and_honors_shutdown() {
+        let _gate = crate::test_update_gate::us().await;
+        // (a) Capabilities answers slowly and the 1s TTL lapses while the two
+        // workers run: every retry must still complete exactly once.
+        {
+            let root_dir = crate::test_temp::TestTempDir::new("bt137-retry-parallel");
+            let root = root_dir.as_str().to_owned();
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            seed(&root, &["A001", "A002", "A003", "A004"]);
+            let (caps, calls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let settled = daily_storage_settled_date(Utc::now().timestamp()).replace('-', "");
+            let (url, server) = serve(300, 1300, settled, caps.clone(), calls.clone()).await;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                run_due_daily_retries(state_for(&root, &url), 0),
+            )
+            .await
+            .expect("daily retries must not deadlock on the capabilities refresh");
+            server.abort();
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+            let after = checked_update_state(&root, false).unwrap();
+            assert_eq!(after.daily_retries.len(), 4);
+            assert!(after.daily_retries.iter().all(|e| e.attempts == 1));
+            assert!(!after.daily_retry_running);
+            assert_eq!(crate::candle_store::collection_gate::control(&root, "status").unwrap()["us_campaigns"], 0);
+        }
+        // (b) Shutdown while capabilities is still pending ends the run at once,
+        // not after the 2s request timeout.
+        {
+            let root_dir = crate::test_temp::TestTempDir::new("bt137-retry-shutdown");
+            let root = root_dir.as_str().to_owned();
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            seed(&root, &["B001", "B002"]);
+            let (caps, calls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let (url, server) = serve(60_000, 10, "20990102".into(), caps.clone(), calls.clone()).await;
+            let run = tokio::spawn(run_due_daily_retries(state_for(&root, &url), 0));
+            while caps.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let began = std::time::Instant::now();
+            crate::candle_store::collection_gate::begin_shutdown(&root);
+            tokio::time::timeout(std::time::Duration::from_millis(1000), run)
+                .await
+                .expect("shutdown must end the run before the capabilities timeout")
+                .unwrap();
+            assert!(began.elapsed() < std::time::Duration::from_millis(1000));
+            assert_eq!(crate::candle_store::collection_gate::control(&root, "status").unwrap()["us_campaigns"], 0);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            server.abort();
+        }
     }
 }

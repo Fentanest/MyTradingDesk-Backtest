@@ -1983,7 +1983,18 @@ async fn run_backfill(
                     flush_backfill_progress(&state.data_root, &progress, &mut unsaved_legs, &mut last_flush, false).await;
                 }
                 // 국장 정기 갱신이 돌면 레그 경계에서 양보한다(미장 NB1 과 같은 규칙).
-                crate::backfill_util::yield_to_regular_update("kr", &state.data_root, "backfill").await;
+                // 양보 전에 inflight 를 전부 배출한다: 미폴링 FuturesUnordered 가 슬롯·좌표
+                // 락·Writer 를 쥔 채 멈추면 정기 갱신과 교착한다(BT #137).
+                if crate::backfill_util::regular_update_active("kr", &state.data_root) {
+                    while let Some(finished) = futures::StreamExt::next(&mut inflight).await {
+                        apply_backfill_leg(&mut progress, finished);
+                        unsaved_legs += 1;
+                        flush_backfill_progress(&state.data_root, &progress, &mut unsaved_legs, &mut last_flush, false).await;
+                    }
+                    if collection_gate::is_shutting_down(&state.data_root) { break 'collect; }
+                    if collection_gate::paused(&state.data_root) { paused_break = true; break 'collect; }
+                    crate::backfill_util::yield_to_regular_update("kr", &state.data_root, "backfill").await;
+                }
                 if collection_gate::is_shutting_down(&state.data_root) { break 'collect; }
                 if collection_gate::paused(&state.data_root) { paused_break = true; break 'collect; }
                 // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지
@@ -6507,6 +6518,119 @@ mod update_checkpoint_tests {
             assert!(after.iter().all(|t| *t != runtime_tid), "recover: {after:?}");
             server.abort();
         }
+    }
+    /// BT #137: a KR backfill yields to a regular update only after every leg in
+    /// flight is drained, and drain / shutdown end the yield at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bt137_kr_backfill_drains_inflight_before_yielding_and_exits_on_pause_and_shutdown() {
+        let _serial = crate::test_update_gate::kr().await;
+        let root_dir = temp_data_root("bt137-kr-backfill");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::ensure_migrated(&root).expect("collection targets");
+        let list: Vec<Symbol> = (1..=6)
+            .map(|n| Symbol { name: format!("fx{n}"), code: format!("{n:06}"), market: "KOSPI".to_string() })
+            .collect();
+        let path = Path::new(&root).join("shared/catalog/kr/symbols.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&list).unwrap()).unwrap();
+
+        let (first_gate, first_wait) = tokio::sync::watch::channel(false);
+        let (rest_gate, rest_wait) = tokio::sync::watch::channel(false);
+        let seen = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let seen_by_handler = seen.clone();
+        let app = axum::Router::new().route(
+            "/internal/candle-ingestion/domestic-equity/:code",
+            axum::routing::get(
+                move |axum::extract::Path(code): axum::extract::Path<String>,
+                      axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
+                    let (seen, mut first, mut rest) = (seen_by_handler.clone(), first_wait.clone(), rest_wait.clone());
+                    async move {
+                        seen.lock().unwrap().insert(code.clone());
+                        match code.as_str() {
+                            "000001" => { let _ = first.wait_for(|open| *open).await; }
+                            "000002" | "000003" | "000004" => { let _ = rest.wait_for(|open| *open).await; }
+                            _ => {}
+                        }
+                        let from = query.get("from").cloned().unwrap_or_default();
+                        let to = query.get("to").cloned().unwrap_or_default();
+                        let raw = serde_json::json!({"rt_cd":"0","msg_cd":"MCA00000","msg1":"ok","output2":[]}).to_string();
+                        axum::Json(serde_json::json!({
+                            "request": {"from": from, "to": to},
+                            "response": serde_json::from_str::<Value>(&raw).unwrap(),
+                            "response_sha256": crate::candle_csv::sha(raw.as_bytes()),
+                            "raw_response": raw,
+                        }))
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = fixture_engine_with_gateway(&root, None, &url);
+        let status = |field: &str| collection_gate::control(&root, "status").unwrap()[field].as_u64().unwrap();
+
+        let run = tokio::spawn(run_backfill(state.clone(), vec!["krx".into()], vec!["D".into()], 0, false));
+        // cap legs (default 4) are in flight at the provider.
+        let cap = collection_gate::cap();
+        assert!(cap >= 2, "the drain order needs at least two legs in flight");
+        for _ in 0..500 {
+            if seen.lock().unwrap().len() >= cap { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(seen.lock().unwrap().len(), cap);
+        // A regular update starts while leg 1 is still out; every other leg is parked.
+        let mark = crate::backfill_util::RegularUpdateMark::new("kr", &root);
+        first_gate.send(true).unwrap();
+        for _ in 0..6000 {
+            if status("inflight") < cap as u64 { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(status("inflight"), cap as u64 - 1, "legs are still in flight; the yield must wait for them");
+        rest_gate.send(true).unwrap();
+        // The parked legs keep being polled and finish: nothing is left holding a
+        // slot, a writer or a coordinate lock while the backfill yields.
+        let mut drained = false;
+        for _ in 0..6000 {
+            if status("inflight") == 0 { drained = true; break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(drained, "inflight legs must be polled to completion before yielding: {:?} {:?}", seen.lock().unwrap(), collection_gate::control(&root, "status").unwrap());
+        // run_backfill itself holds two writers (maintenance + collector); legs hold none.
+        assert_eq!(status("writers"), 2, "no leg writer may remain while yielding");
+        for code in ["000001", "000002", "000003", "000004"] {
+            assert!(collection_gate::coordinate_lock(&root, "krx", "D", code).try_lock().is_ok(),
+                "coordinate lock of {code} must be free while yielding");
+        }
+        assert!(!run.is_finished(), "the backfill is parked in its yield");
+        assert!(seen.lock().unwrap().len() <= cap, "no new leg starts while a regular update runs");
+        // Drain ends the yield and run_backfill leaves a resumable checkpoint.
+        collection_gate::control(&root, "drain").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), run).await.expect("drain must end the yield").unwrap();
+        assert_eq!((status("writers"), status("inflight")), (0, 0));
+        let progress = load_progress(&root);
+        assert!(progress.paused_resume_pending);
+        assert!(!progress.running);
+        drop(mark);
+        server.abort();
+
+        // Shutdown ends a yield that a live regular update would otherwise hold.
+        let other_dir = temp_data_root("bt137-kr-shutdown");
+        let other = other_dir.as_str().to_owned();
+        let _held = crate::backfill_util::RegularUpdateMark::new("kr", &other);
+        let waiting = tokio::spawn({
+            let other = other.clone();
+            async move { crate::backfill_util::yield_to_regular_update("kr", &other, "bt137").await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        collection_gate::begin_shutdown(&other);
+        tokio::time::timeout(std::time::Duration::from_millis(1000), waiting)
+            .await
+            .expect("shutdown must end the yield")
+            .unwrap();
     }
     mod mk2;
     #[tokio::test]
