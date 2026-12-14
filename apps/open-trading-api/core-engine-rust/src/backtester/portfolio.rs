@@ -257,6 +257,20 @@ struct BarState {
     filled_qty: i64,
 }
 
+/// `next_bar_open`/`intraday_hl`: 신호 봉에서 정해 다음 봉 시가에 체결하는 대기 주문.
+#[derive(Debug, Clone)]
+struct OrderIntent {
+    action: Action,
+    reason: String,
+    size: GraphOrderSize,
+    adjustment: bool,
+    post_fill: BTreeMap<String, serde_json::Value>,
+    full_risk_exit: bool,
+    /// 우선 청산·보호 청산·상장폐지 청산: 강세장 부분매도 규칙을 적용하지 않는다.
+    skip_bull_sell: bool,
+    bull: Option<bool>,
+}
+
 /// 한 종목의 매매 상태. 단일 종목 실행(`run_single_symbol`, 독립 슬리브)과
 /// 공유 현금 원장(`PortfolioLedger`)이 같은 체결 헬퍼를 쓰도록 분리했다.
 pub(super) struct SymbolSim<'a> {
@@ -302,6 +316,8 @@ pub(super) struct SymbolSim<'a> {
     /// 마지막으로 평가한 봉의 인덱스·시각.
     cur_index: usize,
     last_ts: i64,
+    /// 다음 봉 시가에 체결할 대기 주문(`next_bar_open`·`intraday_hl`). 마지막 봉의 주문은 체결되지 않는다.
+    pending: Option<OrderIntent>,
 }
 
 /// 호가 매수 최대 체결 가능 수량. `book_fill` 총액이 현금을 넘으면 주문을 버리지
@@ -424,6 +440,7 @@ impl<'a> SymbolSim<'a> {
             entry_index: 0,
             cur_index: 0,
             last_ts: 0,
+            pending: None,
         }
     }
 
@@ -754,6 +771,282 @@ impl<'a> SymbolSim<'a> {
         Ok(())
     }
 
+    /// 신호를 체결한다. `px` 는 체결 기준가(`candle_close` 는 종가, 지연 체결은 시가)이고
+    /// `sell_ref` 는 매도 체결 기준가다.
+    #[allow(clippy::too_many_arguments)]
+    fn place_order(
+        &mut self,
+        bar: &mut BarState,
+        intent: &mut OrderIntent,
+        px: f64,
+        sell_ref: f64,
+        book: Option<&'a super::HistoricalBookSnapshot>,
+        history: &[Candle],
+        cash: &mut f64,
+        others_value: f64,
+        shared: Option<SharedContext>,
+    ) -> Result<(), String> {
+        let req = self.req;
+        let scale = self.scale;
+        let symbol = self.symbol;
+        let graph_plan = self.graph_plan;
+        let candle_day = bar.candle_day.clone();
+        let strategy_sizing = graph_plan.and_then(|plan| plan.position_sizing);
+        let strategy_stop_loss_pct = graph_plan.and_then(|plan| plan.risk.stop_loss_pct);
+        let strategy_stop_loss_atr = graph_plan.and_then(|plan| plan.risk.stop_loss_atr);
+        let graph_size = intent.size;
+        match intent.action {
+            // A `Full` buy only opens a flat position (legacy semantics). A
+            // fractional/absolute buy is a `scale_in` and may add to an open one.
+            Action::Buy if px > 0.0 && (self.position_qty == 0 || intent.adjustment)
+                && !(req.fill_model == "order_book" && book.is_none()) => {
+                // 체결가는 호가 단위에 맞아떨어져야 한다. 수량 계산도 원종가가 아니라
+                // 실제 체결가 기준이어야 자금이 맞는다.
+                let order_book = req.fill_model == "order_book";
+                let reference_price = if order_book {
+                    book.and_then(|snapshot| {
+                        book_fill(&snapshot.asks, 1, true).map(|(_, price)| price)
+                    })
+                    .unwrap_or(0.0)
+                } else {
+                    market_fill_price(px, req.slippage, true, req.is_us(), self.fill_tick(&candle_day, px)?)
+                };
+                let fill = ledger_price(reference_price, scale) as f64 / scale as f64;
+                let unit_cost = fill * (1.0 + req.commission_rate_for(symbol)?);
+                let affordable = if unit_cost > 0.0 {
+                    (*cash / unit_cost).floor() as i64
+                } else {
+                    0
+                };
+                let base = episode_base_qty(&self.row, affordable);
+                let equity = *cash + self.position_qty as f64 * px + others_value;
+                // 단계별 사이징(scale_in/scale_out)이 있으면 그쪽이 더 구체적이라
+                // 우선한다. 없을 때만 전략 기본값을 쓴다.
+                let mut qty = if graph_size == GraphOrderSize::Full {
+                    match strategy_sizing {
+                        Some(rule) => resolve_strategy_sizing(
+                            rule,
+                            equity,
+                            *cash,
+                            unit_cost,
+                            affordable,
+                            strategy_stop_loss_pct,
+                            strategy_stop_loss_atr.and_then(|rule| {
+                                crate::graph_runtime::state::latest_atr(history, rule.period)
+                                    .map(|atr| atr * rule.multiplier)
+                            }).or_else(|| strategy_stop_loss_atr.map(|_| 0.0)),
+                        ),
+                        None => {
+                            let mut shares = resolve_buy_shares(graph_size, affordable, base, self.position_qty);
+                            // 공유 현금에서 첫 종목이 현금 전부를 독식하지 않도록 종목당
+                            // 목표 평가액(총자산 ÷ 종목 수)까지만 신규 진입한다.
+                            if let Some(ctx) = shared.filter(|_| unit_cost > 0.0) {
+                                let sleeve = equity / ctx.symbol_count.max(1) as f64;
+                                let room = (sleeve - self.position_qty as f64 * px).max(0.0);
+                                shares = shares.min((room / unit_cost).floor() as i64);
+                            }
+                            shares
+                        }
+                    }
+                } else {
+                    resolve_buy_shares(graph_size, affordable, base, self.position_qty)
+                };
+                if let Some(cap) = graph_plan.and_then(|p| p.risk.policy.max_position_size) {
+                    let remaining = (equity * cap - self.position_qty as f64 * px).max(0.0);
+                    qty = qty.min((remaining / unit_cost).floor().max(0.0) as i64);
+                }
+                if qty > 0 {
+                    if let Some((qty, price)) = self.finalize_buy(bar, qty, *cash, reference_price)? {
+                        let reason = intent.reason.clone();
+                        self.apply_buy(bar, qty, price, &reason, &intent.post_fill, cash, true)?;
+                    }
+                }
+            }
+            // 호가 체결인데 그 봉의 호가 스냅샷이 없으면 미체결로 두고 건수를 센다.
+            Action::Buy if px > 0.0 && (self.position_qty == 0 || intent.adjustment) => {
+                self.stats.missing_book_snapshot_signals += 1;
+            }
+            Action::Sell if self.position_qty > 0 && px > 0.0 => {
+                let base = episode_base_qty(&self.row, self.position_qty);
+                let mut qty = resolve_sell_shares(graph_size, self.position_qty, base);
+                if !intent.skip_bull_sell {
+                    qty = protection::bull_sell_qty(&self.protect_config, intent.bull, self.position_qty, qty);
+                }
+                if let Some((qty, price)) = self.finalize_sell(bar, qty, sell_ref)? {
+                    let reason = intent.reason.clone();
+                    self.apply_sell(bar, qty, price, &reason, &mut intent.post_fill, cash)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 이전 봉에서 대기 중이던 주문을 이 봉 시가에 체결한다. 체결 시점의 조건
+    /// (주문 가능 창·진입 허용·일일 매수 한도·보호 래치·상장폐지)을 다시 확인한다.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_pending(
+        &mut self,
+        bar: &mut BarState,
+        mut order: OrderIntent,
+        history_before: &[Candle],
+        cash: &mut f64,
+        others_value: f64,
+        shared: Option<SharedContext>,
+    ) -> Result<(), String> {
+        let open = bar.candle.open;
+        if !open.is_finite() || open <= 0.0 {
+            return Ok(());
+        }
+        let ts = bar.candle.ts;
+        match order.action {
+            Action::Buy => {
+                let allowed = self.entry_allowed
+                    && self.order_window_open(ts)
+                    && !self.protect_state.latched
+                    && self.terminal_day.as_deref() != Some(bar.candle_day.as_str())
+                    && !self.daily_limit.is_some_and(|limit| self.daily_buys >= limit)
+                    && self.graph_plan.is_none_or(|plan| {
+                        let policy = &plan.risk.policy;
+                        !(policy.entry_after.is_some() || policy.entry_before.is_some())
+                            || bar.local_minutes.is_some_and(|minutes| policy.entry_open(minutes))
+                    });
+                if !allowed {
+                    return Ok(());
+                }
+                // 진입 시각은 신호 봉이 아니라 실제 체결 봉이다(time_stop 기준).
+                if order.post_fill.get("entry_time").is_some_and(|v| !v.is_null()) {
+                    order.post_fill.insert("entry_time".into(), serde_json::Value::from(ts));
+                }
+            }
+            Action::Sell => {}
+            Action::Hold => return Ok(()),
+        }
+        let fresh_entry = self.position_qty == 0;
+        let mut fill_bar = BarState { close: open, ..bar.clone() };
+        self.place_order(&mut fill_bar, &mut order, open, open, None, history_before, cash, others_value, shared)?;
+        bar.filled_qty = fill_bar.filled_qty;
+        if fresh_entry && self.position_qty > 0 {
+            // 시가 진입이므로 보유 중 고저 추적은 진입가에서 시작한다(체결 전 고가를 쓰지 않는다).
+            self.row.strategy_peak_price = Some(open);
+            self.row.strategy_trough_price = Some(open);
+        }
+        Ok(())
+    }
+
+    /// `intraday_hl`: 이 봉의 시가·고가·저가로 보호 청산·익절 터치를 판정해 체결한다.
+    /// 규칙 ② 손절 계열 우선, 규칙 ③ 시가가 이미 선을 넘었으면 시가, 아니면 선 가격에 체결한다.
+    /// 호출 시점의 고점(`strategy_peak_price`)은 이 봉의 고가를 반영하기 전 값이다.
+    fn intraday_exit(&mut self, bar: &mut BarState, history_before: &[Candle], cash: &mut f64) -> Result<(), String> {
+        if self.position_qty <= 0 {
+            return Ok(());
+        }
+        let Some(plan) = self.graph_plan else { return Ok(()) };
+        let candle = bar.candle;
+        let (open, high, low) = (candle.open, candle.high, candle.low);
+        if !(open.is_finite() && high.is_finite() && low.is_finite() && open > 0.0) {
+            return Ok(());
+        }
+        let Some(entry) = self.row.strategy_avg_entry_price.filter(|v| v.is_finite() && *v > 0.0) else {
+            return Ok(());
+        };
+        let risk = &plan.risk;
+        let peak = self.row.strategy_peak_price.unwrap_or(entry).max(entry);
+        let state_f64 = |key: &str| {
+            self.row.graph_state.get(key).and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0)
+        };
+        let entry_atr = state_f64(crate::graph_runtime::state::STATE_ENTRY_ATR);
+        let entry_tp_atr = state_f64(crate::graph_runtime::state::STATE_ENTRY_TP_ATR);
+        let qty = self.position_qty as f64;
+
+        // (선, 사유) — 손절 계열.
+        let mut stops: Vec<(f64, &'static str)> = Vec::new();
+        if risk.policy.auto_sell {
+            if let Some(rule) = risk.stop_loss_atr {
+                if let Some(atr) = entry_atr {
+                    stops.push((entry - atr * rule.multiplier, "STOP_LOSS"));
+                }
+            } else if let Some(pct) = risk.stop_loss_pct.filter(|v| v.is_finite() && *v >= 0.0) {
+                match risk.stop_loss_basis {
+                    crate::graph_runtime::model::StopLossBasis::EntryPct => {
+                        stops.push((entry * (1.0 - pct / 100.0), "STOP_LOSS"));
+                    }
+                    crate::graph_runtime::model::StopLossBasis::EquityPct => {
+                        if let Some(equity) = state_f64("account_equity") {
+                            stops.push((entry - equity * pct / 100.0 / qty, "STOP_LOSS"));
+                        }
+                    }
+                }
+            }
+            if risk.protection.trail.is_none() {
+                if let Some(rule) = risk.trailing_stop_atr {
+                    if let Some(atr) = crate::graph_runtime::state::latest_atr(history_before, rule.period) {
+                        stops.push((peak - atr * rule.multiplier, "TRAILING_STOP"));
+                    }
+                } else if let Some(pct) = risk.trailing_stop_pct.filter(|v| v.is_finite() && *v >= 0.0) {
+                    stops.push((peak * (1.0 - pct / 100.0), "TRAILING_STOP"));
+                }
+            }
+            if let Some(pct) = risk.break_even_pct.filter(|v| v.is_finite() && *v >= 0.0) {
+                if peak >= entry * (1.0 + pct / 100.0) {
+                    stops.push((entry, "BREAK_EVEN"));
+                }
+            }
+        }
+        if let (Some(level), Some(source)) = (self.protect_state.exit_level, self.protect_state.exit_level_source) {
+            stops.push((level, match source {
+                protection::LevelSource::Trail => "PROTECT_TRAIL",
+                protection::LevelSource::Protect => "PROTECT_PROFIT",
+            }));
+        }
+        let stop_hit = stops
+            .iter()
+            .filter(|(level, _)| level.is_finite() && *level > 0.0 && low <= *level)
+            .max_by(|a, b| {
+                ((open <= a.0), a.0).partial_cmp(&((open <= b.0), b.0)).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .copied();
+
+        let mut target: Option<f64> = None;
+        if risk.policy.auto_sell {
+            if let Some(rule) = risk.take_profit_atr {
+                if let Some(atr) = entry_tp_atr {
+                    target = Some(entry + atr * rule.multiplier);
+                }
+            } else if let Some(multiple) = risk.take_profit_r_multiple {
+                let one_r = if let Some(rule) = risk.stop_loss_atr {
+                    entry_atr.map(|a| a * rule.multiplier)
+                } else {
+                    risk.stop_loss_pct.filter(|v| v.is_finite() && *v > 0.0).and_then(|pct| match risk.stop_loss_basis {
+                        crate::graph_runtime::model::StopLossBasis::EntryPct => Some(entry * pct / 100.0),
+                        crate::graph_runtime::model::StopLossBasis::EquityPct => {
+                            state_f64("account_equity").map(|equity| equity * pct / 100.0 / qty)
+                        }
+                    })
+                };
+                if let Some(one_r) = one_r.filter(|v| v.is_finite() && *v > 0.0) {
+                    target = Some(entry + multiple * one_r);
+                }
+            } else if let Some(pct) = risk.take_profit_pct.filter(|v| v.is_finite() && *v >= 0.0) {
+                target = Some(entry * (1.0 + pct / 100.0));
+            }
+        }
+        let take_hit = target.filter(|level| level.is_finite() && *level > 0.0 && high >= *level);
+
+        let (reference, reason) = if let Some((level, reason)) = stop_hit {
+            (if open <= level { open } else { level }, reason)
+        } else if let Some(level) = take_hit {
+            (if open >= level { open } else { level }, "TAKE_PROFIT")
+        } else {
+            return Ok(());
+        };
+        if let Some((qty, price)) = self.finalize_sell(bar, self.position_qty, reference)? {
+            let mut none = BTreeMap::new();
+            self.apply_sell(bar, qty, price, reason, &mut none, cash)?;
+        }
+        Ok(())
+    }
+
     /// 한 봉을 처리한다. `shared` 가 있으면 공유 현금 포트폴리오 문맥(총자산 기준
     /// 사이징, `Full` 진입의 종목당 상한)을 쓰고, 없으면 독립 슬리브 문맥이다.
     pub(super) fn step(
@@ -816,6 +1109,38 @@ impl<'a> SymbolSim<'a> {
             .map(Ok)
             .unwrap_or_else(|| super::data_loader::bar_available_at(req, candle.ts))?;
         let fundamentals = crate::backtester::point_in_time_features(self.feature_rows, settled_at);
+        // U8: domestic stored minutes use interval-end labels; US minutes use
+        // interval-start labels. Both clocks use the bar end, without calendar proof.
+        let local_minutes = self
+            .session_definition
+            .and_then(|definition| definition.local_minutes(settled_at).ok());
+        let submission_date = super::data_loader::bar_trading_date(req, candle.ts)?;
+        if submission_date != self.daily_date {
+            self.daily_date = submission_date;
+            self.daily_buys = 0;
+        }
+        let mut bar = BarState { candle, close, candle_day: candle_day.clone(), local_minutes, filled_qty: 0 };
+        // BT #80 B1: 지연 체결 모델. 이전 봉 신호는 이 봉 시가에 체결하고(`next_bar_open`·
+        // `intraday_hl`), `intraday_hl` 은 방금 시가에 진입한 봉을 포함해 이 봉의 고저로
+        // 보호 청산·익절을 즉시 판정한다. 고점 갱신보다 먼저 해야 같은 봉 고가를 쓰지 않는다.
+        let deferred = matches!(req.fill_model.as_str(), "next_bar_open" | "intraday_hl");
+        if deferred {
+            let history_before = &candles[..index];
+            if let Some(order) = self.pending.take() {
+                self.fill_pending(&mut bar, order, history_before, cash, others_value, shared)?;
+            }
+            if req.fill_model == "intraday_hl" {
+                // equity_pct 손절·R배수 익절의 분모는 이 봉 시가 기준 총자산이어야 한다
+                // (진입 봉은 아직 한 번도 동기화되지 않았고, 보유 봉은 전일 종가 값이다).
+                if self.position_qty > 0 {
+                    crate::graph_runtime::state::sync_account_equity(
+                        &mut self.row,
+                        Some(*cash + self.position_qty as f64 * candle.open + others_value),
+                    );
+                }
+                self.intraday_exit(&mut bar, history_before, cash)?;
+            }
+        }
         if self.position_qty > 0 {
             // U3: the in-position peak advances from the completed bar's high.
             let bar_high = if candle.high.is_finite() { candle.high.max(close) } else { close };
@@ -834,11 +1159,6 @@ impl<'a> SymbolSim<'a> {
             );
         } else {
             sync_builtin_state_from_price(&mut self.row, None);
-        }
-        let submission_date = super::data_loader::bar_trading_date(req, candle.ts)?;
-        if submission_date != self.daily_date {
-            self.daily_date = submission_date;
-            self.daily_buys = 0;
         }
         let regime = self.regimes.as_ref().map(|r| r[index]);
         let bull = regime.and_then(|r| r.bull);
@@ -865,11 +1185,6 @@ impl<'a> SymbolSim<'a> {
         let mut graph_post_fill_state_updates = BTreeMap::new();
         let mut graph_size = GraphOrderSize::Full;
         let mut graph_position_adjustment = false;
-        // U8: domestic stored minutes use interval-end labels; US minutes use
-        // interval-start labels. Both clocks use the bar end, without calendar proof.
-        let local_minutes = self
-            .session_definition
-            .and_then(|definition| definition.local_minutes(settled_at).ok());
         let graph_plan = self.graph_plan;
         let priority_exit = graph_plan.and_then(|plan|
             plan.risk.policy.priority_exit(self.position_qty, close, local_minutes));
@@ -1002,106 +1317,59 @@ impl<'a> SymbolSim<'a> {
                 blocked = Some("DAILY_BUY_LIMIT");
             }
         }
-        let mut bar = BarState { candle, close, candle_day: candle_day.clone(), local_minutes, filled_qty: 0 };
-        match signal.action {
-            // A `Full` buy only opens a flat position (legacy semantics). A
-            // fractional/absolute buy is a `scale_in` and may add to an open one.
-            Action::Buy if close > 0.0 && (self.position_qty == 0 || graph_position_adjustment)
-                && !(req.fill_model == "order_book" && book.is_none()) => {
-                // 체결가는 호가 단위에 맞아떨어져야 한다. 수량 계산도 원종가가 아니라
-                // 실제 체결가 기준이어야 자금이 맞는다.
-                let order_book = req.fill_model == "order_book";
-                let reference_price = if order_book {
-                    book.and_then(|snapshot| {
-                        book_fill(&snapshot.asks, 1, true).map(|(_, price)| price)
-                    })
-                    .unwrap_or(0.0)
-                } else {
-                    market_fill_price(close, req.slippage, true, req.is_us(), self.fill_tick(&candle_day, close)?)
-                };
-                let fill = ledger_price(reference_price, scale) as f64 / scale as f64;
-                let unit_cost = fill * (1.0 + req.commission_rate_for(symbol)?);
-                let affordable = if unit_cost > 0.0 {
-                    (*cash / unit_cost).floor() as i64
-                } else {
-                    0
-                };
-                let base = episode_base_qty(&self.row, affordable);
-                let equity = *cash + self.position_qty as f64 * close + others_value;
-                // 단계별 사이징(scale_in/scale_out)이 있으면 그쪽이 더 구체적이라
-                // 우선한다. 없을 때만 전략 기본값을 쓴다.
-                let mut qty = if graph_size == GraphOrderSize::Full {
-                    match strategy_sizing {
-                        Some(rule) => resolve_strategy_sizing(
-                            rule,
-                            equity,
-                            *cash,
-                            unit_cost,
-                            affordable,
-                            strategy_stop_loss_pct,
-                            strategy_stop_loss_atr.and_then(|rule| {
-                                crate::graph_runtime::state::latest_atr(history, rule.period)
-                                    .map(|atr| atr * rule.multiplier)
-                            }).or_else(|| strategy_stop_loss_atr.map(|_| 0.0)),
-                        ),
-                        None => {
-                            let mut shares = resolve_buy_shares(graph_size, affordable, base, self.position_qty);
-                            // 공유 현금에서 첫 종목이 현금 전부를 독식하지 않도록 종목당
-                            // 목표 평가액(총자산 ÷ 종목 수)까지만 신규 진입한다.
-                            if let Some(ctx) = shared.filter(|_| unit_cost > 0.0) {
-                                let sleeve = equity / ctx.symbol_count.max(1) as f64;
-                                let room = (sleeve - self.position_qty as f64 * close).max(0.0);
-                                shares = shares.min((room / unit_cost).floor() as i64);
-                            }
-                            shares
+        let intent = OrderIntent {
+            action: signal.action.clone(),
+            reason: signal.reason.clone(),
+            size: graph_size,
+            adjustment: graph_position_adjustment,
+            post_fill: graph_post_fill_state_updates,
+            full_risk_exit,
+            skip_bull_sell: forced_reason.is_some() || full_risk_exit || terminal_liquidation,
+            bull,
+        };
+        if deferred && !terminal_liquidation {
+            // 다음 봉 시가에 체결한다. 보유·평탄 조건은 체결 시점에 다시 본다.
+            let queued = match intent.action {
+                Action::Buy => close > 0.0 && (self.position_qty == 0 || intent.adjustment),
+                Action::Sell => self.position_qty > 0 && close > 0.0,
+                Action::Hold => false,
+            };
+            if queued {
+                self.pending = Some(intent);
+            }
+        } else {
+            // Priority exits use the current completed-bar close; an ordinary
+            // stop's earlier opening gap cannot price them. Only a STOP_LOSS
+            // exit may fill at the bar's open when it gapped through the stop.
+            let stop_reference = graph_plan
+                .filter(|_| priority_exit.is_none() && signal.reason == "STOP_LOSS")
+                .and_then(|plan| {
+                    let entry = self.row.strategy_avg_entry_price?;
+                    if let Some(rule) = plan.risk.stop_loss_atr {
+                        let atr = self.row.graph_state
+                            .get(crate::graph_runtime::state::STATE_ENTRY_ATR)
+                            .and_then(|v| v.as_f64())
+                            .filter(|a| a.is_finite() && *a > 0.0)?;
+                        return Some(entry - atr * rule.multiplier);
+                    }
+                    let pct = plan.risk.stop_loss_pct.filter(|pct| pct.is_finite() && *pct > 0.0)?;
+                    match plan.risk.stop_loss_basis {
+                        crate::graph_runtime::model::StopLossBasis::EntryPct => Some(entry * (1.0 - pct / 100.0)),
+                        // 계좌 손실 한도: 손실액이 총자산의 N% 에 닿는 가격(interpreter 와 같은 식).
+                        crate::graph_runtime::model::StopLossBasis::EquityPct => {
+                            let equity = self.row.graph_state
+                                .get("account_equity").and_then(|v| v.as_f64())
+                                .filter(|v| v.is_finite() && *v > 0.0)?;
+                            (self.position_qty > 0)
+                                .then(|| entry - equity * pct / 100.0 / self.position_qty as f64)
                         }
                     }
-                } else {
-                    resolve_buy_shares(graph_size, affordable, base, self.position_qty)
-                };
-                if let Some(cap) = graph_plan.and_then(|p| p.risk.policy.max_position_size) {
-                    let remaining = (equity * cap - self.position_qty as f64 * close).max(0.0);
-                    qty = qty.min((remaining / unit_cost).floor().max(0.0) as i64);
-                }
-                if qty > 0 {
-                    if let Some((qty, price)) = self.finalize_buy(&bar, qty, *cash, reference_price)? {
-                        let reason = signal.reason.clone();
-                        self.apply_buy(&mut bar, qty, price, &reason, &graph_post_fill_state_updates, cash, true)?;
-                    }
-                }
-            }
-            // 호가 체결인데 그 봉의 호가 스냅샷이 없으면 미체결로 두고 건수를 센다.
-            Action::Buy if close > 0.0 && (self.position_qty == 0 || graph_position_adjustment) => {
-                self.stats.missing_book_snapshot_signals += 1;
-            }
-            Action::Sell if self.position_qty > 0 && close > 0.0 => {
-                let base = episode_base_qty(&self.row, self.position_qty);
-                let mut qty = resolve_sell_shares(graph_size, self.position_qty, base);
-                if forced_reason.is_none() && !full_risk_exit && !terminal_liquidation {
-                    qty = protection::bull_sell_qty(&self.protect_config, bull, self.position_qty, qty);
-                }
-                // Priority exits use the current completed-bar close; an ordinary
-                // stop's earlier opening gap cannot price them. Only a STOP_LOSS
-                // exit may fill at the bar's open when it gapped through the stop.
-                let stop_reference = graph_plan
-                    .filter(|_| priority_exit.is_none() && signal.reason == "STOP_LOSS")
-                    .and_then(|plan| plan.risk.stop_loss_pct)
-                    .filter(|pct| pct.is_finite() && *pct > 0.0)
-                    .and_then(|pct| {
-                        self.row.strategy_avg_entry_price
-                            .map(|entry| entry * (1.0 - pct / 100.0))
-                    })
-                    .filter(|stop| {
-                        candle.open.is_finite() && candle.open > 0.0 && candle.open < *stop
-                    })
-                    .map(|_| candle.open)
-                    .unwrap_or(close);
-                if let Some((qty, price)) = self.finalize_sell(&bar, qty, stop_reference)? {
-                    let reason = signal.reason.clone();
-                    self.apply_sell(&mut bar, qty, price, &reason, &mut graph_post_fill_state_updates, cash)?;
-                }
-            }
-            _ => {}
+                })
+                .filter(|stop| candle.open.is_finite() && candle.open > 0.0 && candle.open < *stop)
+                .map(|_| candle.open)
+                .unwrap_or(close);
+            let mut intent = intent;
+            self.place_order(&mut bar, &mut intent, close, stop_reference, book, history, cash, others_value, shared)?;
         }
         #[cfg(test)]
         {
@@ -2068,6 +2336,146 @@ mod s2_ledger_tests {
         let ordinary = sell_trade(&gap_bars(100.0, 2000.0), &plan, &req);
         assert_ne!(ordinary.reason, "STOP_LOSS");
         assert_eq!(ordinary.price, 100.0);
+    }
+
+
+    // ---- BT #80 B1: fill_model next_bar_open / intraday_hl (N6) ----
+
+    fn b1_plan(risk: &str) -> RuntimeGraphPlan {
+        b1_plan_sized(risk, "")
+    }
+
+    fn b1_plan_sized(risk: &str, sizing: &str) -> RuntimeGraphPlan {
+        let yaml = format!(
+            "version: '1.2'\nmetadata: {{name: b1}}\nstrategy:\n  id: b1\n{sizing}  entry:\n    conditions:\n      - {{indicator: volume, operator: less_than, value: 1500}}\n  exit:\n    conditions:\n      - {{indicator: volume, operator: greater_than, value: 99999}}\nrisk: {risk}\n"
+        );
+        let doc = crate::parser::parse_yaml_str(&yaml).unwrap();
+        let (_, _, plan) = crate::backtest_api::prepare_risk_strategy(&doc, &BTreeMap::new(), "1d", &Default::default(), "us").unwrap();
+        plan.unwrap()
+    }
+
+    fn b1_trades(model: &str, candles: &[Candle], plan: &RuntimeGraphPlan) -> Vec<TradeInfo> {
+        let mut req = us_request(&["AAA"], 10_000.0);
+        req.fill_model = model.into();
+        let (_, stats) = run_single_symbol("AAA", 10_000.0, candles, None, None, Some(plan), None, None, &req, CandleInterval::Daily).unwrap();
+        stats.trades
+    }
+
+    fn ohlc(n: i64, o: f64, h: f64, l: f64, c: f64) -> Candle {
+        Candle::new(day(n), o, h, l, c, 1000.0)
+    }
+
+    const B1_RISK: &str = "{stop_loss: {enabled: true, percent: 5}, take_profit: {enabled: true, percent: 10}}";
+
+    #[test]
+    fn b1_default_fill_model_is_candle_close_and_empty_string_matches() {
+        let plan = b1_plan(B1_RISK);
+        let candles = vec![ohlc(0, 100.0, 100.0, 100.0, 100.0), ohlc(1, 105.0, 112.0, 104.0, 111.0), ohlc(2, 111.0, 111.0, 111.0, 111.0)];
+        let a = b1_trades("candle_close", &candles, &plan);
+        let b = b1_trades("", &candles, &plan);
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a[0].price, 100.0, "candle_close buys at the signal bar close");
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!((x.price, x.quantity, &x.reason), (y.price, y.quantity, &y.reason));
+        }
+    }
+
+    #[test]
+    fn b1_candle_close_take_profit_never_uses_the_open_gap_price() {
+        let plan = b1_plan(B1_RISK);
+        // Opens at 120 (above TP 110) and closes at 112: ordinary exits fill at the close.
+        let candles = vec![ohlc(0, 100.0, 100.0, 100.0, 100.0), ohlc(1, 120.0, 120.0, 111.0, 112.0)];
+        let trades = b1_trades("candle_close", &candles, &plan);
+        let sell = trades.iter().find(|t| t.direction == "Sell").expect("take profit");
+        assert_eq!(sell.price, 112.0);
+    }
+
+    #[test]
+    fn b1_next_bar_open_fills_the_next_bar_open_and_drops_the_last_bar_signal() {
+        let plan = b1_plan("{}");
+        let candles = vec![ohlc(0, 100.0, 100.0, 100.0, 100.0), ohlc(1, 105.0, 110.0, 104.0, 108.0), ohlc(2, 108.0, 109.0, 107.0, 108.0)];
+        let trades = b1_trades("next_bar_open", &candles, &plan);
+        assert_eq!(trades.len(), 1);
+        assert_eq!((trades[0].direction.as_str(), trades[0].price), ("Buy", 105.0));
+        assert_eq!(trades[0].time, trade_time_string_for_market(day(1), CandleInterval::Daily, true));
+        // A signal on the only/last bar has no next bar to fill on.
+        let last = b1_trades("next_bar_open", &candles[..1], &plan);
+        assert!(last.is_empty(), "{last:?}");
+    }
+
+    #[test]
+    fn b1_intraday_hl_rule1_entry_bar_low_and_high_trigger_immediately() {
+        let plan = b1_plan(B1_RISK);
+        // Entry at bar-1 open 100; the same bar's low 94 reaches the stop 95.
+        let stop = b1_trades("intraday_hl", &[ohlc(0, 100.0, 100.0, 100.0, 100.0), ohlc(1, 100.0, 101.0, 94.0, 98.0)], &plan);
+        assert_eq!((stop[0].direction.as_str(), stop[0].price), ("Buy", 100.0));
+        assert_eq!((stop[1].direction.as_str(), stop[1].reason.as_str(), stop[1].price), ("Sell", "STOP_LOSS", 95.0));
+        assert_eq!(stop[0].time, stop[1].time);
+        // The same bar's high 111 reaches the target 110.
+        let tp = b1_trades("intraday_hl", &[ohlc(0, 100.0, 100.0, 100.0, 100.0), ohlc(1, 100.0, 111.0, 99.0, 105.0)], &plan);
+        assert_eq!((tp[1].reason.as_str(), tp[1].price), ("TAKE_PROFIT", 110.0));
+    }
+
+    #[test]
+    fn b1_intraday_hl_rule2_stop_wins_when_both_levels_touch() {
+        let plan = b1_plan(B1_RISK);
+        let trades = b1_trades("intraday_hl", &[ohlc(0, 100.0, 100.0, 100.0, 100.0), ohlc(1, 100.0, 112.0, 94.0, 100.0)], &plan);
+        assert_eq!((trades[1].reason.as_str(), trades[1].price), ("STOP_LOSS", 95.0));
+    }
+
+    #[test]
+    fn b1_intraday_hl_rule3_gap_fills_at_the_open_not_the_untouched_level() {
+        let plan = b1_plan(B1_RISK);
+        let held = |day2: Candle| vec![ohlc(0, 100.0, 100.0, 100.0, 100.0), ohlc(1, 100.0, 100.0, 100.0, 100.0), day2];
+        let down = b1_trades("intraday_hl", &held(ohlc(2, 90.0, 92.0, 88.0, 91.0)), &plan);
+        assert_eq!((down[1].reason.as_str(), down[1].price), ("STOP_LOSS", 90.0));
+        let up = b1_trades("intraday_hl", &held(ohlc(2, 115.0, 118.0, 114.0, 116.0)), &plan);
+        assert_eq!((up[1].reason.as_str(), up[1].price), ("TAKE_PROFIT", 115.0));
+        // Held position, level touched inside the bar: exactly the level.
+        let inside = b1_trades("intraday_hl", &held(ohlc(2, 99.0, 100.0, 94.0, 97.0)), &plan);
+        assert_eq!((inside[1].reason.as_str(), inside[1].price), ("STOP_LOSS", 95.0));
+    }
+
+    #[test]
+    fn b1_intraday_hl_uses_atr_stop_and_r_multiple_target() {
+        let plan = b1_plan("{stop_loss: {enabled: true, basis: atr, atr_period: 2, atr_multiplier: 1}, take_profit: {enabled: true, basis: r_multiple, r_multiple: 2}}");
+        let flat = |n: i64, volume: f64| Candle::new(day(n), 100.0, 102.0, 98.0, 100.0, volume);
+        let mut candles: Vec<Candle> = (0..6).map(|n| flat(n, 2000.0)).collect();
+        candles.push(flat(6, 1000.0));
+        let with_last = |last: Candle| {
+            let mut v = candles.clone();
+            v.push(last);
+            v
+        };
+        // ATR 4 → stop 96, 1R = 4 → target 108.
+        let stop = b1_trades("intraday_hl", &with_last(Candle::new(day(7), 100.0, 101.0, 95.0, 99.0, 2000.0)), &plan);
+        assert_eq!((stop[1].reason.as_str(), stop[1].price), ("STOP_LOSS", 96.0), "{stop:?}");
+        let tp = b1_trades("intraday_hl", &with_last(Candle::new(day(7), 100.0, 109.0, 99.0, 105.0, 2000.0)), &plan);
+        assert_eq!((tp[1].reason.as_str(), tp[1].price), ("TAKE_PROFIT", 108.0), "{tp:?}");
+    }
+
+
+    #[test]
+    fn b1_intraday_hl_equity_pct_stop_works_on_the_entry_bar() {
+        // 총자산 10_000 의 1% = 100 손실에서 청산. 진입가 100 · 수량 100 → 주당 1 하락 = 99.
+        let plan = b1_plan("{stop_loss: {enabled: true, basis: equity_pct, percent: 1}}");
+        let trades = b1_trades("intraday_hl", &[ohlc(0, 100.0, 100.0, 100.0, 100.0), ohlc(1, 100.0, 100.0, 98.0, 99.5)], &plan);
+        assert_eq!((trades[1].reason.as_str(), trades[1].price), ("STOP_LOSS", 99.0), "{trades:?}");
+        assert_eq!(trades[0].time, trades[1].time);
+    }
+
+    #[test]
+    fn b1_candle_close_equity_pct_gap_reference_uses_the_loss_budget_not_entry_pct() {
+        // Half-size position (50 shares): 5% of equity = 500 → 10 per share → stop 90 (entry-pct would say 95).
+        let plan = b1_plan_sized("{stop_loss: {enabled: true, basis: equity_pct, percent: 5}}", "  position_sizing:\n    basis: equity_pct\n    value: 50\n");
+        // Open 92 is above the real stop 90 (but below 95), so the exit fills at the close (89), not the open.
+        let trades = b1_trades("candle_close", &[ohlc(0, 100.0, 100.0, 100.0, 100.0), ohlc(1, 92.0, 92.0, 88.0, 89.0)], &plan);
+        assert_eq!(trades[0].quantity, 50);
+        let sell = trades.iter().find(|t| t.direction == "Sell").expect("stop");
+        assert_eq!((sell.reason.as_str(), sell.price), ("STOP_LOSS", 89.0), "{trades:?}");
+        // Open 88 gapped through 90: fills at the open.
+        let gap = b1_trades("candle_close", &[ohlc(0, 100.0, 100.0, 100.0, 100.0), ohlc(1, 88.0, 92.0, 86.0, 89.0)], &plan);
+        assert_eq!(gap.iter().find(|t| t.direction == "Sell").unwrap().price, 88.0);
     }
 
     #[test]

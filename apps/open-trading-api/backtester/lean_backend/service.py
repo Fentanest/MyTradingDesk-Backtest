@@ -146,6 +146,13 @@ def validate_lean_market_context(request: BacktestRunRequest) -> None:
             "request.dynamic_universe; "
             "동적 유니버스는 LEAN 에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요."
         )
+    fill_model = (request.fill_model or "").strip()
+    if fill_model not in {"", "candle_close"}:
+        raise LeanBacktestError(
+            "LEAN_FILL_MODEL_UNSUPPORTED: "
+            f"request.fill_model={fill_model}; "
+            "LEAN 은 캔들 종가 체결만 지원합니다. 실행 방식에서 캔들 재생을 선택해 주세요."
+        )
     if request.portfolio_allocation != "equal_static":
         raise LeanBacktestError(
             "LEAN_MARKET_CONTEXT_UNSUPPORTED: "

@@ -8,6 +8,7 @@ import { isValidInitialCapital } from "./bt99-guards";
 import { resolveBacktestSession, resolveBacktestVenue } from "./backtest-run-check";
 import { buildParameterGrid, buildWalkForward, countCandidates, MAX_GRID_CANDIDATES } from "./backtest-optimization";
 import { strategyCheckErrorSummary } from "../../components/backtest/StrategyCheckDetails";
+import { fillModelForRequest } from "./backtest-fill-model";
 
 // Run the real page code (same extraction approach as qa-b-fix-a.test.ts).
 const source = fs.readFileSync(new URL("../../app/backtest/page.tsx", import.meta.url), "utf8");
@@ -85,7 +86,7 @@ test("LIVE3 F1 a pending new submission no longer points at the previous complet
     selectedId: "sma", importedYaml: null, selectedStocks: ["AAPL"], startDate: "2026-09-01", endDate: "2026-09-03",
     broker: "kis_bankis", commissionRate: "", taxRate: "", slippage: "", market: "us", usSession: "regular", venue: "krx",
     interval: "1d", initialCapital: 100000, oosFractionPct: 30, bootstrapSamples: 1000, validationSeed: 42,
-    volumeParticipationPct: 10, membershipMode: "warn", parameterGridText: "", optimizationObjective: "sharpe",
+    volumeParticipationPct: 10, membershipMode: "warn", fillModel: "candle_close", fillModelForRequest, parameterGridText: "", optimizationObjective: "sharpe",
     walkForwardDraft: { mode: "off", folds: 3, oosRatioPct: 20 }, buildParameterGrid, buildWalkForward, countCandidates, MAX_GRID_CANDIDATES, portfolioAllocation: "equal_static",
     rebalanceEveryBars: 20, paramOverrides: {}, costRateInput: () => undefined,
     savedYaml: "strategy: fixture", activeYaml: "strategy: fixture",

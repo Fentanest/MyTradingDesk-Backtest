@@ -104,6 +104,8 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 		Interval       string         `json:"interval"`
 		// LEAN has no periodic-rebalance ledger; the Rust engine owns this choice.
 		PortfolioAllocation string `json:"portfolio_allocation"`
+		// LEAN fills at candle close only; other fill models are Rust-only (BT #80 B1).
+		FillModel string `json:"fill_model"`
 	}
 	_ = json.Unmarshal(body, &req)
 	// Explicit engine choice wins. LEAN owns pre-job capability rejection and
@@ -115,6 +117,9 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 		return true
 	}
 	if strings.TrimSpace(req.PortfolioAllocation) == "equal_rebalance" || backtestDynamicUniverseRequested(body) {
+		return true
+	}
+	if fm := strings.TrimSpace(req.FillModel); fm != "" && fm != "candle_close" {
 		return true
 	}
 	// 설정값 탐색·워크포워드·목적함수는 Rust 엔진만 실행한다(LEAN 은 단일 실행).

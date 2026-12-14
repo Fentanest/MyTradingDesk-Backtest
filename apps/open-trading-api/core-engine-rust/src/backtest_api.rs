@@ -454,9 +454,9 @@ pub(crate) async fn backtest_run(
             }
         }
     }
-    if !matches!(req.fill_model.as_str(), "candle_close" | "order_book") {
+    if !matches!(req.fill_model.as_str(), "" | "candle_close" | "next_bar_open" | "intraday_hl" | "order_book") {
         return Json(
-            json!({"success": false, "message": "체결 방식을 캔들 종가 또는 호가 기준으로 선택해 주세요."}),
+            json!({"success": false, "message": "체결 방식을 캔들 종가·다음 봉 시가·장중 고저·호가 기준 중에서 선택해 주세요."}),
         );
     }
     if req.fill_model == "order_book" && req.book_snapshots.is_empty() {
