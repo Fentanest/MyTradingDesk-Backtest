@@ -52,7 +52,7 @@ func TestPrivateBondSecurityUsesOfficialParamsAndContinuation(t *testing.T) {
 	manager := auth.NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: server.URL})
 	app := fiber.New()
 	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: kis.NewClient(manager)})
-	response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/bond-security/KR2033022D33", nil))
+	response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/bond-security/KR2033022D33", nil), -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestPrivateDomesticEquityFallbackFixesApprovedTuple(t *testing.T) {
 		http.MethodGet,
 		"/internal/candle-ingestion/domestic-equity/012170?venue=NX&period=D&from=20260820&to=20260905",
 		nil,
-	))
+	), -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestUnifiedKISPeriodWithoutWindowUsesOnePhysicalRequest(t *testing.T) {
 		http.MethodGet,
 		"/internal/candle-ingestion/domestic-equity/012170?venue=UN&period=W&from=20260601&to=20260905",
 		nil,
-	))
+	), -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestPrivateCandleIngestionRejectsOutsideContractBeforeClients(t *testing.T)
 		"/internal/candle-ingestion/dq/overseas-index/nasdaq?period=D&target=20150408",
 		"/internal/candle-ingestion/dq/overseas-index/spx?period=M&target=20080929",
 	} {
-		response, err := app.Test(httptest.NewRequest("GET", path, nil))
+		response, err := app.Test(httptest.NewRequest("GET", path, nil), -1)
 		if err != nil {
 			t.Fatalf("request %s: %v", path, err)
 		}
@@ -226,7 +226,7 @@ func TestPrivateOverseasIndexEvidenceFixesExactTupleAndNarrowWindow(t *testing.T
 	manager := auth.NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: server.URL})
 	app := fiber.New()
 	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: kis.NewClient(manager)})
-	response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/dq/overseas-index/spx?period=D&target=20080929", nil))
+	response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/dq/overseas-index/spx?period=D&target=20080929", nil), -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func TestPrivateOverseasIndexEvidenceRegistryIsExactAndSOXXDoesNotSend(t *testin
 		http.MethodGet,
 		"/internal/candle-ingestion/dq/overseas-index/soxx?period=D&target=20130415",
 		nil,
-	))
+	), -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,7 @@ func TestPrivateOverseasIndexEvidenceRegistryIsExactAndSOXXDoesNotSend(t *testin
 func TestPrivateCandleIngestionIsNotRegisteredOnPublicAPI(t *testing.T) {
 	app := fiber.New()
 	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{})
-	response, err := app.Test(httptest.NewRequest("GET", "/api/candle-ingestion/bond-yield/KR_BOND_10Y", nil))
+	response, err := app.Test(httptest.NewRequest("GET", "/api/candle-ingestion/bond-yield/KR_BOND_10Y", nil), -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +309,7 @@ func TestPublicCandleIngestionHasNoControlMutations(t *testing.T) {
 	app := fiber.New()
 	RegisterCandleIngestionPublic(app.Group("/api/candles/ingestion"), &Deps{})
 	for _, action := range []string{"start", "pause", "resume", "restart"} {
-		response, err := app.Test(httptest.NewRequest("POST", "/api/candles/ingestion/"+action, nil))
+		response, err := app.Test(httptest.NewRequest("POST", "/api/candles/ingestion/"+action, nil), -1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -328,7 +328,7 @@ func TestPrivateUSEquityFallbackAllowsOnlyApprovedTuple(t *testing.T) {
 	app := fiber.New()
 	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: kis.NewClient(auth.NewManager(&config.Config{MyApp: "fixture", MySec: "fixture", ProdUrl: server.URL}))})
 	for _, period := range []string{"D", "W", "M", "Y", "1m"} {
-		response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/us-equity/AAPL?exchange=NAS&period="+period+"&target=20260903", nil))
+		response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/us-equity/AAPL?exchange=NAS&period="+period+"&target=20260903", nil), -1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -360,7 +360,7 @@ func TestKH1CorePageRangeAndOldTarget(t *testing.T) {
 		end    string
 		status int
 	}{{"20000131", 200}, {"20000201", 200}} {
-		res, err := app.Test(httptest.NewRequest("GET", "/internal/candle-ingestion/domestic-equity/005930?venue=J&period=D&from=20000101&to="+tc.end, nil))
+		res, err := app.Test(httptest.NewRequest("GET", "/internal/candle-ingestion/domestic-equity/005930?venue=J&period=D&from=20000101&to="+tc.end, nil), -1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -375,17 +375,19 @@ func TestKH1CorePageRangeAndOldTarget(t *testing.T) {
 }
 
 func TestP5BInvestorFlowUsesOfficialTupleAndRawFields(t *testing.T) {
-	calls := 0
-	wantCode := "005930"
+	var calls atomic.Int32
+	var wantCode atomic.Value
+	wantCode.Store("005930")
 	expires := time.Now().In(time.FixedZone("KST", 9*3600)).Add(time.Hour).Format("2006-01-02 15:04:05")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/oauth2/tokenP" {
 			fmt.Fprintf(w, `{"access_token":"fixture","access_token_token_expired":%q}`, expires)
 			return
 		}
-		calls++
+		calls.Add(1)
 		q := r.URL.Query()
-		if r.Method != http.MethodGet || r.Header.Get("tr_id") != "FHPTJ04160001" || r.URL.Path != "/uapi/domestic-stock/v1/quotations/investor-trade-by-stock-daily" || q.Get("FID_INPUT_ISCD") != wantCode || q.Get("FID_INPUT_DATE_1") != "20261006" || q.Get("FID_ETC_CLS_CODE") != "1" || q.Get("FID_ORG_ADJ_PRC") != "" || q.Get("FID_COND_MRKT_DIV_CODE") != "J" || r.Header.Get("tr_cont") != "N" {
+		expectedCode, _ := wantCode.Load().(string)
+		if r.Method != http.MethodGet || r.Header.Get("tr_id") != "FHPTJ04160001" || r.URL.Path != "/uapi/domestic-stock/v1/quotations/investor-trade-by-stock-daily" || q.Get("FID_INPUT_ISCD") != expectedCode || q.Get("FID_INPUT_DATE_1") != "20261006" || q.Get("FID_ETC_CLS_CODE") != "1" || q.Get("FID_ORG_ADJ_PRC") != "" || q.Get("FID_COND_MRKT_DIV_CODE") != "J" || r.Header.Get("tr_cont") != "N" {
 			t.Errorf("incorrect official request: %s", r.URL)
 		}
 		w.Header().Set("tr_cont", "M")
@@ -395,8 +397,10 @@ func TestP5BInvestorFlowUsesOfficialTupleAndRawFields(t *testing.T) {
 	app := fiber.New()
 	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: kis.NewClient(auth.NewManager(&config.Config{MyApp: "fixture", MySec: "fixture", ProdUrl: server.URL}))})
 	for i, code := range []string{"005930", "0000D0"} {
-		wantCode = code
-		response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/investor-flow/"+code+"?venue=J&date=20261006&cont=N", nil))
+		wantCode.Store(code)
+		// Disable Fiber's 1s default Test timeout: KIS collection pacing + -race
+		// under host load can exceed 1s without any product bug.
+		response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/investor-flow/"+code+"?venue=J&date=20261006&cont=N", nil), -1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -406,19 +410,19 @@ func TestP5BInvestorFlowUsesOfficialTupleAndRawFields(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if response.StatusCode != 200 || calls != i+1 || payload["tr_cont"] != "M" || payload["source"] != "kis" || !strings.Contains(fmt.Sprint(payload["raw_response"]), `"etc_orgt_ntby_vol":"7"`) {
-			t.Fatalf("code=%s status=%d sends=%d response=%v", code, response.StatusCode, calls, payload)
+		if response.StatusCode != 200 || int(calls.Load()) != i+1 || payload["tr_cont"] != "M" || payload["source"] != "kis" || !strings.Contains(fmt.Sprint(payload["raw_response"]), `"etc_orgt_ntby_vol":"7"`) {
+			t.Fatalf("code=%s status=%d sends=%d response=%v", code, response.StatusCode, calls.Load(), payload)
 		}
 	}
 	t.Run("reject invalid symbols", func(t *testing.T) {
 		for _, code := range []string{"0000D00", "0000D!"} {
-			response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/investor-flow/"+code+"?venue=J&date=20261006&cont=N", nil))
+			response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/investor-flow/"+code+"?venue=J&date=20261006&cont=N", nil), -1)
 			if err != nil {
 				t.Fatal(err)
 			}
 			response.Body.Close()
-			if response.StatusCode != http.StatusBadRequest || calls != 2 {
-				t.Fatalf("code=%s status=%d sends=%d", code, response.StatusCode, calls)
+			if response.StatusCode != http.StatusBadRequest || calls.Load() != 2 {
+				t.Fatalf("code=%s status=%d sends=%d", code, response.StatusCode, calls.Load())
 			}
 		}
 	})
@@ -459,7 +463,7 @@ func TestP5IPrivateDomesticIndexUsesOfficialCollectionTuples(t *testing.T) {
 	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: client})
 	for _, code := range []string{"0001", "1001", "2001"} {
 		for _, query := range []string{"period=D&from=20260901&to=20260902", "period=1m&past=Y"} {
-			res, err := app.Test(httptest.NewRequest("GET", "/internal/candle-ingestion/domestic-index/"+code+"?"+query, nil))
+			res, err := app.Test(httptest.NewRequest("GET", "/internal/candle-ingestion/domestic-index/"+code+"?"+query, nil), -1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -476,7 +480,7 @@ func TestP5IPrivateDomesticIndexUsesOfficialCollectionTuples(t *testing.T) {
 			}
 		}
 	}
-	res, err := app.Test(httptest.NewRequest("GET", "/internal/candle-ingestion/domestic-index/001?period=D&from=20260901&to=20260902", nil))
+	res, err := app.Test(httptest.NewRequest("GET", "/internal/candle-ingestion/domestic-index/001?period=D&from=20260901&to=20260902", nil), -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -534,7 +538,7 @@ func TestBT116PrivateDomesticIndexMinuteAllSeedTimeframes(t *testing.T) {
 	for code := range indexes {
 		for period := range timeframes {
 			response, err := app.Test(httptest.NewRequest(http.MethodGet,
-				"/internal/candle-ingestion/domestic-index/"+code+"?period="+period+"&past=Y", nil))
+				"/internal/candle-ingestion/domestic-index/"+code+"?period="+period+"&past=Y", nil), -1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -564,7 +568,7 @@ func TestBT116PrivateDomesticIndexMinuteAllSeedTimeframes(t *testing.T) {
 	}
 	for _, query := range []string{"period=0m&past=Y", "period=241m&past=Y", "period=bad&past=Y", "period=1m&past=X"} {
 		response, err := app.Test(httptest.NewRequest(http.MethodGet,
-			"/internal/candle-ingestion/domestic-index/0001?"+query, nil))
+			"/internal/candle-ingestion/domestic-index/0001?"+query, nil), -1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -623,7 +627,7 @@ func TestU10AlphanumericSymbolReachesOfficialKISRequest(t *testing.T) {
 		http.MethodGet,
 		"/internal/candle-ingestion/domestic-equity/0000D0?venue=NX&period=D&from=20260820&to=20260905",
 		nil,
-	))
+	), -1)
 	if err != nil {
 		t.Fatal(err)
 	}

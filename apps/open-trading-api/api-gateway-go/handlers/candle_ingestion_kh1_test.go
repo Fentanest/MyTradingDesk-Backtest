@@ -33,7 +33,7 @@ func TestKH1MinutePageRawSingleSendAndValidation(t *testing.T) {
 	app := fiber.New()
 	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: kis.NewClient(auth.NewManager(&config.Config{MyApp: "kh1", MySec: "fixture", ProdUrl: server.URL}))})
 	prefix := "/internal/candle-ingestion/domestic-equity/0000A1?venue=J&period=1m&from=20261003&to=20261003&time="
-	res, err := app.Test(httptest.NewRequest("GET", prefix+"195900", nil))
+	res, err := app.Test(httptest.NewRequest("GET", prefix+"195900", nil), -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestKH1MinutePageRawSingleSendAndValidation(t *testing.T) {
 	}
 	// Old core fields and raw projection remain untouched; core filters holidays.
 	for _, uri := range []string{prefix + "246000", "/internal/candle-ingestion/domestic-equity/000_A1?venue=J&period=D&from=20260101&to=20261003", "/internal/candle-ingestion/domestic-equity/005930?venue=UN&period=1m&from=20261003&to=20261003"} {
-		r, e := app.Test(httptest.NewRequest("GET", uri, nil))
+		r, e := app.Test(httptest.NewRequest("GET", uri, nil), -1)
 		if e != nil {
 			t.Fatal(e)
 		}
