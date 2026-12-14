@@ -615,7 +615,7 @@ pub(crate) fn evaluate_form25_delisting(
             return Err(Form25EvaluationReject::SupersededByExchangeTransfer);
         }
     }
-    if target_series_id.is_some() || is_investment_company {
+    if target_series_id.is_some() {
         if fund_is_currently_active {
             return Err(Form25EvaluationReject::CurrentlyListedOnExchange);
         }
@@ -625,13 +625,19 @@ pub(crate) fn evaluate_form25_delisting(
             return Err(Form25EvaluationReject::MultiSeriesFundUnmatched);
         }
     } else {
-        // Operating company actively listed on ANY exchange (e.g., after NYSE -> Nasdaq
-        // transfer) must never be delisted by an old exchange's Form 25.
+        // Operating company OR closed-end fund (`series_id == None`) actively
+        // listed on ANY exchange (e.g., after NYSE -> Nasdaq transfer) must
+        // never be delisted by an old exchange's Form 25.
         if !currently_listed_exchanges.is_empty() {
             return Err(Form25EvaluationReject::CurrentlyListedOnExchange);
         }
         if !is_primary_equity_class(&parsed.description_class_security) {
             return Err(Form25EvaluationReject::NonEquityClass);
+        }
+        if is_investment_company
+            && !matches_explicit_ticker_in_text(&parsed.description_class_security, target_symbol)
+        {
+            return Err(Form25EvaluationReject::MultiSeriesFundUnmatched);
         }
         // Multi-class operating company under one CIK: never broadcast one
         // share class's Form 25 onto sibling classes without explicit ticker match.
@@ -663,34 +669,67 @@ pub(crate) fn evaluate_form25_delisting(
     })
 }
 
-/// Strictly distinguishes primary common equity classes from debt notes,
-/// warrants, rights, SPAC units, preferred shares, and preferred depositary shares.
+/// Case-insensitive whole-word / whole-phrase ASCII boundary check so short
+/// security terms (`unit`, `note`, `bond`, `right`) never collide with prose
+/// words like `united states`, `footnote`, or `copyright`.
+fn contains_ascii_word(lower_haystack: &str, lower_needle: &str) -> bool {
+    let bytes = lower_haystack.as_bytes();
+    let needle = lower_needle.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = lower_haystack[start..].find(lower_needle) {
+        let pos = start + rel;
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let end = pos + needle.len();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Strictly distinguishes primary common equity classes in Form 25-NSE
+/// `<descriptionClassSecurity>` from debt notes, warrants, rights, SPAC units,
+/// preferred shares, and preferred depositary shares.
 pub(crate) fn is_primary_equity_class(description: &str) -> bool {
     let lower = description.to_ascii_lowercase();
     if lower.contains('%') {
         return false;
     }
-    const HARD_NON_EQUITY_MARKERS: &[&str] = &[
+    const HARD_NON_EQUITY_WORDS: &[&str] = &[
         "note",
+        "notes",
         "debenture",
+        "debentures",
         "bond",
+        "bonds",
         "warrant",
+        "warrants",
         "right",
+        "rights",
         "preferred",
         "preference",
         "senior",
         "subordinated",
         "convertible",
-        "due 19",
-        "due 20",
         "fixed rate",
         "floating rate",
         "medium-term",
         "trust preferred",
         "junior",
         "purchase contract",
+        "purchase contracts",
     ];
-    if HARD_NON_EQUITY_MARKERS.iter().any(|m| lower.contains(m)) {
+    if HARD_NON_EQUITY_WORDS
+        .iter()
+        .any(|w| contains_ascii_word(&lower, w))
+        || lower.contains("due 19")
+        || lower.contains("due 20")
+    {
         return false;
     }
     // Check ADS / ADR / MLP common units before blocking SPAC "unit" or preferred
@@ -702,10 +741,10 @@ pub(crate) fn is_primary_equity_class(description: &str) -> bool {
     if lower.contains("depositary share") || lower.contains("deposit share") {
         return false;
     }
-    if lower.contains("common unit") {
+    if contains_ascii_word(&lower, "common unit") || contains_ascii_word(&lower, "common units") {
         return true;
     }
-    if lower.contains("unit") {
+    if contains_ascii_word(&lower, "unit") || contains_ascii_word(&lower, "units") {
         return false;
     }
     const PRIMARY_EQUITY_MARKERS: &[&str] = &[
@@ -716,6 +755,86 @@ pub(crate) fn is_primary_equity_class(description: &str) -> bool {
         "shares of beneficial interest",
     ];
     PRIMARY_EQUITY_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Equity cover-page check for Form `8-A12B` / non-PDF `CERT` filings.
+/// Uses ASCII word boundaries so standard EDGAR headers ("UNITED STATES
+/// SECURITIES AND EXCHANGE COMMISSION") or boilerplate ("voting rights",
+/// "footnote") do not false-reject genuine common-equity filings, while still
+/// blocking debt, preferred, warrant, poison-pill purchase-right, and SPAC unit
+/// registrations.
+fn is_primary_equity_cover(cover: &str) -> bool {
+    let lower = cover.to_ascii_lowercase();
+    if lower.contains('%') {
+        return false;
+    }
+    const NON_EQUITY_COVER_TERMS: &[&str] = &[
+        "debenture",
+        "debentures",
+        "warrant",
+        "warrants",
+        "preferred",
+        "preference",
+        "purchase right",
+        "purchase rights",
+        "subscription right",
+        "subscription rights",
+        "senior note",
+        "senior notes",
+        "subordinated note",
+        "subordinated notes",
+        "convertible note",
+        "convertible notes",
+        "medium-term note",
+        "medium-term notes",
+        "promissory note",
+        "promissory notes",
+        "fixed rate",
+        "floating rate",
+        "trust preferred",
+        "purchase contract",
+        "purchase contracts",
+    ];
+    if NON_EQUITY_COVER_TERMS
+        .iter()
+        .any(|w| contains_ascii_word(&lower, w))
+        || lower.contains("due 19")
+        || lower.contains("due 20")
+    {
+        return false;
+    }
+    if lower.contains("american depositary share") || lower.contains("american depositary receipt")
+    {
+        return true;
+    }
+    if lower.contains("depositary share") || lower.contains("deposit share") {
+        return false;
+    }
+    if contains_ascii_word(&lower, "common unit") || contains_ascii_word(&lower, "common units") {
+        return true;
+    }
+    if contains_ascii_word(&lower, "unit") || contains_ascii_word(&lower, "units") {
+        return false;
+    }
+    const PRIMARY_EQUITY_MARKERS: &[&str] = &[
+        "common stock",
+        "common share",
+        "ordinary share",
+        "capital stock",
+        "shares of beneficial interest",
+    ];
+    PRIMARY_EQUITY_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn mentions_unmapped_exchange(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("nyse arca")
+        || contains_ascii_word(&lower, "arca")
+        || contains_ascii_word(&lower, "cboe")
+        || contains_ascii_word(&lower, "bats")
+        || contains_ascii_word(&lower, "iex")
+        || contains_ascii_word(&lower, "otc")
+        || lower.contains("over-the-counter")
 }
 
 /// Case-sensitive explicit ticker match requiring symbol/ticker context or
@@ -751,8 +870,10 @@ pub(crate) fn matches_explicit_ticker_in_text(text: &str, symbol: &str) -> bool 
         ) {
             return true;
         }
-        // Case 2: preceded within 40 bytes by explicit "symbol" or "ticker" label.
-        let ctx_start = pos.saturating_sub(48);
+        // Case 2: preceded within ~48 bytes by explicit "symbol" or "ticker" label.
+        // Align to a valid UTF-8 char boundary so multi-byte EDGAR punctuation
+        // (e.g., `§`, `—`, smart quotes, NBSP) never panics.
+        let ctx_start = text.ceil_char_boundary(pos.saturating_sub(48));
         let ctx = text[ctx_start..pos].to_ascii_lowercase();
         if ctx.contains("symbol") || ctx.contains("ticker") {
             return true;
@@ -787,7 +908,7 @@ pub(crate) fn extract_explicit_first_trading_date(
 
     if is_equity {
         let cover_end = plain.floor_char_boundary(plain.len().min(4_000));
-        if !is_primary_equity_class(&plain[..cover_end]) {
+        if !is_primary_equity_cover(&plain[..cover_end]) {
             return Err(FirstTradingDateSkip::NonEquityCover);
         }
     }
@@ -820,8 +941,12 @@ pub(crate) fn extract_explicit_first_trading_date(
         let day_str = &plain[day.start..day.end];
         let year_str = &plain[year.start..year.end];
         if let Some(date) = parse_english_date(month_str, day_str, year_str) {
+            let sentence = &plain[full.start..full.end];
+            if mentions_unmapped_exchange(sentence) {
+                return Err(FirstTradingDateSkip::ExchangeMismatch);
+            }
             found.insert(date);
-            if let Some(ex) = map_filing_exchange(&plain[full.start..full.end]) {
+            if let Some(ex) = map_filing_exchange(sentence) {
                 matched_exchanges.insert(ex);
             }
         }
@@ -1186,6 +1311,64 @@ mod tests {
             .unwrap_err(),
             Form25EvaluationReject::MultiClassEquityUnmatched
         );
+
+        // Audit R2-m2: Closed-end fund (`is_investment_company == true, series_id == None`)
+        // must STILL enforce `currently_listed_exchanges` AND `is_primary_equity_class`.
+        let cef_pref_xml = sample_form25_xml(
+            "0000320193",
+            "New York Stock Exchange LLC",
+            "6.25% Term Preferred Shares (BGH)",
+        );
+        assert_eq!(
+            evaluate_form25_delisting(
+                &cand,
+                &cef_pref_xml,
+                "BGH",
+                None,
+                true,
+                1,
+                None,
+                &BTreeSet::new(),
+                false,
+                "https://example.invalid/cef-pref.xml".into(),
+            )
+            .unwrap_err(),
+            Form25EvaluationReject::NonEquityClass
+        );
+        let cef_common_xml = sample_form25_xml(
+            "0000320193",
+            "New York Stock Exchange LLC",
+            "Common Shares of Beneficial Interest (BGH)",
+        );
+        assert_eq!(
+            evaluate_form25_delisting(
+                &cand,
+                &cef_common_xml,
+                "BGH",
+                None,
+                true,
+                1,
+                None,
+                &BTreeSet::from(["NYS".to_owned()]),
+                false,
+                "https://example.invalid/cef-active.xml".into(),
+            )
+            .unwrap_err(),
+            Form25EvaluationReject::CurrentlyListedOnExchange
+        );
+        assert!(evaluate_form25_delisting(
+            &cand,
+            &cef_common_xml,
+            "BGH",
+            None,
+            true,
+            1,
+            None,
+            &BTreeSet::new(),
+            false,
+            "https://example.invalid/cef-delist.xml".into(),
+        )
+        .is_ok());
     }
 
     #[test]
@@ -1281,6 +1464,42 @@ mod tests {
         // Mismatched exchange fails closed.
         assert_eq!(
             extract_explicit_first_trading_date("form8a.htm", explicit_html, filing, Some("SPCX"), Some("NYS"), true),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        // Audit R2-M1 & R2-m1: Real EDGAR header ("UNITED STATES SECURITIES AND EXCHANGE
+        // COMMISSION") + multi-byte UTF-8 punctuation (`§`, `—`, smart quotes) straddling
+        // the 48-byte context window before an undelimited uppercase ticker must NOT panic
+        // and must NOT false-reject "UNITED" as SPAC "unit".
+        let edgar_utf8_html = concat!(
+            "<html><body>UNITED STATES SECURITIES AND EXCHANGE COMMISSION — Washington, D.C. ",
+            "FORM 8-A12B pursuant to Section 12(b) § ",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx— ",
+            "under trading symbol SPCX Common Stock with full voting rights is expected to ",
+            "commence trading on The Nasdaq Stock Market LLC on June 12, 2026.</body></html>"
+        )
+        .as_bytes();
+        let ok_utf8 = extract_explicit_first_trading_date(
+            "real-edgar-8a12b.htm",
+            edgar_utf8_html,
+            filing,
+            Some("SPCX"),
+            Some("NAS"),
+            true,
+        )
+        .expect("real EDGAR cover with UTF-8 punctuation must succeed without panic");
+        assert_eq!(ok_utf8.date, NaiveDate::from_ymd_opt(2026, 6, 12).unwrap());
+        assert_eq!(ok_utf8.exchange, Some("NAS"));
+        // Also sweep every 0..6 byte padding offset before a multi-byte em-dash to guarantee
+        // `matches_explicit_ticker_in_text` never hits a non-char-boundary panic.
+        for pad in 0..8usize {
+            let s = format!("{}——{} symbol: SPCX", "a".repeat(pad), "b".repeat(44 - pad));
+            assert!(matches_explicit_ticker_in_text(&s, "SPCX"));
+        }
+        // Audit R2-m3: Unmapped exchange (NYSE Arca) explicitly named in trading-date sentence
+        // must be rejected as ExchangeMismatch.
+        let arca_html = b"<html><body>Common Stock (SPCX) will commence trading on NYSE Arca on June 12, 2026.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date("arca-8a12b.htm", arca_html, filing, Some("SPCX"), Some("NAS"), true),
             Err(FirstTradingDateSkip::ExchangeMismatch)
         );
         // Ambiguous two different dates fail closed.
