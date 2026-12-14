@@ -128,22 +128,6 @@ fn update_yield_reason(root: &str) -> Option<&'static str> {
     crate::backfill_util::is_yield_requested(UPDATE_LANE, root).map(|reason| reason.stopped_because())
 }
 
-/// Boundary decision `NotExpected` for D (a proven closed day) drops that
-/// venue's D and minute coordinates. Any other decision (wait-calendar, forming,
-/// due, absent) keeps them: a missing calendar never blocks collection (DEGATE).
-fn drop_closed_daily_family(progress: &UpdateProgress, tasks: &mut Vec<UpdateTask>) {
-    tasks.retain(|task| {
-        !(is_daily_family(&task.period)
-            && matches!(
-                progress
-                    .boundary_plans
-                    .get(normalize_venue(&task.venue))
-                    .and_then(|plan| plan.decisions.get("D")),
-                Some(crate::candle_due::Decision::NotExpected { .. })
-            ))
-    });
-}
-
 pub(crate) mod collection_gate;
 pub(crate) mod common_engine;
 mod halt;
@@ -5131,7 +5115,6 @@ fn merge_same_day_venues(
     }
     plan.tasks
         .retain(|task| !matches!(task.period.as_str(), "W" | "M" | "Y") || task.catch_up.is_some());
-    drop_closed_daily_family(progress, &mut plan.tasks);
     let mut all: Vec<UpdateTask> = crate::candle_due::thaw_work(data_root, &progress.frozen_work_ref)?;
     let known: HashSet<String> = all.iter().map(|task| task.key.clone()).collect();
     all.extend(plan.tasks.into_iter().filter(|task| !known.contains(&task.key)));
@@ -5423,7 +5406,6 @@ async fn run_update_admitted<E: UpdateExecutor>(
         plan.tasks.retain(|task| {
             !matches!(task.period.as_str(), "W" | "M" | "Y") || task.catch_up.is_some()
         });
-        drop_closed_daily_family(&progress, &mut plan.tasks);
         if !plan.tasks.is_empty() {
             match crate::candle_due::listing_validity_hash(data_root, "kr") {
                 Ok(listing_validity_hash) => {

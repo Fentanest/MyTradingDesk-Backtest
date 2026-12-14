@@ -1,7 +1,5 @@
 //! BT #131: an overdue campaign yields to the next scheduled fire (checkpoint kept),
-//! a same-day run is never preempted, expired crash checkpoints are not resumed,
-//! and a proven closed day (`NotExpected`) drops D/1m while a missing calendar
-//! never blocks collection (DEGATE).
+//! a same-day run is never preempted, and expired crash checkpoints are not resumed.
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
@@ -259,60 +257,6 @@ async fn bt131_boot_recovery_supersedes_expired_running_checkpoint() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
-async fn bt131_closed_day_not_expected_skips_daily_and_minute_keeps_wmy_and_degate_calendar_missing() {
-    let _serial = crate::test_update_gate::kr().await;
-    let root_dir = temp_data_root("bt131-closed");
-    let root = root_dir.as_str().to_owned();
-    let _owner = crate::series_ledger_store::test_owner(&root);
-    write_master(&root, &["000001"]);
-    let day = fire().format("%Y%m%d").to_string();
-
-    // (a) a confirmed closed day: no D call, boundary_not_due.
-    set_calendar_state(&root, &day, "confirmed_closed");
-    let mut e = Gx::new(None);
-    let closed = run_update_with_executor(
-        &root, krx(), d(), 0, fixture_now(), fixture_timing(), &mut e,
-    )
-    .await
-    .unwrap();
-    assert_eq!(closed.stopped_because, "boundary_not_due");
-    assert_eq!((closed.total, closed.done), (0, 0));
-    assert!(e.calls().is_empty(), "closed day made provider calls: {:?}", e.calls());
-
-    // The filter drops D and every minute leg but never W/M/Y, for both call sites.
-    let plan = crate::candle_due::BoundaryPlan::load(
-        &root, update_session("krx"), "krx", fire(), fixture_now(),
-    );
-    assert!(matches!(plan.decisions.get("D"), Some(crate::candle_due::Decision::NotExpected { .. })));
-    let mut progress = UpdateProgress::default();
-    progress.boundary_plans.insert("krx".into(), plan);
-    let mut tasks: Vec<UpdateTask> =
-        ["krx:000001:D", "krx:000001:1m", "krx:000001:W", "krx:000001:M"].iter().map(|k| task(k)).collect();
-    drop_closed_daily_family(&progress, &mut tasks);
-    assert_eq!(tasks.iter().map(|t| t.key.as_str()).collect::<Vec<_>>(), ["krx:000001:W", "krx:000001:M"]);
-
-    // (b) calendar file missing: DEGATE — D still runs.
-    std::fs::remove_file(Path::new(&root).join("shared/market-calendar/market-ledger.json")).unwrap();
-    let mut missing = Gx::new(None);
-    let ran = run_update_with_executor(
-        &root, krx(), d(), 0, fixture_now() + Duration::minutes(1), fixture_timing(), &mut missing,
-    )
-    .await
-    .unwrap();
-    assert_eq!(missing.calls(), ["krx:000001:D"], "{}", ran.stopped_because);
-    let plan = crate::candle_due::BoundaryPlan::load(
-        &root, update_session("krx"), "krx", fire(), fixture_now(),
-    );
-    assert!(!matches!(plan.decisions.get("D"), Some(crate::candle_due::Decision::NotExpected { .. })));
-    let mut progress = UpdateProgress::default();
-    progress.boundary_plans.insert("krx".into(), plan);
-    let mut tasks = vec![task("krx:000001:D"), task("krx:000001:1m")];
-    drop_closed_daily_family(&progress, &mut tasks);
-    assert_eq!(tasks.len(), 2, "no verdict, no exclusion");
-    std::fs::remove_dir_all(root).unwrap();
-}
-
 /// Boot recovery must settle the expired checkpoint BEFORE the scheduler starts:
 /// both read `_update.json`, and a late conversion would overwrite a fire that
 /// already started and delete its coordinate journals.
@@ -320,50 +264,15 @@ async fn bt131_closed_day_not_expected_skips_daily_and_minute_keeps_wmy_and_dega
 fn bt131_main_converts_expired_checkpoint_before_starting_the_scheduler() {
     let main = include_str!("../../main.rs");
     let supersede = main.find("candle_store::supersede_expired_checkpoint(").expect("supersede call");
-    let scheduler = main.find("candle_store::spawn_daily_updater(").expect("scheduler start");
-    let resume = main.find("candle_store::spawn_update(").expect("main resume");
+    // `us_candle_store::spawn_daily_updater(` must not match the KR scheduler token.
+    let kr = |needle: &str| {
+        main.match_indices(needle)
+            .find(|(i, _)| !main[..*i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+            .map(|(i, _)| i)
+            .expect(needle)
+    };
+    let scheduler = kr("candle_store::spawn_daily_updater(");
+    let resume = kr("candle_store::spawn_update(");
     assert!(supersede < scheduler, "expired checkpoint must be converted before the scheduler starts");
     assert!(scheduler < resume, "resume of an unexpired crash stays after the scheduler start");
-}
-
-// NXT calendars need an official import to be provable closed, so the closed
-// venue added by the merge is KRX (the NXT-first campaign covers the day already).
-#[tokio::test]
-async fn bt131_merge_of_a_closed_day_venue_adds_no_daily_or_minute_work() {
-    let _serial = crate::test_update_gate::kr().await;
-    let root_dir = temp_data_root("bt131-merge-closed");
-    let root = root_dir.as_str().to_owned();
-    let _owner = crate::series_ledger_store::test_owner(&root);
-    write_master(&root, &["000001", "000002"]);
-    let day = fire().format("%Y%m%d").to_string();
-    write_nxt_roster(&root, &day, &["000001"]);
-    let mut e = Gx::new(None);
-    let first = run_update_with_executor(
-        &root, vec!["nxt".into()], d(), 0, fixture_now(), fixture_timing(), &mut e,
-    )
-    .await
-    .unwrap();
-    assert_eq!(first.total, 1);
-    set_calendar_state(&root, &day, "confirmed_closed");
-    let before_calls = e.calls().len();
-    let merged = run_update_with_executor(
-        &root, krx(), d(), 0, fixture_now() + Duration::minutes(20), fixture_timing(), &mut e,
-    )
-    .await
-    .unwrap();
-    assert_eq!(merged.campaign_id, first.campaign_id);
-    assert_eq!(merged.venues, ["krx", "nxt"]);
-    assert_eq!(merged.daily_targets["krx"].today, "closed");
-    assert_eq!(merged.total, first.total, "no KRX coordinate was added");
-    assert_eq!(
-        merged.denominator.as_ref().unwrap().coordinates_count,
-        first.denominator.as_ref().unwrap().coordinates_count
-    );
-    assert_eq!(e.calls().len(), before_calls, "no provider call for the closed venue");
-    assert_eq!(
-        serde_json::to_value(&merged.coordinates).unwrap(),
-        serde_json::to_value(&first.coordinates).unwrap(),
-        "existing coordinates are untouched"
-    );
-    std::fs::remove_dir_all(root).unwrap();
 }
