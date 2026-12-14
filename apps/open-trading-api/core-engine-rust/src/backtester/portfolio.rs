@@ -975,7 +975,11 @@ impl<'a> SymbolSim<'a> {
             return Ok(());
         }
         let buy = matches!(order.intent.action, Action::Buy);
-        let still_valid = if buy { self.position_qty == 0 || order.intent.adjustment } else { self.position_qty > 0 };
+        let still_valid = if buy {
+            if order.intent.adjustment { self.position_qty > 0 } else { self.position_qty == 0 }
+        } else {
+            self.position_qty > 0
+        };
         if !still_valid {
             return Ok(());
         }
@@ -1242,20 +1246,34 @@ impl<'a> SymbolSim<'a> {
         // `intraday_hl`), `intraday_hl` 은 방금 시가에 진입한 봉을 포함해 이 봉의 고저로
         // 보호 청산·익절을 즉시 판정한다. 고점 갱신보다 먼저 해야 같은 봉 고가를 쓰지 않는다.
         let deferred = matches!(req.fill_model.as_str(), "next_bar_open" | "intraday_hl");
+        let history_before = &candles[..index];
+        let held_before_bar = self.position_qty > 0;
+        let mut ran_intraday_exit = false;
+        // O1 + B1: intraday_hl 에서 이미 보유 중이고 대기 전략 주문이 있으면,
+        // 보호 청산(손절 우선)을 먼저 판정하고 포지션이 닫히면 대기 주문을 폐기한다.
+        if req.fill_model == "intraday_hl" && held_before_bar && self.strategy_order.is_some() {
+            crate::graph_runtime::state::sync_account_equity(
+                &mut self.row,
+                Some(*cash + self.position_qty as f64 * candle.open + others_value),
+            );
+            self.intraday_exit(&mut bar, history_before, cash)?;
+            ran_intraday_exit = true;
+            if self.position_qty == 0 {
+                self.strategy_order = None;
+            }
+        }
         // O1: 전략 지정가·스톱은 신규 신호 평가 전에, 신호 다음 봉부터 이 봉의 고저로 판정한다.
-        let held_before_strategy_order = self.position_qty > 0;
         if let Some(order) = self.strategy_order.take() {
-            self.try_fill_strategy_order(&mut bar, order, &candles[..index], cash, others_value, shared)?;
+            self.try_fill_strategy_order(&mut bar, order, history_before, cash, others_value, shared)?;
         }
         // 장중 지정가·스톱으로 방금 진입한 봉에서는 시가(candle.open)가 이미 진입 전 과거이므로
         // intraday_hl 의 시가 갭·동봉 고저 청산을 적용하지 않는다(시간 역전 체결 방지).
-        let strategy_order_fresh_entry = !held_before_strategy_order && self.position_qty > 0;
+        let strategy_order_fresh_entry = !held_before_bar && self.position_qty > 0;
         if deferred {
-            let history_before = &candles[..index];
             if let Some(order) = self.pending.take() {
                 self.fill_pending(&mut bar, order, history_before, cash, others_value, shared)?;
             }
-            if req.fill_model == "intraday_hl" && !strategy_order_fresh_entry {
+            if req.fill_model == "intraday_hl" && !ran_intraday_exit && !strategy_order_fresh_entry {
                 // equity_pct 손절·R배수 익절의 분모는 이 봉 시가 기준 총자산이어야 한다
                 // (진입 봉은 아직 한 번도 동기화되지 않았고, 보유 봉은 전일 종가 값이다).
                 if self.position_qty > 0 {
@@ -1483,7 +1501,8 @@ impl<'a> SymbolSim<'a> {
                         intent,
                         kind: rule.kind,
                         target,
-                        day: rule.day,
+                        // 일봉 이상에서는 거래일이 봉마다 바뀌므로 DAY 는 BAR(다음 1봉 유효)와 같다.
+                        day: rule.day && self.candle_interval.is_intraday(),
                         signal_day: candle_day.clone(),
                     });
                 }
@@ -2708,6 +2727,89 @@ mod s2_ledger_tests {
         let limit_trades = o1_trades(&limit_candles, &limit_plan, "1d", "intraday_hl");
         assert_eq!(limit_trades.len(), 1, "no time-travel take-profit at past open: {limit_trades:?}");
         assert_eq!((limit_trades[0].direction.as_str(), limit_trades[0].price), ("Buy", 98.0));
+    }
+
+    #[test]
+    fn o1_day_tif_on_daily_bars_acts_like_bar() {
+        // WTS-compatible `limit + DAY` on daily bars must fill on the next daily bar when touched,
+        // and expire after 1 bar if untouched (never instantaneously dropped due to day change).
+        let plan = o1_plan("{type: limit, offset_pct: -2, time_in_force: DAY}", "{}", "1d");
+        let touched = [
+            ohlcv(0, 100.0, 100.0, 100.0, 100.0, 1000.0),
+            ohlcv(1, 99.0, 100.0, 97.0, 99.0, 3000.0),
+        ];
+        let trades = o1_trades(&touched, &plan, "1d", "candle_close");
+        assert_eq!(trades.len(), 1, "daily DAY limit must fill on bar 1: {trades:?}");
+        assert_eq!((trades[0].direction.as_str(), trades[0].price), ("Buy", 98.0));
+
+        // Missed on bar 1, touched only on bar 2: expired after 1 bar (same as BAR on daily).
+        let missed_then_touched = [
+            ohlcv(0, 100.0, 100.0, 100.0, 100.0, 1000.0),
+            ohlcv(1, 100.0, 101.0, 99.0, 100.0, 3000.0),
+            ohlcv(2, 99.0, 99.0, 97.0, 98.0, 3000.0),
+        ];
+        assert!(o1_trades(&missed_then_touched, &plan, "1d", "candle_close").is_empty());
+    }
+
+    #[test]
+    fn o1_intraday_hl_protective_stop_beats_pending_limit_sell_and_cancels_scale_in() {
+        // Scenario A: holding at 100 with 5% stop (95) and a pending limit sell at 101.
+        // Next bar gaps down to 90 (below stop 95) while high touches 102: STOP_LOSS at 90 MUST win.
+        let plan = o1_plan(
+            "{type: limit, offset_pct: 1, time_in_force: DAY}",
+            "{stop_loss: {enabled: true, percent: 5}}",
+            "5m",
+        );
+        let at = |minute: u32| et(10, minute);
+        let bar = |ts: i64, o: f64, h: f64, l: f64, c: f64, v: f64| Candle::new(ts, o, h, l, c, v);
+        // Bar 0: entry signal (limit buy 101). Bar 1: fills at open 100 (improvement), and triggers general sell (volume 3000 -> limit sell 101).
+        // Bar 2: gaps down to 90, low 88, high 102 -> STOP_LOSS must fill at 90, NOT limit sell at 101.
+        let candles = [
+            bar(at(0), 100.0, 100.0, 100.0, 100.0, 1000.0),
+            bar(at(5), 100.0, 100.0, 100.0, 100.0, 3000.0),
+            bar(at(10), 90.0, 102.0, 88.0, 95.0, 1700.0),
+        ];
+        let trades = o1_trades(&candles, &plan, "5m", "intraday_hl");
+        assert_eq!(trades.len(), 2, "{trades:?}");
+        assert_eq!((trades[1].direction.as_str(), trades[1].reason.as_str(), trades[1].price), ("Sell", "STOP_LOSS", 90.0));
+
+        // Scenario B: pending DAY scale_in buy (adjustment=true) must be cancelled when intraday_exit
+        // stops out the position, and must NEVER resurrect as a fresh entry on a later bar.
+        let scale_yaml = "\
+version: '1.2'
+metadata: {name: o1_scale_cancel}
+strategy:
+  id: o1_scale_cancel
+  order: {type: limit, offset_pct: -10, time_in_force: DAY}
+  position_sizing: {basis: equity_pct, value: 50}
+  entry:
+    conditions:
+      - {indicator: volume, operator: less_than, value: 1200}
+  trading:
+    conditions:
+      - {indicator: volume, operator: between, compare_low: 1300, compare_high: 1600, action: scale_in, sizing_basis: equity_pct, sizing_value: 25}
+  exit:
+    conditions:
+      - {indicator: volume, operator: greater_than, value: 99999}
+risk:
+  stop_loss: {enabled: true, percent: 5}
+";
+        let doc = crate::parser::parse_yaml_str(scale_yaml).unwrap();
+        let (_, _, scale_plan) = crate::backtest_api::prepare_risk_strategy(&doc, &BTreeMap::new(), "5m", &Default::default(), "us").unwrap();
+        let scale_plan = scale_plan.unwrap();
+        // Bar 0 (v=1000): entry signal -> limit buy 90 (100 * 0.90).
+        // Bar 1 (o=90, v=1500): fills entry at 90, and trading scale_in signal -> pending DAY scale_in limit at 81 (90 * 0.90).
+        // Bar 2 (o=89, l=84, c=86, v=2000): intraday_exit STOP_LOSS at 85.5 (90*0.95) closes position; pending scale_in at 81 is NOT touched and must be cancelled.
+        // Bar 3 (o=85, l=80, c=82, v=2000): touches 81 -> MUST NOT fill as zombie fresh entry!
+        let scale_candles = [
+            bar(at(0), 100.0, 100.0, 100.0, 100.0, 1000.0),
+            bar(at(5), 90.0, 91.0, 90.0, 90.0, 1500.0),
+            bar(at(10), 89.0, 89.0, 84.0, 86.0, 2000.0),
+            bar(at(15), 85.0, 85.0, 80.0, 82.0, 2000.0),
+        ];
+        let scale_trades = o1_trades(&scale_candles, &scale_plan, "5m", "intraday_hl");
+        assert_eq!(scale_trades.len(), 2, "zombie scale_in must not fire after stop-out: {scale_trades:?}");
+        assert_eq!((scale_trades[0].direction.as_str(), scale_trades[1].reason.as_str()), ("Buy", "STOP_LOSS"));
     }
 
     const B1_RISK: &str = "{stop_loss: {enabled: true, percent: 5}, take_profit: {enabled: true, percent: 10}}";

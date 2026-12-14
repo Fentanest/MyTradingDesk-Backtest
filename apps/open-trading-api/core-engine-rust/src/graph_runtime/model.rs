@@ -2765,6 +2765,7 @@ pub fn build_plan_from_strategy(
                     || risk.break_even_pct.is_some()
                     || risk.time_stop_max_bars.is_some() || risk.time_stop_max_days.is_some()
                     || risk.reentry_cooldown.is_some() || risk.max_scale_in_count.is_some()
+                    || order.is_some()
         || risk.protection.enabled() || risk.protection.regime.is_some() || risk.max_daily_buys_per_symbol.is_some();
                 if requires_native_synthesis || message.contains(EMPTY_INDICATOR_SERIES_RISK)
                     || message.starts_with("OUTPUT_UNSUPPORTED:")
