@@ -775,7 +775,7 @@ async fn bt125_submissions_bulk_and_incremental_promote_sec_filing_proven_withou
     );
     archives_map.insert(
         "1000005/000100000526000105/expd-8a12b.htm".into(),
-        b"<html><body>FORM 8-A12B: EXPD Common Stock will commence trading on The Nasdaq Stock Market LLC on June 12, 2026.</body></html>".to_vec(),
+        b"<html><body>FORM 8-A12B: Common Stock (symbol: EXPD) will commence trading on The Nasdaq Stock Market LLC on June 12, 2026.</body></html>".to_vec(),
     );
     let archives_map = Arc::new(archives_map);
     let inc_expd = Arc::new(sub_expd);
@@ -1068,4 +1068,233 @@ fn bt125_apply_sec_filings_clears_disjoint_reuse_conflict_and_updates_pit_proven
         .survivorship_note
         .expect("missing delisted historical prices must be disclosed");
     assert!(note.contains("가격 데이터 미보유"), "{note}");
+}
+
+#[tokio::test]
+async fn bt125_http_404_and_rate_limit_preserve_bulk_state_and_avoid_poison_pill() {
+    use super::super::identity_map::{AttributionGrade, IdentityRecord, ValidityBasis};
+    use axum::{
+        extract::Path as AxumPath, http::StatusCode as AxumStatus, routing::get, Router,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let store = IdentityMapStore::new(&coords::identity_dir(root));
+
+    // Seed 3 provisional symbols:
+    // - OKDEL (CIK 0004000001): bulk ZIP has a valid Form 25-NSE (fetched first)
+    // - MISSD (CIK 0004000002): bulk ZIP has a Form 25-NSE whose archive doc returns 404 (poison pill)
+    // - THROT (CIK 0004000003): bulk ZIP has a Form 25-NSE whose archive doc returns 429
+    // - NO404 (CIK 0004000004): NOT in bulk ZIP, incremental CIK JSON returns 404
+    for (sym, cik) in [
+        ("OKDEL", "0004000001"),
+        ("MISSD", "0004000002"),
+        ("THROT", "0004000003"),
+        ("NO404", "0004000004"),
+    ] {
+        store
+            .register(IdentityRecord::new(sym, "NAS", Some(cik), None, None, 1).unwrap())
+            .unwrap();
+    }
+
+    let sub_okdel = json!({
+        "entityType": "operating",
+        "filings": {"recent": {
+            "form": ["25-NSE"],
+            "filingDate": ["2024-07-03"],
+            "accessionNumber": ["0001354457-24-000201"],
+            "primaryDocument": ["xslF25X02/primary_doc.xml"],
+            "primaryDocDescription": [""]
+        }}
+    });
+    let sub_missd = json!({
+        "entityType": "operating",
+        "filings": {"recent": {
+            "form": ["25-NSE"],
+            "filingDate": ["2024-07-02"],
+            "accessionNumber": ["0001354457-24-000202"],
+            "primaryDocument": ["xslF25X02/primary_doc.xml"],
+            "primaryDocDescription": [""]
+        }}
+    });
+    let sub_throt = json!({
+        "entityType": "operating",
+        "filings": {"recent": {
+            "form": ["25-NSE"],
+            "filingDate": ["2024-07-01"],
+            "accessionNumber": ["0001354457-24-000203"],
+            "primaryDocument": ["xslF25X02/primary_doc.xml"],
+            "primaryDocDescription": [""]
+        }}
+    });
+
+    let zip_bytes = Arc::new(build_test_zip(&[
+        ("CIK0004000001.json", &serde_json::to_vec(&sub_okdel).unwrap()),
+        ("CIK0004000002.json", &serde_json::to_vec(&sub_missd).unwrap()),
+        ("CIK0004000003.json", &serde_json::to_vec(&sub_throt).unwrap()),
+    ]));
+    let bulk_hits = Arc::new(AtomicUsize::new(0));
+    let miss_doc_hits = Arc::new(AtomicUsize::new(0));
+
+    let zip_handler = {
+        let z = zip_bytes.clone();
+        let hits = bulk_hits.clone();
+        move || {
+            let body = (*z).clone();
+            hits.fetch_add(1, Ordering::SeqCst);
+            async move { body }
+        }
+    };
+    let sub_handler = move |AxumPath(file): AxumPath<String>| async move {
+        if file == "CIK0004000004.json" {
+            (AxumStatus::NOT_FOUND, Vec::new())
+        } else {
+            (
+                AxumStatus::OK,
+                serde_json::to_vec(&json!({"filings":{"recent":{"form":[],"filingDate":[],"accessionNumber":[],"primaryDocument":[]}}})).unwrap(),
+            )
+        }
+    };
+    let arch_handler = {
+        let mh = miss_doc_hits.clone();
+        move |AxumPath((cik, _acc, _doc)): AxumPath<(String, String, String)>| {
+            let mh = mh.clone();
+            async move {
+                match cik.as_str() {
+                    "4000001" => (
+                        AxumStatus::OK,
+                        br#"<notificationOfRemoval><exchange><entityName>Nasdaq Stock Market LLC</entityName></exchange><issuer><cik>0004000001</cik><entityName>Okdel Inc</entityName></issuer><descriptionClassSecurity>Common Stock</descriptionClassSecurity></notificationOfRemoval>"#.to_vec(),
+                    ),
+                    "4000002" => {
+                        mh.fetch_add(1, Ordering::SeqCst);
+                        (AxumStatus::NOT_FOUND, Vec::new())
+                    }
+                    "4000003" => (AxumStatus::TOO_MANY_REQUESTS, Vec::new()),
+                    _ => (AxumStatus::NOT_FOUND, Vec::new()),
+                }
+            }
+        }
+    };
+
+    let app = Router::new()
+        .route("/bulk/submissions.zip", get(zip_handler))
+        .route("/submissions/:file", get(sub_handler))
+        .route("/archives/:cik/:acc/:doc", get(arch_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let bulk_url = Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap();
+    let subs_base = Url::parse(&format!("http://{addr}/submissions/")).unwrap();
+    let arch_base = Url::parse(&format!("http://{addr}/archives/")).unwrap();
+    let opts = SecSubmissionsSyncOptions {
+        enable_bulk: true,
+        incremental_cik_budget: 2,
+        doc_budget: 10,
+    };
+
+    // Run 1: Phase A bulk succeeds -> Phase B CIK 404 isolated -> Phase C OKDEL succeeds,
+    // MISSD 404 isolated, THROT 429 aborts cleanly while preserving ALL earlier work!
+    let err = sync_submissions_and_apply_from(&temp.0, &bulk_url, &subs_base, &arch_base, opts)
+        .await
+        .expect_err("429 on THROT must propagate as error after saving progress");
+    assert!(err.to_string().contains("429"), "unexpected error: {err:#}");
+    assert_eq!(bulk_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(miss_doc_hits.load(Ordering::SeqCst), 1);
+
+    // Verify OKDEL was STILL applied to identity-map despite the later 429!
+    let map = store.load().unwrap();
+    let okdel = map.records().iter().find(|r| r.symbol == "OKDEL").unwrap();
+    assert_eq!(okdel.validity_basis, ValidityBasis::SecFilingProven);
+    assert_eq!(okdel.grade, AttributionGrade::FinalProven);
+    assert_eq!(okdel.valid_to, Some(NaiveDate::from_ymd_opt(2024, 7, 13).unwrap()));
+
+    // Verify SecSubmissionsState persisted bulk_imported_at_utc, isolated both 404s,
+    // and kept THROT in pending_candidates for retry after cooldown!
+    let saved = SecSubmissionsState::load_or_default(&coords::identity_dir(root));
+    assert!(saved.bulk_imported_at_utc.is_some());
+    assert!(saved.cik_synced_at.contains_key("0004000004"));
+    assert!(saved.is_inspected("0004000002", "0001354457-24-000202"));
+    assert_eq!(saved.pending_candidates.len(), 1);
+    assert_eq!(saved.pending_candidates[0].cik, "0004000003");
+
+    server.abort();
+}
+
+#[test]
+fn bt125_apply_sec_filings_preserves_same_company_verified_and_blocks_transferred_delisting() {
+    use super::super::identity_map::{AttributionGrade, IdentityRecord, ValidityBasis};
+
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let store = IdentityMapStore::new(&coords::identity_dir(root));
+
+    // Record 1: SameCompanyVerified (valid_from: None) must NOT be overwritten by a later uplisting 8-A12B.
+    let mut verified_rec =
+        IdentityRecord::new("UPLS", "NAS", Some("0005000001"), None, None, 1).unwrap();
+    verified_rec.validity_basis = ValidityBasis::SameCompanyVerified;
+    verified_rec.grade = AttributionGrade::FinalProven;
+    verified_rec.valid_from = None;
+    verified_rec.evidence_urls = vec!["https://example.invalid/upls-verified".into()];
+
+    // Record 2: Transferred issuer actively observed on NAS must NOT be delisted by an old NYS Form 25.
+    let mut xfer_rec =
+        IdentityRecord::new("XFER", "NYS", Some("0005000002"), None, None, 1).unwrap();
+    xfer_rec.observed_exchange = Some("NAS".into());
+
+    let mut map = store.load().unwrap();
+    map.push_record(verified_rec);
+    map.push_record(xfer_rec);
+    map.bump_revision().unwrap();
+    store.publish(&map).unwrap();
+
+    let summary = store
+        .apply_sec_filings(&[
+            SecFilingLifecycleEvidence {
+                cik: "0005000001".into(),
+                symbol: Some("UPLS".into()),
+                series_id: None,
+                exchange: Some("NAS".into()),
+                valid_from: Some(NaiveDate::from_ymd_opt(2025, 4, 15).unwrap()),
+                valid_to: None,
+                form: FilingForm::EightA12B,
+                evidence_url: "https://example.invalid/upls-8a12b.htm".into(),
+            },
+            SecFilingLifecycleEvidence {
+                cik: "0005000002".into(),
+                symbol: Some("XFER".into()),
+                series_id: None,
+                exchange: Some("NYS".into()),
+                valid_from: None,
+                valid_to: Some(NaiveDate::from_ymd_opt(2024, 9, 10).unwrap()),
+                form: FilingForm::TwentyFiveNse,
+                evidence_url: "https://example.invalid/xfer-nys-25nse.xml".into(),
+            },
+        ])
+        .unwrap();
+    assert_eq!(summary.promoted, 0);
+    assert!(!summary.changed);
+
+    let after = store.load().unwrap();
+    let upls = after.records().iter().find(|r| r.symbol == "UPLS").unwrap();
+    assert_eq!(upls.validity_basis, ValidityBasis::SameCompanyVerified);
+    assert_eq!(upls.valid_from, None);
+    assert_eq!(
+        upls.evidence_urls,
+        vec!["https://example.invalid/upls-verified".to_owned()]
+    );
+
+    let xfer = after.records().iter().find(|r| r.symbol == "XFER").unwrap();
+    assert_eq!(xfer.valid_to, None);
+    assert!(xfer.evidence_urls.is_empty());
 }

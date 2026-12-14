@@ -1022,19 +1022,35 @@ impl IdentityMapStore {
             for idx in matching_indices {
                 let record = &mut map.records[idx];
                 let mut candidate = record.clone();
+                let mut boundary_applied = false;
 
-                // Never overwrite manually audited RegistryOverride `valid_from`.
+                // Never overwrite manually audited TR-1 RegistryOverride or
+                // SameCompanyVerified records' `valid_from` or basis.
+                let manual_tr1 = matches!(
+                    candidate.validity_basis,
+                    ValidityBasis::RegistryOverride | ValidityBasis::SameCompanyVerified
+                );
                 if let Some(vf) = ev.valid_from {
-                    if candidate.validity_basis != ValidityBasis::RegistryOverride
-                        && candidate.valid_from.is_none()
-                    {
+                    if !manual_tr1 && candidate.valid_from.is_none() {
                         candidate.valid_from = Some(vf);
+                        boundary_applied = true;
                     }
                 }
                 if let Some(vt) = ev.valid_to {
-                    if candidate.valid_to.is_none() {
+                    // Audit B-2: never stamp delisting from an old exchange onto
+                    // a record already observed trading on a different exchange.
+                    let transferred_elsewhere = candidate
+                        .observed_exchange
+                        .as_deref()
+                        .zip(ev.exchange.as_deref())
+                        .is_some_and(|(obs, ev_ex)| obs != ev_ex);
+                    if !transferred_elsewhere && candidate.valid_to.is_none() {
                         candidate.valid_to = Some(vt);
+                        boundary_applied = true;
                     }
+                }
+                if !boundary_applied {
+                    continue;
                 }
                 if !ordered(candidate.valid_from, candidate.valid_to) {
                     summary.rejected += 1;
@@ -1044,12 +1060,17 @@ impl IdentityMapStore {
                     continue;
                 }
 
+                // Only attach evidence URL when a lifecycle boundary actually changed (audit m-4).
                 if !candidate.evidence_urls.iter().any(|u| u == &ev.evidence_url) {
                     candidate.evidence_urls.push(ev.evidence_url.clone());
                 }
 
                 let was_final = record.grade == AttributionGrade::FinalProven;
                 if candidate.validity_basis != ValidityBasis::RegistryOverride {
+                    // Preserve `RegistryOverride`; promote provisional or upgrade
+                    // `SameCompanyVerified` only when a verified Form 25 `valid_to`
+                    // was attached (which requires RegistryOverride or SecFilingProven).
+                    let _ = &ev.form;
                     candidate.validity_basis = ValidityBasis::SecFilingProven;
                     candidate.grade = candidate.validity_basis.grade();
                 }

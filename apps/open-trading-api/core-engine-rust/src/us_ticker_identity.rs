@@ -412,22 +412,11 @@ fn find_retirable_unexchanged_fund_conflicts(
         {
             continue;
         }
-        if !key_has_any_by_id_candles(data_root, record.security_key()) {
+        if coords::by_id_coordinates_for_key(data_root, record.security_key())?.is_empty() {
             retirable.insert(record.security_key().clone());
         }
     }
     Ok(retirable)
-}
-
-fn key_has_any_by_id_candles(data_root: &str, key: &UsSecurityKey) -> bool {
-    for period in ["D", "W", "M", "Y", "1m"] {
-        if let Ok(path) = coords::by_id_csv_path(data_root, period, key) {
-            if path.exists() {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 #[cfg(test)]

@@ -22,11 +22,16 @@ use std::sync::LazyLock;
 /// Maximum uncompressed size of a single per-CIK submissions JSON entry read
 /// from a bulk archive (protects against corrupt/hostile archive entries).
 const MAX_SUBMISSION_JSON_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum compressed size allocated before inflating one ZIP entry.
+const MAX_COMPRESSED_ENTRY_BYTES: u64 = MAX_SUBMISSION_JSON_BYTES + 1024 * 1024;
 /// Maximum Central Directory size we load into memory when scanning a bulk ZIP.
 const MAX_CENTRAL_DIR_BYTES: u64 = 256 * 1024 * 1024;
 /// Statutory effective delay for Form 25 / 25-NSE removal from listing under
 /// 17 CFR 240.12d2-2(d)(1): 10 calendar days after the filing date.
 const FORM25_STATUTORY_EFFECTIVE_DAYS: u64 = 10;
+/// In exchange transfers (e.g. NYSE -> Nasdaq), the new exchange's 8-A12B/CERT
+/// is routinely filed up to 30 days BEFORE the old exchange files Form 25-NSE.
+const EXCHANGE_TRANSFER_GUARD_DAYS: u64 = 30;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SubmissionFilingCandidate {
@@ -43,11 +48,7 @@ pub(crate) struct SubmissionFilingCandidate {
 pub(crate) struct CikSubmissionsSummary {
     pub cik: String,
     #[serde(default)]
-    pub entity_type: Option<String>,
-    #[serde(default)]
-    pub tickers: Vec<String>,
-    #[serde(default)]
-    pub exchanges: Vec<String>,
+    pub is_investment_company: bool,
     /// Latest filing date of any CERT or 8-A12B observed for this CIK (used to
     /// prevent stale Form 25 exchange-transfer filings from delisting an active
     /// re-listed security).
@@ -60,12 +61,8 @@ pub(crate) struct CikSubmissionsSummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParsedForm25 {
     pub issuer_cik: String,
-    pub issuer_name: String,
-    pub exchange_name: String,
     pub canonical_exchange: Option<&'static str>,
     pub description_class_security: String,
-    pub rule_provision: Option<String>,
-    pub signature_date: Option<NaiveDate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,17 +72,26 @@ pub(crate) enum Form25EvaluationReject {
     UnmappedExchange,
     NonEquityClass,
     MultiSeriesFundUnmatched,
-    SupersededByLaterListing,
-    CurrentlyListedOnSameExchange,
+    MultiClassEquityUnmatched,
+    SupersededByExchangeTransfer,
+    CurrentlyListedOnExchange,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FirstTradingDateSkip {
     PdfNotParsed,
+    NonEquityCover,
     NoExplicitDateStated,
     AmbiguousMultipleDates,
     OutOfFilingWindow,
     SymbolNotReferenced,
+    ExchangeMismatch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExplicitFirstTradingDate {
+    pub date: NaiveDate,
+    pub exchange: Option<&'static str>,
 }
 
 /// Normalize a raw SEC filing primaryDocument by stripping leading XSLT
@@ -110,9 +116,9 @@ pub(crate) fn is_pdf_document(primary_document: &str, bytes: &[u8]) -> bool {
         || bytes.starts_with(b"%PDF")
 }
 
-/// Map official Form 25-NSE `<exchange><entityName>` strings to canonical
-/// identity-map exchanges (`NAS` / `NYS` / `AMS`). Unrecognized venues and
-/// NYSE Arca stay `None` (never guessed, matching `sec_sync::mapped_exchange`).
+/// Map official Form 25-NSE / 8-A12B exchange strings to canonical identity-map
+/// exchanges (`NAS` / `NYS` / `AMS`). Unrecognized venues and NYSE Arca stay
+/// `None` (never guessed, matching `sec_sync::mapped_exchange`).
 pub(crate) fn map_filing_exchange(raw: &str) -> Option<&'static str> {
     let lower = raw.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -146,32 +152,13 @@ pub(crate) fn extract_submission_candidates(
     let obj = payload
         .as_object()
         .context("SEC submissions payload must be a JSON object")?;
+    let is_investment_company = obj
+        .get("entityType")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("investment"));
     let mut summary = CikSubmissionsSummary {
         cik: expected_cik.to_owned(),
-        entity_type: obj
-            .get("entityType")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        tickers: obj
-            .get("tickers")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter_map(crate::us_candle_store::normalize_symbol)
-            .collect(),
-        exchanges: obj
-            .get("exchanges")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect(),
+        is_investment_company,
         latest_listing_filing_date: None,
         candidates: Vec::new(),
     };
@@ -309,7 +296,7 @@ pub(crate) fn scan_submissions_zip(
             paginated.push((cik, entry));
             continue;
         }
-        let bytes = read_zip_entry_bytes(&mut file, &entry)?;
+        let bytes = read_zip_entry_bytes(&mut file, file_len, &entry)?;
         let value: Value = serde_json::from_slice(&bytes)
             .with_context(|| format!("parse {} in bulk submissions archive", entry.name))?;
         let summary = extract_submission_candidates(&cik, &value)?;
@@ -320,7 +307,7 @@ pub(crate) fn scan_submissions_zip(
         let Some(summary) = summaries.get_mut(&cik) else {
             continue;
         };
-        let bytes = read_zip_entry_bytes(&mut file, &entry)?;
+        let bytes = read_zip_entry_bytes(&mut file, file_len, &entry)?;
         let value: Value = serde_json::from_slice(&bytes)
             .with_context(|| format!("parse {} in bulk submissions archive", entry.name))?;
         merge_paginated_submissions(summary, &value)?;
@@ -363,10 +350,17 @@ fn read_zip_central_directory(file: &mut File, file_len: u64) -> Result<Vec<ZipE
     let mut tail = vec![0u8; search_len];
     file.read_exact(&mut tail)?;
 
-    // Locate End of Central Directory (0x06054b50) from the back.
+    // Locate End of Central Directory (0x06054b50) from the back and verify
+    // that the comment length matches the exact trailing bytes.
     let eocd_pos = (0..=tail.len().saturating_sub(22))
         .rev()
-        .find(|&i| &tail[i..i + 4] == b"PK\x05\x06")
+        .find(|&i| {
+            if &tail[i..i + 4] != b"PK\x05\x06" {
+                return false;
+            }
+            let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+            i + 22 + comment_len == tail.len()
+        })
         .context("ZIP EOCD signature not found")?;
 
     let mut total_entries = u16::from_le_bytes([tail[eocd_pos + 10], tail[eocd_pos + 11]]) as u64;
@@ -387,10 +381,10 @@ fn read_zip_central_directory(file: &mut File, file_len: u64) -> Result<Vec<ZipE
     if eocd_pos >= 20 && &tail[eocd_pos - 20..eocd_pos - 16] == b"PK\x06\x07" {
         let zip64_eocd_offset =
             u64::from_le_bytes(tail[eocd_pos - 12..eocd_pos - 4].try_into().unwrap());
-        ensure!(
-            zip64_eocd_offset + 56 <= file_len,
-            "ZIP64 EOCD offset out of bounds"
-        );
+        let zip64_end = zip64_eocd_offset
+            .checked_add(56)
+            .context("ZIP64 EOCD offset overflow")?;
+        ensure!(zip64_end <= file_len, "ZIP64 EOCD offset out of bounds");
         file.seek(SeekFrom::Start(zip64_eocd_offset))?;
         let mut z64 = [0u8; 56];
         file.read_exact(&mut z64)?;
@@ -400,8 +394,11 @@ fn read_zip_central_directory(file: &mut File, file_len: u64) -> Result<Vec<ZipE
         cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap());
     }
 
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .context("ZIP central directory offset overflow")?;
     ensure!(
-        cd_size <= MAX_CENTRAL_DIR_BYTES && cd_offset.saturating_add(cd_size) <= file_len,
+        cd_size <= MAX_CENTRAL_DIR_BYTES && cd_end <= file_len,
         "ZIP central directory bounds invalid"
     );
 
@@ -417,8 +414,10 @@ fn read_zip_central_directory(file: &mut File, file_len: u64) -> Result<Vec<ZipE
             "invalid ZIP central directory entry header"
         );
         let method = u16::from_le_bytes([cd[cursor + 10], cd[cursor + 11]]);
-        let mut comp_size = u32::from_le_bytes(cd[cursor + 20..cursor + 24].try_into().unwrap()) as u64;
-        let mut uncomp_size = u32::from_le_bytes(cd[cursor + 24..cursor + 28].try_into().unwrap()) as u64;
+        let mut comp_size =
+            u32::from_le_bytes(cd[cursor + 20..cursor + 24].try_into().unwrap()) as u64;
+        let mut uncomp_size =
+            u32::from_le_bytes(cd[cursor + 24..cursor + 28].try_into().unwrap()) as u64;
         let name_len = u16::from_le_bytes([cd[cursor + 28], cd[cursor + 29]]) as usize;
         let extra_len = u16::from_le_bytes([cd[cursor + 30], cd[cursor + 31]]) as usize;
         let comment_len = u16::from_le_bytes([cd[cursor + 32], cd[cursor + 33]]) as usize;
@@ -429,7 +428,10 @@ fn read_zip_central_directory(file: &mut File, file_len: u64) -> Result<Vec<ZipE
         let name_end = name_start + name_len;
         let extra_end = name_end + extra_len;
         let next_cursor = extra_end + comment_len;
-        ensure!(next_cursor <= cd.len(), "truncated ZIP central directory entry");
+        ensure!(
+            next_cursor <= cd.len(),
+            "truncated ZIP central directory entry"
+        );
 
         let name = String::from_utf8_lossy(&cd[name_start..name_end]).into_owned();
         if comp_size == 0xFFFF_FFFF || uncomp_size == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF {
@@ -480,13 +482,31 @@ fn parse_zip64_extra(extra: &[u8], uncomp: &mut u64, comp: &mut u64, offset: &mu
     }
 }
 
-fn read_zip_entry_bytes(file: &mut File, entry: &ZipEntryMeta) -> Result<Vec<u8>> {
+fn read_zip_entry_bytes(file: &mut File, file_len: u64, entry: &ZipEntryMeta) -> Result<Vec<u8>> {
     ensure!(
         entry.uncompressed_size <= MAX_SUBMISSION_JSON_BYTES,
-        "ZIP entry {} exceeds max size ({})",
+        "ZIP entry {} exceeds max uncompressed size ({})",
         entry.name,
         entry.uncompressed_size
     );
+    ensure!(
+        entry.compressed_size <= MAX_COMPRESSED_ENTRY_BYTES,
+        "ZIP entry {} exceeds max compressed size ({})",
+        entry.name,
+        entry.compressed_size
+    );
+    if entry.compression_method == 0 {
+        ensure!(
+            entry.compressed_size == entry.uncompressed_size,
+            "stored ZIP entry {} has mismatched sizes",
+            entry.name
+        );
+    }
+    let lh_end = entry
+        .local_header_offset
+        .checked_add(30)
+        .context("ZIP local header offset overflow")?;
+    ensure!(lh_end <= file_len, "ZIP local header out of bounds");
     file.seek(SeekFrom::Start(entry.local_header_offset))?;
     let mut lh = [0u8; 30];
     file.read_exact(&mut lh)?;
@@ -497,7 +517,18 @@ fn read_zip_entry_bytes(file: &mut File, entry: &ZipEntryMeta) -> Result<Vec<u8>
     );
     let name_len = u16::from_le_bytes([lh[26], lh[27]]) as u64;
     let extra_len = u16::from_le_bytes([lh[28], lh[29]]) as u64;
-    let data_start = entry.local_header_offset + 30 + name_len + extra_len;
+    let data_start = lh_end
+        .checked_add(name_len)
+        .and_then(|v| v.checked_add(extra_len))
+        .context("ZIP entry data offset overflow")?;
+    let data_end = data_start
+        .checked_add(entry.compressed_size)
+        .context("ZIP entry data end overflow")?;
+    ensure!(
+        data_end <= file_len,
+        "ZIP entry {} payload out of bounds",
+        entry.name
+    );
     file.seek(SeekFrom::Start(data_start))?;
 
     let mut compressed = vec![0u8; entry.compressed_size as usize];
@@ -526,49 +557,44 @@ fn read_zip_entry_bytes(file: &mut File, entry: &ZipEntryMeta) -> Result<Vec<u8>
 
 /// Parse a raw Form 25 / 25-NSE `<notificationOfRemoval>` XML payload.
 pub(crate) fn parse_form25_xml(xml: &str) -> Option<ParsedForm25> {
-    if !xml.contains("notificationOfRemoval") {
+    let cleaned = strip_xml_comments(xml);
+    if !cleaned.contains("notificationOfRemoval") {
         return None;
     }
-    let exchange_block = xml_tag_body(xml, "exchange")?;
-    let issuer_block = xml_tag_body(xml, "issuer")?;
+    let exchange_block = xml_tag_body(&cleaned, "exchange")?;
+    let issuer_block = xml_tag_body(&cleaned, "issuer")?;
     let raw_cik = xml_tag_body(issuer_block, "cik")?.trim();
     let issuer_cik = pad_cik(raw_cik)?;
-    let issuer_name = decode_entities(xml_tag_body(issuer_block, "entityName").unwrap_or("").trim());
     let exchange_name =
         decode_entities(xml_tag_body(exchange_block, "entityName").unwrap_or("").trim());
     let description_class_security =
-        decode_entities(xml_tag_body(xml, "descriptionClassSecurity")?.trim());
+        decode_entities(xml_tag_body(&cleaned, "descriptionClassSecurity")?.trim());
     if description_class_security.is_empty() {
         return None;
     }
-    let rule_provision = xml_tag_body(xml, "ruleProvision")
-        .map(|s| decode_entities(s.trim()))
-        .filter(|s| !s.is_empty());
-    let signature_date = xml_tag_body(xml, "signatureDate")
-        .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
     let canonical_exchange = map_filing_exchange(&exchange_name);
     Some(ParsedForm25 {
         issuer_cik,
-        issuer_name,
-        exchange_name,
         canonical_exchange,
         description_class_security,
-        rule_provision,
-        signature_date,
     })
 }
 
 /// Evaluate whether a parsed Form 25 / 25-NSE XML proves delisting (`valid_to`)
 /// for a target identity record. Fails closed on debt/warrant/preferred filings,
-/// multi-series trust siblings, exchange transfers, and currently active listings.
+/// multi-series trust siblings, multi-class equities, exchange transfers, and
+/// currently active listings on ANY US exchange.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_form25_delisting(
     candidate: &SubmissionFilingCandidate,
     xml: &str,
     target_symbol: &str,
     target_series_id: Option<&str>,
+    is_investment_company: bool,
+    equity_records_for_cik: usize,
     latest_listing_filing_date: Option<NaiveDate>,
     currently_listed_exchanges: &BTreeSet<String>,
+    fund_is_currently_active: bool,
     evidence_url: String,
 ) -> std::result::Result<SecFilingLifecycleEvidence, Form25EvaluationReject> {
     let parsed = parse_form25_xml(xml).ok_or(Form25EvaluationReject::InvalidXml)?;
@@ -578,18 +604,42 @@ pub(crate) fn evaluate_form25_delisting(
     let exchange = parsed
         .canonical_exchange
         .ok_or(Form25EvaluationReject::UnmappedExchange)?;
-    if latest_listing_filing_date.is_some_and(|listed| listed > candidate.filing_date) {
-        return Err(Form25EvaluationReject::SupersededByLaterListing);
+    // Exchange transfer guard: new exchange 8-A12B/CERT is routinely filed up
+    // to 30 days BEFORE the old exchange files Form 25-NSE.
+    if let Some(listed) = latest_listing_filing_date {
+        let transfer_cutoff = candidate
+            .filing_date
+            .checked_sub_days(Days::new(EXCHANGE_TRANSFER_GUARD_DAYS))
+            .unwrap_or(candidate.filing_date);
+        if listed >= transfer_cutoff {
+            return Err(Form25EvaluationReject::SupersededByExchangeTransfer);
+        }
     }
-    if currently_listed_exchanges.contains(exchange) {
-        return Err(Form25EvaluationReject::CurrentlyListedOnSameExchange);
-    }
-    if target_series_id.is_some() {
-        if !description_matches_fund_symbol(&parsed.description_class_security, target_symbol) {
+    if target_series_id.is_some() || is_investment_company {
+        if fund_is_currently_active {
+            return Err(Form25EvaluationReject::CurrentlyListedOnExchange);
+        }
+        // Multi-series investment trusts host dozens of ETFs under one CIK.
+        // Require explicit case-sensitive ticker delimiter match (e.g. "(SPCX)").
+        if !matches_explicit_ticker_in_text(&parsed.description_class_security, target_symbol) {
             return Err(Form25EvaluationReject::MultiSeriesFundUnmatched);
         }
-    } else if !is_primary_equity_class(&parsed.description_class_security) {
-        return Err(Form25EvaluationReject::NonEquityClass);
+    } else {
+        // Operating company actively listed on ANY exchange (e.g., after NYSE -> Nasdaq
+        // transfer) must never be delisted by an old exchange's Form 25.
+        if !currently_listed_exchanges.is_empty() {
+            return Err(Form25EvaluationReject::CurrentlyListedOnExchange);
+        }
+        if !is_primary_equity_class(&parsed.description_class_security) {
+            return Err(Form25EvaluationReject::NonEquityClass);
+        }
+        // Multi-class operating company under one CIK: never broadcast one
+        // share class's Form 25 onto sibling classes without explicit ticker match.
+        if equity_records_for_cik > 1
+            && !matches_explicit_ticker_in_text(&parsed.description_class_security, target_symbol)
+        {
+            return Err(Form25EvaluationReject::MultiClassEquityUnmatched);
+        }
     }
 
     let effective_delist = candidate
@@ -614,19 +664,18 @@ pub(crate) fn evaluate_form25_delisting(
 }
 
 /// Strictly distinguishes primary common equity classes from debt notes,
-/// warrants, rights, units, preferred shares, and depositary preferred shares.
+/// warrants, rights, SPAC units, preferred shares, and preferred depositary shares.
 pub(crate) fn is_primary_equity_class(description: &str) -> bool {
     let lower = description.to_ascii_lowercase();
     if lower.contains('%') {
         return false;
     }
-    const NON_EQUITY_MARKERS: &[&str] = &[
+    const HARD_NON_EQUITY_MARKERS: &[&str] = &[
         "note",
         "debenture",
         "bond",
         "warrant",
         "right",
-        "unit",
         "preferred",
         "preference",
         "senior",
@@ -637,45 +686,76 @@ pub(crate) fn is_primary_equity_class(description: &str) -> bool {
         "fixed rate",
         "floating rate",
         "medium-term",
-        "deposit share",
-        "depositary share",
         "trust preferred",
         "junior",
         "purchase contract",
     ];
-    if NON_EQUITY_MARKERS.iter().any(|m| lower.contains(m)) {
+    if HARD_NON_EQUITY_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    // Check ADS / ADR / MLP common units before blocking SPAC "unit" or preferred
+    // "depositary share" descriptions.
+    if lower.contains("american depositary share") || lower.contains("american depositary receipt")
+    {
+        return true;
+    }
+    if lower.contains("depositary share") || lower.contains("deposit share") {
+        return false;
+    }
+    if lower.contains("common unit") {
+        return true;
+    }
+    if lower.contains("unit") {
         return false;
     }
     const PRIMARY_EQUITY_MARKERS: &[&str] = &[
         "common stock",
         "common share",
         "ordinary share",
-        "american depositary share",
-        "american depositary receipt",
         "capital stock",
         "shares of beneficial interest",
-        "common units",
     ];
     PRIMARY_EQUITY_MARKERS.iter().any(|m| lower.contains(m))
 }
 
-fn description_matches_fund_symbol(description: &str, symbol: &str) -> bool {
-    let upper = description.to_ascii_uppercase();
-    let sym = symbol.to_ascii_uppercase();
-    if sym.len() < 2 {
+/// Case-sensitive explicit ticker match requiring symbol/ticker context or
+/// delimited uppercase token (e.g., `(SPCX)`, `"SPCX"`, `symbol: SPCX`,
+/// `ticker: SPCX`). Prevents ordinary English words (`on`, `it`, `for`, `all`,
+/// `core`, `bond`, `us`, `ai`, `ig`) from ever false-matching.
+pub(crate) fn matches_explicit_ticker_in_text(text: &str, symbol: &str) -> bool {
+    let sym = symbol.trim();
+    if sym.len() < 2 || !sym.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'.' || b == b'-') {
         return false;
     }
-    // Require exact token boundary match around the ticker (e.g., "(SPCX)" or " SPCX ").
-    let bytes = upper.as_bytes();
+    let bytes = text.as_bytes();
     let needle = sym.as_bytes();
     for pos in 0..=bytes.len().saturating_sub(needle.len()) {
-        if &bytes[pos..pos + needle.len()] == needle {
-            let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
-            let right_ok =
-                pos + needle.len() == bytes.len() || !bytes[pos + needle.len()].is_ascii_alphanumeric();
-            if left_ok && right_ok {
-                return true;
-            }
+        if &bytes[pos..pos + needle.len()] != needle {
+            continue;
+        }
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok =
+            pos + needle.len() == bytes.len() || !bytes[pos + needle.len()].is_ascii_alphanumeric();
+        if !left_ok || !right_ok {
+            continue;
+        }
+        // Case 1: enclosed in parentheses or quotes, e.g. "(SPCX)" or "\"SPCX\"".
+        let left_ch = pos.checked_sub(1).map(|i| bytes[i]);
+        let right_ch = bytes.get(pos + needle.len()).copied();
+        if matches!(
+            (left_ch, right_ch),
+            (Some(b'('), Some(b')'))
+                | (Some(b'"'), Some(b'"'))
+                | (Some(b'\''), Some(b'\''))
+                | (Some(b'['), Some(b']'))
+        ) {
+            return true;
+        }
+        // Case 2: preceded within 40 bytes by explicit "symbol" or "ticker" label.
+        let ctx_start = pos.saturating_sub(48);
+        let ctx = text[ctx_start..pos].to_ascii_lowercase();
+        if ctx.contains("symbol") || ctx.contains("ticker") {
+            return true;
         }
     }
     false
@@ -686,36 +766,54 @@ fn description_matches_fund_symbol(description: &str, symbol: &str) -> bool {
 ///
 /// Strict no-guessing policy:
 /// - PDF documents return `Err(PdfNotParsed)`.
+/// - Operating equities require primary common-equity wording in the cover/title
+///   (blocks debt/preferred/warrant/poison-pill 8-A12B contamination).
 /// - Plain filing dates are NEVER substituted for first trading dates.
+/// - Ticker reference must be case-sensitive & explicit (never lowercase prose).
 /// - Ambiguous (multiple distinct) or out-of-window dates fail closed.
 pub(crate) fn extract_explicit_first_trading_date(
     primary_document: &str,
     raw_bytes: &[u8],
     filing_date: NaiveDate,
     expected_symbol: Option<&str>,
-) -> std::result::Result<NaiveDate, FirstTradingDateSkip> {
+    expected_exchange: Option<&str>,
+    is_equity: bool,
+) -> std::result::Result<ExplicitFirstTradingDate, FirstTradingDateSkip> {
     if is_pdf_document(primary_document, raw_bytes) {
         return Err(FirstTradingDateSkip::PdfNotParsed);
     }
     let raw_text = String::from_utf8_lossy(raw_bytes);
     let plain = strip_html_and_normalize(&raw_text);
 
+    if is_equity {
+        let cover_end = plain.floor_char_boundary(plain.len().min(4_000));
+        if !is_primary_equity_class(&plain[..cover_end]) {
+            return Err(FirstTradingDateSkip::NonEquityCover);
+        }
+    }
+
     if let Some(sym) = expected_symbol {
-        if !description_matches_fund_symbol(&plain, sym) {
+        if !matches_explicit_ticker_in_text(&plain, sym) {
             return Err(FirstTradingDateSkip::SymbolNotReferenced);
         }
     }
 
     static TRADING_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)(?:(?:expected\s+to\s+|will\s+|scheduled\s+to\s+)?(?:commence|begin)\s+trading[^.;\n]{0,120}?(?:on|effective)(?:\s+or\s+about)?\s+|first\s+day\s+of\s+trading[^.;\n]{0,80}?|trading[^.;\n]{0,80}?(?:commenced|began|will\s+commence|will\s+begin)[^.;\n]{0,80}?on\s+)(January|February|March|April|May|June|July|August|September|October|November|December)\s+([0-3]?\d),\s+((?:19|20)\d{2})",
+            r"(?i)(?:(?:expected\s+to\s+|will\s+|scheduled\s+to\s+)?(?:commence|begin)\s+trading[^.;\n]{0,120}?(?:on|effective)(?:\s+or\s+about)?\s+|first\s+day\s+of\s+trading[^.;\n]{0,60}?(?:is|will\s+be|was|on)\s+|trading[^.;\n]{0,80}?(?:commenced|began|will\s+commence|will\s+begin)[^.;\n]{0,80}?on\s+)(January|February|March|April|May|June|July|August|September|October|November|December)\s+([0-3]?\d),\s+((?:19|20)\d{2})",
         )
         .expect("valid explicit first trading date regex")
     });
 
     let mut found = BTreeSet::new();
+    let mut matched_exchanges = BTreeSet::new();
     for caps in TRADING_DATE_RE.captures_iter(&plain) {
-        let (Some(month), Some(day), Some(year)) = (caps.get_group(1), caps.get_group(2), caps.get_group(3)) else {
+        let (Some(full), Some(month), Some(day), Some(year)) = (
+            caps.get_group(0),
+            caps.get_group(1),
+            caps.get_group(2),
+            caps.get_group(3),
+        ) else {
             continue;
         };
         let month_str = &plain[month.start..month.end];
@@ -723,6 +821,9 @@ pub(crate) fn extract_explicit_first_trading_date(
         let year_str = &plain[year.start..year.end];
         if let Some(date) = parse_english_date(month_str, day_str, year_str) {
             found.insert(date);
+            if let Some(ex) = map_filing_exchange(&plain[full.start..full.end]) {
+                matched_exchanges.insert(ex);
+            }
         }
     }
 
@@ -742,7 +843,20 @@ pub(crate) fn extract_explicit_first_trading_date(
     if date < min_date || date > max_date {
         return Err(FirstTradingDateSkip::OutOfFilingWindow);
     }
-    Ok(date)
+    let detected_exchange = if matched_exchanges.len() == 1 {
+        matched_exchanges.into_iter().next()
+    } else {
+        None
+    };
+    if let (Some(exp), Some(det)) = (expected_exchange, detected_exchange) {
+        if exp != det {
+            return Err(FirstTradingDateSkip::ExchangeMismatch);
+        }
+    }
+    Ok(ExplicitFirstTradingDate {
+        date,
+        exchange: detected_exchange,
+    })
 }
 
 fn parse_english_date(month: &str, day: &str, year: &str) -> Option<NaiveDate> {
@@ -766,12 +880,38 @@ fn parse_english_date(month: &str, day: &str, year: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(y, m, d)
 }
 
+fn strip_xml_comments(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        match rest[start + 4..].find("-->") {
+            Some(end) => rest = &rest[start + 4 + end + 3..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extract inner body of `<tag>` or `<tag attr="...">` up to `</tag>`.
 fn xml_tag_body<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
+    let open_prefix = format!("<{tag}");
     let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(&xml[start..end])
+    let mut search_from = 0usize;
+    while let Some(rel) = xml[search_from..].find(&open_prefix) {
+        let pos = search_from + rel;
+        let after = pos + open_prefix.len();
+        let next = xml.as_bytes().get(after).copied()?;
+        if next == b'>' || next.is_ascii_whitespace() {
+            let gt = xml[after..].find('>')? + after;
+            let body_start = gt + 1;
+            let body_end = xml[body_start..].find(&close)? + body_start;
+            return Some(&xml[body_start..body_end]);
+        }
+        search_from = after;
+    }
+    None
 }
 
 fn pad_cik(raw: &str) -> Option<String> {
@@ -857,7 +997,6 @@ mod tests {
             let uncomp_len = data.len() as u32;
             let name_bytes = name.as_bytes();
             let name_len = name_bytes.len() as u16;
-            // Local file header
             out.extend_from_slice(b"PK\x03\x04");
             out.extend_from_slice(&20u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
@@ -870,7 +1009,6 @@ mod tests {
             out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(name_bytes);
             out.extend_from_slice(&payload);
-            // Central directory header
             cd.extend_from_slice(b"PK\x01\x02");
             cd.extend_from_slice(&20u16.to_le_bytes());
             cd.extend_from_slice(&20u16.to_le_bytes());
@@ -893,7 +1031,6 @@ mod tests {
         let cd_size = cd.len() as u32;
         let count = entries.len() as u16;
         out.extend_from_slice(&cd);
-        // EOCD
         out.extend_from_slice(b"PK\x05\x06");
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -908,13 +1045,14 @@ mod tests {
     fn sample_form25_xml(cik: &str, exchange: &str, desc: &str) -> String {
         format!(
             r#"<?xml version="1.0"?>
-<notificationOfRemoval>
+<!-- sample comment -->
+<notificationOfRemoval xmlns="urn:example">
   <schemaVersion>X0203</schemaVersion>
   <exchange>
     <cik>0001354457</cik>
     <entityName>{exchange}</entityName>
   </exchange>
-  <issuer>
+  <issuer id="1">
     <cik>{cik}</cik>
     <entityName>Example Corp</entityName>
   </issuer>
@@ -928,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn form25_accepts_common_stock_and_computes_statutory_10_day_valid_to() {
+    fn form25_accepts_common_stock_ads_common_units_and_computes_10_day_valid_to() {
         let cand = SubmissionFilingCandidate {
             cik: "0001738177".into(),
             form: "25-NSE".into(),
@@ -937,25 +1075,34 @@ mod tests {
             primary_document: "primary_doc.xml".into(),
             primary_doc_description: String::new(),
         };
-        let xml = sample_form25_xml("0001738177", "Nasdaq Stock Market LLC", "Common Stock, par value $0.001 per share");
-        let ev = evaluate_form25_delisting(
-            &cand,
-            &xml,
-            "OLDX",
-            None,
-            None,
-            &BTreeSet::new(),
-            "https://example.invalid/25nse.xml".into(),
-        )
-        .expect("common stock Form 25-NSE must be accepted");
-        assert_eq!(ev.valid_from, None);
-        assert_eq!(ev.valid_to, Some(NaiveDate::from_ymd_opt(2024, 5, 11).unwrap()));
-        assert_eq!(ev.exchange.as_deref(), Some("NAS"));
-        assert_eq!(ev.form, FilingForm::TwentyFiveNse);
+        for desc in [
+            "Common Stock, par value $0.001 per share",
+            "American Depositary Shares, each representing one Ordinary Share",
+            "Common Units representing limited partner interests",
+        ] {
+            let xml = sample_form25_xml("0001738177", "Nasdaq Stock Market LLC", desc);
+            let ev = evaluate_form25_delisting(
+                &cand,
+                &xml,
+                "OLDX",
+                None,
+                false,
+                1,
+                None,
+                &BTreeSet::new(),
+                false,
+                "https://example.invalid/25nse.xml".into(),
+            )
+            .unwrap_or_else(|e| panic!("expected acceptance for {desc}: {e:?}"));
+            assert_eq!(ev.valid_from, None);
+            assert_eq!(ev.valid_to, Some(NaiveDate::from_ymd_opt(2024, 5, 11).unwrap()));
+            assert_eq!(ev.exchange.as_deref(), Some("NAS"));
+            assert_eq!(ev.form, FilingForm::TwentyFiveNse);
+        }
     }
 
     #[test]
-    fn form25_rejects_debt_warrants_preferred_and_multi_series_siblings() {
+    fn form25_rejects_debt_warrants_preferred_and_multi_series_or_multi_class_siblings() {
         let cand = SubmissionFilingCandidate {
             cik: "0000320193".into(),
             form: "25-NSE".into(),
@@ -968,6 +1115,7 @@ mod tests {
             "3.850% Notes due 2043",
             "Redeemable Warrants, each whole warrant exercisable for one share of Common Stock",
             "6.00% Series A Preferred Stock",
+            "Depositary Shares, each representing 1/1000th of a Preferred Share",
             "Units, each consisting of one share of Common Stock and one-half Warrant",
             "5.25% Senior Subordinated Debentures due 2030",
         ] {
@@ -977,15 +1125,19 @@ mod tests {
                 &xml,
                 "AAPL",
                 None,
+                false,
+                1,
                 None,
                 &BTreeSet::new(),
+                false,
                 "https://example.invalid/debt25.xml".into(),
             )
             .unwrap_err();
             assert_eq!(err, Form25EvaluationReject::NonEquityClass, "desc={desc}");
         }
 
-        // Multi-series trust sibling protection (e.g., EA Series Trust AOT ETF must not delist IA)
+        // Multi-series trust sibling protection (audit M-1: even English word tickers like CORE/IG
+        // must NOT match an unrelated ETF name like "Alpha Core Bond ETF" or "Foo IG Corporate Bond ETF").
         let fund_cand = SubmissionFilingCandidate {
             cik: "0001592900".into(),
             form: "25-NSE".into(),
@@ -997,95 +1149,152 @@ mod tests {
         let xml = sample_form25_xml(
             "0001592900",
             "Nasdaq Stock Market LLC",
-            "Sophus Capital Emerging Market ETF",
+            "Foo IG Core Bond ETF",
         );
-        let err = evaluate_form25_delisting(
-            &fund_cand,
-            &xml,
-            "QQAI",
-            Some("S000086881"),
-            None,
-            &BTreeSet::new(),
-            "https://example.invalid/etf25.xml".into(),
-        )
-        .unwrap_err();
-        assert_eq!(err, Form25EvaluationReject::MultiSeriesFundUnmatched);
+        for sibling in ["IG", "CORE", "BOND", "QQAI"] {
+            let err = evaluate_form25_delisting(
+                &fund_cand,
+                &xml,
+                sibling,
+                Some("S000086881"),
+                true,
+                1,
+                None,
+                &BTreeSet::new(),
+                false,
+                "https://example.invalid/etf25.xml".into(),
+            )
+            .unwrap_err();
+            assert_eq!(err, Form25EvaluationReject::MultiSeriesFundUnmatched, "sibling={sibling}");
+        }
+
+        // Multi-class operating company protection (2 equities under same CIK).
+        let mc_xml = sample_form25_xml("0000320193", "New York Stock Exchange LLC", "Class B Common Stock");
+        assert_eq!(
+            evaluate_form25_delisting(
+                &cand,
+                &mc_xml,
+                "FOOA",
+                None,
+                false,
+                2,
+                None,
+                &BTreeSet::new(),
+                false,
+                "https://example.invalid/mc.xml".into(),
+            )
+            .unwrap_err(),
+            Form25EvaluationReject::MultiClassEquityUnmatched
+        );
     }
 
     #[test]
-    fn form25_rejects_exchange_transfer_and_currently_active_listing() {
+    fn form25_rejects_exchange_transfer_even_when_cert_precedes_form25_and_active_on_any_exchange() {
         let cand = SubmissionFilingCandidate {
             cik: "0001738177".into(),
             form: "25-NSE".into(),
-            filing_date: NaiveDate::from_ymd_opt(2024, 5, 1).unwrap(),
+            filing_date: NaiveDate::from_ymd_opt(2024, 5, 11).unwrap(),
             accession_number: "0001354457-24-000333".into(),
             primary_document: "primary_doc.xml".into(),
             primary_doc_description: String::new(),
         };
         let xml = sample_form25_xml("0001738177", "New York Stock Exchange LLC", "Common Stock");
+        // Audit B-2: new exchange CERT filed May 5 BEFORE old exchange Form 25-NSE on May 11.
         assert_eq!(
             evaluate_form25_delisting(
                 &cand,
                 &xml,
                 "XFER",
                 None,
+                false,
+                1,
                 Some(NaiveDate::from_ymd_opt(2024, 5, 5).unwrap()),
                 &BTreeSet::new(),
+                false,
                 "https://example.invalid/xfer.xml".into(),
             )
             .unwrap_err(),
-            Form25EvaluationReject::SupersededByLaterListing
+            Form25EvaluationReject::SupersededByExchangeTransfer
         );
-        let active = BTreeSet::from(["NYS".to_owned()]);
+        // Audit B-2: actively listed on Nasdaq ("NAS") while Form 25 is from NYSE ("NYS").
+        let active_other = BTreeSet::from(["NAS".to_owned()]);
         assert_eq!(
             evaluate_form25_delisting(
                 &cand,
                 &xml,
                 "XFER",
                 None,
+                false,
+                1,
                 None,
-                &active,
+                &active_other,
+                false,
                 "https://example.invalid/active.xml".into(),
             )
             .unwrap_err(),
-            Form25EvaluationReject::CurrentlyListedOnSameExchange
+            Form25EvaluationReject::CurrentlyListedOnExchange
         );
     }
 
     #[test]
-    fn first_trading_date_requires_explicit_text_and_never_guesses_pdf_or_filing_date() {
+    fn first_trading_date_enforces_no_guessing_equity_cover_and_case_sensitive_symbol() {
         let filing = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
         // PDF CERT is never parsed/guessed.
         assert_eq!(
-            extract_explicit_first_trading_date("SPCX_8A_Cert.pdf", b"%PDF-1.7 fake", filing, Some("SPCX")),
+            extract_explicit_first_trading_date("SPCX_8A_Cert.pdf", b"%PDF-1.7 fake", filing, Some("SPCX"), Some("NAS"), true),
             Err(FirstTradingDateSkip::PdfNotParsed)
         );
-        // Plain 8-A12B without explicit trading date stays provisional (no filingDate approximation!).
+        // Plain 8-A12B without explicit trading date stays provisional.
         let no_date_html = b"<html><body>FORM 8-A12B filed June 10, 2026 for Common Stock (SPCX) on The Nasdaq Stock Market LLC.</body></html>";
         assert_eq!(
-            extract_explicit_first_trading_date("form8a.htm", no_date_html, filing, Some("SPCX")),
+            extract_explicit_first_trading_date("form8a.htm", no_date_html, filing, Some("SPCX"), Some("NAS"), true),
             Err(FirstTradingDateSkip::NoExplicitDateStated)
         );
-        // Explicit first trading day statement succeeds.
-        let explicit_html = b"<html><body>The Class A Common Stock (symbol: SPCX) is expected to commence trading on The Nasdaq Stock Market LLC on June 12, 2026.</body></html>";
+        // Audit B-3: non-equity 8-A12B (preferred/debt/rights) referencing common ticker is rejected.
+        let pref_html = b"<html><body>FORM 8-A12B: 6.5% Series A Preferred Stock convertible into Common Stock (SPCX) will commence trading on The Nasdaq Stock Market LLC on June 12, 2026.</body></html>";
         assert_eq!(
-            extract_explicit_first_trading_date("form8a.htm", explicit_html, filing, Some("SPCX")),
-            Ok(NaiveDate::from_ymd_opt(2026, 6, 12).unwrap())
+            extract_explicit_first_trading_date("pref-8a12b.htm", pref_html, filing, Some("SPCX"), Some("NAS"), true),
+            Err(FirstTradingDateSkip::NonEquityCover)
+        );
+        // Audit B-3: lowercase English prose word "on" / "all" must NOT match ticker "ON" / "ALL".
+        let prose_html = b"<html><body>Common Stock (OTHER) will commence trading on The Nasdaq Stock Market LLC on June 12, 2026 for all investors.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date("other-8a12b.htm", prose_html, filing, Some("ON"), Some("NAS"), true),
+            Err(FirstTradingDateSkip::SymbolNotReferenced)
+        );
+        assert_eq!(
+            extract_explicit_first_trading_date("other-8a12b.htm", prose_html, filing, Some("ALL"), Some("NAS"), true),
+            Err(FirstTradingDateSkip::SymbolNotReferenced)
+        );
+        // Audit B-3: "prior to the first day of trading ... as of June 10, 2026" must NOT match.
+        let loose_html = b"<html><body>Common Stock (SPCX) registration prior to the first day of trading on Nasdaq as of June 10, 2026.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date("loose-8a12b.htm", loose_html, filing, Some("SPCX"), Some("NAS"), true),
+            Err(FirstTradingDateSkip::NoExplicitDateStated)
+        );
+        // Explicit first trading day statement on matching exchange succeeds.
+        let explicit_html = b"<html><body>The Class A Common Stock (symbol: SPCX) is expected to commence trading on The Nasdaq Stock Market LLC on June 12, 2026.</body></html>";
+        let ok = extract_explicit_first_trading_date("form8a.htm", explicit_html, filing, Some("SPCX"), Some("NAS"), true)
+            .expect("explicit first trading date must succeed");
+        assert_eq!(ok.date, NaiveDate::from_ymd_opt(2026, 6, 12).unwrap());
+        assert_eq!(ok.exchange, Some("NAS"));
+        // Mismatched exchange fails closed.
+        assert_eq!(
+            extract_explicit_first_trading_date("form8a.htm", explicit_html, filing, Some("SPCX"), Some("NYS"), true),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
         );
         // Ambiguous two different dates fail closed.
-        let ambig_html = b"<html><body>SPCX will commence trading on Nasdaq on June 12, 2026; warrants begin trading on Nasdaq on June 15, 2026.</body></html>";
+        let ambig_html = b"<html><body>Common Stock (SPCX) will commence trading on Nasdaq on June 12, 2026; Class B will begin trading on Nasdaq on June 15, 2026.</body></html>";
         assert_eq!(
-            extract_explicit_first_trading_date("form8a.htm", ambig_html, filing, Some("SPCX")),
+            extract_explicit_first_trading_date("form8a.htm", ambig_html, filing, Some("SPCX"), Some("NAS"), true),
             Err(FirstTradingDateSkip::AmbiguousMultipleDates)
         );
     }
 
     #[test]
-    fn scan_submissions_zip_reads_stored_deflated_and_paginated_entries() {
+    fn scan_submissions_zip_reads_stored_deflated_paginated_and_rejects_oversized_compressed() {
         let main_json = serde_json::json!({
             "entityType": "operating",
-            "tickers": ["OLDX"],
-            "exchanges": ["Nasdaq"],
             "filings": {
                 "recent": {
                     "form": ["25-NSE", "10-K"],
@@ -1122,5 +1331,13 @@ mod tests {
         assert_eq!(s.candidates[0].primary_document, "primary_doc.xml");
         assert_eq!(s.candidates[1].form, "8-A12B");
         assert_eq!(s.latest_listing_filing_date, Some(NaiveDate::from_ymd_opt(2020, 1, 10).unwrap()));
+
+        // Audit M-2: forged compressed_size > file_len must return Err without OOM panic.
+        let mut corrupt = build_zip(&[("CIK0001738177.json", b"{}", true)]);
+        let cd_pos = corrupt.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        corrupt[cd_pos + 20..cd_pos + 24].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        let bad_path = dir.join("bad.zip");
+        std::fs::write(&bad_path, corrupt).unwrap();
+        assert!(scan_submissions_zip(&bad_path, &targets).is_err());
     }
 }

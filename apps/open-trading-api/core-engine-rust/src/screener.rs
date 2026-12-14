@@ -416,13 +416,24 @@ fn count_us_delisted_without_candles(
         if r.valid_to.is_none() || r.conflict_state != ConflictState::None {
             continue;
         }
-        if !pool_set.contains(r.symbol.as_str()) {
+        let mut matched = Vec::new();
+        if pool_set.contains(r.symbol.as_str()) {
+            matched.push(r.symbol.as_str());
+        }
+        for alias in r.aliases() {
+            if pool_set.contains(alias.symbol.as_str()) {
+                matched.push(alias.symbol.as_str());
+            }
+        }
+        if matched.is_empty() {
             continue;
         }
         let has_daily = coords::by_id_csv_path(data_root, "D", r.security_key())
             .is_ok_and(|p| p.exists());
         if !has_daily {
-            missing.insert(r.symbol.as_str());
+            for sym in matched {
+                missing.insert(sym);
+            }
         }
     }
     missing.len()

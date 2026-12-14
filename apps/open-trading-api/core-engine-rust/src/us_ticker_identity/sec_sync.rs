@@ -17,11 +17,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    env, fs,
-    io::{self, Write as _},
+    env, fs, io,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
+use tokio::io::AsyncWriteExt as _;
 
 const STATE_NAME: &str = "sec-egress-rate-state.json";
 const LOCK_NAME: &str = ".sec-egress-rate.lock";
@@ -160,6 +160,17 @@ impl std::fmt::Display for SecRateBackoff {
 }
 
 impl std::error::Error for SecRateBackoff {}
+
+#[derive(Debug)]
+struct SecHttpError(StatusCode);
+
+impl std::fmt::Display for SecHttpError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "SEC HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for SecHttpError {}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -980,6 +991,10 @@ impl RateGate {
     }
 
     async fn reserve(&self) -> Result<()> {
+        self.reserve_with_timeout(REQUEST_TIMEOUT).await
+    }
+
+    async fn reserve_with_timeout(&self, timeout_secs: f64) -> Result<()> {
         let mut state = self.load()?;
         let mut now = Utc::now();
         let backoff = ["inflight_until_utc", "backoff_until_utc"]
@@ -1004,7 +1019,7 @@ impl RateGate {
         );
         state.insert(
             "inflight_until_utc".into(),
-            utc_string(after_seconds(now, REQUEST_TIMEOUT + self.interval)?),
+            utc_string(after_seconds(now, timeout_secs + self.interval)?),
         );
         state.insert(
             "configured_min_interval_seconds".into(),
@@ -1103,10 +1118,9 @@ impl RateGate {
                 if matches!(status, StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS) {
                     self.record_recovery_required(status, started_at, &host, endpoint_class)?;
                 }
-                ensure!(
-                    status.is_success() && status != StatusCode::PARTIAL_CONTENT,
-                    "SEC HTTP {status}"
-                );
+                if !status.is_success() || status == StatusCode::PARTIAL_CONTENT {
+                    return Err(SecHttpError(status).into());
+                }
                 Ok(bytes.to_vec())
             }
             Err(error) => {
@@ -1131,7 +1145,7 @@ impl RateGate {
         dest: &Path,
     ) -> Result<u64> {
         self.ensure_recovery_clear()?;
-        self.reserve().await?;
+        self.reserve_with_timeout(BULK_DOWNLOAD_TIMEOUT).await?;
         let started_at = Utc::now();
         let host = url.host_str().unwrap_or("unknown").to_lowercase();
         let response = client.get(url).send().await;
@@ -1148,14 +1162,23 @@ impl RateGate {
                     if matches!(status, StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS) {
                         self.record_recovery_required(status, started_at, &host, endpoint_class)?;
                     }
-                    bail!("SEC bulk download HTTP {status}");
+                    return Err(SecHttpError(status).into());
                 }
-                let mut file = fs::File::create(dest)?;
+                let mut file = match tokio::fs::File::create(dest).await {
+                    Ok(file) => file,
+                    Err(error) => {
+                        let _ = self.complete("local_io_error", None, None);
+                        return Err(error).context("create SEC bulk download temp file");
+                    }
+                };
                 let mut written = 0u64;
                 loop {
                     match resp.chunk().await {
                         Ok(Some(chunk)) => {
-                            file.write_all(&chunk)?;
+                            if let Err(error) = file.write_all(&chunk).await {
+                                let _ = self.complete("local_io_error", None, None);
+                                return Err(error).context("write SEC bulk download temp file");
+                            }
                             written += chunk.len() as u64;
                         }
                         Ok(None) => break,
@@ -1165,12 +1188,17 @@ impl RateGate {
                             } else {
                                 "transport_error:ChunkedEncodingError"
                             };
-                            self.complete(result, Some(status), None)?;
+                            // Pass None for status so `complete()` classifies mid-stream
+                            // failures under `transport` backoff rather than clearing streak.
+                            self.complete(result, None, None)?;
                             bail!("SEC bulk download {result}");
                         }
                     }
                 }
-                file.sync_all()?;
+                if let Err(error) = file.sync_all().await {
+                    let _ = self.complete("local_io_error", None, None);
+                    return Err(error).context("sync SEC bulk download temp file");
+                }
                 self.complete(
                     "http_ok",
                     Some(status),
@@ -1201,6 +1229,15 @@ impl Drop for TempFileGuard {
     }
 }
 
+fn accession_key(cik: &str, accession_number: &str) -> String {
+    format!("{cik}:{accession_number}")
+}
+
+fn is_http_not_found(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<SecHttpError>().is_some_and(|e| e.0 == StatusCode::NOT_FOUND))
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct SecSubmissionsState {
     pub schema_version: u32,
@@ -1214,6 +1251,8 @@ pub(crate) struct SecSubmissionsState {
     pub pending_candidates: Vec<SubmissionFilingCandidate>,
     #[serde(default)]
     pub latest_listing_filing_date: BTreeMap<String, NaiveDate>,
+    #[serde(default)]
+    pub investment_ciks: BTreeSet<String>,
 }
 
 impl SecSubmissionsState {
@@ -1234,7 +1273,21 @@ impl SecSubmissionsState {
         storage::publish(&path, &serde_json::to_vec(self)?, gid)
     }
 
+    fn is_inspected(&self, cik: &str, accession_number: &str) -> bool {
+        let key = accession_key(cik, accession_number);
+        self.inspected_accessions.contains(&key)
+            || self.inspected_accessions.contains(accession_number)
+    }
+
+    fn mark_inspected(&mut self, cik: &str, accession_number: &str) {
+        self.inspected_accessions
+            .insert(accession_key(cik, accession_number));
+    }
+
     fn merge_summary(&mut self, summary: sec_filings::CikSubmissionsSummary) {
+        if summary.is_investment_company {
+            self.investment_ciks.insert(summary.cik.clone());
+        }
         if let Some(latest) = summary.latest_listing_filing_date {
             self.latest_listing_filing_date
                 .entry(summary.cik.clone())
@@ -1248,13 +1301,14 @@ impl SecSubmissionsState {
         let mut known: HashSet<String> = self
             .pending_candidates
             .iter()
-            .map(|c| c.accession_number.clone())
+            .map(|c| accession_key(&c.cik, &c.accession_number))
             .collect();
         for cand in summary.candidates {
-            if self.inspected_accessions.contains(&cand.accession_number) {
+            if self.is_inspected(&cand.cik, &cand.accession_number) {
                 continue;
             }
-            if known.insert(cand.accession_number.clone()) {
+            let key = accession_key(&cand.cik, &cand.accession_number);
+            if known.insert(key) {
                 self.pending_candidates.push(cand);
             }
         }
@@ -1284,7 +1338,9 @@ pub(crate) struct SecSubmissionsSyncReport {
     pub bulk_imported: bool,
     pub bulk_ciks_indexed: usize,
     pub incremental_ciks_fetched: usize,
+    pub incremental_ciks_not_found: usize,
     pub documents_inspected: usize,
+    pub documents_not_found: usize,
     pub form25_verified: usize,
     pub form25_rejected_non_equity: usize,
     pub form25_rejected_other: usize,
@@ -1334,9 +1390,10 @@ pub(crate) async fn sync_submissions_and_apply_from(
     let directory = coords::identity_dir(root);
     let store = IdentityMapStore::new(&directory);
     let map = store.load()?;
-    let active_exchanges_by_cik = active_exchange_map_from_snapshot(&directory);
+    let (active_exchanges_by_cik, active_mf_series) = active_snapshot_membership(&directory);
 
     let mut target_ciks: HashSet<String> = HashSet::new();
+    let mut equity_records_count_by_cik: HashMap<String, usize> = HashMap::new();
     let mut records_by_cik: HashMap<
         String,
         Vec<(
@@ -1350,6 +1407,9 @@ pub(crate) async fn sync_submissions_and_apply_from(
     for rec in map.records() {
         if let Some(cik) = rec.cik.as_ref() {
             target_ciks.insert(cik.clone());
+            if rec.series_id.is_none() {
+                *equity_records_count_by_cik.entry(cik.clone()).or_insert(0) += 1;
+            }
             records_by_cik.entry(cik.clone()).or_default().push((
                 rec.symbol.clone(),
                 rec.exchange.clone(),
@@ -1384,6 +1444,8 @@ pub(crate) async fn sync_submissions_and_apply_from(
     let now = Utc::now();
 
     // Phase A: one-time (or 30d refresh) bulk submissions.zip bootstrap.
+    // Persist state immediately after bulk ingestion so any downstream Phase B/C
+    // HTTP error or rate-limit never loses the 300s bulk download.
     let bulk_stale = state.bulk_imported_at_utc.is_none_or(|ts| {
         (now - ts).num_seconds() as f64 >= BULK_REFRESH_INTERVAL_SECS
     });
@@ -1405,22 +1467,32 @@ pub(crate) async fn sync_submissions_and_apply_from(
 
         let scan_path = tmp_zip.clone();
         let scan_ciks = target_ciks.clone();
-        let summaries =
-            tokio::task::spawn_blocking(move || sec_filings::scan_submissions_zip(&scan_path, &scan_ciks))
-                .await
-                .context("SEC bulk ZIP scanner panicked")??;
+        let summaries = tokio::task::spawn_blocking(move || {
+            sec_filings::scan_submissions_zip(&scan_path, &scan_ciks)
+        })
+        .await
+        .context("SEC bulk ZIP scanner panicked")??;
         report.bulk_imported = true;
         report.bulk_ciks_indexed = summaries.len();
-        for (_, summary) in summaries {
+        for (cik, summary) in summaries {
             state.merge_summary(summary);
+            state.cik_synced_at.insert(cik, now);
         }
         state.bulk_imported_at_utc = Some(now);
+        state.save(&directory, gate.gid)?;
     }
 
     // Phase B: bounded daily incremental CIK{010}.json refresh
     // (priority: conflicted first, then provisional_unverified, then stalest).
+    // Filter out freshly synced CIKs BEFORE taking the incremental budget.
     let mut ciks_to_refresh: Vec<(bool, bool, Option<DateTime<Utc>>, String)> = target_ciks
         .iter()
+        .filter(|cik| {
+            state
+                .cik_synced_at
+                .get(*cik)
+                .is_none_or(|ts| (now - *ts).num_seconds() as f64 > SEC_SYNC_INTERVAL_SECS)
+        })
         .map(|cik| {
             let conflicted = records_by_cik
                 .get(cik)
@@ -1443,15 +1515,28 @@ pub(crate) async fn sync_submissions_and_apply_from(
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
     });
-    for (_, _, synced_at, cik) in ciks_to_refresh.into_iter().take(options.incremental_cik_budget) {
-        if synced_at.is_some_and(|ts| (now - ts).num_seconds() as f64 <= SEC_SYNC_INTERVAL_SECS) {
-            continue;
-        }
+
+    let mut deferred_error: Option<anyhow::Error> = None;
+    for (_, _, _, cik) in ciks_to_refresh.into_iter().take(options.incremental_cik_budget) {
         let url = submissions_base.join(&format!("CIK{cik}.json"))?;
         let lp = lock_path.clone();
         let gid = gate.gid;
-        let _flock = tokio::task::spawn_blocking(move || storage::lock_exclusive(&lp, gid)).await??;
-        let bytes = gate.get_bytes(&client, url, "submissions").await?;
+        let _flock =
+            tokio::task::spawn_blocking(move || storage::lock_exclusive(&lp, gid)).await??;
+        let bytes = match gate.get_bytes(&client, url, "submissions").await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                drop(_flock);
+                if is_http_not_found(&err) {
+                    // Isolate 404 CIKs so one delisted/missing CIK never poisons the batch.
+                    state.cik_synced_at.insert(cik, now);
+                    report.incremental_ciks_not_found += 1;
+                    continue;
+                }
+                deferred_error = Some(err);
+                break;
+            }
+        };
         drop(_flock);
         let payload: Value =
             serde_json::from_slice(&bytes).context("invalid SEC CIK submissions JSON")?;
@@ -1461,14 +1546,21 @@ pub(crate) async fn sync_submissions_and_apply_from(
         report.incremental_ciks_fetched += 1;
     }
 
-    // Phase C: inspect pending Form 25/25-NSE & non-PDF CERT/8-A12B documents
-    // (prioritize Form 25/25-NSE first; skip PDF CERTs with 0 HTTP requests).
+    // Phase C: inspect pending Form 25/25-NSE & non-PDF CERT/8-A12B documents.
+    // Form 25/25-NSE run first (newest-first); CERT/8-A12B run oldest-first so
+    // an issuer's IPO 8-A12B runs ahead of later exchange-transfer/secondary filings.
     state.pending_candidates.sort_by(|a, b| {
-        let a_prio = matches!(a.form.as_str(), "25-NSE" | "25");
-        let b_prio = matches!(b.form.as_str(), "25-NSE" | "25");
-        b_prio
-            .cmp(&a_prio)
-            .then_with(|| b.filing_date.cmp(&a.filing_date))
+        let a_is_f25 = matches!(a.form.as_str(), "25-NSE" | "25");
+        let b_is_f25 = matches!(b.form.as_str(), "25-NSE" | "25");
+        b_is_f25
+            .cmp(&a_is_f25)
+            .then_with(|| {
+                if a_is_f25 {
+                    b.filing_date.cmp(&a.filing_date)
+                } else {
+                    a.filing_date.cmp(&b.filing_date)
+                }
+            })
             .then_with(|| a.accession_number.cmp(&b.accession_number))
     });
 
@@ -1477,105 +1569,142 @@ pub(crate) async fn sync_submissions_and_apply_from(
     let mut docs_fetched = 0usize;
 
     let pending = std::mem::take(&mut state.pending_candidates);
-    for cand in pending {
-        if state.inspected_accessions.contains(&cand.accession_number) {
-            continue;
-        }
-        if matches!(cand.form.as_str(), "CERT" | "8-A12B")
-            && sec_filings::is_pdf_document(&cand.primary_document, &[])
-        {
-            state.inspected_accessions.insert(cand.accession_number.clone());
-            report.cert_pdf_skipped += 1;
-            report.valid_from_kept_provisional += 1;
-            continue;
-        }
-        if docs_fetched >= options.doc_budget {
-            remaining_candidates.push(cand);
-            continue;
-        }
-        let Some(cik_num) = cand.cik.parse::<u64>().ok() else {
-            state.inspected_accessions.insert(cand.accession_number.clone());
-            continue;
-        };
-        let acc_nodash = cand.accession_number.replace('-', "");
-        let rel_path = format!("{cik_num}/{acc_nodash}/{}", cand.primary_document);
-        let fetch_url = archives_base.join(&rel_path)?;
-        let public_evidence_url = format!("{SEC_ARCHIVES_DATA_BASE}{rel_path}");
+    if deferred_error.is_some() {
+        remaining_candidates = pending;
+    } else {
+        let mut iter = pending.into_iter();
+        while let Some(cand) = iter.next() {
+            if state.is_inspected(&cand.cik, &cand.accession_number) {
+                continue;
+            }
+            if matches!(cand.form.as_str(), "CERT" | "8-A12B")
+                && sec_filings::is_pdf_document(&cand.primary_document, &[])
+            {
+                state.mark_inspected(&cand.cik, &cand.accession_number);
+                report.cert_pdf_skipped += 1;
+                report.valid_from_kept_provisional += 1;
+                continue;
+            }
+            if docs_fetched >= options.doc_budget {
+                remaining_candidates.push(cand);
+                continue;
+            }
+            let Some(cik_num) = cand.cik.parse::<u64>().ok() else {
+                state.mark_inspected(&cand.cik, &cand.accession_number);
+                continue;
+            };
+            let acc_nodash = cand.accession_number.replace('-', "");
+            let rel_path = format!("{cik_num}/{acc_nodash}/{}", cand.primary_document);
+            let fetch_url = archives_base.join(&rel_path)?;
+            let public_evidence_url = format!("{SEC_ARCHIVES_DATA_BASE}{rel_path}");
 
-        let lp = lock_path.clone();
-        let gid = gate.gid;
-        let _flock = tokio::task::spawn_blocking(move || storage::lock_exclusive(&lp, gid)).await??;
-        let doc_bytes = gate.get_bytes(&client, fetch_url, "archives").await?;
-        drop(_flock);
-        docs_fetched += 1;
-        report.documents_inspected += 1;
-        state.inspected_accessions.insert(cand.accession_number.clone());
-
-        let Some(recs) = records_by_cik.get(&cand.cik) else {
-            continue;
-        };
-        let latest_listing = state.latest_listing_filing_date.get(&cand.cik).copied();
-        let active_exchanges = active_exchanges_by_cik
-            .get(&cand.cik)
-            .cloned()
-            .unwrap_or_default();
-
-        if matches!(cand.form.as_str(), "25-NSE" | "25") {
-            let xml = String::from_utf8_lossy(&doc_bytes);
-            for (symbol, _exch, series_id, _conflict, _grade) in recs {
-                match sec_filings::evaluate_form25_delisting(
-                    &cand,
-                    &xml,
-                    symbol,
-                    series_id.as_deref(),
-                    latest_listing,
-                    &active_exchanges,
-                    public_evidence_url.clone(),
-                ) {
-                    Ok(ev) => {
-                        report.form25_verified += 1;
-                        evidences.push(ev);
+            let lp = lock_path.clone();
+            let gid = gate.gid;
+            let _flock =
+                tokio::task::spawn_blocking(move || storage::lock_exclusive(&lp, gid)).await??;
+            let doc_bytes = match gate.get_bytes(&client, fetch_url, "archives").await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    drop(_flock);
+                    if is_http_not_found(&err) {
+                        // Mark missing archive document inspected so it never loops forever.
+                        state.mark_inspected(&cand.cik, &cand.accession_number);
+                        report.documents_not_found += 1;
+                        continue;
                     }
-                    Err(Form25EvaluationReject::NonEquityClass) => {
-                        report.form25_rejected_non_equity += 1;
-                    }
-                    Err(_) => {
-                        report.form25_rejected_other += 1;
+                    remaining_candidates.push(cand);
+                    remaining_candidates.extend(iter);
+                    deferred_error = Some(err);
+                    break;
+                }
+            };
+            drop(_flock);
+            docs_fetched += 1;
+            report.documents_inspected += 1;
+            state.mark_inspected(&cand.cik, &cand.accession_number);
+
+            let Some(recs) = records_by_cik.get(&cand.cik) else {
+                continue;
+            };
+            let latest_listing = state.latest_listing_filing_date.get(&cand.cik).copied();
+            let active_exchanges = active_exchanges_by_cik
+                .get(&cand.cik)
+                .cloned()
+                .unwrap_or_default();
+            let is_investment = state.investment_ciks.contains(&cand.cik);
+            let equity_count = equity_records_count_by_cik
+                .get(&cand.cik)
+                .copied()
+                .unwrap_or(0);
+
+            if matches!(cand.form.as_str(), "25-NSE" | "25") {
+                let xml = String::from_utf8_lossy(&doc_bytes);
+                for (symbol, _exch, series_id, _conflict, _grade) in recs {
+                    let fund_active = series_id
+                        .as_ref()
+                        .is_some_and(|sid| active_mf_series.contains(&(cand.cik.clone(), sid.clone())));
+                    match sec_filings::evaluate_form25_delisting(
+                        &cand,
+                        &xml,
+                        symbol,
+                        series_id.as_deref(),
+                        is_investment,
+                        equity_count,
+                        latest_listing,
+                        &active_exchanges,
+                        fund_active,
+                        public_evidence_url.clone(),
+                    ) {
+                        Ok(ev) => {
+                            report.form25_verified += 1;
+                            evidences.push(ev);
+                        }
+                        Err(Form25EvaluationReject::NonEquityClass) => {
+                            report.form25_rejected_non_equity += 1;
+                        }
+                        Err(_) => {
+                            report.form25_rejected_other += 1;
+                        }
                     }
                 }
-            }
-        } else if matches!(cand.form.as_str(), "CERT" | "8-A12B") {
-            let form_enum = if cand.form == "CERT" {
-                FilingForm::Cert
-            } else {
-                FilingForm::EightA12B
-            };
-            for (symbol, exch, series_id, _conflict, _grade) in recs {
-                match sec_filings::extract_explicit_first_trading_date(
-                    &cand.primary_document,
-                    &doc_bytes,
-                    cand.filing_date,
-                    Some(symbol),
-                ) {
-                    Ok(valid_from) => {
-                        report.valid_from_explicit_verified += 1;
-                        evidences.push(SecFilingLifecycleEvidence {
-                            cik: cand.cik.clone(),
-                            symbol: Some(symbol.clone()),
-                            series_id: series_id.clone(),
-                            exchange: Some(exch.clone()),
-                            valid_from: Some(valid_from),
-                            valid_to: None,
-                            form: form_enum.clone(),
-                            evidence_url: public_evidence_url.clone(),
-                        });
-                    }
-                    Err(FirstTradingDateSkip::PdfNotParsed) => {
-                        report.cert_pdf_skipped += 1;
-                        report.valid_from_kept_provisional += 1;
-                    }
-                    Err(_) => {
-                        report.valid_from_kept_provisional += 1;
+            } else if matches!(cand.form.as_str(), "CERT" | "8-A12B") {
+                let form_enum = if cand.form == "CERT" {
+                    FilingForm::Cert
+                } else {
+                    FilingForm::EightA12B
+                };
+                for (symbol, exch, series_id, _conflict, _grade) in recs {
+                    match sec_filings::extract_explicit_first_trading_date(
+                        &cand.primary_document,
+                        &doc_bytes,
+                        cand.filing_date,
+                        Some(symbol),
+                        Some(exch),
+                        series_id.is_none(),
+                    ) {
+                        Ok(explicit) => {
+                            report.valid_from_explicit_verified += 1;
+                            evidences.push(SecFilingLifecycleEvidence {
+                                cik: cand.cik.clone(),
+                                symbol: Some(symbol.clone()),
+                                series_id: series_id.clone(),
+                                exchange: explicit
+                                    .exchange
+                                    .map(str::to_owned)
+                                    .or_else(|| Some(exch.clone())),
+                                valid_from: Some(explicit.date),
+                                valid_to: None,
+                                form: form_enum.clone(),
+                                evidence_url: public_evidence_url.clone(),
+                            });
+                        }
+                        Err(FirstTradingDateSkip::PdfNotParsed) => {
+                            report.cert_pdf_skipped += 1;
+                            report.valid_from_kept_provisional += 1;
+                        }
+                        Err(_) => {
+                            report.valid_from_kept_provisional += 1;
+                        }
                     }
                 }
             }
@@ -1583,6 +1712,8 @@ pub(crate) async fn sync_submissions_and_apply_from(
     }
     state.pending_candidates = remaining_candidates;
 
+    // Phase D: Always apply already-verified evidences and persist state even
+    // when a later request triggered rate-limit / server / transport backoff.
     if !evidences.is_empty() {
         let dir_for_apply = directory.clone();
         report.apply = tokio::task::spawn_blocking(move || {
@@ -1598,29 +1729,51 @@ pub(crate) async fn sync_submissions_and_apply_from(
         "schema_version": 1,
         "recorded_at_utc": Utc::now().to_rfc3339(),
         "report": &report,
+        "deferred": deferred_error.is_some(),
     });
     storage::publish(&diag_path, &serde_json::to_vec(&diag)?, gate.gid)?;
+    if let Some(err) = deferred_error {
+        return Err(err);
+    }
     Ok(report)
 }
 
-fn active_exchange_map_from_snapshot(directory: &Path) -> HashMap<String, BTreeSet<String>> {
+fn active_snapshot_membership(
+    directory: &Path,
+) -> (HashMap<String, BTreeSet<String>>, HashSet<(String, String)>) {
     let Ok(snapshot) = SecTickerSnapshot::load(directory) else {
-        return HashMap::new();
+        return (HashMap::new(), HashSet::new());
     };
-    let Ok((fields, rows)) = listing(&snapshot.exchange, &["cik", "ticker", "exchange"]) else {
-        return HashMap::new();
-    };
-    let (cik_col, exch_col) = (column(fields, "cik"), column(fields, "exchange"));
-    let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for row in rows.iter().filter_map(Value::as_array) {
-        let Some(cik) = numeric_cik(&row[cik_col]) else {
-            continue;
-        };
-        if let Some(exch) = mapped_exchange(row[exch_col].as_str()) {
-            out.entry(cik).or_default().insert(exch.to_owned());
+    let mut exchanges: HashMap<String, BTreeSet<String>> = HashMap::new();
+    if let Ok((fields, rows)) = listing(&snapshot.exchange, &["cik", "ticker", "exchange"]) {
+        let (cik_col, exch_col) = (column(fields, "cik"), column(fields, "exchange"));
+        for row in rows.iter().filter_map(Value::as_array) {
+            let Some(cik) = numeric_cik(&row[cik_col]) else {
+                continue;
+            };
+            if let Some(exch) = mapped_exchange(row[exch_col].as_str()) {
+                exchanges.entry(cik).or_default().insert(exch.to_owned());
+            }
         }
     }
-    out
+    let mut mf_series: HashSet<(String, String)> = HashSet::new();
+    if let Ok((fields, rows)) = listing(&snapshot.funds, &["cik", "seriesId", "classId", "symbol"])
+    {
+        let (cik_col, series_col, class_col, sym_col) = (
+            column(fields, "cik"),
+            column(fields, "seriesId"),
+            column(fields, "classId"),
+            column(fields, "symbol"),
+        );
+        for row in rows.iter().filter_map(Value::as_array) {
+            if let Ok((cik, series_id, _, _)) =
+                classify_fund_row(row, cik_col, series_col, class_col, sym_col)
+            {
+                mf_series.insert((cik, series_id));
+            }
+        }
+    }
+    (exchanges, mf_series)
 }
 
 fn recovery_required(state: &Map<String, Value>) -> bool {
