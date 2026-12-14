@@ -357,6 +357,12 @@ fn retry_store_busy<T>(
     f()
 }
 
+/// Read-only: one `ReadView` with the same bounded `[10, 20, 40]` ms busy retry
+/// the batch checker uses (summary incremental gate).
+pub(crate) fn open_read_view_with_retry(owner: &std::sync::Arc<StoreHandle>) -> Result<ReadView> {
+    Ok(retry_store_busy(true, || owner.try_read_view())?)
+}
+
 const VERIFIED_RECEIPT_CACHE_CAPACITY: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

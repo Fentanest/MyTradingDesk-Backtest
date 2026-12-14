@@ -82,13 +82,22 @@ thread_local! {
     static CANONICAL_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANONICAL_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+/// Per canonical root (so parallel tests and `spawn_blocking` workers agree):
+/// shifts only the racy-clean clock sampled by the summary.
+#[cfg(test)]
+static TEST_STAMP_NOW_OFFSETS: LazyLock<Mutex<HashMap<String, i64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Per canonical root: (dirty verified, reused) of the last summary run.
+#[cfg(test)]
+static SUMMARY_COUNTS: LazyLock<Mutex<HashMap<String, (usize, usize)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 pub(crate) const BATCH_LIMIT: usize = 20;
 pub(crate) const REFETCH_CONCURRENCY: usize = 1;
 pub(crate) const REFETCH_COOLDOWN_SECONDS: i64 = 60;
 const KIS_HASH: &str = "kis-raw-row-strings-v1";
 const JSON_HASH: &str = "provider-json-row-v1";
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum FileStamp {
     Missing,
     Present {
@@ -118,6 +127,27 @@ impl FileStamp {
             #[cfg(unix)]
             changed: (metadata.ctime(), metadata.ctime_nsec()),
         })
+    }
+
+    /// Racy-clean guard (git "racy" rule): a file modified or changed within one
+    /// second of `verified_at` may still be rewritten inside the same timestamp
+    /// tick with the same length, so its stamp is never evidence of its bytes.
+    fn racy(&self, verified_at: i64) -> bool {
+        let Self::Present { modified, #[cfg(unix)] changed, .. } = self else {
+            return false;
+        };
+        let modified_secs = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(i64::MAX);
+        if modified_secs >= verified_at - 1 {
+            return true;
+        }
+        #[cfg(unix)]
+        if changed.0 >= verified_at - 1 {
+            return true;
+        }
+        false
     }
 }
 
@@ -1590,7 +1620,8 @@ pub(crate) fn list(root: &str, f: &Filter) -> Result<Value> {
         json!({"schema_version":2,"revision":doc.revision,"approval_revision":doc.approval_revision,"total":items.len(),"page":page,"page_size":size,"items":view}),
     )
 }
-type SummaryFlightKey = (SummaryCacheKey, u64, u64);
+/// Last field: true = full verification (`summary`), false = incremental (HTTP).
+type SummaryFlightKey = (SummaryCacheKey, u64, u64, bool);
 type SummaryFlightOutcome = std::result::Result<Value, Arc<anyhow::Error>>;
 #[derive(Default)]
 struct SummaryFlight {
@@ -1695,12 +1726,31 @@ fn singleflight_summary(
     result
 }
 
+/// Full verification of every coordinate (never reads the incremental table);
+/// on success it records the verified witnesses so the next HTTP request hits.
 pub(crate) fn summary(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
+    summary_run(root, f, now, true)
+}
+
+pub(crate) fn summary_for_http(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
+    summary_run(root, f, now, false)
+}
+
+fn summary_run(root: &str, f: &Filter, now: DateTime<Utc>, full: bool) -> Result<Value> {
     validate_filter(f)?;
-    let doc = load_cached(root)?;
+    let verified_at = stamp_now_unix_secs(root);
+    let snapshot = load_cached_incremental(root, verified_at, now, full)?;
+    let doc = snapshot.0.clone();
     let cache_key = SummaryCacheKey::new(root, f);
-    let flight_key = (cache_key.clone(), doc.revision, doc.approval_revision);
-    match singleflight_summary(flight_key, || compute_summary(root, &doc, f, now)) {
+    let flight_key = (cache_key.clone(), doc.revision, doc.approval_revision, full);
+    let outcome = singleflight_summary(flight_key, || {
+        compute_summary_incremental(root, &doc, f, now, verified_at, &snapshot, full)
+    });
+    finish_summary(cache_key, outcome)
+}
+
+fn finish_summary(cache_key: SummaryCacheKey, outcome: SummaryFlightOutcome) -> Result<Value> {
+    match outcome {
         Ok(value) => {
             if let Ok(mut cache) = LAST_CONFIRMED_SUMMARY.lock() {
                 if cache.len() >= LAST_CONFIRMED_SUMMARY_CAPACITY && !cache.contains_key(&cache_key)
@@ -1757,14 +1807,59 @@ pub(crate) fn spawn_startup_warmup(root: String) {
     });
 }
 
-fn compute_summary(root: &str, doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
+/// Distinct `(path, period)` coordinates of the filtered items with a known
+/// bucket, ordered by metadata bucket then path so one scan walks the 256
+/// metadata pages sequentially instead of jumping by random item id.
+struct CoordWork {
+    path: PathBuf,
+    period: String,
+    bucket_hex: String,
+    wanted: BTreeSet<String>,
+}
+
+fn metadata_bucket_hex(root: &str, path: &Path) -> String {
+    crate::candle_wal::coordinate(root, path)
+        .map(|c| crate::series_ledger_store::format::sha(c.as_bytes())[..2].to_owned())
+        .unwrap_or_else(|_| "00".to_owned())
+}
+
+fn collect_coords(root: &str, doc: &Snapshot, f: &Filter) -> Result<Vec<CoordWork>> {
+    let mut map: HashMap<(PathBuf, String), CoordWork> = HashMap::new();
+    for i in doc.items.values().filter(|i| matches(i, f)) {
+        let Some(wanted) = bucket(&i.observation)? else {
+            continue;
+        };
+        let path = canonical_path(root, &i.observation)?;
+        let key = (path.clone(), i.observation.period.clone());
+        map.entry(key)
+            .or_insert_with(|| CoordWork {
+                bucket_hex: metadata_bucket_hex(root, &path),
+                path,
+                period: i.observation.period.clone(),
+                wanted: BTreeSet::new(),
+            })
+            .wanted
+            .insert(wanted);
+    }
+    let mut work: Vec<_> = map.into_values().collect();
+    work.sort_by(|a, b| (&a.bucket_hex, &a.path).cmp(&(&b.bucket_hex, &b.path)));
+    Ok(work)
+}
+
+fn aggregate_summary(
+    doc: &Snapshot,
+    f: &Filter,
+    now: DateTime<Utc>,
+    last_full_verified_at: &str,
+    mut present_of: impl FnMut(&Observation) -> Result<Option<bool>>,
+    root: &str,
+) -> Result<Value> {
     let (mut unhandled, mut approved, mut resolved, mut old, mut ug, mut ag, mut unknown) =
         (0, 0, 0, 0, 0, 0, 0);
     let mut unhandled_keys = BTreeSet::new();
     let mut approved_keys = BTreeSet::new();
-    let mut lookup = CanonicalLookup::default();
     for i in doc.items.values().filter(|i| matches(i, f)) {
-        let present = lookup.present(root, &i.observation)?;
+        let present = present_of(&i.observation)?;
         match i.status {
             Status::DetectedUnhandled => {
                 unhandled += 1;
@@ -1812,7 +1907,7 @@ fn compute_summary(root: &str, doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -
     ag += approved_keys.difference(&unhandled_keys).count();
     let rechecks = recheck_summary(root, doc, f, now)?;
     Ok(
-        json!({"schema_version":2,"revision":doc.revision,"approval_revision":doc.approval_revision,"checked_at":time(now),"unhandled_count":unhandled,"approved_excluded_count":approved,"resolved_count":resolved,"old_unhandled_count":old,"unhandled_gap_count":ug,"approved_excluded_gap_count":ag,"unknown_gap_count":unknown,"refetch":rechecks}),
+        json!({"schema_version":2,"revision":doc.revision,"approval_revision":doc.approval_revision,"checked_at":time(now),"unhandled_count":unhandled,"approved_excluded_count":approved,"resolved_count":resolved,"old_unhandled_count":old,"unhandled_gap_count":ug,"approved_excluded_gap_count":ag,"unknown_gap_count":unknown,"refetch":rechecks,"last_full_verified_at":last_full_verified_at,"full_verify_interval_seconds":SUMMARY_FULL_VERIFY_INTERVAL_SECS}),
     )
 }
 fn recheck_summary(root: &str, doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -> Result<RecheckSummary> {
@@ -1936,4 +2031,539 @@ pub(crate) fn neighbors(root: &str, item: &Item) -> Result<Value> {
         .map(view)
         .collect();
     Ok(json!({"id":item.id,"before":before,"after":after}))
+}
+
+// ---------------------------------------------------------------------------
+// BT #129 incremental summary (HTTP only).
+//
+// `summary_for_http` may skip the SHA-256 re-read of a coordinate only while
+// every witness below is unchanged AND the last full verification is younger
+// than `SUMMARY_FULL_VERIFY_INTERVAL_SECS`. Every other reader (backtest,
+// benchmark, `candle_csv::read`, `check_readable`, ingestion, recovery, `list`,
+// `detail`, `summary`) keeps its full SHA-256 verification.
+// ---------------------------------------------------------------------------
+pub(crate) const SUMMARY_FULL_VERIFY_INTERVAL_SECS: i64 = 300;
+const VERIFIED_SUMMARY_COORDS_CAPACITY: usize = 16_384;
+const PARALLEL_VERIFY_THRESHOLD: usize = 128;
+static PARALLEL_SUMMARY_SCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn stamp_now_unix_secs(_root: &str) -> i64 {
+    let real = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    #[cfg(test)]
+    let real = real
+        + TEST_STAMP_NOW_OFFSETS
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&canonical_root_string(_root)).copied())
+            .unwrap_or(0);
+    real
+}
+
+fn full_verify_expired(full_verified_at_unix_secs: i64, now: DateTime<Utc>) -> bool {
+    let age = now.timestamp() - full_verified_at_unix_secs;
+    !(0..SUMMARY_FULL_VERIFY_INTERVAL_SECS).contains(&age)
+}
+
+type SummaryCoordKey = (String, String, String);
+
+#[derive(Clone)]
+struct SummaryCoordEntry {
+    ledger_epoch: String,
+    bucket_page_sha256: Option<String>,
+    payload_ref: Option<String>,
+    eligibility_digest: Option<String>,
+    commit_seq: u64,
+    csv_stamp: FileStamp,
+    wal_stamp: FileStamp,
+    payload_stamp: FileStamp,
+    /// False when any stamp was racy-clean at verification: never reusable.
+    trusted: bool,
+    full_verified_at_unix_secs: i64,
+    full_verified_at: String,
+    checked_buckets: HashSet<String>,
+    present_buckets: HashSet<String>,
+}
+
+static VERIFIED_SUMMARY_COORDS: LazyLock<Mutex<HashMap<SummaryCoordKey, SummaryCoordEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn evict_summary_coord(key: &SummaryCoordKey) {
+    if let Ok(mut map) = VERIFIED_SUMMARY_COORDS.lock() {
+        map.remove(key);
+    }
+}
+
+struct SnapshotWitness {
+    state: FileStamp,
+    migration: FileStamp,
+    trusted: bool,
+    doc: Arc<Snapshot>,
+    full_verified_at_unix_secs: i64,
+    full_verified_at: String,
+}
+static SNAPSHOT_WITNESS: LazyLock<Mutex<HashMap<String, SnapshotWitness>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn canonical_root_string(root: &str) -> String {
+    std::fs::canonicalize(root)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| root.to_owned())
+}
+
+/// `state.json` / `migration.json` are re-read and re-hashed only when their
+/// stamps changed, were racy-clean, or the 300 s full verification came due.
+/// `force` (full `summary`) never reuses a witness but still records one.
+type SnapshotVerified = (Arc<Snapshot>, i64, String);
+fn load_cached_incremental(
+    root: &str,
+    verified_at: i64,
+    now: DateTime<Utc>,
+    force: bool,
+) -> Result<SnapshotVerified> {
+    let key = canonical_root_string(root);
+    let state = FileStamp::read(&path(root)).context("badrow_state_unavailable")?;
+    let migration = FileStamp::read(&marker(root))?;
+    if let Some(w) = SNAPSHOT_WITNESS
+        .lock()
+        .map_err(|_| anyhow!("badrow_lock_unavailable"))?
+        .get(&key)
+    {
+        if !force
+            && w.trusted
+            && w.state == state
+            && w.migration == migration
+            && !full_verify_expired(w.full_verified_at_unix_secs, now)
+        {
+            return Ok((w.doc.clone(), w.full_verified_at_unix_secs, w.full_verified_at.clone()));
+        }
+    }
+    let doc = match load_cached(root) {
+        Ok(doc) => doc,
+        Err(error) => {
+            if let Ok(mut map) = SNAPSHOT_WITNESS.lock() {
+                map.remove(&key);
+            }
+            return Err(error);
+        }
+    };
+    let stable = FileStamp::read(&path(root))? == state && FileStamp::read(&marker(root))? == migration;
+    let full_verified_at = time(now);
+    if stable {
+        let trusted = !state.racy(verified_at) && !migration.racy(verified_at);
+        SNAPSHOT_WITNESS
+            .lock()
+            .map_err(|_| anyhow!("badrow_lock_unavailable"))?
+            .insert(
+                key,
+                SnapshotWitness {
+                    state,
+                    migration,
+                    trusted,
+                    doc: doc.clone(),
+                    full_verified_at_unix_secs: now.timestamp(),
+                    full_verified_at: full_verified_at.clone(),
+                },
+            );
+    }
+    Ok((doc, now.timestamp(), full_verified_at))
+}
+
+/// Everything sampled before a coordinate is (re)verified. A change in any of
+/// it during verification means the result is returned but never recorded.
+struct PreState {
+    ledger_epoch: String,
+    page_sha: Option<String>,
+    payload_ref: Option<String>,
+    eligibility_digest: Option<String>,
+    payload_path: Option<PathBuf>,
+    commit_active: usize,
+    commit_seq: u64,
+    csv: FileStamp,
+    wal: FileStamp,
+    payload: FileStamp,
+}
+
+struct DirtyJob<'a> {
+    key: SummaryCoordKey,
+    work: &'a CoordWork,
+    wal: PathBuf,
+    pre: PreState,
+    carry: Option<SummaryCoordEntry>,
+}
+
+enum Presence {
+    Full(Arc<HashSet<String>>),
+    Subset(HashSet<String>),
+}
+
+struct VerifyCtx {
+    owner: Option<Arc<crate::series_ledger_store::StoreHandle>>,
+    verified_at: i64,
+    now: DateTime<Utc>,
+    now_str: String,
+}
+
+fn ledger_epoch_and_page(view: &crate::series_ledger_store::ReadView, c: &str) -> (String, Option<String>) {
+    let Some(root) = view.root() else {
+        return (String::new(), None);
+    };
+    let page = usize::from_str_radix(&crate::series_ledger_store::format::sha(c.as_bytes())[..2], 16)
+        .ok()
+        .and_then(|i| root.pages.get(i))
+        .map(|p| p.sha256.clone());
+    (root.ledger_epoch.clone(), page)
+}
+
+fn entry_witness(
+    view: &crate::series_ledger_store::ReadView,
+    c: &str,
+) -> Result<(Option<String>, Option<String>)> {
+    let Some(entry) = view.metadata_entry_scan(c)? else {
+        return Ok((None, None));
+    };
+    let digest = crate::series_ledger_store::format::sha(&crate::series_ledger_store::format::encode(
+        &entry.eligibility,
+    )?);
+    Ok((Some(entry.payload_ref), Some(digest)))
+}
+
+fn payload_path(root: &str, payload_ref: &str) -> PathBuf {
+    Path::new(root)
+        .join(crate::series_ledger_store::paths::NAMESPACE)
+        .join(payload_ref)
+}
+
+fn record_verified_coord(
+    job: &DirtyJob<'_>,
+    ctx: &VerifyCtx,
+    buckets: &HashSet<String>,
+) -> Result<()> {
+    let pre = &job.pre;
+    let payload_now = match &pre.payload_path {
+        Some(p) => FileStamp::read(p)?,
+        None => FileStamp::Missing,
+    };
+    let (active, seq) = ctx
+        .owner
+        .as_ref()
+        .map_or((0, 0), |o| o.active_commit_state(&job.work_c()));
+    if FileStamp::read(&job.work.path)? != pre.csv
+        || FileStamp::read(&job.wal)? != pre.wal
+        || payload_now != pre.payload
+        || pre.commit_active != 0
+        || active != 0
+        || seq != pre.commit_seq
+    {
+        return Ok(());
+    }
+    let mut checked = job.carry.as_ref().map(|c| c.checked_buckets.clone()).unwrap_or_default();
+    checked.extend(job.work.wanted.iter().cloned());
+    let present = checked.iter().filter(|b| buckets.contains(*b)).cloned().collect();
+    let entry = SummaryCoordEntry {
+        ledger_epoch: pre.ledger_epoch.clone(),
+        bucket_page_sha256: pre.page_sha.clone(),
+        payload_ref: pre.payload_ref.clone(),
+        eligibility_digest: pre.eligibility_digest.clone(),
+        commit_seq: pre.commit_seq,
+        trusted: !pre.csv.racy(ctx.verified_at)
+            && !pre.wal.racy(ctx.verified_at)
+            && !pre.payload.racy(ctx.verified_at),
+        csv_stamp: pre.csv.clone(),
+        wal_stamp: pre.wal.clone(),
+        payload_stamp: pre.payload.clone(),
+        full_verified_at_unix_secs: ctx.now.timestamp(),
+        full_verified_at: ctx.now_str.clone(),
+        checked_buckets: checked,
+        present_buckets: present,
+    };
+    let mut map = VERIFIED_SUMMARY_COORDS
+        .lock()
+        .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
+    if map.len() >= VERIFIED_SUMMARY_COORDS_CAPACITY && !map.contains_key(&job.key) {
+        map.clear();
+    }
+    map.insert(job.key.clone(), entry);
+    Ok(())
+}
+
+impl DirtyJob<'_> {
+    fn work_c(&self) -> String {
+        self.key.1.clone()
+    }
+}
+
+/// Full (pre-existing) verification of one coordinate; recording happens only
+/// after it passed. Any failure evicts the coordinate before propagating.
+fn verify_dirty_job(
+    lookup: &mut CanonicalLookup,
+    job: &DirtyJob<'_>,
+    ctx: &VerifyCtx,
+) -> Result<Arc<HashSet<String>>> {
+    let result = lookup
+        .canonical_buckets_with_retry(&(job.work.path.clone(), job.work.period.clone()))
+        .and_then(|buckets| record_verified_coord(job, ctx, &buckets).map(|()| buckets));
+    if result.is_err() {
+        evict_summary_coord(&job.key);
+    }
+    result
+}
+
+fn parallel_verify_threads() -> usize {
+    (std::thread::available_parallelism().map_or(1, |n| n.get()) / 4).clamp(1, 3)
+}
+
+struct ParallelScanGuard;
+impl Drop for ParallelScanGuard {
+    fn drop(&mut self) {
+        PARALLEL_SUMMARY_SCAN.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn compute_summary_incremental(
+    root: &str,
+    doc: &Snapshot,
+    f: &Filter,
+    now: DateTime<Utc>,
+    verified_at: i64,
+    snapshot: &SnapshotVerified,
+    full_mode: bool,
+) -> Result<Value> {
+    use crate::series_ledger_store::{ErrorKind as StoreErrorKind, StoreHandle, StoreSelection};
+    let work = collect_coords(root, doc, f)?;
+    let canonical_root = canonical_root_string(root);
+    let now_str = time(now);
+
+    // Gate that runs on every call and never consults the reuse table.
+    let owner = match StoreHandle::for_registered_root(Path::new(root)) {
+        Ok(owner) => Some(owner),
+        Err(e)
+            if e.kind == StoreErrorKind::OwnerMismatch && e.detail == "root is not registered" =>
+        {
+            None
+        }
+        Err(e) if e.is_not_found() => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut view = None;
+    if let Some(owner) = &owner {
+        owner.check_startup_write()?;
+        if !work.is_empty() {
+            view = Some(match crate::candle_wal::open_read_view_with_retry(owner) {
+                Ok(v) => v,
+                Err(e) if is_transient_wal_contention(&e) => {
+                    return Err(e.context(CanonicalTransientContention(
+                        "canonical_transient_contention".into(),
+                    )))
+                }
+                Err(e) => return Err(e),
+            });
+        }
+    }
+    let ctx = VerifyCtx { owner: owner.clone(), verified_at, now, now_str };
+
+    let mut presence: HashMap<(PathBuf, String), (Presence, i64, String)> = HashMap::new();
+    let mut dirty: Vec<DirtyJob<'_>> = Vec::new();
+    for w in &work {
+        let c = crate::candle_wal::coordinate(root, &w.path)?;
+        let key: SummaryCoordKey = (canonical_root.clone(), c.clone(), w.period.clone());
+        let gate = (|| -> Result<()> {
+            crate::candle_store::period_reset::check_ready(root, &c)?;
+            if let Some(owner) = &owner {
+                let seq0 = owner.coordinate_commit_seq(&c);
+                let busy0 = owner.is_commit_active(&c) || owner.coordinate_projection_busy(&c);
+                if owner.projection_pending(&c) {
+                    if busy0
+                        || owner.is_commit_active(&c)
+                        || owner.coordinate_projection_busy(&c)
+                        || owner.coordinate_commit_seq(&c) != seq0
+                    {
+                        return Err(anyhow::Error::new(CanonicalTransientContention(
+                            format!("recovery_pending: {c}"),
+                        )));
+                    }
+                    anyhow::bail!("recovery_pending: {c}");
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = gate {
+            evict_summary_coord(&key);
+            return Err(e);
+        }
+        let wal = crate::candle_wal::wal_path(root, &c);
+        let csv = FileStamp::read(&w.path)?;
+        let wal_stamp = FileStamp::read(&wal)?;
+        let (commit_active, commit_seq) =
+            owner.as_ref().map_or((0, 0), |o| o.active_commit_state(&c));
+        let (epoch, page_sha) = match view.as_ref().filter(|v| v.selection() == StoreSelection::New) {
+            Some(v) => ledger_epoch_and_page(v, &c),
+            None => (String::new(), None),
+        };
+        let cached = if full_mode { None } else { VERIFIED_SUMMARY_COORDS
+            .lock()
+            .map_err(|_| anyhow!("badrow_lock_unavailable"))?
+            .get(&key)
+            .cloned() };
+        let mut carry = None;
+        if let Some(e) = cached {
+            let witness_ok = e.trusted
+                && !full_verify_expired(e.full_verified_at_unix_secs, now)
+                && commit_active == 0
+                && commit_seq == e.commit_seq
+                && e.ledger_epoch == epoch
+                && e.csv_stamp == csv
+                && e.wal_stamp == wal_stamp;
+            if witness_ok {
+                let ledger_same = if page_sha == e.bucket_page_sha256 {
+                    true
+                } else if let Some(v) = view.as_ref().filter(|v| v.selection() == StoreSelection::New) {
+                    let (pr, ed) = entry_witness(v, &c)?;
+                    pr == e.payload_ref && ed == e.eligibility_digest
+                } else {
+                    false
+                };
+                let payload_same = match &e.payload_ref {
+                    Some(pr) => FileStamp::read(&payload_path(root, pr))? == e.payload_stamp,
+                    None => true,
+                };
+                if ledger_same && payload_same {
+                    if w.wanted.iter().all(|b| e.checked_buckets.contains(b)) {
+                        presence.insert(
+                            (w.path.clone(), w.period.clone()),
+                            (
+                                Presence::Subset(e.present_buckets),
+                                e.full_verified_at_unix_secs,
+                                e.full_verified_at,
+                            ),
+                        );
+                        continue;
+                    }
+                    carry = Some(e);
+                }
+            }
+        }
+        let (payload_ref, eligibility_digest) =
+            match view.as_ref().filter(|v| v.selection() == StoreSelection::New) {
+                Some(v) => entry_witness(v, &c)?,
+                None => (None, None),
+            };
+        let payload_path = payload_ref.as_deref().map(|pr| payload_path(root, pr));
+        let payload = match &payload_path {
+            Some(p) => FileStamp::read(p)?,
+            None => FileStamp::Missing,
+        };
+        dirty.push(DirtyJob {
+            key,
+            work: w,
+            wal,
+            pre: PreState {
+                ledger_epoch: epoch,
+                page_sha,
+                payload_ref,
+                eligibility_digest,
+                payload_path,
+                commit_active,
+                commit_seq,
+                csv,
+                wal: wal_stamp,
+                payload,
+            },
+            carry,
+        });
+    }
+    #[cfg(test)]
+    {
+        if let Ok(mut m) = SUMMARY_COUNTS.lock() {
+            m.insert(canonical_root.clone(), (dirty.len(), presence.len()));
+        }
+    }
+
+    let full = (ctx.now.timestamp(), ctx.now_str.clone());
+    let threads = parallel_verify_threads();
+    let parallel = !full_mode
+        && dirty.len() >= PARALLEL_VERIFY_THRESHOLD
+        && threads > 1
+        && PARALLEL_SUMMARY_SCAN
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok();
+    let verified: Vec<Arc<HashSet<String>>> = if parallel {
+        let _guard = ParallelScanGuard;
+        drop(view.take());
+        let chunk = dirty.len().div_ceil(threads);
+        let results: Vec<Result<Vec<Arc<HashSet<String>>>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = dirty
+                .chunks(chunk)
+                .map(|jobs| {
+                    let ctx = &ctx;
+                    scope.spawn(move || -> Result<Vec<Arc<HashSet<String>>>> {
+                        let mut lookup = CanonicalLookup::default();
+                        jobs.iter().map(|job| verify_dirty_job(&mut lookup, job, ctx)).collect()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(anyhow!("summary_worker_panicked"))))
+                .collect()
+        });
+        let mut all = Vec::with_capacity(dirty.len());
+        for r in results {
+            all.extend(r?);
+        }
+        all
+    } else {
+        let mut lookup = CanonicalLookup::default();
+        if let (Some(owner), Some(view)) = (owner.clone(), view.take()) {
+            lookup.views.insert(
+                root.to_owned(),
+                crate::candle_wal::RootReadView::Registered { owner, view: Box::new(view) },
+            );
+        }
+        dirty
+            .iter()
+            .map(|job| verify_dirty_job(&mut lookup, job, &ctx))
+            .collect::<Result<_>>()?
+    };
+    for (job, buckets) in dirty.iter().zip(verified) {
+        presence.insert(
+            (job.work.path.clone(), job.work.period.clone()),
+            (Presence::Full(buckets), full.0, full.1.clone()),
+        );
+    }
+
+    // The snapshot (state.json / migration.json) is always a candidate.
+    let oldest = presence
+        .values()
+        .map(|(_, secs, s)| (*secs, s))
+        .chain(std::iter::once((snapshot.1, &snapshot.2)))
+        .min_by_key(|(secs, _)| *secs)
+        .map(|(_, s)| s.clone())
+        .unwrap_or_default();
+    aggregate_summary(
+        doc,
+        f,
+        now,
+        &oldest,
+        |o| {
+            let Some(wanted) = bucket(o)? else {
+                return Ok(None);
+            };
+            let found = presence
+                .get(&(canonical_path(root, o)?, o.period.clone()))
+                .context("summary_coordinate_unverified")?;
+            Ok(Some(match &found.0 {
+                Presence::Full(set) => set.contains(&wanted),
+                Presence::Subset(set) => set.contains(&wanted),
+            }))
+        },
+        root,
+    )
 }
