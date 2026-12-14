@@ -97,7 +97,7 @@ def lean_protect_ledger_path(risk, strategy=None):
         return "risk.reentry_cooldown"
     if risk.get("max_scale_in_count") is not None:
         return "risk.max_scale_in_count"
-    # R2 확장(포트폴리오 위험 한도·atr_risk 사이징): 실행은 R3/R5a 라서 LEAN 은 거부한다.
+    # R2 확장(포트폴리오 위험 한도·atr_risk 사이징): 실행은 Rust 공유 현금 원장(R3)뿐이라 LEAN 은 거부한다.
     for key in ("max_open_positions", "daily_loss_limit_pct", "max_drawdown_limit_pct", "min_cash_reserve_pct"):
         if risk.get(key) is not None:
             return f"risk.{key}"
@@ -110,7 +110,27 @@ def lean_protect_ledger_path(risk, strategy=None):
     return None
 
 
+# 공유 현금 원장이 있어야 지킬 수 있는 포트폴리오 위험 규칙(R3). LEAN 은 종목별 독립 슬리브라 같은 판단을 보장하지 못해
+# 별도 정본 코드(LEAN_PORTFOLIO_RISK_UNSUPPORTED)로 거절한다.
+PORTFOLIO_RISK_PATHS = frozenset({
+    "risk.max_open_positions",
+    "risk.daily_loss_limit_pct",
+    "risk.max_drawdown_limit_pct",
+    "risk.min_cash_reserve_pct",
+    "risk.volatility_target",
+    "strategy.position_sizing.basis",
+    "request.portfolio_allocation",
+})
+
+
+def portfolio_risk_refusal(path):
+    return (f"LEAN_PORTFOLIO_RISK_UNSUPPORTED: {path}; 포트폴리오 위험 한도·공유 현금 배분·ATR 위험 사이징은 "
+            "LEAN 에서 같은 판단을 보장하지 못합니다. 이 전략은 Rust 재생 엔진으로 실행하세요.")
+
+
 def protect_ledger_refusal(path):
+    if path in PORTFOLIO_RISK_PATHS:
+        return portfolio_risk_refusal(path)
     return (f"LEAN_PROTECT_LEDGER_UNSUPPORTED: {path}; 고점 추적 청산 확장·수익 보호·강세장 판정·"
             "종목별 하루 매수 횟수는 LEAN 에서 같은 수량·횟수를 보장하지 못합니다. "
             "이 전략은 Rust 재생 엔진으로 실행하세요.")

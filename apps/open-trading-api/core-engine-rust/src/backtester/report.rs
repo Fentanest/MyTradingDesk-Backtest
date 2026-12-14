@@ -243,6 +243,10 @@ pub struct BacktestResult {
     pub(crate) preroll_diagnostics: Vec<crate::c1_preparation::preparation::PrerollDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_gaps: Option<super::provider_gaps::ProviderGaps>,
+    /// R3: 포트폴리오 위험 규칙(보유 종목 수·손실 한도·현금 유보·변동성 목표·ATR 사이징)이 켜진 실행의
+    /// 서킷브레이커 발동·차단 요약. 꺼진 실행의 결과 JSON 은 그대로다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub portfolio_risk_summary: Option<super::portfolio_risk::PortfolioRiskSummary>,
 }
 
 pub fn compare(

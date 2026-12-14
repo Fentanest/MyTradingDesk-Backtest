@@ -153,6 +153,10 @@ def validate_lean_market_context(request: BacktestRunRequest) -> None:
             f"request.fill_model={fill_model}; "
             "LEAN 은 캔들 종가 체결만 지원합니다. 실행 방식에서 캔들 재생을 선택해 주세요."
         )
+    if request.portfolio_allocation == "shared_cash":
+        from kis_backtest.core.risk_policy import portfolio_risk_refusal
+
+        raise LeanBacktestError(portfolio_risk_refusal("request.portfolio_allocation=shared_cash"))
     if request.portfolio_allocation != "equal_static":
         raise LeanBacktestError(
             "LEAN_MARKET_CONTEXT_UNSUPPORTED: "

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-import warnings
 from pathlib import Path
 
 import pandas as pd
@@ -43,13 +42,31 @@ def test_order_fee_extracted_and_utc_timestamp():
     assert trades[0]["commission"] == 3.0
 
 
-def test_position_sizer_deprecated():
-    from kis_backtest.strategies.risk.position_sizer import PositionSizer
+def test_legacy_position_sizer_is_removed_and_real_atr_volatility_sizing_is_declared():
+    """BT #81 R3: 가짜 켈리 상수의 미사용 레거시 모듈을 지우고, 실제 `atr_risk`·`volatility_target` 이 대신한다."""
+    import importlib
 
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter("always")
-        PositionSizer()
-    assert any(issubclass(x.category, DeprecationWarning) for x in w)
+    import kis_backtest
+    import yaml
+    from kis_backtest.file import normalization as normalization
+    from kis_backtest.file.schema import KisStrategyFile
+    from lean_backend.strategy_support import validate_lean_document
+
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("kis_backtest.strategies.risk.position_sizer")
+    assert not hasattr(kis_backtest, "PositionSizer") and not hasattr(kis_backtest, "SizingMethod")
+
+    entry = {"logic": "AND", "conditions": [{"indicator": "close", "operator": "greater_than", "value": 1}]}
+    document = {
+        "version": "1.2", "metadata": {"name": "atr"},
+        "strategy": {"id": "atr", "entry": entry, "exit": entry,
+                     "position_sizing": {"basis": "atr_risk", "value": 1, "atr_period": 14, "atr_multiplier": 2}},
+        "risk": {"volatility_target": {"enabled": True, "target_annual_pct": 15, "lookback_bars": 20, "max_scale": 1}},
+    }
+    normalization.normalize_document(document)
+    KisStrategyFile.model_validate(document)  # 스키마는 실제 ATR·변동성 사이징을 받아들인다.
+    with pytest.raises(ValueError, match="LEAN_PORTFOLIO_RISK_UNSUPPORTED"):
+        validate_lean_document(yaml.safe_dump(document))  # LEAN 은 같은 판단을 보장하지 못해 명시 거절한다.
 
 
 def _payload(**extra):

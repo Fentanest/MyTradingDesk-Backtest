@@ -109,11 +109,11 @@ async fn list_handler(
 ) -> Reply {
     blocking(move || list(&s.data_root, &f)).await
 }
-async fn summary_handler(
+pub(super) async fn summary_handler(
     State(s): State<Arc<crate::state::EngineState>>,
     Query(f): Query<Filter>,
 ) -> Reply {
-    blocking(move || summary(&s.data_root, &f, Utc::now())).await
+    blocking(move || summary_for_http(&s.data_root, &f, Utc::now())).await
 }
 fn item(root: &str, id: &str) -> Result<Item> {
     ensure!(digest(id), "item_not_found");

@@ -1,0 +1,167 @@
+{
+ "comment": "BT #81 R3: Go gateway(자동 라우팅)와 Python LEAN(명시 거절)이 같은 입력에서 같은 판단을 해야 한다. backtest_routing_test.go 와 test_r3_portfolio_risk_lean_boundary.py 가 함께 읽는다. go_rust = engine 이 비었거나 rust 일 때 Rust 로 간다(engine=lean 은 LEAN 으로 보내 LEAN 이 정본 코드로 거절). lean_rejects = LEAN 이 LEAN_PORTFOLIO_RISK_UNSUPPORTED 로 거절한다.",
+ "cases": [
+  {
+   "name": "plain equal_static",
+   "portfolio_allocation": null,
+   "engine": "",
+   "go_rust": false,
+   "lean_rejects": false
+  },
+  {
+   "name": "shared_cash auto",
+   "portfolio_allocation": "shared_cash",
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true
+  },
+  {
+   "name": "shared_cash engine=lean",
+   "portfolio_allocation": "shared_cash",
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": true
+  },
+  {
+   "name": "shared_cash engine=rust",
+   "portfolio_allocation": "shared_cash",
+   "engine": "rust",
+   "go_rust": true,
+   "lean_rejects": true
+  },
+  {
+   "name": "max_open_positions",
+   "portfolio_allocation": null,
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "max_open_positions": 2
+   }
+  },
+  {
+   "name": "daily_loss_limit_pct",
+   "portfolio_allocation": null,
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "daily_loss_limit_pct": 2
+   }
+  },
+  {
+   "name": "max_drawdown_limit_pct",
+   "portfolio_allocation": null,
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "max_drawdown_limit_pct": 10
+   }
+  },
+  {
+   "name": "min_cash_reserve_pct",
+   "portfolio_allocation": null,
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "min_cash_reserve_pct": 10
+   }
+  },
+  {
+   "name": "min_cash_reserve_pct zero is still a limit",
+   "portfolio_allocation": null,
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "min_cash_reserve_pct": 0
+   }
+  },
+  {
+   "name": "volatility_target enabled",
+   "portfolio_allocation": null,
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "volatility_target": {
+     "enabled": true,
+     "target_annual_pct": 15,
+     "lookback_bars": 20,
+     "max_scale": 1
+    }
+   }
+  },
+  {
+   "name": "volatility_target disabled",
+   "portfolio_allocation": null,
+   "engine": "",
+   "go_rust": false,
+   "lean_rejects": false,
+   "risk": {
+    "volatility_target": {
+     "enabled": false
+    }
+   }
+  },
+  {
+   "name": "atr_risk sizing",
+   "portfolio_allocation": null,
+   "engine": "",
+   "go_rust": true,
+   "lean_rejects": true,
+   "position_sizing": {
+    "basis": "atr_risk",
+    "value": 1,
+    "atr_period": 14,
+    "atr_multiplier": 2
+   }
+  },
+  {
+   "name": "equity_pct sizing",
+   "portfolio_allocation": null,
+   "engine": "",
+   "go_rust": false,
+   "lean_rejects": false,
+   "position_sizing": {
+    "basis": "equity_pct",
+    "value": 10
+   }
+  },
+  {
+   "name": "max_open_positions engine=lean",
+   "portfolio_allocation": null,
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": true,
+   "risk": {
+    "max_open_positions": 2
+   }
+  },
+  {
+   "name": "atr_risk sizing engine=lean",
+   "portfolio_allocation": null,
+   "engine": "lean",
+   "go_rust": false,
+   "lean_rejects": true,
+   "position_sizing": {
+    "basis": "atr_risk",
+    "value": 1,
+    "atr_period": 14,
+    "atr_multiplier": 2
+   }
+  },
+  {
+   "name": "max_open_positions engine=rust",
+   "portfolio_allocation": null,
+   "engine": "rust",
+   "go_rust": true,
+   "lean_rejects": true,
+   "risk": {
+    "max_open_positions": 2
+   }
+  }
+ ]
+}

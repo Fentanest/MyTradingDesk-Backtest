@@ -94,6 +94,7 @@ fn resolve_sell_shares(size: GraphOrderSize, holding: i64, base: i64) -> i64 {
 ///   fixed_cash  V  →  floor(V ÷ 주당비용)
 ///   fixed_qty   V  →  V
 ///   risk_pct    N  →  floor(총자산 × N/100 ÷ (주당비용 × 손절% / 100))
+///   atr_risk    N  →  floor(총자산 × N/100 ÷ (ATR × 배수))        (R3, 직전 확정 봉 Wilder ATR)
 ///
 /// `주당비용` 은 체결가 + 수수료다(`unit_cost`). 원종가로 재면 실제로는 그
 /// 금액을 못 산다.
@@ -109,11 +110,16 @@ fn resolve_strategy_sizing(
     affordable: i64,
     stop_loss_pct: Option<f64>,
     stop_loss_atr_per_share: Option<f64>,
+    atr_risk_atr: Option<f64>,
 ) -> i64 {
     if unit_cost <= 0.0 || affordable <= 0 {
         return 0;
     }
     let qty = match rule {
+        // 총자산 × 위험% ÷ (ATR × 배수). ATR 이 없거나 0 이하면 0 — 고정 수량·전액으로 폴백하지 않는다.
+        PositionSizingRule::AtrRisk { risk_pct, atr_multiplier, .. } => {
+            portfolio_risk::atr_risk_qty(atr_risk_atr, equity, risk_pct, atr_multiplier) as f64
+        }
         PositionSizingRule::EquityPct(pct) => (equity * pct / 100.0 / unit_cost).floor(),
         PositionSizingRule::CashPct(pct) => (cash * pct / 100.0 / unit_cost).floor(),
         PositionSizingRule::FixedCash(cash) => (cash / unit_cost).floor(),
@@ -206,6 +212,7 @@ fn book_fill(
     (quantity > 0).then(|| (quantity as i64, notional / quantity as f64))
 }
 
+use super::portfolio_risk::{self, BlockCounts, BuyGate, PortfolioRiskSummary, RiskLedger};
 use super::{
     metrics::{
         candle_time_key_for_market, curve_epoch_key, legacy_naive_time_keys, percent_change, round2, round4, trade_time_string_for_market,
@@ -225,6 +232,8 @@ pub(crate) struct SymbolStats {
     pub missing_book_snapshot_signals: usize,
     /// 종료 시점 잔여 보유 포지션(없으면 `None`).
     pub open_position: Option<OpenPositionSummary>,
+    /// R3 포트폴리오 위험 규칙이 이 종목의 매수를 막거나 줄인 건수.
+    pub risk: BlockCounts,
     #[cfg(test)]
     pub trace: Vec<serde_json::Value>,
 }
@@ -246,6 +255,15 @@ pub(super) enum StepOutcome {
     Stepped,
 }
 
+/// 지연 체결 모델에서 대기 주문을 처리하는 순서. 공유 현금 원장은 매도(`Sells`) → 서킷브레이커 갱신 →
+/// 매수(`Buys`) 로 나눠 부르고, 독립 슬리브는 한 번에(`Both`) 처리한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenSide {
+    Both,
+    Sells,
+    Buys,
+}
+
 /// 현재 처리 중인 봉의 정보. 같은 봉의 일반 체결 뒤 리밸런싱이 이어질 때
 /// 참여율 상한을 기체결 수량만큼 줄이기 위해(I5) 보관한다.
 #[derive(Debug, Clone)]
@@ -255,6 +273,8 @@ struct BarState {
     candle_day: String,
     local_minutes: Option<u32>,
     filled_qty: i64,
+    /// `intraday_hl` 장중 보호 청산 판정을 이 봉에서 이미 수행했는지(`OpenSide::Sells`→`Buys` 중복 방지).
+    ran_intraday_exit: bool,
 }
 
 /// `next_bar_open`/`intraday_hl`: 신호 봉에서 정해 다음 봉 시가에 체결하는 대기 주문.
@@ -358,6 +378,12 @@ pub(super) struct SymbolSim<'a> {
     pending: Option<OrderIntent>,
     /// O1: 전략 단위 지정가·스톱 대기 주문(최대 1건). 마지막 봉의 주문은 체결되지 않는다.
     strategy_order: Option<PendingStrategyOrder>,
+    /// 공유 현금 원장의 2패스에서 매도 단계 뒤(Pass 2)로 미룬 현재 봉 종가 매수 신호.
+    held_buy: Option<OrderIntent>,
+    /// 현재 봉의 가용 시각(보호·사실 자료·세션 평가의 시계).
+    settled_at: i64,
+    /// R3: 매수 직전에 원장이 정해 주는 포트폴리오 상태. 위험 규칙이 꺼져 있으면 `None`.
+    buy_gate: Option<BuyGate>,
 }
 
 /// 호가 매수 최대 체결 가능 수량. `book_fill` 총액이 현금을 넘으면 주문을 버리지
@@ -482,6 +508,9 @@ impl<'a> SymbolSim<'a> {
             last_ts: 0,
             pending: None,
             strategy_order: None,
+            held_buy: None,
+            settled_at: 0,
+            buy_gate: None,
         }
     }
 
@@ -865,6 +894,22 @@ impl<'a> SymbolSim<'a> {
                 };
                 let fill = ledger_price(reference_price, scale) as f64 / scale as f64;
                 let unit_cost = fill * (1.0 + req.commission_rate_for(symbol)?);
+                // R3: 공유 현금 원장이 건 포트폴리오 위험 게이트. 서킷브레이커 발동 중에는 신규 진입·추가 매수를
+                // 모두 막고(D539 — 매도는 이 분기에 오지 않는다), 보유 종목 수 한도는 미보유 종목의 신규 진입에만 건다.
+                let policy = graph_plan.map(|plan| &plan.risk.policy);
+                let gate = self.buy_gate;
+                if let Some(gate) = gate {
+                    if gate.entries_blocked {
+                        self.stats.risk.circuit_breaker += 1;
+                        return Ok(());
+                    }
+                    if self.position_qty == 0
+                        && policy.and_then(|p| p.max_open_positions).is_some_and(|limit| gate.open_positions >= limit)
+                    {
+                        self.stats.risk.max_open_positions += 1;
+                        return Ok(());
+                    }
+                }
                 let affordable = if unit_cost > 0.0 {
                     (*cash / unit_cost).floor() as i64
                 } else {
@@ -872,26 +917,44 @@ impl<'a> SymbolSim<'a> {
                 };
                 let base = episode_base_qty(&self.row, affordable);
                 let equity = *cash + self.position_qty as f64 * px + others_value;
+                let vol_target = policy.and_then(|p| p.volatility_target);
+                // 변동성 목표는 기본 사이징 수량에 곱하는 사후 스케일러다. 현금 한도(`affordable`)로 먼저 깎은
+                // 수량에 곱하면 목표보다 더 줄어들므로, 기본 수량은 한도 없이 구하고 아래에서 현금 상한을 건다.
+                let sizing_cap = if vol_target.is_some() && affordable > 0 { i64::MAX } else { affordable };
                 // 단계별 사이징(scale_in/scale_out)이 있으면 그쪽이 더 구체적이라
                 // 우선한다. 없을 때만 전략 기본값을 쓴다.
                 let mut qty = if graph_size == GraphOrderSize::Full {
                     match strategy_sizing {
-                        Some(rule) => resolve_strategy_sizing(
-                            rule,
-                            equity,
-                            *cash,
-                            unit_cost,
-                            affordable,
-                            strategy_stop_loss_pct,
-                            strategy_stop_loss_atr.and_then(|rule| {
-                                crate::graph_runtime::state::latest_atr(history, rule.period)
-                                    .map(|atr| atr * rule.multiplier)
-                            }).or_else(|| strategy_stop_loss_atr.map(|_| 0.0)),
-                        ),
+                        Some(rule) => {
+                            let atr_risk_atr = match rule {
+                                PositionSizingRule::AtrRisk { atr_period, .. } => {
+                                    crate::graph_runtime::state::latest_atr(history, atr_period)
+                                }
+                                _ => None,
+                            };
+                            let sized = resolve_strategy_sizing(
+                                rule,
+                                equity,
+                                *cash,
+                                unit_cost,
+                                sizing_cap,
+                                strategy_stop_loss_pct,
+                                strategy_stop_loss_atr.and_then(|rule| {
+                                    crate::graph_runtime::state::latest_atr(history, rule.period)
+                                        .map(|atr| atr * rule.multiplier)
+                                }).or_else(|| strategy_stop_loss_atr.map(|_| 0.0)),
+                                atr_risk_atr,
+                            );
+                            if sized == 0 && matches!(rule, PositionSizingRule::AtrRisk { .. }) {
+                                self.stats.risk.sizing_fail_closed += 1;
+                            }
+                            sized
+                        }
                         None => {
-                            let mut shares = resolve_buy_shares(graph_size, affordable, base, self.position_qty);
+                            let mut shares = resolve_buy_shares(graph_size, sizing_cap, base, self.position_qty);
                             // 공유 현금에서 첫 종목이 현금 전부를 독식하지 않도록 종목당
-                            // 목표 평가액(총자산 ÷ 종목 수)까지만 신규 진입한다.
+                            // 목표 평가액(총자산 ÷ 슬롯 수)까지만 신규 진입한다. 슬롯 수는 원장이 정한다
+                            // (공유 현금은 `max_open_positions` 와 종목 수 중 작은 쪽, 리밸런싱은 종목 수).
                             if let Some(ctx) = shared.filter(|_| unit_cost > 0.0) {
                                 let sleeve = equity / ctx.symbol_count.max(1) as f64;
                                 let room = (sleeve - self.position_qty as f64 * px).max(0.0);
@@ -901,14 +964,41 @@ impl<'a> SymbolSim<'a> {
                         }
                     }
                 } else {
-                    resolve_buy_shares(graph_size, affordable, base, self.position_qty)
+                    resolve_buy_shares(graph_size, sizing_cap, base, self.position_qty)
                 };
-                if let Some(cap) = graph_plan.and_then(|p| p.risk.policy.max_position_size) {
+                if let (Some(target), true) = (vol_target, qty > 0) {
+                    // 직전 확정 종가로 잰 실현 변동성이 목표보다 높으면 줄인다. 자료 부족·0 분산·연환산 불가는
+                    // 원래 수량으로 되돌리지 않고 진입을 막는다.
+                    let closes: Vec<f64> = history[history.len().saturating_sub(target.lookback_bars + 1)..]
+                        .iter()
+                        .map(|c| c.close)
+                        .collect();
+                    let bars_per_year = portfolio_risk::bars_per_year(self.candle_interval, req.stream_minutes_per_day());
+                    qty = match portfolio_risk::volatility_scale(&closes, &target, bars_per_year) {
+                        Some(scale) => (qty as f64 * scale).floor() as i64,
+                        None => 0,
+                    };
+                    if qty <= 0 {
+                        self.stats.risk.sizing_fail_closed += 1;
+                    }
+                }
+                qty = qty.min(affordable);
+                if let Some(cap) = policy.and_then(|p| p.max_position_size) {
                     let remaining = (equity * cap - self.position_qty as f64 * px).max(0.0);
                     qty = qty.min((remaining / unit_cost).floor().max(0.0) as i64);
                 }
+                // 최소 현금 유보: 총자산 기준 유보선을 넘겨 쓰지 못하게 수수료 포함 단가로 상한을 건다.
+                let mut cash_limit = *cash;
+                if let Some(gate) = gate.filter(|gate| gate.reserve_cash > 0.0) {
+                    cash_limit = (*cash - gate.reserve_cash).max(0.0);
+                    let spendable_qty = if unit_cost > 0.0 { (cash_limit / unit_cost).floor() as i64 } else { 0 };
+                    if qty > spendable_qty {
+                        qty = spendable_qty;
+                        self.stats.risk.min_cash_reserve += 1;
+                    }
+                }
                 if qty > 0 {
-                    if let Some((qty, price)) = self.finalize_buy(bar, qty, *cash, reference_price)? {
+                    if let Some((qty, price)) = self.finalize_buy(bar, qty, cash_limit, reference_price)? {
                         let reason = intent.reason.clone();
                         self.apply_buy(bar, qty, price, &reason, &intent.post_fill, cash, true)?;
                     }
@@ -1169,19 +1259,29 @@ impl<'a> SymbolSim<'a> {
         Ok(())
     }
 
-    /// 한 봉을 처리한다. `shared` 가 있으면 공유 현금 포트폴리오 문맥(총자산 기준
-    /// 사이징, `Full` 진입의 종목당 상한)을 쓰고, 없으면 독립 슬리브 문맥이다.
-    pub(super) fn step(
-        &mut self,
-        index: usize,
-        cash: &mut f64,
-        shared: Option<SharedContext>,
-    ) -> Result<StepOutcome, String> {
+    fn is_deferred(&self) -> bool {
+        matches!(self.req.fill_model.as_str(), "next_bar_open" | "intraday_hl")
+    }
+
+    fn has_open_phase(&self) -> bool {
+        self.is_deferred() || self.strategy_order.is_some()
+    }
+
+    pub(super) fn set_buy_gate(&mut self, gate: Option<BuyGate>) {
+        self.buy_gate = gate;
+    }
+
+    pub(super) fn mark_close(&mut self) {
+        if let Some(candle) = self.candles.get(self.cur_index) {
+            self.last_close = candle.close.max(0.0);
+        }
+    }
+
+    /// 봉 하나를 맞이할 준비: 취소·상장폐지·워밍업을 걸러내고 현재 봉 상태를 만든다.
+    /// 거래는 아직 하지 않는다(공유 현금 원장이 종목마다 단계별로 호출한다).
+    pub(super) fn prepare_bar(&mut self, index: usize) -> Result<StepOutcome, String> {
         let candles = self.candles;
-        let symbol = self.symbol;
         let req = self.req;
-        let candle_interval = self.candle_interval;
-        let scale = self.scale;
         if req.cancel_token.as_ref().is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(super::BACKTEST_CANCELLED.to_string());
         }
@@ -1189,7 +1289,7 @@ impl<'a> SymbolSim<'a> {
         let close = candle.close.max(0.0);
         let candle_day = self.candle_day_of(candle.ts)?;
         self.bar = None;
-        let book = self.book_at(candle.ts);
+        self.held_buy = None;
         if self
             .terminal_day
             .as_deref()
@@ -1204,13 +1304,161 @@ impl<'a> SymbolSim<'a> {
         if candle.ts < self.signal_start_ts {
             return Ok(StepOutcome::Skipped);
         }
-        self.last_close = close;
         self.cur_index = index;
         self.last_ts = candle.ts;
+        // ROAD-DATA-3/LOOP-4: the availability timestamp is the only admission
+        // clock. Later revisions and future news/fundamentals remain invisible.
+        let settled_at = req
+            .bar_settlements
+            .get(&candle.ts)
+            .copied()
+            .map(Ok)
+            .unwrap_or_else(|| super::data_loader::bar_available_at(req, candle.ts))?;
+        self.settled_at = settled_at;
+        // U8: domestic stored minutes use interval-end labels; US minutes use
+        // interval-start labels. Both clocks use the bar end, without calendar proof.
+        let local_minutes = self
+            .session_definition
+            .and_then(|definition| definition.local_minutes(settled_at).ok());
+        let submission_date = super::data_loader::bar_trading_date(req, candle.ts)?;
+        if submission_date != self.daily_date {
+            self.daily_date = submission_date;
+            self.daily_buys = 0;
+        }
+        self.bar = Some(BarState { candle, close, candle_day, local_minutes, filled_qty: 0, ran_intraday_exit: false });
+        Ok(StepOutcome::Stepped)
+    }
+
+    /// 이 봉 시가에 체결할 대기 주문·전략 지정가/스톱 주문(`O1`)과 `intraday_hl` 보호 청산 판정.
+    /// `side` 는 공유 현금 원장이 매도(`Sells`)를 먼저, 대기 매수(`Buys`)를 나중에 처리하려고 나눈다.
+    /// 대기 매수가 있는 종목의 장중 청산은 매수 체결 뒤에 한 번만 판정한다(체결 뒤 평균단가 기준).
+    pub(super) fn open_fills(
+        &mut self,
+        cash: &mut f64,
+        shared: Option<SharedContext>,
+        side: OpenSide,
+    ) -> Result<(), String> {
+        if !self.has_open_phase() {
+            return Ok(());
+        }
+        let Some(mut bar) = self.bar.take() else { return Ok(()) };
+        let candles = self.candles;
+        let candle = bar.candle;
+        let history_before = &candles[..self.cur_index];
         let others_value = shared.map_or(0.0, |ctx| ctx.others_value);
-        let strategy_sizing = self.graph_plan.and_then(|plan| plan.position_sizing);
-        let strategy_stop_loss_pct = self.graph_plan.and_then(|plan| plan.risk.stop_loss_pct);
-        let strategy_stop_loss_atr = self.graph_plan.and_then(|plan| plan.risk.stop_loss_atr);
+        let run_sells = matches!(side, OpenSide::Both | OpenSide::Sells);
+        let run_buys = matches!(side, OpenSide::Both | OpenSide::Buys);
+        let pending_buy = matches!(self.pending.as_ref().map(|order| &order.action), Some(Action::Buy));
+        let strategy_order_buy = matches!(self.strategy_order.as_ref().map(|order| &order.intent.action), Some(Action::Buy));
+        if run_sells {
+            // O1 + B1: intraday_hl 에서 이미 보유 중이고 대기 전략 주문이 있으면,
+            // 보호 청산(손절 우선)을 먼저 판정하고 포지션이 닫히면 대기 주문을 폐기한다.
+            if self.req.fill_model == "intraday_hl" && self.position_qty > 0 && self.strategy_order.is_some() {
+                crate::graph_runtime::state::sync_account_equity(
+                    &mut self.row,
+                    Some(*cash + self.position_qty as f64 * candle.open + others_value),
+                );
+                self.intraday_exit(&mut bar, history_before, cash)?;
+                bar.ran_intraday_exit = true;
+                if self.position_qty == 0 {
+                    self.strategy_order = None;
+                }
+            }
+            // O1: 대기 전략 매도는 매수 단계(Pass 2) 전에 처리해 슬롯·현금을 회수한다.
+            if !strategy_order_buy {
+                if let Some(order) = self.strategy_order.take() {
+                    self.try_fill_strategy_order(&mut bar, order, history_before, cash, others_value, shared)?;
+                }
+            }
+            if self.is_deferred() && !pending_buy {
+                if let Some(order) = self.pending.take() {
+                    self.fill_pending(&mut bar, order, history_before, cash, others_value, shared)?;
+                }
+                if self.req.fill_model == "intraday_hl" && !bar.ran_intraday_exit && !strategy_order_buy {
+                    if self.position_qty > 0 {
+                        crate::graph_runtime::state::sync_account_equity(
+                            &mut self.row,
+                            Some(*cash + self.position_qty as f64 * candle.open + others_value),
+                        );
+                    }
+                    self.intraday_exit(&mut bar, history_before, cash)?;
+                    bar.ran_intraday_exit = true;
+                }
+            }
+        }
+        if run_buys {
+            let held_before_buy = self.position_qty > 0;
+            // O1: 대기 전략 매수는 R3 buy_gate 가 설정된 매수 단계에서 고저 터치를 판정한다.
+            if strategy_order_buy {
+                if let Some(order) = self.strategy_order.take() {
+                    self.try_fill_strategy_order(&mut bar, order, history_before, cash, others_value, shared)?;
+                }
+            }
+            // 장중 지정가·스톱으로 방금 진입한 봉에서는 시가(candle.open)가 이미 진입 전 과거이므로
+            // intraday_hl 의 시가 갭·동봉 고저 청산을 적용하지 않는다(시간 역전 체결 방지).
+            let strategy_order_fresh_entry = !held_before_buy && self.position_qty > 0;
+            if self.is_deferred() && pending_buy {
+                if let Some(order) = self.pending.take() {
+                    self.fill_pending(&mut bar, order, history_before, cash, others_value, shared)?;
+                }
+            }
+            if self.req.fill_model == "intraday_hl" && !bar.ran_intraday_exit && !strategy_order_fresh_entry {
+                // equity_pct 손절·R배수 익절의 분모는 이 봉 시가 기준 총자산이어야 한다
+                // (진입 봉은 아직 한 번도 동기화되지 않았고, 보유 봉은 전일 종가 값이다).
+                if self.position_qty > 0 {
+                    crate::graph_runtime::state::sync_account_equity(
+                        &mut self.row,
+                        Some(*cash + self.position_qty as f64 * candle.open + others_value),
+                    );
+                }
+                self.intraday_exit(&mut bar, history_before, cash)?;
+                bar.ran_intraday_exit = true;
+            }
+        }
+        self.bar = Some(bar);
+        Ok(())
+    }
+
+    /// 한 봉을 처리한다(독립 슬리브·단일 종목·시험용). `shared` 가 있으면 공유 현금 포트폴리오 문맥(총자산 기준
+    /// 사이징, `Full` 진입의 종목당 상한)을 쓰고, 없으면 독립 슬리브 문맥이다.
+    pub(super) fn step(
+        &mut self,
+        index: usize,
+        cash: &mut f64,
+        shared: Option<SharedContext>,
+    ) -> Result<StepOutcome, String> {
+        let outcome = self.prepare_bar(index)?;
+        if outcome != StepOutcome::Stepped {
+            return Ok(outcome);
+        }
+        self.open_fills(cash, shared, OpenSide::Both)?;
+        self.mark_close();
+        self.evaluate(cash, shared, false)?;
+        Ok(StepOutcome::Stepped)
+    }
+
+    /// 현재 봉의 신호를 평가하고 매도·지연 주문·(`hold_buys` 가 아니면) 매수를 처리한다.
+    /// `hold_buys` 이면 종가 매수 신호는 `execute_held_buy`(Pass 2)로 미룬다.
+    pub(super) fn evaluate(
+        &mut self,
+        cash: &mut f64,
+        shared: Option<SharedContext>,
+        hold_buys: bool,
+    ) -> Result<(), String> {
+        let Some(mut bar) = self.bar.take() else { return Ok(()) };
+        let candles = self.candles;
+        let symbol = self.symbol;
+        let req = self.req;
+        let candle_interval = self.candle_interval;
+        let scale = self.scale;
+        let index = self.cur_index;
+        let candle = bar.candle;
+        let close = bar.close;
+        let candle_day = bar.candle_day.clone();
+        let local_minutes = bar.local_minutes;
+        let settled_at = self.settled_at;
+        let book = self.book_at(candle.ts);
+        let others_value = shared.map_or(0.0, |ctx| ctx.others_value);
         // 신호가 난 봉의 종가에 체결한다 — LEAN 과 같은 타이밍이다.
         //
         // 한때 "확정 종가를 보고 그 종가에 사는 건 look-ahead" 라고 보고 한 봉 뒤로
@@ -1222,69 +1470,8 @@ impl<'a> SymbolSim<'a> {
         // 확정 전에 주문해야 하므로 낙관 편향은 남는다 — 그건 두 엔진 공통이라
         // 비교에는 영향이 없다.
         let history = &candles[..=index];
-        // ROAD-DATA-3/LOOP-4: the availability timestamp is the only admission
-        // clock. Later revisions and future news/fundamentals remain invisible.
-        let settled_at = req
-            .bar_settlements
-            .get(&candle.ts)
-            .copied()
-            .map(Ok)
-            .unwrap_or_else(|| super::data_loader::bar_available_at(req, candle.ts))?;
         let fundamentals = crate::backtester::point_in_time_features(self.feature_rows, settled_at);
-        // U8: domestic stored minutes use interval-end labels; US minutes use
-        // interval-start labels. Both clocks use the bar end, without calendar proof.
-        let local_minutes = self
-            .session_definition
-            .and_then(|definition| definition.local_minutes(settled_at).ok());
-        let submission_date = super::data_loader::bar_trading_date(req, candle.ts)?;
-        if submission_date != self.daily_date {
-            self.daily_date = submission_date;
-            self.daily_buys = 0;
-        }
-        let mut bar = BarState { candle, close, candle_day: candle_day.clone(), local_minutes, filled_qty: 0 };
-        // BT #80 B1: 지연 체결 모델. 이전 봉 신호는 이 봉 시가에 체결하고(`next_bar_open`·
-        // `intraday_hl`), `intraday_hl` 은 방금 시가에 진입한 봉을 포함해 이 봉의 고저로
-        // 보호 청산·익절을 즉시 판정한다. 고점 갱신보다 먼저 해야 같은 봉 고가를 쓰지 않는다.
-        let deferred = matches!(req.fill_model.as_str(), "next_bar_open" | "intraday_hl");
-        let history_before = &candles[..index];
-        let held_before_bar = self.position_qty > 0;
-        let mut ran_intraday_exit = false;
-        // O1 + B1: intraday_hl 에서 이미 보유 중이고 대기 전략 주문이 있으면,
-        // 보호 청산(손절 우선)을 먼저 판정하고 포지션이 닫히면 대기 주문을 폐기한다.
-        if req.fill_model == "intraday_hl" && held_before_bar && self.strategy_order.is_some() {
-            crate::graph_runtime::state::sync_account_equity(
-                &mut self.row,
-                Some(*cash + self.position_qty as f64 * candle.open + others_value),
-            );
-            self.intraday_exit(&mut bar, history_before, cash)?;
-            ran_intraday_exit = true;
-            if self.position_qty == 0 {
-                self.strategy_order = None;
-            }
-        }
-        // O1: 전략 지정가·스톱은 신규 신호 평가 전에, 신호 다음 봉부터 이 봉의 고저로 판정한다.
-        if let Some(order) = self.strategy_order.take() {
-            self.try_fill_strategy_order(&mut bar, order, history_before, cash, others_value, shared)?;
-        }
-        // 장중 지정가·스톱으로 방금 진입한 봉에서는 시가(candle.open)가 이미 진입 전 과거이므로
-        // intraday_hl 의 시가 갭·동봉 고저 청산을 적용하지 않는다(시간 역전 체결 방지).
-        let strategy_order_fresh_entry = !held_before_bar && self.position_qty > 0;
-        if deferred {
-            if let Some(order) = self.pending.take() {
-                self.fill_pending(&mut bar, order, history_before, cash, others_value, shared)?;
-            }
-            if req.fill_model == "intraday_hl" && !ran_intraday_exit && !strategy_order_fresh_entry {
-                // equity_pct 손절·R배수 익절의 분모는 이 봉 시가 기준 총자산이어야 한다
-                // (진입 봉은 아직 한 번도 동기화되지 않았고, 보유 봉은 전일 종가 값이다).
-                if self.position_qty > 0 {
-                    crate::graph_runtime::state::sync_account_equity(
-                        &mut self.row,
-                        Some(*cash + self.position_qty as f64 * candle.open + others_value),
-                    );
-                }
-                self.intraday_exit(&mut bar, history_before, cash)?;
-            }
-        }
+        let deferred = self.is_deferred();
         if self.position_qty > 0 {
             // U3: the in-position peak advances from the completed bar's high.
             let bar_high = if candle.high.is_finite() { candle.high.max(close) } else { close };
@@ -1549,7 +1736,12 @@ impl<'a> SymbolSim<'a> {
                 .map(|_| candle.open)
                 .unwrap_or(close);
             let mut intent = intent;
-            self.place_order(&mut bar, &mut intent, close, stop_reference, book, history, cash, others_value, shared)?;
+            if hold_buys && matches!(intent.action, Action::Buy) {
+                // 공유 현금 원장: 모든 종목의 매도가 끝난 뒤(Pass 2) 같은 종가로 체결한다.
+                self.held_buy = Some(intent);
+            } else {
+                self.place_order(&mut bar, &mut intent, close, stop_reference, book, history, cash, others_value, shared)?;
+            }
         }
         #[cfg(test)]
         {
@@ -1576,7 +1768,23 @@ impl<'a> SymbolSim<'a> {
         #[cfg(not(test))]
         let _ = blocked;
         self.bar = Some(bar);
-        Ok(StepOutcome::Stepped)
+        Ok(())
+    }
+
+    /// Pass 2: 매도 단계에서 미뤄 둔 현재 봉 종가 매수 신호를 체결한다. 서킷브레이커·보유 종목 수·현금 유보는
+    /// 호출 직전에 원장이 `set_buy_gate` 로 알려 준 값을 쓴다.
+    pub(super) fn execute_held_buy(&mut self, cash: &mut f64, shared: Option<SharedContext>) -> Result<(), String> {
+        let Some(mut intent) = self.held_buy.take() else { return Ok(()) };
+        let Some(mut bar) = self.bar.take() else { return Ok(()) };
+        let candles = self.candles;
+        let candle = candles[self.cur_index];
+        let close = candle.close.max(0.0);
+        let book = self.book_at(candle.ts);
+        let history = &candles[..=self.cur_index];
+        let others_value = shared.map_or(0.0, |ctx| ctx.others_value);
+        self.place_order(&mut bar, &mut intent, close, close, book, history, cash, others_value, shared)?;
+        self.bar = Some(bar);
+        Ok(())
     }
 
     /// 리밸런싱 대상 판정: 이 시각에 봉을 처리했고 아직 진행 중인 종목.
@@ -1651,6 +1859,11 @@ impl<'a> SymbolSim<'a> {
         if self.position_qty <= 0 || self.protect_state.latched || !self.entry_allowed || !self.order_window_open(ts) {
             return Ok(());
         }
+        // R3: 서킷브레이커가 발동 중이면 리밸런싱 매수도 막는다(매도는 위험 축소라 항상 허용).
+        if self.buy_gate.is_some_and(|gate| gate.entries_blocked) {
+            self.stats.risk.circuit_breaker += 1;
+            return Ok(());
+        }
         if self.terminal_day.as_deref().is_some_and(|terminal| bar.candle_day.as_str() >= terminal) {
             return Ok(());
         }
@@ -1692,10 +1905,19 @@ impl<'a> SymbolSim<'a> {
             let remaining = (total_equity * cap - self.position_qty as f64 * bar.close).max(0.0);
             qty = qty.min((remaining / unit_cost).floor().max(0.0) as i64);
         }
+        let mut cash_limit = *cash;
+        if let Some(gate) = self.buy_gate.filter(|gate| gate.reserve_cash > 0.0) {
+            cash_limit = (*cash - gate.reserve_cash).max(0.0);
+            let spendable_qty = (cash_limit / unit_cost).floor() as i64;
+            if qty > spendable_qty {
+                qty = spendable_qty;
+                self.stats.risk.min_cash_reserve += 1;
+            }
+        }
         if qty < 1 {
             return Ok(());
         }
-        if let Some((qty, price)) = self.finalize_buy(&bar, qty, *cash, reference_price)? {
+        if let Some((qty, price)) = self.finalize_buy(&bar, qty, cash_limit, reference_price)? {
             let none = BTreeMap::new();
             self.apply_buy(&mut bar, qty, price, "REBALANCE_BUY", &none, cash, false)?;
         }
@@ -1774,11 +1996,135 @@ pub(super) struct LedgerOutcome {
     /// `req.symbols` 순서의 종목별 통계.
     pub stats: Vec<SymbolStats>,
     pub audit: LedgerAudit,
+    /// 포트폴리오 위험 규칙이 켜진 실행에만 있는 진단(서킷브레이커 발동·차단 건수).
+    pub risk: Option<PortfolioRiskSummary>,
 }
 
-/// 모든 종목이 단일 현금 풀을 공유하는 통합 타임스텝 원장(`equal_rebalance`).
-/// 요청 구간 안 모든 종목 봉 시각의 합집합을 오름차순으로 돌고, 한 시각 안에서는
-/// `req.symbols` 순서로 종목을 평가한 뒤 리밸런싱 시점이면 2패스(매도 → 매수)를 한다.
+fn others_value(sims: &[SymbolSim<'_>], index: usize) -> f64 {
+    sims.iter()
+        .enumerate()
+        .filter(|(j, _)| *j != index)
+        .map(|(_, sim)| sim.position_qty as f64 * sim.last_close)
+        .sum()
+}
+
+fn marked_equity(sims: &[SymbolSim<'_>], cash_units: i128, scale: i64) -> f64 {
+    cash_units as f64 / scale as f64 + sims.iter().map(|sim| sim.position_qty as f64 * sim.last_close).sum::<f64>()
+}
+
+fn open_position_count(sims: &[SymbolSim<'_>]) -> usize {
+    sims.iter().filter(|sim| sim.position_qty > 0).count()
+}
+
+/// 공유 현금 원장이 종목 시뮬레이터에게 매수 직전 포트폴리오 상태(서킷브레이커·보유 종목 수·유보 현금)를 알린다.
+fn arm_buy_gate(sims: &mut [SymbolSim<'_>], index: usize, risk: Option<&RiskLedger>) {
+    let gate = risk.map(|ledger| ledger.gate(open_position_count(sims)));
+    sims[index].set_buy_gate(gate);
+}
+
+/// 한 타임스텝을 결정적 2패스로 처리한다(WTS 의 매도 → 매수 순서와 같다).
+///
+/// 1. (지연 체결 모델) 시가: 대기 매도 체결 → 서킷브레이커 갱신 → 대기 매수 체결.
+/// 2. 종가: 모든 종목의 신호 평가·청산·매도 체결(Pass 1) → 마크투마켓 평가액으로 서킷브레이커 갱신 →
+///    `req.symbols` 순서대로 신규 진입·추가 매수 체결(Pass 2). 매도로 비운 현금과 보유 슬롯은 같은 봉의
+///    Pass 2 에서 바로 쓴다.
+///
+/// `slots` 는 `Full` 진입의 종목당 평가액 상한(총자산 ÷ `slots`)이다.
+#[allow(clippy::too_many_arguments)]
+fn run_timestep(
+    sims: &mut [SymbolSim<'_>],
+    ts: i64,
+    cash_units: &mut i128,
+    slots: usize,
+    scale: i64,
+    is_us: bool,
+    candle_interval: CandleInterval,
+    mut risk: Option<&mut RiskLedger>,
+) -> Result<(), String> {
+    let n = sims.len();
+    let to_cash = |units: i128| units as f64 / scale as f64;
+    let mut active = Vec::with_capacity(n);
+    for i in 0..n {
+        let Some(index) = sims[i].index_at(ts) else { continue };
+        if sims[i].is_done() {
+            continue;
+        }
+        if sims[i].prepare_bar(index)? == StepOutcome::Stepped {
+            active.push(i);
+        }
+    }
+    let trading_date = match risk {
+        Some(_) => Some(portfolio_risk::session_trading_date(is_us, candle_interval, ts)?),
+        None => None,
+    };
+    let ctx = |sims: &[SymbolSim<'_>], i: usize| Some(SharedContext { others_value: others_value(sims, i), symbol_count: slots });
+    if sims.iter().any(|sim| sim.has_open_phase()) {
+        for &i in &active {
+            let mut cash = to_cash(*cash_units);
+            let shared = ctx(sims, i);
+            sims[i].open_fills(&mut cash, shared, OpenSide::Sells)?;
+            *cash_units += sims[i].take_cash_delta_units();
+        }
+        // 시가 시점의 평가액은 직전 확정 종가 기준이다(아직 이 봉 종가를 반영하지 않는다).
+        if let (Some(ledger), Some(date)) = (risk.as_deref_mut(), trading_date.as_deref()) {
+            let equity = marked_equity(sims, *cash_units, scale);
+            ledger.refresh(date, equity);
+            ledger.begin_buy_phase(equity);
+        }
+        for &i in &active {
+            arm_buy_gate(sims, i, risk.as_deref());
+            let mut cash = to_cash(*cash_units);
+            let shared = ctx(sims, i);
+            sims[i].open_fills(&mut cash, shared, OpenSide::Buys)?;
+            *cash_units += sims[i].take_cash_delta_units();
+        }
+    }
+    for &i in &active {
+        sims[i].mark_close();
+    }
+    // Pass 1: 신호 평가와 매도(보호·손절·익절·일반·상폐 청산). 종가 매수는 Pass 2 로 미룬다.
+    for &i in &active {
+        let mut cash = to_cash(*cash_units);
+        let shared = ctx(sims, i);
+        sims[i].evaluate(&mut cash, shared, true)?;
+        *cash_units += sims[i].take_cash_delta_units();
+    }
+    if let (Some(ledger), Some(date)) = (risk.as_deref_mut(), trading_date.as_deref()) {
+        let equity = marked_equity(sims, *cash_units, scale);
+        ledger.refresh(date, equity);
+        ledger.begin_buy_phase(equity);
+    }
+    // Pass 2: 종가 매수.
+    for &i in &active {
+        arm_buy_gate(sims, i, risk.as_deref());
+        let mut cash = to_cash(*cash_units);
+        let shared = ctx(sims, i);
+        sims[i].execute_held_buy(&mut cash, shared)?;
+        *cash_units += sims[i].take_cash_delta_units();
+    }
+    Ok(())
+}
+
+fn finish_risk(risk: Option<RiskLedger>, stats: &[SymbolStats]) -> Option<PortfolioRiskSummary> {
+    risk.map(|mut ledger| {
+        for stat in stats {
+            ledger.add_counts(&stat.risk);
+        }
+        ledger.summary
+    })
+}
+
+fn risk_ledger_for(graph_plan: Option<&RuntimeGraphPlan>, req: &RunRequest, scale: i64) -> Option<RiskLedger> {
+    graph_plan
+        .filter(|plan| plan.has_portfolio_risk_rules())
+        .map(|plan| RiskLedger::new(&plan.risk.policy, req.initial_capital, scale))
+}
+
+/// 모든 종목이 단일 현금 풀을 공유하는 통합 타임스텝 원장(`equal_rebalance`·`shared_cash`).
+/// 요청 구간 안 모든 종목 봉 시각의 합집합을 오름차순으로 돌고, 한 시각은 `run_timestep` 의 결정적 2패스
+/// (매도 → 서킷브레이커 갱신 → 매수, 종목 순서는 `req.symbols`)로 처리한다. `every` 가 `Some` 이면
+/// 리밸런싱 시점마다 매도 → 매수 2패스를 더 하고(`equal_rebalance`), `None` 이면 리밸런싱 없이 전략 신호로만
+/// 매매한다(`shared_cash`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_portfolio_ledger<'a>(
     req: &'a RunRequest,
@@ -1789,7 +2135,7 @@ pub(super) fn run_portfolio_ledger<'a>(
     contexts: &[Option<&'a RuntimeSeriesContext>],
     session_definition: Option<&'a crate::session_evaluation::SessionDefinition>,
     candle_interval: CandleInterval,
-    every: usize,
+    every: Option<usize>,
 ) -> Result<LedgerOutcome, String> {
     let scale = ledger_scale(req.is_us());
     let n = req.symbols.len();
@@ -1812,41 +2158,41 @@ pub(super) fn run_portfolio_ledger<'a>(
     let mut cash_units = initial_cash_units;
     let to_cash = |units: i128| units as f64 / scale as f64;
     let mut curve = BTreeMap::new();
+    let mut risk = risk_ledger_for(graph_plan, req, scale);
+    // 리밸런싱이 없는 공유 현금은 동시 보유 한도만큼의 슬롯으로 나눠 한 종목이 현금을 독식하지 못하게 한다.
+    // 리밸런싱은 종전대로 종목 수로 나눈다.
+    let slots = match every {
+        Some(_) => n,
+        None => graph_plan
+            .and_then(|plan| plan.risk.policy.max_open_positions)
+            .unwrap_or(n)
+            .clamp(1, n.max(1)),
+    };
     for (step_index, ts) in timeline.into_iter().enumerate() {
-        for i in 0..n {
-            let Some(index) = sims[i].index_at(ts) else { continue };
-            if sims[i].is_done() {
-                continue;
-            }
-            let others_value: f64 = sims
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| *j != i)
-                .map(|(_, sim)| sim.position_qty as f64 * sim.last_close)
-                .sum();
-            let mut cash = to_cash(cash_units);
-            sims[i].step(index, &mut cash, Some(SharedContext { others_value, symbol_count: n }))?;
-            cash_units += sims[i].take_cash_delta_units();
-        }
-        if step_index > 0 && step_index % every.max(1) == 0 && n > 0 {
-            let total_units = cash_units
-                + sims.iter().map(|sim| i128::from(sim.position_qty) * i128::from(sim.mark_units())).sum::<i128>();
-            let target_units = total_units / n as i128;
-            for i in 0..n {
-                let mut cash = to_cash(cash_units);
-                sims[i].rebalance_sell(ts, target_units, &mut cash)?;
-                cash_units += sims[i].take_cash_delta_units();
-            }
-            for i in 0..n {
-                let mut cash = to_cash(cash_units);
-                let total_equity = cash + sims.iter().map(|sim| sim.position_qty as f64 * sim.last_close).sum::<f64>();
-                sims[i].rebalance_buy(ts, target_units, &mut cash, total_equity)?;
-                cash_units += sims[i].take_cash_delta_units();
+        run_timestep(&mut sims, ts, &mut cash_units, slots, scale, req.is_us(), candle_interval, risk.as_mut())?;
+        if let Some(every) = every.filter(|_| step_index > 0 && n > 0) {
+            if step_index % every.max(1) == 0 {
+                let total_units = cash_units
+                    + sims.iter().map(|sim| i128::from(sim.position_qty) * i128::from(sim.mark_units())).sum::<i128>();
+                let target_units = total_units / n as i128;
+                for i in 0..n {
+                    let mut cash = to_cash(cash_units);
+                    sims[i].rebalance_sell(ts, target_units, &mut cash)?;
+                    cash_units += sims[i].take_cash_delta_units();
+                }
+                if let Some(ledger) = risk.as_mut() {
+                    ledger.begin_buy_phase(marked_equity(&sims, cash_units, scale));
+                }
+                for i in 0..n {
+                    arm_buy_gate(&mut sims, i, risk.as_ref());
+                    let mut cash = to_cash(cash_units);
+                    let total_equity = cash + sims.iter().map(|sim| sim.position_qty as f64 * sim.last_close).sum::<f64>();
+                    sims[i].rebalance_buy(ts, target_units, &mut cash, total_equity)?;
+                    cash_units += sims[i].take_cash_delta_units();
+                }
             }
         }
-        let equity = to_cash(cash_units)
-            + sims.iter().map(|sim| sim.position_qty as f64 * sim.last_close).sum::<f64>();
-        curve.insert(curve_epoch_key(ts, candle_interval), equity);
+        curve.insert(curve_epoch_key(ts, candle_interval), marked_equity(&sims, cash_units, scale));
     }
     let audit = LedgerAudit {
         initial_cash_units,
@@ -1854,14 +2200,15 @@ pub(super) fn run_portfolio_ledger<'a>(
         realized_net_pnl_units: sims.iter().map(|sim| sim.realized_net_pnl_units).sum(),
         holdings: sims.iter().map(|sim| (sim.position_qty, sim.mark_units(), sim.position_cost)).collect(),
     };
-    let stats = sims
+    let stats: Vec<SymbolStats> = sims
         .into_iter()
         .map(|mut sim| {
             sim.stats.open_position = sim.open_position_summary();
             sim.stats
         })
         .collect();
-    Ok(LedgerOutcome { curve, stats, audit })
+    let risk = finish_risk(risk, &stats);
+    Ok(LedgerOutcome { curve, stats, audit, risk })
 }
 
 /// BT #82-B dynamic-universe ledger. A separate path from `run_portfolio_ledger`
@@ -1921,6 +2268,7 @@ pub(super) fn run_dynamic_ledger<'a>(
     let to_cash = |units: i128| units as f64 / scale as f64;
     let mut curve = BTreeMap::new();
     let mut events: Vec<RebalanceEvent> = Vec::new();
+    let mut risk = risk_ledger_for(graph_plan, req, scale);
     let mut selected: Vec<String> = Vec::new();
     let mut prev_ts: Option<i64> = None;
     for (step_index, ts) in timeline.into_iter().enumerate() {
@@ -1943,21 +2291,7 @@ pub(super) fn run_dynamic_ledger<'a>(
             selected = next;
         }
         let symbol_count = selected.len().max(1);
-        for i in 0..n {
-            let Some(index) = sims[i].index_at(ts) else { continue };
-            if sims[i].is_done() {
-                continue;
-            }
-            let others_value: f64 = sims
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| *j != i)
-                .map(|(_, sim)| sim.position_qty as f64 * sim.last_close)
-                .sum();
-            let mut cash = to_cash(cash_units);
-            sims[i].step(index, &mut cash, Some(SharedContext { others_value, symbol_count }))?;
-            cash_units += sims[i].take_cash_delta_units();
-        }
+        run_timestep(&mut sims, ts, &mut cash_units, symbol_count, scale, req.is_us(), candle_interval, risk.as_mut())?;
         if rebalance_now {
             for i in 0..n {
                 if !sims[i].entry_allowed() {
@@ -1977,8 +2311,12 @@ pub(super) fn run_dynamic_ledger<'a>(
                         cash_units += sims[i].take_cash_delta_units();
                     }
                 }
+                if let Some(ledger) = risk.as_mut() {
+                    ledger.begin_buy_phase(marked_equity(&sims, cash_units, scale));
+                }
                 for i in 0..n {
                     if sims[i].entry_allowed() {
+                        arm_buy_gate(&mut sims, i, risk.as_ref());
                         let mut cash = to_cash(cash_units);
                         let total_equity = cash + sims.iter().map(|sim| sim.position_qty as f64 * sim.last_close).sum::<f64>();
                         sims[i].rebalance_buy(ts, target_units, &mut cash, total_equity)?;
@@ -1997,14 +2335,15 @@ pub(super) fn run_dynamic_ledger<'a>(
         realized_net_pnl_units: sims.iter().map(|sim| sim.realized_net_pnl_units).sum(),
         holdings: sims.iter().map(|sim| (sim.position_qty, sim.mark_units(), sim.position_cost)).collect(),
     };
-    let stats = sims
+    let stats: Vec<SymbolStats> = sims
         .into_iter()
         .map(|mut sim| {
             sim.stats.open_position = sim.open_position_summary();
             sim.stats
         })
         .collect();
-    Ok((LedgerOutcome { curve, stats, audit }, events))
+    let risk = finish_risk(risk, &stats);
+    Ok((LedgerOutcome { curve, stats, audit, risk }, events))
 }
 
 #[cfg(test)]
@@ -2366,7 +2705,7 @@ mod s2_ledger_tests {
     ) -> LedgerOutcome {
         let map: HashMap<String, Vec<Candle>> = data.into_iter().map(|(s, c)| (s.to_string(), c)).collect();
         let contexts = vec![None; req.symbols.len()];
-        run_portfolio_ledger(req, &map, Some(buy), None, None, &contexts, None, CandleInterval::Daily, every).unwrap()
+        run_portfolio_ledger(req, &map, Some(buy), None, None, &contexts, None, CandleInterval::Daily, Some(every)).unwrap()
     }
 
     #[test]
@@ -3042,5 +3381,268 @@ risk:
         };
         assert_eq!(added(Some("regular")), 0, "after-hours bar is outside the regular window");
         assert!(added(None) > 0, "control: without a window the rebalance tops up");
+    }
+}
+
+/// BT #81 R3: 공유 현금 원장의 포트폴리오 위험 규칙(고정자료 단언은 `portfolio_risk.rs`, 여기는 원장에 실제로 배선됐는지).
+#[cfg(test)]
+mod r3_ledger_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn day(n: i64) -> i64 {
+        chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() + n * 86_400
+    }
+
+    fn us_req(symbols: &[&str], capital: f64, model: &str) -> RunRequest {
+        RunRequest {
+            market: "us".into(),
+            interval: "1d".into(),
+            symbols: symbols.iter().map(|s| s.to_string()).collect(),
+            start_date: "2024-01-02".into(),
+            end_date: "2024-01-31".into(),
+            initial_capital: capital,
+            fill_model: model.into(),
+            ..Default::default()
+        }
+    }
+
+    fn flat(prices: &[f64]) -> Vec<Candle> {
+        prices.iter().enumerate().map(|(i, p)| Candle::new(day(i as i64), *p, *p, *p, *p, 1e6)).collect()
+    }
+
+    fn plan(sizing: &str, risk: &str, entry: f64, exit: f64) -> RuntimeGraphPlan {
+        let yaml = format!(
+            "version: '1.2'\nmetadata: {{name: r3}}\nstrategy:\n  id: r3\n{sizing}  entry:\n    conditions:\n      - {{indicator: close, operator: greater_than, value: {entry}}}\n  exit:\n    conditions:\n      - {{indicator: close, operator: less_than, value: {exit}}}\nrisk: {risk}\n"
+        );
+        let doc = crate::parser::parse_yaml_str(&yaml).unwrap();
+        let (_, _, plan) =
+            crate::backtest_api::prepare_risk_strategy(&doc, &BTreeMap::new(), "1d", &Default::default(), "us").unwrap();
+        plan.unwrap()
+    }
+
+    fn with_books(req: &mut RunRequest, data: &[(&str, Vec<Candle>)]) {
+        if req.fill_model != "order_book" {
+            return;
+        }
+        for (symbol, candles) in data {
+            let rows = candles
+                .iter()
+                .map(|c| {
+                    let level = vec![super::super::HistoricalBookLevel { price: c.close, quantity: 1_000_000 }];
+                    let key = candle_time_key_for_market(c.ts, CandleInterval::Daily, true);
+                    (key, super::super::HistoricalBookSnapshot { asks: level.clone(), bids: level, ..Default::default() })
+                })
+                .collect();
+            req.book_snapshots.insert(symbol.to_string(), rows);
+        }
+    }
+
+    fn ledger(req: &RunRequest, data: Vec<(&str, Vec<Candle>)>, plan: &RuntimeGraphPlan, every: Option<usize>) -> LedgerOutcome {
+        let map: HashMap<String, Vec<Candle>> = data.into_iter().map(|(s, c)| (s.to_string(), c)).collect();
+        let contexts = vec![None; req.symbols.len()];
+        run_portfolio_ledger(req, &map, None, None, Some(plan), &contexts, None, CandleInterval::Daily, every).unwrap()
+    }
+
+    /// 4종 체결 모델 전부에서: 결정적 2패스(같은 봉에서 매도로 비운 슬롯을 앞 순서 종목이 바로 쓴다),
+    /// `max_open_positions`(미보유 신규 종목만, 같은 봉 신규 진입 합산), `min_cash_reserve_pct`(유보선 침범 금지).
+    #[test]
+    fn two_pass_slots_and_cash_reserve_hold_under_every_fill_model() {
+        let risk_plan = plan("", "{max_open_positions: 2, min_cash_reserve_pct: 10}", 50.0, 5.0);
+        for model in ["candle_close", "next_bar_open", "intraday_hl", "order_book"] {
+            // 종목 순서: AAA, CCC(3번째 봉에 신호), BBB(3번째 봉에 청산), DDD(처음부터 신호지만 슬롯이 없다).
+            let data = vec![
+                ("AAA", flat(&[100.0; 6])),
+                ("CCC", flat(&[10.0, 10.0, 10.0, 100.0, 100.0, 100.0])),
+                ("BBB", flat(&[100.0, 100.0, 100.0, 1.0, 1.0, 1.0])),
+                ("DDD", flat(&[100.0; 6])),
+            ];
+            let mut req = us_req(&["AAA", "CCC", "BBB", "DDD"], 10_000.0, model);
+            with_books(&mut req, &data);
+            let out = ledger(&req, data, &risk_plan, None);
+            let held: Vec<i64> = out.audit.holdings.iter().map(|h| h.0).collect();
+            // AAA 50(슬롯당 총자산/2), BBB 는 유보선(10%) 때문에 40주까지만, 3번째 봉에 BBB 청산 → CCC 가 같은 봉에 4주(유보선 604 위).
+            assert_eq!(held, vec![50, 4, 0, 0], "{model}");
+            assert_eq!(out.audit.residual(), 0, "{model}");
+            let summary = out.risk.expect("risk rules are on");
+            assert!(summary.max_open_positions_blocks >= 1, "{model}: DDD never gets a slot: {summary:?}");
+            assert!(summary.min_cash_reserve_caps >= 2, "{model}: {summary:?}");
+            assert!(out.stats[3].trades.is_empty(), "{model}: DDD stays out");
+            // 마지막 현금은 총자산의 유보선 아래로 내려가지 않는다.
+            let cash = out.audit.final_cash_units as f64 / 10_000.0;
+            assert!(cash >= 604.0 && cash <= 700.0, "{model}: cash {cash}");
+        }
+    }
+
+    /// 보유 중인 종목의 추가 매수는 동시 보유 한도가 가득 차도 허용하고, 미보유 종목의 신규 진입은 막는다.
+    #[test]
+    fn scale_in_is_allowed_when_full_but_a_new_symbol_is_blocked() {
+        let risk_plan = plan("  position_sizing: {basis: fixed_qty, value: 5}\n", "{max_open_positions: 2}", 0.0, 1.0);
+        let candles = flat(&[100.0, 100.0]);
+        let req = us_req(&["AAA"], 10_000.0, "candle_close");
+        let full = Some(BuyGate { entries_blocked: false, open_positions: 2, reserve_cash: 0.0 });
+        let intent = |adjustment: bool| OrderIntent {
+            action: Action::Buy,
+            reason: "T".into(),
+            size: GraphOrderSize::Quantity(3),
+            adjustment,
+            post_fill: BTreeMap::new(),
+            full_risk_exit: false,
+            skip_bull_sell: false,
+            bull: None,
+            fill_price: None,
+            no_slippage: false,
+        };
+        let mut sim = SymbolSim::new("AAA", &candles, None, None, Some(&risk_plan), None, None, &req, CandleInterval::Daily);
+        let mut cash = 10_000.0;
+        sim.step(0, &mut cash, None).unwrap();
+        assert_eq!(sim.position_qty, 5);
+        sim.set_buy_gate(full);
+        let mut bar = sim.bar.take().unwrap();
+        sim.place_order(&mut bar, &mut intent(true), 100.0, 100.0, None, &candles, &mut cash, 0.0, None).unwrap();
+        assert_eq!(sim.position_qty, 8, "scale_in goes through while the book is full");
+        // 같은 게이트에서 미보유 종목의 신규 진입은 막힌다.
+        let mut fresh = SymbolSim::new("BBB", &candles, None, None, Some(&risk_plan), None, None, &req, CandleInterval::Daily);
+        let mut cash = 10_000.0;
+        fresh.prepare_bar(0).unwrap();
+        fresh.set_buy_gate(full);
+        let mut bar = fresh.bar.take().unwrap();
+        fresh.place_order(&mut bar, &mut intent(false), 100.0, 100.0, None, &candles, &mut cash, 0.0, None).unwrap();
+        assert_eq!(fresh.position_qty, 0);
+        assert_eq!(fresh.stats.risk.max_open_positions, 1);
+    }
+
+    fn et_on(day_of_month: u32, hour: u32, minute: u32) -> i64 {
+        use chrono::TimeZone;
+        chrono_tz::America::New_York.with_ymd_and_hms(2024, 1, day_of_month, hour, minute, 0).single().unwrap().timestamp()
+    }
+
+    /// 일일 손실 한도: 발동 중에는 신규 매수만 막고 청산은 허용하며, 다음 거래일 첫 평가에서 풀린다.
+    #[test]
+    fn daily_loss_limit_blocks_new_buys_but_not_exits_and_releases_next_trading_day() {
+        let risk_plan = plan("", "{daily_loss_limit_pct: 2}", 50.0, 85.0);
+        let minute = |rows: &[(u32, u32, u32, f64)]| -> Vec<Candle> {
+            rows.iter().map(|(d, h, m, p)| Candle::new(et_on(*d, *h, *m), *p, *p, *p, *p, 1e6)).collect()
+        };
+        let aaa = minute(&[(8, 10, 0, 100.0), (8, 10, 5, 90.0), (8, 10, 10, 90.0), (8, 10, 15, 80.0), (9, 10, 0, 40.0)]);
+        let bbb = minute(&[(8, 10, 0, 10.0), (8, 10, 5, 10.0), (8, 10, 10, 100.0), (8, 10, 15, 100.0), (9, 10, 0, 100.0)]);
+        let req = RunRequest {
+            market: "us".into(), interval: "5m".into(), symbols: vec!["AAA".into(), "BBB".into()],
+            start_date: "2024-01-08".into(), end_date: "2024-01-09".into(), initial_capital: 10_000.0, ..Default::default()
+        };
+        let map: HashMap<String, Vec<Candle>> = [("AAA".to_string(), aaa), ("BBB".to_string(), bbb)].into();
+        let out = run_portfolio_ledger(&req, &map, None, None, Some(&risk_plan), &[None, None], None, CandleInterval::Minute(5), None).unwrap();
+        // AAA 50주 → 5% 손실로 발동. 10:15 의 AAA 청산(매도)은 발동 중에도 나간다.
+        assert!(out.stats[0].trades.iter().any(|t| t.direction == "Sell" && t.time.contains("2024-01-08")), "{:?}", out.stats[0].trades);
+        // BBB 의 10:10·10:15 신호는 발동 중이라 막히고, 다음 거래일 첫 봉에서만 산다.
+        let buys: Vec<_> = out.stats[1].trades.iter().filter(|t| t.direction == "Buy").collect();
+        assert_eq!(buys.len(), 1, "{:?}", out.stats[1].trades);
+        assert!(buys[0].time.contains("2024-01-09"), "{}", buys[0].time);
+        let summary = out.risk.unwrap();
+        assert_eq!(summary.daily_loss_triggers, 1);
+        assert!(summary.circuit_breaker_blocked_entries >= 2, "{summary:?}");
+        assert_eq!(out.audit.residual(), 0);
+    }
+
+    /// 누적 낙폭 한도: 매 봉 동적으로 판정해 낙폭이 한도 밑으로 회복되면 신규 진입을 다시 허용한다.
+    #[test]
+    fn drawdown_limit_blocks_then_releases_when_the_drawdown_recovers() {
+        let risk_plan = plan("", "{max_drawdown_limit_pct: 10}", 50.0, 1.0);
+        let data = vec![
+            ("AAA", flat(&[100.0, 75.0, 75.0, 95.0, 95.0])),
+            ("BBB", flat(&[10.0, 10.0, 60.0, 60.0, 60.0])),
+        ];
+        let req = us_req(&["AAA", "BBB"], 10_000.0, "candle_close");
+        let out = ledger(&req, data, &risk_plan, None);
+        let buys: Vec<_> = out.stats[1].trades.iter().filter(|t| t.direction == "Buy").collect();
+        assert_eq!(buys.len(), 1, "{:?}", out.stats[1].trades);
+        // 3번째 봉(낙폭 12.5% 차단 중)은 건너뛰고 4번째 봉(낙폭 2.5%)에 총자산/2 = 4_875 로 81주.
+        assert_eq!(buys[0].quantity, 81);
+        assert!(buys[0].time.contains("2024-01-05"), "{}", buys[0].time);
+        assert_eq!(out.risk.unwrap().max_drawdown_triggers, 1);
+    }
+
+    /// `atr_risk` 와 `volatility_target`: 공용 고정자료 수식이 실제 체결 수량까지 닿고, 자료가 모자라면 진입하지 않는다.
+    #[test]
+    fn atr_risk_and_volatility_target_size_the_real_fill_and_fail_closed_without_fallback() {
+        let hlc = |rows: &[(f64, f64, f64)]| -> Vec<Candle> {
+            rows.iter().enumerate().map(|(i, (h, l, c))| Candle::new(day(i as i64), *c, *h, *l, *c, 1e6)).collect()
+        };
+        let fixture = [(102.0, 98.0, 100.0), (104.0, 99.0, 103.0), (107.0, 101.0, 104.0), (107.0, 102.0, 105.0)];
+        let sizing = "  position_sizing: {basis: atr_risk, value: 1, atr_period: 3, atr_multiplier: 2}\n";
+        let first_buy = |plan: &RuntimeGraphPlan, candles: Vec<Candle>| -> Option<i64> {
+            let req = us_req(&["AAA"], 10_000_000.0, "candle_close");
+            let out = ledger(&req, vec![("AAA", candles)], plan, None);
+            out.stats[0].trades.iter().find(|t| t.direction == "Buy").map(|t| t.quantity)
+        };
+        // ATR 5 × 배수 2 = 10, 위험 예산 1% × 1천만 = 10만 → 10_000주(고정자료 base_qty).
+        let atr_only = plan(sizing, "{max_open_positions: 1}", 104.5, 1.0);
+        assert_eq!(first_buy(&atr_only, hlc(&fixture)), Some(10_000));
+        // 변동성 목표(15%, 3봉): 실현 18.278% → 배율 0.8206 → 8_206주.
+        let vol = plan(sizing, "{volatility_target: {enabled: true, target_annual_pct: 15, lookback_bars: 3, max_scale: 1}}", 104.5, 1.0);
+        assert_eq!(first_buy(&vol, hlc(&fixture)), Some(8_206));
+        // ATR 이 아직 준비되지 않았으면(봉 2개, period 3) 고정 수량·전액으로 폴백하지 않고 진입하지 않는다.
+        assert_eq!(first_buy(&atr_only, hlc(&fixture[..2])), None);
+        // 같은 가격 → ATR 0 → 진입하지 않는다.
+        assert_eq!(first_buy(&plan(sizing, "{max_open_positions: 1}", 99.0, 1.0), hlc(&[(100.0, 100.0, 100.0); 5])), None);
+        // 기본 사이징이 정상이어도 0 분산이면 변동성 목표가 진입을 막는다(원래 수량으로 폴백하지 않는다).
+        let equity_pct = plan("  position_sizing: {basis: equity_pct, value: 10}\n", "{volatility_target: {enabled: true, target_annual_pct: 15, lookback_bars: 3, max_scale: 1}}", 50.0, 1.0);
+        assert_eq!(first_buy(&equity_pct, flat(&[100.0; 6])), None);
+        assert!(first_buy(&equity_pct, flat(&[100.0, 101.0, 100.0, 101.0, 100.0, 101.0])).is_some());
+    }
+
+    /// 엔진 경로: 여러 종목 균등 고정 + 위험 규칙은 거절, 한 종목은 같은 원장으로 실행, 위험 규칙이 없으면 진단이 붙지 않는다.
+    #[test]
+    fn engine_routes_risk_rules_to_the_shared_cash_ledger_or_refuses_them() {
+        let risky = plan("", "{max_open_positions: 1}", 50.0, 1.0);
+        let calm = plan("", "{}", 50.0, 1.0);
+        let data: HashMap<String, Vec<Candle>> =
+            [("AAA".to_string(), flat(&[100.0; 4])), ("BBB".to_string(), flat(&[100.0; 4]))].into();
+        let run = |symbols: &[&str], allocation: &str, plan: &RuntimeGraphPlan| {
+            let mut req = us_req(symbols, 10_000.0, "candle_close");
+            req.portfolio_allocation = allocation.into();
+            super::super::engine::run(&req, &data, None, None, Some(plan), None)
+        };
+        let refused = run(&["AAA", "BBB"], "equal_static", &risky).unwrap_err().to_string();
+        assert!(refused.contains("공유 현금"), "{refused}");
+        assert!(!refused.contains('_'), "사용자 문구에 내부 식별자를 쓰지 않는다: {refused}");
+        let single = run(&["AAA"], "equal_static", &risky).unwrap();
+        assert!(single.portfolio_risk_summary.is_some());
+        assert_eq!(single.trades.iter().filter(|t| t.direction == "Buy").count(), 1);
+        let shared = run(&["AAA", "BBB"], "shared_cash", &risky).unwrap();
+        // 슬롯 1개: 한 종목만 전액 진입하고 다른 종목은 슬롯이 없어 못 산다.
+        assert_eq!(shared.trades.iter().filter(|t| t.direction == "Buy").count(), 1);
+        assert!(shared.portfolio_risk_summary.unwrap().max_open_positions_blocks >= 1);
+        assert!(run(&["AAA", "BBB"], "shared_cash", &calm).unwrap().portfolio_risk_summary.is_none());
+        assert!(run(&["AAA", "BBB"], "equal_static", &calm).unwrap().portfolio_risk_summary.is_none());
+    }
+
+    /// O1 + R3: `candle_close` 공유 현금 원장에서 전략 지정가 대기 매수는 `max_open_positions` 를 지키고,
+    /// 같은 봉의 대기 지정가 매도가 Pass 1 에서 비운 슬롯을 Pass 2 대기 지정가 매수가 즉시 이어받는다.
+    #[test]
+    fn o1_r3_shared_cash_limit_orders_respect_max_open_positions_and_free_slot_on_sell() {
+        let o1r3_plan = plan(
+            "  order: {type: limit, offset_pct: 0, time_in_force: BAR}\n",
+            "{max_open_positions: 1}",
+            95.0,
+            95.0,
+        );
+        // Bar 0: AAA(100)·BBB(100) 둘 다 매수 신호 → 지정가 100 대기.
+        // Bar 1: AAA(100) 체결(슬롯 1 점유), BBB(100) 는 max_open_positions 로 차단.
+        // Bar 2: AAA(90) 매도 신호(지정가 90 대기), BBB(100) 매수 신호(지정가 100 대기).
+        // Bar 3: Pass 1 에서 AAA 지정가 매도 체결(슬롯 회수) → Pass 2 에서 BBB 지정가 매수 즉시 체결.
+        let data = vec![
+            ("AAA", flat(&[100.0, 100.0, 90.0, 90.0])),
+            ("BBB", flat(&[100.0, 100.0, 100.0, 100.0])),
+        ];
+        let req = us_req(&["AAA", "BBB"], 10_000.0, "candle_close");
+        let out = ledger(&req, data, &o1r3_plan, None);
+        assert_eq!(out.stats[0].trades.iter().filter(|t| t.direction == "Buy").count(), 1, "{:?}", out.stats[0].trades);
+        assert_eq!(out.stats[0].trades.iter().filter(|t| t.direction == "Sell").count(), 1, "{:?}", out.stats[0].trades);
+        let bbb_buys: Vec<_> = out.stats[1].trades.iter().filter(|t| t.direction == "Buy").collect();
+        assert_eq!(bbb_buys.len(), 1, "BBB buys only after AAA limit sell frees the slot: {:?}", out.stats[1].trades);
+        assert!(bbb_buys[0].time.contains("2024-01-05"), "BBB should fill on bar 3: {}", bbb_buys[0].time);
+        assert!(out.risk.unwrap().max_open_positions_blocks >= 1);
+        assert_eq!(out.audit.residual(), 0);
     }
 }

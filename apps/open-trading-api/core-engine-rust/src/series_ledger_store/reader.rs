@@ -174,7 +174,7 @@ impl<T> DecodeCache<T> {
 }
 pub(crate) type PageCache = DecodeCache<(MetadataPageV2, usize)>;
 pub(crate) type CoordinateCache = DecodeCache<(CoordinateEnvelopeV2, usize)>;
-const PAGE_CACHE_ENTRIES: usize = 64;
+const PAGE_CACHE_ENTRIES: usize = 256;
 const COORDINATE_CACHE_ENTRIES: usize = 16;
 const COORDINATE_CACHE_BYTES_MAX: usize = 4 * 1024 * 1024;
 fn page_cache_byte_cap(h: &StoreHandle) -> usize {
@@ -980,6 +980,20 @@ impl ReadView {
         let index = usize::from_str_radix(&hash[..2], 16)
             .map_err(|_| format::invalid("coordinate bucket"))?;
         self.with_page(index, |page| {
+            Ok(page
+                .entries
+                .iter()
+                .find(|entry| entry.store_ref == store_ref)
+                .cloned())
+        })
+    }
+    /// Same lookup as `metadata_entry` but the page is charged only while the
+    /// entry is read and is not pinned in this view (long scans stay in budget).
+    pub(crate) fn metadata_entry_scan(&self, store_ref: &str) -> Result<Option<MetadataEntryV2>> {
+        let hash = format::sha(store_ref.as_bytes());
+        let index = usize::from_str_radix(&hash[..2], 16)
+            .map_err(|_| format::invalid("coordinate bucket"))?;
+        self.with_page_scan(index, |page| {
             Ok(page
                 .entries
                 .iter()

@@ -57,6 +57,13 @@ pub struct RuntimeGraphPlan {
 }
 
 impl RuntimeGraphPlan {
+    /// 공유 현금 원장이 있어야 지킬 수 있는 포트폴리오 위험 규칙(R3)이 하나라도 켜져 있는가.
+    /// 한도(`max_open_positions`·손실 한도·현금 유보·변동성 목표)나 `atr_risk` 사이징이 해당한다.
+    pub fn has_portfolio_risk_rules(&self) -> bool {
+        self.risk.policy.has_portfolio_risk_limits()
+            || matches!(self.position_sizing, Some(PositionSizingRule::AtrRisk { .. }))
+    }
+
     /// A plan whose result depends on the market clock cannot be evaluated
     /// without a selected trading session.
     pub(crate) fn requires_session_context(&self) -> bool {
@@ -210,6 +217,9 @@ pub enum PositionSizingRule {
     /// 손절폭 기준: 총자산의 N% 를 잃는 선에서 수량을 역산한다.
     /// 손절이 설정돼 있어야 성립한다.
     RiskPct(f64),
+    /// 변동성(Wilder ATR) 기준: 총자산의 `risk_pct`% 를 `ATR × 배수` 만큼의 주당 위험으로 나눈 수량.
+    /// ATR 이 없거나 0 이하이면 진입하지 않는다(고정 수량 폴백 없음).
+    AtrRisk { risk_pct: f64, atr_period: usize, atr_multiplier: f64 },
 }
 
 impl PositionSizingRule {
@@ -861,17 +871,6 @@ pub(crate) fn collect_strategy_risk_settings(strategy: &KisStrategy) -> Result<R
     // Same rules as parser_normalization::validate_spl_fields, enforced again here
     // so a KisStrategy built without the parser is rejected instead of panicking.
     let invalid = |path: &str| format!("RISK_FIELD_INVALID: risk.{path}");
-    // R2 계약 확장(포트폴리오 위험 한도)은 R3(BT)/R5a(WTS) 실행 구현 전까지 조용히 무시하지 않고 명시 거부한다.
-    let r2_unsupported = |path: &str| format!("RISK_R2_EXECUTION_UNSUPPORTED: risk.{path} (R3/R5a 실행 구현 전)");
-    for (path, on) in [
-        ("max_open_positions", risk.max_open_positions.is_some()),
-        ("daily_loss_limit_pct", risk.daily_loss_limit_pct.is_some()),
-        ("max_drawdown_limit_pct", risk.max_drawdown_limit_pct.is_some()),
-        ("min_cash_reserve_pct", risk.min_cash_reserve_pct.is_some()),
-        ("volatility_target", risk.volatility_target.as_ref().is_some_and(|v| v.enabled)),
-    ] {
-        if on { return Err(r2_unsupported(path)); }
-    }
     // `basis: atr` (손절·익절·추적손절)와 `basis: r_multiple`(익절)은 %가 아니라 자기 파라미터로 판정한다.
     let ext_basis = |block: &str, config: &crate::parser::RiskConfig| -> Option<&'static str> {
         match config.basis.as_deref().map(|b| b.trim().to_ascii_lowercase()).as_deref() {
@@ -2598,9 +2597,24 @@ pub fn validate_position_sizing(strategy: &KisStrategy) -> Result<Option<Positio
         (None, None) if sizing.fixed_cash.is_none() => return Err(invalid("basis")),
         _ => {}
     }
-    // R2: atr_risk 는 R3/R5a 실행 구현 전까지 조용히 다른 규칙으로 바꾸지 않고 명시 거부한다.
+    // atr_risk: 파서와 같은 규칙(value ≤ 100, atr_period ≥ 1, atr_multiplier > 0, fixed_cash 혼용 금지)을
+    // 파서를 안 거친 문서에도 다시 적용한다. 값이 없으면 기본값으로 메우지 않고 거절한다.
     if basis.is_some_and(|b| crate::parser::normalization::canonical_sizing_basis(b) == Some("atr_risk")) {
-        return Err("POSITION_SIZING_R2_EXECUTION_UNSUPPORTED: strategy.position_sizing.basis=atr_risk (R3/R5a 실행 구현 전)".into());
+        if sizing.fixed_cash.is_some() {
+            return Err(invalid("fixed_cash"));
+        }
+        let Some(risk_pct) = sizing.value.filter(|v| *v <= 100.0) else {
+            return Err(invalid("value"));
+        };
+        let atr_period = sizing.atr_period.filter(|n| *n >= 1).ok_or_else(|| invalid("atr_period"))?;
+        let atr_multiplier = sizing.atr_multiplier.filter(|n| positive(*n)).ok_or_else(|| invalid("atr_multiplier"))?;
+        return Ok(Some(PositionSizingRule::AtrRisk { risk_pct, atr_period: atr_period as usize, atr_multiplier }));
+    }
+    if sizing.atr_period.is_some() {
+        return Err(invalid("atr_period"));
+    }
+    if sizing.atr_multiplier.is_some() {
+        return Err(invalid("atr_multiplier"));
     }
     // 명시 금액이 가장 구체적인 지시라 비율 설정을 이긴다.
     if let Some(cash) = sizing.fixed_cash {

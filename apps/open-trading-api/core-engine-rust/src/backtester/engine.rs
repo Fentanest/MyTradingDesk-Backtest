@@ -134,7 +134,19 @@ pub fn run_with_series(
     }
 
     let mut rebalance_events = Vec::new();
-    let aggregate_curve = if req.dynamic_universe.is_some() || req.portfolio_allocation == "equal_rebalance" {
+    let mut portfolio_risk_summary = None;
+    // 포트폴리오 위험 규칙은 단일 현금 풀 원장에서만 지킬 수 있다. 종목별 독립 슬리브(`equal_static`)에서
+    // 여러 종목에 걸쳐 조용히 무시되지 않도록 여기서도 거절한다(HTTP 사전 점검과 같은 규칙의 이중 방어).
+    let portfolio_risk_on = graph_plan.is_some_and(|plan| plan.has_portfolio_risk_rules());
+    let equal_static = req.portfolio_allocation.is_empty() || req.portfolio_allocation == "equal_static";
+    if portfolio_risk_on && equal_static && req.dynamic_universe.is_none() && req.symbols.len() >= 2 {
+        return Err(anyhow::Error::msg(super::PORTFOLIO_RISK_NEEDS_SHARED_CASH));
+    }
+    // 종목 하나인 `equal_static` 도 위험 규칙이 켜져 있으면 같은 원장 경로(리밸런싱 없음)로 실행해 같은 게이트를 쓴다.
+    let use_ledger = req.dynamic_universe.is_some()
+        || matches!(req.portfolio_allocation.as_str(), "equal_rebalance" | "shared_cash")
+        || (portfolio_risk_on && equal_static);
+    let aggregate_curve = if use_ledger {
         // 단일 공유 현금 풀의 통합 타임스텝 원장. 종목별 곡선을 사후에 스케일하지 않고
         // 실제 주문·비용·보유 수량으로 총자산을 계산한다.
         let contexts: Vec<_> = req.symbols.iter().map(&context_for).collect();
@@ -163,10 +175,11 @@ pub fn run_with_series(
                 &contexts,
                 session_definition.as_ref(),
                 candle_interval,
-                req.rebalance_every_bars.unwrap_or(20).max(1),
+                (req.portfolio_allocation == "equal_rebalance").then(|| req.rebalance_every_bars.unwrap_or(20).max(1)),
             )
             .map_err(anyhow::Error::msg)?
         };
+        portfolio_risk_summary = outcome.risk.clone();
         for (symbol, stats) in req.symbols.iter().zip(outcome.stats) {
             total_fees += stats.fees;
             total_turnover += stats.turnover;
@@ -464,6 +477,7 @@ pub fn run_with_series(
         data_warnings,
         preroll_diagnostics: Vec::new(),
         provider_gaps: req.provider_gap_context.as_ref().map(|c| c.result()),
+        portfolio_risk_summary,
     })
 }
 
