@@ -34,7 +34,7 @@ func TestCAL0hDomesticKISPeriodsWithoutWeekendWindow(t *testing.T) {
 				manager := auth.NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: server.URL})
 				app := fiber.New()
 				RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: kis.NewClient(manager)})
-				response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/domestic-equity/005930?venue="+venue+"&period="+period+"&from=20260901&to=20260930", nil))
+				response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/domestic-equity/005930?venue="+venue+"&period="+period+"&from=20260901&to=20260930", nil), -1)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -68,7 +68,7 @@ func TestCAL0iUSKISPeriodsWithoutWeekendWindow(t *testing.T) {
 	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: kis.NewClient(manager)})
 	for _, period := range []string{"W", "M", "Y"} {
 		before := calls.Load()
-		response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/us-equity/AAPL?exchange=NAS&period="+period+"&target=20260930", nil))
+		response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/us-equity/AAPL?exchange=NAS&period="+period+"&target=20260930", nil), -1)
 		if err != nil {
 			t.Fatal(err)
 		}

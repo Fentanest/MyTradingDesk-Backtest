@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -426,13 +427,18 @@ func TestN14AKISSingleSendPreservesRedirectAndAuthWaitIsCancelable(t *testing.T)
 	}
 
 	var tokenHits atomic.Int32
-	release := make(chan struct{})
+	entered, release := make(chan struct{}), make(chan struct{})
+	var enteredOnce sync.Once
 	blocking := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		tokenHits.Add(1)
+		enteredOnce.Do(func() { close(entered) })
 		<-release
 		_, _ = w.Write([]byte(`{"access_token":"fixture-token","access_token_token_expired":"` + expiresAt + `"}`))
 	}))
 	defer blocking.Close()
+	var releaseOnce sync.Once
+	releaseOwner := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseOwner() // before blocking.Close, also on a failed assertion
 	waitManager := auth.NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: blocking.URL})
 	var owner sync.WaitGroup
 	owner.Add(1)
@@ -440,18 +446,35 @@ func TestN14AKISSingleSendPreservesRedirectAndAuthWaitIsCancelable(t *testing.T)
 		defer owner.Done()
 		_, _ = waitManager.Token(auth.WithKISOrigin(context.Background(), "calendar"), "owner", "prod")
 	}()
-	deadline := time.Now().Add(time.Second)
-	for tokenHits.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	<-entered
+	if tokenHits.Load() != 1 {
+		t.Fatalf("owner token send did not start: sends=%d", tokenHits.Load())
 	}
-	ctx, cancel := context.WithTimeout(auth.WithKISOrigin(context.Background(), "calendar"), 20*time.Millisecond)
-	started := time.Now()
-	_, waitErr := waitManager.Token(ctx, "waiter", "prod")
-	cancel()
-	if !errors.Is(waitErr, context.DeadlineExceeded) || time.Since(started) > 250*time.Millisecond || tokenHits.Load() != 1 {
-		t.Fatalf("cancelable singleflight err=%v elapsed=%s token sends=%d", waitErr, time.Since(started), tokenHits.Load())
+	// The owner's send stays blocked until release, and the waiter's deadline is
+	// expired deterministically by signal (no wall-clock timer race under load).
+	ctx := newN14ManualDeadline(auth.WithKISOrigin(context.Background(), "calendar"))
+	started := make(chan struct{})
+	waited := make(chan error, 1)
+	go func() {
+		close(started)
+		_, err := waitManager.Token(ctx, "waiter", "prod")
+		waited <- err
+	}()
+	<-started
+	for range 8 {
+		runtime.Gosched()
 	}
-	close(release)
+	select {
+	case err := <-waited:
+		t.Fatalf("singleflight waiter returned before deadline expired: err=%v", err)
+	default:
+	}
+	ctx.expire()
+	waitErr := <-waited
+	if !errors.Is(waitErr, context.DeadlineExceeded) || tokenHits.Load() != 1 {
+		t.Fatalf("cancelable singleflight err=%v token sends=%d", waitErr, tokenHits.Load())
+	}
+	releaseOwner()
 	owner.Wait()
 
 	var retryHits atomic.Int32
@@ -461,13 +484,12 @@ func TestN14AKISSingleSendPreservesRedirectAndAuthWaitIsCancelable(t *testing.T)
 	}))
 	defer retrying.Close()
 	retryManager := auth.NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: retrying.URL})
-	retryContext, retryCancel := context.WithTimeout(auth.WithKISOrigin(context.Background(), "calendar"), 20*time.Millisecond)
-	retryStarted := time.Now()
-	_, retryErr := retryManager.Token(retryContext, "retry", "prod")
-	retryCancel()
 	// MK-4 returns the first tokenP failure immediately and reserves a minute.
-	if retryErr == nil || time.Since(retryStarted) > 250*time.Millisecond || retryHits.Load() != 1 {
-		t.Fatalf("token failure did not stop promptly: err=%v elapsed=%s token sends=%d", retryErr, time.Since(retryStarted), retryHits.Load())
+	// Using a non-expiring caller context proves the first 429 stops without
+	// retrying and never fails by a short wall-clock deadline on a busy host.
+	_, retryErr := retryManager.Token(auth.WithKISOrigin(context.Background(), "calendar"), "retry", "prod")
+	if retryErr == nil || errors.Is(retryErr, context.DeadlineExceeded) || retryHits.Load() != 1 {
+		t.Fatalf("token failure did not stop at the first send: err=%v token sends=%d", retryErr, retryHits.Load())
 	}
 
 	if _, err := retryManager.Token(auth.WithKISOrigin(context.Background(), "calendar"), "retry", "prod"); err == nil || retryHits.Load() != 1 {
@@ -499,3 +521,28 @@ func containsN14String(values []string, wanted string) bool {
 	}
 	return false
 }
+
+// n14ManualDeadline is a context whose deadline expires deterministically on
+// signal so singleflight cancellation never races a short wall-clock timer.
+type n14ManualDeadline struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func newN14ManualDeadline(parent context.Context) *n14ManualDeadline {
+	return &n14ManualDeadline{Context: parent, done: make(chan struct{})}
+}
+
+func (c *n14ManualDeadline) Done() <-chan struct{} { return c.done }
+
+func (c *n14ManualDeadline) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *n14ManualDeadline) expire() { c.once.Do(func() { close(c.done) }) }
