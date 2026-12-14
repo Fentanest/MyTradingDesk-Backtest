@@ -22,8 +22,17 @@ import { StrategyCheckDetails, strategyCheckErrorSummary } from "@/components/ba
 import { RuntimeParamInputs } from "@/components/strategy-editor/RuntimeParamInputs";
 import { getStrategyYaml } from "@/lib/api/strategies";
 import { checkBacktest } from "@/lib/api/backtest";
+import {
+  DEFAULT_FILL_MODEL,
+  FILL_MODEL_OPTIONS,
+  FILL_MODEL_RUST_ROUTING_NOTICE,
+  fillModelForRequest,
+  fillModelResultLabel,
+  restoreFillModel,
+  routesToRust,
+} from "@/lib/api/backtest-fill-model";
 import { DEFAULT_INITIAL_CAPITAL, canSubmitBacktest, isValidInitialCapital, safeReturnPct } from "@/lib/api/bt99-guards";
-import type { BacktestRequest } from "@/types/backtest";
+import type { BacktestFillModel, BacktestRequest } from "@/types/backtest";
 import type { StrategyCheckResult } from "@/types/file";
 import { benchmarkSeriesForResult, resultMarketDisplay } from "@/lib/api/backtest-benchmark";
 import { US_CHRONOLOGICAL_MINUTE_LABEL, BACKTEST_INTERVAL_OPTIONS as INTERVAL_OPTIONS, backtestIntervalSupport } from "@/lib/api/backtest-intervals";
@@ -479,6 +488,7 @@ export default function BacktestPage() {
   const [portfolioAllocation, setPortfolioAllocation] = useState<"equal_static" | "equal_rebalance" | "dynamic_universe">("equal_static");
   const [dynamicUniverseDraft, setDynamicUniverseDraft] = useState<DynamicUniverseDraft>(DEFAULT_DYNAMIC_UNIVERSE_DRAFT);
   const [rebalanceEveryBars, setRebalanceEveryBars] = useState(20);
+  const [fillModel, setFillModel] = useState<BacktestFillModel>(DEFAULT_FILL_MODEL);
 
   // 파라미터 오버라이드 (전략 파라미터 조정용)
   const [paramOverrides, setParamOverrides] = useState<Record<string, number | string | boolean>>(
@@ -521,7 +531,7 @@ export default function BacktestPage() {
     ...(portfolioAllocation === "dynamic_universe" ? { dynamic_universe: buildDynamicUniverse(dynamicUniverseDraft, market) } : {}),
   };
   const checkKey = JSON.stringify(checkRequest);
-  const settingsKey = JSON.stringify([checkKey, parameterGridText, broker, commissionRate, taxRate, slippage]);
+  const settingsKey = JSON.stringify([checkKey, parameterGridText, broker, commissionRate, taxRate, slippage, fillModel]);
   const latestCheckKey = useRef(settingsKey); latestCheckKey.current = settingsKey;
   const checkSequence = useRef(0);
   useEffect(() => {
@@ -701,6 +711,7 @@ export default function BacktestPage() {
     setCommissionRate(pct(input ? input.commission_rate : a?.commission_rate));
     setTaxRate(pct(input ? input.tax_rate : a?.tax_rate));
     setSlippage(pct(input?.slippage ?? a?.slippage));
+    setFillModel(restoreFillModel(input?.fill_model ?? a?.fill_model));
     if (input) {
       setParamOverrides(input.param_overrides ?? {});
       setOosFractionPct((input.oos_fraction ?? 0.3) * 100);
@@ -958,6 +969,7 @@ export default function BacktestPage() {
             max_volume_participation_pct: volumeParticipationPct,
             broker,
             membership_mode: membershipMode,
+            fill_model: fillModelForRequest(fillModel),
             portfolio_allocation: portfolioAllocation,
             rebalance_every_bars:
               portfolioAllocation === "equal_rebalance" ? rebalanceEveryBars : undefined,
@@ -989,6 +1001,7 @@ export default function BacktestPage() {
           max_volume_participation_pct: volumeParticipationPct,
           broker,
           membership_mode: membershipMode,
+          fill_model: fillModelForRequest(fillModel),
           ...searchOptions,
           portfolio_allocation: portfolioAllocation,
           rebalance_every_bars:
@@ -1042,6 +1055,7 @@ export default function BacktestPage() {
     validationSeed,
     volumeParticipationPct,
     membershipMode,
+    fillModel,
     parameterGridText,
     optimizationObjective,
     walkForwardDraft,
@@ -1674,6 +1688,20 @@ export default function BacktestPage() {
                 </select>
               </div>
               <div className="ds-field ds-backtest-wide-field">
+                <label className="ds-label" htmlFor="backtest-fill-model">체결 모델</label>
+                <select id="backtest-fill-model" value={fillModel} onChange={(e) => setFillModel(restoreFillModel(e.target.value))} className="ds-select">
+                  {FILL_MODEL_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value} disabled={!!option.disabledReason}>
+                      {option.label}{option.disabledReason ? ` — ${option.disabledReason}` : ""}
+                    </option>
+                  ))}
+                </select>
+                <p className="ds-hint">{FILL_MODEL_OPTIONS.find((option) => option.value === fillModel)?.hint}</p>
+                {routesToRust(fillModel, activeYaml) ? (
+                  <span className="ds-badge ds-badge--muted" data-testid="backtest-rust-routing-notice">{FILL_MODEL_RUST_ROUTING_NOTICE}</span>
+                ) : null}
+              </div>
+              <div className="ds-field ds-backtest-wide-field">
                 <label className="ds-label">다종목 자본배분</label>
                 <select value={portfolioAllocation} onChange={(e) => setPortfolioAllocation(e.target.value as "equal_static" | "equal_rebalance" | "dynamic_universe")} className="ds-select">
                   <option value="equal_static">종목별 균등 고정 비중</option>
@@ -1815,6 +1843,11 @@ export default function BacktestPage() {
                   {result.assumptions ? (
                     <span className="ds-badge ds-badge--muted">
                       {formatAppliedCosts(result.assumptions)}
+                    </span>
+                  ) : null}
+                  {fillModelResultLabel(result.assumptions?.fill_model) ? (
+                    <span className="ds-badge ds-badge--muted" data-testid="backtest-result-fill-model">
+                      {fillModelResultLabel(result.assumptions?.fill_model)}
                     </span>
                   ) : null}
 

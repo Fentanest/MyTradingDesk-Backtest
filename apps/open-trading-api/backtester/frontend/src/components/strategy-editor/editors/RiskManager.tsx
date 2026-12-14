@@ -8,8 +8,22 @@ import type {
   PositionSizing,
   PositionSizingBasis,
   RiskManagement,
-  StopLossBasis,
 } from "@/generated/frontend-shared/strategy/builder-types";
+import {
+  TAKE_PROFIT_NEEDS_STOP_LOSS_MESSAGE,
+  setAtrField,
+  setStopLossBasis,
+  setTakeProfitBasis,
+  setTimeStopLimit,
+  setTrailingBasis,
+  takeProfitBasisOf,
+  takeProfitNeedsStopLoss,
+  trailingBasisOf,
+  updateReentryCooldown,
+  type StopLossBasisChoice,
+  type TakeProfitBasisChoice,
+  type TrailingBasisChoice,
+} from "@/lib/strategy-editor/risk-rule-edit";
 import type { KisStrategyFile } from "@/generated/frontend-shared/strategy/file-types";
 
 type WatchBotConfig = NonNullable<KisStrategyFile["watch_bot"]>;
@@ -40,7 +54,7 @@ interface RiskManagerProps {
 
 /** 손절 기준 — 같은 5%라도 재는 대상이 완전히 다르다. */
 const STOP_LOSS_BASIS_OPTIONS: {
-  value: StopLossBasis;
+  value: StopLossBasisChoice;
   label: string;
   hint: string;
 }[] = [
@@ -54,6 +68,22 @@ const STOP_LOSS_BASIS_OPTIONS: {
     label: "전체 자본 대비",
     hint: "평가손실이 계좌 전체 자산의 설정 비율에 도달하면 청산합니다. 보유 비중에 따라 같은 주가 하락률에도 손절 여부가 달라집니다.",
   },
+  {
+    value: "atr",
+    label: "ATR 기준",
+    hint: "진입가에서 ATR × 배수만큼 떨어지면 청산합니다. 퍼센트 값은 쓰지 않습니다.",
+  },
+];
+
+const TAKE_PROFIT_BASIS_OPTIONS: { value: TakeProfitBasisChoice; label: string; hint: string }[] = [
+  { value: "entry_pct", label: "진입가 대비 (기본값)", hint: "산 가격보다 설정한 %만큼 오르면 청산합니다." },
+  { value: "atr", label: "ATR 기준", hint: "진입가에서 ATR × 배수만큼 오르면 청산합니다. 퍼센트 값은 쓰지 않습니다." },
+  { value: "r_multiple", label: "R배수", hint: "손절 거리의 R배만큼 오르면 청산합니다. 손절이 켜져 있어야 합니다." },
+];
+
+const TRAILING_BASIS_OPTIONS: { value: TrailingBasisChoice; label: string; hint: string }[] = [
+  { value: "high_pct", label: "고점 대비 % (기본값)", hint: "고점에서 설정한 %만큼 내려오면 청산합니다." },
+  { value: "atr", label: "ATR 기준", hint: "고점에서 ATR × 배수만큼 내려오면 청산합니다. 퍼센트 값은 쓰지 않습니다." },
 ];
 
 /** 진입 크기 기준. 조건 단위 사이징(추가매수/분할매도)과는 다른 층이다. */
@@ -120,13 +150,30 @@ export function RiskManager({
   const signalTimeframe = watchBot?.signal_timeframe;
 
   const handleStopLossBasisChange = useCallback(
-    (basis: StopLossBasis) => {
+    (basis: StopLossBasisChoice) => {
       // 리듀서가 최상위 얕은 병합이라 하위 객체는 여기서 펼쳐야
       // percent/enabled 가 날아가지 않는다.
-      onChange({ stopLoss: { ...risk.stopLoss, basis } });
+      onChange({ stopLoss: setStopLossBasis(risk.stopLoss, basis) });
     },
     [onChange, risk.stopLoss]
   );
+  const handleStopLossAtrChange = (key: "atrPeriod" | "atrMultiplier", value: number | null) =>
+    onChange({ stopLoss: setAtrField(risk.stopLoss, key, value) });
+  const handleTakeProfitBasisChange = (basis: TakeProfitBasisChoice) =>
+    onChange({ takeProfit: setTakeProfitBasis(risk.takeProfit, basis) });
+  const handleTakeProfitExtraChange = (key: "atrPeriod" | "atrMultiplier" | "rMultiple", value: number | null) =>
+    onChange({ takeProfit: setAtrField(risk.takeProfit, key, value) });
+  const handleTrailingBasisChange = (basis: TrailingBasisChoice) =>
+    onChange({ trailingStop: setTrailingBasis(risk.trailingStop, basis) });
+  const handleTrailingAtrChange = (key: "atrPeriod" | "atrMultiplier", value: number | null) =>
+    onChange({ trailingStop: setAtrField(risk.trailingStop, key, value) });
+  const handleTimeStopLimitChange = (key: "maxBars" | "maxDays", value: number | null) =>
+    onChange({ timeStop: setTimeStopLimit(risk.timeStop, key, value) });
+  const handleReentryChange = (updates: Parameters<typeof updateReentryCooldown>[1]) =>
+    onChange({ reentryCooldown: updateReentryCooldown(risk.reentryCooldown, updates) });
+  const handleMaxScaleInChange = (value: number | null) =>
+    onChange({ maxScaleInCount: value === null ? undefined : value });
+  const rNeedsStop = takeProfitNeedsStopLoss(risk);
 
   const handleBreakEvenToggle = useCallback(() => {
     onChange({ breakEven: { ...risk.breakEven, enabled: !risk.breakEven.enabled } });
@@ -400,7 +447,9 @@ export function RiskManager({
         onToggle={handleStopLossToggle}
         onChange={handleStopLossChange}
         color="red"
+        hidePercent={risk.stopLoss.basis === "atr"}
         extra={
+          <>
           <fieldset>
             <legend className="mb-1 block text-xs font-medium text-slate-600">
               손절 기준
@@ -431,6 +480,14 @@ export function RiskManager({
               }
             </p>
           </fieldset>
+          {risk.stopLoss.basis === "atr" ? (
+            <AtrFields
+              period={risk.stopLoss.atrPeriod}
+              multiplier={risk.stopLoss.atrMultiplier}
+              onChange={handleStopLossAtrChange}
+            />
+          ) : null}
+          </>
         }
       />
 
@@ -444,6 +501,41 @@ export function RiskManager({
         onToggle={handleTakeProfitToggle}
         onChange={handleTakeProfitChange}
         color="green"
+        hidePercent={takeProfitBasisOf(risk.takeProfit) !== "entry_pct"}
+        extra={
+          <div className="space-y-3">
+            <BasisButtons
+              legend="익절 기준"
+              options={TAKE_PROFIT_BASIS_OPTIONS}
+              value={takeProfitBasisOf(risk.takeProfit)}
+              onSelect={handleTakeProfitBasisChange}
+            />
+            {risk.takeProfit.basis === "atr" ? (
+              <AtrFields
+                period={risk.takeProfit.atrPeriod}
+                multiplier={risk.takeProfit.atrMultiplier}
+                onChange={handleTakeProfitExtraChange}
+              />
+            ) : null}
+            {risk.takeProfit.basis === "r_multiple" ? (
+              <OptionalNumericField
+                label="R배수"
+                hint="손절 거리의 몇 배에서 익절할지 정합니다. 0보다 커야 합니다."
+                value={risk.takeProfit.rMultiple ?? null}
+                min={0.1}
+                max={100}
+                step={0.1}
+                suffix="R"
+                onChange={(value) => handleTakeProfitExtraChange("rMultiple", value)}
+              />
+            ) : null}
+            {rNeedsStop ? (
+              <p role="alert" className="rounded border border-[color-mix(in_srgb,var(--ds-warning)_45%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-warning)_10%,var(--ds-surface))] px-3 py-2 text-xs text-[var(--ds-ink-secondary)]">
+                {TAKE_PROFIT_NEEDS_STOP_LOSS_MESSAGE}
+              </p>
+            ) : null}
+          </div>
+        }
       />
 
       <RiskItem
@@ -456,7 +548,22 @@ export function RiskManager({
         onToggle={handleTrailingStopToggle}
         onChange={handleTrailingStopChange}
         color="blue"
+        hidePercent={risk.trailingStop.basis === "atr"}
         extra={
+          <div className="space-y-3">
+          <BasisButtons
+            legend="추적 기준"
+            options={TRAILING_BASIS_OPTIONS}
+            value={trailingBasisOf(risk.trailingStop)}
+            onSelect={handleTrailingBasisChange}
+          />
+          {risk.trailingStop.basis === "atr" ? (
+            <AtrFields
+              period={risk.trailingStop.atrPeriod}
+              multiplier={risk.trailingStop.atrMultiplier}
+              onChange={handleTrailingAtrChange}
+            />
+          ) : null}
           <div className="grid gap-3 sm:grid-cols-2">
             <OptionalNumericField
               label="강세장 폭 (선택)"
@@ -482,6 +589,7 @@ export function RiskManager({
               suffix="%"
               onChange={(activationProfitPct) => handleTrailingStopExtraChange({ activationProfitPct })}
             />
+          </div>
           </div>
         }
       />
@@ -588,6 +696,70 @@ export function RiskManager({
           />
         </LabeledField>
       </RuleCard>
+
+      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+        <p className="mb-1 text-sm font-medium text-slate-900">보유 기간 청산</p>
+        <p className="mb-3 text-xs text-slate-500">
+          입력 시 장마감 강제청산 스위치와 독립으로 적용됩니다(비움=미사용).
+        </p>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <OptionalNumericField
+            label="최대 보유 봉 수"
+            value={risk.timeStop.maxBars ?? null}
+            min={1}
+            max={100000}
+            step={1}
+            suffix="봉"
+            onChange={(value) => handleTimeStopLimitChange("maxBars", value === null ? null : Math.trunc(value))}
+          />
+          <OptionalNumericField
+            label="최대 보유 거래일 수"
+            value={risk.timeStop.maxDays ?? null}
+            min={1}
+            max={10000}
+            step={1}
+            suffix="일"
+            onChange={(value) => handleTimeStopLimitChange("maxDays", value === null ? null : Math.trunc(value))}
+          />
+        </div>
+      </div>
+
+      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+        <p className="mb-1 text-sm font-medium text-slate-900">매도 후 재진입 대기</p>
+        <p className="mb-3 text-xs text-slate-500">청산 뒤 설정한 봉 수 동안 같은 종목에 다시 진입하지 않습니다(비움=미사용).</p>
+        <OptionalNumericField
+          label="대기 봉 수"
+          value={risk.reentryCooldown?.bars ?? null}
+          min={1}
+          max={100000}
+          step={1}
+          suffix="봉"
+          onChange={(value) => handleReentryChange({ bars: value === null ? null : Math.trunc(value) })}
+        />
+        <label className="mt-3 flex items-center gap-2 text-sm text-slate-600">
+          <input
+            type="checkbox"
+            checked={risk.reentryCooldown?.after === "loss_exit"}
+            onChange={(e) => handleReentryChange({ after: e.target.checked ? "loss_exit" : null })}
+            className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-400"
+          />
+          손실 청산 후에만 대기
+        </label>
+      </div>
+
+      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+        <p className="mb-1 text-sm font-medium text-slate-900">최대 추가매수 횟수</p>
+        <p className="mb-3 text-xs text-slate-500">한 포지션에 추가매수할 수 있는 최대 횟수입니다(비움=제한 없음).</p>
+        <OptionalNumericField
+          label="추가매수 횟수"
+          value={risk.maxScaleInCount ?? null}
+          min={1}
+          max={1000}
+          step={1}
+          suffix="회"
+          onChange={(value) => handleMaxScaleInChange(value === null ? null : Math.trunc(value))}
+        />
+      </div>
 
       <RuleCard
         id="regime-guard"
@@ -759,6 +931,8 @@ interface RiskItemProps {
   color: "red" | "green" | "blue";
   /** 켜졌을 때 퍼센트 입력 아래에 덧붙일 UI. **옵셔널** — 익절·트레일링도 이 컴포넌트를 쓴다. */
   extra?: ReactNode;
+  /** ATR·R배수 기준에서는 퍼센트 입력을 숨긴다. */
+  hidePercent?: boolean;
 }
 
 function RiskItem({
@@ -772,6 +946,7 @@ function RiskItem({
   onChange,
   color,
   extra,
+  hidePercent,
 }: RiskItemProps) {
   // 켜진 카드의 옅은 색 바탕은 ds 토큰을 섞어 만든다. Tailwind `dark:` 는 OS 설정을 따라
   // 앱 어두운 테마에서 밝은 분홍 바탕 + 밝은 ds 글자(판독 불가)가 됐다(LIVE2 W07).
@@ -837,7 +1012,7 @@ function RiskItem({
 
       <p className="mb-2 text-xs text-slate-500">{description}</p>
 
-      {enabled && (
+      {enabled && !hidePercent && (
         <div className="flex items-center gap-2">
           <label htmlFor={sliderId} className="sr-only">{title} 퍼센트 슬라이더</label>
           <input
@@ -1046,5 +1221,78 @@ function OptionalNumericField({
       </div>
       {hint ? <span className="mt-1 block text-xs text-slate-500">{hint}</span> : null}
     </LabeledField>
+  );
+}
+
+const BASIS_BUTTON_ON =
+  "border-[color-mix(in_srgb,var(--ds-primary)_55%,var(--ds-hairline))] bg-[color-mix(in_srgb,var(--ds-primary)_16%,var(--ds-surface))] font-medium text-[var(--ds-ink)]";
+
+function BasisButtons<T extends string>({
+  legend,
+  options,
+  value,
+  onSelect,
+}: {
+  legend: string;
+  options: { value: T; label: string; hint: string }[];
+  value: T;
+  onSelect: (value: T) => void;
+}) {
+  return (
+    <fieldset>
+      <legend className="mb-1 block text-xs font-medium text-slate-600">{legend}</legend>
+      <div className="flex flex-wrap gap-2">
+        {options.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            onClick={() => onSelect(option.value)}
+            aria-pressed={value === option.value}
+            className={cn(
+              "rounded border px-2.5 py-1 text-xs focus-ring",
+              value === option.value ? BASIS_BUTTON_ON : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+            )}
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>
+      <p className="mt-1.5 text-xs text-slate-500">{options.find((option) => option.value === value)?.hint}</p>
+    </fieldset>
+  );
+}
+
+function AtrFields({
+  period,
+  multiplier,
+  onChange,
+}: {
+  period?: number | null;
+  multiplier?: number | null;
+  onChange: (key: "atrPeriod" | "atrMultiplier", value: number | null) => void;
+}) {
+  return (
+    <div className="grid gap-3 sm:grid-cols-2">
+      <OptionalNumericField
+        label="ATR 기간"
+        hint="1 이상의 정수입니다."
+        value={period ?? null}
+        min={1}
+        max={500}
+        step={1}
+        suffix="봉"
+        onChange={(value) => onChange("atrPeriod", value === null ? null : Math.trunc(value))}
+      />
+      <OptionalNumericField
+        label="ATR 배수"
+        hint="0보다 커야 합니다."
+        value={multiplier ?? null}
+        min={0.1}
+        max={100}
+        step={0.1}
+        suffix="배"
+        onChange={(value) => onChange("atrMultiplier", value)}
+      />
+    </div>
   );
 }

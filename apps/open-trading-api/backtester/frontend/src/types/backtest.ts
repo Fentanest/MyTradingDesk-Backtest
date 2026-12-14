@@ -4,6 +4,9 @@
 
 export type UsOrderWindow = "daytime" | "premarket" | "regular" | "after";
 
+/** 체결 모델. order_book 은 호가 스냅샷(book_snapshots)이 있어야 하며 UI 에서는 보내지 않는다. */
+export type BacktestFillModel = "candle_close" | "next_bar_open" | "intraday_hl" | "order_book";
+
 export interface BacktestRequest {
   strategy_id?: string;
   yaml_content?: string;
@@ -37,7 +40,7 @@ export interface BacktestRequest {
   walk_forward?: WalkForwardRequest;
   max_grid_candidates?: number;
   max_grid_parallelism?: number;
-  fill_model?: "candle_close" | "order_book";
+  fill_model?: BacktestFillModel;
   book_snapshots?: Record<string, Record<string, {
     bids: Array<{ price: number; quantity: number }>;
     asks: Array<{ price: number; quantity: number }>;
@@ -162,7 +165,7 @@ export interface CustomBacktestRequest {
   /** 비용 기본값을 고르는 증권사 id(kiwoom·toss·ls·kis_bankis·kis_branch). */
   broker?: string;
   membership_mode?: "off" | "warn" | "strict";
-  fill_model?: "candle_close" | "order_book";
+  fill_model?: BacktestFillModel;
   portfolio_allocation?: "equal_static" | "equal_rebalance" | "dynamic_universe";
   rebalance_every_bars?: number;
   dynamic_universe?: DynamicUniverseRequest;
