@@ -821,7 +821,9 @@ fn collect_builder_risk_settings(state: &Value) -> Result<RuntimeRiskSettings, S
             "breakEven" => "break_even", "timeStop" => "time_stop", "entryWindow" => "entry_window",
             "adaptiveExit" => "adaptive_exit", "profitProtect" => "profit_protect", "regimeGuard" => "regime_guard",
             "maxDailyBuysPerSymbol" => "max_daily_buys_per_symbol", "maxPositionSize" => "max_position_size",
-            "reentryCooldown" => "reentry_cooldown", "maxScaleInCount" => "max_scale_in_count", other => other,
+            "reentryCooldown" => "reentry_cooldown", "maxScaleInCount" => "max_scale_in_count",
+            "maxOpenPositions" => "max_open_positions", "dailyLossLimitPct" => "daily_loss_limit_pct", "maxDrawdownLimitPct" => "max_drawdown_limit_pct",
+            "minCashReservePct" => "min_cash_reserve_pct", "volatilityTarget" => "volatility_target", other => other,
         };
         let fields = if let Some(fields) = value.as_object() {
             Value::Object(fields.iter().map(|(k,v)| {
@@ -831,7 +833,8 @@ fn collect_builder_risk_settings(state: &Value) -> Result<RuntimeRiskSettings, S
                     "inhibitExitWhenBull" => "inhibit_exit_when_bull", "overheatRsi" => "overheat_rsi",
                     "forceExitAtHhmm" => "force_exit_at_hhmm", "allowEntryAfterHhmm" => "allow_entry_after_hhmm", "allowEntryBeforeHhmm" => "allow_entry_before_hhmm", "allowOvernight" => "allow_overnight",
                     "atrPeriod" => "atr_period", "atrMultiplier" => "atr_multiplier", "rMultiple" => "r_multiple",
-                    "maxBars" => "max_bars", "maxDays" => "max_days", other => other,
+                    "maxBars" => "max_bars", "maxDays" => "max_days",
+                    "targetAnnualPct" => "target_annual_pct", "lookbackBars" => "lookback_bars", "maxScale" => "max_scale", other => other,
                 };
                 (k.to_string(),v.clone())
             }).collect())
@@ -856,6 +859,17 @@ pub(crate) fn collect_strategy_risk_settings(strategy: &KisStrategy) -> Result<R
     // Same rules as parser_normalization::validate_spl_fields, enforced again here
     // so a KisStrategy built without the parser is rejected instead of panicking.
     let invalid = |path: &str| format!("RISK_FIELD_INVALID: risk.{path}");
+    // R2 계약 확장(포트폴리오 위험 한도)은 R3(BT)/R5a(WTS) 실행 구현 전까지 조용히 무시하지 않고 명시 거부한다.
+    let r2_unsupported = |path: &str| format!("RISK_R2_EXECUTION_UNSUPPORTED: risk.{path} (R3/R5a 실행 구현 전)");
+    for (path, on) in [
+        ("max_open_positions", risk.max_open_positions.is_some()),
+        ("daily_loss_limit_pct", risk.daily_loss_limit_pct.is_some()),
+        ("max_drawdown_limit_pct", risk.max_drawdown_limit_pct.is_some()),
+        ("min_cash_reserve_pct", risk.min_cash_reserve_pct.is_some()),
+        ("volatility_target", risk.volatility_target.as_ref().is_some_and(|v| v.enabled)),
+    ] {
+        if on { return Err(r2_unsupported(path)); }
+    }
     // `basis: atr` (손절·익절·추적손절)와 `basis: r_multiple`(익절)은 %가 아니라 자기 파라미터로 판정한다.
     let ext_basis = |block: &str, config: &crate::parser::RiskConfig| -> Option<&'static str> {
         match config.basis.as_deref().map(|b| b.trim().to_ascii_lowercase()).as_deref() {
@@ -2526,6 +2540,10 @@ pub fn validate_position_sizing(strategy: &KisStrategy) -> Result<Option<Positio
         (None, None) if sizing.fixed_cash.is_none() => return Err(invalid("basis")),
         _ => {}
     }
+    // R2: atr_risk 는 R3/R5a 실행 구현 전까지 조용히 다른 규칙으로 바꾸지 않고 명시 거부한다.
+    if basis.is_some_and(|b| crate::parser::normalization::canonical_sizing_basis(b) == Some("atr_risk")) {
+        return Err("POSITION_SIZING_R2_EXECUTION_UNSUPPORTED: strategy.position_sizing.basis=atr_risk (R3/R5a 실행 구현 전)".into());
+    }
     // 명시 금액이 가장 구체적인 지시라 비율 설정을 이긴다.
     if let Some(cash) = sizing.fixed_cash {
         return Ok(Some(PositionSizingRule::FixedCash(cash)));
@@ -3027,7 +3045,7 @@ mod tests {
             validate_position_sizing(&doc)
         };
         let sizing = |basis: Option<&str>, value: Option<f64>, cash: Option<f64>| {
-            Some(PositionSizing { basis: basis.map(str::to_string), value, fixed_cash: cash })
+            Some(PositionSizing { basis: basis.map(str::to_string), value, fixed_cash: cash, ..Default::default() })
         };
         assert_eq!(with(None), Ok(None));
         assert_eq!(with(sizing(Some("capital_pct"), Some(10.0), None)), Ok(Some(PositionSizingRule::EquityPct(10.0))));

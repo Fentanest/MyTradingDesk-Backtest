@@ -99,6 +99,24 @@ def validate_risk_fields(risk):
                         ('reentry_cooldown.bars', (risk.get('reentry_cooldown') or {}).get('bars') if isinstance(risk.get('reentry_cooldown'), dict) else None)):
         if value is not None and not (_integer(value) and value >= 1):
             fail(path)
+    # R2 확장: 포트폴리오 위험 한도(값이 있으면 enabled 와 무관하게 범위를 본다).
+    for path, ok in (('max_open_positions', lambda n: _integer(n) and n >= 1),
+                     ('daily_loss_limit_pct', lambda n: _number(n) and 0 < n <= 100),
+                     ('max_drawdown_limit_pct', lambda n: _number(n) and 0 < n <= 100),
+                     ('min_cash_reserve_pct', lambda n: _number(n) and 0 <= n < 100)):
+        if risk.get(path) is not None and not ok(risk[path]):
+            fail(path)
+    vt = risk.get('volatility_target')
+    if vt is not None:
+        if not isinstance(vt, dict) or not isinstance(vt.get('enabled'), bool):
+            fail('volatility_target.enabled')
+        for path, ok in (('target_annual_pct', lambda n: _number(n) and n > 0),
+                         ('lookback_bars', lambda n: _integer(n) and n >= 3),
+                         ('max_scale', lambda n: _number(n) and n > 0)):
+            if vt.get(path) is not None and not ok(vt[path]):
+                fail(f'volatility_target.{path}')
+            if vt['enabled'] is True and vt.get(path) is None:
+                fail(f'volatility_target.{path}')
     for block in ('stop_loss', 'take_profit', 'trailing_stop'):
         config = risk.get(block) if isinstance(risk.get(block), dict) else {}
         if config.get('atr_period') is not None and not (_integer(config['atr_period']) and config['atr_period'] >= 1):
@@ -112,7 +130,7 @@ STOP_LOSS_BASIS_ALIASES = {'entry_pct': 'entry_pct', 'equity_pct': 'equity_pct',
 POSITION_SIZING_ALIASES = {
     'equity_pct': 'equity_pct', 'capital_pct': 'equity_pct', 'cash_pct': 'cash_pct', 'available_cash_pct': 'cash_pct',
     'fixed_cash': 'fixed_cash', 'fixed_amount': 'fixed_cash', 'fixed_qty': 'fixed_qty', 'fixed_quantity': 'fixed_qty',
-    'risk_pct': 'risk_pct',
+    'risk_pct': 'risk_pct', 'atr_risk': 'atr_risk',
 }
 
 
@@ -165,6 +183,22 @@ def validate_sizing_and_risk_blocks(doc):
             invalid('basis')
         if value is None and basis is not None:
             invalid('value')
+        # R2: atr_risk 는 value(≤100)·atr_period·atr_multiplier 모두 필수, 두 ATR 필드는 atr_risk 에서만 허용, fixed_cash 와 혼용 금지.
+        period, multiplier = sizing.get('atr_period'), sizing.get('atr_multiplier')
+        if canonical_sizing_basis(basis) == 'atr_risk':
+            if cash is not None:
+                invalid('fixed_cash')
+            if value > 100:
+                invalid('value')
+            if not (_integer(period) and period >= 1):
+                invalid('atr_period')
+            if not _positive_finite(multiplier):
+                invalid('atr_multiplier')
+        else:
+            if period is not None:
+                invalid('atr_period')
+            if multiplier is not None:
+                invalid('atr_multiplier')
     risk = doc.get('risk') if isinstance(doc.get('risk'), dict) else {}
     for block in ('stop_loss', 'take_profit', 'trailing_stop', 'break_even'):
         config = risk.get(block)

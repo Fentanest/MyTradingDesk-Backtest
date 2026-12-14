@@ -122,7 +122,7 @@ export interface KisStrategyFile {
     builder_mode?: "algorithm_graph" | "stage_builder";
     // 느슨한 string 이다 — 손으로 쓴 YAML 에 `capital_pct` 같은 별칭이 올 수
     // 있고, 유니온으로 좁히면 유효한 파일을 타입에서 거부하게 된다.
-    position_sizing?: { basis?: string; value?: number; fixed_cash?: number };
+    position_sizing?: { basis?: string; value?: number; fixed_cash?: number; atr_period?: number; atr_multiplier?: number };
     param_groups?:
       | Array<{
           id: string;
@@ -217,6 +217,11 @@ export interface KisStrategyFile {
     time_stop?: { enabled: boolean; force_exit_at_hhmm?: string; max_bars?: number; max_days?: number };
     reentry_cooldown?: { enabled: boolean; bars?: number; after?: "any_exit" | "loss_exit" };
     max_scale_in_count?: number;
+    max_open_positions?: number;
+    daily_loss_limit_pct?: number;
+    max_drawdown_limit_pct?: number;
+    min_cash_reserve_pct?: number;
+    volatility_target?: { enabled: boolean; target_annual_pct?: number; lookback_bars?: number; max_scale?: number };
     entry_window?: {
       enabled: boolean;
       allow_entry_after_hhmm: string;

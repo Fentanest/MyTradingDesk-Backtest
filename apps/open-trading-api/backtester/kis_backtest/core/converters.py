@@ -526,6 +526,8 @@ def _convert_position_sizing(sizing, params=None, overrides=None) -> Optional["P
     resolved = ParamResolver.resolve({"value": value}, params or {}, overrides or {})
     value = resolved.get("value", value)
     schema = PositionSizingSchema(basis=str(basis), value=float(value))
+    if schema.normalized_basis == "atr_risk":
+        raise ValueError("LEAN_PROTECT_LEDGER_UNSUPPORTED: strategy.position_sizing.basis=atr_risk (R3/R5a 실행 전, Rust 재생 엔진 사용)")
     if schema.normalized_basis is None:
         raise ValueError(
             f"알 수 없는 진입 크기 기준입니다: {basis} "

@@ -292,7 +292,8 @@ export type PositionSizingBasis =
   | "equity_pct"
   | "cash_pct"
   | "fixed_qty"
-  | "risk_pct";
+  | "risk_pct"
+  | "atr_risk";
 
 /**
  * 전략 **전체**의 진입 크기 기본값. 조건 단위 사이징(`BuilderStageSizingBasis`,
@@ -307,6 +308,9 @@ export interface PositionSizing {
   basis: PositionSizingBasis;
   value: number;
   fixedCash: number | null;
+  /** R2 확장(`basis: atr_risk`): Wilder ATR 기간·배수. 다른 basis 에서는 YAML 에 적지 않는다(실행은 R3/R5a). */
+  atrPeriod?: number;
+  atrMultiplier?: number;
   declaredBasis?: string;
   declaredValue?: number;
 }
@@ -331,6 +335,20 @@ export interface RiskManagement {
   /** S1 확장(실행은 S2). 없으면 키를 만들지 않아 DEFAULT_RISK_MANAGEMENT 는 그대로다. */
   reentryCooldown?: ReentryCooldownRule;
   maxScaleInCount?: number | null;
+  /** R2 확장 포트폴리오 위험 한도(실행은 R3/R5a). null/꺼짐 = 비활성이며 YAML 에 적지 않는다. */
+  maxOpenPositions: number | null;
+  dailyLossLimitPct: number | null;
+  maxDrawdownLimitPct: number | null;
+  minCashReservePct: number | null;
+  volatilityTarget: VolatilityTargetRule;
+}
+
+/** R2 확장 `risk.volatility_target`: 켜지면 세 값 모두 YAML 필수(무음 폴백 없음). */
+export interface VolatilityTargetRule {
+  enabled: boolean;
+  targetAnnualPct: number;
+  lookbackBars: number;
+  maxScale: number;
 }
 
 export type BuilderRuntimeParamType = "int" | "float" | "number" | "string" | "boolean" | "select";
@@ -530,6 +548,15 @@ export interface YamlPositionSizing {
   basis?: string;
   value?: number;
   fixed_cash?: number;
+  atr_period?: number;
+  atr_multiplier?: number;
+}
+
+export interface YamlVolatilityTarget {
+  enabled: boolean;
+  target_annual_pct?: number;
+  lookback_bars?: number;
+  max_scale?: number;
 }
 
 export interface YamlRisk {
@@ -551,6 +578,11 @@ export interface YamlRisk {
   time_stop?: { enabled: boolean; force_exit_at_hhmm?: string; max_bars?: number; max_days?: number };
   reentry_cooldown?: { enabled: boolean; bars?: number; after?: "any_exit" | "loss_exit" };
   max_scale_in_count?: number;
+  max_open_positions?: number;
+  daily_loss_limit_pct?: number;
+  max_drawdown_limit_pct?: number;
+  min_cash_reserve_pct?: number;
+  volatility_target?: YamlVolatilityTarget;
   entry_window?: {
     enabled: boolean;
     allow_entry_after_hhmm: string;
@@ -715,6 +747,8 @@ export const DEFAULT_POSITION_SIZING: PositionSizing = {
   basis: "equity_pct",
   value: 10,
   fixedCash: null,
+  atrPeriod: 14,
+  atrMultiplier: 2,
 };
 
 export const DEFAULT_RISK_MANAGEMENT: RiskManagement = {
@@ -740,6 +774,11 @@ export const DEFAULT_RISK_MANAGEMENT: RiskManagement = {
     bullSellFraction: null,
   },
   maxDailyBuysPerSymbol: null,
+  maxOpenPositions: null,
+  dailyLossLimitPct: null,
+  maxDrawdownLimitPct: null,
+  minCashReservePct: null,
+  volatilityTarget: { enabled: false, targetAnnualPct: 15, lookbackBars: 20, maxScale: 1 },
 };
 
 // ============================================================

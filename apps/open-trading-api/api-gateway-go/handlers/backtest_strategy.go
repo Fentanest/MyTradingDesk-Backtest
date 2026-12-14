@@ -160,12 +160,24 @@ func leanUnsupportedStrategy(s map[string]any, overrides ...map[string]any) bool
 }
 
 // leanUnsupportedRisk detects the S1 risk extensions (ATR/R-multiple bases, time_stop max_bars/max_days,
-// reentry_cooldown, max_scale_in_count). Their execution is Rust-only (S2), so routing must not pick LEAN.
+// reentry_cooldown, max_scale_in_count) and the R2 portfolio risk fields (max_open_positions, daily/drawdown loss
+// limits, min_cash_reserve_pct, enabled volatility_target, position_sizing basis atr_risk). Their execution is
+// Rust-only, so routing must not pick LEAN.
 func leanUnsupportedRisk(source string) bool {
 	var doc struct {
-		Risk map[string]any `yaml:"risk"`
+		Risk     map[string]any `yaml:"risk"`
+		Strategy map[string]any `yaml:"strategy"`
 	}
-	if yaml.Unmarshal([]byte(source), &doc) != nil || doc.Risk == nil {
+	if yaml.Unmarshal([]byte(source), &doc) != nil {
+		return false
+	}
+	if sizing, _ := doc.Strategy["position_sizing"].(map[string]any); sizing != nil {
+		basis, _ := sizing["basis"].(string)
+		if strings.ToLower(strings.TrimSpace(basis)) == "atr_risk" {
+			return true
+		}
+	}
+	if doc.Risk == nil {
 		return false
 	}
 	asMap := func(v any) map[string]any {
@@ -186,6 +198,14 @@ func leanUnsupportedRisk(source string) bool {
 		return true
 	}
 	if enabled, _ := asMap(doc.Risk["reentry_cooldown"])["enabled"].(bool); enabled {
+		return true
+	}
+	for _, key := range []string{"max_open_positions", "daily_loss_limit_pct", "max_drawdown_limit_pct", "min_cash_reserve_pct"} {
+		if doc.Risk[key] != nil {
+			return true
+		}
+	}
+	if enabled, _ := asMap(doc.Risk["volatility_target"])["enabled"].(bool); enabled {
 		return true
 	}
 	return doc.Risk["max_scale_in_count"] != nil

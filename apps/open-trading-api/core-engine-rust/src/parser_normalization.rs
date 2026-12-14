@@ -424,7 +424,7 @@ fn normalize_document_impl(doc: &mut Value, strict: bool) -> Result<()> {
     known_keys(strategy, "id category version builder_mode position_sizing param_groups params state graph indicators candlesticks entry trading exit", "strategy")?;
     known_keys(
         &strategy["position_sizing"],
-        "basis value fixed_cash",
+        "basis value fixed_cash atr_period atr_multiplier",
         "strategy.position_sizing",
     )?;
     if let Some(params) = strategy["params"].as_mapping() {
@@ -566,7 +566,8 @@ fn normalize_document_impl(doc: &mut Value, strict: bool) -> Result<()> {
         }
     }
     let risk = &doc["risk"];
-    known_keys(risk, "stop_loss take_profit trailing_stop break_even max_position_size time_stop entry_window profit_protect regime_guard max_daily_buys_per_symbol reentry_cooldown max_scale_in_count", "risk")?;
+    known_keys(risk, "stop_loss take_profit trailing_stop break_even max_position_size time_stop entry_window profit_protect regime_guard max_daily_buys_per_symbol reentry_cooldown max_scale_in_count max_open_positions daily_loss_limit_pct max_drawdown_limit_pct min_cash_reserve_pct volatility_target", "risk")?;
+    known_keys(&risk["volatility_target"], "enabled target_annual_pct lookback_bars max_scale", "risk.volatility_target")?;
     for (name, keys) in [
         ("stop_loss", "enabled percent basis atr_period atr_multiplier"),
         ("take_profit", "enabled percent basis atr_period atr_multiplier r_multiple"),
@@ -663,6 +664,7 @@ pub(crate) const POSITION_SIZING_ALIASES: &[(&str, &str)] = &[
     ("fixed_qty", "fixed_qty"),
     ("fixed_quantity", "fixed_qty"),
     ("risk_pct", "risk_pct"),
+    ("atr_risk", "atr_risk"),
 ];
 
 fn canonical_alias(table: &'static [(&str, &str)], raw: &str) -> Option<&'static str> {
@@ -705,6 +707,19 @@ fn validate_sizing_and_risk_blocks(doc: &Value) -> Result<()> {
         }
         if value.is_null() && !basis.is_null() {
             return Err(invalid("value"));
+        }
+        // R2: atr_risk 는 value(≤100)·atr_period·atr_multiplier 가 모두 YAML 에 있어야 하고,
+        // 그 두 필드는 atr_risk 에서만 허용한다(무음 폴백·혼용 금지). fixed_cash 최우선 계약과 함께 쓸 수 없다.
+        let atr_risk = basis.as_str().and_then(canonical_sizing_basis) == Some("atr_risk");
+        let (period, multiplier) = (&sizing["atr_period"], &sizing["atr_multiplier"]);
+        if atr_risk {
+            if !cash.is_null() { return Err(invalid("fixed_cash")); }
+            if value.as_f64().is_some_and(|v| v > 100.0) { return Err(invalid("value")); }
+            if !period.as_f64().is_some_and(|n| n.is_finite() && n >= 1.0 && n.fract() == 0.0) { return Err(invalid("atr_period")); }
+            if !positive_finite(multiplier) { return Err(invalid("atr_multiplier")); }
+        } else {
+            if !period.is_null() { return Err(invalid("atr_period")); }
+            if !multiplier.is_null() { return Err(invalid("atr_multiplier")); }
         }
     }
     let risk = &doc["risk"];
@@ -758,6 +773,39 @@ fn validate_sizing_and_risk_blocks(doc: &Value) -> Result<()> {
         }
         if !cooldown["after"].is_null() && !matches!(cooldown["after"].as_str(), Some("any_exit" | "loss_exit")) {
             return Err("RISK_FIELD_INVALID: risk.reentry_cooldown.after".into());
+        }
+    }
+    // R2: 포트폴리오 위험 한도(실행은 R3/R5a). 존재하면 범위·유한성을 항상 검사한다.
+    let bad = |path: &str| format!("RISK_FIELD_INVALID: risk.{path}");
+    let finite = |v: &Value| v.as_f64().filter(|n| n.is_finite());
+    let max_open = &risk["max_open_positions"];
+    if !max_open.is_null() && !finite(max_open).is_some_and(|n| n >= 1.0 && n.fract() == 0.0) {
+        return Err(bad("max_open_positions"));
+    }
+    for field in ["daily_loss_limit_pct", "max_drawdown_limit_pct"] {
+        let v = &risk[field];
+        if !v.is_null() && !finite(v).is_some_and(|n| n > 0.0 && n <= 100.0) {
+            return Err(bad(field));
+        }
+    }
+    let reserve = &risk["min_cash_reserve_pct"];
+    if !reserve.is_null() && !finite(reserve).is_some_and(|n| (0.0..100.0).contains(&n)) {
+        return Err(bad("min_cash_reserve_pct"));
+    }
+    let vt = &risk["volatility_target"];
+    if !vt.is_null() {
+        let enabled = match vt["enabled"].as_bool() {
+            Some(enabled) => enabled,
+            None => return Err(bad("volatility_target.enabled")),
+        };
+        let (target, lookback, scale) = (&vt["target_annual_pct"], &vt["lookback_bars"], &vt["max_scale"]);
+        if !target.is_null() && !positive_finite(target) { return Err(bad("volatility_target.target_annual_pct")); }
+        if !lookback.is_null() && !finite(lookback).is_some_and(|n| n >= 3.0 && n.fract() == 0.0) { return Err(bad("volatility_target.lookback_bars")); }
+        if !scale.is_null() && !positive_finite(scale) { return Err(bad("volatility_target.max_scale")); }
+        if enabled {
+            for (name, v) in [("target_annual_pct", target), ("lookback_bars", lookback), ("max_scale", scale)] {
+                if v.is_null() { return Err(bad(&format!("volatility_target.{name}"))); }
+            }
         }
     }
     Ok(())
