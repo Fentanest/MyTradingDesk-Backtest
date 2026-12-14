@@ -14,7 +14,10 @@ import type {
   YamlCandlestick,
   PositionSizing,
   YamlPositionSizing,
+  YamlVolatilityTarget,
+  RiskManagement,
 } from "./builder-types";
+import { DEFAULT_RISK_MANAGEMENT } from "./builder-types";
 import { CANDLESTICK_PATTERNS } from "./constants";
 
 const CANDLESTICK_IDS = new Set(CANDLESTICK_PATTERNS.map((pattern) => pattern.id));
@@ -381,6 +384,11 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
           }
         : undefined,
       max_scale_in_count: state.risk.maxScaleInCount ?? undefined,
+      max_open_positions: state.risk.maxOpenPositions ?? undefined,
+      daily_loss_limit_pct: state.risk.dailyLossLimitPct ?? undefined,
+      max_drawdown_limit_pct: state.risk.maxDrawdownLimitPct ?? undefined,
+      min_cash_reserve_pct: state.risk.minCashReservePct ?? undefined,
+      volatility_target: serializeVolatilityTarget(state.risk.volatilityTarget),
     },
     ui: {
       ...state.uiExtras,
@@ -419,6 +427,15 @@ export function buildYamlStrategy(state: BuilderState): YamlStrategy {
  * 두 엔진이 다른 필드를 보기 때문이 아니라, 한쪽만 적으면 나중에 어느 한
  * 엔진이 필드 하나를 못 읽게 됐을 때 조용히 다른 수량이 나오기 때문이다.
  */
+/** 켜졌거나 꺼진 채 기본값과 다른 값을 가진 경우만 적는다 — 기본 상태의 내보내기는 바이트 그대로다. */
+function serializeVolatilityTarget(vt?: RiskManagement["volatilityTarget"]): YamlVolatilityTarget | undefined {
+  if (!vt) return undefined;
+  const d = DEFAULT_RISK_MANAGEMENT.volatilityTarget;
+  const changed = vt.targetAnnualPct !== d.targetAnnualPct || vt.lookbackBars !== d.lookbackBars || vt.maxScale !== d.maxScale;
+  if (!vt.enabled && !changed) return undefined;
+  return { enabled: vt.enabled, target_annual_pct: vt.targetAnnualPct, lookback_bars: vt.lookbackBars, max_scale: vt.maxScale };
+}
+
 function serializePositionSizing(
   sizing?: PositionSizing,
 ): YamlPositionSizing | undefined {
@@ -430,6 +447,9 @@ function serializePositionSizing(
   }
   if (!(sizing.value > 0)) {
     return undefined;
+  }
+  if (sizing.basis === "atr_risk") {
+    return { basis: sizing.basis, value: sizing.value, atr_period: sizing.atrPeriod, atr_multiplier: sizing.atrMultiplier };
   }
   return { basis: sizing.basis, value: sizing.value };
 }

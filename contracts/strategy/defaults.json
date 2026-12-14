@@ -16,7 +16,8 @@
   "fixed_amount": "fixed_cash",
   "fixed_qty": "fixed_qty",
   "fixed_quantity": "fixed_qty",
-  "risk_pct": "risk_pct"
+  "risk_pct": "risk_pct",
+  "atr_risk": "atr_risk"
  },
  "builder_ui_defaults": {
   "_comment": "편집기 토글 시작값이다. YAML 읽기·검증의 무음 폴백이 아니다. builder-types.ts 의 DEFAULT_POSITION_SIZING·DEFAULT_RISK_MANAGEMENT 와 계약 시험으로 일치를 강제한다.",
@@ -24,7 +25,9 @@
    "enabled": false,
    "basis": "equity_pct",
    "value": 10,
-   "fixedCash": null
+   "fixedCash": null,
+   "atrPeriod": 14,
+   "atrMultiplier": 2
   },
   "risk_management": {
    "stopLoss": {
@@ -69,7 +72,17 @@
     "trendPeriod": 20,
     "bullSellFraction": null
    },
-   "maxDailyBuysPerSymbol": null
+   "maxDailyBuysPerSymbol": null,
+   "maxOpenPositions": null,
+   "dailyLossLimitPct": null,
+   "maxDrawdownLimitPct": null,
+   "minCashReservePct": null,
+   "volatilityTarget": {
+    "enabled": false,
+    "targetAnnualPct": 15,
+    "lookbackBars": 20,
+    "maxScale": 1
+   }
   }
  }
 }

@@ -216,6 +216,20 @@ impl EffectiveRiskPolicy {
             out.unresolved
                 .push("risk.max_position_size must be within 0..=1".into());
         }
+        // R2 계약 확장은 R3/R5a 실행 구현 전까지 조용히 무시되지 않도록 fail-closed 한다.
+        for (name, on) in [
+            ("max_open_positions", risk.max_open_positions.is_some()),
+            ("daily_loss_limit_pct", risk.daily_loss_limit_pct.is_some()),
+            ("max_drawdown_limit_pct", risk.max_drawdown_limit_pct.is_some()),
+            ("min_cash_reserve_pct", risk.min_cash_reserve_pct.is_some()),
+            ("volatility_target", risk.volatility_target.as_ref().is_some_and(|v| v.enabled)),
+        ] {
+            if on {
+                out.unresolved.push(format!(
+                    "risk.{name}는 아직 실행을 지원하지 않습니다(R3/R5a 구현 전)"
+                ));
+            }
+        }
         if let Some(request) = &job.risk {
             for (key, value) in request {
                 if let Some(fields) = value.as_object() {
@@ -332,6 +346,32 @@ mod overnight_tests {
         assert!(err.contains("RISK_POLICY_UNRESOLVED") && err.contains("force_exit_at_hhmm"), "{err}");
         let plain = crate::parser::parse_yaml_str(&format!("{base}  stop_loss: {{enabled: true, percent: 3}}\n")).unwrap();
         assert!(EffectiveRiskPolicy::resolve(&plain, &JobRiskPolicy::default()).validate(true).is_ok());
+    }
+
+    #[test]
+    fn r2_portfolio_risk_fails_closed_until_r3_r5a() {
+        let base = "version: \"1.2\"\nmetadata: {name: t}\nstrategy:\n  id: t\n  indicators: [{id: sma, alias: sma_1, params: {period: 5}}]\n  entry: {logic: AND, conditions: [{indicator: close, operator: greater_than, compare_to: sma_1}]}\n  exit: {logic: OR, conditions: [{indicator: close, operator: less_than, compare_to: sma_1}]}\n";
+        for risk in [
+            "  max_open_positions: 2\n",
+            "  daily_loss_limit_pct: 2\n",
+            "  max_drawdown_limit_pct: 10\n",
+            "  min_cash_reserve_pct: 5\n",
+            "  volatility_target: {enabled: true, target_annual_pct: 15, lookback_bars: 20, max_scale: 1}\n",
+        ] {
+            let doc = crate::parser::parse_yaml_str(&format!("{base}risk:\n{risk}")).unwrap();
+            let err = EffectiveRiskPolicy::resolve(&doc, &JobRiskPolicy::default()).validate(true).unwrap_err();
+            assert!(err.contains("RISK_POLICY_UNRESOLVED") && err.contains("R3/R5a"), "{risk}: {err}");
+            let err = crate::graph_runtime::model::collect_strategy_risk_settings(&doc).map(|_| ()).unwrap_err();
+            assert!(err.starts_with("RISK_R2_EXECUTION_UNSUPPORTED: risk."), "{risk}: {err}");
+        }
+        let sizing = crate::parser::parse_yaml_str(&format!("{base}  position_sizing: {{basis: atr_risk, value: 1, atr_period: 14, atr_multiplier: 2}}\n")).unwrap();
+        let err = crate::graph_runtime::model::validate_position_sizing(&sizing).unwrap_err();
+        assert!(err.starts_with("POSITION_SIZING_R2_EXECUTION_UNSUPPORTED"), "{err}");
+        // 꺼진 변동성 목표와 기존 위험·사이징은 영향이 없다.
+        let off = crate::parser::parse_yaml_str(&format!("{base}  position_sizing: {{basis: equity_pct, value: 10}}\nrisk:\n  volatility_target: {{enabled: false}}\n  stop_loss: {{enabled: true, percent: 3}}\n")).unwrap();
+        assert!(EffectiveRiskPolicy::resolve(&off, &JobRiskPolicy::default()).validate(true).is_ok());
+        assert!(crate::graph_runtime::model::collect_strategy_risk_settings(&off).is_ok());
+        assert!(crate::graph_runtime::model::validate_position_sizing(&off).is_ok());
     }
 
     #[test]

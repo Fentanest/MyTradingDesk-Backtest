@@ -116,9 +116,11 @@ class PositionSizingConfig(ExecutionModel):
     """
     basis: Optional[str] = Field(
         default=None,
-        description="equity_pct | cash_pct | fixed_cash | fixed_qty | risk_pct",
+        description="equity_pct | cash_pct | fixed_cash | fixed_qty | risk_pct | atr_risk",
     )
     value: Optional[float] = Field(default=None, description="비율(%) 또는 금액(원) 또는 수량(주)")
+    atr_period: Optional[Any] = Field(default=None, description="R2 atr_risk 의 Wilder ATR 기간(원값 보존, 검사는 정규화)")
+    atr_multiplier: Optional[Any] = Field(default=None, description="R2 atr_risk 의 ATR 배수(원값 보존, 검사는 정규화)")
     fixed_cash: Optional[float] = Field(
         default=None,
         description="사전 입력 금액. 적혀 있으면 basis 를 덮어쓴다(가장 구체적인 지시)",
@@ -158,6 +160,12 @@ class RiskConfig(ExecutionModel):
     # S1 계약(실행은 S2): 재진입 대기·추가매수 횟수 한도. 값 검사는 validate_risk_fields.
     reentry_cooldown: dict[str, Any] | None = None
     max_scale_in_count: Any | None = None
+    # R2 계약(실행은 R3/R5a): 포트폴리오 위험 한도. 값 검사는 validate_risk_fields.
+    max_open_positions: Any | None = None
+    daily_loss_limit_pct: Any | None = None
+    max_drawdown_limit_pct: Any | None = None
+    min_cash_reserve_pct: Any | None = None
+    volatility_target: dict[str, Any] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -172,6 +180,7 @@ class RiskConfig(ExecutionModel):
                 'break_even': 'enabled percent basis',
                 'time_stop': 'enabled force_exit_at_hhmm max_bars max_days',
                 'reentry_cooldown': 'enabled bars after',
+                'volatility_target': 'enabled target_annual_pct lookback_bars max_scale',
                 'entry_window': 'enabled allow_entry_after_hhmm allow_entry_before_hhmm allow_overnight',
                 'profit_protect': 'enabled activation_profit_pct protect_profit_pct',
                 'regime_guard': 'enabled bull_floor regime_lookback rsi_period trend_period bull_sell_fraction',

@@ -9207,12 +9207,11 @@ mod tests {
 
         // An offline endpoint pauses at the fetch boundary, so dropping the run
         // models interruption after refresh without sending a provider request.
-        let reached = Arc::new(tokio::sync::Notify::new());
-        let signal = reached.clone();
+        let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let app = axum::Router::new().fallback(move || {
-            let signal = signal.clone();
+            let signal = reached_tx.clone();
             async move {
-                signal.notify_one();
+                let _ = signal.send(());
                 std::future::pending::<axum::http::StatusCode>().await
             }
         });
@@ -9248,14 +9247,16 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"[broken");
         std::fs::write(&path, &original).unwrap();
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::select! {
-                _ = reached.notified() => {},
-                _ = run_backfill(state.clone(), opts.clone()) => panic!("catalog read stopped backfill"),
-            }
-        })
-        .await
-        .expect("backfill reaches fetch after the catalog recovers");
+        tokio::select! {
+            hit = reached_rx.recv() => {
+                assert!(hit.is_some(), "mock fetch server exited before request");
+            },
+            _ = run_backfill(state.clone(), opts.clone()) => panic!("catalog read stopped backfill"),
+        }
+        assert!(
+            reached_rx.try_recv().is_err(),
+            "first invocation reached fetch exactly once"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), original, "backfill never rewrites the catalog");
         let interrupted = load_progress(&root);
         assert!(interrupted.running, "startup resume remains eligible");
@@ -9265,14 +9266,16 @@ mod tests {
         assert!(interrupted.stopped_because.is_empty());
 
         // The next invocation reaches the same unfinished leg after writes recover.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::select! {
-                _ = reached.notified() => {},
-                _ = run_backfill(state, opts) => panic!("next backfill did not resume"),
-            }
-        })
-        .await
-        .expect("next invocation advances to fetch");
+        tokio::select! {
+            hit = reached_rx.recv() => {
+                assert!(hit.is_some(), "mock fetch server exited before request");
+            },
+            _ = run_backfill(state, opts) => panic!("next backfill did not resume"),
+        }
+        assert!(
+            reached_rx.try_recv().is_err(),
+            "second invocation reached fetch exactly once"
+        );
         assert!(load_progress(&root).running);
         assert_eq!(load_progress(&root).current, "us:AAPL:D");
         server.abort();

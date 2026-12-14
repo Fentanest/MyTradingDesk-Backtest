@@ -63,7 +63,7 @@ def resolve_policy(document, request=None):
             out["unresolved"].append(f"invalid HHMM: {value}")
         else:
             out[target] = int(digits[:2]) * 60 + int(digits[2:])
-    out["protect_ledger"] = lean_protect_ledger_path(risk)
+    out["protect_ledger"] = lean_protect_ledger_path(risk, document.get("strategy"))
     for key, value in (request.get("risk") or {}).items():
         out["sources"][f"risk.{key}"] = "request_overlay" if isinstance(value, dict) else "request"
         if isinstance(value, dict):
@@ -71,7 +71,7 @@ def resolve_policy(document, request=None):
     return out
 
 
-def lean_protect_ledger_path(risk):
+def lean_protect_ledger_path(risk, strategy=None):
     """Contract 1.2 LEAN: first path using the new protect/ledger semantics, else None."""
     risk = risk if isinstance(risk, dict) else {}
     trailing = risk.get("trailing_stop") if isinstance(risk.get("trailing_stop"), dict) else {}
@@ -97,6 +97,16 @@ def lean_protect_ledger_path(risk):
         return "risk.reentry_cooldown"
     if risk.get("max_scale_in_count") is not None:
         return "risk.max_scale_in_count"
+    # R2 확장(포트폴리오 위험 한도·atr_risk 사이징): 실행은 R3/R5a 라서 LEAN 은 거부한다.
+    for key in ("max_open_positions", "daily_loss_limit_pct", "max_drawdown_limit_pct", "min_cash_reserve_pct"):
+        if risk.get(key) is not None:
+            return f"risk.{key}"
+    vol = risk.get("volatility_target") if isinstance(risk.get("volatility_target"), dict) else {}
+    if vol.get("enabled") is True:
+        return "risk.volatility_target"
+    sizing = strategy.get("position_sizing") if isinstance(strategy, dict) else None
+    if isinstance(sizing, dict) and str(sizing.get("basis", "")).strip().lower() == "atr_risk":
+        return "strategy.position_sizing.basis"
     return None
 
 

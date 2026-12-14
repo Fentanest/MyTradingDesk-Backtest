@@ -726,9 +726,17 @@ function convertPositionSizing(parsed: KisStrategyFile): PositionSizing {
   if (typeof raw.value !== "number" || raw.value <= 0) {
     throw new Error("POSITION_SIZING_INVALID: strategy.position_sizing.value");
   }
+  const basis = normalizePositionSizingBasis(raw.basis);
+  if (basis === "atr_risk") {
+    // R2: 검증기가 value≤100·atr_period·atr_multiplier 필수를 이미 강제한다. 여기서도 폴백하지 않는다.
+    if (typeof raw.atr_period !== "number" || typeof raw.atr_multiplier !== "number") {
+      throw new Error("POSITION_SIZING_INVALID: strategy.position_sizing.atr_period");
+    }
+    return { enabled: true, basis, value: raw.value, fixedCash: null, atrPeriod: raw.atr_period, atrMultiplier: raw.atr_multiplier };
+  }
   return {
     enabled: true,
-    basis: normalizePositionSizingBasis(raw.basis),
+    basis,
     value: raw.value,
     fixedCash: null,
   };
@@ -816,6 +824,16 @@ function convertRisk(parsed: KisStrategyFile): RiskManagement {
       bullSellFraction: risk?.regime_guard?.bull_sell_fraction ?? null,
     },
     maxDailyBuysPerSymbol: risk?.max_daily_buys_per_symbol ?? null,
+    maxOpenPositions: risk?.max_open_positions ?? null,
+    dailyLossLimitPct: risk?.daily_loss_limit_pct ?? null,
+    maxDrawdownLimitPct: risk?.max_drawdown_limit_pct ?? null,
+    minCashReservePct: risk?.min_cash_reserve_pct ?? null,
+    volatilityTarget: {
+      enabled: risk?.volatility_target?.enabled ?? false,
+      targetAnnualPct: risk?.volatility_target?.target_annual_pct ?? defaults.volatilityTarget.targetAnnualPct,
+      lookbackBars: risk?.volatility_target?.lookback_bars ?? defaults.volatilityTarget.lookbackBars,
+      maxScale: risk?.volatility_target?.max_scale ?? defaults.volatilityTarget.maxScale,
+    },
     ...(risk?.reentry_cooldown
       ? {
           reentryCooldown: {
