@@ -1008,35 +1008,13 @@ mod bt138_tests {
         let path_a = write_by_id_row(&root, KEYS[0], "2026-03-02");
         // ③ has stored rows in the requested range, but its bad-row bucket is not represented.
         let _path_c = write_by_id_row(&root, KEYS[2], "2026-02-23");
-        let raw = r#"{"rsp_cd":"00000","g3204OutBlock1":[{"date":"20260304","open":"broken","high":"110","low":"90","close":"105","volume":"1"}]}"#.to_string();
-        let mut proof = crate::candle_ingestion::ProviderProof {
-            provider: "ls".into(),
-            endpoint_tr: "g3204".into(),
-            response_hash: crate::candle_csv::sha(raw.as_bytes()),
-            raw_response: raw,
-            response_at: "2026-03-04T20:00:00Z".into(),
-            http_status: 200,
-            ..Default::default()
-        };
-        let page = crate::provider_bad_rows::ingestion::classify_with_key(
+        crate::provider_bad_rows::tests::seed_us_period_bad_row(
             &root,
-            "bt138-badrow",
-            &crate::provider_bad_rows::ingestion::Coordinate {
-                market: "us",
-                venue: "us",
-                session: "regular",
-                symbol: SYMBOLS[2],
-                period: "W",
-            },
+            SYMBOLS[2],
+            "W",
             Some(KEYS[2]),
-            &mut proof,
-            None,
-            |ts| Ok(Some(ts)),
-            Utc::now(),
-            false,
-        )
-        .unwrap();
-        assert!(page.labels.iter().any(|label| label.bad_item_id.is_some()));
+            "20260304",
+        );
 
         let mut st = UsUpdateState {
             campaign_id: "bt138".into(),
@@ -1077,7 +1055,7 @@ mod bt138_tests {
                 &st,
                 &legs[3],
                 "provider_response_invalid",
-                "ls_g3204_missing_block: response missing g3204OutBlock1",
+                "provider_response_invalid: missing expected block",
             ),
         );
         st.failed_legs.push(ids[0].clone());
