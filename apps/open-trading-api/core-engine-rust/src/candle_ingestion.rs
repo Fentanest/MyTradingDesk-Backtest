@@ -11210,8 +11210,8 @@ mod tests {
             .get("index_minute:index_kr:1m:001")
             .is_none());
         std::fs::remove_file(&pause_path).unwrap();
-        // 3 domestic 1m requests + all 27 overseas minute requests are due.
-        assert_eq!(service_kr.promote_index_minute_schedules(now).unwrap(), 30);
+        // 3 domestic 1m requests + 9 NAS@IXIC minute requests are due.
+        assert_eq!(service_kr.promote_index_minute_schedules(now).unwrap(), 12);
         assert_eq!(
             bt116_state_of(&service_kr, "index_kr", "1m", "001").0,
             RequestState::Queued
@@ -11251,14 +11251,14 @@ mod tests {
             service_kr.promotion_markers().get("index_minute:index_kr:1m:001"),
             Some(&"20260902@1200".to_string())
         );
-        // 16:25 ET promotes every overseas minute seed for the new ET date.
+        // 16:25 ET promotes the NAS@IXIC minute seed for the new ET date.
         let (root_us, service_us) = service("bt116-promote-us");
         assert!(service_us.register_seed_manifest().unwrap() > 0);
         assert_eq!(
             service_us
                 .promote_index_minute_schedules(Utc.with_ymd_and_hms(2026, 9, 2, 20, 25, 0).unwrap())
                 .unwrap(),
-            27
+            9
         );
         assert_eq!(
             service_us
@@ -11504,8 +11504,8 @@ mod tests {
         let path = root.join("candle-store/index/krx/1m/001.csv");
         let kst = |hour, minute| Seoul.with_ymd_and_hms(2026, 9, 2, hour, minute, 0).unwrap().timestamp();
 
-        // Slot 1 (10:30 KST): 3 domestic 1m + 27 overseas minute seeds are due.
-        assert_eq!(state.candle_ingestion.promote_index_minute_schedules(at(1, 30)).unwrap(), 30);
+        // Slot 1 (10:30 KST): 3 domestic 1m + 9 NAS@IXIC minute seeds are due.
+        assert_eq!(state.candle_ingestion.promote_index_minute_schedules(at(1, 30)).unwrap(), 12);
         assert_eq!(
             bt116_state_of(&state.candle_ingestion, "index_kr", "1m", "001"),
             (RequestState::Queued, String::new())
@@ -11658,7 +11658,7 @@ mod tests {
         };
 
         // Slot 1 (10:30 KST) stores the two historical bars.
-        assert_eq!(state.candle_ingestion.promote_index_minute_schedules(at(1, 30)).unwrap(), 30);
+        assert_eq!(state.candle_ingestion.promote_index_minute_schedules(at(1, 30)).unwrap(), 12);
         let (first_state, first_terminal) = bt116_run_index_minute_slot(&state, &request_id).await;
         assert_eq!(first_terminal, None);
         assert_eq!(first_state, RequestState::Completed);
