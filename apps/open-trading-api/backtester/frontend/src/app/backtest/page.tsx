@@ -32,7 +32,14 @@ import {
   routesToRust,
 } from "@/lib/api/backtest-fill-model";
 import { DEFAULT_INITIAL_CAPITAL, canSubmitBacktest, isValidInitialCapital, safeReturnPct } from "@/lib/api/bt99-guards";
-import type { BacktestFillModel, BacktestRequest } from "@/types/backtest";
+import type { BacktestFillModel, BacktestRequest, PortfolioAllocation } from "@/types/backtest";
+import {
+  PORTFOLIO_ALLOCATION_OPTIONS,
+  effectivePortfolioAllocation,
+  portfolioAllocationResultLabel,
+  portfolioRiskSummaryRows,
+  restoredPortfolioAllocation,
+} from "@/lib/api/backtest-portfolio";
 import type { StrategyCheckResult } from "@/types/file";
 import { benchmarkSeriesForResult, resultMarketDisplay } from "@/lib/api/backtest-benchmark";
 import { US_CHRONOLOGICAL_MINUTE_LABEL, BACKTEST_INTERVAL_OPTIONS as INTERVAL_OPTIONS, backtestIntervalSupport } from "@/lib/api/backtest-intervals";
@@ -485,7 +492,9 @@ export default function BacktestPage() {
   const [parameterGridText, setParameterGridText] = useState("");
   const [optimizationObjective, setOptimizationObjective] = useState<OptimizationObjective>("sharpe");
   const [walkForwardDraft, setWalkForwardDraft] = useState<WalkForwardDraft>({ mode: "off", folds: 3, oosRatioPct: 20 });
-  const [portfolioAllocation, setPortfolioAllocation] = useState<"equal_static" | "equal_rebalance" | "dynamic_universe">("equal_static");
+  // null = 사용자가 아직 고르지 않음 → 종목 수에 따른 기본값(다중 종목은 공유 현금). 명시 선택·저장 복원값은 그대로 둔다.
+  const [portfolioAllocationChoice, setPortfolioAllocation] = useState<PortfolioAllocation | null>(null);
+  const portfolioAllocation = effectivePortfolioAllocation(portfolioAllocationChoice, selectedStocks.length);
   const [dynamicUniverseDraft, setDynamicUniverseDraft] = useState<DynamicUniverseDraft>(DEFAULT_DYNAMIC_UNIVERSE_DRAFT);
   const [rebalanceEveryBars, setRebalanceEveryBars] = useState(20);
   const [fillModel, setFillModel] = useState<BacktestFillModel>(DEFAULT_FILL_MODEL);
@@ -719,7 +728,7 @@ export default function BacktestPage() {
       setValidationSeed(input.validation_seed ?? 42);
       setVolumeParticipationPct(input.max_volume_participation_pct ?? 10);
       setMembershipMode(input.membership_mode ?? "warn");
-      setPortfolioAllocation(input.dynamic_universe ? "dynamic_universe" : input.portfolio_allocation ?? "equal_static");
+      setPortfolioAllocation(restoredPortfolioAllocation(input));
       setDynamicUniverseDraft(dynamicUniverseDraftFrom(input.dynamic_universe));
       setRebalanceEveryBars(input.rebalance_every_bars ?? 20);
       setParameterGridText(input.parameter_grid ? JSON.stringify(input.parameter_grid) : "");
@@ -1703,11 +1712,12 @@ export default function BacktestPage() {
               </div>
               <div className="ds-field ds-backtest-wide-field">
                 <label className="ds-label">다종목 자본배분</label>
-                <select value={portfolioAllocation} onChange={(e) => setPortfolioAllocation(e.target.value as "equal_static" | "equal_rebalance" | "dynamic_universe")} className="ds-select">
-                  <option value="equal_static">종목별 균등 고정 비중</option>
-                  <option value="equal_rebalance">주기적 균등 리밸런싱</option>
-                  <option value="dynamic_universe">동적 유니버스 (주기 재스크리닝)</option>
+                <select value={portfolioAllocation} onChange={(e) => setPortfolioAllocation(e.target.value as PortfolioAllocation)} className="ds-select">
+                  {PORTFOLIO_ALLOCATION_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>{option.label}</option>
+                  ))}
                 </select>
+                <p className="ds-hint">{PORTFOLIO_ALLOCATION_OPTIONS.find((option) => option.value === portfolioAllocation)?.hint}</p>
               </div>
               {portfolioAllocation === "dynamic_universe" ? (
                 <div className="ds-field ds-backtest-wide-field">
@@ -1850,9 +1860,32 @@ export default function BacktestPage() {
                       {fillModelResultLabel(result.assumptions?.fill_model)}
                     </span>
                   ) : null}
+                  {portfolioAllocationResultLabel(result.assumptions?.portfolio_allocation) ? (
+                    <span className="ds-badge ds-badge--muted" data-testid="backtest-result-portfolio-allocation">
+                      {portfolioAllocationResultLabel(result.assumptions?.portfolio_allocation)}
+                    </span>
+                  ) : null}
 
                 </div>
               </div>
+
+              {portfolioRiskSummaryRows(result.portfolio_risk_summary) ? (
+                <div className="ds-stack" data-testid="backtest-portfolio-risk-summary">
+                  <strong className="ds-label">포트폴리오 위험 한도 발동 요약</strong>
+                  <div className="ds-row">
+                    {portfolioRiskSummaryRows(result.portfolio_risk_summary)?.map((row) => (
+                      <span
+                        key={row.key}
+                        className={cn("ds-badge", row.count > 0 ? "ds-badge--solid" : "ds-badge--muted")}
+                        data-testid={`backtest-portfolio-risk-${row.key}`}
+                      >
+                        {row.label} {row.count.toLocaleString("ko-KR")}회
+                      </span>
+                    ))}
+                  </div>
+                  <p className="ds-hint">한도가 발동해도 신규 진입만 막고 보유 종목의 청산은 허용합니다.</p>
+                </div>
+              ) : null}
 
               {isLowConfidence ? (
                 <div className="ds-backtest-alert ds-backtest-alert--danger ds-stack">

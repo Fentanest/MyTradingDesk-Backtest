@@ -47,7 +47,7 @@ export interface BacktestRequest {
     source: string;
     observed_at: string;
   }>>;
-  portfolio_allocation?: "equal_static" | "equal_rebalance" | "dynamic_universe";
+  portfolio_allocation?: PortfolioAllocation;
   rebalance_every_bars?: number;
   dynamic_universe?: DynamicUniverseRequest;
 }
@@ -166,7 +166,7 @@ export interface CustomBacktestRequest {
   broker?: string;
   membership_mode?: "off" | "warn" | "strict";
   fill_model?: BacktestFillModel;
-  portfolio_allocation?: "equal_static" | "equal_rebalance" | "dynamic_universe";
+  portfolio_allocation?: PortfolioAllocation;
   rebalance_every_bars?: number;
   dynamic_universe?: DynamicUniverseRequest;
 }
@@ -282,6 +282,19 @@ export interface ProviderGaps {
     raw_row_sha256s: string[]; observation_revisions: number[]; warmup: boolean }>;
 }
 
+/** 자본 배분 방식. `shared_cash` 는 하나의 현금 풀을 공유하며 포트폴리오 위험 한도를 적용한다(다중 종목 기본값). */
+export type PortfolioAllocation = "equal_static" | "shared_cash" | "equal_rebalance" | "dynamic_universe";
+
+/** 포트폴리오 위험 규칙이 켜진 실행의 발동 요약(BT #81 R3). 규칙이 꺼진 실행·이전 결과에는 없다. */
+export interface PortfolioRiskSummary {
+  daily_loss_triggers: number;
+  max_drawdown_triggers: number;
+  circuit_breaker_blocked_entries: number;
+  max_open_positions_blocks: number;
+  min_cash_reserve_caps: number;
+  sizing_fail_closed_blocks: number;
+}
+
 export interface BacktestResult {
   /** Absent on older saved runs; those retain the run_id fallback. */
   engine?: "rust" | "lean";
@@ -292,6 +305,7 @@ export interface BacktestResult {
    * 있으면 이 결과의 수익률은 신뢰 불가라는 뜻이라 UI 가 배지로 띄운다.
    */
   data_warnings?: string[];
+  portfolio_risk_summary?: PortfolioRiskSummary;
   run_id: string;
   strategy_id?: string;
   input_settings?: Partial<BacktestRequest>;
