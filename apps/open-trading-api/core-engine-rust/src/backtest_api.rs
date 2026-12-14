@@ -465,9 +465,9 @@ pub(crate) async fn backtest_run(
             "message": "호가 기준 체결에는 시각별 호가 데이터가 필요합니다. 데이터를 추가하거나 체결 방식을 변경해 주세요."
         }));
     }
-    if !matches!(req.portfolio_allocation.as_str(), "equal_static" | "equal_rebalance" | "dynamic_universe") {
+    if !matches!(req.portfolio_allocation.as_str(), "equal_static" | "equal_rebalance" | "shared_cash" | "dynamic_universe") {
         return Json(
-            json!({"success": false, "message": "자본 배분 방식을 균등 고정 또는 주기적 균등 리밸런싱으로 선택해 주세요."}),
+            json!({"success": false, "message": "자본 배분 방식을 균등 고정, 주기적 균등 리밸런싱, 공유 현금 중에서 선택해 주세요."}),
         );
     }
     if let Some(fraction) = req.oos_fraction {
@@ -619,6 +619,15 @@ pub(crate) async fn backtest_run(
         if let Some(message) = session_context_rejection(graph_plan.as_ref(), req.session.as_deref()) {
             return Json(json!({"success": false, "message": message}));
         }
+        // 포트폴리오 위험 규칙은 단일 현금 풀 원장에서만 지킬 수 있다. 여러 종목을 종목별 독립 자본(균등 고정)으로
+        // 돌리면 한도가 조용히 무시되므로 명시적으로 거절한다(엔진 `run` 이 같은 규칙을 한 번 더 막는다).
+        if req.dynamic_universe.is_none()
+            && req.symbols.len() >= 2
+            && req.portfolio_allocation == "equal_static"
+            && graph_plan.as_ref().is_some_and(|plan| plan.has_portfolio_risk_rules())
+        {
+            return preflight_rejection(backtester::PORTFOLIO_RISK_NEEDS_SHARED_CASH);
+        }
         prepared.push((params, buy, sell, graph_plan));
     }
     let request = backtester::RunRequest {
@@ -699,6 +708,9 @@ async fn resolve_dynamic_universe(
 ) -> Result<(Vec<String>, backtester::dynamic_universe::MembershipHandle), String> {
     if req.portfolio_allocation == "equal_rebalance" {
         return Err("동적 유니버스는 정적 주기 리밸런싱(equal_rebalance)과 함께 쓸 수 없습니다.".into());
+    }
+    if req.portfolio_allocation == "shared_cash" {
+        return Err("동적 유니버스는 자체 주기 재선정 원장을 쓰므로 공유 현금 배분과 함께 선택할 수 없습니다.".into());
     }
     let requested: Vec<String> = req.symbols.iter().map(|s| s.trim().to_string()).collect();
     if !matches!(backtester::CandleInterval::parse(&req.interval), Ok(backtester::CandleInterval::Daily)) {
@@ -2238,6 +2250,28 @@ mod response_tests {
         assert_eq!(walk["walk_forward_folds"], 3, "{walk}");
     }
 
+    /// R3: 여러 종목에 포트폴리오 위험 한도를 균등 고정(종목별 독립 자본)으로 돌리면 한도가 조용히 무시되므로
+    /// 사전 점검에서 거절하고, 공유 현금과 한 종목 실행은 받아들인다.
+    #[tokio::test]
+    async fn r3_portfolio_risk_needs_the_shared_cash_pool_for_several_symbols() {
+        let risk = json!({"max_open_positions": 1});
+        let refused = accepted_response(json!({
+            "symbols": ["AAPL", "MSFT"], "portfolio_allocation": "equal_static", "risk": risk
+        })).await;
+        assert_eq!(refused["success"], false, "{refused}");
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("공유 현금") && !message.contains('_'), "{message}");
+        for (symbols, allocation) in [(json!(["AAPL", "MSFT"]), "shared_cash"), (json!(["AAPL"]), "equal_static")] {
+            let accepted = accepted_response(json!({
+                "symbols": symbols, "portfolio_allocation": allocation, "risk": risk
+            })).await;
+            assert_eq!(accepted["success"], true, "{allocation}: {accepted}");
+        }
+        // 위험 규칙이 없으면 종전대로 균등 고정을 받아들인다.
+        let plain = accepted_response(json!({"symbols": ["AAPL", "MSFT"], "portfolio_allocation": "equal_static"})).await;
+        assert_eq!(plain["success"], true, "{plain}");
+    }
+
     #[tokio::test]
     async fn s2d_unknown_objective_walk_forward_and_risk_keys_are_refused_explicitly() {
         for objective in ["alpha", "", "SHARPE2"] {
@@ -2385,6 +2419,7 @@ mod response_tests {
             (json!({"symbols": [], "dynamic_universe": dynamic(json!({"filters": {"return_days": 5, "industry_code": "530"}}))}), "PIT_UNSUPPORTED_FILTER"),
             (json!({"symbols": [], "interval": "5m", "dynamic_universe": dynamic(json!({"candidate_symbols": ["AAPL"]}))}), "DYNAMIC_UNIVERSE_INTERVAL"),
             (json!({"symbols": [], "portfolio_allocation": "equal_rebalance", "rebalance_every_bars": 5, "dynamic_universe": dynamic(json!({"candidate_symbols": ["AAPL"]}))}), "equal_rebalance"),
+            (json!({"symbols": [], "portfolio_allocation": "shared_cash", "dynamic_universe": dynamic(json!({"candidate_symbols": ["AAPL"]}))}), "공유 현금"),
             (json!({"symbols": ["AAPL"], "dynamic_universe": dynamic(json!({"candidate_symbols": ["MSFT"]}))}), "서로 다릅니다"),
             // A store without the by-id identity proof cannot prove PIT membership: fail closed.
             (json!({"symbols": [], "dynamic_universe": dynamic(json!({"candidate_symbols": ["AAPL"]}))}), "PIT_MEMBERSHIP_UNPROVEN"),

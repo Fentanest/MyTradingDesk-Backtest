@@ -71,7 +71,8 @@ class BacktestRunRequest(BaseModel):
     parameter_grid: dict[str, Any] | None = None
     walk_forward: dict[str, Any] | None = None
     optimization_objective: str | None = None
-    # Rust 전용 배분 선택. LEAN 은 equal_static 만 실행하며 다른 값은 조용히 무시하지 않고 거절한다.
+    # Rust 전용 배분 선택(equal_rebalance·shared_cash). LEAN 은 equal_static 만 실행하며 다른 값은 조용히 무시하지 않고 거절한다
+    # (shared_cash 는 LEAN_PORTFOLIO_RISK_UNSUPPORTED).
     portfolio_allocation: str = "equal_static"
     # Rust 전용 체결 모델(BT #80 B1). LEAN 은 candle_close 만 지원하며 다른 값은 명시 거절한다.
     fill_model: str = ""

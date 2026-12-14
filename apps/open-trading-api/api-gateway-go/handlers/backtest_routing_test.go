@@ -227,3 +227,48 @@ func TestB1FillModelRoutingMatrix(t *testing.T) {
 		}
 	}
 }
+
+// BT #81 R3: 공유 현금 배분·포트폴리오 위험 한도·ATR 사이징은 자동 라우팅에서 Rust 로 가고, 명시 engine=lean 은
+// LEAN 으로 보내 LEAN 이 LEAN_PORTFOLIO_RISK_UNSUPPORTED 로 거절한다. 같은 고정자료를
+// backtester/tests/test_r3_portfolio_risk_lean_boundary.py 가 읽어 두 경계가 어긋나지 않게 한다.
+func TestPortfolioRiskRoutingMatrix(t *testing.T) {
+	raw, err := os.ReadFile("../../backtester/tests/fixtures/portfolio_risk_routing_matrix.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var matrix struct {
+		Cases []struct {
+			Name                string         `json:"name"`
+			PortfolioAllocation *string        `json:"portfolio_allocation"`
+			Engine              string         `json:"engine"`
+			GoRust              bool           `json:"go_rust"`
+			Risk                map[string]any `json:"risk"`
+			PositionSizing      map[string]any `json:"position_sizing"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &matrix); err != nil || len(matrix.Cases) == 0 {
+		t.Fatalf("matrix unreadable: %v", err)
+	}
+	for _, c := range matrix.Cases {
+		strategy := map[string]any{
+			"id":    "t",
+			"entry": map[string]any{"logic": "AND", "conditions": []any{map[string]any{"indicator": "close", "operator": "greater_than", "value": 1}}},
+		}
+		if c.PositionSizing != nil {
+			strategy["position_sizing"] = c.PositionSizing
+		}
+		document := map[string]any{"version": "1.2", "metadata": map[string]any{"name": "t"}, "strategy": strategy}
+		if c.Risk != nil {
+			document["risk"] = c.Risk
+		}
+		yamlContent, _ := json.Marshal(document) // JSON is valid YAML
+		payload := map[string]any{"symbols": []string{"005930"}, "market": "kr", "interval": "1d", "engine": c.Engine, "yaml_content": string(yamlContent)}
+		if c.PortfolioAllocation != nil {
+			payload["portfolio_allocation"] = *c.PortfolioAllocation
+		}
+		body, _ := json.Marshal(payload)
+		if got := backtestUsesStageRuntime(body, nil); got != c.GoRust {
+			t.Fatalf("%s: Rust=%v want=%v", c.Name, got, c.GoRust)
+		}
+	}
+}
