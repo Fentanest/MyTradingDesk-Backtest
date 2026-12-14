@@ -1077,7 +1077,19 @@ U2 집계: C 48개 복원으로 C/W 동일 바이트 행을 분리하여 471행�
 - **`atr_risk`**: `qty = floor(equity × value/100 ÷ (ATR × atr_multiplier))`. ATR 은 Wilder(`indicators::atr`: TR0=H−L, 시드=앞 `atr_period`개 TR 평균, 이후 `(prev×(p−1)+TR)/p`, 확정 봉). ATR 미준비·`≤ 0`·비유한이거나 `qty == 0` 이면 신규 진입 차단(고정 수량 폴백 금지).
 - **`volatility_target`**(직교 모디파이어): 기본 사이징 수량에 `qty = floor(base_qty × min(target_annual_pct / realised_annual_pct, max_scale))`. `realised_annual_pct` = 직전 확정 종가 `lookback+1`개 로그수익률의 표본표준편차(`N−1`) × √`bars_per_year` × 100. 종가 부족·분산 0·`bars_per_year` 미정(예: `1y`)·`qty == 0` 이면 신규 진입 차단. 연율화는 L10 #91 스트림 분/일(`KR J 390`·`KR NX/UN 720`·`US 정규 390`·`US 종일 960`·`US 주간거래 포함 1440`)×252 ÷ 봉 분, 일봉 252·주봉 52·월봉 12.
 - **일일 손실·누적 낙폭**: 거래일은 #108 `session_trading_date`(KR 분봉 KST, US 분봉 ET 20:00 롤오버·DST 반영, 일봉은 저장 날짜). `(day_start_equity − equity)/day_start_equity×100 ≥ limit` 이면 신규 매수만 차단(보유 손절·매도 허용, D539), 다음 거래일 첫 평가에서 자동 재시드. MDD 는 매 봉 `(peak − equity)/peak×100 ≥ limit` 이면 차단하고 한도 미만으로 회복하면 재허용.
-- **`min_cash_reserve_pct`**: 총자산 기준 `reserve = ceil(equity × pct/100)`, `spendable = available_cash.saturating_sub(reserve)`, 체결은 수수료 포함 `qty × unit_cost ≤ spendable`. 같은 주기 여러 종목 매수는 `planned_cash_balance` 를 선차감한다.
-- **`max_open_positions`**: 미보유(`holding_qty == 0`) 신규 종목 진입만 센다. 보유 종목 `scale_in` 은 허용하고 같은 봉은 2패스(매도 → 매수)로 청산이 비운 슬롯을 즉시 회수한다.
+- **`min_cash_reserve_pct`**: 총자산 기준 `reserve = ceil(equity × pct/100)`, `spendable = available_cash.saturating_sub(reserve)`, 체결은 수수료 포함 `qty × unit_cost ≤ spendable`. 같은 주기 여러 종목 매수는 `planned_cash_balance` 를 선차감한다(WTS 균등 분배는 아래 N2 참조).
+- **`max_open_positions`**: 미보유(`holding_qty == 0`) 신규 종목 진입만 센다. 보유 종목 `scale_in` 은 허용하고 같은 봉은 2패스(매도 → 매수)로 청산이 비운 슬롯을 즉시 회수한다(WTS 체결 전 보수 차단은 아래 N1 참조).
 
 공용 고정자료 `fixtures/portfolio-risk-parity-v1.json` 은 위 다섯 경계(연율화 표, ATR·변동성 목표와 fail-closed, 일/누적 서킷브레이커와 거래일 경계, 현금 유보, 동시 보유)의 손 계산 기대값이다. BT R3 와 WTS R5a 는 같은 입력에서 같은 판단이 나옴을 이 파일로 검증한다.
+
+### BT·WTS 엔진 간 의도된 차이 (BT R3 ↔ WTS R5a)
+
+동일 전략 YAML 을 실행하더라도 백테스트(완성봉 2패스 시뮬레이션)와 WTS 워치봇(실주문 안전 우선)의 실행 구조 차이로 아래 두 경계는 의도적으로 다르게 동작하며, 같은 입력에서 체결·종목 선택 결과가 달라질 수 있다.
+
+- **N1 (`max_open_positions` — 같은 봉/주기 매도의 슬롯 회수 시점)**:
+  - **BT (`shared_cash`·`equal_rebalance` 2패스)**: 한 봉을 Pass 1(매도·청산) → 서킷브레이커 갱신 → Pass 2(매수)로 처리하므로 같은 봉 전량 청산이 비운 보유 슬롯을 즉시 Pass 2 신규 진입에 재사용한다(`fixtures/portfolio-risk-parity-v1.json`의 `max_open_positions.cases` 중 `two_pass_sell_frees_slot` = `allow`).
+  - **WTS 워치봇**: 실주문은 접수가 곧 체결이 아니므로(모의·실전 동일 보수 규약) 같은 주기에 매도 주문을 접수했더라도 보유 슬롯 해제로 계산하지 않는다. 주기 시작 시점 보유 종목 수(앞 주기 접수·미체결 매수 종목 포함)와 같은 주기 신규 매수 접수 수를 합산해 보수적으로 차단하며, 매도 체결이 반영된 다음 주기부터 슬롯을 회수한다(`two_pass_sell_frees_slot` = `block`).
+- **N2 (`min_cash_reserve_pct` — 다종목 동시 매수 시 가용 현금 분배)**:
+  - 두 엔진 모두 총자산 기준 `reserve = ceil(equity × pct / 100)` 를 선차감해 `spendable = available_cash.saturating_sub(reserve)` 만 사용하고, 주기 종료 시 잔여 현금이 `reserve` 미만으로 내려가지 않음을 보장한다.
+  - **BT (`shared_cash`)**: 같은 봉에 여러 종목 매수 신호가 동시에 나오면 `symbols` 결정적 순서대로 `spendable` 에서 수수료 포함 매수액을 순차 선차감한다(미지정 사이징은 `equity / effective_slots` 상한, `fixtures/portfolio-risk-parity-v1.json`의 `min_cash_reserve_pct.multi_symbol_same_cycle`).
+  - **WTS 워치봇**: `reserve` 를 한 번 선차감한 `planned_cash_balance` 를 같은 주기의 동시 매수 후보 종목에 균등 분배한다(`planned_cash_balance / remaining_buy_candidates`).
