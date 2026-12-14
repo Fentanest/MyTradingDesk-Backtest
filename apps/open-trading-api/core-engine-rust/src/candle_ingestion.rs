@@ -5693,6 +5693,340 @@ fn replay_pending_seed(
     })
 }
 
+const US_INDEX_AFTER_HOURS_CLEANUP_TIMEFRAMES: [&str; 9] = [
+    "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m",
+];
+
+struct UsIndexAfterHoursCleanupTarget {
+    coordinate: String,
+    timeframe: &'static str,
+    exists: bool,
+    before_rows: usize,
+    kept_rows: usize,
+    removed_rows: usize,
+    before_sha256: String,
+    after_sha256: String,
+    original: String,
+    kept: Vec<crate::candle_csv::Row>,
+    removed_bytes: String,
+}
+
+impl UsIndexAfterHoursCleanupTarget {
+    fn missing(coordinate: String, timeframe: &'static str) -> Self {
+        Self {
+            coordinate,
+            timeframe,
+            exists: false,
+            before_rows: 0,
+            kept_rows: 0,
+            removed_rows: 0,
+            before_sha256: String::new(),
+            after_sha256: String::new(),
+            original: String::new(),
+            kept: Vec::new(),
+            removed_bytes: String::new(),
+        }
+    }
+
+    fn json(&self, status: &str) -> Value {
+        if !self.exists {
+            return json!({
+                "coordinate": self.coordinate,
+                "timeframe": self.timeframe,
+                "status": "missing",
+            });
+        }
+        json!({
+            "coordinate": self.coordinate,
+            "timeframe": self.timeframe,
+            "status": status,
+            "before_rows": self.before_rows,
+            "kept_rows": self.kept_rows,
+            "removed_rows": self.removed_rows,
+            "before_sha256": self.before_sha256,
+            "after_sha256": self.after_sha256,
+        })
+    }
+}
+
+fn us_index_after_hours_coordinate(timeframe: &str) -> String {
+    format!("candle-store/index/us/{timeframe}/NAS@IXIC.csv")
+}
+
+fn inspect_us_index_after_hours_cleanup(
+    root: &Path,
+) -> Result<Vec<UsIndexAfterHoursCleanupTarget>> {
+    let root_str = root
+        .to_str()
+        .ok_or_else(|| anyhow!("cleanup DATA_ROOT must be UTF-8"))?;
+    let windows = crate::index_minute_session::regular_session_window_map(root_str, "us");
+    let mut targets = Vec::with_capacity(US_INDEX_AFTER_HOURS_CLEANUP_TIMEFRAMES.len());
+    for timeframe in US_INDEX_AFTER_HOURS_CLEANUP_TIMEFRAMES {
+        let coordinate = us_index_after_hours_coordinate(timeframe);
+        let minutes = crate::index_minute_session::timeframe_minutes(timeframe)
+            .ok_or_else(|| anyhow!("unsupported US index cleanup timeframe: {timeframe}"))?;
+        let path = root.join(&coordinate);
+        if !path.try_exists()? {
+            targets.push(UsIndexAfterHoursCleanupTarget::missing(
+                coordinate, timeframe,
+            ));
+            continue;
+        }
+        crate::candle_wal::check_readable(&path)?;
+        let rows = crate::candle_csv::read(&path)?;
+        let original = std::fs::read_to_string(&path)?;
+        let before_rows = rows.len();
+        let mut kept = Vec::new();
+        let mut removed = Vec::new();
+        for row in rows {
+            if crate::index_minute_session::is_regular_index_minute_bar_with_calendar(
+                "us",
+                minutes,
+                row.candle.ts,
+                &windows,
+            ) {
+                kept.push(row);
+            } else {
+                removed.push(row);
+            }
+        }
+        let removed_rows = removed.len();
+        if removed_rows > 0 {
+            anyhow::ensure!(
+                !kept.is_empty(),
+                "D545 cleanup refuses empty kept history: {coordinate}"
+            );
+            anyhow::ensure!(
+                kept.len().saturating_mul(2) >= before_rows,
+                "D545 cleanup refuses partial history: {coordinate} (before={before_rows}, kept={}, removed={removed_rows})",
+                kept.len()
+            );
+        }
+        let after = kept
+            .iter()
+            .map(crate::candle_csv::Row::encode)
+            .collect::<String>();
+        let before_sha256 = crate::candle_csv::sha(original.as_bytes());
+        let after_sha256 = if removed_rows == 0 {
+            before_sha256.clone()
+        } else {
+            crate::candle_csv::sha(after.as_bytes())
+        };
+        let removed_bytes = removed
+            .iter()
+            .map(crate::candle_csv::Row::encode)
+            .collect::<String>();
+        targets.push(UsIndexAfterHoursCleanupTarget {
+            coordinate,
+            timeframe,
+            exists: true,
+            before_rows,
+            kept_rows: kept.len(),
+            removed_rows,
+            before_sha256,
+            after_sha256,
+            original,
+            kept,
+            removed_bytes,
+        });
+    }
+    Ok(targets)
+}
+
+pub(crate) fn plan_us_index_after_hours_cleanup(root: &Path) -> Result<Value> {
+    let root = std::fs::canonicalize(root)?;
+    let targets = inspect_us_index_after_hours_cleanup(&root)?;
+    let total_removed: usize = targets.iter().map(|target| target.removed_rows).sum();
+    let files_to_update = targets
+        .iter()
+        .filter(|target| target.exists && target.removed_rows > 0)
+        .count();
+    Ok(json!({
+        "mode": "dry-run",
+        "total_removed": total_removed,
+        "files_to_update": files_to_update,
+        "targets": targets.iter().map(|target| target.json("present")).collect::<Vec<_>>(),
+    }))
+}
+
+fn normalized_cleanup_path(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut existing = absolute;
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(anyhow!("invalid cleanup path: {}", path.display()));
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err(anyhow!("invalid cleanup path: {}", path.display()));
+        };
+        existing = parent.to_path_buf();
+    }
+    let mut normalized = std::fs::canonicalize(&existing)?;
+    for part in tail.into_iter().rev() {
+        normalized.push(part);
+    }
+    Ok(normalized)
+}
+
+pub(crate) fn apply_us_index_after_hours_cleanup(
+    root: &Path,
+    backup_dir: &Path,
+) -> Result<Value> {
+    let root = std::fs::canonicalize(root)?;
+    let backup_dir = normalized_cleanup_path(backup_dir)?;
+    anyhow::ensure!(
+        backup_dir != root && !backup_dir.starts_with(&root),
+        "cleanup backup_dir must be outside DATA_ROOT"
+    );
+    let root_str = root
+        .to_str()
+        .ok_or_else(|| anyhow!("cleanup DATA_ROOT must be UTF-8"))?;
+    let windows = crate::index_minute_session::regular_session_window_map(root_str, "us");
+    let mut existing_coords = Vec::new();
+    for timeframe in US_INDEX_AFTER_HOURS_CLEANUP_TIMEFRAMES {
+        let coordinate = us_index_after_hours_coordinate(timeframe);
+        if root.join(&coordinate).try_exists()? {
+            existing_coords.push(coordinate);
+        }
+    }
+    if !existing_coords.is_empty() {
+        crate::candle_wal::recover_coordinates(root_str, &existing_coords)?;
+    }
+    let mut targets = inspect_us_index_after_hours_cleanup(&root)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let mut files_updated = 0usize;
+    let mut total_removed = 0usize;
+    runtime.block_on(async {
+        for target in &mut targets {
+            if !target.exists || target.removed_rows == 0 {
+                continue;
+            }
+            let path = root.join(&target.coordinate);
+            let target_backup = backup_dir.join(target.timeframe);
+            crate::candle_provenance::immutable(
+                &target_backup.join("original.csv"),
+                &target.original,
+            )?;
+            crate::candle_provenance::immutable(
+                &target_backup.join("removed.csv"),
+                &target.removed_bytes,
+            )?;
+            let manifest = json!({
+                "coordinate": target.coordinate,
+                "timeframe": target.timeframe,
+                "before_rows": target.before_rows,
+                "kept_rows": target.kept_rows,
+                "removed_rows": target.removed_rows,
+                "before_sha256": target.before_sha256,
+                "after_sha256": target.after_sha256,
+            });
+            crate::candle_provenance::immutable(
+                &target_backup.join("manifest.json"),
+                &serde_json::to_string_pretty(&manifest)?,
+            )?;
+            let permit = crate::series_ledger_store::runtime_write(root_str)?;
+            let lock = crate::backfill_util::file_lock(&path);
+            let _guard = lock.lock().await;
+            let kept = std::mem::take(&mut target.kept);
+            crate::candle_wal::merge_runtime(
+                &permit,
+                root_str,
+                &path,
+                kept,
+                target.timeframe,
+                crate::candle_wal::MergeMode::Replace,
+            )?;
+            drop(_guard);
+            drop(permit);
+            crate::candle_wal::check_readable(&path)?;
+            anyhow::ensure!(
+                crate::candle_wal::is_committed(root_str, &target.coordinate),
+                "D545 cleanup commit not settled: {}",
+                target.coordinate
+            );
+            let stored = crate::candle_csv::read(&path)?;
+            anyhow::ensure!(
+                stored.len() == target.kept_rows,
+                "D545 cleanup row count mismatch: {} expected={} actual={}",
+                target.coordinate,
+                target.kept_rows,
+                stored.len()
+            );
+            let post_minutes = crate::index_minute_session::timeframe_minutes(&target.timeframe)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "unsupported US index cleanup timeframe: {}",
+                        target.timeframe
+                    )
+                })?;
+            anyhow::ensure!(
+                stored.iter().all(|row| {
+                    crate::index_minute_session::is_regular_index_minute_bar_with_calendar(
+                        "us",
+                        post_minutes,
+                        row.candle.ts,
+                        &windows,
+                    )
+                }),
+                "D545 cleanup left after-hours rows: {}",
+                target.coordinate
+            );
+            files_updated += 1;
+            total_removed += target.removed_rows;
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(json!({
+        "mode": "apply",
+        "backup_dir": backup_dir.to_string_lossy().to_string(),
+        "total_removed": total_removed,
+        "files_updated": files_updated,
+        "targets": targets.iter().map(|target| {
+            let status = if !target.exists {
+                "missing"
+            } else if target.removed_rows > 0 {
+                "updated"
+            } else {
+                "unchanged"
+            };
+            target.json(status)
+        }).collect::<Vec<_>>(),
+    }))
+}
+
+pub(crate) fn run_us_index_after_hours_cleanup_cli(args: &[String]) -> Result<()> {
+    let valid_args = match args.first().map(String::as_str) {
+        Some("dry-run") => args.len() == 2,
+        Some("apply") => args.len() == 3,
+        _ => false,
+    };
+    anyhow::ensure!(
+        valid_args,
+        "usage: --cleanup-us-index-after-hours dry-run DATA_ROOT | --cleanup-us-index-after-hours apply DATA_ROOT BACKUP_DIR"
+    );
+    let root = Path::new(&args[1]);
+    // Owner flock excludes the running engine and other offline tools. No
+    // namespace creation and no EngineState, dotenv, client or network setup.
+    let _owner = crate::series_ledger_store::StoreHandle::open_existing_owner(
+        root,
+        &crate::series_ledger_store::Caps::default(),
+        Arc::new(crate::data_integrity_ledger::series_identity_for_store_ref),
+    )?;
+    let output = if args[0] == "dry-run" {
+        plan_us_index_after_hours_cleanup(root)?
+    } else {
+        apply_us_index_after_hours_cleanup(root, Path::new(&args[2]))?
+    };
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11210,8 +11544,8 @@ mod tests {
             .get("index_minute:index_kr:1m:001")
             .is_none());
         std::fs::remove_file(&pause_path).unwrap();
-        // 3 domestic 1m requests + all 27 overseas minute requests are due.
-        assert_eq!(service_kr.promote_index_minute_schedules(now).unwrap(), 30);
+        // 3 domestic 1m requests + 9 NAS@IXIC minute requests are due.
+        assert_eq!(service_kr.promote_index_minute_schedules(now).unwrap(), 12);
         assert_eq!(
             bt116_state_of(&service_kr, "index_kr", "1m", "001").0,
             RequestState::Queued
@@ -11251,14 +11585,14 @@ mod tests {
             service_kr.promotion_markers().get("index_minute:index_kr:1m:001"),
             Some(&"20260902@1200".to_string())
         );
-        // 16:25 ET promotes every overseas minute seed for the new ET date.
+        // 16:25 ET promotes the NAS@IXIC minute seed for the new ET date.
         let (root_us, service_us) = service("bt116-promote-us");
         assert!(service_us.register_seed_manifest().unwrap() > 0);
         assert_eq!(
             service_us
                 .promote_index_minute_schedules(Utc.with_ymd_and_hms(2026, 9, 2, 20, 25, 0).unwrap())
                 .unwrap(),
-            27
+            9
         );
         assert_eq!(
             service_us
@@ -11504,8 +11838,8 @@ mod tests {
         let path = root.join("candle-store/index/krx/1m/001.csv");
         let kst = |hour, minute| Seoul.with_ymd_and_hms(2026, 9, 2, hour, minute, 0).unwrap().timestamp();
 
-        // Slot 1 (10:30 KST): 3 domestic 1m + 27 overseas minute seeds are due.
-        assert_eq!(state.candle_ingestion.promote_index_minute_schedules(at(1, 30)).unwrap(), 30);
+        // Slot 1 (10:30 KST): 3 domestic 1m + 9 NAS@IXIC minute seeds are due.
+        assert_eq!(state.candle_ingestion.promote_index_minute_schedules(at(1, 30)).unwrap(), 12);
         assert_eq!(
             bt116_state_of(&state.candle_ingestion, "index_kr", "1m", "001"),
             (RequestState::Queued, String::new())
@@ -11658,7 +11992,7 @@ mod tests {
         };
 
         // Slot 1 (10:30 KST) stores the two historical bars.
-        assert_eq!(state.candle_ingestion.promote_index_minute_schedules(at(1, 30)).unwrap(), 30);
+        assert_eq!(state.candle_ingestion.promote_index_minute_schedules(at(1, 30)).unwrap(), 12);
         let (first_state, first_terminal) = bt116_run_index_minute_slot(&state, &request_id).await;
         assert_eq!(first_terminal, None);
         assert_eq!(first_state, RequestState::Completed);
@@ -11918,6 +12252,417 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(hits.load(Ordering::SeqCst), 0, "provider must not be called");
         server.abort();
+    }
+
+    fn d545_tree_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    let relative = path.strip_prefix(base).unwrap().to_path_buf();
+                    out.insert(relative, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    fn d545_fixture_ts(date: &str, label: &str) -> i64 {
+        crate::us_session::local_yyyymmdd_hhmmss_to_epoch(date, label)
+    }
+
+    fn d545_commit_rows(
+        root: &str,
+        coordinate: &str,
+        timeframe: &str,
+        candles: &[Candle],
+        provider: &str,
+        endpoint_tr: &str,
+    ) {
+        let raw = format!("{{\"rsp_cd\":\"00000\",\"fixture\":\"D545 {coordinate}\"}}");
+        let rows = crate::candle_provenance::attribute_with(
+            root,
+            coordinate,
+            candles,
+            timeframe,
+            vec![ProviderProof {
+                provider: provider.into(),
+                endpoint_tr: endpoint_tr.into(),
+                request_date_start: "20261214".into(),
+                request_date_end: "20261214".into(),
+                request_hash: crate::candle_csv::sha(
+                    format!("d545-fixture:{coordinate}").as_bytes(),
+                ),
+                raw_response: raw.clone(),
+                response_hash: crate::candle_csv::sha(raw.as_bytes()),
+                response_at: "2026-12-15T00:00:00Z".into(),
+                http_status: 200,
+                end_proof: Some(EndProof::TrContN),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let path = Path::new(root).join(coordinate);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            let permit = crate::series_ledger_store::runtime_write(root).unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _guard = lock.lock().await;
+            crate::candle_wal::merge_runtime(
+                &permit,
+                root,
+                &path,
+                rows,
+                timeframe,
+                crate::candle_wal::MergeMode::Upsert,
+            )
+            .unwrap();
+        });
+    }
+
+    fn d545_target_candles(date: &str, labels: &[&str]) -> Vec<Candle> {
+        labels
+            .iter()
+            .map(|label| Candle::new(d545_fixture_ts(date, label), 100., 101., 99., 100., 10.))
+            .collect()
+    }
+
+    fn d545_seed_standard_targets_and_unrelated(root: &str) {
+        for (timeframe, labels) in [
+            ("1m", &["155900", "160000", "160100", "160200"][..]),
+            ("5m", &["155500", "160000", "160500", "161000"][..]),
+            ("240m", &["120000", "160000", "200000"][..]),
+        ] {
+            let coordinate = format!("candle-store/index/us/{timeframe}/NAS@IXIC.csv");
+            let candles = d545_target_candles("20261214", labels);
+            d545_commit_rows(root, &coordinate, timeframe, &candles, "ls", "t3518");
+        }
+        let daily_ts = chrono::NaiveDate::from_ymd_opt(2026, 12, 14)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        d545_commit_rows(
+            root,
+            "candle-store/index/us/D/NAS@IXIC.csv",
+            "D",
+            &[Candle::new(daily_ts, 100., 101., 99., 100., 10.)],
+            "ls",
+            "t8451",
+        );
+        let krx_ts = chrono::DateTime::parse_from_rfc3339("2026-12-14T09:01:00+09:00")
+            .unwrap()
+            .timestamp();
+        d545_commit_rows(
+            root,
+            "candle-store/index/krx/1m/001.csv",
+            "1m",
+            &[Candle::new(krx_ts, 100., 101., 99., 100., 10.)],
+            "kis",
+            "FHKUP03500200",
+        );
+    }
+
+    #[test]
+    fn bt116_d545_cleanup_replaces_ixic_minute_via_wal_and_passes_restart_recovery() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let root_path = Path::new(&root);
+        d545_seed_standard_targets_and_unrelated(&root);
+        let unrelated = [
+            "candle-store/index/us/D/NAS@IXIC.csv",
+            "candle-store/index/krx/1m/001.csv",
+        ];
+        let before = d545_tree_snapshot(root_path);
+
+        let dry = plan_us_index_after_hours_cleanup(root_path).unwrap();
+        assert_eq!(dry["mode"], "dry-run");
+        assert_eq!(dry["total_removed"], 5);
+        assert_eq!(dry["files_to_update"], 3);
+        let dry_targets = dry["targets"].as_array().unwrap();
+        assert_eq!(dry_targets.len(), 9);
+        assert_eq!(
+            dry_targets
+                .iter()
+                .filter(|target| target["status"] == "missing")
+                .count(),
+            6
+        );
+        for target in dry_targets {
+            if target["status"] != "missing" {
+                let kept = target["kept_rows"].as_u64().unwrap();
+                let before_rows = target["before_rows"].as_u64().unwrap();
+                assert!(kept > 0);
+                assert!(kept * 2 >= before_rows);
+            }
+        }
+        assert_eq!(d545_tree_snapshot(root_path), before, "dry-run must not write");
+
+        let backup = crate::test_temp::TestTempDir::new("bt116-d545-backup");
+        let backup_dir = backup.join("apply");
+        let applied = apply_us_index_after_hours_cleanup(root_path, &backup_dir).unwrap();
+        assert_eq!(applied["mode"], "apply");
+        assert_eq!(applied["total_removed"], 5);
+        assert_eq!(applied["files_updated"], 3);
+        let calendar_windows = crate::index_minute_session::regular_session_window_map(&root, "us");
+
+        let expected = [
+            ("1m", "candle-store/index/us/1m/NAS@IXIC.csv", 4usize, 2usize),
+            ("5m", "candle-store/index/us/5m/NAS@IXIC.csv", 4usize, 2usize),
+            ("240m", "candle-store/index/us/240m/NAS@IXIC.csv", 3usize, 2usize),
+        ];
+        for (timeframe, coordinate, before_rows, kept_rows) in expected {
+            let before_bytes = before[Path::new(coordinate)].clone();
+            let backup_dir_tf = backup_dir.join(timeframe);
+            let original_backup = std::fs::read(backup_dir_tf.join("original.csv")).unwrap();
+            assert_eq!(original_backup, before_bytes, "{timeframe} original backup");
+            let manifest: Value = serde_json::from_slice(
+                &std::fs::read(backup_dir_tf.join("manifest.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(manifest["coordinate"], coordinate);
+            assert_eq!(manifest["timeframe"], timeframe);
+            assert_eq!(manifest["before_rows"], before_rows);
+            assert_eq!(manifest["kept_rows"], kept_rows);
+            assert_eq!(manifest["removed_rows"], before_rows - kept_rows);
+            assert_eq!(
+                manifest["before_sha256"],
+                crate::candle_csv::sha(&before_bytes)
+            );
+            let current_bytes = std::fs::read(root_path.join(coordinate)).unwrap();
+            assert_eq!(
+                manifest["after_sha256"],
+                crate::candle_csv::sha(&current_bytes)
+            );
+            let original_text = String::from_utf8(before_bytes).unwrap();
+            let expected_removed = original_text
+                .lines()
+                .map(crate::candle_csv::Row::parse)
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+                .into_iter()
+                .filter(|row| {
+                    let minutes = crate::index_minute_session::timeframe_minutes(timeframe).unwrap();
+                    !crate::index_minute_session::is_regular_index_minute_bar_with_calendar(
+                        "us",
+                        minutes,
+                        row.candle.ts,
+                        &calendar_windows,
+                    )
+                })
+                .map(|row| row.encode())
+                .collect::<String>();
+            assert_eq!(
+                std::fs::read_to_string(backup_dir_tf.join("removed.csv")).unwrap(),
+                expected_removed,
+                "{timeframe} removed rows"
+            );
+            let path = root_path.join(coordinate);
+            crate::candle_wal::check_readable(&path).unwrap();
+            assert!(crate::candle_wal::is_committed(&root, coordinate));
+            let stored = crate::candle_csv::read(&path).unwrap();
+            assert_eq!(stored.len(), kept_rows);
+            let minutes = crate::index_minute_session::timeframe_minutes(timeframe).unwrap();
+            assert!(stored.iter().all(|row| {
+                crate::index_minute_session::is_regular_index_minute_bar_with_calendar(
+                    "us",
+                    minutes,
+                    row.candle.ts,
+                    &calendar_windows,
+                )
+            }));
+        }
+        for coordinate in unrelated {
+            assert_eq!(
+                std::fs::read(root_path.join(coordinate)).unwrap(),
+                before[Path::new(coordinate)],
+                "{coordinate} must stay byte-identical"
+            );
+        }
+
+        drop(owner);
+        let restart = crate::series_ledger_store::test_recover_physical_store(&root);
+        assert_eq!(restart.recovery_status()["pending_count"], 0);
+        let startup = crate::series_ledger_store::Startup {
+            owner: Some(restart.clone()),
+            error: None,
+        };
+        assert_eq!(startup.readiness()["ready"], true);
+        for coordinate in [
+            "candle-store/index/us/1m/NAS@IXIC.csv",
+            "candle-store/index/us/5m/NAS@IXIC.csv",
+            "candle-store/index/us/240m/NAS@IXIC.csv",
+            "candle-store/index/us/D/NAS@IXIC.csv",
+            "candle-store/index/krx/1m/001.csv",
+        ] {
+            let path = root_path.join(coordinate);
+            crate::candle_wal::check_readable(&path).unwrap();
+            crate::candle_csv::read(&path).unwrap();
+        }
+
+        let wal_before = d545_tree_snapshot(&root_path.join("candle-ingestion/wal"));
+        let again = apply_us_index_after_hours_cleanup(root_path, &backup_dir).unwrap();
+        assert_eq!(again["files_updated"], 0);
+        assert_eq!(again["total_removed"], 0);
+        let wal_after = d545_tree_snapshot(&root_path.join("candle-ingestion/wal"));
+        assert_eq!(wal_before, wal_after, "idempotent apply must not write WAL");
+    }
+
+    #[test]
+    fn bt116_d545_cleanup_early_close_boundary_overrides_keep_overlapping_bars_and_recover() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let root_path = Path::new(&root);
+        let calendar = root_path.join("shared/market-calendar/market-ledger.json");
+        std::fs::create_dir_all(calendar.parent().unwrap()).unwrap();
+        let ledger = json!({
+            "schema_version": 2,
+            "writer_revision": "n14-holiday-observation-writer-v1",
+            "generated_at": "2026-11-27T00:00:00Z",
+            "entries": [{
+                "basis": "confirmed",
+                "market": "us",
+                "venue": "regular",
+                "date": "20261127",
+                "state": "confirmed_open",
+                "source": "fixture:early-close",
+                "proof": {
+                    "proof_id": "fixture",
+                    "kind": "fixture_early_close",
+                    "provider_record_refs": [],
+                    "raw_response_refs": [],
+                    "request_hashes": [],
+                    "response_hashes": [],
+                    "end_proofs": [],
+                    "source_refs": [],
+                    "source_row_hashes": []
+                },
+                "boundary_overrides": {
+                    "suppressed_windows": [],
+                    "timezone": "America/New_York",
+                    "windows": [{
+                        "window_code": "regular",
+                        "start": "09:30:00",
+                        "end": "13:00:00"
+                    }],
+                    "candle_slot_contract_sha256": "fixture",
+                    "boundary_proof_id": "fixture"
+                }
+            }]
+        });
+        std::fs::write(&calendar, serde_json::to_string(&ledger).unwrap()).unwrap();
+        for (timeframe, labels) in [
+            ("1m", &["093000", "093100", "130000", "130100"][..]),
+            ("5m", &["125500", "130000", "130500"][..]),
+            ("120m", &["140000", "160000"][..]),
+            ("240m", &["160000", "200000"][..]),
+        ] {
+            let coordinate = format!("candle-store/index/us/{timeframe}/NAS@IXIC.csv");
+            let candles = d545_target_candles("20261127", labels);
+            d545_commit_rows(&root, &coordinate, timeframe, &candles, "ls", "t3518");
+        }
+
+        let dry = plan_us_index_after_hours_cleanup(root_path).unwrap();
+        assert_eq!(dry["total_removed"], 5);
+        assert_eq!(dry["files_to_update"], 4);
+        let backup = crate::test_temp::TestTempDir::new("bt116-d545-early-close-backup");
+        let backup_dir = backup.join("apply");
+        let applied = apply_us_index_after_hours_cleanup(root_path, &backup_dir).unwrap();
+        assert_eq!(applied["total_removed"], 5);
+        assert_eq!(applied["files_updated"], 4);
+
+        let stored_ts = |timeframe: &str| {
+            crate::candle_csv::read(
+                &root_path.join(format!("candle-store/index/us/{timeframe}/NAS@IXIC.csv")),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.candle.ts)
+            .collect::<Vec<_>>()
+        };
+        let ts = |label: &str| d545_fixture_ts("20261127", label);
+        assert_eq!(stored_ts("1m"), vec![ts("093100"), ts("130000")]);
+        assert!(!stored_ts("1m").contains(&ts("093000")));
+        assert_eq!(stored_ts("5m"), vec![ts("125500"), ts("130000")]);
+        assert!(!stored_ts("5m").contains(&ts("130500")));
+        assert_eq!(stored_ts("120m"), vec![ts("140000")]);
+        assert!(!stored_ts("120m").contains(&ts("160000")));
+        assert_eq!(stored_ts("240m"), vec![ts("160000")]);
+        assert!(!stored_ts("240m").contains(&ts("200000")));
+
+        drop(owner);
+        let restart = crate::series_ledger_store::test_recover_physical_store(&root);
+        assert_eq!(restart.recovery_status()["pending_count"], 0);
+    }
+
+    #[test]
+    fn bt116_d545_cleanup_fails_closed_on_invalid_backup_or_partial_history_or_corrupt_csv() {
+        // backup_dir inside (or equal to) DATA_ROOT must be refused with zero writes.
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let root_path = Path::new(&root);
+        d545_seed_standard_targets_and_unrelated(&root);
+        let before = d545_tree_snapshot(root_path);
+        let inside = root_path.join("backup-inside");
+        for backup_dir in [inside.clone(), root_path.to_path_buf()] {
+            let error = apply_us_index_after_hours_cleanup(root_path, &backup_dir).unwrap_err();
+            assert!(
+                error.to_string().contains("outside DATA_ROOT"),
+                "{error:#}"
+            );
+            assert_eq!(d545_tree_snapshot(root_path), before);
+        }
+        assert!(!inside.exists());
+        drop(owner);
+
+        // Removed rows more than half of the file must be refused with zero writes.
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let root_path = Path::new(&root);
+        let partial = d545_target_candles(
+            "20261214",
+            &["160000", "160100", "160200", "160300"],
+        );
+        d545_commit_rows(
+            &root,
+            "candle-store/index/us/1m/NAS@IXIC.csv",
+            "1m",
+            &partial,
+            "ls",
+            "t3518",
+        );
+        let before = d545_tree_snapshot(root_path);
+        let backup = crate::test_temp::TestTempDir::new("bt116-d545-partial-backup");
+        let backup_dir = backup.join("apply");
+        let error = apply_us_index_after_hours_cleanup(root_path, &backup_dir).unwrap_err();
+        assert!(error.to_string().contains("partial history"), "{error:#}");
+        assert_eq!(d545_tree_snapshot(root_path), before);
+        assert!(!backup_dir.exists());
+        drop(owner);
+
+        // One corrupt target must abort all prevalidation before any normal target writes.
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let root_path = Path::new(&root);
+        let valid = d545_target_candles("20261214", &["155900", "160000", "160100", "160200"]);
+        d545_commit_rows(
+            &root,
+            "candle-store/index/us/1m/NAS@IXIC.csv",
+            "1m",
+            &valid,
+            "ls",
+            "t3518",
+        );
+        let corrupt = root_path.join("candle-store/index/us/5m/NAS@IXIC.csv");
+        std::fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
+        std::fs::write(&corrupt, "not a valid candle row\n").unwrap();
+        let before = d545_tree_snapshot(root_path);
+        let backup = crate::test_temp::TestTempDir::new("bt116-d545-corrupt-backup");
+        let backup_dir = backup.join("apply");
+        assert!(apply_us_index_after_hours_cleanup(root_path, &backup_dir).is_err());
+        assert_eq!(d545_tree_snapshot(root_path), before);
+        assert!(!backup_dir.exists());
+        drop(owner);
     }
 }
 

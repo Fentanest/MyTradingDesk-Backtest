@@ -53,6 +53,7 @@ mod backtest_api;
 mod backtester;
 mod benchmark_store;
 mod index_year;
+mod index_minute_session;
 mod c1_preparation;
 mod calendar_contract;
 mod official_calendar;
@@ -189,6 +190,15 @@ fn main() {
     {
         if let Err(error) = us_ticker_identity::migration::run(&args[1..]) {
             eprintln!("TR-1 cleanup failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if option_env!("CARGO_BIN_NAME") == Some("core-engine-rust")
+        && args.first().is_some_and(|a| a == "--cleanup-us-index-after-hours")
+    {
+        if let Err(error) = candle_ingestion::run_us_index_after_hours_cleanup_cli(&args[1..]) {
+            eprintln!("D545 US index after-hours cleanup failed: {error:#}");
             std::process::exit(1);
         }
         return;

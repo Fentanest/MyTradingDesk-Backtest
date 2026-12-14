@@ -1170,31 +1170,48 @@ mod tests {
             .filter(|seed| matches!(seed.asset, AssetClass::IndexKr | AssetClass::IndexUs))
             .collect();
         assert_eq!(index_seeds.len(), 6);
-        for seed in &index_seeds {
+        let mut minute_seeds = 0;
+        for symbol in ["001", "301", "101"] {
+            let seed = index_seeds
+                .iter()
+                .find(|seed| seed.asset == AssetClass::IndexKr && seed.symbol == symbol)
+                .expect("index_kr seed");
             let minutes: Vec<&str> = seed
                 .timeframes
                 .iter()
                 .map(String::as_str)
                 .filter(|timeframe| timeframe.ends_with('m'))
                 .collect();
-            assert_eq!(minutes, expected_minutes, "{}:{}", seed.asset.as_str(), seed.symbol);
-        }
-        for symbol in ["001", "301", "101"] {
-            let seed = index_seeds
-                .iter()
-                .find(|seed| seed.asset == AssetClass::IndexKr && seed.symbol == symbol)
-                .expect("index_kr seed");
+            assert_eq!(minutes, expected_minutes, "index_kr:{symbol}");
+            minute_seeds += minutes.len();
+            assert!(seed.unsupported_timeframes.is_empty(), "index_kr:{symbol}");
             // Domestic minute indices are KIS-only; the retired LS history
             // transport can never be selected for this source.
             assert!(seed.source.starts_with("kis:"));
             assert!(!seed.source.contains("ls:"));
             assert!(seed.source.contains("FHKUP03500200"));
         }
-        for symbol in ["SPI@SPX", "NAS@IXIC", "DJI@DJI"] {
+        let nasdaq = index_seeds
+            .iter()
+            .find(|seed| seed.asset == AssetClass::IndexUs && seed.symbol == "NAS@IXIC")
+            .expect("index_us NAS@IXIC seed");
+        let nasdaq_minutes: Vec<&str> = nasdaq
+            .timeframes
+            .iter()
+            .map(String::as_str)
+            .filter(|timeframe| timeframe.ends_with('m'))
+            .collect();
+        assert_eq!(nasdaq_minutes, expected_minutes, "index_us:NAS@IXIC");
+        assert!(nasdaq.unsupported_timeframes.is_empty());
+        minute_seeds += nasdaq_minutes.len();
+        assert_eq!(minute_seeds, 36);
+        for symbol in ["SPI@SPX", "DJI@DJI"] {
             let seed = index_seeds
                 .iter()
                 .find(|seed| seed.asset == AssetClass::IndexUs && seed.symbol == symbol)
                 .expect("index_us seed");
+            assert_eq!(seed.timeframes, ["D", "W", "M"], "index_us:{symbol}");
+            assert_eq!(seed.unsupported_timeframes, expected_minutes, "index_us:{symbol}");
             assert!(seed.source.starts_with("ls:"));
             assert_eq!(seed.cadence, "daily_at_16_00_et");
         }

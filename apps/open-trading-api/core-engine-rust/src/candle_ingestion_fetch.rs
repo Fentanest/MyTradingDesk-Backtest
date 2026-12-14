@@ -25,6 +25,8 @@
 //! N14-D routes confirmed equity W/M/Y pages through the shared durable weekend
 //! admission while D/minute pages remain independent and non-blocking.
 
+use std::collections::BTreeMap;
+
 use anyhow::{anyhow, Context, Result};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeZone, Utc, Weekday};
 use chrono_tz::{America::Chicago, America::New_York, Asia::Seoul};
@@ -413,7 +415,13 @@ fn checked_ls_outcome(
             ),
             proof: Some(proof),
         });
-    } else if proof.observed_out_blocks.len() != proof.expected_out_blocks.len() {
+    } else if !(tr == "t3518"
+        && proof.provider_code == "00000"
+        && proof.observed_out_blocks.is_empty()
+        && no_data
+        && proof.provider_message.contains("자료가 존재하지 않습니다"))
+        && proof.observed_out_blocks.len() != proof.expected_out_blocks.len()
+    {
         return Err(FetchError {
             cause: format!(
                 "LS {tr} schema mismatch: expected {:?}, observed {:?}",
@@ -1004,14 +1012,21 @@ pub(crate) fn parse_domestic_index_minute_rows(
     Ok(paired.into_iter().unzip())
 }
 
-/// Drop forming overseas-index minute bars from an already parsed `t3518`
-/// page. The shared completion predicate keeps both index markets identical.
+/// Drop forming and out-of-regular-session overseas-index minute bars from an
+/// already parsed `t3518` page. The shared completion and session predicates
+/// keep both index markets and the offline cleanup command identical.
 pub(crate) fn filter_completed_overseas_index_intraday_rows(
     rows: &mut Vec<Candle>,
     minutes: i64,
     now_ts: i64,
+    windows: &BTreeMap<NaiveDate, (i64, i64)>,
 ) {
-    rows.retain(|candle| is_intraday_bar_completed(candle.ts, minutes, now_ts));
+    rows.retain(|candle| {
+        is_intraday_bar_completed(candle.ts, minutes, now_ts)
+            && crate::index_minute_session::is_regular_index_minute_bar_with_calendar(
+                "us", minutes, candle.ts, windows,
+            )
+    });
 }
 
 async fn fetch_domestic_index(
@@ -1359,10 +1374,13 @@ async fn fetch_overseas_index(
         &mut rows,
     )?;
     if jgbn == "3" {
+        let windows =
+            crate::index_minute_session::regular_session_window_map(&state.data_root, "us");
         filter_completed_overseas_index_intraday_rows(
             &mut rows,
             i64::from(nmin),
             Utc::now().timestamp(),
+            &windows,
         );
     }
     let block = page.payload.get("t3518OutBlock").unwrap_or(&Value::Null);
@@ -2671,9 +2689,9 @@ mod tests {
     #[test]
     fn bt116_t3518_and_kis_index_minute_labels_and_forming_bar_exclusion() {
         let payload = json!({"t3518OutBlock1": [
-            {"date":"20260115","time":"09300000","open":"100.0000","high":"101.5000",
+            {"date":"20260115","time":"09310000","open":"100.0000","high":"101.5000",
              "low":"99.0000","price":"101.5000","volume":"7"},
-            {"date":"20260615","time":"09300000","open":"200.0000","high":"201.0000",
+            {"date":"20260615","time":"09310000","open":"200.0000","high":"201.0000",
              "low":"199.0000","price":"200.5000","volume":"9"}
         ]});
         for timeframe in ["1m", "5m", "15m", "60m"] {
@@ -2682,12 +2700,12 @@ mod tests {
             // EST and EDT preserve the exact UTC instant through the shared converter.
             assert_eq!(
                 rows[0].ts,
-                crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260115", "093000"),
+                crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260115", "093100"),
                 "{timeframe}"
             );
             assert_eq!(
                 rows[1].ts,
-                crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260615", "093000"),
+                crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260615", "093100"),
                 "{timeframe}"
             );
             assert_eq!(
@@ -2695,7 +2713,7 @@ mod tests {
                     .unwrap()
                     .format("%H:%M")
                     .to_string(),
-                "14:30",
+                "14:31",
                 "{timeframe} EST"
             );
             assert_eq!(
@@ -2703,19 +2721,20 @@ mod tests {
                     .unwrap()
                     .format("%H:%M")
                     .to_string(),
-                "13:30",
+                "13:31",
                 "{timeframe} EDT"
             );
             // Prices are two-decimal index units on the wire; volume is unscaled.
             assert_eq!((rows[0].open, rows[0].close, rows[0].volume), (10_000.0, 10_150.0, 7.0));
             assert_eq!((rows[1].open, rows[1].close, rows[1].volume), (20_000.0, 20_050.0, 9.0));
         }
-        let start = crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260115", "093000");
+        let start = crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260115", "093100");
         assert!(is_intraday_bar_completed(start, 1, start + 60));
         // A bar whose end is still in the future must not be stored.
         assert!(!is_intraday_bar_completed(start, 1, start + 59));
+        let windows = BTreeMap::new();
         let mut page = crate::ls_rest::parse_t3518_candles(&payload, "1m");
-        filter_completed_overseas_index_intraday_rows(&mut page, 1, start + 60);
+        filter_completed_overseas_index_intraday_rows(&mut page, 1, start + 60, &windows);
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].ts, start);
 
@@ -2820,5 +2839,144 @@ mod tests {
             ),
             FetchOutcome::Partial { .. }
         ));
+    }
+
+    fn ls_page(payload: Value) -> crate::ls_rest::IngestionPage {
+        let raw_response = payload.to_string();
+        crate::ls_rest::IngestionPage {
+            payload,
+            tr_cont: "N".into(),
+            tr_cont_key: String::new(),
+            http_status: 200,
+            response_at: "2026-12-15T00:00:00Z".into(),
+            retries: 0,
+            raw_response,
+        }
+    }
+
+    #[test]
+    fn bt116_t3518_no_data_without_outblocks_is_provider_no_data_not_schema_mismatch() {
+        let request = incremental_index_request();
+        let body = json!({"t3518InBlock": {
+            "kind": "S", "symbol": "NAS@IXIC", "cnt": 500, "jgbn": "3", "nmin": 1
+        }});
+        let page = ls_page(json!({
+            "rsp_cd": "00000",
+            "rsp_msg": "자료가 존재하지 않습니다."
+        }));
+        match checked_ls_outcome(
+            &request,
+            "t3518",
+            &body,
+            &page,
+            String::new(),
+            fetched_seed(&[]),
+        )
+        .unwrap()
+        {
+            FetchOutcome::NoData { proof, end_proof } => {
+                assert_eq!(proof.provider_code, "00000");
+                assert_eq!(
+                    end_proof,
+                    EndProof::ProviderNoData {
+                        provider_code: "00000".into()
+                    }
+                );
+            }
+            other => panic!("t3518 empty no-data must be ProviderNoData: {other:?}"),
+        }
+
+        let page = ls_page(json!({"rsp_cd": "00000", "rsp_msg": "조회완료"}));
+        let error = checked_ls_outcome(
+            &request,
+            "t3518",
+            &body,
+            &page,
+            String::new(),
+            fetched_seed(&[]),
+        )
+        .unwrap_err();
+        assert!(
+            error.cause.contains("LS t3518 schema mismatch"),
+            "{}",
+            error.cause
+        );
+
+        let page = ls_page(json!({
+            "rsp_cd": "00000",
+            "rsp_msg": "자료가 존재하지 않습니다."
+        }));
+        let error = checked_ls_outcome(
+            &request,
+            "t3521",
+            &body,
+            &page,
+            String::new(),
+            fetched_seed(&[]),
+        )
+        .unwrap_err();
+        assert!(
+            error.cause.contains("LS t3521 schema mismatch"),
+            "{}",
+            error.cause
+        );
+
+        let page = ls_page(json!({
+            "rsp_cd": "00000",
+            "rsp_msg": "자료가 존재하지 않습니다.",
+            "t3518OutBlock": {}
+        }));
+        let error = checked_ls_outcome(
+            &request,
+            "t3518",
+            &body,
+            &page,
+            String::new(),
+            fetched_seed(&[]),
+        )
+        .unwrap_err();
+        assert!(
+            error.cause.contains("LS t3518 schema mismatch"),
+            "{}",
+            error.cause
+        );
+    }
+
+    #[test]
+    fn bt116_t3518_drops_post_1600_et_rows_across_minute_timeframes() {
+        let ts_on = |date: &str, label: &str| {
+            crate::us_session::local_yyyymmdd_hhmmss_to_epoch(date, label)
+        };
+        let now_on = |date: &str| ts_on(date, "235959") + 86_400;
+        let labels = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
+        let windows = BTreeMap::new();
+        let assert_kept = |date: &str, timeframe: &str, input: &[String], expected: &[&str], minutes: i64| {
+            let mut rows: Vec<Candle> = input
+                .iter()
+                .map(|label| Candle::new(ts_on(date, label), 1., 1., 1., 1., 0.))
+                .collect();
+            filter_completed_overseas_index_intraday_rows(&mut rows, minutes, now_on(date), &windows);
+            let expected: Vec<i64> = expected.iter().map(|label| ts_on(date, label)).collect();
+            let got: Vec<i64> = rows.iter().map(|candle| candle.ts).collect();
+            assert_eq!(got, expected, "{date} {timeframe}");
+        };
+
+        for date in ["20261214", "20260615"] {
+            let mut one_minute = labels(&["155900", "160000"]);
+            for minute in 1..=15 {
+                one_minute.push(format!("16{minute:02}00"));
+            }
+            assert_kept(date, "1m", &one_minute, &["155900", "160000"], 1);
+            assert_kept(
+                date,
+                "5m",
+                &labels(&["160000", "160500", "161000"]),
+                &["160000"],
+                5,
+            );
+            assert_kept(date, "60m", &labels(&["160000", "170000"]), &["160000"], 60);
+            assert_kept(date, "120m", &labels(&["160000", "180000"]), &["160000"], 120);
+            assert_kept(date, "240m", &labels(&["160000", "200000"]), &["160000"], 240);
+        }
     }
 }
