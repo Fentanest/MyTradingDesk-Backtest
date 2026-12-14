@@ -20,7 +20,7 @@
     "fixtures/F18-scope-write-reject.expected.json": "5f84ff29c3da4e8c5043f9dff0b084446fb70e3dedc7f8ef4f28fd7d45087261",
     "defaults.json": "a9b7cef10b5a71217db3612067a97349b67eff5a0fbd5f3070cb144a868ec96d",
     "fixtures/wts-compatibility-cases.json": "33e5c23c85198ca1b7a4372e3c0ea29af93598898d959538f544e0eacece5d0b",
-    "fixtures/F20-risk-exit-priority.json": "8064b743974b29ad82dce12c68d47569ac97603ee0c3255a7937fcb593695605",
+    "fixtures/F20-risk-exit-priority.json": "6645aa69a5d5c5f605eb1d39f4f97ab3823593f406b457e0f8d28568342824a9",
     "fixtures/F19-duplicate-fingerprint.json": "7261625af4bac271059fc246f9e83fb2a3f4f7a32048c6d7a6bb1f43fb6266af",
     "fixtures/U7-legacy-builder-decoration.json": "5a2aac8b77f54c63ffcb9358841bd96bfdbc8df22f7718b3abc88487482a5dff",
     "fixtures/U7-legacy-candlestick-decoration.json": "ae14ea9bd0fa79a0ce97ceea7709dcf85be5e6b2accd9d9ca973391e4eb9f303",

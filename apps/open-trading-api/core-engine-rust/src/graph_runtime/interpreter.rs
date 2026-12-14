@@ -28,6 +28,10 @@ use super::{
         node_series_ref, RuntimeGraphNode, RuntimeGraphPlan, RuntimeRiskSettings,
         RuntimeSeriesContext, RuntimeSeriesRef, StopLossBasis,
     },
+    state::{
+        latest_atr, STATE_ENTRY_ATR, STATE_ENTRY_PRICE, STATE_ENTRY_TP_ATR, STATE_ENTRY_TIME,
+        STATE_LAST_EXIT_TIME, STATE_LAST_LOSS_EXIT_TIME, STATE_SCALE_IN_COUNT,
+    },
 };
 
 mod c1_observation;
@@ -1945,6 +1949,82 @@ fn anchor_base_price(node: &RuntimeGraphNode, state: &BTreeMap<String, Value>) -
     }
 }
 
+/// ATR frozen at entry. Prefers the stamped state value; otherwise recomputes the
+/// Wilder ATR at the entry bar (or the latest bar when no entry time is known).
+/// Warm-up / NaN / `<= 0` yields `None` so a rule never fires on a bogus ATR.
+fn entry_atr_for_period(
+    state: &BTreeMap<String, Value>,
+    key: &str,
+    candles: &[Candle],
+    period: usize,
+) -> Option<f64> {
+    if let Some(value) = state_f64(state, key).filter(|v| v.is_finite() && *v > 0.0) {
+        return Some(value);
+    }
+    let end = match state_f64(state, STATE_ENTRY_TIME) {
+        Some(entry_time) => {
+            let entry_ts = entry_time as i64;
+            candles.iter().rposition(|bar| bar.ts <= entry_ts)?
+        }
+        None => candles.len().checked_sub(1)?,
+    };
+    latest_atr(&candles[..=end], period)
+}
+
+/// One R (initial risk per share) behind `take_profit.basis = r_multiple`.
+fn one_r_per_share(
+    state: &BTreeMap<String, Value>,
+    candles: &[Candle],
+    risk: &RuntimeRiskSettings,
+    base_price: f64,
+) -> Option<f64> {
+    let one_r = if let Some(rule) = risk.stop_loss_atr {
+        entry_atr_for_period(state, STATE_ENTRY_ATR, candles, rule.period).map(|a| a * rule.multiplier)
+    } else {
+        let pct = risk.stop_loss_pct.filter(|v| v.is_finite() && *v > 0.0)?;
+        match risk.stop_loss_basis {
+            StopLossBasis::EntryPct => Some(base_price * pct / 100.0),
+            StopLossBasis::EquityPct => {
+                let qty = state_f64(state, "position_qty").filter(|v| *v > 0.0)?;
+                let equity = state_f64(state, "account_equity").filter(|v| *v > 0.0)?;
+                Some(equity * pct / 100.0 / qty)
+            }
+        }
+    };
+    one_r.filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// `reentry_cooldown` / `max_scale_in_count` entry gates. Only ever blocks a buy-side
+/// action; exits are never routed through here.
+fn entry_gate_block(
+    risk: &RuntimeRiskSettings,
+    candles: &[Candle],
+    state: &BTreeMap<String, Value>,
+) -> Option<String> {
+    let flat = state
+        .get("position_state")
+        .and_then(Value::as_str)
+        .map(|s| s == "flat")
+        .unwrap_or(true);
+    if flat {
+        let rule = risk.reentry_cooldown?;
+        let key = if rule.loss_only { STATE_LAST_LOSS_EXIT_TIME } else { STATE_LAST_EXIT_TIME };
+        let exit_ts = state_f64(state, key)?.floor() as i64;
+        let elapsed = candles.iter().filter(|bar| bar.ts > exit_ts).count() as u64;
+        if elapsed < rule.bars {
+            return Some(format!("REENTRY_COOLDOWN: {elapsed}/{} bars since last exit", rule.bars));
+        }
+        None
+    } else {
+        let limit = risk.max_scale_in_count?;
+        let count = state_f64(state, STATE_SCALE_IN_COUNT).unwrap_or(0.0);
+        if count >= limit as f64 {
+            return Some(format!("MAX_SCALE_IN_COUNT: {count}/{limit} scale-ins used"));
+        }
+        None
+    }
+}
+
 fn evaluate_risk_node(
     node: &RuntimeGraphNode,
     candles: &[Candle],
@@ -1968,6 +2048,12 @@ fn evaluate_risk_node(
             let Some(base_price) = anchor_base_price(node, state) else {
                 return false;
             };
+            if let Some(rule) = risk.stop_loss_atr {
+                let Some(atr) = entry_atr_for_period(state, STATE_ENTRY_ATR, candles, rule.period) else {
+                    return false;
+                };
+                return close <= base_price - atr * rule.multiplier;
+            }
             let Some(percent) = risk
                 .stop_loss_pct
                 .filter(|value| value.is_finite() && *value >= 0.0)
@@ -1999,6 +2085,18 @@ fn evaluate_risk_node(
             let Some(base_price) = anchor_base_price(node, state) else {
                 return false;
             };
+            if let Some(rule) = risk.take_profit_atr {
+                let Some(atr) = entry_atr_for_period(state, STATE_ENTRY_TP_ATR, candles, rule.period) else {
+                    return false;
+                };
+                return close >= base_price + atr * rule.multiplier;
+            }
+            if let Some(multiple) = risk.take_profit_r_multiple {
+                let Some(one_r) = one_r_per_share(state, candles, risk, base_price) else {
+                    return false;
+                };
+                return close >= base_price + multiple * one_r;
+            }
             let Some(percent) = risk
                 .take_profit_pct
                 .filter(|value| value.is_finite() && *value >= 0.0)
@@ -2011,6 +2109,13 @@ fn evaluate_risk_node(
             let Some(highest_since_entry) = state_f64(state, "highest_since_entry") else {
                 return false;
             };
+            if let Some(rule) = risk.trailing_stop_atr {
+                // Warm-up / NaN / non-positive ATR never fires.
+                let Some(atr) = latest_atr(candles, rule.period) else {
+                    return false;
+                };
+                return close <= highest_since_entry - atr * rule.multiplier;
+            }
             let Some(percent) = risk
                 .trailing_stop_pct
                 .filter(|value| value.is_finite() && *value >= 0.0)
@@ -2044,17 +2149,38 @@ fn evaluate_risk_node(
             let Some(entry_time) = state_f64(state, "entry_time") else {
                 return false;
             };
+            let positive = |value: f64| value.is_finite() && value >= 1.0;
             let max_bars = node
                 .data
                 .get("max_bars")
                 .and_then(value_as_f64)
-                .filter(|value| value.is_finite() && *value >= 1.0);
-            let Some(max_bars) = max_bars else {
-                return false;
-            };
+                .filter(|v| positive(*v))
+                .or(risk.time_stop_max_bars.map(|v| v as f64));
+            let max_days = node
+                .data
+                .get("max_days")
+                .and_then(value_as_f64)
+                .filter(|v| positive(*v))
+                .or(risk.time_stop_max_days.map(|v| v as f64));
             let entry_ts = entry_time as i64;
-            let bars_held = candles.iter().filter(|bar| bar.ts >= entry_ts).count();
-            bars_held as f64 >= max_bars
+            // Bars held counts completed bars strictly after the entry bar, so
+            // `max_bars = N` exits after N bars have followed the entry bar.
+            let bars_hit = max_bars.is_some_and(|max| {
+                candles.iter().filter(|bar| bar.ts > entry_ts).count() as f64 >= max
+            });
+            let days_hit = max_days.is_some_and(|max| {
+                let Some(entry_date) = super::expression::session_trading_date(entry_ts, state) else {
+                    return false;
+                };
+                let days = candles
+                    .iter()
+                    .filter(|bar| bar.ts > entry_ts)
+                    .filter_map(|bar| super::expression::session_trading_date(bar.ts, state))
+                    .filter(|date| *date > entry_date)
+                    .collect::<BTreeSet<_>>();
+                days.len() as f64 >= max
+            });
+            bars_hit || days_hit
         }
         "time_window_guard" => {
             // Force an exit when the current bar falls outside the allowed trading
@@ -2782,6 +2908,10 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
         }
         match kind.as_str() {
             "buy" | "scale_in" => {
+                if let Some(reason) = entry_gate_block(&plan.risk, candles, &effective_state) {
+                    entry_block_reason = Some(reason);
+                    continue;
+                }
                 let calendar_allows = match session_context.map(|context| context.entry_allowed()) {
                     Some(Err(reason)) => {
                         entry_block_reason = Some(reason);
@@ -2868,6 +2998,25 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
         // clears this when the row actually goes flat.)
         if size == GraphOrderSize::Full {
             post_fill_state_updates.insert("entry_time".to_string(), Value::Null);
+            if plan.risk.stop_loss_atr.is_some() {
+                post_fill_state_updates.insert(STATE_ENTRY_ATR.to_string(), Value::Null);
+            }
+            if plan.risk.take_profit_atr.is_some() {
+                post_fill_state_updates.insert(STATE_ENTRY_TP_ATR.to_string(), Value::Null);
+            }
+            if plan.risk.reentry_cooldown.is_some() {
+                if let Some(candle) = latest_candle(candles) {
+                    // Provisional (signal-time close); the executor overwrites it with the real fill.
+                    let loss = state_f64(&effective_state, STATE_ENTRY_PRICE)
+                        .is_some_and(|entry| candle.close < entry);
+                    post_fill_state_updates
+                        .insert(STATE_LAST_EXIT_TIME.to_string(), Value::from(candle.ts));
+                    post_fill_state_updates.insert(
+                        STATE_LAST_LOSS_EXIT_TIME.to_string(),
+                        if loss { Value::from(candle.ts) } else { Value::Null },
+                    );
+                }
+            }
         }
         return Ok(RuntimeGraphSignal {
             action: Action::Sell,
@@ -2900,6 +3049,18 @@ fn evaluate_graph_plan_with_prepared_cache_internal(
         if is_fresh_entry {
             if let Some(candle) = latest_candle(candles) {
                 post_fill_state_updates.insert("entry_time".to_string(), Value::from(candle.ts));
+                if let Some(rule) = plan.risk.stop_loss_atr {
+                    post_fill_state_updates.insert(
+                        STATE_ENTRY_ATR.to_string(),
+                        latest_atr(candles, rule.period).map_or(Value::Null, Value::from),
+                    );
+                }
+                if let Some(rule) = plan.risk.take_profit_atr {
+                    post_fill_state_updates.insert(
+                        STATE_ENTRY_TP_ATR.to_string(),
+                        latest_atr(candles, rule.period).map_or(Value::Null, Value::from),
+                    );
+                }
             }
         }
         return Ok(RuntimeGraphSignal {
@@ -2954,6 +3115,10 @@ mod source_chain_tests;
 #[cfg(test)]
 #[path = "u2_tests.rs"]
 mod u2_tests;
+
+#[cfg(test)]
+#[path = "s2_tests.rs"]
+mod s2_tests;
 
 #[cfg(test)]
 #[path = "u3_tests.rs"]

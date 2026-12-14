@@ -37,6 +37,71 @@ pub const STATE_POSITION_STATE: &str = "position_state";
 /// `graph_runtime::interpreter`), and cleared here whenever the row goes flat so a
 /// later `time_stop` risk node measures holding time from the *new* entry only.
 pub const STATE_ENTRY_TIME: &str = "entry_time";
+/// Wilder ATR (stop-loss period) of the completed entry bar. Stamped on a fresh
+/// entry and cleared on a full exit, so an ATR stop stays fixed at the entry value.
+pub const STATE_ENTRY_ATR: &str = "entry_atr";
+/// Same for the `take_profit` ATR period (which may differ from the stop-loss one).
+pub const STATE_ENTRY_TP_ATR: &str = "entry_tp_atr";
+/// Unix seconds of the bar on which the last full exit happened. Kept while flat.
+pub const STATE_LAST_EXIT_TIME: &str = "last_exit_time";
+/// Like `last_exit_time` but only set when that full exit was a loss; a profit or
+/// break-even full exit resets it to `Null` so an old loss cannot block re-entry.
+pub const STATE_LAST_LOSS_EXIT_TIME: &str = "last_loss_exit_time";
+/// Scale-ins since the fresh entry (`0` on entry, `+1` per add, `0` on full exit).
+pub const STATE_SCALE_IN_COUNT: &str = "scale_in_count";
+
+/// Last Wilder ATR value of `candles` for `period`; `None` while warming up or when
+/// the value is not finite and positive (never a 0/NaN fallback).
+pub fn latest_atr(candles: &[crate::candle::Candle], period: usize) -> Option<f64> {
+    atr_series(candles, period).last().copied().flatten()
+}
+
+/// Wilder ATR per bar (`None` during warm-up or for non-finite / `<= 0` values).
+pub fn atr_series(candles: &[crate::candle::Candle], period: usize) -> Vec<Option<f64>> {
+    if period == 0 || candles.len() < period {
+        return vec![None; candles.len()];
+    }
+    let high: Vec<f64> = candles.iter().map(|c| c.high).collect();
+    let low: Vec<f64> = candles.iter().map(|c| c.low).collect();
+    let close: Vec<f64> = candles.iter().map(|c| c.close).collect();
+    crate::indicators::atr(&high, &low, &close, period)
+        .into_iter()
+        .map(|v| Some(v).filter(|v| v.is_finite() && *v > 0.0))
+        .collect()
+}
+
+/// Record a full exit for `reentry_cooldown`. Must run after the post-fill state
+/// patch is applied so the real fill (not the signal-time guess) is authoritative.
+pub fn record_exit_timestamp(row: &mut WatchBotStockRuntime, exit_ts: i64, is_loss: bool) {
+    let state = ensure_state_map(row);
+    state.insert(STATE_LAST_EXIT_TIME.to_string(), Value::from(exit_ts));
+    state.insert(
+        STATE_LAST_LOSS_EXIT_TIME.to_string(),
+        if is_loss { Value::from(exit_ts) } else { Value::Null },
+    );
+}
+
+/// Whether a full sell at `fill_price` closes the position at a loss. Call before
+/// the row's average entry price is cleared.
+pub fn full_exit_is_loss(row: &WatchBotStockRuntime, fill_price: f64) -> bool {
+    row.strategy_avg_entry_price
+        .filter(|v| v.is_finite())
+        .or_else(|| row.graph_state.get(STATE_ENTRY_PRICE).and_then(Value::as_f64))
+        .is_some_and(|avg| fill_price < avg)
+}
+
+/// A full-exit post-fill patch must not be applied when the sell only partly filled.
+pub fn strip_full_exit_updates(post_fill: &mut BTreeMap<String, Value>) {
+    for key in [
+        STATE_ENTRY_TIME,
+        STATE_ENTRY_ATR,
+        STATE_ENTRY_TP_ATR,
+        STATE_LAST_EXIT_TIME,
+        STATE_LAST_LOSS_EXIT_TIME,
+    ] {
+        post_fill.remove(key);
+    }
+}
 
 fn ensure_state_map(row: &mut WatchBotStockRuntime) -> &mut BTreeMap<String, Value> {
     &mut row.graph_state
@@ -138,6 +203,9 @@ pub fn sync_builtin_state_from_price(row: &mut WatchBotStockRuntime, latest_pric
         write_optional_number(state, STATE_FIRST_ENTRY_PRICE, None);
         write_optional_number(state, STATE_FIRST_ENTRY_QTY, None);
         state.insert(STATE_ENTRY_TIME.to_string(), Value::Null);
+        state.insert(STATE_ENTRY_ATR.to_string(), Value::Null);
+        state.insert(STATE_ENTRY_TP_ATR.to_string(), Value::Null);
+        state.insert(STATE_SCALE_IN_COUNT.to_string(), Value::from(0));
         sync_builtin_position_state(state, "flat");
     }
 }
@@ -175,6 +243,10 @@ pub fn sync_builtin_state_from_fill(
                 // Per-symbol re-entry counter: first entry = 0, then +1 each re-entry.
                 let next_reentry = existing_reentry.map(|value| value + 1.0).unwrap_or(0.0);
                 write_optional_number(state, STATE_REENTRY_COUNT, Some(next_reentry));
+                state.insert(STATE_SCALE_IN_COUNT.to_string(), Value::from(0));
+            } else {
+                let count = state.get(STATE_SCALE_IN_COUNT).and_then(Value::as_f64).unwrap_or(0.0);
+                state.insert(STATE_SCALE_IN_COUNT.to_string(), Value::from(count as u64 + 1));
             }
             write_optional_number(state, STATE_ENTRY_PRICE, avg_entry.or(Some(fill_price)));
             write_optional_number(state, STATE_HIGHEST_SINCE_ENTRY, peak.or(Some(fill_price)));
@@ -190,6 +262,9 @@ pub fn sync_builtin_state_from_fill(
                 write_optional_number(state, STATE_FIRST_ENTRY_PRICE, None);
                 write_optional_number(state, STATE_FIRST_ENTRY_QTY, None);
                 state.insert(STATE_ENTRY_TIME.to_string(), Value::Null);
+                state.insert(STATE_ENTRY_ATR.to_string(), Value::Null);
+                state.insert(STATE_ENTRY_TP_ATR.to_string(), Value::Null);
+                state.insert(STATE_SCALE_IN_COUNT.to_string(), Value::from(0));
                 sync_builtin_position_state(state, "flat");
             } else {
                 write_optional_number(state, STATE_HIGHEST_SINCE_ENTRY, peak);
@@ -204,6 +279,39 @@ pub fn sync_builtin_state_from_fill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s2_scale_in_count_and_exit_stamps_follow_the_position_lifecycle() {
+        let mut row = WatchBotStockRuntime::default();
+        row.strategy_qty = Some(10);
+        row.strategy_avg_entry_price = Some(100.0);
+        sync_builtin_state_from_fill(&mut row, Side::Buy, 0, 100.0);
+        assert_eq!(row.graph_state.get(STATE_SCALE_IN_COUNT), Some(&Value::from(0)));
+        row.strategy_qty = Some(15);
+        sync_builtin_state_from_fill(&mut row, Side::Buy, 10, 100.0);
+        assert_eq!(row.graph_state.get(STATE_SCALE_IN_COUNT), Some(&Value::from(1)));
+        // Partial exit keeps the count; a full exit resets it and the entry ATR stamps.
+        row.graph_state.insert(STATE_ENTRY_ATR.into(), Value::from(2.0));
+        row.strategy_qty = Some(5);
+        sync_builtin_state_from_fill(&mut row, Side::Sell, 15, 101.0);
+        assert_eq!(row.graph_state.get(STATE_SCALE_IN_COUNT), Some(&Value::from(1)));
+        assert_eq!(row.graph_state.get(STATE_ENTRY_ATR), Some(&Value::from(2.0)));
+        assert!(full_exit_is_loss(&row, 99.0));
+        assert!(!full_exit_is_loss(&row, 100.0));
+        row.strategy_qty = Some(0);
+        sync_builtin_state_from_fill(&mut row, Side::Sell, 5, 99.0);
+        assert_eq!(row.graph_state.get(STATE_SCALE_IN_COUNT), Some(&Value::from(0)));
+        assert_eq!(row.graph_state.get(STATE_ENTRY_ATR), Some(&Value::Null));
+        // A loss exit sets both stamps; a later profit exit nulls the loss stamp only.
+        record_exit_timestamp(&mut row, 100, true);
+        assert_eq!(row.graph_state.get(STATE_LAST_LOSS_EXIT_TIME), Some(&Value::from(100)));
+        record_exit_timestamp(&mut row, 200, false);
+        assert_eq!(row.graph_state.get(STATE_LAST_EXIT_TIME), Some(&Value::from(200)));
+        assert_eq!(row.graph_state.get(STATE_LAST_LOSS_EXIT_TIME), Some(&Value::Null));
+        // The flat price sync never erases the exit stamps (cooldown outlives the position).
+        sync_builtin_state_from_price(&mut row, None);
+        assert_eq!(row.graph_state.get(STATE_LAST_EXIT_TIME), Some(&Value::from(200)));
+    }
 
     #[test]
     fn first_entry_price_is_stamped_once_and_survives_scale_in_and_partial_exit() {

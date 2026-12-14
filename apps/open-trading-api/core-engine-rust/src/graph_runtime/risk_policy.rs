@@ -216,43 +216,6 @@ impl EffectiveRiskPolicy {
             out.unresolved
                 .push("risk.max_position_size must be within 0..=1".into());
         }
-        // S1 계약 확장은 S2 실행 구현 전까지 조용히 무시되지 않도록 fail-closed 한다.
-        for (name, config) in [
-            ("stop_loss", &risk.stop_loss),
-            ("take_profit", &risk.take_profit),
-            ("trailing_stop", &risk.trailing_stop),
-        ] {
-            if config.as_ref().is_some_and(|c| {
-                c.enabled
-                    && matches!(
-                        c.basis.as_deref().map(|b| b.trim().to_ascii_lowercase()).as_deref(),
-                        Some("atr" | "r_multiple")
-                    )
-            }) {
-                out.unresolved.push(format!(
-                    "risk.{name}.basis(atr·r_multiple)는 아직 실행을 지원하지 않습니다(S2 구현 전) — %기준으로 바꾸세요"
-                ));
-            }
-        }
-        if risk
-            .time_stop
-            .as_ref()
-            .is_some_and(|t| t.max_bars.is_some() || t.max_days.is_some())
-        {
-            out.unresolved.push(
-                "risk.time_stop.max_bars/max_days는 아직 실행을 지원하지 않습니다(S2 구현 전)".into(),
-            );
-        }
-        if risk.reentry_cooldown.as_ref().is_some_and(|c| c.enabled == Some(true)) {
-            out.unresolved.push(
-                "risk.reentry_cooldown은 아직 실행을 지원하지 않습니다(S2 구현 전)".into(),
-            );
-        }
-        if risk.max_scale_in_count.is_some() {
-            out.unresolved.push(
-                "risk.max_scale_in_count는 아직 실행을 지원하지 않습니다(S2 구현 전)".into(),
-            );
-        }
         if let Some(request) = &job.risk {
             for (key, value) in request {
                 if let Some(fields) = value.as_object() {
@@ -350,7 +313,7 @@ mod overnight_tests {
     }
 
     #[test]
-    fn s1_risk_extensions_fail_closed_until_s2() {
+    fn s2_risk_extensions_resolve_without_refusal() {
         let base = "version: \"1.2\"\nmetadata: {name: t}\nstrategy:\n  id: t\n  indicators: [{id: sma, alias: sma_1, params: {period: 5}}]\n  entry: {logic: AND, conditions: [{indicator: close, operator: greater_than, compare_to: sma_1}]}\n  exit: {logic: OR, conditions: [{indicator: close, operator: less_than, compare_to: sma_1}]}\nrisk:\n";
         for body in [
             "  stop_loss: {enabled: true, basis: atr, atr_period: 14, atr_multiplier: 2}\n",
@@ -359,9 +322,14 @@ mod overnight_tests {
             "  max_scale_in_count: 1\n",
         ] {
             let doc = crate::parser::parse_yaml_str(&format!("{base}{body}")).unwrap();
-            let err = EffectiveRiskPolicy::resolve(&doc, &JobRiskPolicy::default()).validate(true).unwrap_err();
-            assert!(err.contains("RISK_POLICY_UNRESOLVED") && err.contains("S2"), "{body}: {err}");
+            let policy = EffectiveRiskPolicy::resolve(&doc, &JobRiskPolicy::default());
+            assert!(policy.unresolved.is_empty(), "{body}: {:?}", policy.unresolved);
+            policy.validate(true).unwrap_or_else(|e| panic!("{body}: {e}"));
         }
+        // allow_overnight=false alone is still refused (no force-exit anchor).
+        let overnight = crate::parser::parse_yaml_str(&format!("{base}  max_scale_in_count: 1\nwatch_bot:\n  time_window: {{allow_overnight: false}}\n")).unwrap();
+        let err = EffectiveRiskPolicy::resolve(&overnight, &JobRiskPolicy::default()).validate(true).unwrap_err();
+        assert!(err.contains("RISK_POLICY_UNRESOLVED") && err.contains("force_exit_at_hhmm"), "{err}");
         let plain = crate::parser::parse_yaml_str(&format!("{base}  stop_loss: {{enabled: true, percent: 3}}\n")).unwrap();
         assert!(EffectiveRiskPolicy::resolve(&plain, &JobRiskPolicy::default()).validate(true).is_ok());
     }

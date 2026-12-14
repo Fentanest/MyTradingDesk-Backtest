@@ -108,6 +108,7 @@ fn resolve_strategy_sizing(
     unit_cost: f64,
     affordable: i64,
     stop_loss_pct: Option<f64>,
+    stop_loss_atr_per_share: Option<f64>,
 ) -> i64 {
     if unit_cost <= 0.0 || affordable <= 0 {
         return 0;
@@ -121,14 +122,23 @@ fn resolve_strategy_sizing(
             // 손절이 없으면 "얼마를 잃을지"가 정의되지 않는다. 임의로 전액을
             // 넣지 않고 진입을 포기한다 — 조용히 다른 규칙으로 바꿔 넣으면
             // 사용자가 지시한 리스크와 무관한 크기가 된다.
-            let Some(stop_pct) = stop_loss_pct.filter(|value| value.is_finite() && *value > 0.0)
-            else {
-                return 0;
+            // ATR 손절이면 1R = ATR × 배수(주당). ATR 이 아직 없으면(워밍업) 진입하지 않는다.
+            let risk_per_share = if let Some(per_share) = stop_loss_atr_per_share {
+                if !per_share.is_finite() || per_share <= 0.0 {
+                    return 0;
+                }
+                per_share
+            } else {
+                let Some(stop_pct) = stop_loss_pct.filter(|value| value.is_finite() && *value > 0.0)
+                else {
+                    return 0;
+                };
+                let risk_per_share = unit_cost * stop_pct.clamp(0.01, 100.0) / 100.0;
+                if risk_per_share < 1.0 {
+                    return 0;
+                }
+                risk_per_share
             };
-            let risk_per_share = unit_cost * stop_pct.clamp(0.01, 100.0) / 100.0;
-            if risk_per_share < 1.0 {
-                return 0;
-            }
             (equity * pct.clamp(0.0, 100.0) / 100.0 / risk_per_share).floor()
         }
     };
@@ -266,6 +276,8 @@ pub(super) struct SymbolSim<'a> {
     protect_state: ProtectState,
     protect_config: protection::ProtectConfig,
     regimes: Option<Vec<protection::RegimeValue>>,
+    /// Wilder ATR per bar for an ATR trailing stop (`None` when not configured).
+    protect_atr: Option<Vec<Option<f64>>>,
     daily_limit: Option<u64>,
     daily_date: String,
     daily_buys: u64,
@@ -346,6 +358,11 @@ impl<'a> SymbolSim<'a> {
         let regimes = protect_config.regime.as_ref().map(|config| {
             protection::bull_regime(config, &candles.iter().map(|c| c.close).collect::<Vec<_>>())
         });
+        let protect_atr = protect_config
+            .trail
+            .as_ref()
+            .and_then(|trail| trail.atr_period)
+            .map(|period| crate::graph_runtime::state::atr_series(candles, period));
         let mut row = WatchBotStockRuntime {
             code: symbol.to_string(),
             name: symbol.to_string(),
@@ -389,6 +406,7 @@ impl<'a> SymbolSim<'a> {
             protect_state: ProtectState::default(),
             protect_config,
             regimes,
+            protect_atr,
             daily_limit: graph_plan.and_then(|p| p.risk.max_daily_buys_per_symbol),
             daily_date: String::new(),
             daily_buys: 0,
@@ -698,9 +716,10 @@ impl<'a> SymbolSim<'a> {
             holding_bars,
             holding_days,
         });
-        if qty < self.position_qty && post_fill.get("entry_time").is_some_and(serde_json::Value::is_null) {
-            post_fill.remove("entry_time");
+        if qty < self.position_qty {
+            crate::graph_runtime::state::strip_full_exit_updates(post_fill);
         }
+        let exit_is_loss = crate::graph_runtime::state::full_exit_is_loss(&self.row, fill);
         self.position_qty -= qty;
         self.position_cost -= cost_units_sold;
         if self.protect_config.enabled() {
@@ -728,6 +747,9 @@ impl<'a> SymbolSim<'a> {
             bar.close,
         );
         apply_graph_state_updates(&mut self.row, post_fill);
+        if self.position_qty == 0 {
+            crate::graph_runtime::state::record_exit_timestamp(&mut self.row, bar.candle.ts, exit_is_loss);
+        }
         bar.filled_qty += qty;
         Ok(())
     }
@@ -773,6 +795,7 @@ impl<'a> SymbolSim<'a> {
         let others_value = shared.map_or(0.0, |ctx| ctx.others_value);
         let strategy_sizing = self.graph_plan.and_then(|plan| plan.position_sizing);
         let strategy_stop_loss_pct = self.graph_plan.and_then(|plan| plan.risk.stop_loss_pct);
+        let strategy_stop_loss_atr = self.graph_plan.and_then(|plan| plan.risk.stop_loss_atr);
         // 신호가 난 봉의 종가에 체결한다 — LEAN 과 같은 타이밍이다.
         //
         // 한때 "확정 종가를 보고 그 종가에 사는 건 look-ahead" 라고 보고 한 봉 뒤로
@@ -794,8 +817,10 @@ impl<'a> SymbolSim<'a> {
             .unwrap_or_else(|| super::data_loader::bar_available_at(req, candle.ts))?;
         let fundamentals = crate::backtester::point_in_time_features(self.feature_rows, settled_at);
         if self.position_qty > 0 {
+            // U3: the in-position peak advances from the completed bar's high.
+            let bar_high = if candle.high.is_finite() { candle.high.max(close) } else { close };
             self.row.strategy_peak_price = Some(
-                self.row.strategy_peak_price.map(|value| value.max(close)).unwrap_or(close),
+                self.row.strategy_peak_price.map(|value| value.max(bar_high)).unwrap_or(bar_high),
             );
             self.row.strategy_trough_price = Some(
                 self.row.strategy_trough_price.map(|value| value.min(close)).unwrap_or(close),
@@ -821,7 +846,14 @@ impl<'a> SymbolSim<'a> {
             &self.protect_config,
             &mut self.protect_state,
             LedgerView { qty: self.position_qty, cost: self.position_cost, scale },
-            BarInput { ts: candle.ts, settled_at, close, bull },
+            BarInput {
+                ts: candle.ts,
+                settled_at,
+                high: candle.high,
+                close,
+                bull,
+                atr: self.protect_atr.as_ref().and_then(|atr| atr[index]),
+            },
         );
         #[cfg(not(test))]
         let _ = &protect_outcome;
@@ -1007,6 +1039,10 @@ impl<'a> SymbolSim<'a> {
                             unit_cost,
                             affordable,
                             strategy_stop_loss_pct,
+                            strategy_stop_loss_atr.and_then(|rule| {
+                                crate::graph_runtime::state::latest_atr(history, rule.period)
+                                    .map(|atr| atr * rule.multiplier)
+                            }).or_else(|| strategy_stop_loss_atr.map(|_| 0.0)),
                         ),
                         None => {
                             let mut shares = resolve_buy_shares(graph_size, affordable, base, self.position_qty);
