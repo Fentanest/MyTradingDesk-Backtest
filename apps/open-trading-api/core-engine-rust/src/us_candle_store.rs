@@ -4504,6 +4504,70 @@ async fn update_symbol_period(
             )
             .await;
         }
+        let fetched = fetch_daily_period_stage(
+            state,
+            DailyStageRequest {
+                sym,
+                period,
+                target_trading_date,
+                bucket_id,
+                observe_trading_date,
+                daily_back_days,
+                max_physical_attempts,
+                weekend_now,
+            },
+            budget,
+        )
+        .await?;
+        commit_daily_period_stage(state, fetched).await
+    })
+    .await
+}
+
+/// Everything the LS-facing half of a non-minute, non-completion update leg
+/// produced. It owns its data so the storage half can run after the TR slot is
+/// returned (BT #67 R2).
+struct FetchedDailyStage {
+    sym: UsSymbol,
+    period: String,
+    target_trading_date: String,
+    daily_back_days: i64,
+    fetched: OverseasChartFetch,
+    weekend_admission: Option<crate::weekend_period_queue::PeriodAdmission>,
+    observed_target_row: bool,
+    verified_target_zero_volume: bool,
+    bars: Vec<Candle>,
+    proofs: Vec<crate::candle_ingestion::ProviderProof>,
+}
+
+struct DailyStageRequest<'a> {
+    sym: &'a UsSymbol,
+    period: &'a str,
+    target_trading_date: &'a str,
+    bucket_id: &'a str,
+    observe_trading_date: Option<&'a str>,
+    daily_back_days: i64,
+    max_physical_attempts: Option<u8>,
+    weekend_now: Option<i64>,
+}
+
+/// Stage 1: LS reads and response shaping. Touches no canonical store.
+async fn fetch_daily_period_stage(
+    state: &EngineState,
+    request: DailyStageRequest<'_>,
+    budget: &mut RunBudget,
+) -> Result<FetchedDailyStage> {
+    let DailyStageRequest {
+        sym,
+        period,
+        target_trading_date,
+        bucket_id,
+        observe_trading_date,
+        daily_back_days,
+        max_physical_attempts,
+        weekend_now,
+    } = request;
+    crate::candle_provenance::scope(async {
         let edate = incremental_daily_end(target_trading_date, observe_trading_date);
         let now_ts = weekend_now.unwrap_or_else(|| Utc::now().timestamp());
         // 이미 저장된 미정산 D 행이 있으면 그 가장 이른 날짜까지 창을 넓혀
@@ -4581,6 +4645,62 @@ async fn update_symbol_period(
             target_trading_date,
             now_ts,
         );
+        Ok(FetchedDailyStage {
+            sym: sym.clone(),
+            period: period.to_owned(),
+            target_trading_date: target_trading_date.to_owned(),
+            daily_back_days,
+            fetched,
+            weekend_admission,
+            observed_target_row,
+            verified_target_zero_volume,
+            bars,
+            proofs: crate::candle_provenance::captured(),
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+type DailyCommitHook = Arc<dyn Fn(&str) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+#[cfg(test)]
+static DAILY_COMMIT_HOOKS: std::sync::LazyLock<Mutex<HashMap<std::path::PathBuf, DailyCommitHook>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Stage 2: storage admission, canonical write and proof read-back. Replays the
+/// proofs stage 1 captured so attribution is identical to the one-piece leg.
+async fn commit_daily_period_stage(
+    state: &EngineState,
+    stage: FetchedDailyStage,
+) -> Result<UpdatePeriodOutcome> {
+    #[cfg(test)]
+    {
+        let hook = DAILY_COMMIT_HOOKS
+            .lock()
+            .unwrap()
+            .get(&crate::candle_store::collection_gate::canonical_root_path(&state.data_root))
+            .cloned();
+        if let Some(hook) = hook {
+            hook(&stage.sym.symbol).await;
+        }
+    }
+    let FetchedDailyStage {
+        sym,
+        period,
+        target_trading_date,
+        daily_back_days,
+        fetched,
+        weekend_admission,
+        observed_target_row,
+        verified_target_zero_volume,
+        bars,
+        proofs,
+    } = stage;
+    let (sym, period, target_trading_date) = (&sym, period.as_str(), target_trading_date.as_str());
+    crate::candle_provenance::scope(async {
+        for proof in proofs {
+            crate::candle_provenance::capture(proof);
+        }
         // `target_universe` attaches keys only for lives already in the map, so
         // an unregistered ticker's first leg still arrives with `None`. Resolve
         // its provisional/pre-existing `by-id` life before classification (a
@@ -4634,7 +4754,7 @@ async fn update_symbol_period(
             admission.complete(Utc::now().timestamp())?;
         }
         Ok(UpdatePeriodOutcome {
-            provider_gaps: update_provider_gaps(&state.data_root, &sym.symbol, period, target_trading_date, daily_back_days, completion)?,
+            provider_gaps: update_provider_gaps(&state.data_root, &sym.symbol, period, target_trading_date, daily_back_days, None)?,
             stored_rows,
             proof_ids: committed_target_proofs_keyed_async(
                 &state.data_root,
@@ -6296,13 +6416,54 @@ impl DailyRetryFlusher {
     }
 }
 
+/// One due retry after its LS stage: the coordinate lock stays with it until the
+/// storage stage has finished, the TR slot does not (BT #67 R2).
+struct DailyRetryFetched {
+    retry: UsDailyRetry,
+    sym: UsSymbol,
+    attempt_now: i64,
+    promote: bool,
+    coordinate: tokio::sync::OwnedMutexGuard<()>,
+    result: Result<FetchedDailyStage>,
+    unused: i64,
+}
+
 struct DailyRetryDone {
     retry: UsDailyRetry,
     sym: UsSymbol,
     attempt_now: i64,
     promote: bool,
     result: Result<UpdatePeriodOutcome>,
-    unused: i64,
+}
+
+enum DailyRetryEvent {
+    Fetched(Box<DailyRetryFetched>),
+    Committed(Box<DailyRetryDone>),
+}
+
+const DAILY_RETRY_SLICE_ITEMS: usize = 64;
+const DAILY_RETRY_SLICE_SECS: u64 = 60;
+
+#[cfg(test)]
+static DAILY_RETRY_SLICE_OVERRIDES: std::sync::LazyLock<
+    Mutex<HashMap<std::path::PathBuf, crate::backfill_util::UpdateSliceBudget>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn daily_retry_slice_budget(root: &str) -> crate::backfill_util::UpdateSliceBudget {
+    #[cfg(test)]
+    if let Some(budget) = DAILY_RETRY_SLICE_OVERRIDES
+        .lock()
+        .unwrap()
+        .get(&crate::candle_store::collection_gate::canonical_root_path(root))
+    {
+        return *budget;
+    }
+    #[cfg(not(test))]
+    let _ = root;
+    crate::backfill_util::UpdateSliceBudget {
+        max_items: Some(DAILY_RETRY_SLICE_ITEMS),
+        max_duration: Some(std::time::Duration::from_secs(DAILY_RETRY_SLICE_SECS)),
+    }
 }
 
 async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
@@ -6343,9 +6504,23 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
     let mut available = budget.remaining.max(0);
     let mut ledger = DailyRetryLedger::new(&st.daily_retries);
     let mut flusher = DailyRetryFlusher::new(&state.data_root);
-    let mut pending = due.into_iter().peekable();
-    let mut workers = futures::stream::FuturesUnordered::new();
+    let lease = crate::backfill_util::UpdateRunLease::acquire(
+        "us",
+        &state.data_root,
+        "us-daily-retry",
+        None,
+        &[],
+        Some(daily_retry_slice_budget(&state.data_root)),
+    );
+    let mut pending: std::collections::VecDeque<UsDailyRetry> = due.into();
+    // A symbol with a date in the pipeline (LS stage or storage stage) holds
+    // back its other dates, so one symbol's dates never overlap.
+    let mut inflight_symbols: HashSet<String> = HashSet::new();
+    let mut fetch_workers = futures::stream::FuturesUnordered::new();
+    let mut commit_workers = futures::stream::FuturesUnordered::new();
     let mut stop = false;
+    let mut yielded_for_turn = false;
+    let mut dispatched = 0usize;
     // Slots are taken here, before the worker is built, and the worker runs
     // inside `collection_gate::scope`: the worker never re-enters admission, so
     // the shared capabilities cache is only touched by this loop (BT #137).
@@ -6357,9 +6532,35 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
         tokio::pin!(notified);
         notified.as_mut().enable();
         let mut slot_blocked = false;
-        // Dispatch up to min(healthy keys, shared cap) concurrent retries; the
-        // gate inside update_symbol_period admits each one exactly once.
-        while !stop && pending.peek().is_some() {
+        // Dispatch up to min(healthy keys, shared cap) concurrent LS stages; the
+        // storage stage of a finished one runs behind them without a slot.
+        while !stop && !pending.is_empty() {
+            // 레그 직전 판정(§3.3): 수집 대상에서 빠진 종목의 D 재시도는 부르지 않고 지운다.
+            let mut next = None;
+            let mut removed = false;
+            let mut i = 0;
+            while i < pending.len() {
+                if inflight_symbols.contains(&pending[i].symbol) {
+                    i += 1;
+                } else if us_leg_removed(&state.data_root, &pending[i].symbol).is_some() {
+                    let gone = pending.remove(i).expect("indexed");
+                    ledger.remove(&gone.symbol, &gone.trading_date);
+                    removed = true;
+                } else {
+                    next = Some(i);
+                    break;
+                }
+            }
+            if removed {
+                flusher.changed(&mut ledger, &mut st).await;
+            }
+            // Every remaining date belongs to a symbol still in the pipeline.
+            let Some(idx) = next else { break };
+            if lease.should_yield(dispatched).is_some() {
+                yielded_for_turn = true;
+                stop = true;
+                break;
+            }
             if limited && available <= 0 {
                 break;
             }
@@ -6384,7 +6585,8 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                 break;
             }
             let concurrency = healthy.min(collection_gate::cap());
-            if workers.len() >= concurrency {
+            let commit_cap = (concurrency * 2).max(2);
+            if fetch_workers.len() >= concurrency || commit_workers.len() >= commit_cap {
                 break;
             }
             let waiter = ticket.get_or_insert_with(|| collection_gate::Ticket::new(&state.data_root, "D"));
@@ -6394,23 +6596,19 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             };
             ticket = None;
             blocked_since = None;
-            let retry = pending.next().expect("peeked");
-            // 레그 직전 판정(§3.3): 수집 대상에서 빠진 종목의 D 재시도는 부르지 않고 지운다.
-            if us_leg_removed(&state.data_root, &retry.symbol).is_some() {
-                ledger.remove(&retry.symbol, &retry.trading_date);
-                flusher.changed(&mut ledger, &mut st).await;
-                continue;
-            }
+            let retry = pending.remove(idx).expect("indexed");
+            inflight_symbols.insert(retry.symbol.clone());
+            dispatched += 1;
             let allowance = if limited {
-                let free = concurrency.saturating_sub(workers.len()).max(1);
+                let free = concurrency.saturating_sub(fetch_workers.len()).max(1);
                 (available / free as i64).max(1) as u32
             } else {
                 0
             };
             available -= i64::from(allowance);
             let state = &state;
-            workers.push(async move {
-                let _slot = slot;
+            fetch_workers.push(async move {
+                let slot = slot;
                 // Same coordinate lock as the sibling collectors: two trading dates of
                 // one symbol may both be due, and must not run `D` concurrently.
                 let retry_date = parse_target_date(&retry.trading_date)
@@ -6428,7 +6626,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                         _ => None,
                     }
                 });
-                let _coordinate = crate::backfill_util::file_lock(
+                let coordinate = crate::backfill_util::file_lock(
                     &collection_lock_path(&state.data_root, "D", &retry.symbol, security_key.as_deref(), retry_date, retry_date)
                         .with_extension("collection-lock"),
                 )
@@ -6453,31 +6651,36 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                     settled_target
                 };
                 let mut local_budget = RunBudget::new(allowance);
-                let result = collection_gate::scope(update_symbol_period(
-                    state,
-                    UpdatePeriodRequest {
-                        completion: None,
-                        sym: &sym,
-                        period: "D",
-                        target_trading_date: &storage_target,
-                        bucket_id: &storage_target,
-                        observe_trading_date: Some(&retry.trading_date),
-                        daily_back_days: UPDATE_HOT_DAILY_BACK_DAYS,
-                        budget: &mut local_budget,
-                        max_physical_attempts: None,
-                        weekend_now: None,
-                    },
-                ))
-                .await;
+                let result = if shutdown_gate::is_shutting_down(&state.data_root) {
+                    Err(shutdown_gate::ShuttingDown.into())
+                } else {
+                    collection_gate::scope(fetch_daily_period_stage(
+                        state,
+                        DailyStageRequest {
+                            sym: &sym,
+                            period: "D",
+                            target_trading_date: &storage_target,
+                            bucket_id: &storage_target,
+                            observe_trading_date: Some(&retry.trading_date),
+                            daily_back_days: UPDATE_HOT_DAILY_BACK_DAYS,
+                            max_physical_attempts: None,
+                            weekend_now: None,
+                        },
+                        &mut local_budget,
+                    ))
+                    .await
+                };
+                // The LS stage is over: hand the TR slot back before storage work.
+                drop(slot);
                 let unused = if limited { local_budget.remaining.max(0) } else { 0 };
-                DailyRetryDone { retry, sym, attempt_now, promote, result, unused }
+                DailyRetryFetched { retry, sym, attempt_now, promote, coordinate, result, unused }
             });
         }
         if stop {
             ticket = None;
         }
-        let done = if slot_blocked && !stop {
-            if workers.is_empty() {
+        let event = if slot_blocked && !stop {
+            if fetch_workers.is_empty() && commit_workers.is_empty() {
                 // Another US campaign holds the slots: wait within one leg budget.
                 let started = *blocked_since.get_or_insert_with(std::time::Instant::now);
                 if started.elapsed() >= backfill_leg_budget("D").0 {
@@ -6494,19 +6697,46 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                 continue;
             }
             tokio::select! {
-                done = futures::StreamExt::next(&mut workers) => done,
+                Some(fetched) = futures::StreamExt::next(&mut fetch_workers), if !fetch_workers.is_empty() =>
+                    DailyRetryEvent::Fetched(Box::new(fetched)),
+                Some(done) = futures::StreamExt::next(&mut commit_workers), if !commit_workers.is_empty() =>
+                    DailyRetryEvent::Committed(Box::new(done)),
                 _ = &mut notified => continue,
                 _ = shutdown_gate::wait_for_shutdown(&state.data_root) => { stop = true; continue }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => continue,
             }
         } else {
-            futures::StreamExt::next(&mut workers).await
+            tokio::select! {
+                Some(fetched) = futures::StreamExt::next(&mut fetch_workers), if !fetch_workers.is_empty() =>
+                    DailyRetryEvent::Fetched(Box::new(fetched)),
+                Some(done) = futures::StreamExt::next(&mut commit_workers), if !commit_workers.is_empty() =>
+                    DailyRetryEvent::Committed(Box::new(done)),
+                else => break,
+            }
         };
-        let Some(done) = done else {
-            break;
+        let DailyRetryDone { retry, sym, attempt_now, promote, result } = match event {
+            DailyRetryEvent::Fetched(fetched) => {
+                available += fetched.unused;
+                let DailyRetryFetched { retry, sym, attempt_now, promote, coordinate, result, .. } = *fetched;
+                match result {
+                    Ok(stage) => {
+                        let state = &state;
+                        commit_workers.push(async move {
+                            let _coordinate = coordinate;
+                            let result = commit_daily_period_stage(state, stage).await;
+                            DailyRetryDone { retry, sym, attempt_now, promote, result }
+                        });
+                        continue;
+                    }
+                    Err(error) => {
+                        drop(coordinate);
+                        DailyRetryDone { retry, sym, attempt_now, promote, result: Err(error) }
+                    }
+                }
+            }
+            DailyRetryEvent::Committed(done) => *done,
         };
-        available += done.unused;
-        let DailyRetryDone { retry, sym, attempt_now, promote, result, .. } = done;
+        inflight_symbols.remove(&retry.symbol);
         match result {
             Ok(outcome) if promote && outcome.observed_target_row => {
                 ledger.remove(&retry.symbol, &retry.trading_date);
@@ -6556,6 +6786,10 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
     }
     st.daily_retry_running = false;
     flusher.finish(&mut ledger, &mut st).await;
+    if yielded_for_turn && !pending.is_empty() {
+        crate::backfill_util::mark_yielded_turn("us", &state.data_root);
+    }
+    drop(lease);
 }
 
 fn spawn_due_daily_retries(state: Arc<EngineState>, max_calls: u32) -> bool {
@@ -7667,10 +7901,16 @@ fn daily_retry_tick(
         return true;
     }
     if update_enabled {
+        let period_pending = daily_tick_summary(&state.data_root, true).resume_pending;
+        let yielded_turn = crate::backfill_util::take_yielded_turn("us", &state.data_root);
+        if yielded_turn && period_pending {
+            spawn_update_with_trigger(state, max_calls, "period_resume_after_daily");
+            return true;
+        }
         if daily_pool_open && retry_due() && spawn_due_daily_retries(state.clone(), max_calls) {
             return true;
         }
-        if daily_tick_summary(&state.data_root, true).resume_pending {
+        if period_pending {
             spawn_update_with_trigger(state, max_calls, "period_resume_after_daily");
         }
         return true;
@@ -11893,6 +12133,8 @@ mod tests {
 mod resume_scheduler_tests;
 #[cfg(test)]
 mod daily_retry_scale_tests;
+#[cfg(test)]
+mod bt67_r2_slice_pipeline_tests;
 
 #[cfg(test)]
 mod resume_on_boot_tests {

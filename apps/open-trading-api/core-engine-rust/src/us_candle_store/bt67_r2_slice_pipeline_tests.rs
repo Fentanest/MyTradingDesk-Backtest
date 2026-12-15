@@ -1,0 +1,275 @@
+//! BT #67 R2: slice budget yield with alternating turns, and the LS-stage /
+//! storage-stage pipeline of `run_due_daily_retries`.
+use super::*;
+
+type Gates = Arc<Mutex<HashSet<String>>>;
+
+struct Ctl {
+    /// `symbol` of every request that reached `/v2/execute`, in arrival order.
+    requests: Mutex<Vec<String>>,
+    /// Symbols whose storage stage has started, in order.
+    entered: Mutex<Vec<String>>,
+    gated: Mutex<HashSet<String>>,
+    open: Gates,
+    row_date: String,
+}
+
+impl Ctl {
+    fn new(row_date: String) -> Arc<Self> {
+        Arc::new(Self {
+            requests: Mutex::new(Vec::new()),
+            entered: Mutex::new(Vec::new()),
+            gated: Mutex::new(HashSet::new()),
+            open: Arc::new(Mutex::new(HashSet::new())),
+            row_date,
+        })
+    }
+    fn requests_of(&self, symbol: &str) -> usize {
+        self.requests.lock().unwrap().iter().filter(|s| *s == symbol).count()
+    }
+    fn entered_of(&self, symbol: &str) -> usize {
+        self.entered.lock().unwrap().iter().filter(|s| *s == symbol).count()
+    }
+}
+
+async fn wait_until(label: &str, mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+}
+
+async fn serve(ctl: Arc<Ctl>, healthy: u64) -> (String, tokio::task::JoinHandle<()>) {
+    let tr = collection_tr("D");
+    let (out_block, out_rows, in_block) = (format!("{tr}OutBlock"), format!("{tr}OutBlock1"), format!("{tr}InBlock"));
+    let app = axum::Router::new()
+        .route("/v2/capabilities", axum::routing::get(move || async move {
+            axum::Json(serde_json::json!({"key_pool":"v1","trs":{ tr: {"healthy_keys":healthy,"unique_keys":healthy}}}))
+        }))
+        .route("/v2/execute", axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+            let (out_block, out_rows) = (out_block.clone(), out_rows.clone());
+            let symbol = request["body"][in_block.as_str()]["symbol"].as_str().unwrap_or("").to_owned();
+            let ctl = ctl.clone();
+            async move {
+                ctl.requests.lock().unwrap().push(symbol);
+                axum::Json(serde_json::json!({"status":200,"headers":{"tr_cont":"N"},
+                    "payload":{"rsp_cd":"00000", out_block: {}, out_rows: [
+                        {"date":ctl.row_date,"open":100,"high":110,"low":90,"close":105,"volume":1}]},
+                    "attempts":1,"result":"success","outcome_unknown":false}))
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (url, tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }))
+}
+
+fn state_for(root: &str, url: &str) -> Arc<EngineState> {
+    Arc::new(EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(url)),
+        candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root).unwrap()),
+        data_root: root.to_owned(),
+        gateway_internal_url: url.to_owned(),
+        backtest_jobs: crate::backtester::JobStore::new(),
+    })
+}
+
+fn retry_entry(symbol: &str, date: &str) -> UsDailyRetry {
+    UsDailyRetry {
+        symbol: symbol.into(), exchcd: "82".into(), exchange: "NAS".into(),
+        trading_date: date.into(), retry_at: "2000-01-01T00:00:00Z".into(),
+        ..Default::default()
+    }
+}
+
+fn settled_row_date() -> String {
+    daily_storage_settled_date(Utc::now().timestamp()).replace('-', "")
+}
+
+async fn wait_update_idle() {
+    wait_until("update run to release the gate", || !update_is_running()).await;
+}
+
+fn canonical(root: &str) -> std::path::PathBuf {
+    crate::candle_store::collection_gate::canonical_root_path(root)
+}
+
+struct SliceOverride(std::path::PathBuf);
+impl Drop for SliceOverride {
+    fn drop(&mut self) {
+        DAILY_RETRY_SLICE_OVERRIDES.lock().unwrap().remove(&self.0);
+    }
+}
+
+struct HookGuard(std::path::PathBuf);
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        DAILY_COMMIT_HOOKS.lock().unwrap().remove(&self.0);
+    }
+}
+
+fn install_commit_hook(root: &str, ctl: Arc<Ctl>) -> HookGuard {
+    let key = canonical(root);
+    let hook: DailyCommitHook = Arc::new(move |symbol: &str| {
+        let (ctl, symbol) = (ctl.clone(), symbol.to_owned());
+        Box::pin(async move {
+            ctl.entered.lock().unwrap().push(symbol.clone());
+            if ctl.gated.lock().unwrap().contains(&symbol) {
+                while !ctl.open.lock().unwrap().contains(&symbol) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+        })
+    });
+    DAILY_COMMIT_HOOKS.lock().unwrap().insert(key.clone(), hook);
+    HookGuard(key)
+}
+
+/// Slice budget of 2 items yields after exactly two retries; the next tick gives
+/// the pending period resume the first turn, and the tick after that finishes
+/// the remaining daily retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bt67_r2_daily_retry_yields_on_slice_budget_and_alternates_with_period_resume() {
+    let _gate = crate::test_update_gate::us().await;
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    let root_dir = crate::test_temp::TestTempDir::new("bt67-r2-slice");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["S1", "S2", "S3", "S4"]);
+    let ctl = Ctl::new(settled_row_date());
+    let (url, server) = serve(ctl.clone(), 2).await;
+    let state = state_for(&root, &url);
+    let _slice = {
+        DAILY_RETRY_SLICE_OVERRIDES.lock().unwrap().insert(
+            canonical(&root),
+            crate::backfill_util::UpdateSliceBudget { max_items: Some(2), max_duration: None },
+        );
+        SliceOverride(canonical(&root))
+    };
+    save_update_state(&root, &UsUpdateState {
+        daily_retries: ["S1", "S2", "S3", "S4"].iter().map(|s| retry_entry(s, "2099-01-02")).collect(),
+        ..Default::default()
+    });
+    save_update_state(&root, &UsUpdateState { period_only: true, resume_pending: true, ..Default::default() });
+    let starts = crate::backfill_util::test_watch_worker_starts(&root);
+    let attempts = |root: &str| -> Vec<u32> {
+        checked_update_state(root, false).unwrap().daily_retries.iter().map(|e| e.attempts).collect()
+    };
+
+    // Tick 1: nothing yielded before, so the due retries run first and stop at the budget.
+    assert!(daily_retry_tick(state.clone(), 0, true, Utc::now()));
+    wait_update_idle().await;
+    assert_eq!(starts.snapshot().get("us_daily_retry"), Some(&1));
+    assert_eq!(ctl.requests.lock().unwrap().len(), 2, "exactly two retries dispatched");
+    let after = checked_update_state(&root, false).unwrap();
+    assert!(!after.daily_retry_running);
+    assert_eq!(after.daily_retries.len(), 4, "unprocessed entries stay in the ledger");
+    assert_eq!(attempts(&root).iter().filter(|a| **a == 1).count(), 2);
+    assert_eq!(attempts(&root).iter().filter(|a| **a == 0).count(), 2);
+
+    // Tick 2: the yielded turn belongs to the period resume.
+    assert!(daily_retry_tick(state.clone(), 0, true, Utc::now()));
+    wait_update_idle().await;
+    assert_eq!(starts.snapshot().get("us_update"), Some(&1), "period resume ran on its turn");
+    assert_eq!(starts.snapshot().get("us_daily_retry"), Some(&1), "daily retry did not run on the period's turn");
+    assert_eq!(ctl.requests.lock().unwrap().len(), 2);
+
+    // Tick 3: the daily retries continue and finish the two left.
+    assert!(daily_retry_tick(state.clone(), 0, true, Utc::now()));
+    wait_update_idle().await;
+    assert_eq!(starts.snapshot().get("us_daily_retry"), Some(&2));
+    assert_eq!(attempts(&root), vec![1, 1, 1, 1]);
+    assert!(!checked_update_state(&root, false).unwrap().daily_retry_running);
+    server.abort();
+}
+
+/// With one healthy key the LS stage of the next symbol is not held back by a
+/// slow storage stage, while two dates of one symbol still run strictly in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bt67_r2_fetch_and_commit_pipeline_overlaps_slow_commit_without_breaking_same_symbol_order() {
+    let _gate = crate::test_update_gate::us().await;
+    let root_dir = crate::test_temp::TestTempDir::new("bt67-r2-pipeline");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["A", "B", "C"]);
+    let ctl = Ctl::new(settled_row_date());
+    ctl.gated.lock().unwrap().extend(["A".to_owned(), "C".to_owned()]);
+    let _hook = install_commit_hook(&root, ctl.clone());
+    let (url, server) = serve(ctl.clone(), 1).await;
+    let state = state_for(&root, &url);
+    save_update_state(&root, &UsUpdateState {
+        daily_retries: vec![
+            retry_entry("A", "2099-01-02"),
+            retry_entry("B", "2099-01-02"),
+            retry_entry("C", "2099-01-02"),
+            retry_entry("C", "2099-01-03"),
+        ],
+        ..Default::default()
+    });
+    let run = tokio::spawn(run_due_daily_retries(state.clone(), 0));
+
+    wait_until("A storage stage", || ctl.entered_of("A") == 1).await;
+    // A's storage stage is parked. The single TR slot is already free, so B's
+    // LS request must arrive while A is still uncommitted.
+    wait_until("B request while A is uncommitted", || ctl.requests_of("B") == 1).await;
+    assert!(!ctl.open.lock().unwrap().contains("A"));
+
+    wait_until("C(T1) storage stage", || ctl.entered_of("C") == 1).await;
+    assert_eq!(ctl.requests_of("C"), 1, "C(T2) must not start before C(T1) is committed");
+    let date = chrono::NaiveDate::from_ymd_opt(2099, 1, 2).unwrap();
+    let c_lock = collection_lock_path(&root, "D", "C", None, date, date).with_extension("collection-lock");
+    assert!(
+        crate::backfill_util::file_lock(&c_lock).try_lock().is_err(),
+        "the coordinate lock is held through C(T1)'s storage stage"
+    );
+
+    ctl.open.lock().unwrap().extend(["A".to_owned(), "C".to_owned()]);
+    tokio::time::timeout(std::time::Duration::from_secs(20), run).await.expect("run finishes").unwrap();
+    assert_eq!(ctl.requests_of("C"), 2);
+    assert_eq!(ctl.entered_of("C"), 2);
+    let after = checked_update_state(&root, false).unwrap();
+    assert!(!after.daily_retry_running);
+    // One open trading date per symbol: C(T2), committed last, replaces C(T1).
+    assert_eq!(after.daily_retries.len(), 3);
+    assert!(after.daily_retries.iter().all(|e| e.attempts == 1));
+    let c = after.daily_retries.iter().find(|e| e.symbol == "C").unwrap();
+    assert_eq!(c.trading_date, "2099-01-03");
+    server.abort();
+}
+
+/// A storage-stage proof failure keeps the retry entry and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bt67_r2_commit_failure_is_fail_closed_and_keeps_retry_entry() {
+    let _gate = crate::test_update_gate::us().await;
+    let root_dir = crate::test_temp::TestTempDir::new("bt67-r2-failclosed");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+    // The only returned row lies after the storage target: the exact target row is missing.
+    let ctl = Ctl::new("20991231".into());
+    let (url, server) = serve(ctl.clone(), 1).await;
+    let state = state_for(&root, &url);
+    save_update_state(&root, &UsUpdateState {
+        daily_retries: vec![retry_entry("AAPL", "2099-01-02")],
+        ..Default::default()
+    });
+    run_due_daily_retries(state, 0).await;
+    assert_eq!(ctl.requests_of("AAPL"), 1);
+    assert_eq!(coverage(&root, "D", "AAPL"), None, "no canonical row was written");
+    let after = checked_update_state(&root, false).unwrap();
+    assert!(!after.daily_retry_running);
+    assert_eq!(after.daily_retries.len(), 1);
+    let entry = &after.daily_retries[0];
+    assert_eq!(entry.attempts, 1);
+    assert!(
+        entry.provider_error_message.contains("ls_no_data_without_proof"),
+        "error recorded: {}",
+        entry.provider_error_message
+    );
+    server.abort();
+}
