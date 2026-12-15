@@ -1589,6 +1589,18 @@ type CikRecordSummary = (
     Option<NaiveDate>,
 );
 
+/// A CIK whose every record is a finalized, closed Form 25 delisting needs no
+/// daily incremental submissions refresh (it is no longer a going-concern
+/// issuer candidate and must not consume the 15-CIK incremental budget).
+fn cik_is_final_delisted(rows: &[CikRecordSummary]) -> bool {
+    !rows.is_empty()
+        && rows.iter().all(|row| {
+            row.3 == ConflictState::None
+                && row.4 == super::identity_map::AttributionGrade::FinalProven
+                && row.5.is_some()
+        })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PhaseCTier {
     /// Tier 0: existing identity-map unknown/OTC Form 25 (newest-first).
@@ -1945,10 +1957,17 @@ pub(crate) async fn sync_submissions_and_apply_from(
 
     // Phase B: bounded daily incremental CIK{010}.json refresh
     // (priority: conflicted first, then provisional_unverified, then stalest).
-    // Filter out freshly synced CIKs BEFORE taking the incremental budget.
+    // Filter out freshly synced and finalized historical delisted CIKs BEFORE
+    // taking the incremental budget.
     let mut ciks_to_refresh: Vec<(bool, bool, Option<DateTime<Utc>>, String)> = target_ciks
         .iter()
         .filter(|cik| {
+            if records_by_cik
+                .get(*cik)
+                .is_some_and(|rows| cik_is_final_delisted(rows))
+            {
+                return false;
+            }
             state
                 .cik_synced_at
                 .get(*cik)

@@ -1061,9 +1061,13 @@ fn is_blacklisted_ticker_token(token: &str) -> bool {
     if EXPLICIT_TICKER_LABEL_BLACKLIST.contains(&compact.as_str()) {
         return true;
     }
-    token.split(['.', '-']).any(|piece| {
-        piece.len() >= 2 && EXPLICIT_TICKER_LABEL_BLACKLIST.contains(&piece)
-    })
+    let parts: Vec<&str> = token.split(['.', '-']).collect();
+    if parts.iter().any(|piece| piece.is_empty() || piece.len() > 5) {
+        return true;
+    }
+    parts
+        .iter()
+        .any(|piece| piece.len() >= 2 && EXPLICIT_TICKER_LABEL_BLACKLIST.contains(&piece))
 }
 
 /// Parse an explicit `Ticker: XYZ` / `Trading Symbol: XYZ` / `Symbol: XYZ`
@@ -2337,6 +2341,8 @@ mod tests {
             "Common Stock (Ticker: NYSE-ABC)",
             "Common Stock (Ticker: NASDAQ-GS)",
             "Common Stock (Symbol: CUSIP 123)",
+            "Common Stock (Ticker: NOTAPPLICABLE)",
+            "Common Stock (Ticker: NYSEARCA)",
         ] {
             let xml = sample_form25_xml("0001738177", "Nasdaq Stock Market LLC", desc);
             let err = evaluate_historical_form25_delisting(

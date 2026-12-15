@@ -3269,3 +3269,48 @@ fn bt155_stage2_minor4_prunes_completed_historical_meta_and_keeps_pending() {
     );
     assert!(state.investment_ciks.contains("0009700000"));
 }
+
+#[test]
+fn bt155_stage2_r3_phase_b_excludes_finalized_form25_delisted_ciks() {
+    use super::super::identity_map::AttributionGrade;
+
+    let closed = (
+        "DELX".to_owned(),
+        "NAS".to_owned(),
+        None,
+        ConflictState::None,
+        AttributionGrade::FinalProven,
+        Some(NaiveDate::from_ymd_opt(2024, 5, 11).unwrap()),
+    );
+    let open = (
+        "OPEN".to_owned(),
+        "NAS".to_owned(),
+        None,
+        ConflictState::None,
+        AttributionGrade::FinalProven,
+        None,
+    );
+    let provisional = (
+        "PROV".to_owned(),
+        "NAS".to_owned(),
+        None,
+        ConflictState::None,
+        AttributionGrade::ProvisionalUnverified,
+        Some(NaiveDate::from_ymd_opt(2024, 5, 11).unwrap()),
+    );
+    let conflicted = (
+        "CONF".to_owned(),
+        "NAS".to_owned(),
+        None,
+        ConflictState::OverlappingAliasConflict,
+        AttributionGrade::FinalProven,
+        Some(NaiveDate::from_ymd_opt(2024, 5, 11).unwrap()),
+    );
+    assert!(cik_is_final_delisted(std::slice::from_ref(&closed)));
+    assert!(cik_is_final_delisted(&[closed.clone(), closed.clone()]));
+    assert!(!cik_is_final_delisted(&[closed.clone(), open.clone()]));
+    assert!(!cik_is_final_delisted(&[open]));
+    assert!(!cik_is_final_delisted(&[provisional]));
+    assert!(!cik_is_final_delisted(&[conflicted]));
+    assert!(!cik_is_final_delisted(&[]));
+}
