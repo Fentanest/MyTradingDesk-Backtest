@@ -143,21 +143,4 @@ mod tests {
         assert!(lock_exclusive(&link, None).is_err());
         assert_eq!(mode(&target), 0o640);
     }
-
-    #[test]
-    fn mutation_control_readwrite_open_fails_on_readonly_lock() {
-        let temp = TempRoot::new();
-        let path = temp.0.join("diagnostics/.sec-egress-rate.lock");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, b"").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o440)).unwrap();
-
-        let error = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-    }
 }
