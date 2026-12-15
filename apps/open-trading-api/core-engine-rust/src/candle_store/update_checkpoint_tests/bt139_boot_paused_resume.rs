@@ -1,0 +1,224 @@
+//! BT #139: a restart that boots collectors-paused leaves `running=true` daily-update
+//! and backfill checkpoints; `collectors/resume` must continue them (an expired
+//! campaign is handed to the next fire), and `same_day_merge` never persists a
+//! denominator-inconsistent intermediate checkpoint.
+use super::*;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration as StdDuration;
+
+fn fire() -> NaiveDate {
+    fixture_now().with_timezone(&crate::util::kst_offset()).date_naive()
+}
+fn kst(hour: u32, minute: u32) -> chrono::NaiveDateTime {
+    fire().and_hms_opt(hour, minute, 0).unwrap()
+}
+async fn update_released() {
+    tokio::time::timeout(StdDuration::from_secs(30), async {
+        while update_is_running() {
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("update gate released");
+}
+
+/// (denominator count, total, coordinates, observability availability).
+type Seen = (usize, usize, usize, String);
+
+#[derive(Clone, Default)]
+struct Px {
+    prepares: Arc<AtomicUsize>,
+    /// Disk state read at each prepare_halt.
+    seen: Arc<Mutex<Vec<Seen>>>,
+    root: String,
+}
+impl UpdateExecutor for Px {
+    fn fork(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+    fn fixture_keys(&self) -> usize {
+        1
+    }
+    fn target_row_stored(&self, _: &str, _: &UpdateTask, _: &str) -> bool {
+        true
+    }
+    fn prepare_halt<'a>(
+        &'a mut self,
+        date: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<halt::Snapshot>> + Send + 'a>> {
+        self.prepares.fetch_add(1, Ordering::SeqCst);
+        let disk = parallel_update::load(&self.root).unwrap();
+        self.seen.lock().unwrap().push((
+            disk.denominator.as_ref().map(|d| d.coordinates_count).unwrap_or(usize::MAX),
+            disk.total,
+            disk.coordinates.len(),
+            crate::ingestion_observability::campaign_summary_for_test(&self.root, "kr_incremental")
+                ["availability"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        ));
+        let date = date.to_string();
+        Box::pin(async move {
+            Some(
+                serde_json::from_value(serde_json::json!({"source":"kis","reason":"fixture","date":date,
+                    "complete":true,"proof_ids":["bt139"],"entries":{}}))
+                .unwrap(),
+            )
+        })
+    }
+    fn execute<'a>(
+        &'a mut self,
+        task: &'a UpdateTask,
+        _: UpdateProvider,
+        _: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = std::result::Result<UpdateProviderSuccess, UpdateAttemptError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(UpdateProviderSuccess::Complete { rows: 1, proof_ids: vec![task.code.clone()] })
+        })
+    }
+}
+
+/// A same-day crashed (`running=true`) KRX daily-update checkpoint on disk.
+async fn crashed_today(root: &str) -> UpdateProgress {
+    write_master(root, &["000001"]);
+    let mut e = Px { root: root.into(), ..Default::default() };
+    let mut p = run_update_with_executor(
+        root, vec!["krx".into()], vec!["D".into()], 0, fixture_now(), fixture_timing(), &mut e,
+    )
+    .await
+    .unwrap();
+    p.running = true;
+    p.stopped_because.clear();
+    save_update_progress(root, &p).unwrap();
+    p
+}
+
+#[tokio::test]
+async fn bt139_resumer_continues_boot_paused_running_update_after_collectors_resume() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt139-update");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    let crashed = crashed_today(&root).await;
+    collection_gate::control(&root, "drain").unwrap();
+    assert!(!resume_interrupted_update_if_due_at(&state, kst(21, 0)), "paused: nothing starts");
+    assert!(parallel_update::load(&root).unwrap().running, "paused: checkpoint untouched");
+
+    collection_gate::control(&root, "resume").unwrap();
+    assert!(resume_interrupted_update_if_due_at(&state, kst(21, 0)), "resume continues the campaign");
+    update_released().await;
+    let after = parallel_update::load(&root).unwrap();
+    assert_eq!(after.campaign_id, crashed.campaign_id, "same campaign, not a fresh one");
+    assert!(!after.running, "the continued run ended: {}", after.stopped_because);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt139_resumer_supersedes_expired_running_update_instead_of_resuming() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt139-expired");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    crashed_today(&root).await;
+    collection_gate::control(&root, "drain").unwrap();
+    collection_gate::control(&root, "resume").unwrap();
+    // The next scheduled fire (tomorrow 20:10) passed while paused.
+    let later = (fire() + Duration::days(1)).and_hms_opt(20, 11, 0).unwrap();
+    assert!(!resume_interrupted_update_if_due_at(&state, later));
+    assert!(!update_is_running());
+    let saved = parallel_update::load(&root).unwrap();
+    assert!(!saved.running);
+    assert_eq!(saved.stopped_because, "superseded:next_scheduled_fire");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt139_resumer_continues_boot_paused_running_backfill_after_collectors_resume() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt139-backfill");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    let state = fixture_engine(&root, None);
+    // Booted paused: the checkpoint says running, no pause-resume marker, no worker.
+    save_progress(&root, &BackfillProgress {
+        running: true,
+        paused_resume_pending: false,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        started_at: "2026-09-04T00:00:00Z".into(),
+        ..Default::default()
+    });
+    collection_gate::control(&root, "drain").unwrap();
+    assert!(!resume_paused_backfill_if_due(&state), "paused: the watcher waits");
+    collection_gate::control(&root, "resume").unwrap();
+    assert!(resume_paused_backfill_if_due(&state), "resume continues the running checkpoint");
+    for _ in 0..3000 {
+        if !is_running() {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    assert!(!is_running());
+    assert!(!current_progress(&root).running, "the continued backfill ended");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt139_same_day_merge_persists_consistent_checkpoint_before_halt_refresh_and_recovers_interrupted_halt() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt139-merge");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001", "000002"]);
+    write_nxt_roster(&root, &fire().format("%Y%m%d").to_string(), &["000001"]);
+    let mut nxt = Px { root: root.clone(), ..Default::default() };
+    let first = run_update_with_executor(
+        &root, vec!["nxt".into()], vec!["D".into()], 0, fixture_now(), fixture_timing(), &mut nxt,
+    )
+    .await
+    .unwrap();
+    assert_eq!(nxt.prepares.load(Ordering::SeqCst), 0, "no KRX coordinate, no halt refresh");
+
+    let mut krx = Px { root: root.clone(), ..Default::default() };
+    let merged = run_update_with_executor(
+        &root, vec!["krx".into()], vec!["D".into()], 0, fixture_now() + Duration::minutes(20),
+        fixture_timing(), &mut krx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(merged.campaign_id, first.campaign_id, "same-day merge");
+    assert_eq!(krx.prepares.load(Ordering::SeqCst), 1);
+    let (count, total, coords, availability) = krx.seen.lock().unwrap()[0].clone();
+    assert!(count == total && total == coords, "denominator {count} total {total} coordinates {coords}");
+    assert_ne!(availability, "inconsistent_checkpoint");
+
+    // A halt refresh interrupted after its marker save: the restart observes again.
+    let mut p = parallel_update::load(&root).unwrap();
+    p.running = true;
+    p.stopped_because.clear();
+    p.halt = Some(halt::Snapshot {
+        date: p.target_date.clone(),
+        reason: "initialization_interrupted_unverified".into(),
+        ..Default::default()
+    });
+    save_update_progress(&root, &p).unwrap();
+    let mut again = Px { root: root.clone(), ..Default::default() };
+    run_update_with_executor(
+        &root, vec!["krx".into()], vec!["D".into()], 0, fixture_now() + Duration::minutes(21),
+        fixture_timing(), &mut again,
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.prepares.load(Ordering::SeqCst), 1, "interrupted halt is observed again");
+    std::fs::remove_dir_all(root).unwrap();
+}

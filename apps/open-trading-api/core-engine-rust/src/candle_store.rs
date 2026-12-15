@@ -5490,13 +5490,9 @@ async fn run_update_admitted<E: UpdateExecutor>(
             crate::candle_due::freeze_work(data_root, &progress.frozen_tasks)?;
     }
     let tasks = progress.frozen_tasks.clone();
-    if (progress.halt.is_none() || halt::selection_pending(&progress))
-        && tasks
-            .iter()
-            .any(|t| t.venue == "krx" && matches!(t.period.as_str(), "D" | "1m"))
-    {
-        halt::refresh_selection(data_root, &mut progress, executor).await?;
-    }
+    // BT #139: settle the denominator-consistent totals BEFORE the halt refresh
+    // saves an intermediate checkpoint, so an interruption there never persists
+    // `denominator.coordinates_count != total` (503 inconsistent_checkpoint).
     let start_index = if same_day_merge {
         // Settled coordinates keep their state; only the contiguous settled prefix
         // is skipped by the sequential path.
@@ -5517,6 +5513,18 @@ async fn run_update_admitted<E: UpdateExecutor>(
         .get(start_index)
         .map(|task| task.key.clone())
         .unwrap_or_default();
+    if (progress.halt.is_none()
+        || halt::selection_pending(&progress)
+        || progress
+            .halt
+            .as_ref()
+            .is_some_and(|s| s.reason == "initialization_interrupted_unverified"))
+        && tasks
+            .iter()
+            .any(|t| t.venue == "krx" && matches!(t.period.as_str(), "D" | "1m"))
+    {
+        halt::refresh_selection(data_root, &mut progress, executor).await?;
+    }
     save_update_progress(data_root, &progress)?;
 
     if resuming {
@@ -6017,6 +6025,46 @@ fn configured_venue_update_time(venue: &str) -> String {
 /// the checkpoint's completed keys make it an exact resume.
 const PAUSED_BACKFILL_POLL_SECS: u64 = 30;
 
+/// BT #139: a daily update whose checkpoint still says `running` while no worker
+/// runs was interrupted by a restart that booted collectors-paused. Once collection
+/// is allowed again, continue it (an expired campaign is handed to the next fire).
+fn resume_interrupted_update_if_due(state: &Arc<EngineState>) -> bool {
+    let kst_now = Utc::now().with_timezone(&crate::util::kst_offset()).naive_local();
+    resume_interrupted_update_if_due_at(state, kst_now)
+}
+
+fn resume_interrupted_update_if_due_at(
+    state: &Arc<EngineState>,
+    kst_now: chrono::NaiveDateTime,
+) -> bool {
+    if collection_gate::paused(&state.data_root)
+        || collection_gate::is_shutting_down(&state.data_root)
+        || update_is_running()
+    {
+        return false;
+    }
+    let Ok(progress) = parallel_update::load(&state.data_root) else { return false };
+    if !progress.running {
+        return false;
+    }
+    if is_checkpoint_superseded_at(&progress, kst_now) {
+        supersede_expired_checkpoint(&state.data_root, kst_now);
+        return false;
+    }
+    let venues = if progress.venues.is_empty() {
+        default_update_venues()
+    } else {
+        progress.venues.clone()
+    };
+    let periods = if progress.periods.is_empty() {
+        parse_periods_arg(None)
+    } else {
+        progress.periods.clone()
+    };
+    let throttle_ms = if progress.throttle_ms == 0 { 250 } else { progress.throttle_ms };
+    spawn_update(state.clone(), venues, periods, throttle_ms)
+}
+
 fn resume_paused_backfill_if_due(state: &Arc<EngineState>) -> bool {
     if collection_gate::paused(&state.data_root)
         || collection_gate::is_shutting_down(&state.data_root)
@@ -6025,15 +6073,25 @@ fn resume_paused_backfill_if_due(state: &Arc<EngineState>) -> bool {
         return false;
     }
     let progress = current_progress(&state.data_root);
-    if !progress.paused_resume_pending || progress.running
-        || progress.venues.is_empty() || progress.periods.is_empty()
-    {
+    // No worker runs here, so a disk `running` checkpoint is a run that a restart
+    // (booted collectors-paused) never continued (BT #139).
+    if !(progress.paused_resume_pending || progress.running) {
         return false;
     }
+    let (venues, periods) = if progress.running {
+        (
+            if progress.venues.is_empty() { parse_venues("krx,nxt") } else { progress.venues.clone() },
+            if progress.periods.is_empty() { parse_periods_arg(None) } else { progress.periods.clone() },
+        )
+    } else if progress.venues.is_empty() || progress.periods.is_empty() {
+        return false;
+    } else {
+        (progress.venues.clone(), progress.periods.clone())
+    };
     spawn_backfill(
         state.clone(),
-        progress.venues,
-        progress.periods,
+        venues,
+        periods,
         resumed_backfill_throttle_ms(progress.throttle_ms),
         false,
     )
@@ -6046,11 +6104,19 @@ fn spawn_paused_backfill_resumer(state: Arc<EngineState>) {
             if collection_gate::is_shutting_down(&state.data_root) {
                 return;
             }
+            // Register before checking so a `resume` between the check and the wait
+            // cannot be lost.
+            let notified = changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if resume_interrupted_update_if_due(&state) {
+                tracing::info!("candle daily update: collectors resumed; continuing the interrupted update");
+            }
             if resume_paused_backfill_if_due(&state) {
                 tracing::info!("candle backfill: collectors resumed; continuing the paused backfill");
             }
             tokio::select! {
-                _ = changed.notified() => {}
+                _ = &mut notified => {}
                 _ = tokio::time::sleep(std::time::Duration::from_secs(PAUSED_BACKFILL_POLL_SECS)) => {}
             }
         }
@@ -6444,6 +6510,7 @@ mod update_checkpoint_tests {
     mod genbusy;
     mod bt68_throughput;
     mod bt131_takeover_boundary;
+    mod bt139_boot_paused_resume;
     mod cal0c_target;
     mod cal0h_periods;
     mod fire_loss;
