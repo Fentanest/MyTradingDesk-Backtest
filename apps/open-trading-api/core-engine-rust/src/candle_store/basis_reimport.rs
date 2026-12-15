@@ -19,15 +19,19 @@ pub(crate) const MAX_ATTEMPTS: u8 = 3;
 const RETRY_DELAYS_SECS: [i64; 2] = [300, 1800];
 const START_FLOOR: &str = "19850101";
 const WORKER_TICK_SECS: u64 = 30;
+/// Continuous busy/paused deferral is a separate, finite wait bound from the
+/// three provider attempt retries. No new configuration knob is introduced.
+const DEFER_FAIL_AFTER_SECS: i64 = 24 * 60 * 60;
 
 static QUEUE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
 
 #[cfg(test)]
-static TEST_FAIL_NEXT_ENQUEUE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+std::thread_local! {
+    static TEST_FAIL_NEXT_ENQUEUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 #[cfg(test)]
 pub(crate) fn fail_next_enqueue() {
-    TEST_FAIL_NEXT_ENQUEUE.store(true, std::sync::atomic::Ordering::SeqCst);
+    TEST_FAIL_NEXT_ENQUEUE.with(|flag| flag.set(true));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +69,12 @@ pub(crate) struct QueueItem {
     /// basis change on the same coordinate never reuses an old manifest.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub episode_id: String,
+    /// Why the automatic worker deferred this item (regular_collection_busy or
+    /// paused) and when that continuous deferral began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_since: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -245,7 +255,7 @@ pub(crate) fn enqueue_from_state(
         return Ok(());
     }
     #[cfg(test)]
-    if TEST_FAIL_NEXT_ENQUEUE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+    if TEST_FAIL_NEXT_ENQUEUE.with(|flag| flag.replace(false)) {
         anyhow::bail!("injected enqueue failure");
     }
     let (market, venue, symbol) = queue_identity(state);
@@ -287,6 +297,8 @@ pub(crate) fn enqueue_from_state(
             updated_at: now,
             reserved_calls: 0,
             episode_id: new_episode_id(),
+            defer_reason: None,
+            defer_since: None,
         },
     );
     save_queue(root, &queue)
@@ -360,6 +372,8 @@ fn reconcile_active(root: &str, queue: &mut QueueFile) -> Result<()> {
                 updated_at: Utc::now().to_rfc3339(),
                 reserved_calls: 0,
                 episode_id: new_episode_id(),
+                defer_reason: None,
+                defer_since: None,
             },
         );
     }
@@ -369,12 +383,17 @@ fn reconcile_active(root: &str, queue: &mut QueueFile) -> Result<()> {
 
 /// Read-only status map for #150 list items: (`market`,`venue`,`symbol`,`period`)
 /// -> `"reimporting"` | `"failed"`. Missing/corrupt queue fails soft (None).
+/// A market whose collection switch is off never executes automatically, so its
+/// item is omitted: the list shows the manual "관리자 다시 받기" link instead.
 pub(crate) fn status_snapshot(root: &str) -> BTreeMap<(String, String, String, String), &'static str> {
     let Ok(queue) = load_queue(root) else { return BTreeMap::new() };
     queue
         .items
         .into_iter()
         .filter_map(|(_, item)| {
+            if !collection_enabled_for(&item.market, &item.venue) {
+                return None;
+            }
             let status = match item.state {
                 QueueState::Queued | QueueState::Running => "reimporting",
                 QueueState::Failed => "failed",
@@ -427,6 +446,67 @@ fn maintenance_busy(error: &anyhow::Error) -> bool {
     message == "reimport_writer_busy" || message == "core_engine_shutting_down"
 }
 
+/// Record a continuous busy/paused deferral. Past the 24-hour wait bound the
+/// item becomes a visible failure so the manual "다시 받기" link returns.
+fn defer_pending(item: &mut QueueItem, reason: &str, now: DateTime<Utc>) -> bool {
+    if item.state == QueueState::Failed {
+        return false;
+    }
+    let since = item
+        .defer_since
+        .as_deref()
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .map(|at| at.with_timezone(&Utc))
+        .unwrap_or(now);
+    item.defer_since = Some(since.to_rfc3339());
+    item.defer_reason = Some(reason.to_string());
+    item.updated_at = now.to_rfc3339();
+    if now.signed_duration_since(since) > chrono::Duration::seconds(DEFER_FAIL_AFTER_SECS) {
+        item.state = QueueState::Failed;
+        item.next_attempt_at = None;
+        item.reserved_calls = 0;
+        item.last_error = Some(if reason == "paused" {
+            "collectors_paused: 수집 일시 정지가 계속되어 적용 구간 없음".into()
+        } else {
+            "regular_collection_busy: 수집 작업이 계속 바빠 적용 구간 없음".into()
+        });
+        return true;
+    }
+    false
+}
+
+fn clear_disabled_deferrals(queue: &mut QueueFile) -> bool {
+    let mut changed = false;
+    for item in queue.items.values_mut() {
+        if !collection_enabled_for(&item.market, &item.venue)
+            && (item.defer_reason.is_some() || item.defer_since.is_some())
+        {
+            item.defer_reason = None;
+            item.defer_since = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn due_keys(queue: &QueueFile, now: DateTime<Utc>) -> Vec<String> {
+    queue
+        .items
+        .iter()
+        .filter(|(_, item)| {
+            item.state != QueueState::Failed
+                && collection_enabled_for(&item.market, &item.venue)
+                && item
+                    .next_attempt_at
+                    .as_deref()
+                    .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                    .map(|at| at.with_timezone(&Utc) <= now)
+                    .unwrap_or(true)
+        })
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
 fn estimated_calls(root: &str, item: &QueueItem) -> u32 {
     if item.market == "us" {
         let rows = fs::read_to_string(Path::new(root).join(&item.coordinate))
@@ -475,16 +555,19 @@ fn run_spec(root: &str, item: &QueueItem) -> Result<RunSpec> {
 
 enum ExecuteOutcome {
     Done { calls: u32 },
-    Deferred,
+    Deferred(&'static str),
 }
 
 async fn execute_item(state: &Arc<EngineState>, item: &QueueItem) -> Result<ExecuteOutcome> {
     let root = state.data_root.as_str();
-    if !collection_enabled_for(&item.market, &item.venue)
-        || crate::candle_store::collection_gate::paused(root)
-        || crate::candle_store::collection_gate::is_shutting_down(root)
-    {
-        return Ok(ExecuteOutcome::Deferred);
+    if !collection_enabled_for(&item.market, &item.venue) {
+        return Ok(ExecuteOutcome::Deferred("collection_off"));
+    }
+    if crate::candle_store::collection_gate::paused(root) {
+        return Ok(ExecuteOutcome::Deferred("paused"));
+    }
+    if crate::candle_store::collection_gate::is_shutting_down(root) {
+        return Ok(ExecuteOutcome::Deferred("shutdown"));
     }
     let spec = run_spec(root, item)?;
     let root_path = Path::new(root).canonicalize()?;
@@ -504,11 +587,14 @@ async fn execute_item(state: &Arc<EngineState>, item: &QueueItem) -> Result<Exec
     if !candidate.comparison.eligible {
         anyhow::bail!("auto_reimport_ineligible: {:?}", candidate.comparison.reasons);
     }
-    if !collection_enabled_for(&item.market, &item.venue)
-        || crate::candle_store::collection_gate::paused(root)
-        || crate::candle_store::collection_gate::is_shutting_down(root)
-    {
-        return Ok(ExecuteOutcome::Deferred);
+    if !collection_enabled_for(&item.market, &item.venue) {
+        return Ok(ExecuteOutcome::Deferred("collection_off"));
+    }
+    if crate::candle_store::collection_gate::paused(root) {
+        return Ok(ExecuteOutcome::Deferred("paused"));
+    }
+    if crate::candle_store::collection_gate::is_shutting_down(root) {
+        return Ok(ExecuteOutcome::Deferred("shutdown"));
     }
     match kis_reimport::operator::auto_apply(
         root,
@@ -519,7 +605,9 @@ async fn execute_item(state: &Arc<EngineState>, item: &QueueItem) -> Result<Exec
     .await
     {
         Ok(_) => Ok(ExecuteOutcome::Done { calls }),
-        Err(error) if maintenance_busy(&error) => Ok(ExecuteOutcome::Deferred),
+        Err(error) if maintenance_busy(&error) => {
+            Ok(ExecuteOutcome::Deferred("regular_collection_busy"))
+        }
         Err(error) => Err(error),
     }
 }
@@ -542,9 +630,21 @@ pub(crate) async fn process_once_at(
     now: DateTime<Utc>,
 ) -> Result<usize> {
     let root = state.data_root.as_str();
-    if crate::candle_store::collection_gate::paused(root)
-        || crate::candle_store::collection_gate::is_shutting_down(root)
-    {
+    if crate::candle_store::collection_gate::is_shutting_down(root) {
+        return Ok(0);
+    }
+    if crate::candle_store::collection_gate::paused(root) {
+        let _guard = QUEUE_LOCK.lock().unwrap();
+        let mut queue = load_queue(root)?;
+        clear_disabled_deferrals(&mut queue);
+        for key in due_keys(&queue, now) {
+            if let Some(item) = queue.items.get_mut(&key) {
+                defer_pending(item, "paused", now);
+            }
+        }
+        if !queue.items.is_empty() {
+            save_queue(root, &queue)?;
+        }
         return Ok(0);
     }
     let day = budget_day(now);
@@ -552,14 +652,32 @@ pub(crate) async fn process_once_at(
     {
         let _guard = QUEUE_LOCK.lock().unwrap();
         let mut queue = load_queue(root)?;
+        clear_disabled_deferrals(&mut queue);
         reconcile_active(root, &mut queue)?;
         if queue.budget_day != day {
             queue.budget_day = day;
             queue.ls_calls_used = 0;
             queue.kis_calls_used = 0;
         }
+        let due = due_keys(&queue, now);
+        // Empty/idle or budget-waiting ticks must not take the maintenance probe:
+        // maintenance() clears retirement_pending, which a queued trash
+        // retirement reserved for this exact gap.
+        let runnable = due.iter().any(|key| {
+            let Some(item) = queue.items.get(key) else {
+                return false;
+            };
+            provider_used(&queue, &item.market).saturating_add(estimated_calls(root, item))
+                <= DAILY_CALL_CAP
+        });
+        if !runnable {
+            save_queue(root, &queue)?;
+            return Ok(0);
+        }
         // Defer without consuming attempts/calls while a regular campaign or
-        // other writer holds the store; retry on the next 30-second tick.
+        // other writer holds the store; retry on the next 30-second tick. A
+        // continuous busy period longer than 24h becomes a visible failure so
+        // the manual reimport link returns.
         let ready = match crate::candle_store::collection_gate::maintenance(root) {
             Ok(guard) => {
                 drop(guard);
@@ -569,25 +687,22 @@ pub(crate) async fn process_once_at(
             Err(error) => return Err(error),
         };
         if !ready {
+            for key in &due {
+                let Some((market, estimate)) = queue.items.get(key).map(|item| {
+                    (item.market.clone(), estimated_calls(root, item))
+                }) else {
+                    continue;
+                };
+                if provider_used(&queue, &market).saturating_add(estimate) > DAILY_CALL_CAP {
+                    continue;
+                }
+                if let Some(item) = queue.items.get_mut(key) {
+                    defer_pending(item, "regular_collection_busy", now);
+                }
+            }
             save_queue(root, &queue)?;
             return Ok(0);
         }
-        let due: Vec<String> = queue
-            .items
-            .values()
-            .filter(|item| {
-                item.state != QueueState::Failed
-                    && collection_enabled_for(&item.market, &item.venue)
-            })
-            .filter(|item| {
-                item.next_attempt_at
-                    .as_deref()
-                    .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-                    .map(|at| at.with_timezone(&Utc) <= now)
-                    .unwrap_or(true)
-            })
-            .map(|item| queue_key(&item.market, &item.venue, &item.symbol, &item.period))
-            .collect();
         for key in due {
             let estimate = queue
                 .items
@@ -630,7 +745,7 @@ pub(crate) async fn process_once_at(
             );
             queue.items.remove(&key);
         }
-        Ok(ExecuteOutcome::Deferred) => {
+        Ok(ExecuteOutcome::Deferred(reason)) => {
             // Artificially busy/paused deferral is not a failed attempt; restore
             // reservation and retry on the next tick without provider charges.
             let used = provider_used(&queue, &item.market);
@@ -644,6 +759,12 @@ pub(crate) async fn process_once_at(
             item.reserved_calls = 0;
             item.next_attempt_at = None;
             item.updated_at = now.to_rfc3339();
+            if reason == "collection_off" {
+                item.defer_reason = Some("collection_off".into());
+                item.defer_since = None;
+            } else {
+                defer_pending(&mut item, reason, now);
+            }
             queue.items.insert(key, item);
             save_queue(root, &queue)?;
             return Ok(0);
@@ -666,6 +787,8 @@ pub(crate) async fn process_once_at(
                 used.saturating_sub(estimate).saturating_add(actual),
             );
             item.last_error = Some(safe_error(&error.to_string()));
+            item.defer_reason = None;
+            item.defer_since = None;
             item.updated_at = Utc::now().to_rfc3339();
             item.reserved_calls = 0;
             if item.attempts >= MAX_ATTEMPTS {
@@ -799,6 +922,8 @@ mod tests {
                     updated_at: "2026-12-15T01:00:00Z".into(),
                     reserved_calls: 0,
                     episode_id: new_episode_id(),
+                    defer_reason: None,
+                    defer_since: None,
                 },
             );
         }
@@ -993,6 +1118,8 @@ mod tests {
                     updated_at: "2026-12-15T01:00:00Z".into(),
                     reserved_calls: 0,
                     episode_id: new_episode_id(),
+                    defer_reason: None,
+                    defer_since: None,
                 },
             );
         }
@@ -1017,5 +1144,158 @@ mod tests {
             && item.reserved_calls == 0));
         assert_eq!(after.ls_calls_used, 0);
         assert_eq!(after.kis_calls_used, 0);
+        assert!(
+            status_snapshot(root).is_empty(),
+            "collection-off markets must show the manual list state, not reimporting"
+        );
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active.len(), 2, "{active:?}");
+        assert!(active.iter().all(|item| item.auto_reimport.is_none()));
+    }
+
+    fn test_engine(root: &str) -> Arc<EngineState> {
+        Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+            ),
+            data_root: root.into(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        })
+    }
+
+    fn parse_time(raw: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(raw)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[tokio::test]
+    async fn bt154_long_busy_defer_promotes_to_failed_without_consuming_attempts() {
+        let dir = crate::test_temp::TestTempDir::new("bt154-defer-busy");
+        let root = dir.to_str().unwrap();
+        write_checkpoint(root, &["005930"]);
+        enqueue_from_state(root, &active_state("005930"), None).unwrap();
+        let engine = test_engine(root);
+        let writer = crate::candle_store::collection_gate::writer(root).unwrap();
+        let t0 = parse_time("2026-12-15T00:00:00Z");
+        assert_eq!(process_once_at(&engine, t0).await.unwrap(), 0);
+        let q = load_queue(root).unwrap();
+        let item = &q.items["kr:krx:005930:D"];
+        assert_eq!(item.state, QueueState::Queued);
+        assert_eq!(item.attempts, 0);
+        assert_eq!(item.reserved_calls, 0);
+        assert_eq!(item.defer_reason.as_deref(), Some("regular_collection_busy"));
+        assert_eq!(parse_time(item.defer_since.as_deref().unwrap()), t0);
+        assert_eq!(q.kis_calls_used, 0);
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active[0].auto_reimport.as_deref(), Some("reimporting"));
+
+        // 23 hours of continuous deferral stays in progress and unconsumed.
+        let t23 = t0 + chrono::Duration::hours(23);
+        assert_eq!(process_once_at(&engine, t23).await.unwrap(), 0);
+        let q = load_queue(root).unwrap();
+        let item = &q.items["kr:krx:005930:D"];
+        assert_eq!(item.state, QueueState::Queued);
+        assert_eq!(item.attempts, 0);
+        assert_eq!(parse_time(item.defer_since.as_deref().unwrap()), t0);
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active[0].auto_reimport.as_deref(), Some("reimporting"));
+
+        // Past 24 hours the continuous wait fails visibly so the manual link returns.
+        let t25 = t0 + chrono::Duration::hours(24) + chrono::Duration::seconds(1);
+        assert_eq!(process_once_at(&engine, t25).await.unwrap(), 0);
+        let q = load_queue(root).unwrap();
+        let item = &q.items["kr:krx:005930:D"];
+        assert_eq!(item.state, QueueState::Failed);
+        assert_eq!(item.attempts, 0, "deferral promotion must not consume an attempt");
+        assert!(
+            item.last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("수집 작업이 계속 바빠 적용 구간 없음")),
+            "{:?}",
+            item.last_error
+        );
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active[0].auto_reimport.as_deref(), Some("failed"));
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn bt154_paused_defer_records_reason_and_time() {
+        let dir = crate::test_temp::TestTempDir::new("bt154-defer-paused");
+        let root = dir.to_str().unwrap();
+        write_checkpoint(root, &["005930"]);
+        enqueue_from_state(root, &active_state("005930"), None).unwrap();
+        let pause = Path::new(root).join("candle-ingestion/collectors-paused.json");
+        fs::create_dir_all(pause.parent().unwrap()).unwrap();
+        fs::write(&pause, b"{}").unwrap();
+        let engine = test_engine(root);
+        let t0 = parse_time("2026-12-15T00:00:00Z");
+        assert_eq!(process_once_at(&engine, t0).await.unwrap(), 0);
+        let q = load_queue(root).unwrap();
+        let item = &q.items["kr:krx:005930:D"];
+        assert_eq!(item.state, QueueState::Queued);
+        assert_eq!(item.attempts, 0);
+        assert_eq!(item.defer_reason.as_deref(), Some("paused"));
+        assert_eq!(parse_time(item.defer_since.as_deref().unwrap()), t0);
+        assert_eq!(q.kis_calls_used, 0);
+        assert_eq!(
+            crate::basis_change::load_active_changes(root)[0]
+                .auto_reimport
+                .as_deref(),
+            Some("reimporting")
+        );
+        // A long pause also exits to the manual failure list after the bound.
+        let t25 = t0 + chrono::Duration::hours(24) + chrono::Duration::seconds(1);
+        assert_eq!(process_once_at(&engine, t25).await.unwrap(), 0);
+        let q = load_queue(root).unwrap();
+        let item = &q.items["kr:krx:005930:D"];
+        assert_eq!(item.state, QueueState::Failed);
+        assert_eq!(item.attempts, 0);
+        assert!(item
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("일시 정지")));
+        drop(engine);
+        let _ = fs::remove_file(&pause);
+    }
+
+    #[tokio::test]
+    async fn bt154_empty_queue_tick_does_not_take_maintenance_probe() {
+        let dir = crate::test_temp::TestTempDir::new("bt154-empty-probe");
+        let root = dir.to_str().unwrap();
+        fs::create_dir_all(Path::new(root).join("candle-store")).unwrap();
+        let root_key = crate::candle_store::collection_gate::canonical_root_path(root)
+            .to_string_lossy()
+            .into_owned();
+        let engine = test_engine(root);
+        let writer = crate::candle_store::collection_gate::writer(&root_key).unwrap();
+        let error = crate::candle_store::collection_gate::retirement_maintenance(
+            &root_key,
+            crate::collection_targets::Market::Kr,
+            "005930",
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error.to_string().contains("retirement_transactions_draining"),
+            "{error}"
+        );
+        drop(writer);
+        // The empty queue tick must return before maintenance(), preserving the
+        // retirement gap reservation (writer admission remains blocked).
+        assert_eq!(process_once_at(&engine, Utc::now()).await.unwrap(), 0);
+        let probe = crate::candle_store::collection_gate::writer(&root_key);
+        assert!(
+            probe.is_err(),
+            "empty queue tick must not clear retirement_pending"
+        );
+        drop(probe);
+        crate::candle_store::collection_gate::cancel_retirement_request(&root_key);
     }
 }

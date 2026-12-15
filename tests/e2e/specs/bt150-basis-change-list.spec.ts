@@ -56,7 +56,7 @@ const panel = (page: Page) => page.locator("#basis-changes");
 
 test("BT #150 목록 노출·다시 받기 링크(주기별 family)·다시 받는 중 표시·외 N건", async ({ page }) => {
   const items = [
-    item(),
+    item({ auto_reimport: null }),
     item({ symbol: "000660", period: "W", reference_bucket: "2026-W49", ratio: 0.25 }),
     item({ market: "us", venue: "us", symbol: "AAPL", period: "D", detected_at: "2026-12-15T02:00:00Z", receiving: true }),
   ];
@@ -89,7 +89,7 @@ test("BT #150 깜빡임 금지: 0.5초 간격 문구 기록·배경 갱신 2회 
   const stateItems = () => [
     item({ market: "us", venue: "us", symbol: "C00", auto_reimport: "reimporting" }),
     item({ market: "us", venue: "us", symbol: "C01", auto_reimport: "failed" }),
-    item({ symbol: "000660", period: "M" }),
+    item({ symbol: "000660", period: "M", auto_reimport: null }),
     item({ market: "us", venue: "us", symbol: "AAPL", receiving: true }),
   ];
   const requests = await baseMock(page, () => {
@@ -115,7 +115,10 @@ test("BT #150 깜빡임 금지: 0.5초 간격 문구 기록·배경 갱신 2회 
         us_incremental: block({ ...uk, projection_age_ms: poll, issue_counts: {} }),
         us_period_incremental: block({ ...uk, projection_age_ms: poll, issue_counts: {} }),
       },
-      basis_changes: { schema_version: 1, total: items.length, truncated: false, items },
+      basis_changes: {
+        schema_version: 1, total: items.length, truncated: false, items,
+        ...(cleared ? {} : { error: "basis_reimport_queue_unreadable" }),
+      },
     }));
   });
   await page.goto(`${gateway}/backtest/markets/candle-store`);
@@ -128,6 +131,7 @@ test("BT #150 깜빡임 금지: 0.5초 간격 문구 기록·배경 갱신 2회 
   await expect(rows.nth(2).getByRole("link", { name: "다시 받기" })).toHaveCount(1);
   await expect(rows.nth(3)).toContainText("다시 받는 중");
   await expect(rows.nth(3).getByRole("link", { name: "다시 받기" })).toHaveCount(0);
+  await expect(panel(page)).toContainText("자동 다시 받기 큐를 읽지 못했습니다. 지금은 관리자 다시 받기만 사용할 수 있습니다.");
   const samples: string[] = [];
   const started = Date.now();
   while (Date.now() - started < 11000) {
@@ -137,6 +141,7 @@ test("BT #150 깜빡임 금지: 0.5초 간격 문구 기록·배경 갱신 2회 
   }
   expect(poll).toBeGreaterThanOrEqual(3);
   expect(new Set(samples).size, `문구 기록: ${JSON.stringify(samples.slice(0, 4))}`).toBe(1);
+  expect(samples.every(sample => sample.includes("자동 다시 받기 큐를 읽지 못했습니다."))).toBe(true);
   if (shotDir) await page.screenshot({ path: `${shotDir}/bt150-flicker-after-${info.project.name}.png`, fullPage: true });
   cleared = true;
   await expect(panel(page)).toContainText("현재 다시 받기 필요한 소급 변경이 없습니다.", { timeout: 8000 });

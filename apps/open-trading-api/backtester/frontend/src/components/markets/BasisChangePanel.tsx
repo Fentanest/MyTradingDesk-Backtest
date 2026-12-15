@@ -34,6 +34,7 @@ export function BasisChangePanel({ observations }: { observations: ObservationVi
     if (live === null) return;
     setStable(previous => {
       if (previous && previous.total === live.total && previous.truncated === live.truncated
+        && previous.error === live.error
         && JSON.stringify(previous.items) === JSON.stringify(live.items)) return previous;
       return live;
     });
@@ -58,6 +59,13 @@ export function BasisChangePanel({ observations }: { observations: ObservationVi
       <div role="status" className="ds-muted">
         감지 <b>{total.toLocaleString("ko-KR")}</b>건{hidden > 0 ? ` · 외 ${hidden.toLocaleString("ko-KR")}건` : ""}
       </div>
+      {value.error && (
+        <p role="status" className="ds-muted" style={{ margin: 0 }}>
+          {value.error === "basis_reimport_queue_unreadable"
+            ? "자동 다시 받기 큐를 읽지 못했습니다. 지금은 관리자 다시 받기만 사용할 수 있습니다."
+            : `자동 다시 받기 상태 오류: ${value.error}`}
+        </p>
+      )}
       {items.length === 0 ? <p className="ds-muted" style={{ margin: 0 }}>현재 다시 받기 필요한 소급 변경이 없습니다.</p> : (
         <div className="ds-table-scroll">
           <table className="ds-table ing-table" style={{ width: "100%", tableLayout: "fixed", overflowWrap: "anywhere" }}>

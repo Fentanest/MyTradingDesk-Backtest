@@ -514,11 +514,17 @@ test("BT150 basis_changes decode is additive and rejects malformed rows", () => 
     const ok = decodeIngestionObservability({ ...envelope(), basis_changes: { schema_version: 1, total: 1, truncated: false, items: [{ ...item, auto_reimport }] } });
     assert.equal(ok.basisChanges?.status, "ok");
   }
+  for (const error of ["basis_reimport_queue_unreadable", null]) {
+    const ok = decodeIngestionObservability({ ...envelope(), basis_changes: { schema_version: 1, total: 0, truncated: false, items: [], error } });
+    assert.equal(ok.basisChanges?.status, "ok");
+    if (error) assert.equal(ok.basisChanges?.status === "ok" && ok.basisChanges.value.error, error);
+  }
   for (const bad of [
     { schema_version: 1, total: 1, truncated: false, items: [{ ...item, receiving: "no" }] },
     { schema_version: 1, total: 1, truncated: false, items: [{ ...item, detected_at: "bad" }] },
     { schema_version: 1, total: 0, truncated: false, items: [item] },
     { schema_version: 1, total: 1, truncated: false, items: [{ ...item, auto_reimport: "guessed" }] },
+    { schema_version: 1, total: 0, truncated: false, items: [], error: 42 },
   ]) {
     assert.equal(decodeIngestionObservability({ ...envelope(), basis_changes: bad }).basisChanges?.status, "protocol_error");
   }
@@ -540,4 +546,13 @@ test("BT154 basis panel shows automatic reimport progress, failure link and lega
   assert.match(html, /다시 받는 중/);
   assert.match(html, /\/markets\/candle-reimport\?venue=us&amp;period=D&amp;code=C01/);
   assert.ok(!html.includes("/markets/candle-reimport?venue=us&amp;period=D&amp;code=C00"));
+});
+
+test("BT154 basis panel shows queue unreadable error line", () => {
+  const observations = decodeIngestionObservability({
+    ...envelope(),
+    basis_changes: { schema_version: 1, total: 0, truncated: false, items: [], error: "basis_reimport_queue_unreadable" },
+  });
+  const html = renderToStaticMarkup(React.createElement(BasisChangePanel, { observations }));
+  assert.match(html, /자동 다시 받기 큐를 읽지 못했습니다\. 지금은 관리자 다시 받기만 사용할 수 있습니다\./);
 });

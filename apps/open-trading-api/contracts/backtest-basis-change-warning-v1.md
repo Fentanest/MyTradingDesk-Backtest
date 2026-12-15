@@ -63,6 +63,7 @@ LEAN(`tests/test_bt150_basis_change_warning.py`) 시험이 모두 이를 단언�
 `schema_version:1`, `total`, `truncated`, `items[]` (`market`, `venue`, `symbol`, `period`,
 `detected_at`, `issue_kind`, `reference_bucket`, `ratio`, `receiving`, 선택적 `auto_reimport`).
 `auto_reimport`는 D548 자동 재수신 상태로 `"reimporting"`(대기·진행 중), `"failed"`(유한 재시도
-소진 후 관리자 다시 받기 필요), 없음/`null`은 자동 수행 없음 또는 기존 period_reset 수신
-(`receiving`) 표시다. 항목 100건 상한이며 `total`·`truncated`로 나머지 건수를 알린다.
-프런트는 `total`과 `외 N건`을 표시한다.
+소진, 24시간 초과 연속 연기 또는 기간 확정 보류가 아닌 자동 실패 후 관리자 다시 받기 필요), 없음/`null`은
+자동 수행 없음·수집 스위치 꺼짐 또는 기존 period_reset 수신(`receiving`) 표시다. 항목 100건 상한이며
+`total`·`truncated`로 나머지 건수를 알린다. 프런트는 `total`과 `외 N건`을 표시한다. 큐를 읽지 못하면
+선택적 `error: "basis_reimport_queue_unreadable"`를 함께 실으며 화면은 이를 한 줄 상태로 표시한다.

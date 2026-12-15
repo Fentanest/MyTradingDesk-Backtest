@@ -40,7 +40,7 @@ export type BasisChangeItem = {
   issue_kind: string; reference_bucket: string | null; ratio: number | null; receiving: boolean;
   auto_reimport?: "reimporting" | "failed" | null;
 };
-export type BasisChangesValue = { schema_version: 1; total: number; truncated: boolean; items: BasisChangeItem[] };
+export type BasisChangesValue = { schema_version: 1; total: number; truncated: boolean; items: BasisChangeItem[]; error?: string | null };
 export type DecodedBasisChanges = { status: "ok"; value: BasisChangesValue } | { status: "protocol_error" | "unavailable" };
 export type ObservationView = Record<ObservationOwner, DecodedBlock> & { servedAt?: string | null; basisChanges?: DecodedBasisChanges | null };
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -89,7 +89,8 @@ export function decodeObservationBlock(raw: unknown): DecodedBlock {
 export function decodeBasisChanges(raw: unknown): DecodedBasisChanges {
   if (!object(raw) || raw.schema_version !== 1 || typeof raw.total !== "number"
     || !Number.isSafeInteger(raw.total) || raw.total < 0
-    || typeof raw.truncated !== "boolean" || !Array.isArray(raw.items) || raw.items.length > 100 || raw.items.length > raw.total) {
+    || typeof raw.truncated !== "boolean" || !Array.isArray(raw.items) || raw.items.length > 100 || raw.items.length > raw.total
+    || "error" in raw && raw.error !== null && raw.error !== undefined && typeof raw.error !== "string") {
     return { status: "protocol_error" };
   }
   const total = raw.total;
@@ -104,7 +105,7 @@ export function decodeBasisChanges(raw: unknown): DecodedBasisChanges {
     if ("auto_reimport" in item && item.auto_reimport !== null && item.auto_reimport !== undefined && item.auto_reimport !== "reimporting" && item.auto_reimport !== "failed") return { status: "protocol_error" };
     items.push(item as BasisChangeItem);
   }
-  return { status: "ok", value: { schema_version: 1, total, truncated: raw.truncated, items } };
+  return { status: "ok", value: { schema_version: 1, total, truncated: raw.truncated, items, ...(typeof raw.error === "string" ? { error: raw.error } : {}) } };
 }
 
 export function decodeIngestionObservability(payload: unknown, nested = false): ObservationView {

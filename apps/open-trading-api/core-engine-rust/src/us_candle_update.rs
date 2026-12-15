@@ -4545,6 +4545,61 @@ mod tests {
         (url, seen, server)
     }
 
+    struct Bt154CampaignHook {
+        root: String,
+        armed: std::sync::atomic::AtomicBool,
+        lease: std::sync::Mutex<Option<crate::candle_store::collection_gate::UsCampaign>>,
+    }
+
+    async fn bt154_mock_ls_with_campaign_hook(
+        rows: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        hook: std::sync::Arc<Bt154CampaignHook>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_mock = seen.clone();
+        let app = axum::Router::new()
+            .route("/v2/capabilities", axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"key_pool":"v1","trs":{
+                    "g3204":{"healthy_keys":1,"unique_keys":1},
+                    "g3203":{"healthy_keys":1,"unique_keys":1}}}))
+            }))
+            .route("/v2/execute", axum::routing::post(
+                move |axum::Json(request): axum::Json<Value>| {
+                    let seen = seen_mock.clone();
+                    let rows = rows.clone();
+                    let hook = hook.clone();
+                    async move {
+                        seen.lock().unwrap().push(request);
+                        if hook.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                            let mut slot = hook.lease.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(
+                                    crate::candle_store::collection_gate::us_campaign(&hook.root, None)
+                                        .unwrap(),
+                                );
+                            }
+                        }
+                        let rows = rows.lock().unwrap().clone();
+                        axum::Json(serde_json::json!({
+                            "status":200,
+                            "headers":{"tr_cont":"N"},
+                            "payload":{"rsp_cd":"00000","g3204OutBlock":{"cts_date":"99999999","cts_info":"999999","s_time":"093000","e_time":"160000"},"g3204OutBlock1":rows},
+                            "sent_at":"2026-12-15T00:00:00Z",
+                            "attempts":1,"result":"success","outcome_unknown":false
+                        }))
+                    }
+                },
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, seen, server)
+    }
+
     fn bt154_engine(root: &str, url: &str) -> std::sync::Arc<EngineState> {
         std::sync::Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
@@ -4643,16 +4698,39 @@ mod tests {
         let _ = server.await;
     }
 
-    fn bt154_enable_us_collection() {
-        std::env::set_var("US_CANDLE_UPDATE_ENABLED", "true");
+    /// Run US switch-dependent tests in a child test process with the market
+    /// switch set only there, so parallel tests in the parent process never see it.
+    fn bt154_spawn_us_child(test_name: &str) -> bool {
+        if std::env::var("BT154_US_CHILD").is_ok() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("us_candle_store::incremental::tests::{test_name}"),
+                "--nocapture",
+            ])
+            .env("BT154_US_CHILD", "1")
+            .env("US_CANDLE_UPDATE_ENABLED", "true")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
     }
 
     #[tokio::test]
     async fn bt154_d548_us_daily_one_percent_change_auto_reimports_and_clears_list() {
+        if !bt154_spawn_us_child("bt154_d548_us_daily_one_percent_change_auto_reimports_and_clears_list") {
+            return;
+        }
         let root_dir = root("bt154-us-d-auto");
         let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
-        bt154_enable_us_collection();
         crate::collection_targets::test_admit(&root, &[], &["C00"]);
         crate::provider_bad_rows::tests::initialize(&root);
         let catalog = Path::new(&root).join("shared/catalog/us/symbols.json");
@@ -4732,7 +4810,6 @@ mod tests {
         UpdateLeg,
     ) {
         let _ = label;
-        bt154_enable_us_collection();
         crate::collection_targets::test_admit(root, &[], &["C00"]);
         crate::provider_bad_rows::tests::initialize(root);
         let catalog = Path::new(root).join("shared/catalog/us/symbols.json");
@@ -4784,6 +4861,9 @@ mod tests {
 
     #[tokio::test]
     async fn bt154_d548_us_daily_failure_retries_three_times_then_lists_failed() {
+        if !bt154_spawn_us_child("bt154_d548_us_daily_failure_retries_three_times_then_lists_failed") {
+            return;
+        }
         let root_dir = root("bt154-us-d-fail");
         let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -4863,6 +4943,9 @@ mod tests {
 
     #[tokio::test]
     async fn bt154_d548_daily_budget_does_not_block_regular_update_or_other_provider() {
+        if !bt154_spawn_us_child("bt154_d548_daily_budget_does_not_block_regular_update_or_other_provider") {
+            return;
+        }
         let root_dir = root("bt154-us-d-budget");
         let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -4960,6 +5043,8 @@ mod tests {
                 updated_at: "2026-12-15T03:00:00Z".into(),
                 reserved_calls: 0,
                 episode_id: crate::candle_wal::tx_id(),
+                defer_reason: None,
+                defer_since: None,
             },
         );
         // reconcile removes entries without active checkpoint markers, so write
@@ -5009,6 +5094,9 @@ mod tests {
 
     #[tokio::test]
     async fn bt154_d548_campaign_checkpoint_does_not_resurrect_settled_basis() {
+        if !bt154_spawn_us_child("bt154_d548_campaign_checkpoint_does_not_resurrect_settled_basis") {
+            return;
+        }
         let root_dir = root("bt154-us-d-campaign-race");
         let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -5065,7 +5153,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bt154_d548_deferred_busy_retains_attempts_and_applies_without_extra_call() {
+        if !bt154_spawn_us_child(
+            "bt154_d548_deferred_busy_retains_attempts_and_applies_without_extra_call",
+        ) {
+            return;
+        }
+        let root_dir = root("bt154-us-d-deferred-a2");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00"]);
+        crate::provider_bad_rows::tests::initialize(&root);
+        let catalog = Path::new(&root).join("shared/catalog/us/symbols.json");
+        std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        std::fs::write(
+            &catalog,
+            r#"[{"symbol":"C00","exchcd":"82","exchange":"NAS","source":["master"],"active":true}]"#,
+        )
+        .unwrap();
+        let rows = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            bt154_row("20260903", 100.0),
+            bt154_row("20260904", 100.0),
+        ]));
+        let hook = std::sync::Arc::new(Bt154CampaignHook {
+            root: root.clone(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            lease: std::sync::Mutex::new(None),
+        });
+        let (url, seen, server) =
+            bt154_mock_ls_with_campaign_hook(rows.clone(), hook.clone()).await;
+        let engine = bt154_engine(&root, &url);
+        let l = leg(0);
+        let mut st = state();
+        assert_eq!(
+            bt154_run_production(&root, &engine, &mut st, &l).await,
+            Disposition::Settled(true)
+        );
+        *rows.lock().unwrap() = vec![bt154_row("20260904", 99.0)];
+        assert_eq!(
+            bt154_run_production(&root, &engine, &mut st, &l).await,
+            Disposition::Settled(false)
+        );
+        let path = Path::new(&root).join("candle-store/us/D/C00.csv");
+        assert_eq!(
+            crate::candle_csv::read(&path)
+                .unwrap()
+                .iter()
+                .map(|r| r.candle.close)
+                .collect::<Vec<_>>(),
+            vec![100.0, 100.0]
+        );
+        *rows.lock().unwrap() = vec![
+            bt154_row("20260903", 99.0),
+            bt154_row("20260904", 99.0),
+        ];
+        let calls_before = seen.lock().unwrap().len();
+        let t0 = Utc::now();
+        hook.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        // A real campaign enters while the U10 collect request is in flight.
+        // The collect finishes, then maintenance admission defers without
+        // consuming the attempt or touching the stored candles.
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(&engine, t0)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(hook.lease.lock().unwrap().is_some(), "campaign lease must be held");
+        assert_eq!(seen.lock().unwrap().len(), calls_before + 1);
+        let q = bt154_queue_json(&root);
+        let item = &q["items"]["us:us:C00:D"];
+        assert_eq!(item["attempts"], 0);
+        assert_eq!(item["state"], "queued");
+        assert_eq!(item["reserved_calls"], 0);
+        assert_eq!(item["defer_reason"], "regular_collection_busy");
+        assert!(item["defer_since"].as_str().is_some());
+        let defer_since = item["defer_since"].as_str().unwrap().to_string();
+        assert_eq!(
+            crate::candle_csv::read(&path)
+                .unwrap()
+                .iter()
+                .map(|r| r.candle.close)
+                .collect::<Vec<_>>(),
+            vec![100.0, 100.0]
+        );
+        // Next tick while the campaign still runs must not call LS or consume attempts.
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(
+                &engine,
+                t0 + chrono::Duration::seconds(1)
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(seen.lock().unwrap().len(), calls_before + 1);
+        let q = bt154_queue_json(&root);
+        let item = &q["items"]["us:us:C00:D"];
+        assert_eq!(item["attempts"], 0);
+        assert_eq!(item["defer_since"], defer_since);
+        // Release the campaign: the next tick reuses the persisted manifest
+        // with no extra provider call and completes the replacement.
+        drop(hook.lease.lock().unwrap().take());
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(
+                &engine,
+                t0 + chrono::Duration::seconds(2)
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            calls_before + 1,
+            "deferred apply must reuse the collected manifest without another LS call"
+        );
+        assert_eq!(
+            crate::candle_csv::read(&path)
+                .unwrap()
+                .iter()
+                .map(|r| r.candle.close)
+                .collect::<Vec<_>>(),
+            vec![99.0, 99.0]
+        );
+        assert!(crate::basis_change::load_active_changes(&root).is_empty());
+        assert!(bt154_queue_json(&root)["items"].as_object().unwrap().is_empty());
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
     async fn bt154_d548_same_coordinate_second_detection_gets_new_run_and_replaces_again() {
+        if !bt154_spawn_us_child("bt154_d548_same_coordinate_second_detection_gets_new_run_and_replaces_again") {
+            return;
+        }
         let root_dir = root("bt154-us-d-second");
         let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
