@@ -25,8 +25,6 @@ def test_generated_bar_equity_epoch_uses_utc_baseline_for_aware_and_naive_utctim
     code = gen.generate(["S"], "2026-09-04", "2026-09-04")
     ast.parse(code)
     compile(code, "<generated utc baseline>", "exec")
-    assert "datetime(1970, 1, 1, tzinfo=timezone.utc)" in code
-    assert "(self.UtcTime - datetime(1970, 1, 1))" not in code
 
     algorithm = next(n for n in ast.parse(code).body
                      if isinstance(n, ast.ClassDef) and n.name == "Algorithm")

@@ -118,17 +118,19 @@ def _write_inputs(workspace, case):
     path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
-def test_generated_lean_backtests_complete_through_real_lean(tmp_path):
-    if os.environ.get("RUN_REAL_LEAN_E2E") != "1":
-        pytest.skip("explicit offline LEAN E2E opt-in")
-    inspected = subprocess.run(
-        ["docker", "image", "inspect", DEFAULT_LEAN_IMAGE, "--format", "{{.Id}}"],
-        capture_output=True, text=True, timeout=30, check=True,
+def _cleanup_output(image_id: str, tmp_path: Path) -> None:
+    """Remove the root-owned files LEAN writes into the bind-mounted results dir."""
+    if not (tmp_path / "svc").exists():
+        return
+    subprocess.run(
+        ["docker", "run", "--rm", "--network", "none", "--read-only",
+         "-v", f"{tmp_path}:/cleanup", "--entrypoint", "/bin/sh", image_id,
+         "-c", "rm -rf /cleanup/svc"],
+        capture_output=True, timeout=30, check=True,
     )
-    image_id = inspected.stdout.strip()
-    service = build_test_service(tmp_path / "svc", gateway=object())
-    schema = _strategy()
 
+
+def _run_generated_lean_cases(tmp_path, service, schema, image_id):
     for name, case in CASES.items():
         market, interval, symbol = case["market"], case["interval"], case["symbol"]
         start, end = case["start"], case["end"]
@@ -210,3 +212,18 @@ def test_generated_lean_backtests_complete_through_real_lean(tmp_path):
             f"final={payload['final_capital']:.2f} trades={payload['trades_count']}",
             flush=True,
         )
+
+
+def test_generated_lean_backtests_complete_through_real_lean(tmp_path):
+    if os.environ.get("RUN_REAL_LEAN_E2E") != "1":
+        pytest.skip("explicit offline LEAN E2E opt-in")
+    inspected = subprocess.run(
+        ["docker", "image", "inspect", DEFAULT_LEAN_IMAGE, "--format", "{{.Id}}"],
+        capture_output=True, text=True, timeout=30, check=True,
+    )
+    image_id = inspected.stdout.strip()
+    try:
+        service = build_test_service(tmp_path / "svc", gateway=object())
+        _run_generated_lean_cases(tmp_path, service, _strategy(), image_id)
+    finally:
+        _cleanup_output(image_id, tmp_path)
