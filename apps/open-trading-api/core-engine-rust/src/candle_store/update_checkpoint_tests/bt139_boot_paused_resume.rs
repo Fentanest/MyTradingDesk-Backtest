@@ -366,6 +366,151 @@ async fn bt139_resumer_continues_boot_paused_running_backfill_after_collectors_r
 }
 
 #[tokio::test]
+async fn bt141_paused_resume_pending_immediate_failure_does_not_spin_and_exposes_reason() {
+    let _serial = crate::test_update_gate::kr().await;
+    let spawns = &BT139_BACKFILL_RESUME_SPAWNS;
+    let idle = || async {
+        tokio::time::timeout(StdDuration::from_secs(5), async {
+            while is_running() {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the failed backfill ended");
+    };
+
+    // Case A: load_target_symbols fails at startup (no master/targets).
+    let root_dir = temp_data_root("bt141-spin-load");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    let mut bar_day = crate::util::today_kst_date() - Duration::days(45);
+    while bar_day.weekday().number_from_monday() > 5 {
+        bar_day -= Duration::days(1);
+    }
+    let gateway = kis_gateway(vec![bar_day.format("%Y%m%d").to_string()]).await;
+    let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+    save_progress(&root, &BackfillProgress {
+        running: false,
+        paused_resume_pending: true,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        ..Default::default()
+    });
+    let before = spawns.load(Ordering::SeqCst);
+    let changed = collection_gate::changed(&root);
+    spawn_paused_backfill_resumer_with_clock(state.clone(), || kst(21, 0));
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        while spawns.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the boot attempt ran");
+    idle().await;
+    assert_eq!(spawns.load(Ordering::SeqCst), before + 1);
+    for _ in 0..10 {
+        changed.notify_waiters();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    assert_eq!(spawns.load(Ordering::SeqCst), before + 1, "immediate failure must not respawn");
+    let progress = current_progress(&root);
+    assert!(progress.paused_resume_pending);
+    assert!(!progress.running);
+    let reason = progress.last_error.clone().expect("startup failure reason recorded");
+    assert!(reason.contains("load_target_symbols:"), "reason: {reason}");
+    let axum::Json(status) =
+        crate::store_routes::candle_backfill_status(axum::extract::State(state.clone())).await;
+    assert_eq!(status["paused_resume_pending"], serde_json::json!(true));
+    assert_eq!(status["last_error"], serde_json::json!(reason));
+
+    // One more attempt per explicit pause -> resume transition, then stopped again.
+    collection_gate::control(&root, "drain").unwrap();
+    changed.notify_waiters();
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    collection_gate::control(&root, "resume").unwrap();
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        while spawns.load(Ordering::SeqCst) < before + 2 {
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("one attempt after the pause -> resume transition");
+    idle().await;
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    assert_eq!(spawns.load(Ordering::SeqCst), before + 2);
+
+    // A valid master lets the same pause -> resume transition finish normally.
+    write_master(&root, &["000001"]);
+    use_real_writer_ledger(&root);
+    collection_gate::control(&root, "drain").unwrap();
+    changed.notify_waiters();
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    collection_gate::control(&root, "resume").unwrap();
+    tokio::time::timeout(StdDuration::from_secs(30), async {
+        loop {
+            let p = current_progress(&root);
+            if spawns.load(Ordering::SeqCst) >= before + 3
+                && !is_running()
+                && !p.running
+                && !p.paused_resume_pending
+            {
+                return p;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map(|p| {
+        assert_eq!(p.last_error, None, "successful retry clears the startup failure reason");
+    })
+    .expect("the resumed backfill completed");
+    gateway.server.abort();
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+
+    // Case B: runtime_write fails (unregistered/owner-less root), still one attempt.
+    let root_dir = temp_data_root("bt141-spin-runtime");
+    let root = root_dir.as_str().to_owned();
+    let state = fixture_engine(&root, None);
+    save_progress(&root, &BackfillProgress {
+        running: false,
+        paused_resume_pending: true,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        ..Default::default()
+    });
+    let before = spawns.load(Ordering::SeqCst);
+    let changed = collection_gate::changed(&root);
+    spawn_paused_backfill_resumer_with_clock(state.clone(), || kst(21, 0));
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        while spawns.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the boot attempt ran");
+    idle().await;
+    for _ in 0..10 {
+        changed.notify_waiters();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    assert_eq!(spawns.load(Ordering::SeqCst), before + 1, "runtime_write failure must not respawn");
+    let progress = current_progress(&root);
+    assert!(progress.paused_resume_pending);
+    assert!(progress
+        .last_error
+        .as_deref()
+        .is_some_and(|reason| reason.contains("runtime_write:")));
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn bt139_same_day_merge_persists_consistent_checkpoint_before_halt_refresh_and_recovers_interrupted_halt() {
     let _serial = crate::test_update_gate::kr().await;
     let root_dir = temp_data_root("bt139-merge");

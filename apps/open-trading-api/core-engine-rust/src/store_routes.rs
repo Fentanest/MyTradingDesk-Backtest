@@ -469,6 +469,8 @@ pub(crate) async fn candle_backfill_status(State(state): State<Arc<EngineState>>
         "started_at": p.started_at,
         "updated_at": p.updated_at,
         "finished_at": p.finished_at,
+        "paused_resume_pending": p.paused_resume_pending,
+        "last_error": p.last_error,
     }))
 }
 
