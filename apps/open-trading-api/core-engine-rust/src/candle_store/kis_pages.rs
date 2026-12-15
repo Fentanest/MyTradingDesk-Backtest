@@ -652,6 +652,41 @@ pub(crate) fn settle_request(root:&str,request:&crate::candle_ingestion::Ingesti
     crate::provider_bad_rows::settlement::normal_stored(root,&page.labels,&request.request_id,&task.period,Utc::now())
 }
 
+/// BT #147: refresh only the suffix after the last stored bar. W/M/Y include
+/// the last stored bucket so its values can be corrected; 1m starts on the day
+/// after the last stored KST date. Empty and period_reset-receiving coordinates
+/// keep the full planned range.
+fn daily_cursor_start(
+    root: &str,
+    task: &UpdateTask,
+    target: &str,
+    receiving: bool,
+) -> Option<String> {
+    if receiving || !matches!(task.period.as_str(), "W" | "M" | "Y" | "1m") {
+        return None;
+    }
+    let last = read_candles_tail(root, &task.venue, &task.period, &task.code, 1)
+        .and_then(|rows| rows.last().copied())
+        .or_else(|| {
+            read_candles(root, &task.venue, &task.period, &task.code)
+                .last()
+                .copied()
+        })?;
+    let at = DateTime::from_timestamp(last.ts, 0)?;
+    let last_date = if task.period == "1m" {
+        at.with_timezone(&crate::util::kst_offset()).date_naive()
+    } else {
+        at.date_naive()
+    };
+    let target_date = parse_target_date(target)?;
+    if task.period == "1m" {
+        let next = last_date.succ_opt()?;
+        Some(next.min(target_date).format("%Y%m%d").to_string())
+    } else {
+        Some(last_date.min(target_date).format("%Y%m%d").to_string())
+    }
+}
+
 pub(super) async fn collect(
     state: &EngineState,
     task: &UpdateTask,
@@ -691,7 +726,7 @@ pub(super) async fn collect(
         task.catch_up.as_ref()
     };
     let coordinate = crate::candle_wal::coordinate(&state.data_root, &csv_path(&state.data_root, &task.venue, &task.period, &task.code))?;
-    super::period_reset::receiving(&state.data_root, &coordinate)?;
+    let receiving = super::period_reset::receiving(&state.data_root, &coordinate)?;
     let id = coordinate_id(progress, task);
     if progress.coordinates[&id].kis_pages.is_none() {
         let start = plan.map(|p| p.start.replace('-', "")).unwrap_or_else(|| {
@@ -710,6 +745,11 @@ pub(super) async fn collect(
             (start, end)
         } else {
             kis_request_range(&task.period, &start, &end, target)
+        };
+        let start = if require_target {
+            daily_cursor_start(&state.data_root, task, target, receiving).unwrap_or(start)
+        } else {
+            start
         };
         progress.coordinates.get_mut(&id).unwrap().kis_pages =
             Some(Journal::new(&task.period, &start, &end)?);

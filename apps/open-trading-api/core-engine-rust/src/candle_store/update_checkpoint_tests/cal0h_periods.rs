@@ -315,9 +315,7 @@ async fn cal0h_real_kis_period_keeps_request_end_without_expected_bucket_gate() 
     assert_eq!(gateway.queries.lock().unwrap()[0]["to"], "20261004");
     gateway.server.abort();
     let gateway = kis_gateway(vec![
-        "20260911".into(),
-        "20260918".into(),
-        "20260925".into(),
+        "20260928".into(),
     ])
     .await;
     let state = fixture_engine_with_gateway(&root, None, &gateway.url);
@@ -1554,4 +1552,138 @@ async fn u30_archived_weekly_depth_preserves_raw_buckets_and_terminal_price_guar
     server.abort();
     conflict.server.abort();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt147_daily_wm_refresh_starts_at_last_stored_bucket_and_stores_target() {
+    let root_dir = temp_data_root("bt147-wm-bound");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    use_real_writer_ledger(&root);
+    seed_closed_ls(&root, "krx", "W", "000001", &[
+        candle("2025-01-03"),
+        candle("2025-06-06"),
+        candle("2026-07-03"),
+        candle("2026-08-28"),
+    ]).await.unwrap();
+    seed_closed_ls(&root, "krx", "M", "000001", &[
+        candle("2024-01-31"),
+        candle("2024-06-28"),
+        candle("2025-12-31"),
+        candle("2026-07-31"),
+    ]).await.unwrap();
+    let rows = [
+        "2024-01-31", "2024-06-28", "2025-01-03", "2025-06-06", "2025-12-31",
+        "2026-07-03", "2026-07-31", "2026-08-28", "2026-09-04",
+    ].into_iter().map(|d| crate::candle_csv::Row::legacy(candle(d))).collect();
+    let mock = provider(&root, rows).await;
+    let mut replay = Replay {
+        state: &mock.state,
+        now: fixture_now(),
+        parallel: false,
+        interrupt_after_merge: None,
+    };
+    let p = run_replay(&root, &mut replay).await;
+    assert_eq!((p.total, p.done, p.errors), (2, 2, 0));
+    let requests = mock.requests.lock().unwrap().clone();
+    let w: Vec<_> = requests.iter().filter(|r| r["period"] == "W").collect();
+    let m: Vec<_> = requests.iter().filter(|r| r["period"] == "M").collect();
+    assert!((1..=2).contains(&w.len()), "W calls: {w:?}");
+    assert!((1..=2).contains(&m.len()), "M calls: {m:?}");
+    assert_eq!(w[0]["from"], "20260824");
+    assert_eq!(w[0]["to"], "20260906");
+    assert_eq!(m[0]["from"], "20260701");
+    assert_eq!(m[0]["to"], "20260930");
+    let target_w = update_bucket_id("2026-09-04", "W");
+    let target_m = update_bucket_id("2026-09-04", "M");
+    assert!(stored_buckets(&root, "W").contains(&target_w));
+    assert!(stored_buckets(&root, "M").contains(&target_m));
+    mock.server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn bt147_empty_and_receiving_periods_keep_the_full_floor_walk() {
+    for receiving in [false, true] {
+        let root_dir = temp_data_root(if receiving { "bt147-receiving" } else { "bt147-empty" });
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        setup(&root).await;
+        let coordinate = "candle-store/krx/M/000001.csv";
+        if receiving {
+            seed_closed_ls(&root, "krx", "M", "000001", &[candle("2026-07-31")]).await.unwrap();
+            super::super::period_reset::reset(&root, "bt147-receiving", &[coordinate.into()]).unwrap();
+            assert!(super::super::period_reset::receiving(&root, coordinate).unwrap());
+            let rows = crate::candle_provenance::attribute_with(&root, coordinate,
+                &[candle("2026-07-31")], "M", vec![crate::candle_ingestion::ProviderProof {
+                    provider: "kis".into(), endpoint_tr: "FHKST03010100".into(),
+                    request_hash: crate::candle_csv::sha(b"bt147-partial"),
+                    raw_response: "{}".into(), response_hash: crate::candle_csv::sha(b"{}"),
+                    response_at: "2026-08-01T00:00:00Z".into(), ..Default::default()
+                }]).unwrap();
+            crate::candle_wal::merge(&_owner.try_legacy_write().unwrap(), &root,
+                &Path::new(&root).join(coordinate), rows, "M",
+                crate::candle_wal::MergeMode::Upsert).unwrap();
+            crate::candle_wal::recover_all(&root).unwrap();
+        }
+        let rows = ["2026-07-31", "2026-09-04"].into_iter()
+            .map(|d| crate::candle_csv::Row::legacy(candle(d))).collect();
+        let mock = provider(&root, rows).await;
+        let mut replay = Replay {
+            state: &mock.state,
+            now: fixture_now(),
+            parallel: false,
+            interrupt_after_merge: None,
+        };
+        let p = run_period(&root, &["krx"], "M", &mut replay).await;
+        assert_eq!((p.total, p.done, p.errors), (1, 1, 0), "receiving={receiving}");
+        let requests = mock.requests.lock().unwrap().clone();
+        assert!(requests.len() >= 10, "full M windows: {requests:?}");
+        assert_eq!(requests.last().unwrap()["from"], "19850101");
+        assert_eq!(requests[0]["to"], "20260930");
+        assert!(stored_buckets(&root, "M").contains(&update_bucket_id("2026-09-04", "M")));
+        if receiving {
+            assert!(!super::super::period_reset::receiving(&root, coordinate).unwrap());
+        }
+        mock.server.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[tokio::test]
+async fn bt147_minute_daily_refresh_starts_after_last_stored_day() {
+    let root_dir = temp_data_root("bt147-minute-bound");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &["000001"], &[]);
+    write_master(&root, &["000001"]);
+    use_real_writer_ledger(&root);
+    let last = DateTime::parse_from_rfc3339("2026-09-03T09:05:00+09:00").unwrap().timestamp();
+    merge_write(&root, "krx", "1m", "000001", &[
+        Candle::new(last, 100., 101., 99., 100., 10.)
+    ]).await.unwrap();
+    let mock = provider(&root, Vec::new()).await;
+    *mock.minute_dates.lock().unwrap() = vec!["20260904".into()];
+    let mut replay = Replay {
+        state: &mock.state,
+        now: fixture_now(),
+        parallel: false,
+        interrupt_after_merge: None,
+    };
+    let p = run_period(&root, &["krx"], "1m", &mut replay).await;
+    assert_eq!((p.total, p.done, p.errors), (1, 1, 0));
+    let requests = mock.requests.lock().unwrap().clone();
+    assert!(!requests.is_empty());
+    assert!(requests.iter().all(|r| r["period"] == "1m"));
+    assert!(requests.iter().all(|r| r["from"].as_str().unwrap() >= "20260904"), "{requests:?}");
+    assert_eq!(requests.iter().map(|r| r["from"].as_str().unwrap()).min(), Some("20260904"));
+    let stored = read_candles(&root, "krx", "1m", "000001");
+    assert!(stored.iter().any(|c| c.ts == last));
+    assert!(stored.iter().any(|c| {
+        DateTime::from_timestamp(c.ts, 0).unwrap()
+            .with_timezone(&crate::util::kst_offset()).format("%Y%m%d").to_string() == "20260904"
+    }));
+    mock.server.abort();
+    let _ = std::fs::remove_dir_all(root);
 }
