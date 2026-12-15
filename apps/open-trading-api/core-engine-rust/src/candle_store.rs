@@ -6893,6 +6893,24 @@ mod update_checkpoint_tests {
         drop(mark);
         server.abort();
 
+        // Drain ends a yield that a live regular update would otherwise hold. The yield
+        // is run directly so run_backfill's own pause check cannot bypass it.
+        let drain_dir = temp_data_root("bt137-kr-drain");
+        let drain_root = drain_dir.as_str().to_owned();
+        let _drain_mark = crate::backfill_util::RegularUpdateMark::new("kr", &drain_root);
+        let drain_waiting = tokio::spawn({
+            let drain_root = drain_root.clone();
+            async move { crate::backfill_util::yield_to_regular_update("kr", &drain_root, "bt137").await }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!drain_waiting.is_finished());
+        collection_gate::control(&drain_root, "drain").unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(1000), drain_waiting)
+            .await
+            .expect("drain must end the yield")
+            .unwrap();
+
         // Shutdown ends a yield that a live regular update would otherwise hold.
         let other_dir = temp_data_root("bt137-kr-shutdown");
         let other = other_dir.as_str().to_owned();

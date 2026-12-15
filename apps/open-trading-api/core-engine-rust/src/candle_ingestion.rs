@@ -7015,23 +7015,30 @@ mod tests {
         // (2) Contention outlasting the backoff is visible as transient and the
         // deferred retry still dispatches the request once the parser frees.
         let second = register("MSFT");
-        let parser = bt127_hold_parse(&owner, Duration::from_millis(1500));
+        let mut parser = bt127_hold_parse_gated(&owner);
         spawn_worker(state.clone());
-        let mut saw_transient = false;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !attempted(&second) || worker_running() {
+        // The parser stays held until the transient state is observed: no wall-clock
+        // expiry can end the contention before the status shows it.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
                 let status = bt127_status_admission(&state).await;
                 if status["transient"] == json!(true) {
                     assert_eq!(status["kind"], json!("GenerationBusy"));
-                    saw_transient = true;
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
+        .expect("transient contention must be exposed while waiting");
+        parser.release();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !attempted(&second) || worker_running() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
         .expect("a persistently contended automatic wake must be retried, not lost");
-        parser.join().unwrap();
-        assert!(saw_transient, "transient contention must be exposed while waiting");
         assert!(bt127_status_admission(&state).await.is_null());
     }
 
