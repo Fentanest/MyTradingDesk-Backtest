@@ -54,7 +54,8 @@ VALID_STATUSES = frozenset(
         "identity_unverified",
     }
 )
-VALID_FILING_FORMS = frozenset({"8-K", "25", "CERT", "S-4"})
+VALID_FILING_FORMS = frozenset({"8-K", "25", "25-NSE", "CERT", "8-A12B", "S-4"})
+VALID_VALID_TO_BASES = frozenset({"form25_rule_10d"})
 
 WARNING_PROVISIONAL_UNVERIFIED = "us_identity_provisional_unverified"
 WARNING_LIFECYCLE_CLIPPED = "us_ticker_lifecycle_clipped"
@@ -293,6 +294,7 @@ class IdentityRecord:
     registry_status: str | None
     evidence_urls: tuple[str, ...]
     aliases: tuple[ProvenAlias, ...]
+    valid_to_basis: str | None = None
 
 
 @dataclass(frozen=True)
@@ -468,10 +470,15 @@ _RECORD_FIELDS = frozenset(
         "aliases",
     }
 )
+_OPTIONAL_RECORD_FIELDS = frozenset({"valid_to_basis"})
 
 
 def _parse_record(raw: object) -> IdentityRecord:
-    if not isinstance(raw, dict) or set(raw) != _RECORD_FIELDS:
+    if (
+        not isinstance(raw, dict)
+        or not _RECORD_FIELDS.issubset(raw)
+        or not set(raw).issubset(_RECORD_FIELDS | _OPTIONAL_RECORD_FIELDS)
+    ):
         raise _MapError("invalid identity record")
     _validate_symbol_exchange(raw["symbol"], raw["exchange"])
     observed_exchange = raw["observed_exchange"]
@@ -484,6 +491,12 @@ def _parse_record(raw: object) -> IdentityRecord:
     valid_to = _optional_date(raw["valid_to"])
     if not _ordered(valid_from, valid_to):
         raise _MapError("reversed validity range")
+    valid_to_basis = raw.get("valid_to_basis")
+    if valid_to_basis is not None:
+        if not isinstance(valid_to_basis, str) or valid_to_basis not in VALID_VALID_TO_BASES:
+            raise _MapError("invalid valid_to_basis")
+        if valid_to is None:
+            raise _MapError("valid_to_basis requires valid_to")
     basis = raw["validity_basis"]
     if basis not in VALID_BASES:
         raise _MapError("invalid validity basis")
@@ -555,6 +568,7 @@ def _parse_record(raw: object) -> IdentityRecord:
         valid_from=valid_from,
         valid_to=valid_to,
         validity_basis=basis,
+        valid_to_basis=valid_to_basis,
         grade=grade,
         conflict_state=conflict_state,
         observed_exchange=observed_exchange,
