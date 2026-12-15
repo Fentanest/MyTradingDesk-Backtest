@@ -1,0 +1,352 @@
+//! BT #144: a transient startup failure (GenerationBusy / parser occupied) after
+//! collectors resume is retried by the real resumer loop with a bounded
+//! deterministic backoff, preserving the checkpoint. Persistent/non-transient
+//! failures still stop at once with `last_error` (#141).
+use super::*;
+use std::time::Duration as StdDuration;
+
+fn fire() -> NaiveDate {
+    fixture_now().with_timezone(&crate::util::kst_offset()).date_naive()
+}
+fn kst(hour: u32, minute: u32) -> chrono::NaiveDateTime {
+    fire().and_hms_opt(hour, minute, 0).unwrap()
+}
+
+struct ParserHold {
+    release: std::sync::mpsc::Sender<()>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+impl ParserHold {
+    fn new(owner: &Arc<crate::series_ledger_store::StoreHandle>) -> Self {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let owner = owner.clone();
+        let handle = std::thread::spawn(move || {
+            let _parse = owner.parse.lock().unwrap();
+            ready_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(StdDuration::from_secs(30));
+        });
+        ready_rx
+            .recv_timeout(StdDuration::from_secs(5))
+            .expect("parser holder acquired");
+        Self { release: release_tx, handle: Some(handle) }
+    }
+    fn release(mut self) {
+        let _ = self.release.send(());
+        if let Some(handle) = self.handle.take() {
+            handle.join().unwrap();
+        }
+    }
+}
+impl Drop for ParserHold {
+    fn drop(&mut self) {
+        let _ = self.release.send(());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn next_at_naive(value: &str) -> chrono::NaiveDateTime {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .expect("retry deadline is RFC3339")
+        .with_timezone(&crate::util::kst_offset())
+        .naive_local()
+}
+
+async fn wait_progress(
+    root: &str,
+    label: &str,
+    mut predicate: impl FnMut(&BackfillProgress) -> bool,
+) -> BackfillProgress {
+    tokio::time::timeout(StdDuration::from_secs(10), async {
+        loop {
+            let progress = current_progress(root);
+            if predicate(&progress) {
+                return progress;
+            }
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let p = current_progress(root);
+        panic!(
+            "timed out waiting for {label}: pending={} attempts={} next_at={:?} last_error={:?}",
+            p.startup_retry_pending,
+            p.startup_retry_attempts,
+            p.startup_retry_next_at,
+            p.last_error
+        )
+    })
+}
+
+async fn wait_backfill_idle() {
+    tokio::time::timeout(StdDuration::from_secs(10), async {
+        while is_running() {
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("backfill worker ended");
+}
+
+fn wait_resumer_until(
+    clock: &Arc<Mutex<chrono::NaiveDateTime>>,
+    at: chrono::NaiveDateTime,
+    changed: &Arc<tokio::sync::Notify>,
+) {
+    *clock.lock().unwrap() = at;
+    changed.notify_waiters();
+}
+
+fn backoff_secs(attempt: u32) -> i64 {
+    BACKFILL_STARTUP_RETRY_BACKOFF_SECS[(attempt - 1) as usize] as i64
+}
+
+#[tokio::test]
+async fn bt144_transient_generation_busy_retries_and_resumes_checkpoint() {
+    let _serial = crate::test_update_gate::kr().await;
+    wait_backfill_idle().await;
+    let root_dir = temp_data_root("bt144-transient-resume");
+    let root = root_dir.as_str().to_owned();
+    let owner = crate::series_ledger_store::test_owner(&root);
+    let _owner = owner.clone();
+    write_master(&root, &["000001", "000002"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    let mut bar_day = crate::util::today_kst_date() - Duration::days(45);
+    while bar_day.weekday().number_from_monday() > 5 {
+        bar_day -= Duration::days(1);
+    }
+    let gateway = kis_gateway(vec![bar_day.format("%Y%m%d").to_string()]).await;
+    let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+    save_progress(&root, &BackfillProgress {
+        running: false,
+        paused_resume_pending: true,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        total: 2,
+        done: 1,
+        completed: HashSet::from(["krx:000001:D".to_string()]),
+        started_at: "2026-09-04T00:00:00Z".into(),
+        ..Default::default()
+    });
+    let clock = Arc::new(Mutex::new(kst(21, 0)));
+    let resumer_clock = clock.clone();
+    let retry_spawns = &BT144_BACKFILL_STARTUP_RETRY_SPAWNS;
+    let retry_before = retry_spawns.load(Ordering::SeqCst);
+    let changed = collection_gate::changed(&root);
+    // runtime_write sees the parser mutex held -> GenerationBusy: parser occupied.
+    let parser = ParserHold::new(&owner);
+    spawn_paused_backfill_resumer_with_clock(state.clone(), move || *resumer_clock.lock().unwrap());
+
+    let first = wait_progress(&root, "first transient failure scheduled", |p| {
+        p.startup_retry_pending
+            && p.startup_retry_attempts == 1
+            && p.startup_retry_next_at.is_some()
+            && p.last_error
+                .as_deref()
+                .is_some_and(|reason| reason.contains("runtime_write:")
+                    && reason.contains("GenerationBusy")
+                    && reason.contains("parser occupied"))
+    })
+    .await;
+    let first_next = next_at_naive(first.startup_retry_next_at.as_deref().unwrap());
+    assert_eq!(first_next, kst(21, 0) + Duration::seconds(backoff_secs(1)));
+    let axum::Json(status) =
+        crate::store_routes::candle_backfill_status(axum::extract::State(state.clone())).await;
+    assert_eq!(status["startup_retry_pending"], serde_json::json!(true));
+    assert_eq!(status["startup_retry_attempts"], serde_json::json!(1));
+    assert_eq!(status["startup_retry_next_at"], serde_json::json!(first.startup_retry_next_at));
+    assert_eq!(status["last_error"], serde_json::json!(first.last_error));
+
+    // Second failure at the first deadline schedules the second slot (+15s).
+    wait_resumer_until(&clock, first_next, &changed);
+    let second = wait_progress(&root, "second transient failure scheduled", |p| {
+        p.startup_retry_pending && p.startup_retry_attempts == 2 && p.startup_retry_next_at.is_some()
+    })
+    .await;
+    let second_next = next_at_naive(second.startup_retry_next_at.as_deref().unwrap());
+    assert_eq!(second_next, first_next + Duration::seconds(backoff_secs(2)));
+
+    // Contention clears: the next retry starts the backfill and resumes done=1 + key.
+    parser.release();
+    wait_resumer_until(&clock, second_next, &changed);
+    let finished = tokio::time::timeout(StdDuration::from_secs(30), async {
+        loop {
+            let progress = current_progress(&root);
+            if !is_running()
+                && !progress.running
+                && !progress.paused_resume_pending
+                && !progress.startup_retry_pending
+                && progress.done == 2
+            {
+                return progress;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("transient startup retry resumed and finished the backfill");
+    assert_eq!(finished.total, 2);
+    assert_eq!(finished.done, 2, "seeded completed key kept and remaining leg added");
+    assert!(finished.completed.contains("krx:000001:D"));
+    assert!(finished.completed.contains("krx:000002:D"));
+    assert_eq!(finished.startup_retry_attempts, 0);
+    assert_eq!(finished.startup_retry_next_at, None);
+    assert_eq!(finished.last_error, None);
+    assert_eq!(retry_spawns.load(Ordering::SeqCst) - retry_before, 2);
+    let axum::Json(status) =
+        crate::store_routes::candle_backfill_status(axum::extract::State(state.clone())).await;
+    assert_eq!(status["startup_retry_pending"], serde_json::json!(false));
+    assert_eq!(status["startup_retry_attempts"], serde_json::json!(0));
+    assert_eq!(status["startup_retry_next_at"], serde_json::Value::Null);
+    collection_gate::begin_shutdown(&root);
+    gateway.server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt144_persistent_generation_busy_stops_at_cap_with_last_error_and_no_spin() {
+    let _serial = crate::test_update_gate::kr().await;
+    wait_backfill_idle().await;
+    let root_dir = temp_data_root("bt144-cap");
+    let root = root_dir.as_str().to_owned();
+    let owner = crate::series_ledger_store::test_owner(&root);
+    let _owner = owner.clone();
+    let state = fixture_engine(&root, None);
+    save_progress(&root, &BackfillProgress {
+        running: false,
+        paused_resume_pending: true,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        started_at: "2026-09-04T00:00:00Z".into(),
+        ..Default::default()
+    });
+    let clock = Arc::new(Mutex::new(kst(21, 0)));
+    let resumer_clock = clock.clone();
+    let retry_spawns = &BT144_BACKFILL_STARTUP_RETRY_SPAWNS;
+    let retry_before = retry_spawns.load(Ordering::SeqCst);
+    let resume_spawns = &BT139_BACKFILL_RESUME_SPAWNS;
+    let resume_before = resume_spawns.load(Ordering::SeqCst);
+    let changed = collection_gate::changed(&root);
+    let parser = ParserHold::new(&owner);
+    spawn_paused_backfill_resumer_with_clock(state.clone(), move || *resumer_clock.lock().unwrap());
+
+    let mut now = kst(21, 0);
+    for attempt in 1..=BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32 {
+        let scheduled = wait_progress(&root, "retry scheduled", |p| {
+            p.startup_retry_pending
+                && p.startup_retry_attempts == attempt
+                && p.startup_retry_next_at.is_some()
+        })
+        .await;
+        let next = next_at_naive(scheduled.startup_retry_next_at.as_deref().unwrap());
+        assert_eq!(next, now + Duration::seconds(backoff_secs(attempt)), "delay slot {attempt}");
+        wait_resumer_until(&clock, next, &changed);
+        now = next;
+    }
+    // The sixth retry failed while still busy: no seventh slot, stop + last_error.
+    let stopped = wait_progress(&root, "retry cap stop", |p| {
+        !p.startup_retry_pending
+            && p.startup_retry_attempts == BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
+            && p.startup_retry_next_at.is_none()
+            && p.last_error
+                .as_deref()
+                .is_some_and(|reason| reason.contains("runtime_write:")
+                    && reason.contains("GenerationBusy"))
+    })
+    .await;
+    wait_backfill_idle().await;
+    let attempts_at_stop = stopped.startup_retry_attempts;
+    let retry_spawns_at_stop = retry_spawns.load(Ordering::SeqCst);
+    assert_eq!(retry_spawns_at_stop - retry_before, 6);
+    assert_eq!(resume_spawns.load(Ordering::SeqCst) - resume_before, 1, "only boot attempt");
+    assert!(stopped.paused_resume_pending, "checkpoint stays resumable (#141)");
+    let axum::Json(status) =
+        crate::store_routes::candle_backfill_status(axum::extract::State(state.clone())).await;
+    assert_eq!(status["startup_retry_pending"], serde_json::json!(false));
+    assert_eq!(status["startup_retry_attempts"], serde_json::json!(6));
+    assert_eq!(status["startup_retry_next_at"], serde_json::Value::Null);
+    assert_eq!(status["last_error"], serde_json::json!(stopped.last_error));
+
+    // Collection events, clock movement, and poll-sized idle time must not spin.
+    for step in 1..=20i64 {
+        *clock.lock().unwrap() = now + Duration::seconds(step * 60);
+        changed.notify_waiters();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    assert_eq!(retry_spawns.load(Ordering::SeqCst), retry_spawns_at_stop, "no retry spin after cap");
+    assert_eq!(
+        resume_spawns.load(Ordering::SeqCst) - resume_before,
+        1,
+        "no resume spin after cap"
+    );
+    let after = current_progress(&root);
+    assert_eq!(after.startup_retry_attempts, attempts_at_stop);
+    assert!(!after.startup_retry_pending);
+    assert!(after.last_error.is_some());
+    parser.release();
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt144_non_transient_startup_failure_stops_immediately_without_retry() {
+    let _serial = crate::test_update_gate::kr().await;
+    wait_backfill_idle().await;
+    let root_dir = temp_data_root("bt144-nontransient");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    let state = fixture_engine(&root, None);
+    // No master/targets: load_target_symbols returns a durable (non-transient) error.
+    save_progress(&root, &BackfillProgress {
+        running: false,
+        paused_resume_pending: true,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        ..Default::default()
+    });
+    let clock = Arc::new(Mutex::new(kst(21, 0)));
+    let resumer_clock = clock.clone();
+    let retry_spawns = &BT144_BACKFILL_STARTUP_RETRY_SPAWNS;
+    let retry_before = retry_spawns.load(Ordering::SeqCst);
+    let resume_spawns = &BT139_BACKFILL_RESUME_SPAWNS;
+    let resume_before = resume_spawns.load(Ordering::SeqCst);
+    let changed = collection_gate::changed(&root);
+    spawn_paused_backfill_resumer_with_clock(state.clone(), move || *resumer_clock.lock().unwrap());
+
+    let failed = wait_progress(&root, "non-transient startup failure", |p| {
+        p.last_error.as_deref().is_some_and(|reason| reason.contains("load_target_symbols:"))
+    })
+    .await;
+    wait_backfill_idle().await;
+    assert!(!failed.startup_retry_pending);
+    assert_eq!(failed.startup_retry_attempts, 0);
+    assert_eq!(failed.startup_retry_next_at, None);
+    assert!(failed.paused_resume_pending);
+    assert_eq!(retry_spawns.load(Ordering::SeqCst) - retry_before, 0);
+    assert_eq!(resume_spawns.load(Ordering::SeqCst) - resume_before, 1);
+
+    for step in 1..=10i64 {
+        *clock.lock().unwrap() = kst(21, 0) + Duration::seconds(step * 30);
+        changed.notify_waiters();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    assert_eq!(retry_spawns.load(Ordering::SeqCst) - retry_before, 0, "no transient retry");
+    assert_eq!(resume_spawns.load(Ordering::SeqCst) - resume_before, 1, "no respawn spin");
+    let axum::Json(status) =
+        crate::store_routes::candle_backfill_status(axum::extract::State(state.clone())).await;
+    assert_eq!(status["startup_retry_pending"], serde_json::json!(false));
+    assert_eq!(status["startup_retry_attempts"], serde_json::json!(0));
+    assert_eq!(status["startup_retry_next_at"], serde_json::Value::Null);
+    assert!(status["last_error"].as_str().is_some_and(|reason| reason.contains("load_target_symbols:")));
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}

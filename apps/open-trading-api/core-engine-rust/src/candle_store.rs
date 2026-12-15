@@ -453,6 +453,17 @@ pub struct BackfillProgress {
     /// finished. The scheduler resumes it once collection is allowed again.
     #[serde(default)]
     pub paused_resume_pending: bool,
+    /// BT #144: a transient startup failure (GenerationBusy/parser occupied) is
+    /// waiting for a bounded resumer retry. Stays true while a retry run is in
+    /// flight; cleared on successful startup, non-transient failure, or cap.
+    #[serde(default)]
+    pub startup_retry_pending: bool,
+    /// BT #144: retries already scheduled for the current startup failure window.
+    #[serde(default)]
+    pub startup_retry_attempts: u32,
+    /// BT #144: KST RFC3339 time of the next scheduled startup retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_retry_next_at: Option<String>,
     /// BT #121: the newest failed leg ("coordinate: reason"), visible through the
     /// API and `_progress.json` instead of only a bare `errors` counter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1609,14 +1620,34 @@ fn save_progress(data_root: &str, progress: &BackfillProgress) {
     *PROGRESS.lock().unwrap() = Some(progress.clone());
 }
 
-/// BT #141: record an immediate startup failure in the checkpoint without
+/// BT #144: bounded retry schedule for transient startup contention.
+/// Attempt 1 waits 5s, then 15s, 45s, ... up to six retries.
+const BACKFILL_STARTUP_RETRY_BACKOFF_SECS: [u64; 6] = [5, 15, 45, 135, 405, 1215];
+
+/// BT #141/#144: record an immediate startup failure in the checkpoint without
 /// touching the resume contract fields (`paused_resume_pending`, `running`,
-/// `completed`, `venues`, `periods`).
-fn record_backfill_startup_error(data_root: &str, reason: &str) {
+/// `completed`, `venues`, `periods`). Transient contention arms the resumer's
+/// bounded retry; any other failure, or a retry beyond the cap, stops at once.
+fn record_backfill_startup_error(data_root: &str, reason: &str, transient: bool) {
     let mut progress = load_progress(data_root);
     progress.last_error = Some(reason.to_string());
+    if transient && progress.startup_retry_attempts < BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32 {
+        progress.startup_retry_pending = true;
+        progress.startup_retry_next_at = None;
+        // Revive a consumed marker as well: the retry state is the source of
+        // truth, and keeping pending set preserves the #141 pause contract.
+        progress.paused_resume_pending = true;
+    } else {
+        progress.startup_retry_pending = false;
+        progress.startup_retry_next_at = None;
+    }
     progress.updated_at = Utc::now().to_rfc3339();
     save_progress(data_root, &progress);
+    if transient {
+        // Wake the resumer immediately so it arms the next backoff slot (or
+        // observes the cap) instead of waiting for the 30s poll tick.
+        collection_gate::changed(data_root).notify_waiters();
+    }
 }
 
 /// Current backfill progress (in-memory, falls back to the on-disk checkpoint).
@@ -1825,18 +1856,21 @@ async fn run_backfill(
     let _ledger_permit = match crate::series_ledger_store::runtime_write(&state.data_root) {
         Ok(permit) => permit,
         Err(error) => {
+            let error = anyhow::Error::new(error);
+            let transient = crate::candle_wal::is_transient_read_contention(&error);
             let reason = format!("runtime_write: {error:#}");
             tracing::warn!("candle writer admission pending: {error}");
-            record_backfill_startup_error(&state.data_root, &reason);
+            record_backfill_startup_error(&state.data_root, &reason, transient);
             return;
         }
     };
     let symbols: Vec<Symbol> = match load_target_symbols(&state.data_root) {
         Ok(loaded) => loaded.symbols,
         Err(error) => {
+            let transient = crate::candle_wal::is_transient_read_contention(&error);
             let reason = format!("load_target_symbols: {error:#}");
             tracing::warn!("candle backfill: collection targets unavailable; skipping this run: {error:#}");
-            record_backfill_startup_error(&state.data_root, &reason);
+            record_backfill_startup_error(&state.data_root, &reason, transient);
             return;
         }
     };
@@ -1857,9 +1891,10 @@ async fn run_backfill(
                     &reseed_finished_for_scope(&reseed, &venues, &periods))
             })();
             if let Err(error) = outcome {
+                let transient = crate::candle_wal::is_transient_read_contention(&error);
                 let reason = format!("reseed: {error:#}");
                 tracing::warn!("candle backfill: reseed finish pending: {error:#}");
-                record_backfill_startup_error(&state.data_root, &reason);
+                record_backfill_startup_error(&state.data_root, &reason, transient);
                 return;
             }
             tracing::info!("candle backfill: reseeding {} newly targeted symbols", reseed.len());
@@ -1939,6 +1974,9 @@ async fn run_backfill(
     }
     progress.running = true;
     progress.paused_resume_pending = false;
+    progress.startup_retry_pending = false;
+    progress.startup_retry_attempts = 0;
+    progress.startup_retry_next_at = None;
     progress.last_error = None;
     progress.periods = periods.clone();
     progress.venues = venues.clone();
@@ -6134,8 +6172,51 @@ static BT139_BACKFILL_RESUME_SPAWNS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
+static BT144_BACKFILL_STARTUP_RETRY_SPAWNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
 fn resume_paused_backfill_if_due(state: &Arc<EngineState>) -> bool {
     resume_paused_backfill_if_due_mode(state, true, true)
+}
+
+/// BT #144: render the retry deadline from the resumer's deterministic KST clock.
+fn startup_retry_next_at_string(
+    now: chrono::NaiveDateTime,
+    delay_secs: u64,
+) -> String {
+    let next = now + Duration::seconds(delay_secs as i64);
+    format!("{}+09:00", next.format("%Y-%m-%dT%H:%M:%S"))
+}
+
+/// BT #144: parse the persisted retry deadline back to the resumer's KST clock.
+fn startup_retry_next_at_naive(value: &str) -> Option<chrono::NaiveDateTime> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|at| at.with_timezone(&crate::util::kst_offset()).naive_local())
+}
+
+fn spawn_backfill_startup_retry(
+    state: &Arc<EngineState>,
+    progress: &BackfillProgress,
+) -> bool {
+    let (venues, periods) = if progress.venues.is_empty() || progress.periods.is_empty() {
+        (parse_venues("krx,nxt"), parse_periods_arg(None))
+    } else {
+        (progress.venues.clone(), progress.periods.clone())
+    };
+    let started = spawn_backfill(
+        state.clone(),
+        venues,
+        periods,
+        resumed_backfill_throttle_ms(progress.throttle_ms),
+        false,
+    );
+    #[cfg(test)]
+    if started {
+        BT144_BACKFILL_STARTUP_RETRY_SPAWNS.fetch_add(1, Ordering::SeqCst);
+    }
+    started
 }
 
 /// `include_running`: also continue a checkpoint that merely says `running` (a run a
@@ -6159,6 +6240,11 @@ fn resume_paused_backfill_if_due_mode(
         return false;
     }
     let progress = current_progress(&state.data_root);
+    // BT #144: while a transient startup retry is scheduled/in flight, the
+    // resumer's retry state machine owns the next spawn (and its due time).
+    if progress.startup_retry_pending {
+        return false;
+    }
     let resume_running = include_running && progress.running;
     let resume_paused = allow_paused_resume && progress.paused_resume_pending;
     if !(resume_paused || resume_running) {
@@ -6229,24 +6315,120 @@ where
                     allow_paused_resume_on_unpaused = true;
                 }
             }
-            let started = resume_paused_backfill_if_due_mode(
-                &state,
-                check_interrupted,
-                allow_paused_resume_on_unpaused,
-            );
-            if started {
-                allow_paused_resume_on_unpaused = false;
-                tracing::info!("candle backfill: collectors resumed; continuing the paused backfill");
+            let mut retry_wait = None;
+            let retry_controls = {
+                let progress = current_progress(&state.data_root);
+                if progress.startup_retry_pending {
+                    // BT #144: transient startup contention — bounded backoff,
+                    // deterministic clock, no respawn until the deadline.
+                    if !collection_gate::paused(&state.data_root)
+                        && !collection_gate::is_shutting_down(&state.data_root)
+                        && !is_running()
+                    {
+                        let now = kst_now();
+                        let next_at = progress
+                            .startup_retry_next_at
+                            .as_deref()
+                            .and_then(startup_retry_next_at_naive);
+                        match next_at {
+                            None => {
+                                if progress.startup_retry_attempts
+                                    >= BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
+                                {
+                                    let mut exhausted = load_progress(&state.data_root);
+                                    exhausted.startup_retry_pending = false;
+                                    exhausted.startup_retry_next_at = None;
+                                    exhausted.updated_at = Utc::now().to_rfc3339();
+                                    save_progress(&state.data_root, &exhausted);
+                                    tracing::warn!(
+                                        attempts = progress.startup_retry_attempts,
+                                        "candle backfill: startup retry cap reached; stopping"
+                                    );
+                                } else {
+                                    let attempt = progress.startup_retry_attempts + 1;
+                                    let delay_secs = BACKFILL_STARTUP_RETRY_BACKOFF_SECS
+                                        [(attempt - 1) as usize];
+                                    let mut scheduled = load_progress(&state.data_root);
+                                    scheduled.startup_retry_pending = true;
+                                    scheduled.startup_retry_attempts = attempt;
+                                    scheduled.startup_retry_next_at = Some(
+                                        startup_retry_next_at_string(now, delay_secs),
+                                    );
+                                    scheduled.updated_at = Utc::now().to_rfc3339();
+                                    save_progress(&state.data_root, &scheduled);
+                                    tracing::warn!(
+                                        attempt,
+                                        delay_secs,
+                                        "candle backfill: transient startup failure; retry scheduled"
+                                    );
+                                    retry_wait = Some(std::time::Duration::from_secs(
+                                        delay_secs.min(PAUSED_BACKFILL_POLL_SECS),
+                                    ));
+                                }
+                            }
+                            Some(at) if at <= now => {
+                                let mut firing = load_progress(&state.data_root);
+                                firing.startup_retry_next_at = None;
+                                firing.updated_at = Utc::now().to_rfc3339();
+                                save_progress(&state.data_root, &firing);
+                                if spawn_backfill_startup_retry(&state, &firing) {
+                                    tracing::info!(
+                                        attempt = firing.startup_retry_attempts,
+                                        "candle backfill: retrying transient startup failure"
+                                    );
+                                } else if !collection_gate::paused(&state.data_root)
+                                    && !collection_gate::is_shutting_down(&state.data_root)
+                                {
+                                    // Lost the spawn race (another worker owns
+                                    // RUNNING): keep the same retry slot armed.
+                                    let mut restore = load_progress(&state.data_root);
+                                    restore.startup_retry_next_at = Some(
+                                        startup_retry_next_at_string(now, 0),
+                                    );
+                                    restore.updated_at = Utc::now().to_rfc3339();
+                                    save_progress(&state.data_root, &restore);
+                                }
+                            }
+                            Some(at) => {
+                                retry_wait = (at - now).to_std().ok().map(|wait| {
+                                    wait.min(std::time::Duration::from_secs(
+                                        PAUSED_BACKFILL_POLL_SECS,
+                                    ))
+                                });
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if !retry_controls {
+                let started = resume_paused_backfill_if_due_mode(
+                    &state,
+                    check_interrupted,
+                    allow_paused_resume_on_unpaused,
+                );
+                if started {
+                    allow_paused_resume_on_unpaused = false;
+                    tracing::info!("candle backfill: collectors resumed; continuing the paused backfill");
+                }
             }
             if !is_running() {
                 let progress = current_progress(&state.data_root);
-                if !progress.paused_resume_pending && !progress.running {
+                if !progress.startup_retry_pending
+                    && !progress.paused_resume_pending
+                    && !progress.running
+                {
                     allow_paused_resume_on_unpaused = true;
                 }
             }
+            let sleep_for = retry_wait.unwrap_or(std::time::Duration::from_secs(
+                PAUSED_BACKFILL_POLL_SECS,
+            ));
             tokio::select! {
                 _ = &mut notified => {}
-                _ = tokio::time::sleep(std::time::Duration::from_secs(PAUSED_BACKFILL_POLL_SECS)) => {}
+                _ = tokio::time::sleep(sleep_for) => {}
             }
         }
     });
@@ -6640,6 +6822,7 @@ mod update_checkpoint_tests {
     mod bt68_throughput;
     mod bt131_takeover_boundary;
     mod bt139_boot_paused_resume;
+    mod bt144_backfill_start_retry;
     mod cal0c_target;
     mod cal0h_periods;
     mod fire_loss;
