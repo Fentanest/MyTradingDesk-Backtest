@@ -131,7 +131,7 @@ pub(crate) fn identity_cleanup_replace(
         RuntimeWritePermit::New(p) => ensure_new_wal_ready(p, root, &c)?,
     }
     if file_sha(path)?.as_deref() == Some(after) {
-        anyhow::ensure!(is_committed(root, &c), "cleanup recovered without receipt");
+        anyhow::ensure!(is_committed(root, &c)?, "cleanup recovered without receipt");
         return Ok(());
     }
     anyhow::ensure!(

@@ -537,7 +537,7 @@ fn boot_audit_b1_durable_marker_crash_restart_and_coordinate_isolation() {
     );
     assert!(!candle_wal::readable(&data.path().join(c)));
     assert!(crate::candle_csv::read(&data.path().join(c)).is_err());
-    assert!(!candle_wal::is_committed(data.path().to_str().unwrap(), c));
+    assert!(!candle_wal::is_committed(data.path().to_str().unwrap(), c).unwrap());
     let before = tree_bytes(data.path());
     assert!(commit(&data, &restarted, c, &input).is_err());
     assert_eq!(tree_bytes(data.path()), before);
@@ -545,7 +545,7 @@ fn boot_audit_b1_durable_marker_crash_restart_and_coordinate_isolation() {
     assert!(candle_wal::is_committed(
         data.path().to_str().unwrap(),
         other
-    ));
+    ).unwrap());
     assert_eq!(wf2_startup(&restarted).readiness()["ready"], true);
 }
 

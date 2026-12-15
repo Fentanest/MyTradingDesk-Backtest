@@ -61,7 +61,7 @@ async fn tr1_dry_run_apply_hashes_all_periods_and_calendar_recovery() {
             format!("{OLD}{NOW}").as_bytes()
         );
         assert_eq!(fs::read(dir.join("rejected.csv")).unwrap(), OLD.as_bytes());
-        assert!(crate::candle_wal::is_committed(&root, &f.coordinate));
+        assert!(crate::candle_wal::is_committed(&root, &f.coordinate).unwrap());
     }
     assert_eq!(fs::read(same_company).unwrap(), same_company_before);
     // Existing updater/UC-3 merge entry now projects normally, even if the
@@ -148,7 +148,7 @@ async fn tr1_interrupt_before_and_after_wal_commit_resumes_archived_plan() {
             assert!(crate::candle_wal::is_committed(
                 &root,
                 &p.files[0].coordinate
-            ));
+            ).unwrap());
         }
     }
 }

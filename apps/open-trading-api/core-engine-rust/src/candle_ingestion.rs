@@ -2979,7 +2979,7 @@ fn coverage_audit(data_root: &str, request: &IngestionRequest) -> Result<Coverag
             })
             .all(|r| r.source != "legacy_unattributed")
         && crate::candle_provenance::verify(data_root, &coordinate, &stored).is_ok()
-        && crate::candle_wal::is_committed(data_root, &coordinate);
+        && crate::candle_wal::is_committed(data_root, &coordinate)?;
     let rows = stored.into_iter().map(|r| r.candle).collect::<Vec<_>>();
     let first = rows.first().map(|row| row.ts);
     let last = rows.last().map(|row| row.ts);
@@ -5958,7 +5958,7 @@ pub(crate) fn apply_us_index_after_hours_cleanup(
             drop(permit);
             crate::candle_wal::check_readable(&path)?;
             anyhow::ensure!(
-                crate::candle_wal::is_committed(root_str, &target.coordinate),
+                crate::candle_wal::is_committed(root_str, &target.coordinate)?,
                 "D545 cleanup commit not settled: {}",
                 target.coordinate
             );
@@ -12525,7 +12525,7 @@ mod tests {
             );
             let path = root_path.join(coordinate);
             crate::candle_wal::check_readable(&path).unwrap();
-            assert!(crate::candle_wal::is_committed(&root, coordinate));
+            assert!(crate::candle_wal::is_committed(&root, coordinate).unwrap());
             let stored = crate::candle_csv::read(&path).unwrap();
             assert_eq!(stored.len(), kept_rows);
             let minutes = crate::index_minute_session::timeframe_minutes(timeframe).unwrap();

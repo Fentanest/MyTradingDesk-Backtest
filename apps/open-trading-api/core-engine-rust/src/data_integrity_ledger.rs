@@ -2626,7 +2626,7 @@ fn scan_series_file(
         &data_root.to_string_lossy(),
         &file.store_ref,
         lease,
-    );
+    )?;
     for line in tail.lines() {
         let Some((date, volume, row_hash)) = parse_series_line(line, &file.key)? else {
             continue;

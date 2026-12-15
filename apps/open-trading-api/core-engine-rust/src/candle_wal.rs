@@ -591,13 +591,13 @@ pub(crate) fn collection_committed(root: &str, path: &Path, intent: &str) -> Res
         return Ok(false);
     }
     let c = coordinate(root, path)?;
-    let Ok(owner) = StoreHandle::for_registered_root(Path::new(root)) else {
+    let Some(owner) = probe_owner(root, &c)? else {
         return Ok(false);
     };
     // A parser-occupied view must surface as GenerationBusy after the bounded
     // retry; `is_committed` would swallow it into a false "not committed".
     let view = open_read_view_with_retry(&owner)?;
-    if !committed_in_view(root, &c, &view) {
+    if !committed_in_view(root, &c, &view)? {
         return Ok(false);
     }
     let mut last = None;
@@ -2122,22 +2122,32 @@ fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: Recov
     Ok(())
 }
 
+fn probe_owner(root: &str, c: &str) -> Result<Option<std::sync::Arc<StoreHandle>>> {
+    match StoreHandle::for_registered_root(Path::new(root)) {
+        Ok(owner) => Ok(Some(owner)),
+        Err(e) if e.kind == ErrorKind::OwnerMismatch && e.detail == "root is not registered" => {
+            Ok(None)
+        }
+        Err(e) if e.is_not_found() && !wal_path(root, c).try_exists()? => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
 /// Read-only status probe: never truncate a frame while a writer may append it.
-pub fn is_committed(root: &str, c: &str) -> bool {
-    let Ok(owner) = StoreHandle::for_registered_root(Path::new(root)) else {
-        return false;
+pub fn is_committed(root: &str, c: &str) -> Result<bool> {
+    let Some(owner) = probe_owner(root, c)? else {
+        return Ok(false);
     };
-    let Ok(view) = owner.try_read_view() else {
-        return false;
-    };
+    let view = open_read_view_with_retry(&owner)?;
     committed_in_view(root, c, &view)
 }
-fn committed_in_view(root: &str, c: &str, view: &ReadView) -> bool {
+fn committed_in_view(root: &str, c: &str, view: &ReadView) -> Result<bool> {
     match view.selection() {
-        StoreSelection::New => matches!(
-            new_projection(root, c, view),
-            Ok(ProjectionCheck::Satisfied)
-        ),
+        StoreSelection::New => match new_projection(root, c, view)? {
+            ProjectionCheck::Satisfied => Ok(true),
+            ProjectionCheck::MissingOrStaleReceipt
+            | ProjectionCheck::EvidenceConflict
+            | ProjectionCheck::StorageUnavailable => Ok(false),
+        },
         StoreSelection::Legacy | StoreSelection::NoStore => legacy_is_committed(root, c),
     }
 }
@@ -2146,12 +2156,15 @@ pub(crate) fn is_committed_under_exclusive(
     root: &str,
     c: &str,
     lease: &crate::series_ledger_store::ExclusiveLease,
-) -> bool {
-    lease.check_root(Path::new(root)).is_ok() && legacy_is_committed(root, c)
+) -> Result<bool> {
+    lease.check_root(Path::new(root))?;
+    legacy_is_committed(root, c)
 }
-fn legacy_is_committed(root: &str, c: &str) -> bool {
-    let Ok(bytes) = fs::read(wal_path(root, c)) else {
-        return false;
+fn legacy_is_committed(root: &str, c: &str) -> Result<bool> {
+    let bytes = match fs::read(wal_path(root, c)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
     };
     let mut at = 0;
     let mut prepared = String::new();
@@ -2174,7 +2187,7 @@ fn legacy_is_committed(root: &str, c: &str) -> bool {
         }
         at = next;
     }
-    committed && applied
+    Ok(committed && applied)
 }
 
 /// Read-only binding for the reimport receipt. An intent may survive a crash
@@ -3565,14 +3578,14 @@ mod tests {
             let _csv = lock.try_lock().unwrap();
             assert_eq!(merge(&permit, &root, &path, rows, "D", MergeMode::Upsert).unwrap(), 2);
             assert_eq!(crate::candle_csv::read(&path).unwrap()[1].candle, next);
-            assert!(is_committed(&root, &coordinate(&root, &path).unwrap()));
+            assert!(is_committed(&root, &coordinate(&root, &path).unwrap()).unwrap());
         } else if stage <= 3 {
             assert_eq!(fs::read_to_string(&path).unwrap(), old);
             if stage == 3 {
                 check_readable(&path).unwrap();
                 let queue = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
                 assert_eq!(queue.snapshot().len(), 1);
-                assert!(!is_committed(&root, &coordinate(&root, &path).unwrap()));
+                assert!(!is_committed(&root, &coordinate(&root, &path).unwrap()).unwrap());
             }
         } else {
             let rows = crate::candle_csv::read(&path).unwrap();
@@ -3584,7 +3597,7 @@ mod tests {
             let before = fs::read(&ledger).unwrap();
             recover_all(&root).unwrap();
             assert_eq!(fs::read(ledger).unwrap(), before);
-            assert!(is_committed(&root, &coordinate(&root, &path).unwrap()));
+            assert!(is_committed(&root, &coordinate(&root, &path).unwrap()).unwrap());
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -3785,6 +3798,105 @@ mod tests {
         assert!(is_generation_busy(&error) && !format!("{error:#}").contains("recovery_conflict"), "{error:#}");
         assert!(waited >= std::time::Duration::from_millis(70), "{waited:?}");
         assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bt140_is_committed_absorbs_transient_busy_and_propagates_held_busy_and_io_errors() {
+        let root_dir = root("bt140-is-committed");
+        let root = root_dir.as_str().to_owned();
+        let owner = crate::series_ledger_store::test_owner(&root);
+        let us_path = Path::new(&root).join("candle-store/us/D/005930.csv");
+        let us_c = coordinate(&root, &us_path).unwrap();
+        let rows = proof_rows(&root, &us_path, "ls", &[candle(DAY, 100.0)]);
+        collection_scope("bt140".into(), async {
+            merge(
+                &crate::series_ledger_store::legacy_write(&root).unwrap(),
+                &root,
+                &us_path,
+                rows,
+                "D",
+                MergeMode::Upsert,
+            )
+        })
+        .await
+        .unwrap();
+        // Same Barrier + Condvar hold as bt135: the holder signals occupancy
+        // and waits for an explicit release (or its own timeout).
+        type Release = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+        let hold_parser = |timeout_ms: u64| -> (Release, std::thread::JoinHandle<()>) {
+            let owner = owner.clone();
+            let release: Release = Default::default();
+            let held = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let thread = std::thread::spawn({
+                let (release, held) = (release.clone(), held.clone());
+                move || {
+                    let _parse = owner.parse.lock().unwrap();
+                    held.wait();
+                    let (flag, cvar) = &*release;
+                    let _ = cvar
+                        .wait_timeout_while(
+                            flag.lock().unwrap(),
+                            std::time::Duration::from_millis(timeout_ms),
+                            |released| !*released,
+                        )
+                        .unwrap();
+                }
+            });
+            held.wait();
+            (release, thread)
+        };
+        // (a) transient occupancy shorter than the backoff is absorbed.
+        *owner.root_cache.lock().unwrap() = None;
+        let (_release, thread) = hold_parser(15);
+        assert!(is_committed(&root, &us_c).unwrap());
+        thread.join().unwrap();
+        // (b) occupancy beyond the whole backoff fails closed, finitely.
+        *owner.root_cache.lock().unwrap() = None;
+        let (release, thread) = hold_parser(10_000);
+        let started = Instant::now();
+        let error = is_committed(&root, &us_c).unwrap_err();
+        let waited = started.elapsed();
+        assert_eq!(error.to_string(), "GenerationBusy: parser occupied", "{error:#}");
+        assert!(is_generation_busy(&error), "{error:#}");
+        assert!(waited >= std::time::Duration::from_millis(70), "{waited:?}");
+        assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
+        // (c) the production caller propagates the same busy error instead of
+        // misclassifying it as an uncommitted target while the parser is held.
+        *owner.root_cache.lock().unwrap() = None;
+        let caller_error = crate::us_candle_store::committed_target_proofs(
+            &root,
+            "D",
+            "005930",
+            "2026-09-01",
+        )
+        .unwrap_err();
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        thread.join().unwrap();
+        assert!(is_generation_busy(&caller_error), "{caller_error:#}");
+        assert!(
+            !format!("{caller_error:#}").contains("target WAL not committed/applied"),
+            "{caller_error:#}"
+        );
+        // (d) absent owner/WAL is Ok(false); unreadable legacy WAL is an error.
+        let unregistered = crate::test_temp::TestTempDir::new("n7d-bt140-unregistered");
+        assert!(!is_committed(
+            unregistered.as_str(),
+            "candle-store/krx/D/005930.csv"
+        )
+        .unwrap());
+        let missing = "candle-store/krx/D/000660.csv";
+        assert!(!is_committed(&root, missing).unwrap());
+        let wal_dir = wal_path(&root, missing);
+        fs::create_dir_all(&wal_dir).unwrap();
+        let io_error = is_committed(&root, missing).unwrap_err();
+        assert!(
+            io_error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() != std::io::ErrorKind::NotFound),
+            "{io_error:#}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

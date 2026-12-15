@@ -42,7 +42,7 @@ SECRET_IN_ENV_EXAMPLE = {
     "KIS_PROD_SEC_1", "KIS_PROD_SEC_2", "KIS_PROD_SEC_3",
     "LS_PROD_APP_1", "LS_PROD_APP_2", "LS_PROD_APP_3",
     "LS_PROD_SEC_1", "LS_PROD_SEC_2", "LS_PROD_SEC_3",
-    "NEXT_PUBLIC_WTS_URL", "SEC_API_USER_AGENT",
+    "NEXT_PUBLIC_WTS_URL", "NXT_ARCHIVE_CONTACT", "SEC_API_USER_AGENT",
 }
 
 # WTS 쪽 키 이름(교차 보호)과 미지 키: 모두 기본 비밀이어야 한다.
@@ -67,7 +67,7 @@ def test_env_example_classification_table_is_exact():
     expected = {k: "non-secret" for k in NON_SECRET_IN_ENV_EXAMPLE}
     expected.update({k: "secret" for k in SECRET_IN_ENV_EXAMPLE})
     assert got == expected
-    assert (len(NON_SECRET_IN_ENV_EXAMPLE), len(SECRET_IN_ENV_EXAMPLE)) == (67, 15)
+    assert (len(NON_SECRET_IN_ENV_EXAMPLE), len(SECRET_IN_ENV_EXAMPLE)) == (67, 16)
     for key, kind in expected.items():
         single = run(["--classify-key", key])
         assert (single.returncode, single.stdout.strip()) == (0, kind), key

@@ -66,7 +66,17 @@ BASE = "https://www.nextrade.co.kr"
 LIST_URL = BASE + "/brdinfoTime/brdinfoTimeList.do"
 DAYS_URL = BASE + "/dailyInfo/dailyInfoList.do"
 REFERER = BASE + "/menu/transactionStatusDaily/menuList.do"
-UA = "mytradingdesk-archiver/1.0 (NXT daily OHLCV archive; contact choiks0515@gmail.com)"
+DEFAULT_UA = "mytradingdesk-archiver/1.0 (NXT daily OHLCV archive)"
+
+
+def build_user_agent(contact: str | None = None) -> str:
+    value = (os.environ.get("NXT_ARCHIVE_CONTACT", "") if contact is None else contact).strip()
+    if value:
+        return f"mytradingdesk-archiver/1.0 (NXT daily OHLCV archive; contact {value})"
+    return DEFAULT_UA
+
+
+UA = build_user_agent()
 
 DEFAULT_OUT = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
