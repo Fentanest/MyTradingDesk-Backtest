@@ -85,6 +85,7 @@ fn spec(period: &str, start: &str, target: &str) -> RunSpec {
             code: "005930".into(),
             start: start.into(),
             target: target.into(),
+            path: None,
         }],
     }
 }
@@ -1878,4 +1879,25 @@ async fn degate_reimport_us_without_calendar_stop_resume_apply_preserves_values(
         println!("US {period}: calls={} backup={} WAL={:?}; stop/resume and reconciliation verified",m.calls,receipt.backup_sha256.as_deref().unwrap(),receipt.wal_tx);
         server.abort();
     }
+}
+
+#[test]
+fn bt156_coordinate_path_additively_resolves_by_id_one_minute_locator() {
+    let key = crate::us_ticker_identity::UsSecurityKey::issue(
+        "AAPL", "NAS", Some("0000320193"), None, None, 1,
+    )
+    .unwrap();
+    let by_id = format!("candle-store/us/by-id/1m/{}.csv", key.as_str());
+    let coordinate = Coordinate {
+        venue: "us".into(),
+        period: "1m".into(),
+        code: "AAPL".into(),
+        start: "20261030".into(),
+        target: "20261030".into(),
+        path: Some(by_id.clone()),
+    };
+    assert!(coordinate.supported());
+    assert_eq!(coordinate.path(), by_id);
+    let legacy = Coordinate { path: None, ..coordinate };
+    assert_eq!(legacy.path(), "candle-store/us/1m/AAPL.csv");
 }

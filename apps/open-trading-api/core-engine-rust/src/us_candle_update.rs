@@ -4509,14 +4509,14 @@ mod tests {
     // update_symbol_period → merge_write_for_symbol → WAL Upsert)로 확인한다.
     // 수리 후에는 이 시험의 기대를 basis_mismatch 거절·파일 불변·basis_change
     // 기록(다시 받기 목록)으로 뒤집는다.
-    fn bt154_row(date: &str, close: f64) -> Value {
+    pub(super) fn bt154_row(date: &str, close: f64) -> Value {
         serde_json::json!({
             "date": date, "open": close, "high": close + 1.0, "low": close - 1.0,
             "close": close, "volume": 10.0
         })
     }
 
-    async fn bt154_mock_ls(
+    pub(super) async fn bt154_mock_ls(
         rows: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
     ) -> (
         String,
@@ -4541,7 +4541,7 @@ mod tests {
                         axum::Json(serde_json::json!({
                             "status":200,
                             "headers":{"tr_cont":"N"},
-                            "payload":{"rsp_cd":"00000","g3204OutBlock":{},"g3204OutBlock1":rows},
+                            "payload":{"rsp_cd":"00000","g3204OutBlock":{"cts_date":"99999999","cts_info":"999999","s_time":"093000","e_time":"160000"},"g3204OutBlock1":rows},
                             "sent_at":"2026-12-15T00:00:00Z",
                             "attempts":1,"result":"success","outcome_unknown":false
                         }))
@@ -4773,3 +4773,114 @@ mod b33b_s2c_tests;
 #[cfg(test)]
 #[path = "us_candle_store/cal0k_tests.rs"]
 mod cal0k_tests;
+#[cfg(test)]
+mod bt156_tests {
+    use super::tests::{bt154_mock_ls, bt154_row};
+    use super::*;
+    use chrono::{NaiveDate, Utc};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn bt154_u10_by_id_d_collect_and_apply_uses_physical_by_id_path() {
+        use crate::candle_store::kis_reimport::{Coordinate, RunSpec};
+        let base = crate::test_temp::TestTempDir::new("bt154-u10-byid");
+        let root_path = base.join("core");
+        std::fs::create_dir_all(&root_path).unwrap();
+        let root = root_path.to_str().unwrap().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::us_ticker_identity::coords::initialize_by_id_layout(&root, "generation-1").unwrap();
+        crate::collection_targets::test_admit(&root, &[], &["C00"]);
+        let catalog = Path::new(&root).join("shared/catalog/us/symbols.json");
+        std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        std::fs::write(
+            &catalog,
+            r#"[{"symbol":"C00","exchcd":"82","exchange":"NAS","source":["master"],"active":true}]"#,
+        )
+        .unwrap();
+        let observed = crate::us_ticker_identity::coords::register_or_observe_symbol(
+            &root,
+            "C00",
+            "NAS",
+            Some("0000000001"),
+            None,
+            None,
+            Utc::now(),
+        )
+        .unwrap();
+        let key = observed.security_key().clone();
+        let rel = format!("candle-store/us/by-id/D/{}.csv", key.as_str());
+        let by_id_path = Path::new(&root).join(&rel);
+        std::fs::create_dir_all(by_id_path.parent().unwrap()).unwrap();
+        let old = format!(
+            "{},100,100,100,100,10\n{},100,100,100,100,10\n",
+            bt154_row("20260903", 100.0)["date"]
+                .as_str()
+                .map(|_| NaiveDate::from_ymd_opt(2026, 9, 3).unwrap().and_hms_opt(0,0,0).unwrap().and_utc().timestamp())
+                .unwrap(),
+            NaiveDate::from_ymd_opt(2026, 9, 4).unwrap().and_hms_opt(0,0,0).unwrap().and_utc().timestamp(),
+        );
+        std::fs::write(&by_id_path, &old).unwrap();
+        let rows = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            bt154_row("20260903", 99.0),
+            bt154_row("20260904", 99.0),
+        ]));
+        let (url, _seen, server) = bt154_mock_ls(rows).await;
+        let ls = crate::ls_rest::LsAuth::test_fixture_at(&url);
+        let staging = base.join("kis-reimport");
+        std::fs::create_dir_all(&staging).unwrap();
+        let spec = RunSpec {
+            run_id: "byid-u10-d".into(),
+            code_version: "bt154-test".into(),
+            coordinates: vec![Coordinate {
+                venue: "us".into(),
+                period: "D".into(),
+                code: "C00".into(),
+                start: "20260901".into(),
+                target: "20260904".into(),
+                path: Some(rel.clone()),
+            }],
+            row_exception_approval: None,
+            badrow_policy: None,
+        };
+        let manifest = crate::candle_store::kis_reimport::collect_with_ls(
+            &staging,
+            Path::new(&root),
+            "http://127.0.0.1:1",
+            &spec,
+            Some(&ls),
+        )
+        .await
+        .unwrap();
+        let candidate = &manifest.candidates[0];
+        assert!(
+            candidate.comparison.eligible,
+            "{:?} {:?}",
+            candidate.comparison.reasons,
+            candidate.failure_detail
+        );
+        assert_eq!(candidate.coordinate.path(), rel);
+        let receipt = crate::candle_store::kis_reimport::apply_coordinate(
+            &staging,
+            Path::new(&root),
+            &spec,
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.projection, "applied", "{:?}", receipt.error);
+        assert_eq!(
+            std::fs::read(staging.join("byid-u10-d/applications/0/canonical.csv")).unwrap(),
+            old.as_bytes()
+        );
+        let after = crate::candle_csv::read(&by_id_path).unwrap();
+        assert_eq!(
+            after.iter().map(|r| r.candle.close).collect::<Vec<_>>(),
+            vec![99.0, 99.0]
+        );
+        assert!(!Path::new(&root).join("candle-store/us/D/C00.csv").exists());
+        server.abort();
+        let _ = server.await;
+    }
+
+}

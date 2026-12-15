@@ -38,6 +38,10 @@ pub(crate) struct Coordinate {
     /// Inclusive YYYYMMDD, resolved by the caller to the last confirmed period.
     /// This function does not authorize a forming period as confirmed.
     pub target: String,
+    /// Physical canonical CSV path (US by-id coordinates); absent keeps the
+    /// historical derived legacy path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 impl Coordinate {
@@ -57,7 +61,10 @@ impl Coordinate {
             || (self.venue == "index/krx" && self.period == "D"
                 && crate::candle_ingestion_fetch::kis_index_code(&self.code).is_ok())
     }
-    fn path(&self) -> String {
+    pub(crate) fn path(&self) -> String {
+        if let Some(path) = &self.path {
+            return path.clone();
+        }
         format!(
             "candle-store/{}/{}/{}.csv",
             self.venue, self.period, self.code
@@ -763,6 +770,19 @@ pub(crate) async fn collect(staging_parent: &Path, canonical_root: &Path, gatewa
         Some(crate::ls_rest::LsAuth::from_env(reqwest::Client::new()).context("LS ingestion principal unavailable")?)
     } else { None };
     collect_sources(staging_parent, canonical_root, gateway_url, spec, ls.as_ref()).await
+}
+
+/// Same U10 engine with the caller-owned LS principal (automatic queue reuse).
+pub(crate) async fn collect_with_ls(
+    staging_parent: &Path,
+    canonical_root: &Path,
+    gateway_url: &str,
+    spec: &RunSpec,
+    ls: Option<&crate::ls_rest::LsAuth>,
+) -> Result<Manifest> {
+    require_daily(&spec.coordinates)?;
+    require_targets(canonical_root, &spec.coordinates)?;
+    collect_sources(staging_parent, canonical_root, gateway_url, spec, ls).await
 }
 
 // Private engine retained for historical artifact/recovery regression fixtures.
