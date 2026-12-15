@@ -819,6 +819,8 @@ def test_compose_keeps_quantconnect_lean_and_go_rust_boundaries():
     assert core_engine_env["SEC_RECOVERY_FILE_GID"] == "${SEC_RECOVERY_FILE_GID:-1000}"
     assert "SEC_API_USER_AGENT" not in gateway_env
     assert "SEC_API_USER_AGENT" not in lean_env
+    # D547: NXT archiver reads optional contact from env rather than hardcoding a personal email.
+    assert services["nxt-archiver"]["environment"]["NXT_ARCHIVE_CONTACT"] == "${NXT_ARCHIVE_CONTACT:-}"
     # 단일 진입 계약: 웹 트래픽은 web-gateway(8080) 하위 경로만 쓴다. UI·피드·
     # 스크리너의 host publish는 폐기됐고, 게이트웨이/엔진/저장소는 호스트 진단
     # 전용 127.0.0.1 바인딩으로만 남는다(LAN 노출 금지).

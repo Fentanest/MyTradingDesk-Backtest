@@ -92,6 +92,8 @@ EXPECTED_KEYS = (
     'N1_RECONCILE_MAX_WALL_SECONDS',
     'NEXT_PUBLIC_WTS_URL',
     'NXT_ARCHIVER_DATA_DIR',
+    # D547: optional NXT archiver User-Agent contact; empty means no contact.
+    'NXT_ARCHIVE_CONTACT',
     'OPERATIONS_DATA_DIR',
     'RUST_LOG',
     'SEC_API_USER_AGENT',

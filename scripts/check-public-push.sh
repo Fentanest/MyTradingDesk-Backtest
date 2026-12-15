@@ -4,6 +4,8 @@
 # 이 저장소는 공개다. push 하려는 커밋 범위(기본: origin/main..HEAD)의 추가·삭제 줄과
 # 커밋 메시지에 로컬 설정(.env 등)의 실제 비밀값·계좌번호·HTS ID 가 들어 있거나,
 # 추가 줄·커밋 메시지에 호스트 홈 경로 표기가 들어 있으면 실패한다.
+# 또한 로컬 설정의 모든 값에서 뽑은 이메일 주소(.env.example 공개 기본값 제외)가
+# 추가 줄(+) 또는 커밋 메시지에 들어 있으면 실패한다(기존 공개 이력에서 지우는 줄(-)은 허용).
 # 값은 메모리에서만 쓰고 화면에는 키 이름·커밋·경로만 찍는다(값·일부도 출력하지 않음).
 #
 # 사용: scripts/check-public-push.sh [기준=origin/main] [대상=HEAD]
@@ -108,15 +110,48 @@ fi
 declare -A secret=()
 declare -A example_loaded=()
 declare -A example_val=()
-load_example() { # 파일 경로 — 키\0값 을 example_val["경로|키"] 로 적재
-  local ex="$1" line
+declare -A example_email=()
+email_keys=()
+email_vals=()
+declare -A email_seen=()
+email_regex='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+load_example() { # 파일 경로 — 키\0값 과 공개 기본 이메일을 적재
+  local ex="$1" line ex_em
   [ -n "${example_loaded[$ex]:-}" ] && return 0
   example_loaded["$ex"]=1
   [ -f "$ex" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     parse_env_line "$line" 0 || continue
     example_val["$ex|$PK"]="$PV"
+    while IFS= read -r ex_em; do
+      [ -n "$ex_em" ] && example_email["$ex|${ex_em,,}"]=1
+    done < <(grep -oE "$email_regex" <<<"$PV" || true)
   done < "$ex"
+}
+is_example_email() { # email source-file
+  local em_lc="${1,,}" src="${2:-}" ex
+  for ex in "$root/.env.example" "${src%/*}/.env.example"; do
+    load_example "$ex"
+    [ -n "${example_email["$ex|$em_lc"]:-}" ] && return 0
+  done
+  return 1
+}
+add_email_needle() { # label value
+  local k="$1" v="$2" v_lc="${2,,}"
+  [ -n "$v" ] || return 0
+  if [ -z "${email_seen[$v_lc]+x}" ]; then
+    email_seen["$v_lc"]=1
+    email_keys+=("$k")
+    email_vals+=("$v")
+  fi
+}
+mark_emails() { # key value source-file — 키 이름과 상관없이 값 안의 이메일을 추출
+  local k="$1" v="$2" src="${3:-}" em
+  while IFS= read -r em; do
+    [ -n "$em" ] || continue
+    is_example_email "$em" "$src" && continue
+    add_email_needle "${k}(이메일)" "$em"
+  done < <(grep -oE "$email_regex" <<<"$v" || true)
 }
 mark() { # key value source-file (value 는 이미 따옴표 제거됨)
   local k="$1" v="$2" src="${3:-}"
@@ -129,6 +164,12 @@ mark() { # key value source-file (value 는 이미 따옴표 제거됨)
     load_example "$ex"
     [ "${example_val["$ex|$k"]-__unset__}" = "$v" ] && return 0
   done
+  # 이메일을 포함한 비밀 값(예: SEC_API_USER_AGENT)은 기존 공개 이력 삭제(-)를 통과시키고
+  # 추가 줄(+)·커밋 메시지만 차단하도록 이메일 대조 경로로 보낸다.
+  if [[ "$v" =~ $email_regex ]]; then
+    add_email_needle "$k" "$v"
+    return 0
+  fi
   secret["$k"]="$v"
   local d="${v//-/}"
   [ "$d" != "$v" ] && [ "${#d}" -ge 6 ] && secret["$k(하이픈 제거)"]="$d"
@@ -141,10 +182,12 @@ for f in "${files[@]}"; do
   while IFS= read -r line || [ -n "$line" ]; do
     parse_env_line "$line" 0 || continue
     mark "$PK" "$PV" "$f"
+    mark_emails "$PK" "$PV" "$f"
   done < "$f"
 done
 
-if [ "${#secret[@]}" -eq 0 ]; then
+total_checked=$(( ${#secret[@]} + ${#email_vals[@]} ))
+if [ "$total_checked" -eq 0 ]; then
   echo "실패: 대조할 비밀값을 하나도 읽지 못했다(.env 없음). 값이 있는 설정 파일을 PUBLIC_PUSH_SECRET_FILES 로 지정하라" >&2
   echo "      (예: 백테스트 저장소는 PUBLIC_PUSH_SECRET_FILES=../mytradingdesk/.env). 값 대조 없이 통과시키지 않는다." >&2
   exit 3
@@ -170,11 +213,62 @@ for k in "${!secret[@]}"; do
     fail=1
     for c in $hits; do
       paths="$(git -C "$root" show --format= --name-only "$c" | while read -r p; do
-        git -C "$root" show "$c" -- "$p" 2>/dev/null | grep -qF -- "$v" && echo "$p"; done | tr '\n' ' ')"
+        git -C "$root" show "$c" -- "$p" 2>/dev/null | grep -qF -- "$v" && echo "$p" || true; done | tr '\n' ' ')"
       echo "✗ $k 값이 커밋 $c 의 diff 에 있음: ${paths:-(경로 확인 필요)}"
     done
     [ -n "$msg" ] && echo "✗ $k 값이 커밋 메시지에 있음"
   fi
+done
+
+# 3b) 이메일 주소 대조: 추가 줄(+)과 커밋 메시지에서만 실패(기존 공개 이력 삭제 줄(-)은 허용).
+for i in "${!email_vals[@]}"; do
+  k="${email_keys[$i]}"
+  v="${email_vals[$i]}"
+  for c in $commits; do
+    short_c="$(git -C "$root" rev-parse --short "$c")"
+    # EMAIL_ADDED_LINE_CHECK_BEGIN
+    added_paths="$(git -C "$root" -c core.quotepath=false show --format= --unified=0 --no-color -m --first-parent "$c" 2>/dev/null | \
+      awk -v needle="${v,,}" '
+        /^diff --git / {
+          in_hunk = 0
+          cur = ""
+          next
+        }
+        /^\+\+\+ / {
+          p = substr($0, 5)
+          if (substr(p, 1, 1) == "\"" && substr(p, length(p), 1) == "\"") {
+            p = substr(p, 2, length(p) - 2)
+          }
+          if (substr(p, 1, 2) == "b/") {
+            cur = substr(p, 3)
+          } else {
+            cur = p
+          }
+          next
+        }
+        /^@@ / {
+          in_hunk = 1
+          next
+        }
+        in_hunk && /^\+/ {
+          if (index(tolower(substr($0, 2)), needle) > 0) {
+            p_out = (cur != "" ? cur : "(경로 확인 필요)")
+            if (!seen[p_out]++) {
+              print p_out
+            }
+          }
+        }
+      ' | tr '\n' ' ')"
+    if [ -n "$added_paths" ]; then
+      fail=1
+      echo "✗ ${k} 값이 커밋 ${short_c} 의 추가 줄에 있음: ${added_paths}"
+    fi
+    # EMAIL_ADDED_LINE_CHECK_END
+    if git -C "$root" show -s --format='%B' "$c" | grep -qiF -- "$v"; then
+      fail=1
+      echo "✗ ${k} 값이 커밋 ${short_c} 의 메시지에 있음"
+    fi
+  done
 done
 
 # 4) 호스트 홈 경로 표기 검출(차단): 추가 줄과 커밋 메시지에 절대 홈 경로·WSL·JSON 이스케이프·작업폴더 홈 표기가 들어가면 실패.
@@ -247,4 +341,4 @@ if [ "$fail" -ne 0 ]; then
   echo "push 금지: 위 커밋에서 비밀값·호스트 홈 경로를 빼고(이력에서 제거) 다시 검사하라." >&2
   exit 1
 fi
-echo "통과: $range ($(wc -l <<<"$commits")커밋) 에 로컬 비밀값·계좌·HTS ID·호스트 홈 경로 없음(대조 ${#secret[@]}종)."
+echo "통과: $range ($(wc -l <<<"$commits")커밋) 에 로컬 비밀값·계좌·HTS ID·이메일·호스트 홈 경로 없음(대조 ${total_checked}종)."

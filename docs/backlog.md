@@ -619,7 +619,7 @@ rate backoff까지 포함해 **2026-08-29 14:06:04.961234 KST 이후**이며, �
 Chrome HAR/Copy-as-cURL과 실제 전송 형상을 비발신 비교한다.
 
 이 대기 처분은 같은 날 후속 실증으로 폐기됐다. 사용자 제공 참조 레포의 실제 함수는
-`MyTradingDesk choiks0515@gmail.com`으로 exchange ticker-map 10,391행을 HTTP 200으로 받았고,
+`MyTradingDesk <연락처 비공개>`으로 exchange ticker-map 10,391행을 HTTP 200으로 받았고,
 운영 context-service도 Chrome TLS 위장을 제거한 표준 `requests`·같은 Gmail UA로
 `ticker_map → submissions → companyfacts` 세 요청을 영속 1.1초 간격 아래 모두 200으로
 완료했다. 첫 verdict는 SEC XBRL 섹션 문맥을 못 읽는 내부 parser 때문에 현재 제표만 0으로
@@ -791,7 +791,7 @@ J3b만 U3 뒤에 유지한다. 구 Goal의 500+100/600 정책은 폐기됐으므
   성공 뒤에는 정상 refresh를 복구하고 TradingAgents 일반 bundle에서 실제 SEC 재무·history가
   안내문이 아닌 값으로 흐르는 것까지 확인한다. 당일 추가 W2 probe는 없다. 실패하면 recovery
   잠금을 유지하고 마지막 실제 `sent`부터 24시간을 다시 기다린다. 이후 참조 레포와 운영
-  context-service 양쪽에서 `MyTradingDesk choiks0515@gmail.com`을 사용해 200을 재현했고, 운영
+  context-service 양쪽에서 `MyTradingDesk <연락처 비공개>`을 사용해 200을 재현했고, 운영
   one-shot은 `ticker_map → submissions → companyfacts` 전건 200, ticker-map 10,391행과 MSFT
   artifact 5종을 생성했다. SEC XBRL 섹션형 markdown의 현재 제표 parser를 고친 뒤 제표 3그룹·
   이력 18그룹·markdown을 검증해 recovery를 열었으며 재기동 뒤에도 열린다. TradingAgents의
@@ -1461,7 +1461,7 @@ endpoint sequence는 `[ticker_map]`, submissions/companyfacts와 artifact는 0�
 Chrome HAR/Copy-as-cURL을 비발신 비교한다.
 
 2026-08-28 05:41 UTC 후속 종결: 구 `MyTradingDesk <legacy-email>` 대신
-`MyTradingDesk choiks0515@gmail.com`을 선언한 표준 `requests` 경로에서 운영 one-shot의
+`MyTradingDesk <연락처 비공개>`을 선언한 표준 `requests` 경로에서 운영 one-shot의
 ticker-map·MSFT submissions·companyfacts가 각각 HTTP 200이었다. ticker-map 10,391행,
 AAPL/MSFT CIK, submissions/companyfacts artifact가 모두 유효하다. 최초 내부 verdict의 유일한
 실패였던 `statement_groups=0`은 SEC XBRL 항목이 섹션 제목을 재접두하지 않는 형식을 parser가
