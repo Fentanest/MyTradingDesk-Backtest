@@ -91,6 +91,16 @@ async fn wait_backfill_idle() {
     .expect("backfill worker ended");
 }
 
+async fn wait_retry_spawns(at_least: usize) {
+    tokio::time::timeout(StdDuration::from_secs(30), async {
+        while BT144_BACKFILL_STARTUP_RETRY_SPAWNS.load(Ordering::SeqCst) < at_least {
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("startup retry spawned");
+}
+
 fn wait_resumer_until(
     clock: &Arc<Mutex<chrono::NaiveDateTime>>,
     at: chrono::NaiveDateTime,
@@ -479,6 +489,272 @@ async fn bt144_owner_mismatch_is_not_retried() {
     assert!(status["last_error"]
         .as_str()
         .is_some_and(|reason| reason.contains("OwnerMismatch")));
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt144_after_cap_next_boot_replenishes_retry_budget() {
+    let _serial = crate::test_update_gate::kr().await;
+    wait_backfill_idle().await;
+    let root_dir = temp_data_root("bt144-after-cap");
+    let root = root_dir.as_str().to_owned();
+    let owner = crate::series_ledger_store::test_owner(&root);
+    let _owner = owner.clone();
+    write_master(&root, &["000001"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    let mut bar_day = crate::util::today_kst_date() - Duration::days(45);
+    while bar_day.weekday().number_from_monday() > 5 {
+        bar_day -= Duration::days(1);
+    }
+    let gateway = kis_gateway(vec![bar_day.format("%Y%m%d").to_string()]).await;
+    let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+    // A previous window exhausted the cap and left attempts=6 on disk. This is
+    // the next boot/pause->resume cycle and must get a fresh budget.
+    save_progress(&root, &BackfillProgress {
+        running: false,
+        paused_resume_pending: true,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        total: 1,
+        done: 0,
+        startup_retry_pending: false,
+        startup_retry_attempts: BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32,
+        startup_retry_next_at: None,
+        started_at: "2026-09-04T00:00:00Z".into(),
+        ..Default::default()
+    });
+    let clock = Arc::new(Mutex::new(kst(21, 0)));
+    let resumer_clock = clock.clone();
+    let retry_spawns = &BT144_BACKFILL_STARTUP_RETRY_SPAWNS;
+    let retry_before = retry_spawns.load(Ordering::SeqCst);
+    let changed = collection_gate::changed(&root);
+    let parser = ParserHold::new(&owner);
+    spawn_paused_backfill_resumer_with_clock(state.clone(), move || *resumer_clock.lock().unwrap());
+
+    let scheduled = wait_progress(&root, "fresh retry window after cap", |p| {
+        p.startup_retry_pending
+            && p.startup_retry_attempts == 1
+            && p.startup_retry_next_at.is_some()
+            && p.last_error.as_deref().is_some_and(|reason| {
+                reason.contains("runtime_write:") && reason.contains("GenerationBusy")
+            })
+    })
+    .await;
+    assert_eq!(scheduled.startup_retry_attempts, 1, "cap must not leak into the next window");
+    let next = next_at_naive(scheduled.startup_retry_next_at.as_deref().unwrap());
+    parser.release();
+    wait_resumer_until(&clock, next, &changed);
+    let finished = tokio::time::timeout(StdDuration::from_secs(120), async {
+        loop {
+            let progress = current_progress(&root);
+            if !is_running()
+                && !progress.running
+                && !progress.paused_resume_pending
+                && !progress.startup_retry_pending
+                && progress.done == 1
+            {
+                return progress;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the post-cap window retried and finished");
+    assert_eq!(finished.last_error, None);
+    assert_eq!(retry_spawns.load(Ordering::SeqCst) - retry_before, 1);
+    collection_gate::begin_shutdown(&root);
+    gateway.server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt144_manual_start_failure_keeps_finished_checkpoint_unpaused() {
+    let _serial = crate::test_update_gate::kr().await;
+    wait_backfill_idle().await;
+    let root_dir = temp_data_root("bt144-external-finished");
+    let root = root_dir.as_str().to_owned();
+    let owner = crate::series_ledger_store::test_owner(&root);
+    let _owner = owner.clone();
+    let state = fixture_engine(&root, None);
+    save_progress(&root, &BackfillProgress {
+        running: false,
+        paused_resume_pending: false,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        startup_retry_pending: false,
+        startup_retry_attempts: BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32,
+        ..Default::default()
+    });
+    let parser = ParserHold::new(&owner);
+    let retry_before = BT144_BACKFILL_STARTUP_RETRY_SPAWNS.load(Ordering::SeqCst);
+    assert!(spawn_backfill_external(
+        state.clone(),
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        true,
+    ));
+    wait_backfill_idle().await;
+    let failed = current_progress(&root);
+    assert!(failed
+        .last_error
+        .as_deref()
+        .is_some_and(|reason| reason.contains("runtime_write:") && reason.contains("GenerationBusy")));
+    assert!(!failed.paused_resume_pending, "finished checkpoint must not become paused");
+    assert!(!failed.startup_retry_pending, "manual start is not replayed from checkpoint scope");
+    assert_eq!(failed.startup_retry_attempts, 0);
+    assert_eq!(failed.startup_retry_next_at, None);
+    for _ in 0..10 {
+        collection_gate::changed(&root).notify_waiters();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    assert_eq!(BT144_BACKFILL_STARTUP_RETRY_SPAWNS.load(Ordering::SeqCst), retry_before);
+    parser.release();
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt144_external_start_does_not_clear_armed_resume_retry_slot() {
+    let _serial = crate::test_update_gate::kr().await;
+    wait_backfill_idle().await;
+    let root_dir = temp_data_root("bt144-external-armed");
+    let root = root_dir.as_str().to_owned();
+    let owner = crate::series_ledger_store::test_owner(&root);
+    let _owner = owner.clone();
+    let state = fixture_engine(&root, None);
+    let armed_next = startup_retry_next_at_string(kst(21, 0) + Duration::seconds(60), 0);
+    save_progress(&root, &BackfillProgress {
+        running: false,
+        paused_resume_pending: true,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        startup_retry_pending: true,
+        startup_retry_attempts: 2,
+        startup_retry_next_at: Some(armed_next.clone()),
+        ..Default::default()
+    });
+    let parser = ParserHold::new(&owner);
+    // Reseed tick / manual start while a resume retry is armed: the external
+    // attempt records its own failure but must not erase the next slot or budget.
+    assert!(spawn_backfill_external(
+        state.clone(),
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        false,
+    ));
+    wait_backfill_idle().await;
+    let failed = current_progress(&root);
+    assert!(failed.last_error.as_deref().is_some_and(|reason| reason.contains("runtime_write:")));
+    assert!(failed.startup_retry_pending, "armed resume retry stays armed");
+    assert_eq!(failed.startup_retry_attempts, 2);
+    assert_eq!(failed.startup_retry_next_at.as_deref(), Some(armed_next.as_str()));
+    parser.release();
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt144_retry_waits_while_paused_fires_on_resume_and_stops_on_shutdown() {
+    let _serial = crate::test_update_gate::kr().await;
+    wait_backfill_idle().await;
+    let root_dir = temp_data_root("bt144-pause-shutdown");
+    let root = root_dir.as_str().to_owned();
+    let owner = crate::series_ledger_store::test_owner(&root);
+    let _owner = owner.clone();
+    let state = fixture_engine(&root, None);
+    save_progress(&root, &BackfillProgress {
+        running: false,
+        paused_resume_pending: true,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        started_at: "2026-09-04T00:00:00Z".into(),
+        ..Default::default()
+    });
+    let clock = Arc::new(Mutex::new(kst(21, 0)));
+    let resumer_clock = clock.clone();
+    let retry_spawns = &BT144_BACKFILL_STARTUP_RETRY_SPAWNS;
+    let retry_before = retry_spawns.load(Ordering::SeqCst);
+    let changed = collection_gate::changed(&root);
+    let parser = ParserHold::new(&owner);
+    spawn_paused_backfill_resumer_with_clock(state.clone(), move || *resumer_clock.lock().unwrap());
+
+    let first = wait_progress(&root, "first retry armed", |p| {
+        p.startup_retry_pending && p.startup_retry_attempts == 1 && p.startup_retry_next_at.is_some()
+    })
+    .await;
+    let first_next = next_at_naive(first.startup_retry_next_at.as_deref().unwrap());
+    collection_gate::control(&root, "drain").unwrap();
+    *clock.lock().unwrap() = first_next + Duration::seconds(60);
+    changed.notify_waiters();
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+    assert_eq!(retry_spawns.load(Ordering::SeqCst), retry_before, "paused: no retry fires");
+    let still_paused = current_progress(&root);
+    assert!(still_paused.startup_retry_pending);
+    assert_eq!(still_paused.startup_retry_attempts, 1);
+
+    // resume wakes the resumer immediately; the overdue slot fires without
+    // waiting for the 30s poll tick.
+    collection_gate::control(&root, "resume").unwrap();
+    wait_retry_spawns(retry_before + 1).await;
+    let second = wait_progress(&root, "second retry armed after resume", |p| {
+        p.startup_retry_pending && p.startup_retry_attempts == 2 && p.startup_retry_next_at.is_some()
+    })
+    .await;
+    let second_next = next_at_naive(second.startup_retry_next_at.as_deref().unwrap());
+
+    collection_gate::begin_shutdown(&root);
+    *clock.lock().unwrap() = second_next + Duration::seconds(60);
+    changed.notify_waiters();
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+    assert_eq!(
+        retry_spawns.load(Ordering::SeqCst),
+        retry_before + 1,
+        "shutdown: no further retry fires"
+    );
+    assert_eq!(current_progress(&root).startup_retry_attempts, 2);
+    parser.release();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt144_maintenance_admission_records_reason_without_spending_retry_budget() {
+    let _serial = crate::test_update_gate::kr().await;
+    wait_backfill_idle().await;
+    let root_dir = temp_data_root("bt144-maintenance");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    let due = startup_retry_next_at_string(kst(21, 0), 0);
+    save_progress(&root, &BackfillProgress {
+        running: false,
+        paused_resume_pending: false,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        startup_retry_pending: true,
+        startup_retry_attempts: 1,
+        startup_retry_next_at: Some(due),
+        ..Default::default()
+    });
+    let clock = Arc::new(Mutex::new(kst(21, 0) + Duration::seconds(5)));
+    let resumer_clock = clock.clone();
+    let retry_before = BT144_BACKFILL_STARTUP_RETRY_SPAWNS.load(Ordering::SeqCst);
+    let _maintenance = collection_gate::maintenance(&root).unwrap();
+    spawn_paused_backfill_resumer_with_clock(state, move || *resumer_clock.lock().unwrap());
+    wait_retry_spawns(retry_before + 1).await;
+    let deferred = wait_progress(&root, "maintenance admission reason", |p| {
+        p.last_error
+            .as_deref()
+            .is_some_and(|reason| reason.contains("collector_admission:"))
+    })
+    .await;
+    assert!(!deferred.startup_retry_pending);
+    assert_eq!(deferred.startup_retry_attempts, 0, "deferred admission must not spend budget");
+    assert_eq!(deferred.startup_retry_next_at, None);
     collection_gate::begin_shutdown(&root);
     std::fs::remove_dir_all(root).unwrap();
 }

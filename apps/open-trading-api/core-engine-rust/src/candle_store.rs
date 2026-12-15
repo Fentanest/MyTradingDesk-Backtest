@@ -1625,25 +1625,54 @@ fn save_progress(data_root: &str, progress: &BackfillProgress) {
 const BACKFILL_STARTUP_RETRY_BACKOFF_SECS: [u64; 6] = [5, 15, 45, 135, 405, 1215];
 
 /// BT #141/#144: record an immediate startup failure in the checkpoint without
-/// touching the resume contract fields (`paused_resume_pending`, `running`,
-/// `completed`, `venues`, `periods`). Transient contention arms the resumer's
-/// bounded retry; any other failure, or a retry beyond the cap, stops at once.
-fn record_backfill_startup_error(data_root: &str, reason: &str, transient: bool) {
+/// touching the resume contract fields (`completed`, `venues`, `periods`).
+///
+/// `auto_retry` is true only for checkpoint resumes driven by the resumer
+/// (boot/#139, paused/#68/#141, and their retries). Manual API starts and the
+/// 30-second reseed tick keep their externally supplied request scope: they
+/// record `last_error` but never re-interpret the request as the older
+/// checkpoint scope, and never fabricate `paused_resume_pending` on a finished
+/// checkpoint or disturb an already armed resume slot.
+fn record_backfill_startup_error(
+    data_root: &str,
+    reason: &str,
+    transient: bool,
+    auto_retry: bool,
+) {
     let mut progress = load_progress(data_root);
     progress.last_error = Some(reason.to_string());
-    if transient && progress.startup_retry_attempts < BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32 {
-        progress.startup_retry_pending = true;
-        progress.startup_retry_next_at = None;
-        // Revive a consumed marker as well: the retry state is the source of
-        // truth, and keeping pending set preserves the #141 pause contract.
-        progress.paused_resume_pending = true;
-    } else {
-        progress.startup_retry_pending = false;
-        progress.startup_retry_next_at = None;
+    if auto_retry {
+        // BT #144 B1: a failure outside an armed retry starts a fresh window.
+        // Otherwise a cap reached in an earlier window leaves attempts=6 and the
+        // next boot / pause->resume gets zero retries.
+        if !progress.startup_retry_pending {
+            progress.startup_retry_attempts = 0;
+        }
+        if transient
+            && progress.startup_retry_attempts < BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
+        {
+            progress.startup_retry_pending = true;
+            progress.startup_retry_next_at = None;
+            // Only a checkpoint resume reaches here, so reviving the consumed
+            // marker is safe and preserves the #141 pause contract.
+            progress.paused_resume_pending = true;
+        } else {
+            progress.startup_retry_pending = false;
+            progress.startup_retry_next_at = None;
+            if !transient {
+                // A durable failure ends this retry window; the next fresh
+                // resume attempt gets the full budget again.
+                progress.startup_retry_attempts = 0;
+            }
+        }
+    } else if !progress.startup_retry_pending {
+        // A finished checkpoint's manual/reload failure must not leave a stale
+        // retry count behind, but an armed resume slot stays untouched.
+        progress.startup_retry_attempts = 0;
     }
     progress.updated_at = Utc::now().to_rfc3339();
     save_progress(data_root, &progress);
-    if transient {
+    if auto_retry && transient {
         // Wake the resumer immediately so it arms the next backoff slot (or
         // observes the cap) instead of waiting for the 30s poll tick.
         collection_gate::changed(data_root).notify_waiters();
@@ -1843,6 +1872,7 @@ fn reseed_finished_for_scope(reseed: &BTreeSet<String>, venues: &[String], perio
         && parse_periods_arg(None).iter().all(|p| periods.contains(p)) { reseed.clone() } else { BTreeSet::new() }
 }
 
+#[cfg(test)]
 async fn run_backfill(
     state: Arc<EngineState>,
     venues: Vec<String>,
@@ -1850,8 +1880,38 @@ async fn run_backfill(
     throttle_ms: u64,
     force: bool,
 ) {
-    let Ok(_maintenance_writer) = collection_gate::collector(&state.data_root) else {
-        return;
+    run_backfill_mode(state, venues, periods, throttle_ms, force, true).await
+}
+
+/// `auto_retry_startup`: checkpoint resumes (#139/#68/#141 and their resumer
+/// retries) may re-arm a bounded retry. Manual API starts and reseed ticks pass
+/// false: their request scope/force is external, so a checkpoint-scoped retry
+/// would silently change what the caller asked for. They still record
+/// `last_error` for the status API and the operator/reseed tick to act on.
+async fn run_backfill_mode(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    force: bool,
+    auto_retry_startup: bool,
+) {
+    let _maintenance_writer = match collection_gate::collector(&state.data_root) {
+        Ok(writer) => writer,
+        Err(error) => {
+            // Maintenance/pause/shutdown arrived before this attempt could hold
+            // a writer. Close the slot without spending the retry budget and
+            // leave the reason visible; a pause->resume transition can retry.
+            let reason = format!("collector_admission: {error:#}");
+            tracing::warn!("candle backfill: collector admission deferred: {error:#}");
+            record_backfill_startup_error(
+                &state.data_root,
+                &reason,
+                false,
+                auto_retry_startup,
+            );
+            return;
+        }
     };
     let _ledger_permit = match crate::series_ledger_store::runtime_write(&state.data_root) {
         Ok(permit) => permit,
@@ -1862,7 +1922,12 @@ async fn run_backfill(
             let error = anyhow::Error::new(error);
             let reason = format!("runtime_write: {error:#}");
             tracing::warn!("candle writer admission pending: {error}");
-            record_backfill_startup_error(&state.data_root, &reason, transient);
+            record_backfill_startup_error(
+                &state.data_root,
+                &reason,
+                transient,
+                auto_retry_startup,
+            );
             return;
         }
     };
@@ -1873,7 +1938,12 @@ async fn run_backfill(
                 || common_engine::is_generation_busy_error(&error);
             let reason = format!("load_target_symbols: {error:#}");
             tracing::warn!("candle backfill: collection targets unavailable; skipping this run: {error:#}");
-            record_backfill_startup_error(&state.data_root, &reason, transient);
+            record_backfill_startup_error(
+                &state.data_root,
+                &reason,
+                transient,
+                auto_retry_startup,
+            );
             return;
         }
     };
@@ -1898,7 +1968,12 @@ async fn run_backfill(
                     || common_engine::is_generation_busy_error(&error);
                 let reason = format!("reseed: {error:#}");
                 tracing::warn!("candle backfill: reseed finish pending: {error:#}");
-                record_backfill_startup_error(&state.data_root, &reason, transient);
+                record_backfill_startup_error(
+                    &state.data_root,
+                    &reason,
+                    transient,
+                    auto_retry_startup,
+                );
                 return;
             }
             tracing::info!("candle backfill: reseeding {} newly targeted symbols", reseed.len());
@@ -2177,11 +2252,43 @@ pub fn spawn_backfill(
     throttle_ms: u64,
     force: bool,
 ) -> bool {
+    spawn_backfill_mode(state, venues, periods, throttle_ms, force, true)
+}
+
+/// Manual API/re-seed start: the request's venues/periods/throttle/force stay
+/// authoritative. A transient startup failure is recorded in `last_error` but is
+/// not replayed from the older checkpoint scope; the caller (HTTP response or
+/// the 30-second reseed tick) remains the retry owner.
+pub(crate) fn spawn_backfill_external(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    force: bool,
+) -> bool {
+    spawn_backfill_mode(state, venues, periods, throttle_ms, force, false)
+}
+
+fn spawn_backfill_mode(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    force: bool,
+    auto_retry_startup: bool,
+) -> bool {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "kr_backfill");
     crate::backfill_util::spawn_exclusive(
         &RUNNING,
-        run_backfill(state, venues, periods, throttle_ms, force),
+        run_backfill_mode(
+            state,
+            venues,
+            periods,
+            throttle_ms,
+            force,
+            auto_retry_startup,
+        ),
     )
 }
 
@@ -2189,7 +2296,7 @@ pub fn spawn_backfill(
 /// (전 거래소·전 주기, 기동 재개와 같은 기본값). 이미 돌고 있으면 false — 재적재 30초 틱이
 /// 잠금이 빌 때 다시 부른다.
 pub(crate) fn start_reseed_backfill(state: Arc<EngineState>) -> bool {
-    spawn_backfill(state, parse_venues("krx,nxt"), parse_periods_arg(None), 0, false)
+    spawn_backfill_external(state, parse_venues("krx,nxt"), parse_periods_arg(None), 0, false)
 }
 
 /// True while a BACKFILL run is in flight. The daily updater no longer holds

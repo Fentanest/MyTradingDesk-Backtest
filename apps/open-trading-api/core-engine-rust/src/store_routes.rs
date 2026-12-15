@@ -414,7 +414,7 @@ pub(crate) async fn candle_backfill_start(
     if periods.is_empty() {
         return Json(json!({"status": "invalid_periods", "periods": periods}));
     }
-    let started = candle_store::spawn_backfill(
+    let started = candle_store::spawn_backfill_external(
         state.clone(),
         venues.clone(),
         periods.clone(),
