@@ -240,8 +240,6 @@ pub fn run_with_series(
             aggregate_curve.insert(start, req.initial_capital);
         }
     }
-    // 분봉에는 일봉 지수를 대신 쓰지 않는다(비교 곡선·알파·베타 없음).
-    let benchmark_curve = benchmark_curve.filter(|_| !candle_interval.is_intraday());
 
     let final_capital = aggregate_curve
         .values()
@@ -260,6 +258,10 @@ pub fn run_with_series(
         total_turnover,
         all_trades.len(),
     );
+    // 분봉 곡선이 equity_curve 와 겹치는 시각이 2개 미만이면 지표가 `-` 이므로
+    // 곡선·식별자도 함께 비운다(곡선만 붙고 지표가 비는 불일치 방지).
+    let benchmark_curve = benchmark_curve
+        .filter(|_| !candle_interval.is_intraday() || performance_metrics.greeks.beta.is_some());
     // C5: ADV-based capacity estimate (10% participation) replacing the former
     // hardcoded 0.0, so the report shows roughly how much capital the strategy
     // can absorb before order size dominates the symbols' daily liquidity.
@@ -411,6 +413,7 @@ pub fn run_with_series(
             end_date: req.end_date.clone(),
             interval: req.interval.clone(),
             market: req.market_label().to_string(),
+            benchmark_target: ResultBenchmark::normalize_target(req.benchmark_target.as_deref()),
             session: req.session_label(),
             minute_input: (req.is_us() && req.candle_interval()?.is_intraday()).then(|| super::report::ChronologicalMinuteInput {
                 input_minute_mode: req.us_minute_input_mode(),
@@ -461,7 +464,17 @@ pub fn run_with_series(
             req.is_us(),
         ),
         benchmark_curve: benchmark_curve.cloned(),
-        benchmark: benchmark_curve.map(|_| ResultBenchmark::for_symbols(req.market_label(), &req.symbols, &req.krx_instruments)),
+        benchmark: benchmark_curve.and_then(|_| {
+            ResultBenchmark::resolve(
+                req.market_label(),
+                &req.symbols,
+                &req.krx_instruments,
+                candle_interval,
+                req.benchmark_target.as_deref(),
+            )
+            .ok()
+            .flatten()
+        }),
         trades_count: all_trades.len(),
         trades: all_trades,
         monthly_returns,
@@ -596,6 +609,37 @@ mod tests {
         assert_eq!(keys, ["2026-03-04T09:30:00-05:00", "2026-03-04T09:35:00-05:00", "2026-03-04T09:40:00-05:00"]);
         let json = serde_json::to_value(&result.metrics).unwrap();
         assert!(json["greeks"]["alpha"].is_null() && json["other"]["drawdown_recovery"] == 0.0, "{json}");
+    }
+
+    #[test]
+    fn minute_runs_keep_an_overlapping_intraday_benchmark_and_drop_a_sparse_one() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        let candles = HashMap::from([("AAPL".to_string(), vec![
+            Candle::new(at("2026-03-04T14:30:00Z"), 10.0, 10.0, 10.0, 10.0, 100.0),
+            Candle::new(at("2026-03-04T14:35:00Z"), 11.0, 11.0, 11.0, 11.0, 100.0),
+            Candle::new(at("2026-03-04T14:40:00Z"), 12.0, 12.0, 12.0, 12.0, 100.0),
+            Candle::new(at("2026-03-04T14:45:00Z"), 11.5, 11.5, 11.5, 11.5, 100.0),
+        ])]);
+        let req = RunRequest {
+            symbols: vec!["AAPL".into()], market: "us".into(), interval: "5m".into(), benchmark_target: Some("comp".into()),
+            start_date: "2026-03-04".into(), end_date: "2026-03-04".into(), initial_capital: 1000.0, ..Default::default()
+        };
+        let keys = ["09:30", "09:35", "09:40", "09:45"].map(|t| format!("2026-03-04T{t}:00-05:00"));
+        let bench = BTreeMap::from_iter(keys.iter().cloned().zip([0.0, 0.4, 0.9, 0.5]));
+        let result = run(&req, &candles, None, None, None, Some(&bench)).unwrap();
+        assert!(result.benchmark_curve.is_some(), "overlapping minute curve is kept");
+        assert_eq!(result.benchmark.as_ref().map(|b| b.id), Some("comp"));
+        assert_eq!(result.assumptions.benchmark_target.as_deref(), Some("comp"));
+        assert!(result.metrics.greeks.beta.is_some());
+        // Fewer than two shared timestamps: curve and identity go away with the metrics.
+        let sparse = BTreeMap::from_iter(keys.iter().take(2).cloned().zip([0.0, 0.4]));
+        let result = run(&req, &candles, None, None, None, Some(&sparse)).unwrap();
+        assert!(result.benchmark_curve.is_none() && result.benchmark.is_none());
+        assert_eq!(result.metrics.greeks.beta, None);
+        // `auto` is not recorded, so old result JSON is unchanged.
+        let auto = RunRequest { benchmark_target: Some("AUTO".into()), ..req.clone() };
+        let json = serde_json::to_value(run(&auto, &candles, None, None, None, None).unwrap().assumptions).unwrap();
+        assert!(json.get("benchmark_target").is_none(), "{json}");
     }
 
     #[test]

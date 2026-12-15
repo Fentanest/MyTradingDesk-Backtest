@@ -1,3 +1,9 @@
+## 미출고 — BT #116 분봉 백테스트 벤치마크 연결 (2026-12-15)
+
+- Claude: 분봉 백테스트(1m~240m)에 비교 지수를 연결했다. 국장은 `001`·`101`·`301`(요청 종목 전부 KOSDAQ이면 `301`, 아니면 `001`, 명시 시 `kospi`·`kospi200`·`kosdaq`), 미장은 명시 `comp`(`NAS@IXIC`)만 쓴다. 미장 기본 S&P 500 분봉은 미제공(`-`)이며 NASDAQ Composite로 자동 대체하지 않는다. 일봉과 분봉은 `benchmark_store` 한 경로로 읽고, 결과 `benchmark.source`는 `candle-store/index/{krx|us}/{D|Nm}/{code}.csv` 정본 경로다.
+- Claude: 읽기 측 정규장 판정은 공용 `index_minute_session::filter_regular_index_minute_bars`(D546 `market-ledger.json` 조기 폐장·특수일 `boundary_overrides`/`holiday_observation` 반영, 미장 구간 겹침 `start < regular_close && end > regular_open`, 국장 KST `[regular_open, regular_close]`)를 수집기·D545 도구와 단일 경로로 공유한다. 장 마감 후 평탄 반복 행을 제거하고 지수 봉 시각을 주식 봉 라벨(미장 시작·국장 종료)에 1:1 정렬하며 없는 봉을 만들거나 채우지 않는다. 전략 지표(`series_loader.rs`)와 LEAN(`result_benchmark.py`)도 같은 규칙을 쓴다.
+- Claude: 요청 구간 분봉이 2개 미만이거나 마지막 날짜가 종료일보다 14일 넘게 오래됐거나 equity 곡선과 겹치는 시각이 2개 미만이면 곡선·식별자·알파·베타를 함께 `-`로 둔다. 타 시장·모르는 `benchmark_target`은 `BENCHMARK_TARGET_INVALID`로 거절한다(Rust·LEAN 동일). LEAN은 같은 필터·정렬·`compute_benchmark_metrics`(Rust 수식 동일)로 분봉 지표를 산출하고, 화면에 선택형 비교 지수 선택기를 더했다. 정식 검수·통합·출고 대기.
+
 ## 미출고 — BT #81 R4 위험 한도·공유 현금 화면 (2026-12-15)
 
 - Claude: 전략 편집기에 포트폴리오 위험 한도 4종(최대 동시 보유·일일 손실·누적 낙폭·최소 현금 유보, 기본 꺼짐)·변동성 목표 스케일링·`atr_risk` 진입 크기 입력을 더하고, 백테스트 화면에 `shared_cash`(다중 종목 기본, 명시 선택·저장 복원은 존중)와 서킷브레이커·위험 발동 요약(`portfolio_risk_summary`, 위험 규칙을 켠 실행만)을 표시한다.

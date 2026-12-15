@@ -259,3 +259,54 @@ def compute_holding_metrics(trades: list[dict[str, Any]]) -> dict[str, float | N
         "avg_holding_bars": _average("holding_bars"),
         "avg_holding_days": _average("holding_days"),
     }
+
+
+def compute_benchmark_metrics(
+    equity_curve: dict[str, float],
+    benchmark_curve: dict[str, float] | None,
+    initial_capital: float,
+    interval: str,
+    *,
+    market: str = "krx",
+    venue: str | None = None,
+    order_window: str | None = None,
+) -> dict[str, dict[str, float]] | None:
+    """Rust `metrics::benchmark_statistics` 와 같은 수식(알파·베타·IR·TE·Treynor).
+
+    비교 곡선(시작 대비 %)을 initial_capital 기준 값으로 바꿔 **같은 시각**의 equity
+    점만 짝지어 수익률을 만든다. 겹치는 시각이 모자라면 None(0 으로 꾸미지 않는다).
+    """
+    if not benchmark_curve:
+        return None
+    by_epoch = {_curve_key_epoch(key): pct for key, pct in benchmark_curve.items()}
+    strategy_values, benchmark_values = [], []
+    for key, value in sorted_curve_items(equity_curve):
+        pct = by_epoch.get(_curve_key_epoch(key))
+        if pct is not None:
+            strategy_values.append(float(value))
+            benchmark_values.append(initial_capital * (1.0 + pct / 100.0))
+    if len(strategy_values) < 2:
+        return None
+    strategy, bench = _returns(strategy_values), _returns(benchmark_values)
+    if len(strategy) < 2 or len(strategy) != len(bench):
+        return None
+    ppy = periods_per_year(interval, stream_minutes_per_day(market, venue, order_window))
+    eps = 2.220446049250313e-16
+    s_mean, b_mean = _mean(strategy), _mean(bench)
+    variance = _stddev(bench) ** 2
+    covariance = sum((s - s_mean) * (b - b_mean) for s, b in zip(strategy, bench)) / len(strategy)
+    beta = covariance / variance if variance > eps else 0.0
+    active = [s - b for s, b in zip(strategy, bench)]
+    active_std = _stddev(active)
+    tracking_error = active_std * math.sqrt(ppy) * 100.0
+    information_ratio = _mean(active) / active_std * math.sqrt(ppy) if active_std > eps else 0.0
+    treynor = s_mean * ppy / beta if abs(beta) > eps else 0.0
+    alpha = (s_mean - beta * b_mean) * ppy
+    return {
+        "greeks": {"alpha": round(alpha, 4), "beta": round(beta, 4)},
+        "benchmark": {
+            "information_ratio": round(information_ratio, 4),
+            "tracking_error": round(tracking_error, 4),
+            "treynor_ratio": round(treynor, 4),
+        },
+    }

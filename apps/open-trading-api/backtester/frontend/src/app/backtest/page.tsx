@@ -462,6 +462,9 @@ export default function BacktestPage() {
   const [endDateHint, setEndDateHint] = useState("종목 선택 후 마지막 확정 봉 날짜를 확인합니다.");
   const [interval, setSelectedInterval] = useState("1d");
   const [market, setMarket] = useState<"kr" | "us">("kr");
+  // 비교 지수. "auto" 는 요청에 싣지 않아 서버가 시장·종목으로 고른다.
+  const [benchmarkTarget, setBenchmarkTarget] = useState("auto");
+  const benchmarkOption = benchmarkTarget === "auto" ? {} : { benchmark_target: benchmarkTarget };
   const [usOrderWindow, setUsOrderWindow] = useState<UsOrderWindow | "">("regular");
   const usMinuteInput = market === "us" && !isDailyBacktestInterval(interval);
   const usSession = usOrderWindow || (usMinuteInput ? undefined : "regular");
@@ -534,6 +537,7 @@ export default function BacktestPage() {
   const checkRequest: BacktestRequest = {
     ...(importedYaml ? { yaml_content: importedYaml } : { strategy_id: selectedId ?? undefined, ...(savedYaml ? { yaml_content: savedYaml } : {}) }),
     symbols: selectedStocks, start_date: startDate, end_date: endDate, interval, market,
+    ...benchmarkOption,
     venue: resolveBacktestVenue(market, venue),
     session: resolveBacktestSession(market, venue, usSession),
     initial_capital: initialCapital, param_overrides: paramOverrides,
@@ -708,6 +712,7 @@ export default function BacktestPage() {
     setSelectedId(saved.strategy_id && saved.strategy_id !== "custom_yaml" ? saved.strategy_id : null);
     setImportedYaml(input?.strategy_id ? null : input?.yaml_content ?? null);
     setMarket(a?.market ?? "kr");
+    setBenchmarkTarget(a?.benchmark_target ?? "auto");
     setVenue(a?.venue ?? "krx");
     if (a?.market === "us") {
       setUsOrderWindow(a.input_minute_mode ? a.order_window ?? "" : a.session as UsOrderWindow);
@@ -977,6 +982,7 @@ export default function BacktestPage() {
             ruin_fraction: 0.5,
             max_volume_participation_pct: volumeParticipationPct,
             broker,
+            ...benchmarkOption,
             membership_mode: membershipMode,
             fill_model: fillModelForRequest(fillModel),
             portfolio_allocation: portfolioAllocation,
@@ -1009,6 +1015,7 @@ export default function BacktestPage() {
           ruin_fraction: 0.5,
           max_volume_participation_pct: volumeParticipationPct,
           broker,
+          ...benchmarkOption,
           membership_mode: membershipMode,
           fill_model: fillModelForRequest(fillModel),
           ...searchOptions,
@@ -1052,6 +1059,7 @@ export default function BacktestPage() {
     endDate,
     interval,
     market,
+    benchmarkTarget,
     usSession,
     venue,
     initialCapital,
@@ -1082,7 +1090,7 @@ export default function BacktestPage() {
     : `${compactCurrency(value)}원`;
   const hasBenchmark = resultBenchmark !== null;
   // 분봉 결과에는 일봉 지수를 대신 쓰지 않는다. 값은 "-", 사유는 화면에 밝힌다.
-  const intradayNoBenchmark = Boolean(result) && !isDailyBacktestInterval(result?.interval);
+  const intradayNoBenchmark = Boolean(result) && !isDailyBacktestInterval(result?.interval) && !hasBenchmark;
   const benchmarkMetric = (value: number | null | undefined, digits: number) =>
     hasBenchmark && typeof value === "number" ? fixed(value, digits) : "-";
 
@@ -1526,6 +1534,7 @@ export default function BacktestPage() {
                     const next = event.target.value as "kr" | "us";
                     setSelectedStocks([]);
                     setMarket(next);
+                    setBenchmarkTarget("auto");
                     setInitialCapital(DEFAULT_INITIAL_CAPITAL[next]);
                     endDateEdited.current = false;
                   }}
@@ -1551,6 +1560,25 @@ export default function BacktestPage() {
                 </select>
                 <p className="ds-hint">
                   {intervalSupport.hint}
+                </p>
+              </div>
+              <div className="ds-field">
+                <label className="ds-label" htmlFor="backtest-benchmark-target">비교 지수</label>
+                <select
+                  id="backtest-benchmark-target"
+                  value={benchmarkTarget}
+                  onChange={(e) => setBenchmarkTarget(e.target.value)}
+                  className="ds-select"
+                >
+                  <option value="auto">자동 (시장 기본)</option>
+                  {market === "kr" ? <>
+                    <option value="kospi">KOSPI</option>
+                    <option value="kospi200">KOSPI 200</option>
+                    <option value="kosdaq">KOSDAQ</option>
+                  </> : <option value="comp">NASDAQ Composite</option>}
+                </select>
+                <p className="ds-hint">
+                  {market === "us" ? "미국 분봉의 S&P 500 지수는 제공하지 않아 NASDAQ Composite를 직접 고를 때만 비교합니다." : "비교 곡선과 알파·베타 계산에 쓸 지수입니다."}
                 </p>
               </div>
               {market === "kr" ? <div className="ds-field">

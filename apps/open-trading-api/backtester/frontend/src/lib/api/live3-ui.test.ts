@@ -84,7 +84,7 @@ test("LIVE3 F1 a pending new submission no longer points at the previous complet
   const bindings: Record<string, unknown> = {
     ...store, userMessage, resolveBacktestVenue, resolveBacktestSession, strategyCheckErrorSummary,
     selectedId: "sma", importedYaml: null, selectedStocks: ["AAPL"], startDate: "2026-09-01", endDate: "2026-09-03",
-    broker: "kis_bankis", commissionRate: "", taxRate: "", slippage: "", market: "us", usSession: "regular", venue: "krx",
+    broker: "kis_bankis", commissionRate: "", taxRate: "", slippage: "", market: "us", usSession: "regular", benchmarkOption: {}, venue: "krx",
     interval: "1d", initialCapital: 100000, oosFractionPct: 30, bootstrapSamples: 1000, validationSeed: 42,
     volumeParticipationPct: 10, membershipMode: "warn", fillModel: "candle_close", fillModelForRequest, parameterGridText: "", optimizationObjective: "sharpe",
     walkForwardDraft: { mode: "off", folds: 3, oosRatioPct: 20 }, buildParameterGrid, buildWalkForward, countCandidates, MAX_GRID_CANDIDATES, portfolioAllocation: "equal_static",

@@ -73,6 +73,13 @@ fn load_benchmark_operand(
 ) -> Result<Vec<Candle>, BenchmarkOperandError> {
     let rows=crate::benchmark_store::read_optional(cache,data_root,market,timeframe,target)
         .map_err(BenchmarkOperandError::Read)?;
+    // Minute index files may hold off-session flat repeats: strategy beta/alpha
+    // sees only the regular session through the shared index_minute_session predicate.
+    let rows = if crate::index_minute_session::timeframe_minutes(timeframe).is_some() {
+        crate::index_minute_session::filter_regular_index_minute_bars(Some(data_root), market, timeframe, rows)
+    } else {
+        rows
+    };
     if rows.len()<minimum_bars {
         return Err(BenchmarkOperandError::Unavailable(format!(
             "SERIES_INPUT_UNAVAILABLE: backtest benchmark {target}@{timeframe} store 봉이 {}/{}개라 준비되지 않았습니다",

@@ -546,6 +546,26 @@ fn probabilistic_sharpe_ratio(returns: &[f64], sharpe: f64) -> f64 {
     normal_cdf(z_score) * 100.0
 }
 
+/// Same series is asserted in LEAN `test_bt116_intraday_benchmark.py` (Rust ↔ LEAN parity).
+#[test]
+fn benchmark_statistics_minute_parity() {
+    let key = |minute: u32| format!("2026-01-05T09:{minute:02}:00+09:00");
+    let minutes = [5_u32, 10, 15, 20, 25];
+    let equity: BTreeMap<i64, f64> = minutes.iter().zip([100.0, 101.0, 100.5, 102.0, 103.0])
+        .map(|(m, v)| (parse_curve_key_epoch(&key(*m)).unwrap(), v)).collect();
+    let bench: BTreeMap<String, f64> = minutes.iter().zip([0.0, 0.5, 0.2, 1.1, 1.0])
+        .map(|(m, v)| (key(*m), v)).collect();
+    let ppy = CandleInterval::Minute(5).periods_per_year(390.0);
+    let stats = benchmark_statistics(&equity, Some(&bench), 100.0, ppy).unwrap();
+    assert_eq!(
+        [round4(stats.alpha), round4(stats.beta), round4(stats.information_ratio), round4(stats.tracking_error), round4(stats.treynor_ratio)],
+        [84.0576, 1.2663, 152.1699, 63.8461, 115.5584],
+    );
+    // One shared timestamp short of two returns -> no value (never 0).
+    let two: BTreeMap<String, f64> = [5_u32, 10].iter().map(|m| (key(*m), 0.0)).collect();
+    assert!(benchmark_statistics(&equity, Some(&two), 100.0, ppy).is_none());
+}
+
 #[test]
 fn probabilistic_sharpe_uses_per_period_ratio() {
     // Four returns: mean 1%, std 1%, skew 0, kurtosis 1. z = sqrt(3).
