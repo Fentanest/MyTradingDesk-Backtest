@@ -74,10 +74,6 @@ pub(crate) fn mismatch(
     })
 }
 
-pub(crate) fn issue_kind_of_message(message: &str) -> &'static str {
-    basis_issue_kind(message)
-}
-
 pub(crate) fn basis_issue_kind(message: &str) -> &'static str {
     if message.contains("LS 마지막 기간 봉 확정 미확인") {
         "ls_period_unconfirmed"
@@ -99,6 +95,7 @@ pub(crate) struct ActiveBasisChange {
     pub reference_bucket: Option<String>,
     pub ratio: Option<f64>,
     pub receiving: bool,
+    pub auto_reimport: Option<String>,
 }
 
 /// An active basis mismatch is still unresolved: the failure was isolated,
@@ -149,7 +146,7 @@ fn detected_at(state: &UpdateCoordinateState) -> String {
 }
 
 pub(crate) fn active_change(state: &UpdateCoordinateState) -> Option<ActiveBasisChange> {
-    if !active(state) {
+    if !active(state) || !warning_period(&state.timeframe) {
         return None;
     }
     let basis = state.basis_change.as_ref();
@@ -172,7 +169,77 @@ pub(crate) fn active_change(state: &UpdateCoordinateState) -> Option<ActiveBasis
         reference_bucket: basis.and_then(|item| item.reference_bucket.clone()),
         ratio: basis.and_then(|item| item.ratio),
         receiving: state.last_error_class == "period_reset_receiving",
+        auto_reimport: None,
     })
+}
+
+/// Shared attempt recording for KR/US update states. Keeps one detected_at and
+/// overlap detail across retries and other failures (sticky basis).
+pub(crate) fn record_attempt(
+    state: &mut UpdateCoordinateState,
+    error_class: &str,
+    detail: Option<&BasisChangeDetail>,
+    now: &str,
+) {
+    let had_basis_mismatch = state.basis_change.is_some()
+        || state.last_error_class == "basis_mismatch";
+    if error_class == "basis_mismatch" {
+        let previous = state.basis_change.clone();
+        let detected_at = previous
+            .as_ref()
+            .map(|basis| basis.detected_at.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| now.to_string());
+        state.basis_change = Some(BasisChange {
+            detected_at,
+            reference_bucket: detail
+                .and_then(|item| item.reference_bucket.clone())
+                .or_else(|| previous.as_ref().and_then(|item| item.reference_bucket.clone())),
+            ratio: detail
+                .and_then(|item| item.ratio)
+                .or_else(|| previous.as_ref().and_then(|item| item.ratio)),
+            issue_kind: detail
+                .and_then(|item| item.issue_kind.clone())
+                .or_else(|| previous.as_ref().and_then(|item| item.issue_kind.clone())),
+        });
+    } else if had_basis_mismatch {
+        if state.basis_change.is_none() {
+            let detected_at = if state.last_seen_at.is_empty() {
+                state.first_seen_at.clone()
+            } else {
+                state.last_seen_at.clone()
+            };
+            state.basis_change = Some(BasisChange {
+                detected_at,
+                ..Default::default()
+            });
+        }
+    } else {
+        state.basis_change = None;
+    }
+}
+
+/// Clear BT #150 pending basis/receiving state from one coordinate record.
+pub(crate) fn clear_pending(state: &mut UpdateCoordinateState) -> bool {
+    let mut changed = false;
+    if state.basis_change.is_some() {
+        state.basis_change = None;
+        changed = true;
+    }
+    if matches!(
+        state.last_error_class.as_str(),
+        "basis_mismatch" | "period_reset_receiving"
+    ) {
+        state.last_error_class.clear();
+        state.last_error.clear();
+        changed = true;
+    }
+    changed
+}
+
+/// Both engines expose adjusted-price warnings only for daily-family periods.
+pub(crate) fn warning_period(period: &str) -> bool {
+    matches!(period, "D" | "W" | "M" | "Y")
 }
 
 /// Exact cross-engine warning string. Keep this format in sync with
@@ -220,6 +287,11 @@ fn collect_file(
     if kr {
         if let Some(coordinates) = raw.get("coordinates").and_then(Value::as_object) {
             for value in coordinates.values() {
+                parse(value);
+            }
+        }
+        if let Some(markers) = raw.get("basis_markers").and_then(Value::as_object) {
+            for value in markers.values() {
                 parse(value);
             }
         }
@@ -279,6 +351,17 @@ pub(crate) fn load_active_changes(root: &str) -> Vec<ActiveBasisChange> {
                 right.period.as_str(),
             )
     });
+    let statuses = crate::candle_store::basis_reimport::status_snapshot(root);
+    for item in &mut items {
+        item.auto_reimport = statuses
+            .get(&(
+                item.market.clone(),
+                item.venue.clone(),
+                item.symbol.clone(),
+                item.period.clone(),
+            ))
+            .map(|status| (*status).to_string());
+    }
     items
 }
 
@@ -339,6 +422,7 @@ mod tests {
             reference_bucket: None,
             ratio: None,
             receiving: false,
+            auto_reimport: None,
         };
         assert_eq!(warning_text(&item), fixture["warning"].as_str().unwrap());
     }
@@ -395,4 +479,55 @@ mod tests {
         assert_eq!(detail.reference_bucket.as_deref(), Some("2026-12"));
         assert_eq!(detail.ratio, Some(0.5));
     }
+    #[test]
+    fn load_active_changes_normalizes_market_and_excludes_minute_like_lean() {
+        let dir = crate::test_temp::TestTempDir::new("bt150-basis-parity");
+        let root = dir.to_path_buf();
+        std::fs::create_dir_all(root.join("candle-store")).unwrap();
+        std::fs::write(
+            root.join("candle-store/_us_update.json"),
+            serde_json::json!({"isolated": {"u": {"state": {
+                "venue":"regular","symbol":"aapl","timeframe":"D",
+                "coverage_state":"missing_retryable","resolved_at":null,"was_isolated":true,
+                "last_error_class":"basis_mismatch","last_error":"basis_mismatch: LS",
+                "last_seen_at":"2026-12-15T01:00:00Z",
+                "basis_change":{"detected_at":"2026-12-15T01:00:00Z"}
+            }}}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("candle-store/_update.json"),
+            serde_json::json!({
+                "coordinates": {
+                    "minute": {
+                        "market":"kr","venue":"krx","symbol":"005930","timeframe":"1m",
+                        "coverage_state":"missing_retryable","resolved_at":null,"was_isolated":true,
+                        "last_error_class":"basis_mismatch","last_error":"basis_mismatch",
+                        "basis_change":{"detected_at":"2026-12-15T01:00:00Z"}
+                    }
+                },
+                "basis_markers": {
+                    "krx:000001:D": {
+                        "venue":"krx","symbol":"000001","timeframe":"D",
+                        "coverage_state":"missing_retryable","resolved_at":null,"was_isolated":true,
+                        "last_error_class":"period_reset_receiving","last_error":"",
+                        "basis_change":{"detected_at":"2026-12-15T01:00:00Z"}
+                    }
+                }
+            }).to_string(),
+        )
+        .unwrap();
+        let loaded = load_active_changes(root.to_str().unwrap());
+        assert_eq!(loaded.len(), 2, "{loaded:?}");
+        assert_eq!(
+            (loaded[0].market.as_str(), loaded[0].venue.as_str(), loaded[0].symbol.as_str(), loaded[0].period.as_str()),
+            ("kr", "krx", "000001", "D")
+        );
+        assert_eq!(
+            (loaded[1].market.as_str(), loaded[1].venue.as_str(), loaded[1].symbol.as_str(), loaded[1].period.as_str()),
+            ("us", "us", "AAPL", "D")
+        );
+        assert!(loaded.iter().all(|item| item.period != "1m"));
+    }
+
 }

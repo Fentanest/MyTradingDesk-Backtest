@@ -2370,66 +2370,52 @@ fn merged_rows(
     merged_rows_inner(root, path, new, period, mode, false)
 }
 
-/// BT #154: tentative US daily adjusted-price overlap bound (20% from 1).
-/// User decision pending; changing the policy below changes only this value/rule.
-const US_DAILY_OVERLAP_RATIO_DEVIATION: f64 = 0.20;
+/// BT #154 / D548: US LS g3204 price display precision (spec Object 15.8,
+/// example "230.9600" = 4 decimal places) gives a half-unit tolerance of 0.00005.
+/// Domestic KRW integer display keeps the existing 0.5 half-won bound.
+const US_LS_PRICE_HALF_UNIT: f64 = 0.00005;
+const KRW_PRICE_HALF_UNIT: f64 = 0.5;
 
-#[derive(Clone, Copy)]
-enum OverlapTolerance {
-    /// Domestic KRW display/integer scale: absolute difference bound.
-    Absolute(f64),
-    /// Fractional foreign price: ratio deviates from 1 by at least this fraction.
-    RelativeFromOne(f64),
+fn price_differs(old: f64, new: f64, tolerance: f64) -> bool {
+    // NaN/Inf must fail closed (the previous ensure!(abs <= 0.5) rejected NaN).
+    !((old - new).abs() <= tolerance)
 }
 
-impl OverlapTolerance {
-    fn differs(self, old: f64, new: f64) -> bool {
-        match self {
-            Self::Absolute(limit) => (old - new).abs() > limit,
-            Self::RelativeFromOne(limit) => {
-                if !(old.is_finite() && new.is_finite() && old > 0.0 && new > 0.0) {
-                    return true;
-                }
-                (new - old).abs() >= old * limit
-            }
-        }
-    }
-}
-
-/// One market-neutral overlap comparison policy. Existing domestic/KIS/LS
-/// guards keep the historical 0.5 absolute bound; the coordinate input format
-/// selects the tentative US D LS Upsert rule in this single place.
+/// One shared overlap comparison policy. Existing domestic/KIS/LS recovery
+/// guards use `preserved`; US daily-family checks use the coordinate-derived
+/// LS display half-unit. The US D LS Upsert guard is the only automatic hook.
 #[derive(Clone, Copy)]
 struct OverlapPriceRule {
-    preserved: OverlapTolerance,
-    us_daily_ls_upsert: Option<OverlapTolerance>,
+    preserved: f64,
+    us_daily_family: Option<f64>,
+    us_daily_ls_upsert: bool,
 }
 
 fn overlap_price_rule(coordinate: &str, period: &str) -> OverlapPriceRule {
+    let us = coordinate.starts_with("candle-store/us/");
     OverlapPriceRule {
-        preserved: OverlapTolerance::Absolute(0.5),
-        us_daily_ls_upsert: (coordinate.starts_with("candle-store/us/") && period == "D")
-            .then_some(OverlapTolerance::RelativeFromOne(
-                US_DAILY_OVERLAP_RATIO_DEVIATION,
-            )),
+        preserved: KRW_PRICE_HALF_UNIT,
+        us_daily_family: (us && matches!(period, "D" | "W" | "M" | "Y"))
+            .then_some(US_LS_PRICE_HALF_UNIT),
+        us_daily_ls_upsert: us && period == "D",
     }
 }
 
 impl OverlapPriceRule {
     fn preserved_close_differs(self, old: f64, new: f64) -> bool {
-        self.preserved.differs(old, new)
+        price_differs(old, new, self.preserved)
     }
     fn preserved_ohlc_differs(self, a: &Row, b: &Row) -> bool {
         Self::ohlc_differs_with(self.preserved, a, b)
     }
     fn us_daily_ls_upsert_active(self) -> bool {
-        self.us_daily_ls_upsert.is_some()
+        self.us_daily_ls_upsert
     }
     fn us_daily_close_differs(self, old: f64, new: f64) -> bool {
-        self.us_daily_ls_upsert
-            .is_some_and(|tolerance| tolerance.differs(old, new))
+        self.us_daily_family
+            .is_some_and(|tolerance| price_differs(old, new, tolerance))
     }
-    fn ohlc_differs_with(tolerance: OverlapTolerance, a: &Row, b: &Row) -> bool {
+    fn ohlc_differs_with(tolerance: f64, a: &Row, b: &Row) -> bool {
         [
             (a.candle.open, b.candle.open),
             (a.candle.high, b.candle.high),
@@ -2437,8 +2423,21 @@ impl OverlapPriceRule {
             (a.candle.close, b.candle.close),
         ]
         .iter()
-        .any(|(a, b)| tolerance.differs(*a, *b))
+        .any(|(a, b)| price_differs(*a, *b, tolerance))
     }
+}
+
+/// BT #154 / D548: shared adjusted-price overlap comparison for a US daily-family
+/// coordinate (D/W/M/Y), used by the WAL and US W/M/Y period collection.
+pub(crate) fn adjusted_price_overlap_differs(
+    coordinate: &str,
+    period: &str,
+    old: f64,
+    new: f64,
+) -> bool {
+    overlap_price_rule(coordinate, period)
+        .us_daily_family
+        .is_some_and(|tolerance| price_differs(old, new, tolerance))
 }
 
 pub(crate) fn overlap_close_differs(
@@ -2448,6 +2447,11 @@ pub(crate) fn overlap_close_differs(
     new: f64,
 ) -> bool {
     overlap_price_rule(coordinate, period).preserved_close_differs(old, new)
+}
+
+/// Shared domestic 0.5 half-won bound for KRX finality witness comparison.
+pub(crate) fn krx_price_differs(old: f64, new: f64) -> bool {
+    price_differs(old, new, KRW_PRICE_HALF_UNIT)
 }
 
 fn us_daily_proof_response_at(

@@ -118,7 +118,7 @@ test("BT #150 깜빡임 금지: 0.5초 간격 문구 기록·배경 갱신 2회 
   const started = Date.now();
   while (Date.now() - started < 11000) {
     samples.push(await panel(page).innerText());
-    if (poll === 1) await page.screenshot({ path: `${shotDir}/bt150-flicker-before-${info.project.name}.png`, fullPage: true });
+    if (poll === 1 && shotDir) await page.screenshot({ path: `${shotDir}/bt150-flicker-before-${info.project.name}.png`, fullPage: true });
     await page.waitForTimeout(500);
   }
   expect(poll).toBeGreaterThanOrEqual(3);

@@ -134,6 +134,7 @@ mod halt;
 pub(crate) mod kis_pages;
 pub(crate) mod period_reset;
 pub(crate) mod kis_reimport;
+pub(crate) mod basis_reimport;
 mod parallel_update;
 
 const GENERATION_BUSY_RETRY_MS: [u64; 3] = [25, 100, 400];
@@ -560,6 +561,9 @@ pub struct UpdateProgress {
     /// CAL-0h: exhausted closed W/M/Y bucket sets, carried across campaigns.
     /// These remain gaps; only new bucket/store evidence reopens their budget.
     pub period_exhausted: BTreeMap<String, period_completion::PeriodExhaustion>,
+    /// BT #150 B2: active basis/receiving markers carried across KR campaigns.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub basis_markers: BTreeMap<String, UpdateCoordinateState>,
     /// D544: scheduled automatic update skipped D/1m for a venue because its
     /// BoundaryPlan proved the target date confirmed/rule closed. Manual,
     /// backfill, resume, uncertain verdicts, storage and W/M/Y never skip.
@@ -3704,6 +3708,7 @@ fn apply_scope_block(
 }
 
 struct UpdateFailureObservation<'a> {
+    root: &'a str,
     provider: UpdateProvider,
     attempt: u32,
     error: &'a UpdateAttemptError,
@@ -3718,6 +3723,7 @@ fn materialize_failure(
     observation: UpdateFailureObservation<'_>,
 ) -> String {
     let UpdateFailureObservation {
+        root,
         provider,
         attempt,
         error,
@@ -3732,6 +3738,9 @@ fn materialize_failure(
         .coordinates
         .get(&id)
         .is_none_or(|c| !c.was_isolated);
+    let marker_key = basis_marker_key(&task.venue, &task.code, &task.period);
+    let marker_basis = progress.basis_markers.remove(&marker_key)
+        .and_then(|marker| marker.basis_change);
     let state = progress
         .coordinates
         .entry(id.clone())
@@ -3748,6 +3757,9 @@ fn materialize_failure(
             first_seen_at: now.to_string(),
             ..UpdateCoordinateState::default()
         });
+    if state.basis_change.is_none() {
+        state.basis_change = marker_basis;
+    }
     state.execution_state = execution_state;
     state.coverage_state = if error.kind == UpdateErrorKind::RecoveryConflict {
         UpdateCoverageState::RecoveryConflict
@@ -3766,48 +3778,21 @@ fn materialize_failure(
     state.source = provider.as_str().to_string();
     state.last_seen_at = now.to_string();
     state.next_retry_at = next_retry_at.clone();
-    let had_basis_mismatch = state.basis_change.is_some()
-        || state.last_error_class == "basis_mismatch";
-    if error.error_class == "basis_mismatch" {
-        let previous = state.basis_change.clone();
-        let detected_at = previous
-            .as_ref()
-            .map(|basis| basis.detected_at.clone())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| now.to_string());
-        let detail = error.basis_change.as_ref();
-        state.basis_change = Some(crate::basis_change::BasisChange {
-            detected_at,
-            reference_bucket: detail
-                .and_then(|item| item.reference_bucket.clone())
-                .or_else(|| previous.as_ref().and_then(|item| item.reference_bucket.clone())),
-            ratio: detail
-                .and_then(|item| item.ratio)
-                .or_else(|| previous.as_ref().and_then(|item| item.ratio)),
-            issue_kind: detail
-                .and_then(|item| item.issue_kind.clone())
-                .or_else(|| previous.as_ref().and_then(|item| item.issue_kind.clone())),
-        });
-    } else if had_basis_mismatch {
-        if state.basis_change.is_none() {
-            let detected_at = if state.last_seen_at.is_empty() {
-                state.first_seen_at.clone()
-            } else {
-                state.last_seen_at.clone()
-            };
-            state.basis_change = Some(crate::basis_change::BasisChange {
-                detected_at,
-                ..Default::default()
-            });
-        }
-    } else {
-        state.basis_change = None;
-    }
+    crate::basis_change::record_attempt(
+        state,
+        &error.error_class,
+        error.basis_change.as_ref(),
+        now,
+    );
     state.last_error_class = error.error_class.clone();
     state.last_error = error.message.clone();
     state.resolved_at = None;
     state.was_isolated = true;
     merge_proof_ids(&mut state.proof_ids, &error.proof_ids);
+    if state.timeframe == "D" && error.error_class == "basis_mismatch" {
+        let snapshot = state.clone();
+        let _ = crate::candle_store::basis_reimport::enqueue_from_state(root, &snapshot, None);
+    }
 
     let next_coverage = state.coverage_state;
     if let Some(previous) = previous_coverage {
@@ -3946,6 +3931,7 @@ fn settle_task(
     now: &str,
 ) {
     let id = coordinate_id(progress, task);
+    let marker_key = basis_marker_key(&task.venue, &task.code, &task.period);
     let previous = progress.coordinates.get(&id).map(|state| {
         (
             state.execution_state.as_str().to_string(),
@@ -3980,6 +3966,7 @@ fn settle_task(
             .entry(coverage.as_str().to_string())
             .or_default() += 1;
     }
+    let mut resolved_complete = false;
     if let Some(state) = progress.coordinates.get_mut(&id) {
         state.execution_state = UpdateExecutionState::Settled;
         state.coverage_state = coverage;
@@ -3989,18 +3976,14 @@ fn settle_task(
         // 빠짐(`TargetRemoved`)은 해결이 아니다 — 해결 시각·이전 실패 해결을 찍지 않는다.
         let resolved = coverage.is_complete() && coverage != UpdateCoverageState::TargetRemoved;
         state.resolved_at = resolved.then(|| now.to_string());
-        if resolved
-            && (state.basis_change.is_some()
-                || matches!(
-                    state.last_error_class.as_str(),
-                    "basis_mismatch" | "period_reset_receiving"
-                ))
-        {
-            state.basis_change = None;
-            state.last_error_class.clear();
-            state.last_error.clear();
+        if resolved {
+            crate::basis_change::clear_pending(state);
         }
         merge_proof_ids(&mut state.proof_ids, proof_ids);
+        resolved_complete = resolved;
+    }
+    if resolved_complete {
+        progress.basis_markers.remove(&marker_key);
     }
     if coverage.is_complete() && coverage != UpdateCoverageState::TargetRemoved {
         if let Some(failure) = progress.failures.get_mut(&task.key) {
@@ -4591,18 +4574,39 @@ async fn run_one_update_task<E: UpdateExecutor>(
             .entry(UpdateCoverageState::default().as_str().into())
             .or_default() += 1;
     }
+    let marker_key = basis_marker_key(&task.venue, &task.code, &task.period);
+    let carried_marker = progress.basis_markers.get(&marker_key).cloned();
     progress
         .coordinates
         .entry(coordinate_id(progress, task))
-        .or_insert_with(|| UpdateCoordinateState {
-            campaign_id: progress.campaign_id.clone(),
-            asset: "equity".into(),
-            market: "kr".into(),
-            venue: task.venue.clone(),
-            symbol: task.code.clone(),
-            timeframe: task.period.clone(),
-            bucket_id,
-            ..Default::default()
+        .or_insert_with(|| {
+            let mut state = UpdateCoordinateState {
+                campaign_id: progress.campaign_id.clone(),
+                asset: "equity".into(),
+                market: "kr".into(),
+                venue: task.venue.clone(),
+                symbol: task.code.clone(),
+                timeframe: task.period.clone(),
+                bucket_id,
+                ..Default::default()
+            };
+            if let Some(marker) = carried_marker {
+                state.basis_change = marker.basis_change;
+                if matches!(
+                    marker.last_error_class.as_str(),
+                    "basis_mismatch" | "period_reset_receiving"
+                ) {
+                    state.last_error_class = marker.last_error_class;
+                    state.last_error = marker.last_error;
+                }
+                state.was_isolated = marker.was_isolated;
+                state.coverage_state = if marker.coverage_state.is_complete() {
+                    UpdateCoverageState::MissingRetryable
+                } else {
+                    marker.coverage_state
+                };
+            }
+            state
         });
     let target_date = task_target_date(progress, task).to_string();
     let id = coordinate_id(progress, task);
@@ -4931,6 +4935,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
                     progress,
                     task,
                     UpdateFailureObservation {
+                        root: data_root,
                         provider: UpdateProvider::Kis,
                         attempt: attempts,
                         error: &error,
@@ -5455,6 +5460,51 @@ fn merge_same_day_venues(
     Ok(())
 }
 
+pub(crate) fn basis_marker_key(venue: &str, symbol: &str, timeframe: &str) -> String {
+    format!("{}:{}:{}", normalize_venue(venue), symbol, timeframe)
+}
+
+fn active_basis_state(state: &UpdateCoordinateState) -> bool {
+    state.basis_change.is_some()
+        || matches!(
+            state.last_error_class.as_str(),
+            "basis_mismatch" | "period_reset_receiving"
+        )
+}
+
+fn carried_basis_markers(previous: &UpdateProgress) -> BTreeMap<String, UpdateCoordinateState> {
+    let mut markers: BTreeMap<String, UpdateCoordinateState> = previous
+        .basis_markers
+        .iter()
+        .filter(|(_, state)| active_basis_state(state))
+        .map(|(key, state)| (key.clone(), state.clone()))
+        .collect();
+    for state in previous.coordinates.values().filter(|state| active_basis_state(state)) {
+        let mut carried = state.clone();
+        carried.kis_pages = None;
+        markers.insert(
+            basis_marker_key(&state.venue, &state.symbol, &state.timeframe),
+            carried,
+        );
+    }
+    markers
+}
+
+pub(crate) fn clear_basis_markers_for(
+    progress: &mut UpdateProgress,
+    venue: &str,
+    symbol: &str,
+    timeframe: &str,
+) -> bool {
+    let before = progress.basis_markers.len();
+    progress.basis_markers.retain(|_, state| {
+        !(state.venue.eq_ignore_ascii_case(venue)
+            && state.symbol == symbol
+            && state.timeframe == timeframe)
+    });
+    progress.basis_markers.len() != before
+}
+
 /// `admitted` turns true only once collector and ledger admission both passed.
 #[allow(clippy::too_many_arguments)]
 async fn run_update_admitted<E: UpdateExecutor>(
@@ -5483,6 +5533,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
     let previous = parallel_update::load(data_root)?;
     let previous_daily_coverage = previous.daily_coverage.clone();
     let previous_period_exhausted = previous.period_exhausted.clone();
+    let previous_basis_markers = carried_basis_markers(&previous);
     let kst = crate::util::kst_offset();
     let today = now.with_timezone(&kst).format("%Y-%m-%d").to_string();
     // Only a process-interrupted running campaign resumes. A settled campaign with
@@ -5573,6 +5624,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
     if !resuming && !same_day_merge {
         progress.daily_coverage = previous_daily_coverage;
         progress.period_exhausted = previous_period_exhausted;
+        progress.basis_markers = previous_basis_markers;
         progress.campaign_id = format!("kr-equity-{}-{}", target_date, now.timestamp_millis());
         progress.started_at = now.to_rfc3339();
         progress.errors = 0;

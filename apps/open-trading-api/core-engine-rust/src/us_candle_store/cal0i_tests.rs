@@ -430,11 +430,14 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
         .clone();
     let partial_response = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let partial_mode = partial_response.clone();
+    let same_basis = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let same = same_basis.clone();
     let seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let requests = seen.clone();
     let app = axum::Router::new().route("/v2/execute", axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
         let requests = requests.clone();
         let partial_mode = partial_mode.clone();
+        let same = same.clone();
         async move {
             requests.lock().unwrap().push(request.clone());
             if request["tr"] == "g3203" {
@@ -444,11 +447,12 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
                         "g3203OutBlock1":[{"date":"20260925","loctime":"093100","open":"50","high":"50","low":"50","close":"50","exevol":"1"}]},
                     "sent_at":"2026-09-25T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"retryable":false,"error":null}));
             }
-            let mut response = serde_json::json!({"request_id":request["request_id"],"tr":"g3204","status":200,"headers":{"tr_cont":"N","tr_cont_key":""},"payload":{"rsp_cd":"00000","rsp_msg":"success","g3204OutBlock":{"cts_date":"","cts_info":""},"g3204OutBlock1":(["20260904","20260911","20260918","20260925","20260928"].map(|date|serde_json::json!({"date":date,"open":"50","high":"50","low":"50","close":"50","volume":"1","amount":"50"})))},"sent_at":"2026-09-25T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"retryable":false,"error":null});
+            let basis = if same.load(Ordering::Relaxed) { "100" } else { "50" };
+            let mut response = serde_json::json!({"request_id":request["request_id"],"tr":"g3204","status":200,"headers":{"tr_cont":"N","tr_cont_key":""},"payload":{"rsp_cd":"00000","rsp_msg":"success","g3204OutBlock":{"cts_date":"","cts_info":""},"g3204OutBlock1":(["20260904","20260911","20260918","20260925","20260928"].map(|date|serde_json::json!({"date":date,"open":basis,"high":basis,"low":basis,"close":basis,"volume":"1","amount":basis})))},"sent_at":"2026-09-25T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"retryable":false,"error":null});
             if partial_mode.load(Ordering::Relaxed) {
                 response["headers"]["tr_cont"] = serde_json::json!("Y");
                 response["payload"]["g3204OutBlock"]["cts_date"] = serde_json::json!("20260928");
-                response["payload"]["g3204OutBlock1"] = serde_json::json!([{"date":"20260929","open":"50","high":"50","low":"50","close":"50","volume":"1","amount":"50"}]);
+                response["payload"]["g3204OutBlock1"] = serde_json::json!([{"date":"20260929","open":basis,"high":basis,"low":basis,"close":basis,"volume":"1","amount":basis}]);
             }
             axum::Json(response)
         }
@@ -499,23 +503,24 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
     )
     .await
     .unwrap();
-    assert_eq!(outcome, incremental::Disposition::Settled(true));
+    // D549: 미장 W/M/Y 닫힌 버킷 가격 차이는 자동 전체 재요청·재적재 없이
+    // basis_mismatch 로 보류되고 #150 목록에 남는다(파일 불변, 요청 1회).
+    assert_eq!(outcome, incremental::Disposition::Settled(false));
     let stored = read_candles(&f.root, "W", "S00000");
-    assert_eq!(stored, ["2026-09-04", "2026-09-11", "2026-09-18", "2026-09-25", "2026-09-28"].map(|date| bar(date, 50.)));
+    assert_eq!(stored, ["2026-09-04", "2026-09-11"].map(|date| bar(date, 100.)));
     let requests = seen.lock().unwrap();
-    assert_eq!(
-        requests.len(),
-        2,
-        "incremental overlap detects split then full-history rebase"
-    );
-    for request in requests.iter() {
-        assert_eq!(request["confirmed_us_equity_period"], true);
-    }
-    assert!(!update_state_path(&f.root).exists());
-    assert_eq!(planned(&f, &universe, "2026-09-25T20:00:01Z").frozen_legs.len(), 3);
+    assert_eq!(requests.len(), 1, "D549: no automatic full-history refetch");
+    assert_eq!(requests[0]["confirmed_us_equity_period"], true);
     assert_eq!(requests[0]["body"]["g3204InBlock"]["sdate"], "20260831");
     assert_eq!(requests[0]["body"]["g3204InBlock"]["edate"], "20260925");
     drop(requests);
+    let held = st.isolated.get(&incremental::key(&leg)).expect("D549 hold state");
+    assert_eq!(held.state.last_error_class, "basis_mismatch");
+    assert!(held.state.basis_change.is_some());
+    assert_eq!(planned(&f, &universe, "2026-09-25T20:00:01Z").frozen_legs.len(), 3);
+    // D549 does not enqueue W/M/Y into the daily automatic queue.
+    assert!(crate::candle_store::basis_reimport::status_snapshot(&f.root).is_empty());
+    same_basis.store(true, Ordering::Relaxed);
     partial_response.store(true, Ordering::Relaxed);
     let mut partial = planned(&f, &universe, "2026-09-25T20:00:01Z");
     partial.period_only = true;
@@ -524,7 +529,7 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
     incremental::one(&f.root, &mut partial, &leg, &mut executor, &mut budget,
         &incremental::Policy { deadline: None, delays: [std::time::Duration::ZERO; 2] }).await.unwrap();
     assert_eq!(budget.used, 1);
-    assert!(read_candles(&f.root, "W", "S00000").contains(&bar("2026-09-29", 50.)));
+    assert!(read_candles(&f.root, "W", "S00000").contains(&bar("2026-09-29", 100.)));
     let item = partial.isolated.get(&incremental::key(&leg)).unwrap();
     assert!(!item.state.coverage_state.is_complete());
     let intent = item.state.commit_intent.clone().unwrap();

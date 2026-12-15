@@ -48,6 +48,7 @@ impl View {
         match (self, key) {
             (Self::Checkpoint, "journal") => Some(Self::Journal),
             (Self::Checkpoint, "coordinates") => Some(Self::Coordinates),
+            (Self::Checkpoint, "basis_markers") => Some(Self::Coordinates),
             (Self::Checkpoint, "isolated") => Some(Self::Isolations),
             (Self::Checkpoint, "inflight") | (Self::Isolations, _) => Some(Self::Isolation),
             (Self::Coordinates, _) | (Self::Isolation, "state") => Some(Self::State),

@@ -1092,11 +1092,17 @@ async fn merge_write_impl<'a>(
                     let stored = period_completion::membership(&old, period);
                     let incoming = period_completion::membership(new, period);
                     anyhow::ensure!(
-                        old.is_empty()
-                            || (!stored.is_disjoint(&incoming)
-                                && !period_completion::mismatch(&old, new, period)),
+                        old.is_empty() || !stored.is_disjoint(&incoming),
                         "recovery_conflict: KIS price basis overlap missing or changed"
                     );
+                    if let Some(detail) = period_completion::mismatch_detail(
+                        &old,
+                        new,
+                        period,
+                        chrono::Utc::now().timestamp(),
+                    ) {
+                        return Err(period_completion::mismatch_error(detail));
+                    }
                 }
                 Ok(())
             }
@@ -1147,11 +1153,13 @@ async fn write_period(
             period_completion::membership(&existing, period).is_subset(&replaced),
             "recovery_conflict: rebase would drop stored buckets"
         );
-    } else {
-        anyhow::ensure!(
-            !period_completion::mismatch(&existing, bars, period),
-            "recovery_conflict: concurrent price basis change"
-        );
+    } else if let Some(detail) = period_completion::mismatch_detail(
+        &existing,
+        bars,
+        period,
+        chrono::Utc::now().timestamp(),
+    ) {
+        return Err(period_completion::mismatch_error(detail));
     }
     crate::candle_integrity::validate_or_quarantine(
         root,

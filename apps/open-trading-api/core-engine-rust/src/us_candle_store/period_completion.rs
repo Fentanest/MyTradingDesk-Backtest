@@ -287,18 +287,45 @@ pub(super) fn verify_stored_complete(root: &str, leg: &UpdateLeg) -> Result<Vec<
     Ok(proofs.into_iter().collect())
 }
 
-// Compare by logical bucket, allowing providers' date labels to differ. US prices
-// are fractional: the domestic 0.5 KRW tolerance would miss small stock splits.
-pub(super) fn mismatch(existing: &[Candle], incoming: &[Candle], period: &str) -> bool {
+// D548/D549: closed logical buckets use the shared overlap comparator. Forming
+// or unsettled buckets are excluded so normal period updates are not rejected.
+pub(super) fn mismatch_detail(
+    existing: &[Candle],
+    incoming: &[Candle],
+    period: &str,
+    now_ts: i64,
+) -> Option<(String, f64, f64)> {
     let old: BTreeMap<_, _> = existing
         .iter()
+        .filter(|c| !crate::us_candle_store::is_unsettled_daily_bar(c.ts, period, now_ts))
         .filter_map(|c| bucket(c, period).map(|b| (b, c.close)))
         .collect();
-    incoming.iter().any(|c| {
-        bucket(c, period)
-            .and_then(|b| old.get(&b))
-            .is_some_and(|p| (p - c.close).abs() > 0.000001_f64.max(p.abs() * 1e-7))
-    })
+    for c in incoming {
+        if crate::us_candle_store::is_unsettled_daily_bar(c.ts, period, now_ts) {
+            continue;
+        }
+        let Some(b) = bucket(c, period) else { continue };
+        if let Some(previous) = old.get(&b) {
+            if crate::candle_wal::adjusted_price_overlap_differs(
+                "candle-store/us/",
+                period,
+                *previous,
+                c.close,
+            ) {
+                return Some((b, *previous, c.close));
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn mismatch_error(detail: (String, f64, f64)) -> anyhow::Error {
+    crate::basis_change::mismatch(
+        "basis_mismatch: LS adjusted-price overlap close differs",
+        Some(detail.0),
+        Some(detail.1),
+        Some(detail.2),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,38 +359,13 @@ pub(super) async fn collect(
     .await;
     budget.spend_calls(meter.load(Ordering::Relaxed));
     let (fetch, _) = fetched?;
-    let mut bars = to_store_candles(&fetch.candles);
+    let bars = to_store_candles(&fetch.candles);
     let existing = read_range(&state.data_root, period, &sym.symbol, None, None);
-    let rebase = mismatch(&existing, &bars, period);
-    if rebase {
-        anyhow::ensure!(max_attempts.is_none(), "requires_rebase");
-        let (guard, meter) = leg_guard(period, budget.walk_call_limit());
-        let full = fetch_daily(
-            state,
-            DailyFetchRequest {
-                sym,
-                period,
-                sdate: DAILY_FLOOR_DATE,
-                edate: &plan.end.replace('-', ""),
-                bucket_id,
-                exact_target: target,
-                max_pages: budget.page_limit(UPDATE_DAILY_MAX_PAGES),
-                guard: Some(&guard),
-                max_physical_attempts: None,
-                weekend_now: now,
-            },
-        )
-        .await;
-        budget.spend_calls(meter.load(Ordering::Relaxed));
-        let (full, _) = full.map_err(|e| anyhow!("recovery_conflict: {e:#}"))?;
-        anyhow::ensure!(
-            !full.truncated && full.end_signal.is_some(),
-            "recovery_conflict: partial history"
-        );
-        bars = to_store_candles(&full.candles);
+    if let Some(detail) = mismatch_detail(&existing, &bars, period, chrono::Utc::now().timestamp()) {
+        return Err(mismatch_error(detail));
     }
-    let write = write_period(&state.data_root, &sym.symbol, period, &bars, rebase);
-    let stored_rows = if bars.is_empty() || (!rebase && fetch.truncated) {
+    let write = write_period(&state.data_root, &sym.symbol, period, &bars, false);
+    let stored_rows = if bars.is_empty() || fetch.truncated {
         // Preserve partial rows without awarding the enclosing attempt a
         // collection-complete receipt that recovery could misread as success.
         crate::candle_wal::collection_scope(String::new(), write).await?
@@ -372,7 +374,7 @@ pub(super) async fn collect(
     anyhow::ensure!(!bars.is_empty() || provider_gaps.unhandled + provider_gaps.excluded > 0,
         "ls_no_data_without_proof: empty period response");
     // A capped walk keeps received rows, but does not claim provider completion.
-    anyhow::ensure!(rebase || !fetch.truncated, "period_range_incomplete: provider walk truncated");
+    anyhow::ensure!(!fetch.truncated, "period_range_incomplete: provider walk truncated");
     let proof_ids = complete(&state.data_root, &sym.symbol, sym.security_key.as_deref(), period, plan)?;
     Ok(UpdatePeriodOutcome {
         provider_gaps,
@@ -390,10 +392,17 @@ pub(super) fn check_supplement(root: &str, leg: &UpdateLeg, incoming: &[Candle])
         anyhow::ensure!(
             incoming
                 .iter()
-                .any(|c| bucket(c, &leg.period).is_some_and(|b| old.contains(&b)))
-                && !mismatch(&stored, incoming, &leg.period),
+                .any(|c| bucket(c, &leg.period).is_some_and(|b| old.contains(&b))),
             "recovery_conflict: KIS price basis overlap missing or changed"
         );
+        if let Some(detail) = mismatch_detail(
+            &stored,
+            incoming,
+            &leg.period,
+            chrono::Utc::now().timestamp(),
+        ) {
+            return Err(mismatch_error(detail));
+        }
     }
     Ok(())
 }

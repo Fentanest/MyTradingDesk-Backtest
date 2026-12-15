@@ -851,6 +851,7 @@ pub(super) async fn collect(
                     progress,
                     task,
                     UpdateFailureObservation {
+                        root: &state.data_root,
                         provider: UpdateProvider::Kis,
                         attempt: 1,
                         error: &error,
@@ -1231,14 +1232,24 @@ async fn collect_pages_inner(
     .await?;
     let candles: Vec<_> = persisted_rows.iter().map(|r| r.candle).collect();
     let coordinate = crate::candle_wal::coordinate(&state.data_root, &csv_path(&state.data_root, &task.venue, &task.period, &task.code))?;
-    let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
     let full_start = plan.map_or(FLOOR_DATE.to_string(), |p| p.start.replace('-', ""));
     let expected = Cursor::new(&task.period, &full_start, &target.replace('-', ""))?;
-    if journal.cursor.finished() && journal.cursor.start <= expected.start {
-        super::period_reset::finish_receiving(&state.data_root, &coordinate)?;
+    let (journal_start, journal_end, receiving_done) = {
+        let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
+        (
+            journal.cursor.start,
+            journal.cursor.end,
+            journal.cursor.finished() && journal.cursor.start <= expected.start,
+        )
+    };
+    // BT #150: complete reception clears the receiving marker even when the
+    // provider leaves an uncovered gap, before the gap early return settles the
+    // coordinate as incomplete.
+    if receiving_done {
+        super::period_reset::finish_receiving_progress(&state.data_root, &coordinate, progress)?;
     }
     let gaps=crate::provider_bad_rows::ingestion::gaps(&state.data_root,"kr",&task.venue,&task.code,&task.period,
-        Some((journal.cursor.start,journal.cursor.end)))?;
+        Some((journal_start,journal_end)))?;
     if gaps.unhandled+gaps.excluded>0 {
         return Ok(UpdateProviderSuccess::ProviderGap{rows:stored,proof_ids:gaps.item_ids,unhandled:gaps.unhandled,excluded:gaps.excluded});
     }
@@ -1256,28 +1267,29 @@ async fn collect_pages_inner(
     {
         anyhow::bail!("ls_no_data_without_proof: target_date_missing");
     }
-    if require_target
-        && matches!(task.period.as_str(), "W" | "M" | "Y")
-        && journal.cursor.termination == Some(Termination::RangeComplete)
-        && journal.cursor.start <= expected.start
-        && !journal.pages.is_empty()
-    {
-        let proof_ids: Vec<&str> = journal
-            .pages
-            .iter()
-            .map(|page| page.provider_document_id.as_str())
-            .collect();
-        let last = proof_ids.last().copied().unwrap_or("");
-        let proof_sha = crate::candle_csv::sha(proof_ids.join(",").as_bytes());
-        super::period_completion::record_verified(
-            &state.data_root,
-            &coordinate,
-            task,
-            &journal.cursor.date(journal.cursor.start),
-            &target.replace('-', ""),
-            last,
-            &proof_sha,
-        )?;
+    if require_target && matches!(task.period.as_str(), "W" | "M" | "Y") {
+        let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
+        if journal.cursor.termination == Some(Termination::RangeComplete)
+            && journal.cursor.start <= expected.start
+            && !journal.pages.is_empty()
+        {
+            let proof_ids: Vec<&str> = journal
+                .pages
+                .iter()
+                .map(|page| page.provider_document_id.as_str())
+                .collect();
+            let last = proof_ids.last().copied().unwrap_or("");
+            let proof_sha = crate::candle_csv::sha(proof_ids.join(",").as_bytes());
+            super::period_completion::record_verified(
+                &state.data_root,
+                &coordinate,
+                task,
+                &journal.cursor.date(journal.cursor.start),
+                &target.replace('-', ""),
+                last,
+                &proof_sha,
+            )?;
+        }
     }
     let proof_ids = persisted_rows
         .iter()

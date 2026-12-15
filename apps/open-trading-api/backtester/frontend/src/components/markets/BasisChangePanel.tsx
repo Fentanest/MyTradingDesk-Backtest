@@ -75,7 +75,9 @@ export function BasisChangePanel({ observations }: { observations: ObservationVi
                 <td>{candlePeriodLabel(item.period)}</td>
                 <td>{shortTime(item.detected_at)}</td>
                 <td>{basisChangeDifference(item)}</td>
-                <td>{item.receiving ? <span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>다시 받는 중</span>
+                <td>{item.auto_reimport === "reimporting" ? <span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>자동 다시 받는 중</span>
+                  : item.auto_reimport === "failed" ? <><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal", marginRight: 6 }}>자동 다시 받기 실패</span><Link className="ds-btn ds-btn--sm" href={basisReimportHref(item)}>다시 받기</Link></>
+                  : item.receiving ? <span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>다시 받는 중</span>
                   : <Link className="ds-btn ds-btn--sm" href={basisReimportHref(item)}>다시 받기</Link>}</td>
               </tr>;
             })}</tbody>

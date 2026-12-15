@@ -586,6 +586,30 @@ fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
                 state.was_isolated = true;
             }
         }
+        let marker_key = super::basis_marker_key(venue, symbol, period);
+        if progress.coordinates.values().any(|state| {
+            state.venue == venue && state.symbol == symbol && state.timeframe == period
+        }) {
+            progress.basis_markers.remove(&marker_key);
+        } else if let Some(marker) = progress.basis_markers.get_mut(&marker_key) {
+            if marker.basis_change.is_none() && marker.last_error_class == "basis_mismatch" {
+                marker.basis_change = Some(crate::basis_change::BasisChange {
+                    detected_at: if marker.last_seen_at.is_empty() {
+                        marker.first_seen_at.clone()
+                    } else {
+                        marker.last_seen_at.clone()
+                    },
+                    ..Default::default()
+                });
+            }
+            marker.execution_state = UpdateExecutionState::Settled;
+            marker.coverage_state = UpdateCoverageState::MissingRetryable;
+            marker.last_error_class = "period_reset_receiving".into();
+            marker.resolved_at = None;
+            if marker.basis_change.is_some() {
+                marker.was_isolated = true;
+            }
+        }
         if retirement { progress.coordinates.retain(|_, s| !(s.venue == venue && s.symbol == symbol && s.timeframe == period)); }
         progress.period_exhausted.remove(&key);
         progress.failures.remove(&key);
@@ -626,7 +650,7 @@ fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
 }
 /// Called only after the existing KIS cursor proves range completion/exhaustion,
 /// after raw-proof verification and page persistence (including a missing tail).
-pub(crate) fn finish_receiving(root: &str, c: &str) -> Result<()> {
+fn mark_receiving_done(root: &str, c: &str) -> Result<()> {
     if let Some(mut r) = read_reset(root, c)? {
         anyhow::ensure!(
             r.stage == Stage::Settled,
@@ -636,7 +660,45 @@ pub(crate) fn finish_receiving(root: &str, c: &str) -> Result<()> {
             r.receiving = false;
             save(root, &r)?;
         }
-        clear_basis_receiving(root, c)?;
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn clear_basis_receiving_in_progress(
+    progress: &mut UpdateProgress,
+    venue: &str,
+    period: &str,
+    symbol: &str,
+) -> bool {
+    let mut changed = false;
+    for state in progress.coordinates.values_mut().filter(|state| {
+        state.venue == venue && state.symbol == symbol && state.timeframe == period
+    }) {
+        changed |= crate::basis_change::clear_pending(state);
+    }
+    changed |= super::clear_basis_markers_for(progress, venue, symbol, period);
+    changed
+}
+
+pub(crate) fn finish_receiving(root: &str, c: &str) -> Result<()> {
+    mark_receiving_done(root, c)?;
+    clear_basis_receiving(root, c)
+}
+
+/// KIS worker path: clear the in-memory progress that is saved after the walk;
+/// a disk read-modify-write here would be overwritten by the worker snapshot.
+pub(crate) fn finish_receiving_progress(
+    root: &str,
+    c: &str,
+    progress: &mut UpdateProgress,
+) -> Result<()> {
+    mark_receiving_done(root, c)?;
+    let parts: Vec<_> = c.split('/').collect();
+    if let ["candle-store", venue @ ("krx" | "nxt" | "unified"), period, file] =
+        parts.as_slice()
+    {
+        clear_basis_receiving_in_progress(progress, venue, period, file.trim_end_matches(".csv"));
     }
     Ok(())
 }
@@ -660,28 +722,7 @@ fn clear_basis_receiving(root: &str, c: &str) -> Result<()> {
         return Ok(());
     }
     let mut progress = parallel_update::load(root)?;
-    let mut changed = false;
-    for state in progress.coordinates.values_mut().filter(|state| {
-        state.venue == venue && state.symbol == symbol && state.timeframe == period
-    }) {
-        if state.basis_change.is_some()
-            || matches!(
-                state.last_error_class.as_str(),
-                "basis_mismatch" | "period_reset_receiving"
-            )
-        {
-            state.basis_change = None;
-            if matches!(
-                state.last_error_class.as_str(),
-                "basis_mismatch" | "period_reset_receiving"
-            ) {
-                state.last_error_class.clear();
-                state.last_error.clear();
-            }
-            changed = true;
-        }
-    }
-    if changed {
+    if clear_basis_receiving_in_progress(&mut progress, venue, period, symbol) {
         crate::backfill_util::write_atomic(
             &update_progress_path(root),
             &serde_json::to_string(&progress)?,

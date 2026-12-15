@@ -31,7 +31,7 @@ def warning_text(item: dict) -> str:
     )
 
 
-def _active_change(state: dict) -> dict | None:
+def _active_change(state: dict, kr: bool = True) -> dict | None:
     if not isinstance(state, dict):
         return None
     basis = state.get("basis_change")
@@ -46,7 +46,8 @@ def _active_change(state: dict) -> dict | None:
         return None
     if state.get("resolved_at") is not None:
         return None
-    market = "us" if str(state.get("market", "")).strip().lower() == "us" else "kr"
+    raw_market = str(state.get("market", "")).strip().lower()
+    market = "us" if raw_market == "us" or (not raw_market and not kr) else "kr"
     raw_venue = str(state.get("venue", "")).strip().lower()
     venue = "us" if market == "us" else (raw_venue if raw_venue in {"nxt", "unified"} else "krx")
     raw_symbol = str(state.get("symbol", ""))
@@ -69,10 +70,11 @@ def _state_values(raw: dict, kr: bool):
     if not isinstance(raw, dict):
         return
     if kr:
-        coordinates = raw.get("coordinates")
-        if isinstance(coordinates, dict):
-            for value in coordinates.values():
-                yield value
+        for field in ("coordinates", "basis_markers"):
+            coordinates = raw.get(field)
+            if isinstance(coordinates, dict):
+                for value in coordinates.values():
+                    yield value
     else:
         isolated = raw.get("isolated")
         if isinstance(isolated, dict):
@@ -97,8 +99,10 @@ def load_active_changes(root: Path) -> dict[tuple[str, str, str, str], dict]:
         except (OSError, ValueError, TypeError):
             continue
         for state in _state_values(raw, kr):
-            item = _active_change(state)
+            item = _active_change(state, kr)
             if item is None:
+                continue
+            if item["period"] not in {"D", "W", "M", "Y"}:
                 continue
             key = (item["market"], item["venue"], item["symbol"], item["period"])
             found.setdefault(key, item)

@@ -1781,7 +1781,7 @@ async fn bt147_r3_closed_overlap_basis_mismatch_clears_marker_and_reset_rebuilds
     assert!(state.basis_change.is_some(), "apply must preserve basis_change until finish");
     assert!(crate::basis_change::active(state));
     assert_eq!(crate::basis_change::active_change(state).unwrap().receiving, true);
-    let mock = provider(&root, adjusted).await;
+    let mock = provider(&root, adjusted.clone()).await;
     let mut replay = Replay {
         state: &mock.state,
         now,
@@ -1804,6 +1804,236 @@ async fn bt147_r3_closed_overlap_basis_mismatch_clears_marker_and_reset_rebuilds
     assert!(period_completion::verified(&root, coordinate, "M"));
     let stored = read_candles(&root, "krx", "M", "000001");
     assert!(stored.iter().any(|c| c.ts == candle("2026-09-30").ts && (c.close - 50.0).abs() < 0.01));
+    mock.server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn bt154_d548_kr_daily_mismatch_enqueues_and_u10_replaces_then_clears() {
+    let root_dir = temp_data_root("bt154-kr-d-auto");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    setup(&root).await;
+    crate::collection_targets::test_admit(&root, &["000001"], &[]);
+    let adjusted: Vec<_> = rows()
+        .into_iter()
+        .map(|mut r| {
+            r.candle = Candle::new(r.candle.ts, 50.0, 50.0, 50.0, 50.0, 10.0);
+            r
+        })
+        .collect();
+    let mock = provider(&root, adjusted.clone()).await;
+    let now = DateTime::parse_from_rfc3339("2026-09-28T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut replay = Replay {
+        state: &mock.state,
+        now,
+        parallel: false,
+        interrupt_after_merge: None,
+    };
+    let failed = run_update_with_executor(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        now,
+        fixture_timing(),
+        &mut replay,
+    )
+    .await
+    .unwrap();
+    let d_task = task("krx:000001:D");
+    let state = &failed.coordinates[&coordinate_id(&failed, &d_task)];
+    assert_eq!(state.last_error_class, "basis_mismatch", "{state:#?}");
+    assert!(state.basis_change.is_some() && state.was_isolated);
+    let active = crate::basis_change::load_active_changes(&root);
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(
+        (
+            active[0].market.as_str(),
+            active[0].venue.as_str(),
+            active[0].symbol.as_str(),
+            active[0].period.as_str(),
+            active[0].auto_reimport.as_deref(),
+        ),
+        ("kr", "krx", "000001", "D", Some("reimporting"))
+    );
+    mock.server.abort();
+    let _ = mock.server.await;
+    // Worker 1회: U10 KIS FHKST03010100 전 기간 검사·백업·WAL Replace·정산.
+    let u10_rows = adjusted.clone();
+    let app = axum::Router::new().route(
+        "/internal/candle-ingestion/domestic-equity/:code",
+        axum::routing::get(
+            move |axum::extract::Path(code): axum::extract::Path<String>,
+                  axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+                let rows = u10_rows.clone();
+                async move {
+                    let raw_rows: Vec<Value> = rows
+                        .iter()
+                        .rev()
+                        .filter_map(|r| {
+                            let date = DateTime::from_timestamp(r.candle.ts, 0)
+                                .unwrap()
+                                .format("%Y%m%d")
+                                .to_string();
+                            if date < q["from"] || date > q["to"] {
+                                return None;
+                            }
+                            Some(serde_json::json!({
+                                "stck_bsop_date": date,
+                                "stck_oprc": r.candle.open.to_string(),
+                                "stck_hgpr": r.candle.high.to_string(),
+                                "stck_lwpr": r.candle.low.to_string(),
+                                "stck_clpr": r.candle.close.to_string(),
+                                "acml_vol": r.candle.volume.to_string()
+                            }))
+                        })
+                        .take(100)
+                        .collect();
+                    let raw = serde_json::json!({
+                        "rt_cd": "0", "msg_cd": "MCA00000", "msg1": "ok", "output2": raw_rows
+                    })
+                    .to_string();
+                    let query = serde_json::json!({
+                        "FID_COND_MRKT_DIV_CODE": "J",
+                        "FID_INPUT_ISCD": code,
+                        "FID_INPUT_DATE_1": q["from"],
+                        "FID_INPUT_DATE_2": q["to"],
+                        "FID_PERIOD_DIV_CODE": q["period"],
+                        "FID_ORG_ADJ_PRC": "0"
+                    });
+                    axum::Json(serde_json::json!({
+                        "raw_response": raw,
+                        "response_sha256": crate::candle_csv::sha(raw.as_bytes()),
+                        "request": {
+                            "method": "GET",
+                            "path": "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
+                            "tr_id": "FHKST03010100",
+                            "query": query
+                        }
+                    }))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let worker = fixture_engine_with_gateway(&root, None, &url);
+    let processed = crate::candle_store::basis_reimport::process_once_at(&worker, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(processed, 1);
+    let stored = read_candles(&root, "krx", "D", "000001");
+    let debug_queue: Value = serde_json::from_slice(
+        &std::fs::read(Path::new(&root).join("candle-ingestion/basis-reimport/queue.json"))
+            .unwrap_or_default(),
+    )
+    .unwrap_or(Value::Null);
+    assert!(stored.len() >= 2, "{stored:?} queue={debug_queue}");
+    assert!(
+        stored.iter().all(|c| (c.close - 50.0).abs() < 1e-9),
+        "{stored:?} queue={debug_queue}"
+    );
+    assert!(crate::basis_change::load_active_changes(&root).is_empty());
+    assert!(crate::candle_store::basis_reimport::status_snapshot(&root).is_empty());
+    let queue: Value = serde_json::from_slice(
+        &std::fs::read(Path::new(&root).join("candle-ingestion/basis-reimport/queue.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(queue["kis_calls_used"].as_u64().is_some_and(|calls| calls > 0));
+    server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn bt150_kr_basis_marker_survives_new_campaign_with_detected_at() {
+    let root_dir = temp_data_root("bt150-kr-campaign-carry");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    setup(&root).await;
+    crate::collection_targets::test_admit(&root, &["000001"], &[]);
+    let adjusted: Vec<_> = rows()
+        .into_iter()
+        .map(|mut r| {
+            r.candle = Candle::new(r.candle.ts, 50.0, 50.0, 50.0, 50.0, 10.0);
+            r
+        })
+        .collect();
+    let mock = provider(&root, adjusted).await;
+    let t1 = DateTime::parse_from_rfc3339("2026-09-28T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut replay = Replay {
+        state: &mock.state,
+        now: t1,
+        parallel: false,
+        interrupt_after_merge: None,
+    };
+    let first = run_update_with_executor(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        t1,
+        fixture_timing(),
+        &mut replay,
+    )
+    .await
+    .unwrap();
+    let task = task("krx:000001:D");
+    let first_state = &first.coordinates[&coordinate_id(&first, &task)];
+    let detected = first_state
+        .basis_change
+        .as_ref()
+        .expect("first campaign basis change")
+        .detected_at
+        .clone();
+    assert!(!detected.is_empty());
+    let active = crate::basis_change::load_active_changes(&root);
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(active[0].detected_at, detected);
+    let warning = crate::basis_change::warning_text(&active[0]);
+    assert!(warning.contains(&detected));
+
+    // 다음 캠페인(새 campaign_id)에서도 basis_change/목록/경고/detected_at 유지.
+    let t2 = t1 + chrono::Duration::hours(2);
+    let mut replay2 = Replay {
+        state: &mock.state,
+        now: t2,
+        parallel: false,
+        interrupt_after_merge: None,
+    };
+    let second = run_update_with_executor(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        t2,
+        fixture_timing(),
+        &mut replay2,
+    )
+    .await
+    .unwrap();
+    assert_ne!(second.campaign_id, first.campaign_id);
+    let second_state = &second.coordinates[&coordinate_id(&second, &task)];
+    assert_eq!(second_state.last_error_class, "basis_mismatch");
+    assert_eq!(
+        second_state
+            .basis_change
+            .as_ref()
+            .expect("carried basis change")
+            .detected_at,
+        detected,
+        "new campaign must keep the original detected_at"
+    );
+    let active = crate::basis_change::load_active_changes(&root);
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(active[0].detected_at, detected);
+    assert_eq!(crate::basis_change::warning_text(&active[0]), warning);
     mock.server.abort();
     let _ = std::fs::remove_dir_all(root);
 }

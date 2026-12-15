@@ -18,7 +18,7 @@ export function CandleReimportPanel() {
   const initialVenue = ["krx", "nxt", "unified", "index/krx", "us"].includes(queryVenue) ? queryVenue : "krx";
   const initialMarket = initialVenue === "us" ? "us" : "kr";
   const queryPeriod = search?.get("period") ?? "D";
-  const initialPeriod = (initialMarket === "us" ? ["1m", "D", "W", "M", "Y"] : ["D", "W", "M", "Y"]).includes(queryPeriod) ? queryPeriod : "D";
+  const initialPeriod = ["1m", "D", "W", "M", "Y"].includes(queryPeriod) ? queryPeriod : "D";
   const [token, setToken] = useState("");
   const [market, setMarket] = useState(initialMarket);
   const [venue, setVenue] = useState(initialVenue); const [period, setPeriod] = useState(initialPeriod);
@@ -140,7 +140,7 @@ export function CandleReimportPanel() {
       <div style={rowStyle}>
         <label>시장 <select aria-label="재적재 시장" className="ds-select" disabled={frozen} value={market} onChange={e => { const next=e.target.value; setMarket(next); setVenue(next === "us" ? "us" : "krx"); setPeriod("D"); setCodes(""); setPlan([]); setManual([false,false,false]); setConfirm(null); }}><option value="kr">국장</option><option value="us">미장</option></select></label>
         <label>거래소 <select aria-label="재적재 거래소" className="ds-select" disabled={frozen} value={venue} onChange={e => { setVenue(e.target.value); setPlan([]); setManual([false,false,false]); }}>{market === "us" ? <option value="us">미국</option> : <><option value="krx">한국거래소</option><option value="nxt">넥스트레이드</option><option value="unified">통합</option><option value="index/krx">한국거래소 지수</option></>}</select></label>
-        <label>봉 주기 <select aria-label="재적재 봉 주기" className="ds-select" disabled={frozen} value={period} onChange={e => { setPeriod(e.target.value); setPlan([]); setManual([false,false,false]); }} >{(market === "us" ? ["1m","D","W","M","Y"] : ["D","W","M","Y"]).map(p => <option key={p} value={p}>{candlePeriodLabel(p)}</option>)}</select></label>
+        <label>봉 주기 <select aria-label="재적재 봉 주기" className="ds-select" disabled={frozen} value={period} onChange={e => { setPeriod(e.target.value); setPlan([]); setManual([false,false,false]); }} >{(market === "us" || period === "1m" ? ["1m","D","W","M","Y"] : ["D","W","M","Y"]).map(p => <option key={p} value={p}>{candlePeriodLabel(p)}</option>)}</select></label>
         <label>시작일 <input aria-label="재적재 시작일" className="ds-input" type="date" disabled={frozen} value={start} onChange={e => { setStart(e.target.value); setPlan([]); setManual([false,false,false]); }} /></label>
         <label>마지막 기간 <input aria-label="재적재 마지막 기간" className="ds-input" type="date" disabled={frozen} value={target} onChange={e => { setTarget(e.target.value); setPlan([]); setManual([false,false,false]); }} /></label>
       </div>

@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::{Read, Write},
     path::Path,
@@ -618,7 +618,6 @@ struct Row {
     json: RowJson,
     // (field-name id, value id) into the shared table.
     filters: Box<[(u8, u32)]>,
-    basis: Option<crate::basis_change::ActiveBasisChange>,
 }
 impl Row {
     fn new(
@@ -631,7 +630,6 @@ impl Row {
             key: key.into_boxed_str(),
             json: interner.row(&body),
             filters: interner.filters(&filters),
-            basis: None,
         }
     }
     fn bytes(&self) -> usize {
@@ -739,6 +737,7 @@ fn basis_item(item: &crate::basis_change::ActiveBasisChange) -> Value {
         "reference_bucket": item.reference_bucket,
         "ratio": item.ratio,
         "receiving": item.receiving,
+        "auto_reimport": item.auto_reimport,
     })
 }
 
@@ -756,8 +755,17 @@ struct Block {
 }
 impl Block {
     fn new(
+        summary: Value,
+        rows: Vec<Row>,
+        generation: String,
+        interner: RowInterner,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_basis(summary, rows, Vec::new(), generation, interner)
+    }
+    fn new_with_basis(
         mut summary: Value,
         mut rows: Vec<Row>,
+        basis: Vec<crate::basis_change::ActiveBasisChange>,
         generation: String,
         mut interner: RowInterner,
     ) -> Result<Arc<Self>> {
@@ -782,10 +790,7 @@ impl Block {
         if encoded.len() > SUMMARY_CAP / 3 {
             return Err(Failure("too_large", "summary_too_large"));
         }
-        let mut basis_changes: Vec<Value> = rows
-            .iter()
-            .filter_map(|row| row.basis.as_ref().map(basis_item))
-            .collect();
+        let mut basis_changes: Vec<Value> = basis.iter().map(basis_item).collect();
         basis_changes.sort_by(|left, right| {
             (
                 left["market"].as_str().unwrap_or(""),
@@ -984,7 +989,7 @@ fn coordinate(
     raw: &Value,
     key: Option<&str>,
     interner: &mut RowInterner,
-) -> Result<Row> {
+) -> Result<(Row, Option<crate::basis_change::ActiveBasisChange>)> {
     required(
         raw,
         &[
@@ -1183,9 +1188,8 @@ fn coordinate(
         row["security_key"] = json!(key);
         row["display_symbol"] = json!(state.symbol);
     }
-    let mut projected = Row::new(tuple, row, filters, interner);
-    projected.basis = crate::basis_change::active_change(&state);
-    Ok(projected)
+    let basis = crate::basis_change::active_change(&state);
+    Ok((Row::new(tuple, row, filters, interner), basis))
 }
 
 // Borrow simple manifest strings from the bounded input. Materializing a Value
@@ -1510,6 +1514,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         }
     }
     let mut rows = Vec::new();
+    let mut basis_changes = Vec::new();
     let mut interner = RowInterner::default();
     let mut retained_unresolved = 0u64;
     let mut isolated_total = 0u64;
@@ -1519,8 +1524,31 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         if coordinates.len() > ROW_CAP {
             return Err(Failure("too_large", "too_large"));
         }
+        let mut carried_keys = BTreeSet::new();
         for (key, value) in coordinates {
-            rows.push(coordinate(owner, campaign_id, value, Some(key), &mut interner)?);
+            carried_keys.insert((
+                value.get("venue").and_then(Value::as_str).unwrap_or("").to_string(),
+                value.get("symbol").and_then(Value::as_str).unwrap_or("").to_string(),
+                value.get("timeframe").and_then(Value::as_str).unwrap_or("").to_string(),
+            ));
+            let (row, basis) = coordinate(owner, campaign_id, value, Some(key), &mut interner)?;
+            rows.push(row);
+            if let Some(basis) = basis { basis_changes.push(basis); }
+        }
+        if let Some(markers) = raw.get("basis_markers").and_then(Value::as_object) {
+            for value in markers.values() {
+                let marker_key = (
+                    value.get("venue").and_then(Value::as_str).unwrap_or("").to_string(),
+                    value.get("symbol").and_then(Value::as_str).unwrap_or("").to_string(),
+                    value.get("timeframe").and_then(Value::as_str).unwrap_or("").to_string(),
+                );
+                if carried_keys.contains(&marker_key) {
+                    continue;
+                }
+                let (row, basis) = coordinate(owner, campaign_id, value, None, &mut interner)?;
+                rows.push(row);
+                if let Some(basis) = basis { basis_changes.push(basis); }
+            }
         }
     } else {
         let isolated = raw["isolated"].as_object().ok_or_else(invalid)?;
@@ -1588,7 +1616,9 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
             states.insert(key, s);
         }
         for (key, value) in states {
-            rows.push(coordinate(owner, campaign_id, value, Some(&key), &mut interner)?);
+            let (row, basis) = coordinate(owner, campaign_id, value, Some(&key), &mut interner)?;
+            rows.push(row);
+            if let Some(basis) = basis { basis_changes.push(basis); }
         }
     }
     let mut summary = base(owner);
@@ -1706,7 +1736,18 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         Value::Null
     };
-    let mut block = Block::new(summary, rows, format!("{owner}-{generation}"), interner)?;
+    let statuses = crate::candle_store::basis_reimport::status_snapshot(root);
+    for basis in &mut basis_changes {
+        basis.auto_reimport = statuses
+            .get(&(
+                basis.market.clone(),
+                basis.venue.clone(),
+                basis.symbol.clone(),
+                basis.period.clone(),
+            ))
+            .map(|status| (*status).to_string());
+    }
+    let mut block = Block::new_with_basis(summary, rows, basis_changes, format!("{owner}-{generation}"), interner)?;
     if spec.tracks_minute_backlog {
         if let Some(manifest) = manifests.iter().find(|m| m.hash == reference) {
             Arc::get_mut(&mut block).expect("new snapshot").minute_work =
@@ -2027,6 +2068,19 @@ impl ProjectionCache {
                     right["period"].as_str().unwrap_or(""),
                 ))
         });
+        basis_items.dedup_by(|left, right| {
+            (
+                left["market"].as_str(),
+                left["venue"].as_str(),
+                left["symbol"].as_str(),
+                left["period"].as_str(),
+            ) == (
+                right["market"].as_str(),
+                right["venue"].as_str(),
+                right["symbol"].as_str(),
+                right["period"].as_str(),
+            )
+        });
         let basis_total = basis_items.len();
         basis_items.truncate(100);
         let result = json!({
@@ -2173,6 +2227,24 @@ pub async fn summary_handler(
             item["coverage_complete"]=json!(false); item["coverage_state"]=json!("unavailable");
             item["reason"]=json!("collection_targets_filtered"); item["excluded_count"]=json!(excluded);
         }
+    }
+    if let Some(items) = summary["basis_changes"]["items"].as_array().cloned() {
+        let mut visible = Vec::with_capacity(items.len());
+        for item in items {
+            let row = json!({
+                "asset":"equity",
+                "market":item["market"],
+                "venue":item["venue"],
+                "symbol":item["symbol"],
+                "timeframe":item["period"],
+            });
+            if visibility.visible(&row).map_err(|_| Failure("unavailable","collection_visibility_unavailable").response())? {
+                visible.push(item);
+            } else if let Some(total) = summary["basis_changes"]["total"].as_u64() {
+                summary["basis_changes"]["total"] = json!(total.saturating_sub(1));
+            }
+        }
+        summary["basis_changes"]["items"] = json!(visible);
     }
     let minute_owner = OWNER_SPECS.iter().find(|s| s.tracks_minute_backlog).expect("minute owner").owner;
     let minute_block = cache.state.lock().unwrap().current.get(minute_owner)
@@ -2616,6 +2688,26 @@ mod n7s9 {
         assert_eq!(item["ratio"], 0.5);
         assert_eq!(item["receiving"], false);
         drop(state);
+        let queue_path = root.0.join("candle-ingestion/basis-reimport/queue.json");
+        std::fs::create_dir_all(queue_path.parent().unwrap()).unwrap();
+        let queue_item = |state: &str| json!({
+            "coordinate":"candle-store/krx/D/a.csv","market":"kr","venue":"krx","symbol":"a",
+            "period":"D","start":"19850101","target":"20260904",
+            "detected_at":"2026-12-15T01:00:00Z","state":state,"attempts":1,
+            "updated_at":"2026-12-15T01:00:00Z"
+        });
+        std::fs::write(&queue_path, json!({
+            "schema_version":1,"budget_day":"2026-12-15","ls_calls_used":0,"kis_calls_used":0,
+            "items":{"kr:krx:a:D": queue_item("running")}
+        }).to_string()).unwrap();
+        let state = engine(&root);
+        let Ok(Json(queued)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(queued["basis_changes"]["items"][0]["auto_reimport"], "reimporting");
+        drop(state);
+        std::fs::write(&queue_path, json!({
+            "schema_version":1,"budget_day":"2026-12-15","ls_calls_used":0,"kis_calls_used":0,
+            "items":{"kr:krx:a:D": queue_item("failed")}
+        }).to_string()).unwrap();
 
         kr["coordinates"][key]["last_error_class"] = json!("period_reset_receiving");
         kr["coordinates"][key]["last_error"] = json!("");
@@ -2624,6 +2716,7 @@ mod n7s9 {
         let Ok(Json(receiving)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
         assert_eq!(receiving["basis_changes"]["total"], 1);
         assert_eq!(receiving["basis_changes"]["items"][0]["receiving"], true);
+        assert_eq!(receiving["basis_changes"]["items"][0]["auto_reimport"], "failed");
         drop(state);
 
         kr["coordinates"][key]["resolved_at"] = json!("2026-12-15T02:00:00Z");
@@ -2632,6 +2725,19 @@ mod n7s9 {
         let Ok(Json(resolved)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
         assert_eq!(resolved["basis_changes"]["total"], 0);
         assert_eq!(resolved["basis_changes"]["items"], json!([]));
+        drop(state);
+        std::fs::remove_file(&queue_path).unwrap();
+
+        let mut marker = active.clone();
+        marker["campaign_id"] = json!("previous-campaign");
+        kr["coordinates"] = json!({});
+        kr["basis_markers"] = json!({"krx:a:D": marker});
+        save(&root, true, &kr);
+        let state = engine(&root);
+        let Ok(Json(carried)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(carried["basis_changes"]["total"], 1);
+        assert_eq!(carried["basis_changes"]["items"][0]["symbol"], "a");
+        assert_eq!(carried["basis_changes"]["items"][0]["detected_at"], "2026-12-15T01:00:00Z");
         drop(state);
     }
 
@@ -2754,7 +2860,7 @@ mod n7s9 {
             let mut interner = RowInterner::default();
             let rows = (0..count)
                 .map(|index| {
-                    coordinate("us_incremental", "campaign-current", &row(&format!("Z{index:05}"), false), None, &mut interner).unwrap()
+                    coordinate("us_incremental", "campaign-current", &row(&format!("Z{index:05}"), false), None, &mut interner).unwrap().0
                 })
                 .collect::<Vec<_>>();
             let block = Block::new(base("us_incremental"), rows, "us-coexist".into(), interner).unwrap();
@@ -2778,7 +2884,7 @@ mod n7s9 {
             let mut interner = RowInterner::default();
             let rows = (0..count)
                 .map(|index| {
-                    coordinate(owner, "campaign-current", &row(&format!("Z{index:05}"), owner == "kr_incremental"), None, &mut interner).unwrap()
+                    coordinate(owner, "campaign-current", &row(&format!("Z{index:05}"), owner == "kr_incremental"), None, &mut interner).unwrap().0
                 })
                 .collect::<Vec<_>>();
             Block::new(base(owner), rows, format!("{owner}-live"), interner).unwrap()
@@ -3076,7 +3182,7 @@ mod n7s9 {
             raw["last_error_class"] = json!(class);
             raw["last_error"] = json!(message);
             let mut table = RowInterner::default();
-            let projected = coordinate(owner, "current", &raw, None, &mut table).unwrap();
+            let (projected, _) = coordinate(owner, "current", &raw, None, &mut table).unwrap();
             table.finish();
             let value: Value = serde_json::from_str(&projected.json.render(&table)).unwrap();
             assert_eq!(value["issue_kind"], expected);
@@ -3150,7 +3256,7 @@ mod n7s9 {
             raw["last_error_class"] = json!(class);
             raw["last_error"] = json!(message);
             let mut table = RowInterner::default();
-            let projected = coordinate(OWNERS[1], "campaign-current", &raw, None, &mut table).unwrap();
+            let (projected, _) = coordinate(OWNERS[1], "campaign-current", &raw, None, &mut table).unwrap();
             table.finish();
             let value: Value = serde_json::from_str(&projected.json.render(&table)).unwrap();
             assert_eq!(value["issue_kind"], expected, "{class}");

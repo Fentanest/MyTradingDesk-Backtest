@@ -66,7 +66,7 @@ fn digest(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn parent(root: &Path) -> Result<PathBuf> {
+pub(crate) fn parent(root: &Path) -> Result<PathBuf> {
     let root = root.canonicalize()?;
     let name = root
         .file_name()
@@ -435,6 +435,62 @@ async fn apply_locked(parent: &Path, root: &Path, id: &str, hash: &str, service:
             Ok(json!({"run_id":id,"artifact_sha256":hash,"results":results}))
         })
         .await
+}
+
+/// BT #154 D548: automatic queue entry reusing the U10 collect/apply/settle
+/// engine. The caller owns per-coordinate writer serialization (no global
+/// maintenance, so regular collectors are not blocked).
+pub(crate) async fn auto_apply(
+    root: &str,
+    run_id: &str,
+    spec: &RunSpec,
+) -> Result<String> {
+    let root_path = Path::new(root).canonicalize()?;
+    let root_str = root_path.to_str().context("root encoding")?;
+    let parent = parent(&root_path)?;
+    let run = parent.join(run_id);
+    let bytes = std::fs::read(run.join("manifest.json"))?;
+    let hash = sha(&bytes);
+    let m = manifest(&run, &root_path, &hash)?;
+    require_daily(&m.spec.coordinates)?;
+    ensure!(
+        m.spec.coordinates.len() == 1
+            && m.spec.coordinates.first() == spec.coordinates.first()
+            && m.spec.coordinates.first().is_some_and(|c| c.path().starts_with("candle-store/")),
+        "auto reimport run must contain exactly the queued coordinate"
+    );
+    let c = m.candidates.first().context("auto reimport candidate missing")?;
+    let settlement_path = run.join("settlement-0.json");
+    if !settlement_path.exists() {
+        let captured = capture(root_str, &c.coordinate, &hash)?;
+        let (rows, _) = candidate_rows(&run, &root_path, c, &m.spec)?;
+        for basis in &captured.basis {
+            ensure!(
+                rows.iter().any(|r| bucket(r, &c.coordinate.period)
+                    .is_ok_and(|(b, _)| b == basis.state.bucket_id))
+                    || (m.spec.badrow_policy.is_some() && provider_gap_buckets(&root_path, c)?.contains(&basis.state.bucket_id)),
+                "auto candidate lacks basis target bucket"
+            );
+        }
+        crate::candle_provenance::immutable(
+            &settlement_path,
+            &serde_json::to_string_pretty(&captured)?,
+        )?;
+    }
+    let saved: Settlement = read(&settlement_path)?;
+    ensure!(saved.manifest_sha256 == hash, "auto settlement artifact changed");
+    if saved.result != "pending" {
+        return Ok(saved.result);
+    }
+    let receipt = crate::candle_store::kis_reimport::apply_coordinate(&parent, &root_path, spec, 0).await?;
+    if receipt.projection != "applied" {
+        settle(root_str, &settlement_path, &c.coordinate, "not_applied")?;
+        anyhow::bail!("auto_reimport_not_applied: {}", receipt.projection);
+    }
+    let status = reconcile(&root_path, &run, &m, 0, &hash)?;
+    settle(root_str, &settlement_path, &c.coordinate, &status)?;
+    ensure!(status == "applied", "auto_reimport_settlement: {status}");
+    Ok(status)
 }
 
 // Called after EngineState WAL recovery and before starting any writer. Never

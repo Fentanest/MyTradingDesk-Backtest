@@ -118,3 +118,59 @@ def test_basis_input_matches_us_venue_and_period_normalization(tmp_path: Path) -
         "AAPL W: 소급 변경 감지 — 옛 배율 이력 포함 가능 (감지 2026-12-15T01:00:00Z). "
         "다시 받기 전까지 옛 배율 이력이 포함될 수 있습니다."
     ]
+
+
+def test_basis_input_normalizes_empty_market_and_excludes_minute_like_rust(tmp_path: Path) -> None:
+    (tmp_path / "candle-store").mkdir(parents=True)
+    us_state = {
+        "venue": "regular",
+        "symbol": "aapl",
+        "timeframe": "D",
+        "coverage_state": "missing_retryable",
+        "resolved_at": None,
+        "was_isolated": True,
+        "last_error_class": "basis_mismatch",
+        "last_error": "basis_mismatch: LS",
+        "last_seen_at": "2026-12-15T01:00:00Z",
+        "basis_change": {"detected_at": "2026-12-15T01:00:00Z"},
+    }
+    minute_state = {
+        "market": "kr",
+        "venue": "krx",
+        "symbol": "005930",
+        "timeframe": "1m",
+        "coverage_state": "missing_retryable",
+        "resolved_at": None,
+        "was_isolated": True,
+        "last_error_class": "basis_mismatch",
+        "last_error": "basis_mismatch",
+        "basis_change": {"detected_at": "2026-12-15T01:00:00Z"},
+    }
+    marker_state = {
+        "market": "",
+        "venue": "krx",
+        "symbol": "000001",
+        "timeframe": "D",
+        "coverage_state": "missing_retryable",
+        "resolved_at": None,
+        "was_isolated": True,
+        "last_error_class": "period_reset_receiving",
+        "last_error": "",
+        "basis_change": {"detected_at": "2026-12-15T01:00:00Z"},
+    }
+    (tmp_path / "candle-store" / "_us_update.json").write_text(
+        json.dumps({"isolated": {"u": {"state": us_state}}})
+    )
+    (tmp_path / "candle-store" / "_update.json").write_text(
+        json.dumps({
+            "coordinates": {"minute": minute_state},
+            "basis_markers": {"krx:000001:D": marker_state},
+        })
+    )
+    ctx = BasisChangeInput(tmp_path)
+    assert set(ctx.changes) == {("us", "us", "AAPL", "D"), ("kr", "krx", "000001", "D")}
+    ctx.observe("us", "AAPL", "1d")
+    assert ctx.warnings() == [
+        "AAPL D: 소급 변경 감지 — 옛 배율 이력 포함 가능 (감지 2026-12-15T01:00:00Z). "
+        "다시 받기 전까지 옛 배율 이력이 포함될 수 있습니다."
+    ]
