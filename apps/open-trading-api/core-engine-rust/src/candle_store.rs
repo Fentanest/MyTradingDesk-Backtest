@@ -5011,6 +5011,71 @@ fn all_requested_daily_periods_skipped_closed(
     })
 }
 
+/// D544: a zero-task closed-day skip still carries a valid empty campaign
+/// manifest and denominator so merge/consumers treat it as a real checkpoint.
+fn prepare_empty_closed_day_manifest(
+    data_root: &str,
+    progress: &mut UpdateProgress,
+    now: chrono::DateTime<Utc>,
+) -> Result<bool> {
+    if progress.denominator.is_some() && !progress.frozen_work_ref.is_empty() {
+        return Ok(true);
+    }
+    match crate::candle_due::listing_validity_hash(data_root, "kr") {
+        Ok(listing_validity_hash) => {
+            let mut empty_tasks = Vec::new();
+            progress.denominator = Some(crate::candle_due::Denominator {
+                frozen_at: now.to_rfc3339(),
+                universe_hash: progress.universe_proof_id.clone(),
+                roster_hashes: progress.roster_proof_ids.clone(),
+                listing_validity_hash,
+                coordinates_hash: ordered_coordinates_hash(&mut empty_tasks)?,
+                coordinates_count: 0,
+            });
+            progress.frozen_work_ref =
+                crate::candle_due::freeze_work(data_root, &empty_tasks)?;
+            progress.coordinate_checkpoint = true;
+            Ok(true)
+        }
+        Err(error) => {
+            apply_scope_block(
+                progress,
+                PlannedScopeBlock {
+                    scope: "universe:listing_validity".into(),
+                    reason: format!("listing_validity_unavailable:{error}"),
+                    proof_ids: vec![],
+                },
+                "error",
+                &now.to_rfc3339(),
+            );
+            Ok(false)
+        }
+    }
+}
+
+fn settle_scheduled_closed_day_skip(
+    data_root: &str,
+    progress: &mut UpdateProgress,
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    progress.coordinate_checkpoint = true;
+    progress.running = false;
+    progress.total = 0;
+    progress.done = 0;
+    progress.current.clear();
+    progress.next_key.clear();
+    progress.updated_at = now.to_rfc3339();
+    progress.finished_at = Some(progress.updated_at.clone());
+    progress.stopped_because = SCHEDULED_CONFIRMED_CLOSED_DAY_REASON.to_string();
+    recompute_update_totals(progress);
+    progress.execution_settled = true;
+    progress.coverage_complete = true;
+    progress.retry_pending = false;
+    let updated_at = progress.updated_at.clone();
+    record_summary_alert(progress, &updated_at);
+    save_update_progress(data_root, progress)
+}
+
 /// CAL-0c F01: update `daily_coverage` from a campaign whose every planned
 /// coordinate reached an execution terminal state.
 fn record_daily_coverage(progress: &mut UpdateProgress, tasks: &[UpdateTask]) {
@@ -5600,52 +5665,10 @@ async fn run_update_admitted<E: UpdateExecutor>(
         if progress.frozen_tasks.is_empty() {
             if progress.scope_blocks.is_empty()
                 && all_requested_daily_periods_skipped_closed(&progress, &venues, &periods)
+                && prepare_empty_closed_day_manifest(data_root, &mut progress, now)?
             {
-                match crate::candle_due::listing_validity_hash(data_root, "kr") {
-                    Ok(listing_validity_hash) => {
-                        let mut empty_tasks = Vec::new();
-                        progress.denominator = Some(crate::candle_due::Denominator {
-                            frozen_at: now.to_rfc3339(),
-                            universe_hash: progress.universe_proof_id.clone(),
-                            roster_hashes: progress.roster_proof_ids.clone(),
-                            listing_validity_hash,
-                            coordinates_hash: ordered_coordinates_hash(&mut empty_tasks)?,
-                            coordinates_count: 0,
-                        });
-                        progress.frozen_work_ref =
-                            crate::candle_due::freeze_work(data_root, &empty_tasks)?;
-                        progress.coordinate_checkpoint = true;
-                        progress.running = false;
-                        progress.total = 0;
-                        progress.done = 0;
-                        progress.current.clear();
-                        progress.next_key.clear();
-                        progress.updated_at = now.to_rfc3339();
-                        progress.finished_at = Some(progress.updated_at.clone());
-                        progress.stopped_because =
-                            SCHEDULED_CONFIRMED_CLOSED_DAY_REASON.to_string();
-                        recompute_update_totals(&mut progress);
-                        progress.execution_settled = true;
-                        progress.coverage_complete = true;
-                        progress.retry_pending = false;
-                        let updated_at = progress.updated_at.clone();
-                        record_summary_alert(&mut progress, &updated_at);
-                        save_update_progress(data_root, &progress)?;
-                        return Ok(progress);
-                    }
-                    Err(error) => {
-                        apply_scope_block(
-                            &mut progress,
-                            PlannedScopeBlock {
-                                scope: "universe:listing_validity".into(),
-                                reason: format!("listing_validity_unavailable:{error}"),
-                                proof_ids: vec![],
-                            },
-                            "error",
-                            &now.to_rfc3339(),
-                        );
-                    }
-                }
+                settle_scheduled_closed_day_skip(data_root, &mut progress, now)?;
+                return Ok(progress);
             }
             if progress
                 .boundary_plans
@@ -5946,6 +5969,14 @@ async fn run_update_admitted<E: UpdateExecutor>(
     // catch-up of the same target reruns exactly them.
     record_daily_coverage(&mut progress, &tasks);
     period_completion::record_exhausted(data_root, &mut progress, &tasks);
+    if tasks.is_empty()
+        && progress.scope_blocks.is_empty()
+        && all_requested_daily_periods_skipped_closed(&progress, &venues, &periods)
+        && prepare_empty_closed_day_manifest(data_root, &mut progress, now)?
+    {
+        settle_scheduled_closed_day_skip(data_root, &mut progress, now)?;
+        return Ok(progress);
+    }
     progress.running = false;
     progress.retry_pending = false;
     progress.current.clear();
