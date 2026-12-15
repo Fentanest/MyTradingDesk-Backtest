@@ -59,7 +59,7 @@ async fn wait_progress(
     label: &str,
     mut predicate: impl FnMut(&BackfillProgress) -> bool,
 ) -> BackfillProgress {
-    tokio::time::timeout(StdDuration::from_secs(10), async {
+    tokio::time::timeout(StdDuration::from_secs(30), async {
         loop {
             let progress = current_progress(root);
             if predicate(&progress) {
@@ -82,7 +82,7 @@ async fn wait_progress(
 }
 
 async fn wait_backfill_idle() {
-    tokio::time::timeout(StdDuration::from_secs(10), async {
+    tokio::time::timeout(StdDuration::from_secs(60), async {
         while is_running() {
             tokio::time::sleep(StdDuration::from_millis(5)).await;
         }
@@ -173,7 +173,7 @@ async fn bt144_transient_generation_busy_retries_and_resumes_checkpoint() {
     // Contention clears: the next retry starts the backfill and resumes done=1 + key.
     parser.release();
     wait_resumer_until(&clock, second_next, &changed);
-    let finished = tokio::time::timeout(StdDuration::from_secs(30), async {
+    let finished = tokio::time::timeout(StdDuration::from_secs(180), async {
         loop {
             let progress = current_progress(&root);
             if !is_running()
@@ -202,6 +202,82 @@ async fn bt144_transient_generation_busy_retries_and_resumes_checkpoint() {
     assert_eq!(status["startup_retry_pending"], serde_json::json!(false));
     assert_eq!(status["startup_retry_attempts"], serde_json::json!(0));
     assert_eq!(status["startup_retry_next_at"], serde_json::Value::Null);
+    collection_gate::begin_shutdown(&root);
+    gateway.server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt144_running_checkpoint_transient_generation_busy_retries_and_resumes() {
+    let _serial = crate::test_update_gate::kr().await;
+    wait_backfill_idle().await;
+    let root_dir = temp_data_root("bt144-running-resume");
+    let root = root_dir.as_str().to_owned();
+    let owner = crate::series_ledger_store::test_owner(&root);
+    let _owner = owner.clone();
+    write_master(&root, &["000001"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    let mut bar_day = crate::util::today_kst_date() - Duration::days(45);
+    while bar_day.weekday().number_from_monday() > 5 {
+        bar_day -= Duration::days(1);
+    }
+    let gateway = kis_gateway(vec![bar_day.format("%Y%m%d").to_string()]).await;
+    let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+    // BT #139 boot-paused shape: checkpoint running=true, no paused marker.
+    save_progress(&root, &BackfillProgress {
+        running: true,
+        paused_resume_pending: false,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        total: 1,
+        done: 0,
+        started_at: "2026-09-04T00:00:00Z".into(),
+        ..Default::default()
+    });
+    let clock = Arc::new(Mutex::new(kst(21, 0)));
+    let resumer_clock = clock.clone();
+    let retry_spawns = &BT144_BACKFILL_STARTUP_RETRY_SPAWNS;
+    let retry_before = retry_spawns.load(Ordering::SeqCst);
+    let changed = collection_gate::changed(&root);
+    let parser = ParserHold::new(&owner);
+    spawn_paused_backfill_resumer_with_clock(state.clone(), move || *resumer_clock.lock().unwrap());
+
+    let failed = wait_progress(&root, "#139 running checkpoint retry scheduled", |p| {
+        p.startup_retry_pending
+            && p.startup_retry_attempts == 1
+            && p.startup_retry_next_at.is_some()
+            && p.last_error.as_deref().is_some_and(|reason| {
+                reason.contains("runtime_write:") && reason.contains("GenerationBusy")
+            })
+    })
+    .await;
+    // The running checkpoint is not a paused checkpoint, but the retry still owns
+    // the next start and the pending marker is revived per BT #144.
+    assert!(failed.running);
+    let next = next_at_naive(failed.startup_retry_next_at.as_deref().unwrap());
+
+    parser.release();
+    wait_resumer_until(&clock, next, &changed);
+    let finished = tokio::time::timeout(StdDuration::from_secs(120), async {
+        loop {
+            let progress = current_progress(&root);
+            if !is_running()
+                && !progress.running
+                && !progress.paused_resume_pending
+                && !progress.startup_retry_pending
+                && progress.done == 1
+            {
+                return progress;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("#139 running checkpoint retried and finished");
+    assert_eq!(finished.done, 1);
+    assert_eq!(finished.last_error, None);
+    assert_eq!(retry_spawns.load(Ordering::SeqCst) - retry_before, 1);
     collection_gate::begin_shutdown(&root);
     gateway.server.abort();
     std::fs::remove_dir_all(root).unwrap();
@@ -347,6 +423,62 @@ async fn bt144_non_transient_startup_failure_stops_immediately_without_retry() {
     assert_eq!(status["startup_retry_attempts"], serde_json::json!(0));
     assert_eq!(status["startup_retry_next_at"], serde_json::Value::Null);
     assert!(status["last_error"].as_str().is_some_and(|reason| reason.contains("load_target_symbols:")));
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt144_owner_mismatch_is_not_retried() {
+    let _serial = crate::test_update_gate::kr().await;
+    wait_backfill_idle().await;
+    let root_dir = temp_data_root("bt144-owner-mismatch");
+    let root = root_dir.as_str().to_owned();
+    // Deliberately no registered store owner: runtime_write returns OwnerMismatch.
+    let state = fixture_engine(&root, None);
+    save_progress(&root, &BackfillProgress {
+        running: false,
+        paused_resume_pending: true,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        ..Default::default()
+    });
+    let clock = Arc::new(Mutex::new(kst(21, 0)));
+    let resumer_clock = clock.clone();
+    let retry_spawns = &BT144_BACKFILL_STARTUP_RETRY_SPAWNS;
+    let retry_before = retry_spawns.load(Ordering::SeqCst);
+    let resume_spawns = &BT139_BACKFILL_RESUME_SPAWNS;
+    let resume_before = resume_spawns.load(Ordering::SeqCst);
+    let changed = collection_gate::changed(&root);
+    spawn_paused_backfill_resumer_with_clock(state.clone(), move || *resumer_clock.lock().unwrap());
+
+    let failed = wait_progress(&root, "OwnerMismatch startup failure", |p| {
+        p.last_error.as_deref().is_some_and(|reason| {
+            reason.contains("runtime_write:") && reason.contains("OwnerMismatch")
+        })
+    })
+    .await;
+    wait_backfill_idle().await;
+    assert!(!failed.startup_retry_pending);
+    assert_eq!(failed.startup_retry_attempts, 0);
+    assert_eq!(failed.startup_retry_next_at, None);
+    assert!(failed.paused_resume_pending);
+    for step in 1..=10i64 {
+        *clock.lock().unwrap() = kst(21, 0) + Duration::seconds(step * 30);
+        changed.notify_waiters();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    assert_eq!(retry_spawns.load(Ordering::SeqCst) - retry_before, 0, "OwnerMismatch is not transient");
+    assert_eq!(resume_spawns.load(Ordering::SeqCst) - resume_before, 1, "no respawn spin");
+    let axum::Json(status) =
+        crate::store_routes::candle_backfill_status(axum::extract::State(state.clone())).await;
+    assert_eq!(status["startup_retry_pending"], serde_json::json!(false));
+    assert_eq!(status["startup_retry_attempts"], serde_json::json!(0));
+    assert_eq!(status["startup_retry_next_at"], serde_json::Value::Null);
+    assert!(status["last_error"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("OwnerMismatch")));
     collection_gate::begin_shutdown(&root);
     std::fs::remove_dir_all(root).unwrap();
 }

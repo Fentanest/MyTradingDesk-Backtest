@@ -1856,8 +1856,10 @@ async fn run_backfill(
     let _ledger_permit = match crate::series_ledger_store::runtime_write(&state.data_root) {
         Ok(permit) => permit,
         Err(error) => {
+            // Type-based only: an unregistered root (OwnerMismatch) or any other
+            // durable store error must stop at once, never enter the retry loop.
+            let transient = error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy;
             let error = anyhow::Error::new(error);
-            let transient = crate::candle_wal::is_transient_read_contention(&error);
             let reason = format!("runtime_write: {error:#}");
             tracing::warn!("candle writer admission pending: {error}");
             record_backfill_startup_error(&state.data_root, &reason, transient);
@@ -1867,7 +1869,8 @@ async fn run_backfill(
     let symbols: Vec<Symbol> = match load_target_symbols(&state.data_root) {
         Ok(loaded) => loaded.symbols,
         Err(error) => {
-            let transient = crate::candle_wal::is_transient_read_contention(&error);
+            let transient = crate::candle_wal::is_transient_read_contention(&error)
+                || common_engine::is_generation_busy_error(&error);
             let reason = format!("load_target_symbols: {error:#}");
             tracing::warn!("candle backfill: collection targets unavailable; skipping this run: {error:#}");
             record_backfill_startup_error(&state.data_root, &reason, transient);
@@ -1891,7 +1894,8 @@ async fn run_backfill(
                     &reseed_finished_for_scope(&reseed, &venues, &periods))
             })();
             if let Err(error) = outcome {
-                let transient = crate::candle_wal::is_transient_read_contention(&error);
+                let transient = crate::candle_wal::is_transient_read_contention(&error)
+                    || common_engine::is_generation_busy_error(&error);
                 let reason = format!("reseed: {error:#}");
                 tracing::warn!("candle backfill: reseed finish pending: {error:#}");
                 record_backfill_startup_error(&state.data_root, &reason, transient);
