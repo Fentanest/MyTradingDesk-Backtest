@@ -229,7 +229,7 @@ def test_required_gate_checks_numeric_evidence_contents(tmp_path, mutation):
     elif mutation=='seen': evidence['seen']=0
     elif mutation=='exit': evidence['exit_code']=1
     elif mutation=='indicator': pairs['unknown']=pairs.pop('beta')
-    for stage in ('python','scripts','lean'):
+    for stage in ('python','scripts','lean','lean-e2e'):
         (tmp_path/f'{stage}.xml').write_text('<testsuite tests="1"><testcase name="validator-shape-input"/></testsuite>')
     if mutation=='scripts_missing': (tmp_path/'scripts.xml').unlink()
     elif mutation=='scripts_failed': (tmp_path/'scripts.xml').write_text('<testsuite><testcase name="failed-script"><failure/></testcase></testsuite>')

@@ -1288,7 +1288,7 @@ ID: {self.schema.id}
         return f'''{header!r}
 
 from AlgorithmImports import *
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from collections import deque
 from zoneinfo import ZoneInfo
 import math{candlestick_imports}{self._minute_defs_source()}'''
@@ -2103,8 +2103,15 @@ class Algorithm(QCAlgorithm):
             # bar.Time 은 시장 현지 naive 시각이라 11월 US 서머타임 종료일의
             # 01:xx 두 번(fold)을 구분하지 못한다. 모호하지 않은 UtcTime 을
             # epoch 초로 남기면 로더가 시장 시간대 오프셋 키로 복원한다.
+            # LEAN 버전에 따라 UtcTime 이 aware 또는 naive 일 수 있으므로
+            # naive 는 UTC 로 간주하고 aware 는 UTC 로 변환한 뒤 차감한다.
+            _utc_now = self.UtcTime
+            if _utc_now.tzinfo is None:
+                _utc_now = _utc_now.replace(tzinfo=timezone.utc)
+            else:
+                _utc_now = _utc_now.astimezone(timezone.utc)
             self._bar_equity.append(
-                (int((self.UtcTime - datetime(1970, 1, 1)).total_seconds()), float(self.Portfolio.TotalPortfolioValue))
+                (int((_utc_now - datetime(1970, 1, 1, tzinfo=timezone.utc)).total_seconds()), float(self.Portfolio.TotalPortfolioValue))
             )'''
     
     # ------------------------------------------------------------------
