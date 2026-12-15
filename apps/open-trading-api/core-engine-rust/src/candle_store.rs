@@ -6601,19 +6601,23 @@ mod update_checkpoint_tests {
                     let (seen, mut first, mut rest) = (seen_by_handler.clone(), first_wait.clone(), rest_wait.clone());
                     let (seen_tx, parked) = (seen_tx.clone(), parked_by_handler.clone());
                     async move {
-                        let count = {
+                        // Count a parked leg before announcing it, and keep the guard alive
+                        // until the leg is released.
+                        let _parked = if matches!(code.as_str(), "000002" | "000003" | "000004") {
+                            parked.fetch_add(1, Ordering::SeqCst);
+                            Some(Parked(parked.clone()))
+                        } else {
+                            None
+                        };
+                        {
+                            // Announce inside the lock so a smaller count cannot overwrite a larger one.
                             let mut seen = seen.lock().unwrap();
                             seen.insert(code.clone());
-                            seen.len()
-                        };
-                        seen_tx.send_replace(count);
+                            seen_tx.send_replace(seen.len());
+                        }
                         match code.as_str() {
                             "000001" => { let _ = first.wait_for(|open| *open).await; }
-                            "000002" | "000003" | "000004" => {
-                                parked.fetch_add(1, Ordering::SeqCst);
-                                let _parked = Parked(parked.clone());
-                                let _ = rest.wait_for(|open| *open).await;
-                            }
+                            "000002" | "000003" | "000004" => { let _ = rest.wait_for(|open| *open).await; }
                             _ => {}
                         }
                         let from = query.get("from").cloned().unwrap_or_default();
@@ -6673,7 +6677,7 @@ mod update_checkpoint_tests {
         rest_gate.send(true).unwrap();
         // The parked legs keep being polled and finish: nothing is left holding a
         // slot, a writer or a coordinate lock while the backfill yields.
-        let drained = wait_gate(&root, || status("inflight") == 0).await;
+        let drained = wait_gate(&root, || status("inflight") == 0 && status("writers") == 2).await;
         assert!(drained.is_ok(), "inflight legs must be polled to completion before yielding: {:?} {:?}", seen.lock().unwrap(), collection_gate::control(&root, "status").unwrap());
         // run_backfill itself holds two writers (maintenance + collector); legs hold none.
         assert_eq!(status("writers"), 2, "no leg writer may remain while yielding");
