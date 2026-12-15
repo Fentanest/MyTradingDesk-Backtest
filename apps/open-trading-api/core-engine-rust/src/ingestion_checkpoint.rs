@@ -84,6 +84,7 @@ impl View {
                     | "last_superseded"
                     | "calendar_wait"
                     | "daily_targets"
+                    | "skipped_closed_days"
             ),
             Self::State => matches!(
                 key,
@@ -176,6 +177,41 @@ pub(crate) fn from_slice(bytes: &[u8]) -> serde_json::Result<Value> {
     let value = View::Checkpoint.deserialize(&mut de)?;
     de.end()?;
     Ok(value)
+}
+
+/// D544: a zero-task checkpoint is an accepted completed closed-day skip only
+/// when the producer recorded the exact reason and a nonempty, well-formed skip
+/// fact list. Any other zero-task checkpoint remains fail-closed.
+pub(crate) fn scheduled_confirmed_closed_day_skip(raw: &Value) -> bool {
+    if raw.get("stopped_reason").and_then(Value::as_str) != Some("scheduled_confirmed_closed_day") {
+        return false;
+    }
+    let Some(skips) = raw.get("skipped_closed_days").and_then(Value::as_array) else {
+        return false;
+    };
+    !skips.is_empty()
+        && skips.iter().all(|skip| {
+            skip.get("venue")
+                .and_then(Value::as_str)
+                .is_some_and(|venue| !venue.is_empty())
+                && skip.get("date").and_then(Value::as_str).is_some_and(|date| {
+                    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+                })
+                && skip.get("reason").and_then(Value::as_str)
+                    == Some("scheduled_confirmed_closed_day")
+                && skip.get("periods").and_then(Value::as_array).is_some_and(|periods| {
+                    !periods.is_empty()
+                        && periods
+                            .iter()
+                            .all(|period| period.as_str().is_some_and(|p| !p.is_empty()))
+                })
+                && skip.get("proof").and_then(Value::as_object).is_some_and(|proof| {
+                    proof
+                        .get("proof_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
+                })
+        })
 }
 
 // The bounded source buffer is dropped before either caller opens the manifest.

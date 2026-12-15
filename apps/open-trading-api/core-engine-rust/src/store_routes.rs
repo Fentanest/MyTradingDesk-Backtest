@@ -510,6 +510,7 @@ pub(crate) async fn candle_update_status(State(state): State<Arc<EngineState>>) 
         "calendar_wait": p.calendar_wait,
         "daily_targets": p.daily_targets,
         "daily_coverage": p.daily_coverage,
+        "skipped_closed_days": p.skipped_closed_days,
         "alerts": p.alerts,
         "summary_alert": p.summary_alert,
         "universe_proof_id": p.universe_proof_id,
