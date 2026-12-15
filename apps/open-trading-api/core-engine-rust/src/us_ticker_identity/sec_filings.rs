@@ -6,7 +6,9 @@
 //! host URLs. All outbound transport and URL construction live exclusively in
 //! `sec_sync.rs`.
 
-use super::identity_map::{FilingForm, SecFilingLifecycleEvidence};
+use super::identity_map::{
+    FilingForm, HistoricalDelistingEvidence, SecFilingLifecycleEvidence,
+};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{Days, NaiveDate};
 use flate2::read::DeflateDecoder;
@@ -61,6 +63,10 @@ pub(crate) struct CikSubmissionsSummary {
     pub latest_listing_filing_date: Option<NaiveDate>,
     #[serde(default)]
     pub candidates: Vec<SubmissionFilingCandidate>,
+    #[serde(default)]
+    pub tickers: Vec<String>,
+    #[serde(default)]
+    pub exchanges: Vec<Option<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +86,7 @@ pub(crate) enum Form25EvaluationReject {
     MultiClassEquityUnmatched,
     SupersededByExchangeTransfer,
     CurrentlyListedOnExchange,
+    HistoricalTickerUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +155,41 @@ pub(crate) fn map_filing_exchange(raw: &str) -> Option<&'static str> {
     None
 }
 
+/// Extract normalized tickers and their parallel current exchange labels from
+/// a submissions JSON payload. Indexes stay aligned so an OTC-only ticker can
+/// never be adopted as a past exchange listing.
+fn extract_payload_tickers_and_exchanges(
+    obj: &serde_json::Map<String, Value>,
+) -> (Vec<String>, Vec<Option<String>>) {
+    let mut tickers = Vec::new();
+    let mut exchanges = Vec::new();
+    let Some(items) = obj.get("tickers").and_then(Value::as_array) else {
+        return (tickers, exchanges);
+    };
+    let exchange_items = obj.get("exchanges").and_then(Value::as_array);
+    for (index, item) in items.iter().enumerate() {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let upper = raw.trim().to_ascii_uppercase();
+        let Some(symbol) = crate::us_candle_store::normalize_symbol(&upper) else {
+            continue;
+        };
+        if symbol != upper {
+            continue;
+        }
+        let exchange = exchange_items
+            .and_then(|items| items.get(index))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_owned);
+        tickers.push(symbol);
+        exchanges.push(exchange);
+    }
+    (tickers, exchanges)
+}
+
 /// Extract candidate Form 25 / 25-NSE / CERT / 8-A12B filings from a single
 /// `CIK{010}.json` or paginated `CIK{010}-submissions-NNN.json` payload.
 pub(crate) fn extract_submission_candidates(
@@ -161,11 +203,14 @@ pub(crate) fn extract_submission_candidates(
         .get("entityType")
         .and_then(Value::as_str)
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("investment"));
+    let (tickers, exchanges) = extract_payload_tickers_and_exchanges(obj);
     let mut summary = CikSubmissionsSummary {
         cik: expected_cik.to_owned(),
         is_investment_company,
         latest_listing_filing_date: None,
         candidates: Vec::new(),
+        tickers,
+        exchanges,
     };
     let table = obj
         .get("filings")
@@ -276,49 +321,269 @@ fn append_candidates_from_columnar(
     });
 }
 
-/// Extract target CIK submissions summaries from a bulk `submissions.zip` file
-/// by reading the ZIP Central Directory and inflating only entries whose CIK is
-/// in `target_ciks` (or all CIK entries if `target_ciks` is empty).
+/// Result of scanning a bulk `submissions.zip`: current identity-map target
+/// CIKs plus historical non-current delisted CIKs carrying Form 25 evidence.
+pub(crate) struct BulkSubmissionsScan {
+    pub targets: BTreeMap<String, CikSubmissionsSummary>,
+    pub historical: BTreeMap<String, CikSubmissionsSummary>,
+    pub historical_entries_skipped_error: usize,
+}
+
+/// Fast streaming byte pre-check before any `serde_json` parse of a non-current
+/// CIK submissions entry. Skips historical CIK JSON payloads that never contain
+/// a Form `25` / `25-NSE` filing.
+pub(crate) fn contains_form25_marker(bytes: &[u8]) -> bool {
+    contains_subslice(bytes, b"\"25-NSE\"") || contains_subslice(bytes, b"\"25\"")
+}
+
+/// Fast byte pre-check for a non-current submissions payload that references
+/// paginated `CIK...-submissions-NNN.json` files even when the main file's
+/// `recent` table carries no Form 25 marker (Minor 1 false-negative fix).
+pub(crate) fn contains_paginated_files_marker(bytes: &[u8]) -> bool {
+    contains_subslice(bytes, b"\"files\"") && contains_subslice(bytes, b"-submissions-")
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].iter().position(|&b| b == first) {
+        let pos = offset + rel;
+        if pos + needle.len() > haystack.len() {
+            return false;
+        }
+        if &haystack[pos..pos + needle.len()] == needle {
+            return true;
+        }
+        offset = pos + 1;
+    }
+    false
+}
+
+fn filter_historical_superseded_candidates(summary: &mut CikSubmissionsSummary) {
+    let latest_listing = summary.latest_listing_filing_date;
+    summary.candidates.retain(|candidate| {
+        !within_exchange_transfer_guard(candidate.filing_date, latest_listing)
+    });
+}
+
+/// Test-only target-only bulk scan wrapper (kept out of production build so
+/// no dead-code warning is emitted now that production uses the historical
+/// scan entry point).
+#[cfg(test)]
 pub(crate) fn scan_submissions_zip(
     zip_path: &Path,
     target_ciks: &HashSet<String>,
 ) -> Result<BTreeMap<String, CikSubmissionsSummary>> {
+    Ok(scan_submissions_zip_internal(zip_path, target_ciks, None, None)?.targets)
+}
+
+/// Extract target CIK submissions summaries plus historical non-current CIKs
+/// that filed Form `25` / `25-NSE`. Non-target non-active CIK entries are
+/// inflated and byte-prechecked (`contains_form25_marker` /
+/// `contains_paginated_files_marker`) before any JSON parse; only Form 25
+/// candidates and their ticker/listing metadata are kept. Malformed or
+/// oversized non-target entries are counted and skipped without aborting the
+/// bulk scan (M2); target entry errors still propagate.
+pub(crate) fn scan_submissions_zip_with_historical(
+    zip_path: &Path,
+    target_ciks: &HashSet<String>,
+    active_ciks: &HashSet<String>,
+    historical_since: Option<NaiveDate>,
+) -> Result<BulkSubmissionsScan> {
+    scan_submissions_zip_internal(
+        zip_path,
+        target_ciks,
+        Some(active_ciks),
+        historical_since,
+    )
+}
+
+fn scan_submissions_zip_internal(
+    zip_path: &Path,
+    target_ciks: &HashSet<String>,
+    active_ciks: Option<&HashSet<String>>,
+    historical_since: Option<NaiveDate>,
+) -> Result<BulkSubmissionsScan> {
     let mut file = File::open(zip_path)
         .with_context(|| format!("open bulk submissions archive {}", zip_path.display()))?;
     let file_len = file.metadata()?.len();
     let entries = read_zip_central_directory(&mut file, file_len)?;
+    let historical_mode = active_ciks.is_some();
     let mut summaries: BTreeMap<String, CikSubmissionsSummary> = BTreeMap::new();
+    let mut historical_work: BTreeMap<String, CikSubmissionsSummary> = BTreeMap::new();
+    let mut historical_interest: HashSet<String> = HashSet::new();
+    let mut historical_entries_skipped_error = 0usize;
     let mut paginated: Vec<(String, ZipEntryMeta)> = Vec::new();
 
     for entry in entries {
         let Some((cik, is_paginated)) = classify_submission_entry_name(&entry.name) else {
             continue;
         };
-        if !target_ciks.is_empty() && !target_ciks.contains(&cik) {
-            continue;
-        }
+        let is_target = target_ciks.is_empty() || target_ciks.contains(&cik);
         if is_paginated {
-            paginated.push((cik, entry));
+            if is_target || historical_mode {
+                paginated.push((cik, entry));
+            }
             continue;
         }
-        let bytes = read_zip_entry_bytes(&mut file, file_len, &entry)?;
-        let value: Value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse {} in bulk submissions archive", entry.name))?;
-        let summary = extract_submission_candidates(&cik, &value)?;
-        summaries.insert(cik, summary);
+        if is_target {
+            let bytes = read_zip_entry_bytes(&mut file, file_len, &entry)?;
+            let value: Value = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse {} in bulk submissions archive", entry.name))?;
+            let summary = extract_submission_candidates(&cik, &value)?;
+            summaries.insert(cik, summary);
+            continue;
+        }
+        if !historical_mode {
+            continue;
+        }
+        if active_ciks.is_some_and(|set| set.contains(&cik)) {
+            continue;
+        }
+        let bytes = match read_zip_entry_bytes(&mut file, file_len, &entry) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                historical_entries_skipped_error += 1;
+                tracing::debug!("skipping malformed historical bulk entry {}: {error:#}", entry.name);
+                continue;
+            }
+        };
+        let has_form25_marker = contains_form25_marker(&bytes);
+        let has_paginated_files = contains_paginated_files_marker(&bytes);
+        if !has_form25_marker && !has_paginated_files {
+            continue;
+        }
+        let value: Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(error) => {
+                historical_entries_skipped_error += 1;
+                tracing::debug!("skipping malformed historical bulk entry {}: {error:#}", entry.name);
+                continue;
+            }
+        };
+        let mut summary = match extract_submission_candidates(&cik, &value) {
+            Ok(summary) => summary,
+            Err(error) => {
+                historical_entries_skipped_error += 1;
+                tracing::debug!("skipping malformed historical bulk entry {}: {error:#}", entry.name);
+                continue;
+            }
+        };
+        let recent_len = value
+            .get("filings")
+            .and_then(|filings| filings.get("recent"))
+            .and_then(|recent| recent.get("form"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let had_form25 = summary
+            .candidates
+            .iter()
+            .any(|candidate| matches!(candidate.form.as_str(), "25" | "25-NSE"));
+        if had_form25 || recent_len >= 1000 || has_paginated_files {
+            historical_interest.insert(cik.clone());
+        }
+        summary.candidates.retain(|candidate| {
+            matches!(candidate.form.as_str(), "25" | "25-NSE")
+                && historical_since.is_none_or(|since| candidate.filing_date >= since)
+        });
+        filter_historical_superseded_candidates(&mut summary);
+        historical_work.insert(cik, summary);
     }
 
     for (cik, entry) in paginated {
-        let Some(summary) = summaries.get_mut(&cik) else {
+        let is_target = target_ciks.is_empty() || target_ciks.contains(&cik);
+        if is_target {
+            let Some(summary) = summaries.get_mut(&cik) else {
+                continue;
+            };
+            let bytes = read_zip_entry_bytes(&mut file, file_len, &entry)?;
+            let value: Value = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse {} in bulk submissions archive", entry.name))?;
+            merge_paginated_submissions(summary, &value)?;
+            continue;
+        }
+        if !historical_mode || !historical_interest.contains(&cik) {
+            continue;
+        }
+        if !historical_work.contains_key(&cik) {
+            continue;
+        }
+        let bytes = match read_zip_entry_bytes(&mut file, file_len, &entry) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                historical_entries_skipped_error += 1;
+                tracing::debug!("skipping malformed historical bulk entry {}: {error:#}", entry.name);
+                continue;
+            }
+        };
+        if !contains_form25_marker(&bytes) {
+            continue;
+        }
+        let value: Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(error) => {
+                historical_entries_skipped_error += 1;
+                tracing::debug!("skipping malformed historical bulk entry {}: {error:#}", entry.name);
+                continue;
+            }
+        };
+        let page_summary = match extract_submission_candidates(&cik, &value) {
+            Ok(summary) => summary,
+            Err(error) => {
+                historical_entries_skipped_error += 1;
+                tracing::debug!("skipping malformed historical bulk entry {}: {error:#}", entry.name);
+                continue;
+            }
+        };
+        let Some(summary) = historical_work.get_mut(&cik) else {
             continue;
         };
-        let bytes = read_zip_entry_bytes(&mut file, file_len, &entry)?;
-        let value: Value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse {} in bulk submissions archive", entry.name))?;
-        merge_paginated_submissions(summary, &value)?;
+        let mut seen: HashSet<String> = summary
+            .candidates
+            .iter()
+            .map(|candidate| candidate.accession_number.clone())
+            .collect();
+        for candidate in page_summary.candidates {
+            if !matches!(candidate.form.as_str(), "25" | "25-NSE") {
+                continue;
+            }
+            if historical_since.is_some_and(|since| candidate.filing_date < since) {
+                continue;
+            }
+            if seen.insert(candidate.accession_number.clone()) {
+                summary.candidates.push(candidate);
+            }
+        }
+        if let Some(latest) = page_summary.latest_listing_filing_date {
+            summary.latest_listing_filing_date = Some(
+                summary
+                    .latest_listing_filing_date
+                    .map_or(latest, |prev| prev.max(latest)),
+            );
+        }
+        summary.candidates.sort_by(|a, b| {
+            b.filing_date
+                .cmp(&a.filing_date)
+                .then_with(|| a.accession_number.cmp(&b.accession_number))
+        });
+        filter_historical_superseded_candidates(summary);
     }
 
-    Ok(summaries)
+    let mut historical = BTreeMap::new();
+    for (cik, mut summary) in historical_work {
+        filter_historical_superseded_candidates(&mut summary);
+        if !summary.candidates.is_empty() {
+            historical.insert(cik, summary);
+        }
+    }
+    Ok(BulkSubmissionsScan {
+        targets: summaries,
+        historical,
+        historical_entries_skipped_error,
+    })
 }
 
 fn classify_submission_entry_name(name: &str) -> Option<(String, bool)> {
@@ -683,6 +948,132 @@ pub(crate) fn evaluate_form25_delisting(
         form,
         evidence_url,
     })
+}
+
+/// Exchange labels belonging to OTC / Pink Sheets venues are never proof of a
+/// national-exchange historical listing.
+fn is_otc_exchange_label(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.contains("otc")
+        || lower.contains("pink")
+        || lower.contains("grey")
+        || lower.contains("gray")
+        || lower.contains("over-the-counter")
+}
+
+/// Parse an explicit `Ticker: XYZ` / `Trading Symbol: XYZ` / `Symbol: XYZ`
+/// label from Form 25 `<descriptionClassSecurity>`. Returns exactly one valid
+/// US symbol or fails closed (`None`).
+fn extract_explicit_labeled_ticker(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    for label in ["trading symbol:", "ticker:", "symbol:"] {
+        let mut start = 0usize;
+        while let Some(rel) = lower[start..].find(label) {
+            let after_label = start + rel + label.len();
+            let trimmed = lower[after_label..].trim_start();
+            let skip = lower[after_label..].len() - trimmed.len();
+            let token_start = after_label + skip;
+            let tail = &text[token_start..];
+            let token_len = tail
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'-')
+                .count();
+            if token_len > 0 {
+                let upper = tail[..token_len].to_ascii_uppercase();
+                if let Some(normalized) = crate::us_candle_store::normalize_symbol(&upper) {
+                    if normalized == upper {
+                        found.insert(normalized);
+                    }
+                }
+            }
+            start = after_label;
+        }
+    }
+    if found.len() == 1 {
+        found.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// Evaluate whether a Form `25` / `25-NSE` XML proves a historical delisting
+/// for a non-current CIK. Never guesses tickers from `submissions.json`'s
+/// current ticker list alone: a ticker is adopted ONLY when
+/// (1) the Form 25 `<descriptionClassSecurity>` carries an explicit
+///     `Ticker:` / `Trading Symbol:` / `Symbol:` label, OR
+/// (2) a submissions `(ticker, exchange)` pair is non-OTC, its exchange maps to
+///     the Form 25 canonical exchange, AND that ticker appears explicitly in
+///     the Form 25 `<descriptionClassSecurity>` text.
+/// Anything else fails closed with `HistoricalTickerUnavailable`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_historical_form25_delisting(
+    candidate: &SubmissionFilingCandidate,
+    xml: &str,
+    tickers: &[String],
+    exchanges: &[Option<String>],
+    _is_investment_company: bool,
+    latest_listing_filing_date: Option<NaiveDate>,
+    evidence_url: String,
+) -> std::result::Result<Vec<HistoricalDelistingEvidence>, Form25EvaluationReject> {
+    let parsed = parse_form25_xml(xml).ok_or(Form25EvaluationReject::InvalidXml)?;
+    if parsed.issuer_cik != candidate.cik {
+        return Err(Form25EvaluationReject::CikMismatch);
+    }
+    let exchange = parsed
+        .canonical_exchange
+        .ok_or(Form25EvaluationReject::UnmappedExchange)?;
+    if within_exchange_transfer_guard(candidate.filing_date, latest_listing_filing_date) {
+        return Err(Form25EvaluationReject::SupersededByExchangeTransfer);
+    }
+    if !is_primary_equity_class(&parsed.description_class_security) {
+        return Err(Form25EvaluationReject::NonEquityClass);
+    }
+    let resolved_tickers: Vec<String> =
+        if let Some(symbol) = extract_explicit_labeled_ticker(&parsed.description_class_security) {
+            vec![symbol]
+        } else {
+            let matched: Vec<String> = tickers
+                .iter()
+                .enumerate()
+                .filter_map(|(index, ticker)| {
+                    let label = exchanges.get(index).and_then(|exchange| exchange.as_deref())?;
+                    if is_otc_exchange_label(label) {
+                        return None;
+                    }
+                    if map_filing_exchange(label) != Some(exchange) {
+                        return None;
+                    }
+                    matches_explicit_ticker_in_text(&parsed.description_class_security, ticker)
+                        .then(|| ticker.clone())
+                })
+                .collect();
+            if matched.is_empty() {
+                return Err(Form25EvaluationReject::HistoricalTickerUnavailable);
+            }
+            matched
+        };
+    let effective_delist = candidate
+        .filing_date
+        .checked_add_days(Days::new(FORM25_STATUTORY_EFFECTIVE_DAYS))
+        .ok_or(Form25EvaluationReject::InvalidXml)?;
+    let form = if candidate.form == "25-NSE" {
+        FilingForm::TwentyFiveNse
+    } else {
+        FilingForm::TwentyFive
+    };
+    Ok(resolved_tickers
+        .into_iter()
+        .map(|symbol| HistoricalDelistingEvidence {
+            cik: candidate.cik.clone(),
+            symbol,
+            exchange: exchange.to_owned(),
+            valid_to: effective_delist,
+            form: form.clone(),
+            evidence_url: evidence_url.clone(),
+        })
+        .collect())
 }
 
 /// Case-insensitive whole-word / whole-phrase ASCII boundary check so short
@@ -1647,5 +2038,95 @@ mod tests {
         let bad_path = dir.join("bad.zip");
         std::fs::write(&bad_path, corrupt).unwrap();
         assert!(scan_submissions_zip(&bad_path, &targets).is_err());
+    }
+
+    #[test]
+    fn bt155_stage2_minor1_paginated_non_target_form25_is_discovered_via_files_marker() {
+        let empty_recent = || {
+            serde_json::json!({
+                "form": [],
+                "filingDate": [],
+                "accessionNumber": [],
+                "primaryDocument": [],
+                "primaryDocDescription": []
+            })
+        };
+        let main_with_files = serde_json::json!({
+            "entityType": "operating",
+            "tickers": ["PAGX"],
+            "exchanges": ["NASDAQ"],
+            "filings": {
+                "recent": empty_recent(),
+                "files": [{
+                    "name": "CIK0009300001-submissions-001.json",
+                    "filingCount": 1,
+                    "filingFrom": "2001-01-01",
+                    "filingTo": "2020-01-01"
+                }]
+            }
+        });
+        let main_without_files = serde_json::json!({
+            "entityType": "operating",
+            "tickers": ["NOPG"],
+            "exchanges": ["NASDAQ"],
+            "filings": {"recent": empty_recent()}
+        });
+        let page_json = serde_json::json!({
+            "form": ["25-NSE"],
+            "filingDate": ["2019-03-01"],
+            "accessionNumber": ["0009300001-19-000001"],
+            "primaryDocument": ["xslF25X02/primary_doc.xml"],
+            "primaryDocDescription": [""]
+        });
+        let nointerest_page = serde_json::json!({
+            "form": ["25-NSE"],
+            "filingDate": ["2019-03-01"],
+            "accessionNumber": ["0009300002-19-000002"],
+            "primaryDocument": ["xslF25X02/primary_doc.xml"],
+            "primaryDocDescription": [""]
+        });
+        let zip_bytes = build_zip(&[
+            (
+                "CIK0009300001.json",
+                &serde_json::to_vec(&main_with_files).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009300001-submissions-001.json",
+                &serde_json::to_vec(&page_json).unwrap(),
+                true,
+            ),
+            (
+                "CIK0009300002.json",
+                &serde_json::to_vec(&main_without_files).unwrap(),
+                false,
+            ),
+            (
+                "CIK0009300002-submissions-001.json",
+                &serde_json::to_vec(&nointerest_page).unwrap(),
+                true,
+            ),
+        ]);
+        let dir = crate::test_temp::TestTempDir::new("bt155-minor1-zip");
+        let zip_path = dir.join("submissions.zip");
+        std::fs::write(&zip_path, zip_bytes).unwrap();
+        let targets = HashSet::from(["0009999999".to_owned()]);
+        let active = HashSet::new();
+        let scan =
+            scan_submissions_zip_with_historical(&zip_path, &targets, &active, None).unwrap();
+        assert!(scan.targets.is_empty());
+        let found = scan
+            .historical
+            .get("0009300001")
+            .expect("paginated non-target Form 25 must be discovered via filings.files reference");
+        assert_eq!(found.candidates.len(), 1);
+        assert_eq!(found.candidates[0].form, "25-NSE");
+        assert_eq!(found.candidates[0].filing_date, NaiveDate::from_ymd_opt(2019, 3, 1).unwrap());
+        assert_eq!(found.exchanges, vec![Some("NASDAQ".to_owned())]);
+        assert_eq!(scan.historical_entries_skipped_error, 0);
+        assert!(
+            !scan.historical.contains_key("0009300002"),
+            "main file without any paginated files reference stays out of historical scan"
+        );
     }
 }

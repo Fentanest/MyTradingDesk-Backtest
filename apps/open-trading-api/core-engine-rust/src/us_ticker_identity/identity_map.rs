@@ -313,6 +313,19 @@ pub(crate) struct SecFilingLifecycleEvidence {
     pub evidence_url: String,
 }
 
+/// A Form 25 / 25-NSE delisting of a historical CIK that is not (or no longer)
+/// present in the current identity map. `valid_from` is intentionally absent:
+/// historical delistings never guess a listing start date.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HistoricalDelistingEvidence {
+    pub cik: String,
+    pub symbol: String,
+    pub exchange: String,
+    pub valid_to: NaiveDate,
+    pub form: FilingForm,
+    pub evidence_url: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SecFilingApplySummary {
     pub promoted: usize,
@@ -321,6 +334,10 @@ pub(crate) struct SecFilingApplySummary {
     pub rejected: usize,
     pub revision: u64,
     pub changed: bool,
+    #[serde(default)]
+    pub historical_added: usize,
+    #[serde(default)]
+    pub historical_skipped_overlap: usize,
 }
 
 /// One normalized SEC listing row ready for the identity-map batch. The caller
@@ -986,6 +1003,19 @@ impl IdentityMapStore {
         &self,
         evidences: &[SecFilingLifecycleEvidence],
     ) -> Result<SecFilingApplySummary> {
+        self.apply_sec_filings_and_historical(evidences, &[])
+    }
+
+    /// Apply verified SEC filing lifecycle boundaries together with historical
+    /// delisted-CIK Form 25 records in one lock/validate/revision/publish batch.
+    /// Existing records are never modified or quarantined on a ticker-reuse
+    /// overlap (checked at symbol level across every exchange); the new
+    /// historical record is skipped and counted instead.
+    pub(crate) fn apply_sec_filings_and_historical(
+        &self,
+        evidences: &[SecFilingLifecycleEvidence],
+        historical: &[HistoricalDelistingEvidence],
+    ) -> Result<SecFilingApplySummary> {
         let _lock = self.lock()?;
         let mut map = self.load()?;
         let mut summary = SecFilingApplySummary {
@@ -1130,9 +1160,116 @@ impl IdentityMapStore {
             }
         }
 
+        // Historical delisted-CIK Form 25 records: valid_from is always None.
+        // Overlap protection is symbol-level across EVERY exchange (both
+        // primary symbols and proven aliases), so a historical `(XYZ, NYS,
+        // None..2015)` can never coexist with a current or other-exchange
+        // `XYZ` claim and make exchange-hint-less resolution ambiguous.
+        let mut declared_keys: HashSet<UsSecurityKey> = map
+            .records
+            .iter()
+            .map(|record| record.security_key().clone())
+            .collect();
+        // symbol -> (any claim with valid_from None, earliest Some(valid_from))
+        let mut claim_min_from: HashMap<String, (bool, Option<NaiveDate>)> = HashMap::new();
+        for record in &map.records {
+            for (symbol, from) in std::iter::once((record.symbol.as_str(), record.valid_from))
+                .chain(
+                    record
+                        .aliases
+                        .iter()
+                        .map(|alias| (alias.symbol.as_str(), alias.valid_from)),
+                )
+            {
+                let entry = claim_min_from
+                    .entry(symbol.to_owned())
+                    .or_insert((false, None));
+                if from.is_none() {
+                    entry.0 = true;
+                } else if let Some(from) = from {
+                    entry.1 = Some(entry.1.map_or(from, |prev| prev.min(from)));
+                }
+            }
+        }
+        for ev in historical {
+            if !valid_evidence_url(&ev.evidence_url)
+                || !digits(&ev.cik, 10)
+                || ev.cik == "0000000000"
+                || !valid_exchange(&ev.exchange)
+                || normalize_symbol(&ev.symbol).as_deref() != Some(ev.symbol.as_str())
+                || !matches!(ev.form, FilingForm::TwentyFive | FilingForm::TwentyFiveNse)
+                || !ordered(None, Some(ev.valid_to))
+            {
+                summary.rejected += 1;
+                continue;
+            }
+            // Any existing primary/alias claim of this symbol on any exchange
+            // that can overlap [None..ev.valid_to] blocks the new historical row.
+            let overlaps = claim_min_from
+                .get(&ev.symbol)
+                .is_some_and(|(always_none, min_from)| {
+                    *always_none || min_from.is_none_or(|from| from <= ev.valid_to)
+                });
+            if overlaps {
+                summary.historical_skipped_overlap += 1;
+                continue;
+            }
+            let mut key = None;
+            for generation in 1..=u16::MAX {
+                let Ok(candidate) = UsSecurityKey::issue(
+                    &ev.symbol,
+                    &ev.exchange,
+                    Some(&ev.cik),
+                    None,
+                    None,
+                    generation,
+                ) else {
+                    break;
+                };
+                if !declared_keys.contains(&candidate) {
+                    key = Some(candidate);
+                    break;
+                }
+            }
+            let Some(key) = key else {
+                summary.rejected += 1;
+                continue;
+            };
+            let mut record = IdentityRecord::new(
+                &ev.symbol,
+                &ev.exchange,
+                Some(&ev.cik),
+                None,
+                None,
+                1,
+            )?;
+            record.security_key = key.clone();
+            record.valid_from = None;
+            record.valid_to = Some(ev.valid_to);
+            record.valid_to_basis = Some(ValidToBasis::Form25Rule10d);
+            record.validity_basis = ValidityBasis::SecFilingProven;
+            record.grade = AttributionGrade::FinalProven;
+            record.conflict_state = ConflictState::None;
+            record.evidence_urls = vec![ev.evidence_url.clone()];
+            if record.validate().is_err() {
+                summary.rejected += 1;
+                continue;
+            }
+            declared_keys.insert(key);
+            claim_min_from
+                .entry(ev.symbol.clone())
+                .and_modify(|entry| entry.0 = true)
+                .or_insert((true, None));
+            map.records.push(record);
+            summary.historical_added += 1;
+        }
+
         summary.conflicts_resolved = clear_non_overlapping_conflicts(&mut map);
-        summary.changed =
-            summary.promoted + summary.updated + summary.conflicts_resolved > 0;
+        summary.changed = summary.promoted
+            + summary.updated
+            + summary.conflicts_resolved
+            + summary.historical_added
+            > 0;
         if summary.changed {
             map.validate()?;
             map.revision = map
