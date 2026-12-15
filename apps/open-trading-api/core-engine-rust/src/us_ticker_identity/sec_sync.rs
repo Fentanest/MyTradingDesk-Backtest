@@ -34,6 +34,7 @@ const SEC_BULK_SUBMISSIONS: &str =
     "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip";
 const SEC_SUBMISSIONS_BASE: &str = "https://data.sec.gov/submissions/";
 const SEC_ARCHIVES_DATA_BASE: &str = "https://www.sec.gov/Archives/edgar/data/";
+const SUBMISSIONS_BULK_CACHE_NAME: &str = "sec-submissions-bulk.zip";
 const SUBMISSIONS_STATE_NAME: &str = "sec-submissions-state.json";
 const SUBMISSIONS_DIAGNOSTICS_NAME: &str = "sec-submissions-diagnostics.json";
 const BULK_REFRESH_INTERVAL_SECS: f64 = 30.0 * 86_400.0;
@@ -1241,10 +1242,52 @@ impl RateGate {
 /// every exit path (normal return or error).
 struct TempFileGuard(PathBuf);
 
+impl TempFileGuard {
+    /// Release ownership after the temporary file has been atomically renamed.
+    fn disarm(&mut self) {
+        self.0 = PathBuf::new();
+    }
+}
+
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
     }
+}
+
+/// A cached bulk archive is reusable only while its own mtime is within the
+/// 30-day refresh interval. The returned timestamp is the cache mtime itself,
+/// so reusing a 29-day-old cache never resets the 30-day clock to `now`.
+fn fresh_bulk_cache_mtime(path: &Path) -> Option<DateTime<Utc>> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let age = SystemTime::now().duration_since(modified).ok()?;
+    if age >= Duration::from_secs_f64(BULK_REFRESH_INTERVAL_SECS) {
+        return None;
+    }
+    let since_epoch = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    DateTime::<Utc>::from_timestamp(since_epoch.as_secs() as i64, since_epoch.subsec_nanos())
+}
+
+/// Apply the shared 0640 mode and optional gid to a verified temporary bulk
+/// archive before it is atomically renamed into the cache path.
+fn finalize_bulk_cache_file(path: &Path, gid: Option<libc::gid_t>) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let file = fs::OpenOptions::new().read(true).open(path)?;
+    let metadata = file.metadata()?;
+    if let Some(gid) = gid.filter(|&gid| gid != metadata.gid()) {
+        if unsafe { libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, gid) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    if metadata.mode() & 0o777 != 0o640 {
+        file.set_permissions(fs::Permissions::from_mode(0o640))?;
+    }
+    file.sync_all()?;
+    Ok(())
 }
 
 fn accession_key(cik: &str, accession_number: &str) -> String {
@@ -1350,6 +1393,21 @@ impl Default for SecSubmissionsSyncOptions {
     }
 }
 
+/// Counter arithmetic invariants:
+/// - Local pre-rejection (zero HTTP): `form25_pre_rejected_local` counts every
+///   pre-rejected Form 25 document. Its non-exclusive sub-reasons are
+///   `form25_pre_rejected_active_listing`, `form25_pre_rejected_exchange_transfer`
+///   and `form25_pre_rejected_unknown_cik`. `form25_deferred_recent_active`
+///   counts recent active Form 25 documents deferred without marking inspected.
+/// - HTTP XML evaluation rejection:
+///   `form25_rejected_other == form25_rejected_active_listing
+///     + form25_rejected_exchange_transfer
+///     + form25_rejected_multi_series_unmatched
+///     + form25_rejected_multi_class_unmatched
+///     + form25_rejected_unmapped_exchange
+///     + form25_rejected_invalid_xml
+///     + form25_rejected_cik_mismatch`
+///   (Non-equity classes are counted separately in `form25_rejected_non_equity`.)
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SecSubmissionsSyncReport {
     pub disabled_no_user_agent: bool,
@@ -1368,6 +1426,12 @@ pub(crate) struct SecSubmissionsSyncReport {
     pub apply: SecFilingApplySummary,
     #[serde(default)]
     pub form25_pre_rejected_local: usize,
+    #[serde(default)]
+    pub form25_pre_rejected_active_listing: usize,
+    #[serde(default)]
+    pub form25_pre_rejected_exchange_transfer: usize,
+    #[serde(default)]
+    pub form25_pre_rejected_unknown_cik: usize,
     #[serde(default)]
     pub form25_deferred_recent_active: usize,
     #[serde(default)]
@@ -1440,8 +1504,7 @@ fn local_existing_form25_decision(
     today_utc: NaiveDate,
 ) -> Form25LocalDecision {
     let mut passable = false;
-    let mut blocked_active_listing = false;
-    let mut only_active_blocked = false;
+    let mut any_active_blocked = false;
     let mut blocked_exchange_transfer = false;
     for (_symbol, _exch, series_id, _conflict, _grade, valid_to) in recs {
         if valid_to.is_some() {
@@ -1451,8 +1514,7 @@ fn local_existing_form25_decision(
             let fund_active =
                 active_mf_series.contains(&(cand.cik.clone(), sid.clone()));
             if fund_active {
-                blocked_active_listing = true;
-                only_active_blocked = true;
+                any_active_blocked = true;
             } else {
                 passable = true;
             }
@@ -1463,8 +1525,7 @@ fn local_existing_form25_decision(
             if transfer {
                 blocked_exchange_transfer = true;
             } else if active {
-                blocked_active_listing = true;
-                only_active_blocked = true;
+                any_active_blocked = true;
             } else {
                 passable = true;
             }
@@ -1473,15 +1534,16 @@ fn local_existing_form25_decision(
     if passable {
         return Form25LocalDecision::Eligible;
     }
-    if only_active_blocked
-        && !blocked_exchange_transfer
-        && form25_within_recent_active_window(cand, today_utc)
-    {
+    // Mixed records under one CIK (e.g. an active series sibling plus a
+    // non-series record blocked by the 30-day transfer guard): any recent
+    // active block must defer so the active sibling's Form 25 is never
+    // permanently marked inspected as a pre-rejection.
+    if any_active_blocked && form25_within_recent_active_window(cand, today_utc) {
         return Form25LocalDecision::DeferredRecentActive;
     }
     let reason = if blocked_exchange_transfer {
         Some(Form25EvaluationReject::SupersededByExchangeTransfer)
-    } else if blocked_active_listing {
+    } else if any_active_blocked {
         Some(Form25EvaluationReject::CurrentlyListedOnExchange)
     } else {
         None
@@ -1527,28 +1589,18 @@ fn record_form25_pre_rejection(
     report.form25_pre_rejected_local += 1;
     match reason {
         Some(Form25EvaluationReject::CurrentlyListedOnExchange) => {
-            report.form25_rejected_active_listing += 1;
+            report.form25_pre_rejected_active_listing += 1;
         }
         Some(Form25EvaluationReject::SupersededByExchangeTransfer) => {
-            report.form25_rejected_exchange_transfer += 1;
+            report.form25_pre_rejected_exchange_transfer += 1;
         }
-        Some(Form25EvaluationReject::MultiSeriesFundUnmatched) => {
-            report.form25_rejected_multi_series_unmatched += 1;
-        }
-        Some(Form25EvaluationReject::MultiClassEquityUnmatched) => {
-            report.form25_rejected_multi_class_unmatched += 1;
-        }
-        Some(Form25EvaluationReject::UnmappedExchange) => {
-            report.form25_rejected_unmapped_exchange += 1;
-        }
-        Some(Form25EvaluationReject::InvalidXml) => {
-            report.form25_rejected_invalid_xml += 1;
-        }
-        Some(Form25EvaluationReject::CikMismatch) => {
-            report.form25_rejected_cik_mismatch += 1;
-        }
-        Some(Form25EvaluationReject::NonEquityClass) | None => {}
+        _ => {}
     }
+}
+
+fn record_form25_pre_rejection_unknown_cik(report: &mut SecSubmissionsSyncReport) {
+    report.form25_pre_rejected_local += 1;
+    report.form25_pre_rejected_unknown_cik += 1;
 }
 
 /// Production SEC EDGAR submissions sync (bulk `submissions.zip` bootstrap +
@@ -1591,7 +1643,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
     let directory = coords::identity_dir(root);
     let store = IdentityMapStore::new(&directory);
     let map = store.load()?;
-    let (active_exchanges_by_cik, active_mf_series) = active_snapshot_membership(&directory);
+    let (active_exchanges_by_cik, active_mf_series) = active_snapshot_membership(&directory)?;
 
     let mut target_ciks: HashSet<String> = HashSet::new();
     let mut equity_records_count_by_cik: HashMap<String, usize> = HashMap::new();
@@ -1643,35 +1695,77 @@ pub(crate) async fn sync_submissions_and_apply_from(
         (now - ts).num_seconds() as f64 >= BULK_REFRESH_INTERVAL_SECS
     });
     if options.enable_bulk && bulk_stale {
-        let tmp_zip = directory.join(format!(
-            ".sec-submissions-bulk-{}.zip.tmp",
-            std::process::id()
-        ));
-        crate::backfill_util::create_parent(&tmp_zip)?;
-        let _guard = TempFileGuard(tmp_zip.clone());
-        let lock_for_bulk = lock_path.clone();
-        let gid = gate.gid;
-        let _flock =
-            tokio::task::spawn_blocking(move || storage::lock_exclusive(&lock_for_bulk, gid))
-                .await??;
-        gate.download_to_file(&bulk_client, bulk_url.clone(), "submissions_bulk", &tmp_zip)
-            .await?;
-        drop(_flock);
+        let cache_path = directory.join(SUBMISSIONS_BULK_CACHE_NAME);
+        let mut bulk_applied = false;
 
-        let scan_path = tmp_zip.clone();
-        let scan_ciks = target_ciks.clone();
-        let summaries = tokio::task::spawn_blocking(move || {
-            sec_filings::scan_submissions_zip(&scan_path, &scan_ciks)
-        })
-        .await
-        .context("SEC bulk ZIP scanner panicked")??;
-        report.bulk_imported = true;
-        report.bulk_ciks_indexed = summaries.len();
-        for (cik, summary) in summaries {
-            state.merge_summary(summary);
-            state.cik_synced_at.insert(cik, now);
+        // Reuse a fresh local cache without any HTTP request. The cache mtime
+        // (not `now`) is recorded so a 29-day-old cache does not silently reset
+        // the 30-day refresh clock to a 59-day effective staleness window.
+        if let Some(cache_mtime) = fresh_bulk_cache_mtime(&cache_path) {
+            let scan_path = cache_path.clone();
+            let scan_ciks = target_ciks.clone();
+            let scan = tokio::task::spawn_blocking(move || {
+                sec_filings::scan_submissions_zip(&scan_path, &scan_ciks)
+            })
+            .await
+            .context("SEC bulk ZIP scanner panicked")?;
+            match scan {
+                Ok(summaries) => {
+                    report.bulk_reused_local_cache = true;
+                    report.bulk_ciks_indexed = summaries.len();
+                    for (cik, summary) in summaries {
+                        state.merge_summary(summary);
+                        state.cik_synced_at.insert(cik, now);
+                    }
+                    state.bulk_imported_at_utc = Some(cache_mtime);
+                    bulk_applied = true;
+                }
+                Err(error) => {
+                    // A corrupt cache must never stick for 30 days: remove it
+                    // and fall back to a fresh download in this same run.
+                    tracing::warn!("SEC bulk submissions cache unreadable; redownloading: {error:#}");
+                    let _ = fs::remove_file(&cache_path);
+                }
+            }
         }
-        state.bulk_imported_at_utc = Some(now);
+
+        if !bulk_applied {
+            let tmp_zip = directory.join(format!(
+                ".sec-submissions-bulk-{}.zip.tmp",
+                std::process::id()
+            ));
+            crate::backfill_util::create_parent(&tmp_zip)?;
+            let mut guard = TempFileGuard(tmp_zip.clone());
+            let lock_for_bulk = lock_path.clone();
+            let gid = gate.gid;
+            let _flock =
+                tokio::task::spawn_blocking(move || storage::lock_exclusive(&lock_for_bulk, gid))
+                    .await??;
+            gate.download_to_file(&bulk_client, bulk_url.clone(), "submissions_bulk", &tmp_zip)
+                .await?;
+            drop(_flock);
+
+            let scan_path = tmp_zip.clone();
+            let scan_ciks = target_ciks.clone();
+            let summaries = tokio::task::spawn_blocking(move || {
+                sec_filings::scan_submissions_zip(&scan_path, &scan_ciks)
+            })
+            .await
+            .context("SEC bulk ZIP scanner panicked")??;
+            // Only a verified archive may replace the cache (M1).
+            finalize_bulk_cache_file(&tmp_zip, gate.gid)?;
+            fs::rename(&tmp_zip, &cache_path)
+                .context("replace SEC bulk submissions cache")?;
+            crate::backfill_util::sync_parent(&cache_path)?;
+            guard.disarm();
+            report.bulk_imported = true;
+            report.bulk_ciks_indexed = summaries.len();
+            for (cik, summary) in summaries {
+                state.merge_summary(summary);
+                state.cik_synced_at.insert(cik, now);
+            }
+            state.bulk_imported_at_utc = Some(now);
+        }
         state.save(&directory, gate.gid)?;
     }
 
@@ -1773,35 +1867,39 @@ pub(crate) async fn sync_submissions_and_apply_from(
                 eligible.push((PhaseCTier::CertOr8a, cand));
                 continue;
             }
-            if let Some(recs) = records_by_cik.get(&cand.cik) {
-                let latest_listing = state.latest_listing_filing_date.get(&cand.cik).copied();
-                let active_exchanges = active_exchanges_by_cik
-                    .get(&cand.cik)
-                    .cloned()
-                    .unwrap_or_default();
-                match local_existing_form25_decision(
-                    &cand,
-                    recs,
-                    &active_exchanges,
-                    &active_mf_series,
-                    latest_listing,
-                    today_utc,
-                ) {
-                    Form25LocalDecision::Eligible => {
-                        eligible.push((PhaseCTier::EligibleExisting, cand));
-                    }
-                    Form25LocalDecision::DeferredRecentActive => {
-                        report.form25_deferred_recent_active += 1;
-                        remaining_candidates.push(cand);
-                    }
-                    Form25LocalDecision::PreRejected(reason) => {
-                        state.mark_inspected(&cand.cik, &cand.accession_number);
-                        record_form25_pre_rejection(&mut report, reason);
-                    }
-                }
+            let Some(recs) = records_by_cik.get(&cand.cik) else {
+                // Form 25 for a CIK absent from the identity map has no target
+                // record to delist; reject locally instead of spending Tier 0
+                // HTTP document budget on it.
+                state.mark_inspected(&cand.cik, &cand.accession_number);
+                record_form25_pre_rejection_unknown_cik(&mut report);
                 continue;
+            };
+            let latest_listing = state.latest_listing_filing_date.get(&cand.cik).copied();
+            let active_exchanges = active_exchanges_by_cik
+                .get(&cand.cik)
+                .cloned()
+                .unwrap_or_default();
+            match local_existing_form25_decision(
+                &cand,
+                recs,
+                &active_exchanges,
+                &active_mf_series,
+                latest_listing,
+                today_utc,
+            ) {
+                Form25LocalDecision::Eligible => {
+                    eligible.push((PhaseCTier::EligibleExisting, cand));
+                }
+                Form25LocalDecision::DeferredRecentActive => {
+                    report.form25_deferred_recent_active += 1;
+                    remaining_candidates.push(cand);
+                }
+                Form25LocalDecision::PreRejected(reason) => {
+                    state.mark_inspected(&cand.cik, &cand.accession_number);
+                    record_form25_pre_rejection(&mut report, reason);
+                }
             }
-            eligible.push((PhaseCTier::EligibleExisting, cand));
         }
         eligible.sort_by(|(tier_a, a), (tier_b, b)| {
             tier_a
@@ -1970,40 +2068,36 @@ pub(crate) async fn sync_submissions_and_apply_from(
 
 fn active_snapshot_membership(
     directory: &Path,
-) -> (HashMap<String, BTreeSet<String>>, HashSet<(String, String)>) {
-    let Ok(snapshot) = SecTickerSnapshot::load(directory) else {
-        return (HashMap::new(), HashSet::new());
-    };
+) -> Result<(HashMap<String, BTreeSet<String>>, HashSet<(String, String)>)> {
+    let snapshot = SecTickerSnapshot::load(directory)
+        .context("SEC ticker snapshot unavailable; refusing fail-open Form 25 evaluation")?;
     let mut exchanges: HashMap<String, BTreeSet<String>> = HashMap::new();
-    if let Ok((fields, rows)) = listing(&snapshot.exchange, &["cik", "ticker", "exchange"]) {
-        let (cik_col, exch_col) = (column(fields, "cik"), column(fields, "exchange"));
-        for row in rows.iter().filter_map(Value::as_array) {
-            let Some(cik) = numeric_cik(&row[cik_col]) else {
-                continue;
-            };
-            if let Some(exch) = active_national_exchange_label(row[exch_col].as_str()) {
-                exchanges.entry(cik).or_default().insert(exch.to_owned());
-            }
+    let (fields, rows) = listing(&snapshot.exchange, &["cik", "ticker", "exchange"])?;
+    let (cik_col, exch_col) = (column(fields, "cik"), column(fields, "exchange"));
+    for row in rows.iter().filter_map(Value::as_array) {
+        let Some(cik) = numeric_cik(&row[cik_col]) else {
+            continue;
+        };
+        if let Some(exch) = active_national_exchange_label(row[exch_col].as_str()) {
+            exchanges.entry(cik).or_default().insert(exch.to_owned());
         }
     }
     let mut mf_series: HashSet<(String, String)> = HashSet::new();
-    if let Ok((fields, rows)) = listing(&snapshot.funds, &["cik", "seriesId", "classId", "symbol"])
-    {
-        let (cik_col, series_col, class_col, sym_col) = (
-            column(fields, "cik"),
-            column(fields, "seriesId"),
-            column(fields, "classId"),
-            column(fields, "symbol"),
-        );
-        for row in rows.iter().filter_map(Value::as_array) {
-            if let Ok((cik, series_id, _, _)) =
-                classify_fund_row(row, cik_col, series_col, class_col, sym_col)
-            {
-                mf_series.insert((cik, series_id));
-            }
+    let (fields, rows) = listing(&snapshot.funds, &["cik", "seriesId", "classId", "symbol"])?;
+    let (cik_col, series_col, class_col, sym_col) = (
+        column(fields, "cik"),
+        column(fields, "seriesId"),
+        column(fields, "classId"),
+        column(fields, "symbol"),
+    );
+    for row in rows.iter().filter_map(Value::as_array) {
+        if let Ok((cik, series_id, _, _)) =
+            classify_fund_row(row, cik_col, series_col, class_col, sym_col)
+        {
+            mf_series.insert((cik, series_id));
         }
     }
-    (exchanges, mf_series)
+    Ok((exchanges, mf_series))
 }
 
 fn recovery_required(state: &Map<String, Value>) -> bool {

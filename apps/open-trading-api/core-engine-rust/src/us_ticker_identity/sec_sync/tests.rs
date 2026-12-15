@@ -731,6 +731,7 @@ async fn bt125_submissions_bulk_and_incremental_promote_sec_filing_proven_withou
             .register(IdentityRecord::new(sym, exch, Some(cik), None, None, 1).unwrap())
             .unwrap();
     }
+    write_snapshot_for_active_listings(&coords::identity_dir(root), &[]);
 
     let sub_delx = json!({
         "entityType": "operating",
@@ -1142,6 +1143,7 @@ async fn bt125_http_404_and_rate_limit_preserve_bulk_state_and_avoid_poison_pill
             .register(IdentityRecord::new(sym, "NAS", Some(cik), None, None, 1).unwrap())
             .unwrap();
     }
+    write_snapshot_for_active_listings(&coords::identity_dir(root), &[]);
 
     let sub_okdel = json!({
         "entityType": "operating",
@@ -1342,8 +1344,12 @@ fn bt125_apply_sec_filings_preserves_same_company_verified_and_blocks_transferre
     assert!(xfer.evidence_urls.is_empty());
 }
 
-fn write_snapshot_for_active_listings(directory: &Path, rows: &[(&str, &str, &str)]) {
-    let (exchange, funds) = listing_fixture(rows, DEFAULT_FUNDS);
+fn write_snapshot_fixture(
+    directory: &Path,
+    exchange_rows: &[(&str, &str, &str)],
+    funds: &[(u64, &str, &str, &str)],
+) {
+    let (exchange, funds) = listing_fixture(exchange_rows, funds);
     let snapshot = json!({
         "company_tickers_exchange.json": exchange,
         "company_tickers_mf.json": funds,
@@ -1353,6 +1359,10 @@ fn write_snapshot_for_active_listings(directory: &Path, rows: &[(&str, &str, &st
         serde_json::to_vec(&snapshot).unwrap(),
     )
     .unwrap();
+}
+
+fn write_snapshot_for_active_listings(directory: &Path, rows: &[(&str, &str, &str)]) {
+    write_snapshot_fixture(directory, rows, DEFAULT_FUNDS);
 }
 
 fn form25_submission_json(cik_date_pairs: &[(NaiveDate, &str, &str)]) -> Value {
@@ -1555,8 +1565,22 @@ async fn bt155_active_national_exchanges_protect_cboe_txse_and_otc_transfer_deli
     .await
     .unwrap();
     assert_eq!(report.form25_pre_rejected_local, 2);
-    assert_eq!(report.form25_rejected_active_listing, 2);
+    assert_eq!(report.form25_pre_rejected_active_listing, 2);
+    assert_eq!(report.form25_pre_rejected_exchange_transfer, 0);
+    assert_eq!(report.form25_pre_rejected_unknown_cik, 0);
+    // Local pre-rejections stay out of the HTTP evaluation rejection counters.
+    assert_eq!(report.form25_rejected_active_listing, 0);
     assert_eq!(report.form25_rejected_exchange_transfer, 0);
+    assert_eq!(
+        report.form25_rejected_other,
+        report.form25_rejected_active_listing
+            + report.form25_rejected_exchange_transfer
+            + report.form25_rejected_multi_series_unmatched
+            + report.form25_rejected_multi_class_unmatched
+            + report.form25_rejected_unmapped_exchange
+            + report.form25_rejected_invalid_xml
+            + report.form25_rejected_cik_mismatch
+    );
     assert_eq!(report.form25_verified, 1);
     assert_eq!(report.documents_inspected, 1);
     assert_eq!(archive_hits.load(Ordering::SeqCst), 1, "protected CBOE/TXSE must not be fetched");
@@ -1701,7 +1725,11 @@ async fn bt155_phase_c_prefilter_defers_recent_active_and_preserves_doc_budget_f
     .await
     .unwrap();
     assert_eq!(report.form25_pre_rejected_local, 50);
-    assert_eq!(report.form25_rejected_active_listing, 50);
+    assert_eq!(report.form25_pre_rejected_active_listing, 50);
+    assert_eq!(report.form25_pre_rejected_exchange_transfer, 0);
+    assert_eq!(report.form25_pre_rejected_unknown_cik, 0);
+    assert_eq!(report.form25_rejected_active_listing, 0);
+    assert_eq!(report.form25_rejected_other, 0);
     assert_eq!(report.form25_deferred_recent_active, 1);
     assert_eq!(report.documents_inspected, 2, "only the two real delistings fetched");
     assert_eq!(report.form25_verified, 2);
@@ -1754,4 +1782,879 @@ async fn bt155_phase_c_prefilter_defers_recent_active_and_preserves_doc_budget_f
     );
     assert_eq!(defer2.valid_from, None);
     server.abort();
+}
+
+#[tokio::test]
+async fn bt155_m1_corrupt_bulk_zip_is_not_cached_and_next_run_recovers() {
+    use axum::http::StatusCode as AxumStatus;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let identity_dir = coords::identity_dir(root);
+    let store = IdentityMapStore::new(&identity_dir);
+    store
+        .register(
+            IdentityRecord::new("BULK", "NAS", Some("0008100001"), None, None, 1).unwrap(),
+        )
+        .unwrap();
+    write_snapshot_for_active_listings(&identity_dir, &[]);
+
+    let valid_zip = build_test_zip(&[(
+        "CIK0008100001.json",
+        &serde_json::to_vec(&form25_submission_json(&[])).unwrap(),
+    )]);
+    let body = Arc::new(Mutex::new(b"not a zip".to_vec()));
+    let zip_handler = {
+        let body = body.clone();
+        move || {
+            let bytes = body.lock().unwrap().clone();
+            async move { (AxumStatus::OK, bytes) }
+        }
+    };
+    let app = Router::new()
+        .route("/bulk/submissions.zip", get(zip_handler))
+        .route(
+            "/submissions/:file",
+            get(|| async { (AxumStatus::OK, b"{}".to_vec()) }),
+        )
+        .route(
+            "/archives/:cik/:acc/:doc",
+            get(|| async { (AxumStatus::NOT_FOUND, Vec::new()) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let bulk_url = Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap();
+    let subs_base = Url::parse(&format!("http://{addr}/submissions/")).unwrap();
+    let arch_base = Url::parse(&format!("http://{addr}/archives/")).unwrap();
+    let opts = SecSubmissionsSyncOptions {
+        enable_bulk: true,
+        incremental_cik_budget: 0,
+        doc_budget: 0,
+    };
+
+    let err =
+        sync_submissions_and_apply_from(&temp.0, &bulk_url, &subs_base, &arch_base, opts.clone())
+            .await
+            .expect_err("corrupt bulk ZIP must fail the scan");
+    assert!(format!("{err:#}").contains("ZIP"), "{err:#}");
+    let cache_path = identity_dir.join(SUBMISSIONS_BULK_CACHE_NAME);
+    assert!(
+        !cache_path.exists(),
+        "corrupt archive must never be installed as the cache"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&identity_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    assert!(SecSubmissionsState::load_or_default(&identity_dir)
+        .bulk_imported_at_utc
+        .is_none());
+
+    *body.lock().unwrap() = valid_zip.clone();
+    let report = sync_submissions_and_apply_from(&temp.0, &bulk_url, &subs_base, &arch_base, opts)
+        .await
+        .unwrap();
+    assert!(report.bulk_imported);
+    assert!(!report.bulk_reused_local_cache);
+    assert_eq!(report.bulk_ciks_indexed, 1);
+    assert_eq!(std::fs::read(&cache_path).unwrap(), valid_zip);
+    assert_eq!(
+        std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert!(SecSubmissionsState::load_or_default(&identity_dir)
+        .bulk_imported_at_utc
+        .is_some());
+    server.abort();
+}
+
+#[tokio::test]
+async fn bt155_m1_minor2_reuses_fresh_bulk_cache_without_http_and_records_cache_mtime() {
+    use axum::http::StatusCode as AxumStatus;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let identity_dir = coords::identity_dir(root);
+    let store = IdentityMapStore::new(&identity_dir);
+    store
+        .register(
+            IdentityRecord::new("CACH", "NAS", Some("0008200001"), None, None, 1).unwrap(),
+        )
+        .unwrap();
+    write_snapshot_for_active_listings(&identity_dir, &[]);
+
+    let cached_zip = build_test_zip(&[(
+        "CIK0008200001.json",
+        &serde_json::to_vec(&form25_submission_json(&[])).unwrap(),
+    )]);
+    let cache_path = identity_dir.join(SUBMISSIONS_BULK_CACHE_NAME);
+    std::fs::write(&cache_path, &cached_zip).unwrap();
+    let cache_mtime =
+        DateTime::<Utc>::from_timestamp(Utc::now().timestamp() - 5 * 86_400, 0).unwrap();
+    let cache_mtime_std =
+        std::time::UNIX_EPOCH + Duration::from_secs(cache_mtime.timestamp() as u64);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cache_path)
+        .unwrap()
+        .set_modified(cache_mtime_std)
+        .unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let bulk_handler = {
+        let hits = hits.clone();
+        move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new())
+            }
+        }
+    };
+    let sub_handler = {
+        let hits = hits.clone();
+        move |axum::extract::Path(_): axum::extract::Path<String>| {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new())
+            }
+        }
+    };
+    let arch_handler = {
+        let hits = hits.clone();
+        move |axum::extract::Path((_cik, _acc, _doc)): axum::extract::Path<(
+            String,
+            String,
+            String,
+        )>| {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new())
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/bulk/submissions.zip", get(bulk_handler))
+        .route("/submissions/:file", get(sub_handler))
+        .route("/archives/:cik/:acc/:doc", get(arch_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let bulk_url = Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap();
+    let subs_base = Url::parse(&format!("http://{addr}/submissions/")).unwrap();
+    let arch_base = Url::parse(&format!("http://{addr}/archives/")).unwrap();
+    let opts = SecSubmissionsSyncOptions {
+        enable_bulk: true,
+        incremental_cik_budget: 0,
+        doc_budget: 25,
+    };
+
+    let report = sync_submissions_and_apply_from(&temp.0, &bulk_url, &subs_base, &arch_base, opts)
+        .await
+        .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "fresh cache must not use HTTP");
+    assert!(report.bulk_reused_local_cache);
+    assert!(!report.bulk_imported);
+    assert_eq!(report.bulk_ciks_indexed, 1);
+    assert_eq!(std::fs::read(&cache_path).unwrap(), cached_zip);
+    let saved = SecSubmissionsState::load_or_default(&identity_dir);
+    assert_eq!(saved.bulk_imported_at_utc, Some(cache_mtime));
+    assert!(cache_mtime < Utc::now() - chrono::Duration::days(4));
+    assert!(saved.cik_synced_at.contains_key("0008200001"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn bt155_m1_corrupt_fresh_cache_is_deleted_and_redownloaded() {
+    use axum::http::StatusCode as AxumStatus;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let identity_dir = coords::identity_dir(root);
+    let store = IdentityMapStore::new(&identity_dir);
+    store
+        .register(
+            IdentityRecord::new("FRSC", "NAS", Some("0008300001"), None, None, 1).unwrap(),
+        )
+        .unwrap();
+    write_snapshot_for_active_listings(&identity_dir, &[]);
+
+    // Fresh corrupt cache must be deleted, not stuck for 30 days.
+    let cache_path = identity_dir.join(SUBMISSIONS_BULK_CACHE_NAME);
+    std::fs::write(&cache_path, b"not a zip").unwrap();
+    let mut stale = SecSubmissionsState::load_or_default(&identity_dir);
+    stale.bulk_imported_at_utc = Some(Utc::now() - chrono::Duration::days(40));
+    stale.save(&identity_dir, None).unwrap();
+
+    let valid_zip = build_test_zip(&[(
+        "CIK0008300001.json",
+        &serde_json::to_vec(&form25_submission_json(&[])).unwrap(),
+    )]);
+    let bulk_hits = Arc::new(AtomicUsize::new(0));
+    let zip_handler = {
+        let hits = bulk_hits.clone();
+        let body = valid_zip.clone();
+        move || {
+            let hits = hits.clone();
+            let body = body.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::OK, body)
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/bulk/submissions.zip", get(zip_handler))
+        .route(
+            "/submissions/:file",
+            get(|| async { (AxumStatus::OK, b"{}".to_vec()) }),
+        )
+        .route(
+            "/archives/:cik/:acc/:doc",
+            get(|| async { (AxumStatus::NOT_FOUND, Vec::new()) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let opts = SecSubmissionsSyncOptions {
+        enable_bulk: true,
+        incremental_cik_budget: 0,
+        doc_budget: 0,
+    };
+    let report = sync_submissions_and_apply_from(
+        &temp.0,
+        &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+        &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+        &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bulk_hits.load(Ordering::SeqCst), 1);
+    assert!(report.bulk_imported);
+    assert!(!report.bulk_reused_local_cache);
+    assert_eq!(std::fs::read(&cache_path).unwrap(), valid_zip);
+    server.abort();
+}
+
+#[tokio::test]
+async fn bt155_minor7_missing_or_corrupt_snapshot_fails_closed_before_http_or_map_write() {
+    use axum::http::StatusCode as AxumStatus;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let identity_dir = coords::identity_dir(root);
+    let store = IdentityMapStore::new(&identity_dir);
+    store
+        .register(
+            IdentityRecord::new("SAFE", "NAS", Some("0008400001"), None, None, 1).unwrap(),
+        )
+        .unwrap();
+    let map_before = std::fs::read(identity_dir.join("identity-map.json")).unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let bulk_handler = {
+        let hits = hits.clone();
+        move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new())
+            }
+        }
+    };
+    let sub_handler = {
+        let hits = hits.clone();
+        move |axum::extract::Path(_): axum::extract::Path<String>| {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new())
+            }
+        }
+    };
+    let arch_handler = {
+        let hits = hits.clone();
+        move |axum::extract::Path((_cik, _acc, _doc)): axum::extract::Path<(
+            String,
+            String,
+            String,
+        )>| {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new())
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/bulk/submissions.zip", get(bulk_handler))
+        .route("/submissions/:file", get(sub_handler))
+        .route("/archives/:cik/:acc/:doc", get(arch_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let bulk_url = Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap();
+    let subs_base = Url::parse(&format!("http://{addr}/submissions/")).unwrap();
+    let arch_base = Url::parse(&format!("http://{addr}/archives/")).unwrap();
+    let opts = SecSubmissionsSyncOptions {
+        enable_bulk: true,
+        incremental_cik_budget: 1,
+        doc_budget: 1,
+    };
+
+    let missing = sync_submissions_and_apply_from(
+        &temp.0,
+        &bulk_url,
+        &subs_base,
+        &arch_base,
+        opts.clone(),
+    )
+    .await
+    .expect_err("missing snapshot must fail closed");
+    assert!(
+        format!("{missing:#}")
+            .contains("SEC ticker snapshot unavailable; refusing fail-open Form 25 evaluation"),
+        "{missing:#}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read(identity_dir.join("identity-map.json")).unwrap(),
+        map_before
+    );
+
+    std::fs::write(identity_dir.join(SNAPSHOT_NAME), b"{not valid json").unwrap();
+    let corrupt =
+        sync_submissions_and_apply_from(&temp.0, &bulk_url, &subs_base, &arch_base, opts)
+            .await
+            .expect_err("corrupt snapshot must fail closed");
+    assert!(
+        format!("{corrupt:#}")
+            .contains("SEC ticker snapshot unavailable; refusing fail-open Form 25 evaluation"),
+        "{corrupt:#}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read(identity_dir.join("identity-map.json")).unwrap(),
+        map_before
+    );
+    assert!(!identity_dir.join(SUBMISSIONS_BULK_CACHE_NAME).exists());
+    server.abort();
+}
+
+#[tokio::test]
+async fn bt155_minor3_mixed_records_recent_active_defers_without_marking_inspected() {
+    use axum::http::StatusCode as AxumStatus;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let identity_dir = coords::identity_dir(root);
+    let store = IdentityMapStore::new(&identity_dir);
+    let cik = "0008400001";
+    store
+        .register(
+            IdentityRecord::new(
+                "MIXF",
+                "NAS",
+                Some(cik),
+                Some("S000084001"),
+                Some("C000084001"),
+                1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    store
+        .register(IdentityRecord::new("MIXN", "NAS", Some(cik), None, None, 1).unwrap())
+        .unwrap();
+    write_snapshot_fixture(
+        &identity_dir,
+        &[],
+        &[(8_400_001, "S000084001", "C000084001", "MIXF")],
+    );
+
+    let today = Utc::now().date_naive();
+    let filing_date = today - chrono::Duration::days(5);
+    let listing_date = today - chrono::Duration::days(10);
+    let form_acc = "0008400001-26-000001";
+    let cert_acc = "0008400001-26-000002";
+    let submission = json!({
+        "entityType": "operating",
+        "filings": {"recent": {
+            "form": ["25-NSE", "CERT"],
+            "filingDate": [
+                filing_date.format("%Y-%m-%d").to_string(),
+                listing_date.format("%Y-%m-%d").to_string()
+            ],
+            "accessionNumber": [form_acc, cert_acc],
+            "primaryDocument": ["primary_doc.xml", "cert.htm"],
+            "primaryDocDescription": ["", ""]
+        }}
+    });
+    let zip_bytes = Arc::new(build_test_zip(&[(
+        "CIK0008400001.json",
+        &serde_json::to_vec(&submission).unwrap(),
+    )]));
+    let archive_hits = Arc::new(AtomicUsize::new(0));
+    let zip_handler = {
+        let z = zip_bytes.clone();
+        move || {
+            let body = (*z).clone();
+            async move { body }
+        }
+    };
+    let arch_handler = {
+        let hits = archive_hits.clone();
+        move |axum::extract::Path((_cik, _acc, _doc)): axum::extract::Path<(
+            String,
+            String,
+            String,
+        )>| {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::OK, form25_xml_payload("0008400001", "Nasdaq Stock Market LLC", "Common Stock"))
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/bulk/submissions.zip", get(zip_handler))
+        .route(
+            "/submissions/:file",
+            get(|| async { (AxumStatus::OK, b"{}".to_vec()) }),
+        )
+        .route("/archives/:cik/:acc/:doc", get(arch_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let opts = SecSubmissionsSyncOptions {
+        enable_bulk: true,
+        incremental_cik_budget: 0,
+        doc_budget: 0,
+    };
+    let report = sync_submissions_and_apply_from(
+        &temp.0,
+        &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+        &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+        &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.form25_deferred_recent_active, 1);
+    assert_eq!(report.form25_pre_rejected_local, 0);
+    assert_eq!(report.form25_pre_rejected_active_listing, 0);
+    assert_eq!(report.form25_pre_rejected_exchange_transfer, 0);
+    assert_eq!(report.documents_inspected, 0);
+    assert_eq!(archive_hits.load(Ordering::SeqCst), 0);
+    let saved = SecSubmissionsState::load_or_default(&identity_dir);
+    assert!(!saved.is_inspected(cik, form_acc));
+    assert!(saved
+        .pending_candidates
+        .iter()
+        .any(|cand| cand.accession_number == form_acc));
+    server.abort();
+}
+
+#[tokio::test]
+async fn bt155_minor4_unknown_cik_form25_is_pre_rejected_without_http_budget() {
+    use axum::http::StatusCode as AxumStatus;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let identity_dir = coords::identity_dir(root);
+    let store = IdentityMapStore::new(&identity_dir);
+    store
+        .register(
+            IdentityRecord::new("KNOW", "NAS", Some("0008500001"), None, None, 1).unwrap(),
+        )
+        .unwrap();
+    write_snapshot_for_active_listings(&identity_dir, &[]);
+
+    let unknown_cik = "0008599999";
+    let unknown_acc = "0008599999-24-000001";
+    let known_cik = "0008500001";
+    let known_acc = "0008500001-24-000001";
+    let state_in = SecSubmissionsState {
+        schema_version: 1,
+        bulk_imported_at_utc: Some(Utc::now()),
+        inspected_accessions: BTreeSet::new(),
+        cik_synced_at: BTreeMap::new(),
+        pending_candidates: vec![
+            SubmissionFilingCandidate {
+                cik: unknown_cik.into(),
+                form: "25-NSE".into(),
+                filing_date: NaiveDate::from_ymd_opt(2024, 6, 1).unwrap(),
+                accession_number: unknown_acc.into(),
+                primary_document: "primary_doc.xml".into(),
+                primary_doc_description: String::new(),
+            },
+            SubmissionFilingCandidate {
+                cik: known_cik.into(),
+                form: "25-NSE".into(),
+                filing_date: NaiveDate::from_ymd_opt(2024, 5, 1).unwrap(),
+                accession_number: known_acc.into(),
+                primary_document: "primary_doc.xml".into(),
+                primary_doc_description: String::new(),
+            },
+        ],
+        latest_listing_filing_date: BTreeMap::new(),
+        investment_ciks: BTreeSet::new(),
+    };
+    state_in.save(&identity_dir, None).unwrap();
+
+    let bulk_hits = Arc::new(AtomicUsize::new(0));
+    let sub_hits = Arc::new(AtomicUsize::new(0));
+    let archive_hits = Arc::new(AtomicUsize::new(0));
+    let invoked = Arc::new(Mutex::new(Vec::new()));
+    let bulk_handler = {
+        let hits = bulk_hits.clone();
+        move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new())
+            }
+        }
+    };
+    let sub_handler = {
+        let hits = sub_hits.clone();
+        move |axum::extract::Path(_): axum::extract::Path<String>| {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (AxumStatus::OK, b"{}".to_vec())
+            }
+        }
+    };
+    let arch_handler = {
+        let hits = archive_hits.clone();
+        let invoked = invoked.clone();
+        move |axum::extract::Path((cik, _acc, _doc)): axum::extract::Path<(
+            String,
+            String,
+            String,
+        )>| {
+            let hits = hits.clone();
+            let invoked = invoked.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                invoked.lock().unwrap().push(cik);
+                (
+                    AxumStatus::OK,
+                    form25_xml_payload("0008500001", "Nasdaq Stock Market LLC", "Common Stock"),
+                )
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/bulk/submissions.zip", get(bulk_handler))
+        .route("/submissions/:file", get(sub_handler))
+        .route("/archives/:cik/:acc/:doc", get(arch_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let opts = SecSubmissionsSyncOptions {
+        enable_bulk: true,
+        incremental_cik_budget: 0,
+        doc_budget: 1,
+    };
+    let report = sync_submissions_and_apply_from(
+        &temp.0,
+        &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+        &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+        &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.form25_pre_rejected_local, 1);
+    assert_eq!(report.form25_pre_rejected_unknown_cik, 1);
+    assert_eq!(report.form25_pre_rejected_active_listing, 0);
+    assert_eq!(report.form25_pre_rejected_exchange_transfer, 0);
+    // The unknown newest candidate did not consume the single-document budget.
+    assert_eq!(report.documents_inspected, 1);
+    assert_eq!(report.form25_verified, 1);
+    assert_eq!(report.form25_rejected_other, 0);
+    assert_eq!(report.form25_rejected_non_equity, 0);
+    assert_eq!(
+        report.form25_rejected_other,
+        report.form25_rejected_active_listing
+            + report.form25_rejected_exchange_transfer
+            + report.form25_rejected_multi_series_unmatched
+            + report.form25_rejected_multi_class_unmatched
+            + report.form25_rejected_unmapped_exchange
+            + report.form25_rejected_invalid_xml
+            + report.form25_rejected_cik_mismatch
+    );
+    assert_eq!(bulk_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(sub_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(archive_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(*invoked.lock().unwrap(), vec!["8500001".to_owned()]);
+    let saved = SecSubmissionsState::load_or_default(&identity_dir);
+    assert!(saved.is_inspected(unknown_cik, unknown_acc));
+    assert!(saved.is_inspected(known_cik, known_acc));
+    assert!(saved.pending_candidates.is_empty());
+    let map = store.load().unwrap();
+    let know = map.records().iter().find(|r| r.symbol == "KNOW").unwrap();
+    assert_eq!(
+        know.valid_to,
+        Some(NaiveDate::from_ymd_opt(2024, 5, 11).unwrap())
+    );
+    assert_eq!(know.validity_basis, ValidityBasis::SecFilingProven);
+    server.abort();
+}
+
+#[tokio::test]
+async fn bt155_minor6_spax_like_multi_series_trust_prefilter_delists_only_inactive_series() {
+    use axum::http::StatusCode as AxumStatus;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let identity_dir = coords::identity_dir(root);
+    let store = IdentityMapStore::new(&identity_dir);
+    let cik = "0008600001";
+    let mut funds: Vec<(u64, String, String, String)> = Vec::new();
+    for i in 0..49u32 {
+        let sym = format!("SPX{:02}", i + 1);
+        let series = format!("S{:09}", 86_001 + i);
+        let class = format!("C{:09}", 86_001 + i);
+        store
+            .register(
+                IdentityRecord::new(&sym, "NAS", Some(cik), Some(&series), Some(&class), 1)
+                    .unwrap(),
+            )
+            .unwrap();
+        if i < 48 {
+            funds.push((8_600_001, series, class, sym));
+        }
+    }
+    let fund_refs: Vec<(u64, &str, &str, &str)> = funds
+        .iter()
+        .map(|(cik, series, class, sym)| (*cik, series.as_str(), class.as_str(), sym.as_str()))
+        .collect();
+    write_snapshot_fixture(&identity_dir, &[], &fund_refs);
+
+    let zip_bytes = Arc::new(build_test_zip(&[(
+        "CIK0008600001.json",
+        &serde_json::to_vec(&form25_submission_json(&[(
+            NaiveDate::from_ymd_opt(2024, 5, 1).unwrap(),
+            "0008600001-24-000001",
+            "primary_doc.xml",
+        )]))
+        .unwrap(),
+    )]));
+    let archive_hits = Arc::new(AtomicUsize::new(0));
+    let zip_handler = {
+        let z = zip_bytes.clone();
+        move || {
+            let body = (*z).clone();
+            async move { body }
+        }
+    };
+    let arch_handler = {
+        let hits = archive_hits.clone();
+        move |axum::extract::Path((_cik, _acc, _doc)): axum::extract::Path<(
+            String,
+            String,
+            String,
+        )>| {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    AxumStatus::OK,
+                    form25_xml_payload(
+                        "0008600001",
+                        "Nasdaq Stock Market LLC",
+                        "Common Stock (SPX49)",
+                    ),
+                )
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/bulk/submissions.zip", get(zip_handler))
+        .route(
+            "/submissions/:file",
+            get(|| async { (AxumStatus::OK, b"{}".to_vec()) }),
+        )
+        .route("/archives/:cik/:acc/:doc", get(arch_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let opts = SecSubmissionsSyncOptions {
+        enable_bulk: true,
+        incremental_cik_budget: 0,
+        doc_budget: 10,
+    };
+    let report = sync_submissions_and_apply_from(
+        &temp.0,
+        &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+        &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+        &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.form25_pre_rejected_local, 0);
+    assert_eq!(report.form25_deferred_recent_active, 0);
+    assert_eq!(report.documents_inspected, 1);
+    assert_eq!(report.form25_verified, 1);
+    assert_eq!(report.form25_rejected_active_listing, 48);
+    assert_eq!(report.form25_rejected_other, 48);
+    assert_eq!(
+        report.form25_rejected_other,
+        report.form25_rejected_active_listing
+            + report.form25_rejected_exchange_transfer
+            + report.form25_rejected_multi_series_unmatched
+            + report.form25_rejected_multi_class_unmatched
+            + report.form25_rejected_unmapped_exchange
+            + report.form25_rejected_invalid_xml
+            + report.form25_rejected_cik_mismatch
+    );
+    assert_eq!(archive_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(report.apply.promoted, 1);
+    let map = store.load().unwrap();
+    let delisted = map.records().iter().find(|r| r.symbol == "SPX49").unwrap();
+    assert_eq!(
+        delisted.valid_to,
+        Some(NaiveDate::from_ymd_opt(2024, 5, 11).unwrap())
+    );
+    assert_eq!(delisted.validity_basis, ValidityBasis::SecFilingProven);
+    for i in 0..48u32 {
+        let sym = format!("SPX{:02}", i + 1);
+        let active = map.records().iter().find(|r| r.symbol == sym).unwrap();
+        assert_eq!(active.valid_to, None, "{sym} must stay protected");
+    }
+    server.abort();
+}
+
+#[test]
+fn bt155_minor6_v1_state_json_file_load_preserves_inspected_and_pending() {
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let identity_dir = coords::identity_dir(root);
+    let v1_state = json!({
+        "schema_version": 1,
+        "bulk_imported_at_utc": "2026-12-01T00:00:00Z",
+        "inspected_accessions": [
+            "0001111111:0001111111-24-000001",
+            "0002222222-24-000002"
+        ],
+        "cik_synced_at": {"0001111111": "2026-12-01T00:00:00Z"},
+        "pending_candidates": [{
+            "cik": "0003333333",
+            "form": "25-NSE",
+            "filing_date": "2024-05-01",
+            "accession_number": "0003333333-24-000003",
+            "primary_document": "primary_doc.xml",
+            "primary_doc_description": ""
+        }],
+        "latest_listing_filing_date": {"0001111111": "2024-01-02"},
+        "investment_ciks": []
+    });
+    std::fs::write(
+        identity_dir.join(SUBMISSIONS_STATE_NAME),
+        serde_json::to_vec(&v1_state).unwrap(),
+    )
+    .unwrap();
+
+    let loaded = SecSubmissionsState::load_or_default(&identity_dir);
+    assert_eq!(loaded.schema_version, 1);
+    assert!(loaded.is_inspected("0001111111", "0001111111-24-000001"));
+    assert!(loaded.is_inspected("0002222222", "0002222222-24-000002"));
+    assert_eq!(loaded.inspected_accessions.len(), 2);
+    assert_eq!(loaded.pending_candidates.len(), 1);
+    let pending = &loaded.pending_candidates[0];
+    assert_eq!(pending.cik, "0003333333");
+    assert_eq!(pending.form, "25-NSE");
+    assert_eq!(
+        pending.filing_date,
+        NaiveDate::from_ymd_opt(2024, 5, 1).unwrap()
+    );
+    assert_eq!(pending.accession_number, "0003333333-24-000003");
+    assert_eq!(pending.primary_document, "primary_doc.xml");
+    assert_eq!(
+        loaded.bulk_imported_at_utc,
+        Some("2026-12-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap())
+    );
+    assert_eq!(
+        loaded.latest_listing_filing_date.get("0001111111"),
+        Some(&NaiveDate::from_ymd_opt(2024, 1, 2).unwrap())
+    );
+    assert_eq!(loaded.cik_synced_at.len(), 1);
 }
