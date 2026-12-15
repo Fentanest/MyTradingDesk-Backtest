@@ -1380,7 +1380,7 @@ impl SecSubmissionsState {
             .insert(accession_key(cik, accession_number));
     }
 
-    fn merge_historical_summary(&mut self, summary: sec_filings::CikSubmissionsSummary) {
+    fn merge_historical_meta(&mut self, summary: &sec_filings::CikSubmissionsSummary) {
         let meta = self
             .historical_cik_meta
             .entry(summary.cik.clone())
@@ -1411,37 +1411,73 @@ impl SecSubmissionsState {
                     .map_or(latest, |prev| prev.max(latest)),
             );
         }
-        self.merge_summary(summary);
+    }
+
+    fn pending_accession_keys(&self) -> HashSet<String> {
+        self.pending_candidates
+            .iter()
+            .map(|candidate| accession_key(&candidate.cik, &candidate.accession_number))
+            .collect()
+    }
+
+    /// Batch merge with a single `known` set build so N summaries merge in
+    /// O(N) instead of rebuilding the pending-candidate key set per CIK.
+    fn merge_summaries(
+        &mut self,
+        summaries: impl IntoIterator<Item = sec_filings::CikSubmissionsSummary>,
+    ) {
+        let mut known = self.pending_accession_keys();
+        self.merge_summaries_into(summaries, &mut known);
+    }
+
+    fn merge_summaries_into(
+        &mut self,
+        summaries: impl IntoIterator<Item = sec_filings::CikSubmissionsSummary>,
+        known: &mut HashSet<String>,
+    ) {
+        for summary in summaries {
+            if summary.is_investment_company {
+                self.investment_ciks.insert(summary.cik.clone());
+            }
+            if let Some(latest) = summary.latest_listing_filing_date {
+                self.latest_listing_filing_date
+                    .entry(summary.cik.clone())
+                    .and_modify(|prev| {
+                        if latest > *prev {
+                            *prev = latest;
+                        }
+                    })
+                    .or_insert(latest);
+            }
+            for cand in summary.candidates {
+                if self.is_inspected(&cand.cik, &cand.accession_number) {
+                    continue;
+                }
+                let key = accession_key(&cand.cik, &cand.accession_number);
+                if known.insert(key) {
+                    self.pending_candidates.push(cand);
+                }
+            }
+        }
     }
 
     fn merge_summary(&mut self, summary: sec_filings::CikSubmissionsSummary) {
-        if summary.is_investment_company {
-            self.investment_ciks.insert(summary.cik.clone());
+        self.merge_summaries(std::iter::once(summary));
+    }
+
+    /// Drop historical metadata for CIKs that no longer have any pending
+    /// candidates after Phase C so the state file cannot grow without bound.
+    fn prune_historical_cik_meta(&mut self) {
+        if self.historical_cik_meta.is_empty() {
+            return;
         }
-        if let Some(latest) = summary.latest_listing_filing_date {
-            self.latest_listing_filing_date
-                .entry(summary.cik.clone())
-                .and_modify(|prev| {
-                    if latest > *prev {
-                        *prev = latest;
-                    }
-                })
-                .or_insert(latest);
-        }
-        let mut known: HashSet<String> = self
+        let pending_ciks: HashSet<String> = self
             .pending_candidates
             .iter()
-            .map(|c| accession_key(&c.cik, &c.accession_number))
+            .map(|candidate| candidate.cik.clone())
             .collect();
-        for cand in summary.candidates {
-            if self.is_inspected(&cand.cik, &cand.accession_number) {
-                continue;
-            }
-            let key = accession_key(&cand.cik, &cand.accession_number);
-            if known.insert(key) {
-                self.pending_candidates.push(cand);
-            }
-        }
+        self.historical_cik_meta
+            .retain(|cik, _| pending_ciks.contains(cik));
     }
 }
 
@@ -1827,13 +1863,17 @@ pub(crate) async fn sync_submissions_and_apply_from(
                     report.bulk_historical_ciks_indexed = scan.historical.len();
                     report.bulk_historical_entries_skipped_error =
                         scan.historical_entries_skipped_error;
-                    for (cik, summary) in scan.targets {
-                        state.merge_summary(summary);
-                        state.cik_synced_at.insert(cik, cache_mtime);
+                    for cik in scan.targets.keys() {
+                        state.cik_synced_at.insert(cik.clone(), cache_mtime);
                     }
-                    for (_cik, summary) in scan.historical {
-                        state.merge_historical_summary(summary);
+                    for summary in scan.historical.values() {
+                        state.merge_historical_meta(summary);
                     }
+                    state.merge_summaries(
+                        scan.targets
+                            .into_values()
+                            .chain(scan.historical.into_values()),
+                    );
                     state.bulk_imported_at_utc = Some(cache_mtime);
                     state.historical_bulk_scanned_at_utc = Some(now);
                     bulk_applied = true;
@@ -1887,13 +1927,17 @@ pub(crate) async fn sync_submissions_and_apply_from(
             report.bulk_historical_ciks_indexed = scan.historical.len();
             report.bulk_historical_entries_skipped_error =
                 scan.historical_entries_skipped_error;
-            for (cik, summary) in scan.targets {
-                state.merge_summary(summary);
-                state.cik_synced_at.insert(cik, now);
+            for cik in scan.targets.keys() {
+                state.cik_synced_at.insert(cik.clone(), now);
             }
-            for (_cik, summary) in scan.historical {
-                state.merge_historical_summary(summary);
+            for summary in scan.historical.values() {
+                state.merge_historical_meta(summary);
             }
+            state.merge_summaries(
+                scan.targets
+                    .into_values()
+                    .chain(scan.historical.into_values()),
+            );
             state.bulk_imported_at_utc = Some(now);
             state.historical_bulk_scanned_at_utc = Some(now);
         }
@@ -2155,7 +2199,6 @@ pub(crate) async fn sync_submissions_and_apply_from(
                         &xml,
                         &meta.tickers,
                         &meta.exchanges,
-                        meta.is_investment_company,
                         latest_listing,
                         public_evidence_url.clone(),
                     ) {
@@ -2256,6 +2299,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
         }
     }
     state.pending_candidates = remaining_candidates;
+    state.prune_historical_cik_meta();
 
     // Phase D: Always apply already-verified evidences and persist state even
     // when a later request triggered rate-limit / server / transport backoff.

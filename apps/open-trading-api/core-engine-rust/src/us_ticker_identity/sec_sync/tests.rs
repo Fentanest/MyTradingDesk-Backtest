@@ -661,12 +661,15 @@ fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let len = data.len() as u32;
         let name_bytes = name.as_bytes();
         let name_len = name_bytes.len() as u16;
+        let mut crc = flate2::Crc::new();
+        crc.update(data);
+        let crc = crc.sum();
         out.extend_from_slice(b"PK\x03\x04");
         out.extend_from_slice(&20u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
@@ -679,7 +682,7 @@ fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         cd.extend_from_slice(&0u16.to_le_bytes());
         cd.extend_from_slice(&0u16.to_le_bytes());
         cd.extend_from_slice(&0u32.to_le_bytes());
-        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
         cd.extend_from_slice(&len.to_le_bytes());
         cd.extend_from_slice(&len.to_le_bytes());
         cd.extend_from_slice(&name_len.to_le_bytes());
@@ -2899,9 +2902,10 @@ async fn bt155_stage2_b1a_otc_ticker_rejected_and_xml_explicit_tickers_adopted()
     );
 
     let saved = SecSubmissionsState::load_or_default(&identity_dir);
-    let meta = saved.historical_cik_meta.get("0009000011").unwrap();
-    assert_eq!(meta.tickers, vec!["BBBYQ".to_owned()]);
-    assert_eq!(meta.exchanges, vec![Some("OTC".to_owned())]);
+    assert!(
+        saved.historical_cik_meta.is_empty(),
+        "historical meta for completed CIKs is pruned after Phase C"
+    );
     server.abort();
 }
 
@@ -3198,4 +3202,45 @@ async fn bt155_stage2_m2_corrupt_non_target_entry_is_isolated_and_counted() {
     assert!(map.records().iter().any(|r| r.symbol == "M2OK"));
     assert!(map.records().iter().any(|r| r.symbol == "KEEP"));
     server.abort();
+}
+
+#[test]
+fn bt155_stage2_minor4_prunes_completed_historical_meta_and_keeps_pending() {
+    let mut state = SecSubmissionsState::default();
+    let summary = |cik: &str, ticker: &str, exchange: &str| sec_filings::CikSubmissionsSummary {
+        cik: cik.into(),
+        is_investment_company: false,
+        latest_listing_filing_date: None,
+        candidates: Vec::new(),
+        tickers: vec![ticker.into()],
+        exchanges: vec![Some(exchange.into())],
+    };
+    let done = summary("0009700001", "BBBYQ", "OTC");
+    let pending = summary("0009700002", "PEND", "NASDAQ");
+    state.merge_historical_meta(&done);
+    state.merge_historical_meta(&pending);
+    assert_eq!(state.historical_cik_meta.len(), 2);
+    assert_eq!(
+        state.historical_cik_meta.get("0009700001").unwrap().tickers,
+        vec!["BBBYQ".to_owned()]
+    );
+    assert_eq!(
+        state.historical_cik_meta.get("0009700001").unwrap().exchanges,
+        vec![Some("OTC".to_owned())]
+    );
+    state.pending_candidates.push(SubmissionFilingCandidate {
+        cik: "0009700002".into(),
+        form: "25-NSE".into(),
+        filing_date: NaiveDate::from_ymd_opt(2024, 5, 1).unwrap(),
+        accession_number: "0009700002-24-000001".into(),
+        primary_document: "primary_doc.xml".into(),
+        primary_doc_description: String::new(),
+    });
+    state.prune_historical_cik_meta();
+    assert!(!state.historical_cik_meta.contains_key("0009700001"));
+    assert!(state.historical_cik_meta.contains_key("0009700002"));
+    assert_eq!(
+        state.historical_cik_meta.get("0009700002").unwrap().tickers,
+        vec!["PEND".to_owned()]
+    );
 }
