@@ -1143,7 +1143,9 @@ fn evidence(
             }
         }
     };
-    let coordinate = match view.coordinate(&member.store_ref) {
+    let coordinate = match crate::candle_wal::retry_store_busy_read(|| {
+        view.coordinate(&member.store_ref)
+    }) {
         Ok(value) => value,
         Err(error) => {
             let reason = match error.kind {
@@ -1199,7 +1201,13 @@ fn evidence(
     }
     // Missing proof/receipts do not gate received rows. Existing transaction
     // damage or unfinished recovery must not be certified as complete.
-    if crate::candle_wal::check_readable(&canonical).is_err() {
+    if let Err(error) = crate::candle_wal::check_readable(&canonical) {
+        if crate::candle_wal::is_transient_read_contention(&error) {
+            return (
+                ledger,
+                unavailable_evidence("storage_unavailable", "unavailable"),
+            );
+        }
         return (ledger, unavailable_evidence("recovery_pending", "failed"));
     }
     let (bytes, _ticket) = match view.read_authority(&canonical, 1) {
@@ -1625,7 +1633,7 @@ fn build_block(
             .len()
             <= DEEP_SERIES_CAP;
     let view = if deep {
-        owner.try_read_view().ok()
+        crate::candle_wal::open_read_view_with_retry(&owner).ok()
     } else {
         None
     };
@@ -4565,6 +4573,92 @@ mod tests {
             obj_count, row_count,
             "fast path must intern exactly one nested identity object per row via object_part"
         );
+    }
+
+    #[test]
+    fn bt142_expected_coordinates_deep_absorbs_transient_parser_busy_and_degrades_when_held() {
+        type Release = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+        let hold_parser = |owner: &Arc<crate::series_ledger_store::StoreHandle>,
+                           timeout_ms: u64|
+         -> (Release, std::thread::JoinHandle<()>) {
+            let owner = owner.clone();
+            let release: Release = Default::default();
+            let held = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let thread = std::thread::spawn({
+                let (release, held) = (release.clone(), held.clone());
+                move || {
+                    let _parse = owner.parse.lock().unwrap();
+                    held.wait();
+                    let (flag, cvar) = &*release;
+                    let _ = cvar
+                        .wait_timeout_while(
+                            flag.lock().unwrap(),
+                            std::time::Duration::from_millis(timeout_ms),
+                            |released| !*released,
+                        )
+                        .unwrap();
+                }
+            });
+            held.wait();
+            (release, thread)
+        };
+        let fixture = || {
+            let root_dir = crate::test_temp::TestTempDir::new("bt142-coords-deep");
+            let root = root_dir.to_path_buf();
+            let (owner, _calendar) = n7s9_2g_seed_rows(&root, &[("2026-09-18", 2)]);
+            let manifest = json!([{
+                "venue":"krx","code":"005930","period":"D","key":"krx:005930:D"
+            }])
+            .to_string();
+            let hash = sha(manifest.as_bytes());
+            let dir = root.join("candle-store/update-campaigns");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{hash}.json")), &manifest).unwrap();
+            std::fs::write(
+                root.join("candle-store/_update.json"),
+                json!({
+                    "campaign_id":"bt142-campaign",
+                    "target_date":"2026-09-18",
+                    "frozen_work_ref":hash,
+                    "denominator":{"coordinates_count":1,"coordinates_hash":hash},
+                    "coordinates":{}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let root_str = root.to_string_lossy().into_owned();
+            let query = Query::parse(Some("owner=kr_incremental")).unwrap();
+            (root_dir, owner, root_str, query)
+        };
+
+        // (a) transient parser occupancy is absorbed for deep evidence.
+        let (_dir, owner, root, query) = fixture();
+        *owner.root_cache.lock().unwrap() = None;
+        *owner.coordinate_cache.lock().unwrap() =
+            crate::series_ledger_store::reader::DecodeCache::new();
+        let (_release, thread) = hold_parser(&owner, 15);
+        let block = build_block(&root, owner.clone(), &query, "bt142", 0).unwrap();
+        thread.join().unwrap();
+        let row: Value = serde_json::from_str(&block.rows[0].json.render(&block.table)).unwrap();
+        assert_eq!(row["ledger"]["storage"], "physical_v2", "{row}");
+        assert_ne!(row["evidence"]["coverage_state"], "unavailable", "{row}");
+        assert_eq!(row["evidence"]["coverage_complete"], true, "{row}");
+
+        // (b) held parser occupancy degrades to unavailable (fail-closed), never
+        // misclassified as recovery_pending/failed.
+        let (_dir, owner, root, query) = fixture();
+        *owner.root_cache.lock().unwrap() = None;
+        *owner.coordinate_cache.lock().unwrap() =
+            crate::series_ledger_store::reader::DecodeCache::new();
+        let (release, thread) = hold_parser(&owner, 10_000);
+        let block = build_block(&root, owner.clone(), &query, "bt142", 1).unwrap();
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        thread.join().unwrap();
+        let row: Value = serde_json::from_str(&block.rows[0].json.render(&block.table)).unwrap();
+        assert_eq!(row["evidence"]["coverage_state"], "unavailable", "{row}");
+        assert_ne!(row["evidence"]["reason"], "recovery_pending", "{row}");
+        assert_ne!(row["evidence"]["validation"], "failed", "{row}");
     }
 
     #[test]

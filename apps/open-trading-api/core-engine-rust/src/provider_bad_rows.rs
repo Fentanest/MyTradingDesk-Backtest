@@ -1346,12 +1346,7 @@ impl std::fmt::Display for CanonicalTransientContention {
 impl std::error::Error for CanonicalTransientContention {}
 
 fn is_transient_wal_contention(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<crate::series_ledger_store::StoreError>()
-        .is_some_and(|e| e.kind == crate::series_ledger_store::ErrorKind::GenerationBusy)
-        || error
-            .downcast_ref::<crate::candle_wal::TransientRecoveryPending>()
-            .is_some()
+    crate::candle_wal::is_transient_read_contention(error)
 }
 
 fn is_checksum_mismatch_during_write(error: &anyhow::Error) -> bool {
@@ -1362,9 +1357,10 @@ fn is_checksum_mismatch_during_write(error: &anyhow::Error) -> bool {
 }
 
 fn is_transient_canonical_contention(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<CanonicalTransientContention>()
-        .is_some()
+    error.downcast_ref::<CanonicalTransientContention>().is_some()
+        || error
+            .chain()
+            .any(|cause| cause.downcast_ref::<CanonicalTransientContention>().is_some())
 }
 
 #[derive(Default)]
@@ -2221,7 +2217,19 @@ fn entry_witness(
     view: &crate::series_ledger_store::ReadView,
     c: &str,
 ) -> Result<(Option<String>, Option<String>)> {
-    let Some(entry) = view.metadata_entry_scan(c)? else {
+    let entry = match crate::candle_wal::retry_store_busy_read(|| view.metadata_entry_scan(c)) {
+        Ok(entry) => entry,
+        Err(error) => {
+            let error: anyhow::Error = error.into();
+            if is_transient_wal_contention(&error) {
+                return Err(error.context(CanonicalTransientContention(
+                    "canonical_transient_contention".into(),
+                )));
+            }
+            return Err(error);
+        }
+    };
+    let Some(entry) = entry else {
         return Ok((None, None));
     };
     let digest = crate::series_ledger_store::format::sha(&crate::series_ledger_store::format::encode(
