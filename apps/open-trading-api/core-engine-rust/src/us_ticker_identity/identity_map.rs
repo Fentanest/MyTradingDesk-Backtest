@@ -1,5 +1,12 @@
 //! v1 identity-map snapshot. Initialization is explicit; ordinary reads and
 //! mutations fail closed if the map is missing, unreadable or invalid.
+//!
+//! ## `valid_to_basis` Contract (`form25_rule_10d`)
+//! When `valid_to` is populated from SEC Form `25` / `25-NSE` as `filing_date + 10d`,
+//! the record carries `valid_to_basis = "form25_rule_10d"`. This date is a statutory
+//! rule-based estimate under SEC Rule `17 CFR 240.12d2-2(d)(1)`, NOT verification of
+//! the security's actual last exchange trading day; the actual last trading day can
+//! only be confirmed from historical price data.
 
 use super::security_key::{digits, valid_exchange, UsSecurityKey};
 use super::{registry, storage, Rule, Status};
@@ -51,6 +58,18 @@ pub(crate) enum ConflictState {
     SameCikSecurityAmbiguous,
 }
 
+/// Provenance basis for a record's `valid_to` boundary.
+///
+/// Contract: `Form25Rule10d` explicitly marks that `valid_to` (`filing_date + 10d`)
+/// is a statutory rule-based estimate under SEC Rule `17 CFR 240.12d2-2(d)(1)`,
+/// NOT a confirmed actual last exchange trading date. Actual last trading dates
+/// can only be confirmed from historical price data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub(crate) enum ValidToBasis {
+    #[serde(rename = "form25_rule_10d")]
+    Form25Rule10d,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FilingForm {
@@ -100,6 +119,12 @@ pub(crate) struct IdentityRecord {
     pub valid_from: Option<NaiveDate>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub valid_to: Option<NaiveDate>,
+    /// Basis for `valid_to` (omitted when `None` to keep existing v1 records
+    /// byte-compatible). For Form 25 / 25-NSE records this is `form25_rule_10d`
+    /// (rule-based statutory estimate under 17 CFR 240.12d2-2; actual last
+    /// trading date can only be verified from historical price data).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to_basis: Option<ValidToBasis>,
     pub validity_basis: ValidityBasis,
     pub grade: AttributionGrade,
     pub conflict_state: ConflictState,
@@ -137,6 +162,7 @@ impl IdentityRecord {
             class_id: class.map(str::to_owned),
             valid_from: None,
             valid_to: None,
+            valid_to_basis: None,
             validity_basis,
             grade: validity_basis.grade(),
             conflict_state: ConflictState::None,
@@ -179,6 +205,10 @@ impl IdentityRecord {
         ensure!(
             ordered(self.valid_from, self.valid_to),
             "reversed validity range"
+        );
+        ensure!(
+            self.valid_to_basis.is_none() || self.valid_to.is_some(),
+            "valid_to_basis requires valid_to"
         );
         ensure!(
             self.grade == self.validity_basis.grade(),
@@ -1046,6 +1076,9 @@ impl IdentityMapStore {
                         .is_some_and(|(obs, ev_ex)| obs != ev_ex);
                     if !transferred_elsewhere && candidate.valid_to.is_none() {
                         candidate.valid_to = Some(vt);
+                        if matches!(ev.form, FilingForm::TwentyFive | FilingForm::TwentyFiveNse) {
+                            candidate.valid_to_basis = Some(ValidToBasis::Form25Rule10d);
+                        }
                         boundary_applied = true;
                     }
                 }
@@ -1077,6 +1110,7 @@ impl IdentityMapStore {
 
                 let changed = candidate.valid_from != record.valid_from
                     || candidate.valid_to != record.valid_to
+                    || candidate.valid_to_basis != record.valid_to_basis
                     || candidate.validity_basis != record.validity_basis
                     || candidate.grade != record.grade
                     || candidate.evidence_urls != record.evidence_urls;

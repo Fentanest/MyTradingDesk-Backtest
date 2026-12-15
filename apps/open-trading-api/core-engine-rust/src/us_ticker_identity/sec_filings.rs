@@ -28,6 +28,11 @@ const MAX_COMPRESSED_ENTRY_BYTES: u64 = MAX_SUBMISSION_JSON_BYTES + 1024 * 1024;
 const MAX_CENTRAL_DIR_BYTES: u64 = 256 * 1024 * 1024;
 /// Statutory effective delay for Form 25 / 25-NSE removal from listing under
 /// 17 CFR 240.12d2-2(d)(1): 10 calendar days after the filing date.
+///
+/// Contract: `filing_date + 10d` (`valid_to_basis = "form25_rule_10d"`) is a
+/// rule-based statutory estimate of delisting effectiveness, NOT verification
+/// of the security's actual last exchange trading day. The actual last trading
+/// day can only be confirmed from historical price data.
 const FORM25_STATUTORY_EFFECTIVE_DAYS: u64 = 10;
 /// In exchange transfers (e.g. NYSE -> Nasdaq), the new exchange's 8-A12B/CERT
 /// is routinely filed up to 30 days BEFORE the old exchange files Form 25-NSE.

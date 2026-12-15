@@ -853,6 +853,12 @@ async fn bt125_submissions_bulk_and_incremental_promote_sec_filing_proven_withou
     assert_eq!(delx.grade, AttributionGrade::FinalProven);
     assert_eq!(delx.valid_from, None);
     assert_eq!(delx.valid_to, Some(NaiveDate::from_ymd_opt(2024, 5, 11).unwrap()));
+    assert_eq!(
+        delx.valid_to_basis,
+        Some(super::super::identity_map::ValidToBasis::Form25Rule10d)
+    );
+    let delx_json = serde_json::to_string(delx).unwrap();
+    assert!(delx_json.contains(r#""valid_to_basis":"form25_rule_10d""#), "{delx_json}");
     assert!(!delx.evidence_urls.is_empty());
 
     let debtx = map.records().iter().find(|r| r.symbol == "DEBTX").unwrap();
@@ -872,6 +878,9 @@ async fn bt125_submissions_bulk_and_incremental_promote_sec_filing_proven_withou
     assert_eq!(expd.grade, AttributionGrade::FinalProven);
     assert_eq!(expd.valid_from, Some(NaiveDate::from_ymd_opt(2026, 6, 12).unwrap()));
     assert_eq!(expd.valid_to, None);
+    assert_eq!(expd.valid_to_basis, None);
+    let expd_json = serde_json::to_string(expd).unwrap();
+    assert!(!expd_json.contains("valid_to_basis"), "{expd_json}");
 
     // Ensure temporary bulk zip file was cleaned up.
     let leftover_tmp: Vec<_> = std::fs::read_dir(coords::identity_dir(root))
@@ -1217,6 +1226,10 @@ async fn bt125_http_404_and_rate_limit_preserve_bulk_state_and_avoid_poison_pill
     assert_eq!(okdel.validity_basis, ValidityBasis::SecFilingProven);
     assert_eq!(okdel.grade, AttributionGrade::FinalProven);
     assert_eq!(okdel.valid_to, Some(NaiveDate::from_ymd_opt(2024, 7, 13).unwrap()));
+    assert_eq!(
+        okdel.valid_to_basis,
+        Some(super::super::identity_map::ValidToBasis::Form25Rule10d)
+    );
 
     // Verify SecSubmissionsState persisted bulk_imported_at_utc, isolated both 404s,
     // and kept THROT in pending_candidates for retry after cooldown!
