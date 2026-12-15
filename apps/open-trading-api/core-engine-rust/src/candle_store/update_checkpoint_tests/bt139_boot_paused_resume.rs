@@ -92,6 +92,11 @@ async fn crashed_today(root: &str) -> UpdateProgress {
     )
     .await
     .unwrap();
+    // New-start path: the halt refresh saved an intermediate checkpoint that the
+    // ingestion consumers must already accept.
+    let (.., availability, reason) = e.seen.lock().unwrap()[0].clone();
+    assert_eq!(availability, "available", "reason: {reason}");
+    assert_ne!(reason, "inconsistent_checkpoint");
     p.running = true;
     p.stopped_because.clear();
     save_update_progress(root, &p).unwrap();
@@ -152,6 +157,67 @@ async fn bt139_resumer_task_wakes_immediately_on_collectors_resume() {
     .map(|p| assert_eq!(p.campaign_id, crashed.campaign_id))
     .expect("the resumer woke on resume and finished the same campaign");
     assert!(began.elapsed() < StdDuration::from_secs(PAUSED_BACKFILL_POLL_SECS));
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt139_resumer_does_not_reload_update_checkpoint_on_collection_events() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt139-noreload");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    let crashed = crashed_today(&root).await;
+    // A finished checkpoint, collectors running.
+    let mut done = crashed.clone();
+    done.running = false;
+    done.stopped_because = "settled_coverage_complete".into();
+    save_update_progress(&root, &done).unwrap();
+    let loads = &BT139_INTERRUPTED_UPDATE_LOADS;
+    let before = loads.load(Ordering::SeqCst);
+    spawn_paused_backfill_resumer_with_clock(state.clone(), || kst(21, 0));
+    let after_boot = tokio::time::timeout(StdDuration::from_secs(5), async {
+        loop {
+            let n = loads.load(Ordering::SeqCst);
+            if n > before {
+                return n;
+            }
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the boot check ran");
+    assert_eq!(after_boot, before + 1);
+
+    // Ordinary collection events wake the loop but must not re-read the checkpoint.
+    let changed = collection_gate::changed(&root);
+    for _ in 0..10 {
+        changed.notify_waiters();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    assert_eq!(loads.load(Ordering::SeqCst), after_boot, "no reload on collection events");
+
+    // A pause -> resume transition checks once and continues the interrupted run.
+    collection_gate::control(&root, "drain").unwrap();
+    changed.notify_waiters();
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    save_update_progress(&root, &crashed).unwrap();
+    collection_gate::control(&root, "resume").unwrap();
+    let after = tokio::time::timeout(StdDuration::from_secs(5), async {
+        loop {
+            let p = parallel_update::load(&root).unwrap();
+            if !p.running && !update_is_running() && loads.load(Ordering::SeqCst) > after_boot {
+                return p;
+            }
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("resume continued the interrupted run");
+    assert_eq!(after.campaign_id, crashed.campaign_id);
+    assert_eq!(loads.load(Ordering::SeqCst), after_boot + 1);
     collection_gate::begin_shutdown(&root);
     std::fs::remove_dir_all(root).unwrap();
 }
