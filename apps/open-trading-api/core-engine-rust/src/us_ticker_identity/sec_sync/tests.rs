@@ -199,6 +199,36 @@ async fn sec_sync_disabled_without_user_agent_leaves_empty_store_untouched() {
 }
 
 #[tokio::test]
+async fn sec_sync_acquires_preexisting_readonly_egress_lock() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    let temp = TempRoot::new();
+    let diagnostics = temp.0.join("diagnostics");
+    std::fs::create_dir_all(&diagnostics).unwrap();
+    let lock = diagnostics.join(".sec-egress-rate.lock");
+    std::fs::write(&lock, b"").unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o440)).unwrap();
+    write_universe(&temp.0, &[("VTSAX", "NAS")]);
+    let (exchange, funds) = fixture(&[("AAPL", "320193")]);
+    let (files, _server) = serve_files(exchange, funds).await;
+
+    let report = sync_and_reconcile_from(&temp.0, &files).await.unwrap();
+    assert_eq!(report.outcome, SecSyncOutcome::Updated);
+    assert_eq!(
+        std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+        0o440
+    );
+    let reopened = std::fs::File::open(&lock).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(reopened.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+}
+
+#[tokio::test]
 async fn sec_sync_populates_empty_store_and_reconciles_equities_and_funds() {
     let _env = SEC_ENV.lock().await;
     configure_env(Some(TEST_UA));
