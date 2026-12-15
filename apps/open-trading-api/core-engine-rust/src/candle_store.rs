@@ -5189,12 +5189,15 @@ async fn run_update_admitted<E: UpdateExecutor>(
     let previous_period_exhausted = previous.period_exhausted.clone();
     let kst = crate::util::kst_offset();
     let today = now.with_timezone(&kst).format("%Y-%m-%d").to_string();
+    let fire_target = scheduled_fire_date
+        .map(|fire| fire.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| today.clone());
     // Only a process-interrupted running campaign resumes. A settled campaign with
     // coverage gaps starts a fresh campaign so one bad key never pins the universe.
     // A drained fire also survives midnight until its next scheduled fire.
     // Keep its frozen target, membership and provider attempt journal. Other stops (window_exceeded,
     // provider_breaker, ...) keep starting fresh.
-    let policy_resume = previous.venues == requested_venues && previous.target_date == today
+    let policy_resume = previous.venues == requested_venues && previous.target_date == fire_target
         && previous.coordinates.values().any(|state| state.minute_policy_execution.is_some()
             && kr_minute_leg_admitted(data_root, &state.venue, &state.symbol, &state.timeframe));
     // BT #131: a scheduled fire never resumes a crashed campaign of an older
@@ -5233,7 +5236,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
         .collect();
     let same_day_merge = !resuming
         && previous.coordinate_checkpoint
-        && previous.target_date == today
+        && previous.target_date == fire_target
         && !previous.campaign_id.is_empty()
         && previous.denominator.is_some()
         && !previous.frozen_work_ref.is_empty()
@@ -5261,15 +5264,13 @@ async fn run_update_admitted<E: UpdateExecutor>(
     } else {
         requested_throttle_ms
     };
-    let target_date = if resuming && !previous.target_date.is_empty() {
+    let target_date = if (resuming || same_day_merge) && !previous.target_date.is_empty() {
         previous.target_date.clone()
-    } else if let Some(fire) = scheduled_fire_date {
+    } else {
         // A scheduled catch-up (e.g. boot at 04:20 KST for the previous 20:10
         // fire) belongs to its fire date, not to the wall-clock day that has not
         // reached its settlement boundary yet.
-        fire.format("%Y-%m-%d").to_string()
-    } else {
-        today
+        fire_target
     };
     if !resuming && !same_day_merge {
         preserve_retired_kr_minutes(data_root, &previous)?;
@@ -6312,7 +6313,7 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
                 // KR-FIRE-LOSS: a task start is not completion. Until this venue's
                 // next fire time, each poll starts the scheduled run unless it
                 // already finished for this fire date or collectors are drained;
-                // a start after midnight computes its target at run time (catch-up),
+                // a start after midnight keeps its missed fire date as the target (catch-up),
                 // and a long run of the other venue only delays it (07-10 lesson).
                 // spawn_update no longer consults the backfill RUNNING lock, so a
                 // backfill does not block it (per-file locks inside merge_write).

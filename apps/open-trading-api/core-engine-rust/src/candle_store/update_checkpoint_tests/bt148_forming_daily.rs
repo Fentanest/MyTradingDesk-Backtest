@@ -60,6 +60,57 @@ impl UpdateExecutor for KisAt<'_> {
     }
 }
 
+#[derive(Clone)]
+struct ForkFixture {
+    keys: usize,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl ForkFixture {
+    fn new(keys: usize) -> Self {
+        Self {
+            keys,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl UpdateExecutor for ForkFixture {
+    fn fork(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+    fn fixture_keys(&self) -> usize {
+        self.keys
+    }
+    fn target_row_stored(&self, _: &str, _: &UpdateTask, _: &str) -> bool {
+        true
+    }
+    fn execute<'a>(
+        &'a mut self,
+        task: &'a UpdateTask,
+        _provider: UpdateProvider,
+        _target_date: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = std::result::Result<
+                        UpdateProviderSuccess,
+                        UpdateAttemptError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(task.key.clone());
+            Ok(UpdateProviderSuccess::Complete {
+                rows: 1,
+                proof_ids: vec![task.code.clone()],
+            })
+        })
+    }
+}
+
 fn utc(raw: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(raw)
         .unwrap()
@@ -144,6 +195,107 @@ async fn forming_day_kis_row_is_stored_and_coordinate_is_complete() {
     assert_eq!(progress.coverage_counts.get("complete_kis").copied(), Some(1));
     assert_eq!(stored_days(&root), vec!["2026-12-14", "2026-12-15"]);
     gateway.server.abort();
+}
+
+#[tokio::test]
+async fn boot_catchup_krx_then_nxt_merge_one_campaign_with_fire_target() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt148-boot-merge");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001", "000002"]);
+    write_nxt_roster(&root, "20261215", &["000001"]);
+    let mut executor = ForkFixture::new(4);
+    let mut admitted = false;
+    let fire = Some(NaiveDate::from_ymd_opt(2026, 12, 14).unwrap());
+    let first = run_update_admitted(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        utc("2026-12-14T19:20:01Z"),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        fire,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.target_date, "2026-12-14");
+    assert_eq!(first.venues, vec!["krx"]);
+    let first_id = first.campaign_id.clone();
+    let second = run_update_admitted(
+        &root,
+        vec!["nxt".into()],
+        vec!["D".into()],
+        0,
+        utc("2026-12-14T19:40:01Z"),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        fire,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.campaign_id, first_id, "NXT joins the KRX campaign");
+    assert_eq!(second.target_date, "2026-12-14");
+    assert_eq!(second.venues, vec!["krx", "nxt"]);
+    assert_eq!(second.daily_targets["krx"].date, "2026-12-14");
+    assert_eq!(second.daily_targets["nxt"].date, "2026-12-14");
+    assert_eq!(second.total, 3);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn manual_krx_then_prior_fire_nxt_keeps_target_consistent() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt148-manual-then-prior-fire");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001", "000002"]);
+    write_nxt_roster(&root, "20261215", &["000001"]);
+    let mut executor = ForkFixture::new(4);
+    let mut admitted = false;
+    let manual = run_update_admitted(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        utc("2026-12-15T00:30:00Z"),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(manual.target_date, "2026-12-15");
+    let next = run_update_admitted(
+        &root,
+        vec!["nxt".into()],
+        vec!["D".into()],
+        0,
+        utc("2026-12-15T00:40:00Z"),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        Some(NaiveDate::from_ymd_opt(2026, 12, 14).unwrap()),
+    )
+    .await
+    .unwrap();
+    let id_date = next
+        .campaign_id
+        .strip_prefix("kr-equity-")
+        .and_then(|rest| rest.get(..10))
+        .expect("campaign id date");
+    assert_eq!(next.target_date, id_date);
+    for (venue, target) in &next.daily_targets {
+        assert_eq!(
+            target.date, next.target_date,
+            "daily_targets[{venue}] mixed with campaign target"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
