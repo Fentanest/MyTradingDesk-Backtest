@@ -560,11 +560,52 @@ pub struct UpdateProgress {
     /// CAL-0h: exhausted closed W/M/Y bucket sets, carried across campaigns.
     /// These remain gaps; only new bucket/store evidence reopens their budget.
     pub period_exhausted: BTreeMap<String, period_completion::PeriodExhaustion>,
+    /// D544: scheduled automatic update skipped D/1m for a venue because its
+    /// BoundaryPlan proved the target date confirmed/rule closed. Manual,
+    /// backfill, resume, uncertain verdicts, storage and W/M/Y never skip.
+    #[serde(default)]
+    pub skipped_closed_days: Vec<ClosedDaySkip>,
     pub denominator: Option<crate::candle_due::Denominator>,
     pub frozen_work_ref: String,
     #[serde(skip)]
     frozen_tasks: Vec<UpdateTask>,
 }
+
+/// D544: one venue's scheduled confirmed-closed-day D/1m skip record.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ClosedDaySkip {
+    pub venue: String,
+    pub date: String,
+    pub periods: Vec<String>,
+    pub reason: String,
+    pub proof: ClosedDayProof,
+}
+
+/// Compact calendar proof exposed with a D544 skip.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ClosedDayProof {
+    pub proof_id: String,
+    pub candle_slot_contract_sha256: String,
+    pub provider_fixture_sha256: String,
+    pub dates: Vec<String>,
+    pub date_proof_ids: Vec<String>,
+}
+
+impl ClosedDayProof {
+    fn from_evidence(proof: &crate::candle_expectations::CalendarEvidence) -> Self {
+        Self {
+            proof_id: proof.proof_id.clone(),
+            candle_slot_contract_sha256: proof.candle_slot_contract_sha256.clone(),
+            provider_fixture_sha256: proof.provider_fixture_sha256.clone(),
+            dates: proof.dates.iter().map(|d| d.date.to_string()).collect(),
+            date_proof_ids: proof.dates.iter().map(|d| d.proof_id.clone()).collect(),
+        }
+    }
+}
+
+const SCHEDULED_CONFIRMED_CLOSED_DAY_REASON: &str = "scheduled_confirmed_closed_day";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -4893,6 +4934,78 @@ fn update_resume_index(tasks: &[UpdateTask], next_key: &str) -> usize {
     tasks.partition_point(|task| task.key.as_str() < next_key)
 }
 
+/// D544: only a `Decision::NotExpected { proof }` D verdict is a confirmed or
+/// rule closed day. Wait/forming/due verdicts are never treated as closed.
+fn confirmed_closed_day_proof(
+    plan: &crate::candle_due::BoundaryPlan,
+) -> Option<&crate::candle_expectations::CalendarEvidence> {
+    match plan.decisions.get("D") {
+        Some(crate::candle_due::Decision::NotExpected { proof }) => Some(proof),
+        _ => None,
+    }
+}
+
+/// Record the per-venue scheduled skip fact and return true when D/1m for this
+/// venue must be omitted from the frozen plan.
+fn record_scheduled_closed_day_skip(
+    progress: &mut UpdateProgress,
+    venue: &str,
+    date: &str,
+    periods: &[String],
+    plan: &crate::candle_due::BoundaryPlan,
+) -> bool {
+    let Some(proof) = confirmed_closed_day_proof(plan) else {
+        return false;
+    };
+    let skipped_periods: Vec<String> = periods
+        .iter()
+        .filter(|period| is_daily_family(period))
+        .cloned()
+        .collect();
+    if skipped_periods.is_empty() {
+        return false;
+    }
+    let venue = normalize_venue(venue).to_string();
+    progress.skipped_closed_days.retain(|skip| {
+        !(skip.venue == venue
+            && skip.date == date
+            && skip.reason == SCHEDULED_CONFIRMED_CLOSED_DAY_REASON)
+    });
+    progress.skipped_closed_days.push(ClosedDaySkip {
+        venue,
+        date: date.to_string(),
+        periods: skipped_periods,
+        reason: SCHEDULED_CONFIRMED_CLOSED_DAY_REASON.to_string(),
+        proof: ClosedDayProof::from_evidence(proof),
+    });
+    true
+}
+
+fn all_requested_daily_periods_skipped_closed(
+    progress: &UpdateProgress,
+    venues: &[String],
+    periods: &[String],
+) -> bool {
+    let requested_daily: Vec<&String> = periods
+        .iter()
+        .filter(|period| is_daily_family(period))
+        .collect();
+    if requested_daily.is_empty() || venues.is_empty() {
+        return false;
+    }
+    venues.iter().all(|venue| {
+        let venue = normalize_venue(venue);
+        requested_daily.iter().all(|period| {
+            progress.skipped_closed_days.iter().any(|skip| {
+                normalize_venue(&skip.venue) == venue
+                    && skip.date == progress.target_date
+                    && skip.reason == SCHEDULED_CONFIRMED_CLOSED_DAY_REASON
+                    && skip.periods.contains(period)
+            })
+        })
+    })
+}
+
 /// CAL-0c F01: update `daily_coverage` from a campaign whose every planned
 /// coordinate reached an execution terminal state.
 fn record_daily_coverage(progress: &mut UpdateProgress, tasks: &[UpdateTask]) {
@@ -5072,11 +5185,13 @@ fn merge_same_day_venues(
     added_venues: &[String],
     periods: &[String],
     now: chrono::DateTime<Utc>,
+    scheduled_closed_day_skip: bool,
 ) -> Result<()> {
     let kst = crate::util::kst_offset();
     let loaded = load_target_symbols(data_root)
         .context("same-day venue merge: collection targets unavailable")?;
     let date = NaiveDate::parse_from_str(&progress.target_date, "%Y-%m-%d")?;
+    let target_date = progress.target_date.clone();
     let mut plan = update_tasks_at(
         data_root,
         &loaded.symbols,
@@ -5093,6 +5208,7 @@ fn merge_same_day_venues(
         tracing::error!("candle daily update {} blocked: {}", block.scope, block.reason);
         apply_scope_block(progress, block, "error", &now.to_rfc3339());
     }
+    let mut skipped_venues = HashSet::new();
     for venue in added_venues {
         let mut boundary = crate::candle_due::BoundaryPlan::load(
             data_root, update_session(venue), normalize_venue(venue), date, now,
@@ -5100,12 +5216,24 @@ fn merge_same_day_venues(
         boundary.decisions.retain(|tf, _| {
             periods.iter().any(|p| p == tf || (tf == "D" && minute_ncnt(p).is_some()))
         });
+        if scheduled_closed_day_skip
+            && record_scheduled_closed_day_skip(
+                progress, venue, &target_date, periods, &boundary,
+            )
+        {
+            skipped_venues.insert(normalize_venue(venue).to_string());
+        }
         progress.daily_targets.insert(normalize_venue(venue).into(), DailyTarget {
             date: progress.target_date.clone(),
             today: boundary.decisions.get("D").map(decision_kind).unwrap_or_default().into(),
             ..Default::default()
         });
         progress.boundary_plans.insert(normalize_venue(venue).into(), boundary);
+    }
+    if !skipped_venues.is_empty() {
+        plan.tasks.retain(|task| {
+            !(is_daily_family(&task.period) && skipped_venues.contains(&task.venue))
+        });
     }
     if let Err(error) = period_completion::plan(data_root, &mut plan.tasks, date, now) {
         for venue in added_venues {
@@ -5309,6 +5437,9 @@ async fn run_update_admitted<E: UpdateExecutor>(
         &venues,
         None,
     );
+    // D544: only scheduled automatic campaigns (not resumes, manual runs or
+    // backfill) may skip D/1m for a venue whose D BoundaryPlan is NotExpected.
+    let scheduled_closed_day_skip = scheduled_fire_date.is_some() && !resuming;
     // New campaigns freeze the actual due task set before the first provider call.
     // Legacy interrupted checkpoints acquire their first snapshot here.
     if (!resuming && !same_day_merge) || progress.denominator.is_none() {
@@ -5379,6 +5510,8 @@ async fn run_update_admitted<E: UpdateExecutor>(
         progress.boundary_plans.clear();
         progress.daily_targets.clear();
         let date = NaiveDate::parse_from_str(&progress.target_date, "%Y-%m-%d")?;
+        let target_date = progress.target_date.clone();
+        let mut skipped_venues = HashSet::new();
         for venue in &venues {
             let mut boundary = crate::candle_due::BoundaryPlan::load(
                 data_root, update_session(venue), normalize_venue(venue), date, now,
@@ -5386,12 +5519,24 @@ async fn run_update_admitted<E: UpdateExecutor>(
             boundary.decisions.retain(|tf, _| {
                 periods.iter().any(|p| p == tf || (tf == "D" && minute_ncnt(p).is_some()))
             });
+            if scheduled_closed_day_skip
+                && record_scheduled_closed_day_skip(
+                    &mut progress, venue, &target_date, &periods, &boundary,
+                )
+            {
+                skipped_venues.insert(normalize_venue(venue).to_string());
+            }
             progress.daily_targets.insert(normalize_venue(venue).into(), DailyTarget {
                 date: progress.target_date.clone(),
                 today: boundary.decisions.get("D").map(decision_kind).unwrap_or_default().into(),
                 ..Default::default()
             });
             progress.boundary_plans.insert(normalize_venue(venue).into(), boundary);
+        }
+        if !skipped_venues.is_empty() {
+            plan.tasks.retain(|task| {
+                !(is_daily_family(&task.period) && skipped_venues.contains(&task.venue))
+            });
         }
         if let Err(error) = period_completion::plan(data_root, &mut plan.tasks, date, now) {
             for venue in &venues {
@@ -5446,6 +5591,27 @@ async fn run_update_admitted<E: UpdateExecutor>(
         }
         progress.frozen_tasks = plan.tasks;
         if progress.frozen_tasks.is_empty() {
+            if progress.scope_blocks.is_empty()
+                && all_requested_daily_periods_skipped_closed(&progress, &venues, &periods)
+            {
+                progress.running = false;
+                progress.total = 0;
+                progress.done = 0;
+                progress.current.clear();
+                progress.next_key.clear();
+                progress.updated_at = now.to_rfc3339();
+                progress.finished_at = Some(progress.updated_at.clone());
+                recompute_update_totals(&mut progress);
+                progress.execution_settled = true;
+                progress.coverage_complete = true;
+                progress.retry_pending = false;
+                progress.stopped_because =
+                    SCHEDULED_CONFIRMED_CLOSED_DAY_REASON.to_string();
+                let updated_at = progress.updated_at.clone();
+                record_summary_alert(&mut progress, &updated_at);
+                save_update_progress(data_root, &progress)?;
+                return Ok(progress);
+            }
             if progress
                 .boundary_plans
                 .values()
@@ -5481,7 +5647,14 @@ async fn run_update_admitted<E: UpdateExecutor>(
         }
     }
     if same_day_merge {
-        merge_same_day_venues(data_root, &mut progress, &added_venues, &periods, now)?;
+        merge_same_day_venues(
+            data_root,
+            &mut progress,
+            &added_venues,
+            &periods,
+            now,
+            scheduled_closed_day_skip,
+        )?;
     }
     if (resuming || same_day_merge) && !progress.frozen_work_ref.is_empty() {
         progress.frozen_tasks = crate::candle_due::thaw_work(data_root, &progress.frozen_work_ref)?;
@@ -6441,6 +6614,7 @@ mod update_checkpoint_tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
     mod bt121_backfill;
+    mod bt136_closed_day;
     mod genbusy;
     mod bt68_throughput;
     mod bt131_takeover_boundary;
@@ -7170,6 +7344,7 @@ mod update_checkpoint_tests {
         admission_calls: BTreeMap<String, usize>,
         /// CAL-0c 수리 2: task keys whose target row the fake provider "omits".
         missing_target: HashSet<String>,
+        halt_prepares: Arc<std::sync::atomic::AtomicUsize>,
         scripted: BTreeMap<
             String,
             VecDeque<std::result::Result<UpdateProviderSuccess, UpdateAttemptError>>,
@@ -7191,6 +7366,15 @@ mod update_checkpoint_tests {
     }
 
     impl UpdateExecutor for FixtureExecutor {
+        fn prepare_halt<'a>(
+            &'a mut self,
+            _date: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Option<halt::Snapshot>> + Send + 'a>> {
+            self.halt_prepares
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { None })
+        }
+
         fn coordinate_write(
             &mut self,
             data_root: &str,
