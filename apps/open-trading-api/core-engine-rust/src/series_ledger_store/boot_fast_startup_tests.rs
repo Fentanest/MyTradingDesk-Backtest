@@ -62,7 +62,7 @@ fn boot_fast_startup_skips_settled_but_runtime_keeps_content_authority() {
     let count = startup_counts(&data);
     assert_eq!((count.skipped_settled, count.full_attempted), (1, 0));
     assert_eq!(handle.recovery_status()["pending_count"], 0);
-    assert!(!candle_wal::is_committed(root, COORDINATE));
+    assert!(!candle_wal::is_committed(root, COORDINATE).unwrap());
     // An observer detects the failure without mutating the pending display.
     assert_eq!(handle.recovery_status()["pending_count"], 0);
     let capture = Capture::start(false);

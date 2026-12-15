@@ -265,7 +265,7 @@ async fn cal0j_inflight_and_committed_unapplied_wal_survive_replacement() {
     }
     assert_eq!(crate::candle_csv::read(&path).unwrap().len(), 1);
     let coordinate = crate::candle_wal::coordinate(&f.root, &path).unwrap();
-    assert!(crate::candle_wal::is_committed(&f.root, &coordinate));
+    assert!(crate::candle_wal::is_committed(&f.root, &coordinate).unwrap());
     assert_eq!(
         crate::candle_wal::test_committed_receipt(&f.root, &coordinate),
         receipt

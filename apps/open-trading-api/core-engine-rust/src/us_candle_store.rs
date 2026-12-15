@@ -4716,7 +4716,7 @@ pub(crate) fn committed_target_proofs_keyed(
     }
     let coordinate = crate::candle_wal::coordinate(root, &path)?;
     anyhow::ensure!(
-        crate::candle_wal::is_committed(root, &coordinate),
+        crate::candle_wal::is_committed(root, &coordinate)?,
         "target WAL not committed/applied"
     );
     crate::candle_provenance::verify(root, &coordinate, &rows)?;

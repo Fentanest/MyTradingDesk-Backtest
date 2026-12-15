@@ -342,7 +342,7 @@ fn boot_audit_r1_restore_release_restart_and_consumers() {
     assert!(!h.projection_pending(&case.c));
     assert!(h.check_startup_write().is_ok());
     assert_eq!(wf2_startup(&h).readiness()["ready"], true);
-    assert!(candle_wal::is_committed(root, &case.c));
+    assert!(candle_wal::is_committed(root, &case.c).unwrap());
     let view = h.try_read_view().unwrap();
     assert_eq!(
         candle_wal::new_projection(root, &case.c, &view).unwrap(),
@@ -453,10 +453,10 @@ print('R-1 LEAN historical=12 year=1 direct; network=0')
     commit(&case.data, &h, &case.c, &current).unwrap();
     let new = candle_wal::test_committed_receipt(root, &case.c).0;
     assert_ne!(old, new);
-    assert!(candle_wal::is_committed(root, &case.c));
+    assert!(candle_wal::is_committed(root, &case.c).unwrap());
     assert_eq!(fs::read(case.data.path().join(OTHER)).unwrap(), other);
     assert_eq!(fs::read(wal(&case.data, OTHER)).unwrap(), other_wal);
-    assert!(candle_wal::is_committed(root, OTHER));
+    assert!(candle_wal::is_committed(root, OTHER).unwrap());
     println!("R-1 release interval root writes: restore=[canonical,sibling temp]; dry=[]; apply=[]; recovery/commit separate; other bytes/WAL unchanged");
 }
 #[test]

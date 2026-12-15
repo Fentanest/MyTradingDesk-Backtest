@@ -454,13 +454,13 @@ async fn cal0_committed_projection_failure_stops_with_reason_and_limited_redo() 
     assert!(!crate::candle_wal::is_committed(
         &root,
         "candle-store/us/D/C00.csv"
-    ));
+    ).unwrap());
     drop(owner);
     let _owner = crate::series_ledger_store::test_recover_physical_store(&root);
     assert!(crate::candle_wal::is_committed(
         &root,
         "candle-store/us/D/C00.csv"
-    ));
+    ).unwrap());
     assert_eq!(canonical, std::fs::read(path).unwrap());
 }
 
@@ -660,5 +660,5 @@ async fn cal0_fix2_commit_append_failure_after_rename_stops() {
     assert!(!crate::candle_wal::is_committed(
         &root,
         "candle-store/us/D/C00.csv"
-    ));
+    ).unwrap());
 }
