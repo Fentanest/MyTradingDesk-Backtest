@@ -61,6 +61,10 @@ pub(crate) struct QueueItem {
     pub updated_at: String,
     #[serde(default)]
     pub(crate) reserved_calls: u32,
+    /// Unique per detection episode; keys U10 run directories so a later
+    /// basis change on the same coordinate never reuses an old manifest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub episode_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -106,12 +110,39 @@ fn save_queue(root: &str, queue: &QueueFile) -> Result<()> {
     )
 }
 
+fn safe_error(message: &str) -> String {
+    message.chars().take(160).collect()
+}
+
 fn queue_key(market: &str, venue: &str, symbol: &str, period: &str) -> String {
     format!("{market}:{venue}:{symbol}:{period}")
 }
 
-fn safe_error(message: &str) -> String {
-    message.chars().take(160).collect()
+fn queue_identity(state: &UpdateCoordinateState) -> (String, String, String) {
+    let market = if state.market.eq_ignore_ascii_case("us") {
+        "us"
+    } else {
+        "kr"
+    };
+    let venue = if market == "us" {
+        "us".to_string()
+    } else {
+        normalize_venue(&state.venue).to_string()
+    };
+    let symbol = if market == "us" {
+        state.symbol.to_ascii_uppercase()
+    } else {
+        state.symbol.clone()
+    };
+    (market.into(), venue, symbol)
+}
+
+fn bucket_target(bucket_id: &str) -> Option<String> {
+    let raw = bucket_id.trim().strip_prefix("D:").unwrap_or(bucket_id.trim());
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .ok()
+        .or_else(|| NaiveDate::parse_from_str(raw, "%Y%m%d").ok())
+        .map(|date| date.format("%Y%m%d").to_string())
 }
 
 fn coordinate_path(
@@ -120,41 +151,53 @@ fn coordinate_path(
     venue: &str,
     symbol: &str,
     security_key: Option<&str>,
-    fallback: &str,
+    start: &str,
+    target: &str,
 ) -> Result<String> {
-    if market == "us" {
-        use crate::us_ticker_identity::coords;
-        match coords::detect_layout(root) {
-            Ok(coords::UsStoreLayout::ByIdV1 { .. }) => {
-                if let Some(key) = security_key {
-                    let key: crate::us_ticker_identity::UsSecurityKey = key.parse()?;
-                    let path = coords::by_id_csv_path(root, "D", &key)?;
-                    if let Ok(rel) = path.strip_prefix(root) {
-                        return Ok(rel.to_string_lossy().replace('\\', "/"));
-                    }
-                    return Ok(path.to_string_lossy().into_owned());
-                }
-                let today = Utc::now().with_timezone(&chrono_tz::America::New_York).date_naive();
-                if let Some(path) =
-                    crate::us_candle_store::collection_csv_path(root, "D", symbol, None, today, today)
-                {
-                    if let Ok(rel) = path.strip_prefix(root) {
-                        return Ok(rel.to_string_lossy().replace('\\', "/"));
-                    }
-                }
-                Ok(format!("candle-store/us/D/{symbol}.csv"))
-            }
-            _ => Ok(format!("candle-store/us/D/{symbol}.csv")),
-        }
+    let actual_venue = if market == "us" {
+        "us"
     } else if venue == "index/krx" {
-        Ok(format!("candle-store/index/krx/D/{symbol}.csv"))
-    } else if matches!(venue, "krx" | "nxt" | "unified") {
-        Ok(format!("candle-store/{venue}/D/{symbol}.csv"))
+        "index/krx"
     } else {
-        anyhow::bail!("unsupported basis reimport coordinate: {fallback}")
-    }
+        venue
+    };
+    kis_reimport::resolve_coordinate_path(
+        root,
+        actual_venue,
+        "D",
+        symbol,
+        start,
+        target,
+        security_key,
+    )
 }
 
+fn target_guess(bucket_id: &str) -> String {
+    bucket_target(bucket_id).unwrap_or_else(|| {
+        Utc::now()
+            .with_timezone(&chrono_tz::America::New_York)
+            .date_naive()
+            .format("%Y%m%d")
+            .to_string()
+    })
+}
+
+fn new_episode_id() -> String {
+    format!("{}-{}", crate::candle_wal::tx_id(), Utc::now().timestamp_nanos_opt().unwrap_or(0))
+}
+
+fn run_id_for(item: &QueueItem, attempt: u8) -> String {
+    let seed = if item.episode_id.is_empty() {
+        format!(
+            "{}:{}:{}:{}",
+            item.coordinate, item.detected_at, item.updated_at, item.target
+        )
+    } else {
+        format!("{}:{}", item.coordinate, item.episode_id)
+    };
+    let episode = crate::candle_csv::sha(seed.as_bytes());
+    format!("auto-d548-{}-r{attempt}", &episode[..16])
+}
 
 fn target_for(
     root: &str,
@@ -198,31 +241,26 @@ pub(crate) fn enqueue_from_state(
     state: &UpdateCoordinateState,
     security_key: Option<&str>,
 ) -> Result<()> {
-    if state.timeframe != "D" || !basis_change::active(state) {
+    if state.timeframe != "D" || !basis_change::price_mismatch(state) {
         return Ok(());
     }
     #[cfg(test)]
     if TEST_FAIL_NEXT_ENQUEUE.swap(false, std::sync::atomic::Ordering::SeqCst) {
         anyhow::bail!("injected enqueue failure");
     }
-    let market = if state.market.eq_ignore_ascii_case("us") {
-        "us"
-    } else {
-        "kr"
-    };
-    let venue = if market == "us" {
-        "us".to_string()
-    } else {
-        normalize_venue(&state.venue).to_string()
-    };
-    let symbol = if market == "us" {
-        state.symbol.to_ascii_uppercase()
-    } else {
-        state.symbol.clone()
-    };
-    let coordinate = coordinate_path(root, market, &venue, &symbol, security_key, &state.venue)?;
+    let (market, venue, symbol) = queue_identity(state);
+    let probe_target = target_guess(&state.bucket_id);
+    let coordinate = coordinate_path(
+        root,
+        &market,
+        &venue,
+        &symbol,
+        security_key,
+        START_FLOOR,
+        &probe_target,
+    )?;
     let target = target_for(root, &coordinate, &state.bucket_id)?;
-    let key = queue_key(market, &venue, &symbol, "D");
+    let key = queue_key(&market, &venue, &symbol, "D");
     let _guard = QUEUE_LOCK.lock().unwrap();
     let mut queue = load_queue(root)?;
     if queue.items.contains_key(&key) || queue.items.len() >= QUEUE_CAP {
@@ -233,7 +271,7 @@ pub(crate) fn enqueue_from_state(
         key,
         QueueItem {
             coordinate,
-            market: market.into(),
+            market,
             venue,
             symbol,
             security_key: security_key.map(str::to_string),
@@ -248,126 +286,68 @@ pub(crate) fn enqueue_from_state(
             last_error: None,
             updated_at: now,
             reserved_calls: 0,
+            episode_id: new_episode_id(),
         },
     );
     save_queue(root, &queue)
 }
 
-#[derive(Clone)]
-struct ActiveDaily {
-    state: UpdateCoordinateState,
-    security_key: Option<String>,
-}
-
-fn scan_active_daily(root: &str) -> Result<Vec<ActiveDaily>> {
-    let store = Path::new(root).join("candle-store");
-    let mut active = Vec::new();
-    let kr_path = store.join("_update.json");
-    if let Ok(bytes) = fs::read(&kr_path) {
-        if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            for field in ["coordinates", "basis_markers"] {
-                if let Some(map) = raw.get(field).and_then(|v| v.as_object()) {
-                    for value in map.values() {
-                        let Ok(mut state) =
-                            serde_json::from_value::<UpdateCoordinateState>(value.clone())
-                        else { continue };
-                        if state.market.is_empty() {
-                            state.market = "kr".into();
-                        }
-                        if state.timeframe == "D" && basis_change::active(&state) {
-                            active.push(ActiveDaily { state, security_key: None });
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let us_path = store.join("_us_update.json");
-    if let Ok(bytes) = fs::read(&us_path) {
-        if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            if let Some(map) = raw.get("isolated").and_then(|v| v.as_object()) {
-                for value in map.values() {
-                    let Some(state_value) = value.get("state") else { continue };
-                    let Ok(mut state) =
-                        serde_json::from_value::<UpdateCoordinateState>(state_value.clone())
-                    else { continue };
-                    if state.market.is_empty() {
-                        state.market = "us".into();
-                    }
-                    if state.venue.is_empty() {
-                        state.venue = "regular".into();
-                    }
-                    if state.timeframe == "D" && basis_change::active(&state) {
-                        let security_key = value
-                            .get("leg")
-                            .and_then(|leg| {
-                                leg.get("security_key")
-                                    .or_else(|| leg.pointer("/symbol/security_key"))
-                            })
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        active.push(ActiveDaily { state, security_key });
-                    }
-                }
-            }
-            if let Some(state_value) = raw.pointer("/inflight/state") {
-                if let Ok(mut state) =
-                    serde_json::from_value::<UpdateCoordinateState>(state_value.clone())
-                {
-                    if state.market.is_empty() {
-                        state.market = "us".into();
-                    }
-                    if state.venue.is_empty() {
-                        state.venue = "regular".into();
-                    }
-                    if state.timeframe == "D" && basis_change::active(&state) {
-                        let security_key = raw
-                            .get("inflight")
-                            .and_then(|i| i.get("leg"))
-                            .and_then(|leg| {
-                                leg.get("security_key")
-                                    .or_else(|| leg.pointer("/symbol/security_key"))
-                            })
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        active.push(ActiveDaily { state, security_key });
-                    }
-                }
-            }
-        }
-    }
-    Ok(active)
-}
-
 fn reconcile_active(root: &str, queue: &mut QueueFile) -> Result<()> {
-    let active = scan_active_daily(root)?;
+    let active: Vec<_> = basis_change::load_active_states(root)
+        .into_iter()
+        .filter(|entry| {
+            entry.state.timeframe == "D" && basis_change::price_mismatch(&entry.state)
+        })
+        .collect();
     let mut keys = BTreeSet::new();
-    for entry in &active {
-        let market = if entry.state.market.eq_ignore_ascii_case("us") { "us" } else { "kr" };
-        let venue = if market == "us" { "us".to_string() } else { normalize_venue(&entry.state.venue).to_string() };
-        let symbol = if market == "us" { entry.state.symbol.to_ascii_uppercase() } else { entry.state.symbol.clone() };
-        let key = queue_key(market, &venue, &symbol, "D");
+    for entry in active {
+        let (market, venue, symbol) = queue_identity(&entry.state);
+        let key = queue_key(&market, &venue, &symbol, "D");
         keys.insert(key.clone());
         if queue.items.contains_key(&key) || queue.items.len() >= QUEUE_CAP {
             continue;
         }
-        let coordinate = coordinate_path(
+        let probe_target = target_guess(&entry.state.bucket_id);
+        let coordinate = match coordinate_path(
             root,
-            market,
+            &market,
             &venue,
             &symbol,
             entry.security_key.as_deref(),
-            &entry.state.venue,
-        )?;
-        let target = target_for(root, &coordinate, &entry.state.bucket_id)?;
+            START_FLOOR,
+            &probe_target,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(
+                    market = %market,
+                    venue = %venue,
+                    symbol = %symbol,
+                    error = %safe_error(&error.to_string()),
+                    "basis automatic reimport coordinate unresolved; leaving active marker for manual list"
+                );
+                continue;
+            }
+        };
+        let target = match target_for(root, &coordinate, &entry.state.bucket_id) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(
+                    coordinate = %coordinate,
+                    error = %safe_error(&error.to_string()),
+                    "basis automatic reimport target unresolved; leaving active marker for manual list"
+                );
+                continue;
+            }
+        };
         queue.items.insert(
             key,
             QueueItem {
                 coordinate,
-                market: market.into(),
+                market,
                 venue,
                 symbol,
-                security_key: entry.security_key.clone(),
+                security_key: entry.security_key,
                 period: "D".into(),
                 start: START_FLOOR.into(),
                 target,
@@ -379,6 +359,7 @@ fn reconcile_active(root: &str, queue: &mut QueueFile) -> Result<()> {
                 last_error: None,
                 updated_at: Utc::now().to_rfc3339(),
                 reserved_calls: 0,
+                episode_id: new_episode_id(),
             },
         );
     }
@@ -404,6 +385,46 @@ pub(crate) fn status_snapshot(root: &str) -> BTreeMap<(String, String, String, S
             ))
         })
         .collect()
+}
+
+/// True when queue.json exists but cannot be read/decoded. Observability exposes
+/// this so a corrupt queue is visible instead of silently stopping automation.
+pub(crate) fn queue_unreadable(root: &str) -> bool {
+    load_queue(root).is_err()
+}
+
+fn env_flag(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
+/// Follow the same market/provider collection switches as the regular
+/// updaters. US (LS) uses US_CANDLE_UPDATE_ENABLED; KR (KIS) uses
+/// CANDLE_UPDATE_ENABLED and the configured CANDLE_UPDATE_VENUES list.
+pub(crate) fn collection_enabled_for(market: &str, venue: &str) -> bool {
+    if market.eq_ignore_ascii_case("us") {
+        return env_flag("US_CANDLE_UPDATE_ENABLED", false);
+    }
+    if !env_flag("CANDLE_UPDATE_ENABLED", true) {
+        return false;
+    }
+    if venue == "index/krx" {
+        return true;
+    }
+    crate::candle_store::default_update_venues()
+        .iter()
+        .any(|configured| configured == venue)
+}
+
+fn maintenance_busy(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message == "reimport_writer_busy" || message == "core_engine_shutting_down"
 }
 
 fn estimated_calls(root: &str, item: &QueueItem) -> u32 {
@@ -432,9 +453,10 @@ fn budget_day(now: DateTime<Utc>) -> String {
 }
 
 fn run_spec(root: &str, item: &QueueItem) -> Result<RunSpec> {
-    let h = crate::candle_csv::sha(item.coordinate.as_bytes());
-    let attempt = item.attempts.max(1);
-    let run_id = format!("auto-d548-{}-r{attempt}", &h[..16]);
+    let run_id = item
+        .run_id
+        .clone()
+        .unwrap_or_else(|| run_id_for(item, item.attempts.max(1)));
     Ok(RunSpec {
         run_id,
         code_version: format!("{}-AUTO-D548", env!("CARGO_PKG_VERSION")),
@@ -451,8 +473,19 @@ fn run_spec(root: &str, item: &QueueItem) -> Result<RunSpec> {
     })
 }
 
-async fn execute_item(state: &Arc<EngineState>, item: &QueueItem) -> Result<(u32, String)> {
+enum ExecuteOutcome {
+    Done { calls: u32 },
+    Deferred,
+}
+
+async fn execute_item(state: &Arc<EngineState>, item: &QueueItem) -> Result<ExecuteOutcome> {
     let root = state.data_root.as_str();
+    if !collection_enabled_for(&item.market, &item.venue)
+        || crate::candle_store::collection_gate::paused(root)
+        || crate::candle_store::collection_gate::is_shutting_down(root)
+    {
+        return Ok(ExecuteOutcome::Deferred);
+    }
     let spec = run_spec(root, item)?;
     let root_path = Path::new(root).canonicalize()?;
     let parent = kis_reimport::operator::parent(&root_path)?;
@@ -471,9 +504,24 @@ async fn execute_item(state: &Arc<EngineState>, item: &QueueItem) -> Result<(u32
     if !candidate.comparison.eligible {
         anyhow::bail!("auto_reimport_ineligible: {:?}", candidate.comparison.reasons);
     }
-    let _writer = crate::candle_store::collection_gate::writer(root)?;
-    let status = kis_reimport::operator::auto_apply(root, &spec.run_id, &spec).await?;
-    Ok((calls, status))
+    if !collection_enabled_for(&item.market, &item.venue)
+        || crate::candle_store::collection_gate::paused(root)
+        || crate::candle_store::collection_gate::is_shutting_down(root)
+    {
+        return Ok(ExecuteOutcome::Deferred);
+    }
+    match kis_reimport::operator::auto_apply(
+        root,
+        &spec.run_id,
+        &spec,
+        Some(state.candle_ingestion.as_ref()),
+    )
+    .await
+    {
+        Ok(_) => Ok(ExecuteOutcome::Done { calls }),
+        Err(error) if maintenance_busy(&error) => Ok(ExecuteOutcome::Deferred),
+        Err(error) => Err(error),
+    }
 }
 
 /// BT #150/#154: one bounded reconciliation pass. Best-effort update-hook enqueue
@@ -510,10 +558,27 @@ pub(crate) async fn process_once_at(
             queue.ls_calls_used = 0;
             queue.kis_calls_used = 0;
         }
+        // Defer without consuming attempts/calls while a regular campaign or
+        // other writer holds the store; retry on the next 30-second tick.
+        let ready = match crate::candle_store::collection_gate::maintenance(root) {
+            Ok(guard) => {
+                drop(guard);
+                true
+            }
+            Err(error) if maintenance_busy(&error) => false,
+            Err(error) => return Err(error),
+        };
+        if !ready {
+            save_queue(root, &queue)?;
+            return Ok(0);
+        }
         let due: Vec<String> = queue
             .items
             .values()
-            .filter(|item| item.state != QueueState::Failed)
+            .filter(|item| {
+                item.state != QueueState::Failed
+                    && collection_enabled_for(&item.market, &item.venue)
+            })
             .filter(|item| {
                 item.next_attempt_at
                     .as_deref()
@@ -544,11 +609,7 @@ pub(crate) async fn process_once_at(
                 item.attempts = item.attempts.saturating_add(1);
                 item.state = QueueState::Running;
                 item.updated_at = now.to_rfc3339();
-                item.run_id = Some(format!(
-                    "auto-d548-{}-r{}",
-                    &crate::candle_csv::sha(item.coordinate.as_bytes())[..16],
-                    item.attempts
-                ));
+                item.run_id = Some(run_id_for(item, item.attempts));
                 chosen = Some((key.clone(), item.clone(), estimate));
             }
             break;
@@ -560,14 +621,32 @@ pub(crate) async fn process_once_at(
     let _guard = QUEUE_LOCK.lock().unwrap();
     let mut queue = load_queue(root)?;
     match result {
-        Ok((actual, _status)) => {
+        Ok(ExecuteOutcome::Done { calls }) => {
             let used = provider_used(&queue, &item.market);
             set_provider_used(
                 &mut queue,
                 &item.market,
-                used.saturating_sub(estimate).saturating_add(actual),
+                used.saturating_sub(estimate).saturating_add(calls),
             );
             queue.items.remove(&key);
+        }
+        Ok(ExecuteOutcome::Deferred) => {
+            // Artificially busy/paused deferral is not a failed attempt; restore
+            // reservation and retry on the next tick without provider charges.
+            let used = provider_used(&queue, &item.market);
+            set_provider_used(
+                &mut queue,
+                &item.market,
+                used.saturating_sub(estimate),
+            );
+            item.attempts = item.attempts.saturating_sub(1);
+            item.state = QueueState::Queued;
+            item.reserved_calls = 0;
+            item.next_attempt_at = None;
+            item.updated_at = now.to_rfc3339();
+            queue.items.insert(key, item);
+            save_queue(root, &queue)?;
+            return Ok(0);
         }
         Err(error) => {
             let actual = {
@@ -688,8 +767,8 @@ mod tests {
         assert!(status_snapshot(root).is_empty());
     }
 
-    #[test]
-    fn bt154_queue_cap_keeps_extra_active_coordinates_out_of_auto_queue() {
+    #[tokio::test]
+    async fn bt154_queue_cap_keeps_extra_active_coordinates_out_of_auto_queue() {
         let dir = crate::test_temp::TestTempDir::new("bt154-cap");
         let root = dir.to_str().unwrap();
         write_checkpoint(root, &["000660"]);
@@ -719,6 +798,7 @@ mod tests {
                     last_error: None,
                     updated_at: "2026-12-15T01:00:00Z".into(),
                     reserved_calls: 0,
+                    episode_id: new_episode_id(),
                 },
             );
         }
@@ -728,6 +808,214 @@ mod tests {
         assert_eq!(after.items.len(), QUEUE_CAP, "cap must not be exceeded");
         assert!(!after.items.contains_key(&queue_key("kr", "krx", "000660", "D")));
         // The checkpoint marker remains so #150 visibility is not lost (fail-soft status None).
-        assert_eq!(crate::basis_change::load_active_changes(root).len(), 1);
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].symbol, "000660");
+        assert_eq!(active[0].auto_reimport, None, "cap overflow stays on the manual list");
+        // Summary response uses the same status: item present, auto_reimport null.
+        let summary_dir = crate::test_temp::TestTempDir::new("bt154-cap-summary");
+        let summary_root = summary_dir.to_str().unwrap();
+        let mut summary_state = active_state("a");
+        summary_state.campaign_id = "campaign-current".into();
+        summary_state.asset = "equity".into();
+        summary_state.market = "kr".into();
+        summary_state.venue = "krx".into();
+        crate::ingestion_observability::write_basis_summary_fixture(
+            summary_root,
+            true,
+            &serde_json::to_value(&summary_state).unwrap(),
+        );
+        let summary_queue_path = Path::new(summary_root).join("candle-ingestion/basis-reimport/queue.json");
+        fs::create_dir_all(summary_queue_path.parent().unwrap()).unwrap();
+        fs::write(&summary_queue_path, serde_json::to_string(&queue).unwrap()).unwrap();
+        let summary = crate::ingestion_observability::summary_handler_for_test(summary_root).await;
+        let item = &summary["basis_changes"]["items"][0];
+        assert_eq!(summary["basis_changes"]["total"], 1, "{summary}");
+        assert_eq!(item["symbol"], "a", "{summary}");
+        assert!(item["auto_reimport"].is_null(), "cap overflow: manual reimport only: {summary}");
+
+        // Safety-net reconcile (same path as the 30s worker tick) must also keep
+        // an overflow active coordinate on the list with no queue status.
+        let dir2 = crate::test_temp::TestTempDir::new("bt154-cap-net");
+        let root2 = dir2.to_str().unwrap();
+        let symbols: Vec<String> = (0..QUEUE_CAP + 1).map(|i| format!("{i:06}")).collect();
+        let refs: Vec<&str> = symbols.iter().map(String::as_str).collect();
+        write_checkpoint(root2, &refs);
+        assert_eq!(safety_net_once(root2).unwrap(), QUEUE_CAP);
+        let active2 = crate::basis_change::load_active_changes(root2);
+        assert_eq!(active2.len(), QUEUE_CAP + 1);
+        assert_eq!(active2.iter().filter(|item| item.auto_reimport.is_none()).count(), 1);
+        assert_eq!(active2.iter().filter(|item| item.auto_reimport.as_deref() == Some("reimporting")).count(), QUEUE_CAP);
+    }
+
+    #[test]
+    fn bt154_non_price_basis_hold_is_not_auto_enqueued() {
+        let dir = crate::test_temp::TestTempDir::new("bt154-nonprice");
+        let root = dir.to_str().unwrap();
+        let mut state = active_state("005930");
+        state.last_error_class = "basis_mismatch".into();
+        state.last_error = "basis_mismatch: existing basis unproved/incompatible".into();
+        state.basis_change = Some(BasisChange {
+            detected_at: "2026-12-15T01:00:00Z".into(),
+            reference_bucket: None,
+            ratio: None,
+            issue_kind: Some("basis_other".into()),
+        });
+        let mut progress = UpdateProgress::default();
+        progress.coordinates.insert(
+            "campaign:equity:kr:krx:005930:D:D:2026-09-04".into(),
+            state.clone(),
+        );
+        let path = Path::new(root).join("candle-store/_update.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_vec(&progress).unwrap()).unwrap();
+        enqueue_from_state(root, &state, None).unwrap();
+        assert_eq!(safety_net_once(root).unwrap(), 0, "non-price hold stays manual only");
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].auto_reimport, None);
+        // Period-finality uncertainty stays on the manual list even when the
+        // stored detail carries a bucket/ratio and the worker reconciles again.
+        state.basis_change = Some(BasisChange {
+            detected_at: "2026-12-15T01:00:00Z".into(),
+            reference_bucket: Some("2026-09-04".into()),
+            ratio: Some(0.5),
+            issue_kind: Some("ls_period_unconfirmed".into()),
+        });
+        state.last_error = "basis_mismatch: LS 마지막 기간 봉 확정 미확인 — 한투 재적재(U10) 시 정리".into();
+        progress.coordinates.insert(
+            "campaign:equity:kr:krx:005930:D:D:2026-09-04".into(),
+            state.clone(),
+        );
+        fs::write(&path, serde_json::to_vec(&progress).unwrap()).unwrap();
+        enqueue_from_state(root, &state, None).unwrap();
+        assert_eq!(safety_net_once(root).unwrap(), 0, "unconfirmed period hold stays manual only");
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].auto_reimport, None);
+    }
+
+    #[test]
+    fn bt154_reconcile_skips_unresolved_coordinate_without_stopping_other_items() {
+        let dir = crate::test_temp::TestTempDir::new("bt154-skip-bad");
+        let root = dir.to_str().unwrap();
+        // US active marker with a malformed security key; resolver fails for it
+        // but the KR coordinate behind it must still be reconciled.
+        let mut kr = UpdateProgress::default();
+        kr.coordinates.insert(
+            "campaign:equity:kr:krx:005930:D:D:2026-09-04".into(),
+            active_state("005930"),
+        );
+        let kr_path = Path::new(root).join("candle-store/_update.json");
+        fs::create_dir_all(kr_path.parent().unwrap()).unwrap();
+        fs::write(&kr_path, serde_json::to_vec(&kr).unwrap()).unwrap();
+        crate::us_ticker_identity::coords::initialize_by_id_layout(root, "generation-1").unwrap();
+        let mut us_state = active_state("BAD");
+        us_state.market = "us".into();
+        us_state.venue = "regular".into();
+        let us_json = serde_json::json!({"isolated":{"us:regular:BAD:D:2026-09-04":{
+            "state":us_state,
+            "leg":{"security_key":"not-a-key","period":"D","symbol":{"symbol":"BAD"}}
+        }}});
+        fs::write(
+            Path::new(root).join("candle-store/_us_update.json"),
+            serde_json::to_vec(&us_json).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(safety_net_once(root).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn bt154_auto_worker_obeys_collection_switches() {
+        let child = std::env::var("BT154_SWITCH_CHILD").is_ok();
+        if !child {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "candle_store::basis_reimport::tests::bt154_auto_worker_obeys_collection_switches",
+                    "--nocapture",
+                ])
+                .env("BT154_SWITCH_CHILD", "1")
+                .env("US_CANDLE_UPDATE_ENABLED", "false")
+                .env("CANDLE_UPDATE_ENABLED", "false")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let dir = crate::test_temp::TestTempDir::new("bt154-switch");
+        let root = dir.to_str().unwrap();
+        fs::create_dir_all(Path::new(root).join("candle-store")).unwrap();
+        // US active item + queue item.
+        let mut us_state = active_state("C00");
+        us_state.market = "us".into();
+        us_state.venue = "regular".into();
+        let us_json = serde_json::json!({"isolated":{"us:regular:C00:D:2026-09-04":{
+            "state":us_state
+        }}});
+        fs::write(
+            Path::new(root).join("candle-store/_us_update.json"),
+            serde_json::to_vec(&us_json).unwrap(),
+        )
+        .unwrap();
+        // KR active item + queue item.
+        write_checkpoint(root, &["005930"]);
+        let mut queue = QueueFile {
+            budget_day: Utc::now().format("%Y-%m-%d").to_string(),
+            ..Default::default()
+        };
+        for (key, coordinate, market, venue, symbol) in [
+            ("kr:krx:005930:D", "candle-store/krx/D/005930.csv", "kr", "krx", "005930"),
+            ("us:us:C00:D", "candle-store/us/D/C00.csv", "us", "us", "C00"),
+        ] {
+            queue.items.insert(
+                key.into(),
+                QueueItem {
+                    coordinate: coordinate.into(),
+                    market: market.into(),
+                    venue: venue.into(),
+                    symbol: symbol.into(),
+                    security_key: None,
+                    period: "D".into(),
+                    start: "19850101".into(),
+                    target: "20260904".into(),
+                    detected_at: "2026-12-15T01:00:00Z".into(),
+                    state: QueueState::Queued,
+                    attempts: 0,
+                    next_attempt_at: None,
+                    run_id: None,
+                    last_error: None,
+                    updated_at: "2026-12-15T01:00:00Z".into(),
+                    reserved_calls: 0,
+                    episode_id: new_episode_id(),
+                },
+            );
+        }
+        save_queue(root, &queue).unwrap();
+        let engine = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+            ),
+            data_root: root.into(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        assert_eq!(process_once_at(&engine, Utc::now()).await.unwrap(), 0);
+        let after = load_queue(root).unwrap();
+        assert_eq!(after.items.len(), 2);
+        assert!(after.items.values().all(|item| item.attempts == 0
+            && item.state == QueueState::Queued
+            && item.reserved_calls == 0));
+        assert_eq!(after.ls_calls_used, 0);
+        assert_eq!(after.kis_calls_used, 0);
     }
 }

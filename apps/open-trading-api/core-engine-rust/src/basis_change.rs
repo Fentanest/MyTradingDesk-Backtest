@@ -111,6 +111,20 @@ pub(crate) fn active(state: &UpdateCoordinateState) -> bool {
         && state.resolved_at.is_none()
 }
 
+/// D548 automatic reimport is limited to daily price-overlap holds. Non-price
+/// basis holds (`existing basis unproved`, LS recovery basis differs, period
+/// unconfirmed) carry no old/new close ratio and stay on the manual list only.
+pub(crate) fn price_mismatch(state: &UpdateCoordinateState) -> bool {
+    if !active(state) || state.timeframe != "D" {
+        return false;
+    }
+    state.basis_change.as_ref().is_some_and(|basis| {
+        basis.ratio.is_some()
+            && basis.reference_bucket.is_some()
+            && basis.issue_kind.as_deref() != Some("ls_period_unconfirmed")
+    })
+}
+
 fn storage_venue(state: &UpdateCoordinateState) -> String {
     if state.market.eq_ignore_ascii_case("us") {
         return "us".to_string();
@@ -252,82 +266,96 @@ pub(crate) fn warning_text(item: &ActiveBasisChange) -> String {
     )
 }
 
-fn collect_file(
-    path: &Path,
-    kr: bool,
-    owner: &str,
-    out: &mut Vec<ActiveBasisChange>,
-) {
-    let Ok(bytes) = std::fs::read(path) else {
-        return;
-    };
-    let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else {
-        return;
-    };
-    let mut parse = |value: &Value| {
-        let Ok(mut state) =
-            serde_json::from_value::<UpdateCoordinateState>(value.clone())
-        else {
-            return;
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveCoordinateState {
+    pub state: UpdateCoordinateState,
+    pub security_key: Option<String>,
+}
+
+fn leg_security_key(value: &Value) -> Option<String> {
+    value
+        .get("leg")
+        .and_then(|leg| {
+            leg.get("security_key")
+                .or_else(|| leg.pointer("/symbol/security_key"))
+        })
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// All active warning-period states (D/W/M/Y) from KR/US checkpoints, with the
+/// resolved US security key when the isolation record carries one. This is the
+/// single reader shared by the #150 list/warnings and the D548 queue scanner.
+pub(crate) fn load_active_states(root: &str) -> Vec<ActiveCoordinateState> {
+    let store = Path::new(root).join("candle-store");
+    let mut out = Vec::new();
+    for (name, kr) in [
+        ("_update.json", true),
+        ("_us_update.json", false),
+        ("_us_period_update.json", false),
+    ] {
+        let Ok(bytes) = std::fs::read(store.join(name)) else {
+            continue;
         };
-        if kr && state.market.is_empty() {
-            state.market = "kr".to_string();
-        }
-        if !kr && state.market.is_empty() {
-            state.market = "us".to_string();
-        }
-        if state.venue.is_empty() && !kr {
-            state.venue = "regular".to_string();
-        }
-        if let Some(item) = active_change(&state) {
-            let _ = owner;
-            out.push(item);
-        }
-    };
-    if kr {
-        if let Some(coordinates) = raw.get("coordinates").and_then(Value::as_object) {
-            for value in coordinates.values() {
-                parse(value);
+        let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let mut parse = |value: &Value, security_key: Option<String>| {
+            let Ok(mut state) =
+                serde_json::from_value::<UpdateCoordinateState>(value.clone())
+            else {
+                return;
+            };
+            if kr && state.market.is_empty() {
+                state.market = "kr".to_string();
             }
-        }
-        if let Some(markers) = raw.get("basis_markers").and_then(Value::as_object) {
-            for value in markers.values() {
-                parse(value);
+            if !kr && state.market.is_empty() {
+                state.market = "us".to_string();
             }
-        }
-    } else {
-        if let Some(isolated) = raw.get("isolated").and_then(Value::as_object) {
-            for value in isolated.values() {
-                if let Some(state) = value.get("state") {
-                    parse(state);
+            if state.venue.is_empty() && !kr {
+                state.venue = "regular".to_string();
+            }
+            if active(&state) && warning_period(&state.timeframe) {
+                out.push(ActiveCoordinateState { state, security_key });
+            }
+        };
+        if kr {
+            if let Some(coordinates) = raw.get("coordinates").and_then(Value::as_object) {
+                for value in coordinates.values() {
+                    parse(value, None);
+                }
+            }
+            if let Some(markers) = raw.get("basis_markers").and_then(Value::as_object) {
+                for value in markers.values() {
+                    parse(value, None);
+                }
+            }
+        } else {
+            if let Some(isolated) = raw.get("isolated").and_then(Value::as_object) {
+                for value in isolated.values() {
+                    if let Some(state) = value.get("state") {
+                        parse(state, leg_security_key(value));
+                    }
+                }
+            }
+            if let Some(inflight) = raw.get("inflight").filter(|v| !v.is_null()) {
+                if let Some(state) = inflight.get("state") {
+                    parse(state, leg_security_key(inflight));
                 }
             }
         }
-        if let Some(state) = raw.get("inflight").and_then(|value| value.get("state")) {
-            parse(state);
-        }
     }
+    out
 }
 
 /// Read-only snapshot used by backtests. Unreadable checkpoint files contribute
 /// no warning and never block a run (the warning is advisory; ingestion
 /// observability reports checkpoint read problems on its own surface).
 pub(crate) fn load_active_changes(root: &str) -> Vec<ActiveBasisChange> {
-    let store = Path::new(root).join("candle-store");
-    let mut items = Vec::new();
-    collect_file(&store.join("_update.json"), true, "kr_incremental", &mut items);
-    collect_file(
-        &store.join("_us_update.json"),
-        false,
-        "us_incremental",
-        &mut items,
-    );
-    collect_file(
-        &store.join("_us_period_update.json"),
-        false,
-        "us_period_incremental",
-        &mut items,
-    );
+    let mut items: Vec<ActiveBasisChange> = load_active_states(root)
+        .into_iter()
+        .filter_map(|entry| active_change(&entry.state))
+        .collect();
     items.sort_by(|left, right| {
         (
             &left.market,

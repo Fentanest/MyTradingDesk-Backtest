@@ -86,9 +86,15 @@ test("BT #150 목록 노출·다시 받기 링크(주기별 family)·다시 받�
 test("BT #150 깜빡임 금지: 0.5초 간격 문구 기록·배경 갱신 2회 이상·해소 후 목록 제거", async ({ page }, info) => {
   let cleared = false;
   let variant = 0;
+  const stateItems = () => [
+    item({ market: "us", venue: "us", symbol: "C00", auto_reimport: "reimporting" }),
+    item({ market: "us", venue: "us", symbol: "C01", auto_reimport: "failed" }),
+    item({ symbol: "000660", period: "M" }),
+    item({ market: "us", venue: "us", symbol: "AAPL", receiving: true }),
+  ];
   const requests = await baseMock(page, () => {
     variant += 1;
-    const items = cleared ? [] : [item()];
+    const items = cleared ? [] : stateItems();
     return summary(items, { total: items.length, truncated: false });
   });
   // 응답 본문을 폴마다 다른 volatile 값으로 보내되 basis_changes 는 동일하게 유지한다.
@@ -96,7 +102,7 @@ test("BT #150 깜빡임 금지: 0.5초 간격 문구 기록·배경 갱신 2회 
   let poll = 0;
   await page.route("**/api/candles/ingestion/summary", route => {
     poll += 1;
-    const items = cleared ? [] : [item()];
+    const items = cleared ? [] : stateItems();
     return route.fulfill(json({
       schema_version: 3,
       ingestion_observability: {
@@ -113,7 +119,15 @@ test("BT #150 깜빡임 금지: 0.5초 간격 문구 기록·배경 갱신 2회 
     }));
   });
   await page.goto(`${gateway}/backtest/markets/candle-store`);
-  await expect(panel(page).locator("tbody tr")).toHaveCount(1);
+  const rows = panel(page).locator("tbody tr");
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(0)).toContainText("자동 다시 받는 중");
+  await expect(rows.nth(0).getByRole("link", { name: "다시 받기" })).toHaveCount(0);
+  await expect(rows.nth(1)).toContainText("자동 다시 받기 실패");
+  await expect(rows.nth(1).getByRole("link", { name: "다시 받기" })).toHaveCount(1);
+  await expect(rows.nth(2).getByRole("link", { name: "다시 받기" })).toHaveCount(1);
+  await expect(rows.nth(3)).toContainText("다시 받는 중");
+  await expect(rows.nth(3).getByRole("link", { name: "다시 받기" })).toHaveCount(0);
   const samples: string[] = [];
   const started = Date.now();
   while (Date.now() - started < 11000) {

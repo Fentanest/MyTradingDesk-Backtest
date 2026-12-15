@@ -1095,19 +1095,17 @@ async fn merge_write_impl<'a>(
                         old.is_empty() || !stored.is_disjoint(&incoming),
                         "recovery_conflict: KIS price basis overlap missing or changed"
                     );
-                    if let Some(detail) = period_completion::mismatch_detail(
-                        &old,
-                        new,
-                        period,
-                        chrono::Utc::now().timestamp(),
-                    ) {
-                        return Err(period_completion::mismatch_error(detail));
-                    }
                 }
                 Ok(())
             }
         },
         |permit, rows| {
+            if missing_only && matches!(period, "W" | "M" | "Y") {
+                let old = crate::candle_csv::read(&path)?;
+                if let Some(detail) = period_completion::mismatch_rows(data_root, &old, &rows, period)? {
+                    return Err(period_completion::mismatch_error(detail));
+                }
+            }
             crate::candle_wal::merge_runtime(
                 permit,
                 data_root,
@@ -1153,13 +1151,6 @@ async fn write_period(
             period_completion::membership(&existing, period).is_subset(&replaced),
             "recovery_conflict: rebase would drop stored buckets"
         );
-    } else if let Some(detail) = period_completion::mismatch_detail(
-        &existing,
-        bars,
-        period,
-        chrono::Utc::now().timestamp(),
-    ) {
-        return Err(period_completion::mismatch_error(detail));
     }
     crate::candle_integrity::validate_or_quarantine(
         root,
@@ -1169,6 +1160,11 @@ async fn write_period(
     )?;
     let coordinate = crate::candle_wal::coordinate(root, &path)?;
     let mut attributed = crate::candle_provenance::attribute(root, &coordinate, bars, period)?;
+    if !replace {
+        if let Some(detail) = period_completion::mismatch_rows(root, &old, &attributed, period)? {
+            return Err(period_completion::mismatch_error(detail));
+        }
+    }
     if replace { attributed.extend(protected);attributed.sort_by_key(|r|r.candle.ts);attributed.dedup_by_key(|r|r.candle.ts); }
     if attributed.is_empty() && !bad_buckets.is_empty() {return Ok(old.len());}
     let count=crate::candle_wal::merge_runtime(

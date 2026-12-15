@@ -2482,9 +2482,10 @@ fn us_daily_proof_response_at(
 /// boundary definition (us_candle_store.rs:1450-1497 premature_daily_bar_dates).
 /// Boundary equality is conservatively treated as unsettled so provisional rows
 /// can still be healed by a later settled response.
-fn us_daily_row_settled(
+pub(crate) fn us_row_settled(
     root: &str,
     row: &Row,
+    period: &str,
     cache: &mut BTreeMap<String, Option<i64>>,
 ) -> Result<bool> {
     let Some(date) = chrono::DateTime::from_timestamp(
@@ -2496,7 +2497,15 @@ fn us_daily_row_settled(
         return Ok(false);
     };
     Ok(us_daily_proof_response_at(root, row, cache)?
-        .is_some_and(|at| at > crate::us_candle_store::daily_storage_settled_at(date, "D")))
+        .is_some_and(|at| at > crate::us_candle_store::daily_storage_settled_at(date, period)))
+}
+
+fn us_daily_row_settled(
+    root: &str,
+    row: &Row,
+    cache: &mut BTreeMap<String, Option<i64>>,
+) -> Result<bool> {
+    us_row_settled(root, row, "D", cache)
 }
 
 fn merged_rows_inner(

@@ -328,7 +328,13 @@ async fn cal0i_12203_plan_is_after_daily_checkpoint_and_measured() {
     println!("CAL0I_PLAN symbols=12203 csv_reads=36609 calendar_loads=0 plan_us={micros} daily_executor_us={daily_us} daily_calls=12203 daily_done_before_plan=12203 daily_checkpoint_unchanged=true offline_executor=true");
 }
 
-async fn write_provider(root: &str, tf: &str, bars: &[Candle], replace: bool) -> Result<usize> {
+async fn write_provider_at(
+    root: &str,
+    tf: &str,
+    bars: &[Candle],
+    replace: bool,
+    response_at: &str,
+) -> Result<usize> {
     if !crate::provider_bad_rows::path(root).exists() {
         crate::provider_bad_rows::tests::initialize(root);
     }
@@ -344,6 +350,7 @@ async fn write_provider(root: &str, tf: &str, bars: &[Candle], replace: bool) ->
             request_hash: crate::candle_csv::sha(b"fixture"),
             response_hash: crate::candle_csv::sha(raw.as_bytes()),
             raw_response: raw,
+            response_at: response_at.into(),
             http_status: 200,
             end_proof: Some(crate::candle_ingestion::EndProof::RequestedRangeCovered {
                 required_start_date: "19850101".into(),
@@ -354,6 +361,51 @@ async fn write_provider(root: &str, tf: &str, bars: &[Candle], replace: bool) ->
         write_period(root, "S00000", tf, bars, replace).await
     })
     .await
+}
+async fn write_provider(root: &str, tf: &str, bars: &[Candle], replace: bool) -> Result<usize> {
+    write_provider_at(root, tf, bars, replace, "2026-12-15T00:00:00Z").await
+}
+
+#[tokio::test]
+async fn d549_us_period_mismatch_uses_proof_settlement_not_wall_clock() {
+    for (old_at, new_at) in [
+        ("2026-10-01T00:00:00Z", "2026-09-25T19:00:00Z"),
+        ("2026-09-25T19:00:00Z", "2026-10-01T00:00:00Z"),
+    ] {
+        let (f, _u) = fixture(1);
+        // 2026-09-25 W bucket settles Monday 2026-09-28 09:30 ET; a proof
+        // captured Friday after close is premature and must not hold even
+        // though wall-clock now is long after settlement.
+        write_provider_at(&f.root, "W", &[bar("2026-09-25", 100.)], false, old_at)
+            .await
+            .unwrap();
+        write_provider_at(&f.root, "W", &[bar("2026-09-25", 50.)], false, new_at)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_candles(&f.root, "W", "S00000")
+                .iter()
+                .map(|c| c.close)
+                .collect::<Vec<_>>(),
+            vec![50.]
+        );
+    }
+    // Both sides settled: the same overlap difference is still a hold.
+    let (f, _u) = fixture(1);
+    write_provider_at(&f.root, "W", &[bar("2026-09-25", 100.)], false, "2026-10-01T00:00:00Z")
+        .await
+        .unwrap();
+    assert!(write_provider_at(
+        &f.root,
+        "W",
+        &[bar("2026-09-25", 50.)],
+        false,
+        "2026-10-02T00:00:00Z"
+    )
+    .await
+    .unwrap_err()
+    .to_string()
+    .contains("basis_mismatch"));
 }
 #[tokio::test]
 async fn cal0i_real_wal_rebase_preserves_history_and_rejects_partial_basis() {

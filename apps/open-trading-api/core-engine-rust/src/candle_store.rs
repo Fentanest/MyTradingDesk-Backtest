@@ -3791,7 +3791,14 @@ fn materialize_failure(
     merge_proof_ids(&mut state.proof_ids, &error.proof_ids);
     if state.timeframe == "D" && error.error_class == "basis_mismatch" {
         let snapshot = state.clone();
-        let _ = crate::candle_store::basis_reimport::enqueue_from_state(root, &snapshot, None);
+        if let Err(join_error) =
+            crate::candle_store::basis_reimport::enqueue_from_state(root, &snapshot, None)
+        {
+            tracing::warn!(
+                error = %join_error.to_string().chars().take(160).collect::<String>(),
+                "basis automatic reimport enqueue failed; safety net will retry"
+            );
+        }
     }
 
     let next_coverage = state.coverage_state;

@@ -2196,6 +2196,9 @@ pub async fn summary_handler(
     let cache = engine.candle_ingestion.observations.clone();
     cache.ensure(engine.clone()).await.map_err(Failure::response)?;
     let mut summary=cache.summary().map_err(Failure::response)?;
+    if crate::candle_store::basis_reimport::queue_unreadable(&engine.data_root) {
+        summary["basis_changes"]["error"] = json!("basis_reimport_queue_unreadable");
+    }
     let blocks: Vec<_> = cache.state.lock().unwrap().current.iter()
         .filter_map(|(owner, current)| current.block.clone().map(|block| (*owner, block))).collect();
     let mut visibility = crate::candle_trash::ObservationFilter::new(&engine.data_root);
@@ -2625,6 +2628,86 @@ pub(crate) fn campaign_summary_for_test(root: &str, owner: &str) -> Value {
     }
 }
 
+/// Test-only summary handler against a real EngineState for a prepared root.
+#[cfg(test)]
+pub(crate) async fn summary_handler_for_test(root: &str) -> Value {
+    crate::collection_targets::test_admit(root, &["a", "b", "005930"], &["C00", "AAPL", "MSFT"]);
+    let state = Arc::new(EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: None,
+        candle_ingestion: Arc::new(CandleIngestionService::open(root).unwrap()),
+        data_root: root.into(),
+        gateway_internal_url: "http://127.0.0.1:1".into(),
+        backtest_jobs: crate::backtester::JobStore::new(),
+    });
+    match summary_handler(axum::extract::State(state)).await {
+        Ok(Json(value)) => value,
+        Err((_, Json(value))) => value,
+    }
+}
+
+/// Write a minimal valid single-coordinate campaign checkpoint for a summary
+/// test with the supplied active state.
+#[cfg(test)]
+pub(crate) fn write_basis_summary_fixture(root: &str, kr: bool, state: &Value) {
+    let symbol = state["symbol"].as_str().unwrap_or("a");
+    std::fs::create_dir_all(Path::new(root).join("candle-store/update-campaigns")).unwrap();
+    let manifest = if kr {
+        json!([{"venue":"krx","code":symbol,"period":"D","key":format!("krx:{symbol}:D")}])
+    } else {
+        json!([{}, [{
+            "symbol":{"symbol":symbol,"exchcd":"82","exchange":"NAS","active":true,"source":[]},
+            "period":"D","tier":"Hot","daily_back_days":1,
+            "target_date":"2026-09-04","bucket_id":"D:2026-09-04"
+        }]])
+    };
+    let bytes = manifest.to_string();
+    let reference = hash(bytes.as_bytes());
+    std::fs::write(
+        Path::new(root)
+            .join("candle-store/update-campaigns")
+            .join(format!("{reference}.json")),
+        bytes,
+    )
+    .unwrap();
+    let mut v = if kr {
+        serde_json::to_value(crate::candle_store::UpdateProgress::default()).unwrap()
+    } else {
+        serde_json::to_value(crate::us_candle_store::UsUpdateState::default()).unwrap()
+    };
+    v["campaign_id"] = json!("campaign-current");
+    v["target_date"] = json!("2026-09-04");
+    v["updated_at"] = json!("2026-09-04T10:00:00+09:00");
+    v["denominator"] = json!({"frozen_at":"2026-09-04T01:00:00Z","universe_hash":"a".repeat(64),"roster_hashes":{},"listing_validity_hash":"b".repeat(64),"coordinates_hash":"c".repeat(64),"coordinates_count":1});
+    v["frozen_work_ref"] = json!(reference);
+    v["unresolved_count"] = json!(1);
+    if kr {
+        v["total"] = json!(1);
+        let key = format!("campaign-current:equity:kr:krx:{symbol}:D:D:2026-09-04");
+        let mut coordinates = serde_json::Map::new();
+        coordinates.insert(key, state.clone());
+        v["coordinates"] = Value::Object(coordinates);
+    } else {
+        v["legs_total"] = json!(1);
+        let leg = json!({"symbol":{"symbol":symbol,"exchcd":"82","exchange":"NAS","active":true,"source":[]},
+            "period":"D","tier":"Hot","daily_back_days":1,
+            "target_date":"2026-09-04","bucket_id":"D:2026-09-04"});
+        let key = format!(
+            "us:regular:{}:{}:{}",
+            symbol,
+            state["timeframe"].as_str().unwrap_or("D"),
+            state["bucket_id"].as_str().unwrap_or("D:2026-09-04")
+        );
+        let mut isolated = serde_json::Map::new();
+        isolated.insert(key, json!({"leg": leg, "state": state.clone()}));
+        v["isolated"] = Value::Object(isolated);
+    }
+    let path = Path::new(root).join("candle-store").join(if kr {"_update.json"} else {"_us_update.json"});
+    std::fs::write(path, v.to_string()).unwrap();
+}
+
 #[cfg(test)]
 mod n7s9 {
     use super::*;
@@ -2738,6 +2821,47 @@ mod n7s9 {
         assert_eq!(carried["basis_changes"]["total"], 1);
         assert_eq!(carried["basis_changes"]["items"][0]["symbol"], "a");
         assert_eq!(carried["basis_changes"]["items"][0]["detected_at"], "2026-12-15T01:00:00Z");
+        drop(state);
+
+        // C4: summary keeps cap-overflow active item visible with auto_reimport
+        // null while a budget-waiting queue item remains "reimporting".
+        let queue_path = root.0.join("candle-ingestion/basis-reimport/queue.json");
+        let mut overflow_items = serde_json::Map::new();
+        for index in 0..512u32 {
+            let symbol = format!("Z{index:05}");
+            overflow_items.insert(
+                format!("kr:krx:{symbol}:D"),
+                json!({
+                    "coordinate":format!("candle-store/krx/D/{symbol}.csv"),
+                    "market":"kr","venue":"krx","symbol":symbol,"period":"D",
+                    "start":"19850101","target":"20260904",
+                    "detected_at":"2026-12-15T01:00:00Z","state":"queued","attempts":0,
+                    "updated_at":"2026-12-15T01:00:00Z"
+                }),
+            );
+        }
+        std::fs::write(&queue_path, json!({
+            "schema_version":1,"budget_day":"2026-12-15","ls_calls_used":0,"kis_calls_used":0,
+            "items":overflow_items
+        }).to_string()).unwrap();
+        let state = engine(&root);
+        let Ok(Json(overflow)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(overflow["basis_changes"]["total"], 1);
+        assert_eq!(overflow["basis_changes"]["items"][0]["symbol"], "a");
+        assert!(overflow["basis_changes"]["items"][0]["auto_reimport"].is_null());
+        drop(state);
+        std::fs::write(&queue_path, json!({
+            "schema_version":1,"budget_day":"2026-12-15","ls_calls_used":0,"kis_calls_used":0,
+            "items":{"kr:krx:a:D": queue_item("queued")}
+        }).to_string()).unwrap();
+        let state = engine(&root);
+        let Ok(Json(budget_wait)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(budget_wait["basis_changes"]["items"][0]["auto_reimport"], "reimporting");
+        drop(state);
+        std::fs::write(&queue_path, "{corrupt").unwrap();
+        let state = engine(&root);
+        let Ok(Json(corrupt)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(corrupt["basis_changes"]["error"], "basis_reimport_queue_unreadable");
         drop(state);
     }
 

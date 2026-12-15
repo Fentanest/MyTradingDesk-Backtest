@@ -1,5 +1,6 @@
 //! Requested US period ranges; UTC midnight labels are dates, never ET instants.
 use super::*;
+use crate::candle_csv::Row;
 use crate::candle_store::period_completion::{
     bucket, bucket_membership, candle_date_in_range, candles_hash, gap_only_buckets,
     PeriodCompletion, PeriodExhaustion,
@@ -287,36 +288,48 @@ pub(super) fn verify_stored_complete(root: &str, leg: &UpdateLeg) -> Result<Vec<
     Ok(proofs.into_iter().collect())
 }
 
-// D548/D549: closed logical buckets use the shared overlap comparator. Forming
-// or unsettled buckets are excluded so normal period updates are not rejected.
-pub(super) fn mismatch_detail(
-    existing: &[Candle],
-    incoming: &[Candle],
+// D548/D549: closed logical buckets use the shared overlap comparator and the
+// same proof-response settlement boundary as D. Stored or incoming rows whose
+// proof was captured before the bucket settlement instant never trigger a hold;
+// forming rows remain healable after the bucket closes.
+pub(super) fn mismatch_rows(
+    root: &str,
+    existing: &[Row],
+    incoming: &[Row],
     period: &str,
-    now_ts: i64,
-) -> Option<(String, f64, f64)> {
-    let old: BTreeMap<_, _> = existing
-        .iter()
-        .filter(|c| !crate::us_candle_store::is_unsettled_daily_bar(c.ts, period, now_ts))
-        .filter_map(|c| bucket(c, period).map(|b| (b, c.close)))
-        .collect();
-    for c in incoming {
-        if crate::us_candle_store::is_unsettled_daily_bar(c.ts, period, now_ts) {
+) -> Result<Option<(String, f64, f64)>> {
+    let usable = |row: &Row| {
+        row.source == "ls"
+            && row.price_basis == "adjusted"
+            && !row.proof_id.is_empty()
+    };
+    let mut cache = BTreeMap::new();
+    let mut old: BTreeMap<String, f64> = BTreeMap::new();
+    for row in existing.iter().filter(|row| usable(row)) {
+        if !crate::candle_wal::us_row_settled(root, row, period, &mut cache)? {
             continue;
         }
-        let Some(b) = bucket(c, period) else { continue };
-        if let Some(previous) = old.get(&b) {
+        if let Some(bucket) = bucket(&row.candle, period) {
+            old.insert(bucket, row.candle.close);
+        }
+    }
+    for row in incoming.iter().filter(|row| usable(row)) {
+        if !crate::candle_wal::us_row_settled(root, row, period, &mut cache)? {
+            continue;
+        }
+        let Some(bucket) = bucket(&row.candle, period) else { continue };
+        if let Some(previous) = old.get(&bucket) {
             if crate::candle_wal::adjusted_price_overlap_differs(
                 "candle-store/us/",
                 period,
                 *previous,
-                c.close,
+                row.candle.close,
             ) {
-                return Some((b, *previous, c.close));
+                return Ok(Some((bucket, *previous, row.candle.close)));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 pub(super) fn mismatch_error(detail: (String, f64, f64)) -> anyhow::Error {
@@ -360,10 +373,8 @@ pub(super) async fn collect(
     budget.spend_calls(meter.load(Ordering::Relaxed));
     let (fetch, _) = fetched?;
     let bars = to_store_candles(&fetch.candles);
-    let existing = read_range(&state.data_root, period, &sym.symbol, None, None);
-    if let Some(detail) = mismatch_detail(&existing, &bars, period, chrono::Utc::now().timestamp()) {
-        return Err(mismatch_error(detail));
-    }
+    // write_period performs the proof-settled logical-bucket comparison after
+    // attribution, so forming rows cannot become false basis mismatches later.
     let write = write_period(&state.data_root, &sym.symbol, period, &bars, false);
     let stored_rows = if bars.is_empty() || fetch.truncated {
         // Preserve partial rows without awarding the enclosing attempt a
@@ -395,12 +406,26 @@ pub(super) fn check_supplement(root: &str, leg: &UpdateLeg, incoming: &[Candle])
                 .any(|c| bucket(c, &leg.period).is_some_and(|b| old.contains(&b))),
             "recovery_conflict: KIS price basis overlap missing or changed"
         );
-        if let Some(detail) = mismatch_detail(
-            &stored,
-            incoming,
-            &leg.period,
-            chrono::Utc::now().timestamp(),
-        ) {
+        let path = crate::us_candle_store::leg_collection_csv_path(root, leg)
+            .context("supplement coordinate path unavailable")?;
+        let old_rows = crate::candle_csv::read(&path)?;
+        let synthetic: Vec<Row> = incoming
+            .iter()
+            .filter_map(|candle| {
+                let key = bucket(candle, &leg.period)?;
+                let template = old_rows.iter().find(|row| {
+                    bucket(&row.candle, &leg.period).as_deref() == Some(key.as_str())
+                        && row.source == "ls"
+                        && row.price_basis == "adjusted"
+                        && !row.proof_id.is_empty()
+                })?;
+                let mut row = template.clone();
+                row.candle = *candle;
+                row.seal();
+                Some(row)
+            })
+            .collect();
+        if let Some(detail) = mismatch_rows(root, &old_rows, &synthetic, &leg.period)? {
             return Err(mismatch_error(detail));
         }
     }

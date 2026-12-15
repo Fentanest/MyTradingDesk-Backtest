@@ -1168,11 +1168,18 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                         .security_key
                         .as_deref()
                         .or(leg.symbol.security_key.as_deref());
-                    let _ = crate::candle_store::basis_reimport::enqueue_from_state(
-                        root,
-                        &item.state,
-                        key,
-                    );
+                    if let Err(error) =
+                        crate::candle_store::basis_reimport::enqueue_from_state(
+                            root,
+                            &item.state,
+                            key,
+                        )
+                    {
+                        tracing::warn!(
+                            error = %error.to_string().chars().take(160).collect::<String>(),
+                            "basis automatic reimport enqueue failed; safety net will retry"
+                        );
+                    }
                 }
                 st.failed_legs.push(id.clone());
                 if error.kind == ErrorKind::Global {
@@ -4636,11 +4643,16 @@ mod tests {
         let _ = server.await;
     }
 
+    fn bt154_enable_us_collection() {
+        std::env::set_var("US_CANDLE_UPDATE_ENABLED", "true");
+    }
+
     #[tokio::test]
     async fn bt154_d548_us_daily_one_percent_change_auto_reimports_and_clears_list() {
         let root_dir = root("bt154-us-d-auto");
         let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
+        bt154_enable_us_collection();
         crate::collection_targets::test_admit(&root, &[], &["C00"]);
         crate::provider_bad_rows::tests::initialize(&root);
         let catalog = Path::new(&root).join("shared/catalog/us/symbols.json");
@@ -4711,13 +4723,16 @@ mod tests {
         let _ = server.await;
     }
 
-    async fn bt154_seed_us_daily_mismatch(root: &str, label: &str) -> (
+    async fn bt154_seed_us_daily_mismatch_with_state(root: &str, label: &str) -> (
         std::sync::Arc<EngineState>,
         std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
         std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
         tokio::task::JoinHandle<()>,
+        UsUpdateState,
+        UpdateLeg,
     ) {
         let _ = label;
+        bt154_enable_us_collection();
         crate::collection_targets::test_admit(root, &[], &["C00"]);
         crate::provider_bad_rows::tests::initialize(root);
         let catalog = Path::new(root).join("shared/catalog/us/symbols.json");
@@ -4744,6 +4759,16 @@ mod tests {
             bt154_run_production(root, &engine, &mut st, &l).await,
             Disposition::Settled(false)
         );
+        (engine, rows, seen, server, st, l)
+    }
+
+    async fn bt154_seed_us_daily_mismatch(root: &str, label: &str) -> (
+        std::sync::Arc<EngineState>,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (engine, rows, seen, server, _, _) = bt154_seed_us_daily_mismatch_with_state(root, label).await;
         (engine, rows, seen, server)
     }
 
@@ -4861,6 +4886,49 @@ mod tests {
         assert_eq!(after["items"]["us:us:C00:D"]["attempts"], 0);
         assert_eq!(after["items"]["us:us:C00:D"]["state"], "queued");
         assert_eq!(seen.lock().unwrap().len(), calls_before);
+        let waiting = crate::basis_change::load_active_changes(&root);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].auto_reimport.as_deref(), Some("reimporting"),
+            "budget-waiting item stays visible as automatic reimport in progress");
+        let summary_dir = crate::test_temp::TestTempDir::new("bt154-budget-summary");
+        let summary_root = summary_dir.to_str().unwrap();
+        let mut us_state = UpdateCoordinateState {
+            campaign_id: "campaign-current".into(),
+            asset: "equity".into(),
+            market: "us".into(),
+            venue: "regular".into(),
+            symbol: "C00".into(),
+            timeframe: "D".into(),
+            bucket_id: "D:2026-09-04".into(),
+            basis_change: Some(crate::basis_change::BasisChange {
+                detected_at: "2026-12-15T03:00:00Z".into(),
+                reference_bucket: Some("2026-09-04".into()),
+                ratio: Some(0.99),
+                issue_kind: Some("basis_other".into()),
+            }),
+            last_error_class: "basis_mismatch".into(),
+            last_error: "basis_mismatch: LS adjusted-price overlap close differs".into(),
+            coverage_state: Coverage::MissingRetryable,
+            execution_state: Execution::Settled,
+            resolved_at: None,
+            was_isolated: true,
+            ..Default::default()
+        };
+        us_state.asset = "equity".into();
+        crate::ingestion_observability::write_basis_summary_fixture(
+            summary_root,
+            false,
+            &serde_json::to_value(&us_state).unwrap(),
+        );
+        let summary_queue_path =
+            Path::new(summary_root).join("candle-ingestion/basis-reimport/queue.json");
+        std::fs::create_dir_all(summary_queue_path.parent().unwrap()).unwrap();
+        std::fs::write(&summary_queue_path, serde_json::to_string_pretty(&after).unwrap()).unwrap();
+        let summary = crate::ingestion_observability::summary_handler_for_test(summary_root).await;
+        let item = &summary["basis_changes"]["items"][0];
+        assert_eq!(summary["basis_changes"]["total"], 1, "{summary}");
+        assert_eq!(item["symbol"], "C00", "{summary}");
+        assert_eq!(item["auto_reimport"], "reimporting", "budget wait: automatic reimport in progress: {summary}");
         assert_eq!(
             std::fs::read(Path::new(&root).join("candle-store/_us_update.json")).unwrap(),
             before_progress,
@@ -4891,6 +4959,7 @@ mod tests {
                 last_error: None,
                 updated_at: "2026-12-15T03:00:00Z".into(),
                 reserved_calls: 0,
+                episode_id: crate::candle_wal::tx_id(),
             },
         );
         // reconcile removes entries without active checkpoint markers, so write
@@ -4905,7 +4974,9 @@ mod tests {
             bucket_id: "D:2026-09-04".into(),
             basis_change: Some(crate::basis_change::BasisChange {
                 detected_at: "2026-12-15T03:00:00Z".into(),
-                ..Default::default()
+                reference_bucket: Some("2026-09-04".into()),
+                ratio: Some(0.99),
+                issue_kind: Some("basis_other".into()),
             }),
             last_error_class: "basis_mismatch".into(),
             coverage_state: Coverage::MissingRetryable,
@@ -4937,7 +5008,144 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bt154_repro_us_monthly_overlap_scale_change_is_not_basis_mismatch() {
+    async fn bt154_d548_campaign_checkpoint_does_not_resurrect_settled_basis() {
+        let root_dir = root("bt154-us-d-campaign-race");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let (engine, rows, seen, server, mut st, l) =
+            bt154_seed_us_daily_mismatch_with_state(&root, "campaign-race").await;
+        *rows.lock().unwrap() = vec![
+            bt154_row("20260903", 99.0),
+            bt154_row("20260904", 99.0),
+        ];
+        let path = Path::new(&root).join("candle-store/us/D/C00.csv");
+        // Real running campaign owns the gate; automatic apply/settle must wait
+        // without consuming an attempt or making provider calls.
+        let campaign = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
+        let calls_before = seen.lock().unwrap().len();
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(&engine, Utc::now())
+                .await
+                .unwrap(),
+            0
+        );
+        let q = bt154_queue_json(&root);
+        assert_eq!(q["items"]["us:us:C00:D"]["attempts"], 0);
+        assert_eq!(q["items"]["us:us:C00:D"]["state"], "queued");
+        assert_eq!(seen.lock().unwrap().len(), calls_before);
+        assert_eq!(
+            crate::candle_csv::read(&path)
+                .unwrap()
+                .iter()
+                .map(|r| r.candle.close)
+                .collect::<Vec<_>>(),
+            vec![100.0, 100.0]
+        );
+        // Simulate the campaign's next normal checkpoint write while active.
+        persist(&root, &mut st, &mut RunBudget::new(20)).unwrap();
+        assert_eq!(crate::basis_change::load_active_changes(&root).len(), 1);
+        drop(campaign);
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(&engine, Utc::now())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            crate::candle_csv::read(&path)
+                .unwrap()
+                .iter()
+                .map(|r| r.candle.close)
+                .collect::<Vec<_>>(),
+            vec![99.0, 99.0]
+        );
+        assert!(crate::basis_change::load_active_changes(&root).is_empty());
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn bt154_d548_same_coordinate_second_detection_gets_new_run_and_replaces_again() {
+        let root_dir = root("bt154-us-d-second");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let (engine, rows, _seen, server, _st, _l) =
+            bt154_seed_us_daily_mismatch_with_state(&root, "second").await;
+        let path = Path::new(&root).join("candle-store/us/D/C00.csv");
+        *rows.lock().unwrap() = vec![
+            bt154_row("20260903", 99.0),
+            bt154_row("20260904", 99.0),
+        ];
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(&engine, Utc::now())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            crate::candle_csv::read(&path)
+                .unwrap()
+                .iter()
+                .map(|r| r.candle.close)
+                .collect::<Vec<_>>(),
+            vec![99.0, 99.0]
+        );
+        let parent = crate::candle_store::kis_reimport::operator::parent(Path::new(&root)).unwrap();
+        let mut first_runs: Vec<String> = std::fs::read_dir(&parent)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        first_runs.sort();
+        assert_eq!(first_runs.len(), 1, "{first_runs:?}");
+
+        // New basis change on the same coordinate (98) is a fresh episode.
+        let l2 = leg(0);
+        let mut st2 = state();
+        *rows.lock().unwrap() = vec![bt154_row("20260904", 98.0)];
+        assert_eq!(
+            bt154_run_production(&root, &engine, &mut st2, &l2).await,
+            Disposition::Settled(false)
+        );
+        let q = bt154_queue_json(&root);
+        assert_eq!(q["items"]["us:us:C00:D"]["state"], "queued");
+        assert!(!q["items"]["us:us:C00:D"]["episode_id"].as_str().unwrap_or("").is_empty());
+        *rows.lock().unwrap() = vec![
+            bt154_row("20260903", 98.0),
+            bt154_row("20260904", 98.0),
+        ];
+        assert_eq!(
+            crate::candle_store::basis_reimport::process_once_at(&engine, Utc::now())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            crate::candle_csv::read(&path)
+                .unwrap()
+                .iter()
+                .map(|r| r.candle.close)
+                .collect::<Vec<_>>(),
+            vec![98.0, 98.0],
+            "second episode must replace again with a fresh U10 run"
+        );
+        assert!(crate::basis_change::load_active_changes(&root).is_empty());
+        let mut all_runs: Vec<String> = std::fs::read_dir(&parent)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        all_runs.sort();
+        assert_eq!(all_runs.len(), 2, "{all_runs:?}");
+        assert_ne!(all_runs[0], all_runs[1]);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn bt154_d549_us_monthly_overlap_scale_change_is_basis_mismatch_hold() {
         let root_dir = root("bt154-us-m");
         let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -5072,17 +5280,59 @@ mod bt156_tests {
         let ls = crate::ls_rest::LsAuth::test_fixture_at(&url);
         let staging = base.join("kis-reimport");
         std::fs::create_dir_all(&staging).unwrap();
+        let raw_coordinate = Coordinate {
+            venue: "us".into(),
+            period: "D".into(),
+            code: "C00".into(),
+            start: "20260901".into(),
+            target: "20260904".into(),
+            path: None,
+        };
+        // Screen/Go requests carry no path. The server resolves by-id from
+        // (venue, code, period, range) and rejects unsafe or mismatched paths.
+        let resolved = crate::candle_store::kis_reimport::operator::resolve_requested_coordinate(
+            &root,
+            raw_coordinate.clone(),
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(resolved.path.as_deref(), Some(rel.as_str()));
+        let one_min = crate::candle_store::kis_reimport::resolve_coordinate_path(
+            &root, "us", "1m", "C00", "20260901", "20260904", None,
+        )
+        .unwrap();
+        assert_eq!(one_min, format!("candle-store/us/by-id/1m/{}.csv", key.as_str()));
+        let mut raw_one_min = raw_coordinate.clone();
+        raw_one_min.period = "1m".into();
+        let resolved_one_min =
+            crate::candle_store::kis_reimport::operator::resolve_requested_coordinate(
+                &root,
+                raw_one_min,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(resolved_one_min.path.as_deref(), Some(one_min.as_str()));
+        for bad in [
+            "/etc/passwd".to_string(),
+            format!("candle-store/us/by-id/D/../D/{}.csv", key.as_str()),
+            "candle-store/us/D/C01.csv".to_string(),
+        ] {
+            let mut coordinate = raw_coordinate.clone();
+            coordinate.path = Some(bad);
+            assert!(
+                crate::candle_store::kis_reimport::operator::resolve_requested_coordinate(
+                    &root,
+                    coordinate,
+                    Utc::now(),
+                )
+                .is_err(),
+                "unsafe or mismatched request path must be rejected"
+            );
+        }
         let spec = RunSpec {
             run_id: "byid-u10-d".into(),
             code_version: "bt154-test".into(),
-            coordinates: vec![Coordinate {
-                venue: "us".into(),
-                period: "D".into(),
-                code: "C00".into(),
-                start: "20260901".into(),
-                target: "20260904".into(),
-                path: Some(rel.clone()),
-            }],
+            coordinates: vec![resolved],
             row_exception_approval: None,
             badrow_policy: None,
         };
@@ -5103,6 +5353,19 @@ mod bt156_tests {
             candidate.failure_detail
         );
         assert_eq!(candidate.coordinate.path(), rel);
+        // Automatic apply shares the same maintenance exclusion as manual U10.
+        let campaign = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
+        let error = crate::candle_store::kis_reimport::operator::auto_apply(
+            &root,
+            "byid-u10-d",
+            &spec,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "reimport_writer_busy");
+        assert_eq!(crate::candle_csv::read(&by_id_path).unwrap().iter().map(|r| r.candle.close).collect::<Vec<_>>(), vec![100.0, 100.0]);
+        drop(campaign);
         let receipt = crate::candle_store::kis_reimport::apply_coordinate(
             &staging,
             Path::new(&root),
