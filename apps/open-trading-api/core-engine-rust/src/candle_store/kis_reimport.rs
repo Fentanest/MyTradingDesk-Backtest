@@ -38,6 +38,10 @@ pub(crate) struct Coordinate {
     /// Inclusive YYYYMMDD, resolved by the caller to the last confirmed period.
     /// This function does not authorize a forming period as confirmed.
     pub target: String,
+    /// Physical canonical CSV path (US by-id coordinates); absent keeps the
+    /// historical derived legacy path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 impl Coordinate {
@@ -57,7 +61,10 @@ impl Coordinate {
             || (self.venue == "index/krx" && self.period == "D"
                 && crate::candle_ingestion_fetch::kis_index_code(&self.code).is_ok())
     }
-    fn path(&self) -> String {
+    pub(crate) fn path(&self) -> String {
+        if let Some(path) = &self.path {
+            return path.clone();
+        }
         format!(
             "candle-store/{}/{}/{}.csv",
             self.venue, self.period, self.code
@@ -75,6 +82,98 @@ impl Coordinate {
     fn cursor(&self) -> Result<Cursor> {
         if self.is_us() { ls_pages::cursor(self) } else { kis_pages::reimport_cursor(&self.task(), &self.start, &self.target) }
     }
+}
+
+/// Server-owned canonical physical CSV path for a coordinate. US by-id stores
+/// are resolved here from (period, code, request range); request-supplied paths
+/// are only ever compared against this result, never trusted directly.
+pub(crate) fn resolve_coordinate_path(
+    root: &str,
+    venue: &str,
+    period: &str,
+    code: &str,
+    start: &str,
+    target: &str,
+    security_key: Option<&str>,
+) -> Result<String> {
+    let legacy = format!("candle-store/{venue}/{period}/{code}.csv");
+    if venue == "us" {
+        use crate::us_ticker_identity::coords;
+        return match coords::detect_layout(root)? {
+            coords::UsStoreLayout::ByIdV1 { .. } => {
+                let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| Path::new(root).to_path_buf());
+                let root_str = canonical.to_str().context("non-UTF8 root")?;
+                let path = if let Some(raw) = security_key {
+                    let key: crate::us_ticker_identity::UsSecurityKey = raw.parse()?;
+                    coords::by_id_csv_path(root_str, period, &key)?
+                } else {
+                    let start_date = NaiveDate::parse_from_str(start, "%Y%m%d")
+                        .context("invalid US reimport start date")?;
+                    let end_date = NaiveDate::parse_from_str(target, "%Y%m%d")
+                        .context("invalid US reimport target date")?;
+                    crate::us_candle_store::collection_csv_path(
+                        root_str, period, code, None, start_date, end_date,
+                    )
+                    .context("US by-id coordinate path unresolved")?
+                };
+                relative_store_path(&canonical, &path)
+            }
+            coords::UsStoreLayout::LegacyV0 | coords::UsStoreLayout::Empty => Ok(legacy),
+        };
+    }
+    if venue == "index/krx" {
+        return Ok(legacy);
+    }
+    ensure!(
+        matches!(venue, "krx" | "nxt" | "unified"),
+        "unsupported reimport coordinate venue: {venue}"
+    );
+    Ok(legacy)
+}
+
+pub(crate) fn is_safe_relative_store_path(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.contains('\\')
+        && raw.starts_with("candle-store/")
+        && !Path::new(raw).is_absolute()
+        && Path::new(raw)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+fn relative_store_path(root: &Path, path: &Path) -> Result<String> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| anyhow::anyhow!("coordinate path outside store"))?;
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    ensure!(is_safe_relative_store_path(&rel), "unsafe coordinate path");
+    Ok(rel)
+}
+
+pub(crate) fn validate_coordinate_path(root: &str, c: &Coordinate) -> Result<()> {
+    let expected = resolve_coordinate_path(
+        root,
+        &c.venue,
+        &c.period,
+        &c.code,
+        &c.start,
+        &c.target,
+        None,
+    )?;
+    match c.path.as_deref() {
+        Some(raw) => {
+            ensure!(is_safe_relative_store_path(raw), "unsafe coordinate path");
+            ensure!(raw == expected, "coordinate path mismatch");
+        }
+        None => {
+            let legacy = format!("candle-store/{}/{}/{}.csv", c.venue, c.period, c.code);
+            ensure!(
+                c.venue != "us" || expected == legacy,
+                "US by-id coordinate path must be resolved by server"
+            );
+        }
+    }
+    Ok(())
 }
 
 const DAILY_ONLY: &str = "reimport_daily_only: W/M/Y는 U30 삭제 후 정상 수집 대상입니다";
@@ -763,6 +862,19 @@ pub(crate) async fn collect(staging_parent: &Path, canonical_root: &Path, gatewa
         Some(crate::ls_rest::LsAuth::from_env(reqwest::Client::new()).context("LS ingestion principal unavailable")?)
     } else { None };
     collect_sources(staging_parent, canonical_root, gateway_url, spec, ls.as_ref()).await
+}
+
+/// Same U10 engine with the caller-owned LS principal (automatic queue reuse).
+pub(crate) async fn collect_with_ls(
+    staging_parent: &Path,
+    canonical_root: &Path,
+    gateway_url: &str,
+    spec: &RunSpec,
+    ls: Option<&crate::ls_rest::LsAuth>,
+) -> Result<Manifest> {
+    require_daily(&spec.coordinates)?;
+    require_targets(canonical_root, &spec.coordinates)?;
+    collect_sources(staging_parent, canonical_root, gateway_url, spec, ls).await
 }
 
 // Private engine retained for historical artifact/recovery regression fixtures.

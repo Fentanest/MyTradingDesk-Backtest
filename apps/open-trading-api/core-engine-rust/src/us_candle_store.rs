@@ -1092,9 +1092,7 @@ async fn merge_write_impl<'a>(
                     let stored = period_completion::membership(&old, period);
                     let incoming = period_completion::membership(new, period);
                     anyhow::ensure!(
-                        old.is_empty()
-                            || (!stored.is_disjoint(&incoming)
-                                && !period_completion::mismatch(&old, new, period)),
+                        old.is_empty() || !stored.is_disjoint(&incoming),
                         "recovery_conflict: KIS price basis overlap missing or changed"
                     );
                 }
@@ -1102,6 +1100,12 @@ async fn merge_write_impl<'a>(
             }
         },
         |permit, rows| {
+            if missing_only && matches!(period, "W" | "M" | "Y") {
+                let old = crate::candle_csv::read(&path)?;
+                if let Some(detail) = period_completion::mismatch_rows(data_root, &old, &rows, period)? {
+                    return Err(period_completion::mismatch_error(detail));
+                }
+            }
             crate::candle_wal::merge_runtime(
                 permit,
                 data_root,
@@ -1147,11 +1151,6 @@ async fn write_period(
             period_completion::membership(&existing, period).is_subset(&replaced),
             "recovery_conflict: rebase would drop stored buckets"
         );
-    } else {
-        anyhow::ensure!(
-            !period_completion::mismatch(&existing, bars, period),
-            "recovery_conflict: concurrent price basis change"
-        );
     }
     crate::candle_integrity::validate_or_quarantine(
         root,
@@ -1161,6 +1160,11 @@ async fn write_period(
     )?;
     let coordinate = crate::candle_wal::coordinate(root, &path)?;
     let mut attributed = crate::candle_provenance::attribute(root, &coordinate, bars, period)?;
+    if !replace {
+        if let Some(detail) = period_completion::mismatch_rows(root, &old, &attributed, period)? {
+            return Err(period_completion::mismatch_error(detail));
+        }
+    }
     if replace { attributed.extend(protected);attributed.sort_by_key(|r|r.candle.ts);attributed.dedup_by_key(|r|r.candle.ts); }
     if attributed.is_empty() && !bad_buckets.is_empty() {return Ok(old.len());}
     let count=crate::candle_wal::merge_runtime(
@@ -12362,13 +12366,41 @@ fn scrub_retired_update(root: &str, st: &mut UsUpdateState) -> Result<()> {
 /// Reimport invalidates one physical period, preserving other symbols/periods.
 /// The caller holds maintenance admission and a durable reset receipt/backup.
 pub(crate) fn reset_coordinate(root: &str, coordinate: &str) -> Result<()> {
+    reset_coordinate_impl(root, coordinate, false)
+}
+
+/// BT #150: period reset keeps a previously detected basis change visible with
+/// the existing `period_reset_receiving` marker until explicit reception
+/// finishes. U10 settlement still clears it immediately via `reset_coordinate`.
+pub(crate) fn reset_coordinate_preserving_basis(root: &str, coordinate: &str) -> Result<()> {
+    reset_coordinate_impl(root, coordinate, true)
+}
+
+fn reset_coordinate_impl(root: &str, coordinate: &str, preserve_basis: bool) -> Result<()> {
     crate::candle_trash::validate_coordinate(coordinate)?;
     anyhow::ensure!(coordinate.starts_with("candle-store/us/"),"US reset coordinate required");
+    let target = Path::new(root).join(coordinate);
     let parts:Vec<_>=coordinate.split('/').collect();
-    let (symbol,period)=(parts[3].trim_end_matches(".csv"),parts[2]);
+    let (symbol,period,by_id)=match parts.as_slice() {
+        ["candle-store","us","by-id",period,file] => {
+            let key = file.trim_end_matches(".csv").parse::<crate::us_ticker_identity::UsSecurityKey>()?;
+            let symbol = key.symbol().ok_or_else(|| anyhow::anyhow!("US reset by-id symbol unavailable"))?;
+            (symbol,*period,true)
+        }
+        ["candle-store","us",period,file] => (file.trim_end_matches(".csv").to_string(),*period,false),
+        _ => return Err(anyhow::anyhow!("US reset coordinate required")),
+    };
+    let leg_symbol = symbol.clone();
+    let matches = |item: &incremental::Isolation| {
+        if leg_collection_csv_path(root, &item.leg).is_some_and(|path| path == target) {
+            return true;
+        }
+        !by_id && item.leg.symbol.symbol == leg_symbol && item.leg.period == period
+    };
     let keep=|key:&str| {
         let p:Vec<_>=key.split(':').collect();
-        !matches!(p.as_slice(),["us",s,t] | ["us","regular",s,t,_] | [s,t] if *s==symbol && *t==period)
+        !(matches!(p.as_slice(),["us",s,t] | ["us","regular",s,t,_] | [s,t] if *s==leg_symbol && *t==period)
+            || (p.len()==6 && p[0]=="us" && p[1]=="regular" && p[2]==leg_symbol && p[4]==period))
     };
     if progress_path(root).try_exists()? { let _:UsProgress=serde_json::from_slice(&std::fs::read(progress_path(root))?)?; }
     if completion_snapshot_path(root).try_exists()? {read_completion_snapshot(&completion_snapshot_path(root))?;}
@@ -12391,8 +12423,43 @@ pub(crate) fn reset_coordinate(root: &str, coordinate: &str) -> Result<()> {
     for periods in [false,true] {
         if !native_update_path(root,periods).try_exists()? {continue;}
         let mut st=checked_update_state(root,periods)?;
-        st.isolated.retain(|_,i|!(i.leg.symbol.symbol==symbol && i.leg.period==period));
-        if st.inflight.as_ref().is_some_and(|i|i.leg.symbol.symbol==symbol && i.leg.period==period) {st.inflight=None;}
+        // Preserve only active basis-change entries through period-reset
+        // reception; U10 and ordinary resets remove the coordinate as before.
+        let preserved: Vec<(String, incremental::Isolation)> = if preserve_basis {
+            st.isolated
+                .iter()
+                .filter(|(_, item)| {
+                    matches(item)
+                        && (item.state.basis_change.is_some()
+                            || item.state.last_error_class == "basis_mismatch")
+                })
+                .map(|(key, item)| (key.clone(), item.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        st.isolated.retain(|_,i|!matches(i));
+        if st.inflight.as_ref().is_some_and(matches) {st.inflight=None;}
+        for (key, mut item) in preserved {
+            if item.state.basis_change.is_none() {
+                let detected_at = if item.state.last_seen_at.is_empty() {
+                    item.state.first_seen_at.clone()
+                } else {
+                    item.state.last_seen_at.clone()
+                };
+                item.state.basis_change = Some(crate::basis_change::BasisChange {
+                    detected_at,
+                    ..Default::default()
+                });
+            }
+            item.state.last_error_class = "period_reset_receiving".into();
+            item.state.coverage_state = crate::candle_store::UpdateCoverageState::MissingRetryable;
+            item.state.execution_state = crate::candle_store::UpdateExecutionState::Settled;
+            item.state.resolved_at = None;
+            item.state.next_retry_at = None;
+            item.state.was_isolated = true;
+            st.isolated.insert(key, item);
+        }
         st.period_exhausted.retain(|k,_|keep(k));st.journal.settled.retain(|k,_|keep(k));st.failed_legs.retain(|k|keep(k));
         if period=="D" {st.daily_retries.retain(|r|r.symbol!=symbol);st.daily_no_trade_skips.retain(|k|!k.starts_with(&format!("{symbol}:")));}
         if !keep(&st.current) {st.current.clear();}
@@ -12406,10 +12473,53 @@ pub(crate) fn reset_coordinate(root: &str, coordinate: &str) -> Result<()> {
             if let Some(d)=&mut st.denominator {d.coordinates_count=legs.len();d.coordinates_hash=crate::calendar_contract::hash(&serde_json::to_vec(&legs)?);}
             st.next_leg=0;parallel_update::project(&mut st,&legs);
         }
-        parallel_update::retire_coordinate_journals(root,&st,symbol,Some(period))?;
+        parallel_update::retire_coordinate_journals(root,&st,&symbol,Some(period))?;
         crate::backfill_util::write_atomic(&native_update_path(root,periods),&serde_json::to_string(&st)?)?;
     }
     Ok(())
+}
+
+/// BT #150: clear the preserved basis-change row when period-reset reception
+/// finishes. Other isolated failures are untouched.
+pub(crate) fn finish_period_reset(root: &str, coordinate: &str) -> Result<()> {
+    crate::candle_trash::checkpoint_scope(|| {
+        let parts: Vec<_> = coordinate.split('/').collect();
+        let period = match parts.as_slice() {
+            ["candle-store", "us", "by-id", period, _] => *period,
+            ["candle-store", "us", period, _] => *period,
+            _ => return Ok(()),
+        };
+        let periods = matches!(period, "W" | "M" | "Y");
+        if !native_update_path(root, periods).try_exists()? {
+            return Ok(());
+        }
+        let target = Path::new(root).join(coordinate);
+        let (symbol, by_id) = match parts.as_slice() {
+            ["candle-store", "us", "by-id", _, file] => (file.trim_end_matches(".csv"), true),
+            ["candle-store", "us", _, file] => (file.trim_end_matches(".csv"), false),
+            _ => return Ok(()),
+        };
+        let mut st = checked_update_state(root, periods)?;
+        let before = st.isolated.len();
+        st.isolated.retain(|_, item| {
+            let matching = leg_collection_csv_path(root, &item.leg)
+                .is_some_and(|path| path == target)
+                || (!by_id
+                    && item.leg.symbol.symbol == symbol
+                    && item.leg.period == period);
+            !(matching
+                && (item.state.basis_change.is_some()
+                    || item.state.last_error_class == "period_reset_receiving"))
+        });
+        if st.isolated.len() != before {
+            parallel_update::sync_isolated_summary(&mut st);
+            crate::backfill_util::write_atomic(
+                &native_update_path(root, periods),
+                &serde_json::to_string(&st)?,
+            )?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn retire_coordinate(root: &str, coordinate: &str) -> Result<()> {
@@ -12590,5 +12700,148 @@ mod bt137_tests {
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             server.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod bt154_us_reset_tests {
+    use super::*;
+    use crate::candle_store::UpdateCoordinateState;
+
+    fn us_leg(symbol: &str, security_key: Option<String>) -> UpdateLeg {
+        let key_str = security_key.clone();
+        UpdateLeg {
+            symbol: UsSymbol {
+                security_key: key_str,
+                symbol: symbol.into(),
+                exchcd: "82".into(),
+                exchange: "NAS".into(),
+                active: true,
+                source: vec!["fixture".into()],
+                extra: Default::default(),
+            },
+            period: "D".into(),
+            security_key,
+            tier: UpdateTier::Cold,
+            daily_back_days: 30,
+            target_date: "2026-09-04".into(),
+            bucket_id: "2026-09-04".into(),
+            completion: None,
+        }
+    }
+
+    fn write_basis_isolated(root: &str, leg: UpdateLeg) -> String {
+        let id = incremental::key(&leg);
+        let item = incremental::Isolation {
+            leg,
+            state: UpdateCoordinateState {
+                market: "us".into(),
+                venue: "regular".into(),
+                symbol: "C00".into(),
+                timeframe: "D".into(),
+                bucket_id: "2026-09-04".into(),
+                basis_change: Some(crate::basis_change::BasisChange {
+                    detected_at: "2026-09-04T01:00:00Z".into(),
+                    reference_bucket: Some("2026-09-04".into()),
+                    ratio: Some(0.99),
+                    issue_kind: Some("basis_other".into()),
+                }),
+                last_error_class: "basis_mismatch".into(),
+                last_error: "basis_mismatch: LS adjusted-price overlap close differs".into(),
+                coverage_state: crate::candle_store::UpdateCoverageState::MissingRetryable,
+                execution_state: crate::candle_store::UpdateExecutionState::Settled,
+                resolved_at: None,
+                was_isolated: true,
+                ..Default::default()
+            },
+            due: None,
+            denominator: None,
+            supply_windows: Vec::new(),
+            busy_retry_count: 0,
+            busy_provider_error: None,
+            busy_provider_retry_at: None,
+            policy_retired_execution: None,
+            minute_resume: None,
+        };
+        let mut st = UsUpdateState::default();
+        st.isolated.insert(id.clone(), item);
+        crate::backfill_util::write_atomic(
+            &native_update_path(root, false),
+            &serde_json::to_string(&st).unwrap(),
+        )
+        .unwrap();
+        id
+    }
+
+    fn load_us_state(root: &str) -> UsUpdateState {
+        parallel_update::load(root, false).unwrap()
+    }
+
+    #[test]
+    fn bt150_us_period_reset_preserves_basis_until_finish_and_u10_reset_clears() {
+        let dir = crate::test_temp::TestTempDir::new("bt150-us-reset");
+        let root = dir.to_str().unwrap();
+        let _owner = crate::series_ledger_store::test_owner(root);
+        let coordinate = "candle-store/us/D/C00.csv";
+        let id = write_basis_isolated(root, us_leg("C00", None));
+        assert_eq!(crate::basis_change::load_active_changes(root).len(), 1);
+
+        reset_coordinate_preserving_basis(root, coordinate).unwrap();
+        let after = load_us_state(root);
+        let held = &after.isolated[&id];
+        assert_eq!(held.state.last_error_class, "period_reset_receiving");
+        assert_eq!(
+            held.state.basis_change.as_ref().unwrap().detected_at,
+            "2026-09-04T01:00:00Z"
+        );
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active.len(), 1);
+        assert!(active[0].receiving);
+
+        finish_period_reset(root, coordinate).unwrap();
+        let cleared = load_us_state(root);
+        assert!(!cleared.isolated.contains_key(&id));
+        assert!(crate::basis_change::load_active_changes(root).is_empty());
+
+        // U10 settlement uses the non-preserving reset and clears immediately.
+        let id = write_basis_isolated(root, us_leg("C00", None));
+        reset_coordinate(root, coordinate).unwrap();
+        let cleared = load_us_state(root);
+        assert!(!cleared.isolated.contains_key(&id));
+        assert!(crate::basis_change::load_active_changes(root).is_empty());
+    }
+
+    #[test]
+    fn bt150_reset_coordinate_resolves_by_id_key_and_finish_clears_preserved_basis() {
+        let dir = crate::test_temp::TestTempDir::new("bt150-us-reset-byid");
+        let root = dir.to_str().unwrap();
+        let _owner = crate::series_ledger_store::test_owner(root);
+        crate::us_ticker_identity::coords::initialize_by_id_layout(root, "generation-1").unwrap();
+        let key = crate::us_ticker_identity::UsSecurityKey::issue(
+            "C00",
+            "NAS",
+            Some("0000000001"),
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        let coordinate = format!("candle-store/us/by-id/D/{}.csv", key.as_str());
+        let id = write_basis_isolated(root, us_leg("C00", Some(key.as_str().to_string())));
+        reset_coordinate_preserving_basis(root, &coordinate).unwrap();
+        let after = load_us_state(root);
+        assert!(
+            after.isolated.contains_key(&id),
+            "by-id key must resolve to symbol C00 for period-reset preservation: {:?}",
+            after.isolated.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            after.isolated[&id].state.last_error_class,
+            "period_reset_receiving"
+        );
+        finish_period_reset(root, &coordinate).unwrap();
+        let cleared = load_us_state(root);
+        assert!(!cleared.isolated.contains_key(&id));
+        assert!(crate::basis_change::load_active_changes(root).is_empty());
     }
 }

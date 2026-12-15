@@ -120,6 +120,16 @@ pub(crate) fn receiving(root: &str, c: &str) -> Result<bool> {
     );
     Ok(reset.is_some_and(|r| r.receiving))
 }
+/// BT #147: a settled receipt with receiving=false proves the post-reset full
+/// range receive completed (finish_receiving runs only after KIS full traversal).
+pub(crate) fn receiving_completed(root: &str, c: &str) -> Result<bool> {
+    let reset = read_reset(root, c)?;
+    anyhow::ensure!(
+        reset.as_ref().is_none_or(|r| r.stage == Stage::Settled),
+        "period_reset_incomplete: {c}"
+    );
+    Ok(reset.is_some_and(|r| !r.retirement && !r.receiving))
+}
 fn validate_execution(id: &str) -> Result<()> {
     anyhow::ensure!(super::kis_reimport::operator::valid_id(id), "invalid/reserved reset execution ID");
     Ok(())
@@ -445,7 +455,7 @@ fn settle(
         }
         if r.coordinate.starts_with("candle-store/us/") {
             if r.retirement { crate::us_candle_store::retire_coordinate(root, &r.coordinate)?; }
-            else { crate::us_candle_store::reset_coordinate(root, &r.coordinate)?; }
+            else { crate::us_candle_store::reset_coordinate_preserving_basis(root, &r.coordinate)?; }
         } else {
             reset_checkpoints(root, &r.coordinate, r.retirement)?;
         }
@@ -536,6 +546,7 @@ fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
     } // index uses ingestion checkpoints.
     let (venue, period, symbol) = (parts[1], parts[2], parts[3].trim_end_matches(".csv"));
     let key = completed_key(venue, symbol, period);
+    super::period_completion::invalidate_verified(root, c)?;
     let checkpoint = parallel_update::checkpoint_lock(root);
     let _guard = checkpoint.lock().unwrap();
     if update_progress_path(root).try_exists()? {
@@ -551,6 +562,17 @@ fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
             .values_mut()
             .filter(|s| s.venue == venue && s.symbol == symbol && s.timeframe == period)
         {
+            if state.basis_change.is_none() && state.last_error_class == "basis_mismatch" {
+                let detected_at = if state.last_seen_at.is_empty() {
+                    state.first_seen_at.clone()
+                } else {
+                    state.last_seen_at.clone()
+                };
+                state.basis_change = Some(crate::basis_change::BasisChange {
+                    detected_at,
+                    ..Default::default()
+                });
+            }
             state.kis_pages = None;
             state.commit_intent = None;
             state.manual_retry_id = None;
@@ -560,6 +582,33 @@ fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
             state.coverage_state = UpdateCoverageState::MissingRetryable;
             state.last_error_class = "period_reset_receiving".into();
             state.resolved_at = None;
+            if state.basis_change.is_some() {
+                state.was_isolated = true;
+            }
+        }
+        let marker_key = super::basis_marker_key(venue, symbol, period);
+        if progress.coordinates.values().any(|state| {
+            state.venue == venue && state.symbol == symbol && state.timeframe == period
+        }) {
+            progress.basis_markers.remove(&marker_key);
+        } else if let Some(marker) = progress.basis_markers.get_mut(&marker_key) {
+            if marker.basis_change.is_none() && marker.last_error_class == "basis_mismatch" {
+                marker.basis_change = Some(crate::basis_change::BasisChange {
+                    detected_at: if marker.last_seen_at.is_empty() {
+                        marker.first_seen_at.clone()
+                    } else {
+                        marker.last_seen_at.clone()
+                    },
+                    ..Default::default()
+                });
+            }
+            marker.execution_state = UpdateExecutionState::Settled;
+            marker.coverage_state = UpdateCoverageState::MissingRetryable;
+            marker.last_error_class = "period_reset_receiving".into();
+            marker.resolved_at = None;
+            if marker.basis_change.is_some() {
+                marker.was_isolated = true;
+            }
         }
         if retirement { progress.coordinates.retain(|_, s| !(s.venue == venue && s.symbol == symbol && s.timeframe == period)); }
         progress.period_exhausted.remove(&key);
@@ -601,7 +650,7 @@ fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
 }
 /// Called only after the existing KIS cursor proves range completion/exhaustion,
 /// after raw-proof verification and page persistence (including a missing tail).
-pub(crate) fn finish_receiving(root: &str, c: &str) -> Result<()> {
+fn mark_receiving_done(root: &str, c: &str) -> Result<()> {
     if let Some(mut r) = read_reset(root, c)? {
         anyhow::ensure!(
             r.stage == Stage::Settled,
@@ -611,6 +660,73 @@ pub(crate) fn finish_receiving(root: &str, c: &str) -> Result<()> {
             r.receiving = false;
             save(root, &r)?;
         }
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn clear_basis_receiving_in_progress(
+    progress: &mut UpdateProgress,
+    venue: &str,
+    period: &str,
+    symbol: &str,
+) -> bool {
+    let mut changed = false;
+    for state in progress.coordinates.values_mut().filter(|state| {
+        state.venue == venue && state.symbol == symbol && state.timeframe == period
+    }) {
+        changed |= crate::basis_change::clear_pending(state);
+    }
+    changed |= super::clear_basis_markers_for(progress, venue, symbol, period);
+    changed
+}
+
+pub(crate) fn finish_receiving(root: &str, c: &str) -> Result<()> {
+    mark_receiving_done(root, c)?;
+    clear_basis_receiving(root, c)
+}
+
+/// KIS worker path: clear the in-memory progress that is saved after the walk;
+/// a disk read-modify-write here would be overwritten by the worker snapshot.
+pub(crate) fn finish_receiving_progress(
+    root: &str,
+    c: &str,
+    progress: &mut UpdateProgress,
+) -> Result<()> {
+    mark_receiving_done(root, c)?;
+    let parts: Vec<_> = c.split('/').collect();
+    if let ["candle-store", venue @ ("krx" | "nxt" | "unified"), period, file] =
+        parts.as_slice()
+    {
+        clear_basis_receiving_in_progress(progress, venue, period, file.trim_end_matches(".csv"));
+    }
+    Ok(())
+}
+
+/// BT #150: only full reception clears a preserved period-reset basis change.
+/// Failure/stop paths never call this, so the item stays in the list.
+fn clear_basis_receiving(root: &str, c: &str) -> Result<()> {
+    if c.starts_with("candle-store/us/") {
+        return crate::us_candle_store::finish_period_reset(root, c);
+    }
+    let parts: Vec<_> = c.split('/').collect();
+    let (venue, period, symbol) = match parts.as_slice() {
+        ["candle-store", venue @ ("krx" | "nxt" | "unified"), period, file] => {
+            (*venue, *period, file.trim_end_matches(".csv"))
+        }
+        _ => return Ok(()),
+    };
+    let checkpoint = parallel_update::checkpoint_lock(root);
+    let _guard = checkpoint.lock().unwrap();
+    if !update_progress_path(root).try_exists()? {
+        return Ok(());
+    }
+    let mut progress = parallel_update::load(root)?;
+    if clear_basis_receiving_in_progress(&mut progress, venue, period, symbol) {
+        crate::backfill_util::write_atomic(
+            &update_progress_path(root),
+            &serde_json::to_string(&progress)?,
+        )?;
     }
     Ok(())
 }

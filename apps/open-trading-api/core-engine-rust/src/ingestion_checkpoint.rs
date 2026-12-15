@@ -41,15 +41,18 @@ enum View {
     Isolation,
     Leg,
     Symbol,
+    BasisChange,
 }
 impl View {
     fn child(self, key: &str) -> Option<Self> {
         match (self, key) {
             (Self::Checkpoint, "journal") => Some(Self::Journal),
             (Self::Checkpoint, "coordinates") => Some(Self::Coordinates),
+            (Self::Checkpoint, "basis_markers") => Some(Self::Coordinates),
             (Self::Checkpoint, "isolated") => Some(Self::Isolations),
             (Self::Checkpoint, "inflight") | (Self::Isolations, _) => Some(Self::Isolation),
             (Self::Coordinates, _) | (Self::Isolation, "state") => Some(Self::State),
+            (Self::State, "basis_change") => Some(Self::BasisChange),
             (Self::State, "halt") => Some(Self::Halt),
             (Self::Isolation, "leg") => Some(Self::Leg),
             (Self::Leg, "symbol") => Some(Self::Symbol),
@@ -106,6 +109,11 @@ impl View {
                     | "proof_ids"
                     | "resolved_at"
                     | "was_isolated"
+                    | "basis_change"
+            ),
+            Self::BasisChange => matches!(
+                key,
+                "detected_at" | "reference_bucket" | "ratio" | "issue_kind"
             ),
             Self::Halt => key == "status",
             Self::Journal => key == "settled",

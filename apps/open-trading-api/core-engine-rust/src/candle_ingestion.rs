@@ -2443,10 +2443,21 @@ pub async fn stage_page_and_commit(
                 "U16 legacy index staging requires from-scratch restart"
             );
             if let Some(old) = rows.get(&row.candle.ts) {
-                anyhow::ensure!(
-                    (old.candle.close - row.candle.close).abs() <= 0.5,
-                    "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요"
-                );
+                if crate::candle_wal::overlap_close_differs(
+                    &coordinate,
+                    &key.timeframe,
+                    old.candle.close,
+                    row.candle.close,
+                ) {
+                    let bucket = chrono::DateTime::from_timestamp(row.candle.ts, 0)
+                        .map(|at| at.date_naive().format("%Y-%m-%d").to_string());
+                    return Err(crate::basis_change::mismatch(
+                        "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요",
+                        bucket,
+                        Some(old.candle.close),
+                        Some(row.candle.close),
+                    ));
+                }
             }
         }
         rows.insert(row.candle.ts, row);

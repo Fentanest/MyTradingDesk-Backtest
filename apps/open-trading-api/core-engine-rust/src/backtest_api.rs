@@ -2358,6 +2358,72 @@ mod response_tests {
     }
 
     #[tokio::test]
+    async fn bt150_rust_result_carries_canonical_basis_warning_only_while_active() {
+        let root_dir = crate::test_temp::TestTempDir::new("bt150-basis-warning");
+        let root = root_dir.to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root.to_str().unwrap()).unwrap()),
+            data_root: root.to_str().unwrap().into(),
+            gateway_internal_url: "http://127.0.0.1:9".into(),
+            backtest_jobs: backtester::JobStore::new(),
+        });
+        let rows = ["2026-01-02", "2026-01-05"].into_iter()
+            .map(|day| {
+                let ts = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap()
+                    .and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+                crate::candle_csv::Row::legacy(crate::candle::Candle::new(ts, 100., 101., 99., 100., 1000.)).encode()
+            })
+            .collect::<String>();
+        let csv = root.join("candle-store/us/D/AAPL.csv");
+        std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
+        std::fs::write(&csv, rows).unwrap();
+        let checkpoint = root.join("candle-store/_us_update.json");
+        let make_checkpoint = |active: bool| {
+            let state = json!({
+                "campaign_id": "c1", "asset": "equity", "market": "us", "venue": "regular",
+                "symbol": "AAPL", "timeframe": "D", "bucket_id": "D:2026-01-05",
+                "execution_state": "settled",
+                "coverage_state": if active { "missing_retryable" } else { "complete_ls" },
+                "ls_attempts": 1, "kis_attempts": 0, "source": "ls",
+                "first_seen_at": "2026-01-05T01:00:00Z", "last_seen_at": "2026-01-05T01:00:00Z",
+                "next_retry_at": null,
+                "last_error_class": if active { "basis_mismatch" } else { "" },
+                "last_error": if active { "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요" } else { "" },
+                "proof_ids": [], "resolved_at": if active { Value::Null } else { json!("2026-01-06T01:00:00Z") },
+                "was_isolated": true,
+                "basis_change": if active { json!({
+                    "detected_at": "2026-01-05T01:00:00Z",
+                    "reference_bucket": "2026-01-02",
+                    "ratio": 0.5,
+                    "issue_kind": "kis_scale_mismatch"
+                }) } else { Value::Null },
+            });
+            json!({"isolated": {"us:regular:AAPL:D:2026-01-05": {"state": state}}})
+        };
+        std::fs::write(&checkpoint, make_checkpoint(true).to_string()).unwrap();
+        let request = backtester::RunRequest {
+            market: "us".into(), session: Some("regular".into()), venue: Some("us".into()),
+            symbols: vec!["AAPL".into()], interval: "1d".into(),
+            start_date: "2026-01-02".into(), end_date: "2026-01-05".into(),
+            initial_capital: 100_000.0, ..Default::default()
+        };
+        let expected = "AAPL D: 소급 변경 감지 — 옛 배율 이력 포함 가능 (감지 2026-01-05T01:00:00Z). 다시 받기 전까지 옛 배율 이력이 포함될 수 있습니다.";
+        let result = execute_backtest(&state, &request, None, None, None).unwrap();
+        assert!(result.data_warnings.iter().any(|warning| warning == expected), "{:?}", result.data_warnings);
+
+        std::fs::write(&checkpoint, make_checkpoint(false).to_string()).unwrap();
+        let resolved = execute_backtest(&state, &request, None, None, None).unwrap();
+        assert!(resolved.data_warnings.iter().all(|warning| warning != expected), "{:?}", resolved.data_warnings);
+        drop(state);
+    }
+
+    #[tokio::test]
     async fn backtest_run_accepts_direct_us_minutes_and_existing_order_windows() {
         for (interval, session) in [("60m", json!("regular")), ("120m", json!("daytime")), ("240m", Value::Null)] {
             let response = rejected_response(json!({"interval": interval, "session": session, "broker": "unknown"})).await;

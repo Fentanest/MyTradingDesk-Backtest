@@ -66,7 +66,7 @@ fn digest(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn parent(root: &Path) -> Result<PathBuf> {
+pub(crate) fn parent(root: &Path) -> Result<PathBuf> {
     let root = root.canonicalize()?;
     let name = root
         .file_name()
@@ -291,6 +291,7 @@ pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> R
         state.provider_bad_rows=gaps.item_ids;state.provider_gap_unhandled_count=gaps.unhandled;state.provider_gap_excluded_count=gaps.excluded;
         state.last_error_class.clear();
         state.last_error.clear();
+        state.basis_change = None;
         if let Some(journal) = &mut state.kis_pages {
             journal.pending = None;
             journal.cursor.termination = Some(Termination::RangeComplete);
@@ -359,79 +360,179 @@ async fn apply_locked(parent: &Path, root: &Path, id: &str, hash: &str, service:
     let maintenance = collection_gate::maintenance(root_str)?;
     maintenance
         .scope(async {
-            let run = parent.join(id);
-            let m = manifest(&run, &root, hash)?;
-            require_daily(&m.spec.coordinates)?;
-            for c in m.candidates.iter().filter(|c| c.comparison.eligible) {
-                requested_coordinate(&c.coordinate, chrono::Utc::now())?;
+            let (value, _) = apply_manifest(parent, &root, root_str, id, hash, service, None).await?;
+            Ok(value)
+        })
+        .await
+}
+
+/// Validate and normalize one operator-requested coordinate. The physical path
+/// is always resolved by the server from (venue, period, code, range); any
+/// supplied path must be a safe store-relative path matching that resolution.
+pub(crate) fn resolve_requested_coordinate(
+    root: &str,
+    mut c: Coordinate,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Coordinate> {
+    requested_coordinate(&c, now)?;
+    let expected = resolve_coordinate_path(
+        root,
+        &c.venue,
+        &c.period,
+        &c.code,
+        &c.start,
+        &c.target,
+        None,
+    )?;
+    let legacy = format!("candle-store/{}/{}/{}.csv", c.venue, c.period, c.code);
+    if let Some(raw) = &c.path {
+        ensure!(is_safe_relative_store_path(raw), "unsafe coordinate path");
+        ensure!(raw == &expected, "coordinate path mismatch");
+    } else if c.venue == "us" && expected != legacy {
+        c.path = Some(expected);
+    }
+    Ok(c)
+}
+
+/// Shared coordinate application body. Caller MUST hold maintenance admission
+/// for the store; US/KR checkpoint settlement shares the same exclusion premise
+/// as manual U10 apply.
+async fn apply_manifest(
+    parent: &Path,
+    root: &Path,
+    root_str: &str,
+    id: &str,
+    hash: &str,
+    service: Option<&crate::candle_ingestion::CandleIngestionService>,
+    expected_single: Option<&RunSpec>,
+) -> Result<(Value, Vec<String>)> {
+    let run = parent.join(id);
+    let m = manifest(&run, root, hash)?;
+    require_daily(&m.spec.coordinates)?;
+    if let Some(spec) = expected_single {
+        ensure!(
+            m.spec.coordinates.len() == 1
+                && m.spec.coordinates.first() == spec.coordinates.first()
+                && m.spec.coordinates.first().is_some_and(|c| is_safe_relative_store_path(&c.path())),
+            "auto reimport run must contain exactly the queued coordinate"
+        );
+    }
+    for c in m.candidates.iter().filter(|c| c.comparison.eligible) {
+        requested_coordinate(&c.coordinate, chrono::Utc::now())?;
+        validate_coordinate_path(root_str, &c.coordinate)?;
+    }
+    // Keep startup recovery semantics, but never rescan unrelated WALs
+    // while live readers share the parser with this bounded apply.
+    let coordinates: Vec<_> = m
+        .candidates
+        .iter()
+        .filter(|c| c.comparison.eligible)
+        .map(|c| c.coordinate.path())
+        .collect();
+    crate::candle_wal::recover_coordinates(root_str, &coordinates)?;
+    let mut results = vec![];
+    let mut statuses = Vec::with_capacity(m.candidates.len());
+    for (i, c) in m.candidates.iter().enumerate() {
+        check_stop(&run)?;
+        if !c.comparison.eligible {
+            results.push(json!({"coordinate":c.coordinate,"status":"ineligible"}));
+            statuses.push("ineligible".to_string());
+            continue;
+        }
+        let settlement = run.join(format!("settlement-{i}.json"));
+        if !settlement.exists() {
+            // No old F2 attempt may acquire a new revision snapshot after restart.
+            ensure!(
+                !run.join(format!("applications/{i}")).exists(),
+                "apply attempt lacks original settlement intent"
+            );
+            let captured = capture(root_str, &c.coordinate, hash)?;
+            let (rows, applied) = candidate_rows(&run, root, c, &m.spec)?;
+            ensure!(applied == c.row_exceptions_applied, "row exception replay evidence changed");
+            for basis in &captured.basis {
+                ensure!(
+                    rows.iter().any(|r| bucket(r, &c.coordinate.period)
+                        .is_ok_and(|(b, _)| b == basis.state.bucket_id))
+                        || (m.spec.badrow_policy.is_some() && provider_gap_buckets(root, c)?.contains(&basis.state.bucket_id)),
+                    "candidate lacks basis target bucket"
+                );
             }
-            // Keep startup recovery semantics, but never rescan unrelated WALs
-            // while live readers share the parser with this bounded apply.
-            let coordinates: Vec<_> = m.candidates.iter()
-                .filter(|c| c.comparison.eligible)
-                .map(|c| c.coordinate.path()).collect();
-            crate::candle_wal::recover_coordinates(root_str, &coordinates)?;
-            let mut results = vec![];
-            for (i, c) in m.candidates.iter().enumerate() {
-                check_stop(&run)?;
-                if !c.comparison.eligible {
-                    results.push(json!({"coordinate":c.coordinate,"status":"ineligible"}));
-                    continue;
-                }
-                let settlement = run.join(format!("settlement-{i}.json"));
-                if !settlement.exists() {
-                    // No old F2 attempt may acquire a new revision snapshot after restart.
-                    ensure!(
-                        !run.join(format!("applications/{i}")).exists(),
-                        "apply attempt lacks original settlement intent"
-                    );
-                    let captured = capture(root_str, &c.coordinate, hash)?;
-                    let (rows, applied) = candidate_rows(&run, &root, c, &m.spec)?;
-                    ensure!(applied == c.row_exceptions_applied, "row exception replay evidence changed");
-                    for basis in &captured.basis {
-                        ensure!(
-                            rows.iter().any(|r| bucket(r, &c.coordinate.period)
-                                .is_ok_and(|(b, _)| b == basis.state.bucket_id))
-                                || (m.spec.badrow_policy.is_some() && provider_gap_buckets(&root,c)?.contains(&basis.state.bucket_id)),
-                            "candidate lacks basis target bucket"
-                        );
-                    }
-                    crate::candle_provenance::immutable(
-                        &settlement,
-                        &serde_json::to_string_pretty(&captured)?,
-                    )?;
-                }
-                let saved: Settlement = read(&settlement)?;
-                ensure!(saved.manifest_sha256 == hash, "settlement artifact changed");
-                if saved.result != "pending" {
-                    results.push(json!({"coordinate":c.coordinate,"settlement":saved.result,"deduplicated":true}));
-                    continue;
-                }
-                if !run.join(format!("applications/{i}")).exists() {
-                    // A request/process may have stopped while waiting for the F2
-                    // lock. Reuse the immutable intent and inspection budget.
-                    let applied = apply_coordinate(parent, &root, &m.spec, i).await;
-                    if !run.join(format!("applications/{i}/receipt.json")).exists() {
-                        // Only an actual returned pre-WAL failure is final.
-                        if applied.is_err()
-                            || applied.as_ref().is_ok_and(|r| r.projection == "recheck_required")
-                        {
-                            settle(root_str, &settlement, &c.coordinate, "not_applied")?;
-                            applied?;
-                            results.push(json!({"coordinate":c.coordinate,"status":"not_applied"}));
-                            continue;
-                        }
-                    }
+            crate::candle_provenance::immutable(
+                &settlement,
+                &serde_json::to_string_pretty(&captured)?,
+            )?;
+        }
+        let saved: Settlement = read(&settlement)?;
+        ensure!(saved.manifest_sha256 == hash, "settlement artifact changed");
+        if saved.result != "pending" {
+            results.push(json!({"coordinate":c.coordinate,"settlement":saved.result,"deduplicated":true}));
+            statuses.push(saved.result.clone());
+            continue;
+        }
+        if !run.join(format!("applications/{i}")).exists() {
+            // A request/process may have stopped while waiting for the F2
+            // lock. Reuse the immutable intent and inspection budget.
+            let applied = apply_coordinate(parent, root, &m.spec, i).await;
+            if !run.join(format!("applications/{i}/receipt.json")).exists() {
+                // Only an actual returned pre-WAL failure is final.
+                if applied.is_err()
+                    || applied.as_ref().is_ok_and(|r| r.projection == "recheck_required")
+                {
+                    settle(root_str, &settlement, &c.coordinate, "not_applied")?;
                     applied?;
+                    results.push(json!({"coordinate":c.coordinate,"status":"not_applied"}));
+                    statuses.push("not_applied".to_string());
+                    continue;
                 }
-                let status = reconcile(&root, &run, &m, i, hash)?;
-                if status=="applied" && c.coordinate.is_us() {
-                    if let Some(service)=service {service.retire_period_requests(&c.coordinate.path())?;}
-                }
-                settle(root_str, &settlement, &c.coordinate, &status)?;
-                results.push(json!({"coordinate":c.coordinate,"status":status}));
             }
-            Ok(json!({"run_id":id,"artifact_sha256":hash,"results":results}))
+            applied?;
+        }
+        let status = reconcile(root, &run, &m, i, hash)?;
+        if status == "applied" && c.coordinate.is_us() {
+            if let Some(service) = service {
+                service.retire_period_requests(&c.coordinate.path())?;
+            }
+        }
+        settle(root_str, &settlement, &c.coordinate, &status)?;
+        results.push(json!({"coordinate":c.coordinate,"status":status}));
+        statuses.push(status);
+    }
+    Ok((json!({"run_id":id,"artifact_sha256":hash,"results":results}), statuses))
+}
+
+/// BT #154 D548: automatic queue entry reusing the U10 apply/settle engine.
+/// Acquires the same maintenance exclusion as manual U10 apply; callers treat a
+/// busy maintenance admission as a deferred tick, not a failed attempt.
+pub(crate) async fn auto_apply(
+    root: &str,
+    run_id: &str,
+    spec: &RunSpec,
+    service: Option<&crate::candle_ingestion::CandleIngestionService>,
+) -> Result<String> {
+    let root_path = Path::new(root).canonicalize()?;
+    let root_str = root_path.to_str().context("root encoding")?;
+    let maintenance = collection_gate::maintenance(root_str)?;
+    maintenance
+        .scope(async {
+            let parent = parent(&root_path)?;
+            let run = parent.join(run_id);
+            let bytes = std::fs::read(run.join("manifest.json"))?;
+            let hash = sha(&bytes);
+            let (_, statuses) = apply_manifest(
+                &parent,
+                &root_path,
+                root_str,
+                run_id,
+                &hash,
+                service,
+                Some(spec),
+            )
+            .await?;
+            let status = statuses.first().cloned().unwrap_or_else(|| "not_applied".into());
+            match status.as_str() {
+                "applied" | "settled" => Ok(status),
+                other => anyhow::bail!("auto_reimport_settlement: {other}"),
+            }
         })
         .await
 }
@@ -987,19 +1088,23 @@ pub(crate) async fn post_handler(
                 !intent.coordinates.is_empty() && intent.artifact_sha256.is_empty(),
                 "invalid start options"
             );
-            for c in &intent.coordinates {
-                requested_coordinate(c, chrono::Utc::now())?;
-            }
+            let root_str = root.to_str().context("root encoding")?;
+            let coordinates: Vec<Coordinate> = intent
+                .coordinates
+                .iter()
+                .cloned()
+                .map(|c| resolve_requested_coordinate(root_str, c, chrono::Utc::now()))
+                .collect::<Result<_>>()?;
             if intent_path.exists() {
                 let saved: RunSpec = read(&intent_path)?;
-                ensure!(saved.run_id == id && saved.coordinates == intent.coordinates, "immutable run inputs changed");
+                ensure!(saved.run_id == id && saved.coordinates == coordinates, "immutable run inputs changed");
                 row_exceptions::pinned(&saved)?;
                 saved
             } else {
             let spec = RunSpec {
                 run_id: id.clone(),
                 code_version: format!("{}-P5F3", env!("CARGO_PKG_VERSION")),
-                coordinates: intent.coordinates,
+                coordinates,
                 row_exception_approval: None,
                 badrow_policy:Some(crate::provider_bad_rows::policy::current(root.to_str().context("root encoding")?)?),
             };
@@ -1016,6 +1121,9 @@ pub(crate) async fn post_handler(
             );
             read(&intent_path)?
         };
+        for c in &spec.coordinates {
+            validate_coordinate_path(root.to_str().context("root encoding")?, c)?;
+        }
         let lock = crate::backfill_util::file_lock(&parent.join(&id).join("operator-lock"));
         let guard = lock.try_lock_owned().context("reimport operation busy")?;
         clear_stop(&parent.join(&id))?;
