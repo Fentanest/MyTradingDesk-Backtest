@@ -1,3 +1,9 @@
+## 미출고 — BT #116 분봉 백테스트 벤치마크 연결 (2026-12-15)
+
+- Claude: 분봉 백테스트(1m~240m)에 비교 지수를 연결했다. 국장은 `001`·`101`·`301`(요청 종목 전부 KOSDAQ이면 `301`, 아니면 `001`, 명시 시 `kospi`·`kospi200`·`kosdaq`), 미장은 명시 `comp`(`NAS@IXIC`)만 쓴다. 미장 기본 S&P 500 분봉은 미제공(`-`)이며 NASDAQ Composite로 자동 대체하지 않는다. 일봉과 분봉은 `benchmark_store` 한 경로로 읽고, 결과 `benchmark.source`는 `candle-store/index/{krx|us}/{D|Nm}/{code}.csv` 정본 경로다.
+- Claude: 읽기 측 정규장 판정은 공용 `index_minute_session::filter_regular_index_minute_bars`(D546 `market-ledger.json` 조기 폐장·특수일 `boundary_overrides`/`holiday_observation` 반영, 미장 구간 겹침 `start < regular_close && end > regular_open`, 국장 KST `[regular_open, regular_close]`)를 수집기·D545 도구와 단일 경로로 공유한다. 장 마감 후 평탄 반복 행을 제거하고 지수 봉 시각을 주식 봉 라벨(미장 시작·국장 종료)에 1:1 정렬하며 없는 봉을 만들거나 채우지 않는다. 전략 지표(`series_loader.rs`)와 LEAN(`result_benchmark.py`)도 같은 규칙을 쓴다.
+- Claude: 요청 구간 분봉이 2개 미만이거나 마지막 날짜가 종료일보다 14일 넘게 오래됐거나 equity 곡선과 겹치는 시각이 2개 미만이면 곡선·식별자·알파·베타를 함께 `-`로 둔다. 타 시장·모르는 `benchmark_target`은 `BENCHMARK_TARGET_INVALID`로 거절한다(Rust·LEAN 동일). LEAN은 같은 필터·정렬·`compute_benchmark_metrics`(Rust 수식 동일)로 분봉 지표를 산출하고, 화면에 선택형 비교 지수 선택기를 더했다. 정식 검수·통합·출고 대기.
+
 ## 미출고 — BT #142 수집 상태 조회 GenerationBusy 유한 재시도·fail-closed 정합 (2026-12-15)
 
 - Claude: 수집 상태 HTTP 조회의 일시 `GenerationBusy`(parser 점유)를 `[10, 20, 40]`ms 단일 정본으로 흡수하고 지속 점유는 fail-closed로 유지했다. `provider-bad-rows` summary의 `entry_witness`(`metadata_entry_scan`)와 list/detail/neighbors, `ingestion/expected-coordinates` deep 조회(`try_read_view`·`coordinate`·`check_readable` 분류), `candle_wal::check_commit_readable`·`normal_row_settlement`, `candle_trash::inventory_for_symbols`, `candle_due::is_generation_busy`를 체인 전체 `GenerationBusy` 검사와 유한 재시도로 통일했으며, 지속 점유는 cold 503/`storage_unavailable` unavailable로 응답하고 실제 손상·고착 `recovery_pending`은 그대로 노출한다.

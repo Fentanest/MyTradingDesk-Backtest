@@ -52,6 +52,9 @@ pub struct BacktestAssumptions {
     pub end_date: String,
     pub interval: String,
     pub market: String,
+    /// Explicit comparison index only; `auto`/unset is omitted so old results are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark_target: Option<String>,
     pub session: String,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub minute_input: Option<ChronologicalMinuteInput>,
@@ -153,36 +156,91 @@ pub struct ResultBenchmark {
     pub market: &'static str,
     pub id: &'static str,
     pub label: &'static str,
-    pub source: &'static str,
+    /// Canonical store path (`candle-store/index/{krx|us}/{D|Nm}/{code}.csv`).
+    pub source: String,
     pub currency: &'static str,
     pub session: &'static str,
 }
 
 impl ResultBenchmark {
-    pub fn for_market(market: &str) -> Self {
-        if market == "us" {
-            Self { market: "us", id: "spx", label: "S&P 500", source: "candle-store/index/us/D/SPI@SPX.csv", currency: "USD", session: "regular" }
-        } else {
-            Self { market: "kr", id: "kospi", label: "KOSPI", source: "candle-store/index/krx/D/001.csv", currency: "KRW", session: "J" }
+    /// `None`/`""`/`"auto"` mean "pick by market" and are not recorded.
+    pub fn normalize_target(raw: Option<&str>) -> Option<String> {
+        let value = raw?.trim().to_ascii_lowercase();
+        (!value.is_empty() && value != "auto").then_some(value)
+    }
+
+    /// One path for daily and the nine minute frames. `Ok(None)`: this market
+    /// serves no such benchmark (US S&P 500 minutes are not collected, and are
+    /// never replaced by NASDAQ Composite). `Err`: an explicit target that does
+    /// not belong to the market (no silent fallback).
+    pub fn resolve(
+        market: &str,
+        symbols: &[String],
+        krx_instruments: &BTreeMap<String, super::krx_tick::KrxInstrument>,
+        interval: super::CandleInterval,
+        target: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let timeframe = match interval {
+            super::CandleInterval::Daily => "1d".to_string(),
+            super::CandleInterval::Minute(minutes) => format!("{minutes}m"),
+            _ => return Ok(None),
+        };
+        let is_us = market == "us";
+        let explicit = Self::normalize_target(target);
+        let id: &'static str = match (is_us, explicit.as_deref()) {
+            (false, Some("kospi")) => "kospi",
+            (false, Some("kospi200")) => "kospi200",
+            (false, Some("kosdaq")) => "kosdaq",
+            (true, Some("spx")) => "spx",
+            (true, Some("comp")) => "comp",
+            (_, Some(other)) => {
+                return Err(format!(
+                    "BENCHMARK_TARGET_INVALID: {} 시장의 비교 지수로 쓸 수 없는 값입니다: {other} (가능: {})",
+                    if is_us { "미장" } else { "국장" },
+                    if is_us { "auto, spx, comp" } else { "auto, kospi, kospi200, kosdaq" },
+                ))
+            }
+            (true, None) => "spx",
+            (false, None) => {
+                let all_kosdaq = !symbols.is_empty()
+                    && symbols
+                        .iter()
+                        .all(|symbol| krx_instruments.get(symbol).is_some_and(|i| i.market == "KOSDAQ"));
+                if all_kosdaq { "kosdaq" } else { "kospi" }
+            }
+        };
+        if is_us && id == "spx" && interval.is_intraday() {
+            return Ok(None);
         }
+        let (label, store_market, currency, session) = match id {
+            "kospi" => ("KOSPI", "krx", "KRW", "J"),
+            "kospi200" => ("KOSPI 200", "krx", "KRW", "J"),
+            "kosdaq" => ("KOSDAQ", "krx", "KRW", "J"),
+            "spx" => ("S&P 500", "us", "USD", "regular"),
+            _ => ("NASDAQ Composite", "us", "USD", "regular"),
+        };
+        let source = crate::benchmark_store::relative_csv_path(store_market, &timeframe, id)
+            .ok_or_else(|| "benchmark_curve: invalid canonical index coordinate".to_string())?;
+        Ok(Some(Self { market: if is_us { "us" } else { "kr" }, id, label, source, currency, session }))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn for_market(market: &str) -> Self {
+        Self::for_symbols(market, &[], &BTreeMap::new())
     }
 
     /// 요청 종목이 속한 시장의 지수. 미장은 S&P 500, 국장은 요청 종목 전부가 KOSDAQ
     /// 이면 KOSDAQ(`301`), 그 밖(KOSPI·혼합·시장 미확인)은 KOSPI(`001`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn for_symbols(
         market: &str,
         symbols: &[String],
         krx_instruments: &BTreeMap<String, super::krx_tick::KrxInstrument>,
     ) -> Self {
-        let all_kosdaq = !symbols.is_empty()
-            && symbols
-                .iter()
-                .all(|symbol| krx_instruments.get(symbol).is_some_and(|i| i.market == "KOSDAQ"));
-        if market != "us" && all_kosdaq {
-            Self { market: "kr", id: "kosdaq", label: "KOSDAQ", source: "candle-store/index/krx/D/301.csv", currency: "KRW", session: "J" }
-        } else {
-            Self::for_market(market)
-        }
+        Self::resolve(market, symbols, krx_instruments, super::CandleInterval::Daily, None)
+            .ok()
+            .flatten()
+            .expect("daily default benchmark always resolves")
     }
 
     fn store_market(&self) -> &str {
@@ -457,6 +515,7 @@ pub fn load_benchmark_curve(
     load_benchmark_curve_for(cache, data_root, &ResultBenchmark::for_market(market), start_date, end_date)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn load_benchmark_curve_for(
     cache: &crate::historical_reader::HistoricalCandleCache,
     data_root: &str,
@@ -464,11 +523,33 @@ pub fn load_benchmark_curve_for(
     start_date: &str,
     end_date: &str,
 ) -> Result<Option<BTreeMap<String, f64>>, String> {
+    load_benchmark_curve_for_interval(
+        cache, data_root, benchmark, super::CandleInterval::Daily, start_date, end_date,
+    )
+}
+
+/// Daily and minute comparison curves share this single path. Minute rows are
+/// read from the same canonical store reader, then session-filtered and relabelled
+/// onto the equity bar labels; stored rows are never interpolated or invented.
+pub fn load_benchmark_curve_for_interval(
+    cache: &crate::historical_reader::HistoricalCandleCache,
+    data_root: &str,
+    benchmark: &ResultBenchmark,
+    interval: super::CandleInterval,
+    start_date: &str,
+    end_date: &str,
+) -> Result<Option<BTreeMap<String, f64>>, String> {
     let start = chrono::NaiveDate::parse_from_str(start_date, "%Y-%m-%d")
         .map_err(|error| format!("benchmark_curve: invalid start date: {error}"))?;
     let end = chrono::NaiveDate::parse_from_str(end_date, "%Y-%m-%d")
         .map_err(|error| format!("benchmark_curve: invalid end date: {error}"))?;
-    let csv_path = crate::benchmark_store::csv_path(data_root, benchmark.store_market(), "1d", benchmark.id)
+    let intraday = interval.is_intraday();
+    let timeframe = match interval {
+        super::CandleInterval::Daily => "1d".to_string(),
+        super::CandleInterval::Minute(minutes) => format!("{minutes}m"),
+        _ => return Ok(None),
+    };
+    let csv_path = crate::benchmark_store::csv_path(data_root, benchmark.store_market(), &timeframe, benchmark.id)
         .ok_or_else(|| "benchmark_curve: invalid canonical index coordinate".to_string())?;
     if !crate::candle_wal::readable(&csv_path) {
         return Err("benchmark_curve: recovery_conflict".into());
@@ -482,54 +563,95 @@ pub fn load_benchmark_curve_for(
             ))
         }
     }
-    let raw = crate::benchmark_store::read(cache, data_root, benchmark.store_market(), "1d", benchmark.id)?;
+    let raw = crate::benchmark_store::read(cache, data_root, benchmark.store_market(), &timeframe, benchmark.id)?;
     // New US curves require attributed provider rows. Keep old KR history's
-    // compatibility, but never label an unattributed US seed as S&P 500.
+    // compatibility, but never label an unattributed US seed as S&P 500/NASDAQ.
     if benchmark.market == "us" {
         let rows = crate::candle_csv::read(&csv_path).map_err(|error| format!("benchmark_curve: {error}"))?;
-        if rows.iter().any(|row| row.source != "ls" || row.price_basis != "provider_official") {
+        let attributed = |row: &crate::candle_csv::Row| {
+            row.source == "ls"
+                && (row.price_basis == "provider_official" || (intraday && row.price_basis == "provider_intraday"))
+        };
+        if !rows.iter().all(attributed) {
             return Ok(None);
         }
         if rows.iter().map(|row| row.candle).collect::<Vec<_>>() != raw {
             return Err("benchmark_curve: canonical index changed during read".into());
         }
     }
-    let mut prices = BTreeMap::new();
-    for candle in raw {
-        // Canonical daily timestamps represent a date at UTC midnight. Reject
-        // malformed daily coordinates instead of dropping rows from the curve.
-        if candle.ts.rem_euclid(86_400) != 0 {
-            return Err(format!(
-                "benchmark_curve: non-midnight daily timestamp {}",
-                candle.ts
-            ));
+    let is_us = benchmark.market == "us";
+    // (curve key, price) in time order, restricted to the requested local dates.
+    let mut points: Vec<(String, chrono::NaiveDate, f64)> = Vec::new();
+    if intraday {
+        let market = benchmark.store_market();
+        let session_rows = crate::index_minute_session::filter_regular_index_minute_bars(
+            Some(data_root),
+            market,
+            &timeframe,
+            raw,
+        );
+        let aligned = crate::benchmark_store::align_index_minutes_to_equity_bars(
+            Some(data_root),
+            market,
+            &timeframe,
+            session_rows,
+        );
+        for candle in aligned {
+            let Some(utc) = chrono::DateTime::from_timestamp(candle.ts, 0) else {
+                return Err(format!("benchmark_curve: invalid timestamp {}", candle.ts));
+            };
+            let date = if is_us {
+                utc.with_timezone(&chrono_tz::America::New_York).date_naive()
+            } else {
+                utc.with_timezone(&chrono_tz::Asia::Seoul).date_naive()
+            };
+            if date < start || date > end {
+                continue;
+            }
+            points.push((super::metrics::candle_time_key_for_market(candle.ts, interval, is_us), date, candle.close));
         }
-        let date = chrono::DateTime::from_timestamp(candle.ts, 0)
-            .ok_or_else(|| format!("benchmark_curve: invalid timestamp {}", candle.ts))?
-            .date_naive();
-        if date < start || date > end {
-            continue;
+        if points.len() < 2 {
+            return Ok(None);
         }
-        prices.insert(date, candle.close);
+    } else {
+        let mut prices = BTreeMap::new();
+        for candle in raw {
+            // Canonical daily timestamps represent a date at UTC midnight. Reject
+            // malformed daily coordinates instead of dropping rows from the curve.
+            if candle.ts.rem_euclid(86_400) != 0 {
+                return Err(format!(
+                    "benchmark_curve: non-midnight daily timestamp {}",
+                    candle.ts
+                ));
+            }
+            let date = chrono::DateTime::from_timestamp(candle.ts, 0)
+                .ok_or_else(|| format!("benchmark_curve: invalid timestamp {}", candle.ts))?
+                .date_naive();
+            if date < start || date > end {
+                continue;
+            }
+            prices.insert(date, candle.close);
+        }
+        points.extend(prices.into_iter().map(|(date, price)| (date.format("%Y-%m-%d").to_string(), date, price)));
     }
 
-    let Some(first_price) = prices.values().next().copied() else {
+    let Some(first_price) = points.first().map(|point| point.2) else {
         return Ok(None);
     };
-
-    let last_date = *prices.keys().last().expect("nonempty prices");
+    let last_date = points.last().expect("nonempty points").1;
     if last_date < end - chrono::Duration::days(14) {
         return Ok(None);
     }
 
     let mut curve = BTreeMap::new();
-    for (date, price) in prices {
+    for (key, _, price) in points {
         let pct = ((price - first_price) / first_price) * 100.0;
-        let rounded = round2(pct);
+        // Minute index moves are a few basis points: keep 4 decimals there.
+        let rounded = if intraday { super::metrics::round4(pct) } else { round2(pct) };
         if !rounded.is_finite() {
-            return Err(format!("benchmark_curve: nonfinite return for {date}"));
+            return Err(format!("benchmark_curve: nonfinite return for {key}"));
         }
-        curve.insert(date.format("%Y-%m-%d").to_string(), rounded);
+        curve.insert(key, rounded);
     }
     Ok(Some(curve))
 }
@@ -736,7 +858,7 @@ mod n13_tests {
         assert_eq!(id("us", &["AAPL"]).id, "spx");
         assert_eq!(id("us", &["247540"]).id, "spx", "미장은 종목 시장 조회와 무관하게 S&P 500");
         let all_kosdaq = id("kr", &["247540", "091990"]);
-        assert_eq!((all_kosdaq.id, all_kosdaq.label, all_kosdaq.source), ("kosdaq", "KOSDAQ", "candle-store/index/krx/D/301.csv"));
+        assert_eq!((all_kosdaq.id, all_kosdaq.label, all_kosdaq.source.as_str()), ("kosdaq", "KOSDAQ", "candle-store/index/krx/D/301.csv"));
         assert_eq!(id("kr", &["005930"]).id, "kospi");
         assert_eq!(id("kr", &["247540", "005930"]).id, "kospi", "혼합은 KOSPI");
         assert_eq!(id("kr", &["999999"]).id, "kospi", "시장 미확인은 KOSPI");
@@ -763,6 +885,125 @@ mod n13_tests {
         let kospi_curve = load_benchmark_curve_for(&cache, data_root, &kospi, "2024-01-02", "2024-01-03").unwrap().unwrap();
         assert_eq!(kospi_curve.get("2024-01-03"), Some(&10.0));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn kst_epoch(h: u32, m: u32) -> i64 {
+        crate::candle::kst_naive_to_epoch(
+            chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap().and_hms_opt(h, m, 0).unwrap(),
+        )
+    }
+
+    fn et_epoch(h: u32, m: u32) -> i64 {
+        use chrono::TimeZone;
+        chrono_tz::America::New_York.with_ymd_and_hms(2026, 1, 5, h, m, 0).unwrap().timestamp()
+    }
+
+    fn write_index(data_root: &str, market: &str, tf: &str, target: &str, rows: &[(i64, f64)], basis: Option<&str>) {
+        let path = crate::benchmark_store::csv_path(data_root, market, tf, target).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut body = String::new();
+        for (ts, close) in rows {
+            let mut row = crate::candle_csv::Row::legacy(crate::candle::Candle::new(*ts, *close, *close, *close, *close, 0.0));
+            if let Some(basis) = basis {
+                row.source = "ls".into();
+                row.price_basis = basis.into();
+                row.proof_id = crate::candle_csv::sha(b"intraday benchmark fixture");
+                row.seal();
+            }
+            body.push_str(&row.encode());
+        }
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn five_minute() -> super::super::CandleInterval { super::super::CandleInterval::Minute(5) }
+
+    #[test]
+    fn kr_minute_benchmarks_share_one_path_for_001_101_301() {
+        let (root, _) = crate::benchmark_store::n13_fixture();
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let data_root = root.to_str().unwrap();
+        // Provider start labels; 15:31/15:32 are off-session flat repeats.
+        let rows = [
+            (kst_epoch(9, 0), 100.0), (kst_epoch(9, 5), 101.0), (kst_epoch(15, 25), 102.0),
+            (kst_epoch(15, 30), 103.0), (kst_epoch(15, 31), 103.0), (kst_epoch(15, 32), 103.0),
+        ];
+        let kosdaq_symbols = ["247540".to_string()];
+        let kosdaq_map = BTreeMap::from([("247540".to_string(), super::super::krx_tick::KrxInstrument { market: "KOSDAQ".into(), product: "STOCK".into() })]);
+        for (target, code) in [("kospi", "001"), ("kospi200", "101"), ("kosdaq", "301")] {
+            write_index(data_root, "krx", "5m", target, &rows, None);
+            let symbols: &[String] = if target == "kosdaq" { &kosdaq_symbols } else { &[] };
+            let explicit = if target == "kosdaq" { None } else { Some(target) };
+            let bench = ResultBenchmark::resolve("kr", symbols, &kosdaq_map, five_minute(), explicit).unwrap().unwrap();
+            assert_eq!(bench.source, format!("candle-store/index/krx/5m/{code}.csv"));
+            let curve = load_benchmark_curve_for_interval(&cache, data_root, &bench, five_minute(), "2026-01-05", "2026-01-05").unwrap().unwrap();
+            assert_eq!(curve, BTreeMap::from([
+                ("2026-01-05T09:05:00+09:00".to_string(), 0.0),
+                ("2026-01-05T09:10:00+09:00".to_string(), 1.0),
+                ("2026-01-05T15:30:00+09:00".to_string(), 3.0),
+            ]), "{target}");
+        }
+        // Sparse past: stale (D537) and too few rows stay "-" instead of inventing a curve.
+        let bench = ResultBenchmark::resolve("kr", &[], &BTreeMap::new(), five_minute(), None).unwrap().unwrap();
+        assert!(load_benchmark_curve_for_interval(&cache, data_root, &bench, five_minute(), "2026-01-05", "2026-02-05").unwrap().is_none());
+        write_index(data_root, "krx", "5m", "kospi", &rows[..1], None);
+        assert!(load_benchmark_curve_for_interval(&cache, data_root, &bench, five_minute(), "2026-01-05", "2026-01-05").unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn us_minute_benchmark_needs_explicit_comp_and_never_swaps_in_nasdaq() {
+        let (root, _) = crate::benchmark_store::n13_fixture();
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let data_root = root.to_str().unwrap();
+        // Provider end labels; 16:05/16:10 (5m) and 16:01 (1m) are post-close flat repeats.
+        let rows = [
+            (et_epoch(9, 35), 100.0), (et_epoch(9, 40), 101.0), (et_epoch(16, 0), 102.0),
+            (et_epoch(16, 5), 102.0), (et_epoch(16, 10), 102.0),
+        ];
+        write_index(data_root, "us", "5m", "comp", &rows, Some("provider_intraday"));
+        let none = |target: Option<&str>| ResultBenchmark::resolve("us", &[], &BTreeMap::new(), five_minute(), target).unwrap();
+        assert!(none(None).is_none() && none(Some("auto")).is_none() && none(Some(" SPX ")).is_none());
+        let comp = none(Some("COMP")).unwrap();
+        assert_eq!((comp.id, comp.label), ("comp", "NASDAQ Composite"));
+        assert_eq!(comp.source, "candle-store/index/us/5m/NAS@IXIC.csv");
+        let curve = load_benchmark_curve_for_interval(&cache, data_root, &comp, five_minute(), "2026-01-05", "2026-01-05").unwrap().unwrap();
+        assert_eq!(curve, BTreeMap::from([
+            ("2026-01-05T09:30:00-05:00".to_string(), 0.0),
+            ("2026-01-05T09:35:00-05:00".to_string(), 1.0),
+            ("2026-01-05T15:55:00-05:00".to_string(), 2.0),
+        ]));
+        // 1m drops the 16:01 settlement tick as well.
+        let one_minute = super::super::CandleInterval::Minute(1);
+        let comp_1m = ResultBenchmark::resolve("us", &[], &BTreeMap::new(), one_minute, Some("comp")).unwrap().unwrap();
+        write_index(
+            data_root, "us", "1m", "comp",
+            &[(et_epoch(9, 30), 99.0), (et_epoch(9, 31), 100.0), (et_epoch(16, 0), 102.0), (et_epoch(16, 1), 102.0)],
+            Some("provider_intraday"),
+        );
+        let curve_1m = load_benchmark_curve_for_interval(&cache, data_root, &comp_1m, one_minute, "2026-01-05", "2026-01-05").unwrap().unwrap();
+        assert_eq!(curve_1m, BTreeMap::from([
+            ("2026-01-05T09:30:00-05:00".to_string(), 0.0),
+            ("2026-01-05T15:59:00-05:00".to_string(), 2.0),
+        ]));
+        // Unattributed rows are never labelled as NASDAQ Composite.
+        write_index(data_root, "us", "5m", "comp", &rows, None);
+        assert!(load_benchmark_curve_for_interval(&cache, data_root, &comp, five_minute(), "2026-01-05", "2026-01-05").unwrap().is_none());
+        // Daily keeps the S&P 500 default.
+        let daily = ResultBenchmark::resolve("us", &[], &BTreeMap::new(), super::super::CandleInterval::Daily, None).unwrap().unwrap();
+        assert_eq!(daily.source, "candle-store/index/us/D/SPI@SPX.csv");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_benchmark_target_of_another_market_is_rejected() {
+        let daily = super::super::CandleInterval::Daily;
+        for (market, target) in [("kr", "comp"), ("kr", "spx"), ("us", "kospi"), ("us", "ndx"), ("us", "kosdaq"), ("kr", "kospi2000")] {
+            let error = ResultBenchmark::resolve(market, &[], &BTreeMap::new(), daily, Some(target)).unwrap_err();
+            assert!(error.starts_with("BENCHMARK_TARGET_INVALID"), "{market}/{target}: {error}");
+        }
+        assert!(ResultBenchmark::resolve("kr", &[], &BTreeMap::new(), daily, Some("")).unwrap().unwrap().id == "kospi");
+        assert_eq!(ResultBenchmark::normalize_target(Some(" Auto ")), None);
+        assert_eq!(ResultBenchmark::normalize_target(Some(" KOSPI200 ")).as_deref(), Some("kospi200"));
     }
 
     #[test]

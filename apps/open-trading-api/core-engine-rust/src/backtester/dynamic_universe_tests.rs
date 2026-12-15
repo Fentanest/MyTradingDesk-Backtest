@@ -215,3 +215,94 @@ fn provenance_and_survivorship_note_are_recorded_in_assumptions_and_warnings() {
         result.data_warnings
     );
 }
+
+#[test]
+fn bt125_sec_filing_proven_delisted_stock_rejects_pre_post_and_triggers_terminal_liquidation() {
+    use crate::us_ticker_identity::{
+        coords,
+        identity_map::{FilingForm, IdentityMapStore, IdentityRecord, SecFilingLifecycleEvidence},
+    };
+    use chrono::NaiveDate;
+
+    let temp = crate::test_temp::TestTempDir::new("bt125-pit-terminal");
+    let root = temp.as_str();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let store = IdentityMapStore::new(&coords::identity_dir(root));
+
+    let ddd_rec = IdentityRecord::new("DDD", "NAS", Some("0004444444"), None, None, 1).unwrap();
+    let aaa_rec = IdentityRecord::new("AAA", "NAS", Some("0005555555"), None, None, 1).unwrap();
+    let ddd_key = ddd_rec.security_key().clone();
+    store.register(ddd_rec).unwrap();
+    store.register(aaa_rec).unwrap();
+
+    // Ensure DDD has a daily file so it is NOT counted as missing price data.
+    let ddd_csv = coords::by_id_csv_path(root, "D", &ddd_key).unwrap();
+    crate::backfill_util::create_parent(&ddd_csv).unwrap();
+    std::fs::write(&ddd_csv, b"ts,open,high,low,close,volume\n").unwrap();
+
+    // Before applying SEC filings: both DDD and AAA are provisional.
+    let (_, prov_before) =
+        crate::screener::pit_membership_proof(root, false, &["DDD".into(), "AAA".into()]).unwrap();
+    assert_eq!(prov_before.us_provisional_candidate_count, Some(2));
+
+    // Apply explicit 8-A12B valid_from (2024-01-05) and Form 25-NSE valid_to (2024-01-21) to DDD.
+    let valid_from = NaiveDate::from_ymd_opt(2024, 1, 5).unwrap();
+    let valid_to = NaiveDate::from_ymd_opt(2024, 1, 21).unwrap();
+    store
+        .apply_sec_filings(&[
+            SecFilingLifecycleEvidence {
+                cik: "0004444444".into(),
+                symbol: Some("DDD".into()),
+                series_id: None,
+                exchange: Some("NAS".into()),
+                valid_from: Some(valid_from),
+                valid_to: None,
+                form: FilingForm::EightA12B,
+                evidence_url: "https://example.invalid/ddd-8a12b.htm".into(),
+            },
+            SecFilingLifecycleEvidence {
+                cik: "0004444444".into(),
+                symbol: Some("DDD".into()),
+                series_id: None,
+                exchange: Some("NAS".into()),
+                valid_from: None,
+                valid_to: Some(valid_to),
+                form: FilingForm::TwentyFiveNse,
+                evidence_url: "https://example.invalid/ddd-25nse.xml".into(),
+            },
+        ])
+        .unwrap();
+
+    let (membership, prov_after) =
+        crate::screener::pit_membership_proof(root, false, &["DDD".into(), "AAA".into()]).unwrap();
+    // DDD is now FinalProven -> provisional count drops 2 -> 1 (only AAA remains provisional).
+    assert_eq!(prov_after.us_provisional_candidate_count, Some(1));
+    // Pre-listing rejected, active window admitted, post-delisting rejected!
+    assert!(!membership("DDD", NaiveDate::from_ymd_opt(2024, 1, 4).unwrap()));
+    assert!(membership("DDD", valid_from));
+    assert!(membership("DDD", valid_to));
+    assert!(!membership("DDD", NaiveDate::from_ymd_opt(2024, 1, 22).unwrap()));
+
+    // Wire the PIT membership proof into dynamic-universe backtest -> DDD is bought while listed
+    // and liquidated via TERMINAL_LIQUIDATION on delisting.
+    let cfg = config("every_n_bars");
+    let mut req = request(&cfg, 44);
+    req.dynamic_membership = Some(MembershipHandle::with_provenance(membership, prov_after));
+    req.membership_evidence = vec![crate::master::PointInTimeMembershipEvidence {
+        symbol: "DDD".into(),
+        status: "verified".into(),
+        reason: String::new(),
+        generation: None,
+        requested_start: req.start_date.clone(),
+        requested_end: req.end_date.clone(),
+        source: Some("sec_filing_proven".into()),
+        first_observed_date: Some("2024-01-05".into()),
+        last_observed_date: Some("2024-01-21".into()),
+        terminal_position_policy: Some("liquidate_at_last_observed_close".into()),
+    }];
+    let buy = crate::dsl::parse_condition("close > 0", crate::dsl::Logic::And).unwrap();
+    let result = engine::run(&req, &candles(19), Some(&buy), None, None, None).unwrap();
+    assert!(result.trades.iter().any(|t| t.symbol == "DDD" && t.direction == "Buy"));
+    assert!(result.trades.iter().any(|t| t.symbol == "DDD" && t.reason == "TERMINAL_LIQUIDATION"));
+    assert!(result.open_positions.iter().all(|p| p.symbol != "DDD"));
+}

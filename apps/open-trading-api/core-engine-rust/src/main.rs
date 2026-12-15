@@ -409,7 +409,13 @@ async fn engine_main() -> i32 {
     // Resume an incremental candle update interrupted by deploy/OOM/reboot (the
     // decision below; `update_checkpoint`/`expired` were settled before the scheduler
     // started).
-    if ledger_writable && update_checkpoint.running && !expired {
+    if ledger_writable
+        && update_checkpoint.running
+        && !expired
+        && candle_store::collection_gate::paused(&state.data_root)
+    {
+        info!("candle daily update: collectors paused at boot; deferring resume until collectors resume");
+    } else if ledger_writable && update_checkpoint.running && !expired {
         let venues = if update_checkpoint.venues.is_empty() {
             candle_store::default_update_venues()
         } else {
@@ -440,7 +446,12 @@ async fn engine_main() -> i32 {
     // throttle; the shared RUNNING lock prevents a duplicate alongside a manual
     // trigger or the daily updater.
     let checkpoint = candle_store::current_progress(&state.data_root);
-    if ledger_writable && checkpoint.running {
+    if ledger_writable
+        && checkpoint.running
+        && candle_store::collection_gate::paused(&state.data_root)
+    {
+        info!("candle backfill: collectors paused at boot; deferring resume until collectors resume");
+    } else if ledger_writable && checkpoint.running {
         let venues = if checkpoint.venues.is_empty() {
             candle_store::parse_venues("krx,nxt")
         } else {

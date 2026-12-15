@@ -61,6 +61,65 @@ pub fn csv_path(data_root: &str, market: &str, timeframe: &str, target: &str) ->
     )
 }
 
+/// Repo-relative canonical path (`candle-store/index/{krx|us}/{D|Nm}/{code}.csv`)
+/// that a result carries as its benchmark `source`. Same mapping as `csv_path`.
+pub fn relative_csv_path(market: &str, timeframe: &str, target: &str) -> Option<String> {
+    let market = safe_component(&market.trim().to_ascii_lowercase())?;
+    let timeframe = canonical_timeframe(timeframe)?;
+    let code = canonical_target(&market, target)?;
+    Some(format!("candle-store/index/{market}/{timeframe}/{code}.csv"))
+}
+
+/// Relabel session-filtered index minutes onto the equity bar labels so the
+/// index and equity series intersect 1:1 (no bar is invented):
+/// - `us`: provider end label -> equity start label (`ts - bar_secs`).
+/// - `krx`: provider start label -> equity end label (`ts + bar_secs`); the
+///   regular-close closing-auction bar (default 15:30 KST, or D546 calendar
+///   override) stays at the close and wins a same-timestamp clash.
+///
+/// Input must already be filtered via `index_minute_session::filter_regular_index_minute_bars`;
+/// output is sorted and unique by `ts`.
+pub fn align_index_minutes_to_equity_bars(
+    data_root: Option<&str>,
+    market: &str,
+    timeframe: &str,
+    candles: Vec<Candle>,
+) -> Vec<Candle> {
+    use chrono::Timelike;
+    let Some(minutes) = crate::index_minute_session::timeframe_minutes(timeframe) else {
+        return candles;
+    };
+    let width = minutes * 60;
+    let is_us = market.trim().eq_ignore_ascii_case("us");
+    let default_kr_close = i64::from(crate::domestic_session::boundary("krx_session_close"));
+    let kr_windows = if is_us {
+        std::collections::BTreeMap::new()
+    } else {
+        data_root
+            .map(|root| crate::index_minute_session::regular_session_window_map(root, market))
+            .unwrap_or_default()
+    };
+    let mut sorted = candles;
+    sorted.sort_by_key(|candle| candle.ts);
+    let mut aligned: std::collections::BTreeMap<i64, Candle> = std::collections::BTreeMap::new();
+    for mut candle in sorted {
+        if is_us {
+            candle.ts -= width;
+        } else if let Some(utc) = chrono::DateTime::from_timestamp(candle.ts, 0) {
+            let kst = utc.with_timezone(&chrono_tz::Asia::Seoul);
+            let close_secs = kr_windows
+                .get(&kst.date_naive())
+                .map(|&(_, close)| close)
+                .unwrap_or(default_kr_close);
+            if i64::from(kst.num_seconds_from_midnight()) < close_secs {
+                candle.ts += width;
+            }
+        }
+        aligned.insert(candle.ts, candle);
+    }
+    aligned.into_values().collect()
+}
+
 struct BenchmarkBackfillUnavailable;
 
 impl crate::historical_reader::BackfillSink for BenchmarkBackfillUnavailable {
@@ -350,6 +409,194 @@ mod tests {
         let cold_cache = crate::historical_reader::HistoricalCandleCache::new();
         assert_eq!(read(&cold_cache, data_root, "krx", "1d", "kospi").unwrap(), expected);
         assert_eq!(std::fs::read(&marker).unwrap(), b"conflict");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn kst(day: u32, h: u32, m: u32) -> i64 {
+        crate::candle::kst_naive_to_epoch(
+            chrono::NaiveDate::from_ymd_opt(2026, 1, day).unwrap().and_hms_opt(h, m, 0).unwrap(),
+        )
+    }
+
+    fn et(month: u32, day: u32, h: u32, m: u32) -> i64 {
+        use chrono::TimeZone;
+        chrono_tz::America::New_York
+            .with_ymd_and_hms(2026, month, day, h, m, 0)
+            .unwrap()
+            .timestamp()
+    }
+
+    fn bar(ts: i64) -> Candle {
+        Candle::new(ts, 100.0, 100.0, 100.0, 100.0, 0.0)
+    }
+
+    #[test]
+    fn relative_path_matches_the_canonical_store_layout() {
+        assert_eq!(relative_csv_path("krx", "1d", "kospi").unwrap(), "candle-store/index/krx/D/001.csv");
+        assert_eq!(relative_csv_path("krx", "5m", "kospi200").unwrap(), "candle-store/index/krx/5m/101.csv");
+        assert_eq!(relative_csv_path("krx", "240m", "kosdaq").unwrap(), "candle-store/index/krx/240m/301.csv");
+        assert_eq!(relative_csv_path("us", "1m", "comp").unwrap(), "candle-store/index/us/1m/NAS@IXIC.csv");
+        assert_eq!(relative_csv_path("us", "1d", "spx").unwrap(), "candle-store/index/us/D/SPI@SPX.csv");
+        assert!(relative_csv_path("us", "1m", "../x").is_none());
+    }
+
+    #[test]
+    fn us_session_filter_drops_flat_repeats_and_aligns_end_labels_to_start() {
+        // Jan (EST) and Jul (EDT): the DST offset must not change the ET window.
+        for (month, day) in [(1, 6), (7, 7)] {
+            let rows = vec![
+                bar(et(month, day, 9, 30)),
+                bar(et(month, day, 9, 35)),
+                bar(et(month, day, 16, 0)),
+                bar(et(month, day, 16, 5)),
+                bar(et(month, day, 16, 10)),
+                bar(et(month, day, 19, 0)),
+            ];
+            let kept = crate::index_minute_session::filter_regular_index_minute_bars(None, "us", "5m", rows);
+            assert_eq!(
+                kept.iter().map(|c| c.ts).collect::<Vec<_>>(),
+                vec![et(month, day, 9, 35), et(month, day, 16, 0)],
+            );
+            let aligned = align_index_minutes_to_equity_bars(None, "us", "5m", kept);
+            assert_eq!(
+                aligned.iter().map(|c| c.ts).collect::<Vec<_>>(),
+                vec![et(month, day, 9, 30), et(month, day, 15, 55)],
+            );
+            // 1m drops the 16:01 post-close settlement tick as well.
+            let kept_1m = crate::index_minute_session::filter_regular_index_minute_bars(
+                None, "us", "1m",
+                vec![bar(et(month, day, 9, 30)), bar(et(month, day, 9, 31)), bar(et(month, day, 16, 0)), bar(et(month, day, 16, 1))],
+            );
+            assert_eq!(
+                kept_1m.iter().map(|c| c.ts).collect::<Vec<_>>(),
+                vec![et(month, day, 9, 31), et(month, day, 16, 0)],
+            );
+        }
+        // Saturday rows are never regular session.
+        assert!(crate::index_minute_session::filter_regular_index_minute_bars(
+            None, "us", "5m", vec![bar(et(1, 10, 10, 0))],
+        ).is_empty());
+        // In-session zero-volume rows are kept (t3518 indexes carry no volume).
+        assert_eq!(
+            crate::index_minute_session::filter_regular_index_minute_bars(
+                None, "us", "5m", vec![bar(et(1, 6, 10, 0))],
+            ).len(),
+            1,
+        );
+        let hourly = align_index_minutes_to_equity_bars(None, "us", "240m", vec![bar(et(1, 6, 12, 0)), bar(et(1, 6, 16, 0))]);
+        assert_eq!(hourly.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![et(1, 6, 8, 0), et(1, 6, 12, 0)]);
+    }
+
+    #[test]
+    fn kr_session_filter_drops_after_close_and_aligns_start_labels_to_end() {
+        let rows = vec![
+            bar(kst(2, 8, 59)),
+            bar(kst(2, 9, 0)),
+            bar(kst(2, 15, 25)),
+            bar(kst(2, 15, 30)),
+            bar(kst(2, 15, 31)),
+            bar(kst(2, 15, 32)),
+            bar(kst(3, 9, 0)), // 2026-01-03 is a Saturday
+        ];
+        let kept = crate::index_minute_session::filter_regular_index_minute_bars(None, "krx", "5m", rows);
+        assert_eq!(kept.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![kst(2, 9, 0), kst(2, 15, 25), kst(2, 15, 30)]);
+        let mut real_close = bar(kst(2, 15, 30));
+        real_close.close = 123.0;
+        let aligned = align_index_minutes_to_equity_bars(
+            None, "krx", "5m", vec![bar(kst(2, 9, 0)), bar(kst(2, 15, 25)), real_close],
+        );
+        assert_eq!(aligned.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![kst(2, 9, 5), kst(2, 15, 30)]);
+        // 15:25 + 5m collides with the 15:30 closing bar; the real closing bar wins.
+        assert_eq!(aligned[1].close, 123.0);
+        // Wide frames follow the equity End label (15:01..15:30 -> 16:00, 13:01..15:30 -> 17:00).
+        let hourly = align_index_minutes_to_equity_bars(None, "krx", "60m", vec![bar(kst(2, 9, 0)), bar(kst(2, 15, 0))]);
+        assert_eq!(hourly.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![kst(2, 10, 0), kst(2, 16, 0)]);
+        let wide = align_index_minutes_to_equity_bars(None, "krx", "240m", vec![bar(kst(2, 9, 0)), bar(kst(2, 13, 0))]);
+        assert_eq!(wide.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![kst(2, 13, 0), kst(2, 17, 0)]);
+    }
+
+    #[test]
+    fn d546_early_close_and_special_kr_windows_filter_and_align_through_shared_module() {
+        use crate::calendar_contract::{BoundaryOverrides, BoundaryWindow};
+        use crate::data_integrity_ledger::{CalendarProof, CalendarState, MarketCalendarEntry, MarketCalendarLedger};
+        let make_entry = |market: &str, venue: &str, date: &str, tz: &str, start: &str, end: &str| MarketCalendarEntry {
+            basis: "confirmed".into(),
+            market: market.into(),
+            venue: venue.into(),
+            date: date.into(),
+            state: CalendarState::ConfirmedOpen,
+            source: "fixture:boundary".into(),
+            proof: CalendarProof {
+                official: None,
+                proof_id: String::new(),
+                kind: "fixture_boundary".into(),
+                provider_record_refs: Vec::new(),
+                raw_response_refs: Vec::new(),
+                request_hashes: Vec::new(),
+                response_hashes: Vec::new(),
+                end_proofs: Vec::new(),
+                source_refs: Vec::new(),
+                source_row_hashes: Vec::new(),
+            },
+            boundary_overrides: Some(BoundaryOverrides {
+                suppressed_windows: Vec::new(),
+                timezone: tz.into(),
+                windows: vec![BoundaryWindow {
+                    window_code: "regular".into(),
+                    start: start.into(),
+                    end: end.into(),
+                }],
+                candle_slot_contract_sha256: "fixture".into(),
+                boundary_proof_id: "fixture".into(),
+            }),
+            holiday_observation: None,
+        };
+        let root = crate::test_temp::TestTempDir::new("bt116-d546-align");
+        let ledger = MarketCalendarLedger {
+            schema_version: 2,
+            writer_revision: "n14-holiday-observation-writer-v1".into(),
+            generated_at: "2026-12-15T00:00:00Z".into(),
+            entries: vec![
+                make_entry("us", "regular", "20261127", "America/New_York", "09:30:00", "13:00:00"),
+                make_entry("kr", "krx", "20261119", "Asia/Seoul", "10:00:00", "16:30:00"),
+            ],
+        };
+        std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
+        std::fs::write(root.join("shared/market-calendar/market-ledger.json"), serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let data_root = root.to_str().unwrap();
+
+        // US 2026-11-27 early close (13:00 ET): 5m drops 13:05+; 120m keeps 14:00 (12:00..13:00 overlap) and drops 16:00.
+        let us_5m = crate::index_minute_session::filter_regular_index_minute_bars(
+            Some(data_root), "us", "5m",
+            vec![bar(et(11, 27, 13, 0)), bar(et(11, 27, 13, 5)), bar(et(11, 27, 14, 0))],
+        );
+        assert_eq!(us_5m.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![et(11, 27, 13, 0)]);
+        let us_120m = crate::index_minute_session::filter_regular_index_minute_bars(
+            Some(data_root), "us", "120m",
+            vec![bar(et(11, 27, 12, 0)), bar(et(11, 27, 14, 0)), bar(et(11, 27, 16, 0))],
+        );
+        let us_120m_aligned = align_index_minutes_to_equity_bars(Some(data_root), "us", "120m", us_120m);
+        assert_eq!(
+            us_120m_aligned.iter().map(|c| c.ts).collect::<Vec<_>>(),
+            vec![et(11, 27, 10, 0), et(11, 27, 12, 0)],
+        );
+
+        // KR 2026-11-19 delayed session (10:00..16:30 KST): 09:00 and 16:31 dropped, 16:30 closing bar stays at 16:30.
+        let kst_nov = |h: u32, m: u32| crate::candle::kst_naive_to_epoch(
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 19).unwrap().and_hms_opt(h, m, 0).unwrap(),
+        );
+        let mut kr_close = bar(kst_nov(16, 30));
+        kr_close.close = 777.0;
+        let kr_kept = crate::index_minute_session::filter_regular_index_minute_bars(
+            Some(data_root), "krx", "5m",
+            vec![bar(kst_nov(9, 0)), bar(kst_nov(10, 0)), bar(kst_nov(16, 25)), kr_close, bar(kst_nov(16, 31))],
+        );
+        let kr_aligned = align_index_minutes_to_equity_bars(Some(data_root), "krx", "5m", kr_kept);
+        assert_eq!(
+            kr_aligned.iter().map(|c| c.ts).collect::<Vec<_>>(),
+            vec![kst_nov(10, 5), kst_nov(16, 30)],
+        );
+        assert_eq!(kr_aligned[1].close, 777.0);
         std::fs::remove_dir_all(root).unwrap();
     }
 

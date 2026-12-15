@@ -34,6 +34,48 @@ pub(crate) struct ExecutionWindow {
     pub end_utc: i64,
 }
 
+/// Shared `/v2/capabilities` observation. Guarded by a std mutex that is never
+/// held across an `.await`: the refresh runs in its own spawned task so a
+/// caller future that is no longer polled cannot strand its peers (BT #137).
+#[derive(Debug, Default)]
+struct HealthCache {
+    cached: Option<(tokio::time::Instant, Value)>,
+    generation: u64,
+    refreshing: Option<Arc<tokio::sync::Notify>>,
+}
+
+/// Clears `refreshing` and wakes waiters even if the refresh task panics or is
+/// aborted (runtime shutdown).
+struct RefreshGuard {
+    cache: Arc<std::sync::Mutex<HealthCache>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .refreshing
+                .as_ref()
+                .is_some_and(|n| Arc::ptr_eq(n, &self.notify))
+            {
+                cache.refreshing = None;
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+fn health_keys(value: &Value, tr: &str) -> Option<usize> {
+    if value["key_pool"] != "v1" {
+        return None;
+    }
+    let healthy = value["trs"][tr]["healthy_keys"].as_u64()?;
+    let unique = value["trs"][tr]["unique_keys"].as_u64()?;
+    Some(healthy.min(unique).min(64) as usize)
+}
+
 #[derive(Debug, Clone)]
 pub struct Client {
     base: String,
@@ -43,7 +85,7 @@ pub struct Client {
     sequence: Arc<AtomicU64>,
     // Tokio's monotonic clock: identical to std time in production, while
     // paused-clock tests can place the 1s TTL boundary deterministically.
-    collection_health: Arc<tokio::sync::Mutex<Option<(tokio::time::Instant, Value)>>>,
+    collection_health: Arc<std::sync::Mutex<HealthCache>>,
     /// Data root whose shutdown gate ends transport retries. `None` (tests,
     /// tools) never waits on or consults a gate.
     shutdown_root: Option<String>,
@@ -283,39 +325,77 @@ impl Client {
     pub(crate) async fn collection_key_health(&self, tr: &str) -> Option<usize> {
         // Shared across cloned clients and both TRs. Coalesce concurrent refreshes
         // and cache errors as zero health, without probing through /execute.
-        let mut cache = self.collection_health.lock().await;
-        if cache
-            .as_ref()
-            .is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(1))
-        {
-            let value = match self
-                .http
-                .get(format!("{}/v2/capabilities", self.base))
-                .timeout(std::time::Duration::from_secs(2))
-                .send()
-                .await
-            {
-                Ok(response) if response.status().is_success() => {
-                    response.json::<Value>().await.unwrap_or(Value::Null)
+        let (notify, seen_gen) = {
+            let mut cache = self.collection_health.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, value)) = cache.cached.as_ref() {
+                if at.elapsed() < std::time::Duration::from_secs(1) {
+                    return health_keys(value, tr);
                 }
-                _ => Value::Null,
+            }
+            let seen_gen = cache.generation;
+            let notify = match cache.refreshing.clone() {
+                Some(notify) => notify,
+                None => {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    cache.refreshing = Some(notify.clone());
+                    let task_cache = self.collection_health.clone();
+                    let task_notify = notify.clone();
+                    let http = self.http.clone();
+                    let url = format!("{}/v2/capabilities", self.base);
+                    tokio::spawn(async move {
+                        let _guard = RefreshGuard {
+                            cache: task_cache.clone(),
+                            notify: task_notify.clone(),
+                        };
+                        let value = match http
+                            .get(url)
+                            .timeout(std::time::Duration::from_secs(2))
+                            .send()
+                            .await
+                        {
+                            Ok(response) if response.status().is_success() => {
+                                response.json::<Value>().await.unwrap_or(Value::Null)
+                            }
+                            _ => Value::Null,
+                        };
+                        let mut cache = task_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.cached = Some((tokio::time::Instant::now(), value));
+                        cache.generation = cache.generation.wrapping_add(1);
+                        // Clear the in-flight marker in the same critical section as the
+                        // result, so a peer never sees a new generation with `refreshing`
+                        // still set. The guard stays as the panic/abort safety net.
+                        if cache.refreshing.as_ref().is_some_and(|n| Arc::ptr_eq(n, &task_notify)) {
+                            cache.refreshing = None;
+                        }
+                    });
+                    notify
+                }
             };
-            *cache = Some((tokio::time::Instant::now(), value));
+            (notify, seen_gen)
+        };
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        // Re-check after registering so a refresh finishing in between is not lost.
+        let done = {
+            let cache = self.collection_health.lock().unwrap_or_else(|e| e.into_inner());
+            cache.generation != seen_gen || cache.refreshing.is_none()
+        };
+        if !done {
+            notified.await;
         }
-        let value = &cache.as_ref().expect("refreshed health").1;
-        if value["key_pool"] != "v1" {
+        let cache = self.collection_health.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.generation == seen_gen {
             return None;
         }
-        let healthy = value["trs"][tr]["healthy_keys"].as_u64()?;
-        let unique = value["trs"][tr]["unique_keys"].as_u64()?;
-        Some(healthy.min(unique).min(64) as usize)
+        health_keys(&cache.cached.as_ref()?.1, tr)
     }
 
     /// Last observed health without awaiting a refresh. The 30-second update
     /// tick uses this to avoid launching a retry whose pool is known closed.
     pub(crate) fn cached_collection_key_health(&self, tr: &str) -> Option<usize> {
-        let cache = self.collection_health.try_lock().ok()?;
-        let (at, value) = cache.as_ref()?;
+        let cache = self.collection_health.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, value) = cache.cached.as_ref()?;
         // A zero older than the tick period is not evidence that the pool is
         // still closed; let the caller retry and re-observe instead.
         if at.elapsed() > std::time::Duration::from_secs(
@@ -323,19 +403,14 @@ impl Client {
         ) {
             return None;
         }
-        if value["key_pool"] != "v1" {
-            return None;
-        }
-        let healthy = value["trs"][tr]["healthy_keys"].as_u64()?;
-        let unique = value["trs"][tr]["unique_keys"].as_u64()?;
-        Some(healthy.min(unique).min(64) as usize)
+        health_keys(value, tr)
     }
 
     #[cfg(test)]
     pub(crate) async fn test_age_collection_health(&self, age: std::time::Duration) {
-        let mut cache = self.collection_health.lock().await;
-        if let Some((_, value)) = cache.take() {
-            *cache = Some((tokio::time::Instant::now() - age, value));
+        let mut cache = self.collection_health.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, value)) = cache.cached.take() {
+            cache.cached = Some((tokio::time::Instant::now() - age, value));
         }
     }
 
@@ -477,6 +552,51 @@ mod tests {
         ExecuteResponseWire,
     };
     use serde_json::json;
+
+    #[tokio::test]
+    async fn bt137_collection_key_health_unpolled_caller_does_not_deadlock_peers() {
+        use super::*;
+        use std::future::Future;
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let (seen, held, here) = (requests.clone(), gate.clone(), arrived.clone());
+        let app = axum::Router::new().route(
+            "/v2/capabilities",
+            axum::routing::get(move || {
+                let (seen, held, here) = (seen.clone(), held.clone(), here.clone());
+                async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    here.notify_one();
+                    held.notified().await;
+                    axum::Json(json!({"key_pool":"v1","trs":{
+                        "g3204":{"healthy_keys":3,"unique_keys":3},
+                        "t1405":{"healthy_keys":2,"unique_keys":3}}}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::test_fixture(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // Caller A is polled once and then never again (an unpolled
+        // FuturesUnordered worker); it must not own the refresh.
+        let mut a = Box::pin(client.healthy_collection_keys("g3204"));
+        assert!(futures::poll!(a.as_mut()).is_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("the refresh request reached the handler");
+        gate.notify_one(); // stored permit: releases the handler even before it waits
+        let b = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.healthy_collection_keys("t1405"),
+        )
+        .await
+        .expect("peer caller must not deadlock behind an unpolled caller");
+        assert_eq!(b, 2);
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _: &dyn Future<Output = usize> = &a;
+        server.abort();
+    }
 
     #[tokio::test]
     async fn weekday_period_rpc_uses_normal_transport_without_window() {
