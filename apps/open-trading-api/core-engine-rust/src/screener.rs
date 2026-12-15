@@ -346,9 +346,19 @@ pub(crate) fn pit_membership_proof(
                 .map_err(|e| format!("PIT_MEMBERSHIP_UNPROVEN: US identity map unreadable: {e}"))?,
         );
         let us_provisional_count = count_us_provisional_candidates(&map, pool);
-        let survivorship_note = (us_provisional_count > 0).then(|| format!(
-            "미장 후보군 중 {us_provisional_count}종목은 US identity-map에서 상장·폐지 경계(valid_from/valid_to)가 미확정(provisional_unverified) 상태입니다. identity-map은 티커 식별자 귀속과 등록된 재사용·폐지 경계를 검증하지만, 미확정 종목의 과거 상장 여부는 저장된 일봉 존재에 의존하므로 생존 편향이 남을 수 있습니다."
-        ));
+        let delisted_missing_price_count = count_us_delisted_without_candles(data_root, &map, pool);
+        let mut notes = Vec::new();
+        if us_provisional_count > 0 {
+            notes.push(format!(
+                "미장 후보군 중 {us_provisional_count}종목은 US identity-map에서 상장·폐지 경계(valid_from/valid_to)가 미확정(provisional_unverified) 상태입니다. identity-map은 티커 식별자 귀속과 등록된 재사용·폐지 경계를 검증하지만, 미확정 종목의 과거 상장 여부는 저장된 일봉 존재에 의존하므로 생존 편향이 남을 수 있습니다."
+            ));
+        }
+        if delisted_missing_price_count > 0 {
+            notes.push(format!(
+                "과거 상장폐지 확정 종목 중 {delisted_missing_price_count}종목은 과거 가격 데이터 미보유로 시뮬레이션에서 제외됩니다."
+            ));
+        }
+        let survivorship_note = (!notes.is_empty()).then(|| notes.join(" "));
         let provenance = DynamicUniverseProvenance {
             candidate_pool_source: "us_identity_map".into(),
             membership_basis: "us_identity_map_coords".into(),
@@ -386,6 +396,47 @@ fn count_us_provisional_candidates(
                 .is_some_and(|sym| provisional_symbols.contains(sym.as_str()))
         })
         .count()
+}
+
+/// BT #125 stage 1: count confirmed delisted US records (`valid_to.is_some()`)
+/// in `pool` that have no stored daily candles on disk, so backtest provenance
+/// honestly discloses missing historical price data instead of silently dropping them.
+fn count_us_delisted_without_candles(
+    data_root: &str,
+    map: &crate::us_ticker_identity::identity_map::IdentityMap,
+    pool: &[String],
+) -> usize {
+    use crate::us_ticker_identity::{coords, identity_map::ConflictState};
+    let pool_set: std::collections::HashSet<String> = pool
+        .iter()
+        .filter_map(|raw| crate::us_candle_store::normalize_symbol(raw))
+        .collect();
+    let mut missing: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for r in map.records() {
+        if r.valid_to.is_none() || r.conflict_state != ConflictState::None {
+            continue;
+        }
+        let mut matched = Vec::new();
+        if pool_set.contains(r.symbol.as_str()) {
+            matched.push(r.symbol.as_str());
+        }
+        for alias in r.aliases() {
+            if pool_set.contains(alias.symbol.as_str()) {
+                matched.push(alias.symbol.as_str());
+            }
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        let has_daily = coords::by_id_csv_path(data_root, "D", r.security_key())
+            .is_ok_and(|p| p.exists());
+        if !has_daily {
+            for sym in matched {
+                missing.insert(sym);
+            }
+        }
+    }
+    missing.len()
 }
 
 /// BT #82-B period-overlapping historical candidate pool (no survivorship narrowing
