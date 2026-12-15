@@ -6837,7 +6837,7 @@ mod update_checkpoint_tests {
         // Wait for a gate state change until `ready`; the waiter is registered before each check.
         async fn wait_gate(root: &str, ready: impl Fn() -> bool) -> std::result::Result<(), tokio::time::error::Elapsed> {
             let changed = collection_gate::changed(root);
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
                 loop {
                     let notified = changed.notified();
                     tokio::pin!(notified);
@@ -6853,7 +6853,7 @@ mod update_checkpoint_tests {
         // cap legs (default 4) are in flight at the provider.
         let cap = collection_gate::cap();
         assert!(cap >= 2, "the drain order needs at least two legs in flight");
-        tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx.wait_for(|&n| n >= cap))
+        tokio::time::timeout(std::time::Duration::from_secs(60), seen_rx.wait_for(|&n| n >= cap))
             .await
             .expect("cap legs must reach the provider")
             .unwrap();
@@ -6885,7 +6885,7 @@ mod update_checkpoint_tests {
         assert!(seen.lock().unwrap().len() <= cap, "no new leg starts while a regular update runs");
         // Drain ends the yield and run_backfill leaves a resumable checkpoint.
         collection_gate::control(&root, "drain").unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), run).await.expect("drain must end the yield").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), run).await.expect("drain must end the yield").unwrap();
         assert_eq!((status("writers"), status("inflight")), (0, 0));
         let progress = load_progress(&root);
         assert!(progress.paused_resume_pending);

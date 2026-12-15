@@ -386,7 +386,7 @@ async fn bt141_paused_resume_pending_immediate_failure_does_not_spin_and_exposes
     // walking to FLOOR_DATE within the 30 s wait.
     let _floor = TestBackfillFloorGuard::set(
         &root,
-        (crate::util::today_kst_date() - Duration::days(3)).format("%Y%m%d").to_string(),
+        (crate::util::today_kst_date() - Duration::days(60)).format("%Y%m%d").to_string(),
     );
     let _owner = crate::series_ledger_store::test_owner(&root);
     crate::provider_bad_rows::tests::initialize(&root);
