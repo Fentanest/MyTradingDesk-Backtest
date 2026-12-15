@@ -455,7 +455,7 @@ fn settle(
         }
         if r.coordinate.starts_with("candle-store/us/") {
             if r.retirement { crate::us_candle_store::retire_coordinate(root, &r.coordinate)?; }
-            else { crate::us_candle_store::reset_coordinate(root, &r.coordinate)?; }
+            else { crate::us_candle_store::reset_coordinate_preserving_basis(root, &r.coordinate)?; }
         } else {
             reset_checkpoints(root, &r.coordinate, r.retirement)?;
         }
@@ -562,6 +562,17 @@ fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
             .values_mut()
             .filter(|s| s.venue == venue && s.symbol == symbol && s.timeframe == period)
         {
+            if state.basis_change.is_none() && state.last_error_class == "basis_mismatch" {
+                let detected_at = if state.last_seen_at.is_empty() {
+                    state.first_seen_at.clone()
+                } else {
+                    state.last_seen_at.clone()
+                };
+                state.basis_change = Some(crate::basis_change::BasisChange {
+                    detected_at,
+                    ..Default::default()
+                });
+            }
             state.kis_pages = None;
             state.commit_intent = None;
             state.manual_retry_id = None;
@@ -571,6 +582,9 @@ fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
             state.coverage_state = UpdateCoverageState::MissingRetryable;
             state.last_error_class = "period_reset_receiving".into();
             state.resolved_at = None;
+            if state.basis_change.is_some() {
+                state.was_isolated = true;
+            }
         }
         if retirement { progress.coordinates.retain(|_, s| !(s.venue == venue && s.symbol == symbol && s.timeframe == period)); }
         progress.period_exhausted.remove(&key);
@@ -622,6 +636,56 @@ pub(crate) fn finish_receiving(root: &str, c: &str) -> Result<()> {
             r.receiving = false;
             save(root, &r)?;
         }
+        clear_basis_receiving(root, c)?;
+    }
+    Ok(())
+}
+
+/// BT #150: only full reception clears a preserved period-reset basis change.
+/// Failure/stop paths never call this, so the item stays in the list.
+fn clear_basis_receiving(root: &str, c: &str) -> Result<()> {
+    if c.starts_with("candle-store/us/") {
+        return crate::us_candle_store::finish_period_reset(root, c);
+    }
+    let parts: Vec<_> = c.split('/').collect();
+    let (venue, period, symbol) = match parts.as_slice() {
+        ["candle-store", venue @ ("krx" | "nxt" | "unified"), period, file] => {
+            (*venue, *period, file.trim_end_matches(".csv"))
+        }
+        _ => return Ok(()),
+    };
+    let checkpoint = parallel_update::checkpoint_lock(root);
+    let _guard = checkpoint.lock().unwrap();
+    if !update_progress_path(root).try_exists()? {
+        return Ok(());
+    }
+    let mut progress = parallel_update::load(root)?;
+    let mut changed = false;
+    for state in progress.coordinates.values_mut().filter(|state| {
+        state.venue == venue && state.symbol == symbol && state.timeframe == period
+    }) {
+        if state.basis_change.is_some()
+            || matches!(
+                state.last_error_class.as_str(),
+                "basis_mismatch" | "period_reset_receiving"
+            )
+        {
+            state.basis_change = None;
+            if matches!(
+                state.last_error_class.as_str(),
+                "basis_mismatch" | "period_reset_receiving"
+            ) {
+                state.last_error_class.clear();
+                state.last_error.clear();
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        crate::backfill_util::write_atomic(
+            &update_progress_path(root),
+            &serde_json::to_string(&progress)?,
+        )?;
     }
     Ok(())
 }

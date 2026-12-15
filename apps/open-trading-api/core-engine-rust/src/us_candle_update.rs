@@ -1067,6 +1067,17 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                     .coverage_state
                     .is_complete()
                     .then(|| Utc::now().to_rfc3339());
+                if item.state.coverage_state.is_complete()
+                    && (item.state.basis_change.is_some()
+                        || matches!(
+                            item.state.last_error_class.as_str(),
+                            "basis_mismatch" | "period_reset_receiving"
+                        ))
+                {
+                    item.state.basis_change = None;
+                    item.state.last_error_class.clear();
+                    item.state.last_error.clear();
+                }
                 item.busy_retry_count = 0;
                 if item.state.coverage_state == Coverage::SupplyUnavailable {
                     item.state.next_retry_at = Some((Utc::now() + Duration::days(7)).to_rfc3339());
@@ -1133,9 +1144,45 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                 update_metrics::updater_error(&error.error_class, error.retry_after_secs);
                 st.errors += 1;
                 item.state.was_isolated = true;
+                let now = Utc::now().to_rfc3339();
+                let had_basis_mismatch = item.state.basis_change.is_some()
+                    || item.state.last_error_class == "basis_mismatch";
+                if error.error_class == "basis_mismatch" {
+                    let detected_at = item
+                        .state
+                        .basis_change
+                        .as_ref()
+                        .map(|basis| basis.detected_at.clone())
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| now.clone());
+                    let previous = item.state.basis_change.clone();
+                    let detail = error.basis_change.as_ref();
+                    item.state.basis_change = Some(crate::basis_change::BasisChange {
+                        detected_at,
+                        reference_bucket: detail
+                            .and_then(|d| d.reference_bucket.clone())
+                            .or_else(|| previous.as_ref().and_then(|b| b.reference_bucket.clone())),
+                        ratio: detail
+                            .and_then(|d| d.ratio)
+                            .or_else(|| previous.as_ref().and_then(|b| b.ratio)),
+                        issue_kind: detail
+                            .and_then(|d| d.issue_kind.clone())
+                            .or_else(|| previous.as_ref().and_then(|b| b.issue_kind.clone())),
+                    });
+                } else if had_basis_mismatch && item.state.basis_change.is_none() {
+                    let detected_at = if item.state.last_seen_at.is_empty() {
+                        item.state.first_seen_at.clone()
+                    } else {
+                        item.state.last_seen_at.clone()
+                    };
+                    item.state.basis_change = Some(crate::basis_change::BasisChange {
+                        detected_at,
+                        ..Default::default()
+                    });
+                }
                 item.state.last_error_class = error.error_class.clone();
                 item.state.last_error = error.message;
-                item.state.last_seen_at = Utc::now().to_rfc3339();
+                item.state.last_seen_at = now;
                 item.state.proof_ids.extend(error.proof_ids);
                 item.state.coverage_state = if error.kind == ErrorKind::RecoveryConflict {
                     Coverage::RecoveryConflict

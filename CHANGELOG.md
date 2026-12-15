@@ -1,3 +1,10 @@
+## 미출고 — BT #150 소급 변경 다시 받기 목록·백테스트 경고 (2026-12-15)
+
+- DeepSeek: 수정주가 소급 변경으로 `basis_mismatch` 가 기록된 활성 좌표(국장·미장 공용)를 수집 현황의 「소급 변경 감지 — 다시 받기 필요」 목록으로 노출했다. `UpdateCoordinateState.basis_change`(감지 시각·겹친 봉·옛/새 비율·issue kind)를 최소 필드로 추가하고, 기존 `/api/candles/ingestion/summary` 최상위에 `basis_changes`(100건 상한·`total`·`truncated`, `receiving`)를 additive 로 실었다. 화면은 기존 `이력 다시 적재` 화면으로 주기별 링크(`D`→U10 reimport, `W/M/Y`→period_reset)하며 `total`·`외 N건`·「다시 받는 중」을 표시한다.
+- DeepSeek: 활성 판정은 `was_isolated && !coverage_state.is_complete() && resolved_at == null`과 basis 기록을 기준으로 하며, U10 `settle()` 성공과 period_reset 정상 수신 완료(`finish_receiving`) 때 해소된다. period_reset 은 apply 시 `basis_change` 를 보존해 수신 실패·중단 시 목록에 남고, `period_reset_receiving` 상태로 「다시 받는 중」을 표시한다. 자동 period_reset 은 하지 않는다.
+- DeepSeek: 두 백테스트 엔진이 활성 좌표를 실제로 사용할 때 기존 공용 `data_warnings` 계약에 같은 정본 문자열(`계약: apps/open-trading-api/contracts/backtest-basis-change-warning-v1.md`)을 넣는다(Rust `ProvenHistoricalLoader`, LEAN 서비스 데이터 준비). 결과는 차단하지 않으며 기존 결과 화면 신뢰 낮음 경고 박스에 표시된다. 미장 일봉의 감지 생성원 추가는 BT #154 로 분리했다.
+- DeepSeek: Playwright 0.5초 간격 문구 고정(배경 갱신 2회 이상)과 전/후 사진, Rust·LEAN 경고 문구·해소 시험을 추가했다. 정식 검수·통합·출고 대기.
+
 ## 미출고 — BT #146 LEAN UtcTime naive/aware 수리 (2026-12-15)
 
 - DeepSeek: LEAN 생성 코드의 봉별 equity epoch 계산이 aware `self.UtcTime` 에서 naive `datetime(1970, 1, 1)` 을 빼다 실패하던 결함을 같은 UTC 기준(`datetime(1970, 1, 1, tzinfo=timezone.utc)`)으로 고쳤고, 버전에 따라 naive 일 수 있는 `UtcTime` 도 UTC 로 간주해 차감한다. 실제 LEAN 이미지로 국장·미장 × 일봉·분봉(미장 분봉은 2026-11-01 DST fold 포함)을 생성기 → LEAN 컨테이너 → 결과 로더까지 확인하는 opt-in probe(`tests/lean_real_run_krus_probe.py`, `RUN_REAL_LEAN_E2E=1`)와 기본군 단위 시험(`tests/test_lean_codegen_utc.py`)을 추가했다. 정식 검수·통합·출고 대기.

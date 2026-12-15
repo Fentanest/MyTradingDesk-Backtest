@@ -820,6 +820,8 @@ pub struct UpdateCoordinateState {
     pub proof_ids: Vec<String>,
     pub resolved_at: Option<String>,
     pub was_isolated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basis_change: Option<crate::basis_change::BasisChange>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -3161,6 +3163,7 @@ pub(crate) struct UpdateAttemptError {
     pub(crate) message: String,
     pub(crate) retry_after_secs: Option<u64>,
     pub(crate) proof_ids: Vec<String>,
+    pub(crate) basis_change: Option<crate::basis_change::BasisChangeDetail>,
 }
 
 fn retry_after_seconds(message: &str) -> Option<u64> {
@@ -3182,6 +3185,7 @@ pub(crate) fn classify_attempt_error(
             message,
             retry_after_secs: None,
             proof_ids: vec![],
+            basis_change: None,
         };
     }
     if error.is::<MinuteCollectionUnavailable>() {
@@ -3191,6 +3195,7 @@ pub(crate) fn classify_attempt_error(
             message,
             retry_after_secs: None,
             proof_ids: vec![],
+            basis_change: None,
         };
     }
     if let Some(_store_error) = error.downcast_ref::<crate::series_ledger_store::StoreError>() {
@@ -3201,6 +3206,7 @@ pub(crate) fn classify_attempt_error(
                 message,
                 retry_after_secs: None,
                 proof_ids: vec![],
+                basis_change: None,
             };
         }
         return UpdateAttemptError {
@@ -3209,6 +3215,7 @@ pub(crate) fn classify_attempt_error(
             message,
             retry_after_secs: None,
             proof_ids: vec![],
+            basis_change: None,
         };
     }
     if let Some(credential) = error.downcast_ref::<crate::ls_coordinator::CredentialUnavailable>() {
@@ -3227,6 +3234,7 @@ pub(crate) fn classify_attempt_error(
             message,
             retry_after_secs: Some(30),
             proof_ids: vec![],
+            basis_change: None,
         };
     }
     let lower = message.to_ascii_lowercase();
@@ -3294,6 +3302,21 @@ pub(crate) fn classify_attempt_error(
     } else {
         (UpdateErrorKind::Deterministic, "provider_response_invalid")
     };
+    let basis_change = if error_class == "basis_mismatch" {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::basis_change::BasisMismatch>())
+            .map(|basis| basis.detail().clone())
+            .or_else(|| {
+                Some(crate::basis_change::BasisChangeDetail {
+                    reference_bucket: None,
+                    ratio: None,
+                    issue_kind: Some(crate::basis_change::basis_issue_kind(&message).to_string()),
+                })
+            })
+    } else {
+        None
+    };
     let proof_material = format!("{}\n{}\n{}", provider.as_str(), error_class, message);
     UpdateAttemptError {
         kind,
@@ -3301,6 +3324,7 @@ pub(crate) fn classify_attempt_error(
         retry_after_secs: retry_after_seconds(&message),
         proof_ids: vec![hex::encode(Sha256::digest(proof_material.as_bytes()))],
         message,
+        basis_change,
     }
 }
 
@@ -3501,6 +3525,7 @@ impl UpdateExecutor for ProductionUpdateExecutor<'_> {
                             b"manual_retry_requires_rebase",
                         ))],
                         message: "requires_rebase".into(),
+                        basis_change: None,
                     }
                 } else {
                     classify_attempt_error(provider, error)
@@ -3741,6 +3766,43 @@ fn materialize_failure(
     state.source = provider.as_str().to_string();
     state.last_seen_at = now.to_string();
     state.next_retry_at = next_retry_at.clone();
+    let had_basis_mismatch = state.basis_change.is_some()
+        || state.last_error_class == "basis_mismatch";
+    if error.error_class == "basis_mismatch" {
+        let previous = state.basis_change.clone();
+        let detected_at = previous
+            .as_ref()
+            .map(|basis| basis.detected_at.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| now.to_string());
+        let detail = error.basis_change.as_ref();
+        state.basis_change = Some(crate::basis_change::BasisChange {
+            detected_at,
+            reference_bucket: detail
+                .and_then(|item| item.reference_bucket.clone())
+                .or_else(|| previous.as_ref().and_then(|item| item.reference_bucket.clone())),
+            ratio: detail
+                .and_then(|item| item.ratio)
+                .or_else(|| previous.as_ref().and_then(|item| item.ratio)),
+            issue_kind: detail
+                .and_then(|item| item.issue_kind.clone())
+                .or_else(|| previous.as_ref().and_then(|item| item.issue_kind.clone())),
+        });
+    } else if had_basis_mismatch {
+        if state.basis_change.is_none() {
+            let detected_at = if state.last_seen_at.is_empty() {
+                state.first_seen_at.clone()
+            } else {
+                state.last_seen_at.clone()
+            };
+            state.basis_change = Some(crate::basis_change::BasisChange {
+                detected_at,
+                ..Default::default()
+            });
+        }
+    } else {
+        state.basis_change = None;
+    }
     state.last_error_class = error.error_class.clone();
     state.last_error = error.message.clone();
     state.resolved_at = None;
@@ -3836,6 +3898,7 @@ fn require_stored_target<E: UpdateExecutor>(
         proof_ids: vec![hex::encode(Sha256::digest(message.as_bytes()))],
         retry_after_secs: None,
         message,
+        basis_change: None,
     })
 }
 
@@ -3926,6 +3989,17 @@ fn settle_task(
         // 빠짐(`TargetRemoved`)은 해결이 아니다 — 해결 시각·이전 실패 해결을 찍지 않는다.
         let resolved = coverage.is_complete() && coverage != UpdateCoverageState::TargetRemoved;
         state.resolved_at = resolved.then(|| now.to_string());
+        if resolved
+            && (state.basis_change.is_some()
+                || matches!(
+                    state.last_error_class.as_str(),
+                    "basis_mismatch" | "period_reset_receiving"
+                ))
+        {
+            state.basis_change = None;
+            state.last_error_class.clear();
+            state.last_error.clear();
+        }
         merge_proof_ids(&mut state.proof_ids, proof_ids);
     }
     if coverage.is_complete() && coverage != UpdateCoverageState::TargetRemoved {
@@ -4130,6 +4204,11 @@ fn persisted_attempt_error(state: &UpdateCoordinateState) -> UpdateAttemptError 
         message: state.last_error.clone(),
         retry_after_secs: retry_after_seconds(&state.last_error),
         proof_ids: state.proof_ids.clone(),
+        basis_change: state.basis_change.as_ref().map(|b| crate::basis_change::BasisChangeDetail {
+            reference_bucket: b.reference_bucket.clone(),
+            ratio: b.ratio,
+            issue_kind: b.issue_kind.clone(),
+        }),
     }
 }
 
@@ -7614,6 +7693,7 @@ mod update_checkpoint_tests {
             message: message.to_string(),
             retry_after_secs: None,
             proof_ids: vec![format!("proof-{class}")],
+            basis_change: None,
         }
     }
 

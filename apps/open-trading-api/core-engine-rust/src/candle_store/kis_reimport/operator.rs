@@ -291,6 +291,7 @@ pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> R
         state.provider_bad_rows=gaps.item_ids;state.provider_gap_unhandled_count=gaps.unhandled;state.provider_gap_excluded_count=gaps.excluded;
         state.last_error_class.clear();
         state.last_error.clear();
+        state.basis_change = None;
         if let Some(journal) = &mut state.kis_pages {
             journal.pending = None;
             journal.cursor.termination = Some(Termination::RangeComplete);

@@ -60,6 +60,7 @@ mod official_calendar;
 mod calendar_rules;
 #[cfg(test)]
 mod calperf_benchmark;
+mod basis_change;
 mod candle;
 mod candlestick;
 mod collection_targets;

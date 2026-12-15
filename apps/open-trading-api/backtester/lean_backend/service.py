@@ -896,12 +896,14 @@ class LeanBacktestService:
     async def _perform_backtest(
         self, job_id: str, request: BacktestRunRequest
     ) -> dict[str, Any]:
+        from .basis_changes import BasisChangeInput, current as basis_current
         from .provider_gaps import GapInput, current
         try:
             gaps = GapInput(self.data_root, request)
         except ValueError as exc:
             raise LeanBacktestError(str(exc)) from exc
         token = current.set(gaps)
+        basis_token = basis_current.set(BasisChangeInput(self.data_root))
         from .equity_data import execution_as_of, execution_order_window
         from .preroll import current as preroll
         preroll_token = preroll.set(None)
@@ -915,6 +917,7 @@ class LeanBacktestService:
             execution_order_window.reset(window_token)
             execution_as_of.reset(as_of_token)
             preroll.reset(preroll_token)
+            basis_current.reset(basis_token)
             current.reset(token)
 
     async def _perform_backtest_with_input(self, job_id, request):
@@ -1024,6 +1027,10 @@ class LeanBacktestService:
             job_id, workspace, market, request.interval, start_date, end_date,
             self._result_benchmark(market, request.symbols, request.interval, request.benchmark_target),
         )
+        from .basis_changes import current as basis_changes
+        basis_input = basis_changes.get()
+        if basis_input is not None:
+            data_warnings.extend(basis_input.warnings())
         for warning in data_warnings:
             await self.jobs.update(job_id, append_log=warning)
         from .provider_gaps import current
@@ -1521,8 +1528,13 @@ class LeanBacktestService:
         from .preroll import current
         prep = current.get()
         warnings = []
+        from .basis_changes import current as basis_changes
+        basis_input = basis_changes.get()
+        period = {"1d": "D", "1w": "W", "1mo": "M", "1y": "Y"}[normalize_interval(interval)]
         for symbol in symbols:
             bars = await self._load_equity_daily(symbol, start_date, end_date, interval, market)
+            if basis_input is not None:
+                basis_input.observe(market, symbol, period)
             try:
                 if prep is not None:
                     projected = await asyncio.to_thread(

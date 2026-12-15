@@ -209,11 +209,7 @@ const ISSUE_KINDS: &[&str] = &[
 // Only classify known persisted messages. Private diagnostics never enter the DTO.
 fn issue_kind_of(class: &str, message: &str) -> &'static str {
     match class {
-        "basis_mismatch" if message.contains("LS 마지막 기간 봉 확정 미확인") => {
-            "ls_period_unconfirmed"
-        }
-        "basis_mismatch" if message.contains("scale mismatch") => "kis_scale_mismatch",
-        "basis_mismatch" => "basis_other",
+        "basis_mismatch" => crate::basis_change::basis_issue_kind(message),
         "generation_busy" => "generation_busy",
         "integrity_rejected" => "integrity_rejected",
         "provider_empty"
@@ -622,6 +618,7 @@ struct Row {
     json: RowJson,
     // (field-name id, value id) into the shared table.
     filters: Box<[(u8, u32)]>,
+    basis: Option<crate::basis_change::ActiveBasisChange>,
 }
 impl Row {
     fn new(
@@ -634,6 +631,7 @@ impl Row {
             key: key.into_boxed_str(),
             json: interner.row(&body),
             filters: interner.filters(&filters),
+            basis: None,
         }
     }
     fn bytes(&self) -> usize {
@@ -730,6 +728,20 @@ fn minute_config(key: &str, default: f64, minimum: f64, maximum: f64) -> f64 {
         .unwrap_or(default)
 }
 
+fn basis_item(item: &crate::basis_change::ActiveBasisChange) -> Value {
+    json!({
+        "market": item.market,
+        "venue": item.venue,
+        "symbol": item.symbol,
+        "period": item.period,
+        "detected_at": item.detected_at,
+        "issue_kind": item.issue_kind,
+        "reference_bucket": item.reference_bucket,
+        "ratio": item.ratio,
+        "receiving": item.receiving,
+    })
+}
+
 struct Block {
     id: String,
     observed: String,
@@ -739,6 +751,7 @@ struct Block {
     rows: Box<[Row]>,
     table: RowInterner,
     minute_work: Option<MinuteWork>,
+    basis_changes: Box<[Value]>,
     _charge: Charge,
 }
 impl Block {
@@ -769,12 +782,35 @@ impl Block {
         if encoded.len() > SUMMARY_CAP / 3 {
             return Err(Failure("too_large", "summary_too_large"));
         }
+        let mut basis_changes: Vec<Value> = rows
+            .iter()
+            .filter_map(|row| row.basis.as_ref().map(basis_item))
+            .collect();
+        basis_changes.sort_by(|left, right| {
+            (
+                left["market"].as_str().unwrap_or(""),
+                left["venue"].as_str().unwrap_or(""),
+                left["symbol"].as_str().unwrap_or(""),
+                left["period"].as_str().unwrap_or(""),
+            )
+                .cmp(&(
+                    right["market"].as_str().unwrap_or(""),
+                    right["venue"].as_str().unwrap_or(""),
+                    right["symbol"].as_str().unwrap_or(""),
+                    right["period"].as_str().unwrap_or(""),
+                ))
+        });
+        let basis_bytes: usize = basis_changes
+            .iter()
+            .map(|value| value.to_string().len() + 32)
+            .sum();
         let bytes = std::mem::size_of::<Self>()
             + id.capacity()
             + observed.capacity()
             + encoded.len()
             + rows.iter().map(Row::bytes).sum::<usize>()
             + interner.retained_bytes()
+            + basis_bytes
             + 128;
         let charge = Charge::reserve(bytes)?;
         Ok(Arc::new(Self {
@@ -786,6 +822,7 @@ impl Block {
             rows: rows.into_boxed_slice(),
             table: interner,
             minute_work: None,
+            basis_changes: basis_changes.into_boxed_slice(),
             _charge: charge,
         }))
     }
@@ -993,6 +1030,26 @@ fn coordinate(
     }
     let state: crate::candle_store::UpdateCoordinateState =
         serde_json::from_value(raw.clone()).map_err(|_| Failure("invalid", "invalid_source"))?;
+    if let Some(basis) = &state.basis_change {
+        if basis.detected_at.is_empty() || utc(&json!(basis.detected_at))?.is_null() {
+            return Err(Failure("invalid", "invalid_source"));
+        }
+        if basis
+            .reference_bucket
+            .as_deref()
+            .is_some_and(|value| value.is_empty() || value.len() > 128
+                || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)))
+        {
+            return Err(Failure("invalid", "invalid_source"));
+        }
+        if basis
+            .issue_kind
+            .as_deref()
+            .is_some_and(|value| !ISSUE_KINDS.contains(&value))
+        {
+            return Err(Failure("invalid", "invalid_source"));
+        }
+    }
     if state.proof_ids.iter().any(|id| {
         id.is_empty()
             || !id
@@ -1126,7 +1183,9 @@ fn coordinate(
         row["security_key"] = json!(key);
         row["display_symbol"] = json!(state.symbol);
     }
-    Ok(Row::new(tuple, row, filters, interner))
+    let mut projected = Row::new(tuple, row, filters, interner);
+    projected.basis = crate::basis_change::active_change(&state);
+    Ok(projected)
 }
 
 // Borrow simple manifest strings from the bounded input. Materializing a Value
@@ -1940,7 +1999,46 @@ impl ProjectionCache {
                 _ => unavailable(owner, Failure("unavailable", "projection_unavailable")),
             };
         }
-        let result = json!({"schema_version":3,"ingestion_observability":obs});
+        let mut basis_items: Vec<Value> = cache
+            .current
+            .iter()
+            .filter_map(|(owner, cached)| {
+                (!owner.starts_with("ectl")).then(|| {
+                    cached
+                        .block
+                        .as_ref()
+                        .map(|block| block.basis_changes.iter().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                })
+            })
+            .flatten()
+            .collect();
+        basis_items.sort_by(|left, right| {
+            (
+                left["market"].as_str().unwrap_or(""),
+                left["venue"].as_str().unwrap_or(""),
+                left["symbol"].as_str().unwrap_or(""),
+                left["period"].as_str().unwrap_or(""),
+            )
+                .cmp(&(
+                    right["market"].as_str().unwrap_or(""),
+                    right["venue"].as_str().unwrap_or(""),
+                    right["symbol"].as_str().unwrap_or(""),
+                    right["period"].as_str().unwrap_or(""),
+                ))
+        });
+        let basis_total = basis_items.len();
+        basis_items.truncate(100);
+        let result = json!({
+            "schema_version":3,
+            "ingestion_observability":obs,
+            "basis_changes":{
+                "schema_version":1,
+                "total":basis_total,
+                "truncated":basis_total > basis_items.len(),
+                "items":basis_items,
+            }
+        });
         if result.to_string().len() > SUMMARY_CAP {
             return Err(Failure("too_large", "summary_too_large"));
         }
@@ -2478,6 +2576,65 @@ mod n7s9 {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+
+    #[tokio::test]
+    async fn bt150_summary_exposes_active_basis_changes_and_receiving_status() {
+        let root = Root::new();
+        let mut kr = fixture(&root, true);
+        let key = "campaign-current:equity:kr:krx:a:D:D:2026-09-04";
+        let mut active = row("a", true);
+        active["campaign_id"] = json!("campaign-current");
+        active["execution_state"] = json!("settled");
+        active["coverage_state"] = json!("missing_retryable");
+        active["last_error_class"] = json!("basis_mismatch");
+        active["last_error"] = json!("basis_mismatch: scale mismatch — 한투 재적재(U10) 필요");
+        active["was_isolated"] = json!(true);
+        active["resolved_at"] = Value::Null;
+        active["basis_change"] = json!({
+            "detected_at": "2026-12-15T01:00:00Z",
+            "reference_bucket": "2026-12-12",
+            "ratio": 0.5,
+            "issue_kind": "kis_scale_mismatch"
+        });
+        kr["coordinates"] = json!({key: active});
+        save(&root, true, &kr);
+
+        let state = engine(&root);
+        let Ok(Json(summary)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        let basis = &summary["basis_changes"];
+        assert_eq!(basis["schema_version"], 1);
+        assert_eq!(basis["total"], 1);
+        assert_eq!(basis["truncated"], false);
+        let item = &basis["items"][0];
+        assert_eq!(item["market"], "kr");
+        assert_eq!(item["venue"], "krx");
+        assert_eq!(item["symbol"], "a");
+        assert_eq!(item["period"], "D");
+        assert_eq!(item["detected_at"], "2026-12-15T01:00:00Z");
+        assert_eq!(item["issue_kind"], "kis_scale_mismatch");
+        assert_eq!(item["reference_bucket"], "2026-12-12");
+        assert_eq!(item["ratio"], 0.5);
+        assert_eq!(item["receiving"], false);
+        drop(state);
+
+        kr["coordinates"][key]["last_error_class"] = json!("period_reset_receiving");
+        kr["coordinates"][key]["last_error"] = json!("");
+        save(&root, true, &kr);
+        let state = engine(&root);
+        let Ok(Json(receiving)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(receiving["basis_changes"]["total"], 1);
+        assert_eq!(receiving["basis_changes"]["items"][0]["receiving"], true);
+        drop(state);
+
+        kr["coordinates"][key]["resolved_at"] = json!("2026-12-15T02:00:00Z");
+        save(&root, true, &kr);
+        let state = engine(&root);
+        let Ok(Json(resolved)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(resolved["basis_changes"]["total"], 0);
+        assert_eq!(resolved["basis_changes"]["items"], json!([]));
+        drop(state);
+    }
+
     #[test]
     fn b26_minute_backlog_projects_queued_lag_completion_and_key_recovery() {
         let date = |day| chrono::NaiveDate::from_ymd_opt(2026, 9, day).unwrap();

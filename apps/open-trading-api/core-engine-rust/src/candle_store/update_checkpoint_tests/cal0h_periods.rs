@@ -1764,11 +1764,23 @@ async fn bt147_r3_closed_overlap_basis_mismatch_clears_marker_and_reset_rebuilds
     let task = task("krx:000001:M");
     let state = &failed.coordinates[&coordinate_id(&failed, &task)];
     assert_eq!(state.last_error_class, "basis_mismatch", "{state:#?}");
+    assert!(state.was_isolated && !state.coverage_state.is_complete() && state.resolved_at.is_none());
+    let detail = state.basis_change.as_ref().expect("basis change summary");
+    assert!(!detail.detected_at.is_empty());
+    assert_eq!(detail.ratio, Some(0.5), "{state:#?}");
+    assert!(detail.reference_bucket.is_some());
+    assert!(crate::basis_change::active(state));
     assert!(!marker.exists(), "basis_mismatch must clear the full-range marker");
     mock.server.abort();
 
     super::super::period_reset::reset(&root, "bt147-r3-reset", &[coordinate.into()]).unwrap();
     assert!(super::super::period_reset::receiving(&root, coordinate).unwrap());
+    let after_reset = current_update_progress(&root);
+    let state = &after_reset.coordinates[&coordinate_id(&after_reset, &task)];
+    assert_eq!(state.last_error_class, "period_reset_receiving");
+    assert!(state.basis_change.is_some(), "apply must preserve basis_change until finish");
+    assert!(crate::basis_change::active(state));
+    assert_eq!(crate::basis_change::active_change(state).unwrap().receiving, true);
     let mock = provider(&root, adjusted).await;
     let mut replay = Replay {
         state: &mock.state,
@@ -1782,6 +1794,12 @@ async fn bt147_r3_closed_overlap_basis_mismatch_clears_marker_and_reset_rebuilds
     assert!(requests.len() >= 10, "reset receiving must walk full range: {requests:?}");
     assert_eq!(requests.last().unwrap()["from"], "19850101");
     assert!(!super::super::period_reset::receiving(&root, coordinate).unwrap());
+    let finished = current_update_progress(&root);
+    let state = &finished.coordinates[&coordinate_id(&finished, &task)];
+    assert!(state.basis_change.is_none());
+    assert!(state.last_error_class.is_empty());
+    assert!(state.coverage_state.is_complete());
+    assert!(!crate::basis_change::active(state));
     assert!(marker.exists());
     assert!(period_completion::verified(&root, coordinate, "M"));
     let stored = read_candles(&root, "krx", "M", "000001");

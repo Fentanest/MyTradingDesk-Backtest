@@ -2468,13 +2468,19 @@ fn merged_rows_inner(
                 }
                 let proven_final = !prev.proof_id.is_empty()
                     && kis_row_finality(root, venue, period, prev).ok().flatten() == Some(true);
-                let differs = new.iter().any(|row| {
+                let differing = new.iter().find(|row| {
                     bucket(row.candle.ts).is_ok_and(|b| b == *boundary)
                         // Reuse the P5-b LS overlap close tolerance.
                         && (prev.candle.close - row.candle.close).abs() > 0.5
                 });
-                if !proven_final || differs {
-                    bail!("basis_mismatch: LS 마지막 기간 봉 확정 미확인 — 한투 재적재(U10) 시 정리");
+                if !proven_final || differing.is_some() {
+                    let new_close = differing.map(|row| row.candle.close);
+                    return Err(crate::basis_change::mismatch(
+                        "basis_mismatch: LS 마지막 기간 봉 확정 미확인 — 한투 재적재(U10) 시 정리",
+                        Some(boundary.clone()),
+                        Some(prev.candle.close),
+                        new_close,
+                    ));
                 }
             }
         }
@@ -2501,7 +2507,12 @@ fn merged_rows_inner(
                 let prev = &map[&prior_ts];
                 let old_final = kis_row_finality(root, "krx", period, prev)?;
                 if old_final != Some(false) && krx_finality::price_differs(prev, &row) {
-                    bail!("basis_mismatch: scale mismatch — 한투 재적재(U10) 필요");
+                    return Err(crate::basis_change::mismatch(
+                        "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요",
+                        Some(bucket(row.candle.ts)?),
+                        Some(prev.candle.close),
+                        Some(row.candle.close),
+                    ));
                 }
                 // Retries/late responses cannot roll back a newer observation or
                 // turn an already protected row back into a provisional row.
@@ -2553,7 +2564,12 @@ fn merged_rows_inner(
                             _ => true,
                         };
                     if prev.source != "kis" || guarded_kis_overlap {
-                        bail!("basis_mismatch: scale mismatch — 한투 재적재(U10) 필요");
+                        return Err(crate::basis_change::mismatch(
+                            "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요",
+                            Some(bucket(row.candle.ts)?),
+                            Some(prev.candle.close),
+                            Some(row.candle.close),
+                        ));
                     }
                 }
             }
@@ -2568,13 +2584,23 @@ fn merged_rows_inner(
             if has_legacy_rows {
                 for prev in map.values().filter(|r| r.source != "kis") {
                     if prev.source == "legacy_unattributed" || prev.price_basis != row.price_basis {
-                        bail!("basis_mismatch: existing basis unproved/incompatible");
+                        return Err(crate::basis_change::mismatch(
+                            "basis_mismatch: existing basis unproved/incompatible",
+                            None,
+                            None,
+                            None,
+                        ));
                     }
                 }
             }
             if let Some(prev) = map.get(&row.candle.ts) {
                 if prev.source == "ls" && (prev.candle.close - row.candle.close).abs() > 0.5 {
-                    bail!("basis_mismatch: LS/KIS overlap close differs");
+                    return Err(crate::basis_change::mismatch(
+                        "basis_mismatch: LS/KIS overlap close differs",
+                        Some(bucket(row.candle.ts)?),
+                        Some(prev.candle.close),
+                        Some(row.candle.close),
+                    ));
                 }
                 // KRX provisional KIS observations may be corrected in either
                 // normal writer mode. LS and other axes retain missing-only semantics.
@@ -2591,7 +2617,12 @@ fn merged_rows_inner(
                 continue;
             }
             if prev.source == "kis" && row.source == "ls" && prev.price_basis != row.price_basis {
-                bail!("basis_mismatch: LS recovery basis differs");
+                return Err(crate::basis_change::mismatch(
+                    "basis_mismatch: LS recovery basis differs",
+                    None,
+                    None,
+                    None,
+                ));
             }
         }
         // Mutate the row and its bucket index only after every skip guard.

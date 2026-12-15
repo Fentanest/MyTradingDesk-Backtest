@@ -45,6 +45,7 @@ pub(super) struct ProvenHistoricalLoader {
     request_start: i64,
     request_end: i64,
     data_warnings: std::sync::Mutex<Vec<String>>,
+    basis_changes: Vec<crate::basis_change::ActiveBasisChange>,
 }
 
 /// Market inputs for one proved conversion. The storage coordinate, requested
@@ -133,6 +134,7 @@ impl ProvenHistoricalLoader {
             request_start: request_start_bound_ts(req).map_err(|e| e.to_string())?,
             request_end: request_end_bound_ts(req).map_err(|e| e.to_string())?,
             data_warnings: std::sync::Mutex::new(Vec::new()),
+            basis_changes: crate::basis_change::load_active_changes(data_root),
         })
     }
 
@@ -241,6 +243,7 @@ impl ProvenHistoricalLoader {
         let (raw, period, generation) = self.read_historical_series(root, spec)?;
         let (rows, diagnostic, first_preroll) = self.select_rows(raw, &market, symbol, timeframe, target, required)?;
         self.observe(root, symbol, &period, &generation, first_preroll)?;
+        self.observe_basis_change(&market, symbol, &period);
         Ok((rows, diagnostic))
     }
 
@@ -375,6 +378,7 @@ impl ProvenHistoricalLoader {
         let timeframe = spec.timeframe;
         let (raw, period, generation) = self.read_historical_series(data_root, spec)?;
         self.observe(data_root, symbol, &period, &generation, None)?;
+        self.observe_basis_change(market, symbol, &period);
         self.period_visibility(market, timeframe, raw)
     }
 
@@ -506,6 +510,37 @@ impl ProvenHistoricalLoader {
             None => request_date(&self.request.end_date)?,
         };
         Ok((start, end))
+    }
+
+    /// BT #150: the physical equity coordinate was actually used by this
+    /// backtest. Emit the shared cross-engine warning if its checkpoint still
+    /// carries an active basis mismatch.
+    fn observe_basis_change(&self, market: &str, symbol: &str, period: &str) {
+        let us = market.eq_ignore_ascii_case("us");
+        let storage_market = if us { "us" } else { "kr" };
+        let venue = if us {
+            "us"
+        } else {
+            crate::candle_store::normalize_venue(market)
+        };
+        let symbol = if us {
+            symbol.to_ascii_uppercase()
+        } else {
+            symbol.to_string()
+        };
+        let Some(item) = self.basis_changes.iter().find(|item| {
+            item.market == storage_market
+                && item.venue == venue
+                && item.symbol == symbol
+                && item.period == period
+        }) else {
+            return;
+        };
+        let warning = crate::basis_change::warning_text(item);
+        let mut guard = self.data_warnings.lock().unwrap();
+        if !guard.contains(&warning) {
+            guard.push(warning);
+        }
     }
 
     fn record_identity_warnings(&self, resolved: &crate::us_ticker_identity::coords::ResolvedUsCoordinate) {
