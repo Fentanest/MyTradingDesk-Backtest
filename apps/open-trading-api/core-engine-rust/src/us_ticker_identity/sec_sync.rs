@@ -572,6 +572,24 @@ fn mapped_exchange(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Active national-exchange label for the current SEC ticker snapshot.
+/// Unlike `mapped_exchange` (identity-map storage codes `NAS`/`NYS`/`AMS`),
+/// this recognizes every current US national exchange so `CBOE`/`TXSE`/`IEX`/
+/// `MEMX`/`NYSE Arca` listings are never mistaken for delisted (`OTC` only).
+fn active_national_exchange_label(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "nasdaq" | "nasdaqcm" | "nasdaqgm" | "nasdaqgs" => Some("NAS"),
+        "nyse" => Some("NYS"),
+        "nyse american" | "amex" | "nyse mkt" | "nyse arca" | "arca" => Some("AMS"),
+        "cboe" | "cboe bzx" | "bats" | "bats bzx" => Some("CBOE"),
+        "txse" => Some("TXSE"),
+        "iex" | "iexg" => Some("IEX"),
+        "memx" => Some("MEMX"),
+        "otc" | "otcqb" | "otcqx" | "otcmk" | "pink" | "" => None,
+        _ => None,
+    }
+}
+
 fn numeric_cik(value: &Value) -> Option<String> {
     let text = match value {
         Value::Number(number) => number.to_string(),
@@ -1348,6 +1366,189 @@ pub(crate) struct SecSubmissionsSyncReport {
     pub valid_from_explicit_verified: usize,
     pub valid_from_kept_provisional: usize,
     pub apply: SecFilingApplySummary,
+    #[serde(default)]
+    pub form25_pre_rejected_local: usize,
+    #[serde(default)]
+    pub form25_deferred_recent_active: usize,
+    #[serde(default)]
+    pub form25_rejected_active_listing: usize,
+    #[serde(default)]
+    pub form25_rejected_exchange_transfer: usize,
+    #[serde(default)]
+    pub form25_rejected_multi_series_unmatched: usize,
+    #[serde(default)]
+    pub form25_rejected_multi_class_unmatched: usize,
+    #[serde(default)]
+    pub form25_rejected_unmapped_exchange: usize,
+    #[serde(default)]
+    pub form25_rejected_invalid_xml: usize,
+    #[serde(default)]
+    pub form25_rejected_cik_mismatch: usize,
+    #[serde(default)]
+    pub form25_rejected_historical_ticker_unavailable: usize,
+    #[serde(default)]
+    pub bulk_reused_local_cache: bool,
+    #[serde(default)]
+    pub bulk_historical_ciks_indexed: usize,
+    #[serde(default)]
+    pub historical_form25_verified: usize,
+}
+
+type CikRecordSummary = (
+    String,
+    String,
+    Option<String>,
+    ConflictState,
+    super::identity_map::AttributionGrade,
+    Option<NaiveDate>,
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PhaseCTier {
+    EligibleExisting = 0,
+    EligibleHistoricalWithTicker = 1,
+    EligibleHistoricalNoTicker = 2,
+    CertOr8a = 3,
+}
+
+enum Form25LocalDecision {
+    Eligible,
+    DeferredRecentActive,
+    PreRejected(Option<Form25EvaluationReject>),
+}
+
+/// 10-day statutory effectiveness plus snapshot propagation lag: a recent
+/// Form 25 against a currently-listed issuer is deferred (not inspected, no
+/// HTTP) instead of immediately pre-rejected.
+const FORM25_RECENT_ACTIVE_DEFERRAL_DAYS: u64 = 21;
+
+fn form25_within_recent_active_window(
+    cand: &SubmissionFilingCandidate,
+    today_utc: NaiveDate,
+) -> bool {
+    cand.filing_date
+        .checked_add_days(chrono::Days::new(FORM25_RECENT_ACTIVE_DEFERRAL_DAYS))
+        .is_some_and(|deadline| deadline >= today_utc)
+}
+
+fn local_existing_form25_decision(
+    cand: &SubmissionFilingCandidate,
+    recs: &[CikRecordSummary],
+    active_exchanges: &BTreeSet<String>,
+    active_mf_series: &HashSet<(String, String)>,
+    latest_listing: Option<NaiveDate>,
+    today_utc: NaiveDate,
+) -> Form25LocalDecision {
+    let mut passable = false;
+    let mut blocked_active_listing = false;
+    let mut only_active_blocked = false;
+    let mut blocked_exchange_transfer = false;
+    for (_symbol, _exch, series_id, _conflict, _grade, valid_to) in recs {
+        if valid_to.is_some() {
+            continue;
+        }
+        if let Some(sid) = series_id {
+            let fund_active =
+                active_mf_series.contains(&(cand.cik.clone(), sid.clone()));
+            if fund_active {
+                blocked_active_listing = true;
+                only_active_blocked = true;
+            } else {
+                passable = true;
+            }
+        } else {
+            let active = !active_exchanges.is_empty();
+            let transfer =
+                sec_filings::within_exchange_transfer_guard(cand.filing_date, latest_listing);
+            if transfer {
+                blocked_exchange_transfer = true;
+            } else if active {
+                blocked_active_listing = true;
+                only_active_blocked = true;
+            } else {
+                passable = true;
+            }
+        }
+    }
+    if passable {
+        return Form25LocalDecision::Eligible;
+    }
+    if only_active_blocked
+        && !blocked_exchange_transfer
+        && form25_within_recent_active_window(cand, today_utc)
+    {
+        return Form25LocalDecision::DeferredRecentActive;
+    }
+    let reason = if blocked_exchange_transfer {
+        Some(Form25EvaluationReject::SupersededByExchangeTransfer)
+    } else if blocked_active_listing {
+        Some(Form25EvaluationReject::CurrentlyListedOnExchange)
+    } else {
+        None
+    };
+    Form25LocalDecision::PreRejected(reason)
+}
+
+fn record_form25_rejection(report: &mut SecSubmissionsSyncReport, reject: Form25EvaluationReject) {
+    match reject {
+        Form25EvaluationReject::NonEquityClass => {
+            report.form25_rejected_non_equity += 1;
+            return;
+        }
+        Form25EvaluationReject::CurrentlyListedOnExchange => {
+            report.form25_rejected_active_listing += 1;
+        }
+        Form25EvaluationReject::SupersededByExchangeTransfer => {
+            report.form25_rejected_exchange_transfer += 1;
+        }
+        Form25EvaluationReject::MultiSeriesFundUnmatched => {
+            report.form25_rejected_multi_series_unmatched += 1;
+        }
+        Form25EvaluationReject::MultiClassEquityUnmatched => {
+            report.form25_rejected_multi_class_unmatched += 1;
+        }
+        Form25EvaluationReject::UnmappedExchange => {
+            report.form25_rejected_unmapped_exchange += 1;
+        }
+        Form25EvaluationReject::InvalidXml => {
+            report.form25_rejected_invalid_xml += 1;
+        }
+        Form25EvaluationReject::CikMismatch => {
+            report.form25_rejected_cik_mismatch += 1;
+        }
+    }
+    report.form25_rejected_other += 1;
+}
+
+fn record_form25_pre_rejection(
+    report: &mut SecSubmissionsSyncReport,
+    reason: Option<Form25EvaluationReject>,
+) {
+    report.form25_pre_rejected_local += 1;
+    match reason {
+        Some(Form25EvaluationReject::CurrentlyListedOnExchange) => {
+            report.form25_rejected_active_listing += 1;
+        }
+        Some(Form25EvaluationReject::SupersededByExchangeTransfer) => {
+            report.form25_rejected_exchange_transfer += 1;
+        }
+        Some(Form25EvaluationReject::MultiSeriesFundUnmatched) => {
+            report.form25_rejected_multi_series_unmatched += 1;
+        }
+        Some(Form25EvaluationReject::MultiClassEquityUnmatched) => {
+            report.form25_rejected_multi_class_unmatched += 1;
+        }
+        Some(Form25EvaluationReject::UnmappedExchange) => {
+            report.form25_rejected_unmapped_exchange += 1;
+        }
+        Some(Form25EvaluationReject::InvalidXml) => {
+            report.form25_rejected_invalid_xml += 1;
+        }
+        Some(Form25EvaluationReject::CikMismatch) => {
+            report.form25_rejected_cik_mismatch += 1;
+        }
+        Some(Form25EvaluationReject::NonEquityClass) | None => {}
+    }
 }
 
 /// Production SEC EDGAR submissions sync (bulk `submissions.zip` bootstrap +
@@ -1394,16 +1595,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
 
     let mut target_ciks: HashSet<String> = HashSet::new();
     let mut equity_records_count_by_cik: HashMap<String, usize> = HashMap::new();
-    let mut records_by_cik: HashMap<
-        String,
-        Vec<(
-            String,
-            String,
-            Option<String>,
-            ConflictState,
-            super::identity_map::AttributionGrade,
-        )>,
-    > = HashMap::new();
+    let mut records_by_cik: HashMap<String, Vec<CikRecordSummary>> = HashMap::new();
     for rec in map.records() {
         if let Some(cik) = rec.cik.as_ref() {
             target_ciks.insert(cik.clone());
@@ -1416,6 +1608,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
                 rec.series_id.clone(),
                 rec.conflict_state,
                 rec.grade,
+                rec.valid_to,
             ));
         }
     }
@@ -1546,24 +1739,12 @@ pub(crate) async fn sync_submissions_and_apply_from(
         report.incremental_ciks_fetched += 1;
     }
 
-    // Phase C: inspect pending Form 25/25-NSE & non-PDF CERT/8-A12B documents.
-    // Form 25/25-NSE run first (newest-first); CERT/8-A12B run oldest-first so
-    // an issuer's IPO 8-A12B runs ahead of later exchange-transfer/secondary filings.
-    state.pending_candidates.sort_by(|a, b| {
-        let a_is_f25 = matches!(a.form.as_str(), "25-NSE" | "25");
-        let b_is_f25 = matches!(b.form.as_str(), "25-NSE" | "25");
-        b_is_f25
-            .cmp(&a_is_f25)
-            .then_with(|| {
-                if a_is_f25 {
-                    b.filing_date.cmp(&a.filing_date)
-                } else {
-                    a.filing_date.cmp(&b.filing_date)
-                }
-            })
-            .then_with(|| a.accession_number.cmp(&b.accession_number))
-    });
-
+    // Phase C: local pre-filter, priority tiering, then inspect pending
+    // Form 25/25-NSE & non-PDF CERT/8-A12B documents.
+    // Tier 0 EligibleExisting (newest-first) -> Tier 1/2 historical ->
+    // Tier 3 CERT/8-A12B (oldest-first so an issuer's IPO 8-A12B runs ahead of
+    // later exchange-transfer/secondary filings). Pre-rejected and deferred
+    // Form 25 documents never consume `doc_budget`.
     let mut evidences: Vec<SecFilingLifecycleEvidence> = Vec::new();
     let mut remaining_candidates: Vec<SubmissionFilingCandidate> = Vec::new();
     let mut docs_fetched = 0usize;
@@ -1572,19 +1753,70 @@ pub(crate) async fn sync_submissions_and_apply_from(
     if deferred_error.is_some() {
         remaining_candidates = pending;
     } else {
-        let mut iter = pending.into_iter();
-        while let Some(cand) = iter.next() {
+        let today_utc = Utc::now().date_naive();
+        let mut eligible: Vec<(PhaseCTier, SubmissionFilingCandidate)> = Vec::new();
+        for cand in pending {
             if state.is_inspected(&cand.cik, &cand.accession_number) {
                 continue;
             }
-            if matches!(cand.form.as_str(), "CERT" | "8-A12B")
-                && sec_filings::is_pdf_document(&cand.primary_document, &[])
-            {
-                state.mark_inspected(&cand.cik, &cand.accession_number);
-                report.cert_pdf_skipped += 1;
-                report.valid_from_kept_provisional += 1;
+            if matches!(cand.form.as_str(), "CERT" | "8-A12B") {
+                if sec_filings::is_pdf_document(&cand.primary_document, &[]) {
+                    state.mark_inspected(&cand.cik, &cand.accession_number);
+                    report.cert_pdf_skipped += 1;
+                    report.valid_from_kept_provisional += 1;
+                    continue;
+                }
+                eligible.push((PhaseCTier::CertOr8a, cand));
                 continue;
             }
+            if !matches!(cand.form.as_str(), "25-NSE" | "25") {
+                eligible.push((PhaseCTier::CertOr8a, cand));
+                continue;
+            }
+            if let Some(recs) = records_by_cik.get(&cand.cik) {
+                let latest_listing = state.latest_listing_filing_date.get(&cand.cik).copied();
+                let active_exchanges = active_exchanges_by_cik
+                    .get(&cand.cik)
+                    .cloned()
+                    .unwrap_or_default();
+                match local_existing_form25_decision(
+                    &cand,
+                    recs,
+                    &active_exchanges,
+                    &active_mf_series,
+                    latest_listing,
+                    today_utc,
+                ) {
+                    Form25LocalDecision::Eligible => {
+                        eligible.push((PhaseCTier::EligibleExisting, cand));
+                    }
+                    Form25LocalDecision::DeferredRecentActive => {
+                        report.form25_deferred_recent_active += 1;
+                        remaining_candidates.push(cand);
+                    }
+                    Form25LocalDecision::PreRejected(reason) => {
+                        state.mark_inspected(&cand.cik, &cand.accession_number);
+                        record_form25_pre_rejection(&mut report, reason);
+                    }
+                }
+                continue;
+            }
+            eligible.push((PhaseCTier::EligibleExisting, cand));
+        }
+        eligible.sort_by(|(tier_a, a), (tier_b, b)| {
+            tier_a
+                .cmp(tier_b)
+                .then_with(|| {
+                    if *tier_a == PhaseCTier::CertOr8a {
+                        a.filing_date.cmp(&b.filing_date)
+                    } else {
+                        b.filing_date.cmp(&a.filing_date)
+                    }
+                })
+                .then_with(|| a.accession_number.cmp(&b.accession_number))
+        });
+        let mut iter = eligible.into_iter();
+        while let Some((_tier, cand)) = iter.next() {
             if docs_fetched >= options.doc_budget {
                 remaining_candidates.push(cand);
                 continue;
@@ -1613,7 +1845,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
                         continue;
                     }
                     remaining_candidates.push(cand);
-                    remaining_candidates.extend(iter);
+                    remaining_candidates.extend(iter.map(|(_, rest)| rest));
                     deferred_error = Some(err);
                     break;
                 }
@@ -1639,10 +1871,13 @@ pub(crate) async fn sync_submissions_and_apply_from(
 
             if matches!(cand.form.as_str(), "25-NSE" | "25") {
                 let xml = String::from_utf8_lossy(&doc_bytes);
-                for (symbol, _exch, series_id, _conflict, _grade) in recs {
-                    let fund_active = series_id
-                        .as_ref()
-                        .is_some_and(|sid| active_mf_series.contains(&(cand.cik.clone(), sid.clone())));
+                for (symbol, _exch, series_id, _conflict, _grade, valid_to) in recs {
+                    if valid_to.is_some() {
+                        continue;
+                    }
+                    let fund_active = series_id.as_ref().is_some_and(|sid| {
+                        active_mf_series.contains(&(cand.cik.clone(), sid.clone()))
+                    });
                     match sec_filings::evaluate_form25_delisting(
                         &cand,
                         &xml,
@@ -1659,12 +1894,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
                             report.form25_verified += 1;
                             evidences.push(ev);
                         }
-                        Err(Form25EvaluationReject::NonEquityClass) => {
-                            report.form25_rejected_non_equity += 1;
-                        }
-                        Err(_) => {
-                            report.form25_rejected_other += 1;
-                        }
+                        Err(reject) => record_form25_rejection(&mut report, reject),
                     }
                 }
             } else if matches!(cand.form.as_str(), "CERT" | "8-A12B") {
@@ -1673,7 +1903,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
                 } else {
                     FilingForm::EightA12B
                 };
-                for (symbol, exch, series_id, _conflict, _grade) in recs {
+                for (symbol, exch, series_id, _conflict, _grade, _valid_to) in recs {
                     match sec_filings::extract_explicit_first_trading_date(
                         &cand.primary_document,
                         &doc_bytes,
@@ -1751,7 +1981,7 @@ fn active_snapshot_membership(
             let Some(cik) = numeric_cik(&row[cik_col]) else {
                 continue;
             };
-            if let Some(exch) = mapped_exchange(row[exch_col].as_str()) {
+            if let Some(exch) = active_national_exchange_label(row[exch_col].as_str()) {
                 exchanges.entry(cik).or_default().insert(exch.to_owned());
             }
         }

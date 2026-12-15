@@ -585,6 +585,20 @@ pub(crate) fn parse_form25_xml(xml: &str) -> Option<ParsedForm25> {
     })
 }
 
+/// Exchange-transfer guard: a fresh `CERT` / `8-A12B` (new exchange listing)
+/// filed up to 30 days before a Form 25 on the old exchange supersedes it.
+pub(crate) fn within_exchange_transfer_guard(
+    filing_date: NaiveDate,
+    latest_listing: Option<NaiveDate>,
+) -> bool {
+    latest_listing.is_some_and(|listed| {
+        let cutoff = filing_date
+            .checked_sub_days(Days::new(EXCHANGE_TRANSFER_GUARD_DAYS))
+            .unwrap_or(filing_date);
+        listed >= cutoff
+    })
+}
+
 /// Evaluate whether a parsed Form 25 / 25-NSE XML proves delisting (`valid_to`)
 /// for a target identity record. Fails closed on debt/warrant/preferred filings,
 /// multi-series trust siblings, multi-class equities, exchange transfers, and
@@ -609,27 +623,24 @@ pub(crate) fn evaluate_form25_delisting(
     let exchange = parsed
         .canonical_exchange
         .ok_or(Form25EvaluationReject::UnmappedExchange)?;
-    // Exchange transfer guard: new exchange 8-A12B/CERT is routinely filed up
-    // to 30 days BEFORE the old exchange files Form 25-NSE.
-    if let Some(listed) = latest_listing_filing_date {
-        let transfer_cutoff = candidate
-            .filing_date
-            .checked_sub_days(Days::new(EXCHANGE_TRANSFER_GUARD_DAYS))
-            .unwrap_or(candidate.filing_date);
-        if listed >= transfer_cutoff {
-            return Err(Form25EvaluationReject::SupersededByExchangeTransfer);
-        }
-    }
     if target_series_id.is_some() {
+        // Multi-series investment trusts host dozens of ETFs under one CIK.
+        // A sibling ETF's fresh CERT/8-A12B must NOT block delisting of a
+        // different delisted sibling, so the CIK-wide 30-day transfer guard
+        // applies only to operating companies / single-series CEFs below.
+        // Retain the explicit active-listing + ticker-match double guard.
         if fund_is_currently_active {
             return Err(Form25EvaluationReject::CurrentlyListedOnExchange);
         }
-        // Multi-series investment trusts host dozens of ETFs under one CIK.
-        // Require explicit case-sensitive ticker delimiter match (e.g. "(SPCX)").
         if !matches_explicit_ticker_in_text(&parsed.description_class_security, target_symbol) {
             return Err(Form25EvaluationReject::MultiSeriesFundUnmatched);
         }
     } else {
+        // Exchange transfer guard: new exchange 8-A12B/CERT is routinely filed
+        // up to 30 days BEFORE the old exchange files Form 25-NSE.
+        if within_exchange_transfer_guard(candidate.filing_date, latest_listing_filing_date) {
+            return Err(Form25EvaluationReject::SupersededByExchangeTransfer);
+        }
         // Operating company OR closed-end fund (`series_id == None`) actively
         // listed on ANY exchange (e.g., after NYSE -> Nasdaq transfer) must
         // never be delisted by an old exchange's Form 25.
@@ -1513,6 +1524,79 @@ mod tests {
             extract_explicit_first_trading_date("form8a.htm", ambig_html, filing, Some("SPCX"), Some("NAS"), true),
             Err(FirstTradingDateSkip::AmbiguousMultipleDates)
         );
+    }
+
+    #[test]
+    fn bt155_multi_series_etf_sibling_delisting_ignores_recent_sibling_cert_but_keeps_active_guard() {
+        let cand = SubmissionFilingCandidate {
+            cik: "0001592900".into(),
+            form: "25-NSE".into(),
+            filing_date: NaiveDate::from_ymd_opt(2024, 5, 1).unwrap(),
+            accession_number: "0001143362-24-000777".into(),
+            primary_document: "primary_doc.xml".into(),
+            primary_doc_description: String::new(),
+        };
+        let xml = sample_form25_xml(
+            "0001592900",
+            "Nasdaq Stock Market LLC",
+            "SPDR S&P 500 ETF Trust (SPCX)",
+        );
+        // Sibling ETF registered a CERT only 5 days before this Form 25-NSE.
+        let recent_sibling_cert = NaiveDate::from_ymd_opt(2024, 4, 26);
+        let ev = evaluate_form25_delisting(
+            &cand,
+            &xml,
+            "SPCX",
+            Some("S000086881"),
+            true,
+            1,
+            recent_sibling_cert,
+            &BTreeSet::new(),
+            false,
+            "https://example.invalid/spcx-25nse.xml".into(),
+        )
+        .expect("delisted ETF sibling must not be blocked by another sibling's recent CERT");
+        assert_eq!(ev.valid_from, None);
+        assert_eq!(
+            ev.valid_to,
+            Some(NaiveDate::from_ymd_opt(2024, 5, 11).unwrap())
+        );
+        assert_eq!(ev.exchange.as_deref(), Some("NAS"));
+        // Active sibling ETF remains protected by the double guard.
+        let err = evaluate_form25_delisting(
+            &cand,
+            &xml,
+            "SPCX",
+            Some("S000086881"),
+            true,
+            1,
+            recent_sibling_cert,
+            &BTreeSet::new(),
+            true,
+            "https://example.invalid/spcx-active.xml".into(),
+        )
+        .unwrap_err();
+        assert_eq!(err, Form25EvaluationReject::CurrentlyListedOnExchange);
+        // Unmatched sibling still fails closed.
+        let other_xml = sample_form25_xml(
+            "0001592900",
+            "Nasdaq Stock Market LLC",
+            "Other Sibling ETF (OTHER)",
+        );
+        let err = evaluate_form25_delisting(
+            &cand,
+            &other_xml,
+            "SPCX",
+            Some("S000086881"),
+            true,
+            1,
+            recent_sibling_cert,
+            &BTreeSet::new(),
+            false,
+            "https://example.invalid/spcx-unmatched.xml".into(),
+        )
+        .unwrap_err();
+        assert_eq!(err, Form25EvaluationReject::MultiSeriesFundUnmatched);
     }
 
     #[test]

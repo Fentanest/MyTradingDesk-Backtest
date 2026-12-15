@@ -321,6 +321,10 @@ pub(crate) struct SecFilingApplySummary {
     pub rejected: usize,
     pub revision: u64,
     pub changed: bool,
+    #[serde(default)]
+    pub historical_added: usize,
+    #[serde(default)]
+    pub historical_skipped_overlap: usize,
 }
 
 /// One normalized SEC listing row ready for the identity-map batch. The caller

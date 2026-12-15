@@ -1341,3 +1341,417 @@ fn bt125_apply_sec_filings_preserves_same_company_verified_and_blocks_transferre
     assert_eq!(xfer.valid_to, None);
     assert!(xfer.evidence_urls.is_empty());
 }
+
+fn write_snapshot_for_active_listings(directory: &Path, rows: &[(&str, &str, &str)]) {
+    let (exchange, funds) = listing_fixture(rows, DEFAULT_FUNDS);
+    let snapshot = json!({
+        "company_tickers_exchange.json": exchange,
+        "company_tickers_mf.json": funds,
+    });
+    std::fs::write(
+        directory.join(SNAPSHOT_NAME),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
+}
+
+fn form25_submission_json(cik_date_pairs: &[(NaiveDate, &str, &str)]) -> Value {
+    // Each tuple: (filing_date, accession_number, primary_document).
+    let mut forms = Vec::new();
+    let mut dates = Vec::new();
+    let mut accessions = Vec::new();
+    let mut docs = Vec::new();
+    let mut descs = Vec::new();
+    for (date, acc, doc) in cik_date_pairs {
+        forms.push("25-NSE");
+        dates.push(date.format("%Y-%m-%d").to_string());
+        accessions.push(*acc);
+        docs.push(*doc);
+        descs.push("");
+    }
+    json!({
+        "entityType": "operating",
+        "filings": {"recent": {
+            "form": forms,
+            "filingDate": dates,
+            "accessionNumber": accessions,
+            "primaryDocument": docs,
+            "primaryDocDescription": descs
+        }}
+    })
+}
+
+fn form25_xml_payload(cik: &str, exchange: &str, desc: &str) -> Vec<u8> {
+    format!(
+        r#"<notificationOfRemoval><exchange><entityName>{exchange}</entityName></exchange><issuer><cik>{cik}</cik><entityName>Example Corp</entityName></issuer><descriptionClassSecurity>{desc}</descriptionClassSecurity><ruleProvision>17 CFR 240.12d2-2(b)</ruleProvision></notificationOfRemoval>"#
+    )
+    .into_bytes()
+}
+
+#[test]
+fn bt155_active_national_exchange_label_protects_all_current_us_venues_and_only_otc_is_none() {
+    for (raw, expected) in [
+        (Some("Nasdaq"), Some("NAS")),
+        (Some("NasdaqCM"), Some("NAS")),
+        (Some("NasdaqGM"), Some("NAS")),
+        (Some("NasdaqGS"), Some("NAS")),
+        (Some("NYSE"), Some("NYS")),
+        (Some("NYSE American"), Some("AMS")),
+        (Some("AMEX"), Some("AMS")),
+        (Some("NYSE MKT"), Some("AMS")),
+        (Some("NYSE Arca"), Some("AMS")),
+        (Some("ARCA"), Some("AMS")),
+        (Some("CBOE"), Some("CBOE")),
+        (Some("Cboe BZX"), Some("CBOE")),
+        (Some("BATS"), Some("CBOE")),
+        (Some("BATS BZX"), Some("CBOE")),
+        (Some("TXSE"), Some("TXSE")),
+        (Some("IEX"), Some("IEX")),
+        (Some("IEXG"), Some("IEX")),
+        (Some("MEMX"), Some("MEMX")),
+        (Some("OTC"), None),
+        (Some("OTCQB"), None),
+        (Some("OTCQX"), None),
+        (Some("OTCMK"), None),
+        (Some("Pink"), None),
+        (Some(""), None),
+        (None, None),
+    ] {
+        assert_eq!(active_national_exchange_label(raw), expected, "raw={raw:?}");
+    }
+    // Identity-map storage mapping stays NAS/NYS/AMS only.
+    assert_eq!(mapped_exchange(Some("CBOE")), None);
+    assert_eq!(mapped_exchange(Some("NasdaqGM")), None);
+    assert_eq!(mapped_exchange(Some("Nasdaq")), Some("NAS"));
+}
+
+#[tokio::test]
+async fn bt155_active_national_exchanges_protect_cboe_txse_and_otc_transfer_delists() {
+    use super::super::identity_map::IdentityRecord;
+    use axum::{extract::Path as AxumPath, http::StatusCode as AxumStatus};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let identity_dir = coords::identity_dir(root);
+    let store = IdentityMapStore::new(&identity_dir);
+    write_snapshot_for_active_listings(
+        &identity_dir,
+        &[
+            ("CBOT", "0006000001", "CBOE"),
+            ("TXSE", "0006000002", "TXSE"),
+            ("OTCX", "0006000003", "OTC"),
+        ],
+    );
+    for (sym, cik) in [
+        ("CBOT", "0006000001"),
+        ("TXSE", "0006000002"),
+        ("OTCX", "0006000003"),
+    ] {
+        store
+            .register(IdentityRecord::new(sym, "NAS", Some(cik), None, None, 1).unwrap())
+            .unwrap();
+    }
+
+    let old_date = NaiveDate::from_ymd_opt(2024, 5, 1).unwrap();
+    let zip_bytes = Arc::new(build_test_zip(&[
+        (
+            "CIK0006000001.json",
+            &serde_json::to_vec(&form25_submission_json(&[(
+                old_date,
+                "0006000001-24-000001",
+                "primary_doc.xml",
+            )]))
+            .unwrap(),
+        ),
+        (
+            "CIK0006000002.json",
+            &serde_json::to_vec(&form25_submission_json(&[(
+                old_date,
+                "0006000002-24-000002",
+                "primary_doc.xml",
+            )]))
+            .unwrap(),
+        ),
+        (
+            "CIK0006000003.json",
+            &serde_json::to_vec(&form25_submission_json(&[(
+                old_date,
+                "0006000003-24-000003",
+                "primary_doc.xml",
+            )]))
+            .unwrap(),
+        ),
+    ]));
+    let archive_hits = Arc::new(AtomicUsize::new(0));
+    let zip_handler = {
+        let z = zip_bytes.clone();
+        move || {
+            let body = (*z).clone();
+            async move { body }
+        }
+    };
+    let sub_handler = || async {
+        (
+            AxumStatus::OK,
+            serde_json::to_vec(
+                &json!({"filings":{"recent":{"form":[],"filingDate":[],"accessionNumber":[],"primaryDocument":[]}}}),
+            )
+            .unwrap(),
+        )
+    };
+    let arch_handler = {
+        let hits = archive_hits.clone();
+        move |AxumPath((cik, _acc, _doc)): AxumPath<(String, String, String)>| {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                match cik.as_str() {
+                    "6000001" => (
+                        AxumStatus::OK,
+                        form25_xml_payload("0006000001", "Cboe BZX", "Common Stock"),
+                    ),
+                    "6000002" => (
+                        AxumStatus::OK,
+                        form25_xml_payload("0006000002", "TXSE", "Common Stock"),
+                    ),
+                    "6000003" => (
+                        AxumStatus::OK,
+                        form25_xml_payload("0006000003", "Nasdaq Stock Market LLC", "Common Stock"),
+                    ),
+                    _ => (AxumStatus::NOT_FOUND, Vec::new()),
+                }
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/bulk/submissions.zip", get(zip_handler))
+        .route("/submissions/:file", get(sub_handler))
+        .route("/archives/:cik/:acc/:doc", get(arch_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let opts = SecSubmissionsSyncOptions {
+        enable_bulk: true,
+        incremental_cik_budget: 0,
+        doc_budget: 10,
+    };
+    let report = sync_submissions_and_apply_from(
+        &temp.0,
+        &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+        &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+        &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.form25_pre_rejected_local, 2);
+    assert_eq!(report.form25_rejected_active_listing, 2);
+    assert_eq!(report.form25_rejected_exchange_transfer, 0);
+    assert_eq!(report.form25_verified, 1);
+    assert_eq!(report.documents_inspected, 1);
+    assert_eq!(archive_hits.load(Ordering::SeqCst), 1, "protected CBOE/TXSE must not be fetched");
+    assert_eq!(report.apply.promoted, 1);
+
+    let map = store.load().unwrap();
+    let cbot = map.records().iter().find(|r| r.symbol == "CBOT").unwrap();
+    assert_eq!(cbot.valid_to, None, "CBOE listing must stay active");
+    let txse = map.records().iter().find(|r| r.symbol == "TXSE").unwrap();
+    assert_eq!(txse.valid_to, None, "TXSE listing must stay active");
+    let otcx = map.records().iter().find(|r| r.symbol == "OTCX").unwrap();
+    assert_eq!(otcx.valid_to, Some(NaiveDate::from_ymd_opt(2024, 5, 11).unwrap()));
+    assert_eq!(otcx.validity_basis, ValidityBasis::SecFilingProven);
+    server.abort();
+}
+
+#[tokio::test]
+async fn bt155_phase_c_prefilter_defers_recent_active_and_preserves_doc_budget_for_real_delistings() {
+    use super::super::identity_map::IdentityRecord;
+    use axum::{extract::Path as AxumPath, http::StatusCode as AxumStatus};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+    let temp = TempRoot::new();
+    let root = temp.0.to_str().unwrap();
+    coords::initialize_by_id_layout(root, "generation-1").unwrap();
+    let identity_dir = coords::identity_dir(root);
+    let store = IdentityMapStore::new(&identity_dir);
+    let today = Utc::now().date_naive();
+    let recent_date = today - chrono::Duration::days(5);
+    let old_date = today - chrono::Duration::days(40);
+    let older_date = today - chrono::Duration::days(50);
+
+    let mut snapshot_rows: Vec<(String, String, String)> = Vec::new();
+    for i in 0..50u32 {
+        let sym = format!("PR{i:03}");
+        let cik = format!("{:010}", 7_000_000 + i);
+        snapshot_rows.push((sym, cik, "Nasdaq".into()));
+    }
+    // 50 old pre-rejected currently-listed targets + 2 real delistings + 1 recent active deferral.
+    snapshot_rows.push(("DEFER".into(), "0007000100".into(), "Nasdaq".into()));
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..50u32 {
+        let sym = format!("PR{i:03}");
+        let cik = format!("{:010}", 7_000_000 + i);
+        let acc = format!("0007000000-24-{:06}", i);
+        store
+            .register(IdentityRecord::new(&sym, "NAS", Some(&cik), None, None, 1).unwrap())
+            .unwrap();
+        let sub = form25_submission_json(&[(old_date, &acc, "primary_doc.xml")]);
+        entries.push((format!("CIK{cik}.json"), serde_json::to_vec(&sub).unwrap()));
+    }
+    for (sym, cik, date, idx) in [
+        ("ACTV1", "0007000101", older_date, 101u32),
+        ("ACTV2", "0007000102", older_date, 102u32),
+    ] {
+        let acc = format!("0007000000-24-{idx:06}");
+        store
+            .register(IdentityRecord::new(sym, "NAS", Some(cik), None, None, 1).unwrap())
+            .unwrap();
+        let sub = form25_submission_json(&[(date, &acc, "primary_doc.xml")]);
+        entries.push((format!("CIK{cik}.json"), serde_json::to_vec(&sub).unwrap()));
+    }
+    {
+        let cik = "0007000100";
+        let acc = "0007000000-24-000100";
+        store
+            .register(IdentityRecord::new("DEFER", "NAS", Some(cik), None, None, 1).unwrap())
+            .unwrap();
+        let sub = form25_submission_json(&[(recent_date, acc, "primary_doc.xml")]);
+        entries.push((format!("CIK{cik}.json"), serde_json::to_vec(&sub).unwrap()));
+    }
+    let snapshot_refs: Vec<(&str, &str, &str)> = snapshot_rows
+        .iter()
+        .map(|(s, c, e)| (s.as_str(), c.as_str(), e.as_str()))
+        .collect();
+    write_snapshot_for_active_listings(&identity_dir, &snapshot_refs);
+
+    let zip_entries: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let zip_bytes = Arc::new(build_test_zip(&zip_entries));
+    let archive_hits = Arc::new(AtomicUsize::new(0));
+    let zip_handler = {
+        let z = zip_bytes.clone();
+        move || {
+            let body = (*z).clone();
+            async move { body }
+        }
+    };
+    let sub_handler = || async {
+        (
+            AxumStatus::OK,
+            serde_json::to_vec(
+                &json!({"filings":{"recent":{"form":[],"filingDate":[],"accessionNumber":[],"primaryDocument":[]}}}),
+            )
+            .unwrap(),
+        )
+    };
+    let arch_handler = {
+        let hits = archive_hits.clone();
+        move |AxumPath((cik, _acc, _doc)): AxumPath<(String, String, String)>| {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                // Any pre-rejected PR* CIK must never reach the archive endpoint.
+                let normalized = format!("{cik:0>10}");
+                (
+                    AxumStatus::OK,
+                    form25_xml_payload(&normalized, "Nasdaq Stock Market LLC", "Common Stock"),
+                )
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/bulk/submissions.zip", get(zip_handler))
+        .route("/submissions/:file", get(sub_handler))
+        .route("/archives/:cik/:acc/:doc", get(arch_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let opts = SecSubmissionsSyncOptions {
+        enable_bulk: true,
+        incremental_cik_budget: 0,
+        doc_budget: 3,
+    };
+    let report = sync_submissions_and_apply_from(
+        &temp.0,
+        &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+        &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+        &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+        opts.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.form25_pre_rejected_local, 50);
+    assert_eq!(report.form25_rejected_active_listing, 50);
+    assert_eq!(report.form25_deferred_recent_active, 1);
+    assert_eq!(report.documents_inspected, 2, "only the two real delistings fetched");
+    assert_eq!(report.form25_verified, 2);
+    assert_eq!(archive_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(report.apply.promoted, 2);
+
+    let map = store.load().unwrap();
+    for sym in ["ACTV1", "ACTV2"] {
+        let rec = map.records().iter().find(|r| r.symbol == sym).unwrap();
+        assert_eq!(rec.valid_to, Some(older_date + chrono::Duration::days(10)));
+        assert_eq!(rec.valid_from, None);
+        assert_eq!(rec.validity_basis, ValidityBasis::SecFilingProven);
+    }
+    for i in 0..50u32 {
+        let sym = format!("PR{i:03}");
+        let rec = map.records().iter().find(|r| r.symbol == sym).unwrap();
+        assert_eq!(rec.valid_to, None, "{sym} must remain actively listed");
+    }
+    let defer = map.records().iter().find(|r| r.symbol == "DEFER").unwrap();
+    assert_eq!(defer.valid_to, None, "recent active Form 25 deferred one run");
+    let saved = SecSubmissionsState::load_or_default(&identity_dir);
+    assert!(!saved.is_inspected("0007000100", "0007000000-24-000100"));
+    assert_eq!(saved.pending_candidates.len(), 1);
+    assert_eq!(saved.pending_candidates[0].cik, "0007000100");
+
+    // Snapshot now drops the recently-delisted issuer: deferred candidate confirms next run.
+    let snapshot_rows2: Vec<(&str, &str, &str)> = snapshot_rows[..50]
+        .iter()
+        .map(|(s, c, e)| (s.as_str(), c.as_str(), e.as_str()))
+        .collect();
+    write_snapshot_for_active_listings(&identity_dir, &snapshot_rows2);
+    let report2 = sync_submissions_and_apply_from(
+        &temp.0,
+        &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+        &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+        &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report2.form25_deferred_recent_active, 0);
+    assert_eq!(report2.documents_inspected, 1);
+    assert_eq!(report2.form25_verified, 1);
+    assert_eq!(archive_hits.load(Ordering::SeqCst), 3);
+    let map2 = store.load().unwrap();
+    let defer2 = map2.records().iter().find(|r| r.symbol == "DEFER").unwrap();
+    assert_eq!(
+        defer2.valid_to,
+        Some(recent_date + chrono::Duration::days(10))
+    );
+    assert_eq!(defer2.valid_from, None);
+    server.abort();
+}
