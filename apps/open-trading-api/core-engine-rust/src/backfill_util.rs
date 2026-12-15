@@ -73,6 +73,10 @@ fn regular_updates() -> &'static Mutex<std::collections::BTreeMap<String, usize>
     REGULAR_UPDATES.get_or_init(Default::default)
 }
 
+/// Wakes yielding backfills the moment any regular update ends, so they do not
+/// sit out a whole poll period (BT #137). Waiters re-check their own lane.
+static REGULAR_UPDATE_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 pub(crate) struct RegularUpdateMark(String);
 
 impl RegularUpdateMark {
@@ -95,6 +99,7 @@ impl Drop for RegularUpdateMark {
                 }
             }
         }
+        REGULAR_UPDATE_ENDED.notify_waiters();
     }
 }
 
@@ -106,15 +111,40 @@ pub(crate) fn regular_update_active(lane: &str, root: &str) -> bool {
 }
 
 /// 정기 갱신이 끝날 때까지 레그 경계에서 기다린다(체크포인트는 그대로 이어 간다).
+/// 일시정지·종료(drain·SIGTERM)에도 즉시 돌려보내 호출자가 협력 종료할 수 있게 한다.
 pub(crate) async fn yield_to_regular_update(lane: &str, root: &str, what: &str) {
-    if !regular_update_active(lane, root) {
-        return;
+    use crate::candle_store::collection_gate;
+    let mut announced = false;
+    loop {
+        // Register before the condition check so an end/pause/shutdown landing
+        // in between is not lost.
+        let changed = collection_gate::changed(root);
+        let changed = changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let ended = REGULAR_UPDATE_ENDED.notified();
+        tokio::pin!(ended);
+        ended.as_mut().enable();
+        if !regular_update_active(lane, root)
+            || collection_gate::is_shutting_down(root)
+            || collection_gate::paused(root)
+        {
+            break;
+        }
+        if !announced {
+            tracing::info!("{lane} candle {what}: 정기 갱신이 돌고 있어 레그 경계에서 양보한다");
+            announced = true;
+        }
+        tokio::select! {
+            _ = collection_gate::wait_for_shutdown(root) => {}
+            _ = &mut changed => {}
+            _ = &mut ended => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+        }
     }
-    tracing::info!("{lane} candle {what}: 정기 갱신이 돌고 있어 레그 경계에서 양보한다");
-    while regular_update_active(lane, root) {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    if announced {
+        tracing::info!("{lane} candle {what}: 양보를 마치고 이어 간다");
     }
-    tracing::info!("{lane} candle {what}: 정기 갱신이 끝나 이어 간다");
 }
 
 // ---------------------------------------------------------------------------
