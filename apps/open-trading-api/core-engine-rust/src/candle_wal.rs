@@ -509,6 +509,16 @@ thread_local! {
 }
 
 #[cfg(test)]
+pub(crate) fn test_merge_runtime_reset() {
+    MERGE_RUNTIME_CALLS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_merge_runtime_count() -> usize {
+    MERGE_RUNTIME_CALLS.with(|count| count.get())
+}
+
+#[cfg(test)]
 fn after_commit_fault(wal: &Path) -> Result<()> {
     let fault = AFTER_COMMIT_FAULT.with(|slot| {
         let mut slot = slot.borrow_mut();

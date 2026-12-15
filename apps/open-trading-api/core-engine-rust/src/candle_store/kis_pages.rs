@@ -425,9 +425,29 @@ pub(super) async fn fetch(
     cursor: &Cursor,
     admission: Option<&crate::weekend_period_queue::PeriodAdmission>,
 ) -> Result<Pending> {
-    let (status, envelope) =
-        request_page(&state.gateway_internal_url, task, cursor, admission, false).await?;
-    prepare_page_inner(&state.data_root, task, cursor, status, &envelope, Some(&state.data_root))
+    let kis_wait = std::time::Instant::now();
+    let response =
+        request_page(&state.gateway_internal_url, task, cursor, admission, false).await;
+    super::leg_timing(|timing| timing.add_kis_wait(kis_wait.elapsed()));
+    let (status, envelope) = response?;
+    let raw_save = std::time::Instant::now();
+    let pending = prepare_page_inner(
+        &state.data_root,
+        task,
+        cursor,
+        status,
+        &envelope,
+        Some(&state.data_root),
+    );
+    super::leg_timing(|timing| timing.add_raw_save(raw_save.elapsed()));
+    pending
+}
+
+fn save_progress_timed(state: &EngineState, progress: &UpdateProgress) -> Result<()> {
+    let started = std::time::Instant::now();
+    let result = save_update_progress(&state.data_root, progress);
+    super::leg_timing(|timing| timing.add_coordinate_write(started.elapsed()));
+    result
 }
 
 // Only public response metadata is retained. Never serialize reqwest errors,
@@ -721,6 +741,26 @@ pub(super) async fn collect(
     progress: &mut UpdateProgress,
     require_target: bool,
 ) -> Result<UpdateProviderSuccess> {
+    let timing = super::LEG_TIMING
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| Arc::new(super::LegTiming::default()));
+    let result = super::LEG_TIMING
+        .scope(timing.clone(), async {
+            collect_inner(state, task, target, now, progress, require_target).await
+        })
+        .await;
+    super::emit_leg_timing(task, &timing);
+    result
+}
+
+async fn collect_inner(
+    state: &EngineState,
+    task: &UpdateTask,
+    target: &str,
+    now: DateTime<Utc>,
+    progress: &mut UpdateProgress,
+    require_target: bool,
+) -> Result<UpdateProviderSuccess> {
     anyhow::ensure!(
         task.code.len() == 6 && task.code.bytes().all(|b| b.is_ascii_alphanumeric()),
         "invalid domestic equity code: expected six ASCII alphanumeric characters"
@@ -733,7 +773,9 @@ pub(super) async fn collect(
         task.period != "1m" || matches!(normalize_venue(&task.venue), "krx" | "nxt"),
         "fallback_unsupported"
     );
+    let permit_wait = std::time::Instant::now();
     let _permit = runtime_write_after_contention(&state.data_root).await?;
+    super::leg_timing(|timing| timing.add_lock_slot_wait(permit_wait.elapsed()));
     let recovered;
     let plan = if task.catch_up.is_none()
         && matches!(task.period.as_str(), "W" | "M" | "Y")
@@ -786,7 +828,7 @@ pub(super) async fn collect(
         };
         progress.coordinates.get_mut(&id).unwrap().kis_pages =
             Some(Journal::new(&task.period, &start, &end)?);
-        save_update_progress(&state.data_root, progress)?;
+        save_progress_timed(state, progress)?;
     }
     progress
         .coordinates
@@ -831,7 +873,15 @@ pub(super) async fn collect(
         if matches!(task.period.as_str(), "W" | "M" | "Y")
             && format!("{error:#}").contains("basis_mismatch")
         {
-            super::period_completion::invalidate_verified(&state.data_root, &coordinate)?;
+            if let Err(marker_error) =
+                super::period_completion::invalidate_verified(&state.data_root, &coordinate)
+            {
+                tracing::warn!(
+                    coordinate = %task.key,
+                    error = %format!("{marker_error:#}"),
+                    "KIS verification marker invalidation failed; keeping original basis_mismatch"
+                );
+            }
         }
     }
     if let Some(a) = admission {
@@ -859,7 +909,7 @@ pub(super) async fn collect(
                         now: &now.to_rfc3339(),
                     },
                 );
-                save_update_progress(&state.data_root, progress)?;
+                save_progress_timed(state, progress)?;
             }
         }
     }
@@ -937,6 +987,19 @@ fn load_pending_page(
 /// Retries only this immutable data's storage on typed generation contention,
 /// never fetch or cursor/budget accounting; the writer keeps its WAL recovery.
 async fn commit_rows(
+    state: &EngineState,
+    task: &UpdateTask,
+    rows: &[Candle],
+    proofs: &[ProviderProof],
+    intent: &str,
+) -> Result<usize> {
+    let started = std::time::Instant::now();
+    let result = commit_rows_inner(state, task, rows, proofs, intent).await;
+    super::leg_timing(|timing| timing.add_merge_wal(started.elapsed()));
+    result
+}
+
+async fn commit_rows_inner(
     state: &EngineState,
     task: &UpdateTask,
     rows: &[Candle],
@@ -1032,7 +1095,7 @@ async fn flush_staged(
     journal.pages.extend(staged.into_iter().map(|pending| pending.page));
     journal.staged.clear();
     loaded.clear();
-    save_update_progress(&state.data_root, progress)?;
+    save_progress_timed(state, progress)?;
     Ok(stored)
 }
 
@@ -1048,10 +1111,17 @@ async fn collect_pages(
     now: DateTime<Utc>,
 ) -> Result<UpdateProviderSuccess> {
     let result = collect_pages_inner(state, task, target, plan, progress, admission, require_target, now).await;
-    if result.is_err() {
+    if result.is_err()
+        && progress
+            .coordinates
+            .get(&coordinate_id(progress, task))
+            .and_then(|coordinate| coordinate.kis_pages.as_ref())
+            .is_some_and(|journal| !journal.staged.is_empty() && !journal.cursor.finished())
+    {
         // Leaving early (cap, shutdown, paused leg, provider error) must not
         // strand fetched rows. A failed flush stays durable in `staged` and is
         // replayed by the next run; the original error is the one reported.
+        // A finished walk already attempted its single batched merge.
         let id = coordinate_id(progress, task);
         let mut loaded = Vec::new();
         if let Err(error) = flush_staged(state, task, target, progress, &id, &mut loaded).await {
@@ -1073,10 +1143,9 @@ async fn collect_pages_inner(
     _now: DateTime<Utc>,
 ) -> Result<UpdateProviderSuccess> {
     let id = coordinate_id(progress, task);
-    // Only the backfill batches. Regular updates (`require_target`) keep one
-    // page per commit; W/M/Y keep it too because their bucket rules compare
-    // rows across the page order.
-    let batched = !require_target && matches!(task.period.as_str(), "1m" | "D");
+    // BT #147 B: stage every page of a leg and merge once when the leg ends.
+    // Backfill keeps its bounded 16-page flush; regular updates merge once.
+    let batched = require_target || matches!(task.period.as_str(), "1m" | "D");
     let mut loaded: Vec<Option<LoadedPage>> = Vec::new();
     let send_admitted = || {
         task.period != "1m" || (kr_minute_leg_admitted(&state.data_root, &task.venue, &task.code, &task.period)
@@ -1084,12 +1153,10 @@ async fn collect_pages_inner(
             && !collection_gate::is_shutting_down(&state.data_root))
     };
     let mut stored = 0;
-    // Pages staged by an interrupted run are merged before anything new is sent.
-    stored += flush_staged(state, task, target, progress, &id, &mut loaded).await?;
     loop {
         let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
         if !journal.staged.is_empty()
-            && (journal.staged.len() >= KIS_MERGE_BATCH_PAGES
+            && ((!require_target && journal.staged.len() >= KIS_MERGE_BATCH_PAGES)
                 || journal.cursor.finished()
                 || journal.cursor.termination == Some(Termination::NoProgress))
         {
@@ -1131,7 +1198,7 @@ async fn collect_pages_inner(
                     .unwrap()
                     .cursor
                     .cap();
-                save_update_progress(&state.data_root, progress)?;
+                save_progress_timed(state, progress)?;
                 anyhow::bail!("KIS page cap_reached: range incomplete");
             }
             let coordinate = progress.coordinates.get_mut(&id).unwrap();
@@ -1142,14 +1209,14 @@ async fn collect_pages_inner(
             let cursor = journal.cursor.clone();
             // Durable reservation precedes send. Crash/transport errors consume
             // the reservation; no restart refunds an uncertain physical call.
-            if let Err(error) = save_update_progress(&state.data_root, progress) {
+            if let Err(error) = save_progress_timed(state, progress) {
                 if error.to_string().contains("cap_reached") {
                     let coordinate = progress.coordinates.get_mut(&id).unwrap();
                     coordinate.kis_physical_calls -= 1;
                     let journal = coordinate.kis_pages.as_mut().unwrap();
                     journal.calls -= 1;
                     journal.cursor.cap();
-                    save_update_progress(&state.data_root, progress)?;
+                    save_progress_timed(state, progress)?;
                 }
                 return Err(error);
             }
@@ -1157,12 +1224,13 @@ async fn collect_pages_inner(
                 let coordinate = progress.coordinates.get_mut(&id).unwrap();
                 coordinate.kis_physical_calls -= 1;
                 coordinate.kis_pages.as_mut().unwrap().calls -= 1;
-                save_update_progress(&state.data_root, progress)?;
+                save_progress_timed(state, progress)?;
                 if collection_gate::is_shutting_down(&state.data_root) {
                     return Err(collection_gate::ShuttingDown.into());
                 }
                 return Err(MinuteCollectionUnavailable.into());
             }
+            super::leg_timing(|timing| timing.inc_calls());
             let pending = fetch(state, task, &cursor, admission).await?;
             progress
                 .coordinates
@@ -1172,7 +1240,7 @@ async fn collect_pages_inner(
                 .as_mut()
                 .unwrap()
                 .pending = Some(pending);
-            save_update_progress(&state.data_root, progress)?;
+            save_progress_timed(state, progress)?;
         }
         let mut pending = progress.coordinates[&id]
             .kis_pages
@@ -1185,7 +1253,7 @@ async fn collect_pages_inner(
         if batched {
             // The raw response is already durable and the cursor advance is
             // recorded here, so a crash replays this page from disk without a
-            // provider call; its rows join the next bounded merge.
+            // provider call; a regular leg's pages join one end-of-leg merge.
             let journal = progress.coordinates.get_mut(&id).unwrap().kis_pages.as_mut().unwrap();
             journal.cursor = pending.page.cursor_after.clone();
             journal.staged.push(pending);
@@ -1195,7 +1263,7 @@ async fn collect_pages_inner(
                 loaded.resize_with(journal.staged.len() - 1, || None);
             }
             loaded.push(Some(page));
-            save_update_progress(&state.data_root, progress)?;
+            save_progress_timed(state, progress)?;
             continue;
         }
         if !page.rows.is_empty() {
@@ -1215,7 +1283,7 @@ async fn collect_pages_inner(
         journal.cursor = pending.page.cursor_after.clone();
         journal.pages.push(pending.page);
         journal.pending = None;
-        save_update_progress(&state.data_root, progress)?;
+        save_progress_timed(state, progress)?;
     }
     anyhow::ensure!(
         !progress.coordinates[&id].kis_pages.as_ref().unwrap().cursor.label_unverified,

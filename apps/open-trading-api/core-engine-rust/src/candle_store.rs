@@ -62,7 +62,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
@@ -3469,6 +3469,59 @@ impl UpdateExecutor for ProductionUpdateExecutor<'_> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct LegTiming {
+    calls: AtomicU64,
+    kis_wait_ms: AtomicU64,
+    raw_save_ms: AtomicU64,
+    merge_wal_ms: AtomicU64,
+    coordinate_write_ms: AtomicU64,
+    lock_slot_wait_ms: AtomicU64,
+}
+impl LegTiming {
+    fn add_ms(field: &AtomicU64, elapsed: std::time::Duration) {
+        field.fetch_add(elapsed.as_millis() as u64, Ordering::Relaxed);
+    }
+    pub(crate) fn add_kis_wait(&self, elapsed: std::time::Duration) {
+        Self::add_ms(&self.kis_wait_ms, elapsed);
+    }
+    pub(crate) fn add_raw_save(&self, elapsed: std::time::Duration) {
+        Self::add_ms(&self.raw_save_ms, elapsed);
+    }
+    pub(crate) fn add_merge_wal(&self, elapsed: std::time::Duration) {
+        Self::add_ms(&self.merge_wal_ms, elapsed);
+    }
+    pub(crate) fn add_coordinate_write(&self, elapsed: std::time::Duration) {
+        Self::add_ms(&self.coordinate_write_ms, elapsed);
+    }
+    pub(crate) fn add_lock_slot_wait(&self, elapsed: std::time::Duration) {
+        Self::add_ms(&self.lock_slot_wait_ms, elapsed);
+    }
+    pub(crate) fn inc_calls(&self) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+    }
+}
+tokio::task_local! { pub(crate) static LEG_TIMING: Arc<LegTiming>; }
+pub(crate) fn leg_timing(f: impl FnOnce(&LegTiming)) {
+    let _ = LEG_TIMING.try_with(|timing| f(timing));
+}
+pub(crate) fn emit_leg_timing(task: &UpdateTask, timing: &LegTiming) {
+    tracing::info!(
+        event = "kr_update_leg_timing",
+        coordinate = %task.key,
+        venue = %task.venue,
+        symbol = %task.code,
+        period = %task.period,
+        calls = timing.calls.load(Ordering::Relaxed),
+        kis_wait_ms = timing.kis_wait_ms.load(Ordering::Relaxed),
+        raw_save_ms = timing.raw_save_ms.load(Ordering::Relaxed),
+        merge_wal_ms = timing.merge_wal_ms.load(Ordering::Relaxed),
+        coordinate_write_ms = timing.coordinate_write_ms.load(Ordering::Relaxed),
+        lock_slot_wait_ms = timing.lock_slot_wait_ms.load(Ordering::Relaxed),
+        "kr_update_leg_timing"
+    );
+}
+
 #[derive(Clone, Copy)]
 struct UpdateTiming {
     transient_retry: [std::time::Duration; 2],
@@ -4394,12 +4447,15 @@ async fn run_one_update_task<E: UpdateExecutor>(
     timing: &UpdateTiming,
     started: std::time::Instant,
 ) -> Result<TaskDisposition> {
+    let leg_timing = Arc::new(LegTiming::default());
     let lock = collection_gate::coordinate_lock(data_root, &task.venue, &task.period, &task.code);
+    let lock_wait = std::time::Instant::now();
     let _coordinate = if parallel_update::in_worker() {
         None
     } else {
         Some(lock.lock().await)
     };
+    leg_timing.add_lock_slot_wait(lock_wait.elapsed());
     if collection_gate::is_shutting_down(data_root) {
         return Ok(TaskDisposition::WindowDeferred);
     }
@@ -4412,6 +4468,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
         settle_target_removed(progress, task, proof);
         return Ok(TaskDisposition::Settled);
     }
+    let slot_wait = std::time::Instant::now();
     let _slot = if let Some(state) = executor
         .collection_state()
         .filter(|_| !parallel_update::in_worker())
@@ -4431,10 +4488,12 @@ async fn run_one_update_task<E: UpdateExecutor>(
     } else {
         None
     };
+    leg_timing.add_lock_slot_wait(slot_wait.elapsed());
     if timing.window.is_some_and(|w| tokio::time::Instant::from_std(started).elapsed() >= w) {
         progress.stopped_because = "window_exceeded".into();
         return Ok(TaskDisposition::WindowDeferred);
     }
+    let permit_wait = std::time::Instant::now();
     let mut admission = None;
     for retry in 0..=GENERATION_BUSY_RETRY_MS.len() {
         match executor.coordinate_write(data_root, task) {
@@ -4455,6 +4514,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
             Err(error) => return Err(error.into()),
         }
     }
+    leg_timing.add_lock_slot_wait(permit_wait.elapsed());
     let _ledger_permit = admission.expect("bounded admission loop returns or settles");
     let bucket_id = task_bucket_id(progress, task);
     if !progress
@@ -4669,7 +4729,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
             intent,
             halt::provider_scope(
                 !timing.manual && halt::applicable(progress, task),
-                executor.execute_kis(task, &target_date, progress),
+                LEG_TIMING.scope(leg_timing.clone(), executor.execute_kis(task, &target_date, progress)),
             ),
         )
         .await;
@@ -5165,7 +5225,28 @@ fn merge_same_day_venues(
     let mut all: Vec<UpdateTask> = crate::candle_due::thaw_work(data_root, &progress.frozen_work_ref)?;
     let known: HashSet<String> = all.iter().map(|task| task.key.clone()).collect();
     all.extend(plan.tasks.into_iter().filter(|task| !known.contains(&task.key)));
-    let coordinates_hash = ordered_coordinates_hash(&mut all)?;
+    // Keep already-settled coordinates in the settled prefix so `done` does not
+    // shrink after the merged manifest is re-sorted; unsettled legs keep the
+    // D/1m-before-W/M/Y priority order.
+    let settled: HashSet<(String, String, String)> = progress
+        .coordinates
+        .values()
+        .filter(|state| state.execution_state == UpdateExecutionState::Settled)
+        .map(|state| (state.venue.clone(), state.symbol.clone(), state.timeframe.clone()))
+        .collect();
+    all.sort_by_key(|task| {
+        (
+            u8::from(!settled.contains(&(task.venue.clone(), task.code.clone(), task.period.clone()))),
+            update_period_rank(&task.period),
+            task.key.clone(),
+        )
+    });
+    let coordinates_hash = crate::calendar_contract::hash(&serde_json::to_vec(&all)?);
+    let frozen = crate::candle_due::freeze_work(data_root, &all)?;
+    anyhow::ensure!(
+        frozen == coordinates_hash,
+        "same-day merge manifest hash mismatch"
+    );
     let denominator = progress
         .denominator
         .as_mut()
@@ -5173,7 +5254,7 @@ fn merge_same_day_venues(
     denominator.roster_hashes = progress.roster_proof_ids.clone();
     denominator.coordinates_hash = coordinates_hash;
     denominator.coordinates_count = all.len();
-    progress.frozen_work_ref = crate::candle_due::freeze_work(data_root, &all)?;
+    progress.frozen_work_ref = frozen;
     progress.frozen_tasks = all;
     Ok(())
 }
@@ -6655,6 +6736,7 @@ mod update_checkpoint_tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
     mod bt121_backfill;
+    mod bt147_b;
     mod genbusy;
     mod bt68_throughput;
     mod bt131_takeover_boundary;

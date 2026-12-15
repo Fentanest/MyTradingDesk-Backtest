@@ -675,7 +675,16 @@ pub(super) async fn run<E: UpdateExecutor>(
             let lock =
                 collection_gate::coordinate_lock(root, &task.venue, &task.period, &task.code);
             let Ok(coordinate) = lock.try_lock_owned() else {
-                pending.push_back(task);
+                // A contended D/1m leg must retry before any W/M/Y leg.
+                let rank = update_period_rank(&task.period);
+                if let Some(position) = pending
+                    .iter()
+                    .position(|later| update_period_rank(&later.period) > rank)
+                {
+                    pending.insert(position, task);
+                } else {
+                    pending.push_back(task);
+                }
                 continue;
             };
             // No coordinate is dispatched until it owns shared capacity. Backfill
