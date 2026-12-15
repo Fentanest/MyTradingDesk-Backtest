@@ -1021,16 +1021,64 @@ const EXPLICIT_TICKER_LABEL_BLACKLIST: &[&str] = &[
     "NOTES",
     "WARRANT",
     "WARRANTS",
+    "UNKNOWN",
+    "PENDING",
+    "CUSIP",
+    "ISIN",
+    "SEDOL",
+    "FIGI",
+    "CIK",
+    "EXCHANGE",
+    "SYMBOL",
+    "TICKER",
+    "NOT",
+    "TO",
+    "UNLISTED",
+    "DELISTED",
+    "EXPIRED",
+    "MATURED",
+    "REDEEMED",
+    "UNASSIGNED",
+    "NIL",
+    "BLANK",
+    "EMPTY",
+    "OMITTED",
+    "VARIOUS",
+    "MULTIPLE",
+    "SEE",
+    "BELOW",
+    "ABOVE",
 ];
+
+fn is_blacklisted_ticker_token(token: &str) -> bool {
+    if EXPLICIT_TICKER_LABEL_BLACKLIST.contains(&token) {
+        return true;
+    }
+    let compact: String = token
+        .chars()
+        .filter(|ch| *ch != '.' && *ch != '-')
+        .collect();
+    if EXPLICIT_TICKER_LABEL_BLACKLIST.contains(&compact.as_str()) {
+        return true;
+    }
+    token.split(['.', '-']).any(|piece| {
+        piece.len() >= 2 && EXPLICIT_TICKER_LABEL_BLACKLIST.contains(&piece)
+    })
+}
 
 /// Parse an explicit `Ticker: XYZ` / `Trading Symbol: XYZ` / `Symbol: XYZ`
 /// label from Form 25 `<descriptionClassSecurity>`. Returns exactly one valid
 /// US symbol or fails closed (`None`).
 ///
-/// Strictness (S2-B1): tokens must be on the same line as the label, keep
-/// their original ASCII uppercase letters (lowercase prose is never promoted),
-/// have a strict boundary after the token (`/` and `:` are rejected), and
-/// never be placeholders, exchange names or generic security/entity words.
+/// Strictness (S2-B1 / S2-B1-R):
+/// - tokens must be on the same line as the label and start with ASCII `A..=Z`,
+/// - lowercase prose and digit-leading tokens are never promoted,
+/// - the token must terminate the field (after optional horizontal spaces):
+///   only line end, EOF, `)`, `]`, `,`, `;` or a sentence-final `.` are allowed,
+///   so multi-word placeholders (`NOT APPLICABLE`, `N A`) are rejected,
+/// - placeholders/exchanges/generic words are rejected by exact token,
+///   dot/hyphen-stripped token (`N.A` -> `NA`) and >=2-char segment checks
+///   (`NYSE-ABC` -> `NYSE`), while a one-letter class (`BRK.B`) remains valid.
 fn extract_explicit_labeled_ticker(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let mut found: BTreeSet<String> = BTreeSet::new();
@@ -1051,6 +1099,9 @@ fn extract_explicit_labeled_ticker(text: &str) -> Option<String> {
             }
             let tail = &tail[skip..];
             let bytes = tail.as_bytes();
+            if !bytes.first().is_some_and(|byte| byte.is_ascii_uppercase()) {
+                continue;
+            }
             let mut token_len = 0usize;
             while token_len < bytes.len() {
                 let byte = bytes[token_len];
@@ -1070,12 +1121,19 @@ fn extract_explicit_labeled_ticker(text: &str) -> Option<String> {
             if token_len == 0 {
                 continue;
             }
-            let boundary_ok = match bytes.get(token_len).copied() {
-                None => true,
-                Some(byte) => {
-                    byte.is_ascii_whitespace()
-                        || matches!(byte, b')' | b']' | b',' | b';' | b'.')
-                }
+            // After the token, skip horizontal spaces only; the field must end
+            // at EOF/newline or a closing punctuation mark, never another word.
+            let mut cursor = token_len;
+            while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+                cursor += 1;
+            }
+            let boundary_ok = match bytes.get(cursor).copied() {
+                None | Some(b'\r' | b'\n' | b')' | b']' | b',' | b';') => true,
+                Some(b'.') => matches!(
+                    bytes.get(cursor + 1).copied(),
+                    None | Some(b'\r' | b'\n' | b')' | b']' | b',' | b';')
+                ),
+                _ => false,
             };
             if !boundary_ok {
                 continue;
@@ -1084,11 +1142,11 @@ fn extract_explicit_labeled_ticker(text: &str) -> Option<String> {
             if !token
                 .bytes()
                 .next()
-                .is_some_and(|byte| byte.is_ascii_alphanumeric())
+                .is_some_and(|byte| byte.is_ascii_uppercase())
             {
                 continue;
             }
-            if EXPLICIT_TICKER_LABEL_BLACKLIST.contains(&token) {
+            if is_blacklisted_ticker_token(token) {
                 continue;
             }
             if let Some(normalized) = crate::us_candle_store::normalize_symbol(token) {
@@ -2268,6 +2326,17 @@ mod tests {
             "Common Stock (Ticker: OTC)",
             "Common Stock (Ticker: -)",
             "Common Stock (Ticker: abc)",
+            "Common Stock (Trading Symbol: NOT APPLICABLE)",
+            "Common Stock (Ticker: TO BE DETERMINED)",
+            "Common Stock (Ticker: N A)",
+            "Common Stock (Ticker: N.A.)",
+            "Common Stock (Ticker: N.A)",
+            "Common Stock (Ticker: UNKNOWN)",
+            "Common Stock (Ticker: PENDING)",
+            "Common Stock (Symbol: 1234)",
+            "Common Stock (Ticker: NYSE-ABC)",
+            "Common Stock (Ticker: NASDAQ-GS)",
+            "Common Stock (Symbol: CUSIP 123)",
         ] {
             let xml = sample_form25_xml("0001738177", "Nasdaq Stock Market LLC", desc);
             let err = evaluate_historical_form25_delisting(
@@ -2285,9 +2354,20 @@ mod tests {
                 "desc={desc}"
             );
         }
+        assert_eq!(extract_explicit_labeled_ticker("Ticker: BBBY").as_deref(), Some("BBBY"));
+        assert_eq!(
+            extract_explicit_labeled_ticker("Ticker: BRK.B").as_deref(),
+            Some("BRK.B")
+        );
+        assert_eq!(
+            extract_explicit_labeled_ticker("Ticker: \t BBBY").as_deref(),
+            Some("BBBY")
+        );
         for (desc, expected) in [
             ("Common Stock (Ticker: BBBY)", "BBBY"),
             ("Common Stock, Trading Symbol: SIVB, par value $0.001", "SIVB"),
+            ("Common Stock (Ticker: BRK.B)", "BRK.B"),
+            ("Common Stock (Ticker: \t BBBY)", "BBBY"),
         ] {
             let xml = sample_form25_xml("0001738177", "Nasdaq Stock Market LLC", desc);
             let found = evaluate_historical_form25_delisting(

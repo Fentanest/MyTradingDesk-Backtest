@@ -1467,17 +1467,16 @@ impl SecSubmissionsState {
 
     /// Drop historical metadata for CIKs that no longer have any pending
     /// candidates after Phase C so the state file cannot grow without bound.
-    fn prune_historical_cik_meta(&mut self) {
-        if self.historical_cik_meta.is_empty() {
-            return;
-        }
+    fn prune_historical_cik_meta(&mut self, current_target_ciks: &HashSet<String>) {
         let pending_ciks: HashSet<String> = self
             .pending_candidates
             .iter()
             .map(|candidate| candidate.cik.clone())
             .collect();
-        self.historical_cik_meta
-            .retain(|cik, _| pending_ciks.contains(cik));
+        let keep = |cik: &str| current_target_ciks.contains(cik) || pending_ciks.contains(cik);
+        self.historical_cik_meta.retain(|cik, _| keep(cik));
+        self.latest_listing_filing_date.retain(|cik, _| keep(cik));
+        self.investment_ciks.retain(|cik| keep(cik));
     }
 }
 
@@ -2299,7 +2298,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
         }
     }
     state.pending_candidates = remaining_candidates;
-    state.prune_historical_cik_meta();
+    state.prune_historical_cik_meta(&target_ciks);
 
     // Phase D: Always apply already-verified evidences and persist state even
     // when a later request triggered rate-limit / server / transport backoff.

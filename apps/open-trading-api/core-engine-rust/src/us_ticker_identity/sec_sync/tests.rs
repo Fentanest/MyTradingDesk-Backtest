@@ -3228,19 +3228,44 @@ fn bt155_stage2_minor4_prunes_completed_historical_meta_and_keeps_pending() {
         state.historical_cik_meta.get("0009700001").unwrap().exchanges,
         vec![Some("OTC".to_owned())]
     );
-    state.pending_candidates.push(SubmissionFilingCandidate {
+    let pending_candidate = SubmissionFilingCandidate {
         cik: "0009700002".into(),
         form: "25-NSE".into(),
         filing_date: NaiveDate::from_ymd_opt(2024, 5, 1).unwrap(),
         accession_number: "0009700002-24-000001".into(),
         primary_document: "primary_doc.xml".into(),
         primary_doc_description: String::new(),
-    });
-    state.prune_historical_cik_meta();
+    };
+    state.pending_candidates.push(pending_candidate);
+    let target_ciks = HashSet::from(["0009700000".to_owned()]);
+    let listing_date = NaiveDate::from_ymd_opt(2023, 1, 2).unwrap();
+    for cik in ["0009700000", "0009700001", "0009700002"] {
+        state
+            .latest_listing_filing_date
+            .insert(cik.to_owned(), listing_date);
+        state.investment_ciks.insert(cik.to_owned());
+    }
+    state.prune_historical_cik_meta(&target_ciks);
     assert!(!state.historical_cik_meta.contains_key("0009700001"));
     assert!(state.historical_cik_meta.contains_key("0009700002"));
+    assert!(!state.historical_cik_meta.contains_key("0009700000"));
     assert_eq!(
         state.historical_cik_meta.get("0009700002").unwrap().tickers,
         vec!["PEND".to_owned()]
     );
+    // Completed historical CIK values are removed from all pruned collections.
+    assert!(!state.latest_listing_filing_date.contains_key("0009700001"));
+    assert!(!state.investment_ciks.contains("0009700001"));
+    // Pending historical CIK values are kept.
+    assert_eq!(
+        state.latest_listing_filing_date.get("0009700002"),
+        Some(&listing_date)
+    );
+    assert!(state.investment_ciks.contains("0009700002"));
+    // Current target CIK values are never pruned.
+    assert_eq!(
+        state.latest_listing_filing_date.get("0009700000"),
+        Some(&listing_date)
+    );
+    assert!(state.investment_ciks.contains("0009700000"));
 }
