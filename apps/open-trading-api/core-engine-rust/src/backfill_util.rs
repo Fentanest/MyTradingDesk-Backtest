@@ -218,6 +218,9 @@ struct LaneState {
     last_deferred: Option<DeferredFire>,
     last_takeover: Option<TakeoverRecord>,
     released: Arc<tokio::sync::Notify>,
+    /// A slice-budget yield left work behind: the next tick of this lane/root
+    /// gives the other pending work (period resume) the first turn.
+    yielded_turn: bool,
 }
 
 static LEASES: OnceLock<Mutex<HashMap<String, LaneState>>> = OnceLock::new();
@@ -232,6 +235,16 @@ fn with_lane<R>(lane: &str, root: &str, f: impl FnOnce(&mut LaneState) -> R) -> 
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     f(all.entry(key).or_default())
+}
+
+/// Record that a run of this lane/root yielded its turn with work still pending.
+pub(crate) fn mark_yielded_turn(lane: &str, root: &str) {
+    with_lane(lane, root, |s| s.yielded_turn = true);
+}
+
+/// Consume the yielded-turn mark (true at most once per `mark_yielded_turn`).
+pub(crate) fn take_yielded_turn(lane: &str, root: &str) -> bool {
+    with_lane(lane, root, |s| std::mem::take(&mut s.yielded_turn))
 }
 
 /// Notified whenever a run lease of this lane/root ends.
@@ -699,6 +712,15 @@ mod tests {
             by_time.should_yield(0).unwrap().stopped_because(),
             "slice_budget"
         );
+    }
+
+    #[test]
+    fn yielded_turn_is_taken_once_per_lane_and_root() {
+        mark_yielded_turn("us", "bt67r2-unit-turn-a");
+        assert!(!take_yielded_turn("us", "bt67r2-unit-turn-b"));
+        assert!(!take_yielded_turn("kr", "bt67r2-unit-turn-a"));
+        assert!(take_yielded_turn("us", "bt67r2-unit-turn-a"));
+        assert!(!take_yielded_turn("us", "bt67r2-unit-turn-a"));
     }
 
     #[tokio::test]
