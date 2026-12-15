@@ -273,8 +273,83 @@ async fn bt136_scheduled_confirmed_closed_day_skips_d_and_minute_and_exposes_rea
         assert!(status["skipped_closed_days"][0]["proof"]["proof_id"]
             .as_str()
             .is_some_and(|id| !id.is_empty()));
+        let summary =
+            crate::ingestion_observability::campaign_summary_for_test(&root, "kr_incremental");
+        assert_eq!(summary["availability"], "available", "{summary}");
+        assert_eq!(summary["stopped_reason"], "scheduled_confirmed_closed_day");
+        assert_eq!(summary["coverage_complete"], true);
+        assert_eq!(summary["coverage_state"], "reported_complete");
+        let page =
+            crate::ingestion_coordinates::test_expected_page_for_owner(&root, "kr_incremental")
+                .unwrap_or_else(|error| panic!("{label}: coordinates rejected: {error}"));
+        assert_eq!(page["total"], 0);
+        assert_eq!(page["returned_count"], 0);
+        assert_eq!(page["rows"], serde_json::json!([]));
+        // Arbitrary zero-task checkpoints are still rejected fail-closed.
+        let progress_path = update_progress_path(&root);
+        let valid_bytes = std::fs::read(&progress_path).unwrap();
+        for (key, value) in [
+            ("skipped_closed_days", serde_json::json!([])),
+            ("stopped_because", serde_json::json!("settled_coverage_complete")),
+        ] {
+            let mut corrupted: Value = serde_json::from_slice(&valid_bytes).unwrap();
+            corrupted[key] = value;
+            std::fs::write(&progress_path, serde_json::to_vec(&corrupted).unwrap()).unwrap();
+            let bad_summary = crate::ingestion_observability::campaign_summary_for_test(
+                &root,
+                "kr_incremental",
+            );
+            assert_eq!(bad_summary["availability"], "invalid", "{key}: {bad_summary}");
+            assert_eq!(bad_summary["reason"], "inconsistent_checkpoint", "{key}");
+            let bad_page = crate::ingestion_coordinates::test_expected_page_for_owner(
+                &root,
+                "kr_incremental",
+            );
+            assert_eq!(bad_page.unwrap_err(), "inconsistent_checkpoint", "{key}");
+        }
+        std::fs::write(&progress_path, valid_bytes).unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
+}
+
+#[tokio::test]
+async fn bt136_delayed_prior_day_fire_after_midnight_does_not_skip_trading_day() {
+    let root_dir = temp_data_root("bt136-delayed-fire");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    let now = at("2026-09-04T15:10:00Z"); // Saturday 2026-09-05 00:10 KST
+    assert_eq!(fire_of(now).to_string(), "2026-09-05");
+    let fire = NaiveDate::from_ymd_opt(2026, 9, 4).unwrap();
+    let periods = vec!["D".to_string(), "1m".to_string()];
+    let mut executor = FixtureExecutor::default();
+    let mut admitted = false;
+    let progress = run_update_admitted(
+        &root,
+        vec!["krx".into()],
+        periods,
+        0,
+        now,
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        Some(fire),
+    )
+    .await
+    .unwrap();
+    assert_eq!(progress.target_date, "2026-09-05");
+    assert!(
+        matches!(
+            progress.boundary_plans["krx"].decisions.get("D"),
+            Some(crate::candle_due::Decision::NotExpected { .. })
+        ),
+        "{:?}",
+        progress.boundary_plans["krx"].decisions.get("D")
+    );
+    assert!(progress.skipped_closed_days.is_empty());
+    assert!(executor.calls.iter().any(|call| call.contains(":D:")), "{:?}", executor.calls);
+    assert!(executor.calls.iter().any(|call| call.contains(":1m:")), "{:?}", executor.calls);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -632,6 +707,70 @@ async fn bt136_venue_isolation_and_same_day_merge_skip_only_confirmed_closed_ven
 }
 
 #[tokio::test]
+async fn bt136_zero_task_closed_skip_merges_same_day_nxt_without_losing_skip() {
+    let now = at("2026-09-05T12:10:00Z");
+    let fire = fire_of(now);
+    let periods = vec!["D".to_string(), "1m".to_string()];
+    let root_dir = temp_data_root("bt136-zero-merge");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    crate::candle_due::fixtures::write_ledgers_for_venues(&root, &["000001"], &["krx", "nxt"]);
+    write_nxt_roster(&root, "20260905", &["000001"]);
+    let mut first_exec = FixtureExecutor::default();
+    let mut admitted = false;
+    let first = run_update_admitted(
+        &root,
+        vec!["krx".into()],
+        periods.clone(),
+        0,
+        now,
+        fixture_timing(),
+        &mut first_exec,
+        &mut admitted,
+        Some(fire),
+    )
+    .await
+    .unwrap();
+    assert!(first_exec.calls.is_empty());
+    assert_eq!(first.stopped_because, "scheduled_confirmed_closed_day");
+    assert!(first.coordinate_checkpoint);
+    assert!(first.frozen_work_ref.len() == 64);
+    assert_eq!(first.denominator.as_ref().unwrap().coordinates_count, 0);
+    assert_eq!(first.skipped_closed_days.len(), 1);
+    assert_eq!(first.skipped_closed_days[0].venue, "krx");
+
+    let mut second_exec = FixtureExecutor::default();
+    let mut admitted = false;
+    let merged = run_update_admitted(
+        &root,
+        vec!["nxt".into()],
+        periods,
+        0,
+        now + Duration::minutes(20),
+        fixture_timing(),
+        &mut second_exec,
+        &mut admitted,
+        Some(fire),
+    )
+    .await
+    .unwrap();
+    assert_eq!(merged.campaign_id, first.campaign_id);
+    assert_eq!(merged.venues, ["krx", "nxt"]);
+    assert_eq!(merged.skipped_closed_days.len(), 1);
+    assert_eq!(merged.skipped_closed_days[0].venue, "krx");
+    assert!(
+        !second_exec.calls.is_empty()
+            && second_exec.calls.iter().all(|call| call.starts_with("nxt:")),
+        "{:?}",
+        second_exec.calls
+    );
+    assert!(second_exec.calls.iter().any(|call| call.contains(":D:")));
+    assert!(second_exec.calls.iter().any(|call| call.contains(":1m:")));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn bt136_wrong_closed_calendar_recovers_prior_day_via_next_day_catch_up() {
     let wrong_day = "2026-09-07";
     let next_day = "2026-09-08";
@@ -651,6 +790,15 @@ async fn bt136_wrong_closed_calendar_recovers_prior_day_via_next_day_catch_up() 
         &root,
         "krx",
         "D",
+        "000001",
+        &[Candle::new(seed_ts, 10., 11., 9., 10., 5.)],
+    )
+    .await
+    .unwrap();
+    merge_write(
+        &root,
+        "krx",
+        "1m",
         "000001",
         &[Candle::new(seed_ts, 10., 11., 9., 10., 5.)],
     )

@@ -264,6 +264,7 @@ fn stopped_reason(raw: Option<&str>) -> Value {
         | "boundary_wait_calendar"
         | "boundary_not_due"
         | "no_collection_targets"
+        | "scheduled_confirmed_closed_day"
         | "settled_coverage_complete"
         | "settled_with_gaps"
         | "runaway_guard"
@@ -1369,12 +1370,19 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         done
     };
+    let closed_day_skip = kr
+        && total == 0
+        && checkpoint::scheduled_confirmed_closed_day_skip(&raw);
     if done > total
         || processed > total
         || complete > total
         || (execution && processed != total)
         || (reported
-            && (total == 0 || !execution || complete != total || blocked != 0 || unresolved != 0))
+            && ((total == 0 && !closed_day_skip)
+                || !execution
+                || complete != total
+                || blocked != 0
+                || unresolved != 0))
     {
         return Err(invalid());
     }
@@ -1600,10 +1608,19 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         rate(complete, total)
     };
-    summary["coverage_complete"] = json!(reported && total > 0 && blocked == 0);
+    let closed_day_complete = closed_day_skip
+        && reported
+        && execution
+        && done == 0
+        && processed == 0
+        && complete == 0
+        && blocked == 0
+        && unresolved == 0;
+    summary["coverage_complete"] =
+        json!(reported && ((total > 0 && blocked == 0) || closed_day_complete));
     summary["coverage_state"] = json!(if blocked > 0 {
         "blocked"
-    } else if total == 0 {
+    } else if total == 0 && !closed_day_complete {
         "empty"
     } else if reported {
         "reported_complete"

@@ -611,6 +611,24 @@ fn load_members(root: &str, owner: &str) -> Result<Loaded> {
     if expected_count > campaign_row_cap(owner) {
         return Err(Failure("too_large", "too_large"));
     }
+    if kr && expected_count == 0 {
+        let skip = crate::ingestion_observability::checkpoint::scheduled_confirmed_closed_day_skip(&checkpoint);
+        let execution = checkpoint_bool(&checkpoint, "execution_settled")?;
+        let coverage = checkpoint_bool(&checkpoint, "coverage_complete")?;
+        let total = checkpoint_count(&checkpoint, "total")?;
+        if skip || execution || coverage {
+            let valid = skip
+                && execution
+                && coverage
+                && total == 0
+                && checkpoint_count(&checkpoint, "done")? == 0
+                && checkpoint_count(&checkpoint, "settled_count")? == 0
+                && checkpoint_count(&checkpoint, "unresolved_count")? == 0;
+            if !valid {
+                return Err(inconsistent());
+            }
+        }
+    }
     let coordinates_hash = required_string(denominator, "coordinates_hash")?.to_ascii_lowercase();
     if coordinates_hash.len() != 64 || !coordinates_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Failure("invalid", "invalid_source"));
@@ -2537,6 +2555,16 @@ pub(crate) fn test_expected_and_retry_at_supported_scale(root: &str) {
         root, &query.owner, &descriptor.campaign, &descriptor.coordinate_id, &descriptor.revision,
     ).unwrap();
     assert_eq!(resolved.native_key, "us:regular:Z00000:5m:2026-09-04");
+}
+
+#[cfg(test)]
+pub(crate) fn test_expected_page_for_owner(root: &str, owner: &str) -> std::result::Result<Value, &'static str> {
+    let query = Query::parse(Some(&format!("owner={owner}"))).map_err(|failure| failure.1)?;
+    let store = crate::series_ledger_store::test_owner(root);
+    let block = build_block(root, store, &query, "bt136-test", 0).map_err(|failure| failure.1)?;
+    ExpectedCoordinateCache::default()
+        .page(&query, block, root)
+        .map_err(|failure| failure.1)
 }
 
 #[cfg(test)]

@@ -3998,10 +3998,15 @@ fn recompute_update_totals(progress: &mut UpdateProgress) {
         .total
         .saturating_sub(complete_coverage)
         .saturating_add(progress.scope_blocks.len());
-    progress.coverage_complete = progress.total > 0
+    let closed_day_skipped = progress.stopped_because
+        == SCHEDULED_CONFIRMED_CLOSED_DAY_REASON
+        && progress.total == 0
+        && !progress.skipped_closed_days.is_empty();
+    progress.coverage_complete = (progress.total > 0
         && progress.done == progress.total
         && complete_coverage == progress.total
-        && progress.scope_blocks.is_empty();
+        && progress.scope_blocks.is_empty())
+        || (closed_day_skipped && progress.scope_blocks.is_empty());
     progress.execution_settled = progress.done == progress.total
         && progress.settled_count == progress.total
         && progress.scope_blocks.is_empty();
@@ -5439,7 +5444,9 @@ async fn run_update_admitted<E: UpdateExecutor>(
     );
     // D544: only scheduled automatic campaigns (not resumes, manual runs or
     // backfill) may skip D/1m for a venue whose D BoundaryPlan is NotExpected.
-    let scheduled_closed_day_skip = scheduled_fire_date.is_some() && !resuming;
+    let scheduled_closed_day_skip = scheduled_fire_date.is_some()
+        && scheduled_fire_date == parse_target_date(&progress.target_date)
+        && !resuming;
     // New campaigns freeze the actual due task set before the first provider call.
     // Legacy interrupted checkpoints acquire their first snapshot here.
     if (!resuming && !same_day_merge) || progress.denominator.is_none() {
@@ -5594,23 +5601,51 @@ async fn run_update_admitted<E: UpdateExecutor>(
             if progress.scope_blocks.is_empty()
                 && all_requested_daily_periods_skipped_closed(&progress, &venues, &periods)
             {
-                progress.running = false;
-                progress.total = 0;
-                progress.done = 0;
-                progress.current.clear();
-                progress.next_key.clear();
-                progress.updated_at = now.to_rfc3339();
-                progress.finished_at = Some(progress.updated_at.clone());
-                recompute_update_totals(&mut progress);
-                progress.execution_settled = true;
-                progress.coverage_complete = true;
-                progress.retry_pending = false;
-                progress.stopped_because =
-                    SCHEDULED_CONFIRMED_CLOSED_DAY_REASON.to_string();
-                let updated_at = progress.updated_at.clone();
-                record_summary_alert(&mut progress, &updated_at);
-                save_update_progress(data_root, &progress)?;
-                return Ok(progress);
+                match crate::candle_due::listing_validity_hash(data_root, "kr") {
+                    Ok(listing_validity_hash) => {
+                        let mut empty_tasks = Vec::new();
+                        progress.denominator = Some(crate::candle_due::Denominator {
+                            frozen_at: now.to_rfc3339(),
+                            universe_hash: progress.universe_proof_id.clone(),
+                            roster_hashes: progress.roster_proof_ids.clone(),
+                            listing_validity_hash,
+                            coordinates_hash: ordered_coordinates_hash(&mut empty_tasks)?,
+                            coordinates_count: 0,
+                        });
+                        progress.frozen_work_ref =
+                            crate::candle_due::freeze_work(data_root, &empty_tasks)?;
+                        progress.coordinate_checkpoint = true;
+                        progress.running = false;
+                        progress.total = 0;
+                        progress.done = 0;
+                        progress.current.clear();
+                        progress.next_key.clear();
+                        progress.updated_at = now.to_rfc3339();
+                        progress.finished_at = Some(progress.updated_at.clone());
+                        progress.stopped_because =
+                            SCHEDULED_CONFIRMED_CLOSED_DAY_REASON.to_string();
+                        recompute_update_totals(&mut progress);
+                        progress.execution_settled = true;
+                        progress.coverage_complete = true;
+                        progress.retry_pending = false;
+                        let updated_at = progress.updated_at.clone();
+                        record_summary_alert(&mut progress, &updated_at);
+                        save_update_progress(data_root, &progress)?;
+                        return Ok(progress);
+                    }
+                    Err(error) => {
+                        apply_scope_block(
+                            &mut progress,
+                            PlannedScopeBlock {
+                                scope: "universe:listing_validity".into(),
+                                reason: format!("listing_validity_unavailable:{error}"),
+                                proof_ids: vec![],
+                            },
+                            "error",
+                            &now.to_rfc3339(),
+                        );
+                    }
+                }
             }
             if progress
                 .boundary_plans
