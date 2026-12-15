@@ -30,7 +30,7 @@ struct OverlapBarrier {
     yothers: AtomicUsize,
     changed: tokio::sync::watch::Sender<(usize, usize)>,
     timed_out: std::sync::atomic::AtomicBool,
-    xsame_lock: std::sync::OnceLock<std::path::PathBuf>,
+    root: std::sync::OnceLock<String>,
     unlocked_xsame: std::sync::atomic::AtomicBool,
 }
 
@@ -42,23 +42,33 @@ impl OverlapBarrier {
             yothers: AtomicUsize::new(0),
             changed,
             timed_out: std::sync::atomic::AtomicBool::new(false),
-            xsame_lock: std::sync::OnceLock::new(),
+            root: std::sync::OnceLock::new(),
             unlocked_xsame: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     fn bind_root(&self, root: &str) {
-        let date = chrono::NaiveDate::from_ymd_opt(2099, 1, 2).unwrap();
-        let path = collection_lock_path(root, "D", "XSAME", None, date, date)
-            .with_extension("collection-lock");
-        let _ = self.xsame_lock.set(path);
+        let _ = self.root.set(root.to_owned());
     }
 
     fn observe_xsame_lock(&self) {
-        if let Some(path) = self.xsame_lock.get() {
+        if let Some(root) = self.root.get() {
+            // Resolve the lock path against the layout as it is now, the same way the
+            // worker does: the first XSAME commit can turn an empty store into `by-id`.
+            let date = chrono::NaiveDate::from_ymd_opt(2099, 1, 2).unwrap();
+            let security_key = match crate::us_ticker_identity::coords::detect_layout(root) {
+                Ok(crate::us_ticker_identity::coords::UsStoreLayout::ByIdV1 { .. }) => {
+                    crate::us_ticker_identity::coords::resolve_us_coordinate(root, "XSAME", None, date, date)
+                        .ok()
+                        .map(|resolved| resolved.security_key().as_str().to_owned())
+                }
+                _ => None,
+            };
+            let path = collection_lock_path(root, "D", "XSAME", security_key.as_deref(), date, date)
+                .with_extension("collection-lock");
             // The worker holds the coordinate lock for the whole request; the same
             // in-process lock cannot be acquired again while XSAME is in flight.
-            if crate::backfill_util::file_lock(path).try_lock().is_ok() {
+            if crate::backfill_util::file_lock(&path).try_lock().is_ok() {
                 self.unlocked_xsame.store(true, Ordering::SeqCst);
             }
         }

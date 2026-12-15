@@ -6512,6 +6512,9 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
         &[],
         Some(daily_retry_slice_budget(&state.data_root)),
     );
+    // A request already pending at entry (the tick starts this run deliberately
+    // ahead of it) is not a reason to yield; one that arrives mid-run is.
+    let pending_at_entry = DAILY_UPDATE_PENDING.load(Ordering::SeqCst);
     let mut pending: std::collections::VecDeque<UsDailyRetry> = due.into();
     // A symbol with a date in the pipeline (LS stage or storage stage) holds
     // back its other dates, so one symbol's dates never overlap.
@@ -6556,7 +6559,9 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             }
             // Every remaining date belongs to a symbol still in the pipeline.
             let Some(idx) = next else { break };
-            if lease.should_yield(dispatched).is_some() {
+            if (!pending_at_entry && DAILY_UPDATE_PENDING.load(Ordering::SeqCst))
+                || lease.should_yield(dispatched).is_some()
+            {
                 yielded_for_turn = true;
                 stop = true;
                 break;
