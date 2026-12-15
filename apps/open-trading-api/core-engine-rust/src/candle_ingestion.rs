@@ -2443,7 +2443,12 @@ pub async fn stage_page_and_commit(
                 "U16 legacy index staging requires from-scratch restart"
             );
             if let Some(old) = rows.get(&row.candle.ts) {
-                if (old.candle.close - row.candle.close).abs() > 0.5 {
+                if crate::candle_wal::overlap_close_differs(
+                    &coordinate,
+                    &key.timeframe,
+                    old.candle.close,
+                    row.candle.close,
+                ) {
                     let bucket = chrono::DateTime::from_timestamp(row.candle.ts, 0)
                         .map(|at| at.date_naive().format("%Y-%m-%d").to_string());
                     return Err(crate::basis_change::mismatch(

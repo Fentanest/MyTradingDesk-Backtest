@@ -79,12 +79,6 @@ pub(crate) fn require_backtest_final(
     Ok(())
 }
 
-pub(super) fn price_differs(a: &Row, b: &Row) -> bool {
-    [a.candle.open - b.candle.open, a.candle.high - b.candle.high,
-     a.candle.low - b.candle.low, a.candle.close - b.candle.close]
-        .iter().any(|d| d.abs() > 0.5)
-}
-
 pub(super) fn response_at(root: &str, row: &Row) -> Result<Option<DateTime<Utc>>> {
     let proof: crate::candle_provenance::Proof = serde_json::from_slice(&fs::read(
         crate::candle_provenance::path(root, &row.proof_id))?)?;

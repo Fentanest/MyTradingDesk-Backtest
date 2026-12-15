@@ -1,3 +1,7 @@
+## 미출고 — BT #154 미장 일봉 소급 변경 감지 (2026-12-15)
+
+- DeepSeek: 미장 D 겹침 Upsert 에서 기존·신규가 모두 LS 수정주가(`ls`,`adjusted`)이고 증거가 있는 **정산 완료** 행을 공용 겹침 비교기로 대조한다. 겹친 종가 비율이 1에서 20% 이상 벗어나면(3:2·5:4 분할 포함) `basis_change::mismatch` 로 `basis_mismatch` 보류하고 BT #150 기록·「다시 받기 필요」 목록·백테스트 경고로 이어지게 했다(`issue_kind=basis_other`). 미정산·형성 D 행은 기존 정산 경계(`daily_storage_settled_at`, proof `response_at`)로 비교에서 제외한다. **미장 D 기준 20% 는 잠정값, 사용자 결정 대기**이며 기준은 좌표 입력 형식 → 기준 구조체 한 곳에서 바꾼다. 국장 기존 0.5 기준 거동은 공용 비교기로 끌어와 동일하게 보존한다. W/M/Y 기존 자동 재적재는 이번 범위 밖으로 두고 사용자 결정 대기다. 정식 검수·통합 대기.
+
 ## 미출고 — BT #150 소급 변경 다시 받기 목록·백테스트 경고 (2026-12-15)
 
 - DeepSeek: 수정주가 소급 변경으로 `basis_mismatch` 가 기록된 활성 좌표(국장·미장 공용)를 수집 현황의 「소급 변경 감지 — 다시 받기 필요」 목록으로 노출했다. `UpdateCoordinateState.basis_change`(감지 시각·겹친 봉·옛/새 비율·issue kind)를 최소 필드로 추가하고, 기존 `/api/candles/ingestion/summary` 최상위에 `basis_changes`(100건 상한·`total`·`truncated`, `receiving`)를 additive 로 실었다. 화면은 기존 `이력 다시 적재` 화면으로 주기별 링크(`D`→U10 reimport, `W/M/Y`→period_reset)하며 `total`·`외 N건`·「다시 받는 중」을 표시한다.

@@ -4542,6 +4542,7 @@ mod tests {
                             "status":200,
                             "headers":{"tr_cont":"N"},
                             "payload":{"rsp_cd":"00000","g3204OutBlock":{},"g3204OutBlock1":rows},
+                            "sent_at":"2026-12-15T00:00:00Z",
                             "attempts":1,"result":"success","outcome_unknown":false
                         }))
                     }
@@ -4586,7 +4587,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bt154_repro_us_daily_overlap_scale_change_is_silently_written() {
+    async fn bt154_repro_us_daily_overlap_scale_change_is_rejected_as_basis_mismatch() {
         let root_dir = root("bt154-us-d");
         let root = root_dir.as_str().to_owned();
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -4610,17 +4611,76 @@ mod tests {
             vec![100.0, 100.0]
         );
 
-        // 새 배율 응답: 겹친 09-04 만 새 배율(50)이고 09-03 은 응답에 없다.
-        *rows.lock().unwrap() = vec![bt154_row("20260904", 50.0)];
+        // 새 배율 응답: 겹친 09-04 만 5:4 분할(100 -> 80, 정확히 20% 이탈)이고
+        // 09-03 은 응답에 없다.
+        *rows.lock().unwrap() = vec![bt154_row("20260904", 80.0)];
+        assert_eq!(
+            bt154_run_production(&root, &engine, &mut st, &l).await,
+            Disposition::Settled(false)
+        );
+        let after = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(
+            after.iter().map(|r| r.candle.close).collect::<Vec<_>>(),
+            vec![100.0, 100.0],
+            "basis_mismatch must hold the whole merge"
+        );
+        let item = &st.isolated[&key(&l)];
+        assert_eq!(item.state.last_error_class, "basis_mismatch");
+        assert!(item.state.was_isolated && item.state.resolved_at.is_none());
+        let detail = item.state.basis_change.as_ref().expect("basis change detail");
+        assert_eq!(detail.ratio, Some(0.8));
+        assert_eq!(detail.reference_bucket.as_deref(), Some("2026-09-04"));
+        assert_eq!(detail.issue_kind.as_deref(), Some("basis_other"));
+        // BT #150 활성 목록(다시 받기 필요)에 미장 행이 그대로 노출된다.
+        let active = crate::basis_change::load_active_changes(&root);
+        assert_eq!(active.len(), 1, "{active:?}");
+        assert_eq!(
+            (
+                active[0].market.as_str(),
+                active[0].venue.as_str(),
+                active[0].symbol.as_str(),
+                active[0].period.as_str(),
+                active[0].issue_kind.as_str(),
+                active[0].ratio,
+                active[0].reference_bucket.as_deref(),
+            ),
+            ("us", "us", "C00", "D", "basis_other", Some(0.8), Some("2026-09-04"))
+        );
+        assert!(!active[0].receiving);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn bt154_us_daily_overlap_below_twenty_percent_is_still_written() {
+        let root_dir = root("bt154-us-d-below");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00"]);
+        let rows = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            bt154_row("20260903", 100.0),
+            bt154_row("20260904", 100.0),
+        ]));
+        let (url, _seen, server) = bt154_mock_ls(rows.clone()).await;
+        let engine = bt154_engine(&root, &url);
+        let l = leg(0);
+        let mut st = state();
         assert_eq!(
             bt154_run_production(&root, &engine, &mut st, &l).await,
             Disposition::Settled(true)
         );
+        // 1% 배당 조정 수준(20% 미만)은 잠정 기준에서 기존처럼 덮어쓴다.
+        *rows.lock().unwrap() = vec![bt154_row("20260904", 99.0)];
+        assert_eq!(
+            bt154_run_production(&root, &engine, &mut st, &l).await,
+            Disposition::Settled(true)
+        );
+        let path = Path::new(&root).join("candle-store/us/D/C00.csv");
         let after = crate::candle_csv::read(&path).unwrap();
-        // 현재 결함: 거절 없이 09-04 만 덮여 100/50 배율이 한 파일에 섞인다.
         assert_eq!(
             after.iter().map(|r| r.candle.close).collect::<Vec<_>>(),
-            vec![100.0, 50.0]
+            vec![100.0, 99.0]
         );
         assert!(st
             .isolated
@@ -4628,7 +4688,6 @@ mod tests {
             .is_none_or(|item| item.state.basis_change.is_none()
                 && item.state.last_error_class.is_empty()));
         assert!(crate::basis_change::load_active_changes(&root).is_empty());
-        assert_eq!(seen.lock().unwrap().len(), 2);
         server.abort();
         let _ = server.await;
     }
@@ -4679,10 +4738,9 @@ mod tests {
             bt154_run_production(&root, &engine, &mut st, &l).await,
             Disposition::Settled(true)
         );
-        // 현재 결함: 기존 period_completion 경로는 short 요청 뒤 mismatch 를 보고
-        // 전체 재적재(2번째 콜)로 조용히 교체하며 basis_mismatch / basis_change
-        // (다시 받기 목록)를 남기지 않는다. 수리 후에는 이 시험이 basis_mismatch
-        // 거절·파일 불변(100/100)·basis_change 기록을 기대하도록 뒤집힌다.
+        // 사용자 결정 대기: 이번 BT #154 구현 범위는 미장 D 뿐이다. W/M/Y 기존
+        // period_completion 자동 전체 재적재 동작을 그대로 기록해 둔다(변경하지
+        // 않음). 결정에 따라 뒤집을 시험.
         let after = crate::candle_csv::read(&path).unwrap();
         assert_eq!(
             after.iter().map(|r| r.candle.close).collect::<Vec<_>>(),
