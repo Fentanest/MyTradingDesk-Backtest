@@ -592,3 +592,114 @@ fn c4_f1_startup_recovers_prior_reset_before_trash_settlement() {
     assert!(!Path::new(&root).join(C).exists());
     cleanup(&root);
 }
+
+#[test]
+fn bt150_receiving_completion_clears_kr_basis_on_progress_and_providergap_settlement() {
+    let (_fixture, root, _owner) = fixture();
+    let state = |class: &str| UpdateCoordinateState {
+        market: "kr".into(),
+        venue: "krx".into(),
+        symbol: "005930".into(),
+        timeframe: "W".into(),
+        bucket_id: "2026-W38".into(),
+        basis_change: Some(crate::basis_change::BasisChange {
+            detected_at: "2026-09-18T01:00:00Z".into(),
+            reference_bucket: Some("2026-09-18".into()),
+            ratio: Some(0.5),
+            issue_kind: Some("basis_other".into()),
+        }),
+        last_error_class: class.into(),
+        last_error: "basis_mismatch".into(),
+        coverage_state: UpdateCoverageState::MissingRetryable,
+        execution_state: UpdateExecutionState::Settled,
+        resolved_at: None,
+        was_isolated: true,
+        ..Default::default()
+    };
+    let task = UpdateTask {
+        venue: "krx".into(),
+        code: "005930".into(),
+        period: "W".into(),
+        key: "krx:005930:W".into(),
+        catch_up: None,
+    };
+    let mut progress = UpdateProgress {
+        campaign_id: "campaign".into(),
+        target_date: "2026-09-18".into(),
+        ..Default::default()
+    };
+    let id = crate::candle_store::coordinate_id(&progress, &task);
+    progress.coordinates.insert(id.clone(), state("period_reset_receiving"));
+    progress.basis_markers.insert(
+        crate::candle_store::basis_marker_key("krx", "005930", "W"),
+        state("basis_mismatch"),
+    );
+    save_update_progress(&root, &progress).unwrap();
+    save(
+        &root,
+        &Reset {
+            execution_id: "bt150-receiving".into(),
+            coordinate: C.into(),
+            old_sha: Some("old".into()),
+            wal_sha: None,
+            stage: Stage::Settled,
+            receiving: true,
+            retirement: false,
+        },
+    )
+    .unwrap();
+    assert!(receiving(&root, C).unwrap());
+    assert!(crate::basis_change::active(&progress.coordinates[&id]));
+
+    // KIS worker path: complete cursor with an unhandled ProviderGap returns
+    // incomplete coverage, so resolution must clear the receiving marker before
+    // that early return (and must not depend on settle_task's complete branch).
+    finish_receiving_progress(&root, C, &mut progress).unwrap();
+    assert!(!receiving(&root, C).unwrap());
+    let cleared = &progress.coordinates[&id];
+    assert!(cleared.basis_change.is_none());
+    assert!(cleared.last_error_class.is_empty());
+    assert!(progress.basis_markers.is_empty());
+    crate::candle_store::settle_task(
+        &mut progress,
+        &task,
+        UpdateCoverageState::ProviderGapUnhandled,
+        "kis",
+        &[],
+        "2026-09-18T02:00:00Z",
+    );
+    let settled = &progress.coordinates[&id];
+    assert!(!settled.coverage_state.is_complete());
+    assert!(settled.basis_change.is_none());
+    assert!(settled.last_error_class.is_empty());
+    assert!(progress.basis_markers.is_empty());
+    save_update_progress(&root, &progress).unwrap();
+    assert!(crate::basis_change::load_active_changes(&root).is_empty());
+
+    // Disk helper used by the manual receive path also clears receiving rows.
+    progress.coordinates.insert(id.clone(), state("period_reset_receiving"));
+    progress
+        .basis_markers
+        .insert(crate::candle_store::basis_marker_key("krx", "005930", "W"), state("basis_mismatch"));
+    save_update_progress(&root, &progress).unwrap();
+    save(
+        &root,
+        &Reset {
+            execution_id: "bt150-receiving-disk".into(),
+            coordinate: C.into(),
+            old_sha: Some("old".into()),
+            wal_sha: None,
+            stage: Stage::Settled,
+            receiving: true,
+            retirement: false,
+        },
+    )
+    .unwrap();
+    finish_receiving(&root, C).unwrap();
+    assert!(!receiving(&root, C).unwrap());
+    let disk = crate::candle_store::parallel_update::load(&root).unwrap();
+    assert!(disk.coordinates[&id].basis_change.is_none());
+    assert!(disk.coordinates[&id].last_error_class.is_empty());
+    assert!(disk.basis_markers.is_empty());
+    cleanup(&root);
+}

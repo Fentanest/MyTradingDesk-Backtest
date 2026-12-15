@@ -2370,6 +2370,144 @@ fn merged_rows(
     merged_rows_inner(root, path, new, period, mode, false)
 }
 
+/// BT #154 / D548: US LS g3204 price display precision (spec Object 15.8,
+/// example "230.9600" = 4 decimal places) gives a half-unit tolerance of 0.00005.
+/// Domestic KRW integer display keeps the existing 0.5 half-won bound.
+const US_LS_PRICE_HALF_UNIT: f64 = 0.00005;
+const KRW_PRICE_HALF_UNIT: f64 = 0.5;
+
+fn price_differs(old: f64, new: f64, tolerance: f64) -> bool {
+    // NaN/Inf must fail closed (the previous ensure!(abs <= 0.5) rejected NaN).
+    !((old - new).abs() <= tolerance)
+}
+
+/// One shared overlap comparison policy. Existing domestic/KIS/LS recovery
+/// guards use `preserved`; US daily-family checks use the coordinate-derived
+/// LS display half-unit. The US D LS Upsert guard is the only automatic hook.
+#[derive(Clone, Copy)]
+struct OverlapPriceRule {
+    preserved: f64,
+    us_daily_family: Option<f64>,
+    us_daily_ls_upsert: bool,
+}
+
+fn overlap_price_rule(coordinate: &str, period: &str) -> OverlapPriceRule {
+    let us = coordinate.starts_with("candle-store/us/");
+    OverlapPriceRule {
+        preserved: KRW_PRICE_HALF_UNIT,
+        us_daily_family: (us && matches!(period, "D" | "W" | "M" | "Y"))
+            .then_some(US_LS_PRICE_HALF_UNIT),
+        us_daily_ls_upsert: us && period == "D",
+    }
+}
+
+impl OverlapPriceRule {
+    fn preserved_close_differs(self, old: f64, new: f64) -> bool {
+        price_differs(old, new, self.preserved)
+    }
+    fn preserved_ohlc_differs(self, a: &Row, b: &Row) -> bool {
+        Self::ohlc_differs_with(self.preserved, a, b)
+    }
+    fn us_daily_ls_upsert_active(self) -> bool {
+        self.us_daily_ls_upsert
+    }
+    fn us_daily_close_differs(self, old: f64, new: f64) -> bool {
+        self.us_daily_family
+            .is_some_and(|tolerance| price_differs(old, new, tolerance))
+    }
+    fn ohlc_differs_with(tolerance: f64, a: &Row, b: &Row) -> bool {
+        [
+            (a.candle.open, b.candle.open),
+            (a.candle.high, b.candle.high),
+            (a.candle.low, b.candle.low),
+            (a.candle.close, b.candle.close),
+        ]
+        .iter()
+        .any(|(a, b)| price_differs(*a, *b, tolerance))
+    }
+}
+
+/// BT #154 / D548: shared adjusted-price overlap comparison for a US daily-family
+/// coordinate (D/W/M/Y), used by the WAL and US W/M/Y period collection.
+pub(crate) fn adjusted_price_overlap_differs(
+    coordinate: &str,
+    period: &str,
+    old: f64,
+    new: f64,
+) -> bool {
+    overlap_price_rule(coordinate, period)
+        .us_daily_family
+        .is_some_and(|tolerance| price_differs(old, new, tolerance))
+}
+
+pub(crate) fn overlap_close_differs(
+    coordinate: &str,
+    period: &str,
+    old: f64,
+    new: f64,
+) -> bool {
+    overlap_price_rule(coordinate, period).preserved_close_differs(old, new)
+}
+
+/// Shared domestic 0.5 half-won bound for KRX finality witness comparison.
+pub(crate) fn krx_price_differs(old: f64, new: f64) -> bool {
+    price_differs(old, new, KRW_PRICE_HALF_UNIT)
+}
+
+fn us_daily_proof_response_at(
+    root: &str,
+    row: &Row,
+    cache: &mut BTreeMap<String, Option<i64>>,
+) -> Result<Option<i64>> {
+    if let Some(at) = cache.get(&row.proof_id) {
+        return Ok(*at);
+    }
+    let proof: crate::candle_provenance::Proof = serde_json::from_slice(&fs::read(
+        crate::candle_provenance::path(root, &row.proof_id),
+    )?)?;
+    let at = proof
+        .provider_proofs
+        .iter()
+        .filter_map(|p| {
+            chrono::DateTime::parse_from_rfc3339(&p.response_at)
+                .ok()
+                .map(|d| d.timestamp())
+        })
+        .min();
+    cache.insert(row.proof_id.clone(), at);
+    Ok(at)
+}
+
+/// Exclude unsettled/forming D bars using the existing storage settlement
+/// boundary definition (us_candle_store.rs:1450-1497 premature_daily_bar_dates).
+/// Boundary equality is conservatively treated as unsettled so provisional rows
+/// can still be healed by a later settled response.
+pub(crate) fn us_row_settled(
+    root: &str,
+    row: &Row,
+    period: &str,
+    cache: &mut BTreeMap<String, Option<i64>>,
+) -> Result<bool> {
+    let Some(date) = chrono::DateTime::from_timestamp(
+        crate::candle_store::normalize_daily_ts(row.candle.ts),
+        0,
+    )
+    .map(|at| at.date_naive())
+    else {
+        return Ok(false);
+    };
+    Ok(us_daily_proof_response_at(root, row, cache)?
+        .is_some_and(|at| at > crate::us_candle_store::daily_storage_settled_at(date, period)))
+}
+
+fn us_daily_row_settled(
+    root: &str,
+    row: &Row,
+    cache: &mut BTreeMap<String, Option<i64>>,
+) -> Result<bool> {
+    us_row_settled(root, row, "D", cache)
+}
+
 fn merged_rows_inner(
     root: &str,
     path: &Path,
@@ -2379,6 +2517,8 @@ fn merged_rows_inner(
     readability_already_checked: bool,
 ) -> Result<Vec<Row>> {
     let c = coordinate(root, path)?;
+    let overlap_rule = overlap_price_rule(&c, period);
+    let mut overlap_proof_response_at: BTreeMap<String, Option<i64>> = BTreeMap::new();
     let old = if readability_already_checked {
         match fs::read_to_string(path) {
             Ok(body) => body.lines().map(Row::parse).collect::<Result<Vec<_>>>()?,
@@ -2468,13 +2608,19 @@ fn merged_rows_inner(
                 }
                 let proven_final = !prev.proof_id.is_empty()
                     && kis_row_finality(root, venue, period, prev).ok().flatten() == Some(true);
-                let differs = new.iter().any(|row| {
+                let differing = new.iter().find(|row| {
                     bucket(row.candle.ts).is_ok_and(|b| b == *boundary)
                         // Reuse the P5-b LS overlap close tolerance.
-                        && (prev.candle.close - row.candle.close).abs() > 0.5
+                        && overlap_rule.preserved_close_differs(prev.candle.close, row.candle.close)
                 });
-                if !proven_final || differs {
-                    bail!("basis_mismatch: LS 마지막 기간 봉 확정 미확인 — 한투 재적재(U10) 시 정리");
+                if !proven_final || differing.is_some() {
+                    let new_close = differing.map(|row| row.candle.close);
+                    return Err(crate::basis_change::mismatch(
+                        "basis_mismatch: LS 마지막 기간 봉 확정 미확인 — 한투 재적재(U10) 시 정리",
+                        Some(boundary.clone()),
+                        Some(prev.candle.close),
+                        new_close,
+                    ));
                 }
             }
         }
@@ -2500,8 +2646,13 @@ fn merged_rows_inner(
             if let Some(prior_ts) = prior_ts {
                 let prev = &map[&prior_ts];
                 let old_final = kis_row_finality(root, "krx", period, prev)?;
-                if old_final != Some(false) && krx_finality::price_differs(prev, &row) {
-                    bail!("basis_mismatch: scale mismatch — 한투 재적재(U10) 필요");
+                if old_final != Some(false) && overlap_rule.preserved_ohlc_differs(prev, &row) {
+                    return Err(crate::basis_change::mismatch(
+                        "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요",
+                        Some(bucket(row.candle.ts)?),
+                        Some(prev.candle.close),
+                        Some(row.candle.close),
+                    ));
                 }
                 // Retries/late responses cannot roll back a newer observation or
                 // turn an already protected row back into a provisional row.
@@ -2534,7 +2685,7 @@ fn merged_rows_inner(
             // may change freely as they become final.
             // Abort before committing any newer rows staged in this merge.
             if let Some(prev) = map.get(&row.candle.ts) {
-                if (prev.candle.close - row.candle.close).abs() > 0.5 {
+                if overlap_rule.preserved_close_differs(prev.candle.close, row.candle.close) {
                     let is_krx_index = c.starts_with("candle-store/index/krx/");
                     let venue = if is_krx_index {
                         "krx"
@@ -2553,7 +2704,12 @@ fn merged_rows_inner(
                             _ => true,
                         };
                     if prev.source != "kis" || guarded_kis_overlap {
-                        bail!("basis_mismatch: scale mismatch — 한투 재적재(U10) 필요");
+                        return Err(crate::basis_change::mismatch(
+                            "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요",
+                            Some(bucket(row.candle.ts)?),
+                            Some(prev.candle.close),
+                            Some(row.candle.close),
+                        ));
                     }
                 }
             }
@@ -2568,13 +2724,23 @@ fn merged_rows_inner(
             if has_legacy_rows {
                 for prev in map.values().filter(|r| r.source != "kis") {
                     if prev.source == "legacy_unattributed" || prev.price_basis != row.price_basis {
-                        bail!("basis_mismatch: existing basis unproved/incompatible");
+                        return Err(crate::basis_change::mismatch(
+                            "basis_mismatch: existing basis unproved/incompatible",
+                            None,
+                            None,
+                            None,
+                        ));
                     }
                 }
             }
             if let Some(prev) = map.get(&row.candle.ts) {
-                if prev.source == "ls" && (prev.candle.close - row.candle.close).abs() > 0.5 {
-                    bail!("basis_mismatch: LS/KIS overlap close differs");
+                if prev.source == "ls" && overlap_rule.preserved_close_differs(prev.candle.close, row.candle.close) {
+                    return Err(crate::basis_change::mismatch(
+                        "basis_mismatch: LS/KIS overlap close differs",
+                        Some(bucket(row.candle.ts)?),
+                        Some(prev.candle.close),
+                        Some(row.candle.close),
+                    ));
                 }
                 // KRX provisional KIS observations may be corrected in either
                 // normal writer mode. LS and other axes retain missing-only semantics.
@@ -2591,7 +2757,33 @@ fn merged_rows_inner(
                 continue;
             }
             if prev.source == "kis" && row.source == "ls" && prev.price_basis != row.price_basis {
-                bail!("basis_mismatch: LS recovery basis differs");
+                return Err(crate::basis_change::mismatch(
+                    "basis_mismatch: LS recovery basis differs",
+                    None,
+                    None,
+                    None,
+                ));
+            }
+            // BT #154: scope is US D only (us_daily_ls_upsert_active).
+            // W/M/Y, backfill W/M/Y and minute deepen stay on their existing paths.
+            if matches!(mode, MergeMode::Upsert)
+                && overlap_rule.us_daily_ls_upsert_active()
+                && prev.source == "ls"
+                && row.source == "ls"
+                && prev.price_basis == "adjusted"
+                && row.price_basis == "adjusted"
+                && !prev.proof_id.is_empty()
+                && !row.proof_id.is_empty()
+                && us_daily_row_settled(root, prev, &mut overlap_proof_response_at)?
+                && us_daily_row_settled(root, &row, &mut overlap_proof_response_at)?
+                && overlap_rule.us_daily_close_differs(prev.candle.close, row.candle.close)
+            {
+                return Err(crate::basis_change::mismatch(
+                    "basis_mismatch: LS adjusted-price overlap close differs",
+                    Some(bucket(row.candle.ts)?),
+                    Some(prev.candle.close),
+                    Some(row.candle.close),
+                ));
             }
         }
         // Mutate the row and its bucket index only after every skip guard.

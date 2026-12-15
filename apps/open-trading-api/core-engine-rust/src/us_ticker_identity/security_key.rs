@@ -15,6 +15,21 @@ impl UsSecurityKey {
         &self.0
     }
 
+    /// Tickername encoded in the persisted key grammar (issuance symbol).
+    pub(crate) fn symbol(&self) -> Option<String> {
+        let rest = self
+            .0
+            .split_once("__sym-")
+            .or_else(|| self.0.split_once("__u-"))?
+            .1;
+        let encoded = rest.strip_suffix("__g-001")
+            .or_else(|| {
+                let (encoded, generation) = rest.rsplit_once("__g-")?;
+                (generation.len() == 3).then_some(encoded)
+            })?;
+        dec_symbol(encoded).ok()
+    }
+
     pub fn issue(
         symbol: &str,
         exchange: &str,

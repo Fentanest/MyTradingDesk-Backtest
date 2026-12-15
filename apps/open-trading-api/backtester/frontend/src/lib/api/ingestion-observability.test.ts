@@ -5,6 +5,7 @@ import fs from "node:fs";
 import ts from "typescript";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IngestionObservationCards } from "../../components/markets/IngestionObservationCards";
+import { BasisChangePanel } from "../../components/markets/BasisChangePanel";
 import { symbolLookupKey, useSymbolNames } from "../use-symbol-names";
 import { ApiError } from "./client";
 import { coordinateFailureText, haltStatusLabel, campaignHealth, issueKindLabel, stoppedReasonLabel, observationError, decodeObservationBlock, coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation, ownerDetailGate } from "./ingestion-observability";
@@ -500,4 +501,58 @@ test("FRESH-INSTALL detail gate skips only while loading or checkpoint-absent", 
   assert.equal(ownerDetailGate(invalid, fresh, "kr_incremental"), "ready");
   const ioError = decodeIngestionObservability(envelope(block({ availability: "io_error", reason: "checkpoint_io_error", coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null, total: null, processed_count: null, processing_rate_percent: null, coverage_rate_percent: null, blocker_count: null })));
   assert.equal(ownerDetailGate(ioError, fresh, "kr_incremental"), "ready");
+});
+
+test("BT150 basis_changes decode is additive and rejects malformed rows", () => {
+  const item = { market: "kr", venue: "krx", symbol: "005930", period: "D", detected_at: "2026-12-15T01:00:00Z", issue_kind: "kis_scale_mismatch", reference_bucket: "2026-12-12", ratio: 0.5, receiving: false };
+  const payload = { ...envelope(), basis_changes: { schema_version: 1, total: 1, truncated: false, items: [item] } };
+  const decoded = decodeIngestionObservability(payload);
+  assert.equal(decoded.basisChanges?.status, "ok");
+  if (decoded.basisChanges?.status === "ok") assert.equal(decoded.basisChanges.value.items[0].ratio, 0.5);
+  assert.equal(decodeIngestionObservability(envelope()).basisChanges, undefined);
+  for (const auto_reimport of ["reimporting", "failed", null]) {
+    const ok = decodeIngestionObservability({ ...envelope(), basis_changes: { schema_version: 1, total: 1, truncated: false, items: [{ ...item, auto_reimport }] } });
+    assert.equal(ok.basisChanges?.status, "ok");
+  }
+  for (const error of ["basis_reimport_queue_unreadable", null]) {
+    const ok = decodeIngestionObservability({ ...envelope(), basis_changes: { schema_version: 1, total: 0, truncated: false, items: [], error } });
+    assert.equal(ok.basisChanges?.status, "ok");
+    if (error) assert.equal(ok.basisChanges?.status === "ok" && ok.basisChanges.value.error, error);
+  }
+  for (const bad of [
+    { schema_version: 1, total: 1, truncated: false, items: [{ ...item, receiving: "no" }] },
+    { schema_version: 1, total: 1, truncated: false, items: [{ ...item, detected_at: "bad" }] },
+    { schema_version: 1, total: 0, truncated: false, items: [item] },
+    { schema_version: 1, total: 1, truncated: false, items: [{ ...item, auto_reimport: "guessed" }] },
+    { schema_version: 1, total: 0, truncated: false, items: [], error: 42 },
+  ]) {
+    assert.equal(decodeIngestionObservability({ ...envelope(), basis_changes: bad }).basisChanges?.status, "protocol_error");
+  }
+});
+
+test("BT154 basis panel shows automatic reimport progress, failure link and legacy receiving", () => {
+  const base = { market: "us", venue: "us", symbol: "C00", detected_at: "2026-12-15T01:00:00Z", issue_kind: "basis_other", reference_bucket: "2026-09-04", ratio: 0.99, receiving: false };
+  const observations = decodeIngestionObservability({
+    ...envelope(),
+    basis_changes: { schema_version: 1, total: 3, truncated: false, items: [
+      { ...base, period: "D", auto_reimport: "reimporting" },
+      { ...base, symbol: "C01", period: "D", auto_reimport: "failed" },
+      { ...base, market: "kr", venue: "krx", symbol: "005930", period: "M", receiving: true },
+    ] },
+  });
+  const html = renderToStaticMarkup(React.createElement(BasisChangePanel, { observations }));
+  assert.match(html, /자동 다시 받는 중/);
+  assert.match(html, /자동 다시 받기 실패/);
+  assert.match(html, /다시 받는 중/);
+  assert.match(html, /\/markets\/candle-reimport\?venue=us&amp;period=D&amp;code=C01/);
+  assert.ok(!html.includes("/markets/candle-reimport?venue=us&amp;period=D&amp;code=C00"));
+});
+
+test("BT154 basis panel shows queue unreadable error line", () => {
+  const observations = decodeIngestionObservability({
+    ...envelope(),
+    basis_changes: { schema_version: 1, total: 0, truncated: false, items: [], error: "basis_reimport_queue_unreadable" },
+  });
+  const html = renderToStaticMarkup(React.createElement(BasisChangePanel, { observations }));
+  assert.match(html, /자동 다시 받기 큐를 읽지 못했습니다\. 지금은 관리자 다시 받기만 사용할 수 있습니다\./);
 });

@@ -35,7 +35,14 @@ export type ObservationBlock = {
   [key: string]: unknown;
 };
 export type DecodedBlock = { status: "ok"; value: ObservationBlock } | { status: ObservationFailure; legacyProcessing?: number; legacyDiagnostics?: string };
-export type ObservationView = Record<ObservationOwner, DecodedBlock> & { servedAt?: string | null };
+export type BasisChangeItem = {
+  market: string; venue: string; symbol: string; period: string; detected_at: string;
+  issue_kind: string; reference_bucket: string | null; ratio: number | null; receiving: boolean;
+  auto_reimport?: "reimporting" | "failed" | null;
+};
+export type BasisChangesValue = { schema_version: 1; total: number; truncated: boolean; items: BasisChangeItem[]; error?: string | null };
+export type DecodedBasisChanges = { status: "ok"; value: BasisChangesValue } | { status: "protocol_error" | "unavailable" };
+export type ObservationView = Record<ObservationOwner, DecodedBlock> & { servedAt?: string | null; basisChanges?: DecodedBasisChanges | null };
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const nullableString = (v: unknown) => v === null || typeof v === "string";
 const nullableCount = (v: unknown) => v === null || typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -79,6 +86,28 @@ export function decodeObservationBlock(raw: unknown): DecodedBlock {
   if (value.availability !== "available" && (value.coverage_complete || value.coverage_state !== "unavailable" || value.total !== null)) return { status: "protocol_error" };
   return { status: "ok", value };
 }
+export function decodeBasisChanges(raw: unknown): DecodedBasisChanges {
+  if (!object(raw) || raw.schema_version !== 1 || typeof raw.total !== "number"
+    || !Number.isSafeInteger(raw.total) || raw.total < 0
+    || typeof raw.truncated !== "boolean" || !Array.isArray(raw.items) || raw.items.length > 100 || raw.items.length > raw.total
+    || "error" in raw && raw.error !== null && raw.error !== undefined && typeof raw.error !== "string") {
+    return { status: "protocol_error" };
+  }
+  const total = raw.total;
+  const items: BasisChangeItem[] = [];
+  for (const item of raw.items) {
+    if (!object(item)) return { status: "protocol_error" };
+    if (!["market", "venue", "symbol", "period", "detected_at", "issue_kind"].every(k => typeof item[k] === "string" && (item[k] as string).length > 0)) return { status: "protocol_error" };
+    if (!timestamp(item.detected_at)) return { status: "protocol_error" };
+    if (!("reference_bucket" in item) || !(item.reference_bucket === null || typeof item.reference_bucket === "string")) return { status: "protocol_error" };
+    if (!("ratio" in item) || !(item.ratio === null || typeof item.ratio === "number" && Number.isFinite(item.ratio))) return { status: "protocol_error" };
+    if (typeof item.receiving !== "boolean") return { status: "protocol_error" };
+    if ("auto_reimport" in item && item.auto_reimport !== null && item.auto_reimport !== undefined && item.auto_reimport !== "reimporting" && item.auto_reimport !== "failed") return { status: "protocol_error" };
+    items.push(item as BasisChangeItem);
+  }
+  return { status: "ok", value: { schema_version: 1, total, truncated: raw.truncated, items, ...(typeof raw.error === "string" ? { error: raw.error } : {}) } };
+}
+
 export function decodeIngestionObservability(payload: unknown, nested = false): ObservationView {
   const failed = (status: ObservationFailure): ObservationView => Object.fromEntries(OBSERVATION_OWNERS.map(owner => [owner, { status }])) as Record<ObservationOwner, DecodedBlock>;
   if (!object(payload)) return failed("protocol_error");
@@ -104,6 +133,9 @@ export function decodeIngestionObservability(payload: unknown, nested = false): 
     return [owner, decoded];
   })) as Record<ObservationOwner, DecodedBlock>;
   view.servedAt = typeof raw.served_at === "string" ? raw.served_at : null;
+  if (!nested && "basis_changes" in payload) {
+    view.basisChanges = payload.basis_changes === undefined ? undefined : decodeBasisChanges(payload.basis_changes);
+  }
   return view;
 }
 export type ObservationFreshness = { receivedAtMs: number | null; readFailed: boolean };

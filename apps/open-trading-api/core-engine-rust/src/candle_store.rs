@@ -134,6 +134,7 @@ mod halt;
 pub(crate) mod kis_pages;
 pub(crate) mod period_reset;
 pub(crate) mod kis_reimport;
+pub(crate) mod basis_reimport;
 mod parallel_update;
 
 const GENERATION_BUSY_RETRY_MS: [u64; 3] = [25, 100, 400];
@@ -560,6 +561,9 @@ pub struct UpdateProgress {
     /// CAL-0h: exhausted closed W/M/Y bucket sets, carried across campaigns.
     /// These remain gaps; only new bucket/store evidence reopens their budget.
     pub period_exhausted: BTreeMap<String, period_completion::PeriodExhaustion>,
+    /// BT #150 B2: active basis/receiving markers carried across KR campaigns.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub basis_markers: BTreeMap<String, UpdateCoordinateState>,
     /// D544: scheduled automatic update skipped D/1m for a venue because its
     /// BoundaryPlan proved the target date confirmed/rule closed. Manual,
     /// backfill, resume, uncertain verdicts, storage and W/M/Y never skip.
@@ -820,6 +824,8 @@ pub struct UpdateCoordinateState {
     pub proof_ids: Vec<String>,
     pub resolved_at: Option<String>,
     pub was_isolated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basis_change: Option<crate::basis_change::BasisChange>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -3161,6 +3167,7 @@ pub(crate) struct UpdateAttemptError {
     pub(crate) message: String,
     pub(crate) retry_after_secs: Option<u64>,
     pub(crate) proof_ids: Vec<String>,
+    pub(crate) basis_change: Option<crate::basis_change::BasisChangeDetail>,
 }
 
 fn retry_after_seconds(message: &str) -> Option<u64> {
@@ -3182,6 +3189,7 @@ pub(crate) fn classify_attempt_error(
             message,
             retry_after_secs: None,
             proof_ids: vec![],
+            basis_change: None,
         };
     }
     if error.is::<MinuteCollectionUnavailable>() {
@@ -3191,6 +3199,7 @@ pub(crate) fn classify_attempt_error(
             message,
             retry_after_secs: None,
             proof_ids: vec![],
+            basis_change: None,
         };
     }
     if let Some(_store_error) = error.downcast_ref::<crate::series_ledger_store::StoreError>() {
@@ -3201,6 +3210,7 @@ pub(crate) fn classify_attempt_error(
                 message,
                 retry_after_secs: None,
                 proof_ids: vec![],
+                basis_change: None,
             };
         }
         return UpdateAttemptError {
@@ -3209,6 +3219,7 @@ pub(crate) fn classify_attempt_error(
             message,
             retry_after_secs: None,
             proof_ids: vec![],
+            basis_change: None,
         };
     }
     if let Some(credential) = error.downcast_ref::<crate::ls_coordinator::CredentialUnavailable>() {
@@ -3227,6 +3238,7 @@ pub(crate) fn classify_attempt_error(
             message,
             retry_after_secs: Some(30),
             proof_ids: vec![],
+            basis_change: None,
         };
     }
     let lower = message.to_ascii_lowercase();
@@ -3294,6 +3306,21 @@ pub(crate) fn classify_attempt_error(
     } else {
         (UpdateErrorKind::Deterministic, "provider_response_invalid")
     };
+    let basis_change = if error_class == "basis_mismatch" {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::basis_change::BasisMismatch>())
+            .map(|basis| basis.detail().clone())
+            .or_else(|| {
+                Some(crate::basis_change::BasisChangeDetail {
+                    reference_bucket: None,
+                    ratio: None,
+                    issue_kind: Some(crate::basis_change::basis_issue_kind(&message).to_string()),
+                })
+            })
+    } else {
+        None
+    };
     let proof_material = format!("{}\n{}\n{}", provider.as_str(), error_class, message);
     UpdateAttemptError {
         kind,
@@ -3301,6 +3328,7 @@ pub(crate) fn classify_attempt_error(
         retry_after_secs: retry_after_seconds(&message),
         proof_ids: vec![hex::encode(Sha256::digest(proof_material.as_bytes()))],
         message,
+        basis_change,
     }
 }
 
@@ -3501,6 +3529,7 @@ impl UpdateExecutor for ProductionUpdateExecutor<'_> {
                             b"manual_retry_requires_rebase",
                         ))],
                         message: "requires_rebase".into(),
+                        basis_change: None,
                     }
                 } else {
                     classify_attempt_error(provider, error)
@@ -3679,6 +3708,7 @@ fn apply_scope_block(
 }
 
 struct UpdateFailureObservation<'a> {
+    root: &'a str,
     provider: UpdateProvider,
     attempt: u32,
     error: &'a UpdateAttemptError,
@@ -3693,6 +3723,7 @@ fn materialize_failure(
     observation: UpdateFailureObservation<'_>,
 ) -> String {
     let UpdateFailureObservation {
+        root,
         provider,
         attempt,
         error,
@@ -3707,6 +3738,9 @@ fn materialize_failure(
         .coordinates
         .get(&id)
         .is_none_or(|c| !c.was_isolated);
+    let marker_key = basis_marker_key(&task.venue, &task.code, &task.period);
+    let marker_basis = progress.basis_markers.remove(&marker_key)
+        .and_then(|marker| marker.basis_change);
     let state = progress
         .coordinates
         .entry(id.clone())
@@ -3723,6 +3757,9 @@ fn materialize_failure(
             first_seen_at: now.to_string(),
             ..UpdateCoordinateState::default()
         });
+    if state.basis_change.is_none() {
+        state.basis_change = marker_basis;
+    }
     state.execution_state = execution_state;
     state.coverage_state = if error.kind == UpdateErrorKind::RecoveryConflict {
         UpdateCoverageState::RecoveryConflict
@@ -3741,11 +3778,28 @@ fn materialize_failure(
     state.source = provider.as_str().to_string();
     state.last_seen_at = now.to_string();
     state.next_retry_at = next_retry_at.clone();
+    crate::basis_change::record_attempt(
+        state,
+        &error.error_class,
+        error.basis_change.as_ref(),
+        now,
+    );
     state.last_error_class = error.error_class.clone();
     state.last_error = error.message.clone();
     state.resolved_at = None;
     state.was_isolated = true;
     merge_proof_ids(&mut state.proof_ids, &error.proof_ids);
+    if state.timeframe == "D" && error.error_class == "basis_mismatch" {
+        let snapshot = state.clone();
+        if let Err(join_error) =
+            crate::candle_store::basis_reimport::enqueue_from_state(root, &snapshot, None)
+        {
+            tracing::warn!(
+                error = %join_error.to_string().chars().take(160).collect::<String>(),
+                "basis automatic reimport enqueue failed; safety net will retry"
+            );
+        }
+    }
 
     let next_coverage = state.coverage_state;
     if let Some(previous) = previous_coverage {
@@ -3836,6 +3890,7 @@ fn require_stored_target<E: UpdateExecutor>(
         proof_ids: vec![hex::encode(Sha256::digest(message.as_bytes()))],
         retry_after_secs: None,
         message,
+        basis_change: None,
     })
 }
 
@@ -3883,6 +3938,7 @@ fn settle_task(
     now: &str,
 ) {
     let id = coordinate_id(progress, task);
+    let marker_key = basis_marker_key(&task.venue, &task.code, &task.period);
     let previous = progress.coordinates.get(&id).map(|state| {
         (
             state.execution_state.as_str().to_string(),
@@ -3917,6 +3973,7 @@ fn settle_task(
             .entry(coverage.as_str().to_string())
             .or_default() += 1;
     }
+    let mut resolved_complete = false;
     if let Some(state) = progress.coordinates.get_mut(&id) {
         state.execution_state = UpdateExecutionState::Settled;
         state.coverage_state = coverage;
@@ -3926,7 +3983,14 @@ fn settle_task(
         // 빠짐(`TargetRemoved`)은 해결이 아니다 — 해결 시각·이전 실패 해결을 찍지 않는다.
         let resolved = coverage.is_complete() && coverage != UpdateCoverageState::TargetRemoved;
         state.resolved_at = resolved.then(|| now.to_string());
+        if resolved {
+            crate::basis_change::clear_pending(state);
+        }
         merge_proof_ids(&mut state.proof_ids, proof_ids);
+        resolved_complete = resolved;
+    }
+    if resolved_complete {
+        progress.basis_markers.remove(&marker_key);
     }
     if coverage.is_complete() && coverage != UpdateCoverageState::TargetRemoved {
         if let Some(failure) = progress.failures.get_mut(&task.key) {
@@ -4130,6 +4194,11 @@ fn persisted_attempt_error(state: &UpdateCoordinateState) -> UpdateAttemptError 
         message: state.last_error.clone(),
         retry_after_secs: retry_after_seconds(&state.last_error),
         proof_ids: state.proof_ids.clone(),
+        basis_change: state.basis_change.as_ref().map(|b| crate::basis_change::BasisChangeDetail {
+            reference_bucket: b.reference_bucket.clone(),
+            ratio: b.ratio,
+            issue_kind: b.issue_kind.clone(),
+        }),
     }
 }
 
@@ -4276,11 +4345,20 @@ fn retire_kr_minute(progress: &mut UpdateProgress, id: &str) {
     state.execution_state = UpdateExecutionState::Settled;
 }
 
-// D/W/M/Y coordinates lead their minute siblings in every new campaign. The
-// frozen list is keyed, so without this stable partition `krx:CODE:1m` sorts
-// before `krx:CODE:D` and a minute backlog can delay the daily lane.
+// D and 1m legs run before W/M/Y legs so the campaign execution cap cannot
+// starve the daily/minute lane. New manifests are ordered before hashing/freeze.
+fn update_period_rank(period: &str) -> u8 {
+    if period == "D" {
+        0
+    } else if minute_ncnt(period).is_some() {
+        1
+    } else {
+        2
+    }
+}
+
 fn prioritize_daily_family(tasks: &mut [UpdateTask]) {
-    tasks.sort_by_key(|task| (minute_ncnt(&task.period).is_some(), task.key.clone()));
+    tasks.sort_by_key(|task| (update_period_rank(&task.period), task.key.clone()));
 }
 
 /// Order the frozen list, then hash that order. The denominator hash must cover
@@ -4503,18 +4581,39 @@ async fn run_one_update_task<E: UpdateExecutor>(
             .entry(UpdateCoverageState::default().as_str().into())
             .or_default() += 1;
     }
+    let marker_key = basis_marker_key(&task.venue, &task.code, &task.period);
+    let carried_marker = progress.basis_markers.get(&marker_key).cloned();
     progress
         .coordinates
         .entry(coordinate_id(progress, task))
-        .or_insert_with(|| UpdateCoordinateState {
-            campaign_id: progress.campaign_id.clone(),
-            asset: "equity".into(),
-            market: "kr".into(),
-            venue: task.venue.clone(),
-            symbol: task.code.clone(),
-            timeframe: task.period.clone(),
-            bucket_id,
-            ..Default::default()
+        .or_insert_with(|| {
+            let mut state = UpdateCoordinateState {
+                campaign_id: progress.campaign_id.clone(),
+                asset: "equity".into(),
+                market: "kr".into(),
+                venue: task.venue.clone(),
+                symbol: task.code.clone(),
+                timeframe: task.period.clone(),
+                bucket_id,
+                ..Default::default()
+            };
+            if let Some(marker) = carried_marker {
+                state.basis_change = marker.basis_change;
+                if matches!(
+                    marker.last_error_class.as_str(),
+                    "basis_mismatch" | "period_reset_receiving"
+                ) {
+                    state.last_error_class = marker.last_error_class;
+                    state.last_error = marker.last_error;
+                }
+                state.was_isolated = marker.was_isolated;
+                state.coverage_state = if marker.coverage_state.is_complete() {
+                    UpdateCoverageState::MissingRetryable
+                } else {
+                    marker.coverage_state
+                };
+            }
+            state
         });
     let target_date = task_target_date(progress, task).to_string();
     let id = coordinate_id(progress, task);
@@ -4843,6 +4942,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
                     progress,
                     task,
                     UpdateFailureObservation {
+                        root: data_root,
                         provider: UpdateProvider::Kis,
                         attempt: attempts,
                         error: &error,
@@ -4953,7 +5053,17 @@ fn update_resume_index(tasks: &[UpdateTask], next_key: &str) -> usize {
     if next_key.is_empty() {
         return tasks.len();
     }
-    tasks.partition_point(|task| task.key.as_str() < next_key)
+    if let Some(index) = tasks.iter().position(|task| task.key == next_key) {
+        return index;
+    }
+    let next_rank = update_period_rank(next_key.rsplit(':').next().unwrap_or(""));
+    tasks
+        .iter()
+        .position(|task| {
+            let rank = update_period_rank(&task.period);
+            rank > next_rank || (rank == next_rank && task.key.as_str() >= next_key)
+        })
+        .unwrap_or(tasks.len())
 }
 
 /// D544: only a `Decision::NotExpected { proof }` D verdict is a confirmed or
@@ -5357,6 +5467,51 @@ fn merge_same_day_venues(
     Ok(())
 }
 
+pub(crate) fn basis_marker_key(venue: &str, symbol: &str, timeframe: &str) -> String {
+    format!("{}:{}:{}", normalize_venue(venue), symbol, timeframe)
+}
+
+fn active_basis_state(state: &UpdateCoordinateState) -> bool {
+    state.basis_change.is_some()
+        || matches!(
+            state.last_error_class.as_str(),
+            "basis_mismatch" | "period_reset_receiving"
+        )
+}
+
+fn carried_basis_markers(previous: &UpdateProgress) -> BTreeMap<String, UpdateCoordinateState> {
+    let mut markers: BTreeMap<String, UpdateCoordinateState> = previous
+        .basis_markers
+        .iter()
+        .filter(|(_, state)| active_basis_state(state))
+        .map(|(key, state)| (key.clone(), state.clone()))
+        .collect();
+    for state in previous.coordinates.values().filter(|state| active_basis_state(state)) {
+        let mut carried = state.clone();
+        carried.kis_pages = None;
+        markers.insert(
+            basis_marker_key(&state.venue, &state.symbol, &state.timeframe),
+            carried,
+        );
+    }
+    markers
+}
+
+pub(crate) fn clear_basis_markers_for(
+    progress: &mut UpdateProgress,
+    venue: &str,
+    symbol: &str,
+    timeframe: &str,
+) -> bool {
+    let before = progress.basis_markers.len();
+    progress.basis_markers.retain(|_, state| {
+        !(state.venue.eq_ignore_ascii_case(venue)
+            && state.symbol == symbol
+            && state.timeframe == timeframe)
+    });
+    progress.basis_markers.len() != before
+}
+
 /// `admitted` turns true only once collector and ledger admission both passed.
 #[allow(clippy::too_many_arguments)]
 async fn run_update_admitted<E: UpdateExecutor>(
@@ -5385,6 +5540,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
     let previous = parallel_update::load(data_root)?;
     let previous_daily_coverage = previous.daily_coverage.clone();
     let previous_period_exhausted = previous.period_exhausted.clone();
+    let previous_basis_markers = carried_basis_markers(&previous);
     let kst = crate::util::kst_offset();
     let today = now.with_timezone(&kst).format("%Y-%m-%d").to_string();
     // Only a process-interrupted running campaign resumes. A settled campaign with
@@ -5475,6 +5631,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
     if !resuming && !same_day_merge {
         progress.daily_coverage = previous_daily_coverage;
         progress.period_exhausted = previous_period_exhausted;
+        progress.basis_markers = previous_basis_markers;
         progress.campaign_id = format!("kr-equity-{}-{}", target_date, now.timestamp_millis());
         progress.started_at = now.to_rfc3339();
         progress.errors = 0;
@@ -5832,9 +5989,9 @@ async fn run_update_admitted<E: UpdateExecutor>(
             return Ok(progress);
         }
     } else {
-        // Retired minutes resume only after every D/W/M/Y sibling has had its
-        // turn; the frozen list puts the daily family first.
-        let minute_stage = tasks.partition_point(|task| minute_ncnt(&task.period).is_none());
+        // Retired minutes resume after D legs and before W/M/Y (or the 1m block),
+        // matching the D·1m-before-W/M/Y frozen order.
+        let minute_stage = tasks.partition_point(|task| update_period_rank(&task.period) == 0);
         let resume_carry = periods.iter().any(|period| period == "1m");
         let mut carry_resumed = false;
         if resume_carry && start_index >= minute_stage {
@@ -7595,6 +7752,7 @@ mod update_checkpoint_tests {
             message: message.to_string(),
             retry_after_secs: None,
             proof_ids: vec![format!("proof-{class}")],
+            basis_change: None,
         }
     }
 
@@ -7934,7 +8092,7 @@ mod update_checkpoint_tests {
         )
         .await
         .unwrap();
-        assert_eq!(executor.calls, ["krx:000001:D:kis", "krx:000001:W:kis", "krx:000002:D:kis", "krx:000002:W:kis"]);
+        assert_eq!(executor.calls, ["krx:000001:D:kis", "krx:000002:D:kis", "krx:000001:W:kis", "krx:000002:W:kis"]);
         assert!(p.coverage_complete);
         assert_eq!(p.denominator.as_ref().unwrap().coordinates_count, 4);
         assert_eq!(
