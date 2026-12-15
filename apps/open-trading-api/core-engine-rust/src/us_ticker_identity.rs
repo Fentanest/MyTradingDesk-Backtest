@@ -471,7 +471,7 @@ pub(crate) fn retain_projected_date_with(
                 || Some(date) < record.quarantine_from
                 || Some(date) > record.quarantine_to);
         }
-        Ok(record.valid_from.is_none_or(|from| date >= from)
+        Ok(record.effective_lower_bound().is_none_or(|from| date >= from)
             && record.valid_to.is_none_or(|to| date <= to))
     } else {
         Ok(legacy_retain_projected_date(coordinate, date, present, observed_rows))

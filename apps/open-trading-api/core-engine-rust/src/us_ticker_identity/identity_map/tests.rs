@@ -366,3 +366,74 @@ fn identity_map_historical_scale_and_startup_benchmark() {
         );
     }
 }
+
+#[test]
+fn bt155_r5_alias_only_prior_claim_uses_alias_valid_to_for_prior_floor() {
+    use crate::us_ticker_identity::tests::TempRoot;
+
+    let root = TempRoot::new();
+    let data_root = root.0.to_str().unwrap();
+    crate::us_ticker_identity::coords::initialize_by_id_layout(data_root, "generation-1").unwrap();
+    let store = IdentityMapStore::new(&crate::us_ticker_identity::coords::identity_dir(data_root));
+    let mut prior = IdentityRecord::new(
+        "OLD",
+        "NAS",
+        Some("0005000041"),
+        None,
+        None,
+        1,
+    )
+    .unwrap();
+    prior.valid_from = None;
+    prior.valid_to = Some(NaiveDate::from_ymd_opt(2024, 1, 10).unwrap());
+    prior.valid_to_basis = Some(ValidToBasis::Form25Rule10d);
+    prior.validity_basis = ValidityBasis::SecFilingProven;
+    prior.grade = AttributionGrade::FinalProven;
+    prior.evidence_urls = vec!["https://example.test/form25".into()];
+    let prior_key = prior.security_key().clone();
+    store.register(prior).unwrap();
+    store
+        .merge_alias(
+            &prior_key,
+            ProvenAlias {
+                symbol: "XREU".into(),
+                exchange: "NAS".into(),
+                valid_from: Some(NaiveDate::from_ymd_opt(2010, 1, 1).unwrap()),
+                valid_to: Some(NaiveDate::from_ymd_opt(2010, 12, 31).unwrap()),
+                evidence: AliasEvidence::SecFilingProven {
+                    form: FilingForm::EightK,
+                    url: "https://example.test/8-K".into(),
+                },
+            },
+        )
+        .unwrap();
+    let observed: DateTime<Utc> = "2025-12-01T15:00:00Z".parse().unwrap();
+    store
+        .reconcile_sec(
+            &[SecObservation {
+                symbol: "XREU".into(),
+                exchange: "NAS".into(),
+                cik: "0005000042".into(),
+                series_id: None,
+                class_id: None,
+            }],
+            observed,
+        )
+        .unwrap();
+    let map = store.load().unwrap();
+    let successor = map
+        .records()
+        .iter()
+        .find(|record| record.cik.as_deref() == Some("0005000042"))
+        .unwrap();
+    assert_eq!(successor.conflict_state, ConflictState::None);
+    assert_eq!(
+        successor.prior_delisted_through,
+        Some(NaiveDate::from_ymd_opt(2010, 12, 31).unwrap()),
+        "alias-only claim must use the alias valid_to, not the primary 2024 delisting"
+    );
+    assert_eq!(
+        successor.effective_lower_bound(),
+        Some(NaiveDate::from_ymd_opt(2011, 1, 1).unwrap())
+    );
+}

@@ -462,6 +462,22 @@ pub(crate) struct IdentityMap {
     records: Vec<IdentityRecord>,
 }
 
+/// Floor candidate contributed by this record's claim on `symbol`: primary
+/// claims use `record.valid_to`; alias-only claims use the matching alias
+/// `valid_to` (not the primary's later delisting date).
+fn prior_claim_floor(record: &IdentityRecord, symbol: &str) -> Option<NaiveDate> {
+    if record.symbol == symbol {
+        record.valid_to
+    } else {
+        record
+            .aliases()
+            .iter()
+            .filter(|alias| alias.symbol == symbol)
+            .filter_map(|alias| alias.valid_to)
+            .max()
+    }
+}
+
 type AliasClaim = (Option<NaiveDate>, Option<NaiveDate>, ConflictState, usize);
 
 impl IdentityMap {
@@ -990,7 +1006,7 @@ impl IdentityMapStore {
                             observed_date,
                         )
                     })
-                    .filter_map(|index| map.records[index].valid_to)
+                    .filter_map(|index| prior_claim_floor(&map.records[index], &observation.symbol))
                     .max()
             } else {
                 None
