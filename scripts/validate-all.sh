@@ -98,10 +98,12 @@ run_step "전략 schema 미러 드리프트" \
 # nxt-calendar 스위트가 이미 실행하는 test_nxt_calendar.py 를 포함하므로, 아래
 # 명시 허용목록과 발견된 파일을 대조해 새 시험이 조용히 빠지지 않게 한다.
 script_python_tests=(
+  test_check_public_push.py
   test_core_startup_recovery.py
   test_ls_minute_request_inputs.py
   test_market_calendar_import.py
   test_n14_r13_replay.py
+  test_nxt_archive_ua.py
   test_official_calendar_c2.py
   test_u10_health_sampler.py
   test_u10_prep.py
