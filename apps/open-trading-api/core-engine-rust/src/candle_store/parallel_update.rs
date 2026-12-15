@@ -630,28 +630,16 @@ pub(super) async fn run<E: UpdateExecutor>(
 
         while !stop && workers.len() < collection_gate::cap() && scanned < candidates {
             scanned += 1;
-            // D/W/M/Y priority: minute coordinates wait until the daily family
-            // settles, and retired minutes resume at that same minute stage.
+            // D·1m priority: retired minutes resume after D legs and before
+            // the 1m/W/M/Y stages; W/M/Y tasks stay behind the 1m lane.
             if !carry_resumed
                 && progress.periods.iter().any(|period| period == "1m")
-                && pending.front().is_some_and(|task| minute_ncnt(&task.period).is_some())
+                && pending.front().is_some_and(|task| {
+                    update_period_rank(&task.period) >= 1
+                })
             {
                 if !workers.is_empty() {
                     break;
-                }
-                if pending.iter().any(|task| minute_ncnt(&task.period).is_none()) {
-                    let mut daily = std::collections::VecDeque::new();
-                    let mut minutes = std::collections::VecDeque::new();
-                    for task in pending.drain(..) {
-                        if minute_ncnt(&task.period).is_some() {
-                            minutes.push_back(task);
-                        } else {
-                            daily.push_back(task);
-                        }
-                    }
-                    pending.extend(daily);
-                    pending.extend(minutes);
-                    continue;
                 }
                 carry_resumed = true;
                 // No worker is running here, so the shared copy is current. Work on

@@ -37,7 +37,7 @@ pub(crate) struct PeriodVerification {
     pub verified_at: String,
 }
 
-fn verification_path(root: &str, coordinate: &str) -> PathBuf {
+pub(super) fn verification_path(root: &str, coordinate: &str) -> PathBuf {
     Path::new(root)
         .join("candle-ingestion/period-verification/coordinates")
         .join(format!("{}.json", crate::candle_csv::sha(coordinate.as_bytes())))

@@ -652,12 +652,27 @@ pub(crate) fn settle_request(root:&str,request:&crate::candle_ingestion::Ingesti
     crate::provider_bad_rows::settlement::normal_stored(root,&page.labels,&request.request_id,&task.period,Utc::now())
 }
 
+/// BT #147 r3: short W/M/Y refreshes overlap three closed weekly/monthly/yearly
+/// buckets before the last stored bucket so the existing merge basis_mismatch
+/// guard can detect a retroactive adjusted-price change. 1m includes the last
+/// stored KST date so a partially stored day is fetched again.
+const CLOSED_BUCKET_OVERLAP: usize = 3;
+
+fn shift_period_bucket_back(period: &str, start: NaiveDate, count: usize) -> Option<NaiveDate> {
+    match period {
+        "W" => Some(start - Duration::days(7 * count as i64)),
+        "M" => start.checked_sub_months(chrono::Months::new(count as u32)),
+        "Y" => start.checked_sub_months(chrono::Months::new(12 * count as u32)),
+        _ => None,
+    }
+}
+
 /// BT #147: refresh only the suffix after the last stored bar. W/M/Y require a
 /// prior full-range RangeComplete proof (per-coordinate marker or completed
-/// period_reset receiving) before earlier windows may be skipped; they include
-/// the last stored bucket so its values can be corrected. 1m starts on the day
-/// after the last stored KST date. Empty and period_reset-receiving coordinates
-/// keep the full planned range.
+/// period_reset receiving) before earlier windows may be skipped; they start a
+/// few closed buckets before the last stored bucket so adjusted-price changes
+/// can still be compared. 1m starts on the last stored KST date. Empty and
+/// period_reset-receiving coordinates keep the full planned range.
 fn daily_cursor_start(
     root: &str,
     task: &UpdateTask,
@@ -686,10 +701,15 @@ fn daily_cursor_start(
     };
     let target_date = parse_target_date(target)?;
     if task.period == "1m" {
-        let next = last_date.succ_opt()?;
-        Some(next.min(target_date).format("%Y%m%d").to_string())
-    } else {
         Some(last_date.min(target_date).format("%Y%m%d").to_string())
+    } else {
+        let last_bucket = crate::candle_ingestion_fetch::index_bucket_start(&task.period, last_date);
+        let start_date = if target_date >= last_bucket {
+            shift_period_bucket_back(&task.period, last_bucket, CLOSED_BUCKET_OVERLAP)?
+        } else {
+            target_date
+        };
+        Some(start_date.format("%Y%m%d").to_string())
     }
 }
 
@@ -803,6 +823,17 @@ pub(super) async fn collect(
         now,
     )
     .await;
+    if let Err(error) = &result {
+        // BT #147 r3: an overlap basis violation invalidates the full-range
+        // verification marker so the next update walks the whole history again
+        // (or an operator reset/reimport rebuilds it) instead of repeating the
+        // same short failure every day.
+        if matches!(task.period.as_str(), "W" | "M" | "Y")
+            && format!("{error:#}").contains("basis_mismatch")
+        {
+            super::period_completion::invalidate_verified(&state.data_root, &coordinate)?;
+        }
+    }
     if let Some(a) = admission {
         if result.is_ok() {
             a.complete(Utc::now().timestamp())?;
