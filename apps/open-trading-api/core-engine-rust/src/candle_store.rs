@@ -3246,6 +3246,8 @@ pub(crate) fn classify_attempt_error(
         (UpdateErrorKind::Transient, "provider_transient")
     } else if lower.contains("nonpositiveprice") || lower.contains("nonpositive price") {
         (UpdateErrorKind::Deterministic, "nonpositive_price")
+    } else if lower.contains("settlement_pending") {
+        (UpdateErrorKind::Deterministic, "settlement_pending")
     } else if lower.contains("ls_no_data_without_proof") {
         (UpdateErrorKind::Deterministic, "provider_empty")
     } else if lower.contains("integrity rejected") {
@@ -4756,6 +4758,19 @@ async fn run_one_update_task<E: UpdateExecutor>(
                     );
                     return Ok(TaskDisposition::Settled);
                 }
+                if error.error_class == "settlement_pending" {
+                    let state = progress.coordinates.get_mut(&id).expect("coordinate");
+                    state.last_error_class = error.error_class.clone();
+                    state.last_error = error.message.clone();
+                    // The daily boundary is still forming: the canonical row is
+                    // held for the existing settlement retry path, not a terminal
+                    // provider failure and not a complete coordinate.
+                    settle_task(
+                        progress, task, UpdateCoverageState::MissingRetryable,
+                        "kis", &error.proof_ids, &Utc::now().to_rfc3339(),
+                    );
+                    return Ok(TaskDisposition::Settled);
+                }
                 if !timing.manual
                     && error.error_class == "provider_empty"
                     && halt::check_empty(data_root, progress, task, executor).await?
@@ -5261,8 +5276,13 @@ async fn run_update_admitted<E: UpdateExecutor>(
     } else {
         requested_throttle_ms
     };
-    let target_date = if resuming && !previous.target_date.is_empty() {
+    let target_date = if (resuming || same_day_merge) && !previous.target_date.is_empty() {
         previous.target_date.clone()
+    } else if let Some(fire) = scheduled_fire_date {
+        // A scheduled catch-up (e.g. boot at 04:20 KST for the previous 20:10
+        // fire) belongs to its fire date, not to the wall-clock day that has not
+        // reached its settlement boundary yet.
+        fire.format("%Y-%m-%d").to_string()
     } else {
         today
     };
@@ -6640,6 +6660,7 @@ mod update_checkpoint_tests {
     mod bt68_throughput;
     mod bt131_takeover_boundary;
     mod bt139_boot_paused_resume;
+    mod bt148_forming_daily;
     mod cal0c_target;
     mod cal0h_periods;
     mod fire_loss;
