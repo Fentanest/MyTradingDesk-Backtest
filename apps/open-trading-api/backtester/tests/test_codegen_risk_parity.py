@@ -157,7 +157,7 @@ def test_break_even_close_peak_is_separate_from_trailing_fill_peak() -> None:
 def test_trailing_protection_executes_ondata_with_auto_sell_false():
     """L1: execute the whole generated OnData so moving protection under auto_sell fails."""
     import math
-    from datetime import UTC, datetime
+    from datetime import UTC, datetime, timezone
     from types import SimpleNamespace
 
     import yaml
@@ -173,7 +173,7 @@ def test_trailing_protection_executes_ondata_with_auto_sell_false():
     algorithm = next(n for n in ast.parse(gen.generate(["S"], "2026-09-04", "2026-09-04")).body
                      if isinstance(n, ast.ClassDef) and n.name == "Algorithm")
     ondata = next(n for n in algorithm.body if isinstance(n, ast.FunctionDef) and n.name == "OnData")
-    scope = {"math": math, "datetime": datetime}
+    scope = {"math": math, "datetime": datetime, "timezone": timezone}
     exec(compile(ast.Module(body=[ondata], type_ignores=[]), "<generated OnData>", "exec"), scope)
 
     class Portfolio(dict):

@@ -1,3 +1,7 @@
+## 미출고 — BT #146 LEAN UtcTime naive/aware 수리 (2026-12-15)
+
+- DeepSeek: LEAN 생성 코드의 봉별 equity epoch 계산이 aware `self.UtcTime` 에서 naive `datetime(1970, 1, 1)` 을 빼다 실패하던 결함을 같은 UTC 기준(`datetime(1970, 1, 1, tzinfo=timezone.utc)`)으로 고쳤고, 버전에 따라 naive 일 수 있는 `UtcTime` 도 UTC 로 간주해 차감한다. 실제 LEAN 이미지로 국장·미장 × 일봉·분봉(미장 분봉은 2026-11-01 DST fold 포함)을 생성기 → LEAN 컨테이너 → 결과 로더까지 확인하는 opt-in probe(`tests/lean_real_run_krus_probe.py`, `RUN_REAL_LEAN_E2E=1`)와 기본군 단위 시험(`tests/test_lean_codegen_utc.py`)을 추가했다. 정식 검수·통합·출고 대기.
+
 ## 미출고 — BT #116 분봉 백테스트 벤치마크 연결 (2026-12-15)
 
 - Claude: 분봉 백테스트(1m~240m)에 비교 지수를 연결했다. 국장은 `001`·`101`·`301`(요청 종목 전부 KOSDAQ이면 `301`, 아니면 `001`, 명시 시 `kospi`·`kospi200`·`kosdaq`), 미장은 명시 `comp`(`NAS@IXIC`)만 쓴다. 미장 기본 S&P 500 분봉은 미제공(`-`)이며 NASDAQ Composite로 자동 대체하지 않는다. 일봉과 분봉은 `benchmark_store` 한 경로로 읽고, 결과 `benchmark.source`는 `candle-store/index/{krx|us}/{D|Nm}/{code}.csv` 정본 경로다.
