@@ -577,8 +577,15 @@ fn mapped_exchange(raw: Option<&str>) -> Option<&'static str> {
 /// Unlike `mapped_exchange` (identity-map storage codes `NAS`/`NYS`/`AMS`),
 /// this recognizes every current US national exchange so `CBOE`/`TXSE`/`IEX`/
 /// `MEMX`/`NYSE Arca` listings are never mistaken for delisted (`OTC` only).
+/// Blank and OTC-family labels are `None`; any unrecognized non-OTC label fails
+/// closed to `Some("OTHER_ACTIVE")` so a newly introduced exchange name never
+/// silently disables current-listing protection.
 fn active_national_exchange_label(raw: Option<&str>) -> Option<&'static str> {
-    match raw?.trim().to_ascii_lowercase().as_str() {
+    let label = raw?.trim().to_ascii_lowercase();
+    if label.is_empty() {
+        return None;
+    }
+    match label.as_str() {
         "nasdaq" | "nasdaqcm" | "nasdaqgm" | "nasdaqgs" => Some("NAS"),
         "nyse" => Some("NYS"),
         "nyse american" | "amex" | "nyse mkt" | "nyse arca" | "arca" => Some("AMS"),
@@ -586,8 +593,15 @@ fn active_national_exchange_label(raw: Option<&str>) -> Option<&'static str> {
         "txse" => Some("TXSE"),
         "iex" | "iexg" => Some("IEX"),
         "memx" => Some("MEMX"),
-        "otc" | "otcqb" | "otcqx" | "otcmk" | "pink" | "" => None,
-        _ => None,
+        "otc" | "otcqb" | "otcqx" | "otcmk" | "pink" | "otc pink" | "grey" | "gray" => None,
+        _ if label.contains("otc")
+            || label.contains("pink")
+            || label.contains("grey")
+            || label.contains("gray") =>
+        {
+            None
+        }
+        _ => Some("OTHER_ACTIVE"),
     }
 }
 
@@ -752,9 +766,13 @@ pub(crate) fn spawn_sec_sync(state: std::sync::Arc<crate::state::EngineState>) {
                         match sync_submissions_and_apply(Path::new(&state.data_root)).await {
                             Ok(sub_report) => tracing::info!(
                                 bulk_imported = sub_report.bulk_imported,
+                                bulk_reused_local_cache = sub_report.bulk_reused_local_cache,
                                 incremental_ciks = sub_report.incremental_ciks_fetched,
                                 docs_inspected = sub_report.documents_inspected,
                                 form25_verified = sub_report.form25_verified,
+                                form25_pre_rejected_local = sub_report.form25_pre_rejected_local,
+                                form25_deferred_recent_active =
+                                    sub_report.form25_deferred_recent_active,
                                 valid_from_verified = sub_report.valid_from_explicit_verified,
                                 cert_pdf_skipped = sub_report.cert_pdf_skipped,
                                 promoted = sub_report.apply.promoted,
@@ -1393,13 +1411,23 @@ impl Default for SecSubmissionsSyncOptions {
     }
 }
 
-/// Counter arithmetic invariants:
-/// - Local pre-rejection (zero HTTP): `form25_pre_rejected_local` counts every
-///   pre-rejected Form 25 document. Its non-exclusive sub-reasons are
-///   `form25_pre_rejected_active_listing`, `form25_pre_rejected_exchange_transfer`
-///   and `form25_pre_rejected_unknown_cik`. `form25_deferred_recent_active`
-///   counts recent active Form 25 documents deferred without marking inspected.
-/// - HTTP XML evaluation rejection:
+/// Counter semantics and arithmetic invariants:
+/// - Local pre-rejection (zero HTTP) is **document-level**:
+///   `form25_pre_rejected_local` counts every pre-rejected Form 25 document.
+///   Its reason sub-counters `form25_pre_rejected_active_listing`,
+///   `form25_pre_rejected_exchange_transfer` and
+///   `form25_pre_rejected_unknown_cik` are mutually exclusive but may not cover
+///   every pre-rejection: when all target records already have `valid_to`,
+///   `PreRejected(None)` increments only `form25_pre_rejected_local`. Thus
+///   `form25_pre_rejected_local >=` the sum of those three sub-counters.
+///   `form25_deferred_recent_active` counts recent active Form 25 documents
+///   deferred without marking inspected.
+/// - HTTP XML evaluation rejection is **record-evaluation-level** (one per
+///   target identity record evaluated against a fetched Form 25 document, so a
+///   SPAX-like multi-series document can yield 48 active-listing rejections).
+///   `form25_rejected_non_equity` is counted separately; every other
+///   `Form25EvaluationReject` variant increments both its own counter and
+///   `form25_rejected_other`, so the exact invariant
 ///   `form25_rejected_other == form25_rejected_active_listing
 ///     + form25_rejected_exchange_transfer
 ///     + form25_rejected_multi_series_unmatched
@@ -1407,7 +1435,7 @@ impl Default for SecSubmissionsSyncOptions {
 ///     + form25_rejected_unmapped_exchange
 ///     + form25_rejected_invalid_xml
 ///     + form25_rejected_cik_mismatch`
-///   (Non-equity classes are counted separately in `form25_rejected_non_equity`.)
+///   holds structurally via the exhaustive match in `record_form25_rejection`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SecSubmissionsSyncReport {
     pub disabled_no_user_agent: bool,
@@ -1449,13 +1477,7 @@ pub(crate) struct SecSubmissionsSyncReport {
     #[serde(default)]
     pub form25_rejected_cik_mismatch: usize,
     #[serde(default)]
-    pub form25_rejected_historical_ticker_unavailable: usize,
-    #[serde(default)]
     pub bulk_reused_local_cache: bool,
-    #[serde(default)]
-    pub bulk_historical_ciks_indexed: usize,
-    #[serde(default)]
-    pub historical_form25_verified: usize,
 }
 
 type CikRecordSummary = (
@@ -1469,10 +1491,8 @@ type CikRecordSummary = (
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PhaseCTier {
-    EligibleExisting = 0,
-    EligibleHistoricalWithTicker = 1,
-    EligibleHistoricalNoTicker = 2,
-    CertOr8a = 3,
+    EligibleExisting,
+    CertOr8a,
 }
 
 enum Form25LocalDecision {
@@ -1715,7 +1735,7 @@ pub(crate) async fn sync_submissions_and_apply_from(
                     report.bulk_ciks_indexed = summaries.len();
                     for (cik, summary) in summaries {
                         state.merge_summary(summary);
-                        state.cik_synced_at.insert(cik, now);
+                        state.cik_synced_at.insert(cik, cache_mtime);
                     }
                     state.bulk_imported_at_utc = Some(cache_mtime);
                     bulk_applied = true;
@@ -1833,12 +1853,12 @@ pub(crate) async fn sync_submissions_and_apply_from(
         report.incremental_ciks_fetched += 1;
     }
 
-    // Phase C: local pre-filter, priority tiering, then inspect pending
+    // Phase C: local pre-filter, priority ordering, then inspect pending
     // Form 25/25-NSE & non-PDF CERT/8-A12B documents.
-    // Tier 0 EligibleExisting (newest-first) -> Tier 1/2 historical ->
-    // Tier 3 CERT/8-A12B (oldest-first so an issuer's IPO 8-A12B runs ahead of
-    // later exchange-transfer/secondary filings). Pre-rejected and deferred
-    // Form 25 documents never consume `doc_budget`.
+    // EligibleExisting (newest-first) -> CERT/8-A12B (oldest-first so an
+    // issuer's IPO 8-A12B runs ahead of later exchange-transfer/secondary
+    // filings). Pre-rejected and deferred Form 25 documents never consume
+    // `doc_budget`.
     let mut evidences: Vec<SecFilingLifecycleEvidence> = Vec::new();
     let mut remaining_candidates: Vec<SubmissionFilingCandidate> = Vec::new();
     let mut docs_fetched = 0usize;

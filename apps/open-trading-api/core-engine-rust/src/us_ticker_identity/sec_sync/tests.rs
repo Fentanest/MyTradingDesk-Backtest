@@ -1435,6 +1435,46 @@ fn bt155_active_national_exchange_label_protects_all_current_us_venues_and_only_
     assert_eq!(mapped_exchange(Some("Nasdaq")), Some("NAS"));
 }
 
+#[test]
+fn bt155_active_national_exchange_label_fails_closed_for_unknown_venues_but_excludes_otc_family() {
+    for raw in [
+        Some(""),
+        Some("   "),
+        None,
+        Some("OTC"),
+        Some("OTCQB"),
+        Some("OTCQX"),
+        Some("OTCMK"),
+        Some("OTCMKTS"),
+        Some("OTCBB"),
+        Some("OTC Pink"),
+        Some("Pink"),
+        Some("Pink Sheets"),
+        Some("GREY"),
+        Some("Grey Market"),
+        Some("gray"),
+        Some("OTC Markets"),
+    ] {
+        assert_eq!(
+            active_national_exchange_label(raw),
+            None,
+            "OTC/blank label must be inactive: raw={raw:?}"
+        );
+    }
+    for raw in [
+        Some("MIAX"),
+        Some("LTSE"),
+        Some("Cboe EDGX"),
+        Some("New National Exchange"),
+    ] {
+        assert_eq!(
+            active_national_exchange_label(raw),
+            Some("OTHER_ACTIVE"),
+            "unknown non-OTC venue must fail closed active: raw={raw:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn bt155_active_national_exchanges_protect_cboe_txse_and_otc_transfer_delists() {
     use super::super::identity_map::IdentityRecord;
@@ -1983,7 +2023,7 @@ async fn bt155_m1_minor2_reuses_fresh_bulk_cache_without_http_and_records_cache_
     let saved = SecSubmissionsState::load_or_default(&identity_dir);
     assert_eq!(saved.bulk_imported_at_utc, Some(cache_mtime));
     assert!(cache_mtime < Utc::now() - chrono::Duration::days(4));
-    assert!(saved.cik_synced_at.contains_key("0008200001"));
+    assert_eq!(saved.cik_synced_at.get("0008200001"), Some(&cache_mtime));
     server.abort();
 }
 
