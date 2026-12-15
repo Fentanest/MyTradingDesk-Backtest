@@ -120,6 +120,16 @@ pub(crate) fn receiving(root: &str, c: &str) -> Result<bool> {
     );
     Ok(reset.is_some_and(|r| r.receiving))
 }
+/// BT #147: a settled receipt with receiving=false proves the post-reset full
+/// range receive completed (finish_receiving runs only after KIS full traversal).
+pub(crate) fn receiving_completed(root: &str, c: &str) -> Result<bool> {
+    let reset = read_reset(root, c)?;
+    anyhow::ensure!(
+        reset.as_ref().is_none_or(|r| r.stage == Stage::Settled),
+        "period_reset_incomplete: {c}"
+    );
+    Ok(reset.is_some_and(|r| !r.retirement && !r.receiving))
+}
 fn validate_execution(id: &str) -> Result<()> {
     anyhow::ensure!(super::kis_reimport::operator::valid_id(id), "invalid/reserved reset execution ID");
     Ok(())
@@ -536,6 +546,7 @@ fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
     } // index uses ingestion checkpoints.
     let (venue, period, symbol) = (parts[1], parts[2], parts[3].trim_end_matches(".csv"));
     let key = completed_key(venue, symbol, period);
+    super::period_completion::invalidate_verified(root, c)?;
     let checkpoint = parallel_update::checkpoint_lock(root);
     let _guard = checkpoint.lock().unwrap();
     if update_progress_path(root).try_exists()? {

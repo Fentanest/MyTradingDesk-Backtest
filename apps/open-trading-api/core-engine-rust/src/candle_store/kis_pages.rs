@@ -652,8 +652,10 @@ pub(crate) fn settle_request(root:&str,request:&crate::candle_ingestion::Ingesti
     crate::provider_bad_rows::settlement::normal_stored(root,&page.labels,&request.request_id,&task.period,Utc::now())
 }
 
-/// BT #147: refresh only the suffix after the last stored bar. W/M/Y include
-/// the last stored bucket so its values can be corrected; 1m starts on the day
+/// BT #147: refresh only the suffix after the last stored bar. W/M/Y require a
+/// prior full-range RangeComplete proof (per-coordinate marker or completed
+/// period_reset receiving) before earlier windows may be skipped; they include
+/// the last stored bucket so its values can be corrected. 1m starts on the day
 /// after the last stored KST date. Empty and period_reset-receiving coordinates
 /// keep the full planned range.
 fn daily_cursor_start(
@@ -661,8 +663,12 @@ fn daily_cursor_start(
     task: &UpdateTask,
     target: &str,
     receiving: bool,
+    period_verified: bool,
 ) -> Option<String> {
     if receiving || !matches!(task.period.as_str(), "W" | "M" | "Y" | "1m") {
+        return None;
+    }
+    if matches!(task.period.as_str(), "W" | "M" | "Y") && !period_verified {
         return None;
     }
     let last = read_candles_tail(root, &task.venue, &task.period, &task.code, 1)
@@ -727,6 +733,12 @@ pub(super) async fn collect(
     };
     let coordinate = crate::candle_wal::coordinate(&state.data_root, &csv_path(&state.data_root, &task.venue, &task.period, &task.code))?;
     let receiving = super::period_reset::receiving(&state.data_root, &coordinate)?;
+    let period_verified = if matches!(task.period.as_str(), "W" | "M" | "Y") {
+        super::period_completion::verified(&state.data_root, &coordinate, &task.period)
+            || super::period_reset::receiving_completed(&state.data_root, &coordinate)?
+    } else {
+        false
+    };
     let id = coordinate_id(progress, task);
     if progress.coordinates[&id].kis_pages.is_none() {
         let start = plan.map(|p| p.start.replace('-', "")).unwrap_or_else(|| {
@@ -747,7 +759,8 @@ pub(super) async fn collect(
             kis_request_range(&task.period, &start, &end, target)
         };
         let start = if require_target {
-            daily_cursor_start(&state.data_root, task, target, receiving).unwrap_or(start)
+            daily_cursor_start(&state.data_root, task, target, receiving, period_verified)
+                .unwrap_or(start)
         } else {
             start
         };
@@ -1211,6 +1224,29 @@ async fn collect_pages_inner(
             || plan.is_some_and(|p| !p.stored(&state.data_root, task)))
     {
         anyhow::bail!("ls_no_data_without_proof: target_date_missing");
+    }
+    if require_target
+        && matches!(task.period.as_str(), "W" | "M" | "Y")
+        && journal.cursor.termination == Some(Termination::RangeComplete)
+        && journal.cursor.start <= expected.start
+        && !journal.pages.is_empty()
+    {
+        let proof_ids: Vec<&str> = journal
+            .pages
+            .iter()
+            .map(|page| page.provider_document_id.as_str())
+            .collect();
+        let last = proof_ids.last().copied().unwrap_or("");
+        let proof_sha = crate::candle_csv::sha(proof_ids.join(",").as_bytes());
+        super::period_completion::record_verified(
+            &state.data_root,
+            &coordinate,
+            task,
+            &journal.cursor.date(journal.cursor.start),
+            &target.replace('-', ""),
+            last,
+            &proof_sha,
+        )?;
     }
     let proof_ids = persisted_rows
         .iter()

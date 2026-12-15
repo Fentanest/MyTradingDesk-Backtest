@@ -1575,9 +1575,10 @@ async fn bt147_daily_wm_refresh_starts_at_last_stored_bucket_and_stores_target()
     ]).await.unwrap();
     let rows = [
         "2024-01-31", "2024-06-28", "2025-01-03", "2025-06-06", "2025-12-31",
-        "2026-07-03", "2026-07-31", "2026-08-28", "2026-09-04",
+        "2026-07-03", "2026-07-31", "2026-08-28", "2026-09-04", "2026-10-02",
     ].into_iter().map(|d| crate::candle_csv::Row::legacy(candle(d))).collect();
     let mock = provider(&root, rows).await;
+    // First daily update has no full-range proof: it walks the stored range to target.
     let mut replay = Replay {
         state: &mock.state,
         now: fixture_now(),
@@ -1589,16 +1590,34 @@ async fn bt147_daily_wm_refresh_starts_at_last_stored_bucket_and_stores_target()
     let requests = mock.requests.lock().unwrap().clone();
     let w: Vec<_> = requests.iter().filter(|r| r["period"] == "W").collect();
     let m: Vec<_> = requests.iter().filter(|r| r["period"] == "M").collect();
+    assert_eq!(w.iter().map(|r| r["from"].as_str().unwrap()).min(), Some("20241230"), "{w:?}");
+    assert_eq!(m[0]["from"], "20240101", "{m:?}");
+    assert!(period_completion::verified(&root, "candle-store/krx/W/000001.csv", "W"));
+    assert!(period_completion::verified(&root, "candle-store/krx/M/000001.csv", "M"));
+    assert!(stored_buckets(&root, "W").contains(&update_bucket_id("2026-09-04", "W")));
+    assert!(stored_buckets(&root, "M").contains(&update_bucket_id("2026-09-04", "M")));
+    // After the RangeComplete proof, later daily updates only walk last stored bucket..target.
+    mock.requests.lock().unwrap().clear();
+    let second = DateTime::parse_from_rfc3339("2026-10-02T12:10:00Z").unwrap().with_timezone(&Utc);
+    let mut replay = Replay {
+        state: &mock.state,
+        now: second,
+        parallel: false,
+        interrupt_after_merge: None,
+    };
+    let p = run_replay(&root, &mut replay).await;
+    assert_eq!((p.total, p.done, p.errors), (2, 2, 0));
+    let requests = mock.requests.lock().unwrap().clone();
+    let w: Vec<_> = requests.iter().filter(|r| r["period"] == "W").collect();
+    let m: Vec<_> = requests.iter().filter(|r| r["period"] == "M").collect();
     assert!((1..=2).contains(&w.len()), "W calls: {w:?}");
     assert!((1..=2).contains(&m.len()), "M calls: {m:?}");
-    assert_eq!(w[0]["from"], "20260824");
-    assert_eq!(w[0]["to"], "20260906");
-    assert_eq!(m[0]["from"], "20260701");
-    assert_eq!(m[0]["to"], "20260930");
-    let target_w = update_bucket_id("2026-09-04", "W");
-    let target_m = update_bucket_id("2026-09-04", "M");
-    assert!(stored_buckets(&root, "W").contains(&target_w));
-    assert!(stored_buckets(&root, "M").contains(&target_m));
+    assert_eq!(w[0]["from"], "20260831");
+    assert_eq!(w[0]["to"], "20261004");
+    assert_eq!(m[0]["from"], "20260901");
+    assert_eq!(m[0]["to"], "20261031");
+    assert!(stored_buckets(&root, "W").contains(&update_bucket_id("2026-10-02", "W")));
+    assert!(stored_buckets(&root, "M").contains(&update_bucket_id("2026-10-02", "M")));
     mock.server.abort();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1643,6 +1662,7 @@ async fn bt147_empty_and_receiving_periods_keep_the_full_floor_walk() {
         assert_eq!(requests.last().unwrap()["from"], "19850101");
         assert_eq!(requests[0]["to"], "20260930");
         assert!(stored_buckets(&root, "M").contains(&update_bucket_id("2026-09-04", "M")));
+        assert!(period_completion::verified(&root, coordinate, "M"));
         if receiving {
             assert!(!super::super::period_reset::receiving(&root, coordinate).unwrap());
         }
