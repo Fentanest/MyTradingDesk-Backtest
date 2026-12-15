@@ -22,8 +22,8 @@ async fn update_released() {
     .expect("update gate released");
 }
 
-/// (denominator count, total, coordinates, observability availability).
-type Seen = (usize, usize, usize, String);
+/// (denominator count, total, coordinates, observability availability, reason).
+type Seen = (usize, usize, usize, String, String);
 
 #[derive(Clone, Default)]
 struct Px {
@@ -48,15 +48,13 @@ impl UpdateExecutor for Px {
     ) -> Pin<Box<dyn Future<Output = Option<halt::Snapshot>> + Send + 'a>> {
         self.prepares.fetch_add(1, Ordering::SeqCst);
         let disk = parallel_update::load(&self.root).unwrap();
+        let summary = crate::ingestion_observability::campaign_summary_for_test(&self.root, "kr_incremental");
         self.seen.lock().unwrap().push((
             disk.denominator.as_ref().map(|d| d.coordinates_count).unwrap_or(usize::MAX),
             disk.total,
             disk.coordinates.len(),
-            crate::ingestion_observability::campaign_summary_for_test(&self.root, "kr_incremental")
-                ["availability"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
+            summary["availability"].as_str().unwrap_or_default().to_string(),
+            summary["reason"].as_str().unwrap_or_default().to_string(),
         ));
         let date = date.to_string();
         Box::pin(async move {
@@ -118,6 +116,43 @@ async fn bt139_resumer_continues_boot_paused_running_update_after_collectors_res
     let after = parallel_update::load(&root).unwrap();
     assert_eq!(after.campaign_id, crashed.campaign_id, "same campaign, not a fresh one");
     assert!(!after.running, "the continued run ended: {}", after.stopped_because);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt139_resumer_task_wakes_immediately_on_collectors_resume() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt139-wake");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    let crashed = crashed_today(&root).await;
+    collection_gate::control(&root, "drain").unwrap();
+    spawn_paused_backfill_resumer_with_clock(state.clone(), || kst(21, 0));
+    // Several event-loop turns while paused: nothing may start.
+    for _ in 0..20 {
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    assert!(!update_is_running());
+    assert!(parallel_update::load(&root).unwrap().running, "paused: checkpoint kept");
+
+    // Far below PAUSED_BACKFILL_POLL_SECS: only the `changed` notification can wake it.
+    collection_gate::control(&root, "resume").unwrap();
+    let began = std::time::Instant::now();
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        loop {
+            let p = parallel_update::load(&root).unwrap();
+            if !p.running && !update_is_running() {
+                return p;
+            }
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map(|p| assert_eq!(p.campaign_id, crashed.campaign_id))
+    .expect("the resumer woke on resume and finished the same campaign");
+    assert!(began.elapsed() < StdDuration::from_secs(PAUSED_BACKFILL_POLL_SECS));
+    collection_gate::begin_shutdown(&root);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -198,9 +233,10 @@ async fn bt139_same_day_merge_persists_consistent_checkpoint_before_halt_refresh
     .unwrap();
     assert_eq!(merged.campaign_id, first.campaign_id, "same-day merge");
     assert_eq!(krx.prepares.load(Ordering::SeqCst), 1);
-    let (count, total, coords, availability) = krx.seen.lock().unwrap()[0].clone();
+    let (count, total, coords, availability, reason) = krx.seen.lock().unwrap()[0].clone();
     assert!(count == total && total == coords, "denominator {count} total {total} coordinates {coords}");
-    assert_ne!(availability, "inconsistent_checkpoint");
+    assert_eq!(availability, "available", "reason: {reason}");
+    assert_ne!(reason, "inconsistent_checkpoint");
 
     // A halt refresh interrupted after its marker save: the restart observes again.
     let mut p = parallel_update::load(&root).unwrap();

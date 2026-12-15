@@ -345,7 +345,7 @@ impl Client {
                     tokio::spawn(async move {
                         let _guard = RefreshGuard {
                             cache: task_cache.clone(),
-                            notify: task_notify,
+                            notify: task_notify.clone(),
                         };
                         let value = match http
                             .get(url)
@@ -360,7 +360,13 @@ impl Client {
                         };
                         let mut cache = task_cache.lock().unwrap_or_else(|e| e.into_inner());
                         cache.cached = Some((tokio::time::Instant::now(), value));
-                        cache.generation += 1;
+                        cache.generation = cache.generation.wrapping_add(1);
+                        // Clear the in-flight marker in the same critical section as the
+                        // result, so a peer never sees a new generation with `refreshing`
+                        // still set. The guard stays as the panic/abort safety net.
+                        if cache.refreshing.as_ref().is_some_and(|n| Arc::ptr_eq(n, &task_notify)) {
+                            cache.refreshing = None;
+                        }
                     });
                     notify
                 }
@@ -553,13 +559,15 @@ mod tests {
         use std::future::Future;
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let gate = Arc::new(tokio::sync::Notify::new());
-        let (seen, held) = (requests.clone(), gate.clone());
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let (seen, held, here) = (requests.clone(), gate.clone(), arrived.clone());
         let app = axum::Router::new().route(
             "/v2/capabilities",
             axum::routing::get(move || {
-                let (seen, held) = (seen.clone(), held.clone());
+                let (seen, held, here) = (seen.clone(), held.clone(), here.clone());
                 async move {
                     seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    here.notify_one();
                     held.notified().await;
                     axum::Json(json!({"key_pool":"v1","trs":{
                         "g3204":{"healthy_keys":3,"unique_keys":3},
@@ -574,8 +582,10 @@ mod tests {
         // FuturesUnordered worker); it must not own the refresh.
         let mut a = Box::pin(client.healthy_collection_keys("g3204"));
         assert!(futures::poll!(a.as_mut()).is_pending());
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        gate.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("the refresh request reached the handler");
+        gate.notify_one(); // stored permit: releases the handler even before it waits
         let b = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             client.healthy_collection_keys("t1405"),

@@ -5493,6 +5493,8 @@ async fn run_update_admitted<E: UpdateExecutor>(
     // BT #139: settle the denominator-consistent totals BEFORE the halt refresh
     // saves an intermediate checkpoint, so an interruption there never persists
     // `denominator.coordinates_count != total` (503 inconsistent_checkpoint).
+    // `total` first: `migrate` projects and recomputes the totals from it.
+    progress.total = tasks.len();
     let start_index = if same_day_merge {
         // Settled coordinates keep their state; only the contiguous settled prefix
         // is skipped by the sequential path.
@@ -5507,12 +5509,12 @@ async fn run_update_admitted<E: UpdateExecutor>(
     } else {
         0
     };
-    progress.total = tasks.len();
     progress.done = start_index;
     progress.next_key = tasks
         .get(start_index)
         .map(|task| task.key.clone())
         .unwrap_or_default();
+    recompute_update_totals(&mut progress);
     if (progress.halt.is_none()
         || halt::selection_pending(&progress)
         || progress
@@ -6028,11 +6030,6 @@ const PAUSED_BACKFILL_POLL_SECS: u64 = 30;
 /// BT #139: a daily update whose checkpoint still says `running` while no worker
 /// runs was interrupted by a restart that booted collectors-paused. Once collection
 /// is allowed again, continue it (an expired campaign is handed to the next fire).
-fn resume_interrupted_update_if_due(state: &Arc<EngineState>) -> bool {
-    let kst_now = Utc::now().with_timezone(&crate::util::kst_offset()).naive_local();
-    resume_interrupted_update_if_due_at(state, kst_now)
-}
-
 fn resume_interrupted_update_if_due_at(
     state: &Arc<EngineState>,
     kst_now: chrono::NaiveDateTime,
@@ -6098,6 +6095,15 @@ fn resume_paused_backfill_if_due(state: &Arc<EngineState>) -> bool {
 }
 
 fn spawn_paused_backfill_resumer(state: Arc<EngineState>) {
+    spawn_paused_backfill_resumer_with_clock(state, || {
+        Utc::now().with_timezone(&crate::util::kst_offset()).naive_local()
+    });
+}
+
+fn spawn_paused_backfill_resumer_with_clock<F>(state: Arc<EngineState>, kst_now: F)
+where
+    F: Fn() -> chrono::NaiveDateTime + Send + 'static,
+{
     tokio::spawn(async move {
         let changed = collection_gate::changed(&state.data_root);
         loop {
@@ -6109,7 +6115,7 @@ fn spawn_paused_backfill_resumer(state: Arc<EngineState>) {
             let notified = changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if resume_interrupted_update_if_due(&state) {
+            if resume_interrupted_update_if_due_at(&state, kst_now()) {
                 tracing::info!("candle daily update: collectors resumed; continuing the interrupted update");
             }
             if resume_paused_backfill_if_due(&state) {
