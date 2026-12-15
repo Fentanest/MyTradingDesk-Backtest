@@ -4503,6 +4503,205 @@ mod tests {
         assert!(stored.finished_at.is_some() && stored.coverage_complete);
         assert_eq!(stored.unresolved_count, 0);
     }
+
+    // BT #154 재현: 미장 일봉 겹침 응답이 옛 배율 이력 위에 새 배율로 들어올 때
+    // 현재 코드가 거절·경고 없이 덮어쓰는지 실제 수집 경로(Production executor →
+    // update_symbol_period → merge_write_for_symbol → WAL Upsert)로 확인한다.
+    // 수리 후에는 이 시험의 기대를 basis_mismatch 거절·파일 불변·basis_change
+    // 기록(다시 받기 목록)으로 뒤집는다.
+    fn bt154_row(date: &str, close: f64) -> Value {
+        serde_json::json!({
+            "date": date, "open": close, "high": close + 1.0, "low": close - 1.0,
+            "close": close, "volume": 10.0
+        })
+    }
+
+    async fn bt154_mock_ls(
+        rows: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_mock = seen.clone();
+        let app = axum::Router::new()
+            .route("/v2/capabilities", axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"key_pool":"v1","trs":{
+                    "g3204":{"healthy_keys":1,"unique_keys":1},
+                    "g3203":{"healthy_keys":1,"unique_keys":1}}}))
+            }))
+            .route("/v2/execute", axum::routing::post(
+                move |axum::Json(request): axum::Json<Value>| {
+                    let seen = seen_mock.clone();
+                    let rows = rows.clone();
+                    async move {
+                        seen.lock().unwrap().push(request);
+                        let rows = rows.lock().unwrap().clone();
+                        axum::Json(serde_json::json!({
+                            "status":200,
+                            "headers":{"tr_cont":"N"},
+                            "payload":{"rsp_cd":"00000","g3204OutBlock":{},"g3204OutBlock1":rows},
+                            "attempts":1,"result":"success","outcome_unknown":false
+                        }))
+                    }
+                },
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, seen, server)
+    }
+
+    fn bt154_engine(root: &str, url: &str) -> std::sync::Arc<EngineState> {
+        std::sync::Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(url)),
+            candle_ingestion: std::sync::Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+            ),
+            data_root: root.into(),
+            gateway_internal_url: url.into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        })
+    }
+
+    async fn bt154_run_production(
+        root: &str,
+        state: &std::sync::Arc<EngineState>,
+        st: &mut UsUpdateState,
+        leg: &UpdateLeg,
+    ) -> Disposition {
+        let mut executor = Production {
+            state,
+            regular_target: leg.target_date.clone(),
+            weekend_now: None,
+        };
+        let mut budget = RunBudget::new(50);
+        one(root, st, leg, &mut executor, &mut budget, &policy())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bt154_repro_us_daily_overlap_scale_change_is_silently_written() {
+        let root_dir = root("bt154-us-d");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00"]);
+        let rows = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            bt154_row("20260903", 100.0),
+            bt154_row("20260904", 100.0),
+        ]));
+        let (url, seen, server) = bt154_mock_ls(rows.clone()).await;
+        let engine = bt154_engine(&root, &url);
+        let l = leg(0);
+        let mut st = state();
+        assert_eq!(
+            bt154_run_production(&root, &engine, &mut st, &l).await,
+            Disposition::Settled(true)
+        );
+        let path = Path::new(&root).join("candle-store/us/D/C00.csv");
+        let before = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(
+            before.iter().map(|r| r.candle.close).collect::<Vec<_>>(),
+            vec![100.0, 100.0]
+        );
+
+        // 새 배율 응답: 겹친 09-04 만 새 배율(50)이고 09-03 은 응답에 없다.
+        *rows.lock().unwrap() = vec![bt154_row("20260904", 50.0)];
+        assert_eq!(
+            bt154_run_production(&root, &engine, &mut st, &l).await,
+            Disposition::Settled(true)
+        );
+        let after = crate::candle_csv::read(&path).unwrap();
+        // 현재 결함: 거절 없이 09-04 만 덮여 100/50 배율이 한 파일에 섞인다.
+        assert_eq!(
+            after.iter().map(|r| r.candle.close).collect::<Vec<_>>(),
+            vec![100.0, 50.0]
+        );
+        assert!(st
+            .isolated
+            .get(&key(&l))
+            .is_none_or(|item| item.state.basis_change.is_none()
+                && item.state.last_error_class.is_empty()));
+        assert!(crate::basis_change::load_active_changes(&root).is_empty());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn bt154_repro_us_monthly_overlap_scale_change_is_not_basis_mismatch() {
+        let root_dir = root("bt154-us-m");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00"]);
+        let rows = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            bt154_row("20260731", 100.0),
+            bt154_row("20260831", 100.0),
+        ]));
+        let (url, seen, server) = bt154_mock_ls(rows.clone()).await;
+        let engine = bt154_engine(&root, &url);
+        let mut l = leg(0);
+        l.period = "M".into();
+        l.target_date = "2026-09-30".into();
+        l.bucket_id = "2026-09".into();
+        l.completion = Some(
+            crate::candle_store::period_completion::PeriodCompletion::for_range(
+                NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 9, 30).unwrap(),
+                "M",
+            )
+            .unwrap(),
+        );
+        let mut st = state();
+        assert_eq!(
+            bt154_run_production(&root, &engine, &mut st, &l).await,
+            Disposition::Settled(true)
+        );
+        let path = Path::new(&root).join("candle-store/us/M/C00.csv");
+        let before = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(
+            before.iter().map(|r| r.candle.close).collect::<Vec<_>>(),
+            vec![100.0, 100.0]
+        );
+
+        // 월봉도 겹친 닫힌 버킷(07·08)이 새 배율(50)로 소급 변경된다.
+        *rows.lock().unwrap() = vec![
+            bt154_row("20260731", 50.0),
+            bt154_row("20260831", 50.0),
+            bt154_row("20260930", 50.0),
+        ];
+        assert_eq!(
+            bt154_run_production(&root, &engine, &mut st, &l).await,
+            Disposition::Settled(true)
+        );
+        // 현재 결함: 기존 period_completion 경로는 short 요청 뒤 mismatch 를 보고
+        // 전체 재적재(2번째 콜)로 조용히 교체하며 basis_mismatch / basis_change
+        // (다시 받기 목록)를 남기지 않는다. 수리 후에는 이 시험이 basis_mismatch
+        // 거절·파일 불변(100/100)·basis_change 기록을 기대하도록 뒤집힌다.
+        let after = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(
+            after.iter().map(|r| r.candle.close).collect::<Vec<_>>(),
+            vec![50.0, 50.0, 50.0]
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            3,
+            "initial fetch + short refresh + full refetch replace"
+        );
+        assert!(st
+            .isolated
+            .get(&key(&l))
+            .is_none_or(|item| item.state.basis_change.is_none()
+                && item.state.last_error_class.is_empty()));
+        assert!(crate::basis_change::load_active_changes(&root).is_empty());
+        server.abort();
+        let _ = server.await;
+    }
 }
 
 #[cfg(test)]
