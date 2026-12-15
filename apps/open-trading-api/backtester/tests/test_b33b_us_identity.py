@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+from lean_backend import us_identity
 from lean_backend.forming import prepare_forming
 from lean_backend.historical_store import CandleStoreDataError, HistoricalCandleStore
 from lean_backend.preroll import current as preroll_current
@@ -751,3 +753,170 @@ async def test_forming_requests_the_old_life_labels_with_dates(tmp_path: Path) -
     assert captured["has"] == {"start_date": date(2012, 1, 3), "end_date": date(2012, 1, 3)}
     assert captured["native"] == {"start_date": date(2012, 1, 3), "end_date": date(2012, 1, 3)}
     assert captured["labels"] == [_minute_ts(date(2012, 1, 3))]
+
+
+def test_identity_map_accepts_valid_to_basis_and_rust_filing_forms(tmp_path: Path) -> None:
+    form25 = _life(
+        "FORM",
+        "NAS",
+        1,
+        valid_from=date(2010, 1, 1),
+        valid_to=date(2015, 1, 1),
+        basis="sec_filing_proven",
+        aliases=[
+            {
+                **_alias("FORMOLD", "NAS", date(2010, 1, 1), date(2015, 1, 1)),
+                "evidence": {
+                    "basis": "sec_filing_proven",
+                    "form": "25-NSE",
+                    "url": "https://example.test/25-NSE",
+                },
+            }
+        ],
+    )
+    form25["valid_to_basis"] = "form25_rule_10d"
+    legacy = _life(
+        "LEGC",
+        "NAS",
+        2,
+        valid_from=date(2018, 1, 1),
+        basis="registry_override",
+        aliases=[
+            {
+                **_alias("LEGOLD", "NAS", date(2018, 1, 1), date(2018, 12, 31)),
+                "evidence": {
+                    "basis": "sec_filing_proven",
+                    "form": "8-A12B",
+                    "url": "https://example.test/8-A12B",
+                },
+            }
+        ],
+    )
+    _write_map(tmp_path, [form25, legacy])
+
+    loaded = load_identity_map(tmp_path)
+    by_symbol = {record.symbol: record for record in loaded.records}
+    assert by_symbol["FORM"].valid_to_basis == "form25_rule_10d"
+    assert by_symbol["LEGC"].valid_to_basis is None
+    assert {
+        dict(record.aliases[0].evidence)["form"] for record in loaded.records
+    } == {"25-NSE", "8-A12B"}
+
+
+def _strict_record():
+    return _life(
+        "STRC",
+        "NAS",
+        1,
+        valid_from=date(2010, 1, 1),
+        valid_to=date(2015, 1, 1),
+        basis="sec_filing_proven",
+    )
+
+
+@pytest.mark.parametrize(
+    ("recipient", "detail"),
+    [
+        (lambda record: record.update(unexpected_field=1), "invalid identity record"),
+        (lambda record: record.update(valid_to_basis="guessed"), "invalid valid_to_basis"),
+        (
+            lambda record: record.update(valid_to=None, valid_to_basis="form25_rule_10d"),
+            "valid_to_basis requires valid_to",
+        ),
+        (lambda record: record.pop("symbol"), "invalid identity record"),
+    ],
+)
+def test_identity_map_rejects_unknown_and_invalid_fields(tmp_path: Path, recipient, detail) -> None:
+    record = _strict_record()
+    recipient(record)
+    _write_map(tmp_path, [record])
+    with pytest.raises(CandleStoreDataError) as rejected:
+        load_identity_map(tmp_path)
+    assert MAP_UNAVAILABLE in str(rejected.value)
+    assert detail in str(rejected.value)
+
+
+_RUST_IDENTITY_MAP = (
+    Path(__file__).resolve().parents[2]
+    / "core-engine-rust"
+    / "src"
+    / "us_ticker_identity"
+    / "identity_map.rs"
+)
+
+
+def _rust_block(source: str, header: str) -> str:
+    start = source.index("{", source.index(header))
+    depth = 0
+    for position in range(start, len(source)):
+        if source[position] == "{":
+            depth += 1
+        elif source[position] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start + 1 : position]
+    raise AssertionError(f"unclosed Rust block: {header}")
+
+
+def _rust_record_fields(source: str) -> set[str]:
+    fields = set()
+    for line in _rust_block(source, "struct IdentityRecord {").splitlines():
+        stripped = line.split("//", 1)[0].strip()
+        match = re.match(r"^(?:pub(?:\([^)]*\))?\s+)?([a-z_][a-z0-9_]*)\s*:", stripped)
+        if match:
+            fields.add(match.group(1))
+    return fields
+
+
+def _rust_enum_serde_values(source: str, enum_name: str) -> set[str]:
+    marker = f"enum {enum_name} {{"
+    marker_index = source.index(marker)
+    before = source[: marker_index].splitlines()
+    attributes = []
+    for line in reversed(before):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        if stripped.startswith("#["):
+            attributes.append(stripped)
+            continue
+        break
+    rename_all = None
+    for attribute in attributes:
+        matched = re.search(r'rename_all\s*=\s*"([^"]+)"', attribute)
+        if matched:
+            rename_all = matched.group(1)
+    values = set()
+    pending_rename = None
+    for line in _rust_block(source, marker).splitlines():
+        stripped = line.split("//", 1)[0].strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#["):
+            matched = re.search(r'rename\s*=\s*"([^"]+)"', stripped)
+            if matched:
+                pending_rename = matched.group(1)
+            continue
+        matched = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*,?$", stripped)
+        if not matched:
+            continue
+        variant = matched.group(1)
+        if pending_rename is not None:
+            values.add(pending_rename)
+            pending_rename = None
+        elif rename_all == "snake_case":
+            values.add(re.sub(r"(?<!^)(?=[A-Z])", "_", variant).lower())
+        else:
+            values.add(variant)
+    return values
+
+
+def test_rust_python_identity_schema_matches_exactly() -> None:
+    source = _RUST_IDENTITY_MAP.read_text(encoding="utf-8")
+    rust_fields = _rust_record_fields(source)
+    python_fields = us_identity._RECORD_FIELDS | us_identity._OPTIONAL_RECORD_FIELDS
+    assert rust_fields == python_fields
+    assert "valid_to_basis" in us_identity._OPTIONAL_RECORD_FIELDS
+    assert not (us_identity._RECORD_FIELDS & us_identity._OPTIONAL_RECORD_FIELDS)
+    assert _rust_enum_serde_values(source, "ValidToBasis") == us_identity.VALID_VALID_TO_BASES
+    assert _rust_enum_serde_values(source, "FilingForm") == us_identity.VALID_FILING_FORMS
