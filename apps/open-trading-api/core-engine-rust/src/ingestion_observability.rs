@@ -175,7 +175,6 @@ pub(crate) const ERRORS: &[&str] = &[
     "credential_unavailable",
     "nonpositive_price",
     "provider_empty",
-    "settlement_pending",
     "integrity_rejected",
     "fallback_unsupported",
     "retry_exhausted",
@@ -201,7 +200,6 @@ const ISSUE_KINDS: &[&str] = &[
     "fallback_unsupported",
     "retry_exhausted",
     "provider_empty",
-    "settlement_pending",
     "nonpositive_price",
     "provider_response_invalid",
     "recovery_conflict",
@@ -228,7 +226,6 @@ fn issue_kind_of(class: &str, message: &str) -> &'static str {
         }
         _ if message.contains("KIS page cap_reached: range incomplete") => "kis_page_cap",
         "provider_empty" => "provider_empty",
-        "settlement_pending" => "settlement_pending",
         "nonpositive_price" => "nonpositive_price",
         "recovery_conflict" => "recovery_conflict",
         "provider_transient" => "provider_transient",

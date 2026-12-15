@@ -652,47 +652,6 @@ pub(crate) fn settle_request(root:&str,request:&crate::candle_ingestion::Ingesti
     crate::provider_bad_rows::settlement::normal_stored(root,&page.labels,&request.request_id,&task.period,Utc::now())
 }
 
-/// Existing settlement boundary for the daily target: Forming means the
-/// provider response may still contain a forming row, not a canonical close.
-fn target_d_boundary_forming(
-    root: &str,
-    task: &UpdateTask,
-    target: &str,
-    now: DateTime<Utc>,
-    progress: &UpdateProgress,
-) -> bool {
-    use crate::candle_due::{BoundaryPlan, Decision};
-    if task.period != "D" || task.catch_up.is_some() {
-        return false;
-    }
-    let Some(date) = parse_target_date(target) else {
-        return false;
-    };
-    let venue = normalize_venue(&task.venue);
-    let frozen = progress
-        .boundary_plans
-        .get(venue)
-        .and_then(|plan| plan.decisions.get("D"));
-    match frozen {
-        Some(Decision::Due { .. } | Decision::NotExpected { .. }) => return false,
-        _ => {}
-    }
-    let plan = BoundaryPlan::load(
-        root,
-        update_session(&task.venue),
-        venue,
-        date,
-        now,
-    );
-    match plan.decisions.get("D") {
-        Some(Decision::Forming { .. }) => true,
-        Some(Decision::Due { .. }) | Some(Decision::NotExpected { .. }) => false,
-        Some(Decision::BoundaryWaitCalendar { .. }) | None => {
-            matches!(frozen, Some(Decision::Forming { .. }))
-        }
-    }
-}
-
 pub(super) async fn collect(
     state: &EngineState,
     task: &UpdateTask,
@@ -844,7 +803,6 @@ fn load_pending_page(
     task: &UpdateTask,
     target: &str,
     require_target: bool,
-    forming: bool,
     pending: &mut Pending,
 ) -> Result<LoadedPage> {
     let raw = std::fs::read_to_string(
@@ -861,22 +819,12 @@ fn load_pending_page(
     anyhow::ensure!(!classified.unknown_date, "provider_row_date_unknown: pending range unverified");
     let bad_target = parse_target_date(target).is_some_and(|d| classified.labels.iter().any(|l|
         l.bad_item_id.is_some() && DateTime::from_timestamp(l.raw_timestamp,0).is_some_and(|t|t.date_naive()==d)));
-    let mut rows = classified.rows;
-    if forming {
-        // The daily boundary decision is Forming: keep the provider's target-day
-        // row out of canonical storage and let the existing settlement retry
-        // store it once the boundary closes. Historical rows in the walk stay.
-        if let Some(date) = parse_target_date(target) {
-            rows.retain(|row| DateTime::from_timestamp(row.ts, 0)
-                .is_none_or(|at| at.date_naive() != date));
-        }
-    }
+    let rows = classified.rows;
     // HALT-1: absence in the target request must reach check_empty before
     // historical/legacy rows can fail the ordinary basis guard. Keep the
     // durable pending response and its cursors for replay without a send.
     let cursor = &pending.page.cursor_before;
     if require_target
-        && !forming
         && task.period == "D"
         && parse_target_date(target).is_some_and(|date| {
             let ts = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
@@ -956,7 +904,7 @@ async fn flush_staged(
         loaded.clear();
         for pending in &staged {
             let mut pending = pending.clone();
-            loaded.push(Some(load_pending_page(state, task, target, false, false, &mut pending)?));
+            loaded.push(Some(load_pending_page(state, task, target, false, &mut pending)?));
         }
     }
     let pages: Vec<(&Pending, &LoadedPage)> = staged
@@ -1038,11 +986,9 @@ async fn collect_pages_inner(
     progress: &mut UpdateProgress,
     admission: Option<&crate::weekend_period_queue::PeriodAdmission>,
     require_target: bool,
-    now: DateTime<Utc>,
+    _now: DateTime<Utc>,
 ) -> Result<UpdateProviderSuccess> {
     let id = coordinate_id(progress, task);
-    let forming = require_target
-        && target_d_boundary_forming(&state.data_root, task, target, now, progress);
     // Only the backfill batches. Regular updates (`require_target`) keep one
     // page per commit; W/M/Y keep it too because their bucket rules compare
     // rows across the page order.
@@ -1151,7 +1097,7 @@ async fn collect_pages_inner(
             .pending
             .clone()
             .unwrap();
-        let page = load_pending_page(state, task, target, require_target, forming, &mut pending)?;
+        let page = load_pending_page(state, task, target, require_target, &mut pending)?;
         if batched {
             // The raw response is already durable and the cursor advance is
             // recorded here, so a crash replays this page from disk without a
@@ -1206,13 +1152,6 @@ async fn collect_pages_inner(
     let expected = Cursor::new(&task.period, &full_start, &target.replace('-', ""))?;
     if journal.cursor.finished() && journal.cursor.start <= expected.start {
         super::period_reset::finish_receiving(&state.data_root, &coordinate)?;
-    }
-    if forming {
-        anyhow::bail!(
-            "settlement_pending: D boundary Forming for {} target {}; canonical row deferred",
-            task.key,
-            target
-        );
     }
     let gaps=crate::provider_bad_rows::ingestion::gaps(&state.data_root,"kr",&task.venue,&task.code,&task.period,
         Some((journal.cursor.start,journal.cursor.end)))?;

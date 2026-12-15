@@ -1,5 +1,5 @@
-//! BT #148: the daily update must not freeze today's target before its
-//! settlement boundary or commit a Forming daily row as canonical/complete.
+//! BT #148: the scheduled boot catch-up belongs to its fire date, while the
+//! existing BT-DEGATE contract still stores a forming provider daily row.
 use super::super::kis_pages;
 use super::*;
 
@@ -104,9 +104,11 @@ async fn prepare(root: &str, dates: Vec<String>) -> (KisGateway, Arc<EngineState
     (gateway, state)
 }
 
+/// 4dde0125 behavior pinned: BT-DEGATE stores the provider's forming daily row
+/// in canonical storage and settles the coordinate normally.
 #[tokio::test]
-async fn forming_target_row_is_not_committed_and_coordinate_is_not_complete() {
-    let root_dir = temp_data_root("bt148-forming");
+async fn forming_day_kis_row_is_stored_and_coordinate_is_complete() {
+    let root_dir = temp_data_root("bt148-forming-stored");
     let root = root_dir.as_str().to_owned();
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
@@ -121,50 +123,7 @@ async fn forming_target_row_is_not_committed_and_coordinate_is_not_complete() {
     let mut progress = forming_progress();
     let mut executor = KisAt {
         state: &state,
-        now: utc("2026-12-15T06:08:00Z"), // 15:08 KST, before 20:10
-    };
-    let disposition = run_one_update_task(
-        &root,
-        &mut progress,
-        &task,
-        &mut executor,
-        &fixture_timing(),
-        std::time::Instant::now(),
-    )
-    .await
-    .unwrap();
-    assert!(matches!(disposition, TaskDisposition::Settled));
-    let id = coordinate_id(&progress, &task);
-    let coordinate = &progress.coordinates[&id];
-    assert_eq!(coordinate.coverage_state, UpdateCoverageState::MissingRetryable);
-    assert_eq!(coordinate.last_error_class, "settlement_pending");
-    assert!(!coordinate.coverage_state.is_complete());
-    assert_eq!(
-        progress.coverage_counts.get("complete_kis").copied().unwrap_or(0),
-        0
-    );
-    assert_eq!(stored_days(&root), vec!["2026-12-14"]);
-    gateway.server.abort();
-}
-
-#[tokio::test]
-async fn after_settlement_same_response_is_committed_and_complete() {
-    let root_dir = temp_data_root("bt148-settled");
-    let root = root_dir.as_str().to_owned();
-    let _owner = crate::series_ledger_store::test_owner(&root);
-    write_master(&root, &["000001"]);
-    use_real_writer_ledger(&root);
-    crate::provider_bad_rows::tests::initialize(&root);
-    let (gateway, state) = prepare(
-        &root,
-        vec!["20261214".into(), "20261215".into()],
-    )
-    .await;
-    let task = task("krx:000001:D");
-    let mut progress = forming_progress();
-    let mut executor = KisAt {
-        state: &state,
-        now: utc("2026-12-15T11:11:00Z"), // 20:11 KST, after 20:10
+        now: utc("2026-12-15T06:08:00Z"), // 15:08 KST, boundary Forming
     };
     let disposition = run_one_update_task(
         &root,
@@ -181,47 +140,9 @@ async fn after_settlement_same_response_is_committed_and_complete() {
     let coordinate = &progress.coordinates[&id];
     assert_eq!(coordinate.coverage_state, UpdateCoverageState::CompleteKis);
     assert!(coordinate.coverage_state.is_complete());
+    assert_ne!(coordinate.last_error_class, "settlement_pending");
     assert_eq!(progress.coverage_counts.get("complete_kis").copied(), Some(1));
     assert_eq!(stored_days(&root), vec!["2026-12-14", "2026-12-15"]);
-    gateway.server.abort();
-}
-
-#[tokio::test]
-async fn forming_missing_target_row_is_retryable_not_missing_terminal() {
-    let root_dir = temp_data_root("bt148-forming-missing");
-    let root = root_dir.as_str().to_owned();
-    let _owner = crate::series_ledger_store::test_owner(&root);
-    write_master(&root, &["000001"]);
-    use_real_writer_ledger(&root);
-    crate::provider_bad_rows::tests::initialize(&root);
-    let (gateway, state) = prepare(&root, vec!["20261214".into()]).await;
-    let task = task("krx:000001:D");
-    let mut progress = forming_progress();
-    let mut executor = KisAt {
-        state: &state,
-        now: utc("2026-12-15T06:08:00Z"),
-    };
-    let disposition = run_one_update_task(
-        &root,
-        &mut progress,
-        &task,
-        &mut executor,
-        &fixture_timing(),
-        std::time::Instant::now(),
-    )
-    .await
-    .unwrap();
-    assert!(matches!(disposition, TaskDisposition::Settled));
-    let id = coordinate_id(&progress, &task);
-    let coordinate = &progress.coordinates[&id];
-    assert_eq!(coordinate.coverage_state, UpdateCoverageState::MissingRetryable);
-    assert_ne!(coordinate.coverage_state, UpdateCoverageState::MissingTerminal);
-    assert_eq!(coordinate.last_error_class, "settlement_pending");
-    assert_eq!(
-        progress.coverage_counts.get("missing_terminal").copied().unwrap_or(0),
-        0
-    );
-    assert_eq!(stored_days(&root), vec!["2026-12-14"]);
     gateway.server.abort();
 }
 
