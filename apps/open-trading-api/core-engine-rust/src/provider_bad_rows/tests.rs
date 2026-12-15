@@ -2785,18 +2785,31 @@ fn bt142_app(root: &str) -> axum::Router {
     routes::<()>(bt142_state(root))
 }
 
-async fn bt142_send(app: axum::Router, uri: &str) -> (axum::http::StatusCode, Value) {
-    use tower::ServiceExt;
-    let request = axum::http::Request::builder()
-        .uri(uri)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let response = app.oneshot(request).await.unwrap();
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+async fn bt142_serve(
+    app: axum::Router,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap();
-    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}"), server)
+}
+
+async fn bt142_request(
+    client: &reqwest::Client,
+    base: &str,
+    uri: &str,
+) -> (axum::http::StatusCode, Value) {
+    let response = client
+        .get(format!("{base}{uri}"))
+        .send()
+        .await
+        .unwrap();
+    let status = axum::http::StatusCode::from_u16(response.status().as_u16()).unwrap();
+    let body = response.json::<Value>().await.unwrap_or(Value::Null);
     (status, body)
 }
 
@@ -2816,10 +2829,12 @@ async fn bt142_summary_http_absorbs_transient_entry_witness_busy_and_fails_close
     )
     .unwrap();
     bt142_warm_root_clear_pages(&env.owner);
-    let app = bt142_app(&env.root);
+    let (base, server) = bt142_serve(bt142_app(&env.root)).await;
+    let client = reqwest::Client::new();
     let (_release, thread) = bt142_hold_parser(&env.owner, 15);
-    let (status, body) = bt142_send(app, uri).await;
+    let (status, body) = bt142_request(&client, &base, uri).await;
     thread.join().unwrap();
+    server.abort();
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["unhandled_count"], 1, "{body}");
 
@@ -2827,12 +2842,14 @@ async fn bt142_summary_http_absorbs_transient_entry_witness_busy_and_fails_close
     // (never 500), with a retryable badrow_state_unavailable error.
     let env = bt142_env();
     bt142_warm_root_clear_pages(&env.owner);
-    let app = bt142_app(&env.root);
+    let (base, server) = bt142_serve(bt142_app(&env.root)).await;
+    let client = reqwest::Client::new();
     let (release, thread) = bt142_hold_parser(&env.owner, 10_000);
-    let (status, body) = bt142_send(app, uri).await;
+    let (status, body) = bt142_request(&client, &base, uri).await;
     *release.0.lock().unwrap() = true;
     release.1.notify_all();
     thread.join().unwrap();
+    server.abort();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["code"], "badrow_state_unavailable", "{body}");
     assert_eq!(body["error"]["resumable"], true, "{body}");
@@ -2855,10 +2872,12 @@ async fn bt142_list_detail_neighbors_http_absorb_transient_busy_and_fail_closed_
         };
         load_cached(&env.root).unwrap();
         bt142_clear_read_caches(&env.owner);
-        let app = bt142_app(&env.root);
+        let (base, server) = bt142_serve(bt142_app(&env.root)).await;
+        let client = reqwest::Client::new();
         let (_release, thread) = bt142_hold_parser(&env.owner, 15);
-        let (status, body) = bt142_send(app, &uri).await;
+        let (status, body) = bt142_request(&client, &base, &uri).await;
         thread.join().unwrap();
+        server.abort();
         assert_eq!(status, StatusCode::OK, "{route}: {body}");
 
         // (b) persistent parser occupancy fails closed into 503.
@@ -2873,12 +2892,14 @@ async fn bt142_list_detail_neighbors_http_absorb_transient_busy_and_fail_closed_
         };
         load_cached(&env.root).unwrap();
         bt142_clear_read_caches(&env.owner);
-        let app = bt142_app(&env.root);
+        let (base, server) = bt142_serve(bt142_app(&env.root)).await;
+        let client = reqwest::Client::new();
         let (release, thread) = bt142_hold_parser(&env.owner, 10_000);
-        let (status, body) = bt142_send(app, &uri).await;
+        let (status, body) = bt142_request(&client, &base, &uri).await;
         *release.0.lock().unwrap() = true;
         release.1.notify_all();
         thread.join().unwrap();
+        server.abort();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{route}: {body}");
         assert_eq!(
             body["error"]["code"], "badrow_state_unavailable",
