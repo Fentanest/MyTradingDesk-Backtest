@@ -1043,7 +1043,7 @@ fn staleness_check(root: &Path, plan: &Plan) -> Result<()> {
         if wal.try_exists()? {
             ensure!(
                 has_owner
-                    && crate::candle_wal::is_committed(root_s, &entry.source_coordinate),
+                    && crate::candle_wal::is_committed(root_s, &entry.source_coordinate)?,
                 "{STALE}: unsettled WAL for {}",
                 entry.source_coordinate
             );

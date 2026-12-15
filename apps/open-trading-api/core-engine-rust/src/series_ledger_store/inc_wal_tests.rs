@@ -163,7 +163,7 @@ fn inc_wal_access_redoes_before_next_prepare_without_scanning_other_shards() {
     let (data, handle) = pending();
     let root = data.path().to_str().unwrap();
     let before = tree_bytes(data.path());
-    assert!(!candle_wal::is_committed(root, COORDINATE));
+    assert!(!candle_wal::is_committed(root, COORDINATE).unwrap());
     assert_eq!(
         before,
         tree_bytes(data.path()),
@@ -388,7 +388,7 @@ fn inc_wal_redo_respects_transient_budget_then_recovers() {
     assert!(!candle_wal::is_committed(
         data.path().to_str().unwrap(),
         COORDINATE
-    ));
+    ).unwrap());
     assert_eq!(before, tree_bytes(data.path()));
     drop(ticket);
     candle_wal::recover_all(data.path().to_str().unwrap()).unwrap();
@@ -470,7 +470,7 @@ fn inc_wal_settled_failure_retries_bound_receipt_before_applied() {
         records(&wal(&data, COORDINATE)).last().unwrap()["kind"],
         "COMMIT"
     );
-    assert!(!candle_wal::is_committed(root, COORDINATE));
+    assert!(!candle_wal::is_committed(root, COORDINATE).unwrap());
     fs::remove_dir(&settled).unwrap();
     candle_wal::recover_all(root).unwrap();
     assert_applied(&data, &handle, COORDINATE);
@@ -805,7 +805,7 @@ fn inc_wal_r11_mixed_weekend_calendar_four_coordinates_redo_ready_and_write() {
                 );
             }
             let csv = fs::read(data.path().join(&c)).unwrap();
-            assert!(!candle_wal::is_committed(root, &c));
+            assert!(!candle_wal::is_committed(root, &c).unwrap());
             cases.push((c, input, csv, pending_tx, july_date));
         }
         drop(handle);
@@ -911,7 +911,7 @@ fn inc_wal_r8_five_operational_shapes_redo_and_ready() {
             next[0].seal();
         }
         stage_pending(&data, &c, &next);
-        assert!(!candle_wal::is_committed(data.path().to_str().unwrap(), &c));
+        assert!(!candle_wal::is_committed(data.path().to_str().unwrap(), &c).unwrap());
     }
     drop(handle);
     let mut startup = Startup::acquire(data.path().to_str().unwrap());
@@ -1139,12 +1139,12 @@ async fn wf2_isolated_coordinate_ready_and_other_coordinate_progresses() {
     let before = fs::read(wal(&data, COORDINATE)).unwrap();
     assert!(commit(&data, &handle, COORDINATE, &rows(&data, COORDINATE, DAY)).is_err());
     assert_eq!(before, fs::read(wal(&data, COORDINATE)).unwrap());
-    assert!(!candle_wal::is_committed(root, COORDINATE));
+    assert!(!candle_wal::is_committed(root, COORDINATE).unwrap());
     assert!(
         crate::us_candle_store::committed_target_proofs(root, "D", "FEP", "2026-09-03").is_err()
     );
     commit(&data, &handle, healthy, &rows(&data, healthy, DAY + 86400)).unwrap();
-    assert!(candle_wal::is_committed(root, healthy));
+    assert!(candle_wal::is_committed(root, healthy).unwrap());
     assert!(
         !crate::us_candle_store::committed_target_proofs(root, "D", "HEALTHY", "2026-09-03")
             .unwrap()
@@ -1169,7 +1169,7 @@ fn wf2_bound_receipt_unapplied_blocks_completion_until_access_redo() {
         reader::ReceiptBinding::Bound
     );
     assert_eq!(wf2_startup(&handle).readiness()["pending_count"], 1);
-    assert!(!candle_wal::is_committed(root, COORDINATE));
+    assert!(!candle_wal::is_committed(root, COORDINATE).unwrap());
     assert!(
         crate::us_candle_store::committed_target_proofs(root, "D", "FEP", "2026-09-03").is_err()
     );
@@ -1195,7 +1195,7 @@ fn wf2_bound_receipt_unapplied_blocks_completion_until_access_redo() {
         wf2_startup(&handle).readiness()["pending_reasons"],
         serde_json::json!({})
     );
-    assert!(candle_wal::is_committed(root, COORDINATE));
+    assert!(candle_wal::is_committed(root, COORDINATE).unwrap());
     assert!(
         !crate::us_candle_store::committed_target_proofs(root, "D", "FEP", "2026-09-03")
             .unwrap()
@@ -1231,10 +1231,19 @@ fn wf2_runtime_pending_and_global_active_fsync_are_live_health_state() {
         .is_err());
         paths::WRITE_FAULT.with(|f| *f.borrow_mut() = None);
         assert_eq!(startup.readiness()["pending_count"], 1);
-        assert!(!candle_wal::is_committed(
-            data.path().to_str().unwrap(),
-            COORDINATE
-        ));
+        if active {
+            assert!(candle_wal::is_committed(
+                data.path().to_str().unwrap(),
+                COORDINATE
+            )
+            .is_err());
+        } else {
+            assert!(!candle_wal::is_committed(
+                data.path().to_str().unwrap(),
+                COORDINATE
+            )
+            .unwrap());
+        }
         if active {
             // A readable ACTIVE cannot certify publication durability.
             assert!(handle.try_read_view().is_ok());
@@ -1414,7 +1423,7 @@ fn wf2_unpublished_coordinate_is_pending_without_sidecar() {
     assert!(!candle_wal::is_committed(
         data.path().to_str().unwrap(),
         COORDINATE
-    ));
+    ).unwrap());
 }
 
 #[test]
@@ -1454,7 +1463,7 @@ fn wf2_transient_budget_rejects_only_current_write() {
     assert!(candle_wal::is_committed(
         data.path().to_str().unwrap(),
         other
-    ));
+    ).unwrap());
     assert_eq!(startup.readiness()["pending_count"], 0);
 }
 
@@ -1522,7 +1531,7 @@ fn wf2_concurrent_readiness_and_400_writes_do_not_latch_global_failure() {
     assert!(candle_wal::is_committed(
         data.path().to_str().unwrap(),
         other
-    ));
+    ).unwrap());
     assert_eq!(wf2_startup(&handle).readiness()["pending_count"], 0);
 }
 
@@ -1531,7 +1540,7 @@ fn wf2_writer_busy_pending_blocks_observer_even_with_applied() {
     let (data, handle) = empty_store();
     let root = data.path().to_str().unwrap();
     commit(&data, &handle, COORDINATE, &rows(&data, COORDINATE, DAY)).unwrap();
-    assert!(candle_wal::is_committed(root, COORDINATE));
+    assert!(candle_wal::is_committed(root, COORDINATE).unwrap());
     let before = fs::read(wal(&data, COORDINATE)).unwrap();
     let lock = crate::backfill_util::file_lock(&data.path().join(COORDINATE));
     let csv = lock.try_lock().unwrap();
@@ -1542,12 +1551,12 @@ fn wf2_writer_busy_pending_blocks_observer_even_with_applied() {
     );
     // The WAL already has APPLIED. Only the live pending gate rejects this
     // observer until an admitted recovery can establish coordinate health.
-    assert!(!candle_wal::is_committed(root, COORDINATE));
+    assert!(!candle_wal::is_committed(root, COORDINATE).unwrap());
     assert_eq!(before, fs::read(wal(&data, COORDINATE)).unwrap());
     drop(csv);
-    assert!(!candle_wal::is_committed(root, COORDINATE));
+    assert!(!candle_wal::is_committed(root, COORDINATE).unwrap());
     candle_wal::recover_all(root).unwrap();
-    assert!(candle_wal::is_committed(root, COORDINATE));
+    assert!(candle_wal::is_committed(root, COORDINATE).unwrap());
     assert_eq!(wf2_startup(&handle).readiness()["pending_count"], 0);
 }
 
@@ -1636,7 +1645,7 @@ fn wf1_cleanup_refuses_pending_and_removes_applied_sidecars() {
         assert!(!reservation.exists());
         assert!(!cleanup());
         candle_wal::recover_all(root).unwrap();
-        assert!(candle_wal::is_committed(root, COORDINATE));
+        assert!(candle_wal::is_committed(root, COORDINATE).unwrap());
         assert_eq!(wf2_startup(&handle).readiness()["ready"], true);
         assert_eq!(wf2_startup(&handle).readiness()["pending_count"], 0);
     }
@@ -1926,7 +1935,7 @@ fn wf1_assert_missing_evidence(data: &Temp, handle: &Arc<StoreHandle>) {
     assert_eq!(tree_bytes(data.path()), before);
     assert_eq!(wf2_startup(handle).readiness()["ready"], true);
     assert_eq!(wf2_startup(handle).readiness()["pending_count"], 1);
-    assert!(!candle_wal::is_committed(root, COORDINATE));
+    assert!(!candle_wal::is_committed(root, COORDINATE).unwrap());
     let error = commit(data, handle, COORDINATE, &rows(data, COORDINATE, DAY)).unwrap_err();
     assert!(
         format!("{error:#}").contains("new PREPARE refused"),
@@ -2098,7 +2107,7 @@ fn wf1_candidate_binding_and_wal_authority_fail_closed() {
             "{mode}"
         );
         assert!(
-            !candle_wal::is_committed(data.path().to_str().unwrap(), COORDINATE),
+            !candle_wal::is_committed(data.path().to_str().unwrap(), COORDINATE).unwrap(),
             "{mode}"
         );
         assert!(
@@ -2442,7 +2451,7 @@ fn wf1_published_candidate_settled_and_applied_interruptions_use_existing_recove
             fs::create_dir(&settled).unwrap();
             candle_wal::recover_all(root).unwrap();
             assert_eq!(wf2_startup(&handle).readiness()["pending_count"], 1);
-            assert!(!candle_wal::is_committed(root, COORDINATE));
+            assert!(!candle_wal::is_committed(root, COORDINATE).unwrap());
             fs::remove_dir(&settled).unwrap();
         }
         // Existing coordinates must not depend on their original sidecar.

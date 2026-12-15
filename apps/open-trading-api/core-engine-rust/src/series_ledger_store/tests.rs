@@ -1182,7 +1182,7 @@ fn m2_caller_actual_wal_receipt_and_torn_tail_are_read_only() {
     let root = t.path().to_str().unwrap();
     let (logical, tx, new_sha) = actual_old_commit(&t);
     let c = &logical.series[0].store_ref;
-    assert!(crate::candle_wal::is_committed(root, c));
+    assert!(crate::candle_wal::is_committed(root, c).unwrap());
     materialize(&t, 1, &logical);
     let payload = t
         .path()
@@ -1198,7 +1198,7 @@ fn m2_caller_actual_wal_receipt_and_torn_tail_are_read_only() {
         ledger_epoch: epoch(),
     });
     write(&payload, &encode(&env).unwrap());
-    assert!(crate::candle_wal::is_committed(root, c));
+    assert!(crate::candle_wal::is_committed(root, c).unwrap());
     let before = tree_bytes(t.path());
     crate::candle_wal::recover_all(root).unwrap();
     assert_eq!(before, tree_bytes(t.path()));
@@ -1214,7 +1214,7 @@ fn m2_caller_actual_wal_receipt_and_torn_tail_are_read_only() {
         paths::READ_FAULT
             .with(|f| *f.borrow_mut() = Some((paths::payload_ref(&epoch(), c), errno)));
         crate::candle_wal::recover_all(root).unwrap();
-        assert!(!crate::candle_wal::is_committed(root, c));
+        assert!(!crate::candle_wal::is_committed(root, c).unwrap());
         assert_eq!(h.recovery_status()["pending_count"], 1);
         paths::READ_FAULT.with(|f| *f.borrow_mut() = None);
         crate::candle_wal::recover_all(root).unwrap();
@@ -1234,7 +1234,7 @@ fn m2_caller_actual_wal_receipt_and_torn_tail_are_read_only() {
         }
         write(&payload, &encode(&env).unwrap());
         let before = tree_bytes(t.path());
-        assert!(!crate::candle_wal::is_committed(root, c), "{mode}");
+        assert!(!crate::candle_wal::is_committed(root, c).unwrap(), "{mode}");
         crate::candle_wal::recover_all(root).unwrap();
         assert_eq!(h.recovery_status()["pending_count"], 1, "{mode}");
         assert_eq!(before, tree_bytes(t.path()), "{mode}");
@@ -1248,7 +1248,7 @@ fn m2_caller_actual_wal_receipt_and_torn_tail_are_read_only() {
     raw.extend_from_slice(b"NCW");
     write(&wal, &raw);
     let before = tree_bytes(t.path());
-    assert!(!crate::candle_wal::is_committed(root, c));
+    assert!(!crate::candle_wal::is_committed(root, c).unwrap());
     crate::candle_wal::recover_all(root).unwrap();
     assert_eq!(h.recovery_status()["pending_count"], 1);
     assert_eq!(before, tree_bytes(t.path()));
@@ -1285,7 +1285,7 @@ fn m2_caller_listing_preserves_actual_hash_and_borrowed_exclusive() {
         root,
         "candle-store/krx/D/005930.csv",
         &lease
-    ));
+    ).unwrap());
     assert_eq!(before, tree_bytes(t.path()));
     drop(lease);
     materialize(&t, 1, &logical());
@@ -1581,7 +1581,7 @@ fn review_m2_bound_fixture(t: &Temp) -> (Arc<StoreHandle>, SeriesDateLedger, Pro
     assert!(crate::candle_wal::is_committed(
         t.path().to_str().unwrap(),
         c
-    ));
+    ).unwrap());
     crate::candle_wal::recover_all(t.path().to_str().unwrap()).unwrap();
     (h, logical, receipt)
 }
@@ -3158,7 +3158,7 @@ fn mk2_new_coordinates_metadata_contention_leaves_no_duplicate_commit() {
             "mk2-v2-intent"
         )
         .unwrap());
-        assert!(crate::candle_wal::is_committed(root, c));
+        assert!(crate::candle_wal::is_committed(root, c).unwrap());
         assert_eq!(
             crate::candle_csv::read(&data.path().join(c)).unwrap().len(),
             1

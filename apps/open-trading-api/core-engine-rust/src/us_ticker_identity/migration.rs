@@ -266,7 +266,7 @@ pub(crate) async fn apply(
         checkpoint(2)?;
         ensure!(
             sha(&fs::read(&path)?) == f.after_sha256
-                && crate::candle_wal::is_committed(root, &f.coordinate),
+                && crate::candle_wal::is_committed(root, &f.coordinate)?,
             "cleanup commit not settled"
         );
     }
