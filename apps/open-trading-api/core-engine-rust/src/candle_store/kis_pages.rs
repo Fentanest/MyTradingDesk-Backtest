@@ -652,6 +652,67 @@ pub(crate) fn settle_request(root:&str,request:&crate::candle_ingestion::Ingesti
     crate::provider_bad_rows::settlement::normal_stored(root,&page.labels,&request.request_id,&task.period,Utc::now())
 }
 
+/// BT #147 r3: short W/M/Y refreshes overlap three closed weekly/monthly/yearly
+/// buckets before the last stored bucket so the existing merge basis_mismatch
+/// guard can detect a retroactive adjusted-price change. 1m includes the last
+/// stored KST date so a partially stored day is fetched again.
+const CLOSED_BUCKET_OVERLAP: usize = 3;
+
+fn shift_period_bucket_back(period: &str, start: NaiveDate, count: usize) -> Option<NaiveDate> {
+    match period {
+        "W" => Some(start - Duration::days(7 * count as i64)),
+        "M" => start.checked_sub_months(chrono::Months::new(count as u32)),
+        "Y" => start.checked_sub_months(chrono::Months::new(12 * count as u32)),
+        _ => None,
+    }
+}
+
+/// BT #147: refresh only the suffix after the last stored bar. W/M/Y require a
+/// prior full-range RangeComplete proof (per-coordinate marker or completed
+/// period_reset receiving) before earlier windows may be skipped; they start a
+/// few closed buckets before the last stored bucket so adjusted-price changes
+/// can still be compared. 1m starts on the last stored KST date. Empty and
+/// period_reset-receiving coordinates keep the full planned range.
+fn daily_cursor_start(
+    root: &str,
+    task: &UpdateTask,
+    target: &str,
+    receiving: bool,
+    period_verified: bool,
+) -> Option<String> {
+    if receiving || !matches!(task.period.as_str(), "W" | "M" | "Y" | "1m") {
+        return None;
+    }
+    if matches!(task.period.as_str(), "W" | "M" | "Y") && !period_verified {
+        return None;
+    }
+    let last = read_candles_tail(root, &task.venue, &task.period, &task.code, 1)
+        .and_then(|rows| rows.last().copied())
+        .or_else(|| {
+            read_candles(root, &task.venue, &task.period, &task.code)
+                .last()
+                .copied()
+        })?;
+    let at = DateTime::from_timestamp(last.ts, 0)?;
+    let last_date = if task.period == "1m" {
+        at.with_timezone(&crate::util::kst_offset()).date_naive()
+    } else {
+        at.date_naive()
+    };
+    let target_date = parse_target_date(target)?;
+    if task.period == "1m" {
+        Some(last_date.min(target_date).format("%Y%m%d").to_string())
+    } else {
+        let last_bucket = crate::candle_ingestion_fetch::index_bucket_start(&task.period, last_date);
+        let start_date = if target_date >= last_bucket {
+            shift_period_bucket_back(&task.period, last_bucket, CLOSED_BUCKET_OVERLAP)?
+        } else {
+            target_date
+        };
+        Some(start_date.format("%Y%m%d").to_string())
+    }
+}
+
 pub(super) async fn collect(
     state: &EngineState,
     task: &UpdateTask,
@@ -691,7 +752,13 @@ pub(super) async fn collect(
         task.catch_up.as_ref()
     };
     let coordinate = crate::candle_wal::coordinate(&state.data_root, &csv_path(&state.data_root, &task.venue, &task.period, &task.code))?;
-    super::period_reset::receiving(&state.data_root, &coordinate)?;
+    let receiving = super::period_reset::receiving(&state.data_root, &coordinate)?;
+    let period_verified = if matches!(task.period.as_str(), "W" | "M" | "Y") {
+        super::period_completion::verified(&state.data_root, &coordinate, &task.period)
+            || super::period_reset::receiving_completed(&state.data_root, &coordinate)?
+    } else {
+        false
+    };
     let id = coordinate_id(progress, task);
     if progress.coordinates[&id].kis_pages.is_none() {
         let start = plan.map(|p| p.start.replace('-', "")).unwrap_or_else(|| {
@@ -710,6 +777,12 @@ pub(super) async fn collect(
             (start, end)
         } else {
             kis_request_range(&task.period, &start, &end, target)
+        };
+        let start = if require_target {
+            daily_cursor_start(&state.data_root, task, target, receiving, period_verified)
+                .unwrap_or(start)
+        } else {
+            start
         };
         progress.coordinates.get_mut(&id).unwrap().kis_pages =
             Some(Journal::new(&task.period, &start, &end)?);
@@ -750,6 +823,17 @@ pub(super) async fn collect(
         now,
     )
     .await;
+    if let Err(error) = &result {
+        // BT #147 r3: an overlap basis violation invalidates the full-range
+        // verification marker so the next update walks the whole history again
+        // (or an operator reset/reimport rebuilds it) instead of repeating the
+        // same short failure every day.
+        if matches!(task.period.as_str(), "W" | "M" | "Y")
+            && format!("{error:#}").contains("basis_mismatch")
+        {
+            super::period_completion::invalidate_verified(&state.data_root, &coordinate)?;
+        }
+    }
     if let Some(a) = admission {
         if result.is_ok() {
             a.complete(Utc::now().timestamp())?;
@@ -1171,6 +1255,29 @@ async fn collect_pages_inner(
             || plan.is_some_and(|p| !p.stored(&state.data_root, task)))
     {
         anyhow::bail!("ls_no_data_without_proof: target_date_missing");
+    }
+    if require_target
+        && matches!(task.period.as_str(), "W" | "M" | "Y")
+        && journal.cursor.termination == Some(Termination::RangeComplete)
+        && journal.cursor.start <= expected.start
+        && !journal.pages.is_empty()
+    {
+        let proof_ids: Vec<&str> = journal
+            .pages
+            .iter()
+            .map(|page| page.provider_document_id.as_str())
+            .collect();
+        let last = proof_ids.last().copied().unwrap_or("");
+        let proof_sha = crate::candle_csv::sha(proof_ids.join(",").as_bytes());
+        super::period_completion::record_verified(
+            &state.data_root,
+            &coordinate,
+            task,
+            &journal.cursor.date(journal.cursor.start),
+            &target.replace('-', ""),
+            last,
+            &proof_sha,
+        )?;
     }
     let proof_ids = persisted_rows
         .iter()

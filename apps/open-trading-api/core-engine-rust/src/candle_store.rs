@@ -4276,11 +4276,20 @@ fn retire_kr_minute(progress: &mut UpdateProgress, id: &str) {
     state.execution_state = UpdateExecutionState::Settled;
 }
 
-// D/W/M/Y coordinates lead their minute siblings in every new campaign. The
-// frozen list is keyed, so without this stable partition `krx:CODE:1m` sorts
-// before `krx:CODE:D` and a minute backlog can delay the daily lane.
+// D and 1m legs run before W/M/Y legs so the campaign execution cap cannot
+// starve the daily/minute lane. New manifests are ordered before hashing/freeze.
+fn update_period_rank(period: &str) -> u8 {
+    if period == "D" {
+        0
+    } else if minute_ncnt(period).is_some() {
+        1
+    } else {
+        2
+    }
+}
+
 fn prioritize_daily_family(tasks: &mut [UpdateTask]) {
-    tasks.sort_by_key(|task| (minute_ncnt(&task.period).is_some(), task.key.clone()));
+    tasks.sort_by_key(|task| (update_period_rank(&task.period), task.key.clone()));
 }
 
 /// Order the frozen list, then hash that order. The denominator hash must cover
@@ -4953,7 +4962,17 @@ fn update_resume_index(tasks: &[UpdateTask], next_key: &str) -> usize {
     if next_key.is_empty() {
         return tasks.len();
     }
-    tasks.partition_point(|task| task.key.as_str() < next_key)
+    if let Some(index) = tasks.iter().position(|task| task.key == next_key) {
+        return index;
+    }
+    let next_rank = update_period_rank(next_key.rsplit(':').next().unwrap_or(""));
+    tasks
+        .iter()
+        .position(|task| {
+            let rank = update_period_rank(&task.period);
+            rank > next_rank || (rank == next_rank && task.key.as_str() >= next_key)
+        })
+        .unwrap_or(tasks.len())
 }
 
 /// D544: only a `Decision::NotExpected { proof }` D verdict is a confirmed or
@@ -5832,9 +5851,9 @@ async fn run_update_admitted<E: UpdateExecutor>(
             return Ok(progress);
         }
     } else {
-        // Retired minutes resume only after every D/W/M/Y sibling has had its
-        // turn; the frozen list puts the daily family first.
-        let minute_stage = tasks.partition_point(|task| minute_ncnt(&task.period).is_none());
+        // Retired minutes resume after D legs and before W/M/Y (or the 1m block),
+        // matching the D·1m-before-W/M/Y frozen order.
+        let minute_stage = tasks.partition_point(|task| update_period_rank(&task.period) == 0);
         let resume_carry = periods.iter().any(|period| period == "1m");
         let mut carry_resumed = false;
         if resume_carry && start_index >= minute_stage {
@@ -7934,7 +7953,7 @@ mod update_checkpoint_tests {
         )
         .await
         .unwrap();
-        assert_eq!(executor.calls, ["krx:000001:D:kis", "krx:000001:W:kis", "krx:000002:D:kis", "krx:000002:W:kis"]);
+        assert_eq!(executor.calls, ["krx:000001:D:kis", "krx:000002:D:kis", "krx:000001:W:kis", "krx:000002:W:kis"]);
         assert!(p.coverage_complete);
         assert_eq!(p.denominator.as_ref().unwrap().coordinates_count, 4);
         assert_eq!(
