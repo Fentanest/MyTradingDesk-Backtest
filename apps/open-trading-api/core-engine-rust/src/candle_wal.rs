@@ -251,17 +251,21 @@ pub(crate) fn is_pre_commit_generation_busy(error: &anyhow::Error) -> bool {
 }
 
 fn is_generation_busy(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<StoreError>()
-            .is_some_and(|e| e.kind == ErrorKind::GenerationBusy)
-    })
+    error
+        .downcast_ref::<StoreError>()
+        .is_some_and(|e| e.kind == ErrorKind::GenerationBusy)
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<StoreError>()
+                .is_some_and(|e| e.kind == ErrorKind::GenerationBusy)
+        })
 }
 
 /// Typed transient contention only: a busy parser/generation or an active
 /// in-process projection. Real damage never matches.
 pub(crate) fn is_transient_read_contention(error: &anyhow::Error) -> bool {
     is_generation_busy(error)
+        || error.downcast_ref::<TransientRecoveryPending>().is_some()
         || error
             .chain()
             .any(|cause| cause.downcast_ref::<TransientRecoveryPending>().is_some())
@@ -357,10 +361,16 @@ fn retry_store_busy<T>(
     f()
 }
 
+pub(crate) fn retry_store_busy_read<T>(
+    f: impl FnMut() -> crate::series_ledger_store::Result<T>,
+) -> crate::series_ledger_store::Result<T> {
+    retry_store_busy(true, f)
+}
+
 /// Read-only: one `ReadView` with the same bounded `[10, 20, 40]` ms busy retry
 /// the batch checker uses (summary incremental gate).
 pub(crate) fn open_read_view_with_retry(owner: &std::sync::Arc<StoreHandle>) -> Result<ReadView> {
-    Ok(retry_store_busy(true, || owner.try_read_view())?)
+    Ok(retry_store_busy_read(|| owner.try_read_view())?)
 }
 
 const VERIFIED_RECEIPT_CACHE_CAPACITY: usize = 4096;
@@ -727,7 +737,9 @@ fn check_commit_readable(path: &Path) -> Result<()> {
                     if let Some(owner) = owner {
                         let view = open_read_view_with_retry(&owner)?;
                         if view.selection() == StoreSelection::New {
-                            check_transaction_data(root, &c, &view)?;
+                            check_transaction_data_with_csv_sha_inner(
+                                root, &c, &view, file_sha, true,
+                            )?;
                         }
                     }
                 }
@@ -2240,9 +2252,14 @@ pub(crate) fn replacement_receipt(
 /// binding. A receipt filename or a previously stored row alone is insufficient.
 pub(crate) fn normal_row_settlement(root: &str, path: &Path, proof: &str) -> Result<Option<(String,Option<String>)>> {
     let c=coordinate(root,path)?;
-    anyhow::ensure!(readable(path), "recovery_conflict: isolated correction");
+    if let Err(error)=check_commit_readable(path) {
+        if is_generation_busy(&error) {
+            return Err(error);
+        }
+        return Err(error.context("recovery_conflict: isolated correction"));
+    }
     let owner=StoreHandle::for_registered_root(Path::new(root))?;
-    let view=owner.try_read_view()?;
+    let view=open_read_view_with_retry(&owner)?;
     let mut records=Vec::new();
     if view.selection()==StoreSelection::New {
         let mut frames=frames::Frames::open(&wal_path(root,&c),&view)?;
@@ -3898,6 +3915,95 @@ mod tests {
             "{io_error:#}"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bt142_normal_row_settlement_and_check_commit_readable_retry_transient_busy_and_preserve_held_busy() {
+        type Release = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+        let hold_parser = |owner: &std::sync::Arc<StoreHandle>,
+                           timeout_ms: u64|
+         -> (Release, std::thread::JoinHandle<()>) {
+            let owner = owner.clone();
+            let release: Release = Default::default();
+            let held = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let thread = std::thread::spawn({
+                let (release, held) = (release.clone(), held.clone());
+                move || {
+                    let _parse = owner.parse.lock().unwrap();
+                    held.wait();
+                    let (flag, cvar) = &*release;
+                    let _ = cvar
+                        .wait_timeout_while(
+                            flag.lock().unwrap(),
+                            std::time::Duration::from_millis(timeout_ms),
+                            |released| !*released,
+                        )
+                        .unwrap();
+                }
+            });
+            held.wait();
+            (release, thread)
+        };
+
+        // check_commit_readable: root cache warm, page cache cold -> metadata
+        // entry decode retries transient busy and preserves held busy.
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let missing = Path::new(&root).join("candle-store/krx/D/005930.csv");
+        drop(owner.try_read_view().unwrap());
+        *owner.page_cache.lock().unwrap() =
+            crate::series_ledger_store::reader::DecodeCache::new();
+        let (_release, thread) = hold_parser(&owner, 15);
+        assert!(check_commit_readable(&missing).is_ok());
+        thread.join().unwrap();
+
+        *owner.page_cache.lock().unwrap() =
+            crate::series_ledger_store::reader::DecodeCache::new();
+        let (release, thread) = hold_parser(&owner, 10_000);
+        let started = Instant::now();
+        let error = check_commit_readable(&missing).unwrap_err();
+        let waited = started.elapsed();
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        thread.join().unwrap();
+        assert!(is_generation_busy(&error), "{error:#}");
+        assert!(!format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+        assert!(waited >= std::time::Duration::from_millis(70), "{waited:?}");
+        assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
+
+        // normal_row_settlement: cold root view retries transient parser busy,
+        // and held busy surfaces as GenerationBusy, not recovery_conflict.
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = series(&root);
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        let proof = rows[0].proof_id.clone();
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows).unwrap();
+        }
+
+        *owner.root_cache.lock().unwrap() = None;
+        let (_release, thread) = hold_parser(&owner, 15);
+        let settled = normal_row_settlement(&root, &path, &proof);
+        thread.join().unwrap();
+        assert!(
+            matches!(settled, Ok(Some(_))),
+            "transient parser busy must settle: {settled:?}"
+        );
+
+        *owner.root_cache.lock().unwrap() = None;
+        let (release, thread) = hold_parser(&owner, 10_000);
+        let started = Instant::now();
+        let error = normal_row_settlement(&root, &path, &proof).unwrap_err();
+        let waited = started.elapsed();
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        thread.join().unwrap();
+        assert!(is_generation_busy(&error), "{error:#}");
+        assert!(!format!("{error:#}").contains("recovery_conflict"), "{error:#}");
+        assert!(waited >= std::time::Duration::from_millis(70), "{waited:?}");
+        assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
     }
 
     #[test]

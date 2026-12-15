@@ -64,6 +64,7 @@ rust_decimal = { version = "1.43.0", default-features = false, features = ["std"
 [dev-dependencies]
 # `start_paused` 가상 시계 — LS 페이스 게이트(1.1초/콜) 테스트가 실시간을 자지 않게 한다.
 tokio = { version = "1.36", features = ["full", "test-util"] }
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 lto = "thin"

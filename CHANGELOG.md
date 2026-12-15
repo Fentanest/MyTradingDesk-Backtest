@@ -1,3 +1,7 @@
+## 미출고 — BT #142 수집 상태 조회 GenerationBusy 유한 재시도·fail-closed 정합 (2026-12-15)
+
+- Claude: 수집 상태 HTTP 조회의 일시 `GenerationBusy`(parser 점유)를 `[10, 20, 40]`ms 단일 정본으로 흡수하고 지속 점유는 fail-closed로 유지했다. `provider-bad-rows` summary의 `entry_witness`(`metadata_entry_scan`)와 list/detail/neighbors, `ingestion/expected-coordinates` deep 조회(`try_read_view`·`coordinate`·`check_readable` 분류), `candle_wal::check_commit_readable`·`normal_row_settlement`, `candle_trash::inventory_for_symbols`, `candle_due::is_generation_busy`를 체인 전체 `GenerationBusy` 검사와 유한 재시도로 통일했으며, 지속 점유는 cold 503/`storage_unavailable` unavailable로 응답하고 실제 손상·고착 `recovery_pending`은 그대로 노출한다.
+
 ## 미출고 — BT #81 R4 위험 한도·공유 현금 화면 (2026-12-15)
 
 - Claude: 전략 편집기에 포트폴리오 위험 한도 4종(최대 동시 보유·일일 손실·누적 낙폭·최소 현금 유보, 기본 꺼짐)·변동성 목표 스케일링·`atr_risk` 진입 크기 입력을 더하고, 백테스트 화면에 `shared_cash`(다중 종목 기본, 명시 선택·저장 복원은 존중)와 서킷브레이커·위험 발동 요약(`portfolio_risk_summary`, 위험 규칙을 켠 실행만)을 표시한다.

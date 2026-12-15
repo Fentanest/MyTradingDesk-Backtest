@@ -2686,3 +2686,204 @@ fn bt129_last_full_verified_at_includes_snapshot_time() {
     let renewed = summary_for_http(&env.root, &env.filter, t3).unwrap();
     assert_eq!(renewed["last_full_verified_at"], time(t2));
 }
+
+// ---- BT #142: transient GenerationBusy retry and fail-closed on HTTP/state reads ----
+
+struct Bt142Env {
+    _fixture: Box<dyn std::any::Any>,
+    owner: std::sync::Arc<crate::series_ledger_store::StoreHandle>,
+    root: String,
+    now: DateTime<Utc>,
+    item_id: String,
+}
+
+fn bt142_env() -> Bt142Env {
+    let (fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    initialize(&root);
+    let now = bt129_now();
+    let obs = l9_us_bad_observation(&root, "AAPL", "2026-09-02");
+    let item = record(&root, obs.clone(), now).unwrap();
+    let csv_path = canonical_path(&root, &obs).unwrap();
+    let day = NaiveDate::from_ymd_opt(2026, 9, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    let rows = vec![crate::candle_csv::Row::legacy(crate::candle::Candle::new(
+        day, 100.0, 101.0, 99.0, 100.0, 10.0,
+    ))];
+    {
+        let permit = owner.try_new_write().unwrap();
+        let lock = crate::backfill_util::file_lock(&csv_path);
+        let _csv = lock.try_lock().unwrap();
+        crate::candle_wal::commit_new(&permit, &root, &csv_path, &rows).unwrap();
+    }
+    Bt142Env {
+        _fixture: Box::new(fixture),
+        owner,
+        root,
+        now,
+        item_id: item.id,
+    }
+}
+
+type Bt142Release = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+fn bt142_hold_parser(
+    owner: &std::sync::Arc<crate::series_ledger_store::StoreHandle>,
+    timeout_ms: u64,
+) -> (Bt142Release, std::thread::JoinHandle<()>) {
+    let owner = owner.clone();
+    let release: Bt142Release = Default::default();
+    let held = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let thread = std::thread::spawn({
+        let (release, held) = (release.clone(), held.clone());
+        move || {
+            let _parse = owner.parse.lock().unwrap();
+            held.wait();
+            let (flag, cvar) = &*release;
+            let _ = cvar
+                .wait_timeout_while(
+                    flag.lock().unwrap(),
+                    std::time::Duration::from_millis(timeout_ms),
+                    |released| !*released,
+                )
+                .unwrap();
+        }
+    });
+    held.wait();
+    (release, thread)
+}
+
+fn bt142_state(root: &str) -> std::sync::Arc<crate::state::EngineState> {
+    std::sync::Arc::new(crate::state::EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: None,
+        candle_ingestion: std::sync::Arc::new(
+            crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+        ),
+        data_root: root.to_string(),
+        gateway_internal_url: String::new(),
+        backtest_jobs: crate::backtester::JobStore::new(),
+    })
+}
+
+fn bt142_clear_read_caches(owner: &std::sync::Arc<crate::series_ledger_store::StoreHandle>) {
+    *owner.root_cache.lock().unwrap() = None;
+    *owner.page_cache.lock().unwrap() = crate::series_ledger_store::reader::DecodeCache::new();
+}
+
+fn bt142_warm_root_clear_pages(owner: &std::sync::Arc<crate::series_ledger_store::StoreHandle>) {
+    drop(owner.try_read_view().unwrap());
+    *owner.page_cache.lock().unwrap() = crate::series_ledger_store::reader::DecodeCache::new();
+}
+
+fn bt142_app(root: &str) -> axum::Router {
+    routes::<()>(bt142_state(root))
+}
+
+async fn bt142_send(app: axum::Router, uri: &str) -> (axum::http::StatusCode, Value) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .uri(uri)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bt142_summary_http_absorbs_transient_entry_witness_busy_and_fails_closed_when_held() {
+    use axum::http::StatusCode;
+    let uri = "/internal/candles/provider-bad-rows/summary?market=us";
+
+    // (a) root cache warm + page cache cold, transient parser hold < backoff:
+    // open_read_view_with_retry passes through and entry_witness retries to 200.
+    let env = bt142_env();
+    load_cached_incremental(
+        &env.root,
+        stamp_now_unix_secs(&env.root),
+        env.now,
+        true,
+    )
+    .unwrap();
+    bt142_warm_root_clear_pages(&env.owner);
+    let app = bt142_app(&env.root);
+    let (_release, thread) = bt142_hold_parser(&env.owner, 15);
+    let (status, body) = bt142_send(app, uri).await;
+    thread.join().unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["unhandled_count"], 1, "{body}");
+
+    // (b) cold request with parser held beyond the backoff: fail closed 503
+    // (never 500), with a retryable badrow_state_unavailable error.
+    let env = bt142_env();
+    bt142_warm_root_clear_pages(&env.owner);
+    let app = bt142_app(&env.root);
+    let (release, thread) = bt142_hold_parser(&env.owner, 10_000);
+    let (status, body) = bt142_send(app, uri).await;
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    thread.join().unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "badrow_state_unavailable", "{body}");
+    assert_eq!(body["error"]["resumable"], true, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bt142_list_detail_neighbors_http_absorb_transient_busy_and_fail_closed_when_held() {
+    use axum::http::StatusCode;
+
+    for route in ["list", "detail", "neighbors"] {
+        // (a) transient parser occupancy is absorbed into 200.
+        let env = bt142_env();
+        let uri = match route {
+            "list" => "/internal/candles/provider-bad-rows?market=us".to_string(),
+            "detail" => format!("/internal/candles/provider-bad-rows/{}", env.item_id),
+            _ => format!(
+                "/internal/candles/provider-bad-rows/{}/neighbors",
+                env.item_id
+            ),
+        };
+        load_cached(&env.root).unwrap();
+        bt142_clear_read_caches(&env.owner);
+        let app = bt142_app(&env.root);
+        let (_release, thread) = bt142_hold_parser(&env.owner, 15);
+        let (status, body) = bt142_send(app, &uri).await;
+        thread.join().unwrap();
+        assert_eq!(status, StatusCode::OK, "{route}: {body}");
+
+        // (b) persistent parser occupancy fails closed into 503.
+        let env = bt142_env();
+        let uri = match route {
+            "list" => "/internal/candles/provider-bad-rows?market=us".to_string(),
+            "detail" => format!("/internal/candles/provider-bad-rows/{}", env.item_id),
+            _ => format!(
+                "/internal/candles/provider-bad-rows/{}/neighbors",
+                env.item_id
+            ),
+        };
+        load_cached(&env.root).unwrap();
+        bt142_clear_read_caches(&env.owner);
+        let app = bt142_app(&env.root);
+        let (release, thread) = bt142_hold_parser(&env.owner, 10_000);
+        let (status, body) = bt142_send(app, &uri).await;
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        thread.join().unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{route}: {body}");
+        assert_eq!(
+            body["error"]["code"], "badrow_state_unavailable",
+            "{route}: {body}"
+        );
+        assert_eq!(body["error"]["resumable"], true, "{route}: {body}");
+    }
+}
