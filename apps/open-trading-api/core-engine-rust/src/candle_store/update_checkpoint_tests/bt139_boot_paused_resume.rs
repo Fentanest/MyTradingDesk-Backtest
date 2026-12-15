@@ -223,6 +223,97 @@ async fn bt139_resumer_does_not_reload_update_checkpoint_on_collection_events() 
 }
 
 #[tokio::test]
+async fn bt139_expired_supersede_skips_when_update_is_already_running() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt139-cas");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let crashed = crashed_today(&root).await;
+    let later = (fire() + Duration::days(1)).and_hms_opt(20, 11, 0).unwrap();
+    // A scheduled fire / manual run holds the gate.
+    assert!(UPDATE_RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+    {
+        let _held = ManualUpdateGuard(&UPDATE_RUNNING);
+        assert!(prepare_interrupted_update_resume(&root, later).is_none());
+        let saved = parallel_update::load(&root).unwrap();
+        assert!(saved.running, "the running campaign's checkpoint is untouched");
+        assert_eq!(saved.stopped_because, "");
+        assert_eq!(saved.campaign_id, crashed.campaign_id);
+        assert!(update_is_running(), "the helper must not release a gate it did not take");
+    }
+    // Free gate: the expired checkpoint is handed to the next fire.
+    assert!(prepare_interrupted_update_resume(&root, later).is_none());
+    assert_eq!(parallel_update::load(&root).unwrap().stopped_because, "superseded:next_scheduled_fire");
+    assert!(!update_is_running(), "the helper releases the gate it took");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt139_running_backfill_immediate_error_does_not_spin_resumer() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt139-spin");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    // No master/targets: the run fails at once and leaves `running` set.
+    save_progress(&root, &BackfillProgress {
+        running: true,
+        paused_resume_pending: false,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        started_at: "2026-09-04T00:00:00Z".into(),
+        ..Default::default()
+    });
+    let spawns = &BT139_BACKFILL_RESUME_SPAWNS;
+    let before = spawns.load(Ordering::SeqCst);
+    spawn_paused_backfill_resumer_with_clock(state.clone(), || kst(21, 0));
+    let idle = || async {
+        tokio::time::timeout(StdDuration::from_secs(5), async {
+            while is_running() {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the failed backfill ended");
+    };
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        while spawns.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the boot attempt ran");
+    idle().await;
+    assert_eq!(spawns.load(Ordering::SeqCst), before + 1);
+
+    let changed = collection_gate::changed(&root);
+    for _ in 0..10 {
+        changed.notify_waiters();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    assert_eq!(spawns.load(Ordering::SeqCst), before + 1, "no self-sustained respawn");
+
+    collection_gate::control(&root, "drain").unwrap();
+    changed.notify_waiters();
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    collection_gate::control(&root, "resume").unwrap();
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        while spawns.load(Ordering::SeqCst) < before + 2 {
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("one attempt after the pause -> resume transition");
+    idle().await;
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    assert_eq!(spawns.load(Ordering::SeqCst), before + 2);
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn bt139_resumer_supersedes_expired_running_update_instead_of_resuming() {
     let _serial = crate::test_update_gate::kr().await;
     let root_dir = temp_data_root("bt139-expired");

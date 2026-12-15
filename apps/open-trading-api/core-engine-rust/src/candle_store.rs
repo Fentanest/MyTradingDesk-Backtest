@@ -6040,6 +6040,12 @@ fn prepare_interrupted_update_resume(
     data_root: &str,
     kst_now: chrono::NaiveDateTime,
 ) -> Option<(Vec<String>, Vec<String>, u64)> {
+    // A scheduled fire or manual run that already holds the gate owns the checkpoint
+    // (its own stale-running path hands over); never supersede underneath it.
+    UPDATE_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .ok()?;
+    let _guard = ManualUpdateGuard(&UPDATE_RUNNING);
     #[cfg(test)]
     BT139_INTERRUPTED_UPDATE_LOADS.fetch_add(1, Ordering::SeqCst);
     let progress = parallel_update::load(data_root).ok()?;
@@ -6106,7 +6112,20 @@ async fn resume_interrupted_update_if_due_async(
     }
 }
 
+#[cfg(test)]
+static BT139_BACKFILL_RESUME_SPAWNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
 fn resume_paused_backfill_if_due(state: &Arc<EngineState>) -> bool {
+    resume_paused_backfill_if_due_mode(state, true)
+}
+
+/// `include_running`: also continue a checkpoint that merely says `running` (a run a
+/// restart that booted paused never continued). That is attempted only at start and
+/// on a pause -> resume transition; a run that fails at once leaves `running` set and
+/// would otherwise be re-spawned by its own `changed` wake-up forever.
+fn resume_paused_backfill_if_due_mode(state: &Arc<EngineState>, include_running: bool) -> bool {
     if collection_gate::paused(&state.data_root)
         || collection_gate::is_shutting_down(&state.data_root)
         || is_running()
@@ -6114,12 +6133,11 @@ fn resume_paused_backfill_if_due(state: &Arc<EngineState>) -> bool {
         return false;
     }
     let progress = current_progress(&state.data_root);
-    // No worker runs here, so a disk `running` checkpoint is a run that a restart
-    // (booted collectors-paused) never continued (BT #139).
-    if !(progress.paused_resume_pending || progress.running) {
+    let resume_running = include_running && progress.running;
+    if !(progress.paused_resume_pending || resume_running) {
         return false;
     }
-    let (venues, periods) = if progress.running {
+    let (venues, periods) = if resume_running {
         (
             if progress.venues.is_empty() { parse_venues("krx,nxt") } else { progress.venues.clone() },
             if progress.periods.is_empty() { parse_periods_arg(None) } else { progress.periods.clone() },
@@ -6129,13 +6147,18 @@ fn resume_paused_backfill_if_due(state: &Arc<EngineState>) -> bool {
     } else {
         (progress.venues.clone(), progress.periods.clone())
     };
-    spawn_backfill(
+    let started = spawn_backfill(
         state.clone(),
         venues,
         periods,
         resumed_backfill_throttle_ms(progress.throttle_ms),
         false,
-    )
+    );
+    #[cfg(test)]
+    if started {
+        BT139_BACKFILL_RESUME_SPAWNS.fetch_add(1, Ordering::SeqCst);
+    }
+    started
 }
 
 fn spawn_paused_backfill_resumer(state: Arc<EngineState>) {
@@ -6153,7 +6176,7 @@ where
         // The update checkpoint is read once at start and once per pause -> resume
         // transition, never on ordinary collection events (slot/writer drops) or
         // poll ticks: it is a very large file.
-        let mut check_update_on_unpaused = true;
+        let mut check_interrupted_on_unpaused = true;
         loop {
             if collection_gate::is_shutting_down(&state.data_root) {
                 return;
@@ -6163,18 +6186,20 @@ where
             let notified = changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let mut check_interrupted = false;
             if collection_gate::paused(&state.data_root) {
-                check_update_on_unpaused = true;
-            } else if check_update_on_unpaused {
-                check_update_on_unpaused = false;
+                check_interrupted_on_unpaused = true;
+            } else if check_interrupted_on_unpaused {
+                check_interrupted_on_unpaused = false;
+                check_interrupted = true;
                 if resume_interrupted_update_if_due_async(&state, kst_now()).await {
                     tracing::info!("candle daily update: collectors resumed; continuing the interrupted update");
                 }
                 if collection_gate::paused(&state.data_root) {
-                    check_update_on_unpaused = true;
+                    check_interrupted_on_unpaused = true;
                 }
             }
-            if resume_paused_backfill_if_due(&state) {
+            if resume_paused_backfill_if_due_mode(&state, check_interrupted) {
                 tracing::info!("candle backfill: collectors resumed; continuing the paused backfill");
             }
             tokio::select! {
