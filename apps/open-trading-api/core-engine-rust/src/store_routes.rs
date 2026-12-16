@@ -171,7 +171,7 @@ pub(crate) async fn historical_candles_read(
         })?;
         let snapshot = crate::historical_reader::HistoricalReadSnapshot::new(authority);
         let mut reader_error = None;
-        let loaded = state.historical_candles.load_required(
+        let loaded = state.historical_candles.load_required_http(
             &state.data_root,
             key.clone(),
             "history-api:raw",
@@ -179,7 +179,7 @@ pub(crate) async fn historical_candles_read(
             required_end_ts,
             &snapshot,
             || {
-                crate::historical_reader::read_required(
+                crate::historical_reader::read_required_http(
                     &state.data_root,
                     key,
                     required_start_ts,
@@ -1747,7 +1747,7 @@ fn load_domestic_store_proven(
     let view = format!("desk:{venue}:{timeframe}:tail={tail_rows:?}");
     state
         .historical_candles
-        .load_required(
+        .load_required_http(
             &state.data_root,
             key.clone(),
             &view,
@@ -1755,7 +1755,7 @@ fn load_domestic_store_proven(
             required_end_ts,
             snapshot,
             || {
-                crate::historical_reader::read_required(
+                crate::historical_reader::read_required_http(
                     &state.data_root,
                     key,
                     None,

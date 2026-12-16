@@ -794,6 +794,41 @@ pub(crate) fn check_readable(path: &Path) -> Result<()> {
     check_readable_with_csv_sha(path, file_sha)
 }
 
+fn check_readable_once_with_csv_sha(
+    root: &str,
+    c: &str,
+    csv_sha: &mut impl FnMut(&Path) -> Result<Option<String>>,
+) -> Result<()> {
+    if let Some(owner) = read_owner(root, c)? {
+        check_transaction_data_with_csv_sha_inner(
+            root,
+            c,
+            &owner.try_read_view()?,
+            csv_sha,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+/// Single quick readability attempt with no internal active-commit wait and
+/// no internal bounded backoff. Callers with an outer retry budget use this so
+/// waiting happens once (on the caller's completion signal / shutdown / limit)
+/// instead of nesting the 2s inner wait inside every outer attempt.
+pub(crate) fn check_readable_quick(path: &Path) -> Result<()> {
+    if let Some(store) = path
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "candle-store"))
+    {
+        if let Some(root) = store.parent().and_then(Path::to_str) {
+            let c = coordinate(root, path)?;
+            let mut csv_sha = file_sha;
+            check_readable_once_with_csv_sha(root, &c, &mut csv_sha)?;
+        }
+    }
+    Ok(())
+}
+
 /// A reader with a verified CSV generation can supply its exact image hash.
 /// WAL and ledger evidence are still read and checked against that image.
 pub(crate) fn check_readable_with_csv_sha(
@@ -807,18 +842,7 @@ pub(crate) fn check_readable_with_csv_sha(
         if let Some(root) = store.parent().and_then(Path::to_str) {
             let c = coordinate(root, path)?;
             let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            let mut attempt = || -> Result<()> {
-                if let Some(owner) = read_owner(root, &c)? {
-                    check_transaction_data_with_csv_sha_inner(
-                        root,
-                        &c,
-                        &owner.try_read_view()?,
-                        &mut csv_sha,
-                        false,
-                    )?;
-                }
-                Ok(())
-            };
+            let mut attempt = || check_readable_once_with_csv_sha(root, &c, &mut csv_sha);
             retry_transient_read_contention(|| {
                 let result = attempt();
                 let pending = result.as_ref().err().is_some_and(|error| {
@@ -834,10 +858,22 @@ pub(crate) fn check_readable_with_csv_sha(
                 // following commit cannot slip into a polling gap). Anything
                 // still transient goes through the single bounded backoff.
                 if let Ok(owner) = StoreHandle::for_registered_root(Path::new(root)) {
-                    owner.wait_active_commit_clear(
-                        &c,
-                        wait_deadline.saturating_duration_since(std::time::Instant::now()),
-                    );
+                    loop {
+                        if crate::candle_store::collection_gate::is_shutting_down(root) {
+                            break;
+                        }
+                        let remaining =
+                            wait_deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        if owner.wait_active_commit_clear(
+                            &c,
+                            remaining.min(std::time::Duration::from_millis(10)),
+                        ) {
+                            break;
+                        }
+                    }
                 }
                 attempt()
             })?;
@@ -6845,7 +6881,12 @@ mod bt122_historical_reader_tests {
             // Warm cache hit: succeeds while the parser is held (BT #122 r2).
             assert!(!read_required(&root, key("BT1223"), None, None, &NoSink).unwrap().is_empty());
             // Cache miss: persistent parser occupation is TransientBusy.
-            match read_required(&root, key("BT1223C"), None, None, &NoSink) {
+            let result = crate::historical_reader::with_retry_limits(
+                std::time::Duration::from_millis(300),
+                std::time::Duration::from_millis(150),
+                || read_required(&root, key("BT1223C"), None, None, &NoSink),
+            );
+            match result {
                 Err(error @ HistoricalReadError::TransientBusy { .. }) => {
                     assert!(!error.to_string().contains("recovery_conflict"), "{error}");
                     assert!(!error.to_string().contains("invalid candle-store row"), "{error}");
@@ -6864,6 +6905,114 @@ mod bt122_historical_reader_tests {
             other => panic!("expected InvalidStore, got {other:?}"),
         }
         std::fs::write(&wal, original).unwrap();
+    }
+
+    #[test]
+    fn bt122_historical_reader_retry_limit_surfaces_transient_busy() {
+        use std::time::{Duration, Instant};
+        assert_eq!(
+            crate::historical_reader::TRANSIENT_READ_RETRY_LIMIT_INTERNAL,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            crate::historical_reader::TRANSIENT_READ_RETRY_LIMIT_HTTP,
+            Duration::from_secs(20)
+        );
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let warm = key("BT1226").store_path(&root).unwrap();
+        merge_retrying(&owner, &root, &warm, 0);
+        let cold = key("BT1226C").store_path(&root).unwrap();
+        merge_retrying(&owner, &root, &cold, 0);
+        read_required(&root, key("BT1226"), None, None, &NoSink).unwrap();
+        let _parser = owner.parse.lock().unwrap();
+        let (internal_limit, http_limit) = (Duration::from_millis(500), Duration::from_millis(120));
+        crate::historical_reader::with_retry_limits(internal_limit, http_limit, || {
+            let started = Instant::now();
+            match read_required(&root, key("BT1226C"), None, None, &NoSink) {
+                Err(error @ HistoricalReadError::TransientBusy { .. }) => {
+                    assert!(!error.to_string().contains("recovery_conflict"), "{error}");
+                }
+                other => panic!("expected TransientBusy after internal limit, got {other:?}"),
+            }
+            let internal_elapsed = started.elapsed();
+            assert!(
+                internal_elapsed >= Duration::from_millis(420),
+                "internal path did not use its injected 500ms limit: {internal_elapsed:?}"
+            );
+            let started = Instant::now();
+            match crate::historical_reader::read_required_http(
+                &root,
+                key("BT1226C"),
+                None,
+                None,
+                &NoSink,
+            ) {
+                Err(error @ HistoricalReadError::TransientBusy { .. }) => {
+                    assert!(!error.to_string().contains("recovery_conflict"), "{error}");
+                }
+                other => panic!("expected TransientBusy after HTTP limit, got {other:?}"),
+            }
+            let http_elapsed = started.elapsed();
+            assert!(
+                Duration::from_millis(80) <= http_elapsed && http_elapsed < Duration::from_millis(380),
+                "HTTP path did not use its injected 120ms limit: {http_elapsed:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn bt122_historical_reader_quick_check_does_not_block_on_inner_wait() {
+        use std::time::{Duration, Instant};
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = key("BT1228").store_path(&root).unwrap();
+        merge_retrying(&owner, &root, &path, 0);
+        let c = super::coordinate(&root, &path).unwrap();
+        owner.set_projection_pending(&c, Some("projection_incomplete"));
+        let guard = owner.begin_active_commit(&c);
+        let started = Instant::now();
+        let result = crate::historical_reader::with_retry_limits(
+            Duration::from_millis(220),
+            Duration::from_millis(120),
+            || read_required(&root, key("BT1228"), None, None, &NoSink),
+        );
+        let elapsed = started.elapsed();
+        drop(guard);
+        owner.set_projection_pending(&c, None);
+        assert!(matches!(result, Err(HistoricalReadError::TransientBusy { .. })), "{result:?}");
+        assert!(
+            elapsed >= Duration::from_millis(180) && elapsed < Duration::from_millis(900),
+            "quick check must honor the outer limit instead of waiting the 2s inner wait: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn bt122_historical_reader_shutdown_ends_retry_wait_promptly() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let warm = key("BT1227").store_path(&root).unwrap();
+        merge_retrying(&owner, &root, &warm, 0);
+        let cold = key("BT1227C").store_path(&root).unwrap();
+        merge_retrying(&owner, &root, &cold, 0);
+        read_required(&root, key("BT1227"), None, None, &NoSink).unwrap();
+        let _parser = owner.parse.lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_root = root.clone();
+        let reader = std::thread::spawn(move || {
+            let result = read_required(&reader_root, key("BT1227C"), None, None, &NoSink);
+            let _ = sender.send(result);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let started = std::time::Instant::now();
+        crate::candle_store::collection_gate::begin_shutdown(&root);
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("shutdown must interrupt the transient retry wait");
+        reader.join().unwrap();
+        assert!(matches!(result, Err(HistoricalReadError::TransientBusy { .. })), "{result:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "shutdown wait took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

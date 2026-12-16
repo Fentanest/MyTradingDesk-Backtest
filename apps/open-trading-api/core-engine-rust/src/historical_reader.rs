@@ -478,7 +478,7 @@ impl HistoricalCandleCache {
         snapshot: &HistoricalReadSnapshot,
         loader: impl FnOnce() -> Result<Vec<Candle>, String>,
     ) -> Result<crate::candle_cache_budget::PinnedCandles, HistoricalCacheLoadError> {
-        self.load_required_with_generation(
+        self.load_required_with_generation_scope(
             data_root,
             physical,
             view,
@@ -486,6 +486,32 @@ impl HistoricalCandleCache {
             required_end_ts,
             snapshot,
             loader,
+            ReadRetryScope::Internal,
+        )
+        .map(|(candles, _)| candles)
+    }
+
+    /// HTTP route variant using the gateway-safe retry budget (`20s`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_required_http(
+        &self,
+        data_root: &str,
+        physical: HistoricalKey,
+        view: &str,
+        required_start_ts: Option<i64>,
+        required_end_ts: Option<i64>,
+        snapshot: &HistoricalReadSnapshot,
+        loader: impl FnOnce() -> Result<Vec<Candle>, String>,
+    ) -> Result<crate::candle_cache_budget::PinnedCandles, HistoricalCacheLoadError> {
+        self.load_required_with_generation_scope(
+            data_root,
+            physical,
+            view,
+            required_start_ts,
+            required_end_ts,
+            snapshot,
+            loader,
+            ReadRetryScope::Http,
         )
         .map(|(candles, _)| candles)
     }
@@ -511,6 +537,36 @@ impl HistoricalCandleCache {
         ),
         HistoricalCacheLoadError,
     > {
+        self.load_required_with_generation_scope(
+            data_root,
+            physical,
+            view,
+            required_start_ts,
+            required_end_ts,
+            snapshot,
+            loader,
+            ReadRetryScope::Internal,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_required_with_generation_scope(
+        &self,
+        data_root: &str,
+        physical: HistoricalKey,
+        view: &str,
+        required_start_ts: Option<i64>,
+        required_end_ts: Option<i64>,
+        snapshot: &HistoricalReadSnapshot,
+        loader: impl FnOnce() -> Result<Vec<Candle>, String>,
+        scope: ReadRetryScope,
+    ) -> Result<
+        (
+            crate::candle_cache_budget::PinnedCandles,
+            HistoricalGeneration,
+        ),
+        HistoricalCacheLoadError,
+    > {
         crate::candle_trash::require_visible(data_root, physical.asset.as_str(), &physical.symbol)
             .map_err(HistoricalCacheLoadError::Source)?;
         let cache_key = HistoricalCacheKey {
@@ -522,8 +578,10 @@ impl HistoricalCandleCache {
             .map_err(|error| HistoricalCacheLoadError::Source(error.to_string()))?;
         let c = crate::candle_wal::coordinate(data_root, &path)
             .map_err(|e| HistoricalCacheLoadError::Source(e.to_string()))?;
-        crate::candle_wal::check_recovery_state(data_root, &c)
-            .map_err(|e| HistoricalCacheLoadError::Source(e.to_string()))?;
+        retry_transient_read(data_root, &path, scope, || {
+            crate::candle_wal::check_recovery_state(data_root, &c)
+        })
+        .map_err(|e| HistoricalCacheLoadError::Source(e.to_string()))?;
         let before = HistoricalStoreProof::capture(data_root, &physical, snapshot);
         let indexed = self.inner.lock().unwrap().entries.get(&cache_key).cloned();
         if let Ok(proof) = &before {
@@ -807,6 +865,26 @@ pub fn read_required(
         required_end_ts,
         Some(sink),
         false,
+        ReadRetryScope::Internal,
+    )
+}
+
+/// HTTP route variant using the gateway-safe retry budget (`20s`).
+pub(crate) fn read_required_http(
+    data_root: &str,
+    key: HistoricalKey,
+    required_start_ts: Option<i64>,
+    required_end_ts: Option<i64>,
+    sink: &dyn BackfillSink,
+) -> Result<Vec<Candle>, HistoricalReadError> {
+    read_required_inner(
+        data_root,
+        key,
+        required_start_ts,
+        required_end_ts,
+        Some(sink),
+        false,
+        ReadRetryScope::Http,
     )
 }
 
@@ -817,7 +895,15 @@ pub(crate) fn read_required_verified(
     key: HistoricalKey,
     sink: &dyn BackfillSink,
 ) -> Result<Vec<Candle>, HistoricalReadError> {
-    read_required_inner(data_root, key, None, None, Some(sink), true)
+    read_required_inner(
+        data_root,
+        key,
+        None,
+        None,
+        Some(sink),
+        true,
+        ReadRetryScope::Internal,
+    )
 }
 
 /// Read-only optional input: only an actual missing/empty file is None. The
@@ -825,10 +911,206 @@ pub(crate) fn read_required_verified(
 pub(crate) fn read_optional(
     data_root: &str, key: HistoricalKey, verify_v2_codec: bool,
 ) -> Result<Option<Vec<Candle>>, HistoricalReadError> {
-    match read_required_inner(data_root, key, None, None, None, verify_v2_codec) {
+    match read_required_inner(
+        data_root,
+        key,
+        None,
+        None,
+        None,
+        verify_v2_codec,
+        ReadRetryScope::Internal,
+    ) {
         Ok(rows) => Ok(Some(rows)),
         Err(HistoricalReadError::StoreMiss(_)) => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+/// Internal reads (backtest, benchmark, data loader) may wait up to 30s.
+/// Under load 30+ a single active commit was observed lasting up to ~6.3s
+/// and a whole contended read up to ~8.4s; failing committed history as
+/// `TransientBusy` is worse than waiting, while waiting holds no locks and
+/// aborts immediately on shutdown.
+pub(crate) const TRANSIENT_READ_RETRY_LIMIT_INTERNAL: std::time::Duration =
+    std::time::Duration::from_secs(30);
+/// HTTP reads must return before api-gateway's 30s proxy timeout (otherwise
+/// the retryable 503 turns into a 502). 20s leaves margin and still covers
+/// the observed ~8.4s contended read.
+pub(crate) const TRANSIENT_READ_RETRY_LIMIT_HTTP: std::time::Duration =
+    std::time::Duration::from_secs(20);
+const TRANSIENT_READ_BACKOFF_MIN: std::time::Duration =
+    std::time::Duration::from_millis(10);
+const TRANSIENT_READ_BACKOFF_MAX: std::time::Duration =
+    std::time::Duration::from_millis(200);
+const TRANSIENT_READ_SHUTDOWN_POLL: std::time::Duration =
+    std::time::Duration::from_millis(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadRetryScope {
+    Internal,
+    Http,
+}
+
+impl ReadRetryScope {
+    fn index(self) -> usize {
+        match self {
+            Self::Internal => 0,
+            Self::Http => 1,
+        }
+    }
+
+    const fn base_limit(self) -> std::time::Duration {
+        match self {
+            Self::Internal => TRANSIENT_READ_RETRY_LIMIT_INTERNAL,
+            Self::Http => TRANSIENT_READ_RETRY_LIMIT_HTTP,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static INJECTED_RETRY_LIMITS: std::cell::Cell<Option<[std::time::Duration; 2]>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn retry_limit(scope: ReadRetryScope) -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(limits) = INJECTED_RETRY_LIMITS.with(std::cell::Cell::get) {
+        return limits[scope.index()];
+    }
+    scope.base_limit()
+}
+
+/// Test-only short limit injection per read path so limit tests never wait
+/// the production 30s/20s budgets.
+#[cfg(test)]
+pub(crate) fn with_retry_limits<R>(
+    internal: std::time::Duration,
+    http: std::time::Duration,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<[std::time::Duration; 2]>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INJECTED_RETRY_LIMITS.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = INJECTED_RETRY_LIMITS.with(|slot| slot.replace(Some([internal, http])));
+    let _restore = Restore(previous);
+    f()
+}
+
+fn transient_busy(path: &Path, error: &anyhow::Error) -> HistoricalReadError {
+    HistoricalReadError::TransientBusy {
+        path: path.to_path_buf(),
+        reason: format!("{error:#}"),
+    }
+}
+
+/// Event-based wait for an active same-coordinate commit, otherwise bounded
+/// backoff (10ms -> 200ms). No parser, generation, writer or CSV lock is held
+/// while waiting. Shutdown wakes either path promptly.
+fn wait_transient_read_retry(
+    data_root: &str,
+    coordinate: Option<&str>,
+    deadline: std::time::Instant,
+    backoff: std::time::Duration,
+) -> bool {
+    use std::time::Instant;
+    if crate::candle_store::collection_gate::is_shutting_down(data_root) {
+        return true;
+    }
+    if let Some(coordinate) = coordinate {
+        if let Ok(owner) = crate::series_ledger_store::StoreHandle::for_registered_root(
+            Path::new(data_root),
+        ) {
+            if owner.is_commit_active(coordinate) {
+                loop {
+                    if crate::candle_store::collection_gate::is_shutting_down(data_root) {
+                        return true;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return false;
+                    }
+                    let cleared = owner.wait_active_commit_clear(
+                        coordinate,
+                        remaining.min(TRANSIENT_READ_SHUTDOWN_POLL),
+                    );
+                    if crate::candle_store::collection_gate::is_shutting_down(data_root) {
+                        return true;
+                    }
+                    if cleared {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    let mut left = backoff.min(deadline.saturating_duration_since(Instant::now()));
+    while !left.is_zero() {
+        if crate::candle_store::collection_gate::is_shutting_down(data_root) {
+            return true;
+        }
+        let chunk = left.min(TRANSIENT_READ_SHUTDOWN_POLL);
+        std::thread::sleep(chunk);
+        left = left.saturating_sub(chunk);
+    }
+    crate::candle_store::collection_gate::is_shutting_down(data_root)
+}
+
+fn retry_transient_read<T>(
+    data_root: &str,
+    path: &Path,
+    scope: ReadRetryScope,
+    mut attempt: impl FnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use std::time::Instant;
+    let coordinate = crate::candle_wal::coordinate(data_root, path).ok();
+    let deadline = Instant::now() + retry_limit(scope);
+    let mut backoff = TRANSIENT_READ_BACKOFF_MIN;
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) if crate::candle_wal::is_transient_read_contention(&error) => {
+                if crate::candle_store::collection_gate::is_shutting_down(data_root)
+                    || Instant::now() >= deadline
+                {
+                    return Err(error);
+                }
+                let shutting_down = wait_transient_read_retry(
+                    data_root,
+                    coordinate.as_deref(),
+                    deadline,
+                    backoff,
+                );
+                if shutting_down || Instant::now() >= deadline {
+                    return Err(error);
+                }
+                backoff = (backoff * 2).min(TRANSIENT_READ_BACKOFF_MAX);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn check_readable_with_retry(
+    data_root: &str,
+    path: &Path,
+    scope: ReadRetryScope,
+) -> Result<(), HistoricalReadError> {
+    match retry_transient_read(data_root, path, scope, || {
+        crate::candle_wal::check_readable_quick(path)
+    }) {
+        Ok(()) => Ok(()),
+        Err(error) if crate::candle_wal::is_transient_read_contention(&error) => {
+            Err(transient_busy(path, &error))
+        }
+        Err(error) => Err(HistoricalReadError::InvalidStore {
+            path: path.to_path_buf(),
+            line: 0,
+            reason: format!("recovery_conflict: {error:#}"),
+        }),
     }
 }
 
@@ -839,24 +1121,12 @@ fn read_required_inner(
     required_end_ts: Option<i64>,
     sink: Option<&dyn BackfillSink>,
     verify_v2_codec: bool,
+    scope: ReadRetryScope,
 ) -> Result<Vec<Candle>, HistoricalReadError> {
     let path = key.store_path(data_root)?;
     crate::candle_trash::require_visible(data_root, key.asset.as_str(), &key.symbol)
         .map_err(|reason| HistoricalReadError::InvalidStore { path:path.clone(), line:0, reason })?;
-    crate::candle_wal::check_readable(&path).map_err(|error| {
-        if crate::candle_wal::is_transient_read_contention(&error) {
-            HistoricalReadError::TransientBusy {
-                path: path.clone(),
-                reason: format!("{error:#}"),
-            }
-        } else {
-            HistoricalReadError::InvalidStore {
-                path: path.clone(),
-                line: 0,
-                reason: format!("recovery_conflict: {error:#}"),
-            }
-        }
-    })?;
+    check_readable_with_retry(data_root, &path, scope)?;
     let text = match std::fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => {
             #[cfg(test)]
