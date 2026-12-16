@@ -100,6 +100,53 @@ async fn gateway(dates: Vec<String>, hang_at: Option<usize>) -> Gateway {
     Gateway { url, queries, server }
 }
 
+async fn priced_gateway(rows: Vec<(String, String)>) -> Gateway {
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let seen = queries.clone();
+    let app = axum::Router::new().route(
+        "/internal/candle-ingestion/domestic-equity/:code",
+        axum::routing::get(
+            move |axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
+                let (seen, rows) = (seen.clone(), rows.clone());
+                async move {
+                    seen.lock().unwrap().push(query.clone());
+                    let from = query.get("from").cloned().unwrap_or_default();
+                    let to = query.get("to").cloned().unwrap_or_default();
+                    let payload: Vec<_> = rows
+                        .iter()
+                        .filter(|(date, _)| date.as_str() >= from.as_str() && date.as_str() <= to.as_str())
+                        .rev()
+                        .map(|(date, close)| {
+                            serde_json::json!({
+                                "stck_bsop_date": date,
+                                "stck_oprc": close,
+                                "stck_hgpr": close,
+                                "stck_lwpr": close,
+                                "stck_clpr": close,
+                                "acml_vol": "5"
+                            })
+                        })
+                        .collect();
+                    let raw = serde_json::json!({
+                        "rt_cd": "0", "msg_cd": "MCA00000", "msg1": "ok", "output2": payload
+                    })
+                    .to_string();
+                    axum::Json(serde_json::json!({
+                        "request": {"from": from, "to": to},
+                        "response": serde_json::from_str::<Value>(&raw).unwrap(),
+                        "response_sha256": crate::candle_csv::sha(raw.as_bytes()),
+                        "raw_response": raw,
+                    }))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Gateway { url, queries, server }
+}
+
 thread_local! {
     static CAPTURED: std::cell::RefCell<Vec<Map<String, Value>>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -423,6 +470,176 @@ async fn bt147_b_lock_contention_requeues_d_before_other_periods() {
     let calls = calls.lock().unwrap().clone();
     assert_eq!(calls[0], "krx:000001:D", "{calls:?}");
     assert_eq!(calls.iter().cloned().collect::<BTreeSet<_>>().len(), 3, "{calls:?}");
+    drop(run);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn bt147_b_batched_merge_latest_label_wins_inside_same_bucket() {
+    let root_dir = temp_data_root("bt147-b-bucket-label");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    prepare_w_root(&root).await;
+    let mock = priced_gateway(vec![
+        ("20250905".into(), "50".into()),
+        ("20260901".into(), "100.0".into()),
+        ("20260904".into(), "100.4".into()),
+    ])
+    .await;
+    let state = fixture_engine_with_gateway(&root, None, &mock.url);
+    let task = task("krx:000002:W");
+    let mut progress = UpdateProgress {
+        target_date: "2026-09-04".into(),
+        ..Default::default()
+    };
+    let id = coordinate_id(&progress, &task);
+    progress
+        .coordinates
+        .insert(id.clone(), UpdateCoordinateState::default());
+    crate::candle_wal::test_merge_runtime_reset();
+    kis_pages::collect(
+        &state,
+        &task,
+        "2026-09-04",
+        fixture_now(),
+        &mut progress,
+        true,
+    )
+    .await
+    .unwrap();
+    let queries = mock.queries.lock().unwrap().len();
+    assert!(queries > 1, "same-bucket rows share a multi-page leg: {queries}");
+    assert_eq!(crate::candle_wal::test_merge_runtime_count(), 1, "one batched merge");
+    let stored = read_candles(&root, "krx", "W", "000002");
+    assert_eq!(stored.len(), 2, "one row per W bucket: {stored:?}");
+    let latest = stored
+        .iter()
+        .find(|row| row.ts == day_candle("2026-09-04").ts)
+        .expect("latest label of the 2026-W36 bucket");
+    assert!((latest.close - 100.4).abs() < 0.01, "latest label must win in one batch: {stored:?}");
+    assert!(
+        stored.iter().all(|row| row.ts != day_candle("2026-09-01").ts),
+        "older same-bucket label must be collapsed: {stored:?}"
+    );
+    assert!(stored
+        .iter()
+        .any(|row| row.ts == day_candle("2025-09-05").ts && (row.close - 50.0).abs() < 0.01));
+    mock.server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn bt147_b_lock_contention_wait_cap_allows_peer_ranks_while_d_held() {
+    let root_dir = temp_data_root("bt147-b-lock-cap");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    crate::collection_targets::test_admit(&root, &["000001"], &[]);
+    for period in ["D", "1m", "W"] {
+        std::fs::create_dir_all(Path::new(&root).join(format!("candle-store/krx/{period}")))
+            .unwrap();
+    }
+    let tasks = vec![
+        task("krx:000001:D"),
+        task("krx:000001:1m"),
+        task("krx:000001:W"),
+    ];
+    let mut progress = UpdateProgress {
+        campaign_id: "bt147-b-lock-cap".into(),
+        target_date: "2026-09-04".into(),
+        periods: vec!["D".into(), "1m".into(), "W".into()],
+        ..Default::default()
+    };
+    parallel_update::migrate(&mut progress, &tasks, 0);
+    #[derive(Clone)]
+    struct Recorder {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+    impl UpdateExecutor for Recorder {
+        fn fork(&self) -> Option<Self> {
+            Some(self.clone())
+        }
+        fn fixture_keys(&self) -> usize {
+            4
+        }
+        fn target_row_stored(&self, _: &str, _: &UpdateTask, _: &str) -> bool {
+            true
+        }
+        fn execute<'a>(
+            &'a mut self,
+            task: &'a UpdateTask,
+            _: UpdateProvider,
+            _: &'a str,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = std::result::Result<
+                            UpdateProviderSuccess,
+                            UpdateAttemptError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push(task.key.clone());
+                Ok(UpdateProviderSuccess::Complete {
+                    rows: 1,
+                    proof_ids: vec![],
+                })
+            })
+        }
+    }
+    let recorder = Recorder {
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let calls = recorder.calls.clone();
+    let d = tasks.iter().find(|t| t.period == "D").unwrap();
+    let d_lock = collection_gate::coordinate_lock(&root, &d.venue, &d.period, &d.code);
+    let guard = d_lock.lock().await;
+    let timing = fixture_timing();
+    let started = std::time::Instant::now();
+    let run = parallel_update::run(&root, &mut progress, &tasks, &recorder, &timing, started);
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => panic!("run must wait while the D coordinate lock is held: {result:?}"),
+        _ = async {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let calls = calls.lock().unwrap().clone();
+                if calls.iter().any(|key| key.ends_with(":1m"))
+                    && calls.iter().any(|key| key.ends_with(":W"))
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "lock-contention wait cap must allow peer ranks: {calls:?}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        } => {}
+    }
+    {
+        let calls = calls.lock().unwrap();
+        assert!(
+            !calls.iter().any(|key| key == "krx:000001:D"),
+            "D must not run while its coordinate lock is held: {calls:?}"
+        );
+    }
+    drop(guard);
+    collection_gate::changed(&root).notify_waiters();
+    run.as_mut().await.unwrap();
+    let calls = calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|key| key == "krx:000001:D"),
+        "D must still run after the lock is released: {calls:?}"
+    );
+    assert_eq!(
+        calls.iter().cloned().collect::<BTreeSet<_>>().len(),
+        3,
+        "{calls:?}"
+    );
     drop(run);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -7223,7 +7223,13 @@ mod update_checkpoint_tests {
             // Committed-intent recovery reads through the same blocking helper.
             let loaded = parallel_update::load(&root).unwrap();
             let journal = loaded.coordinates[&id].kis_pages.as_ref().unwrap();
-            let intent = format!("kh1:{}", journal.pages.last().unwrap().provider_document_id);
+            let joined = journal
+                .pages
+                .iter()
+                .map(|page| page.provider_document_id.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            let intent = format!("kh1:batch:{}", crate::candle_csv::sha(joined.as_bytes()));
             let mut resumed = loaded.clone();
             let before = crate::candle_csv::test_async_read_threads(&csv).len();
             let coordinate = resumed.coordinates.get_mut(&id).unwrap();
