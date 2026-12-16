@@ -2861,6 +2861,9 @@ pub struct UsProgress {
     /// 이번 런이 왜 끝났나: `finished` / `runaway_guard` / `deferred_key:{key}`.
     #[serde(default)]
     pub stopped_because: String,
+    /// BT #161: newest startup failure reason visible through the status API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     /// 폭주 방어선에 걸린 키 — **비어 있어야 정상**이다. 하나라도 있으면
     /// 응답 규약이 바뀌었다는 경보다.
     #[serde(default)]
@@ -3753,8 +3756,36 @@ fn stop_on_ls_collection_error(path: &'static str, error: anyhow::Error) -> bool
     true
 }
 
+impl crate::backfill_util::StartupFailureProgress for UsProgress {
+    fn apply_startup_failure(&mut self, reason: &str, _transient: bool, _auto_retry: bool) {
+        self.last_error = Some(reason.to_string());
+        self.updated_at = Utc::now().to_rfc3339();
+    }
+}
+
+fn record_backfill_startup_error(data_root: &str, reason: &str) {
+    crate::backfill_util::record_startup_failure(
+        data_root,
+        reason,
+        false,
+        false,
+        load_progress,
+        save_progress,
+    );
+}
+
+fn record_backfill_startup_error_on(data_root: &str, progress: &mut UsProgress, reason: &str) {
+    use crate::backfill_util::StartupFailureProgress;
+    progress.apply_startup_failure(reason, false, false);
+    save_progress(data_root, progress);
+}
+
 async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, campaign: crate::candle_store::collection_gate::UsCampaign) {
     if !observe_ls_credentials(&state.data_root, "backfill", state.ls_auth.is_some()) {
+        record_backfill_startup_error(
+            &state.data_root,
+            "credential_unavailable: no_ls_credentials",
+        );
         return;
     }
     let _ledger_permit =
@@ -3765,6 +3796,10 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
                     TARGET_CAMPAIGN_PENDING.store(true, Ordering::SeqCst);
                 }
                 tracing::warn!("candle writer admission pending: {error}");
+                record_backfill_startup_error(
+                    &state.data_root,
+                    &format!("runtime_write: {error:#}"),
+                );
                 return;
             }
         };
@@ -3774,11 +3809,19 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
         Ok(periods) => periods,
         Err(error) => {
             tracing::warn!("us candle backfill: minute policy unavailable: {error:#}");
+            record_backfill_startup_error(
+                &state.data_root,
+                &format!("backfill_policy: {error:#}"),
+            );
             return;
         }
     };
     if periods.is_empty() {
         tracing::warn!("us candle backfill: 실행할 주기가 없다 — 아무것도 하지 않는다");
+        record_backfill_startup_error(
+            &state.data_root,
+            "no_periods: no backfill periods selected",
+        );
         return;
     }
     let mut budget = RunBudget::new(opts.max_calls);
@@ -3788,6 +3831,11 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
         Err(error) => {
             // Keep the durable checkpoint eligible for startup resume.
             tracing::warn!("us candle backfill: collection targets unavailable; skipping this run: {error:#}");
+            record_backfill_startup_error_on(
+                &state.data_root,
+                &mut progress,
+                &format!("collection_targets: {error:#}"),
+            );
             return;
         }
     };
@@ -3798,6 +3846,11 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
         ),
         Err(error) => {
             tracing::warn!("us candle backfill: identity layout unavailable: {error:#}");
+            record_backfill_startup_error_on(
+                &state.data_root,
+                &mut progress,
+                &format!("identity_layout: {error:#}"),
+            );
             return;
         }
     };
@@ -3819,6 +3872,8 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
                     Err(error) => {
                         progress.running = false;
                         progress.stopped_because = format!("campaign_manifest_unavailable:{error}");
+                        progress.last_error = Some(progress.stopped_because.clone());
+                        progress.updated_at = Utc::now().to_rfc3339();
                         progress.finished_at = Some(Utc::now().to_rfc3339());
                         save_progress(&state.data_root, &progress);
                         return;
@@ -3836,6 +3891,11 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
         let mut symbols = minute_symbols;
         if let Err(error) = attach_active_security_keys(&state.data_root, &mut symbols) {
             tracing::warn!("us candle backfill: minute cohort identity unavailable: {error:#}");
+            record_backfill_startup_error_on(
+                &state.data_root,
+                &mut progress,
+                &format!("minute_cohort_identity: {error:#}"),
+            );
             return;
         }
         symbols
@@ -3921,6 +3981,7 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
     progress.started_at = Utc::now().to_rfc3339();
     progress.finished_at = None;
     progress.stopped_because = String::new();
+    progress.last_error = None;
     if opts.force {
         let before = progress.completed.len();
         let scope: HashSet<_> = legs.iter().map(|(sym, period)| {
@@ -4225,10 +4286,33 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
 
 /// 백필 시작(백그라운드). 이미 도는 중이면 false.
 pub fn spawn_backfill(state: Arc<EngineState>, opts: BackfillOptions) -> bool {
-    let Ok(campaign) = crate::candle_store::collection_gate::us_campaign(&state.data_root, None) else { return false; };
+    matches!(spawn_backfill_outcome(state, opts), crate::backfill_util::StartOutcome::Started)
+}
+
+/// BT #161: HTTP start outcome that separates the running lock from a
+/// paused/maintenance/shutdown gate refusal.
+pub(crate) fn spawn_backfill_outcome(
+    state: Arc<EngineState>,
+    opts: BackfillOptions,
+) -> crate::backfill_util::StartOutcome {
+    let campaign = match crate::candle_store::collection_gate::us_campaign(&state.data_root, None) {
+        Ok(campaign) => campaign,
+        Err(error) => {
+            let status = if error.to_string().contains("ShuttingDown") {
+                "shutting_down"
+            } else {
+                "collectors_paused"
+            };
+            return crate::backfill_util::StartOutcome::GateRefused(status);
+        }
+    };
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "us_backfill");
-    crate::backfill_util::spawn_exclusive(&RUNNING, run_backfill_admitted(state, opts, campaign))
+    if crate::backfill_util::spawn_exclusive(&RUNNING, run_backfill_admitted(state, opts, campaign)) {
+        crate::backfill_util::StartOutcome::Started
+    } else {
+        crate::backfill_util::StartOutcome::AlreadyRunning
+    }
 }
 
 /// NB2(PLAN-v0.3 §3.3): 미장 수집 대상이 「전체」면 코어가 D/W/M/Y·분봉 백필 캠페인을
@@ -9076,6 +9160,43 @@ mod tests {
         assert_eq!(replacement.unresolved_count, kept.len());
     }
 
+    #[tokio::test]
+    async fn bt161_us_backfill_start_failure_is_visible_and_cleared_on_start() {
+        let _progress_serial = progress_test_guard();
+        let root_dir = tmp_root("bt161-us-start-failure");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        *PROGRESS.lock().unwrap() = None;
+        crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+        write_us_manifest(&root, &[("AAPL", "NAS")]);
+        let mut state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+            data_root: root.clone(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        assert!(spawn_backfill(state.clone(), BackfillOptions::default()));
+        while RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        let axum::Json(status) =
+            crate::store_routes::us_candle_backfill_status(axum::extract::State(state.clone())).await;
+        assert_eq!(status["last_error"], serde_json::json!("credential_unavailable: no_ls_credentials"), "{status}");
+
+        Arc::get_mut(&mut state).unwrap().ls_auth =
+            Some(crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"));
+        let opts = BackfillOptions { periods: vec!["D".into()], ..Default::default() };
+        assert!(spawn_backfill(state.clone(), opts));
+        while RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        let axum::Json(status) =
+            crate::store_routes::us_candle_backfill_status(axum::extract::State(state.clone())).await;
+        assert!(status["last_error"].is_null(), "actual start must clear last_error: {status}");
+        *PROGRESS.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// One worker thread: immediate local failures must yield to /health/live,
     /// preserve unfinished cursors and avoid per-leg checkpoint rewrites.
     #[tokio::test]
@@ -9109,7 +9230,17 @@ mod tests {
         run_deepen(state.clone(), 0, true, None, campaign, false).await;
         assert!(start_target_campaign(state.clone(), "c4_f2_fixture"));
         while RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
-        assert_eq!(std::fs::read(progress_path(&root)).unwrap(), before, "no credentials: no checkpoint churn, even reset_probe");
+        let after = load_progress(&root);
+        assert_eq!(after.last_error.as_deref(), Some("credential_unavailable: no_ls_credentials"));
+        let mut before_json: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        let mut after_json = serde_json::to_value(&after).unwrap();
+        for value in [&mut before_json, &mut after_json] {
+            if let Some(map) = value.as_object_mut() {
+                map.remove("last_error");
+                map.remove("updated_at");
+            }
+        }
+        assert_eq!(after_json, before_json, "no credentials: only last_error/updated_at recorded, even reset_probe");
         let daily = UsUpdateState {
             daily_retries: vec![UsDailyRetry {
                 symbol: "AAPL".into(), exchcd: "82".into(), exchange: "NAS".into(),

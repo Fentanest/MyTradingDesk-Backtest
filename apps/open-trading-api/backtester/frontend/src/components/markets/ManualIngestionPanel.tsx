@@ -8,6 +8,7 @@ import { useCallback, useEffect, useState } from "react";
 import { formatOperatorError } from "@/lib/api/system-status";
 import {
   MANUAL_BACKFILL_PERIODS,
+  MANUAL_NO_AUTO_RETRY_NOTICE,
   getManualRunsStatus,
   summarizeManualRun,
   triggerManualIngestion,
@@ -37,6 +38,7 @@ function RunCard({ title, raw, market }: { title: string; raw: unknown; market: 
       {s.stoppedBecause ? <div className="ds-muted">중단 사유: {s.stoppedBecause}</div> : null}
       {s.deepen ? <div className="ds-muted">심도 딥닝: {s.deepen}</div> : null}
       {s.lastError ? <div className="ds-negative" style={{ marginTop: 6 }}>실패 사유: {s.lastError}</div> : null}
+      {s.retryManualRequired ? <div className="ds-muted" style={{ marginTop: 4 }}>{MANUAL_NO_AUTO_RETRY_NOTICE}</div> : null}
       {retryVisible ? (
         <div className="ds-negative" style={{ marginTop: 6 }}>
           자동 재시도 상태: {s.retryPending ? "대기" : "대기 아님"} · 시도 {s.retryAttempts}회{s.retryNextAt ? ` · 다음 시각 ${s.retryNextAt}` : ""}
@@ -94,7 +96,14 @@ export function ManualIngestionPanel({ token }: { token: string }) {
     try {
       const result = await triggerManualIngestion(market, action, token, { periods });
       const upstream = (result as { upstream?: { status?: string } } | null)?.upstream;
-      setNotice(upstream?.status === "already_running" ? "이미 실행 중입니다." : `${ACTION_LABEL[action]} 요청을 접수했습니다.`);
+      const status = typeof upstream?.status === "string" ? upstream.status : "";
+      setNotice(
+        status === "started" ? `${ACTION_LABEL[action]} 요청을 접수했습니다.`
+          : status === "already_running" ? "이미 실행 중입니다."
+            : status === "collectors_paused" ? "수집 일시 정지 또는 점검 중이라 시작하지 않았습니다. 수집기 상태를 확인한 뒤 다시 시도해 주세요."
+              : status === "shutting_down" ? "서버 종료 중이라 시작하지 않았습니다."
+                : `${ACTION_LABEL[action]} 요청 결과를 확인하지 못했습니다${status ? ` (${status})` : ""}.`,
+      );
       setTick(value => value + 1);
     } catch (cause) {
       setNotice(formatOperatorError(cause));

@@ -784,6 +784,43 @@ async fn bt144_maintenance_holds_armed_retry_slot_then_fires_after_release() {
 }
 
 #[tokio::test]
+async fn bt161_kr_collector_admission_failure_is_visible_in_status_without_checkpoint_write() {
+    let _serial = crate::test_update_gate::kr().await;
+    wait_backfill_idle().await;
+    let root_dir = temp_data_root("bt161-kr-gate-error");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    save_progress(&root, &BackfillProgress {
+        running: false,
+        paused_resume_pending: false,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        last_error: Some("existing-error".into()),
+        ..Default::default()
+    });
+    let before = std::fs::read(progress_path(&root)).unwrap();
+    let maintenance = collection_gate::maintenance(&root).unwrap();
+    assert!(spawn_backfill_external(state.clone(), vec!["krx".into()], vec!["D".into()], 0, false));
+    wait_backfill_idle().await;
+    let axum::Json(status) =
+        crate::store_routes::candle_backfill_status(axum::extract::State(state.clone())).await;
+    assert!(
+        status["last_error"].as_str().is_some_and(|reason| reason.contains("collector:")
+            && reason.contains("collectors_paused_or_maintenance")),
+        "{status}"
+    );
+    assert_eq!(
+        std::fs::read(progress_path(&root)).unwrap(),
+        before,
+        "collector gate refusal must not rewrite _progress.json"
+    );
+    drop(maintenance);
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn bt144_external_start_under_maintenance_or_drain_does_not_write_checkpoint() {
     let _serial = crate::test_update_gate::kr().await;
     wait_backfill_idle().await;

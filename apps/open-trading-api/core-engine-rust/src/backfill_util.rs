@@ -544,6 +544,35 @@ pub fn save_progress_json<T: serde::Serialize>(path: &Path, value: &T) {
 /// task and clear the flag when it finishes. Which crawls share one flag is the
 /// caller's policy (candle: backfill-vs-backfill only; investor-flow: backfill
 /// and updater share one flag).
+/// BT #161: shared outcome for manual backfill starts so the HTTP layer can
+/// distinguish a real running lock from a collection-gate refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartOutcome {
+    Started,
+    AlreadyRunning,
+    GateRefused(&'static str),
+}
+
+/// BT #161: shared startup-failure recording shape for KR/US checkpoints.
+/// Each store keeps its own progress file/lock via the load/save closures, but
+/// the record path is one function instead of market-specific copies.
+pub(crate) trait StartupFailureProgress {
+    fn apply_startup_failure(&mut self, reason: &str, transient: bool, auto_retry: bool);
+}
+
+pub(crate) fn record_startup_failure<P: StartupFailureProgress>(
+    data_root: &str,
+    reason: &str,
+    transient: bool,
+    auto_retry: bool,
+    load: impl FnOnce(&str) -> P,
+    save: impl FnOnce(&str, &P),
+) {
+    let mut progress = load(data_root);
+    progress.apply_startup_failure(reason, transient, auto_retry);
+    save(data_root, &progress);
+}
+
 pub fn spawn_exclusive<F>(flag: &'static AtomicBool, fut: F) -> bool
 where
     F: std::future::Future<Output = ()> + Send + 'static,

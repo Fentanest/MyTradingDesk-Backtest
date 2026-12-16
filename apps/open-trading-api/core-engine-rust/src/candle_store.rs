@@ -1680,50 +1680,87 @@ const BACKFILL_STARTUP_RETRY_BACKOFF_SECS: [u64; 6] = [5, 15, 45, 135, 405, 1215
 /// record `last_error` but never re-interpret the request as the older
 /// checkpoint scope, and never fabricate `paused_resume_pending` on a finished
 /// checkpoint or disturb an already armed resume slot.
+impl crate::backfill_util::StartupFailureProgress for BackfillProgress {
+    fn apply_startup_failure(&mut self, reason: &str, transient: bool, auto_retry: bool) {
+        self.last_error = Some(reason.to_string());
+        if auto_retry {
+            // BT #144 B1: a failure outside an armed retry starts a fresh window.
+            // Otherwise a cap reached in an earlier window leaves attempts=6 and the
+            // next boot / pause->resume gets zero retries.
+            if !self.startup_retry_pending {
+                self.startup_retry_attempts = 0;
+            }
+            if transient
+                && self.startup_retry_attempts < BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
+            {
+                self.startup_retry_pending = true;
+                self.startup_retry_next_at = None;
+                // Only a checkpoint resume reaches here, so reviving the consumed
+                // marker is safe and preserves the #141 pause contract.
+                self.paused_resume_pending = true;
+            } else {
+                self.startup_retry_pending = false;
+                self.startup_retry_next_at = None;
+                if !transient {
+                    // A durable failure ends this retry window; the next fresh
+                    // resume attempt gets the full budget again.
+                    self.startup_retry_attempts = 0;
+                }
+            }
+        } else if !self.startup_retry_pending {
+            // A finished checkpoint's manual/reload failure must not leave a stale
+            // retry count behind, but an armed resume slot stays untouched.
+            self.startup_retry_attempts = 0;
+        }
+        self.updated_at = Utc::now().to_rfc3339();
+    }
+}
+
 fn record_backfill_startup_error(
     data_root: &str,
     reason: &str,
     transient: bool,
     auto_retry: bool,
 ) {
-    let mut progress = load_progress(data_root);
-    progress.last_error = Some(reason.to_string());
-    if auto_retry {
-        // BT #144 B1: a failure outside an armed retry starts a fresh window.
-        // Otherwise a cap reached in an earlier window leaves attempts=6 and the
-        // next boot / pause->resume gets zero retries.
-        if !progress.startup_retry_pending {
-            progress.startup_retry_attempts = 0;
-        }
-        if transient
-            && progress.startup_retry_attempts < BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
-        {
-            progress.startup_retry_pending = true;
-            progress.startup_retry_next_at = None;
-            // Only a checkpoint resume reaches here, so reviving the consumed
-            // marker is safe and preserves the #141 pause contract.
-            progress.paused_resume_pending = true;
-        } else {
-            progress.startup_retry_pending = false;
-            progress.startup_retry_next_at = None;
-            if !transient {
-                // A durable failure ends this retry window; the next fresh
-                // resume attempt gets the full budget again.
-                progress.startup_retry_attempts = 0;
-            }
-        }
-    } else if !progress.startup_retry_pending {
-        // A finished checkpoint's manual/reload failure must not leave a stale
-        // retry count behind, but an armed resume slot stays untouched.
-        progress.startup_retry_attempts = 0;
-    }
-    progress.updated_at = Utc::now().to_rfc3339();
-    save_progress(data_root, &progress);
+    crate::backfill_util::record_startup_failure(
+        data_root,
+        reason,
+        transient,
+        auto_retry,
+        load_progress,
+        save_progress,
+    );
     if auto_retry && transient {
         // Wake the resumer immediately so it arms the next backoff slot (or
         // observes the cap) instead of waiting for the 30s poll tick.
         collection_gate::changed(data_root).notify_waiters();
     }
+}
+
+/// BT #161: a collector-gate refusal must be visible in status without
+/// touching `_progress.json` (#144 r3 keeps that checkpoint byte-identical
+/// while maintenance/pause owns the root).
+static COLLECTOR_DENIED_ERROR: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+fn record_collector_denied_error(data_root: &str, reason: &str) {
+    *COLLECTOR_DENIED_ERROR.lock().unwrap() = Some((data_root.to_string(), reason.to_string()));
+}
+
+fn clear_collector_denied_error(data_root: &str) {
+    let mut guard = COLLECTOR_DENIED_ERROR.lock().unwrap();
+    if guard.as_ref().is_some_and(|(root, _)| root == data_root) {
+        *guard = None;
+    }
+}
+
+/// Status-only last_error from a collector admission refusal.
+pub(crate) fn collector_denied_error(data_root: &str) -> Option<String> {
+    COLLECTOR_DENIED_ERROR
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|(root, _)| root == data_root)
+        .map(|(_, reason)| reason.clone())
 }
 
 /// Current backfill progress (in-memory, falls back to the on-disk checkpoint).
@@ -1944,11 +1981,17 @@ async fn run_backfill_mode(
     auto_retry_startup: bool,
 ) {
     let _maintenance_writer = match collection_gate::collector(&state.data_root) {
-        Ok(writer) => writer,
+        Ok(writer) => {
+            clear_collector_denied_error(&state.data_root);
+            writer
+        }
         Err(error) => {
             // No collector admission means maintenance/pause/shutdown owns the
             // checkpoint contract right now. Do not touch _progress.json; leave
-            // any armed resumer slot exactly as it was. Log only.
+            // any armed resumer slot exactly as it was. Expose the refusal via
+            // status-only last_error (#161).
+            let reason = format!("collector: {error:#}");
+            record_collector_denied_error(&state.data_root, &reason);
             tracing::warn!("candle backfill: collector admission deferred: {error:#}");
             return;
         }
@@ -2307,6 +2350,25 @@ pub(crate) fn spawn_backfill_external(
     force: bool,
 ) -> bool {
     spawn_backfill_mode(state, venues, periods, throttle_ms, force, false)
+}
+
+/// BT #161: HTTP start outcome that distinguishes a running lock from a
+/// paused/maintenance gate refusal before spawning the worker.
+pub(crate) fn start_backfill_external_status(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    force: bool,
+) -> crate::backfill_util::StartOutcome {
+    if let Some(reason) = collection_gate::gate_refusal(&state.data_root) {
+        return crate::backfill_util::StartOutcome::GateRefused(reason);
+    }
+    if spawn_backfill_mode(state, venues, periods, throttle_ms, force, false) {
+        crate::backfill_util::StartOutcome::Started
+    } else {
+        crate::backfill_util::StartOutcome::AlreadyRunning
+    }
 }
 
 fn spawn_backfill_mode(

@@ -414,15 +414,20 @@ pub(crate) async fn candle_backfill_start(
     if periods.is_empty() {
         return Json(json!({"status": "invalid_periods", "periods": periods}));
     }
-    let started = candle_store::spawn_backfill_external(
+    let outcome = candle_store::start_backfill_external_status(
         state.clone(),
         venues.clone(),
         periods.clone(),
         throttle,
         force,
     );
+    let status = match outcome {
+        crate::backfill_util::StartOutcome::Started => "started",
+        crate::backfill_util::StartOutcome::AlreadyRunning => "already_running",
+        crate::backfill_util::StartOutcome::GateRefused(reason) => reason,
+    };
     Json(json!({
-        "status": if started { "started" } else { "already_running" },
+        "status": status,
         "venues": venues,
         "periods": periods,
         "throttle_ms": throttle,
@@ -457,6 +462,8 @@ pub(crate) async fn candle_update_start(
 
 pub(crate) async fn candle_backfill_status(State(state): State<Arc<EngineState>>) -> Json<Value> {
     let p = candle_store::current_progress(&state.data_root);
+    let last_error = candle_store::collector_denied_error(&state.data_root)
+        .or_else(|| p.last_error.clone());
     Json(json!({
         "running": candle_store::is_running(),
         "total": p.total,
@@ -473,7 +480,7 @@ pub(crate) async fn candle_backfill_status(State(state): State<Arc<EngineState>>
         "startup_retry_pending": p.startup_retry_pending,
         "startup_retry_attempts": p.startup_retry_attempts,
         "startup_retry_next_at": p.startup_retry_next_at,
-        "last_error": p.last_error,
+        "last_error": last_error,
     }))
 }
 
@@ -605,9 +612,13 @@ pub(crate) async fn us_candle_backfill_start(
     }
     let periods = us_candle_store::backfill_periods(&state.data_root, &opts.periods)
         .unwrap_or_else(|_| opts.periods.clone());
-    let started = us_candle_store::spawn_backfill(state.clone(), opts.clone());
+    let status = match us_candle_store::spawn_backfill_outcome(state.clone(), opts.clone()) {
+        crate::backfill_util::StartOutcome::Started => "started",
+        crate::backfill_util::StartOutcome::AlreadyRunning => "already_running",
+        crate::backfill_util::StartOutcome::GateRefused(reason) => reason,
+    };
     Json(json!({
-        "status": if started { "started" } else { "already_running" },
+        "status": status,
         "venue": us_candle_store::VENUE_DIR,
         "periods": periods,
         "minute_days": opts.minute_days,
@@ -639,6 +650,8 @@ pub(crate) async fn us_candle_backfill_status(
         "started_at": p.started_at,
         "updated_at": p.updated_at,
         "finished_at": p.finished_at,
+        "last_error": p.last_error,
+        "stopped_because": p.stopped_because,
         // **절단된 채 끝난 키**(완료로 찍지 않았으므로 다음 런이 다시 받는다).
         // 이 목록이 없으면 "errors=0 인데 스토어가 얕다"가 조용히 성립한다.
         "truncated": p.truncated,
@@ -2203,6 +2216,30 @@ mod tests {
         assert_eq!(std::fs::read(us_path).unwrap(), us_before);
         assert_eq!(std::fs::read(kr_path).unwrap(), kr_before);
         assert_eq!(std::fs::read(update_path).unwrap(), update_before);
+    }
+
+    #[tokio::test]
+    async fn bt161_gate_refusal_status_is_distinct_for_kr_and_us() {
+        let root_dir = crate::test_temp::TestTempDir::new("bt161-gate-refusal");
+        let root = root_dir.to_path_buf();
+        let state = n7s9_2f_engine(&root, None);
+        let maintenance = crate::candle_store::collection_gate::maintenance(root.to_str().unwrap()).unwrap();
+        let query = json!({"periods": "D"});
+        let us = us_candle_backfill_start(
+            State(state.clone()),
+            Query(serde_json::from_value(query.clone()).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(us["status"], json!("collectors_paused"), "{us}");
+        let kr = candle_backfill_start(
+            State(state.clone()),
+            Query(serde_json::from_value(query).unwrap()),
+        )
+        .await
+        .0;
+        assert_eq!(kr["status"], json!("collectors_paused"), "{kr}");
+        drop(maintenance);
     }
 
     #[tokio::test]

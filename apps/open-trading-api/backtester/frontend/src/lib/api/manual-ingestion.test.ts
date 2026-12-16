@@ -51,24 +51,35 @@ test("triggerManualIngestion 은 챌린지(operation_class·scope)를 먼저 받
   assert.deepEqual(calls[3].body.periods, ["D"]);
 });
 
-test("BT #161 last_error 를 한국어 사유로 표시하고 가격 기준 오류는 다시 받기 링크를 만든다", () => {
+test("BT #161 last_error 는 구조화된 분류만 번역하고 원문을 항상 함께 남긴다", () => {
+  const cases: Array<[string, string]> = [
+    ["load_target_symbols: failed to read collection targets: permission denied", "load_target_symbols: failed to read collection targets: permission denied"],
+    ["load_target_symbols: collection targets unavailable", "load_target_symbols: collection targets unavailable"],
+    ["reseed: reseed keys io error: invalid utf-8", "reseed: reseed keys io error: invalid utf-8"],
+    ["load_target_symbols: read /data/new/symbols.json: No such file or directory (os error 2)", "load_target_symbols: read /data/new/symbols.json: No such file or directory (os error 2)"],
+    ["runtime_write: GenerationBusy: parser occupied", "저장소 점유 (원문: runtime_write: GenerationBusy: parser occupied)"],
+  ];
+  for (const [raw, expected] of cases) {
+    const s = summarizeManualRun({ running: false, last_error: raw });
+    assert.equal(s.lastError, expected, raw);
+  }
+  assert.ok(!summarizeManualRun({ last_error: "runtime_write: GenerationBusy: parser occupied" }).lastError.includes("다음 시도를 기다립니다"));
+
   const s = summarizeManualRun({ running: false, last_error: "runtime_write: GenerationBusy: parser occupied" });
-  assert.equal(s.lastError, "다른 저장 처리가 진행 중이어서 다음 시도를 기다립니다.");
-  assert.equal(s.needsReimport, false);
-  assert.equal(s.reimportHref, "");
+  assert.equal(s.retryManualRequired, true);
 
   const basis = summarizeManualRun({ running: false, last_error: "krx:005930:D: basis_mismatch: scale mismatch" }, "kr");
-  assert.equal(basis.lastError, "기존 봉과 새 공급자 봉의 가격 기준이 달라 저장을 보류했습니다.");
+  assert.equal(basis.lastError, "기존 봉과 새 공급자 봉의 가격 기준이 달라 저장을 보류했습니다. (원문: krx:005930:D: basis_mismatch: scale mismatch)");
   assert.equal(basis.needsReimport, true);
   assert.equal(basis.reimportHref, "/markets/candle-reimport?venue=krx&period=D&code=005930");
 
   const usBasis = summarizeManualRun({ last_error: "us:AAPL:W: kis_scale_mismatch: close differs" }, "us");
-  assert.equal(usBasis.lastError, "한국투자 가격 기준 불일치");
+  assert.equal(usBasis.lastError, "한국투자 가격 기준 불일치 (원문: us:AAPL:W: kis_scale_mismatch: close differs)");
   assert.equal(usBasis.reimportHref, "/markets/candle-reimport?venue=us&period=W&code=AAPL");
 
-  const unknown = summarizeManualRun({ last_error: "load_target_symbols: manifest unreadable" });
-  assert.equal(unknown.lastError, "load_target_symbols: manifest unreadable");
-  assert.equal(unknown.needsReimport, false);
+  const credential = summarizeManualRun({ last_error: "credential_unavailable: no_ls_credentials" }, "us");
+  assert.equal(credential.lastError, "수집에 사용할 증권사 인증 정보를 확인하지 못했습니다. (원문: credential_unavailable: no_ls_credentials)");
+  assert.equal(credential.retryManualRequired, true);
 });
 
 test("BT #161 자동 재시도 대기·횟수·다음 절대 시각을 요약하고 실패 없음은 비운다", () => {
@@ -79,8 +90,11 @@ test("BT #161 자동 재시도 대기·횟수·다음 절대 시각을 요약하
     startup_retry_attempts: 2,
     startup_retry_next_at: "2026-12-16T01:05:00Z",
   });
-  assert.deepEqual([retry.retryPending, retry.retryAttempts, retry.retryNextAt], [true, 2, "2026-12-16 10:05:00 KST"]);
+  assert.deepEqual([retry.retryPending, retry.retryAttempts, retry.retryNextAt, retry.retryManualRequired], [true, 2, "2026-12-16 10:05:00 KST", false]);
 
   const none = summarizeManualRun({ running: false, done: 1, total: 2, errors: 0 });
-  assert.deepEqual([none.lastError, none.retryPending, none.retryAttempts, none.retryNextAt, none.needsReimport], ["", false, 0, "", false]);
+  assert.deepEqual(
+    [none.lastError, none.retryPending, none.retryAttempts, none.retryNextAt, none.needsReimport, none.retryManualRequired],
+    ["", false, 0, "", false, false],
+  );
 });
