@@ -295,6 +295,17 @@ class IdentityRecord:
     evidence_urls: tuple[str, ...]
     aliases: tuple[ProvenAlias, ...]
     valid_to_basis: str | None = None
+    prior_delisted_through: date | None = None
+
+    def effective_lower_bound(self) -> date | None:
+        prior_start: date | None = None
+        if self.prior_delisted_through is not None and self.prior_delisted_through < date.max:
+            prior_start = self.prior_delisted_through + timedelta(days=1)
+        if self.valid_from is not None and prior_start is not None:
+            return max(self.valid_from, prior_start)
+        if self.valid_from is not None:
+            return self.valid_from
+        return prior_start
 
 
 @dataclass(frozen=True)
@@ -470,7 +481,7 @@ _RECORD_FIELDS = frozenset(
         "aliases",
     }
 )
-_OPTIONAL_RECORD_FIELDS = frozenset({"valid_to_basis"})
+_OPTIONAL_RECORD_FIELDS = frozenset({"valid_to_basis", "prior_delisted_through"})
 
 
 def _parse_record(raw: object) -> IdentityRecord:
@@ -491,6 +502,15 @@ def _parse_record(raw: object) -> IdentityRecord:
     valid_to = _optional_date(raw["valid_to"])
     if not _ordered(valid_from, valid_to):
         raise _MapError("reversed validity range")
+    prior_delisted_through = _optional_date(raw.get("prior_delisted_through"))
+    if prior_delisted_through is not None:
+        if prior_delisted_through >= date.max:
+            raise _MapError("invalid prior_delisted_through")
+        floor_next = prior_delisted_through + timedelta(days=1)
+        if not _ordered(floor_next, valid_to):
+            raise _MapError("reversed prior_delisted_through range")
+        if valid_from is not None and valid_from <= prior_delisted_through:
+            raise _MapError("valid_from must be after prior_delisted_through")
     valid_to_basis = raw.get("valid_to_basis")
     if valid_to_basis is not None:
         if not isinstance(valid_to_basis, str) or valid_to_basis not in VALID_VALID_TO_BASES:
@@ -569,6 +589,7 @@ def _parse_record(raw: object) -> IdentityRecord:
         valid_to=valid_to,
         validity_basis=basis,
         valid_to_basis=valid_to_basis,
+        prior_delisted_through=prior_delisted_through,
         grade=grade,
         conflict_state=conflict_state,
         observed_exchange=observed_exchange,
@@ -609,7 +630,9 @@ def _parse_map(payload: object) -> IdentityMap:
         if record.security_key in seen:
             raise _MapError("duplicate US security key")
         seen.add(record.security_key)
-        pairs = [(record.symbol, record.exchange, record.valid_from, record.valid_to)]
+        pairs = [
+            (record.symbol, record.exchange, record.effective_lower_bound(), record.valid_to)
+        ]
         pairs.extend(
             (alias.symbol, alias.exchange, alias.valid_from, alias.valid_to)
             for alias in record.aliases
@@ -660,7 +683,8 @@ def _record_matches(record: IdentityRecord, symbol: str, exchange_hint: str | No
 
 
 def _active_at_end(record: IdentityRecord, end: date) -> bool:
-    return (record.valid_from is None or record.valid_from <= end) and (
+    lower = record.effective_lower_bound()
+    return (lower is None or lower <= end) and (
         record.valid_to is None or record.valid_to >= end
     )
 
@@ -715,7 +739,11 @@ def resolve_in_map(
         if record.conflict_state != "none":
             raise _unavailable(record.conflict_state)
     spans = [
-        (record.valid_from or date.min, record.valid_to or date.max, record.security_key)
+        (
+            record.effective_lower_bound() or date.min,
+            record.valid_to or date.max,
+            record.security_key,
+        )
         for record in candidates
     ]
     for index, left in enumerate(spans):
@@ -733,13 +761,42 @@ def resolve_in_map(
     )
     if active is not None:
         successor = any(
-            record.valid_from is not None
+            record.effective_lower_bound() is not None
             and active.valid_to is not None
-            and record.valid_from > active.valid_to
+            and record.effective_lower_bound() > active.valid_to
             for record in candidates
         )
         closed_history = active.valid_to is not None and successor
         if active.valid_from is None:
+            floor_next = active.effective_lower_bound()
+            if floor_next is not None:
+                if start_date >= floor_next:
+                    warnings = (
+                        [WARNING_HISTORICAL_LIFECYCLE_SELECTED]
+                        if closed_history
+                        else list(_provisional(active))
+                    )
+                    return _resolved(
+                        active,
+                        normalized,
+                        revision,
+                        start_date,
+                        end_date,
+                        warnings,
+                        False,
+                    )
+                warnings = [WARNING_LIFECYCLE_CLIPPED, *_provisional(active)]
+                if closed_history:
+                    warnings.append(WARNING_HISTORICAL_LIFECYCLE_SELECTED)
+                return _resolved(
+                    active,
+                    normalized,
+                    revision,
+                    floor_next,
+                    end_date,
+                    warnings,
+                    True,
+                )
             if closed_history:
                 return _resolved(
                     active,
@@ -766,7 +823,10 @@ def resolve_in_map(
                 )
             return _resolved(active, normalized, revision, start_date, end_date, [], False)
         prior_registered = any(
-            (record.valid_from is None or record.valid_from < active.valid_from)
+            (
+                record.effective_lower_bound() is None
+                or record.effective_lower_bound() < active.valid_from
+            )
             and record.valid_to is not None
             and start_date <= record.valid_to < active.valid_from
             for record in candidates
@@ -785,13 +845,16 @@ def resolve_in_map(
         )
 
     if all(
-        record.valid_from is not None and record.valid_from > end_date for record in candidates
+        record.effective_lower_bound() is not None
+        and record.effective_lower_bound() > end_date
+        for record in candidates
     ):
         raise _unavailable("prior_ticker_lifecycle_unregistered")
     eligible = [
         record
         for record in candidates
-        if record.valid_from is None or record.valid_from <= end_date
+        if record.effective_lower_bound() is None
+        or record.effective_lower_bound() <= end_date
     ]
     if not eligible:
         raise _unavailable("no_active_ticker_lifecycle")
@@ -799,12 +862,17 @@ def resolve_in_map(
         eligible,
         key=lambda record: (
             (record.valid_to is not None, record.valid_to or date.min),
-            (record.valid_from is not None, record.valid_from or date.min),
+            (
+                record.effective_lower_bound() is not None,
+                record.effective_lower_bound() or date.min,
+            ),
         ),
     )
     if old.valid_to is None:
         raise _unavailable("no_active_ticker_lifecycle")
-    effective_start = max(start_date, old.valid_from or date.min)
+    effective_start = max(
+        start_date, old.effective_lower_bound() or date.min
+    )
     if start_date <= old.valid_to:
         warnings = [WARNING_DELISTED_BEFORE_END_DATE, *_provisional(old)]
         return _resolved(
@@ -936,17 +1004,18 @@ def classify_row_for_record(
             return QUARANTINE_SYNTHETIC_NON_TRADING_PERIOD_LABEL
         return None
 
-    if record.valid_from is not None:
+    lower = record.effective_lower_bound()
+    if lower is not None:
         if period_bar:
-            if bucket_end < record.valid_from:
+            if bucket_end < lower:
                 return (
                     QUARANTINE_PRIOR_LIFECYCLE_UNREGISTERED
                     if record.valid_to is None
                     else QUARANTINE_OUTSIDE_PROVEN_LIFECYCLE
                 )
-            if bucket_start < record.valid_from <= bucket_end:
+            if bucket_start < lower <= bucket_end:
                 return QUARANTINE_BOUNDARY_STRADDLING_PERIOD_BAR
-        elif day < record.valid_from:
+        elif day < lower:
             return (
                 QUARANTINE_PRIOR_LIFECYCLE_UNREGISTERED
                 if record.valid_to is None

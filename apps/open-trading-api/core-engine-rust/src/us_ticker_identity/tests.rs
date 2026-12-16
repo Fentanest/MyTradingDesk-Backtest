@@ -132,6 +132,33 @@ fn tr1_cik_verified_reuse_boundaries_and_same_company_rows() {
 }
 
 #[test]
+fn bt155_r5_retain_projected_date_honors_prior_delisted_through() {
+    let mut record = identity_map::IdentityRecord::new(
+        "PRIOR",
+        "NAS",
+        Some("0005000031"),
+        None,
+        None,
+        1,
+    )
+    .unwrap();
+    record.valid_from = None;
+    record.prior_delisted_through =
+        Some(NaiveDate::from_ymd_opt(2025, 6, 10).unwrap());
+    let key = record.security_key().clone();
+    let map = identity_map::IdentityMap::test_map(vec![record]);
+    let coordinate = coords::by_id_store_ref("D", &key).unwrap();
+    assert!(
+        !retain_projected_date_with(Some(&map), &coordinate, "20250610", false, 1).unwrap(),
+        "prior lifecycle date must be retired from the projection"
+    );
+    assert!(
+        retain_projected_date_with(Some(&map), &coordinate, "20250611", false, 1).unwrap(),
+        "date after prior_delisted_through must stay projected"
+    );
+}
+
+#[test]
 fn tr1_observation_marks_identity_without_changing_rows() {
     let f = crate::ls_rest::OverseasChartFetch::default();
     let metadata = crate::us_chart_observation::minute_metadata("ACV", &[], &f);

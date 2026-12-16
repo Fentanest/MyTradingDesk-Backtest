@@ -368,7 +368,9 @@ fn record_matches(record: &IdentityRecord, symbol: &str, exchange_hint: Option<&
 }
 
 fn active_at_end(record: &IdentityRecord, end: NaiveDate) -> bool {
-    record.valid_from.is_none_or(|from| from <= end)
+    record
+        .effective_lower_bound()
+        .is_none_or(|from| from <= end)
         && record.valid_to.is_none_or(|to| to >= end)
 }
 
@@ -492,7 +494,9 @@ fn resolve_candidates(
         .iter()
         .map(|record| {
             (
-                record.valid_from.unwrap_or(NaiveDate::MIN),
+                record
+                    .effective_lower_bound()
+                    .unwrap_or(NaiveDate::MIN),
                 record.valid_to.unwrap_or(NaiveDate::MAX),
                 record.security_key().as_str(),
             )
@@ -544,10 +548,28 @@ fn resolve_candidates(
     {
         let successor = candidates.iter().any(|record| {
             record
-                .valid_from
+                .effective_lower_bound()
                 .is_some_and(|other| active.valid_to.is_some_and(|to| other > to))
         });
         let closed_history = active.valid_to.is_some() && successor;
+        if active.valid_from.is_none() {
+            if let Some(floor_next) = active.effective_lower_bound() {
+                if start_date >= floor_next {
+                    let warnings = if closed_history {
+                        vec![ResolveWarning::HistoricalLifecycleSelected]
+                    } else {
+                        provisional(active)
+                    };
+                    return Ok(resolve(active, start_date, end_date, warnings, false));
+                }
+                let mut warnings = vec![ResolveWarning::LifecycleClipped];
+                warnings.extend(provisional(active));
+                if closed_history {
+                    warnings.push(ResolveWarning::HistoricalLifecycleSelected);
+                }
+                return Ok(resolve(active, floor_next, end_date, warnings, true));
+            }
+        }
         let Some(from) = active.valid_from else {
             // Cases 0a/0b/0c: no proven start. A proven close plus a follow-on
             // life is still a selected historical (closed) lifecycle.
@@ -578,7 +600,7 @@ fn resolve_candidates(
         }
         // Case 2a/2b: request starts before the active life begins.
         let prior_registered = candidates.iter().any(|record| {
-            record.valid_from.is_none_or(|other| other < from)
+            record.effective_lower_bound().is_none_or(|other| other < from)
                 && record
                     .valid_to
                     .is_some_and(|to| to >= start_date && to < from)
@@ -593,7 +615,7 @@ fn resolve_candidates(
     // No life is active at end_date.
     if candidates
         .iter()
-        .all(|record| record.valid_from.is_some_and(|from| from > end_date))
+        .all(|record| record.effective_lower_bound().is_some_and(|from| from > end_date))
     {
         // Case 2b listing-before: fail closed, never extend history backwards.
         return Err(ResolveError::unavailable(
@@ -605,15 +627,15 @@ fn resolve_candidates(
     let Some(old) = candidates
         .iter()
         .copied()
-        .filter(|record| record.valid_from.is_none_or(|from| from <= end_date))
-        .max_by_key(|record| (record.valid_to, record.valid_from))
+        .filter(|record| record.effective_lower_bound().is_none_or(|from| from <= end_date))
+        .max_by_key(|record| (record.valid_to, record.effective_lower_bound()))
     else {
         return Err(ResolveError::unavailable("no_active_ticker_lifecycle"));
     };
     let Some(to) = old.valid_to else {
         return Err(ResolveError::unavailable("no_active_ticker_lifecycle"));
     };
-    let from = old.valid_from.unwrap_or(NaiveDate::MIN);
+    let from = old.effective_lower_bound().unwrap_or(NaiveDate::MIN);
     if start_date <= to {
         let mut warnings = vec![ResolveWarning::DelistedBeforeEndDate];
         warnings.extend(provisional(old));
@@ -1131,7 +1153,7 @@ pub(crate) fn classify_row_for_record(
         return Ok(Keep);
     }
 
-    if let Some(from) = record.valid_from {
+    if let Some(from) = record.effective_lower_bound() {
         if period_bar {
             if bucket_end < from {
                 return Ok(Quarantine(if record.valid_to.is_none() {
