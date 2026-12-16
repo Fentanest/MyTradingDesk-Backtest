@@ -91,7 +91,7 @@ pub const PERIODS: [&str; 4] = ["D", "W", "M", "Y"];
 const INGESTION_EXCLUDED_SYMBOLS: [&str; 1] = ["008500"];
 /// Earliest date we walk back to (005930 daily was observed back to 1985). NXT only
 /// has data since 2025-03 so its pagination naturally stops early (empty responses).
-const FLOOR_DATE: &str = "19850101";
+pub(crate) const FLOOR_DATE: &str = "19850101";
 
 /// BACKFILL-vs-BACKFILL mutual exclusion ONLY. The daily updater no longer
 /// consults or holds this lock (it used to share it, so a hung multi-week
@@ -1420,6 +1420,9 @@ fn backfill_basis_hold(
     if marker.timeframe.is_empty() {
         marker.timeframe = task.period.clone();
     }
+    // Backfill legs stage their coordinate without a bucket; record the real
+    // bucket so U10 settle can prove the candidate covers this hold.
+    marker.bucket_id = task_bucket_id(progress, task);
     marker.resolved_at = None;
     marker.was_isolated = true;
     Some(BackfillBasisHold {
@@ -1790,6 +1793,11 @@ fn apply_backfill_releases(
     if consume {
         released.retain(|(r, _, _, _)| r != &root_key);
     }
+}
+
+fn clear_backfill_release_for(root: &str, venue: &str, symbol: &str, period: &str) {
+    let key = backfill_release_key(root, venue, symbol, period);
+    BACKFILL_BASIS_RELEASED.lock().unwrap().remove(&key);
 }
 
 fn save_progress(data_root: &str, progress: &BackfillProgress) {
@@ -2192,7 +2200,7 @@ async fn run_backfill(
                 // 정기 갱신(parallel_update)과 같은 수집 한도를 공유한다.
                 while inflight.len() >= cap {
                     let finished = futures::StreamExt::next(&mut inflight).await.expect("inflight leg");
-                    apply_backfill_leg(&mut progress, finished);
+                    apply_backfill_leg(&state.data_root, &mut progress, finished);
                     unsaved_legs += 1;
                     flush_backfill_progress(&state.data_root, &progress, &mut unsaved_legs, &mut last_flush, false).await;
                 }
@@ -2201,7 +2209,7 @@ async fn run_backfill(
                 // 락·Writer 를 쥔 채 멈추면 정기 갱신과 교착한다(BT #137).
                 if crate::backfill_util::regular_update_active("kr", &state.data_root) {
                     while let Some(finished) = futures::StreamExt::next(&mut inflight).await {
-                        apply_backfill_leg(&mut progress, finished);
+                        apply_backfill_leg(&state.data_root, &mut progress, finished);
                         unsaved_legs += 1;
                         flush_backfill_progress(&state.data_root, &progress, &mut unsaved_legs, &mut last_flush, false).await;
                     }
@@ -2235,7 +2243,7 @@ async fn run_backfill(
         }
     }
     while let Some(finished) = futures::StreamExt::next(&mut inflight).await {
-        apply_backfill_leg(&mut progress, finished);
+        apply_backfill_leg(&state.data_root, &mut progress, finished);
         unsaved_legs += 1;
         flush_backfill_progress(&state.data_root, &progress, &mut unsaved_legs, &mut last_flush, false).await;
     }
@@ -2311,6 +2319,7 @@ fn remove_kis_backfill_checkpoint(root: &str, key: &str) {
 }
 
 fn apply_backfill_leg(
+    root: &str,
     progress: &mut BackfillProgress,
     (key, period, result): (String, String, Result<usize>),
 ) {
@@ -2333,6 +2342,12 @@ fn apply_backfill_leg(
         // A basis hold is a manual-reimport hold, not a failed leg count.
         Err(err) if err.is::<BackfillBasisHold>() => {
             if let Some(hold) = err.downcast_ref::<BackfillBasisHold>() {
+                clear_backfill_release_for(
+                    root,
+                    &hold.state.venue,
+                    &hold.state.symbol,
+                    &hold.state.timeframe,
+                );
                 progress
                     .basis_markers
                     .insert(hold.key.clone(), hold.state.clone());
@@ -5727,21 +5742,21 @@ pub(crate) fn clear_backfill_basis_marker(
         Ok(false) => return Ok(false),
         Ok(true) => {}
         Err(error) => {
-            tracing::warn!(%error, "backfill basis hold release status unreadable; hold stays visible until repaired");
+            tracing::warn!(%error, "backfill basis hold release status unreadable; the next backfill run re-evaluates the hold");
             return Ok(false);
         }
     }
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {
-            tracing::warn!(%error, "backfill basis hold release read failed; hold stays visible until repaired");
+            tracing::warn!(%error, "backfill basis hold release read failed; the next backfill run re-evaluates the hold");
             return Ok(false);
         }
     };
     let mut progress: BackfillProgress = match serde_json::from_slice(&bytes) {
         Ok(progress) => progress,
         Err(error) => {
-            tracing::warn!(%error, "backfill basis hold release parse failed; hold stays visible until repaired");
+            tracing::warn!(%error, "backfill basis hold release parse failed; the next backfill run re-evaluates the hold");
             return Ok(false);
         }
     };
@@ -5751,7 +5766,7 @@ pub(crate) fn clear_backfill_basis_marker(
     if let Err(error) =
         crate::backfill_util::write_atomic(&path, &serde_json::to_string(&progress)?)
     {
-        tracing::warn!(%error, "backfill basis hold release write failed; hold stays visible until repaired");
+        tracing::warn!(%error, "backfill basis hold release write failed; the next backfill run re-evaluates the hold");
         return Ok(false);
     }
     *PROGRESS.lock().unwrap() = None;

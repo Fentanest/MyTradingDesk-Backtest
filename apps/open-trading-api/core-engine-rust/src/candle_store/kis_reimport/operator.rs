@@ -256,7 +256,18 @@ fn backfill_hold_covered_by_candidate(state: &store::UpdateCoordinateState, c: &
     let Ok(target) = NaiveDate::parse_from_str(&c.target, "%Y%m%d") else {
         return false;
     };
-    index_bucket_start(&c.period, date) <= index_bucket_start(&c.period, target)
+    if index_bucket_start(&c.period, date) > index_bucket_start(&c.period, target) {
+        return false;
+    }
+    // A backfill hold comes from a deep-history walk: a short manual U10
+    // starting near the target does not cover it.
+    let Ok(start) = NaiveDate::parse_from_str(&c.start, "%Y%m%d") else {
+        return false;
+    };
+    let Ok(floor) = NaiveDate::parse_from_str(store::FLOOR_DATE, "%Y%m%d") else {
+        return false;
+    };
+    index_bucket_start(&c.period, start) <= index_bucket_start(&c.period, floor)
 }
 
 pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> Result<()> {
@@ -341,15 +352,26 @@ pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> R
         if let Some(mut backfill) = parsed {
             let before_completed = backfill.completed.len();
             let before_markers = backfill.basis_markers.len();
-            backfill
-                .completed
-                .insert(store::completed_key(&c.venue, &c.code, &c.period));
             backfill.basis_markers.retain(|_, state| {
-                if state.venue != c.venue || state.symbol != c.code || state.timeframe != c.period {
+                if !state.venue.eq_ignore_ascii_case(&c.venue)
+                    || state.symbol != c.code
+                    || state.timeframe != c.period
+                {
                     return true;
                 }
                 !backfill_hold_covered_by_candidate(state, c)
             });
+            let key = store::completed_key(&c.venue, &c.code, &c.period);
+            let has_hold = backfill.basis_markers.values().any(|state| {
+                state.venue.eq_ignore_ascii_case(&c.venue)
+                    && state.symbol == c.code
+                    && state.timeframe == c.period
+            });
+            if has_hold {
+                backfill.completed.remove(&key);
+            } else {
+                backfill.completed.insert(key);
+            }
             backfill_changed = backfill.completed.len() != before_completed
                 || backfill.basis_markers.len() != before_markers;
             if changed || backfill_changed {

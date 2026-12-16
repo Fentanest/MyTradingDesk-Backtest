@@ -169,6 +169,11 @@ async fn bt160_w_backfill_basis_hold_skips_retries_lists_and_clears_on_period_re
         "failed W leg must persist a basis hold"
     );
     assert_eq!(after_first.errors, 0, "first basis hold is not a failed leg count");
+    let real_hold = &after_first.basis_markers["krx:005930:W"];
+    assert!(
+        !real_hold.bucket_id.is_empty(),
+        "real backfill hold must record its bucket_id"
+    );
     let queries_after_first = gateway.queries.lock().unwrap().len();
     assert!(queries_after_first > 0);
     let recent_after_first = after_first.recent_errors.len();
@@ -316,6 +321,37 @@ fn bt160_period_reset_release_survives_stale_backfill_flush() {
     assert!(crate::basis_change::load_backfill_changes(&root).is_empty());
 }
 
+#[test]
+fn bt160_finished_period_reset_receipt_does_not_release_new_hold() {
+    let (_dir, root) = bt160_setup("bt160-stale-receipt");
+    let mut progress = BackfillProgress::default();
+    progress.basis_markers.insert(
+        "krx:005930:W".into(),
+        bt160_hold_state("W", "kis_scale_mismatch", true),
+    );
+    save_progress(&root, &progress);
+    let coordinate = "candle-store/krx/W/005930.csv";
+    let receipt = serde_json::json!({
+        "execution_id": "bt160-stale-reset",
+        "coordinate": coordinate,
+        "old_sha": null,
+        "wal_sha": null,
+        "stage": "Settled",
+        "receiving": false,
+        "retirement": false
+    });
+    let receipt_path = Path::new(&root)
+        .join("candle-ingestion/period-reset/coordinates")
+        .join(format!("{}.json", crate::candle_csv::sha(coordinate.as_bytes())));
+    std::fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+    std::fs::write(&receipt_path, receipt.to_string()).unwrap();
+    crate::candle_store::period_reset::finish_receiving(&root, coordinate).unwrap();
+    assert!(
+        load_progress(&root).basis_markers.contains_key("krx:005930:W"),
+        "a finished reset receipt must not clear a later backfill hold"
+    );
+}
+
 #[tokio::test]
 async fn bt160_backfill_cap_preserves_cursor_for_d_and_w_and_records_reason() {
     let _serial = crate::test_update_gate::kr().await;
@@ -403,6 +439,7 @@ async fn bt160_backfill_cap_preserves_cursor_for_d_and_w_and_records_reason() {
     assert_eq!(journal.cap_reason.as_deref(), Some("deadline"));
     let mut progress = BackfillProgress::default();
     apply_backfill_leg(
+        &root,
         &mut progress,
         ("krx:005930:D".into(), "D".into(), Err(error)),
     );

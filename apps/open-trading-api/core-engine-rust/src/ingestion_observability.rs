@@ -220,11 +220,7 @@ fn issue_kind_of(class: &str, message: &str) -> &'static str {
         {
             "target_unproven"
         }
-        _ if message == "KIS page cap_reached: range incomplete"
-            || message.starts_with("KIS page cap_reached: range incomplete (") =>
-        {
-            "kis_page_cap"
-        }
+        _ if message.contains("KIS page cap_reached: range incomplete") => "kis_page_cap",
         "provider_empty" => "provider_empty",
         "nonpositive_price" => "nonpositive_price",
         "recovery_conflict" => "recovery_conflict",

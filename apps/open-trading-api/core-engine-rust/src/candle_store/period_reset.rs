@@ -658,10 +658,12 @@ fn mark_receiving_done(root: &str, c: &str) -> Result<()> {
             "reset incomplete at KIS completion"
         );
         if r.receiving {
+            // Release before flipping the receipt: if the process stops in
+            // between, receiving=true makes the next completion retry release.
+            clear_backfill_basis_for_coordinate(root, c)?;
             r.receiving = false;
             save(root, &r)?;
         }
-        clear_backfill_basis_for_coordinate(root, c)?;
         return Ok(());
     }
     Ok(())
