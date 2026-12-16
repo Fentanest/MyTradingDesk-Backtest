@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { lastSuccessLabel, useStablePoll } from "@/lib/api/ingestion-stability";
 import {
   TIMEFRAME_PROGRESS_POLL_MS, formatEta, formatProgressPct, formatRate, getTimeframeProgress,
   type MarketProgress, type TimeframeProgress,
@@ -43,8 +44,10 @@ export function TimeframeProgressView({ data, filter, error }: { data: Timeframe
 
 /** 국장·미장 공용 주기별 수집 진행률·최장 깊이·백필 ETA. 배경 갱신은 기존 표를 비우지 않고 통째로 교체한다. */
 export function TimeframeProgressTable() {
-  const [data, setData] = useState<TimeframeProgress | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const poll = useStablePoll<TimeframeProgress>();
+  const { recordSuccess, recordFailure } = poll;
+  const data = poll.data;
+  const error = poll.failed ? `${poll.pendingError ?? "수집 진행률을 읽지 못했습니다."} · ${lastSuccessLabel(poll.lastSuccessAtMs)}` : null;
   const [filter, setFilter] = useState<Filter>("all");
   const inflight = useRef<AbortController | null>(null);
 
@@ -54,11 +57,11 @@ export function TimeframeProgressTable() {
     inflight.current = controller;
     try {
       const next = await getTimeframeProgress(controller.signal);
-      if (!controller.signal.aborted) { setData(next); setError(null); }
+      if (!controller.signal.aborted) recordSuccess(next);
     } catch (e) {
-      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "수집 진행률을 읽지 못했습니다.");
+      if (!controller.signal.aborted) recordFailure(e instanceof Error ? e.message : "수집 진행률을 읽지 못했습니다.");
     }
-  }, []);
+  }, [recordSuccess, recordFailure]);
 
   useEffect(() => {
     void load();

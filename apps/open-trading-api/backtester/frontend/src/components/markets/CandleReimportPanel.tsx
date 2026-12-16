@@ -6,6 +6,7 @@ import { useSymbolNames } from "@/lib/use-symbol-names";
 import { apiPost } from "@/lib/api/client";
 import { formatOperatorError } from "@/lib/api/system-status";
 import { candlePeriodLabel, candleMarketLabel } from "@/lib/api/ingestion-observability";
+import { lastSuccessLabel, useStablePoll } from "@/lib/api/ingestion-stability";
 import { CollectorControlBar } from "./CollectorControlBar";
 import { collectorAction, getCollectors, getMaintenanceRun, getMaintenanceRuns, maintenanceAction, phaseValue, reimportFamily, resetPath, validateCoordinates, type Collectors, type MaintenanceRun, type ReimportCoordinate, type ReimportFamily } from "@/lib/api/candle-reimport";
 
@@ -26,7 +27,9 @@ export function CandleReimportPanel() {
   const [plan, setPlan] = useState<ReimportCoordinate[]>([]);
   const [active, setActive] = useState<{ family: ReimportFamily; id: string } | null>(null);
   const [run, setRun] = useState<MaintenanceRun | null>(null); const [history, setHistory] = useState<MaintenanceRun[]>([]);
-  const [collectors, setCollectors] = useState<Collectors | null>(null); const [observed, setObserved] = useState(0);
+  const [collectors, setCollectors] = useState<Collectors | null>(null);
+  const poll = useStablePoll<Collectors>();
+  const { recordSuccess: recordPollSuccess, recordFailure: recordPollFailure, reset: resetPoll } = poll;
   const [error, setError] = useState(""); const [notice, setNotice] = useState(""); const [busy, setBusy] = useState(false);
   const [manual, setManual] = useState([false, false, false]); const [confirm, setConfirm] = useState<"inspect" | "apply" | "receive" | "resume-inspect" | null>(null);
   const [approvedHash, setApprovedHash] = useState("");
@@ -43,21 +46,21 @@ export function CandleReimportPanel() {
     const revision = ++epoch.current; const controller = new AbortController(); let timer: ReturnType<typeof setTimeout>;
     // 새로고침(tick)만 바뀐 때는 화면 상태를 지우지 않는다. 토큰·주기군·작업이 바뀔 때만 초기화한다.
     const scope = `${token ? "t" : ""}|${chosenFamily}|${active?.id ?? ""}`;
-    if (!token || scope !== loadedScope.current) { setObserved(0); setRun(null); setCollectors(null); setHistory([]); }
+    if (!token || scope !== loadedScope.current) { resetPoll(); setRun(null); setCollectors(null); setHistory([]); }
     loadedScope.current = scope;
     if (!token) return () => controller.abort();
     const load = async () => {
       try {
         const [c, h, r] = await Promise.all([getCollectors(token, controller.signal), getMaintenanceRuns(chosenFamily, token, controller.signal), active ? getMaintenanceRun(active.family, active.id, token, controller.signal) : Promise.resolve(null)]);
         if (controller.signal.aborted || revision !== epoch.current) return;
-        setCollectors(c); setHistory(h); setRun(r); if (r?.target_coordinates) restorePlan(r.target_coordinates); setObserved(performance.now()); setError("");
-      } catch (cause) { if (!controller.signal.aborted && revision === epoch.current) { setObserved(0); setError(formatOperatorError(cause)); } }
+        setCollectors(c); setHistory(h); setRun(r); if (r?.target_coordinates) restorePlan(r.target_coordinates); recordPollSuccess(c); setError("");
+      } catch (cause) { if (!controller.signal.aborted && revision === epoch.current) recordPollFailure(formatOperatorError(cause)); }
       if (!controller.signal.aborted && revision === epoch.current) timer = setTimeout(load, 2000);
     };
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [token, chosenFamily, active, tick]);
-  const fresh = observed > 0 && performance.now() - observed < 15000;
+  }, [token, chosenFamily, active, tick, recordPollSuccess, recordPollFailure, resetPoll]);
+  const fresh = poll.data !== null && !poll.failed;
   const ready = token.trim() !== "" && fresh && collectors?.drained === true && manual.every(Boolean);
   const running = !!run && (run.inspecting === true || run.applying);
   const anotherRunning = history.some(r => r.run_id !== active?.id && (r.inspecting || r.applying));
@@ -105,7 +108,7 @@ export function CandleReimportPanel() {
       setTick(t => t + 1);
     } catch (cause) {
       if (revision === epoch.current) {
-        setUnknown(action !== "drain" && action !== "resume"); setObserved(0);
+        setUnknown(action !== "drain" && action !== "resume"); resetPoll();
         setError(`${formatOperatorError(cause)} 결과는 미확인입니다. 작업 목록에서 같은 작업을 조회한 뒤 계속하세요.`);
         // Polling refreshes status and clears transport errors; keep recovery advice visible.
         if (action === "receive") setNotice("수집이 이미 허용되었을 수 있습니다. 상단에서 수집 일시 정지 → 정지 완료 확인 → 기존 작업에서 같은 작업 열기 순서로 확인하세요. 준비 확인 후 고정 범위 수신을 다시 시작하세요. 등록된 일부 대상은 그대로 남습니다.");
@@ -119,7 +122,7 @@ export function CandleReimportPanel() {
       if (saved) { const restored = JSON.parse(saved) as ReimportCoordinate[]; validateCoordinates(restored); restorePlan(restored); }
       else setPlan([]);
     } catch { setPlan([]); }
-    setManual([false,false,false]); setActive({ family: chosenFamily, id }); setUnknown(false); setRun(null); setObserved(0); setNotice("기존 작업을 조회합니다. 수신 범위는 원래 계획과 대조해 주세요.");
+    setManual([false,false,false]); setActive({ family: chosenFamily, id }); setUnknown(false); setRun(null); resetPoll(); setNotice("기존 작업을 조회합니다. 수신 범위는 원래 계획과 대조해 주세요.");
   }
   const completed = run && !running && application === "complete" && run.unsettled_count === 0 && (chosenFamily === "reimport" ? run.settled_count === run.coordinate_count && run.applied_count === run.coordinate_count && run.failed_count === 0 : run.unreceived_count === 0);
   const permanentFailures = run?.permanent_failure_count ?? 0;
@@ -135,6 +138,7 @@ export function CandleReimportPanel() {
       <CollectorControlBar hasToken={token !== ""} collectors={collectors} fresh={fresh} busy={busy} summaryPausedFallback={false} onDrain={() => void perform("drain")} onResume={() => void perform("resume")} onRefresh={() => setTick(t => t + 1)} />
     </section>
     {error && <p role="alert" className="ds-card" style={{ padding: 16, color: "var(--ds-danger)" }}>{error}</p>}
+    {poll.failed && poll.pendingError ? <p role="alert" className="ds-card" style={{ padding: 16, color: "var(--ds-danger)" }}>{poll.pendingError} · {lastSuccessLabel(poll.lastSuccessAtMs)}</p> : null}
     {notice && <p role="status">{notice}</p>}
     <section className="ds-card" style={panel}><h2>1. 대상 확인</h2>
       <div style={rowStyle}>

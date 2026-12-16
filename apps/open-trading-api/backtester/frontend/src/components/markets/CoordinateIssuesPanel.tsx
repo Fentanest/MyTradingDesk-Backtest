@@ -14,6 +14,7 @@ import {
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { MAX_BULK_RETRY, retryHeldCoordinate, runBulkHeldRetry, type BulkRetryProgress, type HeldRetryTarget, type RetryItemOutcome } from "@/lib/api/coordinate-bulk-retry";
 import { attemptsText, campaignLabel, shortTime, bucketLabel } from "@/lib/api/ingestion-display";
+import { lastSuccessLabel, useStablePoll } from "@/lib/api/ingestion-stability";
 
 type CoordinateOwner = Exclude<ObservationOwner, "ectl">;
 const OWNERS: Array<[CoordinateOwner, string]> = [["kr_incremental", "국내"], ["us_incremental", "미국"], ["us_period_incremental", "미국 주·월·년봉"]];
@@ -27,8 +28,9 @@ export function CoordinateIssuesPanel({ observations, freshness, operatorToken =
   const [timeframe, setTimeframe] = useState("");
   const [symbol, setSymbol] = useState("");
   const [ready, setReady] = useState(false);
-  const [page, setPage] = useState<ObservationPage | null>(null);
-  const [error, setError] = useState("");
+  const pagePoll = useStablePoll<ObservationPage>();
+  const { recordSuccess: recordPageSuccess, recordFailure: recordPageFailure, reset: resetPage } = pagePoll;
+  const page = pagePoll.data;
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(false);
   const sequence = useRef(0);
@@ -71,7 +73,7 @@ export function CoordinateIssuesPanel({ observations, freshness, operatorToken =
     const mine = ++sequence.current;
     if (!cursor) { setTrail([]); cur.current = undefined; }
     if (gate !== "ready") {
-      setPage(null); setError(""); setLoading(false);
+      resetPage(); setLoading(false);
       setNotice(gate === "absent" ? "아직 수집 기록이 없습니다." : "");
       return;
     }
@@ -87,17 +89,17 @@ export function CoordinateIssuesPanel({ observations, freshness, operatorToken =
         if (!cursor || !(cause instanceof ApiError) || cause.statusCode !== 410) throw cause;
         expired = true; setTrail([]); cur.current = undefined; next = await getIngestionPage(owner, filters, undefined, signal);
       }
-      if (!signal?.aborted && mine === sequence.current) { setPage(next); setError(""); setNotice(expired ? "목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다." : ""); }
-    } catch (cause) { if (!signal?.aborted && mine === sequence.current) setError(observationError(cause)); }
+      if (!signal?.aborted && mine === sequence.current) { recordPageSuccess(next); setNotice(expired ? "목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다." : ""); }
+    } catch (cause) { if (!signal?.aborted && mine === sequence.current) recordPageFailure(observationError(cause)); }
     finally { if (!signal?.aborted && mine === sequence.current) setLoading(false); }
-  }, [owner, kind, timeframe, symbol, gate]);
+  }, [owner, kind, timeframe, symbol, gate, recordPageSuccess, recordPageFailure, resetPage]);
 
   // 선택이 바뀌면 이전 행·cursor 를 버리고 첫 페이지부터 다시 읽는다.
   useEffect(() => {
     if (!ready) return;
-    const controller = new AbortController(); setPage(null); void load(undefined, controller.signal);
+    const controller = new AbortController(); resetPage(); void load(undefined, controller.signal);
     return () => controller.abort();
-  }, [ready, load]);
+  }, [ready, load, resetPage]);
 
   // 필터·페이지가 바뀌어 사라진 행은 선택에서 뺀다(배경 새로고침으로 남은 행의 선택은 유지).
   useEffect(() => {
@@ -185,10 +187,10 @@ export function CoordinateIssuesPanel({ observations, freshness, operatorToken =
           </> : <span className="ds-muted">사유별 건수를 확인할 수 없습니다(요약 미제공 또는 일부 대상 제외).</span>}
         </div>
       </div>
-      {freshness.readFailed ? <p className="ds-muted" style={{ margin: 0 }}>요약 갱신에 실패해 사유별 건수가 최신이 아닐 수 있습니다.</p> : null}
+      {freshness.readFailed ? <p className="ds-muted" style={{ margin: 0 }}>요약 갱신에 실패해 사유별 건수가 최신이 아닐 수 있습니다 · {lastSuccessLabel(freshness.lastSuccessAtMs ?? null)}</p> : null}
       {note ? <details open><summary className="ds-muted" style={{ cursor: "pointer" }}>이 사유는 무엇인가요?</summary><p className="ds-muted" style={{ margin: "6px 0 0" }}>{note}</p></details> : null}
       {notice && <p role="status" style={{ margin: 0 }}>{notice}</p>}
-      {error ? <p role="alert" className="ds-negative" style={{ margin: 0 }}>{error}</p> : null}
+      {pagePoll.failed && pagePoll.pendingError ? <p role="alert" className="ds-negative" style={{ margin: 0 }}>{pagePoll.pendingError} · {lastSuccessLabel(pagePoll.lastSuccessAtMs)}</p> : null}
       <div role="status" className="ds-muted">조건에 맞는 보류 항목 <b>{page?.total?.toLocaleString("ko-KR") ?? "—"}</b>건 · 이번 페이지 {page?.returned_count ?? "—"}건</div>
       <div className="ds-table-scroll"><table className="ds-table ing-table" style={{ width: "100%", tableLayout: "fixed", overflowWrap: "anywhere" }}>
         <thead><tr>{operatorToken ? <th style={{ width: 36 }} aria-label="선택" /> : null}<th style={{ width: "20%" }}>종목</th><th style={{ width: "20%" }}>주기·구간</th><th style={{ width: "22%" }}>사유</th><th style={{ width: "16%" }}>시도</th><th style={{ width: "10%" }}>마지막 확인</th><th style={{ width: "12%" }}>상태</th>{operatorToken ? <th style={{ width: "14%" }}>재수집</th> : null}</tr></thead>

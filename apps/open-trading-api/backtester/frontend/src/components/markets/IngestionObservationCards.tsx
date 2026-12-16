@@ -6,11 +6,15 @@ import Link from "next/link";
 import { statusTimestamp } from "../../lib/display";
 import { shortDate, shortTime } from "../../lib/api/ingestion-display";
 import { campaignHealth, issueKindLabel, coordinateStateLabel, OBSERVATION_OWNERS, observationPresentation, type ObservationFreshness, type ObservationView } from "../../lib/api/ingestion-observability";
+import { lastSuccessLabel } from "../../lib/api/ingestion-stability";
 
 export function IngestionObservationCards({ observations, freshness }: { observations: ObservationView | null; freshness: ObservationFreshness }) {
   const [clockMs, setClockMs] = useState(() => performance.now());
-  const nowMs = Math.max(clockMs, freshness.receivedAtMs ?? 0);
+  const pending = freshness.pendingFailure === true && freshness.receivedAtMs !== null;
+  const nowMs = pending ? freshness.receivedAtMs! : Math.max(clockMs, freshness.receivedAtMs ?? 0);
   useEffect(() => {
+    // 실패 유예 동안에는 마지막 정상 수신 시점에 표시를 고정한다.
+    if (freshness.pendingFailure && freshness.receivedAtMs !== null) return;
     // Wake precisely when the earliest still-fresh block expires, even when
     // polling hangs or the tab is hidden. Visibility also rechecks suspended tabs.
     const refresh = () => setClockMs(performance.now());
@@ -47,7 +51,7 @@ export function IngestionObservationCards({ observations, freshness }: { observa
     <style>{".ing-obs-tiles .ds-stat-value { font-size: 18px; line-height: 1.25; white-space: nowrap; }"}</style>
     <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 10 }}>
       <span className={`ds-badge ${overall.cls}`} style={{ flexShrink: 0, whiteSpace: "nowrap" }} role={overall.text === "정상" ? undefined : "status"}>{paused && !freshness.readFailed ? "수집 일시 정지 중" : overall.text}</span>
-      <span className="ds-muted">{paused && !freshness.readFailed ? "마지막 수집 기록에 일시 정지가 남아 있습니다. 아래 숫자는 당시 누적 기록입니다." : overall.text === "정상" ? "수집 기록이 최신입니다" : overall.text === "갱신 지연" ? "화면 자료가 15초 넘게 갱신되지 않았습니다" : overall.text === "지연" ? "수집 기록이 15분 넘게 갱신되지 않은 항목이 있습니다 (일시 중지일 수 있음)" : "일부 자료를 확인하지 못했습니다"}</span>
+      <span className="ds-muted">{freshness.readFailed ? `수집 상태 미확인 · ${lastSuccessLabel(freshness.lastSuccessAtMs ?? null)}` : paused ? "마지막 수집 기록에 일시 정지가 남아 있습니다. 아래 숫자는 당시 누적 기록입니다." : overall.text === "정상" ? "수집 기록이 최신입니다" : overall.text === "갱신 지연" ? "화면 자료가 15초 넘게 갱신되지 않았습니다" : overall.text === "지연" ? "수집 기록이 15분 넘게 갱신되지 않은 항목이 있습니다 (일시 중지일 수 있음)" : "일부 자료를 확인하지 못했습니다"}</span>
     </div>
     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(260px, 100%), 1fr))", gap: 12 }}>
     {views.map(({ owner, block, view, health }) => {
