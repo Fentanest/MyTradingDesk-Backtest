@@ -6,7 +6,7 @@ import { useSymbolNames } from "@/lib/use-symbol-names";
 import { apiPost } from "@/lib/api/client";
 import { formatOperatorError } from "@/lib/api/system-status";
 import { candlePeriodLabel, candleMarketLabel } from "@/lib/api/ingestion-observability";
-import { lastSuccessLabel, useStablePoll } from "@/lib/api/ingestion-stability";
+import { lastSuccessLabel, stablePresentationPerfNow, useStablePoll } from "@/lib/api/ingestion-stability";
 import { CollectorControlBar } from "./CollectorControlBar";
 import { collectorAction, getCollectors, getMaintenanceRun, getMaintenanceRuns, maintenanceAction, phaseValue, reimportFamily, resetPath, validateCoordinates, type Collectors, type MaintenanceRun, type ReimportCoordinate, type ReimportFamily } from "@/lib/api/candle-reimport";
 
@@ -34,6 +34,7 @@ export function CandleReimportPanel() {
   const [manual, setManual] = useState([false, false, false]); const [confirm, setConfirm] = useState<"inspect" | "apply" | "receive" | "resume-inspect" | null>(null);
   const [approvedHash, setApprovedHash] = useState("");
   const [unknown, setUnknown] = useState(false); const [tick, setTick] = useState(0);
+  const [, setFreshnessTick] = useState(0);
   const nameOf = useSymbolNames(plan.map(c => ({ market: c.venue === "us" ? "us" : "kr", code: c.code })));
   const loadedScope = useRef(""); const epoch = useRef(0); const gate = useRef(false);
   const family: ReimportFamily = reimportFamily(period);
@@ -60,8 +61,15 @@ export function CandleReimportPanel() {
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
   }, [token, chosenFamily, active, tick, recordPollSuccess, recordPollFailure, resetPoll]);
-  const fresh = poll.data !== null && !poll.failed;
-  const ready = token.trim() !== "" && fresh && collectors?.drained === true && manual.every(Boolean);
+  const livePerfNow = performance.now();
+  const pendingPerf = poll.failureSincePerfMs !== null && !poll.failed ? poll.failureSincePerfMs : null;
+  const displayPerfNow = stablePresentationPerfNow(poll.lastSuccessPerfMs, pendingPerf, livePerfNow);
+  // 표시는 유예 중 마지막 정상 신선도를 유지하되, 이미 15초를 넘긴 창은 되감지 않는다.
+  const fresh = poll.data !== null && !poll.failed && poll.lastSuccessPerfMs !== null && displayPerfNow - poll.lastSuccessPerfMs < 15_000;
+  // 파괴적 유지보수 실행 준비는 유예 중 잠그고, 단조 시계 15초 만료도 지킨다.
+  const readyFresh = poll.data !== null && !poll.failed && poll.failureSincePerfMs === null
+    && poll.lastSuccessPerfMs !== null && livePerfNow - poll.lastSuccessPerfMs < 15_000;
+  const ready = token.trim() !== "" && readyFresh && collectors?.drained === true && manual.every(Boolean);
   const running = !!run && (run.inspecting === true || run.applying);
   const anotherRunning = history.some(r => r.run_id !== active?.id && (r.inspecting || r.applying));
   const inspection = run ? phaseValue(run, "inspection") : "";
@@ -124,6 +132,13 @@ export function CandleReimportPanel() {
     } catch { setPlan([]); }
     setManual([false,false,false]); setActive({ family: chosenFamily, id }); setUnknown(false); setRun(null); resetPoll(); setNotice("기존 작업을 조회합니다. 수신 범위는 원래 계획과 대조해 주세요.");
   }
+  useEffect(() => {
+    if (poll.data === null || poll.failed || poll.failureSincePerfMs !== null || poll.lastSuccessPerfMs === null) return;
+    const remaining = 15_000 - (performance.now() - poll.lastSuccessPerfMs);
+    if (remaining <= 0) return;
+    const timer = window.setTimeout(() => setFreshnessTick(value => value + 1), remaining + 1);
+    return () => window.clearTimeout(timer);
+  }, [poll.data, poll.failed, poll.failureSincePerfMs, poll.lastSuccessPerfMs]);
   const completed = run && !running && application === "complete" && run.unsettled_count === 0 && (chosenFamily === "reimport" ? run.settled_count === run.coordinate_count && run.applied_count === run.coordinate_count && run.failed_count === 0 : run.unreceived_count === 0);
   const permanentFailures = run?.permanent_failure_count ?? 0;
   const appliedWithPermanentFailures = chosenFamily === "reimport" && run && !running && application === "complete"

@@ -20,7 +20,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError } from "@/lib/api/client";
 import { candlePeriodLabel, candleMarketLabel, observationError, coordinateStateLabel, coordinateFailureText, getIngestionSummary, getIngestionPage, ownerDetailGate, type ObservationFreshness, type ObservationView, type ObservationPage, type ObservationOwner } from "@/lib/api/ingestion-observability";
-import { lastSuccessLabel, observationTransientFailure, useStablePoll } from "@/lib/api/ingestion-stability";
+import { lastSuccessLabel, observationTransientFailure, stablePresentationPerfNow, useStablePoll } from "@/lib/api/ingestion-stability";
 import {
   coordinateRetryRef,
   expectedRequestIsCurrent,
@@ -49,17 +49,21 @@ export function CandleIngestionPanel() {
   const summaryPoll = useStablePoll<ObservationView>();
   const { recordSuccess: recordSummarySuccess, recordFailure: recordSummaryFailure } = summaryPoll;
   const status = summaryPoll.data;
+  const summaryFailedWithData = summaryPoll.failed && summaryPoll.pendingData !== null;
   const observationFreshness: ObservationFreshness = {
-    receivedAtMs: summaryPoll.lastSuccessPerfMs,
-    readFailed: summaryPoll.failed,
-    pendingFailure: summaryPoll.failureSinceMs !== null && !summaryPoll.failed,
+    receivedAtMs: summaryPoll.displayPerfMs,
+    readFailed: summaryPoll.failed && !summaryFailedWithData,
+    pendingFailure: summaryPoll.failureSincePerfMs !== null && !summaryPoll.failed,
+    failureSincePerfMs: summaryPoll.failureSincePerfMs,
+    failureShown: summaryPoll.failed,
     lastSuccessAtMs: summaryPoll.lastSuccessAtMs,
   };
   const [detailOwner, setDetailOwner] = useState<ObservationOwner>("ectl");
   const [filterSymbol, setFilterSymbol] = useState("");
   const [filterState, setFilterState] = useState("");
   const pageSequence = useRef(0);
-  const detailPoll = useStablePoll<ObservationPage>();
+  // 상세 목록은 자동 폴링이 없으므로 사용자 조작 실패를 유예 없이 즉시 알린다.
+  const detailPoll = useStablePoll<ObservationPage>(0);
   const { recordSuccess: recordDetailSuccess, recordFailure: recordDetailFailure, reset: resetDetail } = detailPoll;
   const page = detailPoll.data;
   const [detailNotice, setDetailNotice] = useState("");
@@ -83,7 +87,7 @@ export function CandleIngestionPanel() {
   const [retryBusy, setRetryBusy] = useState("");
   const [masterBusy, setMasterBusy] = useState("");
   const [masterResults, setMasterResults] = useState<Partial<Record<"kr" | "us", string>>>({});
-  const [, setClock] = useState(0);
+  const [clock, setClock] = useState(0);
   const collectorsPoll = useStablePoll<Collectors>();
   const { recordSuccess: recordCollectorsSuccess, recordFailure: recordCollectorsFailure, reset: resetCollectors } = collectorsPoll;
   const collectors = collectorsPoll.data;
@@ -106,7 +110,7 @@ export function CandleIngestionPanel() {
       const next = await getIngestionSummary(signal);
       if (signal?.aborted) return;
       if (observationTransientFailure(next)) {
-        recordSummaryFailure("수집 현황을 최신으로 갱신하지 못했습니다. 잠시 후 새로고침해 주세요.");
+        recordSummaryFailure("수집 현황을 최신으로 갱신하지 못했습니다. 잠시 후 새로고침해 주세요.", performance.now(), next);
       } else {
         recordSummarySuccess(next);
       }
@@ -181,7 +185,7 @@ export function CandleIngestionPanel() {
       }
       if (expectedRequestIsCurrent(sequence, expectedSequence.current, signal?.aborted)) {
         if (next.projection_stale) {
-          recordExpectedFailure("수집 스냅샷을 최신으로 갱신하지 못했습니다. 잠시 후 새로고침해 주세요.");
+          recordExpectedFailure("수집 스냅샷을 최신으로 갱신하지 못했습니다. 잠시 후 새로고침해 주세요.", performance.now(), next);
         } else {
           recordExpectedSuccess(next);
           setExpectedActionError("");
@@ -262,10 +266,13 @@ export function CandleIngestionPanel() {
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [operatorToken, retryByCoordinate, loadExpected]);
 
-  const expectedAgeExpired = expected !== null && expectedPoll.failureSinceMs === null && expectedPoll.lastSuccessPerfMs !== null
-    ? expectedSnapshotExpired(expected, expectedPoll.lastSuccessPerfMs, performance.now()) : false;
+  const expectedPendingPerf = expectedPoll.failureSincePerfMs !== null && !expectedPoll.failed ? expectedPoll.failureSincePerfMs : null;
+  const expectedDisplayPerfNow = stablePresentationPerfNow(expectedPoll.lastSuccessPerfMs, expectedPendingPerf, performance.now());
+  // clock 은 1초 tick 으로 만료 안내를 재평가한다(#165 도 같은 값을 쓴다).
+  const expectedAgeExpired = expected !== null && !expectedPoll.failed && clock >= 0 && expectedPoll.lastSuccessPerfMs !== null
+    ? expectedSnapshotExpired(expected, expectedPoll.lastSuccessPerfMs, expectedDisplayPerfNow) : false;
   const expectedUntrusted = expectedPoll.failed || expectedActionError !== "" || expectedAgeExpired;
-  const expectedLocked = expectedUntrusted || expected === null || expectedPoll.failureSinceMs !== null;
+  const expectedLocked = expectedUntrusted || expected === null || expectedPoll.failureSincePerfMs !== null;
 
   async function retryCoordinate(row: ExpectedCoordinateRow) {
     const revision = row.retry.coordinate_revision;

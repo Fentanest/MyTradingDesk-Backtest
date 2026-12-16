@@ -28,7 +28,8 @@ export function CoordinateIssuesPanel({ observations, freshness, operatorToken =
   const [timeframe, setTimeframe] = useState("");
   const [symbol, setSymbol] = useState("");
   const [ready, setReady] = useState(false);
-  const pagePoll = useStablePoll<ObservationPage>();
+  // 보류 항목 목록은 자동 폴링이 없으므로 수동 조회 실패를 유예 없이 즉시 알린다.
+  const pagePoll = useStablePoll<ObservationPage>(0);
   const { recordSuccess: recordPageSuccess, recordFailure: recordPageFailure, reset: resetPage } = pagePoll;
   const page = pagePoll.data;
   const [notice, setNotice] = useState("");
@@ -187,7 +188,7 @@ export function CoordinateIssuesPanel({ observations, freshness, operatorToken =
           </> : <span className="ds-muted">사유별 건수를 확인할 수 없습니다(요약 미제공 또는 일부 대상 제외).</span>}
         </div>
       </div>
-      {freshness.readFailed ? <p className="ds-muted" style={{ margin: 0 }}>요약 갱신에 실패해 사유별 건수가 최신이 아닐 수 있습니다 · {lastSuccessLabel(freshness.lastSuccessAtMs ?? null)}</p> : null}
+      {freshness.readFailed || freshness.failureShown ? <p className="ds-muted" style={{ margin: 0 }}>요약 갱신에 실패해 사유별 건수가 최신이 아닐 수 있습니다 · {lastSuccessLabel(freshness.lastSuccessAtMs ?? null)}</p> : null}
       {note ? <details open><summary className="ds-muted" style={{ cursor: "pointer" }}>이 사유는 무엇인가요?</summary><p className="ds-muted" style={{ margin: "6px 0 0" }}>{note}</p></details> : null}
       {notice && <p role="status" style={{ margin: 0 }}>{notice}</p>}
       {pagePoll.failed && pagePoll.pendingError ? <p role="alert" className="ds-negative" style={{ margin: 0 }}>{pagePoll.pendingError} · {lastSuccessLabel(pagePoll.lastSuccessAtMs)}</p> : null}

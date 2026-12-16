@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { SUMMARY_POLL_INTERVAL_MS } from "@/lib/api/ingestion-controls";
 import { lastSuccessLabel, useStablePoll } from "@/lib/api/ingestion-stability";
 import {
   TIMEFRAME_PROGRESS_POLL_MS, formatEta, formatProgressPct, formatRate, getTimeframeProgress,
@@ -49,6 +50,7 @@ export function TimeframeProgressTable() {
   const data = poll.data;
   const error = poll.failed ? `${poll.pendingError ?? "수집 진행률을 읽지 못했습니다."} · ${lastSuccessLabel(poll.lastSuccessAtMs)}` : null;
   const [filter, setFilter] = useState<Filter>("all");
+  const [retryTick, setRetryTick] = useState(0);
   const inflight = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
@@ -59,7 +61,10 @@ export function TimeframeProgressTable() {
       const next = await getTimeframeProgress(controller.signal);
       if (!controller.signal.aborted) recordSuccess(next);
     } catch (e) {
-      if (!controller.signal.aborted) recordFailure(e instanceof Error ? e.message : "수집 진행률을 읽지 못했습니다.");
+      if (!controller.signal.aborted) {
+        recordFailure(e instanceof Error ? e.message : "수집 진행률을 읽지 못했습니다.");
+        setRetryTick(t => t + 1);
+      }
     }
   }, [recordSuccess, recordFailure]);
 
@@ -68,6 +73,15 @@ export function TimeframeProgressTable() {
     const timer = setInterval(() => { if (document.visibilityState !== "hidden") void load(); }, TIMEFRAME_PROGRESS_POLL_MS);
     return () => { clearInterval(timer); inflight.current?.abort(); };
   }, [load]);
+
+  // 30초 배경 폴링 주기보다 짧은 15초 유예를 지키도록, 유예 중에는 같은 5초 주기로 재확인한다.
+  useEffect(() => {
+    if (poll.failureSincePerfMs === null || poll.failed) return;
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState !== "hidden") void load();
+    }, SUMMARY_POLL_INTERVAL_MS);
+    return () => window.clearTimeout(timer);
+  }, [poll.failureSincePerfMs, poll.failed, retryTick, load]);
 
   return <section className="ds-card" style={{ padding: 16, marginBottom: 14, display: "grid", gap: 12 }} aria-label="주기별 수집 진행률">
     <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>

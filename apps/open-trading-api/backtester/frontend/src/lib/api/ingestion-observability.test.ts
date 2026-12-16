@@ -9,7 +9,7 @@ import { BasisChangePanel } from "../../components/markets/BasisChangePanel";
 import { symbolLookupKey, useSymbolNames } from "../use-symbol-names";
 import { ApiError } from "./client";
 import { coordinateFailureText, haltStatusLabel, campaignHealth, issueKindLabel, stoppedReasonLabel, observationError, decodeObservationBlock, coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation, ownerDetailGate } from "./ingestion-observability";
-import { initialStablePoll, observationTransientFailure, stablePollFailure, stablePollSuccess, stablePollTick } from "./ingestion-stability";
+import { INGESTION_FAILURE_GRACE_MS, initialStablePoll, observationTransientFailure, stablePollFailure, stablePollSuccess, stablePollTick } from "./ingestion-stability";
 
 const block = (extra = {}) => ({ market_timezone: "Asia/Seoul", authority: "kr_update_checkpoint", scope: "frozen_campaign", unit: "planned_task", snapshot_id: "kr-one", observed_at: "2026-09-04T01:00:00Z", source_updated_at: "2026-09-04T01:00:00Z", availability: "available", reason: null, target: { target_date: "2026-09-04" }, coverage_state: "reported_complete", coverage_complete: true, reported_coverage_complete: true, total: 2, processed_count: 2, processing_rate_percent: 100, coverage_rate_percent: 100, blocker_count: 0, projection_age_ms: 1, projection_stale: false, target_freshness: "not_evaluated", evidence_level: "checkpoint_reported", current_store_verification: "not_performed", ...extra });
 const envelope = (kr = block()) => ({ schema_version: 3, ingestion_observability: { schema_version: 1, ectl: block({ authority: "ectl_request_ledger", scope: "retained_request_history", unit: "request", market_timezone: null, evidence_level: "request_state_reported", coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null, coverage_rate_percent: null, reason: "expected_bucket_evidence_not_projected" }), kr_incremental: kr, us_incremental: block({ authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg", market_timezone: "America/New_York", reported_coverage_complete: false, coverage_complete: false, coverage_state: "reported_incomplete", retained_unresolved_count: 1 }) } });
@@ -158,7 +158,9 @@ test("BT #166 actual panel refresh keeps last normal until grace, then shows fai
   let failure = false;
   let degraded = false;
   const recordSuccess = (next: ReturnType<typeof decodeIngestionObservability>) => { state = stablePollSuccess(state, next, now, now); };
-  const recordFailure = (message: string) => { state = stablePollFailure(state, message, now); };
+  const recordFailure = (message: string, perfAtMs = now, nextData?: ReturnType<typeof decodeIngestionObservability>) => {
+    state = stablePollFailure(state, message, perfAtMs, INGESTION_FAILURE_GRACE_MS, nextData);
+  };
   const refresh = new Function("getIngestionSummary", "recordSummarySuccess", "recordSummaryFailure", "observationError", "observationTransientFailure", js)(
     async () => {
       if (failure) throw Error("transport outage");
@@ -174,12 +176,17 @@ test("BT #166 actual panel refresh keeps last normal until grace, then shows fai
     },
     recordSuccess, recordFailure, observationError, observationTransientFailure,
   ) as (signal?: AbortSignal) => Promise<void>;
-  const freshness = () => ({
-    receivedAtMs: state.lastSuccessPerfMs,
-    readFailed: state.failed,
-    pendingFailure: state.failureSinceMs !== null && !state.failed,
-    lastSuccessAtMs: state.lastSuccessAtMs,
-  });
+  const freshness = () => {
+    const withData = state.failed && state.pendingData !== null;
+    return {
+      receivedAtMs: state.displayPerfMs,
+      readFailed: state.failed && !withData,
+      pendingFailure: state.failureSincePerfMs !== null && !state.failed,
+      failureSincePerfMs: state.failureSincePerfMs,
+      failureShown: state.failed,
+      lastSuccessAtMs: state.lastSuccessAtMs,
+    };
+  };
   const green = () => (renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: state.data, freshness: freshness() })).match(/data-coverage-complete="true"/g) ?? []).length;
   const html = () => renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: state.data, freshness: freshness() }));
   now = 1_000;
@@ -224,25 +231,75 @@ test("BT #166 actual panel refresh keeps last normal until grace, then shows fai
   assert.equal(green(), 1, "recovery returns to normal once");
   assert.equal(state.failed, false);
   assert.equal(state.lastSuccessAtMs, 41_000);
-  // 서버가 200 으로 저하 캐시를 돌려줘도 같은 실패 규칙을 따른다.
+  // 15초 초과 지연 뒤 실패 도착: 이미 만료된 완료 배지를 정상으로 되감지 않는다.
+  failure = true;
+  now = 58_000;
+  await refresh();
+  assert.equal(state.failed, false);
+  assert.equal(state.failureSincePerfMs, 58_000);
+  assert.equal(green(), 0, "delayed failure must not revive expired completion badge");
+  assert.match(html(), /화면 자료가 15초 넘게 갱신되지 않았습니다/);
+  state = stablePollTick(state, 73_000);
+  assert.equal(green(), 0);
+  assert.match(html(), /마지막 성공 1970-01-01 09:00:41 KST/);
+  assert.match(html(), /관측 갱신 실패/);
+  failure = false;
+  now = 74_000;
+  await refresh();
+  assert.equal(green(), 1);
+  // 서버가 200 으로 일시 저하 캐시를 돌려줘도 같은 실패 규칙을 따르고, 유예 뒤에는 저하 데이터를 격리 표시한다.
   degraded = true;
-  now = 42_000;
+  now = 75_000;
   await refresh();
   assert.equal(green(), 1, "single degraded response keeps last normal");
   assert.equal(state.failed, false);
-  state = stablePollTick(state, 57_000);
-  assert.equal(green(), 0, "sustained degraded response shows failure");
+  state = stablePollTick(state, 89_999);
+  assert.equal(green(), 1);
+  state = stablePollTick(state, 90_000);
+  assert.equal(state.failed, true);
+  assert.equal(freshness().readFailed, false, "degraded sustained failure keeps normal-owner isolation");
+  assert.equal(freshness().failureShown, true);
+  const degradedHtml = html();
+  assert.match(degradedHtml, /수집 상태 미확인/);
+  assert.match(degradedHtml, /마지막 성공 1970-01-01 09:01:14 KST/);
+  assert.match(degradedHtml, /화면 갱신 보류: 조회 시간이 초과되었습니다/);
   degraded = false;
-  now = 58_000;
+  now = 91_000;
   await refresh();
   assert.equal(green(), 1);
-  // 시간 경과 신선도 계약은 그대로다(유예가 아닌 정상 수신 뒤 15초 초과).
+  // 시간 경과 신선도 계약은 그대로다(유예가 아닌 정상 수신 뒤 15초 초과, 벽시계 역행 무관).
   const wall = t.mock.method(Date, "now", () => -99_999_999);
-  now = 73_001;
+  now = 106_001;
   assert.equal(green(), 0, "server age plus monotonic elapsed expires despite wall-clock rollback");
   wall.mock.restore();
   assert.ok(state.data && JSON.stringify(state.data) === retained);
-  t.diagnostic("BT166: single failure green=1; grace failure green=0 with last success; recovery green=1; degraded grace same; monotonic 15001ms green=0");
+  t.diagnostic("BT166: single failure green=1; grace failure green=0 with last success; delayed failure no revival; degraded grace isolates data; monotonic 15001ms green=0");
+});
+
+test("BT #166 permanent degraded_reason stays isolated without discarding normal owners", () => {
+  const payload = envelope() as { schema_version: number; ingestion_observability: Record<string, unknown> };
+  const us = block({
+    authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg",
+    market_timezone: "America/New_York", coverage_state: "reported_complete", coverage_complete: true,
+    reported_coverage_complete: true, total: 2, processed_count: 2, blocker_count: 0,
+  });
+  const usPeriod = block({ ...us, authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg", market_timezone: "America/New_York" });
+  payload.ingestion_observability = {
+    ...payload.ingestion_observability,
+    kr_incremental: block({
+      coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null,
+      degraded_reason: "too_large", projection_stale: true,
+    }),
+    us_incremental: us,
+    us_period_incremental: usPeriod,
+  };
+  const decoded = decodeIngestionObservability({ ...payload, basis_changes: { schema_version: 1, total: 1, truncated: false, items: [{ market: "kr", venue: "krx", symbol: "005930", period: "D", detected_at: "2026-12-15T01:00:00Z", issue_kind: "kis_scale_mismatch", reference_bucket: null, ratio: null, receiving: false }] } });
+  assert.equal(observationTransientFailure(decoded), false);
+  const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decoded, freshness: { receivedAtMs: performance.now(), readFailed: false } }));
+  assert.match(html, /화면 갱신 보류: 조회 범위 초과/);
+  assert.match(html, /갱신 지연 원인: 조회 범위 초과/);
+  assert.match(html, /data-coverage-complete="true"/, "normal owner completion remains exposed");
+  assert.equal(decoded.basisChanges?.status, "ok", "basis changes are not discarded with the degraded owner");
 });
 
 test("N7S9 page producer fields are required with owner-specific nullable errors", () => {

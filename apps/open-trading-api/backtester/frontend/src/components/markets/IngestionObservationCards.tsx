@@ -6,14 +6,19 @@ import Link from "next/link";
 import { statusTimestamp } from "../../lib/display";
 import { shortDate, shortTime } from "../../lib/api/ingestion-display";
 import { campaignHealth, issueKindLabel, coordinateStateLabel, OBSERVATION_OWNERS, observationPresentation, type ObservationFreshness, type ObservationView } from "../../lib/api/ingestion-observability";
-import { lastSuccessLabel } from "../../lib/api/ingestion-stability";
+import { lastSuccessLabel, stablePresentationPerfNow } from "../../lib/api/ingestion-stability";
 
 export function IngestionObservationCards({ observations, freshness }: { observations: ObservationView | null; freshness: ObservationFreshness }) {
   const [clockMs, setClockMs] = useState(() => performance.now());
   const pending = freshness.pendingFailure === true && freshness.receivedAtMs !== null;
-  const nowMs = pending ? freshness.receivedAtMs! : Math.max(clockMs, freshness.receivedAtMs ?? 0);
+  const nowMs = stablePresentationPerfNow(
+    freshness.receivedAtMs,
+    pending ? freshness.failureSincePerfMs ?? null : null,
+    Math.max(clockMs, freshness.receivedAtMs ?? 0),
+  );
+  const failureVisible = freshness.readFailed || freshness.failureShown === true;
   useEffect(() => {
-    // 실패 유예 동안에는 마지막 정상 수신 시점에 표시를 고정한다.
+    // 실패 유예 동안에는 실패 시작 시각(단조)에 표시를 고정한다. 이미 15초를 넘긴 창은 되감지 않는다.
     if (freshness.pendingFailure && freshness.receivedAtMs !== null) return;
     // Wake precisely when the earliest still-fresh block expires, even when
     // polling hangs or the tab is hidden. Visibility also rechecks suspended tabs.
@@ -40,7 +45,7 @@ export function IngestionObservationCards({ observations, freshness }: { observa
   });
   // 상태 배지는 화면 위 한 곳에만 둔다.
   const unknown = (x: typeof views[number]) => x.owner !== "ectl" && x.health.label === "상태 미확인" && x.view.label !== "관측 갱신 지연";
-  const overall = freshness.readFailed || views.some(x => x.block.status !== "ok" || unknown(x)) ? { text: "확인 필요", cls: "ds-badge--down" }
+  const overall = failureVisible || views.some(x => x.block.status !== "ok" || unknown(x)) ? { text: "확인 필요", cls: "ds-badge--down" }
     : views.some(x => x.health.warning) ? { text: "지연", cls: "ds-badge--down" }
     : views.some(x => x.view.label === "관측 갱신 지연") ? { text: "갱신 지연", cls: "ds-badge--muted" }
     : { text: "정상", cls: "ds-badge--up" };
@@ -51,7 +56,7 @@ export function IngestionObservationCards({ observations, freshness }: { observa
     <style>{".ing-obs-tiles .ds-stat-value { font-size: 18px; line-height: 1.25; white-space: nowrap; }"}</style>
     <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 10 }}>
       <span className={`ds-badge ${overall.cls}`} style={{ flexShrink: 0, whiteSpace: "nowrap" }} role={overall.text === "정상" ? undefined : "status"}>{paused && !freshness.readFailed ? "수집 일시 정지 중" : overall.text}</span>
-      <span className="ds-muted">{freshness.readFailed ? `수집 상태 미확인 · ${lastSuccessLabel(freshness.lastSuccessAtMs ?? null)}` : paused ? "마지막 수집 기록에 일시 정지가 남아 있습니다. 아래 숫자는 당시 누적 기록입니다." : overall.text === "정상" ? "수집 기록이 최신입니다" : overall.text === "갱신 지연" ? "화면 자료가 15초 넘게 갱신되지 않았습니다" : overall.text === "지연" ? "수집 기록이 15분 넘게 갱신되지 않은 항목이 있습니다 (일시 중지일 수 있음)" : "일부 자료를 확인하지 못했습니다"}</span>
+      <span className="ds-muted">{failureVisible ? `수집 상태 미확인 · ${lastSuccessLabel(freshness.lastSuccessAtMs ?? null)}` : paused ? "마지막 수집 기록에 일시 정지가 남아 있습니다. 아래 숫자는 당시 누적 기록입니다." : overall.text === "정상" ? "수집 기록이 최신입니다" : overall.text === "갱신 지연" ? "화면 자료가 15초 넘게 갱신되지 않았습니다" : overall.text === "지연" ? "수집 기록이 15분 넘게 갱신되지 않은 항목이 있습니다 (일시 중지일 수 있음)" : "일부 자료를 확인하지 못했습니다"}</span>
     </div>
     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(260px, 100%), 1fr))", gap: 12 }}>
     {views.map(({ owner, block, view, health }) => {

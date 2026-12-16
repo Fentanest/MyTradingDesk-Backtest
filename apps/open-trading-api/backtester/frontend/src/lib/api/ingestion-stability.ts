@@ -12,10 +12,19 @@ import { OBSERVATION_OWNERS, type ObservationView } from "./ingestion-observabil
 export const INGESTION_FAILURE_GRACE_MS = 15_000;
 
 export type StablePollState<T> = {
+  /** 표시할 데이터. 유예 중에는 마지막 정상 값, 유예 초과 뒤에는 실패 응답 데이터(있으면). */
   data: T | null;
+  /** 유예 중 보관한 실패 응답 데이터(400/200 저하 응답 등). */
+  pendingData: T | null;
+  pendingDataPerfMs: number | null;
+  /** 표시용 마지막 완전 성공의 벽시계 시각. */
   lastSuccessAtMs: number | null;
+  /** 마지막 완전 성공의 단조 시각. */
   lastSuccessPerfMs: number | null;
-  failureSinceMs: number | null;
+  /** 현재 표시 데이터의 수신 단조 시각(신선도 계산). */
+  displayPerfMs: number | null;
+  /** 실패 시작 단조 시각. 유예 경과 판정은 이 단조 시계만 쓴다. */
+  failureSincePerfMs: number | null;
   failed: boolean;
   pendingError: string | null;
 };
@@ -23,9 +32,12 @@ export type StablePollState<T> = {
 export function initialStablePoll<T>(): StablePollState<T> {
   return {
     data: null,
+    pendingData: null,
+    pendingDataPerfMs: null,
     lastSuccessAtMs: null,
     lastSuccessPerfMs: null,
-    failureSinceMs: null,
+    displayPerfMs: null,
+    failureSincePerfMs: null,
     failed: false,
     pendingError: null,
   };
@@ -41,35 +53,87 @@ export function stablePollSuccess<T>(
   return {
     ...state,
     data,
+    pendingData: null,
+    pendingDataPerfMs: null,
     lastSuccessAtMs: atMs,
     lastSuccessPerfMs: perfMs,
-    failureSinceMs: null,
+    displayPerfMs: perfMs,
+    failureSincePerfMs: null,
     failed: false,
     pendingError: null,
   };
 }
 
-/** 실패 기록. 마지막 정상 값이 없을 때만 즉시 표시하고, 있으면 유예 뒤 한 번만 표시한다. */
+/**
+ * 실패 기록. 마지막 정상 값이 없을 때만 즉시 표시하고, 있으면 유예 뒤 한 번만
+ * 표시한다. 실패 응답에 화면 데이터가 있으면 유예 초과 시 정상 오너와 실제
+ * 저하 사유를 버리지 않고 그 데이터를 격리 표시한다.
+ */
 export function stablePollFailure<T>(
   state: StablePollState<T>,
   error: string,
-  atMs: number,
+  perfAtMs: number,
   graceMs = INGESTION_FAILURE_GRACE_MS,
+  nextData?: T | null,
 ): StablePollState<T> {
-  const failureSinceMs = state.failureSinceMs ?? atMs;
-  const failed = state.data === null || state.failed || atMs - failureSinceMs >= graceMs;
-  return { ...state, failureSinceMs, failed, pendingError: error };
+  const pendingData = nextData === undefined ? null : nextData;
+  // 초기 로드에는 보호할 마지막 정상 값이 없다. 실제 응답 데이터를 바로 노출한다.
+  if (state.data === null && pendingData !== null) {
+    return {
+      ...state,
+      data: pendingData,
+      pendingData,
+      pendingDataPerfMs: perfAtMs,
+      displayPerfMs: perfAtMs,
+      failureSincePerfMs: null,
+      failed: false,
+      pendingError: null,
+    };
+  }
+  const failureSincePerfMs = state.failureSincePerfMs ?? perfAtMs;
+  const reached = state.data === null || state.failed || perfAtMs - failureSincePerfMs >= graceMs;
+  const showNext = reached && pendingData !== null;
+  return {
+    ...state,
+    data: showNext ? pendingData : state.data,
+    pendingData,
+    pendingDataPerfMs: pendingData !== null ? perfAtMs : null,
+    displayPerfMs: showNext ? perfAtMs : state.displayPerfMs,
+    failureSincePerfMs,
+    failed: reached,
+    pendingError: error,
+  };
 }
 
 /** 실패 유예가 끝나는 시각에 호출해 실패 상태를 한 번만 켠다. */
 export function stablePollTick<T>(
   state: StablePollState<T>,
-  atMs: number,
+  perfAtMs: number,
   graceMs = INGESTION_FAILURE_GRACE_MS,
 ): StablePollState<T> {
-  if (state.failureSinceMs === null || state.failed) return state;
-  if (state.data === null || atMs - state.failureSinceMs >= graceMs) return { ...state, failed: true };
+  if (state.failureSincePerfMs === null || state.failed) return state;
+  if (state.data === null || perfAtMs - state.failureSincePerfMs >= graceMs) {
+    const showNext = state.pendingData !== null;
+    return {
+      ...state,
+      failed: true,
+      data: showNext ? state.pendingData : state.data,
+      displayPerfMs: showNext ? state.pendingDataPerfMs ?? perfAtMs : state.displayPerfMs,
+    };
+  }
   return state;
+}
+
+/** 유예 중에는 실패 시작 시각으로 화면 시계를 고정하되, 이미 만료된 창은 되감지 않는다. */
+export function stablePresentationPerfNow(
+  receivedAtPerfMs: number | null,
+  freezeAtPerfMs: number | null,
+  livePerfMs: number,
+): number {
+  if (freezeAtPerfMs !== null && receivedAtPerfMs !== null) {
+    return Math.max(receivedAtPerfMs, freezeAtPerfMs);
+  }
+  return Math.max(livePerfMs, receivedAtPerfMs ?? 0);
 }
 
 export function lastSuccessLabel(lastSuccessAtMs: number | null): string {
@@ -77,34 +141,39 @@ export function lastSuccessLabel(lastSuccessAtMs: number | null): string {
   return `마지막 성공 ${statusTimestamp(new Date(lastSuccessAtMs).toISOString())}`;
 }
 
-/** 서버가 200으로 오래된/저하 캐시를 돌려준 경우도 조회 실패로 취급한다. */
+const TRANSIENT_FAILURE_REASONS = new Set(["projection_timeout", "projection_unavailable", "projection_busy"]);
+
+/**
+ * 서버가 200으로 돌려준 응답 중 실제 일시 캐시/타임아웃 저하만 실패로 본다.
+ * 영구·구조 오류(degraded_reason too_large/checkpoint_io_error, protocol_error,
+ * 이전 스키마 등)는 일시 실패가 아니므로 응답 전체를 버리지 않고 오너별로 격리한다.
+ */
 export function observationTransientFailure(view: ObservationView): boolean {
   return OBSERVATION_OWNERS.some(owner => {
     const block = view[owner];
-    if (block.status === "unsupported" || block.status === "unsupported_version") return false;
-    if (block.status !== "ok") return true;
+    if (block.status !== "ok") return false;
     const value = block.value;
-    if (value.degraded_reason) return true;
-    if (value.availability === "available" && value.projection_stale) return true;
-    return value.availability === "unavailable";
+    if (value.degraded_reason && TRANSIENT_FAILURE_REASONS.has(value.degraded_reason)) return true;
+    if (value.availability === "unavailable" && typeof value.reason === "string" && TRANSIENT_FAILURE_REASONS.has(value.reason)) return true;
+    return value.availability === "available" && value.projection_stale && value.degraded_reason == null;
   });
 }
 
-/** 여러 패널이 함께 쓰는 배경 조회 안정화 훅. 실패 유예 타이머도 직접 소유한다. */
+/** 여러 패널이 함께 쓰는 배경 조회 안정화 훅. 실패 유예 타이머도 단조 시계로 소유한다. */
 export function useStablePoll<T>(graceMs = INGESTION_FAILURE_GRACE_MS) {
   const [state, setState] = useState<StablePollState<T>>(() => initialStablePoll<T>());
   const recordSuccess = useCallback((data: T, atMs = Date.now(), perfMs = performance.now()) => {
     setState(previous => stablePollSuccess(previous, data, atMs, perfMs));
   }, []);
-  const recordFailure = useCallback((error: string, atMs = Date.now()) => {
-    setState(previous => stablePollFailure(previous, error, atMs, graceMs));
+  const recordFailure = useCallback((error: string, perfAtMs = performance.now(), nextData?: T | null) => {
+    setState(previous => stablePollFailure(previous, error, perfAtMs, graceMs, nextData));
   }, [graceMs]);
   const reset = useCallback(() => setState(initialStablePoll<T>()), []);
   useEffect(() => {
-    if (state.failed || state.failureSinceMs === null) return;
-    const delay = Math.max(0, state.failureSinceMs + graceMs - Date.now());
-    const timer = window.setTimeout(() => setState(previous => stablePollTick(previous, Date.now(), graceMs)), delay);
+    if (state.failed || state.failureSincePerfMs === null) return;
+    const delay = Math.max(0, state.failureSincePerfMs + graceMs - performance.now());
+    const timer = window.setTimeout(() => setState(previous => stablePollTick(previous, performance.now(), graceMs)), delay);
     return () => window.clearTimeout(timer);
-  }, [state.failed, state.failureSinceMs, graceMs]);
+  }, [state.failed, state.failureSincePerfMs, graceMs]);
   return { ...state, recordSuccess, recordFailure, reset };
 }

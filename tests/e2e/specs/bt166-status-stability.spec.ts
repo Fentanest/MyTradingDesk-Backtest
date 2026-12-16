@@ -90,7 +90,7 @@ const emptyPage = (owner: string) => json({
   owner, snapshot_id: "snap", observed_at: nowIso, total: 0, returned_count: 0, next_cursor: null, rows: [],
 });
 
-type Controls = { mode: "ok" | "intermittent" | "fail" | "recover"; poll: number; timeframeRequests: number; timeframeFailOnce: boolean };
+type Controls = { mode: "ok" | "intermittent" | "fail" | "recover"; poll: number; timeframeRequests: number; timeframeFailOnce: boolean; timeframeFailOnRequest: number | null };
 async function baseMock(page: Page, controls: Controls) {
   await page.route("**/api/candles/ingestion/summary", route => {
     controls.poll += 1;
@@ -102,6 +102,10 @@ async function baseMock(page: Page, controls: Controls) {
   await page.route("**/api/candles/ingestion/expected-coordinates?**", route => route.fulfill(expectedPage()));
   await page.route("**/api/candles/ingestion/timeframe-progress", route => {
     controls.timeframeRequests += 1;
+    if (controls.timeframeFailOnRequest === controls.timeframeRequests) {
+      controls.timeframeFailOnRequest = null;
+      return route.fulfill(json({ error: { code: "projection_unavailable" } }, 503));
+    }
     if (controls.timeframeFailOnce) {
       controls.timeframeFailOnce = false;
       return route.fulfill(json({ error: { code: "projection_unavailable" } }, 503));
@@ -133,7 +137,7 @@ async function shot(page: Page, name: string) {
 
 test("BT #166 간헐 실패(503·저하 캐시) 속 배경 갱신 문구는 변하지 않는다", async ({ page }, info) => {
   test.setTimeout(75_000);
-  const controls: Controls = { mode: "intermittent", poll: 0, timeframeRequests: 0, timeframeFailOnce: false };
+  const controls: Controls = { mode: "intermittent", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: null };
   await baseMock(page, controls);
   await page.goto(`${gateway}/backtest/markets/candle-store`);
   await expect(page.getByText("수집 완료 기록", { exact: true })).toBeVisible();
@@ -182,7 +186,7 @@ test("BT #166 간헐 실패(503·저하 캐시) 속 배경 갱신 문구는 변�
 
 test("BT #166 지속 실패는 유예 뒤 한 번만 미확인+마지막 성공 시각으로 바뀌고 회복 시 한 번 돌아온다", async ({ page }, info) => {
   test.setTimeout(90_000);
-  const controls: Controls = { mode: "fail", poll: 0, timeframeRequests: 0, timeframeFailOnce: false };
+  const controls: Controls = { mode: "fail", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: null };
   await baseMock(page, controls);
   // 첫 성공을 확보한 뒤 다음 폴링부터 지속 실패로 전환한다.
   controls.mode = "ok";
@@ -246,4 +250,39 @@ test("BT #166 지속 실패는 유예 뒤 한 번만 미확인+마지막 성공 
   expect(finalText).toBe(normalText);
   expect(finalText).not.toContain("마지막 성공");
   expect(finalText).toContain("범위 초과 · 미검증");
+});
+
+test("BT #166 timeframe-progress 배경 폴링 단발 503은 수동 클릭 없이 유예 안 자동 재시도로 회복한다", async ({ page }, info) => {
+  test.setTimeout(100_000);
+  const controls: Controls = { mode: "ok", poll: 0, timeframeRequests: 0, timeframeFailOnce: false, timeframeFailOnRequest: 2 };
+  await baseMock(page, controls);
+  await page.goto(`${gateway}/backtest/markets/candle-store`);
+  await expect(page.getByText("수집 완료 기록", { exact: true })).toBeVisible();
+  await expect.poll(() => controls.timeframeRequests).toBeGreaterThanOrEqual(1);
+  const initialText = normalize(await readText(page));
+  const started = Date.now();
+  const samples: string[] = [];
+  let failedRequestSeen = false;
+  while (Date.now() - started < 45_000) {
+    const text = normalize(await readText(page));
+    samples.push(text);
+    if (controls.timeframeRequests >= 2) failedRequestSeen = true;
+    if (failedRequestSeen && controls.timeframeRequests >= 3) {
+      await page.waitForTimeout(1_000);
+      samples.push(normalize(await readText(page)));
+      break;
+    }
+    await page.waitForTimeout(500);
+  }
+  const unique = [...new Set(samples)];
+  const record = {
+    scenario: "timeframe-background-retry", project: info.project.name, timeframeRequests: controls.timeframeRequests,
+    samples: samples.length, unique: unique.length, initial: initialText,
+    changedAt: samples.map((sample, index) => sample === samples[0] ? null : index).filter(index => index !== null),
+  };
+  saveRecord(`bt166-timeframe-retry-${info.project.name}`, record);
+  expect(failedRequestSeen, "30초 배경 폴링 단발 503이 응답으로 실제 도착해야 한다").toBe(true);
+  expect(controls.timeframeRequests, "수동 클릭 없이 유예 안 자동 재시도가 성공해야 한다").toBeGreaterThanOrEqual(3);
+  expect(unique.length, `문구 기록: ${JSON.stringify(record.changedAt)}`).toBe(1);
+  expect(samples[0]).toBe(initialText);
 });
