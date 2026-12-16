@@ -6189,6 +6189,34 @@ async fn run_update_admitted<E: UpdateExecutor>(
     admitted: &mut bool,
     scheduled_fire_date: Option<NaiveDate>,
 ) -> Result<UpdateProgress> {
+    run_update_admitted_with_origin(
+        data_root,
+        requested_venues,
+        requested_periods,
+        requested_throttle_ms,
+        now,
+        timing,
+        executor,
+        admitted,
+        scheduled_fire_date,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_update_admitted_with_origin<E: UpdateExecutor>(
+    data_root: &str,
+    requested_venues: Vec<String>,
+    requested_periods: Vec<String>,
+    requested_throttle_ms: u64,
+    now: chrono::DateTime<Utc>,
+    timing: UpdateTiming,
+    executor: &mut E,
+    admitted: &mut bool,
+    scheduled_fire_date: Option<NaiveDate>,
+    breaker_auto_retry: bool,
+) -> Result<UpdateProgress> {
     let _maintenance_writer = collection_gate::collector(data_root)?;
     let _ledger_permit = match runtime_write_after_contention(data_root).await {
         Ok(permit) => permit,
@@ -6313,10 +6341,12 @@ async fn run_update_admitted<E: UpdateExecutor>(
         progress.breaker_retry_count = 0;
         progress.breaker_next_retry_at = None;
         progress.requeued_provisional_count = 0;
-        progress.scheduled_fire = scheduled_fire_date.map(|fire_date| ScheduledFireOrigin {
-            venue: normalize_venue(&requested_venue_primary).to_string(),
-            fire_date: fire_date.format("%Y-%m-%d").to_string(),
-        });
+        progress.scheduled_fire = scheduled_fire_date
+            .filter(|_| !breaker_auto_retry)
+            .map(|fire_date| ScheduledFireOrigin {
+                venue: normalize_venue(&requested_venue_primary).to_string(),
+                fire_date: fire_date.format("%Y-%m-%d").to_string(),
+            });
         progress.campaign_id = format!("kr-equity-{}-{}", target_date, now.timestamp_millis());
         progress.started_at = now.to_rfc3339();
         progress.errors = 0;
@@ -6339,6 +6369,25 @@ async fn run_update_admitted<E: UpdateExecutor>(
     progress.target_date = target_date;
     progress.current.clear();
     progress.periods = periods.clone();
+    // BT #158 r5: a scheduled fire that takes over or merges into an
+    // un-attributed campaign claims it as this fire's campaign only when the
+    // campaign already covers the full scheduled periods. A narrower manual
+    // campaign (e.g. D-only) stays un-attributed so the scheduled fire still
+    // runs separately. Breaker timer auto-resume is not a scheduled fire.
+    if (resuming || same_day_merge)
+        && !breaker_auto_retry
+        && progress.scheduled_fire.is_none()
+    {
+        if let Some(fire_date) = scheduled_fire_date {
+            let scheduled = scheduled_periods();
+            if scheduled.iter().all(|period| periods.contains(period)) {
+                progress.scheduled_fire = Some(ScheduledFireOrigin {
+                    venue: normalize_venue(&requested_venue_primary).to_string(),
+                    fire_date: fire_date.format("%Y-%m-%d").to_string(),
+                });
+            }
+        }
+    }
     progress.venues = venues.clone();
     progress.throttle_ms = throttle_ms;
     progress.updated_at = now.to_rfc3339();
@@ -6902,6 +6951,7 @@ async fn run_update(
         requested_throttle_ms,
         &mut admitted,
         scheduled_fire_date,
+        false,
     )
     .await;
 }
@@ -6913,6 +6963,7 @@ async fn run_update_tracked(
     requested_throttle_ms: u64,
     admitted: &mut bool,
     scheduled_fire_date: Option<NaiveDate>,
+    breaker_auto_retry: bool,
 ) -> Option<UpdateProgress> {
     // 시드 백필은 이 표시가 있는 동안 레그 경계에서 양보한다(PLAN-v0.3 NB1 규칙의 국장 판).
     let _regular = crate::backfill_util::RegularUpdateMark::new("kr", &state.data_root);
@@ -6923,7 +6974,7 @@ async fn run_update_tracked(
         allow_rebase: true,
         max_physical_attempts: None,
     };
-    match run_update_admitted(
+    match run_update_admitted_with_origin(
         &state.data_root,
         requested_venues,
         requested_periods,
@@ -6933,6 +6984,7 @@ async fn run_update_tracked(
         &mut executor,
         admitted,
         scheduled_fire_date,
+        breaker_auto_retry,
     )
     .await
     {
@@ -6989,6 +7041,7 @@ fn spawn_breaker_retry_update(
             throttle_ms,
             &mut admitted,
             Some(fire_date),
+            true,
         )
         .await;
         let Some(origin) = scheduled_fire else {
@@ -7904,7 +7957,7 @@ fn spawn_scheduled_update(
         let mut admitted = false;
         let result =
             run_update_tracked(
-                &state, vec![venue.clone()], periods.clone(), throttle_ms, &mut admitted, Some(fire_date),
+                &state, vec![venue.clone()], periods.clone(), throttle_ms, &mut admitted, Some(fire_date), false,
             )
             .await;
         // Only a returned, admitted result that is not drained, is this venue's
