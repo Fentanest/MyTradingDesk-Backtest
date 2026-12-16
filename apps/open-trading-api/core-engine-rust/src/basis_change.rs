@@ -114,15 +114,26 @@ pub(crate) fn active(state: &UpdateCoordinateState) -> bool {
 /// D548 automatic reimport is limited to daily price-overlap holds. Non-price
 /// basis holds (`existing basis unproved`, LS recovery basis differs, period
 /// unconfirmed) carry no old/new close ratio and stay on the manual list only.
+/// Pre-12/15 records can lack the ratio/bucket detail; they qualify only when
+/// the persisted failure reason classifies as a scale mismatch.
 pub(crate) fn price_mismatch(state: &UpdateCoordinateState) -> bool {
     if !active(state) || state.timeframe != "D" {
         return false;
     }
-    state.basis_change.as_ref().is_some_and(|basis| {
-        basis.ratio.is_some()
-            && basis.reference_bucket.is_some()
-            && basis.issue_kind.as_deref() != Some("ls_period_unconfirmed")
-    })
+    if state
+        .basis_change
+        .as_ref()
+        .and_then(|basis| basis.issue_kind.as_deref())
+        == Some("ls_period_unconfirmed")
+    {
+        return false;
+    }
+    if state.basis_change.as_ref().is_some_and(|basis| {
+        basis.ratio.is_some() && basis.reference_bucket.is_some()
+    }) {
+        return true;
+    }
+    basis_issue_kind(&state.last_error) == "kis_scale_mismatch"
 }
 
 fn storage_venue(state: &UpdateCoordinateState) -> String {
