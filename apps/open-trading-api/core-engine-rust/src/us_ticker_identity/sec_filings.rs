@@ -164,6 +164,9 @@ pub(crate) fn map_filing_exchange(raw: &str) -> Option<&'static str> {
     if lower.is_empty() {
         return None;
     }
+    if lower.contains("nasdaq texas") || lower.contains("cboe") || lower.contains("bats") {
+        return None;
+    }
     if lower.contains("nasdaq") {
         return Some("NAS");
     }
@@ -177,9 +180,6 @@ pub(crate) fn map_filing_exchange(raw: &str) -> Option<&'static str> {
         || lower == "amex"
     {
         return Some("AMS");
-    }
-    if lower.contains("cboe") || lower.contains("bats") {
-        return None;
     }
     if lower == "nyse" || lower.contains("new york stock exchange") {
         return Some("NYS");
@@ -1453,7 +1453,12 @@ fn mapped_exchanges_in_text(text: &str) -> BTreeSet<&'static str> {
     if lower.is_empty() {
         return found;
     }
-    if lower.contains("nasdaq") {
+    let nasdaq_scrubbed = if lower.contains("nasdaq texas") {
+        lower.replace("nasdaq texas", " ")
+    } else {
+        lower.clone()
+    };
+    if nasdaq_scrubbed.contains("nasdaq") {
         found.insert("NAS");
     }
     if lower.contains("nyse american")
@@ -1505,6 +1510,7 @@ fn mentions_unmapped_exchange(text: &str) -> bool {
         || lower.contains("nyse chicago")
         || lower.contains("nyse texas")
         || lower.contains("nyse national")
+        || lower.contains("nasdaq texas")
         || contains_ascii_word(&lower, "otc")
         || lower.contains("over-the-counter")
     {
@@ -2888,6 +2894,8 @@ mod tests {
         assert_eq!(map_filing_exchange("Nasdaq Stock Market LLC"), Some("NAS"));
         assert_eq!(map_filing_exchange("Cboe BZX Exchange, Inc."), None);
         assert_eq!(map_filing_exchange("BATS BZX Exchange"), None);
+        assert_eq!(map_filing_exchange("Nasdaq Texas"), None);
+        assert_eq!(map_filing_exchange("NYSE Texas"), None);
 
         let cand = SubmissionFilingCandidate {
             cik: "0001742912".into(),
@@ -3076,6 +3084,7 @@ mod tests {
             ("MIAX Pearl Equities", "NAS"),
             ("the Long-Term Stock Exchange", "NYS"),
             ("the Chicago Stock Exchange", "NYS"),
+            ("Nasdaq Texas", "NAS"),
         ] {
             let html = format!(
                 "<html><body>Common Stock (UNMP) will commence trading on {venue} on June 12, 2026.</body></html>"
