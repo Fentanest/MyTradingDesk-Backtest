@@ -22,6 +22,10 @@ RUN_REAL_LEAN_DEFAULTS=1 R_TEST_LEAN_DEFAULT_OUTPUT="$task_artifacts/lean-defaul
   PYTEST_ADDOPTS='' nice -n 15 "$task_python" -m pytest -q -s \
   apps/open-trading-api/backtester/tests/lean_defaults_numeric_probe.py \
   --junitxml="$task_artifacts/lean.xml"
+RUN_REAL_LEAN_E2E=1 \
+  PYTEST_ADDOPTS='' nice -n 15 "$task_python" -m pytest -q -s \
+  apps/open-trading-api/backtester/tests/lean_real_run_krus_probe.py \
+  --junitxml="$task_artifacts/lean-e2e.xml"
 "$task_python" - "$task_artifacts" <<'PY'
 import json
 import math
@@ -30,13 +34,13 @@ import sys
 import xml.etree.ElementTree as ET
 root = Path(sys.argv[1])
 counts = {}
-for stage in ('python', 'scripts', 'lean'):
+for stage in ('python', 'scripts', 'lean', 'lean-e2e'):
     cases = list(ET.parse(root / f'{stage}.xml').getroot().iter('testcase'))
     assert cases, f'{stage}: no selected tests'
     assert all(case.find('failure') is None and case.find('error') is None for case in cases)
     assert all(case.find('skipped') is None for case in cases), f'{stage}: required tests skipped'
     counts[stage] = len(cases)
-assert counts['lean'] == 1
+assert counts['lean'] == 1 and counts['lean-e2e'] == 1
 evidence_path = root / 'lean-defaults.json'
 assert evidence_path.is_file(), 'actual LEAN numeric evidence missing'
 evidence = json.loads(evidence_path.read_text())
@@ -62,5 +66,5 @@ assert observed == evidence['finite_fields'], 'finite field metadata mismatch'
 assert sum(observed.values()) == 38, 'finite field count'
 
 (root / 'required-tests.json').write_text(json.dumps(counts, indent=2) + '\n')
-print(f"BT_UNCOVER_FINAL: {sum(counts.values())} passed across 3 required stages; skipped=0; {counts}")
+print(f"BT_UNCOVER_FINAL: {sum(counts.values())} passed across 4 required stages; skipped=0; {counts}")
 PY

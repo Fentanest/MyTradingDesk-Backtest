@@ -478,6 +478,7 @@ async fn bt147_b_same_day_merge_does_not_shrink_done_display() {
                     message: "stop".into(),
                     retry_after_secs: None,
                     proof_ids: vec![],
+                    basis_change: None,
                 })
             })
         }

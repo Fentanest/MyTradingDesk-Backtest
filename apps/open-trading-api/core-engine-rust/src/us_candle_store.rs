@@ -1092,9 +1092,7 @@ async fn merge_write_impl<'a>(
                     let stored = period_completion::membership(&old, period);
                     let incoming = period_completion::membership(new, period);
                     anyhow::ensure!(
-                        old.is_empty()
-                            || (!stored.is_disjoint(&incoming)
-                                && !period_completion::mismatch(&old, new, period)),
+                        old.is_empty() || !stored.is_disjoint(&incoming),
                         "recovery_conflict: KIS price basis overlap missing or changed"
                     );
                 }
@@ -1102,6 +1100,12 @@ async fn merge_write_impl<'a>(
             }
         },
         |permit, rows| {
+            if missing_only && matches!(period, "W" | "M" | "Y") {
+                let old = crate::candle_csv::read(&path)?;
+                if let Some(detail) = period_completion::mismatch_rows(data_root, &old, &rows, period)? {
+                    return Err(period_completion::mismatch_error(detail));
+                }
+            }
             crate::candle_wal::merge_runtime(
                 permit,
                 data_root,
@@ -1147,11 +1151,6 @@ async fn write_period(
             period_completion::membership(&existing, period).is_subset(&replaced),
             "recovery_conflict: rebase would drop stored buckets"
         );
-    } else {
-        anyhow::ensure!(
-            !period_completion::mismatch(&existing, bars, period),
-            "recovery_conflict: concurrent price basis change"
-        );
     }
     crate::candle_integrity::validate_or_quarantine(
         root,
@@ -1161,6 +1160,11 @@ async fn write_period(
     )?;
     let coordinate = crate::candle_wal::coordinate(root, &path)?;
     let mut attributed = crate::candle_provenance::attribute(root, &coordinate, bars, period)?;
+    if !replace {
+        if let Some(detail) = period_completion::mismatch_rows(root, &old, &attributed, period)? {
+            return Err(period_completion::mismatch_error(detail));
+        }
+    }
     if replace { attributed.extend(protected);attributed.sort_by_key(|r|r.candle.ts);attributed.dedup_by_key(|r|r.candle.ts); }
     if attributed.is_empty() && !bad_buckets.is_empty() {return Ok(old.len());}
     let count=crate::candle_wal::merge_runtime(
@@ -4504,6 +4508,70 @@ async fn update_symbol_period(
             )
             .await;
         }
+        let fetched = fetch_daily_period_stage(
+            state,
+            DailyStageRequest {
+                sym,
+                period,
+                target_trading_date,
+                bucket_id,
+                observe_trading_date,
+                daily_back_days,
+                max_physical_attempts,
+                weekend_now,
+            },
+            budget,
+        )
+        .await?;
+        commit_daily_period_stage(state, fetched).await
+    })
+    .await
+}
+
+/// Everything the LS-facing half of a non-minute, non-completion update leg
+/// produced. It owns its data so the storage half can run after the TR slot is
+/// returned (BT #67 R2).
+struct FetchedDailyStage {
+    sym: UsSymbol,
+    period: String,
+    target_trading_date: String,
+    daily_back_days: i64,
+    fetched: OverseasChartFetch,
+    weekend_admission: Option<crate::weekend_period_queue::PeriodAdmission>,
+    observed_target_row: bool,
+    verified_target_zero_volume: bool,
+    bars: Vec<Candle>,
+    proofs: Vec<crate::candle_ingestion::ProviderProof>,
+}
+
+struct DailyStageRequest<'a> {
+    sym: &'a UsSymbol,
+    period: &'a str,
+    target_trading_date: &'a str,
+    bucket_id: &'a str,
+    observe_trading_date: Option<&'a str>,
+    daily_back_days: i64,
+    max_physical_attempts: Option<u8>,
+    weekend_now: Option<i64>,
+}
+
+/// Stage 1: LS reads and response shaping. Touches no canonical store.
+async fn fetch_daily_period_stage(
+    state: &EngineState,
+    request: DailyStageRequest<'_>,
+    budget: &mut RunBudget,
+) -> Result<FetchedDailyStage> {
+    let DailyStageRequest {
+        sym,
+        period,
+        target_trading_date,
+        bucket_id,
+        observe_trading_date,
+        daily_back_days,
+        max_physical_attempts,
+        weekend_now,
+    } = request;
+    crate::candle_provenance::scope(async {
         let edate = incremental_daily_end(target_trading_date, observe_trading_date);
         let now_ts = weekend_now.unwrap_or_else(|| Utc::now().timestamp());
         // 이미 저장된 미정산 D 행이 있으면 그 가장 이른 날짜까지 창을 넓혀
@@ -4581,6 +4649,62 @@ async fn update_symbol_period(
             target_trading_date,
             now_ts,
         );
+        Ok(FetchedDailyStage {
+            sym: sym.clone(),
+            period: period.to_owned(),
+            target_trading_date: target_trading_date.to_owned(),
+            daily_back_days,
+            fetched,
+            weekend_admission,
+            observed_target_row,
+            verified_target_zero_volume,
+            bars,
+            proofs: crate::candle_provenance::captured(),
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+type DailyCommitHook = Arc<dyn Fn(&str) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+#[cfg(test)]
+static DAILY_COMMIT_HOOKS: std::sync::LazyLock<Mutex<HashMap<std::path::PathBuf, DailyCommitHook>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Stage 2: storage admission, canonical write and proof read-back. Replays the
+/// proofs stage 1 captured so attribution is identical to the one-piece leg.
+async fn commit_daily_period_stage(
+    state: &EngineState,
+    stage: FetchedDailyStage,
+) -> Result<UpdatePeriodOutcome> {
+    #[cfg(test)]
+    {
+        let hook = DAILY_COMMIT_HOOKS
+            .lock()
+            .unwrap()
+            .get(&crate::candle_store::collection_gate::canonical_root_path(&state.data_root))
+            .cloned();
+        if let Some(hook) = hook {
+            hook(&stage.sym.symbol).await;
+        }
+    }
+    let FetchedDailyStage {
+        sym,
+        period,
+        target_trading_date,
+        daily_back_days,
+        fetched,
+        weekend_admission,
+        observed_target_row,
+        verified_target_zero_volume,
+        bars,
+        proofs,
+    } = stage;
+    let (sym, period, target_trading_date) = (&sym, period.as_str(), target_trading_date.as_str());
+    crate::candle_provenance::scope(async {
+        for proof in proofs {
+            crate::candle_provenance::capture(proof);
+        }
         // `target_universe` attaches keys only for lives already in the map, so
         // an unregistered ticker's first leg still arrives with `None`. Resolve
         // its provisional/pre-existing `by-id` life before classification (a
@@ -4634,7 +4758,7 @@ async fn update_symbol_period(
             admission.complete(Utc::now().timestamp())?;
         }
         Ok(UpdatePeriodOutcome {
-            provider_gaps: update_provider_gaps(&state.data_root, &sym.symbol, period, target_trading_date, daily_back_days, completion)?,
+            provider_gaps: update_provider_gaps(&state.data_root, &sym.symbol, period, target_trading_date, daily_back_days, None)?,
             stored_rows,
             proof_ids: committed_target_proofs_keyed_async(
                 &state.data_root,
@@ -6296,13 +6420,54 @@ impl DailyRetryFlusher {
     }
 }
 
+/// One due retry after its LS stage: the coordinate lock stays with it until the
+/// storage stage has finished, the TR slot does not (BT #67 R2).
+struct DailyRetryFetched {
+    retry: UsDailyRetry,
+    sym: UsSymbol,
+    attempt_now: i64,
+    promote: bool,
+    coordinate: tokio::sync::OwnedMutexGuard<()>,
+    result: Result<FetchedDailyStage>,
+    unused: i64,
+}
+
 struct DailyRetryDone {
     retry: UsDailyRetry,
     sym: UsSymbol,
     attempt_now: i64,
     promote: bool,
     result: Result<UpdatePeriodOutcome>,
-    unused: i64,
+}
+
+enum DailyRetryEvent {
+    Fetched(Box<DailyRetryFetched>),
+    Committed(Box<DailyRetryDone>),
+}
+
+const DAILY_RETRY_SLICE_ITEMS: usize = 64;
+const DAILY_RETRY_SLICE_SECS: u64 = 60;
+
+#[cfg(test)]
+static DAILY_RETRY_SLICE_OVERRIDES: std::sync::LazyLock<
+    Mutex<HashMap<std::path::PathBuf, crate::backfill_util::UpdateSliceBudget>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn daily_retry_slice_budget(root: &str) -> crate::backfill_util::UpdateSliceBudget {
+    #[cfg(test)]
+    if let Some(budget) = DAILY_RETRY_SLICE_OVERRIDES
+        .lock()
+        .unwrap()
+        .get(&crate::candle_store::collection_gate::canonical_root_path(root))
+    {
+        return *budget;
+    }
+    #[cfg(not(test))]
+    let _ = root;
+    crate::backfill_util::UpdateSliceBudget {
+        max_items: Some(DAILY_RETRY_SLICE_ITEMS),
+        max_duration: Some(std::time::Duration::from_secs(DAILY_RETRY_SLICE_SECS)),
+    }
 }
 
 async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
@@ -6343,9 +6508,26 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
     let mut available = budget.remaining.max(0);
     let mut ledger = DailyRetryLedger::new(&st.daily_retries);
     let mut flusher = DailyRetryFlusher::new(&state.data_root);
-    let mut pending = due.into_iter().peekable();
-    let mut workers = futures::stream::FuturesUnordered::new();
+    let lease = crate::backfill_util::UpdateRunLease::acquire(
+        "us",
+        &state.data_root,
+        "us-daily-retry",
+        None,
+        &[],
+        Some(daily_retry_slice_budget(&state.data_root)),
+    );
+    // A request already pending at entry (the tick starts this run deliberately
+    // ahead of it) is not a reason to yield; one that arrives mid-run is.
+    let pending_at_entry = DAILY_UPDATE_PENDING.load(Ordering::SeqCst);
+    let mut pending: std::collections::VecDeque<UsDailyRetry> = due.into();
+    // A symbol with a date in the pipeline (LS stage or storage stage) holds
+    // back its other dates, so one symbol's dates never overlap.
+    let mut inflight_symbols: HashSet<String> = HashSet::new();
+    let mut fetch_workers = futures::stream::FuturesUnordered::new();
+    let mut commit_workers = futures::stream::FuturesUnordered::new();
     let mut stop = false;
+    let mut yielded_for_turn = false;
+    let mut dispatched = 0usize;
     // Slots are taken here, before the worker is built, and the worker runs
     // inside `collection_gate::scope`: the worker never re-enters admission, so
     // the shared capabilities cache is only touched by this loop (BT #137).
@@ -6357,9 +6539,37 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
         tokio::pin!(notified);
         notified.as_mut().enable();
         let mut slot_blocked = false;
-        // Dispatch up to min(healthy keys, shared cap) concurrent retries; the
-        // gate inside update_symbol_period admits each one exactly once.
-        while !stop && pending.peek().is_some() {
+        // Dispatch up to min(healthy keys, shared cap) concurrent LS stages; the
+        // storage stage of a finished one runs behind them without a slot.
+        while !stop && !pending.is_empty() {
+            // 레그 직전 판정(§3.3): 수집 대상에서 빠진 종목의 D 재시도는 부르지 않고 지운다.
+            let mut next = None;
+            let mut removed = false;
+            let mut i = 0;
+            while i < pending.len() {
+                if inflight_symbols.contains(&pending[i].symbol) {
+                    i += 1;
+                } else if us_leg_removed(&state.data_root, &pending[i].symbol).is_some() {
+                    let gone = pending.remove(i).expect("indexed");
+                    ledger.remove(&gone.symbol, &gone.trading_date);
+                    removed = true;
+                } else {
+                    next = Some(i);
+                    break;
+                }
+            }
+            if removed {
+                flusher.changed(&mut ledger, &mut st).await;
+            }
+            // Every remaining date belongs to a symbol still in the pipeline.
+            let Some(idx) = next else { break };
+            if (!pending_at_entry && DAILY_UPDATE_PENDING.load(Ordering::SeqCst))
+                || lease.should_yield(dispatched).is_some()
+            {
+                yielded_for_turn = true;
+                stop = true;
+                break;
+            }
             if limited && available <= 0 {
                 break;
             }
@@ -6384,7 +6594,8 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                 break;
             }
             let concurrency = healthy.min(collection_gate::cap());
-            if workers.len() >= concurrency {
+            let commit_cap = (concurrency * 2).max(2);
+            if fetch_workers.len() >= concurrency || commit_workers.len() >= commit_cap {
                 break;
             }
             let waiter = ticket.get_or_insert_with(|| collection_gate::Ticket::new(&state.data_root, "D"));
@@ -6394,23 +6605,19 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             };
             ticket = None;
             blocked_since = None;
-            let retry = pending.next().expect("peeked");
-            // 레그 직전 판정(§3.3): 수집 대상에서 빠진 종목의 D 재시도는 부르지 않고 지운다.
-            if us_leg_removed(&state.data_root, &retry.symbol).is_some() {
-                ledger.remove(&retry.symbol, &retry.trading_date);
-                flusher.changed(&mut ledger, &mut st).await;
-                continue;
-            }
+            let retry = pending.remove(idx).expect("indexed");
+            inflight_symbols.insert(retry.symbol.clone());
+            dispatched += 1;
             let allowance = if limited {
-                let free = concurrency.saturating_sub(workers.len()).max(1);
+                let free = concurrency.saturating_sub(fetch_workers.len()).max(1);
                 (available / free as i64).max(1) as u32
             } else {
                 0
             };
             available -= i64::from(allowance);
             let state = &state;
-            workers.push(async move {
-                let _slot = slot;
+            fetch_workers.push(async move {
+                let slot = slot;
                 // Same coordinate lock as the sibling collectors: two trading dates of
                 // one symbol may both be due, and must not run `D` concurrently.
                 let retry_date = parse_target_date(&retry.trading_date)
@@ -6428,7 +6635,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                         _ => None,
                     }
                 });
-                let _coordinate = crate::backfill_util::file_lock(
+                let coordinate = crate::backfill_util::file_lock(
                     &collection_lock_path(&state.data_root, "D", &retry.symbol, security_key.as_deref(), retry_date, retry_date)
                         .with_extension("collection-lock"),
                 )
@@ -6453,31 +6660,36 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                     settled_target
                 };
                 let mut local_budget = RunBudget::new(allowance);
-                let result = collection_gate::scope(update_symbol_period(
-                    state,
-                    UpdatePeriodRequest {
-                        completion: None,
-                        sym: &sym,
-                        period: "D",
-                        target_trading_date: &storage_target,
-                        bucket_id: &storage_target,
-                        observe_trading_date: Some(&retry.trading_date),
-                        daily_back_days: UPDATE_HOT_DAILY_BACK_DAYS,
-                        budget: &mut local_budget,
-                        max_physical_attempts: None,
-                        weekend_now: None,
-                    },
-                ))
-                .await;
+                let result = if shutdown_gate::is_shutting_down(&state.data_root) {
+                    Err(shutdown_gate::ShuttingDown.into())
+                } else {
+                    collection_gate::scope(fetch_daily_period_stage(
+                        state,
+                        DailyStageRequest {
+                            sym: &sym,
+                            period: "D",
+                            target_trading_date: &storage_target,
+                            bucket_id: &storage_target,
+                            observe_trading_date: Some(&retry.trading_date),
+                            daily_back_days: UPDATE_HOT_DAILY_BACK_DAYS,
+                            max_physical_attempts: None,
+                            weekend_now: None,
+                        },
+                        &mut local_budget,
+                    ))
+                    .await
+                };
+                // The LS stage is over: hand the TR slot back before storage work.
+                drop(slot);
                 let unused = if limited { local_budget.remaining.max(0) } else { 0 };
-                DailyRetryDone { retry, sym, attempt_now, promote, result, unused }
+                DailyRetryFetched { retry, sym, attempt_now, promote, coordinate, result, unused }
             });
         }
         if stop {
             ticket = None;
         }
-        let done = if slot_blocked && !stop {
-            if workers.is_empty() {
+        let event = if slot_blocked && !stop {
+            if fetch_workers.is_empty() && commit_workers.is_empty() {
                 // Another US campaign holds the slots: wait within one leg budget.
                 let started = *blocked_since.get_or_insert_with(std::time::Instant::now);
                 if started.elapsed() >= backfill_leg_budget("D").0 {
@@ -6494,19 +6706,46 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                 continue;
             }
             tokio::select! {
-                done = futures::StreamExt::next(&mut workers) => done,
+                Some(fetched) = futures::StreamExt::next(&mut fetch_workers), if !fetch_workers.is_empty() =>
+                    DailyRetryEvent::Fetched(Box::new(fetched)),
+                Some(done) = futures::StreamExt::next(&mut commit_workers), if !commit_workers.is_empty() =>
+                    DailyRetryEvent::Committed(Box::new(done)),
                 _ = &mut notified => continue,
                 _ = shutdown_gate::wait_for_shutdown(&state.data_root) => { stop = true; continue }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => continue,
             }
         } else {
-            futures::StreamExt::next(&mut workers).await
+            tokio::select! {
+                Some(fetched) = futures::StreamExt::next(&mut fetch_workers), if !fetch_workers.is_empty() =>
+                    DailyRetryEvent::Fetched(Box::new(fetched)),
+                Some(done) = futures::StreamExt::next(&mut commit_workers), if !commit_workers.is_empty() =>
+                    DailyRetryEvent::Committed(Box::new(done)),
+                else => break,
+            }
         };
-        let Some(done) = done else {
-            break;
+        let DailyRetryDone { retry, sym, attempt_now, promote, result } = match event {
+            DailyRetryEvent::Fetched(fetched) => {
+                available += fetched.unused;
+                let DailyRetryFetched { retry, sym, attempt_now, promote, coordinate, result, .. } = *fetched;
+                match result {
+                    Ok(stage) => {
+                        let state = &state;
+                        commit_workers.push(async move {
+                            let _coordinate = coordinate;
+                            let result = commit_daily_period_stage(state, stage).await;
+                            DailyRetryDone { retry, sym, attempt_now, promote, result }
+                        });
+                        continue;
+                    }
+                    Err(error) => {
+                        drop(coordinate);
+                        DailyRetryDone { retry, sym, attempt_now, promote, result: Err(error) }
+                    }
+                }
+            }
+            DailyRetryEvent::Committed(done) => *done,
         };
-        available += done.unused;
-        let DailyRetryDone { retry, sym, attempt_now, promote, result, .. } = done;
+        inflight_symbols.remove(&retry.symbol);
         match result {
             Ok(outcome) if promote && outcome.observed_target_row => {
                 ledger.remove(&retry.symbol, &retry.trading_date);
@@ -6556,6 +6795,10 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
     }
     st.daily_retry_running = false;
     flusher.finish(&mut ledger, &mut st).await;
+    if yielded_for_turn && !pending.is_empty() {
+        crate::backfill_util::mark_yielded_turn("us", &state.data_root);
+    }
+    drop(lease);
 }
 
 fn spawn_due_daily_retries(state: Arc<EngineState>, max_calls: u32) -> bool {
@@ -7667,10 +7910,16 @@ fn daily_retry_tick(
         return true;
     }
     if update_enabled {
+        let period_pending = daily_tick_summary(&state.data_root, true).resume_pending;
+        let yielded_turn = crate::backfill_util::take_yielded_turn("us", &state.data_root);
+        if yielded_turn && period_pending {
+            spawn_update_with_trigger(state, max_calls, "period_resume_after_daily");
+            return true;
+        }
         if daily_pool_open && retry_due() && spawn_due_daily_retries(state.clone(), max_calls) {
             return true;
         }
-        if daily_tick_summary(&state.data_root, true).resume_pending {
+        if period_pending {
             spawn_update_with_trigger(state, max_calls, "period_resume_after_daily");
         }
         return true;
@@ -11893,6 +12142,8 @@ mod tests {
 mod resume_scheduler_tests;
 #[cfg(test)]
 mod daily_retry_scale_tests;
+#[cfg(test)]
+mod bt67_r2_slice_pipeline_tests;
 
 #[cfg(test)]
 mod resume_on_boot_tests {
@@ -12115,13 +12366,41 @@ fn scrub_retired_update(root: &str, st: &mut UsUpdateState) -> Result<()> {
 /// Reimport invalidates one physical period, preserving other symbols/periods.
 /// The caller holds maintenance admission and a durable reset receipt/backup.
 pub(crate) fn reset_coordinate(root: &str, coordinate: &str) -> Result<()> {
+    reset_coordinate_impl(root, coordinate, false)
+}
+
+/// BT #150: period reset keeps a previously detected basis change visible with
+/// the existing `period_reset_receiving` marker until explicit reception
+/// finishes. U10 settlement still clears it immediately via `reset_coordinate`.
+pub(crate) fn reset_coordinate_preserving_basis(root: &str, coordinate: &str) -> Result<()> {
+    reset_coordinate_impl(root, coordinate, true)
+}
+
+fn reset_coordinate_impl(root: &str, coordinate: &str, preserve_basis: bool) -> Result<()> {
     crate::candle_trash::validate_coordinate(coordinate)?;
     anyhow::ensure!(coordinate.starts_with("candle-store/us/"),"US reset coordinate required");
+    let target = Path::new(root).join(coordinate);
     let parts:Vec<_>=coordinate.split('/').collect();
-    let (symbol,period)=(parts[3].trim_end_matches(".csv"),parts[2]);
+    let (symbol,period,by_id)=match parts.as_slice() {
+        ["candle-store","us","by-id",period,file] => {
+            let key = file.trim_end_matches(".csv").parse::<crate::us_ticker_identity::UsSecurityKey>()?;
+            let symbol = key.symbol().ok_or_else(|| anyhow::anyhow!("US reset by-id symbol unavailable"))?;
+            (symbol,*period,true)
+        }
+        ["candle-store","us",period,file] => (file.trim_end_matches(".csv").to_string(),*period,false),
+        _ => return Err(anyhow::anyhow!("US reset coordinate required")),
+    };
+    let leg_symbol = symbol.clone();
+    let matches = |item: &incremental::Isolation| {
+        if leg_collection_csv_path(root, &item.leg).is_some_and(|path| path == target) {
+            return true;
+        }
+        !by_id && item.leg.symbol.symbol == leg_symbol && item.leg.period == period
+    };
     let keep=|key:&str| {
         let p:Vec<_>=key.split(':').collect();
-        !matches!(p.as_slice(),["us",s,t] | ["us","regular",s,t,_] | [s,t] if *s==symbol && *t==period)
+        !(matches!(p.as_slice(),["us",s,t] | ["us","regular",s,t,_] | [s,t] if *s==leg_symbol && *t==period)
+            || (p.len()==6 && p[0]=="us" && p[1]=="regular" && p[2]==leg_symbol && p[4]==period))
     };
     if progress_path(root).try_exists()? { let _:UsProgress=serde_json::from_slice(&std::fs::read(progress_path(root))?)?; }
     if completion_snapshot_path(root).try_exists()? {read_completion_snapshot(&completion_snapshot_path(root))?;}
@@ -12144,8 +12423,43 @@ pub(crate) fn reset_coordinate(root: &str, coordinate: &str) -> Result<()> {
     for periods in [false,true] {
         if !native_update_path(root,periods).try_exists()? {continue;}
         let mut st=checked_update_state(root,periods)?;
-        st.isolated.retain(|_,i|!(i.leg.symbol.symbol==symbol && i.leg.period==period));
-        if st.inflight.as_ref().is_some_and(|i|i.leg.symbol.symbol==symbol && i.leg.period==period) {st.inflight=None;}
+        // Preserve only active basis-change entries through period-reset
+        // reception; U10 and ordinary resets remove the coordinate as before.
+        let preserved: Vec<(String, incremental::Isolation)> = if preserve_basis {
+            st.isolated
+                .iter()
+                .filter(|(_, item)| {
+                    matches(item)
+                        && (item.state.basis_change.is_some()
+                            || item.state.last_error_class == "basis_mismatch")
+                })
+                .map(|(key, item)| (key.clone(), item.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        st.isolated.retain(|_,i|!matches(i));
+        if st.inflight.as_ref().is_some_and(matches) {st.inflight=None;}
+        for (key, mut item) in preserved {
+            if item.state.basis_change.is_none() {
+                let detected_at = if item.state.last_seen_at.is_empty() {
+                    item.state.first_seen_at.clone()
+                } else {
+                    item.state.last_seen_at.clone()
+                };
+                item.state.basis_change = Some(crate::basis_change::BasisChange {
+                    detected_at,
+                    ..Default::default()
+                });
+            }
+            item.state.last_error_class = "period_reset_receiving".into();
+            item.state.coverage_state = crate::candle_store::UpdateCoverageState::MissingRetryable;
+            item.state.execution_state = crate::candle_store::UpdateExecutionState::Settled;
+            item.state.resolved_at = None;
+            item.state.next_retry_at = None;
+            item.state.was_isolated = true;
+            st.isolated.insert(key, item);
+        }
         st.period_exhausted.retain(|k,_|keep(k));st.journal.settled.retain(|k,_|keep(k));st.failed_legs.retain(|k|keep(k));
         if period=="D" {st.daily_retries.retain(|r|r.symbol!=symbol);st.daily_no_trade_skips.retain(|k|!k.starts_with(&format!("{symbol}:")));}
         if !keep(&st.current) {st.current.clear();}
@@ -12159,10 +12473,53 @@ pub(crate) fn reset_coordinate(root: &str, coordinate: &str) -> Result<()> {
             if let Some(d)=&mut st.denominator {d.coordinates_count=legs.len();d.coordinates_hash=crate::calendar_contract::hash(&serde_json::to_vec(&legs)?);}
             st.next_leg=0;parallel_update::project(&mut st,&legs);
         }
-        parallel_update::retire_coordinate_journals(root,&st,symbol,Some(period))?;
+        parallel_update::retire_coordinate_journals(root,&st,&symbol,Some(period))?;
         crate::backfill_util::write_atomic(&native_update_path(root,periods),&serde_json::to_string(&st)?)?;
     }
     Ok(())
+}
+
+/// BT #150: clear the preserved basis-change row when period-reset reception
+/// finishes. Other isolated failures are untouched.
+pub(crate) fn finish_period_reset(root: &str, coordinate: &str) -> Result<()> {
+    crate::candle_trash::checkpoint_scope(|| {
+        let parts: Vec<_> = coordinate.split('/').collect();
+        let period = match parts.as_slice() {
+            ["candle-store", "us", "by-id", period, _] => *period,
+            ["candle-store", "us", period, _] => *period,
+            _ => return Ok(()),
+        };
+        let periods = matches!(period, "W" | "M" | "Y");
+        if !native_update_path(root, periods).try_exists()? {
+            return Ok(());
+        }
+        let target = Path::new(root).join(coordinate);
+        let (symbol, by_id) = match parts.as_slice() {
+            ["candle-store", "us", "by-id", _, file] => (file.trim_end_matches(".csv"), true),
+            ["candle-store", "us", _, file] => (file.trim_end_matches(".csv"), false),
+            _ => return Ok(()),
+        };
+        let mut st = checked_update_state(root, periods)?;
+        let before = st.isolated.len();
+        st.isolated.retain(|_, item| {
+            let matching = leg_collection_csv_path(root, &item.leg)
+                .is_some_and(|path| path == target)
+                || (!by_id
+                    && item.leg.symbol.symbol == symbol
+                    && item.leg.period == period);
+            !(matching
+                && (item.state.basis_change.is_some()
+                    || item.state.last_error_class == "period_reset_receiving"))
+        });
+        if st.isolated.len() != before {
+            parallel_update::sync_isolated_summary(&mut st);
+            crate::backfill_util::write_atomic(
+                &native_update_path(root, periods),
+                &serde_json::to_string(&st)?,
+            )?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn retire_coordinate(root: &str, coordinate: &str) -> Result<()> {
@@ -12343,5 +12700,148 @@ mod bt137_tests {
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             server.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod bt154_us_reset_tests {
+    use super::*;
+    use crate::candle_store::UpdateCoordinateState;
+
+    fn us_leg(symbol: &str, security_key: Option<String>) -> UpdateLeg {
+        let key_str = security_key.clone();
+        UpdateLeg {
+            symbol: UsSymbol {
+                security_key: key_str,
+                symbol: symbol.into(),
+                exchcd: "82".into(),
+                exchange: "NAS".into(),
+                active: true,
+                source: vec!["fixture".into()],
+                extra: Default::default(),
+            },
+            period: "D".into(),
+            security_key,
+            tier: UpdateTier::Cold,
+            daily_back_days: 30,
+            target_date: "2026-09-04".into(),
+            bucket_id: "2026-09-04".into(),
+            completion: None,
+        }
+    }
+
+    fn write_basis_isolated(root: &str, leg: UpdateLeg) -> String {
+        let id = incremental::key(&leg);
+        let item = incremental::Isolation {
+            leg,
+            state: UpdateCoordinateState {
+                market: "us".into(),
+                venue: "regular".into(),
+                symbol: "C00".into(),
+                timeframe: "D".into(),
+                bucket_id: "2026-09-04".into(),
+                basis_change: Some(crate::basis_change::BasisChange {
+                    detected_at: "2026-09-04T01:00:00Z".into(),
+                    reference_bucket: Some("2026-09-04".into()),
+                    ratio: Some(0.99),
+                    issue_kind: Some("basis_other".into()),
+                }),
+                last_error_class: "basis_mismatch".into(),
+                last_error: "basis_mismatch: LS adjusted-price overlap close differs".into(),
+                coverage_state: crate::candle_store::UpdateCoverageState::MissingRetryable,
+                execution_state: crate::candle_store::UpdateExecutionState::Settled,
+                resolved_at: None,
+                was_isolated: true,
+                ..Default::default()
+            },
+            due: None,
+            denominator: None,
+            supply_windows: Vec::new(),
+            busy_retry_count: 0,
+            busy_provider_error: None,
+            busy_provider_retry_at: None,
+            policy_retired_execution: None,
+            minute_resume: None,
+        };
+        let mut st = UsUpdateState::default();
+        st.isolated.insert(id.clone(), item);
+        crate::backfill_util::write_atomic(
+            &native_update_path(root, false),
+            &serde_json::to_string(&st).unwrap(),
+        )
+        .unwrap();
+        id
+    }
+
+    fn load_us_state(root: &str) -> UsUpdateState {
+        parallel_update::load(root, false).unwrap()
+    }
+
+    #[test]
+    fn bt150_us_period_reset_preserves_basis_until_finish_and_u10_reset_clears() {
+        let dir = crate::test_temp::TestTempDir::new("bt150-us-reset");
+        let root = dir.to_str().unwrap();
+        let _owner = crate::series_ledger_store::test_owner(root);
+        let coordinate = "candle-store/us/D/C00.csv";
+        let id = write_basis_isolated(root, us_leg("C00", None));
+        assert_eq!(crate::basis_change::load_active_changes(root).len(), 1);
+
+        reset_coordinate_preserving_basis(root, coordinate).unwrap();
+        let after = load_us_state(root);
+        let held = &after.isolated[&id];
+        assert_eq!(held.state.last_error_class, "period_reset_receiving");
+        assert_eq!(
+            held.state.basis_change.as_ref().unwrap().detected_at,
+            "2026-09-04T01:00:00Z"
+        );
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active.len(), 1);
+        assert!(active[0].receiving);
+
+        finish_period_reset(root, coordinate).unwrap();
+        let cleared = load_us_state(root);
+        assert!(!cleared.isolated.contains_key(&id));
+        assert!(crate::basis_change::load_active_changes(root).is_empty());
+
+        // U10 settlement uses the non-preserving reset and clears immediately.
+        let id = write_basis_isolated(root, us_leg("C00", None));
+        reset_coordinate(root, coordinate).unwrap();
+        let cleared = load_us_state(root);
+        assert!(!cleared.isolated.contains_key(&id));
+        assert!(crate::basis_change::load_active_changes(root).is_empty());
+    }
+
+    #[test]
+    fn bt150_reset_coordinate_resolves_by_id_key_and_finish_clears_preserved_basis() {
+        let dir = crate::test_temp::TestTempDir::new("bt150-us-reset-byid");
+        let root = dir.to_str().unwrap();
+        let _owner = crate::series_ledger_store::test_owner(root);
+        crate::us_ticker_identity::coords::initialize_by_id_layout(root, "generation-1").unwrap();
+        let key = crate::us_ticker_identity::UsSecurityKey::issue(
+            "C00",
+            "NAS",
+            Some("0000000001"),
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        let coordinate = format!("candle-store/us/by-id/D/{}.csv", key.as_str());
+        let id = write_basis_isolated(root, us_leg("C00", Some(key.as_str().to_string())));
+        reset_coordinate_preserving_basis(root, &coordinate).unwrap();
+        let after = load_us_state(root);
+        assert!(
+            after.isolated.contains_key(&id),
+            "by-id key must resolve to symbol C00 for period-reset preservation: {:?}",
+            after.isolated.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            after.isolated[&id].state.last_error_class,
+            "period_reset_receiving"
+        );
+        finish_period_reset(root, &coordinate).unwrap();
+        let cleared = load_us_state(root);
+        assert!(!cleared.isolated.contains_key(&id));
+        assert!(crate::basis_change::load_active_changes(root).is_empty());
     }
 }

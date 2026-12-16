@@ -41,6 +41,7 @@ import { IngestionObservationCards } from "./IngestionObservationCards";
 import { TimeframeProgressTable } from "./TimeframeProgressTable";
 import { ReimportFailureDetails } from "./ReimportFailureDetails";
 import { CoordinateIssuesPanel } from "./CoordinateIssuesPanel";
+import { BasisChangePanel } from "./BasisChangePanel";
 import { ManualIngestionPanel } from "./ManualIngestionPanel";
 
 export function CandleIngestionPanel() {
@@ -331,6 +332,8 @@ export function CandleIngestionPanel() {
         {error ? <div className="ds-card ds-negative" role="alert" style={{ padding: 12, marginBottom: 14 }}>{error}</div> : null}
 
         <IngestionObservationCards observations={status} freshness={observationFreshness} />
+
+        <BasisChangePanel observations={status} />
 
         <TimeframeProgressTable />
 

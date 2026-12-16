@@ -1,6 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { apiPost } from "@/lib/api/client";
 import { formatOperatorError } from "@/lib/api/system-status";
@@ -12,10 +13,16 @@ const panel = { padding: 20, display: "grid", gap: 12, minWidth: 0, overflowWrap
 const rowStyle = { display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" } as const;
 const phaseLabel: Record<string, string> = { complete: "완료", failed: "실패", stopped: "중단", interrupted: "중단 후 확인 필요", applying: "적용 중", accepted: "접수됨" };
 export function CandleReimportPanel() {
+  const search = useSearchParams();
+  const queryVenue = search?.get("venue") ?? "krx";
+  const initialVenue = ["krx", "nxt", "unified", "index/krx", "us"].includes(queryVenue) ? queryVenue : "krx";
+  const initialMarket = initialVenue === "us" ? "us" : "kr";
+  const queryPeriod = search?.get("period") ?? "D";
+  const initialPeriod = ["1m", "D", "W", "M", "Y"].includes(queryPeriod) ? queryPeriod : "D";
   const [token, setToken] = useState("");
-  const [market, setMarket] = useState("kr");
-  const [venue, setVenue] = useState("krx"); const [period, setPeriod] = useState("D");
-  const [codes, setCodes] = useState(""); const [start, setStart] = useState(""); const [target, setTarget] = useState("");
+  const [market, setMarket] = useState(initialMarket);
+  const [venue, setVenue] = useState(initialVenue); const [period, setPeriod] = useState(initialPeriod);
+  const [codes, setCodes] = useState(() => search?.get("code") ?? ""); const [start, setStart] = useState(""); const [target, setTarget] = useState("");
   const [plan, setPlan] = useState<ReimportCoordinate[]>([]);
   const [active, setActive] = useState<{ family: ReimportFamily; id: string } | null>(null);
   const [run, setRun] = useState<MaintenanceRun | null>(null); const [history, setHistory] = useState<MaintenanceRun[]>([]);
@@ -133,7 +140,7 @@ export function CandleReimportPanel() {
       <div style={rowStyle}>
         <label>시장 <select aria-label="재적재 시장" className="ds-select" disabled={frozen} value={market} onChange={e => { const next=e.target.value; setMarket(next); setVenue(next === "us" ? "us" : "krx"); setPeriod("D"); setCodes(""); setPlan([]); setManual([false,false,false]); setConfirm(null); }}><option value="kr">국장</option><option value="us">미장</option></select></label>
         <label>거래소 <select aria-label="재적재 거래소" className="ds-select" disabled={frozen} value={venue} onChange={e => { setVenue(e.target.value); setPlan([]); setManual([false,false,false]); }}>{market === "us" ? <option value="us">미국</option> : <><option value="krx">한국거래소</option><option value="nxt">넥스트레이드</option><option value="unified">통합</option><option value="index/krx">한국거래소 지수</option></>}</select></label>
-        <label>봉 주기 <select aria-label="재적재 봉 주기" className="ds-select" disabled={frozen} value={period} onChange={e => { setPeriod(e.target.value); setPlan([]); setManual([false,false,false]); }} >{(market === "us" ? ["1m","D","W","M","Y"] : ["D","W","M","Y"]).map(p => <option key={p} value={p}>{candlePeriodLabel(p)}</option>)}</select></label>
+        <label>봉 주기 <select aria-label="재적재 봉 주기" className="ds-select" disabled={frozen} value={period} onChange={e => { setPeriod(e.target.value); setPlan([]); setManual([false,false,false]); }} >{(market === "us" || period === "1m" ? ["1m","D","W","M","Y"] : ["D","W","M","Y"]).map(p => <option key={p} value={p}>{candlePeriodLabel(p)}</option>)}</select></label>
         <label>시작일 <input aria-label="재적재 시작일" className="ds-input" type="date" disabled={frozen} value={start} onChange={e => { setStart(e.target.value); setPlan([]); setManual([false,false,false]); }} /></label>
         <label>마지막 기간 <input aria-label="재적재 마지막 기간" className="ds-input" type="date" disabled={frozen} value={target} onChange={e => { setTarget(e.target.value); setPlan([]); setManual([false,false,false]); }} /></label>
       </div>

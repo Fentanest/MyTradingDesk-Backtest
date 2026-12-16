@@ -72,6 +72,11 @@ async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *
             raise ValueError(f'SERIES_TARGET_UNSUPPORTED: series_target={target}')
         for symbol in symbols:
             source = symbol if target == 'self' else target
+            if not market and timeframe in {"1d", "1w", "1mo", "1y", "D", "W", "M", "Y"}:
+                from .basis_changes import current as basis_changes
+                basis_input = basis_changes.get()
+                if basis_input is not None:
+                    basis_input.observe(equity_market, source, timeframe)
             reader = store.fetch_index if market else store.fetch_equity
             source_market = market or equity_market
             minute_source = None

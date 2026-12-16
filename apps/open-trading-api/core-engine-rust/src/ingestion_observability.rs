@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::{Read, Write},
     path::Path,
@@ -209,11 +209,7 @@ const ISSUE_KINDS: &[&str] = &[
 // Only classify known persisted messages. Private diagnostics never enter the DTO.
 fn issue_kind_of(class: &str, message: &str) -> &'static str {
     match class {
-        "basis_mismatch" if message.contains("LS 마지막 기간 봉 확정 미확인") => {
-            "ls_period_unconfirmed"
-        }
-        "basis_mismatch" if message.contains("scale mismatch") => "kis_scale_mismatch",
-        "basis_mismatch" => "basis_other",
+        "basis_mismatch" => crate::basis_change::basis_issue_kind(message),
         "generation_busy" => "generation_busy",
         "integrity_rejected" => "integrity_rejected",
         "provider_empty"
@@ -264,6 +260,7 @@ fn stopped_reason(raw: Option<&str>) -> Value {
         | "boundary_wait_calendar"
         | "boundary_not_due"
         | "no_collection_targets"
+        | "scheduled_confirmed_closed_day"
         | "settled_coverage_complete"
         | "settled_with_gaps"
         | "runaway_guard"
@@ -729,6 +726,21 @@ fn minute_config(key: &str, default: f64, minimum: f64, maximum: f64) -> f64 {
         .unwrap_or(default)
 }
 
+fn basis_item(item: &crate::basis_change::ActiveBasisChange) -> Value {
+    json!({
+        "market": item.market,
+        "venue": item.venue,
+        "symbol": item.symbol,
+        "period": item.period,
+        "detected_at": item.detected_at,
+        "issue_kind": item.issue_kind,
+        "reference_bucket": item.reference_bucket,
+        "ratio": item.ratio,
+        "receiving": item.receiving,
+        "auto_reimport": item.auto_reimport,
+    })
+}
+
 struct Block {
     id: String,
     observed: String,
@@ -738,12 +750,22 @@ struct Block {
     rows: Box<[Row]>,
     table: RowInterner,
     minute_work: Option<MinuteWork>,
+    basis_changes: Box<[Value]>,
     _charge: Charge,
 }
 impl Block {
     fn new(
+        summary: Value,
+        rows: Vec<Row>,
+        generation: String,
+        interner: RowInterner,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_basis(summary, rows, Vec::new(), generation, interner)
+    }
+    fn new_with_basis(
         mut summary: Value,
         mut rows: Vec<Row>,
+        basis: Vec<crate::basis_change::ActiveBasisChange>,
         generation: String,
         mut interner: RowInterner,
     ) -> Result<Arc<Self>> {
@@ -768,12 +790,32 @@ impl Block {
         if encoded.len() > SUMMARY_CAP / 3 {
             return Err(Failure("too_large", "summary_too_large"));
         }
+        let mut basis_changes: Vec<Value> = basis.iter().map(basis_item).collect();
+        basis_changes.sort_by(|left, right| {
+            (
+                left["market"].as_str().unwrap_or(""),
+                left["venue"].as_str().unwrap_or(""),
+                left["symbol"].as_str().unwrap_or(""),
+                left["period"].as_str().unwrap_or(""),
+            )
+                .cmp(&(
+                    right["market"].as_str().unwrap_or(""),
+                    right["venue"].as_str().unwrap_or(""),
+                    right["symbol"].as_str().unwrap_or(""),
+                    right["period"].as_str().unwrap_or(""),
+                ))
+        });
+        let basis_bytes: usize = basis_changes
+            .iter()
+            .map(|value| value.to_string().len() + 32)
+            .sum();
         let bytes = std::mem::size_of::<Self>()
             + id.capacity()
             + observed.capacity()
             + encoded.len()
             + rows.iter().map(Row::bytes).sum::<usize>()
             + interner.retained_bytes()
+            + basis_bytes
             + 128;
         let charge = Charge::reserve(bytes)?;
         Ok(Arc::new(Self {
@@ -785,6 +827,7 @@ impl Block {
             rows: rows.into_boxed_slice(),
             table: interner,
             minute_work: None,
+            basis_changes: basis_changes.into_boxed_slice(),
             _charge: charge,
         }))
     }
@@ -946,7 +989,7 @@ fn coordinate(
     raw: &Value,
     key: Option<&str>,
     interner: &mut RowInterner,
-) -> Result<Row> {
+) -> Result<(Row, Option<crate::basis_change::ActiveBasisChange>)> {
     required(
         raw,
         &[
@@ -992,6 +1035,26 @@ fn coordinate(
     }
     let state: crate::candle_store::UpdateCoordinateState =
         serde_json::from_value(raw.clone()).map_err(|_| Failure("invalid", "invalid_source"))?;
+    if let Some(basis) = &state.basis_change {
+        if basis.detected_at.is_empty() || utc(&json!(basis.detected_at))?.is_null() {
+            return Err(Failure("invalid", "invalid_source"));
+        }
+        if basis
+            .reference_bucket
+            .as_deref()
+            .is_some_and(|value| value.is_empty() || value.len() > 128
+                || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)))
+        {
+            return Err(Failure("invalid", "invalid_source"));
+        }
+        if basis
+            .issue_kind
+            .as_deref()
+            .is_some_and(|value| !ISSUE_KINDS.contains(&value))
+        {
+            return Err(Failure("invalid", "invalid_source"));
+        }
+    }
     if state.proof_ids.iter().any(|id| {
         id.is_empty()
             || !id
@@ -1125,7 +1188,8 @@ fn coordinate(
         row["security_key"] = json!(key);
         row["display_symbol"] = json!(state.symbol);
     }
-    Ok(Row::new(tuple, row, filters, interner))
+    let basis = crate::basis_change::active_change(&state);
+    Ok((Row::new(tuple, row, filters, interner), basis))
 }
 
 // Borrow simple manifest strings from the bounded input. Materializing a Value
@@ -1369,12 +1433,19 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         done
     };
+    let closed_day_skip = kr
+        && total == 0
+        && checkpoint::scheduled_confirmed_closed_day_skip(&raw);
     if done > total
         || processed > total
         || complete > total
         || (execution && processed != total)
         || (reported
-            && (total == 0 || !execution || complete != total || blocked != 0 || unresolved != 0))
+            && ((total == 0 && !closed_day_skip)
+                || !execution
+                || complete != total
+                || blocked != 0
+                || unresolved != 0))
     {
         return Err(invalid());
     }
@@ -1443,6 +1514,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         }
     }
     let mut rows = Vec::new();
+    let mut basis_changes = Vec::new();
     let mut interner = RowInterner::default();
     let mut retained_unresolved = 0u64;
     let mut isolated_total = 0u64;
@@ -1452,8 +1524,31 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         if coordinates.len() > ROW_CAP {
             return Err(Failure("too_large", "too_large"));
         }
+        let mut carried_keys = BTreeSet::new();
         for (key, value) in coordinates {
-            rows.push(coordinate(owner, campaign_id, value, Some(key), &mut interner)?);
+            carried_keys.insert((
+                value.get("venue").and_then(Value::as_str).unwrap_or("").to_string(),
+                value.get("symbol").and_then(Value::as_str).unwrap_or("").to_string(),
+                value.get("timeframe").and_then(Value::as_str).unwrap_or("").to_string(),
+            ));
+            let (row, basis) = coordinate(owner, campaign_id, value, Some(key), &mut interner)?;
+            rows.push(row);
+            if let Some(basis) = basis { basis_changes.push(basis); }
+        }
+        if let Some(markers) = raw.get("basis_markers").and_then(Value::as_object) {
+            for value in markers.values() {
+                let marker_key = (
+                    value.get("venue").and_then(Value::as_str).unwrap_or("").to_string(),
+                    value.get("symbol").and_then(Value::as_str).unwrap_or("").to_string(),
+                    value.get("timeframe").and_then(Value::as_str).unwrap_or("").to_string(),
+                );
+                if carried_keys.contains(&marker_key) {
+                    continue;
+                }
+                let (row, basis) = coordinate(owner, campaign_id, value, None, &mut interner)?;
+                rows.push(row);
+                if let Some(basis) = basis { basis_changes.push(basis); }
+            }
         }
     } else {
         let isolated = raw["isolated"].as_object().ok_or_else(invalid)?;
@@ -1521,7 +1616,9 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
             states.insert(key, s);
         }
         for (key, value) in states {
-            rows.push(coordinate(owner, campaign_id, value, Some(&key), &mut interner)?);
+            let (row, basis) = coordinate(owner, campaign_id, value, Some(&key), &mut interner)?;
+            rows.push(row);
+            if let Some(basis) = basis { basis_changes.push(basis); }
         }
     }
     let mut summary = base(owner);
@@ -1600,10 +1697,19 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         rate(complete, total)
     };
-    summary["coverage_complete"] = json!(reported && total > 0 && blocked == 0);
+    let closed_day_complete = closed_day_skip
+        && reported
+        && execution
+        && done == 0
+        && processed == 0
+        && complete == 0
+        && blocked == 0
+        && unresolved == 0;
+    summary["coverage_complete"] =
+        json!(reported && ((total > 0 && blocked == 0) || closed_day_complete));
     summary["coverage_state"] = json!(if blocked > 0 {
         "blocked"
-    } else if total == 0 {
+    } else if total == 0 && !closed_day_complete {
         "empty"
     } else if reported {
         "reported_complete"
@@ -1630,7 +1736,18 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         Value::Null
     };
-    let mut block = Block::new(summary, rows, format!("{owner}-{generation}"), interner)?;
+    let statuses = crate::candle_store::basis_reimport::status_snapshot(root);
+    for basis in &mut basis_changes {
+        basis.auto_reimport = statuses
+            .get(&(
+                basis.market.clone(),
+                basis.venue.clone(),
+                basis.symbol.clone(),
+                basis.period.clone(),
+            ))
+            .map(|status| (*status).to_string());
+    }
+    let mut block = Block::new_with_basis(summary, rows, basis_changes, format!("{owner}-{generation}"), interner)?;
     if spec.tracks_minute_backlog {
         if let Some(manifest) = manifests.iter().find(|m| m.hash == reference) {
             Arc::get_mut(&mut block).expect("new snapshot").minute_work =
@@ -1923,7 +2040,59 @@ impl ProjectionCache {
                 _ => unavailable(owner, Failure("unavailable", "projection_unavailable")),
             };
         }
-        let result = json!({"schema_version":3,"ingestion_observability":obs});
+        let mut basis_items: Vec<Value> = cache
+            .current
+            .iter()
+            .filter_map(|(owner, cached)| {
+                (!owner.starts_with("ectl")).then(|| {
+                    cached
+                        .block
+                        .as_ref()
+                        .map(|block| block.basis_changes.iter().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                })
+            })
+            .flatten()
+            .collect();
+        basis_items.sort_by(|left, right| {
+            (
+                left["market"].as_str().unwrap_or(""),
+                left["venue"].as_str().unwrap_or(""),
+                left["symbol"].as_str().unwrap_or(""),
+                left["period"].as_str().unwrap_or(""),
+            )
+                .cmp(&(
+                    right["market"].as_str().unwrap_or(""),
+                    right["venue"].as_str().unwrap_or(""),
+                    right["symbol"].as_str().unwrap_or(""),
+                    right["period"].as_str().unwrap_or(""),
+                ))
+        });
+        basis_items.dedup_by(|left, right| {
+            (
+                left["market"].as_str(),
+                left["venue"].as_str(),
+                left["symbol"].as_str(),
+                left["period"].as_str(),
+            ) == (
+                right["market"].as_str(),
+                right["venue"].as_str(),
+                right["symbol"].as_str(),
+                right["period"].as_str(),
+            )
+        });
+        let basis_total = basis_items.len();
+        basis_items.truncate(100);
+        let result = json!({
+            "schema_version":3,
+            "ingestion_observability":obs,
+            "basis_changes":{
+                "schema_version":1,
+                "total":basis_total,
+                "truncated":basis_total > basis_items.len(),
+                "items":basis_items,
+            }
+        });
         if result.to_string().len() > SUMMARY_CAP {
             return Err(Failure("too_large", "summary_too_large"));
         }
@@ -2027,6 +2196,9 @@ pub async fn summary_handler(
     let cache = engine.candle_ingestion.observations.clone();
     cache.ensure(engine.clone()).await.map_err(Failure::response)?;
     let mut summary=cache.summary().map_err(Failure::response)?;
+    if crate::candle_store::basis_reimport::queue_unreadable(&engine.data_root) {
+        summary["basis_changes"]["error"] = json!("basis_reimport_queue_unreadable");
+    }
     let blocks: Vec<_> = cache.state.lock().unwrap().current.iter()
         .filter_map(|(owner, current)| current.block.clone().map(|block| (*owner, block))).collect();
     let mut visibility = crate::candle_trash::ObservationFilter::new(&engine.data_root);
@@ -2058,6 +2230,24 @@ pub async fn summary_handler(
             item["coverage_complete"]=json!(false); item["coverage_state"]=json!("unavailable");
             item["reason"]=json!("collection_targets_filtered"); item["excluded_count"]=json!(excluded);
         }
+    }
+    if let Some(items) = summary["basis_changes"]["items"].as_array().cloned() {
+        let mut visible = Vec::with_capacity(items.len());
+        for item in items {
+            let row = json!({
+                "asset":"equity",
+                "market":item["market"],
+                "venue":item["venue"],
+                "symbol":item["symbol"],
+                "timeframe":item["period"],
+            });
+            if visibility.visible(&row).map_err(|_| Failure("unavailable","collection_visibility_unavailable").response())? {
+                visible.push(item);
+            } else if let Some(total) = summary["basis_changes"]["total"].as_u64() {
+                summary["basis_changes"]["total"] = json!(total.saturating_sub(1));
+            }
+        }
+        summary["basis_changes"]["items"] = json!(visible);
     }
     let minute_owner = OWNER_SPECS.iter().find(|s| s.tracks_minute_backlog).expect("minute owner").owner;
     let minute_block = cache.state.lock().unwrap().current.get(minute_owner)
@@ -2438,6 +2628,86 @@ pub(crate) fn campaign_summary_for_test(root: &str, owner: &str) -> Value {
     }
 }
 
+/// Test-only summary handler against a real EngineState for a prepared root.
+#[cfg(test)]
+pub(crate) async fn summary_handler_for_test(root: &str) -> Value {
+    crate::collection_targets::test_admit(root, &["a", "b", "005930"], &["C00", "AAPL", "MSFT"]);
+    let state = Arc::new(EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        http: reqwest::Client::new(),
+        ls_auth: None,
+        candle_ingestion: Arc::new(CandleIngestionService::open(root).unwrap()),
+        data_root: root.into(),
+        gateway_internal_url: "http://127.0.0.1:1".into(),
+        backtest_jobs: crate::backtester::JobStore::new(),
+    });
+    match summary_handler(axum::extract::State(state)).await {
+        Ok(Json(value)) => value,
+        Err((_, Json(value))) => value,
+    }
+}
+
+/// Write a minimal valid single-coordinate campaign checkpoint for a summary
+/// test with the supplied active state.
+#[cfg(test)]
+pub(crate) fn write_basis_summary_fixture(root: &str, kr: bool, state: &Value) {
+    let symbol = state["symbol"].as_str().unwrap_or("a");
+    std::fs::create_dir_all(Path::new(root).join("candle-store/update-campaigns")).unwrap();
+    let manifest = if kr {
+        json!([{"venue":"krx","code":symbol,"period":"D","key":format!("krx:{symbol}:D")}])
+    } else {
+        json!([{}, [{
+            "symbol":{"symbol":symbol,"exchcd":"82","exchange":"NAS","active":true,"source":[]},
+            "period":"D","tier":"Hot","daily_back_days":1,
+            "target_date":"2026-09-04","bucket_id":"D:2026-09-04"
+        }]])
+    };
+    let bytes = manifest.to_string();
+    let reference = hash(bytes.as_bytes());
+    std::fs::write(
+        Path::new(root)
+            .join("candle-store/update-campaigns")
+            .join(format!("{reference}.json")),
+        bytes,
+    )
+    .unwrap();
+    let mut v = if kr {
+        serde_json::to_value(crate::candle_store::UpdateProgress::default()).unwrap()
+    } else {
+        serde_json::to_value(crate::us_candle_store::UsUpdateState::default()).unwrap()
+    };
+    v["campaign_id"] = json!("campaign-current");
+    v["target_date"] = json!("2026-09-04");
+    v["updated_at"] = json!("2026-09-04T10:00:00+09:00");
+    v["denominator"] = json!({"frozen_at":"2026-09-04T01:00:00Z","universe_hash":"a".repeat(64),"roster_hashes":{},"listing_validity_hash":"b".repeat(64),"coordinates_hash":"c".repeat(64),"coordinates_count":1});
+    v["frozen_work_ref"] = json!(reference);
+    v["unresolved_count"] = json!(1);
+    if kr {
+        v["total"] = json!(1);
+        let key = format!("campaign-current:equity:kr:krx:{symbol}:D:D:2026-09-04");
+        let mut coordinates = serde_json::Map::new();
+        coordinates.insert(key, state.clone());
+        v["coordinates"] = Value::Object(coordinates);
+    } else {
+        v["legs_total"] = json!(1);
+        let leg = json!({"symbol":{"symbol":symbol,"exchcd":"82","exchange":"NAS","active":true,"source":[]},
+            "period":"D","tier":"Hot","daily_back_days":1,
+            "target_date":"2026-09-04","bucket_id":"D:2026-09-04"});
+        let key = format!(
+            "us:regular:{}:{}:{}",
+            symbol,
+            state["timeframe"].as_str().unwrap_or("D"),
+            state["bucket_id"].as_str().unwrap_or("D:2026-09-04")
+        );
+        let mut isolated = serde_json::Map::new();
+        isolated.insert(key, json!({"leg": leg, "state": state.clone()}));
+        v["isolated"] = Value::Object(isolated);
+    }
+    let path = Path::new(root).join("candle-store").join(if kr {"_update.json"} else {"_us_update.json"});
+    std::fs::write(path, v.to_string()).unwrap();
+}
+
 #[cfg(test)]
 mod n7s9 {
     use super::*;
@@ -2461,6 +2731,140 @@ mod n7s9 {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+
+    #[tokio::test]
+    async fn bt150_summary_exposes_active_basis_changes_and_receiving_status() {
+        let root = Root::new();
+        let mut kr = fixture(&root, true);
+        let key = "campaign-current:equity:kr:krx:a:D:D:2026-09-04";
+        let mut active = row("a", true);
+        active["campaign_id"] = json!("campaign-current");
+        active["execution_state"] = json!("settled");
+        active["coverage_state"] = json!("missing_retryable");
+        active["last_error_class"] = json!("basis_mismatch");
+        active["last_error"] = json!("basis_mismatch: scale mismatch — 한투 재적재(U10) 필요");
+        active["was_isolated"] = json!(true);
+        active["resolved_at"] = Value::Null;
+        active["basis_change"] = json!({
+            "detected_at": "2026-12-15T01:00:00Z",
+            "reference_bucket": "2026-12-12",
+            "ratio": 0.5,
+            "issue_kind": "kis_scale_mismatch"
+        });
+        kr["coordinates"] = json!({key: active});
+        save(&root, true, &kr);
+
+        let state = engine(&root);
+        let Ok(Json(summary)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        let basis = &summary["basis_changes"];
+        assert_eq!(basis["schema_version"], 1);
+        assert_eq!(basis["total"], 1);
+        assert_eq!(basis["truncated"], false);
+        let item = &basis["items"][0];
+        assert_eq!(item["market"], "kr");
+        assert_eq!(item["venue"], "krx");
+        assert_eq!(item["symbol"], "a");
+        assert_eq!(item["period"], "D");
+        assert_eq!(item["detected_at"], "2026-12-15T01:00:00Z");
+        assert_eq!(item["issue_kind"], "kis_scale_mismatch");
+        assert_eq!(item["reference_bucket"], "2026-12-12");
+        assert_eq!(item["ratio"], 0.5);
+        assert_eq!(item["receiving"], false);
+        drop(state);
+        let queue_path = root.0.join("candle-ingestion/basis-reimport/queue.json");
+        std::fs::create_dir_all(queue_path.parent().unwrap()).unwrap();
+        let queue_item = |state: &str| json!({
+            "coordinate":"candle-store/krx/D/a.csv","market":"kr","venue":"krx","symbol":"a",
+            "period":"D","start":"19850101","target":"20260904",
+            "detected_at":"2026-12-15T01:00:00Z","state":state,"attempts":1,
+            "updated_at":"2026-12-15T01:00:00Z"
+        });
+        std::fs::write(&queue_path, json!({
+            "schema_version":1,"budget_day":"2026-12-15","ls_calls_used":0,"kis_calls_used":0,
+            "items":{"kr:krx:a:D": queue_item("running")}
+        }).to_string()).unwrap();
+        let state = engine(&root);
+        let Ok(Json(queued)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(queued["basis_changes"]["items"][0]["auto_reimport"], "reimporting");
+        drop(state);
+        std::fs::write(&queue_path, json!({
+            "schema_version":1,"budget_day":"2026-12-15","ls_calls_used":0,"kis_calls_used":0,
+            "items":{"kr:krx:a:D": queue_item("failed")}
+        }).to_string()).unwrap();
+
+        kr["coordinates"][key]["last_error_class"] = json!("period_reset_receiving");
+        kr["coordinates"][key]["last_error"] = json!("");
+        save(&root, true, &kr);
+        let state = engine(&root);
+        let Ok(Json(receiving)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(receiving["basis_changes"]["total"], 1);
+        assert_eq!(receiving["basis_changes"]["items"][0]["receiving"], true);
+        assert_eq!(receiving["basis_changes"]["items"][0]["auto_reimport"], "failed");
+        drop(state);
+
+        kr["coordinates"][key]["resolved_at"] = json!("2026-12-15T02:00:00Z");
+        save(&root, true, &kr);
+        let state = engine(&root);
+        let Ok(Json(resolved)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(resolved["basis_changes"]["total"], 0);
+        assert_eq!(resolved["basis_changes"]["items"], json!([]));
+        drop(state);
+        std::fs::remove_file(&queue_path).unwrap();
+
+        let mut marker = active.clone();
+        marker["campaign_id"] = json!("previous-campaign");
+        kr["coordinates"] = json!({});
+        kr["basis_markers"] = json!({"krx:a:D": marker});
+        save(&root, true, &kr);
+        let state = engine(&root);
+        let Ok(Json(carried)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(carried["basis_changes"]["total"], 1);
+        assert_eq!(carried["basis_changes"]["items"][0]["symbol"], "a");
+        assert_eq!(carried["basis_changes"]["items"][0]["detected_at"], "2026-12-15T01:00:00Z");
+        drop(state);
+
+        // C4: summary keeps cap-overflow active item visible with auto_reimport
+        // null while a budget-waiting queue item remains "reimporting".
+        let queue_path = root.0.join("candle-ingestion/basis-reimport/queue.json");
+        let mut overflow_items = serde_json::Map::new();
+        for index in 0..512u32 {
+            let symbol = format!("Z{index:05}");
+            overflow_items.insert(
+                format!("kr:krx:{symbol}:D"),
+                json!({
+                    "coordinate":format!("candle-store/krx/D/{symbol}.csv"),
+                    "market":"kr","venue":"krx","symbol":symbol,"period":"D",
+                    "start":"19850101","target":"20260904",
+                    "detected_at":"2026-12-15T01:00:00Z","state":"queued","attempts":0,
+                    "updated_at":"2026-12-15T01:00:00Z"
+                }),
+            );
+        }
+        std::fs::write(&queue_path, json!({
+            "schema_version":1,"budget_day":"2026-12-15","ls_calls_used":0,"kis_calls_used":0,
+            "items":overflow_items
+        }).to_string()).unwrap();
+        let state = engine(&root);
+        let Ok(Json(overflow)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(overflow["basis_changes"]["total"], 1);
+        assert_eq!(overflow["basis_changes"]["items"][0]["symbol"], "a");
+        assert!(overflow["basis_changes"]["items"][0]["auto_reimport"].is_null());
+        drop(state);
+        std::fs::write(&queue_path, json!({
+            "schema_version":1,"budget_day":"2026-12-15","ls_calls_used":0,"kis_calls_used":0,
+            "items":{"kr:krx:a:D": queue_item("queued")}
+        }).to_string()).unwrap();
+        let state = engine(&root);
+        let Ok(Json(budget_wait)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(budget_wait["basis_changes"]["items"][0]["auto_reimport"], "reimporting");
+        drop(state);
+        std::fs::write(&queue_path, "{corrupt").unwrap();
+        let state = engine(&root);
+        let Ok(Json(corrupt)) = summary_handler(State(state.clone())).await else { panic!("summary unavailable") };
+        assert_eq!(corrupt["basis_changes"]["error"], "basis_reimport_queue_unreadable");
+        drop(state);
+    }
+
     #[test]
     fn b26_minute_backlog_projects_queued_lag_completion_and_key_recovery() {
         let date = |day| chrono::NaiveDate::from_ymd_opt(2026, 9, day).unwrap();
@@ -2580,7 +2984,7 @@ mod n7s9 {
             let mut interner = RowInterner::default();
             let rows = (0..count)
                 .map(|index| {
-                    coordinate("us_incremental", "campaign-current", &row(&format!("Z{index:05}"), false), None, &mut interner).unwrap()
+                    coordinate("us_incremental", "campaign-current", &row(&format!("Z{index:05}"), false), None, &mut interner).unwrap().0
                 })
                 .collect::<Vec<_>>();
             let block = Block::new(base("us_incremental"), rows, "us-coexist".into(), interner).unwrap();
@@ -2604,7 +3008,7 @@ mod n7s9 {
             let mut interner = RowInterner::default();
             let rows = (0..count)
                 .map(|index| {
-                    coordinate(owner, "campaign-current", &row(&format!("Z{index:05}"), owner == "kr_incremental"), None, &mut interner).unwrap()
+                    coordinate(owner, "campaign-current", &row(&format!("Z{index:05}"), owner == "kr_incremental"), None, &mut interner).unwrap().0
                 })
                 .collect::<Vec<_>>();
             Block::new(base(owner), rows, format!("{owner}-live"), interner).unwrap()
@@ -2902,7 +3306,7 @@ mod n7s9 {
             raw["last_error_class"] = json!(class);
             raw["last_error"] = json!(message);
             let mut table = RowInterner::default();
-            let projected = coordinate(owner, "current", &raw, None, &mut table).unwrap();
+            let (projected, _) = coordinate(owner, "current", &raw, None, &mut table).unwrap();
             table.finish();
             let value: Value = serde_json::from_str(&projected.json.render(&table)).unwrap();
             assert_eq!(value["issue_kind"], expected);
@@ -2976,7 +3380,7 @@ mod n7s9 {
             raw["last_error_class"] = json!(class);
             raw["last_error"] = json!(message);
             let mut table = RowInterner::default();
-            let projected = coordinate(OWNERS[1], "campaign-current", &raw, None, &mut table).unwrap();
+            let (projected, _) = coordinate(OWNERS[1], "campaign-current", &raw, None, &mut table).unwrap();
             table.finish();
             let value: Value = serde_json::from_str(&projected.json.render(&table)).unwrap();
             assert_eq!(value["issue_kind"], expected, "{class}");
