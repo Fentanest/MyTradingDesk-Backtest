@@ -4555,7 +4555,7 @@ fn schedule_breaker_retry_timer(state: Arc<EngineState>, due: chrono::DateTime<U
                     }
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         }
         BREAKER_TIMERS.lock().unwrap().remove(&key);
@@ -6744,7 +6744,38 @@ fn spawn_breaker_retry_update(
     throttle_ms: u64,
     fire_date: NaiveDate,
 ) -> bool {
-    spawn_update_with_fire(state, venues, periods, throttle_ms, Some(fire_date))
+    #[cfg(test)]
+    crate::backfill_util::test_record_worker_start(&state.data_root, "kr_update");
+    let started = crate::backfill_util::spawn_exclusive(&UPDATE_RUNNING, async move {
+        let mut admitted = false;
+        let result = run_update_tracked(
+            &state,
+            venues,
+            periods.clone(),
+            throttle_ms,
+            &mut admitted,
+            Some(fire_date),
+        )
+        .await;
+        let finished = admitted
+            && result.as_ref().is_some_and(|progress| {
+                !progress.venues.is_empty()
+                    && progress.venues.iter().all(|venue| {
+                        scheduled_run_finished(admitted, Some(progress), venue, &periods)
+                    })
+            });
+        if finished {
+            if let Some(progress) = result.as_ref() {
+                for venue in &progress.venues {
+                    mark_scheduled_done(&state.data_root, venue, fire_date);
+                }
+            }
+        }
+    });
+    if !started {
+        tracing::warn!("candle daily update: previous incremental run is still active");
+    }
+    started
 }
 
 fn spawn_update_with_fire(
@@ -7392,6 +7423,15 @@ fn scheduled_fire_step(
         crate::backfill_util::record_deferred_fire(
             UPDATE_LANE, root, venue, fire_date, "collectors_paused", &at,
         );
+        return FireStep::Poll;
+    }
+    // BT #158 r3: a breaker campaign belongs to the breaker retry timer. A
+    // scheduled poll waits for it and never resumes it or replaces it with a
+    // fresh campaign for the same target.
+    if matches!(
+        parallel_update::load(root),
+        Ok(progress) if progress.stopped_because == "provider_breaker" && progress.retry_pending
+    ) {
         return FireStep::Poll;
     }
     // Only a run of an OLDER target date yields; a same-day run keeps the gate.
