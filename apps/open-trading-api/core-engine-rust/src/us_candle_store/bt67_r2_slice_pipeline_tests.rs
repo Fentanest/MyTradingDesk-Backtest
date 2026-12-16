@@ -1,6 +1,7 @@
 //! BT #67 R2: slice budget yield with alternating turns, and the LS-stage /
 //! storage-stage pipeline of `run_due_daily_retries`.
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 type Gates = Arc<Mutex<HashSet<String>>>;
 
@@ -99,6 +100,28 @@ fn canonical(root: &str) -> std::path::PathBuf {
     crate::candle_store::collection_gate::canonical_root_path(root)
 }
 
+fn install_storage_busy_hook(root: &str, remaining: Arc<AtomicUsize>) -> HookGuard {
+    let key = canonical(root);
+    let hook: DailyCommitHook = Arc::new(move |_symbol: &str| {
+        let busy = remaining.clone();
+        Box::pin(async move {
+            if busy
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(crate::series_ledger_store::StoreError::new(
+                    crate::series_ledger_store::ErrorKind::GenerationBusy,
+                    "fixture storage busy",
+                )
+                .into());
+            }
+            Ok(())
+        })
+    });
+    DAILY_COMMIT_HOOKS.lock().unwrap().insert(key.clone(), hook);
+    HookGuard(key)
+}
+
 struct SliceOverride(std::path::PathBuf);
 impl Drop for SliceOverride {
     fn drop(&mut self) {
@@ -124,6 +147,7 @@ fn install_commit_hook(root: &str, ctl: Arc<Ctl>) -> HookGuard {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
             }
+            Ok(())
         })
     });
     DAILY_COMMIT_HOOKS.lock().unwrap().insert(key.clone(), hook);
@@ -239,6 +263,81 @@ async fn bt67_r2_fetch_and_commit_pipeline_overlaps_slow_commit_without_breaking
     assert!(after.daily_retries.iter().all(|e| e.attempts == 1));
     let c = after.daily_retries.iter().find(|e| e.symbol == "C").unwrap();
     assert_eq!(c.trading_date, "2099-01-03");
+    server.abort();
+}
+
+/// BT #159: storage-stage Busy after the settlement boundary is deferral. The
+/// attempts counter stays unchanged, the received response is preserved in the
+/// retry record, and the next retry stores it without another LS call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bt159_daily_retry_storage_busy_defers_and_reuses_received_response() {
+    let _gate = crate::test_update_gate::us().await;
+    let root_dir = crate::test_temp::TestTempDir::new("bt159-storage-busy");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+    let ctl = Ctl::new("20200102".into());
+    let busy = Arc::new(AtomicUsize::new(100));
+    let _hook = install_storage_busy_hook(&root, busy.clone());
+    let (url, server) = serve(ctl.clone(), 1).await;
+    let state = state_for(&root, &url);
+    save_update_state(&root, &UsUpdateState {
+        daily_retries: vec![retry_entry("AAPL", "2020-01-02")],
+        ..Default::default()
+    });
+    run_due_daily_retries(state.clone(), 0).await;
+    assert_eq!(ctl.requests_of("AAPL"), 1);
+    let after = checked_update_state(&root, false).unwrap();
+    assert_eq!(after.daily_retries.len(), 1);
+    let entry = &after.daily_retries[0];
+    assert_eq!(entry.attempts, 0, "Busy is not a provider attempt");
+    assert_eq!(entry.outcome, "storage_pending");
+    assert_eq!(entry.provider_error_class, "generation_busy");
+    assert_eq!(entry.pending_storage.as_ref().unwrap().sym.symbol, "AAPL");
+    let retry_after = chrono::DateTime::parse_from_rfc3339(&entry.retry_at).unwrap().timestamp()
+        - Utc::now().timestamp();
+    assert!((55..=305).contains(&retry_after), "bounded retry_at: {retry_after}");
+    assert_eq!(coverage(&root, "D", "AAPL"), None, "nothing written while Busy");
+
+    // Release storage and make the deferred entry due. The next retry must use
+    // the preserved response: no second LS execute request.
+    busy.store(0, Ordering::SeqCst);
+    let mut due = after;
+    due.daily_retries[0].retry_at = "2000-01-01T00:00:00Z".into();
+    save_update_state(&root, &due);
+    run_due_daily_retries(state, 0).await;
+    assert_eq!(ctl.requests_of("AAPL"), 1, "no provider refetch for stored response");
+    let done = checked_update_state(&root, false).unwrap();
+    assert!(done.daily_retries.is_empty(), "successful promotion removes the retry");
+    assert!(coverage(&root, "D", "AAPL").is_some(), "canonical row stored");
+    server.abort();
+}
+
+/// BT #159 control: a real provider error after the settlement boundary still
+/// exhausts the retry exactly like before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bt159_daily_retry_real_provider_error_still_exhausts() {
+    let _gate = crate::test_update_gate::us().await;
+    let root_dir = crate::test_temp::TestTempDir::new("bt159-real-error");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+    let ctl = Ctl::new("20991231".into());
+    let (url, server) = serve(ctl.clone(), 1).await;
+    let state = state_for(&root, &url);
+    save_update_state(&root, &UsUpdateState {
+        daily_retries: vec![retry_entry("AAPL", "2020-01-02")],
+        ..Default::default()
+    });
+    run_due_daily_retries(state, 0).await;
+    assert_eq!(ctl.requests_of("AAPL"), 1);
+    let after = checked_update_state(&root, false).unwrap();
+    let entry = &after.daily_retries[0];
+    assert_eq!(entry.attempts, 1);
+    assert_eq!(entry.outcome, "exhausted_error");
+    assert_eq!(entry.provider_error_class, "ls_g3204");
+    assert!(entry.retry_at.is_empty());
+    assert!(entry.pending_storage.is_none());
     server.abort();
 }
 

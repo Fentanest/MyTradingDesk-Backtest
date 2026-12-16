@@ -735,6 +735,12 @@ pub(crate) async fn us_candle_update_status(State(state): State<Arc<EngineState>
         "domestic_delay_seconds": p.domestic_delay_seconds,
         "cursor": p.cursor,
         "stopped_because": p.stopped_because,
+        "daily_family_busy_retry_count": p.daily_family_busy_retry_count,
+        "daily_family_busy_since": p.daily_family_busy_since,
+        "daily_family_busy_next_retry_at": p.daily_family_busy_next_retry_at,
+        "daily_busy_revival_done": p.daily_busy_revival_done,
+        "daily_busy_revived_count": p.daily_busy_revived_count,
+        "daily_busy_revived_at": p.daily_busy_revived_at,
     }))
 }
 

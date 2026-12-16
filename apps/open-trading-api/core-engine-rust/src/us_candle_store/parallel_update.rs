@@ -429,8 +429,15 @@ async fn reconcile_provider_empty_periods(
             period_completion::verify_stored_complete(&root_owned, &leg_owned)
         })
         .await;
-        let Ok(Ok(proof_ids)) = verified else {
-            continue;
+        let proof_ids = match verified {
+            Ok(Ok(proof_ids)) => proof_ids,
+            Ok(Err(error))
+                if crate::candle_store::common_engine::is_generation_busy_error(&error) =>
+            {
+                tracing::warn!(coordinate = %id, "US provider-empty recheck deferred: GenerationBusy");
+                continue;
+            }
+            Ok(Err(_)) | Err(_) => continue,
         };
         let Some(item) = st.isolated.get_mut(&id) else {
             continue;
@@ -478,6 +485,7 @@ pub(super) async fn run<E: Executor>(
     }
     // Like MK-2, a committed intent is reconciled before health admission.
     // No transport is required to settle it, including when every key is down.
+    let mut deferred_busy: HashSet<String> = HashSet::new();
     for leg in legs {
         let leg = incremental::normalized_legacy_leg(st, leg);
         let id = incremental::key(&leg);
@@ -500,7 +508,22 @@ pub(super) async fn run<E: Executor>(
             let _guard = lock.lock().await;
             // `None` (unresolved `by-id` life): nothing committed; never read the legacy path.
             let committed = match leg_collection_csv_path(root, &leg) {
-                Some(path) => crate::candle_wal::collection_committed(root, &path, &intent)?,
+                Some(path) => match crate::candle_wal::collection_committed(root, &path, &intent) {
+                    Ok(committed) => committed,
+                    // Busy is deferral, not a campaign stop: keep this leg's
+                    // isolation and commit_intent untouched for the next visit.
+                    Err(error)
+                        if crate::candle_store::common_engine::is_generation_busy_error(&error) =>
+                    {
+                        tracing::warn!(
+                            coordinate = %id,
+                            "US daily intent check deferred: GenerationBusy"
+                        );
+                        deferred_busy.insert(id.clone());
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                },
                 None => false,
             };
             if committed {
@@ -656,6 +679,12 @@ pub(super) async fn run<E: Executor>(
                     (leg, id, true, None, false)
                 }
             };
+            if deferred_busy.contains(&id) {
+                if fresh_pick {
+                    next += 1;
+                }
+                continue;
+            }
             if shared.lock().unwrap().journal.settled.contains_key(&id) {
                 if let Some(position) = retry_pick {
                     retry_wait.remove(position);

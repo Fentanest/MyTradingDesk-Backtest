@@ -432,6 +432,9 @@ test("OBS-W1 cards render held counts, safe Korean labels, owner links and unlin
   assert.ok(!html.includes("private-suffix"));
   assert.equal(issueKindLabel("future_kind"), "원인 미확인");
   assert.equal(stoppedReasonLabel("future_stop"), "상태 미확인");
+  assert.equal(stoppedReasonLabel("daily_family_pending"), "일봉 계열 처리 보류");
+  assert.equal(stoppedReasonLabel("period_lane_pending"), "기간봉 처리 대기");
+  assert.equal(stoppedReasonLabel("daily_family_busy_exhausted"), "저장소 점유 지속으로 일봉 계열 처리 중단");
   const old = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decodeIngestionObservability(envelope()), freshness: { receivedAtMs: performance.now(), readFailed: false } }));
   assert.ok(!old.includes("누적 평균")); assert.ok(!old.includes("보류 0"));
 });

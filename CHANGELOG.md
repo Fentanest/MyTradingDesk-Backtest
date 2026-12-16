@@ -1,3 +1,7 @@
+## 미출고 — BT #159 GenerationBusy 를 보류로: 미장 갱신 정지·재시도 소진 수리 (2026-12-16)
+
+- DeepSeek: 미장 원장 파서 점유(`GenerationBusy`)를 시도·정지가 아닌 보류로 처리한다. D 사전 점검의 커밋 확인과 provider-empty 재확인이 Busy 면 해당 레그만 이번 순회에서 보류하고 격리 상태·`commit_intent` 를 보존한 채 다음 레그를 진행하며, 정상 레그는 계속 완료된다. 일봉 계열 Busy 정지는 고정 상수 유한 백오프로 30초 주기 재실행을 다시 켜고 연속 24시간을 넘으면 `daily_family_busy_exhausted` 로 보이는 실패가 된다. #67 일봉 재시도는 저장 단계 Busy 를 공급사 오류(`ls_g3204`)로 세지 않고 받은 응답을 기존 재시도 기록의 `pending_storage` 에 보존해 제한 재시도·다음 실행 저장 재시도에 재사용하며 LS 를 다시 부르지 않는다; 시도 횟수는 늘지 않고 정산 경계와 무관하게 소진되지 않는다(`outcome=storage_pending`, `retry_at=now+60~300초`). 기동 시 한 번만 `GenerationBusy`·`target WAL not committed` 사유로 소진된 재시도만 되돌리고 개수를 상태에 기록·로그한다. 정지 사유 표시 허용 목록과 한국어 문구에 일봉/기간 보류·24시간 실패를 추가했다.
+
 ## 미출고 — BT #154 미장 일봉 소급 변경 감지 (2026-12-15)
 
 - DeepSeek: R3 검수 수리. 수집 스위치가 꺼진 시장의 자동 큐 항목은 #150 목록·summary에서 `auto_reimport: null`(관리자 다시 받기 링크)로 표시하고, 정비 잠금 불가·일시 정지로 연기되면 큐 항목에 `defer_reason`·`defer_since`를 기록하며 연속 연기가 24시간을 넘으면 `failed`(사유: 수집 작업이 계속 바빠 적용 구간 없음 / 일시 정지)로 승격하고 시도 횟수는 소진하지 않는다. 적용 성공·실제 시도 실패 시 연기 기록을 지우고, 빈 큐·예산 대기 tick은 maintenance probe를 잡지 않아 휴지통 은퇴 예약 구간을 보존한다. 선택 뒤 적용 직전 캠페인 진입(탐침 A2)의 연기·시도 미소진·manifest 재사용 무추가호출 교체를 정식 시험으로 고정하고, US 스위치 의존 시험은 자식 프로세스로 격리했으며, `basis_changes.error`(큐 손상)를 `BasisChangePanel`에 깜빡임 없이 한 줄 표시하고 Playwright 깜빡임 기록에 포함했다. `auto_reimport` null/스위치 꺼짐 표시·24시간 승격·연기 시도 소진·빈 큐 probe 생략 변이 4종을 시험으로 잡는다.
