@@ -1,0 +1,1301 @@
+//! BT #154 D548: bounded automatic U10 re-download queue for daily D basis
+//! changes, plus campaign-independent active-marker reconciliation.
+use super::*;
+use crate::basis_change;
+use crate::candle_store::kis_reimport::{self, Coordinate, RunSpec};
+use crate::state::EngineState;
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
+};
+
+pub(crate) const QUEUE_CAP: usize = 512;
+pub(crate) const DAILY_CALL_CAP: u32 = 4_096; // per provider (LS and KIS independently)
+pub(crate) const MAX_ATTEMPTS: u8 = 3;
+const RETRY_DELAYS_SECS: [i64; 2] = [300, 1800];
+const START_FLOOR: &str = "19850101";
+const WORKER_TICK_SECS: u64 = 30;
+/// Continuous busy/paused deferral is a separate, finite wait bound from the
+/// three provider attempt retries. No new configuration knob is introduced.
+const DEFER_FAIL_AFTER_SECS: i64 = 24 * 60 * 60;
+
+static QUEUE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FAIL_NEXT_ENQUEUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+pub(crate) fn fail_next_enqueue() {
+    TEST_FAIL_NEXT_ENQUEUE.with(|flag| flag.set(true));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum QueueState {
+    Queued,
+    Running,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct QueueItem {
+    pub coordinate: String,
+    pub market: String,
+    pub venue: String,
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_key: Option<String>,
+    pub period: String,
+    pub start: String,
+    pub target: String,
+    pub detected_at: String,
+    pub state: QueueState,
+    pub attempts: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub updated_at: String,
+    #[serde(default)]
+    pub(crate) reserved_calls: u32,
+    /// Unique per detection episode; keys U10 run directories so a later
+    /// basis change on the same coordinate never reuses an old manifest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub episode_id: String,
+    /// Why the automatic worker deferred this item (regular_collection_busy or
+    /// paused) and when that continuous deferral began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_since: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct QueueFile {
+    pub schema_version: u32,
+    pub budget_day: String,
+    pub ls_calls_used: u32,
+    pub kis_calls_used: u32,
+    pub items: BTreeMap<String, QueueItem>,
+}
+impl Default for QueueFile {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            budget_day: String::new(),
+            ls_calls_used: 0,
+            kis_calls_used: 0,
+            items: BTreeMap::new(),
+        }
+    }
+}
+
+fn queue_path(root: &str) -> PathBuf {
+    Path::new(root)
+        .join("candle-ingestion")
+        .join("basis-reimport")
+        .join("queue.json")
+}
+
+fn load_queue(root: &str) -> Result<QueueFile> {
+    match fs::read(queue_path(root)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(QueueFile::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn save_queue(root: &str, queue: &QueueFile) -> Result<()> {
+    crate::backfill_util::write_atomic(
+        &queue_path(root),
+        &serde_json::to_string_pretty(queue)?,
+    )
+}
+
+fn safe_error(message: &str) -> String {
+    message.chars().take(160).collect()
+}
+
+fn queue_key(market: &str, venue: &str, symbol: &str, period: &str) -> String {
+    format!("{market}:{venue}:{symbol}:{period}")
+}
+
+fn queue_identity(state: &UpdateCoordinateState) -> (String, String, String) {
+    let market = if state.market.eq_ignore_ascii_case("us") {
+        "us"
+    } else {
+        "kr"
+    };
+    let venue = if market == "us" {
+        "us".to_string()
+    } else {
+        normalize_venue(&state.venue).to_string()
+    };
+    let symbol = if market == "us" {
+        state.symbol.to_ascii_uppercase()
+    } else {
+        state.symbol.clone()
+    };
+    (market.into(), venue, symbol)
+}
+
+fn bucket_target(bucket_id: &str) -> Option<String> {
+    let raw = bucket_id.trim().strip_prefix("D:").unwrap_or(bucket_id.trim());
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .ok()
+        .or_else(|| NaiveDate::parse_from_str(raw, "%Y%m%d").ok())
+        .map(|date| date.format("%Y%m%d").to_string())
+}
+
+fn coordinate_path(
+    root: &str,
+    market: &str,
+    venue: &str,
+    symbol: &str,
+    security_key: Option<&str>,
+    start: &str,
+    target: &str,
+) -> Result<String> {
+    let actual_venue = if market == "us" {
+        "us"
+    } else if venue == "index/krx" {
+        "index/krx"
+    } else {
+        venue
+    };
+    kis_reimport::resolve_coordinate_path(
+        root,
+        actual_venue,
+        "D",
+        symbol,
+        start,
+        target,
+        security_key,
+    )
+}
+
+fn target_guess(bucket_id: &str) -> String {
+    bucket_target(bucket_id).unwrap_or_else(|| {
+        Utc::now()
+            .with_timezone(&chrono_tz::America::New_York)
+            .date_naive()
+            .format("%Y%m%d")
+            .to_string()
+    })
+}
+
+fn new_episode_id() -> String {
+    format!("{}-{}", crate::candle_wal::tx_id(), Utc::now().timestamp_nanos_opt().unwrap_or(0))
+}
+
+fn run_id_for(item: &QueueItem, attempt: u8) -> String {
+    let seed = if item.episode_id.is_empty() {
+        format!(
+            "{}:{}:{}:{}",
+            item.coordinate, item.detected_at, item.updated_at, item.target
+        )
+    } else {
+        format!("{}:{}", item.coordinate, item.episode_id)
+    };
+    let episode = crate::candle_csv::sha(seed.as_bytes());
+    format!("auto-d548-{}-r{attempt}", &episode[..16])
+}
+
+fn target_for(
+    root: &str,
+    coordinate: &str,
+    bucket_id: &str,
+) -> Result<String> {
+    if let Ok(date) = NaiveDate::parse_from_str(
+        bucket_id.trim().strip_prefix("D:").unwrap_or(bucket_id.trim()),
+        "%Y-%m-%d",
+    ) {
+        return Ok(date.format("%Y%m%d").to_string());
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(bucket_id.trim(), "%Y%m%d") {
+        return Ok(date.format("%Y%m%d").to_string());
+    }
+    let path = Path::new(root).join(coordinate);
+    let rows = crate::candle_csv::read(&path)?;
+    let newest = rows
+        .last()
+        .and_then(|r| chrono::DateTime::from_timestamp(crate::candle_store::normalize_daily_ts(r.candle.ts), 0))
+        .map(|at| at.date_naive())
+        .context("basis reimport target date unavailable")?;
+    Ok(newest.format("%Y%m%d").to_string())
+}
+
+fn detected_at_of(state: &UpdateCoordinateState) -> String {
+    state
+        .basis_change
+        .as_ref()
+        .map(|b| b.detected_at.clone())
+        .filter(|v| !v.is_empty())
+        .or_else(|| (!state.last_seen_at.is_empty()).then(|| state.last_seen_at.clone()))
+        .unwrap_or_else(|| Utc::now().to_rfc3339())
+}
+
+/// Enqueue a D coordinate from an update checkpoint state. Best effort: callers
+/// keep the active checkpoint marker if this fails; the 30-second reconcile
+/// scanner retries missing active coordinates.
+pub(crate) fn enqueue_from_state(
+    root: &str,
+    state: &UpdateCoordinateState,
+    security_key: Option<&str>,
+) -> Result<()> {
+    if state.timeframe != "D" || !basis_change::price_mismatch(state) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if TEST_FAIL_NEXT_ENQUEUE.with(|flag| flag.replace(false)) {
+        anyhow::bail!("injected enqueue failure");
+    }
+    let (market, venue, symbol) = queue_identity(state);
+    let probe_target = target_guess(&state.bucket_id);
+    let coordinate = coordinate_path(
+        root,
+        &market,
+        &venue,
+        &symbol,
+        security_key,
+        START_FLOOR,
+        &probe_target,
+    )?;
+    let target = target_for(root, &coordinate, &state.bucket_id)?;
+    let key = queue_key(&market, &venue, &symbol, "D");
+    let _guard = QUEUE_LOCK.lock().unwrap();
+    let mut queue = load_queue(root)?;
+    if queue.items.contains_key(&key) || queue.items.len() >= QUEUE_CAP {
+        return Ok(());
+    }
+    let now = Utc::now().to_rfc3339();
+    queue.items.insert(
+        key,
+        QueueItem {
+            coordinate,
+            market,
+            venue,
+            symbol,
+            security_key: security_key.map(str::to_string),
+            period: "D".into(),
+            start: START_FLOOR.into(),
+            target,
+            detected_at: detected_at_of(state),
+            state: QueueState::Queued,
+            attempts: 0,
+            next_attempt_at: None,
+            run_id: None,
+            last_error: None,
+            updated_at: now,
+            reserved_calls: 0,
+            episode_id: new_episode_id(),
+            defer_reason: None,
+            defer_since: None,
+        },
+    );
+    save_queue(root, &queue)
+}
+
+fn reconcile_active(root: &str, queue: &mut QueueFile) -> Result<()> {
+    let active: Vec<_> = basis_change::load_active_states(root)
+        .into_iter()
+        .filter(|entry| {
+            entry.state.timeframe == "D" && basis_change::price_mismatch(&entry.state)
+        })
+        .collect();
+    let mut keys = BTreeSet::new();
+    for entry in active {
+        let (market, venue, symbol) = queue_identity(&entry.state);
+        let key = queue_key(&market, &venue, &symbol, "D");
+        keys.insert(key.clone());
+        if queue.items.contains_key(&key) || queue.items.len() >= QUEUE_CAP {
+            continue;
+        }
+        let probe_target = target_guess(&entry.state.bucket_id);
+        let coordinate = match coordinate_path(
+            root,
+            &market,
+            &venue,
+            &symbol,
+            entry.security_key.as_deref(),
+            START_FLOOR,
+            &probe_target,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(
+                    market = %market,
+                    venue = %venue,
+                    symbol = %symbol,
+                    error = %safe_error(&error.to_string()),
+                    "basis automatic reimport coordinate unresolved; leaving active marker for manual list"
+                );
+                continue;
+            }
+        };
+        let target = match target_for(root, &coordinate, &entry.state.bucket_id) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(
+                    coordinate = %coordinate,
+                    error = %safe_error(&error.to_string()),
+                    "basis automatic reimport target unresolved; leaving active marker for manual list"
+                );
+                continue;
+            }
+        };
+        queue.items.insert(
+            key,
+            QueueItem {
+                coordinate,
+                market,
+                venue,
+                symbol,
+                security_key: entry.security_key,
+                period: "D".into(),
+                start: START_FLOOR.into(),
+                target,
+                detected_at: detected_at_of(&entry.state),
+                state: QueueState::Queued,
+                attempts: 0,
+                next_attempt_at: None,
+                run_id: None,
+                last_error: None,
+                updated_at: Utc::now().to_rfc3339(),
+                reserved_calls: 0,
+                episode_id: new_episode_id(),
+                defer_reason: None,
+                defer_since: None,
+            },
+        );
+    }
+    queue.items.retain(|key, _| keys.contains(key));
+    Ok(())
+}
+
+/// Read-only status map for #150 list items: (`market`,`venue`,`symbol`,`period`)
+/// -> `"reimporting"` | `"failed"`. Missing/corrupt queue fails soft (None).
+/// A market whose collection switch is off never executes automatically, so its
+/// item is omitted: the list shows the manual "관리자 다시 받기" link instead.
+pub(crate) fn status_snapshot(root: &str) -> BTreeMap<(String, String, String, String), &'static str> {
+    let Ok(queue) = load_queue(root) else { return BTreeMap::new() };
+    queue
+        .items
+        .into_iter()
+        .filter_map(|(_, item)| {
+            if !collection_enabled_for(&item.market, &item.venue) {
+                return None;
+            }
+            let status = match item.state {
+                QueueState::Queued | QueueState::Running => "reimporting",
+                QueueState::Failed => "failed",
+            };
+            Some((
+                (item.market, item.venue, item.symbol, item.period),
+                status,
+            ))
+        })
+        .collect()
+}
+
+/// True when queue.json exists but cannot be read/decoded. Observability exposes
+/// this so a corrupt queue is visible instead of silently stopping automation.
+pub(crate) fn queue_unreadable(root: &str) -> bool {
+    load_queue(root).is_err()
+}
+
+fn env_flag(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
+/// Follow the same market/provider collection switches as the regular
+/// updaters. US (LS) uses US_CANDLE_UPDATE_ENABLED; KR (KIS) uses
+/// CANDLE_UPDATE_ENABLED and the configured CANDLE_UPDATE_VENUES list.
+pub(crate) fn collection_enabled_for(market: &str, venue: &str) -> bool {
+    if market.eq_ignore_ascii_case("us") {
+        return env_flag("US_CANDLE_UPDATE_ENABLED", false);
+    }
+    if !env_flag("CANDLE_UPDATE_ENABLED", true) {
+        return false;
+    }
+    if venue == "index/krx" {
+        return true;
+    }
+    crate::candle_store::default_update_venues()
+        .iter()
+        .any(|configured| configured == venue)
+}
+
+fn maintenance_busy(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message == "reimport_writer_busy" || message == "core_engine_shutting_down"
+}
+
+/// Record a continuous busy/paused deferral. Past the 24-hour wait bound the
+/// item becomes a visible failure so the manual "다시 받기" link returns.
+fn defer_pending(item: &mut QueueItem, reason: &str, now: DateTime<Utc>) -> bool {
+    if item.state == QueueState::Failed {
+        return false;
+    }
+    let since = item
+        .defer_since
+        .as_deref()
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .map(|at| at.with_timezone(&Utc))
+        .unwrap_or(now);
+    item.defer_since = Some(since.to_rfc3339());
+    item.defer_reason = Some(reason.to_string());
+    item.updated_at = now.to_rfc3339();
+    if now.signed_duration_since(since) > chrono::Duration::seconds(DEFER_FAIL_AFTER_SECS) {
+        item.state = QueueState::Failed;
+        item.next_attempt_at = None;
+        item.reserved_calls = 0;
+        item.last_error = Some(if reason == "paused" {
+            "collectors_paused: 수집 일시 정지가 계속되어 적용 구간 없음".into()
+        } else {
+            "regular_collection_busy: 수집 작업이 계속 바빠 적용 구간 없음".into()
+        });
+        return true;
+    }
+    false
+}
+
+fn clear_disabled_deferrals(queue: &mut QueueFile) -> bool {
+    let mut changed = false;
+    for item in queue.items.values_mut() {
+        if !collection_enabled_for(&item.market, &item.venue)
+            && (item.defer_reason.is_some() || item.defer_since.is_some())
+        {
+            item.defer_reason = None;
+            item.defer_since = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn due_keys(queue: &QueueFile, now: DateTime<Utc>) -> Vec<String> {
+    queue
+        .items
+        .iter()
+        .filter(|(_, item)| {
+            item.state != QueueState::Failed
+                && collection_enabled_for(&item.market, &item.venue)
+                && item
+                    .next_attempt_at
+                    .as_deref()
+                    .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                    .map(|at| at.with_timezone(&Utc) <= now)
+                    .unwrap_or(true)
+        })
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+fn estimated_calls(root: &str, item: &QueueItem) -> u32 {
+    if item.market == "us" {
+        let rows = fs::read_to_string(Path::new(root).join(&item.coordinate))
+            .map(|body| body.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0);
+        ((rows as u32).div_ceil(500) + 1).max(1).min(512)
+    } else {
+        let start = NaiveDate::parse_from_str(&item.start, "%Y%m%d").unwrap_or(NaiveDate::MIN);
+        let target = NaiveDate::parse_from_str(&item.target, "%Y%m%d").unwrap_or(start);
+        let days = (target - start).num_days().max(0);
+        ((days / 90 + 1) as u32 + 1).max(1).min(512)
+    }
+}
+
+fn provider_used(queue: &QueueFile, market: &str) -> u32 {
+    if market == "us" { queue.ls_calls_used } else { queue.kis_calls_used }
+}
+fn set_provider_used(queue: &mut QueueFile, market: &str, value: u32) {
+    if market == "us" { queue.ls_calls_used = value; } else { queue.kis_calls_used = value; }
+}
+
+fn budget_day(now: DateTime<Utc>) -> String {
+    now.format("%Y-%m-%d").to_string()
+}
+
+fn run_spec(root: &str, item: &QueueItem) -> Result<RunSpec> {
+    let run_id = item
+        .run_id
+        .clone()
+        .unwrap_or_else(|| run_id_for(item, item.attempts.max(1)));
+    Ok(RunSpec {
+        run_id,
+        code_version: format!("{}-AUTO-D548", env!("CARGO_PKG_VERSION")),
+        coordinates: vec![Coordinate {
+            venue: item.venue.clone(),
+            period: "D".into(),
+            code: item.symbol.clone(),
+            start: item.start.clone(),
+            target: item.target.clone(),
+            path: Some(item.coordinate.clone()),
+        }],
+        row_exception_approval: None,
+        badrow_policy: Some(crate::provider_bad_rows::policy::current(root)?),
+    })
+}
+
+enum ExecuteOutcome {
+    Done { calls: u32 },
+    Deferred(&'static str),
+}
+
+async fn execute_item(state: &Arc<EngineState>, item: &QueueItem) -> Result<ExecuteOutcome> {
+    let root = state.data_root.as_str();
+    if !collection_enabled_for(&item.market, &item.venue) {
+        return Ok(ExecuteOutcome::Deferred("collection_off"));
+    }
+    if crate::candle_store::collection_gate::paused(root) {
+        return Ok(ExecuteOutcome::Deferred("paused"));
+    }
+    if crate::candle_store::collection_gate::is_shutting_down(root) {
+        return Ok(ExecuteOutcome::Deferred("shutdown"));
+    }
+    let spec = run_spec(root, item)?;
+    let root_path = Path::new(root).canonicalize()?;
+    let parent = kis_reimport::operator::parent(&root_path)?;
+    fs::create_dir_all(&parent)?;
+    let ls = if item.market == "us" { state.ls_auth.as_ref() } else { None };
+    let manifest = kis_reimport::collect_with_ls(
+        &parent,
+        &root_path,
+        &state.gateway_internal_url,
+        &spec,
+        ls,
+    )
+    .await?;
+    let calls = manifest.calls.min(u32::MAX as u64) as u32;
+    let candidate = manifest.candidates.first().context("auto reimport candidate missing")?;
+    if !candidate.comparison.eligible {
+        anyhow::bail!("auto_reimport_ineligible: {:?}", candidate.comparison.reasons);
+    }
+    if !collection_enabled_for(&item.market, &item.venue) {
+        return Ok(ExecuteOutcome::Deferred("collection_off"));
+    }
+    if crate::candle_store::collection_gate::paused(root) {
+        return Ok(ExecuteOutcome::Deferred("paused"));
+    }
+    if crate::candle_store::collection_gate::is_shutting_down(root) {
+        return Ok(ExecuteOutcome::Deferred("shutdown"));
+    }
+    match kis_reimport::operator::auto_apply(
+        root,
+        &spec.run_id,
+        &spec,
+        Some(state.candle_ingestion.as_ref()),
+    )
+    .await
+    {
+        Ok(_) => Ok(ExecuteOutcome::Done { calls }),
+        Err(error) if maintenance_busy(&error) => {
+            Ok(ExecuteOutcome::Deferred("regular_collection_busy"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// BT #150/#154: one bounded reconciliation pass. Best-effort update-hook enqueue
+/// failures leave the active checkpoint marker; the 30-second worker tick calls
+/// this to recreate any missing queued item and drop resolved entries.
+pub(crate) fn safety_net_once(root: &str) -> Result<usize> {
+    let _guard = QUEUE_LOCK.lock().unwrap();
+    let mut queue = load_queue(root)?;
+    reconcile_active(root, &mut queue)?;
+    save_queue(root, &queue)?;
+    Ok(queue.items.len())
+}
+
+/// Process at most one due queued coordinate. Separate provider budgets, no
+/// update RunBudget/checkpoint locks; caller-visible test hook via explicit now.
+pub(crate) async fn process_once_at(
+    state: &Arc<EngineState>,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let root = state.data_root.as_str();
+    if crate::candle_store::collection_gate::is_shutting_down(root) {
+        return Ok(0);
+    }
+    if crate::candle_store::collection_gate::paused(root) {
+        let _guard = QUEUE_LOCK.lock().unwrap();
+        let mut queue = load_queue(root)?;
+        clear_disabled_deferrals(&mut queue);
+        for key in due_keys(&queue, now) {
+            if let Some(item) = queue.items.get_mut(&key) {
+                defer_pending(item, "paused", now);
+            }
+        }
+        if !queue.items.is_empty() {
+            save_queue(root, &queue)?;
+        }
+        return Ok(0);
+    }
+    let day = budget_day(now);
+    let mut chosen: Option<(String, QueueItem, u32)> = None;
+    {
+        let _guard = QUEUE_LOCK.lock().unwrap();
+        let mut queue = load_queue(root)?;
+        clear_disabled_deferrals(&mut queue);
+        reconcile_active(root, &mut queue)?;
+        if queue.budget_day != day {
+            queue.budget_day = day;
+            queue.ls_calls_used = 0;
+            queue.kis_calls_used = 0;
+        }
+        let due = due_keys(&queue, now);
+        // Empty/idle or budget-waiting ticks must not take the maintenance probe:
+        // maintenance() clears retirement_pending, which a queued trash
+        // retirement reserved for this exact gap.
+        let runnable = due.iter().any(|key| {
+            let Some(item) = queue.items.get(key) else {
+                return false;
+            };
+            provider_used(&queue, &item.market).saturating_add(estimated_calls(root, item))
+                <= DAILY_CALL_CAP
+        });
+        if !runnable {
+            save_queue(root, &queue)?;
+            return Ok(0);
+        }
+        // Defer without consuming attempts/calls while a regular campaign or
+        // other writer holds the store; retry on the next 30-second tick. A
+        // continuous busy period longer than 24h becomes a visible failure so
+        // the manual reimport link returns.
+        let ready = match crate::candle_store::collection_gate::maintenance(root) {
+            Ok(guard) => {
+                drop(guard);
+                true
+            }
+            Err(error) if maintenance_busy(&error) => false,
+            Err(error) => return Err(error),
+        };
+        if !ready {
+            for key in &due {
+                let Some((market, estimate)) = queue.items.get(key).map(|item| {
+                    (item.market.clone(), estimated_calls(root, item))
+                }) else {
+                    continue;
+                };
+                if provider_used(&queue, &market).saturating_add(estimate) > DAILY_CALL_CAP {
+                    continue;
+                }
+                if let Some(item) = queue.items.get_mut(key) {
+                    defer_pending(item, "regular_collection_busy", now);
+                }
+            }
+            save_queue(root, &queue)?;
+            return Ok(0);
+        }
+        for key in due {
+            let estimate = queue
+                .items
+                .get(&key)
+                .map(|item| estimated_calls(root, item))
+                .unwrap_or(1);
+            let market = queue
+                .items
+                .get(&key)
+                .map(|item| item.market.clone())
+                .unwrap_or_default();
+            let used = provider_used(&queue, &market);
+            if used.saturating_add(estimate) > DAILY_CALL_CAP {
+                continue;
+            }
+            set_provider_used(&mut queue, &market, used + estimate);
+            if let Some(item) = queue.items.get_mut(&key) {
+                item.reserved_calls = estimate;
+                item.attempts = item.attempts.saturating_add(1);
+                item.state = QueueState::Running;
+                item.updated_at = now.to_rfc3339();
+                item.run_id = Some(run_id_for(item, item.attempts));
+                chosen = Some((key.clone(), item.clone(), estimate));
+            }
+            break;
+        }
+        save_queue(root, &queue)?;
+    }
+    let Some((key, mut item, estimate)) = chosen else { return Ok(0) };
+    let result = execute_item(state, &item).await;
+    let _guard = QUEUE_LOCK.lock().unwrap();
+    let mut queue = load_queue(root)?;
+    match result {
+        Ok(ExecuteOutcome::Done { calls }) => {
+            let used = provider_used(&queue, &item.market);
+            set_provider_used(
+                &mut queue,
+                &item.market,
+                used.saturating_sub(estimate).saturating_add(calls),
+            );
+            queue.items.remove(&key);
+        }
+        Ok(ExecuteOutcome::Deferred(reason)) => {
+            // Artificially busy/paused deferral is not a failed attempt; restore
+            // reservation and retry on the next tick without provider charges.
+            let used = provider_used(&queue, &item.market);
+            set_provider_used(
+                &mut queue,
+                &item.market,
+                used.saturating_sub(estimate),
+            );
+            item.attempts = item.attempts.saturating_sub(1);
+            item.state = QueueState::Queued;
+            item.reserved_calls = 0;
+            item.next_attempt_at = None;
+            item.updated_at = now.to_rfc3339();
+            if reason == "collection_off" {
+                item.defer_reason = Some("collection_off".into());
+                item.defer_since = None;
+            } else {
+                defer_pending(&mut item, reason, now);
+            }
+            queue.items.insert(key, item);
+            save_queue(root, &queue)?;
+            return Ok(0);
+        }
+        Err(error) => {
+            let actual = {
+                let run_dir = kis_reimport::operator::parent(&Path::new(root).canonicalize()?)?
+                    .join(item.run_id.as_deref().unwrap_or(""));
+                fs::read(run_dir.join("manifest.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|v| v["calls"].as_u64())
+                    .map(|v| v.min(u32::MAX as u64) as u32)
+                    .unwrap_or(estimate)
+            };
+            let used = provider_used(&queue, &item.market);
+            set_provider_used(
+                &mut queue,
+                &item.market,
+                used.saturating_sub(estimate).saturating_add(actual),
+            );
+            item.last_error = Some(safe_error(&error.to_string()));
+            item.defer_reason = None;
+            item.defer_since = None;
+            item.updated_at = Utc::now().to_rfc3339();
+            item.reserved_calls = 0;
+            if item.attempts >= MAX_ATTEMPTS {
+                item.state = QueueState::Failed;
+                item.next_attempt_at = None;
+            } else {
+                item.state = QueueState::Queued;
+                let delay = RETRY_DELAYS_SECS
+                    [(item.attempts.saturating_sub(1) as usize).min(RETRY_DELAYS_SECS.len() - 1)];
+                item.next_attempt_at = Some((now + chrono::Duration::seconds(delay)).to_rfc3339());
+            }
+            queue.items.insert(key, item);
+        }
+    }
+    save_queue(root, &queue)?;
+    Ok(1)
+}
+
+pub(crate) async fn process_once(state: &Arc<EngineState>) -> Result<usize> {
+    process_once_at(state, Utc::now()).await
+}
+
+pub(crate) fn spawn_worker(state: Arc<EngineState>) {
+    tokio::spawn(async move {
+        loop {
+            if crate::candle_store::collection_gate::is_shutting_down(&state.data_root) {
+                break;
+            }
+            if let Err(error) = process_once(&state).await {
+                tracing::warn!(error = %safe_error(&error.to_string()), "basis automatic reimport queue pending");
+            }
+            tokio::select! {
+                _ = crate::candle_store::collection_gate::wait_for_shutdown(&state.data_root) => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(WORKER_TICK_SECS)) => {}
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::basis_change::BasisChange;
+    use crate::candle_store::{UpdateCoverageState, UpdateExecutionState, UpdateProgress};
+
+    fn active_state(symbol: &str) -> UpdateCoordinateState {
+        UpdateCoordinateState {
+            campaign_id: "campaign".into(),
+            market: "kr".into(),
+            venue: "krx".into(),
+            symbol: symbol.into(),
+            timeframe: "D".into(),
+            bucket_id: "D:2026-09-04".into(),
+            basis_change: Some(BasisChange {
+                detected_at: "2026-12-15T01:00:00Z".into(),
+                reference_bucket: Some("2026-09-04".into()),
+                ratio: Some(0.99),
+                issue_kind: Some("basis_other".into()),
+            }),
+            last_error_class: "basis_mismatch".into(),
+            coverage_state: UpdateCoverageState::MissingRetryable,
+            execution_state: UpdateExecutionState::Settled,
+            resolved_at: None,
+            was_isolated: true,
+            ..Default::default()
+        }
+    }
+
+    fn write_checkpoint(root: &str, states: &[&str]) {
+        let mut progress = UpdateProgress::default();
+        for symbol in states {
+            progress.coordinates.insert(
+                format!("campaign:equity:kr:krx:{symbol}:D:D:2026-09-04"),
+                active_state(symbol),
+            );
+        }
+        let path = Path::new(root).join("candle-store/_update.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec(&progress).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn bt154_best_effort_enqueue_failure_is_recovered_by_safety_net_and_cleared_on_resolution() {
+        let dir = crate::test_temp::TestTempDir::new("bt154-safety");
+        let root = dir.to_str().unwrap();
+        write_checkpoint(root, &["005930"]);
+        fail_next_enqueue();
+        let error = enqueue_from_state(root, &active_state("005930"), None).unwrap_err();
+        assert!(error.to_string().contains("injected enqueue failure"));
+        assert_eq!(safety_net_once(root).unwrap(), 1, "30-second safety net must enqueue");
+        let statuses = status_snapshot(root);
+        assert_eq!(
+            statuses.get(&("kr".into(), "krx".into(), "005930".into(), "D".into())),
+            Some(&"reimporting")
+        );
+        // Resolution clears the active checkpoint marker; next reconcile drops the queue item.
+        write_checkpoint(root, &[]);
+        assert_eq!(safety_net_once(root).unwrap(), 0);
+        assert!(status_snapshot(root).is_empty());
+    }
+
+    #[tokio::test]
+    async fn bt154_queue_cap_keeps_extra_active_coordinates_out_of_auto_queue() {
+        let dir = crate::test_temp::TestTempDir::new("bt154-cap");
+        let root = dir.to_str().unwrap();
+        write_checkpoint(root, &["000660"]);
+        let mut queue = QueueFile {
+            budget_day: "2026-12-15".into(),
+            ..Default::default()
+        };
+        for index in 0..QUEUE_CAP {
+            let symbol = format!("{index:06}");
+            let key = queue_key("kr", "krx", &symbol, "D");
+            queue.items.insert(
+                key,
+                QueueItem {
+                    coordinate: format!("candle-store/krx/D/{symbol}.csv"),
+                    market: "kr".into(),
+                    venue: "krx".into(),
+                    symbol,
+                    security_key: None,
+                    period: "D".into(),
+                    start: "19850101".into(),
+                    target: "20260904".into(),
+                    detected_at: "2026-12-15T01:00:00Z".into(),
+                    state: QueueState::Queued,
+                    attempts: 0,
+                    next_attempt_at: None,
+                    run_id: None,
+                    last_error: None,
+                    updated_at: "2026-12-15T01:00:00Z".into(),
+                    reserved_calls: 0,
+                    episode_id: new_episode_id(),
+                    defer_reason: None,
+                    defer_since: None,
+                },
+            );
+        }
+        save_queue(root, &queue).unwrap();
+        enqueue_from_state(root, &active_state("000660"), None).unwrap();
+        let after = load_queue(root).unwrap();
+        assert_eq!(after.items.len(), QUEUE_CAP, "cap must not be exceeded");
+        assert!(!after.items.contains_key(&queue_key("kr", "krx", "000660", "D")));
+        // The checkpoint marker remains so #150 visibility is not lost (fail-soft status None).
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].symbol, "000660");
+        assert_eq!(active[0].auto_reimport, None, "cap overflow stays on the manual list");
+        // Summary response uses the same status: item present, auto_reimport null.
+        let summary_dir = crate::test_temp::TestTempDir::new("bt154-cap-summary");
+        let summary_root = summary_dir.to_str().unwrap();
+        let mut summary_state = active_state("a");
+        summary_state.campaign_id = "campaign-current".into();
+        summary_state.asset = "equity".into();
+        summary_state.market = "kr".into();
+        summary_state.venue = "krx".into();
+        crate::ingestion_observability::write_basis_summary_fixture(
+            summary_root,
+            true,
+            &serde_json::to_value(&summary_state).unwrap(),
+        );
+        let summary_queue_path = Path::new(summary_root).join("candle-ingestion/basis-reimport/queue.json");
+        fs::create_dir_all(summary_queue_path.parent().unwrap()).unwrap();
+        fs::write(&summary_queue_path, serde_json::to_string(&queue).unwrap()).unwrap();
+        let summary = crate::ingestion_observability::summary_handler_for_test(summary_root).await;
+        let item = &summary["basis_changes"]["items"][0];
+        assert_eq!(summary["basis_changes"]["total"], 1, "{summary}");
+        assert_eq!(item["symbol"], "a", "{summary}");
+        assert!(item["auto_reimport"].is_null(), "cap overflow: manual reimport only: {summary}");
+
+        // Safety-net reconcile (same path as the 30s worker tick) must also keep
+        // an overflow active coordinate on the list with no queue status.
+        let dir2 = crate::test_temp::TestTempDir::new("bt154-cap-net");
+        let root2 = dir2.to_str().unwrap();
+        let symbols: Vec<String> = (0..QUEUE_CAP + 1).map(|i| format!("{i:06}")).collect();
+        let refs: Vec<&str> = symbols.iter().map(String::as_str).collect();
+        write_checkpoint(root2, &refs);
+        assert_eq!(safety_net_once(root2).unwrap(), QUEUE_CAP);
+        let active2 = crate::basis_change::load_active_changes(root2);
+        assert_eq!(active2.len(), QUEUE_CAP + 1);
+        assert_eq!(active2.iter().filter(|item| item.auto_reimport.is_none()).count(), 1);
+        assert_eq!(active2.iter().filter(|item| item.auto_reimport.as_deref() == Some("reimporting")).count(), QUEUE_CAP);
+    }
+
+    #[test]
+    fn bt154_non_price_basis_hold_is_not_auto_enqueued() {
+        let dir = crate::test_temp::TestTempDir::new("bt154-nonprice");
+        let root = dir.to_str().unwrap();
+        let mut state = active_state("005930");
+        state.last_error_class = "basis_mismatch".into();
+        state.last_error = "basis_mismatch: existing basis unproved/incompatible".into();
+        state.basis_change = Some(BasisChange {
+            detected_at: "2026-12-15T01:00:00Z".into(),
+            reference_bucket: None,
+            ratio: None,
+            issue_kind: Some("basis_other".into()),
+        });
+        let mut progress = UpdateProgress::default();
+        progress.coordinates.insert(
+            "campaign:equity:kr:krx:005930:D:D:2026-09-04".into(),
+            state.clone(),
+        );
+        let path = Path::new(root).join("candle-store/_update.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_vec(&progress).unwrap()).unwrap();
+        enqueue_from_state(root, &state, None).unwrap();
+        assert_eq!(safety_net_once(root).unwrap(), 0, "non-price hold stays manual only");
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].auto_reimport, None);
+        // Period-finality uncertainty stays on the manual list even when the
+        // stored detail carries a bucket/ratio and the worker reconciles again.
+        state.basis_change = Some(BasisChange {
+            detected_at: "2026-12-15T01:00:00Z".into(),
+            reference_bucket: Some("2026-09-04".into()),
+            ratio: Some(0.5),
+            issue_kind: Some("ls_period_unconfirmed".into()),
+        });
+        state.last_error = "basis_mismatch: LS 마지막 기간 봉 확정 미확인 — 한투 재적재(U10) 시 정리".into();
+        progress.coordinates.insert(
+            "campaign:equity:kr:krx:005930:D:D:2026-09-04".into(),
+            state.clone(),
+        );
+        fs::write(&path, serde_json::to_vec(&progress).unwrap()).unwrap();
+        enqueue_from_state(root, &state, None).unwrap();
+        assert_eq!(safety_net_once(root).unwrap(), 0, "unconfirmed period hold stays manual only");
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].auto_reimport, None);
+    }
+
+    #[test]
+    fn bt154_reconcile_skips_unresolved_coordinate_without_stopping_other_items() {
+        let dir = crate::test_temp::TestTempDir::new("bt154-skip-bad");
+        let root = dir.to_str().unwrap();
+        // US active marker with a malformed security key; resolver fails for it
+        // but the KR coordinate behind it must still be reconciled.
+        let mut kr = UpdateProgress::default();
+        kr.coordinates.insert(
+            "campaign:equity:kr:krx:005930:D:D:2026-09-04".into(),
+            active_state("005930"),
+        );
+        let kr_path = Path::new(root).join("candle-store/_update.json");
+        fs::create_dir_all(kr_path.parent().unwrap()).unwrap();
+        fs::write(&kr_path, serde_json::to_vec(&kr).unwrap()).unwrap();
+        crate::us_ticker_identity::coords::initialize_by_id_layout(root, "generation-1").unwrap();
+        let mut us_state = active_state("BAD");
+        us_state.market = "us".into();
+        us_state.venue = "regular".into();
+        let us_json = serde_json::json!({"isolated":{"us:regular:BAD:D:2026-09-04":{
+            "state":us_state,
+            "leg":{"security_key":"not-a-key","period":"D","symbol":{"symbol":"BAD"}}
+        }}});
+        fs::write(
+            Path::new(root).join("candle-store/_us_update.json"),
+            serde_json::to_vec(&us_json).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(safety_net_once(root).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn bt154_auto_worker_obeys_collection_switches() {
+        let child = std::env::var("BT154_SWITCH_CHILD").is_ok();
+        if !child {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "candle_store::basis_reimport::tests::bt154_auto_worker_obeys_collection_switches",
+                    "--nocapture",
+                ])
+                .env("BT154_SWITCH_CHILD", "1")
+                .env("US_CANDLE_UPDATE_ENABLED", "false")
+                .env("CANDLE_UPDATE_ENABLED", "false")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let dir = crate::test_temp::TestTempDir::new("bt154-switch");
+        let root = dir.to_str().unwrap();
+        fs::create_dir_all(Path::new(root).join("candle-store")).unwrap();
+        // US active item + queue item.
+        let mut us_state = active_state("C00");
+        us_state.market = "us".into();
+        us_state.venue = "regular".into();
+        let us_json = serde_json::json!({"isolated":{"us:regular:C00:D:2026-09-04":{
+            "state":us_state
+        }}});
+        fs::write(
+            Path::new(root).join("candle-store/_us_update.json"),
+            serde_json::to_vec(&us_json).unwrap(),
+        )
+        .unwrap();
+        // KR active item + queue item.
+        write_checkpoint(root, &["005930"]);
+        let mut queue = QueueFile {
+            budget_day: Utc::now().format("%Y-%m-%d").to_string(),
+            ..Default::default()
+        };
+        for (key, coordinate, market, venue, symbol) in [
+            ("kr:krx:005930:D", "candle-store/krx/D/005930.csv", "kr", "krx", "005930"),
+            ("us:us:C00:D", "candle-store/us/D/C00.csv", "us", "us", "C00"),
+        ] {
+            queue.items.insert(
+                key.into(),
+                QueueItem {
+                    coordinate: coordinate.into(),
+                    market: market.into(),
+                    venue: venue.into(),
+                    symbol: symbol.into(),
+                    security_key: None,
+                    period: "D".into(),
+                    start: "19850101".into(),
+                    target: "20260904".into(),
+                    detected_at: "2026-12-15T01:00:00Z".into(),
+                    state: QueueState::Queued,
+                    attempts: 0,
+                    next_attempt_at: None,
+                    run_id: None,
+                    last_error: None,
+                    updated_at: "2026-12-15T01:00:00Z".into(),
+                    reserved_calls: 0,
+                    episode_id: new_episode_id(),
+                    defer_reason: None,
+                    defer_since: None,
+                },
+            );
+        }
+        save_queue(root, &queue).unwrap();
+        let engine = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+            ),
+            data_root: root.into(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        assert_eq!(process_once_at(&engine, Utc::now()).await.unwrap(), 0);
+        let after = load_queue(root).unwrap();
+        assert_eq!(after.items.len(), 2);
+        assert!(after.items.values().all(|item| item.attempts == 0
+            && item.state == QueueState::Queued
+            && item.reserved_calls == 0));
+        assert_eq!(after.ls_calls_used, 0);
+        assert_eq!(after.kis_calls_used, 0);
+        assert!(
+            status_snapshot(root).is_empty(),
+            "collection-off markets must show the manual list state, not reimporting"
+        );
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active.len(), 2, "{active:?}");
+        assert!(active.iter().all(|item| item.auto_reimport.is_none()));
+    }
+
+    fn test_engine(root: &str) -> Arc<EngineState> {
+        Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+            ),
+            data_root: root.into(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        })
+    }
+
+    fn parse_time(raw: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(raw)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[tokio::test]
+    async fn bt154_long_busy_defer_promotes_to_failed_without_consuming_attempts() {
+        let dir = crate::test_temp::TestTempDir::new("bt154-defer-busy");
+        let root = dir.to_str().unwrap();
+        write_checkpoint(root, &["005930"]);
+        enqueue_from_state(root, &active_state("005930"), None).unwrap();
+        let engine = test_engine(root);
+        let writer = crate::candle_store::collection_gate::writer(root).unwrap();
+        let t0 = parse_time("2026-12-15T00:00:00Z");
+        assert_eq!(process_once_at(&engine, t0).await.unwrap(), 0);
+        let q = load_queue(root).unwrap();
+        let item = &q.items["kr:krx:005930:D"];
+        assert_eq!(item.state, QueueState::Queued);
+        assert_eq!(item.attempts, 0);
+        assert_eq!(item.reserved_calls, 0);
+        assert_eq!(item.defer_reason.as_deref(), Some("regular_collection_busy"));
+        assert_eq!(parse_time(item.defer_since.as_deref().unwrap()), t0);
+        assert_eq!(q.kis_calls_used, 0);
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active[0].auto_reimport.as_deref(), Some("reimporting"));
+
+        // 23 hours of continuous deferral stays in progress and unconsumed.
+        let t23 = t0 + chrono::Duration::hours(23);
+        assert_eq!(process_once_at(&engine, t23).await.unwrap(), 0);
+        let q = load_queue(root).unwrap();
+        let item = &q.items["kr:krx:005930:D"];
+        assert_eq!(item.state, QueueState::Queued);
+        assert_eq!(item.attempts, 0);
+        assert_eq!(parse_time(item.defer_since.as_deref().unwrap()), t0);
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active[0].auto_reimport.as_deref(), Some("reimporting"));
+
+        // Past 24 hours the continuous wait fails visibly so the manual link returns.
+        let t25 = t0 + chrono::Duration::hours(24) + chrono::Duration::seconds(1);
+        assert_eq!(process_once_at(&engine, t25).await.unwrap(), 0);
+        let q = load_queue(root).unwrap();
+        let item = &q.items["kr:krx:005930:D"];
+        assert_eq!(item.state, QueueState::Failed);
+        assert_eq!(item.attempts, 0, "deferral promotion must not consume an attempt");
+        assert!(
+            item.last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("수집 작업이 계속 바빠 적용 구간 없음")),
+            "{:?}",
+            item.last_error
+        );
+        let active = crate::basis_change::load_active_changes(root);
+        assert_eq!(active[0].auto_reimport.as_deref(), Some("failed"));
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn bt154_paused_defer_records_reason_and_time() {
+        let dir = crate::test_temp::TestTempDir::new("bt154-defer-paused");
+        let root = dir.to_str().unwrap();
+        write_checkpoint(root, &["005930"]);
+        enqueue_from_state(root, &active_state("005930"), None).unwrap();
+        let pause = Path::new(root).join("candle-ingestion/collectors-paused.json");
+        fs::create_dir_all(pause.parent().unwrap()).unwrap();
+        fs::write(&pause, b"{}").unwrap();
+        let engine = test_engine(root);
+        let t0 = parse_time("2026-12-15T00:00:00Z");
+        assert_eq!(process_once_at(&engine, t0).await.unwrap(), 0);
+        let q = load_queue(root).unwrap();
+        let item = &q.items["kr:krx:005930:D"];
+        assert_eq!(item.state, QueueState::Queued);
+        assert_eq!(item.attempts, 0);
+        assert_eq!(item.defer_reason.as_deref(), Some("paused"));
+        assert_eq!(parse_time(item.defer_since.as_deref().unwrap()), t0);
+        assert_eq!(q.kis_calls_used, 0);
+        assert_eq!(
+            crate::basis_change::load_active_changes(root)[0]
+                .auto_reimport
+                .as_deref(),
+            Some("reimporting")
+        );
+        // A long pause also exits to the manual failure list after the bound.
+        let t25 = t0 + chrono::Duration::hours(24) + chrono::Duration::seconds(1);
+        assert_eq!(process_once_at(&engine, t25).await.unwrap(), 0);
+        let q = load_queue(root).unwrap();
+        let item = &q.items["kr:krx:005930:D"];
+        assert_eq!(item.state, QueueState::Failed);
+        assert_eq!(item.attempts, 0);
+        assert!(item
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("일시 정지")));
+        drop(engine);
+        let _ = fs::remove_file(&pause);
+    }
+
+    #[tokio::test]
+    async fn bt154_empty_queue_tick_does_not_take_maintenance_probe() {
+        let dir = crate::test_temp::TestTempDir::new("bt154-empty-probe");
+        let root = dir.to_str().unwrap();
+        fs::create_dir_all(Path::new(root).join("candle-store")).unwrap();
+        let root_key = crate::candle_store::collection_gate::canonical_root_path(root)
+            .to_string_lossy()
+            .into_owned();
+        let engine = test_engine(root);
+        let writer = crate::candle_store::collection_gate::writer(&root_key).unwrap();
+        let error = crate::candle_store::collection_gate::retirement_maintenance(
+            &root_key,
+            crate::collection_targets::Market::Kr,
+            "005930",
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error.to_string().contains("retirement_transactions_draining"),
+            "{error}"
+        );
+        drop(writer);
+        // The empty queue tick must return before maintenance(), preserving the
+        // retirement gap reservation (writer admission remains blocked).
+        assert_eq!(process_once_at(&engine, Utc::now()).await.unwrap(), 0);
+        let probe = crate::candle_store::collection_gate::writer(&root_key);
+        assert!(
+            probe.is_err(),
+            "empty queue tick must not clear retirement_pending"
+        );
+        drop(probe);
+        crate::candle_store::collection_gate::cancel_retirement_request(&root_key);
+    }
+}

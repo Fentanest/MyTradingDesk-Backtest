@@ -454,6 +454,7 @@ pub(super) fn empty_outcome(
                 message: "empty candle response without halt evidence".into(),
                 retry_after_secs: None,
                 proof_ids,
+                basis_change: None,
             });
         }
     }

@@ -317,9 +317,11 @@ fn inventory_for_symbols(
     // Until the ledger exposes a complete symbol/period index, listing is the
     // authority for these entries, including validation of every page.
     let owner = StoreHandle::for_registered_root(Path::new(root))?;
-    let view = owner.try_read_view()?;
+    let view = crate::candle_wal::open_read_view_with_retry(&owner)?;
     if view.selection() != StoreSelection::NoStore {
-        for e in view.listing(market.as_str())?.entries() {
+        for e in crate::candle_wal::retry_store_busy_read(|| view.listing(market.as_str()))?
+            .entries()
+        {
             if e.asset != "equity" && e.asset != market.equity_asset() {
                 continue;
             }

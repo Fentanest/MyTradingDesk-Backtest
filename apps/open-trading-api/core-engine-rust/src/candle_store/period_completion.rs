@@ -21,6 +21,98 @@ pub struct PeriodExhaustion {
     pub error_class: String,
 }
 
+/// BT #147: durable evidence that one KIS W/M/Y request traversed the complete
+/// planned stored range to the target and ended in RangeComplete. Daily updates
+/// may skip older windows only for coordinates that hold this proof (or a
+/// settled period_reset whose receiving range already completed).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct PeriodVerification {
+    pub coordinate: String,
+    pub period: String,
+    pub start: String,
+    pub end: String,
+    pub termination: String,
+    pub last_page_proof_id: String,
+    pub page_proof_sha256: String,
+    pub verified_at: String,
+}
+
+pub(super) fn verification_path(root: &str, coordinate: &str) -> PathBuf {
+    Path::new(root)
+        .join("candle-ingestion/period-verification/coordinates")
+        .join(format!("{}.json", crate::candle_csv::sha(coordinate.as_bytes())))
+}
+
+pub(super) fn verified(root: &str, coordinate: &str, period: &str) -> bool {
+    if !matches!(period, "W" | "M" | "Y") {
+        return false;
+    }
+    let path = verification_path(root, coordinate);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(error) => {
+            tracing::warn!(%coordinate, %error, "period verification marker unreadable; requiring full range");
+            return false;
+        }
+    };
+    let marker: PeriodVerification = match serde_json::from_slice(&bytes) {
+        Ok(marker) => marker,
+        Err(error) => {
+            tracing::warn!(%coordinate, %error, "period verification marker invalid; requiring full range");
+            return false;
+        }
+    };
+    if marker.coordinate != coordinate
+        || marker.period != period
+        || marker.termination != "range_complete"
+        || marker.start.is_empty()
+        || marker.end.is_empty()
+        || marker.page_proof_sha256.is_empty()
+    {
+        tracing::warn!(%coordinate, %period, "period verification marker mismatch; requiring full range");
+        return false;
+    }
+    true
+}
+
+pub(super) fn invalidate_verified(root: &str, coordinate: &str) -> Result<()> {
+    let path = verification_path(root, coordinate);
+    match std::fs::remove_file(&path) {
+        Ok(()) => crate::backfill_util::sync_parent(&path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn record_verified(
+    root: &str,
+    coordinate: &str,
+    task: &UpdateTask,
+    start: &str,
+    end: &str,
+    last_page_proof_id: &str,
+    page_proof_sha256: &str,
+) -> Result<()> {
+    if !matches!(task.period.as_str(), "W" | "M" | "Y") {
+        return Ok(());
+    }
+    let marker = PeriodVerification {
+        coordinate: coordinate.to_string(),
+        period: task.period.clone(),
+        start: start.to_string(),
+        end: end.to_string(),
+        termination: "range_complete".into(),
+        last_page_proof_id: last_page_proof_id.to_string(),
+        page_proof_sha256: page_proof_sha256.to_string(),
+        verified_at: Utc::now().to_rfc3339(),
+    };
+    crate::backfill_util::write_atomic(
+        &verification_path(root, coordinate),
+        &serde_json::to_string(&marker)?,
+    )
+}
+
 /// 저장 봉 집합의 해시. 가격 교정처럼 membership 이 그대로여도 값이 바뀐 경우를
 /// 구분해야 하므로 봉 직렬화 전체를 해시한다(KR·US 공용).
 pub(crate) fn candles_hash(rows: &[Candle]) -> String {

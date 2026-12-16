@@ -60,6 +60,7 @@ mod official_calendar;
 mod calendar_rules;
 #[cfg(test)]
 mod calperf_benchmark;
+mod basis_change;
 mod candle;
 mod candlestick;
 mod collection_targets;
@@ -400,6 +401,7 @@ async fn engine_main() -> i32 {
     // 켠다(PLAN-v0.3 NB2).
     if ledger_writable {
         us_candle_store::spawn_daily_updater(state.clone());
+        candle_store::basis_reimport::spawn_worker(state.clone());
     }
     // Keep the investor-flow store fresh: post-close t1702 재조회 병합 1회/일
     // (INVESTOR_UPDATE_AT, 기본 16:40 — candle 업데이트와 pace() 예산 공유).

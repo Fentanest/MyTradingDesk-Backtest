@@ -79,12 +79,6 @@ pub(crate) fn require_backtest_final(
     Ok(())
 }
 
-pub(super) fn price_differs(a: &Row, b: &Row) -> bool {
-    [a.candle.open - b.candle.open, a.candle.high - b.candle.high,
-     a.candle.low - b.candle.low, a.candle.close - b.candle.close]
-        .iter().any(|d| d.abs() > 0.5)
-}
-
 pub(super) fn response_at(root: &str, row: &Row) -> Result<Option<DateTime<Utc>>> {
     let proof: crate::candle_provenance::Proof = serde_json::from_slice(&fs::read(
         crate::candle_provenance::path(root, &row.proof_id))?)?;
@@ -204,15 +198,17 @@ pub(crate) fn classify(
                     continue;
                 }
             }
-            if opening.is_some_and(|m| (row.candle.open - m.candle.open).abs() > 0.5)
-                || closing.is_some_and(|m| (row.candle.close - m.candle.close).abs() > 0.5)
+            if opening.is_some_and(|m| crate::candle_wal::krx_price_differs(row.candle.open, m.candle.open))
+                || closing.is_some_and(|m| crate::candle_wal::krx_price_differs(row.candle.close, m.candle.close))
             { confirmed = false; }
             if opening.is_some() && closing.is_some() {
                 let high = witnesses.iter().map(|m| m.candle.high).fold(f64::NEG_INFINITY, f64::max);
                 let low = witnesses.iter().map(|m| m.candle.low).fold(f64::INFINITY, f64::min);
                 // Partial observations cannot certify extrema; disagreement is
                 // held conservatively for review, never used as replacement OHLC.
-                if (row.candle.high - high).abs() > 0.5 || (row.candle.low - low).abs() > 0.5 {
+                if crate::candle_wal::krx_price_differs(row.candle.high, high)
+                    || crate::candle_wal::krx_price_differs(row.candle.low, low)
+                {
                     confirmed = false;
                 }
             }

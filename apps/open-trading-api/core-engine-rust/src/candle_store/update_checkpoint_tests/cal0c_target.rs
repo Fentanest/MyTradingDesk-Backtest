@@ -399,7 +399,8 @@ async fn uncover_minute_partial_rows_and_midnight_resume_keep_requested_target()
 
     provider.requests.lock().unwrap().clear();
     collect_kis_fixture_at(&provider.state,"krx","000001","1m","2026-09-14",true,None,monday,None).await.unwrap();
-    assert_eq!(provider.requests.lock().unwrap().last().unwrap()["from"],"20260907");
+    // BT #147: only the target day after the last stored date is requested.
+    assert_eq!(provider.requests.lock().unwrap().last().unwrap()["from"],"20260914");
     provider.server.abort();
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -328,7 +328,13 @@ async fn cal0i_12203_plan_is_after_daily_checkpoint_and_measured() {
     println!("CAL0I_PLAN symbols=12203 csv_reads=36609 calendar_loads=0 plan_us={micros} daily_executor_us={daily_us} daily_calls=12203 daily_done_before_plan=12203 daily_checkpoint_unchanged=true offline_executor=true");
 }
 
-async fn write_provider(root: &str, tf: &str, bars: &[Candle], replace: bool) -> Result<usize> {
+async fn write_provider_at(
+    root: &str,
+    tf: &str,
+    bars: &[Candle],
+    replace: bool,
+    response_at: &str,
+) -> Result<usize> {
     if !crate::provider_bad_rows::path(root).exists() {
         crate::provider_bad_rows::tests::initialize(root);
     }
@@ -344,6 +350,7 @@ async fn write_provider(root: &str, tf: &str, bars: &[Candle], replace: bool) ->
             request_hash: crate::candle_csv::sha(b"fixture"),
             response_hash: crate::candle_csv::sha(raw.as_bytes()),
             raw_response: raw,
+            response_at: response_at.into(),
             http_status: 200,
             end_proof: Some(crate::candle_ingestion::EndProof::RequestedRangeCovered {
                 required_start_date: "19850101".into(),
@@ -354,6 +361,51 @@ async fn write_provider(root: &str, tf: &str, bars: &[Candle], replace: bool) ->
         write_period(root, "S00000", tf, bars, replace).await
     })
     .await
+}
+async fn write_provider(root: &str, tf: &str, bars: &[Candle], replace: bool) -> Result<usize> {
+    write_provider_at(root, tf, bars, replace, "2026-12-15T00:00:00Z").await
+}
+
+#[tokio::test]
+async fn d549_us_period_mismatch_uses_proof_settlement_not_wall_clock() {
+    for (old_at, new_at) in [
+        ("2026-10-01T00:00:00Z", "2026-09-25T19:00:00Z"),
+        ("2026-09-25T19:00:00Z", "2026-10-01T00:00:00Z"),
+    ] {
+        let (f, _u) = fixture(1);
+        // 2026-09-25 W bucket settles Monday 2026-09-28 09:30 ET; a proof
+        // captured Friday after close is premature and must not hold even
+        // though wall-clock now is long after settlement.
+        write_provider_at(&f.root, "W", &[bar("2026-09-25", 100.)], false, old_at)
+            .await
+            .unwrap();
+        write_provider_at(&f.root, "W", &[bar("2026-09-25", 50.)], false, new_at)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_candles(&f.root, "W", "S00000")
+                .iter()
+                .map(|c| c.close)
+                .collect::<Vec<_>>(),
+            vec![50.]
+        );
+    }
+    // Both sides settled: the same overlap difference is still a hold.
+    let (f, _u) = fixture(1);
+    write_provider_at(&f.root, "W", &[bar("2026-09-25", 100.)], false, "2026-10-01T00:00:00Z")
+        .await
+        .unwrap();
+    assert!(write_provider_at(
+        &f.root,
+        "W",
+        &[bar("2026-09-25", 50.)],
+        false,
+        "2026-10-02T00:00:00Z"
+    )
+    .await
+    .unwrap_err()
+    .to_string()
+    .contains("basis_mismatch"));
 }
 #[tokio::test]
 async fn cal0i_real_wal_rebase_preserves_history_and_rejects_partial_basis() {
@@ -430,11 +482,14 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
         .clone();
     let partial_response = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let partial_mode = partial_response.clone();
+    let same_basis = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let same = same_basis.clone();
     let seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let requests = seen.clone();
     let app = axum::Router::new().route("/v2/execute", axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
         let requests = requests.clone();
         let partial_mode = partial_mode.clone();
+        let same = same.clone();
         async move {
             requests.lock().unwrap().push(request.clone());
             if request["tr"] == "g3203" {
@@ -444,11 +499,12 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
                         "g3203OutBlock1":[{"date":"20260925","loctime":"093100","open":"50","high":"50","low":"50","close":"50","exevol":"1"}]},
                     "sent_at":"2026-09-25T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"retryable":false,"error":null}));
             }
-            let mut response = serde_json::json!({"request_id":request["request_id"],"tr":"g3204","status":200,"headers":{"tr_cont":"N","tr_cont_key":""},"payload":{"rsp_cd":"00000","rsp_msg":"success","g3204OutBlock":{"cts_date":"","cts_info":""},"g3204OutBlock1":(["20260904","20260911","20260918","20260925","20260928"].map(|date|serde_json::json!({"date":date,"open":"50","high":"50","low":"50","close":"50","volume":"1","amount":"50"})))},"sent_at":"2026-09-25T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"retryable":false,"error":null});
+            let basis = if same.load(Ordering::Relaxed) { "100" } else { "50" };
+            let mut response = serde_json::json!({"request_id":request["request_id"],"tr":"g3204","status":200,"headers":{"tr_cont":"N","tr_cont_key":""},"payload":{"rsp_cd":"00000","rsp_msg":"success","g3204OutBlock":{"cts_date":"","cts_info":""},"g3204OutBlock1":(["20260904","20260911","20260918","20260925","20260928"].map(|date|serde_json::json!({"date":date,"open":basis,"high":basis,"low":basis,"close":basis,"volume":"1","amount":basis})))},"sent_at":"2026-09-25T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"retryable":false,"error":null});
             if partial_mode.load(Ordering::Relaxed) {
                 response["headers"]["tr_cont"] = serde_json::json!("Y");
                 response["payload"]["g3204OutBlock"]["cts_date"] = serde_json::json!("20260928");
-                response["payload"]["g3204OutBlock1"] = serde_json::json!([{"date":"20260929","open":"50","high":"50","low":"50","close":"50","volume":"1","amount":"50"}]);
+                response["payload"]["g3204OutBlock1"] = serde_json::json!([{"date":"20260929","open":basis,"high":basis,"low":basis,"close":basis,"volume":"1","amount":basis}]);
             }
             axum::Json(response)
         }
@@ -499,23 +555,24 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
     )
     .await
     .unwrap();
-    assert_eq!(outcome, incremental::Disposition::Settled(true));
+    // D549: 미장 W/M/Y 닫힌 버킷 가격 차이는 자동 전체 재요청·재적재 없이
+    // basis_mismatch 로 보류되고 #150 목록에 남는다(파일 불변, 요청 1회).
+    assert_eq!(outcome, incremental::Disposition::Settled(false));
     let stored = read_candles(&f.root, "W", "S00000");
-    assert_eq!(stored, ["2026-09-04", "2026-09-11", "2026-09-18", "2026-09-25", "2026-09-28"].map(|date| bar(date, 50.)));
+    assert_eq!(stored, ["2026-09-04", "2026-09-11"].map(|date| bar(date, 100.)));
     let requests = seen.lock().unwrap();
-    assert_eq!(
-        requests.len(),
-        2,
-        "incremental overlap detects split then full-history rebase"
-    );
-    for request in requests.iter() {
-        assert_eq!(request["confirmed_us_equity_period"], true);
-    }
-    assert!(!update_state_path(&f.root).exists());
-    assert_eq!(planned(&f, &universe, "2026-09-25T20:00:01Z").frozen_legs.len(), 3);
+    assert_eq!(requests.len(), 1, "D549: no automatic full-history refetch");
+    assert_eq!(requests[0]["confirmed_us_equity_period"], true);
     assert_eq!(requests[0]["body"]["g3204InBlock"]["sdate"], "20260831");
     assert_eq!(requests[0]["body"]["g3204InBlock"]["edate"], "20260925");
     drop(requests);
+    let held = st.isolated.get(&incremental::key(&leg)).expect("D549 hold state");
+    assert_eq!(held.state.last_error_class, "basis_mismatch");
+    assert!(held.state.basis_change.is_some());
+    assert_eq!(planned(&f, &universe, "2026-09-25T20:00:01Z").frozen_legs.len(), 3);
+    // D549 does not enqueue W/M/Y into the daily automatic queue.
+    assert!(crate::candle_store::basis_reimport::status_snapshot(&f.root).is_empty());
+    same_basis.store(true, Ordering::Relaxed);
     partial_response.store(true, Ordering::Relaxed);
     let mut partial = planned(&f, &universe, "2026-09-25T20:00:01Z");
     partial.period_only = true;
@@ -524,7 +581,7 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
     incremental::one(&f.root, &mut partial, &leg, &mut executor, &mut budget,
         &incremental::Policy { deadline: None, delays: [std::time::Duration::ZERO; 2] }).await.unwrap();
     assert_eq!(budget.used, 1);
-    assert!(read_candles(&f.root, "W", "S00000").contains(&bar("2026-09-29", 50.)));
+    assert!(read_candles(&f.root, "W", "S00000").contains(&bar("2026-09-29", 100.)));
     let item = partial.isolated.get(&incremental::key(&leg)).unwrap();
     assert!(!item.state.coverage_state.is_complete());
     let intent = item.state.commit_intent.clone().unwrap();

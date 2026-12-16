@@ -614,6 +614,9 @@ pub fn build_graph_series(
         context.set_signal_count(signal_count);
         super::provider_gaps::require_signal(req, &base_by_symbol).map_err(|e| e.to_string())?;
     }
+    data_warnings.extend(proven.take_data_warnings());
+    data_warnings.sort();
+    data_warnings.dedup();
     preroll_diagnostics.sort_by(|left, right| {
         let (left, right) = (&left.coordinate, &right.coordinate);
         (&left.symbol, &left.target, &left.timeframe).cmp(&(&right.symbol, &right.target, &right.timeframe))

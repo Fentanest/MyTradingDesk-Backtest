@@ -267,7 +267,16 @@ const LISTING_BUSY_BACKOFF_MS: &[u64] = &[
 fn is_generation_busy(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::series_ledger_store::StoreError>()
-        .is_some_and(|e| matches!(e.kind, crate::series_ledger_store::ErrorKind::GenerationBusy))
+        .is_some_and(|e| {
+            matches!(e.kind, crate::series_ledger_store::ErrorKind::GenerationBusy)
+        })
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<crate::series_ledger_store::StoreError>()
+                .is_some_and(|e| {
+                    matches!(e.kind, crate::series_ledger_store::ErrorKind::GenerationBusy)
+                })
+        })
 }
 
 fn listing_validity_hash_with_retry(
