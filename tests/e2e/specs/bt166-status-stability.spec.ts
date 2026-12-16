@@ -90,7 +90,7 @@ const emptyPage = (owner: string) => json({
   owner, snapshot_id: "snap", observed_at: nowIso, total: 0, returned_count: 0, next_cursor: null, rows: [],
 });
 
-type Controls = { mode: "ok" | "intermittent" | "fail" | "recover"; poll: number };
+type Controls = { mode: "ok" | "intermittent" | "fail" | "recover"; poll: number; timeframeRequests: number; timeframeFailOnce: boolean };
 async function baseMock(page: Page, controls: Controls) {
   await page.route("**/api/candles/ingestion/summary", route => {
     controls.poll += 1;
@@ -100,7 +100,14 @@ async function baseMock(page: Page, controls: Controls) {
     return route.fulfill(summaryBody(false));
   });
   await page.route("**/api/candles/ingestion/expected-coordinates?**", route => route.fulfill(expectedPage()));
-  await page.route("**/api/candles/ingestion/timeframe-progress", route => route.fulfill(timeframeProgress()));
+  await page.route("**/api/candles/ingestion/timeframe-progress", route => {
+    controls.timeframeRequests += 1;
+    if (controls.timeframeFailOnce) {
+      controls.timeframeFailOnce = false;
+      return route.fulfill(json({ error: { code: "projection_unavailable" } }, 503));
+    }
+    return route.fulfill(timeframeProgress());
+  });
   await page.route("**/api/candles/ingestion/requests?**", route => {
     const q = new URL(route.request().url()).searchParams;
     return route.fulfill(emptyPage(q.get("owner") ?? "ectl"));
@@ -125,19 +132,35 @@ async function shot(page: Page, name: string) {
 }
 
 test("BT #166 간헐 실패(503·저하 캐시) 속 배경 갱신 문구는 변하지 않는다", async ({ page }, info) => {
-  test.setTimeout(70_000);
-  const controls: Controls = { mode: "intermittent", poll: 0 };
+  test.setTimeout(75_000);
+  const controls: Controls = { mode: "intermittent", poll: 0, timeframeRequests: 0, timeframeFailOnce: false };
   await baseMock(page, controls);
   await page.goto(`${gateway}/backtest/markets/candle-store`);
   await expect(page.getByText("수집 완료 기록", { exact: true })).toBeVisible();
   await expect(page.getByText("범위 초과 · 미검증")).toBeVisible();
+  await expect.poll(() => controls.timeframeRequests).toBeGreaterThan(0);
   await shot(page, `bt166-intermittent-initial-${info.project.name}`);
+  const timeframeRefresh = page.locator('section[aria-label="주기별 수집 진행률"]').getByRole("button", { name: "새로고침", exact: true });
   const started = Date.now();
   const samples: string[] = [];
   let duringShot = false;
+  let timeframeFailed = 0;
+  let timeframeRecovered = 0;
   while (Date.now() - started < 17_000) {
     const text = await readText(page);
     samples.push(normalize(text));
+    if (samples.length === 2) {
+      controls.timeframeFailOnce = true;
+      timeframeFailed = controls.timeframeRequests;
+      await timeframeRefresh.click();
+      await expect.poll(() => controls.timeframeRequests).toBeGreaterThan(timeframeFailed);
+      await page.waitForTimeout(150);
+    }
+    if (samples.length === 4) {
+      await timeframeRefresh.click();
+      await expect.poll(() => controls.timeframeRequests).toBeGreaterThan(timeframeFailed + 1);
+      timeframeRecovered = controls.timeframeRequests;
+    }
     if (!duringShot && controls.poll >= 2) {
       duringShot = true;
       await page.waitForTimeout(300);
@@ -147,8 +170,10 @@ test("BT #166 간헐 실패(503·저하 캐시) 속 배경 갱신 문구는 변�
   }
   await shot(page, `bt166-intermittent-after-${info.project.name}`);
   expect(controls.poll).toBeGreaterThanOrEqual(4);
+  expect(timeframeFailed).toBeGreaterThanOrEqual(1);
+  expect(timeframeRecovered).toBeGreaterThan(timeframeFailed);
   const unique = [...new Set(samples)];
-  const record = { scenario: "intermittent", project: info.project.name, polls: controls.poll, samples: samples.length, unique: unique.length, first: samples[0], changedAt: samples.map((sample, index) => sample === samples[0] ? null : index).filter(index => index !== null) };
+  const record = { scenario: "intermittent", project: info.project.name, polls: controls.poll, timeframeRequests: controls.timeframeRequests, samples: samples.length, unique: unique.length, first: samples[0], changedAt: samples.map((sample, index) => sample === samples[0] ? null : index).filter(index => index !== null) };
   saveRecord(`bt166-intermittent-${info.project.name}`, record);
   expect(unique.length, `문구 기록: ${JSON.stringify(record.changedAt)}`).toBe(1);
   expect(samples[0]).toContain("수집 완료 기록");
@@ -157,7 +182,7 @@ test("BT #166 간헐 실패(503·저하 캐시) 속 배경 갱신 문구는 변�
 
 test("BT #166 지속 실패는 유예 뒤 한 번만 미확인+마지막 성공 시각으로 바뀌고 회복 시 한 번 돌아온다", async ({ page }, info) => {
   test.setTimeout(90_000);
-  const controls: Controls = { mode: "fail", poll: 0 };
+  const controls: Controls = { mode: "fail", poll: 0, timeframeRequests: 0, timeframeFailOnce: false };
   await baseMock(page, controls);
   // 첫 성공을 확보한 뒤 다음 폴링부터 지속 실패로 전환한다.
   controls.mode = "ok";
@@ -168,15 +193,16 @@ test("BT #166 지속 실패는 유예 뒤 한 번만 미확인+마지막 성공 
   const normalText = normalize(await readText(page));
   controls.mode = "fail";
   const started = Date.now();
-  const samples: { at: number; text: string }[] = [];
+  const samples: { at: number; text: string; raw: string }[] = [];
   let failedAt = -1;
   let recoveredAt = -1;
   let failShot = false;
   let recoverShot = false;
   while (Date.now() - started < 45_000) {
-    const text = normalize(await readText(page));
+    const raw = await readText(page);
+    const text = normalize(raw);
     const at = Date.now() - started;
-    samples.push({ at, text });
+    samples.push({ at, text, raw });
     if (failedAt < 0 && text.includes("마지막 성공")) {
       failedAt = at;
     } else if (failedAt >= 0 && recoveredAt < 0 && !text.includes("마지막 성공") && controls.poll >= 4) {
@@ -199,7 +225,8 @@ test("BT #166 지속 실패는 유예 뒤 한 번만 미확인+마지막 성공 
   let transitions = 0;
   for (let index = 1; index < samples.length; index += 1) if (samples[index].text !== samples[index - 1].text) transitions += 1;
   const unique = [...new Set(samples.map(sample => sample.text))];
-  const failedText = samples.find(sample => sample.text.includes("마지막 성공"))?.text ?? "";
+  const failedText = samples.find(sample => sample.text.includes("마지막 성공"))?.raw ?? "";
+  const failedNormalized = samples.find(sample => sample.text.includes("마지막 성공"))?.text ?? "";
   const finalText = samples[samples.length - 1]?.text ?? "";
   const record = {
     scenario: "sustained", project: info.project.name, polls: controls.poll, samples: samples.length,
@@ -215,6 +242,7 @@ test("BT #166 지속 실패는 유예 뒤 한 번만 미확인+마지막 성공 
   expect(samples[0]?.text).toBe(normalText);
   expect(failedText).toContain("수집 상태 미확인");
   expect(failedText).toMatch(/마지막 성공 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} KST/);
+  expect(failedNormalized).toContain("수집 상태 미확인");
   expect(finalText).toBe(normalText);
   expect(finalText).not.toContain("마지막 성공");
   expect(finalText).toContain("범위 초과 · 미검증");
