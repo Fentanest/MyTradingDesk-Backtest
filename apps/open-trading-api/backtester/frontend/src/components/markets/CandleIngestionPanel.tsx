@@ -20,7 +20,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError } from "@/lib/api/client";
 import { candlePeriodLabel, candleMarketLabel, observationError, coordinateStateLabel, coordinateFailureText, getIngestionSummary, getIngestionPage, ownerDetailGate, type ObservationFreshness, type ObservationView, type ObservationPage, type ObservationOwner } from "@/lib/api/ingestion-observability";
-import { lastSuccessLabel, observationTransientFailure, stablePresentationPerfNow, useStablePoll } from "@/lib/api/ingestion-stability";
+import { INGESTION_FAILURE_GRACE_MS, lastSuccessLabel, observationTransientFailure, stablePresentationPerfNow, useStablePoll } from "@/lib/api/ingestion-stability";
 import {
   coordinateRetryRef,
   expectedRequestIsCurrent,
@@ -267,12 +267,14 @@ export function CandleIngestionPanel() {
   }, [operatorToken, retryByCoordinate, loadExpected]);
 
   const expectedPendingPerf = expectedPoll.failureSincePerfMs !== null && !expectedPoll.failed ? expectedPoll.failureSincePerfMs : null;
-  const expectedDisplayPerfNow = stablePresentationPerfNow(expectedPoll.lastSuccessPerfMs, expectedPendingPerf, performance.now());
+  const expectedDisplayPerfNow = stablePresentationPerfNow(expectedPoll.displayPerfMs, expectedPendingPerf, performance.now());
   // clock 은 1초 tick 으로 만료 안내를 재평가한다(#165 도 같은 값을 쓴다).
-  const expectedAgeExpired = expected !== null && !expectedPoll.failed && clock >= 0 && expectedPoll.lastSuccessPerfMs !== null
-    ? expectedSnapshotExpired(expected, expectedPoll.lastSuccessPerfMs, expectedDisplayPerfNow) : false;
+  const expectedAgeExpired = expected !== null && !expectedPoll.failed && clock >= 0 && expectedPoll.displayPerfMs !== null
+    ? expectedSnapshotExpired(expected, expectedPoll.displayPerfMs, expectedDisplayPerfNow) : false;
   const expectedUntrusted = expectedPoll.failed || expectedActionError !== "" || expectedAgeExpired;
   const expectedLocked = expectedUntrusted || expected === null || expectedPoll.failureSincePerfMs !== null;
+  const collectorsPendingPerf = collectorsPoll.failureSincePerfMs !== null && !collectorsPoll.failed ? collectorsPoll.failureSincePerfMs : null;
+  const collectorsDisplayPerfNow = stablePresentationPerfNow(collectorsPoll.displayPerfMs, collectorsPendingPerf, performance.now());
 
   async function retryCoordinate(row: ExpectedCoordinateRow) {
     const revision = row.retry.coordinate_revision;
@@ -391,7 +393,7 @@ export function CandleIngestionPanel() {
 
         <section className="ds-card" style={sectionStyle}>
           <h2 style={{ margin: 0 }}>수집기 제어</h2>
-          <CollectorControlBar hasToken={operatorToken !== ""} collectors={collectors} fresh={collectors !== null && !collectorsPoll.failed} busy={collectorBusy} summaryPausedFallback={!observationFreshness.readFailed && summaryShowsPaused(status)} onDrain={() => void runCollector("drain")} onResume={() => void runCollector("resume")} onRefresh={() => setCollectorTick(t => t + 1)} />
+          <CollectorControlBar hasToken={operatorToken !== ""} collectors={collectors} fresh={collectors !== null && !collectorsPoll.failed && collectorsPoll.displayPerfMs !== null && collectorsDisplayPerfNow - collectorsPoll.displayPerfMs < INGESTION_FAILURE_GRACE_MS} busy={collectorBusy} summaryPausedFallback={!observationFreshness.readFailed && summaryShowsPaused(status)} onDrain={() => void runCollector("drain")} onResume={() => void runCollector("resume")} onRefresh={() => setCollectorTick(t => t + 1)} />
           {collectorsPoll.failed && collectorsPoll.pendingError ? <p role="alert" className="ds-negative" style={secondary}>{collectorsPoll.pendingError} · {lastSuccessLabel(collectorsPoll.lastSuccessAtMs)}</p> : null}
           {collectorNotice ? <p role="status" style={secondary}>{collectorNotice}</p> : null}
         </section>

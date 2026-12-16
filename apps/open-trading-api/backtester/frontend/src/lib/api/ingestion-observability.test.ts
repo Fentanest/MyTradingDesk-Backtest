@@ -9,7 +9,8 @@ import { BasisChangePanel } from "../../components/markets/BasisChangePanel";
 import { symbolLookupKey, useSymbolNames } from "../use-symbol-names";
 import { ApiError } from "./client";
 import { coordinateFailureText, haltStatusLabel, campaignHealth, issueKindLabel, stoppedReasonLabel, observationError, decodeObservationBlock, coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation, ownerDetailGate } from "./ingestion-observability";
-import { INGESTION_FAILURE_GRACE_MS, initialStablePoll, observationTransientFailure, stablePollFailure, stablePollSuccess, stablePollTick } from "./ingestion-stability";
+import { INGESTION_FAILURE_GRACE_MS, initialStablePoll, observationTransientFailure, stablePollFailure, stablePollSuccess, stablePollTick, stablePresentationPerfNow } from "./ingestion-stability";
+import { expectedSnapshotExpired } from "./n7s9-lrh";
 
 const block = (extra = {}) => ({ market_timezone: "Asia/Seoul", authority: "kr_update_checkpoint", scope: "frozen_campaign", unit: "planned_task", snapshot_id: "kr-one", observed_at: "2026-09-04T01:00:00Z", source_updated_at: "2026-09-04T01:00:00Z", availability: "available", reason: null, target: { target_date: "2026-09-04" }, coverage_state: "reported_complete", coverage_complete: true, reported_coverage_complete: true, total: 2, processed_count: 2, processing_rate_percent: 100, coverage_rate_percent: 100, blocker_count: 0, projection_age_ms: 1, projection_stale: false, target_freshness: "not_evaluated", evidence_level: "checkpoint_reported", current_store_verification: "not_performed", ...extra });
 const envelope = (kr = block()) => ({ schema_version: 3, ingestion_observability: { schema_version: 1, ectl: block({ authority: "ectl_request_ledger", scope: "retained_request_history", unit: "request", market_timezone: null, evidence_level: "request_state_reported", coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null, coverage_rate_percent: null, reason: "expected_bucket_evidence_not_projected" }), kr_incremental: kr, us_incremental: block({ authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg", market_timezone: "America/New_York", reported_coverage_complete: false, coverage_complete: false, coverage_state: "reported_incomplete", retained_unresolved_count: 1 }) } });
@@ -300,6 +301,27 @@ test("BT #166 permanent degraded_reason stays isolated without discarding normal
   assert.match(html, /갱신 지연 원인: 조회 범위 초과/);
   assert.match(html, /data-coverage-complete="true"/, "normal owner completion remains exposed");
   assert.equal(decoded.basisChanges?.status, "ok", "basis changes are not discarded with the degraded owner");
+});
+
+test("BT #166 initial/reset stale expected snapshot stays expired, untrusted and locked", () => {
+  const source = fs.readFileSync(new URL("../../components/markets/CandleIngestionPanel.tsx", import.meta.url), "utf8");
+  const start = source.indexOf("  const expectedPendingPerf");
+  const endMarker = "  const expectedLocked = expectedUntrusted || expected === null || expectedPoll.failureSincePerfMs !== null;";
+  const end = source.indexOf(endMarker, start) + endMarker.length;
+  assert.ok(start >= 0 && end > start, "expected guard source selected");
+  const js = ts.transpile(`const guards = (() => {\n${source.slice(start, end)}\n  return { expectedAgeExpired, expectedUntrusted, expectedLocked };\n})();`, { target: ts.ScriptTarget.ES2022 }).replace(/^const guards = /, "return ");
+  const stalePage = { projection_stale: true, projection_age_ms: 25_000 } as never;
+  let state = initialStablePoll<typeof stalePage>();
+  state = stablePollFailure(state, "수집 스냅샷을 최신으로 갱신하지 못했습니다. 잠시 후 새로고침해 주세요.", 10_000, INGESTION_FAILURE_GRACE_MS, stalePage);
+  assert.equal(state.data, stalePage);
+  assert.equal(state.lastSuccessPerfMs, null, "초기·리셋 뒤 stale 응답에는 완전 성공 시각이 없다");
+  assert.equal(state.displayPerfMs, 10_000);
+  const guards = new Function("expected", "expectedPoll", "clock", "performance", "stablePresentationPerfNow", "expectedSnapshotExpired", "expectedActionError", js)(
+    stalePage, state, 0, { now: () => 10_000 }, stablePresentationPerfNow, expectedSnapshotExpired, "",
+  ) as { expectedAgeExpired: boolean; expectedUntrusted: boolean; expectedLocked: boolean };
+  assert.equal(guards.expectedAgeExpired, true);
+  assert.equal(guards.expectedUntrusted, true);
+  assert.equal(guards.expectedLocked, true);
 });
 
 test("N7S9 page producer fields are required with owner-specific nullable errors", () => {
