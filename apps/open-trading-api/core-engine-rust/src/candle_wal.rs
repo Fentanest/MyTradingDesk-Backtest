@@ -6994,18 +6994,38 @@ mod bt122_historical_reader_tests {
         merge_retrying(&owner, &root, &cold, 0);
         read_required(&root, key("BT1227"), None, None, &NoSink).unwrap();
         let _parser = owner.parse.lock().unwrap();
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let outcome: std::sync::Arc<(
+            std::sync::Mutex<Option<Result<(), HistoricalReadError>>>,
+            std::sync::Condvar,
+        )> = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
         let reader_root = root.clone();
+        let reader_outcome = outcome.clone();
         let reader = std::thread::spawn(move || {
-            let result = read_required(&reader_root, key("BT1227C"), None, None, &NoSink);
-            let _ = sender.send(result);
+            let result =
+                read_required(&reader_root, key("BT1227C"), None, None, &NoSink).map(|_| ());
+            let (slot, ready) = &*reader_outcome;
+            *slot.lock().unwrap() = Some(result);
+            ready.notify_one();
         });
         std::thread::sleep(std::time::Duration::from_millis(150));
         let started = std::time::Instant::now();
         crate::candle_store::collection_gate::begin_shutdown(&root);
-        let result = receiver
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("shutdown must interrupt the transient retry wait");
+        let (slot, ready) = &*outcome;
+        let mut guard = slot.lock().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let result = loop {
+            if let Some(result) = guard.take() {
+                break result;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "shutdown must interrupt the transient retry wait"
+            );
+            let (next, _) = ready.wait_timeout(guard, remaining).unwrap();
+            guard = next;
+        };
+        drop(guard);
         reader.join().unwrap();
         assert!(matches!(result, Err(HistoricalReadError::TransientBusy { .. })), "{result:?}");
         assert!(
