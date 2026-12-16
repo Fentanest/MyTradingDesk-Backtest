@@ -504,7 +504,9 @@ pub(crate) fn dynamic_candidate_pool(
             if record.conflict_state != ConflictState::None {
                 continue;
             }
-            let from = record.valid_from.unwrap_or(NaiveDate::MIN);
+            let from = record
+                .effective_lower_bound()
+                .unwrap_or(NaiveDate::MIN);
             let to = record.valid_to.unwrap_or(NaiveDate::MAX);
             if from <= end_date && start_date <= to {
                 codes.insert(record.symbol.clone());

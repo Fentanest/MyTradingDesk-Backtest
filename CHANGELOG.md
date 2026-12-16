@@ -4,6 +4,10 @@
 - DeepSeek: r3 재검수 수리. 예약 발화 폴링은 `provider_breaker` 대기 캠페인을 재개하거나 같은 target 의 새 캠페인으로 바꾸지 않고 기다리며, 차단기 재개는 타이머가 맡는다. 타이머 재개 실행이 발화일 캠페인을 정상 종료(`settled_with_gaps` 포함)하면 `scheduled_run_finished` 기준으로 그 캠페인 venue 들을 발화일 완료로 표시한다. 타이머의 재개 확인 읽기 간격을 1초로 늘렸고, 계약 문서의 NXT 재방문 문구를 KRX 전용으로 정정했다.
 - DeepSeek: r4 재검수 수리. 예약 폴링의 차단기 대기는 캠페인 `target == 발화일` 일 때만 적용하고, 지난 target 차단기 캠페인은 #131 대로 다음 발화가 인계한다. 타이머는 캠페인 target 의 다음 예약 발화 시각이 지나면 재개하지 않고 슬롯을 정리한다. 체크포인트에 `scheduled_fire`(venue·fire_date) 출처를 기록하고, 예약 발화에서 시작된 캠페인이 `scheduled_periods()` 를 모두 포함해 정상 종료될 때만 타이머가 해당 발화를 완료로 표시하며 수동 캠페인은 표시하지 않는다.
 
+## 미출고 — BT #154 옛 형식 배율 차이 보류도 자동 다시 받기 (2026-12-16)
+
+- DeepSeek: 12/15 이전 판이 남긴 옛 형식 일봉 보류(`basis_change`의 `ratio`·`reference_bucket` 없음, 또는 `basis_change` 없이 `last_error_class`/`last_error`만 있음)도 상태에 남은 실패 사유가 기존 공용 분류(`basis_issue_kind`)에서 `scale mismatch`로 판정되는 경우에만 국장·미장 D 자동 다시 받기 큐에 넣는다. `existing basis unproved` 등 다른 `basis_other` 사유와 `ls_period_unconfirmed`, W/M/Y는 지금처럼 관리자 목록만 남긴다. 옛 형식 `_update.json` 조각 시험으로 D 배율 차이 자동 큐 적재·목록 `reimporting`, 다른 사유 목록만, W/M 목록만을 고정했다. 30초 안전망은 갱신 체크포인트 3파일의 mtime·길이가 그대로면 활성 목록을 재파싱하지 않고 캐시를 재사용하되 누락 적재·해소 정리는 계속하며, 파일이 바뀐 다음 tick에는 다시 읽는다. 정식 검수·통합 대기.
+
 ## 미출고 — BT #154 미장 일봉 소급 변경 감지 (2026-12-15)
 
 - DeepSeek: R3 검수 수리. 수집 스위치가 꺼진 시장의 자동 큐 항목은 #150 목록·summary에서 `auto_reimport: null`(관리자 다시 받기 링크)로 표시하고, 정비 잠금 불가·일시 정지로 연기되면 큐 항목에 `defer_reason`·`defer_since`를 기록하며 연속 연기가 24시간을 넘으면 `failed`(사유: 수집 작업이 계속 바빠 적용 구간 없음 / 일시 정지)로 승격하고 시도 횟수는 소진하지 않는다. 적용 성공·실제 시도 실패 시 연기 기록을 지우고, 빈 큐·예산 대기 tick은 maintenance probe를 잡지 않아 휴지통 은퇴 예약 구간을 보존한다. 선택 뒤 적용 직전 캠페인 진입(탐침 A2)의 연기·시도 미소진·manifest 재사용 무추가호출 교체를 정식 시험으로 고정하고, US 스위치 의존 시험은 자식 프로세스로 격리했으며, `basis_changes.error`(큐 손상)를 `BasisChangePanel`에 깜빡임 없이 한 줄 표시하고 Playwright 깜빡임 기록에 포함했다. `auto_reimport` null/스위치 꺼짐 표시·24시간 승격·연기 시도 소진·빈 큐 probe 생략 변이 4종을 시험으로 잡는다.

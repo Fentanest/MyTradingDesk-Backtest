@@ -3,8 +3,8 @@
 
 use super::coords::{self, UsStoreLayout};
 use super::identity_map::{
-    ConflictState, FilingForm, IdentityMapStore, SecFilingApplySummary,
-    SecFilingLifecycleEvidence, SecObservation, SecReconcileSummary,
+    ConflictState, FilingForm, HistoricalDelistingEvidence, IdentityMapStore,
+    SecFilingApplySummary, SecFilingLifecycleEvidence, SecObservation, SecReconcileSummary,
 };
 use super::sec_filings::{
     self, FirstTradingDateSkip, Form25EvaluationReject, SubmissionFilingCandidate,
@@ -40,6 +40,7 @@ const SUBMISSIONS_DIAGNOSTICS_NAME: &str = "sec-submissions-diagnostics.json";
 const BULK_REFRESH_INTERVAL_SECS: f64 = 30.0 * 86_400.0;
 const DEFAULT_SUBMISSIONS_INCREMENTAL_CIK_BUDGET: usize = 15;
 const DEFAULT_SUBMISSIONS_DOC_BUDGET: usize = 25;
+const DEFAULT_HISTORICAL_SUBMISSIONS_DOC_BUDGET: usize = 10;
 const REQUEST_TIMEOUT: f64 = 25.0;
 const BULK_DOWNLOAD_TIMEOUT: f64 = 300.0;
 /// WTS refreshes the SEC ticker map once a day (`us_sec.py:876-883, 1306`).
@@ -1317,11 +1318,25 @@ fn is_http_not_found(err: &anyhow::Error) -> bool {
         .any(|cause| cause.downcast_ref::<SecHttpError>().is_some_and(|e| e.0 == StatusCode::NOT_FOUND))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HistoricalCikMeta {
+    #[serde(default)]
+    pub tickers: Vec<String>,
+    #[serde(default)]
+    pub exchanges: Vec<Option<String>>,
+    #[serde(default)]
+    pub is_investment_company: bool,
+    #[serde(default)]
+    pub latest_listing_filing_date: Option<NaiveDate>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct SecSubmissionsState {
     pub schema_version: u32,
     #[serde(default)]
     pub bulk_imported_at_utc: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub historical_bulk_scanned_at_utc: Option<DateTime<Utc>>,
     #[serde(default)]
     pub inspected_accessions: BTreeSet<String>,
     #[serde(default)]
@@ -1332,6 +1347,8 @@ pub(crate) struct SecSubmissionsState {
     pub latest_listing_filing_date: BTreeMap<String, NaiveDate>,
     #[serde(default)]
     pub investment_ciks: BTreeSet<String>,
+    #[serde(default)]
+    pub historical_cik_meta: BTreeMap<String, HistoricalCikMeta>,
 }
 
 impl SecSubmissionsState {
@@ -1363,34 +1380,103 @@ impl SecSubmissionsState {
             .insert(accession_key(cik, accession_number));
     }
 
-    fn merge_summary(&mut self, summary: sec_filings::CikSubmissionsSummary) {
-        if summary.is_investment_company {
-            self.investment_ciks.insert(summary.cik.clone());
+    fn merge_historical_meta(&mut self, summary: &sec_filings::CikSubmissionsSummary) {
+        let meta = self
+            .historical_cik_meta
+            .entry(summary.cik.clone())
+            .or_default();
+        let mut pairs: BTreeSet<(String, Option<String>)> = meta
+            .tickers
+            .iter()
+            .enumerate()
+            .map(|(index, ticker)| {
+                (
+                    ticker.clone(),
+                    meta.exchanges.get(index).cloned().unwrap_or(None),
+                )
+            })
+            .collect();
+        for (index, ticker) in summary.tickers.iter().enumerate() {
+            pairs.insert((
+                ticker.clone(),
+                summary.exchanges.get(index).cloned().unwrap_or(None),
+            ));
         }
+        meta.tickers = pairs.iter().map(|(ticker, _)| ticker.clone()).collect();
+        meta.exchanges = pairs.iter().map(|(_, exchange)| exchange.clone()).collect();
+        meta.is_investment_company |= summary.is_investment_company;
         if let Some(latest) = summary.latest_listing_filing_date {
-            self.latest_listing_filing_date
-                .entry(summary.cik.clone())
-                .and_modify(|prev| {
-                    if latest > *prev {
-                        *prev = latest;
-                    }
-                })
-                .or_insert(latest);
+            meta.latest_listing_filing_date = Some(
+                meta.latest_listing_filing_date
+                    .map_or(latest, |prev| prev.max(latest)),
+            );
         }
-        let mut known: HashSet<String> = self
+    }
+
+    fn pending_accession_keys(&self) -> HashSet<String> {
+        self.pending_candidates
+            .iter()
+            .map(|candidate| accession_key(&candidate.cik, &candidate.accession_number))
+            .collect()
+    }
+
+    /// Batch merge with a single `known` set build so N summaries merge in
+    /// O(N) instead of rebuilding the pending-candidate key set per CIK.
+    fn merge_summaries(
+        &mut self,
+        summaries: impl IntoIterator<Item = sec_filings::CikSubmissionsSummary>,
+    ) {
+        let mut known = self.pending_accession_keys();
+        self.merge_summaries_into(summaries, &mut known);
+    }
+
+    fn merge_summaries_into(
+        &mut self,
+        summaries: impl IntoIterator<Item = sec_filings::CikSubmissionsSummary>,
+        known: &mut HashSet<String>,
+    ) {
+        for summary in summaries {
+            if summary.is_investment_company {
+                self.investment_ciks.insert(summary.cik.clone());
+            }
+            if let Some(latest) = summary.latest_listing_filing_date {
+                self.latest_listing_filing_date
+                    .entry(summary.cik.clone())
+                    .and_modify(|prev| {
+                        if latest > *prev {
+                            *prev = latest;
+                        }
+                    })
+                    .or_insert(latest);
+            }
+            for cand in summary.candidates {
+                if self.is_inspected(&cand.cik, &cand.accession_number) {
+                    continue;
+                }
+                let key = accession_key(&cand.cik, &cand.accession_number);
+                if known.insert(key) {
+                    self.pending_candidates.push(cand);
+                }
+            }
+        }
+    }
+
+    fn merge_summary(&mut self, summary: sec_filings::CikSubmissionsSummary) {
+        self.merge_summaries(std::iter::once(summary));
+    }
+
+    /// Drop historical metadata for CIKs that no longer have any pending
+    /// candidates after Phase C so the state file cannot grow without bound.
+    fn prune_historical_cik_meta(&mut self, current_target_ciks: &HashSet<String>) {
+        let pending_ciks: HashSet<String> = self
             .pending_candidates
             .iter()
-            .map(|c| accession_key(&c.cik, &c.accession_number))
+            .map(|candidate| candidate.cik.clone())
             .collect();
-        for cand in summary.candidates {
-            if self.is_inspected(&cand.cik, &cand.accession_number) {
-                continue;
-            }
-            let key = accession_key(&cand.cik, &cand.accession_number);
-            if known.insert(key) {
-                self.pending_candidates.push(cand);
-            }
-        }
+        let keep = |cik: &str| current_target_ciks.contains(cik) || pending_ciks.contains(cik);
+        self.historical_cik_meta.retain(|cik, _| keep(cik));
+        self.latest_listing_filing_date.retain(|cik, _| keep(cik));
+        self.investment_ciks.retain(|cik| keep(cik));
     }
 }
 
@@ -1399,6 +1485,7 @@ pub(crate) struct SecSubmissionsSyncOptions {
     pub enable_bulk: bool,
     pub incremental_cik_budget: usize,
     pub doc_budget: usize,
+    pub historical_doc_budget: usize,
 }
 
 impl Default for SecSubmissionsSyncOptions {
@@ -1407,6 +1494,7 @@ impl Default for SecSubmissionsSyncOptions {
             enable_bulk: true,
             incremental_cik_budget: DEFAULT_SUBMISSIONS_INCREMENTAL_CIK_BUDGET,
             doc_budget: DEFAULT_SUBMISSIONS_DOC_BUDGET,
+            historical_doc_budget: DEFAULT_HISTORICAL_SUBMISSIONS_DOC_BUDGET,
         }
     }
 }
@@ -1434,13 +1522,23 @@ impl Default for SecSubmissionsSyncOptions {
 ///     + form25_rejected_multi_class_unmatched
 ///     + form25_rejected_unmapped_exchange
 ///     + form25_rejected_invalid_xml
-///     + form25_rejected_cik_mismatch`
+///     + form25_rejected_cik_mismatch
+///     + form25_rejected_historical_ticker_unavailable`
 ///   holds structurally via the exhaustive match in `record_form25_rejection`.
+///   Non-target historical bulk ZIP entries whose inflate/parse fails are
+///   counted in `bulk_historical_entries_skipped_error` without aborting the
+///   archive scan.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SecSubmissionsSyncReport {
     pub disabled_no_user_agent: bool,
     pub bulk_imported: bool,
     pub bulk_ciks_indexed: usize,
+    #[serde(default)]
+    pub bulk_historical_ciks_indexed: usize,
+    #[serde(default)]
+    pub bulk_historical_entries_skipped_error: usize,
+    #[serde(default)]
+    pub historical_form25_verified: usize,
     pub incremental_ciks_fetched: usize,
     pub incremental_ciks_not_found: usize,
     pub documents_inspected: usize,
@@ -1477,6 +1575,8 @@ pub(crate) struct SecSubmissionsSyncReport {
     #[serde(default)]
     pub form25_rejected_cik_mismatch: usize,
     #[serde(default)]
+    pub form25_rejected_historical_ticker_unavailable: usize,
+    #[serde(default)]
     pub bulk_reused_local_cache: bool,
 }
 
@@ -1489,10 +1589,29 @@ type CikRecordSummary = (
     Option<NaiveDate>,
 );
 
+/// A CIK whose every record is a finalized, closed Form 25 delisting needs no
+/// daily incremental submissions refresh (it is no longer a going-concern
+/// issuer candidate and must not consume the 15-CIK incremental budget).
+fn cik_is_final_delisted(rows: &[CikRecordSummary]) -> bool {
+    !rows.is_empty()
+        && rows.iter().all(|row| {
+            row.3 == ConflictState::None
+                && row.4 == super::identity_map::AttributionGrade::FinalProven
+                && row.5.is_some()
+        })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PhaseCTier {
+    /// Tier 0: existing identity-map unknown/OTC Form 25 (newest-first).
     EligibleExisting,
+    /// Tier 1: existing current CERT/8-A12B (conflicted CIK first, then oldest).
     CertOr8a,
+    /// Tier 2: historical non-current CIK Form 25 with tickers present.
+    EligibleHistoricalWithTicker,
+    /// Tier 2: historical non-current CIK Form 25 without tickers (explicit
+    /// Form 25 XML label may still verify).
+    EligibleHistoricalNoTicker,
 }
 
 enum Form25LocalDecision {
@@ -1598,6 +1717,9 @@ fn record_form25_rejection(report: &mut SecSubmissionsSyncReport, reject: Form25
         Form25EvaluationReject::CikMismatch => {
             report.form25_rejected_cik_mismatch += 1;
         }
+        Form25EvaluationReject::HistoricalTickerUnavailable => {
+            report.form25_rejected_historical_ticker_unavailable += 1;
+        }
     }
     report.form25_rejected_other += 1;
 }
@@ -1664,6 +1786,13 @@ pub(crate) async fn sync_submissions_and_apply_from(
     let store = IdentityMapStore::new(&directory);
     let map = store.load()?;
     let (active_exchanges_by_cik, active_mf_series) = active_snapshot_membership(&directory)?;
+    let mut active_ciks: HashSet<String> =
+        active_exchanges_by_cik.keys().cloned().collect();
+    let active_mf_ciks: HashSet<String> = active_mf_series
+        .iter()
+        .map(|(cik, _series)| cik.clone())
+        .collect();
+    active_ciks.extend(active_mf_ciks.iter().cloned());
 
     let mut target_ciks: HashSet<String> = HashSet::new();
     let mut equity_records_count_by_cik: HashMap<String, usize> = HashMap::new();
@@ -1704,17 +1833,20 @@ pub(crate) async fn sync_submissions_and_apply_from(
     let gate = RateGate::configured(data_root)?;
     let lock_path = gate.state_path.with_file_name(LOCK_NAME);
     let mut state = SecSubmissionsState::load_or_default(&directory);
-    state.schema_version = 1;
+    state.schema_version = 2;
     let mut report = SecSubmissionsSyncReport::default();
     let now = Utc::now();
 
     // Phase A: one-time (or 30d refresh) bulk submissions.zip bootstrap.
     // Persist state immediately after bulk ingestion so any downstream Phase B/C
-    // HTTP error or rate-limit never loses the 300s bulk download.
+    // HTTP error or rate-limit never loses the 300s bulk download. A v1->v2
+    // historical scan backfill reuses a fresh local cache without HTTP.
     let bulk_stale = state.bulk_imported_at_utc.is_none_or(|ts| {
         (now - ts).num_seconds() as f64 >= BULK_REFRESH_INTERVAL_SECS
     });
-    if options.enable_bulk && bulk_stale {
+    let bulk_needed =
+        options.enable_bulk && (bulk_stale || state.historical_bulk_scanned_at_utc.is_none());
+    if bulk_needed {
         let cache_path = directory.join(SUBMISSIONS_BULK_CACHE_NAME);
         let mut bulk_applied = false;
 
@@ -1724,20 +1856,37 @@ pub(crate) async fn sync_submissions_and_apply_from(
         if let Some(cache_mtime) = fresh_bulk_cache_mtime(&cache_path) {
             let scan_path = cache_path.clone();
             let scan_ciks = target_ciks.clone();
+            let scan_active = active_ciks.clone();
             let scan = tokio::task::spawn_blocking(move || {
-                sec_filings::scan_submissions_zip(&scan_path, &scan_ciks)
+                sec_filings::scan_submissions_zip_with_historical(
+                    &scan_path,
+                    &scan_ciks,
+                    &scan_active,
+                    None,
+                )
             })
             .await
             .context("SEC bulk ZIP scanner panicked")?;
             match scan {
-                Ok(summaries) => {
+                Ok(scan) => {
                     report.bulk_reused_local_cache = true;
-                    report.bulk_ciks_indexed = summaries.len();
-                    for (cik, summary) in summaries {
-                        state.merge_summary(summary);
-                        state.cik_synced_at.insert(cik, cache_mtime);
+                    report.bulk_ciks_indexed = scan.targets.len();
+                    report.bulk_historical_ciks_indexed = scan.historical.len();
+                    report.bulk_historical_entries_skipped_error =
+                        scan.historical_entries_skipped_error;
+                    for cik in scan.targets.keys() {
+                        state.cik_synced_at.insert(cik.clone(), cache_mtime);
                     }
+                    for summary in scan.historical.values() {
+                        state.merge_historical_meta(summary);
+                    }
+                    state.merge_summaries(
+                        scan.targets
+                            .into_values()
+                            .chain(scan.historical.into_values()),
+                    );
                     state.bulk_imported_at_utc = Some(cache_mtime);
+                    state.historical_bulk_scanned_at_utc = Some(now);
                     bulk_applied = true;
                 }
                 Err(error) => {
@@ -1767,8 +1916,14 @@ pub(crate) async fn sync_submissions_and_apply_from(
 
             let scan_path = tmp_zip.clone();
             let scan_ciks = target_ciks.clone();
-            let summaries = tokio::task::spawn_blocking(move || {
-                sec_filings::scan_submissions_zip(&scan_path, &scan_ciks)
+            let scan_active = active_ciks.clone();
+            let scan = tokio::task::spawn_blocking(move || {
+                sec_filings::scan_submissions_zip_with_historical(
+                    &scan_path,
+                    &scan_ciks,
+                    &scan_active,
+                    None,
+                )
             })
             .await
             .context("SEC bulk ZIP scanner panicked")??;
@@ -1779,22 +1934,40 @@ pub(crate) async fn sync_submissions_and_apply_from(
             crate::backfill_util::sync_parent(&cache_path)?;
             guard.disarm();
             report.bulk_imported = true;
-            report.bulk_ciks_indexed = summaries.len();
-            for (cik, summary) in summaries {
-                state.merge_summary(summary);
-                state.cik_synced_at.insert(cik, now);
+            report.bulk_ciks_indexed = scan.targets.len();
+            report.bulk_historical_ciks_indexed = scan.historical.len();
+            report.bulk_historical_entries_skipped_error =
+                scan.historical_entries_skipped_error;
+            for cik in scan.targets.keys() {
+                state.cik_synced_at.insert(cik.clone(), now);
             }
+            for summary in scan.historical.values() {
+                state.merge_historical_meta(summary);
+            }
+            state.merge_summaries(
+                scan.targets
+                    .into_values()
+                    .chain(scan.historical.into_values()),
+            );
             state.bulk_imported_at_utc = Some(now);
+            state.historical_bulk_scanned_at_utc = Some(now);
         }
         state.save(&directory, gate.gid)?;
     }
 
     // Phase B: bounded daily incremental CIK{010}.json refresh
     // (priority: conflicted first, then provisional_unverified, then stalest).
-    // Filter out freshly synced CIKs BEFORE taking the incremental budget.
+    // Filter out freshly synced and finalized historical delisted CIKs BEFORE
+    // taking the incremental budget.
     let mut ciks_to_refresh: Vec<(bool, bool, Option<DateTime<Utc>>, String)> = target_ciks
         .iter()
         .filter(|cik| {
+            if records_by_cik
+                .get(*cik)
+                .is_some_and(|rows| cik_is_final_delisted(rows))
+            {
+                return false;
+            }
             state
                 .cik_synced_at
                 .get(*cik)
@@ -1855,11 +2028,15 @@ pub(crate) async fn sync_submissions_and_apply_from(
 
     // Phase C: local pre-filter, priority ordering, then inspect pending
     // Form 25/25-NSE & non-PDF CERT/8-A12B documents.
-    // EligibleExisting (newest-first) -> CERT/8-A12B (oldest-first so an
-    // issuer's IPO 8-A12B runs ahead of later exchange-transfer/secondary
-    // filings). Pre-rejected and deferred Form 25 documents never consume
-    // `doc_budget`.
+    // Tier 0 `EligibleExisting` (newest-first) -> Tier 1 `CertOr8a` (conflicted
+    // CIK first, then oldest-first so an issuer's IPO 8-A12B runs ahead of
+    // later secondary filings) -> Tier 2 historical non-current CIK Form 25
+    // (newest-first) under its own `historical_doc_budget` sub-cap so stale
+    // fail-closed historical candidates never starve current CERT/8-A12B
+    // `valid_from` proofs. Pre-rejected and deferred Form 25 documents never
+    // consume `doc_budget`.
     let mut evidences: Vec<SecFilingLifecycleEvidence> = Vec::new();
+    let mut historical_evidences: Vec<HistoricalDelistingEvidence> = Vec::new();
     let mut remaining_candidates: Vec<SubmissionFilingCandidate> = Vec::new();
     let mut docs_fetched = 0usize;
 
@@ -1886,6 +2063,43 @@ pub(crate) async fn sync_submissions_and_apply_from(
             if !matches!(cand.form.as_str(), "25-NSE" | "25") {
                 eligible.push((PhaseCTier::CertOr8a, cand));
                 continue;
+            }
+            if !records_by_cik.contains_key(&cand.cik) {
+                if let Some(meta) = state.historical_cik_meta.get(&cand.cik).cloned() {
+                    let active_listing = active_exchanges_by_cik.contains_key(&cand.cik)
+                        || active_mf_ciks.contains(&cand.cik);
+                    if active_listing {
+                        if form25_within_recent_active_window(&cand, today_utc) {
+                            report.form25_deferred_recent_active += 1;
+                            remaining_candidates.push(cand);
+                        } else {
+                            state.mark_inspected(&cand.cik, &cand.accession_number);
+                            record_form25_pre_rejection(
+                                &mut report,
+                                Some(Form25EvaluationReject::CurrentlyListedOnExchange),
+                            );
+                        }
+                        continue;
+                    }
+                    let latest_listing =
+                        state.latest_listing_filing_date.get(&cand.cik).copied();
+                    if sec_filings::within_exchange_transfer_guard(cand.filing_date, latest_listing)
+                    {
+                        state.mark_inspected(&cand.cik, &cand.accession_number);
+                        record_form25_pre_rejection(
+                            &mut report,
+                            Some(Form25EvaluationReject::SupersededByExchangeTransfer),
+                        );
+                        continue;
+                    }
+                    let tier = if meta.tickers.is_empty() {
+                        PhaseCTier::EligibleHistoricalNoTicker
+                    } else {
+                        PhaseCTier::EligibleHistoricalWithTicker
+                    };
+                    eligible.push((tier, cand));
+                    continue;
+                }
             }
             let Some(recs) = records_by_cik.get(&cand.cik) else {
                 // Form 25 for a CIK absent from the identity map has no target
@@ -1924,18 +2138,33 @@ pub(crate) async fn sync_submissions_and_apply_from(
         eligible.sort_by(|(tier_a, a), (tier_b, b)| {
             tier_a
                 .cmp(tier_b)
-                .then_with(|| {
-                    if *tier_a == PhaseCTier::CertOr8a {
-                        a.filing_date.cmp(&b.filing_date)
-                    } else {
-                        b.filing_date.cmp(&a.filing_date)
+                .then_with(|| match tier_a {
+                    PhaseCTier::CertOr8a => {
+                        let conflicted = |cand: &SubmissionFilingCandidate| {
+                            records_by_cik.get(&cand.cik).is_some_and(|rows| {
+                                rows.iter().any(|row| row.3 != ConflictState::None)
+                            })
+                        };
+                        conflicted(b)
+                            .cmp(&conflicted(a))
+                            .then_with(|| a.filing_date.cmp(&b.filing_date))
                     }
+                    _ => b.filing_date.cmp(&a.filing_date),
                 })
                 .then_with(|| a.accession_number.cmp(&b.accession_number))
         });
+        let historical_budget_cap = options.historical_doc_budget.min(options.doc_budget);
+        let mut historical_docs_fetched = 0usize;
         let mut iter = eligible.into_iter();
-        while let Some((_tier, cand)) = iter.next() {
-            if docs_fetched >= options.doc_budget {
+        while let Some((tier, cand)) = iter.next() {
+            let is_historical = matches!(
+                tier,
+                PhaseCTier::EligibleHistoricalWithTicker
+                    | PhaseCTier::EligibleHistoricalNoTicker
+            );
+            if docs_fetched >= options.doc_budget
+                || (is_historical && historical_docs_fetched >= historical_budget_cap)
+            {
                 remaining_candidates.push(cand);
                 continue;
             }
@@ -1948,6 +2177,9 @@ pub(crate) async fn sync_submissions_and_apply_from(
             let fetch_url = archives_base.join(&rel_path)?;
             let public_evidence_url = format!("{SEC_ARCHIVES_DATA_BASE}{rel_path}");
 
+            if is_historical {
+                historical_docs_fetched += 1;
+            }
             let lp = lock_path.clone();
             let gid = gate.gid;
             let _flock =
@@ -1973,6 +2205,32 @@ pub(crate) async fn sync_submissions_and_apply_from(
             report.documents_inspected += 1;
             state.mark_inspected(&cand.cik, &cand.accession_number);
 
+            if matches!(cand.form.as_str(), "25-NSE" | "25")
+                && !records_by_cik.contains_key(&cand.cik)
+            {
+                if let Some(meta) = state.historical_cik_meta.get(&cand.cik).cloned() {
+                    let latest_listing =
+                        state.latest_listing_filing_date.get(&cand.cik).copied();
+                    let xml = String::from_utf8_lossy(&doc_bytes);
+                    match sec_filings::evaluate_historical_form25_delisting(
+                        &cand,
+                        &xml,
+                        &meta.tickers,
+                        &meta.exchanges,
+                        latest_listing,
+                        public_evidence_url.clone(),
+                    ) {
+                        Ok(found) => {
+                            for ev in found {
+                                report.historical_form25_verified += 1;
+                                historical_evidences.push(ev);
+                            }
+                        }
+                        Err(reject) => record_form25_rejection(&mut report, reject),
+                    }
+                    continue;
+                }
+            }
             let Some(recs) = records_by_cik.get(&cand.cik) else {
                 continue;
             };
@@ -2059,13 +2317,15 @@ pub(crate) async fn sync_submissions_and_apply_from(
         }
     }
     state.pending_candidates = remaining_candidates;
+    state.prune_historical_cik_meta(&target_ciks);
 
     // Phase D: Always apply already-verified evidences and persist state even
     // when a later request triggered rate-limit / server / transport backoff.
-    if !evidences.is_empty() {
+    if !evidences.is_empty() || !historical_evidences.is_empty() {
         let dir_for_apply = directory.clone();
         report.apply = tokio::task::spawn_blocking(move || {
-            IdentityMapStore::new(&dir_for_apply).apply_sec_filings(&evidences)
+            IdentityMapStore::new(&dir_for_apply)
+                .apply_sec_filings_and_historical(&evidences, &historical_evidences)
         })
         .await
         .context("SEC filings identity-map apply worker panicked")??;

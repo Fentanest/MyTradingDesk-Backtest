@@ -93,6 +93,47 @@ const INGESTION_EXCLUDED_SYMBOLS: [&str; 1] = ["008500"];
 /// has data since 2025-03 so its pagination naturally stops early (empty responses).
 const FLOOR_DATE: &str = "19850101";
 
+/// Backfill walk floor. Production always walks to `FLOOR_DATE`; tests may shorten
+/// the walk per data root so a leg ends after a page or two (BT #143).
+#[cfg(not(test))]
+fn backfill_floor_date(_data_root: &str) -> std::borrow::Cow<'static, str> {
+    std::borrow::Cow::Borrowed(FLOOR_DATE)
+}
+#[cfg(test)]
+static TEST_BACKFILL_FLOOR_DATES: std::sync::OnceLock<Mutex<HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+#[cfg(test)]
+fn backfill_floor_date(data_root: &str) -> std::borrow::Cow<'static, str> {
+    let overridden = TEST_BACKFILL_FLOOR_DATES
+        .get()
+        .and_then(|m| m.lock().unwrap().get(data_root).cloned());
+    match overridden {
+        Some(date) => std::borrow::Cow::Owned(date),
+        None => std::borrow::Cow::Borrowed(FLOOR_DATE),
+    }
+}
+#[cfg(test)]
+struct TestBackfillFloorGuard(String);
+#[cfg(test)]
+impl TestBackfillFloorGuard {
+    fn set(data_root: &str, floor: String) -> Self {
+        TEST_BACKFILL_FLOOR_DATES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(data_root.to_owned(), floor);
+        Self(data_root.to_owned())
+    }
+}
+#[cfg(test)]
+impl Drop for TestBackfillFloorGuard {
+    fn drop(&mut self) {
+        if let Some(m) = TEST_BACKFILL_FLOOR_DATES.get() {
+            m.lock().unwrap().remove(&self.0);
+        }
+    }
+}
+
 /// BACKFILL-vs-BACKFILL mutual exclusion ONLY. The daily updater no longer
 /// consults or holds this lock (it used to share it, so a hung multi-week
 /// backfill starved the updater into a frozen store — the 2026-07-10 incident);
@@ -454,6 +495,17 @@ pub struct BackfillProgress {
     /// finished. The scheduler resumes it once collection is allowed again.
     #[serde(default)]
     pub paused_resume_pending: bool,
+    /// BT #144: a transient startup failure (GenerationBusy/parser occupied) is
+    /// waiting for a bounded resumer retry. Stays true while a retry run is in
+    /// flight; cleared on successful startup, non-transient failure, or cap.
+    #[serde(default)]
+    pub startup_retry_pending: bool,
+    /// BT #144: retries already scheduled for the current startup failure window.
+    #[serde(default)]
+    pub startup_retry_attempts: u32,
+    /// BT #144: KST RFC3339 time of the next scheduled startup retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_retry_next_at: Option<String>,
     /// BT #121: the newest failed leg ("coordinate: reason"), visible through the
     /// API and `_progress.json` instead of only a bare `errors` counter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1613,10 +1665,11 @@ async fn backfill_symbol_period(
         target_date: target.clone(),
         ..Default::default()
     };
+    let floor = backfill_floor_date(&state.data_root);
     let coordinate = UpdateCoordinateState {
         kis_pages: Some(kis_pages::Journal::new(
             period,
-            FLOOR_DATE,
+            &floor,
             &target.replace('-', ""),
         )?),
         ..Default::default()
@@ -1866,14 +1919,63 @@ fn save_progress(data_root: &str, progress: &BackfillProgress) {
     *PROGRESS.lock().unwrap() = Some(progress.clone());
 }
 
-/// BT #141: record an immediate startup failure in the checkpoint without
-/// touching the resume contract fields (`paused_resume_pending`, `running`,
-/// `completed`, `venues`, `periods`).
-fn record_backfill_startup_error(data_root: &str, reason: &str) {
+/// BT #144: bounded retry schedule for transient startup contention.
+/// Attempt 1 waits 5s, then 15s, 45s, ... up to six retries.
+const BACKFILL_STARTUP_RETRY_BACKOFF_SECS: [u64; 6] = [5, 15, 45, 135, 405, 1215];
+
+/// BT #141/#144: record an immediate startup failure in the checkpoint without
+/// touching the resume contract fields (`completed`, `venues`, `periods`).
+///
+/// `auto_retry` is true only for checkpoint resumes driven by the resumer
+/// (boot/#139, paused/#68/#141, and their retries). Manual API starts and the
+/// 30-second reseed tick keep their externally supplied request scope: they
+/// record `last_error` but never re-interpret the request as the older
+/// checkpoint scope, and never fabricate `paused_resume_pending` on a finished
+/// checkpoint or disturb an already armed resume slot.
+fn record_backfill_startup_error(
+    data_root: &str,
+    reason: &str,
+    transient: bool,
+    auto_retry: bool,
+) {
     let mut progress = load_progress(data_root);
     progress.last_error = Some(reason.to_string());
+    if auto_retry {
+        // BT #144 B1: a failure outside an armed retry starts a fresh window.
+        // Otherwise a cap reached in an earlier window leaves attempts=6 and the
+        // next boot / pause->resume gets zero retries.
+        if !progress.startup_retry_pending {
+            progress.startup_retry_attempts = 0;
+        }
+        if transient
+            && progress.startup_retry_attempts < BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
+        {
+            progress.startup_retry_pending = true;
+            progress.startup_retry_next_at = None;
+            // Only a checkpoint resume reaches here, so reviving the consumed
+            // marker is safe and preserves the #141 pause contract.
+            progress.paused_resume_pending = true;
+        } else {
+            progress.startup_retry_pending = false;
+            progress.startup_retry_next_at = None;
+            if !transient {
+                // A durable failure ends this retry window; the next fresh
+                // resume attempt gets the full budget again.
+                progress.startup_retry_attempts = 0;
+            }
+        }
+    } else if !progress.startup_retry_pending {
+        // A finished checkpoint's manual/reload failure must not leave a stale
+        // retry count behind, but an armed resume slot stays untouched.
+        progress.startup_retry_attempts = 0;
+    }
     progress.updated_at = Utc::now().to_rfc3339();
     save_progress(data_root, &progress);
+    if auto_retry && transient {
+        // Wake the resumer immediately so it arms the next backoff slot (or
+        // observes the cap) instead of waiting for the 30s poll tick.
+        collection_gate::changed(data_root).notify_waiters();
+    }
 }
 
 /// Current backfill progress (in-memory, falls back to the on-disk checkpoint).
@@ -2069,6 +2171,7 @@ fn reseed_finished_for_scope(reseed: &BTreeSet<String>, venues: &[String], perio
         && parse_periods_arg(None).iter().all(|p| periods.contains(p)) { reseed.clone() } else { BTreeSet::new() }
 }
 
+#[cfg(test)]
 async fn run_backfill(
     state: Arc<EngineState>,
     venues: Vec<String>,
@@ -2076,24 +2179,63 @@ async fn run_backfill(
     throttle_ms: u64,
     force: bool,
 ) {
-    let Ok(_maintenance_writer) = collection_gate::collector(&state.data_root) else {
-        return;
+    run_backfill_mode(state, venues, periods, throttle_ms, force, true).await
+}
+
+/// `auto_retry_startup`: checkpoint resumes (#139/#68/#141 and their resumer
+/// retries) may re-arm a bounded retry. Manual API starts and reseed ticks pass
+/// false: their request scope/force is external, so a checkpoint-scoped retry
+/// would silently change what the caller asked for. They still record
+/// `last_error` for the status API and the operator/reseed tick to act on.
+async fn run_backfill_mode(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    force: bool,
+    auto_retry_startup: bool,
+) {
+    let _maintenance_writer = match collection_gate::collector(&state.data_root) {
+        Ok(writer) => writer,
+        Err(error) => {
+            // No collector admission means maintenance/pause/shutdown owns the
+            // checkpoint contract right now. Do not touch _progress.json; leave
+            // any armed resumer slot exactly as it was. Log only.
+            tracing::warn!("candle backfill: collector admission deferred: {error:#}");
+            return;
+        }
     };
     let _ledger_permit = match crate::series_ledger_store::runtime_write(&state.data_root) {
         Ok(permit) => permit,
         Err(error) => {
+            // Type-based only: an unregistered root (OwnerMismatch) or any other
+            // durable store error must stop at once, never enter the retry loop.
+            let transient = error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy;
+            let error = anyhow::Error::new(error);
             let reason = format!("runtime_write: {error:#}");
             tracing::warn!("candle writer admission pending: {error}");
-            record_backfill_startup_error(&state.data_root, &reason);
+            record_backfill_startup_error(
+                &state.data_root,
+                &reason,
+                transient,
+                auto_retry_startup,
+            );
             return;
         }
     };
     let symbols: Vec<Symbol> = match load_target_symbols(&state.data_root) {
         Ok(loaded) => loaded.symbols,
         Err(error) => {
+            let transient = crate::candle_wal::is_transient_read_contention(&error)
+                || common_engine::is_generation_busy_error(&error);
             let reason = format!("load_target_symbols: {error:#}");
             tracing::warn!("candle backfill: collection targets unavailable; skipping this run: {error:#}");
-            record_backfill_startup_error(&state.data_root, &reason);
+            record_backfill_startup_error(
+                &state.data_root,
+                &reason,
+                transient,
+                auto_retry_startup,
+            );
             return;
         }
     };
@@ -2114,9 +2256,16 @@ async fn run_backfill(
                     &reseed_finished_for_scope(&reseed, &venues, &periods))
             })();
             if let Err(error) = outcome {
+                let transient = crate::candle_wal::is_transient_read_contention(&error)
+                    || common_engine::is_generation_busy_error(&error);
                 let reason = format!("reseed: {error:#}");
                 tracing::warn!("candle backfill: reseed finish pending: {error:#}");
-                record_backfill_startup_error(&state.data_root, &reason);
+                record_backfill_startup_error(
+                    &state.data_root,
+                    &reason,
+                    transient,
+                    auto_retry_startup,
+                );
                 return;
             }
             tracing::info!("candle backfill: reseeding {} newly targeted symbols", reseed.len());
@@ -2196,6 +2345,9 @@ async fn run_backfill(
     }
     progress.running = true;
     progress.paused_resume_pending = false;
+    progress.startup_retry_pending = false;
+    progress.startup_retry_attempts = 0;
+    progress.startup_retry_next_at = None;
     progress.last_error = None;
     progress.periods = periods.clone();
     progress.venues = venues.clone();
@@ -2392,11 +2544,43 @@ pub fn spawn_backfill(
     throttle_ms: u64,
     force: bool,
 ) -> bool {
+    spawn_backfill_mode(state, venues, periods, throttle_ms, force, true)
+}
+
+/// Manual API/re-seed start: the request's venues/periods/throttle/force stay
+/// authoritative. A transient startup failure is recorded in `last_error` but is
+/// not replayed from the older checkpoint scope; the caller (HTTP response or
+/// the 30-second reseed tick) remains the retry owner.
+pub(crate) fn spawn_backfill_external(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    force: bool,
+) -> bool {
+    spawn_backfill_mode(state, venues, periods, throttle_ms, force, false)
+}
+
+fn spawn_backfill_mode(
+    state: Arc<EngineState>,
+    venues: Vec<String>,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    force: bool,
+    auto_retry_startup: bool,
+) -> bool {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "kr_backfill");
     crate::backfill_util::spawn_exclusive(
         &RUNNING,
-        run_backfill(state, venues, periods, throttle_ms, force),
+        run_backfill_mode(
+            state,
+            venues,
+            periods,
+            throttle_ms,
+            force,
+            auto_retry_startup,
+        ),
     )
 }
 
@@ -2404,7 +2588,7 @@ pub fn spawn_backfill(
 /// (전 거래소·전 주기, 기동 재개와 같은 기본값). 이미 돌고 있으면 false — 재적재 30초 틱이
 /// 잠금이 빌 때 다시 부른다.
 pub(crate) fn start_reseed_backfill(state: Arc<EngineState>) -> bool {
-    spawn_backfill(state, parse_venues("krx,nxt"), parse_periods_arg(None), 0, false)
+    spawn_backfill_external(state, parse_venues("krx,nxt"), parse_periods_arg(None), 0, false)
 }
 
 /// True while a BACKFILL run is in flight. The daily updater no longer holds
@@ -7121,8 +7305,134 @@ static BT139_BACKFILL_RESUME_SPAWNS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
+static BT144_BACKFILL_STARTUP_RETRY_SPAWNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
 fn resume_paused_backfill_if_due(state: &Arc<EngineState>) -> bool {
     resume_paused_backfill_if_due_mode(state, true, true)
+}
+
+/// BT #144: render the retry deadline from the resumer's deterministic KST clock.
+fn startup_retry_next_at_string(
+    now: chrono::NaiveDateTime,
+    delay_secs: u64,
+) -> String {
+    let next = now + Duration::seconds(delay_secs as i64);
+    format!("{}+09:00", next.format("%Y-%m-%dT%H:%M:%S"))
+}
+
+/// BT #144: parse the persisted retry deadline back to the resumer's KST clock.
+fn startup_retry_next_at_naive(value: &str) -> Option<chrono::NaiveDateTime> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|at| at.with_timezone(&crate::util::kst_offset()).naive_local())
+}
+
+fn spawn_backfill_startup_retry(
+    state: &Arc<EngineState>,
+    progress: &BackfillProgress,
+) -> bool {
+    let (venues, periods) = if progress.venues.is_empty() || progress.periods.is_empty() {
+        (parse_venues("krx,nxt"), parse_periods_arg(None))
+    } else {
+        (progress.venues.clone(), progress.periods.clone())
+    };
+    let started = spawn_backfill(
+        state.clone(),
+        venues,
+        periods,
+        resumed_backfill_throttle_ms(progress.throttle_ms),
+        false,
+    );
+    #[cfg(test)]
+    if started {
+        BT144_BACKFILL_STARTUP_RETRY_SPAWNS.fetch_add(1, Ordering::SeqCst);
+    }
+    started
+}
+
+/// BT #144 B2/B3: every resumer edit/fire of the retry slot happens under the
+/// shared collection writer admission. If maintenance/retirement/shutdown holds
+/// the root, the slot is left untouched; `Maintenance::drop` and `Writer::drop`
+/// notify `changed`, waking the resumer to service the same slot afterwards.
+fn service_backfill_startup_retry(
+    state: &Arc<EngineState>,
+    now: chrono::NaiveDateTime,
+) -> Option<std::time::Duration> {
+    let Ok(_writer) = collection_gate::writer(&state.data_root) else {
+        return None;
+    };
+    let progress = current_progress(&state.data_root);
+    if !progress.startup_retry_pending {
+        return None;
+    }
+    let next_at = progress
+        .startup_retry_next_at
+        .as_deref()
+        .and_then(startup_retry_next_at_naive);
+    match next_at {
+        None => {
+            if progress.startup_retry_attempts
+                >= BACKFILL_STARTUP_RETRY_BACKOFF_SECS.len() as u32
+            {
+                let mut exhausted = load_progress(&state.data_root);
+                exhausted.startup_retry_pending = false;
+                exhausted.startup_retry_next_at = None;
+                exhausted.updated_at = Utc::now().to_rfc3339();
+                save_progress(&state.data_root, &exhausted);
+                tracing::warn!(
+                    attempts = progress.startup_retry_attempts,
+                    "candle backfill: startup retry cap reached; stopping"
+                );
+                None
+            } else {
+                let attempt = progress.startup_retry_attempts + 1;
+                let delay_secs =
+                    BACKFILL_STARTUP_RETRY_BACKOFF_SECS[(attempt - 1) as usize];
+                let mut scheduled = load_progress(&state.data_root);
+                scheduled.startup_retry_pending = true;
+                scheduled.startup_retry_attempts = attempt;
+                scheduled.startup_retry_next_at =
+                    Some(startup_retry_next_at_string(now, delay_secs));
+                scheduled.updated_at = Utc::now().to_rfc3339();
+                save_progress(&state.data_root, &scheduled);
+                tracing::warn!(
+                    attempt,
+                    delay_secs,
+                    "candle backfill: transient startup failure; retry scheduled"
+                );
+                Some(std::time::Duration::from_secs(
+                    delay_secs.min(PAUSED_BACKFILL_POLL_SECS),
+                ))
+            }
+        }
+        Some(at) if at <= now => {
+            let mut firing = load_progress(&state.data_root);
+            firing.startup_retry_next_at = None;
+            firing.updated_at = Utc::now().to_rfc3339();
+            save_progress(&state.data_root, &firing);
+            if spawn_backfill_startup_retry(state, &firing) {
+                tracing::info!(
+                    attempt = firing.startup_retry_attempts,
+                    "candle backfill: retrying transient startup failure"
+                );
+            } else if !collection_gate::paused(&state.data_root)
+                && !collection_gate::is_shutting_down(&state.data_root)
+            {
+                // Lost the spawn race (another worker owns RUNNING): keep the
+                // same retry slot armed, still under writer admission.
+                let mut restore = load_progress(&state.data_root);
+                restore.startup_retry_next_at = Some(startup_retry_next_at_string(now, 0));
+                restore.updated_at = Utc::now().to_rfc3339();
+                save_progress(&state.data_root, &restore);
+            }
+            None
+        }
+        Some(at) => (at - now).to_std().ok().map(|wait| {
+            wait.min(std::time::Duration::from_secs(PAUSED_BACKFILL_POLL_SECS))
+        }),
+    }
 }
 
 /// `include_running`: also continue a checkpoint that merely says `running` (a run a
@@ -7146,6 +7456,11 @@ fn resume_paused_backfill_if_due_mode(
         return false;
     }
     let progress = current_progress(&state.data_root);
+    // BT #144: while a transient startup retry is scheduled/in flight, the
+    // resumer's retry state machine owns the next spawn (and its due time).
+    if progress.startup_retry_pending {
+        return false;
+    }
     let resume_running = include_running && progress.running;
     let resume_paused = allow_paused_resume && progress.paused_resume_pending;
     if !(resume_paused || resume_running) {
@@ -7216,24 +7531,68 @@ where
                     allow_paused_resume_on_unpaused = true;
                 }
             }
-            let started = resume_paused_backfill_if_due_mode(
-                &state,
-                check_interrupted,
-                allow_paused_resume_on_unpaused,
-            );
-            if started {
-                allow_paused_resume_on_unpaused = false;
-                tracing::info!("candle backfill: collectors resumed; continuing the paused backfill");
+            let mut retry_wait = None;
+            let retry_controls = {
+                let progress = current_progress(&state.data_root);
+                if progress.startup_retry_pending {
+                    // BT #144: transient startup contention — bounded backoff,
+                    // deterministic clock, no respawn until the deadline.
+                    if !collection_gate::paused(&state.data_root)
+                        && !collection_gate::is_shutting_down(&state.data_root)
+                        && !is_running()
+                    {
+                        let now = kst_now();
+                        let next_at = progress
+                            .startup_retry_next_at
+                            .as_deref()
+                            .and_then(startup_retry_next_at_naive);
+                        match next_at {
+                            // A future deadline is read-only; do not take the
+                            // writer admission (its drop notifies changed and
+                            // would self-wake the wait loop).
+                            Some(at) if at > now => {
+                                retry_wait = (at - now).to_std().ok().map(|wait| {
+                                    wait.min(std::time::Duration::from_secs(
+                                        PAUSED_BACKFILL_POLL_SECS,
+                                    ))
+                                });
+                            }
+                            _ => {
+                                retry_wait = service_backfill_startup_retry(&state, now);
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if !retry_controls {
+                let started = resume_paused_backfill_if_due_mode(
+                    &state,
+                    check_interrupted,
+                    allow_paused_resume_on_unpaused,
+                );
+                if started {
+                    allow_paused_resume_on_unpaused = false;
+                    tracing::info!("candle backfill: collectors resumed; continuing the paused backfill");
+                }
             }
             if !is_running() {
                 let progress = current_progress(&state.data_root);
-                if !progress.paused_resume_pending && !progress.running {
+                if !progress.startup_retry_pending
+                    && !progress.paused_resume_pending
+                    && !progress.running
+                {
                     allow_paused_resume_on_unpaused = true;
                 }
             }
+            let sleep_for = retry_wait.unwrap_or(std::time::Duration::from_secs(
+                PAUSED_BACKFILL_POLL_SECS,
+            ));
             tokio::select! {
                 _ = &mut notified => {}
-                _ = tokio::time::sleep(std::time::Duration::from_secs(PAUSED_BACKFILL_POLL_SECS)) => {}
+                _ = tokio::time::sleep(sleep_for) => {}
             }
         }
     });
@@ -7643,6 +8002,7 @@ mod update_checkpoint_tests {
     mod bt68_throughput;
     mod bt131_takeover_boundary;
     mod bt139_boot_paused_resume;
+    mod bt144_backfill_start_retry;
     mod bt148_forming_daily;
     mod bt158_breaker_provisional;
     mod cal0c_target;
@@ -7736,8 +8096,20 @@ mod update_checkpoint_tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, serde_json::to_vec(&list).unwrap()).unwrap();
 
+        // Each leg walks one short page instead of ~168 (BT #143): the parked legs must
+        // stay far from the 30 s HTTP timeout of kis_pages.
+        let short_floor = (crate::util::today_kst_date() - Duration::days(3)).format("%Y%m%d").to_string();
+        let _floor = TestBackfillFloorGuard::set(&root, short_floor);
+
+        struct Parked(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for Parked {
+            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+        }
         let (first_gate, first_wait) = tokio::sync::watch::channel(false);
         let (rest_gate, rest_wait) = tokio::sync::watch::channel(false);
+        let (seen_tx, mut seen_rx) = tokio::sync::watch::channel(0usize);
+        let parked_rest = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let parked_by_handler = parked_rest.clone();
         let seen = Arc::new(Mutex::new(HashSet::<String>::new()));
         let seen_by_handler = seen.clone();
         let app = axum::Router::new().route(
@@ -7746,8 +8118,22 @@ mod update_checkpoint_tests {
                 move |axum::extract::Path(code): axum::extract::Path<String>,
                       axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
                     let (seen, mut first, mut rest) = (seen_by_handler.clone(), first_wait.clone(), rest_wait.clone());
+                    let (seen_tx, parked) = (seen_tx.clone(), parked_by_handler.clone());
                     async move {
-                        seen.lock().unwrap().insert(code.clone());
+                        // Count a parked leg before announcing it, and keep the guard alive
+                        // until the leg is released.
+                        let _parked = if matches!(code.as_str(), "000002" | "000003" | "000004") {
+                            parked.fetch_add(1, Ordering::SeqCst);
+                            Some(Parked(parked.clone()))
+                        } else {
+                            None
+                        };
+                        {
+                            // Announce inside the lock so a smaller count cannot overwrite a larger one.
+                            let mut seen = seen.lock().unwrap();
+                            seen.insert(code.clone());
+                            seen_tx.send_replace(seen.len());
+                        }
                         match code.as_str() {
                             "000001" => { let _ = first.wait_for(|open| *open).await; }
                             "000002" | "000003" | "000004" => { let _ = rest.wait_for(|open| *open).await; }
@@ -7771,34 +8157,47 @@ mod update_checkpoint_tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let state = fixture_engine_with_gateway(&root, None, &url);
         let status = |field: &str| collection_gate::control(&root, "status").unwrap()[field].as_u64().unwrap();
+        // Wait for a gate state change until `ready`; the waiter is registered before each check.
+        async fn wait_gate(root: &str, ready: impl Fn() -> bool) -> std::result::Result<(), tokio::time::error::Elapsed> {
+            let changed = collection_gate::changed(root);
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    let notified = changed.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if ready() { break; }
+                    notified.await;
+                }
+            })
+            .await
+        }
 
         let run = tokio::spawn(run_backfill(state.clone(), vec!["krx".into()], vec!["D".into()], 0, false));
         // cap legs (default 4) are in flight at the provider.
         let cap = collection_gate::cap();
         assert!(cap >= 2, "the drain order needs at least two legs in flight");
-        for _ in 0..500 {
-            if seen.lock().unwrap().len() >= cap { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(60), seen_rx.wait_for(|&n| n >= cap))
+            .await
+            .expect("cap legs must reach the provider")
+            .unwrap();
         assert_eq!(seen.lock().unwrap().len(), cap);
         // A regular update starts while leg 1 is still out; every other leg is parked.
         let mark = crate::backfill_util::RegularUpdateMark::new("kr", &root);
         first_gate.send(true).unwrap();
-        for _ in 0..6000 {
-            if status("inflight") < cap as u64 { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_gate(&root, || status("inflight") < cap as u64 && collection_gate::coordinate_lock(&root, "krx", "D", "000001").try_lock().is_ok())
+            .await
+            .expect("leg 1 must finish and release its slot");
         assert_eq!(status("inflight"), cap as u64 - 1, "legs are still in flight; the yield must wait for them");
+        assert_eq!(parked_rest.load(Ordering::SeqCst), cap - 1, "parked legs must still be waiting at the provider, not timed out");
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(status("inflight"), cap as u64 - 1, "legs are still in flight; the yield must wait for them");
+        assert_eq!(parked_rest.load(Ordering::SeqCst), cap - 1);
         rest_gate.send(true).unwrap();
         // The parked legs keep being polled and finish: nothing is left holding a
         // slot, a writer or a coordinate lock while the backfill yields.
-        let mut drained = false;
-        for _ in 0..6000 {
-            if status("inflight") == 0 { drained = true; break; }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(drained, "inflight legs must be polled to completion before yielding: {:?} {:?}", seen.lock().unwrap(), collection_gate::control(&root, "status").unwrap());
+        let drained = wait_gate(&root, || status("inflight") == 0 && status("writers") == 2).await;
+        assert!(drained.is_ok(), "inflight legs must be polled to completion before yielding: {:?} {:?}", seen.lock().unwrap(), collection_gate::control(&root, "status").unwrap());
         // run_backfill itself holds two writers (maintenance + collector); legs hold none.
         assert_eq!(status("writers"), 2, "no leg writer may remain while yielding");
         for code in ["000001", "000002", "000003", "000004"] {
@@ -7809,13 +8208,31 @@ mod update_checkpoint_tests {
         assert!(seen.lock().unwrap().len() <= cap, "no new leg starts while a regular update runs");
         // Drain ends the yield and run_backfill leaves a resumable checkpoint.
         collection_gate::control(&root, "drain").unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), run).await.expect("drain must end the yield").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), run).await.expect("drain must end the yield").unwrap();
         assert_eq!((status("writers"), status("inflight")), (0, 0));
         let progress = load_progress(&root);
         assert!(progress.paused_resume_pending);
         assert!(!progress.running);
         drop(mark);
         server.abort();
+
+        // Drain ends a yield that a live regular update would otherwise hold. The yield
+        // is run directly so run_backfill's own pause check cannot bypass it.
+        let drain_dir = temp_data_root("bt137-kr-drain");
+        let drain_root = drain_dir.as_str().to_owned();
+        let _drain_mark = crate::backfill_util::RegularUpdateMark::new("kr", &drain_root);
+        let drain_waiting = tokio::spawn({
+            let drain_root = drain_root.clone();
+            async move { crate::backfill_util::yield_to_regular_update("kr", &drain_root, "bt137").await }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!drain_waiting.is_finished());
+        collection_gate::control(&drain_root, "drain").unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(1000), drain_waiting)
+            .await
+            .expect("drain must end the yield")
+            .unwrap();
 
         // Shutdown ends a yield that a live regular update would otherwise hold.
         let other_dir = temp_data_root("bt137-kr-shutdown");
@@ -7825,7 +8242,8 @@ mod update_checkpoint_tests {
             let other = other.clone();
             async move { crate::backfill_util::yield_to_regular_update("kr", &other, "bt137").await }
         });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(!waiting.is_finished());
         collection_gate::begin_shutdown(&other);
         tokio::time::timeout(std::time::Duration::from_millis(1000), waiting)
