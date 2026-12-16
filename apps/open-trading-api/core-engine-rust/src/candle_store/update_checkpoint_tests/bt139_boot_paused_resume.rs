@@ -162,6 +162,82 @@ async fn bt139_resumer_task_wakes_immediately_on_collectors_resume() {
 }
 
 #[tokio::test]
+async fn bt165_resumers_resume_after_auto_maintenance_request_release() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt165-auto-resume");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    let state = fixture_engine(&root, None);
+    let crashed = crashed_today(&root).await;
+    let request = collection_gate::request_auto_maintenance(
+        &root,
+        "2026-12-16T03:00:00Z".into(),
+        "auto_basis_reimport",
+        1,
+    )
+    .unwrap();
+    assert!(!resume_interrupted_update_if_due_at(&state, kst(21, 0)), "pending: nothing starts");
+    assert!(parallel_update::load(&root).unwrap().running, "pending: checkpoint untouched");
+    spawn_paused_backfill_resumer_with_clock(state.clone(), || kst(21, 0));
+    tokio::time::sleep(StdDuration::from_millis(30)).await;
+    assert!(!update_is_running());
+    drop(request);
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        loop {
+            let p = parallel_update::load(&root).unwrap();
+            if !p.running && !update_is_running() {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("pending release wakes the daily-update resumer immediately");
+    assert_eq!(parallel_update::load(&root).unwrap().campaign_id, crashed.campaign_id);
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn bt165_backfill_resumer_waits_during_auto_maintenance_request_and_resumes() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt165-auto-resume-backfill");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    let state = fixture_engine(&root, None);
+    save_progress(&root, &BackfillProgress {
+        running: true,
+        paused_resume_pending: false,
+        venues: vec!["krx".into()],
+        periods: vec!["D".into()],
+        started_at: "2026-09-04T00:00:00Z".into(),
+        ..Default::default()
+    });
+    let request = collection_gate::request_auto_maintenance(
+        &root,
+        "2026-12-16T03:00:00Z".into(),
+        "auto_basis_reimport",
+        1,
+    )
+    .unwrap();
+    assert!(!resume_paused_backfill_if_due(&state), "pending: the watcher waits");
+    drop(request);
+    assert!(resume_paused_backfill_if_due(&state), "release continues the running backfill");
+    for _ in 0..3000 {
+        if !is_running() {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    assert!(!is_running());
+    assert!(!current_progress(&root).running);
+    collection_gate::begin_shutdown(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn bt139_resumer_does_not_reload_update_checkpoint_on_collection_events() {
     let _serial = crate::test_update_gate::kr().await;
     let root_dir = temp_data_root("bt139-noreload");

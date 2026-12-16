@@ -420,7 +420,8 @@ fn parse_yyyymmdd_date(s: &str) -> Option<NaiveDate> {
 }
 
 fn collection_paused(root: &str, automatic: bool) -> bool {
-    collection_gate::is_shutting_down(root) || automatic && collection_gate::paused(root)
+    collection_gate::is_shutting_down(root)
+        || automatic && collection_gate::automatic_collection_paused(root)
 }
 
 // A scheduled collector owns its writer through persistence, but a drain

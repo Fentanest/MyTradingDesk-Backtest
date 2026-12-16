@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { INGESTION_TIMEFRAMES, SUMMARY_POLL_INTERVAL_MS, collectorStatusSummary, expectedEvidencePresentation, formatTxIdDisplay, summaryShowsPaused } from "./ingestion-controls";
+import { INGESTION_TIMEFRAMES, SUMMARY_POLL_INTERVAL_MS, autoBasisReimportMaintenanceText, collectorStatusSummary, expectedEvidencePresentation, formatKstTimestamp, formatTxIdDisplay, summaryShowsPaused } from "./ingestion-controls";
 
 const idle = { hasToken: true, busy: false };
 const evidence = (over: Record<string, unknown> = {}) => ({ coverage_complete: false, coverage_state: "incomplete", reason: null, validation: "not_performed", ...over });
@@ -44,3 +44,15 @@ test("수집기 요약: 무토큰·정상·일시정지·재개 가능 조건", 
 });
 
 test("요약에 일시 정지 표식이 없으면 대체 안내를 쓰지 않는다", () => assert.equal(summaryShowsPaused(null), false));
+
+test("BT165 자동 다시 받기 적용 대기 문구는 절대 시각 기반으로 안정적이고 다음 창 시각을 보인다", () => {
+  assert.equal(formatKstTimestamp("2026-12-16T03:00:00Z"), "2026-12-16 12:00:00 KST");
+  const waiting = { status: "ok" as const, value: { phase: "waiting" as const, since: "2026-12-16T03:00:00Z", reason: "auto_basis_reimport" as const, targets: 2, next_window_at: null } };
+  const first = autoBasisReimportMaintenanceText(waiting, Date.parse("2026-12-16T03:04:01Z"));
+  const second = autoBasisReimportMaintenanceText(waiting, Date.parse("2026-12-16T03:04:59Z"));
+  assert.deepEqual(first, second, "same minute values render identically");
+  assert.equal(first?.headline, "자동 다시 받기 적용을 위해 새 수집 시작 대기 중 — 4분째(2026-12-16 12:00:00 KST), 대상 2건");
+  const deferred = autoBasisReimportMaintenanceText({ status: "ok", value: { phase: "deferred", since: "2026-12-16T10:30:00Z", reason: "auto_basis_reimport", targets: 2, next_window_at: "2026-12-16T12:00:00Z" } }, Date.parse("2026-12-16T10:35:00Z"));
+  assert.equal(deferred?.detail, "다음 창 가능 시각: 2026-12-16 21:00:00 KST");
+  assert.equal(autoBasisReimportMaintenanceText({ status: "ok", value: null }, 0), null);
+});

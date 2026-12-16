@@ -35,7 +35,7 @@ import {
 import { formatOperatorError, issueOperatorChallenge } from "@/lib/api/system-status";
 import { collectSymbolMaster } from "@/lib/api/symbols";
 import { collectorAction, getCollectors, type Collectors } from "@/lib/api/candle-reimport";
-import { EXPECTED_AUTO_REFRESH_INTERVAL_MS, INGESTION_TIMEFRAMES, SUMMARY_POLL_INTERVAL_MS, expectedEvidencePresentation, formatTxIdDisplay, summaryShowsPaused } from "@/lib/api/ingestion-controls";
+import { EXPECTED_AUTO_REFRESH_INTERVAL_MS, INGESTION_TIMEFRAMES, SUMMARY_POLL_INTERVAL_MS, autoBasisReimportMaintenanceText, expectedEvidencePresentation, formatTxIdDisplay, summaryShowsPaused } from "@/lib/api/ingestion-controls";
 import { CollectorControlBar } from "./CollectorControlBar";
 import { IngestionObservationCards } from "./IngestionObservationCards";
 import { TimeframeProgressTable } from "./TimeframeProgressTable";
@@ -318,6 +318,7 @@ export function CandleIngestionPanel() {
   const tile = (name: string, value: unknown, tone?: string) => <div className="ds-stat"><div className="ds-stat-label">{name}</div><div className="ds-stat-value" style={tone ? { color: tone } : undefined}>{typeof value === "number" ? value.toLocaleString("ko-KR") : "—"}</div></div>;
   const sectionStyle = { padding: 16, marginTop: 14, display: "flex", flexDirection: "column", gap: 12 } as const;
   const tableStyle = { width: "100%", tableLayout: "fixed", overflowWrap: "anywhere" } as const;
+  const maintenanceNotice = autoBasisReimportMaintenanceText(status?.autoBasisReimportMaintenance, clock || Date.now());
   return (
       <div style={{ width: "100%", maxWidth: 1500, margin: "0 auto", padding: "clamp(12px, 3vw, 24px)" }}>
         <style>{".ing-table td, .ing-table th { white-space: normal; }"}</style>
@@ -332,6 +333,11 @@ export function CandleIngestionPanel() {
         {error ? <div className="ds-card ds-negative" role="alert" style={{ padding: 12, marginBottom: 14 }}>{error}</div> : null}
 
         <IngestionObservationCards observations={status} freshness={observationFreshness} />
+
+        {maintenanceNotice ? <section className="ds-card" style={sectionStyle} role="status">
+          <p style={secondary}>{maintenanceNotice.headline}</p>
+          {maintenanceNotice.detail ? <p className="ds-muted" style={secondary}>{maintenanceNotice.detail}</p> : null}
+        </section> : null}
 
         <BasisChangePanel observations={status} />
 

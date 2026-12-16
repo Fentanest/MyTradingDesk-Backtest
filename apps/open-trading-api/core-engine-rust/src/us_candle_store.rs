@@ -3985,7 +3985,7 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
         }
         yield_to_regular_update(&state.data_root, "backfill").await;
         if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
-        if crate::candle_store::collection_gate::paused(&state.data_root) { progress.stopped_because="collectors_paused".into(); break 'outer; }
+        if crate::candle_store::collection_gate::automatic_collection_paused(&state.data_root) { progress.stopped_because="collectors_paused".into(); break 'outer; }
         // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지 않는다 —
         // 다시 추가하면 같은 키·재개 커서로 이어 받는다.
         if if minute {
@@ -6179,7 +6179,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                     &executor, &mut budget, &policy).await?;
             }
             if st.next_leg >= minute_start && st.stopped_because.is_empty()
-                && !shutdown_gate::paused(&state.data_root) && !shutdown_gate::is_shutting_down(&state.data_root)
+                && !shutdown_gate::automatic_collection_paused(&state.data_root) && !shutdown_gate::is_shutting_down(&state.data_root)
             {
                 period_completion::run_campaign(&state, max_calls).await?;
                 if checked_update_state(&state.data_root, true)?.resume_pending {
@@ -6573,7 +6573,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
             if limited && available <= 0 {
                 break;
             }
-            if shutdown_gate::is_shutting_down(&state.data_root) || shutdown_gate::paused(&state.data_root) {
+            if shutdown_gate::is_shutting_down(&state.data_root) || shutdown_gate::automatic_collection_paused(&state.data_root) {
                 stop = true;
                 break;
             }
@@ -7449,7 +7449,7 @@ async fn run_deepen(
         }
         yield_to_regular_update(&state.data_root, "deepen").await;
         if shutdown_gate::is_shutting_down(&state.data_root) { break 'outer; }
-        if crate::candle_store::collection_gate::paused(&state.data_root) {
+        if crate::candle_store::collection_gate::automatic_collection_paused(&state.data_root) {
             progress.stopped_because = "collectors_paused".into();
             break 'outer;
         }
@@ -7875,7 +7875,7 @@ fn daily_retry_tick(
     // Paused is a durable admission latch. Do not read the large state files,
     // do not consume the pending request and do not start any worker. Unlike
     // maintenance, a paused collector must not be treated as a transient lock.
-    if shutdown_gate::paused(&state.data_root) {
+    if shutdown_gate::automatic_collection_paused(&state.data_root) {
         return !shutdown_gate::is_shutting_down(&state.data_root)
             && (update_enabled || DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
     }

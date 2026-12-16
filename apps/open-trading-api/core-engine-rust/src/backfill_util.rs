@@ -127,7 +127,7 @@ pub(crate) async fn yield_to_regular_update(lane: &str, root: &str, what: &str) 
         ended.as_mut().enable();
         if !regular_update_active(lane, root)
             || collection_gate::is_shutting_down(root)
-            || collection_gate::paused(root)
+            || collection_gate::automatic_collection_paused(root)
         {
             break;
         }

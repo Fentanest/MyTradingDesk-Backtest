@@ -3,12 +3,42 @@
  * 시장 전용 복제 없이 국장·미장 공용으로 쓴다. 15초 신선도 계약(N7-§9-O)은
  * ingestion-observability.ts·n7s9-lrh.ts 가 소유하며 여기서 완화하지 않는다.
  */
-import { coordinateStateLabel, type ObservationView } from "./ingestion-observability";
+import { coordinateStateLabel, type DecodedAutoBasisReimportMaintenance, type ObservationView } from "./ingestion-observability";
 
 export const INGESTION_TIMEFRAMES = ["D", "W", "M", "Y", "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"] as const;
 /** 15초 신선도 창(`projection_age_ms + elapsed > 15_000`)보다 충분히 짧아야 한다. */
 export const SUMMARY_POLL_INTERVAL_MS = 5_000;
 export const EXPECTED_AUTO_REFRESH_INTERVAL_MS = 10_000;
+
+/** BT #165: absolute-time maintenance notice. Same input values render the same
+ *  string (minute granularity), so 5-second polling does not flicker. */
+export function formatKstTimestamp(iso: string): string {
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return iso;
+  const kst = new Date(parsed + 9 * 3600_000);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${kst.getUTCFullYear()}-${pad(kst.getUTCMonth() + 1)}-${pad(kst.getUTCDate())} ${pad(kst.getUTCHours())}:${pad(kst.getUTCMinutes())}:${pad(kst.getUTCSeconds())} KST`;
+}
+export function autoBasisReimportMaintenanceText(
+  decoded: DecodedAutoBasisReimportMaintenance | null | undefined,
+  nowMs: number,
+): { headline: string; detail: string | null } | null {
+  if (!decoded || decoded.status !== "ok" || decoded.value === null) return null;
+  const value = decoded.value;
+  const since = Date.parse(value.since);
+  const minutes = Number.isFinite(since) ? Math.max(0, Math.floor((nowMs - since) / 60_000)) : 0;
+  const sinceText = formatKstTimestamp(value.since);
+  if (value.phase === "deferred") {
+    return {
+      headline: `자동 다시 받기 적용 창 대기 중 — ${minutes}분째(${sinceText}), 대상 ${value.targets}건`,
+      detail: value.next_window_at ? `다음 창 가능 시각: ${formatKstTimestamp(value.next_window_at)}` : null,
+    };
+  }
+  return {
+    headline: `자동 다시 받기 적용을 위해 새 수집 시작 대기 중 — ${minutes}분째(${sinceText}), 대상 ${value.targets}건`,
+    detail: value.next_window_at ? `다음 창 가능 시각: ${formatKstTimestamp(value.next_window_at)}` : null,
+  };
+}
 
 export type CollectorState = { paused: boolean; drained: boolean };
 export type CollectorSummary = { label: string; tone: "up" | "down" | "muted"; canResume: boolean; canDrain: boolean; pausedBanner: string | null };

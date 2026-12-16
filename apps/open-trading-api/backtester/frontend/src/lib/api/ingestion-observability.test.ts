@@ -503,6 +503,26 @@ test("FRESH-INSTALL detail gate skips only while loading or checkpoint-absent", 
   assert.equal(ownerDetailGate(ioError, fresh, "kr_incremental"), "ready");
 });
 
+test("BT165 auto_basis_reimport_maintenance decode is additive and rejects malformed values", () => {
+  const valid = { phase: "waiting", since: "2026-12-16T03:00:00Z", reason: "auto_basis_reimport", targets: 3, next_window_at: null };
+  const decoded = decodeIngestionObservability({ ...envelope(), auto_basis_reimport_maintenance: valid });
+  assert.equal(decoded.autoBasisReimportMaintenance?.status, "ok");
+  if (decoded.autoBasisReimportMaintenance?.status === "ok") assert.equal(decoded.autoBasisReimportMaintenance.value?.targets, 3);
+  const cleared = decodeIngestionObservability({ ...envelope(), auto_basis_reimport_maintenance: null });
+  assert.equal(cleared.autoBasisReimportMaintenance?.status, "ok");
+  if (cleared.autoBasisReimportMaintenance?.status === "ok") assert.equal(cleared.autoBasisReimportMaintenance.value, null);
+  for (const bad of [
+    { ...valid, phase: "guessed" },
+    { ...valid, since: "bad" },
+    { ...valid, reason: "other" },
+    { ...valid, targets: -1 },
+    { ...valid, next_window_at: "bad" },
+    { phase: "waiting", since: "2026-12-16T03:00:00Z", reason: "auto_basis_reimport", targets: 1 },
+  ]) {
+    assert.equal(decodeIngestionObservability({ ...envelope(), auto_basis_reimport_maintenance: bad }).autoBasisReimportMaintenance?.status, "protocol_error");
+  }
+});
+
 test("BT150 basis_changes decode is additive and rejects malformed rows", () => {
   const item = { market: "kr", venue: "krx", symbol: "005930", period: "D", detected_at: "2026-12-15T01:00:00Z", issue_kind: "kis_scale_mismatch", reference_bucket: "2026-12-12", ratio: 0.5, receiving: false };
   const payload = { ...envelope(), basis_changes: { schema_version: 1, total: 1, truncated: false, items: [item] } };
