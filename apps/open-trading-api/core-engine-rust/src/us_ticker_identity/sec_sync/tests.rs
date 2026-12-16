@@ -3900,3 +3900,216 @@ async fn bt167_4a_nyse_arca_maps_to_ams_and_protects_active_arca_listings_while_
     let cbou = map.records().iter().find(|r| r.symbol == "CBOU").unwrap();
     assert_eq!(cbou.valid_to, None, "Cboe BZX must stay unmapped");
 }
+
+#[tokio::test]
+async fn bt167_m1_m4_404_consumes_doc_budget_and_429_preserves_all_three_queues() {
+    use super::super::identity_map::IdentityRecord;
+    use axum::{extract::Path as AxumPath, http::StatusCode as AxumStatus};
+    use std::sync::{Arc, Mutex};
+
+    let _env = SEC_ENV.lock().await;
+    configure_env(Some(TEST_UA));
+    env::set_var("SEC_REQUEST_MIN_INTERVAL_SECONDS", "1.0");
+
+    let d = NaiveDate::from_ymd_opt(2024, 5, 1).unwrap();
+    let mk = |cik: &str, form: &str, days: i64, acc: &str, doc: &str| SubmissionFilingCandidate {
+        cik: cik.into(),
+        form: form.into(),
+        filing_date: d + chrono::Duration::days(days),
+        accession_number: acc.into(),
+        primary_document: doc.into(),
+        primary_doc_description: String::new(),
+    };
+
+    // Part 1 (m1): HTTP 404 counts against doc_budget so consecutive missing archives
+    // cannot exceed doc_budget=2 (1st=404, 2nd=200 -> 3rd remains pending, 0 HTTP for 3rd).
+    {
+        let temp = TempRoot::new();
+        let root = temp.0.to_str().unwrap();
+        coords::initialize_by_id_layout(root, "generation-1").unwrap();
+        let identity_dir = coords::identity_dir(root);
+        let store = IdentityMapStore::new(&identity_dir);
+        for (sym, cik) in [
+            ("F404A", "0009810001"),
+            ("F404B", "0009810002"),
+            ("F404C", "0009810003"),
+        ] {
+            store
+                .register(IdentityRecord::new(sym, "NAS", Some(cik), None, None, 1).unwrap())
+                .unwrap();
+        }
+        write_snapshot_for_active_listings(&identity_dir, &[]);
+        let state = SecSubmissionsState {
+            schema_version: 2,
+            bulk_imported_at_utc: Some(Utc::now()),
+            historical_bulk_scanned_at_utc: Some(Utc::now()),
+            pending_candidates: vec![
+                mk("0009810001", "25-NSE", 3, "0001354457-24-000801", "primary_doc.xml"),
+                mk("0009810002", "25-NSE", 2, "0001354457-24-000802", "primary_doc.xml"),
+                mk("0009810003", "25-NSE", 1, "0001354457-24-000803", "primary_doc.xml"),
+            ],
+            ..SecSubmissionsState::default()
+        };
+        state.save(&identity_dir, None).unwrap();
+
+        let invoked = Arc::new(Mutex::new(Vec::new()));
+        let arch_handler = {
+            let invoked = invoked.clone();
+            move |AxumPath((cik, _acc, _doc)): AxumPath<(String, String, String)>| {
+                let invoked = invoked.clone();
+                async move {
+                    invoked.lock().unwrap().push(cik.clone());
+                    match cik.as_str() {
+                        "9810001" => (AxumStatus::NOT_FOUND, Vec::new()),
+                        "9810002" => (
+                            AxumStatus::OK,
+                            form25_xml_payload("0009810002", "Nasdaq Stock Market LLC", "Common Stock"),
+                        ),
+                        _ => (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new()),
+                    }
+                }
+            }
+        };
+        let app = Router::new()
+            .route(
+                "/bulk/submissions.zip",
+                get(|| async { (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new()) }),
+            )
+            .route(
+                "/submissions/:file",
+                get(|| async { (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new()) }),
+            )
+            .route("/archives/:cik/:acc/:doc", get(arch_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let opts = SecSubmissionsSyncOptions {
+            enable_bulk: false,
+            incremental_cik_budget: 0,
+            doc_budget: 2,
+            historical_doc_budget: 2,
+        };
+        let report = sync_submissions_and_apply_from(
+            &temp.0,
+            &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+            &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+            &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+            opts,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(report.documents_not_found, 1);
+        assert_eq!(report.documents_inspected, 1);
+        assert_eq!(report.form25_verified, 1);
+        assert_eq!(*invoked.lock().unwrap(), vec!["9810001", "9810002"]);
+        let saved = SecSubmissionsState::load_or_default(&identity_dir);
+        assert_eq!(saved.pending_candidates.len(), 1);
+        assert_eq!(saved.pending_candidates[0].cik, "0009810003");
+    }
+
+    // Part 2 (m4): Mid-loop HTTP 429 while ALL THREE queues (high_priority, historical,
+    // provisional_cert_or_8a) have remaining candidates preserves EVERY candidate and
+    // its historical metadata without loss.
+    {
+        let temp = TempRoot::new();
+        let root = temp.0.to_str().unwrap();
+        coords::initialize_by_id_layout(root, "generation-1").unwrap();
+        let identity_dir = coords::identity_dir(root);
+        let store = IdentityMapStore::new(&identity_dir);
+        for (sym, cik) in [
+            ("HQ1", "0009820001"),
+            ("HQ2", "0009820002"),
+            ("PQ1", "0009820011"),
+            ("PQ2", "0009820012"),
+        ] {
+            store
+                .register(IdentityRecord::new(sym, "NAS", Some(cik), None, None, 1).unwrap())
+                .unwrap();
+        }
+        write_snapshot_for_active_listings(&identity_dir, &[]);
+        let mut hist_meta = BTreeMap::new();
+        for cik in ["0009820021", "0009820022"] {
+            hist_meta.insert(cik.to_owned(), HistoricalCikMeta::default());
+        }
+        let state = SecSubmissionsState {
+            schema_version: 2,
+            bulk_imported_at_utc: Some(Utc::now()),
+            historical_bulk_scanned_at_utc: Some(Utc::now()),
+            pending_candidates: vec![
+                // high_priority (2 items; first triggers 429)
+                mk("0009820001", "25-NSE", 2, "0001354457-24-000901", "primary_doc.xml"),
+                mk("0009820002", "25-NSE", 1, "0001354457-24-000902", "primary_doc.xml"),
+                // historical (2 items)
+                mk("0009820021", "25-NSE", 2, "0001354457-24-000903", "primary_doc.xml"),
+                mk("0009820022", "25-NSE", 1, "0001354457-24-000904", "primary_doc.xml"),
+                // provisional_cert_or_8a (2 items)
+                mk("0009820011", "8-A12B", 1, "0009820011-24-000905", "8a.htm"),
+                mk("0009820012", "8-A12B", 2, "0009820012-24-000906", "8a.htm"),
+            ],
+            historical_cik_meta: hist_meta,
+            ..SecSubmissionsState::default()
+        };
+        state.save(&identity_dir, None).unwrap();
+
+        let app = Router::new()
+            .route(
+                "/bulk/submissions.zip",
+                get(|| async { (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new()) }),
+            )
+            .route(
+                "/submissions/:file",
+                get(|| async { (AxumStatus::INTERNAL_SERVER_ERROR, Vec::new()) }),
+            )
+            .route(
+                "/archives/:cik/:acc/:doc",
+                get(|| async { (AxumStatus::TOO_MANY_REQUESTS, Vec::new()) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let opts = SecSubmissionsSyncOptions {
+            enable_bulk: false,
+            incremental_cik_budget: 0,
+            doc_budget: 10,
+            historical_doc_budget: 2,
+        };
+        let err = sync_submissions_and_apply_from(
+            &temp.0,
+            &Url::parse(&format!("http://{addr}/bulk/submissions.zip")).unwrap(),
+            &Url::parse(&format!("http://{addr}/submissions/")).unwrap(),
+            &Url::parse(&format!("http://{addr}/archives/")).unwrap(),
+            opts,
+        )
+        .await
+        .expect_err("429 must propagate after preserving all 3 queues");
+        server.abort();
+        assert!(err.to_string().contains("429"), "unexpected err: {err:#}");
+
+        let saved = SecSubmissionsState::load_or_default(&identity_dir);
+        let saved_ciks: BTreeSet<String> = saved
+            .pending_candidates
+            .iter()
+            .map(|c| c.cik.clone())
+            .collect();
+        assert_eq!(
+            saved_ciks,
+            BTreeSet::from([
+                "0009820001".to_owned(),
+                "0009820002".to_owned(),
+                "0009820011".to_owned(),
+                "0009820012".to_owned(),
+                "0009820021".to_owned(),
+                "0009820022".to_owned(),
+            ]),
+            "all 6 candidates across high/historical/provisional queues must survive 429"
+        );
+        assert!(saved.historical_cik_meta.contains_key("0009820021"));
+        assert!(saved.historical_cik_meta.contains_key("0009820022"));
+    }
+}

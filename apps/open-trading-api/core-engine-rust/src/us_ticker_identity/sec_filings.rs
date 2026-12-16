@@ -135,12 +135,14 @@ pub(crate) fn accession_submitter_cik(accession_number: &str) -> Option<&str> {
     (prefix.len() == 10 && prefix.bytes().all(|b| b.is_ascii_digit())).then_some(prefix)
 }
 
-/// SEC EDGAR indexes every exchange-filed Form `25-NSE` under BOTH the issuer's
-/// CIK and the submitting exchange's own CIK. In the exchange's own submissions
-/// feed, the accession submitter prefix equals the feed's CIK (`25-NSE` is
-/// exclusively filed by a National Securities Exchange; issuer-filed voluntary
-/// delistings use Form `25`). Those exchange self-indexed copies always fail
-/// `CikMismatch` and must be excluded locally.
+/// SEC EDGAR indexes exchange-filed Form `25-NSE` under BOTH the issuer's CIK
+/// and the submitting exchange's own CIK. In the exchange's own submissions
+/// feed, the 10-digit accession submitter prefix equals the feed's CIK.
+/// Skipping `form == "25-NSE"` entries whose submitter prefix equals `cand.cik`
+/// drops exchange self-indexed copies locally while leaving issuer-filed Form
+/// `25` untouched. Structurally, the only edge case this skips is a rare
+/// filing where submitter CIK == issuer CIK on `25-NSE`, which fails closed
+/// (omits `valid_to`, never produces a false delisting).
 pub(crate) fn is_exchange_self_indexed_25_nse(cand: &SubmissionFilingCandidate) -> bool {
     cand.form == "25-NSE" && accession_submitter_cik(&cand.accession_number) == Some(cand.cik.as_str())
 }
@@ -1437,11 +1439,63 @@ fn is_primary_equity_cover(cover: &str) -> bool {
     PRIMARY_EQUITY_MARKERS.iter().any(|m| lower.contains(m))
 }
 
+/// Collect every distinct canonical exchange (`NAS` / `AMS` / `NYS`) explicitly
+/// referenced in a free-text sentence. Unlike `map_filing_exchange` (which
+/// classifies a single exchange entity name), this detects mixed-exchange
+/// transfer sentences (e.g., `"cease on Nasdaq and commence on NYSE Arca"`) so
+/// `extract_explicit_first_trading_date` fails closed instead of attributing a
+/// transfer date to the first matching venue.
+fn mapped_exchanges_in_text(text: &str) -> BTreeSet<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let mut found = BTreeSet::new();
+    if lower.is_empty() {
+        return found;
+    }
+    if lower.contains("nasdaq") {
+        found.insert("NAS");
+    }
+    if lower.contains("nyse american")
+        || lower.contains("nyse mkt")
+        || lower.contains("nyse arca")
+        || contains_ascii_word(&lower, "arca")
+        || lower.contains("american stock exchange")
+        || contains_ascii_word(&lower, "amex")
+    {
+        found.insert("AMS");
+    }
+    // Strip compound "nyse <other>" venue names before checking standalone
+    // "nyse" so "NYSE Arca" / "NYSE American" / "NYSE Texas" never also match NYS.
+    let mut nyse_scrubbed = lower;
+    for compound in [
+        "nyse american",
+        "nyse mkt",
+        "nyse arca",
+        "nyse chicago",
+        "nyse texas",
+        "nyse national",
+    ] {
+        if nyse_scrubbed.contains(compound) {
+            nyse_scrubbed = nyse_scrubbed.replace(compound, " ");
+        }
+    }
+    if contains_ascii_word(&nyse_scrubbed, "nyse")
+        || nyse_scrubbed.contains("new york stock exchange")
+    {
+        found.insert("NYS");
+    }
+    found
+}
+
 fn mentions_unmapped_exchange(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     contains_ascii_word(&lower, "cboe")
         || contains_ascii_word(&lower, "bats")
         || contains_ascii_word(&lower, "iex")
+        || contains_ascii_word(&lower, "txse")
+        || contains_ascii_word(&lower, "memx")
+        || lower.contains("nyse chicago")
+        || lower.contains("nyse texas")
+        || lower.contains("nyse national")
         || contains_ascii_word(&lower, "otc")
         || lower.contains("over-the-counter")
 }
@@ -1554,10 +1608,12 @@ pub(crate) fn extract_explicit_first_trading_date(
             if mentions_unmapped_exchange(sentence) {
                 return Err(FirstTradingDateSkip::ExchangeMismatch);
             }
-            found.insert(date);
-            if let Some(ex) = map_filing_exchange(sentence) {
-                matched_exchanges.insert(ex);
+            let sentence_exchanges = mapped_exchanges_in_text(sentence);
+            if sentence_exchanges.len() > 1 {
+                return Err(FirstTradingDateSkip::ExchangeMismatch);
             }
+            found.insert(date);
+            matched_exchanges.extend(sentence_exchanges);
         }
     }
 
@@ -1577,11 +1633,10 @@ pub(crate) fn extract_explicit_first_trading_date(
     if date < min_date || date > max_date {
         return Err(FirstTradingDateSkip::OutOfFilingWindow);
     }
-    let detected_exchange = if matched_exchanges.len() == 1 {
-        matched_exchanges.into_iter().next()
-    } else {
-        None
-    };
+    if matched_exchanges.len() > 1 {
+        return Err(FirstTradingDateSkip::ExchangeMismatch);
+    }
+    let detected_exchange = matched_exchanges.into_iter().next();
     if let (Some(exp), Some(det)) = (expected_exchange, detected_exchange) {
         if exp != det {
             return Err(FirstTradingDateSkip::ExchangeMismatch);
@@ -2611,7 +2666,7 @@ mod tests {
             primary_document: doc.into(),
             primary_doc_description: String::new(),
         };
-        // Exchange self-indexed 25-NSE (all 8 real SEC national exchange CIKs) -> true.
+        // Representative SEC exchange CIKs self-indexed on 25-NSE -> true.
         for exch_cik in [
             "0000876661",
             "0001354457",
@@ -2911,6 +2966,56 @@ mod tests {
                 filing,
                 Some("CBOEX"),
                 Some("AMS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        // Audit M1 counterexample: mixed-exchange transfer sentence mentioning BOTH
+        // Nasdaq and NYSE Arca must fail closed for BOTH expected_exchange=NAS and AMS
+        // so an Arca listing start date is never attributed to a prior Nasdaq record.
+        let mixed_nas_arca = b"<html><body>Common Stock (XFER) trading on The Nasdaq Stock Market will cease and trading will commence on NYSE Arca on June 12, 2026.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "mixed-nas-arca-8a12b.htm",
+                mixed_nas_arca,
+                filing,
+                Some("XFER"),
+                Some("NAS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "mixed-nas-arca-8a12b.htm",
+                mixed_nas_arca,
+                filing,
+                Some("XFER"),
+                Some("AMS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        let mixed_nyse_nas = b"<html><body>Common Stock (XFER) will commence trading on The Nasdaq Stock Market after transferring from the New York Stock Exchange on June 12, 2026.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "mixed-nyse-nas-8a12b.htm",
+                mixed_nyse_nas,
+                filing,
+                Some("XFER"),
+                Some("NAS"),
+                true,
+            ),
+            Err(FirstTradingDateSkip::ExchangeMismatch)
+        );
+        let nyse_texas_html = b"<html><body>Common Stock (TXFX) will commence trading on NYSE Texas on June 12, 2026.</body></html>";
+        assert_eq!(
+            extract_explicit_first_trading_date(
+                "texas-8a12b.htm",
+                nyse_texas_html,
+                filing,
+                Some("TXFX"),
+                Some("NYS"),
                 true,
             ),
             Err(FirstTradingDateSkip::ExchangeMismatch)

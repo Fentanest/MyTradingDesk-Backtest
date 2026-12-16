@@ -2060,6 +2060,9 @@ pub(crate) async fn sync_submissions_and_apply_from(
     // 4. Bidirectional rollover: if `historical_doc_budget > 0` and budget
     //    remains after non-conflicted CERT/8-A12B is exhausted, remaining
     //    slots roll over to Tier 2.
+    // Archive HTTP attempts (both 200 and 404) consume `doc_budget` (and
+    // `historical_doc_budget` for Tier 2) so consecutive missing archives
+    // cannot cause unbounded HTTP traffic in a single cycle.
     // Pre-rejected (active, transfer, unknown CIK, exchange self-indexed
     // 25-NSE, non-XML Form 25) and deferred Form 25 documents never consume
     // `doc_budget`.
