@@ -69,6 +69,8 @@ impl View {
                     | "started_at"
                     | "finished_at"
                     | "retry_pending"
+                    | "breaker_retry_count"
+                    | "breaker_next_retry_at"
                     | "execution_settled"
                     | "coverage_complete"
                     | "done"

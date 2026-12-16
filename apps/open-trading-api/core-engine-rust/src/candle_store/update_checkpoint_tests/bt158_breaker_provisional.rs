@@ -1,0 +1,571 @@
+//! BT #158: provisional daily rows are revisited at the settlement boundary,
+//! and transient errors stay coordinate-local while real breakers auto-retry.
+use super::super::{kis_pages, merge_write_kis};
+use super::*;
+
+fn utc(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw)
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+#[derive(Clone, Default)]
+struct NoopFork {
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl UpdateExecutor for NoopFork {
+    fn fork(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+    fn fixture_keys(&self) -> usize {
+        4
+    }
+    fn target_row_stored(&self, _: &str, _: &UpdateTask, _: &str) -> bool {
+        true
+    }
+    fn execute<'a>(
+        &'a mut self,
+        task: &'a UpdateTask,
+        _provider: UpdateProvider,
+        _target_date: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = std::result::Result<
+                        UpdateProviderSuccess,
+                        UpdateAttemptError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(task.key.clone());
+            Ok(UpdateProviderSuccess::Complete {
+                rows: 1,
+                proof_ids: vec![task.code.clone()],
+            })
+        })
+    }
+}
+
+#[derive(Clone)]
+struct KisFork {
+    state: Arc<EngineState>,
+    now: DateTime<Utc>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl UpdateExecutor for KisFork {
+    fn fork(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+    fn fixture_keys(&self) -> usize {
+        4
+    }
+    fn execute<'a>(
+        &'a mut self,
+        _task: &'a UpdateTask,
+        _provider: UpdateProvider,
+        _target_date: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = std::result::Result<
+                        UpdateProviderSuccess,
+                        UpdateAttemptError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async {
+            Err(UpdateAttemptError {
+                kind: UpdateErrorKind::Deterministic,
+                error_class: "provider_response_invalid".into(),
+                message: "fixture uses execute_kis".into(),
+                retry_after_secs: None,
+                proof_ids: vec![],
+                basis_change: None,
+            })
+        })
+    }
+    fn execute_kis<'a>(
+        &'a mut self,
+        task: &'a UpdateTask,
+        target: &'a str,
+        progress: &'a mut UpdateProgress,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = std::result::Result<
+                        UpdateProviderSuccess,
+                        UpdateAttemptError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.calls.lock().unwrap().push(task.key.clone());
+        Box::pin(async move {
+            kis_pages::collect(&self.state, task, target, self.now, progress, true)
+                .await
+                .map_err(|error| classify_attempt_error(UpdateProvider::Kis, error))
+        })
+    }
+}
+
+struct DynamicGateway {
+    url: String,
+    seen: Arc<Mutex<Vec<String>>>,
+    close: Arc<Mutex<f64>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn dynamic_gateway(close: f64, dates: Vec<String>) -> DynamicGateway {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let close_state = Arc::new(Mutex::new(close));
+    let handler_seen = seen.clone();
+    let handler_close = close_state.clone();
+    let app = axum::Router::new().route(
+        "/internal/candle-ingestion/domestic-equity/:code",
+        axum::routing::get(
+            move |axum::extract::Path(code): axum::extract::Path<String>,
+                  axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
+                let seen = handler_seen.clone();
+                let close_state = handler_close.clone();
+                let dates = dates.clone();
+                async move {
+                    seen.lock().unwrap().push(code);
+                    let close = *close_state.lock().unwrap();
+                    let from = query.get("from").cloned().unwrap_or_default();
+                    let to = query.get("to").cloned().unwrap_or_default();
+                    let rows: Vec<_> = dates
+                        .iter()
+                        .filter(|d| **d >= from && **d <= to)
+                        .rev()
+                        .map(|d| {
+                            serde_json::json!({
+                                "stck_bsop_date": d,
+                                "stck_oprc": close.to_string(),
+                                "stck_hgpr": (close + 1.0).to_string(),
+                                "stck_lwpr": (close - 1.0).to_string(),
+                                "stck_clpr": close.to_string(),
+                                "acml_vol": "10"
+                            })
+                        })
+                        .collect();
+                    let raw = serde_json::json!({
+                        "rt_cd": "0",
+                        "msg_cd": "MCA00000",
+                        "msg1": "ok",
+                        "output2": rows
+                    })
+                    .to_string();
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "request": query,
+                            "response_sha256": crate::candle_csv::sha(raw.as_bytes()),
+                            "raw_response": raw,
+                        })),
+                    )
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    DynamicGateway {
+        url,
+        seen,
+        close: close_state,
+        server,
+    }
+}
+
+async fn seed_kis_daily_row(
+    root: &str,
+    code: &str,
+    date: &str,
+    close: f64,
+    response_at: &str,
+) {
+    let ts = NaiveDate::parse_from_str(date, "%Y%m%d")
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    let candle = Candle::new(ts, close, close + 1.0, close - 1.0, close, 10.0);
+    let raw = serde_json::json!({
+        "rt_cd": "0",
+        "output2": [{
+            "stck_bsop_date": date,
+            "stck_oprc": close.to_string(),
+            "stck_hgpr": (close + 1.0).to_string(),
+            "stck_lwpr": (close - 1.0).to_string(),
+            "stck_clpr": close.to_string(),
+            "acml_vol": "10"
+        }]
+    })
+    .to_string();
+    crate::candle_provenance::scope(async {
+        crate::candle_provenance::capture(crate::candle_ingestion::ProviderProof {
+            provider: "kis".into(),
+            endpoint_tr: "FHKST03010100".into(),
+            response_at: response_at.into(),
+            raw_response: raw.clone(),
+            response_hash: crate::candle_csv::sha(raw.as_bytes()),
+            http_status: 200,
+            ..Default::default()
+        });
+        merge_write_kis(root, "krx", "D", code, &[candle])
+            .await
+            .unwrap();
+    })
+    .await;
+}
+
+async fn prepare_campaign_checkpoint(root: &str, code: &str) {
+    let mut noop = NoopFork::default();
+    let progress = run_update_with_executor(
+        root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        utc("2026-12-15T06:08:00Z"), // 15:08 KST
+        fixture_timing(),
+        &mut noop,
+    )
+    .await
+    .unwrap();
+    assert_eq!(progress.target_date, "2026-12-15");
+    assert!(progress
+        .coordinates
+        .values()
+        .any(|state| state.symbol == code));
+    let mut running = parallel_update::load(root).unwrap();
+    running.running = true;
+    running.stopped_because.clear();
+    running.finished_at = None;
+    save_update_progress(root, &running).unwrap();
+}
+
+async fn resume_at_settlement(
+    root: &str,
+    gateway: &str,
+    code: &str,
+) -> (UpdateProgress, Vec<String>) {
+    let state = fixture_engine_with_gateway(root, None, gateway);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut executor = KisFork {
+        state: state.clone(),
+        now: utc("2026-12-15T11:15:00Z"), // 20:15 KST
+        calls: calls.clone(),
+    };
+    let mut admitted = false;
+    let progress = run_update_admitted(
+        root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        utc("2026-12-15T11:15:00Z"),
+        fixture_timing(),
+        &mut executor,
+        &mut admitted,
+        Some(NaiveDate::from_ymd_opt(2026, 12, 15).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert!(progress
+        .coordinates
+        .values()
+        .any(|state| state.symbol == code));
+    let called = calls.lock().unwrap().clone();
+    (progress, called)
+}
+
+#[tokio::test]
+async fn settlement_resume_revisits_provisional_daily_coordinate_and_replaces_it() {
+    let root_dir = temp_data_root("bt158-provisional");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    seed_kis_daily_row(
+        &root,
+        "000001",
+        "20261215",
+        100.0,
+        "2026-12-15T06:08:00Z", // observation before 20:10 -> provisional
+    )
+    .await;
+    prepare_campaign_checkpoint(&root, "000001").await;
+    let before = read_candles(&root, "krx", "D", "000001");
+    assert_eq!(before.last().unwrap().close, 100.0);
+
+    let gateway = dynamic_gateway(105.0, vec!["20261215".into()]).await;
+    let (progress, called) = resume_at_settlement(&root, &gateway.url, "000001").await;
+    assert!(
+        called.iter().any(|key| key == "krx:000001:D"),
+        "{called:?}"
+    );
+    assert!(
+        progress
+            .coordinates
+            .values()
+            .any(|state| state.symbol == "000001"
+                && state.coverage_state == UpdateCoverageState::CompleteKis),
+        "{:?}",
+        progress.coordinates
+    );
+    let after = read_candles(&root, "krx", "D", "000001");
+    assert_eq!(after.last().unwrap().close, 105.0);
+    gateway.server.abort();
+}
+
+#[tokio::test]
+async fn settlement_resume_does_not_revisit_confirmed_daily_coordinate() {
+    let root_dir = temp_data_root("bt158-confirmed");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    seed_kis_daily_row(
+        &root,
+        "000001",
+        "20261215",
+        100.0,
+        "2026-12-16T11:10:00Z", // next-day 20:10 confirmation
+    )
+    .await;
+    prepare_campaign_checkpoint(&root, "000001").await;
+    let gateway = dynamic_gateway(105.0, vec!["20261215".into()]).await;
+    let (_progress, called) = resume_at_settlement(&root, &gateway.url, "000001").await;
+    assert!(called.is_empty(), "confirmed coordinate was revisited: {called:?}");
+    assert_eq!(
+        read_candles(&root, "krx", "D", "000001")
+            .last()
+            .unwrap()
+            .close,
+        100.0
+    );
+    gateway.server.abort();
+}
+
+#[tokio::test]
+async fn transient_gateway_timeout_is_coordinate_local_and_retried() {
+    let root_dir = temp_data_root("bt158-transient");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001", "000002"]);
+    let timeout = classify_attempt_error(
+        UpdateProvider::Kis,
+        anyhow::anyhow!("KIS page gateway transport: operation timed out"),
+    );
+    assert_eq!(timeout.kind, UpdateErrorKind::Transient);
+    assert_eq!(timeout.error_class, "provider_transient");
+    let mut executor = FixtureExecutor::default();
+    executor.push("krx:000001:D", UpdateProvider::Kis, Err(timeout.clone()));
+    let progress = run_update_with_executor(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        fixture_now(),
+        fixture_timing(),
+        &mut executor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        executor
+            .calls
+            .iter()
+            .filter(|call| call.as_str() == "krx:000001:D:kis")
+            .count(),
+        2,
+        "{:?}",
+        executor.calls
+    );
+    assert!(executor
+        .calls
+        .iter()
+        .any(|call| call.starts_with("krx:000002")));
+    assert_ne!(progress.stopped_because, "provider_breaker");
+    assert!(progress.coverage_complete);
+    assert!(!progress
+        .alerts
+        .values()
+        .any(|alert| alert.error_class == "provider_global"));
+    let _ = std::fs::remove_dir_all(root);
+
+    // A persistent timeout on one coordinate still stays local: three attempts
+    // settle it retryable and the tail coordinate runs.
+    let root_dir = temp_data_root("bt158-transient-persistent");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001", "000002"]);
+    let mut executor = FixtureExecutor::default();
+    for _ in 0..3 {
+        executor.push("krx:000001:D", UpdateProvider::Kis, Err(timeout.clone()));
+    }
+    let progress = run_update_with_executor(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        fixture_now(),
+        fixture_timing(),
+        &mut executor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        executor
+            .calls
+            .iter()
+            .filter(|call| call.as_str() == "krx:000001:D:kis")
+            .count(),
+        3
+    );
+    assert!(executor
+        .calls
+        .iter()
+        .any(|call| call.starts_with("krx:000002")));
+    assert_ne!(progress.stopped_because, "provider_breaker");
+    assert!(!progress
+        .alerts
+        .values()
+        .any(|alert| alert.error_class == "provider_global"));
+    assert_eq!(
+        progress
+            .coordinates
+            .values()
+            .find(|state| state.symbol == "000001")
+            .unwrap()
+            .coverage_state,
+        UpdateCoverageState::MissingRetryable
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+async fn status_json(state: &Arc<EngineState>) -> Value {
+    let axum::Json(status) =
+        crate::store_routes::candle_update_status(axum::extract::State(state.clone())).await;
+    status
+}
+
+#[tokio::test]
+async fn consecutive_provider_outage_breaker_auto_resumes_and_exposes_fields() {
+    let _serial = crate::test_update_gate::kr().await;
+    let root_dir = temp_data_root("bt158-breaker-resume");
+    let root = root_dir.as_str().to_owned();
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001", "000002", "000003", "000004"]);
+    use_real_writer_ledger(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
+    seed_kis_daily_row(
+        &root,
+        "000004",
+        "20260904",
+        10.0,
+        "2026-09-04T12:10:00Z",
+    )
+    .await;
+    let gateway = dynamic_gateway(10.0, vec!["20260904".into()]).await;
+    let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+
+    let mut executor = FixtureExecutor::default();
+    for code in ["000001", "000002", "000003"] {
+        for _ in 0..3 {
+            executor.push(
+                &format!("krx:{code}:D"),
+                UpdateProvider::Kis,
+                Err(fixture_error(
+                    UpdateErrorKind::Transient,
+                    "provider_transient",
+                    "KIS page gateway transport: operation timed out",
+                )),
+            );
+        }
+    }
+    let breaker = run_update_with_executor(
+        &root,
+        vec!["krx".into()],
+        vec!["D".into()],
+        0,
+        fixture_now(),
+        fixture_timing(),
+        &mut executor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(breaker.stopped_because, "provider_breaker");
+    assert_eq!(breaker.breaker_retry_count, 1);
+    let due = DateTime::parse_from_rfc3339(breaker.breaker_next_retry_at.as_deref().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    assert!(due > Utc::now());
+    assert_eq!(breaker.done, 3);
+    assert_eq!(breaker.next_key, "krx:000004:D");
+    let status = status_json(&state).await;
+    assert_eq!(status["stopped_because"], "provider_breaker");
+    assert_eq!(status["retry_pending"], true);
+    assert_eq!(status["breaker_retry_count"], 1);
+    assert_eq!(
+        status["breaker_next_retry_at"],
+        breaker.breaker_next_retry_at.clone().unwrap()
+    );
+    let summary =
+        crate::ingestion_observability::campaign_summary_for_test(&root, "kr_incremental");
+    assert_eq!(summary["breaker_retry_count"], 1);
+    assert!(summary["breaker_next_retry_at"].is_string(), "{summary}");
+
+    // Fixed-clock gate: not due early, retried without human action once due.
+    assert!(!resume_breaker_update_if_due_at(
+        &state,
+        due - chrono::Duration::seconds(1)
+    ));
+    assert!(!update_is_running());
+    let mut persisted = parallel_update::load(&root).unwrap();
+    persisted.breaker_next_retry_at =
+        Some((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
+    save_update_progress(&root, &persisted).unwrap();
+    schedule_breaker_retry_if_needed(&state, &persisted);
+
+    let after = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let progress = parallel_update::load(&root).unwrap();
+            if !update_is_running()
+                && progress.stopped_because != "provider_breaker"
+                && progress.breaker_next_retry_at.is_none()
+            {
+                return progress;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("provider breaker retried automatically");
+    assert_eq!(after.campaign_id, breaker.campaign_id);
+    assert_eq!(after.target_date, "2026-09-04");
+    assert_ne!(after.stopped_because, "provider_breaker");
+    assert_eq!(after.done, 4);
+    assert_eq!(after.total, 4);
+    assert!(after.execution_settled);
+    assert!(!after.coverage_complete);
+    assert_eq!(after.breaker_retry_count, 1);
+    assert!(after.breaker_next_retry_at.is_none());
+    assert!(gateway.seen.lock().unwrap().iter().any(|code| code == "000004"));
+    let status = status_json(&state).await;
+    assert_eq!(status["breaker_retry_count"], 1);
+    assert!(status["breaker_next_retry_at"].is_null());
+    gateway.server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}

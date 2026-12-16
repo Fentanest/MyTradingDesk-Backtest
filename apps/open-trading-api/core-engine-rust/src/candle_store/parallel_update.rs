@@ -117,6 +117,10 @@ struct CoordinateRecord {
     alerts: BTreeMap<String, UpdateAlert>,
     fallback_counts: BTreeMap<String, usize>,
     stopped_because: String,
+    #[serde(default)]
+    breaker_retry_count: u32,
+    #[serde(default)]
+    breaker_next_retry_at: Option<String>,
     updated_at: String,
 }
 fn records_dir(root: &str, campaign: &str) -> PathBuf {
@@ -210,6 +214,12 @@ impl CoordinateRecord {
         if !self.stopped_because.is_empty() {
             progress.stopped_because = self.stopped_because;
             progress.retry_pending = true;
+            if self.breaker_retry_count > 0 {
+                progress.breaker_retry_count = self.breaker_retry_count;
+            }
+            if self.breaker_next_retry_at.is_some() {
+                progress.breaker_next_retry_at = self.breaker_next_retry_at;
+            }
         }
         progress.updated_at = self.updated_at;
     }
@@ -390,6 +400,8 @@ pub(super) fn save_worker(root: &str, local: &UpdateProgress) -> Option<Result<(
                     .collect(),
                 fallback_counts,
                 stopped_because: local.stopped_because.clone(),
+                breaker_retry_count: local.breaker_retry_count,
+                breaker_next_retry_at: local.breaker_next_retry_at.clone(),
                 updated_at: Utc::now().to_rfc3339(),
                 id,
             };
@@ -808,10 +820,17 @@ pub(super) async fn run<E: UpdateExecutor>(
                             let state = &progress.coordinates[&id];
                             let bucket = state.bucket_id.clone();
                             let proofs = state.proof_ids.clone();
-                            record_alert(progress, &id, &bucket, "provider_global", "critical", None, &proofs, &Utc::now().to_rfc3339());
+                            let now = Utc::now();
+                            record_alert(progress, &id, &bucket, "provider_global", "critical", None, &proofs, &now.to_rfc3339());
+                            super::open_provider_breaker(progress, now);
                             // Peer completions must preserve the breaker alert.
-                            shared.lock().unwrap().alerts = progress.alerts.clone();
-                            progress.stopped_because = "provider_breaker".into(); stop = true;
+                            let mut shared_progress = shared.lock().unwrap();
+                            shared_progress.alerts = progress.alerts.clone();
+                            shared_progress.stopped_because = progress.stopped_because.clone();
+                            shared_progress.retry_pending = progress.retry_pending;
+                            shared_progress.breaker_retry_count = progress.breaker_retry_count;
+                            shared_progress.breaker_next_retry_at = progress.breaker_next_retry_at.clone();
+                            stop = true;
                         }
                     }
                     Ok(_) => stop = true,
