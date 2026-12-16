@@ -3757,8 +3757,29 @@ fn stop_on_ls_collection_error(path: &'static str, error: anyhow::Error) -> bool
 }
 
 impl crate::backfill_util::StartupFailureProgress for UsProgress {
-    fn apply_startup_failure(&mut self, reason: &str, _transient: bool, _auto_retry: bool) {
+    fn apply_startup_failure(&mut self, reason: &str, _transient: bool, _auto_retry: bool) -> bool {
+        if self.last_error.as_deref() == Some(reason) {
+            return false;
+        }
         self.last_error = Some(reason.to_string());
+        true
+    }
+
+    fn stamp_updated_at(&mut self) {
+        self.updated_at = Utc::now().to_rfc3339();
+    }
+}
+
+impl crate::backfill_util::StartupFailureProgress for UsUpdateState {
+    fn apply_startup_failure(&mut self, reason: &str, _transient: bool, _auto_retry: bool) -> bool {
+        if self.last_error.as_deref() == Some(reason) {
+            return false;
+        }
+        self.last_error = Some(reason.to_string());
+        true
+    }
+
+    fn stamp_updated_at(&mut self) {
         self.updated_at = Utc::now().to_rfc3339();
     }
 }
@@ -3769,15 +3790,30 @@ fn record_backfill_startup_error(data_root: &str, reason: &str) {
         reason,
         false,
         false,
-        load_progress,
+        |root| Some(load_progress(root)),
         save_progress,
     );
 }
 
 fn record_backfill_startup_error_on(data_root: &str, progress: &mut UsProgress, reason: &str) {
-    use crate::backfill_util::StartupFailureProgress;
-    progress.apply_startup_failure(reason, false, false);
-    save_progress(data_root, progress);
+    if crate::backfill_util::apply_startup_failure(progress, reason, false, false) {
+        save_progress(data_root, progress);
+    }
+}
+
+fn record_update_startup_error(data_root: &str, reason: &str) -> bool {
+    crate::backfill_util::record_startup_failure(
+        data_root,
+        reason,
+        false,
+        false,
+        |root| parallel_update::load(root, false).ok(),
+        save_update_state,
+    )
+}
+
+fn apply_update_startup_error(st: &mut UsUpdateState, reason: &str) -> bool {
+    crate::backfill_util::apply_startup_failure(st, reason, false, false)
 }
 
 async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, campaign: crate::candle_store::collection_gate::UsCampaign) {
@@ -5410,6 +5446,9 @@ pub struct UsUpdateState {
     /// `bad_target_date`. (`weekend_skip` 은 A3 주말 소급으로 삭제 — 대상이
     /// 주말일 수 없다.)
     pub stopped_because: String,
+    /// BT #164: start-stage failure reason visible through the update status API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// 갱신기 상태(디스크). 회전 커서의 정본이다.
@@ -5687,6 +5726,7 @@ async fn run_update_at(state: Arc<EngineState>, max_calls: u32, now: chrono::Dat
                 if error.kind != crate::series_ledger_store::ErrorKind::GenerationBusy {
                     DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
                 }
+                record_update_startup_error(&state.data_root, &format!("runtime_write: {error:#}"));
                 tracing::warn!("candle writer admission pending: {error}");
                 update_metrics::early_exit("ledger_admission_pending");
                 return;
@@ -5882,8 +5922,12 @@ fn plan_daily_update_work(
 }
 
 async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chrono::DateTime<Utc>) {
-    let Ok(campaign) = crate::candle_store::collection_gate::us_campaign(&state.data_root, None) else {
-        return; // Scheduled request remains pending until campaign admission.
+    let campaign = match crate::candle_store::collection_gate::us_campaign(&state.data_root, None) {
+        Ok(campaign) => campaign,
+        Err(error) => {
+            record_update_startup_error(&state.data_root, &format!("collector: {error:#}"));
+            return; // Scheduled request remains pending until campaign admission.
+        }
     };
     DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
     let now = started.timestamp();
@@ -5905,6 +5949,8 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         st.coverage_complete = false;
         st.execution_settled = false;
         st.stopped_because = "campaign_manifest_unavailable:legacy_regular_zero".into();
+        let reason = st.stopped_because.clone();
+        apply_update_startup_error(&mut st, &reason);
         save_update_state(&state.data_root, &st);
         update_metrics::early_exit("legacy_regular_zero_manifest_unavailable");
         return;
@@ -5926,6 +5972,8 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                             st.coverage_complete = false;
                             st.execution_settled = false;
                             st.stopped_because = format!("campaign_manifest_unavailable:{error}");
+                            let reason = st.stopped_because.clone();
+                            apply_update_startup_error(&mut st, &reason);
                             save_update_state(&state.data_root, &st);
                             update_metrics::early_exit("minute_manifest_unavailable");
                             return;
@@ -5943,6 +5991,8 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                         st.stopped_because =
                             "campaign_manifest_unavailable:frozen minute membership mismatch"
                                 .into();
+                        let reason = st.stopped_because.clone();
+                        apply_update_startup_error(&mut st, &reason);
                         save_update_state(&state.data_root, &st);
                         update_metrics::early_exit("frozen_minute_membership_mismatch");
                         return;
@@ -5953,6 +6003,8 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                     st.coverage_complete = false;
                     st.execution_settled = false;
                     st.stopped_because = format!("campaign_manifest_unavailable:{error}");
+                    let reason = st.stopped_because.clone();
+                    apply_update_startup_error(&mut st, &reason);
                     save_update_state(&state.data_root, &st);
                     update_metrics::early_exit("regular_zero_scope_unavailable");
                     return;
@@ -5965,6 +6017,8 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                 st.coverage_complete = false;
                 st.execution_settled = false;
                 st.stopped_because = format!("campaign_manifest_unavailable:{error}");
+                let reason = st.stopped_because.clone();
+                apply_update_startup_error(&mut st, &reason);
                 save_update_state(&state.data_root, &st);
                 update_metrics::early_exit("frozen_work_unavailable");
                 return;
@@ -5979,6 +6033,10 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     let resuming = match prepare_daily_target(&state.data_root, &mut st, resuming, started) {
         Ok(resuming) => resuming,
         Err(error) => {
+            record_update_startup_error(
+                &state.data_root,
+                &format!("campaign_replacement: {error:#}"),
+            );
             tracing::warn!("us campaign replacement pending: {error:#}");
             update_metrics::early_exit("campaign_replacement_pending");
             return;
@@ -6016,6 +6074,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     let Ok(target_date) = NaiveDate::parse_from_str(&target, "%Y-%m-%d") else {
         tracing::warn!("us candle update: 거래일 파싱 실패({target}) — 이번 런 건너뜀");
         st.stopped_because = "bad_target_date".to_string();
+        apply_update_startup_error(&mut st, "bad_target_date");
         st.finished_at = Some(Utc::now().to_rfc3339());
         save_update_state(&state.data_root, &st);
         update_metrics::early_exit("bad_target_date");
@@ -6095,6 +6154,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     // "방문했다"로 찍고 지나간다 — 한 번도 받지 못한 채로. 계획을 세우기 전에 끊는다.
     if !observe_ls_credentials(&state.data_root, "daily_update", state.ls_auth.is_some()) {
         st.stopped_because = "no_ls_credentials".to_string();
+        apply_update_startup_error(&mut st, "credential_unavailable: no_ls_credentials");
         st.legs_total = 0;
         st.finished_at = Some(Utc::now().to_rfc3339());
         save_update_state(&state.data_root, &st);
@@ -6117,6 +6177,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                     "us candle update: collection targets unavailable; skipping this run: {error:#}"
                 );
                 st.stopped_because = "collection_targets_unavailable".into();
+                apply_update_startup_error(&mut st, &format!("collection_targets: {error:#}"));
                 st.finished_at = Some(started.to_rfc3339());
                 save_update_state(&state.data_root, &st);
                 update_metrics::early_exit("collection_targets_unavailable");
@@ -6129,6 +6190,10 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         ) {
             Ok(work) => work,
             Err(error) => {
+                record_update_startup_error(
+                    &state.data_root,
+                    &format!("minute_policy: {error:#}"),
+                );
                 tracing::warn!("US minute collection policy unavailable: {error:#}");
                 return;
             }
@@ -6166,6 +6231,8 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                 Ok(hash) => hash,
                 Err(error) => {
                     st.stopped_because = format!("listing_validity_unavailable:{error}");
+                    let reason = st.stopped_because.clone();
+                    apply_update_startup_error(&mut st, &reason);
                     st.finished_at = Some(started.to_rfc3339());
                     save_update_state(&state.data_root, &st);
                     update_metrics::early_exit("listing_validity_unavailable");
@@ -6193,6 +6260,8 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             }
             Err(error) => {
                 st.stopped_because = format!("campaign_manifest_unavailable:{error}");
+                let reason = st.stopped_because.clone();
+                apply_update_startup_error(&mut st, &reason);
                 save_update_state(&state.data_root, &st);
                 update_metrics::early_exit("freeze_work_failed");
                 return;
@@ -6223,6 +6292,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     st.cold_daily_back_days = cold_daily_back_days(rotation_days);
     st.legs_total = legs.len();
     st.stopped_because = String::new();
+    st.last_error = None;
     save_update_state(&state.data_root, &st);
 
     // 요구 4 — **시작 로그**. 종전에는 완료 로그만 있어서 "언제 시작했나 / 시작은
@@ -9180,6 +9250,68 @@ mod tests {
         want.sort();
         assert_eq!(got, want);
         assert_eq!(replacement.unresolved_count, kept.len());
+    }
+
+    #[tokio::test]
+    async fn bt164_us_update_start_failure_status_and_actual_start_clear() {
+        let _progress_serial = progress_test_guard();
+        let root_dir = tmp_root("bt164-us-update-start");
+        let root = root_dir.as_str().to_owned();
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        *PROGRESS.lock().unwrap() = None;
+        let mut state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+            data_root: root.clone(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let maintenance = crate::candle_store::collection_gate::maintenance(&root).unwrap();
+        run_daily_update(state.clone(), 0, Utc::now()).await;
+        let axum::Json(status) =
+            crate::store_routes::us_candle_update_status(axum::extract::State(state.clone())).await;
+        assert!(
+            status["last_error"].as_str().is_some_and(|reason| reason.contains("collector:")
+                && reason.contains("collectors_paused_or_maintenance")),
+            "{status}"
+        );
+        drop(maintenance);
+
+        let plan = UpdatePlan {
+            hot: Vec::new(),
+            retry: Vec::new(),
+            cold: Vec::new(),
+            boundary_cold: Vec::new(),
+            cold_total: 0,
+            rotation_days: 0,
+        };
+        let frozen_ref = crate::candle_due::freeze_work(&root, &(plan, Vec::<UpdateLeg>::new())).unwrap();
+        let mut st = checked_update_state(&root, false).unwrap();
+        assert!(st.last_error.is_some());
+        st.running = true;
+        st.resume_pending = false;
+        st.target_date = "2099-01-01".into();
+        st.denominator = Some(crate::candle_due::Denominator {
+            frozen_at: "fixture".into(),
+            universe_hash: "fixture".into(),
+            roster_hashes: BTreeMap::new(),
+            listing_validity_hash: "fixture".into(),
+            coordinates_hash: "fixture".into(),
+            coordinates_count: 0,
+        });
+        st.frozen_work_ref = frozen_ref;
+        save_update_state(&root, &st);
+        Arc::get_mut(&mut state).unwrap().ls_auth =
+            Some(crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"));
+        run_daily_update(state.clone(), 0, Utc::now()).await;
+        let axum::Json(status) =
+            crate::store_routes::us_candle_update_status(axum::extract::State(state)).await;
+        assert!(status["last_error"].is_null(), "actual start must clear last_error: {status}");
+        *PROGRESS.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

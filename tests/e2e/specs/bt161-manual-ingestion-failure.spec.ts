@@ -41,7 +41,9 @@ async function mock(page: Page, marketError: (market: string) => string, postSta
       market,
       observed_at: `2026-12-16T01:00:${String(poll % 60).padStart(2, "0")}Z`,
       backfill,
-      update: { running: false, done: 0, total: 0, errors: 0 },
+      update: market === "us"
+        ? { running: false, done: 0, total: 0, errors: 0 }
+        : { running: false, done: 0, total: 0, errors: 0, last_error: "collector: collectors_paused_or_maintenance" },
     }));
   });
   return () => poll;
@@ -66,6 +68,9 @@ test("BT #161 실패 사유·재시도 상태·다시 받기 링크를 표시하
   await expect(card).toContainText("다시 받기 필요");
   const link = card.getByRole("link", { name: "다시 받기" });
   expect(await link.getAttribute("href")).toBe("/backtest/markets/candle-reimport?venue=krx&period=D&code=005930");
+  const updateCard = panel(page).locator(".ds-card").filter({ hasText: "증분 갱신" }).first();
+  await expect(updateCard).toContainText("실패 사유: collector: collectors_paused_or_maintenance");
+  await expect(updateCard).toContainText("자동 재시도하지 않습니다. 원인을 확인한 뒤 다시 시작해 주세요.");
 
   if (shotDir) {
     fs.mkdirSync(shotDir, { recursive: true });

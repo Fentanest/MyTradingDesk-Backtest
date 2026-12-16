@@ -522,6 +522,9 @@ pub struct UpdateProgress {
     /// campaign; this flag never pins a settled campaign to one failed key.
     pub retry_pending: bool,
     pub stopped_because: String,
+    /// BT #164: start-stage failure reason visible through the update status API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     pub failures: BTreeMap<String, UpdateFailure>,
     /// Stable identity for one scheduled/manual campaign. A process restart keeps
     /// it; the next scheduled run creates a fresh alert-dedup scope.
@@ -1681,7 +1684,14 @@ const BACKFILL_STARTUP_RETRY_BACKOFF_SECS: [u64; 6] = [5, 15, 45, 135, 405, 1215
 /// checkpoint scope, and never fabricate `paused_resume_pending` on a finished
 /// checkpoint or disturb an already armed resume slot.
 impl crate::backfill_util::StartupFailureProgress for BackfillProgress {
-    fn apply_startup_failure(&mut self, reason: &str, transient: bool, auto_retry: bool) {
+    fn apply_startup_failure(&mut self, reason: &str, transient: bool, auto_retry: bool) -> bool {
+        let before = (
+            self.last_error.as_deref() == Some(reason),
+            self.startup_retry_pending,
+            self.startup_retry_attempts,
+            self.startup_retry_next_at.clone(),
+            self.paused_resume_pending,
+        );
         self.last_error = Some(reason.to_string());
         if auto_retry {
             // BT #144 B1: a failure outside an armed retry starts a fresh window.
@@ -1712,8 +1722,48 @@ impl crate::backfill_util::StartupFailureProgress for BackfillProgress {
             // retry count behind, but an armed resume slot stays untouched.
             self.startup_retry_attempts = 0;
         }
+        let after = (
+            self.last_error.as_deref() == Some(reason),
+            self.startup_retry_pending,
+            self.startup_retry_attempts,
+            self.startup_retry_next_at.clone(),
+            self.paused_resume_pending,
+        );
+        before != after
+    }
+
+    fn stamp_updated_at(&mut self) {
         self.updated_at = Utc::now().to_rfc3339();
     }
+}
+
+impl crate::backfill_util::StartupFailureProgress for UpdateProgress {
+    fn apply_startup_failure(&mut self, reason: &str, _transient: bool, _auto_retry: bool) -> bool {
+        if self.last_error.as_deref() == Some(reason) {
+            return false;
+        }
+        self.last_error = Some(reason.to_string());
+        true
+    }
+
+    fn stamp_updated_at(&mut self) {
+        self.updated_at = Utc::now().to_rfc3339();
+    }
+}
+
+fn record_update_startup_error(data_root: &str, reason: &str) -> bool {
+    crate::backfill_util::record_startup_failure(
+        data_root,
+        reason,
+        false,
+        false,
+        |root| parallel_update::load(root).ok(),
+        |root, progress| {
+            if let Err(error) = save_update_progress(root, progress) {
+                tracing::warn!("candle update startup failure record not saved: {error:#}");
+            }
+        },
+    )
 }
 
 fn record_backfill_startup_error(
@@ -1727,7 +1777,7 @@ fn record_backfill_startup_error(
         reason,
         transient,
         auto_retry,
-        load_progress,
+        |root| Some(load_progress(root)),
         save_progress,
     );
     if auto_retry && transient {
@@ -5729,16 +5779,26 @@ async fn run_update_admitted<E: UpdateExecutor>(
     admitted: &mut bool,
     scheduled_fire_date: Option<NaiveDate>,
 ) -> Result<UpdateProgress> {
-    let _maintenance_writer = collection_gate::collector(data_root)?;
+    let _maintenance_writer = match collection_gate::collector(data_root) {
+        Ok(writer) => writer,
+        Err(error) => {
+            record_update_startup_error(data_root, &format!("collector: {error:#}"));
+            return Err(error.into());
+        }
+    };
     let _ledger_permit = match runtime_write_after_contention(data_root).await {
         Ok(permit) => permit,
         Err(error) if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy => {
             // No coordinate has been selected or modified. Keep an interrupted
             // campaign's checkpoint as-is so the next trigger can resume it.
+            record_update_startup_error(data_root, &format!("runtime_write: {error:#}"));
             tracing::warn!("candle daily update admission deferred: {error}");
             return Ok(current_update_progress(data_root));
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            record_update_startup_error(data_root, &format!("runtime_write: {error:#}"));
+            return Err(error.into());
+        }
     };
     *admitted = true;
     let previous = parallel_update::load(data_root)?;
@@ -5913,6 +5973,12 @@ async fn run_update_admitted<E: UpdateExecutor>(
                 progress.coverage_complete = false;
                 progress.retry_pending = true;
                 progress.stopped_because = "scope_blocked(universe_unavailable)".to_string();
+                crate::backfill_util::apply_startup_failure(
+                    &mut progress,
+                    &format!("load_target_symbols: {message}"),
+                    false,
+                    false,
+                );
                 progress.total = 0;
                 progress.done = 0;
                 progress.updated_at = now.to_rfc3339();
@@ -6136,6 +6202,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
     {
         halt::refresh_selection(data_root, &mut progress, executor).await?;
     }
+    progress.last_error = None;
     save_update_progress(data_root, &progress)?;
 
     if resuming {
@@ -8987,6 +9054,96 @@ mod update_checkpoint_tests {
         assert!(error.to_string().contains("GenerationBusy"));
         assert!(progress.coordinates.is_empty());
         assert!(executor.calls.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn bt164_kr_update_start_failure_status_and_actual_start_clear() {
+        let root_dir = temp_data_root("bt164-kr-update-start");
+        let root = root_dir.as_str().to_owned();
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_master(&root, &["000001"]);
+        let state = fixture_engine(&root, None);
+        let maintenance = crate::candle_store::collection_gate::maintenance(&root).unwrap();
+        let mut executor = FixtureExecutor::default();
+        let error = run_update_with_executor(
+            &root,
+            vec!["krx".into()],
+            vec!["D".into()],
+            0,
+            fixture_now(),
+            fixture_timing(),
+            &mut executor,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("collectors_paused_or_maintenance"), "{error:#}");
+        let axum::Json(status) =
+            crate::store_routes::candle_update_status(axum::extract::State(state.clone())).await;
+        assert!(
+            status["last_error"].as_str().is_some_and(|reason| reason.contains("collector:")
+                && reason.contains("collectors_paused_or_maintenance")),
+            "{status}"
+        );
+        drop(maintenance);
+        let mut executor = FixtureExecutor::default();
+        let progress = run_update_with_executor(
+            &root,
+            vec!["krx".into()],
+            vec!["D".into()],
+            0,
+            fixture_now(),
+            fixture_timing(),
+            &mut executor,
+        )
+        .await
+        .unwrap();
+        assert!(!executor.calls.is_empty(), "actual start processed a task: {progress:?}");
+        let axum::Json(status) =
+            crate::store_routes::candle_update_status(axum::extract::State(state)).await;
+        assert!(status["last_error"].is_null(), "actual start must clear last_error: {status}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn bt164_repeated_start_error_skips_rewrite_and_changed_error_or_clear_writes() {
+        let root_dir = temp_data_root("bt164-update-no-rewrite");
+        let root = root_dir.as_str().to_owned();
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let path = update_progress_path(&root);
+        assert!(record_update_startup_error(&root, "collector: collectors_paused_or_maintenance"));
+        let first = std::fs::read(&path).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!record_update_startup_error(&root, "collector: collectors_paused_or_maintenance"));
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+
+        assert!(record_update_startup_error(&root, "runtime_write: GenerationBusy"));
+        let second = std::fs::read(&path).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(
+            serde_json::from_slice::<UpdateProgress>(&second).unwrap().last_error.as_deref(),
+            Some("runtime_write: GenerationBusy")
+        );
+
+        // Resolution (actual start) is persisted too.
+        write_master(&root, &["000001"]);
+        let mut executor = FixtureExecutor::default();
+        run_update_with_executor(
+            &root,
+            vec!["krx".into()],
+            vec!["D".into()],
+            0,
+            fixture_now(),
+            fixture_timing(),
+            &mut executor,
+        )
+        .await
+        .unwrap();
+        let cleared = std::fs::read(&path).unwrap();
+        assert_ne!(cleared, second);
+        assert!(serde_json::from_slice::<UpdateProgress>(&cleared).unwrap().last_error.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -505,6 +505,7 @@ pub(crate) async fn candle_update_status(State(state): State<Arc<EngineState>>) 
         "finished_at": p.finished_at,
         "retry_pending": p.retry_pending,
         "stopped_because": p.stopped_because,
+        "last_error": p.last_error,
         "failures": p.failures,
         "campaign_id": p.campaign_id,
         "execution_settled": p.execution_settled,
@@ -751,6 +752,7 @@ pub(crate) async fn us_candle_update_status(State(state): State<Arc<EngineState>
         "domestic_delay_seconds": p.domestic_delay_seconds,
         "cursor": p.cursor,
         "stopped_because": p.stopped_because,
+        "last_error": p.last_error,
     }))
 }
 

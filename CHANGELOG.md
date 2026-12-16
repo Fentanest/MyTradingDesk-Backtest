@@ -1,3 +1,7 @@
+## 미출고 — BT #164 증분 갱신 시작 실패 last_error 기록·반복 쓰기 방지 (2026-12-16)
+
+- DeepSeek: 국장·미장 증분(정기) 갱신의 시작 단계 실패를 공용 `backfill_util::record_startup_failure` 경로로 갱신 상태 파일 `last_error`에 남기고 상태 API(`candle_update_status`·`us_candle_update_status`)에 additive로 노출해 같은 수집 관리 화면 증분 갱신 카드에서 보이게 했다. 실제 시작(`running=true` 저장) 때 지우며, 정상 완료까지 이어진다. 같은 오류가 반복되면 공용 기록 함수가 변경 여부를 판단해 상태 파일(진행 파일)을 다시 쓰지 않고 바이트·mtime을 유지하며, 오류가 바뀌거나 시작으로 해소되면 기록한다. 국장·미장 갱신 시작 실패·해소와 반복 무변경 쓰기 방지 시험, `Fixes #164`.
+
 ## 미출고 — BT #161 다시 받기 실패 사유·재시도 상태 화면 표시 (2026-12-16)
 
 - DeepSeek: 수동 백필·증분 갱신 상태 카드가 `last_error`를 구조화된 분류 토큰만 기존 오류 문구 사전(`ingestion-display.ts`·`ingestion-observability.ts`)으로 번역하고 원문을 항상 함께 표시하며, 실패 후 자동 재시도 대기가 없으면 「자동 재시도하지 않습니다. 원인을 확인한 뒤 다시 시작해 주세요.」를 안내한다. #144 r3 상태 필드(`startup_retry_pending`·`startup_retry_attempts`·`startup_retry_next_at`)의 자동 재시도 대기·횟수·다음 절대 시각(KST)과 #150 `basisReimportHref`를 재사용한 「다시 받기 필요」 링크를 표시하고, 게이트 거절(`collectors_paused`·`shutting_down`)을 `already_running`과 구분해 안내한다. 국장·미장 공용 카드에서 대기 없는 0.5초 표본으로 배경 폴링 2회 이상에도 문구가 고정됨을 Playwright로 확인한다. 정식 검수·통합·출고 대기.

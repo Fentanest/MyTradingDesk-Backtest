@@ -557,20 +557,45 @@ pub(crate) enum StartOutcome {
 /// Each store keeps its own progress file/lock via the load/save closures, but
 /// the record path is one function instead of market-specific copies.
 pub(crate) trait StartupFailureProgress {
-    fn apply_startup_failure(&mut self, reason: &str, transient: bool, auto_retry: bool);
+    /// Returns true when stored failure fields changed (identical repeats skip
+    /// the save so 30s retries cannot rewrite the checkpoint with only a new time).
+    fn apply_startup_failure(&mut self, reason: &str, transient: bool, auto_retry: bool) -> bool;
+    fn stamp_updated_at(&mut self);
 }
 
+/// Shared decision point for startup-failure writes (#161/#164). The save is
+/// skipped when the error/state is unchanged; a changed error or a cleared
+/// failure (handled by callers on actual start/completion) is always written.
 pub(crate) fn record_startup_failure<P: StartupFailureProgress>(
     data_root: &str,
     reason: &str,
     transient: bool,
     auto_retry: bool,
-    load: impl FnOnce(&str) -> P,
+    load: impl FnOnce(&str) -> Option<P>,
     save: impl FnOnce(&str, &P),
-) {
-    let mut progress = load(data_root);
-    progress.apply_startup_failure(reason, transient, auto_retry);
+) -> bool {
+    let Some(mut progress) = load(data_root) else { return false; };
+    if !progress.apply_startup_failure(reason, transient, auto_retry) {
+        return false;
+    }
+    progress.stamp_updated_at();
     save(data_root, &progress);
+    true
+}
+
+/// Apply a startup failure to an already-loaded checkpoint under the same
+/// unchanged-repeat rule; the caller owns the subsequent save.
+pub(crate) fn apply_startup_failure<P: StartupFailureProgress>(
+    progress: &mut P,
+    reason: &str,
+    transient: bool,
+    auto_retry: bool,
+) -> bool {
+    if !progress.apply_startup_failure(reason, transient, auto_retry) {
+        return false;
+    }
+    progress.stamp_updated_at();
+    true
 }
 
 pub fn spawn_exclusive<F>(flag: &'static AtomicBool, fut: F) -> bool
