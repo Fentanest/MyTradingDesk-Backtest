@@ -660,7 +660,20 @@ fn mark_receiving_done(root: &str, c: &str) -> Result<()> {
             r.receiving = false;
             save(root, &r)?;
         }
+        clear_backfill_basis_for_coordinate(root, c)?;
         return Ok(());
+    }
+    Ok(())
+}
+
+/// BT #160: period_reset full reception completion releases any backfill basis
+/// hold for the same KR coordinate through the shared marker-map cleanup.
+fn clear_backfill_basis_for_coordinate(root: &str, c: &str) -> Result<()> {
+    let parts: Vec<_> = c.split('/').collect();
+    if let ["candle-store", venue @ ("krx" | "nxt" | "unified"), period, file] =
+        parts.as_slice()
+    {
+        super::clear_backfill_basis_marker(root, venue, file.trim_end_matches(".csv"), period)?;
     }
     Ok(())
 }

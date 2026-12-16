@@ -294,10 +294,8 @@ fn leg_security_key(value: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// All active warning-period states (D/W/M/Y) from KR/US checkpoints, with the
-/// resolved US security key when the isolation record carries one. This is the
-/// single reader shared by the #150 list/warnings and the D548 queue scanner.
-pub(crate) fn load_active_states(root: &str) -> Vec<ActiveCoordinateState> {
+/// Active warning-period states (D/W/M/Y) from the three update checkpoints.
+pub(crate) fn load_checkpoint_states(root: &str) -> Vec<ActiveCoordinateState> {
     let store = Path::new(root).join("candle-store");
     let mut out = Vec::new();
     for (name, kr) in [
@@ -357,6 +355,68 @@ pub(crate) fn load_active_states(root: &str) -> Vec<ActiveCoordinateState> {
         }
     }
     out
+}
+
+/// BT #160: active warning-period states persisted as backfill basis holds in
+/// `candle-store/_progress.json` (BackfillProgress.basis_markers).
+pub(crate) fn load_backfill_marker_states(root: &str) -> Vec<ActiveCoordinateState> {
+    let path = Path::new(root).join("candle-store").join("_progress.json");
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let Some(markers) = raw.get("basis_markers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for value in markers.values() {
+        let Ok(mut state) = serde_json::from_value::<UpdateCoordinateState>(value.clone())
+        else {
+            continue;
+        };
+        if state.market.is_empty() {
+            state.market = "kr".to_string();
+        }
+        if active(&state) && warning_period(&state.timeframe) {
+            out.push(ActiveCoordinateState {
+                state,
+                security_key: None,
+            });
+        }
+    }
+    out
+}
+
+/// All active warning-period states (D/W/M/Y) from KR/US checkpoints and KR
+/// backfill basis holds, with the resolved US security key when the isolation
+/// record carries one. This is the single reader shared by the #150 list/
+/// warnings and the D548 queue scanner.
+pub(crate) fn load_active_states(root: &str) -> Vec<ActiveCoordinateState> {
+    let mut out = load_checkpoint_states(root);
+    out.extend(load_backfill_marker_states(root));
+    out
+}
+
+/// #150 warning items originating only from backfill basis holds.
+pub(crate) fn load_backfill_changes(root: &str) -> Vec<ActiveBasisChange> {
+    let statuses = crate::candle_store::basis_reimport::status_snapshot(root);
+    let mut items: Vec<ActiveBasisChange> = load_backfill_marker_states(root)
+        .into_iter()
+        .filter_map(|entry| active_change(&entry.state))
+        .collect();
+    for item in &mut items {
+        item.auto_reimport = statuses
+            .get(&(
+                item.market.clone(),
+                item.venue.clone(),
+                item.symbol.clone(),
+                item.period.clone(),
+            ))
+            .map(|status| (*status).to_string());
+    }
+    items
 }
 
 /// Read-only snapshot used by backtests. Unreadable checkpoint files contribute

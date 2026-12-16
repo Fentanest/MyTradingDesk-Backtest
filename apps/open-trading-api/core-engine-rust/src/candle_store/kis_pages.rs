@@ -254,6 +254,10 @@ pub struct Journal {
     // runtime. Clones retain this flag; loading a new campaign run clears it.
     #[serde(skip)]
     deadline_started: bool,
+    /// BT #160: which per-run cap stopped the walk (calls / physical_calls /
+    /// deadline / execution_calls). Cleared when the run budget is reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_reason: Option<String>,
     pub pages: Vec<PageProof>,
     pub pending: Option<Pending>,
     /// Pages whose raw response is already durable and whose cursor advance is
@@ -271,6 +275,7 @@ impl Journal {
             execution_cap: EXECUTION_CAP,
             deadline_utc: Utc::now().timestamp() + 300,
             deadline_started: true,
+            cap_reason: None,
             pages: vec![],
             pending: None,
             staged: vec![],
@@ -298,6 +303,7 @@ impl Journal {
         self.deadline_utc = Utc::now().timestamp() + 300;
         self.deadline_started = true;
         self.cursor.termination = None;
+        self.cap_reason = None;
         true
     }
 
@@ -1118,22 +1124,29 @@ async fn collect_pages_inner(
             if !send_admitted() {
                 return Err(MinuteCollectionUnavailable.into());
             }
-            if journal.calls >= journal.call_cap
-                || progress.coordinates[&id].kis_physical_calls >= COORDINATE_CAP
-                || Utc::now().timestamp() >= journal.deadline_utc
-                || execution_calls(progress) >= EXECUTION_CAP
-            {
-                progress
+            let cap_reason = if journal.calls >= journal.call_cap {
+                Some("calls")
+            } else if progress.coordinates[&id].kis_physical_calls >= COORDINATE_CAP {
+                Some("physical_calls")
+            } else if Utc::now().timestamp() >= journal.deadline_utc {
+                Some("deadline")
+            } else if execution_calls(progress) >= EXECUTION_CAP {
+                Some("execution_calls")
+            } else {
+                None
+            };
+            if let Some(cap_reason) = cap_reason {
+                let journal = progress
                     .coordinates
                     .get_mut(&id)
                     .unwrap()
                     .kis_pages
                     .as_mut()
-                    .unwrap()
-                    .cursor
-                    .cap();
+                    .unwrap();
+                journal.cursor.cap();
+                journal.cap_reason = Some(cap_reason.to_string());
                 save_update_progress(&state.data_root, progress)?;
-                anyhow::bail!("KIS page cap_reached: range incomplete");
+                anyhow::bail!("KIS page cap_reached({cap_reason}): range incomplete");
             }
             let coordinate = progress.coordinates.get_mut(&id).unwrap();
             coordinate.kis_physical_calls += 1;
@@ -1150,6 +1163,7 @@ async fn collect_pages_inner(
                     let journal = coordinate.kis_pages.as_mut().unwrap();
                     journal.calls -= 1;
                     journal.cursor.cap();
+                    journal.cap_reason = Some("execution_calls".into());
                     save_update_progress(&state.data_root, progress)?;
                 }
                 return Err(error);

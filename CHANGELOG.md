@@ -1,3 +1,7 @@
+## 미출고 — BT #160 국장 백필 보류 좌표 건너뛰기·D/W 커서 보존 (2026-12-16)
+
+- DeepSeek: 국장 백필 D/W/M/Y 레그가 `basis_mismatch` 로 실패하면 기존 `UpdateCoordinateState`/`BasisChange` 모양 그대로 `_progress.json`(`BackfillProgress.basis_markers`)에 보류를 남기고, 다음 백필 패스는 그 좌표를 공급사 호출·오류 증가 없이 건너뛴다. 공용 활성 목록 판독기가 이 보류를 읽어 #150 목록·백테스트 경고에 표시하고, D 가격 차이는 기존 `reconcile_active`/`price_mismatch` 경로로 자동 다시 받기 큐에 들어가며 W/M/Y 와 D 비가격 보류는 목록만 남는다. 해제는 기존 `clear_basis_marker_map` 정리를 재사용해 U10 settle·period_reset 수신 완료 때 `_progress.json` 에서도 지운다. D/W/M/Y 백필은 상한(`cap_reached`)에 걸리면 `kis-backfill` 체크포인트 커서를 보존해 다음 실행이 이어 받고 완료 시 삭제하며(비-cap 오류는 기존대로 삭제), 상한 사유(`calls`/`physical_calls`/`deadline`/`execution_calls`)를 오류 문자열·`Journal.cap_reason`·로그·상태에 남긴다. 1m 경로는 변경하지 않았다. 정식 검수·통합 대기.
+
 ## 미출고 — BT #154 옛 형식 배율 차이 보류도 자동 다시 받기 (2026-12-16)
 
 - DeepSeek: 12/15 이전 판이 남긴 옛 형식 일봉 보류(`basis_change`의 `ratio`·`reference_bucket` 없음, 또는 `basis_change` 없이 `last_error_class`/`last_error`만 있음)도 상태에 남은 실패 사유가 기존 공용 분류(`basis_issue_kind`)에서 `scale mismatch`로 판정되는 경우에만 국장·미장 D 자동 다시 받기 큐에 넣는다. `existing basis unproved` 등 다른 `basis_other` 사유와 `ls_period_unconfirmed`, W/M/Y는 지금처럼 관리자 목록만 남긴다. 옛 형식 `_update.json` 조각 시험으로 D 배율 차이 자동 큐 적재·목록 `reimporting`, 다른 사유 목록만, W/M 목록만을 고정했다. 30초 안전망은 갱신 체크포인트 3파일의 mtime·길이가 그대로면 활성 목록을 재파싱하지 않고 캐시를 재사용하되 누락 적재·해소 정리는 계속하며, 파일이 바뀐 다음 tick에는 다시 읽는다. 정식 검수·통합 대기.

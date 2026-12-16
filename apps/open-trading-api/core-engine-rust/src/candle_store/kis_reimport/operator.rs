@@ -327,6 +327,7 @@ pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> R
         backfill
             .completed
             .insert(store::completed_key(&c.venue, &c.code, &c.period));
+        store::clear_basis_marker_map(&mut backfill.basis_markers, &c.venue, &c.code, &c.period);
         write(&progress_path, &backfill)?;
         *store::PROGRESS.lock().unwrap() = Some(backfill);
         store::recompute_update_totals(&mut p);
